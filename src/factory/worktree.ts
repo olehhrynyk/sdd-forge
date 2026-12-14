@@ -90,7 +90,19 @@ export function mergeTaskWorktree(rootDir: string, wt: TaskWorktree): { merged: 
   if (!commit.ok) throw new Error(`git commit failed in worktree ${wt.taskId}: ${commit.stderr}`);
 
   const sha = runGit(["rev-parse", "--short", "HEAD"], wt.workDir).stdout;
-  const merge = runGit(["merge", "--no-ff", "--no-edit", wt.branchName], rootDir);
+  const merge = runGit(
+    [
+      "-c",
+      "user.name=SDD Factory",
+      "-c",
+      "user.email=sdd-factory@local",
+      "merge",
+      "--no-ff",
+      "--no-edit",
+      wt.branchName,
+    ],
+    rootDir,
+  );
   if (!merge.ok) {
     runGit(["merge", "--abort"], rootDir);
     throw new Error(`Merge conflict integrating worktree ${wt.taskId} (${wt.branchName}): ${merge.stderr}`);

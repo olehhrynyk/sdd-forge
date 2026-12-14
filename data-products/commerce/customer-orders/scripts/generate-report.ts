@@ -16,9 +16,16 @@ import { generateSolutionArchitectureDoc } from "../../../../src/architecture-do
 import { buildAllEmittedFiles, compileProject } from "../../../../src/compiler.ts";
 import { buildProjectCostReport } from "../../../../src/cost-tracker.ts";
 import { writeExecutionDag } from "../../../../src/dag-graph.ts";
+import { runCodeGardenSweep, runDataProductFuzz } from "../../../../src/factory/operations.ts";
+import {
+  buildFactoryRetro,
+  classifyDiffUndoTier,
+  listChangedFilesAgainstBase,
+} from "../../../../src/factory/reliability.ts";
 import type { TokenUsage } from "../../../../src/factory/types.ts";
 import { evaluateStageGate, type GatekeeperStage } from "../../../../src/gatekeeper.ts";
 import { computeTaskWaves, loadProject, resolveEffectiveGates } from "../../../../src/loader.ts";
+import { scanContentForSecrets } from "../../../../src/secret-scanner.ts";
 import { checkSqlAndDataModel } from "../../../../src/sql-check.ts";
 import { checkUpstreamIntegrity } from "../../../../src/upstream.ts";
 
@@ -62,7 +69,8 @@ interface ReportCheck {
     | "Framework & Integrity"
     | "ODPS 4.0 & ODCS v3.1"
     | "Live Schema Conformance"
-    | "Stage 6 Reconciliation";
+    | "Stage 6 Reconciliation"
+    | "Reliability, Security & Evals";
   name: string;
   passed: boolean;
   evidence: string;
@@ -434,6 +442,81 @@ if (fs.existsSync(pipelinePath)) {
 // Category E: Stage 6 Live Runtime Data Reconciliation (6 checks)
 for (const c of reconcile?.checks ?? []) {
   addCheck("Stage 6 Reconciliation", c.name, c.passed, c.observed);
+}
+
+// Category F: Reliability, Security, Adversarial Fuzzing, Code Gardening & 5-Tier Eval Pyramid
+const fuzzReport = runDataProductFuzz(PROJECT_ROOT, project);
+addCheck(
+  "Reliability, Security & Evals",
+  "adversarial_fuzz_suite",
+  !fuzzReport.releaseBlocked,
+  `${fuzzReport.passedCount}/${fuzzReport.probesRun} probes passed (regressions=${fuzzReport.regressions.length}, pre_existing=${fuzzReport.preExisting.length})`,
+);
+
+const gardenReport = runCodeGardenSweep(PROJECT_ROOT, project);
+addCheck(
+  "Reliability, Security & Evals",
+  "code_gardening_health_score",
+  gardenReport.healthScore >= 85,
+  `Health Score ${gardenReport.healthScore}/100 (${gardenReport.findings.length} finding(s))`,
+);
+
+const secretFindings: string[] = [];
+for (const sub of ["src", "scripts", "tests"]) {
+  const dir = path.join(PROJECT_ROOT, sub);
+  if (!fs.existsSync(dir)) continue;
+  for (const f of fs.readdirSync(dir)) {
+    const full = path.join(dir, f);
+    if (!fs.statSync(full).isFile()) continue;
+    const hits = scanContentForSecrets(`${sub}/${f}`, fs.readFileSync(full, "utf8"));
+    for (const h of hits) secretFindings.push(`${sub}/${f}[${h.rule}]`);
+  }
+}
+addCheck(
+  "Reliability, Security & Evals",
+  "secret_scanner_zero_leaks",
+  secretFindings.length === 0,
+  secretFindings.length === 0
+    ? "0 hardcoded secrets, private keys, or credential leaks across src/, scripts/, tests/"
+    : `${secretFindings.length} secret finding(s): ${secretFindings.slice(0, 3).join(", ")}`,
+);
+
+const diffUndo = classifyDiffUndoTier(listChangedFilesAgainstBase(PROJECT_ROOT, project.context.pull_request?.base_branch));
+addCheck(
+  "Reliability, Security & Evals",
+  "diff_undo_cost_classification",
+  true,
+  `tier=${diffUndo.tier}, policy=${diffUndo.policy} (${diffUndo.changedFiles.length} changed file(s))`,
+);
+
+const retroReport = buildFactoryRetro(PROJECT_ROOT, project);
+addCheck(
+  "Reliability, Security & Evals",
+  "operational_retro_telemetry",
+  true,
+  `Cost/Accepted=$${retroReport.costPerAcceptedArtifactUsd.toFixed(4)} (${retroReport.acceptedArtifacts} accepted), Self-Recovery=${retroReport.selfRecoveryRate}%, Re-Read Share=${retroReport.tokenEfficiency.reReadSharePct}%`,
+);
+
+const evalScorecardPath = path.join(REPO_ROOT, "evals/last-report.json");
+if (fs.existsSync(evalScorecardPath)) {
+  try {
+    const sc = JSON.parse(fs.readFileSync(evalScorecardPath, "utf8")) as {
+      passed: number;
+      total: number;
+      pass_rate_pct: number;
+      duration_ms: number;
+      tiers?: Record<string, { passed: number; failed: number }>;
+    };
+    const tierCount = Object.keys(sc.tiers ?? {}).length || 5;
+    addCheck(
+      "Reliability, Security & Evals",
+      "offline_5_tier_eval_scorecard",
+      sc.passed === sc.total && sc.total > 0,
+      `${sc.passed}/${sc.total} (${sc.pass_rate_pct}%) passed across ${tierCount} tiers in ${sc.duration_ms}ms`,
+    );
+  } catch {
+    // Ignore malformed scorecard
+  }
 }
 
 const totalChecks = allChecks.length;

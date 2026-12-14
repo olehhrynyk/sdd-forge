@@ -1,13 +1,13 @@
 # SDD Delivery, Data Product & Governance Report: Customer Orders Daily Mart (Live Agent From-Scratch Demo)
 
-> Generated: `2026-12-14T13:30:41.501Z` | Initiative: `customer-orders-local` | Spec Version: `spec-v1` | Partition: `2026-12-09`
+> Generated: `2026-12-14T18:03:12.957Z` | Initiative: `customer-orders-local` | Spec Version: `spec-v1` | Partition: `2026-12-09`
 
 ## 1. Executive Summary
 
 | Metric | Value |
 |---|---|
 | **Current Stage** | `done` (`completed`) |
-| **Total Verification Checks** | **20/20 PASS** across 5 categories |
+| **Total Verification Checks** | **26/26 PASS** across 6 categories |
 | **Stage 6 Live Reconciliation** | 6/6 PASS |
 | **ODPS 4.0 + ODCS v3.1 Contract** | PASS (`customer-orders-local-v1` / `odcs-customer-orders-local-001`) |
 | **Governance Profile** | `strict` |
@@ -17,7 +17,7 @@
 | **Compiled Native Artifacts** | 116 generator-owned files |
 | **Vertical-Slice Tasks Delivered** | 6/6 (6 DAG waves) |
 | **Actual Execution Spend** | **$0.4500** (642,420 tokens — `live`; budget utilization 237.9% of 270,000) |
-| **Ref. Live LLM Estimate** | Full SDD run ~**$2.5737** (258,216 tok) · Tier 1 Amendment ~**$0.0616** (11,739 tok) |
+| **Ref. Live LLM Estimate** | Full SDD run ~**$2.5809** (259,162 tok) · Tier 1 Amendment ~**$0.0617** (11,778 tok) |
 | **Materialized Revenue (2026-12-09)** | Gross $262.00 / Discount $42.00 / **Net $225.00** (4 orders, 1 orphan retained) |
 
 ## 1b. Execution Cost, Token Spend & Budget Analysis
@@ -40,15 +40,15 @@
 
 | Stage | Role | Resolved Model | Est. Input | Est. Output | Est. Cost (USD) |
 |---|---|---|---:|---:|---:|
-| Stage 0b Discovery | `explainer` | `sonnet` | 20,546 | 1,600 | $0.0856 |
-| Stage 1 Requirements | `interviewer` | `opus` | 22,014 | 1,800 | $0.4652 |
-| Stage 2 Specification | `spec_author` | `opus` | 26,417 | 2,600 | $0.5913 |
-| Stage 3 Planning (DAG) | `planner` | `opus` | 22,014 | 1,800 | $0.4652 |
-| Stage 4 Implementation (6 slices) | `implementer` | `sonnet` | 105,667 | 13,200 | $0.5150 |
-| Stage 5 Review (Standards) | `reviewer_standards` | `sonnet` | 19,079 | 1,200 | $0.0752 |
-| Stage 5 Review (Spec Fidelity) | `reviewer_spec` | `opus` | 19,079 | 1,200 | $0.3762 |
-| **Total Full SDD Run** | — | — | — | **258,216 tok** | **$2.5737** |
-| **Tier 1 Amendment (with Spec Slicer)** | `implementer` | — | — | **11,739 tok** | **$0.0616** |
+| Stage 0b Discovery | `explainer` | `sonnet` | 20,629 | 1,600 | $0.0859 |
+| Stage 1 Requirements | `interviewer` | `opus` | 22,103 | 1,800 | $0.4665 |
+| Stage 2 Specification | `spec_author` | `opus` | 26,523 | 2,600 | $0.5928 |
+| Stage 3 Planning (DAG) | `planner` | `opus` | 22,103 | 1,800 | $0.4665 |
+| Stage 4 Implementation (6 slices) | `implementer` | `sonnet` | 106,092 | 13,200 | $0.5163 |
+| Stage 5 Review (Standards) | `reviewer_standards` | `sonnet` | 19,156 | 1,200 | $0.0755 |
+| Stage 5 Review (Spec Fidelity) | `reviewer_spec` | `opus` | 19,156 | 1,200 | $0.3773 |
+| **Total Full SDD Run** | — | — | — | **259,162 tok** | **$2.5809** |
+| **Tier 1 Amendment (with Spec Slicer)** | `implementer` | — | — | **11,778 tok** | **$0.0617** |
 
 ## 2. Data Product Profile (ODPS 4.0 + ODCS v3.1)
 
@@ -102,7 +102,7 @@
 | `library` | `uniqueness` | `error` | `duplicateValues({"property":"order_id"}) == 0` |
 | `sql` | `validity` | `error` | `SELECT COUNT(*) FROM mart_customer_orders_daily WHERE order_id IS NULL OR net_revenue_cents < 0 OR discount_cents IS NULL` |
 
-## 3. Extensive Verification & Governance Checks Ledger (20/20 PASS)
+## 3. Extensive Verification & Governance Checks Ledger (26/26 PASS)
 
 | Check ID | Category | Check Name | Verdict | Observed Evidence |
 |---|---|---|---|---|
@@ -126,6 +126,12 @@
 | `CHK-18` | Stage 6 Reconciliation | `data_quality_assertions` | **PASS** | violations=0 |
 | `CHK-19` | Stage 6 Reconciliation | `sla_runtime_conformance` | **PASS** | duration_ms=5 <= sla_ms=300000 |
 | `CHK-20` | Stage 6 Reconciliation | `volume_anomaly_detection` | **PASS** | rows=4 within [1, 10000] |
+| `CHK-21` | Reliability, Security & Evals | `adversarial_fuzz_suite` | **PASS** | 8/8 probes passed (regressions=0, pre_existing=0) |
+| `CHK-22` | Reliability, Security & Evals | `code_gardening_health_score` | **PASS** | Health Score 100/100 (0 finding(s)) |
+| `CHK-23` | Reliability, Security & Evals | `secret_scanner_zero_leaks` | **PASS** | 0 hardcoded secrets, private keys, or credential leaks across src/, scripts/, tests/ |
+| `CHK-24` | Reliability, Security & Evals | `diff_undo_cost_classification` | **PASS** | tier=CLEANUP_UNDO, policy=green_tests_and_independent_reviewer (2 changed file(s)) |
+| `CHK-25` | Reliability, Security & Evals | `operational_retro_telemetry` | **PASS** | Cost/Accepted=$0.0750 (6 accepted), Self-Recovery=100%, Re-Read Share=97.7% |
+| `CHK-26` | Reliability, Security & Evals | `offline_5_tier_eval_scorecard` | **PASS** | 96/96 (100%) passed across 5 tiers in 574ms |
 
 ## 4. Governance Gates & Human Sign-Offs
 

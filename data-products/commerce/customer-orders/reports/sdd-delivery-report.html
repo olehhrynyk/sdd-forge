@@ -126,7 +126,7 @@
         <span>Spec Version: <code>spec-v1</code></span>
         <span>Partition: <code>2026-12-09</code></span>
         <span>Stage: <span class="badge badge-info">done (completed)</span></span>
-        <span>Generated: <code>2026-12-14T13:30:41.501Z</code></span>
+        <span>Generated: <code>2026-12-14T18:03:12.957Z</code></span>
       </div>
       <div class="pill-row">
         <span class="badge badge-info">Governance: strict</span>
@@ -140,8 +140,8 @@
     <div class="kpis">
       <div class="kpi">
         <div class="kpi-label">Total Verification Checks</div>
-        <div class="kpi-value" style="color: var(--ok)">20/20 PASS</div>
-        <div class="kpi-sub">5 categories verified live</div>
+        <div class="kpi-value" style="color: var(--ok)">26/26 PASS</div>
+        <div class="kpi-sub">6 categories verified live</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">ODPS + ODCS Contract</div>
@@ -161,7 +161,7 @@
       <div class="kpi">
         <div class="kpi-label">Execution Cost &amp; Tokens</div>
         <div class="kpi-value" style="color: var(--accent)">$0.4500</div>
-        <div class="kpi-sub">642,420 tok (live) &middot; Live est. ~$2.5737</div>
+        <div class="kpi-sub">642,420 tok (live) &middot; Live est. ~$2.5809</div>
       </div>
     </div>
 
@@ -180,8 +180,8 @@
         </div>
         <div class="dp-card">
           <div class="dp-card-title">Reference Live LLM Estimate</div>
-          <div>Full run: <strong>~$2.5737</strong> (258,216 tok)</div>
-          <div class="kpi-sub">Tier 1 Amendment (with Spec Slicer): <strong>~$0.0616</strong> (11,739 tok)</div>
+          <div>Full run: <strong>~$2.5809</strong> (259,162 tok)</div>
+          <div class="kpi-sub">Tier 1 Amendment (with Spec Slicer): <strong>~$0.0617</strong> (11,778 tok)</div>
         </div>
       </div>
       <h3>Actual Spend by Role &amp; Model</h3>
@@ -253,51 +253,51 @@
                 <td>Stage 0b Discovery</td>
                 <td><code>explainer</code></td>
                 <td><code>sonnet</code></td>
-                <td class="num">20,546</td>
+                <td class="num">20,629</td>
                 <td class="num">1,600</td>
-                <td class="num"><code>$0.0856</code></td>
+                <td class="num"><code>$0.0859</code></td>
               </tr><tr>
                 <td>Stage 1 Requirements</td>
                 <td><code>interviewer</code></td>
                 <td><code>opus</code></td>
-                <td class="num">22,014</td>
+                <td class="num">22,103</td>
                 <td class="num">1,800</td>
-                <td class="num"><code>$0.4652</code></td>
+                <td class="num"><code>$0.4665</code></td>
               </tr><tr>
                 <td>Stage 2 Specification</td>
                 <td><code>spec_author</code></td>
                 <td><code>opus</code></td>
-                <td class="num">26,417</td>
+                <td class="num">26,523</td>
                 <td class="num">2,600</td>
-                <td class="num"><code>$0.5913</code></td>
+                <td class="num"><code>$0.5928</code></td>
               </tr><tr>
                 <td>Stage 3 Planning (DAG)</td>
                 <td><code>planner</code></td>
                 <td><code>opus</code></td>
-                <td class="num">22,014</td>
+                <td class="num">22,103</td>
                 <td class="num">1,800</td>
-                <td class="num"><code>$0.4652</code></td>
+                <td class="num"><code>$0.4665</code></td>
               </tr><tr>
                 <td>Stage 4 Implementation (6 slices)</td>
                 <td><code>implementer</code></td>
                 <td><code>sonnet</code></td>
-                <td class="num">105,667</td>
+                <td class="num">106,092</td>
                 <td class="num">13,200</td>
-                <td class="num"><code>$0.5150</code></td>
+                <td class="num"><code>$0.5163</code></td>
               </tr><tr>
                 <td>Stage 5 Review (Standards)</td>
                 <td><code>reviewer_standards</code></td>
                 <td><code>sonnet</code></td>
-                <td class="num">19,079</td>
+                <td class="num">19,156</td>
                 <td class="num">1,200</td>
-                <td class="num"><code>$0.0752</code></td>
+                <td class="num"><code>$0.0755</code></td>
               </tr><tr>
                 <td>Stage 5 Review (Spec Fidelity)</td>
                 <td><code>reviewer_spec</code></td>
                 <td><code>opus</code></td>
-                <td class="num">19,079</td>
+                <td class="num">19,156</td>
                 <td class="num">1,200</td>
-                <td class="num"><code>$0.3762</code></td>
+                <td class="num"><code>$0.3773</code></td>
               </tr>
         </tbody>
       </table>
@@ -397,7 +397,7 @@
     </section>
 
     <section>
-      <h2>2. Extensive Verification &amp; Governance Checks Ledger <span class="badge badge-ok">20/20 PASS</span></h2>
+      <h2>2. Extensive Verification &amp; Governance Checks Ledger <span class="badge badge-ok">26/26 PASS</span></h2>
       <table>
         <thead><tr><th>ID</th><th>Category</th><th>Check</th><th>Verdict</th><th>Observed Evidence</th></tr></thead>
         <tbody>
@@ -521,6 +521,42 @@
                 <td><code>volume_anomaly_detection</code></td>
                 <td><span class="badge badge-ok">PASS</span></td>
                 <td><code>rows=4 within [1, 10000]</code></td>
+              </tr><tr>
+                <td><code>CHK-21</code></td>
+                <td><span class="badge badge-info">Reliability, Security &amp; Evals</span></td>
+                <td><code>adversarial_fuzz_suite</code></td>
+                <td><span class="badge badge-ok">PASS</span></td>
+                <td><code>8/8 probes passed (regressions=0, pre_existing=0)</code></td>
+              </tr><tr>
+                <td><code>CHK-22</code></td>
+                <td><span class="badge badge-info">Reliability, Security &amp; Evals</span></td>
+                <td><code>code_gardening_health_score</code></td>
+                <td><span class="badge badge-ok">PASS</span></td>
+                <td><code>Health Score 100/100 (0 finding(s))</code></td>
+              </tr><tr>
+                <td><code>CHK-23</code></td>
+                <td><span class="badge badge-info">Reliability, Security &amp; Evals</span></td>
+                <td><code>secret_scanner_zero_leaks</code></td>
+                <td><span class="badge badge-ok">PASS</span></td>
+                <td><code>0 hardcoded secrets, private keys, or credential leaks across src/, scripts/, tests/</code></td>
+              </tr><tr>
+                <td><code>CHK-24</code></td>
+                <td><span class="badge badge-info">Reliability, Security &amp; Evals</span></td>
+                <td><code>diff_undo_cost_classification</code></td>
+                <td><span class="badge badge-ok">PASS</span></td>
+                <td><code>tier=CLEANUP_UNDO, policy=green_tests_and_independent_reviewer (2 changed file(s))</code></td>
+              </tr><tr>
+                <td><code>CHK-25</code></td>
+                <td><span class="badge badge-info">Reliability, Security &amp; Evals</span></td>
+                <td><code>operational_retro_telemetry</code></td>
+                <td><span class="badge badge-ok">PASS</span></td>
+                <td><code>Cost/Accepted=$0.0750 (6 accepted), Self-Recovery=100%, Re-Read Share=97.7%</code></td>
+              </tr><tr>
+                <td><code>CHK-26</code></td>
+                <td><span class="badge badge-info">Reliability, Security &amp; Evals</span></td>
+                <td><code>offline_5_tier_eval_scorecard</code></td>
+                <td><span class="badge badge-ok">PASS</span></td>
+                <td><code>96/96 (100%) passed across 5 tiers in 574ms</code></td>
               </tr>
         </tbody>
       </table>
