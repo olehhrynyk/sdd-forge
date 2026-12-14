@@ -78,7 +78,7 @@ stack:
 
 # Optional Agent Factory safety budgets & isolation
 factory:
-  driver: "claude-cli"            # claude-cli | codex-cli | in-session | mock
+  driver: "claude-cli"            # claude-cli | codex-cli | antigravity-cli | openhands | in-session | mock
   max_parallel_workers: 3         # Cap concurrent tasks per DAG wave
   worktree_isolation: true        # Isolated git worktree per parallel worker
   max_fix_cycles: 3               # Circuit breaker for Stage 5 <-> Stage 4 fix loop

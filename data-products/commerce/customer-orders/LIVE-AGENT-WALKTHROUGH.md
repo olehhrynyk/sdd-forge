@@ -20,7 +20,7 @@ This keeps only `.sdd/config.yaml`, guardrails, scripts, compiled agent skills/h
 ### Pure SDD Mode vs. Optional Agent Factory Mode
 - **Pure SDD (default, `stack.factory: none`)**: Walk through Stages -1 → 6 below one slash command at a time for full manual control.
 - **In-Session Agent Factory (`bun run sdd:stack -- --factory in-session`)**: Prompt `/sdd-factory` (or `$sdd-factory`) so the agent orchestrates stages and parallel task waves automatically using upstream `implement-spec`, pausing cleanly at every Human Gate (Gates 2–6).
-- **Headless CLI Factory (`bun run sdd:stack -- --factory headless`)**: Drive the full loop from the terminal via `bun run sdd:factory -- run --driver claude-cli --rung draft` (or `codex-cli` / `openhands` / `mock`). Under `--rung draft`, the Factory completes all reversible work, generates a 4-box **Human Approval Evidence Package** (`.sdd/audit/approval-package-gate_6_promote.md`), and parks once before PR merge; resume with `bun run sdd:factory -- resume --approve <gate_id> --actor "<name>"`.
+- **Headless CLI Factory (`bun run sdd:stack -- --factory headless`)**: Drive the full loop from the terminal via `bun run sdd:factory -- run --driver claude-cli --rung draft` (or `codex-cli` / `antigravity-cli` / `openhands` / `mock`). Under `--rung draft`, the Factory completes all reversible work, generates a 4-box **Human Approval Evidence Package** (`.sdd/audit/approval-package-gate_6_promote.md`), and parks once before PR merge; resume with `bun run sdd:factory -- resume --approve <gate_id> --actor "<name>"`.
 
 ---
 

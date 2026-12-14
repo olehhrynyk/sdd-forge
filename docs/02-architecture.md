@@ -8,11 +8,11 @@ This document is the canonical blueprint for the **Pluggable Spec-Driven Develop
 
 1. **Specs & Governance as Code; Orchestration as a Plugin**
    - The framework's real value is the **canonical `.sdd/` state machine, deterministic gatekeepers, Domain Packs, ODPS/ODCS contracts, and audit trail** — not vendor-locked orchestration boilerplate.
-   - Keep a zero-dependency local Bun runner (`factory.runner: local`) as the default for instant laptop demos and CI, while compiling natively to production-grade OSS orchestrators (**Kestra**, **OpenAI Symphony**) and sandboxed harnesses (**OpenHands**, **Claude Code**, **Codex**).
+   - Keep a zero-dependency local Bun runner (`factory.runner: local`) as the default for instant laptop demos and CI, while compiling natively to production-grade OSS orchestrators (**Kestra**, **OpenAI Symphony**) and sandboxed harnesses (**OpenHands**, **Claude Code**, **Codex**, **Google Antigravity CLI**).
 2. **Mechanical Guardrails Before LLM Judgment; LLM Judgment Before Human Interruption**
    - Deterministic scripts (`sdd check --stage ...`, `PreToolUse` hooks, SQL/DDL static checks, ODPS 4.0 / ODCS v3.1 validators, SHA-256 upstream lock checks) catch structural, PII, secret, and drift errors for **$0.00** before spending LLM tokens or pausing a human reviewer.
 3. **Separation of Powers (Cross-Driver Independence)**
-   - The agent that authors a spec or code slice should never be the sole judge of its own work. Independent **read-only reviewers** (`stage_reviewer`, `reviewer_standards`, `reviewer_spec`) and **verification-only Stage 6 verifiers** (`verifier`) can run on a completely different model/driver (e.g., `claude-cli` authoring + `codex-cli` or `openhands` auditing) with structured JSON verdicts.
+   - The agent that authors a spec or code slice should never be the sole judge of its own work. Independent **read-only reviewers** (`stage_reviewer`, `reviewer_standards`, `reviewer_spec`) and **verification-only Stage 6 verifiers** (`verifier`) can run on a completely different model/driver (e.g., `claude-cli` authoring + `codex-cli`, `antigravity-cli`, or `openhands` auditing) with structured JSON verdicts.
 4. **Sparse Context Pointers & Task-Scoped Slicing**
    - Never stuff entire specs or repositories into worker prompts. Workers receive sparse pointers into `.sdd/context.yaml`, task-scoped `REQ-*` spec slices (`src/spec-slicer.ts`, >70% token reduction on large specs), and structural navigation via a pluggable **Data Product Context Graph MCP** (`codegraph` default, `graphify`, or bundled zero-dep `builtin`).
 5. **Zero-Trust PII & Secret Hygiene by Construction**
@@ -52,7 +52,7 @@ flowchart TB
     subgraph L4 ["Layer 4: Optional Agent Factory & Pluggable Runners (src/factory/)"]
         SM["Deterministic State Machine\n(planNextFactoryAction: pure function over context.yaml)"]
         RUNNERS["Orchestrator Runners\nlocal (default) | kestra | symphony"]
-        DRIVERS["Pluggable Worker Drivers\nclaude-cli | codex-cli | openhands | mock"]
+        DRIVERS["Pluggable Worker Drivers\nclaude-cli | codex-cli | antigravity-cli | openhands | mock"]
         VCS["Pluggable VCS / PR Adapter\nlocal-git (default) | github | gitlab (cli or mcp)"]
     end
 
@@ -171,7 +171,7 @@ flowchart TD
 | **Agent Runtimes** | `all` (`claude-code`, `codex`) | Claude Code, OpenAI Codex *(extensible via `adapters/runtimes/*.yaml`)* | `stack.runtimes`, `adapters.runtimes` |
 | **Spec Engines** | `all` (`openspec`, `github-speckit`, `kiro`) | Native `.sdd/`, OpenSpec, GitHub Spec Kit, Kiro | `stack.spec_engines`, `adapters.spec_engine` |
 | **Domain Packs** | `data-engineering` | `data-engineering`, `open-data-product` (ODPS 4.0 + ODCS v3.1), `backend-api` | `domain_packs` in `.sdd/config.yaml` |
-| **Worker Drivers** | `mock` *(CLI override per role)* | `claude-cli`, `codex-cli`, `openhands` (HTTP Agent Server or headless CLI, any LiteLLM/Ollama model), `mock` | `factory.driver`, `factory.role_drivers`, `--driver`, `--reviewer-driver`, `--answerer-driver`, `--verifier-driver` |
+| **Worker Drivers** | `mock` *(CLI override per role)* | `claude-cli`, `codex-cli`, `antigravity-cli` (official unmodified `agy -p` CLI, `--sandbox` for readonly/verify), `openhands` (HTTP Agent Server or headless CLI, any LiteLLM/Ollama model), `mock` | `factory.driver`, `factory.role_drivers`, `--driver`, `--reviewer-driver`, `--answerer-driver`, `--verifier-driver` |
 | **Orchestrator Runners** | **`local`** *(zero Docker)* | `local` (built-in Bun loop), `kestra` (`.kestra/sdd-factory.yaml` + `infra/kestra-openhands/`), `symphony` (`WORKFLOW.md`), `all` | `factory.runner`, `--factory-runner` |
 | **VCS / Pull Requests** | `local-git` (`cli`) | `local-git`, `github`, `gitlab`, `disabled` over `cli` or `mcp` (`git-pr-mcp.ts` / external MCP) | `factory.vcs`, `--vcs`, `--vcs-transport` |
 | **Context Graph** | `codegraph` *(auto-fallback `builtin`)* | `codegraph`, `graphify`, `builtin` (bundled `context-graph-mcp.ts`), `none` | `context_graph.provider`, `--context-graph` |

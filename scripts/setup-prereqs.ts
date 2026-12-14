@@ -102,7 +102,18 @@ const PREREQS: PrereqSpec[] = [
       linux: ["npm", "install", "-g", "@openai/codex"],
       fallbackNote: "npm install -g @openai/codex",
     },
-    fallbackWhenMissing: "Single-driver claude-cli or offline mock still works",
+    fallbackWhenMissing: "Single-driver claude-cli, antigravity-cli, or offline mock still works",
+  },
+  {
+    id: "agy",
+    category: "agent",
+    label: "Google Antigravity CLI (antigravity-cli driver)",
+    required: false,
+    checkCmd: ["bash", "-lc", "command -v agy >/dev/null && echo 'agy installed'"],
+    installCmds: {
+      fallbackNote: "Install Antigravity CLI from https://antigravity.google/docs/cli/reference.md",
+    },
+    fallbackWhenMissing: "claude-cli, codex-cli, openhands, and offline mock drivers still work",
   },
   {
     id: "openhands",

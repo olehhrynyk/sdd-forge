@@ -59,7 +59,7 @@ stack:
 
 # Optional Agent Factory layer settings (active when stack.factory != "none")
 factory:
-  driver: "mock"        # mock | claude-cli | codex-cli | in-session
+  driver: "mock"        # mock | claude-cli | codex-cli | antigravity-cli | openhands | in-session
   max_parallel_workers: 3
   worktree_isolation: true
   max_fix_cycles: 3

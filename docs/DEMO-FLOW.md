@@ -38,7 +38,7 @@ That is **intentional governance enforcement**:
 - In the **offline script** (`bun run demo:factory`), those human approvals are simulated automatically so you can watch the full pause → approve → resume lifecycle in one command.
 - In a **live Factory run** (`bun run factory run`), the CLI exits cleanly at each pause and waits for an authorized reviewer to resume it with:
   ```bash
-  bun run factory resume -- --approve <gate_id> --actor "<reviewer-name>" --driver <claude-cli|codex-cli>
+  bun run factory resume -- --approve <gate_id> --actor "<reviewer-name>" --driver <claude-cli|codex-cli|antigravity-cli|openhands>
   ```
 
 ---
@@ -104,7 +104,7 @@ bun run report -- --dag
 bun run check:all
 ```
 
-### 2B. Live LLM Headless Factory (Claude CLI / Codex CLI) — Full Step-by-Step
+### 2B. Live LLM Headless Factory (Claude CLI / Codex CLI / Antigravity CLI) — Full Step-by-Step
 
 ```bash
 # 1. Start from a clean blank slate and opt into the Headless Factory layer
@@ -112,10 +112,10 @@ bun run demo:blank
 bun run stack -- --factory headless
 
 # 2. Preview estimated remaining tokens & USD cost BEFORE spending anything
-bun run estimate -- --driver claude-cli     # or --driver codex-cli
+bun run estimate -- --driver claude-cli       # or --driver codex-cli | antigravity-cli | openhands
 
 # 3. Start the Factory (prints pre-flight estimate and asks `Proceed? [y/N]`; pass -y / --yes to auto-approve)
-bun run factory run -- --driver claude-cli
+bun run factory run -- --driver claude-cli    # or --driver antigravity-cli (official unmodified `agy -p`)
 ```
 
 At each **Human Gate pause**, review the generated artifacts (`.sdd/context.yaml`, `spec.md`, `tasks.md`, diff, or report) and resume with:
@@ -187,6 +187,16 @@ bun run factory run -- \
   --review-phases \
   --qa-mode agent-then-human \
   --answerer-driver codex-cli \
+  --reviewer-driver codex-cli \
+  --verifier-driver codex-cli \
+  --yes
+# Option D: Cross-vendor mix with Google Antigravity CLI (`agy -p`, ToS Clause 6 compliant)
+# Antigravity authors & implements while Codex independently audits and verifies (or vice versa)
+bun run factory run -- \
+  --driver antigravity-cli \
+  --preset demo \
+  --rung draft \
+  --review-phases \
   --reviewer-driver codex-cli \
   --verifier-driver codex-cli \
   --yes

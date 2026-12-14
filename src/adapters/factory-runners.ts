@@ -23,7 +23,10 @@ function emitKestraFlow(project: LoadedProject): EmittedFile {
   const projectId = slugifyId(project.config.project.id);
   const rawDriver = project.config.factory?.driver;
   const defaultDriver =
-    rawDriver === "openhands" || rawDriver === "codex-cli" || rawDriver === "claude-cli"
+    rawDriver === "openhands" ||
+    rawDriver === "codex-cli" ||
+    rawDriver === "claude-cli" ||
+    rawDriver === "antigravity-cli"
       ? rawDriver
       : "openhands";
   const reviewerDriver = project.config.factory?.role_drivers?.stage_reviewer ?? "openhands";
@@ -50,7 +53,7 @@ description: >-
   Pluggable SDD Agent Factory for ${project.config.project.name}.
   Runs canonical Discovery -> Requirements Q&A -> Spec (ODPS/ODCS) -> Plan DAG ->
   Parallel Codegen -> Two-Axis Review/Fix -> Independent Verify -> ADRs/Solution Arch -> PR Merge.
-  Supports OpenHands (sandboxed, model-agnostic) as well as Claude Code and Codex CLI drivers.
+  Supports OpenHands (sandboxed, model-agnostic) as well as Claude Code, Codex, and Antigravity CLI drivers.
 
 inputs:
   - id: initiative_id
@@ -62,19 +65,19 @@ inputs:
     defaults: "${project.context.initiative.title.replace(/"/g, '\\"')}"
   - id: driver
     type: SELECT
-    values: ["openhands", "claude-cli", "codex-cli", "mock"]
+    values: ["openhands", "claude-cli", "codex-cli", "antigravity-cli", "mock"]
     defaults: "${defaultDriver}"
   - id: reviewer_driver
     type: SELECT
-    values: ["openhands", "codex-cli", "claude-cli", "mock"]
+    values: ["openhands", "codex-cli", "claude-cli", "antigravity-cli", "mock"]
     defaults: "${reviewerDriver}"
   - id: answerer_driver
     type: SELECT
-    values: ["openhands", "codex-cli", "claude-cli", "mock"]
+    values: ["openhands", "codex-cli", "claude-cli", "antigravity-cli", "mock"]
     defaults: "${answererDriver}"
   - id: verifier_driver
     type: SELECT
-    values: ["openhands", "codex-cli", "claude-cli", "mock"]
+    values: ["openhands", "codex-cli", "claude-cli", "antigravity-cli", "mock"]
     defaults: "${verifierDriver}"
   - id: openhands_model
     type: STRING

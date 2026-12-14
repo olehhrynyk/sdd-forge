@@ -90,16 +90,30 @@ export function resolveRoleModel(
   const policy = project.config.model_policy?.roles?.[role];
   const tier = presetRole?.tier ?? policy?.tier ?? presetSpec?.defaultTier ?? project.config.model_policy?.default_tier ?? "balanced";
   const effort = presetRole?.effort ?? policy?.effort ?? presetSpec?.defaultEffort ?? "medium";
-  const preferredRuntimeId = driverId === "codex-cli" ? "codex" : driverId === "claude-cli" ? "claude-code" : undefined;
+  const preferredRuntimeId =
+    driverId === "codex-cli"
+      ? "codex"
+      : driverId === "claude-cli"
+        ? "claude-code"
+        : driverId === "antigravity-cli"
+          ? "antigravity"
+          : undefined;
+  const matchedRuntime = preferredRuntimeId
+    ? project.runtimeAdapters.find((r) => r.id === preferredRuntimeId)
+    : undefined;
   const runtime =
-    (preferredRuntimeId ? project.runtimeAdapters.find((r) => r.id === preferredRuntimeId) : undefined) ??
-    project.runtimeAdapters[0];
+    matchedRuntime ?? (driverId === "antigravity-cli" ? undefined : project.runtimeAdapters[0]);
   const resolved = runtime?.model_tiers?.[tier];
-  const baseModel = resolved?.models ? resolved.models[0] : resolved?.model ?? tier;
+  const baseModel =
+    resolved?.models
+      ? resolved.models[0]
+      : resolved?.model ?? (driverId === "antigravity-cli" ? (tier === "fast" ? "gemini-2.5-flash" : "gemini-2.5-pro") : tier);
   const model =
     driverId === "openhands"
       ? (process.env.SDD_OPENHANDS_MODEL?.trim() || process.env.LLM_MODEL?.trim() || baseModel)
-      : baseModel;
+      : driverId === "antigravity-cli"
+        ? (process.env.SDD_ANTIGRAVITY_MODEL?.trim() || baseModel)
+        : baseModel;
   return { model, effort };
 }
 

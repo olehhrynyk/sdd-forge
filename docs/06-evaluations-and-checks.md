@@ -40,14 +40,14 @@ Zero LLM tokens. These checks block malformed artifacts, security leaks, and str
 
 ### Level 1 — Unit, Integration & Property-Based Test Suite (`bun test`, `$0.00`)
 
-Runs **155 tests across 29 files** (`1,047` assertions) covering both the framework core and the runnable Data Product:
+Runs **158 tests across 30 files** covering both the framework core and the runnable Data Product:
 
 - **Framework Core Suites (`tests/*.test.ts`):**
   - Compiler, sync engine, and stack pruning (`compiler.test.ts`, `factory-runners.test.ts`, `workspace-project.test.ts`)
   - Task-scoped spec slicer & line-budget guards (`spec-slicer-and-budget.test.ts`)
   - Local zero-dep MCP servers (`sqlite-readonly-mcp`, `git-pr-mcp`, `context-graph-mcp`) (`mcp-servers.test.ts`, `context-graph.test.ts`)
   - VCS branch/PR/review/merge workflow (`vcs-pr.test.ts`) & multi-initiative `Promise.all` isolation (`multi-initiative.test.ts`)
-  - Harness/Loop/Graph reliability & operations (`factory.test.ts`, `cross-driver-qa.test.ts`, `factory-reliability.test.ts`, `harness-loop-graph.test.ts`, `factory-operations.test.ts`, `openhands-driver.test.ts`, `cost-tracker.test.ts`, `factory-presets.test.ts`, `architecture-docs.test.ts`, `secret-scanner.test.ts`, `sql-check.test.ts`, `odps-pack.test.ts`)
+  - Harness/Loop/Graph reliability, drivers & operations (`factory.test.ts`, `cross-driver-qa.test.ts`, `factory-reliability.test.ts`, `harness-loop-graph.test.ts`, `factory-operations.test.ts`, `openhands-driver.test.ts`, `antigravity-driver.test.ts`, `cost-tracker.test.ts`, `factory-presets.test.ts`, `architecture-docs.test.ts`, `secret-scanner.test.ts`, `sql-check.test.ts`, `odps-pack.test.ts`)
 - **Data Product Vertical-Slice & Property-Based Suites (`data-products/**/tests/*.test.ts`):**
   - Focused seam TDD tests (`dedup-customers`, `build-customer-orders-daily`, `partition-replace`, `preflight`, `run-pipeline`, `sla-audit`)
   - **200-batch randomized property-based invariant fuzzing** proving grain uniqueness, double-run idempotency, NULL/clamp safety, and zero PII leakage.

@@ -43,7 +43,7 @@ export function getModelPricing(model: string): ModelPricing {
   if (norm.includes("haiku")) return MODEL_PRICING_PER_1M["claude-haiku-4-5"];
   if (norm.includes("gpt-5")) return MODEL_PRICING_PER_1M["gpt-5.4"];
   if (norm.includes("gemini-2.5-flash")) return MODEL_PRICING_PER_1M["gemini-2.5-flash"];
-  if (norm.includes("gemini")) return MODEL_PRICING_PER_1M["gemini-2.5-pro"];
+  if (norm.includes("gemini") || norm.includes("antigravity")) return MODEL_PRICING_PER_1M["gemini-2.5-pro"];
   // Conservative default balanced-tier rate
   return { inputPer1M: 3.0, outputPer1M: 15.0, cacheReadPer1M: 0.3 };
 }
@@ -382,6 +382,10 @@ function resolveDriverModel(
     const envModel = process.env.SDD_OPENHANDS_MODEL?.trim() || process.env.LLM_MODEL?.trim();
     if (envModel) return envModel;
   }
+  if (driverId === "antigravity-cli") {
+    const envModel = process.env.SDD_ANTIGRAVITY_MODEL?.trim();
+    if (envModel) return envModel;
+  }
   const presetSpec = getFactoryPreset(presetOverride ?? project.config.factory?.preset);
   const policy = project.config.model_policy?.roles?.[role];
   const tier =
@@ -390,12 +394,19 @@ function resolveDriverModel(
     presetSpec?.defaultTier ??
     project.config.model_policy?.default_tier ??
     "balanced";
-  const preferredRuntimeId = driverId === "codex-cli" ? "codex" : "claude-code";
+  const preferredRuntimeId =
+    driverId === "codex-cli"
+      ? "codex"
+      : driverId === "antigravity-cli"
+        ? "antigravity"
+        : "claude-code";
+  const matchedRuntime = project.runtimeAdapters.find((r) => r.id === preferredRuntimeId);
   const runtime =
-    project.runtimeAdapters.find((r) => r.id === preferredRuntimeId) ?? project.runtimeAdapters[0];
+    matchedRuntime ?? (driverId === "antigravity-cli" ? undefined : project.runtimeAdapters[0]);
   const resolved = runtime?.model_tiers?.[tier];
   if (resolved?.models && resolved.models.length > 0) return resolved.models[0];
   if (resolved?.model) return resolved.model;
+  if (driverId === "antigravity-cli") return tier === "fast" ? "gemini-2.5-flash" : "gemini-2.5-pro";
   return driverId === "codex-cli" ? "gpt-5.4" : "claude-sonnet-4-6";
 }
 
@@ -408,7 +419,11 @@ export function estimateRemainingRunCost(
   driverId: string,
   presetOverride?: FactoryPresetId,
 ): CommandCostEstimate {
-  const isPaidLlm = driverId === "claude-cli" || driverId === "codex-cli" || driverId === "openhands";
+  const isPaidLlm =
+    driverId === "claude-cli" ||
+    driverId === "codex-cli" ||
+    driverId === "antigravity-cli" ||
+    driverId === "openhands";
   const currentStage = project.context.stage?.current ?? "discovery";
   const stageIdx = Math.max(0, STAGE_ORDER.indexOf(currentStage));
 

@@ -53,7 +53,7 @@ Synthesized from:
 | **Agent Runtimes** | `all` | Claude Code (`.claude/`, `CLAUDE.md`, `.mcp.json`), OpenAI Codex (`.agents/`, `AGENTS.md`) | [adapters/runtimes/](adapters/runtimes/) & [src/adapters/runtimes.ts](src/adapters/runtimes.ts) |
 | **Spec Engines** | `all` | Native `.sdd/`, OpenSpec (`openspec/`), GitHub Spec Kit (`.specify/`, `specs/`), Kiro (`.kiro/`) | [adapters/spec-engines/](adapters/spec-engines/) & [src/adapters/spec-engines.ts](src/adapters/spec-engines.ts) |
 | **Domain Packs** | `data-engineering` | **Data Engineering** (`data-engineering`), **Backend API** (`backend-api`), **Open Data Product** (`open-data-product`, ODPS 4.0 + ODCS v3.1) | [skills/packs/](skills/packs/) |
-| **Agent Factory & Drivers** | `none` *(opt-in)* | Modes: `none` \| `in-session` \| `headless` \| `all`; Drivers: `claude-cli` \| `codex-cli` \| `openhands` \| `mock` | [src/factory/](src/factory/) & [src/factory/drivers/index.ts](src/factory/drivers/index.ts) |
+| **Agent Factory & Drivers** | `none` *(opt-in)* | Modes: `none` \| `in-session` \| `headless` \| `all`; Drivers: `claude-cli` \| `codex-cli` \| `antigravity-cli` \| `openhands` \| `mock` | [src/factory/](src/factory/) & [src/factory/drivers/index.ts](src/factory/drivers/index.ts) |
 | **Orchestrator Runners** | **`local`** *(zero Docker)* | `local` (Bun), `kestra` (`.kestra/sdd-factory.yaml` + [infra/kestra-openhands/](infra/kestra-openhands/)), `symphony` (`WORKFLOW.md`) | [src/adapters/factory-runners.ts](src/adapters/factory-runners.ts) |
 | **VCS / Pull Requests** | `local-git` (`cli`) | `local-git`, `github`, `gitlab`, `disabled` over `cli` or `mcp` | [src/factory/vcs/index.ts](src/factory/vcs/index.ts) & [scripts/mcp/git-pr-mcp.ts](scripts/mcp/git-pr-mcp.ts) |
 | **Context Graph** | `codegraph` *(auto-fallback `builtin`)* | `codegraph`, `graphify`, `builtin` (zero-dep MCP), `none` | [src/context-graph.ts](src/context-graph.ts) & [scripts/mcp/context-graph-mcp.ts](scripts/mcp/context-graph-mcp.ts) |
@@ -81,7 +81,7 @@ bun run compile           # Compile active project's .sdd/ + upstream for select
 bun run compile:check     # Fail non-zero if any generated artifact is missing, stale, or obsolete
 bun run stack             # Inspect/set stack, e.g. -- --runtimes claude-code --spec-engines openspec --factory all
 bun run factory status    # Inspect optional Agent Factory mode & next deterministic action
-bun run factory run -- --driver claude-cli --rung draft --yes  # Run Factory (drivers: mock | claude-cli | codex-cli | openhands; rungs: investigate | draft | autopilot | full-autopilot; add --if-changed for $0.00 no-op short-circuit)
+bun run factory run -- --driver claude-cli --rung draft --yes  # Run Factory (drivers: mock | claude-cli | codex-cli | antigravity-cli | openhands; rungs: investigate | draft | autopilot | full-autopilot; add --if-changed for $0.00 no-op short-circuit)
 bun run factory resume -- --approve <gate_id> --actor "<name>" # Resume Factory after reviewing the 4-box Approval Evidence Package
 bun run factory inbox     # Multi-product morning approval & blocker digest across data-products/** & sharded initiatives
 bun run factory fuzz      # 8-probe adversarial Data Product fuzz suite + REGRESSION vs PRE_EXISTING triage (--update-baseline | --strict)
@@ -94,10 +94,10 @@ bun run sync              # Sync task checkboxes from Spec Engine tasks.md back 
 bun run status            # Read-only observability view (pass `-- --dag` for opt-in Execution DAG MD+HTML)
 bun run docs              # Sync ADRs (.sdd/adr/ + context.yaml adr_ref backfill) & generate docs/SOLUTION-ARCHITECTURE.md
 bun run report            # Generate ADRs, Solution Architecture, & Markdown/HTML Delivery Reports (pass `-- --dag` for Execution DAG)
-bun run estimate          # Pre-flight token & USD cost estimate (--driver claude-cli|codex-cli|openhands --preset demo|prod)
-bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, openhands, codegraph, docker)
+bun run estimate          # Pre-flight token & USD cost estimate (--driver claude-cli|codex-cli|antigravity-cli|openhands --preset demo|prod)
+bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, agy, openhands, codegraph, docker)
 bun run validate          # Validate schemas, SKILL.md frontmatter, adapter contracts, and active project refs
-bun test                  # Run full test suite (155 tests: compiler, ODPS/ODCS, SQL/DDL, secrets, reliability, operations, fuzz)
+bun test                  # Run full test suite (158 tests: compiler, ODPS/ODCS, SQL/DDL, secrets, drivers, reliability, operations, fuzz)
 bun run evals             # Run 5-tier offline eval suite (96 evals: routing, guardrails, parity, anti-slop, resilience & precision/recall)
 bun run evals:report      # Run 5-tier evals and emit structured evals/last-report.json scorecard
 bun run evals:live        # (Opt-in) Run live LLM behavioral pressure evals with Promptfoo (evals/promptfoo.yaml)
@@ -115,7 +115,7 @@ Zero MCPs or cloud services required (run directly from repo root):
 | Mode | Pure SDD (`factory=none`) | With Agent Factory |
 |---|---|---|
 | **Local Offline (No LLM, `$0.00`)** | `bun run demo:fresh` → `bun run demo:change` | `bun run demo:factory` → `bun run demo:factory:changes` |
-| **Live Agent (Claude / Codex)** | `bun run demo:blank` + [LIVE-AGENT-WALKTHROUGH.md](data-products/commerce/customer-orders/LIVE-AGENT-WALKTHROUGH.md) | `bun run demo:blank && bun run stack -- --factory headless` → `bun run factory run -- --driver claude-cli\|codex-cli` |
+| **Live Agent (Claude / Codex / Antigravity)** | `bun run demo:blank` + [LIVE-AGENT-WALKTHROUGH.md](data-products/commerce/customer-orders/LIVE-AGENT-WALKTHROUGH.md) | `bun run demo:blank && bun run stack -- --factory headless` → `bun run factory run -- --driver claude-cli\|codex-cli\|antigravity-cli` |
 
 Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun run report -- --dag` to generate the opt-in Execution DAG.
 

@@ -713,6 +713,118 @@ export class OpenHandsDriver implements WorkerDriver {
   }
 }
 
+/**
+ * Google Antigravity CLI (`agy`) worker driver.
+ *
+ * Invokes the official, unmodified `agy` CLI in headless print mode (`agy -p`) as a subprocess
+ * (compliant with Antigravity ToS Clause 6 — no OAuth/token scraping and no raw model proxying).
+ *
+ * Access-mode mapping:
+ *   - `readonly`: `--sandbox` (no auto-approve on destructive writes)
+ *   - `verify`  : `--sandbox --dangerously-skip-permissions`
+ *   - `edit`    : `--dangerously-skip-permissions` (add `--sandbox` via `SDD_ANTIGRAVITY_SANDBOX=1`)
+ *
+ * Optional env overrides:
+ *   - `SDD_ANTIGRAVITY_BIN`        : custom binary path (default: `agy`)
+ *   - `SDD_ANTIGRAVITY_MODEL`      : model label for cost tracking/reporting (CLI uses ~/.gemini/antigravity-cli/settings.json)
+ *   - `SDD_ANTIGRAVITY_SANDBOX`    : `"1"` to keep `--sandbox` enabled in `edit` mode
+ *   - `SDD_ANTIGRAVITY_EXTRA_ARGS` : optional extra CLI flags (space-separated)
+ */
+export class AntigravityCliDriver implements WorkerDriver {
+  id: FactoryDriverId = "antigravity-cli";
+
+  async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
+    const prompt = buildSparsePrompt(brief);
+    const mode = brief.accessMode ?? "edit";
+    const resolvedModel = process.env.SDD_ANTIGRAVITY_MODEL?.trim() || brief.model || "gemini-2.5-pro";
+    const rawBin = process.env.SDD_ANTIGRAVITY_BIN?.trim() || "agy";
+    const binTokens = rawBin.split(/\s+/).filter(Boolean);
+    const timeoutSecs = Math.max(10, Math.ceil(brief.timeoutMs / 1000));
+
+    const modeArgs: string[] = [];
+    if (mode === "readonly") {
+      modeArgs.push("--sandbox");
+      if (process.env.SDD_ANTIGRAVITY_AUTO_APPROVE_READONLY === "1") {
+        modeArgs.push("--dangerously-skip-permissions");
+      }
+    } else if (mode === "verify") {
+      modeArgs.push("--sandbox", "--dangerously-skip-permissions");
+    } else {
+      if (process.env.SDD_ANTIGRAVITY_SANDBOX === "1") {
+        modeArgs.push("--sandbox");
+      }
+      modeArgs.push("--dangerously-skip-permissions");
+    }
+
+    const extraArgs = (process.env.SDD_ANTIGRAVITY_EXTRA_ARGS ?? "")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+
+    const args = [
+      ...binTokens,
+      "--print-timeout",
+      `${timeoutSecs}s`,
+      ...modeArgs,
+      ...extraArgs,
+      "-p",
+      prompt,
+    ];
+
+    const res = await runSubprocessAsync(args, {
+      cwd: brief.cwd,
+      timeoutMs: brief.timeoutMs,
+      label: `${brief.role}/${resolvedModel} [agy] (${brief.stage})`,
+      env: {
+        SDD_ACCESS_MODE: mode,
+        SDD_ROLE: brief.role,
+        SDD_STAGE: brief.stage,
+      },
+    });
+
+    const parsed = parseCliUsageFromJson(res.stdout, resolvedModel);
+    const summaryText = parsed.text || res.stdout;
+    const defaultAxis: StructuredReviewIssue["axis"] =
+      brief.role === "reviewer_spec" ? "spec" : brief.role === "verifier" ? "runtime" : "standards";
+    const structured = brief.expectStructuredVerdict
+      ? parseStructuredVerdict(summaryText, defaultAxis)
+      : undefined;
+    const hasBlocking = (structured?.issues ?? []).some((i) => i.severity === "blocking");
+    const ok = res.exitCode === 0 && structured?.verdict !== "FAIL" && !hasBlocking;
+
+    const errorMsg =
+      res.exitCode === 0
+        ? undefined
+        : res.timedOut
+          ? `antigravity-cli timed out after ${Math.round(brief.timeoutMs / 1000)}s`
+          : extractConciseCliError(res.stderr, summaryText.slice(0, 300) || `agy exited ${res.exitCode}`);
+
+    return {
+      ok,
+      summary:
+        structured?.summary ||
+        summaryText.slice(0, 600) ||
+        (res.exitCode === 0
+          ? "Completed via antigravity-cli"
+          : extractConciseCliError(res.stderr, `agy exited ${res.exitCode}`)),
+      durationMs: res.durationMs,
+      usage:
+        parsed.usage ??
+        normalizeUsage(resolvedModel, {
+          inputTokens: Math.ceil(prompt.length / 4),
+          outputTokens: Math.ceil(summaryText.length / 4),
+          source: "estimated",
+        }),
+      commandsRun: [
+        `${rawBin} --print-timeout ${timeoutSecs}s ${modeArgs.join(" ")}${extraArgs.length > 0 ? ` ${extraArgs.join(" ")}` : ""} -p ...`,
+      ],
+      issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
+      error: errorMsg,
+      failureKind: ok ? undefined : classifyWorkerFailure(errorMsg ?? summaryText, res.exitCode, res.timedOut),
+    };
+  }
+}
+
 export type MockWorkerHandler = (brief: WorkerBrief) => Promise<WorkerResult> | WorkerResult;
 
 export class MockWorkerDriver implements WorkerDriver {
@@ -748,6 +860,8 @@ export function createDriver(driverId: FactoryDriverId, mockHandler?: MockWorker
       return new ClaudeCliDriver();
     case "codex-cli":
       return new CodexCliDriver();
+    case "antigravity-cli":
+      return new AntigravityCliDriver();
     case "openhands":
       return new OpenHandsDriver();
     case "mock":
