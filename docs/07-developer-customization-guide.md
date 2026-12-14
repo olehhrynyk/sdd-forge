@@ -119,27 +119,7 @@ governance:
 
 Domain Pack escalations (e.g., `pii_candidates > 0` → force human Data Steward sign-off at Gate 2) automatically upgrade `auto` gates to `human` whenever risk conditions trigger.
 
-### 3.3 Plug In Custom MCP Servers & CLI Tools (`.sdd/tools.yaml`)
-
-Agents never hardcode vendor CLIs or warehouse credentials. Bind logical capabilities in `.sdd/tools.yaml` and run `bun run compile` to emit `.mcp.json` automatically:
-
-```yaml
-capabilities:
-  warehouse_readonly:
-    kind: "mcp"
-    server: "snowflake_readonly"
-    command: ["uvx", "mcp-snowflake-server", "--readonly"]
-    notes: "Read-only metadata & aggregate verification; SELECT * on PII tables blocked."
-  issue_tracker:
-    kind: "mcp"
-    server: "jira"
-    command: ["npx", "-y", "@modelcontextprotocol/server-jira"]
-  test_runner:
-    kind: "cli"
-    command: "bun test"
-```
-
-### 3.4 Mix & Match Worker Drivers and Orchestrators
+### 3.3 Mix & Match Worker Drivers and Orchestrators
 
 Run any combination of official CLI drivers (`claude-cli`, `codex-cli`, `antigravity-cli`, `openhands`, `mock`) via CLI flags or `.sdd/config.yaml`:
 
@@ -163,7 +143,175 @@ factory:
 
 ---
 
-## 4. How to Create & Plug In a New Domain Skill Pack
+## 4. Connecting to Real Enterprise Tools (GitHub, GitLab, Jira, Linear, Warehouses & Slack)
+
+Out of the box, SDD Forge runs 100% locally (`local-git`, local SQLite MCP, zero external accounts). When adopting on a real team, swap in your existing **Git host**, **issue tracker**, **data warehouse**, and **docs/chat** tools purely via `.sdd/config.yaml` and `.sdd/tools.yaml` — then run `bun run compile` so `.mcp.json` and agent instructions stay in sync.
+
+### 4.1 GitHub & GitLab (Branches, PRs / MRs, Reviews & Merges)
+
+SDD Forge creates a branch per initiative (`sdd/<initiative-id>`), posts review findings as PR/MR comments, records approvals, and merges on Gate 6 promotion. Choose either **CLI transport** (fastest) or **MCP transport**:
+
+#### Option A — GitHub / GitLab via CLI (`gh` or `glab`)
+
+```bash
+# Authenticate once (supports GitHub.com, GitHub Enterprise via GH_HOST, and self-hosted GitLab via GITLAB_HOST)
+gh auth login          # or: glab auth login
+```
+
+```yaml
+# .sdd/config.yaml
+factory:
+  vcs:
+    provider: "github"           # or "gitlab"
+    transport: "cli"
+    base_branch: "main"
+    branch_prefix: "sdd/"
+    merge_strategy: "squash"     # merge | squash | ff-only
+```
+
+Or override per run:
+
+```bash
+bun run factory run -- --driver claude-cli --vcs github --rung draft
+bun run factory run -- --driver claude-cli --vcs gitlab --rung draft
+```
+
+#### Option B — GitHub / GitLab via MCP Server
+
+If your enterprise routes Git actions through an MCP server (or you want agents in interactive Pure SDD mode to query PRs/issues via MCP), map your MCP server and tool names in `.sdd/config.yaml` and `.sdd/tools.yaml`:
+
+```yaml
+# .sdd/config.yaml
+factory:
+  vcs:
+    provider: "github"           # or "gitlab"
+    transport: "mcp"
+    mcp_server: "github"
+    mcp_command: ["npx", "-y", "@modelcontextprotocol/server-github"]
+    mcp_tool_map:
+      ensure_pr: "create_pull_request"
+      post_comment: "add_issue_comment"
+      merge_pr: "merge_pull_request"
+```
+
+> **Enterprise auth:** Export `GITHUB_PERSONAL_ACCESS_TOKEN` / `GITLAB_PERSONAL_ACCESS_TOKEN` (and `GITLAB_API_URL` for self-hosted GitLab) in your shell or CI secrets — **never** paste tokens into `.sdd/config.yaml` or `.sdd/tools.yaml`.
+
+---
+
+### 4.2 Issue Trackers (Jira, Linear, Azure DevOps, GitHub Issues)
+
+Connect your issue tracker in `.sdd/tools.yaml` so:
+- **`/sdd-interviewer`** pulls ticket descriptions, linked epics, and business context automatically.
+- **`/sdd-planner`** links `T-01..T-N` slices back to ticket keys (e.g., `DATA-412`).
+- **`/sdd-docs` / Factory** posts ADR links, PR URLs, and verification summaries back to the ticket.
+
+```yaml
+# .sdd/tools.yaml
+version: "0.1.0"
+
+capabilities:
+  # Example 1: Jira + Confluence (reads JIRA_URL, JIRA_USERNAME, JIRA_API_TOKEN from env)
+  jira_tracker:
+    kind: "mcp"
+    server_name: "atlassian"
+    description: "Read Jira tickets, acceptance criteria, and Confluence ADRs; post delivery updates"
+    stages: ["discovery", "requirements", "planning", "runtime_verify"]
+    command: "uvx"
+    args: ["mcp-atlassian"]
+    read_only: false
+    required: false
+
+  # Example 2: Linear (reads LINEAR_API_KEY from env)
+  linear_tracker:
+    kind: "mcp"
+    server_name: "linear"
+    description: "Fetch Linear issues/cycles and update status on Gate 6 promotion"
+    stages: ["discovery", "requirements", "planning", "runtime_verify"]
+    command: "npx"
+    args: ["-y", "mcp-remote", "https://mcp.linear.app/sse"]
+    read_only: false
+    required: false
+
+  # Example 3: Azure DevOps Boards & Repos (reads AZURE_DEVOPS_PAT from env)
+  ado_tracker:
+    kind: "mcp"
+    server_name: "azure_devops"
+    description: "Read Azure Boards work items and link PRs"
+    stages: ["discovery", "requirements", "planning"]
+    command: "npx"
+    args: ["-y", "@azure-devops/mcp", "my-org"]
+    read_only: false
+    required: false
+```
+
+Run `bun run compile` — SDD Forge automatically writes the `mcpServers` entries into `.mcp.json` (and registers read-only servers for read-only reviewers).
+
+#### Ticket-Driven Autonomous Runs (Jira / Linear → Factory)
+
+To trigger SDD Forge automatically whenever a ticket moves to **"Ready for Dev"**:
+- **OpenAI Symphony (`WORKFLOW.md`)**: Enable `bun run stack -- --factory headless --factory-runner symphony` and point Symphony's tracker config at Linear/Jira — each ticket automatically spawns an isolated initiative (`--initiative <TICKET-KEY>`).
+- **Kestra (`.kestra/sdd-factory.yaml`)**: Enable `bun run stack -- --factory headless --factory-runner kestra` and attach a Jira/GitHub/GitLab webhook trigger to the generated Kestra flow.
+
+---
+
+### 4.3 Data Warehouses, Lakehouses & Catalogs (Snowflake, BigQuery, Databricks, Postgres)
+
+Replace the demo's local `sqlite_readonly_mcp` with your real warehouse's read-only MCP server in `.sdd/tools.yaml`. Keep `read_only: true` and use a **read-only warehouse role** so Discovery and Stage 6 Reconciliation can never mutate production tables:
+
+```yaml
+# .sdd/tools.yaml (add under capabilities:)
+  snowflake_readonly:
+    kind: "mcp"
+    server_name: "snowflake_readonly"
+    description: "Read-only Snowflake schema/metadata inspection and aggregate reconciliation checks"
+    stages: ["prep", "discovery", "validation", "runtime_verify"]
+    command: "uvx"
+    args: ["mcp-snowflake-server", "--readonly"]
+    read_only: true
+    required: false
+
+  bigquery_readonly:
+    kind: "mcp"
+    server_name: "bigquery_readonly"
+    description: "Read-only BigQuery INFORMATION_SCHEMA and aggregate count verification"
+    stages: ["prep", "discovery", "validation", "runtime_verify"]
+    command: "npx"
+    args: ["-y", "@toolbox-sdk/bigquery-mcp", "--readonly"]
+    read_only: true
+    required: false
+
+  postgres_readonly:
+    kind: "mcp"
+    server_name: "postgres_readonly"
+    description: "Read-only Postgres catalog and row-count reconciliation"
+    stages: ["prep", "discovery", "validation", "runtime_verify"]
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-postgres"]
+    read_only: true
+    required: false
+```
+
+> **Zero-PII rule stays enforced:** Name read-only catalog/warehouse MCP servers with `readonly` / `read_only` / `catalog` / `metadata` so `ClaudeCliDriver` automatically grants them to read-only reviewers (`stage_reviewer`, `reviewer_standards`, `reviewer_spec`) while withholding write-capable MCP servers.
+
+---
+
+### 4.4 Documentation & Team Notifications (Confluence, Notion, Slack / Teams)
+
+- **Confluence / Notion:** Wire an MCP server (e.g., `mcp-atlassian` or `@notionhq/notion-mcp-server`) in `.sdd/tools.yaml` scoped to `stages: ["runtime_verify"]` so `/sdd-docs` can publish synced ADRs (`.sdd/adr/ADR-*.md`) and `docs/SOLUTION-ARCHITECTURE.md` to your team wiki.
+- **Slack / Microsoft Teams:** Pipe `bun run factory inbox` (morning approval & blocker digest) or Kestra `Pause` gate alerts to a Slack/Teams incoming webhook in CI or your Kestra flow so Data Stewards and Tech Leads get notified the moment a 4-box **Human Approval Evidence Package** is ready for sign-off.
+
+### 4.5 Credential Hygiene Checklist (Required for All Integrations)
+
+- **Never commit tokens or connection strings** into `.sdd/tools.yaml`, `.sdd/config.yaml`, or `.mcp.json` — pass them via environment variables (e.g. `GITHUB_TOKEN`, `GITLAB_TOKEN`, `JIRA_API_TOKEN`, `SNOWFLAKE_PASSWORD`) or a gitignored local `.env`.
+- Install the secret-scanning pre-commit hook once per clone:
+  ```bash
+  bun src/cli.ts secrets --install-hook
+  ```
+- Verify before pushing with `bun run secrets:check` (uses `gitleaks` when installed + bundled zero-dependency fallback).
+
+---
+
+## 5. How to Create & Plug In a New Domain Skill Pack
 
 A **Domain Pack** injects domain-specific prep scans, discovery extractors, mandatory requirement topics, spec sections, code safety rules, review checklists, verification skills, and risk-based gate escalations into every compiled runtime automatically.
 
@@ -315,7 +463,7 @@ disable-model-invocation: true
 
 ---
 
-## 5. How to Plug In External / Community Skill Repositories
+## 6. How to Plug In External / Community Skill Repositories
 
 Instead of copy-pasting skills from GitHub (which silently drift), pin external skill repos declaratively in [`.sdd/upstream.yaml`](../.sdd/upstream.yaml):
 
@@ -348,7 +496,7 @@ bun run compile                                  # Recompile skills into all act
 
 ---
 
-## 6. Extending Core Framework Plugins (Code-Level Extension Points)
+## 7. Extending Core Framework Plugins (Code-Level Extension Points)
 
 When config and Domain Packs aren't enough, SDD Forge exposes clean, zero-dependency TypeScript extension seams:
 
@@ -364,7 +512,7 @@ See **[docs/03-pluggability-and-adapters.md](03-pluggability-and-adapters.md)** 
 
 ---
 
-## 7. Adding Custom Mechanical Checks, Fuzz Probes & Evals
+## 8. Adding Custom Mechanical Checks, Fuzz Probes & Evals
 
 SDD Forge follows **"Mechanical Guardrails Before LLM Judgment"**: any recurring defect caught in review or `bun run factory retro` should be codified into a `$0.00` deterministic check so it can never recur.
 
@@ -377,7 +525,7 @@ See **[docs/06-evaluations-and-checks.md](06-evaluations-and-checks.md)** for th
 
 ---
 
-## 8. Golden Rules Before Committing Customizations
+## 9. Golden Rules Before Committing Customizations
 
 1. **Never hand-edit compiled outputs** (`.claude/`, `.agents/`, `CLAUDE.md`, `AGENTS.md`, `openspec/`, `.specify/`, `.kiro/`, `.kestra/`). Edit `.sdd/` or `skills/` and run `bun run compile`.
 2. **Never hand-edit `skills/upstream/`**. Update `.sdd/upstream.yaml` and run `bun run upstream:sync`.
