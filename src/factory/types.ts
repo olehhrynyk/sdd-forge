@@ -1,0 +1,132 @@
+import type { AutonomyRung, FactoryDriverId, PullRequestRecord, SddTask } from "../types.ts";
+
+export interface OpenQuestionRef {
+  id: string;
+  topic?: string;
+  question: string;
+}
+
+export type FactoryAction =
+  | { kind: "RUN_STAGE"; stage: "discovery" | "requirements" | "specification" | "planning" | "runtime_verify"; role: string }
+  | { kind: "RUN_PHASE_REVIEW"; stage: "discovery" | "requirements" | "specification" | "planning"; role: "stage_reviewer" }
+  | { kind: "RUN_ANSWERER"; stage: "requirements"; openQuestions: OpenQuestionRef[]; role: "answerer" }
+  | { kind: "PAUSE_FOR_ANSWERS"; stage: "requirements"; openQuestions: OpenQuestionRef[] }
+  | { kind: "RUN_WAVE_TASKS"; waveIndex: number; tasks: SddTask[]; role: "implementer" }
+  | { kind: "RUN_TWO_AXIS_REVIEW"; cycle: number; roles: ["reviewer_standards", "reviewer_spec"] }
+  | { kind: "RUN_FIX_CYCLE"; cycle: number; blockingIssues: Array<Record<string, unknown>>; role: "implementer" }
+  | { kind: "PAUSE_FOR_GATE"; gateId: string; stage: string; escalatedBy: string[]; requiredApprovers: string[] }
+  | { kind: "BLOCKED"; reason: string; stage: string }
+  | { kind: "DONE" };
+
+export interface WorkerBrief {
+  runId: string;
+  role: string;
+  stage: string;
+  model: string;
+  effort: string;
+  cwd: string;
+  workerPreamblePath: string;
+  taskId?: string;
+  outputPaths?: string[];
+  pointers: string[];
+  objective: string;
+  timeoutMs: number;
+  /** Tool permission level: "edit" (full read/write/bash), "verify" (read + bash, no source edits), "readonly" (read/grep/glob only) */
+  accessMode?: "edit" | "verify" | "readonly";
+  /** When true, instructs CLI drivers to emit & parse a structured JSON verdict block with issues[] */
+  expectStructuredVerdict?: boolean;
+  /** Targeted return guard: already-verified files/seams that must be preserved untouched */
+  preserveVerified?: string[];
+  /** Previously tried approaches that were rejected for this scope (prevents repeating dead ends) */
+  rejectedApproaches?: Array<{ cycle: number; approach: string; rejection_reason: string }>;
+}
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  totalTokens: number;
+  costUsd: number;
+  source: "cli" | "estimated" | "offline";
+}
+
+export interface WorkerResult {
+  ok: boolean;
+  summary: string;
+  durationMs: number;
+  commandsRun?: string[];
+  usage?: TokenUsage;
+  error?: string;
+  /** Distinguishes harness/infra failures from real code/spec defects */
+  failureKind?: "environment" | "timeout" | "defect";
+  /** Optional structured issues emitted by Stage 5 reviewers */
+  issues?: Array<{
+    id: string;
+    axis: "standards" | "spec" | "doubt" | "runtime";
+    severity: "blocking" | "warning" | "judgment";
+    description: string;
+    evidence: string;
+    status: "open" | "fixed" | "waived";
+  }>;
+}
+
+export interface WorkerDriver {
+  id: FactoryDriverId;
+  dispatch(brief: WorkerBrief): Promise<WorkerResult>;
+}
+
+export interface FactoryTimelineEntry {
+  timestamp: string;
+  step: number;
+  action: string;
+  role: string;
+  model: string;
+  taskId?: string;
+  worktree?: string;
+  verdict: "PASS" | "FAIL" | "PAUSED" | "BLOCKED" | "DRY_RUN";
+  durationMs: number;
+  usage?: TokenUsage;
+  summary: string;
+}
+
+export interface FactoryRunResult {
+  runId: string;
+  status:
+    | "DONE"
+    | "NO_CHANGE"
+    | "PAUSED_AT_GATE"
+    | "PAUSED_FOR_ANSWERS"
+    | "BLOCKED"
+    | "STALLED"
+    | "BUDGET_EXCEEDED"
+    | "ENVIRONMENT_FAILURE"
+    | "DRY_RUN";
+  driver: FactoryDriverId;
+  autonomyRung?: {
+    requested: AutonomyRung;
+    effective: AutonomyRung;
+    steppedDownReason?: string;
+  };
+  pausedGate?: {
+    gateId: string;
+    stage: string;
+    escalatedBy: string[];
+    requiredApprovers: string[];
+    /** Relative path to the self-contained 4-box Human Approval Evidence Package (.sdd/audit/approval-package-<gate>.md) */
+    approvalPackagePath?: string;
+  };
+  openQuestions?: OpenQuestionRef[];
+  blockedReason?: string;
+  reconciliation?: {
+    orphanedWorktreesCleaned: number;
+    invalidatedGates: string[];
+    invalidatedReviews: string[];
+    invalidatedTasks?: string[];
+    warnings: string[];
+  };
+  fixCyclesUsed: number;
+  stepsExecuted: number;
+  totalUsage?: TokenUsage;
+  pullRequest?: PullRequestRecord;
+  timeline: FactoryTimelineEntry[];
+}

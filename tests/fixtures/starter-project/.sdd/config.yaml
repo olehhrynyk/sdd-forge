@@ -1,0 +1,116 @@
+version: "0.1.0"
+
+project:
+  id: "example-sdd-project"
+  name: "Pluggable SDD Starter Project"
+  type: "data-product" # Options: data-product | web-service | fullstack | library
+  issue_tracker:
+    kind: "local" # Options: local | github | gitlab | linear | jira
+    config:
+      local_dir: ".sdd/tickets"
+
+governance:
+  # strict   = all human gates (Gates 2-6) required (matches sdd-flow-diagram.md)
+  # balanced = human gates at Spec (Gate 3), Review (Gate 5), Promote (Gate 6)
+  # fast     = automated /sdd-check only; human gates auto-pass unless escalated
+  profile: "strict"
+  gate_overrides:
+    # Example: when using balanced profile, uncomment to force Gate 2 human sign-off:
+    # gate_2_requirements: "human"
+  doubt_driven:
+    enabled: true
+    max_cycles: 3
+    triggers:
+      - "pii_detected"
+      - "schema_migration"
+      - "irreversible_operation"
+      - "cross_boundary_contract"
+  token_budget:
+    amendment_max: 10000
+    partial_rerun_max: 40000
+    full_rerun_max: 270000
+
+domain_packs:
+  - id: "data-engineering"
+    path: "skills/packs/data-engineering/pack.yaml"
+    enabled: true
+    options:
+      enforce_pii_steward_gate: true
+      require_idempotent_writes: true
+  - id: "backend-api"
+    path: "skills/packs/backend-api/pack.yaml"
+    enabled: false
+    options:
+      enforce_auth_security_gate: true
+  - id: "open-data-product"
+    path: "skills/packs/open-data-product/pack.yaml"
+    enabled: true
+    options:
+      enforce_public_legal_gate: true
+      require_odcs_contract: true
+
+# Selected generation stack (default: all runtimes/spec_engines, factory opt-in = "none").
+# Restrict or enable factory via config or `bun run stack -- --runtimes claude-code --spec-engines openspec --factory in-session`.
+stack:
+  runtimes: "all"       # "all" | ["claude-code"] | ["codex"] | ["claude-code", "codex"]
+  spec_engines: "all"   # "all" | ["openspec"] | ["github-speckit"] | ["kiro"] | ["native-sdd"]
+  factory: "none"       # "none" (pure SDD) | "in-session" | "headless" | "all"
+  prune_unselected: true
+
+# Optional Agent Factory layer settings (active when stack.factory != "none")
+factory:
+  driver: "mock"        # mock | claude-cli | codex-cli | in-session
+  max_parallel_workers: 3
+  worktree_isolation: true
+  max_fix_cycles: 3
+  budgets:
+    max_wall_minutes: 45
+    per_worker_timeout_ms: 300000
+
+adapters:
+  # Enable one or more Agent Runtime targets; `sdd compile` emits native files for each.
+  runtimes:
+    - id: "claude-code"
+      enabled: true
+      adapter_spec: "adapters/runtimes/claude-code.yaml"
+    - id: "codex"
+      enabled: true
+      adapter_spec: "adapters/runtimes/codex.yaml"
+
+  # Select primary Spec Engine adapter + optional secondary projections.
+  spec_engine:
+    id: "openspec" # Options: native-sdd | openspec | github-speckit | kiro
+    sync_mode: "canonical-primary" # canonical-primary | engine-primary
+    adapter_spec: "adapters/spec-engines/openspec.yaml"
+    emit_also:
+      - "github-speckit"
+      - "kiro"
+
+# Logical role -> model tier mapping (resolved to concrete slugs by each Runtime Adapter)
+model_policy:
+  default_tier: "balanced"
+  roles:
+    explainer:
+      tier: "balanced"
+      effort: "medium"
+    interviewer:
+      tier: "reasoning"
+      effort: "high"
+    spec_author:
+      tier: "reasoning"
+      effort: "high"
+    planner:
+      tier: "reasoning"
+      effort: "high"
+    implementer:
+      tier: "balanced"
+      effort: "medium"
+    reviewer_standards:
+      tier: "balanced"
+      effort: "high"
+    reviewer_spec:
+      tier: "reasoning"
+      effort: "high"
+    adversarial_critic:
+      tier: "panel"
+      effort: "xhigh"

@@ -1,0 +1,55 @@
+scanned_at: 2026-12-11T17:23:52.135Z
+source: "data/warehouse.sqlite (local read-only sqlite, no MCP)"
+raw_pii_values_captured: false
+tables: 
+  - name: raw_customers
+    row_count: 4
+    pii_candidates: 
+      - customer_email
+      - customer_phone
+    columns: 
+      - name: customer_id
+        type: TEXT
+        null_rate: 0
+        pii_candidate: false
+      - name: customer_email
+        type: TEXT
+        null_rate: 0
+        pii_candidate: true
+      - name: customer_phone
+        type: TEXT
+        null_rate: 0
+        pii_candidate: true
+      - name: segment
+        type: TEXT
+        null_rate: 0
+        pii_candidate: false
+      - name: updated_at
+        type: TEXT
+        null_rate: 0
+        pii_candidate: false
+  - name: raw_orders
+    row_count: 5
+    pii_candidates: 
+      []
+    columns: 
+      - name: order_id
+        type: TEXT
+        null_rate: 0
+        pii_candidate: false
+      - name: order_date_utc
+        type: TEXT
+        null_rate: 0
+        pii_candidate: false
+      - name: customer_id
+        type: TEXT
+        null_rate: 0
+        pii_candidate: false
+      - name: gross_cents
+        type: INTEGER
+        null_rate: 0
+        pii_candidate: false
+      - name: discount_cents
+        type: INTEGER
+        null_rate: 0.2
+        pii_candidate: false

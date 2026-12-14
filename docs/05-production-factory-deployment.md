@@ -1,0 +1,383 @@
+# Production & On-Premises Factory Deployment Guide
+
+This guide explains how to deploy, configure, secure, and customize the **Pluggable SDD Framework** — both in **Pure SDD mode** (`stack.factory: none`) and with the optional **Agent Factory Layer** (`stack.factory: in-session | headless | all`) — inside enterprise, VPC, or on-premises environments.
+
+---
+
+## 1. Choose Your Deployment Topology
+
+```mermaid
+flowchart LR
+    subgraph TOPO_A ["Topology A: Hybrid Dev + CI Gates (Recommended First Rollout)"]
+        DEV["Engineer\n(Claude Code / Codex\n+ Read-Only MCPs)"] -->|Push Feature Branch + Draft PR| CI_A["CI Pipeline\nbun run check:all\nStaging Build + /sdd-reconcile"]
+        CI_A -->|CODEOWNERS + Env Approval\nGates 2, 5, 6| PROD_A["Production Deploy\n(CI/CD Only)"]
+    end
+
+    subgraph TOPO_B ["Topology B: Unattended On-Prem / CI Factory"]
+        TICKET["Jira / GitHub Issue\nLabel: ready-for-sdd"] -->|Webhook| JOB["Ephemeral Runner\n(K8s Job / CI Container)\nsdd factory run"]
+        JOB -->|PAUSED_AT_GATE\n0 Idle Compute| PR_GATE["PR / Slack Approval Card\n/sdd-approve gate_2_requirements"]
+        PR_GATE -->|Webhook Trigger| RESUME["Fresh Ephemeral Runner\nsdd factory resume --approve ..."]
+        RESUME -->|Gate 6 Promoted| PROD_B["Production Deploy\n(GitOps / CI/CD)"]
+    end
+```
+
+| Criterion | Topology A: Hybrid Dev + CI | Topology B: Unattended CI / K8s Factory |
+|---|---|---|
+| **Setup Effort** | Low (1–2 hours) | Moderate (CI runner + webhooks + MCP proxy) |
+| **Where Agents Run** | Developer laptop / Cloud IDE (`in-session` or local `headless`) | Ephemeral sandboxed CI containers / Kubernetes Jobs |
+| **Human Gates 2–6** | PR review + CODEOWNERS + GitHub/GitLab Environment approvals | PR comment `/sdd-approve <gate>` or Jira workflow transition → `sdd factory resume` |
+| **Idle Cost at Gates** | Zero | **Zero** (state commits to `.sdd/context.yaml`; container exits cleanly) |
+
+---
+
+## 2. Production `.sdd/config.yaml` Blueprint
+
+Lock down your stack, governance profile, escalation triggers, and factory budgets in `.sdd/config.yaml`:
+
+```yaml
+version: "0.1.0"
+
+project:
+  id: "orders-revenue-mart"
+  name: "Enterprise Orders Revenue Data Product"
+  type: "data-product"
+  issue_tracker:
+    kind: "jira" # local | github | gitlab | linear | jira
+    config:
+      project_key: "DATA"
+      ready_label: "ready-for-sdd"
+
+governance:
+  profile: "strict" # strict | balanced | fast
+  gate_overrides:
+    # Example when using balanced: force Data Steward sign-off even if pack isn't triggered
+    # gate_2_requirements: "human"
+  doubt_driven:
+    enabled: true
+    max_cycles: 3
+    triggers:
+      - "pii_detected"
+      - "schema_migration"
+      - "irreversible_operation"
+      - "cross_boundary_contract"
+
+domain_packs:
+  - id: "data-engineering"
+    path: "skills/packs/data-engineering/pack.yaml"
+    enabled: true
+    options:
+      enforce_pii_steward_gate: true
+      require_idempotent_writes: true
+
+# Restrict emitted tooling to only what your organization actually uses
+stack:
+  runtimes: ["claude-code"]       # or ["claude-code", "codex"] or "all"
+  spec_engines: ["openspec"]      # or ["kiro"] | ["github-speckit"] | ["native-sdd"] | "all"
+  factory: "all"                  # "none" (pure SDD) | "in-session" | "headless" | "all"
+  prune_unselected: true
+
+# Optional Agent Factory safety budgets & isolation
+factory:
+  driver: "claude-cli"            # claude-cli | codex-cli | in-session | mock
+  max_parallel_workers: 3         # Cap concurrent tasks per DAG wave
+  worktree_isolation: true        # Isolated git worktree per parallel worker
+  max_fix_cycles: 3               # Circuit breaker for Stage 5 <-> Stage 4 fix loop
+  budgets:
+    max_wall_minutes: 45
+    per_worker_timeout_ms: 300000 # 5 min hard cap per worker spawn
+
+adapters:
+  runtimes:
+    - id: "claude-code"
+      enabled: true
+      adapter_spec: "adapters/runtimes/claude-code.yaml"
+    - id: "codex"
+      enabled: true
+      adapter_spec: "adapters/runtimes/codex.yaml"
+  spec_engine:
+    id: "openspec"
+    sync_mode: "canonical-primary"
+    adapter_spec: "adapters/spec-engines/openspec.yaml"
+
+model_policy:
+  default_tier: "balanced"
+  roles:
+    explainer:          { tier: "balanced",  effort: "medium" }
+    interviewer:        { tier: "reasoning", effort: "high" }
+    spec_author:        { tier: "reasoning", effort: "high" }
+    planner:            { tier: "reasoning", effort: "high" }
+    implementer:        { tier: "balanced",  effort: "medium" }
+    reviewer_standards: { tier: "balanced",  effort: "high" }
+    reviewer_spec:      { tier: "reasoning", effort: "high" }
+    adversarial_critic: { tier: "panel",     effort: "xhigh" }
+```
+
+---
+
+## 3. Production `.sdd/tools.yaml` & Least-Privilege MCP Policy
+
+**Golden Rule:** Never mount write-capable production MCPs globally. Use **read-only MCPs** for discovery/reconciliation and **isolated CI/CLI runners** for staging builds, tests, and PR creation.
+
+```yaml
+version: "0.1.0"
+
+capabilities:
+  # 1. Read-only warehouse metadata & reconciliation MCP (metadata + aggregate checks only)
+  db_inspector:
+    kind: "mcp"
+    description: "Read-only warehouse inspector backed by a PII-masked service role"
+    mcp_server: "warehouse-readonly-mcp"
+    mcp_tool: "run_readonly_metadata_query"
+    stages: ["prep", "discovery", "runtime_verify"]
+    read_only: true
+    required: true
+
+  # 2. Issue tracker MCP (read requirements, create vertical-slice child tickets, sync status)
+  issue_tracker:
+    kind: "mcp"
+    description: "Scoped Jira/Linear/GitHub Issues MCP"
+    mcp_server: "jira-mcp"
+    mcp_tool: "sync_ticket_graph"
+    stages: ["discovery", "planning", "status"]
+    read_only: false
+    required: false
+
+  # 3. Internal data catalog / docs MCP (glossary, lineage, ownership)
+  data_catalog:
+    kind: "mcp"
+    description: "Read-only DataHub / OpenMetadata / Confluence lookup"
+    mcp_server: "catalog-readonly-mcp"
+    mcp_tool: "lookup_lineage"
+    stages: ["discovery", "requirements", "specification"]
+    read_only: true
+    required: false
+
+  # 4. Staging-only pipeline runner (NEVER targets production schemas)
+  pipeline_runner:
+    kind: "cli"
+    description: "Builds modified models in an isolated staging/PR schema"
+    command: "dbt build --target staging_pr --select state:modified+"
+    stages: ["runtime_verify"]
+    read_only: false
+    required: true
+
+  # 5. Local test & static validation tools
+  test_runner:
+    kind: "cli"
+    command: "dbt test --target staging_pr --select state:modified+ && bun test"
+    stages: ["implementation", "validation"]
+    read_only: false
+    required: true
+
+  linter:
+    kind: "linter"
+    command: "sqlfluff lint models/"
+    stages: ["implementation", "validation"]
+    read_only: true
+    required: true
+
+  secret_scanner:
+    kind: "cli"
+    command: "gitleaks detect --no-git --source ."
+    stages: ["validation"]
+    read_only: true
+    required: true
+
+  # 6. Read-only IaC plan check (agents NEVER run terraform apply)
+  infra_plan:
+    kind: "cli"
+    command: "terraform plan -no-color -input=false"
+    stages: ["discovery", "validation"]
+    read_only: true
+    required: false
+
+  sdd_validator:
+    kind: "script"
+    command: "bun run check:all"
+    stages: ["check", "validation"]
+    read_only: true
+    required: true
+```
+
+### Per-Stage Worker Privilege Matrix
+
+| Worker Role | Allowed Tools / MCPs | Explicitly Denied |
+|---|---|---|
+| `explainer` | `db_inspector` (RO), `data_catalog` (RO), `issue_tracker` (RO) | Repo code writes, warehouse writes, cloud infra mutations |
+| `interviewer` / `spec_author` | `data_catalog` (RO), `.sdd/specs/` writes | Repo code writes, warehouse writes, secrets |
+| `planner` | `issue_tracker`, `.sdd/context.yaml` & `tasks.md` writes | Repo code writes, warehouse/infra access |
+| `implementer` | Isolated `git worktree`, `test_runner`, `linter`, `PreToolUse` `output_paths` hook | Production DB MCPs, cloud infra MCPs, arbitrary egress |
+| `reviewer_standards` / `reviewer_spec` | Read-only git diff, `secret_scanner`, `sdd check --stage review` | All file/DB/infra write tools |
+| `reconcile` (Stage 6) | `db_inspector` (RO against staging schema), `pipeline_runner` (staging only) | Production schema writes, code writes |
+
+### Example Read-Only Warehouse Role (Snowflake / Postgres Pattern)
+```sql
+-- Dedicated least-privilege role for `warehouse-readonly-mcp` (/sdd-scan & /sdd-reconcile)
+CREATE ROLE sdd_readonly_inspector;
+GRANT USAGE ON WAREHOUSE analytics_xs TO ROLE sdd_readonly_inspector;
+GRANT USAGE ON DATABASE analytics TO ROLE sdd_readonly_inspector;
+GRANT USAGE ON SCHEMA analytics.raw, analytics.staging_pr TO ROLE sdd_readonly_inspector;
+GRANT SELECT ON ALL TABLES IN SCHEMA analytics.raw TO ROLE sdd_readonly_inspector;
+GRANT SELECT ON ALL TABLES IN SCHEMA analytics.staging_pr TO ROLE sdd_readonly_inspector;
+-- Attach dynamic masking policies on raw PII columns so SELECT never exposes raw values
+-- NEVER grant INSERT, UPDATE, MERGE, CREATE, or DROP to sdd_readonly_inspector
+```
+
+---
+
+## 4. Enterprise LLM Gateway, Air-Gapped Upstream Mirrors & Secrets
+
+### Routing Workers Through an Internal VPC LLM Endpoint
+Configure environment variables in your CI runner / Kubernetes pod — no framework code changes required:
+
+```bash
+# Claude CLI via Enterprise AWS Bedrock / GCP Vertex / Internal Proxy
+export CLAUDE_CODE_USE_BEDROCK=1          # or CLAUDE_CODE_USE_VERTEX=1
+export ANTHROPIC_BASE_URL="https://llm-gateway.internal.corp/anthropic"
+
+# Codex CLI via Enterprise Azure OpenAI / Internal LiteLLM Gateway
+export OPENAI_BASE_URL="https://llm-gateway.internal.corp/v1"
+```
+
+### Air-Gapped / Internal Git Mirrors for Upstream Craft Skills
+For environments without public GitHub egress from CI runners:
+1. Mirror `mattpocock/skills`, `michael-denyer/pstack-claude`, and `addyosmani/agent-skills` to internal Git URLs (e.g., `https://git.internal.corp/mirrors/...`).
+2. Update `repo:` URLs in `.sdd/upstream.yaml` while keeping exact pinned `commit:` SHAs.
+3. Run `bun run upstream:sync` during approved security review windows and commit `skills/upstream/` + `.upstream-lock.json`.
+4. CI runs **`bun run upstream:check`** 100% **offline** (zero network calls) verifying SHA-256 hashes of every synced file.
+
+### Secrets Discipline
+- Use **short-lived OIDC Workload Identity** (GitHub OIDC / GitLab JWT / K8s ServiceAccount IRSA) to obtain temporary credentials for staging warehouse builds.
+- Inject PII hashing salts (`SDD_PII_SALT`) exclusively at runtime from Vault / KMS / Secrets Manager — never commit salts into `.sdd/` or SQL files.
+- Keep `.claude/hooks/sdd-pre-tool-use.sh` and `gitleaks` active so any accidental credential write is mechanically blocked (`exit 2`).
+
+---
+
+## 5. CI/CD & Human Gate Templates
+
+### GitHub Actions: PR Check + Pause/Resume Factory (`.github/workflows/sdd-factory.yml`)
+
+```yaml
+name: SDD Governance & Optional Factory
+
+on:
+  pull_request:
+    branches: [main]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+
+jobs:
+  # Always runs (works in both Pure SDD and Factory modes)
+  sdd-verify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Run deterministic SDD validation, upstream lock, drift check, tests & evals
+        run: bun run check:all
+      - name: Upload SDD audit & governance reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdd-audit-${{ github.run_id }}
+          path: |
+            .sdd/audit/
+            reports/
+
+  # Optional: Resume a paused Factory run when an authorized reviewer comments `/sdd-approve <gate_id>`
+  sdd-factory-resume:
+    if: >
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/sdd-approve ')
+    runs-on: ubuntu-latest
+    environment: sdd-human-gates # Enforce GitHub Environment required reviewers (Data Stewards / Tech Leads)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.issue.number }}/head
+      - uses: oven-sh/setup-bun@v2
+      - name: Resume SDD Factory after Human Gate sign-off
+        env:
+          GATE_ID: ${{ github.event.comment.body }}
+          APPROVER: ${{ github.actor }}
+        run: |
+          GATE="$(echo "$GATE_ID" | awk '{print $2}')"
+          bun src/cli.ts factory resume \
+            --approve "$GATE" \
+            --actor "$APPROVER" \
+            --driver claude-cli
+      - name: Commit updated .sdd/context.yaml & audit trail
+        run: |
+          git config user.name "sdd-factory-bot"
+          git config user.email "sdd-factory@internal.corp"
+          git add .sdd/ && git diff --cached --quiet || git commit -m "sdd-factory: resume after gate approval"
+          git push
+```
+
+### Recommended `CODEOWNERS` Mapping to Gates 2–6
+
+```text
+# Gate 2: Data Stewards must approve PII classifications & decisions
+/.sdd/context.yaml                               @org/data-stewards @org/tech-leads
+/.sdd/initiatives/*/context.yaml                 @org/data-stewards @org/tech-leads
+/skills/packs/data-engineering/checklists/       @org/data-stewards
+
+# Gate 3 & 4: Tech Leads approve canonical specs, constitution, and upstream pins
+/.sdd/constitution.md                            @org/tech-leads
+/.sdd/upstream.yaml                              @org/tech-leads @org/security
+/.sdd/specs/                                     @org/tech-leads
+/.sdd/initiatives/*/spec.md                      @org/tech-leads
+```
+
+### Running Multiple Independent Factory Initiatives in Parallel
+
+When two teams or PR pipelines run the Factory concurrently on the same repository, isolate each initiative under `.sdd/initiatives/<id>/` so context files, specs, worktree branches (`sdd/factory-<id>-...`), audit trails, and timelines never collide:
+
+```bash
+# 1. Scaffold two isolated initiatives (zero shared mutable state)
+bun run initiative new --id billing-v2 --title "Billing Ledger V2"
+bun run initiative new --id fraud-alerts --title "Real-Time Fraud Alerts"
+bun run initiative list
+
+# 2. Run both Factory pipelines concurrently in separate CI jobs / terminals
+bun run factory run -- --initiative billing-v2 --driver claude-cli &
+bun run factory run -- --initiative fraud-alerts --driver codex-cli &
+wait
+
+# 3. Approve & resume each initiative independently at its own human gate
+bun run factory resume -- --initiative billing-v2 --approve gate_2_requirements --actor "data-steward"
+bun run factory resume -- --initiative fraud-alerts --approve gate_3_spec --actor "tech-lead"
+```
+
+---
+
+## 6. Customization Playbook
+
+| What You Want to Customize | Exact Files to Add / Edit | Verification Command |
+|---|---|---|
+| **Use only Claude Code + OpenSpec (no Codex/Kiro)** | Set `stack.runtimes: ["claude-code"]`, `stack.spec_engines: ["openspec"]` in `.sdd/config.yaml` (or run `bun run stack -- --runtimes claude-code --spec-engines openspec`) | `bun run compile:check` |
+| **Pure SDD vs. Full Factory** | Set `stack.factory: "none"` (pure SDD) or `"in-session"` / `"headless"` / `"all"` | `bun run stack` |
+| **Add a Custom Domain Pack** (e.g., `ml-feature-store`, `terraform-infra`) | Copy `skills/packs/data-engineering/` → `skills/packs/<your-pack>/`, define `pack.yaml` (`stage_hooks`, `gate_escalations`), register in `.sdd/config.yaml#domain_packs` | `bun run validate && bun run compile` |
+| **Add a Custom Runtime Adapter** (e.g., Gemini CLI, Cursor) | Create `adapters/runtimes/<runtime>.yaml` following [runtime-adapter.contract.md](../adapters/interfaces/runtime-adapter.contract.md) and register handler in `src/adapters/runtimes.ts` | `bun test` |
+| **Add a Custom Headless Worker Driver** (e.g., internal K8s sandbox / Daytona / E2B) | Implement `WorkerDriver` in `src/factory/drivers/` (`dispatch(brief) -> WorkerResult`) and wire into `createDriver()` | `bun test tests/factory.test.ts` |
+| **Add Organization-Specific Anti-Slop Rules** | Extend `SLOP_PATTERNS` / `RAW_SECRET_PATTERNS` in `src/gatekeeper.ts` and `.claude/hooks/sdd-pre-tool-use.sh` template in `src/adapters/runtimes.ts` | `bun run compile && bun test` |
+| **Upgrade Pinned Upstream Skills** | Run `bun run upstream:upgrade`, inspect git diff on `skills/upstream/`, run `bun run compile && bun run check:all` | `bun run check:all` |
+
+---
+
+## 7. Production Readiness Checklist (Before Enabling `stack.factory: headless | all`)
+
+- [ ] `bun run check:all` is a **required CI status check** on `main`.
+- [ ] `db_inspector` MCP uses a **read-only, PII-masked** database role (verified with a negative write test).
+- [ ] `pipeline_runner` targets **staging/PR schemas only**; production deploy requires CI/CD approval after Gate 6.
+- [ ] `CODEOWNERS` protects `.sdd/context.yaml`, `.sdd/constitution.md`, `.sdd/upstream.yaml`, and `.sdd/specs/`.
+- [ ] `factory.max_fix_cycles`, `factory.max_parallel_workers`, and `factory.budgets.per_worker_timeout_ms` are bounded.
+- [ ] LLM traffic routes exclusively through your approved enterprise/VPC endpoint.
+- [ ] `.sdd/audit/` and `reports/sdd-delivery-report.{md,html}` are archived as immutable CI artifacts on every PR.

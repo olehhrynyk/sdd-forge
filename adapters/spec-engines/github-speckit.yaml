@@ -1,0 +1,46 @@
+id: "github-speckit"
+name: "GitHub Spec Kit (.specify) Spec Engine Adapter"
+version: "0.1.0"
+
+layout:
+  root: ".specify"
+  constitution: ".specify/constitution.md"
+  specs_dir: "specs/{initiative_id}"
+  spec: "specs/{initiative_id}/spec.md"
+  plan: "specs/{initiative_id}/plan.md"
+  tasks: "specs/{initiative_id}/tasks.md"
+  checklists_dir: "specs/{initiative_id}/checklists"
+
+format_rules:
+  spec_tech_agnostic: true # spec.md MUST contain only what/why, user stories, acceptance criteria
+  plan_holds_architecture: true # tech stack, seams, models, contracts live in plan.md
+  cross_artifact_validation: true # maps to /speckit-analyze + /sdd-check planner
+
+command_map:
+  sdd-start: "/speckit-constitution"
+  sdd-interviewer: "/speckit-clarify"
+  sdd-spec: "/speckit-specify"
+  sdd-planner: "/speckit-plan + /speckit-tasks"
+  sdd-check: "/speckit-analyze + /speckit-checklist"
+  sdd-code: "/speckit-implement"
+
+sync:
+  canonical_to_engine:
+    - source: ".sdd/constitution.md"
+      target: ".specify/constitution.md"
+    - source: ".sdd/specs/{module}/spec.md#behavior"
+      target: "specs/{initiative_id}/spec.md"
+      transform: "strip_implementation_details"
+    - source: ".sdd/specs/{module}/design.md"
+      target: "specs/{initiative_id}/plan.md"
+    - source: ".sdd/specs/{module}/tasks.md"
+      target: "specs/{initiative_id}/tasks.md"
+  engine_to_canonical:
+    merge_spec_and_plan_into_ir: true
+    parse_task_checkboxes: true
+    update_context_yaml_tasks: true
+
+change_tiers:
+  amendment: "Patch affected acceptance criterion in spec.md / task in tasks.md; re-run /speckit-implement on delta"
+  partial_rerun: "Re-run /speckit-clarify -> /speckit-plan -> /speckit-analyze for affected section"
+  full_rerun: "Create new numbered feature spec directory under specs/; re-enter Stage 0"

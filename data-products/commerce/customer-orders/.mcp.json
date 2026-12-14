@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "sqlite_readonly_mcp": {
+      "command": "bun",
+      "args": [
+        "../../../scripts/mcp/sqlite-readonly-mcp.ts",
+        "--db",
+        "data/warehouse.sqlite"
+      ]
+    },
+    "sdd_git_pr": {
+      "command": "bun",
+      "args": [
+        "../../../scripts/mcp/git-pr-mcp.ts"
+      ]
+    },
+    "codegraph": {
+      "command": "codegraph",
+      "args": [
+        "serve",
+        "--mcp"
+      ]
+    }
+  }
+}

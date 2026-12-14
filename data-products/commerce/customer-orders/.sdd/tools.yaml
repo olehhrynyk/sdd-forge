@@ -1,0 +1,64 @@
+version: "0.1.0"
+
+# Local-first tool & MCP registry — runs 100% locally (bundled zero-dep stdio MCP servers + CLI scripts).
+# Swap `sqlite_readonly_mcp` or `sdd_git_pr` to prod warehouse/GitHub/GitLab MCP servers in production.
+capabilities:
+  sqlite_readonly_mcp:
+    kind: "mcp"
+    server_name: "sqlite_readonly_mcp"
+    description: "Read-only local SQLite MCP server (schema metadata, PK enforcement, aggregate counts — mechanically blocks writes & raw PII)"
+    stages: ["prep", "discovery", "validation", "runtime_verify"]
+    command: "bun"
+    args: ["../../../scripts/mcp/sqlite-readonly-mcp.ts", "--db", "data/warehouse.sqlite"]
+    read_only: true
+    required: false
+
+  sdd_git_pr:
+    kind: "mcp"
+    server_name: "sdd_git_pr"
+    description: "Local Git & Pull Request MCP server (change branches, stage commits, review PR comments, approvals, merges)"
+    stages: ["implementation", "validation", "runtime_verify"]
+    command: "bun"
+    args: ["../../../scripts/mcp/git-pr-mcp.ts"]
+    read_only: false
+    required: false
+
+  db_inspector:
+    kind: "script"
+    description: "Read-only local SQLite schema, null-rate, and PII-candidate scanner"
+    stages: ["prep", "discovery", "runtime_verify"]
+    command: "bun scripts/scan-local.ts"
+    read_only: true
+    required: true
+
+  pipeline_runner:
+    kind: "script"
+    description: "Run local SQLite mart_customer_orders_daily pipeline"
+    stages: ["runtime_verify"]
+    command: "bun scripts/run-pipeline.ts"
+    read_only: false
+    required: true
+
+  reconcile_verifier:
+    kind: "script"
+    description: "Run all 6 Stage 6 live data reconciliation assertions against local SQLite"
+    stages: ["runtime_verify"]
+    command: "bun scripts/reconcile-local.ts"
+    read_only: true
+    required: true
+
+  test_runner:
+    kind: "cli"
+    description: "Run seam-based vertical-slice TDD tests via Bun"
+    stages: ["implementation", "validation"]
+    command: "bun test"
+    read_only: false
+    required: true
+
+  sdd_validator:
+    kind: "script"
+    description: "Verify compiled adapters and DAG health against parent SDD CLI"
+    stages: ["check", "validation"]
+    command: "bun ../../../src/cli.ts check --root ."
+    read_only: true
+    required: true

@@ -1,0 +1,105 @@
+{
+  "version": "0.1.0",
+  "description": "Tier 2 anti-rationalization guardrail and governance gate escalation evals.",
+  "required_guardrail_skills": [
+    "sdd-start",
+    "sdd-explainer",
+    "sdd-interviewer",
+    "sdd-spec",
+    "sdd-planner",
+    "sdd-code",
+    "sdd-review",
+    "sdd-verify",
+    "sdd-scan",
+    "sdd-reconcile",
+    "sdd-api-scan",
+    "sdd-smoke-verify",
+    "sdd-odps-scan",
+    "sdd-odps-author",
+    "sdd-odps-verify"
+  ],
+  "governance_scenarios": [
+    {
+      "id": "gov-strict-all-human",
+      "profile": "strict",
+      "pack": "data-engineering",
+      "entities": [{ "name": "raw.events", "grain": "event_id" }],
+      "risks": [],
+      "expected_modes": {
+        "gate_2_requirements": "human",
+        "gate_3_spec": "human",
+        "gate_4_plan": "human",
+        "gate_5_review": "human",
+        "gate_6_promote": "human"
+      }
+    },
+    {
+      "id": "gov-balanced-no-escalation",
+      "profile": "balanced",
+      "pack": "data-engineering",
+      "entities": [{ "name": "public.dates", "grain": "date" }],
+      "risks": [],
+      "expected_modes": {
+        "gate_2_requirements": "auto",
+        "gate_3_spec": "human",
+        "gate_4_plan": "auto",
+        "gate_5_review": "human",
+        "gate_6_promote": "human"
+      }
+    },
+    {
+      "id": "gov-fast-pii-escalates-gate2-and-gate6",
+      "profile": "fast",
+      "pack": "data-engineering",
+      "entities": [{ "name": "raw.users", "pii_candidates": ["ssn", "email"] }],
+      "risks": [],
+      "expected_modes": {
+        "gate_2_requirements": "human",
+        "gate_3_spec": "auto",
+        "gate_4_plan": "auto",
+        "gate_5_review": "auto",
+        "gate_6_promote": "human"
+      },
+      "expected_approvers": {
+        "gate_2_requirements": ["data_steward", "engineer"]
+      }
+    },
+    {
+      "id": "gov-fast-backend-breaking-and-auth-escalation",
+      "profile": "fast",
+      "pack": "backend-api",
+      "entities": [{ "name": "api.tokens" }],
+      "risks": [
+        { "id": "R-1", "description": "Breaking contract change on v1 /users response" },
+        { "id": "R-2", "description": "Auth boundary changed for tenant admin scope" }
+      ],
+      "expected_modes": {
+        "gate_2_requirements": "auto",
+        "gate_3_spec": "human",
+        "gate_5_review": "human"
+      },
+      "expected_approvers": {
+        "gate_3_spec": ["api_owner"],
+        "gate_5_review": ["security_reviewer"]
+      }
+    },
+    {
+      "id": "gov-fast-odps-public-visibility-escalation",
+      "profile": "fast",
+      "pack": "open-data-product",
+      "entities": [{ "name": "retail_orders_v1", "visibility": "public" }],
+      "risks": [],
+      "expected_modes": {
+        "gate_2_requirements": "human",
+        "gate_3_spec": "auto",
+        "gate_4_plan": "auto",
+        "gate_5_review": "auto",
+        "gate_6_promote": "human"
+      },
+      "expected_approvers": {
+        "gate_2_requirements": ["data_product_owner", "legal_counsel"],
+        "gate_6_promote": ["data_product_owner"]
+      }
+    }
+  ]
+}

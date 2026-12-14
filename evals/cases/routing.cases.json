@@ -1,0 +1,108 @@
+{
+  "version": "0.1.0",
+  "description": "Tier 1 routing & domain-pack detection eval cases across all SDD stages and both reference Domain Packs.",
+  "skill_routing_cases": [
+    {
+      "id": "route-start-new",
+      "prompt": "Initialize a new SDD initiative for multi-module billing and identity, create context.yaml and capability map",
+      "expected_skill": "sdd-start"
+    },
+    {
+      "id": "route-explainer",
+      "prompt": "Explore the codebase and scan results to map entities, candidate public seams, risks, and open questions",
+      "expected_skill": "sdd-explainer"
+    },
+    {
+      "id": "route-interviewer",
+      "prompt": "Conduct design-tree frontier grilling to resolve open requirement questions and confirm decisions",
+      "expected_skill": "sdd-interviewer"
+    },
+    {
+      "id": "route-spec",
+      "prompt": "Author the canonical specification and technical design from confirmed decisions, lock public testing seams, and project to OpenSpec or Kiro",
+      "expected_skill": "sdd-spec"
+    },
+    {
+      "id": "route-planner",
+      "prompt": "Decompose the approved spec into vertical tracer-bullet slices arranged as an acyclic dependency DAG with output paths",
+      "expected_skill": "sdd-planner"
+    },
+    {
+      "id": "route-code",
+      "prompt": "Implement ready DAG frontier tasks using seam-based vertical-slice TDD and domain pack safety rules",
+      "expected_skill": "sdd-code"
+    },
+    {
+      "id": "route-review",
+      "prompt": "Run two-axis parallel review checking Standards vs Spec Fidelity plus fresh-context Doubt-Driven adversarial check",
+      "expected_skill": "sdd-review"
+    },
+    {
+      "id": "route-verify",
+      "prompt": "Execute stage 6 runtime verification after deploying the built artifact before production promotion",
+      "expected_skill": "sdd-verify"
+    },
+    {
+      "id": "route-check",
+      "prompt": "Run deterministic completeness and schema gate check before advancing to the next stage",
+      "expected_skill": "sdd-check"
+    },
+    {
+      "id": "route-status",
+      "prompt": "Show read-only observability report summarizing current stage, governance profile, confirmed decisions, and ready task frontier",
+      "expected_skill": "sdd-status"
+    },
+    {
+      "id": "route-data-scan",
+      "prompt": "Scan live read-only databases and APIs to capture schemas, row counts, null rates, and PII candidates into scan-results",
+      "expected_skill": "sdd-scan"
+    },
+    {
+      "id": "route-data-reconcile",
+      "prompt": "Validate actual pipeline output data for row counts, duplicate primary keys, PII leakage, quality rules, and volume anomalies",
+      "expected_skill": "sdd-reconcile"
+    },
+    {
+      "id": "route-api-scan",
+      "prompt": "Scan OpenAPI specs, router definitions, auth middleware, and DB schemas into scan-results before discovery",
+      "expected_skill": "sdd-api-scan"
+    },
+    {
+      "id": "route-api-smoke",
+      "prompt": "Run live OpenAPI contract conformance, negative authz 401/403 checks, readiness probes, and p95 latency SLO assertions",
+      "expected_skill": "sdd-smoke-verify"
+    },
+    {
+      "id": "route-odps-scan",
+      "prompt": "Scan existing odps.yaml, ODCS contracts, and data catalog metadata into odps-surface.yaml to inventory output ports and license posture",
+      "expected_skill": "sdd-odps-scan"
+    },
+    {
+      "id": "route-odps-author",
+      "prompt": "Author a schema-valid ODPS 4.0 odps.yaml manifest with ODCS contracts, DRY $ref SLA and dataQuality profiles, pricing plans, and validate-odps.ts",
+      "expected_skill": "sdd-odps-author"
+    },
+    {
+      "id": "route-odps-verify",
+      "prompt": "Execute validate-odps.ts for ODPS 4.0 schema and $ref integrity, verify output port ODCS conformance, live SLA and dataQuality objectives, and license compliance",
+      "expected_skill": "sdd-odps-verify"
+    }
+  ],
+  "pack_detection_cases": [
+    {
+      "id": "detect-data-pack",
+      "repo_files": ["dbt_project.yml", "models/orders.sql", "README.md"],
+      "expected_pack": "data-engineering"
+    },
+    {
+      "id": "detect-backend-api-pack",
+      "repo_files": ["openapi.yaml", "prisma/schema.prisma", "src/routes/users.ts"],
+      "expected_pack": "backend-api"
+    },
+    {
+      "id": "detect-open-data-product-pack",
+      "repo_files": ["odps.yaml", "contracts/odcs/orders.yaml", "README.md"],
+      "expected_pack": "open-data-product"
+    }
+  ]
+}

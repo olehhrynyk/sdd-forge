@@ -1,0 +1,16 @@
+# Standard pre-commit configuration for Pluggable SDD Framework & Data Products.
+# Install with: `pre-commit install` (or rely on auto-installed .git/hooks/pre-commit via `bun run secrets:install-hook`).
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.24.2
+    hooks:
+      - id: gitleaks
+        args: ["protect", "--staged", "--redact", "--no-banner"]
+
+  - repo: local
+    hooks:
+      - id: sdd-secret-guard
+        name: SDD Staged Secret & .env Blocker
+        entry: bun src/cli.ts secrets --staged
+        language: system
+        pass_filenames: false

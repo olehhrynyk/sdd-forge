@@ -1,0 +1,46 @@
+id: "openspec"
+name: "OpenSpec (Fission-AI) Spec Engine Adapter"
+version: "0.1.0"
+
+layout:
+  root: "openspec"
+  constitution: "openspec/project.md"
+  baseline_specs: "openspec/specs/{module}/spec.md"
+  active_change_dir: "openspec/changes/{initiative_id}"
+  proposal: "openspec/changes/{initiative_id}/proposal.md"
+  delta_specs: "openspec/changes/{initiative_id}/specs/{module}/spec.md"
+  design: "openspec/changes/{initiative_id}/design.md"
+  tasks: "openspec/changes/{initiative_id}/tasks.md"
+  archive_dir: "openspec/changes/archive"
+
+format_rules:
+  delta_headers: ["ADDED Requirements", "MODIFIED Requirements", "REMOVED Requirements"]
+  scenario_style: "GIVEN / WHEN / THEN"
+  proposal_required_sections: ["Why", "What Changes", "Impact"]
+
+command_map:
+  sdd-spec: "/opsx:propose"
+  sdd-planner: "/opsx:propose (tasks.md)"
+  sdd-code: "/opsx:apply"
+  sdd-verify: "/opsx:archive (post-gate promotion)"
+
+sync:
+  canonical_to_engine:
+    - source: ".sdd/constitution.md"
+      target: "openspec/project.md"
+    - source: ".sdd/specs/{module}/spec.md"
+      target: "openspec/changes/{initiative_id}/specs/{module}/spec.md"
+      transform: "diff_against_baseline_to_delta"
+    - source: ".sdd/specs/{module}/design.md"
+      target: "openspec/changes/{initiative_id}/design.md"
+    - source: ".sdd/specs/{module}/tasks.md"
+      target: "openspec/changes/{initiative_id}/tasks.md"
+  engine_to_canonical:
+    parse_delta_markers: true
+    parse_task_checkboxes: true
+    update_context_yaml_tasks: true
+
+change_tiers:
+  amendment: "Append small ADDED/MODIFIED delta in current change folder; invalidate affected tasks only"
+  partial_rerun: "Create new change folder for affected module delta; re-plan subgraph"
+  full_rerun: "Archive prior change; re-run Stage 0 discovery and regenerate baseline spec"

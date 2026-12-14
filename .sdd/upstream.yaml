@@ -1,0 +1,91 @@
+version: "0.1.0"
+
+# Declarative Upstream Pin & Sync Manifest (inspired by pstack-claude tools/upstream.json).
+# Upstream assets are synced into skills/upstream/<id>/ as read-only copies and verified
+# offline by `bun run upstream:check` via SHA-256 lockfile. Never hand-edit synced files.
+
+destination_root: "skills/upstream"
+
+sources:
+  - id: "mattpocock"
+    repo: "https://github.com/mattpocock/skills.git"
+    commit: "1fffdf0c54d934d4cde43044cdf7477ec5284dfd"
+    license: "MIT"
+    sync_mode: "curated" # Switch to "all" (or run `bun run upstream:sync:all`) to auto-discover all skills in skill_dirs
+    skill_dirs:
+      - "skills/engineering"
+      - "skills/productivity"
+    exclude:
+      - "setup-matt-pocock-skills"
+    skills:
+      - source_path: "skills/productivity/grilling"
+        name: "grilling"
+        stage_binding: "requirements"
+      - source_path: "skills/engineering/tdd"
+        name: "tdd"
+        stage_binding: "implementation"
+      - source_path: "skills/engineering/codebase-design"
+        name: "codebase-design"
+        stage_binding: "specification"
+      - source_path: "skills/engineering/domain-modeling"
+        name: "domain-modeling"
+        stage_binding: "specification"
+      - source_path: "skills/engineering/code-review"
+        name: "code-review"
+        stage_binding: "validation"
+      - source_path: "skills/engineering/diagnosing-bugs"
+        name: "diagnosing-bugs"
+        stage_binding: "implementation"
+      - source_path: "skills/engineering/implement-spec"
+        name: "implement-spec"
+        stage_binding: "factory"
+
+  - id: "pstack"
+    repo: "https://github.com/michael-denyer/pstack-claude.git"
+    commit: "fe58aa54bb386eb5b5a83b0e047b7dc1aa3e9b6f"
+    license: "MIT"
+    sync_mode: "curated" # Switch to "all" (or run `--source pstack --all-skills`) to pull ALL latest pstack skills + agents
+    skill_dirs:
+      - "plugins/pstack/skills"
+    agent_dirs:
+      - "plugins/pstack/agents"
+    exclude:
+      - "setup-pstack"
+    skills:
+      - source_path: "plugins/pstack/skills/deslop"
+        name: "deslop"
+        stage_binding: "implementation"
+      - source_path: "plugins/pstack/skills/interrogate"
+        name: "interrogate"
+        stage_binding: "validation"
+    files:
+      - source_path: "plugins/pstack/skills/poteto-mode/worker.md"
+        target_path: "references/pstack-worker.md"
+
+  - id: "addyosmani"
+    repo: "https://github.com/addyosmani/agent-skills.git"
+    commit: "57d90c8b288b6d87787e6451f24af6e095ef4488"
+    license: "MIT"
+    sync_mode: "curated" # Switch to "all" (or run `--source addyosmani --all-skills`) to pull ALL latest addyosmani skills + agents
+    skill_dirs:
+      - "skills"
+    agent_dirs:
+      - "agents"
+    exclude: []
+    skills:
+      - source_path: "skills/security-and-hardening"
+        name: "security-and-hardening"
+        stage_binding: "validation"
+    files:
+      - source_path: "references/security-checklist.md"
+        target_path: "references/security-checklist.md"
+      - source_path: "references/definition-of-done.md"
+        target_path: "references/definition-of-done.md"
+      - source_path: "references/orchestration-patterns.md"
+        target_path: "references/orchestration-patterns.md"
+      - source_path: "hooks/sdd-cache-pre.sh"
+        target_path: "hooks/sdd-cache-pre.sh"
+        executable: true
+      - source_path: "hooks/sdd-cache-post.sh"
+        target_path: "hooks/sdd-cache-post.sh"
+        executable: true

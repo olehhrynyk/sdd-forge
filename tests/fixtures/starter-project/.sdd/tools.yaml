@@ -1,0 +1,62 @@
+version: "0.1.0"
+
+# Abstract tool capabilities referenced by portable skills.
+# Runtime Adapters bind these to native CLI, MCP, or builtin tool invocations.
+capabilities:
+  sdd_validator:
+    kind: "script"
+    description: "Deterministic validator for .sdd/ context, schemas, skills, and adapter contracts"
+    stages: ["discovery", "requirements", "specification", "planning", "implementation", "check"]
+    command: "node scripts/validate-sdd.mjs"
+    read_only: true
+    required: true
+
+  test_runner:
+    kind: "cli"
+    description: "Execute automated test suite for vertical-slice TDD and verification"
+    stages: ["implementation", "validation", "runtime_verify"]
+    command: "npm test"
+    read_only: false
+    required: true
+
+  linter:
+    kind: "linter"
+    description: "Static code lint & formatting verification"
+    stages: ["implementation", "validation"]
+    command: "npm run lint"
+    read_only: true
+    required: false
+
+  secret_scanner:
+    kind: "cli"
+    description: "Scan staged/changed files for credentials, tokens, or unmasked secrets"
+    stages: ["validation"]
+    command: "gitleaks detect --no-git --source ."
+    read_only: true
+    required: false
+
+  db_inspector:
+    kind: "mcp"
+    description: "Read-only schema & sample profiler used by Data Engineering Pack (/sdd-scan, /sdd-reconcile)"
+    stages: ["prep", "discovery", "runtime_verify"]
+    mcp_server: "warehouse-readonly"
+    mcp_tool: "inspect_schema"
+    read_only: true
+    required: false
+
+  pipeline_runner:
+    kind: "cli"
+    description: "Run pipeline or staging workload prior to /sdd-verify"
+    stages: ["runtime_verify"]
+    command: "dbt build --select state:modified+"
+    read_only: false
+    required: false
+
+hooks:
+  session_start:
+    - "Inject active .sdd/context.yaml stage, governance profile, and open gates summary"
+  pre_tool_use:
+    - "Block writes outside declared task output_paths during Stage 4 (/sdd-code)"
+    - "Serve ETag-validated doc cache hits before redundant external fetches"
+  post_tool_use:
+    - "Append deterministic command verdicts to .sdd/audit/<initiative>.tsv"

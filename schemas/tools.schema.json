@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sdd-framework.dev/schemas/tools.schema.json",
+  "title": "SDD Tools & Capabilities Registry (.sdd/tools.yaml)",
+  "type": "object",
+  "required": ["version", "capabilities"],
+  "properties": {
+    "version": { "type": "string" },
+    "capabilities": {
+      "type": "object",
+      "description": "Logical capability IDs used by portable skills so skills never hardcode runtime-specific commands",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["kind", "stages"],
+        "properties": {
+          "kind": { "type": "string", "enum": ["mcp", "cli", "script", "linter", "builtin"] },
+          "description": { "type": "string" },
+          "stages": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "command": { "type": "string" },
+          "mcp_server": { "type": "string" },
+          "mcp_tool": { "type": "string" },
+          "read_only": { "type": "boolean", "default": false },
+          "required": { "type": "boolean", "default": false }
+        }
+      }
+    },
+    "hooks": {
+      "type": "object",
+      "description": "Deterministic hooks compiled by runtime adapters (e.g., ETag doc cache, pre-commit secret scan, session-start state injection)",
+      "properties": {
+        "session_start": { "type": "array", "items": { "type": "string" } },
+        "pre_tool_use": { "type": "array", "items": { "type": "string" } },
+        "post_tool_use": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

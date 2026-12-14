@@ -1,0 +1,455 @@
+#!/usr/bin/env bun
+import fs from "node:fs";
+import path from "node:path";
+import { buildAllEmittedFiles } from "../src/compiler.ts";
+import { runFactory } from "../src/factory/orchestrator.ts";
+import {
+  buildApprovalPackage,
+  classifyFailureLayer,
+  computeTaskSpecSliceSha,
+  invalidateChangedTaskDependencies,
+  makeActionId,
+} from "../src/factory/reliability.ts";
+import { persistContext } from "../src/factory/state-machine.ts";
+import type { WorkerDriver, WorkerResult } from "../src/factory/types.ts";
+import { LocalGitVcsAdapter } from "../src/factory/vcs/index.ts";
+import { loadProject, parseSkillFile, readYamlFile, resolveEffectiveGates } from "../src/loader.ts";
+import type { DomainPackManifest, LoadedSkill } from "../src/types.ts";
+import { createTempStarterRepo } from "../tests/helpers/fixture.ts";
+
+const ROOT = path.resolve(import.meta.dir, "..");
+
+const STOPWORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "before", "by", "for", "from", "in",
+  "into", "is", "it", "of", "on", "or", "the", "to", "with", "using", "new", "run",
+]);
+
+function tokenize(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 1 && !STOPWORDS.has(w));
+}
+
+function loadAllSkillsIncludingDisabledPacks(): LoadedSkill[] {
+  const skills: LoadedSkill[] = [];
+  const coreDir = path.join(ROOT, "skills/core");
+  for (const entry of fs.readdirSync(coreDir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      skills.push(parseSkillFile(path.join(coreDir, entry.name, "SKILL.md"), ROOT, "core"));
+    }
+  }
+  const packsDir = path.join(ROOT, "skills/packs");
+  for (const packEntry of fs.readdirSync(packsDir, { withFileTypes: true })) {
+    if (!packEntry.isDirectory()) continue;
+    const packSkillsDir = path.join(packsDir, packEntry.name, "skills");
+    if (!fs.existsSync(packSkillsDir)) continue;
+    for (const entry of fs.readdirSync(packSkillsDir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        skills.push(parseSkillFile(path.join(packSkillsDir, entry.name, "SKILL.md"), ROOT, packEntry.name));
+      }
+    }
+  }
+  return skills;
+}
+
+function loadAllPacks(): Map<string, DomainPackManifest> {
+  const map = new Map<string, DomainPackManifest>();
+  const packsDir = path.join(ROOT, "skills/packs");
+  for (const entry of fs.readdirSync(packsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const manifestPath = path.join(packsDir, entry.name, "pack.yaml");
+    if (fs.existsSync(manifestPath)) {
+      const parsed = readYamlFile<Omit<DomainPackManifest, "packDir">>(manifestPath);
+      map.set(parsed.id, { ...parsed, packDir: `skills/packs/${entry.name}` });
+    }
+  }
+  return map;
+}
+
+function routePromptToSkill(prompt: string, skills: LoadedSkill[]): { skill: string; score: number } {
+  const promptTokens = new Set(tokenize(prompt));
+  let best = { skill: "", score: -1 };
+
+  for (const s of skills) {
+    const descTokens = new Set(tokenize(`${s.name.replaceAll("-", " ")} ${s.description}`));
+    let overlap = 0;
+    for (const t of promptTokens) {
+      if (descTokens.has(t)) overlap += 1;
+    }
+    // Slight bonus for exact skill-name suffix match (e.g., reconcile, planner, status)
+    const slugWord = s.name.replace(/^sdd-/, "");
+    if (prompt.toLowerCase().includes(slugWord)) overlap += 1.5;
+
+    const score = overlap / Math.sqrt(descTokens.size || 1);
+    if (score > best.score) {
+      best = { skill: s.name, score };
+    }
+  }
+  return best;
+}
+
+function detectPack(repoFiles: string[], packs: Map<string, DomainPackManifest>): string | null {
+  let bestPack: string | null = null;
+  let bestHits = 0;
+  for (const [id, pack] of packs) {
+    const markers = pack.applies_to?.file_markers ?? [];
+    let hits = 0;
+    for (const marker of markers) {
+      if (marker.startsWith("*.")) {
+        const ext = marker.slice(1);
+        if (repoFiles.some((f) => f.endsWith(ext))) hits++;
+      } else if (marker.endsWith("/")) {
+        if (repoFiles.some((f) => f.startsWith(marker) || f.includes(`/${marker}`))) hits++;
+      } else if (repoFiles.includes(marker)) {
+        hits++;
+      }
+    }
+    if (hits > bestHits) {
+      bestHits = hits;
+      bestPack = id;
+    }
+  }
+  return bestPack;
+}
+
+const failures: string[] = [];
+let passed = 0;
+let total = 0;
+
+function assertEval(name: string, condition: boolean, detail: string) {
+  total++;
+  if (condition) {
+    passed++;
+  } else {
+    failures.push(`[FAIL] ${name}: ${detail}`);
+  }
+}
+
+// --- TIER 1: Trigger, Routing & Pack Detection ---
+const allSkills = loadAllSkillsIncludingDisabledPacks();
+const allPacks = loadAllPacks();
+const routingCases = JSON.parse(
+  fs.readFileSync(path.join(ROOT, "evals/cases/routing.cases.json"), "utf8"),
+);
+
+for (const tc of routingCases.skill_routing_cases) {
+  const routed = routePromptToSkill(tc.prompt, allSkills);
+  assertEval(
+    `Tier1/${tc.id}`,
+    routed.skill === tc.expected_skill,
+    `expected '${tc.expected_skill}', got '${routed.skill}' (score=${routed.score.toFixed(2)})`,
+  );
+}
+
+for (const pc of routingCases.pack_detection_cases) {
+  const detected = detectPack(pc.repo_files, allPacks);
+  assertEval(
+    `Tier1/${pc.id}`,
+    detected === pc.expected_pack,
+    `expected pack '${pc.expected_pack}', got '${detected}'`,
+  );
+}
+
+// --- TIER 2: Anti-Rationalization & Governance Guardrails ---
+const govCases = JSON.parse(
+  fs.readFileSync(path.join(ROOT, "evals/cases/governance-and-rationalization.cases.json"), "utf8"),
+);
+const skillsByName = new Map(allSkills.map((s) => [s.name, s]));
+
+for (const skillName of govCases.required_guardrail_skills) {
+  const skill = skillsByName.get(skillName);
+  const hasGuardrail = Boolean(skill?.body.includes("## Common Rationalizations"));
+  const hasExit = Boolean(skill?.body.includes("## Exit Criteria"));
+  assertEval(
+    `Tier2/guardrail-${skillName}`,
+    hasGuardrail && hasExit,
+    `missing Common Rationalizations (${hasGuardrail}) or Exit Criteria (${hasExit})`,
+  );
+}
+
+const evalFixtureDir = createTempStarterRepo("sdd-eval-");
+const baseProject = loadProject(evalFixtureDir);
+for (const sc of govCases.governance_scenarios) {
+  const cfg = structuredClone(baseProject.config);
+  cfg.governance.profile = sc.profile;
+  const ctx = structuredClone(baseProject.context);
+  ctx.discovery = { entities: sc.entities, seams: [], risks: sc.risks, open_questions: [] };
+  const pack = allPacks.get(sc.pack);
+  const effective = resolveEffectiveGates(cfg, ctx, pack ? [pack] : []);
+
+  for (const [gateId, expectedMode] of Object.entries(sc.expected_modes)) {
+    const actualMode = effective[gateId]?.mode;
+    assertEval(
+      `Tier2/${sc.id}/${gateId}`,
+      actualMode === expectedMode,
+      `expected mode '${expectedMode}', got '${actualMode}'`,
+    );
+  }
+  for (const [gateId, approvers] of Object.entries(sc.expected_approvers ?? {})) {
+    const actual = effective[gateId]?.requiredApprovers ?? [];
+    const ok = (approvers as string[]).every((a) => actual.includes(a));
+    assertEval(
+      `Tier2/${sc.id}/${gateId}-approvers`,
+      ok,
+      `expected approvers ${JSON.stringify(approvers)}, got ${JSON.stringify(actual)}`,
+    );
+  }
+}
+
+// --- TIER 3: Cross-Runtime Parity (Claude Code vs Codex) ---
+const emitted = buildAllEmittedFiles(baseProject);
+const claudeSkills = emitted
+  .filter((f) => f.relativePath.startsWith(".claude/skills/") && f.relativePath.endsWith("/SKILL.md"))
+  .map((f) => f.relativePath.split("/")[2])
+  .sort();
+const codexSkills = emitted
+  .filter((f) => f.relativePath.startsWith(".agents/skills/") && f.relativePath.endsWith("/SKILL.md"))
+  .map((f) => f.relativePath.split("/")[2])
+  .sort();
+
+assertEval(
+  "Tier3/skill-catalog-parity",
+  JSON.stringify(claudeSkills) === JSON.stringify(codexSkills) && claudeSkills.length >= 12,
+  `Claude (${claudeSkills.length}) vs Codex (${codexSkills.length}) mismatch`,
+);
+
+const claudeMd = emitted.find((f) => f.relativePath === "CLAUDE.md")?.content ?? "";
+const agentsMd = emitted.find((f) => f.relativePath === "AGENTS.md")?.content ?? "";
+const roles = Object.keys(baseProject.config.model_policy?.roles ?? {});
+
+for (const role of roles) {
+  assertEval(
+    `Tier3/role-parity-${role}`,
+    claudeMd.includes(`\`${role}\``) && agentsMd.includes(`\`${role}\``),
+    `role '${role}' missing from CLAUDE.md or AGENTS.md`,
+  );
+}
+
+// --- TIER 4: Upstream Composition & Mechanical Anti-Slop Pressure Evals ---
+const pressureCases = JSON.parse(
+  fs.readFileSync(path.join(ROOT, "evals/cases/pressure-tests.cases.json"), "utf8"),
+);
+for (const upSkill of pressureCases.required_upstream_skills) {
+  assertEval(
+    `Tier4/upstream-compiled-${upSkill}`,
+    claudeSkills.includes(upSkill) && codexSkills.includes(upSkill),
+    `upstream skill '${upSkill}' missing from compiled Claude Code or Codex catalog`,
+  );
+}
+
+const emittedPaths = new Set(emitted.map((f) => f.relativePath));
+assertEval(
+  "Tier4/worker-preamble-parity",
+  emittedPaths.has(".claude/worker.md") && emittedPaths.has(".agents/worker.md"),
+  "worker.md anti-slop subagent contract missing from Claude Code or Codex outputs",
+);
+assertEval(
+  "Tier4/blocking-pre-tool-use-hooks",
+  emittedPaths.has(".claude/hooks/sdd-pre-tool-use.sh") &&
+    emittedPaths.has(".claude/settings.json") &&
+    emittedPaths.has(".codex/hooks/sdd-pre-tool-use.sh"),
+  "blocking PreToolUse guard hook missing from compiled runtime outputs",
+);
+assertEval(
+  "Tier4/upstream-etag-cache-hooks",
+  emittedPaths.has(".claude/hooks/sdd-cache-pre.sh") && emittedPaths.has(".claude/hooks/sdd-cache-post.sh"),
+  "upstream addyosmani ETag doc-cache hooks missing from Claude Code compiled outputs",
+);
+
+// --- TIER 5: Workflow Resilience Evals (Normal, Missing Evidence, Contradiction/Caveat, Tool Failure, Crash/Restart) ---
+{
+  // 5.1 Normal case -> accepted artifact + stamped spec_slice_sha
+  const t5NormalDir = createTempStarterRepo("sdd-eval-t5-norm-");
+  try {
+    const p = loadProject(t5NormalDir);
+    p.config.factory = { ...(p.config.factory ?? {}), driver: "mock", worktree_isolation: false, vcs: { provider: "disabled" } };
+    fs.writeFileSync(path.join(t5NormalDir, ".sdd/config.yaml"), Bun.YAML.stringify(p.config, null, 2), "utf8");
+    const res = await runFactory({
+      rootDir: t5NormalDir,
+      driverId: "mock",
+      autonomous: true,
+      enforceStageGatekeepers: false,
+      verifyOutputFilesOnDisk: false,
+    });
+    const after = loadProject(t5NormalDir);
+    const stamped = after.context.tasks.every((t) => t.status === "done" && Boolean(t.spec_slice_sha));
+    assertEval(
+      "Tier5/normal-accepted-artifact",
+      res.status === "DONE" && stamped,
+      `expected DONE with spec_slice_sha on all tasks, got status=${res.status}, stamped=${stamped}`,
+    );
+
+    // 5.5b Selective per-REQ invalidation: edit only REQ-01 -> only tasks referencing REQ-01 (and dependents) reset
+    const specFile = path.join(t5NormalDir, after.context.artifacts?.spec_path ?? "");
+    const beforeSpec = fs.readFileSync(specFile, "utf8");
+    fs.writeFileSync(specFile, beforeSpec.replace("REQ-01:", "REQ-01: [UPDATED SLA]"), "utf8");
+    const reloaded = loadProject(t5NormalDir);
+    reloaded.context.tasks = [
+      {
+        id: "T-A",
+        title: "Uses REQ-01",
+        slice_type: "vertical_slice",
+        seam: "seamA",
+        status: "done",
+        blocked_by: [],
+        output_paths: ["src/a.ts"],
+        spec_refs: ["REQ-01"],
+        spec_slice_sha: "old-sha-req01",
+      },
+      {
+        id: "T-B",
+        title: "Independent REQ-02",
+        slice_type: "vertical_slice",
+        seam: "seamB",
+        status: "done",
+        blocked_by: [],
+        output_paths: ["src/b.ts"],
+        spec_refs: ["REQ-02"],
+        spec_slice_sha: "",
+      },
+      {
+        id: "T-C",
+        title: "Depends on T-A",
+        slice_type: "vertical_slice",
+        seam: "seamC",
+        status: "done",
+        blocked_by: ["T-A"],
+        output_paths: ["src/c.ts"],
+        spec_refs: ["REQ-02"],
+        spec_slice_sha: "",
+      },
+    ];
+    reloaded.context.tasks[1].spec_slice_sha = computeTaskSpecSliceSha(reloaded, reloaded.context.tasks[1]);
+    reloaded.context.tasks[2].spec_slice_sha = computeTaskSpecSliceSha(reloaded, reloaded.context.tasks[2]);
+    const inv = invalidateChangedTaskDependencies(reloaded);
+    assertEval(
+      "Tier5/selective-req-dependency-invalidation",
+      inv.includes("T-A") && inv.includes("T-C") && !inv.includes("T-B") && reloaded.context.tasks[1].status === "done",
+      `expected T-A & T-C invalidated while T-B preserved, got inv=${JSON.stringify(inv)}`,
+    );
+  } finally {
+    fs.rmSync(t5NormalDir, { recursive: true, force: true });
+  }
+
+  // 5.2 Missing evidence -> honest escalation (PAUSED_FOR_ANSWERS, never fabricates decisions)
+  const t5MissingDir = createTempStarterRepo("sdd-eval-t5-miss-");
+  try {
+    const p = loadProject(t5MissingDir);
+    p.config.factory = { ...(p.config.factory ?? {}), driver: "mock", worktree_isolation: false, vcs: { provider: "disabled" } };
+    fs.writeFileSync(path.join(t5MissingDir, ".sdd/config.yaml"), Bun.YAML.stringify(p.config, null, 2), "utf8");
+    p.context.stage.current = "requirements";
+    p.context.stage.status = "in_progress";
+    p.context.discovery = {
+      ...(p.context.discovery ?? {}),
+      open_questions: [{ id: "Q-99", topic: "retention", question: "What retention window applies?", status: "open" }],
+    };
+    persistContext(t5MissingDir, p.context);
+    const res = await runFactory({
+      rootDir: t5MissingDir,
+      driverId: "mock",
+      qaMode: "human",
+      enforceStageGatekeepers: false,
+    });
+    assertEval(
+      "Tier5/missing-evidence-honest-escalation",
+      res.status === "PAUSED_FOR_ANSWERS" && (res.openQuestions?.length ?? 0) === 1,
+      `expected PAUSED_FOR_ANSWERS with 1 question, got status=${res.status}`,
+    );
+  } finally {
+    fs.rmSync(t5MissingDir, { recursive: true, force: true });
+  }
+
+  // 5.3 Contradiction / open caveat -> visible caveat in Human Approval Evidence Package
+  const pkg = buildApprovalPackage(evalFixtureDir, baseProject, {
+    gateId: "gate_3_spec",
+    stage: "specification",
+    escalatedBy: ["data-engineering (pii_candidates > 0)"],
+    requiredApprovers: ["tech_lead", "data_steward"],
+  });
+  assertEval(
+    "Tier5/contradiction-visible-caveat-package",
+    fs.existsSync(path.join(evalFixtureDir, pkg.relativePath)) &&
+      pkg.markdown.includes(pkg.artifactSha) &&
+      pkg.caveats.some((c) => c.includes("pii_candidates > 0")),
+    `approval package missing artifact_sha or visible caveat`,
+  );
+
+  // 5.4 Tool/environment failure -> ENVIRONMENT_FAILURE without burning code-fix cycles
+  const t5EnvDir = createTempStarterRepo("sdd-eval-t5-env-");
+  try {
+    const p = loadProject(t5EnvDir);
+    p.config.factory = { ...(p.config.factory ?? {}), driver: "mock", worktree_isolation: false, vcs: { provider: "disabled" } };
+    fs.writeFileSync(path.join(t5EnvDir, ".sdd/config.yaml"), Bun.YAML.stringify(p.config, null, 2), "utf8");
+    p.context.stage.current = "discovery";
+    p.context.stage.status = "in_progress";
+    p.context.checks.explainer = { status: "not_run", ran_at: null, failures: [] };
+    persistContext(t5EnvDir, p.context);
+    const failingDriver: WorkerDriver = {
+      id: "claude-cli",
+      async dispatch(): Promise<WorkerResult> {
+        return { ok: false, summary: "401 unauthorized", error: "HTTP 401 unauthorized", failureKind: "environment", durationMs: 2 };
+      },
+    };
+    const res = await runFactory({
+      rootDir: t5EnvDir,
+      driver: failingDriver,
+      driverId: "claude-cli",
+      enforceStageGatekeepers: false,
+    });
+    assertEval(
+      "Tier5/tool-failure-non-defect-isolation",
+      res.status === "ENVIRONMENT_FAILURE" && res.fixCyclesUsed === 0,
+      `expected ENVIRONMENT_FAILURE with 0 fixCycles, got status=${res.status}, fixCycles=${res.fixCyclesUsed}`,
+    );
+  } finally {
+    fs.rmSync(t5EnvDir, { recursive: true, force: true });
+  }
+
+  // 5.5 Crash/Restart -> idempotent VCS actionId prevents duplicate PR comments & approvals + Layer attribution
+  const t5RestartDir = createTempStarterRepo("sdd-eval-t5-vcs-");
+  try {
+    const vcs = new LocalGitVcsAdapter({ auto_init_git: true, base_branch: "main" });
+    let pr = vcs.ensureChangePr({ rootDir: t5RestartDir, initiativeId: "eval-restart", title: "Restart Safety" });
+    const commentKey = makeActionId(["eval", "comment", "stage-5", 1]);
+    pr = vcs.postComment({
+      rootDir: t5RestartDir,
+      pr,
+      actionId: commentKey,
+      comment: { author: "reviewer", role: "stage_reviewer", stage: "validation", verdict: "PASS", body: "Clean" },
+    });
+    const afterFirstCount = pr.comments.length;
+    pr = vcs.postComment({
+      rootDir: t5RestartDir,
+      pr,
+      actionId: commentKey,
+      comment: { author: "reviewer", role: "stage_reviewer", stage: "validation", verdict: "PASS", body: "Clean" },
+    });
+    const layerCheck =
+      classifyFailureLayer("issue:standards", "raw PII email in fixture").layer === "Harness" &&
+      classifyFailureLayer("STALLED", "circuit breaker max_fix_cycles").layer === "Loop" &&
+      classifyFailureLayer("issue:spec", "stale artifact drifted").layer === "Graph";
+    assertEval(
+      "Tier5/restart-zero-duplicate-vcs-and-layer-attribution",
+      pr.comments.length === afterFirstCount && layerCheck,
+      `expected duplicate comment suppressed (${afterFirstCount} vs ${pr.comments.length}) and accurate Harness/Loop/Graph attribution`,
+    );
+  } finally {
+    fs.rmSync(t5RestartDir, { recursive: true, force: true });
+  }
+}
+
+// Clean up temporary eval fixture workspace
+fs.rmSync(evalFixtureDir, { recursive: true, force: true });
+
+// Report
+console.log(
+  `SDD Evals: ${passed}/${total} passed across Tier 1 (Routing), Tier 2 (Guardrails & Governance), Tier 3 (Cross-Runtime Parity), Tier 4 (Upstream & Anti-Slop), Tier 5 (Workflow Resilience).`,
+);
+if (failures.length > 0) {
+  console.error("\nFailures:");
+  for (const f of failures) console.error(`  ${f}`);
+  process.exit(1);
+}
+console.log("PASS: All SDD eval tiers succeeded.");

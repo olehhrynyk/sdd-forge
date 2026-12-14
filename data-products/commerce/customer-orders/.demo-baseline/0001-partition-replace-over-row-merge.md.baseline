@@ -1,0 +1,14 @@
+# ADR 0001: Atomic partition replace instead of row-level MERGE
+
+- Status: accepted (Gate 2, 2026-12-09, decision D-07)
+
+## Context
+Constitution #2 requires that re-running any `order_date_utc` yields identical row counts and revenue sums, under the title "Idempotent MERGE Writes". Two idempotent options existed: row upsert (`INSERT ... ON CONFLICT(order_id) DO UPDATE`) or replacing the whole Run Partition in one transaction.
+
+## Decision
+Replace the Run Partition atomically: `DELETE` rows for the Run Date and `INSERT` the rebuilt rows inside one transaction.
+
+## Consequences
+- Orders removed upstream disappear on re-run; an upsert would leave them stale.
+- Satisfies the constitution's idempotency outcome and the data-engineering pack rule "MERGE / atomic partition overwrite", but not the literal word "MERGE".
+- An `order_id` that moves between dates fails the run (PRIMARY KEY + grain guard) instead of being silently relocated.

@@ -1,0 +1,2121 @@
+import fs from "node:fs";
+import path from "node:path";
+import { generateSolutionArchitectureDoc, syncAdrsFromContext } from "../architecture-docs.ts";
+import { compileProject } from "../compiler.ts";
+import { refreshContextGraph } from "../context-graph.ts";
+import { sumTokenUsages } from "../cost-tracker.ts";
+import { evaluateStageGate, type GatekeeperStage } from "../gatekeeper.ts";
+import { loadProject } from "../loader.ts";
+import { writeTaskSpecSlice } from "../spec-slicer.ts";
+import type { AutonomyRung, FactoryDriverId, FactoryPresetId, LoadedProject, PullRequestRecord, VcsProviderId, VcsTransport } from "../types.ts";
+import { createDriver, type MockWorkerHandler } from "./drivers/index.ts";
+import { getFactoryPreset } from "./presets.ts";
+import {
+  appendFactoryRunLog,
+  buildApprovalPackage,
+  captureFileFingerprints,
+  checkIfChanged,
+  computeDefectSignature,
+  computeStageArtifactSha,
+  computeTaskSpecSliceSha,
+  computeWorkingTreeDiffSha,
+  computeWorkspaceChangeFingerprint,
+  detectFrozenFenceViolations,
+  extractTargetAndPreservedScope,
+  makeActionId,
+  reconcileFactoryStateOnStartup,
+  resolveEffectiveAutonomyRung,
+  saveRunFingerprint,
+} from "./reliability.ts";
+import { approveGate, persistContext, planNextFactoryAction } from "./state-machine.ts";
+import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver } from "./types.ts";
+import { createVcsAdapter, type VcsAdapter } from "./vcs/index.ts";
+import { cleanupTaskWorktree, createTaskWorktree, mergeTaskWorktree } from "./worktree.ts";
+
+export interface RunFactoryOptions {
+  rootDir: string;
+  /** Optional sharded initiative ID (loads .sdd/initiatives/<id>/context.yaml for conflict-free parallel runs) */
+  initiativeId?: string;
+  driverId?: FactoryDriverId;
+  driver?: WorkerDriver;
+  /** Optional per-role driver overrides (e.g., { stage_reviewer: "codex-cli", answerer: "codex-cli" }) */
+  roleDrivers?: Record<string, FactoryDriverId>;
+  /** Optional injected custom driver instances by role (useful in tests & multi-provider setups) */
+  roleDriverInstances?: Record<string, WorkerDriver>;
+  /** Run independent stage_reviewer after discovery/requirements/spec/planning and each implementation wave */
+  reviewEveryPhase?: boolean;
+  /** Stage 1 Q&A mode override: "direct" | "human" | "agent-then-human" */
+  qaMode?: "direct" | "human" | "agent-then-human";
+  /** Zero-human autonomous mode: auto-approves gates after mechanical gatekeepers & reviews pass */
+  autonomous?: boolean;
+  /** Pluggable VCS provider override ("disabled" | "local-git" | "github" | "gitlab") */
+  vcsProvider?: VcsProviderId;
+  /** Pluggable VCS transport override ("cli" | "mcp") */
+  vcsTransport?: VcsTransport;
+  /** Optional injected VCS adapter instance */
+  vcsAdapter?: VcsAdapter;
+  mockHandler?: MockWorkerHandler;
+  dryRun?: boolean;
+  /** Verify deterministic stage gatekeepers after each worker (default: true) */
+  enforceStageGatekeepers?: boolean;
+  /** Verify task output_paths on disk during Stage 4 code check (default: true) */
+  verifyOutputFilesOnDisk?: boolean;
+  /** Maximum orchestrator loop iterations as an extra safety guard (default: 30) */
+  maxSteps?: number;
+  /** Execution preset override: "demo" (fast balanced/low-effort + 10m timeout) | "prod" (reasoning/high-effort + 15m timeout) */
+  preset?: FactoryPresetId;
+  /** Optional explicit per-worker timeout override in milliseconds */
+  workerTimeoutMs?: number;
+  /** Detect stalled fix loops (identical blocking signature + unchanged diff). Defaults to true for live LLM drivers, false for mock. */
+  detectStalls?: boolean;
+  /** Optional wall-clock budget override in milliseconds (defaults to config.factory.budgets.max_wall_minutes) */
+  maxWallMs?: number;
+  /** Autonomy rung priced by cost-to-undo: investigate | draft | autopilot | full-autopilot */
+  autonomyRung?: AutonomyRung;
+  /** Pre-flight $0.00 change check: exit immediately with NO_CHANGE if workspace fingerprint matches last run */
+  ifChanged?: boolean;
+  /** Optional live progress callback invoked as each worker starts/finishes */
+  onEvent?: (message: string) => void;
+}
+
+export function resolveRoleModel(
+  project: LoadedProject,
+  role: string,
+  driverId?: FactoryDriverId,
+  presetOverride?: FactoryPresetId,
+): { model: string; effort: string } {
+  const effectivePreset = presetOverride ?? project.config.factory?.preset;
+  const presetSpec = getFactoryPreset(effectivePreset);
+  const presetRole = presetSpec?.roles?.[role];
+  const policy = project.config.model_policy?.roles?.[role];
+  const tier = presetRole?.tier ?? policy?.tier ?? presetSpec?.defaultTier ?? project.config.model_policy?.default_tier ?? "balanced";
+  const effort = presetRole?.effort ?? policy?.effort ?? presetSpec?.defaultEffort ?? "medium";
+  const preferredRuntimeId = driverId === "codex-cli" ? "codex" : driverId === "claude-cli" ? "claude-code" : undefined;
+  const runtime =
+    (preferredRuntimeId ? project.runtimeAdapters.find((r) => r.id === preferredRuntimeId) : undefined) ??
+    project.runtimeAdapters[0];
+  const resolved = runtime?.model_tiers?.[tier];
+  const baseModel = resolved?.models ? resolved.models[0] : resolved?.model ?? tier;
+  const model =
+    driverId === "openhands"
+      ? (process.env.SDD_OPENHANDS_MODEL?.trim() || process.env.LLM_MODEL?.trim() || baseModel)
+      : baseModel;
+  return { model, effort };
+}
+
+function sanitizeTsvCell(value: string, maxLen = 240): string {
+  return value.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim().slice(0, maxLen);
+}
+
+function appendAudit(rootDir: string, auditRel: string | null | undefined, stage: string, actor: string, cmd: string, verdict: string, detail: string) {
+  if (!auditRel) return;
+  const full = path.join(rootDir, auditRel);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  if (!fs.existsSync(full)) {
+    fs.writeFileSync(full, "timestamp\tstage\tactor\tcommand\tverdict\tdetail\n", "utf8");
+  }
+  const row = [
+    new Date().toISOString(),
+    sanitizeTsvCell(stage, 60),
+    sanitizeTsvCell(actor, 80),
+    sanitizeTsvCell(cmd, 120),
+    sanitizeTsvCell(verdict, 20),
+    sanitizeTsvCell(detail, 240),
+  ].join("\t");
+  fs.appendFileSync(full, `${row}\n`, "utf8");
+}
+
+function saveFactoryTimeline(
+  rootDir: string,
+  runId: string,
+  timeline: FactoryTimelineEntry[],
+  initiativeId?: string,
+) {
+  const dir = path.join(rootDir, ".sdd/audit");
+  fs.mkdirSync(dir, { recursive: true });
+  const fileName = initiativeId ? `factory-timeline-${initiativeId}.json` : "factory-timeline.json";
+  const totalUsage = sumTokenUsages(timeline.map((t) => t.usage));
+  fs.writeFileSync(
+    path.join(dir, fileName),
+    JSON.stringify(
+      {
+        runId,
+        initiativeId: initiativeId ?? null,
+        updated_at: new Date().toISOString(),
+        totalUsage,
+        timeline,
+      },
+      null,
+      2,
+    ) + "\n",
+    "utf8",
+  );
+}
+
+function resolveWorkerPreamble(rootDir: string): string {
+  if (fs.existsSync(path.join(rootDir, ".claude/worker.md"))) return ".claude/worker.md";
+  if (fs.existsSync(path.join(rootDir, ".agents/worker.md"))) return ".agents/worker.md";
+  return ".sdd/constitution.md";
+}
+
+function stageToCheckKey(stage: string): GatekeeperStage | null {
+  switch (stage) {
+    case "discovery":
+      return "explainer";
+    case "requirements":
+      return "interviewer";
+    case "specification":
+      return "spec";
+    case "planning":
+      return "planner";
+    default:
+      return null;
+  }
+}
+
+export async function runFactory(options: RunFactoryOptions): Promise<FactoryRunResult> {
+  const result = await runFactoryCore(options);
+  if (!options.dryRun) {
+    try {
+      const rootDir = path.resolve(options.rootDir);
+      const initId =
+        options.initiativeId ??
+        loadProject(rootDir, options.initiativeId ? { initiativeId: options.initiativeId } : undefined).context.initiative.id;
+      const note =
+        result.status === "NO_CHANGE"
+          ? "fingerprint unchanged"
+          : result.status === "PAUSED_AT_GATE" && result.pausedGate
+            ? `paused at ${result.pausedGate.gateId}`
+            : result.blockedReason ?? `completed ${result.stepsExecuted} step(s)`;
+      appendFactoryRunLog(rootDir, {
+        runId: result.runId,
+        initiativeId: initId,
+        status: result.status,
+        driver: result.driver,
+        rung: result.autonomyRung?.effective,
+        steps: result.stepsExecuted,
+        fixCycles: result.fixCyclesUsed,
+        tokens: result.totalUsage?.totalTokens ?? 0,
+        costUsd: result.totalUsage?.costUsd ?? 0,
+        note,
+      });
+    } catch {
+      // Never fail a completed Factory run because of auxiliary run-log I/O
+    }
+  }
+  return result;
+}
+
+async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunResult> {
+  const rootDir = path.resolve(options.rootDir);
+  const initiativeId = options.initiativeId;
+  const loadOpts = initiativeId ? { initiativeId } : undefined;
+  const initialProject = loadProject(rootDir, loadOpts);
+  const contextPath = initialProject.contextPath;
+  const driverId: FactoryDriverId = options.driver?.id ?? options.driverId ?? initialProject.config.factory?.driver ?? "mock";
+  const defaultDriver: WorkerDriver = options.driver ?? createDriver(driverId, options.mockHandler);
+  const driverCache = new Map<FactoryDriverId, WorkerDriver>([[driverId, defaultDriver]]);
+  const mergedRoleDrivers: Record<string, FactoryDriverId> = {
+    ...(initialProject.config.factory?.role_drivers ?? {}),
+    ...(options.roleDrivers ?? {}),
+  };
+  const getDriverForRole = (role: string): { driver: WorkerDriver; driverId: FactoryDriverId } => {
+    if (options.roleDriverInstances?.[role]) {
+      const inst = options.roleDriverInstances[role];
+      return { driver: inst, driverId: inst.id };
+    }
+    const targetId = mergedRoleDrivers[role] ?? driverId;
+    if (!driverCache.has(targetId)) {
+      driverCache.set(targetId, createDriver(targetId, options.mockHandler));
+    }
+    return { driver: driverCache.get(targetId)!, driverId: targetId };
+  };
+  const effectivePreset: FactoryPresetId | undefined = options.preset ?? initialProject.config.factory?.preset;
+  const presetSpec = getFactoryPreset(effectivePreset);
+  const roleModel = (p: LoadedProject, role: string, drvId?: FactoryDriverId) =>
+    resolveRoleModel(p, role, drvId, effectivePreset);
+  const reviewEveryPhase = options.reviewEveryPhase ?? Boolean(initialProject.config.factory?.review_every_phase);
+  const autonomous = options.autonomous ?? Boolean(initialProject.config.factory?.autonomous);
+  const rawQaMode = options.qaMode ?? initialProject.config.factory?.qa_mode ?? "direct";
+  const qaMode = autonomous && rawQaMode === "human" ? "agent-then-human" : rawQaMode;
+  const maxParallel = initialProject.config.factory?.max_parallel_workers ?? 3;
+  const useWorktrees = initialProject.config.factory?.worktree_isolation ?? true;
+  const maxFixCycles = initialProject.config.factory?.max_fix_cycles ?? 3;
+  const workerTimeoutMs =
+    options.workerTimeoutMs ??
+    presetSpec?.perWorkerTimeoutMs ??
+    initialProject.config.factory?.budgets?.per_worker_timeout_ms ??
+    600_000;
+  const enforceGates = options.enforceStageGatekeepers ?? true;
+  const verifyDisk = options.verifyOutputFilesOnDisk ?? true;
+  const maxSteps = options.maxSteps ?? 60;
+
+  const runId = initiativeId ? `factory-${initiativeId}-${Date.now()}` : `factory-${Date.now()}`;
+  const requestedRung = options.autonomyRung ?? initialProject.config.factory?.autonomy_rung;
+  const rungInfo = requestedRung ? resolveEffectiveAutonomyRung(rootDir, initialProject, requestedRung) : undefined;
+  if (rungInfo?.steppedDownReason) {
+    options.onEvent?.(`[RUNG] ${rungInfo.steppedDownReason}`);
+  }
+
+  // Pre-flight $0.00 change check for scheduled/Kestra/CI runs: exit immediately if nothing changed since last run
+  if (options.ifChanged && !options.dryRun) {
+    const changeCheck = checkIfChanged(rootDir, initialProject, initiativeId);
+    if (!changeCheck.changed) {
+      options.onEvent?.(
+        `[NO_CHANGE] Workspace fingerprint unchanged (${changeCheck.currentSha}) — skipped LLM execution ($0.00).`,
+      );
+      return {
+        runId,
+        status: "NO_CHANGE",
+        driver: driverId,
+        autonomyRung: rungInfo,
+        fixCyclesUsed: 0,
+        stepsExecuted: 0,
+        timeline: [],
+      };
+    }
+  }
+
+  const effectiveAutonomous =
+    rungInfo?.effective === "autopilot" || rungInfo?.effective === "full-autopilot"
+      ? true
+      : rungInfo?.effective === "investigate" || rungInfo?.effective === "draft"
+        ? false
+        : autonomous;
+  const effectiveQaMode =
+    (effectiveAutonomous || rungInfo?.effective === "draft") && rawQaMode === "human"
+      ? "agent-then-human"
+      : rawQaMode;
+
+  const timeline: FactoryTimelineEntry[] = [];
+  let fixCyclesUsed = 0;
+  let stage5FixCyclesUsed = 0;
+  const phaseFixCyclesByStage: Record<string, number> = {};
+  let step = 0;
+
+  const maybeCompileProjections = (stageName: string) => {
+    if (options.dryRun || (stageName !== "specification" && stageName !== "planning")) return;
+    try {
+      const compiled = compileProject({ rootDir, initiativeId });
+      options.onEvent?.(
+        `[COMPILE] Synced projections after ${stageName} (${compiled.updated.length} updated, ${compiled.created.length} created).`,
+      );
+    } catch {
+      // Ignore in minimal mock fixtures lacking full adapter paths
+    }
+  };
+
+  // Pluggable VCS / PR layer: every change is a branch + PR, every review is a PR comment, every final approve merges the PR
+  // Under autonomy rung "investigate", never mutate git branches or open PRs.
+  const vcsConfig = {
+    ...(initialProject.config.factory?.vcs ?? { provider: "disabled" as VcsProviderId }),
+    ...(options.vcsProvider ? { provider: options.vcsProvider } : {}),
+    ...(options.vcsTransport ? { transport: options.vcsTransport } : {}),
+    ...(rungInfo?.effective === "investigate" ? { provider: "disabled" as VcsProviderId } : {}),
+  };
+  const vcs: VcsAdapter = options.vcsAdapter ?? createVcsAdapter(vcsConfig);
+  let activePr: PullRequestRecord | null = null;
+
+  const syncPrPointer = (pr: PullRequestRecord | null) => {
+    if (!pr || options.dryRun) return;
+    const p = loadProject(rootDir, loadOpts);
+    p.context.pull_request = {
+      id: pr.id,
+      provider: pr.provider,
+      branch: pr.branch,
+      base_branch: pr.base_branch,
+      status: pr.status,
+      url: pr.url,
+      merge_commit: pr.merge_commit ?? null,
+    };
+    persistContext(rootDir, p.context, contextPath);
+  };
+
+  if (!options.dryRun && vcs.id !== "disabled") {
+    activePr = vcs.ensureChangePr({
+      rootDir,
+      initiativeId: initialProject.context.initiative.id,
+      title: initialProject.context.initiative.title,
+    });
+    if (activePr) {
+      syncPrPointer(activePr);
+      options.onEvent?.(
+        `[VCS] ${activePr.id} (${activePr.provider}) active on branch '${activePr.branch}' -> '${activePr.base_branch}'`,
+      );
+      appendAudit(
+        rootDir,
+        initialProject.context.artifacts?.audit_trail_path,
+        "vcs",
+        `vcs:${activePr.provider}`,
+        `sdd-vcs:open-pr`,
+        "PASS",
+        `${activePr.id} ${activePr.branch} -> ${activePr.base_branch}`,
+      );
+    }
+  }
+
+  const graphCfg = initialProject.config.context_graph;
+  const maybeRefreshGraph = (trigger: string) => {
+    if (options.dryRun || !graphCfg || graphCfg.provider === "none" || graphCfg.auto_refresh === false) return;
+    const g = refreshContextGraph(rootDir, graphCfg);
+    if (g.ran) {
+      options.onEvent?.(`[GRAPH] Refreshed (${g.effective}) after ${trigger}: ${g.detail}`);
+    }
+  };
+  maybeRefreshGraph("startup");
+
+  // Recovery-as-reconciliation on startup: clean orphaned worktrees, verify branch/PR, invalidate drifted approvals/reviews/tasks
+  const recProj = options.dryRun ? null : loadProject(rootDir, loadOpts);
+  const reconciliation = recProj
+    ? reconcileFactoryStateOnStartup(rootDir, recProj)
+    : {
+        orphanedWorktreesCleaned: 0,
+        invalidatedGates: [],
+        invalidatedReviews: [],
+        invalidatedTasks: [],
+        warnings: [],
+        mutatedContext: false,
+      };
+  if (recProj && reconciliation.mutatedContext) {
+    persistContext(rootDir, recProj.context, contextPath);
+  }
+  if (
+    reconciliation.orphanedWorktreesCleaned > 0 ||
+    reconciliation.invalidatedGates.length > 0 ||
+    reconciliation.invalidatedReviews.length > 0 ||
+    reconciliation.invalidatedTasks.length > 0
+  ) {
+    options.onEvent?.(
+      `[RECONCILE] Startup reconciliation: cleaned_worktrees=${reconciliation.orphanedWorktreesCleaned}, invalidated_gates=[${reconciliation.invalidatedGates.join(",")}], invalidated_reviews=[${reconciliation.invalidatedReviews.join(",")}], invalidated_tasks=[${reconciliation.invalidatedTasks.join(",")}]`,
+    );
+  }
+  const reconciliationSummary =
+    reconciliation.orphanedWorktreesCleaned > 0 ||
+    reconciliation.invalidatedGates.length > 0 ||
+    reconciliation.invalidatedReviews.length > 0 ||
+    reconciliation.invalidatedTasks.length > 0 ||
+    reconciliation.warnings.length > 0
+      ? {
+          orphanedWorktreesCleaned: reconciliation.orphanedWorktreesCleaned,
+          invalidatedGates: reconciliation.invalidatedGates,
+          invalidatedReviews: reconciliation.invalidatedReviews,
+          invalidatedTasks: reconciliation.invalidatedTasks,
+          warnings: reconciliation.warnings,
+        }
+      : undefined;
+
+  const runStartedAt = performance.now();
+  const maxWallMs = options.maxWallMs ?? (initialProject.config.factory?.budgets?.max_wall_minutes ?? 60) * 60_000;
+  const enableStallDetection = options.detectStalls ?? driverId !== "mock";
+  let prevStage5DefectSig: string | null = null;
+  let prevStage5DiffSha: string | null = null;
+  let lastStage5FixSummary = "";
+
+  while (step < maxSteps) {
+    if (!options.dryRun && step > 0 && performance.now() - runStartedAt > maxWallMs) {
+      saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+      return {
+        runId,
+        status: "BUDGET_EXCEEDED",
+        driver: driverId,
+        blockedReason: `Exceeded wall-time budget (${Math.round(maxWallMs / 1000)}s) after ${step} step(s).`,
+        reconciliation: reconciliationSummary,
+        fixCyclesUsed,
+        stepsExecuted: step,
+        totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+        pullRequest: activePr ?? undefined,
+        timeline,
+      };
+    }
+    const project = loadProject(rootDir, loadOpts);
+    let action = planNextFactoryAction(project, stage5FixCyclesUsed, maxFixCycles, {
+      reviewEveryPhase,
+      qaMode: effectiveQaMode,
+      autonomous: effectiveAutonomous,
+    });
+
+    // Autonomy Rung "investigate": read-only discovery & requirements only — stop cleanly before specification/coding/PRs
+    if (
+      rungInfo?.effective === "investigate" &&
+      ((action.kind === "RUN_STAGE" && action.stage !== "discovery" && action.stage !== "requirements") ||
+        (action.kind === "RUN_PHASE_REVIEW" && action.stage !== "discovery" && action.stage !== "requirements") ||
+        action.kind === "RUN_WAVE_TASKS" ||
+        action.kind === "RUN_TWO_AXIS_REVIEW" ||
+        action.kind === "RUN_FIX_CYCLE" ||
+        action.kind === "DONE")
+    ) {
+      action = {
+        kind: "PAUSE_FOR_GATE",
+        gateId: "gate_2_requirements",
+        stage: "requirements",
+        escalatedBy: ["autonomy_rung=investigate (read-only boundary)"],
+        requiredApprovers: ["data_product_owner"],
+      };
+    }
+
+    // Autonomy Rung "draft": finish every reversible step and park cleanly ONCE right before irreversible promote/merge
+    if (
+      rungInfo?.effective === "draft" &&
+      action.kind === "DONE" &&
+      project.context.gates?.gate_6_promote?.status !== "approved"
+    ) {
+      action = {
+        kind: "PAUSE_FOR_GATE",
+        gateId: "gate_6_promote",
+        stage: "runtime_verify",
+        escalatedBy: [
+          rungInfo.steppedDownReason ?? "autonomy_rung=draft (reversible work complete; human approval required before promote/merge)",
+        ],
+        requiredApprovers: ["data_product_owner"],
+      };
+    }
+
+    if (action.kind === "DONE") {
+      if (!options.dryRun) {
+        project.context.stage.current = "done";
+        project.context.stage.status = "completed";
+        persistContext(rootDir, project.context, contextPath);
+
+        // Automatically sync ADRs (.sdd/adr/*.md) and refresh Final As-Built docs/SOLUTION-ARCHITECTURE.md
+        try {
+          const archDocs = generateSolutionArchitectureDoc(project, { backfillContextRefs: true });
+          if (archDocs.adrSync.updatedDecisionRefs > 0) {
+            persistContext(rootDir, project.context, contextPath);
+          }
+          options.onEvent?.(
+            `[DOCS] Generated ${archDocs.relativeDocPath} + ${archDocs.adrSync.records.length} ADR(s) (${archDocs.adrSync.created.length} new)`,
+          );
+          appendAudit(
+            rootDir,
+            project.context.artifacts?.audit_trail_path,
+            "done",
+            "factory:docs",
+            "sdd-docs:generate",
+            "PASS",
+            `Generated ${archDocs.relativeDocPath} and synced ${archDocs.adrSync.records.length} ADR(s)`,
+          );
+          timeline.push({
+            timestamp: new Date().toISOString(),
+            step,
+            action: "GENERATE_ARCHITECTURE_DOCS",
+            role: "docs_generator",
+            model: "deterministic",
+            verdict: "PASS",
+            durationMs: 0,
+            summary: `Generated ${archDocs.relativeDocPath} + ${archDocs.adrSync.records.length} ADR(s) in .sdd/adr/`,
+          });
+          if (activePr) {
+            vcs.commitStage({
+              rootDir,
+              pr: activePr,
+              stage: "docs",
+              message: `generated ${archDocs.relativeDocPath} and synced ${archDocs.adrSync.records.length} ADR(s)`,
+            });
+          }
+        } catch (err) {
+          options.onEvent?.(
+            `[DOCS] Warning: failed to generate architecture docs: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+
+        saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+
+        if (activePr && vcs.config.auto_merge_on_approve !== false && activePr.status !== "merged") {
+          step++;
+          const mergeActor =
+            project.context.gates?.gate_6_promote?.approvers?.[0]?.actor ??
+            (autonomous ? "autonomous:factory" : "sdd-approver");
+          activePr = vcs.mergePr({
+            rootDir,
+            pr: activePr,
+            actor: mergeActor,
+            notes: "Merged after all SDD gates, reviews, and Stage 6 verification passed",
+            actionId: makeActionId(["vcs-merge", project.context.initiative.id, activePr.id]),
+          });
+          syncPrPointer(activePr);
+          options.onEvent?.(
+            `[VCS] Merged ${activePr.id}: '${activePr.branch}' -> '${activePr.base_branch}'${activePr.merge_commit ? ` @ ${activePr.merge_commit}` : ""}`,
+          );
+          appendAudit(
+            rootDir,
+            project.context.artifacts?.audit_trail_path,
+            "done",
+            `vcs:${activePr.provider}`,
+            `sdd-vcs:merge-pr`,
+            "PASS",
+            `Merged ${activePr.id} (${activePr.branch} -> ${activePr.base_branch}${activePr.merge_commit ? ` @ ${activePr.merge_commit}` : ""})`,
+          );
+          timeline.push({
+            timestamp: new Date().toISOString(),
+            step,
+            action: `MERGE_PR(${activePr.id})`,
+            role: `vcs[${activePr.provider}]`,
+            model: "deterministic",
+            verdict: "PASS",
+            durationMs: 0,
+            summary: `Merged ${activePr.branch} into ${activePr.base_branch}${activePr.merge_commit ? ` (${activePr.merge_commit})` : ""}`,
+          });
+          saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+          vcs.commitStage({ rootDir, pr: activePr, stage: "done", message: `persist final state after merging ${activePr.id}` });
+        }
+        saveRunFingerprint(rootDir, computeWorkspaceChangeFingerprint(rootDir, loadProject(rootDir, loadOpts)), initiativeId);
+      }
+      return {
+        runId,
+        status: "DONE",
+        driver: driverId,
+        autonomyRung: rungInfo,
+        reconciliation: reconciliationSummary,
+        fixCyclesUsed,
+        stepsExecuted: step,
+        totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+        pullRequest: activePr ?? undefined,
+        timeline,
+      };
+    }
+
+    if (action.kind === "PAUSE_FOR_GATE") {
+      const canAutoApproveGate =
+        effectiveAutonomous ||
+        (rungInfo?.effective === "draft" && action.gateId !== "gate_6_promote");
+      if (canAutoApproveGate && !options.dryRun) {
+        step++;
+        approveGate(
+          rootDir,
+          action.gateId,
+          "autonomous:factory",
+          `Auto-approved in zero-human autonomous mode after mechanical gatekeepers & reviews passed`,
+          initiativeId,
+        );
+        if (activePr) {
+          activePr = vcs.recordApproval({
+            rootDir,
+            pr: activePr,
+            gateId: action.gateId,
+            actor: "autonomous:factory",
+            notes: "Auto-approved in zero-human autonomous mode",
+            actionId: makeActionId([
+              "vcs-approve",
+              project.context.initiative.id,
+              action.gateId,
+              computeStageArtifactSha(rootDir, project, action.gateId),
+            ]),
+          });
+          syncPrPointer(activePr);
+        }
+        const escNote = action.escalatedBy.length > 0 ? ` [${action.escalatedBy.join(", ")}]` : "";
+        options.onEvent?.(`[AUTO-GATE] step ${step} AUTO_APPROVE_GATE(${action.gateId})${escNote}`);
+        appendAudit(
+          rootDir,
+          project.context.artifacts?.audit_trail_path,
+          action.stage,
+          "autonomous:factory",
+          `sdd-factory:auto-approve-${action.gateId}`,
+          "PASS",
+          `Autonomous mode auto-approved ${action.gateId}${escNote}`,
+        );
+        timeline.push({
+          timestamp: new Date().toISOString(),
+          step,
+          action: `AUTO_APPROVE_GATE(${action.gateId})`,
+          role: "autonomous_gate",
+          model: "deterministic",
+          verdict: "PASS",
+          durationMs: 0,
+          summary: `Auto-approved ${action.gateId} in autonomous mode${escNote}`,
+        });
+        continue;
+      }
+
+      timeline.push({
+        timestamp: new Date().toISOString(),
+        step: step + 1,
+        action: `PAUSE_FOR_GATE(${action.gateId})`,
+        role: "human_gate",
+        model: "human",
+        verdict: "PAUSED",
+        durationMs: 0,
+        summary: `Awaiting human approval for ${action.gateId}${action.escalatedBy.length > 0 ? ` [${action.escalatedBy.join(", ")}]` : ""}`,
+      });
+      let approvalPackagePath: string | undefined;
+      if (!options.dryRun) {
+        const pkg = buildApprovalPackage(rootDir, project, {
+          gateId: action.gateId,
+          stage: action.stage,
+          escalatedBy: action.escalatedBy,
+          requiredApprovers: action.requiredApprovers,
+          initiativeId,
+        });
+        approvalPackagePath = pkg.relativePath;
+        options.onEvent?.(`[APPROVAL-PKG] ${pkg.cliSummary}`);
+
+        project.context.stage.current = action.stage;
+        project.context.stage.status = "awaiting_gate";
+        persistContext(rootDir, project.context, contextPath);
+        saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+        if (activePr) {
+          const pkgActionId = makeActionId(["vcs-approval-pkg", project.context.initiative.id, action.gateId, pkg.artifactSha]);
+          activePr = vcs.postComment({
+            rootDir,
+            pr: activePr,
+            actionId: pkgActionId,
+            comment: {
+              author: "sdd-factory",
+              role: "gate_package",
+              stage: action.gateId,
+              verdict: "INFO",
+              body: `Human Approval Evidence Package ready at \`${pkg.relativePath}\` (artifact_sha=\`${pkg.artifactSha}\`). Required approvers: ${action.requiredApprovers.join(", ") || "owner"}. Checks: ${pkg.checksAndVerdicts.length}; Caveats: ${pkg.caveats.filter((c) => !c.startsWith("No open caveats")).length}.`,
+            },
+          });
+          vcs.commitStage({
+            rootDir,
+            pr: activePr,
+            stage: action.stage,
+            message: `awaiting approval at ${action.gateId}`,
+            actionId: makeActionId(["vcs-commit-gate", project.context.initiative.id, action.gateId, pkg.artifactSha]),
+          });
+        }
+        saveRunFingerprint(rootDir, computeWorkspaceChangeFingerprint(rootDir, loadProject(rootDir, loadOpts)), initiativeId);
+      }
+      return {
+        runId,
+        status: "PAUSED_AT_GATE",
+        driver: driverId,
+        autonomyRung: rungInfo,
+        pausedGate: {
+          gateId: action.gateId,
+          stage: action.stage,
+          escalatedBy: action.escalatedBy,
+          requiredApprovers: action.requiredApprovers,
+          approvalPackagePath,
+        },
+        fixCyclesUsed,
+        stepsExecuted: step,
+        totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+        pullRequest: activePr ?? undefined,
+        timeline,
+      };
+    }
+
+    if (action.kind === "PAUSE_FOR_ANSWERS") {
+      timeline.push({
+        timestamp: new Date().toISOString(),
+        step: step + 1,
+        action: `PAUSE_FOR_ANSWERS(${action.openQuestions.length})`,
+        role: "human_qa",
+        model: "human",
+        verdict: "PAUSED",
+        durationMs: 0,
+        summary: `Awaiting human answers to ${action.openQuestions.length} open question(s): ${action.openQuestions.map((q) => q.id).join(", ")}`,
+      });
+      if (!options.dryRun) {
+        project.context.stage.current = "requirements";
+        project.context.stage.status = "awaiting_answers";
+        persistContext(rootDir, project.context, contextPath);
+        saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+      }
+      return {
+        runId,
+        status: "PAUSED_FOR_ANSWERS",
+        driver: driverId,
+        openQuestions: action.openQuestions,
+        fixCyclesUsed,
+        stepsExecuted: step,
+        totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+        timeline,
+      };
+    }
+
+    if (action.kind === "BLOCKED") {
+      timeline.push({
+        timestamp: new Date().toISOString(),
+        step: step + 1,
+        action: `BLOCKED(${action.stage})`,
+        role: "orchestrator",
+        model: "deterministic",
+        verdict: "BLOCKED",
+        durationMs: 0,
+        summary: action.reason,
+      });
+      if (!options.dryRun) {
+        project.context.stage.status = "blocked";
+        persistContext(rootDir, project.context, contextPath);
+        saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+      }
+      return {
+        runId,
+        status: "BLOCKED",
+        driver: driverId,
+        blockedReason: action.reason,
+        fixCyclesUsed,
+        stepsExecuted: step,
+        timeline,
+      };
+    }
+
+    step++;
+    const preamble = resolveWorkerPreamble(rootDir);
+
+    if (options.dryRun) {
+      const desc =
+        action.kind === "RUN_WAVE_TASKS"
+          ? `Wave ${action.waveIndex}: [${action.tasks.map((t) => t.id).join(", ")}] (max_parallel=${maxParallel}, worktrees=${useWorktrees})`
+          : action.kind === "RUN_TWO_AXIS_REVIEW"
+            ? `Parallel 2-axis review (cycle ${action.cycle}): Standards || Spec Fidelity`
+            : action.kind === "RUN_FIX_CYCLE"
+              ? `Fix cycle ${action.cycle}/${maxFixCycles} for ${action.blockingIssues.length} blocking issue(s)`
+              : `Run stage ${action.stage} via role ${action.role}`;
+      timeline.push({
+        timestamp: new Date().toISOString(),
+        step,
+        action: action.kind,
+        role: "role" in action ? action.role : action.roles.join("+"),
+        model: "dry-run",
+        verdict: "DRY_RUN",
+        durationMs: 0,
+        summary: desc,
+      });
+      return {
+        runId,
+        status: "DRY_RUN",
+        driver: driverId,
+        fixCyclesUsed,
+        stepsExecuted: step,
+        timeline,
+      };
+    }
+
+    // --- Execute RUN_PHASE_REVIEW (Independent / Cross-Driver Review After Any Phase) ---
+    if (action.kind === "RUN_PHASE_REVIEW") {
+      const { driver: revDriver, driverId: revDriverId } = getDriverForRole("stage_reviewer");
+      const { model, effort } = roleModel(project, "stage_reviewer", revDriverId);
+      options.onEvent?.(
+        `[START] step ${step} PHASE_REVIEW(${action.stage}) via stage_reviewer/${model} (driver=${revDriverId})...`,
+      );
+      const brief: WorkerBrief = {
+        runId,
+        role: "stage_reviewer",
+        stage: `phase_review:${action.stage}`,
+        model,
+        effort,
+        cwd: rootDir,
+        workerPreamblePath: preamble,
+        pointers: [
+          ".sdd/config.yaml",
+          contextPath,
+          ".sdd/constitution.md",
+          ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
+          ...(project.context.artifacts?.scan_results ?? []),
+        ],
+        objective: `Independently audit the outputs of SDD stage '${action.stage}' for accuracy, completeness, PII safety, and constitution compliance. Report any blocking gaps or confirm PASS.`,
+        timeoutMs: workerTimeoutMs,
+        accessMode: "readonly",
+        expectStructuredVerdict: true,
+      };
+
+      const res = await revDriver.dispatch(brief);
+      const reloaded = loadProject(rootDir, loadOpts);
+      reloaded.context.phase_reviews = reloaded.context.phase_reviews ?? {};
+      const blocking = (res.issues ?? []).filter((i) => i.severity === "blocking");
+
+      if (!res.ok || blocking.length > 0) {
+        const findingSummary = res.error ?? blocking.map((b) => `[${b.id}] ${b.description} (${b.evidence})`).join("; ") ?? res.summary;
+        reloaded.context.phase_reviews[action.stage] = {
+          status: "fail",
+          reviewer_driver: revDriverId,
+          reviewer_model: model,
+          reviewed_at: new Date().toISOString(),
+          notes: findingSummary.slice(0, 500),
+        };
+        reloaded.context.issues = [...(reloaded.context.issues ?? []), ...blocking];
+        persistContext(rootDir, reloaded.context, contextPath);
+        appendAudit(
+          rootDir,
+          reloaded.context.artifacts?.audit_trail_path,
+          action.stage,
+          `factory:stage_reviewer:${revDriverId}`,
+          `sdd-factory:phase-review-${action.stage}`,
+          "FAIL",
+          findingSummary,
+        );
+        timeline.push({
+          timestamp: new Date().toISOString(),
+          step,
+          action: `PHASE_REVIEW(${action.stage})`,
+          role: `stage_reviewer[${revDriverId}]`,
+          model,
+          verdict: "FAIL",
+          durationMs: res.durationMs,
+          usage: res.usage,
+          summary: res.error ?? res.summary,
+        });
+        if (activePr) {
+          activePr = vcs.postComment({
+            rootDir,
+            pr: activePr,
+            comment: {
+              author: `stage_reviewer[${revDriverId}]`,
+              role: "stage_reviewer",
+              stage: `phase_review:${action.stage}`,
+              verdict: "FAIL",
+              body: res.error ?? res.summary,
+              issues: blocking.map((b) => ({
+                id: b.id,
+                severity: b.severity,
+                description: b.description,
+                evidence: b.evidence,
+              })),
+            },
+          });
+        }
+
+        // If reviewer completed cleanly with actionable findings and per-stage fix budget remains, bounce back to owning author role!
+        const stageFixUsed = phaseFixCyclesByStage[action.stage] ?? 0;
+        const canFix = !res.error && blocking.length > 0 && stageFixUsed < maxFixCycles;
+        if (!canFix) {
+          saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+          return {
+            runId,
+            status: "BLOCKED",
+            driver: revDriverId,
+            blockedReason: `Phase review for '${action.stage}' (${revDriverId}/${model}) rejected: ${findingSummary}`,
+            fixCyclesUsed,
+            stepsExecuted: step,
+            totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+            timeline,
+          };
+        }
+
+        const nextStageCycle = stageFixUsed + 1;
+        phaseFixCyclesByStage[action.stage] = nextStageCycle;
+        fixCyclesUsed++;
+        step++;
+        const authorRoleByStage: Record<string, string> = {
+          discovery: "explainer",
+          requirements: "interviewer",
+          specification: "spec_author",
+          planning: "planner",
+        };
+        const authorRole = authorRoleByStage[action.stage] ?? "explainer";
+        const { driver: authorDriver, driverId: authorDriverId } = getDriverForRole(authorRole);
+        const authorModel = roleModel(reloaded, authorRole, authorDriverId);
+        const numberedFindings = blocking
+          .map((b, i) => `${i + 1}. [${b.id}] ${b.description} (evidence: ${b.evidence})`)
+          .join("\n");
+
+        options.onEvent?.(
+          `[START] step ${step} PHASE_FIX(${action.stage}, cycle ${nextStageCycle}/${maxFixCycles}) via ${authorRole}/${authorModel.model} (driver=${authorDriverId})...`,
+        );
+        const fixRes = await authorDriver.dispatch({
+          runId,
+          role: authorRole,
+          stage: `phase_fix:${action.stage}`,
+          model: authorModel.model,
+          effort: authorModel.effort,
+          cwd: rootDir,
+          workerPreamblePath: preamble,
+          pointers: [
+            ".sdd/config.yaml",
+            contextPath,
+            ".sdd/constitution.md",
+            ...(reloaded.context.artifacts?.spec_path ? [reloaded.context.artifacts.spec_path] : []),
+            ...(reloaded.context.artifacts?.scan_results ?? []),
+          ],
+          objective: `Address ALL blocking findings raised by independent reviewer (${revDriverId}) for stage '${action.stage}' in canonical .sdd/ files (compiled projections like openspec/ will be auto-recompiled right after you finish):\n${numberedFindings}`,
+          timeoutMs: workerTimeoutMs,
+          accessMode: "edit",
+        });
+
+        const afterFix = loadProject(rootDir, loadOpts);
+        timeline.push({
+          timestamp: new Date().toISOString(),
+          step,
+          action: `PHASE_FIX(${action.stage},cycle=${nextStageCycle}/${maxFixCycles})`,
+          role: `${authorRole}[${authorDriverId}]`,
+          model: authorModel.model,
+          verdict: fixRes.ok ? "PASS" : "FAIL",
+          durationMs: fixRes.durationMs,
+          usage: fixRes.usage,
+          summary: fixRes.error ?? fixRes.summary,
+        });
+        appendAudit(
+          rootDir,
+          afterFix.context.artifacts?.audit_trail_path,
+          action.stage,
+          `factory:${authorRole}:${authorDriverId}`,
+          `sdd-factory:phase-fix-${action.stage}`,
+          fixRes.ok ? "PASS" : "FAIL",
+          fixRes.error ?? fixRes.summary,
+        );
+
+        if (!fixRes.ok) {
+          saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+          return {
+            runId,
+            status: "BLOCKED",
+            driver: authorDriverId,
+            blockedReason: `Phase fix (${authorRole}) for '${action.stage}' failed: ${fixRes.error ?? fixRes.summary}`,
+            fixCyclesUsed,
+            stepsExecuted: step,
+            totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+            timeline,
+          };
+        }
+
+        // Mark blocking review findings fixed so the next iteration re-runs PHASE_REVIEW cleanly
+        for (const iss of afterFix.context.issues ?? []) {
+          if (iss.severity === "blocking" && iss.status === "open") {
+            iss.status = "fixed";
+          }
+        }
+        persistContext(rootDir, afterFix.context, contextPath);
+        maybeCompileProjections(action.stage);
+        if (activePr) {
+          vcs.commitStage({
+            rootDir,
+            pr: activePr,
+            stage: `phase-fix-${action.stage}`,
+            message: `${authorRole} addressed ${action.stage} review findings (cycle ${nextStageCycle})`,
+          });
+        }
+        continue;
+      }
+
+      reloaded.context.phase_reviews[action.stage] = {
+        status: "pass",
+        reviewer_driver: revDriverId,
+        reviewer_model: model,
+        reviewed_at: new Date().toISOString(),
+        artifact_sha: computeStageArtifactSha(rootDir, reloaded, action.stage),
+        notes: res.summary.slice(0, 300),
+      };
+      persistContext(rootDir, reloaded.context, contextPath);
+      if (activePr) {
+        activePr = vcs.postComment({
+          rootDir,
+          pr: activePr,
+          comment: {
+            author: `stage_reviewer[${revDriverId}]`,
+            role: "stage_reviewer",
+            stage: `phase_review:${action.stage}`,
+            verdict: "PASS",
+            body: res.summary,
+          },
+        });
+      }
+      appendAudit(
+        rootDir,
+        reloaded.context.artifacts?.audit_trail_path,
+        action.stage,
+        `factory:stage_reviewer:${revDriverId}`,
+        `sdd-factory:phase-review-${action.stage}`,
+        "PASS",
+        res.summary.slice(0, 200),
+      );
+      timeline.push({
+        timestamp: new Date().toISOString(),
+        step,
+        action: `PHASE_REVIEW(${action.stage})`,
+        role: `stage_reviewer[${revDriverId}]`,
+        model,
+        verdict: "PASS",
+        durationMs: res.durationMs,
+        usage: res.usage,
+        summary: res.summary,
+      });
+      continue;
+    }
+
+    // --- Execute RUN_ANSWERER (2nd Agent / Cross-Driver Answering Interviewer Questions -> Gate 2 Human) ---
+    if (action.kind === "RUN_ANSWERER") {
+      const { driver: ansDriver, driverId: ansDriverId } = getDriverForRole("answerer");
+      const { model, effort } = roleModel(project, "answerer", ansDriverId);
+      options.onEvent?.(
+        `[START] step ${step} ANSWER_QUESTIONS(${action.openQuestions.length}) via answerer/${model} (driver=${ansDriverId})...`,
+      );
+      const qList = action.openQuestions
+        .map((q) => `- ${q.id} [${q.topic ?? "general"}]: ${q.question}`)
+        .join("\n");
+      const brief: WorkerBrief = {
+        runId,
+        role: "answerer",
+        stage: "requirements_answer",
+        model,
+        effort,
+        cwd: rootDir,
+        workerPreamblePath: preamble,
+        pointers: [".sdd/config.yaml", contextPath, ".sdd/constitution.md", ".sdd/glossary.md"],
+        objective: `Act as Product/Engineering Answerer. Propose concrete, constitution-compliant answers for these open questions in ${contextPath} (mark each question status: resolved and record decisions with confirmed_by: 'answerer:${ansDriverId} (pending Gate 2 human ratification)'):\n${qList}`,
+        timeoutMs: workerTimeoutMs,
+      };
+
+      const res = await ansDriver.dispatch(brief);
+      const reloaded = loadProject(rootDir, loadOpts);
+      if (!res.ok) {
+        timeline.push({
+          timestamp: new Date().toISOString(),
+          step,
+          action: `RUN_ANSWERER(${action.openQuestions.length})`,
+          role: `answerer[${ansDriverId}]`,
+          model,
+          verdict: "FAIL",
+          durationMs: res.durationMs,
+          usage: res.usage,
+          summary: res.error ?? res.summary,
+        });
+        saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+        return {
+          runId,
+          status: "BLOCKED",
+          driver: ansDriverId,
+          blockedReason: `Answerer agent (${ansDriverId}) failed: ${res.error ?? res.summary}`,
+          fixCyclesUsed,
+          stepsExecuted: step,
+          totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+          timeline,
+        };
+      }
+
+      if (enforceGates) {
+        const intCheck = evaluateStageGate(reloaded, "interviewer", { verifyOutputFilesOnDisk: verifyDisk });
+        reloaded.context.checks.interviewer = {
+          status: intCheck.ok ? "pass" : "fail",
+          ran_at: new Date().toISOString(),
+          failures: intCheck.failures,
+        };
+        if (!intCheck.ok) {
+          reloaded.context.stage.current = "requirements";
+          reloaded.context.stage.status = "check_failed";
+          persistContext(rootDir, reloaded.context, contextPath);
+          return {
+            runId,
+            status: "BLOCKED",
+            driver: ansDriverId,
+            blockedReason: `After answerer (${ansDriverId}), interviewer gatekeeper failed: ${intCheck.failures.join("; ")}`,
+            fixCyclesUsed,
+            stepsExecuted: step,
+            totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+            timeline,
+          };
+        }
+      } else {
+        reloaded.context.checks.interviewer = { status: "pass", ran_at: new Date().toISOString(), failures: [] };
+      }
+
+      reloaded.context.stage.current = "requirements";
+      reloaded.context.stage.status = "awaiting_gate";
+      try {
+        const adrRes = syncAdrsFromContext(reloaded, { backfillContextRefs: true });
+        if (adrRes.created.length > 0 || adrRes.updatedDecisionRefs > 0) {
+          options.onEvent?.(
+            `[DOCS] Synced ${adrRes.records.length} ADR(s) (${adrRes.created.length} new) in .sdd/adr/ after Stage 1 Q&A`,
+          );
+        }
+      } catch {
+        // Non-blocking ADR sync
+      }
+      persistContext(rootDir, reloaded.context, contextPath);
+      appendAudit(
+        rootDir,
+        reloaded.context.artifacts?.audit_trail_path,
+        "requirements",
+        `factory:answerer:${ansDriverId}`,
+        "sdd-factory:answer-questions",
+        "PASS",
+        res.summary.slice(0, 200),
+      );
+      timeline.push({
+        timestamp: new Date().toISOString(),
+        step,
+        action: `RUN_ANSWERER(${action.openQuestions.length})`,
+        role: `answerer[${ansDriverId}]`,
+        model,
+        verdict: "PASS",
+        durationMs: res.durationMs,
+        usage: res.usage,
+        summary: res.summary,
+      });
+      continue;
+    }
+
+    // --- Execute RUN_STAGE ---
+    if (action.kind === "RUN_STAGE") {
+      const { driver: stageDriver, driverId: stageDriverId } = getDriverForRole(action.role);
+      const { model, effort } = roleModel(project, action.role, stageDriverId);
+      const isTwoStepQuestionGen =
+        action.stage === "requirements" &&
+        qaMode !== "direct" &&
+        (project.context.decisions ?? []).length === 0;
+      options.onEvent?.(
+        `[START] step ${step} RUN_STAGE(${action.stage}) via ${action.role}/${model} (driver=${stageDriverId}, timeout=${Math.round(workerTimeoutMs / 1000)}s)...`,
+      );
+      const brief: WorkerBrief = {
+        runId,
+        role: action.role,
+        stage: action.stage,
+        model,
+        effort,
+        cwd: rootDir,
+        workerPreamblePath: preamble,
+        pointers: [
+          ".sdd/config.yaml",
+          contextPath,
+          ".sdd/constitution.md",
+          ".sdd/glossary.md",
+          ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
+        ],
+        objective: isTwoStepQuestionGen
+          ? `Generate concise, prioritized open_questions[] (with concrete options & recommended defaults) for all mandatory pack topics in ${contextPath}#discovery.open_questions (status: open). Do NOT auto-confirm decisions — pause so human or answerer agent can answer them.`
+          : action.stage === "discovery" && fs.existsSync(path.join(rootDir, ".mcp.json"))
+            ? `Execute SDD stage 'discovery' cleanly using configured read-only MCP warehouse tools (e.g. sqlite_readonly_mcp: sqlite_list_tables, sqlite_describe_table, sqlite_read_aggregates) where available without reading raw PII values, and persist updates to ${contextPath}.`
+            : action.stage === "runtime_verify"
+              ? `Act as an independent runtime verifier. Run tests, data pipeline, reconciliation, and contract checks without editing production source files, and report observed pass/fail evidence.`
+              : `Execute SDD stage '${action.stage}' cleanly and persist updates to ${contextPath}.`,
+        timeoutMs: workerTimeoutMs,
+        accessMode: action.stage === "runtime_verify" ? "verify" : "edit",
+        expectStructuredVerdict: action.stage === "runtime_verify",
+      };
+
+      const res = await stageDriver.dispatch(brief);
+      const reloaded = loadProject(rootDir, loadOpts);
+      const checkKey = stageToCheckKey(action.stage);
+
+      if (!res.ok) {
+        timeline.push({
+          timestamp: new Date().toISOString(),
+          step,
+          action: `RUN_STAGE(${action.stage})`,
+          role: action.role,
+          model,
+          verdict: "FAIL",
+          durationMs: res.durationMs,
+          usage: res.usage,
+          summary: res.error ?? res.summary,
+        });
+        saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+        const isEnvFailure = res.failureKind === "environment" || res.failureKind === "timeout";
+        return {
+          runId,
+          status: isEnvFailure ? "ENVIRONMENT_FAILURE" : "BLOCKED",
+          driver: stageDriverId,
+          blockedReason: `${isEnvFailure ? `[${res.failureKind}] ` : ""}Worker '${action.role}' failed in stage '${action.stage}': ${res.error ?? res.summary}`,
+          reconciliation: reconciliationSummary,
+          fixCyclesUsed,
+          stepsExecuted: step,
+          totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+          timeline,
+        };
+      }
+
+      // In two-step Q&A mode, if interviewer generated open_questions[], advance directly to answering step
+      const generatedOpenQs = (reloaded.context.discovery?.open_questions ?? []).filter((q) => q.status === "open");
+      if (isTwoStepQuestionGen && generatedOpenQs.length > 0) {
+        reloaded.context.stage.current = "requirements";
+        reloaded.context.stage.status = "awaiting_answers";
+        persistContext(rootDir, reloaded.context, contextPath);
+        timeline.push({
+          timestamp: new Date().toISOString(),
+          step,
+          action: `RUN_STAGE(requirements:questions)`,
+          role: action.role,
+          model,
+          verdict: "PASS",
+          durationMs: res.durationMs,
+          usage: res.usage,
+          summary: `Generated ${generatedOpenQs.length} open question(s) for ${qaMode === "human" ? "human" : "answerer agent"}`,
+        });
+        continue;
+      }
+
+      // Run deterministic gatekeeper check if applicable
+      if (enforceGates && checkKey) {
+        const gateCheck = evaluateStageGate(reloaded, checkKey, { verifyOutputFilesOnDisk: verifyDisk });
+        reloaded.context.checks[checkKey] = {
+          status: gateCheck.ok ? "pass" : "fail",
+          ran_at: new Date().toISOString(),
+          failures: gateCheck.failures,
+        };
+        if (!gateCheck.ok) {
+          reloaded.context.stage.current = action.stage;
+          reloaded.context.stage.status = "check_failed";
+          persistContext(rootDir, reloaded.context, contextPath);
+          timeline.push({
+            timestamp: new Date().toISOString(),
+            step,
+            action: `CHECK_STAGE(${checkKey})`,
+            role: "gatekeeper",
+            model: "deterministic",
+            verdict: "FAIL",
+            durationMs: res.durationMs,
+            summary: gateCheck.failures.join("; "),
+          });
+          saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+          return {
+            runId,
+            status: "BLOCKED",
+            driver: driverId,
+            blockedReason: `Stage '${checkKey}' gatekeeper failed: ${gateCheck.failures.join("; ")}`,
+            fixCyclesUsed,
+            stepsExecuted: step,
+            timeline,
+          };
+        }
+      } else if (checkKey) {
+        reloaded.context.checks[checkKey] = { status: "pass", ran_at: new Date().toISOString(), failures: [] };
+      }
+
+      reloaded.context.stage.current = action.stage;
+      reloaded.context.stage.status = action.stage === "runtime_verify" ? "awaiting_gate" : "in_progress";
+      persistContext(rootDir, reloaded.context, contextPath);
+      appendAudit(
+        rootDir,
+        reloaded.context.artifacts?.audit_trail_path,
+        action.stage,
+        `factory:${action.role}`,
+        `sdd-factory:${action.stage}`,
+        "PASS",
+        res.summary,
+      );
+      timeline.push({
+        timestamp: new Date().toISOString(),
+        step,
+        action: `RUN_STAGE(${action.stage})`,
+        role: action.role,
+        model,
+        verdict: "PASS",
+        durationMs: res.durationMs,
+        usage: res.usage,
+        summary: res.summary,
+      });
+      if (activePr) {
+        if (action.stage === "runtime_verify") {
+          activePr = vcs.postComment({
+            rootDir,
+            pr: activePr,
+            comment: {
+              author: `${action.role}[${stageDriverId}]`,
+              role: action.role,
+              stage: "runtime_verify",
+              verdict: "PASS",
+              body: res.summary,
+            },
+          });
+        }
+        vcs.commitStage({
+          rootDir,
+          pr: activePr,
+          stage: action.stage,
+          message: `completed ${action.stage} via ${action.role}`,
+        });
+      }
+      if (action.stage === "requirements") {
+        try {
+          const adrRes = syncAdrsFromContext(reloaded, { backfillContextRefs: true });
+          if (adrRes.updatedDecisionRefs > 0) {
+            persistContext(rootDir, reloaded.context, contextPath);
+          }
+          if (adrRes.created.length > 0) {
+            options.onEvent?.(
+              `[DOCS] Synced ${adrRes.records.length} ADR(s) (${adrRes.created.length} new) in .sdd/adr/ after Stage 1 requirements`,
+            );
+            if (activePr) {
+              vcs.commitStage({
+                rootDir,
+                pr: activePr,
+                stage: "requirements-adrs",
+                message: `synced ${adrRes.records.length} ADR(s) in .sdd/adr/`,
+              });
+            }
+          }
+        } catch {
+          // Non-blocking ADR sync
+        }
+      }
+      if (action.stage === "specification") {
+        try {
+          const archDraft = generateSolutionArchitectureDoc(reloaded, { backfillContextRefs: true });
+          if (archDraft.adrSync.updatedDecisionRefs > 0) {
+            persistContext(rootDir, reloaded.context, contextPath);
+          }
+          options.onEvent?.(
+            `[DOCS] Generated Draft (As-Designed) ${archDraft.relativeDocPath} + ${archDraft.adrSync.records.length} ADR(s) before Gate 3`,
+          );
+          if (activePr) {
+            vcs.commitStage({
+              rootDir,
+              pr: activePr,
+              stage: "specification-docs",
+              message: `generated Draft (As-Designed) ${archDraft.relativeDocPath} and synced ADRs`,
+            });
+          }
+        } catch {
+          // Non-blocking draft arch doc sync
+        }
+      }
+      if (action.stage === "specification" || action.stage === "planning") {
+        maybeCompileProjections(action.stage);
+      }
+      if (action.stage === "discovery" || action.stage === "specification") {
+        maybeRefreshGraph(action.stage);
+      }
+      continue;
+    }
+
+    // --- Execute RUN_WAVE_TASKS (Parallel DAG Wave Fan-Out with Isolated Git Worktrees) ---
+    if (action.kind === "RUN_WAVE_TASKS") {
+      const { driver: implDriver, driverId: implDriverId } = getDriverForRole("implementer");
+      const { model, effort } = roleModel(project, "implementer", implDriverId);
+      const batch = action.tasks.slice(0, maxParallel);
+      options.onEvent?.(
+        `[START] step ${step} WAVE_${action.waveIndex} [${batch.map((t) => t.id).join(", ")}] via implementer/${model} (driver=${implDriverId})...`,
+      );
+      const worktrees = batch.map((t) => createTaskWorktree(rootDir, runId, t.id, useWorktrees));
+
+      try {
+        const results = await Promise.all(
+          batch.map(async (task, idx) => {
+            const wt = worktrees[idx];
+            // Generate a task-scoped REQ-* spec slice so workers read only their slice's requirements
+            const hasSpec = Boolean(project.specMd.trim() && (task.spec_refs ?? []).length > 0);
+            const sliceInfo = hasSpec ? writeTaskSpecSlice(rootDir, runId, task, project) : null;
+            const pointers =
+              sliceInfo && sliceInfo.slice.matchedReqIds.length > 0
+                ? [contextPath, sliceInfo.relativePath]
+                : [
+                    contextPath,
+                    ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
+                    ...(project.context.artifacts?.design_path ? [project.context.artifacts.design_path] : []),
+                  ];
+            const brief: WorkerBrief = {
+              runId,
+              role: "implementer",
+              stage: "implementation",
+              model,
+              effort,
+              cwd: wt.workDir,
+              workerPreamblePath: preamble,
+              taskId: task.id,
+              outputPaths: task.output_paths,
+              pointers,
+              objective: `Implement vertical slice ${task.id} (${task.title}) at seam '${task.seam ?? "public"}' using upstream tdd + deslop.`,
+              timeoutMs: workerTimeoutMs,
+            };
+            const res = await implDriver.dispatch(brief);
+            return { task, wt, res };
+          }),
+        );
+
+        const reloaded = loadProject(rootDir, loadOpts);
+        reloaded.context.stage.current = "implementation";
+
+        for (const { task, wt, res } of results) {
+          if (!res.ok) {
+            timeline.push({
+              timestamp: new Date().toISOString(),
+              step,
+              action: `WAVE_${action.waveIndex}_TASK`,
+              role: "implementer",
+              model,
+              taskId: task.id,
+              worktree: wt.isolated ? wt.branchName : "shared",
+              verdict: "FAIL",
+              durationMs: res.durationMs,
+              summary: res.error ?? res.summary,
+            });
+            saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+            return {
+              runId,
+              status: "BLOCKED",
+              driver: driverId,
+              blockedReason: `Task ${task.id} failed: ${res.error ?? res.summary}`,
+              fixCyclesUsed,
+              stepsExecuted: step,
+              timeline,
+            };
+          }
+
+          // Merge isolated worktree sequentially into parent branch
+          const merged = mergeTaskWorktree(rootDir, wt);
+          if (!reviewEveryPhase) {
+            const targetTask = reloaded.context.tasks.find((t) => t.id === task.id);
+            if (targetTask) {
+              targetTask.status = "done";
+              targetTask.spec_slice_sha = computeTaskSpecSliceSha(reloaded, targetTask);
+              targetTask.invalidated_reason = null;
+            }
+          }
+
+          timeline.push({
+            timestamp: new Date().toISOString(),
+            step,
+            action: `WAVE_${action.waveIndex}_TASK`,
+            role: "implementer",
+            model,
+            taskId: task.id,
+            worktree: wt.isolated ? `${wt.branchName}${merged.commitSha ? `@${merged.commitSha}` : ""}` : "shared",
+            verdict: "PASS",
+            durationMs: res.durationMs,
+            usage: res.usage,
+            summary: res.summary,
+          });
+          appendAudit(
+            rootDir,
+            reloaded.context.artifacts?.audit_trail_path,
+            "implementation",
+            `factory:implementer:${task.id}`,
+            `sdd-factory:wave-${action.waveIndex}`,
+            "PASS",
+            res.summary,
+          );
+        }
+
+        // Optional per-wave independent read-only review (under --review-phases) with bounded per-wave fix loop
+        if (reviewEveryPhase) {
+          const { driver: waveRevDriver, driverId: waveRevDriverId } = getDriverForRole("stage_reviewer");
+          const waveRevModel = roleModel(reloaded, "stage_reviewer", waveRevDriverId);
+          const waveKey = `wave_${action.waveIndex}`;
+          let waveFixCycles = 0;
+          let waveClean = false;
+          let prevWaveDefectSig: string | null = null;
+          let prevWaveDiffSha: string | null = null;
+          let lastWaveFixSummary = "";
+
+          while (!waveClean) {
+            const liveBatchTasks = batch.map((t) => reloaded.context.tasks.find((x) => x.id === t.id) ?? t);
+            options.onEvent?.(
+              `[START] step ${step} WAVE_${action.waveIndex}_REVIEW via stage_reviewer/${waveRevModel.model} (driver=${waveRevDriverId})...`,
+            );
+            const waveRevRes = await waveRevDriver.dispatch({
+              runId,
+              role: "stage_reviewer",
+              stage: `phase_review:${waveKey}`,
+              model: waveRevModel.model,
+              effort: waveRevModel.effort,
+              cwd: rootDir,
+              workerPreamblePath: preamble,
+              pointers: [
+                ".sdd/constitution.md",
+                contextPath,
+                ...liveBatchTasks.flatMap((t) => t.output_paths ?? []),
+              ],
+              objective: `Independently audit Wave ${action.waveIndex} tasks [${batch.map((t) => t.id).join(", ")}] for seam integrity, SQL/data-model hygiene, PII safety, and spec fidelity before Wave ${action.waveIndex + 1} begins.`,
+              timeoutMs: workerTimeoutMs,
+              accessMode: "readonly",
+              expectStructuredVerdict: true,
+            });
+            const waveBlocking = (waveRevRes.issues ?? []).filter((i) => i.severity === "blocking");
+            reloaded.context.phase_reviews = reloaded.context.phase_reviews ?? {};
+
+            if (!waveRevRes.ok && (waveRevRes.failureKind === "environment" || waveRevRes.failureKind === "timeout")) {
+              persistContext(rootDir, reloaded.context, contextPath);
+              saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+              return {
+                runId,
+                status: "ENVIRONMENT_FAILURE",
+                driver: waveRevDriverId,
+                blockedReason: `[${waveRevRes.failureKind}] Wave ${action.waveIndex} reviewer (${waveRevDriverId}) failed: ${waveRevRes.error ?? waveRevRes.summary}`,
+                reconciliation: reconciliationSummary,
+                fixCyclesUsed,
+                stepsExecuted: step,
+                totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+                timeline,
+              };
+            }
+
+            if (waveRevRes.ok && waveBlocking.length === 0) {
+              reloaded.context.phase_reviews[waveKey] = {
+                status: "pass",
+                reviewer_driver: waveRevDriverId,
+                reviewer_model: waveRevModel.model,
+                reviewed_at: new Date().toISOString(),
+                artifact_sha: computeStageArtifactSha(rootDir, reloaded, waveKey),
+                notes: waveRevRes.summary.slice(0, 300),
+              };
+              // Prune resolved rejected_approaches for this wave so context stays compact
+              if (reloaded.context.rejected_approaches?.length) {
+                reloaded.context.rejected_approaches = reloaded.context.rejected_approaches.filter(
+                  (r) => r.scope !== waveKey,
+                );
+              }
+              timeline.push({
+                timestamp: new Date().toISOString(),
+                step,
+                action: `WAVE_${action.waveIndex}_REVIEW`,
+                role: `stage_reviewer[${waveRevDriverId}]`,
+                model: waveRevModel.model,
+                verdict: "PASS",
+                durationMs: waveRevRes.durationMs,
+                usage: waveRevRes.usage,
+                summary: waveRevRes.summary,
+              });
+              if (activePr) {
+                activePr = vcs.postComment({
+                  rootDir,
+                  pr: activePr,
+                  actionId: makeActionId([
+                    "vcs-wave-review-pass",
+                    reloaded.context.initiative.id,
+                    waveKey,
+                    reloaded.context.phase_reviews[waveKey].artifact_sha,
+                  ]),
+                  comment: {
+                    author: `stage_reviewer[${waveRevDriverId}]`,
+                    role: "stage_reviewer",
+                    stage: `wave_${action.waveIndex}_review`,
+                    verdict: "PASS",
+                    body: waveRevRes.summary,
+                  },
+                });
+              }
+              waveClean = true;
+              for (const t of batch) {
+                const targetTask = reloaded.context.tasks.find((x) => x.id === t.id);
+                if (targetTask) {
+                  targetTask.status = "done";
+                  targetTask.spec_slice_sha = computeTaskSpecSliceSha(reloaded, targetTask);
+                  targetTask.invalidated_reason = null;
+                }
+              }
+              break;
+            }
+
+            // Record rejected approach if a prior wave fix failed to clear review
+            if (waveFixCycles > 0 && lastWaveFixSummary) {
+              reloaded.context.rejected_approaches = reloaded.context.rejected_approaches ?? [];
+              reloaded.context.rejected_approaches.push({
+                scope: waveKey,
+                cycle: waveFixCycles,
+                approach: lastWaveFixSummary.slice(0, 220),
+                rejection_reason: (waveBlocking.map((b) => b.description).join("; ") || waveRevRes.summary).slice(0, 220),
+                recorded_at: new Date().toISOString(),
+              });
+            }
+
+            // Record blocking issues and check stall / fix-cycle budget
+            reloaded.context.issues = [...(reloaded.context.issues ?? []), ...waveBlocking];
+            reloaded.context.phase_reviews[waveKey] = {
+              status: "fail",
+              reviewer_driver: waveRevDriverId,
+              reviewer_model: waveRevModel.model,
+              reviewed_at: new Date().toISOString(),
+              notes: waveRevRes.error ?? waveBlocking.map((b) => b.description).join("; ") ?? waveRevRes.summary,
+            };
+            timeline.push({
+              timestamp: new Date().toISOString(),
+              step,
+              action: `WAVE_${action.waveIndex}_REVIEW`,
+              role: `stage_reviewer[${waveRevDriverId}]`,
+              model: waveRevModel.model,
+              verdict: "FAIL",
+              durationMs: waveRevRes.durationMs,
+              usage: waveRevRes.usage,
+              summary: waveRevRes.error ?? waveRevRes.summary,
+            });
+            if (activePr) {
+              activePr = vcs.postComment({
+                rootDir,
+                pr: activePr,
+                comment: {
+                  author: `stage_reviewer[${waveRevDriverId}]`,
+                  role: "stage_reviewer",
+                  stage: `wave_${action.waveIndex}_review`,
+                  verdict: "FAIL",
+                  body: waveRevRes.error ?? waveRevRes.summary,
+                  issues: waveBlocking.map((b) => ({
+                    id: b.id,
+                    severity: b.severity,
+                    description: b.description,
+                    evidence: b.evidence,
+                  })),
+                },
+              });
+            }
+
+            const curWaveSig = computeDefectSignature(waveBlocking);
+            const curWaveDiff = computeWorkingTreeDiffSha(rootDir);
+            if (
+              enableStallDetection &&
+              waveFixCycles > 0 &&
+              prevWaveDefectSig === curWaveSig &&
+              prevWaveDiffSha === curWaveDiff
+            ) {
+              persistContext(rootDir, reloaded.context, contextPath);
+              saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+              return {
+                runId,
+                status: "STALLED",
+                driver: waveRevDriverId,
+                blockedReason: `Wave ${action.waveIndex} stalled after fix cycle ${waveFixCycles}: identical blocking findings and zero diff change.`,
+                reconciliation: reconciliationSummary,
+                fixCyclesUsed,
+                stepsExecuted: step,
+                totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+                timeline,
+              };
+            }
+            prevWaveDefectSig = curWaveSig;
+            prevWaveDiffSha = curWaveDiff;
+
+            if (waveFixCycles >= maxFixCycles) {
+              persistContext(rootDir, reloaded.context, contextPath);
+              saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+              return {
+                runId,
+                status: "BLOCKED",
+                driver: waveRevDriverId,
+                blockedReason: `Wave ${action.waveIndex} review (${waveRevDriverId}) failed and exhausted max_fix_cycles (${waveFixCycles}/${maxFixCycles}).`,
+                reconciliation: reconciliationSummary,
+                fixCyclesUsed,
+                stepsExecuted: step,
+                totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+                timeline,
+              };
+            }
+
+            waveFixCycles++;
+            fixCyclesUsed++;
+            persistContext(rootDir, reloaded.context, contextPath);
+            options.onEvent?.(
+              `[START] step ${step} WAVE_${action.waveIndex}_FIX (cycle ${waveFixCycles}/${maxFixCycles}) via implementer/${model} (driver=${implDriverId})...`,
+            );
+            const waveRejected = (reloaded.context.rejected_approaches ?? [])
+              .filter((r) => r.scope === waveKey)
+              .map(({ cycle, approach, rejection_reason }) => ({ cycle, approach, rejection_reason }));
+            const fixRes = await implDriver.dispatch({
+              runId,
+              role: "implementer",
+              stage: `wave_fix:${waveKey}`,
+              model,
+              effort,
+              cwd: rootDir,
+              workerPreamblePath: preamble,
+              pointers: [contextPath, ...liveBatchTasks.flatMap((t) => t.output_paths ?? [])],
+              objective: `Fix blocking Wave ${action.waveIndex} review findings (${waveBlocking.map((b) => b.description).join("; ")}) cleanly and verify tests.`,
+              timeoutMs: workerTimeoutMs,
+              accessMode: "edit",
+              rejectedApproaches: waveRejected.length > 0 ? waveRejected : undefined,
+            });
+            lastWaveFixSummary = fixRes.summary;
+            timeline.push({
+              timestamp: new Date().toISOString(),
+              step,
+              action: `WAVE_${action.waveIndex}_FIX(${waveFixCycles}/${maxFixCycles})`,
+              role: "implementer",
+              model,
+              verdict: fixRes.ok ? "PASS" : "FAIL",
+              durationMs: fixRes.durationMs,
+              usage: fixRes.usage,
+              summary: fixRes.summary,
+            });
+            if (!fixRes.ok) {
+              persistContext(rootDir, reloaded.context, contextPath);
+              saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+              const isEnvFix = fixRes.failureKind === "environment" || fixRes.failureKind === "timeout";
+              return {
+                runId,
+                status: isEnvFix ? "ENVIRONMENT_FAILURE" : "BLOCKED",
+                driver: implDriverId,
+                blockedReason: `Wave ${action.waveIndex} fix worker failed: ${fixRes.error ?? fixRes.summary}`,
+                reconciliation: reconciliationSummary,
+                fixCyclesUsed,
+                stepsExecuted: step,
+                totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+                timeline,
+              };
+            }
+            const afterWaveFix = loadProject(rootDir, loadOpts);
+            for (const iss of afterWaveFix.context.issues ?? []) {
+              if (iss.severity === "blocking" && iss.status === "open") {
+                iss.status = "fixed";
+              }
+            }
+            persistContext(rootDir, afterWaveFix.context, contextPath);
+            reloaded.context = afterWaveFix.context;
+            if (activePr) {
+              vcs.commitStage({
+                rootDir,
+                pr: activePr,
+                stage: `wave-${action.waveIndex}-fix-${waveFixCycles}`,
+                message: `implementer addressed wave ${action.waveIndex} review findings (cycle ${waveFixCycles})`,
+              });
+            }
+          }
+        }
+
+        // Check if all tasks are now done -> run Stage 4 code gatekeeper
+        const allDone = reloaded.context.tasks.every((t) => t.status === "done");
+        if (allDone && enforceGates) {
+          const codeCheck = evaluateStageGate(reloaded, "code", { verifyOutputFilesOnDisk: verifyDisk });
+          reloaded.context.checks.code = {
+            status: codeCheck.ok ? "pass" : "fail",
+            ran_at: new Date().toISOString(),
+            failures: codeCheck.failures,
+          };
+          if (!codeCheck.ok) {
+            persistContext(rootDir, reloaded.context, contextPath);
+            return {
+              runId,
+              status: "BLOCKED",
+              driver: driverId,
+              blockedReason: `Stage 'code' gatekeeper failed: ${codeCheck.failures.join("; ")}`,
+              fixCyclesUsed,
+              stepsExecuted: step,
+              timeline,
+            };
+          }
+        } else if (allDone) {
+          reloaded.context.checks.code = { status: "pass", ran_at: new Date().toISOString(), failures: [] };
+        }
+
+        persistContext(rootDir, reloaded.context, contextPath);
+        if (activePr) {
+          vcs.commitStage({
+            rootDir,
+            pr: activePr,
+            stage: `wave-${action.waveIndex}`,
+            message: `completed wave ${action.waveIndex} tasks [${batch.map((t) => t.id).join(", ")}]`,
+          });
+        }
+        maybeRefreshGraph(`wave_${action.waveIndex}`);
+      } finally {
+        for (const wt of worktrees) {
+          cleanupTaskWorktree(rootDir, wt);
+        }
+      }
+      continue;
+    }
+
+    // --- Execute RUN_TWO_AXIS_REVIEW (Parallel Standards || Spec Fidelity, supports cross-driver) ---
+    if (action.kind === "RUN_TWO_AXIS_REVIEW") {
+      const { driver: stdDriver, driverId: stdDriverId } = getDriverForRole("reviewer_standards");
+      const { driver: specDriver, driverId: specDriverId } = getDriverForRole("reviewer_spec");
+      const [stdModel, specModel] = [
+        roleModel(project, "reviewer_standards", stdDriverId),
+        roleModel(project, "reviewer_spec", specDriverId),
+      ];
+      options.onEvent?.(
+        `[START] step ${step} TWO_AXIS_REVIEW (cycle ${action.cycle}): reviewer_standards/${stdModel.model} (${stdDriverId}) || reviewer_spec/${specModel.model} (${specDriverId})...`,
+      );
+
+      const cycleGuidance =
+        action.cycle === 1
+          ? "Perform an EXHAUSTIVE single-pass audit across ALL src/, tests/, and scripts/ files and report EVERY blocking defect in one complete list (do not hold findings back for later cycles)."
+          : `Re-verify that all previously raised blocking findings are completely resolved across the entire repo (src/, tests/, scripts/) and check ONLY for regressions or incomplete fixes — do not expand scope with unrelated new nits.`;
+
+      const [stdRes, specRes] = await Promise.all([
+        stdDriver.dispatch({
+          runId,
+          role: "reviewer_standards",
+          stage: "validation",
+          model: stdModel.model,
+          effort: stdModel.effort,
+          cwd: rootDir,
+          workerPreamblePath: preamble,
+          pointers: [".sdd/constitution.md", contextPath],
+          objective: `Axis A (Standards, cycle ${action.cycle}): audit implementation against constitution, Domain Pack checklists, SQL/data-model hygiene, and anti-slop rules. ${cycleGuidance}`,
+          timeoutMs: workerTimeoutMs,
+          accessMode: "readonly",
+          expectStructuredVerdict: true,
+        }),
+        specDriver.dispatch({
+          runId,
+          role: "reviewer_spec",
+          stage: "validation",
+          model: specModel.model,
+          effort: specModel.effort,
+          cwd: rootDir,
+          workerPreamblePath: preamble,
+          pointers: [
+            contextPath,
+            ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
+          ],
+          objective: `Axis B (Spec Fidelity, cycle ${action.cycle}): audit implementation strictly against spec REQ-* lines and confirmed decisions. ${cycleGuidance}`,
+          timeoutMs: workerTimeoutMs,
+          accessMode: "readonly",
+          expectStructuredVerdict: true,
+        }),
+      ]);
+
+      const reloaded = loadProject(rootDir, loadOpts);
+      reloaded.context.stage.current = "validation";
+      reloaded.context.issues = reloaded.context.issues ?? [];
+
+      const newIssues = [...(stdRes.issues ?? []), ...(specRes.issues ?? [])];
+      for (const iss of newIssues) {
+        reloaded.context.issues.push(iss);
+      }
+
+      // Also run deterministic anti-slop review gatekeeper
+      if (enforceGates) {
+        const revGate = evaluateStageGate(reloaded, "review", { verifyOutputFilesOnDisk: verifyDisk });
+        for (const failMsg of revGate.failures) {
+          if (!failMsg.includes("unresolved blocking issue")) {
+            reloaded.context.issues.push({
+              id: `GATE-REV-${reloaded.context.issues.length + 1}`,
+              axis: "standards",
+              severity: "blocking",
+              description: failMsg,
+              evidence: "sdd check --stage review",
+              status: "open",
+            });
+          }
+        }
+      }
+
+      const openBlocking = reloaded.context.issues.filter((i) => i.severity === "blocking" && i.status === "open");
+      if (openBlocking.length === 0) {
+        // Prune resolved rejected approaches for validation scope once clean
+        if (reloaded.context.rejected_approaches?.length) {
+          reloaded.context.rejected_approaches = reloaded.context.rejected_approaches.filter(
+            (r) => r.scope !== "validation",
+          );
+        }
+        prevStage5DefectSig = null;
+        prevStage5DiffSha = null;
+      } else if (stage5FixCyclesUsed > 0 && lastStage5FixSummary) {
+        reloaded.context.rejected_approaches = reloaded.context.rejected_approaches ?? [];
+        reloaded.context.rejected_approaches.push({
+          scope: "validation",
+          cycle: stage5FixCyclesUsed,
+          approach: lastStage5FixSummary.slice(0, 220),
+          rejection_reason: openBlocking
+            .map((b) => String(b.description ?? ""))
+            .join("; ")
+            .slice(0, 220),
+          recorded_at: new Date().toISOString(),
+        });
+      }
+      reloaded.context.stage.status = openBlocking.length > 0 ? "in_progress" : "awaiting_gate";
+      persistContext(rootDir, reloaded.context, contextPath);
+
+      timeline.push(
+        {
+          timestamp: new Date().toISOString(),
+          step,
+          action: `REVIEW_STANDARDS(cycle=${action.cycle})`,
+          role: "reviewer_standards",
+          model: stdModel.model,
+          verdict: stdRes.ok && (stdRes.issues ?? []).every((i) => i.severity !== "blocking") ? "PASS" : "FAIL",
+          durationMs: stdRes.durationMs,
+          usage: stdRes.usage,
+          summary: stdRes.summary,
+        },
+        {
+          timestamp: new Date().toISOString(),
+          step,
+          action: `REVIEW_SPEC(cycle=${action.cycle})`,
+          role: "reviewer_spec",
+          model: specModel.model,
+          verdict: specRes.ok && (specRes.issues ?? []).every((i) => i.severity !== "blocking") ? "PASS" : "FAIL",
+          durationMs: specRes.durationMs,
+          usage: specRes.usage,
+          summary: specRes.summary,
+        },
+      );
+      appendAudit(
+        rootDir,
+        reloaded.context.artifacts?.audit_trail_path,
+        "validation",
+        "factory:two-axis-review",
+        `sdd-factory:review-cycle-${action.cycle}`,
+        openBlocking.length === 0 ? "PASS" : "FAIL",
+        `blocking_issues=${openBlocking.length}`,
+      );
+      if (activePr) {
+        const stdBlocking = (stdRes.issues ?? []).filter((i) => i.severity === "blocking");
+        const specBlocking = (specRes.issues ?? []).filter((i) => i.severity === "blocking");
+        activePr = vcs.postComment({
+          rootDir,
+          pr: activePr,
+          comment: {
+            author: `reviewer_standards[${stdDriverId}]`,
+            role: "reviewer_standards",
+            stage: `validation:cycle-${action.cycle}`,
+            verdict: stdRes.ok && stdBlocking.length === 0 ? "PASS" : "FAIL",
+            body: stdRes.summary,
+            issues: stdBlocking.map((b) => ({
+              id: b.id,
+              severity: b.severity,
+              description: b.description,
+              evidence: b.evidence,
+            })),
+          },
+        });
+        activePr = vcs.postComment({
+          rootDir,
+          pr: activePr,
+          comment: {
+            author: `reviewer_spec[${specDriverId}]`,
+            role: "reviewer_spec",
+            stage: `validation:cycle-${action.cycle}`,
+            verdict: specRes.ok && specBlocking.length === 0 ? "PASS" : "FAIL",
+            body: specRes.summary,
+            issues: specBlocking.map((b) => ({
+              id: b.id,
+              severity: b.severity,
+              description: b.description,
+              evidence: b.evidence,
+            })),
+          },
+        });
+      }
+      if (openBlocking.length > 0) {
+        const curSig = computeDefectSignature(
+          openBlocking.map((b) => ({
+            axis: String(b.axis ?? "standards"),
+            severity: String(b.severity ?? "blocking"),
+            description: String(b.description ?? ""),
+            evidence: String(b.evidence ?? ""),
+          })),
+        );
+        const curDiff = computeWorkingTreeDiffSha(rootDir);
+        if (
+          enableStallDetection &&
+          stage5FixCyclesUsed > 0 &&
+          prevStage5DefectSig === curSig &&
+          prevStage5DiffSha === curDiff
+        ) {
+          saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+          return {
+            runId,
+            status: "STALLED",
+            driver: stdDriverId,
+            blockedReason: `Stage 5 review stalled after fix cycle ${stage5FixCyclesUsed}: identical blocking findings and zero diff change.`,
+            reconciliation: reconciliationSummary,
+            fixCyclesUsed,
+            stepsExecuted: step,
+            totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+            pullRequest: activePr ?? undefined,
+            timeline,
+          };
+        }
+        prevStage5DefectSig = curSig;
+        prevStage5DiffSha = curDiff;
+      }
+      continue;
+    }
+
+    // --- Execute RUN_FIX_CYCLE (Bounded Stage 5 -> Stage 4 Fix Loop with Targeted Returns) ---
+    if (action.kind === "RUN_FIX_CYCLE") {
+      fixCyclesUsed++;
+      stage5FixCyclesUsed++;
+      const { driver: fixDriver, driverId: fixDriverId } = getDriverForRole("implementer");
+      const { model, effort } = roleModel(project, "implementer", fixDriverId);
+      const numberedIssues = action.blockingIssues
+        .map((iss, idx) => `${idx + 1}. [${iss.id}/${iss.axis}] ${iss.description}${iss.evidence ? ` (evidence: ${iss.evidence})` : ""}`)
+        .join("\n");
+      const scope = extractTargetAndPreservedScope(
+        project,
+        action.blockingIssues.map((iss) => ({
+          evidence: String(iss.evidence ?? ""),
+          description: String(iss.description ?? ""),
+        })),
+      );
+      const priorRejected = (project.context.rejected_approaches ?? [])
+        .filter((r) => r.scope === "validation")
+        .map(({ cycle, approach, rejection_reason }) => ({ cycle, approach, rejection_reason }));
+      // Snapshot frozen passing node files before fix worker runs so out-of-scope edits are mechanically caught
+      const frozenBefore =
+        scope.targetFiles.length > 0 && scope.preserveVerified.length > 0
+          ? captureFileFingerprints(rootDir, scope.preserveVerified)
+          : new Map<string, string>();
+      const res = await fixDriver.dispatch({
+        runId,
+        role: "implementer",
+        stage: "fix_cycle",
+        model,
+        effort,
+        cwd: rootDir,
+        workerPreamblePath: preamble,
+        pointers: [contextPath, ...scope.targetFiles],
+        objective: `Fix ALL ${action.blockingIssues.length} blocking review issue(s) (cycle ${action.cycle}/${maxFixCycles}) across EVERY matching file in src/, tests/, and scripts/ (not only the single example file cited in evidence), preserve already-verified seams, run deslop, and verify all tests pass:\n${numberedIssues}`,
+        timeoutMs: workerTimeoutMs,
+        preserveVerified: scope.preserveVerified.length > 0 ? scope.preserveVerified : undefined,
+        rejectedApproaches: priorRejected.length > 0 ? priorRejected : undefined,
+      });
+      lastStage5FixSummary = res.summary;
+
+      if (!res.ok && (res.failureKind === "environment" || res.failureKind === "timeout")) {
+        saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+        return {
+          runId,
+          status: "ENVIRONMENT_FAILURE",
+          driver: fixDriverId,
+          blockedReason: `[${res.failureKind}] Stage 5 fix worker failed: ${res.error ?? res.summary}`,
+          reconciliation: reconciliationSummary,
+          fixCyclesUsed,
+          stepsExecuted: step,
+          totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+          pullRequest: activePr ?? undefined,
+          timeline,
+        };
+      }
+
+      const fenceViolations = detectFrozenFenceViolations(rootDir, frozenBefore);
+      const reloaded = loadProject(rootDir, loadOpts);
+      if (fenceViolations.length > 0) {
+        const fenceMsg = `Frozen node fence violation: Stage 5 fix modified already-verified file(s) outside target scope: ${fenceViolations.join(", ")}`;
+        options.onEvent?.(`[FENCE] ${fenceMsg}`);
+        reloaded.context.issues = reloaded.context.issues ?? [];
+        reloaded.context.issues.push({
+          id: `FENCE-${action.cycle}`,
+          axis: "standards",
+          severity: "blocking",
+          description: fenceMsg,
+          evidence: fenceViolations.join(", "),
+          status: "open",
+        });
+        reloaded.context.rejected_approaches = reloaded.context.rejected_approaches ?? [];
+        reloaded.context.rejected_approaches.push({
+          scope: "validation",
+          cycle: action.cycle,
+          approach: (res.summary || "fix cycle").slice(0, 220),
+          rejection_reason: fenceMsg.slice(0, 220),
+          recorded_at: new Date().toISOString(),
+        });
+      } else if (res.ok) {
+        for (const iss of reloaded.context.issues ?? []) {
+          if (iss.severity === "blocking" && iss.status === "open") {
+            iss.status = "fixed";
+          }
+        }
+      }
+      // Next iteration will re-run RUN_TWO_AXIS_REVIEW to verify fixes
+      reloaded.context.stage.current = "validation";
+      reloaded.context.stage.status = "in_progress";
+      persistContext(rootDir, reloaded.context, contextPath);
+      if (activePr) {
+        vcs.commitStage({
+          rootDir,
+          pr: activePr,
+          stage: `fix-cycle-${action.cycle}`,
+          message: `addressed ${action.blockingIssues.length} blocking review issue(s)`,
+        });
+      }
+
+      timeline.push({
+        timestamp: new Date().toISOString(),
+        step,
+        action: `FIX_CYCLE(${action.cycle}/${maxFixCycles})`,
+        role: "implementer",
+        model,
+        verdict: res.ok && fenceViolations.length === 0 ? "PASS" : "FAIL",
+        durationMs: res.durationMs,
+        usage: res.usage,
+        summary: fenceViolations.length > 0 ? `FENCE VIOLATION (${fenceViolations.join(", ")}): ${res.summary}` : res.summary,
+      });
+      continue;
+    }
+  }
+
+  saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+  return {
+    runId,
+    status: "BLOCKED",
+    driver: driverId,
+    blockedReason: `Reached maxSteps (${maxSteps}) safety bound without completing.`,
+    fixCyclesUsed,
+    stepsExecuted: step,
+    timeline,
+  };
+}

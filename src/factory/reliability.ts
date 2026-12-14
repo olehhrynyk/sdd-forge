@@ -1,0 +1,1403 @@
+import fs from "node:fs";
+import path from "node:path";
+import { sliceSpecForTask } from "../spec-slicer.ts";
+import type { AutonomyRung, LoadedProject, SddContext, SddTask } from "../types.ts";
+import type { FactoryTimelineEntry } from "./types.ts";
+
+export type FailureKind = "environment" | "timeout" | "defect";
+export type FailureOwnerLayer = "Harness" | "Loop" | "Graph";
+export type UndoCostTier = "NO_UNDO" | "CLEANUP_UNDO" | "ONE_CLICK_UNDO";
+
+export interface DiffUndoClassification {
+  tier: UndoCostTier;
+  changedFiles: string[];
+  matchedRules: string[];
+  policy: "human_signoff_required" | "green_tests_and_independent_reviewer" | "auto_ship_on_green";
+}
+
+export interface PostmortemConstraintDraft {
+  relativePath: string;
+  upgradeCount: number;
+  yaml: string;
+}
+
+export interface LayerAttribution {
+  layer: FailureOwnerLayer;
+  subsystem: string;
+  guidance: string;
+}
+
+export interface StartupReconciliationReport {
+  orphanedWorktreesCleaned: number;
+  invalidatedGates: string[];
+  invalidatedReviews: string[];
+  invalidatedTasks: string[];
+  warnings: string[];
+  mutatedContext: boolean;
+}
+
+export interface ApprovalEvidencePackage {
+  gateId: string;
+  stage: string;
+  initiativeId: string;
+  artifactSha: string;
+  relativePath: string;
+  requiredApprovers: string[];
+  escalatedBy: string[];
+  artifacts: string[];
+  sourcesAndDecisions: string[];
+  checksAndVerdicts: string[];
+  caveats: string[];
+  markdown: string;
+  cliSummary: string;
+}
+
+export interface TargetedReturnScope {
+  targetFiles: string[];
+  preserveVerified: string[];
+}
+
+export interface EffectiveAutonomyRung {
+  requested: AutonomyRung;
+  effective: AutonomyRung;
+  steppedDownReason?: string;
+}
+
+export interface ChangeCheckResult {
+  changed: boolean;
+  currentSha: string;
+  previousSha: string | null;
+  fingerprintPath: string;
+}
+
+export interface TokenEfficiencyAudit {
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  reReadSharePct: number;
+  outputSharePct: number;
+  topExpensiveSteps: Array<{
+    action: string;
+    role: string;
+    model: string;
+    totalTokens: number;
+    cacheReadTokens: number;
+    costUsd: number;
+    suggestion: "SCRIPT" | "SLICE" | "LOWER_EFFORT" | "KEEP";
+    reason: string;
+  }>;
+}
+
+export interface ScheduleHealthAudit {
+  loggedRuns: number;
+  noChangeCount: number;
+  noChangePct: number;
+  failedCount: number;
+  failedPct: number;
+  draftLeftCount: number;
+  verdict: "KEEP" | "SLOW_DOWN" | "DELETE_OR_WEBHOOK" | "PAUSE_FAILING";
+  reason: string;
+}
+
+export interface FactoryRetroReport {
+  runsAnalyzed: number;
+  totalSteps: number;
+  totalFixCycles: number;
+  totalTokens: number;
+  totalCostUsd: number;
+  acceptedArtifacts: number;
+  costPerAcceptedArtifactUsd: number;
+  selfRecoveryRate: number;
+  tokenEfficiency: TokenEfficiencyAudit;
+  scheduleHealth?: ScheduleHealthAudit;
+  failureHotspots: Array<{ key: string; count: number; layer: FailureOwnerLayer; subsystem: string; sample: string }>;
+  layerBreakdown: Array<{ layer: FailureOwnerLayer; count: number; topSubsystem: string }>;
+  rejectedApproachCount: number;
+  rejectedSamples: Array<{ scope: string; cycle: number; approach: string; reason: string }>;
+  driverSummary: Array<{ role: string; calls: number; failures: number; costUsd: number }>;
+  recommendations: string[];
+}
+
+function sha256Short(parts: string[]): string {
+  const hasher = new Bun.CryptoHasher("sha256");
+  for (const p of parts) {
+    hasher.update(p);
+    hasher.update("\n---\n");
+  }
+  return hasher.digest("hex").slice(0, 16);
+}
+
+function readFileSafe(fullPath: string): string {
+  try {
+    return fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
+  } catch {
+    return "";
+  }
+}
+
+function runGit(args: string[], cwd: string): { ok: boolean; stdout: string } {
+  try {
+    const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+    return {
+      ok: proc.exitCode === 0,
+      stdout: new TextDecoder().decode(proc.stdout).trim(),
+    };
+  } catch {
+    return { ok: false, stdout: "" };
+  }
+}
+
+function collectFilesHash(rootDir: string, relDirs: string[]): string {
+  const parts: string[] = [];
+  for (const rel of relDirs) {
+    const fullDir = path.join(rootDir, rel);
+    if (!fs.existsSync(fullDir)) continue;
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.isFile()) {
+          const r = path.relative(rootDir, full).replaceAll("\\", "/");
+          parts.push(`${r}:${readFileSafe(full)}`);
+        }
+      }
+    };
+    walk(fullDir);
+  }
+  return sha256Short(parts);
+}
+
+/**
+ * Computes a deterministic 16-char SHA-256 fingerprint of the authoritative artifact(s)
+ * bound to a given SDD stage or gate so post-approval edits automatically invalidate stale verdicts.
+ */
+export function computeStageArtifactSha(rootDir: string, project: LoadedProject, stageOrGate: string): string {
+  const norm = stageOrGate.toLowerCase();
+
+  if (norm === "discovery" || norm === "explainer" || norm === "gate_1_discovery") {
+    const scanDir = path.join(rootDir, ".sdd/scan-results");
+    const scanParts: string[] = [];
+    if (fs.existsSync(scanDir)) {
+      for (const f of fs.readdirSync(scanDir).sort()) {
+        scanParts.push(`${f}:${readFileSafe(path.join(scanDir, f))}`);
+      }
+    }
+    return sha256Short([JSON.stringify(project.context.discovery ?? {}), ...scanParts]);
+  }
+
+  if (norm === "requirements" || norm === "interviewer" || norm === "gate_2_requirements") {
+    const confirmed = (project.context.decisions ?? []).map((d) => ({
+      id: d.id,
+      topic: d.topic,
+      decision: d.decision,
+      status: d.status,
+    }));
+    return sha256Short([JSON.stringify(confirmed)]);
+  }
+
+  if (norm === "specification" || norm === "spec" || norm === "gate_3_spec") {
+    const specPath = project.context.artifacts?.spec_path
+      ? path.join(rootDir, project.context.artifacts.spec_path)
+      : "";
+    const designPath = project.context.artifacts?.design_path
+      ? path.join(rootDir, project.context.artifacts.design_path)
+      : "";
+    const odpsText = readFileSafe(path.join(rootDir, "odps.yaml"));
+    const odcsHash = collectFilesHash(rootDir, ["contracts/odcs"]);
+    return sha256Short([
+      specPath ? readFileSafe(specPath) : project.specMd ?? "",
+      designPath ? readFileSafe(designPath) : project.designMd ?? "",
+      odpsText,
+      odcsHash,
+    ]);
+  }
+
+  if (norm === "planning" || norm === "planner" || norm === "gate_4_plan") {
+    const tasksPath = project.context.artifacts?.tasks_path
+      ? path.join(rootDir, project.context.artifacts.tasks_path)
+      : "";
+    const taskStruct = (project.context.tasks ?? []).map((t) => ({
+      id: t.id,
+      seam: t.seam,
+      blocked_by: t.blocked_by,
+      output_paths: t.output_paths,
+      spec_refs: t.spec_refs,
+    }));
+    return sha256Short([tasksPath ? readFileSafe(tasksPath) : project.tasksMd ?? "", JSON.stringify(taskStruct)]);
+  }
+
+  // Code / Wave / Validation / Gate 5 / Runtime Verify / Gate 6 -> bind to code tree (src + tests + scripts)
+  const codeHash = collectFilesHash(rootDir, ["src", "tests", "scripts"]);
+  return codeHash;
+}
+
+/**
+ * Classifies worker failures so harness/environment/timeout failures are cleanly separated
+ * from actual code or specification defects (and never trigger pointless code-fix cycles).
+ */
+export function classifyWorkerFailure(
+  errorText: string | undefined,
+  exitCode?: number,
+  timedOut?: boolean,
+): FailureKind {
+  if (timedOut || exitCode === 124) return "timeout";
+  const text = String(errorText ?? "");
+  if (/\btimed?\s*out\b|ETIMEDOUT|AbortError/i.test(text)) return "timeout";
+  if (
+    /not supported when using|command not found|executable not found|ENOENT|ECONNREFUSED|EACCES|HTTP 401|HTTP 403|HTTP 429|rate limit|insufficient_quota|quota exceeded|authentication failed|invalid api key|not logged in|port_unavailable|OpenHands server error/i.test(
+      text,
+    )
+  ) {
+    return "environment";
+  }
+  return "defect";
+}
+
+/**
+ * Computes a deterministic signature for a set of blocking issues to detect stalled fix loops
+ * where consecutive cycles reproduce the exact same defects without progress.
+ */
+export function computeDefectSignature(
+  issues: Array<{ axis?: string; severity?: string; description?: string; evidence?: string }>,
+): string {
+  const normalized = issues
+    .filter((i) => !i.severity || i.severity === "blocking")
+    .map((i) => {
+      const axis = String(i.axis ?? "standards").toLowerCase();
+      const ev = String(i.evidence ?? "").split(":")[0].trim().toLowerCase();
+      const desc = String(i.description ?? "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim()
+        .slice(0, 120);
+      return `${axis}|${ev}|${desc}`;
+    })
+    .sort();
+  return sha256Short(normalized);
+}
+
+/**
+ * Computes a fast fingerprint of the current code working tree (git diff + status, or file hash fallback)
+ * to detect zero-diff stalls between fix cycles.
+ */
+export function computeWorkingTreeDiffSha(rootDir: string): string {
+  const isGit = runGit(["rev-parse", "--is-inside-work-tree"], rootDir).ok;
+  if (isGit) {
+    const head = runGit(["rev-parse", "HEAD"], rootDir).stdout;
+    const diff = runGit(["diff", "--", "src", "tests", "scripts", ".sdd/specs", "odps.yaml", "contracts"], rootDir).stdout;
+    const status = runGit(["status", "--porcelain", "--", "src", "tests", "scripts", ".sdd/specs"], rootDir).stdout;
+    return sha256Short([head, status, diff]);
+  }
+  return collectFilesHash(rootDir, ["src", "tests", "scripts", ".sdd/specs"]);
+}
+
+/**
+ * Computes targeted return boundaries for Stage 5 fix cycles:
+ * identifies the files cited in blocking review evidence AND lists already-verified
+ * files/seams from passing tasks that should be preserved untouched.
+ */
+export function extractTargetAndPreservedScope(
+  project: LoadedProject,
+  blockingIssues: Array<{ evidence?: string; description?: string }>,
+): TargetedReturnScope {
+  const targetSet = new Set<string>();
+  const pathTokenRe = /\b((?:src|tests|scripts|contracts|\.sdd)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)\b/g;
+
+  for (const iss of blockingIssues) {
+    const combined = `${iss.evidence ?? ""} ${iss.description ?? ""}`;
+    for (const m of combined.matchAll(pathTokenRe)) {
+      targetSet.add(m[1]);
+    }
+  }
+
+  const preserveSet = new Set<string>();
+  for (const t of project.context.tasks ?? []) {
+    if (t.status !== "done") continue;
+    const taskTouchesTarget = (t.output_paths ?? []).some((p) => targetSet.has(p));
+    if (!taskTouchesTarget) {
+      for (const p of t.output_paths ?? []) {
+        if (!p.startsWith(".sdd/audit/")) preserveSet.add(p);
+      }
+    }
+  }
+
+  return {
+    targetFiles: [...targetSet].sort(),
+    preserveVerified: [...preserveSet].sort(),
+  };
+}
+
+/**
+ * Recovery-as-reconciliation executed on every Factory startup/resume:
+ *  1. Cleans orphaned `.sdd/worktrees/*` left behind by crashed/interrupted runs.
+ *  2. Checks active git branch vs `context.yaml#pull_request.branch`.
+ *  3. Verifies `artifact_sha` on approved gates & passed phase reviews — invalidating
+ *     any approval/review whose bound artifact drifted after sign-off.
+ */
+export function reconcileFactoryStateOnStartup(
+  rootDir: string,
+  project: LoadedProject,
+): StartupReconciliationReport {
+  const report: StartupReconciliationReport = {
+    orphanedWorktreesCleaned: 0,
+    invalidatedGates: [],
+    invalidatedReviews: [],
+    invalidatedTasks: [],
+    warnings: [],
+    mutatedContext: false,
+  };
+
+  // 1. Clean orphaned worktrees under .sdd/worktrees/
+  //    When running a sharded initiative, only clean worktrees scoped to this initiative
+  //    so concurrent initiatives running via Promise.all cannot delete each other's active worktrees.
+  const wtRoot = path.join(rootDir, ".sdd/worktrees");
+  const isSharded = Boolean(project.contextPath && project.contextPath.includes("/initiatives/"));
+  const initSlug = project.context.initiative?.id?.toLowerCase().replace(/[^a-z0-9-]+/g, "-") ?? "";
+  if (fs.existsSync(wtRoot)) {
+    const entries = fs.readdirSync(wtRoot, { withFileTypes: true }).filter((e) => e.isDirectory());
+    for (const entry of entries) {
+      if (isSharded && initSlug && !entry.name.toLowerCase().includes(initSlug)) {
+        continue;
+      }
+      const fullWt = path.join(wtRoot, entry.name);
+      runGit(["worktree", "remove", "--force", fullWt], rootDir);
+      try {
+        if (fs.existsSync(fullWt)) fs.rmSync(fullWt, { recursive: true, force: true });
+        report.orphanedWorktreesCleaned++;
+      } catch {
+        report.warnings.push(`Could not remove orphaned worktree ${fullWt}`);
+      }
+    }
+    if (report.orphanedWorktreesCleaned > 0) {
+      runGit(["worktree", "prune"], rootDir);
+    }
+  }
+
+  // 2. Reconcile active git branch vs recorded open PR
+  const pr = project.context.pull_request;
+  if (pr && pr.status === "open" && runGit(["rev-parse", "--is-inside-work-tree"], rootDir).ok) {
+    const curBranch = runGit(["branch", "--show-current"], rootDir).stdout;
+    if (curBranch && curBranch !== pr.branch) {
+      report.warnings.push(
+        `Git branch '${curBranch}' differs from open PR '${pr.id}' branch '${pr.branch}'; VCS adapter will reconcile.`,
+      );
+    }
+  }
+
+  // 3. Verify artifact-hash-bound approvals on gates (only when artifact_sha was stamped!)
+  const verifiableGates = ["gate_1_discovery", "gate_2_requirements", "gate_3_spec", "gate_4_plan", "gate_5_review"];
+  for (const gateId of verifiableGates) {
+    const gate = project.context.gates?.[gateId];
+    if (!gate || gate.status !== "approved" || !gate.artifact_sha) continue;
+    const currentSha = computeStageArtifactSha(rootDir, project, gateId);
+    if (currentSha !== gate.artifact_sha) {
+      gate.status = "pending";
+      gate.invalidated_reason = `Artifact drifted after approval (approved=${gate.artifact_sha}, current=${currentSha})`;
+      report.invalidatedGates.push(gateId);
+      report.mutatedContext = true;
+    }
+  }
+
+  // 4. Verify artifact-hash-bound phase reviews (only when artifact_sha was stamped!)
+  for (const [phase, rev] of Object.entries(project.context.phase_reviews ?? {})) {
+    if (rev.status !== "pass" || !rev.artifact_sha) continue;
+    const currentSha = computeStageArtifactSha(rootDir, project, phase);
+    if (currentSha !== rev.artifact_sha) {
+      rev.status = "stale";
+      rev.notes = `Invalidated on resume: artifact changed since review (reviewed=${rev.artifact_sha}, current=${currentSha})`;
+      report.invalidatedReviews.push(phase);
+      report.mutatedContext = true;
+    }
+  }
+
+  // 5. Per-REQ incremental dependency invalidation: if a spec_refs slice changed after a task completed,
+  //    invalidate ONLY that task and its transitive blocked_by dependents (preserving unaffected green tasks).
+  const invalidatedTasks = invalidateChangedTaskDependencies(project);
+  if (invalidatedTasks.length > 0) {
+    report.invalidatedTasks.push(...invalidatedTasks);
+    report.mutatedContext = true;
+  }
+
+  return report;
+}
+
+/**
+ * Computes a deterministic SHA-256 fingerprint of a task's mapped REQ-* spec slice
+ * (using `sliceSpecForTask`) so editing REQ-05 only invalidates tasks that reference REQ-05
+ * (and their downstream DAG dependents), preserving unaffected completed tasks.
+ */
+export function computeTaskSpecSliceSha(project: LoadedProject, task: SddTask): string {
+  const slice = sliceSpecForTask(project, task);
+  return sha256Short([task.id, task.seam ?? "", slice.markdown]);
+}
+
+/**
+ * Incremental DAG invalidation ("invalidate dependencies, not everything"):
+ * Checks every `done` task that has a stamped `spec_slice_sha`. If its spec slice changed,
+ * marks that task AND all transitive downstream `blocked_by` dependents back to `ready`/`pending`
+ * with `invalidated_reason`, while preserving every unaffected `done` task intact.
+ */
+export function invalidateChangedTaskDependencies(project: LoadedProject): string[] {
+  const tasks = project.context.tasks ?? [];
+  if (tasks.length === 0) return [];
+
+  const directStale = new Map<string, string>();
+  for (const t of tasks) {
+    if (t.status !== "done" || !t.spec_slice_sha) continue;
+    const currentSha = computeTaskSpecSliceSha(project, t);
+    if (currentSha !== t.spec_slice_sha) {
+      directStale.set(t.id, `Referenced spec slice changed (${t.spec_slice_sha} -> ${currentSha})`);
+    }
+  }
+  if (directStale.size === 0) return [];
+
+  // Transitive closure over blocked_by edges
+  const allInvalidated = new Map<string, string>(directStale);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const t of tasks) {
+      if (allInvalidated.has(t.id)) continue;
+      const staleDep = (t.blocked_by ?? []).find((dep) => allInvalidated.has(dep));
+      if (staleDep && (t.status === "done" || t.status === "in_progress")) {
+        allInvalidated.set(t.id, `Upstream dependency '${staleDep}' was invalidated by spec change`);
+        changed = true;
+      }
+    }
+  }
+
+  const doneSet = new Set(tasks.filter((t) => t.status === "done" && !allInvalidated.has(t.id)).map((t) => t.id));
+  for (const t of tasks) {
+    const reason = allInvalidated.get(t.id);
+    if (!reason) continue;
+    const depsSatisfied = (t.blocked_by ?? []).every((dep) => doneSet.has(dep));
+    t.status = depsSatisfied ? "ready" : "pending";
+    t.invalidated_reason = reason;
+    t.spec_slice_sha = null;
+  }
+
+  return [...allInvalidated.keys()];
+}
+
+/**
+ * Deterministic action ID helper for idempotent external commitments (VCS comments, commits, approvals, merges).
+ */
+export function makeActionId(parts: Array<string | number | undefined | null>): string {
+  return parts
+    .filter((p) => p !== undefined && p !== null && String(p).trim() !== "")
+    .map((p) => String(p).trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-"))
+    .join(":");
+}
+
+export function hasCompletedAction(ctx: SddContext, actionId: string): boolean {
+  return Boolean(ctx.completed_actions?.[actionId]);
+}
+
+export function recordCompletedAction(ctx: SddContext, actionId: string, detail?: string): void {
+  ctx.completed_actions = ctx.completed_actions ?? {};
+  ctx.completed_actions[actionId] = {
+    at: new Date().toISOString(),
+    ...(detail ? { detail } : {}),
+  };
+}
+
+/**
+ * Builds and persists a self-contained 4-box Human Approval Evidence Package
+ * (Artifact + SHA, Traceable Sources & ADRs, Checks & Cross-Driver Verdicts, Open Caveats)
+ * whenever the Factory pauses at a human gate.
+ */
+export function buildApprovalPackage(
+  rootDir: string,
+  project: LoadedProject,
+  opts: {
+    gateId: string;
+    stage: string;
+    escalatedBy: string[];
+    requiredApprovers: string[];
+    initiativeId?: string;
+  },
+): ApprovalEvidencePackage {
+  const initId = opts.initiativeId ?? project.context.initiative.id;
+  const artifactSha = computeStageArtifactSha(rootDir, project, opts.gateId);
+  const safeGate = opts.gateId.replace(/[^a-zA-Z0-9_-]+/g, "-");
+  const suffix = opts.initiativeId ? `-${opts.initiativeId}` : "";
+  const relativePath = `.sdd/audit/approval-package-${safeGate}${suffix}.md`;
+
+  // Box 1: Authoritative artifacts bound to this gate
+  const artifacts: string[] = [];
+  if (opts.stage === "discovery") {
+    for (const s of project.context.artifacts?.scan_results ?? []) artifacts.push(s);
+    artifacts.push(`.sdd/specs/${initId}/current-state.md`);
+  } else if (opts.stage === "requirements") {
+    artifacts.push(project.contextPath);
+    for (const d of project.context.decisions ?? []) {
+      if (d.adr_ref) artifacts.push(d.adr_ref);
+    }
+  } else if (opts.stage === "specification") {
+    if (project.context.artifacts?.spec_path) artifacts.push(project.context.artifacts.spec_path);
+    if (project.context.artifacts?.design_path) artifacts.push(project.context.artifacts.design_path);
+    if (fs.existsSync(path.join(rootDir, "odps.yaml"))) artifacts.push("odps.yaml");
+  } else if (opts.stage === "planning") {
+    if (project.context.artifacts?.tasks_path) artifacts.push(project.context.artifacts.tasks_path);
+  } else {
+    for (const t of project.context.tasks ?? []) {
+      for (const p of t.output_paths ?? []) artifacts.push(p);
+    }
+    if (fs.existsSync(path.join(rootDir, "docs/SOLUTION-ARCHITECTURE.md"))) {
+      artifacts.push("docs/SOLUTION-ARCHITECTURE.md");
+    }
+  }
+  const uniqueArtifacts = [...new Set(artifacts)].slice(0, 12);
+
+  // Box 2: Traceable sources, decisions & ADRs
+  const sourcesAndDecisions: string[] = [];
+  for (const s of project.context.artifacts?.scan_results ?? []) {
+    sourcesAndDecisions.push(`Scan artifact: \`${s}\``);
+  }
+  for (const d of project.context.decisions ?? []) {
+    const adr = d.adr_ref ? ` (ADR: \`${d.adr_ref}\`)` : "";
+    sourcesAndDecisions.push(`${d.id} [${d.status}] ${d.topic}: ${d.decision}${adr}`);
+  }
+  if (sourcesAndDecisions.length === 0) {
+    sourcesAndDecisions.push("No confirmed decisions recorded yet.");
+  }
+
+  // Box 3: Checks & cross-driver verdicts already performed
+  const checksAndVerdicts: string[] = [];
+  for (const [k, v] of Object.entries(project.context.checks ?? {})) {
+    if (!v || v.status === "not_run") continue;
+    const failCount = v.failures?.length ?? 0;
+    checksAndVerdicts.push(
+      `Gatekeeper \`${k}\`: **${v.status.toUpperCase()}**${failCount > 0 ? ` (${failCount} failure(s))` : ""}`,
+    );
+  }
+  for (const [phase, rev] of Object.entries(project.context.phase_reviews ?? {})) {
+    if (!rev || rev.status === "not_run") continue;
+    checksAndVerdicts.push(
+      `Phase Review \`${phase}\`: **${rev.status.toUpperCase()}** (${rev.reviewer_driver ?? "default"}/${rev.reviewer_model ?? "default"}${rev.artifact_sha ? `, sha=${rev.artifact_sha}` : ""})`,
+    );
+  }
+  if (checksAndVerdicts.length === 0) {
+    checksAndVerdicts.push("No mechanical checks or cross-driver reviews recorded yet.");
+  }
+
+  // Box 4: Open caveats, risks, escalation triggers & unresolved questions
+  const caveats: string[] = [];
+  if (opts.escalatedBy.length > 0) {
+    caveats.push(`Gate escalated by: ${opts.escalatedBy.join(", ")}`);
+  }
+  const openQs = (project.context.discovery?.open_questions ?? []).filter((q) => q.status === "open");
+  for (const q of openQs) {
+    caveats.push(`Open Question ${q.id}: ${q.question}`);
+  }
+  for (const r of project.context.discovery?.risks ?? []) {
+    const desc = String((r as Record<string, unknown>).risk ?? (r as Record<string, unknown>).description ?? "").trim();
+    if (desc) caveats.push(`Risk: ${desc}`);
+  }
+  const openIssues = (project.context.issues ?? []).filter((i) => i.status === "open");
+  for (const iss of openIssues) {
+    caveats.push(`Open Issue ${String(iss.id ?? "")} [${String(iss.severity ?? "warning")}]: ${String(iss.description ?? "")}`);
+  }
+  const gateRecord = project.context.gates?.[opts.gateId];
+  if (gateRecord?.invalidated_reason) {
+    caveats.push(`Prior approval invalidated: ${gateRecord.invalidated_reason}`);
+  }
+  if (caveats.length === 0) {
+    caveats.push("No open caveats, unresolved questions, or blocking issues.");
+  }
+
+  const lines: string[] = [
+    `# Human Approval Evidence Package — \`${opts.gateId}\``,
+    "",
+    `| Field | Value |`,
+    `|---|---|`,
+    `| **Initiative** | \`${initId}\` (${project.context.initiative.title}) |`,
+    `| **Stage** | \`${opts.stage}\` |`,
+    `| **Artifact Version (SHA)** | \`${artifactSha}\` |`,
+    `| **Diff Undo-Cost Tier** | \`${classifyDiffUndoTier(listChangedFilesAgainstBase(rootDir, project.context.pull_request?.base_branch)).tier}\` |`,
+    `| **Required Approvers** | ${opts.requiredApprovers.map((a) => `\`${a}\``).join(", ") || "`owner`"} |`,
+    `| **Escalation Triggers** | ${opts.escalatedBy.length > 0 ? opts.escalatedBy.join(", ") : "none"} |`,
+    `| **Generated At** | \`${new Date().toISOString()}\` |`,
+    "",
+    "## 1. Artifact Under Review",
+    ...(uniqueArtifacts.length > 0 ? uniqueArtifacts.map((a) => `- \`${a}\``) : ["- _No stage artifacts declared yet._"]),
+    "",
+    "## 2. Traceable Sources, Decisions & ADRs",
+    ...sourcesAndDecisions.map((s) => `- ${s}`),
+    "",
+    "## 3. Checks & Cross-Driver Verdicts Already Performed",
+    ...checksAndVerdicts.map((c) => `- ${c}`),
+    "",
+    "## 4. Open Caveats, Risks & Uncertainties",
+    ...caveats.map((c) => `- ${c}`),
+    "",
+    "## Approve Command",
+    "```bash",
+    `bun run factory approve -- --gate ${opts.gateId} --actor "<your-name>" --notes "Reviewed approval package (sha=${artifactSha})"`,
+    "```",
+    "",
+  ];
+  const markdown = lines.join("\n");
+
+  const fullPath = path.join(rootDir, relativePath);
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(fullPath, markdown, "utf8");
+
+  const cliSummary = [
+    `Approval Package: ${relativePath} (sha=${artifactSha})`,
+    `  Approvers: ${opts.requiredApprovers.join(", ") || "owner"}${opts.escalatedBy.length > 0 ? ` | Escalated: ${opts.escalatedBy.join(", ")}` : ""}`,
+    `  Checks   : ${checksAndVerdicts.length} recorded | Caveats: ${caveats.filter((c) => !c.startsWith("No open caveats")).length}`,
+  ].join("\n");
+
+  return {
+    gateId: opts.gateId,
+    stage: opts.stage,
+    initiativeId: initId,
+    artifactSha,
+    relativePath,
+    requiredApprovers: opts.requiredApprovers,
+    escalatedBy: opts.escalatedBy,
+    artifacts: uniqueArtifacts,
+    sourcesAndDecisions,
+    checksAndVerdicts,
+    caveats,
+    markdown,
+    cliSummary,
+  };
+}
+
+/**
+ * Maps a failure hotspot/message to the architectural layer that owns it
+ * (Harness vs Loop vs Graph) so operators debug the right invariant before touching prompts.
+ */
+export function classifyFailureLayer(key: string, sample: string): LayerAttribution {
+  const text = `${key} ${sample}`.toLowerCase();
+
+  // Graph layer: dependencies, stale artifacts, invalidation, wave ordering, spec traceability
+  if (
+    /stale|drifted|invalidat|outdated|dependency|blocked_by|wave|premature|projection|openspec|sync|missing req|spec_refs|issue:spec/.test(
+      text,
+    )
+  ) {
+    return {
+      layer: "Graph",
+      subsystem: /stale|drifted|invalidat|outdated|projection/.test(text)
+        ? "artifact versioning & invalidation"
+        : "dependencies & spec contract",
+      guidance: "Tighten Stage 2/3 contract mapping or artifact_sha/spec_slice_sha invalidation.",
+    };
+  }
+
+  // Loop layer: stalls, retries, circuit breaker, timeouts, fix exhaustion
+  if (/stall|circuit breaker|exhausted|max_fix_cycles|fix_cycle|phase_fix|wave_.*_fix|timeout|timed out|budget/.test(text)) {
+    return {
+      layer: "Loop",
+      subsystem: /stall|circuit breaker|exhausted/.test(text) ? "feedback & termination" : "budgets & recovery",
+      guidance: "Improve structured defect work orders, add rejected_approaches guard, or narrow task slice.",
+    };
+  }
+
+  // Harness layer: permissions, scope, PII, secrets, SQL hygiene, tool/env errors, standards
+  if (/secret|pii|salt|permission|output_paths|readonly|read-only|auth|401|environment|sql|odps|odcs|issue:standards/.test(text)) {
+    return {
+      layer: "Harness",
+      subsystem: /secret|pii|salt|permission|output_paths|readonly|read-only/.test(text)
+        ? "permissions & scope boundaries"
+        : "deterministic validation & tools",
+      guidance: "Enforce mechanically in gatekeeper/PreToolUse hook or narrow MCP tool interface ($0.00 before LLM).",
+    };
+  }
+
+  return {
+    layer: "Loop",
+    subsystem: "evaluation & repair",
+    guidance: "Inspect structured review verdict and verify acceptance criteria.",
+  };
+}
+
+/**
+ * Operational Learning Loop (`bun run factory retro`):
+ * Reads historical `.sdd/audit/factory-timeline*.json` and `.sdd/context.yaml`
+ * to surface recurring failure hotspots with Harness/Loop/Graph layer attribution,
+ * cost per accepted artifact, self-recovery rate, and recommendations without auto-mutating rules.
+ */
+export function buildFactoryRetro(rootDir: string, project: LoadedProject): FactoryRetroReport {
+  const auditDir = path.join(rootDir, ".sdd/audit");
+  const timelineFiles = fs.existsSync(auditDir)
+    ? fs
+        .readdirSync(auditDir)
+        .filter((f) => /^factory-timeline.*\.json$/.test(f))
+        .sort()
+    : [];
+
+  let totalSteps = 0;
+  let totalFixCycles = 0;
+  let totalTokens = 0;
+  let totalInputTokens = 0;
+  let totalCacheReadTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCostUsd = 0;
+  let totalFailureEvents = 0;
+  let recoveredFailureEvents = 0;
+
+  const hotspots = new Map<string, { count: number; sample: string }>();
+  const drivers = new Map<string, { calls: number; failures: number; costUsd: number }>();
+  const stepCostList: Array<{
+    action: string;
+    role: string;
+    model: string;
+    totalTokens: number;
+    inputTokens: number;
+    cacheReadTokens: number;
+    outputTokens: number;
+    costUsd: number;
+    verdict: string;
+  }> = [];
+
+  for (const file of timelineFiles) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(auditDir, file), "utf8")) as {
+        timeline?: FactoryTimelineEntry[];
+      };
+      const entries = parsed.timeline ?? [];
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        totalSteps++;
+        if (/FIX/i.test(e.action)) totalFixCycles++;
+        const stepTot = e.usage?.totalTokens ?? 0;
+        const stepIn = e.usage?.inputTokens ?? 0;
+        const stepCache = e.usage?.cacheReadTokens ?? 0;
+        const stepOut = e.usage?.outputTokens ?? 0;
+        const stepCost = e.usage?.costUsd ?? 0;
+        totalTokens += stepTot;
+        totalInputTokens += stepIn;
+        totalCacheReadTokens += stepCache;
+        totalOutputTokens += stepOut;
+        totalCostUsd += stepCost;
+
+        if (stepTot > 0 || stepCost > 0) {
+          stepCostList.push({
+            action: e.action,
+            role: e.role,
+            model: e.model,
+            totalTokens: stepTot,
+            inputTokens: stepIn,
+            cacheReadTokens: stepCache,
+            outputTokens: stepOut,
+            costUsd: stepCost,
+            verdict: e.verdict,
+          });
+        }
+
+        const dStat = drivers.get(e.role) ?? { calls: 0, failures: 0, costUsd: 0 };
+        dStat.calls++;
+        if (e.verdict === "FAIL" || e.verdict === "BLOCKED") dStat.failures++;
+        dStat.costUsd += stepCost;
+        drivers.set(e.role, dStat);
+
+        if (e.verdict === "FAIL" || e.verdict === "BLOCKED") {
+          totalFailureEvents++;
+          // Check if a subsequent step in the same run succeeded after repair
+          const laterPassed = entries.slice(i + 1).some((next) => next.verdict === "PASS");
+          if (laterPassed) recoveredFailureEvents++;
+
+          const key = `${e.action}:${e.role}`;
+          const cur = hotspots.get(key) ?? { count: 0, sample: e.summary.slice(0, 140) };
+          cur.count++;
+          hotspots.set(key, cur);
+        }
+      }
+    } catch {
+      // Skip malformed timeline JSON
+    }
+  }
+
+  // Also include historical issues from context.yaml
+  for (const raw of project.context.issues ?? []) {
+    const axis = String(raw.axis ?? "standards");
+    const key = `issue:${axis}`;
+    const cur = hotspots.get(key) ?? { count: 0, sample: String(raw.description ?? "").slice(0, 140) };
+    cur.count++;
+    hotspots.set(key, cur);
+  }
+
+  const failureHotspots = [...hotspots.entries()]
+    .map(([key, v]) => {
+      const attr = classifyFailureLayer(key, v.sample);
+      return { key, count: v.count, layer: attr.layer, subsystem: attr.subsystem, sample: v.sample };
+    })
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 8);
+
+  const layerCounts = new Map<FailureOwnerLayer, { count: number; subsystems: Map<string, number> }>();
+  for (const h of failureHotspots) {
+    const entry = layerCounts.get(h.layer) ?? { count: 0, subsystems: new Map() };
+    entry.count += h.count;
+    entry.subsystems.set(h.subsystem, (entry.subsystems.get(h.subsystem) ?? 0) + h.count);
+    layerCounts.set(h.layer, entry);
+  }
+  const layerBreakdown = [...layerCounts.entries()]
+    .map(([layer, v]) => {
+      const topSubsystem = [...v.subsystems.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "general";
+      return { layer, count: v.count, topSubsystem };
+    })
+    .sort((a, b) => b.count - a.count);
+
+  const driverSummary = [...drivers.entries()]
+    .map(([role, v]) => ({
+      role,
+      calls: v.calls,
+      failures: v.failures,
+      costUsd: Math.round(v.costUsd * 10_000) / 10_000,
+    }))
+    .sort((a, b) => b.costUsd - a.costUsd);
+
+  const doneTasks = (project.context.tasks ?? []).filter((t) => t.status === "done").length;
+  const acceptedArtifacts = doneTasks > 0 ? doneTasks : project.context.stage.current === "done" ? 1 : 0;
+  const costPerAcceptedArtifactUsd =
+    acceptedArtifacts > 0 ? Math.round((totalCostUsd / acceptedArtifacts) * 10_000) / 10_000 : 0;
+  const selfRecoveryRate =
+    totalFailureEvents > 0 ? Math.round((recoveredFailureEvents / totalFailureEvents) * 100) : 100;
+
+  // Token Efficiency & Re-Read / Cache-Waste Audit
+  const reReadBase = totalCacheReadTokens > 0 ? totalCacheReadTokens : totalInputTokens;
+  const reReadSharePct = totalTokens > 0 ? Math.round((reReadBase / totalTokens) * 1000) / 10 : 0;
+  const outputSharePct = totalTokens > 0 ? Math.round((totalOutputTokens / totalTokens) * 1000) / 10 : 0;
+  const topExpensiveSteps = stepCostList
+    .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
+    .slice(0, 3)
+    .map((s) => {
+      const cachePct = s.totalTokens > 0 ? (s.cacheReadTokens / s.totalTokens) * 100 : 0;
+      const inPct = s.totalTokens > 0 ? ((s.cacheReadTokens + s.inputTokens) / s.totalTokens) * 100 : 0;
+      let suggestion: "SCRIPT" | "SLICE" | "LOWER_EFFORT" | "KEEP" = "KEEP";
+      let reason = "Proportionate token & cost profile.";
+      if (/REVIEW|VERIFY|DISCOVERY/i.test(s.action) && s.verdict === "FAIL") {
+        suggestion = "SCRIPT";
+        reason = "Deterministic gatekeeper/lint check can catch recurring failures at $0.00 before LLM review.";
+      } else if (cachePct >= 75 || (inPct >= 92 && s.totalTokens >= 50_000)) {
+        suggestion = "SLICE";
+        reason = `${Math.round(cachePct > 0 ? cachePct : inPct)}% of tokens went to re-reading context — tighten task spec slice or output_paths scope.`;
+      } else if (/opus/i.test(s.model) && s.costUsd >= 0.15) {
+        suggestion = "LOWER_EFFORT";
+        reason = "High reasoning-model spend — consider --preset demo or balanced tier for routine passes.";
+      }
+      return {
+        action: s.action,
+        role: s.role,
+        model: s.model,
+        totalTokens: s.totalTokens,
+        cacheReadTokens: s.cacheReadTokens,
+        costUsd: Math.round(s.costUsd * 10_000) / 10_000,
+        suggestion,
+        reason,
+      };
+    });
+
+  const tokenEfficiency: TokenEfficiencyAudit = {
+    inputTokens: totalInputTokens,
+    cacheReadTokens: totalCacheReadTokens,
+    outputTokens: totalOutputTokens,
+    reReadSharePct,
+    outputSharePct,
+    topExpensiveSteps,
+  };
+
+  const rejected = project.context.rejected_approaches ?? [];
+  const recommendations: string[] = [];
+  if (reReadSharePct >= 75 && totalTokens >= 50_000) {
+    recommendations.push(
+      `[Efficiency] ${reReadSharePct}% of tokens (${reReadBase.toLocaleString("en-US")}/${totalTokens.toLocaleString("en-US")}) went to re-reading/cache reads vs ${outputSharePct}% output — narrow worker pointers or split large slices.`,
+    );
+  }
+  if (totalFixCycles > 3) {
+    recommendations.push(
+      `[Loop] High fix-cycle volume (${totalFixCycles} fix steps) — inspect top hotspots and shift recurring checks left into pack safety_rules or gatekeeper.ts.`,
+    );
+  }
+  const specIssueCount = hotspots.get("issue:spec")?.count ?? 0;
+  const stdIssueCount = hotspots.get("issue:standards")?.count ?? 0;
+  if (specIssueCount >= 3) {
+    recommendations.push(
+      `[Graph] ${specIssueCount} spec-axis review findings recorded — tighten Stage 2 spec_author acceptance criteria & ODPS/ODCS definitions.`,
+    );
+  }
+  if (stdIssueCount >= 3) {
+    recommendations.push(
+      `[Harness] ${stdIssueCount} standards-axis review findings recorded — check whether a deterministic lint/gatekeeper rule can catch them at $0.00 before LLM review.`,
+    );
+  }
+  const scheduleHealth = auditFactoryRunLog(rootDir);
+  if (scheduleHealth && scheduleHealth.verdict !== "KEEP") {
+    recommendations.push(`[Schedule] ${scheduleHealth.verdict}: ${scheduleHealth.reason}`);
+  }
+  if (recommendations.length === 0) {
+    recommendations.push("No recurring systemic hotspots detected — current Harness, Loop, and Graph guardrails are healthy.");
+  }
+
+  return {
+    runsAnalyzed: timelineFiles.length,
+    totalSteps,
+    totalFixCycles,
+    totalTokens,
+    totalCostUsd: Math.round(totalCostUsd * 10_000) / 10_000,
+    acceptedArtifacts,
+    costPerAcceptedArtifactUsd,
+    selfRecoveryRate,
+    tokenEfficiency,
+    scheduleHealth,
+    failureHotspots,
+    layerBreakdown,
+    rejectedApproachCount: rejected.length,
+    rejectedSamples: rejected.slice(-5).map((r) => ({
+      scope: r.scope,
+      cycle: r.cycle,
+      approach: r.approach,
+      reason: r.rejection_reason,
+    })),
+    driverSummary,
+    recommendations,
+  };
+}
+
+const RUN_LOG_HEADER = "timestamp\trun_id\tinitiative\tstatus\tdriver\trung\tsteps\tfix_cycles\ttokens\tcost_usd\tnote\n";
+
+/**
+ * Append-only cross-run ledger (`.sdd/audit/factory-runs.tsv`): records every Factory run
+ * outcome including `NO_CHANGE`, `PAUSED_AT_GATE` (draft_left), `DONE`, and failures
+ * so scheduled/Kestra/CI runs can be audited over time without 20-run history truncation.
+ */
+export function appendFactoryRunLog(
+  rootDir: string,
+  entry: {
+    runId: string;
+    initiativeId: string;
+    status: string;
+    driver: string;
+    rung?: string;
+    steps: number;
+    fixCycles: number;
+    tokens: number;
+    costUsd: number;
+    note?: string;
+  },
+): string {
+  const relPath = ".sdd/audit/factory-runs.tsv";
+  const fullPath = path.join(rootDir, relPath);
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  if (!fs.existsSync(fullPath)) {
+    fs.writeFileSync(fullPath, RUN_LOG_HEADER, "utf8");
+  }
+  const cleanNote = (entry.note ?? "").replace(/[\t\r\n]+/g, " ").trim().slice(0, 120);
+  const row = [
+    new Date().toISOString(),
+    entry.runId,
+    entry.initiativeId,
+    entry.status,
+    entry.driver,
+    entry.rung ?? "default",
+    String(entry.steps),
+    String(entry.fixCycles),
+    String(entry.tokens),
+    entry.costUsd.toFixed(4),
+    cleanNote,
+  ].join("\t");
+  fs.appendFileSync(fullPath, `${row}\n`, "utf8");
+  return relPath;
+}
+
+/**
+ * Audits `.sdd/audit/factory-runs.tsv` across scheduled & manual runs to compute
+ * `NO_CHANGE` share, failure rate, and draft counts, flagging wasteful schedules
+ * (`>95% NO_CHANGE -> SLOW_DOWN`, `>=99% NO_CHANGE -> DELETE_OR_WEBHOOK`, `>10% FAIL -> PAUSE_FAILING`).
+ */
+export function auditFactoryRunLog(rootDir: string): ScheduleHealthAudit | undefined {
+  const fullPath = path.join(rootDir, ".sdd/audit/factory-runs.tsv");
+  if (!fs.existsSync(fullPath)) return undefined;
+  const lines = fs
+    .readFileSync(fullPath, "utf8")
+    .split(/\r?\n/)
+    .filter((l) => l.trim() && !l.startsWith("timestamp\t"));
+  if (lines.length === 0) return undefined;
+
+  let noChangeCount = 0;
+  let failedCount = 0;
+  let draftLeftCount = 0;
+
+  for (const line of lines) {
+    const cols = line.split("\t");
+    const status = (cols[3] ?? "").trim().toUpperCase();
+    if (status === "NO_CHANGE") noChangeCount++;
+    else if (status === "PAUSED_AT_GATE" || status === "PAUSED_FOR_ANSWERS") draftLeftCount++;
+    else if (
+      status === "BLOCKED" ||
+      status === "STALLED" ||
+      status === "BUDGET_EXCEEDED" ||
+      status === "ENVIRONMENT_FAILURE" ||
+      status === "FAILED"
+    ) {
+      failedCount++;
+    }
+  }
+
+  const loggedRuns = lines.length;
+  const noChangePct = Math.round((noChangeCount / loggedRuns) * 1000) / 10;
+  const failedPct = Math.round((failedCount / loggedRuns) * 1000) / 10;
+
+  let verdict: ScheduleHealthAudit["verdict"] = "KEEP";
+  let reason = `${loggedRuns} run(s) logged (${noChangePct}% NO_CHANGE, ${failedPct}% failed, ${draftLeftCount} draft pause(s)).`;
+
+  if (failedPct > 10) {
+    verdict = "PAUSE_FAILING";
+    reason = `${failedPct}% of runs failed (${failedCount}/${loggedRuns}) — pause scheduled cadence and fix root cause first.`;
+  } else if (loggedRuns >= 5 && noChangePct >= 99) {
+    verdict = "DELETE_OR_WEBHOOK";
+    reason = `${noChangePct}% of runs were NO_CHANGE (${noChangeCount}/${loggedRuns}) — replace polling schedule with an event/webhook trigger or daily cadence.`;
+  } else if (loggedRuns >= 5 && noChangePct >= 95) {
+    verdict = "SLOW_DOWN";
+    reason = `${noChangePct}% of runs were NO_CHANGE (${noChangeCount}/${loggedRuns}) — slow down polling cadence or verify --if-changed is active.`;
+  }
+
+  return {
+    loggedRuns,
+    noChangeCount,
+    noChangePct,
+    failedCount,
+    failedPct,
+    draftLeftCount,
+    verdict,
+    reason,
+  };
+}
+
+/**
+ * Resolves the effective Autonomy Rung priced by cost-to-undo:
+ *   - investigate    : read-only discovery/requirements, never edits code or opens PRs
+ *   - draft          : finishes every reversible step (code, tests, review, PR, Approval Package) and parks once at gate_6_promote
+ *   - autopilot      : auto-merges on green ONLY for non-production/non-PII targets; automatically steps down to `draft`
+ *                      when odps.yaml is active/public or PII candidates are present ("step back a rung the moment it's live")
+ *   - full-autopilot : explicit throwaway/demo zero-human mode (auto-approves everything including promote/merge)
+ */
+export function resolveEffectiveAutonomyRung(
+  rootDir: string,
+  project: LoadedProject,
+  requested: AutonomyRung,
+): EffectiveAutonomyRung {
+  if (requested !== "autopilot") {
+    return { requested, effective: requested };
+  }
+
+  const reasons: string[] = [];
+  const odpsPath = path.join(rootDir, "odps.yaml");
+  if (fs.existsSync(odpsPath)) {
+    try {
+      const parsed = Bun.YAML.parse(fs.readFileSync(odpsPath, "utf8")) as {
+        product?: { details?: Record<string, { status?: string; visibility?: string }> };
+      };
+      const details = parsed?.product?.details ?? {};
+      for (const localeObj of Object.values(details)) {
+        if (localeObj?.status === "active") reasons.push("odps.status=active (live data product)");
+        if (localeObj?.visibility === "public") reasons.push("odps.visibility=public");
+      }
+    } catch {
+      // Ignore malformed odps.yaml here; gatekeeper will flag it
+    }
+  }
+
+  const piiCount = (project.context.discovery?.entities ?? []).reduce((acc, e) => {
+    const arr = Array.isArray((e as Record<string, unknown>).pii_candidates)
+      ? ((e as Record<string, unknown>).pii_candidates as unknown[])
+      : [];
+    return acc + arr.length;
+  }, 0);
+  if (piiCount > 0) {
+    reasons.push(`pii_candidates=${piiCount}`);
+  }
+
+  // Separate labeling from authority: inspect actual git diff to price undo cost deterministically
+  const changedFiles = listChangedFilesAgainstBase(rootDir, project.context.pull_request?.base_branch);
+  const diffClass = classifyDiffUndoTier(changedFiles);
+  if (diffClass.tier === "NO_UNDO") {
+    reasons.push(`diff_undo_tier=NO_UNDO (${diffClass.matchedRules.slice(0, 3).join(", ")})`);
+  }
+
+  // If actual changed files are strictly ONE_CLICK_UNDO (e.g., docs/README typo only) and no NO_UNDO paths touched,
+  // allow autopilot to stay autopilot without wasting human sign-off on a docs-only diff.
+  if (changedFiles.length > 0 && diffClass.tier === "ONE_CLICK_UNDO") {
+    return { requested, effective: "autopilot" };
+  }
+
+  if (reasons.length > 0) {
+    return {
+      requested,
+      effective: "draft",
+      steppedDownReason: `Stepped down from autopilot -> draft (${[...new Set(reasons)].join(", ")})`,
+    };
+  }
+  return { requested, effective: "autopilot" };
+}
+
+/**
+ * Lists changed repository files relative to `baseBranch` (committed diff + uncommitted working tree).
+ */
+export function listChangedFilesAgainstBase(rootDir: string, baseBranch?: string): string[] {
+  if (!runGit(["rev-parse", "--is-inside-work-tree"], rootDir).ok) return [];
+  const files = new Set<string>();
+  const base = baseBranch || "main";
+  if (runGit(["rev-parse", "--verify", `refs/heads/${base}`], rootDir).ok) {
+    const diff = runGit(["diff", "--name-only", `${base}...HEAD`], rootDir);
+    if (diff.ok && diff.stdout) {
+      for (const line of diff.stdout.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed) files.add(trimmed);
+      }
+    }
+  }
+  const status = runGit(["status", "--porcelain"], rootDir);
+  if (status.ok && status.stdout) {
+    for (const line of status.stdout.split(/\r?\n/)) {
+      const m = /^..\s+(?:.+ -> )?(.+)$/.exec(line);
+      if (m?.[1]) files.add(m[1].trim().replace(/^"|"$/g, ""));
+    }
+  }
+  return [...files].sort();
+}
+
+const NO_UNDO_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  { label: "migrations/**", regex: /(^|\/)migrations\//i },
+  { label: "contracts/odcs/**", regex: /^contracts\/odcs\//i },
+  { label: "odps.yaml", regex: /(^|\/)odps\.ya?ml$/i },
+  { label: "infra/**", regex: /^infra\//i },
+  { label: "schemas/**", regex: /^schemas\//i },
+  { label: ".sdd/constitution.md", regex: /^\.sdd\/constitution\.md$/i },
+  { label: "*.sql", regex: /\.sql$/i },
+  { label: ".env*", regex: /(^|\/)\.env(\.|$)/i },
+];
+
+const CLEANUP_UNDO_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  { label: "src/**", regex: /^src\//i },
+  { label: "scripts/**", regex: /^scripts\//i },
+  { label: ".sdd/specs/**", regex: /^\.sdd\/specs\//i },
+  { label: ".sdd/config.yaml", regex: /^\.sdd\/config\.ya?ml$/i },
+  { label: "package.json", regex: /(^|\/)package\.json$/i },
+];
+
+/**
+ * Deterministic diff-based undo-cost gate classifier ("gate on the price of undo, never model confidence"):
+ *   - NO_UNDO        (migrations, ODPS/ODCS contracts, infra, schemas, SQL DDL) -> human_signoff_required
+ *   - CLEANUP_UNDO   (src, scripts, specs, config)                              -> green_tests_and_independent_reviewer
+ *   - ONE_CLICK_UNDO (docs, README, markdown, tests-only)                       -> auto_ship_on_green
+ */
+export function classifyDiffUndoTier(changedFiles: string[]): DiffUndoClassification {
+  const noUndoHits: string[] = [];
+  const cleanupHits: string[] = [];
+
+  for (const f of changedFiles) {
+    const norm = f.replaceAll("\\", "/");
+    for (const pat of NO_UNDO_PATTERNS) {
+      if (pat.regex.test(norm)) noUndoHits.push(`${norm} [${pat.label}]`);
+    }
+    for (const pat of CLEANUP_UNDO_PATTERNS) {
+      if (pat.regex.test(norm)) cleanupHits.push(`${norm} [${pat.label}]`);
+    }
+  }
+
+  if (noUndoHits.length > 0) {
+    return {
+      tier: "NO_UNDO",
+      changedFiles,
+      matchedRules: [...new Set(noUndoHits)],
+      policy: "human_signoff_required",
+    };
+  }
+  if (cleanupHits.length > 0) {
+    return {
+      tier: "CLEANUP_UNDO",
+      changedFiles,
+      matchedRules: [...new Set(cleanupHits)],
+      policy: "green_tests_and_independent_reviewer",
+    };
+  }
+  return {
+    tier: "ONE_CLICK_UNDO",
+    changedFiles,
+    matchedRules: changedFiles.length > 0 ? ["docs/tests-only diff"] : ["no files changed"],
+    policy: "auto_ship_on_green",
+  };
+}
+
+/**
+ * Captures per-file SHA-256 fingerprints for frozen passing nodes (`preserveVerified`)
+ * right before a fix worker runs so post-fix mutations to frozen files are mechanically caught.
+ */
+export function captureFileFingerprints(rootDir: string, relPaths: string[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const rel of relPaths) {
+    const full = path.join(rootDir, rel);
+    if (!fs.existsSync(full)) continue;
+    out.set(rel, sha256Short([readFileSafe(full)]));
+  }
+  return out;
+}
+
+/**
+ * Detects any frozen passing file whose on-disk content changed after a fix worker ran.
+ */
+export function detectFrozenFenceViolations(rootDir: string, beforeHashes: Map<string, string>): string[] {
+  const violated: string[] = [];
+  for (const [rel, beforeSha] of beforeHashes.entries()) {
+    const full = path.join(rootDir, rel);
+    const afterSha = fs.existsSync(full) ? sha256Short([readFileSafe(full)]) : "__DELETED__";
+    if (afterSha !== beforeSha) {
+      violated.push(rel);
+    }
+  }
+  return violated.sort();
+}
+
+/**
+ * Stage 7 Learning helper (`bun run factory retro --emit-constraints`):
+ * Compiles recurring failure hotspots & rejected approaches into a human-reviewable
+ * `.sdd/audit/postmortem-constraints.yaml` draft mapped to owning layers & concrete target files.
+ * Never auto-mutates constitution, skills, or gatekeeper code.
+ */
+export function emitPostmortemConstraints(
+  rootDir: string,
+  project: LoadedProject,
+  retro: FactoryRetroReport,
+): PostmortemConstraintDraft {
+  const upgrades: Array<{
+    source_hotspot: string;
+    owning_layer: FailureOwnerLayer;
+    subsystem: string;
+    suggested_target: string;
+    proposed_rule: string;
+  }> = [];
+
+  for (const h of retro.failureHotspots) {
+    if (h.count < 2 && retro.failureHotspots.length > 3) continue;
+    const target =
+      h.layer === "Harness"
+        ? "src/gatekeeper.ts"
+        : h.layer === "Graph"
+          ? ".sdd/specs (Stage 2 spec_author / ODPS-ODCS)"
+          : "tests/ (regression assertion or .sdd/constitution.md)";
+    const attr = classifyFailureLayer(h.key, h.sample);
+    upgrades.push({
+      source_hotspot: `${h.key} (${h.count}x)`,
+      owning_layer: h.layer,
+      subsystem: h.subsystem,
+      suggested_target: target,
+      proposed_rule: `${attr.guidance} Example: ${h.sample}`,
+    });
+  }
+
+  for (const r of retro.rejectedSamples) {
+    upgrades.push({
+      source_hotspot: `rejected_approach:${r.scope} (cycle ${r.cycle})`,
+      owning_layer: "Loop",
+      subsystem: "dead-end prevention",
+      suggested_target: ".sdd/constitution.md",
+      proposed_rule: `Avoid repeating failed approach (${r.approach}); root rejection: ${r.reason}`,
+    });
+  }
+
+  if (retro.scheduleHealth && retro.scheduleHealth.verdict !== "KEEP") {
+    upgrades.push({
+      source_hotspot: `schedule_health:${retro.scheduleHealth.verdict}`,
+      owning_layer: "Harness",
+      subsystem: "cadence & triggers",
+      suggested_target: ".kestra/sdd-factory.yaml",
+      proposed_rule: retro.scheduleHealth.reason,
+    });
+  }
+
+  const doc = {
+    generated_at: new Date().toISOString(),
+    project_id: project.config.project.id,
+    initiative_id: project.context.initiative.id,
+    note: "Human-reviewable constraint proposals compiled from `bun run factory retro` — NEVER auto-applied.",
+    compiled_upgrades: upgrades,
+  };
+  const yaml = Bun.YAML.stringify(doc, null, 2);
+  const relativePath = ".sdd/audit/postmortem-constraints.yaml";
+  const fullPath = path.join(rootDir, relativePath);
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(fullPath, yaml, "utf8");
+
+  return {
+    relativePath,
+    upgradeCount: upgrades.length,
+    yaml,
+  };
+}
+
+/**
+ * Computes a fast $0.00 workspace fingerprint over specs, context, ODPS/ODCS contracts,
+ * source/script/test trees, and data file metadata (size+mtime) so scheduled/Kestra/CI runs
+ * short-circuit cleanly with NO_CHANGE when nothing moved since the last run.
+ */
+export function computeWorkspaceChangeFingerprint(
+  rootDir: string,
+  project: LoadedProject,
+): string {
+  const parts: string[] = [
+    `config:${readFileSafe(path.join(rootDir, ".sdd/config.yaml"))}`,
+    `context:${readFileSafe(path.join(rootDir, project.contextPath))}`,
+    `odps:${readFileSafe(path.join(rootDir, "odps.yaml"))}`,
+    `specs:${collectFilesHash(rootDir, [".sdd/specs", "contracts", "src", "scripts", "tests"])}`,
+  ];
+
+  // Include lightweight metadata (size + mtime) for data/ files without reading huge SQLite/Parquet blobs
+  const dataDir = path.join(rootDir, "data");
+  if (fs.existsSync(dataDir)) {
+    const meta: string[] = [];
+    for (const f of fs.readdirSync(dataDir).sort()) {
+      const full = path.join(dataDir, f);
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile()) meta.push(`${f}:${st.size}:${Math.floor(st.mtimeMs)}`);
+      } catch {
+        // Skip unreadable
+      }
+    }
+    parts.push(`data:${meta.join(",")}`);
+  }
+
+  const head = runGit(["rev-parse", "HEAD"], rootDir);
+  if (head.ok && head.stdout) {
+    parts.push(`git_head:${head.stdout}`);
+  }
+
+  return sha256Short(parts);
+}
+
+export function getRunFingerprintRelPath(initiativeId?: string): string {
+  return initiativeId
+    ? `.sdd/audit/last-run-fingerprint-${initiativeId}.txt`
+    : `.sdd/audit/last-run-fingerprint.txt`;
+}
+
+export function checkIfChanged(
+  rootDir: string,
+  project: LoadedProject,
+  initiativeId?: string,
+): ChangeCheckResult {
+  const fingerprintPath = getRunFingerprintRelPath(initiativeId);
+  const fullPath = path.join(rootDir, fingerprintPath);
+  const currentSha = computeWorkspaceChangeFingerprint(rootDir, project);
+  const previousSha = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8").trim() || null : null;
+  return {
+    changed: previousSha !== currentSha,
+    currentSha,
+    previousSha,
+    fingerprintPath,
+  };
+}
+
+export function saveRunFingerprint(rootDir: string, sha: string, initiativeId?: string): string {
+  const fingerprintPath = getRunFingerprintRelPath(initiativeId);
+  const fullPath = path.join(rootDir, fingerprintPath);
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(fullPath, `${sha}\n`, "utf8");
+  return fingerprintPath;
+}

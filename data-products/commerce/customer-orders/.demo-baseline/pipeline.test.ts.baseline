@@ -1,0 +1,99 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import { buildCustomerOrdersDaily, deduplicateCustomers, hashEmailSalted, reconcileMart } from "../src/pipeline.ts";
+
+function createTestDb(): Database {
+  const db = new Database(":memory:");
+  db.exec(`
+    CREATE TABLE raw_customers (
+      customer_id TEXT NOT NULL,
+      customer_email TEXT,
+      customer_phone TEXT,
+      segment TEXT,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE raw_orders (
+      order_id TEXT NOT NULL,
+      order_date_utc TEXT NOT NULL,
+      customer_id TEXT NOT NULL,
+      gross_cents INTEGER,
+      discount_cents INTEGER
+    );
+  `);
+
+  // Duplicate customer snapshots (C-1 updated twice) + raw PII
+  db.exec(`
+    INSERT INTO raw_customers VALUES
+      ('C-1', 'Alice@Example.com', '+1-555-0100', 'standard', '2026-12-08T10:00:00Z'),
+      ('C-1', 'alice@example.com', '+1-555-0100', 'vip',      '2026-12-09T01:00:00Z'),
+      ('C-2', 'bob@example.com',   '+1-555-0101', 'standard', '2026-12-09T00:30:00Z');
+
+    INSERT INTO raw_orders VALUES
+      ('ORD-100', '2026-12-09', 'C-1', 5000, NULL),   -- NULL discount_cents guard
+      ('ORD-101', '2026-12-09', 'C-2', 2000, 2500),   -- discount > gross -> clamp net_revenue_cents to 0
+      ('ORD-102', '2026-12-09', 'C-999', 3000, 500);  -- orphan customer -> retained via LEFT JOIN
+  `);
+  return db;
+}
+
+describe("Customer Orders Daily Mart (Seam-Based Vertical Slice TDD)", () => {
+  const SALT = "test-demo-salt";
+
+  test("T-01 seam: deduplicateCustomers keeps latest snapshot, hashes email, drops phone", () => {
+    const db = createTestDb();
+    const count = deduplicateCustomers(db, SALT);
+    expect(count).toBe(2);
+
+    const c1 = db
+      .query<{ customer_email_hash: string; segment: string }, []>(
+        "SELECT customer_email_hash, segment FROM stg_customers_dedup WHERE customer_id = 'C-1'",
+      )
+      .get();
+    expect(c1?.segment).toBe("vip");
+    expect(c1?.customer_email_hash).toBe(hashEmailSalted("alice@example.com", SALT));
+    expect(c1?.customer_email_hash).not.toContain("@");
+
+    const cols = db.query<{ name: string }, []>("PRAGMA table_info(stg_customers_dedup)").all().map((c) => c.name);
+    expect(cols).not.toContain("customer_email");
+    expect(cols).not.toContain("customer_phone");
+  });
+
+  test("T-02 seam: buildCustomerOrdersDaily handles NULL guards, orphan LEFT JOIN, and double-run MERGE idempotency", () => {
+    const db = createTestDb();
+
+    // Run twice to prove idempotency (REQ-04)
+    const run1 = buildCustomerOrdersDaily(db, "2026-12-09", SALT);
+    const run2 = buildCustomerOrdersDaily(db, "2026-12-09", SALT);
+
+    expect(run1.rowsMerged).toBe(3);
+    expect(run2.rowsMerged).toBe(3);
+
+    const rows = db
+      .query<{
+        order_id: string;
+        customer_email_hash: string | null;
+        segment: string;
+        discount_cents: number;
+        net_revenue_cents: number;
+      }, []>("SELECT order_id, customer_email_hash, segment, discount_cents, net_revenue_cents FROM mart_customer_orders_daily ORDER BY order_id")
+      .all();
+
+    expect(rows).toHaveLength(3);
+    // ORD-100: NULL discount defaulted to 0, VIP segment from latest customer snapshot
+    expect(rows[0]).toMatchObject({ order_id: "ORD-100", segment: "vip", discount_cents: 0, net_revenue_cents: 5000 });
+    // ORD-101: discount > gross clamped to 0
+    expect(rows[1]).toMatchObject({ order_id: "ORD-101", segment: "standard", discount_cents: 2500, net_revenue_cents: 0 });
+    // ORD-102: orphan customer retained via LEFT JOIN with unknown segment
+    expect(rows[2]).toMatchObject({ order_id: "ORD-102", customer_email_hash: null, segment: "unknown", net_revenue_cents: 2500 });
+  });
+
+  test("T-03 seam: reconcileMart passes all 6 Stage 6 checks on valid mart data", () => {
+    const db = createTestDb();
+    const res = buildCustomerOrdersDaily(db, "2026-12-09", SALT);
+    const report = reconcileMart(db, "2026-12-09", res.durationMs);
+
+    expect(report.ok).toBe(true);
+    expect(report.checks).toHaveLength(6);
+    expect(report.checks.every((c) => c.passed)).toBe(true);
+  });
+});

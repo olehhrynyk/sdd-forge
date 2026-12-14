@@ -1,0 +1,209 @@
+schema_version: "0.1.0"
+
+initiative:
+  id: "customer-orders-local"
+  title: "Customer Orders Daily Mart (Local SQLite Demo)"
+  change_tier: "initial"
+  active_module: "customer-orders"
+  capability_map_path: null
+
+stage:
+  current: "runtime_verify"
+  status: "awaiting_gate"
+  updated_at: "2026-12-09T15:58:00Z"
+
+artifacts:
+  scan_results:
+    - ".sdd/scan-results/local-warehouse.yaml"
+  spec_path: ".sdd/specs/customer-orders-local/spec.md"
+  design_path: ".sdd/specs/customer-orders-local/design.md"
+  tasks_path: ".sdd/specs/customer-orders-local/tasks.md"
+  audit_trail_path: ".sdd/audit/customer-orders-local.tsv"
+
+discovery:
+  entities:
+    - name: "raw_orders"
+      grain: "order_id"
+      pii_candidates: []
+    - name: "raw_customers"
+      grain: "customer_id"
+      pii_candidates: ["customer_email", "customer_phone"]
+  seams:
+    - name: "deduplicateCustomers"
+      catches: "Duplicate customer snapshots, salted email hashing, raw phone exclusion"
+    - name: "buildCustomerOrdersDaily"
+      catches: "Grain fan-out, null discount guards, orphan LEFT JOIN, MERGE idempotency"
+  risks:
+    - id: "R-01"
+      description: "Raw customer_email or customer_phone leaking into mart_customer_orders_daily"
+    - id: "R-02"
+      description: "Duplicate order rows on pipeline retry if INSERT append is used instead of MERGE"
+  open_questions: []
+
+decisions:
+  - id: "D-01"
+    topic: "pii_classification_and_treatment"
+    decision: "Hash customer_email with salted SHA-256 into customer_email_hash; drop customer_phone"
+    rationale: "Preserves pseudonymous customer linkage with zero raw PII in mart output"
+    status: "confirmed"
+    confirmed_by: "data_steward"
+    confirmed_at: "2026-12-09T15:50:00Z"
+    adr_ref: null
+  - id: "D-02"
+    topic: "join_types_and_cardinality"
+    decision: "Deduplicate raw_customers by latest updated_at, then LEFT JOIN raw_orders on customer_id (N:1)"
+    rationale: "Retains orphan orders without causing fan-out duplicates"
+    status: "confirmed"
+    confirmed_by: "engineer"
+    confirmed_at: "2026-12-09T15:51:00Z"
+    adr_ref: null
+  - id: "D-03"
+    topic: "null_handling_rules"
+    decision: "Default NULL discount_cents to 0 and clamp net_revenue_cents >= 0"
+    rationale: "Prevents NULL propagation in downstream revenue sums"
+    status: "confirmed"
+    confirmed_by: "engineer"
+    confirmed_at: "2026-12-09T15:52:00Z"
+    adr_ref: null
+  - id: "D-04"
+    topic: "freshness_and_latency_sla"
+    decision: "Local batch runtime target < 5000 ms per partition"
+    rationale: "Verifiable locally in Stage 6 reconciliation"
+    status: "confirmed"
+    confirmed_by: "engineer"
+    confirmed_at: "2026-12-09T15:52:10Z"
+    adr_ref: null
+  - id: "D-05"
+    topic: "output_sink_and_partitioning"
+    decision: "Materialize mart_customer_orders_daily in local SQLite keyed by order_id and order_date_utc"
+    rationale: "Zero external dependencies with deterministic UPSERT grain"
+    status: "confirmed"
+    confirmed_by: "engineer"
+    confirmed_at: "2026-12-09T15:52:15Z"
+    adr_ref: null
+  - id: "D-06"
+    topic: "schedule_and_backfill_strategy"
+    decision: "Parameterized RUN_DATE_UTC with idempotent MERGE allowing safe re-runs"
+    rationale: "Proves idempotency under double-run demo execution"
+    status: "confirmed"
+    confirmed_by: "engineer"
+    confirmed_at: "2026-12-09T15:52:20Z"
+    adr_ref: null
+
+spec_versions:
+  - version: "0.1.0"
+    change_tier: "initial"
+    summary: "Initial local SQLite data product spec for mart_customer_orders_daily"
+    affected_tasks: ["T-01", "T-02", "T-03"]
+    timestamp: "2026-12-09T15:53:00Z"
+
+gates:
+  gate_0_capability_map:
+    mode: "human"
+    status: "skipped"
+    escalated_by: null
+    approvers: []
+  gate_2_requirements:
+    mode: "human"
+    status: "approved"
+    escalated_by: "data-engineering (pii_candidates > 0)"
+    approvers:
+      - role: "data_steward"
+        actor: "local-demo-steward"
+        status: "approved"
+        signed_at: "2026-12-09T15:52:30Z"
+        notes: "Salted SHA-256 hashing & phone drop approved"
+      - role: "engineer"
+        actor: "local-demo-eng"
+        status: "approved"
+        signed_at: "2026-12-09T15:52:30Z"
+        notes: "LEFT JOIN & null guard semantics confirmed"
+  gate_3_spec:
+    mode: "human"
+    status: "approved"
+    escalated_by: null
+    approvers:
+      - role: "tech_lead"
+        actor: "local-demo-lead"
+        status: "approved"
+        signed_at: "2026-12-09T15:54:00Z"
+        notes: "Spec & public seams approved"
+  gate_4_plan:
+    mode: "human"
+    status: "approved"
+    escalated_by: null
+    approvers:
+      - role: "tech_lead"
+        actor: "local-demo-lead"
+        status: "approved"
+        signed_at: "2026-12-09T15:55:00Z"
+        notes: "3-slice vertical DAG approved"
+  gate_5_review:
+    mode: "human"
+    status: "approved"
+    escalated_by: null
+    approvers:
+      - role: "tech_lead"
+        actor: "local-demo-lead"
+        status: "approved"
+        signed_at: "2026-12-09T15:57:00Z"
+        notes: "Two-axis review passed with 0 blocking issues"
+  gate_6_promote:
+    mode: "human"
+    status: "pending"
+    escalated_by: "data-engineering (pii_candidates > 0)"
+    approvers:
+      - role: "tech_lead"
+        actor: null
+        status: "pending"
+        signed_at: null
+        notes: "Awaiting final sign-off after bun run reconcile"
+
+checks:
+  explainer: { status: "pass", ran_at: "2026-12-09T15:50:00Z", failures: [] }
+  interviewer: { status: "pass", ran_at: "2026-12-09T15:52:00Z", failures: [] }
+  spec: { status: "pass", ran_at: "2026-12-09T15:53:30Z", failures: [] }
+  planner: { status: "pass", ran_at: "2026-12-09T15:54:30Z", failures: [] }
+  code: { status: "pass", ran_at: "2026-12-09T15:56:30Z", failures: [] }
+
+tasks:
+  - id: "T-01"
+    title: "Build customer deduplication & salted PII hashing seam"
+    slice_type: "vertical_slice"
+    seam: "deduplicateCustomers"
+    status: "done"
+    blocked_by: []
+    output_paths:
+      - "src/pipeline.ts"
+      - "tests/pipeline.test.ts"
+    acceptance_criteria:
+      - "Retains only latest updated_at row per customer_id"
+      - "Replaces customer_email with salted SHA-256 customer_email_hash and drops customer_phone"
+    spec_refs: ["REQ-02"]
+  - id: "T-02"
+    title: "Build idempotent mart_customer_orders_daily MERGE with null guards"
+    slice_type: "vertical_slice"
+    seam: "buildCustomerOrdersDaily"
+    status: "done"
+    blocked_by: ["T-01"]
+    output_paths:
+      - "src/pipeline.ts"
+      - "tests/pipeline.test.ts"
+    acceptance_criteria:
+      - "LEFT JOIN retains orphan orders without fan-out"
+      - "COALESCE(discount_cents, 0) and non-negative net_revenue_cents"
+      - "Re-running for same order_date_utc produces identical row count and totals"
+    spec_refs: ["REQ-01", "REQ-03", "REQ-04"]
+  - id: "T-03"
+    title: "Build local Stage 6 data reconciliation verifier"
+    slice_type: "verification"
+    seam: "reconcileMart"
+    status: "done"
+    blocked_by: ["T-02"]
+    output_paths:
+      - "scripts/reconcile-local.ts"
+    acceptance_criteria:
+      - "Verifies row counts, unique grain, zero PII leakage, quality rules, SLA, and volume bounds"
+    spec_refs: ["REQ-01", "REQ-02", "REQ-03", "REQ-04"]
+
+issues: []

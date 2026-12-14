@@ -1,0 +1,506 @@
+import fs from "node:fs";
+import { resolveEffectiveGraphProvider } from "../context-graph.ts";
+import type { EmittedFile, LoadedProject, RuntimeAdapterSpec } from "../types.ts";
+
+function renderContextGraphRule(project: LoadedProject): string {
+  const resolved = resolveEffectiveGraphProvider(project.rootDir, project.config.context_graph);
+  if (!resolved) return "";
+  const fallbackNote = resolved.fallbackUsed
+    ? ` *(configured: \`${resolved.configured}\`; active fallback: \`${resolved.mcpServerName}\`)*`
+    : "";
+  return `6. **Query the Data Product Context Graph First** (\`${resolved.mcpServerName}\` via \`.mcp.json\`${fallbackNote}): Before broad \`Grep\`/\`Glob\`, query the connected graph MCP for structural dependencies, SQL table lineage, contract links, and change blast radius.\n`;
+}
+
+function renderRolePolicyTable(project: LoadedProject, runtime: RuntimeAdapterSpec): string {
+  const roles = project.config.model_policy?.roles ?? {};
+  const lines: string[] = [
+    "| SDD Role | Logical Tier | Resolved Model(s) | Effort Flag |",
+    "|---|---|---|---|",
+  ];
+  for (const [role, policy] of Object.entries(roles)) {
+    const resolved = runtime.model_tiers[policy.tier];
+    const modelStr = resolved?.models
+      ? resolved.models.join(", ")
+      : resolved?.model ?? policy.tier;
+    const effortField = resolved?.effort_field ?? "effort";
+    const effortVal = policy.effort ?? resolved?.default_effort ?? "medium";
+    lines.push(`| \`${role}\` | \`${policy.tier}\` | \`${modelStr}\` | \`${effortField}=${effortVal}\` |`);
+  }
+  return lines.join("\n");
+}
+
+function renderActivePacksSummary(project: LoadedProject): string {
+  if (project.activePacks.length === 0) return "- None (domain-agnostic core only)";
+  return project.activePacks
+    .map((p) => {
+      const rules = p.stage_hooks?.implementation?.safety_rules ?? [];
+      const checklists = p.stage_hooks?.validation?.checklists ?? [];
+      return [
+        `- **${p.name}** (\`${p.id}\`)`,
+        checklists.length > 0 ? `  - Checklists: ${checklists.map((c) => `\`${c}\``).join(", ")}` : null,
+        rules.length > 0 ? `  - Safety rules: ${rules.length} active rule(s) in \`${p.packDir}/pack.yaml\`` : null,
+      ]
+        .filter(Boolean)
+        .join("\n");
+    })
+    .join("\n");
+}
+
+function isFactorySkill(skill: LoadedProject["skills"][number]): boolean {
+  return skill.name === "sdd-factory" || skill.upstreamMeta?.stageBinding === "factory";
+}
+
+function renderUpstreamSkillsSummary(project: LoadedProject, includeFactorySkills: boolean): string {
+  if (project.upstreamSources.length === 0) return "- None pinned.";
+  const lines = [
+    "| Upstream Source | Pinned Commit | Composed Skills |",
+    "|---|---|---|",
+  ];
+  for (const src of project.upstreamSources) {
+    const visibleSkills = src.skills.filter((s) => includeFactorySkills || s.stageBinding !== "factory");
+    const skillsList = visibleSkills.map((s) => `\`${s.name}\``).join(", ") || "—";
+    lines.push(`| \`${src.sourceId}\` | \`${src.commit.slice(0, 10)}\` | ${skillsList} |`);
+  }
+  return lines.join("\n");
+}
+
+function renderWorkerPreamble(project: LoadedProject, runtime: RuntimeAdapterSpec): string {
+  const header = runtime.obligations.generated_header;
+  const pstackWorker = project.upstreamSources
+    .flatMap((s) => s.files)
+    .find((f) => f.targetPath === "references/pstack-worker.md");
+  const upstreamExcerpt =
+    pstackWorker && fs.existsSync(pstackWorker.fullPath)
+      ? `\n## Inherited Upstream Subagent Discipline (\`pstack/worker.md\`)\n\n${fs.readFileSync(pstackWorker.fullPath, "utf8").trim()}\n`
+      : "";
+
+  return `${header}
+
+# SDD Subagent Worker Contract (${runtime.id})
+
+> Every delegated Stage 4/5 subagent MUST read this file before touching code.
+
+## Non-Negotiable Anti-Slop Rules
+
+1. **Stay Inside Declared \`output_paths\`**: Never modify files outside your assigned task's \`output_paths\` in \`.sdd/context.yaml\`.
+2. **Seam-First TDD (Red → Green)**: Follow the pinned \`tdd\` skill. Never write tautological assertions or mock internal collaborators.
+3. **Zero Slop Before Handoff**: Follow pinned \`deslop\`:
+   - Remove redundant defensive wrappers, one-use helper abstractions, dead code, leftover \`TODO\`/\`FIXME\`, and narrating comments.
+   - Never add \`@ts-ignore\`, \`@ts-nocheck\`, or \`eslint-disable\`.
+4. **Evidence Over Confidence**: Every claim ("tests pass", "bug fixed", "no PII leaks") MUST include the exact command run and observed output. Unverified review findings are dropped per \`interrogate\`.
+5. **No Nested Subagent Spawns**: Do not recursively spawn subagents; return concise evidence and sparse pointers to the main orchestrator.
+${renderContextGraphRule(project)}${upstreamExcerpt}`;
+}
+
+function renderPreToolUseHook(project: LoadedProject, runtime: RuntimeAdapterSpec): string {
+  return `#!/usr/bin/env bash
+# GENERATED BY sdd-framework (${runtime.id} adapter); DO NOT HAND-EDIT
+# Deterministic PreToolUse guardrail enforcing:
+#  1. Gate 3 (spec) & Gate 4 (plan) approval before Stage 4 writes
+#  2. Scope enforcement: Stage 4 writes stay inside active task output_paths
+#  3. Zero raw secrets or unmasked PII written to scan-results/
+set -euo pipefail
+
+PAYLOAD="$(cat)"
+if [ -z "$PAYLOAD" ]; then
+  exit 0
+fi
+
+# Delegate JSON/YAML parsing cleanly to bun (falls back silently if bun unavailable)
+if ! command -v bun >/dev/null 2>&1; then
+  exit 0
+fi
+
+SDD_PAYLOAD="$PAYLOAD" bun -e '
+import fs from "node:fs";
+import path from "node:path";
+
+const payload = JSON.parse(process.env.SDD_PAYLOAD || "{}");
+const toolName = String(payload.tool_name || "");
+const input = payload.tool_input || {};
+const filePathRaw = String(input.file_path || input.path || "");
+const content = String(input.content || input.new_string || "");
+
+// Only guard file-mutating tools
+if (!/^(Write|Edit|MultiEdit|NotebookEdit)$/i.test(toolName) || !filePathRaw) {
+  process.exit(0);
+}
+
+const relPath = path.isAbsolute(filePathRaw)
+  ? path.relative(process.cwd(), filePathRaw).replaceAll(path.sep, "/")
+  : filePathRaw.replace(/^\\.\\//, "");
+
+// Guard 1: Never write real .env / private key files or leak raw credentials anywhere
+const baseName = path.basename(relPath).toLowerCase();
+const isEnvTemplate = baseName.endsWith(".example") || baseName.endsWith(".sample") || baseName.endsWith(".template");
+if (!isEnvTemplate && (baseName === ".env" || baseName.startsWith(".env.") || /\\.(pem|key|p12|pfx|jks)$/.test(baseName) || baseName === "id_rsa" || baseName === "id_ed25519")) {
+  console.error("[sdd-guard] BLOCKED: Refusing to write secret/key file " + relPath + " (use .env.example for templates).");
+  process.exit(2);
+}
+const secretPatterns = [
+  /\\bsk-ant-[A-Za-z0-9_-]{20,}\\b/,
+  /\\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\\b/,
+  /\\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\\b/,
+  /\\bglpat-[A-Za-z0-9_-]{20,}\\b/,
+  /\\bAKIA[0-9A-Z]{16}\\b/,
+  /\\bAIza[0-9A-Za-z_-]{35}\\b/,
+  /\\bxox[baprs]-[0-9A-Za-z-]{10,}\\b/,
+  /\\bsk_live_[0-9a-zA-Z]{24,}\\b/,
+  /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/,
+  /\\b(?:postgres(?:ql)?|mysql|mongodb(?:\\+srv)?|redis):\\/\\/[^:\\s/]+:(?!replace|placeholder|changeme|example|password|\\$\\{)[^@\\s]{6,}@/i,
+];
+for (const re of secretPatterns) {
+  if (re.test(content)) {
+    console.error("[sdd-guard] BLOCKED: Possible hardcoded secret detected when writing " + relPath);
+    process.exit(2);
+  }
+}
+
+// Guard 2: Never dump raw email PII into .sdd/scan-results/
+if (relPath.startsWith(".sdd/scan-results/") && /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/.test(content)) {
+  console.error("[sdd-guard] BLOCKED: Raw email PII detected in scan artifact " + relPath + ". Store metadata only.");
+  process.exit(2);
+}
+
+// Allow .sdd/ state & generated adapter updates outside implementation code scope
+if (relPath.startsWith(".sdd/") || relPath.startsWith(".claude/") || relPath.startsWith(".agents/")) {
+  process.exit(0);
+}
+
+// Guard 3 & 4: When in Stage 4 implementation, enforce Gate 3/4 approval & task output_paths scope
+if (!fs.existsSync(".sdd/context.yaml")) process.exit(0);
+const ctx = Bun.YAML.parse(fs.readFileSync(".sdd/context.yaml", "utf8")) || {};
+if (ctx.stage?.current === "implementation") {
+  for (const gateId of ["gate_3_spec", "gate_4_plan"]) {
+    const g = ctx.gates?.[gateId];
+    if (g?.mode === "human" && g?.status !== "approved") {
+      console.error("[sdd-guard] BLOCKED: Cannot write code in Stage 4 while human gate " + gateId + " is " + (g?.status || "pending"));
+      process.exit(2);
+    }
+  }
+
+  const activeTasks = (ctx.tasks || []).filter((t) => ["ready", "in_progress", "invalidated"].includes(t.status));
+  const allowedPaths = new Set(activeTasks.flatMap((t) => t.output_paths || []));
+  if (allowedPaths.size > 0 && !allowedPaths.has(relPath)) {
+    console.error("[sdd-guard] BLOCKED: File " + relPath + " is outside active task output_paths (" + [...allowedPaths].join(", ") + ")");
+    process.exit(2);
+  }
+}
+process.exit(0);
+'
+`;
+}
+
+function renderInstructionDoc(
+  project: LoadedProject,
+  runtime: RuntimeAdapterSpec,
+  includeFactorySkills: boolean,
+): string {
+  const header = runtime.obligations.generated_header;
+  const specEngine = project.config.adapters.spec_engine.id;
+  const workerPath = runtime.id === "claude-code" ? ".claude/worker.md" : ".agents/worker.md";
+  const skillCmds = project.skills
+    .filter((s) => s.disableModelInvocation && !s.upstreamMeta && (includeFactorySkills || !isFactorySkill(s)))
+    .map((s) => {
+      const cmd = runtime.invocation.user_stage_format.replace("{skill_name}", s.name);
+      return `- \`${cmd}\` — ${s.description}`;
+    })
+    .join("\n");
+
+  const toolSheetNote =
+    runtime.tool_map.emit_tool_sheet && runtime.tool_map.tool_sheet_path
+      ? `\n## Runtime Tool Mapping\n\nResolve canonical tool names via \`${String(runtime.tool_map.tool_sheet_path)}\`.\n`
+      : "";
+
+  return `${header}
+
+# ${project.config.project.name} — SDD Agent Instructions (${runtime.name})
+
+> Canonical source of truth lives in \`.sdd/\`. Do not hand-edit this generated file; edit \`.sdd/constitution.md\`, \`.sdd/config.yaml\`, or \`skills/\` and run \`bun run compile\`.
+
+## Session Bootstrap
+
+1. Read \`.sdd/config.yaml\` (governance profile: **\`${project.config.governance.profile}\`**, spec engine: **\`${specEngine}\`**).
+2. Read \`.sdd/context.yaml\` to inspect current stage, confirmed decisions, ready task frontier, and open gates.
+3. Enforce domain terminology from \`.sdd/glossary.md\`.
+4. Every delegated subagent MUST open with: \`Read ${workerPath} before anything else.\`
+${renderContextGraphRule(project) ? `5. **Context Graph MCP**: Use the connected Data Product context graph (\`${resolveEffectiveGraphProvider(project.rootDir, project.config.context_graph)?.mcpServerName}\` in \`.mcp.json\`) to inspect file/symbol/SQL/contract blast radius before broad text searches.\n` : ""}${toolSheetNote}
+## Active Domain Packs
+
+${renderActivePacksSummary(project)}
+
+## Pinned Upstream Craft Skills (Read-Only Sync)
+
+${renderUpstreamSkillsSummary(project, includeFactorySkills)}
+
+## Available Stage Commands
+
+${skillCmds}
+
+## Role Model Policy (${runtime.id})
+
+${renderRolePolicyTable(project, runtime)}
+
+---
+
+${project.constitution.trim()}
+`;
+}
+
+function renderCodexToolSheet(project: LoadedProject, runtime: RuntimeAdapterSpec): string {
+  const header = runtime.obligations.generated_header;
+  const toolRows = Object.entries(runtime.tool_map)
+    .filter(([k]) => !["emit_tool_sheet", "tool_sheet_path"].includes(k))
+    .map(([canonical, native]) => `| \`${canonical}\` | \`${String(native)}\` |`)
+    .join("\n");
+
+  return `${header}
+
+# Codex Tool & Model Mapping Sheet
+
+Canonical SDD skills stay portable and tool-neutral. When running on **${runtime.name}**, translate canonical primitives as follows:
+
+| Canonical SDD Primitive | Codex Equivalent |
+|---|---|
+${toolRows}
+
+## Role Model & Reasoning Effort Mapping
+
+${renderRolePolicyTable(project, runtime)}
+
+## Degradation Fallbacks
+
+- **Hooks untrusted**: ${runtime.degradation?.when_hooks_untrusted ?? "Read .sdd/context.yaml manually at session start."}
+- **Task tracking fallback**: ${runtime.degradation?.fallback_task_tracker ?? ".sdd/context.yaml#tasks"}
+`;
+}
+
+function stampSkillCopy(skillContent: string, header: string): string {
+  const match = skillContent.match(/^(---\r?\n[\s\S]*?\r?\n---\r?\n?)([\s\S]*)$/);
+  if (!match) return `${header}\n\n${skillContent}`;
+  return `${match[1]}\n${header}\n\n${match[2].trimStart()}`;
+}
+
+export function compileRuntimeAdapter(
+  project: LoadedProject,
+  runtime: RuntimeAdapterSpec,
+  options?: { includeFactorySkills?: boolean },
+): EmittedFile[] {
+  const includeFactorySkills = Boolean(options?.includeFactorySkills);
+  const visibleSkills = project.skills.filter((s) => includeFactorySkills || !isFactorySkill(s));
+  const files: EmittedFile[] = [];
+  const header = runtime.obligations.generated_header;
+  const owner = `runtime:${runtime.id}`;
+
+  // 1. Project instruction file (CLAUDE.md / AGENTS.md)
+  files.push({
+    relativePath: runtime.discovery.instruction_file,
+    content: renderInstructionDoc(project, runtime, includeFactorySkills),
+    owner,
+  });
+
+  // 2. Portable SKILL.md copies (core + active packs + pinned upstream skills) + companion files
+  for (const skill of visibleSkills) {
+    const skillBase = `${runtime.discovery.skills_dir}/${skill.name}`;
+    files.push({
+      relativePath: `${skillBase}/SKILL.md`,
+      content: stampSkillCopy(skill.rawContent, header),
+      owner,
+    });
+    for (const comp of skill.companionFiles ?? []) {
+      files.push({
+        relativePath: `${skillBase}/${comp.relativePath}`,
+        content: comp.content,
+        executable: comp.executable,
+        owner,
+      });
+    }
+  }
+
+  // 3. Subagent worker.md anti-slop contract + upstream agent definitions (e.g., comment-sicko)
+  const workerRel = runtime.id === "claude-code" ? ".claude/worker.md" : ".agents/worker.md";
+  files.push({
+    relativePath: workerRel,
+    content: renderWorkerPreamble(project, runtime),
+    owner,
+  });
+
+  const agentsOutDir = runtime.id === "claude-code" ? ".claude/agents" : ".agents/agents";
+  for (const src of project.upstreamSources) {
+    for (const f of src.files) {
+      if (!f.targetPath.startsWith("agents/") || !fs.existsSync(f.fullPath)) continue;
+      const agentFileName = f.targetPath.slice("agents/".length);
+      files.push({
+        relativePath: `${agentsOutDir}/${agentFileName}`,
+        content: stampSkillCopy(fs.readFileSync(f.fullPath, "utf8"), header),
+        owner,
+      });
+    }
+  }
+
+  // 4. Claude Code specific wrappers, plugin manifest, blocking hooks, and settings.json
+  if (runtime.id === "claude-code") {
+    const cmdDir = runtime.discovery.commands_dir ?? ".claude/commands";
+    const template =
+      runtime.invocation.command_wrapper_template ??
+      "---\ndescription: \"{description}\"\n---\nFollow `{canonical_skill_path}`.\n";
+
+    for (const skill of visibleSkills) {
+      if (skill.upstreamMeta) continue;
+      if (!skill.disableModelInvocation && skill.name !== "sdd-check") continue;
+      const body = template
+        .replaceAll("{description}", skill.description.replaceAll('"', '\\"'))
+        .replaceAll("{canonical_skill_path}", skill.canonicalPath)
+        .replaceAll("{skill_name}", skill.name);
+      files.push({
+        relativePath: `${cmdDir}/${skill.name}.md`,
+        content: stampSkillCopy(body, header),
+        owner,
+      });
+    }
+
+    if (runtime.discovery.plugin_manifest) {
+      files.push({
+        relativePath: runtime.discovery.plugin_manifest,
+        content:
+          JSON.stringify(
+            {
+              $comment: "GENERATED BY sdd-framework (claude-code adapter); DO NOT HAND-EDIT",
+              name: `${project.config.project.id}-sdd`,
+              version: project.config.version,
+              description: `Compiled SDD skills for ${project.config.project.name}`,
+              skills: ".claude/skills",
+              commands: ".claude/commands",
+            },
+            null,
+            2,
+          ) + "\n",
+        owner,
+      });
+    }
+
+    const sessionHookPath = runtime.hooks?.generated_scripts?.session_start ?? ".claude/hooks/sdd-session-start.sh";
+    files.push({
+      relativePath: sessionHookPath,
+      executable: true,
+      content: `#!/usr/bin/env bash
+# GENERATED BY sdd-framework (claude-code adapter); DO NOT HAND-EDIT
+set -euo pipefail
+if [ -f ".sdd/context.yaml" ]; then
+  echo "[sdd] Active project: ${project.config.project.id} | governance: ${project.config.governance.profile} | spec-engine: ${project.config.adapters.spec_engine.id}"
+  echo "[sdd] Read .sdd/context.yaml and .claude/worker.md before mutating state or running stage skills."
+fi
+`,
+      owner,
+    });
+
+    const preToolHookPath = runtime.hooks?.generated_scripts?.pre_tool_use ?? ".claude/hooks/sdd-pre-tool-use.sh";
+    files.push({
+      relativePath: preToolHookPath,
+      executable: true,
+      content: renderPreToolUseHook(project, runtime),
+      owner,
+    });
+
+    // Wire upstream ETag doc-cache hooks from addyosmani/agent-skills if synced
+    const upstreamCachePre = project.upstreamSources
+      .flatMap((s) => s.files)
+      .find((f) => f.targetPath === "hooks/sdd-cache-pre.sh");
+    const upstreamCachePost = project.upstreamSources
+      .flatMap((s) => s.files)
+      .find((f) => f.targetPath === "hooks/sdd-cache-post.sh");
+
+    const preToolHooks: Array<Record<string, unknown>> = [
+      {
+        matcher: "Write|Edit|MultiEdit",
+        hooks: [{ type: "command", command: `bash ${preToolHookPath}` }],
+      },
+    ];
+    const postToolHooks: Array<Record<string, unknown>> = [];
+
+    if (upstreamCachePre && fs.existsSync(upstreamCachePre.fullPath)) {
+      files.push({
+        relativePath: ".claude/hooks/sdd-cache-pre.sh",
+        executable: true,
+        content: fs.readFileSync(upstreamCachePre.fullPath, "utf8"),
+        owner,
+      });
+      preToolHooks.push({
+        matcher: "WebFetch",
+        hooks: [{ type: "command", command: "bash .claude/hooks/sdd-cache-pre.sh" }],
+      });
+    }
+    if (upstreamCachePost && fs.existsSync(upstreamCachePost.fullPath)) {
+      files.push({
+        relativePath: ".claude/hooks/sdd-cache-post.sh",
+        executable: true,
+        content: fs.readFileSync(upstreamCachePost.fullPath, "utf8"),
+        owner,
+      });
+      postToolHooks.push({
+        matcher: "WebFetch",
+        hooks: [{ type: "command", command: "bash .claude/hooks/sdd-cache-post.sh" }],
+      });
+    }
+
+    if (runtime.discovery.hooks_config) {
+      files.push({
+        relativePath: runtime.discovery.hooks_config,
+        content:
+          JSON.stringify(
+            {
+              $comment: "GENERATED BY sdd-framework (claude-code adapter); DO NOT HAND-EDIT",
+              hooks: {
+                SessionStart: [{ hooks: [{ type: "command", command: `bash ${sessionHookPath}` }] }],
+                PreToolUse: preToolHooks,
+                ...(postToolHooks.length > 0 ? { PostToolUse: postToolHooks } : {}),
+              },
+            },
+            null,
+            2,
+          ) + "\n",
+        owner,
+      });
+    }
+  }
+
+  // 5. Codex specific tool-mapping sheet, blocking hook script, & plugin manifest
+  if (runtime.id === "codex") {
+    if (runtime.tool_map.emit_tool_sheet && runtime.tool_map.tool_sheet_path) {
+      files.push({
+        relativePath: String(runtime.tool_map.tool_sheet_path),
+        content: renderCodexToolSheet(project, runtime),
+        owner,
+      });
+    }
+
+    files.push({
+      relativePath: ".codex/hooks/sdd-pre-tool-use.sh",
+      executable: true,
+      content: renderPreToolUseHook(project, runtime),
+      owner,
+    });
+
+    if (runtime.discovery.plugin_manifest) {
+      files.push({
+        relativePath: runtime.discovery.plugin_manifest,
+        content:
+          JSON.stringify(
+            {
+              $comment: "GENERATED BY sdd-framework (codex adapter); DO NOT HAND-EDIT",
+              name: `${project.config.project.id}-sdd`,
+              version: project.config.version,
+              description: `Compiled SDD skills for ${project.config.project.name}`,
+              skills_dir: ".agents/skills",
+              instructions: "AGENTS.md",
+            },
+            null,
+            2,
+          ) + "\n",
+        owner,
+      });
+    }
+  }
+
+  return files;
+}

@@ -1,0 +1,757 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { normalizeUsage, parseCliUsageFromJson } from "../../cost-tracker.ts";
+import type { FactoryDriverId } from "../../types.ts";
+import { classifyWorkerFailure } from "../reliability.ts";
+import type { WorkerBrief, WorkerDriver, WorkerResult } from "../types.ts";
+
+export type StructuredReviewIssue = NonNullable<WorkerResult["issues"]>[number];
+
+export interface ParsedStructuredVerdict {
+  verdict?: "PASS" | "FAIL";
+  summary?: string;
+  issues: StructuredReviewIssue[];
+}
+
+function normalizeAxis(raw: unknown, fallback: StructuredReviewIssue["axis"]): StructuredReviewIssue["axis"] {
+  const s = String(raw ?? "").toLowerCase();
+  if (s === "spec" || s === "spec_fidelity" || s === "fidelity") return "spec";
+  if (s === "doubt") return "doubt";
+  if (s === "runtime" || s === "verify") return "runtime";
+  if (s === "standards" || s === "style" || s === "sql") return "standards";
+  return fallback;
+}
+
+function normalizeSeverity(raw: unknown): StructuredReviewIssue["severity"] {
+  const s = String(raw ?? "").toLowerCase();
+  if (s === "blocking" || s === "critical" || s === "error" || s === "high") return "blocking";
+  if (s === "judgment" || s === "decision") return "judgment";
+  return "warning";
+}
+
+/**
+ * Extracts a structured JSON verdict (`{"verdict":"PASS"|"FAIL","summary":"...","issues":[...]}`)
+ * from live CLI reviewer text output. Guarantees that `"verdict":"FAIL"` always yields at least
+ * one blocking issue so failed live reviews can never silently pass.
+ */
+export function parseStructuredVerdict(
+  text: string,
+  defaultAxis: StructuredReviewIssue["axis"] = "standards",
+): ParsedStructuredVerdict {
+  const candidates: string[] = [];
+  const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let m: RegExpExecArray | null;
+  while ((m = fenceRe.exec(text)) !== null) {
+    candidates.push(m[1].trim());
+  }
+  // Fallback: last brace-enclosed JSON object containing "verdict"
+  const lastBraceStart = text.lastIndexOf('{"verdict"');
+  if (lastBraceStart >= 0) {
+    const lastBraceEnd = text.lastIndexOf("}");
+    if (lastBraceEnd > lastBraceStart) {
+      candidates.push(text.slice(lastBraceStart, lastBraceEnd + 1));
+    }
+  }
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    candidates.push(trimmed);
+  }
+
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    try {
+      const obj = JSON.parse(candidates[i]) as Record<string, unknown>;
+      if (!obj || typeof obj !== "object") continue;
+      if (!("verdict" in obj) && !Array.isArray(obj.issues)) continue;
+
+      const rawVerdict = typeof obj.verdict === "string" ? obj.verdict.toUpperCase() : undefined;
+      const verdict: "PASS" | "FAIL" | undefined =
+        rawVerdict === "PASS" || rawVerdict === "FAIL" ? rawVerdict : undefined;
+      const summary = typeof obj.summary === "string" ? obj.summary : undefined;
+
+      const rawIssues = Array.isArray(obj.issues) ? obj.issues : [];
+      const issues: StructuredReviewIssue[] = rawIssues
+        .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === "object"))
+        .map((it, idx) => ({
+          id: typeof it.id === "string" && it.id.trim() ? it.id.trim() : `REV-${idx + 1}`,
+          axis: normalizeAxis(it.axis, defaultAxis),
+          severity: normalizeSeverity(it.severity),
+          description: String(it.description ?? it.message ?? "Unspecified review defect"),
+          evidence: String(it.evidence ?? it.location ?? "reviewer-output"),
+          status: "open" as const,
+        }));
+
+      if (verdict === "FAIL" && !issues.some((x) => x.severity === "blocking")) {
+        issues.push({
+          id: `REV-FAIL-1`,
+          axis: defaultAxis,
+          severity: "blocking",
+          description: summary ?? "Reviewer returned FAIL verdict without enumerated blocking issue.",
+          evidence: "structured-verdict",
+          status: "open",
+        });
+      }
+
+      return { verdict, summary, issues };
+    } catch {
+      // Try earlier candidate
+    }
+  }
+
+  return { issues: [] };
+}
+
+function buildSparsePrompt(brief: WorkerBrief): string {
+  const lines = [
+    `Read ${brief.workerPreamblePath} before anything else.`,
+    "",
+    `Role: ${brief.role} | Stage: ${brief.stage}${brief.taskId ? ` | Task: ${brief.taskId}` : ""}`,
+    `Objective: ${brief.objective}`,
+    "",
+    "Context Pointers:",
+    ...brief.pointers.map((p) => `- ${p}`),
+  ];
+  if (brief.outputPaths && brief.outputPaths.length > 0) {
+    lines.push("", "Allowed output_paths:", ...brief.outputPaths.map((p) => `- ${p}`));
+  }
+  if (brief.preserveVerified && brief.preserveVerified.length > 0) {
+    lines.push(
+      "",
+      "Preserve Verified Work (DO NOT modify these already-verified files unless directly implicated by a shared root cause):",
+      ...brief.preserveVerified.map((p) => `- ${p}`),
+    );
+  }
+  if (brief.rejectedApproaches && brief.rejectedApproaches.length > 0) {
+    lines.push(
+      "",
+      "Already-Rejected Approaches (DO NOT repeat these dead ends):",
+      ...brief.rejectedApproaches.map(
+        (r) => `- Cycle ${r.cycle}: tried "${r.approach}" -> rejected because: ${r.rejection_reason}`,
+      ),
+    );
+  }
+  if (brief.accessMode === "readonly") {
+    lines.push(
+      "",
+      "Access Constraint: READ-ONLY audit. Do NOT modify any files (including .sdd/context.yaml).",
+    );
+  } else if (brief.accessMode === "verify") {
+    lines.push(
+      "",
+      "Access Constraint: VERIFICATION-ONLY. Run tests, pipeline, and reconciliation commands to gather evidence, but do NOT edit production source files.",
+    );
+  }
+  if (brief.expectStructuredVerdict) {
+    const defaultAxis = brief.role === "reviewer_spec" ? "spec" : "standards";
+    lines.push(
+      "",
+      "REQUIRED OUTPUT FORMAT — End your response with a single fenced ```json block matching:",
+      `\`\`\`json`,
+      `{"verdict":"PASS","summary":"one-line summary","issues":[{"id":"REV-1","axis":"${defaultAxis}","severity":"blocking","description":"...","evidence":"path:line"}]}`,
+      `\`\`\``,
+      'Use `"verdict":"FAIL"` with at least one `"severity":"blocking"` item if any defect must be fixed; use `"verdict":"PASS"` and `"issues":[]` if clean.',
+    );
+  }
+  lines.push(
+    "",
+    "Return a concise report citing exact commands run and observed outputs. Do not spawn nested subagents.",
+  );
+  return lines.join("\n");
+}
+
+async function runSubprocessAsync(
+  args: string[],
+  options: { cwd: string; timeoutMs: number; label: string; env?: Record<string, string | undefined> },
+): Promise<{ exitCode: number; stdout: string; stderr: string; durationMs: number; timedOut: boolean }> {
+  const start = performance.now();
+  const proc = Bun.spawn(args, {
+    cwd: options.cwd,
+    env: options.env ? { ...process.env, ...options.env } : undefined,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  let timedOut = false;
+  const heartbeat = setInterval(() => {
+    const secs = Math.round((performance.now() - start) / 1000);
+    process.stderr.write(`  ... still running ${options.label} (${secs}s elapsed)\n`);
+  }, 15_000);
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // Process already exited
+    }
+  }, options.timeoutMs);
+
+  try {
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return {
+      exitCode: timedOut ? 124 : exitCode,
+      stdout: stdout.trim(),
+      stderr: stderr.trim(),
+      durationMs: Math.round(performance.now() - start),
+      timedOut,
+    };
+  } finally {
+    clearTimeout(timer);
+    clearInterval(heartbeat);
+  }
+}
+
+export class ClaudeCliDriver implements WorkerDriver {
+  id: FactoryDriverId = "claude-cli";
+
+  async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
+    const prompt = buildSparsePrompt(brief);
+    const mode = brief.accessMode ?? "edit";
+    const baseTools =
+      mode === "readonly"
+        ? ["Read", "Glob", "Grep"]
+        : mode === "verify"
+          ? ["Read", "Glob", "Grep", "Bash"]
+          : ["Read", "Edit", "Write", "Glob", "Grep", "Bash"];
+
+    // Auto-enable configured project MCP servers from .mcp.json (read-only servers in readonly/verify, all in edit)
+    const mcpPath = path.join(brief.cwd, ".mcp.json");
+    if (fs.existsSync(mcpPath)) {
+      try {
+        const mcpCfg = JSON.parse(fs.readFileSync(mcpPath, "utf8")) as {
+          mcpServers?: Record<string, unknown>;
+        };
+        for (const serverName of Object.keys(mcpCfg?.mcpServers ?? {})) {
+          const isReadOnlyServer = /readonly|sqlite|read_only|metadata|catalog|codegraph|graphify|context_graph/i.test(serverName);
+          if (mode === "edit" || isReadOnlyServer) {
+            baseTools.push(`mcp__${serverName}__*`);
+          }
+        }
+      } catch {
+        // Ignore malformed .mcp.json
+      }
+    }
+    const allowedTools = baseTools.join(",");
+
+    const args = [
+      "claude",
+      "-p",
+      prompt,
+      "--model",
+      brief.model,
+      "--output-format",
+      "json",
+      "--no-session-persistence",
+      "--allowedTools",
+      allowedTools,
+    ];
+    if (mode === "edit") {
+      args.push("--permission-mode", "acceptEdits");
+    }
+    if (brief.effort && brief.effort !== "session") {
+      args.push("--effort", brief.effort);
+    }
+
+    const res = await runSubprocessAsync(args, {
+      cwd: brief.cwd,
+      timeoutMs: brief.timeoutMs,
+      label: `${brief.role}/${brief.model} (${brief.stage})`,
+    });
+    const parsed = parseCliUsageFromJson(res.stdout, brief.model);
+    const summaryText = parsed.text ?? res.stdout;
+    const defaultAxis: StructuredReviewIssue["axis"] =
+      brief.role === "reviewer_spec" ? "spec" : brief.role === "verifier" ? "runtime" : "standards";
+    const structured = brief.expectStructuredVerdict
+      ? parseStructuredVerdict(summaryText, defaultAxis)
+      : undefined;
+    const hasBlocking = (structured?.issues ?? []).some((i) => i.severity === "blocking");
+    const ok = res.exitCode === 0 && structured?.verdict !== "FAIL" && !hasBlocking;
+
+    const errorMsg =
+      res.exitCode === 0
+        ? undefined
+        : res.timedOut
+          ? `claude-cli timed out after ${Math.round(brief.timeoutMs / 1000)}s`
+          : res.stderr || summaryText.slice(0, 300) || `claude exited ${res.exitCode}`;
+
+    return {
+      ok,
+      summary:
+        structured?.summary ||
+        summaryText.slice(0, 600) ||
+        (res.exitCode === 0 ? "Completed via claude-cli" : res.stderr.slice(0, 400)),
+      durationMs: res.durationMs,
+      usage:
+        parsed.usage ??
+        normalizeUsage(brief.model, {
+          inputTokens: Math.ceil(prompt.length / 4),
+          outputTokens: Math.ceil(summaryText.length / 4),
+          source: "estimated",
+        }),
+      commandsRun: [`claude -p ... --model ${brief.model} --allowedTools ${allowedTools} --output-format json`],
+      issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
+      error: errorMsg,
+      failureKind: ok ? undefined : classifyWorkerFailure(errorMsg ?? summaryText, res.exitCode, res.timedOut),
+    };
+  }
+}
+
+function extractConciseCliError(stderr: string, fallback: string): string {
+  const errLines = stderr
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => /^ERROR:/i.test(l) || /^error:/i.test(l));
+  if (errLines.length > 0) {
+    return [...new Set(errLines)].join(" | ").slice(0, 400);
+  }
+  return (stderr || fallback).slice(0, 400);
+}
+
+export class CodexCliDriver implements WorkerDriver {
+  id: FactoryDriverId = "codex-cli";
+
+  async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
+    const prompt = buildSparsePrompt(brief);
+    const mode = brief.accessMode ?? "edit";
+    const sandboxArgs =
+      mode === "readonly"
+        ? ["-s", "read-only"]
+        : mode === "verify"
+          ? ["-s", "workspace-write"]
+          : ["--approve-for-me"];
+
+    const lastMsgFile = path.join(os.tmpdir(), `sdd-codex-last-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
+    const args = [
+      "codex",
+      "exec",
+      ...sandboxArgs,
+      "-c",
+      'approval_policy="never"',
+      "--ephemeral",
+      "--skip-git-repo-check",
+      "-o",
+      lastMsgFile,
+    ];
+
+    // Respect explicit model overrides, otherwise let Codex use the user's authenticated ~/.codex/config.toml model
+    const explicitModel =
+      process.env.SDD_CODEX_MODEL?.trim() ||
+      (process.env.SDD_CODEX_STRICT_MODEL === "1" ? brief.model : "");
+    if (explicitModel) {
+      args.push("--model", explicitModel);
+    }
+    if (brief.effort && ["low", "medium", "high", "xhigh"].includes(brief.effort)) {
+      args.push("-c", `model_reasoning_effort="${brief.effort}"`);
+    }
+    args.push(prompt);
+
+    let lastMessage = "";
+    let res: Awaited<ReturnType<typeof runSubprocessAsync>>;
+    try {
+      res = await runSubprocessAsync(args, {
+        cwd: brief.cwd,
+        timeoutMs: brief.timeoutMs,
+        label: `${brief.role}/${explicitModel || "codex-default"} (${brief.stage})`,
+      });
+      if (fs.existsSync(lastMsgFile)) {
+        lastMessage = fs.readFileSync(lastMsgFile, "utf8").trim();
+      }
+    } finally {
+      try {
+        if (fs.existsSync(lastMsgFile)) fs.unlinkSync(lastMsgFile);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+
+    const parsed = parseCliUsageFromJson(res.stdout, brief.model);
+    const summaryText = lastMessage || parsed.text || res.stdout;
+    const defaultAxis: StructuredReviewIssue["axis"] =
+      brief.role === "reviewer_spec" ? "spec" : brief.role === "verifier" ? "runtime" : "standards";
+    const structured = brief.expectStructuredVerdict
+      ? parseStructuredVerdict(summaryText, defaultAxis)
+      : undefined;
+    const hasBlocking = (structured?.issues ?? []).some((i) => i.severity === "blocking");
+    const ok = res.exitCode === 0 && structured?.verdict !== "FAIL" && !hasBlocking;
+
+    const errorMsg =
+      res.exitCode === 0
+        ? undefined
+        : res.timedOut
+          ? `codex-cli timed out after ${Math.round(brief.timeoutMs / 1000)}s`
+          : extractConciseCliError(res.stderr, summaryText.slice(0, 300) || `codex exited ${res.exitCode}`);
+
+    return {
+      ok,
+      summary:
+        structured?.summary ||
+        summaryText.slice(0, 600) ||
+        (res.exitCode === 0 ? "Completed via codex-cli" : extractConciseCliError(res.stderr, `codex exited ${res.exitCode}`)),
+      durationMs: res.durationMs,
+      usage:
+        parsed.usage ??
+        normalizeUsage(explicitModel || brief.model, {
+          inputTokens: Math.ceil(prompt.length / 4),
+          outputTokens: Math.ceil(summaryText.length / 4),
+          source: "estimated",
+        }),
+      commandsRun: [
+        `codex exec ${sandboxArgs.join(" ")} -c approval_policy=never --ephemeral${explicitModel ? ` --model ${explicitModel}` : ""} ...`,
+      ],
+      issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
+      error: errorMsg,
+      failureKind: ok ? undefined : classifyWorkerFailure(errorMsg ?? summaryText, res.exitCode, res.timedOut),
+    };
+  }
+}
+
+function parseOpenHandsOutput(
+  raw: string,
+  model: string,
+): { text: string; usage?: ReturnType<typeof normalizeUsage> } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { text: "" };
+
+  // Support both single JSON object and JSONL event stream emitted by `openhands --headless --json`
+  const jsonObjects: Record<string, unknown>[] = [];
+  try {
+    const whole = JSON.parse(trimmed);
+    if (whole && typeof whole === "object" && !Array.isArray(whole)) {
+      jsonObjects.push(whole as Record<string, unknown>);
+    } else if (Array.isArray(whole)) {
+      for (const item of whole) {
+        if (item && typeof item === "object") jsonObjects.push(item as Record<string, unknown>);
+      }
+    }
+  } catch {
+    for (const line of trimmed.split(/\r?\n/)) {
+      const l = line.trim();
+      if (!l.startsWith("{")) continue;
+      try {
+        const obj = JSON.parse(l);
+        if (obj && typeof obj === "object") jsonObjects.push(obj as Record<string, unknown>);
+      } catch {
+        // Ignore non-JSON log lines
+      }
+    }
+  }
+
+  let extractedText = "";
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let costUsd: number | undefined;
+  let foundMetrics = false;
+
+  for (const obj of jsonObjects) {
+    const candidateText =
+      (typeof obj.summary === "string" && obj.summary) ||
+      (typeof obj.result === "string" && obj.result) ||
+      (typeof obj.final_thought === "string" && obj.final_thought) ||
+      (typeof obj.output === "string" && obj.output) ||
+      (typeof obj.message === "string" && obj.message) ||
+      (typeof obj.content === "string" && obj.content) ||
+      "";
+    if (candidateText) extractedText = candidateText;
+
+    const metrics = (obj.metrics ?? obj.usage ?? obj) as Record<string, unknown>;
+    const tokenUsage = (metrics.accumulated_token_usage ?? metrics.token_usage ?? metrics) as Record<string, unknown>;
+    const inTok = Number(tokenUsage.prompt_tokens ?? tokenUsage.input_tokens ?? 0);
+    const outTok = Number(tokenUsage.completion_tokens ?? tokenUsage.output_tokens ?? 0);
+    const cacheTok = Number(tokenUsage.cache_read_tokens ?? tokenUsage.cache_read_input_tokens ?? 0);
+    const rawCost = metrics.accumulated_cost ?? obj.total_cost_usd ?? obj.cost_usd;
+
+    if (inTok > 0 || outTok > 0 || cacheTok > 0 || typeof rawCost === "number") {
+      foundMetrics = true;
+      inputTokens = Math.max(inputTokens, Number.isFinite(inTok) ? inTok : 0);
+      outputTokens = Math.max(outputTokens, Number.isFinite(outTok) ? outTok : 0);
+      cacheReadTokens = Math.max(cacheReadTokens, Number.isFinite(cacheTok) ? cacheTok : 0);
+      if (typeof rawCost === "number" && Number.isFinite(rawCost)) {
+        costUsd = rawCost;
+      }
+    }
+  }
+
+  if (!extractedText) {
+    const fallback = parseCliUsageFromJson(trimmed, model);
+    return { text: fallback.text ?? trimmed, usage: fallback.usage };
+  }
+
+  return {
+    text: extractedText,
+    usage: foundMetrics
+      ? normalizeUsage(model, { inputTokens, outputTokens, cacheReadTokens, costUsd, source: "cli" })
+      : undefined,
+  };
+}
+
+/**
+ * Sandboxed, model-agnostic OpenHands Software Agent SDK / CLI worker driver.
+ *
+ * Transport auto-selection:
+ *   1. HTTP Agent Server (`SDD_OPENHANDS_SERVER_URL`, e.g. `http://openhands:3000` in Kestra/Docker/K8s)
+ *   2. Headless CLI (`SDD_OPENHANDS_BIN` or `openhands --headless --json -t <prompt>`)
+ *
+ * Supports any LiteLLM-compatible model via `SDD_OPENHANDS_MODEL` / `LLM_MODEL`
+ * (Anthropic, OpenAI, Gemini, AWS Bedrock, Azure OpenAI, or air-gapped Ollama/vLLM).
+ */
+export class OpenHandsDriver implements WorkerDriver {
+  id: FactoryDriverId = "openhands";
+
+  async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
+    const prompt = buildSparsePrompt(brief);
+    const mode = brief.accessMode ?? "edit";
+    const resolvedModel =
+      process.env.SDD_OPENHANDS_MODEL?.trim() ||
+      process.env.LLM_MODEL?.trim() ||
+      brief.model;
+    const serverUrl = process.env.SDD_OPENHANDS_SERVER_URL?.trim();
+
+    if (serverUrl) {
+      return this.dispatchHttpServer(brief, prompt, resolvedModel, mode, serverUrl);
+    }
+    return this.dispatchHeadlessCli(brief, prompt, resolvedModel, mode);
+  }
+
+  private async dispatchHttpServer(
+    brief: WorkerBrief,
+    prompt: string,
+    model: string,
+    mode: "readonly" | "edit" | "verify",
+    serverUrl: string,
+  ): Promise<WorkerResult> {
+    const start = performance.now();
+    const baseUrl = serverUrl.replace(/\/+$/, "");
+    const endpoint = process.env.SDD_OPENHANDS_ENDPOINT?.trim() || "/api/conversations";
+    const apiKey = process.env.SDD_OPENHANDS_API_KEY?.trim();
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const defaultAxis: StructuredReviewIssue["axis"] =
+      brief.role === "reviewer_spec" ? "spec" : brief.role === "verifier" ? "runtime" : "standards";
+
+    try {
+      const createRes = await fetch(`${baseUrl}${endpoint}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          initial_user_msg: prompt,
+          model,
+          workspace_dir: brief.cwd,
+          role: brief.role,
+          stage: brief.stage,
+          task_id: brief.taskId ?? null,
+          access_mode: mode,
+          max_iterations: Number(process.env.SDD_OPENHANDS_MAX_ITERATIONS ?? "30"),
+        }),
+        signal: AbortSignal.timeout(brief.timeoutMs),
+      });
+
+      const bodyText = await createRes.text();
+      if (!createRes.ok) {
+        return {
+          ok: false,
+          summary: `openhands server error (${createRes.status})`,
+          durationMs: Math.round(performance.now() - start),
+          usage: normalizeUsage(model, { source: "estimated" }),
+          commandsRun: [`POST ${baseUrl}${endpoint} (model=${model}, mode=${mode})`],
+          error: `OpenHands server HTTP ${createRes.status}: ${bodyText.slice(0, 300)}`,
+        };
+      }
+
+      let finalText = bodyText;
+      let parsedBody: Record<string, unknown> = {};
+      try {
+        parsedBody = JSON.parse(bodyText) as Record<string, unknown>;
+      } catch {
+        // Plain-text response
+      }
+
+      // Poll async conversation endpoint when OpenHands returns a pending conversation_id
+      const convId = typeof parsedBody.conversation_id === "string" ? parsedBody.conversation_id : null;
+      const status = typeof parsedBody.status === "string" ? parsedBody.status.toLowerCase() : "";
+      if (convId && (!status || status === "running" || status === "queued" || status === "starting" || status === "pending")) {
+        const pollMs = Math.max(50, Number(process.env.SDD_OPENHANDS_POLL_MS ?? "1000"));
+        const deadline = start + brief.timeoutMs;
+        while (performance.now() < deadline) {
+          await new Promise((r) => setTimeout(r, pollMs));
+          const pollRes = await fetch(`${baseUrl}${endpoint}/${encodeURIComponent(convId)}`, {
+            headers,
+            signal: AbortSignal.timeout(Math.max(1000, Math.round(deadline - performance.now()))),
+          });
+          const pollText = await pollRes.text();
+          if (!pollRes.ok) {
+            return {
+              ok: false,
+              summary: `openhands poll error (${pollRes.status})`,
+              durationMs: Math.round(performance.now() - start),
+              usage: normalizeUsage(model, { source: "estimated" }),
+              commandsRun: [`GET ${baseUrl}${endpoint}/${convId}`],
+              error: `OpenHands poll HTTP ${pollRes.status}: ${pollText.slice(0, 300)}`,
+            };
+          }
+          finalText = pollText;
+          try {
+            const pObj = JSON.parse(pollText) as Record<string, unknown>;
+            const pStatus = String(pObj.status ?? "").toLowerCase();
+            if (["completed", "finished", "stopped", "done", "failed", "error"].includes(pStatus)) {
+              parsedBody = pObj;
+              break;
+            }
+          } catch {
+            break;
+          }
+        }
+      }
+
+      const terminalStatus = String(parsedBody.status ?? "completed").toLowerCase();
+      const serverFailed = terminalStatus === "failed" || terminalStatus === "error";
+      const parsed = parseOpenHandsOutput(finalText, model);
+      const summaryText = parsed.text || finalText;
+      const structured = brief.expectStructuredVerdict
+        ? parseStructuredVerdict(summaryText, defaultAxis)
+        : undefined;
+      const hasBlocking = (structured?.issues ?? []).some((i) => i.severity === "blocking");
+      const ok = !serverFailed && structured?.verdict !== "FAIL" && !hasBlocking;
+
+      return {
+        ok,
+        summary: structured?.summary || summaryText.slice(0, 600) || "Completed via openhands server",
+        durationMs: Math.round(performance.now() - start),
+        usage:
+          parsed.usage ??
+          normalizeUsage(model, {
+            inputTokens: Math.ceil(prompt.length / 4),
+            outputTokens: Math.ceil(summaryText.length / 4),
+            source: "estimated",
+          }),
+        commandsRun: [`POST ${baseUrl}${endpoint} (model=${model}, mode=${mode})`],
+        issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
+        error: serverFailed ? String(parsedBody.error ?? summaryText.slice(0, 300)) : undefined,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        summary: `openhands server request failed`,
+        durationMs: Math.round(performance.now() - start),
+        usage: normalizeUsage(model, { source: "estimated" }),
+        commandsRun: [`POST ${baseUrl}${endpoint} (model=${model}, mode=${mode})`],
+        error: `OpenHands server error: ${msg}`,
+        failureKind: classifyWorkerFailure(`OpenHands server error: ${msg}`),
+      };
+    }
+  }
+
+  private async dispatchHeadlessCli(
+    brief: WorkerBrief,
+    prompt: string,
+    model: string,
+    mode: "readonly" | "edit" | "verify",
+  ): Promise<WorkerResult> {
+    const rawBin = process.env.SDD_OPENHANDS_BIN?.trim() || "openhands";
+    const binTokens = rawBin.split(/\s+/).filter(Boolean);
+    const args = [...binTokens, "--headless", "--json"];
+    if (mode !== "readonly") {
+      args.push("--always-approve");
+    }
+    args.push("-t", prompt);
+
+    const res = await runSubprocessAsync(args, {
+      cwd: brief.cwd,
+      timeoutMs: brief.timeoutMs,
+      label: `${brief.role}/${model} [openhands] (${brief.stage})`,
+      env: {
+        LLM_MODEL: model,
+        SDD_ACCESS_MODE: mode,
+        SDD_ROLE: brief.role,
+        SDD_STAGE: brief.stage,
+      },
+    });
+
+    const parsed = parseOpenHandsOutput(res.stdout, model);
+    const summaryText = parsed.text || res.stdout;
+    const defaultAxis: StructuredReviewIssue["axis"] =
+      brief.role === "reviewer_spec" ? "spec" : brief.role === "verifier" ? "runtime" : "standards";
+    const structured = brief.expectStructuredVerdict
+      ? parseStructuredVerdict(summaryText, defaultAxis)
+      : undefined;
+    const hasBlocking = (structured?.issues ?? []).some((i) => i.severity === "blocking");
+    const ok = res.exitCode === 0 && structured?.verdict !== "FAIL" && !hasBlocking;
+
+    const errorMsg =
+      res.exitCode === 0
+        ? undefined
+        : res.timedOut
+          ? `openhands timed out after ${Math.round(brief.timeoutMs / 1000)}s`
+          : extractConciseCliError(res.stderr, summaryText.slice(0, 300) || `openhands exited ${res.exitCode}`);
+
+    return {
+      ok,
+      summary:
+        structured?.summary ||
+        summaryText.slice(0, 600) ||
+        (res.exitCode === 0 ? "Completed via openhands" : extractConciseCliError(res.stderr, `openhands exited ${res.exitCode}`)),
+      durationMs: res.durationMs,
+      usage:
+        parsed.usage ??
+        normalizeUsage(model, {
+          inputTokens: Math.ceil(prompt.length / 4),
+          outputTokens: Math.ceil(summaryText.length / 4),
+          source: "estimated",
+        }),
+      commandsRun: [`${rawBin} --headless --json${mode !== "readonly" ? " --always-approve" : ""} -t ... (LLM_MODEL=${model})`],
+      issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
+      error: errorMsg,
+      failureKind: ok ? undefined : classifyWorkerFailure(errorMsg ?? summaryText, res.exitCode, res.timedOut),
+    };
+  }
+}
+
+export type MockWorkerHandler = (brief: WorkerBrief) => Promise<WorkerResult> | WorkerResult;
+
+export class MockWorkerDriver implements WorkerDriver {
+  id: FactoryDriverId = "mock";
+  private customHandler?: MockWorkerHandler;
+
+  constructor(customHandler?: MockWorkerHandler) {
+    this.customHandler = customHandler;
+  }
+
+  async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
+    const start = performance.now();
+    if (this.customHandler) {
+      const res = await this.customHandler(brief);
+      return {
+        ...res,
+        usage: res.usage ?? normalizeUsage("mock", { source: "offline" }),
+      };
+    }
+    return {
+      ok: true,
+      summary: `[mock] ${brief.role} completed ${brief.stage}${brief.taskId ? ` (${brief.taskId})` : ""}`,
+      durationMs: Math.max(1, Math.round(performance.now() - start)),
+      usage: normalizeUsage("mock", { source: "offline" }),
+      commandsRun: [`mock:${brief.role}:${brief.stage}`],
+    };
+  }
+}
+
+export function createDriver(driverId: FactoryDriverId, mockHandler?: MockWorkerHandler): WorkerDriver {
+  switch (driverId) {
+    case "claude-cli":
+      return new ClaudeCliDriver();
+    case "codex-cli":
+      return new CodexCliDriver();
+    case "openhands":
+      return new OpenHandsDriver();
+    case "mock":
+    case "in-session":
+      return new MockWorkerDriver(mockHandler);
+  }
+}

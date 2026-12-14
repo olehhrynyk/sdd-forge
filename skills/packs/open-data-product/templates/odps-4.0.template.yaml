@@ -1,0 +1,118 @@
+# Open Data Product Specification (ODPS 4.0) Canonical Template
+# Reference: https://opendataproducts.org/v4.0/schema/odps.yaml
+schema: "https://opendataproducts.org/v4.0/schema/odps.yaml"
+version: "4.0"
+
+product:
+  details:
+    en:
+      name: "Customer Orders Daily Analytics"
+      productID: "customer-orders-daily-v1"
+      valueProposition: "Provides deduplicated, PII-safe daily order revenue metrics with guaranteed idempotency."
+      description: "Daily order mart joining deduplicated customer segments with net revenue calculations and null guards."
+      productSeries: "Commerce Core"
+      visibility: "internal" # public | private | internal
+      status: "active"       # draft | active | deprecated | retired
+      type: "derived data"   # source-aligned | derived data | aggregate | consumer-aligned
+      categories:
+        - "commerce"
+        - "revenue-analytics"
+      tags:
+        - "orders"
+        - "daily-mart"
+        - "pii-safe"
+      outputFileFormats:
+        - "parquet"
+        - "json"
+
+  dataHolder:
+    organization: "Commerce Data Platform"
+    owner: "data-product-owner@company.internal"
+    steward: "data-steward@company.internal"
+
+  # Link to underlying technical data contract (Open Data Contract Standard - ODCS v3.1.0)
+  contract:
+    id: "odcs-customer-orders-daily-001"
+    type: "ODCS"
+    contractVersion: "3.1.0"
+    contractURL: "./odcs-3.1.template.yaml"
+
+  license:
+    name: "INTERNAL-RESTRICTED-1.0"
+    title:
+      en: "Internal Analytics Data Usage License (No External Redistribution)"
+    url: "https://governance.company.internal/licenses/internal-restricted-1.0"
+
+  # Reusable Everything-as-Code SLA profiles (referenced via $ref in pricingPlans)
+  SLA:
+    declarative:
+      default:
+        name:
+          en: "Standard Internal Batch SLA"
+        dimensions:
+          - dimension: "uptime"
+            displaytitle:
+              en: "Warehouse Table Availability"
+            objective: 99.5
+            unit: "percent"
+          - dimension: "updateFrequency"
+            displaytitle:
+              en: "Daily Partition Refresh Cadence"
+            objective: 1440
+            unit: "minutes"
+          - dimension: "latency"
+            displaytitle:
+              en: "Freshness Delay After 02:00 UTC Cutoff"
+            objective: 60
+            unit: "minutes"
+
+  # Reusable Everything-as-Code Data Quality profiles
+  dataQuality:
+    declarative:
+      default:
+        dimensions:
+          - dimension: "completeness"
+            displaytitle:
+              en: "Order Row Completeness vs Source"
+            objective: 100
+            unit: "percent"
+          - dimension: "uniqueness"
+            displaytitle:
+              en: "Unique order_id Grain"
+            objective: 100
+            unit: "percent"
+          - dimension: "validity"
+            displaytitle:
+              en: "Non-Negative Net Revenue & Zero Raw PII"
+            objective: 100
+            unit: "percent"
+
+  # DRY pricing / access tiers referencing SLA & dataQuality via JSON Pointers ($ref)
+  pricingPlans:
+    declarative:
+      en:
+        - name: "Internal Standard Consumer"
+          priceCurrency: "USD"
+          price: "0.00"
+          billingDuration: "month"
+          unit: "recurring"
+          maxTransactionQuantity: "unlimited"
+          SLA:
+            $ref: "#/product/SLA/declarative/default"
+          dataQuality:
+            $ref: "#/product/dataQuality/declarative/default"
+
+  # Technical Output Ports
+  dataAccess:
+    SQL:
+      outputPortType: "SQL"
+      authenticationMethod: "OIDC-RBAC"
+      format: "table"
+      accessURL: "warehouse://analytics/mart/customer_orders_daily"
+      specsURL: "./odcs-3.1.template.yaml"
+    Storage:
+      outputPortType: "Storage"
+      authenticationMethod: "IAM-Role"
+      format: "parquet"
+      accessURL: "s3://analytics-data-products/commerce/customer_orders_daily/"
+      specsURL: "./odcs-3.1.template.yaml"

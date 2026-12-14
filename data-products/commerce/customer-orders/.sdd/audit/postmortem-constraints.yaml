@@ -1,0 +1,15 @@
+generated_at: 2026-12-13T17:37:48.610Z
+project_id: customer-orders-local
+initiative_id: customer-orders-local
+note: "Human-reviewable constraint proposals compiled from `bun run factory retro` — NEVER auto-applied."
+compiled_upgrades: 
+  - source_hotspot: issue:standards (23x)
+    owning_layer: Harness
+    subsystem: deterministic validation & tools
+    suggested_target: src/gatekeeper.ts
+    proposed_rule: "Enforce mechanically in gatekeeper/PreToolUse hook or narrow MCP tool interface ($0.00 before LLM). Example: The explainer check is marked PASS despite the audit record explicitly stating that the mandatory deterministic sdd-check was not run; stric"
+  - source_hotspot: issue:spec (20x)
+    owning_layer: Graph
+    subsystem: dependencies & spec contract
+    suggested_target: .sdd/specs (Stage 2 spec_author / ODPS-ODCS)
+    proposed_rule: "Tighten Stage 2/3 contract mapping or artifact_sha/spec_slice_sha invalidation. Example: REQ-03 requires deduplicateCustomers to tie-break using customer_email_hash, but the public seam is defined as deduplicateCustomers(snapshot"

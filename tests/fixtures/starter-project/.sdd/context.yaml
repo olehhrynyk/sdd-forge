@@ -1,0 +1,286 @@
+schema_version: "0.1.0"
+
+initiative:
+  id: "example-sdd-project"
+  title: "Customer Orders Daily Mart"
+  change_tier: "initial" # initial | amendment | partial_rerun | full_rerun
+  active_module: "customer-orders"
+  capability_map_path: null
+
+stage:
+  current: "planning"
+  status: "awaiting_gate"
+  updated_at: "2026-12-09T15:50:00Z"
+
+artifacts:
+  scan_results: []
+  spec_path: ".sdd/specs/example-sdd-project/spec.md"
+  design_path: ".sdd/specs/example-sdd-project/design.md"
+  tasks_path: ".sdd/specs/example-sdd-project/tasks.md"
+  audit_trail_path: ".sdd/audit/example-sdd-project.tsv"
+
+discovery:
+  entities:
+    - name: "raw.orders"
+      grain: "order_id"
+    - name: "raw.customers"
+      grain: "customer_id"
+      pii_candidates: ["customer_email", "customer_phone"]
+  seams:
+    - name: "mart_customer_orders_daily"
+      catches: "Grain fan-out, null guards, PII masking, MERGE idempotency"
+  risks:
+    - id: "R-01"
+      description: "Raw customer email exposure if staging PII hash is bypassed"
+  open_questions: []
+
+decisions:
+  - id: "D-01"
+    topic: "pii_classification_and_treatment"
+    decision: "Hash customer_email with salted SHA-256 and drop customer_phone"
+    rationale: "Preserves joinability without exposing raw PII"
+    status: "confirmed"
+    confirmed_by: "data_steward"
+    confirmed_at: "2026-12-09T15:40:00Z"
+    adr_ref: null
+  - id: "D-02"
+    topic: "join_types_and_cardinality"
+    decision: "LEFT JOIN deduplicated customers (N:1) on customer_id"
+    rationale: "Never drop orphan orders while preventing duplicate fan-out"
+    status: "confirmed"
+    confirmed_by: "engineer"
+    confirmed_at: "2026-12-09T15:42:00Z"
+    adr_ref: null
+  - id: "D-03"
+    topic: "null_handling_rules"
+    decision: "COALESCE(discount_cents, 0) and guard net_revenue_cents >= 0"
+    rationale: "Avoids NULL revenue propagation"
+    status: "confirmed"
+    confirmed_by: "engineer"
+    confirmed_at: "2026-12-09T15:42:10Z"
+    adr_ref: null
+  - id: "D-04"
+    topic: "freshness_and_latency_sla"
+    decision: "Daily batch at 02:00 UTC with freshness SLA < 60 minutes"
+    rationale: "Matches morning executive dashboard schedule"
+    status: "confirmed"
+    confirmed_by: "engineer"
+    confirmed_at: "2026-12-09T15:42:20Z"
+    adr_ref: null
+  - id: "D-05"
+    topic: "output_sink_and_partitioning"
+    decision: "Write to mart.customer_orders_daily partitioned by order_date_utc"
+    rationale: "Supports cheap partition-scoped MERGE and backfills"
+    status: "confirmed"
+    confirmed_by: "engineer"
+    confirmed_at: "2026-12-09T15:42:30Z"
+    adr_ref: null
+  - id: "D-06"
+    topic: "schedule_and_backfill_strategy"
+    decision: "Parameterized run_date_utc with idempotent MERGE replay for any date window"
+    rationale: "Deterministic historical replays without duplicate rows"
+    status: "confirmed"
+    confirmed_by: "engineer"
+    confirmed_at: "2026-12-09T15:42:40Z"
+    adr_ref: null
+  - id: "D-07"
+    topic: "product_identity_and_value_proposition"
+    decision: "ODPS 4.0 productID 'customer-orders-daily-v1' providing deduplicated, PII-safe daily revenue analytics"
+    rationale: "Establishes canonical catalog identity and measurable business value"
+    status: "confirmed"
+    confirmed_by: "data_product_owner"
+    confirmed_at: "2026-12-11T15:28:00Z"
+    adr_ref: null
+  - id: "D-08"
+    topic: "visibility_and_lifecycle_status"
+    decision: "visibility: internal, status: active under Commerce Core product series"
+    rationale: "Restricts access to internal analytics consumers in V1"
+    status: "confirmed"
+    confirmed_by: "data_product_owner"
+    confirmed_at: "2026-12-11T15:28:00Z"
+    adr_ref: null
+  - id: "D-09"
+    topic: "output_ports_and_access_protocol"
+    decision: "Expose SQL warehouse table port (OIDC-RBAC) and Storage parquet port (IAM-Role) backed by ODCS contract"
+    rationale: "Decouples consumer access protocols from internal pipeline implementation"
+    status: "confirmed"
+    confirmed_by: "engineer"
+    confirmed_at: "2026-12-11T15:28:00Z"
+    adr_ref: null
+  - id: "D-10"
+    topic: "sla_objectives_and_dimensions"
+    decision: "uptime >= 99.5 percent, updateFrequency <= 1440 minutes, freshness latency <= 60 minutes"
+    rationale: "Numeric, unit-explicit SLA dimensions reusable via $ref"
+    status: "confirmed"
+    confirmed_by: "data_product_owner"
+    confirmed_at: "2026-12-11T15:28:00Z"
+    adr_ref: null
+  - id: "D-11"
+    topic: "data_quality_objectives_and_dimensions"
+    decision: "completeness = 100 percent, uniqueness = 100 percent, validity = 100 percent"
+    rationale: "Measurable ODPS dataQuality dimensions verifiable at Stage 6"
+    status: "confirmed"
+    confirmed_by: "data_steward"
+    confirmed_at: "2026-12-11T15:28:00Z"
+    adr_ref: null
+  - id: "D-12"
+    topic: "licensing_and_usage_restrictions"
+    decision: "INTERNAL-RESTRICTED-1.0 license; no external redistribution or resale"
+    rationale: "Satisfies ODPS Legal pillar for internal analytics distribution"
+    status: "confirmed"
+    confirmed_by: "data_product_owner"
+    confirmed_at: "2026-12-11T15:28:00Z"
+    adr_ref: null
+  - id: "D-13"
+    topic: "pricing_or_internal_access_tiers"
+    decision: "Single internal chargeback-free tier referencing default SLA and dataQuality profiles via $ref"
+    rationale: "Keeps ODPS pricingPlans DRY without duplicating SLA objectives"
+    status: "confirmed"
+    confirmed_by: "data_product_owner"
+    confirmed_at: "2026-12-11T15:28:00Z"
+    adr_ref: null
+  - id: "D-14"
+    topic: "pii_and_ethical_compliance"
+    decision: "Zero raw PII in published output ports; salted SHA-256 email hash only, phone dropped"
+    rationale: "Enforces ODPS Ethical pillar and GDPR minimization"
+    status: "confirmed"
+    confirmed_by: "data_steward"
+    confirmed_at: "2026-12-11T15:28:00Z"
+    adr_ref: null
+
+spec_versions:
+  - version: "0.1.0"
+    change_tier: "initial"
+    summary: "Initial specification for Customer Orders Daily Mart"
+    affected_tasks: ["T-01", "T-02", "T-03"]
+    timestamp: "2026-12-09T15:45:00Z"
+
+gates:
+  gate_0_capability_map:
+    mode: "human"
+    status: "skipped"
+    escalated_by: null
+    approvers:
+      - role: "tech_lead"
+        actor: null
+        status: "pending"
+        signed_at: null
+        notes: "Single-capability initiative"
+  gate_2_requirements:
+    mode: "human"
+    status: "approved"
+    escalated_by: "data-engineering (pii_candidates > 0)"
+    approvers:
+      - role: "data_steward"
+        actor: "steward@example.com"
+        status: "approved"
+        signed_at: "2026-12-09T15:43:00Z"
+        notes: "PII hashing approved"
+      - role: "engineer"
+        actor: "eng@example.com"
+        status: "approved"
+        signed_at: "2026-12-09T15:43:00Z"
+        notes: "SLA and join semantics confirmed"
+  gate_3_spec:
+    mode: "human"
+    status: "approved"
+    escalated_by: null
+    approvers:
+      - role: "tech_lead"
+        actor: "lead@example.com"
+        status: "approved"
+        signed_at: "2026-12-09T15:46:00Z"
+        notes: "Spec & seams approved"
+  gate_4_plan:
+    mode: "human"
+    status: "pending"
+    escalated_by: null
+    approvers:
+      - role: "tech_lead"
+        actor: null
+        status: "pending"
+        signed_at: null
+        notes: null
+  gate_5_review:
+    mode: "human"
+    status: "pending"
+    escalated_by: null
+    approvers:
+      - role: "tech_lead"
+        actor: null
+        status: "pending"
+        signed_at: null
+        notes: null
+  gate_6_promote:
+    mode: "human"
+    status: "pending"
+    escalated_by: "data-engineering (pii_candidates > 0)"
+    approvers:
+      - role: "tech_lead"
+        actor: null
+        status: "pending"
+        signed_at: null
+        notes: null
+
+checks:
+  explainer:
+    status: "pass"
+    ran_at: "2026-12-09T15:40:00Z"
+    failures: []
+  interviewer:
+    status: "pass"
+    ran_at: "2026-12-09T15:42:00Z"
+    failures: []
+  spec:
+    status: "pass"
+    ran_at: "2026-12-09T15:45:00Z"
+    failures: []
+  planner:
+    status: "pass"
+    ran_at: "2026-12-09T15:48:00Z"
+    failures: []
+  code:
+    status: "not_run"
+    ran_at: null
+    failures: []
+
+tasks:
+  - id: "T-01"
+    title: "Build staging deduplication & PII hashing slice"
+    slice_type: "vertical_slice"
+    seam: "stg_customers_dedup"
+    status: "ready"
+    blocked_by: []
+    output_paths:
+      - "models/staging/stg_customers_dedup.sql"
+      - "tests/staging/test_stg_customers_dedup.sql"
+    acceptance_criteria:
+      - "Deduplicates raw.customers by latest updated_at"
+      - "Replaces customer_email with salted SHA-256 customer_email_hash and drops customer_phone"
+    spec_refs: ["REQ-02"]
+  - id: "T-02"
+    title: "Build idempotent mart_customer_orders_daily MERGE slice with null guards"
+    slice_type: "vertical_slice"
+    seam: "mart_customer_orders_daily"
+    status: "pending"
+    blocked_by: ["T-01"]
+    output_paths:
+      - "models/marts/mart_customer_orders_daily.sql"
+      - "tests/marts/test_mart_customer_orders_daily.sql"
+    acceptance_criteria:
+      - "Idempotent MERGE on order_id produces identical counts on repeated runs"
+      - "Null discount_cents defaults to 0 with non-negative net_revenue_cents"
+    spec_refs: ["REQ-01", "REQ-03", "REQ-04"]
+  - id: "T-03"
+    title: "Add data quality & PII-leak reconciliation assertions"
+    slice_type: "verification"
+    seam: "reconcile_customer_orders"
+    status: "pending"
+    blocked_by: ["T-02"]
+    output_paths:
+      - "tests/reconcile/customer_orders_reconcile.sql"
+    acceptance_criteria:
+      - "Asserts unique order_id grain and zero raw email patterns in output"
+    spec_refs: ["REQ-01", "REQ-02"]
+
+issues: []

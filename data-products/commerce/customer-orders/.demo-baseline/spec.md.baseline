@@ -1,0 +1,40 @@
+# Specification: Customer Orders Daily Mart (Local SQLite Demo)
+
+## Assumptions
+1. Local SQLite file `data/warehouse.sqlite` simulates the analytics warehouse (`raw_orders` and `raw_customers`).
+2. All monetary amounts are integer cents in USD; no FX conversion is needed in V1.
+
+## Problem Statement
+Downstream analysts need a clean daily orders mart without duplicate customer fan-out, NULL revenue propagation, duplicate rows on retry, or raw customer PII exposure.
+
+## Requirements & Behavioral Scenarios
+- REQ-01: When daily orders are built for a given `order_date_utc`, the system shall produce one deduplicated row per `order_id` and retain orphan orders via `LEFT JOIN`.
+- REQ-02: When customer records contain PII (`customer_email`, `customer_phone`), the system shall replace `customer_email` with a salted SHA-256 `customer_email_hash` and drop `customer_phone`.
+- REQ-03: When `raw_orders` contains null `discount_cents` or discounts exceeding gross amount, the system shall default `discount_cents` to `0` and clamp `net_revenue_cents >= 0`.
+- REQ-04: When the pipeline is re-run for an existing `order_date_utc` partition, the system shall perform an idempotent `MERGE` producing identical row counts and revenue totals.
+
+## Entities & Grain
+- Target table: `mart_customer_orders_daily`
+- Grain: 1 row per `order_id` (partition column `order_date_utc`).
+
+## Transformations & Join Semantics
+- Deduplicate `raw_customers` to latest `updated_at` per `customer_id` (`N:1`), then `LEFT JOIN` `raw_orders` on `customer_id`.
+
+## Data Quality Rules
+- `order_id` is `NOT NULL` and `UNIQUE`.
+- `net_revenue_cents >= 0` for all rows.
+- Zero raw email (`*@*.*`) or phone patterns in `mart_customer_orders_daily`.
+
+## PII Treatments
+- `customer_email`: salted SHA-256 hash (`customer_email_hash`).
+- `customer_phone`: dropped.
+
+## SLA & Schedule
+- Local daily batch target runtime `< 5000 ms`.
+
+## Out of Scope
+- Cloud warehouse connectors or remote MCP servers.
+- Multi-currency conversion.
+
+## Warnings & Known Caveats
+- Always supply the hashing salt via environment variable `SDD_PII_SALT` (never hardcode production salts in SQL).

@@ -1,0 +1,151 @@
+{
+  "version": "0.1.0",
+  "synced_at": "2026-12-09T15:49:09.078Z",
+  "sources": {
+    "mattpocock": {
+      "repo": "https://github.com/mattpocock/skills.git",
+      "commit": "1fffdf0c54d934d4cde43044cdf7477ec5284dfd",
+      "license": "MIT"
+    },
+    "pstack": {
+      "repo": "https://github.com/michael-denyer/pstack-claude.git",
+      "commit": "fe58aa54bb386eb5b5a83b0e047b7dc1aa3e9b6f",
+      "license": "MIT"
+    },
+    "addyosmani": {
+      "repo": "https://github.com/addyosmani/agent-skills.git",
+      "commit": "57d90c8b288b6d87787e6451f24af6e095ef4488",
+      "license": "MIT"
+    }
+  },
+  "files": {
+    "mattpocock/grilling/agents/openai.yaml": {
+      "source": "mattpocock",
+      "sha256": "1411d7df7d99b7e621a1ff8283c8133cc2464be63d064e52d8ce169c6800ee9b"
+    },
+    "mattpocock/grilling/SKILL.md": {
+      "source": "mattpocock",
+      "sha256": "f0596f6b01bf15857a2f237f1243cb70e38663d6bf44f13955c83fb0263ca5bb"
+    },
+    "mattpocock/tdd/agents/openai.yaml": {
+      "source": "mattpocock",
+      "sha256": "ea6f01cf1b8c06a4b0f5b649d74b1b8ce8685e72af1b38d70d877693e092af0b"
+    },
+    "mattpocock/tdd/mocking.md": {
+      "source": "mattpocock",
+      "sha256": "3ceb807fdf4a47d6a93d4d9a891e5ba6d362a6247bd08adc451feebfc17361ef"
+    },
+    "mattpocock/tdd/SKILL.md": {
+      "source": "mattpocock",
+      "sha256": "5505d25bbaa8fc14a79e4d20163936958992a2995b7f1dd1d6197edc9ed722e0"
+    },
+    "mattpocock/tdd/tests.md": {
+      "source": "mattpocock",
+      "sha256": "859f9e592c188fda4fc7277dd180e4ce9c7a2e13f6efe1f6f29eccc9d28c106a"
+    },
+    "mattpocock/codebase-design/agents/openai.yaml": {
+      "source": "mattpocock",
+      "sha256": "edebc9e4fcfe102114012575eaa9600b9b5fd08c311664f389c36e7bc717740f"
+    },
+    "mattpocock/codebase-design/DEEPENING.md": {
+      "source": "mattpocock",
+      "sha256": "f3dd099ce99289bd213914d8ee3e2429b78309c3957ca4583f7659551b1d53c1"
+    },
+    "mattpocock/codebase-design/DESIGN-IT-TWICE.md": {
+      "source": "mattpocock",
+      "sha256": "c222ab5a82e0405672eb9062d62496139a08828e45d07fc5f18e4952c10fac1a"
+    },
+    "mattpocock/codebase-design/SKILL.md": {
+      "source": "mattpocock",
+      "sha256": "2c20617f87ec8af6a434859f381b2f061a69b530444e74eb39e78bb016a6d1e2"
+    },
+    "mattpocock/domain-modeling/ADR-FORMAT.md": {
+      "source": "mattpocock",
+      "sha256": "76f8be226ec34c6dbc298f6cdecade75f012b30001ff13cf0ca3a620761656b4"
+    },
+    "mattpocock/domain-modeling/agents/openai.yaml": {
+      "source": "mattpocock",
+      "sha256": "f6bf2aa996c6e6f53fdd0708e18a0d16a56aed8322cca59fedbe3c0d2c75f06b"
+    },
+    "mattpocock/domain-modeling/GLOSSARY-FORMAT.md": {
+      "source": "mattpocock",
+      "sha256": "479bb4d9cae0ef5cca8fa23ffb5ed5b1b93b41490878315551ceb0c727146cb6"
+    },
+    "mattpocock/domain-modeling/SKILL.md": {
+      "source": "mattpocock",
+      "sha256": "d0ad21ef16c6d77ef309b24916c4a0fa38f54fed61b9ec07d31e6f26ac967092"
+    },
+    "mattpocock/code-review/agents/openai.yaml": {
+      "source": "mattpocock",
+      "sha256": "8229ca854e11dc8e6aef2131ee03f31fb1561cf905fab9ccc325180cf3331352"
+    },
+    "mattpocock/code-review/SKILL.md": {
+      "source": "mattpocock",
+      "sha256": "034f9ad06a221478f76139f907727782a4f30514142838136761c7b5446bb06d"
+    },
+    "mattpocock/diagnosing-bugs/agents/openai.yaml": {
+      "source": "mattpocock",
+      "sha256": "3e430dbe4334a87597488c060cb3dc3786bb00c9182877d6f5ec41f62490e90b"
+    },
+    "mattpocock/diagnosing-bugs/scripts/hitl-loop.template.sh": {
+      "source": "mattpocock",
+      "sha256": "35103539fc36873eea36074769ad454f9379d6fc8b2dc0e26ce987fd3bfe5503"
+    },
+    "mattpocock/diagnosing-bugs/SKILL.md": {
+      "source": "mattpocock",
+      "sha256": "849198df88cdb65fd0d97236604c1fca7ff2f22d2f705f9724a800d0266b118d"
+    },
+    "mattpocock/implement-spec/agents/openai.yaml": {
+      "source": "mattpocock",
+      "sha256": "fd41efb42c60c96320d6531be7e4bf15cbf5518cd652d57dff27ccffa46988e9"
+    },
+    "mattpocock/implement-spec/SKILL.md": {
+      "source": "mattpocock",
+      "sha256": "345e208863ad4a5404e0a323b2db3b1d974993e1e9f1c49b3044e835a75d3db0"
+    },
+    "pstack/deslop/SKILL.md": {
+      "source": "pstack",
+      "sha256": "3abe24e49bb1d42ccbac549557a29f58b381721e1ad7ccebbca434750269e619"
+    },
+    "pstack/interrogate/SKILL.md": {
+      "source": "pstack",
+      "sha256": "5c624e6575f587aae1e10d1182ba0463701c304eb8ac705a0daaf4f0c12cb484"
+    },
+    "pstack/references/pstack-worker.md": {
+      "source": "pstack",
+      "sha256": "d051060527ab1649fb1e69d1e7d416950264f9955c3de3635c0d63569f1b90d8"
+    },
+    "addyosmani/security-and-hardening/references/hardening-patterns.md": {
+      "source": "addyosmani",
+      "sha256": "873ee9a5a7471c09e828923975acb5f2acde3ccabbe53f6d68380e3f8c7508a5"
+    },
+    "addyosmani/security-and-hardening/references/shared/security-checklist.md": {
+      "source": "addyosmani",
+      "sha256": "594615c28ae13b90c53bf723aa5d43fd96dc2f0e707b3f56727dc91243a2815a"
+    },
+    "addyosmani/security-and-hardening/SKILL.md": {
+      "source": "addyosmani",
+      "sha256": "61eb8050566ffab5ab0f891c247cacae615f685b83f0d9e02283561761ea692b"
+    },
+    "addyosmani/references/security-checklist.md": {
+      "source": "addyosmani",
+      "sha256": "594615c28ae13b90c53bf723aa5d43fd96dc2f0e707b3f56727dc91243a2815a"
+    },
+    "addyosmani/references/definition-of-done.md": {
+      "source": "addyosmani",
+      "sha256": "d1c75d2ae65d2c7a9cd01f93fa8de63e00e75f2fe5d08be224d576157054dcee"
+    },
+    "addyosmani/references/orchestration-patterns.md": {
+      "source": "addyosmani",
+      "sha256": "61e543d86f19f86b83074f8c1c769455c7085a2c72dd47b1da21a8c63785be4a"
+    },
+    "addyosmani/hooks/sdd-cache-pre.sh": {
+      "source": "addyosmani",
+      "sha256": "aa0e03b1e4aca821e2e31576090d14f2a4c17810ba406564df821487a4144256"
+    },
+    "addyosmani/hooks/sdd-cache-post.sh": {
+      "source": "addyosmani",
+      "sha256": "2534e12f5e1923131aaf71262a032977d2f2f49aba25adbff24bea46ff69c039"
+    }
+  }
+}

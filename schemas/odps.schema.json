@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sdd-framework.dev/schemas/odps.schema.json",
+  "title": "Open Data Product Specification (ODPS 4.0) Core Schema",
+  "type": "object",
+  "required": ["schema", "version", "product"],
+  "properties": {
+    "schema": { "type": "string", "minLength": 5 },
+    "version": { "type": ["string", "number"] },
+    "product": {
+      "type": "object",
+      "required": ["details", "SLA", "dataQuality", "dataAccess", "license"],
+      "properties": {
+        "details": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "required": ["name", "productID", "valueProposition", "visibility", "status"],
+            "properties": {
+              "name": { "type": "string", "minLength": 2 },
+              "productID": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-._]+$" },
+              "valueProposition": { "type": "string", "minLength": 10 },
+              "description": { "type": "string" },
+              "visibility": { "type": "string", "enum": ["public", "private", "internal"] },
+              "status": { "type": "string", "enum": ["draft", "active", "deprecated", "retired"] },
+              "type": { "type": "string" }
+            }
+          }
+        },
+        "dataHolder": {
+          "type": "object",
+          "properties": {
+            "organization": { "type": "string" },
+            "owner": { "type": "string" },
+            "steward": { "type": "string" }
+          }
+        },
+        "contract": {
+          "type": "object",
+          "required": ["type", "contractVersion"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "type": "string" },
+            "contractVersion": { "type": "string" },
+            "contractURL": { "type": "string" }
+          }
+        },
+        "license": {
+          "type": "object",
+          "required": ["name"],
+          "properties": {
+            "name": { "type": "string", "minLength": 2 },
+            "title": { "type": "object" },
+            "url": { "type": "string" }
+          }
+        },
+        "SLA": { "type": "object" },
+        "dataQuality": { "type": "object" },
+        "pricingPlans": { "type": "object" },
+        "dataAccess": {
+          "type": "object",
+          "minProperties": 1
+        }
+      }
+    }
+  }
+}

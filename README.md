@@ -1,0 +1,110 @@
+# Pluggable SDD Framework
+
+A domain-agnostic, technology-pluggable **Spec-Driven Development (SDD)** framework with a working **Bun/TypeScript compiler & sync CLI**, **pinned upstream craft skills**, **optional Agent Factory layer**, **three reference Domain Packs**, and a **4-tier eval & test suite**, synthesized from:
+
+- **`sdd-flow-diagram.md`** — State-driven SDD lifecycle (`.sdd/context.yaml`), mandatory `/sdd-check` completeness gates, human gates, and 3-tier change propagation (Amendment / Partial Re-run / Full Re-run).
+- **[mattpocock/skills](https://github.com/mattpocock/skills)** — Design-tree frontier grilling, seam-based vertical-slice TDD, parallel two-axis code review (Standards vs Spec), sparse context pointers, and `GLOSSARY.md` domain modeling.
+- **[michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude)** — Build-time multi-runtime compilation with `--check` drift guards, per-runtime tool-mapping sheets, role-based model/effort policies, and evidence-backed adversarial verification.
+- **[addyosmani/agent-skills](https://github.com/addyosmani/agent-skills)** — Phase 0 Capability Map scope check, structured `SKILL.md` anatomy with anti-rationalization guards, fresh-context Doubt-Driven Development, deterministic lifecycle hooks, and 3-tier CI evals.
+
+---
+
+## Pluggable on 7 Orthogonal Axes
+
+| Axis | Default | Supported Targets | Defined In |
+|---|---|---|---|
+| **Agent Runtimes** | `all` | Claude Code (`.claude/`, `CLAUDE.md`, `.mcp.json`), OpenAI Codex (`.agents/`, `AGENTS.md`) | [adapters/runtimes/](adapters/runtimes/) & [src/adapters/runtimes.ts](src/adapters/runtimes.ts) |
+| **Spec Engines** | `all` | Native `.sdd/`, OpenSpec (`openspec/`), GitHub Spec Kit (`.specify/`, `specs/`), Kiro (`.kiro/`) | [adapters/spec-engines/](adapters/spec-engines/) & [src/adapters/spec-engines.ts](src/adapters/spec-engines.ts) |
+| **Domain Packs** | `data-engineering` | **Data Engineering** (`data-engineering`), **Backend API** (`backend-api`), **Open Data Product** (`open-data-product`, ODPS 4.0 + ODCS v3.1) | [skills/packs/](skills/packs/) |
+| **Agent Factory & Drivers** | `none` *(opt-in)* | Modes: `none` \| `in-session` \| `headless` \| `all`; Drivers: `claude-cli` \| `codex-cli` \| `openhands` \| `mock` | [src/factory/](src/factory/) & [src/factory/drivers/index.ts](src/factory/drivers/index.ts) |
+| **Orchestrator Runners** | **`local`** *(zero Docker)* | `local` (Bun), `kestra` (`.kestra/sdd-factory.yaml` + [infra/kestra-openhands/](infra/kestra-openhands/)), `symphony` (`WORKFLOW.md`) | [src/adapters/factory-runners.ts](src/adapters/factory-runners.ts) |
+| **VCS / Pull Requests** | `local-git` (`cli`) | `local-git`, `github`, `gitlab`, `disabled` over `cli` or `mcp` | [src/factory/vcs/index.ts](src/factory/vcs/index.ts) & [scripts/mcp/git-pr-mcp.ts](scripts/mcp/git-pr-mcp.ts) |
+| **Context Graph** | `codegraph` *(auto-fallback `builtin`)* | `codegraph`, `graphify`, `builtin` (zero-dep MCP), `none` | [src/context-graph.ts](src/context-graph.ts) & [scripts/mcp/context-graph-mcp.ts](scripts/mcp/context-graph-mcp.ts) |
+
+See **[docs/02-architecture.md](docs/02-architecture.md)** for the full **Philosophy, Architecture & Methodology** blueprint.
+
+Governance strictness is decoupled from workflow logic via **Governance Profiles** (`strict` | `balanced` | `fast`) in [.sdd/config.yaml](.sdd/config.yaml), with automatic Domain Pack escalations (e.g., `pii_candidates > 0` → force human Data Steward Gate 2; `auth_boundary_changed` → force Security Reviewer Gate 5).
+
+---
+
+## CLI Commands
+
+Zero external dependencies (runs directly on Bun 1.3+):
+
+```bash
+bun run project           # List discovered SDD projects & active target (.sdd/workspace.yaml)
+bun run project use <dir> # Set active project (e.g., data-products/commerce/customer-orders) for root CLI commands
+bun run initiative list   # List default + sharded parallel initiatives (.sdd/initiatives/<id>/)
+bun run upstream:discover # Preview ALL newly available upstream skills across mattpocock, pstack, addyosmani
+bun run upstream:sync     # Sync pinned upstream skills/hooks (respects sync_mode: curated | all in .sdd/upstream.yaml)
+bun run upstream:sync:all # Fetch latest HEAD & dynamically sync ALL skills + agents from all 3 repos (collision-safe)
+bun run upstream:check    # Offline SHA-256 integrity check (fails if upstream files were hand-edited)
+bun run upstream:upgrade  # Upgrade pinned upstream SHAs to latest HEAD cleanly
+bun run compile           # Compile active project's .sdd/ + upstream for selected stack (default: all tools)
+bun run compile:check     # Fail non-zero if any generated artifact is missing, stale, or obsolete
+bun run stack             # Inspect/set stack, e.g. -- --runtimes claude-code --spec-engines openspec --factory all
+bun run factory status    # Inspect optional Agent Factory mode & next deterministic action
+bun run factory run -- --driver mock --dry-run  # Run optional Agent Factory (drivers: mock | claude-cli | codex-cli)
+bun run factory resume -- --approve <gate_id> --actor "<name>" # Resume Factory after Human Gate approval
+bun src/cli.ts check --stage <explainer|interviewer|spec|planner|code|review> # Mechanical stage & SQL/DDL gatekeeper
+bun src/cli.ts slice --task <T-01> # Emit task-scoped REQ-* spec slice for low-token implementation
+bun run sync              # Sync task checkboxes from Spec Engine tasks.md back into .sdd/context.yaml
+bun run status            # Read-only observability view (pass `-- --dag` for opt-in Execution DAG MD+HTML)
+bun run docs              # Sync ADRs (.sdd/adr/) & generate docs/SOLUTION-ARCHITECTURE.md (Components + Data Flow diagrams)
+bun run report            # Generate ADRs, Solution Architecture, & Markdown/HTML Delivery Reports (pass `-- --dag` for Execution DAG)
+bun run estimate          # Pre-flight token & USD cost estimate (--driver claude-cli|codex-cli|openhands --preset demo|prod)
+bun run setup:check       # Check all core & optional prerequisites (bun, git, claude, codex, openhands, codegraph, docker)
+bun run validate          # Validate schemas, SKILL.md frontmatter, adapter contracts, and active project refs
+bun test                  # Run full test suite (compiler, ODPS/ODCS, SQL/DDL, multi-initiative, factory, fuzz)
+bun run evals             # Run 4-tier routing, guardrail/governance, runtime parity, & upstream anti-slop evals
+bun run check:all         # Run full CI verification pipeline (upstream:check + validate + compile:check + test + evals)
+```
+
+---
+
+## Try the Local Demo (`data-products/commerce/customer-orders/`)
+
+See the full step-by-step playbook (Pure SDD + Change, Factory + Change, Human Gate resumes, Live LLM & Cost Estimates) in **[docs/DEMO-FLOW.md](docs/DEMO-FLOW.md)**.
+
+Zero MCPs or cloud services required (run directly from repo root):
+
+| Mode | Pure SDD (`factory=none`) | With Agent Factory |
+|---|---|---|
+| **Local Offline (No LLM, `$0.00`)** | `bun run demo:fresh` → `bun run demo:change` | `bun run demo:factory` → `bun run demo:factory:changes` |
+| **Live Agent (Claude / Codex)** | `bun run demo:blank` + [LIVE-AGENT-WALKTHROUGH.md](data-products/commerce/customer-orders/LIVE-AGENT-WALKTHROUGH.md) | `bun run demo:blank && bun run stack -- --factory headless` → `bun run factory run -- --driver claude-cli\|codex-cli` |
+
+Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun run report -- --dag` to generate the opt-in Execution DAG.
+
+---
+
+## Repository Map
+
+```text
+.
+├── docs/                                # Philosophy, architecture, methodology, adapters, Data Product, & Production Factory guides
+│   ├── 01-reference-analysis.md
+│   ├── 02-architecture.md               # Philosophy, 5-Layer Architecture & End-to-End SDD/Factory Methodology
+│   ├── 03-pluggability-and-adapters.md
+│   ├── 04-data-product-adoption-guide.md
+│   ├── 05-production-factory-deployment.md
+│   └── DEMO-FLOW.md
+├── infra/kestra-openhands/              # Opt-in self-hosted Kestra + OpenHands Docker Compose stack (local stays default)
+├── schemas/                             # JSON Schemas for config, context, skills, tools, upstream, ODPS 4.0, & ODCS v3.1
+├── .sdd/                                # Framework-level workspace config (workspace.yaml active project + upstream.yaml pins)
+├── skills/
+│   ├── core/                            # 12 portable domain-agnostic SKILL.md workflows (sdd-start..sdd-docs + optional sdd-factory)
+│   ├── upstream/                        # Pinned read-only craft skills/hooks synced from mattpocock, pstack, addyosmani (SHA-256 locked)
+│   └── packs/
+│       ├── data-engineering/            # Pack #1: /sdd-scan, /sdd-reconcile, PII/MERGE/null-guard gates
+│       ├── backend-api/                 # Pack #2: /sdd-api-scan, /sdd-smoke-verify, OpenAPI/authz/idempotency gates
+│       └── open-data-product/           # Pack #3: /sdd-odps-scan, /sdd-odps-author, /sdd-odps-verify (ODPS 4.0 + ODCS v3.1)
+├── adapters/
+│   ├── interfaces/                      # Formal contracts for Runtime Adapters, Spec Engine Adapters, Domain Packs
+│   ├── runtimes/                        # claude-code.yaml, codex.yaml
+│   └── spec-engines/                    # openspec.yaml, github-speckit.yaml, kiro.yaml
+├── src/                                 # Zero-dependency Bun/TS compiler, sync, upstream, gatekeeper, SQL/DDL check, slicer, DAG, & factory
+├── tests/                               # Unit/integration tests + tests/fixtures/starter-project/ isolated reference fixture
+├── evals/                               # 4-tier eval suite (routing, guardrails & governance, runtime parity, upstream & anti-slop)
+├── data-products/commerce/customer-orders/         # Active local SQLite Data Product project (ODPS 4.0 + ODCS v3.1 + compiled outputs)
+└── scripts/validate-sdd.mjs             # Deterministic structural & frontmatter validator
+```

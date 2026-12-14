@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sdd-framework.dev/schemas/skills.schema.json",
+  "title": "SDD Skills Registry (.sdd/skills.yaml)",
+  "type": "object",
+  "required": ["version", "stages"],
+  "properties": {
+    "version": { "type": "string" },
+    "skill_roots": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "stages": {
+      "type": "object",
+      "description": "Maps SDD stages to primary skills, supporting model-invoked skills, and reference checklists",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "primary": { "type": "string" },
+          "supporting": { "type": "array", "items": { "type": "string" } },
+          "checklists": { "type": "array", "items": { "type": "string" } },
+          "invocation": { "type": "string", "enum": ["user", "model", "both"] }
+        }
+      }
+    },
+    "progressive_disclosure": {
+      "type": "object",
+      "properties": {
+        "max_inline_skill_lines": { "type": "integer", "default": 250 },
+        "load_references_on_demand": { "type": "boolean", "default": true }
+      }
+    }
+  }
+}

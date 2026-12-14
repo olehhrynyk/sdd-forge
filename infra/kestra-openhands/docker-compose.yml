@@ -1,0 +1,99 @@
+# Opt-in Self-Hosted Kestra + OpenHands Stack for Pluggable SDD Framework
+#
+# NOTE: The SDD Framework defaults to `factory.runner: local` (zero Docker required).
+# Use this Docker Compose stack ONLY when you want durable Kestra UI workflows,
+# multi-day Pause approval forms, and sandboxed model-agnostic OpenHands workers.
+#
+# Quick start:
+#   1. bun run stack -- --factory headless --factory-runner kestra
+#   2. cp infra/kestra-openhands/.env.example infra/kestra-openhands/.env
+#   3. docker compose -f infra/kestra-openhands/docker-compose.yml up -d
+#   4. Open Kestra UI at http://localhost:8080 and import .kestra/sdd-factory.yaml
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: kestra
+      POSTGRES_USER: kestra
+      POSTGRES_PASSWORD: ${KESTRA_DB_PASSWORD:-kestra-dev-password}
+    volumes:
+      - kestra-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kestra"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kestra:
+    image: kestra/kestra:latest
+    restart: unless-stopped
+    pull_policy: if_not_present
+    depends_on:
+      postgres:
+        condition: service_healthy
+    user: "root"
+    command: server standalone
+    ports:
+      - "${KESTRA_PORT:-8080}:8080"
+      - "8081:8081"
+    volumes:
+      - kestra-storage:/app/storage
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ../..:/workspace
+    environment:
+      KESTRA_CONFIGURATION: |
+        datasources:
+          postgres:
+            url: jdbc:postgresql://postgres:5432/kestra
+            driverClassName: org.postgresql.Driver
+            username: kestra
+            password: ${KESTRA_DB_PASSWORD:-kestra-dev-password}
+        kestra:
+          server:
+            basicAuth:
+              enabled: ${KESTRA_BASIC_AUTH:-false}
+          repository:
+            type: postgres
+          storage:
+            type: local
+            local:
+              basePath: "/app/storage"
+          queue:
+            type: postgres
+          tasks:
+            tmpDir:
+              path: /tmp/kestra-wd/tmp
+      SDD_OPENHANDS_SERVER_URL: "http://openhands:3000"
+      SDD_OPENHANDS_MODEL: "${LLM_MODEL:-anthropic/claude-sonnet-4-6}"
+      SDD_OPENHANDS_API_KEY: "${SDD_OPENHANDS_API_KEY:-}"
+      CUSTOMER_EMAIL_SALT: "${CUSTOMER_EMAIL_SALT:-kestra-local-salt}"
+      GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
+      GITLAB_TOKEN: "${GITLAB_TOKEN:-}"
+
+  openhands:
+    image: ${OPENHANDS_IMAGE:-docker.all-hands.dev/all-hands-ai/openhands:0.30}
+    restart: unless-stopped
+    pull_policy: if_not_present
+    ports:
+      - "${OPENHANDS_PORT:-3000}:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ../..:/workspace
+      - openhands-state:/.openhands-state
+    environment:
+      SANDBOX_RUNTIME_CONTAINER_IMAGE: ${OPENHANDS_RUNTIME_IMAGE:-docker.all-hands.dev/all-hands-ai/runtime:0.30-nikolaik}
+      SANDBOX_VOLUMES: "${PWD}/../..:/workspace:rw"
+      WORKSPACE_MOUNT_PATH: "/workspace"
+      LLM_MODEL: "${LLM_MODEL:-anthropic/claude-sonnet-4-6}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-}"
+      LOG_ALL_EVENTS: "false"
+
+volumes:
+  kestra-postgres-data:
+  kestra-storage:
+  openhands-state:

@@ -1,0 +1,5 @@
+# Tasks: Customer Orders Daily Mart (Local SQLite Demo)
+
+- [x] T-01: Build customer deduplication & salted PII hashing seam (`deduplicateCustomers`) — blocked_by: none
+- [x] T-02: Build idempotent `mart_customer_orders_daily` MERGE with null guards (`buildCustomerOrdersDaily`) — blocked_by: T-01
+- [x] T-03: Build local Stage 6 data reconciliation verifier (`reconcileMart`) — blocked_by: T-02

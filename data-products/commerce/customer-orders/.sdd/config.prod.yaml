@@ -1,0 +1,100 @@
+# Reference Configuration: RECOMMENDED PRODUCTION PROFILE
+# Copy to `.sdd/config.yaml` (and customize remote repo/tracker) OR pass `--preset prod` on any `factory run` / `estimate`.
+# Uses reasoning-tier models (Opus / GPT-5.4) with high reasoning effort, 15m worker timeout,
+# human-in-the-loop gates (PII + public-visibility escalations), Kestra orchestrator export, and GitHub PR MCP.
+version: "0.1.0"
+
+project:
+  id: "customer-orders-prod"
+  name: "Customer Orders Data Product (Production Preset)"
+  type: "data-product"
+  issue_tracker:
+    kind: "linear"
+    config:
+      team_key: "DATA"
+
+governance:
+  profile: "strict"
+  doubt_driven:
+    enabled: true
+    max_cycles: 3
+    triggers: ["pii_detected", "schema_migration", "irreversible_operation"]
+
+domain_packs:
+  - id: "data-engineering"
+    path: "../../../skills/packs/data-engineering/pack.yaml"
+    enabled: true
+    options:
+      enforce_pii_steward_gate: true
+      require_idempotent_writes: true
+  - id: "open-data-product"
+    path: "../../../skills/packs/open-data-product/pack.yaml"
+    enabled: true
+
+stack:
+  runtimes: "all"
+  spec_engines: ["openspec"]
+  factory: "headless"
+  prune_unselected: true
+
+factory:
+  driver: "claude-cli"
+  preset: "prod"
+  runner: ["local", "kestra"]
+  max_parallel_workers: 3
+  worktree_isolation: true
+  max_fix_cycles: 3
+  review_every_phase: true
+  qa_mode: "human"
+  autonomous: false
+  role_drivers:
+    stage_reviewer: "codex-cli"
+    reviewer_standards: "codex-cli"
+    reviewer_spec: "codex-cli"
+    verifier: "codex-cli"
+  vcs:
+    provider: "github"
+    transport: "mcp"
+    mcp_server: "github"
+    base_branch: "main"
+    branch_prefix: "sdd/"
+    merge_strategy: "squash"
+    auto_merge_on_approve: false
+    prs_dir: ".sdd/prs"
+  budgets:
+    max_wall_minutes: 120
+    per_worker_timeout_ms: 900000
+
+context_graph:
+  provider: "graphify"
+  scope: "data-product"
+  auto_refresh: true
+  fallback_to_builtin: true
+
+adapters:
+  runtimes:
+    - id: "claude-code"
+      enabled: true
+      adapter_spec: "../../../adapters/runtimes/claude-code.yaml"
+    - id: "codex"
+      enabled: true
+      adapter_spec: "../../../adapters/runtimes/codex.yaml"
+  spec_engine:
+    id: "openspec"
+    sync_mode: "canonical-primary"
+    adapter_spec: "../../../adapters/spec-engines/openspec.yaml"
+
+model_policy:
+  default_tier: "balanced"
+  roles:
+    explainer: { tier: "balanced", effort: "medium" }
+    interviewer: { tier: "reasoning", effort: "high" }
+    answerer: { tier: "reasoning", effort: "high" }
+    spec_author: { tier: "reasoning", effort: "high" }
+    planner: { tier: "reasoning", effort: "high" }
+    implementer: { tier: "balanced", effort: "medium" }
+    stage_reviewer: { tier: "reasoning", effort: "high" }
+    reviewer_standards: { tier: "balanced", effort: "high" }
+    reviewer_spec: { tier: "reasoning", effort: "high" }
+    verifier: { tier: "balanced", effort: "medium" }
+    adversarial_critic: { tier: "panel", effort: "xhigh" }

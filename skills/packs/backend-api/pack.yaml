@@ -1,0 +1,83 @@
+id: "backend-api"
+name: "Backend API & Microservices Pack"
+version: "0.1.0"
+description: "Domain Pack for HTTP/gRPC backend services adding OpenAPI/route discovery, authz/contract governance gates, idempotency & validation code rules, and live smoke/contract verification."
+
+applies_to:
+  project_types: ["web-service", "backend-api", "microservice"]
+  file_markers:
+    - "openapi.yaml"
+    - "openapi.json"
+    - "prisma/schema.prisma"
+    - "src/routes/"
+    - "cmd/server/"
+
+required_capabilities:
+  - "test_runner"
+  - "linter"
+  - "secret_scanner"
+
+stage_hooks:
+  prep:
+    skill: "sdd-api-scan"
+    optional: true
+    outputs: ".sdd/scan-results/*.yaml"
+
+  discovery:
+    extract:
+      - "http_and_grpc_endpoints"
+      - "auth_and_tenant_boundaries"
+      - "external_contract_consumers"
+      - "database_migration_impact"
+
+  requirements:
+    mandatory_topics:
+      - "api_contract_and_versioning"
+      - "authn_authz_and_tenant_isolation"
+      - "error_envelope_and_status_codes"
+      - "idempotency_and_rate_limiting"
+      - "latency_slo_and_observability"
+      - "backward_compatibility_and_rollout"
+
+  specification:
+    required_sections:
+      - "API Endpoints & Schemas"
+      - "Authentication & Authorization Matrix"
+      - "Error Handling & Status Codes"
+      - "Idempotency & Rate Limits"
+      - "SLOs & Observability"
+      - "Backward Compatibility & Migration"
+
+  implementation:
+    safety_rules:
+      - "Validate all external inputs at the API boundary using strict schemas before domain logic"
+      - "Enforce authorization checks at the service/seam layer, never relying solely on client-provided IDs"
+      - "Require Idempotency-Key support on non-idempotent state-mutating POST endpoints"
+      - "Emit structured logs and trace spans without logging secrets, tokens, or raw PII"
+
+  validation:
+    checklists:
+      - "skills/packs/backend-api/checklists/backend-api-gates.md"
+
+  runtime_verify:
+    skill: "sdd-smoke-verify"
+    checks:
+      - "openapi_contract_conformance"
+      - "authz_negative_path_checks"
+      - "health_and_readiness_probes"
+      - "p95_latency_within_slo"
+      - "zero_5xx_under_smoke_load"
+
+gate_escalations:
+  - condition: "breaking_contract_change == true"
+    gate: "gate_3_spec"
+    force_mode: "human"
+    add_approvers:
+      - role: "api_owner"
+        scope: "Approve breaking API contract or versioning strategy"
+  - condition: "auth_boundary_changed == true"
+    gate: "gate_5_review"
+    force_mode: "human"
+    add_approvers:
+      - role: "security_reviewer"
+        scope: "Verify authn/authz isolation and negative-path test coverage"

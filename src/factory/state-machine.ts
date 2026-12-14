@@ -1,0 +1,390 @@
+import fs from "node:fs";
+import path from "node:path";
+import { syncAdrsFromContext } from "../architecture-docs.ts";
+import { evaluateStageGate } from "../gatekeeper.ts";
+import { computeTaskWaves, loadProject, resolveContextRelPath, resolveEffectiveGates } from "../loader.ts";
+import type { LoadedProject, SddContext } from "../types.ts";
+import { computeStageArtifactSha } from "./reliability.ts";
+import type { FactoryAction } from "./types.ts";
+
+export function persistContext(rootDir: string, context: SddContext, contextRelPath = ".sdd/context.yaml"): void {
+  context.stage.updated_at = new Date().toISOString();
+  const fullPath = path.join(rootDir, contextRelPath);
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(fullPath, Bun.YAML.stringify(context, null, 2), "utf8");
+}
+
+function gateNeedsHumanPause(
+  project: LoadedProject,
+  gateId: string,
+): { pause: boolean; escalatedBy: string[]; requiredApprovers: string[] } {
+  const effective = resolveEffectiveGates(project.config, project.context, project.activePacks);
+  const eff = effective[gateId];
+  const currentStatus = project.context.gates[gateId]?.status ?? "pending";
+
+  if (!eff || eff.mode === "disabled") {
+    return { pause: false, escalatedBy: [], requiredApprovers: [] };
+  }
+  if (eff.mode === "auto") {
+    return { pause: false, escalatedBy: eff.escalatedBy, requiredApprovers: eff.requiredApprovers };
+  }
+  // mode === "human"
+  if (currentStatus === "approved" || currentStatus === "skipped") {
+    return { pause: false, escalatedBy: eff.escalatedBy, requiredApprovers: eff.requiredApprovers };
+  }
+  return { pause: true, escalatedBy: eff.escalatedBy, requiredApprovers: eff.requiredApprovers };
+}
+
+/**
+ * Pure deterministic next-action planner for the SDD Agent Factory.
+ * Guarantees acyclic progression and bounded Stage 5 <-> Stage 4 fix cycles.
+ */
+export function planNextFactoryAction(
+  project: LoadedProject,
+  fixCyclesUsed = 0,
+  maxFixCycles = project.config.factory?.max_fix_cycles ?? 3,
+  overrides?: {
+    reviewEveryPhase?: boolean;
+    qaMode?: "direct" | "human" | "agent-then-human";
+    autonomous?: boolean;
+  },
+): FactoryAction {
+  const ctx = project.context;
+  const stage = ctx.stage.current;
+  const reviewEveryPhase = overrides?.reviewEveryPhase ?? Boolean(project.config.factory?.review_every_phase);
+  const autonomous = overrides?.autonomous ?? Boolean(project.config.factory?.autonomous);
+  const rawQaMode = overrides?.qaMode ?? project.config.factory?.qa_mode ?? "direct";
+  const qaMode = autonomous && rawQaMode === "human" ? "agent-then-human" : rawQaMode;
+
+  if (stage === "done" || ctx.stage.status === "completed") {
+    return { kind: "DONE" };
+  }
+
+  // Stage 0: Discovery (+ optional Cross-Driver Phase Review & Gate 1)
+  if (stage === "prep" || stage === "discovery") {
+    if (ctx.checks?.explainer?.status !== "pass") {
+      return { kind: "RUN_STAGE", stage: "discovery", role: "explainer" };
+    }
+    if (reviewEveryPhase && ctx.phase_reviews?.discovery?.status !== "pass") {
+      return { kind: "RUN_PHASE_REVIEW", stage: "discovery", role: "stage_reviewer" };
+    }
+    if (reviewEveryPhase || "gate_1_discovery" in (ctx.gates ?? {})) {
+      const g1 = gateNeedsHumanPause(project, "gate_1_discovery");
+      if (g1.pause) {
+        return {
+          kind: "PAUSE_FOR_GATE",
+          gateId: "gate_1_discovery",
+          stage: "discovery",
+          escalatedBy: g1.escalatedBy,
+          requiredApprovers: g1.requiredApprovers,
+        };
+      }
+    }
+    // Ready to move to requirements
+    const openQs = (ctx.discovery?.open_questions ?? [])
+      .filter((q) => q.status === "open")
+      .map((q) => ({ id: q.id, topic: q.topic, question: q.question }));
+    if (qaMode === "human" && openQs.length > 0) {
+      return { kind: "PAUSE_FOR_ANSWERS", stage: "requirements", openQuestions: openQs };
+    }
+    if (qaMode === "agent-then-human" && openQs.length > 0) {
+      return { kind: "RUN_ANSWERER", stage: "requirements", openQuestions: openQs, role: "answerer" };
+    }
+    return { kind: "RUN_STAGE", stage: "requirements", role: "interviewer" };
+  }
+
+  // Stage 1: Requirements (Two-Step Q&A Loop + Optional Phase Review + Gate 2)
+  if (stage === "requirements") {
+    const openQs = (ctx.discovery?.open_questions ?? [])
+      .filter((q) => q.status === "open")
+      .map((q) => ({ id: q.id, topic: q.topic, question: q.question }));
+
+    if (qaMode === "human" && openQs.length > 0) {
+      return { kind: "PAUSE_FOR_ANSWERS", stage: "requirements", openQuestions: openQs };
+    }
+    if (qaMode === "agent-then-human" && openQs.length > 0) {
+      return { kind: "RUN_ANSWERER", stage: "requirements", openQuestions: openQs, role: "answerer" };
+    }
+    if (ctx.checks?.interviewer?.status !== "pass") {
+      return { kind: "RUN_STAGE", stage: "requirements", role: "interviewer" };
+    }
+    if (reviewEveryPhase && ctx.phase_reviews?.requirements?.status !== "pass") {
+      return { kind: "RUN_PHASE_REVIEW", stage: "requirements", role: "stage_reviewer" };
+    }
+    const g2 = gateNeedsHumanPause(project, "gate_2_requirements");
+    if (g2.pause) {
+      return {
+        kind: "PAUSE_FOR_GATE",
+        gateId: "gate_2_requirements",
+        stage: "requirements",
+        escalatedBy: g2.escalatedBy,
+        requiredApprovers: g2.requiredApprovers,
+      };
+    }
+    return { kind: "RUN_STAGE", stage: "specification", role: "spec_author" };
+  }
+
+  // Stage 2: Specification (+ Optional Phase Review + Gate 3)
+  if (stage === "specification") {
+    if (ctx.checks?.spec?.status !== "pass") {
+      return { kind: "RUN_STAGE", stage: "specification", role: "spec_author" };
+    }
+    if (reviewEveryPhase && ctx.phase_reviews?.specification?.status !== "pass") {
+      return { kind: "RUN_PHASE_REVIEW", stage: "specification", role: "stage_reviewer" };
+    }
+    const g3 = gateNeedsHumanPause(project, "gate_3_spec");
+    if (g3.pause) {
+      return {
+        kind: "PAUSE_FOR_GATE",
+        gateId: "gate_3_spec",
+        stage: "specification",
+        escalatedBy: g3.escalatedBy,
+        requiredApprovers: g3.requiredApprovers,
+      };
+    }
+    return { kind: "RUN_STAGE", stage: "planning", role: "planner" };
+  }
+
+  // Stage 3: Planning (+ Optional Phase Review + Gate 4)
+  if (stage === "planning") {
+    if (ctx.checks?.planner?.status !== "pass") {
+      return { kind: "RUN_STAGE", stage: "planning", role: "planner" };
+    }
+    if (reviewEveryPhase && ctx.phase_reviews?.planning?.status !== "pass") {
+      return { kind: "RUN_PHASE_REVIEW", stage: "planning", role: "stage_reviewer" };
+    }
+    const g4 = gateNeedsHumanPause(project, "gate_4_plan");
+    if (g4.pause) {
+      return {
+        kind: "PAUSE_FOR_GATE",
+        gateId: "gate_4_plan",
+        stage: "planning",
+        escalatedBy: g4.escalatedBy,
+        requiredApprovers: g4.requiredApprovers,
+      };
+    }
+    // Fall through to Stage 4 ready wave computation
+    const dag = computeTaskWaves(ctx.tasks ?? []);
+    if (!dag.valid) {
+      return { kind: "BLOCKED", stage: "planning", reason: `Invalid task DAG: ${dag.errors.join("; ")}` };
+    }
+    const doneIds = new Set((ctx.tasks ?? []).filter((t) => t.status === "done").map((t) => t.id));
+    const readyWave = (ctx.tasks ?? []).filter(
+      (t) => t.status !== "done" && (t.blocked_by ?? []).every((dep) => doneIds.has(dep)),
+    );
+    if (readyWave.length > 0) {
+      return { kind: "RUN_WAVE_TASKS", waveIndex: 1, tasks: readyWave, role: "implementer" };
+    }
+    return { kind: "RUN_TWO_AXIS_REVIEW", cycle: fixCyclesUsed + 1, roles: ["reviewer_standards", "reviewer_spec"] };
+  }
+
+  // Stage 4: Implementation (DAG Wave Fan-Out)
+  if (stage === "implementation") {
+    const g3 = gateNeedsHumanPause(project, "gate_3_spec");
+    if (g3.pause) {
+      return {
+        kind: "PAUSE_FOR_GATE",
+        gateId: "gate_3_spec",
+        stage: "specification",
+        escalatedBy: g3.escalatedBy,
+        requiredApprovers: g3.requiredApprovers,
+      };
+    }
+    const g4 = gateNeedsHumanPause(project, "gate_4_plan");
+    if (g4.pause) {
+      return {
+        kind: "PAUSE_FOR_GATE",
+        gateId: "gate_4_plan",
+        stage: "planning",
+        escalatedBy: g4.escalatedBy,
+        requiredApprovers: g4.requiredApprovers,
+      };
+    }
+
+    const dag = computeTaskWaves(ctx.tasks ?? []);
+    if (!dag.valid) {
+      return { kind: "BLOCKED", stage: "implementation", reason: `Invalid task DAG: ${dag.errors.join("; ")}` };
+    }
+
+    const doneIds = new Set((ctx.tasks ?? []).filter((t) => t.status === "done").map((t) => t.id));
+    const remaining = (ctx.tasks ?? []).filter((t) => t.status !== "done");
+    if (remaining.length > 0) {
+      const readyWave = remaining.filter((t) => (t.blocked_by ?? []).every((dep) => doneIds.has(dep)));
+      if (readyWave.length === 0) {
+        return { kind: "BLOCKED", stage: "implementation", reason: "No ready tasks left in DAG frontier." };
+      }
+      // Compute wave number for observability
+      const waveIdx =
+        dag.waves.findIndex((w) => w.some((wt) => readyWave.some((rt) => rt.id === wt.id))) + 1 || 1;
+      return { kind: "RUN_WAVE_TASKS", waveIndex: waveIdx, tasks: readyWave, role: "implementer" };
+    }
+
+    return { kind: "RUN_TWO_AXIS_REVIEW", cycle: fixCyclesUsed + 1, roles: ["reviewer_standards", "reviewer_spec"] };
+  }
+
+  // Stage 5: Validation (Parallel 2-Axis Review + Bounded Fix Loop + Gate 5)
+  if (stage === "validation") {
+    const openBlocking = (ctx.issues ?? []).filter((i) => i.severity === "blocking" && i.status === "open");
+    if (openBlocking.length > 0) {
+      if (fixCyclesUsed >= maxFixCycles) {
+        return {
+          kind: "BLOCKED",
+          stage: "validation",
+          reason: `Circuit breaker tripped: ${openBlocking.length} blocking issue(s) remain after ${fixCyclesUsed}/${maxFixCycles} fix cycle(s).`,
+        };
+      }
+      return {
+        kind: "RUN_FIX_CYCLE",
+        cycle: fixCyclesUsed + 1,
+        blockingIssues: openBlocking,
+        role: "implementer",
+      };
+    }
+
+    if (ctx.stage.status !== "awaiting_gate" && ctx.stage.status !== "approved") {
+      return { kind: "RUN_TWO_AXIS_REVIEW", cycle: fixCyclesUsed + 1, roles: ["reviewer_standards", "reviewer_spec"] };
+    }
+
+    const g5 = gateNeedsHumanPause(project, "gate_5_review");
+    if (g5.pause) {
+      return {
+        kind: "PAUSE_FOR_GATE",
+        gateId: "gate_5_review",
+        stage: "validation",
+        escalatedBy: g5.escalatedBy,
+        requiredApprovers: g5.requiredApprovers,
+      };
+    }
+    return { kind: "RUN_STAGE", stage: "runtime_verify", role: "verifier" };
+  }
+
+  // Stage 6: Runtime Verification & Gate 6 Promotion
+  if (stage === "runtime_verify") {
+    if (ctx.stage.status !== "awaiting_gate" && ctx.stage.status !== "approved") {
+      return { kind: "RUN_STAGE", stage: "runtime_verify", role: "verifier" };
+    }
+    const g6 = gateNeedsHumanPause(project, "gate_6_promote");
+    if (g6.pause) {
+      return {
+        kind: "PAUSE_FOR_GATE",
+        gateId: "gate_6_promote",
+        stage: "runtime_verify",
+        escalatedBy: g6.escalatedBy,
+        requiredApprovers: g6.requiredApprovers,
+      };
+    }
+    return { kind: "DONE" };
+  }
+
+  return { kind: "BLOCKED", stage, reason: `Unknown SDD stage '${stage}'` };
+}
+
+/**
+ * Records a human gate approval in `.sdd/context.yaml` so `sdd factory resume` can advance.
+ */
+export function approveGate(
+  rootDir: string,
+  gateId: string,
+  actor = "human-approver",
+  notes = "Approved via sdd factory resume",
+  initiativeId?: string,
+): SddContext {
+  const project = loadProject(rootDir, { initiativeId });
+  const ctx = project.context;
+  const now = new Date().toISOString();
+
+  if (!ctx.gates[gateId]) {
+    ctx.gates[gateId] = { mode: "human", status: "approved", escalated_by: null, approvers: [] };
+  }
+  ctx.gates[gateId].status = "approved";
+  ctx.gates[gateId].artifact_sha = computeStageArtifactSha(rootDir, project, gateId);
+  ctx.gates[gateId].invalidated_reason = null;
+
+  if (ctx.gates[gateId].approvers && ctx.gates[gateId].approvers!.length > 0) {
+    for (const a of ctx.gates[gateId].approvers!) {
+      a.status = "approved";
+      a.actor = a.actor ?? actor;
+      a.signed_at = a.signed_at ?? now;
+      a.notes = a.notes ?? notes;
+    }
+  } else {
+    ctx.gates[gateId].approvers = [{ role: "approver", actor, status: "approved", signed_at: now, notes }];
+  }
+
+  persistContext(rootDir, ctx, resolveContextRelPath(initiativeId));
+  return ctx;
+}
+
+/**
+ * Records human (or external) answers to open_questions in `.sdd/context.yaml`,
+ * appending each answer as a confirmed decision and marking the question resolved.
+ */
+export function recordHumanAnswers(
+  rootDir: string,
+  answersByQuestionId: Record<string, string>,
+  options?: { actor?: string; initiativeId?: string },
+): {
+  resolvedIds: string[];
+  remainingOpen: number;
+  interviewerGateOk: boolean;
+  interviewerFailures: string[];
+  context: SddContext;
+} {
+  const actor = options?.actor ?? "human";
+  const project = loadProject(rootDir, { initiativeId: options?.initiativeId });
+  const ctx = project.context;
+  const now = new Date().toISOString();
+  const resolvedIds: string[] = [];
+
+  ctx.decisions = ctx.decisions ?? [];
+  let nextDecisionNum = ctx.decisions.length + 1;
+
+  for (const q of ctx.discovery?.open_questions ?? []) {
+    const answer = answersByQuestionId[q.id];
+    if (!answer || !answer.trim()) continue;
+    q.status = "resolved";
+    const decId = `D-${String(nextDecisionNum++).padStart(2, "0")}`;
+    ctx.decisions.push({
+      id: decId,
+      topic: q.topic ?? "general",
+      decision: answer.trim(),
+      rationale: `Answered ${q.id}: ${q.question}`,
+      status: "confirmed",
+      confirmed_by: actor,
+      confirmed_at: now,
+      adr_ref: null,
+    });
+    resolvedIds.push(q.id);
+  }
+
+  const remainingOpen = (ctx.discovery?.open_questions ?? []).filter((q) => q.status === "open").length;
+  ctx.stage.current = "requirements";
+
+  let interviewerGateOk = false;
+  let interviewerFailures: string[] = [];
+  if (remainingOpen === 0) {
+    const check = evaluateStageGate(project, "interviewer", { verifyOutputFilesOnDisk: false });
+    interviewerGateOk = check.ok;
+    interviewerFailures = check.failures;
+    ctx.checks = ctx.checks ?? {};
+    ctx.checks.interviewer = {
+      status: check.ok ? "pass" : "fail",
+      ran_at: now,
+      failures: check.failures,
+    };
+    ctx.stage.status = check.ok ? "awaiting_gate" : "check_failed";
+  } else {
+    ctx.stage.status = "awaiting_answers";
+  }
+
+  if (resolvedIds.length > 0) {
+    try {
+      syncAdrsFromContext(project, { backfillContextRefs: true });
+    } catch {
+      // Non-blocking ADR sync when recording human answers
+    }
+  }
+  persistContext(rootDir, ctx, resolveContextRelPath(options?.initiativeId));
+
+  return { resolvedIds, remainingOpen, interviewerGateOk, interviewerFailures, context: ctx };
+}

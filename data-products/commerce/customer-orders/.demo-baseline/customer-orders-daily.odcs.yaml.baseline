@@ -1,0 +1,128 @@
+# Open Data Contract Standard (ODCS v3.1.0) — Local Customer Orders Daily Mart
+apiVersion: "v3.1.0"
+kind: "DataContract"
+id: "odcs-customer-orders-local-001"
+name: "mart_customer_orders_daily"
+version: "1.0.0"
+status: "active"
+domain: "commerce"
+dataProduct: "customer-orders-local-v1"
+
+description:
+  purpose: "Column-level technical schema, PII classification, transformation lineage, and executable data quality contract for mart_customer_orders_daily."
+  limitations: "Amounts are integer cents in UTC; no multi-currency FX conversion in v1."
+  usage: "Query by order_date_utc partition; join customers via customer_id or salted SHA-256 customer_email_hash."
+
+servers:
+  - server: "SQLite"
+    type: "sqlite"
+    environment: "local"
+    location: "data/warehouse.sqlite"
+    description: "Zero-MCP local SQLite warehouse hosting mart_customer_orders_daily."
+
+schema:
+  - name: "mart_customer_orders_daily"
+    logicalType: "object"
+    physicalType: "table"
+    physicalName: "mart_customer_orders_daily"
+    description: "Deduplicated daily customer orders mart at 1-row-per-order_id grain."
+    properties:
+      - name: "order_id"
+        logicalType: "string"
+        physicalType: "TEXT"
+        primaryKey: true
+        primaryKeyPosition: 1
+        required: true
+        unique: true
+        classification: "internal"
+        criticalDataElement: true
+        description: "Primary key identifying each unique order."
+      - name: "order_date_utc"
+        logicalType: "date"
+        physicalType: "TEXT"
+        required: true
+        partitioned: true
+        classification: "internal"
+        description: "UTC partition date (YYYY-MM-DD)."
+      - name: "customer_id"
+        logicalType: "string"
+        physicalType: "TEXT"
+        required: true
+        classification: "internal"
+        description: "Customer identifier retained even for orphan orders via LEFT JOIN."
+      - name: "customer_email_hash"
+        logicalType: "string"
+        physicalType: "TEXT"
+        required: false
+        classification: "internal"
+        transformLogic: "SHA256(salt || ':' || LOWER(TRIM(raw_customers.customer_email)))"
+        description: "Salted SHA-256 hash of customer email (NULL for orphan orders); raw email & phone excluded."
+      - name: "segment"
+        logicalType: "string"
+        physicalType: "TEXT"
+        required: true
+        classification: "internal"
+        transformLogic: "COALESCE(stg_customers_dedup.segment, 'unknown')"
+        description: "Customer segment from latest deduplicated snapshot ('unknown' for orphan orders)."
+      - name: "gross_cents"
+        logicalType: "integer"
+        physicalType: "INTEGER"
+        required: true
+        classification: "internal"
+        transformLogic: "COALESCE(raw_orders.gross_cents, 0)"
+        description: "Gross order value in integer cents."
+      - name: "discount_cents"
+        logicalType: "integer"
+        physicalType: "INTEGER"
+        required: true
+        classification: "internal"
+        transformLogic: "COALESCE(raw_orders.discount_cents, 0)"
+        description: "Discount in integer cents with NULL guard."
+      - name: "net_revenue_cents"
+        logicalType: "integer"
+        physicalType: "INTEGER"
+        required: true
+        classification: "internal"
+        criticalDataElement: true
+        transformLogic: "MAX(0, COALESCE(gross_cents, 0) - COALESCE(discount_cents, 0))"
+        description: "Non-negative net order revenue in integer cents."
+
+quality:
+  - type: "library"
+    dimension: "completeness"
+    metric: "rowCountMatch"
+    mustBe: 0
+    severity: "error"
+    arguments:
+      source: "raw_orders"
+  - type: "library"
+    dimension: "uniqueness"
+    metric: "duplicateValues"
+    mustBe: 0
+    severity: "error"
+    arguments:
+      property: "order_id"
+  - type: "sql"
+    dimension: "validity"
+    query: "SELECT COUNT(*) FROM mart_customer_orders_daily WHERE order_id IS NULL OR net_revenue_cents < 0 OR discount_cents IS NULL"
+    mustBe: 0
+    severity: "error"
+
+slaProperties:
+  - property: "availability"
+    value: 99.5
+    unit: "percent"
+  - property: "batch_runtime"
+    value: 5000
+    unit: "milliseconds"
+
+team:
+  - username: "data-product-owner@company.internal"
+    role: "Data Product Owner"
+  - username: "data-steward@company.internal"
+    role: "Data Steward"
+
+roles:
+  - role: "analytics_reader"
+    access: "read"
+    firstLevelApprovers: "Data Product Owner"

@@ -1,0 +1,59 @@
+id: "kiro"
+name: "Kiro (.kiro) Spec Engine Adapter"
+version: "0.1.0"
+
+layout:
+  root: ".kiro"
+  steering_dir: ".kiro/steering"
+  steering_files:
+    product: ".kiro/steering/product.md"
+    tech: ".kiro/steering/tech.md"
+    structure: ".kiro/steering/structure.md"
+  specs_dir: ".kiro/specs/{initiative_id}"
+  requirements: ".kiro/specs/{initiative_id}/requirements.md"
+  bugfix: ".kiro/specs/{initiative_id}/bugfix.md"
+  design: ".kiro/specs/{initiative_id}/design.md"
+  tasks: ".kiro/specs/{initiative_id}/tasks.md"
+
+format_rules:
+  requirements_notation: "EARS" # WHEN [condition] THE SYSTEM SHALL [behavior]
+  ears_patterns:
+    - "Ubiquitous: THE SYSTEM SHALL <response>"
+    - "Event-driven: WHEN <trigger> THE SYSTEM SHALL <response>"
+    - "State-driven: WHILE <state> THE SYSTEM SHALL <response>"
+    - "Unwanted: IF <condition> THEN THE SYSTEM SHALL <response>"
+    - "Optional: WHERE <feature> THE SYSTEM SHALL <response>"
+  steering_frontmatter_inclusion: ["always", "fileMatch", "manual", "auto"]
+  task_wave_execution: true # Groups independent DAG frontier tasks into concurrent waves
+
+command_map:
+  sdd-start: "Initialize .kiro/steering/*"
+  sdd-spec: "Generate .kiro/specs/<id>/requirements.md (EARS) + design.md"
+  sdd-planner: "Generate .kiro/specs/<id>/tasks.md (dependency waves)"
+  sdd-code: "Execute Kiro spec tasks by wave"
+
+sync:
+  canonical_to_engine:
+    - source: ".sdd/constitution.md"
+      target: ".kiro/steering/tech.md"
+      frontmatter: { inclusion: "always" }
+    - source: ".sdd/glossary.md"
+      target: ".kiro/steering/product.md"
+      frontmatter: { inclusion: "always" }
+    - source: ".sdd/specs/{module}/spec.md#requirements"
+      target: ".kiro/specs/{initiative_id}/requirements.md"
+      transform: "format_as_ears"
+    - source: ".sdd/specs/{module}/design.md"
+      target: ".kiro/specs/{initiative_id}/design.md"
+    - source: ".sdd/specs/{module}/tasks.md"
+      target: ".kiro/specs/{initiative_id}/tasks.md"
+      transform: "group_dag_into_waves"
+  engine_to_canonical:
+    parse_ears_clauses: true
+    parse_task_checkboxes: true
+    update_context_yaml_tasks: true
+
+change_tiers:
+  amendment: "Use bugfix.md or targeted EARS clause update; re-run affected task wave"
+  partial_rerun: "Update requirements.md + design.md section; regenerate affected tasks.md waves"
+  full_rerun: "Refresh .kiro/steering/* + create new .kiro/specs/<id>/ directory"

@@ -1,0 +1,11 @@
+# Technical Design: Customer Orders Daily Mart (Local SQLite Demo)
+
+## Architecture & Module Boundaries
+- **Staging seam (`deduplicateCustomers`)**: Reads `raw_customers`, retains latest `updated_at` per `customer_id`, computes salted SHA-256 `customer_email_hash`, drops `customer_phone`, and materializes `stg_customers_dedup`.
+- **Mart seam (`buildCustomerOrdersDaily`)**: Joins `raw_orders` (`LEFT JOIN stg_customers_dedup`) for a parameterized `runDateUtc`, applies `COALESCE(discount_cents, 0)` and `MAX(0, gross_cents - discount_cents)`, and upserts via SQLite `INSERT ... ON CONFLICT(order_id) DO UPDATE` (idempotent `MERGE`).
+- **Verification seam (`reconcileMart`)**: Executes 6 read-only checks against `mart_customer_orders_daily` and logs evidence to `.sdd/audit/customer-orders-local.tsv`.
+
+## Public Testing Seams
+1. `deduplicateCustomers(db, salt)` — catches duplicate customer snapshots and raw PII leakage.
+2. `buildCustomerOrdersDaily(db, runDateUtc, salt)` — catches orphan order drops, NULL revenue bugs, and non-idempotent retries.
+3. `reconcileMart(db, runDateUtc, durationMs)` — verifies all 6 live Stage 6 checks against actual materialized rows.

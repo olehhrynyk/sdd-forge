@@ -1,0 +1,217 @@
+{
+  "runId": "factory-1797013374729",
+  "initiativeId": null,
+  "updated_at": "2026-12-11T18:29:28.798Z",
+  "totalUsage": {
+    "inputTokens": 1970,
+    "outputTokens": 13036,
+    "cacheReadTokens": 627414,
+    "totalTokens": 642420,
+    "costUsd": 0.450035,
+    "source": "cli"
+  },
+  "timeline": [
+    {
+      "timestamp": "2026-12-11T18:24:35.864Z",
+      "step": 1,
+      "action": "REVIEW_STANDARDS(cycle=1)",
+      "role": "reviewer_standards",
+      "model": "gpt-5.4",
+      "verdict": "FAIL",
+      "durationMs": 95498,
+      "usage": {
+        "inputTokens": 274,
+        "outputTokens": 696,
+        "cacheReadTokens": 0,
+        "totalTokens": 970,
+        "costUsd": 0.011125,
+        "source": "estimated"
+      },
+      "summary": "Four blocking standards defects: fallback salt, raw PII fixtures, private-trigger test coupling, and unchecked any casts."
+    },
+    {
+      "timestamp": "2026-12-11T18:24:35.864Z",
+      "step": 1,
+      "action": "REVIEW_SPEC(cycle=1)",
+      "role": "reviewer_spec",
+      "model": "gpt-5.4",
+      "verdict": "FAIL",
+      "durationMs": 100457,
+      "usage": {
+        "inputTokens": 269,
+        "outputTokens": 520,
+        "cacheReadTokens": 0,
+        "totalTokens": 789,
+        "costUsd": 0.008473,
+        "source": "estimated"
+      },
+      "summary": "REQ-13 failure-path reporting and REQ-15 audit coverage are incomplete."
+    },
+    {
+      "timestamp": "2026-12-11T18:25:35.487Z",
+      "step": 2,
+      "action": "FIX_CYCLE(1/3)",
+      "role": "implementer",
+      "model": "sonnet",
+      "verdict": "PASS",
+      "durationMs": 59480,
+      "usage": {
+        "inputTokens": 22,
+        "outputTokens": 8517,
+        "cacheReadTokens": 511679,
+        "totalTokens": 520218,
+        "costUsd": 0.287501,
+        "source": "cli"
+      },
+      "summary": "All 6 blocking issues are fixed, and `bun scripts/test-audited.ts` passes: 57 pass, 0 fail across 6 files. That run appended its own PASS row to `.sdd/audit/customer-orders-local.tsv`.\n\nTwo checks I didn't complete:\n- **Fail-fast salt.** I ran `env -u CUSTOMER_EMAIL_SALT bun scripts/run-demo.ts`. It exited 1, but at the existing `src/pipeline.ts` guard, which comes before the new salt check, so the salt message itself was never exercised.\n- **Type check.** `bunx tsc --noEmit` can't run here because the project has no `tsconfig.json`. The new types in `scripts/demo-factory.ts` are unchecked.\n\n1"
+    },
+    {
+      "timestamp": "2026-12-11T18:26:38.733Z",
+      "step": 3,
+      "action": "REVIEW_STANDARDS(cycle=2)",
+      "role": "reviewer_standards",
+      "model": "gpt-5.4",
+      "verdict": "FAIL",
+      "durationMs": 63230,
+      "usage": {
+        "inputTokens": 284,
+        "outputTokens": 313,
+        "cacheReadTokens": 0,
+        "totalTokens": 597,
+        "costUsd": 0.005405,
+        "source": "estimated"
+      },
+      "summary": "Five prior standards blockers are resolved, but REV-4 remains incomplete because factory/demo orchestration still uses unchecked any types."
+    },
+    {
+      "timestamp": "2026-12-11T18:26:38.733Z",
+      "step": 3,
+      "action": "REVIEW_SPEC(cycle=2)",
+      "role": "reviewer_spec",
+      "model": "gpt-5.4",
+      "verdict": "PASS",
+      "durationMs": 53553,
+      "usage": {
+        "inputTokens": 279,
+        "outputTokens": 256,
+        "cacheReadTokens": 0,
+        "totalTokens": 535,
+        "costUsd": 0.004538,
+        "source": "estimated"
+      },
+      "summary": "All previously raised Axis B blockers are resolved with no spec-fidelity regressions found across src/, tests/, or scripts/."
+    },
+    {
+      "timestamp": "2026-12-11T18:26:55.510Z",
+      "step": 4,
+      "action": "FIX_CYCLE(2/3)",
+      "role": "implementer",
+      "model": "sonnet",
+      "verdict": "PASS",
+      "durationMs": 16636,
+      "usage": {
+        "inputTokens": 8,
+        "outputTokens": 1913,
+        "cacheReadTokens": 115735,
+        "totalTokens": 117656,
+        "costUsd": 0.118592,
+        "source": "cli"
+      },
+      "summary": "I fixed the blocking issue in REV-4: the remaining `any` casts in `scripts/demo-change.ts` and `scripts/demo-factory-changes.ts` are gone. `bun test` passes, but I couldn't type-check the changes.\n\n**Changes**\n- **`scripts/demo-change.ts`:** I added `DemoTask` and `DemoContext` interfaces. Both `ctx` casts now use `DemoContext` instead of `Record<string, any>`, and the `(t: any)` filter callback is now `(t)`. The cited line was 123, and I also fixed the second `Record<string, any>` cast at line 248.\n- **`scripts/demo-factory-changes.ts`:** I added a `WorkerBrief` interface (`stage`, `taskId?`,"
+    },
+    {
+      "timestamp": "2026-12-11T18:28:06.813Z",
+      "step": 5,
+      "action": "REVIEW_STANDARDS(cycle=3)",
+      "role": "reviewer_standards",
+      "model": "gpt-5.4",
+      "verdict": "PASS",
+      "durationMs": 71288,
+      "usage": {
+        "inputTokens": 284,
+        "outputTokens": 270,
+        "cacheReadTokens": 0,
+        "totalTokens": 554,
+        "costUsd": 0.00476,
+        "source": "estimated"
+      },
+      "summary": "All previously blocking standards findings are fully resolved with no targeted regressions across src/, tests/, or scripts/."
+    },
+    {
+      "timestamp": "2026-12-11T18:28:06.813Z",
+      "step": 5,
+      "action": "REVIEW_SPEC(cycle=3)",
+      "role": "reviewer_spec",
+      "model": "gpt-5.4",
+      "verdict": "PASS",
+      "durationMs": 68189,
+      "usage": {
+        "inputTokens": 279,
+        "outputTokens": 248,
+        "cacheReadTokens": 0,
+        "totalTokens": 527,
+        "costUsd": 0.004418,
+        "source": "estimated"
+      },
+      "summary": "All prior Axis B blockers remain fully resolved, with no spec-fidelity regressions in src/, tests/, or scripts/."
+    },
+    {
+      "timestamp": "2026-12-11T18:28:06.888Z",
+      "step": 6,
+      "action": "AUTO_APPROVE_GATE(gate_5_review)",
+      "role": "autonomous_gate",
+      "model": "deterministic",
+      "verdict": "PASS",
+      "durationMs": 0,
+      "summary": "Auto-approved gate_5_review in autonomous mode"
+    },
+    {
+      "timestamp": "2026-12-11T18:29:28.202Z",
+      "step": 7,
+      "action": "RUN_STAGE(runtime_verify)",
+      "role": "verifier",
+      "model": "gpt-5.4",
+      "verdict": "PASS",
+      "durationMs": 81300,
+      "usage": {
+        "inputTokens": 271,
+        "outputTokens": 303,
+        "cacheReadTokens": 0,
+        "totalTokens": 574,
+        "costUsd": 0.005223,
+        "source": "estimated"
+      },
+      "summary": "All tests, two-date pipeline runs, idempotency checks, reconciliation checks, and SDD contract checks passed; Gate 6 awaits human promotion approval."
+    },
+    {
+      "timestamp": "2026-12-11T18:29:28.353Z",
+      "step": 8,
+      "action": "AUTO_APPROVE_GATE(gate_6_promote)",
+      "role": "autonomous_gate",
+      "model": "deterministic",
+      "verdict": "PASS",
+      "durationMs": 0,
+      "summary": "Auto-approved gate_6_promote in autonomous mode"
+    },
+    {
+      "timestamp": "2026-12-11T18:29:28.362Z",
+      "step": 8,
+      "action": "GENERATE_ARCHITECTURE_DOCS",
+      "role": "docs_generator",
+      "model": "deterministic",
+      "verdict": "PASS",
+      "durationMs": 0,
+      "summary": "Generated docs/SOLUTION-ARCHITECTURE.md + 6 ADR(s) in .sdd/adr/"
+    },
+    {
+      "timestamp": "2026-12-11T18:29:28.798Z",
+      "step": 9,
+      "action": "MERGE_PR(PR-1)",
+      "role": "vcs[local-git]",
+      "model": "deterministic",
+      "verdict": "PASS",
+      "durationMs": 0,
+      "summary": "Merged sdd/customer-orders-local into main (6122445)"
+    }
+  ]
+}

@@ -1,0 +1,98 @@
+version: 0.1.0
+project: 
+  id: customer-orders-local
+  name: Local Customer Orders Data Product (SQLite Demo)
+  type: data-product
+  issue_tracker: 
+    kind: local
+    config: 
+      local_dir: .sdd/tickets
+governance: 
+  profile: strict
+  doubt_driven: 
+    enabled: true
+    max_cycles: 3
+    triggers: 
+      - pii_detected
+      - schema_migration
+      - irreversible_operation
+domain_packs: 
+  - id: data-engineering
+    path: ../../../skills/packs/data-engineering/pack.yaml
+    enabled: true
+    options: 
+      enforce_pii_steward_gate: true
+      require_idempotent_writes: true
+stack: 
+  runtimes: all
+  spec_engines: all
+  factory: headless
+  prune_unselected: true
+factory: 
+  driver: mock
+  preset: demo
+  runner: local
+  max_parallel_workers: 3
+  worktree_isolation: true
+  max_fix_cycles: 3
+  review_every_phase: false
+  qa_mode: direct
+  vcs: 
+    provider: local-git
+    transport: cli
+    mcp_server: sdd_git_pr
+    base_branch: main
+    branch_prefix: sdd/
+    merge_strategy: merge
+    auto_merge_on_approve: true
+    prs_dir: .sdd/prs
+  budgets: 
+    max_wall_minutes: 60
+    per_worker_timeout_ms: 600000
+context_graph: 
+  provider: codegraph
+  scope: data-product
+  auto_refresh: true
+  fallback_to_builtin: true
+adapters: 
+  runtimes: 
+    - id: claude-code
+      enabled: true
+      adapter_spec: ../../../adapters/runtimes/claude-code.yaml
+    - id: codex
+      enabled: true
+      adapter_spec: ../../../adapters/runtimes/codex.yaml
+  spec_engine: 
+    id: openspec
+    sync_mode: canonical-primary
+    adapter_spec: ../../../adapters/spec-engines/openspec.yaml
+    emit_also: 
+      - github-speckit
+      - kiro
+model_policy: 
+  default_tier: balanced
+  roles: 
+    explainer: 
+      tier: balanced
+      effort: medium
+    interviewer: 
+      tier: reasoning
+      effort: high
+    spec_author: 
+      tier: reasoning
+      effort: high
+    planner: 
+      tier: reasoning
+      effort: high
+    implementer: 
+      tier: balanced
+      effort: medium
+    reviewer_standards: 
+      tier: balanced
+      effort: high
+    reviewer_spec: 
+      tier: reasoning
+      effort: high
+    adversarial_critic: 
+      tier: panel
+      effort: xhigh

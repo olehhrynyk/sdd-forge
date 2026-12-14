@@ -1,0 +1,30 @@
+# Dependencies & OS artifacts
+node_modules/
+.DS_Store
+*.log
+
+# Secrets & environment files (keep .env.example templates)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Ephemeral SDD Factory worktrees & local code-graph caches
+.sdd/worktrees/
+**/.sdd/worktrees/
+.codegraph/
+**/.codegraph/
+.graphify/
+**/.graphify/
+.sdd/cache/
+**/.sdd/cache/
+.sdd/graph/
+**/.sdd/graph/
+
+# Temporary SQLite journal/WAL files
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm

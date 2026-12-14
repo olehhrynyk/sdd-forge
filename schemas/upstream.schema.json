@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sdd-framework.dev/schemas/upstream.schema.json",
+  "title": "SDD Upstream Skill Pin & Sync Manifest (.sdd/upstream.yaml)",
+  "type": "object",
+  "required": ["version", "destination_root", "sources"],
+  "properties": {
+    "version": { "type": "string" },
+    "destination_root": { "type": "string" },
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "repo", "commit"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+          "repo": { "type": "string" },
+          "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+          "license": { "type": "string" },
+          "sync_mode": { "type": "string", "enum": ["curated", "all"], "default": "curated" },
+          "skill_dirs": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Directories scanned for */SKILL.md when sync_mode is 'all' or --all-skills is passed"
+          },
+          "agent_dirs": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Directories scanned for *.md subagent definitions when sync_mode is 'all' or --all-skills is passed"
+          },
+          "exclude": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Skill names excluded during full-repo discovery"
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["source_path", "name"],
+              "properties": {
+                "source_path": { "type": "string" },
+                "name": { "type": "string" },
+                "stage_binding": { "type": "string" }
+              }
+            }
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["source_path", "target_path"],
+              "properties": {
+                "source_path": { "type": "string" },
+                "target_path": { "type": "string" },
+                "executable": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,92 @@
+version: "0.1.0"
+
+project:
+  id: "customer-orders-local"
+  name: "Local Customer Orders Data Product (SQLite Demo)"
+  type: "data-product"
+  issue_tracker:
+    kind: "local"
+    config:
+      local_dir: ".sdd/tickets"
+
+governance:
+  profile: "strict"
+  doubt_driven:
+    enabled: true
+    max_cycles: 3
+    triggers:
+      - "pii_detected"
+      - "schema_migration"
+      - "irreversible_operation"
+
+domain_packs:
+  - id: "data-engineering"
+    path: "../../../skills/packs/data-engineering/pack.yaml"
+    enabled: true
+    options:
+      enforce_pii_steward_gate: true
+      require_idempotent_writes: true
+
+# Selected generation stack (default: all runtimes/spec_engines, factory opt-in = "none").
+# Enable factory via config or `bun run sdd:stack -- --factory all`.
+stack:
+  runtimes: "all"       # "all" | ["claude-code"] | ["codex"]
+  spec_engines: "all"   # "all" | ["openspec"] | ["github-speckit"] | ["kiro"] | ["native-sdd"]
+  factory: "none"       # "none" (pure SDD) | "in-session" | "headless" | "all"
+  prune_unselected: true
+
+factory:
+  driver: "mock"
+  preset: "demo"        # "demo" (Sonnet/low effort + 10m timeout) | "prod" (Opus/high effort + 15m timeout)
+  runner: "local"       # "local" (default Bun orchestrator) | "kestra" | "symphony" | "all"
+  max_parallel_workers: 3
+  worktree_isolation: true
+  max_fix_cycles: 3
+  review_every_phase: false
+  qa_mode: "direct" # Override via --qa-mode human | agent-then-human
+  vcs:
+    provider: "local-git" # "disabled" | "local-git" | "github" | "gitlab"
+    transport: "cli"      # "cli" (local git / gh / glab) | "mcp" (uses sdd_git_pr or configured Git/GitHub/GitLab MCP)
+    mcp_server: "sdd_git_pr"
+    base_branch: "main"
+    branch_prefix: "sdd/"
+    merge_strategy: "merge" # "merge" | "squash" | "ff-only"
+    auto_merge_on_approve: true
+    prs_dir: ".sdd/prs"
+  budgets:
+    max_wall_minutes: 60
+    per_worker_timeout_ms: 600000
+
+context_graph:
+  provider: "codegraph"       # "codegraph" (default) | "graphify" | "builtin" | "none"
+  scope: "data-product"
+  auto_refresh: true
+  fallback_to_builtin: true   # gracefully uses bundled zero-dep Data Product graph MCP if CLI not installed
+
+adapters:
+  runtimes:
+    - id: "claude-code"
+      enabled: true
+      adapter_spec: "../../../adapters/runtimes/claude-code.yaml"
+    - id: "codex"
+      enabled: true
+      adapter_spec: "../../../adapters/runtimes/codex.yaml"
+  spec_engine:
+    id: "openspec"
+    sync_mode: "canonical-primary"
+    adapter_spec: "../../../adapters/spec-engines/openspec.yaml"
+    emit_also:
+      - "github-speckit"
+      - "kiro"
+
+model_policy:
+  default_tier: "balanced"
+  roles:
+    explainer: { tier: "balanced", effort: "medium" }
+    interviewer: { tier: "reasoning", effort: "high" }
+    spec_author: { tier: "reasoning", effort: "high" }
+    planner: { tier: "reasoning", effort: "high" }
+    implementer: { tier: "balanced", effort: "medium" }
+    reviewer_standards: { tier: "balanced", effort: "high" }
+    reviewer_spec: { tier: "reasoning", effort: "high" }
+    adversarial_critic: { tier: "panel", effort: "xhigh" }

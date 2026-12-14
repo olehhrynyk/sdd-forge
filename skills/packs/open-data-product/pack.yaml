@@ -1,0 +1,100 @@
+id: "open-data-product"
+name: "Open Data Product Specification (ODPS 4.0) Pack"
+version: "0.1.0"
+description: "Domain Pack implementing Linux Foundation / Bitol Open Data Product Specification (ODPS 4.0) & ODCS best practices across Technical, Business, Legal, and Ethical pillars."
+
+applies_to:
+  project_types: ["open-data-product", "data-product", "data-mesh-product", "marketplace-data"]
+  file_markers:
+    - "odps.yaml"
+    - "odps.yml"
+    - "data-product.yaml"
+    - "odcs.yaml"
+    - "contracts/odcs/"
+
+required_capabilities:
+  - "sdd_validator"
+  - "test_runner"
+  - "secret_scanner"
+
+stage_hooks:
+  prep:
+    skill: "sdd-odps-scan"
+    optional: true
+    outputs: ".sdd/scan-results/odps-surface.yaml"
+
+  discovery:
+    extract:
+      - "existing_odps_and_odcs_manifests"
+      - "output_ports_and_consumers"
+      - "data_holder_and_domain_ownership"
+      - "visibility_licensing_and_pii_classification"
+
+  requirements:
+    mandatory_topics:
+      - "product_identity_and_value_proposition"
+      - "visibility_and_lifecycle_status"
+      - "output_ports_and_access_protocol"
+      - "sla_objectives_and_dimensions"
+      - "data_quality_objectives_and_dimensions"
+      - "licensing_and_usage_restrictions"
+      - "pricing_or_internal_access_tiers"
+      - "pii_and_ethical_compliance"
+
+  specification:
+    required_sections:
+      - "Product Details & Ownership"
+      - "Output Ports & Data Access"
+      - "SLA Objectives"
+      - "Data Quality Rules"
+      - "Licensing & Pricing Plans"
+      - "Legal, Ethical & PII Governance"
+
+  implementation:
+    safety_rules:
+      - "Author both a schema-valid ODPS 4.0 manifest (odps.yaml) with ISO 639-1 language keys and its companion ODCS v3.1 technical schema contract (*.odcs.yaml)"
+      - "Reuse SLA and dataQuality profiles across pricingPlans via DRY JSON Pointers ($ref) — never duplicate objectives"
+      - "Declare concrete, measurable numeric SLA & dataQuality objectives with explicit units (percent, minutes, milliseconds)"
+      - "Link technical table/column schemas cleanly via product.contract (ODCS v3.1) and cross-validate ODPS <-> ODCS with validate-odps.ts"
+      - "Never publish public/external data products with unmasked/restricted PII columns, missing license, or placeholder URLs"
+
+  validation:
+    checklists:
+      - "skills/packs/open-data-product/checklists/odps-governance-gates.md"
+
+  runtime_verify:
+    skill: "sdd-odps-verify"
+    checks:
+      - "odps_schema_and_ref_integrity"
+      - "output_port_contract_conformance"
+      - "live_sla_objective_conformance"
+      - "live_data_quality_objective_conformance"
+      - "license_and_pii_compliance"
+
+gate_escalations:
+  - condition: "public_visibility == true"
+    gate: "gate_2_requirements"
+    force_mode: "human"
+    add_approvers:
+      - role: "data_product_owner"
+        scope: "Approve value proposition, pricing plans, and public visibility"
+      - role: "legal_counsel"
+        scope: "Approve license terms, IPR, and resale/attribution restrictions"
+  - condition: "pii_candidates > 0"
+    gate: "gate_2_requirements"
+    force_mode: "human"
+    add_approvers:
+      - role: "data_steward"
+        scope: "Approve PII anonymization/masking and GDPR/ethical compliance"
+  - condition: "breaking_contract_change == true"
+    gate: "gate_3_spec"
+    force_mode: "human"
+    add_approvers:
+      - role: "data_product_owner"
+        scope: "Approve major version bump, deprecation notice, and consumer migration window"
+  - condition: "public_visibility == true"
+    gate: "gate_6_promote"
+    force_mode: "human"
+    add_approvers:
+      - role: "data_product_owner"
+        scope: "Verify ODPS 4.0 manifest, live SLAs, and legal compliance prior to catalog publication"

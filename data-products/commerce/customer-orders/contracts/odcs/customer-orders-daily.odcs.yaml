@@ -1,0 +1,128 @@
+# Open Data Contract Standard (ODCS v3.1.0) — Local Customer Orders Daily Mart
+apiVersion: "v3.1.0"
+kind: "DataContract"
+id: "odcs-customer-orders-local-001"
+name: "mart_customer_orders_daily"
+version: "1.0.0"
+status: "active"
+domain: "commerce"
+dataProduct: "customer-orders-local-v1"
+
+description:
+  purpose: "Column-level technical schema, PII classification, transformation lineage, and executable data quality contract for mart_customer_orders_daily."
+  limitations: "Amounts are integer cents in UTC; raw_orders has no ingestion timestamp so true upstream load latency is not measurable (D-04)."
+  usage: "Query by order_date_utc partition; join customers via customer_id or salted SHA-256 customer_email_hash."
+
+servers:
+  - server: "SQLite"
+    type: "sqlite"
+    environment: "local"
+    location: "data/warehouse.sqlite"
+    description: "Zero-MCP local SQLite warehouse hosting mart_customer_orders_daily."
+
+schema:
+  - name: "mart_customer_orders_daily"
+    logicalType: "object"
+    physicalType: "table"
+    physicalName: "mart_customer_orders_daily"
+    description: "Deduplicated daily customer orders mart at 1-row-per-order_id grain with atomic per-date partition replacement."
+    properties:
+      - name: "order_id"
+        logicalType: "string"
+        physicalType: "TEXT"
+        primaryKey: true
+        primaryKeyPosition: 1
+        required: true
+        unique: true
+        classification: "internal"
+        criticalDataElement: true
+        description: "Primary key identifying each unique order (global uniqueness enforced in read-only Preflight)."
+      - name: "order_date_utc"
+        logicalType: "date"
+        physicalType: "TEXT"
+        required: true
+        partitioned: true
+        classification: "internal"
+        description: "UTC logical Run Partition date (YYYY-MM-DD), indexed."
+      - name: "customer_id"
+        logicalType: "string"
+        physicalType: "TEXT"
+        required: false
+        classification: "internal"
+        description: "Customer identifier retained even for NULL or orphan orders via LEFT JOIN (D-03)."
+      - name: "customer_email_hash"
+        logicalType: "string"
+        physicalType: "TEXT"
+        required: false
+        classification: "internal"
+        transformLogic: "SHA256(CUSTOMER_EMAIL_SALT || ':' || LOWER(TRIM(raw_customers.customer_email)))"
+        description: "Salted SHA-256 hash of customer email (NULL for NULL email or orphan orders); raw email & phone excluded."
+      - name: "segment"
+        logicalType: "string"
+        physicalType: "TEXT"
+        required: true
+        classification: "internal"
+        transformLogic: "COALESCE(latest_customer_snapshot.segment, 'unknown')"
+        description: "Customer segment from Latest Customer Snapshot ('unknown' for orphan orders)."
+      - name: "gross_cents"
+        logicalType: "integer"
+        physicalType: "INTEGER"
+        required: true
+        classification: "internal"
+        transformLogic: "raw_orders.gross_cents (Preflight rejects NULL or negative values before any write)"
+        description: "Non-negative gross order value in integer cents."
+      - name: "discount_cents"
+        logicalType: "integer"
+        physicalType: "INTEGER"
+        required: true
+        classification: "internal"
+        transformLogic: "COALESCE(raw_orders.discount_cents, 0)"
+        description: "Discount in integer cents with explicit NULL guard."
+      - name: "net_revenue_cents"
+        logicalType: "integer"
+        physicalType: "INTEGER"
+        required: true
+        classification: "internal"
+        criticalDataElement: true
+        transformLogic: "MAX(0, gross_cents - COALESCE(discount_cents, 0))"
+        description: "Non-negative net order revenue in integer cents."
+
+quality:
+  - type: "library"
+    dimension: "completeness"
+    metric: "rowCountMatch"
+    mustBe: 0
+    severity: "error"
+    arguments:
+      source: "raw_orders"
+  - type: "library"
+    dimension: "uniqueness"
+    metric: "duplicateValues"
+    mustBe: 0
+    severity: "error"
+    arguments:
+      property: "order_id"
+  - type: "sql"
+    dimension: "validity"
+    query: "SELECT COUNT(*) FROM mart_customer_orders_daily WHERE order_id IS NULL OR net_revenue_cents < 0 OR discount_cents IS NULL"
+    mustBe: 0
+    severity: "error"
+
+slaProperties:
+  - property: "availability"
+    value: 99.5
+    unit: "percent"
+  - property: "batch_runtime"
+    value: 300000
+    unit: "milliseconds"
+
+team:
+  - username: "data-product-owner@company.internal"
+    role: "Data Product Owner"
+  - username: "data-steward@company.internal"
+    role: "Data Steward"
+
+roles:
+  - role: "analytics_reader"
+    access: "read"
+    firstLevelApprovers: "Data Product Owner"

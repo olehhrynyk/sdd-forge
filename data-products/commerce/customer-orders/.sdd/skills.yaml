@@ -1,0 +1,61 @@
+version: "0.1.0"
+
+skill_roots:
+  - "../../../skills/core"
+  - "../../../skills/packs/data-engineering/skills"
+
+progressive_disclosure:
+  max_inline_skill_lines: 250
+  load_references_on_demand: true
+
+stages:
+  prep:
+    primary: "sdd-scan"
+    supporting: []
+    checklists: []
+    invocation: "user"
+  discovery:
+    primary: "sdd-explainer"
+    supporting: ["sdd-start"]
+    checklists: []
+    invocation: "user"
+  requirements:
+    primary: "sdd-interviewer"
+    supporting: []
+    checklists: ["../../../skills/packs/data-engineering/checklists/data-product-gates.md"]
+    invocation: "user"
+  specification:
+    primary: "sdd-spec"
+    supporting: []
+    checklists: ["../../../skills/packs/data-engineering/checklists/data-product-gates.md"]
+    invocation: "user"
+  planning:
+    primary: "sdd-planner"
+    supporting: []
+    checklists: []
+    invocation: "user"
+  implementation:
+    primary: "sdd-code"
+    supporting: []
+    checklists: ["../../../skills/packs/data-engineering/checklists/data-product-gates.md"]
+    invocation: "user"
+  validation:
+    primary: "sdd-review"
+    supporting: []
+    checklists: ["../../../skills/packs/data-engineering/checklists/data-product-gates.md"]
+    invocation: "user"
+  runtime_verify:
+    primary: "sdd-verify"
+    supporting: ["sdd-reconcile"]
+    checklists: ["../../../skills/packs/data-engineering/checklists/data-product-gates.md"]
+    invocation: "user"
+  check:
+    primary: "sdd-check"
+    supporting: []
+    checklists: []
+    invocation: "both"
+  status:
+    primary: "sdd-status"
+    supporting: []
+    checklists: []
+    invocation: "user"

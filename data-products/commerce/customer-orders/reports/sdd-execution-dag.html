@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SDD Execution DAG — Customer Orders Daily Mart (Live Agent From-Scratch Demo)</title>
+  <style>
+    :root { --bg:#0f172a; --surface:#1e293b; --surface2:#0b1220; --border:#334155; --text:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; }
+    * { box-sizing:border-box; }
+    body { margin:0; padding:28px 20px 56px; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.5; }
+    .container { max-width:1160px; margin:0 auto; }
+    header, section { background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:20px 24px; margin-bottom:18px; }
+    h1 { margin:4px 0 8px; font-size:24px; }
+    h2 { margin:0 0 12px; font-size:16px; color:var(--accent); }
+    .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; margin-bottom:18px; }
+    .kpi { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
+    .kpi-label { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
+    .kpi-val { font-size:22px; font-weight:700; margin-top:4px; }
+    .waves { display:flex; gap:14px; overflow-x:auto; padding-bottom:6px; }
+    .wave { min-width:240px; flex:1; background:var(--surface2); border:1px solid var(--border); border-radius:10px; padding:12px; }
+    .wave-title { font-size:12px; font-weight:700; color:var(--accent); margin-bottom:10px; text-transform:uppercase; }
+    .card { background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:8px; font-size:13px; }
+    .card:last-child { margin-bottom:0; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); }
+    th { font-size:11px; color:var(--muted); text-transform:uppercase; }
+    code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; background:var(--surface2); padding:2px 6px; border-radius:4px; color:#e2e8f0; }
+    pre { background:var(--surface2); border:1px solid var(--border); border-radius:8px; padding:14px; overflow:auto; font-size:12px; line-height:1.45; }
+    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; text-transform:uppercase; }
+    .badge-ok { background:rgba(34,197,94,.16); color:#4ade80; border:1px solid rgba(34,197,94,.4); }
+    .badge-warn { background:rgba(245,158,11,.16); color:#fbbf24; border:1px solid rgba(245,158,11,.4); }
+    .badge-muted { background:rgba(148,163,184,.14); color:#cbd5e1; border:1px solid rgba(148,163,184,.35); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div style="font-size:11px;color:var(--accent);font-weight:700;text-transform:uppercase;letter-spacing:.08em;">Opt-In Execution DAG (--dag)</div>
+      <h1>Customer Orders Daily Mart (Live Agent From-Scratch Demo)</h1>
+      <div style="font-size:13px;color:var(--muted);">Initiative: <code>customer-orders-local</code> &middot; Context: <code>.sdd/context.yaml</code> &middot; Generated: <code>2026-12-11T18:32:28.343Z</code></div>
+    </header>
+
+    <div class="kpis">
+      <div class="kpi"><div class="kpi-label">Agents Executed</div><div class="kpi-val">17/18</div></div>
+      <div class="kpi"><div class="kpi-label">Tasks Done</div><div class="kpi-val">6/6 (6 waves)</div></div>
+      <div class="kpi"><div class="kpi-label">Skills Executed / Bound</div><div class="kpi-val">18/19</div></div>
+      <div class="kpi"><div class="kpi-label">Graph Topology</div><div class="kpi-val">50 nodes &middot; 43 edges</div></div>
+    </div>
+
+    <section>
+      <h2>1. Task Execution Waves (DAG Frontier)</h2>
+      <div class="waves">
+        <div class="wave">
+          <div class="wave-title">Wave 1 (1 parallel)</div>
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;gap:8px;"><strong><code>T-01</code></strong> <span class="badge badge-ok">done</span></div>
+            <div style="margin-top:4px;">deduplicateCustomers tracer: hash + Latest Customer Snapshot</div>
+            <div style="margin-top:4px;font-size:12px;color:var(--muted);">Seam: <code>deduplicateCustomers(snapshots, salt)</code></div>
+          </div>
+        </div><div class="wave">
+          <div class="wave-title">Wave 2 (1 parallel)</div>
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;gap:8px;"><strong><code>T-02</code></strong> <span class="badge badge-ok">done</span></div>
+            <div style="margin-top:4px;">buildCustomerOrdersDaily single-partition mart build</div>
+            <div style="margin-top:4px;font-size:12px;color:var(--muted);">Seam: <code>buildCustomerOrdersDaily(db, window, salt)</code> &middot; After: <code>T-01</code></div>
+          </div>
+        </div><div class="wave">
+          <div class="wave-title">Wave 3 (1 parallel)</div>
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;gap:8px;"><strong><code>T-03</code></strong> <span class="badge badge-ok">done</span></div>
+            <div style="margin-top:4px;">Whole-window read-only Preflight aborts</div>
+            <div style="margin-top:4px;font-size:12px;color:var(--muted);">Seam: <code>buildCustomerOrdersDaily(db, window, salt)</code> &middot; After: <code>T-02</code></div>
+          </div>
+        </div><div class="wave">
+          <div class="wave-title">Wave 4 (1 parallel)</div>
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;gap:8px;"><strong><code>T-04</code></strong> <span class="badge badge-ok">done</span></div>
+            <div style="margin-top:4px;">Per-date atomic replacement, idempotent re-run, ordered multi-date, rollback</div>
+            <div style="margin-top:4px;font-size:12px;color:var(--muted);">Seam: <code>buildCustomerOrdersDaily(db, window, salt)</code> &middot; After: <code>T-03</code></div>
+          </div>
+        </div><div class="wave">
+          <div class="wave-title">Wave 5 (1 parallel)</div>
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;gap:8px;"><strong><code>T-05</code></strong> <span class="badge badge-ok">done</span></div>
+            <div style="margin-top:4px;">CLI adapter with date validation and freshness report</div>
+            <div style="margin-top:4px;font-size:12px;color:var(--muted);">Seam: <code>buildCustomerOrdersDaily(db, window, salt)</code> &middot; After: <code>T-04</code></div>
+          </div>
+        </div><div class="wave">
+          <div class="wave-title">Wave 6 (1 parallel)</div>
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;gap:8px;"><strong><code>T-06</code></strong> <span class="badge badge-ok">done</span></div>
+            <div style="margin-top:4px;">Runtime verification: SLA timing and audit evidence</div>
+            <div style="margin-top:4px;font-size:12px;color:var(--muted);">Seam: <code>buildCustomerOrdersDaily(db, window, salt)</code> &middot; After: <code>T-05</code></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>2. Agents &amp; Resolved Models</h2>
+      <table>
+        <thead><tr><th>Role</th><th>Resolved Model</th><th>Effort</th><th>Status</th></tr></thead>
+        <tbody>
+          <tr><td><code>explainer</code></td><td><code>sonnet</code></td><td><code>medium</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>interviewer</code></td><td><code>opus</code></td><td><code>high</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>spec_author</code></td><td><code>opus</code></td><td><code>high</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>planner</code></td><td><code>opus</code></td><td><code>high</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>implementer</code></td><td><code>sonnet</code></td><td><code>medium</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>reviewer_standards</code></td><td><code>gpt-5.4</code></td><td><code>high</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>reviewer_spec</code></td><td><code>gpt-5.4</code></td><td><code>high</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>adversarial_critic</code></td><td><code>opus+sonnet</code></td><td><code>xhigh</code></td><td><span class="badge badge-muted">bound</span></td></tr><tr><td><code>vcs</code></td><td><code>sonnet</code></td><td><code>medium</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>stage_reviewer</code></td><td><code>sonnet</code></td><td><code>medium</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>autonomous</code></td><td><code>sonnet</code></td><td><code>medium</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>answerer</code></td><td><code>sonnet</code></td><td><code>medium</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>two-axis-review</code></td><td><code>sonnet</code></td><td><code>medium</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>verifier</code></td><td><code>gpt-5.4</code></td><td><code>medium</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>docs</code></td><td><code>sonnet</code></td><td><code>medium</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>autonomous_gate</code></td><td><code>deterministic</code></td><td><code>medium</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>docs_generator</code></td><td><code>deterministic</code></td><td><code>medium</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>vcs[local-git]</code></td><td><code>deterministic</code></td><td><code>medium</code></td><td><span class="badge badge-ok">executed</span></td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>3. Skills Executed &amp; Bound (Core, Domain Packs &amp; Upstream)</h2>
+      <table>
+        <thead><tr><th>Stage</th><th>Skill</th><th>Source</th><th>Status</th></tr></thead>
+        <tbody>
+          <tr><td><code>discovery</code></td><td><code>sdd-explainer</code></td><td><code>core</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>requirements</code></td><td><code>sdd-interviewer</code></td><td><code>core</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>requirements</code></td><td><code>grilling</code></td><td><code>upstream:mattpocock</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>specification</code></td><td><code>sdd-spec</code></td><td><code>core</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>specification</code></td><td><code>codebase-design</code></td><td><code>upstream:mattpocock</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>specification</code></td><td><code>domain-modeling</code></td><td><code>upstream:mattpocock</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>planning</code></td><td><code>sdd-planner</code></td><td><code>core</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>implementation</code></td><td><code>sdd-code</code></td><td><code>core</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>implementation</code></td><td><code>diagnosing-bugs</code></td><td><code>upstream:mattpocock</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>implementation</code></td><td><code>implement-spec</code></td><td><code>upstream:mattpocock</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>implementation</code></td><td><code>tdd</code></td><td><code>upstream:mattpocock</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>implementation</code></td><td><code>deslop</code></td><td><code>upstream:pstack</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>validation</code></td><td><code>sdd-review</code></td><td><code>core</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>validation</code></td><td><code>code-review</code></td><td><code>upstream:mattpocock</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>validation</code></td><td><code>interrogate</code></td><td><code>upstream:pstack</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>validation</code></td><td><code>security-and-hardening</code></td><td><code>upstream:addyosmani</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>runtime_verify</code></td><td><code>sdd-verify</code></td><td><code>core</code></td><td><span class="badge badge-ok">executed</span></td></tr><tr><td><code>runtime_verify</code></td><td><code>sdd-reconcile</code></td><td><code>pack:data-engineering</code></td><td><span class="badge badge-muted">bound</span></td></tr><tr><td><code>prep</code></td><td><code>sdd-scan</code></td><td><code>pack:data-engineering</code></td><td><span class="badge badge-ok">executed</span></td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>4. Mermaid Source (Copy into GitHub / Notion / Docs)</h2>
+      <pre><code>flowchart LR
+  classDef executed fill:#14532d,stroke:#22c55e,color:#f0fdf4,stroke-width:2px;
+  classDef bound fill:#1e293b,stroke:#64748b,color:#cbd5e1,stroke-dasharray: 4 3;
+  classDef pending fill:#451a03,stroke:#f59e0b,color:#fef3c7,stroke-width:1.5px;
+  classDef skipped fill:#0f172a,stroke:#475569,color:#94a3b8;
+
+  subgraph SG_AGENTS[&quot;Agents &amp; Roles (Resolved Models)&quot;]
+    AG_explainer[&quot;explainer (sonnet, medium)&quot;]:::executed
+    AG_interviewer[&quot;interviewer (opus, high)&quot;]:::executed
+    AG_spec_author[&quot;spec_author (opus, high)&quot;]:::executed
+    AG_planner[&quot;planner (opus, high)&quot;]:::executed
+    AG_implementer[&quot;implementer (sonnet, medium)&quot;]:::executed
+    AG_reviewer_standards[&quot;reviewer_standards (gpt-5.4, high)&quot;]:::executed
+    AG_reviewer_spec[&quot;reviewer_spec (gpt-5.4, high)&quot;]:::executed
+    AG_adversarial_critic[&quot;adversarial_critic (opus+sonnet, xhigh)&quot;]:::bound
+    AG_vcs[&quot;vcs (sonnet, medium)&quot;]:::executed
+    AG_stage_reviewer[&quot;stage_reviewer (sonnet, medium)&quot;]:::executed
+    AG_autonomous[&quot;autonomous (sonnet, medium)&quot;]:::executed
+    AG_answerer[&quot;answerer (sonnet, medium)&quot;]:::executed
+    AG_two_axis_review[&quot;two-axis-review (sonnet, medium)&quot;]:::executed
+    AG_verifier[&quot;verifier (gpt-5.4, medium)&quot;]:::executed
+    AG_docs[&quot;docs (sonnet, medium)&quot;]:::executed
+    AG_autonomous_gate[&quot;autonomous_gate (deterministic, medium)&quot;]:::executed
+    AG_docs_generator[&quot;docs_generator (deterministic, medium)&quot;]:::executed
+    AG_vcs_local_git_[&quot;vcs[local-git] (deterministic, medium)&quot;]:::executed
+  end
+
+  subgraph SG_SKILLS[&quot;Skills (Core, Domain Packs &amp; Upstream)&quot;]
+    SK_sdd_explainer([&quot;sdd-explainer [core]&quot;]):::executed
+    SK_sdd_interviewer([&quot;sdd-interviewer [core]&quot;]):::executed
+    SK_grilling([&quot;grilling [upstream:mattpocock]&quot;]):::executed
+    SK_sdd_spec([&quot;sdd-spec [core]&quot;]):::executed
+    SK_codebase_design([&quot;codebase-design [upstream:mattpocock]&quot;]):::executed
+    SK_domain_modeling([&quot;domain-modeling [upstream:mattpocock]&quot;]):::executed
+    SK_sdd_planner([&quot;sdd-planner [core]&quot;]):::executed
+    SK_sdd_code([&quot;sdd-code [core]&quot;]):::executed
+    SK_diagnosing_bugs([&quot;diagnosing-bugs [upstream:mattpocock]&quot;]):::executed
+    SK_implement_spec([&quot;implement-spec [upstream:mattpocock]&quot;]):::executed
+    SK_tdd([&quot;tdd [upstream:mattpocock]&quot;]):::executed
+    SK_deslop([&quot;deslop [upstream:pstack]&quot;]):::executed
+    SK_sdd_review([&quot;sdd-review [core]&quot;]):::executed
+    SK_code_review([&quot;code-review [upstream:mattpocock]&quot;]):::executed
+    SK_interrogate([&quot;interrogate [upstream:pstack]&quot;]):::executed
+    SK_security_and_hardening([&quot;security-and-hardening [upstream:addyosmani]&quot;]):::executed
+    SK_sdd_verify([&quot;sdd-verify [core]&quot;]):::executed
+    SK_sdd_reconcile([&quot;sdd-reconcile [pack:data-engineering]&quot;]):::bound
+    SK_sdd_scan([&quot;sdd-scan [pack:data-engineering]&quot;]):::executed
+  end
+
+  subgraph SG_TASKS[&quot;Vertical-Slice Task DAG&quot;]
+    TK_T_01[&quot;T-01 [W1]: deduplicateCustomers(snapshots, salt) (done)&quot;]:::executed
+    TK_T_02[&quot;T-02 [W2]: buildCustomerOrdersDaily(db, window, salt) (done)&quot;]:::executed
+    TK_T_03[&quot;T-03 [W3]: buildCustomerOrdersDaily(db, window, salt) (done)&quot;]:::executed
+    TK_T_04[&quot;T-04 [W4]: buildCustomerOrdersDaily(db, window, salt) (done)&quot;]:::executed
+    TK_T_05[&quot;T-05 [W5]: buildCustomerOrdersDaily(db, window, salt) (done)&quot;]:::executed
+    TK_T_06[&quot;T-06 [W6]: buildCustomerOrdersDaily(db, window, salt) (done)&quot;]:::executed
+  end
+
+  subgraph SG_GATES[&quot;Governance Gates&quot;]
+    GT_gate_0_capability_map{&quot;gate_0_capability_map (human: pending)&quot;}:::pending
+    GT_gate_1_discovery{&quot;gate_1_discovery (human: approved)&quot;}:::executed
+    GT_gate_2_requirements{&quot;gate_2_requirements (human: approved)&quot;}:::executed
+    GT_gate_3_spec{&quot;gate_3_spec (human: approved)&quot;}:::executed
+    GT_gate_4_plan{&quot;gate_4_plan (human: approved)&quot;}:::executed
+    GT_gate_5_review{&quot;gate_5_review (human: approved)&quot;}:::executed
+    GT_gate_6_promote{&quot;gate_6_promote (human: approved)&quot;}:::executed
+  end
+
+  TK_T_01 --&gt;|unblocks| TK_T_02
+  TK_T_02 --&gt;|unblocks| TK_T_03
+  TK_T_03 --&gt;|unblocks| TK_T_04
+  TK_T_04 --&gt;|unblocks| TK_T_05
+  TK_T_05 --&gt;|unblocks| TK_T_06
+  AG_explainer --&gt;|prep| SK_sdd_scan
+  AG_explainer --&gt;|discovery| SK_sdd_explainer
+  AG_interviewer --&gt;|requirements| SK_sdd_interviewer
+  AG_interviewer --&gt;|requirements| SK_grilling
+  AG_interviewer --&gt;|gate| GT_gate_2_requirements
+  AG_spec_author --&gt;|specification| SK_sdd_spec
+  AG_spec_author --&gt;|specification| SK_codebase_design
+  AG_spec_author --&gt;|specification| SK_domain_modeling
+  AG_spec_author --&gt;|gate| GT_gate_3_spec
+  AG_planner --&gt;|planning| SK_sdd_planner
+  AG_planner --&gt;|gate| GT_gate_4_plan
+  AG_implementer --&gt;|implementation| SK_sdd_code
+  AG_implementer --&gt;|implementation| SK_diagnosing_bugs
+  AG_implementer --&gt;|implementation| SK_implement_spec
+  AG_implementer --&gt;|implementation| SK_tdd
+  AG_implementer --&gt;|implementation| SK_deslop
+  AG_reviewer_standards --&gt;|validation| SK_sdd_review
+  AG_reviewer_standards --&gt;|validation| SK_code_review
+  AG_reviewer_standards --&gt;|validation| SK_interrogate
+  AG_reviewer_standards --&gt;|validation| SK_security_and_hardening
+  AG_reviewer_standards --&gt;|gate| GT_gate_5_review
+  AG_reviewer_spec --&gt;|validation| SK_sdd_review
+  AG_reviewer_spec --&gt;|validation| SK_code_review
+  AG_reviewer_spec --&gt;|validation| SK_interrogate
+  AG_reviewer_spec --&gt;|validation| SK_security_and_hardening
+  AG_reviewer_spec --&gt;|gate| GT_gate_5_review
+  AG_adversarial_critic --&gt;|validation| SK_sdd_review
+  AG_adversarial_critic --&gt;|validation| SK_code_review
+  AG_adversarial_critic --&gt;|validation| SK_interrogate
+  AG_adversarial_critic --&gt;|validation| SK_security_and_hardening
+  AG_adversarial_critic --&gt;|gate| GT_gate_5_review
+  AG_implementer --&gt;|runtime_verify| SK_sdd_verify
+  AG_implementer -.-&gt;|runtime_verify| SK_sdd_reconcile
+  AG_implementer --&gt;|gate| GT_gate_6_promote
+  GT_gate_4_plan --&gt;|unlocks| TK_T_01
+  AG_implementer -.-&gt;|executes| TK_T_01
+  TK_T_06 --&gt;|axis-A| AG_reviewer_standards
+  TK_T_06 --&gt;|axis-B| AG_reviewer_spec</code></pre>
+    </section>
+  </div>
+</body>
+</html>

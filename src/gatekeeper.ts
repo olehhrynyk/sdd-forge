@@ -1,0 +1,300 @@
+import fs from "node:fs";
+import path from "node:path";
+import { validateOdpsFile } from "../skills/packs/open-data-product/scripts/validate-odps.ts";
+import { computeTaskWaves, loadProject, resolveEffectiveGates } from "./loader.ts";
+import { scanContentForSecrets } from "./secret-scanner.ts";
+import { checkSqlAndDataModel } from "./sql-check.ts";
+import type { LoadedProject } from "./types.ts";
+
+export type GatekeeperStage = "explainer" | "interviewer" | "spec" | "planner" | "code" | "review";
+
+export interface StageCheckResult {
+  stage: GatekeeperStage;
+  ok: boolean;
+  failures: string[];
+  warnings: string[];
+}
+
+const SLOP_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  { label: "leftover TODO/FIXME marker", regex: /\b(?:TODO|FIXME|XXX|HACK)\b/ },
+  { label: "type-suppression escape hatch (@ts-ignore / @ts-nocheck)", regex: /@ts-(?:ignore|nocheck)/ },
+  { label: "linter suppression escape hatch (eslint-disable)", regex: /eslint-disable/ },
+  { label: "debug console.log leftover", regex: /console\.log\(\s*["']debug/i },
+];
+
+const RAW_SECRET_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  { label: "OpenAI-style secret key", regex: /\bsk-[A-Za-z0-9]{20,}\b/ },
+  { label: "GitHub PAT", regex: /\bghp_[A-Za-z0-9]{20,}\b/ },
+  { label: "AWS access key", regex: /\bAKIA[0-9A-Z]{16}\b/ },
+];
+
+const RAW_EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+
+function extractReqIds(specMd: string): string[] {
+  const ids = new Set<string>();
+  for (const m of specMd.matchAll(/\b(REQ-\d+)\b/g)) {
+    ids.add(m[1]);
+  }
+  return [...ids].sort();
+}
+
+export function evaluateStageGate(
+  project: LoadedProject,
+  stage: GatekeeperStage,
+  options?: { verifyOutputFilesOnDisk?: boolean },
+): StageCheckResult {
+  const failures: string[] = [];
+  const warnings: string[] = [];
+  const verifyDisk = options?.verifyOutputFilesOnDisk ?? true;
+  const effectiveGates = resolveEffectiveGates(project.config, project.context, project.activePacks);
+
+  if (stage === "explainer") {
+    const entities = project.context.discovery?.entities ?? [];
+    const seams = project.context.discovery?.seams ?? [];
+    if (entities.length === 0) {
+      failures.push("discovery.entities is empty; run /sdd-explainer to map entities before interviewing.");
+    }
+    if (seams.length === 0) {
+      failures.push("discovery.seams is empty; identify at least one public testing seam.");
+    }
+    for (const scanRel of project.context.artifacts?.scan_results ?? []) {
+      const full = path.join(project.rootDir, scanRel);
+      if (fs.existsSync(full)) {
+        const text = fs.readFileSync(full, "utf8");
+        if (RAW_EMAIL_PATTERN.test(text)) {
+          failures.push(`Raw email PII detected in scan artifact '${scanRel}'; scan artifacts must hold metadata only.`);
+        }
+      }
+    }
+  }
+
+  if (stage === "interviewer") {
+    const openQs = (project.context.discovery?.open_questions ?? []).filter((q) => q.status === "open");
+    if (openQs.length > 0) {
+      failures.push(`Unresolved open_questions remain: ${openQs.map((q) => q.id).join(", ")}`);
+    }
+    const confirmedTopics = new Set(
+      (project.context.decisions ?? []).filter((d) => d.status === "confirmed").map((d) => d.topic),
+    );
+    for (const pack of project.activePacks) {
+      for (const topic of pack.stage_hooks?.requirements?.mandatory_topics ?? []) {
+        if (!confirmedTopics.has(topic)) {
+          failures.push(`Missing confirmed decision for mandatory ${pack.id} pack topic '${topic}'`);
+        }
+      }
+    }
+  }
+
+  if (stage === "spec") {
+    if (!project.context.artifacts?.spec_path || !project.specMd.trim()) {
+      failures.push("Canonical spec_path is missing or empty; run /sdd-spec.");
+    } else {
+      if (!project.specMd.includes("## Assumptions")) {
+        failures.push("spec.md is missing required '## Assumptions' section.");
+      }
+      if (extractReqIds(project.specMd).length === 0) {
+        failures.push("spec.md contains zero traceable requirement IDs (REQ-01, REQ-02, ...).");
+      }
+      const combinedSpecDesign = `${project.specMd}\n${project.designMd}`;
+      if (!combinedSpecDesign.includes("## Public Testing Seams")) {
+        failures.push("spec.md / design.md must define '## Public Testing Seams'.");
+      }
+      for (const pack of project.activePacks) {
+        for (const section of pack.stage_hooks?.specification?.required_sections ?? []) {
+          if (!project.specMd.includes(`## ${section}`)) {
+            failures.push(`spec.md missing required ${pack.id} pack section '## ${section}'`);
+          }
+        }
+      }
+
+      // Spec size & complexity budgets (prevents "lost-in-the-middle" degradation on giant specs)
+      const budget = project.config.governance.token_budget ?? {};
+      const softMaxLines = budget.spec_max_lines ?? 350;
+      const hardMaxLines = budget.spec_hard_max_lines ?? 800;
+      const softMaxReqs = budget.spec_max_reqs ?? 25;
+      const specLines = project.specMd.split(/\r?\n/).length;
+      const reqCount = extractReqIds(project.specMd).length;
+
+      if (specLines > hardMaxLines) {
+        failures.push(
+          `spec.md exceeds hard line budget (${specLines} > ${hardMaxLines} lines); split via Phase 0 Capability Map or hierarchical sub-specs.`,
+        );
+      } else if (specLines > softMaxLines) {
+        warnings.push(
+          `spec.md is large (${specLines} > ${softMaxLines} lines); consider splitting into hierarchical sub-specs or moving schema/SLA rules into ODCS/ODPS.`,
+        );
+      }
+      if (reqCount > softMaxReqs) {
+        warnings.push(
+          `spec.md declares ${reqCount} requirements (> ${softMaxReqs} soft limit); consider decomposing via Phase 0 Capability Map or sharded initiatives.`,
+        );
+      }
+
+      if (verifyDisk) {
+        const odpsPath = path.join(project.rootDir, "odps.yaml");
+        if (fs.existsSync(odpsPath)) {
+          const odpsCheck = validateOdpsFile(odpsPath);
+          if (!odpsCheck.ok) {
+            failures.push(`ODPS 4.0 / ODCS v3.1 validation failed: ${odpsCheck.errors.join("; ")}`);
+          }
+        } else if (project.activePacks.some((p) => p.id === "open-data-product")) {
+          warnings.push(
+            "Active 'open-data-product' pack expects 'odps.yaml' (ODPS 4.0) + linked ODCS v3.1 contract before Stage 5 review.",
+          );
+        }
+        const ctxFull = path.join(project.rootDir, project.contextPath);
+        if (fs.existsSync(ctxFull)) {
+          const ctxLines = fs.readFileSync(ctxFull, "utf8").split(/\r?\n/).length;
+          const ctxMaxLines = budget.context_max_lines ?? 400;
+          if (ctxLines > ctxMaxLines) {
+            warnings.push(
+              `${project.contextPath} is large (${ctxLines} > ${ctxMaxLines} lines); consider archiving resolved issues and older spec_versions.`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  if (stage === "planner") {
+    const tasks = project.context.tasks ?? [];
+    if (tasks.length === 0) {
+      failures.push("context.yaml#tasks is empty; run /sdd-planner.");
+    } else {
+      const dag = computeTaskWaves(tasks);
+      if (!dag.valid) {
+        failures.push(...dag.errors);
+      }
+      for (const t of tasks) {
+        if (!t.seam) failures.push(`Task ${t.id} missing public 'seam'`);
+        if (!t.output_paths || t.output_paths.length === 0) {
+          failures.push(`Task ${t.id} missing explicit 'output_paths'`);
+        }
+        if (!t.acceptance_criteria || t.acceptance_criteria.length === 0) {
+          failures.push(`Task ${t.id} missing 'acceptance_criteria'`);
+        }
+        if (!t.spec_refs || t.spec_refs.length === 0) {
+          failures.push(`Task ${t.id} missing 'spec_refs' traceability`);
+        }
+      }
+      if (tasks.length > 1 && !tasks.some((t) => t.slice_type === "vertical_slice")) {
+        failures.push("Horizontal-slicing violation: multi-task plan has zero 'vertical_slice' tasks.");
+      }
+      const specReqs = extractReqIds(project.specMd);
+      const coveredReqs = new Set(tasks.flatMap((t) => t.spec_refs ?? []));
+      for (const reqId of specReqs) {
+        if (!coveredReqs.has(reqId)) {
+          failures.push(`Spec requirement '${reqId}' is not mapped to any task in spec_refs.`);
+        }
+      }
+    }
+  }
+
+  if (stage === "code") {
+    for (const gateId of ["gate_3_spec", "gate_4_plan"]) {
+      const eff = effectiveGates[gateId];
+      const state = project.context.gates[gateId]?.status ?? "pending";
+      if (eff?.mode === "human" && state !== "approved") {
+        failures.push(`Cannot complete Stage 4 implementation while human gate '${gateId}' is '${state}' (must be 'approved').`);
+      }
+    }
+    const doneTasks = (project.context.tasks ?? []).filter((t) => t.status === "done");
+    if (verifyDisk) {
+      for (const t of doneTasks) {
+        for (const outRel of t.output_paths ?? []) {
+          const full = path.join(project.rootDir, outRel);
+          if (!fs.existsSync(full)) {
+            failures.push(`Task ${t.id} marked 'done' but declared output_path '${outRel}' does not exist on disk.`);
+          }
+        }
+      }
+    }
+  }
+
+  if (stage === "review") {
+    const blockingIssues = (project.context.issues ?? []).filter(
+      (i) => i.severity === "blocking" && i.status === "open",
+    );
+    if (blockingIssues.length > 0) {
+      failures.push(`${blockingIssues.length} unresolved blocking issue(s) remain in context.yaml#issues.`);
+    }
+
+    const auditRel = project.context.artifacts?.audit_trail_path;
+    if (auditRel && verifyDisk) {
+      const auditFull = path.join(project.rootDir, auditRel);
+      if (!fs.existsSync(auditFull)) {
+        warnings.push(`Audit trail '${auditRel}' not yet generated.`);
+      } else {
+        const auditText = fs.readFileSync(auditFull, "utf8");
+        if (!auditText.includes("\tPASS\t")) {
+          failures.push(`Audit trail '${auditRel}' contains zero verified PASS evidence entries.`);
+        }
+      }
+    }
+
+    // Deterministic anti-slop, secret, & SQL/Data-Model static scan on declared output_paths on disk
+    if (verifyDisk) {
+      const hasDataPack = project.activePacks.some(
+        (p) => p.id === "data-engineering" || p.id === "open-data-product",
+      );
+      const piiCandidates = (project.context.discovery?.entities ?? []).flatMap((e) =>
+        Array.isArray(e.pii_candidates) ? e.pii_candidates.map(String) : [],
+      );
+      const checkedPaths = new Set<string>();
+      for (const t of project.context.tasks ?? []) {
+        for (const outRel of t.output_paths ?? []) {
+          if (checkedPaths.has(outRel)) continue;
+          checkedPaths.add(outRel);
+          const full = path.join(project.rootDir, outRel);
+          if (!fs.existsSync(full)) continue;
+          const content = fs.readFileSync(full, "utf8");
+          for (const pat of SLOP_PATTERNS) {
+            if (pat.regex.test(content)) {
+              failures.push(`Anti-slop violation in '${outRel}': ${pat.label}`);
+            }
+          }
+          for (const sec of scanContentForSecrets(outRel, content)) {
+            failures.push(`Secret leak violation in '${outRel}' [${sec.rule}]: ${sec.message}`);
+          }
+          if (hasDataPack) {
+            const sqlRes = checkSqlAndDataModel(outRel, content, { piiCandidates });
+            for (const f of sqlRes.findings) {
+              if (f.severity === "error") {
+                failures.push(`SQL/Data-Model violation in '${outRel}' [${f.rule}]: ${f.message}`);
+              } else {
+                warnings.push(`SQL/Data-Model warning in '${outRel}' [${f.rule}]: ${f.message}`);
+              }
+            }
+          }
+        }
+      }
+      if (project.activePacks.some((p) => p.id === "open-data-product") || fs.existsSync(path.join(project.rootDir, "odps.yaml"))) {
+        const odpsPath = path.join(project.rootDir, "odps.yaml");
+        if (!fs.existsSync(odpsPath)) {
+          failures.push("Active 'open-data-product' pack requires 'odps.yaml' (ODPS 4.0) + linked ODCS v3.1 contract before Gate 5 review.");
+        } else {
+          const odpsCheck = validateOdpsFile(odpsPath);
+          if (!odpsCheck.ok) {
+            failures.push(`ODPS 4.0 / ODCS v3.1 validation failed: ${odpsCheck.errors.join("; ")}`);
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    stage,
+    ok: failures.length === 0,
+    failures,
+    warnings,
+  };
+}
+
+export function checkStage(
+  rootDir: string,
+  stage: GatekeeperStage,
+  options?: { verifyOutputFilesOnDisk?: boolean; initiativeId?: string },
+): StageCheckResult {
+  const project = loadProject(rootDir, { initiativeId: options?.initiativeId });
+  return evaluateStageGate(project, stage, options);
+}

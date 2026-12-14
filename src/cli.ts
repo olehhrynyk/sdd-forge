@@ -1,0 +1,1107 @@
+#!/usr/bin/env bun
+import fs from "node:fs";
+import path from "node:path";
+import { createInterface } from "node:readline/promises";
+import { generateSolutionArchitectureDoc } from "./architecture-docs.ts";
+import { installGitPreCommitHook, scanStagedSecrets } from "./secret-scanner.ts";
+import {
+  checkProjectHealth,
+  compileProject,
+  resolveSelectedStack,
+  setProjectStack,
+  syncProject,
+  type StackSelectionOverride,
+} from "./compiler.ts";
+import {
+  buildBuiltinDataProductGraph,
+  computeImpactRadius,
+  formatGraphSummaryMd,
+  refreshContextGraph,
+  resolveEffectiveGraphProvider,
+} from "./context-graph.ts";
+import { estimateRemainingRunCost, formatCostEstimateSummary } from "./cost-tracker.ts";
+import { writeExecutionDag } from "./dag-graph.ts";
+import {
+  buildWorkspaceInbox,
+  formatFuzzReport,
+  formatGardenReport,
+  formatWorkspaceInbox,
+  runCodeGardenSweep,
+  runDataProductFuzz,
+} from "./factory/operations.ts";
+import { runFactory } from "./factory/orchestrator.ts";
+import { appendFactoryRunLog, buildFactoryRetro, checkIfChanged, emitPostmortemConstraints } from "./factory/reliability.ts";
+import { approveGate, persistContext, planNextFactoryAction, recordHumanAnswers } from "./factory/state-machine.ts";
+import {
+  createVcsAdapter,
+  formatPullRequestMarkdown,
+  listPullRequests,
+  readPullRequest,
+} from "./factory/vcs/index.ts";
+import { checkStage, type GatekeeperStage } from "./gatekeeper.ts";
+import {
+  clearActiveProject,
+  computeTaskWaves,
+  discoverProjects,
+  initInitiative,
+  listInitiatives,
+  loadProject,
+  resolveActiveProjectRoot,
+  resolveEffectiveGates,
+  scaffoldDataProduct,
+  setActiveProject,
+} from "./loader.ts";
+import { sliceSpecForTask } from "./spec-slicer.ts";
+import type {
+  AutonomyRung,
+  ContextGraphProviderId,
+  FactoryDriverId,
+  FactoryMode,
+  FactoryPresetId,
+  FactoryRunnerId,
+  FactoryRunnerSelection,
+  RuntimeId,
+  SpecEngineId,
+  VcsProviderId,
+  VcsTransport,
+} from "./types.ts";
+import { checkUpstreamIntegrity, discoverUpstream, syncUpstream } from "./upstream.ts";
+
+function parseArgs(argv: string[]) {
+  const positionals: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") {
+      continue;
+    } else if (arg === "-y") {
+      flags.yes = true;
+    } else if (arg === "-h") {
+      flags.h = true;
+    } else if (arg.startsWith("--")) {
+      const key = arg.slice(2);
+      const next = argv[i + 1];
+      if (next && !next.startsWith("-")) {
+        flags[key] = next;
+        i++;
+      } else {
+        flags[key] = true;
+      }
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { command: positionals[0] ?? "help", subcommand: positionals[1], positionals, flags };
+}
+
+function parseListFlag<T extends string>(raw: string | boolean | undefined): "all" | T[] | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "all") return "all";
+  return trimmed
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean) as T[];
+}
+
+function printHelp() {
+  console.log(`Pluggable SDD Framework CLI
+
+Usage:
+  bun src/cli.ts project [list | use <path> | new --domain <domain> --name <product> [--title "<title>"] | reset]
+  bun src/cli.ts compile [--check] [--initiative <id>] [--runtimes <all|a,b>] [--spec-engines <all|a,b>] [--factory <none|in-session|headless|all>] [--factory-runner <local|kestra|symphony|all|a,b>] [--root <dir>]
+  bun src/cli.ts stack [--all] [--runtimes <all|a,b>] [--spec-engines <all|a,b>] [--factory <none|in-session|headless|all>] [--factory-runner <local|kestra|symphony|all|a,b>] [--context-graph <codegraph|graphify|builtin|none>] [--root <dir>]
+  bun src/cli.ts graph [build | summary | impact <node_id>] [--provider <codegraph|graphify|builtin>] [--root <dir>]
+  bun src/cli.ts initiative list [--root <dir>]
+  bun src/cli.ts initiative new --id <slug> --title "<title>" [--root <dir>]
+  bun src/cli.ts factory run [--initiative <id>] [--driver <mock|claude-cli|codex-cli|openhands>] [--preset <demo|prod>] [--timeout <sec>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--yes|-y] [--dry-run] [--dag [path]] [--root <dir>]
+  bun src/cli.ts factory answer [--initiative <id>] [--actor <name>] [--answers-json <file>] [--root <dir>]
+  bun src/cli.ts factory resume [--initiative <id>] [--approve <gate_id>] [--actor <name>] [--driver <id>] [--preset <demo|prod>] [--timeout <sec>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--yes|-y] [--dag [path]] [--root <dir>]
+  bun src/cli.ts factory status [--initiative <id>] [--autonomous] [--review-phases] [--qa-mode <direct|human|agent-then-human>] [--dag [path]] [--root <dir>]
+  bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
+  bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
+  bun src/cli.ts estimate [--driver <claude-cli|codex-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--root <dir>]
+  bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
+  bun src/cli.ts status [--initiative <id>] [--dag [path]] [--root <dir>]
+  bun src/cli.ts docs [--out <path>] [--initiative <id>] [--root <dir>]
+  bun src/cli.ts secrets [--staged] [--install-hook] [--root <dir>]
+  bun src/cli.ts report [--dag [path]] [--initiative <id>] [--root <dir>]
+  bun src/cli.ts check [--initiative <id>] [--stage <stage>] [--dag [path]] [--root <dir>]
+  bun src/cli.ts slice --task <task_id> [--initiative <id>] [--root <dir>]
+  bun src/cli.ts upstream sync [--upgrade] [--all-skills] [--source <id>] [--cache-dir <dir>]
+  bun src/cli.ts upstream discover [--source <id>] [--cache-dir <dir>]
+  bun src/cli.ts upstream check [--root <dir>]
+`);
+}
+
+function maybeEmitDag(rootDir: string, initiativeId: string | undefined, flags: Record<string, string | boolean>) {
+  if (!flags.dag) return;
+  const customOut =
+    typeof flags["dag-out"] === "string"
+      ? flags["dag-out"]
+      : typeof flags.dag === "string"
+        ? flags.dag
+        : undefined;
+  const project = loadProject(rootDir, { initiativeId });
+  const { mdPath, htmlPath, artifact } = writeExecutionDag(project, customOut);
+  const s = artifact.summary;
+  console.log(
+    `\nGenerated opt-in Execution DAG (--dag): ${mdPath} & ${htmlPath} [agents=${s.agentsExecuted}/${s.agentsConfigured}, tasks=${s.tasksDone}/${s.tasksTotal} (${s.waves} waves), skills=${s.skillsExecuted}/${s.skillsBound}, edges=${artifact.edges.length}]`,
+  );
+}
+
+async function confirmPreFlightCost(
+  rootDir: string,
+  initiativeId: string | undefined,
+  driverId: FactoryDriverId,
+  options: { autoApprove: boolean; dryRun?: boolean; preset?: FactoryPresetId },
+): Promise<boolean> {
+  const project = loadProject(rootDir, { initiativeId });
+  const est = estimateRemainingRunCost(project, driverId, options.preset);
+  console.log(formatCostEstimateSummary(est, project.config.project.id));
+
+  if (options.dryRun) {
+    console.log("[dry-run: skipping confirmation]");
+    return true;
+  }
+  if (options.autoApprove) {
+    console.log("[auto-approved via --yes / SDD_AUTO_APPROVE]\n");
+    return true;
+  }
+
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = (await rl.question("\nProceed with execution? [y/N]: ")).trim().toLowerCase();
+    if (answer === "y" || answer === "yes") {
+      console.log("");
+      return true;
+    }
+    console.log("Cancelled by user. Re-run with --yes (-y) to auto-approve.");
+    return false;
+  } catch {
+    console.log("\nConfirmation required in non-interactive terminal. Re-run with --yes (-y) to auto-approve.");
+    return false;
+  } finally {
+    rl.close();
+  }
+}
+
+async function main() {
+  const { command, subcommand, positionals, flags } = parseArgs(process.argv.slice(2));
+  const rawCwd = process.cwd();
+  const rootFlag = typeof flags.root === "string" ? flags.root : undefined;
+  const resolvedProject = resolveActiveProjectRoot({ rootFlag, cwd: rawCwd });
+  const rootDir = resolvedProject.rootDir;
+  const upstreamRoot = rootFlag ?? rawCwd;
+  const initiativeId = typeof flags.initiative === "string" ? flags.initiative : undefined;
+
+  if (command === "help" || flags.help || flags.h) {
+    printHelp();
+    return;
+  }
+
+  if (command === "project") {
+    const action = subcommand ?? "list";
+    if (action === "list") {
+      const projects = discoverProjects(rawCwd);
+      console.log(`Active Project: ${resolvedProject.rootDir} (source: ${resolvedProject.source})`);
+      console.log(`\nDiscovered Data Products & SDD Projects (${projects.length}):`);
+      for (const p of projects) {
+        const mark = p.active ? "*" : " ";
+        const domTag = p.domain ? `[domain:${p.domain}] ` : "";
+        console.log(`  ${mark} ${domTag}${p.relPath} — ${p.id} (${p.name})`);
+      }
+      console.log(`\nSwitch: bun run project use <path> | Create: bun run project new --domain <domain> --name <product> | Reset: bun run project reset`);
+      return;
+    }
+    if (action === "new") {
+      const domain = typeof flags.domain === "string" ? flags.domain : "";
+      const name = typeof flags.name === "string" ? flags.name : "";
+      const title = typeof flags.title === "string" ? flags.title : undefined;
+      if (!domain || !name) {
+        console.error('Usage: bun run project new --domain <domain> --name <product> [--title "<title>"]');
+        process.exit(1);
+      }
+      const created = scaffoldDataProduct(rawCwd, { domain, name, title });
+      console.log(`Scaffolded Data Product '${created.productId}' in domain '${created.domain}':`);
+      console.log(`  - Path : ${created.relPath}`);
+      console.log(`  - ODPS : ${created.odpsPath}`);
+      console.log(`  - ODCS : ${created.odcsPath}`);
+      console.log(`\nActivate it with: bun run project use ${created.relPath}`);
+      return;
+    }
+    if (action === "use") {
+      const target = positionals[2] ?? (typeof flags.path === "string" ? flags.path : "");
+      if (!target) {
+        console.error("Usage: bun run project use <path>  (e.g., bun run project use data-products/commerce/customer-orders)");
+        process.exit(1);
+      }
+      const res = setActiveProject(rawCwd, target);
+      console.log(`Active project set in .sdd/workspace.yaml -> '${res.activeProject}' (${res.projectId}: ${res.projectName})`);
+      return;
+    }
+    if (action === "reset") {
+      const cleared = clearActiveProject(rawCwd);
+      console.log(
+        cleared
+          ? "Cleared .sdd/workspace.yaml — CLI now defaults to current working directory."
+          : "No .sdd/workspace.yaml set — already using current working directory.",
+      );
+      return;
+    }
+    console.error(`Unknown project subcommand: ${action}. Use 'list', 'new', 'use <path>', or 'reset'.`);
+    process.exit(1);
+  }
+
+  if (command === "initiative") {
+    if (subcommand === "list") {
+      const items = listInitiatives(rootDir);
+      if (items.length === 0) {
+        console.log("No initiatives found.");
+        return;
+      }
+      console.log(`Initiatives (${items.length}):`);
+      for (const it of items) {
+        const mode = it.sharded ? "sharded" : "default";
+        console.log(`  - ${it.id} [${mode}] stage=${it.stage} (${it.status}) — ${it.title} (${it.contextPath})`);
+      }
+      return;
+    }
+    if (subcommand === "new") {
+      const id = typeof flags.id === "string" ? flags.id : "";
+      const title = typeof flags.title === "string" ? flags.title : "";
+      if (!id || !title) {
+        console.error('Usage: bun src/cli.ts initiative new --id <slug> --title "<title>" [--root <dir>]');
+        process.exit(1);
+      }
+      const created = initInitiative(rootDir, { id, title });
+      console.log(`Created isolated initiative '${id}':`);
+      console.log(`  - Context : ${created.contextPath}`);
+      console.log(`  - Spec    : ${created.specPath}`);
+      console.log(`  - Design  : ${created.designPath}`);
+      console.log(`  - Tasks   : ${created.tasksPath}`);
+      console.log(`  - Audit   : ${created.auditPath}`);
+      console.log(`\nRun commands scoped to this initiative with: --initiative ${id}`);
+      return;
+    }
+    console.error(`Unknown initiative subcommand: ${subcommand ?? "(none)"}. Use 'list' or 'new'.`);
+    process.exit(1);
+  }
+
+  if (command === "estimate") {
+    const project = loadProject(rootDir, { initiativeId });
+    const driverId =
+      typeof flags.driver === "string"
+        ? (flags.driver as FactoryDriverId)
+        : (project.config.factory?.driver ?? "claude-cli");
+    const presetFlag =
+      typeof flags.preset === "string" ? (flags.preset as FactoryPresetId) : undefined;
+    if (presetFlag && !["demo", "prod"].includes(presetFlag)) {
+      console.error(`Invalid --preset '${presetFlag}'. Expected: demo | prod`);
+      process.exit(1);
+    }
+    const est = estimateRemainingRunCost(project, driverId, presetFlag);
+    console.log(formatCostEstimateSummary(est, project.config.project.id));
+    return;
+  }
+
+  if (command === "factory") {
+    const qaModeFlag =
+      typeof flags["qa-mode"] === "string"
+        ? (flags["qa-mode"] as "direct" | "human" | "agent-then-human")
+        : undefined;
+    if (qaModeFlag && !["direct", "human", "agent-then-human"].includes(qaModeFlag)) {
+      console.error(`Invalid --qa-mode '${qaModeFlag}'. Expected: direct | human | agent-then-human`);
+      process.exit(1);
+    }
+    const reviewPhasesFlag = flags["review-phases"] ? true : undefined;
+    const autonomousFlag = flags.autonomous ? true : undefined;
+
+    if (subcommand === "status") {
+      const project = loadProject(rootDir, { initiativeId });
+      const stack = resolveSelectedStack(project);
+      const next = planNextFactoryAction(project, 0, undefined, {
+        reviewEveryPhase: reviewPhasesFlag,
+        qaMode: qaModeFlag,
+        autonomous: autonomousFlag,
+      });
+      const roleDriversCfg = project.config.factory?.role_drivers;
+      console.log(`Initiative   : ${project.context.initiative.id} (${project.contextPath})`);
+      console.log(`Factory Mode : ${stack.factory} (driver: ${project.config.factory?.driver ?? "mock"})`);
+      console.log(
+        `Loop Controls: autonomous=${autonomousFlag ?? project.config.factory?.autonomous ?? false}, review_every_phase=${reviewPhasesFlag ?? project.config.factory?.review_every_phase ?? false}, qa_mode=${qaModeFlag ?? project.config.factory?.qa_mode ?? "direct"}${roleDriversCfg ? `, role_drivers=${JSON.stringify(roleDriversCfg)}` : ""}`,
+      );
+      console.log(`Parallelism  : max_parallel_workers=${project.config.factory?.max_parallel_workers ?? 3}, worktrees=${project.config.factory?.worktree_isolation ?? true}, max_fix_cycles=${project.config.factory?.max_fix_cycles ?? 3}`);
+      console.log(`Next Action  : ${JSON.stringify(next)}`);
+      maybeEmitDag(rootDir, initiativeId, flags);
+      return;
+    }
+
+    if (subcommand === "answer") {
+      const project = loadProject(rootDir, { initiativeId });
+      const openQs = (project.context.discovery?.open_questions ?? []).filter((q) => q.status === "open");
+      if (openQs.length === 0) {
+        console.log("No open questions pending in context.yaml. Ready to run `bun run factory resume`.");
+        return;
+      }
+
+      const actor = typeof flags.actor === "string" ? flags.actor : "human";
+      let answers: Record<string, string> = {};
+
+      if (typeof flags["answers-json"] === "string") {
+        const raw = fs.readFileSync(path.resolve(flags["answers-json"]), "utf8");
+        answers = JSON.parse(raw) as Record<string, string>;
+      } else {
+        console.log(`\n=== Open Requirements Questions (${openQs.length}) ===`);
+        console.log(`Answer each question below (press Enter to skip a question for now):\n`);
+        const rl = createInterface({ input: process.stdin, output: process.stdout });
+        try {
+          for (const q of openQs) {
+            console.log(`[${q.id}] (${q.topic ?? "general"}): ${q.question}`);
+            const ans = await rl.question("  Your answer: ");
+            if (ans.trim()) {
+              answers[q.id] = ans.trim();
+            }
+          }
+        } finally {
+          rl.close();
+        }
+      }
+
+      const recorded = recordHumanAnswers(rootDir, answers, { actor, initiativeId });
+      console.log(
+        `\nRecorded ${recorded.resolvedIds.length} answer(s) as '${actor}' (${recorded.resolvedIds.join(", ") || "none"}). Remaining open: ${recorded.remainingOpen}.`,
+      );
+      if (recorded.remainingOpen === 0) {
+        if (recorded.interviewerGateOk) {
+          console.log(`PASS: Interviewer stage gatekeeper verified.`);
+        } else {
+          console.warn(
+            `WARN: Interviewer gatekeeper reported ${recorded.interviewerFailures.length} issue(s): ${recorded.interviewerFailures.join("; ")}`,
+          );
+        }
+        const initFlag = initiativeId ? ` --initiative ${initiativeId}` : "";
+        console.log(`\nNext step:\n  bun run factory resume --${initFlag}`);
+      }
+      return;
+    }
+
+    if (subcommand === "retro") {
+      const project = loadProject(rootDir, { initiativeId });
+      const retro = buildFactoryRetro(rootDir, project);
+      console.log(`=== SDD Factory Operational Retrospective (${project.config.project.id}) ===`);
+      console.log(
+        `Runs Analyzed : ${retro.runsAnalyzed} | Total Steps: ${retro.totalSteps} | Fix Cycles: ${retro.totalFixCycles}`,
+      );
+      console.log(
+        `Total Spend   : ${retro.totalTokens.toLocaleString("en-US")} tokens | $${retro.totalCostUsd.toFixed(4)} | Cost/Accepted: $${retro.costPerAcceptedArtifactUsd.toFixed(4)} (${retro.acceptedArtifacts} accepted) | Self-Recovery: ${retro.selfRecoveryRate}%`,
+      );
+      console.log(
+        `Token Audit   : re-read/cache share=${retro.tokenEfficiency.reReadSharePct}% | output share=${retro.tokenEfficiency.outputSharePct}% (in=${retro.tokenEfficiency.inputTokens.toLocaleString("en-US")}, cache=${retro.tokenEfficiency.cacheReadTokens.toLocaleString("en-US")}, out=${retro.tokenEfficiency.outputTokens.toLocaleString("en-US")})`,
+      );
+      if (retro.scheduleHealth) {
+        const sh = retro.scheduleHealth;
+        console.log(
+          `Schedule Log  : [${sh.verdict}] ${sh.loggedRuns} run(s) | no_change=${sh.noChangePct}% (${sh.noChangeCount}) | failed=${sh.failedPct}% (${sh.failedCount}) | drafts=${sh.draftLeftCount}`,
+        );
+      }
+      if (retro.tokenEfficiency.topExpensiveSteps.length > 0) {
+        console.log(`\nTop Expensive Steps (Cost Audit):`);
+        for (const s of retro.tokenEfficiency.topExpensiveSteps) {
+          console.log(
+            `  - [${s.suggestion}] ${s.action} (${s.role}/${s.model}): ${s.totalTokens.toLocaleString("en-US")} tok | $${s.costUsd.toFixed(4)} — ${s.reason}`,
+          );
+        }
+      }
+      if (retro.layerBreakdown.length > 0) {
+        console.log(`\nFailure Layer Attribution (Harness / Loop / Graph):`);
+        for (const l of retro.layerBreakdown) {
+          console.log(`  - ${l.layer}: ${l.count}x (primary: ${l.topSubsystem})`);
+        }
+      }
+      if (retro.failureHotspots.length > 0) {
+        console.log(`\nTop Failure Hotspots:`);
+        for (const h of retro.failureHotspots) {
+          console.log(`  - [${h.layer} / ${h.subsystem}] ${h.key} (${h.count}x): ${h.sample}`);
+        }
+      }
+      if (retro.driverSummary.length > 0) {
+        console.log(`\nRole / Driver Telemetry:`);
+        for (const d of retro.driverSummary) {
+          console.log(`  - ${d.role}: calls=${d.calls}, failures=${d.failures}, cost=$${d.costUsd.toFixed(4)}`);
+        }
+      }
+      if (retro.rejectedSamples.length > 0) {
+        console.log(`\nRecorded Rejected Approaches (${retro.rejectedApproachCount}):`);
+        for (const r of retro.rejectedSamples) {
+          console.log(`  - [${r.scope} cycle ${r.cycle}] ${r.approach} -> ${r.reason}`);
+        }
+      }
+      console.log(`\nEvidence-Backed Recommendations:`);
+      for (const rec of retro.recommendations) {
+        console.log(`  - ${rec}`);
+      }
+      if (flags["emit-constraints"]) {
+        const draft = emitPostmortemConstraints(rootDir, project, retro);
+        console.log(
+          `\nEmitted ${draft.upgradeCount} reviewable Stage 7 constraint proposal(s) -> ${draft.relativePath} (never auto-applied).`,
+        );
+      }
+      return;
+    }
+
+    if (subcommand === "inbox") {
+      const wsDir = typeof flags.root === "string" ? path.resolve(flags.root) : process.cwd();
+      const inbox = buildWorkspaceInbox(wsDir);
+      console.log(formatWorkspaceInbox(inbox));
+      return;
+    }
+
+    if (subcommand === "fuzz") {
+      const project = loadProject(rootDir, { initiativeId });
+      const report = runDataProductFuzz(rootDir, project, {
+        updateBaseline: Boolean(flags["update-baseline"]),
+        strict: Boolean(flags.strict),
+      });
+      console.log(formatFuzzReport(report));
+      if (report.releaseBlocked) {
+        process.exit(1);
+      }
+      return;
+    }
+
+    if (subcommand === "garden") {
+      const project = loadProject(rootDir, { initiativeId });
+      const report = runCodeGardenSweep(rootDir, project, {
+        emitPlan: Boolean(flags["emit-plan"]),
+      });
+      console.log(formatGardenReport(report));
+      return;
+    }
+
+    if (subcommand === "run" || subcommand === "resume") {
+      const project = loadProject(rootDir, { initiativeId });
+      const stack = resolveSelectedStack(project);
+      if (stack.factory === "none" && !flags.force) {
+        console.error(
+          "Factory layer is disabled (stack.factory: none). Enable it with `bun run stack -- --factory headless` (or `--factory all`), or pass `--force`.",
+        );
+        process.exit(1);
+      }
+
+      const driverId: FactoryDriverId =
+        typeof flags.driver === "string"
+          ? (flags.driver as FactoryDriverId)
+          : (project.config.factory?.driver ?? "mock");
+      const autoApprove = Boolean(flags.yes || flags["auto-approve"] || process.env.SDD_AUTO_APPROVE === "1");
+      const dryRun = Boolean(flags["dry-run"]);
+
+      const roleDrivers: Record<string, FactoryDriverId> = {};
+      if (typeof flags["reviewer-driver"] === "string") {
+        const revDrv = flags["reviewer-driver"] as FactoryDriverId;
+        roleDrivers.stage_reviewer = revDrv;
+        roleDrivers.reviewer_standards = revDrv;
+        roleDrivers.reviewer_spec = revDrv;
+      }
+      if (typeof flags["answerer-driver"] === "string") {
+        roleDrivers.answerer = flags["answerer-driver"] as FactoryDriverId;
+      }
+      if (typeof flags["implementer-driver"] === "string") {
+        roleDrivers.implementer = flags["implementer-driver"] as FactoryDriverId;
+      }
+      if (typeof flags["verifier-driver"] === "string") {
+        roleDrivers.verifier = flags["verifier-driver"] as FactoryDriverId;
+      }
+      const effectiveQaMode =
+        qaModeFlag ?? (typeof flags["answerer-driver"] === "string" ? "agent-then-human" : undefined);
+
+      const vcsProviderFlag =
+        typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : undefined;
+      if (vcsProviderFlag && !["disabled", "local-git", "github", "gitlab"].includes(vcsProviderFlag)) {
+        console.error(`Invalid --vcs '${vcsProviderFlag}'. Expected: disabled | local-git | github | gitlab`);
+        process.exit(1);
+      }
+      const vcsTransportFlag =
+        typeof flags["vcs-transport"] === "string" ? (flags["vcs-transport"] as VcsTransport) : undefined;
+      if (vcsTransportFlag && !["cli", "mcp"].includes(vcsTransportFlag)) {
+        console.error(`Invalid --vcs-transport '${vcsTransportFlag}'. Expected: cli | mcp`);
+        process.exit(1);
+      }
+      const presetFlag =
+        typeof flags.preset === "string" ? (flags.preset as FactoryPresetId) : undefined;
+      if (presetFlag && !["demo", "prod"].includes(presetFlag)) {
+        console.error(`Invalid --preset '${presetFlag}'. Expected: demo | prod`);
+        process.exit(1);
+      }
+      const timeoutSec = typeof flags.timeout === "string" ? Number(flags.timeout) : undefined;
+      if (timeoutSec !== undefined && (!Number.isFinite(timeoutSec) || timeoutSec < 10)) {
+        console.error(`Invalid --timeout '${flags.timeout}'. Expected number of seconds >= 10.`);
+        process.exit(1);
+      }
+      const rungFlag = typeof flags.rung === "string" ? (flags.rung as AutonomyRung) : undefined;
+      if (rungFlag && !["investigate", "draft", "autopilot", "full-autopilot"].includes(rungFlag)) {
+        console.error(`Invalid --rung '${rungFlag}'. Expected: investigate | draft | autopilot | full-autopilot`);
+        process.exit(1);
+      }
+      const ifChangedFlag = Boolean(flags["if-changed"]);
+
+      // Short-circuit BEFORE the pre-flight cost prompt when --if-changed detects nothing changed ($0.00)
+      if (ifChangedFlag && !dryRun) {
+        const changeCheck = checkIfChanged(rootDir, project, initiativeId);
+        if (!changeCheck.changed) {
+          appendFactoryRunLog(rootDir, {
+            runId: `factory-noop-${Date.now()}`,
+            initiativeId: initiativeId ?? project.context.initiative.id,
+            status: "NO_CHANGE",
+            driver: driverId,
+            rung: rungFlag ?? project.config.factory?.autonomy_rung,
+            steps: 0,
+            fixCycles: 0,
+            tokens: 0,
+            costUsd: 0,
+            note: `fingerprint unchanged (${changeCheck.currentSha})`,
+          });
+          console.log(
+            `NO_CHANGE: Workspace fingerprint unchanged (${changeCheck.currentSha}) — skipped LLM execution ($0.00).`,
+          );
+          return;
+        }
+      }
+
+      const confirmed = await confirmPreFlightCost(rootDir, initiativeId, driverId, {
+        autoApprove,
+        dryRun,
+        preset: presetFlag,
+      });
+      if (!confirmed) {
+        process.exit(1);
+      }
+
+      if (subcommand === "resume" && typeof flags.approve === "string") {
+        const actor = typeof flags.actor === "string" ? flags.actor : "human-approver";
+        const updatedCtx = approveGate(rootDir, flags.approve, actor, "Approved via sdd factory resume", initiativeId);
+        console.log(`Approved gate '${flags.approve}' as '${actor}'${initiativeId ? ` (initiative=${initiativeId})` : ""}.`);
+        // Mirror gate approval onto the active Pull Request if VCS is enabled
+        const vcsCfg = {
+          ...(project.config.factory?.vcs ?? { provider: "disabled" as VcsProviderId }),
+          ...(vcsProviderFlag ? { provider: vcsProviderFlag } : {}),
+          ...(vcsTransportFlag ? { transport: vcsTransportFlag } : {}),
+        };
+        if (vcsCfg.provider !== "disabled" && updatedCtx.pull_request?.id) {
+          const vcs = createVcsAdapter(vcsCfg);
+          const existingPr = readPullRequest(rootDir, updatedCtx.pull_request.id, vcsCfg.prs_dir);
+          if (existingPr) {
+            vcs.recordApproval({
+              rootDir,
+              pr: existingPr,
+              gateId: flags.approve,
+              actor,
+              notes: "Approved via sdd factory resume",
+            });
+          }
+        }
+      }
+
+      const res = await runFactory({
+        rootDir,
+        initiativeId,
+        driverId,
+        roleDrivers: Object.keys(roleDrivers).length > 0 ? roleDrivers : undefined,
+        reviewEveryPhase: reviewPhasesFlag,
+        qaMode: effectiveQaMode,
+        autonomous: autonomousFlag,
+        vcsProvider: vcsProviderFlag,
+        vcsTransport: vcsTransportFlag,
+        preset: presetFlag,
+        autonomyRung: rungFlag,
+        ifChanged: ifChangedFlag,
+        workerTimeoutMs: timeoutSec ? Math.round(timeoutSec * 1000) : undefined,
+        dryRun,
+        enforceStageGatekeepers: !Boolean(flags["skip-gatekeepers"]),
+        verifyOutputFilesOnDisk: !Boolean(flags["skip-disk"]),
+        onEvent: (msg) => console.log(msg),
+      });
+
+      const costNote = res.totalUsage
+        ? `, tokens=${res.totalUsage.totalTokens}, cost=$${res.totalUsage.costUsd.toFixed(4)}`
+        : "";
+      const prNote = res.pullRequest
+        ? `, pr=${res.pullRequest.id}(${res.pullRequest.status}:${res.pullRequest.branch}->${res.pullRequest.base_branch})`
+        : "";
+      console.log(`Factory Run ${res.runId} -> status=${res.status} (driver=${res.driver}, steps=${res.stepsExecuted}, fixCycles=${res.fixCyclesUsed}${costNote}${prNote})`);
+      for (const entry of res.timeline) {
+        const taskPart = entry.taskId ? ` [${entry.taskId}]` : "";
+        const wtPart = entry.worktree ? ` (wt:${entry.worktree})` : "";
+        console.log(`  [${entry.verdict}] step ${entry.step} ${entry.action}${taskPart}${wtPart} (${entry.role}/${entry.model}): ${entry.summary}`);
+      }
+      if (res.status === "PAUSED_FOR_ANSWERS" && res.openQuestions) {
+        const initFlag = initiativeId ? ` --initiative ${initiativeId}` : "";
+        console.log(`\nPaused for human answers (${res.openQuestions.length} open question(s)):`);
+        for (const q of res.openQuestions) {
+          console.log(`  - [${q.id}] (${q.topic ?? "general"}): ${q.question}`);
+        }
+        console.log(
+          `\nAnswer them interactively (or pass --answers-json <file>):\n  bun run factory answer --${initFlag}`,
+        );
+      } else if (res.status === "PAUSED_AT_GATE" && res.pausedGate) {
+        const initFlag = initiativeId ? ` --initiative ${initiativeId}` : "";
+        if (res.pausedGate.approvalPackagePath) {
+          console.log(`\nApproval Evidence Package: ${res.pausedGate.approvalPackagePath}`);
+        }
+        console.log(
+          `\nPaused at human gate '${res.pausedGate.gateId}'. Resume with:\n  bun src/cli.ts factory resume${initFlag} --approve ${res.pausedGate.gateId} --actor "<your-name>"`,
+        );
+      } else if (
+        res.status === "BLOCKED" ||
+        res.status === "STALLED" ||
+        res.status === "BUDGET_EXCEEDED" ||
+        res.status === "ENVIRONMENT_FAILURE"
+      ) {
+        maybeEmitDag(rootDir, initiativeId, flags);
+        console.error(`\n${res.status}: ${res.blockedReason}`);
+        process.exit(1);
+      }
+      maybeEmitDag(rootDir, initiativeId, flags);
+      return;
+    }
+
+    console.error(`Unknown factory subcommand: ${subcommand ?? "(none)"}. Use 'run', 'answer', 'resume', 'status', 'retro', 'inbox', 'fuzz', or 'garden'.`);
+    process.exit(1);
+  }
+
+  if (command === "pr") {
+    const project = loadProject(rootDir, { initiativeId });
+    const vcsCfg = project.config.factory?.vcs ?? { provider: "local-git" as VcsProviderId };
+    const prsDir = vcsCfg.prs_dir ?? ".sdd/prs";
+    const action = subcommand ?? "list";
+
+    if (action === "list") {
+      const prs = listPullRequests(rootDir, prsDir);
+      console.log(`Pull Requests (${project.config.project.id}, vcs=${vcsCfg.provider}):`);
+      if (prs.length === 0) {
+        console.log("  (none yet — run `bun run factory run` with vcs enabled to open a change branch & PR)");
+        return;
+      }
+      for (const pr of prs) {
+        const mergePart = pr.merge_commit ? ` @ ${pr.merge_commit}` : "";
+        console.log(
+          `  - ${pr.id} [${pr.status.toUpperCase()}] ${pr.branch} -> ${pr.base_branch}${mergePart} | approvals=${pr.approvals.length}, comments=${pr.comments.length} | ${pr.title}`,
+        );
+      }
+      return;
+    }
+
+    if (action === "view") {
+      const prId = positionals[2];
+      if (!prId) {
+        console.error("Usage: bun src/cli.ts pr view <PR-ID> [--root <dir>]");
+        process.exit(1);
+      }
+      const pr = readPullRequest(rootDir, prId, prsDir);
+      if (!pr) {
+        console.error(`Pull Request '${prId}' not found in ${path.join(rootDir, prsDir)}.`);
+        process.exit(1);
+      }
+      console.log(formatPullRequestMarkdown(pr, rootDir));
+      return;
+    }
+
+    if (action === "merge") {
+      const prId = positionals[2];
+      if (!prId) {
+        console.error("Usage: bun src/cli.ts pr merge <PR-ID> [--actor <name>] [--root <dir>]");
+        process.exit(1);
+      }
+      const pr = readPullRequest(rootDir, prId, prsDir);
+      if (!pr) {
+        console.error(`Pull Request '${prId}' not found in ${path.join(rootDir, prsDir)}.`);
+        process.exit(1);
+      }
+      const actor = typeof flags.actor === "string" ? flags.actor : "human-approver";
+      const vcs = createVcsAdapter(vcsCfg.provider === "disabled" ? { ...vcsCfg, provider: "local-git" } : vcsCfg);
+      const merged = vcs.mergePr({ rootDir, pr, actor, notes: "Merged via `sdd pr merge`" });
+      console.log(
+        `Merged ${merged.id} (${merged.branch} -> ${merged.base_branch}${merged.merge_commit ? ` @ ${merged.merge_commit}` : ""}) as '${actor}'.`,
+      );
+      return;
+    }
+
+    console.error(`Unknown pr subcommand: '${action}'. Use 'list', 'view <PR-ID>', or 'merge <PR-ID>'.`);
+    process.exit(1);
+  }
+
+  if (command === "stack") {
+    const setAll = Boolean(flags.all);
+    const runtimes = setAll ? "all" : parseListFlag<RuntimeId>(flags.runtimes);
+    const specEngines = setAll ? "all" : parseListFlag<SpecEngineId>(flags["spec-engines"]);
+    const factory = typeof flags.factory === "string" ? (flags.factory as FactoryMode) : setAll ? "none" : undefined;
+    const rawRunner = parseListFlag<FactoryRunnerId>(flags["factory-runner"]);
+    const factoryRunner: FactoryRunnerSelection | undefined =
+      rawRunner === "all"
+        ? "all"
+        : Array.isArray(rawRunner)
+          ? rawRunner.length === 1
+            ? rawRunner[0]
+            : rawRunner
+          : undefined;
+    const contextGraph =
+      typeof flags["context-graph"] === "string"
+        ? (flags["context-graph"] as ContextGraphProviderId)
+        : undefined;
+
+    if (!runtimes && !specEngines && !factory && !factoryRunner && !contextGraph) {
+      const project = loadProject(rootDir);
+      const active = resolveSelectedStack(project);
+      const graphInfo = resolveEffectiveGraphProvider(rootDir, project.config.context_graph);
+      console.log(`Active Stack (.sdd/config.yaml):`);
+      console.log(`  Runtimes       : ${active.runtimes.map((r) => r.id).join(", ") || "none"} (config: ${JSON.stringify(project.config.stack?.runtimes ?? "all")})`);
+      console.log(`  Spec Engines   : ${active.specEngines.join(", ") || "none"} (config: ${JSON.stringify(project.config.stack?.spec_engines ?? "all")})`);
+      console.log(`  Factory Layer  : ${active.factory} (opt-in: none | in-session | headless | all)`);
+      console.log(`  Factory Runners: ${active.factoryRunners.join(", ")} (pluggable: local | kestra | symphony | all)`);
+      console.log(
+        `  Context Graph  : ${graphInfo ? `${graphInfo.configured} (active: ${graphInfo.effective}${graphInfo.fallbackUsed ? " fallback" : ""})` : "none"} (pluggable: codegraph | graphify | builtin | none)`,
+      );
+      console.log(`  Prune Old      : ${active.pruneUnselected}`);
+      console.log(`\nAvailable Runtimes        : ${project.runtimeAdapters.map((r) => r.id).join(", ")}`);
+      console.log(`Available Spec Engines    : openspec, github-speckit, kiro, native-sdd`);
+      console.log(`Available Factory Runners : local, kestra, symphony`);
+      console.log(`Available Context Graphs  : codegraph, graphify, builtin, none`);
+      console.log(`\nExamples:`);
+      console.log(`  bun run stack -- --runtimes claude-code --spec-engines openspec`);
+      console.log(`  bun run stack -- --factory headless --factory-runner all --context-graph codegraph`);
+      console.log(`  bun run stack -- --context-graph graphify`);
+      return;
+    }
+
+    const res = setProjectStack({ rootDir, runtimes, specEngines, factory, factoryRunner, contextGraph });
+    console.log(
+      `Updated stack -> runtimes=[${res.selectedRuntimes.join(", ")}], spec_engines=[${res.selectedSpecEngines.join(", ")}], factory=${res.selectedFactory}, runners=[${res.selectedFactoryRunners.join(", ")}]${contextGraph ? `, context_graph=${contextGraph}` : ""}`,
+    );
+    console.log(
+      `Compiled ${res.totalFiles} files (${res.created.length} created, ${res.updated.length} updated, ${res.unchanged.length} unchanged, ${res.pruned.length} pruned).`,
+    );
+    return;
+  }
+
+  if (command === "graph") {
+    const project = loadProject(rootDir, { initiativeId });
+    const providerOverride =
+      typeof flags.provider === "string" ? (flags.provider as ContextGraphProviderId) : undefined;
+    const cfg = {
+      ...(project.config.context_graph ?? { provider: "codegraph" as ContextGraphProviderId, fallback_to_builtin: true }),
+      ...(providerOverride ? { provider: providerOverride } : {}),
+    };
+    const action = subcommand ?? "summary";
+
+    if (action === "build") {
+      const res = refreshContextGraph(rootDir, cfg);
+      console.log(`Context Graph (${res.configured} -> ${res.effective}): ${res.detail}`);
+      return;
+    }
+
+    const graph = buildBuiltinDataProductGraph(rootDir);
+    if (action === "summary") {
+      const resolved = resolveEffectiveGraphProvider(rootDir, cfg);
+      console.log(
+        `Context Graph Provider: configured=${cfg.provider}, active=${resolved?.effective ?? "none"}${resolved?.fallbackUsed ? ` (${resolved.fallbackReason})` : ""}\n`,
+      );
+      console.log(formatGraphSummaryMd(graph));
+      return;
+    }
+
+    if (action === "impact") {
+      const query = positionals[2] ?? "";
+      if (!query) {
+        console.error("Usage: bun src/cli.ts graph impact <node_id_or_label> [--root <dir>]");
+        process.exit(1);
+      }
+      const impact = computeImpactRadius(graph, query, 3);
+      if (!impact.startNode) {
+        console.error(`No node matching '${query}' found in context graph.`);
+        process.exit(1);
+      }
+      console.log(`Impact Radius for [${impact.startNode.kind}] ${impact.startNode.id} (${impact.impacted.length} connected node(s)):`);
+      for (const item of impact.impacted) {
+        console.log(`  d=${item.depth} ${item.via} [${item.node.kind}] ${item.node.id}`);
+      }
+      return;
+    }
+
+    console.error(`Unknown graph subcommand: '${action}'. Use 'build', 'summary', or 'impact <node>'.`);
+    process.exit(1);
+  }
+
+  if (command === "upstream") {
+    if (subcommand === "discover") {
+      const reports = discoverUpstream({
+        rootDir: upstreamRoot,
+        upgrade: !Boolean(flags.pinned),
+        sourceFilter: typeof flags.source === "string" ? flags.source : undefined,
+        cacheDir: typeof flags["cache-dir"] === "string" ? flags["cache-dir"] : undefined,
+      });
+      for (const r of reports) {
+        const commitNote = r.pinnedCommit !== r.resolvedCommit ? ` -> latest ${r.resolvedCommit.slice(0, 10)}` : "";
+        console.log(
+          `${r.id}@${r.pinnedCommit.slice(0, 10)}${commitNote}: ${r.currentlySynced}/${r.totalAvailable} synced (${r.newSkills.length} additional available)`,
+        );
+        if (r.newSkills.length > 0) {
+          console.log(`  Available to add: ${r.newSkills.join(", ")}`);
+        }
+      }
+      console.log(`\nSync all latest skills with: bun run upstream:sync:all (or add --source pstack)`);
+      return;
+    }
+    if (subcommand === "sync") {
+      const res = syncUpstream({
+        rootDir: upstreamRoot,
+        upgrade: Boolean(flags.upgrade),
+        allSkills: Boolean(flags["all-skills"]),
+        sourceFilter: typeof flags.source === "string" ? flags.source : undefined,
+        cacheDir: typeof flags["cache-dir"] === "string" ? flags["cache-dir"] : undefined,
+      });
+      console.log(`Synced ${res.syncedFiles} upstream file(s) across ${res.sources.length} repo(s):`);
+      for (const s of res.sources) {
+        const moved = s.previousCommit !== s.resolvedCommit ? ` (upgraded from ${s.previousCommit.slice(0, 10)})` : "";
+        console.log(`  - ${s.id}@${s.resolvedCommit.slice(0, 10)} [${s.mode}]${moved}: ${s.skillCount} skill(s), ${s.fileCount} ref/agent/hook file(s)`);
+      }
+      return;
+    }
+    if (subcommand === "check") {
+      const res = checkUpstreamIntegrity(upstreamRoot);
+      if (!res.ok) {
+        console.error(`FAIL: Upstream integrity check failed (${res.errors.length} error(s)):`);
+        for (const e of res.errors) console.error(`  - ${e}`);
+        process.exit(1);
+      }
+      console.log(`PASS: All ${res.checkedFiles} pinned upstream file(s) match .upstream-lock.json with zero local edits.`);
+      return;
+    }
+    console.error(`Unknown upstream subcommand: ${subcommand ?? "(none)"}. Use 'sync', 'discover', or 'check'.`);
+    process.exit(1);
+  }
+
+  if (command === "compile") {
+    const checkOnly = Boolean(flags.check);
+    const rawRunner = parseListFlag<FactoryRunnerId>(flags["factory-runner"]);
+    const factoryRunner: FactoryRunnerSelection | undefined =
+      rawRunner === "all"
+        ? "all"
+        : Array.isArray(rawRunner)
+          ? rawRunner.length === 1
+            ? rawRunner[0]
+            : rawRunner
+          : undefined;
+    const stackOverride: StackSelectionOverride | undefined =
+      flags.runtimes || flags["spec-engines"] || flags.factory || factoryRunner
+        ? {
+            runtimes: parseListFlag<RuntimeId>(flags.runtimes),
+            specEngines: parseListFlag<SpecEngineId>(flags["spec-engines"]),
+            factory: typeof flags.factory === "string" ? (flags.factory as FactoryMode) : undefined,
+            factoryRunner,
+          }
+        : undefined;
+
+    const res = compileProject({ rootDir, checkOnly, stackOverride, initiativeId });
+    if (checkOnly) {
+      if (res.ok) {
+        console.log(
+          `PASS: All ${res.totalFiles} compiled SDD artifacts are up to date (runtimes=[${res.selectedRuntimes.join(", ")}], spec_engines=[${res.selectedSpecEngines.join(", ")}], factory=${res.selectedFactory}, runners=[${res.selectedFactoryRunners.join(", ")}]).`,
+        );
+      } else {
+        console.error(`FAIL: ${res.drifted.length}/${res.totalFiles} generated artifact(s) drifted:`);
+        for (const d of res.drifted) {
+          console.error(`  - [${d.reason}] ${d.path}`);
+        }
+        console.error("Run `bun run compile` to regenerate.");
+        process.exit(1);
+      }
+    } else {
+      const prunedNote = res.pruned.length > 0 ? `, ${res.pruned.length} pruned` : "";
+      console.log(
+        `Compiled ${res.totalFiles} files (${res.created.length} created, ${res.updated.length} updated, ${res.unchanged.length} unchanged${prunedNote}) [runtimes=${res.selectedRuntimes.join(",")}; spec_engines=${res.selectedSpecEngines.join(",")}; factory=${res.selectedFactory}; runners=${res.selectedFactoryRunners.join(",")}].`,
+      );
+    }
+    return;
+  }
+
+  if (command === "sync") {
+    const engineId = typeof flags.engine === "string" ? (flags.engine as SpecEngineId) : undefined;
+    const res = syncProject({ rootDir, engineId, initiativeId });
+    console.log(
+      `Synced from ${res.engineId} (${res.tasksPath}): ${res.updatedTaskIds.length} task(s) updated (${res.doneCount} done, ${res.readyCount} ready).`,
+    );
+    if (res.updatedTaskIds.length > 0) {
+      console.log(`  Updated IDs: ${res.updatedTaskIds.join(", ")}`);
+    }
+    return;
+  }
+
+  if (command === "status") {
+    const project = loadProject(rootDir, { initiativeId });
+    const activeStack = resolveSelectedStack(project);
+    const dag = computeTaskWaves(project.context.tasks ?? []);
+    const gates = resolveEffectiveGates(project.config, project.context, project.activePacks);
+    const readyTasks = (project.context.tasks ?? []).filter((t) => t.status === "ready").map((t) => t.id);
+    const specVersions = project.context.spec_versions ?? [];
+    const latestSpecVersion = specVersions.length > 0 ? specVersions[specVersions.length - 1].version : "unversioned";
+
+    console.log(`Project    : ${project.config.project.id} (${rootDir}) [via ${resolvedProject.source}]`);
+    console.log(`Initiative : ${project.context.initiative.id} — ${project.context.initiative.title} (${project.contextPath})`);
+    console.log(`SpecVersion: v${latestSpecVersion} | stage: ${project.context.stage.current} (${project.context.stage.status}) | tier: ${project.context.initiative.change_tier}`);
+    console.log(`Governance : ${project.config.governance.profile}`);
+    console.log(`DomainPacks: ${project.activePacks.map((p) => p.id).join(", ") || "none"}`);
+    console.log(`Upstream   : ${project.upstreamSources.map((u) => `${u.sourceId}@${u.commit.slice(0, 7)}(${u.skills.length})`).join(", ") || "none"}`);
+    console.log(`Stack      : runtimes=[${activeStack.runtimes.map((r) => r.id).join(", ")}] | spec_engines=[${activeStack.specEngines.join(", ")}] | factory=${activeStack.factory}`);
+    console.log(`Decisions  : ${project.context.decisions.filter((d) => d.status === "confirmed").length} confirmed`);
+    console.log(`Task DAG   : ${dag.valid ? `valid (${dag.waves.length} waves)` : `INVALID (${dag.errors.join("; ")})`} | ready frontier: ${readyTasks.join(", ") || "none"}`);
+    console.log(`Effective Gates:`);
+    for (const [gateId, g] of Object.entries(gates)) {
+      const esc = g.escalatedBy.length > 0 ? ` [escalated by: ${g.escalatedBy.join(", ")}]` : "";
+      console.log(`  - ${gateId}: mode=${g.mode} status=${project.context.gates[gateId]?.status ?? "pending"}${esc}`);
+    }
+    maybeEmitDag(rootDir, initiativeId, flags);
+    return;
+  }
+
+  if (command === "check") {
+    if (typeof flags.stage === "string") {
+      const stage = flags.stage as GatekeeperStage;
+      const validStages: GatekeeperStage[] = ["explainer", "interviewer", "spec", "planner", "code", "review"];
+      if (!validStages.includes(stage)) {
+        console.error(`Invalid --stage '${stage}'. Expected one of: ${validStages.join(", ")}`);
+        process.exit(1);
+      }
+      const res = checkStage(rootDir, stage, {
+        verifyOutputFilesOnDisk: !Boolean(flags["skip-disk"]),
+        initiativeId,
+      });
+      if (res.warnings.length > 0) {
+        console.warn(`Warnings (${stage}):`);
+        for (const w of res.warnings) console.warn(`  - ${w}`);
+      }
+      if (!res.ok) {
+        console.error(`FAIL: Stage '${stage}' gatekeeper failed (${res.failures.length} failure(s)):`);
+        for (const f of res.failures) console.error(`  - ${f}`);
+        process.exit(1);
+      }
+      console.log(`PASS: Stage '${stage}' gatekeeper verified.`);
+      maybeEmitDag(rootDir, initiativeId, flags);
+      return;
+    }
+
+    const health = checkProjectHealth(rootDir, { initiativeId });
+    if (!health.dag.valid) {
+      console.error("FAIL: Task DAG validation errors:");
+      for (const e of health.dag.errors) console.error(`  - ${e}`);
+    }
+    if (!health.upstreamCheck.ok) {
+      console.error("FAIL: Upstream integrity errors:");
+      for (const e of health.upstreamCheck.errors) console.error(`  - ${e}`);
+    }
+    if (!health.compileCheck.ok) {
+      console.error(`FAIL: ${health.compileCheck.drifted.length} drifted generated file(s).`);
+      for (const d of health.compileCheck.drifted) console.error(`  - [${d.reason}] ${d.path}`);
+    }
+    if (!health.ok) process.exit(1);
+    console.log(
+      `PASS: DAG valid (${health.dag.waves.length} waves), ${health.upstreamCheck.checkedFiles} upstream files intact, all ${health.compileCheck.totalFiles} compiled artifacts fresh.`,
+    );
+    maybeEmitDag(rootDir, initiativeId, flags);
+    return;
+  }
+
+  if (command === "secrets") {
+    if (flags["install-hook"]) {
+      const res = installGitPreCommitHook(rootDir);
+      if (res.installed) {
+        console.log(`Installed Git pre-commit secret guard -> ${res.hookPath}`);
+      } else {
+        console.log(`Skipped Git pre-commit hook: ${res.reason ?? "already present"} (${res.hookPath})`);
+      }
+      if (!flags.staged) return;
+    }
+    const scan = scanStagedSecrets(rootDir);
+    if (!scan.ok) {
+      console.error(`FAIL: Secret scanner (${scan.engine}) blocked ${scan.findings.length} finding(s):`);
+      for (const f of scan.findings) {
+        console.error(`  - [${f.rule}] ${f.file}${f.line ? `:${f.line}` : ""}: ${f.message}`);
+      }
+      process.exit(1);
+    }
+    console.log(`PASS: Staged secret scan clean (${scan.filesScanned} file(s), engine=${scan.engine}).`);
+    return;
+  }
+
+  if (command === "docs") {
+    const project = loadProject(rootDir, { initiativeId });
+    const outRelPath = typeof flags.out === "string" ? flags.out : undefined;
+    const res = generateSolutionArchitectureDoc(project, { outRelPath, backfillContextRefs: true });
+    if (res.adrSync.updatedDecisionRefs > 0) {
+      persistContext(rootDir, project.context, project.contextPath);
+    }
+    console.log(
+      `Generated Solution Architecture & ADR Log (${res.adrSync.records.length} ADR(s): ${res.adrSync.created.length} created, ${res.adrSync.unchanged.length} existing${res.adrSync.updatedDecisionRefs > 0 ? `, ${res.adrSync.updatedDecisionRefs} adr_ref(s) backfilled` : ""}):`,
+    );
+    console.log(`  - Solution Architecture : ${res.relativeDocPath}`);
+    console.log(`  - ADR Index             : ${path.relative(rootDir, res.adrSync.readmePath)}`);
+    for (const c of res.adrSync.created) {
+      console.log(`  - New ADR               : ${c}`);
+    }
+    return;
+  }
+
+  if (command === "report") {
+    const projectReportScript = path.join(rootDir, "scripts/generate-report.ts");
+    if (fs.existsSync(projectReportScript)) {
+      const forwardArgs: string[] = [];
+      if (flags.dag) forwardArgs.push("--dag");
+      const proc = Bun.spawnSync([process.execPath, projectReportScript, ...forwardArgs], {
+        cwd: rootDir,
+        stdout: "inherit",
+        stderr: "inherit",
+      });
+      if (proc.exitCode !== 0) process.exit(proc.exitCode);
+      return;
+    }
+    // Fallback for newly scaffolded data products without a custom report script yet
+    const project = loadProject(rootDir, { initiativeId });
+    const archRes = generateSolutionArchitectureDoc(project);
+    console.log(`Project    : ${project.config.project.id} (${rootDir}) [via ${resolvedProject.source}]`);
+    console.log(`Initiative : ${project.context.initiative.id} — ${project.context.initiative.title}`);
+    console.log(`Stage      : ${project.context.stage.current} (${project.context.stage.status})`);
+    console.log(
+      `Docs       : ${archRes.relativeDocPath} (${archRes.adrSync.records.length} ADR(s) synced in .sdd/adr/)`,
+    );
+    maybeEmitDag(rootDir, initiativeId, flags);
+    return;
+  }
+
+  if (command === "slice") {
+    const taskId = typeof flags.task === "string" ? flags.task : subcommand ?? "";
+    if (!taskId) {
+      console.error("Usage: bun src/cli.ts slice --task <task_id> [--initiative <id>] [--root <dir>]");
+      process.exit(1);
+    }
+    const project = loadProject(rootDir, { initiativeId });
+    const task = (project.context.tasks ?? []).find((t) => t.id === taskId);
+    if (!task) {
+      console.error(`Task '${taskId}' not found in ${project.contextPath}.`);
+      process.exit(1);
+    }
+    const slice = sliceSpecForTask(project, task);
+    console.log(slice.markdown);
+    console.error(
+      `\n[sdd-slice] ${task.id}: matched=${slice.matchedReqIds.join(",") || "none"}, chars=${slice.sliceChars}/${slice.fullSpecChars} (${slice.reductionPercent}% reduction)`,
+    );
+    return;
+  }
+
+  console.error(`Unknown command: ${command}`);
+  printHelp();
+  process.exit(1);
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

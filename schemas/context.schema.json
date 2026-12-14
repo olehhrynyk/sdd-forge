@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sdd-framework.dev/schemas/context.schema.json",
+  "title": "SDD Shared Context (.sdd/context.yaml)",
+  "type": "object",
+  "required": ["schema_version", "initiative", "stage", "decisions", "gates", "checks", "tasks"],
+  "properties": {
+    "schema_version": { "type": "string" },
+    "initiative": {
+      "type": "object",
+      "required": ["id", "title", "change_tier"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+        "title": { "type": "string" },
+        "change_tier": { "type": "string", "enum": ["initial", "amendment", "partial_rerun", "full_rerun"] },
+        "active_module": { "type": ["string", "null"] },
+        "capability_map_path": { "type": ["string", "null"] }
+      }
+    },
+    "stage": {
+      "type": "object",
+      "required": ["current", "status"],
+      "properties": {
+        "current": {
+          "type": "string",
+          "enum": ["prep", "discovery", "requirements", "specification", "planning", "implementation", "validation", "runtime_verify", "done"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["in_progress", "awaiting_check", "check_failed", "awaiting_gate", "approved", "blocked", "completed"]
+        },
+        "updated_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "artifacts": {
+      "type": "object",
+      "properties": {
+        "scan_results": { "type": "array", "items": { "type": "string" } },
+        "spec_path": { "type": ["string", "null"] },
+        "design_path": { "type": ["string", "null"] },
+        "tasks_path": { "type": ["string", "null"] },
+        "audit_trail_path": { "type": ["string", "null"] }
+      }
+    },
+    "discovery": {
+      "type": "object",
+      "properties": {
+        "entities": { "type": "array", "items": { "type": "object" } },
+        "seams": { "type": "array", "items": { "type": "object" } },
+        "risks": { "type": "array", "items": { "type": "object" } },
+        "open_questions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "question", "status"],
+            "properties": {
+              "id": { "type": "string" },
+              "topic": { "type": "string" },
+              "question": { "type": "string" },
+              "depends_on": { "type": "array", "items": { "type": "string" } },
+              "status": { "type": "string", "enum": ["open", "resolved", "deferred"] },
+              "source_pack": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "topic", "decision", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "topic": { "type": "string" },
+          "decision": { "type": "string" },
+          "rationale": { "type": "string" },
+          "status": { "type": "string", "enum": ["proposed", "confirmed", "superseded"] },
+          "confirmed_by": { "type": ["string", "null"] },
+          "confirmed_at": { "type": ["string", "null"] },
+          "adr_ref": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "spec_versions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["version", "change_tier", "summary"],
+        "properties": {
+          "version": { "type": "string" },
+          "change_tier": { "type": "string", "enum": ["initial", "amendment", "partial_rerun", "full_rerun"] },
+          "summary": { "type": "string" },
+          "affected_tasks": { "type": "array", "items": { "type": "string" } },
+          "timestamp": { "type": "string" }
+        }
+      }
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["mode", "status"],
+        "properties": {
+          "mode": { "type": "string", "enum": ["human", "auto", "disabled"] },
+          "status": { "type": "string", "enum": ["pending", "approved", "changes_requested", "auto_passed", "skipped"] },
+          "escalated_by": { "type": ["string", "null"] },
+          "approvers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["role", "status"],
+              "properties": {
+                "role": { "type": "string" },
+                "actor": { "type": ["string", "null"] },
+                "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+                "signed_at": { "type": ["string", "null"] },
+                "notes": { "type": ["string", "null"] }
+              }
+            }
+          }
+        }
+      }
+    },
+    "checks": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": { "type": "string", "enum": ["not_run", "pass", "fail"] },
+          "ran_at": { "type": ["string", "null"] },
+          "failures": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "slice_type", "status", "blocked_by", "output_paths"],
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "slice_type": { "type": "string", "enum": ["vertical_slice", "prefactor", "verification", "infra"] },
+          "seam": { "type": "string" },
+          "status": { "type": "string", "enum": ["pending", "ready", "in_progress", "done", "invalidated"] },
+          "blocked_by": { "type": "array", "items": { "type": "string" } },
+          "output_paths": { "type": "array", "items": { "type": "string" } },
+          "acceptance_criteria": { "type": "array", "items": { "type": "string" } },
+          "spec_refs": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "axis", "severity", "description", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "axis": { "type": "string", "enum": ["standards", "spec", "doubt", "runtime"] },
+          "severity": { "type": "string", "enum": ["blocking", "warning", "judgment"] },
+          "description": { "type": "string" },
+          "evidence": { "type": "string" },
+          "status": { "type": "string", "enum": ["open", "fixed", "waived"] }
+        }
+      }
+    }
+  }
+}

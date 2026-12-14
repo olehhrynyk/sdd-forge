@@ -1,0 +1,90 @@
+id: "data-engineering"
+name: "Data Engineering & Data Products Pack"
+version: "0.1.0"
+description: "Reference Domain Pack implementing the Data Product SDD lifecycle from sdd-flow-diagram.md (schema scanning, PII governance, MERGE idempotency, and runtime data reconciliation)."
+
+applies_to:
+  project_types: ["data-product", "analytics-pipeline", "etl", "lakehouse"]
+  file_markers:
+    - "dbt_project.yml"
+    - "sqlmesh.yaml"
+    - "dags/"
+    - "pipelines/"
+    - "*.sql"
+
+required_capabilities:
+  - "db_inspector"
+  - "pipeline_runner"
+  - "secret_scanner"
+
+stage_hooks:
+  prep:
+    skill: "sdd-scan"
+    optional: true
+    outputs: ".sdd/scan-results/*.yaml"
+
+  discovery:
+    extract:
+      - "source_tables_and_apis"
+      - "entity_grain_and_primary_keys"
+      - "pii_candidate_columns"
+      - "upstream_freshness_and_volumes"
+
+  requirements:
+    mandatory_topics:
+      - "pii_classification_and_treatment"
+      - "join_types_and_cardinality"
+      - "null_handling_rules"
+      - "freshness_and_latency_sla"
+      - "output_sink_and_partitioning"
+      - "schedule_and_backfill_strategy"
+
+  specification:
+    required_sections:
+      - "Entities & Grain"
+      - "Transformations & Join Semantics"
+      - "Data Quality Rules"
+      - "PII Treatments"
+      - "SLA & Schedule"
+      - "Warnings & Known Caveats"
+
+  implementation:
+    safety_rules:
+      - "Use idempotent MERGE / atomic partition overwrite (never blind INSERT append)"
+      - "Add explicit NULL guards on join keys, denominators, and required output fields"
+      - "Apply confirmed PII masking, hashing, tokenization, or exclusion before downstream exposure"
+      - "Use opaque non-PII tokens (e.g., email-token-1, phone-token-1) in all test fixtures and logs — never embed email-shaped or phone-shaped literals"
+      - "Never hardcode fallback hashing salts or credentials; require the confirmed env var and fail fast if unset"
+      - "Ensure /sdd-reconcile scans output columns & values for ALL flagged PII types (email and phone patterns), measures per-partition SLA duration against the confirmed ceiling, and reports source freshness maxima + duration"
+      - "When project.type is 'data-product', author odps.yaml (ODPS 4.0) and contracts/odcs/<table-slug>.odcs.yaml (ODCS v3.1) matching the target schema and validate via validate-odps.ts"
+      - "Ensure deterministic backfill behavior for any date/partition window"
+
+  validation:
+    checklists:
+      - "skills/packs/data-engineering/checklists/data-product-gates.md"
+
+  runtime_verify:
+    skill: "sdd-reconcile"
+    checks:
+      - "row_counts_vs_expected"
+      - "duplicate_primary_keys"
+      - "pii_leak_scan_in_output"
+      - "data_quality_assertions"
+      - "sla_runtime_conformance"
+      - "volume_anomaly_detection"
+
+gate_escalations:
+  - condition: "pii_candidates > 0"
+    gate: "gate_2_requirements"
+    force_mode: "human"
+    add_approvers:
+      - role: "data_steward"
+        scope: "Approve PII classifications and masking/tokenization treatments"
+      - role: "engineer"
+        scope: "Confirm SLA, join cardinality, and backfill semantics"
+  - condition: "pii_candidates > 0"
+    gate: "gate_6_promote"
+    force_mode: "human"
+    add_approvers:
+      - role: "tech_lead"
+        scope: "Verify zero PII leakage in /sdd-reconcile output before promotion"

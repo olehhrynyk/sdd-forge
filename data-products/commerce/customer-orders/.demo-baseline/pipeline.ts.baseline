@@ -1,0 +1,243 @@
+import type { Database } from "bun:sqlite";
+
+export interface MartBuildResult {
+  runDateUtc: string;
+  customersDeduplicated: number;
+  rowsMerged: number;
+  durationMs: number;
+}
+
+export interface ReconcileCheck {
+  name: string;
+  passed: boolean;
+  observed: string;
+}
+
+export interface ReconcileReport {
+  ok: boolean;
+  runDateUtc: string;
+  checks: ReconcileCheck[];
+}
+
+export function hashEmailSalted(email: string | null, salt: string): string | null {
+  if (!email) return null;
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return null;
+  const hasher = new Bun.CryptoHasher("sha256");
+  hasher.update(`${salt}:${normalized}`);
+  return hasher.digest("hex");
+}
+
+/**
+ * Seam 1 (T-01): Deduplicates raw_customers by latest updated_at,
+ * replaces customer_email with salted SHA-256 hash, and drops customer_phone.
+ */
+export function deduplicateCustomers(db: Database, salt: string): number {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS stg_customers_dedup (
+      customer_id TEXT PRIMARY KEY,
+      customer_email_hash TEXT,
+      segment TEXT,
+      updated_at TEXT NOT NULL
+    );
+  `);
+
+  const latestRows = db
+    .query<{ customer_id: string; customer_email: string | null; segment: string | null; updated_at: string }, []>(`
+      SELECT c.customer_id, c.customer_email, c.segment, c.updated_at
+      FROM raw_customers c
+      INNER JOIN (
+        SELECT customer_id, MAX(updated_at) AS max_updated
+        FROM raw_customers
+        GROUP BY customer_id
+      ) latest
+        ON c.customer_id = latest.customer_id
+       AND c.updated_at = latest.max_updated
+    `)
+    .all();
+
+  const upsert = db.prepare(`
+    INSERT INTO stg_customers_dedup (customer_id, customer_email_hash, segment, updated_at)
+    VALUES (?1, ?2, ?3, ?4)
+    ON CONFLICT(customer_id) DO UPDATE SET
+      customer_email_hash = excluded.customer_email_hash,
+      segment = excluded.segment,
+      updated_at = excluded.updated_at
+  `);
+
+  const tx = db.transaction(() => {
+    for (const row of latestRows) {
+      upsert.run(row.customer_id, hashEmailSalted(row.customer_email, salt), row.segment, row.updated_at);
+    }
+  });
+  tx();
+
+  return latestRows.length;
+}
+
+/**
+ * Seam 2 (T-02): Builds mart_customer_orders_daily for a parameterized runDateUtc
+ * using idempotent MERGE (UPSERT), LEFT JOIN on deduplicated customers, and NULL guards.
+ */
+export function buildCustomerOrdersDaily(db: Database, runDateUtc: string, salt: string): MartBuildResult {
+  const start = performance.now();
+
+  const customersDeduplicated = deduplicateCustomers(db, salt);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS mart_customer_orders_daily (
+      order_id TEXT PRIMARY KEY,
+      order_date_utc TEXT NOT NULL,
+      customer_id TEXT NOT NULL,
+      customer_email_hash TEXT,
+      segment TEXT NOT NULL,
+      gross_cents INTEGER NOT NULL,
+      discount_cents INTEGER NOT NULL,
+      net_revenue_cents INTEGER NOT NULL
+    );
+  `);
+
+  const merged = db.run(
+    `
+    INSERT INTO mart_customer_orders_daily (
+      order_id,
+      order_date_utc,
+      customer_id,
+      customer_email_hash,
+      segment,
+      gross_cents,
+      discount_cents,
+      net_revenue_cents
+    )
+    SELECT
+      o.order_id,
+      o.order_date_utc,
+      o.customer_id,
+      c.customer_email_hash,
+      COALESCE(c.segment, 'unknown') AS segment,
+      COALESCE(o.gross_cents, 0) AS gross_cents,
+      COALESCE(o.discount_cents, 0) AS discount_cents,
+      MAX(0, COALESCE(o.gross_cents, 0) - COALESCE(o.discount_cents, 0)) AS net_revenue_cents
+    FROM raw_orders o
+    LEFT JOIN stg_customers_dedup c
+      ON o.customer_id = c.customer_id
+    WHERE o.order_date_utc = ?1
+    ON CONFLICT(order_id) DO UPDATE SET
+      order_date_utc = excluded.order_date_utc,
+      customer_id = excluded.customer_id,
+      customer_email_hash = excluded.customer_email_hash,
+      segment = excluded.segment,
+      gross_cents = excluded.gross_cents,
+      discount_cents = excluded.discount_cents,
+      net_revenue_cents = excluded.net_revenue_cents
+  `,
+    [runDateUtc],
+  );
+
+  return {
+    runDateUtc,
+    customersDeduplicated,
+    rowsMerged: merged.changes,
+    durationMs: Math.round((performance.now() - start) * 100) / 100,
+  };
+}
+
+/**
+ * Seam 3 (T-03): Stage 6 Data Product Reconciliation — 6 live checks on materialized mart data.
+ */
+export function reconcileMart(
+  db: Database,
+  runDateUtc: string,
+  durationMs: number,
+  slaMaxMs = 5000,
+): ReconcileReport {
+  const checks: ReconcileCheck[] = [];
+
+  // 1. Row count completeness
+  const rawCount =
+    db
+      .query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM raw_orders WHERE order_date_utc = ?1")
+      .get(runDateUtc)?.n ?? 0;
+  const martCount =
+    db
+      .query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM mart_customer_orders_daily WHERE order_date_utc = ?1")
+      .get(runDateUtc)?.n ?? 0;
+  checks.push({
+    name: "row_counts_vs_expected",
+    passed: rawCount > 0 && martCount === rawCount,
+    observed: `raw=${rawCount}, mart=${martCount}`,
+  });
+
+  // 2. Duplicate grain / primary keys
+  const distinctCount =
+    db
+      .query<{ n: number }, [string]>(
+        "SELECT COUNT(DISTINCT order_id) AS n FROM mart_customer_orders_daily WHERE order_date_utc = ?1",
+      )
+      .get(runDateUtc)?.n ?? 0;
+  checks.push({
+    name: "duplicate_primary_keys",
+    passed: martCount === distinctCount,
+    observed: `rows=${martCount}, distinct_order_id=${distinctCount}`,
+  });
+
+  // 3. PII leak scan (schema column names + output values)
+  const cols = db
+    .query<{ name: string }, []>("PRAGMA table_info(mart_customer_orders_daily)")
+    .all()
+    .map((c) => c.name.toLowerCase());
+  const forbiddenCols = cols.filter((c) => c === "customer_email" || c.includes("phone") || c.includes("ssn"));
+  const rows = db
+    .query<Record<string, unknown>, [string]>(
+      "SELECT * FROM mart_customer_orders_daily WHERE order_date_utc = ?1",
+    )
+    .all(runDateUtc);
+  const emailRegex = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+  let leakedValues = 0;
+  for (const r of rows) {
+    for (const val of Object.values(r)) {
+      if (typeof val === "string" && emailRegex.test(val)) leakedValues++;
+    }
+  }
+  checks.push({
+    name: "pii_leak_scan_in_output",
+    passed: forbiddenCols.length === 0 && leakedValues === 0,
+    observed: `forbidden_cols=${forbiddenCols.length}, email_pattern_hits=${leakedValues}`,
+  });
+
+  // 4. Data quality assertions (NOT NULL order_id, non-negative net_revenue_cents)
+  const invalidQuality =
+    db
+      .query<{ n: number }, [string]>(
+        `SELECT COUNT(*) AS n FROM mart_customer_orders_daily
+         WHERE order_date_utc = ?1 AND (order_id IS NULL OR net_revenue_cents < 0 OR discount_cents IS NULL)`,
+      )
+      .get(runDateUtc)?.n ?? 0;
+  checks.push({
+    name: "data_quality_assertions",
+    passed: invalidQuality === 0,
+    observed: `violations=${invalidQuality}`,
+  });
+
+  // 5. SLA runtime conformance
+  checks.push({
+    name: "sla_runtime_conformance",
+    passed: durationMs <= slaMaxMs,
+    observed: `duration_ms=${durationMs} <= sla_ms=${slaMaxMs}`,
+  });
+
+  // 6. Volume anomaly detection (sanity bounds for daily batch)
+  const minExpected = 1;
+  const maxExpected = 10000;
+  checks.push({
+    name: "volume_anomaly_detection",
+    passed: martCount >= minExpected && martCount <= maxExpected,
+    observed: `rows=${martCount} within [${minExpected}, ${maxExpected}]`,
+  });
+
+  return {
+    ok: checks.every((c) => c.passed),
+    runDateUtc,
+    checks,
+  };
+}
