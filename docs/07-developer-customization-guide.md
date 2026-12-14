@@ -307,7 +307,7 @@ Connecting SDD Forge to governance catalogs, ETL orchestrators, and BI semantic 
 | Tool Category | Integration Effort | Recommended Pattern | Practical Watch-Outs |
 |---|---|---|---|
 | **Governance Catalogs**<br>*(Unity Catalog, OpenMetadata, DataHub, Purview, Collibra)* | **Low–Medium** | Pull schemas, PII tags, owners & lineage via read-only catalog MCP/API during `/sdd-scan`; publish verified **ODPS 4.0 / ODCS v3.1** contracts & descriptions back at Gate 6 promotion. | Collibra and Purview often use **client-specific metamodels/taxonomies** — keep a thin `ODCS → catalog` mapping script per client. |
-| **Code-First ETL / ELT**<br>*(dbt, SQLMesh, Spark/Databricks, Airflow, Dagster)* | **Low** | Author a Domain Pack (see Section 5) + bind `dbt parse/test`, `databricks bundle validate`, or Airflow DAG lint in `.sdd/tools.yaml`. Worktrees, seam TDD, and PRs work natively. | Scope Stage 6 verification credentials to dev/sandbox warehouses only. |
+| **Code-First ETL / ELT**<br>*(dbt, SQLMesh, Spark/Databricks, Airflow, Dagster)* | **Low** | Author a Domain Pack (see Section 6) + bind `dbt parse/test`, `databricks bundle validate`, or Airflow DAG lint in `.sdd/tools.yaml`. Worktrees, seam TDD, and PRs work natively. | Scope Stage 6 verification credentials to dev/sandbox warehouses only. |
 | **GUI / Low-Code ETL**<br>*(Informatica IICS, Azure Data Factory, SSIS, Talend)* | **Medium** | Operate on Git-exported JSON/ARM templates (e.g., ADF Git mode) or REST APIs for `/sdd-scan`, mapping specs, and Stage 6 reconciliation checks. | Best used for **specs, governance gates, static JSON/XML rule checks, and reconciliation** rather than generating complex visual UI XML from scratch. |
 | **BI & Semantic Layers**<br>*(Power BI `.pbip`/TMDL, Looker LookML, MetricFlow)* | **Low (text) / Medium (binary)** | **Power BI `.pbip` + TMDL / PBIR** and **LookML** are Git-native text files: spec KPIs in `spec.md`, slice DAX/model tasks (`T-01..T-N`), run Tabular Editor **Best Practice Analyzer (BPA)** in Stage 5, and reconcile measure totals against upstream marts in Stage 6. | **Legacy binary `.pbix` / `.twbx`** cannot be cleanly diffed in Git worktrees — migrate to `.pbip`/TMDL first, or scope SDD Forge to upstream mart + semantic contracts. |
 
@@ -363,7 +363,106 @@ Example `.sdd/tools.yaml` capabilities for **OpenMetadata**, **dbt**, and **Powe
 
 ---
 
-## 5. How to Create & Plug In a New Domain Skill Pack
+## 5. Configuring Automated Runs & Day-2 Operations (`inbox`, `fuzz`, `garden`, `retro`)
+
+When you move from interactive Pure SDD (`stack.factory: none`) to running automated agents across one or many Data Products, SDD Forge gives you **progressive autonomy rungs**, **zero-spend scheduled polling**, and **four dedicated operations commands** so humans manage exceptions instead of babysitting agent transcripts.
+
+### 5.1 Choose Your Autonomy Rung (`--rung`)
+
+Rather than all-or-nothing automation, climb the ladder rung by rung based on the **cost of undo**:
+
+| Rung | Flag / Config | What Agents Do Automatically | Where It Stops for a Human |
+|---|---|---|---|
+| **Rung 1: Investigate** | `--rung investigate` | Runs read-only Discovery (`explainer`), Requirements Q&A, Spec & Plan | Stops before writing production code (`gate_4_plan`) |
+| **Rung 2: Draft *(Recommended)*** | `--rung draft` | Completes **all reversible work** on a branch (discovery → spec → plan → worktree TDD → 2-axis review → Stage 6 verify → ADRs/docs) and generates a **4-box Human Approval Evidence Package** | Parks **once** at `gate_6_promote` before merging the PR |
+| **Rung 3: Autopilot** | `--rung autopilot` | Everything in `draft` + auto-merges **low-risk (`ONE_CLICK_UNDO`)** changes | Still pauses for human sign-off on `CLEANUP_UNDO` / `NO_UNDO` diffs (schema/DDL/PII/auth/contract changes) |
+| **Rung 4: Full Autopilot** | `--rung full-autopilot` *(or `--autonomous`)* | End-to-end autonomous delivery including PR merge **only after** all mechanical checks, cross-driver reviews, and Stage 6 verification pass | Stops only on `BLOCKED`, `STALLED`, `BUDGET_EXCEEDED`, or `ENVIRONMENT_FAILURE` |
+
+### 5.2 Configure Persistent Automated Runs (`.sdd/config.yaml`)
+
+Lock your team's automation defaults and safety budgets into `.sdd/config.yaml`:
+
+```yaml
+stack:
+  factory: "headless"            # Enable headless CLI Factory
+  factory_runner: "local"        # local (default) | kestra | symphony | all
+
+factory:
+  driver: "claude-cli"           # Default authoring driver (claude-cli | codex-cli | antigravity-cli | openhands)
+  preset: "prod"                 # prod (Opus/high effort, 15m timeout) | demo (Sonnet/low effort, 10m)
+  autonomy_rung: "draft"         # investigate | draft | autopilot | full-autopilot
+  review_every_phase: true       # Independent read-only audit after discovery, requirements, spec & planning
+  qa_mode: "agent-then-human"    # human | agent-then-human | direct
+  max_parallel_workers: 3
+  worktree_isolation: true
+  max_fix_cycles: 3              # Hard circuit breaker preventing infinite review/fix loops
+  budgets:
+    max_wall_minutes: 45
+    per_worker_timeout_ms: 900000
+  role_drivers:                  # Cross-vendor separation of powers
+    answerer: "codex-cli"
+    stage_reviewer: "codex-cli"
+    reviewer_standards: "codex-cli"
+    reviewer_spec: "antigravity-cli"
+    verifier: "codex-cli"
+```
+
+### 5.3 Scheduled & Event-Driven Automation (Avoid Wasted Token Spend!)
+
+> **Critical rule for scheduled runs:** Always pass **`--if-changed`** on cron/scheduled jobs. Before invoking any LLM (or printing a paid estimate), SDD Forge hashes the workspace & pending state and exits immediately with `NO_CHANGE` (`$0.00`) when nothing new requires work — preventing idle 5-minute crons from burning 12x your budget.
+
+```bash
+# 1. Local cron / CI scheduled run (zero-spend when idle; parks at Gate 6 with Evidence Package when work is done)
+bun run factory run -- --driver claude-cli --rung draft --if-changed --yes
+
+# 2. Scheduled via GitHub Actions (nightly or hourly)
+#    Runs `bun run factory run -- --driver claude-cli --vcs github --rung draft --if-changed --yes`
+#    and posts the generated 4-box Approval Evidence Package to the PR.
+
+# 3. Scheduled or Webhook-Driven via Kestra (visual Pause forms for Gate 2..6 approvals)
+bun run stack -- --factory headless --factory-runner kestra
+# Import `.kestra/sdd-factory.yaml` into Kestra (or run `docker compose -f infra/kestra-openhands/docker-compose.yml up -d`)
+
+# 4. Ticket-Driven via OpenAI Symphony (auto-runs when a Linear/Jira ticket moves to Ready)
+bun run stack -- --factory headless --factory-runner symphony
+```
+
+### 5.4 Daily Morning Triage with `factory inbox`
+
+When multiple Data Products or parallel sharded initiatives run overnight, tech leads and Data Stewards should **never** hunt through logs or check ten branches. Run one command:
+
+```bash
+bun run factory inbox
+```
+
+`factory inbox` scans every product under `data-products/**` (plus every sharded initiative under `.sdd/initiatives/*`) and prints a single actionable digest grouped into three buckets:
+
+1. **Needs Your Approval (`PAUSED_FOR_GATE` / `PAUSED_FOR_ANSWERS`)** — shows the exact gate, undo-cost tier (`ONE_CLICK_UNDO` / `CLEANUP_UNDO` / `NO_UNDO`), the path to the **4-box Human Approval Evidence Package** (`.sdd/audit/approval-package-<gate>.md`), and the ready-to-paste resume command:
+   ```bash
+   # Inspect the 4-box Evidence Package (What Changed | Verification Proof | Risks & Undo Cost | Exact Approve Command)
+   cat data-products/commerce/customer-orders/.sdd/audit/approval-package-gate_6_promote.md
+
+   # Approve and resume (merges PR & records audit trail)
+   bun run factory resume -- --approve gate_6_promote --actor "tech_lead" --yes
+   ```
+2. **Blocked / Stalled / Environment Failures** — surfaces stuck runs, exhausted fix cycles, or CLI quota/auth failures with the exact blocker reason.
+3. **Healthy / Completed** — confirms green products without noise.
+
+> **Tip:** Schedule `bun run factory inbox` in a morning CI job or Kestra flow and post the output to your team's Slack/Teams channel so reviewers only open PRs that actually need human judgment.
+
+### 5.5 Continuous Health, Fuzzing & Self-Improvement (`fuzz`, `garden`, `retro`)
+
+Run these three commands regularly (locally or in CI — all run at **`$0.00`** offline):
+
+| Command | When to Run | What It Does |
+|---|---|---|
+| **`bun run factory fuzz`** | Every PR / nightly CI | Runs the 8-probe adversarial fuzz suite + live read-only SQLite mart invariants (duplicate keys, NULL/negative amounts, orphan customers, PII leaks, idempotent double-runs). Triages failures into **`REGRESSION`** (blocks CI) vs **`PRE_EXISTING`** against `.sdd/audit/fuzz-baseline.json`. Pass `-- --update-baseline` after intentional baseline updates, or `-- --strict` to fail on any finding. |
+| **`bun run factory garden`** | Weekly / before release | Audits structural repo health (`0–100` score): oversized files, leftover `TODO`/`FIXME`, `: any` casts, missing `adr_ref` links, and stale compiled artifacts. Pass **`-- --emit-plan`** to turn findings into reviewable draft cleanup tasks. |
+| **`bun run factory retro`** | After live Factory runs / sprint retro | Analyzes `.sdd/audit/factory-runs.tsv` and timelines: attributes failures to **Harness vs. Loop vs. Graph**, flags re-read/cache token waste, audits schedule no-op efficiency, and computes cost per accepted artifact. Pass **`-- --emit-constraints`** (Stage 7) to emit reviewable YAML constraint proposals so recurring defects become permanent `$0.00` checks. |
+
+---
+
+## 6. How to Create & Plug In a New Domain Skill Pack
 
 A **Domain Pack** injects domain-specific prep scans, discovery extractors, mandatory requirement topics, spec sections, code safety rules, review checklists, verification skills, and risk-based gate escalations into every compiled runtime automatically.
 
@@ -515,7 +614,7 @@ disable-model-invocation: true
 
 ---
 
-## 6. How to Plug In External / Community Skill Repositories
+## 7. How to Plug In External / Community Skill Repositories
 
 Instead of copy-pasting skills from GitHub (which silently drift), pin external skill repos declaratively in [`.sdd/upstream.yaml`](../.sdd/upstream.yaml):
 
@@ -548,7 +647,7 @@ bun run compile                                  # Recompile skills into all act
 
 ---
 
-## 7. Extending Core Framework Plugins (Code-Level Extension Points)
+## 8. Extending Core Framework Plugins (Code-Level Extension Points)
 
 When config and Domain Packs aren't enough, SDD Forge exposes clean, zero-dependency TypeScript extension seams:
 
@@ -564,7 +663,7 @@ See **[docs/03-pluggability-and-adapters.md](03-pluggability-and-adapters.md)** 
 
 ---
 
-## 8. Adding Custom Mechanical Checks, Fuzz Probes & Evals
+## 9. Adding Custom Mechanical Checks, Fuzz Probes & Evals
 
 SDD Forge follows **"Mechanical Guardrails Before LLM Judgment"**: any recurring defect caught in review or `bun run factory retro` should be codified into a `$0.00` deterministic check so it can never recur.
 
@@ -577,7 +676,7 @@ See **[docs/06-evaluations-and-checks.md](06-evaluations-and-checks.md)** for th
 
 ---
 
-## 9. Golden Rules Before Committing Customizations
+## 10. Golden Rules Before Committing Customizations
 
 1. **Never hand-edit compiled outputs** (`.claude/`, `.agents/`, `CLAUDE.md`, `AGENTS.md`, `openspec/`, `.specify/`, `.kiro/`, `.kestra/`). Edit `.sdd/` or `skills/` and run `bun run compile`.
 2. **Never hand-edit `skills/upstream/`**. Update `.sdd/upstream.yaml` and run `bun run upstream:sync`.
