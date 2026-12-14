@@ -3,7 +3,7 @@ import { resolveEffectiveGraphProvider } from "../context-graph.ts";
 import type { EmittedFile, LoadedProject, RuntimeAdapterSpec } from "../types.ts";
 
 function renderContextGraphRule(project: LoadedProject): string {
-  const resolved = resolveEffectiveGraphProvider(project.rootDir, project.config.context_graph);
+  const resolved = resolveEffectiveGraphProvider(project.rootDir, project.config.context_graph, { deterministic: true });
   if (!resolved) return "";
   const fallbackNote = resolved.fallbackUsed
     ? ` *(configured: \`${resolved.configured}\`; active fallback: \`${resolved.mcpServerName}\`)*`
@@ -224,7 +224,7 @@ function renderInstructionDoc(
 2. Read \`.sdd/context.yaml\` to inspect current stage, confirmed decisions, ready task frontier, and open gates.
 3. Enforce domain terminology from \`.sdd/glossary.md\`.
 4. Every delegated subagent MUST open with: \`Read ${workerPath} before anything else.\`
-${renderContextGraphRule(project) ? `5. **Context Graph MCP**: Use the connected Data Product context graph (\`${resolveEffectiveGraphProvider(project.rootDir, project.config.context_graph)?.mcpServerName}\` in \`.mcp.json\`) to inspect file/symbol/SQL/contract blast radius before broad text searches.\n` : ""}${toolSheetNote}
+${renderContextGraphRule(project) ? `5. **Context Graph MCP**: Use the connected Data Product context graph (\`${resolveEffectiveGraphProvider(project.rootDir, project.config.context_graph, { deterministic: true })?.mcpServerName}\` in \`.mcp.json\`) to inspect file/symbol/SQL/contract blast radius before broad text searches.\n` : ""}${toolSheetNote}
 ## Active Domain Packs
 
 ${renderActivePacksSummary(project)}

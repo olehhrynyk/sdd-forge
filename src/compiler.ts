@@ -187,8 +187,8 @@ function buildMcpEmittedFiles(project: LoadedProject): EmittedFile[] {
     }
   }
 
-  // 3. Include pluggable Context Graph MCP server (codegraph | graphify | builtin fallback)
-  const graphProvider = resolveEffectiveGraphProvider(project.rootDir, project.config.context_graph);
+  // 3. Include pluggable Context Graph MCP server deterministically from config (host PATH never causes compile drift)
+  const graphProvider = resolveEffectiveGraphProvider(project.rootDir, project.config.context_graph, { deterministic: true });
   if (graphProvider && !mcpServers[graphProvider.mcpServerName]) {
     mcpServers[graphProvider.mcpServerName] = {
       command: graphProvider.mcpCommand,

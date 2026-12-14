@@ -70,9 +70,11 @@ function pythonModuleExists(mod: string): boolean {
 export function resolveEffectiveGraphProvider(
   rootDir: string,
   config?: ContextGraphConfig,
+  options?: { deterministic?: boolean },
 ): ResolvedContextGraphProvider | null {
   if (!config || config.provider === "none") return null;
   const fallbackAllowed = config.fallback_to_builtin !== false;
+  const deterministic = Boolean(options?.deterministic);
 
   const builtinEntry = (fallbackUsed: boolean, fallbackReason?: string): ResolvedContextGraphProvider => ({
     configured: config.provider,
@@ -100,7 +102,7 @@ export function resolveEffectiveGraphProvider(
   }
 
   if (config.provider === "codegraph") {
-    if (commandExists("codegraph")) {
+    if (deterministic || commandExists("codegraph")) {
       return {
         configured: "codegraph",
         effective: "codegraph",
@@ -134,7 +136,7 @@ export function resolveEffectiveGraphProvider(
   }
 
   if (config.provider === "graphify") {
-    if (commandExists("graphify")) {
+    if (deterministic || commandExists("graphify")) {
       return {
         configured: "graphify",
         effective: "graphify",
