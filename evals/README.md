@@ -1,5 +1,7 @@
 # SDD Forge Eval Suite
 
+> See **[docs/06-evaluations-and-checks.md](../docs/06-evaluations-and-checks.md)** for the full **5-Level Verification & Evaluation Pyramid** (static checks, 155 unit/property tests, 5-tier offline evals, adversarial fuzz/garden/retro, GitHub Actions CI, and opt-in live Promptfoo evals).
+
 A **5-tier deterministic offline suite (`$0.00`)** plus an **opt-in live LLM behavioral suite (Promptfoo)** verifying that skills, guardrails, multi-runtime adapters, and Factory recovery loops actually behave as specified — and measuring both **false rejections** and **false acceptances**.
 
 ---
