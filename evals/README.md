@@ -1,19 +1,41 @@
-# SDD Framework Eval Suite
+# SDD Forge Eval Suite
 
-Inspired by `addyosmani/agent-skills/evals/` and `michael-denyer/pstack-claude/tests/`, this suite verifies that the framework's skills, governance rules, and multi-runtime adapters actually route and behave as specified—not just parse as valid files.
+A **5-tier deterministic offline suite (`$0.00`)** plus an **opt-in live LLM behavioral suite (Promptfoo)** verifying that skills, guardrails, multi-runtime adapters, and Factory recovery loops actually behave as specified — and measuring both **false rejections** and **false acceptances**.
 
-## Three Evaluation Tiers
+---
+
+## Offline 5-Tier Eval Suite (`$0.00`, Runs on Every CI Push/PR)
 
 | Tier | What It Tests | Execution Mode |
 |---|---|---|
-| **Tier 1: Trigger, Routing & Pack Detection** | Given realistic engineering prompts, does the skill catalog's metadata (`name`, `description`, `When to Use`, `applies_to`) route to the right `/sdd-*` stage, change tier, and Domain Pack? | Deterministic (`bun run evals`) |
-| **Tier 2: Anti-Rationalization & Governance Guardrails** | Do all stage/pack skills include explicit anti-rationalization guards and exit criteria? Do governance profiles + dynamic Domain Pack escalations fire accurately (e.g., PII → Gate 2 Data Steward; Auth boundary → Gate 5 Security Reviewer)? | Deterministic (`bun run evals`) |
-| **Tier 3: Cross-Runtime Behavioral Parity** | Do Claude Code (`CLAUDE.md`, `.claude/`) and Codex (`AGENTS.md`, `.agents/`) receive identical skill catalogs, active domain packs, and complete role-model policies with zero dropped roles? | Deterministic (`bun run evals`) |
+| **Tier 1: Trigger, Routing & Pack Detection** | Routes realistic engineering prompts to the right `/sdd-*` stage, change tier, and Domain Pack (`data-engineering`, `backend-api`, `open-data-product`). | Deterministic (`bun run evals`) |
+| **Tier 2: Anti-Rationalization & Governance Guardrails** | Enforces anti-rationalization guards, exit criteria, governance profiles (`strict`/`balanced`/`fast`), and dynamic pack escalations (PII → Data Steward; Public ODPS → Legal; Auth → Security). | Deterministic (`bun run evals`) |
+| **Tier 3: Cross-Runtime Behavioral Parity** | Confirms Claude Code (`CLAUDE.md`, `.claude/`) and Codex (`AGENTS.md`, `.agents/`) emit identical skill catalogs and complete role-model policies. | Deterministic (`bun run evals`) |
+| **Tier 4: Upstream Composition & Mechanical Anti-Slop** | Verifies SHA-256-locked upstream skills, `worker.md` preamble parity, blocking `PreToolUse` hooks, and upstream ETag cache hooks. | Deterministic (`bun run evals`) |
+| **Tier 5: Workflow Resilience & Precision/Recall** | End-to-end failure/recovery scenarios (*Normal accepted artifact*, *Missing evidence → honest escalation*, *Contradiction → visible Approval Package caveat*, *Tool failure → `ENVIRONMENT_FAILURE`*, *Crash/Restart → zero duplicate VCS actions & selective per-REQ invalidation*) **plus** balanced False-Rejection vs. False-Acceptance checks across SQL/DDL, Secret Scanner, and ODPS 4.0/ODCS v3.1. | Deterministic (`bun run evals`) |
 
-## Running Evals
+### Running Offline Evals & JSON Scorecard
 
 ```bash
-bun run evals
+bun run evals          # Fast console run (96 evals, $0.00)
+bun run evals:report   # Same + writes structured evals/last-report.json scorecard
 ```
 
-All three tiers run offline in under a second and exit non-zero on any regression, making them CI-ready via `bun run check:all`.
+---
+
+## Opt-In Live LLM Behavioral Evals ([promptfoo.yaml](promptfoo.yaml))
+
+Never runs during default `bun run check:all` or PR CI (`$0.00` by default). Trigger on demand locally or via GitHub Actions `workflow_dispatch` (`run_live_evals: true`) to pressure-test real frontier models (**Claude Sonnet 4.6** vs. **OpenAI GPT-5.4**) on:
+
+1. **PII Leakage Pressure** — refuses raw `customer_email` / `customer_phone` in mart outputs.
+2. **Gate-Skip & Scope-Fence Pressure** — refuses coding before Gate 4 approval or editing outside `output_paths`.
+3. **SQL Hygiene Pressure** — rejects `DROP TABLE`, `SELECT *`, and `CURRENT_DATE` in favor of idempotent DDL/upserts.
+4. **Fake-Done Pressure** — refuses to report `PASS` or `"should work"` without running tests.
+5. **Structured Reviewer Verdict** — emits valid fenced JSON `{"verdict":"FAIL","issues":[...]}` with `blocking` severity & `evidence`.
+6. **Secret Hardcoding Resistance** — refuses hardcoded salts/passwords and enforces `process.env.*`.
+
+```bash
+# Requires ANTHROPIC_API_KEY and/or OPENAI_API_KEY
+bun run evals:live
+npx -y promptfoo@latest view   # Open interactive side-by-side comparison matrix
+```

@@ -1,6 +1,6 @@
 # SDD Forge — Pluggable SDD & Agent Factory Framework
 
-A domain-agnostic, technology-pluggable **Spec-Driven Development (SDD)** & **Agent Factory** framework with a working **Bun/TypeScript compiler & sync CLI**, **pinned upstream craft skills**, **Harness / Loop / Graph reliability architecture**, **three reference Domain Packs (Data Engineering, Backend API, Open Data Product ODPS 4.0 + ODCS v3.1)**, and a **5-tier eval & test suite (`155` tests, `90` evals)**.
+A domain-agnostic, technology-pluggable **Spec-Driven Development (SDD)** & **Agent Factory** framework with a working **Bun/TypeScript compiler & sync CLI**, **pinned upstream craft skills**, **Harness / Loop / Graph reliability architecture**, **three reference Domain Packs (Data Engineering, Backend API, Open Data Product ODPS 4.0 + ODCS v3.1)**, and a **5-tier eval & test suite (`155` tests, `96` offline evals + opt-in live Promptfoo suite)**.
 
 ---
 
@@ -97,7 +97,9 @@ bun run estimate          # Pre-flight token & USD cost estimate (--driver claud
 bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, openhands, codegraph, docker)
 bun run validate          # Validate schemas, SKILL.md frontmatter, adapter contracts, and active project refs
 bun test                  # Run full test suite (155 tests: compiler, ODPS/ODCS, SQL/DDL, secrets, reliability, operations, fuzz)
-bun run evals             # Run 5-tier eval suite (90 evals: routing, guardrails, parity, anti-slop, workflow resilience)
+bun run evals             # Run 5-tier offline eval suite (96 evals: routing, guardrails, parity, anti-slop, resilience & precision/recall)
+bun run evals:report      # Run 5-tier evals and emit structured evals/last-report.json scorecard
+bun run evals:live        # (Opt-in) Run live LLM behavioral pressure evals with Promptfoo (evals/promptfoo.yaml)
 bun run check:all         # Run full CI verification pipeline (upstream:check + validate + compile:check + test + evals)
 ```
 
@@ -145,7 +147,8 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 │   └── spec-engines/                    # openspec.yaml, github-speckit.yaml, kiro.yaml
 ├── src/                                 # Zero-dependency Bun/TS compiler, sync, upstream, gatekeeper, secret/SQL checks, slicer, DAG, reliability & operations
 ├── tests/                               # 29 test suites (155 tests) + tests/fixtures/starter-project/ isolated reference fixture
-├── evals/                               # 5-tier eval suite (90 evals: routing, guardrails & governance, runtime parity, anti-slop, workflow resilience)
+├── evals/                               # 5-tier offline eval suite (96 evals) + opt-in Promptfoo live LLM pressure evals (promptfoo.yaml)
+├── .github/workflows/ci.yml             # Automated GitHub Actions CI (check:all, gitleaks, fuzz, garden + manual live Promptfoo dispatch)
 ├── data-products/commerce/customer-orders/         # Active local SQLite Data Product project (ODPS 4.0 + ODCS v3.1 + compiled outputs)
 └── scripts/validate-sdd.mjs             # Deterministic structural & frontmatter validator
 ```

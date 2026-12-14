@@ -28,3 +28,7 @@ node_modules/
 *.sqlite-journal
 *.sqlite-wal
 *.sqlite-shm
+
+# Ephemeral local eval reports
+evals/last-report.json
+evals/promptfoo-results.json

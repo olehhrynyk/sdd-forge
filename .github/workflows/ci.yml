@@ -1,0 +1,83 @@
+name: SDD Forge CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_live_evals:
+        description: "Run opt-in live LLM Promptfoo behavioral evals (uses API tokens)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Offline Verification, Tests, Evals, Fuzz & Secret Scan ($0.00)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Run full SDD Forge check:all (upstream pins, validator, compile:check, 155+ tests, 5-tier evals)
+        run: bun run check:all
+
+      - name: Generate structured 5-tier eval JSON scorecard
+        run: bun run evals:report
+
+      - name: Run Adversarial Data Product Fuzz Suite
+        run: bun run factory fuzz
+
+      - name: Run Code Gardening Health Audit
+        run: bun run factory garden
+
+      - name: Run Gitleaks Secret Scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload Eval Scorecard Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdd-eval-scorecard
+          path: evals/last-report.json
+          retention-days: 30
+
+  live-llm-evals:
+    name: Opt-In Live LLM Behavioral Evals (Promptfoo)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_live_evals == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Promptfoo behavioral pressure evals
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: npx -y promptfoo@latest eval -c evals/promptfoo.yaml -o evals/promptfoo-results.json
+
+      - name: Upload Promptfoo Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: promptfoo-live-eval-results
+          path: evals/promptfoo-results.json
+          retention-days: 30

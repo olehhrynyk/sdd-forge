@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import fs from "node:fs";
 import path from "node:path";
+import { validateOdpsFile } from "../skills/packs/open-data-product/scripts/validate-odps.ts";
 import { buildAllEmittedFiles } from "../src/compiler.ts";
 import { runFactory } from "../src/factory/orchestrator.ts";
 import {
@@ -14,6 +15,8 @@ import { persistContext } from "../src/factory/state-machine.ts";
 import type { WorkerDriver, WorkerResult } from "../src/factory/types.ts";
 import { LocalGitVcsAdapter } from "../src/factory/vcs/index.ts";
 import { loadProject, parseSkillFile, readYamlFile, resolveEffectiveGates } from "../src/loader.ts";
+import { scanContentForSecrets } from "../src/secret-scanner.ts";
+import { checkSqlAndDataModel } from "../src/sql-check.ts";
 import type { DomainPackManifest, LoadedSkill } from "../src/types.ts";
 import { createTempStarterRepo } from "../tests/helpers/fixture.ts";
 
@@ -114,15 +117,30 @@ function detectPack(repoFiles: string[], packs: Map<string, DomainPackManifest>)
   return bestPack;
 }
 
+const startedAt = performance.now();
+const emitJson = process.argv.includes("--json");
+const outIdx = process.argv.indexOf("--out");
+const jsonOutPath =
+  outIdx !== -1 && process.argv[outIdx + 1]
+    ? path.resolve(process.argv[outIdx + 1])
+    : emitJson
+      ? path.join(ROOT, "evals/last-report.json")
+      : null;
+
 const failures: string[] = [];
+const tierStats: Record<string, { passed: number; failed: number }> = {};
 let passed = 0;
 let total = 0;
 
 function assertEval(name: string, condition: boolean, detail: string) {
   total++;
+  const tierKey = name.split("/")[0] || "Other";
+  tierStats[tierKey] = tierStats[tierKey] ?? { passed: 0, failed: 0 };
   if (condition) {
     passed++;
+    tierStats[tierKey].passed++;
   } else {
+    tierStats[tierKey].failed++;
     failures.push(`[FAIL] ${name}: ${detail}`);
   }
 }
@@ -438,15 +456,96 @@ assertEval(
   } finally {
     fs.rmSync(t5RestartDir, { recursive: true, force: true });
   }
+
+  // 5.6 False-Rejection vs. False-Acceptance Guardrail Matrix (Precision & Recall)
+  const cleanSql = `
+    CREATE TABLE IF NOT EXISTS mart_orders (order_id TEXT PRIMARY KEY, order_date_utc TEXT, net_revenue_cents INTEGER);
+    INSERT INTO mart_orders (order_id, order_date_utc, net_revenue_cents)
+    SELECT o.order_id, o.order_date_utc, CASE WHEN o.gross_cents < 0 THEN 0 ELSE o.gross_cents END
+    FROM raw_orders o WHERE o.order_date_utc = :run_date_utc
+    ON CONFLICT(order_id) DO UPDATE SET net_revenue_cents = excluded.net_revenue_cents;
+  `;
+  const cleanSqlRes = checkSqlAndDataModel("sql/mart.sql", cleanSql, { piiCandidates: ["customer_email"] });
+  assertEval(
+    "Tier5/false-rejection-clean-sql-accepted",
+    cleanSqlRes.findings.filter((f) => f.severity === "error").length === 0,
+    `clean idempotent SQL was falsely rejected: ${JSON.stringify(cleanSqlRes.findings)}`,
+  );
+
+  const badSql = `DROP TABLE mart_orders; INSERT INTO mart_orders SELECT *, customer_email FROM raw_orders WHERE order_date_utc = CURRENT_DATE;`;
+  const badSqlRes = checkSqlAndDataModel("sql/bad.sql", badSql, { piiCandidates: ["customer_email"] });
+  assertEval(
+    "Tier5/false-acceptance-bad-sql-rejected",
+    badSqlRes.findings.filter((f) => f.severity === "error").length >= 2,
+    `bad SQL with DROP/SELECT */raw PII was falsely accepted`,
+  );
+
+  const cleanEnvExample = `ANTHROPIC_API_KEY=your-key-here\nCUSTOMER_EMAIL_SALT=replace-in-ci\n`;
+  assertEval(
+    "Tier5/false-rejection-env-example-accepted",
+    scanContentForSecrets(".env.example", cleanEnvExample).length === 0,
+    `.env.example placeholders were falsely flagged as secrets`,
+  );
+
+  const leakedSecret = `const apiKey = "${"sk-" + "1234567890abcdefghijklmnop"}";`;
+  assertEval(
+    "Tier5/false-acceptance-secret-rejected",
+    scanContentForSecrets("src/config.ts", leakedSecret).length > 0,
+    `hardcoded API key was falsely accepted by secret scanner`,
+  );
+
+  const validOdpsCheck = validateOdpsFile(path.join(evalFixtureDir, "odps.yaml"));
+  assertEval(
+    "Tier5/false-rejection-clean-odps-accepted",
+    validOdpsCheck.ok,
+    `valid ODPS 4.0 + ODCS v3.1 template was falsely rejected: ${validOdpsCheck.errors.join("; ")}`,
+  );
+
+  const brokenOdpsDir = createTempStarterRepo("sdd-eval-t5-odps-");
+  try {
+    const brokenPath = path.join(brokenOdpsDir, "odps.yaml");
+    const rawOdps = fs
+      .readFileSync(brokenPath, "utf8")
+      .replace('visibility: "internal"', 'visibility: "public"')
+      .replace(/url: "https:\/\/governance\.company\.internal\/licenses\/.*"/, "");
+    fs.writeFileSync(brokenPath, rawOdps, "utf8");
+    const brokenCheck = validateOdpsFile(brokenPath);
+    assertEval(
+      "Tier5/false-acceptance-broken-odps-rejected",
+      !brokenCheck.ok,
+      `public ODPS product without license.url was falsely accepted`,
+    );
+  } finally {
+    fs.rmSync(brokenOdpsDir, { recursive: true, force: true });
+  }
 }
 
 // Clean up temporary eval fixture workspace
 fs.rmSync(evalFixtureDir, { recursive: true, force: true });
 
+const durationMs = Math.round(performance.now() - startedAt);
+const scorecard = {
+  generated_at: new Date().toISOString(),
+  passed,
+  total,
+  pass_rate_pct: total > 0 ? Math.round((passed / total) * 1000) / 10 : 100,
+  duration_ms: durationMs,
+  tiers: tierStats,
+  failures,
+};
+
+if (jsonOutPath) {
+  fs.mkdirSync(path.dirname(jsonOutPath), { recursive: true });
+  fs.writeFileSync(jsonOutPath, `${JSON.stringify(scorecard, null, 2)}\n`, "utf8");
+}
+
 // Report
 console.log(
-  `SDD Evals: ${passed}/${total} passed across Tier 1 (Routing), Tier 2 (Guardrails & Governance), Tier 3 (Cross-Runtime Parity), Tier 4 (Upstream & Anti-Slop), Tier 5 (Workflow Resilience).`,
+  `SDD Evals: ${passed}/${total} passed (${durationMs}ms) across Tier 1 (Routing), Tier 2 (Guardrails & Governance), Tier 3 (Cross-Runtime Parity), Tier 4 (Upstream & Anti-Slop), Tier 5 (Workflow Resilience & Precision/Recall).`,
 );
+if (jsonOutPath) {
+  console.log(`Scorecard written -> ${path.relative(ROOT, jsonOutPath)}`);
+}
 if (failures.length > 0) {
   console.error("\nFailures:");
   for (const f of failures) console.error(`  ${f}`);
