@@ -274,3 +274,28 @@ Spec size is mechanically guarded (`spec_max_lines` soft warning at 350 lines, `
 - **Presentation & Governance Reports (`bun run report [-- --dag]`)**:
   - Produces `reports/sdd-delivery-report.md` and self-contained offline `reports/sdd-delivery-report.html` evaluating all live checks across 5 categories (Stage Gatekeepers, Framework & Integrity, ODPS 4.0 & ODCS v3.1, Live Schema Conformance, Stage 6 Reconciliation) plus actual vs. estimated USD/token spend.
   - Passing `--dag` emits an opt-in **Execution DAG** (`reports/sdd-execution-dag.md` + `.html`) visualizing every executed agent, task wave, skill, and gate.
+
+---
+
+## 9. Harness / Loop / Graph Reliability & Operations Architecture
+
+Beyond the 7-stage SDD workflow, the Factory enforces a production reliability architecture (`src/factory/reliability.ts` & `src/factory/operations.ts`) across four layers:
+
+1. **Harness (Hard Mechanical Walls & Secret Safety)**:
+   - **`gitleaks`-first Secret Guard (`src/secret-scanner.ts`)**: Runs on `.git/hooks/pre-commit`, `LocalGitVcsAdapter.commitStage()`, `PreToolUse` hooks, `gatekeeper.ts`, and `bun run secrets:check`, with a zero-dependency multi-provider/PEM/DB-URL/PII fallback.
+   - **Mechanical Frozen-Node Fence**: Snapshots clean passing tasks' `preserveVerified` files before every Stage 5 `RUN_FIX_CYCLE` and flags `FENCE-<cycle>` violations automatically if a fix worker mutates an already-verified file outside its target scope.
+   - **Environment vs. Defect Isolation**: Classifies worker failures (`environment` | `timeout` | `defect`) so auth errors, missing binaries, and timeouts halt immediately as `ENVIRONMENT_FAILURE` without burning code-fix cycles.
+2. **Loop (Converging Feedback & Explicit Terminal States)**:
+   - Distinct terminal statuses: `DONE`, `NO_CHANGE`, `PAUSED_AT_GATE`, `PAUSED_FOR_ANSWERS`, `BLOCKED`, `STALLED`, `BUDGET_EXCEEDED`, `ENVIRONMENT_FAILURE`.
+   - **Stall Detection**: Tracks normalized blocking defect signatures + working-tree diff fingerprints across fix cycles and halts early as `STALLED` on zero-progress loops.
+   - **Scoped `rejected_approaches` Ledger**: Records failed fix strategies per scope in `.sdd/context.yaml`, injects them into the next fix brief (`DO NOT REPEAT`), and prunes once resolved.
+3. **Graph (Artifact-Bound Approvals, Incremental Invalidation & Undo-Priced Gates)**:
+   - **Artifact-Hash-Bound Approvals (`artifact_sha`) & Per-REQ Incremental Invalidation (`spec_slice_sha`)**: Startup recovery-as-reconciliation cleans orphaned worktrees, invalidates gates/phase reviews whose artifacts drifted post-sign-off, and resets **only** tasks whose referenced `REQ-*` spec slice changed (plus transitive `blocked_by` dependents), preserving unaffected green tasks.
+   - **Autonomy Rungs (`--rung`) + Diff Undo-Cost Tiers (`NO_UNDO` / `CLEANUP_UNDO` / `ONE_CLICK_UNDO`)**: `investigate` (read-only), `draft` (completes all reversible work & parks once before promote/merge with a self-contained **4-box Human Approval Evidence Package** at `.sdd/audit/approval-package-<gate>.md`), `autopilot` (auto-steps down to `draft` on `NO_UNDO` diffs, `odps.status=active`, `visibility=public`, or `pii_candidates > 0`), and `full-autopilot`.
+   - **Idempotent External Commitments (`actionId`) & `$0.00` Pre-Flight Change Check (`--if-changed`)**: Deterministic VCS action keys suppress duplicate PR comments/approvals/commits across crash/resume, and `--if-changed` exits `NO_CHANGE` in <20ms with `$0.00` spent when nothing changed.
+4. **Operational Learning & Fleet Scale**:
+   - **`bun run factory retro [-- --emit-constraints]`**: Computes Harness/Loop/Graph layer attribution, Cost per Accepted Artifact, Self-Recovery Rate, Re-Read/Cache Token Waste Audit, cross-run Schedule Health (`.sdd/audit/factory-runs.tsv`), and reviewable `.sdd/audit/postmortem-constraints.yaml` drafts (never auto-applied).
+   - **`bun run factory inbox`**: Single-screen morning approval & blocker digest across all `data-products/**` and sharded initiatives.
+   - **`bun run factory fuzz [-- --update-baseline|--strict]`**: 8-probe adversarial Data Product fuzz suite (including live read-only SQLite mart invariants) with automatic `REGRESSION` (blocks release) vs. `PRE_EXISTING` (queued to `.sdd/audit/fuzz-backlog.md`) triage.
+   - **`bun run factory garden [-- --emit-plan]`**: `$0.00` code-gardening health sweep (`0–100` score) emitting isolated `--rung draft` cleanup tasks.
+   - **5-Tier Eval Suite (`bun run evals`, 90 evals)**: Tier 1 Routing, Tier 2 Guardrails & Governance, Tier 3 Cross-Runtime Parity, Tier 4 Upstream & Anti-Slop, and **Tier 5 Workflow Resilience**.

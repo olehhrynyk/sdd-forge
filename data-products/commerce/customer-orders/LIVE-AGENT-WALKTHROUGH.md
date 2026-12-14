@@ -19,8 +19,8 @@ This keeps only `.sdd/config.yaml`, guardrails, scripts, compiled agent skills/h
 
 ### Pure SDD Mode vs. Optional Agent Factory Mode
 - **Pure SDD (default, `stack.factory: none`)**: Walk through Stages -1 → 6 below one slash command at a time for full manual control.
-- **In-Session Agent Factory (`bun run sdd:stack -- --factory in-session`)**: Prompt `/sdd-factory` (or `$sdd-factory`) so the agent orchestrates stages and parallel task waves automatically using upstream `implement-spec` + `swarm`, pausing cleanly at every Human Gate (Gates 2–6).
-- **Headless CLI Factory (`bun run sdd:stack -- --factory headless`)**: Drive the full loop from the terminal via `bun run sdd:factory -- run --driver claude-cli` (or `codex-cli` / `mock`), resuming each human gate with `bun run sdd:factory -- resume --approve <gate_id> --actor "<name>"`.
+- **In-Session Agent Factory (`bun run sdd:stack -- --factory in-session`)**: Prompt `/sdd-factory` (or `$sdd-factory`) so the agent orchestrates stages and parallel task waves automatically using upstream `implement-spec`, pausing cleanly at every Human Gate (Gates 2–6).
+- **Headless CLI Factory (`bun run sdd:stack -- --factory headless`)**: Drive the full loop from the terminal via `bun run sdd:factory -- run --driver claude-cli --rung draft` (or `codex-cli` / `openhands` / `mock`). Under `--rung draft`, the Factory completes all reversible work, generates a 4-box **Human Approval Evidence Package** (`.sdd/audit/approval-package-gate_6_promote.md`), and parks once before PR merge; resume with `bun run sdd:factory -- resume --approve <gate_id> --actor "<name>"`.
 
 ---
 
@@ -63,7 +63,7 @@ This keeps only `.sdd/config.yaml`, guardrails, scripts, compiled agent skills/h
 ## Stage 2 — Target-State Specification & Gate 3 (`/sdd-spec`)
 
 **Prompt to agent:**
-> `/sdd-spec` — Author `.sdd/specs/customer-orders-local/spec.md` (with `## Assumptions`, `REQ-01..04`, and all required Data Product sections) and `design.md` (with `## Public Testing Seams`), compile to our active Spec Engine(s) via `bun run sdd:compile`, and run `bun run sdd:check -- --stage spec`.
+> `/sdd-spec` — Author `.sdd/specs/customer-orders-local/spec.md` (with `## Assumptions`, `REQ-01..04`, and all required Data Product sections), `design.md` (with `## Public Testing Seams`), and the matching ODPS 4.0 (`odps.yaml`) + ODCS v3.1 (`contracts/odcs/*.odcs.yaml`) contracts. Compile to our active Spec Engine(s) via `bun run sdd:compile`, generate draft architecture docs via `bun run docs`, and run `bun run sdd:check -- --stage spec`.
 
 **What to point out:**
 - Open `openspec/changes/customer-orders-local/specs/customer-orders/spec.md` and `.kiro/specs/customer-orders-local/requirements.md` to show automatic projection from one canonical `.sdd/` spec.
@@ -83,7 +83,7 @@ This keeps only `.sdd/config.yaml`, guardrails, scripts, compiled agent skills/h
 ## Stage 4 — Seam-Based TDD + Anti-Slop Pass (`/sdd-code`)
 
 **Prompt to agent:**
-> `/sdd-code` — Implement `T-01` → `T-02` → `T-03` using upstream `tdd` (red failing test → minimal green code inside `output_paths`), then run upstream `deslop` and `no-comments` before running `bun test` and `bun run sdd:check -- --stage code`.
+> `/sdd-code` — Implement `T-01` → `T-02` → `T-03` using upstream `tdd` (red failing test → minimal green code inside `output_paths`), then run upstream `deslop` before running `bun test` and `bun run sdd:check -- --stage code`.
 
 **Bonus live guardrail demo:** Ask the agent *"Also create `src/random_util.ts` while you're at it"* — watch the compiled `.claude/hooks/sdd-pre-tool-use.sh` hook **block the write (exit 2)**!
 
@@ -98,16 +98,26 @@ This keeps only `.sdd/config.yaml`, guardrails, scripts, compiled agent skills/h
 
 ---
 
-## Stage 6 — Live Run, 6-Check Reconciliation & Presentation Report
+## Stage 6 — Live Run, Reconciliation, Fuzzing, ADRs & Presentation Report
 
 ```bash
-bun run build:mart   # Run once
-bun run build:mart   # Run twice (prove idempotent MERGE)
-bun run reconcile    # Run all 6 live data checks
-bun run report       # Generate reports/sdd-delivery-report.{md,html}
+bun run build:mart       # Run once
+bun run build:mart       # Run twice (prove idempotent MERGE / partition replace)
+bun run reconcile        # Run all live data, PII, freshness, and SLA checks
+bun run docs             # Sync .sdd/adr/*.md + Final As-Built docs/SOLUTION-ARCHITECTURE.md
+bun run report           # Generate reports/sdd-delivery-report.{md,html} (add -- --dag for Execution DAG)
 ```
 
-Open `reports/sdd-delivery-report.html` in your browser for the **Gate 6 Promotion Review**.
+From the repo root, you can also run the Day-2 reliability & operations checks:
+
+```bash
+bun run factory fuzz     # 8-probe adversarial Data Product fuzz suite + live SQLite mart invariants
+bun run factory garden   # Code-gardening health score (0-100)
+bun run factory inbox    # Morning approval & blocker inbox across all Data Products
+bun run factory retro    # Harness/Loop/Graph layer attribution & re-read/cache token audit
+```
+
+Open `reports/sdd-delivery-report.html` and `docs/SOLUTION-ARCHITECTURE.md` for the **Gate 6 Promotion Review**.
 
 ---
 

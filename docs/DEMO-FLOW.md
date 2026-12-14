@@ -1,6 +1,6 @@
 # SDD Demo Flows Playbook (With & Without Agent Factory + Changes)
 
-Every command below runs directly from the **repository root** (`/Users/olehhrynyk/Documents/personal-projects/sdd-experiment`), automatically targeting the active data product configured in `.sdd/workspace.yaml` (`data-products/commerce/customer-orders`).
+Every command below runs directly from the **repository root** (`sdd-forge`), automatically targeting the active data product configured in `.sdd/workspace.yaml` (`data-products/commerce/customer-orders`).
 
 Check or switch the active data product anytime:
 
@@ -262,6 +262,32 @@ bun run stack -- --factory in-session
 ```
 
 Open `data-products/commerce/customer-orders/` in Claude Code or Codex and invoke `/sdd-factory` (or `$sdd-factory`).
+
+### 2D. Autonomy Rungs (`--rung`), Pre-Flight Change Check & Day-2 Operations
+
+```bash
+# Finish ALL reversible work (code, tests, review, verify, open PR + 4-box Approval Package)
+# and park cleanly ONCE right before irreversible promote/merge:
+bun run factory run -- --driver claude-cli --preset demo --rung draft --review-phases --reviewer-driver codex-cli --yes
+
+# Scheduled/CI-safe run: exits NO_CHANGE at $0.00 in <20ms if nothing changed since last run:
+bun run factory run -- --driver claude-cli --rung draft --if-changed --yes
+
+# Single-screen morning digest across ALL data-products/** & sharded initiatives:
+bun run factory inbox
+
+# 8-probe adversarial Data Product fuzz suite + REGRESSION vs PRE_EXISTING triage:
+bun run factory fuzz
+
+# Structural code-gardening health audit (0-100) + reviewable cleanup tasks:
+bun run factory garden -- --emit-plan
+
+# Operational retrospective (Harness/Loop/Graph attribution, re-read/cache audit, schedule health) + Stage 7 constraint draft:
+bun run factory retro -- --emit-constraints
+
+# Verify staged files contain zero secrets (gitleaks-first + zero-dep fallback):
+bun run secrets:check
+```
 
 ---
 

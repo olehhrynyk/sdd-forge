@@ -1,6 +1,6 @@
-# Pluggable SDD Framework
+# SDD Forge — Pluggable SDD & Agent Factory Framework
 
-A domain-agnostic, technology-pluggable **Spec-Driven Development (SDD)** framework with a working **Bun/TypeScript compiler & sync CLI**, **pinned upstream craft skills**, **optional Agent Factory layer**, **three reference Domain Packs**, and a **4-tier eval & test suite**, synthesized from:
+A domain-agnostic, technology-pluggable **Spec-Driven Development (SDD)** & **Agent Factory** framework with a working **Bun/TypeScript compiler & sync CLI**, **pinned upstream craft skills**, **Harness / Loop / Graph reliability architecture**, **three reference Domain Packs (Data Engineering, Backend API, Open Data Product ODPS 4.0 + ODCS v3.1)**, and a **5-tier eval & test suite (`155` tests, `90` evals)**, synthesized from:
 
 - **`sdd-flow-diagram.md`** — State-driven SDD lifecycle (`.sdd/context.yaml`), mandatory `/sdd-check` completeness gates, human gates, and 3-tier change propagation (Amendment / Partial Re-run / Full Re-run).
 - **[mattpocock/skills](https://github.com/mattpocock/skills)** — Design-tree frontier grilling, seam-based vertical-slice TDD, parallel two-axis code review (Standards vs Spec), sparse context pointers, and `GLOSSARY.md` domain modeling.
@@ -44,19 +44,24 @@ bun run compile           # Compile active project's .sdd/ + upstream for select
 bun run compile:check     # Fail non-zero if any generated artifact is missing, stale, or obsolete
 bun run stack             # Inspect/set stack, e.g. -- --runtimes claude-code --spec-engines openspec --factory all
 bun run factory status    # Inspect optional Agent Factory mode & next deterministic action
-bun run factory run -- --driver mock --dry-run  # Run optional Agent Factory (drivers: mock | claude-cli | codex-cli)
-bun run factory resume -- --approve <gate_id> --actor "<name>" # Resume Factory after Human Gate approval
-bun src/cli.ts check --stage <explainer|interviewer|spec|planner|code|review> # Mechanical stage & SQL/DDL gatekeeper
+bun run factory run -- --driver claude-cli --rung draft --yes  # Run Factory (drivers: mock | claude-cli | codex-cli | openhands; rungs: investigate | draft | autopilot | full-autopilot; add --if-changed for $0.00 no-op short-circuit)
+bun run factory resume -- --approve <gate_id> --actor "<name>" # Resume Factory after reviewing the 4-box Approval Evidence Package
+bun run factory inbox     # Multi-product morning approval & blocker digest across data-products/** & sharded initiatives
+bun run factory fuzz      # 8-probe adversarial Data Product fuzz suite + REGRESSION vs PRE_EXISTING triage (--update-baseline | --strict)
+bun run factory garden    # Structural code-gardening health audit (0-100 score; pass `-- --emit-plan` for reviewable draft tasks)
+bun run factory retro     # Operational retro: Harness/Loop/Graph layer attribution, re-read/cache token audit, schedule health (`-- --emit-constraints` for Stage 7 YAML proposals)
+bun run secrets:check     # gitleaks-first staged secret scanner (plus zero-dep fallback & Git pre-commit hook)
+bun src/cli.ts check --stage <explainer|interviewer|spec|planner|code|review> # Mechanical stage, secret, ODPS/ODCS & SQL/DDL gatekeeper
 bun src/cli.ts slice --task <T-01> # Emit task-scoped REQ-* spec slice for low-token implementation
 bun run sync              # Sync task checkboxes from Spec Engine tasks.md back into .sdd/context.yaml
 bun run status            # Read-only observability view (pass `-- --dag` for opt-in Execution DAG MD+HTML)
-bun run docs              # Sync ADRs (.sdd/adr/) & generate docs/SOLUTION-ARCHITECTURE.md (Components + Data Flow diagrams)
+bun run docs              # Sync ADRs (.sdd/adr/ + context.yaml adr_ref backfill) & generate docs/SOLUTION-ARCHITECTURE.md
 bun run report            # Generate ADRs, Solution Architecture, & Markdown/HTML Delivery Reports (pass `-- --dag` for Execution DAG)
 bun run estimate          # Pre-flight token & USD cost estimate (--driver claude-cli|codex-cli|openhands --preset demo|prod)
-bun run setup:check       # Check all core & optional prerequisites (bun, git, claude, codex, openhands, codegraph, docker)
+bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, openhands, codegraph, docker)
 bun run validate          # Validate schemas, SKILL.md frontmatter, adapter contracts, and active project refs
-bun test                  # Run full test suite (compiler, ODPS/ODCS, SQL/DDL, multi-initiative, factory, fuzz)
-bun run evals             # Run 4-tier routing, guardrail/governance, runtime parity, & upstream anti-slop evals
+bun test                  # Run full test suite (155 tests: compiler, ODPS/ODCS, SQL/DDL, secrets, reliability, operations, fuzz)
+bun run evals             # Run 5-tier eval suite (90 evals: routing, guardrails, parity, anti-slop, workflow resilience)
 bun run check:all         # Run full CI verification pipeline (upstream:check + validate + compile:check + test + evals)
 ```
 
@@ -102,9 +107,9 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 │   ├── interfaces/                      # Formal contracts for Runtime Adapters, Spec Engine Adapters, Domain Packs
 │   ├── runtimes/                        # claude-code.yaml, codex.yaml
 │   └── spec-engines/                    # openspec.yaml, github-speckit.yaml, kiro.yaml
-├── src/                                 # Zero-dependency Bun/TS compiler, sync, upstream, gatekeeper, SQL/DDL check, slicer, DAG, & factory
-├── tests/                               # Unit/integration tests + tests/fixtures/starter-project/ isolated reference fixture
-├── evals/                               # 4-tier eval suite (routing, guardrails & governance, runtime parity, upstream & anti-slop)
+├── src/                                 # Zero-dependency Bun/TS compiler, sync, upstream, gatekeeper, secret/SQL checks, slicer, DAG, reliability & operations
+├── tests/                               # 29 test suites (155 tests) + tests/fixtures/starter-project/ isolated reference fixture
+├── evals/                               # 5-tier eval suite (90 evals: routing, guardrails & governance, runtime parity, anti-slop, workflow resilience)
 ├── data-products/commerce/customer-orders/         # Active local SQLite Data Product project (ODPS 4.0 + ODCS v3.1 + compiled outputs)
 └── scripts/validate-sdd.mjs             # Deterministic structural & frontmatter validator
 ```
