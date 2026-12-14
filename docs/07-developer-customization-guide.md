@@ -300,7 +300,59 @@ Replace the demo's local `sqlite_readonly_mcp` with your real warehouse's read-o
 - **Confluence / Notion:** Wire an MCP server (e.g., `mcp-atlassian` or `@notionhq/notion-mcp-server`) in `.sdd/tools.yaml` scoped to `stages: ["runtime_verify"]` so `/sdd-docs` can publish synced ADRs (`.sdd/adr/ADR-*.md`) and `docs/SOLUTION-ARCHITECTURE.md` to your team wiki.
 - **Slack / Microsoft Teams:** Pipe `bun run factory inbox` (morning approval & blocker digest) or Kestra `Pause` gate alerts to a Slack/Teams incoming webhook in CI or your Kestra flow so Data Stewards and Tech Leads get notified the moment a 4-box **Human Approval Evidence Package** is ready for sign-off.
 
-### 4.5 Credential Hygiene Checklist (Required for All Integrations)
+### 4.5 Data Governance Catalogs, ETL/ELT Tools & BI / Semantic Layers (Power BI, Looker)
+
+Connecting SDD Forge to governance catalogs, ETL orchestrators, and BI semantic layers requires **zero changes to core code** — everything plugs into `.sdd/tools.yaml` + a Domain Pack (`skills/packs/<id>/pack.yaml`):
+
+| Tool Category | Integration Effort | Recommended Pattern | Practical Watch-Outs |
+|---|---|---|---|
+| **Governance Catalogs**<br>*(Unity Catalog, OpenMetadata, DataHub, Purview, Collibra)* | **Low–Medium** | Pull schemas, PII tags, owners & lineage via read-only catalog MCP/API during `/sdd-scan`; publish verified **ODPS 4.0 / ODCS v3.1** contracts & descriptions back at Gate 6 promotion. | Collibra and Purview often use **client-specific metamodels/taxonomies** — keep a thin `ODCS → catalog` mapping script per client. |
+| **Code-First ETL / ELT**<br>*(dbt, SQLMesh, Spark/Databricks, Airflow, Dagster)* | **Low** | Author a Domain Pack (see Section 5) + bind `dbt parse/test`, `databricks bundle validate`, or Airflow DAG lint in `.sdd/tools.yaml`. Worktrees, seam TDD, and PRs work natively. | Scope Stage 6 verification credentials to dev/sandbox warehouses only. |
+| **GUI / Low-Code ETL**<br>*(Informatica IICS, Azure Data Factory, SSIS, Talend)* | **Medium** | Operate on Git-exported JSON/ARM templates (e.g., ADF Git mode) or REST APIs for `/sdd-scan`, mapping specs, and Stage 6 reconciliation checks. | Best used for **specs, governance gates, static JSON/XML rule checks, and reconciliation** rather than generating complex visual UI XML from scratch. |
+| **BI & Semantic Layers**<br>*(Power BI `.pbip`/TMDL, Looker LookML, MetricFlow)* | **Low (text) / Medium (binary)** | **Power BI `.pbip` + TMDL / PBIR** and **LookML** are Git-native text files: spec KPIs in `spec.md`, slice DAX/model tasks (`T-01..T-N`), run Tabular Editor **Best Practice Analyzer (BPA)** in Stage 5, and reconcile measure totals against upstream marts in Stage 6. | **Legacy binary `.pbix` / `.twbx`** cannot be cleanly diffed in Git worktrees — migrate to `.pbip`/TMDL first, or scope SDD Forge to upstream mart + semantic contracts. |
+
+Example `.sdd/tools.yaml` capabilities for **OpenMetadata**, **dbt**, and **Power BI (`.pbip`/TMDL + BPA)**:
+
+```yaml
+# .sdd/tools.yaml (add under capabilities:)
+  governance_catalog_metadata:
+    kind: "mcp"
+    server_name: "openmetadata_catalog"
+    description: "Read-only catalog lookup for table schemas, PII tags, owners, and lineage (syncs ODCS at Gate 6)"
+    stages: ["prep", "discovery", "validation", "runtime_verify"]
+    command: "uvx"
+    args: ["mcp-openmetadata", "--readonly"]
+    read_only: true
+    required: false
+
+  dbt_runner:
+    kind: "cli"
+    description: "Compile and test dbt models and source freshness against dev target"
+    stages: ["implementation", "validation", "runtime_verify"]
+    command: "dbt build --target dev"
+    read_only: false
+    required: false
+
+  powerbi_tmdl_bpa:
+    kind: "cli"
+    description: "Run Tabular Editor Best Practice Analyzer (BPA) static checks on Power BI .pbip/TMDL semantic model"
+    stages: ["validation"]
+    command: "TabularEditor semantic-model/definition -A bpa-rules.json -V"
+    read_only: true
+    required: false
+
+  powerbi_modeling_mcp:
+    kind: "mcp"
+    server_name: "powerbi_readonly_mcp"
+    description: "Query Power BI / Fabric semantic model measures via XMLA to reconcile KPI totals against mart"
+    stages: ["discovery", "runtime_verify"]
+    command: "npx"
+    args: ["-y", "@microsoft/powerbi-modeling-mcp", "--readonly"]
+    read_only: true
+    required: false
+```
+
+### 4.6 Credential Hygiene Checklist (Required for All Integrations)
 
 - **Never commit tokens or connection strings** into `.sdd/tools.yaml`, `.sdd/config.yaml`, or `.mcp.json` — pass them via environment variables (e.g. `GITHUB_TOKEN`, `GITLAB_TOKEN`, `JIRA_API_TOKEN`, `SNOWFLAKE_PASSWORD`) or a gitignored local `.env`.
 - Install the secret-scanning pre-commit hook once per clone:
