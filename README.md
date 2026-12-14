@@ -1,6 +1,6 @@
 # SDD Forge — Pluggable SDD & Agent Factory Framework
 
-A domain-agnostic, technology-pluggable **Spec-Driven Development (SDD)** & **Agent Factory** framework with a working **Bun/TypeScript compiler & sync CLI**, **pinned upstream craft skills**, **Harness / Loop / Graph reliability architecture**, **three reference Domain Packs (Data Engineering, Backend API, Open Data Product ODPS 4.0 + ODCS v3.1)**, and a **5-tier eval & test suite (`155` tests, `96` offline evals + opt-in live Promptfoo suite)**.
+A domain-agnostic, technology-pluggable **Spec-Driven Development (SDD)** & **Agent Factory** framework with a working **Bun/TypeScript compiler & sync CLI**, **pinned upstream craft skills**, **Harness / Loop / Graph reliability architecture**, **three reference Domain Packs (Data Engineering, Backend API, Open Data Product ODPS 4.0 + ODCS v3.1)**, and a **5-tier eval & test suite (`158` tests, `96` offline evals + opt-in live Promptfoo suite)**.
 
 ---
 
@@ -26,6 +26,22 @@ Synthesized from:
 - **[mattpocock/skills](https://github.com/mattpocock/skills)** — Design-tree frontier grilling, seam-based vertical-slice TDD, parallel two-axis code review (Standards vs Spec), sparse context pointers, and `GLOSSARY.md` domain modeling.
 - **[michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude)** — Build-time multi-runtime compilation with `--check` drift guards, per-runtime tool-mapping sheets, role-based model/effort policies, and evidence-backed adversarial verification (`deslop`, `interrogate`).
 - **[addyosmani/agent-skills](https://github.com/addyosmani/agent-skills)** — Phase 0 Capability Map scope check, structured `SKILL.md` anatomy with anti-rationalization guards, fresh-context Doubt-Driven Development, deterministic lifecycle hooks, and tiered CI evals.
+
+---
+
+## Core Design Principles & Architectural Pillars
+
+SDD Forge is built on **7 non-negotiable pillars** that keep it portable, auditable, and reliable from laptop demos to regulated production environments:
+
+| Pillar | Principle | How SDD Forge Implements It |
+|---|---|---|
+| **1. Canonical Core, Plug-Anything Edges** | Specs and governance are your durable IP; runtimes, spec tools, LLMs, and orchestrators are swappable adapters. | One source of truth in `.sdd/` compiles deterministically to any combination of Runtimes, Spec Engines, Domain Packs, Worker Drivers (`claude-cli`, `codex-cli`, `antigravity-cli`, `openhands`, `mock`), Orchestrators (`local`, `kestra`, `symphony`), VCS (`local-git`, `github`, `gitlab`), and Context Graphs (`codegraph`, `graphify`, `builtin`) — guarded by `compile --check`. |
+| **2. Mechanical Guardrails Before LLM Judgment** | Never pay an LLM (or interrupt a human) to catch defects a deterministic script can block for `$0.00`. | Stage gatekeepers (`sdd check --stage`), `gitleaks`-first secret scanning, static SQL/DDL hygiene, ODPS 4.0 / ODCS v3.1 schema validation, `PreToolUse` `output_paths` walls, frozen-node fences, and SHA-256 upstream lock checks run before any LLM review. |
+| **3. Separation of Powers (Independent Verification)** | The agent that writes a spec or code slice must never be the sole judge of its own work. | Read-only phase reviewers (`stage_reviewer`), parallel two-axis Stage 5 reviewers (`reviewer_standards` ∥ `reviewer_spec`), and verification-only Stage 6 `verifier` workers can run on completely separate drivers/models with strict JSON verdicts. |
+| **4. Harness, Loop & Graph Reliability** | Treat agent execution like a distributed system, not a chat thread. | Explicit state machine over `.sdd/context.yaml`, `artifact_sha` / per-REQ `spec_slice_sha` staleness invalidation, distinct terminal states (`STALLED`, `BUDGET_EXCEEDED`, `ENVIRONMENT_FAILURE`, `NO_CHANGE`), bounded fix-cycle circuit breakers, `rejected_approaches` memory, and idempotent VCS `actionId`s. |
+| **5. Sparse Context & Cost Discipline** | Context bloat destroys both quality and budgets; workers should read only what they need. | Fresh stateless workers receive sparse pointers, task-scoped `REQ-*` spec slices (`>70%` token reduction), and structural navigation via Context Graph MCP — paired with pre-flight USD estimates, `$0.00` `--if-changed` no-op skips, and `factory retro` re-read/cache waste audits. |
+| **6. Risk-Proportional Human-in-the-Loop** | Gate on the **cost of undo**, not model confidence, and make approvals fast to read. | Governance Profiles (`strict` / `balanced` / `fast`), Domain Pack risk escalations (`pii_candidates > 0` → Data Steward), Autonomy Rungs (`investigate` → `draft` → `autopilot` → `full-autopilot`), diff undo-cost classification, and self-contained **4-box Human Approval Evidence Packages**. |
+| **7. Zero-Trust Security, Git-Native Delivery & Living Docs** | Every change is a branch + PR, raw PII/secrets never enter prompts or logs, and architecture docs never rot. | Read-only discovery MCPs, env-only secrets/salts, redacted single-line audit TSVs, per-initiative Git branches/PRs with review comments & merge commits, automatic ADR & Solution Architecture generation (`bun run docs`), and continuous operations (`inbox`, `fuzz`, `garden`, `retro`). |
 
 ---
 
