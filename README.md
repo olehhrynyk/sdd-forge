@@ -1,11 +1,47 @@
 # SDD Forge — Pluggable SDD & Agent Factory Framework
 
-A domain-agnostic, technology-pluggable **Spec-Driven Development (SDD)** & **Agent Factory** framework with a working **Bun/TypeScript compiler & sync CLI**, **pinned upstream craft skills**, **Harness / Loop / Graph reliability architecture**, **three reference Domain Packs (Data Engineering, Backend API, Open Data Product ODPS 4.0 + ODCS v3.1)**, and a **5-tier eval & test suite (`155` tests, `90` evals)**, synthesized from:
+A domain-agnostic, technology-pluggable **Spec-Driven Development (SDD)** & **Agent Factory** framework with a working **Bun/TypeScript compiler & sync CLI**, **pinned upstream craft skills**, **Harness / Loop / Graph reliability architecture**, **three reference Domain Packs (Data Engineering, Backend API, Open Data Product ODPS 4.0 + ODCS v3.1)**, and a **5-tier eval & test suite (`155` tests, `90` evals)**.
 
+---
+
+## Why We Built SDD Forge
+
+Most AI coding setups hit the same ceiling the moment they move from toy demos to production engineering — especially for **Data Products** and governed systems:
+
+1. **Upgrading the model does not fix missing engineering systems.**
+   Models propose actions; only the surrounding **Harness, Loop, and Graph** can enforce permissions, prove an output is real, isolate environment failures from code bugs, and stop blind retry loops. *"The model is rented; the harness, loops, and gates are the system you actually own."*
+2. **Agent tools churn faster than production codebases.**
+   Runtimes (`Claude Code`, `Codex`, `OpenHands`), spec tools (`OpenSpec`, `GitHub Spec Kit`, `Kiro`), and orchestrators (`local`, `Kestra`, `Symphony`) evolve monthly. Hard-coding team governance into one vendor's prompt files locks you in and drifts immediately. SDD Forge stores **one canonical source of truth in `.sdd/`** and compiles deterministically to whichever stack you pick — with `compile --check` drift detection.
+3. **Chat transcripts are a terrible state store (and burn tokens).**
+   Long-running chat agents spend 75–98% of their token budget re-reading history, forget what they already tried after compaction, and grade their own homework. SDD Forge keeps state out of chat (`.sdd/context.yaml`), spawns fresh stateless workers with task-scoped spec slices (`sliceSpecForTask`), tracks `rejected_approaches`, and routes verification to **independent cross-driver reviewers**.
+4. **Prompt wishes aren't governance — Data Products have real blast radius.**
+   Saying *"please don't leak PII or break idempotency"* in a prompt fails under load. SDD Forge enforces safety mechanically at **`$0.00` before LLM review**: `gitleaks`-first secret scanning, read-only SQLite MCP discovery, static SQL/DDL hygiene, ODPS 4.0 + ODCS v3.1 contract checks, `PreToolUse` scope walls, frozen-node fences, and `artifact_sha` / per-REQ `spec_slice_sha` staleness invalidation.
+5. **Gate on the cost of undo, not model confidence.**
+   Interrupting humans at every trivial step creates review fatigue; going blind full-auto ships broken schemas. Autonomy rungs (`--rung draft` / `autopilot`) and deterministic diff undo tiers (`NO_UNDO` / `CLEANUP_UNDO` / `ONE_CLICK_UNDO`) let agents finish every reversible step and park cleanly **once** with a self-contained **4-box Human Approval Evidence Package**.
+6. **Compose proven craft instead of reinventing everything.**
+   SDD Forge pins and SHA-256-verifies upstream engineering skills while integrating cleanly with enterprise tools (`Kestra`, `OpenHands`, `codegraph`, `gitleaks`) — yet runs locally with **zero external npm dependencies** and **zero Docker required** by default.
+
+Synthesized from:
 - **`sdd-flow-diagram.md`** — State-driven SDD lifecycle (`.sdd/context.yaml`), mandatory `/sdd-check` completeness gates, human gates, and 3-tier change propagation (Amendment / Partial Re-run / Full Re-run).
 - **[mattpocock/skills](https://github.com/mattpocock/skills)** — Design-tree frontier grilling, seam-based vertical-slice TDD, parallel two-axis code review (Standards vs Spec), sparse context pointers, and `GLOSSARY.md` domain modeling.
-- **[michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude)** — Build-time multi-runtime compilation with `--check` drift guards, per-runtime tool-mapping sheets, role-based model/effort policies, and evidence-backed adversarial verification.
-- **[addyosmani/agent-skills](https://github.com/addyosmani/agent-skills)** — Phase 0 Capability Map scope check, structured `SKILL.md` anatomy with anti-rationalization guards, fresh-context Doubt-Driven Development, deterministic lifecycle hooks, and 3-tier CI evals.
+- **[michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude)** — Build-time multi-runtime compilation with `--check` drift guards, per-runtime tool-mapping sheets, role-based model/effort policies, and evidence-backed adversarial verification (`deslop`, `interrogate`).
+- **[addyosmani/agent-skills](https://github.com/addyosmani/agent-skills)** — Phase 0 Capability Map scope check, structured `SKILL.md` anatomy with anti-rationalization guards, fresh-context Doubt-Driven Development, deterministic lifecycle hooks, and tiered CI evals.
+
+---
+
+## Documentation Guide (`/docs`)
+
+| Document | What It Covers | Read This When... |
+|---|---|---|
+| **[docs/01-reference-analysis.md](docs/01-reference-analysis.md)** | Deep comparison of `sdd-flow-diagram.md`, `mattpocock/skills`, `pstack-claude`, and `addyosmani/agent-skills` | You want the design rationale and trade-offs behind each borrowed primitive |
+| **[docs/02-architecture.md](docs/02-architecture.md)** | Canonical blueprint: philosophy, 5-layer architecture, 7-stage methodology, concurrency, ADRs, & **Harness/Loop/Graph reliability** | You want to understand how the entire framework fits together end to end |
+| **[docs/03-pluggability-and-adapters.md](docs/03-pluggability-and-adapters.md)** | Formal adapter contracts for Runtimes, Spec Engines, and Domain Packs | You want to add a new runtime (e.g., Cursor, Gemini CLI), spec engine, or domain pack |
+| **[docs/04-data-product-adoption-guide.md](docs/04-data-product-adoption-guide.md)** | Zero-to-production handbook for data engineering teams (Prep → Stage 6 Reconciliation & Day-2 changes) | You are adopting SDD Forge on a real Data Product team |
+| **[docs/05-production-factory-deployment.md](docs/05-production-factory-deployment.md)** | Enterprise, VPC, and on-premises deployment, security boundaries, CI/CD, and governance hardening | You are deploying the Agent Factory into staging/production or air-gapped infrastructure |
+| **[docs/DEMO-FLOW.md](docs/DEMO-FLOW.md)** | Copy-paste playbook for offline demos, live Claude/Codex Factory runs, cross-driver Q&A, `--rung draft`, `inbox`, `fuzz`, `garden`, & `retro` | You want to run a live demo or test every CLI workflow step by step |
+| **[infra/kestra-openhands/README.md](infra/kestra-openhands/README.md)** | Optional self-hosted Docker Compose stack for Kestra + OpenHands Agent Server | You want to run the Factory on Kestra with containerized, model-agnostic OpenHands workers |
+| **[data-products/commerce/customer-orders/LIVE-AGENT-WALKTHROUGH.md](data-products/commerce/customer-orders/LIVE-AGENT-WALKTHROUGH.md)** | Blank-slate interactive script for presenting live Claude Code / Codex runs against local SQLite | You are giving a live walkthrough with an interactive coding agent |
+| **[data-products/commerce/customer-orders/docs/SOLUTION-ARCHITECTURE.md](data-products/commerce/customer-orders/docs/SOLUTION-ARCHITECTURE.md)** | Auto-generated As-Built Solution Architecture Doc (Mermaid Component + Data Flow diagrams, ODPS/ODCS, ADRs) | You want to see what `bun run docs` produces for a real completed Data Product |
 
 ---
 
