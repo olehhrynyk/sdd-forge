@@ -32,3 +32,17 @@ node_modules/
 # Ephemeral local eval reports
 evals/last-report.json
 evals/promptfoo-results.json
+
+# Presentations (PowerPoint & slide decks)
+*.ppt
+*.pptx
+*.pptm
+*.pps
+*.ppsx
+*.ppsm
+*.pot
+*.potx
+*.potm
+*.odp
+~$*.ppt*
+
