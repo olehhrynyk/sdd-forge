@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "sqlite_readonly_mcp": {
+      "command": "bun",
+      "args": [
+        "../../../scripts/mcp/sqlite-readonly-mcp.ts",
+        "--db",
+        "data/serving.sqlite"
+      ]
+    },
+    "sdd_context_graph": {
+      "command": "bun",
+      "args": [
+        "../../../scripts/mcp/context-graph-mcp.ts",
+        "--root",
+        "."
+      ]
+    }
+  }
+}

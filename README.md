@@ -115,7 +115,7 @@ bun run report            # Generate ADRs, Solution Architecture, & Markdown/HTM
 bun run estimate          # Pre-flight token & USD cost estimate (--driver claude-cli|codex-cli|antigravity-cli|openhands --preset demo|prod)
 bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, agy, openhands, codegraph, docker)
 bun run validate          # Validate schemas, SKILL.md frontmatter, adapter contracts, and active project refs
-bun test                  # Run full test suite (169 tests: compiler, ODPS/ODCS, SQL/DDL, secrets, drivers, reliability, operations, fuzz, skill scout)
+bun test                  # Run full test suite (170 tests: compiler, ODPS/ODCS, SQL/DDL, secrets, drivers, reliability, operations, fuzz, skill scout)
 bun run evals             # Run 5-tier offline eval suite (96 evals: routing, guardrails, parity, anti-slop, resilience & precision/recall)
 bun run evals:report      # Run 5-tier evals and emit structured evals/last-report.json scorecard
 bun run evals:live        # (Opt-in) Run live LLM behavioral pressure evals with Promptfoo (evals/promptfoo.yaml)
@@ -164,10 +164,10 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 │       └── open-data-product/           # Pack #3: /sdd-odps-scan, /sdd-odps-author, /sdd-odps-verify (ODPS 4.0 + ODCS v3.1)
 ├── adapters/
 │   ├── interfaces/                      # Formal contracts for Runtime Adapters, Spec Engine Adapters, Domain Packs
-│   ├── runtimes/                        # claude-code.yaml, codex.yaml
+│   ├── runtimes/                        # claude-code.yaml, codex.yaml, antigravity.yaml (GEMINI.md + .agent/)
 │   └── spec-engines/                    # openspec.yaml, github-speckit.yaml, kiro.yaml
 ├── src/                                 # Zero-dependency Bun/TS compiler, sync, upstream, gatekeeper, secret/SQL checks, slicer, DAG, reliability & operations
-├── tests/                               # 32 test suites (169 tests) + tests/fixtures/starter-project/ isolated reference fixture
+├── tests/                               # 32 test suites (170 tests) + tests/fixtures/starter-project/ isolated reference fixture
 ├── evals/                               # 5-tier offline eval suite (96 evals) + opt-in Promptfoo live LLM pressure evals (promptfoo.yaml)
 ├── .github/workflows/ci.yml             # Automated GitHub Actions CI (check:all, gitleaks, fuzz, garden + manual live Promptfoo dispatch)
 ├── data-products/

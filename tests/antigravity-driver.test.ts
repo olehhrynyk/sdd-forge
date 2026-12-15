@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { compileProject } from "../src/compiler.ts";
 import { estimateRemainingRunCost, getModelPricing } from "../src/cost-tracker.ts";
 import { AntigravityCliDriver, createDriver } from "../src/factory/drivers/index.ts";
 import { resolveRoleModel } from "../src/factory/orchestrator.ts";
@@ -210,5 +211,44 @@ exit 1
     expect(flashRole.model).toBe("gemini-2.5-flash");
     const flashEst = estimateRemainingRunCost(project, "antigravity-cli", "demo");
     expect(flashEst.estimatedCostUsd).toBeLessThan(est.estimatedCostUsd);
+  });
+
+  test("Antigravity (agy) runtime adapter compiles GEMINI.md, .agent/skills, plugin MCP config, and blocking PreToolUse hook for write_file", () => {
+    const repo = createTempStarterRepo("sdd-agy-rt-");
+    tempDirs.push(repo);
+
+    // Enable builtin context graph so MCP config emission is verified
+    const proj = loadProject(repo);
+    proj.config.context_graph = { provider: "builtin", scope: "data-product", auto_refresh: true };
+    fs.writeFileSync(path.join(repo, ".sdd/config.yaml"), Bun.YAML.stringify(proj.config, null, 2), "utf8");
+
+    const res = compileProject({ rootDir: repo });
+    expect(res.ok).toBe(true);
+    expect(res.selectedRuntimes).toContain("antigravity");
+
+    // Verify native Antigravity customization paths
+    const geminiMd = fs.readFileSync(path.join(repo, "GEMINI.md"), "utf8");
+    expect(geminiMd).toContain("Google Antigravity (agy) Runtime Adapter");
+    expect(geminiMd).toContain(".agent/worker.md");
+    expect(geminiMd).toContain("gemini-2.5-pro");
+
+    const mcpCfgPath = path.join(repo, ".agent/plugins/sdd/mcp_config.json");
+    expect(fs.existsSync(mcpCfgPath)).toBe(true);
+    const mcpCfg = JSON.parse(fs.readFileSync(mcpCfgPath, "utf8"));
+    expect(Object.keys(mcpCfg.mcpServers).length).toBeGreaterThan(0);
+
+    // Execute generated Antigravity PreToolUse hook directly on write_file payloads
+    const hookPath = path.join(repo, ".agent/hooks/sdd-pre-tool-use.sh");
+    const blockedEnv = Bun.spawnSync(["bash", hookPath], {
+      cwd: repo,
+      stdin: Buffer.from(JSON.stringify({ tool_name: "write_file", tool_input: { Path: ".env", Content: "SECRET=1" } })),
+    });
+    expect(blockedEnv.exitCode).toBe(2);
+
+    const allowedWrite = Bun.spawnSync(["bash", hookPath], {
+      cwd: repo,
+      stdin: Buffer.from(JSON.stringify({ tool_name: "write_file", tool_input: { Path: ".sdd/notes.md", Content: "ok" } })),
+    });
+    expect(allowedWrite.exitCode).toBe(0);
   });
 });

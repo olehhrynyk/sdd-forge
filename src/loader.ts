@@ -274,7 +274,7 @@ export function discoverProjects(workspaceRoot: string): Array<{
   const wsRoot = path.resolve(workspaceRoot);
   const activeRoot = resolveActiveProjectRoot({ cwd: wsRoot }).rootDir;
   const found: Array<{ relPath: string; domain?: string; id: string; name: string; active: boolean }> = [];
-  const skip = new Set(["node_modules", ".git", ".claude", ".agents", ".kiro", ".specify", "openspec", "skills", "src", "tests", "evals", "docs", "schemas", "adapters", "scripts", "reports", "data", "contracts"]);
+  const skip = new Set(["node_modules", ".git", ".claude", ".agents", ".agent", ".kiro", ".specify", "openspec", "skills", "src", "tests", "evals", "docs", "schemas", "adapters", "scripts", "reports", "data", "contracts"]);
 
   function inspect(dir: string, depth: number) {
     const cfgPath = path.join(dir, ".sdd/config.yaml");
@@ -412,6 +412,9 @@ adapters:
     - id: "codex"
       enabled: true
       adapter_spec: "../../../adapters/runtimes/codex.yaml"
+    - id: "antigravity"
+      enabled: true
+      adapter_spec: "../../../adapters/runtimes/antigravity.yaml"
   spec_engine:
     id: "openspec"
     sync_mode: "canonical-primary"

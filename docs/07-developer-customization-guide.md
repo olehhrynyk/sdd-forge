@@ -503,7 +503,7 @@ data-products/<domain>/<product>/
 ├── docs/SOLUTION-ARCHITECTURE.md               # Auto-generated As-Designed / As-Built architecture doc with Mermaid diagrams
 ├── src/ · scripts/ · tests/ · app/             # Implementation, reconciliation scripts, tests & serving app
 ├── data/                                       # Local warehouses / Iceberg / SQLite databases [gitignored]
-└── .claude/ · .agents/ · openspec/ · CLAUDE.md · AGENTS.md · .mcp.json   # GENERATED PROJECTIONS — never hand-edit!
+└── .claude/ · .agents/ · .agent/ · openspec/ · CLAUDE.md · AGENTS.md · GEMINI.md · .mcp.json   # GENERATED PROJECTIONS — never hand-edit!
 ```
 
 ### 6.2 Where to Look First When Troubleshooting

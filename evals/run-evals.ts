@@ -216,7 +216,7 @@ for (const sc of govCases.governance_scenarios) {
   }
 }
 
-// --- TIER 3: Cross-Runtime Parity (Claude Code vs Codex) ---
+// --- TIER 3: Cross-Runtime Parity (Claude Code vs Codex vs Antigravity/agy) ---
 const emitted = buildAllEmittedFiles(baseProject);
 const claudeSkills = emitted
   .filter((f) => f.relativePath.startsWith(".claude/skills/") && f.relativePath.endsWith("/SKILL.md"))
@@ -226,22 +226,29 @@ const codexSkills = emitted
   .filter((f) => f.relativePath.startsWith(".agents/skills/") && f.relativePath.endsWith("/SKILL.md"))
   .map((f) => f.relativePath.split("/")[2])
   .sort();
+const agySkills = emitted
+  .filter((f) => f.relativePath.startsWith(".agent/skills/") && f.relativePath.endsWith("/SKILL.md"))
+  .map((f) => f.relativePath.split("/")[2])
+  .sort();
 
 assertEval(
   "Tier3/skill-catalog-parity",
-  JSON.stringify(claudeSkills) === JSON.stringify(codexSkills) && claudeSkills.length >= 12,
-  `Claude (${claudeSkills.length}) vs Codex (${codexSkills.length}) mismatch`,
+  JSON.stringify(claudeSkills) === JSON.stringify(codexSkills) &&
+    JSON.stringify(claudeSkills) === JSON.stringify(agySkills) &&
+    claudeSkills.length >= 12,
+  `Claude (${claudeSkills.length}) vs Codex (${codexSkills.length}) vs Antigravity (${agySkills.length}) mismatch`,
 );
 
 const claudeMd = emitted.find((f) => f.relativePath === "CLAUDE.md")?.content ?? "";
 const agentsMd = emitted.find((f) => f.relativePath === "AGENTS.md")?.content ?? "";
+const geminiMd = emitted.find((f) => f.relativePath === "GEMINI.md")?.content ?? "";
 const roles = Object.keys(baseProject.config.model_policy?.roles ?? {});
 
 for (const role of roles) {
   assertEval(
     `Tier3/role-parity-${role}`,
-    claudeMd.includes(`\`${role}\``) && agentsMd.includes(`\`${role}\``),
-    `role '${role}' missing from CLAUDE.md or AGENTS.md`,
+    claudeMd.includes(`\`${role}\``) && agentsMd.includes(`\`${role}\``) && geminiMd.includes(`\`${role}\``),
+    `role '${role}' missing from CLAUDE.md, AGENTS.md, or GEMINI.md`,
   );
 }
 
@@ -252,22 +259,24 @@ const pressureCases = JSON.parse(
 for (const upSkill of pressureCases.required_upstream_skills) {
   assertEval(
     `Tier4/upstream-compiled-${upSkill}`,
-    claudeSkills.includes(upSkill) && codexSkills.includes(upSkill),
-    `upstream skill '${upSkill}' missing from compiled Claude Code or Codex catalog`,
+    claudeSkills.includes(upSkill) && codexSkills.includes(upSkill) && agySkills.includes(upSkill),
+    `upstream skill '${upSkill}' missing from compiled Claude Code, Codex, or Antigravity catalog`,
   );
 }
 
 const emittedPaths = new Set(emitted.map((f) => f.relativePath));
 assertEval(
   "Tier4/worker-preamble-parity",
-  emittedPaths.has(".claude/worker.md") && emittedPaths.has(".agents/worker.md"),
-  "worker.md anti-slop subagent contract missing from Claude Code or Codex outputs",
+  emittedPaths.has(".claude/worker.md") && emittedPaths.has(".agents/worker.md") && emittedPaths.has(".agent/worker.md"),
+  "worker.md anti-slop subagent contract missing from Claude Code, Codex, or Antigravity outputs",
 );
 assertEval(
   "Tier4/blocking-pre-tool-use-hooks",
   emittedPaths.has(".claude/hooks/sdd-pre-tool-use.sh") &&
     emittedPaths.has(".claude/settings.json") &&
-    emittedPaths.has(".codex/hooks/sdd-pre-tool-use.sh"),
+    emittedPaths.has(".codex/hooks/sdd-pre-tool-use.sh") &&
+    emittedPaths.has(".agent/hooks/sdd-pre-tool-use.sh") &&
+    emittedPaths.has(".agent/hooks.json"),
   "blocking PreToolUse guard hook missing from compiled runtime outputs",
 );
 assertEval(

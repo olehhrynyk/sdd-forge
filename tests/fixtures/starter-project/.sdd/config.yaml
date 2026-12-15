@@ -76,6 +76,9 @@ adapters:
     - id: "codex"
       enabled: true
       adapter_spec: "adapters/runtimes/codex.yaml"
+    - id: "antigravity"
+      enabled: true
+      adapter_spec: "adapters/runtimes/antigravity.yaml"
 
   # Select primary Spec Engine adapter + optional secondary projections.
   spec_engine:

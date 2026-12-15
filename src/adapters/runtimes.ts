@@ -118,11 +118,11 @@ import path from "node:path";
 const payload = JSON.parse(process.env.SDD_PAYLOAD || "{}");
 const toolName = String(payload.tool_name || "");
 const input = payload.tool_input || {};
-const filePathRaw = String(input.file_path || input.path || "");
-const content = String(input.content || input.new_string || "");
+const filePathRaw = String(input.file_path || input.path || input.Path || "");
+const content = String(input.content || input.new_string || input.Content || input.Replacement || "");
 
-// Only guard file-mutating tools
-if (!/^(Write|Edit|MultiEdit|NotebookEdit)$/i.test(toolName) || !filePathRaw) {
+// Only guard file-mutating tools (Claude Code, Codex, and Antigravity/agy)
+if (!/^(Write|Edit|MultiEdit|NotebookEdit|write_file|edit_file)$/i.test(toolName) || !filePathRaw) {
   process.exit(0);
 }
 
@@ -163,7 +163,12 @@ if (relPath.startsWith(".sdd/scan-results/") && /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]
 }
 
 // Allow .sdd/ state & generated adapter updates outside implementation code scope
-if (relPath.startsWith(".sdd/") || relPath.startsWith(".claude/") || relPath.startsWith(".agents/")) {
+if (
+  relPath.startsWith(".sdd/") ||
+  relPath.startsWith(".claude/") ||
+  relPath.startsWith(".agents/") ||
+  relPath.startsWith(".agent/")
+) {
   process.exit(0);
 }
 
@@ -191,6 +196,18 @@ process.exit(0);
 `;
 }
 
+function runtimeWorkerPath(runtime: RuntimeAdapterSpec): string {
+  if (runtime.id === "claude-code") return ".claude/worker.md";
+  if (runtime.id === "antigravity") return ".agent/worker.md";
+  return ".agents/worker.md";
+}
+
+function runtimeAgentsDir(runtime: RuntimeAdapterSpec): string {
+  if (runtime.id === "claude-code") return ".claude/agents";
+  if (runtime.id === "antigravity") return ".agent/agents";
+  return ".agents/agents";
+}
+
 function renderInstructionDoc(
   project: LoadedProject,
   runtime: RuntimeAdapterSpec,
@@ -198,7 +215,7 @@ function renderInstructionDoc(
 ): string {
   const header = runtime.obligations.generated_header;
   const specEngine = project.config.adapters.spec_engine.id;
-  const workerPath = runtime.id === "claude-code" ? ".claude/worker.md" : ".agents/worker.md";
+  const workerPath = runtimeWorkerPath(runtime);
   const skillCmds = project.skills
     .filter((s) => s.disableModelInvocation && !s.upstreamMeta && (includeFactorySkills || !isFactorySkill(s)))
     .map((s) => {
@@ -247,7 +264,7 @@ ${project.constitution.trim()}
 `;
 }
 
-function renderCodexToolSheet(project: LoadedProject, runtime: RuntimeAdapterSpec): string {
+function renderRuntimeToolSheet(project: LoadedProject, runtime: RuntimeAdapterSpec): string {
   const header = runtime.obligations.generated_header;
   const toolRows = Object.entries(runtime.tool_map)
     .filter(([k]) => !["emit_tool_sheet", "tool_sheet_path"].includes(k))
@@ -256,15 +273,15 @@ function renderCodexToolSheet(project: LoadedProject, runtime: RuntimeAdapterSpe
 
   return `${header}
 
-# Codex Tool & Model Mapping Sheet
+# ${runtime.name} — Tool & Model Mapping Sheet
 
 Canonical SDD skills stay portable and tool-neutral. When running on **${runtime.name}**, translate canonical primitives as follows:
 
-| Canonical SDD Primitive | Codex Equivalent |
+| Canonical SDD Primitive | ${runtime.id} Equivalent |
 |---|---|
 ${toolRows}
 
-## Role Model & Reasoning Effort Mapping
+## Role Model & Effort Mapping
 
 ${renderRolePolicyTable(project, runtime)}
 
@@ -318,14 +335,14 @@ export function compileRuntimeAdapter(
   }
 
   // 3. Subagent worker.md anti-slop contract + upstream agent definitions (e.g., comment-sicko)
-  const workerRel = runtime.id === "claude-code" ? ".claude/worker.md" : ".agents/worker.md";
+  const workerRel = runtimeWorkerPath(runtime);
   files.push({
     relativePath: workerRel,
     content: renderWorkerPreamble(project, runtime),
     owner,
   });
 
-  const agentsOutDir = runtime.id === "claude-code" ? ".claude/agents" : ".agents/agents";
+  const agentsOutDir = runtimeAgentsDir(runtime);
   for (const src of project.upstreamSources) {
     for (const f of src.files) {
       if (!f.targetPath.startsWith("agents/") || !fs.existsSync(f.fullPath)) continue;
@@ -469,7 +486,7 @@ fi
     if (runtime.tool_map.emit_tool_sheet && runtime.tool_map.tool_sheet_path) {
       files.push({
         relativePath: String(runtime.tool_map.tool_sheet_path),
-        content: renderCodexToolSheet(project, runtime),
+        content: renderRuntimeToolSheet(project, runtime),
         owner,
       });
     }
@@ -493,6 +510,97 @@ fi
               description: `Compiled SDD skills for ${project.config.project.name}`,
               skills_dir: ".agents/skills",
               instructions: "AGENTS.md",
+            },
+            null,
+            2,
+          ) + "\n",
+        owner,
+      });
+    }
+  }
+
+  // 6. Google Antigravity (agy) specific tool sheet, lifecycle hooks (.agent/hooks.json), & plugin manifest
+  if (runtime.id === "antigravity") {
+    if (runtime.tool_map.emit_tool_sheet && runtime.tool_map.tool_sheet_path) {
+      files.push({
+        relativePath: String(runtime.tool_map.tool_sheet_path),
+        content: renderRuntimeToolSheet(project, runtime),
+        owner,
+      });
+    }
+
+    const sessionHookPath = runtime.hooks?.generated_scripts?.session_start ?? ".agent/hooks/sdd-session-start.sh";
+    files.push({
+      relativePath: sessionHookPath,
+      executable: true,
+      content: `#!/usr/bin/env bash
+# GENERATED BY sdd-framework (antigravity adapter); DO NOT HAND-EDIT
+set -euo pipefail
+if [ -f ".sdd/context.yaml" ]; then
+  echo "[sdd] Active project: ${project.config.project.id} | governance: ${project.config.governance.profile} | spec-engine: ${project.config.adapters.spec_engine.id}"
+  echo "[sdd] Read .sdd/context.yaml and .agent/worker.md before mutating state or running stage skills."
+fi
+`,
+      owner,
+    });
+
+    const preToolHookPath = runtime.hooks?.generated_scripts?.pre_tool_use ?? ".agent/hooks/sdd-pre-tool-use.sh";
+    files.push({
+      relativePath: preToolHookPath,
+      executable: true,
+      content: renderPreToolUseHook(project, runtime),
+      owner,
+    });
+
+    if (runtime.discovery.hooks_config) {
+      files.push({
+        relativePath: runtime.discovery.hooks_config,
+        content:
+          JSON.stringify(
+            {
+              "sdd-guard": {
+                enabled: true,
+                SessionStart: [
+                  {
+                    type: "command",
+                    command: `bash ${sessionHookPath}`,
+                    timeout: 10,
+                  },
+                ],
+                PreToolUse: [
+                  {
+                    matcher: "write_file|edit_file",
+                    hooks: [
+                      {
+                        type: "command",
+                        command: `bash ${preToolHookPath}`,
+                        timeout: 15,
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+            null,
+            2,
+          ) + "\n",
+        owner,
+      });
+    }
+
+    if (runtime.discovery.plugin_manifest) {
+      files.push({
+        relativePath: runtime.discovery.plugin_manifest,
+        content:
+          JSON.stringify(
+            {
+              $comment: "GENERATED BY sdd-framework (antigravity adapter); DO NOT HAND-EDIT",
+              name: `${project.config.project.id}-sdd`,
+              version: project.config.version,
+              description: `Compiled SDD skills, rules, and hooks for ${project.config.project.name}`,
+              skills: "../../skills",
+              instructions: "../../../GEMINI.md",
+              hooks: "../../hooks.json",
             },
             null,
             2,

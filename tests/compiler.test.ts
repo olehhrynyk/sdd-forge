@@ -40,6 +40,18 @@ describe("SDD Compiler & Sync Engine", () => {
     expect(fs.existsSync(path.join(tmp, ".agents/skills/sdd-reconcile/SKILL.md"))).toBe(true);
     expect(fs.existsSync(path.join(tmp, ".agents/skills/sdd-core/references/codex-tools.md"))).toBe(true);
 
+    // Google Antigravity (agy) runtime outputs
+    expect(fs.existsSync(path.join(tmp, "GEMINI.md"))).toBe(true);
+    expect(fs.existsSync(path.join(tmp, ".agent/skills/sdd-reconcile/SKILL.md"))).toBe(true);
+    expect(fs.existsSync(path.join(tmp, ".agent/worker.md"))).toBe(true);
+    expect(fs.existsSync(path.join(tmp, ".agent/skills/sdd-core/references/antigravity-tools.md"))).toBe(true);
+    expect(fs.existsSync(path.join(tmp, ".agent/hooks/sdd-session-start.sh"))).toBe(true);
+    expect(fs.existsSync(path.join(tmp, ".agent/hooks/sdd-pre-tool-use.sh"))).toBe(true);
+    expect(fs.existsSync(path.join(tmp, ".agent/hooks.json"))).toBe(true);
+    expect(fs.existsSync(path.join(tmp, ".agent/plugins/sdd/plugin.json"))).toBe(true);
+    const agyHooks = JSON.parse(fs.readFileSync(path.join(tmp, ".agent/hooks.json"), "utf8"));
+    expect(agyHooks["sdd-guard"].PreToolUse[0].matcher).toBe("write_file|edit_file");
+
     // OpenSpec outputs
     const openSpecDelta = fs.readFileSync(
       path.join(tmp, "openspec/changes/example-sdd-project/specs/customer-orders/spec.md"),
@@ -159,16 +171,17 @@ describe("SDD Compiler & Sync Engine", () => {
   test("configurable stack defaults to all and cleanly prunes deselected tools when restricted", () => {
     const tmp = createTempProjectCopy();
 
-    // 1. Default stack: "all" emits Claude Code + Codex + OpenSpec + GitHub Spec Kit + Kiro
+    // 1. Default stack: "all" emits Claude Code + Codex + Antigravity + OpenSpec + GitHub Spec Kit + Kiro
     const allRes = compileProject({ rootDir: tmp });
-    expect(allRes.selectedRuntimes).toEqual(["claude-code", "codex"]);
+    expect(allRes.selectedRuntimes).toEqual(["claude-code", "codex", "antigravity"]);
     expect(allRes.selectedSpecEngines).toEqual(["openspec", "github-speckit", "kiro"]);
     expect(fs.existsSync(path.join(tmp, "CLAUDE.md"))).toBe(true);
     expect(fs.existsSync(path.join(tmp, "AGENTS.md"))).toBe(true);
+    expect(fs.existsSync(path.join(tmp, "GEMINI.md"))).toBe(true);
     expect(fs.existsSync(path.join(tmp, ".kiro/specs/example-sdd-project/requirements.md"))).toBe(true);
     expect(fs.existsSync(path.join(tmp, ".specify/constitution.md"))).toBe(true);
 
-    // 2. Restrict stack to Claude Code + OpenSpec ONLY -> prunes Codex, Spec Kit, and Kiro!
+    // 2. Restrict stack to Claude Code + OpenSpec ONLY -> prunes Codex, Antigravity, Spec Kit, and Kiro!
     const claudeOpenSpec = setProjectStack({
       rootDir: tmp,
       runtimes: ["claude-code"],
@@ -181,11 +194,27 @@ describe("SDD Compiler & Sync Engine", () => {
     expect(fs.existsSync(path.join(tmp, "openspec/project.md"))).toBe(true);
     expect(fs.existsSync(path.join(tmp, "AGENTS.md"))).toBe(false);
     expect(fs.existsSync(path.join(tmp, ".agents"))).toBe(false);
+    expect(fs.existsSync(path.join(tmp, "GEMINI.md"))).toBe(false);
+    expect(fs.existsSync(path.join(tmp, ".agent"))).toBe(false);
     expect(fs.existsSync(path.join(tmp, ".kiro"))).toBe(false);
     expect(fs.existsSync(path.join(tmp, ".specify"))).toBe(false);
     expect(compileProject({ rootDir: tmp, checkOnly: true }).ok).toBe(true);
 
-    // 3. Switch stack to Codex + Kiro ONLY -> prunes Claude Code + OpenSpec!
+    // 3. Switch stack to Antigravity + OpenSpec ONLY -> emits GEMINI.md + .agent/ and prunes Claude Code + Codex!
+    const agyOpenSpec = setProjectStack({
+      rootDir: tmp,
+      runtimes: ["antigravity"],
+      specEngines: ["openspec"],
+    });
+    expect(agyOpenSpec.selectedRuntimes).toEqual(["antigravity"]);
+    expect(fs.existsSync(path.join(tmp, "GEMINI.md"))).toBe(true);
+    expect(fs.existsSync(path.join(tmp, ".agent/hooks.json"))).toBe(true);
+    expect(fs.existsSync(path.join(tmp, "CLAUDE.md"))).toBe(false);
+    expect(fs.existsSync(path.join(tmp, ".claude"))).toBe(false);
+    expect(fs.existsSync(path.join(tmp, "AGENTS.md"))).toBe(false);
+    expect(compileProject({ rootDir: tmp, checkOnly: true }).ok).toBe(true);
+
+    // 4. Switch stack to Codex + Kiro ONLY -> prunes Antigravity + OpenSpec!
     const codexKiro = setProjectStack({
       rootDir: tmp,
       runtimes: ["codex"],
@@ -197,6 +226,8 @@ describe("SDD Compiler & Sync Engine", () => {
     expect(fs.existsSync(path.join(tmp, ".kiro/specs/example-sdd-project/requirements.md"))).toBe(true);
     expect(fs.existsSync(path.join(tmp, "CLAUDE.md"))).toBe(false);
     expect(fs.existsSync(path.join(tmp, ".claude"))).toBe(false);
+    expect(fs.existsSync(path.join(tmp, "GEMINI.md"))).toBe(false);
+    expect(fs.existsSync(path.join(tmp, ".agent"))).toBe(false);
     expect(fs.existsSync(path.join(tmp, "openspec"))).toBe(false);
     expect(compileProject({ rootDir: tmp, checkOnly: true }).ok).toBe(true);
   });

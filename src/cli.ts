@@ -110,6 +110,12 @@ function parseListFlag<T extends string>(raw: string | boolean | undefined): "al
     .filter(Boolean) as T[];
 }
 
+function parseRuntimeListFlag(raw: string | boolean | undefined): "all" | RuntimeId[] | undefined {
+  const parsed = parseListFlag<string>(raw);
+  if (!parsed || parsed === "all") return parsed;
+  return parsed.map((id) => (id === "agy" ? "antigravity" : id)) as RuntimeId[];
+}
+
 function printHelp() {
   console.log(`Pluggable SDD Framework CLI
 
@@ -744,7 +750,7 @@ async function main() {
 
   if (command === "stack") {
     const setAll = Boolean(flags.all);
-    const runtimes = setAll ? "all" : parseListFlag<RuntimeId>(flags.runtimes);
+    const runtimes = setAll ? "all" : parseRuntimeListFlag(flags.runtimes);
     const specEngines = setAll ? "all" : parseListFlag<SpecEngineId>(flags["spec-engines"]);
     const factory = typeof flags.factory === "string" ? (flags.factory as FactoryMode) : setAll ? "none" : undefined;
     const rawRunner = parseListFlag<FactoryRunnerId>(flags["factory-runner"]);
@@ -1024,7 +1030,7 @@ async function main() {
     const stackOverride: StackSelectionOverride | undefined =
       flags.runtimes || flags["spec-engines"] || flags.factory || factoryRunner
         ? {
-            runtimes: parseListFlag<RuntimeId>(flags.runtimes),
+            runtimes: parseRuntimeListFlag(flags.runtimes),
             specEngines: parseListFlag<SpecEngineId>(flags["spec-engines"]),
             factory: typeof flags.factory === "string" ? (flags.factory as FactoryMode) : undefined,
             factoryRunner,

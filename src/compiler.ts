@@ -128,7 +128,7 @@ export function resolveSelectedStack(
   return { runtimes, specEngines, factory, factoryRunners, pruneUnselected };
 }
 
-function buildMcpEmittedFiles(project: LoadedProject): EmittedFile[] {
+function buildMcpEmittedFiles(project: LoadedProject, selectedRuntimes: RuntimeAdapterSpec[]): EmittedFile[] {
   const mcpServers: Record<string, { command: string; args: string[]; env?: Record<string, string> }> = {};
 
   // 1. Discover any `kind: "mcp"` capabilities declared in .sdd/tools.yaml
@@ -200,13 +200,22 @@ function buildMcpEmittedFiles(project: LoadedProject): EmittedFile[] {
     return [];
   }
 
-  return [
+  const mcpJson = `${JSON.stringify({ mcpServers }, null, 2)}\n`;
+  const out: EmittedFile[] = [
     {
       relativePath: ".mcp.json",
       owner: "sdd:mcp",
-      content: `${JSON.stringify({ mcpServers }, null, 2)}\n`,
+      content: mcpJson,
     },
   ];
+  if (selectedRuntimes.some((r) => r.id === "antigravity")) {
+    out.push({
+      relativePath: ".agent/plugins/sdd/mcp_config.json",
+      owner: "runtime:antigravity",
+      content: mcpJson,
+    });
+  }
+  return out;
 }
 
 export function buildAllEmittedFiles(
@@ -229,7 +238,7 @@ export function buildAllEmittedFiles(
     emitted.push(...compileFactoryRunner(project, runnerId));
   }
 
-  emitted.push(...buildMcpEmittedFiles(project));
+  emitted.push(...buildMcpEmittedFiles(project, stack.runtimes));
 
   const seen = new Map<string, EmittedFile>();
   for (const file of emitted) {

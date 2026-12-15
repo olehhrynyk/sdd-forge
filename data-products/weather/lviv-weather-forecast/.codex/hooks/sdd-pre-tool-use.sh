@@ -23,11 +23,11 @@ import path from "node:path";
 const payload = JSON.parse(process.env.SDD_PAYLOAD || "{}");
 const toolName = String(payload.tool_name || "");
 const input = payload.tool_input || {};
-const filePathRaw = String(input.file_path || input.path || "");
-const content = String(input.content || input.new_string || "");
+const filePathRaw = String(input.file_path || input.path || input.Path || "");
+const content = String(input.content || input.new_string || input.Content || input.Replacement || "");
 
-// Only guard file-mutating tools
-if (!/^(Write|Edit|MultiEdit|NotebookEdit)$/i.test(toolName) || !filePathRaw) {
+// Only guard file-mutating tools (Claude Code, Codex, and Antigravity/agy)
+if (!/^(Write|Edit|MultiEdit|NotebookEdit|write_file|edit_file)$/i.test(toolName) || !filePathRaw) {
   process.exit(0);
 }
 
@@ -68,7 +68,12 @@ if (relPath.startsWith(".sdd/scan-results/") && /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]
 }
 
 // Allow .sdd/ state & generated adapter updates outside implementation code scope
-if (relPath.startsWith(".sdd/") || relPath.startsWith(".claude/") || relPath.startsWith(".agents/")) {
+if (
+  relPath.startsWith(".sdd/") ||
+  relPath.startsWith(".claude/") ||
+  relPath.startsWith(".agents/") ||
+  relPath.startsWith(".agent/")
+) {
   process.exit(0);
 }
 
