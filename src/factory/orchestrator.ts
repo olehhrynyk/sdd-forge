@@ -308,7 +308,12 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   let step = 0;
 
   const maybeCompileProjections = (stageName: string) => {
-    if (options.dryRun || (stageName !== "specification" && stageName !== "planning")) return;
+    if (
+      options.dryRun ||
+      (stageName !== "specification" && stageName !== "planning" && !stageName.startsWith("wave_"))
+    ) {
+      return;
+    }
     try {
       const compiled = compileProject({ rootDir, initiativeId });
       options.onEvent?.(
@@ -1782,6 +1787,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         }
 
         persistContext(rootDir, reloaded.context, contextPath);
+        maybeCompileProjections(`wave_${action.waveIndex}`);
         if (activePr) {
           vcs.commitStage({
             rootDir,

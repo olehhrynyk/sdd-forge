@@ -1,0 +1,44 @@
+version: "0.1.0"
+
+capabilities:
+  sqlite_readonly_mcp:
+    kind: "mcp"
+    server_name: "sqlite_readonly_mcp"
+    description: "Read-only local SQLite MCP server for inspecting data/serving.sqlite schema & aggregates"
+    stages: ["discovery", "validation", "runtime_verify"]
+    command: "bun"
+    args: ["../../../scripts/mcp/sqlite-readonly-mcp.ts", "--db", "data/serving.sqlite"]
+    read_only: true
+    required: false
+
+  test_runner:
+    kind: "cli"
+    description: "Run Python pytest test suite via uv (Python 3.11 venv)"
+    stages: ["implementation", "validation", "runtime_verify"]
+    command: "uv run pytest -q"
+    read_only: false
+    required: true
+
+  pipeline_runner:
+    kind: "cli"
+    description: "Run end-to-end Lviv Weather Python ETL (Open-Meteo -> Apache Iceberg -> SQLite serving -> HTML dashboard)"
+    stages: ["runtime_verify"]
+    command: "uv run python -m lviv_weather.pipeline"
+    read_only: false
+    required: true
+
+  reconcile_verifier:
+    kind: "script"
+    description: "Run Stage 6 live reconciliation across Iceberg warehouse, SQLite serving DB, and HTML dashboard"
+    stages: ["runtime_verify"]
+    command: "uv run python scripts/reconcile.py"
+    read_only: true
+    required: true
+
+  sdd_validator:
+    kind: "cli"
+    description: "Run mechanical SDD stage gatekeeper & ODPS/ODCS/SQL validation"
+    stages: ["check", "validation"]
+    command: "bun ../../../src/cli.ts check --root ."
+    read_only: true
+    required: true

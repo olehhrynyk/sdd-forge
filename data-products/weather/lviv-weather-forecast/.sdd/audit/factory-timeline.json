@@ -1,0 +1,35 @@
+{
+  "runId": "factory-1797310835271",
+  "initiativeId": null,
+  "updated_at": "2026-12-15T05:00:36.624Z",
+  "totalUsage": {
+    "inputTokens": 0,
+    "outputTokens": 0,
+    "cacheReadTokens": 0,
+    "totalTokens": 0,
+    "costUsd": 0,
+    "source": "offline"
+  },
+  "timeline": [
+    {
+      "timestamp": "2026-12-15T05:00:35.839Z",
+      "step": 0,
+      "action": "GENERATE_ARCHITECTURE_DOCS",
+      "role": "docs_generator",
+      "model": "deterministic",
+      "verdict": "PASS",
+      "durationMs": 0,
+      "summary": "Generated docs/SOLUTION-ARCHITECTURE.md + 15 ADR(s) in .sdd/adr/"
+    },
+    {
+      "timestamp": "2026-12-15T05:00:36.624Z",
+      "step": 1,
+      "action": "MERGE_PR(PR-1)",
+      "role": "vcs[local-git]",
+      "model": "deterministic",
+      "verdict": "PASS",
+      "durationMs": 0,
+      "summary": "Merged sdd/lviv-weather-forecast into feat/lviv-weather-forecast (84204e8)"
+    }
+  ]
+}

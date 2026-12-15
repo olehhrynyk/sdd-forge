@@ -1,0 +1,25 @@
+version: "0.1.0"
+skill_roots:
+  - "../../../skills/core"
+  - "../../../skills/packs/data-engineering/skills"
+  - "../../../skills/packs/open-data-product/skills"
+stages:
+  prep:
+    primary: "sdd-scan"
+  discovery:
+    primary: "sdd-explainer"
+  requirements:
+    primary: "sdd-interviewer"
+    checklists: ["../../../skills/packs/data-engineering/checklists/data-product-gates.md"]
+  specification:
+    primary: "sdd-spec"
+    checklists: ["../../../skills/packs/open-data-product/checklists/odps-governance-gates.md"]
+  planning:
+    primary: "sdd-planner"
+  implementation:
+    primary: "sdd-code"
+  validation:
+    primary: "sdd-review"
+    checklists: ["../../../skills/packs/data-engineering/checklists/data-product-gates.md"]
+  runtime_verify:
+    primary: "sdd-verify"

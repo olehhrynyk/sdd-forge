@@ -1,0 +1,197 @@
+apiVersion: "v3.1.0"
+kind: "DataContract"
+id: "odcs-weather-lviv-weather-forecast-002"
+name: "lviv_weather_serving"
+version: "2.0.0"
+status: "draft"
+domain: "weather"
+dataProduct: "weather-lviv-weather-forecast-v2"
+
+servers:
+  - server: "serving-sqlite"
+    type: "sqlite"
+    path: "data/serving.sqlite"
+    environment: "local"
+
+schema:
+  - name: "mart_lviv_weather_daily"
+    logicalType: "object"
+    physicalType: "table"
+    physicalName: "mart_lviv_weather_daily"
+    properties:
+      - name: "weather_date"
+        logicalType: "date"
+        physicalType: "TEXT"
+        primaryKey: true
+        primaryKeyPosition: 1
+        required: true
+        classification: "public"
+      - name: "temp_max_c"
+        logicalType: "number"
+        physicalType: "REAL"
+        classification: "public"
+      - name: "temp_min_c"
+        logicalType: "number"
+        physicalType: "REAL"
+        classification: "public"
+      - name: "temp_mean_c"
+        logicalType: "number"
+        physicalType: "REAL"
+        classification: "public"
+      - name: "precipitation_mm"
+        logicalType: "number"
+        physicalType: "REAL"
+        classification: "public"
+      - name: "wind_max_kmh"
+        logicalType: "number"
+        physicalType: "REAL"
+        classification: "public"
+      - name: "weather_code"
+        logicalType: "integer"
+        physicalType: "INTEGER"
+        classification: "public"
+      - name: "record_type"
+        logicalType: "string"
+        physicalType: "TEXT"
+        required: true
+        classification: "public"
+      - name: "predicted_temp_mean_c"
+        logicalType: "number"
+        physicalType: "REAL"
+        classification: "public"
+      - name: "predicted_precip_mm"
+        logicalType: "number"
+        physicalType: "REAL"
+        classification: "public"
+      - name: "delta_temp_c"
+        logicalType: "number"
+        physicalType: "REAL"
+        classification: "public"
+      - name: "iceberg_snapshot_id"
+        logicalType: "integer"
+        physicalType: "INTEGER"
+        required: true
+        classification: "public"
+      - name: "updated_at_utc"
+        logicalType: "timestamp"
+        physicalType: "TEXT"
+        required: true
+        classification: "public"
+  - name: "mart_lviv_model_metrics"
+    logicalType: "object"
+    physicalType: "table"
+    physicalName: "mart_lviv_model_metrics"
+    properties:
+      - name: "run_id"
+        logicalType: "string"
+        physicalType: "TEXT"
+        primaryKey: true
+        primaryKeyPosition: 1
+        required: true
+        classification: "public"
+      - name: "model_name"
+        logicalType: "string"
+        physicalType: "TEXT"
+        required: true
+        classification: "public"
+      - name: "train_days"
+        logicalType: "integer"
+        physicalType: "INTEGER"
+        required: true
+        classification: "public"
+      - name: "backtest_days"
+        logicalType: "integer"
+        physicalType: "INTEGER"
+        required: true
+        classification: "public"
+      - name: "mae_temp_c"
+        logicalType: "number"
+        physicalType: "REAL"
+        classification: "public"
+      - name: "rmse_temp_c"
+        logicalType: "number"
+        physicalType: "REAL"
+        classification: "public"
+      - name: "iceberg_snapshot_id"
+        logicalType: "integer"
+        physicalType: "INTEGER"
+        required: true
+        classification: "public"
+      - name: "evaluated_at_utc"
+        logicalType: "timestamp"
+        physicalType: "TEXT"
+        required: true
+        classification: "public"
+
+quality:
+  - type: "library"
+    dimension: "completeness"
+    metric: "nullValues"
+    mustBe: 0
+    severity: "error"
+    arguments:
+      property: "weather_date"
+  - type: "library"
+    dimension: "completeness"
+    metric: "nullValues"
+    mustBe: 0
+    severity: "error"
+    arguments:
+      property: "run_id"
+  - type: "library"
+    dimension: "uniqueness"
+    metric: "duplicateValues"
+    mustBe: 0
+    severity: "error"
+    arguments:
+      property: "weather_date"
+  - type: "library"
+    dimension: "uniqueness"
+    metric: "duplicateValues"
+    mustBe: 0
+    severity: "error"
+    arguments:
+      property: "run_id"
+  - type: "sql"
+    dimension: "validity"
+    description: "record_type must be historical or forecast"
+    query: "SELECT COUNT(*) FROM mart_lviv_weather_daily WHERE record_type NOT IN ('historical', 'forecast')"
+    mustBe: 0
+    severity: "error"
+  - type: "sql"
+    dimension: "validity"
+    description: "Non-null temperatures within [-50, 50] C"
+    query: "SELECT COUNT(*) FROM mart_lviv_weather_daily WHERE (temp_max_c IS NOT NULL AND (temp_max_c < -50 OR temp_max_c > 50)) OR (temp_min_c IS NOT NULL AND (temp_min_c < -50 OR temp_min_c > 50)) OR (temp_mean_c IS NOT NULL AND (temp_mean_c < -50 OR temp_mean_c > 50)) OR (predicted_temp_mean_c IS NOT NULL AND (predicted_temp_mean_c < -50 OR predicted_temp_mean_c > 50))"
+    mustBe: 0
+    severity: "error"
+  - type: "sql"
+    dimension: "validity"
+    description: "Non-null precipitation_mm, predicted_precip_mm, and wind_max_kmh >= 0"
+    query: "SELECT COUNT(*) FROM mart_lviv_weather_daily WHERE (precipitation_mm IS NOT NULL AND precipitation_mm < 0) OR (predicted_precip_mm IS NOT NULL AND predicted_precip_mm < 0) OR (wind_max_kmh IS NOT NULL AND wind_max_kmh < 0)"
+    mustBe: 0
+    severity: "error"
+  - type: "sql"
+    dimension: "validity"
+    description: "predicted_* and delta_temp_c populated only on forecast rows"
+    query: "SELECT COUNT(*) FROM mart_lviv_weather_daily WHERE record_type = 'historical' AND (predicted_temp_mean_c IS NOT NULL OR predicted_precip_mm IS NOT NULL OR delta_temp_c IS NOT NULL)"
+    mustBe: 0
+    severity: "error"
+  - type: "custom"
+    dimension: "consistency"
+    description: "Iceberg weather.lviv_daily_raw and SQLite mart_lviv_weather_daily row counts match 1:1; ODPS, ODCS, and live SQLite schemas agree"
+    mustBe: 0
+    severity: "error"
+  - type: "custom"
+    dimension: "reproducibility"
+    description: "Consecutive reruns over identical window and reference_date yield identical row counts and SHA-256 content checksums excluding volatile audit/lineage columns (REQ-19)"
+    mustBe: 0
+    severity: "error"
+
+slaProperties:
+  - property: "freshness"
+    value: 1440
+    unit: "minutes"
+  - property: "pipelineCompletion"
+    value: 99
+    unit: "percent"
+    description: "Pipeline completes within 120000 milliseconds"

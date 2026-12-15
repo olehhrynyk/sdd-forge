@@ -1,0 +1,9 @@
+timestamp	run_id	initiative	status	driver	rung	steps	fix_cycles	tokens	cost_usd	note
+2026-12-14T20:42:26.287Z	factory-1797280067346	lviv-weather-forecast	BLOCKED	codex-cli	default	19	5	1678083	1.5244	Phase review for 'specification' (codex-cli/gpt-5.4) rejected: [REV-1] REQ-07 does not define the damped-trend/rolling-m
+2026-12-14T20:50:56.160Z	factory-1797280998245	lviv-weather-forecast	BLOCKED	codex-cli	default	10	3	1214299	0.8985	Phase review for 'planning' (codex-cli/gpt-5.4) rejected: [REV-PLAN-8] The breaking v2 output-port change requires data_
+2026-12-14T21:11:57.122Z	factory-1797281539590	lviv-weather-forecast	BLOCKED	codex-cli	default	6	6	2392652	2.3081	Wave 4 review (codex-cli) failed and exhausted max_fix_cycles (3/3).
+2026-12-14T21:20:44.861Z	factory-1797282813461	lviv-weather-forecast	BLOCKED	codex-cli	default	2	3	943005	0.7885	Wave 5 review (codex-cli) failed and exhausted max_fix_cycles (3/3).
+2026-12-14T21:30:31.363Z	factory-1797283398995	lviv-weather-forecast	BLOCKED	codex-cli	default	1	3	1408593	0.9416	Wave 6 review (codex-cli) failed and exhausted max_fix_cycles (3/3).
+2026-12-14T21:42:21.316Z	factory-1797283913960	lviv-weather-forecast	BLOCKED	codex-cli	default	9	3	1103555	0.8803	Worker 'verifier' failed in stage 'runtime_verify': Deterministic reconciliation and contract checks passed, but network
+2026-12-14T21:43:05.735Z	factory-1797284558669	lviv-weather-forecast	PAUSED_AT_GATE	claude-cli	draft	1	0	218566	0.1346	paused at gate_6_promote
+2026-12-15T05:00:36.879Z	factory-1797310835271	lviv-weather-forecast	DONE	claude-cli	draft	1	0	0	0.0000	completed 1 step(s)

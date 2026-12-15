@@ -1,0 +1,14 @@
+{
+  "name": "weather-lviv-weather-forecast",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "compile": "bun ../../../src/cli.ts compile --root .",
+    "compile:check": "bun ../../../src/cli.ts compile --check --root .",
+    "status": "bun ../../../src/cli.ts status --root .",
+    "slice": "bun ../../../src/cli.ts slice --root .",
+    "initiative": "bun ../../../src/cli.ts initiative --root .",
+    "check:all": "bun ../../../src/cli.ts check --root . && bun ../../../skills/packs/open-data-product/scripts/validate-odps.ts odps.yaml && bun test"
+  }
+}

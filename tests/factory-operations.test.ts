@@ -197,4 +197,35 @@ describe("Factory Operations (Morning Inbox, Adversarial Fuzz + Triage, Code Gar
     expect(fs.existsSync(path.join(dir, report.emittedPlanPath!))).toBe(true);
     expect(formatGardenReport(report)).toContain("Health Score");
   });
+
+  test("factory garden recognizes Python pytest seam tests (tests/test_*.py) and multi-symbol seams", () => {
+    const dir = createTempStarterRepo("sdd-garden-py-");
+    tempDirs.push(dir);
+    fs.mkdirSync(path.join(dir, "src/pkg"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "tests"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "src/pkg/ingest.py"), "def fetch_daily():\n    return {}\n", "utf8");
+    fs.writeFileSync(
+      path.join(dir, "tests/test_ingest.py"),
+      "from pkg.ingest import fetch_daily\n\ndef test_fetch():\n    assert fetch_daily() == {}\n",
+      "utf8",
+    );
+
+    const proj = loadProject(dir);
+    proj.context.tasks = [
+      {
+        id: "T-01",
+        title: "Ingest seam",
+        slice_type: "vertical_slice",
+        seam: "ingest.fetch_daily (pure)",
+        status: "done",
+        blocked_by: [],
+        output_paths: ["src/pkg/ingest.py", "tests/test_ingest.py"],
+        spec_refs: ["REQ-01"],
+      },
+    ];
+    persistContext(dir, proj.context);
+
+    const report = runCodeGardenSweep(dir, loadProject(dir));
+    expect(report.findings.some((f) => f.category === "missing_seam_test")).toBe(false);
+  });
 });

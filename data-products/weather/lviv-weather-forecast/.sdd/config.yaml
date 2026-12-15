@@ -1,0 +1,99 @@
+version: "0.1.0"
+
+project:
+  id: "lviv-weather-forecast"
+  name: "Lviv Weather History, Forecast & Prediction Data Product"
+  type: "data-product"
+  issue_tracker:
+    kind: "local"
+    config:
+      local_dir: ".sdd/tickets"
+
+governance:
+  profile: "strict"
+  doubt_driven:
+    enabled: true
+    max_cycles: 3
+    triggers:
+      - "pii_detected"
+      - "schema_migration"
+      - "irreversible_operation"
+
+domain_packs:
+  - id: "data-engineering"
+    path: "../../../skills/packs/data-engineering/pack.yaml"
+    enabled: true
+    options:
+      enforce_pii_steward_gate: true
+      require_idempotent_writes: true
+  - id: "open-data-product"
+    path: "../../../skills/packs/open-data-product/pack.yaml"
+    enabled: true
+    options:
+      enforce_public_legal_gate: true
+      require_odcs_contract: true
+
+stack:
+  runtimes: "all"
+  spec_engines: ["openspec"]
+  factory: "headless"
+  prune_unselected: true
+
+factory:
+  driver: "claude-cli"
+  preset: "demo"
+  runner: "local"
+  autonomy_rung: "draft"
+  max_parallel_workers: 3
+  worktree_isolation: true
+  max_fix_cycles: 3
+  review_every_phase: true
+  qa_mode: "agent-then-human"
+  role_drivers:
+    answerer: "codex-cli"
+    stage_reviewer: "codex-cli"
+    reviewer_standards: "codex-cli"
+    reviewer_spec: "codex-cli"
+    verifier: "codex-cli"
+  vcs:
+    provider: "local-git"
+    base_branch: "feat/lviv-weather-forecast"
+    branch_prefix: "sdd/"
+    merge_strategy: "merge"
+    auto_merge_on_approve: true
+    prs_dir: ".sdd/prs"
+  budgets:
+    max_wall_minutes: 90
+    per_worker_timeout_ms: 600000
+
+context_graph:
+  provider: "builtin"
+  scope: "data-product"
+  auto_refresh: true
+  fallback_to_builtin: true
+
+adapters:
+  runtimes:
+    - id: "claude-code"
+      enabled: true
+      adapter_spec: "../../../adapters/runtimes/claude-code.yaml"
+    - id: "codex"
+      enabled: true
+      adapter_spec: "../../../adapters/runtimes/codex.yaml"
+  spec_engine:
+    id: "openspec"
+    sync_mode: "canonical-primary"
+    adapter_spec: "../../../adapters/spec-engines/openspec.yaml"
+    emit_also: []
+
+model_policy:
+  default_tier: "balanced"
+  roles:
+    explainer: { tier: "balanced", effort: "low" }
+    interviewer: { tier: "balanced", effort: "low" }
+    spec_author: { tier: "balanced", effort: "low" }
+    planner: { tier: "balanced", effort: "low" }
+    implementer: { tier: "balanced", effort: "low" }
+    reviewer_standards: { tier: "balanced", effort: "low" }
+    reviewer_spec: { tier: "balanced", effort: "low" }
+    adversarial_critic: { tier: "balanced", effort: "low" }

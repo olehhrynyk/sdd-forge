@@ -1,0 +1,90 @@
+schema: "https://opendataproducts.org/v4.0/schema/odps.yaml"
+version: "4.0"
+
+product:
+  details:
+    en:
+      name: "Lviv Weather History, Forecast & Prediction Data Product"
+      productID: "weather-lviv-weather-forecast-v2"
+      valueProposition: "A reproducible local comparison of recent Lviv observations, Open-Meteo forecasts, and transparent statistical predictions."
+      description: "Public meteorological observations and forecasts for Lviv (49.8397, 24.0297), served read-only from data/serving.sqlite. Supersedes weather-lviv-weather-forecast-v1. Predictions use a 30-day training window and a 7-day horizon; source data may have gaps; predictions carry uncertainty, are not official forecasts, and must not be used as safety advice or for life-safety decisions."
+      productSeries: "weather"
+      visibility: "public"
+      status: "draft"
+      type: "derived data"
+  dataHolder:
+    organization: "weather Domain Team"
+    owner: "weather-owner@example.org"
+    steward: "weather-steward@example.org"
+  contract:
+    id: "odcs-weather-lviv-weather-forecast-002"
+    type: "ODCS"
+    contractVersion: "3.1.0"
+    contractURL: "contracts/odcs/lviv-weather-forecast.odcs.yaml"
+  license:
+    name: "CC-BY-4.0"
+    title:
+      en: "Creative Commons Attribution 4.0 International"
+    url: "https://creativecommons.org/licenses/by/4.0/"
+  SLA:
+    declarative:
+      default:
+        name:
+          en: "On-demand Batch SLA"
+        dimensions:
+          - dimension: "freshness"
+            objective: 1440
+            unit: "minutes"
+          - dimension: "pipelineCompletion"
+            objective: 99
+            unit: "percent"
+            description: "Pipeline completes within 120000 milliseconds"
+  dataQuality:
+    declarative:
+      default:
+        dimensions:
+          - dimension: "completeness"
+            objective: 100
+            unit: "percent"
+            description: "weather_date (daily mart) and run_id (metrics mart) are 100% non-null"
+          - dimension: "uniqueness"
+            objective: 100
+            unit: "percent"
+            description: "weather_date and run_id are 100% unique"
+          - dimension: "consistency"
+            objective: 100
+            unit: "percent"
+            description: "Iceberg weather.lviv_daily_raw and SQLite mart_lviv_weather_daily row counts match 1:1; ODPS, ODCS, and live SQLite schemas agree"
+          - dimension: "validity"
+            objective: 100
+            unit: "percent"
+            description: "record_type in {historical, forecast}; non-null temperatures in [-50, 50] C; non-null precipitation_mm and wind_max_kmh >= 0; predicted_* and delta_temp_c populated only on forecast rows"
+          - dimension: "reproducibility"
+            objective: 100
+            unit: "percent"
+            description: "Consecutive reruns over identical window and reference_date produce identical row counts and SHA-256 content checksums (REQ-19)"
+  pricingPlans:
+    declarative:
+      en:
+        - name: "Open Public Access"
+          priceCurrency: "USD"
+          price: "0.00"
+          billingDuration: "month"
+          unit: "recurring"
+          SLA:
+            $ref: "#/product/SLA/declarative/default"
+          dataQuality:
+            $ref: "#/product/dataQuality/declarative/default"
+  dataAccess:
+    mart_lviv_weather_daily:
+      outputPortType: "SQL"
+      authenticationMethod: "none"
+      format: "sqlite"
+      accessURL: "data/serving.sqlite#mart_lviv_weather_daily"
+      specsURL: "contracts/odcs/lviv-weather-forecast.odcs.yaml"
+    mart_lviv_model_metrics:
+      outputPortType: "SQL"
+      authenticationMethod: "none"
+      format: "sqlite"
+      accessURL: "data/serving.sqlite#mart_lviv_model_metrics"
+      specsURL: "contracts/odcs/lviv-weather-forecast.odcs.yaml"

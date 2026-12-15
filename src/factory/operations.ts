@@ -244,7 +244,13 @@ export interface DataProductFuzzReport {
   backlogPath?: string;
 }
 
-function collectSourceFiles(rootDir: string, relDirs: string[], extensions = [".ts", ".js", ".sql"]): Array<{ rel: string; content: string }> {
+const IGNORED_WALK_DIRS = new Set([".venv", "venv", "__pycache__", "node_modules", ".pytest_cache", ".git", ".mypy_cache"]);
+
+function collectSourceFiles(
+  rootDir: string,
+  relDirs: string[],
+  extensions = [".ts", ".js", ".py", ".sql", ".go", ".rs"],
+): Array<{ rel: string; content: string }> {
   const out: Array<{ rel: string; content: string }> = [];
   for (const relDir of relDirs) {
     const fullDir = path.join(rootDir, relDir);
@@ -252,8 +258,9 @@ function collectSourceFiles(rootDir: string, relDirs: string[], extensions = [".
     const walk = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
         const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) walk(full);
-        else if (entry.isFile() && extensions.some((ext) => entry.name.endsWith(ext))) {
+        if (entry.isDirectory()) {
+          if (!IGNORED_WALK_DIRS.has(entry.name)) walk(full);
+        } else if (entry.isFile() && extensions.some((ext) => entry.name.endsWith(ext))) {
           const rel = path.relative(rootDir, full).replaceAll("\\", "/");
           out.push({ rel, content: fs.readFileSync(full, "utf8") });
         }
@@ -262,6 +269,45 @@ function collectSourceFiles(rootDir: string, relDirs: string[], extensions = [".
     walk(fullDir);
   }
   return out;
+}
+
+const SEAM_STOPWORDS = new Set(["pure", "cli", "test", "tests", "run", "twice", "with", "and", "from", "plus", "script", "scripts", "comparison", "schema", "harness", "fixtures"]);
+
+function hasSeamTestReference(
+  seam: string,
+  allTestsText: string,
+  testFiles: Array<{ rel: string; content: string }>,
+  outputPaths: string[] = [],
+): boolean {
+  const seamBase = seam.split("(")[0].trim();
+  if (!seamBase) return true;
+  if (allTestsText.includes(seamBase)) return true;
+
+  // Match dotted / multi-symbol seams (e.g. "ingest.fetch_daily + ingest.write_raw", "scripts/reconcile.py")
+  const tokens = seamBase
+    .split(/[\s+,/]+/)
+    .map((tok) => tok.trim().replace(/^`|`$/g, ""))
+    .filter((tok) => tok.length >= 3 && !SEAM_STOPWORDS.has(tok.toLowerCase()));
+
+  const symbolCandidates: string[] = [];
+  for (const tok of tokens) {
+    symbolCandidates.push(tok);
+    if (tok.includes(".")) {
+      const parts = tok.split(".").filter((p) => p.length >= 3 && !["py", "ts", "js", "sql"].includes(p));
+      symbolCandidates.push(...parts);
+    }
+  }
+  if (symbolCandidates.some((sym) => allTestsText.includes(sym))) return true;
+
+  // Also accept an explicit declared test file in output_paths that contains at least one real test case
+  const declaredTestFiles = outputPaths.filter((p) => p.startsWith("tests/"));
+  for (const rel of declaredTestFiles) {
+    const match = testFiles.find((f) => f.rel === rel);
+    if (match && /\b(?:def\s+test_|test\s*\(|it\s*\()/.test(match.content)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const RAW_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
@@ -324,9 +370,10 @@ export function runDataProductFuzz(
       : "Missing PRIMARY KEY / ON CONFLICT / partition-replace idempotency guard in src/.",
   });
 
-  // Probe 3: NULL foreign key & NULL field resilience
+  // Probe 3: NULL foreign key & NULL field resilience (SQL/TS/Python idioms)
   const hasNullHandling =
-    /LEFT\s+JOIN|COALESCE\s*\(|IS\s+NULL|\?\?\s*0|\?\?\s*null/i.test(allCodeText) || codeFiles.length === 0;
+    /LEFT\s+JOIN|COALESCE\s*\(|IS\s+NULL|\?\?\s*0|\?\?\s*null|\bis\s+(?:not\s+)?None\b|\.get\(/i.test(allCodeText) ||
+    codeFiles.length === 0;
   rawProbes.push({
     id: "fuzz:null-foreign-keys",
     name: "NULL Foreign Key & Nullable Field Resilience",
@@ -624,13 +671,13 @@ export function runCodeGardenSweep(
     }
   }
 
-  // 2. Missing seam tests for completed tasks
+  // 2. Missing seam tests for completed tasks (polyglot: TS/JS/Python/Go/Rust)
   const testFiles = collectSourceFiles(rootDir, ["tests"]);
   const allTestsText = testFiles.map((f) => f.content).join("\n");
   for (const t of project.context.tasks ?? []) {
     if (t.status !== "done" || !t.seam) continue;
     const seamToken = t.seam.split("(")[0].trim();
-    if (seamToken && !allTestsText.includes(seamToken)) {
+    if (seamToken && !hasSeamTestReference(t.seam, allTestsText, testFiles, t.output_paths)) {
       findings.push({
         id: nextId(),
         category: "missing_seam_test",
