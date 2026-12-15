@@ -307,7 +307,7 @@ Connecting SDD Forge to governance catalogs, ETL orchestrators, and BI semantic 
 | Tool Category | Integration Effort | Recommended Pattern | Practical Watch-Outs |
 |---|---|---|---|
 | **Governance Catalogs**<br>*(Unity Catalog, OpenMetadata, DataHub, Purview, Collibra)* | **Low–Medium** | Pull schemas, PII tags, owners & lineage via read-only catalog MCP/API during `/sdd-scan`; publish verified **ODPS 4.0 / ODCS v3.1** contracts & descriptions back at Gate 6 promotion. | Collibra and Purview often use **client-specific metamodels/taxonomies** — keep a thin `ODCS → catalog` mapping script per client. |
-| **Code-First ETL / ELT**<br>*(dbt, SQLMesh, Spark/Databricks, Airflow, Dagster)* | **Low** | Author a Domain Pack (see Section 6) + bind `dbt parse/test`, `databricks bundle validate`, or Airflow DAG lint in `.sdd/tools.yaml`. Worktrees, seam TDD, and PRs work natively. | Scope Stage 6 verification credentials to dev/sandbox warehouses only. |
+| **Code-First ETL / ELT**<br>*(dbt, SQLMesh, Spark/Databricks, Airflow, Dagster)* | **Low** | Author a Domain Pack (see Section 7) + bind `dbt parse/test`, `databricks bundle validate`, or Airflow DAG lint in `.sdd/tools.yaml`. Worktrees, seam TDD, and PRs work natively. | Scope Stage 6 verification credentials to dev/sandbox warehouses only. |
 | **GUI / Low-Code ETL**<br>*(Informatica IICS, Azure Data Factory, SSIS, Talend)* | **Medium** | Operate on Git-exported JSON/ARM templates (e.g., ADF Git mode) or REST APIs for `/sdd-scan`, mapping specs, and Stage 6 reconciliation checks. | Best used for **specs, governance gates, static JSON/XML rule checks, and reconciliation** rather than generating complex visual UI XML from scratch. |
 | **BI & Semantic Layers**<br>*(Power BI `.pbip`/TMDL, Looker LookML, MetricFlow)* | **Low (text) / Medium (binary)** | **Power BI `.pbip` + TMDL / PBIR** and **LookML** are Git-native text files: spec KPIs in `spec.md`, slice DAX/model tasks (`T-01..T-N`), run Tabular Editor **Best Practice Analyzer (BPA)** in Stage 5, and reconcile measure totals against upstream marts in Stage 6. | **Legacy binary `.pbix` / `.twbx`** cannot be cleanly diffed in Git worktrees — migrate to `.pbip`/TMDL first, or scope SDD Forge to upstream mart + semantic contracts. |
 
@@ -462,7 +462,85 @@ Run these three commands regularly (locally or in CI — all run at **`$0.00`** 
 
 ---
 
-## 6. How to Create & Plug In a New Domain Skill Pack
+## 6. Data Product Directory Anatomy, Logs & Troubleshooting Playbook
+
+Every Data Product under `data-products/<domain>/<product>/` follows a predictable layout that separates **canonical human/agent state**, **audit & debugging logs**, **living documentation**, and **generated projections**.
+
+### 6.1 Directory & File Map (What Lives Where)
+
+```text
+data-products/<domain>/<product>/
+├── .sdd/                                       # Canonical SDD State, Specs, Logs & Governance (Source of Truth)
+│   ├── config.yaml                             # Stack, governance profile, packs, factory preset/rung/drivers, VCS
+│   ├── context.yaml                            # Live state machine: current stage, gates, tasks, open issues, rejected_approaches
+│   ├── constitution.md                         # Immutable safety, PII, idempotency & runtime rules
+│   ├── glossary.md                             # Canonical domain terms & formulas
+│   ├── tools.yaml                              # Logical capabilities -> CLI scripts & MCP servers
+│   ├── tickets/                                # Product briefs & local tickets (e.g., LVIV-001.md)
+│   ├── specs/<initiative>/                     # Canonical spec.md, design.md, tasks.md, current-state.md
+│   ├── initiatives/<other-id>/                 # Isolated state & artifacts for parallel sharded initiatives
+│   ├── adr/                                    # Auto-synced Architecture Decision Records (0001-*.md + README.md)
+│   ├── prs/                                    # Local Git PR ledger (PR-1.md + PR-1.yaml: diffs, Codex findings, approvals, merge SHA)
+│   ├── graph/                                  # Auto-refreshed Data Product Context Graph (context-graph.json, summary.md) [gitignored]
+│   └── audit/                                  # PRIMARY DEBUGGING, TELEMETRY & EVIDENCE HUB
+│       ├── <initiative>.tsv                    # Append-only chronological audit trail (every scan, worker, review, gate, reconcile, VCS op)
+│       ├── factory-timeline.json               # Detailed JSON trace of the latest run (steps, models, durations, tokens, USD, issues)
+│       ├── factory-runs.tsv                    # Cross-run ledger (status, rung, fix cycles, tokens, USD) — powers `factory retro`
+│       ├── approval-package-<gate>.md          # 4-box Human Approval Evidence Package (artifacts, ADRs, checks, undo tier, approve cmd)
+│       ├── slices/<runId>-T-XX.md              # Exact task-scoped REQ-* spec slice handed to each Stage 4 worker
+│       ├── execution-dag.{md,html}             # Visual Execution DAG (`bun run report -- --dag`): agents, waves, skills, edges
+│       ├── fuzz-baseline.json                  # Baseline of known fuzz probes for REGRESSION vs PRE_EXISTING triage
+│       ├── fuzz-backlog.md                     # Pre-existing fuzz findings tracked separately from release-blocking regressions
+│       ├── garden-tasks.yaml                   # Reviewable tech-debt micro-tasks emitted by `factory garden --emit-plan`
+│       ├── postmortem-constraints.yaml         # Stage 7 guardrail proposals emitted by `factory retro --emit-constraints`
+│       └── last-run-fingerprint.txt            # Workspace hash powering `$0.00` `--if-changed` no-op detection
+├── odps.yaml                                   # Open Data Product Specification (ODPS 4.0)
+├── contracts/odcs/<product>.odcs.yaml          # Open Data Contract Standard (ODCS v3.1) linked to live tables
+├── docs/SOLUTION-ARCHITECTURE.md               # Auto-generated As-Designed / As-Built architecture doc with Mermaid diagrams
+├── src/ · scripts/ · tests/ · app/             # Implementation, reconciliation scripts, tests & serving app
+├── data/                                       # Local warehouses / Iceberg / SQLite databases [gitignored]
+└── .claude/ · .agents/ · openspec/ · CLAUDE.md · AGENTS.md · .mcp.json   # GENERATED PROJECTIONS — never hand-edit!
+```
+
+### 6.2 Where to Look First When Troubleshooting
+
+| Symptom / Question | Exact File or Command to Inspect | How to Fix / Recover |
+|---|---|---|
+| **Factory stopped with `BLOCKED` or exhausted `max_fix_cycles`** | 1. `bun run factory inbox`<br>2. `tail -n 40 .sdd/prs/PR-1.md` *(full Codex blocking findings with file:line evidence)*<br>3. `.sdd/context.yaml` (`issues:` & `rejected_approaches:`) | Fix the root cause (or update a cross-task shared file if a single task hit an `output_paths` boundary), run your tests, and resume `bun run factory run` — completed stages and tasks are preserved automatically. |
+| **Need chronological proof of what ran and when** | `tail -n 30 .sdd/audit/<initiative>.tsv` and `.sdd/audit/factory-timeline.json` | Every worker dispatch, phase review, fix cycle, gate approval, reconciliation checksum, and PR merge is logged with timestamps, actors, verdicts, and redacted details. |
+| **An implementer missed a requirement or built the wrong thing** | Inspect `.sdd/audit/slices/<runId>-T-XX.md` and the task's `spec_refs` / `output_paths` in `.sdd/context.yaml` | Confirm the task maps all required `REQ-*` IDs in `spec_refs` and declares every file it needs in `output_paths`; re-run `bun run compile` before resuming. |
+| **A previously approved gate or review suddenly went `STALE` / re-prompted** | Check `invalidated_reason` under `.sdd/context.yaml#gates` or `#phase_reviews` | Expected safety behavior: an upstream artifact changed its `artifact_sha` after approval. Review the updated artifact and re-approve or let `--rung draft` re-verify. |
+| **Stage 6 live verifier failed on outbound HTTP or `localhost` socket inside Codex** | Inspect `factory-timeline.json` (`failureKind` / `summary`) | Codex's `-s workspace-write` Seatbelt sandbox blocks outbound network and localhost binds. Re-run Stage 6 with `--verifier-driver claude-cli` or `--verifier-driver antigravity-cli`. |
+| **Token spend looks high or scheduled runs keep failing** | `bun run factory retro` + `.sdd/audit/factory-runs.tsv` | Inspect `re-read/cache share %`, top expensive steps (`[SLICE]` / `[SCRIPT]` tags), Harness vs. Graph failure attribution, and ensure scheduled jobs pass `--if-changed`. |
+| **`compile:check` failed in CI** | `bun run compile -- --check` | Someone hand-edited a generated projection (`.claude/`, `.agents/`, `openspec/`, etc.) or forgot to recompile after editing `.sdd/`. Run `bun run compile` and commit the synced output. |
+| **`factory fuzz` or `factory garden` flagged an issue** | `bun run factory fuzz` and `bun run factory garden` | For fuzz regressions, fix the violated invariant (`REGRESSION` blocks release; use `--update-baseline` only for intentional baseline updates). For garden debt, run `bun run factory garden -- --emit-plan` to inspect `.sdd/audit/garden-tasks.yaml`. |
+| **Orphaned git worktrees or leftover branches after `Ctrl+C` / crash** | `git worktree list` and `git branch` | Simply re-run `bun run factory run` — startup recovery-as-reconciliation automatically cleans orphaned `sdd-factory/*` worktrees before dispatching any worker. |
+
+### 6.3 Quick Debugging Command Cheat Sheet
+
+```bash
+# 1. Cross-product status & pending human approvals (start here every morning)
+bun run factory inbox
+
+# 2. Detailed state machine & next deterministic action for the active product
+bun run factory status
+bun run status -- --dag
+
+# 3. Inspect full PR diff summary, Codex review findings, and approvals
+bun run pr list
+bun run pr view PR-1
+
+# 4. Read the chronological audit log & cross-run cost/status ledger
+tail -n 30 data-products/<domain>/<product>/.sdd/audit/<product>.tsv
+cat data-products/<domain>/<product>/.sdd/audit/factory-runs.tsv
+
+# 5. Deep operational retrospective (failure layers, token waste, schedule health)
+bun run factory retro
+```
+
+---
+
+## 7. How to Create & Plug In a New Domain Skill Pack
 
 A **Domain Pack** injects domain-specific prep scans, discovery extractors, mandatory requirement topics, spec sections, code safety rules, review checklists, verification skills, and risk-based gate escalations into every compiled runtime automatically.
 
@@ -614,7 +692,7 @@ disable-model-invocation: true
 
 ---
 
-## 7. How to Plug In External / Community Skill Repositories
+## 8. How to Plug In External / Community Skill Repositories
 
 Instead of copy-pasting skills from GitHub (which silently drift), pin external skill repos declaratively in [`.sdd/upstream.yaml`](../.sdd/upstream.yaml):
 
@@ -647,7 +725,7 @@ bun run compile                                  # Recompile skills into all act
 
 ---
 
-## 8. Extending Core Framework Plugins (Code-Level Extension Points)
+## 9. Extending Core Framework Plugins (Code-Level Extension Points)
 
 When config and Domain Packs aren't enough, SDD Forge exposes clean, zero-dependency TypeScript extension seams:
 
@@ -663,7 +741,7 @@ See **[docs/03-pluggability-and-adapters.md](03-pluggability-and-adapters.md)** 
 
 ---
 
-## 9. Adding Custom Mechanical Checks, Fuzz Probes & Evals
+## 10. Adding Custom Mechanical Checks, Fuzz Probes & Evals
 
 SDD Forge follows **"Mechanical Guardrails Before LLM Judgment"**: any recurring defect caught in review or `bun run factory retro` should be codified into a `$0.00` deterministic check so it can never recur.
 
@@ -676,7 +754,7 @@ See **[docs/06-evaluations-and-checks.md](06-evaluations-and-checks.md)** for th
 
 ---
 
-## 10. Golden Rules Before Committing Customizations
+## 11. Golden Rules Before Committing Customizations
 
 1. **Never hand-edit compiled outputs** (`.claude/`, `.agents/`, `CLAUDE.md`, `AGENTS.md`, `openspec/`, `.specify/`, `.kiro/`, `.kestra/`). Edit `.sdd/` or `skills/` and run `bun run compile`.
 2. **Never hand-edit `skills/upstream/`**. Update `.sdd/upstream.yaml` and run `bun run upstream:sync`.

@@ -55,7 +55,7 @@ SDD Forge is built on **7 non-negotiable pillars** that keep it portable, audita
 | **[docs/04-data-product-adoption-guide.md](docs/04-data-product-adoption-guide.md)** | Zero-to-production handbook for data engineering teams (Prep → Stage 6 Reconciliation & Day-2 changes) | You are adopting SDD Forge on a real Data Product team |
 | **[docs/05-production-factory-deployment.md](docs/05-production-factory-deployment.md)** | Enterprise, VPC, and on-premises deployment, security boundaries, CI/CD, and governance hardening | You are deploying the Agent Factory into staging/production or air-gapped infrastructure |
 | **[docs/06-evaluations-and-checks.md](docs/06-evaluations-and-checks.md)** | Full 5-Level Verification & Eval Pyramid: static checks, 158 tests, 5-tier offline evals (96 evals + precision/recall), fuzz/garden/retro, & opt-in Promptfoo live LLM evals | You want to understand how quality, safety, and regressions are measured at every layer |
-| **[docs/07-developer-customization-guide.md](docs/07-developer-customization-guide.md)** | Practical Developer How-To Guide: adopting SDD Forge, connecting **GitHub/GitLab, Jira/Linear/ADO, Snowflake/BigQuery, Confluence/Slack**, building custom Domain Skill Packs, pinning upstream repos, & adding drivers/checks | You want to adopt, connect to your real enterprise tools, or extend SDD Forge with custom skill packs/plugins |
+| **[docs/07-developer-customization-guide.md](docs/07-developer-customization-guide.md)** | Practical Developer How-To Guide: adopting SDD Forge, connecting **GitHub/GitLab, Jira/Linear/ADO, Snowflake/BigQuery, Power BI/Catalogs**, automated runs (`inbox`/`fuzz`/`garden`/`retro`), **`.sdd/audit/` directory & troubleshooting playbook**, custom Domain Skill Packs, & plugins | You want to adopt, connect enterprise tools, debug/troubleshoot runs, or build custom skill packs/plugins |
 | **[docs/DEMO-FLOW.md](docs/DEMO-FLOW.md)** | Copy-paste playbook for offline demos, live Claude/Codex Factory runs, cross-driver Q&A, `--rung draft`, `inbox`, `fuzz`, `garden`, & `retro` | You want to run a live demo or test every CLI workflow step by step |
 | **[infra/kestra-openhands/README.md](infra/kestra-openhands/README.md)** | Optional self-hosted Docker Compose stack for Kestra + OpenHands Agent Server | You want to run the Factory on Kestra with containerized, model-agnostic OpenHands workers |
 | **[data-products/commerce/customer-orders/LIVE-AGENT-WALKTHROUGH.md](data-products/commerce/customer-orders/LIVE-AGENT-WALKTHROUGH.md)** | Blank-slate interactive script for presenting live Claude Code / Codex runs against local SQLite | You are giving a live walkthrough with an interactive coding agent |
@@ -169,6 +169,8 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 ├── tests/                               # 30 test suites (158 tests) + tests/fixtures/starter-project/ isolated reference fixture
 ├── evals/                               # 5-tier offline eval suite (96 evals) + opt-in Promptfoo live LLM pressure evals (promptfoo.yaml)
 ├── .github/workflows/ci.yml             # Automated GitHub Actions CI (check:all, gitleaks, fuzz, garden + manual live Promptfoo dispatch)
-├── data-products/commerce/customer-orders/         # Active local SQLite Data Product project (ODPS 4.0 + ODCS v3.1 + compiled outputs)
+├── data-products/
+│   ├── commerce/customer-orders/        # TypeScript/Bun + SQLite Data Product (ODPS 4.0 + ODCS v3.1 + 26/26 delivery checks)
+│   └── weather/lviv-weather-forecast/   # End-to-end Python + Open-Meteo -> Apache Iceberg -> SQLite -> HTML App (69 pytest tests, 100/100 garden)
 └── scripts/validate-sdd.mjs             # Deterministic structural & frontmatter validator
 ```
