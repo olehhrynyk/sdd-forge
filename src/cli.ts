@@ -5,6 +5,12 @@ import { createInterface } from "node:readline/promises";
 import { generateSolutionArchitectureDoc } from "./architecture-docs.ts";
 import { installGitPreCommitHook, scanStagedSecrets } from "./secret-scanner.ts";
 import {
+  addProductSkill,
+  promoteProductSkill,
+  runSkillScout,
+  verifyProductSkillsLock,
+} from "./skill-scout.ts";
+import {
   checkProjectHealth,
   compileProject,
   resolveSelectedStack,
@@ -114,11 +120,12 @@ Usage:
   bun src/cli.ts graph [build | summary | impact <node_id>] [--provider <codegraph|graphify|builtin>] [--root <dir>]
   bun src/cli.ts initiative list [--root <dir>]
   bun src/cli.ts initiative new --id <slug> --title "<title>" [--root <dir>]
-  bun src/cli.ts factory run [--initiative <id>] [--driver <mock|claude-cli|codex-cli|antigravity-cli|openhands>] [--preset <demo|prod>] [--timeout <sec>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--yes|-y] [--dry-run] [--dag [path]] [--root <dir>]
+  bun src/cli.ts factory run [--initiative <id>] [--driver <mock|claude-cli|codex-cli|antigravity-cli|openhands>] [--preset <demo|prod>] [--timeout <sec>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dry-run] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory answer [--initiative <id>] [--actor <name>] [--answers-json <file>] [--root <dir>]
-  bun src/cli.ts factory resume [--initiative <id>] [--approve <gate_id>] [--actor <name>] [--driver <id>] [--preset <demo|prod>] [--timeout <sec>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--yes|-y] [--dag [path]] [--root <dir>]
+  bun src/cli.ts factory resume [--initiative <id>] [--approve <gate_id>] [--actor <name>] [--driver <id>] [--preset <demo|prod>] [--timeout <sec>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory status [--initiative <id>] [--autonomous] [--review-phases] [--qa-mode <direct|human|agent-then-human>] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
+  bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
   bun src/cli.ts estimate [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--root <dir>]
   bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
@@ -615,6 +622,11 @@ async function main() {
         preset: presetFlag,
         autonomyRung: rungFlag,
         ifChanged: ifChangedFlag,
+        scoutSkills: Boolean(flags["scout-skills"]) ? true : undefined,
+        skillScoutHook:
+          typeof flags["scout-hook"] === "string"
+            ? (flags["scout-hook"] as "post_discovery" | "post_requirements" | "pre_implementation")
+            : undefined,
         workerTimeoutMs: timeoutSec ? Math.round(timeoutSec * 1000) : undefined,
         dryRun,
         enforceStageGatekeepers: !Boolean(flags["skip-gatekeepers"]),
@@ -877,6 +889,124 @@ async function main() {
       return;
     }
     console.error(`Unknown upstream subcommand: ${subcommand ?? "(none)"}. Use 'sync', 'discover', or 'check'.`);
+    process.exit(1);
+  }
+
+  if (command === "skills") {
+    const action = subcommand ?? "list";
+    if (action === "list") {
+      const project = loadProject(rootDir, { initiativeId });
+      const bySource = new Map<string, string[]>();
+      for (const s of project.skills) {
+        const list = bySource.get(s.source) ?? [];
+        list.push(s.name);
+        bySource.set(s.source, list);
+      }
+      console.log(`Active skills for '${project.context.initiative.id}' (${project.skills.length} total):`);
+      for (const [src, names] of [...bySource.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+        console.log(`  [${src}] (${names.length}): ${names.join(", ")}`);
+      }
+      return;
+    }
+
+    if (action === "scout") {
+      const project = loadProject(rootDir, { initiativeId });
+      const apply = Boolean(flags.apply);
+      const hookStage =
+        typeof flags.hook === "string"
+          ? (flags.hook as "post_discovery" | "post_requirements" | "pre_implementation")
+          : undefined;
+      const extraCatalogs = typeof flags.catalog === "string" ? [flags.catalog] : [];
+      const offlineOverride = Boolean(flags.offline) ? true : undefined;
+      const res = await runSkillScout(rootDir, project, {
+        apply,
+        hookStage,
+        extraCatalogPaths: extraCatalogs,
+        scoutConfig: offlineOverride !== undefined ? { offline: offlineOverride } : undefined,
+        initiativeId,
+      });
+      console.log(`Skill Scout (${res.hookStage}, mode=${apply ? "apply" : "dry-run"})`);
+      console.log(`Detected tech signals : ${res.detectedSignals.join(", ") || "(none)"}`);
+      if (apply) {
+        console.log(
+          `Installed (allowlisted): ${res.installed.length > 0 ? res.installed.map((i) => `${i.name}@${i.sha256.slice(0, 8)}`).join(", ") : "none"}`,
+        );
+        if (res.compiledCount !== undefined) {
+          console.log(`Compiled projections   : ${res.compiledCount} file(s) updated`);
+        }
+      } else {
+        console.log(
+          `Recommended (allowlist): ${res.recommended.length > 0 ? res.recommended.map((r) => `${r.name} (score=${r.score}, signals=${r.matchedSignals.join("+")})`).join("; ") : "none"}`,
+        );
+        if (res.recommended.length > 0) {
+          console.log(`Run with --apply to install, SHA-pin in .sdd/skills-lock.json, and compile projections.`);
+        }
+      }
+      if (res.pendingApproval.length > 0) {
+        console.log(
+          `Pending human approval : ${res.pendingApproval.map((p) => `${p.name} [${p.source}]`).join("; ")}${res.proposalPath ? ` -> ${res.proposalPath}` : ""}`,
+        );
+      }
+      if (res.skippedOverlap.length > 0) {
+        console.log(
+          `Skipped (overlap)      : ${res.skippedOverlap.map((o) => `${o.name} (overlaps ${o.overlappingSkill})`).join("; ")}`,
+        );
+      }
+      if (res.blockedUnsafe.length > 0) {
+        console.log(
+          `Blocked (safety scan)  : ${res.blockedUnsafe.map((b) => `${b.name} [${b.findings.map((f) => f.rule).join(",")}]`).join("; ")}`,
+        );
+      }
+      return;
+    }
+
+    if (action === "add") {
+      const target = positionals[2];
+      if (!target) {
+        console.error("Usage: bun src/cli.ts skills add <local-path | owner/repo/path/to/skill> [--allow-unknown]");
+        process.exit(1);
+      }
+      const res = await addProductSkill(rootDir, target, {
+        allowUnknown: Boolean(flags["allow-unknown"]),
+        initiativeId,
+      });
+      console.log(`Installed ${res.installed.length} product-scoped skill(s) into .sdd/skills/:`);
+      for (const s of res.installed) {
+        console.log(`  - ${s.name} -> ${s.path} (sha256=${s.sha256.slice(0, 12)})`);
+      }
+      if (res.compiledCount !== undefined) {
+        console.log(`Compiled ${res.compiledCount} updated projection file(s).`);
+      }
+      return;
+    }
+
+    if (action === "promote") {
+      const skillName = positionals[2];
+      if (!skillName) {
+        console.error("Usage: bun src/cli.ts skills promote <skill-name> [--pack <pack-id>] [--overwrite]");
+        process.exit(1);
+      }
+      const res = promoteProductSkill(rootDir, skillName, {
+        packId: typeof flags.pack === "string" ? flags.pack : undefined,
+        overwrite: Boolean(flags.overwrite),
+      });
+      console.log(`Promoted product skill '${skillName}' -> ${res.promotedPath} (scope=${res.targetScope}, sha256=${res.sha256.slice(0, 12)})`);
+      console.log(`Next: run 'bun run validate && bun run compile' to propagate across products.`);
+      return;
+    }
+
+    if (action === "check") {
+      const res = verifyProductSkillsLock(rootDir);
+      if (!res.ok) {
+        console.error(`FAIL: Product skills lock check failed (${res.failures.length} error(s)):`);
+        for (const f of res.failures) console.error(`  - ${f}`);
+        process.exit(1);
+      }
+      console.log(`PASS: All ${res.checked} pinned product skill(s) match .sdd/skills-lock.json.`);
+      return;
+    }
+
+    console.error(`Unknown skills subcommand: '${action}'. Use 'list', 'scout', 'add', 'promote', or 'check'.`);
     process.exit(1);
   }
 

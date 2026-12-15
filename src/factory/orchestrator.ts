@@ -6,8 +6,18 @@ import { refreshContextGraph } from "../context-graph.ts";
 import { sumTokenUsages } from "../cost-tracker.ts";
 import { evaluateStageGate, type GatekeeperStage } from "../gatekeeper.ts";
 import { loadProject } from "../loader.ts";
+import { runSkillScout } from "../skill-scout.ts";
 import { writeTaskSpecSlice } from "../spec-slicer.ts";
-import type { AutonomyRung, FactoryDriverId, FactoryPresetId, LoadedProject, PullRequestRecord, VcsProviderId, VcsTransport } from "../types.ts";
+import type {
+  AutonomyRung,
+  FactoryDriverId,
+  FactoryPresetId,
+  LoadedProject,
+  PullRequestRecord,
+  SkillScoutHookStage,
+  VcsProviderId,
+  VcsTransport,
+} from "../types.ts";
 import { createDriver, type MockWorkerHandler } from "./drivers/index.ts";
 import { getFactoryPreset } from "./presets.ts";
 import {
@@ -76,6 +86,10 @@ export interface RunFactoryOptions {
   autonomyRung?: AutonomyRung;
   /** Pre-flight $0.00 change check: exit immediately with NO_CHANGE if workspace fingerprint matches last run */
   ifChanged?: boolean;
+  /** Opt-in: enable Skill Scout automatically at the configured hook stage (default: post_requirements) */
+  scoutSkills?: boolean;
+  /** Optional override for Skill Scout hook stage ("post_discovery" | "post_requirements" | "pre_implementation") */
+  skillScoutHook?: SkillScoutHookStage;
   /** Optional live progress callback invoked as each worker starts/finishes */
   onEvent?: (message: string) => void;
 }
@@ -521,6 +535,75 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         ],
         requiredApprovers: ["data_product_owner"],
       };
+    }
+
+    // Opt-in Skill Scout Hook: runs once per configured hook stage (post_discovery | post_requirements | pre_implementation)
+    const skillScoutCfg = project.config.factory?.skill_scout;
+    const skillScoutEnabled = options.scoutSkills ?? Boolean(skillScoutCfg?.enabled);
+    if (skillScoutEnabled && !options.dryRun) {
+      const targetHook: SkillScoutHookStage =
+        options.skillScoutHook ?? skillScoutCfg?.hook_stage ?? "post_requirements";
+      const matchingHook: SkillScoutHookStage | null =
+        action.kind === "RUN_STAGE" && action.stage === "requirements"
+          ? "post_discovery"
+          : action.kind === "RUN_STAGE" && action.stage === "specification"
+            ? "post_requirements"
+            : action.kind === "RUN_WAVE_TASKS"
+              ? "pre_implementation"
+              : null;
+      const doneHooks = project.context.skill_scout?.completed_hooks ?? [];
+      if (matchingHook && matchingHook === targetHook && !doneHooks.includes(matchingHook)) {
+        const scoutStart = Date.now();
+        options.onEvent?.(
+          `[SKILL-SCOUT] Running opt-in Skill Scout at '${matchingHook}' (max_skills=${skillScoutCfg?.max_skills ?? 3})...`,
+        );
+        const scoutRes = await runSkillScout(rootDir, project, {
+          apply: true,
+          hookStage: matchingHook,
+          scoutConfig: skillScoutCfg,
+          initiativeId,
+        });
+        const prevInstalled = project.context.skill_scout?.installed ?? [];
+        project.context.skill_scout = {
+          completed_hooks: [...new Set([...doneHooks, matchingHook])],
+          installed: [...new Set([...prevInstalled, ...scoutRes.installed.map((i) => i.name)])],
+          proposal_path: scoutRes.proposalPath ?? project.context.skill_scout?.proposal_path ?? null,
+          last_run_at: new Date().toISOString(),
+        };
+        persistContext(rootDir, project.context, contextPath);
+
+        const scoutSummary =
+          scoutRes.installed.length > 0
+            ? `Installed ${scoutRes.installed.length} product skill(s): ${scoutRes.installed.map((i) => i.name).join(", ")}`
+            : scoutRes.pendingApproval.length > 0
+              ? `No allowlisted auto-installs; proposed ${scoutRes.pendingApproval.length} skill(s) for human review at ${scoutRes.proposalPath}`
+              : `No additional product skills needed (signals=[${scoutRes.detectedSignals.join(", ")}], overlaps_skipped=${scoutRes.skippedOverlap.length}, blocked_unsafe=${scoutRes.blockedUnsafe.length})`;
+        options.onEvent?.(`[SKILL-SCOUT] ${scoutSummary}`);
+        if (scoutRes.blockedUnsafe.length > 0) {
+          options.onEvent?.(
+            `[SKILL-SCOUT] Blocked ${scoutRes.blockedUnsafe.length} unsafe candidate(s): ${scoutRes.blockedUnsafe.map((b) => b.name).join(", ")}`,
+          );
+        }
+        timeline.push({
+          timestamp: new Date().toISOString(),
+          step,
+          action: `SKILL_SCOUT(${matchingHook})`,
+          role: "skill_scout",
+          model: "deterministic",
+          verdict: "PASS",
+          durationMs: Date.now() - scoutStart,
+          summary: scoutSummary,
+        });
+        if (activePr && scoutRes.installed.length > 0) {
+          vcs.commitStage({
+            rootDir,
+            pr: activePr,
+            stage: `skill-scout-${matchingHook}`,
+            message: `installed ${scoutRes.installed.length} product skill(s): ${scoutRes.installed.map((i) => i.name).join(", ")}`,
+          });
+        }
+        continue;
+      }
     }
 
     if (action.kind === "DONE") {

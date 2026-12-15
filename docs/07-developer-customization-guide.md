@@ -478,6 +478,8 @@ data-products/<domain>/<product>/
 │   ├── glossary.md                             # Canonical domain terms & formulas
 │   ├── tools.yaml                              # Logical capabilities -> CLI scripts & MCP servers
 │   ├── tickets/                                # Product briefs & local tickets (auto-injected into Discovery/Requirements/Spec/Plan/Review pointers)
+│   ├── skills/                                 # Product-scoped skills (manual drop-in or Skill Scout) — compiled ONLY into this product
+│   ├── skills-lock.json                        # SHA-256 lockfile for pinned product-scoped skills (`bun run skills check`)
 │   ├── specs/<initiative>/                     # Canonical spec.md, design.md, tasks.md, current-state.md
 │   ├── initiatives/<other-id>/                 # Isolated state & artifacts for parallel sharded initiatives
 │   ├── adr/                                    # Auto-synced Architecture Decision Records (0001-*.md + README.md)
@@ -724,6 +726,42 @@ bun run compile                                  # Recompile skills into all act
 ```
 
 > **Deduplication best practice:** Keep `sync_mode: "curated"` so only one authoritative skill owns each concern (e.g., `tdd` for red-green testing, `deslop` for cleanup, `interrogate` for review verification). Duplicate skills compete in agent context and degrade routing accuracy.
+
+### 8.1 Product-Scoped Skills & Opt-In Skill Scout (`bun run skills`)
+
+Need a niche stack skill (e.g., `pyiceberg-partitioning`, `dbt-snowflake-incremental`, or `powerbi-tmdl-modeling`) for **one Data Product** without polluting every other product in the monorepo? You have two complementary paths—both compile automatically into `.claude/skills/`, `.agents/skills/`, and every configured runtime for that product only:
+
+1. **Manual Drop-In or CLI Install:**
+   - Drop any `<skill-name>/SKILL.md` (or a multi-skill pack folder) into `data-products/<domain>/<product>/.sdd/skills/` and run `bun run compile`, **or** install with safety scanning + SHA-256 pinning via CLI:
+     ```bash
+     bun run skills list                                  # Inspect active core, pack, upstream, and product skills
+     bun run skills add ./path/to/my-skill-or-pack        # Safety-scan, SHA-pin in .sdd/skills-lock.json, and compile
+     bun run skills add anthropics/skills/skills/pdf      # Install directly from an allowlisted GitHub repo
+     bun run skills check                                 # Verify SHA-256 lockfile integrity of product skills
+     bun run skills promote pyiceberg-partitioning --pack data-engineering  # Promote a proven skill to the shared framework
+     ```
+
+2. **Opt-In Automated Skill Scout (off by default):**
+   - Enable in `<product>/.sdd/config.yaml` (or pass `--scout-skills` to `factory run`):
+     ```yaml
+     factory:
+       skill_scout:
+         enabled: true                        # Opt-in (default: false)
+         hook_stage: "post_requirements"      # post_discovery | post_requirements (default) | pre_implementation
+         max_skills: 3                        # Hard cap preventing context bloat
+         allowlist:                           # Trusted public + internal org repos/paths
+           - "anthropics/skills"
+           - "obra/superpowers"
+           - "vercel-labs/agent-skills"
+           - "skills.sh"
+         require_approval_for_unknown: true   # Auto-pin allowlisted; propose .sdd/audit/skill-scout-proposal.md for unknown sources
+     ```
+   - Or run on demand anytime:
+     ```bash
+     bun run skills scout                     # Dry-run: inspect detected tech signals, matches, overlaps, and safety scan
+     bun run skills scout --apply             # Install allowlisted matches, SHA-pin, and compile projections
+     ```
+   - **Built-in guardrails:** Every candidate goes through a `$0.00` static safety scanner (blocks prompt-injection overrides, gate bypasses, `curl | sh`, and secret exfiltration) and an overlap deduplicator (skips skills already covered by core/pack/upstream skills). Candidates from non-allowlisted sources are **never** auto-installed; Skill Scout writes `.sdd/audit/skill-scout-proposal.md` for explicit human review.
 
 ---
 

@@ -87,6 +87,43 @@ export interface PullRequestRecord {
   completed_action_ids?: string[];
 }
 
+export type SkillScoutHookStage = "post_discovery" | "post_requirements" | "pre_implementation";
+
+export interface SkillScoutConfig {
+  /** Opt-in: false by default. Set true (or pass --scout-skills) to run Skill Scout automatically in Factory. */
+  enabled?: boolean;
+  /** Lifecycle hook point where Skill Scout runs automatically (default: "post_requirements"). */
+  hook_stage?: SkillScoutHookStage;
+  /** Maximum number of product-scoped skills to auto-install (default: 3). */
+  max_skills?: number;
+  /** Curated allowlist of trusted GitHub repos, skills.sh prefixes, or local org catalog directories. */
+  allowlist?: string[];
+  /** Additional local skill catalog directories (e.g., org-internal mirrors or local skillpacks). */
+  catalog_paths?: string[];
+  /** Auto-install allowlisted skills; require human proposal approval for non-allowlisted sources (default: true). */
+  require_approval_for_unknown?: boolean;
+  /** Skip network fetches and search only local catalogs / cached upstream repos. */
+  offline?: boolean;
+}
+
+export interface ProductSkillLockEntry {
+  name: string;
+  origin: "scout" | "manual";
+  source: string;
+  commit?: string;
+  sha256: string;
+  safety_scan: "pass";
+  installed_at: string;
+  hook_stage?: SkillScoutHookStage;
+  files: string[];
+}
+
+export interface ProductSkillsLock {
+  version: number;
+  updated_at: string;
+  skills: Record<string, ProductSkillLockEntry>;
+}
+
 export interface SddConfig {
   version: string;
   project: {
@@ -154,6 +191,8 @@ export interface SddConfig {
     role_drivers?: Record<string, FactoryDriverId>;
     /** Optional fallback driver for Stage 6 runtime_verify when primary verifier hits sandbox network/socket restrictions */
     verifier_fallback_driver?: FactoryDriverId;
+    /** Opt-in product-scoped Skill Scout (discovers, safety-scans, deduplicates, and SHA-pins tech-stack skills) */
+    skill_scout?: SkillScoutConfig;
     /** Pluggable VCS / Pull Request workflow (change=branch+PR, review=PR comment, approve=PR merge) */
     vcs?: VcsConfig;
     budgets?: {
@@ -288,6 +327,13 @@ export interface SddContext {
   };
   /** Idempotency ledger of committed external actions (prevents duplicate side effects on crash/resume) */
   completed_actions?: Record<string, { at: string; detail?: string }>;
+  /** Opt-in Skill Scout execution state so completed hook stages are idempotent across resumes */
+  skill_scout?: {
+    completed_hooks?: string[];
+    installed?: string[];
+    proposal_path?: string | null;
+    last_run_at?: string;
+  };
   tasks: SddTask[];
   issues?: Array<Record<string, unknown>>;
 }

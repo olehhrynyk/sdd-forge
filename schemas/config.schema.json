@@ -139,10 +139,24 @@
       "type": "object",
       "description": "Optional Agent Factory orchestrator configuration (active when stack.factory != none).",
       "properties": {
-        "driver": { "type": "string", "enum": ["mock", "claude-cli", "codex-cli", "in-session"] },
+        "driver": { "type": "string", "enum": ["mock", "claude-cli", "codex-cli", "antigravity-cli", "openhands", "in-session"] },
         "max_parallel_workers": { "type": "integer", "minimum": 1, "maximum": 16 },
         "worktree_isolation": { "type": "boolean", "default": true },
         "max_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "verifier_fallback_driver": { "type": "string", "enum": ["mock", "claude-cli", "codex-cli", "antigravity-cli", "openhands", "in-session"] },
+        "skill_scout": {
+          "type": "object",
+          "description": "Opt-in product-scoped Skill Scout (curated allowlist, static safety scan, overlap deduplication, SHA-256 lockfile)",
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "hook_stage": { "type": "string", "enum": ["post_discovery", "post_requirements", "pre_implementation"], "default": "post_requirements" },
+            "max_skills": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3 },
+            "allowlist": { "type": "array", "items": { "type": "string" } },
+            "catalog_paths": { "type": "array", "items": { "type": "string" } },
+            "require_approval_for_unknown": { "type": "boolean", "default": true },
+            "offline": { "type": "boolean", "default": false }
+          }
+        },
         "budgets": {
           "type": "object",
           "properties": {

@@ -89,6 +89,69 @@ function collectSkillsInDir(dirPath: string, rootDir: string, source: "core" | s
   return skills;
 }
 
+function collectProductSkillsInDir(
+  dirPath: string,
+  rootDir: string,
+  claimedSkillNames: Set<string>,
+): LoadedSkill[] {
+  if (!fs.existsSync(dirPath)) return [];
+  const lockPath = path.join(rootDir, ".sdd/skills-lock.json");
+  let lockEntries: Record<string, { origin?: string; source?: string; commit?: string }> = {};
+  if (fs.existsSync(lockPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8")) as {
+        skills?: Record<string, { origin?: string; source?: string; commit?: string }>;
+      };
+      lockEntries = parsed.skills ?? {};
+    } catch {
+      lockEntries = {};
+    }
+  }
+
+  const found: string[] = [];
+  const walk = (cur: string, depth: number) => {
+    if (depth > 3) return;
+    const entries = fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      if (!entry.isDirectory()) continue;
+      const sub = path.join(cur, entry.name);
+      const skillMd = path.join(sub, "SKILL.md");
+      if (fs.existsSync(skillMd)) {
+        found.push(skillMd);
+      } else {
+        walk(sub, depth + 1);
+      }
+    }
+  };
+  walk(dirPath, 0);
+
+  const skills: LoadedSkill[] = [];
+  for (const skillMd of found) {
+    const folderName = path.basename(path.dirname(skillMd));
+    const lock = lockEntries[folderName];
+    const source = lock?.origin ? `product:${lock.origin}` : "product:local";
+    const parsed = parseSkillFile(
+      skillMd,
+      rootDir,
+      source,
+      lock?.source
+        ? {
+            sourceId: `product:${folderName}`,
+            repo: lock.source,
+            commit: lock.commit ?? "local",
+          }
+        : undefined,
+    );
+    if (claimedSkillNames.has(parsed.name)) {
+      parsed.name = `product-${parsed.name}`;
+    }
+    claimedSkillNames.add(parsed.name);
+    skills.push(parsed);
+  }
+  return skills;
+}
+
 function readOptionalText(filePath: string | null | undefined, rootDir: string): string {
   if (!filePath) return "";
   const full = path.join(rootDir, filePath);
@@ -901,6 +964,10 @@ export function loadProject(rootDir: string, options?: { initiativeId?: string }
       }
     }
   }
+
+  // Load product-scoped skills from <product>/.sdd/skills/ (both manually dropped & Skill Scout pinned)
+  const productSkillsDir = path.join(resolvedRoot, ".sdd/skills");
+  skills.push(...collectProductSkillsInDir(productSkillsDir, resolvedRoot, claimedSkillNames));
 
   // Load enabled runtime adapters
   const runtimeAdapters: RuntimeAdapterSpec[] = [];
