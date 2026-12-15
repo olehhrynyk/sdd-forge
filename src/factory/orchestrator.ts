@@ -12,6 +12,7 @@ import { createDriver, type MockWorkerHandler } from "./drivers/index.ts";
 import { getFactoryPreset } from "./presets.ts";
 import {
   appendFactoryRunLog,
+  archiveResolvedIssues,
   buildApprovalPackage,
   captureFileFingerprints,
   checkIfChanged,
@@ -22,6 +23,7 @@ import {
   computeWorkspaceChangeFingerprint,
   detectFrozenFenceViolations,
   extractTargetAndPreservedScope,
+  isSandboxNetworkError,
   makeActionId,
   reconcileFactoryStateOnStartup,
   resolveEffectiveAutonomyRung,
@@ -233,16 +235,19 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     ...(initialProject.config.factory?.role_drivers ?? {}),
     ...(options.roleDrivers ?? {}),
   };
+  const getDriverById = (targetId: FactoryDriverId): WorkerDriver => {
+    if (!driverCache.has(targetId)) {
+      driverCache.set(targetId, createDriver(targetId, options.mockHandler));
+    }
+    return driverCache.get(targetId)!;
+  };
   const getDriverForRole = (role: string): { driver: WorkerDriver; driverId: FactoryDriverId } => {
     if (options.roleDriverInstances?.[role]) {
       const inst = options.roleDriverInstances[role];
       return { driver: inst, driverId: inst.id };
     }
     const targetId = mergedRoleDrivers[role] ?? driverId;
-    if (!driverCache.has(targetId)) {
-      driverCache.set(targetId, createDriver(targetId, options.mockHandler));
-    }
-    return { driver: driverCache.get(targetId)!, driverId: targetId };
+    return { driver: getDriverById(targetId), driverId: targetId };
   };
   const effectivePreset: FactoryPresetId | undefined = options.preset ?? initialProject.config.factory?.preset;
   const presetSpec = getFactoryPreset(effectivePreset);
@@ -305,7 +310,36 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   let fixCyclesUsed = 0;
   let stage5FixCyclesUsed = 0;
   const phaseFixCyclesByStage: Record<string, number> = {};
+  const lastPhaseBlockingByStage: Record<string, Array<{ id: string; description: string; evidence: string }>> = {};
   let step = 0;
+
+  const collectTicketPointers = (): string[] => {
+    const ticketDir = path.join(rootDir, ".sdd/tickets");
+    if (!fs.existsSync(ticketDir)) return [];
+    try {
+      return fs
+        .readdirSync(ticketDir)
+        .filter((f) => f.endsWith(".md"))
+        .sort()
+        .slice(0, 5)
+        .map((f) => `.sdd/tickets/${f}`);
+    } catch {
+      return [];
+    }
+  };
+
+  const draftRungPolicyNote =
+    effectiveAutonomous || rungInfo?.effective === "draft"
+      ? ` Autonomy Policy: Active rung is '${rungInfo?.effective ?? "autonomous"}' (prerequisite Gates 1-5 may carry authorized 'autonomous:factory' approvals; human sign-off is enforced at Gate 6). Audit technical, schema, PII, and contract compliance strictly, and do NOT reject solely because a Gate 1-5 approval actor is 'autonomous:factory'.`
+      : "";
+
+  const maybeArchiveResolvedIssues = (proj: LoadedProject) => {
+    if (options.dryRun) return;
+    const archived = archiveResolvedIssues(rootDir, proj);
+    if (archived.archivedCount > 0) {
+      options.onEvent?.(`[ARCHIVE] Archived ${archived.archivedCount} resolved issue(s) to ${archived.archivePath}`);
+    }
+  };
 
   const maybeCompileProjections = (stageName: string) => {
     if (
@@ -808,8 +842,14 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     if (action.kind === "RUN_PHASE_REVIEW") {
       const { driver: revDriver, driverId: revDriverId } = getDriverForRole("stage_reviewer");
       const { model, effort } = roleModel(project, "stage_reviewer", revDriverId);
+      const priorPhaseCycles = phaseFixCyclesByStage[action.stage] ?? 0;
+      const priorPhaseBlocking = lastPhaseBlockingByStage[action.stage] ?? [];
+      const phaseReviewObjective =
+        priorPhaseCycles > 0 && priorPhaseBlocking.length > 0
+          ? `CONVERGENT RE-REVIEW (Cycle ${priorPhaseCycles + 1}) for stage '${action.stage}': Verify ONLY that the prior blocking finding(s) (${priorPhaseBlocking.map((b) => `[${b.id}] ${b.description}`).join("; ")}) are resolved and check for direct regressions introduced by the fix. Do NOT introduce net-new unrelated scope or wishlist findings.${draftRungPolicyNote}`
+          : `Independently audit the outputs of SDD stage '${action.stage}' for accuracy, completeness, PII safety, and constitution compliance. Report any blocking gaps in a single exhaustive pass or confirm PASS.${draftRungPolicyNote}`;
       options.onEvent?.(
-        `[START] step ${step} PHASE_REVIEW(${action.stage}) via stage_reviewer/${model} (driver=${revDriverId})...`,
+        `[START] step ${step} PHASE_REVIEW(${action.stage}${priorPhaseCycles > 0 ? `, re-review cycle ${priorPhaseCycles + 1}` : ""}) via stage_reviewer/${model} (driver=${revDriverId})...`,
       );
       const brief: WorkerBrief = {
         runId,
@@ -823,10 +863,11 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           ".sdd/config.yaml",
           contextPath,
           ".sdd/constitution.md",
+          ...collectTicketPointers(),
           ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
           ...(project.context.artifacts?.scan_results ?? []),
         ],
-        objective: `Independently audit the outputs of SDD stage '${action.stage}' for accuracy, completeness, PII safety, and constitution compliance. Report any blocking gaps or confirm PASS.`,
+        objective: phaseReviewObjective,
         timeoutMs: workerTimeoutMs,
         accessMode: "readonly",
         expectStructuredVerdict: true,
@@ -907,6 +948,11 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
         const nextStageCycle = stageFixUsed + 1;
         phaseFixCyclesByStage[action.stage] = nextStageCycle;
+        lastPhaseBlockingByStage[action.stage] = blocking.map((b) => ({
+          id: b.id,
+          description: b.description,
+          evidence: b.evidence,
+        }));
         fixCyclesUsed++;
         step++;
         const authorRoleByStage: Record<string, string> = {
@@ -1008,6 +1054,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         artifact_sha: computeStageArtifactSha(rootDir, reloaded, action.stage),
         notes: res.summary.slice(0, 300),
       };
+      delete lastPhaseBlockingByStage[action.stage];
+      maybeArchiveResolvedIssues(reloaded);
       persistContext(rootDir, reloaded.context, contextPath);
       if (activePr) {
         activePr = vcs.postComment({
@@ -1063,7 +1111,13 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         effort,
         cwd: rootDir,
         workerPreamblePath: preamble,
-        pointers: [".sdd/config.yaml", contextPath, ".sdd/constitution.md", ".sdd/glossary.md"],
+        pointers: [
+          ".sdd/config.yaml",
+          contextPath,
+          ".sdd/constitution.md",
+          ".sdd/glossary.md",
+          ...collectTicketPointers(),
+        ],
         objective: `Act as Product/Engineering Answerer. Propose concrete, constitution-compliant answers for these open questions in ${contextPath} (mark each question status: resolved and record decisions with confirmed_by: 'answerer:${ansDriverId} (pending Gate 2 human ratification)'):\n${qList}`,
         timeoutMs: workerTimeoutMs,
       };
@@ -1159,12 +1213,17 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
     // --- Execute RUN_STAGE ---
     if (action.kind === "RUN_STAGE") {
-      const { driver: stageDriver, driverId: stageDriverId } = getDriverForRole(action.role);
-      const { model, effort } = roleModel(project, action.role, stageDriverId);
+      let { driver: stageDriver, driverId: stageDriverId } = getDriverForRole(action.role);
+      let { model, effort } = roleModel(project, action.role, stageDriverId);
       const isTwoStepQuestionGen =
         action.stage === "requirements" &&
         qaMode !== "direct" &&
         (project.context.decisions ?? []).length === 0;
+      const includeTickets =
+        action.stage === "discovery" ||
+        action.stage === "requirements" ||
+        action.stage === "specification" ||
+        action.stage === "planning";
       options.onEvent?.(
         `[START] step ${step} RUN_STAGE(${action.stage}) via ${action.role}/${model} (driver=${stageDriverId}, timeout=${Math.round(workerTimeoutMs / 1000)}s)...`,
       );
@@ -1181,6 +1240,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           contextPath,
           ".sdd/constitution.md",
           ".sdd/glossary.md",
+          ...(includeTickets ? collectTicketPointers() : []),
           ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
         ],
         objective: isTwoStepQuestionGen
@@ -1195,7 +1255,54 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         expectStructuredVerdict: action.stage === "runtime_verify",
       };
 
-      const res = await stageDriver.dispatch(brief);
+      let res = await stageDriver.dispatch(brief);
+
+      // Stage 6 runtime_verify sandbox network/socket fallback:
+      // If the verifier driver fails due to sandbox network/localhost socket restrictions (e.g., Codex Seatbelt),
+      // automatically retry once with `verifier_fallback_driver` (or primary driver when different) and record audit evidence.
+      if (!res.ok && action.stage === "runtime_verify") {
+        const failureText = [res.error, res.summary, res.rawOutput].filter(Boolean).join("\n");
+        const fallbackDriverId =
+          project.config.factory?.verifier_fallback_driver ??
+          (driverId !== stageDriverId ? driverId : undefined);
+        if (isSandboxNetworkError(failureText) && fallbackDriverId && fallbackDriverId !== stageDriverId) {
+          const primaryDriverId = stageDriverId;
+          const primarySummary = (res.error ?? res.summary ?? "sandbox network restriction").slice(0, 240);
+          timeline.push({
+            timestamp: new Date().toISOString(),
+            step,
+            action: `RUN_STAGE(runtime_verify:sandbox_fallback)`,
+            role: `${action.role}[${primaryDriverId}]`,
+            model,
+            verdict: "FAIL",
+            durationMs: res.durationMs,
+            usage: res.usage,
+            summary: `Sandbox network/socket restriction on ${primaryDriverId}; falling back to ${fallbackDriverId}: ${primarySummary}`,
+          });
+          appendAudit(
+            rootDir,
+            project.context.artifacts?.audit_trail_path,
+            "runtime_verify",
+            `factory:verifier:${primaryDriverId}`,
+            "sdd-factory:verifier-fallback",
+            "FAIL",
+            `Sandbox network/socket restriction on ${primaryDriverId}; retrying with ${fallbackDriverId}: ${primarySummary}`,
+          );
+          stageDriverId = fallbackDriverId;
+          stageDriver = getDriverById(fallbackDriverId);
+          ({ model, effort } = roleModel(project, action.role, fallbackDriverId));
+          options.onEvent?.(
+            `[VERIFY-FALLBACK] Verifier '${primaryDriverId}' hit sandbox network/socket restriction; retrying Stage 6 runtime_verify via '${fallbackDriverId}'/${model}...`,
+          );
+          res = await stageDriver.dispatch({
+            ...brief,
+            model,
+            effort,
+            objective: `${brief.objective} (Note: primary verifier '${primaryDriverId}' was blocked by sandbox network/socket restrictions; execute live network/loopback runtime verification in this fallback session without editing production source files.)`,
+          });
+        }
+      }
+
       const reloaded = loadProject(rootDir, loadOpts);
       const checkKey = stageToCheckKey(action.stage);
 
@@ -1498,9 +1605,17 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           let prevWaveDefectSig: string | null = null;
           let prevWaveDiffSha: string | null = null;
           let lastWaveFixSummary = "";
+          let lastWaveBlocking: Array<{ id: string; description: string; evidence: string }> = [];
 
           while (!waveClean) {
             const liveBatchTasks = batch.map((t) => reloaded.context.tasks.find((x) => x.id === t.id) ?? t);
+            const waveReviewedFiles = [...new Set(liveBatchTasks.flatMap((t) => t.output_paths ?? []))];
+            const waveTaskIds = batch.map((t) => t.id).join(", ");
+            const isWaveReReview = waveFixCycles > 0 && lastWaveBlocking.length > 0;
+            const waveReviewObjective = isWaveReReview
+              ? `CONVERGENT RE-REVIEW (Cycle ${waveFixCycles + 1}) of Wave ${action.waveIndex} tasks [${waveTaskIds}]. Verify ONLY that the previously raised blocking findings are resolved and caused no direct regressions — do NOT introduce new wishlist or net-new scope findings. Previously raised blocking findings:\n${lastWaveBlocking.map((b) => `- [${b.id}] ${b.description}${b.evidence ? ` (${b.evidence})` : ""}`).join("\n")}${draftRungPolicyNote}`
+              : `Independently audit Wave ${action.waveIndex} tasks [${waveTaskIds}] for seam integrity, SQL/data-model hygiene, PII safety, and spec fidelity before Wave ${action.waveIndex + 1} begins. Perform an EXHAUSTIVE single-pass audit and report EVERY blocking defect in one complete list so the fix cycle converges cleanly.${draftRungPolicyNote}`;
+
             options.onEvent?.(
               `[START] step ${step} WAVE_${action.waveIndex}_REVIEW via stage_reviewer/${waveRevModel.model} (driver=${waveRevDriverId})...`,
             );
@@ -1515,9 +1630,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               pointers: [
                 ".sdd/constitution.md",
                 contextPath,
-                ...liveBatchTasks.flatMap((t) => t.output_paths ?? []),
+                ...waveReviewedFiles,
               ],
-              objective: `Independently audit Wave ${action.waveIndex} tasks [${batch.map((t) => t.id).join(", ")}] for seam integrity, SQL/data-model hygiene, PII safety, and spec fidelity before Wave ${action.waveIndex + 1} begins.`,
+              objective: waveReviewObjective,
               timeoutMs: workerTimeoutMs,
               accessMode: "readonly",
               expectStructuredVerdict: true,
@@ -1547,15 +1662,18 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 reviewer_driver: waveRevDriverId,
                 reviewer_model: waveRevModel.model,
                 reviewed_at: new Date().toISOString(),
-                artifact_sha: computeStageArtifactSha(rootDir, reloaded, waveKey),
+                artifact_sha: computeStageArtifactSha(rootDir, reloaded, waveKey, waveReviewedFiles),
+                reviewed_files: waveReviewedFiles,
                 notes: waveRevRes.summary.slice(0, 300),
               };
-              // Prune resolved rejected_approaches for this wave so context stays compact
+              // Prune resolved rejected_approaches for this wave and archive resolved issues so context stays compact
               if (reloaded.context.rejected_approaches?.length) {
                 reloaded.context.rejected_approaches = reloaded.context.rejected_approaches.filter(
                   (r) => r.scope !== waveKey,
                 );
               }
+              maybeArchiveResolvedIssues(reloaded);
+              lastWaveBlocking = [];
               timeline.push({
                 timestamp: new Date().toISOString(),
                 step,
@@ -1597,6 +1715,12 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               }
               break;
             }
+
+            lastWaveBlocking = waveBlocking.map((b) => ({
+              id: b.id,
+              description: b.description,
+              evidence: b.evidence,
+            }));
 
             // Record rejected approach if a prior wave fix failed to clear review
             if (waveFixCycles > 0 && lastWaveFixSummary) {
@@ -1700,6 +1824,28 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             const waveRejected = (reloaded.context.rejected_approaches ?? [])
               .filter((r) => r.scope === waveKey)
               .map(({ cycle, approach, rejection_reason }) => ({ cycle, approach, rejection_reason }));
+            // Shared-root-cause escape hatch: union reviewer-cited evidence paths into WAVE_FIX outputPaths
+            // (excluding immutable governance files) so cross-task fixes do not hit an output_paths catch-22.
+            const immutableGov = new Set([".sdd/config.yaml", ".sdd/constitution.md"]);
+            const citedFiles = extractTargetAndPreservedScope(
+              reloaded,
+              waveBlocking.map((b) => ({ evidence: b.evidence, description: b.description })),
+            ).targetFiles.filter((f) => !immutableGov.has(f));
+            const extraCrossTaskFiles = citedFiles.filter((f) => !waveReviewedFiles.includes(f));
+            const expandedOutPaths = [...new Set([...waveReviewedFiles, ...extraCrossTaskFiles])];
+            if (extraCrossTaskFiles.length > 0) {
+              const expansionMsg = `Expanded ${waveKey} fix output_paths with reviewer-cited shared-root-cause file(s): ${extraCrossTaskFiles.join(", ")}`;
+              options.onEvent?.(`[WAVE-FIX] ${expansionMsg}`);
+              appendAudit(
+                rootDir,
+                reloaded.context.artifacts?.audit_trail_path,
+                "implementation",
+                `factory:wave-fix:${waveKey}`,
+                "sdd-factory:wave-fix-scope-escape",
+                "PASS",
+                expansionMsg,
+              );
+            }
             const fixRes = await implDriver.dispatch({
               runId,
               role: "implementer",
@@ -1708,8 +1854,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               effort,
               cwd: rootDir,
               workerPreamblePath: preamble,
-              pointers: [contextPath, ...liveBatchTasks.flatMap((t) => t.output_paths ?? [])],
-              objective: `Fix blocking Wave ${action.waveIndex} review findings (${waveBlocking.map((b) => b.description).join("; ")}) cleanly and verify tests.`,
+              pointers: [contextPath, ...expandedOutPaths],
+              outputPaths: expandedOutPaths,
+              objective: `Fix blocking Wave ${action.waveIndex} review findings (${waveBlocking.map((b) => b.description).join("; ")}) cleanly and verify tests.${extraCrossTaskFiles.length > 0 ? ` Cross-task shared-root-cause escape hatch enabled for reviewer-cited file(s): ${extraCrossTaskFiles.join(", ")}.` : ""}`,
               timeoutMs: workerTimeoutMs,
               accessMode: "edit",
               rejectedApproaches: waveRejected.length > 0 ? waveRejected : undefined,
@@ -1884,12 +2031,13 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
       const openBlocking = reloaded.context.issues.filter((i) => i.severity === "blocking" && i.status === "open");
       if (openBlocking.length === 0) {
-        // Prune resolved rejected approaches for validation scope once clean
+        // Prune resolved rejected approaches for validation scope and archive resolved issues once clean
         if (reloaded.context.rejected_approaches?.length) {
           reloaded.context.rejected_approaches = reloaded.context.rejected_approaches.filter(
             (r) => r.scope !== "validation",
           );
         }
+        maybeArchiveResolvedIssues(reloaded);
         prevStage5DefectSig = null;
         prevStage5DiffSha = null;
       } else if (stage5FixCyclesUsed > 0 && lastStage5FixSummary) {

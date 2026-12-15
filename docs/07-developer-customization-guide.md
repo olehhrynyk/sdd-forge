@@ -405,6 +405,7 @@ factory:
     reviewer_standards: "codex-cli"
     reviewer_spec: "antigravity-cli"
     verifier: "codex-cli"
+  verifier_fallback_driver: "claude-cli" # Optional auto-fallback if Stage 6 verifier hits sandbox network/socket restrictions
 ```
 
 ### 5.3 Scheduled & Event-Driven Automation (Avoid Wasted Token Spend!)
@@ -476,7 +477,7 @@ data-products/<domain>/<product>/
 │   ├── constitution.md                         # Immutable safety, PII, idempotency & runtime rules
 │   ├── glossary.md                             # Canonical domain terms & formulas
 │   ├── tools.yaml                              # Logical capabilities -> CLI scripts & MCP servers
-│   ├── tickets/                                # Product briefs & local tickets (e.g., LVIV-001.md)
+│   ├── tickets/                                # Product briefs & local tickets (auto-injected into Discovery/Requirements/Spec/Plan/Review pointers)
 │   ├── specs/<initiative>/                     # Canonical spec.md, design.md, tasks.md, current-state.md
 │   ├── initiatives/<other-id>/                 # Isolated state & artifacts for parallel sharded initiatives
 │   ├── adr/                                    # Auto-synced Architecture Decision Records (0001-*.md + README.md)
@@ -486,6 +487,7 @@ data-products/<domain>/<product>/
 │       ├── <initiative>.tsv                    # Append-only chronological audit trail (every scan, worker, review, gate, reconcile, VCS op)
 │       ├── factory-timeline.json               # Detailed JSON trace of the latest run (steps, models, durations, tokens, USD, issues)
 │       ├── factory-runs.tsv                    # Cross-run ledger (status, rung, fix cycles, tokens, USD) — powers `factory retro`
+│       ├── resolved-issues.jsonl               # Auto-archived `status: fixed` findings pruned from `.sdd/context.yaml#issues` on clean pass
 │       ├── approval-package-<gate>.md          # 4-box Human Approval Evidence Package (artifacts, ADRs, checks, undo tier, approve cmd)
 │       ├── slices/<runId>-T-XX.md              # Exact task-scoped REQ-* spec slice handed to each Stage 4 worker
 │       ├── execution-dag.{md,html}             # Visual Execution DAG (`bun run report -- --dag`): agents, waves, skills, edges
@@ -510,7 +512,7 @@ data-products/<domain>/<product>/
 | **Need chronological proof of what ran and when** | `tail -n 30 .sdd/audit/<initiative>.tsv` and `.sdd/audit/factory-timeline.json` | Every worker dispatch, phase review, fix cycle, gate approval, reconciliation checksum, and PR merge is logged with timestamps, actors, verdicts, and redacted details. |
 | **An implementer missed a requirement or built the wrong thing** | Inspect `.sdd/audit/slices/<runId>-T-XX.md` and the task's `spec_refs` / `output_paths` in `.sdd/context.yaml` | Confirm the task maps all required `REQ-*` IDs in `spec_refs` and declares every file it needs in `output_paths`; re-run `bun run compile` before resuming. |
 | **A previously approved gate or review suddenly went `STALE` / re-prompted** | Check `invalidated_reason` under `.sdd/context.yaml#gates` or `#phase_reviews` | Expected safety behavior: an upstream artifact changed its `artifact_sha` after approval. Review the updated artifact and re-approve or let `--rung draft` re-verify. |
-| **Stage 6 live verifier failed on outbound HTTP or `localhost` socket inside Codex** | Inspect `factory-timeline.json` (`failureKind` / `summary`) | Codex's `-s workspace-write` Seatbelt sandbox blocks outbound network and localhost binds. Re-run Stage 6 with `--verifier-driver claude-cli` or `--verifier-driver antigravity-cli`. |
+| **Stage 6 live verifier failed on outbound HTTP or `localhost` socket inside Codex** | Inspect `factory-timeline.json` (`failureKind` / `summary` or `runtime_verify:sandbox_fallback`) | SDD Forge automatically detects Seatbelt/sandbox network & socket errors and retries once with `factory.verifier_fallback_driver` (or your primary `--driver` when different from the verifier). You can also pin `factory.verifier_fallback_driver: "claude-cli"` in `.sdd/config.yaml` or pass `--verifier-driver claude-cli`. |
 | **Token spend looks high or scheduled runs keep failing** | `bun run factory retro` + `.sdd/audit/factory-runs.tsv` | Inspect `re-read/cache share %`, top expensive steps (`[SLICE]` / `[SCRIPT]` tags), Harness vs. Graph failure attribution, and ensure scheduled jobs pass `--if-changed`. |
 | **`compile:check` failed in CI** | `bun run compile -- --check` | Someone hand-edited a generated projection (`.claude/`, `.agents/`, `openspec/`, etc.) or forgot to recompile after editing `.sdd/`. Run `bun run compile` and commit the synced output. |
 | **`factory fuzz` or `factory garden` flagged an issue** | `bun run factory fuzz` and `bun run factory garden` | For fuzz regressions, fix the violated invariant (`REGRESSION` blocks release; use `--update-baseline` only for intentional baseline updates). For garden debt, run `bun run factory garden -- --emit-plan` to inspect `.sdd/audit/garden-tasks.yaml`. |

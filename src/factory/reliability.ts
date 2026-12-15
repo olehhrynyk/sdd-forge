@@ -169,9 +169,15 @@ function collectFilesHash(rootDir: string, relDirs: string[]): string {
 
 /**
  * Computes a deterministic 16-char SHA-256 fingerprint of the authoritative artifact(s)
- * bound to a given SDD stage or gate so post-approval edits automatically invalidate stale verdicts.
+ * bound to a given SDD stage or gate so post-approval edits automatically invalidate stale verdicts
+ * without false invalidations from later stages' unrelated mutations.
  */
-export function computeStageArtifactSha(rootDir: string, project: LoadedProject, stageOrGate: string): string {
+export function computeStageArtifactSha(
+  rootDir: string,
+  project: LoadedProject,
+  stageOrGate: string,
+  reviewedFiles?: string[],
+): string {
   const norm = stageOrGate.toLowerCase();
 
   if (norm === "discovery" || norm === "explainer" || norm === "gate_1_discovery") {
@@ -182,7 +188,13 @@ export function computeStageArtifactSha(rootDir: string, project: LoadedProject,
         scanParts.push(`${f}:${readFileSafe(path.join(scanDir, f))}`);
       }
     }
-    return sha256Short([JSON.stringify(project.context.discovery ?? {}), ...scanParts]);
+    // Scope discovery hash strictly to discovery outputs (exclude open_questions mutated in Stage 1)
+    const discoveryCore = {
+      entities: project.context.discovery?.entities ?? [],
+      seams: project.context.discovery?.seams ?? [],
+      risks: project.context.discovery?.risks ?? [],
+    };
+    return sha256Short([JSON.stringify(discoveryCore), ...scanParts]);
   }
 
   if (norm === "requirements" || norm === "interviewer" || norm === "gate_2_requirements") {
@@ -202,13 +214,11 @@ export function computeStageArtifactSha(rootDir: string, project: LoadedProject,
     const designPath = project.context.artifacts?.design_path
       ? path.join(rootDir, project.context.artifacts.design_path)
       : "";
-    const odpsText = readFileSafe(path.join(rootDir, "odps.yaml"));
-    const odcsHash = collectFilesHash(rootDir, ["contracts/odcs"]);
+    // Scope specification hash strictly to canonical spec.md + design.md
+    // (ODPS/ODCS contract files are implemented/updated in Stage 4 and verified by Stage 5/6)
     return sha256Short([
       specPath ? readFileSafe(specPath) : project.specMd ?? "",
       designPath ? readFileSafe(designPath) : project.designMd ?? "",
-      odpsText,
-      odcsHash,
     ]);
   }
 
@@ -226,9 +236,29 @@ export function computeStageArtifactSha(rootDir: string, project: LoadedProject,
     return sha256Short([tasksPath ? readFileSafe(tasksPath) : project.tasksMd ?? "", JSON.stringify(taskStruct)]);
   }
 
-  // Code / Wave / Validation / Gate 5 / Runtime Verify / Gate 6 -> bind to code tree (src + tests + scripts)
+  // Wave-scoped reviews: hash ONLY the files belonging to that wave when recorded
+  if (norm.startsWith("wave_") && reviewedFiles && reviewedFiles.length > 0) {
+    const parts = [...new Set(reviewedFiles)]
+      .filter((f) => !f.startsWith(".sdd/audit/"))
+      .sort()
+      .map((rel) => `${rel}:${readFileSafe(path.join(rootDir, rel))}`);
+    return sha256Short(parts);
+  }
+
+  // Code / Validation / Gate 5 / Runtime Verify / Gate 6 -> bind to code + contracts tree
   const codeHash = collectFilesHash(rootDir, ["src", "tests", "scripts"]);
   return codeHash;
+}
+
+/**
+ * Detects OS/CLI sandbox network or localhost-socket restrictions (e.g., Codex Seatbelt
+ * blocking outbound HTTP API fetches or 127.0.0.1 test server binds during Stage 6 verification).
+ */
+export function isSandboxNetworkError(errorText: string | undefined): boolean {
+  const text = String(errorText ?? "");
+  return /network and socket restrictions|socket restrictions|network restrictions|Operation not permitted|EPERM\b|nodename nor servname|Temporary failure in name resolution|getaddrinfo failed|sandbox.*(?:network|socket|blocked)/i.test(
+    text,
+  );
 }
 
 /**
@@ -244,6 +274,7 @@ export function classifyWorkerFailure(
   const text = String(errorText ?? "");
   if (/\btimed?\s*out\b|ETIMEDOUT|AbortError/i.test(text)) return "timeout";
   if (
+    isSandboxNetworkError(text) ||
     /not supported when using|command not found|executable not found|ENOENT|ECONNREFUSED|EACCES|HTTP 401|HTTP 403|HTTP 429|rate limit|insufficient_quota|quota exceeded|authentication failed|invalid api key|not logged in|port_unavailable|OpenHands server error/i.test(
       text,
     )
@@ -251,6 +282,38 @@ export function classifyWorkerFailure(
     return "environment";
   }
   return "defect";
+}
+
+/**
+ * Archives `status: "fixed"` review issues out of `.sdd/context.yaml#issues` into an append-only
+ * `.sdd/audit/resolved-issues.jsonl` ledger so `.sdd/context.yaml` stays compact and avoids
+ * inflating worker prompt token costs across long multi-wave runs.
+ */
+export function archiveResolvedIssues(
+  rootDir: string,
+  project: LoadedProject,
+): { archivedCount: number; archivePath: string } {
+  const archiveRel = ".sdd/audit/resolved-issues.jsonl";
+  const issues = project.context.issues ?? [];
+  const resolved = issues.filter((i) => i.status === "fixed");
+  if (resolved.length === 0) {
+    return { archivedCount: 0, archivePath: archiveRel };
+  }
+
+  const archiveFull = path.join(rootDir, archiveRel);
+  fs.mkdirSync(path.dirname(archiveFull), { recursive: true });
+  const archivedAt = new Date().toISOString();
+  const initiativeId = project.context.initiative?.id ?? "default";
+  const lines = resolved.map((iss) =>
+    JSON.stringify({
+      archived_at: archivedAt,
+      initiative_id: initiativeId,
+      ...iss,
+    }),
+  );
+  fs.appendFileSync(archiveFull, `${lines.join("\n")}\n`, "utf8");
+  project.context.issues = issues.filter((i) => i.status !== "fixed");
+  return { archivedCount: resolved.length, archivePath: archiveRel };
 }
 
 /**
@@ -301,7 +364,8 @@ export function extractTargetAndPreservedScope(
   blockingIssues: Array<{ evidence?: string; description?: string }>,
 ): TargetedReturnScope {
   const targetSet = new Set<string>();
-  const pathTokenRe = /\b((?:src|tests|scripts|contracts|\.sdd)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)\b/g;
+  const pathTokenRe =
+    /(?:^|[\s([`'",;:])((?:(?:src|tests|scripts|contracts|app|etl|docs|openspec|\.sdd)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)|odps\.yaml)\b/g;
 
   for (const iss of blockingIssues) {
     const combined = `${iss.evidence ?? ""} ${iss.description ?? ""}`;
@@ -401,7 +465,7 @@ export function reconcileFactoryStateOnStartup(
   // 4. Verify artifact-hash-bound phase reviews (only when artifact_sha was stamped!)
   for (const [phase, rev] of Object.entries(project.context.phase_reviews ?? {})) {
     if (rev.status !== "pass" || !rev.artifact_sha) continue;
-    const currentSha = computeStageArtifactSha(rootDir, project, phase);
+    const currentSha = computeStageArtifactSha(rootDir, project, phase, rev.reviewed_files);
     if (currentSha !== rev.artifact_sha) {
       rev.status = "stale";
       rev.notes = `Invalidated on resume: artifact changed since review (reviewed=${rev.artifact_sha}, current=${currentSha})`;

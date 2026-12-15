@@ -152,6 +152,8 @@ export interface SddConfig {
     autonomy_rung?: AutonomyRung;
     /** Optional per-role driver overrides (e.g. { stage_reviewer: "codex-cli", answerer: "codex-cli", implementer: "claude-cli", verifier: "codex-cli" }) */
     role_drivers?: Record<string, FactoryDriverId>;
+    /** Optional fallback driver for Stage 6 runtime_verify when primary verifier hits sandbox network/socket restrictions */
+    verifier_fallback_driver?: FactoryDriverId;
     /** Pluggable VCS / Pull Request workflow (change=branch+PR, review=PR comment, approve=PR merge) */
     vcs?: VcsConfig;
     budgets?: {
@@ -262,6 +264,7 @@ export interface SddContext {
       reviewer_model?: string;
       reviewed_at?: string | null;
       artifact_sha?: string | null;
+      reviewed_files?: string[];
       notes?: string;
     }
   >;
