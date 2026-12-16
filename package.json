@@ -19,6 +19,7 @@
     "graph": "bun src/cli.ts graph",
     "skills": "bun src/cli.ts skills",
     "evolve": "bun src/cli.ts evolve",
+    "reconcile": "bun src/cli.ts reconcile",
     "setup": "bun scripts/setup-prereqs.ts",
     "setup:check": "bun scripts/setup-prereqs.ts --check",
     "estimate": "bun src/cli.ts estimate",

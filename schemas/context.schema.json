@@ -27,7 +27,7 @@
         },
         "status": {
           "type": "string",
-          "enum": ["in_progress", "awaiting_check", "check_failed", "awaiting_gate", "approved", "blocked", "completed"]
+          "enum": ["in_progress", "awaiting_answers", "awaiting_check", "check_failed", "awaiting_gate", "approved", "blocked", "completed"]
         },
         "updated_at": { "type": "string", "format": "date-time" }
       }
@@ -45,9 +45,9 @@
     "discovery": {
       "type": "object",
       "properties": {
-        "entities": { "type": "array", "items": { "type": "object" } },
-        "seams": { "type": "array", "items": { "type": "object" } },
-        "risks": { "type": "array", "items": { "type": "object" } },
+        "entities": { "type": "array", "items": { "type": ["object", "string"] } },
+        "seams": { "type": "array", "items": { "type": ["object", "string"] } },
+        "risks": { "type": "array", "items": { "type": ["object", "string"] } },
         "open_questions": {
           "type": "array",
           "items": {
@@ -86,13 +86,15 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["version", "change_tier", "summary"],
         "properties": {
           "version": { "type": "string" },
+          "id": { "type": "string" },
           "change_tier": { "type": "string", "enum": ["initial", "amendment", "partial_rerun", "full_rerun"] },
           "summary": { "type": "string" },
+          "notes": { "type": "string" },
           "affected_tasks": { "type": "array", "items": { "type": "string" } },
-          "timestamp": { "type": "string" }
+          "timestamp": { "type": "string" },
+          "created_at": { "type": "string" }
         }
       }
     },
@@ -163,7 +165,7 @@
           "severity": { "type": "string", "enum": ["blocking", "warning", "judgment"] },
           "description": { "type": "string" },
           "evidence": { "type": "string" },
-          "status": { "type": "string", "enum": ["open", "fixed", "waived"] }
+          "status": { "type": "string", "enum": ["open", "fixed", "resolved", "waived"] }
         }
       }
     }

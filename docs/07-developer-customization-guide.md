@@ -786,9 +786,13 @@ See **[docs/03-pluggability-and-adapters.md](03-pluggability-and-adapters.md)** 
 SDD Forge follows **"Mechanical Guardrails Before LLM Judgment"**: any recurring defect caught in review or `bun run factory retro` should be codified into a `$0.00` deterministic check so it can never recur.
 
 1. **Stage Gatekeeper Rule:** Add a deterministic check to [src/gatekeeper.ts](../src/gatekeeper.ts) (or SQL/DDL rules in [src/sql-check.ts](../src/sql-check.ts)) and a paired unit test in `tests/`.
-2. **Adversarial Fuzz Probe:** Add a probe to `runAdversarialFuzzSuite()` in [src/factory/operations.ts](../src/factory/operations.ts) and test it in [tests/factory-operations.test.ts](../tests/factory-operations.test.ts).
-3. **Offline Routing / Guardrail Eval:** Add YAML cases to [evals/cases/](../evals/cases/) (`routing.yaml`, `change-tier.yaml`, `pack-detection.yaml`) or a resilience/precision-recall assertion in [evals/run-evals.ts](../evals/run-evals.ts).
-4. **Live LLM Behavioral Pressure Test (Opt-In):** Add a prompt scenario to [evals/promptfoo.yaml](../evals/promptfoo.yaml) and run `bun run evals:live`.
+2. **Strongly Typed Schema Validation & ODCS Reconciliation (`bun run reconcile`):**
+   - [src/typed-validator.ts](../src/typed-validator.ts) recursively validates `.sdd/*.yaml` files against `schemas/*.schema.json` with exact JSON-path error diagnostics.
+   - [src/typed-reconciler.ts](../src/typed-reconciler.ts) reads `contracts/odcs/*.odcs.yaml` and verifies live SQLite tables (strictly `{ readonly: true }`) or JSON records for physical-to-logical type compatibility, enforced PKs, row-level types/dates/ranges/enums, zero-PII leaks, deterministic content SHA-256 digests, source-to-target key/metric conservation, and executable ODCS `quality[]` rules (`library` + read-only `sql`).
+   - Run `bun run reconcile [--contract <path>] [--db <path>] [--json]` and inspect `.sdd/audit/typed-reconcile-<contractId>.json`.
+3. **Adversarial Fuzz Probe:** Add a probe to `runAdversarialFuzzSuite()` in [src/factory/operations.ts](../src/factory/operations.ts) and test it in [tests/factory-operations.test.ts](../tests/factory-operations.test.ts).
+4. **Offline Routing / Guardrail Eval:** Add YAML cases to [evals/cases/](../evals/cases/) (`routing.yaml`, `change-tier.yaml`, `pack-detection.yaml`) or a resilience/precision-recall assertion in [evals/run-evals.ts](../evals/run-evals.ts).
+5. **Live LLM Behavioral Pressure Test (Opt-In):** Add a prompt scenario to [evals/promptfoo.yaml](../evals/promptfoo.yaml) and run `bun run evals:live`.
 
 See **[docs/06-evaluations-and-checks.md](06-evaluations-and-checks.md)** for the full 5-Level Verification Pyramid.
 

@@ -19,6 +19,7 @@ import {
   runEvolutionScout,
   runPostRunSelfImprove,
 } from "./evolve.ts";
+import { runProjectTypedReconciliation } from "./typed-reconciler.ts";
 import {
   checkProjectHealth,
   compileProject,
@@ -150,6 +151,7 @@ Usage:
   bun src/cli.ts secrets [--staged] [--install-hook] [--root <dir>]
   bun src/cli.ts report [--dag [path]] [--initiative <id>] [--root <dir>]
   bun src/cli.ts check [--initiative <id>] [--stage <stage>] [--dag [path]] [--root <dir>]
+  bun src/cli.ts reconcile [--contract <path>] [--db <path>] [--schemas] [--json] [--no-audit] [--initiative <id>] [--root <dir>]
   bun src/cli.ts slice --task <task_id> [--initiative <id>] [--root <dir>]
   bun src/cli.ts upstream sync [--upgrade] [--all-skills] [--source <id>] [--cache-dir <dir>]
   bun src/cli.ts upstream discover [--source <id>] [--cache-dir <dir>]
@@ -1184,6 +1186,74 @@ async function main() {
 
     console.error(`Unknown evolve subcommand: '${action}'. Use 'scout', 'from-run', 'list', 'show', 'apply', or 'reject'.`);
     process.exit(1);
+  }
+
+  if (command === "reconcile") {
+    const res = runProjectTypedReconciliation(rootDir, {
+      contractPath: typeof flags.contract === "string" ? flags.contract : undefined,
+      dbPath: typeof flags.db === "string" ? flags.db : undefined,
+      includeSchemas: flags.schemas !== false,
+      writeAudit: !Boolean(flags["no-audit"]),
+      initiativeId,
+    });
+
+    if (Boolean(flags.json)) {
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.ok) process.exit(1);
+      return;
+    }
+
+    if (res.schemaValidation) {
+      const sv = res.schemaValidation;
+      console.log(
+        `Typed Schema Validation (.sdd/*.yaml): ${sv.ok ? "PASS" : "FAIL"} (${sv.filesChecked} file(s) checked)`,
+      );
+      for (const r of sv.results) {
+        if (!r.ok) {
+          for (const iss of r.issues) {
+            console.error(`  - [${r.targetPath} ${iss.path}] (${iss.keyword}): ${iss.message}`);
+          }
+        }
+      }
+    }
+
+    if (res.contracts.length === 0) {
+      console.log("No ODCS contracts found under contracts/odcs/*.odcs.yaml.");
+    } else {
+      for (const c of res.contracts) {
+        console.log(
+          `\nContract '${c.contractId}' (${c.contractPath} -> ${c.databasePath}): ${c.ok ? "PASS" : "FAIL"}`,
+        );
+        for (const t of c.tables) {
+          const profiles = t.numericProfiles
+            .map((p) => `${p.column}:sum=${p.sum}`)
+            .slice(0, 4)
+            .join(", ");
+          console.log(
+            `  - Table ${t.table}: ${t.ok ? "PASS" : "FAIL"} | rows=${t.rowCount} | sha=${t.contentSha256}${profiles ? ` | ${profiles}` : ""}`,
+          );
+        }
+        for (const q of c.qualityChecks) {
+          console.log(
+            `  - Quality [${q.ruleType}] ${q.label}: ${q.ok ? "PASS" : "FAIL"} (observed=${q.observed}, expected ${q.expected}${q.detail ? `, ${q.detail}` : ""})`,
+          );
+        }
+        if (c.warnings.length > 0) {
+          console.log(`  Warnings (${c.warnings.length}):`);
+          for (const w of c.warnings) console.log(`    - ${w}`);
+        }
+        if (c.errors.length > 0) {
+          console.error(`  Errors (${c.errors.length}):`);
+          for (const e of c.errors) console.error(`    - ${e}`);
+        }
+        if (c.auditReportPath) {
+          console.log(`  Audit JSON: ${c.auditReportPath}`);
+        }
+      }
+    }
+
+    if (!res.ok) process.exit(1);
+    return;
   }
 
   if (command === "compile") {
