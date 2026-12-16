@@ -66,23 +66,89 @@ describe("Strongly Typed Validation (JSON Schema) & Contract-Driven ODCS Reconci
     expect(ordersSchemas.filesChecked).toBe(4);
   });
 
-  test("2. Contract-driven ODCS reconciler passes on both live Data Products and produces deterministic content SHA & aggregates", () => {
+  test("2. Contract-driven ODCS reconciler passes against both real repo ODCS contracts using isolated CI-safe SQLite fixtures", () => {
+    const tmpDir = makeTempDir("sdd-live-odcs-");
+
+    // Seed isolated SQLite DB matching lviv-weather-forecast.odcs.yaml (gitignored data/serving.sqlite is absent on fresh CI clones)
+    const lvivDbPath = path.join(tmpDir, "lviv-serving.sqlite");
+    const lvivDb = new Database(lvivDbPath);
+    lvivDb.exec(`
+      CREATE TABLE mart_lviv_weather_daily (
+        weather_date TEXT PRIMARY KEY NOT NULL,
+        temp_max_c REAL,
+        temp_min_c REAL,
+        temp_mean_c REAL,
+        precipitation_mm REAL,
+        wind_max_kmh REAL,
+        weather_code INTEGER,
+        record_type TEXT NOT NULL,
+        predicted_temp_mean_c REAL,
+        predicted_precip_mm REAL,
+        delta_temp_c REAL,
+        iceberg_snapshot_id INTEGER NOT NULL,
+        updated_at_utc TEXT NOT NULL
+      );
+      INSERT INTO mart_lviv_weather_daily VALUES
+        ('2026-12-14', 4.0, -1.0, 1.5, 0.0, 10.0, 3, 'historical', NULL, NULL, NULL, 101, '2026-12-14T12:00:00Z'),
+        ('2026-12-15', NULL, NULL, NULL, NULL, NULL, NULL, 'forecast', 2.0, 0.5, 0.5, 101, '2026-12-14T12:00:00Z');
+      CREATE TABLE mart_lviv_model_metrics (
+        run_id TEXT PRIMARY KEY NOT NULL,
+        model_name TEXT NOT NULL,
+        train_days INTEGER NOT NULL,
+        backtest_days INTEGER NOT NULL,
+        mae_temp_c REAL,
+        rmse_temp_c REAL,
+        iceberg_snapshot_id INTEGER NOT NULL,
+        evaluated_at_utc TEXT NOT NULL
+      );
+      INSERT INTO mart_lviv_model_metrics VALUES
+        ('run-001', 'linear-trend', 30, 7, 1.4, 1.8, 101, '2026-12-14T12:00:00Z');
+    `);
+    lvivDb.close();
+
     const lvivRes = runProjectTypedReconciliation(path.resolve("data-products/weather/lviv-weather-forecast"), {
+      dbPath: lvivDbPath,
       includeSchemas: true,
       writeAudit: false,
     });
     expect(lvivRes.ok).toBe(true);
     expect(lvivRes.contracts.length).toBe(1);
     expect(lvivRes.contracts[0].tables.length).toBe(2);
+    expect(lvivRes.contracts[0].tables[0].rowCount).toBe(2);
+    expect(lvivRes.contracts[0].tables[0].contentSha256).toHaveLength(16);
     expect(lvivRes.contracts[0].qualityChecks.every((q) => q.ok)).toBe(true);
 
+    // Seed isolated SQLite DB matching customer-orders-daily.odcs.yaml
+    const ordersDbPath = path.join(tmpDir, "orders-warehouse.sqlite");
+    const ordersDb = new Database(ordersDbPath);
+    ordersDb.exec(`
+      CREATE TABLE raw_orders (order_id TEXT PRIMARY KEY);
+      INSERT INTO raw_orders VALUES ('O-1'), ('O-2');
+      CREATE TABLE mart_customer_orders_daily (
+        order_id TEXT PRIMARY KEY NOT NULL,
+        order_date_utc TEXT NOT NULL,
+        customer_id TEXT,
+        customer_email_hash TEXT,
+        segment TEXT NOT NULL,
+        gross_cents INTEGER NOT NULL,
+        discount_cents INTEGER NOT NULL,
+        net_revenue_cents INTEGER NOT NULL
+      );
+      INSERT INTO mart_customer_orders_daily VALUES
+        ('O-1', '2026-12-01', 'C-1', 'deadbeef01', 'enterprise', 10000, 1000, 9000),
+        ('O-2', '2026-12-02', NULL, NULL, 'unknown', 5000, 0, 5000);
+    `);
+    ordersDb.close();
+
     const ordersRes = runProjectTypedReconciliation(path.resolve("data-products/commerce/customer-orders"), {
+      dbPath: ordersDbPath,
       includeSchemas: true,
       writeAudit: false,
     });
     expect(ordersRes.ok).toBe(true);
-    expect(ordersRes.contracts[0].tables[0].rowCount).toBe(5);
+    expect(ordersRes.contracts[0].tables[0].rowCount).toBe(2);
     expect(ordersRes.contracts[0].tables[0].contentSha256).toHaveLength(16);
+    expect(ordersRes.contracts[0].qualityChecks.every((q) => q.ok)).toBe(true);
   });
 
   test("3. ODCS reconciler catches physical type drift, unenforced PK, raw PII leaks, row-level type errors, and non-readonly SQL queries", () => {
