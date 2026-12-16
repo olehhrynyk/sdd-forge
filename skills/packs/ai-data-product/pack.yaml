@@ -1,0 +1,83 @@
+id: "ai-data-product"
+name: "AI & ML Data Products Pack (RAG, Embeddings, LLM & Forecasting)"
+version: "0.1.0"
+description: "Domain Pack for AI/ML/RAG Data Products enforcing PII-to-LLM boundaries, pinned model & embedding provenance, bounded cost/concurrency guards, offline golden evals (Promptfoo/RAGAS/DeepEval), and Gate 6 human review."
+
+applies_to:
+  project_types: ["ai-data-product", "ml-data-product", "rag-pipeline", "llm-enrichment"]
+  file_markers:
+    - "prompts/"
+    - "evals/golden/"
+    - "promptfoo.yaml"
+    - "promptfooconfig.yaml"
+    - "mlflow.yaml"
+
+required_capabilities:
+  - "test_runner"
+  - "secret_scanner"
+
+stage_hooks:
+  prep:
+    skill: "sdd-ai-scan"
+    optional: true
+    outputs: ".sdd/scan-results/ai-surface.yaml"
+
+  discovery:
+    extract:
+      - "external_llm_and_embedding_providers"
+      - "prompt_templates_and_untrusted_inputs"
+      - "pii_fields_crossing_model_boundaries"
+      - "vector_indexes_and_embedding_dimensions"
+      - "golden_eval_datasets_and_baselines"
+
+  requirements:
+    mandatory_topics:
+      - "pii_redaction_before_llm_boundary"
+      - "model_and_embedding_version_pinning"
+      - "structured_output_schema_and_fallback"
+      - "offline_eval_metrics_and_thresholds"
+      - "token_cost_rate_limit_and_timeout_budget"
+      - "prompt_injection_and_grounding_policy"
+
+  specification:
+    required_sections:
+      - "Model & Embedding Provenance"
+      - "PII Boundary & Redaction Policy"
+      - "Structured Output & Grounding Contract"
+      - "Cost, Rate-Limit & Failure Fallback"
+      - "Offline Golden Eval Benchmarks"
+
+  implementation:
+    safety_rules:
+      - "Never send raw PII fields (email, phone, SSN, credit_card) to external LLM APIs without redaction/masking (e.g., Microsoft Presidio or deterministic hashing)"
+      - "Never pass LLM output into eval(), exec(), shell=True subprocesses, or unparameterized f-string SQL"
+      - "Never call external LLM APIs inside unbounded loops; enforce explicit batching, concurrency semaphores, max_tokens, and request timeouts"
+      - "Pin explicit model versions and embedding_model + vector dimensions; avoid floating -latest aliases in production pipelines"
+      - "Validate every structured LLM response against a typed schema (Pydantic, Zod, or ODCS contract) with deterministic fallback handling"
+
+  validation:
+    checklists:
+      - "skills/packs/ai-data-product/checklists/ai-data-product-gates.md"
+
+  runtime_verify:
+    skill: "sdd-ai-eval"
+    checks:
+      - "ai_static_safety_check"
+      - "pii_to_llm_boundary_verified"
+      - "offline_golden_eval_thresholds"
+      - "structured_output_schema_conformance"
+      - "latency_and_token_budget_conformance"
+
+gate_escalations:
+  - condition: "pii_candidates > 0"
+    gate: "gate_2_requirements"
+    force_mode: "human"
+    add_approvers:
+      - role: "data_steward"
+        scope: "Approve PII redaction / Presidio scrubbing boundary before any external LLM or embedding call"
+  - condition: "pii_candidates > 0"
+    gate: "gate_6_promote"
+    force_mode: "human"
+    add_approvers:
+      - role: "ai_safety_reviewer"
+        scope: "Verify golden eval thresholds (Promptfoo/RAGAS/DeepEval), model pinning, and zero PII leakage before promotion"

@@ -785,7 +785,25 @@ See **[docs/03-pluggability-and-adapters.md](03-pluggability-and-adapters.md)** 
 
 SDD Forge follows **"Mechanical Guardrails Before LLM Judgment"**: any recurring defect caught in review or `bun run factory retro` should be codified into a `$0.00` deterministic check so it can never recur.
 
-1. **Stage Gatekeeper Rule:** Add a deterministic check to [src/gatekeeper.ts](../src/gatekeeper.ts) (or SQL/DDL rules in [src/sql-check.ts](../src/sql-check.ts)) and a paired unit test in `tests/`.
+1. **Stage Gatekeeper & Configurable ETL / AI Static Rules:**
+   - [src/gatekeeper.ts](../src/gatekeeper.ts) runs [src/sql-check.ts](../src/sql-check.ts), [src/etl-check.ts](../src/etl-check.ts) (OSS tool-first: `ruff`, `sqlfluff`, `semgrep` + configurable zero-dep fallback), and [src/ai-check.ts](../src/ai-check.ts) (PII-to-LLM, unsafe `eval`/SQL on LLM outputs, unbounded LLM loops, floating models, embedding dims + OSS AI tool detection).
+   - ETL checks activate automatically with the `data-engineering` pack; AI checks activate automatically with the `ai-data-product` pack (`skills/packs/ai-data-product/`), or run on demand via `bun src/cli.ts check --stage etl` / `--stage ai`.
+   - Override any rule's severity (`error` | `warn` | `off`) in `.sdd/config.yaml`:
+     ```yaml
+     quality_checks:
+       etl:
+         enabled: true
+         prefer_external_tools: true
+         rules:
+           http-missing-timeout: "error"
+           non-idempotent-write: "error"
+           wall-clock-in-transform: "warn"
+       ai:
+         enabled: true
+         rules:
+           pii-to-external-llm: "error"
+           floating-model-alias: "warn"
+     ```
 2. **Strongly Typed Schema Validation & ODCS Reconciliation (`bun run reconcile`):**
    - [src/typed-validator.ts](../src/typed-validator.ts) recursively validates `.sdd/*.yaml` files against `schemas/*.schema.json` with exact JSON-path error diagnostics.
    - [src/typed-reconciler.ts](../src/typed-reconciler.ts) reads `contracts/odcs/*.odcs.yaml` and verifies live SQLite tables (strictly `{ readonly: true }`) or JSON records for physical-to-logical type compatibility, enforced PKs, row-level types/dates/ranges/enums, zero-PII leaks, deterministic content SHA-256 digests, source-to-target key/metric conservation, and executable ODCS `quality[]` rules (`library` + read-only `sql`).

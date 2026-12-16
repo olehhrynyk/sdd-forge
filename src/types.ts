@@ -125,6 +125,21 @@ export interface ProductSkillsLock {
 }
 
 export type SelfImproveMode = "propose-only" | "draft-pr";
+export type RuleSeverity = "error" | "warn" | "off";
+
+export interface QualityCheckDomainConfig {
+  /** Enable or disable this static check suite (defaults to active Domain Pack matching). */
+  enabled?: boolean;
+  /** Prefer external OSS analyzers (ruff, sqlfluff, semgrep, promptfoo) when installed on PATH (default: true). */
+  prefer_external_tools?: boolean;
+  /** Per-rule severity overrides: "error" (blocking) | "warn" (non-blocking) | "off" (disabled). */
+  rules?: Record<string, RuleSeverity>;
+}
+
+export interface QualityChecksConfig {
+  etl?: QualityCheckDomainConfig;
+  ai?: QualityCheckDomainConfig;
+}
 
 export interface SelfImproveConfig {
   /** Opt-in: false by default. Runs post-run self-improvement analysis when friction threshold is crossed. */
@@ -225,6 +240,8 @@ export interface SddConfig {
   };
   /** Pluggable repo/data-product knowledge graph automatically connected to all agents via MCP */
   context_graph?: ContextGraphConfig;
+  /** Configurable deterministic quality & safety checks for ETL pipelines and AI Data Products */
+  quality_checks?: QualityChecksConfig;
   model_policy?: {
     default_tier?: string;
     roles?: Record<string, { tier: string; effort?: string }>;

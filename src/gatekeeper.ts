@@ -1,12 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { validateOdpsFile } from "../skills/packs/open-data-product/scripts/validate-odps.ts";
+import { analyzeAiSource, runAiCheck } from "./ai-check.ts";
+import { analyzeEtlSource, runEtlCheck } from "./etl-check.ts";
 import { computeTaskWaves, loadProject, resolveEffectiveGates } from "./loader.ts";
 import { scanContentForSecrets } from "./secret-scanner.ts";
 import { checkSqlAndDataModel } from "./sql-check.ts";
 import type { LoadedProject } from "./types.ts";
 
-export type GatekeeperStage = "explainer" | "interviewer" | "spec" | "planner" | "code" | "review";
+export type GatekeeperStage = "explainer" | "interviewer" | "spec" | "planner" | "code" | "review" | "etl" | "ai";
 
 export interface StageCheckResult {
   stage: GatekeeperStage;
@@ -266,6 +268,29 @@ export function evaluateStageGate(
               }
             }
           }
+          const etlCfg = project.config.quality_checks?.etl;
+          const etlEnabled = etlCfg?.enabled ?? hasDataPack;
+          if (etlEnabled) {
+            const etlRes = analyzeEtlSource(content, outRel, etlCfg);
+            for (const e of etlRes.errors) {
+              failures.push(`ETL violation in '${outRel}' [${e.rule}]: ${e.message}`);
+            }
+            for (const w of etlRes.warnings) {
+              warnings.push(`ETL warning in '${outRel}' [${w.rule}]: ${w.message}`);
+            }
+          }
+          const aiCfg = project.config.quality_checks?.ai;
+          const hasAiPack = project.activePacks.some((p) => p.id === "ai-data-product");
+          const aiEnabled = aiCfg?.enabled ?? hasAiPack;
+          if (aiEnabled) {
+            const aiRes = analyzeAiSource(content, outRel, aiCfg);
+            for (const e of aiRes.errors) {
+              failures.push(`AI Data Product violation in '${outRel}' [${e.rule}]: ${e.message}`);
+            }
+            for (const w of aiRes.warnings) {
+              warnings.push(`AI Data Product warning in '${outRel}' [${w.rule}]: ${w.message}`);
+            }
+          }
         }
       }
       if (project.activePacks.some((p) => p.id === "open-data-product") || fs.existsSync(path.join(project.rootDir, "odps.yaml"))) {
@@ -279,6 +304,26 @@ export function evaluateStageGate(
           }
         }
       }
+    }
+  }
+
+  if (stage === "etl") {
+    const etlRes = runEtlCheck(project.rootDir, { config: project.config.quality_checks?.etl });
+    for (const e of etlRes.errors) {
+      failures.push(`[${e.engine}/${e.rule}] ${e.file}${e.line ? `:${e.line}` : ""}: ${e.message}`);
+    }
+    for (const w of etlRes.warnings) {
+      warnings.push(`[${w.engine}/${w.rule}] ${w.file}${w.line ? `:${w.line}` : ""}: ${w.message}`);
+    }
+  }
+
+  if (stage === "ai") {
+    const aiRes = runAiCheck(project.rootDir, { config: project.config.quality_checks?.ai });
+    for (const e of aiRes.errors) {
+      failures.push(`[${e.engine}/${e.rule}] ${e.file}${e.line ? `:${e.line}` : ""}: ${e.message}`);
+    }
+    for (const w of aiRes.warnings) {
+      warnings.push(`[${w.engine}/${w.rule}] ${w.file}${w.line ? `:${w.line}` : ""}: ${w.message}`);
     }
   }
 

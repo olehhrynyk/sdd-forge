@@ -150,7 +150,7 @@ Usage:
   bun src/cli.ts docs [--out <path>] [--initiative <id>] [--root <dir>]
   bun src/cli.ts secrets [--staged] [--install-hook] [--root <dir>]
   bun src/cli.ts report [--dag [path]] [--initiative <id>] [--root <dir>]
-  bun src/cli.ts check [--initiative <id>] [--stage <stage>] [--dag [path]] [--root <dir>]
+  bun src/cli.ts check [--initiative <id>] [--stage <explainer|interviewer|spec|planner|code|review|etl|ai>] [--dag [path]] [--root <dir>]
   bun src/cli.ts reconcile [--contract <path>] [--db <path>] [--schemas] [--json] [--no-audit] [--initiative <id>] [--root <dir>]
   bun src/cli.ts slice --task <task_id> [--initiative <id>] [--root <dir>]
   bun src/cli.ts upstream sync [--upgrade] [--all-skills] [--source <id>] [--cache-dir <dir>]
@@ -1342,7 +1342,7 @@ async function main() {
   if (command === "check") {
     if (typeof flags.stage === "string") {
       const stage = flags.stage as GatekeeperStage;
-      const validStages: GatekeeperStage[] = ["explainer", "interviewer", "spec", "planner", "code", "review"];
+      const validStages: GatekeeperStage[] = ["explainer", "interviewer", "spec", "planner", "code", "review", "etl", "ai"];
       if (!validStages.includes(stage)) {
         console.error(`Invalid --stage '${stage}'. Expected one of: ${validStages.join(", ")}`);
         process.exit(1);

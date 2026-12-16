@@ -180,6 +180,34 @@
         }
       }
     },
+    "quality_checks": {
+      "type": "object",
+      "description": "Configurable deterministic static & OSS tool-first quality checks for ETL pipelines and AI Data Products",
+      "properties": {
+        "etl": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "prefer_external_tools": { "type": "boolean", "default": true },
+            "rules": {
+              "type": "object",
+              "additionalProperties": { "type": "string", "enum": ["error", "warn", "off"] }
+            }
+          }
+        },
+        "ai": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "prefer_external_tools": { "type": "boolean", "default": true },
+            "rules": {
+              "type": "object",
+              "additionalProperties": { "type": "string", "enum": ["error", "warn", "off"] }
+            }
+          }
+        }
+      }
+    },
     "model_policy": {
       "type": "object",
       "description": "Role-based logical model tiers resolved per runtime adapter",
