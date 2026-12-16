@@ -792,6 +792,29 @@ SDD Forge follows **"Mechanical Guardrails Before LLM Judgment"**: any recurring
 
 See **[docs/06-evaluations-and-checks.md](06-evaluations-and-checks.md)** for the full 5-Level Verification Pyramid.
 
+### 10.1 Self-Improvement & Adversarial AI Arena Pipeline (`bun run evolve`)
+
+SDD Forge includes an opt-in **Self-Improvement & AI Arena** engine ([src/evolve.ts](../src/evolve.ts)) backed by a curated, downloadable spec library under [`improvements/`](../improvements/README.md):
+
+- **Flow 1 — On-Demand Innovation Scout (`bun run evolve scout`):**
+  - Gathers external sources from `improvements/sources.yaml` (e.g., `poteto/noodle`, `obra/superpowers`, `anthropics/skills`, engineering blogs), user-dropped X notes/links in `improvements/inbox/`, and optional `--web` agentic search.
+  - Runs a **3-Role Adversarial Arena** (**Advocate** vs. cross-vendor **Skeptic** + deterministic **25-point Rubric Judge** requiring `>= 19/25`, `novelty >= 3`, `pillar_alignment >= 3`, and zero Skeptic veto) against the live Codebase Inventory and `adopted/` / `rejected/` specs.
+  - Saves each winner as a standalone downloadable spec (`improvements/proposals/IMP-XXX-<slug>.md`) that any user can cherry-pick and apply via `bun run evolve apply IMP-XXX`.
+- **Flow 2 — Configurable Post-Run Self-Improvement (`factory.self_improve` / `bun run evolve from-run`):**
+  - Off by default (`factory.self_improve.enabled: false`). When enabled, evaluates a **`$0.00` friction gate** after every Factory run (`BLOCKED`/`STALLED`/`ENVIRONMENT_FAILURE` or `fixCycles >= min_fix_cycles`); healthy runs skip at `$0.00`.
+  - Analyzes **run telemetry only** (never searches the internet), filters out one-off Data Product bugs (`scope: "product_bug"`), and emits systemic Harness/Loop/Graph framework specs.
+- **Hard Safety Invariants:**
+  - Every `evolve apply` runs inside an **isolated git worktree** (`sdd/evolve-IMP-XXX-<slug>`), sets `SDD_SELF_IMPROVE_DEPTH=1` (preventing recursion), runs `checkAntiGuardrailWeakening()` (blocks deleting tests/evals or weakening secret scanner / constitution rules) + `bun run check:all && bun run secrets:check` + cross-vendor review, and opens a **Draft PR** for human merge (**never auto-merges to `main`**).
+
+```bash
+bun run evolve scout -- --driver claude-cli --skeptic-driver codex-cli [--web]
+bun run evolve from-run -- --driver claude-cli --skeptic-driver codex-cli [--apply]
+bun run evolve list
+bun run evolve show IMP-000
+bun run evolve apply IMP-001 -- --driver claude-cli --skeptic-driver codex-cli
+bun run evolve reject IMP-001 -- --reason "Already solved by deterministic hook"
+```
+
 ---
 
 ## 11. Golden Rules Before Committing Customizations

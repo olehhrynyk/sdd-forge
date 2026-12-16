@@ -128,5 +128,12 @@ export interface FactoryRunResult {
   stepsExecuted: number;
   totalUsage?: TokenUsage;
   pullRequest?: PullRequestRecord;
+  /** Optional post-run self-improvement report (when factory.self_improve.enabled or --self-improve is active) */
+  selfImprove?: {
+    skippedReason?: string;
+    winners: Array<{ id: string; title: string; totalScore: number; specPath: string }>;
+    arenaLogPath?: string;
+    draftPr?: { specId: string; branch: string; prId?: string; prUrl?: string; verified: boolean; error?: string };
+  };
   timeline: FactoryTimelineEntry[];
 }

@@ -157,6 +157,20 @@
             "offline": { "type": "boolean", "default": false }
           }
         },
+        "self_improve": {
+          "type": "object",
+          "description": "Opt-in post-run self-improvement & adversarial AI Arena (clean runs skip at $0.00; isolated Draft PR only)",
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "mode": { "type": "string", "enum": ["propose-only", "draft-pr"], "default": "draft-pr" },
+            "min_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 10, "default": 2 },
+            "trigger_on_statuses": { "type": "array", "items": { "type": "string" } },
+            "advocate_driver": { "type": "string", "enum": ["mock", "claude-cli", "codex-cli", "antigravity-cli", "openhands", "in-session"] },
+            "skeptic_driver": { "type": "string", "enum": ["mock", "claude-cli", "codex-cli", "antigravity-cli", "openhands", "in-session"] },
+            "min_arena_score": { "type": "integer", "minimum": 10, "maximum": 25, "default": 19 },
+            "max_proposals_per_run": { "type": "integer", "minimum": 1, "maximum": 5, "default": 2 }
+          }
+        },
         "budgets": {
           "type": "object",
           "properties": {

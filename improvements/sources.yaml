@@ -1,0 +1,48 @@
+# Curated External Sources for Flow 1 (`bun run evolve scout`)
+# Add GitHub repos (`kind: github`), engineering blogs/URLs (`kind: url`), or local notes (`kind: local`).
+# X/Twitter threads cannot be reliably scraped unauthenticated — drop notes/links into `improvements/inbox/`
+# or pass `--web` to let the Advocate CLI search public discussions.
+version: 1
+
+sources:
+  - id: "poteto-noodle"
+    kind: "github"
+    repo: "poteto/noodle"
+    focus: "Autonomous agent orchestration, harness loops, evaluation & self-healing workflows"
+    enabled: true
+
+  - id: "obra-superpowers"
+    kind: "github"
+    repo: "obra/superpowers"
+    focus: "Structured agent skills, TDD discipline, planning & verification workflows"
+    enabled: true
+
+  - id: "anthropics-skills"
+    kind: "github"
+    repo: "anthropics/skills"
+    focus: "Official skill design patterns, progressive disclosure, and eval benchmarks"
+    enabled: true
+
+  - id: "vercel-agent-skills"
+    kind: "github"
+    repo: "vercel-labs/agent-skills"
+    focus: "Composable engineering skills and review/verification heuristics"
+    enabled: true
+
+  - id: "mattpocock-skills"
+    kind: "github"
+    repo: "mattpocock/skills"
+    focus: "Domain modeling, grilling, spec-driven vertical slicing, and bug diagnosis"
+    enabled: true
+
+  - id: "anthropic-engineering"
+    kind: "url"
+    url: "https://www.anthropic.com/engineering"
+    focus: "Building effective agents, multi-agent systems, context engineering, and evals"
+    enabled: true
+
+  - id: "openai-codex-engineering"
+    kind: "url"
+    url: "https://openai.com/index/"
+    focus: "Harness engineering, Codex sandboxes, and verification loops"
+    enabled: true

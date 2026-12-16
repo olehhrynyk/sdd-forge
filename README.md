@@ -105,6 +105,7 @@ bun run factory fuzz      # 8-probe adversarial Data Product fuzz suite + REGRES
 bun run factory garden    # Structural code-gardening health audit (0-100 score; pass `-- --emit-plan` for reviewable draft tasks)
 bun run factory retro     # Operational retro: Harness/Loop/Graph layer attribution, re-read/cache token audit, schedule health (`-- --emit-constraints` for Stage 7 YAML proposals)
 bun run skills list       # Product-scoped skills & opt-in Skill Scout (`skills scout [--apply]`, `skills add <path|repo/skill>`, `skills promote <name>`, `skills check`)
+bun run evolve list       # Self-Improvement & AI Arena (`evolve scout [--web]`, `evolve from-run`, `evolve apply IMP-XXX`, `evolve reject IMP-XXX`)
 bun run secrets:check     # gitleaks-first staged secret scanner (plus zero-dep fallback & Git pre-commit hook)
 bun src/cli.ts check --stage <explainer|interviewer|spec|planner|code|review> # Mechanical stage, secret, ODPS/ODCS & SQL/DDL gatekeeper
 bun src/cli.ts slice --task <T-01> # Emit task-scoped REQ-* spec slice for low-token implementation
@@ -115,7 +116,7 @@ bun run report            # Generate ADRs, Solution Architecture, & Markdown/HTM
 bun run estimate          # Pre-flight token & USD cost estimate (--driver claude-cli|codex-cli|antigravity-cli|openhands --preset demo|prod)
 bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, agy, openhands, codegraph, docker)
 bun run validate          # Validate schemas, SKILL.md frontmatter, adapter contracts, and active project refs
-bun test                  # Run full test suite (170 tests: compiler, ODPS/ODCS, SQL/DDL, secrets, drivers, reliability, operations, fuzz, skill scout)
+bun test                  # Run full test suite (174 tests: compiler, ODPS/ODCS, SQL/DDL, secrets, drivers, reliability, operations, fuzz, skill scout, evolve arena)
 bun run evals             # Run 5-tier offline eval suite (96 evals: routing, guardrails, parity, anti-slop, resilience & precision/recall)
 bun run evals:report      # Run 5-tier evals and emit structured evals/last-report.json scorecard
 bun run evals:live        # (Opt-in) Run live LLM behavioral pressure evals with Promptfoo (evals/promptfoo.yaml)
@@ -153,6 +154,7 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 │   ├── 07-developer-customization-guide.md # Developer How-To Guide: adopt, customize, build Domain Skill Packs & plug in extensions
 │   └── DEMO-FLOW.md
 ├── infra/kestra-openhands/              # Opt-in self-hosted Kestra + OpenHands Docker Compose stack (local stays default)
+├── improvements/                        # Curated downloadable improvement specs (`proposals/`, `adopted/`, `rejected/`, `inbox/`, `sources.yaml`, `arena-runs/`)
 ├── schemas/                             # JSON Schemas for config, context, skills, tools, upstream, ODPS 4.0, & ODCS v3.1
 ├── .sdd/                                # Framework-level workspace config (workspace.yaml active project + upstream.yaml pins)
 ├── skills/
@@ -167,7 +169,7 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 │   ├── runtimes/                        # claude-code.yaml, codex.yaml, antigravity.yaml (GEMINI.md + .agent/)
 │   └── spec-engines/                    # openspec.yaml, github-speckit.yaml, kiro.yaml
 ├── src/                                 # Zero-dependency Bun/TS compiler, sync, upstream, gatekeeper, secret/SQL checks, slicer, DAG, reliability & operations
-├── tests/                               # 32 test suites (170 tests) + tests/fixtures/starter-project/ isolated reference fixture
+├── tests/                               # 33 test suites (174 tests) + tests/fixtures/starter-project/ isolated reference fixture
 ├── evals/                               # 5-tier offline eval suite (96 evals) + opt-in Promptfoo live LLM pressure evals (promptfoo.yaml)
 ├── .github/workflows/ci.yml             # Automated GitHub Actions CI (check:all, gitleaks, fuzz, garden + manual live Promptfoo dispatch)
 ├── data-products/

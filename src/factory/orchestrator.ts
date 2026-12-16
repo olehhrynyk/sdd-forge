@@ -4,6 +4,7 @@ import { generateSolutionArchitectureDoc, syncAdrsFromContext } from "../archite
 import { compileProject } from "../compiler.ts";
 import { refreshContextGraph } from "../context-graph.ts";
 import { sumTokenUsages } from "../cost-tracker.ts";
+import { runPostRunSelfImprove } from "../evolve.ts";
 import { evaluateStageGate, type GatekeeperStage } from "../gatekeeper.ts";
 import { loadProject } from "../loader.ts";
 import { runSkillScout } from "../skill-scout.ts";
@@ -90,6 +91,8 @@ export interface RunFactoryOptions {
   scoutSkills?: boolean;
   /** Optional override for Skill Scout hook stage ("post_discovery" | "post_requirements" | "pre_implementation") */
   skillScoutHook?: SkillScoutHookStage;
+  /** Opt-in: trigger post-run self-improvement Arena if friction threshold is crossed (clean runs skip at $0.00) */
+  selfImprove?: boolean;
   /** Optional live progress callback invoked as each worker starts/finishes */
   onEvent?: (message: string) => void;
 }
@@ -185,6 +188,7 @@ function saveFactoryTimeline(
 function resolveWorkerPreamble(rootDir: string): string {
   if (fs.existsSync(path.join(rootDir, ".claude/worker.md"))) return ".claude/worker.md";
   if (fs.existsSync(path.join(rootDir, ".agents/worker.md"))) return ".agents/worker.md";
+  if (fs.existsSync(path.join(rootDir, ".agent/worker.md"))) return ".agent/worker.md";
   return ".sdd/constitution.md";
 }
 
@@ -231,6 +235,37 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
       });
     } catch {
       // Never fail a completed Factory run because of auxiliary run-log I/O
+    }
+
+    // Optional Flow 2: Post-Run Self-Improvement Arena (off by default; clean runs exit at $0.00; recursion-guarded)
+    if (process.env.SDD_SELF_IMPROVE_DEPTH !== "1") {
+      try {
+        const rootDir = path.resolve(options.rootDir);
+        const postProj = loadProject(rootDir, options.initiativeId ? { initiativeId: options.initiativeId } : undefined);
+        const siEnabled = options.selfImprove ?? Boolean(postProj.config.factory?.self_improve?.enabled);
+        if (siEnabled) {
+          const siRes = await runPostRunSelfImprove({
+            projectRoot: rootDir,
+            initiativeId: options.initiativeId,
+            runResult: result,
+            driverId: options.driverId,
+            advocateDriver: options.driver,
+            skepticDriver: options.roleDriverInstances?.stage_reviewer,
+            mockHandler: options.mockHandler,
+            onEvent: options.onEvent,
+          });
+          result.selfImprove = {
+            skippedReason: siRes.skippedReason,
+            winners: siRes.winners.map(({ id, title, totalScore, specPath }) => ({ id, title, totalScore, specPath })),
+            arenaLogPath: siRes.arenaLogPath,
+            draftPr: siRes.draftPr,
+          };
+        }
+      } catch (err) {
+        options.onEvent?.(
+          `[SELF-IMPROVE] Warning: post-run self-improvement failed safely: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
   }
   return result;

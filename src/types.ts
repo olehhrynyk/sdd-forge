@@ -124,6 +124,27 @@ export interface ProductSkillsLock {
   skills: Record<string, ProductSkillLockEntry>;
 }
 
+export type SelfImproveMode = "propose-only" | "draft-pr";
+
+export interface SelfImproveConfig {
+  /** Opt-in: false by default. Runs post-run self-improvement analysis when friction threshold is crossed. */
+  enabled?: boolean;
+  /** How far automation goes for winning specs: "propose-only" | "draft-pr" (never auto-merges to main). */
+  mode?: SelfImproveMode;
+  /** Minimum fix cycles on a run before post-run self-improvement triggers (default: 2; clean runs exit at $0.00). */
+  min_fix_cycles?: number;
+  /** Terminal run statuses that always trigger post-run analysis (default: ["BLOCKED", "STALLED", "ENVIRONMENT_FAILURE"]). */
+  trigger_on_statuses?: string[];
+  /** Primary driver for the Arena Advocate role (defaults to factory.driver). */
+  advocate_driver?: FactoryDriverId;
+  /** Cross-vendor driver for the Arena Skeptic role (auto-falls back to advocate if only 1 driver is configured). */
+  skeptic_driver?: FactoryDriverId;
+  /** Minimum Arena rubric score out of 25 required to publish a proposal (default: 19). */
+  min_arena_score?: number;
+  /** Maximum proposals emitted per Arena run (default: 2). */
+  max_proposals_per_run?: number;
+}
+
 export interface SddConfig {
   version: string;
   project: {
@@ -193,6 +214,8 @@ export interface SddConfig {
     verifier_fallback_driver?: FactoryDriverId;
     /** Opt-in product-scoped Skill Scout (discovers, safety-scans, deduplicates, and SHA-pins tech-stack skills) */
     skill_scout?: SkillScoutConfig;
+    /** Opt-in post-run self-improvement & AI Arena configuration (clean runs skip at $0.00; never auto-merges to main) */
+    self_improve?: SelfImproveConfig;
     /** Pluggable VCS / Pull Request workflow (change=branch+PR, review=PR comment, approve=PR merge) */
     vcs?: VcsConfig;
     budgets?: {

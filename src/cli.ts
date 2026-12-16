@@ -11,6 +11,15 @@ import {
   verifyProductSkillsLock,
 } from "./skill-scout.ts";
 import {
+  applyImprovementSpec,
+  findFrameworkRoot,
+  listImprovementSpecs,
+  readImprovementSpec,
+  rejectImprovementSpec,
+  runEvolutionScout,
+  runPostRunSelfImprove,
+} from "./evolve.ts";
+import {
   checkProjectHealth,
   compileProject,
   resolveSelectedStack,
@@ -132,6 +141,7 @@ Usage:
   bun src/cli.ts factory status [--initiative <id>] [--autonomous] [--review-phases] [--qa-mode <direct|human|agent-then-human>] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
+  bun src/cli.ts evolve [scout [--web] [--offline] [--driver <id>] [--skeptic-driver <id>] [--apply] | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | list | show <IMP-XXX> | apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-XXX> --reason "<why>"] [--root <dir>]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
   bun src/cli.ts estimate [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--root <dir>]
   bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
@@ -633,6 +643,7 @@ async function main() {
           typeof flags["scout-hook"] === "string"
             ? (flags["scout-hook"] as "post_discovery" | "post_requirements" | "pre_implementation")
             : undefined,
+        selfImprove: Boolean(flags["self-improve"]) ? true : undefined,
         workerTimeoutMs: timeoutSec ? Math.round(timeoutSec * 1000) : undefined,
         dryRun,
         enforceStageGatekeepers: !Boolean(flags["skip-gatekeepers"]),
@@ -1013,6 +1024,165 @@ async function main() {
     }
 
     console.error(`Unknown skills subcommand: '${action}'. Use 'list', 'scout', 'add', 'promote', or 'check'.`);
+    process.exit(1);
+  }
+
+  if (command === "evolve") {
+    const action = subcommand ?? "list";
+    const fwRoot = findFrameworkRoot(rootDir);
+
+    if (action === "list") {
+      const specs = listImprovementSpecs(fwRoot);
+      if (specs.length === 0) {
+        console.log("No improvement specs found under improvements/. Run `bun run evolve scout` or `bun run evolve from-run`.");
+        return;
+      }
+      console.log(`SDD Forge Improvement Specs (${specs.length} total):`);
+      for (const bucket of ["proposals", "adopted", "rejected"] as const) {
+        const items = specs.filter((s) => s.bucket === bucket);
+        if (items.length === 0) continue;
+        console.log(`\n  [${bucket.toUpperCase()}] (${items.length}):`);
+        for (const s of items) {
+          const scorePart = s.arenaScore > 0 ? ` | Arena ${s.arenaScore}/25` : "";
+          const rejPart = s.rejectedReason ? ` | Reason: ${s.rejectedReason}` : "";
+          console.log(`    - ${s.id} [${s.layer}/${s.origin}${scorePart}]: ${s.title} (${s.filePath})${rejPart}`);
+        }
+      }
+      return;
+    }
+
+    if (action === "show") {
+      const target = positionals[2];
+      if (!target) {
+        console.error("Usage: bun src/cli.ts evolve show <IMP-XXX | slug>");
+        process.exit(1);
+      }
+      const found = readImprovementSpec(fwRoot, target);
+      if (!found) {
+        console.error(`Improvement spec '${target}' not found under improvements/.`);
+        process.exit(1);
+      }
+      console.log(found.content);
+      return;
+    }
+
+    if (action === "reject") {
+      const target = positionals[2];
+      const reason = typeof flags.reason === "string" ? flags.reason : "";
+      if (!target || !reason) {
+        console.error('Usage: bun src/cli.ts evolve reject <IMP-XXX> --reason "<why>"');
+        process.exit(1);
+      }
+      const moved = rejectImprovementSpec(fwRoot, target, reason);
+      console.log(`Moved ${moved.id} -> ${moved.filePath} (reason: ${reason})`);
+      return;
+    }
+
+    if (action === "scout") {
+      const drv = (typeof flags.driver === "string" ? flags.driver : "claude-cli") as FactoryDriverId;
+      const skDrv = (typeof flags["skeptic-driver"] === "string" ? flags["skeptic-driver"] : drv) as FactoryDriverId;
+      const res = await runEvolutionScout({
+        frameworkRoot: fwRoot,
+        driverId: drv,
+        skepticDriverId: skDrv,
+        sourcesPath: typeof flags.sources === "string" ? flags.sources : undefined,
+        web: Boolean(flags.web),
+        offline: Boolean(flags.offline),
+        minScore: typeof flags["min-score"] === "string" ? Number(flags["min-score"]) : undefined,
+        maxProposals: typeof flags["max-proposals"] === "string" ? Number(flags["max-proposals"]) : undefined,
+        applyTop: Boolean(flags.apply),
+        vcsProvider: typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : undefined,
+        onEvent: (m) => console.log(m),
+      });
+      console.log(
+        `\nArena Scout Complete (Advocate=${res.advocateDriver}, Skeptic=${res.skepticDriver}, evaluated=${res.candidatesEvaluated}):`,
+      );
+      if (res.winners.length === 0) {
+        console.log("  Winners : none cleared the Arena threshold (no hype/bloat promoted).");
+      } else {
+        console.log(`  Winners (${res.winners.length}):`);
+        for (const w of res.winners) {
+          console.log(`    - ${w.id} (${w.totalScore}/25): ${w.title} -> ${w.specPath}`);
+          console.log(`      Apply selectively: bun run evolve apply ${w.id}`);
+        }
+      }
+      if (res.rejected.length > 0) {
+        console.log(`  Filtered out (${res.rejected.length}):`);
+        for (const r of res.rejected) {
+          console.log(`    - ${r.slug} (${r.totalScore}/25): ${r.reasons.join("; ")}`);
+        }
+      }
+      if (res.arenaLogPath) console.log(`  Arena Log: ${res.arenaLogPath}`);
+      if (res.draftPr) {
+        console.log(
+          `  Draft PR : ${res.draftPr.prId ?? "(none)"} on branch '${res.draftPr.branch}' (verified=${res.draftPr.verified}${res.draftPr.error ? `, error=${res.draftPr.error}` : ""})`,
+        );
+      }
+      return;
+    }
+
+    if (action === "from-run") {
+      const drv = typeof flags.driver === "string" ? (flags.driver as FactoryDriverId) : undefined;
+      const skDrv = typeof flags["skeptic-driver"] === "string" ? (flags["skeptic-driver"] as FactoryDriverId) : undefined;
+      const res = await runPostRunSelfImprove({
+        projectRoot: rootDir,
+        frameworkRoot: fwRoot,
+        initiativeId,
+        driverId: drv,
+        skepticDriverId: skDrv,
+        apply: Boolean(flags.apply),
+        vcsProvider: typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : undefined,
+        onEvent: (m) => console.log(m),
+      });
+      if (res.skippedReason) {
+        console.log(`Post-Run Self-Improve skipped (${res.skippedReason}) — $0.00 spent.`);
+        return;
+      }
+      console.log(
+        `\nPost-Run Arena Complete (Advocate=${res.advocateDriver}, Skeptic=${res.skepticDriver}, evaluated=${res.candidatesEvaluated}):`,
+      );
+      if (res.winners.length === 0) {
+        console.log("  Systemic Winners: none (friction was product-specific or below Arena threshold).");
+      } else {
+        for (const w of res.winners) {
+          console.log(`  - ${w.id} (${w.totalScore}/25): ${w.title} -> ${w.specPath}`);
+        }
+      }
+      if (res.draftPr) {
+        console.log(
+          `  Draft PR: ${res.draftPr.prId ?? "(none)"} on branch '${res.draftPr.branch}' (verified=${res.draftPr.verified}${res.draftPr.error ? `, error=${res.draftPr.error}` : ""})`,
+        );
+      }
+      return;
+    }
+
+    if (action === "apply") {
+      const target = positionals[2];
+      if (!target) {
+        console.error("Usage: bun src/cli.ts evolve apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs local-git|github|gitlab]");
+        process.exit(1);
+      }
+      const drv = (typeof flags.driver === "string" ? flags.driver : "claude-cli") as FactoryDriverId;
+      const skDrv = (typeof flags["skeptic-driver"] === "string" ? flags["skeptic-driver"] : drv) as FactoryDriverId;
+      const res = await applyImprovementSpec({
+        frameworkRoot: fwRoot,
+        specId: target,
+        driverId: drv,
+        skepticDriverId: skDrv,
+        vcsProvider: typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : "local-git",
+        allowGuardrailEdit: Boolean(flags["allow-guardrail-edit"]),
+        onEvent: (m) => console.log(m),
+      });
+      if (!res.ok) {
+        console.error(`FAIL: Could not apply ${res.specId} on branch '${res.branch}': ${res.error ?? res.summary}`);
+        process.exit(1);
+      }
+      console.log(`PASS: ${res.summary}`);
+      if (res.pr?.url) console.log(`Draft PR: ${res.pr.url} (human review & merge required — never auto-merged to main)`);
+      return;
+    }
+
+    console.error(`Unknown evolve subcommand: '${action}'. Use 'scout', 'from-run', 'list', 'show', 'apply', or 'reject'.`);
     process.exit(1);
   }
 

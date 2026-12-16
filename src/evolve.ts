@@ -1,0 +1,1361 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createDriver, type MockWorkerHandler } from "./factory/drivers/index.ts";
+import { buildFactoryRetro, type FactoryRetroReport } from "./factory/reliability.ts";
+import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver } from "./factory/types.ts";
+import { createVcsAdapter, type VcsAdapter } from "./factory/vcs/index.ts";
+import { loadProject } from "./loader.ts";
+import type { FactoryDriverId, LoadedProject, PullRequestRecord, SelfImproveConfig, VcsProviderId } from "./types.ts";
+
+export interface ArenaRubricScores {
+  real_impact: number;
+  novelty_vs_codebase: number;
+  simplicity_fit: number;
+  pillar_alignment: number;
+  evidence_strength: number;
+}
+
+export interface ArenaCandidatePitch {
+  title: string;
+  slug: string;
+  scope: "framework" | "product_bug";
+  layer: "Harness" | "Loop" | "Graph";
+  problem: string;
+  evidence: string;
+  sources: string[];
+  design: string;
+  files_to_touch: string[];
+  acceptance_criteria: string[];
+  test_plan: string[];
+  doc_updates: string[];
+  scores: ArenaRubricScores;
+}
+
+export interface ArenaSkepticReview {
+  candidate_slug: string;
+  veto: boolean;
+  veto_reason?: "already_implemented" | "product_specific_bug" | "excessive_complexity" | "violates_pillars" | "low_evidence";
+  critique: string;
+  scores: ArenaRubricScores;
+}
+
+export interface ScoredArenaCandidate {
+  pitch: ArenaCandidatePitch;
+  skeptic: ArenaSkepticReview;
+  blendedScores: ArenaRubricScores;
+  totalScore: number;
+  passed: boolean;
+  rejectReasons: string[];
+}
+
+export interface FrictionEvaluation {
+  shouldTrigger: boolean;
+  reasons: string[];
+  status: string;
+  fixCycles: number;
+  sandboxFallbacks: number;
+  recurringHotspots: Array<{ key: string; count: number; layer: string; sample: string }>;
+}
+
+export interface ImprovementSpecSummary {
+  id: string;
+  slug: string;
+  title: string;
+  bucket: "proposals" | "adopted" | "rejected";
+  status: string;
+  origin: string;
+  layer: string;
+  arenaScore: number;
+  filePath: string;
+  rejectedReason?: string;
+}
+
+export interface EvolutionRunResult {
+  flow: "external-scout" | "post-run";
+  skippedReason?: "recursion_guard" | "clean_run" | "disabled";
+  friction?: FrictionEvaluation;
+  advocateDriver: FactoryDriverId;
+  skepticDriver: FactoryDriverId;
+  candidatesEvaluated: number;
+  winners: Array<{
+    id: string;
+    slug: string;
+    title: string;
+    totalScore: number;
+    specPath: string;
+  }>;
+  rejected: Array<{
+    slug: string;
+    title: string;
+    totalScore: number;
+    reasons: string[];
+  }>;
+  arenaLogPath?: string;
+  draftPr?: {
+    specId: string;
+    branch: string;
+    prId?: string;
+    prUrl?: string;
+    verified: boolean;
+    error?: string;
+  };
+}
+
+export interface GuardrailCheckResult {
+  ok: boolean;
+  violations: string[];
+}
+
+export interface ApplySpecResult {
+  ok: boolean;
+  specId: string;
+  branch: string;
+  commitSha?: string;
+  pr?: PullRequestRecord;
+  guardrailCheck: GuardrailCheckResult;
+  verificationPassed: boolean;
+  reviewerPassed: boolean;
+  summary: string;
+  error?: string;
+}
+
+export interface CuratedSourceEntry {
+  id: string;
+  kind: "github" | "url" | "local";
+  repo?: string;
+  url?: string;
+  path?: string;
+  focus?: string;
+  enabled?: boolean;
+}
+
+function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
+  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  return {
+    ok: proc.exitCode === 0,
+    stdout: new TextDecoder().decode(proc.stdout).trim(),
+    stderr: new TextDecoder().decode(proc.stderr).trim(),
+  };
+}
+
+export function findFrameworkRoot(startDir: string): string {
+  let cur = path.resolve(startDir);
+  for (let depth = 0; depth <= 6; depth++) {
+    if (
+      fs.existsSync(path.join(cur, "src")) &&
+      (fs.existsSync(path.join(cur, "improvements")) || fs.existsSync(path.join(cur, "skills/core")))
+    ) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return path.resolve(startDir);
+}
+
+function slugify(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+}
+
+function clampScore(val: unknown): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(5, Math.round(n * 10) / 10));
+}
+
+/**
+ * Deterministic Rubric Judge (Role 3 of the Adversarial Arena).
+ * Conservatively weights Skeptic (60%) vs Advocate (40%) to filter hype & bloat.
+ */
+export function scoreArenaCandidate(
+  pitch: ArenaCandidatePitch,
+  skeptic: ArenaSkepticReview,
+  opts?: { minScore?: number; requireFrameworkScope?: boolean },
+): ScoredArenaCandidate {
+  const minScore = opts?.minScore ?? 19;
+  const requireFrameworkScope = opts?.requireFrameworkScope ?? true;
+
+  const blend = (a: number, s: number) => Math.round((clampScore(a) * 0.4 + clampScore(s) * 0.6) * 10) / 10;
+  const blendedScores: ArenaRubricScores = {
+    real_impact: blend(pitch.scores.real_impact, skeptic.scores.real_impact),
+    novelty_vs_codebase: blend(pitch.scores.novelty_vs_codebase, skeptic.scores.novelty_vs_codebase),
+    simplicity_fit: blend(pitch.scores.simplicity_fit, skeptic.scores.simplicity_fit),
+    pillar_alignment: blend(pitch.scores.pillar_alignment, skeptic.scores.pillar_alignment),
+    evidence_strength: blend(pitch.scores.evidence_strength, skeptic.scores.evidence_strength),
+  };
+
+  const totalScore =
+    Math.round(
+      (blendedScores.real_impact +
+        blendedScores.novelty_vs_codebase +
+        blendedScores.simplicity_fit +
+        blendedScores.pillar_alignment +
+        blendedScores.evidence_strength) *
+        10,
+    ) / 10;
+
+  const rejectReasons: string[] = [];
+  if (requireFrameworkScope && pitch.scope === "product_bug") {
+    rejectReasons.push("Classified as one-off Data Product bug (not a systemic framework improvement)");
+  }
+  if (skeptic.veto) {
+    rejectReasons.push(`Skeptic veto [${skeptic.veto_reason ?? "rejected"}]: ${skeptic.critique}`);
+  }
+  if (totalScore < minScore) {
+    rejectReasons.push(`Arena score ${totalScore}/25 below threshold ${minScore}/25`);
+  }
+  if (blendedScores.novelty_vs_codebase < 3) {
+    rejectReasons.push(`Novelty score ${blendedScores.novelty_vs_codebase}/5 below minimum 3/5 (likely overlaps existing codebase)`);
+  }
+  if (blendedScores.pillar_alignment < 3) {
+    rejectReasons.push(`Pillar alignment ${blendedScores.pillar_alignment}/5 below minimum 3/5`);
+  }
+
+  return {
+    pitch,
+    skeptic,
+    blendedScores,
+    totalScore,
+    passed: rejectReasons.length === 0,
+    rejectReasons,
+  };
+}
+
+function parseFrontmatterBlock(content: string): Record<string, unknown> {
+  const m = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!m) return {};
+  try {
+    return (Bun.YAML.parse(m[1]) as Record<string, unknown>) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Lists all curated improvement specs across proposals/, adopted/, and rejected/.
+ */
+export function listImprovementSpecs(frameworkRoot: string): ImprovementSpecSummary[] {
+  const buckets: Array<"proposals" | "adopted" | "rejected"> = ["proposals", "adopted", "rejected"];
+  const out: ImprovementSpecSummary[] = [];
+
+  for (const bucket of buckets) {
+    const dir = path.join(frameworkRoot, "improvements", bucket);
+    if (!fs.existsSync(dir)) continue;
+    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".md")).sort()) {
+      const full = path.join(dir, file);
+      const raw = fs.readFileSync(full, "utf8");
+      const fm = parseFrontmatterBlock(raw);
+      const idMatch = file.match(/^(IMP-\d+)/i);
+      out.push({
+        id: String(fm.id ?? idMatch?.[1] ?? file.replace(/\.md$/, "")),
+        slug: String(fm.slug ?? file.replace(/^IMP-\d+-/i, "").replace(/\.md$/, "")),
+        title: String(fm.title ?? file.replace(/\.md$/, "")),
+        bucket,
+        status: String(fm.status ?? bucket),
+        origin: String(fm.origin ?? "unknown"),
+        layer: String(fm.layer ?? "Loop"),
+        arenaScore: Number(fm.arena_score ?? 0),
+        filePath: path.relative(frameworkRoot, full).replaceAll(path.sep, "/"),
+        rejectedReason: fm.rejected_reason ? String(fm.rejected_reason) : undefined,
+      });
+    }
+  }
+  return out;
+}
+
+export function findImprovementSpec(frameworkRoot: string, idOrSlug: string): ImprovementSpecSummary | null {
+  const needle = idOrSlug.trim().toLowerCase();
+  const all = listImprovementSpecs(frameworkRoot);
+  return (
+    all.find((s) => s.id.toLowerCase() === needle) ??
+    all.find((s) => s.slug.toLowerCase() === needle) ??
+    all.find((s) => path.basename(s.filePath, ".md").toLowerCase() === needle) ??
+    null
+  );
+}
+
+export function readImprovementSpec(frameworkRoot: string, idOrSlug: string): { summary: ImprovementSpecSummary; content: string } | null {
+  const summary = findImprovementSpec(frameworkRoot, idOrSlug);
+  if (!summary) return null;
+  const full = path.join(frameworkRoot, summary.filePath);
+  return { summary, content: fs.readFileSync(full, "utf8") };
+}
+
+export function rejectImprovementSpec(frameworkRoot: string, idOrSlug: string, reason: string): ImprovementSpecSummary {
+  const found = findImprovementSpec(frameworkRoot, idOrSlug);
+  if (!found) {
+    throw new Error(`Improvement spec '${idOrSlug}' not found under improvements/.`);
+  }
+  const srcFull = path.join(frameworkRoot, found.filePath);
+  const raw = fs.readFileSync(srcFull, "utf8");
+  const updated = raw.replace(/^status:\s*.*$/m, "status: rejected").replace(/^---\r?\n/, `---\nrejected_reason: ${JSON.stringify(reason)}\n`);
+  const rejDir = path.join(frameworkRoot, "improvements/rejected");
+  fs.mkdirSync(rejDir, { recursive: true });
+  const destFull = path.join(rejDir, path.basename(srcFull));
+  fs.writeFileSync(destFull, updated, "utf8");
+  if (srcFull !== destFull && fs.existsSync(srcFull)) {
+    fs.rmSync(srcFull);
+  }
+  return {
+    ...found,
+    bucket: "rejected",
+    status: "rejected",
+    filePath: path.relative(frameworkRoot, destFull).replaceAll(path.sep, "/"),
+    rejectedReason: reason,
+  };
+}
+
+function nextImprovementId(frameworkRoot: string): string {
+  const all = listImprovementSpecs(frameworkRoot);
+  let maxNum = 0;
+  for (const s of all) {
+    const m = s.id.match(/^IMP-(\d+)$/i);
+    if (m) maxNum = Math.max(maxNum, Number(m[1]));
+  }
+  return `IMP-${String(maxNum + 1).padStart(3, "0")}`;
+}
+
+/**
+ * Builds a compact capability inventory of the current SDD Forge codebase plus adopted/rejected specs
+ * so the Arena Advocate & Skeptic never re-propose already-implemented or previously rejected features.
+ */
+export function buildCodebaseInventory(frameworkRoot: string): string {
+  const listDirFiles = (rel: string): string[] => {
+    const full = path.join(frameworkRoot, rel);
+    if (!fs.existsSync(full)) return [];
+    const out: string[] = [];
+    const walk = (cur: string, depth: number) => {
+      if (depth > 2) return;
+      for (const e of fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (e.name.startsWith(".")) continue;
+        const p = path.join(cur, e.name);
+        if (e.isDirectory()) walk(p, depth + 1);
+        else out.push(path.relative(frameworkRoot, p).replaceAll(path.sep, "/"));
+      }
+    };
+    walk(full, 0);
+    return out;
+  };
+
+  const srcFiles = listDirFiles("src");
+  const coreSkills = fs.existsSync(path.join(frameworkRoot, "skills/core"))
+    ? fs.readdirSync(path.join(frameworkRoot, "skills/core")).sort()
+    : [];
+  const packs = fs.existsSync(path.join(frameworkRoot, "skills/packs"))
+    ? fs.readdirSync(path.join(frameworkRoot, "skills/packs")).sort()
+    : [];
+  const runtimes = listDirFiles("adapters/runtimes");
+  const specs = listImprovementSpecs(frameworkRoot);
+
+  return [
+    `## Current SDD Forge Codebase Inventory`,
+    `- Core TypeScript modules (zero external npm deps): ${srcFiles.join(", ") || "(none)"}`,
+    `- Core skills: ${coreSkills.join(", ") || "(none)"}`,
+    `- Domain packs: ${packs.join(", ") || "(none)"}`,
+    `- Runtime adapters: ${runtimes.join(", ") || "(none)"}`,
+    `- Already adopted specs (DO NOT re-propose): ${specs.filter((s) => s.bucket === "adopted").map((s) => `${s.id}:${s.title}`).join("; ") || "none"}`,
+    `- Active proposals (DO NOT duplicate): ${specs.filter((s) => s.bucket === "proposals").map((s) => `${s.id}:${s.title}`).join("; ") || "none"}`,
+    `- Previously rejected specs (DO NOT re-propose unless radically new evidence): ${specs.filter((s) => s.bucket === "rejected").map((s) => `${s.id}:${s.title} (${s.rejectedReason ?? "rejected"})`).join("; ") || "none"}`,
+  ].join("\n");
+}
+
+/**
+ * $0.00 Deterministic Friction Gate for Flow 2 (Post-Run Self-Improvement).
+ * Returns `shouldTrigger: false` for healthy runs so zero LLM calls are made.
+ */
+export function evaluateRunFriction(
+  projectRoot: string,
+  project: LoadedProject,
+  runResult?: FactoryRunResult,
+  cfg?: SelfImproveConfig,
+): FrictionEvaluation {
+  const minFixCycles = cfg?.min_fix_cycles ?? 2;
+  const triggerStatuses = new Set(cfg?.trigger_on_statuses ?? ["BLOCKED", "STALLED", "ENVIRONMENT_FAILURE"]);
+
+  let status = runResult?.status ?? "UNKNOWN";
+  let fixCycles = runResult?.fixCyclesUsed ?? 0;
+  let timeline: FactoryTimelineEntry[] = runResult?.timeline ?? [];
+
+  if (!runResult) {
+    const timelinePath = path.join(projectRoot, ".sdd/audit/factory-timeline.json");
+    if (fs.existsSync(timelinePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(timelinePath, "utf8")) as { timeline?: FactoryTimelineEntry[] };
+        timeline = parsed.timeline ?? [];
+      } catch {
+        timeline = [];
+      }
+    }
+    const runsTsv = path.join(projectRoot, ".sdd/audit/factory-runs.tsv");
+    if (fs.existsSync(runsTsv)) {
+      const lines = fs.readFileSync(runsTsv, "utf8").trim().split(/\r?\n/).slice(1).filter(Boolean);
+      if (lines.length > 0) {
+        const cols = lines[lines.length - 1].split("\t");
+        if (cols[2]) status = cols[2];
+        if (cols[6]) fixCycles = Math.max(fixCycles, Number(cols[6]) || 0);
+      }
+    }
+    if (fixCycles === 0) {
+      fixCycles = timeline.filter((t) => /FIX/i.test(t.action)).length;
+    }
+  }
+
+  const sandboxFallbacks = timeline.filter((t) => t.action.includes("sandbox_fallback")).length;
+  const retro: FactoryRetroReport = buildFactoryRetro(projectRoot, project);
+  const recurringHotspots = (retro.failureHotspots ?? [])
+    .filter((h) => h.count >= 2)
+    .slice(0, 5)
+    .map((h) => ({ key: h.key, count: h.count, layer: h.layer, sample: h.sample }));
+
+  const reasons: string[] = [];
+  if (triggerStatuses.has(status)) {
+    reasons.push(`Run ended with friction status '${status}'`);
+  }
+  if (fixCycles >= minFixCycles) {
+    reasons.push(`Fix cycles (${fixCycles}) met or exceeded threshold (${minFixCycles})`);
+  }
+  if (sandboxFallbacks > 0) {
+    reasons.push(`Stage 6 hit ${sandboxFallbacks} sandbox network/socket fallback(s)`);
+  }
+  if (recurringHotspots.length > 0 && (fixCycles > 0 || triggerStatuses.has(status))) {
+    reasons.push(`Recurring multi-run hotspot(s): ${recurringHotspots.map((h) => `${h.key} (x${h.count})`).join(", ")}`);
+  }
+
+  return {
+    shouldTrigger: reasons.length > 0,
+    reasons,
+    status,
+    fixCycles,
+    sandboxFallbacks,
+    recurringHotspots,
+  };
+}
+
+/**
+ * Loads curated external sources (`improvements/sources.yaml`) and user-dropped notes (`improvements/inbox/`).
+ */
+export async function gatherExternalEvidence(
+  frameworkRoot: string,
+  opts?: { sourcesPath?: string; offline?: boolean; web?: boolean },
+): Promise<{
+  inboxItems: Array<{ file: string; content: string }>;
+  sourceDigests: Array<{ id: string; ref: string; focus: string; excerpt: string }>;
+  webSearchRequested: boolean;
+}> {
+  const inboxItems: Array<{ file: string; content: string }> = [];
+  const inboxDir = path.join(frameworkRoot, "improvements/inbox");
+  if (fs.existsSync(inboxDir)) {
+    for (const f of fs.readdirSync(inboxDir).sort()) {
+      if (f === ".gitkeep" || f.startsWith(".")) continue;
+      const full = path.join(inboxDir, f);
+      if (!fs.statSync(full).isFile()) continue;
+      inboxItems.push({
+        file: `improvements/inbox/${f}`,
+        content: fs.readFileSync(full, "utf8").slice(0, 8000),
+      });
+    }
+  }
+
+  const sourcesFile = opts?.sourcesPath
+    ? path.resolve(frameworkRoot, opts.sourcesPath)
+    : path.join(frameworkRoot, "improvements/sources.yaml");
+  const sourceDigests: Array<{ id: string; ref: string; focus: string; excerpt: string }> = [];
+
+  if (fs.existsSync(sourcesFile)) {
+    const parsed = Bun.YAML.parse(fs.readFileSync(sourcesFile, "utf8")) as { sources?: CuratedSourceEntry[] };
+    for (const src of parsed?.sources ?? []) {
+      if (src.enabled === false) continue;
+      if (src.kind === "local" && src.path) {
+        const localFull = path.resolve(frameworkRoot, src.path);
+        const excerpt = fs.existsSync(localFull) ? fs.readFileSync(localFull, "utf8").slice(0, 4000) : "(local file missing)";
+        sourceDigests.push({ id: src.id, ref: src.path, focus: src.focus ?? "", excerpt });
+        continue;
+      }
+      if (src.kind === "github" && src.repo) {
+        let excerpt = `(curated GitHub repo: https://github.com/${src.repo})`;
+        if (!opts?.offline) {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 6000);
+          try {
+            const headers: Record<string, string> = {
+              Accept: "application/vnd.github+json",
+              "User-Agent": "sdd-forge-evolve",
+            };
+            const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+            if (token) headers.Authorization = `Bearer ${token}`;
+            const resp = await fetch(`https://raw.githubusercontent.com/${src.repo}/HEAD/README.md`, {
+              headers,
+              signal: controller.signal,
+            });
+            if (resp.ok) {
+              excerpt = (await resp.text()).slice(0, 3500);
+            }
+          } catch {
+            // Graceful offline fallback
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+        sourceDigests.push({ id: src.id, ref: `github:${src.repo}`, focus: src.focus ?? "", excerpt });
+        continue;
+      }
+      if (src.kind === "url" && src.url) {
+        sourceDigests.push({
+          id: src.id,
+          ref: src.url,
+          focus: src.focus ?? "",
+          excerpt: `(curated reference URL: ${src.url})`,
+        });
+      }
+    }
+  }
+
+  return {
+    inboxItems,
+    sourceDigests,
+    webSearchRequested: Boolean(opts?.web),
+  };
+}
+
+function extractJsonPayload<T>(raw: string): T | null {
+  const fenced = raw.match(/```json\s*([\s\S]*?)```/i) ?? raw.match(/```\s*([\s\S]*?)```/);
+  const candidate = (fenced ? fenced[1] : raw).trim();
+  const startObj = candidate.indexOf("{");
+  const startArr = candidate.indexOf("[");
+  const start =
+    startObj === -1 ? startArr : startArr === -1 ? startObj : Math.min(startObj, startArr);
+  if (start === -1) return null;
+  const slice = candidate.slice(start);
+  try {
+    return JSON.parse(slice) as T;
+  } catch {
+    // Try trimming trailing commentary after last closing bracket
+    const lastEnd = Math.max(slice.lastIndexOf("}"), slice.lastIndexOf("]"));
+    if (lastEnd > 0) {
+      try {
+        return JSON.parse(slice.slice(0, lastEnd + 1)) as T;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+function writeImprovementSpecFile(
+  frameworkRoot: string,
+  id: string,
+  flow: "external-scout" | "post-run",
+  scored: ScoredArenaCandidate,
+  advocateDriver: string,
+  skepticDriver: string,
+): string {
+  const slug = slugify(scored.pitch.slug || scored.pitch.title);
+  const relPath = `improvements/proposals/${id}-${slug}.md`;
+  const full = path.join(frameworkRoot, relPath);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+
+  const b = scored.blendedScores;
+  const content = `---
+id: ${id}
+slug: ${slug}
+title: ${JSON.stringify(scored.pitch.title)}
+origin: ${flow}
+layer: ${scored.pitch.layer}
+status: proposed
+arena_score: ${scored.totalScore}
+max_score: 25
+advocate_driver: ${advocateDriver}
+skeptic_driver: ${skepticDriver}
+created_at: ${JSON.stringify(new Date().toISOString())}
+---
+
+# ${id}: ${scored.pitch.title}
+
+> **Standalone Downloadable SDD Forge Improvement Spec** — apply selectively with \`bun run evolve apply ${id}\` or reject with \`bun run evolve reject ${id} -- --reason "..."\`.
+
+## 1. Problem & Evidence
+${scored.pitch.problem}
+
+**Evidence:**
+${scored.pitch.evidence}
+
+**Sources / References:**
+${(scored.pitch.sources ?? []).map((s) => `- ${s}`).join("\n") || "- Internal run telemetry"}
+
+## 2. Adversarial AI Arena Scorecard (**${scored.totalScore} / 25 — PASSED**)
+- **Advocate (${advocateDriver}) vs. Skeptic (${skepticDriver})**
+- **Skeptic Critique:** ${scored.skeptic.critique}
+- **Skeptic Veto:** No
+
+| Rubric Axis | Advocate | Skeptic | Blended (40/60) |
+|---|---:|---:|---:|
+| Real Impact | ${scored.pitch.scores.real_impact}/5 | ${scored.skeptic.scores.real_impact}/5 | **${b.real_impact}/5** |
+| Novelty vs. Codebase | ${scored.pitch.scores.novelty_vs_codebase}/5 | ${scored.skeptic.scores.novelty_vs_codebase}/5 | **${b.novelty_vs_codebase}/5** |
+| Simplicity / Zero-Dep Fit | ${scored.pitch.scores.simplicity_fit}/5 | ${scored.skeptic.scores.simplicity_fit}/5 | **${b.simplicity_fit}/5** |
+| Alignment with 7 Pillars | ${scored.pitch.scores.pillar_alignment}/5 | ${scored.skeptic.scores.pillar_alignment}/5 | **${b.pillar_alignment}/5** |
+| Evidence Strength | ${scored.pitch.scores.evidence_strength}/5 | ${scored.skeptic.scores.evidence_strength}/5 | **${b.evidence_strength}/5** |
+| **Total** | | | **${scored.totalScore}/25** |
+
+## 3. Architecture & Design
+${scored.pitch.design}
+
+### Target Files & Seams
+${(scored.pitch.files_to_touch ?? []).map((f) => `- \`${f}\``).join("\n") || "- TBD during implementation"}
+
+## 4. Acceptance Criteria
+${(scored.pitch.acceptance_criteria ?? []).map((c) => `- [ ] ${c}`).join("\n") || "- [ ] Passes all existing and new tests"}
+
+## 5. Verification & Test Plan
+${(scored.pitch.test_plan ?? []).map((t) => `- ${t}`).join("\n") || "- Add unit tests under `tests/` and pass `bun run check:all && bun run secrets:check`"}
+
+## 6. Documentation Updates
+${(scored.pitch.doc_updates ?? []).map((d) => `- ${d}`).join("\n") || "- Update `docs/07-developer-customization-guide.md` and `README.md`"}
+`;
+  fs.writeFileSync(full, content, "utf8");
+  return relPath;
+}
+
+/**
+ * Runs the 3-Role Adversarial AI Arena (Advocate -> Cross-Vendor Skeptic -> Deterministic Rubric Judge).
+ */
+export async function runAdversarialArena(opts: {
+  frameworkRoot: string;
+  flow: "external-scout" | "post-run";
+  evidenceContext: string;
+  advocateDriverId: FactoryDriverId;
+  skepticDriverId: FactoryDriverId;
+  advocateDriver?: WorkerDriver;
+  skepticDriver?: WorkerDriver;
+  mockHandler?: MockWorkerHandler;
+  minScore?: number;
+  maxProposals?: number;
+  timeoutMs?: number;
+  onEvent?: (msg: string) => void;
+}): Promise<{
+  scored: ScoredArenaCandidate[];
+  winners: ScoredArenaCandidate[];
+  rejected: ScoredArenaCandidate[];
+  arenaLogPath: string;
+}> {
+  const minScore = opts.minScore ?? 19;
+  const maxProposals = opts.maxProposals ?? 2;
+  const timeoutMs = opts.timeoutMs ?? 300_000;
+  const inventory = buildCodebaseInventory(opts.frameworkRoot);
+  const advocate = opts.advocateDriver ?? createDriver(opts.advocateDriverId, opts.mockHandler);
+  const skeptic = opts.skepticDriver ?? createDriver(opts.skepticDriverId, opts.mockHandler);
+  const runId = `arena-${Date.now()}`;
+
+  opts.onEvent?.(`[ARENA] Role 1 (Advocate via ${advocate.id}): synthesizing concrete improvement candidates...`);
+  const advocateBrief: WorkerBrief = {
+    runId,
+    role: "evolve_advocate",
+    stage: `evolve:${opts.flow}:advocate`,
+    model: "reasoning",
+    effort: "high",
+    cwd: opts.frameworkRoot,
+    workerPreamblePath: ".claude/worker.md",
+    pointers: ["improvements/README.md", "improvements/sources.yaml"],
+    accessMode: "readonly",
+    timeoutMs,
+    objective: `You are Role 1 (Advocate) in SDD Forge's Adversarial Improvement Arena (flow=${opts.flow}).
+Propose AT MOST 5 high-impact, genuinely beneficial improvements to SDD Forge.
+STRICT RULES:
+- Never re-propose capabilities already listed in the Codebase Inventory or adopted/rejected lists.
+- Maintain zero external npm dependencies in framework core.
+- For post-run flow, set scope="product_bug" for one-off Data Product bugs and scope="framework" ONLY for systemic Harness/Loop/Graph framework improvements.
+- Return ONLY a fenced \`\`\`json\`\`\` block with {"candidates": [ { "title", "slug", "scope", "layer", "problem", "evidence", "sources": [], "design", "files_to_touch": [], "acceptance_criteria": [], "test_plan": [], "doc_updates": [], "scores": { "real_impact": 0-5, "novelty_vs_codebase": 0-5, "simplicity_fit": 0-5, "pillar_alignment": 0-5, "evidence_strength": 0-5 } } ]}.
+
+${inventory}
+
+${opts.evidenceContext}`,
+  };
+
+  const advRes = await advocate.dispatch(advocateBrief);
+  const advParsed = extractJsonPayload<{ candidates?: ArenaCandidatePitch[] } | ArenaCandidatePitch[]>(advRes.summary);
+  const candidates: ArenaCandidatePitch[] = Array.isArray(advParsed)
+    ? advParsed
+    : Array.isArray(advParsed?.candidates)
+      ? advParsed.candidates
+      : [];
+
+  let skepticReviews: ArenaSkepticReview[] = [];
+  if (candidates.length > 0) {
+    opts.onEvent?.(
+      `[ARENA] Role 2 (Skeptic via ${skeptic.id}): challenging ${candidates.length} candidate(s) for hype, overlap, complexity & pillar fit...`,
+    );
+    const skepticBrief: WorkerBrief = {
+      runId,
+      role: "evolve_skeptic",
+      stage: `evolve:${opts.flow}:skeptic`,
+      model: "reasoning",
+      effort: "high",
+      cwd: opts.frameworkRoot,
+      workerPreamblePath: ".claude/worker.md",
+      pointers: ["improvements/README.md"],
+      accessMode: "readonly",
+      timeoutMs,
+      objective: `You are Role 2 (Adversarial Skeptic) in SDD Forge's Improvement Arena (flow=${opts.flow}).${opts.flow === "post-run" ? "\nDO NOT search the internet; evaluate strictly from the current run telemetry and Codebase Inventory." : ""}
+Challenge every candidate ruthlessly against the Codebase Inventory.
+Veto (veto=true) any candidate that:
+1. Duplicates an existing feature or adopted/rejected spec (veto_reason="already_implemented"),
+2. Is a one-off Data Product bug rather than a systemic framework gap (veto_reason="product_specific_bug"),
+3. Adds disproportionate complexity or external npm deps (veto_reason="excessive_complexity" | "violates_pillars"),
+4. Lacks concrete evidence / is pure social-media hype (veto_reason="low_evidence").
+Return ONLY a fenced \`\`\`json\`\`\` block: {"reviews": [ { "candidate_slug", "veto": boolean, "veto_reason"?, "critique", "scores": { "real_impact": 0-5, "novelty_vs_codebase": 0-5, "simplicity_fit": 0-5, "pillar_alignment": 0-5, "evidence_strength": 0-5 } } ]}.
+
+${inventory}
+
+## Advocate Candidates to Challenge
+\`\`\`json
+${JSON.stringify(candidates, null, 2)}
+\`\`\``,
+    };
+
+    const skRes = await skeptic.dispatch(skepticBrief);
+    const skParsed = extractJsonPayload<{ reviews?: ArenaSkepticReview[] } | ArenaSkepticReview[]>(skRes.summary);
+    skepticReviews = Array.isArray(skParsed)
+      ? skParsed
+      : Array.isArray(skParsed?.reviews)
+        ? skParsed.reviews
+        : [];
+  }
+
+  // Role 3: Deterministic Rubric Judge
+  const reviewBySlug = new Map(skepticReviews.map((r) => [slugify(r.candidate_slug), r]));
+  const scored: ScoredArenaCandidate[] = candidates.map((pitch) => {
+    const slug = slugify(pitch.slug || pitch.title);
+    const matchedReview: ArenaSkepticReview = reviewBySlug.get(slug) ?? {
+      candidate_slug: slug,
+      veto: true,
+      veto_reason: "low_evidence",
+      critique: "Skeptic did not return a structured review for this candidate; failing closed.",
+      scores: {
+        real_impact: 0,
+        novelty_vs_codebase: 0,
+        simplicity_fit: 0,
+        pillar_alignment: 0,
+        evidence_strength: 0,
+      },
+    };
+    return scoreArenaCandidate(pitch, matchedReview, {
+      minScore,
+      requireFrameworkScope: true,
+    });
+  });
+
+  scored.sort((a, b) => b.totalScore - a.totalScore);
+  const winners = scored.filter((s) => s.passed).slice(0, maxProposals);
+  const winnerSlugs = new Set(winners.map((w) => slugify(w.pitch.slug || w.pitch.title)));
+  const rejected = scored.filter((s) => !winnerSlugs.has(slugify(s.pitch.slug || s.pitch.title)));
+
+  // Persist Arena audit JSON
+  const arenaDir = path.join(opts.frameworkRoot, "improvements/arena-runs");
+  fs.mkdirSync(arenaDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const arenaLogRel = `improvements/arena-runs/arena-${opts.flow}-${stamp}.json`;
+  fs.writeFileSync(
+    path.join(opts.frameworkRoot, arenaLogRel),
+    JSON.stringify(
+      {
+        runId,
+        flow: opts.flow,
+        timestamp: new Date().toISOString(),
+        advocateDriver: advocate.id,
+        skepticDriver: skeptic.id,
+        minScore,
+        candidatesEvaluated: scored.length,
+        winnersCount: winners.length,
+        scored,
+      },
+      null,
+      2,
+    ) + "\n",
+    "utf8",
+  );
+
+  return { scored, winners, rejected, arenaLogPath: arenaLogRel };
+}
+
+/**
+ * Deterministic Anti-Guardrail-Weakening Guard executed before opening any self-improvement Draft PR.
+ * Prevents self-edits from deleting test files, shrinking evals, or stripping security/constitution rules.
+ */
+export function checkAntiGuardrailWeakening(
+  worktreeRoot: string,
+  baseRef = "HEAD",
+  opts?: { allowGuardrailEdit?: boolean },
+): GuardrailCheckResult {
+  if (opts?.allowGuardrailEdit) return { ok: true, violations: [] };
+  const violations: string[] = [];
+
+  const statusRes = runGit(["diff", "--name-status", baseRef], worktreeRoot);
+  if (statusRes.ok && statusRes.stdout) {
+    for (const line of statusRes.stdout.split(/\r?\n/).filter(Boolean)) {
+      const [status, file] = line.split(/\t+/);
+      if (!file) continue;
+      if (status.startsWith("D") && /^tests\/.*\.test\.ts$/.test(file)) {
+        violations.push(`Deleted existing test file: ${file}`);
+      }
+      if (status.startsWith("D") && file.startsWith("evals/")) {
+        violations.push(`Deleted existing eval file: ${file}`);
+      }
+      if (status.startsWith("D") && (file === "src/secret-scanner.ts" || file.endsWith(".sdd/constitution.md"))) {
+        violations.push(`Deleted critical guardrail file: ${file}`);
+      }
+    }
+  }
+
+  const numstatRes = runGit(["diff", "--numstat", baseRef], worktreeRoot);
+  if (numstatRes.ok && numstatRes.stdout) {
+    for (const line of numstatRes.stdout.split(/\r?\n/).filter(Boolean)) {
+      const [addedRaw, deletedRaw, file] = line.split(/\t+/);
+      if (!file) continue;
+      const added = Number(addedRaw) || 0;
+      const deleted = Number(deletedRaw) || 0;
+      if (file === "src/secret-scanner.ts" && deleted > added) {
+        violations.push(`Net line deletion in secret scanner (${file}: +${added}/-${deleted})`);
+      }
+      if (file.endsWith(".sdd/constitution.md") && deleted > 0) {
+        violations.push(`Removed rule lines from immutable constitution (${file}: -${deleted})`);
+      }
+      if (file.startsWith("evals/cases/") && deleted > added) {
+        violations.push(`Net deletion of eval cases (${file}: +${added}/-${deleted})`);
+      }
+    }
+  }
+
+  return { ok: violations.length === 0, violations };
+}
+
+/**
+ * Implements a standalone Improvement Spec inside an isolated git worktree (`sdd/evolve-IMP-XXX-<slug>`),
+ * runs cross-vendor review + anti-guardrail-weakening check + verification command, and opens a Draft PR.
+ * NEVER auto-merges to `main` and NEVER mutates the caller's checkout.
+ */
+export async function applyImprovementSpec(opts: {
+  frameworkRoot: string;
+  specId: string;
+  driverId?: FactoryDriverId;
+  skepticDriverId?: FactoryDriverId;
+  driver?: WorkerDriver;
+  skepticDriver?: WorkerDriver;
+  vcsProvider?: VcsProviderId;
+  vcsAdapter?: VcsAdapter;
+  verificationCommand?: string[];
+  allowGuardrailEdit?: boolean;
+  timeoutMs?: number;
+  onEvent?: (msg: string) => void;
+}): Promise<ApplySpecResult> {
+  const fwRoot = path.resolve(opts.frameworkRoot);
+  const specData = readImprovementSpec(fwRoot, opts.specId);
+  if (!specData) {
+    throw new Error(`Improvement spec '${opts.specId}' not found under improvements/.`);
+  }
+
+  const { summary, content } = specData;
+  const branch = `sdd/evolve-${summary.id.toLowerCase()}-${slugify(summary.slug)}`;
+  const baseHead = runGit(["rev-parse", "HEAD"], fwRoot);
+  if (!baseHead.ok) {
+    throw new Error(`Cannot apply ${summary.id}: ${fwRoot} is not a git repository with an initial commit.`);
+  }
+  const baseSha = baseHead.stdout;
+  const baseBranch = runGit(["branch", "--show-current"], fwRoot).stdout || "main";
+
+  // Create isolated git worktree on a fresh branch
+  const wtRoot = fs.mkdtempSync(path.join(os.tmpdir(), `sdd-evolve-${summary.id.toLowerCase()}-`));
+  const branchExists = runGit(["rev-parse", "--verify", branch], fwRoot).ok;
+  const wtArgs = branchExists
+    ? ["worktree", "add", wtRoot, branch]
+    : ["worktree", "add", "-b", branch, wtRoot, baseSha];
+  const wtAdd = runGit(wtArgs, fwRoot);
+  if (!wtAdd.ok) {
+    fs.rmSync(wtRoot, { recursive: true, force: true });
+    throw new Error(`Failed to create isolated evolution worktree for ${branch}: ${wtAdd.stderr}`);
+  }
+
+  const prevDepth = process.env.SDD_SELF_IMPROVE_DEPTH;
+  process.env.SDD_SELF_IMPROVE_DEPTH = "1";
+  try {
+    const implDriverId = opts.driver?.id ?? opts.driverId ?? "mock";
+    const implDriver = opts.driver ?? createDriver(implDriverId);
+    const revDriverId = opts.skepticDriver?.id ?? opts.skepticDriverId ?? implDriverId;
+    const revDriver = opts.skepticDriver ?? createDriver(revDriverId);
+    const timeoutMs = opts.timeoutMs ?? 600_000;
+    const runId = `evolve-apply-${summary.id}-${Date.now()}`;
+
+    opts.onEvent?.(`[EVOLVE] Implementing ${summary.id} in isolated worktree branch '${branch}' via ${implDriver.id}...`);
+    const implRes = await implDriver.dispatch({
+      runId,
+      role: "implementer",
+      stage: `evolve_apply:${summary.id}`,
+      model: "reasoning",
+      effort: "high",
+      cwd: wtRoot,
+      workerPreamblePath: ".claude/worker.md",
+      pointers: [summary.filePath],
+      accessMode: "edit",
+      timeoutMs,
+      objective: `Implement SDD Forge improvement spec ${summary.id} (${summary.title}) cleanly with unit tests and documentation updates.
+Rules:
+- Zero external npm dependencies in framework core.
+- Do NOT delete or weaken existing tests, evals, secret scanner rules, or .sdd/constitution.md.
+- Full Spec:\n\n${content}`,
+    });
+
+    if (!implRes.ok) {
+      return {
+        ok: false,
+        specId: summary.id,
+        branch,
+        guardrailCheck: { ok: true, violations: [] },
+        verificationPassed: false,
+        reviewerPassed: false,
+        summary: implRes.summary,
+        error: implRes.error ?? `Implementer failed on ${summary.id}`,
+      };
+    }
+
+    // Anti-guardrail-weakening check BEFORE verification/commit
+    const guardrailCheck = checkAntiGuardrailWeakening(wtRoot, baseSha, {
+      allowGuardrailEdit: opts.allowGuardrailEdit,
+    });
+    if (!guardrailCheck.ok) {
+      return {
+        ok: false,
+        specId: summary.id,
+        branch,
+        guardrailCheck,
+        verificationPassed: false,
+        reviewerPassed: false,
+        summary: `Blocked by Anti-Guardrail-Weakening check`,
+        error: guardrailCheck.violations.join("; "),
+      };
+    }
+
+    // Cross-vendor read-only review inside worktree
+    opts.onEvent?.(`[EVOLVE] Running cross-vendor review of ${summary.id} via ${revDriver.id}...`);
+    const revRes = await revDriver.dispatch({
+      runId,
+      role: "stage_reviewer",
+      stage: `evolve_review:${summary.id}`,
+      model: "reasoning",
+      effort: "high",
+      cwd: wtRoot,
+      workerPreamblePath: ".claude/worker.md",
+      pointers: [summary.filePath],
+      accessMode: "readonly",
+      expectStructuredVerdict: true,
+      timeoutMs,
+      objective: `Review the implementation of ${summary.id} (${summary.title}) on branch '${branch}'. Verify spec fidelity, zero external deps, test coverage, and zero guardrail weakening.`,
+    });
+    const blockingRevIssues = (revRes.issues ?? []).filter((i) => i.severity === "blocking");
+    const reviewerPassed = revRes.ok && blockingRevIssues.length === 0;
+    if (!reviewerPassed) {
+      return {
+        ok: false,
+        specId: summary.id,
+        branch,
+        guardrailCheck,
+        verificationPassed: false,
+        reviewerPassed: false,
+        summary: revRes.summary,
+        error: `Cross-vendor reviewer blocked ${summary.id}: ${blockingRevIssues.map((i) => i.description).join("; ") || revRes.error || revRes.summary}`,
+      };
+    }
+
+    // Run mechanical verification command (default: bun run check:all && bun run secrets:check)
+    const verifyCmd = opts.verificationCommand ?? ["bash", "-lc", "bun run check:all && bun run secrets:check"];
+    opts.onEvent?.(`[EVOLVE] Running verification gate: ${verifyCmd.join(" ")}...`);
+    const vProc = Bun.spawnSync(verifyCmd, { cwd: wtRoot, stdout: "pipe", stderr: "pipe" });
+    const verificationPassed = vProc.exitCode === 0;
+    if (!verificationPassed) {
+      const vOut = `${new TextDecoder().decode(vProc.stdout)}\n${new TextDecoder().decode(vProc.stderr)}`.trim();
+      return {
+        ok: false,
+        specId: summary.id,
+        branch,
+        guardrailCheck,
+        verificationPassed: false,
+        reviewerPassed: true,
+        summary: `Verification gate failed for ${summary.id}`,
+        error: vOut.slice(-1500),
+      };
+    }
+
+    // Commit worktree changes onto isolated branch (never touches main!)
+    runGit(["add", "-A"], wtRoot);
+    const hasChanges = runGit(["status", "--porcelain"], wtRoot).stdout.length > 0;
+    let commitSha: string | undefined;
+    if (hasChanges) {
+      const commitRes = runGit(
+        ["commit", "-m", `feat(evolve): implement ${summary.id} (${summary.slug}) [draft]`],
+        wtRoot,
+      );
+      if (!commitRes.ok) {
+        return {
+          ok: false,
+          specId: summary.id,
+          branch,
+          guardrailCheck,
+          verificationPassed: true,
+          reviewerPassed: true,
+          summary: `Failed to commit branch ${branch}`,
+          error: commitRes.stderr,
+        };
+      }
+      commitSha = runGit(["rev-parse", "--short", "HEAD"], wtRoot).stdout;
+    }
+
+    // Record Draft PR (NEVER auto-merge!)
+    const vcsProvider: VcsProviderId = opts.vcsProvider ?? "local-git";
+    let pr: PullRequestRecord | undefined;
+    if (vcsProvider !== "disabled") {
+      const vcs =
+        opts.vcsAdapter ??
+        createVcsAdapter({
+          provider: vcsProvider,
+          base_branch: baseBranch,
+          auto_merge_on_approve: false,
+          prs_dir: ".sdd/prs",
+        });
+      // For local-git, write a clean Draft PR record without switching the caller's checkout branch!
+      if (vcs.id === "local-git" && !opts.vcsAdapter) {
+        const prsDir = path.join(fwRoot, ".sdd/prs");
+        fs.mkdirSync(prsDir, { recursive: true });
+        const existingNums = fs
+          .readdirSync(prsDir)
+          .map((f) => f.match(/^PR-(\d+)\.yaml$/i))
+          .filter(Boolean)
+          .map((m) => Number(m![1]));
+        const nextNum = existingNums.length > 0 ? Math.max(...existingNums) + 1 : 1;
+        const prId = `PR-${nextNum}`;
+        pr = {
+          id: prId,
+          provider: "local-git",
+          initiative_id: summary.id,
+          title: `[DRAFT] ${summary.id}: ${summary.title}`,
+          branch,
+          base_branch: baseBranch,
+          status: "open",
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          url: `.sdd/prs/${prId}.md`,
+          commits: commitSha ? [commitSha] : [],
+          comments: [
+            {
+              timestamp: new Date().toISOString(),
+              author: `evolve:arena`,
+              role: "stage_reviewer",
+              stage: `evolve:${summary.id}`,
+              verdict: "PASS",
+              body: `Spec: ${summary.filePath} | Arena Score: ${summary.arenaScore}/25 | Anti-guardrail check: PASS | Verification: PASS | Human review & merge required.`,
+            },
+          ],
+          approvals: [],
+        };
+        fs.writeFileSync(path.join(prsDir, `${prId}.yaml`), Bun.YAML.stringify(pr, null, 2), "utf8");
+        fs.writeFileSync(
+          path.join(prsDir, `${prId}.md`),
+          `# ${prId}: [DRAFT] ${summary.id} — ${summary.title}\n\n- **Status:** \`open\` (Draft PR — human merge required; never auto-merged)\n- **Branch:** \`${branch}\` -> \`${baseBranch}\`\n- **Spec:** \`${summary.filePath}\`\n- **Arena Score:** ${summary.arenaScore}/25\n- **Commit:** \`${commitSha ?? "no-diff"}\`\n- **Verification:** PASS (\`${verifyCmd.join(" ")}\`)\n- **Anti-Guardrail-Weakening Guard:** PASS\n`,
+          "utf8",
+        );
+      } else {
+        pr = vcs.ensureChangePr({
+          rootDir: wtRoot,
+          initiativeId: summary.id,
+          title: `[DRAFT] ${summary.id}: ${summary.title}`,
+        });
+      }
+    }
+
+    return {
+      ok: true,
+      specId: summary.id,
+      branch,
+      commitSha,
+      pr,
+      guardrailCheck,
+      verificationPassed: true,
+      reviewerPassed: true,
+      summary: `Implemented ${summary.id} on isolated branch '${branch}'${commitSha ? ` (@${commitSha})` : ""} and opened Draft PR ${pr?.id ?? "(disabled)"} for human review.`,
+    };
+  } finally {
+    if (prevDepth === undefined) delete process.env.SDD_SELF_IMPROVE_DEPTH;
+    else process.env.SDD_SELF_IMPROVE_DEPTH = prevDepth;
+    runGit(["worktree", "remove", "--force", wtRoot], fwRoot);
+    if (fs.existsSync(wtRoot)) fs.rmSync(wtRoot, { recursive: true, force: true });
+    runGit(["worktree", "prune"], fwRoot);
+  }
+}
+
+/**
+ * Flow 1: On-Demand External Innovation Scout & Adversarial AI Arena.
+ */
+export async function runEvolutionScout(opts: {
+  frameworkRoot: string;
+  driverId?: FactoryDriverId;
+  skepticDriverId?: FactoryDriverId;
+  advocateDriver?: WorkerDriver;
+  skepticDriver?: WorkerDriver;
+  mockHandler?: MockWorkerHandler;
+  sourcesPath?: string;
+  web?: boolean;
+  offline?: boolean;
+  minScore?: number;
+  maxProposals?: number;
+  applyTop?: boolean;
+  vcsProvider?: VcsProviderId;
+  verificationCommand?: string[];
+  onEvent?: (msg: string) => void;
+}): Promise<EvolutionRunResult> {
+  const fwRoot = findFrameworkRoot(opts.frameworkRoot);
+  const advocateDriverId = opts.advocateDriver?.id ?? opts.driverId ?? "claude-cli";
+  const skepticDriverId = opts.skepticDriver?.id ?? opts.skepticDriverId ?? advocateDriverId;
+
+  opts.onEvent?.(`[EVOLVE] Gathering curated sources (${opts.sourcesPath ?? "improvements/sources.yaml"}) & improvements/inbox/...`);
+  const external = await gatherExternalEvidence(fwRoot, {
+    sourcesPath: opts.sourcesPath,
+    offline: opts.offline,
+    web: opts.web,
+  });
+
+  const evidenceLines = [
+    `## Flow 1 External Evidence`,
+    `- Live Web Search Requested: ${external.webSearchRequested ? "YES (search current agentic engineering best practices, poteto/noodle, Anthropic/OpenAI/DeepMind posts)" : "NO (use curated sources & inbox only)"}`,
+    ``,
+    `### Inbox Drops (${external.inboxItems.length})`,
+    ...external.inboxItems.map((i) => `#### ${i.file}\n${i.content}`),
+    ``,
+    `### Curated Sources (${external.sourceDigests.length})`,
+    ...external.sourceDigests.map((s) => `#### ${s.id} (${s.ref}) — Focus: ${s.focus}\n${s.excerpt}`),
+  ];
+
+  const arena = await runAdversarialArena({
+    frameworkRoot: fwRoot,
+    flow: "external-scout",
+    evidenceContext: evidenceLines.join("\n"),
+    advocateDriverId,
+    skepticDriverId,
+    advocateDriver: opts.advocateDriver,
+    skepticDriver: opts.skepticDriver,
+    mockHandler: opts.mockHandler,
+    minScore: opts.minScore ?? 19,
+    maxProposals: opts.maxProposals ?? 2,
+    onEvent: opts.onEvent,
+  });
+
+  const winners: EvolutionRunResult["winners"] = [];
+  for (const w of arena.winners) {
+    const id = nextImprovementId(fwRoot);
+    const specPath = writeImprovementSpecFile(fwRoot, id, "external-scout", w, advocateDriverId, skepticDriverId);
+    winners.push({
+      id,
+      slug: slugify(w.pitch.slug || w.pitch.title),
+      title: w.pitch.title,
+      totalScore: w.totalScore,
+      specPath,
+    });
+  }
+
+  let draftPr: EvolutionRunResult["draftPr"];
+  if (opts.applyTop && winners.length > 0) {
+    const top = winners[0];
+    const applyRes = await applyImprovementSpec({
+      frameworkRoot: fwRoot,
+      specId: top.id,
+      driverId: advocateDriverId,
+      skepticDriverId,
+      driver: opts.advocateDriver,
+      skepticDriver: opts.skepticDriver,
+      vcsProvider: opts.vcsProvider,
+      verificationCommand: opts.verificationCommand,
+      onEvent: opts.onEvent,
+    });
+    draftPr = {
+      specId: top.id,
+      branch: applyRes.branch,
+      prId: applyRes.pr?.id,
+      prUrl: applyRes.pr?.url,
+      verified: applyRes.ok,
+      error: applyRes.error,
+    };
+  }
+
+  return {
+    flow: "external-scout",
+    advocateDriver: advocateDriverId,
+    skepticDriver: skepticDriverId,
+    candidatesEvaluated: arena.scored.length,
+    winners,
+    rejected: arena.rejected.map((r) => ({
+      slug: slugify(r.pitch.slug || r.pitch.title),
+      title: r.pitch.title,
+      totalScore: r.totalScore,
+      reasons: r.rejectReasons,
+    })),
+    arenaLogPath: arena.arenaLogPath,
+    draftPr,
+  };
+}
+
+/**
+ * Flow 2: Post-Run Self-Improvement Loop (NO internet search — analyzes current run telemetry only).
+ * Skips healthy runs at $0.00 and enforces a hard anti-recursion guard (`SDD_SELF_IMPROVE_DEPTH=1`).
+ */
+export async function runPostRunSelfImprove(opts: {
+  projectRoot: string;
+  frameworkRoot?: string;
+  initiativeId?: string;
+  runResult?: FactoryRunResult;
+  config?: SelfImproveConfig;
+  driverId?: FactoryDriverId;
+  skepticDriverId?: FactoryDriverId;
+  advocateDriver?: WorkerDriver;
+  skepticDriver?: WorkerDriver;
+  mockHandler?: MockWorkerHandler;
+  apply?: boolean;
+  vcsProvider?: VcsProviderId;
+  verificationCommand?: string[];
+  onEvent?: (msg: string) => void;
+}): Promise<EvolutionRunResult> {
+  const fwRoot = findFrameworkRoot(opts.frameworkRoot ?? opts.projectRoot);
+  const project = loadProject(opts.projectRoot, opts.initiativeId ? { initiativeId: opts.initiativeId } : undefined);
+  const cfg: SelfImproveConfig = {
+    ...(project.config.factory?.self_improve ?? {}),
+    ...(opts.config ?? {}),
+  };
+  const advocateDriverId = opts.advocateDriver?.id ?? opts.driverId ?? cfg.advocate_driver ?? project.config.factory?.driver ?? "mock";
+  const skepticDriverId =
+    opts.skepticDriver?.id ?? opts.skepticDriverId ?? cfg.skeptic_driver ?? advocateDriverId;
+
+  // Hard anti-recursion guard
+  if (process.env.SDD_SELF_IMPROVE_DEPTH === "1") {
+    return {
+      flow: "post-run",
+      skippedReason: "recursion_guard",
+      advocateDriver: advocateDriverId,
+      skepticDriver: skepticDriverId,
+      candidatesEvaluated: 0,
+      winners: [],
+      rejected: [],
+    };
+  }
+
+  // $0.00 Deterministic Friction Gate
+  const friction = evaluateRunFriction(opts.projectRoot, project, opts.runResult, cfg);
+  if (!friction.shouldTrigger) {
+    opts.onEvent?.(
+      `[SELF-IMPROVE] Clean run (status=${friction.status}, fixCycles=${friction.fixCycles}) — skipped post-run Arena ($0.00).`,
+    );
+    return {
+      flow: "post-run",
+      skippedReason: "clean_run",
+      friction,
+      advocateDriver: advocateDriverId,
+      skepticDriver: skepticDriverId,
+      candidatesEvaluated: 0,
+      winners: [],
+      rejected: [],
+    };
+  }
+
+  opts.onEvent?.(
+    `[SELF-IMPROVE] Friction detected (${friction.reasons.join("; ")}) — launching post-run AI Arena (no internet search)...`,
+  );
+
+  // Assemble run-only telemetry context (NO internet fetch!)
+  const retro = buildFactoryRetro(opts.projectRoot, project);
+  const openIssues = (project.context.issues ?? []).slice(-12);
+  const rejectedApproaches = (project.context.rejected_approaches ?? []).slice(-8);
+  const failedSteps = (opts.runResult?.timeline ?? []).filter((t) => t.verdict === "FAIL" || t.verdict === "BLOCKED");
+  const telemetryContext = [
+    `## Flow 2 Post-Run Telemetry ONLY (DO NOT search the internet)`,
+    `- Project: ${project.config.project.id} (${opts.projectRoot})`,
+    `- Trigger Reasons: ${friction.reasons.join("; ")}`,
+    `- Status: ${friction.status} | Fix Cycles: ${friction.fixCycles} | Sandbox Fallbacks: ${friction.sandboxFallbacks}`,
+    `- Blocked Reason: ${opts.runResult?.blockedReason ?? "(none)"}`,
+    `- Failed Timeline Steps: ${JSON.stringify(failedSteps.slice(-10), null, 2)}`,
+    `- Recurring Hotspots (Factory Retro): ${JSON.stringify((retro.failureHotspots ?? []).slice(0, 6), null, 2)}`,
+    `- Recent Issues: ${JSON.stringify(openIssues, null, 2)}`,
+    `- Rejected Approaches: ${JSON.stringify(rejectedApproaches, null, 2)}`,
+    ``,
+    `CRITICAL CLASSIFICATION RULE: Separate one-off Data Product bugs (scope="product_bug") from systemic SDD Forge Harness/Loop/Graph framework improvements (scope="framework"). Only systemic framework improvements may pass.`,
+  ].join("\n");
+
+  const arena = await runAdversarialArena({
+    frameworkRoot: fwRoot,
+    flow: "post-run",
+    evidenceContext: telemetryContext,
+    advocateDriverId,
+    skepticDriverId,
+    advocateDriver: opts.advocateDriver,
+    skepticDriver: opts.skepticDriver,
+    mockHandler: opts.mockHandler,
+    minScore: cfg.min_arena_score ?? 19,
+    maxProposals: cfg.max_proposals_per_run ?? 2,
+    onEvent: opts.onEvent,
+  });
+
+  const winners: EvolutionRunResult["winners"] = [];
+  for (const w of arena.winners) {
+    const id = nextImprovementId(fwRoot);
+    const specPath = writeImprovementSpecFile(fwRoot, id, "post-run", w, advocateDriverId, skepticDriverId);
+    winners.push({
+      id,
+      slug: slugify(w.pitch.slug || w.pitch.title),
+      title: w.pitch.title,
+      totalScore: w.totalScore,
+      specPath,
+    });
+  }
+
+  let draftPr: EvolutionRunResult["draftPr"];
+  const shouldApply = opts.apply ?? cfg.mode === "draft-pr";
+  if (shouldApply && winners.length > 0) {
+    const top = winners[0];
+    const applyRes = await applyImprovementSpec({
+      frameworkRoot: fwRoot,
+      specId: top.id,
+      driverId: advocateDriverId,
+      skepticDriverId,
+      driver: opts.advocateDriver,
+      skepticDriver: opts.skepticDriver,
+      vcsProvider: opts.vcsProvider,
+      verificationCommand: opts.verificationCommand,
+      onEvent: opts.onEvent,
+    });
+    draftPr = {
+      specId: top.id,
+      branch: applyRes.branch,
+      prId: applyRes.pr?.id,
+      prUrl: applyRes.pr?.url,
+      verified: applyRes.ok,
+      error: applyRes.error,
+    };
+  }
+
+  return {
+    flow: "post-run",
+    friction,
+    advocateDriver: advocateDriverId,
+    skepticDriver: skepticDriverId,
+    candidatesEvaluated: arena.scored.length,
+    winners,
+    rejected: arena.rejected.map((r) => ({
+      slug: slugify(r.pitch.slug || r.pitch.title),
+      title: r.pitch.title,
+      totalScore: r.totalScore,
+      reasons: r.rejectReasons,
+    })),
+    arenaLogPath: arena.arenaLogPath,
+    draftPr,
+  };
+}
