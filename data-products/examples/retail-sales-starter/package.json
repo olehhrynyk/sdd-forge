@@ -1,0 +1,13 @@
+{
+  "name": "retail-sales-starter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "compile": "bun ../../../src/cli.ts compile --root .",
+    "reconcile": "bun ../../../src/cli.ts reconcile --root .",
+    "check": "bun ../../../src/cli.ts check --root .",
+    "report": "bun ../../../src/cli.ts report --dag --root .",
+    "test": "bun test"
+  }
+}

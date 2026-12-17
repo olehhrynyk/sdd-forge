@@ -1,0 +1,56 @@
+apiVersion: "v3.1.0"
+kind: "DataContract"
+id: "odcs-examples-retail-sales-starter-001"
+name: "mart_retail_sales_starter"
+version: "0.1.0"
+status: "draft"
+domain: "examples"
+dataProduct: "examples-retail-sales-starter-v1"
+
+servers:
+  - server: "local-sqlite"
+    type: "sqlite"
+    environment: "local"
+    path: "data/warehouse.sqlite"
+    location: "data/warehouse.sqlite"
+
+schema:
+  - name: "mart_retail_sales_starter"
+    logicalType: "object"
+    physicalType: "table"
+    physicalName: "mart_retail_sales_starter"
+    properties:
+      - name: "record_id"
+        logicalType: "string"
+        physicalType: "TEXT"
+        primaryKey: true
+        primaryKeyPosition: 1
+        required: true
+        unique: true
+        classification: "internal"
+      - name: "as_of_date"
+        logicalType: "date"
+        physicalType: "TEXT"
+        required: true
+        classification: "internal"
+
+quality:
+  - type: "library"
+    dimension: "completeness"
+    metric: "nullValues"
+    mustBe: 0
+    severity: "error"
+    arguments:
+      property: "record_id"
+  - type: "library"
+    dimension: "uniqueness"
+    metric: "duplicateValues"
+    mustBe: 0
+    severity: "error"
+    arguments:
+      property: "record_id"
+
+slaProperties:
+  - property: "availability"
+    value: 99.5
+    unit: "percent"

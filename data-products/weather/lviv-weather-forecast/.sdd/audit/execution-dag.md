@@ -1,7 +1,7 @@
 # SDD Execution DAG: Lviv Weather History, Forecast & Prediction Data Product
 
-> Generated: `2026-12-14T21:43:17.412Z` | Initiative: `lviv-weather-forecast` (`.sdd/context.yaml`)
-> Agents executed: **13/16** | Tasks done: **8/8** (6 waves) | Skills executed/bound: **17/22**
+> Generated: `2026-12-16T14:39:02.705Z` | Initiative: `lviv-weather-forecast` (`.sdd/context.yaml`)
+> Agents executed: **16/19** | Tasks done: **8/8** (6 waves) | Skills executed/bound: **17/22**
 
 ## 1. Visual Execution DAG (Mermaid)
 
@@ -29,6 +29,9 @@ flowchart LR
     AG_scripts_reconcile_py["scripts/reconcile.py (sonnet, medium)"]:::executed
     AG_two_axis_review["two-axis-review (sonnet, medium)"]:::executed
     AG_verifier["verifier (sonnet, medium)"]:::executed
+    AG_docs["docs (sonnet, medium)"]:::executed
+    AG_docs_generator["docs_generator (deterministic, medium)"]:::executed
+    AG_vcs_local_git_["vcs[local-git] (deterministic, medium)"]:::executed
   end
 
   subgraph SG_SKILLS["Skills (Core, Domain Packs & Upstream)"]
@@ -74,7 +77,7 @@ flowchart LR
     GT_gate_3_spec{"gate_3_spec (human: pending)"}:::pending
     GT_gate_4_plan{"gate_4_plan (human: approved)"}:::executed
     GT_gate_5_review{"gate_5_review (human: approved)"}:::executed
-    GT_gate_6_promote{"gate_6_promote (human: pending)"}:::pending
+    GT_gate_6_promote{"gate_6_promote (human: approved)"}:::executed
   end
 
   TK_T_01 -->|unblocks| TK_T_02
@@ -150,6 +153,9 @@ flowchart LR
 | `scripts/reconcile.py` | `sonnet` | `medium` | **executed** |
 | `two-axis-review` | `sonnet` | `medium` | **executed** |
 | `verifier` | `sonnet` | `medium` | **executed** |
+| `docs` | `sonnet` | `medium` | **executed** |
+| `docs_generator` | `deterministic` | `medium` | **executed** |
+| `vcs[local-git]` | `deterministic` | `medium` | **executed** |
 
 ## 3. Vertical-Slice Task DAG
 
@@ -201,4 +207,4 @@ flowchart LR
 | `gate_3_spec` | `human` | **pending** | — |
 | `gate_4_plan` | `human` | **approved** | — |
 | `gate_5_review` | `human` | **approved** | — |
-| `gate_6_promote` | `human` | **pending** | — |
+| `gate_6_promote` | `human` | **approved** | — |

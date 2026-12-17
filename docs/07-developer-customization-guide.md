@@ -8,22 +8,29 @@
 
 SDD Forge is designed as an **open-ended, plug-anything framework**: take only the layers your team needs and prune the rest.
 
-### Option A: Scaffold a New Domain-Organized Data Product (Fastest)
+### Option A: One-Shot Declarative Onboarding (`bun run onboard`, Recommended)
+
+The fastest, Git-reviewable way to onboard **either** a brand-new domain-organized Data Product (`data-products/<domain>/<name>/`) **or** an existing external repository (`--target /path/to/repo`) is `bun run onboard`:
 
 ```bash
-# 1. Check prerequisites (only Bun 1.3+ and Git are required; everything else is optional)
-bun run setup:check
+# 1. Generate a self-documented manifest template (or inspect the full worked example in data-products/examples/retail-sales-starter/)
+bun run onboard -- --init-template my-product.onboard.yaml
 
-# 2. Scaffold a new Data Product under data-products/<domain>/<product>/
-bun run project new -- --domain finance --name invoice-reconciliation --title "Invoice Reconciliation Mart"
+# 2. Edit my-product.onboard.yaml (domain/name or target, packs, runtimes, factory drivers, requirements_file)
+#    then run non-interactive onboarding (scaffolds .sdd/, imports requirements, writes ODPS/ODCS, ONBOARDING.md, compiles & validates schemas):
+bun run onboard -- --from my-product.onboard.yaml --use
 
-# 3. Point root CLI commands at your new product and compile agent/spec artifacts
-bun run project use data-products/finance/invoice-reconciliation
-bun run compile
-bun run validate
+# Or onboard directly via CLI flags (monorepo Data Product):
+bun run onboard -- --domain finance --name invoice-reconciliation --title "Invoice Reconciliation Mart" \
+  --packs data-engineering,open-data-product --requirements ./brief.md --use
+
+# Or onboard an existing external repository (never overwrites existing src/, tests/, or package.json):
+bun run onboard -- --target /path/to/existing-repo --packs backend-api --requirements ./brief.md --install-hook
 ```
 
-### Option B: Adopt Inside an Existing Repository
+> **Worked Example:** Inspect [data-products/examples/retail-sales-starter/](../data-products/examples/retail-sales-starter/) for a complete freshly-onboarded Data Product showing the exact input `onboard.yaml` + `requirements-brief.md` alongside the generated `.sdd/tickets/001-requirements.md`, `odps.yaml`, `contracts/odcs/`, `ONBOARDING.md`, and compiled projections for Claude Code, Codex, and Antigravity.
+
+### Option B: Manual Adoption Inside an Existing Repository
 
 You do **not** have to move your codebase into `data-products/`. Keep your existing repo layout and add a minimal `.sdd/` directory at its root:
 

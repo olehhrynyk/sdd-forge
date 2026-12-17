@@ -13,6 +13,7 @@
     "compile:check": "bun src/cli.ts compile --check",
     "stack": "bun src/cli.ts stack",
     "project": "bun src/cli.ts project",
+    "onboard": "bun src/cli.ts onboard",
     "initiative": "bun src/cli.ts initiative",
     "factory": "bun src/cli.ts factory",
     "pr": "bun src/cli.ts pr",

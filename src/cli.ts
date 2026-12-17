@@ -19,6 +19,12 @@ import {
   runEvolutionScout,
   runPostRunSelfImprove,
 } from "./evolve.ts";
+import {
+  loadOnboardManifest,
+  onboardProject,
+  writeOnboardTemplate,
+  type OnboardManifest,
+} from "./onboard.ts";
 import { runProjectTypedReconciliation } from "./typed-reconciler.ts";
 import {
   checkProjectHealth,
@@ -131,6 +137,7 @@ function printHelp() {
 
 Usage:
   bun src/cli.ts project [list | use <path> | new --domain <domain> --name <product> [--title "<title>"] | reset]
+  bun src/cli.ts onboard [--init-template [file] | --from <onboard.yaml>] [--domain <d> --name <n> | --target <dir>] [--title "<t>"] [--packs <a,b>] [--runtimes <all|a,b>] [--spec-engine <id>] [--factory <mode>] [--driver <id>] [--reviewer-driver <id>] [--rung <r>] [--vcs <p>] [--context-graph <p>] [--requirements <file>] [--goal "<g>"] [--install-hook] [--use] [--force]
   bun src/cli.ts compile [--check] [--initiative <id>] [--runtimes <all|a,b>] [--spec-engines <all|a,b>] [--factory <none|in-session|headless|all>] [--factory-runner <local|kestra|symphony|all|a,b>] [--root <dir>]
   bun src/cli.ts stack [--all] [--runtimes <all|a,b>] [--spec-engines <all|a,b>] [--factory <none|in-session|headless|all>] [--factory-runner <local|kestra|symphony|all|a,b>] [--context-graph <codegraph|graphify|builtin|none>] [--root <dir>]
   bun src/cli.ts graph [build | summary | impact <node_id>] [--provider <codegraph|graphify|builtin>] [--root <dir>]
@@ -222,6 +229,105 @@ async function main() {
 
   if (command === "help" || flags.help || flags.h) {
     printHelp();
+    return;
+  }
+
+  if (command === "onboard") {
+    if (flags["init-template"]) {
+      const dest = typeof flags["init-template"] === "string" ? flags["init-template"] : "onboard.yaml";
+      const written = writeOnboardTemplate(rawCwd, dest);
+      console.log(`Created declarative onboarding template: ${path.relative(rawCwd, written) || written}`);
+      console.log(`\nNext steps:`);
+      console.log(`  1. Edit ${path.relative(rawCwd, written) || written} (domain, name or target, packs, runtimes, requirements_file)`);
+      console.log(`  2. Run: bun run onboard -- --from ${path.relative(rawCwd, written) || written}`);
+      return;
+    }
+
+    const factoryOverrides: NonNullable<OnboardManifest["factory"]> = {};
+    if (typeof flags.factory === "string") factoryOverrides.mode = flags.factory as FactoryMode;
+    if (typeof flags.driver === "string") factoryOverrides.driver = flags.driver as FactoryDriverId;
+    if (typeof flags["reviewer-driver"] === "string") factoryOverrides.reviewer_driver = flags["reviewer-driver"] as FactoryDriverId;
+    if (typeof flags.rung === "string") factoryOverrides.autonomy_rung = flags.rung as AutonomyRung;
+    if (typeof flags.vcs === "string") factoryOverrides.vcs = flags.vcs as VcsProviderId;
+    if (typeof flags.preset === "string") factoryOverrides.preset = flags.preset as FactoryPresetId;
+    if (flags["skill-scout"]) factoryOverrides.skill_scout = true;
+    if (flags["self-improve"]) factoryOverrides.self_improve = true;
+
+    const overrides: Partial<OnboardManifest> = {};
+    if (typeof flags.domain === "string") overrides.domain = flags.domain;
+    if (typeof flags.name === "string") overrides.name = flags.name;
+    if (typeof flags.target === "string") overrides.target = flags.target;
+    if (typeof flags.title === "string") overrides.title = flags.title;
+    if (typeof flags.type === "string") overrides.project_type = flags.type;
+    if (typeof flags.profile === "string") overrides.governance_profile = flags.profile as "strict" | "standard" | "minimal";
+    if (typeof flags.packs === "string") {
+      const parsedPacks = parseListFlag<string>(flags.packs);
+      if (Array.isArray(parsedPacks)) overrides.packs = parsedPacks;
+    }
+    if (typeof flags.runtimes === "string") {
+      const parsedRt = parseRuntimeListFlag(flags.runtimes);
+      if (parsedRt) overrides.runtimes = parsedRt;
+    }
+    if (typeof flags["spec-engine"] === "string") overrides.spec_engine = flags["spec-engine"] as SpecEngineId;
+    if (typeof flags["context-graph"] === "string") overrides.context_graph = flags["context-graph"] as ContextGraphProviderId;
+    if (typeof flags.requirements === "string") overrides.requirements_file = flags.requirements;
+    if (typeof flags.goal === "string") overrides.goal = flags.goal;
+    if (flags["install-hook"]) overrides.install_secret_hook = true;
+    if (flags.use) overrides.set_active_project = true;
+    if (flags.force) overrides.force = true;
+    if (Object.keys(factoryOverrides).length > 0) overrides.factory = factoryOverrides;
+
+    const fromFile = typeof flags.from === "string" ? flags.from : undefined;
+    if (!fromFile && !overrides.name && !overrides.target) {
+      console.error(
+        `Usage:\n` +
+          `  bun run onboard -- --init-template [onboard.yaml]\n` +
+          `  bun run onboard -- --from <onboard.yaml> [--force] [--use]\n` +
+          `  bun run onboard -- --domain <domain> --name <slug> [--packs data-engineering,open-data-product] [--requirements brief.md]\n` +
+          `  bun run onboard -- --target /path/to/existing-repo [--packs backend-api] [--requirements brief.md]`,
+      );
+      process.exit(1);
+    }
+
+    const manifest = fromFile ? loadOnboardManifest(path.resolve(rawCwd, fromFile), overrides) : overrides;
+    const res = onboardProject(rawCwd, manifest);
+
+    console.log(`Onboarded SDD Forge project: ${res.projectId} (${res.title})`);
+    console.log(`  Mode              : ${res.mode}`);
+    console.log(`  Target Directory  : ${res.targetDir}`);
+    console.log(`  Domain Packs      : ${res.packs.join(", ")}`);
+    console.log(
+      `  Compiled Files    : ${res.compiled.totalFiles} projection file(s) [runtimes=${res.compiled.selectedRuntimes.join(",")}, ok=${res.compiled.ok}]`,
+    );
+    console.log(
+      `  Typed Schemas     : ${res.schemaValidation.ok ? "PASS" : "FAIL"} (${res.schemaValidation.filesChecked} .sdd/*.yaml file(s))`,
+    );
+    if (res.odpsPath) console.log(`  Data Contracts    : ${res.odpsPath} & ${res.odcsPath}`);
+    if (res.secretHookInstalled) console.log(`  Secret Hook       : Installed (.git/hooks/pre-commit)`);
+    if (res.activeProjectUpdated) console.log(`  Active Project    : Switched .sdd/workspace.yaml -> ${res.relativeTarget}`);
+
+    const installedTools = res.prereqs.filter((p) => p.installed).map((p) => p.tool);
+    const missingTools = res.prereqs.filter((p) => !p.installed).map((p) => p.tool);
+    console.log(`  Prereqs Installed : ${installedTools.join(", ") || "none"}`);
+    if (missingTools.length > 0) {
+      console.log(`  Optional Missing  : ${missingTools.join(", ")} (see ${res.onboardingGuidePath})`);
+    }
+
+    const rootArg = res.mode === "external-repo" ? ` --root "${res.targetDir}"` : ` --root ${res.relativeTarget}`;
+    console.log(`\nWhere to drop files & Next commands:`);
+    console.log(`  1. Requirements   : ${res.requirementsPath} (edit or add more *.md files in .sdd/tickets/)`);
+    console.log(`  2. Product Skills : ${path.join(res.relativeTarget, ".sdd/skills/").replaceAll(path.sep, "/")} (or run \`bun run skills scout${rootArg}\`)`);
+    console.log(`  3. Tools & MCPs   : ${path.join(res.relativeTarget, ".sdd/tools.yaml").replaceAll(path.sep, "/")}`);
+    console.log(`  4. Full Guide     : ${res.onboardingGuidePath}`);
+    console.log(`  5. Start Building : open in Claude Code/Codex/Antigravity & run /sdd-start, OR:`);
+    console.log(`                      bun run factory run -- --yes${rootArg}`);
+
+    if (!res.ok) {
+      for (const f of res.schemaValidation.results.filter((r) => !r.ok)) {
+        console.error(`Schema error in ${f.filePath}: ${f.errors.join("; ")}`);
+      }
+      process.exit(1);
+    }
     return;
   }
 

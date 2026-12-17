@@ -1,0 +1,94 @@
+schema_version: "0.1.0"
+initiative:
+  id: "retail-sales-starter"
+  title: "Retail Daily Sales & Margin Starter"
+  change_tier: "initial"
+  active_module: "retail-sales-starter"
+  capability_map_path: null
+
+stage:
+  current: "discovery"
+  status: "in_progress"
+  updated_at: "2026-12-17T12:19:16.028Z"
+
+artifacts:
+  scan_results: []
+  spec_path: ".sdd/specs/retail-sales-starter/spec.md"
+  design_path: ".sdd/specs/retail-sales-starter/design.md"
+  tasks_path: ".sdd/specs/retail-sales-starter/tasks.md"
+  audit_trail_path: ".sdd/audit/retail-sales-starter.tsv"
+
+discovery:
+  entities: []
+  seams: []
+  risks: []
+  open_questions: []
+
+decisions: []
+spec_versions: []
+
+gates:
+  gate_0_capability_map:
+    mode: "human"
+    status: "skipped"
+    escalated_by: null
+    approvers: []
+  gate_1_discovery:
+    mode: "human"
+    status: "pending"
+    escalated_by: null
+    approvers: []
+  gate_2_requirements:
+    mode: "human"
+    status: "pending"
+    escalated_by: null
+    approvers: []
+  gate_3_spec:
+    mode: "human"
+    status: "pending"
+    escalated_by: null
+    approvers: []
+  gate_4_plan:
+    mode: "human"
+    status: "pending"
+    escalated_by: null
+    approvers: []
+  gate_5_review:
+    mode: "human"
+    status: "pending"
+    escalated_by: null
+    approvers: []
+  gate_6_promote:
+    mode: "human"
+    status: "pending"
+    escalated_by: null
+    approvers: []
+
+checks:
+  explainer:
+    status: "not_run"
+    ran_at: null
+    failures: []
+  interviewer:
+    status: "not_run"
+    ran_at: null
+    failures: []
+  spec:
+    status: "not_run"
+    ran_at: null
+    failures: []
+  planner:
+    status: "not_run"
+    ran_at: null
+    failures: []
+  code:
+    status: "not_run"
+    ran_at: null
+    failures: []
+  review:
+    status: "not_run"
+    ran_at: null
+    failures: []
+
+tasks: []
+issues: []

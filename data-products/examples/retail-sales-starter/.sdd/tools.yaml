@@ -1,0 +1,23 @@
+version: "0.1.0"
+capabilities:
+  test_runner:
+    kind: "cli"
+    description: "Run project automated test suite (customize to pytest, bun test, go test, etc.)"
+    stages: ["implementation", "validation", "runtime_verify"]
+    command: "bun test"
+    read_only: false
+    required: true
+  secret_scanner:
+    kind: "cli"
+    description: "Verify zero staged secrets before commits and Gate 5"
+    stages: ["validation", "runtime_verify"]
+    command: "bun ../../../src/cli.ts secrets --staged --root ."
+    read_only: true
+    required: true
+  typed_reconciler:
+    kind: "cli"
+    description: "Validate .sdd/*.yaml JSON Schemas and reconcile live SQLite tables against ODCS contracts"
+    stages: ["validation", "runtime_verify"]
+    command: "bun ../../../src/cli.ts reconcile --root ."
+    read_only: true
+    required: false

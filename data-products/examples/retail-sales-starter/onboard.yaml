@@ -1,0 +1,44 @@
+# Declarative SDD Forge Onboarding Manifest — Full Example
+#
+# Re-run or inspect how this project was onboarded:
+#   bun run onboard -- --from data-products/examples/retail-sales-starter/onboard.yaml --force
+#
+# To onboard your own project, copy `templates/onboard.yaml` via:
+#   bun run onboard -- --init-template my-project.onboard.yaml
+
+domain: "examples"
+name: "retail-sales-starter"
+title: "Retail Daily Sales & Margin Starter"
+
+project_type: "data-product"
+governance_profile: "strict"
+
+packs:
+  - "data-engineering"
+  - "open-data-product"
+
+runtimes: "all"
+spec_engine: "openspec"
+
+factory:
+  mode: "headless"
+  runner: "local"
+  preset: "demo"
+  driver: "claude-cli"
+  reviewer_driver: "codex-cli"
+  autonomy_rung: "draft"
+  review_every_phase: true
+  qa_mode: "agent-then-human"
+  vcs: "local-git"
+  skill_scout: false
+  self_improve: false
+
+context_graph: "codegraph"
+
+# Automatically copied into .sdd/tickets/001-requirements.md during onboarding
+requirements_file: "./requirements-brief.md"
+goal: "Reproducible daily retail sales and gross margin analytics Data Product with ODPS 4.0 / ODCS v3.1 contracts and zero raw PII leakage."
+
+install_secret_hook: false
+# Keep false in the shared example so .sdd/workspace.yaml stays on the active project
+set_active_project: false

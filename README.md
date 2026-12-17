@@ -88,6 +88,8 @@ Zero external dependencies (runs directly on Bun 1.3+):
 ```bash
 bun run project           # List discovered SDD projects & active target (.sdd/workspace.yaml)
 bun run project use <dir> # Set active project (e.g., data-products/commerce/customer-orders) for root CLI commands
+bun run onboard -- --init-template [file] # Generate a self-documented declarative onboarding manifest (templates/onboard.yaml)
+bun run onboard -- --from <onboard.yaml>  # One-shot declarative onboarding (new monorepo Data Product or external --target repo), compiles all runtimes & validates schemas
 bun run initiative list   # List default + sharded parallel initiatives (.sdd/initiatives/<id>/)
 bun run upstream:discover # Preview ALL newly available upstream skills across mattpocock, pstack, addyosmani
 bun run upstream:sync     # Sync pinned upstream skills/hooks (respects sync_mode: curated | all in .sdd/upstream.yaml)
@@ -117,7 +119,7 @@ bun run report            # Generate ADRs, Solution Architecture, & Markdown/HTM
 bun run estimate          # Pre-flight token & USD cost estimate (--driver claude-cli|codex-cli|antigravity-cli|openhands --preset demo|prod)
 bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, agy, openhands, codegraph, docker)
 bun run validate          # Validate schemas, SKILL.md frontmatter, adapter contracts, and active project refs
-bun test                  # Run full test suite (183 tests: compiler, ODPS/ODCS, typed validation/reconcile, SQL/ETL/AI checks, secrets, drivers, reliability, operations, fuzz, skill scout, evolve arena)
+bun test                  # Run full test suite (188 tests: compiler, onboard, ODPS/ODCS, typed validation/reconcile, SQL/ETL/AI checks, secrets, drivers, reliability, operations, fuzz, skill scout, evolve arena)
 bun run evals             # Run 5-tier offline eval suite (96 evals: routing, guardrails, parity, anti-slop, resilience & precision/recall)
 bun run evals:report      # Run 5-tier evals and emit structured evals/last-report.json scorecard
 bun run evals:live        # (Opt-in) Run live LLM behavioral pressure evals with Promptfoo (evals/promptfoo.yaml)
@@ -170,12 +172,14 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 │   ├── interfaces/                      # Formal contracts for Runtime Adapters, Spec Engine Adapters, Domain Packs
 │   ├── runtimes/                        # claude-code.yaml, codex.yaml, antigravity.yaml (GEMINI.md + .agent/)
 │   └── spec-engines/                    # openspec.yaml, github-speckit.yaml, kiro.yaml
-├── src/                                 # Zero-dependency Bun/TS compiler, sync, upstream, gatekeeper, secret/SQL checks, slicer, DAG, reliability & operations
-├── tests/                               # 35 test suites (183 tests) + tests/fixtures/starter-project/ isolated reference fixture
+├── templates/                           # Self-documented declarative project templates (`onboard.yaml`)
+├── src/                                 # Zero-dependency Bun/TS compiler, onboarder, sync, upstream, gatekeeper, secret/SQL/ETL/AI checks, slicer, DAG, reliability & operations
+├── tests/                               # 36 test suites (188 tests) + tests/fixtures/starter-project/ isolated reference fixture
 ├── evals/                               # 5-tier offline eval suite (96 evals) + opt-in Promptfoo live LLM pressure evals (promptfoo.yaml)
 ├── .github/workflows/ci.yml             # Automated GitHub Actions CI (check:all, gitleaks, fuzz, garden + manual live Promptfoo dispatch)
 ├── data-products/
 │   ├── commerce/customer-orders/        # TypeScript/Bun + SQLite Data Product (ODPS 4.0 + ODCS v3.1 + 26/26 delivery checks)
+│   ├── examples/retail-sales-starter/   # Full declarative `bun run onboard` starter example (`onboard.yaml`, `requirements-brief.md`, `ONBOARDING.md`, `.sdd/`, ODPS/ODCS, compiled runtimes)
 │   └── weather/lviv-weather-forecast/   # End-to-end Python + Open-Meteo -> Apache Iceberg -> SQLite -> HTML App (69 pytest tests, 100/100 garden)
 └── scripts/validate-sdd.mjs             # Deterministic structural & frontmatter validator
 ```

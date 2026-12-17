@@ -864,7 +864,7 @@ export function loadProject(rootDir: string, options?: { initiativeId?: string }
   const activePacks: DomainPackManifest[] = [];
   for (const packCfg of config.domain_packs ?? []) {
     if (packCfg.enabled === false) continue;
-    const manifestPath = path.join(resolvedRoot, packCfg.path);
+    const manifestPath = path.resolve(resolvedRoot, packCfg.path);
     const parsed = readYamlFile<Omit<DomainPackManifest, "packDir">>(manifestPath);
     activePacks.push({
       ...parsed,
@@ -889,7 +889,7 @@ export function loadProject(rootDir: string, options?: { initiativeId?: string }
   ];
   for (const pack of activePacks) {
     skills.push(
-      ...collectSkillsInDir(path.join(resolvedRoot, pack.packDir, "skills"), resolvedRoot, pack.id),
+      ...collectSkillsInDir(path.resolve(resolvedRoot, pack.packDir, "skills"), resolvedRoot, pack.id),
     );
   }
 
@@ -977,7 +977,7 @@ export function loadProject(rootDir: string, options?: { initiativeId?: string }
   for (const rt of config.adapters.runtimes ?? []) {
     if (rt.enabled === false) continue;
     const specRel = rt.adapter_spec ?? `adapters/runtimes/${rt.id}.yaml`;
-    const full = path.join(resolvedRoot, specRel);
+    const full = path.resolve(resolvedRoot, specRel);
     if (fs.existsSync(full)) {
       runtimeAdapters.push(readYamlFile<RuntimeAdapterSpec>(full));
     }
@@ -995,7 +995,7 @@ export function loadProject(rootDir: string, options?: { initiativeId?: string }
       engineId === config.adapters.spec_engine.id && config.adapters.spec_engine.adapter_spec
         ? config.adapters.spec_engine.adapter_spec
         : `adapters/spec-engines/${engineId}.yaml`;
-    const full = path.join(resolvedRoot, specRel);
+    const full = path.resolve(resolvedRoot, specRel);
     if (fs.existsSync(full)) {
       specEngineAdapters.set(engineId, readYamlFile<SpecEngineAdapterSpec>(full));
     }

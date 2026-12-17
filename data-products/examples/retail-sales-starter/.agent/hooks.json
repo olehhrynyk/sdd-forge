@@ -1,0 +1,24 @@
+{
+  "sdd-guard": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "bash .agent/hooks/sdd-session-start.sh",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash .agent/hooks/sdd-pre-tool-use.sh",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
