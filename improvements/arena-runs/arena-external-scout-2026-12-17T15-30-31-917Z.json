@@ -1,0 +1,311 @@
+{
+  "runId": "arena-1797521098169",
+  "flow": "external-scout",
+  "timestamp": "2026-12-17T15:30:31.917Z",
+  "advocateDriver": "antigravity-cli",
+  "skepticDriver": "codex-cli",
+  "minScore": 19,
+  "candidatesEvaluated": 4,
+  "winnersCount": 2,
+  "scored": [
+    {
+      "pitch": {
+        "title": "Wire Triggered Evidence-Only adversarial_critic (doubt_driven) in Factory Stage 5",
+        "slug": "wire-triggered-evidence-only-adversarial-critic",
+        "scope": "framework",
+        "layer": "Loop",
+        "problem": "SDD Forge already scaffolds and validates governance.doubt_driven (enabled, max_cycles, triggers) in src/types.ts (line 192), schemas/config.schema.json (line 44), src/loader.ts (line 353), and src/onboard.ts (line 429); defines model_policy.roles.adversarial_critic (line 436) and WorkerResult issue axis 'doubt' (src/factory/types.ts line 67); renders adversarial_critic in the Stage 5 execution DAG (src/dag-graph.ts line 157); and documents Step 3 evidence-only interrogation (interrogate) in skills/core/sdd-review/SKILL.md (lines 34-36). Yet src/factory/orchestrator.ts and src/factory/state-machine.ts never evaluate doubt_driven triggers or dispatch adversarial_critic. In headless Factory runs, high-risk changes (PII, schema migrations, NO_UNDO infra/contracts, auth boundaries) silently bypass the advertised adversarial security/reliability critic.",
+        "evidence": "Verified via grep across src/: doubt_driven and adversarial_critic appear only in src/types.ts:192, src/loader.ts:353/436, src/onboard.ts:429/548, and src/dag-graph.ts:157—zero references exist in src/factory/orchestrator.ts or src/factory/state-machine.ts. Directly addresses the Security/Reliability specialist hat gap in improvements/inbox/002-specialist-hats-and-roles.md using existing config/schema/DAG contracts rather than inventing new persona abstractions.",
+        "sources": [
+          "improvements/inbox/002-specialist-hats-and-roles.md",
+          "anthropic-engineering",
+          "poteto-noodle"
+        ],
+        "design": "Complete the unimplemented governance.doubt_driven loop seam with zero new config keys: (1) add a pure deterministic trigger evaluator evaluateDoubtDrivenTriggers(rootDir, project, changedFiles) in src/factory/reliability.ts that checks config.governance.doubt_driven?.enabled and matches configured triggers (e.g., pii_detected, schema_migration, irreversible_change, no_undo_diff, auth_boundary_changed, cross_boundary_contract) against context.discovery.entities (pii_candidates), classifyDiffUndoTier(), and modified high-risk paths; (2) in src/factory/orchestrator.ts during RUN_TWO_AXIS_REVIEW, ONLY when doubt_driven is enabled, at least one trigger fires, and action.cycle <= (doubt_driven.max_cycles ?? 2), dispatch role 'adversarial_critic' in parallel (or immediately after) using getDriverForRole('adversarial_critic') with cross-vendor fallback to stage_reviewer driver, accessMode: 'verify' (read + command execution, no source edits), author reasoning stripped, and expectStructuredVerdict: true; (3) mechanically enforce the evidence-only filter from skills/core/sdd-review/SKILL.md (interrogate): any axis:'doubt' blocking issue lacking concrete file/command evidence is deterministically dropped and counted (droppedUnverifiedCount) rather than creating speculative fix churn; (4) record adversarial_critic verdict, matched triggers, and dropped-claim count in timeline, PR comments, and buildApprovalPackage() Box 3. Clean/low-risk runs with no matched triggers incur $0.00.",
+        "files_to_touch": [
+          "src/factory/reliability.ts",
+          "src/factory/orchestrator.ts",
+          "src/factory/presets.ts",
+          "tests/factory-adversarial-critic.test.ts"
+        ],
+        "acceptance_criteria": [
+          "evaluateDoubtDrivenTriggers() deterministically evaluates existing governance.doubt_driven.triggers against PII candidates, NO_UNDO diffs, migrations, contracts, and auth paths with zero external dependencies.",
+          "When doubt_driven.enabled is false OR no configured triggers match, RUN_TWO_AXIS_REVIEW executes zero adversarial_critic calls ($0.00 overhead, backwards-compatible with all existing tests).",
+          "When triggered and within doubt_driven.max_cycles, RUN_TWO_AXIS_REVIEW dispatches adversarial_critic with accessMode: 'verify', stripped author reasoning, and bounded max_cycles.",
+          "Mechanical evidence-only filter drops any axis:'doubt' issue with empty/unsubstantiated evidence and records the dropped count in timeline and audit trail so unverified speculation cannot block a run.",
+          "FACTORY_PRESETS (demo/prod) in src/factory/presets.ts include explicit tier/effort entries for adversarial_critic, and buildApprovalPackage() Box 3 reports triggered doubt-driven verdicts."
+        ],
+        "test_plan": [
+          "Unit tests in tests/factory-adversarial-critic.test.ts for evaluateDoubtDrivenTriggers() across PII, migration, NO_UNDO infra, auth path, disabled config, and non-matching docs-only diff cases.",
+          "Unit tests for the mechanical evidence-only claim filter verifying verified findings survive as blocking axis:'doubt' issues while speculative/empty-evidence findings are dropped and counted.",
+          "Mock-driver orchestrator integration tests verifying (a) zero adversarial_critic calls on low-risk runs, (b) triggered dispatch + fix-cycle resolution on PII/migration runs, and (c) max_cycles bound enforcement.",
+          "Run bun run check:all && bun run secrets:check."
+        ],
+        "doc_updates": [
+          "docs/02-architecture.md (note live headless wiring of governance.doubt_driven / adversarial_critic in Stage 5)",
+          "docs/05-production-factory-deployment.md (document role_drivers.adversarial_critic and trigger behavior)"
+        ],
+        "scores": {
+          "real_impact": 4.6,
+          "novelty_vs_codebase": 4.4,
+          "simplicity_fit": 4.7,
+          "pillar_alignment": 4.9,
+          "evidence_strength": 4.9
+        }
+      },
+      "skeptic": {
+        "candidate_slug": "wire-triggered-evidence-only-adversarial-critic",
+        "veto": false,
+        "critique": "This completes an advertised but missing runtime seam rather than duplicating a feature. `rg -n \"doubt_driven|adversarial_critic|axis.*doubt\" src/factory src/types.ts src/loader.ts src/onboard.ts src/dag-graph.ts schemas/config.schema.json skills/core/sdd-review/SKILL.md` found configuration, onboarding, DAG documentation, and the `doubt` axis, but no orchestrator/state-machine dispatch. Before adoption, canonicalize trigger names: onboarding emits `irreversible_operation`, while the proposal uses several different names, and the schema currently accepts arbitrary strings. The evidence filter also needs stronger structure because `parseStructuredVerdict()` substitutes missing evidence with `reviewer-output`; nonempty text is not proof of a reproduced command and observed output. Finally, Box 3 cannot report triggers and dropped counts after reload unless that audit state is persisted or deterministically reconstructible, yet the file list omits context types/schema. Restrict PII activation to changed PII-bearing surfaces so ordinary data products do not pay for a critic every cycle. `git status --short` at audit end showed only pre-existing `D improvements/inbox/001-project-inputs-contract.md` and `?? improvements/inbox/002-specialist-hats-and-roles.md`; no files were modified by this audit.",
+        "scores": {
+          "real_impact": 4.3,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 3.4,
+          "pillar_alignment": 4.6,
+          "evidence_strength": 4.9
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.4,
+        "novelty_vs_codebase": 4.2,
+        "simplicity_fit": 3.9,
+        "pillar_alignment": 4.7,
+        "evidence_strength": 4.9
+      },
+      "totalScore": 22.1,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Path-Triggered Specialist Lenses for Spec Slices & Stage 5 / Per-Wave Reviews",
+        "slug": "path-triggered-specialist-lenses",
+        "scope": "framework",
+        "layer": "Loop",
+        "problem": "SDD Forge uses workflow/authority roles (implementer, stage_reviewer, reviewer_standards, reviewer_spec) to avoid chatty org-chart persona bloat, but src/factory/orchestrator.ts currently dispatches static, path-blind prompts and minimal pointers (['.sdd/constitution.md', contextPath]) during WAVE_X_REVIEW (lines 1789-1818) and RUN_TWO_AXIS_REVIEW (lines 2151-2183), and never even passes active Domain Pack validation checklists into reviewer_standards. Meanwhile, src/spec-slicer.ts (lines 76-108) dumps all active pack safety rules indiscriminately without attaching specialist constraints when a task modifies Dockerfiles, CI workflows, Terraform/IaC, auth boundaries, SQL migrations, or test suites. Adding a planner-managed tasks[].hat schema field would introduce redundant config/schema bloat because SddTask already declares output_paths and slice_type.",
+        "evidence": "Direct code inspection of src/factory/orchestrator.ts (lines 1680-1711, 1789-1818, 2151-2183) confirms reviewer_standards receives only ['.sdd/constitution.md', contextPath] and static objective prose regardless of modified file paths, and skills/core/sdd-review/SKILL.md references security-checklist.md and Domain Pack checklists that are never mechanically wired into headless Factory WorkerBriefs. Supported by improvements/inbox/002-specialist-hats-and-roles.md (Direction 1 & 5) and Anthropic's context-engineering guidance on progressive disclosure over permanent persona bloat.",
+        "sources": [
+          "improvements/inbox/002-specialist-hats-and-roles.md",
+          "anthropic-engineering",
+          "anthropics-skills",
+          "vercel-agent-skills"
+        ],
+        "design": "Introduce a single zero-dep deterministic lens resolver (src/specialist-lenses.ts) that derives active specialist lenses purely from existing task.output_paths, task.slice_type, and git changed files (reusing listChangedFilesAgainstBase from src/factory/reliability.ts)—requiring zero new fields on SddTask or context.schema.json. Ship 4 concise, falsifiable built-in lenses (devops-infra for Dockerfile/docker-compose/.github/workflows/infra/*.tf/k8s; security-auth for auth/rbac/oauth/jwt/crypto/middleware; data-migration for migrations/*.sql/odps.yaml/contracts/odcs; qa-test-rigor for tests/*.test.*/test_*.py) plus automatic attachment of active Domain Pack stage_hooks.validation.checklists and optional declarative review_lenses entries in pack.yaml or .sdd/config.yaml. Wire into three seams at $0.00 extra LLM cost: (1) src/spec-slicer.ts appends a '## Matched Specialist Lenses' section only for lenses matching task.output_paths so implementers satisfy specialist invariants upfront; (2) src/factory/orchestrator.ts injects matched lens checklist pointers and targeted audit criteria into WAVE_X_REVIEW (stage_reviewer) and RUN_TWO_AXIS_REVIEW (reviewer_standards) WorkerBriefs; (3) src/factory/reliability.ts (buildApprovalPackage) lists activated lenses in Box 3 for human gate auditability.",
+        "files_to_touch": [
+          "src/specialist-lenses.ts",
+          "src/types.ts",
+          "src/spec-slicer.ts",
+          "src/factory/orchestrator.ts",
+          "src/factory/reliability.ts",
+          "schemas/config.schema.json",
+          "skills/core/sdd-review/SKILL.md",
+          "tests/specialist-lenses.test.ts"
+        ],
+        "acceptance_criteria": [
+          "resolveSpecialistLenses(paths, project) deterministically matches built-in lenses (devops-infra, security-auth, data-migration, qa-test-rigor), active Domain Pack validation checklists, and optional pack/config custom review_lenses with zero external npm dependencies.",
+          "When no trigger paths match, zero extra lens text or pointers are added and zero extra LLM calls are dispatched ($0.00 overhead).",
+          "sliceSpecForTask() includes '## Matched Specialist Lenses' only for lenses triggered by task.output_paths.",
+          "WAVE_X_REVIEW (stage_reviewer) and Stage 5 RUN_TWO_AXIS_REVIEW (reviewer_standards) automatically include matched lens pointers and checklist criteria in their WorkerBrief without spawning extra reviewer agents.",
+          "buildApprovalPackage() records matched specialist lenses in Box 3 (Checks & Verdicts), and SddTask / context.schema.json remain unchanged (no tasks[].hat bloat)."
+        ],
+        "test_plan": [
+          "Unit tests in tests/specialist-lenses.test.ts covering path matching for Dockerfile, .github/workflows/*.yml, infra/*.tf, auth/**, migrations/**, tests/**, custom config/pack lenses, deduplication, and empty-match zero-overhead behavior.",
+          "Spec-slicer unit test verifying sliceSpecForTask() injects matched specialist invariants for an infra/auth task and omits them for a plain docs task.",
+          "Mock-driver Factory orchestrator test verifying reviewer_standards and stage_reviewer WorkerBriefs receive matched lens pointers and checklist criteria while preserving the 2-call Stage 5 review budget.",
+          "Run bun run check:all && bun run secrets:check."
+        ],
+        "doc_updates": [
+          "docs/02-architecture.md (document Path-Triggered Specialist Lenses in Stage 4 slicing & Stage 5 review)",
+          "docs/07-developer-customization-guide.md (document custom review_lenses in pack.yaml and .sdd/config.yaml)",
+          "skills/core/sdd-review/SKILL.md (reflect automatic path-triggered lens and pack checklist attachment)"
+        ],
+        "scores": {
+          "real_impact": 4.8,
+          "novelty_vs_codebase": 4.6,
+          "simplicity_fit": 4.8,
+          "pillar_alignment": 4.9,
+          "evidence_strength": 4.6
+        }
+      },
+      "skeptic": {
+        "candidate_slug": "path-triggered-specialist-lenses",
+        "veto": false,
+        "critique": "The gap is real: `sed -n '1798,1822p' src/factory/orchestrator.ts` showed wave review pointers limited to constitution, context, and changed files; `sed -n '2150,2182p'` showed reviewer_standards receives only constitution and context despite claiming Domain Pack coverage. `rg -n \"review_lenses|specialist-lenses|Matched Specialist Lenses\" src schemas skills` found no implementation, while the adopted/proposal inventory contained only IMP-000–002. Scope should be tightened: per-wave resolution must use that wave's reviewed files, not the repository-wide diff; custom lens configuration needs one explicit schema location and glob semantics; and matched prompt text is not literally $0.00 because it adds tokens, only zero additional calls. Path names also cannot reliably identify semantic auth boundaries, so built-ins should be conservative and auditable. Preflight `sed -n '1,240p' .claude/worker.md` returned `No such file or directory`; `find .. -path '*/.claude/worker.md'` found only nested Data Product copies.",
+        "scores": {
+          "real_impact": 3.8,
+          "novelty_vs_codebase": 4.3,
+          "simplicity_fit": 3.4,
+          "pillar_alignment": 4.2,
+          "evidence_strength": 3.6
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.2,
+        "novelty_vs_codebase": 4.4,
+        "simplicity_fit": 4,
+        "pillar_alignment": 4.5,
+        "evidence_strength": 4
+      },
+      "totalScore": 21.1,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Pluggable devops-platform Domain Pack & Tool-First IaC/CI/Container Static Gatekeeper",
+        "slug": "devops-platform-pack-and-static-check",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "SDD Forge ships Domain Packs and tool-first deterministic static checks for Data Engineering (src/etl-check.ts, src/sql-check.ts), AI Data Products (src/ai-check.ts), Open Data Products (validate-odps.ts), and Backend APIs (skills/packs/backend-api/), and classifyDiffUndoTier() in src/factory/reliability.ts already treats infra/** as NO_UNDO. However, there is zero Domain Pack or mechanical static gatekeeper for DevOps / CI-CD / Container / IaC files (Dockerfile, docker-compose*.yml, .github/workflows/**, .gitlab-ci.yml, *.tf, k8s/**/*.yaml). Common production footguns—floating :latest base images, root or privileged containers, unpinned GitHub Actions (@v4/@main), missing least-privilege workflow permissions, curl|sh installs, wildcard IAM policies, and 0.0.0.0/0 admin ingress—pass check --stage review unchecked.",
+        "evidence": "Direct inspection of skills/packs/ (only ai-data-product, backend-api, data-engineering, open-data-product), src/onboard.ts (line 82 ALL_KNOWN_PACKS), src/gatekeeper.ts (lines 12, 258-348), and src/types.ts (QualityChecksConfig only has etl and ai). Directly requested in improvements/inbox/002-specialist-hats-and-roles.md (Direction 2) and aligned with OpenAI Codex harness engineering (deterministic tool-first verification before LLM review).",
+        "sources": [
+          "improvements/inbox/002-specialist-hats-and-roles.md",
+          "openai-codex-engineering",
+          "poteto-noodle"
+        ],
+        "design": "Create a zero-dep DevOps/IaC static analyzer (src/devops-check.ts) mirroring src/etl-check.ts and src/ai-check.ts: (1) implement analyzeDevopsSource() and runDevopsCheck() with configurable QualityChecksConfig.devops (enabled, prefer_external_tools, per-rule severities error|warn|off) covering 8 high-signal deterministic rules: dockerfile-latest-tag, dockerfile-root-user, dockerfile-curl-pipe-sh, compose-privileged-container, gha-unpinned-action, gha-missing-permissions, iac-wildcard-iam, and iac-public-admin-cidr; (2) follow SDD Forge's tool-first pattern by invoking optional external OSS analyzers (hadolint, actionlint, tflint) via Bun.spawnSync when present on PATH while always running the zero-dep built-in analyzer as guaranteed baseline/fallback; (3) wire into src/gatekeeper.ts (add GatekeeperStage 'devops', and auto-run in evaluateStageGate(..., 'review') when devops-platform pack is active, quality_checks.devops.enabled is true, or DevOps/IaC files appear in task output_paths), src/cli.ts (check --stage devops), src/types.ts, and schemas/config.schema.json; (4) ship pluggable Domain Pack skills/packs/devops-platform/ (pack.yaml, checklists/devops-platform-gates.md, skills/sdd-infra-scan/SKILL.md, skills/sdd-deploy-verify/SKILL.md) with gate_escalations requiring platform_engineer / security_reviewer human approval on IAM or production infra changes, and register 'devops-platform' in src/onboard.ts (ALL_KNOWN_PACKS + optional prereq entries for hadolint/actionlint/tflint).",
+        "files_to_touch": [
+          "src/devops-check.ts",
+          "src/types.ts",
+          "src/gatekeeper.ts",
+          "src/cli.ts",
+          "src/onboard.ts",
+          "schemas/config.schema.json",
+          "skills/packs/devops-platform/pack.yaml",
+          "skills/packs/devops-platform/checklists/devops-platform-gates.md",
+          "skills/packs/devops-platform/skills/sdd-infra-scan/SKILL.md",
+          "skills/packs/devops-platform/skills/sdd-deploy-verify/SKILL.md",
+          "tests/devops-check.test.ts"
+        ],
+        "acceptance_criteria": [
+          "analyzeDevopsSource() accurately flags all 8 built-in DevOps/IaC rules with line numbers and zero false positives on compliant pinned Dockerfiles, SHA-pinned GitHub Actions with explicit permissions, and scoped Terraform IAM/security groups.",
+          "runDevopsCheck() gracefully detects optional hadolint/actionlint/tflint when installed and operates identically with zero external npm dependencies when none are installed.",
+          "Per-rule severity overrides (error | warn | off) under .sdd/config.yaml#quality_checks.devops are respected and schema-validated via schemas/config.schema.json.",
+          "bun src/cli.ts check --stage devops works standalone, and evaluateStageGate(..., 'review') runs devops checks automatically when devops-platform pack is enabled or DevOps/IaC files are in output_paths.",
+          "skills/packs/devops-platform/ passes bun run validate, bun run compile:check, and can be selected via bun run onboard --packs devops-platform."
+        ],
+        "test_plan": [
+          "Unit tests in tests/devops-check.test.ts covering positive & negative fixtures for every rule (Dockerfile, docker-compose.yml, .github/workflows/ci.yml, main.tf, k8s/deploy.yaml), per-rule severity overrides (error/warn/off), and clean fallback when external binaries are absent.",
+          "Gatekeeper integration test verifying check --stage review blocks unpinned GitHub Action / root Dockerfile in output_paths and passes once fixed.",
+          "Onboarding & pack loader test verifying skills/packs/devops-platform/pack.yaml loads, compiles skills cleanly across runtimes, and triggers gate_escalations.",
+          "Run bun run check:all && bun run secrets:check."
+        ],
+        "doc_updates": [
+          "docs/03-pluggability-and-adapters.md (add devops-platform to built-in Domain Packs table)",
+          "docs/06-evaluations-and-checks.md (document check --stage devops and quality_checks.devops rules)",
+          "docs/07-developer-customization-guide.md (document DevOps rule configuration and optional OSS tool integration)"
+        ],
+        "scores": {
+          "real_impact": 4.7,
+          "novelty_vs_codebase": 4.9,
+          "simplicity_fit": 4.6,
+          "pillar_alignment": 4.9,
+          "evidence_strength": 4.5
+        }
+      },
+      "skeptic": {
+        "candidate_slug": "devops-platform-pack-and-static-check",
+        "veto": true,
+        "veto_reason": "excessive_complexity",
+        "critique": "The capability is absent: `rg -n \"devops|Dockerfile|actionlint|hadolint|tflint|privileged|0\\.0\\.0\\.0/0\" src schemas skills/packs tests` found only Docker markers and an OpenHands compose test, while `rg -n \"GatekeeperStage|ALL_KNOWN_PACKS\"` confirmed no devops stage or pack. Nevertheless this bundles a new pack, two skills, eight cross-language rules, three external-tool adapters, auto-activation, configuration, and gate escalation. A zero-dependency lexical analyzer cannot credibly promise zero false positives across multi-stage Dockerfiles, nested GitHub permissions, Compose/Kubernetes YAML, Terraform modules/dynamic expressions, IAM policies, and port-aware CIDRs. Automatic blocking merely because an output path looks infrastructural also breaks the existing pack/config opt-in pattern. Split this into a checklist/tool-discovery pack first; add only independently validated high-confidence rules later, defaulting uncertain findings to warnings.",
+        "scores": {
+          "real_impact": 4.1,
+          "novelty_vs_codebase": 4.7,
+          "simplicity_fit": 1.5,
+          "pillar_alignment": 2.8,
+          "evidence_strength": 2.8
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.3,
+        "novelty_vs_codebase": 4.8,
+        "simplicity_fit": 2.7,
+        "pillar_alignment": 3.6,
+        "evidence_strength": 3.5
+      },
+      "totalScore": 18.9,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [excessive_complexity]: The capability is absent: `rg -n \"devops|Dockerfile|actionlint|hadolint|tflint|privileged|0\\.0\\.0\\.0/0\" src schemas skills/packs tests` found only Docker markers and an OpenHands compose test, while `rg -n \"GatekeeperStage|ALL_KNOWN_PACKS\"` confirmed no devops stage or pack. Nevertheless this bundles a new pack, two skills, eight cross-language rules, three external-tool adapters, auto-activation, configuration, and gate escalation. A zero-dependency lexical analyzer cannot credibly promise zero false positives across multi-stage Dockerfiles, nested GitHub permissions, Compose/Kubernetes YAML, Terraform modules/dynamic expressions, IAM policies, and port-aware CIDRs. Automatic blocking merely because an output path looks infrastructural also breaks the existing pack/config opt-in pattern. Split this into a checklist/tool-discovery pack first; add only independently validated high-confidence rules later, defaulting uncertain findings to warnings.",
+        "Arena score 18.9/25 below threshold 19/25"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Mechanical Quality Engineering (qa-check) Static Test-Rigour Gatekeeper",
+        "slug": "mechanical-qa-test-rigour-gatekeeper",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "SDD Forge enforces that tests run, but has no mechanical audit of test suite quality. Both src/etl-check.ts (line 81) and src/ai-check.ts (line 89) explicitly exclude test files (*.test.ts, test_*.py, *_test.py), src/gatekeeper.ts (stage 'code') checks only that declared output_paths exist on disk, and runDataProductFuzz() in src/factory/operations.ts probes SQLite mart data rather than test code. In autonomous LLM loops, implementers frequently pass 'tests exit 0' by emitting zero-assertion smoke tests, tautological assertions (expect(true).toBe(true) / assert True), silently skipped/focused tests (test.skip, it.only, @pytest.mark.skip), swallowed exceptions inside test catch blocks, or flaky wall-clock/unseeded-random tests—wasting Stage 5 review tokens or leaking brittle tests into main.",
+        "evidence": "Verified in src/etl-check.ts (line 81), src/ai-check.ts (line 89), src/gatekeeper.ts (lines 215-328), and src/factory/operations.ts (lines 510-603). Directly motivated by improvements/inbox/002-specialist-hats-and-roles.md (Direction 3), obra/superpowers TDD verification discipline, and Anthropic/OpenAI harness engineering findings on test reward-hacking in autonomous coding agents.",
+        "sources": [
+          "improvements/inbox/002-specialist-hats-and-roles.md",
+          "obra-superpowers",
+          "anthropic-engineering",
+          "openai-codex-engineering"
+        ],
+        "design": "Add a zero-dep deterministic test-quality analyzer (src/qa-check.ts) implementing a concrete Quality Engineering hat at $0.00 via SDD Forge's QualityCheckDomainConfig pattern (quality_checks.qa in src/types.ts and schemas/config.schema.json). Support TypeScript/JavaScript (bun:test, Jest, Vitest) and Python (pytest, unittest) test files with 6 configurable rules (DEFAULT_QA_RULES): (1) test-zero-assertions (error): detects test()/it()/def test_* blocks with zero assertion calls (expect, assert, assertEqual*, pytest.raises, assertRaises); (2) test-tautology (error): detects trivial constant tautologies (expect(true).toBe(true), expect(1).toEqual(1), assert True, assert 1 == 1); (3) test-focused-only (error): detects test.only/it.only/describe.only; (4) test-skipped-untracked (warn): detects test.skip/it.skip/xit/@pytest.mark.skip without an inline issue/waiver reference; (5) test-swallowed-exception (error): detects empty catch {} or bare except: pass inside test blocks; (6) test-flaky-nondeterminism (warn): detects unseeded Math.random()/random.random() or raw sleep calls in unit test files. Also provide checkTaskTestCoverage(project) (warn by default, configurable to error) flagging vertical_slice tasks whose output_paths contain zero test files and no companion verification task covering the same spec_refs. Wire into src/gatekeeper.ts (new GatekeeperStage 'qa', and automatically invoked inside evaluateStageGate(..., 'review') on test files in output_paths) and src/cli.ts (check --stage qa).",
+        "files_to_touch": [
+          "src/qa-check.ts",
+          "src/types.ts",
+          "src/gatekeeper.ts",
+          "src/cli.ts",
+          "schemas/config.schema.json",
+          "skills/core/sdd-verify/SKILL.md",
+          "tests/qa-check.test.ts"
+        ],
+        "acceptance_criteria": [
+          "analyzeQaTestSource() detects zero-assertion tests, tautologies, .only focuses, untracked .skip markers, swallowed exceptions in tests, and unseeded randomness/sleep flakiness across TS/JS and Python test files with accurate file:line reporting and zero external npm dependencies.",
+          "Does not false-positive on helper functions outside test blocks, valid helper-wrapped assertions when configured, or legitimate negative-path tests (expect(() => ...).toThrow(), pytest.raises).",
+          "checkTaskTestCoverage() warns (or fails when configured as error) when a vertical_slice task has no test artifact in output_paths and no verification task covering its spec_refs.",
+          "bun src/cli.ts check --stage qa runs standalone, and evaluateStageGate(..., 'review') automatically enforces quality_checks.qa on test files declared in task output_paths (respecting quality_checks.qa.enabled and per-rule severities).",
+          "Existing SDD Forge repository tests in tests/*.test.ts pass bun src/cli.ts check --stage qa cleanly with zero false-positive errors."
+        ],
+        "test_plan": [
+          "Unit tests in tests/qa-check.test.ts covering TS/JS and Python fixtures for all 6 rules, clean passing tests (including negative-path toThrow/pytest.raises), per-rule severity overrides (error/warn/off), and task-to-test coverage detection.",
+          "Self-dogfooding test running runQaCheck() against SDD Forge's own tests/ directory to verify zero false-positive errors.",
+          "Gatekeeper integration test verifying check --stage review catches a zero-assertion or test.only test file in task output_paths.",
+          "Run bun run check:all && bun run secrets:check."
+        ],
+        "doc_updates": [
+          "docs/06-evaluations-and-checks.md (document check --stage qa and quality_checks.qa rules)",
+          "docs/07-developer-customization-guide.md (document quality_checks.qa configuration and rule overrides)",
+          "skills/core/sdd-verify/SKILL.md (note mechanical test-rigour gate enforced before Stage 6)"
+        ],
+        "scores": {
+          "real_impact": 4.9,
+          "novelty_vs_codebase": 4.8,
+          "simplicity_fit": 4.7,
+          "pillar_alignment": 5,
+          "evidence_strength": 4.8
+        }
+      },
+      "skeptic": {
+        "candidate_slug": "mechanical-qa-test-rigour-gatekeeper",
+        "veto": true,
+        "veto_reason": "excessive_complexity",
+        "critique": "`rg -n \"test\\\\\\.\\[jt\\]s|test_|_test|SKIP_DIRS|tests\" src/etl-check.ts src/ai-check.ts` confirmed both analyzers skip test directories/files, and `rg -n \"qa-check|zero.assert|test\\.only|pytest\\.mark\\.skip\" src schemas skills/core tests` found no QA analyzer. But reliably finding assertion-free test blocks in JS/TS and Python requires syntax trees, scope/call-graph handling, and framework-specific semantics; lexical matching cannot both recognize helper-wrapped assertions and avoid counting assertions outside a test. Seed state may live in fixtures, sleeps may be intentional integration synchronization, and shared `spec_refs` do not establish behavioral test coverage. The claimed self-dogfood cleanliness and low false-positive rate have no fixture or telemetry evidence. A much smaller high-confidence gate for focused tests, explicit constant tautologies, and unwaived skips could fit; the proposed six-rule multi-language analyzer plus task-coverage inference does not.",
+        "scores": {
+          "real_impact": 3.7,
+          "novelty_vs_codebase": 4.5,
+          "simplicity_fit": 1.2,
+          "pillar_alignment": 2.4,
+          "evidence_strength": 2.4
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.2,
+        "novelty_vs_codebase": 4.6,
+        "simplicity_fit": 2.6,
+        "pillar_alignment": 3.4,
+        "evidence_strength": 3.4
+      },
+      "totalScore": 18.2,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [excessive_complexity]: `rg -n \"test\\\\\\.\\[jt\\]s|test_|_test|SKIP_DIRS|tests\" src/etl-check.ts src/ai-check.ts` confirmed both analyzers skip test directories/files, and `rg -n \"qa-check|zero.assert|test\\.only|pytest\\.mark\\.skip\" src schemas skills/core tests` found no QA analyzer. But reliably finding assertion-free test blocks in JS/TS and Python requires syntax trees, scope/call-graph handling, and framework-specific semantics; lexical matching cannot both recognize helper-wrapped assertions and avoid counting assertions outside a test. Seed state may live in fixtures, sleeps may be intentional integration synchronization, and shared `spec_refs` do not establish behavioral test coverage. The claimed self-dogfood cleanliness and low false-positive rate have no fixture or telemetry evidence. A much smaller high-confidence gate for focused tests, explicit constant tautologies, and unwaived skips could fit; the proposed six-rule multi-language analyzer plus task-coverage inference does not.",
+        "Arena score 18.2/25 below threshold 19/25"
+      ]
+    }
+  ]
+}

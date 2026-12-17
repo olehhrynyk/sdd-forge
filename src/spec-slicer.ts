@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { resolveSpecialistLenses } from "./specialist-lenses.ts";
 import type { LoadedProject, SddTask } from "./types.ts";
 
 export interface SpecSliceResult {
@@ -105,6 +106,10 @@ export function sliceSpecForTask(project: LoadedProject, task: SddTask): SpecSli
   }
   if (safetyRules.length > 0) {
     lines.push("## Active Domain Pack Safety Rules", ...safetyRules, "");
+  }
+  const specialistLenses = resolveSpecialistLenses(task.output_paths ?? [], project);
+  if (specialistLenses.specSliceSection) {
+    lines.push(specialistLenses.specSliceSection, "");
   }
 
   const markdown = lines.join("\n");

@@ -151,9 +151,21 @@ export interface InputsHygieneConfig {
   allow_pii_paths?: string[];
 }
 
+export interface ReviewLensConfig {
+  id: string;
+  label: string;
+  /** Path globs (supports `*`, `**`, exact basenames) that trigger this lens. */
+  match_paths: string[];
+  /** Concise, falsifiable invariants injected into Spec Slicer & Stage 5 / Wave Review. */
+  invariants: string[];
+  /** Optional relative checklist markdown paths passed as WorkerBrief pointers. */
+  checklists?: string[];
+}
+
 export interface QualityChecksConfig {
   etl?: QualityCheckDomainConfig;
   ai?: QualityCheckDomainConfig;
+  test_integrity?: QualityCheckDomainConfig;
 }
 
 export interface SelfImproveConfig {
@@ -256,8 +268,10 @@ export interface SddConfig {
   };
   /** Pluggable repo/data-product knowledge graph automatically connected to all agents via MCP */
   context_graph?: ContextGraphConfig;
-  /** Configurable deterministic quality & safety checks for ETL pipelines and AI Data Products */
+  /** Configurable deterministic quality & safety checks for ETL pipelines, AI Data Products & test integrity */
   quality_checks?: QualityChecksConfig;
+  /** Optional custom path-triggered specialist lenses appended to built-in DevOps/Security/Data/QA lenses (IMP-004) */
+  review_lenses?: ReviewLensConfig[];
   model_policy?: {
     default_tier?: string;
     roles?: Record<string, { tier: string; effort?: string }>;
@@ -394,6 +408,17 @@ export interface SddContext {
     proposal_path?: string | null;
     last_run_at?: string;
   };
+  /** Persisted Stage 5 doubt-driven adversarial_critic audit metadata (IMP-003) */
+  doubt_audit?: {
+    verdict: "pass" | "fail" | "skipped";
+    cycle: number;
+    driver?: string;
+    model?: string;
+    triggers: string[];
+    dropped_unverified_count: number;
+    blocking_count: number;
+    ran_at: string;
+  };
   tasks: SddTask[];
   issues?: Array<Record<string, unknown>>;
 }
@@ -415,7 +440,7 @@ export interface DomainPackManifest {
     requirements?: { mandatory_topics?: string[] };
     specification?: { required_sections?: string[] };
     implementation?: { safety_rules?: string[] };
-    validation?: { checklists?: string[] };
+    validation?: { checklists?: string[]; review_lenses?: ReviewLensConfig[] };
     runtime_verify?: { skill?: string; checks?: string[] };
   };
   gate_escalations?: Array<{

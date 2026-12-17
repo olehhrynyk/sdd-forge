@@ -107,7 +107,7 @@ bun run factory fuzz      # 8-probe adversarial Data Product fuzz suite + REGRES
 bun run factory garden    # Structural code-gardening health audit (0-100 score; pass `-- --emit-plan` for reviewable draft tasks)
 bun run factory retro     # Operational retro: Harness/Loop/Graph layer attribution, re-read/cache token audit, schedule health (`-- --emit-constraints` for Stage 7 YAML proposals)
 bun run skills list       # Product-scoped skills & opt-in Skill Scout (`skills scout [--apply]`, `skills add <path|repo/skill>`, `skills promote <name>`, `skills check`)
-bun run evolve list       # Self-Improvement & AI Arena (`evolve scout [--web]`, `evolve from-run`, `evolve apply IMP-XXX`, `evolve reject IMP-XXX`)
+bun run evolve list       # Self-Improvement & AI Arena (`evolve scout [--driver a,b --skeptic-driver c]`, `evolve from-run`, `evolve apply IMP-XXX`, `evolve reject IMP-XXX`)
 bun run reconcile         # Strongly typed JSON Schema validation (.sdd/*.yaml) + contract-driven ODCS v3.1 live SQLite reconciliation (`--json`, `--db`, `--contract`)
 bun run secrets:check     # gitleaks-first staged secret scanner (plus zero-dep fallback & Git pre-commit hook)
 bun src/cli.ts check --stage <inputs|explainer|interviewer|spec|planner|code|review|etl|ai> # Mechanical stage, inputs hygiene (PII/env-only/size), secret, ODPS/ODCS, SQL/DDL, ETL & AI gatekeeper
@@ -119,7 +119,7 @@ bun run report            # Generate ADRs, Solution Architecture, & Markdown/HTM
 bun run estimate          # Pre-flight token & USD cost estimate (--driver claude-cli|codex-cli|antigravity-cli|openhands --preset demo|prod)
 bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, agy, openhands, codegraph, docker)
 bun run validate          # Validate schemas, SKILL.md frontmatter, adapter contracts, and active project refs
-bun test                  # Run full test suite (196 tests: compiler, onboard, inputs hygiene/provenance/manifest, ODPS/ODCS, typed validation/reconcile, SQL/ETL/AI checks, secrets, drivers, reliability, operations, fuzz, skill scout, evolve arena)
+bun test                  # Run full test suite (214 tests: compiler, onboard, inputs hygiene/provenance/manifest, specialist lenses, devops pack, test-integrity, test_runner gate, adversarial_critic, ODPS/ODCS, typed validation/reconcile, SQL/ETL/AI checks, secrets, drivers, reliability, operations, fuzz, skill scout, evolve arena)
 bun run evals             # Run 5-tier offline eval suite (96 evals: routing, guardrails, parity, anti-slop, resilience & precision/recall)
 bun run evals:report      # Run 5-tier evals and emit structured evals/last-report.json scorecard
 bun run evals:live        # (Opt-in) Run live LLM behavioral pressure evals with Promptfoo (evals/promptfoo.yaml)
@@ -167,14 +167,15 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 │       ├── data-engineering/            # Pack #1: /sdd-scan, /sdd-reconcile, PII/MERGE/null-guard gates
 │       ├── backend-api/                 # Pack #2: /sdd-api-scan, /sdd-smoke-verify, OpenAPI/authz/idempotency gates
 │       ├── open-data-product/           # Pack #3: /sdd-odps-scan, /sdd-odps-author, /sdd-odps-verify (ODPS 4.0 + ODCS v3.1)
-│       └── ai-data-product/             # Pack #4: /sdd-ai-scan, /sdd-ai-eval, PII-to-LLM/model-pinning/eval gates & Gate 6 escalation
+│       ├── ai-data-product/             # Pack #4: /sdd-ai-scan, /sdd-ai-eval, PII-to-LLM/model-pinning/eval gates & Gate 6 escalation
+│       └── devops-platform/             # Pack #5: /sdd-infra-scan, /sdd-deploy-verify, supply-chain/IAM/rollback gates & OSS linter discovery
 ├── adapters/
 │   ├── interfaces/                      # Formal contracts for Runtime Adapters, Spec Engine Adapters, Domain Packs
 │   ├── runtimes/                        # claude-code.yaml, codex.yaml, antigravity.yaml (GEMINI.md + .agent/)
 │   └── spec-engines/                    # openspec.yaml, github-speckit.yaml, kiro.yaml
 ├── templates/                           # Self-documented declarative project templates (`onboard.yaml`)
 ├── src/                                 # Zero-dependency Bun/TS compiler, onboarder, sync, upstream, gatekeeper, secret/SQL/ETL/AI checks, slicer, DAG, reliability & operations
-├── tests/                               # 37 test suites (196 tests) + tests/fixtures/starter-project/ isolated reference fixture
+├── tests/                               # 42 test suites (214 tests) + tests/fixtures/starter-project/ isolated reference fixture
 ├── evals/                               # 5-tier offline eval suite (96 evals) + opt-in Promptfoo live LLM pressure evals (promptfoo.yaml)
 ├── .github/workflows/ci.yml             # Automated GitHub Actions CI (check:all, gitleaks, fuzz, garden + manual live Promptfoo dispatch)
 ├── data-products/

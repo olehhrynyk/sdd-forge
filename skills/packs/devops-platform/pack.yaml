@@ -1,0 +1,80 @@
+id: "devops-platform"
+name: "DevOps, CI/CD & Infrastructure Pack"
+version: "0.1.0"
+description: "Opt-in Domain Pack for containerized services, CI/CD pipelines, and Infrastructure-as-Code adding infra discovery, supply-chain/IAM/rollback checklists, OSS linter delegation (hadolint/actionlint/tflint), and security/platform gate escalations."
+
+applies_to:
+  project_types: ["devops-platform", "infrastructure", "ci-cd"]
+  file_markers:
+    - "Dockerfile"
+    - "docker-compose.yml"
+    - ".github/workflows/"
+    - "terraform/"
+    - "k8s/"
+
+required_capabilities:
+  - "test_runner"
+  - "secret_scanner"
+
+stage_hooks:
+  prep:
+    skill: "sdd-infra-scan"
+    optional: true
+    outputs: ".sdd/scan-results/infra-surface.yaml"
+
+  discovery:
+    extract:
+      - "container_and_runtime_images"
+      - "ci_cd_workflow_permissions"
+      - "iac_modules_and_blast_radius"
+      - "secret_and_iam_boundaries"
+
+  requirements:
+    mandatory_topics:
+      - "image_pinning_and_supply_chain"
+      - "least_privilege_iam_and_secrets"
+      - "deployment_rollback_and_blast_radius"
+      - "ci_permissions_and_runner_isolation"
+      - "observability_and_health_probes"
+
+  specification:
+    required_sections:
+      - "Runtime & Supply Chain Pinning"
+      - "IAM & Secret Boundaries"
+      - "Deployment Rollback & Blast Radius"
+      - "CI/CD Permissions & Isolation"
+      - "Health Probes & Observability"
+
+  implementation:
+    safety_rules:
+      - "Pin base container images to explicit version tags or immutable digests and run containers as a non-root user"
+      - "Pin third-party GitHub Actions / CI steps and declare explicit least-privilege workflow permissions"
+      - "Scope IAM policies and network ingress rules to explicit least-privilege resources (never wildcard admin or open 0.0.0.0/0 admin ports)"
+      - "Inject all runtime credentials via environment/secret-manager bindings, never baking secrets into Dockerfiles, manifests, or IaC state"
+      - "Define health/readiness probes and a documented, testable rollback path for every production deployment change"
+
+  validation:
+    checklists:
+      - "skills/packs/devops-platform/checklists/devops-platform-gates.md"
+
+  runtime_verify:
+    skill: "sdd-deploy-verify"
+    checks:
+      - "oss_infra_linters_hadolint_actionlint_tflint"
+      - "container_compose_config_valid"
+      - "iac_validate_and_dry_run_plan"
+      - "zero_secrets_in_infra_manifests"
+
+gate_escalations:
+  - condition: "auth_boundary_changed == true"
+    gate: "gate_5_review"
+    force_mode: "human"
+    add_approvers:
+      - role: "security_reviewer"
+        scope: "Audit IAM, CI permissions, network ingress, and secret boundaries"
+  - condition: "breaking_contract_change == true"
+    gate: "gate_3_spec"
+    force_mode: "human"
+    add_approvers:
+      - role: "platform_engineer"
+        scope: "Approve breaking infrastructure, deployment topology, or rollback contract changes"

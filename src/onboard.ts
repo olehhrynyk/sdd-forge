@@ -79,7 +79,13 @@ export interface OnboardProjectResult {
 }
 
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]*$/;
-const ALL_KNOWN_PACKS = ["data-engineering", "open-data-product", "ai-data-product", "backend-api"] as const;
+const ALL_KNOWN_PACKS = [
+  "data-engineering",
+  "open-data-product",
+  "ai-data-product",
+  "backend-api",
+  "devops-platform",
+] as const;
 const ALL_KNOWN_RUNTIMES: RuntimeId[] = ["claude-code", "codex", "antigravity"];
 
 function slugifyId(raw: string): string {
@@ -95,7 +101,7 @@ function commandExists(bin: string): boolean {
   return proc.exitCode === 0;
 }
 
-export function checkOnboardingPrereqs(): PrereqStatus[] {
+export function checkOnboardingPrereqs(selectedPacks?: string[]): PrereqStatus[] {
   const items: Array<{ tool: string; purpose: string }> = [
     { tool: "bun", purpose: "Core SDD Forge runtime & compiler" },
     { tool: "git", purpose: "Worktrees, PRs & secret hook" },
@@ -106,6 +112,13 @@ export function checkOnboardingPrereqs(): PrereqStatus[] {
     { tool: "ruff", purpose: "Python/ETL static linter (builtin fallback available)" },
     { tool: "codegraph", purpose: "Context Graph MCP (builtin fallback available)" },
   ];
+  if (selectedPacks?.includes("devops-platform")) {
+    items.push(
+      { tool: "hadolint", purpose: "Optional Dockerfile linter (devops-platform pack)" },
+      { tool: "actionlint", purpose: "Optional GitHub Actions workflow linter (devops-platform pack)" },
+      { tool: "tflint", purpose: "Optional Terraform IaC linter (devops-platform pack)" },
+    );
+  }
   return items.map((i) => ({ ...i, installed: commandExists(i.tool) }));
 }
 
@@ -339,9 +352,11 @@ export function onboardProject(
       ? manifest.packs
       : manifest.project_type === "backend-api"
         ? ["backend-api"]
-        : manifest.project_type === "ai-data-product"
-          ? ["data-engineering", "open-data-product", "ai-data-product"]
-          : ["data-engineering", "open-data-product"];
+        : manifest.project_type === "devops-platform"
+          ? ["devops-platform"]
+          : manifest.project_type === "ai-data-product"
+            ? ["data-engineering", "open-data-product", "ai-data-product"]
+            : ["data-engineering", "open-data-product"];
 
   for (const p of packs) {
     if (!ALL_KNOWN_PACKS.includes(p as (typeof ALL_KNOWN_PACKS)[number])) {
@@ -354,9 +369,11 @@ export function onboardProject(
     manifest.project_type ??
     (packs.includes("ai-data-product")
       ? "ai-data-product"
-      : packs.includes("backend-api") && !packs.includes("data-engineering")
-        ? "backend-api"
-        : "data-product");
+      : packs.includes("devops-platform") && !packs.includes("data-engineering") && !packs.includes("backend-api")
+        ? "devops-platform"
+        : packs.includes("backend-api") && !packs.includes("data-engineering")
+          ? "backend-api"
+          : "data-product");
   const governanceProfile: GovernanceProfile = manifest.governance_profile ?? "strict";
   const specEngine: SpecEngineId = manifest.spec_engine ?? "openspec";
   const selectedRuntimes: RuntimeId[] =
@@ -558,12 +575,15 @@ model_policy:
   if (packs.includes("data-engineering")) activeChecklists.push(fwPath("skills/packs/data-engineering/checklists/data-product-gates.md"));
   if (packs.includes("open-data-product")) activeChecklists.push(fwPath("skills/packs/open-data-product/checklists/odps-governance-gates.md"));
   if (packs.includes("ai-data-product")) activeChecklists.push(fwPath("skills/packs/ai-data-product/checklists/ai-data-product-gates.md"));
-  if (packs.includes("backend-api")) activeChecklists.push(fwPath("skills/packs/backend-api/checklists/api-service-gates.md"));
+  if (packs.includes("backend-api")) activeChecklists.push(fwPath("skills/packs/backend-api/checklists/backend-api-gates.md"));
+  if (packs.includes("devops-platform")) activeChecklists.push(fwPath("skills/packs/devops-platform/checklists/devops-platform-gates.md"));
 
   const prepSkills: string[] = [];
   if (packs.includes("data-engineering")) prepSkills.push("sdd-scan");
   if (hasOdpsPack) prepSkills.push("sdd-odps-scan");
   if (hasAiPack) prepSkills.push("sdd-ai-scan");
+  if (packs.includes("backend-api")) prepSkills.push("sdd-api-scan");
+  if (packs.includes("devops-platform")) prepSkills.push("sdd-infra-scan");
 
   const specSkills: string[] = ["sdd-spec"];
   if (hasOdpsPack) specSkills.push("sdd-odps-author");
@@ -572,6 +592,8 @@ model_policy:
   if (packs.includes("data-engineering")) runtimeVerifySkills.push("sdd-reconcile");
   if (hasOdpsPack) runtimeVerifySkills.push("sdd-odps-verify");
   if (hasAiPack) runtimeVerifySkills.push("sdd-ai-eval");
+  if (packs.includes("backend-api")) runtimeVerifySkills.push("sdd-smoke-verify");
+  if (packs.includes("devops-platform")) runtimeVerifySkills.push("sdd-deploy-verify");
 
   const fmtList = (arr: string[]) => `[${arr.map((s) => `"${s}"`).join(", ")}]`;
 
@@ -1037,7 +1059,7 @@ slaProperties:
   }
 
   // 11. Check prerequisites and write personalized ONBOARDING.md
-  const prereqs = checkOnboardingPrereqs();
+  const prereqs = checkOnboardingPrereqs(packs);
   const onboardingRel = "ONBOARDING.md";
   fs.writeFileSync(
     path.join(targetDir, onboardingRel),

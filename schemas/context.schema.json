@@ -149,6 +149,19 @@
         }
       }
     },
+    "doubt_audit": {
+      "type": "object",
+      "properties": {
+        "verdict": { "type": "string", "enum": ["pass", "fail", "skipped"] },
+        "cycle": { "type": "integer", "minimum": 0 },
+        "driver": { "type": "string" },
+        "model": { "type": "string" },
+        "triggers": { "type": "array", "items": { "type": "string" } },
+        "dropped_unverified_count": { "type": "integer", "minimum": 0 },
+        "blocking_count": { "type": "integer", "minimum": 0 },
+        "ran_at": { "type": "string" }
+      }
+    },
     "tasks": {
       "type": "array",
       "items": {

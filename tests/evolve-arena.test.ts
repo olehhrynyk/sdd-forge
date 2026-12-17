@@ -451,4 +451,76 @@ describe("Self-Improvement & Adversarial AI Arena Pipeline (Flow 1 Scout & Flow 
     expect(branchFiles).toContain("src/helper.ts");
     expect(branchFiles).toContain("tests/helper.test.ts");
   });
+
+  test("5. Multi-Advocate panel runs Advocates in parallel, deduplicates slug collisions, and logs all Advocate drivers", async () => {
+    const dir = makeGitFrameworkRepo("sdd-evolve-multi-adv-");
+    fs.writeFileSync(path.join(dir, "improvements/inbox/001-panel.md"), "# Panel Idea\n", "utf8");
+
+    const seenAdvStages: string[] = [];
+    const res = await runEvolutionScout({
+      frameworkRoot: dir,
+      driverIds: ["mock", "in-session"],
+      skepticDriverId: "mock",
+      offline: true,
+      mockHandler: (brief) => {
+        if (brief.role === "evolve_advocate") {
+          seenAdvStages.push(brief.stage);
+          return {
+            ok: true,
+            durationMs: 5,
+            summary: JSON.stringify({
+              candidates: [
+                {
+                  title: `Panel Idea from ${brief.stage}`,
+                  slug: "shared-slug",
+                  scope: "framework",
+                  layer: "Loop",
+                  problem: "Systemic gap",
+                  evidence: "Verified in src/",
+                  sources: ["inbox"],
+                  design: "Clean zero-dep change",
+                  files_to_touch: ["src/evolve.ts"],
+                  acceptance_criteria: ["Works"],
+                  test_plan: ["Unit test"],
+                  doc_updates: [],
+                  scores: { real_impact: 5, novelty_vs_codebase: 5, simplicity_fit: 5, pillar_alignment: 5, evidence_strength: 5 },
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          ok: true,
+          durationMs: 5,
+          summary: JSON.stringify({
+            reviews: [
+              {
+                candidate_slug: "shared-slug",
+                veto: false,
+                critique: "Strong",
+                scores: { real_impact: 5, novelty_vs_codebase: 4, simplicity_fit: 5, pillar_alignment: 5, evidence_strength: 5 },
+              },
+              {
+                candidate_slug: "in-session-shared-slug",
+                veto: false,
+                critique: "Also strong",
+                scores: { real_impact: 4, novelty_vs_codebase: 4, simplicity_fit: 4, pillar_alignment: 5, evidence_strength: 4 },
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    expect(seenAdvStages.length).toBe(2);
+    expect(res.candidatesEvaluated).toBe(2);
+    expect(res.winners.length).toBe(2);
+    expect(res.arenaLogPath).toBeTruthy();
+    const log = JSON.parse(fs.readFileSync(path.join(dir, res.arenaLogPath!), "utf8")) as {
+      advocateDriver: string;
+      advocateDrivers: string[];
+    };
+    expect(log.advocateDrivers).toEqual(["mock", "in-session"]);
+    expect(log.advocateDriver).toBe("mock+in-session");
+  });
 });

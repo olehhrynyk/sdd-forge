@@ -1187,11 +1187,17 @@ async function main() {
     }
 
     if (action === "scout") {
-      const drv = (typeof flags.driver === "string" ? flags.driver : "claude-cli") as FactoryDriverId;
+      const rawDriver = typeof flags.driver === "string" ? flags.driver : "claude-cli";
+      const driverIds = rawDriver
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean) as FactoryDriverId[];
+      const drv = driverIds[0] ?? "claude-cli";
       const skDrv = (typeof flags["skeptic-driver"] === "string" ? flags["skeptic-driver"] : drv) as FactoryDriverId;
       const res = await runEvolutionScout({
         frameworkRoot: fwRoot,
         driverId: drv,
+        driverIds,
         skepticDriverId: skDrv,
         sourcesPath: typeof flags.sources === "string" ? flags.sources : undefined,
         web: Boolean(flags.web),
@@ -1203,7 +1209,7 @@ async function main() {
         onEvent: (m) => console.log(m),
       });
       console.log(
-        `\nArena Scout Complete (Advocate=${res.advocateDriver}, Skeptic=${res.skepticDriver}, evaluated=${res.candidatesEvaluated}):`,
+        `\nArena Scout Complete (Advocate=${driverIds.join("+")}, Skeptic=${res.skepticDriver}, evaluated=${res.candidatesEvaluated}):`,
       );
       if (res.winners.length === 0) {
         console.log("  Winners : none cleared the Arena threshold (no hype/bloat promoted).");

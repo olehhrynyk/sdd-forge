@@ -19,6 +19,8 @@ export interface ArenaRubricScores {
 export interface ArenaCandidatePitch {
   title: string;
   slug: string;
+  /** Which Advocate driver pitched this candidate in multi-Advocate panel runs */
+  proposed_by?: string;
   scope: "framework" | "product_bug";
   layer: "Harness" | "Loop" | "Graph";
   problem: string;
@@ -646,6 +648,8 @@ export async function runAdversarialArena(opts: {
   flow: "external-scout" | "post-run";
   evidenceContext: string;
   advocateDriverId: FactoryDriverId;
+  /** Optional multi-Advocate panel (runs all Advocates in parallel before handing the pool to the Skeptic). */
+  advocateDriverIds?: FactoryDriverId[];
   skepticDriverId: FactoryDriverId;
   advocateDriver?: WorkerDriver;
   skepticDriver?: WorkerDriver;
@@ -664,26 +668,42 @@ export async function runAdversarialArena(opts: {
   const maxProposals = opts.maxProposals ?? 2;
   const timeoutMs = opts.timeoutMs ?? 300_000;
   const inventory = buildCodebaseInventory(opts.frameworkRoot);
-  const advocate = opts.advocateDriver ?? createDriver(opts.advocateDriverId, opts.mockHandler);
+  const advocateIds: FactoryDriverId[] =
+    opts.advocateDriverIds && opts.advocateDriverIds.length > 0
+      ? [...new Set(opts.advocateDriverIds)]
+      : [opts.advocateDriverId];
+  const advocates: Array<{ id: FactoryDriverId; driver: WorkerDriver }> =
+    opts.advocateDriver && advocateIds.length === 1
+      ? [{ id: opts.advocateDriver.id, driver: opts.advocateDriver }]
+      : advocateIds.map((id) => ({
+          id,
+          driver: opts.advocateDriver && opts.advocateDriver.id === id ? opts.advocateDriver : createDriver(id, opts.mockHandler),
+        }));
   const skeptic = opts.skepticDriver ?? createDriver(opts.skepticDriverId, opts.mockHandler);
   const runId = `arena-${Date.now()}`;
+  const perAdvocateCap = advocates.length > 1 ? 3 : 5;
 
-  opts.onEvent?.(`[ARENA] Role 1 (Advocate via ${advocate.id}): synthesizing concrete improvement candidates...`);
-  const advocateBrief: WorkerBrief = {
-    runId,
-    role: "evolve_advocate",
-    stage: `evolve:${opts.flow}:advocate`,
-    model: resolveArenaModel(opts.advocateDriverId),
-    effort: "high",
-    cwd: opts.frameworkRoot,
-    workerPreamblePath: ".claude/worker.md",
-    pointers: ["improvements/README.md", "improvements/sources.yaml"],
-    accessMode: "readonly",
-    timeoutMs,
-    objective: `You are Role 1 (Advocate) in SDD Forge's Adversarial Improvement Arena (flow=${opts.flow}).
-Propose AT MOST 5 high-impact, genuinely beneficial improvements to SDD Forge.
+  opts.onEvent?.(
+    `[ARENA] Role 1 (Advocate panel via ${advocates.map((a) => a.id).join(" + ")}): synthesizing concrete improvement candidates in parallel...`,
+  );
+
+  const advocateResults = await Promise.all(
+    advocates.map(async (adv) => {
+      const advocateBrief: WorkerBrief = {
+        runId,
+        role: "evolve_advocate",
+        stage: `evolve:${opts.flow}:advocate:${adv.id}`,
+        model: resolveArenaModel(adv.id),
+        effort: "high",
+        cwd: opts.frameworkRoot,
+        workerPreamblePath: ".claude/worker.md",
+        pointers: ["improvements/README.md", "improvements/sources.yaml"],
+        accessMode: "readonly",
+        timeoutMs,
+        objective: `You are Role 1 (Advocate via ${adv.id}) in SDD Forge's Adversarial Improvement Arena (flow=${opts.flow}).
+Propose AT MOST ${perAdvocateCap} high-impact, genuinely beneficial improvements to SDD Forge.
 STRICT RULES:
-- Never re-propose capabilities already listed in the Codebase Inventory or adopted/rejected lists.
+- Never re-propose capabilities already listed in the Codebase Inventory or adopted/active/rejected lists.
 - Maintain zero external npm dependencies in framework core.
 - For post-run flow, set scope="product_bug" for one-off Data Product bugs and scope="framework" ONLY for systemic Harness/Loop/Graph framework improvements.
 - Return ONLY a fenced \`\`\`json\`\`\` block with {"candidates": [ { "title", "slug", "scope", "layer", "problem", "evidence", "sources": [], "design", "files_to_touch": [], "acceptance_criteria": [], "test_plan": [], "doc_updates": [], "scores": { "real_impact": 0-5, "novelty_vs_codebase": 0-5, "simplicity_fit": 0-5, "pillar_alignment": 0-5, "evidence_strength": 0-5 } } ]}.
@@ -691,21 +711,42 @@ STRICT RULES:
 ${inventory}
 
 ${opts.evidenceContext}`,
-  };
+      };
+      const advRes = await adv.driver.dispatch(advocateBrief);
+      if (!advRes.ok) {
+        opts.onEvent?.(`[ARENA] Advocate (${adv.id}) failed: ${advRes.error ?? advRes.summary}`);
+      }
+      const advText = advRes.rawOutput ?? advRes.summary;
+      const advParsed = extractJsonPayload<{ candidates?: ArenaCandidatePitch[] } | ArenaCandidatePitch[]>(advText);
+      const pitched: ArenaCandidatePitch[] = (
+        Array.isArray(advParsed)
+          ? advParsed
+          : Array.isArray(advParsed?.candidates)
+            ? advParsed.candidates
+            : []
+      ).map((c) => ({ ...c, proposed_by: adv.id }));
+      if (advRes.ok && pitched.length === 0) {
+        opts.onEvent?.(`[ARENA] Advocate (${adv.id}) returned no parseable JSON candidates (preview: ${advText.slice(0, 200)})`);
+      } else if (pitched.length > 0) {
+        opts.onEvent?.(`[ARENA] Advocate (${adv.id}) pitched ${pitched.length} candidate(s).`);
+      }
+      return pitched;
+    }),
+  );
 
-  const advRes = await advocate.dispatch(advocateBrief);
-  if (!advRes.ok) {
-    opts.onEvent?.(`[ARENA] Advocate (${advocate.id}) failed: ${advRes.error ?? advRes.summary}`);
-  }
-  const advText = advRes.rawOutput ?? advRes.summary;
-  const advParsed = extractJsonPayload<{ candidates?: ArenaCandidatePitch[] } | ArenaCandidatePitch[]>(advText);
-  const candidates: ArenaCandidatePitch[] = Array.isArray(advParsed)
-    ? advParsed
-    : Array.isArray(advParsed?.candidates)
-      ? advParsed.candidates
-      : [];
-  if (advRes.ok && candidates.length === 0) {
-    opts.onEvent?.(`[ARENA] Advocate (${advocate.id}) returned no parseable JSON candidates (preview: ${advText.slice(0, 200)})`);
+  // Merge candidates across all Advocates while ensuring collision-free slugs for Skeptic matching
+  const seenSlugs = new Set<string>();
+  const candidates: ArenaCandidatePitch[] = [];
+  for (const list of advocateResults) {
+    for (const pitch of list) {
+      const baseSlug = slugify(pitch.slug || pitch.title);
+      let finalSlug = baseSlug;
+      if (seenSlugs.has(finalSlug)) {
+        finalSlug = slugify(`${pitch.proposed_by ?? "adv"}-${baseSlug}`);
+      }
+      seenSlugs.add(finalSlug);
+      candidates.push({ ...pitch, slug: finalSlug });
+    }
   }
 
   let skepticReviews: ArenaSkepticReview[] = [];
@@ -797,7 +838,8 @@ ${JSON.stringify(candidates, null, 2)}
         runId,
         flow: opts.flow,
         timestamp: new Date().toISOString(),
-        advocateDriver: advocate.id,
+        advocateDriver: advocates.map((a) => a.id).join("+"),
+        advocateDrivers: advocates.map((a) => a.id),
         skepticDriver: skeptic.id,
         minScore,
         candidatesEvaluated: scored.length,
@@ -1131,6 +1173,7 @@ Rules:
 export async function runEvolutionScout(opts: {
   frameworkRoot: string;
   driverId?: FactoryDriverId;
+  driverIds?: FactoryDriverId[];
   skepticDriverId?: FactoryDriverId;
   advocateDriver?: WorkerDriver;
   skepticDriver?: WorkerDriver;
@@ -1146,7 +1189,11 @@ export async function runEvolutionScout(opts: {
   onEvent?: (msg: string) => void;
 }): Promise<EvolutionRunResult> {
   const fwRoot = findFrameworkRoot(opts.frameworkRoot);
-  const advocateDriverId = opts.advocateDriver?.id ?? opts.driverId ?? "claude-cli";
+  const advocateDriverIds: FactoryDriverId[] =
+    opts.driverIds && opts.driverIds.length > 0
+      ? opts.driverIds
+      : [opts.advocateDriver?.id ?? opts.driverId ?? "claude-cli"];
+  const advocateDriverId = advocateDriverIds[0];
   const skepticDriverId = opts.skepticDriver?.id ?? opts.skepticDriverId ?? advocateDriverId;
 
   opts.onEvent?.(`[EVOLVE] Gathering curated sources (${opts.sourcesPath ?? "improvements/sources.yaml"}) & improvements/inbox/...`);
@@ -1172,6 +1219,7 @@ export async function runEvolutionScout(opts: {
     flow: "external-scout",
     evidenceContext: evidenceLines.join("\n"),
     advocateDriverId,
+    advocateDriverIds,
     skepticDriverId,
     advocateDriver: opts.advocateDriver,
     skepticDriver: opts.skepticDriver,
@@ -1184,7 +1232,14 @@ export async function runEvolutionScout(opts: {
   const winners: EvolutionRunResult["winners"] = [];
   for (const w of arena.winners) {
     const id = nextImprovementId(fwRoot);
-    const specPath = writeImprovementSpecFile(fwRoot, id, "external-scout", w, advocateDriverId, skepticDriverId);
+    const specPath = writeImprovementSpecFile(
+      fwRoot,
+      id,
+      "external-scout",
+      w,
+      w.pitch.proposed_by ?? advocateDriverId,
+      skepticDriverId,
+    );
     winners.push({
       id,
       slug: slugify(w.pitch.slug || w.pitch.title),

@@ -13,7 +13,7 @@ name: "my-data-product"
 title: "My Data Product"
 # target: "/path/to/existing-repo"
 
-project_type: "data-product"         # data-product | ai-data-product | backend-api
+project_type: "data-product"         # data-product | ai-data-product | backend-api | devops-platform
 governance_profile: "strict"         # strict | balanced | fast
 
 # Domain Packs to activate (choose one or more):
@@ -21,6 +21,7 @@ governance_profile: "strict"         # strict | balanced | fast
 # - open-data-product  (ODPS 4.0 odps.yaml + ODCS v3.1 contracts/odcs/*.odcs.yaml)
 # - ai-data-product    (PII-to-LLM guards, model/embedding pinning, Promptfoo/RAGAS/DeepEval pack)
 # - backend-api        (OpenAPI contracts, authz/idempotency gates, smoke verification)
+# - devops-platform    (Docker/CI/IaC checklists, sdd-infra-scan, sdd-deploy-verify, hadolint/actionlint/tflint)
 packs:
   - "data-engineering"
   - "open-data-product"

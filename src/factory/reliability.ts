@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { computeInputsFingerprint, diffInputsFiles } from "../inputs-manifest.ts";
+import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { sliceSpecForTask } from "../spec-slicer.ts";
 import type { AutonomyRung, LoadedProject, SddContext, SddTask } from "../types.ts";
 import type { FactoryTimelineEntry } from "./types.ts";
@@ -686,6 +687,18 @@ export function buildApprovalPackage(
     if (!rev || rev.status === "not_run") continue;
     checksAndVerdicts.push(
       `Phase Review \`${phase}\`: **${rev.status.toUpperCase()}** (${rev.reviewer_driver ?? "default"}/${rev.reviewer_model ?? "default"}${rev.artifact_sha ? `, sha=${rev.artifact_sha}` : ""})`,
+    );
+  }
+  const doubtAudit = project.context.doubt_audit;
+  if (doubtAudit && doubtAudit.verdict !== "skipped") {
+    checksAndVerdicts.push(
+      `Adversarial Critic (\`doubt_driven\`): **${doubtAudit.verdict.toUpperCase()}** (cycle=${doubtAudit.cycle}, triggers=[${doubtAudit.triggers.join(", ")}], blocking=${doubtAudit.blocking_count}, dropped_unverified=${doubtAudit.dropped_unverified_count})`,
+    );
+  }
+  const matchedLenses = resolveSpecialistLenses(uniqueArtifacts, project);
+  if (matchedLenses.lenses.length > 0) {
+    checksAndVerdicts.push(
+      `Specialist Lenses Activated: ${matchedLenses.lenses.map((l) => `\`${l.id}\``).join(", ")}`,
     );
   }
   if (checksAndVerdicts.length === 0) {
@@ -1505,6 +1518,145 @@ export function checkIfChanged(
     previousSha,
     fingerprintPath,
   };
+}
+
+export interface DoubtDrivenTriggerResult {
+  enabled: boolean;
+  shouldTrigger: boolean;
+  matchedTriggers: string[];
+  maxCycles: number;
+}
+
+const CANONICAL_TRIGGER_ALIASES: Record<string, string> = {
+  pii_detected: "pii_detected",
+  pii: "pii_detected",
+  schema_migration: "schema_migration",
+  migration: "schema_migration",
+  irreversible_operation: "irreversible_operation",
+  irreversible_change: "irreversible_operation",
+  no_undo_diff: "irreversible_operation",
+  auth_boundary_changed: "auth_boundary_changed",
+  auth_boundary: "auth_boundary_changed",
+  cross_boundary_contract: "cross_boundary_contract",
+  breaking_contract_change: "cross_boundary_contract",
+};
+
+const PII_SURFACE_FILE_RE = /\.(?:sql|py|ts|js|yaml|yml|odcs\.yaml)$/i;
+const MIGRATION_FILE_RE = /(?:^|\/)(?:migrations?|alembic|ddl)\/|\.sql$/i;
+const AUTH_FILE_RE = /(?:^|\/)(?:auth|rbac|oauth|jwt|crypto|middleware|security)(?:\/|[^/]*\.)/i;
+const CONTRACT_FILE_RE = /(?:^|\/)(?:odps\.yaml|contracts\/|openapi\.(?:yaml|json)|proto\/)/i;
+
+/**
+ * Pure deterministic evaluator for `governance.doubt_driven` triggers (IMP-003).
+ * Canonicalizes trigger aliases and scopes `pii_detected` to changed PII-bearing surfaces
+ * so low-risk docs/UI edits do not pay unnecessary critic invocations.
+ */
+export function evaluateDoubtDrivenTriggers(
+  rootDir: string,
+  project: LoadedProject,
+  changedFiles: string[],
+): DoubtDrivenTriggerResult {
+  const cfg = project.config.governance?.doubt_driven;
+  const maxCycles = Math.max(1, cfg?.max_cycles ?? 2);
+  if (!cfg?.enabled) {
+    return { enabled: false, shouldTrigger: false, matchedTriggers: [], maxCycles };
+  }
+
+  const configuredCanonical = new Set(
+    (cfg.triggers ?? ["pii_detected", "schema_migration", "irreversible_operation"]).map(
+      (t) => CANONICAL_TRIGGER_ALIASES[t.trim().toLowerCase()] ?? t.trim().toLowerCase(),
+    ),
+  );
+  const normFiles = [...new Set(changedFiles.map((f) => f.replaceAll("\\", "/").replace(/^\.\//, "")).filter(Boolean))];
+  if (normFiles.length === 0) {
+    return { enabled: true, shouldTrigger: false, matchedTriggers: [], maxCycles };
+  }
+
+  const matched: string[] = [];
+
+  if (configuredCanonical.has("pii_detected")) {
+    const piiCols = (project.context.discovery?.entities ?? []).flatMap((e) =>
+      Array.isArray(e.pii_candidates) ? e.pii_candidates.map((x) => String(x).toLowerCase()) : [],
+    );
+    const hasPiiSurfaceChange = normFiles.some((f) => {
+      if (!PII_SURFACE_FILE_RE.test(f)) return false;
+      if (f.startsWith("docs/") || f.endsWith(".md")) return false;
+      const full = path.join(rootDir, f);
+      if (piiCols.length > 0 && fs.existsSync(full)) {
+        try {
+          const text = fs.readFileSync(full, "utf8").toLowerCase();
+          return piiCols.some((c) => text.includes(c));
+        } catch {
+          return true;
+        }
+      }
+      return piiCols.length > 0;
+    });
+    if (hasPiiSurfaceChange) {
+      matched.push("pii_detected");
+    }
+  }
+
+  if (configuredCanonical.has("schema_migration") && normFiles.some((f) => MIGRATION_FILE_RE.test(f))) {
+    matched.push("schema_migration");
+  }
+
+  if (configuredCanonical.has("irreversible_operation")) {
+    const undo = classifyDiffUndoTier(normFiles);
+    if (undo.tier === "NO_UNDO") {
+      matched.push("irreversible_operation");
+    }
+  }
+
+  if (configuredCanonical.has("auth_boundary_changed") && normFiles.some((f) => AUTH_FILE_RE.test(f))) {
+    matched.push("auth_boundary_changed");
+  }
+
+  if (configuredCanonical.has("cross_boundary_contract") && normFiles.some((f) => CONTRACT_FILE_RE.test(f))) {
+    matched.push("cross_boundary_contract");
+  }
+
+  return {
+    enabled: true,
+    shouldTrigger: matched.length > 0,
+    matchedTriggers: matched,
+    maxCycles,
+  };
+}
+
+export interface DoubtEvidenceFilterResult<T extends { severity?: string; evidence?: string }> {
+  verified: T[];
+  droppedUnverifiedCount: number;
+}
+
+const CONCRETE_EVIDENCE_RE =
+  /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+|odps\.yaml|:[0-9]+\b|\bline\s+\d+\b|\b(?:bun|pytest|node|python|ruff|sql|exit\s+code|FAIL|ERROR|AssertionError|TypeError)\b)/i;
+
+/**
+ * Mechanical evidence-only filter for Stage 5 `adversarial_critic` (`interrogate` rule, IMP-003).
+ * Rejects empty evidence, `parseStructuredVerdict()`'s synthetic `"reviewer-output"` placeholder,
+ * and speculative claims lacking concrete file/line or command/output evidence.
+ */
+export function filterEvidenceOnlyDoubtIssues<T extends { severity?: string; evidence?: string }>(
+  issues: T[],
+): DoubtEvidenceFilterResult<T> {
+  const verified: T[] = [];
+  let droppedUnverifiedCount = 0;
+
+  for (const iss of issues) {
+    const ev = (iss.evidence ?? "").trim();
+    const isPlaceholder =
+      !ev ||
+      /^reviewer-output$/i.test(ev) ||
+      /^(?:none|n\/a|tbd|speculative|unknown|-)$/i.test(ev);
+    if (isPlaceholder || !CONCRETE_EVIDENCE_RE.test(ev)) {
+      droppedUnverifiedCount++;
+      continue;
+    }
+    verified.push(iss);
+  }
+
+  return { verified, droppedUnverifiedCount };
 }
 
 export function saveRunFingerprint(rootDir: string, sha: string, initiativeId?: string): string {

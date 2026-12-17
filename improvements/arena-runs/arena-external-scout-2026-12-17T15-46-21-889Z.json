@@ -1,0 +1,451 @@
+{
+  "runId": "arena-1797521910392",
+  "flow": "external-scout",
+  "timestamp": "2026-12-17T15:46:21.889Z",
+  "advocateDriver": "antigravity-cli+claude-cli",
+  "advocateDrivers": [
+    "antigravity-cli",
+    "claude-cli"
+  ],
+  "skepticDriver": "codex-cli",
+  "minScore": 19,
+  "candidatesEvaluated": 6,
+  "winnersCount": 3,
+  "scored": [
+    {
+      "pitch": {
+        "title": "Mechanical .sdd/tools.yaml test_runner Pre-Review Gate in Factory Loop",
+        "slug": "mechanical-test-runner-stage5-gate",
+        "scope": "framework",
+        "layer": "Loop",
+        "problem": "Both onboardProject() (src/onboard.ts:607-637) and scaffoldDataProduct() (src/loader.ts:519-536) scaffold .sdd/tools.yaml with capabilities.test_runner (kind: 'cli', command: 'bun test', stages: ['implementation', 'validation', 'runtime_verify'], required: true), three of four Domain Packs declare required_capabilities: ['test_runner', ...], and src/typed-validator.ts:344 validates .sdd/tools.yaml against schemas/tools.schema.json. Yet across all of src/, only src/compiler.ts:136 reads .sdd/tools.yaml (solely for kind: 'mcp' entries). Neither src/factory/orchestrator.ts nor src/gatekeeper.ts ever executes capabilities.test_runner. As a result, after parallel RUN_WAVE_TASKS worktrees merge (src/factory/orchestrator.ts:1743), evaluateStageGate(..., 'code') verifies only fs.existsSync() on declared output_paths (src/gatekeeper.ts:223-233), RUN_TWO_AXIS_REVIEW dispatches reviewer_standards and reviewer_spec in accessMode: 'readonly' (src/factory/orchestrator.ts:2163,2180), and RUN_FIX_CYCLE trusts implementer res.ok without verifying the merged test suite passes—wasting two Stage 5 LLM review calls on broken merges/fixes or letting regressions leak into Stage 6.",
+        "evidence": "Verified via `grep -rn 'tools\\.yaml\\|test_runner\\|capabilities' src/factory/ src/gatekeeper.ts src/cli.ts` (zero matches in src/factory/ and src/gatekeeper.ts) and `grep -rn 'tools\\.yaml' src/ tests/` (only src/compiler.ts:136 reads it for MCP config). Verified schemas/context.schema.json:140-151 already supports arbitrary check keys under context.checks with {status, ran_at, failures}, and src/factory/reliability.ts:678 (buildApprovalPackage) already renders every entry in context.checks into Box 3. Directly fulfills the Quality Engineering verification gap in improvements/inbox/002-specialist-hats-and-roles.md (Direction 3) and OpenAI Codex / obra/superpowers deterministic-first verification principles.",
+        "sources": [
+          "improvements/inbox/002-specialist-hats-and-roles.md",
+          "openai-codex-engineering",
+          "obra-superpowers",
+          "poteto-noodle"
+        ],
+        "design": "Complete the already-scaffolded .sdd/tools.yaml#capabilities.test_runner contract with zero new config keys, zero schema changes, and zero new state-machine states: (1) add a tiny zero-dep helper src/tools-runner.ts (~100 LOC) exporting loadToolsManifest(rootDir) and runToolCapability(rootDir, capabilityId, { stage, timeoutMs }) that reads .sdd/tools.yaml via Bun.YAML.parse, validates kind is 'cli' or 'script' with a non-empty command and matching stage, and executes it via Bun.spawnSync with a bounded timeout (default min(workerTimeoutMs, 180_000)), returning { ran, ok, exitCode, command, durationMs, outputTail, missingBinary, skippedReason }; (2) wire a single mechanical gate at the top of RUN_TWO_AXIS_REVIEW in src/factory/orchestrator.ts (catching both post-wave merge regressions on cycle 1 and failed RUN_FIX_CYCLE edits on cycle 2+): skip cleanly when .sdd/tools.yaml lacks test_runner.command, when dryRun or !verifyDisk, or when driverId === 'mock' unless explicitly enabled via FactoryRunOptions.runTestGate === true (preserving 100% compatibility with existing mock-driver tests); (3) on exitCode === 127 / missing binary, return ENVIRONMENT_FAILURE immediately so the loop does not burn fix cycles patching code for an uninstalled test runner; (4) on non-zero test failure, persist reloaded.context.checks.test_runner = { status: 'fail', ran_at, failures: [command + exitCode + truncated outputTail] }, push a blocking axis:'standards' issue (GATE-TEST-<cycle>) without falsely constraining targetFiles to a single file so RUN_FIX_CYCLE can update both source and test files, append FAIL to timeline and .sdd/audit/, run the existing Stage 5 stall-detection check, and SHORT-CIRCUIT RUN_TWO_AXIS_REVIEW (skipping both reviewer_standards and reviewer_spec LLM calls at $0.00) so the existing state machine routes directly into RUN_FIX_CYCLE; (5) on pass, persist context.checks.test_runner = { status: 'pass', ran_at, failures: [] } (automatically surfaced in buildApprovalPackage() Box 3 via src/factory/reliability.ts:678), log PASS to timeline and .sdd/audit/, and proceed to two-axis review.",
+        "files_to_touch": [
+          "src/tools-runner.ts",
+          "src/factory/types.ts",
+          "src/factory/orchestrator.ts",
+          "tests/factory-test-gate.test.ts"
+        ],
+        "acceptance_criteria": [
+          "loadToolsManifest() and runToolCapability() in src/tools-runner.ts parse .sdd/tools.yaml and execute capabilities.test_runner with bounded timeout and zero external npm dependencies.",
+          "When .sdd/tools.yaml is absent, lacks capabilities.test_runner.command, or driver is 'mock' without runTestGate: true, RUN_TWO_AXIS_REVIEW skips cleanly with zero behavioral change to existing tests.",
+          "When test_runner exits non-zero (non-127), RUN_TWO_AXIS_REVIEW records context.checks.test_runner.status = 'fail', logs a blocking GATE-TEST-<cycle> issue with command/exit-code/output tail, skips both LLM reviewer dispatches ($0.00 LLM cost), and routes into RUN_FIX_CYCLE with existing max_fix_cycles and stall detection enforced.",
+          "When test_runner fails with missing binary (exit 127 / ENOENT), the orchestrator returns ENVIRONMENT_FAILURE rather than entering a futile LLM fix cycle.",
+          "When test_runner exits 0, context.checks.test_runner.status = 'pass' is persisted (automatically rendered by buildApprovalPackage() Box 3), logged to timeline and .sdd/audit/, and two-axis LLM review proceeds normally."
+        ],
+        "test_plan": [
+          "Unit tests in tests/factory-test-gate.test.ts covering runToolCapability() for passing command, failing command with bounded stdout/stderr tail, stage filtering, missing .sdd/tools.yaml, missing binary (exit 127), and timeout enforcement.",
+          "Mock-driver orchestrator integration tests (runTestGate: true) verifying: (a) failing test_runner short-circuits RUN_TWO_AXIS_REVIEW with zero reviewer_standards/reviewer_spec calls and routes to RUN_FIX_CYCLE; (b) after fix makes test_runner pass, context.checks.test_runner is 'pass' and reviewers execute; (c) repeated identical test failures with zero diff trigger STALLED; (d) missing binary returns ENVIRONMENT_FAILURE.",
+          "Run bun run check:all && bun run secrets:check to verify zero regressions across all existing tests."
+        ],
+        "doc_updates": [
+          "docs/02-architecture.md (document mechanical .sdd/tools.yaml test_runner pre-review gate in Stage 5 loop)",
+          "docs/05-production-factory-deployment.md (document customizing capabilities.test_runner for pytest/bun/go test and ENVIRONMENT_FAILURE behavior)"
+        ],
+        "scores": {
+          "real_impact": 4.9,
+          "novelty_vs_codebase": 4.7,
+          "simplicity_fit": 4.8,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "mechanical-test-runner-stage5-gate",
+        "veto": false,
+        "critique": "The gap is concrete: `rg -n \"test_runner|tools\\\\.yaml\" src schemas skills tests` found test_runner scaffolding in src/onboard.ts and src/loader.ts, schema validation, and required declarations in three packs, but only src/compiler.ts reads the manifest and only for MCP capabilities. This is a high-value deterministic gate. The design nevertheless omits a necessary state transition: after a pre-review failure, context.stage must become validation/in_progress; otherwise planNextFactoryAction() remains in implementation and schedules RUN_TWO_AXIS_REVIEW again instead of RUN_FIX_CYCLE. Command parsing, quoted arguments, timeout termination, and ENOENT classification also require explicit cross-platform semantics; exit 127 alone is insufficient. Audit preflight `sed -n '1,240p' .claude/worker.md` returned `No such file or directory`; `rg --files -uu -g 'worker.md' -g '.claude/**' ..` found only nested Data Product contracts, of which data-products/weather/lviv-weather-forecast/.claude/worker.md was read.",
+        "scores": {
+          "real_impact": 4.6,
+          "novelty_vs_codebase": 4.7,
+          "simplicity_fit": 3.5,
+          "pillar_alignment": 4.5,
+          "evidence_strength": 4.8
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.7,
+        "novelty_vs_codebase": 4.7,
+        "simplicity_fit": 4,
+        "pillar_alignment": 4.7,
+        "evidence_strength": 4.9
+      },
+      "totalScore": 23,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Opt-In devops-platform Domain Pack (Checklists, Infra Scan/Verify Skills & OSS Linter Discovery)",
+        "slug": "pluggable-devops-platform-domain-pack",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "SDD Forge ships Domain Packs for Data Engineering (skills/packs/data-engineering/), Open Data Products (skills/packs/open-data-product/), AI Data Products (skills/packs/ai-data-product/), and Backend APIs (skills/packs/backend-api/), and src/factory/reliability.ts already treats infra/** as NO_UNDO, yet there is no opt-in Domain Pack for DevOps / Infrastructure / CI-CD projects. Teams building containerized services, GitHub/GitLab CI pipelines, or Terraform/Kubernetes stacks cannot select a DevOps pack in bun run onboard or get structured mandatory requirements topics, specification sections, safety rules, review checklists, or OSS tool discovery (hadolint, actionlint, tflint). Crucially, avoiding fragile zero-dep regex parsers over multi-language YAML/HCL/Dockerfiles keeps the pack zero-false-positive and strictly opt-in, matching the proven lightweight blueprint of skills/packs/backend-api/.",
+        "evidence": "Verified via `ls skills/packs` (only ai-data-product, backend-api, data-engineering, open-data-product) and `grep -rn 'backend-api' src/ tests/` showing src/onboard.ts:82 ALL_KNOWN_PACKS lists only those 4 packs. Direct inspection of skills/packs/backend-api/pack.yaml confirms Domain Packs plug cleanly into src/loader.ts, src/compiler.ts, src/spec-slicer.ts, src/dag-graph.ts, and src/gatekeeper.ts (mandatory_topics + required_sections + gate_escalations) without adding bespoke lexical analyzers or modifying gatekeeper/orchestrator core. Addresses improvements/inbox/002-specialist-hats-and-roles.md (Direction 2) while explicitly respecting the Skeptic's anti-complexity constraint (split checklist/tool-discovery pack first; no fragile lexical IaC parsers; strict opt-in).",
+        "sources": [
+          "improvements/inbox/002-specialist-hats-and-roles.md",
+          "anthropics-skills",
+          "vercel-agent-skills"
+        ],
+        "design": "Add a lightweight, strictly opt-in Domain Pack under skills/packs/devops-platform/ mirroring skills/packs/backend-api/ with zero changes to src/gatekeeper.ts, src/loader.ts, src/types.ts, schemas/config.schema.json, or src/factory/orchestrator.ts: (1) skills/packs/devops-platform/pack.yaml declaring id: 'devops-platform', applies_to (project_types: ['devops-platform', 'infrastructure', 'ci-cd'], file_markers: ['Dockerfile', 'docker-compose.yml', '.github/workflows/', 'terraform/', 'k8s/']), required_capabilities: ['test_runner', 'secret_scanner'], stage_hooks (prep: sdd-infra-scan -> .sdd/scan-results/infra-surface.yaml; discovery extracts; requirements.mandatory_topics covering image_pinning_and_supply_chain, least_privilege_iam_and_secrets, deployment_rollback_and_blast_radius, ci_permissions_and_runner_isolation, observability_and_health_probes; specification.required_sections; concise implementation.safety_rules; validation.checklists -> skills/packs/devops-platform/checklists/devops-platform-gates.md; runtime_verify: sdd-deploy-verify), and gate_escalations reusing existing resolveEffectiveGates() signals (auth_boundary_changed == true -> gate_5_review security_reviewer; breaking_contract_change == true -> gate_3_spec platform_engineer); (2) skills/packs/devops-platform/checklists/devops-platform-gates.md covering pinned image digests & non-root containers, SHA-pinned CI actions & explicit least-privilege permissions, IaC plan/rollback & scoped IAM, secret hygiene, and readiness/liveness probes; (3) skills/packs/devops-platform/skills/sdd-infra-scan/SKILL.md cataloging infra/CI artifacts and probing installed optional OSS linters (hadolint, actionlint, tflint) without capturing secrets; (4) skills/packs/devops-platform/skills/sdd-deploy-verify/SKILL.md delegating Stage 6 verification to installed OSS linters and dry-run commands (hadolint, actionlint, tflint, docker compose config, terraform validate/plan, kubectl --dry-run=client) with evidence logged to .sdd/audit/; (5) register 'devops-platform' in src/onboard.ts (ALL_KNOWN_PACKS, default pack mapping for project_type === 'devops-platform', activeChecklists entry, and optional prereq entries in checkOnboardingPrereqs() for hadolint, actionlint, tflint).",
+        "files_to_touch": [
+          "skills/packs/devops-platform/pack.yaml",
+          "skills/packs/devops-platform/checklists/devops-platform-gates.md",
+          "skills/packs/devops-platform/skills/sdd-infra-scan/SKILL.md",
+          "skills/packs/devops-platform/skills/sdd-deploy-verify/SKILL.md",
+          "src/onboard.ts",
+          "tests/devops-pack.test.ts"
+        ],
+        "acceptance_criteria": [
+          "skills/packs/devops-platform/pack.yaml loads cleanly via loadProject(), compiles sdd-infra-scan and sdd-deploy-verify across all configured runtimes via compileProject(), and passes bun run check / bun run compile:check.",
+          "Enabling devops-platform enforces its mandatory_topics in evaluateStageGate(..., 'interviewer'), required_sections in evaluateStageGate(..., 'spec'), safety_rules in sliceSpecForTask(), and gate_escalations via existing resolveEffectiveGates() signals with zero changes to src/loader.ts or src/gatekeeper.ts.",
+          "Projects that do NOT opt into devops-platform experience zero behavioral change (no auto-activation or unrequested blocking on unrelated repos).",
+          "bun run onboard supports --packs devops-platform and checkOnboardingPrereqs() reports optional hadolint/actionlint/tflint availability without failing when absent."
+        ],
+        "test_plan": [
+          "Unit & integration tests in tests/devops-pack.test.ts verifying: pack manifest loading, multi-runtime skill compilation when toggled on/off, interviewer/spec gatekeeper enforcement of devops-platform mandatory_topics and required_sections, gate_escalations activation on auth_boundary_changed / breaking_contract_change, and onboardProject({ packs: ['devops-platform'] }) end-to-end scaffolding + schema validation.",
+          "Run bun run check:all && bun run secrets:check."
+        ],
+        "doc_updates": [
+          "docs/03-pluggability-and-adapters.md (add devops-platform to built-in Domain Packs table)",
+          "docs/07-developer-customization-guide.md (note onboarding with --packs devops-platform and optional hadolint/actionlint/tflint OSS linters)"
+        ],
+        "scores": {
+          "real_impact": 4.4,
+          "novelty_vs_codebase": 4.8,
+          "simplicity_fit": 4.8,
+          "pillar_alignment": 4.9,
+          "evidence_strength": 4.6
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "pluggable-devops-platform-domain-pack",
+        "veto": false,
+        "critique": "This is the appropriately trimmed form of the previously overbroad DevOps proposal: an opt-in pack, checklists, and tool-delegating skills without a new lexical analyzer. `sed -n '390,455p' src/types.ts` confirmed the existing DomainPackManifest supports every proposed lifecycle hook and gate escalation, while `rg -n \"devops-platform|hadolint|actionlint|tflint\" src schemas skills tests` found no existing pack. Tighten onboarding: checkOnboardingPrereqs() currently has no selected-pack parameter, so adding three entries there would advertise irrelevant tools for every project. Also, `rg -n \"required_capabilities\" src tests skills` showed declarations but no enforcement; the pack must not claim those capabilities are mechanically required. Evidence establishes absence and architectural fit, but not recurring production failures.",
+        "scores": {
+          "real_impact": 3.5,
+          "novelty_vs_codebase": 4.4,
+          "simplicity_fit": 4.1,
+          "pillar_alignment": 4.3,
+          "evidence_strength": 3.2
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3.9,
+        "novelty_vs_codebase": 4.6,
+        "simplicity_fit": 4.4,
+        "pillar_alignment": 4.5,
+        "evidence_strength": 3.8
+      },
+      "totalScore": 21.2,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "High-Confidence Test-Integrity Guard in Stage 5 Review Gatekeeper (Focused, Tautological & Unwaived-Skip Tests)",
+        "slug": "high-confidence-test-integrity-gate",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "All three existing static analyzers in SDD Forge explicitly exclude test files: src/etl-check.ts:81, src/ai-check.ts:89, and src/sql-check.ts:60-69. During Stage 5 review, src/gatekeeper.ts (lines 258-315) checks task output_paths only for generic SLOP_PATTERNS (TODO/FIXME, @ts-ignore, eslint-disable, debug console.log) and secrets. Nothing mechanically blocks high-confidence test-rigour footguns that still allow a test suite to exit 0: (1) focused test directives (test.only, it.only, describe.only, fit, fdescribe) that silently skip the rest of the test suite; (2) explicit constant tautology assertions (expect(true).toBe(true), expect(1).toBe(1), assert True); and (3) unwaived skipped tests (test.skip, it.skip, describe.skip, xit, xdescribe, @pytest.mark.skip without a ticket/waiver reason).",
+        "evidence": "Verified exclusion of test files in src/etl-check.ts:81, src/ai-check.ts:89, and src/sql-check.ts:60-69, and verified src/gatekeeper.ts:21-26,258-315 lacks any test-integrity rules. Empirically audited all 28 existing test files under tests/ via `grep -rnE '\\b(test|it|describe)\\.(only|skip)\\s*\\(|\\b(fit|fdescribe|xit|xdescribe)\\s*\\(|expect\\(\\s*(true|false|1|0)\\s*\\)\\.to(Be|Equal)\\(\\s*(true|false|1|0)\\s*\\)|@pytest\\.mark\\.skip\\b' tests/`: found ZERO occurrences of .only/.skip/fit/xit/@pytest.mark.skip and only 1 match for expect(1).toBe(1) inside a quoted fixture string literal (tests/evolve-arena.test.ts:41), proving that stripping comment lines and string literals yields zero false positives on SDD Forge's own test suite. Directly addresses improvements/inbox/002-specialist-hats-and-roles.md (Direction 3) while strictly omitting AST-dependent heuristics (zero-assertion call-graph tracing, sleep/randomness guessing, or spec_refs coverage inference).",
+        "sources": [
+          "improvements/inbox/002-specialist-hats-and-roles.md",
+          "obra-superpowers",
+          "anthropic-engineering"
+        ],
+        "design": "Add a small, pure, zero-dep test-integrity checker src/test-integrity-check.ts (~110 LOC, mirroring src/sql-check.ts) invoked automatically inside evaluateStageGate(project, 'review') in src/gatekeeper.ts solely on recognized test files (*.test.[jt]s, *.spec.[jt]s, test_*.py, *_test.py, or paths under tests/ / __tests__/) within task output_paths. Deliberately avoid fragile AST-free heuristics and restrict to exactly 3 unambiguous, line-level rules configurable under quality_checks.test_integrity (reusing existing QualityCheckDomainConfig in src/types.ts and schemas/config.schema.json, enabled by default with per-rule error|warn|off): (1) test-focused-only (default: 'error'): flags statement-level test.only(, it.only(, describe.only(, fit(, fdescribe( outside comments and string literals; (2) test-constant-tautology (default: 'error'): flags identical-constant assertions (expect(true).toBe(true), expect(true).toEqual(true), expect(false).toBe(false), expect(1).toBe(1), expect(0).toBe(0), Python standalone `assert True` / `assert 1 == 1`) outside comments and quoted string literals (so fixture strings like fs.writeFileSync(..., \"expect(1).toBe(1)\") never false-positive); (3) test-unwaived-skip (default: 'warn', non-blocking unless escalated to 'error'): flags test.skip(, it.skip(, describe.skip(, xit(, xdescribe(, and @pytest.mark.skip lacking an inline waiver/reason token (reason=, #\\d+, REQ-\\d+, WAIVE). Zero new CLI stages and zero extra LLM calls.",
+        "files_to_touch": [
+          "src/test-integrity-check.ts",
+          "src/types.ts",
+          "src/gatekeeper.ts",
+          "schemas/config.schema.json",
+          "tests/test-integrity-check.test.ts"
+        ],
+        "acceptance_criteria": [
+          "checkTestIntegrity(relPath, content, cfg) returns empty findings for non-test paths and detects test-focused-only (error), test-constant-tautology (error), and test-unwaived-skip (warn) with accurate file:line reporting and zero external npm dependencies.",
+          "Comments and quoted fixture string literals (such as tests/evolve-arena.test.ts:41) do not trigger false positives; running checkTestIntegrity() across every file in SDD Forge's own tests/ directory produces zero errors.",
+          "Inline waivers/reasons (e.g., @pytest.mark.skip(reason='...'), test.skip('... #123 ...'), or '// WAIVE: ...') suppress test-unwaived-skip warnings cleanly.",
+          "Per-rule severity overrides (error | warn | off) and enabled: false under .sdd/config.yaml#quality_checks.test_integrity are honored by evaluateStageGate(..., 'review') and schema-validated by schemas/config.schema.json."
+        ],
+        "test_plan": [
+          "Unit tests in tests/test-integrity-check.test.ts covering TS/JS and Python positive and negative fixtures for all 3 rules, comment/string-literal immunity, waiver/reason suppression, non-test file bypass, and per-rule severity overrides (error/warn/off).",
+          "Self-dogfooding test scanning all existing tests/*.test.ts files in this repository to assert zero false-positive errors.",
+          "Gatekeeper integration test verifying evaluateStageGate(project, 'review') fails on test.only or expect(true).toBe(true) in a task output_path, warns (without failing) on unwaived test.skip by default, and passes when fixed or disabled via quality_checks.test_integrity.enabled: false.",
+          "Run bun run check:all && bun run secrets:check."
+        ],
+        "doc_updates": [
+          "docs/06-evaluations-and-checks.md (document Stage 5 test-integrity guard rules and quality_checks.test_integrity overrides)"
+        ],
+        "scores": {
+          "real_impact": 4.4,
+          "novelty_vs_codebase": 4.6,
+          "simplicity_fit": 4.8,
+          "pillar_alignment": 4.9,
+          "evidence_strength": 4.7
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "high-confidence-test-integrity-gate",
+        "veto": false,
+        "critique": "This is materially narrower than the rejected multi-language QA analyzer and does not duplicate IMP-004's prompt-only qa-test-rigor lens. `rg` over src/etl-check.ts, src/ai-check.ts, and src/sql-check.ts confirmed tests are excluded, and the supplied pattern audit found only tests/evolve-arena.test.ts:41, a quoted fixture containing expect(1).toBe(1). Focused directives and exact constant tautologies are plausible high-confidence rules. The claimed zero-false-positive string stripping still needs a real stateful lexer for multiline templates, escaped quotes, regex literals, and Python triple strings; the waiver rule must inspect string contents without treating embedded fixture code as executable. Keep skip findings warnings by default and avoid claiming one clean repository proves general precision.",
+        "scores": {
+          "real_impact": 3.8,
+          "novelty_vs_codebase": 4.3,
+          "simplicity_fit": 3.3,
+          "pillar_alignment": 3.9,
+          "evidence_strength": 3.1
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4,
+        "novelty_vs_codebase": 4.4,
+        "simplicity_fit": 3.9,
+        "pillar_alignment": 4.3,
+        "evidence_strength": 3.7
+      },
+      "totalScore": 20.3,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Per-Step Cost & Token Budget Guardrail with $0.00-on-Clean-Run Early Exit",
+        "slug": "per-step-cost-token-budget-guardrail",
+        "scope": "framework",
+        "layer": "Loop",
+        "problem": "src/factory/orchestrator.ts guards against runaway runs via maxSteps (default 60) and maxWallMs (default 60min)—both are coarse. Neither prevents a single runaway LLM task from consuming 10x expected token budget before wall-clock or step count trips. sumTokenUsages() and cost tracking already exist in src/cost-tracker.ts and are computed at every BLOCKED/DONE return path, but are never checked inside the main orchestrator loop before dispatching the next worker. In unattended/CI/Kestra deployments a misconfigured model tier (e.g., reasoning/high-effort on every wave task) can produce $20-$50 charges before hitting the wall clock.",
+        "evidence": "Reviewed src/factory/orchestrator.ts loop (lines 526-540): only step and performance.now() are tested before dispatching. sumTokenUsages(timeline.map(t => t.usage)) is computed and returned at every exit path but never checked live in the loop. SddConfig.factory.budgets (types.ts) already has max_wall_minutes and per_worker_timeout_ms—adding max_cost_usd and max_total_tokens is a natural extension with zero new module dependencies. The $0.00-on-no-change pattern (IMP-000, lines 331-347 of orchestrator.ts) proves the team already values $0.00-friction exits.",
+        "sources": [
+          "anthropic-engineering",
+          "poteto-noodle"
+        ],
+        "design": "Three-part change, all within existing files: (1) Add max_cost_usd?: number and max_total_tokens?: number to the factory.budgets block in types.ts SddConfig and schemas/config.schema.json. (2) Extend RunFactoryOptions with maxCostUsd?: number and maxTotalTokens?: number (resolved from options first, then config). (3) Inside the main while loop in orchestrator.ts, before the step++ and driver dispatch, add a live budget check: const liveUsage = sumTokenUsages(timeline.map(t => t.usage)); if liveUsage.costUsd exceeds maxCostUsd OR liveUsage.totalTokens exceeds maxTotalTokens, return BUDGET_EXCEEDED with a cost/token breakdown (same return path as wall-clock exceeded). The check is deterministic, zero-LLM-call, and skipped when neither limit is configured (fully backwards-compatible). The BUDGET_EXCEEDED status already exists in FactoryRunResult—no new types needed. Post-run self-improvement (Flow 2) already treats BUDGET_EXCEEDED as a friction trigger worth analyzing.",
+        "files_to_touch": [
+          "src/types.ts",
+          "src/factory/orchestrator.ts",
+          "schemas/config.schema.json",
+          "tests/factory-cost-budget.test.ts"
+        ],
+        "acceptance_criteria": [
+          "factory.budgets.max_cost_usd and factory.budgets.max_total_tokens are optional config fields with no effect when absent (backwards-compatible).",
+          "When cumulative costUsd > max_cost_usd after any step, the orchestrator returns BUDGET_EXCEEDED immediately with a summary naming the exceeded limit and current totals.",
+          "When cumulative totalTokens > max_total_tokens after any step, same BUDGET_EXCEEDED return.",
+          "When neither limit is configured, the check adds zero overhead (guard is a simple undefined check).",
+          "The check fires AFTER completing each step (not mid-dispatch), so no half-written worker state is left.",
+          "bun run check:all && bun run secrets:check pass."
+        ],
+        "test_plan": [
+          "Unit tests in tests/factory-cost-budget.test.ts using mock driver that returns usage {totalTokens: 1000, costUsd: 0.05} per step.",
+          "Test: max_cost_usd=0.08 → BUDGET_EXCEEDED after step 2 (cumulative $0.10).",
+          "Test: max_total_tokens=1500 → BUDGET_EXCEEDED after step 2 (cumulative 2000 tokens).",
+          "Test: neither limit set → factory runs to DONE with no extra checks.",
+          "Test: max_cost_usd=999 → factory runs to DONE without tripping budget.",
+          "Verify BUDGET_EXCEEDED blockedReason includes cost breakdown string.",
+          "bun run check:all."
+        ],
+        "doc_updates": [
+          "docs/05-production-factory-deployment.md: document factory.budgets.max_cost_usd and max_total_tokens with example CI config.",
+          "docs/02-architecture.md: note live cost guardrail in orchestrator loop description."
+        ],
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 5,
+          "pillar_alignment": 4,
+          "evidence_strength": 3
+        },
+        "proposed_by": "claude-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "per-step-cost-token-budget-guardrail",
+        "veto": false,
+        "critique": "The cumulative-budget seam exists: `rg -n \"sumTokenUsages|BUDGET_EXCEEDED\" src/factory/orchestrator.ts src/factory/types.ts` found usage aggregation only at return paths and BUDGET_EXCEEDED already defined, while config budgets currently contain only wall time and worker timeout. However, this does not solve the stated single-runaway-task problem: orchestrator.ts awaits driver.dispatch(), and usage is available only after that call completes, so one worker can exceed the entire limit before the proposed check runs. It can only prevent the next dispatch. Reframe it as a cumulative run ceiling, report estimated versus CLI usage, and avoid the unsupported $20-$50 claim. The implementation is otherwise small and dependency-free.",
+        "scores": {
+          "real_impact": 2.8,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 4.5,
+          "pillar_alignment": 3.8,
+          "evidence_strength": 2.8
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3.3,
+        "novelty_vs_codebase": 4,
+        "simplicity_fit": 4.7,
+        "pillar_alignment": 3.9,
+        "evidence_strength": 2.9
+      },
+      "totalScore": 18.8,
+      "passed": false,
+      "rejectReasons": [
+        "Arena score 18.8/25 below threshold 19/25"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "devops-platform Domain Pack with Tool-First Static Checks (hadolint / actionlint / tflint + Zero-Dep Fallbacks)",
+        "slug": "devops-platform-domain-pack",
+        "scope": "framework",
+        "layer": "Graph",
+        "problem": "SDD Forge ships four domain packs (data-engineering, open-data-product, ai-data-product, backend-api) but zero coverage for containerization, CI/CD pipelines, or Infrastructure-as-Code. When a data product or backend API includes Dockerfiles, GitHub Actions workflows, or Terraform files, the factory runs with no mandatory topic coverage, no container image pin checks, no actions SHA-pinning checks, no IaC state backend requirements, and no rollback-safety criteria. The inbox brief (Direction 2) explicitly names this gap. IMP-004's devops-infra lens attaches a checklist to reviewer prompts but does not provide mandatory requirements-stage topics, spec-required sections, or deterministic static checks.",
+        "evidence": "Glob skills/packs/*/pack.yaml returns exactly 4 packs: backend-api, open-data-product, data-engineering, ai-data-product—zero devops/infra pack. inbox/002-specialist-hats-and-roles.md Direction 2 explicitly requests a 'devops-platform' pack covering containerization, CI/CD, IaC, least-privilege IAM, pinned image digests/action SHAs, and rollback safety. The existing pack schema (loader.ts loadPack, types.ts DomainPackManifest) supports stage_hooks.validation.checklists and static_check_runner—the same tool-first pattern used in src/inputs-hygiene.ts (try shell tool, catch -> regex fallback) is directly reusable.",
+        "sources": [
+          "improvements/inbox/002-specialist-hats-and-roles.md",
+          "anthropic-engineering",
+          "vercel-agent-skills"
+        ],
+        "design": "New skills/packs/devops-platform/pack.yaml with file_markers: [Dockerfile, docker-compose*, .github/workflows/, *.tf, k8s/]. Stage hooks: requirements mandatory_topics: [container_base_image_policy, ci_secrets_management, iac_state_backend, rollback_strategy]; specification required_sections: ['## Deployment Architecture', '## Rollback & Recovery']; validation checklists referencing skills/packs/devops-platform/security-checklist.md. Static check runner in skills/packs/devops-platform/scripts/run-devops-checks.ts (zero external npm deps): (1) Try hadolint on Dockerfiles if installed, fallback to regex patterns for 'FROM latest', missing HEALTHCHECK, ADD vs COPY; (2) Try actionlint on .github/workflows/*.yml if installed, fallback to regex for un-pinned action references (uses: owner/action@main vs SHA), hardcoded secrets in env:; (3) Try tflint on *.tf if installed, fallback to regex for 'sensitive = true' fields, plaintext credentials. Each check emits structured {rule, file, line, message, severity} matching the HygieneError type already used in inputs-hygiene.ts. Pack auto-activates when any file_marker exists in the project root. Zero new TypeScript type definitions needed—DomainPackManifest already supports all required fields.",
+        "files_to_touch": [
+          "skills/packs/devops-platform/pack.yaml",
+          "skills/packs/devops-platform/security-checklist.md",
+          "skills/packs/devops-platform/scripts/run-devops-checks.ts",
+          "tests/devops-platform-pack.test.ts"
+        ],
+        "acceptance_criteria": [
+          "Pack auto-activates when Dockerfile, .github/workflows/, *.tf, docker-compose*, or k8s/ exists in rootDir.",
+          "Requirements gatekeeper fails when any mandatory_topic (container_base_image_policy, ci_secrets_management, iac_state_backend, rollback_strategy) has no confirmed decision.",
+          "Spec gatekeeper fails when '## Deployment Architecture' or '## Rollback & Recovery' sections are absent with devops-platform active.",
+          "run-devops-checks.ts tries hadolint/actionlint/tflint when installed; falls back cleanly to regex checks when not installed (zero external npm deps in both paths).",
+          "Regex fallback detects: FROM with no digest pin, un-pinned GitHub Actions refs (uses: x@main or @v2 without full SHA), hardcoded values in GitHub Actions env: blocks.",
+          "Zero regressions on existing pack tests (data-engineering, backend-api, etc.).",
+          "bun run check:all && bun run secrets:check pass."
+        ],
+        "test_plan": [
+          "Unit tests in tests/devops-platform-pack.test.ts: pack activation with Dockerfile present vs absent.",
+          "Fixture Dockerfiles: FROM ubuntu:latest (should fail), FROM ubuntu@sha256:... (should pass), missing HEALTHCHECK (warning).",
+          "Fixture GitHub Actions: uses: actions/checkout@v3 (unpinned SHA, should warn), uses: actions/checkout@abc123... (pinned, pass).",
+          "Fixture Terraform: plaintext password in resource block (should fail), sensitive=true field (warning).",
+          "Test tool-not-installed path: mock hadolint as not-found, verify regex fallback runs and produces same finding for FROM ubuntu:latest.",
+          "bun run check:all."
+        ],
+        "doc_updates": [
+          "docs/03-domain-packs.md: add devops-platform pack entry with activation criteria and check list.",
+          "docs/07-developer-customization-guide.md: document how to extend devops-platform with custom checklist items."
+        ],
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 4
+        },
+        "proposed_by": "claude-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "devops-platform-domain-pack",
+        "veto": true,
+        "veto_reason": "excessive_complexity",
+        "critique": "The design is not implementable through the claimed pack seam. `rg -n \"static_check_runner|file_markers\" src/inputs-hygiene.ts src/types.ts src/loader.ts src/gatekeeper.ts src/compiler.ts skills/packs` found file_markers only as inert manifest metadata and no static_check_runner consumer; src/inputs-hygiene.ts also contains no external-tool/fallback pattern. Consequently the proposed script would never run without core type, loader, gatekeeper, or orchestrator changes. File markers do not auto-activate packs, contradicting the acceptance criteria. Regex fallbacks over Dockerfiles, GitHub Actions YAML, and Terraform would add the same cross-language false-positive surface previously vetoed, while hardcoded-secret scanning duplicates the existing secret scanner.",
+        "scores": {
+          "real_impact": 3.4,
+          "novelty_vs_codebase": 4.3,
+          "simplicity_fit": 1.2,
+          "pillar_alignment": 2.2,
+          "evidence_strength": 2.4
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3.6,
+        "novelty_vs_codebase": 4.6,
+        "simplicity_fit": 2.3,
+        "pillar_alignment": 3.3,
+        "evidence_strength": 3
+      },
+      "totalScore": 16.8,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [excessive_complexity]: The design is not implementable through the claimed pack seam. `rg -n \"static_check_runner|file_markers\" src/inputs-hygiene.ts src/types.ts src/loader.ts src/gatekeeper.ts src/compiler.ts skills/packs` found file_markers only as inert manifest metadata and no static_check_runner consumer; src/inputs-hygiene.ts also contains no external-tool/fallback pattern. Consequently the proposed script would never run without core type, loader, gatekeeper, or orchestrator changes. File markers do not auto-activate packs, contradicting the acceptance criteria. Regex fallbacks over Dockerfiles, GitHub Actions YAML, and Terraform would add the same cross-language false-positive surface previously vetoed, while hardcoded-secret scanning duplicates the existing secret scanner.",
+        "Arena score 16.8/25 below threshold 19/25"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Mechanical Test-Quality Audit Gate (Zero-Assertion, Skip, Nondeterminism & REQ-Coverage Checks)",
+        "slug": "mechanical-test-quality-audit-gate",
+        "scope": "framework",
+        "layer": "Loop",
+        "problem": "src/gatekeeper.ts 'code' stage checks SLOP patterns, raw secrets, and output file existence—but zero test-quality verification. Any factory run where 'tests exit 0' qualifies regardless of tautological zero-assertion tests, perma-skipped tests, unseeded Math.random()/Date.now() assertions (flakiness vectors), or REQ-* IDs from spec.md that are referenced by no test file. IMP-003 is LLM-based critic for high-risk production code; IMP-004 attaches a 'qa-test-rigor' checklist string to reviewer prompts. Neither performs deterministic, zero-LLM-call, zero-dep mechanical analysis of the test files themselves.",
+        "evidence": "Verified in src/gatekeeper.ts (lines 200-320): the 'code' stage checks SLOP_PATTERNS, RAW_SECRET_PATTERNS, file existence via output_paths, and runEtlCheck/runAiCheck—no test file content analysis. src/spec-slicer.ts (lines 76-108) injects all active pack safety rules indiscriminately. inbox/002-specialist-hats-and-roles.md Direction 3 explicitly names this gap: 'detecting tautological/zero-assertion tests, skipped tests, unseeded randomness/wall-clock flakiness in tests, missing negative/boundary test coverage for REQ-*'. The spec gatekeeper already extracts REQ-* IDs (gatekeeper.ts line 36-41 extractReqIds) but never cross-references them against test files.",
+        "sources": [
+          "improvements/inbox/002-specialist-hats-and-roles.md",
+          "anthropic-engineering",
+          "obra-superpowers"
+        ],
+        "design": "New src/test-quality-check.ts module (zero external npm deps, pure node:fs) with four deterministic scanners: (1) detectZeroAssertionTests(files): scan describe/it/test blocks that contain no expect/assert/should/assertEqual call—a test that never makes a claim cannot catch regressions; (2) detectSkippedTests(files): flag .skip(, xit(, xdescribe(, test.skip(, @pytest.mark.skip patterns—silently skipped tests rot unnoticed; (3) detectUnseedableNondeterminism(files): flag Math.random(), Date.now(), new Date() inside test assertion arguments without a mock/seed annotation—these create intermittent CI failures; (4) detectMissingReqCoverage(testFiles, specReqIds): cross-reference extractReqIds(spec.md) against grep over test file content—each REQ-* with zero test-file references is an unverified requirement. Plug into evaluateStageGate(project, 'code') as a sub-call after existing SLOP/secrets checks. Config: governance.test_quality.enabled (default: true), governance.test_quality.blocking_checks (default: ['missing_req_coverage'], warnings for the rest). Clean runs with no test files incur $0.00 (early-return when no test files detected). No new config schema required beyond an optional governance.test_quality block.",
+        "files_to_touch": [
+          "src/test-quality-check.ts",
+          "src/gatekeeper.ts",
+          "src/types.ts",
+          "schemas/config.schema.json",
+          "tests/test-quality-check.test.ts"
+        ],
+        "acceptance_criteria": [
+          "detectZeroAssertionTests() correctly identifies test blocks with no assertion keywords and returns file/line evidence.",
+          "detectSkippedTests() flags .skip( / xit( / xdescribe( / @pytest.mark.skip patterns with file/line evidence.",
+          "detectUnseedableNondeterminism() flags Math.random()/Date.now() inside test assertion args without mock/seed annotation.",
+          "detectMissingReqCoverage() cross-references extractReqIds(spec.md) against test file text; each unreferenced REQ-* is flagged.",
+          "evaluateStageGate(project, 'code') calls runTestQualityCheck() and surfaces results as failures (blocking) or warnings per config.",
+          "When no test files exist, runTestQualityCheck() returns empty results at $0.00 (no LLM calls).",
+          "All existing code-stage gatekeeper tests continue to pass (zero regression).",
+          "bun run check:all && bun run secrets:check pass."
+        ],
+        "test_plan": [
+          "Unit tests in tests/test-quality-check.test.ts for all 4 scanners: fixture files with zero-assertion blocks, .skip( calls, unseeded Math.random() in expect(), and REQ-01/REQ-02 in spec but only REQ-01 in tests.",
+          "Negative fixtures: test files with proper assertions, no skips, Date.now() used in test setup (not assertion), all REQ-* covered.",
+          "Integration test: evaluateStageGate({ stage: 'code' }) with a mock project containing the above fixture tests verifies failures and warnings surface correctly.",
+          "Verify governance.test_quality.blocking_checks: ['zero_assertion'] promotes zero-assertion to blocking.",
+          "bun run check:all."
+        ],
+        "doc_updates": [
+          "docs/02-architecture.md: document test-quality-check.ts in Stage 5 gatekeeper.",
+          "docs/06-governance-and-compliance.md: document governance.test_quality config block."
+        ],
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 5,
+          "pillar_alignment": 4,
+          "evidence_strength": 4
+        },
+        "proposed_by": "claude-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "mechanical-test-quality-audit-gate",
+        "veto": true,
+        "veto_reason": "excessive_complexity",
+        "critique": "This restores exactly the heuristics removed from the smaller viable proposal. Lexically identifying assertion-free JS/TS and Python blocks requires syntax, scope, framework, and helper-call analysis; randomness and clock safety depend on fixtures and injected state; textual REQ-* mentions do not demonstrate behavioral coverage. `rg -n \"REQ-[A-Za-z0-9_-]+\" .sdd/specs tests` also showed no root .sdd/specs directory and many REQ references used as framework fixtures, illustrating why repository-wide text matching is a weak proxy. Default-blocking missing_req_coverage would create false confidence and false failures. This repeats the broad QA design already vetoed in improvements/arena-runs/arena-external-scout-2026-12-17T15-30-31-917Z.json.",
+        "scores": {
+          "real_impact": 3.1,
+          "novelty_vs_codebase": 4.2,
+          "simplicity_fit": 1.1,
+          "pillar_alignment": 2.1,
+          "evidence_strength": 2.2
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3.5,
+        "novelty_vs_codebase": 4.5,
+        "simplicity_fit": 2.7,
+        "pillar_alignment": 2.9,
+        "evidence_strength": 2.9
+      },
+      "totalScore": 16.5,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [excessive_complexity]: This restores exactly the heuristics removed from the smaller viable proposal. Lexically identifying assertion-free JS/TS and Python blocks requires syntax, scope, framework, and helper-call analysis; randomness and clock safety depend on fixtures and injected state; textual REQ-* mentions do not demonstrate behavioral coverage. `rg -n \"REQ-[A-Za-z0-9_-]+\" .sdd/specs tests` also showed no root .sdd/specs directory and many REQ references used as framework fixtures, illustrating why repository-wide text matching is a weak proxy. Default-blocking missing_req_coverage would create false confidence and false failures. This repeats the broad QA design already vetoed in improvements/arena-runs/arena-external-scout-2026-12-17T15-30-31-917Z.json.",
+        "Arena score 16.5/25 below threshold 19/25",
+        "Pillar alignment 2.9/5 below minimum 3/5"
+      ]
+    }
+  ]
+}

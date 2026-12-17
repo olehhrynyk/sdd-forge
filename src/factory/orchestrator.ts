@@ -10,7 +10,9 @@ import { checkInputsHygiene } from "../inputs-hygiene.ts";
 import { computeInputsFingerprint } from "../inputs-manifest.ts";
 import { loadProject } from "../loader.ts";
 import { runSkillScout } from "../skill-scout.ts";
+import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { writeTaskSpecSlice } from "../spec-slicer.ts";
+import { runToolCapability } from "../tools-runner.ts";
 import type {
   AutonomyRung,
   FactoryDriverId,
@@ -35,7 +37,9 @@ import {
   computeWorkingTreeDiffSha,
   computeWorkspaceChangeFingerprint,
   detectFrozenFenceViolations,
+  evaluateDoubtDrivenTriggers,
   extractTargetAndPreservedScope,
+  filterEvidenceOnlyDoubtIssues,
   isSandboxNetworkError,
   makeActionId,
   reconcileFactoryStateOnStartup,
@@ -95,6 +99,10 @@ export interface RunFactoryOptions {
   skillScoutHook?: SkillScoutHookStage;
   /** Opt-in: trigger post-run self-improvement Arena if friction threshold is crossed (clean runs skip at $0.00) */
   selfImprove?: boolean;
+  /** Execute `.sdd/tools.yaml#capabilities.test_runner` pre-review gate even under mock driver (always on for live drivers) */
+  runTestGate?: boolean;
+  /** Enable/disable `governance.doubt_driven` adversarial_critic dispatch explicitly (defaults to config for live drivers) */
+  runDoubtCritic?: boolean;
   /** Optional live progress callback invoked as each worker starts/finishes */
   onEvent?: (message: string) => void;
 }
@@ -282,10 +290,13 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const driverId: FactoryDriverId = options.driver?.id ?? options.driverId ?? initialProject.config.factory?.driver ?? "mock";
   const defaultDriver: WorkerDriver = options.driver ?? createDriver(driverId, options.mockHandler);
   const driverCache = new Map<FactoryDriverId, WorkerDriver>([[driverId, defaultDriver]]);
-  const mergedRoleDrivers: Record<string, FactoryDriverId> = {
-    ...(initialProject.config.factory?.role_drivers ?? {}),
-    ...(options.roleDrivers ?? {}),
-  };
+  const mergedRoleDrivers: Record<string, FactoryDriverId> =
+    driverId === "mock"
+      ? { ...(options.roleDrivers ?? {}) }
+      : {
+          ...(initialProject.config.factory?.role_drivers ?? {}),
+          ...(options.roleDrivers ?? {}),
+        };
   const getDriverById = (targetId: FactoryDriverId): WorkerDriver => {
     if (!driverCache.has(targetId)) {
       driverCache.set(targetId, createDriver(targetId, options.mockHandler));
@@ -1789,11 +1800,12 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           while (!waveClean) {
             const liveBatchTasks = batch.map((t) => reloaded.context.tasks.find((x) => x.id === t.id) ?? t);
             const waveReviewedFiles = [...new Set(liveBatchTasks.flatMap((t) => t.output_paths ?? []))];
+            const waveLenses = resolveSpecialistLenses(waveReviewedFiles, reloaded);
             const waveTaskIds = batch.map((t) => t.id).join(", ");
             const isWaveReReview = waveFixCycles > 0 && lastWaveBlocking.length > 0;
             const waveReviewObjective = isWaveReReview
               ? `CONVERGENT RE-REVIEW (Cycle ${waveFixCycles + 1}) of Wave ${action.waveIndex} tasks [${waveTaskIds}]. Verify ONLY that the previously raised blocking findings are resolved and caused no direct regressions — do NOT introduce new wishlist or net-new scope findings. Previously raised blocking findings:\n${lastWaveBlocking.map((b) => `- [${b.id}] ${b.description}${b.evidence ? ` (${b.evidence})` : ""}`).join("\n")}${draftRungPolicyNote}`
-              : `Independently audit Wave ${action.waveIndex} tasks [${waveTaskIds}] for seam integrity, SQL/data-model hygiene, PII safety, and spec fidelity before Wave ${action.waveIndex + 1} begins. Perform an EXHAUSTIVE single-pass audit and report EVERY blocking defect in one complete list so the fix cycle converges cleanly.${draftRungPolicyNote}`;
+              : `Independently audit Wave ${action.waveIndex} tasks [${waveTaskIds}] for seam integrity, SQL/data-model hygiene, PII safety, and spec fidelity before Wave ${action.waveIndex + 1} begins. Perform an EXHAUSTIVE single-pass audit and report EVERY blocking defect in one complete list so the fix cycle converges cleanly.${waveLenses.reviewObjectiveAddendum}${draftRungPolicyNote}`;
 
             options.onEvent?.(
               `[START] step ${step} WAVE_${action.waveIndex}_REVIEW via stage_reviewer/${waveRevModel.model} (driver=${waveRevDriverId})...`,
@@ -1809,6 +1821,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               pointers: [
                 ".sdd/constitution.md",
                 contextPath,
+                ...waveLenses.checklistPointers,
                 ...waveReviewedFiles,
               ],
               objective: waveReviewObjective,
@@ -2131,14 +2144,170 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       continue;
     }
 
-    // --- Execute RUN_TWO_AXIS_REVIEW (Parallel Standards || Spec Fidelity, supports cross-driver) ---
+    // --- Execute RUN_TWO_AXIS_REVIEW (Mechanical test_runner pre-gate + Parallel Standards || Spec Fidelity + Triggered adversarial_critic) ---
     if (action.kind === "RUN_TWO_AXIS_REVIEW") {
+      // IMP-005: Mechanical `.sdd/tools.yaml#capabilities.test_runner` pre-review gate ($0.00 LLM cost on broken merges/fixes)
+      const shouldRunTestGate =
+        !options.dryRun &&
+        verifyDisk &&
+        (options.runTestGate === true || (enforceGates && driverId !== "mock" && !options.driver));
+      if (shouldRunTestGate) {
+        const testGateRes = await runToolCapability(rootDir, "test_runner", {
+          stage: "validation",
+          timeoutMs: Math.min(workerTimeoutMs, 180_000),
+        });
+        if (testGateRes.ran) {
+          const reloadedPre = loadProject(rootDir, loadOpts);
+          reloadedPre.context.checks = reloadedPre.context.checks ?? {};
+          const ranAt = new Date().toISOString();
+
+          if (testGateRes.missingBinary) {
+            reloadedPre.context.checks.test_runner = {
+              status: "fail",
+              ran_at: ranAt,
+              failures: [`Missing test_runner binary for command '${testGateRes.command}' (exit ${testGateRes.exitCode})`],
+            };
+            persistContext(rootDir, reloadedPre.context, contextPath);
+            timeline.push({
+              timestamp: ranAt,
+              step,
+              action: `TEST_RUNNER_GATE(cycle=${action.cycle})`,
+              role: "gatekeeper:test_runner",
+              model: "deterministic",
+              verdict: "FAIL",
+              durationMs: testGateRes.durationMs,
+              summary: `Missing test_runner binary: ${testGateRes.command}`,
+            });
+            saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+            return {
+              runId,
+              status: "ENVIRONMENT_FAILURE",
+              driver: driverId,
+              blockedReason: `Configured .sdd/tools.yaml test_runner binary not found for '${testGateRes.command}' (exit ${testGateRes.exitCode}).`,
+              reconciliation: reconciliationSummary,
+              fixCyclesUsed,
+              stepsExecuted: step,
+              totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+              pullRequest: activePr ?? undefined,
+              timeline,
+            };
+          }
+
+          if (!testGateRes.ok) {
+            const failDetail = `Command '${testGateRes.command}' failed (exit ${testGateRes.exitCode}): ${testGateRes.outputTail.slice(0, 600)}`;
+            reloadedPre.context.checks.test_runner = {
+              status: "fail",
+              ran_at: ranAt,
+              failures: [failDetail],
+            };
+            // Explicit Skeptic refinement: transition stage to validation/in_progress so planNextFactoryAction routes to RUN_FIX_CYCLE
+            reloadedPre.context.stage.current = "validation";
+            reloadedPre.context.stage.status = "in_progress";
+            reloadedPre.context.issues = reloadedPre.context.issues ?? [];
+            reloadedPre.context.issues.push({
+              id: `GATE-TEST-${action.cycle}`,
+              axis: "standards",
+              severity: "blocking",
+              description: `Mechanical test_runner pre-review gate failed (exit ${testGateRes.exitCode}): ${testGateRes.command}`,
+              evidence: testGateRes.outputTail.slice(0, 500) || `command='${testGateRes.command}' exit=${testGateRes.exitCode}`,
+              status: "open",
+            });
+            persistContext(rootDir, reloadedPre.context, contextPath);
+            timeline.push({
+              timestamp: ranAt,
+              step,
+              action: `TEST_RUNNER_GATE(cycle=${action.cycle})`,
+              role: "gatekeeper:test_runner",
+              model: "deterministic",
+              verdict: "FAIL",
+              durationMs: testGateRes.durationMs,
+              summary: failDetail.slice(0, 300),
+            });
+            appendAudit(
+              rootDir,
+              reloadedPre.context.artifacts?.audit_trail_path,
+              "validation",
+              "gatekeeper:test_runner",
+              `sdd-factory:test-gate-cycle-${action.cycle}`,
+              "FAIL",
+              failDetail.slice(0, 200),
+            );
+            options.onEvent?.(
+              `[TEST-GATE] Pre-review test_runner FAILED (exit ${testGateRes.exitCode}) — short-circuiting Stage 5 LLM reviewers ($0.00) and routing to RUN_FIX_CYCLE.`,
+            );
+            const openPre = reloadedPre.context.issues.filter((i) => i.severity === "blocking" && i.status === "open");
+            const curSig = computeDefectSignature(
+              openPre.map((b) => ({
+                axis: String(b.axis ?? "standards"),
+                severity: String(b.severity ?? "blocking"),
+                description: String(b.description ?? ""),
+                evidence: String(b.evidence ?? ""),
+              })),
+            );
+            const curDiff = computeWorkingTreeDiffSha(rootDir);
+            if (
+              enableStallDetection &&
+              stage5FixCyclesUsed > 0 &&
+              prevStage5DefectSig === curSig &&
+              prevStage5DiffSha === curDiff
+            ) {
+              saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+              return {
+                runId,
+                status: "STALLED",
+                driver: driverId,
+                blockedReason: `Stage 5 test_runner gate stalled after fix cycle ${stage5FixCyclesUsed}: identical test failures and zero diff change.`,
+                reconciliation: reconciliationSummary,
+                fixCyclesUsed,
+                stepsExecuted: step,
+                totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+                pullRequest: activePr ?? undefined,
+                timeline,
+              };
+            }
+            prevStage5DefectSig = curSig;
+            prevStage5DiffSha = curDiff;
+            continue;
+          }
+
+          reloadedPre.context.checks.test_runner = {
+            status: "pass",
+            ran_at: ranAt,
+            failures: [],
+          };
+          persistContext(rootDir, reloadedPre.context, contextPath);
+          timeline.push({
+            timestamp: ranAt,
+            step,
+            action: `TEST_RUNNER_GATE(cycle=${action.cycle})`,
+            role: "gatekeeper:test_runner",
+            model: "deterministic",
+            verdict: "PASS",
+            durationMs: testGateRes.durationMs,
+            summary: `Passed '${testGateRes.command}' in ${testGateRes.durationMs}ms`,
+          });
+          appendAudit(
+            rootDir,
+            reloadedPre.context.artifacts?.audit_trail_path,
+            "validation",
+            "gatekeeper:test_runner",
+            `sdd-factory:test-gate-cycle-${action.cycle}`,
+            "PASS",
+            `Passed '${testGateRes.command}' (${testGateRes.durationMs}ms)`,
+          );
+        }
+      }
+
       const { driver: stdDriver, driverId: stdDriverId } = getDriverForRole("reviewer_standards");
       const { driver: specDriver, driverId: specDriverId } = getDriverForRole("reviewer_spec");
       const [stdModel, specModel] = [
         roleModel(project, "reviewer_standards", stdDriverId),
         roleModel(project, "reviewer_spec", specDriverId),
       ];
+      const stage5ChangedFiles = [
+        ...new Set((project.context.tasks ?? []).flatMap((t) => t.output_paths ?? [])),
+      ];
+      const stage5Lenses = resolveSpecialistLenses(stage5ChangedFiles, project);
       options.onEvent?.(
         `[START] step ${step} TWO_AXIS_REVIEW (cycle ${action.cycle}): reviewer_standards/${stdModel.model} (${stdDriverId}) || reviewer_spec/${specModel.model} (${specDriverId})...`,
       );
@@ -2157,8 +2326,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           effort: stdModel.effort,
           cwd: rootDir,
           workerPreamblePath: preamble,
-          pointers: [".sdd/constitution.md", contextPath],
-          objective: `Axis A (Standards, cycle ${action.cycle}): audit implementation against constitution, Domain Pack checklists, SQL/data-model hygiene, and anti-slop rules. ${cycleGuidance}`,
+          pointers: [".sdd/constitution.md", contextPath, ...stage5Lenses.checklistPointers],
+          objective: `Axis A (Standards, cycle ${action.cycle}): audit implementation against constitution, Domain Pack checklists, SQL/data-model hygiene, and anti-slop rules.${stage5Lenses.reviewObjectiveAddendum} ${cycleGuidance}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "readonly",
           expectStructuredVerdict: true,
@@ -2189,6 +2358,105 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       const newIssues = [...(stdRes.issues ?? []), ...(specRes.issues ?? [])];
       for (const iss of newIssues) {
         reloaded.context.issues.push(iss);
+      }
+
+      // IMP-003: Triggered Evidence-Only `adversarial_critic` (`governance.doubt_driven`)
+      const allowDoubtDispatch =
+        options.runDoubtCritic ?? (driverId !== "mock" && !options.driver);
+      const doubtEval = evaluateDoubtDrivenTriggers(rootDir, reloaded, stage5ChangedFiles);
+      if (allowDoubtDispatch && doubtEval.shouldTrigger && action.cycle <= doubtEval.maxCycles) {
+        const criticRoleExists = Boolean(
+          options.roleDriverInstances?.adversarial_critic ||
+            options.roleDrivers?.adversarial_critic ||
+            project.config.factory?.role_drivers?.adversarial_critic,
+        );
+        const { driver: criticDriver, driverId: criticDriverId } = criticRoleExists
+          ? getDriverForRole("adversarial_critic")
+          : getDriverForRole("stage_reviewer");
+        const criticModel = roleModel(reloaded, "adversarial_critic", criticDriverId);
+        options.onEvent?.(
+          `[START] step ${step} ADVERSARIAL_CRITIC (cycle ${action.cycle}/${doubtEval.maxCycles}, triggers=[${doubtEval.matchedTriggers.join(", ")}]) via ${criticDriverId}/${criticModel.model}...`,
+        );
+        const criticRes = await criticDriver.dispatch({
+          runId,
+          role: "adversarial_critic",
+          stage: "validation:doubt_driven",
+          model: criticModel.model,
+          effort: criticModel.effort,
+          cwd: rootDir,
+          workerPreamblePath: preamble,
+          pointers: [
+            ".sdd/constitution.md",
+            contextPath,
+            ...stage5Lenses.checklistPointers,
+            ...stage5ChangedFiles.slice(0, 12),
+          ],
+          objective: `Adversarial Evidence-Only Critic (doubt_driven cycle ${action.cycle}/${doubtEval.maxCycles}; triggers=[${doubtEval.matchedTriggers.join(", ")}]). Do NOT trust author summaries; verify concrete security, PII, migration, and contract risks directly against files and read-only commands. Every blocking issue MUST cite concrete file:line or command/output evidence — unverified speculation will be mechanically dropped.`,
+          timeoutMs: workerTimeoutMs,
+          accessMode: "verify",
+          expectStructuredVerdict: true,
+        });
+
+        const rawCriticIssues = (criticRes.issues ?? []).map((iss) => ({ ...iss, axis: "doubt" as const }));
+        const { verified: verifiedDoubt, droppedUnverifiedCount } = filterEvidenceOnlyDoubtIssues(rawCriticIssues);
+        for (const iss of verifiedDoubt) {
+          reloaded.context.issues.push(iss);
+        }
+        const doubtBlockingCount = verifiedDoubt.filter((i) => i.severity === "blocking").length;
+        const doubtPassed = criticRes.ok && doubtBlockingCount === 0;
+        const criticRanAt = new Date().toISOString();
+
+        reloaded.context.doubt_audit = {
+          verdict: doubtPassed ? "pass" : "fail",
+          cycle: action.cycle,
+          driver: criticDriverId,
+          model: criticModel.model,
+          triggers: doubtEval.matchedTriggers,
+          dropped_unverified_count: droppedUnverifiedCount,
+          blocking_count: doubtBlockingCount,
+          ran_at: criticRanAt,
+        };
+        timeline.push({
+          timestamp: criticRanAt,
+          step,
+          action: `ADVERSARIAL_CRITIC(cycle=${action.cycle})`,
+          role: `adversarial_critic[${criticDriverId}]`,
+          model: criticModel.model,
+          verdict: doubtPassed ? "PASS" : "FAIL",
+          durationMs: criticRes.durationMs,
+          usage: criticRes.usage,
+          summary: `${criticRes.summary} (triggers=[${doubtEval.matchedTriggers.join(",")}], verified_blocking=${doubtBlockingCount}, dropped_unverified=${droppedUnverifiedCount})`,
+        });
+        appendAudit(
+          rootDir,
+          reloaded.context.artifacts?.audit_trail_path,
+          "validation",
+          `factory:adversarial_critic:${criticDriverId}`,
+          `sdd-factory:doubt-cycle-${action.cycle}`,
+          doubtPassed ? "PASS" : "FAIL",
+          `triggers=[${doubtEval.matchedTriggers.join(",")}] blocking=${doubtBlockingCount} dropped_unverified=${droppedUnverifiedCount}`,
+        );
+        if (activePr) {
+          activePr = vcs.postComment({
+            rootDir,
+            pr: activePr,
+            comment: {
+              author: `adversarial_critic[${criticDriverId}]`,
+              role: "adversarial_critic",
+              stage: `validation:doubt-cycle-${action.cycle}`,
+              verdict: doubtPassed ? "PASS" : "FAIL",
+              body: `${criticRes.summary}\nTriggers: ${doubtEval.matchedTriggers.join(", ")} | Verified blocking: ${doubtBlockingCount} | Dropped unverified: ${droppedUnverifiedCount}`,
+              issues: verifiedDoubt
+                .filter((i) => i.severity === "blocking")
+                .map((b) => ({
+                  id: b.id,
+                  severity: b.severity,
+                  description: b.description,
+                  evidence: b.evidence,
+                })),
+            },
+          });
+        }
       }
 
       // Also run deterministic anti-slop review gatekeeper

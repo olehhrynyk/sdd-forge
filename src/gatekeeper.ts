@@ -7,6 +7,7 @@ import { checkInputsHygiene } from "./inputs-hygiene.ts";
 import { computeTaskWaves, loadProject, resolveEffectiveGates } from "./loader.ts";
 import { scanContentForSecrets } from "./secret-scanner.ts";
 import { checkSqlAndDataModel } from "./sql-check.ts";
+import { checkTestIntegrity } from "./test-integrity-check.ts";
 import type { LoadedProject } from "./types.ts";
 
 export type GatekeeperStage = "inputs" | "explainer" | "interviewer" | "spec" | "planner" | "code" | "review" | "etl" | "ai";
@@ -309,6 +310,16 @@ export function evaluateStageGate(
             }
             for (const w of aiRes.warnings) {
               warnings.push(`AI Data Product warning in '${outRel}' [${w.rule}]: ${w.message}`);
+            }
+          }
+          const testIntCfg = project.config.quality_checks?.test_integrity;
+          if (testIntCfg?.enabled !== false) {
+            const testRes = checkTestIntegrity(outRel, content, testIntCfg);
+            for (const e of testRes.errors) {
+              failures.push(`Test integrity violation in '${outRel}:${e.line}' [${e.rule}]: ${e.message}`);
+            }
+            for (const w of testRes.warnings) {
+              warnings.push(`Test integrity warning in '${outRel}:${w.line}' [${w.rule}]: ${w.message}`);
             }
           }
         }

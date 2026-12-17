@@ -225,6 +225,31 @@
               "additionalProperties": { "type": "string", "enum": ["error", "warn", "off"] }
             }
           }
+        },
+        "test_integrity": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "rules": {
+              "type": "object",
+              "additionalProperties": { "type": "string", "enum": ["error", "warn", "off"] }
+            }
+          }
+        }
+      }
+    },
+    "review_lenses": {
+      "type": "array",
+      "description": "Optional custom path-triggered specialist lenses attached to Spec Slicer & Stage 5 / Wave Review",
+      "items": {
+        "type": "object",
+        "required": ["id", "label", "match_paths", "invariants"],
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "type": "string" },
+          "match_paths": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+          "invariants": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+          "checklists": { "type": "array", "items": { "type": "string" } }
         }
       }
     },
