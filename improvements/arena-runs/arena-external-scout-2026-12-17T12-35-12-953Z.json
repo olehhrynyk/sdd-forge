@@ -1,0 +1,361 @@
+{
+  "runId": "arena-1797510541046",
+  "flow": "external-scout",
+  "timestamp": "2026-12-17T12:35:12.953Z",
+  "advocateDriver": "antigravity-cli",
+  "skepticDriver": "codex-cli",
+  "minScore": 19,
+  "candidatesEvaluated": 5,
+  "winnersCount": 2,
+  "scored": [
+    {
+      "pitch": {
+        "title": "Input Provenance & Content-Hash Drift Detection (inputs_sha)",
+        "slug": "inputs-provenance-drift-detection",
+        "scope": "framework",
+        "layer": "Graph",
+        "problem": "SDD Forge's recovery-as-reconciliation and `$0.00` change-detection machinery currently has a blind spot for `inputs/`: (1) `computeWorkspaceChangeFingerprint()` (`src/factory/reliability.ts:1403-1436`) hashes `.sdd/config.yaml`, `context.yaml`, `odps.yaml`, `.sdd/specs`, `contracts`, `src`, `scripts`, `tests`, and `data/`, completely omitting `inputs/`—so `bun run factory run -- --if-changed` falsely returns `NO_CHANGE` ($0.00 skip) when a human updates `inputs/requirements*.md`, `inputs/sources.yaml`, or `inputs/schemas/*`; (2) `computeStageArtifactSha()` (`src/factory/reliability.ts:183-208`) for Discovery and Requirements omits `inputs/`, so `reconcileFactoryStateOnStartup()` never detects when human inputs drift after `gate_1_discovery` / `gate_2_requirements` / `gate_3_spec` were approved; and (3) `buildApprovalPackage()` (`src/factory/reliability.ts:616-628`) does not record `inputs/` provenance hashes in Box 2.",
+        "evidence": "Directly verified in `src/factory/reliability.ts`: lines 1403-1436 (`computeWorkspaceChangeFingerprint`) exclude `inputs/`; lines 183-208 (`computeStageArtifactSha`) hash only `.sdd/scan-results/` + `context.discovery` / `context.decisions`; lines 616-628 (`buildApprovalPackage` Box 2) list only `scan_results` and `decisions`. Explicitly highlighted as a high-value candidate in `improvements/inbox/001-project-inputs-contract.md` (Item 4), mirroring SDD Forge's existing `artifact_sha` and `spec_slice_sha` invalidation model.",
+        "sources": [
+          "improvements/inbox/001-project-inputs-contract.md",
+          "github:poteto/noodle"
+        ],
+        "design": "Add a deterministic `computeInputsFingerprint(rootDir)` helper in `src/factory/reliability.ts` (using `Bun.CryptoHasher('sha256')`, hashing text files by content and oversized/binary files by `size:mtime:head4KB` to stay fast) returning `{ inputsSha: string, files: Array<{ path: string, sha256: string, bytes: number }> }`. Persist `artifacts.inputs_sha` and `artifacts.inputs_files` (optional compact map) in `.sdd/context.yaml` (`src/types.ts` + `schemas/context.schema.json`). Wire into four existing seams: (1) include `inputs:${inputsSha}` inside `computeWorkspaceChangeFingerprint()` so `--if-changed` immediately wakes up on any `inputs/` edit; (2) stamp `artifacts.inputs_sha` when Discovery completes (`src/factory/orchestrator.ts`) and verify it inside `reconcileFactoryStateOnStartup()`—when `inputs/` changed after Discovery/Requirements/Spec approval, invalidate `gate_1_discovery` and `phase_reviews.discovery` with an explicit `invalidated_reason` listing the exact modified/added/removed `inputs/` file paths (leaving unaffected downstream `done` tasks intact until spec slices actually change via existing `spec_slice_sha`); (3) include `inputs/` provenance entries (`path` + short SHA) in Box 2 of `buildApprovalPackage()` so human approvers see the exact input snapshot audited.",
+        "files_to_touch": [
+          "src/factory/reliability.ts",
+          "src/factory/orchestrator.ts",
+          "src/types.ts",
+          "schemas/context.schema.json"
+        ],
+        "acceptance_criteria": [
+          "Editing, adding, or deleting any file under `inputs/` changes `computeWorkspaceChangeFingerprint()`, causing `checkIfChanged()` (`--if-changed`) to report `changed: true`.",
+          "When `artifacts.inputs_sha` was stamped and a file in `inputs/` subsequently changes, `reconcileFactoryStateOnStartup()` invalidates `gate_1_discovery` (and `phase_reviews.discovery` if passed) with `invalidated_reason` naming the exact drifted `inputs/` file(s), without wiping unrelated green tasks.",
+          "When `inputs/` is unchanged (or absent), startup reconciliation produces zero false invalidations.",
+          "`buildApprovalPackage()` Box 2 cites the exact `inputs/` file paths and 16-char SHA-256 digests bound to the gate.",
+          "`validateProjectSchemas()` passes with updated `schemas/context.schema.json` and zero external npm dependencies."
+        ],
+        "test_plan": [
+          "Unit tests in `tests/inputs-provenance.test.ts` verifying `computeInputsFingerprint()` determinism, `checkIfChanged()` wake-up on `inputs/requirements.md` edits, targeted `reconcileFactoryStateOnStartup()` invalidation with exact changed-file reporting, zero false invalidation when `inputs/` is unchanged, and Box 2 provenance output in `buildApprovalPackage()`."
+        ],
+        "doc_updates": [
+          "docs/06-factory-and-operations.md",
+          "README.md"
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 4.5,
+          "simplicity_fit": 5,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        }
+      },
+      "skeptic": {
+        "candidate_slug": "inputs-provenance-drift-detection",
+        "veto": false,
+        "critique": "Strongest candidate, but its hashing and invalidation semantics need correction. Command `rg -n \"computeStageArtifactSha|scan-results|buildApprovalPackage|computeWorkspaceChangeFingerprint|\\.sdd/specs|contracts|src|scripts|tests|dataDir\" src/factory/reliability.ts` confirmed Discovery hashes scan results, the workspace fingerprint hashes specs/contracts/src/scripts/tests plus data metadata, and `inputs/` is absent. However `size:mtime:head4KB` is neither deterministic content provenance nor sufficient to satisfy 'any edit': equal-size changes beyond 4 KB can be missed, and mtimes vary across clones. Stream full SHA-256 instead. Also, input drift after approved requirements/specification must stale the dependent Gate 2/3 approvals and phase reviews, not only Gate 1; completed tasks may remain intact until regenerated spec slices differ. Note that committed input changes already alter the included Git HEAD, so the `--if-changed` benefit mainly covers uncommitted input edits; approval provenance remains the larger impact.",
+        "scores": {
+          "real_impact": 4.5,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 4,
+          "pillar_alignment": 3.5,
+          "evidence_strength": 5
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.7,
+        "novelty_vs_codebase": 4.2,
+        "simplicity_fit": 4.4,
+        "pillar_alignment": 4.1,
+        "evidence_strength": 5
+      },
+      "totalScore": 22.4,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Mechanical inputs/ Hygiene Gatekeeper (PII, Env-Only Credentials & Size Caps)",
+        "slug": "inputs-hygiene-gatekeeper",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "SDD Forge's existing secret scanner (`src/secret-scanner.ts`) only scans `git diff --cached` for 10 credential regexes and `.env`/`.key` filenames, while `src/gatekeeper.ts` (lines 62-70) and `src/adapters/runtimes.ts` (lines 159-163) only check raw email PII inside `.sdd/scan-results/*`. Nothing mechanically stops users or agents from dropping real customer PII (emails, phone numbers, SSNs, credit cards) into `inputs/samples/` or `inputs/evals/`, pasting inline DSNs/passwords into `inputs/sources.yaml` or `inputs/onboard.yaml`, or committing multi-megabyte CSV/Parquet/XLSX blobs into `inputs/` that poison git history and blow up agent context before Discovery even starts.",
+        "evidence": "Verified gaps in codebase: `src/secret-scanner.ts:18-62` has no PII detectors, no YAML credential-key audit, and no file-size/binary cap; `src/gatekeeper.ts:11` (`GatekeeperStage`) has no `inputs` stage and lines 62-70 only scan `.sdd/scan-results/*`; `src/adapters/runtimes.ts:159-163` PreToolUse hook only guards `.sdd/scan-results/`. Directly requested in `improvements/inbox/001-project-inputs-contract.md` (Item 3). Reflects deterministic-before-LLM harness engineering in OpenAI Codex Engineering and `poteto/noodle`.",
+        "sources": [
+          "improvements/inbox/001-project-inputs-contract.md",
+          "https://openai.com/index/",
+          "github:poteto/noodle"
+        ],
+        "design": "Create a focused, zero-dependency `src/inputs-hygiene.ts` (~160 LOC) that composes `scanContentForSecrets()` from `src/secret-scanner.ts` (avoiding regex duplication) and adds 3 deterministic `$0.00` checks over `inputs/**`: (1) **Raw PII in Samples/Evals Guard**: scans `inputs/samples/**` and `inputs/evals/**` for non-synthetic emails (allowing RFC 2606 `@example.com`, `@example.org`, `@example.net`, `@test.local`), US SSNs (`\\b\\d{3}-\\d{2}-\\d{4}\\b`), real phone numbers (excluding `555-` synthetic fixtures), and Luhn-validated 13-19 digit payment card numbers—never echoing raw matched values in error output; (2) **Env-Only Credential Guard for YAML Manifests**: parses `inputs/sources.yaml` and `inputs/onboard.yaml` via `Bun.YAML.parse`, failing if any `*_env` field contains a non-identifier value (must match `^[A-Z][A-Z0-9_]*$`) or if forbidden inline keys (`password`, `secret`, `token`, `api_key`, `dsn`, `connection_string`, `private_key`) contain literal values; (3) **Size & Binary Bloat Guard**: fails on any file in `inputs/**` exceeding a configurable cap (default 1 MB, overridable via `.sdd/config.yaml#governance.token_budget.input_file_max_bytes`) or disallowed raw binary data artifacts (`.parquet`, `.xlsx`, `.sqlite`, `.db`, `.zip`, `.gz`), guiding users to declare external pointers in `inputs/sources.yaml` instead. Wire into `src/gatekeeper.ts` as new stage `'inputs'` (and pre-check inside `'explainer'`), fail-fast in `src/factory/orchestrator.ts` before Stage 0 LLM calls, expose via `bun src/cli.ts check --stage inputs`, and invoke on staged `inputs/` files in `src/secret-scanner.ts` (`scanStagedSecrets`).",
+        "files_to_touch": [
+          "src/inputs-hygiene.ts",
+          "src/gatekeeper.ts",
+          "src/secret-scanner.ts",
+          "src/factory/orchestrator.ts",
+          "src/adapters/runtimes.ts",
+          "src/cli.ts"
+        ],
+        "acceptance_criteria": [
+          "`checkInputsHygiene(rootDir)` composes `scanContentForSecrets` and catches hardcoded secrets, raw non-synthetic PII in `inputs/samples/` and `inputs/evals/`, inline credentials/DSNs in `inputs/sources.yaml` & `inputs/onboard.yaml`, and files exceeding the 1 MB default cap—without printing raw secret or PII values in findings.",
+          "Synthetic placeholder fixtures (`alice@example.com`, `555-0100`, `${DB_URL}`, `connection_env: WAREHOUSE_RO_URL`) pass cleanly with zero false positives.",
+          "`bun src/cli.ts check --stage inputs` and Factory pre-Discovery fail fast at `$0.00` before invoking any LLM worker when hygiene violations exist.",
+          "`scanStagedSecrets` blocks committing staged `inputs/` violations via the existing `.git/hooks/pre-commit` hook without adding any external dependencies."
+        ],
+        "test_plan": [
+          "Unit tests in `tests/inputs-hygiene.test.ts` covering real vs. synthetic emails/phones/SSNs/Luhn cards in `inputs/samples/` and `inputs/evals/`, inline DSN/password rejection vs. valid `connection_env` in `inputs/sources.yaml`, oversized (>1 MB) and `.parquet`/`.sqlite` blob blocking, and redaction verification (raw PII/secret strings absent from returned failure messages).",
+          "Integration test verifying `evaluateStageGate(project, 'inputs')` and Factory orchestrator fail closed at `$0.00` before dispatching Discovery."
+        ],
+        "doc_updates": [
+          "docs/07-developer-customization-guide.md",
+          "README.md"
+        ],
+        "scores": {
+          "real_impact": 4.5,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 5,
+          "pillar_alignment": 5,
+          "evidence_strength": 4.5
+        }
+      },
+      "skeptic": {
+        "candidate_slug": "inputs-hygiene-gatekeeper",
+        "veto": false,
+        "critique": "The framework gap is real. Command `rg -n \"SECRET_PATTERNS|RAW_EMAIL_PATTERN|GatekeeperStage|scanStagedSecrets|input_file_max_bytes\" src schemas` showed credential-only secret patterns, email-only scan-result protection, no `inputs` stage, and no size-cap configuration. Scope must be hardened: scan staged blob contents from Git's index rather than the possibly different worktree; make binary/size policy category-specific; and add the proposed config key to config types/schema, which the file list omits. The promise to distinguish real from synthetic phones, emails, and SSNs with zero false positives is not credible; findings should be high-confidence blocks plus configurable warnings/allowlists. Avoid duplicating regexes in the generated runtime hook.",
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 3.5,
+          "simplicity_fit": 3,
+          "pillar_alignment": 4,
+          "evidence_strength": 4
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.2,
+        "novelty_vs_codebase": 3.7,
+        "simplicity_fit": 3.8,
+        "pillar_alignment": 4.4,
+        "evidence_strength": 4.2
+      },
+      "totalScore": 20.3,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Formalized inputs/ Directory Contract & Pointer-First Manifest",
+        "slug": "inputs-contract-pointer-manifest",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "SDD Forge's current `inputs/` support is flat and markdown-only: `src/onboard.ts` creates only a flat `inputs/` folder, `src/factory/orchestrator.ts` (`collectTicketPointers`, lines 365-380) and `src/skill-scout.ts` (`extractProjectTechSignals`, lines 399-406) scan only top-level `inputs/*.md` (capped at 8 files), and `src/adapters/runtimes.ts` does not surface human inputs in compiled `CLAUDE.md`/`AGENTS.md`/`GEMINI.md` projections. As a result, nested docs (`inputs/docs/`), upstream schemas (`inputs/schemas/`), synthetic samples (`inputs/samples/`), AI golden eval fixtures (`inputs/evals/`), and source declarations (`inputs/sources.yaml`) are invisible to agents—while dumping raw contents directly into prompts would blow up token budgets and cause lost-in-the-middle degradation.",
+        "evidence": "Verified in codebase: `src/factory/orchestrator.ts:365-380` filters `fs.readdirSync(fullDir).filter((x) => x.endsWith('.md'))` without recursion; `src/skill-scout.ts:399-406` mirrors the same flat `.md`-only scan; `src/onboard.ts:387` creates only `inputs/`. Directly requested in `improvements/inbox/001-project-inputs-contract.md` (Item 1 + scope-merging `inputs/evals/` into the standardized taxonomy rather than creating a separate AI-only module). Aligns with progressive-disclosure context engineering in `anthropics/skills` and Anthropic Engineering.",
+        "sources": [
+          "improvements/inbox/001-project-inputs-contract.md",
+          "github:anthropics/skills",
+          "https://www.anthropic.com/engineering"
+        ],
+        "design": "Introduce a zero-dependency `src/inputs-manifest.ts` module that defines the canonical `inputs/` taxonomy (`onboard.yaml`, `requirements*.md`, `sources.yaml`, `docs/`, `schemas/`, `samples/`, `evals/`) and deterministically builds a compact, read-only pointer-first index at `.sdd/inputs-manifest.json` and `.sdd/inputs-manifest.md`. Each entry records `{ path, category, format, bytes, lines_or_rows, sha256, headings_or_summary }`—never inlining raw sample rows or large file bodies (hard preview cap per file, metadata-only for `samples/` and `evals/`). Wire the manifest into: (1) `src/compiler.ts` & `src/adapters/runtimes.ts` so `CLAUDE.md`/`AGENTS.md`/`GEMINI.md` and worker preambles point agents to `.sdd/inputs-manifest.md` first (progressive disclosure across all runtimes); (2) `src/factory/orchestrator.ts` so `collectTicketPointers()` injects `.sdd/inputs-manifest.md` plus primary requirements briefs instead of silently dropping nested files; (3) `src/skill-scout.ts` to extract tech-stack keywords from `inputs/schemas/` filenames/keys and `inputs/sources.yaml` engines in addition to `inputs/*.md`; (4) `src/onboard.ts` to document the taxonomy in `inputs/README.md` without cluttering repos with empty subdirectories; and (5) `src/cli.ts` (`bun src/cli.ts inputs [index | list]`).",
+        "files_to_touch": [
+          "src/inputs-manifest.ts",
+          "src/compiler.ts",
+          "src/adapters/runtimes.ts",
+          "src/factory/orchestrator.ts",
+          "src/skill-scout.ts",
+          "src/onboard.ts",
+          "src/cli.ts",
+          "skills/core/sdd-explainer/SKILL.md"
+        ],
+        "acceptance_criteria": [
+          "`buildInputsManifest(rootDir)` deterministically classifies files under `inputs/` into `onboard | requirements | sources | docs | schemas | samples | evals | other` with byte size, line/row count, 16-char SHA-256, and compact heading/key summary while emitting zero raw rows from `inputs/samples/` or `inputs/evals/`.",
+          "`bun run compile` refreshes `.sdd/inputs-manifest.md` and surfaces its pointer in compiled `CLAUDE.md`, `AGENTS.md`, and `GEMINI.md` without introducing compile drift when `inputs/` is unchanged.",
+          "`src/factory/orchestrator.ts` injects `.sdd/inputs-manifest.md` into Discovery, Requirements, Spec, Planning, and Phase Review worker briefs so nested inputs are discoverable on demand without dumping megabytes into prompt context.",
+          "`src/skill-scout.ts` extracts technology signals from `inputs/sources.yaml` and `inputs/schemas/` in addition to `inputs/*.md`.",
+          "Zero external npm dependencies added; `bun src/cli.ts inputs index` and `bun src/cli.ts inputs list` work cleanly on both monorepo and external-repo projects."
+        ],
+        "test_plan": [
+          "Unit tests in `tests/inputs-manifest.test.ts` verifying category classification, deterministic sorting/hashing, metadata-only handling of `inputs/samples/` and `inputs/evals/` (asserting sample cell values never leak into `.sdd/inputs-manifest.md`), and graceful no-op when `inputs/` is absent.",
+          "Integration test verifying `compileProject({ checkOnly: true })` stays drift-free after manifest generation and surfaces the pointer in `CLAUDE.md`/`AGENTS.md`/`GEMINI.md`.",
+          "Unit test verifying `extractProjectTechSignals` picks up engine/schema signals from `inputs/sources.yaml` and `inputs/schemas/`."
+        ],
+        "doc_updates": [
+          "docs/07-developer-customization-guide.md",
+          "README.md"
+        ],
+        "scores": {
+          "real_impact": 4.5,
+          "novelty_vs_codebase": 4.5,
+          "simplicity_fit": 4.5,
+          "pillar_alignment": 5,
+          "evidence_strength": 4.5
+        }
+      },
+      "skeptic": {
+        "candidate_slug": "inputs-contract-pointer-manifest",
+        "veto": false,
+        "critique": "Confirmed systemic gap. Command `rg -n \"readdirSync\\(.*\\)|endsWith\\(\\\"\\.md\\\"\\)|inputs\" src/factory/orchestrator.ts src/skill-scout.ts src/adapters/runtimes.ts src/compiler.ts` showed top-level `.md` filtering at orchestrator:372 and skill-scout:402, with no runtime projection support. A bounded recursive pointer manifest fits progressive disclosure, which Anthropic supports generally ([source](https://www.anthropic.com/research/equipping-agents-for-the-real-world-with-agent-skills)). Trim the proposal: implement taxonomy, deterministic manifest, and shared worker pointer first; defer the CLI and schema-derived tech-signal parser. Define symlink containment, maximum file count, parsing limits, and sanitization of summaries. Audit caveat: required command `sed -n '1,240p' .claude/worker.md` returned `No such file or directory`; `ls -la .claude` likewise confirmed the root directory is absent.",
+        "scores": {
+          "real_impact": 3.5,
+          "novelty_vs_codebase": 3.5,
+          "simplicity_fit": 2.5,
+          "pillar_alignment": 4,
+          "evidence_strength": 4
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3.9,
+        "novelty_vs_codebase": 3.9,
+        "simplicity_fit": 3.3,
+        "pillar_alignment": 4.4,
+        "evidence_strength": 4.2
+      },
+      "totalScore": 19.7,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Zero-Dep Schema-File Ingestion into Discovery & Context Graph (inputs/schemas/)",
+        "slug": "input-schema-ingestion-discovery",
+        "scope": "framework",
+        "layer": "Graph",
+        "problem": "Today `src/context-graph.ts` (lines 298-317) only extracts bare SQL table names via regex (`CREATE TABLE`/`FROM`/`JOIN`) with zero column definitions, primary keys, or PII candidate heuristics, and ignores OpenAPI, dbt `schema.yml`, and ODCS/JSON-Schema files placed in `inputs/schemas/`. As a result, Stage 0 Discovery (`/sdd-explainer`) spends LLM tokens manually parsing upstream schemas and risks missing PII columns (`email`, `phone`, `ssn`, `dob`, `ip_address`) that must deterministically trigger Domain Pack `gate_escalations` (`pii_candidates > 0`).",
+        "evidence": "Verified in codebase: `src/context-graph.ts:298-317` creates `table:<name>` nodes with no columns/PKs/PII metadata; `skills/core/sdd-explainer/SKILL.md:26-36` requires structured entity extraction + `pii_candidates` flagging to trigger pack `gate_escalations`. Proposed for evaluation in `improvements/inbox/001-project-inputs-contract.md` (Item 4) and aligned with deterministic context-grounding patterns in `mattpocock/skills` and Anthropic Engineering.",
+        "sources": [
+          "improvements/inbox/001-project-inputs-contract.md",
+          "github:mattpocock/skills",
+          "https://www.anthropic.com/engineering"
+        ],
+        "design": "Add a focused, zero-dependency metadata extractor `src/schema-ingest.ts` (~220 LOC) scanning `inputs/schemas/**` across 4 standard schema formats using only Bun built-ins (`Bun.YAML.parse`, `JSON.parse`, and a bounded regex/block `CREATE TABLE` DDL parser—never a full SQL compiler, falling back gracefully to pointer-only notes on exotic syntax): (1) SQL DDL (`.sql`): table name, columns (`name`, `type`, `nullable`), `PRIMARY KEY`, and `REFERENCES` edges; (2) dbt `schema.yml` / `sources.yml`: `models[]` and `sources[].tables[]` with column descriptions and `not_null`/`unique` tests; (3) OpenAPI 3.x (`.yaml`/`.json`): HTTP paths/methods and `components.schemas` properties/required fields; (4) ODCS v3.1 / JSON Schema (`.odcs.yaml`, `.schema.json`): dataset columns/properties and declared classifications. Apply deterministic PII column-name heuristics (`email`, `phone`, `mobile`, `ssn`, `tax_id`, `dob`, `birth_date`, `address`, `ip_address`, `credit_card`, `iban`) to tag `pii_candidates` (metadata only, zero sample values). Persist structured output to `.sdd/scan-results/input-schemas.yaml`, register it in `context.yaml#artifacts.scan_results` (and optionally pre-seed `discovery.entities` when empty before Stage 0 Discovery), and enrich `buildBuiltinDataProductGraph()` in `src/context-graph.ts` with schema entity metadata (`columns_count`, `primary_key`, `pii_candidates`) and foreign-key / contract edges.",
+        "files_to_touch": [
+          "src/schema-ingest.ts",
+          "src/context-graph.ts",
+          "src/factory/orchestrator.ts",
+          "src/cli.ts",
+          "skills/core/sdd-explainer/SKILL.md"
+        ],
+        "acceptance_criteria": [
+          "`ingestInputSchemas(rootDir)` extracts entities, columns, primary keys/required fields, and heuristic `pii_candidates` from `.sql` DDL, dbt `schema.yml`, OpenAPI 3.x `.yaml`/`.json`, and ODCS/JSON-Schema files in `inputs/schemas/` at `$0.00` with zero external npm dependencies.",
+          "Outputs strictly metadata-only `.sdd/scan-results/input-schemas.yaml` (passes existing `gatekeeper.ts` zero-raw-email PII scan) and gracefully records an unparsed pointer note rather than throwing on complex/custom SQL syntax.",
+          "`buildBuiltinDataProductGraph()` incorporates ingested schema nodes/metadata so Context Graph MCP queries expose upstream columns, keys, and PII candidates before coding begins.",
+          "Detected `pii_candidates` flow into Discovery context so Domain Pack `gate_escalations` (`pii_candidates > 0`) trigger deterministically."
+        ],
+        "test_plan": [
+          "Unit tests in `tests/schema-ingest.test.ts` with representative `.sql` DDL (including composite PK & FK + `customer_email`), dbt `schema.yml`, OpenAPI 3.x spec, ODCS/JSON Schema, and a malformed/exotic SQL fallback fixture.",
+          "Integration test verifying `.sdd/scan-results/input-schemas.yaml` passes `evaluateStageGate(project, 'explainer')` and enriches `buildBuiltinDataProductGraph()` table nodes."
+        ],
+        "doc_updates": [
+          "docs/07-developer-customization-guide.md",
+          "README.md"
+        ],
+        "scores": {
+          "real_impact": 4.5,
+          "novelty_vs_codebase": 4.5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 4.5,
+          "evidence_strength": 4
+        }
+      },
+      "skeptic": {
+        "candidate_slug": "input-schema-ingestion-discovery",
+        "veto": true,
+        "veto_reason": "excessive_complexity",
+        "critique": "The pitch overstates the gap and understates parser complexity. Command `rg -n \"SKIP_DIRS|odcs\\.yaml|contracts/|CREATE\\\\s\\+TABLE|FROM\\|JOIN|GraphNode|GraphEdge\" src/context-graph.ts` showed that `inputs/` is not excluded, `.odcs.yaml` files are already indexed as contracts at line 260, and SQL table references are already extracted; the missing capability is column-level metadata, not total ingestion. A roughly 220-line zero-dependency parser cannot reliably cover SQL dialects, dbt YAML, OpenAPI references/composition, ODCS, and JSON Schema composition. Silent partial parses could trigger incorrect PII governance decisions, which is worse than an explicit pointer fallback. The design also expands graph relations, scan-result persistence, context mutation, and gate escalation in one change. Restrict a future proposal to canonical ODCS/JSON Schema metadata extraction with explicit unsupported-construct diagnostics; leave SQL, dbt, and OpenAPI to specialized tools or Discovery.",
+        "scores": {
+          "real_impact": 3.5,
+          "novelty_vs_codebase": 3,
+          "simplicity_fit": 1.5,
+          "pillar_alignment": 2.5,
+          "evidence_strength": 3
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3.9,
+        "novelty_vs_codebase": 3.6,
+        "simplicity_fit": 2.5,
+        "pillar_alignment": 3.3,
+        "evidence_strength": 3.4
+      },
+      "totalScore": 16.7,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [excessive_complexity]: The pitch overstates the gap and understates parser complexity. Command `rg -n \"SKIP_DIRS|odcs\\.yaml|contracts/|CREATE\\\\s\\+TABLE|FROM\\|JOIN|GraphNode|GraphEdge\" src/context-graph.ts` showed that `inputs/` is not excluded, `.odcs.yaml` files are already indexed as contracts at line 260, and SQL table references are already extracted; the missing capability is column-level metadata, not total ingestion. A roughly 220-line zero-dependency parser cannot reliably cover SQL dialects, dbt YAML, OpenAPI references/composition, ODCS, and JSON Schema composition. Silent partial parses could trigger incorrect PII governance decisions, which is worse than an explicit pointer fallback. The design also expands graph relations, scan-result persistence, context mutation, and gate escalation in one change. Restrict a future proposal to canonical ODCS/JSON Schema metadata extraction with explicit unsupported-construct diagnostics; leave SQL, dbt, and OpenAPI to specialized tools or Discovery.",
+        "Arena score 16.7/25 below threshold 19/25"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Declarative Read-Only Live Sources & Reference Repositories (inputs/sources.yaml)",
+        "slug": "declarative-live-sources-and-ref-repos",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "Stage 0 prep skill `skills/packs/data-engineering/skills/sdd-scan/SKILL.md` (line 23) already instructs agents to resolve `tool:db_inspector` with `read_only: true` from `.sdd/tools.yaml`, yet `src/onboard.ts` (lines 607-638) never scaffolds any `db_inspector` or live-source capability, and SDD Forge has no declarative way to point Discovery at read-only live warehouse tables or read-only legacy/upstream reference repositories. Teams migrating legacy pipelines or building on existing tables must hand-wire `.sdd/tools.yaml` or let Discovery guess schemas and migration logic.",
+        "evidence": "Verified broken seam in codebase: `skills/packs/data-engineering/skills/sdd-scan/SKILL.md:23` requires `tool:db_inspector` (`read_only: true`) from `.sdd/tools.yaml`, while `src/onboard.ts:607-638` only writes `test_runner`, `secret_scanner`, and `typed_reconciler`; `src/compiler.ts:131-172` already compiles `kind: 'mcp'` entries from `.sdd/tools.yaml` into `.mcp.json` and `.agent/plugins/sdd/mcp_config.json`, making wiring clean and low-cost. Directly requested in `improvements/inbox/001-project-inputs-contract.md` (Item 2).",
+        "sources": [
+          "improvements/inbox/001-project-inputs-contract.md",
+          "https://openai.com/index/",
+          "https://www.anthropic.com/engineering"
+        ],
+        "design": "Define a strongly typed, zero-dependency `inputs/sources.yaml` contract (also accepted inline under optional `sources:` in `templates/onboard.yaml` and written to `inputs/sources.yaml` during `bun run onboard`), validated by a new `schemas/sources.schema.json` registered in `src/typed-validator.ts`. Two strictly read-only sections: (1) `live_sources[]`: `{ id, engine: sqlite|duckdb|postgres|snowflake|bigquery|iceberg|rest-api, location, connection_env (env-var name ONLY matching ^[A-Z][A-Z0-9_]*$), read_only: true (const), expect_pii: boolean, tables?: string[], mcp_command?: string[] }`. No DB drivers are bundled in core; instead, `src/sources-wiring.ts` deterministically synthesizes read-only capability entries (`db_inspector` / `db_inspector_<id>`) into `.sdd/tools.yaml` using standard read-only CLI flags (e.g., `sqlite3 -readonly`, `duckdb -readonly`) or user-provided read-only MCP command with `${CONNECTION_ENV}` indirection (picked up automatically by `src/compiler.ts` for `.mcp.json`), and flags `expect_pii: true` sources so Discovery escalates PII governance automatically. (2) `reference_repos[]`: `{ id, path?: string, repo?: string, ref?: string, role: legacy-migration|upstream-contract|style-reference, include: string[] (required non-empty narrow globs), read_only: true (const) }`. Emits a compact metadata-only `.sdd/scan-results/sources-index.yaml` (listing declared live tables and bounded matched file pointers inside local/cached reference repos) injected into `/sdd-scan`, `/sdd-explainer`, and Factory Discovery. Extend `renderPreToolUseHook` in `src/adapters/runtimes.ts` to block any write tool targeting declared `reference_repos` paths.",
+        "files_to_touch": [
+          "schemas/sources.schema.json",
+          "src/sources-wiring.ts",
+          "src/typed-validator.ts",
+          "src/onboard.ts",
+          "src/compiler.ts",
+          "src/adapters/runtimes.ts",
+          "src/factory/orchestrator.ts",
+          "templates/onboard.yaml",
+          "skills/packs/data-engineering/skills/sdd-scan/SKILL.md"
+        ],
+        "acceptance_criteria": [
+          "`schemas/sources.schema.json` validates `inputs/sources.yaml` via `validateProjectSchemas()` and rejects `read_only: false`, non-env-var `connection_env` strings (e.g. inline URIs/passwords), or `reference_repos` missing narrow `include:` globs.",
+          "`bun run onboard` supports optional `sources:` in `onboard.yaml`, writes `inputs/sources.yaml`, and auto-wires `read_only: true` `db_inspector` capabilities into `.sdd/tools.yaml` (and `.mcp.json` via `bun run compile` when MCP-backed).",
+          "`.sdd/scan-results/sources-index.yaml` is deterministically generated with live-source metadata (`engine`, `tables`, `expect_pii`, `connection_env` name only—never secret values) and bounded `reference_repos` matched file pointers (capped per repo), then injected into Stage 0 Discovery briefs.",
+          "Compiled PreToolUse hook blocks any file write targeting declared `reference_repos` paths.",
+          "Zero external npm dependencies and zero database client libraries added to framework core."
+        ],
+        "test_plan": [
+          "Schema validation tests in `tests/sources-wiring.test.ts` verifying valid `live_sources` + `reference_repos` pass while `read_only: false`, inline DSNs in `connection_env`, and missing `include:` globs fail.",
+          "Unit tests verifying `.sdd/tools.yaml` & `.mcp.json` read-only capability generation and bounded glob resolution against a temp reference repo fixture.",
+          "Hook test verifying `renderPreToolUseHook` rejects writes inside a declared reference repo path."
+        ],
+        "doc_updates": [
+          "templates/onboard.yaml",
+          "docs/07-developer-customization-guide.md",
+          "README.md"
+        ],
+        "scores": {
+          "real_impact": 4.5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 4.5
+        }
+      },
+      "skeptic": {
+        "candidate_slug": "declarative-live-sources-and-ref-repos",
+        "veto": true,
+        "veto_reason": "excessive_complexity",
+        "critique": "This introduces a second configuration system over functionality already declaratively available through `.sdd/tools.yaml`. Command `rg -n \"db_inspector|sqlite_readonly_mcp|read_only|Only guard file-mutating tools|Write\\|Edit\" src docs scripts/mcp/sqlite-readonly-mcp.ts` found existing `db_inspector` production guidance, warehouse MCP examples, the bundled mechanically read-only SQLite MCP, and automatic Discovery use. The remaining reference-repository feature does not justify schema, onboarding, compiler, hook, cache/index, and orchestration changes. More seriously, `read_only: true` is metadata: `src/factory/drivers/index.ts:230` authorizes servers by name regex, while `src/adapters/runtimes.ts:124-125` guards only Write/Edit-style tools and cannot stop Bash or an unsafe MCP from mutating a repo or database. There are no universal safe CLI flags for all listed engines, and remote repo fetching/pinning lifecycle is unspecified. Keep `.sdd/tools.yaml` canonical and, separately, consider a small metadata-only reference-path declaration.",
+        "scores": {
+          "real_impact": 3,
+          "novelty_vs_codebase": 2,
+          "simplicity_fit": 1,
+          "pillar_alignment": 2,
+          "evidence_strength": 3.5
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3.6,
+        "novelty_vs_codebase": 3.2,
+        "simplicity_fit": 2.2,
+        "pillar_alignment": 3.2,
+        "evidence_strength": 3.9
+      },
+      "totalScore": 16.1,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [excessive_complexity]: This introduces a second configuration system over functionality already declaratively available through `.sdd/tools.yaml`. Command `rg -n \"db_inspector|sqlite_readonly_mcp|read_only|Only guard file-mutating tools|Write\\|Edit\" src docs scripts/mcp/sqlite-readonly-mcp.ts` found existing `db_inspector` production guidance, warehouse MCP examples, the bundled mechanically read-only SQLite MCP, and automatic Discovery use. The remaining reference-repository feature does not justify schema, onboarding, compiler, hook, cache/index, and orchestration changes. More seriously, `read_only: true` is metadata: `src/factory/drivers/index.ts:230` authorizes servers by name regex, while `src/adapters/runtimes.ts:124-125` guards only Write/Edit-style tools and cannot stop Bash or an unsafe MCP from mutating a repo or database. There are no universal safe CLI flags for all listed engines, and remote repo fetching/pinning lifecycle is unspecified. Keep `.sdd/tools.yaml` canonical and, separately, consider a small metadata-only reference-path declaration.",
+        "Arena score 16.1/25 below threshold 19/25"
+      ]
+    }
+  ]
+}

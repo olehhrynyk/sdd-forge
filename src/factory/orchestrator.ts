@@ -6,6 +6,8 @@ import { refreshContextGraph } from "../context-graph.ts";
 import { sumTokenUsages } from "../cost-tracker.ts";
 import { runPostRunSelfImprove } from "../evolve.ts";
 import { evaluateStageGate, type GatekeeperStage } from "../gatekeeper.ts";
+import { checkInputsHygiene } from "../inputs-hygiene.ts";
+import { computeInputsFingerprint } from "../inputs-manifest.ts";
 import { loadProject } from "../loader.ts";
 import { runSkillScout } from "../skill-scout.ts";
 import { writeTaskSpecSlice } from "../spec-slicer.ts";
@@ -363,13 +365,19 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   let step = 0;
 
   const collectTicketPointers = (): string[] => {
-    const dirs = ["inputs", ".sdd/tickets"];
     const pointers: string[] = [];
+    if (fs.existsSync(path.join(rootDir, ".sdd/inputs-manifest.md"))) {
+      pointers.push(".sdd/inputs-manifest.md");
+    }
+    const dirs = ["inputs", ".sdd/tickets"];
     for (const relDir of dirs) {
       const fullDir = path.join(rootDir, relDir);
       if (!fs.existsSync(fullDir)) continue;
       try {
-        for (const f of fs.readdirSync(fullDir).filter((x) => x.endsWith(".md")).sort()) {
+        for (const f of fs
+          .readdirSync(fullDir)
+          .filter((x) => x.endsWith(".md") && x.toLowerCase() !== "readme.md")
+          .sort()) {
           pointers.push(`${relDir}/${f}`);
         }
       } catch {
@@ -1333,6 +1341,46 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
     // --- Execute RUN_STAGE ---
     if (action.kind === "RUN_STAGE") {
+      // Fail fast at $0.00 before Stage 0 Discovery if inputs/ violates mechanical hygiene (IMP-002)
+      if (action.stage === "discovery" && !options.dryRun) {
+        const hygiene = checkInputsHygiene(rootDir, project.config.governance?.inputs_hygiene);
+        if (!hygiene.ok) {
+          const summary = hygiene.errors.map((e) => `[${e.rule}] ${e.file}${e.line ? `:${e.line}` : ""}: ${e.message}`).join("; ");
+          options.onEvent?.(`[BLOCKED] Mechanical inputs/ hygiene gatekeeper failed at $0.00 before Discovery: ${summary}`);
+          timeline.push({
+            timestamp: new Date().toISOString(),
+            step,
+            action: "CHECK_INPUTS_HYGIENE",
+            role: "gatekeeper",
+            model: "deterministic",
+            verdict: "FAIL",
+            durationMs: 0,
+            summary,
+          });
+          appendAudit(
+            rootDir,
+            project.context.artifacts?.audit_trail_path,
+            "discovery",
+            "gatekeeper:inputs",
+            "sdd-check:inputs",
+            "FAIL",
+            summary.slice(0, 240),
+          );
+          saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+          return {
+            runId,
+            status: "BLOCKED",
+            driver: driverId,
+            blockedReason: `Inputs hygiene gatekeeper blocked Discovery: ${summary}`,
+            reconciliation: reconciliationSummary,
+            fixCyclesUsed,
+            stepsExecuted: step,
+            totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+            timeline,
+          };
+        }
+      }
+
       let { driver: stageDriver, driverId: stageDriverId } = getDriverForRole(action.role);
       let { model, effort } = roleModel(project, action.role, stageDriverId);
       const isTwoStepQuestionGen =
@@ -1425,6 +1473,17 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
       const reloaded = loadProject(rootDir, loadOpts);
       const checkKey = stageToCheckKey(action.stage);
+
+      // Stamp deterministic inputs/ provenance snapshot at Discovery completion (IMP-001)
+      if (res.ok && action.stage === "discovery") {
+        const inputsFp = computeInputsFingerprint(rootDir);
+        if (inputsFp.exists) {
+          reloaded.context.artifacts = reloaded.context.artifacts ?? {};
+          reloaded.context.artifacts.inputs_sha = inputsFp.inputsSha;
+          reloaded.context.artifacts.inputs_files = inputsFp.files;
+          persistContext(rootDir, reloaded.context, contextPath);
+        }
+      }
 
       if (!res.ok) {
         timeline.push({

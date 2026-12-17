@@ -3,12 +3,13 @@ import path from "node:path";
 import { validateOdpsFile } from "../skills/packs/open-data-product/scripts/validate-odps.ts";
 import { analyzeAiSource, runAiCheck } from "./ai-check.ts";
 import { analyzeEtlSource, runEtlCheck } from "./etl-check.ts";
+import { checkInputsHygiene } from "./inputs-hygiene.ts";
 import { computeTaskWaves, loadProject, resolveEffectiveGates } from "./loader.ts";
 import { scanContentForSecrets } from "./secret-scanner.ts";
 import { checkSqlAndDataModel } from "./sql-check.ts";
 import type { LoadedProject } from "./types.ts";
 
-export type GatekeeperStage = "explainer" | "interviewer" | "spec" | "planner" | "code" | "review" | "etl" | "ai";
+export type GatekeeperStage = "inputs" | "explainer" | "interviewer" | "spec" | "planner" | "code" | "review" | "etl" | "ai";
 
 export interface StageCheckResult {
   stage: GatekeeperStage;
@@ -50,7 +51,26 @@ export function evaluateStageGate(
   const verifyDisk = options?.verifyOutputFilesOnDisk ?? true;
   const effectiveGates = resolveEffectiveGates(project.config, project.context, project.activePacks);
 
+  if (stage === "inputs") {
+    const hygiene = checkInputsHygiene(project.rootDir, project.config.governance?.inputs_hygiene);
+    for (const e of hygiene.errors) {
+      failures.push(`[${e.rule}] ${e.file}${e.line ? `:${e.line}` : ""}: ${e.message}`);
+    }
+    for (const w of hygiene.warnings) {
+      warnings.push(`[${w.rule}] ${w.file}${w.line ? `:${w.line}` : ""}: ${w.message}`);
+    }
+  }
+
   if (stage === "explainer") {
+    if (verifyDisk) {
+      const hygiene = checkInputsHygiene(project.rootDir, project.config.governance?.inputs_hygiene);
+      for (const e of hygiene.errors) {
+        failures.push(`Inputs hygiene violation [${e.rule}] ${e.file}${e.line ? `:${e.line}` : ""}: ${e.message}`);
+      }
+      for (const w of hygiene.warnings) {
+        warnings.push(`Inputs hygiene warning [${w.rule}] ${w.file}${w.line ? `:${w.line}` : ""}: ${w.message}`);
+      }
+    }
     const entities = project.context.discovery?.entities ?? [];
     const seams = project.context.discovery?.seams ?? [];
     if (entities.length === 0) {

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { resolveEffectiveGraphProvider } from "../context-graph.ts";
+import { collectInputsInventory } from "../inputs-manifest.ts";
 import type { EmittedFile, LoadedProject, RuntimeAdapterSpec } from "../types.ts";
 
 function renderContextGraphRule(project: LoadedProject): string {
@@ -229,6 +230,16 @@ function renderInstructionDoc(
       ? `\n## Runtime Tool Mapping\n\nResolve canonical tool names via \`${String(runtime.tool_map.tool_sheet_path)}\`.\n`
       : "";
 
+  const hasInputsManifest = (() => {
+    const inv = collectInputsInventory(project.rootDir);
+    return inv.exists && inv.files.length > 0;
+  })();
+
+  const inputsManifestLine = hasInputsManifest
+    ? `5. **Human Project Inputs**: Inspect \`.sdd/inputs-manifest.md\` first (pointer-first progressive disclosure index of \`inputs/\`) and read only files needed for your active stage.\n`
+    : "";
+  const graphStepNum = hasInputsManifest ? 6 : 5;
+
   return `${header}
 
 # ${project.config.project.name} — SDD Agent Instructions (${runtime.name})
@@ -241,7 +252,7 @@ function renderInstructionDoc(
 2. Read \`.sdd/context.yaml\` to inspect current stage, confirmed decisions, ready task frontier, and open gates.
 3. Enforce domain terminology from \`.sdd/glossary.md\`.
 4. Every delegated subagent MUST open with: \`Read ${workerPath} before anything else.\`
-${renderContextGraphRule(project) ? `5. **Context Graph MCP**: Use the connected Data Product context graph (\`${resolveEffectiveGraphProvider(project.rootDir, project.config.context_graph, { deterministic: true })?.mcpServerName}\` in \`.mcp.json\`) to inspect file/symbol/SQL/contract blast radius before broad text searches.\n` : ""}${toolSheetNote}
+${inputsManifestLine}${renderContextGraphRule(project) ? `${graphStepNum}. **Context Graph MCP**: Use the connected Data Product context graph (\`${resolveEffectiveGraphProvider(project.rootDir, project.config.context_graph, { deterministic: true })?.mcpServerName}\` in \`.mcp.json\`) to inspect file/symbol/SQL/contract blast radius before broad text searches.\n` : ""}${toolSheetNote}
 ## Active Domain Packs
 
 ${renderActivePacksSummary(project)}

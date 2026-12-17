@@ -167,6 +167,7 @@
     ".codex-plugin/plugin.json",
     ".codex/hooks/sdd-pre-tool-use.sh",
     ".mcp.json",
+    ".sdd/inputs-manifest.md",
     "AGENTS.md",
     "CLAUDE.md",
     "GEMINI.md",

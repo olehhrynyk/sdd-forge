@@ -28,7 +28,12 @@ bun run onboard -- --domain finance --name invoice-reconciliation --title "Invoi
 bun run onboard -- --target /path/to/existing-repo --packs backend-api --requirements ./brief.md --install-hook
 ```
 
-> **Worked Example:** Inspect [data-products/examples/retail-sales-starter/](../data-products/examples/retail-sales-starter/) for a complete freshly-onboarded Data Product showing the exact input manifest & requirements brief inside [`inputs/`](../data-products/examples/retail-sales-starter/inputs/) alongside `odps.yaml`, `contracts/odcs/`, `ONBOARDING.md`, and compiled projections for Claude Code, Codex, and Antigravity. All `inputs/*.md` (and `.sdd/tickets/*.md`) files are auto-injected into Discovery, Requirements, Spec, Planning, and Phase Reviews.
+> **Worked Example:** Inspect [data-products/examples/retail-sales-starter/](../data-products/examples/retail-sales-starter/) for a complete freshly-onboarded Data Product showing the canonical [`inputs/`](../data-products/examples/retail-sales-starter/inputs/) layout (`onboard.yaml`, `requirements-brief.md`, `schemas/`, synthetic `samples/`, `README.md`), compiled pointer-first `.sdd/inputs-manifest.md`, `odps.yaml`, `contracts/odcs/`, `ONBOARDING.md`, and compiled projections for Claude Code, Codex, and Antigravity.
+>
+> **Inputs Provenance & Hygiene Guardrails:**
+> - **Pointer-First Progressive Disclosure:** `bun run compile` builds `.sdd/inputs-manifest.md` (strictly metadata-only for `inputs/samples/` and `inputs/evals/` — zero sample cell values leaked) and surfaces it across `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and Factory worker briefs.
+> - **Provenance & Drift Detection (`inputs_sha`):** Full-content SHA-256 digests of `inputs/**` are recorded in `.sdd/context.yaml#artifacts.inputs_sha`, wired into `bun run factory run -- --if-changed`, cited in Human Approval Package Box 2, and checked on Factory resume (invalidating stale Gate 1/2/3 approvals with exact changed-file diagnostics while preserving unaffected green tasks).
+> - **Mechanical Hygiene (`bun src/cli.ts check --stage inputs`):** Runs at `$0.00` before Discovery and on Git index blobs during `bun run secrets:check` — blocking hardcoded secrets, inline credentials/DSNs in `inputs/*.yaml` (must use `*_env`), raw non-synthetic PII in `inputs/samples/` & `inputs/evals/`, disallowed binary blobs (`.parquet`, `.xlsx`, `.sqlite`, `.zip`), and oversized files. Live DB/warehouse connections remain single-source-of-truth in `.sdd/tools.yaml`.
 
 ### Option B: Manual Adoption Inside an Existing Repository
 

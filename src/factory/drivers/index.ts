@@ -285,6 +285,7 @@ export class ClaudeCliDriver implements WorkerDriver {
         structured?.summary ||
         summaryText.slice(0, 600) ||
         (res.exitCode === 0 ? "Completed via claude-cli" : res.stderr.slice(0, 400)),
+      rawOutput: summaryText,
       durationMs: res.durationMs,
       usage:
         parsed.usage ??
@@ -392,6 +393,7 @@ export class CodexCliDriver implements WorkerDriver {
         structured?.summary ||
         summaryText.slice(0, 600) ||
         (res.exitCode === 0 ? "Completed via codex-cli" : extractConciseCliError(res.stderr, `codex exited ${res.exitCode}`)),
+      rawOutput: summaryText,
       durationMs: res.durationMs,
       usage:
         parsed.usage ??
@@ -622,6 +624,7 @@ export class OpenHandsDriver implements WorkerDriver {
       return {
         ok,
         summary: structured?.summary || summaryText.slice(0, 600) || "Completed via openhands server",
+        rawOutput: summaryText,
         durationMs: Math.round(performance.now() - start),
         usage:
           parsed.usage ??
@@ -697,6 +700,7 @@ export class OpenHandsDriver implements WorkerDriver {
         structured?.summary ||
         summaryText.slice(0, 600) ||
         (res.exitCode === 0 ? "Completed via openhands" : extractConciseCliError(res.stderr, `openhands exited ${res.exitCode}`)),
+      rawOutput: summaryText,
       durationMs: res.durationMs,
       usage:
         parsed.usage ??
@@ -807,6 +811,7 @@ export class AntigravityCliDriver implements WorkerDriver {
         (res.exitCode === 0
           ? "Completed via antigravity-cli"
           : extractConciseCliError(res.stderr, `agy exited ${res.exitCode}`)),
+      rawOutput: summaryText,
       durationMs: res.durationMs,
       usage:
         parsed.usage ??

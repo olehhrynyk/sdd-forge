@@ -136,6 +136,21 @@ export interface QualityCheckDomainConfig {
   rules?: Record<string, RuleSeverity>;
 }
 
+export interface InputsHygieneConfig {
+  /** Enable mechanical inputs/ hygiene gatekeeper (default: true). */
+  enabled?: boolean;
+  /** Default maximum bytes per file under inputs/ (default: 1048576 = 1 MB). */
+  max_file_bytes?: number;
+  /** Optional category-specific byte caps (e.g. samples: 262144, evals: 524288). */
+  category_max_bytes?: Record<string, number>;
+  /** Disallowed raw binary/archive file extensions under inputs/. */
+  blocked_extensions?: string[];
+  /** Severity for high-confidence raw PII in inputs/samples/ and inputs/evals/ (default: "error"). */
+  pii_mode?: "error" | "warn";
+  /** Relative paths under inputs/ explicitly allowed to contain fixture PII (e.g. synthetic redaction tests). */
+  allow_pii_paths?: string[];
+}
+
 export interface QualityChecksConfig {
   etl?: QualityCheckDomainConfig;
   ai?: QualityCheckDomainConfig;
@@ -180,6 +195,7 @@ export interface SddConfig {
       triggers?: string[];
     };
     token_budget?: Record<string, number>;
+    inputs_hygiene?: InputsHygieneConfig;
   };
   domain_packs: Array<{
     id: string;
@@ -301,6 +317,10 @@ export interface SddContext {
     design_path?: string | null;
     tasks_path?: string | null;
     audit_trail_path?: string | null;
+    /** Deterministic 16-char SHA-256 digest of inputs/** captured at Discovery completion */
+    inputs_sha?: string | null;
+    /** Compact per-file provenance map of inputs/** for exact drift diagnostics & Approval Box 2 */
+    inputs_files?: Array<{ path: string; sha256: string; bytes: number }>;
   };
   discovery?: {
     entities?: Array<Record<string, unknown>>;

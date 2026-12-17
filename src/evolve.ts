@@ -623,6 +623,21 @@ ${(scored.pitch.doc_updates ?? []).map((d) => `- ${d}`).join("\n") || "- Update 
   return relPath;
 }
 
+function resolveArenaModel(driverId: FactoryDriverId): string {
+  switch (driverId) {
+    case "claude-cli":
+      return process.env.SDD_CLAUDE_MODEL?.trim() || "claude-sonnet-4-6";
+    case "codex-cli":
+      return process.env.SDD_CODEX_MODEL?.trim() || "gpt-5.4";
+    case "antigravity-cli":
+      return process.env.SDD_ANTIGRAVITY_MODEL?.trim() || "gemini-2.5-pro";
+    case "openhands":
+      return process.env.SDD_OPENHANDS_MODEL?.trim() || process.env.LLM_MODEL?.trim() || "claude-sonnet-4-6";
+    default:
+      return driverId;
+  }
+}
+
 /**
  * Runs the 3-Role Adversarial AI Arena (Advocate -> Cross-Vendor Skeptic -> Deterministic Rubric Judge).
  */
@@ -658,7 +673,7 @@ export async function runAdversarialArena(opts: {
     runId,
     role: "evolve_advocate",
     stage: `evolve:${opts.flow}:advocate`,
-    model: "reasoning",
+    model: resolveArenaModel(opts.advocateDriverId),
     effort: "high",
     cwd: opts.frameworkRoot,
     workerPreamblePath: ".claude/worker.md",
@@ -679,12 +694,19 @@ ${opts.evidenceContext}`,
   };
 
   const advRes = await advocate.dispatch(advocateBrief);
-  const advParsed = extractJsonPayload<{ candidates?: ArenaCandidatePitch[] } | ArenaCandidatePitch[]>(advRes.summary);
+  if (!advRes.ok) {
+    opts.onEvent?.(`[ARENA] Advocate (${advocate.id}) failed: ${advRes.error ?? advRes.summary}`);
+  }
+  const advText = advRes.rawOutput ?? advRes.summary;
+  const advParsed = extractJsonPayload<{ candidates?: ArenaCandidatePitch[] } | ArenaCandidatePitch[]>(advText);
   const candidates: ArenaCandidatePitch[] = Array.isArray(advParsed)
     ? advParsed
     : Array.isArray(advParsed?.candidates)
       ? advParsed.candidates
       : [];
+  if (advRes.ok && candidates.length === 0) {
+    opts.onEvent?.(`[ARENA] Advocate (${advocate.id}) returned no parseable JSON candidates (preview: ${advText.slice(0, 200)})`);
+  }
 
   let skepticReviews: ArenaSkepticReview[] = [];
   if (candidates.length > 0) {
@@ -695,7 +717,7 @@ ${opts.evidenceContext}`,
       runId,
       role: "evolve_skeptic",
       stage: `evolve:${opts.flow}:skeptic`,
-      model: "reasoning",
+      model: resolveArenaModel(opts.skepticDriverId),
       effort: "high",
       cwd: opts.frameworkRoot,
       workerPreamblePath: ".claude/worker.md",
@@ -720,12 +742,19 @@ ${JSON.stringify(candidates, null, 2)}
     };
 
     const skRes = await skeptic.dispatch(skepticBrief);
-    const skParsed = extractJsonPayload<{ reviews?: ArenaSkepticReview[] } | ArenaSkepticReview[]>(skRes.summary);
+    if (!skRes.ok) {
+      opts.onEvent?.(`[ARENA] Skeptic (${skeptic.id}) failed: ${skRes.error ?? skRes.summary}`);
+    }
+    const skText = skRes.rawOutput ?? skRes.summary;
+    const skParsed = extractJsonPayload<{ reviews?: ArenaSkepticReview[] } | ArenaSkepticReview[]>(skText);
     skepticReviews = Array.isArray(skParsed)
       ? skParsed
       : Array.isArray(skParsed?.reviews)
         ? skParsed.reviews
         : [];
+    if (skRes.ok && skepticReviews.length === 0) {
+      opts.onEvent?.(`[ARENA] Skeptic (${skeptic.id}) returned no parseable JSON reviews (preview: ${skText.slice(0, 200)})`);
+    }
   }
 
   // Role 3: Deterministic Rubric Judge

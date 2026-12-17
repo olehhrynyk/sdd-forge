@@ -4,6 +4,7 @@ import { compileFactoryRunner } from "./adapters/factory-runners.ts";
 import { compileRuntimeAdapter } from "./adapters/runtimes.ts";
 import { compileSpecEngine, syncTasksFromSpecEngine } from "./adapters/spec-engines.ts";
 import { resolveEffectiveGraphProvider } from "./context-graph.ts";
+import { collectInputsInventory, renderInputsManifestMarkdown } from "./inputs-manifest.ts";
 import { computeTaskWaves, loadProject, resolveEffectiveGates } from "./loader.ts";
 import type {
   ContextGraphProviderId,
@@ -239,6 +240,16 @@ export function buildAllEmittedFiles(
   }
 
   emitted.push(...buildMcpEmittedFiles(project, stack.runtimes));
+
+  // Emit pointer-first `.sdd/inputs-manifest.md` when `inputs/` exists with files
+  const inputsInv = collectInputsInventory(project.rootDir);
+  if (inputsInv.exists && inputsInv.files.length > 0) {
+    emitted.push({
+      relativePath: ".sdd/inputs-manifest.md",
+      content: renderInputsManifestMarkdown(inputsInv),
+      owner: "compiler:inputs-manifest",
+    });
+  }
 
   const seen = new Map<string, EmittedFile>();
   for (const file of emitted) {

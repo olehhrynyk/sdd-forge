@@ -10,7 +10,8 @@
 2. Read `.sdd/context.yaml` to inspect current stage, confirmed decisions, ready task frontier, and open gates.
 3. Enforce domain terminology from `.sdd/glossary.md`.
 4. Every delegated subagent MUST open with: `Read .agent/worker.md before anything else.`
-5. **Context Graph MCP**: Use the connected Data Product context graph (`codegraph` in `.mcp.json`) to inspect file/symbol/SQL/contract blast radius before broad text searches.
+5. **Human Project Inputs**: Inspect `.sdd/inputs-manifest.md` first (pointer-first progressive disclosure index of `inputs/`) and read only files needed for your active stage.
+6. **Context Graph MCP**: Use the connected Data Product context graph (`codegraph` in `.mcp.json`) to inspect file/symbol/SQL/contract blast radius before broad text searches.
 
 ## Runtime Tool Mapping
 

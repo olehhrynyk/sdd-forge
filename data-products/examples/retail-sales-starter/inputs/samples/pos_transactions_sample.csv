@@ -1,0 +1,6 @@
+transaction_id,store_id,category,customer_email,gross_amount_usd,discount_usd,cost_usd,is_return,transaction_date
+TX-1001,ST-01,electronics,alice.demo@example.com,250.00,25.00,140.00,0,2026-12-15
+TX-1002,ST-01,electronics,bob.demo@example.org,120.00,0.00,70.00,0,2026-12-15
+TX-1003,ST-01,home,alice.demo@example.com,80.00,10.00,45.00,0,2026-12-15
+TX-1004,ST-02,electronics,carol.demo@example.net,250.00,0.00,140.00,1,2026-12-15
+TX-1005,ST-02,apparel,,60.00,5.00,25.00,0,2026-12-15

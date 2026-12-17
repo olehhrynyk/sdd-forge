@@ -39,7 +39,20 @@
         "spec_path": { "type": ["string", "null"] },
         "design_path": { "type": ["string", "null"] },
         "tasks_path": { "type": ["string", "null"] },
-        "audit_trail_path": { "type": ["string", "null"] }
+        "audit_trail_path": { "type": ["string", "null"] },
+        "inputs_sha": { "type": ["string", "null"] },
+        "inputs_files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["path", "sha256", "bytes"],
+            "properties": {
+              "path": { "type": "string" },
+              "sha256": { "type": "string" },
+              "bytes": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
       }
     },
     "discovery": {

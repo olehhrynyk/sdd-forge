@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { computeInputsFingerprint, diffInputsFiles } from "../inputs-manifest.ts";
 import { sliceSpecForTask } from "../spec-slicer.ts";
 import type { AutonomyRung, LoadedProject, SddContext, SddTask } from "../types.ts";
 import type { FactoryTimelineEntry } from "./types.ts";
@@ -474,6 +475,45 @@ export function reconcileFactoryStateOnStartup(
     }
   }
 
+  // 4b. Verify inputs/ provenance hash (IMP-001): when inputs_sha was stamped at Discovery and any
+  //     file under inputs/ drifted, stale dependent Gate 1/2/3 approvals and phase reviews with exact
+  //     changed-file diagnostics while leaving green tasks intact until spec_slice_sha changes.
+  const stampedInputsSha = project.context.artifacts?.inputs_sha;
+  if (stampedInputsSha) {
+    const currentInputs = computeInputsFingerprint(rootDir);
+    if (currentInputs.inputsSha !== stampedInputsSha) {
+      const diff = diffInputsFiles(project.context.artifacts?.inputs_files, currentInputs.files);
+      const diffParts: string[] = [];
+      if (diff.added.length > 0) diffParts.push(`added=[${diff.added.join(", ")}]`);
+      if (diff.modified.length > 0) diffParts.push(`modified=[${diff.modified.join(", ")}]`);
+      if (diff.removed.length > 0) diffParts.push(`removed=[${diff.removed.join(", ")}]`);
+      const detail = diffParts.length > 0 ? diffParts.join("; ") : `inputs_sha ${stampedInputsSha} -> ${currentInputs.inputsSha || "empty"}`;
+      const reason = `Human inputs/ drifted after approval (${detail})`;
+
+      for (const depGateId of ["gate_1_discovery", "gate_2_requirements", "gate_3_spec"]) {
+        const g = project.context.gates?.[depGateId];
+        if (!g || g.status !== "approved") continue;
+        g.status = "pending";
+        g.invalidated_reason = reason;
+        if (!report.invalidatedGates.includes(depGateId)) {
+          report.invalidatedGates.push(depGateId);
+        }
+        report.mutatedContext = true;
+      }
+
+      for (const depPhase of ["discovery", "requirements", "specification"]) {
+        const rev = project.context.phase_reviews?.[depPhase];
+        if (!rev || rev.status !== "pass") continue;
+        rev.status = "stale";
+        rev.notes = `Invalidated on resume: ${reason}`;
+        if (!report.invalidatedReviews.includes(depPhase)) {
+          report.invalidatedReviews.push(depPhase);
+        }
+        report.mutatedContext = true;
+      }
+    }
+  }
+
   // 5. Per-REQ incremental dependency invalidation: if a spec_refs slice changed after a task completed,
   //    invalidate ONLY that task and its transitive blocked_by dependents (preserving unaffected green tasks).
   const invalidatedTasks = invalidateChangedTaskDependencies(project);
@@ -613,8 +653,15 @@ export function buildApprovalPackage(
   }
   const uniqueArtifacts = [...new Set(artifacts)].slice(0, 12);
 
-  // Box 2: Traceable sources, decisions & ADRs
+  // Box 2: Traceable sources, input provenance, decisions & ADRs
   const sourcesAndDecisions: string[] = [];
+  const liveInputsFp = computeInputsFingerprint(rootDir);
+  if (liveInputsFp.exists) {
+    sourcesAndDecisions.push(`Inputs snapshot (\`inputs_sha=${liveInputsFp.inputsSha}\`, ${liveInputsFp.files.length} file(s)):`);
+    for (const f of liveInputsFp.files.slice(0, 8)) {
+      sourcesAndDecisions.push(`  - \`${f.path}\` (sha=\`${f.sha256}\`, ${f.bytes}B)`);
+    }
+  }
   for (const s of project.context.artifacts?.scan_results ?? []) {
     sourcesAndDecisions.push(`Scan artifact: \`${s}\``);
   }
@@ -1404,10 +1451,12 @@ export function computeWorkspaceChangeFingerprint(
   rootDir: string,
   project: LoadedProject,
 ): string {
+  const inputsFp = computeInputsFingerprint(rootDir);
   const parts: string[] = [
     `config:${readFileSafe(path.join(rootDir, ".sdd/config.yaml"))}`,
     `context:${readFileSafe(path.join(rootDir, project.contextPath))}`,
     `odps:${readFileSafe(path.join(rootDir, "odps.yaml"))}`,
+    `inputs:${inputsFp.inputsSha}`,
     `specs:${collectFilesHash(rootDir, [".sdd/specs", "contracts", "src", "scripts", "tests"])}`,
   ];
 

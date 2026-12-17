@@ -53,6 +53,8 @@ export interface TokenUsage {
 export interface WorkerResult {
   ok: boolean;
   summary: string;
+  /** Full untruncated response text (used by structured JSON consumers like the AI Arena). */
+  rawOutput?: string;
   durationMs: number;
   commandsRun?: string[];
   usage?: TokenUsage;

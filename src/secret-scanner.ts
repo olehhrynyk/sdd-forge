@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { checkInputFileBlob } from "./inputs-hygiene.ts";
 
 export interface SecretFinding {
   rule: string;
@@ -192,6 +193,32 @@ export function scanStagedSecrets(rootDir: string): SecretScanResult {
           }
         }
       }
+    }
+  }
+
+  // 4. Mechanical inputs/ hygiene audit on staged blobs read directly from Git's index (`git show :<path>`)
+  for (const rel of stagedFiles) {
+    const normRel = rel.replaceAll("\\", "/");
+    const inputsIdx = normRel === "inputs" ? -1 : normRel.startsWith("inputs/") ? 0 : normRel.indexOf("/inputs/");
+    if (inputsIdx === -1) continue;
+    const subInputsRel = inputsIdx === 0 ? normRel : normRel.slice(inputsIdx + 1);
+    const blobProc = Bun.spawnSync(["git", "show", `:${rel}`], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+    if (blobProc.exitCode !== 0) continue;
+    const blobBytes = new Uint8Array(blobProc.stdout);
+    const hygieneFindings = checkInputFileBlob(subInputsRel, blobBytes);
+    for (const hf of hygieneFindings) {
+      if (hf.severity !== "error") continue;
+      // Avoid duplicating secret findings already emitted by step 1/3 for the same file
+      if (hf.rule.startsWith("inputs-secret:")) {
+        const innerRule = hf.rule.slice("inputs-secret:".length);
+        if (findings.some((f) => f.rule === innerRule && f.file === normRel)) continue;
+      }
+      findings.push({
+        rule: hf.rule,
+        file: normRel,
+        line: hf.line,
+        message: hf.message,
+      });
     }
   }
 

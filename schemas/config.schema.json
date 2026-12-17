@@ -59,6 +59,26 @@
             "partial_rerun_max": { "type": "integer" },
             "full_rerun_max": { "type": "integer" }
           }
+        },
+        "inputs_hygiene": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "max_file_bytes": { "type": "integer", "minimum": 1024 },
+            "category_max_bytes": {
+              "type": "object",
+              "additionalProperties": { "type": "integer", "minimum": 1024 }
+            },
+            "blocked_extensions": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "pii_mode": { "type": "string", "enum": ["error", "warn"] },
+            "allow_pii_paths": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
         }
       }
     },

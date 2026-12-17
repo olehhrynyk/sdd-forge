@@ -110,7 +110,7 @@ bun run skills list       # Product-scoped skills & opt-in Skill Scout (`skills 
 bun run evolve list       # Self-Improvement & AI Arena (`evolve scout [--web]`, `evolve from-run`, `evolve apply IMP-XXX`, `evolve reject IMP-XXX`)
 bun run reconcile         # Strongly typed JSON Schema validation (.sdd/*.yaml) + contract-driven ODCS v3.1 live SQLite reconciliation (`--json`, `--db`, `--contract`)
 bun run secrets:check     # gitleaks-first staged secret scanner (plus zero-dep fallback & Git pre-commit hook)
-bun src/cli.ts check --stage <explainer|interviewer|spec|planner|code|review|etl|ai> # Mechanical stage, secret, ODPS/ODCS, SQL/DDL, ETL & AI gatekeeper
+bun src/cli.ts check --stage <inputs|explainer|interviewer|spec|planner|code|review|etl|ai> # Mechanical stage, inputs hygiene (PII/env-only/size), secret, ODPS/ODCS, SQL/DDL, ETL & AI gatekeeper
 bun src/cli.ts slice --task <T-01> # Emit task-scoped REQ-* spec slice for low-token implementation
 bun run sync              # Sync task checkboxes from Spec Engine tasks.md back into .sdd/context.yaml
 bun run status            # Read-only observability view (pass `-- --dag` for opt-in Execution DAG MD+HTML)
@@ -119,7 +119,7 @@ bun run report            # Generate ADRs, Solution Architecture, & Markdown/HTM
 bun run estimate          # Pre-flight token & USD cost estimate (--driver claude-cli|codex-cli|antigravity-cli|openhands --preset demo|prod)
 bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, agy, openhands, codegraph, docker)
 bun run validate          # Validate schemas, SKILL.md frontmatter, adapter contracts, and active project refs
-bun test                  # Run full test suite (188 tests: compiler, onboard, ODPS/ODCS, typed validation/reconcile, SQL/ETL/AI checks, secrets, drivers, reliability, operations, fuzz, skill scout, evolve arena)
+bun test                  # Run full test suite (196 tests: compiler, onboard, inputs hygiene/provenance/manifest, ODPS/ODCS, typed validation/reconcile, SQL/ETL/AI checks, secrets, drivers, reliability, operations, fuzz, skill scout, evolve arena)
 bun run evals             # Run 5-tier offline eval suite (96 evals: routing, guardrails, parity, anti-slop, resilience & precision/recall)
 bun run evals:report      # Run 5-tier evals and emit structured evals/last-report.json scorecard
 bun run evals:live        # (Opt-in) Run live LLM behavioral pressure evals with Promptfoo (evals/promptfoo.yaml)
@@ -174,7 +174,7 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 │   └── spec-engines/                    # openspec.yaml, github-speckit.yaml, kiro.yaml
 ├── templates/                           # Self-documented declarative project templates (`onboard.yaml`)
 ├── src/                                 # Zero-dependency Bun/TS compiler, onboarder, sync, upstream, gatekeeper, secret/SQL/ETL/AI checks, slicer, DAG, reliability & operations
-├── tests/                               # 36 test suites (188 tests) + tests/fixtures/starter-project/ isolated reference fixture
+├── tests/                               # 37 test suites (196 tests) + tests/fixtures/starter-project/ isolated reference fixture
 ├── evals/                               # 5-tier offline eval suite (96 evals) + opt-in Promptfoo live LLM pressure evals (promptfoo.yaml)
 ├── .github/workflows/ci.yml             # Automated GitHub Actions CI (check:all, gitleaks, fuzz, garden + manual live Promptfoo dispatch)
 ├── data-products/
