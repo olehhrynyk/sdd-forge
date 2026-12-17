@@ -77,6 +77,35 @@ export function parseCommandArgs(command: string): string[] {
   return args;
 }
 
+function hasUnquotedShellOperators(command: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  let escaping = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (escaping) {
+      escaping = false;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      escaping = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inSingle && !inDouble && "|&;<>`$()".includes(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function loadToolsManifest(rootDir: string): ToolsManifest | null {
   const full = path.join(path.resolve(rootDir), ".sdd/tools.yaml");
   if (!fs.existsSync(full)) return null;
@@ -171,7 +200,7 @@ export async function runToolCapability(
   }
 
   const timeoutMs = Math.max(500, opts?.timeoutMs ?? 180_000);
-  const needsShell = /[|&;<>`$()]/.test(command);
+  const needsShell = hasUnquotedShellOperators(command);
   const argv = needsShell
     ? process.platform === "win32"
       ? ["cmd", "/c", command]
@@ -217,6 +246,10 @@ export async function runToolCapability(
   }
 
   let timedOut = false;
+  let killEscalation: ReturnType<typeof setTimeout> | undefined;
+  const stdoutPromise = new Response(proc.stdout as ReadableStream).text().catch(() => "");
+  const stderrPromise = new Response(proc.stderr as ReadableStream).text().catch(() => "");
+
   const timer = setTimeout(() => {
     timedOut = true;
     try {
@@ -224,13 +257,22 @@ export async function runToolCapability(
     } catch {
       // already exited
     }
+    killEscalation = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+    }, 150);
   }, timeoutMs);
 
   try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout as ReadableStream).text(),
-      new Response(proc.stderr as ReadableStream).text(),
-      proc.exited,
+    const exitCode = await proc.exited;
+    // Bound pipe reads briefly after process exit so orphaned grandchildren holding FDs cannot hang
+    const drainLimit = new Promise<string>((resolve) => setTimeout(() => resolve(""), timedOut ? 200 : 2000));
+    const [stdout, stderr] = await Promise.all([
+      Promise.race([stdoutPromise, drainLimit]),
+      Promise.race([stderrPromise, drainLimit]),
     ]);
     const combined = `${stdout}\n${stderr}`.trim();
     const tail = combined.length > 1500 ? combined.slice(-1500) : combined;
@@ -251,5 +293,6 @@ export async function runToolCapability(
     };
   } finally {
     clearTimeout(timer);
+    if (killEscalation) clearTimeout(killEscalation);
   }
 }
