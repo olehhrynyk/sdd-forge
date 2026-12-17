@@ -6,7 +6,7 @@ This project has been onboarded to **SDD Forge** (`monorepo` mode).
 
 | What You Want to Provide | Exact Path | Notes |
 |---|---|---|
-| **Requirements / Business Brief / Tickets** | `.sdd/tickets/001-requirements.md` | Edit this file or drop additional `*.md` tickets in `.sdd/tickets/`. Auto-injected into Discovery, Requirements, Spec, Plan, and Review! |
+| **Requirements / Business Brief** | `inputs/` (e.g. `inputs/requirements.md`) | Drop requirements briefs, specs, or business docs in `inputs/*.md` (and optional synced tickets in `.sdd/tickets/`). Auto-injected into Discovery, Requirements, Spec, Plan, and Review! |
 | **Project Configuration & Rules** | `.sdd/config.yaml` | Edit packs, runtimes, Factory drivers/rung, Skill Scout, or `quality_checks` rules, then run `bun run compile --root data-products/examples/retail-sales-starter`. |
 | **Immutable Safety & PII Rules** | `.sdd/constitution.md` | Hard constraints enforced by agents, hooks, and gatekeepers. |
 | **Domain Glossary** | `.sdd/glossary.md` | Canonical business metrics, formulas, and definitions. |

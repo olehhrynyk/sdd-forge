@@ -1,7 +1,7 @@
 # Declarative SDD Forge Onboarding Manifest — Full Example
 #
 # Re-run or inspect how this project was onboarded:
-#   bun run onboard -- --from data-products/examples/retail-sales-starter/onboard.yaml --force
+#   bun run onboard -- --from data-products/examples/retail-sales-starter/inputs/onboard.yaml --force
 #
 # To onboard your own project, copy `templates/onboard.yaml` via:
 #   bun run onboard -- --init-template my-project.onboard.yaml
@@ -35,7 +35,7 @@ factory:
 
 context_graph: "codegraph"
 
-# Automatically copied into .sdd/tickets/001-requirements.md during onboarding
+# Automatically discovered from inputs/ (copied into inputs/requirements.md when imported from outside inputs/)
 requirements_file: "./requirements-brief.md"
 goal: "Reproducible daily retail sales and gross margin analytics Data Product with ODPS 4.0 / ODCS v3.1 contracts and zero raw PII leakage."
 

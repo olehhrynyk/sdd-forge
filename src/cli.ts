@@ -315,7 +315,7 @@ async function main() {
 
     const rootArg = res.mode === "external-repo" ? ` --root "${res.targetDir}"` : ` --root ${res.relativeTarget}`;
     console.log(`\nWhere to drop files & Next commands:`);
-    console.log(`  1. Requirements   : ${res.requirementsPath} (edit or add more *.md files in .sdd/tickets/)`);
+    console.log(`  1. Requirements   : ${res.requirementsPath} (drop any *.md requirements briefs in inputs/)`);
     console.log(`  2. Product Skills : ${path.join(res.relativeTarget, ".sdd/skills/").replaceAll(path.sep, "/")} (or run \`bun run skills scout${rootArg}\`)`);
     console.log(`  3. Tools & MCPs   : ${path.join(res.relativeTarget, ".sdd/tools.yaml").replaceAll(path.sep, "/")}`);
     console.log(`  4. Full Guide     : ${res.onboardingGuidePath}`);

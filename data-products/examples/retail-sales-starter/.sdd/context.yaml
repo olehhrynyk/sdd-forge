@@ -9,7 +9,7 @@ initiative:
 stage:
   current: "discovery"
   status: "in_progress"
-  updated_at: "2026-12-17T12:19:16.028Z"
+  updated_at: "2026-12-17T12:23:28.883Z"
 
 artifacts:
   scan_results: []

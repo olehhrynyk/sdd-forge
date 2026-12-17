@@ -179,7 +179,7 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 ├── .github/workflows/ci.yml             # Automated GitHub Actions CI (check:all, gitleaks, fuzz, garden + manual live Promptfoo dispatch)
 ├── data-products/
 │   ├── commerce/customer-orders/        # TypeScript/Bun + SQLite Data Product (ODPS 4.0 + ODCS v3.1 + 26/26 delivery checks)
-│   ├── examples/retail-sales-starter/   # Full declarative `bun run onboard` starter example (`onboard.yaml`, `requirements-brief.md`, `ONBOARDING.md`, `.sdd/`, ODPS/ODCS, compiled runtimes)
+│   ├── examples/retail-sales-starter/   # Full declarative `bun run onboard` starter example (`inputs/{onboard.yaml,requirements-brief.md}`, `ONBOARDING.md`, `.sdd/`, ODPS/ODCS, compiled runtimes)
 │   └── weather/lviv-weather-forecast/   # End-to-end Python + Open-Meteo -> Apache Iceberg -> SQLite -> HTML App (69 pytest tests, 100/100 garden)
 └── scripts/validate-sdd.mjs             # Deterministic structural & frontmatter validator
 ```

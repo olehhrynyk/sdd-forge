@@ -395,11 +395,13 @@ export function extractProjectTechSignals(
   chunks.push(JSON.stringify(project.context.discovery?.risks ?? []));
   chunks.push(JSON.stringify(project.context.decisions ?? []));
 
-  // Read tickets
-  const ticketDir = path.join(rootDir, ".sdd/tickets");
-  if (fs.existsSync(ticketDir)) {
-    for (const f of fs.readdirSync(ticketDir).filter((x) => x.endsWith(".md")).sort()) {
-      chunks.push(fs.readFileSync(path.join(ticketDir, f), "utf8").slice(0, 6000));
+  // Read human requirements in inputs/ and issue tickets in .sdd/tickets/
+  for (const relDir of ["inputs", ".sdd/tickets"]) {
+    const dir = path.join(rootDir, relDir);
+    if (fs.existsSync(dir)) {
+      for (const f of fs.readdirSync(dir).filter((x) => x.endsWith(".md")).sort()) {
+        chunks.push(fs.readFileSync(path.join(dir, f), "utf8").slice(0, 6000));
+      }
     }
   }
 

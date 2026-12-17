@@ -1,7 +1,7 @@
 # Requirements Brief — Retail Daily Sales & Margin Analytics Data Product
 
-> Sample human-authored requirements brief imported by `bun run onboard -- --from onboard.yaml`.
-> During onboarding, SDD Forge copies this file into `.sdd/tickets/001-requirements.md` and automatically injects it into Discovery, Requirements Q&A, Specification, Planning, and Phase Reviews.
+> Sample human-authored requirements brief stored in `inputs/` and referenced by `inputs/onboard.yaml`.
+> SDD Forge automatically injects every `inputs/*.md` (and `.sdd/tickets/*.md`) file into Discovery, Requirements Q&A, Specification, Planning, and Phase Reviews.
 
 ## 1. Business Goal & Problem Statement
 Provide regional merchandising and finance teams with a single, reproducible daily summary of gross revenue, net revenue, returns, and gross margin by store and product category. Today analysts reconcile two inconsistent CSV exports by hand, leading to late morning reporting and occasional double-counted restatements.

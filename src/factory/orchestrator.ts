@@ -363,18 +363,20 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   let step = 0;
 
   const collectTicketPointers = (): string[] => {
-    const ticketDir = path.join(rootDir, ".sdd/tickets");
-    if (!fs.existsSync(ticketDir)) return [];
-    try {
-      return fs
-        .readdirSync(ticketDir)
-        .filter((f) => f.endsWith(".md"))
-        .sort()
-        .slice(0, 5)
-        .map((f) => `.sdd/tickets/${f}`);
-    } catch {
-      return [];
+    const dirs = ["inputs", ".sdd/tickets"];
+    const pointers: string[] = [];
+    for (const relDir of dirs) {
+      const fullDir = path.join(rootDir, relDir);
+      if (!fs.existsSync(fullDir)) continue;
+      try {
+        for (const f of fs.readdirSync(fullDir).filter((x) => x.endsWith(".md")).sort()) {
+          pointers.push(`${relDir}/${f}`);
+        }
+      } catch {
+        // ignore unreadable dir
+      }
     }
+    return pointers.slice(0, 8);
   };
 
   const draftRungPolicyNote =

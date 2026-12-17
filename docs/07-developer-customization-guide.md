@@ -28,7 +28,7 @@ bun run onboard -- --domain finance --name invoice-reconciliation --title "Invoi
 bun run onboard -- --target /path/to/existing-repo --packs backend-api --requirements ./brief.md --install-hook
 ```
 
-> **Worked Example:** Inspect [data-products/examples/retail-sales-starter/](../data-products/examples/retail-sales-starter/) for a complete freshly-onboarded Data Product showing the exact input `onboard.yaml` + `requirements-brief.md` alongside the generated `.sdd/tickets/001-requirements.md`, `odps.yaml`, `contracts/odcs/`, `ONBOARDING.md`, and compiled projections for Claude Code, Codex, and Antigravity.
+> **Worked Example:** Inspect [data-products/examples/retail-sales-starter/](../data-products/examples/retail-sales-starter/) for a complete freshly-onboarded Data Product showing the exact input manifest & requirements brief inside [`inputs/`](../data-products/examples/retail-sales-starter/inputs/) alongside `odps.yaml`, `contracts/odcs/`, `ONBOARDING.md`, and compiled projections for Claude Code, Codex, and Antigravity. All `inputs/*.md` (and `.sdd/tickets/*.md`) files are auto-injected into Discovery, Requirements, Spec, Planning, and Phase Reviews.
 
 ### Option B: Manual Adoption Inside an Existing Repository
 

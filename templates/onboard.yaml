@@ -47,7 +47,7 @@ factory:
 # Pluggable Data Product Context Graph MCP
 context_graph: "codegraph"           # codegraph | graphify | builtin | none
 
-# Optional requirements file (.md or .txt) copied directly into .sdd/tickets/001-requirements.md
+# Optional requirements file (.md or .txt) imported into inputs/requirements.md (or referenced in place if already inside inputs/)
 # requirements_file: "./requirements-brief.md"
 
 # Optional one-line goal (used if requirements_file is not provided)

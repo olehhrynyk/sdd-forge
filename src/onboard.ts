@@ -44,7 +44,7 @@ export interface OnboardManifest {
     self_improve?: boolean;
   };
   context_graph?: ContextGraphProviderId;
-  /** Path to an existing Markdown/text requirements brief copied into .sdd/tickets/001-requirements.md. */
+  /** Path to an existing Markdown/text requirements brief imported into inputs/requirements.md (or referenced in place if already inside inputs/). */
   requirements_file?: string;
   /** Short project goal used when requirements_file is not provided. */
   goal?: string;
@@ -174,7 +174,7 @@ function buildRequirementsTemplate(opts: {
   const hasAi = opts.packs.includes("ai-data-product");
   return `# Requirements Brief — ${opts.title}
 
-> **Drop your project requirements here.** SDD Forge automatically injects every \`.sdd/tickets/*.md\` file into Discovery (\`explainer\`), Requirements (\`interviewer\` / \`answerer\`), Specification (\`spec_author\`), Planning (\`planner\`), and Phase Reviews (\`stage_reviewer\`).
+> **Drop your project requirements here (\`inputs/\`).** SDD Forge automatically injects every \`inputs/*.md\` (and \`.sdd/tickets/*.md\`) file into Discovery (\`explainer\`), Requirements (\`interviewer\` / \`answerer\`), Specification (\`spec_author\`), Planning (\`planner\`), and Phase Reviews (\`stage_reviewer\`).
 
 ## 1. Business Goal & Problem Statement
 ${opts.goal}
@@ -242,7 +242,7 @@ This project has been onboarded to **SDD Forge** (\`${opts.mode}\` mode).
 
 | What You Want to Provide | Exact Path | Notes |
 |---|---|---|
-| **Requirements / Business Brief / Tickets** | \`.sdd/tickets/001-requirements.md\` | Edit this file or drop additional \`*.md\` tickets in \`.sdd/tickets/\`. Auto-injected into Discovery, Requirements, Spec, Plan, and Review! |
+| **Requirements / Business Brief** | \`inputs/\` (e.g. \`inputs/requirements.md\`) | Drop requirements briefs, specs, or business docs in \`inputs/*.md\` (and optional synced tickets in \`.sdd/tickets/\`). Auto-injected into Discovery, Requirements, Spec, Plan, and Review! |
 | **Project Configuration & Rules** | \`.sdd/config.yaml\` | Edit packs, runtimes, Factory drivers/rung, Skill Scout, or \`quality_checks\` rules, then run \`bun run compile${rootFlag}\`. |
 | **Immutable Safety & PII Rules** | \`.sdd/constitution.md\` | Hard constraints enforced by agents, hooks, and gatekeepers. |
 | **Domain Glossary** | \`.sdd/glossary.md\` | Canonical business metrics, formulas, and definitions. |
@@ -384,6 +384,7 @@ export function onboardProject(
   const now = new Date().toISOString();
 
   // Create canonical directories (safe for existing repos — never deletes or overwrites user code)
+  fs.mkdirSync(path.join(targetDir, "inputs"), { recursive: true });
   fs.mkdirSync(path.join(targetDir, `.sdd/specs/${projectId}`), { recursive: true });
   fs.mkdirSync(path.join(targetDir, ".sdd/tickets"), { recursive: true });
   fs.mkdirSync(path.join(targetDir, ".sdd/skills"), { recursive: true });
@@ -770,7 +771,7 @@ issues: []
 
   // 6. Write starter spec/design/tasks placeholders
   for (const [file, heading] of [
-    ["spec.md", `# Specification — ${title}\n\n*(Populated during Stage 2 \`/sdd-spec\` from confirmed decisions in \`.sdd/context.yaml\` and \`.sdd/tickets/001-requirements.md\`.)*\n`],
+    ["spec.md", `# Specification — ${title}\n\n*(Populated during Stage 2 \`/sdd-spec\` from confirmed decisions in \`.sdd/context.yaml\` and requirements in \`inputs/\`.)*\n`],
     ["design.md", `# Architecture & Design — ${title}\n\n*(Populated during Stage 2 \`/sdd-spec\`.)*\n`],
     ["tasks.md", `# Implementation Tasks — ${title}\n\n*(Populated during Stage 3 \`/sdd-planner\`.)*\n`],
   ] as const) {
@@ -780,9 +781,9 @@ issues: []
     }
   }
 
-  // 7. Populate .sdd/tickets/001-requirements.md (from --requirements / requirements_file OR rich template)
-  const reqRel = ".sdd/tickets/001-requirements.md";
-  const reqFull = path.join(targetDir, reqRel);
+  // 7. Populate inputs/requirements.md (from --requirements / requirements_file OR rich template)
+  // If requirements_file is already inside targetDir/inputs/, preserve it in place without duplicating it.
+  let reqRel = "inputs/requirements.md";
   if (manifest.requirements_file) {
     const srcReq = path.isAbsolute(manifest.requirements_file)
       ? manifest.requirements_file
@@ -790,19 +791,28 @@ issues: []
     if (!fs.existsSync(srcReq)) {
       throw new Error(`Requirements file not found: ${srcReq}`);
     }
-    fs.copyFileSync(srcReq, reqFull);
-  } else if (!fs.existsSync(reqFull) || manifest.force) {
-    fs.writeFileSync(
-      reqFull,
-      buildRequirementsTemplate({
-        projectId,
-        title,
-        domain,
-        packs,
-        goal: manifest.goal ?? "Describe the business problem, data sources, serving outputs, and SLAs here.",
-      }),
-      "utf8",
-    );
+    const inputsDir = path.join(targetDir, "inputs");
+    const relFromInputs = path.relative(inputsDir, srcReq);
+    if (!relFromInputs.startsWith("..") && !path.isAbsolute(relFromInputs)) {
+      reqRel = path.join("inputs", relFromInputs).replaceAll(path.sep, "/");
+    } else {
+      fs.copyFileSync(srcReq, path.join(targetDir, reqRel));
+    }
+  } else {
+    const reqFull = path.join(targetDir, reqRel);
+    if (!fs.existsSync(reqFull) || manifest.force) {
+      fs.writeFileSync(
+        reqFull,
+        buildRequirementsTemplate({
+          projectId,
+          title,
+          domain,
+          packs,
+          goal: manifest.goal ?? "Describe the business problem, data sources, serving outputs, and SLAs here.",
+        }),
+        "utf8",
+      );
+    }
   }
 
   // 8. Write .sdd/skills/README.md (drop-in guide for product-scoped skills)

@@ -71,8 +71,8 @@ set_active_project: false
       expect(res.compiled.ok).toBe(true);
       expect(res.compiled.selectedRuntimes).toEqual(["claude-code", "codex", "antigravity"]);
 
-      // Requirements file was copied verbatim into .sdd/tickets/001-requirements.md
-      const reqDest = path.join(createdDir, ".sdd/tickets/001-requirements.md");
+      // Requirements file was copied verbatim into inputs/requirements.md
+      const reqDest = path.join(createdDir, "inputs/requirements.md");
       expect(fs.readFileSync(reqDest, "utf8")).toContain("daily inventory turnover mart");
 
       // Product skills drop-in README & personalized ONBOARDING.md exist
@@ -125,8 +125,8 @@ set_active_project: false
       expect(fs.readFileSync(path.join(extRepo, "src/server.ts"), "utf8")).toBe("export const existingApp = true;\n");
       expect(fs.readFileSync(path.join(extRepo, "package.json"), "utf8")).toBe(existingPkg);
 
-      // Starter requirements template contains goal and external repo compiles with zero drift
-      expect(fs.readFileSync(path.join(extRepo, ".sdd/tickets/001-requirements.md"), "utf8")).toContain(
+      // Starter requirements template contains goal in inputs/requirements.md and external repo compiles with zero drift
+      expect(fs.readFileSync(path.join(extRepo, "inputs/requirements.md"), "utf8")).toContain(
         "Add idempotency keys to checkout endpoint.",
       );
       const driftCheck = compileProject({ rootDir: extRepo, checkOnly: true });
@@ -165,10 +165,11 @@ set_active_project: false
 
   test("committed full onboard example (data-products/examples/retail-sales-starter) passes compile --check and ODPS/ODCS validation", () => {
     const exampleDir = path.join(WORKSPACE_ROOT, "data-products/examples/retail-sales-starter");
-    expect(fs.existsSync(path.join(exampleDir, "onboard.yaml"))).toBe(true);
-    expect(fs.existsSync(path.join(exampleDir, "requirements-brief.md"))).toBe(true);
+    expect(fs.existsSync(path.join(exampleDir, "inputs/onboard.yaml"))).toBe(true);
+    expect(fs.existsSync(path.join(exampleDir, "inputs/requirements-brief.md"))).toBe(true);
     expect(fs.existsSync(path.join(exampleDir, "ONBOARDING.md"))).toBe(true);
-    expect(fs.existsSync(path.join(exampleDir, ".sdd/tickets/001-requirements.md"))).toBe(true);
+    expect(fs.existsSync(path.join(exampleDir, "onboard.yaml"))).toBe(false);
+    expect(fs.existsSync(path.join(exampleDir, "requirements-brief.md"))).toBe(false);
 
     const drift = compileProject({ rootDir: exampleDir, checkOnly: true });
     expect(drift.ok).toBe(true);
