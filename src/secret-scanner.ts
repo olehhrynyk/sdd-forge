@@ -94,14 +94,63 @@ export function scanContentForSecrets(relPath: string, content: string): SecretF
   return findings;
 }
 
-export function isGitleaksAvailable(): boolean {
+export function isGitleaksAvailable(binOverride?: string): boolean {
   if (process.env.SDD_SECRET_SCANNER?.toLowerCase() === "builtin") return false;
+  const bin = binOverride ?? process.env.SDD_GITLEAKS_BIN?.trim() ?? "gitleaks";
   try {
-    const proc = Bun.spawnSync(["gitleaks", "version"], { stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawnSync([bin, "version"], { stdout: "pipe", stderr: "pipe" });
     return proc.exitCode === 0;
   } catch {
     return false;
   }
+}
+
+/**
+ * Tool-first unstaged directory secret scan using `gitleaks detect --source <dir> --no-git --redact --no-banner`
+ * when `gitleaks` is installed on PATH (or via `SDD_GITLEAKS_BIN`). Reused by `checkInputsHygiene()`.
+ */
+export function scanDirectorySecretsWithGitleaks(
+  targetDir: string,
+  options?: { configRootDir?: string; gitleaksBin?: string },
+): { ran: boolean; findings: SecretFinding[] } {
+  const bin = options?.gitleaksBin ?? process.env.SDD_GITLEAKS_BIN?.trim() ?? "gitleaks";
+  if (!isGitleaksAvailable(bin)) {
+    return { ran: false, findings: [] };
+  }
+  const resolvedTarget = path.resolve(targetDir);
+  if (!fs.existsSync(resolvedTarget)) {
+    return { ran: true, findings: [] };
+  }
+
+  const glArgs = [bin, "detect", "--source", resolvedTarget, "--no-git", "--redact", "--no-banner"];
+  const cfgRoot = options?.configRootDir ? path.resolve(options.configRootDir) : resolvedTarget;
+  const cfgPath = path.join(cfgRoot, ".gitleaks.toml");
+  if (fs.existsSync(cfgPath)) {
+    glArgs.push("--config", cfgPath);
+  }
+
+  const gl = Bun.spawnSync(glArgs, { cwd: cfgRoot, stdout: "pipe", stderr: "pipe" });
+  if (gl.exitCode === 0) {
+    return { ran: true, findings: [] };
+  }
+
+  const out = `${new TextDecoder().decode(gl.stdout)}\n${new TextDecoder().decode(gl.stderr)}`.trim();
+  const summaryLine =
+    out
+      .split(/\r?\n/)
+      .find((l) => /leaks? found|RuleID|File:/i.test(l))
+      ?.trim() ?? "gitleaks detected one or more secrets in directory (redacted)";
+  const relDir = path.relative(cfgRoot, resolvedTarget).replaceAll(path.sep, "/") || ".";
+  return {
+    ran: true,
+    findings: [
+      {
+        rule: "gitleaks",
+        file: relDir,
+        message: summaryLine.slice(0, 240),
+      },
+    ],
+  };
 }
 
 function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
@@ -149,7 +198,8 @@ export function scanStagedSecrets(rootDir: string): SecretScanResult {
   // 2. Primary engine: gitleaks (if installed on PATH and not forced to builtin)
   const useGitleaks = isGitleaksAvailable();
   if (useGitleaks) {
-    const glArgs = ["gitleaks", "protect", "--staged", "--redact", "--no-banner"];
+    const glBin = process.env.SDD_GITLEAKS_BIN?.trim() || "gitleaks";
+    const glArgs = [glBin, "protect", "--staged", "--redact", "--no-banner"];
     const cfgPath = path.join(rootDir, ".gitleaks.toml");
     if (fs.existsSync(cfgPath)) {
       glArgs.push("--config", cfgPath);

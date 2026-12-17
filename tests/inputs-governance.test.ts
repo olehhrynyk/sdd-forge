@@ -337,4 +337,48 @@ describe("Inputs Governance Bundle (IMP-001 Provenance, IMP-002 Hygiene & Pointe
       fs.rmSync(proj, { recursive: true, force: true });
     }
   });
+
+  test("9. checkInputsHygiene reuses tool-first gitleaks (--no-git --redact) when available and respects SDD_SECRET_SCANNER=builtin", () => {
+    const tmp = makeTempDir("sdd-inputs-gitleaks-");
+    const prevBin = process.env.SDD_GITLEAKS_BIN;
+    const prevScanner = process.env.SDD_SECRET_SCANNER;
+    try {
+      const proj = path.join(tmp, "proj");
+      fs.mkdirSync(path.join(proj, "inputs"), { recursive: true });
+      fs.writeFileSync(path.join(proj, "inputs/requirements.md"), "# Clean Brief\n", "utf8");
+
+      const fakeGl = path.join(tmp, "fake-gitleaks.sh");
+      fs.writeFileSync(
+        fakeGl,
+        `#!/usr/bin/env bash
+if [ "$1" = "version" ]; then echo "8.21.0"; exit 0; fi
+if [ "$1" = "detect" ] && [[ "$*" == *"--no-git"* ]] && [[ "$*" == *"--redact"* ]]; then
+  echo "leaks found: 1 (RuleID: generic-provider-key)" >&2
+  exit 1
+fi
+exit 0
+`,
+        "utf8",
+      );
+      fs.chmodSync(fakeGl, 0o755);
+
+      delete process.env.SDD_SECRET_SCANNER;
+      process.env.SDD_GITLEAKS_BIN = fakeGl;
+      const withGl = checkInputsHygiene(proj);
+      expect(withGl.secretEngine).toBe("gitleaks+builtin");
+      expect(withGl.ok).toBe(false);
+      expect(withGl.errors.some((e) => e.rule === "inputs-secret:gitleaks")).toBe(true);
+
+      process.env.SDD_SECRET_SCANNER = "builtin";
+      const builtinOnly = checkInputsHygiene(proj);
+      expect(builtinOnly.secretEngine).toBe("builtin");
+      expect(builtinOnly.ok).toBe(true);
+    } finally {
+      if (prevBin === undefined) delete process.env.SDD_GITLEAKS_BIN;
+      else process.env.SDD_GITLEAKS_BIN = prevBin;
+      if (prevScanner === undefined) delete process.env.SDD_SECRET_SCANNER;
+      else process.env.SDD_SECRET_SCANNER = prevScanner;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

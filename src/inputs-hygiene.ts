@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { classifyInputPath, type InputCategory } from "./inputs-manifest.ts";
-import { scanContentForSecrets } from "./secret-scanner.ts";
+import { scanContentForSecrets, scanDirectorySecretsWithGitleaks } from "./secret-scanner.ts";
 import type { InputsHygieneConfig } from "./types.ts";
 
 export interface InputsHygieneFinding {
@@ -14,6 +14,7 @@ export interface InputsHygieneFinding {
 
 export interface InputsHygieneResult {
   ok: boolean;
+  secretEngine: "gitleaks+builtin" | "builtin";
   filesChecked: number;
   errors: InputsHygieneFinding[];
   warnings: InputsHygieneFinding[];
@@ -311,19 +312,31 @@ export function checkInputsHygiene(
   config?: InputsHygieneConfig,
 ): InputsHygieneResult {
   if (config?.enabled === false) {
-    return { ok: true, filesChecked: 0, errors: [], warnings: [] };
+    return { ok: true, secretEngine: "builtin", filesChecked: 0, errors: [], warnings: [] };
   }
 
   const resolvedRoot = path.resolve(rootDir);
   const inputsDir = path.join(resolvedRoot, "inputs");
   if (!fs.existsSync(inputsDir)) {
-    return { ok: true, filesChecked: 0, errors: [], warnings: [] };
+    return { ok: true, secretEngine: "builtin", filesChecked: 0, errors: [], warnings: [] };
   }
 
   const realInputsRoot = fs.realpathSync(inputsDir);
   const errors: InputsHygieneFinding[] = [];
   const warnings: InputsHygieneFinding[] = [];
   let filesChecked = 0;
+
+  // Tool-first secret scan via gitleaks (--no-git --redact) when available on PATH
+  const gl = scanDirectorySecretsWithGitleaks(inputsDir, { configRootDir: resolvedRoot });
+  for (const f of gl.findings) {
+    errors.push({
+      rule: "inputs-secret:gitleaks",
+      severity: "error",
+      file: f.file,
+      line: f.line,
+      message: f.message,
+    });
+  }
 
   const walk = (dir: string) => {
     let entries: fs.Dirent[];
@@ -381,6 +394,7 @@ export function checkInputsHygiene(
   walk(inputsDir);
   return {
     ok: errors.length === 0,
+    secretEngine: gl.ran ? "gitleaks+builtin" : "builtin",
     filesChecked,
     errors,
     warnings,
