@@ -12,6 +12,7 @@ import {
   type UndoCostTier,
 } from "./reliability.ts";
 import { planNextFactoryAction } from "./state-machine.ts";
+import { evaluateTrustCalibration, type TrustCalibrationReport } from "./trust-ledger.ts";
 
 // ============================================================================
 // 1. MULTI-PRODUCT MORNING APPROVAL & BLOCKER INBOX (`bun run factory inbox`)
@@ -47,6 +48,8 @@ export interface WorkspaceInboxReport {
   initiativesScanned: number;
   actionRequired: InboxItem[];
   healthy: InboxItem[];
+  /** Overnight / recent merged, held, and reverted PR outcomes + trust calibration per product */
+  trustSummaries?: Array<{ projectId: string; projectRelPath: string; calibration: TrustCalibrationReport }>;
 }
 
 function readLastRunStatus(projectDir: string, initiativeId: string): string | undefined {
@@ -79,9 +82,19 @@ export function buildWorkspaceInbox(workspaceRoot: string): WorkspaceInboxReport
 
   const actionRequired: InboxItem[] = [];
   const healthy: InboxItem[] = [];
+  const trustSummaries: Array<{ projectId: string; projectRelPath: string; calibration: TrustCalibrationReport }> = [];
 
   for (const projMeta of discovered) {
     const projDir = path.resolve(wsRoot, projMeta.relPath);
+    try {
+      const baseProj = loadProject(projDir);
+      const calibration = evaluateTrustCalibration(projDir, baseProj.config.factory?.trust_calibration);
+      if (calibration.totalEntries > 0) {
+        trustSummaries.push({ projectId: projMeta.id, projectRelPath: projMeta.relPath, calibration });
+      }
+    } catch {
+      // Skip unreadable project configs
+    }
     const initiatives = listInitiatives(projDir);
     for (const init of initiatives) {
       let project: LoadedProject;
@@ -180,6 +193,7 @@ export function buildWorkspaceInbox(workspaceRoot: string): WorkspaceInboxReport
     initiativesScanned: actionRequired.length + healthy.length,
     actionRequired,
     healthy,
+    trustSummaries,
   };
 }
 
@@ -210,6 +224,23 @@ export function formatWorkspaceInbox(inbox: WorkspaceInboxReport): string {
     for (const item of inbox.healthy) {
       const prPart = item.pullRequestId ? ` | ${item.pullRequestId}(${item.pullRequestStatus})` : "";
       lines.push(`  - [${item.projectId} / ${item.initiativeId}] ${item.stage} (${item.stageStatus})${prPart}`);
+    }
+  }
+
+  if (inbox.trustSummaries && inbox.trustSummaries.length > 0) {
+    lines.push("", "OVERNIGHT OUTCOMES & TRUST CALIBRATION:");
+    for (const ts of inbox.trustSummaries) {
+      const c = ts.calibration;
+      const demoteBadge = c.shouldDemote ? ` | AUTO-DEMOTED -> draft (${c.demotionReason})` : " | trust=OK";
+      lines.push(
+        `  - [${ts.projectId}] merged=${c.windowMerges}, held=${c.windowHeld}, reverted=${c.windowReverts}, escaped=${c.windowEscapedDefects}, revert_rate=${(c.revertRate * 100).toFixed(1)}%${demoteBadge}`,
+      );
+      for (const rec of c.recentOutcomes.slice(-5)) {
+        const prTag = rec.pr_id ? ` ${rec.pr_id}` : "";
+        const shaTag = rec.commit_sha ? `@${rec.commit_sha}` : "";
+        const tierTag = rec.undo_tier ? ` [${rec.undo_tier}]` : "";
+        lines.push(`      * ${rec.outcome.toUpperCase()}${prTag}${shaTag}${tierTag} (${rec.initiative_id})${rec.note ? ` — ${rec.note}` : ""}`);
+      }
     }
   }
 

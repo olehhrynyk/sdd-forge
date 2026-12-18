@@ -48,6 +48,7 @@ import {
 } from "./context-graph.ts";
 import { estimateRemainingRunCost, formatCostEstimateSummary } from "./cost-tracker.ts";
 import { writeExecutionDag } from "./dag-graph.ts";
+import { runFactoryBatch } from "./factory/dispatcher.ts";
 import {
   buildWorkspaceInbox,
   formatFuzzReport,
@@ -59,6 +60,7 @@ import {
 import { runFactory } from "./factory/orchestrator.ts";
 import { appendFactoryRunLog, buildFactoryRetro, checkIfChanged, emitPostmortemConstraints } from "./factory/reliability.ts";
 import { approveGate, persistContext, planNextFactoryAction, recordHumanAnswers } from "./factory/state-machine.ts";
+import { evaluateTrustCalibration, recordTrustOutcome, type TrustOutcomeKind } from "./factory/trust-ledger.ts";
 import {
   createVcsAdapter,
   formatPullRequestMarkdown,
@@ -152,6 +154,8 @@ Usage:
   bun src/cli.ts factory answer [--initiative <id>] [--actor <name>] [--answers-json <file>] [--root <dir>]
   bun src/cli.ts factory resume [--initiative <id>] [--approve <gate_id>] [--actor <name>] [--driver <id>] [--preset <demo|prod>] [--timeout <sec>] [--max-cost <usd>] [--max-tokens <n>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory status [--initiative <id>] [--autonomous] [--review-phases] [--qa-mode <direct|human|agent-then-human>] [--dag [path]] [--root <dir>]
+  bun src/cli.ts factory batch [--initiatives <a,b,c> | --all-pending] [--max-concurrent <n>] [--max-workers <n>] [--driver <id>] [--rung <r>] [--vcs <p>] [--root <dir>]
+  bun src/cli.ts factory outcome --pr <PR-ID> --status <merged|reverted|escaped_defect|held> [--initiative <id>] [--undo-tier <NO_UNDO|CLEANUP_UNDO|ONE_CLICK_UNDO>] [--note "<why>"] [--root <dir>]
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
   bun src/cli.ts evolve [scout [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--apply] | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | list | show <IMP-XXX> | apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-XXX> --reason "<why>"] [--root <dir>]
@@ -821,7 +825,92 @@ async function main() {
       return;
     }
 
-    console.error(`Unknown factory subcommand: ${subcommand ?? "(none)"}. Use 'run', 'answer', 'resume', 'status', 'retro', 'inbox', 'fuzz', or 'garden'.`);
+    if (subcommand === "batch") {
+      const project = loadProject(rootDir);
+      const rawInits = typeof flags.initiatives === "string" ? flags.initiatives.split(",").map((s) => s.trim()).filter(Boolean) : [];
+      const initTargets =
+        rawInits.length > 0
+          ? rawInits.map((id) => ({ rootDir, initiativeId: id }))
+          : listInitiatives(rootDir)
+              .filter((i) => i.sharded && i.stage !== "done")
+              .map((i) => ({ rootDir, initiativeId: i.id }));
+
+      if (initTargets.length === 0) {
+        console.log("No pending sharded initiatives found. Create them with `bun src/cli.ts initiative new --id <slug> --title \"...\"` or pass `--initiatives a,b`.");
+        return;
+      }
+
+      const maxConcurrent =
+        typeof flags["max-concurrent"] === "string"
+          ? Math.max(1, Number(flags["max-concurrent"]) || 2)
+          : (project.config.factory?.concurrency?.max_concurrent_initiatives ?? 2);
+      const maxWorkers =
+        typeof flags["max-workers"] === "string"
+          ? Math.max(1, Number(flags["max-workers"]) || 4)
+          : project.config.factory?.concurrency?.max_global_llm_workers;
+      const driverId =
+        typeof flags.driver === "string"
+          ? (flags.driver as FactoryDriverId)
+          : (project.config.factory?.driver ?? "mock");
+      const rungFlag = typeof flags.rung === "string" ? (flags.rung as AutonomyRung) : undefined;
+      const vcsProviderFlag = typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : undefined;
+
+      const summary = await runFactoryBatch(initTargets, {
+        driverId,
+        autonomyRung: rungFlag,
+        vcsProvider: vcsProviderFlag,
+        autonomous: Boolean(flags.autonomous),
+        reviewEveryPhase: Boolean(flags["review-phases"]),
+        maxConcurrentInitiatives: maxConcurrent,
+        maxGlobalLlmWorkers: maxWorkers,
+        dryRun: Boolean(flags["dry-run"]),
+        onEvent: (m) => console.log(m),
+      });
+
+      console.log(
+        `\nFactory Batch Complete (${summary.total} initiative(s), maxConcurrent=${summary.maxConcurrentInitiatives}, peakActive=${summary.peakActiveInitiatives}):`,
+      );
+      for (const o of summary.outcomes) {
+        console.log(`  - [${o.status}] ${o.initiativeId ?? "default"} (${o.durationMs}ms)${o.error ? ` — ${o.error}` : ""}`);
+      }
+      return;
+    }
+
+    if (subcommand === "outcome") {
+      const prId = typeof flags.pr === "string" ? flags.pr : undefined;
+      const rawStatus = typeof flags.status === "string" ? flags.status : "";
+      if (!["merged", "reverted", "escaped_defect", "held"].includes(rawStatus)) {
+        console.error('Usage: bun src/cli.ts factory outcome --pr <PR-ID> --status <merged|reverted|escaped_defect|held> [--note "..."] [--root <dir>]');
+        process.exit(1);
+      }
+      const project = loadProject(rootDir, { initiativeId });
+      const prRec = prId ? readPullRequest(rootDir, prId, project.config.factory?.vcs?.prs_dir) : null;
+      const rawTier = typeof flags["undo-tier"] === "string" ? flags["undo-tier"] : prRec?.verification_attestation?.undo_tier;
+      const undoTier =
+        rawTier === "NO_UNDO" || rawTier === "CLEANUP_UNDO" || rawTier === "ONE_CLICK_UNDO"
+          ? rawTier
+          : undefined;
+      const recorded = recordTrustOutcome(rootDir, {
+        initiative_id: initiativeId ?? prRec?.initiative_id ?? project.context.initiative.id,
+        pr_id: prId,
+        branch: prRec?.branch,
+        commit_sha: prRec?.merge_commit ?? null,
+        undo_tier: undoTier,
+        outcome: rawStatus as TrustOutcomeKind,
+        actor: typeof flags.actor === "string" ? flags.actor : "operator",
+        note: typeof flags.note === "string" ? flags.note : undefined,
+      });
+      const cal = evaluateTrustCalibration(rootDir, project.config.factory?.trust_calibration);
+      console.log(
+        `Recorded trust outcome: ${recorded.outcome.toUpperCase()} (${recorded.initiative_id}${recorded.pr_id ? ` / ${recorded.pr_id}` : ""})`,
+      );
+      console.log(
+        `Trust Calibration: merged=${cal.windowMerges}, reverted=${cal.windowReverts}, escaped=${cal.windowEscapedDefects}, revert_rate=${(cal.revertRate * 100).toFixed(1)}% -> ${cal.shouldDemote ? `AUTO-DEMOTED to draft (${cal.demotionReason})` : "OK"}`,
+      );
+      return;
+    }
+
+    console.error(`Unknown factory subcommand: ${subcommand ?? "(none)"}. Use 'run', 'batch', 'outcome', 'answer', 'resume', 'status', 'retro', 'inbox', 'fuzz', or 'garden'.`);
     process.exit(1);
   }
 

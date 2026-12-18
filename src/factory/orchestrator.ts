@@ -24,6 +24,15 @@ import type {
   VcsTransport,
 } from "../types.ts";
 import { createDriver, type MockWorkerHandler } from "./drivers/index.ts";
+import {
+  acquireConcurrencySlot,
+  atomicWriteFileSync,
+  dispatchWithBackpressure,
+  lockedAppendLineSync,
+  resolveGlobalStateDir,
+  resolveRepoStateDir,
+  type ConcurrencySlotHandle,
+} from "./concurrency.ts";
 import { getFactoryPreset } from "./presets.ts";
 import {
   appendFactoryRunLog,
@@ -31,6 +40,7 @@ import {
   buildApprovalPackage,
   captureFileFingerprints,
   checkIfChanged,
+  classifyDiffUndoTier,
   computeDefectSignature,
   computeStageArtifactSha,
   computeTaskSpecSliceSha,
@@ -42,6 +52,7 @@ import {
   extractTargetAndPreservedScope,
   filterEvidenceOnlyDoubtIssues,
   isSandboxNetworkError,
+  listChangedFilesAgainstBase,
   makeActionId,
   reconcileFactoryStateOnStartup,
   resolveEffectiveAutonomyRung,
@@ -55,9 +66,19 @@ import {
   type WorkspaceMutationSnapshot,
 } from "./scope-guard.ts";
 import { approveGate, persistContext, planNextFactoryAction } from "./state-machine.ts";
+import { recordTrustOutcome } from "./trust-ledger.ts";
 import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver } from "./types.ts";
-import { createVcsAdapter, type VcsAdapter } from "./vcs/index.ts";
-import { cleanupTaskWorktree, createTaskWorktree, mergeTaskWorktree } from "./worktree.ts";
+import { createVcsAdapter, stampVerificationAttestation, type VcsAdapter } from "./vcs/index.ts";
+import {
+  acquireInitiativeWorktree,
+  cleanupTaskWorktree,
+  createTaskWorktree,
+  isGitRepoWithCommit,
+  mergeTaskWorktree,
+  releaseInitiativeWorktree,
+  syncInitiativeStateToRoot,
+  type InitiativeWorktree,
+} from "./worktree.ts";
 
 export interface RunFactoryOptions {
   rootDir: string;
@@ -107,6 +128,18 @@ export interface RunFactoryOptions {
   budgetWarnAtPct?: number;
   /** Cross-driver mechanical diff-scope & readonly/verify mutation guard (IMP-011; defaults to true for live CLI drivers) */
   enforceDiffScope?: boolean;
+  /** Whole-run git worktree isolation for sharded initiatives (default: true when initiativeId + git repo + worktree_isolation) */
+  initiativeWorktree?: boolean;
+  /** Override per-repo concurrent initiative slot cap */
+  maxConcurrentInitiatives?: number;
+  /** Override cross-process global LLM worker slot cap per driver */
+  maxGlobalLlmWorkers?: number;
+  /** Enable 429/529 backpressure & cooldown wrapper even under mock driver (always active for live drivers) */
+  enableBackpressure?: boolean;
+  /** Override 429 retry backoff base delay in ms (useful for fast deterministic tests) */
+  rateLimitBaseDelayMs?: number;
+  /** Internal: original caller rootDir when executing inside an isolated initiative worktree */
+  _callerRootDir?: string;
   /** Autonomy rung priced by cost-to-undo: investigate | draft | autopilot | full-autopilot */
   autonomyRung?: AutonomyRung;
   /** Pre-flight $0.00 change check: exit immediately with NO_CHANGE if workspace fingerprint matches last run */
@@ -171,10 +204,6 @@ function sanitizeTsvCell(value: string, maxLen = 240): string {
 function appendAudit(rootDir: string, auditRel: string | null | undefined, stage: string, actor: string, cmd: string, verdict: string, detail: string) {
   if (!auditRel) return;
   const full = path.join(rootDir, auditRel);
-  fs.mkdirSync(path.dirname(full), { recursive: true });
-  if (!fs.existsSync(full)) {
-    fs.writeFileSync(full, "timestamp\tstage\tactor\tcommand\tverdict\tdetail\n", "utf8");
-  }
   const row = [
     new Date().toISOString(),
     sanitizeTsvCell(stage, 60),
@@ -183,7 +212,8 @@ function appendAudit(rootDir: string, auditRel: string | null | undefined, stage
     sanitizeTsvCell(verdict, 20),
     sanitizeTsvCell(detail, 240),
   ].join("\t");
-  fs.appendFileSync(full, `${row}\n`, "utf8");
+  const lockPath = path.join(resolveRepoStateDir(rootDir), "locks", "audit-tsv.lock");
+  lockedAppendLineSync(full, "timestamp\tstage\tactor\tcommand\tverdict\tdetail\n", row, lockPath);
 }
 
 function saveFactoryTimeline(
@@ -193,10 +223,9 @@ function saveFactoryTimeline(
   initiativeId?: string,
 ) {
   const dir = path.join(rootDir, ".sdd/audit");
-  fs.mkdirSync(dir, { recursive: true });
   const fileName = initiativeId ? `factory-timeline-${initiativeId}.json` : "factory-timeline.json";
   const totalUsage = sumTokenUsages(timeline.map((t) => t.usage));
-  fs.writeFileSync(
+  atomicWriteFileSync(
     path.join(dir, fileName),
     JSON.stringify(
       {
@@ -209,7 +238,6 @@ function saveFactoryTimeline(
       null,
       2,
     ) + "\n",
-    "utf8",
   );
 }
 
@@ -236,10 +264,80 @@ function stageToCheckKey(stage: string): GatekeeperStage | null {
 }
 
 export async function runFactory(options: RunFactoryOptions): Promise<FactoryRunResult> {
-  const result = await runFactoryCore(options);
+  const callerRoot = path.resolve(options.rootDir);
+  const loadOpts = options.initiativeId ? { initiativeId: options.initiativeId } : undefined;
+  let preProj: LoadedProject | null = null;
+  try {
+    preProj = loadProject(callerRoot, loadOpts);
+  } catch {
+    preProj = null;
+  }
+
+  const concCfg = preProj?.config.factory?.concurrency;
+  const maxConcurrentInitiatives =
+    options.maxConcurrentInitiatives ?? concCfg?.max_concurrent_initiatives;
+  const wantInitWorktree =
+    !options.dryRun &&
+    Boolean(options.initiativeId) &&
+    (options.initiativeWorktree ?? concCfg?.initiative_worktree ?? true) &&
+    (preProj?.config.factory?.worktree_isolation ?? true) &&
+    isGitRepoWithCommit(callerRoot);
+
+  let repoSlot: ConcurrencySlotHandle | null = null;
+  let initWt: InitiativeWorktree | null = null;
+  let result!: FactoryRunResult;
+
+  try {
+    // Acquire cross-process per-repo active initiative slot (released immediately on return, including PAUSED_AT_GATE)
+    if (!options.dryRun && typeof maxConcurrentInitiatives === "number" && maxConcurrentInitiatives > 0) {
+      const slotPool = path.join(resolveRepoStateDir(callerRoot), "slots", "initiatives");
+      repoSlot = await acquireConcurrencySlot(slotPool, maxConcurrentInitiatives, {
+        owner: `initiative:${options.initiativeId ?? "default"}`,
+        timeoutMs: concCfg?.slot_timeout_ms ?? 120_000,
+      });
+    }
+
+    // Acquire whole-run initiative git worktree when sharded initiative + git repo + worktree_isolation
+    if (wantInitWorktree && options.initiativeId && preProj) {
+      initWt = await acquireInitiativeWorktree({
+        rootDir: callerRoot,
+        initiativeId: options.initiativeId,
+        runId: `init-${options.initiativeId}-${Date.now()}`,
+        baseBranch: preProj.config.factory?.vcs?.base_branch ?? "main",
+        branchPrefix: preProj.config.factory?.vcs?.branch_prefix ?? "sdd/",
+        contextRelPath: preProj.contextPath,
+        enableWorktrees: true,
+        leaseTimeoutMs: concCfg?.slot_timeout_ms ?? 5_000,
+      });
+      if (initWt.isolated) {
+        options.onEvent?.(
+          `[ISOLATION] Executing initiative '${options.initiativeId}' inside isolated worktree '${initWt.workDir}' (branch=${initWt.branchName})`,
+        );
+      }
+    }
+
+    result = await runFactoryCore({
+      ...options,
+      rootDir: initWt?.isolated ? initWt.workDir : callerRoot,
+      _callerRootDir: callerRoot,
+    });
+  } finally {
+    if (initWt && preProj) {
+      try {
+        syncInitiativeStateToRoot(callerRoot, initWt, preProj.contextPath);
+      } catch {
+        // Best-effort mirror back to callerRoot
+      }
+      releaseInitiativeWorktree(callerRoot, initWt, {
+        removeWorktree: result?.status === "DONE",
+      });
+    }
+    repoSlot?.release();
+  }
+
   if (!options.dryRun) {
     try {
-      const rootDir = path.resolve(options.rootDir);
+      const rootDir = callerRoot;
       const initId =
         options.initiativeId ??
         loadProject(rootDir, options.initiativeId ? { initiativeId: options.initiativeId } : undefined).context.initiative.id;
@@ -301,6 +399,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
 
 async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunResult> {
   const rootDir = path.resolve(options.rootDir);
+  const callerRootDir = path.resolve(options._callerRootDir ?? rootDir);
   const initiativeId = options.initiativeId;
   const loadOpts = initiativeId ? { initiativeId } : undefined;
   const initialProject = loadProject(rootDir, loadOpts);
@@ -308,6 +407,48 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const driverId: FactoryDriverId = options.driver?.id ?? options.driverId ?? initialProject.config.factory?.driver ?? "mock";
   const defaultDriver: WorkerDriver = options.driver ?? createDriver(driverId, options.mockHandler);
   const driverCache = new Map<FactoryDriverId, WorkerDriver>([[driverId, defaultDriver]]);
+  const concCfg = initialProject.config.factory?.concurrency;
+  const maxGlobalLlmWorkers = options.maxGlobalLlmWorkers ?? concCfg?.max_global_llm_workers;
+  const useBackpressure =
+    options.enableBackpressure ??
+    (driverId !== "mock" && !options.driver);
+  const coreStartedAt = performance.now();
+  const coreMaxWallMs = options.maxWallMs ?? (initialProject.config.factory?.budgets?.max_wall_minutes ?? 60) * 60_000;
+  const wrapDriver = (raw: WorkerDriver): WorkerDriver => {
+    const needSlot = typeof maxGlobalLlmWorkers === "number" && maxGlobalLlmWorkers > 0;
+    const needBp = useBackpressure && (raw.id !== "mock" || Boolean(options.enableBackpressure));
+    if (!needSlot && !needBp) return raw;
+    return {
+      id: raw.id,
+      async dispatch(brief: WorkerBrief) {
+        const execOnce = async () => {
+          if (!needSlot) return raw.dispatch(brief);
+          const poolDir = path.join(resolveGlobalStateDir(), "slots", `driver-${raw.id}`);
+          const slot = await acquireConcurrencySlot(poolDir, maxGlobalLlmWorkers!, {
+            owner: `${brief.role}:${brief.stage}`,
+            runId: brief.runId,
+            timeoutMs: concCfg?.slot_timeout_ms ?? 120_000,
+          });
+          try {
+            return await raw.dispatch(brief);
+          } finally {
+            slot.release();
+          }
+        };
+        if (!needBp) return execOnce();
+        return dispatchWithBackpressure(execOnce, brief, {
+          stateDir: resolveGlobalStateDir(),
+          driverId: raw.id,
+          maxRetries: concCfg?.rate_limit_max_retries ?? 3,
+          baseDelayMs: options.rateLimitBaseDelayMs ?? concCfg?.rate_limit_base_delay_ms ?? 1500,
+          maxDelayMs: concCfg?.rate_limit_max_delay_ms ?? 30_000,
+          remainingWallMs: () => Math.max(0, coreMaxWallMs - (performance.now() - coreStartedAt)),
+          onEvent: options.onEvent,
+        });
+      },
+    };
+  };
+  const wrappedCache = new Map<FactoryDriverId, WorkerDriver>();
   const mergedRoleDrivers: Record<string, FactoryDriverId> =
     driverId === "mock"
       ? { ...(options.roleDrivers ?? {}) }
@@ -319,12 +460,15 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     if (!driverCache.has(targetId)) {
       driverCache.set(targetId, createDriver(targetId, options.mockHandler));
     }
-    return driverCache.get(targetId)!;
+    if (!wrappedCache.has(targetId)) {
+      wrappedCache.set(targetId, wrapDriver(driverCache.get(targetId)!));
+    }
+    return wrappedCache.get(targetId)!;
   };
   const getDriverForRole = (role: string): { driver: WorkerDriver; driverId: FactoryDriverId } => {
     if (options.roleDriverInstances?.[role]) {
       const inst = options.roleDriverInstances[role];
-      return { driver: inst, driverId: inst.id };
+      return { driver: wrapDriver(inst), driverId: inst.id };
     }
     const targetId = mergedRoleDrivers[role] ?? driverId;
     return { driver: getDriverById(targetId), driverId: targetId };
@@ -866,14 +1010,77 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           const mergeActor =
             project.context.gates?.gate_6_promote?.approvers?.[0]?.actor ??
             (autonomous ? "autonomous:factory" : "sdd-approver");
-          activePr = vcs.mergePr({
-            rootDir,
-            pr: activePr,
-            actor: mergeActor,
-            notes: "Merged after all SDD gates, reviews, and Stage 6 verification passed",
-            actionId: makeActionId(["vcs-merge", project.context.initiative.id, activePr.id]),
-          });
+          const changedForUndo = listChangedFilesAgainstBase(rootDir, activePr.base_branch);
+          const undoClass = classifyDiffUndoTier(changedForUndo);
+
+          // Stamp head/base-bound verification attestation before landing (commit any pending finalized artifacts first)
+          vcs.commitStage({ rootDir, pr: activePr, stage: "finalize", message: `finalize ${activePr.id} before attestation` });
+          const headProc = Bun.spawnSync(["git", "rev-parse", activePr.branch], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+          const baseProc = Bun.spawnSync(["git", "rev-parse", activePr.base_branch], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+          const headSha = headProc.exitCode === 0 ? new TextDecoder().decode(headProc.stdout).trim() : "";
+          const baseSha = baseProc.exitCode === 0 ? new TextDecoder().decode(baseProc.stdout).trim() : "";
+          const passedChecks = Object.entries(project.context.checks ?? {})
+            .filter(([, c]) => c?.status === "pass")
+            .map(([k]) => k);
+          if (headSha && baseSha) {
+            activePr = stampVerificationAttestation(
+              rootDir,
+              activePr,
+              {
+                head_sha: headSha,
+                base_sha: baseSha,
+                verified_at: new Date().toISOString(),
+                verifier_driver: getDriverForRole("verifier").driverId,
+                verdict: "PASS",
+                undo_tier: undoClass.tier,
+                checks: passedChecks,
+              },
+              vcs.config,
+            );
+          }
+
+          try {
+            activePr = vcs.mergePr({
+              rootDir,
+              pr: activePr,
+              actor: mergeActor,
+              notes: "Merged after all SDD gates, reviews, and Stage 6 verification passed",
+              actionId: makeActionId(["vcs-merge", project.context.initiative.id, activePr.id]),
+            });
+          } catch (mergeErr) {
+            const msg = mergeErr instanceof Error ? mergeErr.message : String(mergeErr);
+            options.onEvent?.(`[VCS] Merge blocked for ${activePr.id}: ${msg}`);
+            saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+            return {
+              runId,
+              status: "BLOCKED",
+              driver: driverId,
+              autonomyRung: rungInfo,
+              blockedReason: msg,
+              reconciliation: reconciliationSummary,
+              fixCyclesUsed,
+              stepsExecuted: step,
+              totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+              pullRequest: activePr ?? undefined,
+              timeline,
+            };
+          }
           syncPrPointer(activePr);
+          try {
+            recordTrustOutcome(callerRootDir, {
+              initiative_id: project.context.initiative.id,
+              pr_id: activePr.id,
+              branch: activePr.branch,
+              commit_sha: activePr.merge_commit ?? null,
+              rung: rungInfo?.effective ?? (effectiveAutonomous ? "full-autopilot" : "default"),
+              undo_tier: undoClass.tier,
+              outcome: "merged",
+              actor: mergeActor,
+              note: `Merged ${activePr.branch} -> ${activePr.base_branch}`,
+            });
+          } catch {
+            // Non-blocking trust ledger write
+          }
           options.onEvent?.(
             `[VCS] Merged ${activePr.id}: '${activePr.branch}' -> '${activePr.base_branch}'${activePr.merge_commit ? ` @ ${activePr.merge_commit}` : ""}`,
           );
@@ -1015,6 +1222,24 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             message: `awaiting approval at ${action.gateId}`,
             actionId: makeActionId(["vcs-commit-gate", project.context.initiative.id, action.gateId, pkg.artifactSha]),
           });
+        }
+        if (action.gateId === "gate_6_promote") {
+          try {
+            const heldTier = classifyDiffUndoTier(
+              listChangedFilesAgainstBase(rootDir, activePr?.base_branch),
+            ).tier;
+            recordTrustOutcome(callerRootDir, {
+              initiative_id: project.context.initiative.id,
+              pr_id: activePr?.id,
+              branch: activePr?.branch,
+              rung: rungInfo?.effective,
+              undo_tier: heldTier,
+              outcome: "held",
+              note: `Awaiting human sign-off at ${action.gateId}`,
+            });
+          } catch {
+            // Non-blocking trust ledger write
+          }
         }
         saveRunFingerprint(rootDir, computeWorkspaceChangeFingerprint(rootDir, loadProject(rootDir, loadOpts)), initiativeId);
       }

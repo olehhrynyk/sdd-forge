@@ -202,6 +202,28 @@
             "enforce_tier_token_budget": { "type": "boolean", "default": false },
             "warn_at_pct": { "type": "number", "minimum": 1, "maximum": 99, "default": 80 }
           }
+        },
+        "concurrency": {
+          "type": "object",
+          "properties": {
+            "initiative_worktree": { "type": "boolean", "default": true },
+            "max_concurrent_initiatives": { "type": "integer", "minimum": 1, "maximum": 64, "default": 2 },
+            "max_global_llm_workers": { "type": "integer", "minimum": 1, "maximum": 64, "default": 4 },
+            "kestra_max_concurrent": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "slot_timeout_ms": { "type": "integer", "minimum": 1000 },
+            "rate_limit_max_retries": { "type": "integer", "minimum": 0, "maximum": 10, "default": 3 },
+            "rate_limit_base_delay_ms": { "type": "integer", "minimum": 100 },
+            "rate_limit_max_delay_ms": { "type": "integer", "minimum": 500 }
+          }
+        },
+        "trust_calibration": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "window_size": { "type": "integer", "minimum": 1, "maximum": 500, "default": 20 },
+            "max_revert_rate": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.05 },
+            "demote_on_no_undo_revert": { "type": "boolean", "default": true }
+          }
         }
       }
     },

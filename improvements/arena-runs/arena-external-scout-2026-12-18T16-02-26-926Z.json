@@ -1,0 +1,520 @@
+{
+  "runId": "arena-1797609242243",
+  "flow": "external-scout",
+  "timestamp": "2026-12-18T16:02:26.926Z",
+  "advocateDriver": "codex-cli+antigravity-cli",
+  "advocateDrivers": [
+    "codex-cli",
+    "antigravity-cli"
+  ],
+  "skepticDriver": "claude-cli",
+  "webSearchEnabled": true,
+  "minScore": 19,
+  "candidatesEvaluated": 6,
+  "winnersCount": 0,
+  "scored": [
+    {
+      "pitch": {
+        "title": "Per-Initiative Git Worktree Sandbox & Zero-Dep Atomic Concurrency Locks",
+        "slug": "initiative-worktree-and-atomic-locks",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "SDD Forge currently supports sharded `.sdd/initiatives/<id>/context.yaml` files, but real concurrent multi-PR runs on the same repository immediately corrupt Git state and shared files: (1) `src/factory/worktree.ts` isolates only Stage 4 task waves and still mutates shared `rootDir` via `git stash push` + `git merge` (`mergeTaskWorktree`, lines 110-135); (2) Stages 0-3, 5, 6, `LocalGitVcsAdapter.ensureChangePr` (`git checkout -b`, `src/factory/vcs/index.ts:258-266`), `commitStage` (`git add -A`, lines 321-332), and `mergePr` (`git checkout base_branch`, line 419) all mutate the single shared `rootDir` checkout, colliding on `HEAD`, `.git/index.lock`, local SQLite/DuckDB `data/` files, and IMP-011 `scope-guard` snapshots; (3) `nextLocalPrId` (`src/factory/vcs/index.ts:180-195`) scans `.sdd/prs/` without locking, causing concurrent PRs to allocate duplicate `PR-N` IDs; and (4) `persistContext` (`src/factory/state-machine.ts:10-15`), `persistPullRequest` (`src/factory/vcs/index.ts:136-144`), `saveFactoryTimeline`, and `appendAudit`/`appendFactoryRunLog` perform non-atomic `writeFileSync`/header checks that race under concurrent processes. Notably, `tests/multi-initiative.test.ts:21` disables both `worktree_isolation` and `vcs` specifically because concurrent Git/VCS execution is currently unsafe.",
+        "evidence": "Direct codebase audit of `src/factory/worktree.ts:36-181`, `src/factory/vcs/index.ts:136-481`, `src/factory/orchestrator.ts:171-214,475-496,1986-2019`, `src/factory/state-machine.ts:10-15`, `src/factory/reliability.ts:417-452`, and `tests/multi-initiative.test.ts:16-23`, directly addressing Areas 1 and 4 of `improvements/inbox/001-high-concurrency-multi-pr-load-concurrency-architecture-.md`. Externally validated by production multi-agent harnesses (`poteto/noodle` per-order worktree sandboxes and OpenAI Symphony's per-issue workspace isolation) where isolating the entire lifecycle of each PR/issue into its own git worktree eliminates working-tree, branch, database, and build-cache collisions without Docker overhead.",
+        "sources": [
+          "improvements/inbox/001-high-concurrency-multi-pr-load-concurrency-architecture-.md",
+          "https://github.com/poteto/noodle",
+          "https://github.com/openai/symphony",
+          "src/factory/worktree.ts",
+          "src/factory/vcs/index.ts",
+          "src/factory/orchestrator.ts",
+          "tests/multi-initiative.test.ts"
+        ],
+        "design": "Introduce a zero-dependency concurrency primitives module (`src/factory/concurrency.ts`) and extend `src/factory/worktree.ts` with initiative-level worktree lifecycles:\n1. **Advisory Cross-Process File Locks & Atomic I/O (`src/factory/concurrency.ts`)**: Implement `withFileLock(lockPath, fn, opts)` using POSIX atomic `fs.openSync(lockPath, 'wx')` writing `{ pid, acquired_at, ttl_ms, owner }`, with jittered backoff retries and stale-lock reclamation (checks `process.kill(pid, 0)` liveness + `ttl_ms` expiry). Add `atomicWriteFileSync(filePath, content)` (write sibling `.tmp.<pid>.<rand>` + `fs.renameSync`) and `lockedAppendLine(filePath, header, line, lockPath)` (eliminates header-creation races on `.sdd/audit/*.tsv`, `factory-runs.tsv`, and `resolved-issues.jsonl`). Resolve repo-shared lock/state roots via `git rev-parse --git-common-dir` -> `<git-common-dir>/sdd-state/` so all worktrees of the same repo coordinate without dirtying tracked trees.\n2. **Initiative-Level Git Worktree (`src/factory/worktree.ts`)**: Add `acquireInitiativeWorktree({ rootDir, initiativeId, baseBranch, branchName })` and `cleanupInitiativeWorktree(...)`. Creates/reattaches a deterministic worktree path outside tracked directories (e.g., `<os.tmpdir()>/sdd-init-<repoHash>-<slug>` or configurable `factory.concurrency.worktree_root`) guarded by `<git-common-dir>/sdd-state/locks/git-worktree.lock` (preventing `.git/index.lock` races) plus an initiative lease lock (`initiative-<id>.lock`) preventing duplicate concurrent runs of the same initiative. When `initiativeId` is set and `factory.initiative_worktree !== false` in a git repo, `runFactoryCore` executes ALL stages 0-6 (including `ensureChangePr`, `commitStage`, Stage 4 sub-worktrees branched from the initiative worktree HEAD, `scope-guard`, Stage 5 review, Stage 6 verify, and isolated local SQLite/DuckDB test runs) inside `execRoot = initWt.workDir`, leaving the user's primary `rootDir` checkout completely untouched. On `PAUSED_AT_GATE`, the initiative lease lock is released while the worktree persists cleanly for `factory resume`.\n3. **Collision-Proof PR ID Allocation & Atomic Persistence (`src/factory/vcs/index.ts`, `src/factory/state-machine.ts`)**: Wrap `nextLocalPrId` and `persistPullRequest` in `<git-common-dir>/sdd-state/locks/prs.lock` with a monotonic counter file (`<git-common-dir>/sdd-state/pr-seq.json`, seeded from max existing `.sdd/prs/PR-*.yaml` + `baseBranch` tree) so 20+ simultaneous `ensureChangePr` calls allocate unique `PR-1..PR-20` deterministically. Switch `persistContext`, `persistPullRequest`, `saveFactoryTimeline`, and `saveRunFingerprint` to `atomicWriteFileSync`.",
+        "files_to_touch": [
+          "src/factory/concurrency.ts",
+          "src/factory/worktree.ts",
+          "src/factory/vcs/index.ts",
+          "src/factory/orchestrator.ts",
+          "src/factory/state-machine.ts",
+          "src/factory/reliability.ts",
+          "src/types.ts",
+          "tests/initiative-concurrency.test.ts"
+        ],
+        "acceptance_criteria": [
+          "Launching 5+ concurrent `runFactory({ rootDir, initiativeId, vcsProvider: 'local-git' })` runs via `Promise.all` (and separate Bun child processes) on the same git repository completes without `HEAD` corruption, `.git/index.lock` failures, or dirtying the primary `rootDir` checkout.",
+          "Concurrent `ensureChangePr` calls allocate strictly unique sequential `PR-N` IDs with zero YAML overwrites or corrupted `.sdd/prs/` ledgers.",
+          "Running two processes against the exact same `initiativeId` simultaneously fails fast with a clear lease-held diagnostic (and reclaims stale locks automatically when the holder PID is dead or TTL expired).",
+          "Stage 4 task worktrees branch from and merge into their parent initiative worktree (not `rootDir`), and IMP-011 `scope-guard` reports zero false cross-initiative mutation violations.",
+          "`persistContext`, `persistPullRequest`, `saveFactoryTimeline`, `appendAudit`, and `appendFactoryRunLog` produce valid, parseable YAML/JSON/TSV under concurrent multi-process writes with zero duplicate TSV headers.",
+          "Zero external npm dependencies added; all existing single-initiative tests (`tests/vcs-pr.test.ts`, `tests/multi-initiative.test.ts`, `tests/factory.test.ts`) pass unchanged."
+        ],
+        "test_plan": [
+          "Unit tests for `withFileLock` (mutual exclusion across concurrent async/child-process contenders, stale dead-PID reclamation, TTL expiry) and `atomicWriteFileSync` + `lockedAppendLine` under 20 parallel writers.",
+          "Integration test spawning 5 concurrent `runFactory` initiatives with `vcsProvider: 'local-git'` and `worktree_isolation: true` against one real git repo, asserting primary `rootDir` stays on `main`, 5 distinct branches and unique `PR-1..PR-5` records exist, and zero files leak across initiatives.",
+          "Pause/resume test verifying an initiative worktree releases its lease on `PAUSED_AT_GATE` and cleanly reattaches on `factory resume --approve`.",
+          "Duplicate-run contention test asserting a second concurrent run for the same `initiativeId` returns a deterministic lease-conflict error rather than corrupting `context.yaml`."
+        ],
+        "doc_updates": [
+          "docs/02-architecture.md (document per-initiative worktree hierarchy and `<git-common-dir>/sdd-state/` lock layout)",
+          "docs/05-production-factory-deployment.md (add High-Concurrency Multi-PR Isolation section and `factory.initiative_worktree` config)",
+          "README.md (note concurrent multi-PR worktree safety)"
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4.5,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "initiative-worktree-and-atomic-locks",
+        "veto": true,
+        "veto_reason": "low_evidence",
+        "critique": "Skeptic did not return a structured review for this candidate; failing closed.",
+        "scores": {
+          "real_impact": 0,
+          "novelty_vs_codebase": 0,
+          "simplicity_fit": 0,
+          "pillar_alignment": 0,
+          "evidence_strength": 0
+        }
+      },
+      "blendedScores": {
+        "real_impact": 2,
+        "novelty_vs_codebase": 2,
+        "simplicity_fit": 1.8,
+        "pillar_alignment": 2,
+        "evidence_strength": 2
+      },
+      "totalScore": 9.8,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [low_evidence]: Skeptic did not return a structured review for this candidate; failing closed.",
+        "Arena score 9.8/25 below threshold 19/25",
+        "Novelty score 2/5 below minimum 3/5 (likely overlaps existing codebase)",
+        "Pillar alignment 2/5 below minimum 3/5"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Durable Factory Admission Queue with Provider Backpressure",
+        "slug": "durable-factory-admission-backpressure",
+        "scope": "framework",
+        "layer": "Loop",
+        "problem": "max_parallel_workers limits only tasks within one Factory run. Independent local runs have no global, repository, or driver-level admission control, so dozens of initiatives can simultaneously spawn full worker waves and trigger CPU, memory, token-rate, and provider ramp-limit storms. HTTP 429 is currently classified as an environment failure rather than a bounded transient condition.",
+        "evidence": "The exact `rg` command in this audit returned only src/types.ts:243 and schemas/config.schema.json:163 for max_parallel_workers, orchestrator.ts:340 for its per-run use, and adapters/factory-runners.ts:348 for Symphony max_concurrent_agents; it returned no local queue, lease, or semaphore implementation. It also returned reliability.ts:281, where `HTTP 429|rate limit` is grouped into environment failures. Noodle independently exposes max_concurrency with isolated workers and a queue. Current OpenAI guidance exposes Retry-After and exponential backoff, while Anthropic warns that bursts can trip ramp limits and recommends gradual, evenly spread traffic.",
+        "sources": [
+          "https://github.com/poteto/noodle/blob/main/docs/concepts/scheduling.md",
+          "https://developers.openai.com/api/docs/guides/rate-limits",
+          "https://platform.claude.com/docs/en/api/rate-limits",
+          "https://www.anthropic.com/research/multi-agent-research-system"
+        ],
+        "design": "Add a small filesystem-backed admission controller using atomic mkdir/open-exclusive operations, heartbeat leases, and append-only job events. Configure max_active_runs_per_repo, max_active_runs_global, max_workers_per_driver, queue_timeout_ms, lease_ttl_ms, and provider cooldown ceilings. A local run obtains a run permit before opening a PR and a driver permit before each dispatch; tickets are ordered by captured enqueue time and run ID. On 429/529/overload, honor a surfaced retry delay when available or apply bounded exponential backoff with SHA-256-seeded jitter, reduce the affected driver pool, and recover capacity gradually after successful calls. Reclaim only provably stale leases. Compile equivalent limits into Kestra/Symphony rather than creating a distributed database; cross-host coordination remains the external runner's responsibility.",
+        "files_to_touch": [
+          "src/factory/concurrency.ts",
+          "src/factory/orchestrator.ts",
+          "src/factory/drivers/index.ts",
+          "src/factory/reliability.ts",
+          "src/adapters/factory-runners.ts",
+          "src/cli.ts",
+          "src/types.ts",
+          "schemas/config.schema.json",
+          "tests/factory-concurrency.test.ts"
+        ],
+        "acceptance_criteria": [
+          "Configured global, per-repository, and per-driver limits are never exceeded across independent local processes.",
+          "Queued runs expose position, age, owner, and cancellation state without opening branches or consuming LLM budget.",
+          "429/529 overload responses trigger bounded provider cooldown and retry without consuming a Factory fix cycle.",
+          "A crashed process releases capacity after lease expiry only when heartbeat and process checks prove it stale.",
+          "Kestra and Symphony projections receive equivalent concurrency settings.",
+          "Default behavior remains backward compatible and adds no external npm dependency."
+        ],
+        "test_plan": [
+          "Launch more child-process factories than each configured limit and record the maximum simultaneous permits.",
+          "Verify FIFO admission, cancellation, queue timeout, and stale-lease recovery with a fake clock.",
+          "Use mock drivers that return 429 with and without retry metadata, followed by success; verify bounded retries and gradual capacity restoration.",
+          "Snapshot-test generated Kestra and Symphony concurrency configuration.",
+          "Run `bun run check:all && bun run secrets:check`."
+        ],
+        "doc_updates": [
+          "docs/05-production-factory-deployment.md: document sizing, queue inspection, backpressure, and external-runner ownership.",
+          "docs/02-architecture.md: distinguish run admission from per-wave task parallelism.",
+          "docs/03-pluggability-and-adapters.md: document driver cooldown and retry signaling."
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "codex-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "durable-factory-admission-backpressure",
+        "veto": true,
+        "veto_reason": "low_evidence",
+        "critique": "Skeptic did not return a structured review for this candidate; failing closed.",
+        "scores": {
+          "real_impact": 0,
+          "novelty_vs_codebase": 0,
+          "simplicity_fit": 0,
+          "pillar_alignment": 0,
+          "evidence_strength": 0
+        }
+      },
+      "blendedScores": {
+        "real_impact": 2,
+        "novelty_vs_codebase": 2,
+        "simplicity_fit": 1.6,
+        "pillar_alignment": 2,
+        "evidence_strength": 2
+      },
+      "totalScore": 9.6,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [low_evidence]: Skeptic did not return a structured review for this candidate; failing closed.",
+        "Arena score 9.6/25 below threshold 19/25",
+        "Novelty score 2/5 below minimum 3/5 (likely overlaps existing codebase)",
+        "Pillar alignment 2/5 below minimum 3/5"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Base-SHA Validated Landing Queue with Atomic Ref Updates",
+        "slug": "base-sha-validated-landing-queue",
+        "scope": "framework",
+        "layer": "Loop",
+        "problem": "Approved PRs merge immediately by checking out the base branch and invoking git merge. Concurrent mergers can race, validate against stale main, reuse locally scanned PR numbers, lose PR-record updates, or land changes that never passed checks in combination with earlier queued work.",
+        "evidence": "Command `nl -ba src/factory/vcs/index.ts | sed -n '120,450p'` observed persistPullRequest using two direct writeFileSync calls at lines 136-143, nextLocalPrId scanning max(PR-N)+1 at lines 180-195, ensureChangePr checking out branches at lines 254-267, and mergePr checking out the base branch at lines 415-424 before an immediate merge. No expected-base SHA, merge candidate, serialized landing lease, or compare-and-swap ref update is recorded. GitHub reports that its merge queue builds candidates from the latest base plus preceding queued PRs, runs required checks, removes conflicting candidates, and keeps the base branch from advancing to an unvalidated commit.",
+        "sources": [
+          "https://github.blog/engineering/engineering-principles/how-github-uses-merge-queue-to-ship-hundreds-of-changes-every-day/",
+          "https://github.blog/news-insights/product-news/github-merge-queue-is-generally-available/",
+          "https://github.blog/changelog/2022-08-18-merge-group-webhook-event-and-github-actions-workflow-trigger/",
+          "https://github.com/poteto/noodle/blob/main/docs/concepts/scheduling.md"
+        ],
+        "design": "Replace direct local merging with a per-base landing queue. At Gate 6 approval, persist immutable source_sha, approved_base_sha, approval artifact SHA, and required-check policy, then enqueue instead of checking out main. A single base-branch landing lease builds a temporary candidate worktree from the current base plus the queue head, reruns configured mechanical and runtime checks against the candidate SHA, and advances the base using `git update-ref <base> <candidate> <expected-old-base>`. If the expected base changed, rebuild and revalidate; conflicts or changed source SHAs return the PR to NEEDS_REBASE/REVIEW without touching main. Allocate local PR IDs and update PR YAML/Markdown under the same atomic VCS ledger lock. GitHub/GitLab adapters delegate to native merge queues/trains when configured and mirror provider state; local-git and MCP retain the deterministic fallback.",
+        "files_to_touch": [
+          "src/factory/merge-queue.ts",
+          "src/factory/vcs/index.ts",
+          "src/factory/orchestrator.ts",
+          "src/factory/reliability.ts",
+          "src/cli.ts",
+          "src/types.ts",
+          "schemas/config.schema.json",
+          "tests/factory-merge-queue.test.ts",
+          "tests/vcs-pr.test.ts"
+        ],
+        "acceptance_criteria": [
+          "Only one landing operation may advance a given base ref at a time.",
+          "A PR lands only after checks pass on a candidate containing the latest base and every queued predecessor.",
+          "Base movement between validation and landing causes compare-and-swap failure, rebuild, and revalidation rather than an unsafe merge.",
+          "Source-SHA changes invalidate prior approval and remove the stale candidate from the queue.",
+          "Concurrent local PR creation produces unique IDs and parseable, lossless PR records.",
+          "Conflicts leave main unchanged and produce an actionable NEEDS_REBASE/REVIEW state.",
+          "Core retains zero external npm dependencies."
+        ],
+        "test_plan": [
+          "Queue multiple PRs against one base and assert serialized candidate construction and deterministic landing order.",
+          "Advance the base between validation and update-ref; verify CAS rejection and successful revalidation.",
+          "Create a semantic test failure that appears only when two queued PRs are combined and verify neither unsafe candidate lands.",
+          "Race PR creation from separate processes and assert unique IDs and complete comments/approvals.",
+          "Inject conflicts, source amendments, and process death during landing; verify recovery leaves the base ref valid.",
+          "Run `bun run check:all && bun run secrets:check`."
+        ],
+        "doc_updates": [
+          "docs/02-architecture.md: add landing-queue lifecycle and SHA-bound approval model.",
+          "docs/05-production-factory-deployment.md: document queue operations, conflict recovery, and provider delegation.",
+          "docs/03-pluggability-and-adapters.md: add VCS merge-queue capability semantics."
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "codex-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "base-sha-validated-landing-queue",
+        "veto": true,
+        "veto_reason": "low_evidence",
+        "critique": "Skeptic did not return a structured review for this candidate; failing closed.",
+        "scores": {
+          "real_impact": 0,
+          "novelty_vs_codebase": 0,
+          "simplicity_fit": 0,
+          "pillar_alignment": 0,
+          "evidence_strength": 0
+        }
+      },
+      "blendedScores": {
+        "real_impact": 2,
+        "novelty_vs_codebase": 2,
+        "simplicity_fit": 1.6,
+        "pillar_alignment": 2,
+        "evidence_strength": 2
+      },
+      "totalScore": 9.6,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [low_evidence]: Skeptic did not return a structured review for this candidate; failing closed.",
+        "Arena score 9.6/25 below threshold 19/25",
+        "Novelty score 2/5 below minimum 3/5 (likely overlaps existing codebase)",
+        "Pillar alignment 2/5 below minimum 3/5"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Serialized PR Merge Queue with Transient-Worktree Base-SHA Revalidation",
+        "slug": "serialized-pr-merge-queue-revalidation",
+        "scope": "framework",
+        "layer": "Loop",
+        "problem": "When multiple PRs pass Stage 5 review and Stage 6 verification against `main@A` and finish concurrently, `LocalGitVcsAdapter.mergePr` (`src/factory/vcs/index.ts:403-481`), `GitHubCliVcsAdapter.mergePr` (`lines 557-576`), and `orchestrator.ts:864-900` merge each branch directly onto `base_branch` with zero serialization, zero check that `base_branch` has not advanced since verification, and zero re-verification of the combined tree. Under high PR concurrency this causes three severe failure modes: (1) non-atomic `git checkout main && git merge` races on `rootDir`, (2) merge storms where an unhandled conflict leaves partial state or aborts the run without structured routing, and (3) the 'green alone, red together' semantic conflict bug where PR #2 merges textually cleanly after PR #1 changed a schema/function signature, silently breaking `main` despite stale Stage 5/6 approvals.",
+        "evidence": "Verified directly in `src/factory/vcs/index.ts:403-481` (mutates `rootDir` with `git checkout base_branch` + `git merge`, no lock, no `base_sha` drift check, no post-merge test gate) and `src/factory/orchestrator.ts:864-900` (direct `vcs.mergePr` call on `DONE`). Directly solves Area 3 of `improvements/inbox/001-high-concurrency-multi-pr-load-concurrency-architecture-.md`. Matches proven production merge-queue architectures (`poteto/noodle` serialized merge queue, Bors/GitHub Merge Queue transient-merge testing before advancing `main`) while leveraging SDD Forge's existing deterministic `src/tools-runner.ts` (`test_runner`) and `src/gatekeeper.ts` at $0.00 LLM cost.",
+        "sources": [
+          "improvements/inbox/001-high-concurrency-multi-pr-load-concurrency-architecture-.md",
+          "https://github.com/poteto/noodle",
+          "src/factory/vcs/index.ts",
+          "src/factory/orchestrator.ts",
+          "src/tools-runner.ts",
+          "src/gatekeeper.ts"
+        ],
+        "design": "Add a zero-dependency serialized landing queue (`src/factory/merge-queue.ts`) wired into `vcs/index.ts`, `orchestrator.ts`, and `cli.ts`:\n1. **Base-SHA Verification Stamping (`src/types.ts`, `src/factory/orchestrator.ts`)**: Record `verified_base_sha` (the `git rev-parse <base_branch>` SHA at the time Stage 5/6 passed) on `PullRequestRecord` and `context.yaml#pull_request`.\n2. **Persistent FIFO Merge Queue (`src/factory/merge-queue.ts`)**: Store queue entries in `<git-common-dir>/sdd-state/merge-queue.json` (protected by advisory lock + atomic rename from `src/factory/concurrency.ts`). Entry states: `queued | validating | merged | conflict | failed_revalidation | cancelled`. Opt-in via `factory.vcs.merge_queue: { enabled: boolean, mode?: 'local' | 'provider-native', revalidate_on_base_drift?: boolean, auto_drain?: boolean }` (default `enabled: false` for backward compatibility; when `mode: 'provider-native'` on `github`/`gitlab`, delegates to `gh pr merge --auto` / GitLab merge train).\n3. **Serialized Transient-Worktree Revalidation (`drainMergeQueue`)**: Acquires `<git-common-dir>/sdd-state/locks/merge-queue.lock` and processes entries one by one inside a fresh detached worktree at the live tip of `base_branch` (`git worktree add --detach <tmp> <base_branch>`):\n   - Merges (respecting `merge_strategy`: `merge | squash | ff-only`) `pr.branch` into the detached tip worktree without touching `rootDir`.\n   - **Textual conflict**: Aborts cleanly, marks entry `conflict` with exact conflicted file paths, posts a structured PR comment (`verdict: FAIL`, stage `merge_queue`), and continues draining unaffected PRs.\n   - **Base-SHA drift revalidation ($0.00 deterministic gate)**: If `liveBaseSha !== pr.verified_base_sha` and `revalidate_on_base_drift !== false`, executes deterministic checks inside the transient merged worktree: `.sdd/tools.yaml#capabilities.test_runner` (via `runToolCapability`), `evaluateStageGate(mergedProj, 'review')`, and `validateOdpsFile` when `odps.yaml` exists. If `liveBaseSha === pr.verified_base_sha`, fast-paths without redundant test execution.\n   - **Semantic conflict (revalidation fails)**: Marks entry `failed_revalidation`, leaves `base_branch` 100% green, records exact failing check/test output as a PR comment, and advances to the next queued PR.\n   - **Atomic Compare-and-Swap Ref Landing**: When green, commits/tags the merged commit SHA and updates `refs/heads/<base_branch>` atomically via `git update-ref refs/heads/<base_branch> <newSha> <expectedBaseSha>` (retrying cleanly if an external push moved `base_branch` concurrently), updates PR ledger to `merged`, and tears down the transient worktree.\n4. **CLI & Orchestrator Integration (`src/cli.ts`, `src/factory/orchestrator.ts`)**: When `merge_queue.enabled` is true, `orchestrator.ts` enqueues the approved PR at `DONE` (and optionally runs `drainMergeQueue` if `auto_drain !== false`). Expose `bun src/cli.ts pr queue [list | enqueue <pr-id> | drain [--once] | retry <pr-id> | cancel <pr-id>]`.",
+        "files_to_touch": [
+          "src/factory/merge-queue.ts",
+          "src/factory/vcs/index.ts",
+          "src/factory/orchestrator.ts",
+          "src/cli.ts",
+          "src/types.ts",
+          "tests/merge-queue.test.ts"
+        ],
+        "acceptance_criteria": [
+          "Enqueuing 5+ approved PRs concurrently lands them strictly serially via transient detached worktrees without running `git checkout` on `rootDir`.",
+          "When `base_branch` has NOT moved since `verified_base_sha`, the queue fast-paths landing without re-running `test_runner`.",
+          "When PR #1 advances `base_branch`, PR #2 automatically triggers transient-worktree revalidation against the combined `main + PR #1 + PR #2` tree before updating `base_branch`.",
+          "A semantic conflict (PR #1 and PR #2 merge textually cleanly, but combined tests fail) is rejected with `failed_revalidation`, leaves `base_branch` untouched at PR #1's commit, posts failure evidence to PR #2, and still lands a subsequent valid PR #3.",
+          "A textual merge conflict marks only the conflicting PR as `conflict` with conflicted file paths, posts a PR comment, and does not block subsequent queued PRs.",
+          "`git update-ref` compare-and-swap prevents silent clobbering if an external commit updates `base_branch` mid-validation; zero external npm dependencies added."
+        ],
+        "test_plan": [
+          "Fast-path test: single PR with matching `verified_base_sha` lands via transient worktree and compare-and-swap ref update without re-running `test_runner`.",
+          "Semantic conflict ('green alone, red together') test: PR #1 renames an exported symbol in `src/lib.ts`; PR #2 (branched from old `main`) imports the old symbol in `src/consumer.ts`. Both pass alone, merge cleanly in Git, and `drainMergeQueue` lands PR #1, catches PR #2's broken test in the combined worktree, rejects PR #2 (`failed_revalidation`), keeps `main` green, and lands PR #3.",
+          "Textual conflict isolation test: two PRs editing the same line -> PR #1 lands, PR #2 marked `conflict` with file evidence, PR #3 lands cleanly.",
+          "Concurrent `drainMergeQueue` invocation test confirming lock serialization + compare-and-swap safety with zero lost commits."
+        ],
+        "doc_updates": [
+          "docs/05-production-factory-deployment.md (document `factory.vcs.merge_queue` config, `pr queue` CLI, and local vs GitHub/GitLab native merge-queue modes)",
+          "docs/03-pluggability-and-adapters.md (document `verified_base_sha` and VCS merge-queue seam)"
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "serialized-pr-merge-queue-revalidation",
+        "veto": true,
+        "veto_reason": "low_evidence",
+        "critique": "Skeptic did not return a structured review for this candidate; failing closed.",
+        "scores": {
+          "real_impact": 0,
+          "novelty_vs_codebase": 0,
+          "simplicity_fit": 0,
+          "pillar_alignment": 0,
+          "evidence_strength": 0
+        }
+      },
+      "blendedScores": {
+        "real_impact": 2,
+        "novelty_vs_codebase": 2,
+        "simplicity_fit": 1.6,
+        "pillar_alignment": 2,
+        "evidence_strength": 2
+      },
+      "totalScore": 9.6,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [low_evidence]: Skeptic did not return a structured review for this candidate; failing closed.",
+        "Arena score 9.6/25 below threshold 19/25",
+        "Novelty score 2/5 below minimum 3/5 (likely overlaps existing codebase)",
+        "Pillar alignment 2/5 below minimum 3/5"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Cross-Process Worker Slot Leases, Adaptive 429 Backpressure & Multi-PR Batch Dispatcher",
+        "slug": "multi-pr-slot-leases-429-backpressure",
+        "scope": "framework",
+        "layer": "Loop",
+        "problem": "Today `factory.max_parallel_workers` (`src/factory/orchestrator.ts:340`) only limits Stage 4 task fan-out inside a single `runFactory()` process. When dozens of PRs/initiatives are triggered concurrently (across one repo or multiple `data-products/*` via CLI scripts, webhooks, or Kestra), SDD Forge has: (1) zero cross-process concurrency cap, spawning `N_initiatives * max_parallel_workers` simultaneous LLM CLIs and test suites that exhaust CPU/RAM and trigger LLM/VCS rate-limit storms; (2) zero rate-limit retry or cross-worker cooldown — `classifyWorkerFailure` (`src/factory/reliability.ts:281`) treats any `HTTP 429` / `rate limit` immediately as a fatal `ENVIRONMENT_FAILURE` aborting the run; and (3) unbounded Kestra runner emission (`src/adapters/factory-runners.ts:50-150` emits `.kestra/sdd-factory.yaml` with no `concurrency:` limit/queue policy) and no native local batch queue CLI for draining N pending initiatives cleanly.",
+        "evidence": "Verified in `src/factory/orchestrator.ts:340,1671-1696`, `src/factory/drivers/index.ts:168-310`, `src/factory/reliability.ts:271-288`, and `src/adapters/factory-runners.ts:50-150,317-358`. Directly addresses Area 2 of `improvements/inbox/001-high-concurrency-multi-pr-load-concurrency-architecture-.md`. Externally validated by OpenAI Symphony's bounded global concurrency + rate-limit backoff control plane, `poteto/noodle`'s `max_concurrency` scheduler, and Kestra's `concurrency: { limit, behavior: QUEUE }` spec (noting Kestra holds flow concurrency slots across `PAUSED` human-gate executions, making active-execution worker slot leases essential so human-paused PRs never starve active workers).",
+        "sources": [
+          "improvements/inbox/001-high-concurrency-multi-pr-load-concurrency-architecture-.md",
+          "https://github.com/openai/symphony",
+          "https://github.com/poteto/noodle",
+          "https://kestra.io/docs/workflow-components/concurrency",
+          "src/factory/drivers/index.ts",
+          "src/factory/reliability.ts",
+          "src/adapters/factory-runners.ts"
+        ],
+        "design": "Add zero-dependency cross-process slot leases, provider-aware 429 cooldown/retry, a local multi-PR batch dispatcher, and runner concurrency compilation:\n1. **Cross-Process Slot Pool (`src/factory/concurrency.ts` / `src/factory/dispatcher.ts`)**: Implement `acquireWorkerSlot(poolDir, maxSlots, opts)` backed by `slot-0.lock .. slot-(N-1).lock` using `O_CREAT|O_EXCL` + PID/TTL stale reclamation. Enforce two orthogonal bounds configured under `factory.concurrency` (`src/types.ts`):\n   - `max_concurrent_initiatives` (per-repo cap on actively executing PRs, default `2`; released immediately whenever an initiative parks at `PAUSED_AT_GATE` so human-waiting PRs consume zero active slots),\n   - `max_global_llm_workers` (shared across repos/processes in `SDD_STATE_DIR` or `~/.sdd/runtime/slots/<driverId>/`, capping simultaneous LLM CLI subprocesses so 20 PRs never spawn 60 CLI calls at once).\n2. **Provider-Aware Adaptive 429 Backpressure & Jittered Retry (`src/factory/drivers/index.ts`)**: Wrap live `WorkerDriver.dispatch` calls with a thin `dispatchWithBackpressure` helper:\n   - Detects transient rate-limit / overload signatures (`HTTP 429`, `rate limit`, `overloaded`, `Retry-After`) while NEVER retrying auth errors (`401`/`403`), timeouts, or code defects.\n   - Writes a shared atomic cooldown marker (`<stateDir>/cooldown-<driverId>.json` with `until_epoch_ms`) so sibling concurrent workers pause before dispatching instead of thundering-herding a rate-limited provider.\n   - Performs bounded exponential backoff with jitter (`max_retries: 3`, `base_delay_ms: 2000`, `max_delay_ms: 60000`) strictly bounded by remaining `maxWallMs` and IMP-012 budgets, logging every backoff event to `timeline` and audit trail.\n3. **Multi-PR Batch Dispatcher & CLI (`src/factory/dispatcher.ts`, `src/cli.ts`)**: Add `runFactoryBatch(entries, { maxConcurrentInitiatives, maxGlobalWorkers, ... })` and `bun src/cli.ts factory batch [--initiatives a,b,c | --all-pending] [--max-concurrent N] [--drain-queue] [--root <dir>]` that queues arbitrary numbers of PRs/initiatives (single repo or across discovered `data-products/*`), dispatches up to `max_concurrent_initiatives` in parallel with backpressure, reports a live summary table (`DONE | PAUSED_AT_GATE | BLOCKED | QUEUED`), and drains cleanly on `SIGINT`.\n4. **Kestra & Symphony Concurrency Compilation (`src/adapters/factory-runners.ts`)**: Emit Kestra's `concurrency: { limit: <configured>, behavior: QUEUE }` block (only when `factory.concurrency.kestra_max_concurrent` is configured, with an inline comment warning that Kestra `PAUSED` gates hold flow slots so active-worker throttling is enforced by SDD slot leases), and wire `factory.concurrency.max_concurrent_initiatives` + `backoff_max_ms` into Symphony's `WORKFLOW.md` (`agent.max_concurrent_agents`, `agent.max_retry_backoff_ms`).",
+        "files_to_touch": [
+          "src/factory/dispatcher.ts",
+          "src/factory/drivers/index.ts",
+          "src/factory/orchestrator.ts",
+          "src/adapters/factory-runners.ts",
+          "src/cli.ts",
+          "src/types.ts",
+          "tests/factory-concurrency-backpressure.test.ts"
+        ],
+        "acceptance_criteria": [
+          "Submitting 10 initiatives via `runFactoryBatch` (or 10 independent processes) with `max_concurrent_initiatives: 2` and `max_global_llm_workers: 3` never exceeds 2 active initiatives or 3 simultaneous `WorkerDriver.dispatch` invocations at any instant.",
+          "An initiative that enters `PAUSED_AT_GATE` releases its active concurrency slot immediately so queued initiatives proceed without starvation.",
+          "A simulated `HTTP 429` with `Retry-After` triggers bounded jittered retry + shared provider cooldown across concurrent workers, succeeds upon recovery without tripping `ENVIRONMENT_FAILURE`, and does NOT retry `HTTP 401`/`403` or `defect` failures.",
+          "Backoff sleeps strictly respect `maxWallMs` and terminate with `BUDGET_EXCEEDED` / `ENVIRONMENT_FAILURE` when retry attempts or wall-time are exhausted.",
+          "`bun src/cli.ts compile --factory-runner kestra,symphony` emits valid Kestra `concurrency: { limit, behavior: QUEUE }` (when configured) and Symphony `max_concurrent_agents` / `max_retry_backoff_ms` reflecting `factory.concurrency`.",
+          "Zero external npm dependencies added; default behavior for single-run `factory run` remains backward-compatible."
+        ],
+        "test_plan": [
+          "Concurrency-bound test: submit 8 mock initiatives via `runFactoryBatch` with `maxConcurrentInitiatives: 2` and `maxGlobalLlmWorkers: 3`, instrument peak simultaneous active initiatives and active driver dispatches, and assert `peakInitiatives <= 2` and `peakWorkers <= 3` while all 8 reach `DONE`.",
+          "Cross-process slot test: spawn 4 Bun child processes competing for a 2-slot pool and verify max simultaneous holders <= 2 plus automatic stale-PID slot recovery.",
+          "429 backpressure & cooldown test: mock driver returns `HTTP 429 Retry-After: 0.05` on first call and succeeds on retry; verify shared cooldown file delays sibling worker, retry recovers to `DONE`, and `HTTP 401` fails immediately on attempt 1 without retry.",
+          "Runner adapter test: assert `compileFactoryRunner` emits expected Kestra `concurrency` block and Symphony `max_concurrent_agents` / `max_retry_backoff_ms` values."
+        ],
+        "doc_updates": [
+          "docs/05-production-factory-deployment.md (add Concurrency Control, 429 Backpressure, `factory batch`, and Kestra `PAUSED` slot caveat)",
+          "docs/03-pluggability-and-adapters.md (document `factory.concurrency` config schema for local, Kestra, and Symphony runners)"
+        ],
+        "scores": {
+          "real_impact": 4.5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4.5,
+          "pillar_alignment": 5,
+          "evidence_strength": 4.5
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "multi-pr-slot-leases-429-backpressure",
+        "veto": true,
+        "veto_reason": "low_evidence",
+        "critique": "Skeptic did not return a structured review for this candidate; failing closed.",
+        "scores": {
+          "real_impact": 0,
+          "novelty_vs_codebase": 0,
+          "simplicity_fit": 0,
+          "pillar_alignment": 0,
+          "evidence_strength": 0
+        }
+      },
+      "blendedScores": {
+        "real_impact": 1.8,
+        "novelty_vs_codebase": 2,
+        "simplicity_fit": 1.8,
+        "pillar_alignment": 2,
+        "evidence_strength": 1.8
+      },
+      "totalScore": 9.4,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [low_evidence]: Skeptic did not return a structured review for this candidate; failing closed.",
+        "Arena score 9.4/25 below threshold 19/25",
+        "Novelty score 2/5 below minimum 3/5 (likely overlaps existing codebase)",
+        "Pillar alignment 2/5 below minimum 3/5"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Whole-Run Git Worktree Isolation with Crash-Safe State",
+        "slug": "whole-run-worktree-isolation",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "Only Stage 4 task workers receive worktrees. PR creation, Stages 0-3/5/6, stage commits, task integration, and final merge still mutate the caller's checkout. Concurrent initiatives can therefore race on HEAD, the Git index, stashes, context files, and audit projections. The existing concurrency test disables worktree isolation and does not exercise real Git contention.",
+        "evidence": "Command `rg -n \"createTaskWorktree|stash|mergeTaskWorktree|checkout.*, branch|checkout.*, pr.base_branch|nextLocalPrId|writeFileSync\\\\(fullPath|appendFileSync\\\\(fullPath|max_parallel_workers|max_concurrent_agents|queue|lease|semaphore|retry-after|HTTP 429\" src/factory src/adapters/factory-runners.ts src/types.ts schemas/config.schema.json tests/multi-initiative.test.ts` observed: worktrees are created only at orchestrator.ts:1860; worktree.ts:110-161 stashes, merges, and pops against rootDir; vcs/index.ts:260/264/419 checks out change and base branches in rootDir; state-machine.ts:14 overwrites context directly; reliability.ts:1112-1129 races header creation and append; and tests/multi-initiative.test.ts:21 explicitly sets worktree_isolation=false. Command `nl -ba src/factory/worktree.ts | sed -n '30,180p'` confirmed mergeTaskWorktree performs git stash and git merge in the parent checkout.",
+        "sources": [
+          "https://github.com/poteto/noodle/blob/main/docs/concepts/scheduling.md",
+          "https://www.anthropic.com/research/building-c-compiler",
+          "https://git-scm.com/docs/git-worktree",
+          "https://github.com/poteto/noodle/blob/main/CHANGELOG.md"
+        ],
+        "design": "Add a zero-dependency run-workspace controller. Before ensureChangePr or any agent dispatch, acquire an initiative lease and create/reuse one persistent worktree for the initiative branch. Run every stage, VCS commit, context mutation, review, and verification inside that worktree; Stage 4 task worktrees branch from and merge into the run worktree, never the user's checkout. Store the resumable registry and immutable per-run events under the Git common directory so all linked worktrees share it. Use same-directory temporary files plus fs.renameSync for context, PR, and timeline checkpoints; project the shared factory-runs.tsv under a short repository projection lock. Paused runs retain their worktree, terminal runs clean it after verifying a clean committed state, and stale leases are reconciled from PID, heartbeat, branch, and worktree metadata.",
+        "files_to_touch": [
+          "src/factory/run-workspace.ts",
+          "src/factory/worktree.ts",
+          "src/factory/orchestrator.ts",
+          "src/factory/vcs/index.ts",
+          "src/factory/state-machine.ts",
+          "src/factory/reliability.ts",
+          "src/types.ts",
+          "schemas/config.schema.json",
+          "tests/factory-run-isolation.test.ts"
+        ],
+        "acceptance_criteria": [
+          "Two real local-git initiatives can execute concurrently without changing the caller checkout's HEAD, index, stash list, or tracked files.",
+          "Stages 0-6 and all stage commits execute in the initiative worktree; task branches merge only into that worktree.",
+          "A second run for the same initiative is queued or rejected with the owning run ID instead of concurrently overwriting its context.",
+          "Context, PR, and timeline checkpoints are atomic and remain parseable after injected process termination.",
+          "Paused runs resume in the same registered worktree; terminal cleanup never deletes a dirty or uncommitted workspace.",
+          "Core retains zero external npm dependencies."
+        ],
+        "test_plan": [
+          "Run two local-git factories in separate Bun processes against one repository and assert distinct worktrees, branches, PR records, and clean root HEAD/index.",
+          "Race two starts for one initiative and verify exactly one lease owner.",
+          "Inject failures before and after atomic rename, then verify recovery selects a complete checkpoint.",
+          "Exercise pause/resume and stale-process reconciliation.",
+          "Run `bun run check:all && bun run secrets:check`."
+        ],
+        "doc_updates": [
+          "docs/02-architecture.md: document the run workspace and control-plane boundaries.",
+          "docs/05-production-factory-deployment.md: document leases, recovery, retained worktrees, and cleanup.",
+          "README.md: clarify that worktree isolation covers the complete Factory lifecycle."
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 3,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "codex-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "whole-run-worktree-isolation",
+        "veto": true,
+        "veto_reason": "low_evidence",
+        "critique": "Skeptic did not return a structured review for this candidate; failing closed.",
+        "scores": {
+          "real_impact": 0,
+          "novelty_vs_codebase": 0,
+          "simplicity_fit": 0,
+          "pillar_alignment": 0,
+          "evidence_strength": 0
+        }
+      },
+      "blendedScores": {
+        "real_impact": 2,
+        "novelty_vs_codebase": 2,
+        "simplicity_fit": 1.2,
+        "pillar_alignment": 2,
+        "evidence_strength": 2
+      },
+      "totalScore": 9.2,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [low_evidence]: Skeptic did not return a structured review for this candidate; failing closed.",
+        "Arena score 9.2/25 below threshold 19/25",
+        "Novelty score 2/5 below minimum 3/5 (likely overlaps existing codebase)",
+        "Pillar alignment 2/5 below minimum 3/5"
+      ]
+    }
+  ]
+}

@@ -2,7 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { callMcpToolSync, type McpServerSpec } from "../../mcp-client.ts";
 import { installGitPreCommitHook, scanStagedSecrets } from "../../secret-scanner.ts";
-import type { PullRequestComment, PullRequestRecord, VcsConfig, VcsProviderId } from "../../types.ts";
+import type {
+  PullRequestComment,
+  PullRequestRecord,
+  VcsConfig,
+  VcsProviderId,
+  VerificationAttestation,
+} from "../../types.ts";
+import { atomicWriteFileSync, resolveRepoStateDir, withFileLockSync } from "../concurrency.ts";
 
 export interface VcsAdapter {
   id: VcsProviderId;
@@ -133,14 +140,97 @@ export function formatPullRequestMarkdown(pr: PullRequestRecord, rootDir?: strin
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-function persistPullRequest(rootDir: string, pr: PullRequestRecord, config?: VcsConfig): void {
+export function persistPullRequest(rootDir: string, pr: PullRequestRecord, config?: VcsConfig): void {
   const dir = getPrsDir(rootDir, config);
   fs.mkdirSync(dir, { recursive: true });
   pr.updated_at = new Date().toISOString();
   const yamlPath = path.join(dir, `${pr.id}.yaml`);
   const mdPath = path.join(dir, `${pr.id}.md`);
-  fs.writeFileSync(yamlPath, Bun.YAML.stringify(pr, null, 2), "utf8");
-  fs.writeFileSync(mdPath, formatPullRequestMarkdown(pr, rootDir), "utf8");
+  atomicWriteFileSync(yamlPath, Bun.YAML.stringify(pr, null, 2));
+  atomicWriteFileSync(mdPath, formatPullRequestMarkdown(pr, rootDir));
+}
+
+export function stampVerificationAttestation(
+  rootDir: string,
+  pr: PullRequestRecord,
+  attestation: VerificationAttestation,
+  config?: VcsConfig,
+): PullRequestRecord {
+  const latest = readPullRequest(rootDir, pr.id, config?.prs_dir) ?? pr;
+  latest.verification_attestation = attestation;
+  persistPullRequest(rootDir, latest, config);
+  return latest;
+}
+
+/**
+ * Validates head/base-bound verification attestation and Data Product `NO_UNDO`
+ * irreversibility protection BEFORE landing a PR.
+ */
+export function validateVerificationAttestationForMerge(
+  rootDir: string,
+  pr: PullRequestRecord,
+  opts: { actor: string; requireAttestation?: boolean },
+): { ok: boolean; reason?: string } {
+  const att = pr.verification_attestation;
+  if (!att) {
+    if (opts.requireAttestation) {
+      return {
+        ok: false,
+        reason: `PR ${pr.id} cannot land: missing head-bound verification attestation (Stage 5/6 PASS required).`,
+      };
+    }
+    return { ok: true };
+  }
+  if (att.verdict !== "PASS") {
+    return {
+      ok: false,
+      reason: `PR ${pr.id} cannot land: verification attestation verdict is '${att.verdict}' (expected 'PASS').`,
+    };
+  }
+  // Verify branch HEAD has not drifted since verification was stamped
+  const branchHead = runGit(["rev-parse", pr.branch], rootDir);
+  if (branchHead.ok && branchHead.stdout && att.head_sha && branchHead.stdout !== att.head_sha) {
+    return {
+      ok: false,
+      reason: `PR ${pr.id} verification attestation is stale: verified head_sha=${att.head_sha.slice(0, 8)} != current ${pr.branch}=${branchHead.stdout.slice(0, 8)}. Re-verify before landing.`,
+    };
+  }
+  // Data Product irreversibility guard: NO_UNDO diffs (DDL/PII/ODPS) require explicit human Gate 6 sign-off
+  if (att.undo_tier === "NO_UNDO") {
+    const isAutonomousActor = /^autonomous(?:[:\-]factory)?$/i.test(opts.actor.trim());
+    const hasHumanGate6Approval = (pr.approvals ?? []).some(
+      (a) => a.gate_id === "gate_6_promote" && !/^autonomous(?:[:\-]factory)?$/i.test(a.actor.trim()),
+    );
+    if (isAutonomousActor && !hasHumanGate6Approval) {
+      return {
+        ok: false,
+        reason: `PR ${pr.id} contains NO_UNDO changes (DDL/PII/ODPS contract) and cannot auto-merge under actor '${opts.actor}' without explicit human Gate 6 approval.`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+export function buildProviderMergeCommand(
+  provider: "github" | "gitlab",
+  branch: string,
+  config?: VcsConfig,
+): string[] {
+  const useProviderQueue = config?.merge_queue?.mode === "provider-native";
+  if (provider === "github") {
+    const stratFlag =
+      config?.merge_strategy === "squash"
+        ? "--squash"
+        : config?.merge_strategy === "ff-only"
+          ? "--rebase"
+          : "--merge";
+    return useProviderQueue
+      ? ["gh", "pr", "merge", branch, stratFlag, "--auto"]
+      : ["gh", "pr", "merge", branch, stratFlag];
+  }
+  return useProviderQueue
+    ? ["glab", "mr", "merge", branch, "--auto-merge", "--yes"]
+    : ["glab", "mr", "merge", branch, "--yes"];
 }
 
 function ensureGitRepoReady(rootDir: string, config: VcsConfig): { isGit: boolean; baseBranch: string } {
@@ -178,20 +268,42 @@ function ensureGitRepoReady(rootDir: string, config: VcsConfig): { isGit: boolea
 }
 
 function nextLocalPrId(rootDir: string, prsDirRel: string, baseBranch: string): string {
-  let maxNum = 0;
-  for (const pr of listPullRequests(rootDir, prsDirRel)) {
-    const m = /^PR-(\d+)$/.exec(pr.id);
-    if (m) maxNum = Math.max(maxNum, Number(m[1]));
-  }
-  // Also scan baseBranch tree in case merged PRs exist there
-  const lsBase = runGit(["ls-tree", "--name-only", baseBranch, prsDirRel], rootDir);
-  if (lsBase.ok && lsBase.stdout) {
-    for (const line of lsBase.stdout.split("\n")) {
-      const m = /PR-(\d+)\.yaml$/.exec(line.trim());
-      if (m) maxNum = Math.max(maxNum, Number(m[1]));
-    }
-  }
-  return `PR-${maxNum + 1}`;
+  const stateDir = resolveRepoStateDir(rootDir);
+  const lockPath = path.join(stateDir, "locks", "prs.lock");
+  const seqPath = path.join(stateDir, "pr-seq.json");
+
+  return withFileLockSync(
+    lockPath,
+    () => {
+      let maxNum = 0;
+      if (fs.existsSync(seqPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(seqPath, "utf8")) as { last?: number };
+          if (typeof parsed.last === "number" && Number.isFinite(parsed.last)) {
+            maxNum = Math.max(maxNum, Math.floor(parsed.last));
+          }
+        } catch {
+          // Re-seed from existing files
+        }
+      }
+      for (const pr of listPullRequests(rootDir, prsDirRel)) {
+        const m = /^PR-(\d+)$/.exec(pr.id);
+        if (m) maxNum = Math.max(maxNum, Number(m[1]));
+      }
+      // Also scan baseBranch tree in case merged PRs exist there
+      const lsBase = runGit(["ls-tree", "--name-only", baseBranch, prsDirRel], rootDir);
+      if (lsBase.ok && lsBase.stdout) {
+        for (const line of lsBase.stdout.split("\n")) {
+          const m = /PR-(\d+)\.yaml$/.exec(line.trim());
+          if (m) maxNum = Math.max(maxNum, Number(m[1]));
+        }
+      }
+      const next = maxNum + 1;
+      atomicWriteFileSync(seqPath, JSON.stringify({ last: next, updated_at: new Date().toISOString() }, null, 2));
+      return `PR-${next}`;
+    },
+    { owner: "pr-id-alloc", ttlMs: 15_000, timeoutMs: 10_000 },
+  );
 }
 
 export class DisabledVcsAdapter implements VcsAdapter {
@@ -412,52 +524,196 @@ export class LocalGitVcsAdapter implements VcsAdapter {
     const isGit = runGit(["rev-parse", "--is-inside-work-tree"], opts.rootDir).ok;
     let mergeSha: string | null = null;
 
+    const attCheck = validateVerificationAttestationForMerge(opts.rootDir, pr, {
+      actor: opts.actor,
+      requireAttestation: this.config.merge_queue?.require_attestation,
+    });
+    if (!attCheck.ok) {
+      throw new Error(attCheck.reason ?? `Verification attestation failed for ${pr.id}`);
+    }
+
     if (isGit) {
-      // Ensure any final artifacts on the change branch are committed before switching
+      // Ensure any final PR ledger metadata on the change branch is committed before merging
       this.commitStage({ rootDir: opts.rootDir, pr, stage: "finalize", message: `finalize ${pr.id} before merge` });
+    }
 
-      const coBase = runGit(["checkout", pr.base_branch], opts.rootDir);
-      if (!coBase.ok) {
-        throw new Error(`Failed to checkout base branch '${pr.base_branch}' for merge: ${coBase.stderr}`);
+    if (isGit) {
+      const stateDir = resolveRepoStateDir(opts.rootDir);
+      const mergeLock = path.join(stateDir, "locks", "merge.lock");
+      const mergeOutcome = withFileLockSync(
+        mergeLock,
+        () => {
+          let mergeCwd = opts.rootDir;
+          const coBase = runGit(["checkout", pr.base_branch], mergeCwd);
+          if (!coBase.ok) {
+            // If `opts.rootDir` is a linked initiative worktree and `base_branch` is already checked out
+            // in the primary repo worktree, perform the serialized merge inside that owning worktree.
+            const alreadyCheckedOut = coBase.stderr.match(/already (?:used by worktree|checked out) at ['"]([^'"]+)['"]/i);
+            if (alreadyCheckedOut?.[1] && fs.existsSync(alreadyCheckedOut[1])) {
+              mergeCwd = alreadyCheckedOut[1];
+            } else {
+              throw new Error(`Failed to checkout base branch '${pr.base_branch}' for merge: ${coBase.stderr}`);
+            }
+          }
+
+          // Clear stale untracked `.sdd/` seed files in mergeCwd that are tracked on pr.branch
+          // (e.g., `.sdd/initiatives/<id>/context.yaml` initialized before branching) so git merge won't abort.
+          const untrackedRes = runGit(["ls-files", "--others", "--exclude-standard"], mergeCwd);
+          if (untrackedRes.ok && untrackedRes.stdout) {
+            const branchTreeRes = runGit(["ls-tree", "-r", "--name-only", pr.branch], mergeCwd);
+            const branchFiles = new Set(
+              (branchTreeRes.ok ? branchTreeRes.stdout : "")
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .filter(Boolean),
+            );
+            for (const rel of untrackedRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+              if (rel.startsWith(".sdd/") && branchFiles.has(rel)) {
+                const full = path.join(mergeCwd, rel);
+                if (fs.existsSync(full)) fs.rmSync(full, { force: true });
+              }
+            }
+          }
+
+          const strategy = this.config.merge_strategy ?? "merge";
+          if (strategy === "squash") {
+            const sq = runGit(["merge", "--squash", pr.branch], mergeCwd);
+            if (!sq.ok) {
+              runGit(["merge", "--abort"], mergeCwd);
+              throw new Error(`Squash merge conflict for ${pr.id} (${pr.branch} -> ${pr.base_branch}): ${sq.stderr}`);
+            }
+            const sqStatus = runGit(["status", "--porcelain"], mergeCwd);
+            if (sqStatus.stdout) {
+              const cm = runGit(
+                [...GIT_AUTHOR_FLAGS, "commit", "-m", `Merge ${pr.id} (squash): ${pr.title} (${pr.branch})`],
+                mergeCwd,
+              );
+              if (!cm.ok) throw new Error(`Squash commit failed for ${pr.id}: ${cm.stderr}`);
+            }
+          } else if (strategy === "ff-only") {
+            const ff = runGit(["merge", "--ff-only", pr.branch], mergeCwd);
+            if (!ff.ok) throw new Error(`Fast-forward merge failed for ${pr.id}: ${ff.stderr}`);
+          } else {
+            const mg = runGit(
+              [
+                ...GIT_AUTHOR_FLAGS,
+                "merge",
+                "--no-ff",
+                "-m",
+                `Merge ${pr.id}: ${pr.title} (${pr.branch} -> ${pr.base_branch})`,
+                pr.branch,
+              ],
+              mergeCwd,
+            );
+            if (!mg.ok) {
+              // Auto-resolve ONLY deterministic generated/append-only projections (audit TSVs, SOLUTION-ARCHITECTURE.md)
+              // so concurrent initiatives never falsely conflict on timestamps/audit headers; fail closed on ANY real code/spec conflict.
+              const unmerged = runGit(["diff", "--name-only", "--diff-filter=U"], mergeCwd).stdout
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+              const isGeneratedProjection = (p: string) =>
+                p.endsWith(".tsv") ||
+                p === "docs/SOLUTION-ARCHITECTURE.md" ||
+                p === ".sdd/.compile-manifest.json" ||
+                p === ".sdd/adr/README.md" ||
+                p === "CLAUDE.md" ||
+                p === "AGENTS.md" ||
+                p === "GEMINI.md" ||
+                p.startsWith(".sdd/audit/") ||
+                p.startsWith("openspec/") ||
+                p.startsWith("specs/") ||
+                p.startsWith(".specify/") ||
+                p.startsWith(".kiro/") ||
+                p.startsWith(".claude/") ||
+                p.startsWith(".agents/") ||
+                p.startsWith(".agent/");
+              if (unmerged.length > 0 && unmerged.every(isGeneratedProjection)) {
+                for (const rel of unmerged) {
+                  if (rel.endsWith(".tsv")) {
+                    const full = path.join(mergeCwd, rel);
+                    if (fs.existsSync(full)) {
+                      const cleaned = fs
+                        .readFileSync(full, "utf8")
+                        .split(/\r?\n/)
+                        .filter((line) => !/^(<<<<<<<|=======|>>>>>>>)/.test(line))
+                        .join("\n");
+                      atomicWriteFileSync(full, cleaned);
+                      runGit(["add", rel], mergeCwd);
+                    }
+                  } else {
+                    const coTheirs = runGit(["checkout", "--theirs", "--", rel], mergeCwd);
+                    if (coTheirs.ok) {
+                      runGit(["add", rel], mergeCwd);
+                    } else {
+                      // Deleted in theirs (e.g. rename/rename of old compiled initiative folder)
+                      runGit(["rm", "-f", "--", rel], mergeCwd);
+                    }
+                  }
+                }
+                const finish = runGit(
+                  [
+                    ...GIT_AUTHOR_FLAGS,
+                    "commit",
+                    "-m",
+                    `Merge ${pr.id}: ${pr.title} (${pr.branch} -> ${pr.base_branch})`,
+                  ],
+                  mergeCwd,
+                );
+                if (!finish.ok) {
+                  runGit(["merge", "--abort"], mergeCwd);
+                  throw new Error(`Merge conflict for ${pr.id} (${pr.branch} -> ${pr.base_branch}): ${finish.stderr || finish.stdout}`);
+                }
+              } else {
+                runGit(["merge", "--abort"], mergeCwd);
+                throw new Error(
+                  `Merge conflict for ${pr.id} (${pr.branch} -> ${pr.base_branch}) on [${unmerged.join(", ")}]: ${mg.stderr || mg.stdout}`,
+                );
+              }
+            }
+          }
+
+          const sha = runGit(["rev-parse", "--short", "HEAD"], mergeCwd).stdout || null;
+          return { sha, mergeCwd };
+        },
+        { owner: `merge:${pr.id}`, ttlMs: 30_000, timeoutMs: 20_000 },
+      );
+      mergeSha = mergeOutcome.sha;
+      pr.status = "merged";
+      pr.merged_at = now;
+      pr.merge_commit = mergeSha;
+      pr.comments.push({
+        id: `C-${pr.comments.length + 1}`,
+        author: opts.actor,
+        role: "merger",
+        stage: "merge",
+        verdict: "MERGED",
+        body: `Merged \`${pr.branch}\` into \`${pr.base_branch}\` (${this.config.merge_strategy ?? "merge"}${mergeSha ? ` @ ${mergeSha}` : ""})${opts.notes ? ` — ${opts.notes}` : ""}`,
+        created_at: now,
+      });
+      persistPullRequest(mergeOutcome.mergeCwd, pr, this.config);
+      if (path.resolve(mergeOutcome.mergeCwd) !== path.resolve(opts.rootDir)) {
+        persistPullRequest(opts.rootDir, pr, this.config);
       }
-
-      const strategy = this.config.merge_strategy ?? "merge";
-      if (strategy === "squash") {
-        const sq = runGit(["merge", "--squash", pr.branch], opts.rootDir);
-        if (!sq.ok) {
-          runGit(["merge", "--abort"], opts.rootDir);
-          throw new Error(`Squash merge conflict for ${pr.id} (${pr.branch} -> ${pr.base_branch}): ${sq.stderr}`);
-        }
-        const sqStatus = runGit(["status", "--porcelain"], opts.rootDir);
-        if (sqStatus.stdout) {
-          const cm = runGit(
-            [...GIT_AUTHOR_FLAGS, "commit", "-m", `Merge ${pr.id} (squash): ${pr.title} (${pr.branch})`],
-            opts.rootDir,
+      withFileLockSync(
+        mergeLock,
+        () => {
+          const prsDirRel = this.config.prs_dir ?? ".sdd/prs";
+          runGit(
+            ["add", "--", path.posix.join(prsDirRel, `${pr.id}.yaml`), path.posix.join(prsDirRel, `${pr.id}.md`)],
+            mergeOutcome.mergeCwd,
           );
-          if (!cm.ok) throw new Error(`Squash commit failed for ${pr.id}: ${cm.stderr}`);
-        }
-      } else if (strategy === "ff-only") {
-        const ff = runGit(["merge", "--ff-only", pr.branch], opts.rootDir);
-        if (!ff.ok) throw new Error(`Fast-forward merge failed for ${pr.id}: ${ff.stderr}`);
-      } else {
-        const mg = runGit(
-          [
-            ...GIT_AUTHOR_FLAGS,
-            "merge",
-            "--no-ff",
-            "-m",
-            `Merge ${pr.id}: ${pr.title} (${pr.branch} -> ${pr.base_branch})`,
-            pr.branch,
-          ],
-          opts.rootDir,
-        );
-        if (!mg.ok) {
-          runGit(["merge", "--abort"], opts.rootDir);
-          throw new Error(`Merge conflict for ${pr.id} (${pr.branch} -> ${pr.base_branch}): ${mg.stderr}`);
-        }
-      }
-
-      mergeSha = runGit(["rev-parse", "--short", "HEAD"], opts.rootDir).stdout || null;
+          const staged = runGit(["diff", "--cached", "--name-only"], mergeOutcome.mergeCwd).stdout;
+          if (staged) {
+            runGit(
+              [...GIT_AUTHOR_FLAGS, "commit", "-m", `sdd(${pr.initiative_id}/pr-ledger): record merged ${pr.id}`],
+              mergeOutcome.mergeCwd,
+            );
+          }
+        },
+        { owner: `merge-ledger:${pr.id}`, ttlMs: 15_000, timeoutMs: 10_000 },
+      );
+      return pr;
     }
 
     pr.status = "merged";
@@ -473,10 +729,6 @@ export class LocalGitVcsAdapter implements VcsAdapter {
       created_at: now,
     });
     persistPullRequest(opts.rootDir, pr, this.config);
-
-    if (isGit) {
-      this.commitStage({ rootDir: opts.rootDir, pr, stage: "pr-ledger", message: `record merged ${pr.id}` });
-    }
     return pr;
   }
 }
@@ -555,18 +807,21 @@ export class GitHubCliVcsAdapter extends LocalGitVcsAdapter {
   }
 
   override mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string }): PullRequestRecord {
+    const latestPr = readPullRequest(opts.rootDir, opts.pr.id, this.config.prs_dir) ?? opts.pr;
     const remote = this.config.remote ?? "origin";
-    this.commitStage({ rootDir: opts.rootDir, pr: opts.pr, stage: "finalize", message: `finalize ${opts.pr.id}` });
-    runGit(["push", remote, opts.pr.branch], opts.rootDir);
-    const stratFlag =
-      this.config.merge_strategy === "squash"
-        ? "--squash"
-        : this.config.merge_strategy === "ff-only"
-          ? "--rebase"
-          : "--merge";
-    const remoteMerge = runCmd(["gh", "pr", "merge", opts.pr.branch, stratFlag], opts.rootDir);
+    const attCheck = validateVerificationAttestationForMerge(opts.rootDir, latestPr, {
+      actor: opts.actor,
+      requireAttestation: this.config.merge_queue?.require_attestation,
+    });
+    if (!attCheck.ok) {
+      throw new Error(attCheck.reason ?? `Verification attestation failed for ${latestPr.id}`);
+    }
+    this.commitStage({ rootDir: opts.rootDir, pr: latestPr, stage: "finalize", message: `finalize ${latestPr.id}` });
+    runGit(["push", remote, latestPr.branch], opts.rootDir);
+    const mergeCmd = buildProviderMergeCommand("github", latestPr.branch, this.config);
+    const remoteMerge = runCmd(mergeCmd, opts.rootDir);
     if (remoteMerge.ok) {
-      const pr = readPullRequest(opts.rootDir, opts.pr.id, this.config.prs_dir) ?? opts.pr;
+      const pr = readPullRequest(opts.rootDir, latestPr.id, this.config.prs_dir) ?? latestPr;
       pr.status = "merged";
       pr.merged_at = new Date().toISOString();
       persistPullRequest(opts.rootDir, pr, this.config);
@@ -626,12 +881,21 @@ export class GitLabCliVcsAdapter extends LocalGitVcsAdapter {
   }
 
   override mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string }): PullRequestRecord {
+    const latestPr = readPullRequest(opts.rootDir, opts.pr.id, this.config.prs_dir) ?? opts.pr;
     const remote = this.config.remote ?? "origin";
-    this.commitStage({ rootDir: opts.rootDir, pr: opts.pr, stage: "finalize", message: `finalize ${opts.pr.id}` });
-    runGit(["push", remote, opts.pr.branch], opts.rootDir);
-    const remoteMerge = runCmd(["glab", "mr", "merge", opts.pr.branch, "--yes"], opts.rootDir);
+    const attCheck = validateVerificationAttestationForMerge(opts.rootDir, latestPr, {
+      actor: opts.actor,
+      requireAttestation: this.config.merge_queue?.require_attestation,
+    });
+    if (!attCheck.ok) {
+      throw new Error(attCheck.reason ?? `Verification attestation failed for ${latestPr.id}`);
+    }
+    this.commitStage({ rootDir: opts.rootDir, pr: latestPr, stage: "finalize", message: `finalize ${latestPr.id}` });
+    runGit(["push", remote, latestPr.branch], opts.rootDir);
+    const mergeCmd = buildProviderMergeCommand("gitlab", latestPr.branch, this.config);
+    const remoteMerge = runCmd(mergeCmd, opts.rootDir);
     if (remoteMerge.ok) {
-      const pr = readPullRequest(opts.rootDir, opts.pr.id, this.config.prs_dir) ?? opts.pr;
+      const pr = readPullRequest(opts.rootDir, latestPr.id, this.config.prs_dir) ?? latestPr;
       pr.status = "merged";
       pr.merged_at = new Date().toISOString();
       persistPullRequest(opts.rootDir, pr, this.config);

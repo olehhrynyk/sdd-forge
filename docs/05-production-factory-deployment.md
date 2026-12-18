@@ -90,6 +90,20 @@ factory:
     max_tokens: 500000            # Optional cumulative token cap (override via --max-tokens <n>, IMP-012)
     enforce_tier_token_budget: false # Optional: bind max_tokens to governance.token_budget for active change_tier
     warn_at_pct: 80               # Emit one-time [BUDGET-WARN] wrap-up signal at 80% utilization
+  concurrency:                    # High-concurrency multi-PR isolation, slot leases & 429 backpressure (IMP-013)
+    initiative_worktree: true     # Isolate Stages 0-6 per sharded initiative in dedicated git worktree
+    max_concurrent_initiatives: 2 # Per-repo active cap (released immediately on PAUSED_AT_GATE)
+    max_global_llm_workers: 4     # Cross-process per-driver LLM CLI cap
+    rate_limit_max_retries: 3     # Bounded jittered retry + shared cooldown on HTTP 429/529
+  trust_calibration:              # Closed-loop revert-rate feedback & auto-demotion (IMP-013)
+    enabled: true
+    window_size: 20
+    max_revert_rate: 0.05         # Auto-demote autopilot/full-autopilot -> draft above 5% revert rate
+    demote_on_no_undo_revert: true
+  vcs:
+    provider: "github"
+    merge_queue:
+      mode: "provider-native"     # Delegates landing to GitHub Merge Queue (--auto) / GitLab Merge Train
 
 adapters:
   runtimes:
@@ -116,6 +130,8 @@ model_policy:
     reviewer_spec:      { tier: "reasoning", effort: "high" }
     adversarial_critic: { tier: "panel",     effort: "xhigh" }
 ```
+
+> **Scaling to dozens of concurrent PRs?** See **[docs/08-concurrency-and-high-throughput-prs.md](08-concurrency-and-high-throughput-prs.md)** for the full whole-run initiative worktree layout, cross-process slot leases, `429` backpressure, `factory batch`, head-bound verification attestation, `NO_UNDO` merge guard, and closed-loop trust calibration (`factory outcome` / `factory inbox`).
 
 ---
 

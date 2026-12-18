@@ -53,6 +53,52 @@ export interface VcsConfig {
   prs_dir?: string;
   /** Git remote name for github/gitlab providers (default: "origin") */
   remote?: string;
+  /** Landing / merge-queue mode: "direct" (default) | "provider-native" (GitHub Merge Queue `--auto` / GitLab Merge Train) */
+  merge_queue?: {
+    mode?: "direct" | "provider-native";
+    /** Require fresh head-SHA verification attestation before landing (default: true when attestation is stamped) */
+    require_attestation?: boolean;
+  };
+}
+
+export interface VerificationAttestation {
+  head_sha: string;
+  base_sha: string;
+  verified_at: string;
+  verifier_driver: string;
+  verdict: "PASS" | "FAIL";
+  undo_tier: "NO_UNDO" | "CLEANUP_UNDO" | "ONE_CLICK_UNDO";
+  checks: string[];
+}
+
+export interface FactoryConcurrencyConfig {
+  /** Isolate all Stages 0-6 of an initiative inside a dedicated git worktree (default: true when initiativeId is set) */
+  initiative_worktree?: boolean;
+  /** Per-repo cap on actively executing initiatives (released immediately on PAUSED_AT_GATE; default: 2) */
+  max_concurrent_initiatives?: number;
+  /** Cross-process global cap on simultaneous LLM CLI workers per driver (default: 4) */
+  max_global_llm_workers?: number;
+  /** Optional Kestra flow concurrency limit emitted when compiling Kestra runner (note: Kestra PAUSED gates hold flow slots) */
+  kestra_max_concurrent?: number;
+  /** Max wait in ms to acquire a concurrency slot before failing (default: 120000) */
+  slot_timeout_ms?: number;
+  /** Bounded retries on transient HTTP 429 / 529 / overload responses (default: 3) */
+  rate_limit_max_retries?: number;
+  /** Initial backoff delay in ms for 429 retries (default: 1500) */
+  rate_limit_base_delay_ms?: number;
+  /** Max backoff delay cap in ms for 429 retries (default: 30000) */
+  rate_limit_max_delay_ms?: number;
+}
+
+export interface TrustCalibrationConfig {
+  /** Enable closed-loop revert-rate tracking and automatic rung demotion (default: true) */
+  enabled?: boolean;
+  /** Rolling window of recent merged PR outcomes evaluated for revert rate (default: 20) */
+  window_size?: number;
+  /** Max tolerated revert/escaped-defect rate before demoting autopilot -> draft (default: 0.05 = 5%) */
+  max_revert_rate?: number;
+  /** Immediately demote autopilot -> draft on any single NO_UNDO (DDL/PII/ODPS) revert (default: true) */
+  demote_on_no_undo_revert?: boolean;
 }
 
 export interface PullRequestComment {
@@ -85,6 +131,8 @@ export interface PullRequestRecord {
   comments: PullRequestComment[];
   /** Idempotency ledger of external VCS actions already committed for this PR */
   completed_action_ids?: string[];
+  /** Head/base-bound verification attestation stamped when Stage 5 + Stage 6 pass */
+  verification_attestation?: VerificationAttestation;
 }
 
 export type SkillScoutHookStage = "post_discovery" | "post_requirements" | "pre_implementation";
@@ -263,6 +311,10 @@ export interface SddConfig {
     vcs?: VcsConfig;
     /** Cross-driver mechanical diff-scope & readonly/verify mutation guard (IMP-011; defaults to true for live CLI drivers) */
     enforce_diff_scope?: boolean;
+    /** Multi-PR concurrency isolation, cross-process slot leases, and 429 backpressure */
+    concurrency?: FactoryConcurrencyConfig;
+    /** Closed-loop outcome-calibrated trust & automatic autonomy-rung demotion on reverts */
+    trust_calibration?: TrustCalibrationConfig;
     budgets?: {
       max_wall_minutes?: number;
       per_worker_timeout_ms?: number;

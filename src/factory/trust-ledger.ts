@@ -1,0 +1,157 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { AutonomyRung, TrustCalibrationConfig } from "../types.ts";
+import { lockedAppendLineSync, resolveRepoStateDir } from "./concurrency.ts";
+
+export type TrustOutcomeKind = "merged" | "reverted" | "escaped_defect" | "held";
+
+export interface TrustOutcomeEntry {
+  timestamp: string;
+  initiative_id: string;
+  pr_id?: string;
+  branch?: string;
+  commit_sha?: string | null;
+  rung?: AutonomyRung | string;
+  undo_tier?: "NO_UNDO" | "CLEANUP_UNDO" | "ONE_CLICK_UNDO";
+  outcome: TrustOutcomeKind;
+  actor?: string;
+  note?: string;
+}
+
+export interface TrustCalibrationReport {
+  enabled: boolean;
+  windowSize: number;
+  maxRevertRate: number;
+  totalEntries: number;
+  windowMerges: number;
+  windowReverts: number;
+  windowEscapedDefects: number;
+  windowHeld: number;
+  noUndoReverts: number;
+  revertRate: number;
+  shouldDemote: boolean;
+  demotionReason?: string;
+  recentOutcomes: TrustOutcomeEntry[];
+}
+
+export const TRUST_LEDGER_REL_PATH = ".sdd/audit/trust-outcomes.jsonl";
+
+/**
+ * Appends one outcome event (`merged` | `reverted` | `escaped_defect` | `held`) to
+ * `.sdd/audit/trust-outcomes.jsonl` under an advisory file lock.
+ */
+export function recordTrustOutcome(
+  rootDir: string,
+  entry: Omit<TrustOutcomeEntry, "timestamp"> & { timestamp?: string },
+): TrustOutcomeEntry {
+  const full: TrustOutcomeEntry = {
+    timestamp: entry.timestamp ?? new Date().toISOString(),
+    initiative_id: entry.initiative_id,
+    pr_id: entry.pr_id,
+    branch: entry.branch,
+    commit_sha: entry.commit_sha ?? null,
+    rung: entry.rung,
+    undo_tier: entry.undo_tier,
+    outcome: entry.outcome,
+    actor: entry.actor,
+    note: entry.note,
+  };
+  const ledgerPath = path.join(rootDir, TRUST_LEDGER_REL_PATH);
+  const lockPath = path.join(resolveRepoStateDir(rootDir), "locks", "trust-ledger.lock");
+  lockedAppendLineSync(ledgerPath, null, JSON.stringify(full), lockPath);
+  return full;
+}
+
+export function readTrustOutcomes(rootDir: string): TrustOutcomeEntry[] {
+  const ledgerPath = path.join(rootDir, TRUST_LEDGER_REL_PATH);
+  if (!fs.existsSync(ledgerPath)) return [];
+  const entries: TrustOutcomeEntry[] = [];
+  for (const line of fs.readFileSync(ledgerPath, "utf8").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as Partial<TrustOutcomeEntry>;
+      if (parsed.outcome && parsed.initiative_id) {
+        entries.push({
+          timestamp: String(parsed.timestamp ?? ""),
+          initiative_id: String(parsed.initiative_id),
+          pr_id: parsed.pr_id ? String(parsed.pr_id) : undefined,
+          branch: parsed.branch ? String(parsed.branch) : undefined,
+          commit_sha: parsed.commit_sha ?? null,
+          rung: parsed.rung,
+          undo_tier: parsed.undo_tier,
+          outcome: parsed.outcome,
+          actor: parsed.actor,
+          note: parsed.note,
+        });
+      }
+    } catch {
+      // Ignore malformed line
+    }
+  }
+  return entries;
+}
+
+/**
+ * Evaluates rolling revert & escaped-defect rate over the most recent `windowSize` landed/reverted
+ * outcomes. Triggers automatic demotion of `autopilot` / `full-autopilot` -> `draft` whenever:
+ * 1. Any `NO_UNDO` (DDL/PII/ODPS) revert occurred in the window (when `demote_on_no_undo_revert !== false`), OR
+ * 2. `(windowReverts + windowEscapedDefects) / denominator > maxRevertRate` (default 5%).
+ */
+export function evaluateTrustCalibration(
+  rootDir: string,
+  cfg?: TrustCalibrationConfig,
+): TrustCalibrationReport {
+  const enabled = cfg?.enabled ?? true;
+  const windowSize = Math.max(1, cfg?.window_size ?? 20);
+  const maxRevertRate = cfg?.max_revert_rate ?? 0.05;
+  const demoteOnNoUndo = cfg?.demote_on_no_undo_revert ?? true;
+
+  const all = readTrustOutcomes(rootDir);
+  const landedOrBad = all.filter(
+    (e) => e.outcome === "merged" || e.outcome === "reverted" || e.outcome === "escaped_defect",
+  );
+  const window = landedOrBad.slice(-windowSize);
+  const recentOutcomes = all.slice(-Math.min(10, windowSize));
+
+  const windowMerges = window.filter((e) => e.outcome === "merged").length;
+  const windowReverts = window.filter((e) => e.outcome === "reverted").length;
+  const windowEscapedDefects = window.filter((e) => e.outcome === "escaped_defect").length;
+  const windowHeld = all.slice(-windowSize).filter((e) => e.outcome === "held").length;
+  const noUndoReverts = window.filter(
+    (e) => (e.outcome === "reverted" || e.outcome === "escaped_defect") && e.undo_tier === "NO_UNDO",
+  ).length;
+
+  const badCount = windowReverts + windowEscapedDefects;
+  const denom = Math.max(1, windowMerges + badCount);
+  const revertRate = badCount === 0 ? 0 : Number((badCount / denom).toFixed(4));
+
+  let shouldDemote = false;
+  let demotionReason: string | undefined;
+
+  if (enabled && badCount > 0) {
+    if (demoteOnNoUndo && noUndoReverts > 0) {
+      shouldDemote = true;
+      demotionReason = `trust_demotion: ${noUndoReverts} NO_UNDO (DDL/PII/ODPS) revert/escaped defect recorded in last ${window.length} outcome(s)`;
+    } else if (revertRate > maxRevertRate) {
+      shouldDemote = true;
+      demotionReason = `trust_demotion: rolling revert/escaped-defect rate ${(revertRate * 100).toFixed(1)}% (${badCount}/${denom}) exceeds threshold ${(maxRevertRate * 100).toFixed(1)}%`;
+    }
+  }
+
+  return {
+    enabled,
+    windowSize,
+    maxRevertRate,
+    totalEntries: all.length,
+    windowMerges,
+    windowReverts,
+    windowEscapedDefects,
+    windowHeld,
+    noUndoReverts,
+    revertRate,
+    shouldDemote,
+    demotionReason,
+    recentOutcomes,
+  };
+}

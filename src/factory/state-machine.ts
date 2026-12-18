@@ -4,14 +4,14 @@ import { syncAdrsFromContext } from "../architecture-docs.ts";
 import { evaluateStageGate } from "../gatekeeper.ts";
 import { computeTaskWaves, loadProject, resolveContextRelPath, resolveEffectiveGates } from "../loader.ts";
 import type { LoadedProject, SddContext } from "../types.ts";
+import { atomicWriteFileSync } from "./concurrency.ts";
 import { computeStageArtifactSha } from "./reliability.ts";
 import type { FactoryAction } from "./types.ts";
 
 export function persistContext(rootDir: string, context: SddContext, contextRelPath = ".sdd/context.yaml"): void {
   context.stage.updated_at = new Date().toISOString();
   const fullPath = path.join(rootDir, contextRelPath);
-  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-  fs.writeFileSync(fullPath, Bun.YAML.stringify(context, null, 2), "utf8");
+  atomicWriteFileSync(fullPath, Bun.YAML.stringify(context, null, 2));
 }
 
 function gateNeedsHumanPause(

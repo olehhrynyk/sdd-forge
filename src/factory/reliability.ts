@@ -5,6 +5,8 @@ import { computeInputsFingerprint, diffInputsFiles } from "../inputs-manifest.ts
 import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { sliceSpecForTask } from "../spec-slicer.ts";
 import type { AutonomyRung, LoadedProject, SddContext, SddTask } from "../types.ts";
+import { lockedAppendLineSync, resolveRepoStateDir } from "./concurrency.ts";
+import { evaluateTrustCalibration } from "./trust-ledger.ts";
 import type { FactoryTimelineEntry } from "./types.ts";
 
 export type FailureKind = "environment" | "timeout" | "defect";
@@ -1108,10 +1110,6 @@ export function appendFactoryRunLog(
 ): string {
   const relPath = ".sdd/audit/factory-runs.tsv";
   const fullPath = path.join(rootDir, relPath);
-  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-  if (!fs.existsSync(fullPath)) {
-    fs.writeFileSync(fullPath, RUN_LOG_HEADER, "utf8");
-  }
   const cleanNote = (entry.note ?? "").replace(/[\t\r\n]+/g, " ").trim().slice(0, 120);
   const row = [
     new Date().toISOString(),
@@ -1126,7 +1124,8 @@ export function appendFactoryRunLog(
     entry.costUsd.toFixed(4),
     cleanNote,
   ].join("\t");
-  fs.appendFileSync(fullPath, `${row}\n`, "utf8");
+  const lockPath = path.join(resolveRepoStateDir(rootDir), "locks", "factory-runs.lock");
+  lockedAppendLineSync(fullPath, RUN_LOG_HEADER, row, lockPath);
   return relPath;
 }
 
@@ -1207,6 +1206,19 @@ export function resolveEffectiveAutonomyRung(
   project: LoadedProject,
   requested: AutonomyRung,
 ): EffectiveAutonomyRung {
+  // Closed-loop outcome-calibrated trust: automatically demote autopilot / full-autopilot -> draft
+  // whenever rolling revert / escaped-defect rate exceeds configured threshold (or any NO_UNDO revert occurs).
+  if (requested === "autopilot" || requested === "full-autopilot") {
+    const trust = evaluateTrustCalibration(rootDir, project.config.factory?.trust_calibration);
+    if (trust.shouldDemote) {
+      return {
+        requested,
+        effective: "draft",
+        steppedDownReason: `Auto-demoted ${requested} -> draft (${trust.demotionReason})`,
+      };
+    }
+  }
+
   if (requested !== "autopilot") {
     return { requested, effective: requested };
   }

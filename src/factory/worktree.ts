@@ -1,6 +1,14 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  acquireConcurrencySlot,
+  atomicWriteFileSync,
+  resolveRepoStateDir,
+  withFileLockSync,
+  type ConcurrencySlotHandle,
+} from "./concurrency.ts";
 
 export interface TaskWorktree {
   taskId: string;
@@ -10,6 +18,16 @@ export interface TaskWorktree {
   /** Root directory passed to `git worktree add/remove`. */
   worktreeRoot?: string;
   branchName?: string;
+}
+
+export interface InitiativeWorktree {
+  initiativeId: string;
+  isolated: boolean;
+  workDir: string;
+  worktreeRoot?: string;
+  branchName?: string;
+  baseBranch?: string;
+  leaseHandle?: ConcurrencySlotHandle;
 }
 
 function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
@@ -46,8 +64,13 @@ export function createTaskWorktree(
   const slug = `${runId}-${taskId}`.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
   const branchName = `sdd-factory/${slug}`;
   const worktreeRoot = fs.mkdtempSync(path.join(os.tmpdir(), `sdd-wt-${slug}-`));
+  const gitLock = path.join(resolveRepoStateDir(rootDir), "locks", "git-worktree.lock");
 
-  const add = runGit(["worktree", "add", "-b", branchName, worktreeRoot, "HEAD"], rootDir);
+  const add = withFileLockSync(
+    gitLock,
+    () => runGit(["worktree", "add", "-b", branchName, worktreeRoot, "HEAD"], rootDir),
+    { owner: `task-wt:${taskId}` },
+  );
   if (!add.ok) {
     fs.rmSync(worktreeRoot, { recursive: true, force: true });
     throw new Error(`Failed to create git worktree for ${taskId}: ${add.stderr}`);
@@ -171,11 +194,247 @@ export function mergeTaskWorktree(rootDir: string, wt: TaskWorktree): { merged: 
 export function cleanupTaskWorktree(rootDir: string, wt: TaskWorktree): void {
   if (!wt.isolated) return;
   const targetRoot = wt.worktreeRoot ?? wt.workDir;
-  runGit(["worktree", "remove", "--force", targetRoot], rootDir);
-  if (fs.existsSync(targetRoot)) {
-    fs.rmSync(targetRoot, { recursive: true, force: true });
+  const gitLock = path.join(resolveRepoStateDir(rootDir), "locks", "git-worktree.lock");
+  withFileLockSync(
+    gitLock,
+    () => {
+      runGit(["worktree", "remove", "--force", targetRoot], rootDir);
+      if (fs.existsSync(targetRoot)) {
+        fs.rmSync(targetRoot, { recursive: true, force: true });
+      }
+      if (wt.branchName) {
+        runGit(["branch", "-D", wt.branchName], rootDir);
+      }
+    },
+    { owner: `task-wt-cleanup:${wt.taskId}` },
+  );
+}
+
+function copyTreeIfMissingOrNewer(srcDir: string, destDir: string, overwrite = false): void {
+  if (!fs.existsSync(srcDir)) return;
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".tmp.") || entry.name === ".runtime" || entry.name === "worktrees") continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      copyTreeIfMissingOrNewer(srcPath, destPath, overwrite);
+    } else if (entry.isFile()) {
+      if (overwrite || !fs.existsSync(destPath)) {
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        atomicWriteFileSync(destPath, fs.readFileSync(srcPath, "utf8"));
+      }
+    }
   }
-  if (wt.branchName) {
-    runGit(["branch", "-D", wt.branchName], rootDir);
+}
+
+function resolveWorkDirInWorktree(rootDir: string, worktreeRoot: string): string {
+  const topRes = runGit(["rev-parse", "--show-toplevel"], rootDir);
+  if (topRes.ok && topRes.stdout) {
+    const rel = path.relative(fs.realpathSync(topRes.stdout), fs.realpathSync(rootDir));
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      const candidate = path.join(worktreeRoot, rel);
+      fs.mkdirSync(candidate, { recursive: true });
+      return candidate;
+    }
+  }
+  return worktreeRoot;
+}
+
+/**
+ * Acquires an exclusive per-initiative lease and dedicated whole-run git worktree so
+ * Stages 0-6, VCS stage commits, Stage 4 sub-worktrees, and scope-guard audits execute
+ * in complete isolation without mutating the user's primary `rootDir` checkout.
+ * Explicitly seeds untracked `.sdd/` state into the worktree so gitignored/untracked
+ * initiative contexts and specs stay isolated across concurrent runs.
+ */
+export async function acquireInitiativeWorktree(opts: {
+  rootDir: string;
+  initiativeId: string;
+  runId: string;
+  baseBranch?: string;
+  branchPrefix?: string;
+  contextRelPath?: string;
+  enableWorktrees?: boolean;
+  leaseTimeoutMs?: number;
+}): Promise<InitiativeWorktree> {
+  const slug = opts.initiativeId.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "") || "default";
+  const stateDir = resolveRepoStateDir(opts.rootDir);
+  const initLeaseDir = path.join(stateDir, "locks", `initiative-${slug}`);
+  const leaseHandle = await acquireConcurrencySlot(initLeaseDir, 1, {
+    owner: `initiative:${opts.initiativeId}`,
+    runId: opts.runId,
+    timeoutMs: opts.leaseTimeoutMs ?? 5_000,
+    ttlMs: 90_000,
+  });
+
+  if (opts.enableWorktrees === false || !isGitRepoWithCommit(opts.rootDir)) {
+    return {
+      initiativeId: opts.initiativeId,
+      isolated: false,
+      workDir: opts.rootDir,
+      leaseHandle,
+    };
+  }
+
+  try {
+    const baseCandidate = opts.baseBranch ?? "main";
+    const baseExists = runGit(["rev-parse", "--verify", `refs/heads/${baseCandidate}`], opts.rootDir).ok;
+    const baseBranch = baseExists ? baseCandidate : runGit(["branch", "--show-current"], opts.rootDir).stdout || "HEAD";
+    const branchPrefix = opts.branchPrefix ?? "sdd/";
+    const branchName = `${branchPrefix}${slug}`;
+    const repoHash = crypto.createHash("sha256").update(fs.realpathSync(opts.rootDir)).digest("hex").slice(0, 8);
+    const worktreeRoot = path.join(os.tmpdir(), `sdd-init-${repoHash}-${slug}`);
+    const gitLock = path.join(stateDir, "locks", "git-worktree.lock");
+
+    withFileLockSync(
+      gitLock,
+      () => {
+        runGit(["worktree", "prune"], opts.rootDir);
+        const alreadyExists = fs.existsSync(path.join(worktreeRoot, ".git"));
+        if (!alreadyExists) {
+          if (fs.existsSync(worktreeRoot)) {
+            fs.rmSync(worktreeRoot, { recursive: true, force: true });
+          }
+          const branchExists = runGit(["rev-parse", "--verify", `refs/heads/${branchName}`], opts.rootDir).ok;
+          const addArgs = branchExists
+            ? ["worktree", "add", worktreeRoot, branchName]
+            : ["worktree", "add", "-b", branchName, worktreeRoot, baseBranch];
+          const add = runGit(addArgs, opts.rootDir);
+          if (!add.ok) {
+            throw new Error(`Failed to create initiative worktree for '${opts.initiativeId}': ${add.stderr}`);
+          }
+        }
+      },
+      { owner: `init-wt:${opts.initiativeId}`, runId: opts.runId },
+    );
+
+    const workDir = resolveWorkDirInWorktree(opts.rootDir, worktreeRoot);
+
+    // Seed untracked `.sdd/` files (config, constitution, tools, specs, skills, initiative context)
+    // from rootDir into the worktree; always sync the active initiative context so human approvals
+    // made via `factory resume --approve` on rootDir propagate into the resumed worktree.
+    const rootSdd = path.join(opts.rootDir, ".sdd");
+    const wtSdd = path.join(workDir, ".sdd");
+    for (const staticFile of ["config.yaml", "constitution.md", "glossary.md", "tools.yaml", "upstream.yaml"]) {
+      const src = path.join(rootSdd, staticFile);
+      const dst = path.join(wtSdd, staticFile);
+      if (fs.existsSync(src) && !fs.existsSync(dst)) {
+        atomicWriteFileSync(dst, fs.readFileSync(src, "utf8"));
+      }
+    }
+    copyTreeIfMissingOrNewer(path.join(rootSdd, "specs"), path.join(wtSdd, "specs"), false);
+    copyTreeIfMissingOrNewer(path.join(rootSdd, "skills"), path.join(wtSdd, "skills"), false);
+    copyTreeIfMissingOrNewer(path.join(opts.rootDir, "inputs"), path.join(workDir, "inputs"), false);
+    if (opts.contextRelPath) {
+      const srcCtx = path.join(opts.rootDir, opts.contextRelPath);
+      const dstCtx = path.join(workDir, opts.contextRelPath);
+      if (fs.existsSync(srcCtx)) {
+        // Refresh context if rootDir's context is newer (e.g., gate approved on rootDir) or missing in worktree
+        const shouldCopy =
+          !fs.existsSync(dstCtx) ||
+          fs.statSync(srcCtx).mtimeMs > fs.statSync(dstCtx).mtimeMs;
+        if (shouldCopy) {
+          atomicWriteFileSync(dstCtx, fs.readFileSync(srcCtx, "utf8"));
+        }
+      }
+    }
+
+    return {
+      initiativeId: opts.initiativeId,
+      isolated: true,
+      workDir,
+      worktreeRoot,
+      branchName,
+      baseBranch,
+      leaseHandle,
+    };
+  } catch (err) {
+    leaseHandle.release();
+    throw err;
+  }
+}
+
+/**
+ * Atomically mirrors updated initiative context, audit packages/timelines, and PR ledgers
+ * from an isolated initiative worktree back to `rootDir` so operators inspecting `rootDir`
+ * via `factory status` / `factory inbox` / `pr list` see live state while `rootDir` stays on `main`.
+ */
+export function syncInitiativeStateToRoot(
+  rootDir: string,
+  initWt: InitiativeWorktree,
+  contextRelPath: string,
+): void {
+  if (!initWt.isolated || path.resolve(initWt.workDir) === path.resolve(rootDir)) return;
+
+  const srcCtx = path.join(initWt.workDir, contextRelPath);
+  const dstCtx = path.join(rootDir, contextRelPath);
+  if (fs.existsSync(srcCtx)) {
+    atomicWriteFileSync(dstCtx, fs.readFileSync(srcCtx, "utf8"));
+  }
+
+  // Mirror initiative-scoped audit files (timelines, approval packages)
+  const srcAudit = path.join(initWt.workDir, ".sdd/audit");
+  const dstAudit = path.join(rootDir, ".sdd/audit");
+  if (fs.existsSync(srcAudit)) {
+    fs.mkdirSync(dstAudit, { recursive: true });
+    for (const name of fs.readdirSync(srcAudit)) {
+      if (
+        name.startsWith("factory-timeline") ||
+        name.startsWith("approval-package") ||
+        name.startsWith("typed-reconcile")
+      ) {
+        const s = path.join(srcAudit, name);
+        const d = path.join(dstAudit, name);
+        if (fs.statSync(s).isFile()) {
+          atomicWriteFileSync(d, fs.readFileSync(s, "utf8"));
+        }
+      }
+    }
+  }
+
+  // Mirror local PR ledgers (.sdd/prs/PR-*.yaml/.md)
+  const srcPrs = path.join(initWt.workDir, ".sdd/prs");
+  const dstPrs = path.join(rootDir, ".sdd/prs");
+  if (fs.existsSync(srcPrs)) {
+    fs.mkdirSync(dstPrs, { recursive: true });
+    for (const name of fs.readdirSync(srcPrs)) {
+      if (/^PR-\d+\.(yaml|md)$/.test(name)) {
+        const s = path.join(srcPrs, name);
+        const d = path.join(dstPrs, name);
+        if (fs.statSync(s).isFile()) {
+          atomicWriteFileSync(d, fs.readFileSync(s, "utf8"));
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Releases the initiative lease and optionally tears down the initiative worktree
+ * (keep worktree when paused at a human gate; remove on terminal completion).
+ */
+export function releaseInitiativeWorktree(
+  rootDir: string,
+  initWt: InitiativeWorktree,
+  opts?: { removeWorktree?: boolean },
+): void {
+  try {
+    if (initWt.isolated && opts?.removeWorktree && initWt.worktreeRoot) {
+      const gitLock = path.join(resolveRepoStateDir(rootDir), "locks", "git-worktree.lock");
+      withFileLockSync(
+        gitLock,
+        () => {
+          runGit(["worktree", "remove", "--force", initWt.worktreeRoot!], rootDir);
+          if (fs.existsSync(initWt.worktreeRoot!)) {
+            fs.rmSync(initWt.worktreeRoot!, { recursive: true, force: true });
+          }
+          runGit(["worktree", "prune"], rootDir);
+        },
+        { owner: `init-wt-cleanup:${initWt.initiativeId}` },
+      );
+    }
+  } finally {
+    initWt.leaseHandle?.release();
   }
 }
