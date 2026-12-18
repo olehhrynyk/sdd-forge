@@ -109,7 +109,7 @@ const PREREQS: PrereqSpec[] = [
     category: "agent",
     label: "Google Antigravity CLI (antigravity-cli driver)",
     required: false,
-    checkCmd: ["bash", "-lc", "command -v agy >/dev/null && echo 'agy installed'"],
+    checkCmd: ["bash", "-c", "command -v agy >/dev/null && echo 'agy installed'"],
     installCmds: {
       fallbackNote: "Install Antigravity CLI from https://antigravity.google/docs/cli/reference.md",
     },
@@ -120,7 +120,7 @@ const PREREQS: PrereqSpec[] = [
     category: "agent",
     label: "OpenHands CLI / SDK (openhands model-agnostic sandboxed driver)",
     required: false,
-    checkCmd: ["bash", "-lc", "command -v openhands >/dev/null && openhands --version"],
+    checkCmd: ["bash", "-c", "command -v openhands >/dev/null && openhands --version"],
     installCmds: {
       mac: ["bash", "-lc", "command -v uv >/dev/null && uv tool install openhands-ai || pip3 install --user openhands-ai"],
       linux: ["bash", "-lc", "command -v uv >/dev/null && uv tool install openhands-ai || pip3 install --user openhands-ai"],
@@ -159,7 +159,7 @@ const PREREQS: PrereqSpec[] = [
     category: "graph",
     label: "CodeGraph / CodeGraphContext (context_graph.provider: codegraph)",
     required: false,
-    checkCmd: ["bash", "-lc", "command -v codegraph >/dev/null && codegraph --version || (command -v cgc >/dev/null && cgc --version)"],
+    checkCmd: ["bash", "-c", "command -v codegraph >/dev/null && codegraph --version || (command -v cgc >/dev/null && cgc --version)"],
     installCmds: {
       mac: ["bash", "-lc", "npm install -g @colbymchenry/codegraph || (command -v uv >/dev/null && uv tool install codegraphcontext)"],
       linux: ["bash", "-lc", "npm install -g @colbymchenry/codegraph || (command -v uv >/dev/null && uv tool install codegraphcontext)"],
@@ -172,7 +172,7 @@ const PREREQS: PrereqSpec[] = [
     category: "graph",
     label: "Graphify Knowledge Graph (context_graph.provider: graphify)",
     required: false,
-    checkCmd: ["bash", "-lc", "command -v graphify >/dev/null && graphify --version || python3 -c 'import graphify; print(\"graphify-py\")'"],
+    checkCmd: ["bash", "-c", "command -v graphify >/dev/null && graphify --version || python3 -c 'import graphify; print(\"graphify-py\")'"],
     installCmds: {
       mac: ["bash", "-lc", "command -v uv >/dev/null && uv tool install graphifyy || pip3 install --user graphifyy"],
       linux: ["bash", "-lc", "command -v uv >/dev/null && uv tool install graphifyy || pip3 install --user graphifyy"],
@@ -206,31 +206,52 @@ interface CheckResult {
   fallbackWhenMissing: string;
 }
 
-function checkPrereq(spec: PrereqSpec): CheckResult {
+async function checkPrereq(spec: PrereqSpec): Promise<CheckResult> {
+  const missingResult: CheckResult = {
+    id: spec.id,
+    category: spec.category,
+    label: spec.label,
+    required: spec.required,
+    installed: false,
+    version: null,
+    installHint: spec.installCmds.fallbackNote,
+    fallbackWhenMissing: spec.fallbackWhenMissing,
+  };
+
+  // Fast-path: if the executable isn't on PATH at all, skip spawning a subprocess
+  const headBin = spec.checkCmd[0];
+  if (headBin && headBin !== "bash" && headBin !== "sh" && !Bun.which(headBin)) {
+    return missingResult;
+  }
+
   try {
-    const proc = Bun.spawnSync(spec.checkCmd, { stdout: "pipe", stderr: "pipe" });
-    const out = new TextDecoder().decode(proc.stdout).trim().split("\n")[0] ?? "";
-    return {
-      id: spec.id,
-      category: spec.category,
-      label: spec.label,
-      required: spec.required,
-      installed: proc.exitCode === 0,
-      version: proc.exitCode === 0 ? (out || "installed").slice(0, 50) : null,
-      installHint: spec.installCmds.fallbackNote,
-      fallbackWhenMissing: spec.fallbackWhenMissing,
-    };
+    const proc = Bun.spawn(spec.checkCmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+    }, 2_500);
+    try {
+      const [exitCode, rawOut] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text().catch(() => ""),
+      ]);
+      if (timedOut || exitCode !== 0) return missingResult;
+      const out = rawOut.trim().split("\n")[0] ?? "";
+      return {
+        ...missingResult,
+        installed: true,
+        version: (out || "installed").slice(0, 50),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   } catch {
-    return {
-      id: spec.id,
-      category: spec.category,
-      label: spec.label,
-      required: spec.required,
-      installed: false,
-      version: null,
-      installHint: spec.installCmds.fallbackNote,
-      fallbackWhenMissing: spec.fallbackWhenMissing,
-    };
+    return missingResult;
   }
 }
 
@@ -269,7 +290,7 @@ async function main() {
       : null;
 
   const selected = onlyList ? PREREQS.filter((p) => onlyList.includes(p.id)) : PREREQS;
-  const results = selected.map(checkPrereq);
+  const results = await Promise.all(selected.map(checkPrereq));
 
   if (asJson) {
     console.log(JSON.stringify({ platform: process.platform, results }, null, 2));
