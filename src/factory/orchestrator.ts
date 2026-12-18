@@ -38,14 +38,22 @@ import {
   computeWorkspaceChangeFingerprint,
   detectFrozenFenceViolations,
   evaluateDoubtDrivenTriggers,
+  evaluateRunBudget,
   extractTargetAndPreservedScope,
   filterEvidenceOnlyDoubtIssues,
   isSandboxNetworkError,
   makeActionId,
   reconcileFactoryStateOnStartup,
   resolveEffectiveAutonomyRung,
+  resolveEffectiveTokenBudgetLimit,
   saveRunFingerprint,
 } from "./reliability.ts";
+import {
+  auditWorktreeDiffScope,
+  captureWorkspaceMutationSnapshot,
+  detectUnauthorizedMutations,
+  type WorkspaceMutationSnapshot,
+} from "./scope-guard.ts";
 import { approveGate, persistContext, planNextFactoryAction } from "./state-machine.ts";
 import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver } from "./types.ts";
 import { createVcsAdapter, type VcsAdapter } from "./vcs/index.ts";
@@ -89,6 +97,16 @@ export interface RunFactoryOptions {
   detectStalls?: boolean;
   /** Optional wall-clock budget override in milliseconds (defaults to config.factory.budgets.max_wall_minutes) */
   maxWallMs?: number;
+  /** Optional cumulative USD cost ceiling override (IMP-012) */
+  maxCostUsd?: number;
+  /** Optional cumulative token ceiling override (IMP-012) */
+  maxTokens?: number;
+  /** When true and maxTokens is unset, enforce governance.token_budget for active change_tier (IMP-012) */
+  enforceTierTokenBudget?: boolean;
+  /** Soft budget wrap-up warning percentage threshold (default: 80) */
+  budgetWarnAtPct?: number;
+  /** Cross-driver mechanical diff-scope & readonly/verify mutation guard (IMP-011; defaults to true for live CLI drivers) */
+  enforceDiffScope?: boolean;
   /** Autonomy rung priced by cost-to-undo: investigate | draft | autopilot | full-autopilot */
   autonomyRung?: AutonomyRung;
   /** Pre-flight $0.00 change check: exit immediately with NO_CHANGE if workspace fingerprint matches last run */
@@ -528,20 +546,65 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       : undefined;
 
   const runStartedAt = performance.now();
-  const maxWallMs = options.maxWallMs ?? (initialProject.config.factory?.budgets?.max_wall_minutes ?? 60) * 60_000;
-  const enableStallDetection = options.detectStalls ?? driverId !== "mock";
-  let prevStage5DefectSig: string | null = null;
-  let prevStage5DiffSha: string | null = null;
-  let lastStage5FixSummary = "";
+  const cfgBudgets = initialProject.config.factory?.budgets;
+  const maxWallMs = options.maxWallMs ?? (cfgBudgets?.max_wall_minutes ?? 60) * 60_000;
+  const maxCostUsd = options.maxCostUsd ?? cfgBudgets?.max_cost_usd;
+  const tokenBudgetResolved = resolveEffectiveTokenBudgetLimit(initialProject, {
+    maxTokens: options.maxTokens,
+    enforceTierTokenBudget: options.enforceTierTokenBudget,
+  });
+  const maxTokens = tokenBudgetResolved.maxTokens;
+  const budgetWarnAtPct = options.budgetWarnAtPct ?? cfgBudgets?.warn_at_pct ?? 80;
+  const enforceDiffScope =
+    options.enforceDiffScope ??
+    initialProject.config.factory?.enforce_diff_scope ??
+    (driverId !== "mock" && !options.driver);
+  let budgetWarnEmitted = false;
+  let budgetWrapUpSuffix = "";
 
-  while (step < maxSteps) {
-    if (!options.dryRun && step > 0 && performance.now() - runStartedAt > maxWallMs) {
+  const checkRunBudget = (checkpointLabel: string, activeProject: LoadedProject): FactoryRunResult | null => {
+    if (options.dryRun) return null;
+    const evalRes = evaluateRunBudget({
+      timeline,
+      elapsedMs: performance.now() - runStartedAt,
+      maxWallMs,
+      maxCostUsd,
+      maxTokens,
+      warnAtPct: budgetWarnAtPct,
+      checkpointLabel,
+    });
+    if (evalRes.exceeded) {
+      persistContext(rootDir, activeProject.context, contextPath);
       saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+      const reason = evalRes.reason ?? `Exceeded configured Factory budget before ${checkpointLabel}.`;
+      options.onEvent?.(`[BUDGET-EXCEEDED] ${reason}`);
+      appendAudit(
+        rootDir,
+        activeProject.context.artifacts?.audit_trail_path,
+        activeProject.context.stage.current,
+        "factory:budget-breaker",
+        `sdd-factory:budget-${evalRes.metric ?? "limit"}`,
+        "FAIL",
+        reason,
+      );
+      const totalUsageSoFar = sumTokenUsages(timeline.map((t) => t.usage));
+      appendFactoryRunLog(rootDir, {
+        runId,
+        initiativeId: activeProject.context.initiative.id,
+        driver: driverId,
+        rung: rungInfo?.effective,
+        status: "BUDGET_EXCEEDED",
+        steps: step,
+        fixCycles: fixCyclesUsed,
+        tokens: totalUsageSoFar?.totalTokens ?? 0,
+        costUsd: totalUsageSoFar?.costUsd ?? 0,
+        note: reason,
+      });
       return {
         runId,
         status: "BUDGET_EXCEEDED",
         driver: driverId,
-        blockedReason: `Exceeded wall-time budget (${Math.round(maxWallMs / 1000)}s) after ${step} step(s).`,
+        blockedReason: reason,
         reconciliation: reconciliationSummary,
         fixCyclesUsed,
         stepsExecuted: step,
@@ -550,7 +613,93 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         timeline,
       };
     }
+    if (evalRes.warnThresholdReached && !budgetWarnEmitted && evalRes.wrapUpNote) {
+      budgetWarnEmitted = true;
+      budgetWrapUpSuffix = `\n${evalRes.wrapUpNote}`;
+      options.onEvent?.(evalRes.wrapUpNote);
+      appendAudit(
+        rootDir,
+        activeProject.context.artifacts?.audit_trail_path,
+        activeProject.context.stage.current,
+        "factory:budget-breaker",
+        "sdd-factory:budget-warn",
+        "WARN",
+        evalRes.wrapUpNote,
+      );
+    }
+    return null;
+  };
+
+  const enforceReadonlyOrVerifyGuard = (
+    stageLabel: string,
+    roleLabel: string,
+    accessMode: "readonly" | "verify",
+    beforeSnap: WorkspaceMutationSnapshot | null,
+    activeProject: LoadedProject,
+  ): FactoryRunResult | null => {
+    if (!enforceDiffScope || !beforeSnap) return null;
+    const mut = detectUnauthorizedMutations(rootDir, beforeSnap, accessMode);
+    if (mut.ok) return null;
+    const detail = mut.violations.map((v) => v.detail).join("; ");
+    const revertNote =
+      mut.revertedPaths.length > 0 ? ` (reverted tracked file(s): ${mut.revertedPaths.join(", ")})` : "";
+    const msg = `Unauthorized ${accessMode} mutation by ${roleLabel} during ${stageLabel}: ${detail}${revertNote}`;
+    options.onEvent?.(`[SCOPE-GUARD] ${msg}`);
+    activeProject.context.issues = activeProject.context.issues ?? [];
+    activeProject.context.issues.push({
+      id: `SCOPE-${accessMode.toUpperCase()}-${step}`,
+      axis: "standards",
+      severity: "blocking",
+      description: msg,
+      evidence: mut.violations.map((v) => v.path).join(", "),
+      status: "open",
+    });
+    persistContext(rootDir, activeProject.context, contextPath);
+    appendAudit(
+      rootDir,
+      activeProject.context.artifacts?.audit_trail_path,
+      activeProject.context.stage.current,
+      `factory:scope-guard:${roleLabel}`,
+      `sdd-factory:scope-${accessMode}`,
+      "FAIL",
+      msg,
+    );
+    timeline.push({
+      timestamp: new Date().toISOString(),
+      step,
+      action: `SCOPE_GUARD(${stageLabel})`,
+      role: roleLabel,
+      model: "deterministic-harness",
+      verdict: "FAIL",
+      durationMs: 0,
+      summary: msg,
+    });
+    saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+    return {
+      runId,
+      status: "BLOCKED",
+      driver: driverId,
+      blockedReason: msg,
+      reconciliation: reconciliationSummary,
+      fixCyclesUsed,
+      stepsExecuted: step,
+      totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+      pullRequest: activePr ?? undefined,
+      timeline,
+    };
+  };
+
+  const enableStallDetection = options.detectStalls ?? driverId !== "mock";
+  let prevStage5DefectSig: string | null = null;
+  let prevStage5DiffSha: string | null = null;
+  let lastStage5FixSummary = "";
+
+  while (step < maxSteps) {
     const project = loadProject(rootDir, loadOpts);
+    if (step > 0) {
+      const budgetHalt = checkRunBudget(`step ${step + 1}`, project);
+      if (budgetHalt) return budgetHalt;
+    }
     let action = planNextFactoryAction(project, stage5FixCyclesUsed, maxFixCycles, {
       reviewEveryPhase,
       qaMode: effectiveQaMode,
@@ -1006,14 +1155,23 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
           ...(project.context.artifacts?.scan_results ?? []),
         ],
-        objective: phaseReviewObjective,
+        objective: `${phaseReviewObjective}${budgetWrapUpSuffix}`,
         timeoutMs: workerTimeoutMs,
         accessMode: "readonly",
         expectStructuredVerdict: true,
       };
 
+      const phaseReviewBefore = enforceDiffScope ? captureWorkspaceMutationSnapshot(rootDir) : null;
       const res = await revDriver.dispatch(brief);
       const reloaded = loadProject(rootDir, loadOpts);
+      const phaseReviewGuard = enforceReadonlyOrVerifyGuard(
+        `phase_review:${action.stage}`,
+        `stage_reviewer[${revDriverId}]`,
+        "readonly",
+        phaseReviewBefore,
+        reloaded,
+      );
+      if (phaseReviewGuard) return phaseReviewGuard;
       reloaded.context.phase_reviews = reloaded.context.phase_reviews ?? {};
       const blocking = (res.issues ?? []).filter((i) => i.severity === "blocking");
 
@@ -1422,18 +1580,22 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           ...(includeTickets ? collectTicketPointers() : []),
           ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
         ],
-        objective: isTwoStepQuestionGen
-          ? `Generate concise, prioritized open_questions[] (with concrete options & recommended defaults) for all mandatory pack topics in ${contextPath}#discovery.open_questions (status: open). Do NOT auto-confirm decisions — pause so human or answerer agent can answer them.`
-          : action.stage === "discovery" && fs.existsSync(path.join(rootDir, ".mcp.json"))
-            ? `Execute SDD stage 'discovery' cleanly using configured read-only MCP warehouse tools (e.g. sqlite_readonly_mcp: sqlite_list_tables, sqlite_describe_table, sqlite_read_aggregates) where available without reading raw PII values, and persist updates to ${contextPath}.`
-            : action.stage === "runtime_verify"
-              ? `Act as an independent runtime verifier. Run tests, data pipeline, reconciliation, and contract checks without editing production source files, and report observed pass/fail evidence.`
-              : `Execute SDD stage '${action.stage}' cleanly and persist updates to ${contextPath}.`,
+        objective: `${
+          isTwoStepQuestionGen
+            ? `Generate concise, prioritized open_questions[] (with concrete options & recommended defaults) for all mandatory pack topics in ${contextPath}#discovery.open_questions (status: open). Do NOT auto-confirm decisions — pause so human or answerer agent can answer them.`
+            : action.stage === "discovery" && fs.existsSync(path.join(rootDir, ".mcp.json"))
+              ? `Execute SDD stage 'discovery' cleanly using configured read-only MCP warehouse tools (e.g. sqlite_readonly_mcp: sqlite_list_tables, sqlite_describe_table, sqlite_read_aggregates) where available without reading raw PII values, and persist updates to ${contextPath}.`
+              : action.stage === "runtime_verify"
+                ? `Act as an independent runtime verifier. Run tests, data pipeline, reconciliation, and contract checks without editing production source files, and report observed pass/fail evidence.`
+                : `Execute SDD stage '${action.stage}' cleanly and persist updates to ${contextPath}.`
+        }${budgetWrapUpSuffix}`,
         timeoutMs: workerTimeoutMs,
         accessMode: action.stage === "runtime_verify" ? "verify" : "edit",
         expectStructuredVerdict: action.stage === "runtime_verify",
       };
 
+      const runtimeVerifyBefore =
+        enforceDiffScope && action.stage === "runtime_verify" ? captureWorkspaceMutationSnapshot(rootDir) : null;
       let res = await stageDriver.dispatch(brief);
 
       // Stage 6 runtime_verify sandbox network/socket fallback:
@@ -1483,6 +1645,16 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       }
 
       const reloaded = loadProject(rootDir, loadOpts);
+      if (action.stage === "runtime_verify") {
+        const verifyGuard = enforceReadonlyOrVerifyGuard(
+          "runtime_verify",
+          `${action.role}[${stageDriverId}]`,
+          "verify",
+          runtimeVerifyBefore,
+          reloaded,
+        );
+        if (verifyGuard) return verifyGuard;
+      }
       const checkKey = stageToCheckKey(action.stage);
 
       // Stamp deterministic inputs/ provenance snapshot at Discovery completion (IMP-001)
@@ -1686,6 +1858,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         `[START] step ${step} WAVE_${action.waveIndex} [${batch.map((t) => t.id).join(", ")}] via implementer/${model} (driver=${implDriverId})...`,
       );
       const worktrees = batch.map((t) => createTaskWorktree(rootDir, runId, t.id, useWorktrees));
+      const sharedWaveBefore =
+        enforceDiffScope && worktrees.some((w) => !w.isolated) ? captureWorkspaceMutationSnapshot(rootDir) : null;
 
       try {
         const results = await Promise.all(
@@ -1713,7 +1887,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               taskId: task.id,
               outputPaths: task.output_paths,
               pointers,
-              objective: `Implement vertical slice ${task.id} (${task.title}) at seam '${task.seam ?? "public"}' using upstream tdd + deslop.`,
+              objective: `Implement vertical slice ${task.id} (${task.title}) at seam '${task.seam ?? "public"}' using upstream tdd + deslop.${budgetWrapUpSuffix}`,
               timeoutMs: workerTimeoutMs,
             };
             const res = await implDriver.dispatch(brief);
@@ -1723,6 +1897,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
         const reloaded = loadProject(rootDir, loadOpts);
         reloaded.context.stage.current = "implementation";
+        const sharedBatchAllowedPaths = [...new Set(batch.flatMap((t) => t.output_paths ?? []))];
 
         for (const { task, wt, res } of results) {
           if (!res.ok) {
@@ -1748,6 +1923,64 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               stepsExecuted: step,
               timeline,
             };
+          }
+
+          // IMP-011: Cross-driver mechanical diff-scope audit BEFORE merging isolated worktree into parent branch
+          if (enforceDiffScope) {
+            const allowedForAudit = wt.isolated ? (task.output_paths ?? []) : sharedBatchAllowedPaths;
+            const scopeAudit = auditWorktreeDiffScope(wt.workDir, allowedForAudit, {
+              beforeSnapshot: wt.isolated ? undefined : (sharedWaveBefore ?? undefined),
+            });
+            if (!scopeAudit.ok) {
+              const scopeDetail = scopeAudit.violations.map((v) => v.detail).join("; ");
+              const scopeMsg = `Diff-scope violation on task ${task.id} (blocked before merge): ${scopeDetail}`;
+              options.onEvent?.(`[SCOPE-GUARD] ${scopeMsg}`);
+              reloaded.context.issues = reloaded.context.issues ?? [];
+              reloaded.context.issues.push({
+                id: `SCOPE-${task.id}`,
+                axis: "standards",
+                severity: "blocking",
+                description: scopeMsg,
+                evidence: scopeAudit.violations.map((v) => v.path).join(", "),
+                status: "open",
+              });
+              persistContext(rootDir, reloaded.context, contextPath);
+              appendAudit(
+                rootDir,
+                reloaded.context.artifacts?.audit_trail_path,
+                "implementation",
+                `factory:scope-guard:${task.id}`,
+                `sdd-factory:wave-${action.waveIndex}-scope`,
+                "FAIL",
+                scopeMsg,
+              );
+              timeline.push({
+                timestamp: new Date().toISOString(),
+                step,
+                action: `WAVE_${action.waveIndex}_TASK`,
+                role: "implementer",
+                model,
+                taskId: task.id,
+                worktree: wt.isolated ? wt.branchName : "shared",
+                verdict: "FAIL",
+                durationMs: res.durationMs,
+                usage: res.usage,
+                summary: scopeMsg,
+              });
+              saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+              return {
+                runId,
+                status: "BLOCKED",
+                driver: implDriverId,
+                blockedReason: scopeMsg,
+                reconciliation: reconciliationSummary,
+                fixCyclesUsed,
+                stepsExecuted: step,
+                totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+                pullRequest: activePr ?? undefined,
+                timeline,
+              };
+            }
           }
 
           // Merge isolated worktree sequentially into parent branch
@@ -1798,18 +2031,21 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           let lastWaveBlocking: Array<{ id: string; description: string; evidence: string }> = [];
 
           while (!waveClean) {
+            const waveRevBudgetHalt = checkRunBudget(`WAVE_${action.waveIndex}_REVIEW`, reloaded);
+            if (waveRevBudgetHalt) return waveRevBudgetHalt;
             const liveBatchTasks = batch.map((t) => reloaded.context.tasks.find((x) => x.id === t.id) ?? t);
             const waveReviewedFiles = [...new Set(liveBatchTasks.flatMap((t) => t.output_paths ?? []))];
             const waveLenses = resolveSpecialistLenses(waveReviewedFiles, reloaded);
             const waveTaskIds = batch.map((t) => t.id).join(", ");
             const isWaveReReview = waveFixCycles > 0 && lastWaveBlocking.length > 0;
             const waveReviewObjective = isWaveReReview
-              ? `CONVERGENT RE-REVIEW (Cycle ${waveFixCycles + 1}) of Wave ${action.waveIndex} tasks [${waveTaskIds}]. Verify ONLY that the previously raised blocking findings are resolved and caused no direct regressions — do NOT introduce new wishlist or net-new scope findings. Previously raised blocking findings:\n${lastWaveBlocking.map((b) => `- [${b.id}] ${b.description}${b.evidence ? ` (${b.evidence})` : ""}`).join("\n")}${draftRungPolicyNote}`
-              : `Independently audit Wave ${action.waveIndex} tasks [${waveTaskIds}] for seam integrity, SQL/data-model hygiene, PII safety, and spec fidelity before Wave ${action.waveIndex + 1} begins. Perform an EXHAUSTIVE single-pass audit and report EVERY blocking defect in one complete list so the fix cycle converges cleanly.${waveLenses.reviewObjectiveAddendum}${draftRungPolicyNote}`;
+              ? `CONVERGENT RE-REVIEW (Cycle ${waveFixCycles + 1}) of Wave ${action.waveIndex} tasks [${waveTaskIds}]. Verify ONLY that the previously raised blocking findings are resolved and caused no direct regressions — do NOT introduce new wishlist or net-new scope findings. Previously raised blocking findings:\n${lastWaveBlocking.map((b) => `- [${b.id}] ${b.description}${b.evidence ? ` (${b.evidence})` : ""}`).join("\n")}${draftRungPolicyNote}${budgetWrapUpSuffix}`
+              : `Independently audit Wave ${action.waveIndex} tasks [${waveTaskIds}] for seam integrity, SQL/data-model hygiene, PII safety, and spec fidelity before Wave ${action.waveIndex + 1} begins. Perform an EXHAUSTIVE single-pass audit and report EVERY blocking defect in one complete list so the fix cycle converges cleanly.${waveLenses.reviewObjectiveAddendum}${draftRungPolicyNote}${budgetWrapUpSuffix}`;
 
             options.onEvent?.(
               `[START] step ${step} WAVE_${action.waveIndex}_REVIEW via stage_reviewer/${waveRevModel.model} (driver=${waveRevDriverId})...`,
             );
+            const waveRevBefore = enforceDiffScope ? captureWorkspaceMutationSnapshot(rootDir) : null;
             const waveRevRes = await waveRevDriver.dispatch({
               runId,
               role: "stage_reviewer",
@@ -1829,6 +2065,14 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               accessMode: "readonly",
               expectStructuredVerdict: true,
             });
+            const waveRevGuard = enforceReadonlyOrVerifyGuard(
+              `wave_review:${waveKey}`,
+              `stage_reviewer[${waveRevDriverId}]`,
+              "readonly",
+              waveRevBefore,
+              reloaded,
+            );
+            if (waveRevGuard) return waveRevGuard;
             const waveBlocking = (waveRevRes.issues ?? []).filter((i) => i.severity === "blocking");
             reloaded.context.phase_reviews = reloaded.context.phase_reviews ?? {};
 
@@ -2038,6 +2282,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 expansionMsg,
               );
             }
+            const waveFixBudgetHalt = checkRunBudget(`WAVE_${action.waveIndex}_FIX`, reloaded);
+            if (waveFixBudgetHalt) return waveFixBudgetHalt;
+            const waveFixBefore = enforceDiffScope ? captureWorkspaceMutationSnapshot(rootDir) : null;
             const fixRes = await implDriver.dispatch({
               runId,
               role: "implementer",
@@ -2048,7 +2295,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               workerPreamblePath: preamble,
               pointers: [contextPath, ...expandedOutPaths],
               outputPaths: expandedOutPaths,
-              objective: `Fix blocking Wave ${action.waveIndex} review findings (${waveBlocking.map((b) => b.description).join("; ")}) cleanly and verify tests.${extraCrossTaskFiles.length > 0 ? ` Cross-task shared-root-cause escape hatch enabled for reviewer-cited file(s): ${extraCrossTaskFiles.join(", ")}.` : ""}`,
+              objective: `Fix blocking Wave ${action.waveIndex} review findings (${waveBlocking.map((b) => b.description).join("; ")}) cleanly and verify tests.${extraCrossTaskFiles.length > 0 ? ` Cross-task shared-root-cause escape hatch enabled for reviewer-cited file(s): ${extraCrossTaskFiles.join(", ")}.` : ""}${budgetWrapUpSuffix}`,
               timeoutMs: workerTimeoutMs,
               accessMode: "edit",
               rejectedApproaches: waveRejected.length > 0 ? waveRejected : undefined,
@@ -2065,6 +2312,48 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               usage: fixRes.usage,
               summary: fixRes.summary,
             });
+            if (enforceDiffScope && waveFixBefore) {
+              const waveFixAudit = auditWorktreeDiffScope(rootDir, expandedOutPaths, {
+                beforeSnapshot: waveFixBefore,
+              });
+              if (!waveFixAudit.ok) {
+                const detail = waveFixAudit.violations.map((v) => v.detail).join("; ");
+                const scopeMsg = `Diff-scope violation during WAVE_${action.waveIndex}_FIX: ${detail}`;
+                options.onEvent?.(`[SCOPE-GUARD] ${scopeMsg}`);
+                reloaded.context.issues = reloaded.context.issues ?? [];
+                reloaded.context.issues.push({
+                  id: `SCOPE-WAVE-${action.waveIndex}-FIX-${waveFixCycles}`,
+                  axis: "standards",
+                  severity: "blocking",
+                  description: scopeMsg,
+                  evidence: waveFixAudit.violations.map((v) => v.path).join(", "),
+                  status: "open",
+                });
+                persistContext(rootDir, reloaded.context, contextPath);
+                appendAudit(
+                  rootDir,
+                  reloaded.context.artifacts?.audit_trail_path,
+                  "implementation",
+                  `factory:scope-guard:wave-fix:${waveKey}`,
+                  `sdd-factory:wave-${action.waveIndex}-fix-scope`,
+                  "FAIL",
+                  scopeMsg,
+                );
+                saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+                return {
+                  runId,
+                  status: "BLOCKED",
+                  driver: implDriverId,
+                  blockedReason: scopeMsg,
+                  reconciliation: reconciliationSummary,
+                  fixCyclesUsed,
+                  stepsExecuted: step,
+                  totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+                  pullRequest: activePr ?? undefined,
+                  timeline,
+                };
+              }
+            }
             if (!fixRes.ok) {
               persistContext(rootDir, reloaded.context, contextPath);
               saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
@@ -2317,6 +2606,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           ? "Perform an EXHAUSTIVE single-pass audit across ALL src/, tests/, and scripts/ files and report EVERY blocking defect in one complete list (do not hold findings back for later cycles)."
           : `Re-verify that all previously raised blocking findings are completely resolved across the entire repo (src/, tests/, scripts/) and check ONLY for regressions or incomplete fixes — do not expand scope with unrelated new nits.`;
 
+      const twoAxisBefore = enforceDiffScope ? captureWorkspaceMutationSnapshot(rootDir) : null;
       const [stdRes, specRes] = await Promise.all([
         stdDriver.dispatch({
           runId,
@@ -2327,7 +2617,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           cwd: rootDir,
           workerPreamblePath: preamble,
           pointers: [".sdd/constitution.md", contextPath, ...stage5Lenses.checklistPointers],
-          objective: `Axis A (Standards, cycle ${action.cycle}): audit implementation against constitution, Domain Pack checklists, SQL/data-model hygiene, and anti-slop rules.${stage5Lenses.reviewObjectiveAddendum} ${cycleGuidance}`,
+          objective: `Axis A (Standards, cycle ${action.cycle}): audit implementation against constitution, Domain Pack checklists, SQL/data-model hygiene, and anti-slop rules.${stage5Lenses.reviewObjectiveAddendum} ${cycleGuidance}${budgetWrapUpSuffix}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "readonly",
           expectStructuredVerdict: true,
@@ -2344,7 +2634,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             contextPath,
             ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
           ],
-          objective: `Axis B (Spec Fidelity, cycle ${action.cycle}): audit implementation strictly against spec REQ-* lines and confirmed decisions. ${cycleGuidance}`,
+          objective: `Axis B (Spec Fidelity, cycle ${action.cycle}): audit implementation strictly against spec REQ-* lines and confirmed decisions. ${cycleGuidance}${budgetWrapUpSuffix}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "readonly",
           expectStructuredVerdict: true,
@@ -2352,6 +2642,14 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       ]);
 
       const reloaded = loadProject(rootDir, loadOpts);
+      const twoAxisGuard = enforceReadonlyOrVerifyGuard(
+        `two_axis_review:cycle-${action.cycle}`,
+        `reviewer_standards+reviewer_spec`,
+        "readonly",
+        twoAxisBefore,
+        reloaded,
+      );
+      if (twoAxisGuard) return twoAxisGuard;
       reloaded.context.stage.current = "validation";
       reloaded.context.issues = reloaded.context.issues ?? [];
 
@@ -2365,6 +2663,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         options.runDoubtCritic ?? (driverId !== "mock" && !options.driver);
       const doubtEval = evaluateDoubtDrivenTriggers(rootDir, reloaded, stage5ChangedFiles);
       if (allowDoubtDispatch && doubtEval.shouldTrigger && action.cycle <= doubtEval.maxCycles) {
+        const criticBudgetHalt = checkRunBudget("ADVERSARIAL_CRITIC", reloaded);
+        if (criticBudgetHalt) return criticBudgetHalt;
         const criticRoleExists = Boolean(
           options.roleDriverInstances?.adversarial_critic ||
             options.roleDrivers?.adversarial_critic ||
@@ -2377,6 +2677,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         options.onEvent?.(
           `[START] step ${step} ADVERSARIAL_CRITIC (cycle ${action.cycle}/${doubtEval.maxCycles}, triggers=[${doubtEval.matchedTriggers.join(", ")}]) via ${criticDriverId}/${criticModel.model}...`,
         );
+        const criticBefore = enforceDiffScope ? captureWorkspaceMutationSnapshot(rootDir) : null;
         const criticRes = await criticDriver.dispatch({
           runId,
           role: "adversarial_critic",
@@ -2391,11 +2692,19 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             ...stage5Lenses.checklistPointers,
             ...stage5ChangedFiles.slice(0, 12),
           ],
-          objective: `Adversarial Evidence-Only Critic (doubt_driven cycle ${action.cycle}/${doubtEval.maxCycles}; triggers=[${doubtEval.matchedTriggers.join(", ")}]). Do NOT trust author summaries; verify concrete security, PII, migration, and contract risks directly against files and read-only commands. Every blocking issue MUST cite concrete file:line or command/output evidence — unverified speculation will be mechanically dropped.`,
+          objective: `Adversarial Evidence-Only Critic (doubt_driven cycle ${action.cycle}/${doubtEval.maxCycles}; triggers=[${doubtEval.matchedTriggers.join(", ")}]). Do NOT trust author summaries; verify concrete security, PII, migration, and contract risks directly against files and read-only commands. Every blocking issue MUST cite concrete file:line or command/output evidence — unverified speculation will be mechanically dropped.${budgetWrapUpSuffix}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "verify",
           expectStructuredVerdict: true,
         });
+        const criticGuard = enforceReadonlyOrVerifyGuard(
+          `adversarial_critic:cycle-${action.cycle}`,
+          `adversarial_critic[${criticDriverId}]`,
+          "verify",
+          criticBefore,
+          reloaded,
+        );
+        if (criticGuard) return criticGuard;
 
         const rawCriticIssues = (criticRes.issues ?? []).map((iss) => ({ ...iss, axis: "doubt" as const }));
         const { verified: verifiedDoubt, droppedUnverifiedCount } = filterEvidenceOnlyDoubtIssues(rawCriticIssues);
@@ -2643,7 +2952,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         cwd: rootDir,
         workerPreamblePath: preamble,
         pointers: [contextPath, ...scope.targetFiles],
-        objective: `Fix ALL ${action.blockingIssues.length} blocking review issue(s) (cycle ${action.cycle}/${maxFixCycles}) across EVERY matching file in src/, tests/, and scripts/ (not only the single example file cited in evidence), preserve already-verified seams, run deslop, and verify all tests pass:\n${numberedIssues}`,
+        objective: `Fix ALL ${action.blockingIssues.length} blocking review issue(s) (cycle ${action.cycle}/${maxFixCycles}) across EVERY matching file in src/, tests/, and scripts/ (not only the single example file cited in evidence), preserve already-verified seams, run deslop, and verify all tests pass:\n${numberedIssues}${budgetWrapUpSuffix}`,
         timeoutMs: workerTimeoutMs,
         preserveVerified: scope.preserveVerified.length > 0 ? scope.preserveVerified : undefined,
         rejectedApproaches: priorRejected.length > 0 ? priorRejected : undefined,

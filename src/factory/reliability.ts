@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { sumTokenUsages } from "../cost-tracker.ts";
 import { computeInputsFingerprint, diffInputsFiles } from "../inputs-manifest.ts";
 import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { sliceSpecForTask } from "../spec-slicer.ts";
@@ -1665,4 +1666,189 @@ export function saveRunFingerprint(rootDir: string, sha: string, initiativeId?: 
   fs.mkdirSync(path.dirname(fullPath), { recursive: true });
   fs.writeFileSync(fullPath, `${sha}\n`, "utf8");
   return fingerprintPath;
+}
+
+export interface RunBudgetEvaluation {
+  exceeded: boolean;
+  metric?: "wall_time" | "cost_usd" | "tokens";
+  used: number;
+  limit?: number;
+  utilizationPct: number;
+  warnThresholdReached: boolean;
+  spentUsd: number;
+  spentTokens: number;
+  elapsedMs: number;
+  reason?: string;
+  wrapUpNote?: string;
+}
+
+/**
+ * Resolves the effective cumulative token limit from explicit CLI/option overrides,
+ * `factory.budgets.max_tokens`, or (when `enforce_tier_token_budget` is true) the
+ * active `context.initiative.change_tier` ceiling under `governance.token_budget`.
+ */
+export function resolveEffectiveTokenBudgetLimit(
+  project: LoadedProject,
+  opts?: { maxTokens?: number; enforceTierTokenBudget?: boolean },
+): { maxTokens?: number; source?: string } {
+  if (typeof opts?.maxTokens === "number" && Number.isFinite(opts.maxTokens) && opts.maxTokens > 0) {
+    return { maxTokens: Math.floor(opts.maxTokens), source: "cli_override" };
+  }
+  const cfgBudgets = project.config.factory?.budgets;
+  if (typeof cfgBudgets?.max_tokens === "number" && Number.isFinite(cfgBudgets.max_tokens) && cfgBudgets.max_tokens > 0) {
+    return { maxTokens: Math.floor(cfgBudgets.max_tokens), source: "factory.budgets.max_tokens" };
+  }
+  const enforceTier = opts?.enforceTierTokenBudget ?? Boolean(cfgBudgets?.enforce_tier_token_budget);
+  if (enforceTier) {
+    const tier = project.context.initiative?.change_tier ?? "full_rerun";
+    const tb = project.config.governance?.token_budget;
+    const limit =
+      tier === "amendment"
+        ? tb?.amendment_max
+        : tier === "partial_rerun"
+          ? tb?.partial_rerun_max
+          : tb?.full_rerun_max;
+    if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) {
+      return { maxTokens: Math.floor(limit), source: `governance.token_budget.${tier}` };
+    }
+  }
+  return {};
+}
+
+/**
+ * Pure deterministic Factory budget evaluator (IMP-012): evaluates cumulative USD cost,
+ * cumulative tokens, and wall-clock elapsed time against configured ceilings, plus
+ * soft wrap-up threshold (`warnAtPct`, default 80%).
+ */
+export function evaluateRunBudget(params: {
+  timeline: FactoryTimelineEntry[];
+  elapsedMs: number;
+  maxWallMs: number;
+  maxCostUsd?: number;
+  maxTokens?: number;
+  warnAtPct?: number;
+  checkpointLabel?: string;
+}): RunBudgetEvaluation {
+  const usage = sumTokenUsages(params.timeline.map((t) => t.usage));
+  const spentUsd = Number((usage?.costUsd ?? 0).toFixed(6));
+  const spentTokens = usage?.totalTokens ?? 0;
+  const elapsedMs = Math.max(0, params.elapsedMs);
+  const warnAtPct =
+    typeof params.warnAtPct === "number" && Number.isFinite(params.warnAtPct)
+      ? Math.min(99, Math.max(1, params.warnAtPct))
+      : 80;
+  const where = params.checkpointLabel ? ` before ${params.checkpointLabel}` : "";
+
+  const ratios: Array<{ metric: "wall_time" | "cost_usd" | "tokens"; pct: number; used: number; limit: number }> = [];
+  if (typeof params.maxCostUsd === "number" && Number.isFinite(params.maxCostUsd) && params.maxCostUsd > 0) {
+    ratios.push({
+      metric: "cost_usd",
+      pct: (spentUsd / params.maxCostUsd) * 100,
+      used: spentUsd,
+      limit: params.maxCostUsd,
+    });
+  }
+  if (typeof params.maxTokens === "number" && Number.isFinite(params.maxTokens) && params.maxTokens > 0) {
+    ratios.push({
+      metric: "tokens",
+      pct: (spentTokens / params.maxTokens) * 100,
+      used: spentTokens,
+      limit: params.maxTokens,
+    });
+  }
+  if (Number.isFinite(params.maxWallMs) && params.maxWallMs > 0) {
+    ratios.push({
+      metric: "wall_time",
+      pct: (elapsedMs / params.maxWallMs) * 100,
+      used: Math.round(elapsedMs / 1000),
+      limit: Math.round(params.maxWallMs / 1000),
+    });
+  }
+
+  // Evaluate hard breaches in highest-priority order: USD cost -> tokens -> wall time
+  if (
+    typeof params.maxCostUsd === "number" &&
+    Number.isFinite(params.maxCostUsd) &&
+    params.maxCostUsd > 0 &&
+    spentUsd >= params.maxCostUsd
+  ) {
+    return {
+      exceeded: true,
+      metric: "cost_usd",
+      used: spentUsd,
+      limit: params.maxCostUsd,
+      utilizationPct: Number(((spentUsd / params.maxCostUsd) * 100).toFixed(1)),
+      warnThresholdReached: true,
+      spentUsd,
+      spentTokens,
+      elapsedMs,
+      reason: `Exceeded USD cost budget ($${spentUsd.toFixed(4)} / $${params.maxCostUsd.toFixed(4)})${where} (${spentTokens.toLocaleString()} tokens used). Resume with a higher --max-cost cap.`,
+    };
+  }
+
+  if (
+    typeof params.maxTokens === "number" &&
+    Number.isFinite(params.maxTokens) &&
+    params.maxTokens > 0 &&
+    spentTokens >= params.maxTokens
+  ) {
+    return {
+      exceeded: true,
+      metric: "tokens",
+      used: spentTokens,
+      limit: params.maxTokens,
+      utilizationPct: Number(((spentTokens / params.maxTokens) * 100).toFixed(1)),
+      warnThresholdReached: true,
+      spentUsd,
+      spentTokens,
+      elapsedMs,
+      reason: `Exceeded cumulative token budget (${spentTokens.toLocaleString()} / ${params.maxTokens.toLocaleString()} tokens)${where} ($${spentUsd.toFixed(4)} USD spent). Resume with a higher --max-tokens cap.`,
+    };
+  }
+
+  if (Number.isFinite(params.maxWallMs) && params.maxWallMs > 0 && elapsedMs > params.maxWallMs) {
+    const usedSec = Math.round(elapsedMs / 1000);
+    const limitSec = Math.round(params.maxWallMs / 1000);
+    return {
+      exceeded: true,
+      metric: "wall_time",
+      used: usedSec,
+      limit: limitSec,
+      utilizationPct: Number(((elapsedMs / params.maxWallMs) * 100).toFixed(1)),
+      warnThresholdReached: true,
+      spentUsd,
+      spentTokens,
+      elapsedMs,
+      reason: `Exceeded wall-time budget (${usedSec}s / ${limitSec}s)${where} (${spentTokens.toLocaleString()} tokens, $${spentUsd.toFixed(4)} USD).`,
+    };
+  }
+
+  // Find highest utilization metric for soft wrap-up warning
+  const highest = ratios.sort((a, b) => b.pct - a.pct)[0];
+  const utilizationPct = highest ? Number(highest.pct.toFixed(1)) : 0;
+  const warnThresholdReached = Boolean(highest && highest.pct >= warnAtPct);
+
+  let wrapUpNote: string | undefined;
+  if (warnThresholdReached && highest) {
+    const capSummary =
+      highest.metric === "cost_usd"
+        ? `$${spentUsd.toFixed(4)}/$${highest.limit.toFixed(4)} USD`
+        : highest.metric === "tokens"
+          ? `${spentTokens.toLocaleString()}/${highest.limit.toLocaleString()} tokens`
+          : `${highest.used}s/${highest.limit}s wall-time`;
+    wrapUpNote = `[BUDGET-WARN] Factory run reached ${utilizationPct}% of configured ${highest.metric} budget (${capSummary}) — prioritize convergence, avoid redundant file re-reads, and complete current task cleanly.`;
+  }
+
+  return {
+    exceeded: false,
+    metric: highest?.metric,
+    used: highest?.used ?? 0,
+    limit: highest?.limit,
+    utilizationPct,
+    warnThresholdReached,
+    spentUsd,
+    spentTokens,
+    elapsedMs,
+    wrapUpNote,
+  };
 }

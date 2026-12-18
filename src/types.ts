@@ -261,9 +261,19 @@ export interface SddConfig {
     self_improve?: SelfImproveConfig;
     /** Pluggable VCS / Pull Request workflow (change=branch+PR, review=PR comment, approve=PR merge) */
     vcs?: VcsConfig;
+    /** Cross-driver mechanical diff-scope & readonly/verify mutation guard (IMP-011; defaults to true for live CLI drivers) */
+    enforce_diff_scope?: boolean;
     budgets?: {
       max_wall_minutes?: number;
       per_worker_timeout_ms?: number;
+      /** Optional cumulative USD cost ceiling across the Factory run (IMP-012) */
+      max_cost_usd?: number;
+      /** Optional cumulative token ceiling across the Factory run (IMP-012) */
+      max_tokens?: number;
+      /** When true and max_tokens is unset, enforce governance.token_budget for the active change_tier (IMP-012) */
+      enforce_tier_token_budget?: boolean;
+      /** Soft budget wrap-up warning percentage threshold (default: 80) */
+      warn_at_pct?: number;
     };
   };
   /** Pluggable repo/data-product knowledge graph automatically connected to all agents via MCP */

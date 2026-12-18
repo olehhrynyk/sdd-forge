@@ -3,6 +3,7 @@ import path from "node:path";
 import { validateOdpsFile } from "../skills/packs/open-data-product/scripts/validate-odps.ts";
 import { analyzeAiSource, runAiCheck } from "./ai-check.ts";
 import { analyzeEtlSource, runEtlCheck } from "./etl-check.ts";
+import { detectWaveOutputPathCollisions } from "./factory/scope-guard.ts";
 import { checkInputsHygiene } from "./inputs-hygiene.ts";
 import { computeTaskWaves, loadProject, resolveEffectiveGates } from "./loader.ts";
 import { scanContentForSecrets } from "./secret-scanner.ts";
@@ -187,6 +188,13 @@ export function evaluateStageGate(
       const dag = computeTaskWaves(tasks);
       if (!dag.valid) {
         failures.push(...dag.errors);
+      } else {
+        const waveCollisions = detectWaveOutputPathCollisions(dag.waves);
+        for (const col of waveCollisions.collisions) {
+          failures.push(
+            `Parallel wave ${col.waveIndex} output_paths collision on '${col.path}' between sibling tasks [${col.taskIds.join(", ")}] — serialize with blocked_by or assign disjoint files.`,
+          );
+        }
       }
       for (const t of tasks) {
         if (!t.seam) failures.push(`Task ${t.id} missing public 'seam'`);

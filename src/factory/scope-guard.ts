@@ -1,0 +1,513 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { scanContentForSecrets } from "../secret-scanner.ts";
+import type { SddTask } from "../types.ts";
+
+export interface WaveOutputPathCollision {
+  waveIndex: number;
+  path: string;
+  taskIds: string[];
+}
+
+export interface WaveCollisionAuditResult {
+  ok: boolean;
+  collisions: WaveOutputPathCollision[];
+}
+
+export interface DiffFileChange {
+  path: string;
+  kind: "added" | "modified" | "deleted";
+}
+
+export interface ScopeViolation {
+  kind: "out_of_scope" | "immutable_governance" | "undeclared_test_deletion" | "secret_leak" | "unauthorized_mutation";
+  path: string;
+  detail: string;
+}
+
+export interface WorktreeScopeAuditResult {
+  ok: boolean;
+  changedFiles: DiffFileChange[];
+  violations: ScopeViolation[];
+}
+
+export interface WorkspaceMutationSnapshot {
+  rootDir: string;
+  capturedAt: string;
+  isGitRepo: boolean;
+  files: Map<string, string>;
+}
+
+export interface UnauthorizedMutationResult {
+  ok: boolean;
+  accessMode: "readonly" | "verify";
+  changedFiles: DiffFileChange[];
+  violations: ScopeViolation[];
+  revertedPaths: string[];
+}
+
+const IMMUTABLE_GOVERNANCE_PATHS = new Set([".sdd/config.yaml", ".sdd/constitution.md"]);
+
+const IGNORED_WALK_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".venv",
+  "venv",
+  ".next",
+]);
+
+const EPHEMERAL_PREFIXES = [
+  ".sdd/audit/",
+  ".sdd/slices/",
+  ".sdd/cache/",
+  ".sdd/worktrees/",
+  ".sdd/prs/",
+  "__pycache__/",
+  ".pytest_cache/",
+  ".mypy_cache/",
+  ".ruff_cache/",
+];
+
+const VERIFY_PROTECTED_EXACT = new Set([
+  ".sdd/config.yaml",
+  ".sdd/constitution.md",
+  ".sdd/spec.md",
+  ".sdd/design.md",
+  ".sdd/tools.yaml",
+  "odps.yaml",
+  "package.json",
+  "pyproject.toml",
+]);
+
+const VERIFY_PROTECTED_PREFIXES = [
+  "src/",
+  "tests/",
+  "scripts/",
+  "contracts/",
+  "openspec/",
+  "schemas/",
+  "skills/",
+  "adapters/",
+];
+
+export function normalizeScopePath(raw: string): string {
+  return raw
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^\.\//, "")
+    .replace(/\/+/g, "/")
+    .replace(/\/$/, "");
+}
+
+function isEphemeralPath(rel: string): boolean {
+  const norm = normalizeScopePath(rel);
+  if (!norm) return true;
+  if (norm.endsWith(".pyc") || norm.endsWith(".pyo")) return true;
+  return EPHEMERAL_PREFIXES.some((prefix) => norm === prefix.slice(0, -1) || norm.startsWith(prefix));
+}
+
+function isTestPath(rel: string): boolean {
+  const norm = normalizeScopePath(rel);
+  return (
+    norm.startsWith("tests/") ||
+    norm.includes("/tests/") ||
+    /\.test\.[cm]?[jt]sx?$/i.test(norm) ||
+    /\.spec\.[cm]?[jt]sx?$/i.test(norm) ||
+    /(^|\/)test_[^/]+\.py$/i.test(norm) ||
+    /_test\.py$/i.test(norm)
+  );
+}
+
+function isVerifyProtectedPath(rel: string): boolean {
+  const norm = normalizeScopePath(rel);
+  if (VERIFY_PROTECTED_EXACT.has(norm)) return true;
+  return VERIFY_PROTECTED_PREFIXES.some((prefix) => norm.startsWith(prefix));
+}
+
+function globToRegExp(pattern: string): RegExp {
+  const norm = normalizeScopePath(pattern);
+  let regex = "^";
+  for (let i = 0; i < norm.length; i++) {
+    const ch = norm[i];
+    if (ch === "*") {
+      if (norm[i + 1] === "*") {
+        i++;
+        if (norm[i + 1] === "/") {
+          i++;
+          regex += "(?:.*/)?";
+        } else {
+          regex += ".*";
+        }
+      } else {
+        regex += "[^/]*";
+      }
+    } else if (ch === "?") {
+      regex += "[^/]";
+    } else if ("\\^$+?.()|[]{}".includes(ch)) {
+      regex += `\\${ch}`;
+    } else {
+      regex += ch;
+    }
+  }
+  regex += "$";
+  return new RegExp(regex);
+}
+
+export function matchesAllowedOutputPath(relPath: string, allowedPatterns: string[]): boolean {
+  const norm = normalizeScopePath(relPath);
+  for (const rawPattern of allowedPatterns) {
+    const pat = normalizeScopePath(rawPattern);
+    if (!pat) continue;
+    if (pat.includes("*") || pat.includes("?")) {
+      if (globToRegExp(pat).test(norm)) return true;
+    } else if (norm === pat || norm.startsWith(`${pat}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
+  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  return {
+    ok: proc.exitCode === 0,
+    stdout: new TextDecoder().decode(proc.stdout),
+    stderr: new TextDecoder().decode(proc.stderr),
+  };
+}
+
+function hashFileFingerprint(fullPath: string): string {
+  const stat = fs.statSync(fullPath);
+  // Avoid hashing huge binary fixtures; size+mtime still detects mutations deterministically
+  if (stat.size > 5 * 1024 * 1024) {
+    return `stat:${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+  }
+  const buf = fs.readFileSync(fullPath);
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function walkWorkspaceFiles(rootDir: string): Map<string, string> {
+  const files = new Map<string, string>();
+  if (!fs.existsSync(rootDir)) return files;
+
+  const walk = (cur: string, relPrefix: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (IGNORED_WALK_DIRS.has(entry.name) || isEphemeralPath(rel)) continue;
+        walk(path.join(cur, entry.name), rel);
+      } else if (entry.isFile()) {
+        const norm = normalizeScopePath(rel);
+        if (isEphemeralPath(norm)) continue;
+        try {
+          files.set(norm, hashFileFingerprint(path.join(cur, entry.name)));
+        } catch {
+          // Ignore transient files disappearing mid-walk
+        }
+      }
+    }
+  };
+
+  walk(rootDir, "");
+  return files;
+}
+
+/**
+ * Checks each concurrent execution wave from `computeTaskWaves()` for overlapping
+ * normalized `output_paths` claimed by 2+ sibling tasks in the same wave.
+ * Tasks in different sequential waves (ordered by `blocked_by`) do NOT collide.
+ */
+export function detectWaveOutputPathCollisions(waves: SddTask[][]): WaveCollisionAuditResult {
+  const collisions: WaveOutputPathCollision[] = [];
+  for (let i = 0; i < waves.length; i++) {
+    const wave = waves[i] ?? [];
+    if (wave.length < 2) continue;
+    const ownersByPath = new Map<string, string[]>();
+    for (const task of wave) {
+      const seenInTask = new Set<string>();
+      for (const rawOut of task.output_paths ?? []) {
+        const norm = normalizeScopePath(rawOut);
+        if (!norm || seenInTask.has(norm)) continue;
+        seenInTask.add(norm);
+        const list = ownersByPath.get(norm) ?? [];
+        list.push(task.id);
+        ownersByPath.set(norm, list);
+      }
+    }
+    for (const [normPath, taskIds] of [...ownersByPath.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      if (taskIds.length > 1) {
+        collisions.push({
+          waveIndex: i + 1,
+          path: normPath,
+          taskIds: [...taskIds].sort(),
+        });
+      }
+    }
+  }
+  return { ok: collisions.length === 0, collisions };
+}
+
+/**
+ * Captures a deterministic pre-dispatch fingerprint snapshot of files under `rootDir`
+ * for non-worktree / readonly / verify mutation audits.
+ */
+export function captureWorkspaceMutationSnapshot(rootDir: string): WorkspaceMutationSnapshot {
+  const gitCheck = runGit(["rev-parse", "--is-inside-work-tree"], rootDir);
+  return {
+    rootDir: path.resolve(rootDir),
+    capturedAt: new Date().toISOString(),
+    isGitRepo: gitCheck.ok && gitCheck.stdout.trim() === "true",
+    files: walkWorkspaceFiles(rootDir),
+  };
+}
+
+export function listChangesSinceSnapshot(
+  rootDir: string,
+  before: WorkspaceMutationSnapshot,
+): DiffFileChange[] {
+  const after = walkWorkspaceFiles(rootDir);
+  const changes: DiffFileChange[] = [];
+
+  for (const [rel, afterHash] of after.entries()) {
+    const prevHash = before.files.get(rel);
+    if (prevHash === undefined) {
+      changes.push({ path: rel, kind: "added" });
+    } else if (prevHash !== afterHash) {
+      changes.push({ path: rel, kind: "modified" });
+    }
+  }
+  for (const rel of before.files.keys()) {
+    if (!after.has(rel)) {
+      changes.push({ path: rel, kind: "deleted" });
+    }
+  }
+
+  return changes.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, "\\");
+  }
+  return trimmed;
+}
+
+/**
+ * Lists added/modified/deleted files in a git worktree relative to `workDir`.
+ * Handles monorepo subdirectories accurately via `git rev-parse --show-prefix`:
+ * files inside `workDir` are stripped to project-relative paths, while files
+ * outside `workDir` retain a `../<repo-rel>` prefix so they are caught as out-of-scope.
+ */
+export function listWorktreeGitChanges(workDir: string): DiffFileChange[] | null {
+  const check = runGit(["rev-parse", "--is-inside-work-tree"], workDir);
+  if (!check.ok || check.stdout.trim() !== "true") return null;
+
+  const prefixRes = runGit(["rev-parse", "--show-prefix"], workDir);
+  const rawPrefix = prefixRes.ok ? normalizeScopePath(prefixRes.stdout) : "";
+  const prefixWithSlash = rawPrefix ? `${rawPrefix}/` : "";
+
+  const status = runGit(["status", "--porcelain", "-uall"], workDir);
+  if (!status.ok) return null;
+
+  const toWorkDirRel = (repoRelRaw: string): string => {
+    const repoRel = normalizeScopePath(unquoteGitPath(repoRelRaw));
+    if (!prefixWithSlash) return repoRel;
+    if (repoRel.startsWith(prefixWithSlash)) {
+      return repoRel.slice(prefixWithSlash.length);
+    }
+    return `../${repoRel}`;
+  };
+
+  const byPath = new Map<string, DiffFileChange["kind"]>();
+  for (const line of status.stdout.split(/\r?\n/)) {
+    if (line.length < 4) continue;
+    const xy = line.slice(0, 2);
+    const body = line.slice(3);
+    if (xy.includes("R") || xy.includes("C")) {
+      const arrowIdx = body.indexOf(" -> ");
+      if (arrowIdx !== -1) {
+        const oldPath = toWorkDirRel(body.slice(0, arrowIdx));
+        const newPath = toWorkDirRel(body.slice(arrowIdx + 4));
+        if (xy.includes("R")) byPath.set(oldPath, "deleted");
+        byPath.set(newPath, "added");
+        continue;
+      }
+    }
+    const rel = toWorkDirRel(body);
+    if (xy === "??" || xy.includes("A")) {
+      byPath.set(rel, "added");
+    } else if (xy.includes("D")) {
+      byPath.set(rel, "deleted");
+    } else {
+      byPath.set(rel, "modified");
+    }
+  }
+
+  return [...byPath.entries()]
+    .map(([p, kind]) => ({ path: p, kind }))
+    .sort((a, b) => a.path.localeCompare(b.path));
+}
+
+/**
+ * Mechanically audits actual files changed by an edit worker against declared `allowedOutputPaths`,
+ * immutable governance files (`.sdd/config.yaml`, `.sdd/constitution.md`), undeclared test deletions,
+ * and hardcoded secret leaks.
+ */
+export function auditWorktreeDiffScope(
+  workDir: string,
+  allowedOutputPaths: string[],
+  opts?: {
+    beforeSnapshot?: WorkspaceMutationSnapshot;
+    allowAuditLogs?: boolean;
+    scanSecrets?: boolean;
+  },
+): WorktreeScopeAuditResult {
+  const allowAuditLogs = opts?.allowAuditLogs ?? true;
+  const scanSecrets = opts?.scanSecrets ?? true;
+
+  const rawChanges = opts?.beforeSnapshot
+    ? listChangesSinceSnapshot(workDir, opts.beforeSnapshot)
+    : (listWorktreeGitChanges(workDir) ?? []);
+
+  const changedFiles = rawChanges.filter((c) => !(allowAuditLogs && isEphemeralPath(c.path)));
+  const violations: ScopeViolation[] = [];
+  const normalizedAllowed = allowedOutputPaths.map(normalizeScopePath).filter(Boolean);
+
+  for (const change of changedFiles) {
+    const norm = normalizeScopePath(change.path);
+
+    // 1. Immutable governance files are NEVER editable by Stage 4/wave edit workers
+    if (IMMUTABLE_GOVERNANCE_PATHS.has(norm)) {
+      violations.push({
+        kind: "immutable_governance",
+        path: norm,
+        detail: `Worker mutated immutable governance file '${norm}'.`,
+      });
+      continue;
+    }
+
+    // 2. Undeclared test deletion guard
+    if (change.kind === "deleted" && isTestPath(norm) && !normalizedAllowed.includes(norm)) {
+      violations.push({
+        kind: "undeclared_test_deletion",
+        path: norm,
+        detail: `Worker deleted existing test file '${norm}' without explicit declaration in output_paths.`,
+      });
+      continue;
+    }
+
+    // 3. Declared output_paths scope wall
+    if (normalizedAllowed.length > 0 && !matchesAllowedOutputPath(norm, normalizedAllowed)) {
+      violations.push({
+        kind: "out_of_scope",
+        path: norm,
+        detail: `Worker ${change.kind} '${norm}' outside allowed output_paths [${normalizedAllowed.join(", ")}].`,
+      });
+      continue;
+    }
+
+    // 4. Secret leak check on added/modified files before commit/merge
+    if (scanSecrets && change.kind !== "deleted" && !norm.startsWith("../")) {
+      const fullPath = path.join(workDir, norm);
+      if (fs.existsSync(fullPath)) {
+        try {
+          const stat = fs.statSync(fullPath);
+          if (stat.isFile() && stat.size <= 1024 * 1024) {
+            const content = fs.readFileSync(fullPath, "utf8");
+            for (const finding of scanContentForSecrets(norm, content)) {
+              violations.push({
+                kind: "secret_leak",
+                path: norm,
+                detail: `Secret detected in '${norm}' [${finding.rule}]: ${finding.message}`,
+              });
+            }
+          }
+        } catch {
+          // Ignore unreadable transient files
+        }
+      }
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    changedFiles,
+    violations,
+  };
+}
+
+/**
+ * Post-dispatch mutation wall for `readonly` and `verify` workers across ALL CLI drivers.
+ * - `readonly`: flags ANY file added/modified/deleted outside ephemeral audit/cache directories
+ *   and reverts tracked mutations in git repos when `revertTrackedOnViolation` is true (default).
+ * - `verify`: allows ephemeral test/pipeline scratch outside source/spec/governance paths,
+ *   but flags mutations to production code, tests, scripts, contracts, specs, or governance files.
+ */
+export function detectUnauthorizedMutations(
+  rootDir: string,
+  before: WorkspaceMutationSnapshot,
+  accessMode: "readonly" | "verify",
+  opts?: { revertTrackedOnViolation?: boolean },
+): UnauthorizedMutationResult {
+  const revertTracked = opts?.revertTrackedOnViolation ?? true;
+  const changedFiles = listChangesSinceSnapshot(rootDir, before).filter((c) => !isEphemeralPath(c.path));
+  const violations: ScopeViolation[] = [];
+  const revertCandidates: string[] = [];
+
+  for (const change of changedFiles) {
+    const norm = normalizeScopePath(change.path);
+    if (accessMode === "readonly") {
+      violations.push({
+        kind: "unauthorized_mutation",
+        path: norm,
+        detail: `Read-only worker ${change.kind} '${norm}' during read-only audit.`,
+      });
+      if (change.kind === "modified" || change.kind === "deleted") {
+        revertCandidates.push(norm);
+      }
+    } else if (isVerifyProtectedPath(norm)) {
+      violations.push({
+        kind: "unauthorized_mutation",
+        path: norm,
+        detail: `Verification-only worker ${change.kind} protected path '${norm}'.`,
+      });
+      if (change.kind === "modified" || change.kind === "deleted") {
+        revertCandidates.push(norm);
+      }
+    }
+  }
+
+  const revertedPaths: string[] = [];
+  if (revertTracked && before.isGitRepo && revertCandidates.length > 0) {
+    for (const rel of revertCandidates) {
+      const checkTracked = runGit(["ls-files", "--error-unmatch", "--", rel], rootDir);
+      if (checkTracked.ok) {
+        const res = runGit(["checkout", "--", rel], rootDir);
+        if (res.ok) revertedPaths.push(rel);
+      }
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    accessMode,
+    changedFiles,
+    violations,
+    revertedPaths,
+  };
+}

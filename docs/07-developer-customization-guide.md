@@ -407,10 +407,14 @@ factory:
   qa_mode: "agent-then-human"    # human | agent-then-human | direct
   max_parallel_workers: 3
   worktree_isolation: true
+  enforce_diff_scope: true       # Mechanical pre-merge output_paths & readonly/verify guard across all drivers
   max_fix_cycles: 3              # Hard circuit breaker preventing infinite review/fix loops
   budgets:
     max_wall_minutes: 45
     per_worker_timeout_ms: 900000
+    max_cost_usd: 15.0           # Optional USD cap (overridable via --max-cost <usd>)
+    max_tokens: 500000           # Optional token cap (overridable via --max-tokens <n>)
+    warn_at_pct: 80              # Soft [BUDGET-WARN] wrap-up signal injected into worker briefs
   role_drivers:                  # Cross-vendor separation of powers
     answerer: "codex-cli"
     stage_reviewer: "codex-cli"

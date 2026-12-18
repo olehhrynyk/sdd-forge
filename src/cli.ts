@@ -108,7 +108,7 @@ function parseArgs(argv: string[]) {
     } else if (arg.startsWith("--")) {
       const key = arg.slice(2);
       const next = argv[i + 1];
-      if (next && !next.startsWith("-")) {
+      if (next && (!next.startsWith("-") || /^-\d+(?:\.\d+)?$/.test(next))) {
         flags[key] = next;
         i++;
       } else {
@@ -148,9 +148,9 @@ Usage:
   bun src/cli.ts graph [build | summary | impact <node_id>] [--provider <codegraph|graphify|builtin>] [--root <dir>]
   bun src/cli.ts initiative list [--root <dir>]
   bun src/cli.ts initiative new --id <slug> --title "<title>" [--root <dir>]
-  bun src/cli.ts factory run [--initiative <id>] [--driver <mock|claude-cli|codex-cli|antigravity-cli|openhands>] [--preset <demo|prod>] [--timeout <sec>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dry-run] [--dag [path]] [--root <dir>]
+  bun src/cli.ts factory run [--initiative <id>] [--driver <mock|claude-cli|codex-cli|antigravity-cli|openhands>] [--preset <demo|prod>] [--timeout <sec>] [--max-cost <usd>] [--max-tokens <n>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dry-run] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory answer [--initiative <id>] [--actor <name>] [--answers-json <file>] [--root <dir>]
-  bun src/cli.ts factory resume [--initiative <id>] [--approve <gate_id>] [--actor <name>] [--driver <id>] [--preset <demo|prod>] [--timeout <sec>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dag [path]] [--root <dir>]
+  bun src/cli.ts factory resume [--initiative <id>] [--approve <gate_id>] [--actor <name>] [--driver <id>] [--preset <demo|prod>] [--timeout <sec>] [--max-cost <usd>] [--max-tokens <n>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory status [--initiative <id>] [--autonomous] [--review-phases] [--qa-mode <direct|human|agent-then-human>] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
@@ -674,6 +674,18 @@ async function main() {
         console.error(`Invalid --timeout '${flags.timeout}'. Expected number of seconds >= 10.`);
         process.exit(1);
       }
+      const rawMaxCostFlag = flags["max-cost"] ?? flags["max-cost-usd"];
+      const maxCostUsd = rawMaxCostFlag !== undefined ? Number(rawMaxCostFlag) : undefined;
+      if (rawMaxCostFlag !== undefined && (typeof rawMaxCostFlag !== "string" || !Number.isFinite(maxCostUsd) || (maxCostUsd ?? 0) <= 0)) {
+        console.error(`Invalid --max-cost '${String(rawMaxCostFlag)}'. Expected positive USD number (e.g. 5.0).`);
+        process.exit(1);
+      }
+      const rawMaxTokensFlag = flags["max-tokens"];
+      const maxTokens = rawMaxTokensFlag !== undefined ? Number(rawMaxTokensFlag) : undefined;
+      if (rawMaxTokensFlag !== undefined && (typeof rawMaxTokensFlag !== "string" || !Number.isFinite(maxTokens) || (maxTokens ?? 0) < 100)) {
+        console.error(`Invalid --max-tokens '${String(rawMaxTokensFlag)}'. Expected integer >= 100.`);
+        process.exit(1);
+      }
       const rungFlag = typeof flags.rung === "string" ? (flags.rung as AutonomyRung) : undefined;
       if (rungFlag && !["investigate", "draft", "autopilot", "full-autopilot"].includes(rungFlag)) {
         console.error(`Invalid --rung '${rungFlag}'. Expected: investigate | draft | autopilot | full-autopilot`);
@@ -758,6 +770,8 @@ async function main() {
             : undefined,
         selfImprove: Boolean(flags["self-improve"]) ? true : undefined,
         workerTimeoutMs: timeoutSec ? Math.round(timeoutSec * 1000) : undefined,
+        maxCostUsd,
+        maxTokens: maxTokens !== undefined ? Math.floor(maxTokens) : undefined,
         dryRun,
         enforceStageGatekeepers: !Boolean(flags["skip-gatekeepers"]),
         verifyOutputFilesOnDisk: !Boolean(flags["skip-disk"]),

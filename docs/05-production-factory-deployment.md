@@ -81,10 +81,15 @@ factory:
   driver: "claude-cli"            # claude-cli | codex-cli | antigravity-cli | openhands | in-session | mock
   max_parallel_workers: 3         # Cap concurrent tasks per DAG wave
   worktree_isolation: true        # Isolated git worktree per parallel worker
+  enforce_diff_scope: true        # Cross-driver pre-merge diff-scope & readonly/verify mutation guard (IMP-011)
   max_fix_cycles: 3               # Circuit breaker for Stage 5 <-> Stage 4 fix loop
   budgets:
     max_wall_minutes: 45
     per_worker_timeout_ms: 300000 # 5 min hard cap per worker spawn
+    max_cost_usd: 15.0            # Optional cumulative USD cap (override via --max-cost <usd>, IMP-012)
+    max_tokens: 500000            # Optional cumulative token cap (override via --max-tokens <n>, IMP-012)
+    enforce_tier_token_budget: false # Optional: bind max_tokens to governance.token_budget for active change_tier
+    warn_at_pct: 80               # Emit one-time [BUDGET-WARN] wrap-up signal at 80% utilization
 
 adapters:
   runtimes:

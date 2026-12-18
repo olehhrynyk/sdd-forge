@@ -162,6 +162,7 @@
         "driver": { "type": "string", "enum": ["mock", "claude-cli", "codex-cli", "antigravity-cli", "openhands", "in-session"] },
         "max_parallel_workers": { "type": "integer", "minimum": 1, "maximum": 16 },
         "worktree_isolation": { "type": "boolean", "default": true },
+        "enforce_diff_scope": { "type": "boolean", "default": true },
         "max_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 10 },
         "verifier_fallback_driver": { "type": "string", "enum": ["mock", "claude-cli", "codex-cli", "antigravity-cli", "openhands", "in-session"] },
         "skill_scout": {
@@ -195,7 +196,11 @@
           "type": "object",
           "properties": {
             "max_wall_minutes": { "type": "integer", "minimum": 1 },
-            "per_worker_timeout_ms": { "type": "integer", "minimum": 1000 }
+            "per_worker_timeout_ms": { "type": "integer", "minimum": 1000 },
+            "max_cost_usd": { "type": "number", "minimum": 0.001 },
+            "max_tokens": { "type": "integer", "minimum": 100 },
+            "enforce_tier_token_budget": { "type": "boolean", "default": false },
+            "warn_at_pct": { "type": "number", "minimum": 1, "maximum": 99, "default": 80 }
           }
         }
       }
