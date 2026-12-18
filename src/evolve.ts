@@ -996,7 +996,7 @@ ${(scored.pitch.acceptance_criteria ?? []).map((c) => `- [ ] ${c}`).join("\n") |
 ${(scored.pitch.test_plan ?? []).map((t) => `- ${t}`).join("\n") || "- Add unit tests under `tests/` and pass `bun run check:all && bun run secrets:check`"}
 
 ## 6. Documentation Updates
-${(scored.pitch.doc_updates ?? []).map((d) => `- ${d}`).join("\n") || "- Update `docs/07-developer-customization-guide.md` and `README.md`"}
+${(scored.pitch.doc_updates ?? []).map((d) => `- ${d}`).join("\n") || "- Update `docs/guides/developer-customization.md` and `README.md`"}
 `;
   fs.writeFileSync(full, content, "utf8");
   return relPath;

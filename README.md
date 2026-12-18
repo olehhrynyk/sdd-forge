@@ -45,19 +45,35 @@ SDD Forge is built on **7 non-negotiable pillars** that keep it portable, audita
 
 ---
 
-## Documentation Guide (`/docs`)
+## Documentation (`/docs`)
+
+See **[docs/README.md](docs/README.md)** for the full index. Docs are split into **Framework Reference (`docs/framework/`)** and **Practical Guides (`docs/guides/`)**:
+
+### Framework Architecture & Reference (`docs/framework/`)
 
 | Document | What It Covers | Read This When... |
 |---|---|---|
-| **[docs/01-reference-analysis.md](docs/01-reference-analysis.md)** | Deep comparison of `sdd-flow-diagram.md`, `mattpocock/skills`, `pstack-claude`, and `addyosmani/agent-skills` | You want the design rationale and trade-offs behind each borrowed primitive |
-| **[docs/02-architecture.md](docs/02-architecture.md)** | Canonical blueprint: philosophy, 5-layer architecture, 7-stage methodology, concurrency, ADRs, & **Harness/Loop/Graph reliability** | You want to understand how the entire framework fits together end to end |
-| **[docs/03-pluggability-and-adapters.md](docs/03-pluggability-and-adapters.md)** | Formal adapter contracts for Runtimes, Spec Engines, and Domain Packs | You want to add a new runtime (e.g., Cursor, Gemini CLI), spec engine, or domain pack |
-| **[docs/04-data-product-adoption-guide.md](docs/04-data-product-adoption-guide.md)** | Zero-to-production handbook for data engineering teams (Prep → Stage 6 Reconciliation & Day-2 changes) | You are adopting SDD Forge on a real Data Product team |
-| **[docs/05-production-factory-deployment.md](docs/05-production-factory-deployment.md)** | Enterprise, VPC, and on-premises deployment, security boundaries, CI/CD, and governance hardening | You are deploying the Agent Factory into staging/production or air-gapped infrastructure |
-| **[docs/06-evaluations-and-checks.md](docs/06-evaluations-and-checks.md)** | Full 5-Level Verification & Eval Pyramid: static checks, 158 tests, 5-tier offline evals (96 evals + precision/recall), fuzz/garden/retro, & opt-in Promptfoo live LLM evals | You want to understand how quality, safety, and regressions are measured at every layer |
-| **[docs/07-developer-customization-guide.md](docs/07-developer-customization-guide.md)** | Practical Developer How-To Guide: adopting SDD Forge, connecting **GitHub/GitLab, Jira/Linear/ADO, Snowflake/BigQuery, Power BI/Catalogs**, automated runs (`inbox`/`fuzz`/`garden`/`retro`), **`.sdd/audit/` directory & troubleshooting playbook**, custom Domain Skill Packs, & plugins | You want to adopt, connect enterprise tools, debug/troubleshoot runs, or build custom skill packs/plugins |
-| **[docs/08-concurrency-and-high-throughput-prs.md](docs/08-concurrency-and-high-throughput-prs.md)** | High-throughput multi-PR concurrency architecture: whole-run initiative worktrees, cross-process slot leases, `429` backpressure, `factory batch`, head-bound verification attestation, `NO_UNDO` merge guard, provider-native merge queues, & closed-loop trust auto-demotion | You are running dozens of concurrent PRs/initiatives safely across one repo or a fleet |
-| **[docs/DEMO-FLOW.md](docs/DEMO-FLOW.md)** | Copy-paste playbook for offline demos, live Claude/Codex Factory runs, cross-driver Q&A, `--rung draft`, `inbox`, `fuzz`, `garden`, & `retro` | You want to run a live demo or test every CLI workflow step by step |
+| **[docs/framework/01-reference-analysis.md](docs/framework/01-reference-analysis.md)** | Deep comparison of `sdd-flow-diagram.md`, `mattpocock/skills`, `pstack-claude`, and `addyosmani/agent-skills` | You want the design rationale and trade-offs behind each borrowed primitive |
+| **[docs/framework/02-architecture.md](docs/framework/02-architecture.md)** | Canonical blueprint: philosophy, 5-layer architecture, 7-stage methodology, concurrency, ADRs, & **Harness/Loop/Graph reliability** | You want to understand how the entire framework fits together end to end |
+| **[docs/framework/03-pluggability-and-adapters.md](docs/framework/03-pluggability-and-adapters.md)** | Formal adapter contracts for Runtimes, Spec Engines, and Domain Packs | You want to add a new runtime (e.g., Cursor, Gemini CLI), spec engine, or domain pack |
+| **[docs/framework/04-evaluations-and-checks.md](docs/framework/04-evaluations-and-checks.md)** | Full 5-Level Verification & Eval Pyramid: static checks, 255 tests, 5-tier offline evals (96 evals + precision/recall), fuzz/garden/retro, & opt-in Promptfoo live LLM evals | You want to understand how quality, safety, and regressions are measured at every layer |
+| **[docs/framework/05-concurrency-and-high-throughput-prs.md](docs/framework/05-concurrency-and-high-throughput-prs.md)** | High-throughput multi-PR concurrency architecture: whole-run initiative worktrees, cross-process slot leases, `429` backpressure, `factory batch`, head-bound verification attestation, `NO_UNDO` merge guard, provider-native merge queues, & closed-loop trust auto-demotion | You are running dozens of concurrent PRs/initiatives safely across one repo or a fleet |
+
+### Practical Guides (`docs/guides/`)
+
+| Guide | What It Covers | Read This When... |
+|---|---|---|
+| **[docs/guides/quickstart-demo.md](docs/guides/quickstart-demo.md)** | Copy-paste playbook for offline demos, live Claude/Codex/Antigravity Factory runs, cross-driver Q&A, `--rung draft`, `inbox`, `fuzz`, `garden`, & `retro` | You want to run a live demo or test every CLI workflow step by step |
+| **[docs/guides/onboarding-and-inputs.md](docs/guides/onboarding-and-inputs.md)** | Declarative `bun run onboard`, canonical `inputs/` contract, mechanical PII/secret hygiene, SHA-256 provenance drift, & `.sdd/inputs-manifest.md` | You are onboarding a new Data Product or wiring `inputs/` into an existing repo |
+| **[docs/guides/drivers-auth-and-budgets.md](docs/guides/drivers-auth-and-budgets.md)** | All 5 drivers (`claude-cli`, `codex-cli`, `antigravity-cli`, `openhands`, `mock`), `role_drivers`, `factory doctor` & `mcp_policy`, USD/token breakers, silence watchdog, & `context_board` | You are setting up live CLI drivers, cross-vendor reviews, budgets, or reliability controls |
+| **[docs/guides/data-product-adoption.md](docs/guides/data-product-adoption.md)** | Zero-to-production handbook for data engineering teams (Prep → Stage 6 Reconciliation & Day-2 changes) | You are adopting SDD Forge on a real Data Product team |
+| **[docs/guides/ai-data-products-and-evals.md](docs/guides/ai-data-products-and-evals.md)** | `ai-data-product` pack, `quality_checks.{ai,etl}`, PII-to-LLM blocking, `skills scout`, typed `reconcile`, & opt-in Promptfoo live evals | You are building or governing an AI/LLM Data Product |
+| **[docs/guides/enterprise-integrations.md](docs/guides/enterprise-integrations.md)** | Connecting **GitHub/GitLab, Jira/Linear/ADO, Snowflake/BigQuery/Postgres, OpenMetadata/DataHub, dbt, Power BI (`.pbip`/TMDL)**, & Slack/Teams | You want to wire SDD Forge into your existing enterprise stack |
+| **[docs/guides/day2-changes-and-multi-pr.md](docs/guides/day2-changes-and-multi-pr.md)** | Sharded `initiative new`, `factory batch`, morning `factory inbox` triage, merge queues, & closed-loop trust calibration (`factory outcome`) | You are running multiple concurrent PRs and Day-2 changes |
+| **[docs/guides/troubleshooting-and-operations.md](docs/guides/troubleshooting-and-operations.md)** | Autonomy rungs, `--if-changed` scheduling, `factory inbox`/`fuzz`/`garden`/`retro`, **`.sdd/audit/` directory anatomy**, & troubleshooting playbook | You are operating scheduled runs or debugging a Factory run |
+| **[docs/guides/self-improvement-arena.md](docs/guides/self-improvement-arena.md)** | Adversarial AI Arena (`bun run evolve`): `evolve inbox`, `sources.yaml`, multi-Advocate panels, Flow 2 post-run improvement, & `--critique` harness-shedding | You want to evaluate external ideas or evolve the framework safely |
+| **[docs/guides/developer-customization.md](docs/guides/developer-customization.md)** | Creating custom Domain Skill Packs, pinning upstream/community skills, code-level extension points, & adding custom checks/evals | You want to build custom Domain Skill Packs or extend framework plugins |
+| **[docs/guides/production-factory-deployment.md](docs/guides/production-factory-deployment.md)** | Enterprise, VPC, and air-gapped deployment, security boundaries, CI/CD, Kestra/Symphony, & governance hardening | You are deploying the Agent Factory into staging/production or air-gapped infrastructure |
 | **[infra/kestra-openhands/README.md](infra/kestra-openhands/README.md)** | Optional self-hosted Docker Compose stack for Kestra + OpenHands Agent Server | You want to run the Factory on Kestra with containerized, model-agnostic OpenHands workers |
 | **[data-products/commerce/customer-orders/LIVE-AGENT-WALKTHROUGH.md](data-products/commerce/customer-orders/LIVE-AGENT-WALKTHROUGH.md)** | Blank-slate interactive script for presenting live Claude Code / Codex runs against local SQLite | You are giving a live walkthrough with an interactive coding agent |
 | **[data-products/commerce/customer-orders/docs/SOLUTION-ARCHITECTURE.md](data-products/commerce/customer-orders/docs/SOLUTION-ARCHITECTURE.md)** | Auto-generated As-Built Solution Architecture Doc (Mermaid Component + Data Flow diagrams, ODPS/ODCS, ADRs) | You want to see what `bun run docs` produces for a real completed Data Product |
@@ -76,9 +92,9 @@ SDD Forge is built on **7 non-negotiable pillars** that keep it portable, audita
 | **VCS / Pull Requests** | `local-git` (`cli`) | `local-git`, `github`, `gitlab`, `disabled` over `cli` or `mcp` | [src/factory/vcs/index.ts](src/factory/vcs/index.ts) & [scripts/mcp/git-pr-mcp.ts](scripts/mcp/git-pr-mcp.ts) |
 | **Context Graph** | `codegraph` *(auto-fallback `builtin`)* | `codegraph`, `graphify`, `builtin` (zero-dep MCP), `none` | [src/context-graph.ts](src/context-graph.ts) & [scripts/mcp/context-graph-mcp.ts](scripts/mcp/context-graph-mcp.ts) |
 
-See **[docs/02-architecture.md](docs/02-architecture.md)** for the full **Philosophy, Architecture & Methodology** blueprint.
+See **[docs/framework/02-architecture.md](docs/framework/02-architecture.md)** for the full **Philosophy, Architecture & Methodology** blueprint.
 
-Governance strictness is decoupled from workflow logic via **Governance Profiles** (`strict` | `balanced` | `fast`) in [.sdd/config.yaml](.sdd/config.yaml), with automatic Domain Pack escalations (e.g., `pii_candidates > 0` → force human Data Steward Gate 2; `auth_boundary_changed` → force Security Reviewer Gate 5).
+Governance strictness is decoupled from workflow logic via **Governance Profiles** (`strict` | `balanced` | `fast`) in `.sdd/config.yaml` (validated by [schemas/config.schema.json](schemas/config.schema.json)), with automatic Domain Pack escalations (e.g., `pii_candidates > 0` → force human Data Steward Gate 2; `auth_boundary_changed` → force Security Reviewer Gate 5).
 
 ---
 
@@ -133,7 +149,7 @@ bun run check:all         # Run full CI verification pipeline (upstream:check + 
 
 ## Try the Local Demo (`data-products/commerce/customer-orders/`)
 
-See the full step-by-step playbook (Pure SDD + Change, Factory + Change, Human Gate resumes, Live LLM & Cost Estimates) in **[docs/DEMO-FLOW.md](docs/DEMO-FLOW.md)**.
+See the full step-by-step playbook (Pure SDD + Change, Factory + Change, Human Gate resumes, Live LLM & Cost Estimates) in **[docs/guides/quickstart-demo.md](docs/guides/quickstart-demo.md)**.
 
 Zero MCPs or cloud services required (run directly from repo root):
 
@@ -150,16 +166,26 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 
 ```text
 .
-├── docs/                                # Philosophy, architecture, methodology, adapters, Data Product, & Production Factory guides
-│   ├── 01-reference-analysis.md
-│   ├── 02-architecture.md               # Philosophy, 5-Layer Architecture & End-to-End SDD/Factory Methodology
-│   ├── 03-pluggability-and-adapters.md
-│   ├── 04-data-product-adoption-guide.md
-│   ├── 05-production-factory-deployment.md
-│   ├── 06-evaluations-and-checks.md     # 5-Level Verification Pyramid, 5-Tier Offline Evals, Fuzz/Garden, & Opt-In Promptfoo
-│   ├── 07-developer-customization-guide.md # Developer How-To Guide: adopt, customize, build Domain Skill Packs & plug in extensions
-│   ├── 08-concurrency-and-high-throughput-prs.md # Multi-PR worktree isolation, slot leases, 429 backpressure, attestation & trust calibration
-│   └── DEMO-FLOW.md
+├── docs/                                # Documentation split into Framework Reference vs. Practical Guides (docs/README.md)
+│   ├── README.md
+│   ├── framework/
+│   │   ├── 01-reference-analysis.md
+│   │   ├── 02-architecture.md           # Philosophy, 5-Layer Architecture & End-to-End SDD/Factory Methodology
+│   │   ├── 03-pluggability-and-adapters.md
+│   │   ├── 04-evaluations-and-checks.md # 5-Level Verification Pyramid, 5-Tier Offline Evals, Fuzz/Garden, & Opt-In Promptfoo
+│   │   └── 05-concurrency-and-high-throughput-prs.md # Multi-PR worktree isolation, slot leases, 429 backpressure, attestation & trust calibration
+│   └── guides/                          # 11 focused playbooks (quickstart, onboarding, drivers/budgets, integrations, multi-PR, AI products, arena, ops/troubleshooting, customization, deployment)
+│       ├── quickstart-demo.md
+│       ├── onboarding-and-inputs.md
+│       ├── drivers-auth-and-budgets.md
+│       ├── data-product-adoption.md
+│       ├── ai-data-products-and-evals.md
+│       ├── enterprise-integrations.md
+│       ├── day2-changes-and-multi-pr.md
+│       ├── troubleshooting-and-operations.md
+│       ├── self-improvement-arena.md
+│       ├── developer-customization.md
+│       └── production-factory-deployment.md
 ├── infra/kestra-openhands/              # Opt-in self-hosted Kestra + OpenHands Docker Compose stack (local stays default)
 ├── improvements/                        # Curated downloadable improvement specs (`proposals/`, `adopted/`, `rejected/`, `inbox/`, `sources.yaml`, `arena-runs/`)
 ├── schemas/                             # JSON Schemas for config, context, skills, tools, upstream, ODPS 4.0, & ODCS v3.1

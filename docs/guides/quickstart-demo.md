@@ -73,7 +73,7 @@ bun run check:all
 bun run demo:blank
 ```
 
-Open `data-products/commerce/customer-orders/` in Claude Code or Codex and step through the SDD stages manually (see [LIVE-AGENT-WALKTHROUGH.md](../data-products/commerce/customer-orders/LIVE-AGENT-WALKTHROUGH.md)):
+Open `data-products/commerce/customer-orders/` in Claude Code or Codex and step through the SDD stages manually (see [LIVE-AGENT-WALKTHROUGH.md](../../data-products/commerce/customer-orders/LIVE-AGENT-WALKTHROUGH.md)):
 1. `/sdd-scan` → `/sdd-explainer` → `/sdd-interviewer` (confirm Gate 2 PII rules)
 2. `/sdd-spec` (confirm Gate 3) → `/sdd-planner` (confirm Gate 4)
 3. `/sdd-code` (TDD slices) → `/sdd-review` (2-axis review, Gate 5) → `/sdd-verify` (Gate 6)

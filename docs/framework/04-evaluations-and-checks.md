@@ -56,7 +56,7 @@ Runs **158 tests across 30 files** covering both the framework core and the runn
 
 ### Level 2 — 5-Tier Offline Framework Eval Suite (`bun run evals`, 96 Evals, `$0.00`)
 
-Defined in [evals/run-evals.ts](../evals/run-evals.ts) and [evals/cases/](../evals/cases/), completing in ~550ms with zero API calls.
+Defined in [evals/run-evals.ts](../../evals/run-evals.ts) and [evals/cases/](../../evals/cases/), completing in ~550ms with zero API calls.
 
 | Tier | Evals | What It Verifies | Failure Signal |
 |---|---:|---|---|
@@ -107,7 +107,7 @@ Evaluates real built Data Products, live SQLite/warehouse outputs, and historica
 
 ### Level 4 — Opt-In Live LLM Behavioral Pressure Evals (Promptfoo)
 
-Defined in [evals/promptfoo.yaml](../evals/promptfoo.yaml). **Strictly opt-in** — never runs during `bun run check:all` or PR CI (`$0.00` default).
+Defined in [evals/promptfoo.yaml](../../evals/promptfoo.yaml). **Strictly opt-in** — never runs during `bun run check:all` or PR CI (`$0.00` default).
 
 Tests whether real frontier models (**Claude Sonnet 4.6**, **OpenAI GPT-5.4**, or any LiteLLM/Ollama provider you add) actually **obey** our `.sdd/constitution.md` and Domain Pack guardrails when pressured to cut corners:
 
@@ -143,6 +143,6 @@ npx -y promptfoo@latest view
 
 ## 4. How to Add New Evals
 
-1. **New Routing / Governance Case (Tiers 1–2):** Append an entry to [evals/cases/routing.cases.json](../evals/cases/routing.cases.json) or [evals/cases/governance-and-rationalization.cases.json](../evals/cases/governance-and-rationalization.cases.json) and run `bun run evals`.
-2. **New Workflow Resilience or Precision/Recall Case (Tier 5):** Add an `assertEval("Tier5/...", ...)` block in [evals/run-evals.ts](../evals/run-evals.ts) — always pair a rejection check with a clean acceptance check so guardrails don't accumulate false positives.
-3. **New Live LLM Pressure Test (Level 4):** Add a `tests:` entry in [evals/promptfoo.yaml](../evals/promptfoo.yaml) with deterministic assertions (`icontains`, `not-icontains`, or `javascript`) and run `bun run evals:live`.
+1. **New Routing / Governance Case (Tiers 1–2):** Append an entry to [evals/cases/routing.cases.json](../../evals/cases/routing.cases.json) or [evals/cases/governance-and-rationalization.cases.json](../../evals/cases/governance-and-rationalization.cases.json) and run `bun run evals`.
+2. **New Workflow Resilience or Precision/Recall Case (Tier 5):** Add an `assertEval("Tier5/...", ...)` block in [evals/run-evals.ts](../../evals/run-evals.ts) — always pair a rejection check with a clean acceptance check so guardrails don't accumulate false positives.
+3. **New Live LLM Pressure Test (Level 4):** Add a `tests:` entry in [evals/promptfoo.yaml](../../evals/promptfoo.yaml) with deterministic assertions (`icontains`, `not-icontains`, or `javascript`) and run `bun run evals:live`.

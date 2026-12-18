@@ -77,7 +77,7 @@ describe("Self-Improvement & Adversarial AI Arena Pipeline (Flow 1 Scout & Flow 
       files_to_touch: ["src/factory/orchestrator.ts"],
       acceptance_criteria: ["Stops stage when token budget exceeded"],
       test_plan: ["Add unit test in tests/evolve-arena.test.ts"],
-      doc_updates: ["docs/07-developer-customization-guide.md"],
+      doc_updates: ["docs/guides/developer-customization.md"],
       scores: { real_impact: 5, novelty_vs_codebase: 4, simplicity_fit: 4, pillar_alignment: 5, evidence_strength: 4 },
     };
 
@@ -147,7 +147,7 @@ describe("Self-Improvement & Adversarial AI Arena Pipeline (Flow 1 Scout & Flow 
                   files_to_touch: ["src/factory/reliability.ts", "src/factory/orchestrator.ts"],
                   acceptance_criteria: ["Emits redacted snapshot JSON on BLOCKED/STALLED"],
                   test_plan: ["Add snapshot test"],
-                  doc_updates: ["docs/07-developer-customization-guide.md"],
+                  doc_updates: ["docs/guides/developer-customization.md"],
                   scores: { real_impact: 5, novelty_vs_codebase: 5, simplicity_fit: 4, pillar_alignment: 5, evidence_strength: 4 },
                 },
                 {
@@ -277,7 +277,7 @@ describe("Self-Improvement & Adversarial AI Arena Pipeline (Flow 1 Scout & Flow 
                   files_to_touch: ["src/factory/orchestrator.ts"],
                   acceptance_criteria: ["No duplicate open blocking entries"],
                   test_plan: ["Add unit test"],
-                  doc_updates: ["docs/07-developer-customization-guide.md"],
+                  doc_updates: ["docs/guides/developer-customization.md"],
                   scores: { real_impact: 4, novelty_vs_codebase: 5, simplicity_fit: 5, pillar_alignment: 5, evidence_strength: 4 },
                 },
               ],

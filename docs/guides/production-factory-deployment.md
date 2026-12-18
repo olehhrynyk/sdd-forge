@@ -145,7 +145,7 @@ model_policy:
     adversarial_critic: { tier: "panel",     effort: "xhigh" }
 ```
 
-> **Scaling to dozens of concurrent PRs?** See **[docs/08-concurrency-and-high-throughput-prs.md](08-concurrency-and-high-throughput-prs.md)** for the full whole-run initiative worktree layout, cross-process slot leases, `429` backpressure, `factory batch`, head-bound verification attestation, `NO_UNDO` merge guard, and closed-loop trust calibration (`factory outcome` / `factory inbox`).
+> **Scaling to dozens of concurrent PRs?** See **[docs/framework/05-concurrency-and-high-throughput-prs.md](../framework/05-concurrency-and-high-throughput-prs.md)** for the full whole-run initiative worktree layout, cross-process slot leases, `429` backpressure, `factory batch`, head-bound verification attestation, `NO_UNDO` merge guard, and closed-loop trust calibration (`factory outcome` / `factory inbox`).
 
 ---
 
@@ -400,7 +400,7 @@ bun run factory resume -- --initiative fraud-alerts --approve gate_3_spec --acto
 | **Use only Claude Code + OpenSpec (no Codex/Kiro)** | Set `stack.runtimes: ["claude-code"]`, `stack.spec_engines: ["openspec"]` in `.sdd/config.yaml` (or run `bun run stack -- --runtimes claude-code --spec-engines openspec`) | `bun run compile:check` |
 | **Pure SDD vs. Full Factory** | Set `stack.factory: "none"` (pure SDD) or `"in-session"` / `"headless"` / `"all"` | `bun run stack` |
 | **Add a Custom Domain Pack** (e.g., `ml-feature-store`, `terraform-infra`) | Copy `skills/packs/data-engineering/` → `skills/packs/<your-pack>/`, define `pack.yaml` (`stage_hooks`, `gate_escalations`), register in `.sdd/config.yaml#domain_packs` | `bun run validate && bun run compile` |
-| **Add a Custom Runtime Adapter** (e.g., Gemini CLI, Cursor) | Create `adapters/runtimes/<runtime>.yaml` following [runtime-adapter.contract.md](../adapters/interfaces/runtime-adapter.contract.md) and register handler in `src/adapters/runtimes.ts` | `bun test` |
+| **Add a Custom Runtime Adapter** (e.g., Gemini CLI, Cursor) | Create `adapters/runtimes/<runtime>.yaml` following [runtime-adapter.contract.md](../../adapters/interfaces/runtime-adapter.contract.md) and register handler in `src/adapters/runtimes.ts` | `bun test` |
 | **Add a Custom Headless Worker Driver** (e.g., internal K8s sandbox / Daytona / E2B) | Implement `WorkerDriver` in `src/factory/drivers/` (`dispatch(brief) -> WorkerResult`) and wire into `createDriver()` | `bun test tests/factory.test.ts` |
 | **Add Organization-Specific Anti-Slop Rules** | Extend `SLOP_PATTERNS` / `RAW_SECRET_PATTERNS` in `src/gatekeeper.ts` and `.claude/hooks/sdd-pre-tool-use.sh` template in `src/adapters/runtimes.ts` | `bun run compile && bun test` |
 | **Upgrade Pinned Upstream Skills** | Run `bun run upstream:upgrade`, inspect git diff on `skills/upstream/`, run `bun run compile && bun run check:all` | `bun run check:all` |

@@ -1,0 +1,46 @@
+# SDD Forge Documentation
+
+SDD Forge documentation is organized into two tracks:
+
+- **[`framework/`](framework/)** — Architecture, design rationale, adapter contracts, verification pyramid, and concurrency internals.
+- **[`guides/`](guides/)** — Actionable, task-oriented playbooks for onboarding, drivers/budgets, integrations, daily operations, multi-PR workflows, AI data products, self-improvement, and customization.
+
+---
+
+## Framework Architecture & Reference (`docs/framework/`)
+
+| Document | What It Covers |
+|---|---|
+| **[01-reference-analysis.md](framework/01-reference-analysis.md)** | Design rationale and trade-offs comparing upstream SDD & coding-agent patterns |
+| **[02-architecture.md](framework/02-architecture.md)** | Philosophy, 5-layer architecture, 7-stage SDD methodology, ADRs, and Harness/Loop/Graph reliability |
+| **[03-pluggability-and-adapters.md](framework/03-pluggability-and-adapters.md)** | Formal adapter contracts for Runtimes, Spec Engines, and Domain Packs |
+| **[04-evaluations-and-checks.md](framework/04-evaluations-and-checks.md)** | Full 5-Level Verification & Evaluation Pyramid (static checks, tests, 5-tier offline evals, fuzz/garden/retro, opt-in Promptfoo) |
+| **[05-concurrency-and-high-throughput-prs.md](framework/05-concurrency-and-high-throughput-prs.md)** | Whole-run initiative worktrees, cross-process slot leases, `429` backpressure, `factory batch`, attestation, `NO_UNDO` merge guard, merge queues & trust calibration |
+
+---
+
+## Practical Guides (`docs/guides/`)
+
+| Guide | What It Covers |
+|---|---|
+| **[quickstart-demo.md](guides/quickstart-demo.md)** | Copy-paste playbook for offline demos, live Claude/Codex/Antigravity Factory runs, Q&A, `--rung draft`, `inbox`, `fuzz`, `garden`, and `retro` |
+| **[onboarding-and-inputs.md](guides/onboarding-and-inputs.md)** | Declarative `bun run onboard`, canonical `inputs/` contract, mechanical PII/secret hygiene (`IMP-002`), SHA-256 provenance drift (`IMP-001`), and `.sdd/inputs-manifest.md` |
+| **[drivers-auth-and-budgets.md](guides/drivers-auth-and-budgets.md)** | Configuring all 5 drivers (`claude-cli`, `codex-cli`, `antigravity-cli`, `openhands`, `mock`), cross-vendor `role_drivers`, `factory doctor` & `mcp_policy`, USD/token circuit breakers, silence watchdog, and `context_board` |
+| **[data-product-adoption.md](guides/data-product-adoption.md)** | Zero-to-production handbook for Data Engineering teams (Prep -> Stage 6 Reconciliation & Day-2 changes) |
+| **[ai-data-products-and-evals.md](guides/ai-data-products-and-evals.md)** | Building AI/LLM Data Products: `ai-data-product` pack, `quality_checks.ai`, PII-to-LLM blocking, `skills scout`, typed ODCS reconciliation, and opt-in Promptfoo live evals |
+| **[enterprise-integrations.md](guides/enterprise-integrations.md)** | Connecting GitHub/GitLab, Jira/Linear/ADO, Snowflake/BigQuery/Postgres, OpenMetadata/DataHub, dbt, Power BI (`.pbip`/TMDL), and Slack/Teams |
+| **[day2-changes-and-multi-pr.md](guides/day2-changes-and-multi-pr.md)** | Day-2 multi-PR runbook: sharded `initiative new`, `factory batch`, `factory inbox` triage, provider-native merge queues, and closed-loop trust calibration (`factory outcome`) |
+| **[troubleshooting-and-operations.md](guides/troubleshooting-and-operations.md)** | Autonomy rungs, `--if-changed` scheduled runs, `factory inbox`, `fuzz`/`garden`/`retro`, `.sdd/audit/` directory anatomy, and troubleshooting playbook |
+| **[self-improvement-arena.md](guides/self-improvement-arena.md)** | Adversarial AI Arena (`bun run evolve`): `evolve inbox`, `sources.yaml`, multi-Advocate panels, Flow 2 post-run self-improvement, subtractive `--critique` mode, and `evolve apply`/`reject` |
+| **[developer-customization.md](guides/developer-customization.md)** | Creating Domain Skill Packs, plugging in upstream/community skill repos, code-level extension points, custom checks/evals, and customization golden rules |
+| **[production-factory-deployment.md](guides/production-factory-deployment.md)** | Enterprise, VPC, and air-gapped deployment, security boundaries, CI/CD, Kestra/Symphony runners, and governance hardening |
+
+---
+
+## Related Repo References
+
+- **[Self-Improvement Specs & Adversarial AI Arena](../improvements/README.md)** (`bun run evolve`)
+- **[Offline & Live Evaluation Suite](../evals/README.md)** (`bun run evals`)
+- **[Self-Hosted Kestra + OpenHands Stack](../infra/kestra-openhands/README.md)**
+- **[Declarative Onboarding Starter Example](../data-products/examples/retail-sales-starter/ONBOARDING.md)**
+- **[Live Agent Walkthrough](../data-products/commerce/customer-orders/LIVE-AGENT-WALKTHROUGH.md)**

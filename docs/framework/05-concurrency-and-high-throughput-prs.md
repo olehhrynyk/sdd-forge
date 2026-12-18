@@ -1,7 +1,7 @@
 # Concurrency & High-Throughput Multi-PR Architecture
 
 > **Applies to:** SDD Forge Headless Agent Factory (`factory run`, `factory batch`, `factory outcome`, `factory inbox`, Kestra, and OpenAI Symphony)
-> **Core Implementation:** [`src/factory/concurrency.ts`](../src/factory/concurrency.ts), [`src/factory/worktree.ts`](../src/factory/worktree.ts), [`src/factory/dispatcher.ts`](../src/factory/dispatcher.ts), [`src/factory/scope-guard.ts`](../src/factory/scope-guard.ts), [`src/factory/vcs/index.ts`](../src/factory/vcs/index.ts), [`src/factory/trust-ledger.ts`](../src/factory/trust-ledger.ts)
+> **Core Implementation:** [`src/factory/concurrency.ts`](../../src/factory/concurrency.ts), [`src/factory/worktree.ts`](../../src/factory/worktree.ts), [`src/factory/dispatcher.ts`](../../src/factory/dispatcher.ts), [`src/factory/scope-guard.ts`](../../src/factory/scope-guard.ts), [`src/factory/vcs/index.ts`](../../src/factory/vcs/index.ts), [`src/factory/trust-ledger.ts`](../../src/factory/trust-ledger.ts)
 > **Zero External Dependencies:** Built exclusively on Bun/Node standard APIs, POSIX `O_CREAT|O_EXCL` locks, and native Git worktrees.
 
 When dozens of PRs or initiatives arrive concurrently against the same repository or across a monorepo of Data Products, naive agent loops fail in four predictable ways:
@@ -139,7 +139,7 @@ High-throughput autonomy is only safe when **trust is measured, not assumed**.
 
 ## 6. Configuration Reference & Tuning Presets
 
-Add under `factory:` in `.sdd/config.yaml` (validated by [`schemas/config.schema.json`](../schemas/config.schema.json)):
+Add under `factory:` in `.sdd/config.yaml` (validated by [`schemas/config.schema.json`](../../schemas/config.schema.json)):
 
 ```yaml
 factory:

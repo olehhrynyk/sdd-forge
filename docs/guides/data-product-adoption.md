@@ -79,8 +79,8 @@ capabilities:
 ```
 
 ### Step 4: Customize Guardrails & Vocabulary
-1. Edit [.sdd/constitution.md](../.sdd/constitution.md) with warehouse-specific non-negotiables (e.g., *"All mart tables must partition by `*_date_utc`"*, *"Salted SHA-256 via KMS secret for email hashing"*).
-2. Edit [.sdd/glossary.md](../.sdd/glossary.md) with canonical business terms (e.g., exact definition of *Net Revenue*, *Active Customer*, *Order Grain*) so specs, SQL models, and tests never drift in terminology.
+1. Edit `.sdd/constitution.md` in your Data Product (see example: [customer-orders/.sdd/constitution.md](../../data-products/commerce/customer-orders/.sdd/constitution.md)) with warehouse-specific non-negotiables (e.g., *"All mart tables must partition by `*_date_utc`"*, *"Salted SHA-256 via KMS secret for email hashing"*).
+2. Edit `.sdd/glossary.md` in your Data Product (see example: [customer-orders/.sdd/glossary.md](../../data-products/commerce/customer-orders/.sdd/glossary.md)) with canonical business terms (e.g., exact definition of *Net Revenue*, *Active Customer*, *Order Grain*) so specs, SQL models, and tests never drift in terminology.
 
 ### Step 5: Compile Native Adapters & Verify CI Gates
 Run the build-time compiler to emit native files for Claude Code, Codex, and your configured Spec Engine(s):

@@ -36,7 +36,7 @@ Canonical Source (.sdd/ + skills/core/ + skills/packs/<active>/)
 
 ## 2. Axis 1: Agent Runtime Adapters
 
-Every agent harness has different conventions for skill discovery, slash commands, subagent spawning, lifecycle hooks, and model selection. A Runtime Adapter encapsulates those differences behind one contract (see [runtime-adapter.contract.md](../adapters/interfaces/runtime-adapter.contract.md)).
+Every agent harness has different conventions for skill discovery, slash commands, subagent spawning, lifecycle hooks, and model selection. A Runtime Adapter encapsulates those differences behind one contract (see [runtime-adapter.contract.md](../../adapters/interfaces/runtime-adapter.contract.md)).
 
 ### Runtime Capability Matrix
 
