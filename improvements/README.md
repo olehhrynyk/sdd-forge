@@ -66,19 +66,29 @@ flowchart TD
 
 Nothing is coded or merged until you review the proposals and choose which one(s) to implement.
 
-### Step 1 — Optionally Drop Notes & Run the Arena Scout
-Drop any interesting X threads, URLs, or Markdown notes into `improvements/inbox/`, then run:
+### Step 1 — Optionally Capture X Threads / Notes & Run the Arena Scout
+Drop any high-signal X threads, articles, or notes into `improvements/inbox/` via the zero-dependency inbox CLI (canonicalizes `x.com` / `twitter.com` URLs, deduplicates, and scans for secrets):
 
 ```bash
-# Curated sources (improvements/sources.yaml) + improvements/inbox/
+# Recommended zero-cost workflow for X.com threads (copy the thread, then pipe clipboard):
+pbpaste | bun run evolve inbox add --title "Harness engineering note" --url "https://x.com/..." --stdin
+bun run evolve inbox list
+```
+
+Then run the Adversarial Arena:
+
+```bash
+# Curated feeds (GitHub releases Atom, RSS, READMEs in improvements/sources.yaml) + improvements/inbox/
 bun run evolve scout -- --driver claude-cli --skeptic-driver codex-cli
 
-# Include live web search (e.g., recent agentic engineering posts, poteto/noodle, Anthropic/OpenAI blogs)
-bun run evolve scout -- --web --driver claude-cli --skeptic-driver codex-cli
+# Include live web search (recommended: include codex-cli in the Advocate role for best live-web coverage)
+bun run evolve scout -- --web --driver codex-cli,antigravity-cli --skeptic-driver claude-cli
 
-# Offline mode (uses inbox/ + local sources only; skips GitHub README fetches)
+# Offline mode (uses inbox/ + local sources only; skips remote fetches)
 bun run evolve scout -- --offline --driver claude-cli --skeptic-driver codex-cli
 ```
+
+> **Live Web & X.com Coverage Note:** X gates full post/thread reading behind authentication and paid APIs, so free CLI web search (`claude-cli` `WebSearch`, `antigravity-cli` `search_web`, `codex-cli` `--search`) will not reliably scrape full X threads. In live tests, **`codex-cli` (`--search`)** is the strongest `--web` Advocate for deep engineering blogs, docs, and changelogs; for X-only threads, **`evolve inbox add`** gives the Arena 100% of the thread text at `$0` API cost while curated `github_releases` and `rss` feeds in `improvements/sources.yaml` automatically track where AI builders ship their ideas.
 
 Each surviving winner (`>= 19/25` with zero Skeptic veto) is saved as a standalone spec under `improvements/proposals/IMP-XXX-<slug>.md`.
 

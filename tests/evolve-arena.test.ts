@@ -5,6 +5,7 @@ import {
   applyImprovementSpec,
   checkAntiGuardrailWeakening,
   evaluateRunFriction,
+  extractJsonPayload,
   listImprovementSpecs,
   readImprovementSpec,
   rejectImprovementSpec,
@@ -522,5 +523,52 @@ describe("Self-Improvement & Adversarial AI Arena Pipeline (Flow 1 Scout & Flow 
     };
     expect(log.advocateDrivers).toEqual(["mock", "in-session"]);
     expect(log.advocateDriver).toBe("mock+in-session");
+  });
+
+  test("6. extractJsonPayload handles nested triple backticks inside JSON strings, multiple fences, and unfenced prose", () => {
+    const withNestedBackticks = [
+      "Now I have enough context. Let me formulate the proposals:",
+      "",
+      "```json",
+      JSON.stringify(
+        {
+          candidates: [
+            {
+              title: "Per-Wave Token Budget Soft-Stop Gate",
+              design: "Require workers to emit a fenced ```json\n{\"verdict\":\"PASS\"}\n``` block and check ```yaml\nbudgets: {}\n```.",
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "```",
+    ].join("\n");
+    const parsedNested = extractJsonPayload<{ candidates: Array<{ title: string; design: string }> }>(withNestedBackticks);
+    expect(parsedNested?.candidates.length).toBe(1);
+    expect(parsedNested?.candidates[0].title).toBe("Per-Wave Token Budget Soft-Stop Gate");
+    expect(parsedNested?.candidates[0].design).toContain("```json");
+
+    // Multiple separate fences: prefers the final valid top-level fenced JSON block
+    const multiFence = [
+      "Example snippet:",
+      "```json",
+      '{"example": true}',
+      "```",
+      "Final output:",
+      "```json",
+      '{"candidates": [{"title": "Winner"}]}',
+      "```",
+    ].join("\n");
+    const parsedMulti = extractJsonPayload<{ candidates?: Array<{ title: string }> }>(multiFence);
+    expect(parsedMulti?.candidates?.[0]?.title).toBe("Winner");
+
+    // Unfenced prose containing a small array literal before the real JSON payload
+    const unfenced = 'See item [1] above.\n{\n  "candidates": [{"title": "Unfenced Winner"}]\n}\nDone.';
+    const parsedUnfenced = extractJsonPayload<{ candidates?: Array<{ title: string }> }>(unfenced);
+    expect(parsedUnfenced?.candidates?.[0]?.title).toBe("Unfenced Winner");
+
+    // Malformed / truncated JSON returns null cleanly
+    expect(extractJsonPayload('```json\n{"candidates": [{"title": "Cut off')).toBeNull();
   });
 });

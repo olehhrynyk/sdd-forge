@@ -6,9 +6,11 @@
 #   - `url`:             Curated reference URL (used by subscribed CLIs when `--web` is passed)
 #   - `local`:           Local workspace note/spec file
 #
-# For X.com threads without an x.ai/Grok subscription:
-#   1. Clipboard capture: `pbpaste | bun run evolve inbox add --title "..." --url "https://x.com/..." --stdin`
-#   2. Or pass `--web` to allow subscribed CLI Advocates read-only web search (`site:x.com`, blogs, docs).
+# For X.com threads without an X/Grok API key:
+#   1. Recommended: Clipboard capture (`pbpaste | bun run evolve inbox add --title "..." --url "https://x.com/..." --stdin`)
+#      X gates full thread reads behind login/API, so manual inbox drops give 100% signal with $0 API cost.
+#   2. Pass `--web` with `codex-cli` as Advocate (`--driver codex-cli,antigravity-cli --skeptic-driver claude-cli`)
+#      for live research across engineering blogs, changelogs, and docs (`codex --search` is the strongest live-web Advocate).
 version: 1
 
 sources:
@@ -24,6 +26,20 @@ sources:
     repo: "obra/superpowers"
     max_items: 5
     focus: "Structured agent skills releases, TDD discipline, planning & verification workflows"
+    enabled: true
+
+  - id: "anthropic-claude-code-releases"
+    kind: "github_releases"
+    repo: "anthropics/claude-code"
+    max_items: 5
+    focus: "Claude Code CLI harness hooks, subagents, sandbox/permission guards, MCP & context management"
+    enabled: true
+
+  - id: "openai-codex-releases"
+    kind: "github_releases"
+    repo: "openai/codex"
+    max_items: 5
+    focus: "Codex CLI harness sandboxing, non-interactive exec flags, approvals, skills & verification loops"
     enabled: true
 
   - id: "anthropics-skills"

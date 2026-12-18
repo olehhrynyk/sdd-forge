@@ -761,29 +761,101 @@ export async function gatherExternalEvidence(
   };
 }
 
-function extractJsonPayload<T>(raw: string): T | null {
-  const fenced = raw.match(/```json\s*([\s\S]*?)```/i) ?? raw.match(/```\s*([\s\S]*?)```/);
-  const candidate = (fenced ? fenced[1] : raw).trim();
-  const startObj = candidate.indexOf("{");
-  const startArr = candidate.indexOf("[");
-  const start =
-    startObj === -1 ? startArr : startArr === -1 ? startObj : Math.min(startObj, startArr);
-  if (start === -1) return null;
-  const slice = candidate.slice(start);
-  try {
-    return JSON.parse(slice) as T;
-  } catch {
-    // Try trimming trailing commentary after last closing bracket
-    const lastEnd = Math.max(slice.lastIndexOf("}"), slice.lastIndexOf("]"));
-    if (lastEnd > 0) {
-      try {
-        return JSON.parse(slice.slice(0, lastEnd + 1)) as T;
-      } catch {
-        return null;
+function extractBalancedJsonSlice(raw: string, start: number): { slice: string; end: number } | null {
+  const open = raw[start];
+  if (open !== "{" && open !== "[") return null;
+  const stack: string[] = [open === "{" ? "}" : "]"];
+  let inString = false;
+  let escaped = false;
+
+  for (let i = start + 1; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      stack.push("}");
+    } else if (ch === "[") {
+      stack.push("]");
+    } else if (ch === "}" || ch === "]") {
+      const expected = stack.pop();
+      if (ch !== expected) return null;
+      if (stack.length === 0) {
+        return { slice: raw.slice(start, i + 1), end: i + 1 };
       }
     }
-    return null;
   }
+  return null;
+}
+
+/**
+ * Extracts a JSON object or array from an LLM response without being truncated by
+ * nested triple backticks (e.g. ```json inside a candidate's markdown string field).
+ */
+export function extractJsonPayload<T>(raw: string): T | null {
+  const parseFromFences = (pattern: RegExp): T | null => {
+    let lastValid: T | null = null;
+    let skipUntil = -1;
+    for (const m of raw.matchAll(pattern)) {
+      const idx = m.index ?? 0;
+      if (idx < skipUntil) continue;
+      const afterFence = idx + m[0].length;
+      const rest = raw.slice(afterFence);
+      const relStart = rest.search(/[{[]/);
+      if (relStart === -1) continue;
+      const absStart = afterFence + relStart;
+      const balanced = extractBalancedJsonSlice(raw, absStart);
+      if (!balanced) continue;
+      try {
+        lastValid = JSON.parse(balanced.slice) as T;
+        skipUntil = balanced.end;
+      } catch {
+        // Keep scanning subsequent fences
+      }
+    }
+    return lastValid;
+  };
+
+  // 1. Prefer explicit ```json fenced blocks (handles nested ``` inside JSON string values)
+  const fromJsonFence = parseFromFences(/```json[ \t]*\r?\n?/gi);
+  if (fromJsonFence !== null) return fromJsonFence;
+
+  // 2. Fall back to generic ``` fenced blocks
+  const fromAnyFence = parseFromFences(/```[ \t]*\r?\n/g);
+  if (fromAnyFence !== null) return fromAnyFence;
+
+  // 3. Fall back to unfenced balanced JSON in raw output (prefer the largest valid payload)
+  let best: { value: T; length: number } | null = null;
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === "{" || ch === "[") {
+      const balanced = extractBalancedJsonSlice(raw, i);
+      if (balanced) {
+        try {
+          const parsed = JSON.parse(balanced.slice) as T;
+          if (!best || balanced.slice.length >= best.length) {
+            best = { value: parsed, length: balanced.slice.length };
+          }
+          i = balanced.end;
+          continue;
+        } catch {
+          // Continue scanning inside this region
+        }
+      }
+    }
+    i++;
+  }
+  return best ? best.value : null;
 }
 
 function writeImprovementSpecFile(
