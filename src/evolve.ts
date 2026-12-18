@@ -2,6 +2,17 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  buildCritiqueDossier,
+  checkProtectedInvariantTouch,
+  countEvalCases,
+  evaluateSubtractivePitchContract,
+  formatCritiqueDossierMarkdown,
+  isSubtractiveChangeKind,
+  resolveVerificationProfileCommand,
+  type EvolutionChangeKind,
+  type VerificationProfileId,
+} from "./evolve-critique.ts";
 import { createDriver, type MockWorkerHandler } from "./factory/drivers/index.ts";
 import { buildFactoryRetro, type FactoryRetroReport } from "./factory/reliability.ts";
 import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver } from "./factory/types.ts";
@@ -22,6 +33,20 @@ export interface ArenaCandidatePitch {
   slug: string;
   /** Which Advocate driver pitched this candidate in multi-Advocate panel runs */
   proposed_by?: string;
+  /** Evolution kind: default "add", or subtractive "simplify" | "replace" | "deprecate" under `--critique` (IMP-014) */
+  change_kind?: EvolutionChangeKind;
+  /** Optional earlier IMP-XXX spec superseded by this replacement/simplification */
+  supersedes?: string;
+  /** Concrete target paths evaluated by subtractive critique mode */
+  target_paths?: string[];
+  /** Expected net line/complexity/skill-token reduction */
+  expected_reduction?: string;
+  /** Explicit behavioral/safety invariants preserved by the subtractive edit */
+  preserved_invariants?: string[];
+  /** Concrete rollback or fallback path if a simplification regresses */
+  rollback_path?: string;
+  /** Fixed built-in verification profile ID ("full" | "evolve" | "evals" | "compiler") */
+  verification_profile?: VerificationProfileId;
   scope: "framework" | "product_bug";
   layer: "Harness" | "Loop" | "Graph";
   problem: string;
@@ -72,6 +97,11 @@ export interface ImprovementSpecSummary {
   arenaScore: number;
   filePath: string;
   rejectedReason?: string;
+  changeKind?: EvolutionChangeKind;
+  supersedes?: string;
+  verificationProfile?: VerificationProfileId;
+  targetPaths?: string[];
+  touchesProtectedInvariants?: boolean;
 }
 
 export interface EvolutionRunResult {
@@ -197,7 +227,7 @@ function clampScore(val: unknown): number {
 export function scoreArenaCandidate(
   pitch: ArenaCandidatePitch,
   skeptic: ArenaSkepticReview,
-  opts?: { minScore?: number; requireFrameworkScope?: boolean },
+  opts?: { minScore?: number; requireFrameworkScope?: boolean; critiqueMode?: boolean },
 ): ScoredArenaCandidate {
   const minScore = opts?.minScore ?? 19;
   const requireFrameworkScope = opts?.requireFrameworkScope ?? true;
@@ -222,6 +252,12 @@ export function scoreArenaCandidate(
     ) / 10;
 
   const rejectReasons: string[] = [];
+  if (opts?.critiqueMode) {
+    const subCheck = evaluateSubtractivePitchContract(pitch);
+    if (!subCheck.ok) {
+      rejectReasons.push(...subCheck.reasons);
+    }
+  }
   if (requireFrameworkScope && pitch.scope === "product_bug") {
     rejectReasons.push("Classified as one-off Data Product bug (not a systemic framework improvement)");
   }
@@ -273,6 +309,7 @@ export function listImprovementSpecs(frameworkRoot: string): ImprovementSpecSumm
       const raw = fs.readFileSync(full, "utf8");
       const fm = parseFrontmatterBlock(raw);
       const idMatch = file.match(/^(IMP-\d+)/i);
+      const rawTargetPaths = Array.isArray(fm.target_paths) ? fm.target_paths.map(String) : undefined;
       out.push({
         id: String(fm.id ?? idMatch?.[1] ?? file.replace(/\.md$/, "")),
         slug: String(fm.slug ?? file.replace(/^IMP-\d+-/i, "").replace(/\.md$/, "")),
@@ -284,6 +321,16 @@ export function listImprovementSpecs(frameworkRoot: string): ImprovementSpecSumm
         arenaScore: Number(fm.arena_score ?? 0),
         filePath: path.relative(frameworkRoot, full).replaceAll(path.sep, "/"),
         rejectedReason: fm.rejected_reason ? String(fm.rejected_reason) : undefined,
+        changeKind: fm.change_kind ? (String(fm.change_kind) as EvolutionChangeKind) : undefined,
+        supersedes: fm.supersedes ? String(fm.supersedes) : undefined,
+        verificationProfile: fm.verification_profile ? (String(fm.verification_profile) as VerificationProfileId) : undefined,
+        targetPaths: rawTargetPaths,
+        touchesProtectedInvariants:
+          typeof fm.touches_protected_invariants === "boolean"
+            ? fm.touches_protected_invariants
+            : rawTargetPaths
+              ? checkProtectedInvariantTouch(rawTargetPaths).touchesProtected
+              : undefined,
       });
     }
   }
@@ -872,6 +919,28 @@ function writeImprovementSpecFile(
   fs.mkdirSync(path.dirname(full), { recursive: true });
 
   const b = scored.blendedScores;
+  const changeKind: EvolutionChangeKind = scored.pitch.change_kind ?? "add";
+  const targetPaths =
+    scored.pitch.target_paths && scored.pitch.target_paths.length > 0
+      ? scored.pitch.target_paths
+      : (scored.pitch.files_to_touch ?? []);
+  const protectedTouch = checkProtectedInvariantTouch(targetPaths);
+  const extraFrontmatterLines: string[] = [`change_kind: ${changeKind}`];
+  if (scored.pitch.supersedes) {
+    extraFrontmatterLines.push(`supersedes: ${JSON.stringify(scored.pitch.supersedes)}`);
+  }
+  if (scored.pitch.verification_profile) {
+    extraFrontmatterLines.push(`verification_profile: ${scored.pitch.verification_profile}`);
+  }
+  if (isSubtractiveChangeKind(changeKind)) {
+    extraFrontmatterLines.push(`target_paths: ${JSON.stringify(targetPaths)}`);
+    extraFrontmatterLines.push(`touches_protected_invariants: ${protectedTouch.touchesProtected}`);
+  }
+
+  const subtractiveSection = isSubtractiveChangeKind(changeKind)
+    ? `\n### Subtractive Evolution & Safety Contract (IMP-014)\n- **Change Kind:** \`${changeKind}\`${scored.pitch.supersedes ? ` (supersedes \`${scored.pitch.supersedes}\`)` : ""}\n- **Expected Net Reduction:** ${scored.pitch.expected_reduction ?? "TBD"}\n- **Verification Profile (Before & After):** \`${scored.pitch.verification_profile ?? "full"}\`\n- **Touches Protected Safety Invariants:** ${protectedTouch.touchesProtected ? `**YES** ([${protectedTouch.matchedCategories.join(", ")}] on ${protectedTouch.matchedPaths.map((p) => `\`${p}\``).join(", ")}) — automatic \`scout --apply\` refused; explicit \`evolve apply ${id}\` required.` : "No"}\n- **Rollback / Fallback Path:** ${scored.pitch.rollback_path ?? "Revert branch commit cleanly"}\n- **Preserved Invariants:**\n${(scored.pitch.preserved_invariants ?? []).map((inv) => `  - ${inv}`).join("\n") || "  - Existing tests and evals remain green"}\n`
+    : "";
+
   const content = `---
 id: ${id}
 slug: ${slug}
@@ -879,6 +948,7 @@ title: ${JSON.stringify(scored.pitch.title)}
 origin: ${flow}
 layer: ${scored.pitch.layer}
 status: proposed
+${extraFrontmatterLines.join("\n")}
 arena_score: ${scored.totalScore}
 max_score: 25
 advocate_driver: ${advocateDriver}
@@ -915,9 +985,9 @@ ${(scored.pitch.sources ?? []).map((s) => `- ${s}`).join("\n") || "- Internal ru
 
 ## 3. Architecture & Design
 ${scored.pitch.design}
-
+${subtractiveSection}
 ### Target Files & Seams
-${(scored.pitch.files_to_touch ?? []).map((f) => `- \`${f}\``).join("\n") || "- TBD during implementation"}
+${targetPaths.map((f) => `- \`${f}\``).join("\n") || "- TBD during implementation"}
 
 ## 4. Acceptance Criteria
 ${(scored.pitch.acceptance_criteria ?? []).map((c) => `- [ ] ${c}`).join("\n") || "- [ ] Passes all existing and new tests"}
@@ -966,6 +1036,8 @@ export async function runAdversarialArena(opts: {
   timeoutMs?: number;
   /** Opt-in read-only web search permission; mechanically allowed ONLY for Role 1 Advocate in external-scout flow (IMP-008) */
   allowWebSearch?: boolean;
+  /** Opt-in subtractive critique & harness-shedding mode (`evolve scout --critique`, IMP-014) */
+  critique?: boolean;
   onEvent?: (msg: string) => void;
 }): Promise<{
   scored: ScoredArenaCandidate[];
@@ -1011,7 +1083,22 @@ export async function runAdversarialArena(opts: {
         accessMode: "readonly",
         allowWebSearch: effectiveAllowWebSearch,
         timeoutMs,
-        objective: `You are Role 1 (Advocate via ${adv.id}) in SDD Forge's Adversarial Improvement Arena (flow=${opts.flow}).
+        objective: opts.critique
+          ? `You are Role 1 (Subtractive Critique Advocate via ${adv.id}) in SDD Forge's Adversarial Improvement Arena (flow=${opts.flow}, mode=critique).
+Audit the current SDD Forge implementation, skills, runtime adapters, and cost model to propose AT MOST ${perAdvocateCap} high-impact **subtractive** improvements ("simplify", "replace", or "deprecate") that shed obsolete scaffolding, simplify over-engineered code, or modernize outdated skills/flags.
+STRICT RULES:
+- Emit ONLY change_kind in ["simplify", "replace", "deprecate"] (never net-new feature additions).
+- You MAY supersede an earlier adopted IMP-XXX spec if concrete evidence proves a simpler/modern replacement is strictly better (set "supersedes": "IMP-XXX").
+- NEVER claim something is stale from file age alone; cite concrete file:line, symbol, CLI flag, or capability evidence.
+- NEVER duplicate \`upstream sync\` or \`factory garden\` (Data Product hygiene).
+- Maintain zero external npm dependencies in framework core and preserve all hard safety invariants (secret scanning, PII hygiene, scope walls, test integrity, trust/NO_UNDO controls, eval coverage).
+- Choose verification_profile strictly from ["full", "evolve", "evals", "compiler"] (no arbitrary shell commands).
+- Return ONLY a fenced \`\`\`json\`\`\` block with {"candidates": [ { "title", "slug", "change_kind": "simplify"|"replace"|"deprecate", "supersedes"?, "target_paths": [], "expected_reduction", "preserved_invariants": [], "rollback_path", "verification_profile": "full"|"evolve"|"evals"|"compiler", "scope": "framework", "layer", "problem", "evidence", "sources": [], "design", "files_to_touch": [], "acceptance_criteria": [], "test_plan": [], "doc_updates": [], "scores": { "real_impact": 0-5, "novelty_vs_codebase": 0-5, "simplicity_fit": 0-5, "pillar_alignment": 0-5, "evidence_strength": 0-5 } } ]}.
+
+${inventory}
+
+${opts.evidenceContext}`
+          : `You are Role 1 (Advocate via ${adv.id}) in SDD Forge's Adversarial Improvement Arena (flow=${opts.flow}).
 Propose AT MOST ${perAdvocateCap} high-impact, genuinely beneficial improvements to SDD Forge.
 STRICT RULES:
 - Never re-propose capabilities already listed in the Codebase Inventory or adopted/active/rejected lists.
@@ -1077,13 +1164,13 @@ ${opts.evidenceContext}`,
       accessMode: "readonly",
       allowWebSearch: false,
       timeoutMs,
-      objective: `You are Role 2 (Adversarial Skeptic) in SDD Forge's Improvement Arena (flow=${opts.flow}).${opts.flow === "post-run" ? "\nDO NOT search the internet; evaluate strictly from the current run telemetry and Codebase Inventory." : ""}
+      objective: `You are Role 2 (Adversarial Skeptic) in SDD Forge's Improvement Arena (flow=${opts.flow}${opts.critique ? ", mode=critique" : ""}).${opts.flow === "post-run" ? "\nDO NOT search the internet; evaluate strictly from the current run telemetry and Codebase Inventory." : ""}
 Challenge every candidate ruthlessly against the Codebase Inventory.
 Veto (veto=true) any candidate that:
-1. Duplicates an existing feature or adopted/rejected spec (veto_reason="already_implemented"),
+1. Duplicates an existing feature or adopted/rejected spec${opts.critique ? " (unless explicitly superseding it with superior evidence), or merely duplicates `upstream sync` / `factory garden`" : ""} (veto_reason="already_implemented"),
 2. Is a one-off Data Product bug rather than a systemic framework gap (veto_reason="product_specific_bug"),
-3. Adds disproportionate complexity or external npm deps (veto_reason="excessive_complexity" | "violates_pillars"),
-4. Lacks concrete evidence / is pure social-media hype (veto_reason="low_evidence").
+3. Adds disproportionate complexity, weakens safety invariants (secrets, PII, scope walls, NO_UNDO, evals), or adds external npm deps (veto_reason="excessive_complexity" | "violates_pillars"),
+4. Lacks concrete evidence, relies on file age alone, or omits preserved_invariants/rollback_path in critique mode (veto_reason="low_evidence").
 Return ONLY a fenced \`\`\`json\`\`\` block: {"reviews": [ { "candidate_slug", "veto": boolean, "veto_reason"?, "critique", "scores": { "real_impact": 0-5, "novelty_vs_codebase": 0-5, "simplicity_fit": 0-5, "pillar_alignment": 0-5, "evidence_strength": 0-5 } } ]}.
 
 ${inventory}
@@ -1130,6 +1217,7 @@ ${JSON.stringify(candidates, null, 2)}
     return scoreArenaCandidate(pitch, matchedReview, {
       minScore,
       requireFrameworkScope: true,
+      critiqueMode: Boolean(opts.critique),
     });
   });
 
@@ -1175,10 +1263,19 @@ ${JSON.stringify(candidates, null, 2)}
 export function checkAntiGuardrailWeakening(
   worktreeRoot: string,
   baseRef = "HEAD",
-  opts?: { allowGuardrailEdit?: boolean },
+  opts?: { allowGuardrailEdit?: boolean; baselineEvalCount?: number },
 ): GuardrailCheckResult {
   if (opts?.allowGuardrailEdit) return { ok: true, violations: [] };
   const violations: string[] = [];
+
+  if (typeof opts?.baselineEvalCount === "number" && opts.baselineEvalCount > 0) {
+    const currentEvalCount = countEvalCases(worktreeRoot);
+    if (currentEvalCount < opts.baselineEvalCount) {
+      violations.push(
+        `Reduced offline eval case count (${currentEvalCount} < baseline ${opts.baselineEvalCount})`,
+      );
+    }
+  }
 
   const statusRes = runGit(["diff", "--name-status", baseRef], worktreeRoot);
   if (statusRes.ok && statusRes.stdout) {
@@ -1274,6 +1371,31 @@ export async function applyImprovementSpec(opts: {
     const revDriver = opts.skepticDriver ?? createDriver(revDriverId);
     const timeoutMs = opts.timeoutMs ?? 600_000;
     const runId = `evolve-apply-${summary.id}-${Date.now()}`;
+    const isSubtractive = isSubtractiveChangeKind(summary.changeKind);
+    const verifyCmd =
+      opts.verificationCommand ??
+      resolveVerificationProfileCommand(summary.verificationProfile) ??
+      ["bash", "-lc", "bun run check:all && bun run secrets:check"];
+    const baselineEvalCount = countEvalCases(wtRoot);
+
+    // IMP-014: For subtractive specs (simplify/replace/deprecate), verify untouched baseline BEFORE editing
+    if (isSubtractive) {
+      opts.onEvent?.(`[EVOLVE] Running subtractive baseline verification (${verifyCmd.join(" ")}) before applying ${summary.id}...`);
+      const baseProc = Bun.spawnSync(verifyCmd, { cwd: wtRoot, stdout: "pipe", stderr: "pipe" });
+      if (baseProc.exitCode !== 0) {
+        const bOut = `${new TextDecoder().decode(baseProc.stdout)}\n${new TextDecoder().decode(baseProc.stderr)}`.trim();
+        return {
+          ok: false,
+          specId: summary.id,
+          branch,
+          guardrailCheck: { ok: true, violations: [] },
+          verificationPassed: false,
+          reviewerPassed: false,
+          summary: `Baseline verification failed before subtractive apply of ${summary.id}`,
+          error: bOut.slice(-1500),
+        };
+      }
+    }
 
     opts.onEvent?.(`[EVOLVE] Implementing ${summary.id} in isolated worktree branch '${branch}' via ${implDriver.id}...`);
     const implRes = await implDriver.dispatch({
@@ -1310,6 +1432,7 @@ Rules:
     // Anti-guardrail-weakening check BEFORE verification/commit
     const guardrailCheck = checkAntiGuardrailWeakening(wtRoot, baseSha, {
       allowGuardrailEdit: opts.allowGuardrailEdit,
+      baselineEvalCount,
     });
     if (!guardrailCheck.ok) {
       return {
@@ -1355,8 +1478,7 @@ Rules:
       };
     }
 
-    // Run mechanical verification command (default: bun run check:all && bun run secrets:check)
-    const verifyCmd = opts.verificationCommand ?? ["bash", "-lc", "bun run check:all && bun run secrets:check"];
+    // Run mechanical verification command (same fixed profile verified at baseline for subtractive specs)
     opts.onEvent?.(`[EVOLVE] Running verification gate: ${verifyCmd.join(" ")}...`);
     const vProc = Bun.spawnSync(verifyCmd, { cwd: wtRoot, stdout: "pipe", stderr: "pipe" });
     const verificationPassed = vProc.exitCode === 0;
@@ -1494,6 +1616,8 @@ export async function runEvolutionScout(opts: {
   sourcesPath?: string;
   web?: boolean;
   offline?: boolean;
+  /** Opt-in subtractive critique & harness-shedding mode (IMP-014) */
+  critique?: boolean;
   minScore?: number;
   maxProposals?: number;
   applyTop?: boolean;
@@ -1521,8 +1645,10 @@ export async function runEvolutionScout(opts: {
 
   const evidenceLines = [
     `## Flow 1 External Evidence`,
+    `- Mode: ${opts.critique ? "SUBTRACTIVE CRITIQUE (simplify / replace / deprecate obsolete scaffolding or outdated skills)" : "INNOVATION SCOUT"}`,
     `- Live Web Search Requested: ${external.webSearchRequested ? "YES (search current agentic engineering best practices, poteto/noodle, Anthropic/OpenAI/DeepMind posts)" : "NO (use curated sources & inbox only)"}`,
     ``,
+    ...(opts.critique ? [formatCritiqueDossierMarkdown(buildCritiqueDossier(fwRoot)), ``] : []),
     `### Inbox Drops (${external.inboxItems.length})`,
     ...external.inboxItems.map((i) => `#### ${i.file}\n${i.content}`),
     ``,
@@ -1543,6 +1669,7 @@ export async function runEvolutionScout(opts: {
     minScore: opts.minScore ?? 19,
     maxProposals: opts.maxProposals ?? 2,
     allowWebSearch: Boolean(opts.web),
+    critique: Boolean(opts.critique),
     onEvent: opts.onEvent,
   });
 
@@ -1569,25 +1696,42 @@ export async function runEvolutionScout(opts: {
   let draftPr: EvolutionRunResult["draftPr"];
   if (opts.applyTop && winners.length > 0) {
     const top = winners[0];
-    const applyRes = await applyImprovementSpec({
-      frameworkRoot: fwRoot,
-      specId: top.id,
-      driverId: advocateDriverId,
-      skepticDriverId,
-      driver: opts.advocateDriver,
-      skepticDriver: opts.skepticDriver,
-      vcsProvider: opts.vcsProvider,
-      verificationCommand: opts.verificationCommand,
-      onEvent: opts.onEvent,
-    });
-    draftPr = {
-      specId: top.id,
-      branch: applyRes.branch,
-      prId: applyRes.pr?.id,
-      prUrl: applyRes.pr?.url,
-      verified: applyRes.ok,
-      error: applyRes.error,
-    };
+    const topWinnerPitch = arena.winners[0]?.pitch;
+    const topTargetPaths =
+      topWinnerPitch?.target_paths && topWinnerPitch.target_paths.length > 0
+        ? topWinnerPitch.target_paths
+        : (topWinnerPitch?.files_to_touch ?? []);
+    const protectedCheck = checkProtectedInvariantTouch(topTargetPaths);
+    if ((opts.critique || isSubtractiveChangeKind(topWinnerPitch?.change_kind)) && protectedCheck.touchesProtected) {
+      const refusalMsg = `Refused automatic scout --apply for subtractive spec ${top.id}: touches protected safety invariant(s) [${protectedCheck.matchedCategories.join(", ")}] on [${protectedCheck.matchedPaths.join(", ")}]. Review ${top.specPath} and run \`bun run evolve apply ${top.id}\` explicitly.`;
+      opts.onEvent?.(`[EVOLVE] ${refusalMsg}`);
+      draftPr = {
+        specId: top.id,
+        branch: "",
+        verified: false,
+        error: refusalMsg,
+      };
+    } else {
+      const applyRes = await applyImprovementSpec({
+        frameworkRoot: fwRoot,
+        specId: top.id,
+        driverId: advocateDriverId,
+        skepticDriverId,
+        driver: opts.advocateDriver,
+        skepticDriver: opts.skepticDriver,
+        vcsProvider: opts.vcsProvider,
+        verificationCommand: opts.verificationCommand,
+        onEvent: opts.onEvent,
+      });
+      draftPr = {
+        specId: top.id,
+        branch: applyRes.branch,
+        prId: applyRes.pr?.id,
+        prUrl: applyRes.pr?.url,
+        verified: applyRes.ok,
+        error: applyRes.error,
+      };
+    }
   }
 
   return {

@@ -158,7 +158,7 @@ Usage:
   bun src/cli.ts factory outcome --pr <PR-ID> --status <merged|reverted|escaped_defect|held> [--initiative <id>] [--undo-tier <NO_UNDO|CLEANUP_UNDO|ONE_CLICK_UNDO>] [--note "<why>"] [--root <dir>]
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
-  bun src/cli.ts evolve [scout [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--apply] | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | list | show <IMP-XXX> | apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-XXX> --reason "<why>"] [--root <dir>]
+  bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--apply] | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | list | show <IMP-XXX> | apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-XXX> --reason "<why>"] [--root <dir>]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
   bun src/cli.ts estimate [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--root <dir>]
   bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
@@ -1370,6 +1370,7 @@ async function main() {
         sourcesPath: typeof flags.sources === "string" ? flags.sources : undefined,
         web: Boolean(flags.web),
         offline: Boolean(flags.offline),
+        critique: Boolean(flags.critique),
         minScore: typeof flags["min-score"] === "string" ? Number(flags["min-score"]) : undefined,
         maxProposals: typeof flags["max-proposals"] === "string" ? Number(flags["max-proposals"]) : undefined,
         applyTop: Boolean(flags.apply),

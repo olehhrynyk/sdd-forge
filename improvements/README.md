@@ -84,9 +84,17 @@ bun run evolve scout -- --driver claude-cli --skeptic-driver codex-cli
 # Include live web search (recommended: include codex-cli in the Advocate role for best live-web coverage)
 bun run evolve scout -- --web --driver codex-cli,antigravity-cli --skeptic-driver claude-cli
 
+# Subtractive Critique & Harness-Shedding Mode (IMP-014): audit obsolete scaffolding, bloated skills, or legacy flags
+bun run evolve scout -- --critique --web --driver codex-cli --skeptic-driver claude-cli
+
 # Offline mode (uses inbox/ + local sources only; skips remote fetches)
 bun run evolve scout -- --offline --driver claude-cli --skeptic-driver codex-cli
 ```
+
+> **When to use `--critique` vs. `upstream sync` vs. `factory garden`:**
+> - `bun run upstream:sync -- --upgrade` checks pinned upstream skill provenance & newer upstream commits.
+> - `bun run factory garden` audits **Data Product** code hygiene (REQ mapping, seam tests, anti-slop).
+> - `bun run evolve scout -- --critique` audits **SDD Forge itself** (`skills/core`, `skills/packs`, `skills/upstream`, `src/`, `adapters/runtimes/`, `src/cost-tracker.ts`) using a deterministic read-only critique dossier (`src/evolve-critique.ts`). It emits only evidence-backed `simplify`, `replace`, or `deprecate` specs (never age-only claims) with explicit `target_paths`, `preserved_invariants`, `rollback_path`, and a fixed built-in `verification_profile` (`full` | `evolve` | `evals` | `compiler`). Subtractive `evolve apply` runs the same verification profile **before and after** editing, blocks eval-case shrinkage, and `scout --critique --apply` mechanically refuses auto-apply if a candidate touches protected safety paths (secret scanning, PII hygiene, scope walls, test integrity, trust/`NO_UNDO`, constitution/evals).
 
 > **Live Web & X.com Coverage Note:** X gates full post/thread reading behind authentication and paid APIs, so free CLI web search (`claude-cli` `WebSearch`, `antigravity-cli` `search_web`, `codex-cli` `--search`) will not reliably scrape full X threads. In live tests, **`codex-cli` (`--search`)** is the strongest `--web` Advocate for deep engineering blogs, docs, and changelogs; for X-only threads, **`evolve inbox add`** gives the Arena 100% of the thread text at `$0` API cost while curated `github_releases` and `rss` feeds in `improvements/sources.yaml` automatically track where AI builders ship their ideas.
 
