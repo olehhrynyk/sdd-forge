@@ -90,6 +90,20 @@ factory:
     max_tokens: 500000            # Optional cumulative token cap (override via --max-tokens <n>, IMP-012)
     enforce_tier_token_budget: false # Optional: bind max_tokens to governance.token_budget for active change_tier
     warn_at_pct: 80               # Emit one-time [BUDGET-WARN] wrap-up signal at 80% utilization
+    silence_timeout_ms: 0         # Opt-in activity-aware silence kill (0 disables silence kills; SIGTERM->SIGKILL + bounded drain always active, IMP-015)
+  preflight_check: false          # Opt-in $0.00 driver binary/flag & .mcp.json preflight before Stage 0 (or run `bun run factory doctor`, IMP-017)
+  mcp_policy:                     # Unified cross-driver MCP allowlist/denylist (IMP-017)
+    readonly_servers: ["sdd_context_graph", "warehouse-readonly-mcp"]
+    allowed_tools:
+      sdd_context_graph: ["graph_summary", "graph_search", "graph_neighbors", "graph_impact_radius"]
+    denied_tools: {}
+  context_board:                  # Opt-in file-backed DeLM shared context board across waves & fix cycles (IMP-016)
+    enabled: false
+    digest_enabled: true          # Separate sub-flag to toggle unread digest injection into WorkerBriefs
+    mcp: false                    # Emit opt-in zero-dep stdio MCP server (`scripts/mcp/context-board-mcp.ts`) into `.mcp.json`
+    max_digest_entries: 12
+    max_digest_bytes: 2048
+    claim_ttl_seconds: 3600
   concurrency:                    # High-concurrency multi-PR isolation, slot leases & 429 backpressure (IMP-013)
     initiative_worktree: true     # Isolate Stages 0-6 per sharded initiative in dedicated git worktree
     max_concurrent_initiatives: 2 # Per-repo active cap (released immediately on PAUSED_AT_GATE)

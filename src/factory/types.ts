@@ -1,4 +1,4 @@
-import type { AutonomyRung, FactoryDriverId, PullRequestRecord, SddTask } from "../types.ts";
+import type { AutonomyRung, FactoryDriverId, FactoryMcpPolicyConfig, PullRequestRecord, SddTask } from "../types.ts";
 
 export interface OpenQuestionRef {
   id: string;
@@ -31,6 +31,14 @@ export interface WorkerBrief {
   pointers: string[];
   objective: string;
   timeoutMs: number;
+  /** Opt-in activity-aware silence timeout in ms (IMP-015; 0 or omitted disables silence termination) */
+  silenceTimeoutMs?: number;
+  /** Grace window in ms between SIGTERM and SIGKILL on timeout (IMP-015; default 3000ms) */
+  killGraceMs?: number;
+  /** Bounded cursor-tracked unread peer findings from the DeLM context board (IMP-016) */
+  boardDigest?: string;
+  /** Unified cross-driver MCP tool policy (IMP-017) */
+  mcpPolicy?: FactoryMcpPolicyConfig;
   /** Tool permission level: "edit" (full read/write/bash), "verify" (read + bash, no source edits), "readonly" (read/grep/glob only) */
   accessMode?: "edit" | "verify" | "readonly";
   /** Opt-in read-only web search permission (orthogonal to accessMode; used strictly by Flow 1 Advocate with --web, IMP-008) */
@@ -63,6 +71,10 @@ export interface WorkerResult {
   error?: string;
   /** Distinguishes harness/infra failures from real code/spec defects */
   failureKind?: "environment" | "timeout" | "defect";
+  /** Distinguishes silent hang kills from hard wall-clock overruns (IMP-015) */
+  timeoutKind?: "silence" | "wall";
+  /** Milliseconds elapsed since last observed stdout/stderr/heartbeat activity before exit/kill (IMP-015) */
+  lastActivityAgoMs?: number;
   /** Optional structured issues emitted by Stage 5 reviewers */
   issues?: Array<{
     id: string;
@@ -90,6 +102,10 @@ export interface FactoryTimelineEntry {
   verdict: "PASS" | "FAIL" | "PAUSED" | "BLOCKED" | "DRY_RUN";
   durationMs: number;
   usage?: TokenUsage;
+  /** Distinguishes silent hang kills from hard wall-clock overruns (IMP-015) */
+  timeoutKind?: "silence" | "wall";
+  /** Milliseconds since last observed activity on timeout (IMP-015) */
+  lastActivityAgoMs?: number;
   summary: string;
 }
 

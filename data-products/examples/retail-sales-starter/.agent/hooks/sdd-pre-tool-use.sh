@@ -6,6 +6,11 @@
 #  3. Zero raw secrets or unmasked PII written to scan-results/
 set -euo pipefail
 
+# Touch ephemeral activity heartbeat when supervised by SDD Factory watchdog (zero overhead when unset)
+if [ -n "${SDD_ACTIVITY_FILE:-}" ]; then
+  touch "$SDD_ACTIVITY_FILE" 2>/dev/null || true
+fi
+
 PAYLOAD="$(cat)"
 if [ -z "$PAYLOAD" ]; then
   exit 0

@@ -50,6 +50,13 @@ import { estimateRemainingRunCost, formatCostEstimateSummary } from "./cost-trac
 import { writeExecutionDag } from "./dag-graph.ts";
 import { runFactoryBatch } from "./factory/dispatcher.ts";
 import {
+  clearBoard,
+  formatBoardGistLine,
+  grepBoard,
+  listBoardEntries,
+} from "./factory/context-board.ts";
+import { formatFactoryDoctorReport, runFactoryDoctor } from "./factory/harness-check.ts";
+import {
   buildWorkspaceInbox,
   formatFuzzReport,
   formatGardenReport,
@@ -150,7 +157,9 @@ Usage:
   bun src/cli.ts graph [build | summary | impact <node_id>] [--provider <codegraph|graphify|builtin>] [--root <dir>]
   bun src/cli.ts initiative list [--root <dir>]
   bun src/cli.ts initiative new --id <slug> --title "<title>" [--root <dir>]
-  bun src/cli.ts factory run [--initiative <id>] [--driver <mock|claude-cli|codex-cli|antigravity-cli|openhands>] [--preset <demo|prod>] [--timeout <sec>] [--max-cost <usd>] [--max-tokens <n>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dry-run] [--dag [path]] [--root <dir>]
+  bun src/cli.ts factory run [--initiative <id>] [--driver <mock|claude-cli|codex-cli|antigravity-cli|openhands>] [--preset <demo|prod>] [--timeout <sec>] [--silence-timeout <sec>] [--preflight] [--max-cost <usd>] [--max-tokens <n>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dry-run] [--dag [path]] [--root <dir>]
+  bun src/cli.ts factory doctor [--driver <id>] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--json] [--strict] [--root <dir>]
+  bun src/cli.ts factory board [list | grep <q> | clear] [--scope <id>] [--all] [--root <dir>]
   bun src/cli.ts factory answer [--initiative <id>] [--actor <name>] [--answers-json <file>] [--root <dir>]
   bun src/cli.ts factory resume [--initiative <id>] [--approve <gate_id>] [--actor <name>] [--driver <id>] [--preset <demo|prod>] [--timeout <sec>] [--max-cost <usd>] [--max-tokens <n>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory status [--initiative <id>] [--autonomous] [--review-phases] [--qa-mode <direct|human|agent-then-human>] [--dag [path]] [--root <dir>]
@@ -539,6 +548,11 @@ async function main() {
       console.log(
         `Token Audit   : re-read/cache share=${retro.tokenEfficiency.reReadSharePct}% | output share=${retro.tokenEfficiency.outputSharePct}% (in=${retro.tokenEfficiency.inputTokens.toLocaleString("en-US")}, cache=${retro.tokenEfficiency.cacheReadTokens.toLocaleString("en-US")}, out=${retro.tokenEfficiency.outputTokens.toLocaleString("en-US")})`,
       );
+      if (retro.timeoutBreakdown.silence > 0 || retro.timeoutBreakdown.wall > 0 || retro.timeoutBreakdown.other > 0) {
+        console.log(
+          `Timeouts      : silence=${retro.timeoutBreakdown.silence} | wall=${retro.timeoutBreakdown.wall} | other=${retro.timeoutBreakdown.other}`,
+        );
+      }
       if (retro.scheduleHealth) {
         const sh = retro.scheduleHealth;
         console.log(
@@ -678,6 +692,13 @@ async function main() {
         console.error(`Invalid --timeout '${flags.timeout}'. Expected number of seconds >= 10.`);
         process.exit(1);
       }
+      const rawSilenceSec = flags["silence-timeout"];
+      const silenceTimeoutSec = rawSilenceSec !== undefined ? Number(rawSilenceSec) : undefined;
+      if (rawSilenceSec !== undefined && (typeof rawSilenceSec !== "string" || !Number.isFinite(silenceTimeoutSec) || (silenceTimeoutSec ?? -1) < 0)) {
+        console.error(`Invalid --silence-timeout '${String(rawSilenceSec)}'. Expected seconds >= 0 (0 disables).`);
+        process.exit(1);
+      }
+      const preflightFlag = Boolean(flags.preflight) ? true : undefined;
       const rawMaxCostFlag = flags["max-cost"] ?? flags["max-cost-usd"];
       const maxCostUsd = rawMaxCostFlag !== undefined ? Number(rawMaxCostFlag) : undefined;
       if (rawMaxCostFlag !== undefined && (typeof rawMaxCostFlag !== "string" || !Number.isFinite(maxCostUsd) || (maxCostUsd ?? 0) <= 0)) {
@@ -774,6 +795,8 @@ async function main() {
             : undefined,
         selfImprove: Boolean(flags["self-improve"]) ? true : undefined,
         workerTimeoutMs: timeoutSec ? Math.round(timeoutSec * 1000) : undefined,
+        silenceTimeoutMs: silenceTimeoutSec !== undefined ? Math.round(silenceTimeoutSec * 1000) : undefined,
+        preflightCheck: preflightFlag,
         maxCostUsd,
         maxTokens: maxTokens !== undefined ? Math.floor(maxTokens) : undefined,
         dryRun,
@@ -910,7 +933,73 @@ async function main() {
       return;
     }
 
-    console.error(`Unknown factory subcommand: ${subcommand ?? "(none)"}. Use 'run', 'batch', 'outcome', 'answer', 'resume', 'status', 'retro', 'inbox', 'fuzz', or 'garden'.`);
+    if (subcommand === "doctor") {
+      const project = loadProject(rootDir, { initiativeId });
+      const driverOverrides: Array<FactoryDriverId | undefined> = [
+        typeof flags.driver === "string" ? (flags.driver as FactoryDriverId) : undefined,
+        typeof flags["reviewer-driver"] === "string" ? (flags["reviewer-driver"] as FactoryDriverId) : undefined,
+        typeof flags["implementer-driver"] === "string" ? (flags["implementer-driver"] as FactoryDriverId) : undefined,
+        typeof flags["verifier-driver"] === "string" ? (flags["verifier-driver"] as FactoryDriverId) : undefined,
+        typeof flags["answerer-driver"] === "string" ? (flags["answerer-driver"] as FactoryDriverId) : undefined,
+      ];
+      const report = runFactoryDoctor(rootDir, project, { driverOverrides });
+      if (flags.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(formatFactoryDoctorReport(report));
+      }
+      const passed = flags.strict ? report.strictOk : report.ok;
+      if (!passed) process.exit(1);
+      return;
+    }
+
+    if (subcommand === "board") {
+      const project = loadProject(rootDir, { initiativeId });
+      const boardAction = positionals[2] ?? "list";
+      const scope =
+        typeof flags.scope === "string" && flags.scope.trim()
+          ? flags.scope.trim()
+          : (initiativeId ?? project.context.initiative.id ?? "repo");
+
+      if (boardAction === "list") {
+        const entries = listBoardEntries(rootDir, scope, { includeInactive: Boolean(flags.all) });
+        if (entries.length === 0) {
+          console.log(`Shared Context Board (scope=${scope}): empty.`);
+          return;
+        }
+        console.log(`Shared Context Board (scope=${scope}, ${entries.length} entr${entries.length === 1 ? "y" : "ies"}):`);
+        for (const e of entries) {
+          const flagsNote = e.superseded ? " [SUPERSEDED]" : e.expired ? " [EXPIRED]" : "";
+          console.log(`  ${formatBoardGistLine(e)}${flagsNote}`);
+        }
+        return;
+      }
+
+      if (boardAction === "grep") {
+        const query = positionals[3] ?? "";
+        const res = grepBoard(rootDir, scope, query);
+        console.log(
+          `Shared Context Board grep (scope=${scope}, query="${query}", matches=${res.totalMatches}${res.truncated ? ", truncated" : ""}):`,
+        );
+        for (const m of res.matches) {
+          const ev = m.evidence ? ` | evidence=${m.evidence}` : "";
+          const anc = m.anchor ? ` @${m.anchor}` : "";
+          console.log(`  - [${m.id}] ${m.type}${anc} (${m.author}): ${m.body}${ev}`);
+        }
+        return;
+      }
+
+      if (boardAction === "clear") {
+        const cleared = clearBoard(rootDir, scope);
+        console.log(cleared ? `Cleared Shared Context Board for scope '${scope}'.` : `Board for scope '${scope}' was already empty.`);
+        return;
+      }
+
+      console.error("Usage: bun src/cli.ts factory board [list [--all] | grep <q> | clear] [--scope <id>] [--root <dir>]");
+      process.exit(1);
+    }
+
+    console.error(`Unknown factory subcommand: ${subcommand ?? "(none)"}. Use 'run', 'batch', 'doctor', 'board', 'outcome', 'answer', 'resume', 'status', 'retro', 'inbox', 'fuzz', or 'garden'.`);
     process.exit(1);
   }
 

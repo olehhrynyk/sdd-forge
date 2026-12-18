@@ -113,6 +113,7 @@ export interface FactoryRetroReport {
   acceptedArtifacts: number;
   costPerAcceptedArtifactUsd: number;
   selfRecoveryRate: number;
+  timeoutBreakdown: { silence: number; wall: number; other: number };
   tokenEfficiency: TokenEfficiencyAudit;
   scheduleHealth?: ScheduleHealthAudit;
   failureHotspots: Array<{ key: string; count: number; layer: FailureOwnerLayer; subsystem: string; sample: string }>;
@@ -277,7 +278,7 @@ export function classifyWorkerFailure(
 ): FailureKind {
   if (timedOut || exitCode === 124) return "timeout";
   const text = String(errorText ?? "");
-  if (/\btimed?\s*out\b|ETIMEDOUT|AbortError/i.test(text)) return "timeout";
+  if (/\btimed?\s*out\b|\[silence_timeout\]|\[wall_timeout\]|ETIMEDOUT|AbortError/i.test(text)) return "timeout";
   if (
     isSandboxNetworkError(text) ||
     /not supported when using|command not found|executable not found|ENOENT|ECONNREFUSED|EACCES|HTTP 401|HTTP 403|HTTP 429|rate limit|insufficient_quota|quota exceeded|authentication failed|invalid api key|not logged in|port_unavailable|OpenHands server error/i.test(
@@ -866,6 +867,7 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
   let totalCostUsd = 0;
   let totalFailureEvents = 0;
   let recoveredFailureEvents = 0;
+  const timeoutBreakdown = { silence: 0, wall: 0, other: 0 };
 
   const hotspots = new Map<string, { count: number; sample: string }>();
   const drivers = new Map<string, { calls: number; failures: number; costUsd: number }>();
@@ -924,6 +926,13 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
 
         if (e.verdict === "FAIL" || e.verdict === "BLOCKED") {
           totalFailureEvents++;
+          if (e.timeoutKind === "silence" || /\[silence_timeout\]/i.test(e.summary)) {
+            timeoutBreakdown.silence++;
+          } else if (e.timeoutKind === "wall" || /\[wall_timeout\]/i.test(e.summary)) {
+            timeoutBreakdown.wall++;
+          } else if (/\btimed?\s*out\b/i.test(e.summary)) {
+            timeoutBreakdown.other++;
+          }
           // Check if a subsequent step in the same run succeeded after repair
           const laterPassed = entries.slice(i + 1).some((next) => next.verdict === "PASS");
           if (laterPassed) recoveredFailureEvents++;
@@ -1057,6 +1066,16 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
   if (scheduleHealth && scheduleHealth.verdict !== "KEEP") {
     recommendations.push(`[Schedule] ${scheduleHealth.verdict}: ${scheduleHealth.reason}`);
   }
+  if (timeoutBreakdown.silence > 0) {
+    recommendations.push(
+      `[Harness] ${timeoutBreakdown.silence} silence timeout(s) detected (hung worker with zero output/heartbeat) — inspect MCP servers or CLI auth rather than raising hard wall timeout.`,
+    );
+  }
+  if (timeoutBreakdown.wall > 0) {
+    recommendations.push(
+      `[Loop] ${timeoutBreakdown.wall} wall timeout(s) hit while workers were still active — split oversized task slices or increase factory.budgets.per_worker_timeout_ms.`,
+    );
+  }
   if (recommendations.length === 0) {
     recommendations.push("No recurring systemic hotspots detected — current Harness, Loop, and Graph guardrails are healthy.");
   }
@@ -1070,6 +1089,7 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
     acceptedArtifacts,
     costPerAcceptedArtifactUsd,
     selfRecoveryRate,
+    timeoutBreakdown,
     tokenEfficiency,
     scheduleHealth,
     failureHotspots,

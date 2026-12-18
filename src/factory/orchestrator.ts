@@ -23,6 +23,12 @@ import type {
   VcsProviderId,
   VcsTransport,
 } from "../types.ts";
+import {
+  getUnreadBoardSnapshot,
+  postBoardGist,
+  setBoardActiveRunId,
+} from "./context-board.ts";
+import { runFactoryDoctor, type McpToolsLister, type ProbeCommandRunner } from "./harness-check.ts";
 import { createDriver, type MockWorkerHandler } from "./drivers/index.ts";
 import {
   acquireConcurrencySlot,
@@ -114,6 +120,14 @@ export interface RunFactoryOptions {
   preset?: FactoryPresetId;
   /** Optional explicit per-worker timeout override in milliseconds */
   workerTimeoutMs?: number;
+  /** Opt-in activity-aware silence timeout override in milliseconds (IMP-015; 0 disables silence termination) */
+  silenceTimeoutMs?: number;
+  /** Opt-in zero-cost driver & MCP preflight gate before Stage 0 (IMP-017) */
+  preflightCheck?: boolean;
+  /** Optional injectable probe runner for deterministic preflight tests (IMP-017) */
+  preflightProbeRunner?: ProbeCommandRunner;
+  /** Optional injectable MCP lister for deterministic preflight tests (IMP-017) */
+  preflightMcpLister?: McpToolsLister;
   /** Detect stalled fix loops (identical blocking signature + unchanged diff). Defaults to true for live LLM drivers, false for mock. */
   detectStalls?: boolean;
   /** Optional wall-clock budget override in milliseconds (defaults to config.factory.budgets.max_wall_minutes) */
@@ -414,29 +428,57 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     (driverId !== "mock" && !options.driver);
   const coreStartedAt = performance.now();
   const coreMaxWallMs = options.maxWallMs ?? (initialProject.config.factory?.budgets?.max_wall_minutes ?? 60) * 60_000;
+  const silenceTimeoutMs =
+    options.silenceTimeoutMs ?? initialProject.config.factory?.budgets?.silence_timeout_ms ?? 0;
+  const mcpPolicy = initialProject.config.factory?.mcp_policy;
+  const boardCfg = initialProject.config.factory?.context_board;
+  const contextBoardEnabled = Boolean(boardCfg?.enabled);
+  const contextBoardDigestEnabled = contextBoardEnabled && boardCfg?.digest_enabled !== false;
+  const boardScope = initiativeId ?? initialProject.context.initiative.id ?? "repo";
+
   const wrapDriver = (raw: WorkerDriver): WorkerDriver => {
     const needSlot = typeof maxGlobalLlmWorkers === "number" && maxGlobalLlmWorkers > 0;
     const needBp = useBackpressure && (raw.id !== "mock" || Boolean(options.enableBackpressure));
-    if (!needSlot && !needBp) return raw;
+    const needBriefEnrich = silenceTimeoutMs > 0 || Boolean(mcpPolicy) || contextBoardDigestEnabled;
+    if (!needSlot && !needBp && !needBriefEnrich) return raw;
     return {
       id: raw.id,
       async dispatch(brief: WorkerBrief) {
+        let enrichedBrief = brief;
+        if (needBriefEnrich) {
+          let boardDigest = brief.boardDigest;
+          if (contextBoardDigestEnabled && !boardDigest) {
+            const readerId = `${brief.role}:${brief.stage}${brief.taskId ? `:${brief.taskId}` : ""}`;
+            const snap = getUnreadBoardSnapshot(rootDir, boardScope, readerId, {
+              maxEntries: boardCfg?.max_digest_entries,
+              maxBytes: boardCfg?.max_digest_bytes,
+              claimTtlSeconds: boardCfg?.claim_ttl_seconds,
+            });
+            if (snap.rendered) boardDigest = snap.rendered;
+          }
+          enrichedBrief = {
+            ...brief,
+            ...(silenceTimeoutMs > 0 && brief.silenceTimeoutMs === undefined ? { silenceTimeoutMs } : {}),
+            ...(mcpPolicy && !brief.mcpPolicy ? { mcpPolicy } : {}),
+            ...(boardDigest ? { boardDigest } : {}),
+          };
+        }
         const execOnce = async () => {
-          if (!needSlot) return raw.dispatch(brief);
+          if (!needSlot) return raw.dispatch(enrichedBrief);
           const poolDir = path.join(resolveGlobalStateDir(), "slots", `driver-${raw.id}`);
           const slot = await acquireConcurrencySlot(poolDir, maxGlobalLlmWorkers!, {
-            owner: `${brief.role}:${brief.stage}`,
-            runId: brief.runId,
+            owner: `${enrichedBrief.role}:${enrichedBrief.stage}`,
+            runId: enrichedBrief.runId,
             timeoutMs: concCfg?.slot_timeout_ms ?? 120_000,
           });
           try {
-            return await raw.dispatch(brief);
+            return await raw.dispatch(enrichedBrief);
           } finally {
             slot.release();
           }
         };
         if (!needBp) return execOnce();
-        return dispatchWithBackpressure(execOnce, brief, {
+        return dispatchWithBackpressure(execOnce, enrichedBrief, {
           stateDir: resolveGlobalStateDir(),
           driverId: raw.id,
           maxRetries: concCfg?.rate_limit_max_retries ?? 3,
@@ -517,6 +559,42 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         timeline: [],
       };
     }
+  }
+
+  // IMP-017: Opt-in zero-cost driver binary/flag & MCP preflight before Stage 0
+  const runPreflight = options.preflightCheck ?? Boolean(initialProject.config.factory?.preflight_check);
+  if (runPreflight && !options.dryRun) {
+    const overrideDrivers: Array<FactoryDriverId | undefined> = [
+      driverId,
+      ...Object.values(mergedRoleDrivers),
+    ];
+    const doctor = runFactoryDoctor(rootDir, initialProject, {
+      driverOverrides: overrideDrivers,
+      probeRunner: options.preflightProbeRunner,
+      mcpLister: options.preflightMcpLister,
+    });
+    for (const w of doctor.warnings) {
+      options.onEvent?.(`[PREFLIGHT] WARN ${w}`);
+    }
+    if (!doctor.ok) {
+      const failSummary = doctor.failures.join("; ");
+      options.onEvent?.(`[PREFLIGHT] FAIL ${failSummary}`);
+      return {
+        runId,
+        status: "ENVIRONMENT_FAILURE",
+        driver: driverId,
+        autonomyRung: rungInfo,
+        blockedReason: `Preflight harness check failed ($0.00 spent): ${failSummary}`,
+        fixCyclesUsed: 0,
+        stepsExecuted: 0,
+        timeline: [],
+      };
+    }
+  }
+
+  // IMP-016: Register active generation runId on opt-in file-backed DeLM context board
+  if (contextBoardEnabled && !options.dryRun) {
+    setBoardActiveRunId(rootDir, boardScope, runId);
   }
 
   const effectiveAutonomous =
@@ -2126,6 +2204,15 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
         for (const { task, wt, res } of results) {
           if (!res.ok) {
+            if (contextBoardEnabled) {
+              postBoardGist(rootDir, boardScope, {
+                type: "FAIL",
+                anchor: task.output_paths?.[0] ?? task.id,
+                body: `Task ${task.id} failed: ${(res.error ?? res.summary).replace(/\s+/g, " ").slice(0, 90)}`,
+                author: `implementer:${task.id}`,
+                runId,
+              });
+            }
             timeline.push({
               timestamp: new Date().toISOString(),
               step,
@@ -2136,6 +2223,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               worktree: wt.isolated ? wt.branchName : "shared",
               verdict: "FAIL",
               durationMs: res.durationMs,
+              timeoutKind: res.timeoutKind,
+              lastActivityAgoMs: res.lastActivityAgoMs,
               summary: res.error ?? res.summary,
             });
             saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
@@ -2210,6 +2299,22 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
           // Merge isolated worktree sequentially into parent branch
           const merged = mergeTaskWorktree(rootDir, wt);
+          if (contextBoardEnabled) {
+            const filesList = (task.output_paths ?? []).slice(0, 3).join(", ");
+            const bodyText = `Wave ${action.waveIndex} ${task.id} (${task.title})${filesList ? ` [${filesList}]` : ""}: ${res.summary}`
+              .replace(/\s+/g, " ")
+              .slice(0, 295);
+            postBoardGist(rootDir, boardScope, {
+              type: "PATCH_SUMMARY",
+              anchor: task.output_paths?.[0] ?? task.id,
+              body: bodyText,
+              evidence: merged.commitSha
+                ? `merged@${merged.commitSha}`
+                : `wave-${action.waveIndex}-task-${task.id}-pass`,
+              author: `implementer:${task.id}`,
+              runId,
+            });
+          }
           if (!reviewEveryPhase) {
             const targetTask = reloaded.context.tasks.find((t) => t.id === task.id);
             if (targetTask) {

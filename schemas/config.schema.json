@@ -197,10 +197,37 @@
           "properties": {
             "max_wall_minutes": { "type": "integer", "minimum": 1 },
             "per_worker_timeout_ms": { "type": "integer", "minimum": 1000 },
+            "silence_timeout_ms": { "type": "integer", "minimum": 0, "default": 0 },
             "max_cost_usd": { "type": "number", "minimum": 0.001 },
             "max_tokens": { "type": "integer", "minimum": 100 },
             "enforce_tier_token_budget": { "type": "boolean", "default": false },
             "warn_at_pct": { "type": "number", "minimum": 1, "maximum": 99, "default": 80 }
+          }
+        },
+        "preflight_check": { "type": "boolean", "default": false },
+        "mcp_policy": {
+          "type": "object",
+          "properties": {
+            "readonly_servers": { "type": "array", "items": { "type": "string" } },
+            "allowed_tools": {
+              "type": "object",
+              "additionalProperties": { "type": "array", "items": { "type": "string" } }
+            },
+            "denied_tools": {
+              "type": "object",
+              "additionalProperties": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        "context_board": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "digest_enabled": { "type": "boolean", "default": true },
+            "mcp": { "type": "boolean", "default": false },
+            "max_digest_entries": { "type": "integer", "minimum": 1, "maximum": 100, "default": 12 },
+            "max_digest_bytes": { "type": "integer", "minimum": 128, "maximum": 32768, "default": 2048 },
+            "claim_ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 3600 }
           }
         },
         "concurrency": {

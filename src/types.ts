@@ -216,6 +216,30 @@ export interface QualityChecksConfig {
   test_integrity?: QualityCheckDomainConfig;
 }
 
+export interface FactoryContextBoardConfig {
+  /** Opt-in: false by default. Enables file-backed DeLM shared context board across waves & fix cycles (IMP-016). */
+  enabled?: boolean;
+  /** Separate sub-flag controlling bounded unread digest injection into WorkerBriefs (defaults to true when enabled). */
+  digest_enabled?: boolean;
+  /** Opt-in zero-dep stdio JSON-RPC 2.0 MCP server (`scripts/mcp/context-board-mcp.ts`) compiled into `.mcp.json` (default: false). */
+  mcp?: boolean;
+  /** Maximum unread gists injected per dispatch (default: 12). */
+  max_digest_entries?: number;
+  /** Maximum UTF-8 bytes of rendered board digest per dispatch (default: 2048). */
+  max_digest_bytes?: number;
+  /** CLAIM gist TTL in seconds before expiry from live snapshots (default: 3600). */
+  claim_ttl_seconds?: number;
+}
+
+export interface FactoryMcpPolicyConfig {
+  /** Server names explicitly permitted in `readonly` and `verify` access modes (replaces wildcard regex heuristics when set). */
+  readonly_servers?: string[];
+  /** Per-server explicit allowlist of MCP tool names (emits `mcp__<server>__<tool>` instead of wildcard `*`). */
+  allowed_tools?: Record<string, string[]>;
+  /** Per-server explicit denylist of MCP tool names blocked from model exposure. */
+  denied_tools?: Record<string, string[]>;
+}
+
 export interface SelfImproveConfig {
   /** Opt-in: false by default. Runs post-run self-improvement analysis when friction threshold is crossed. */
   enabled?: boolean;
@@ -315,9 +339,17 @@ export interface SddConfig {
     concurrency?: FactoryConcurrencyConfig;
     /** Closed-loop outcome-calibrated trust & automatic autonomy-rung demotion on reverts */
     trust_calibration?: TrustCalibrationConfig;
+    /** Opt-in file-backed DeLM shared context board for inter-wave/fix-cycle peer findings (IMP-016) */
+    context_board?: FactoryContextBoardConfig;
+    /** Unified, auditable MCP tool allowlist/denylist policy across drivers (IMP-017) */
+    mcp_policy?: FactoryMcpPolicyConfig;
+    /** Opt-in zero-cost driver binary/flag & MCP preflight before Stage 0 (IMP-017; default: false) */
+    preflight_check?: boolean;
     budgets?: {
       max_wall_minutes?: number;
       per_worker_timeout_ms?: number;
+      /** Opt-in activity-aware silence timeout in ms (IMP-015; 0 or omitted disables silence kills while keeping SIGKILL escalation) */
+      silence_timeout_ms?: number;
       /** Optional cumulative USD cost ceiling across the Factory run (IMP-012) */
       max_cost_usd?: number;
       /** Optional cumulative token ceiling across the Factory run (IMP-012) */

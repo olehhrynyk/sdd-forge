@@ -118,9 +118,11 @@ bun run status            # Read-only observability view (pass `-- --dag` for op
 bun run docs              # Sync ADRs (.sdd/adr/ + context.yaml adr_ref backfill) & generate docs/SOLUTION-ARCHITECTURE.md
 bun run report            # Generate ADRs, Solution Architecture, & Markdown/HTML Delivery Reports (pass `-- --dag` for Execution DAG)
 bun run estimate          # Pre-flight token & USD cost estimate (--driver claude-cli|codex-cli|antigravity-cli|openhands --preset demo|prod)
+bun run factory doctor    # $0.00 CLI driver binary/flag & .mcp.json stdio handshake preflight (--strict, --json; opt-in --preflight on factory run)
+bun run factory board     # Inspect opt-in DeLM Shared Context Board (list [--all] | grep <q> | clear; configured via factory.context_board)
 bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, agy, openhands, codegraph, docker)
 bun run validate          # Validate schemas, SKILL.md frontmatter, adapter contracts, and active project refs
-bun test                  # Run full test suite (218 tests: compiler, onboard, inputs hygiene/provenance/manifest, specialist lenses, devops pack, test-integrity, test_runner gate, adversarial_critic, evolve search/inbox/feeds, ODPS/ODCS, typed validation/reconcile, SQL/ETL/AI checks, secrets, drivers, reliability, operations, fuzz, skill scout, evolve arena)
+bun test                  # Run full test suite (255 tests: compiler, onboard, inputs hygiene/provenance/manifest, specialist lenses, devops pack, test-integrity, test_runner gate, adversarial_critic, watchdog/context-board/harness-check, evolve search/inbox/feeds/critique, ODPS/ODCS, typed validation/reconcile, SQL/ETL/AI checks, secrets, drivers, reliability, multi-PR concurrency, operations, fuzz, skill scout)
 bun run evals             # Run 5-tier offline eval suite (96 evals: routing, guardrails, parity, anti-slop, resilience & precision/recall)
 bun run evals:report      # Run 5-tier evals and emit structured evals/last-report.json scorecard
 bun run evals:live        # (Opt-in) Run live LLM behavioral pressure evals with Promptfoo (evals/promptfoo.yaml)
@@ -177,7 +179,7 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 │   └── spec-engines/                    # openspec.yaml, github-speckit.yaml, kiro.yaml
 ├── templates/                           # Self-documented declarative project templates (`onboard.yaml`)
 ├── src/                                 # Zero-dependency Bun/TS compiler, onboarder, sync, upstream, gatekeeper, secret/SQL/ETL/AI checks, slicer, DAG, reliability & operations
-├── tests/                               # 43 test suites (218 tests) + tests/fixtures/starter-project/ isolated reference fixture
+├── tests/                               # 50 test suites (255 tests) + tests/fixtures/starter-project/ isolated reference fixture
 ├── evals/                               # 5-tier offline eval suite (96 evals) + opt-in Promptfoo live LLM pressure evals (promptfoo.yaml)
 ├── .github/workflows/ci.yml             # Automated GitHub Actions CI (check:all, gitleaks, fuzz, garden + manual live Promptfoo dispatch)
 ├── data-products/

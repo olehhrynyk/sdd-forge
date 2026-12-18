@@ -1,0 +1,387 @@
+{
+  "runId": "arena-1797625598756",
+  "flow": "external-scout",
+  "timestamp": "2026-12-18T20:34:38.739Z",
+  "advocateDriver": "antigravity-cli+codex-cli",
+  "advocateDrivers": [
+    "antigravity-cli",
+    "codex-cli"
+  ],
+  "skepticDriver": "claude-cli",
+  "webSearchEnabled": false,
+  "minScore": 19,
+  "candidatesEvaluated": 5,
+  "winnersCount": 3,
+  "scored": [
+    {
+      "pitch": {
+        "title": "Activity-Aware Silence Watchdog, Heartbeat Probes & SIGKILL Escalation for CLI Drivers",
+        "slug": "activity-aware-silence-watchdog",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "In src/factory/drivers/index.ts (runSubprocessAsync, lines 168-213), all four live CLI drivers (ClaudeCliDriver, CodexCliDriver, AntigravityCliDriver, OpenHandsDriver) buffer stdout/stderr via `new Response(proc.stdout).text()` and enforce only a single flat wall-clock timeoutMs (600s in demo, 900s in prod per src/factory/presets.ts:24,46). Consequently: (1) a worker silently wedged at t=15s on a dead HTTP stream, stuck MCP server, or interactive prompt wastes up to 14+ minutes of wall budget and holds a cross-process concurrency slot (IMP-013) while printing blind 'still running' heartbeats; (2) on timeout, runSubprocessAsync sends only SIGTERM with no SIGKILL escalation and no bounded post-exit pipe drain (unlike src/tools-runner.ts:260-276), risking zombie processes and hung pipe reads from orphaned grandchildren; and (3) classifyWorkerFailure (src/factory/reliability.ts:273-290) cannot distinguish a silent hang from an actively working subprocess hitting wall timeout.",
+        "evidence": "Verified in microsoft/Agensh (skills/library/silence_watchdog.py + idle_watchdog.py + core/agent/ activity heartbeat file touched <=5s): separating liveness heartbeats from hard wall caps allows early recovery of silently hung coding agents without prematurely killing legitimate long turns. Verified directly in SDD Forge codebase: grep across src/ confirms zero silence/activity watchdog or SIGKILL escalation in src/factory/drivers/index.ts:168-213 (only src/tools-runner.ts:262 has SIGKILL + bounded pipe drain), and src/factory/presets.ts sets perWorkerTimeoutMs to 600_000ms (demo) and 900_000ms (prod).",
+        "sources": [
+          "https://github.com/microsoft/Agensh",
+          "improvements/inbox/003-analyze-microsoft-agensh-fit-into-sdd-forge.md"
+        ],
+        "design": "Cherry-pick Agensh's activity-file heartbeat and silence watchdog into a compact zero-dep module src/factory/watchdog.ts (explicitly rejecting Agensh's ACP container daemon and interrupt.json RPC layer):\n1. Streaming Subprocess Supervision: Replace buffered `new Response(...).text()` reads in runSubprocessAsync() (src/factory/drivers/index.ts) with incremental ReadableStream readers that update `lastActivityMs` on every stdout/stderr chunk while enforcing a bounded output buffer cap.\n2. Multi-Signal Liveness Heartbeat: Before spawning a live CLI subprocess, allocate a temporary per-dispatch heartbeat file path under `<repoStateDir>/heartbeats/<runId>-<seq>.hb` and pass it via `SDD_ACTIVITY_FILE` env var. Update the compiled PreToolUse hook template in src/adapters/runtimes.ts so that when `SDD_ACTIVITY_FILE` is set, tool invocations touch that file (zero overhead when unset). In addition, the watchdog polls `SDD_ACTIVITY_FILE` mtime and optionally checks workspace/worktree file-change activity when streams are quiet, so silent long-running tool calls that modify workspace files reset the silence clock.\n3. Dual Thresholds & Graceful Kill Escalation: Add optional `silence_timeout_ms` under `factory.budgets` in src/types.ts (default 180_000ms for live CLI drivers; 0 disables) alongside existing hard `per_worker_timeout_ms`. If `now - lastActivityMs >= silenceTimeoutMs`, terminate early with `timeoutKind: 'silence'`; if total elapsed reaches `timeoutMs`, terminate with `timeoutKind: 'wall'`. On either timeout, send SIGTERM, wait `killGraceMs` (default 3_000ms), escalate to SIGKILL if still alive, race final pipe drains against a 250ms post-exit bound (matching src/tools-runner.ts:272), and clean up the heartbeat file in `finally`.\n4. Diagnostic Attribution: Surface `timeoutKind` ('silence' | 'wall') and `lastActivityAgoMs` in WorkerResult.error and factory-timeline*.json so src/factory/reliability.ts (`factory retro` and Flow 2) separates silent harness hangs from legitimate wall-budget overruns.",
+        "files_to_touch": [
+          "src/factory/watchdog.ts",
+          "src/factory/drivers/index.ts",
+          "src/factory/types.ts",
+          "src/factory/orchestrator.ts",
+          "src/factory/reliability.ts",
+          "src/adapters/runtimes.ts",
+          "src/types.ts"
+        ],
+        "acceptance_criteria": [
+          "A silent subprocess that produces no stdout/stderr bytes and no heartbeat/worktree touches is terminated after `silenceTimeoutMs` with `timeoutKind: 'silence'` well before `timeoutMs`.",
+          "An active subprocess that periodically emits stdout/stderr chunks OR touches `SDD_ACTIVITY_FILE` stays alive past `silenceTimeoutMs` until completion or hard `timeoutMs` (`timeoutKind: 'wall'`).",
+          "A subprocess that traps/ignores SIGTERM is forcibly terminated via SIGKILL after `killGraceMs`, and an orphaned grandchild holding stdout/stderr open cannot hang the parent beyond the bounded post-exit drain window.",
+          "Setting `silence_timeout_ms: 0` disables silence termination while preserving hard wall timeout and SIGKILL escalation.",
+          "WorkerResult.error and factory retro clearly report `[silence_timeout]` vs `[wall_timeout]` with `lastActivityAgoMs`."
+        ],
+        "test_plan": [
+          "Fast deterministic unit tests in tests/watchdog.test.ts spawning tiny Bun/sh child scripts: (a) silent sleep killed at silenceTimeoutMs (~150ms) before 2s wall timeout; (b) periodic stdout writer surviving past silenceTimeoutMs and succeeding; (c) silent stdout script touching SDD_ACTIVITY_FILE surviving past silenceTimeoutMs; (d) SIGTERM-trapping script escalated to SIGKILL within killGraceMs; (e) background grandchild holding stdout open returning cleanly within drain timeout.",
+          "Compiler/adapter unit test verifying rendered PreToolUse hook touches SDD_ACTIVITY_FILE only when env var is set and preserves all existing guardrails.",
+          "Reliability unit test verifying classifyWorkerFailure and factory retro categorize silence_timeout vs wall_timeout cleanly."
+        ],
+        "doc_updates": [
+          "README.md (document factory.budgets.silence_timeout_ms and silence vs wall timeout behavior)",
+          "docs/factory.md (document worker watchdog liveness signals and SIGKILL cleanup)"
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 5,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "activity-aware-silence-watchdog",
+        "veto": false,
+        "critique": "Evidence confirmed: runSubprocessAsync lines 168-213 uses buffered new Response(proc.stdout).text() at line 198; SIGTERM-only at line 190 with no SIGKILL; tools-runner.ts:260-266 provides the exact SIGKILL + bounded drain pattern to follow. Gap is real. Two concerns: (1) The PreToolUse hook template modification in src/adapters/runtimes.ts affects ALL compiled drivers across all runtimes; the 'zero overhead when SDD_ACTIVITY_FILE unset' claim must be mechanically enforced in the template emitter, not assumed — a rendered hook that conditionally branches on an env-var check still adds bytes to every compiled prompt. This should be an explicit acceptance criterion. (2) The concurrent codex preflight candidate (agensh-cli-harness-compatibility-preflight) explicitly argues AGAINST adopting the silence watchdog on grounds that 'silence could incorrectly cancel a legitimate long reasoning turn' — an intra-batch contradiction that the design should address (the dual-threshold + heartbeat file approach does partially answer it, but that claim needs to be in the evidence). The SIGKILL escalation and bounded post-exit drain design closely follows the proven tools-runner.ts pattern.",
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        }
+      },
+      "blendedScores": {
+        "real_impact": 5,
+        "novelty_vs_codebase": 5,
+        "simplicity_fit": 4.4,
+        "pillar_alignment": 5,
+        "evidence_strength": 5
+      },
+      "totalScore": 24.4,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "File-Backed DeLM Shared Context Board with Deterministic Anti-Fluff Verification for Parallel Waves & Batch Runs",
+        "slug": "file-backed-delm-shared-context-board",
+        "scope": "framework",
+        "layer": "Loop",
+        "problem": "In src/factory/orchestrator.ts (RUN_WAVE_TASKS, lines 2078-2244), parallel wave implementers run in isolated git worktrees via Promise.all and only receive a pre-wave snapshot of .sdd/context.yaml plus their own spec slice. Likewise, concurrent initiatives orchestrated via src/factory/dispatcher.ts (factory batch) share <git-common-dir>/sdd-state locks but have zero structured peer-to-peer findings channel. Runtime discoveries (broken test fixtures, environment quirks, verified helper signatures, failed approaches on a shared seam, or active work claims) are lost between parallel tasks, subsequent waves, and sibling initiatives because single-writer .sdd/context.yaml cannot be concurrently mutated without git merge conflicts, .sdd/audit/resolved-issues.jsonl only archives fixed Stage 5 review issues, and context-graph only indexes static code/SQL structure. Importing Agensh's full FastAPI + MySQL + Mattermost + Docker board service would violate SDD Forge's zero-dependency and lightweight CLI pillars, so a zero-dep file-backed adaptation is needed.",
+        "evidence": "Verified in microsoft/Agensh (MIT, arXiv:2609.26781, Agensh 1.5): Agensh's DeLM-inspired Shared Context Board (core/board-service/ + core/agent/mcp/board.cjs + verifier.py + notice_shim.cjs) improves cost-performance and time-performance Pareto frontiers for parallel coding agents by sharing length-capped typed gists, mechanically rejecting placeholder evidence, folding duplicates, invalidating superseded candidates on FAIL, expiring stale claims, and delivering cursor-based unread snapshots without prompt bloat. Verified in SDD Forge codebase: src/factory/orchestrator.ts:2090-2121 passes zero cross-worker findings into parallel wave WorkerBriefs, while src/factory/concurrency.ts already provides resolveRepoStateDir(), withFileLockSync(), and atomicWriteFileSync() across linked worktrees, and src/secret-scanner.ts already provides scanContentForSecrets().",
+        "sources": [
+          "https://github.com/microsoft/Agensh",
+          "improvements/inbox/003-analyze-microsoft-agensh-fit-into-sdd-forge.md"
+        ],
+        "design": "Cherry-pick Agensh's DeLM context board mechanics into a zero-dependency module src/factory/context-board.ts (explicitly rejecting Agensh's FastAPI/MySQL/Mattermost/Gitea Docker stack):\n1. Storage & Concurrency: Persist append-only JSONL under resolveRepoStateDir(rootDir)/board/<scope>.jsonl (default scope = initiativeId or 'repo' for cross-initiative facts) with cursor state in cursors.json, synchronized via existing withFileLockSync() and atomicWriteFileSync() from src/factory/concurrency.ts so isolated worktrees share findings without dirtying git working trees.\n2. Typed Length-Capped Gists & Spill Files: Support types FACT, OBSERVED, FAIL, CLAIM (<=120 chars body) and PATCH_SUMMARY, SUGGESTION (<=300 chars body), optional code/file anchor, author, runId/generation tag, and optional detail spill file G<n>.md (capped at 64 KiB).\n3. Deterministic Anti-Fluff & Governance Verifier (adapted from Agensh verifier.py): Mechanically reject PATCH_SUMMARY or SUGGESTION entries lacking a non-empty evidence field or containing placeholder tokens (tbd, pending, unverified, todo, n/a). Run scanContentForSecrets() (src/secret-scanner.ts) and a raw-email PII regex guard on every gist body/evidence/detail before writing so secrets or PII can never propagate across workers.\n4. Deduplication, Invalidation & TTL Lifecycle: Fold duplicate (type, anchor, normalizedBody) entries into a repeat counter (xN); posting FAIL on an anchor marks the same author's latest prior PATCH_SUMMARY/SUGGESTION on that anchor as superseded; CLAIM entries auto-expire after a configurable TTL (default 3600s); generation/runId fencing rejects writes from superseded runs.\n5. Cross-Driver Delivery & Opt-In MCP Bridge: Even for drivers without live MCP tool use, src/factory/orchestrator.ts deterministically auto-posts verified PATCH_SUMMARY gists (with merged files + test/gate evidence) when wave tasks land and FAIL gists when tasks fail or trip scope-guard/test-gate, then injects a bounded cursor-tracked unread snapshot (max 12 gists / <=2048 bytes) via WorkerBrief.boardDigest rendered in buildSparsePrompt() (src/factory/drivers/index.ts). When factory.context_board.mcp is enabled, src/compiler.ts registers an optional zero-dep stdio JSON-RPC 2.0 MCP server scripts/mcp/context-board-mcp.ts (exposing board_post, board_snapshot, board_grep, board_unfold, mirroring scripts/mcp/context-graph-mcp.ts) for live mid-wave collaboration. Add `bun src/cli.ts factory board [list | grep <q> | clear]` for operator visibility.",
+        "files_to_touch": [
+          "src/factory/context-board.ts",
+          "scripts/mcp/context-board-mcp.ts",
+          "src/factory/types.ts",
+          "src/factory/drivers/index.ts",
+          "src/factory/orchestrator.ts",
+          "src/compiler.ts",
+          "src/types.ts",
+          "src/cli.ts"
+        ],
+        "acceptance_criteria": [
+          "Posting a PATCH_SUMMARY or SUGGESTION without concrete evidence or with placeholder text (tbd, pending, unverified) is deterministically rejected with a structured error.",
+          "Posting any gist or detail containing a secret (per src/secret-scanner.ts) or raw email PII is deterministically blocked before disk write.",
+          "Duplicate (type, anchor, normalizedBody) posts fold into a single active entry with incremented count (x2, x3), matching FAIL marks the author's prior candidate on that anchor superseded, and CLAIM gists older than TTL are excluded from active snapshots.",
+          "getUnreadSnapshot(readerId) advances a persisted cursor and returns only unread, non-expired, non-superseded gists strictly capped by maxEntries and maxBytes (zero prompt bloat).",
+          "Orchestrator automatically publishes verified wave PATCH_SUMMARY and FAIL gists and injects bounded unread digests into subsequent wave/fix/review WorkerBriefs across all drivers (claude-cli, codex-cli, antigravity-cli, openhands, mock).",
+          "Opt-in scripts/mcp/context-board-mcp.ts speaks JSON-RPC 2.0 over stdio via src/mcp-client.ts with zero external npm dependencies."
+        ],
+        "test_plan": [
+          "Unit tests in tests/context-board.test.ts covering length caps, anti-fluff evidence rejection, secret/PII blocking, duplicate (xN) folding, FAIL invalidation, CLAIM TTL expiration, generation fencing, and cursor-based unread snapshot truncation.",
+          "Concurrency test verifying parallel writers across two worktrees using withFileLockSync produce zero corrupted JSONL lines.",
+          "Integration test in tests/factory.test.ts (mock driver) verifying Wave 1 task completion/failure posts verified gists and Wave 2 / fix-cycle WorkerBrief receives the bounded boardDigest.",
+          "MCP stdio test via listMcpToolsSync/callMcpToolSync (src/mcp-client.ts) verifying board_post, board_snapshot, board_grep, and board_unfold on scripts/mcp/context-board-mcp.ts."
+        ],
+        "doc_updates": [
+          "README.md (document opt-in factory.context_board config and `bun src/cli.ts factory board` CLI)",
+          "docs/factory.md or architecture docs describing zero-dep shared context board vs context.yaml responsibilities"
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "file-backed-delm-shared-context-board",
+        "veto": false,
+        "critique": "Evidence confirmed: Promise.all at orchestrator.ts:2090-2121 passes zero cross-worker findings; WorkerBrief at lines 2104-2117 has no boardDigest or peerFindings field; concurrency.ts exports resolveRepoStateDir, withFileLockSync, atomicWriteFileSync. The core gap is real. Two concerns: (1) boardDigest injection into ALL WorkerBriefs via orchestrator auto-post is not truly opt-in — once the board is live, every downstream dispatch carries a capped digest, adding per-dispatch token overhead that cannot be suppressed without disabling the board entirely; the design should expose a 'digest_enabled' sub-flag separate from board write access. (2) The lifecycle engine — TTL expiry, cursor tracking, generation fencing, deduplication, supersedure, secret/PII scan on every write, plus the optional MCP stdio server — is materially more complex than the 'simple JSONL board' framing implies; 8 files touched and a new long-lived module with its own state machine. Simplicity_fit downgraded from advocate's 4 to 3. The opt-in MCP server and CLI visibility command are well-scoped. Secrets/PII guard using existing scanContentForSecrets is correct.",
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 3,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        }
+      },
+      "blendedScores": {
+        "real_impact": 5,
+        "novelty_vs_codebase": 5,
+        "simplicity_fit": 3.4,
+        "pillar_alignment": 5,
+        "evidence_strength": 5
+      },
+      "totalScore": 23.4,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Zero-Cost Driver & MCP Harness Preflight Check (factory doctor) with Unified MCP Tool Policy",
+        "slug": "driver-mcp-harness-preflight-doctor",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "SDD Forge dispatches across 4 rapidly changing CLI harnesses (claude-cli, codex-cli, antigravity-cli, openhands) with per-role overrides (factory.role_drivers) and project .mcp.json servers, yet has zero preflight harness validation: checkProjectHealth() in src/compiler.ts:469-492 checks only DAG validity, compile drift, and upstream skill integrity. Missing driver binaries, incompatible CLI flag regressions across frequent upstream releases, or broken .mcp.json servers are only discovered mid-run (e.g., when Stage 5 invokes a cross-vendor stage_reviewer or Stage 6 invokes verifier), wasting earlier stage LLM tokens before aborting with ENVIRONMENT_FAILURE. Furthermore, MCP tool allowlisting is currently implemented only via an ad-hoc server-name regex in ClaudeCliDriver (src/factory/drivers/index.ts:239-244) granting wildcard `mcp__<server>__*`, leaving no unified, auditable cross-driver MCP policy. Note: Agensh's local MITM model_proxy.py is explicitly rejected here because SDD Forge's subscribed CLI drivers use OAuth/keychain auth and AntigravityCliDriver explicitly prohibits raw model proxying (src/factory/drivers/index.ts:736-737).",
+        "evidence": "Verified in microsoft/Agensh (core/agent/check_harness.py with VERIFIED_VERSIONS + mcp_allowed_tools.json unified MCP allowlist across Codex, Claude Code, Copilot, and Pi). Corroborated by curated release feeds in this Arena run showing high-frequency CLI churn (anthropics/claude-code v2.1.348-352 introducing parameterized MCP rules and claude -p config flags; openai/codex v0.180.0-alpha.4..8 shipping daily alpha releases) and verified in SDD Forge's codebase where grep confirms zero preflight driver/MCP checks and src/factory/drivers/index.ts:239-244 relies solely on a server-name regex wildcard.",
+        "sources": [
+          "https://github.com/microsoft/Agensh",
+          "improvements/inbox/003-analyze-microsoft-agensh-fit-into-sdd-forge.md",
+          "https://github.com/anthropics/claude-code/releases/tag/v2.1.352",
+          "https://github.com/openai/codex/releases/tag/rust-v0.180.0-alpha.8"
+        ],
+        "design": "Cherry-pick Agensh's check_harness.py and mcp_allowed_tools.json into a deterministic, zero-dependency module src/factory/harness-check.ts (explicitly rejecting Agensh's model_proxy.py and Docker worker images):\n1. Driver Binary & Flag Capability Matrix: Collect all unique non-mock drivers active for the project (factory.driver, factory.role_drivers, factory.verifier_fallback_driver, plus CLI overrides). For each driver, run bounded (3s) `--version` and `--help` probes (with an injectable command runner for deterministic tests) to verify binary availability, extract version string, check required CLI flags actually invoked by src/factory/drivers/index.ts (e.g., claude: --output-format, --allowedTools, --no-session-persistence; codex: exec, --ephemeral, -o; agy: --print-timeout, --sandbox; openhands: --headless, --json or reachable SDD_OPENHANDS_SERVER_URL), and emit structured PASS / WARN (version outside tested range) / FAIL diagnostics.\n2. Unified MCP Handshake & Tool-Policy Verification: Add optional `factory.mcp_policy` in src/types.ts (`readonly_servers?: string[]`, `allowed_tools?: Record<string, string[]>`, `denied_tools?: Record<string, string[]>`). During preflight, read `.mcp.json` and probe each configured stdio server via existing `listMcpToolsSync()` (src/mcp-client.ts, 5s timeout) to verify the command exists, speaks valid MCP initialize + tools/list, and exposes every declared allowed_tool. Replace the hardcoded server-name regex wildcard in ClaudeCliDriver (src/factory/drivers/index.ts:239-244) with a shared `resolveAllowedMcpTools(cwd, accessMode, policy)` helper that resolves explicit `mcp__<server>__<tool>` entries when configured, blocks denied tools, and warns/fails if a non-readonly MCP server is granted to readonly/verify roles.\n3. CLI & Opt-In Orchestrator Gate: Add `bun src/cli.ts factory doctor [--driver <id>] [--reviewer-driver <id>] [--json] [--strict] [--root <dir>]` (zero LLM cost, exits non-zero on FAIL or WARN under --strict). Add opt-in `--preflight` flag / `factory.preflight_check: true` in src/factory/orchestrator.ts (and `factory batch`) to run checkDriverHarness() before Stage 0 and fail fast with ENVIRONMENT_FAILURE at $0.00 before spending tokens.",
+        "files_to_touch": [
+          "src/factory/harness-check.ts",
+          "src/factory/drivers/index.ts",
+          "src/factory/orchestrator.ts",
+          "src/types.ts",
+          "src/cli.ts"
+        ],
+        "acceptance_criteria": [
+          "`bun src/cli.ts factory doctor` checks every configured driver binary, required CLI flags, and `.mcp.json` stdio servers via `listMcpToolsSync()` at $0.00 LLM cost and prints a clear PASS/WARN/FAIL table (plus `--json` output).",
+          "Missing driver binary or missing required CLI flag produces a deterministic FAIL with remediation hint; unverified newer/older driver version produces WARN (failing only under `--strict`).",
+          "Broken or missing `.mcp.json` server command fails preflight before Stage 0 when `--preflight` or `factory.preflight_check: true` is enabled, returning `ENVIRONMENT_FAILURE` with zero LLM calls.",
+          "`resolveAllowedMcpTools()` enforces `factory.mcp_policy` (`readonly_servers`, `allowed_tools`, `denied_tools`) cleanly across modes while preserving backward compatibility when `mcp_policy` is omitted.",
+          "Zero external npm dependencies added; no model proxying or OAuth interception introduced."
+        ],
+        "test_plan": [
+          "Unit tests in tests/harness-check.test.ts with injected mock probe runners testing missing binary, unsupported flag drift, unverified version WARN vs --strict FAIL, and OpenHands HTTP vs CLI modes.",
+          "MCP preflight tests using bundled scripts/mcp/context-graph-mcp.ts (healthy) and a broken command (failing) via listMcpToolsSync.",
+          "Unit tests verifying resolveAllowedMcpTools() filters denied_tools, emits explicit tool names when allowed_tools is configured, and restricts readonly/verify access modes.",
+          "Orchestrator test confirming `--preflight` aborts with ENVIRONMENT_FAILURE and 0 worker dispatches when a configured role driver fails harness check."
+        ],
+        "doc_updates": [
+          "README.md (add `bun src/cli.ts factory doctor` quickstart & troubleshooting section)",
+          "docs/factory.md (document `factory.preflight_check` and `factory.mcp_policy` schema)"
+        ],
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 5,
+          "pillar_alignment": 5,
+          "evidence_strength": 4
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "driver-mcp-harness-preflight-doctor",
+        "veto": false,
+        "critique": "Evidence confirmed: zero preflight exists in src/; ClaudeCliDriver lines 239-244 uses a server-name regex wildcard mcp__<server>__* as sole MCP access control; listMcpToolsSync already exists in src/mcp-client.ts. The gap is real. Main concern: this spec bundles two distinct features — (a) driver binary + flag capability preflight and (b) a new unified MCP tool policy (factory.mcp_policy with readonly_servers, allowed_tools, denied_tools) that replaces the ad-hoc regex. The MCP policy piece adds its own schema surface, a new resolveAllowedMcpTools() helper, and behavioral changes to the dispatch path for ALL drivers; it could stand as its own spec or be scoped narrowly. Bundling raises simplicity_fit from the advocate's 5 to a skeptic's 3. The codex preflight candidate covers the same driver binary/capability gap with executable fingerprint caching absent here; the two proposals should be merged before adoption. Evidence from release feeds (claude-code v2.1.348-352, codex v0.180.0-alpha.4-8 churn) is real but generic — the absence of a preflight in src/ is the actual load-bearing evidence.",
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 3,
+          "pillar_alignment": 5,
+          "evidence_strength": 4
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4,
+        "novelty_vs_codebase": 4,
+        "simplicity_fit": 3.8,
+        "pillar_alignment": 5,
+        "evidence_strength": 4
+      },
+      "totalScore": 20.8,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Agensh-Inspired Evidence-Gated Shared Gist Board",
+        "slug": "agensh-evidence-gated-shared-gist-board",
+        "scope": "framework",
+        "layer": "Graph",
+        "problem": "Parallel wave workers, later-wave workers, reviewers, and fix workers currently exchange only committed files, context.yaml state, and final summaries. There is no compact channel for ephemeral discoveries such as cross-seam facts, failed approaches, or evidence-backed patch notes. Mutating context.yaml from isolated workers would create contention, while full transcripts would create prompt bloat. The existing context graph describes repository structure, not run-time peer findings.",
+        "evidence": "The required preliminary command `sed -n '1,240p' .claude/worker.md` returned `sed: .claude/worker.md: No such file or directory`; `rg --files -uu -g 'worker.md' -g '.claude/**' -g '!node_modules'` found only nested Data Product worker files. Code audit command `rg -n \"peerFindings|shared_context|context board|PATCH_SUMMARY|stale-worker-session|notice_shim|unread peer|typed gist\" src tests schemas docs || true` returned no matches. `nl -ba src/factory/orchestrator.ts | sed -n '2077,2265p'` showed wave workers launched together via `Promise.all` at lines 2090-2121, with only `WorkerResult.summary` persisted after completion at lines 2222-2243. `nl -ba src/factory/drivers/index.ts | sed -n '1,168p'` showed WorkerBrief prompts contain pointers, output paths, rejected approaches, and verdict instructions but no peer-finding snapshot. Agensh demonstrates a purpose-built DeLM-style board using capped typed gists, evidence verification, deduplication, stale-session rejection, and unread cursors.",
+        "sources": [
+          "https://github.com/microsoft/Agensh",
+          "https://arxiv.org/abs/2609.26781"
+        ],
+        "design": "Cherry-pick the board semantics without Agensh's FastAPI/MySQL/MCP stack. Add an opt-in `factory.shared_context.enabled` setting and a zero-dependency, append-only JSONL board under `resolveRepoStateDir(rootDir)/boards/<runId>/`, outside task worktrees. Workers may end their response with typed `FACT`, `OBSERVED`, `FAIL`, `CLAIM`, `PATCH_SUMMARY`, or `SUGGESTION` gists. Enforce 100-character caps for the first four types, 300 characters for patch/suggestion types, a small bounded detail field, and mandatory non-placeholder evidence for patch summaries and suggestions. Use existing file locks and atomic writes for concurrent ingestion; normalize and fold duplicate text/code anchors; reject stale run/dispatch IDs; expire claims; and let a matching FAIL invalidate the author's current claim. Maintain per-dispatch unread cursors and inject a bounded, clearly data-only peer snapshot into subsequent dispatches, especially wave review, later waves, and fix cycles. Same-wave workers launched by one Promise.all are intentionally not promised real-time visibility. Explicitly reject porting Agensh's Docker, Gitea, Mattermost, MySQL, model proxy, or credential service: those duplicate SDD Forge's worktree/VCS/budget/security seams and violate the lightweight core. Defer a direct Agensh runner adapter until a stable interchange contract and concrete deployment demand are demonstrated.",
+        "files_to_touch": [
+          "src/factory/shared-context-board.ts",
+          "src/factory/concurrency.ts",
+          "src/factory/types.ts",
+          "src/factory/drivers/index.ts",
+          "src/factory/orchestrator.ts",
+          "src/types.ts",
+          "schemas/config.schema.json",
+          "tests/factory-shared-context.test.ts",
+          "docs/02-architecture.md",
+          "docs/05-production-factory-deployment.md"
+        ],
+        "acceptance_criteria": [
+          "Shared context is disabled by default and produces no prompt, state, or behavioral change when disabled.",
+          "Board storage uses only Bun/Node built-ins and existing locking primitives, remains outside tracked worktrees, and introduces zero external npm dependencies.",
+          "All gist types, length caps, evidence requirements, placeholder rejection, stale-dispatch rejection, claim expiry, FAIL invalidation, and deterministic deduplication are mechanically enforced.",
+          "Unread snapshots are cursor-based, bounded by fixed item and character limits, omit detail bodies by default, and are labelled as untrusted peer evidence rather than executable instructions.",
+          "Completed gists become visible to later dispatches and reviewers without claiming real-time exchange among workers already launched in the same parallel batch.",
+          "Board writes do not trigger diff-scope or read-only mutation violations, and board counts/rejections are represented in the run audit without copying full transcripts into context.yaml."
+        ],
+        "test_plan": [
+          "Add unit tests for every gist type, boundary lengths, valid evidence, missing evidence, placeholder evidence, malformed anchors, claim expiry, FAIL invalidation, and stale dispatch IDs.",
+          "Run concurrent append tests proving locked JSONL writes remain valid and identical findings fold deterministically.",
+          "Add a mock-driver multi-wave integration test proving Wave 1 gists reach its reviewer and Wave 2 workers while two workers launched in the same Promise.all do not falsely receive each other's unfinished findings.",
+          "Test independent unread cursors, snapshot truncation, detail omission, restart recovery, and isolation between run IDs.",
+          "Run existing factory, concurrency, diff-scope, budget, and compiler suites to prove disabled-mode compatibility."
+        ],
+        "doc_updates": [
+          "Document the board as ephemeral run coordination distinct from the persistent repository context graph and canonical context.yaml.",
+          "Document gist syntax, evidence requirements, visibility boundaries, retention, prompt limits, and injection-safety treatment.",
+          "Record the explicit decision not to import Agensh's infrastructure stack or credential proxy."
+        ],
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "codex-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "agensh-evidence-gated-shared-gist-board",
+        "veto": false,
+        "critique": "This proposal is substantively the same mechanism as the concurrent file-backed-delm-shared-context-board: identical JSONL storage under resolveRepoStateDir, same six gist types (FACT, OBSERVED, FAIL, CLAIM, PATCH_SUMMARY, SUGGESTION), same withFileLockSync/atomicWriteFileSync concurrency primitives, same cursor-based unread snapshot injection into WorkerBriefs, same rejection of Agensh's FastAPI/MySQL stack. The codex version is narrower (no MCP server, no CLI command, explicit same-wave visibility caveat) but covers zero functional ground not already in the concurrent proposal. All evidence cited — src/factory/orchestrator.ts Promise.all, src/factory/concurrency.ts file lock primitives, Agensh DeLM board — is shared with the concurrent candidate; no independent corroboration. Advancing both produces two overlapping specs requiring manual merge before adoption. Real impact is marginal given the concurrent proposal already solves the gap more completely; novelty vs codebase is real but diminished by the concurrent proposal in the same batch.",
+        "scores": {
+          "real_impact": 2,
+          "novelty_vs_codebase": 3,
+          "simplicity_fit": 3,
+          "pillar_alignment": 5,
+          "evidence_strength": 3
+        }
+      },
+      "blendedScores": {
+        "real_impact": 2.8,
+        "novelty_vs_codebase": 3.8,
+        "simplicity_fit": 3.4,
+        "pillar_alignment": 5,
+        "evidence_strength": 3.8
+      },
+      "totalScore": 18.8,
+      "passed": false,
+      "rejectReasons": [
+        "Arena score 18.8/25 below threshold 19/25"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Agensh-Inspired CLI Harness Compatibility Preflight",
+        "slug": "agensh-cli-harness-compatibility-preflight",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "SDD Forge invokes rapidly changing Claude, Codex, Antigravity, and OpenHands harnesses using specific flags but does not verify those capabilities before the first paid worker call. Missing or renamed flags therefore surface as generic environment failures only after orchestration begins, obscuring whether the repository, model, or CLI installation is responsible.",
+        "evidence": "The command `rg -n \"VERIFIED_VERSIONS|check_harness|harness.*compat|healthcheck\\(|--version\" src/factory src/adapters tests schemas || true` found only an unrelated missing-binary test command at `tests/factory-test-gate.test.ts:91`; no harness preflight exists. `nl -ba src/factory/drivers/index.ts | sed -n '155,225p'` showed `runSubprocessAsync` immediately spawns the requested command and supplies only elapsed logging plus a hard timeout. Runtime adapter YAML files declare adapter version `0.1.0`, but contain no installed-CLI compatibility contract. The curated Claude Code and Codex release feeds show frequent releases, while Agensh explicitly performs a VERIFIED_VERSIONS compatibility check before launch.",
+        "sources": [
+          "https://github.com/microsoft/Agensh",
+          "https://github.com/anthropics/claude-code/releases",
+          "https://github.com/openai/codex/releases"
+        ],
+        "design": "Adapt Agensh's pre-launch check as capability-oriented validation rather than a brittle exact-version allowlist. Add an optional `preflight()` method to live WorkerDriver implementations. Once per resolved executable fingerprint, run bounded zero-token probes such as `--version` and the appropriate help subcommand, then verify the flags SDD Forge actually uses: Claude print/output/tool/permission flags, Codex exec sandbox/ephemeral/output flags, Antigravity print/timeout/output flags, and the configured OpenHands transport. Missing binaries or required capabilities return ENVIRONMENT_FAILURE before the first model invocation with the probe command, detected version, missing capability, and remediation. Known-good version ranges suppress noise; unknown newer versions emit COMPAT-WARN but pass when capability probes succeed. Cache results by resolved executable path, modification metadata, and version so role-specific drivers do not repeat probes. Explicitly reject a direct port of Agensh's credential-injecting model proxy and egress filter because SDD Forge already delegates authentication and sandbox policy to installed CLIs and CI isolation. Also reject an activity-file silence watchdog for now: SDD Forge lacks a portable cross-harness activity event, so silence could incorrectly cancel a legitimate long reasoning turn; retain the existing hard timeout until a reliable event signal exists.",
+        "files_to_touch": [
+          "src/factory/harness-compat.ts",
+          "src/factory/types.ts",
+          "src/factory/drivers/index.ts",
+          "src/factory/orchestrator.ts",
+          "tests/factory-harness-compat.test.ts",
+          "docs/05-production-factory-deployment.md",
+          "docs/07-developer-customization-guide.md"
+        ],
+        "acceptance_criteria": [
+          "Every built-in live driver performs a bounded, zero-token compatibility preflight before its first model invocation in a factory run.",
+          "Missing binaries and missing required CLI capabilities produce ENVIRONMENT_FAILURE with actionable diagnostics and zero worker/model dispatches.",
+          "Unknown newer versions pass with COMPAT-WARN when all required capability probes succeed; version novelty alone never blocks a run.",
+          "Preflight results are cached by executable fingerprint and invalidated when the executable path, modification metadata, or reported version changes.",
+          "Injected/custom WorkerDriver instances and the mock driver remain compatible without implementing preflight.",
+          "The implementation uses only Bun/Node built-ins and adds no external npm dependency, proxy, credential store, or network service."
+        ],
+        "test_plan": [
+          "Create fake CLI executables covering compatible help/version output, missing binary, renamed required flag, non-semver version text, probe timeout, known-good version, and unknown-newer version.",
+          "Add orchestrator tests proving incompatible harnesses return ENVIRONMENT_FAILURE before the mock dispatch counter increments.",
+          "Test cache hits and fingerprint invalidation after changing a fake executable.",
+          "Test each driver's required capability table against the exact arguments currently constructed by that driver.",
+          "Run existing driver, web-search wiring, factory, budget, backpressure, and timeout suites to verify no regressions."
+        ],
+        "doc_updates": [
+          "Document startup compatibility probes, COMPAT-WARN versus blocking behavior, cache invalidation, and remediation examples.",
+          "Document how custom drivers can optionally implement preflight while remaining backward compatible.",
+          "Record why Agensh's model proxy and silence watchdog were intentionally not adopted."
+        ],
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "codex-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "agensh-cli-harness-compatibility-preflight",
+        "veto": false,
+        "critique": "Largely overlaps with the concurrent driver-mcp-harness-preflight-doctor on the core driver binary and capability-flag preflight mechanism. Unique differentiator is executable fingerprint caching by path + mtime + version — genuinely useful for multi-role setups but marginal relative to the preflight value already covered by the concurrent proposal. Critical gap: this proposal explicitly leaves the confirmed MCP wildcard regex at src/factory/drivers/index.ts:239-244 untouched, so a known access-control weakness in non-edit modes goes unfixed. The design section argues against adopting the silence watchdog ('could incorrectly cancel a legitimate long reasoning turn') without citing evidence of such a false-positive occurring — this contradicts the concurrent activity-aware-silence-watchdog candidate and the intra-batch claim asymmetry weakens both sides. Pillar_alignment penalized for not addressing the confirmed MCP wildcard gap that the concurrent preflight candidate does address. Evidence is solid but entirely shared with the concurrent candidate.",
+        "scores": {
+          "real_impact": 2,
+          "novelty_vs_codebase": 3,
+          "simplicity_fit": 3,
+          "pillar_alignment": 4,
+          "evidence_strength": 4
+        }
+      },
+      "blendedScores": {
+        "real_impact": 2.8,
+        "novelty_vs_codebase": 3.4,
+        "simplicity_fit": 3.4,
+        "pillar_alignment": 4.4,
+        "evidence_strength": 4.4
+      },
+      "totalScore": 18.4,
+      "passed": false,
+      "rejectReasons": [
+        "Arena score 18.4/25 below threshold 19/25"
+      ]
+    }
+  ]
+}

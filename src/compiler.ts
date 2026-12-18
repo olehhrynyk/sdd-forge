@@ -197,6 +197,15 @@ function buildMcpEmittedFiles(project: LoadedProject, selectedRuntimes: RuntimeA
     };
   }
 
+  // 4. Include opt-in File-Backed DeLM Shared Context Board MCP server when explicitly enabled (IMP-016)
+  const boardCfg = project.config.factory?.context_board;
+  if (boardCfg?.enabled && boardCfg.mcp && !mcpServers.sdd_context_board) {
+    mcpServers.sdd_context_board = {
+      command: "bun",
+      args: [path.relative(project.rootDir, path.resolve(import.meta.dir, "../scripts/mcp/context-board-mcp.ts"))],
+    };
+  }
+
   if (Object.keys(mcpServers).length === 0) {
     return [];
   }
