@@ -21,6 +21,17 @@ bun run initiative list
 
 Each initiative gets its own `.sdd/initiatives/<id>/context.yaml`, dedicated spec tree, isolated Git worktree (`<git-common-dir>/sdd-worktrees/<id>`), and independent branch (`sdd/<id>`).
 
+### Author the Change Brief Before Launching Workers
+
+Before launching `factory batch`, give each initiative concrete requirements (otherwise Discovery runs with only a one-line title):
+
+1. Drop a focused change brief under `inputs/` (e.g., `inputs/requirements-add-refund-metrics.md`) **or** `.sdd/tickets/<id>.md` with the business goal, acceptance criteria, and edge cases.
+2. Optionally set `initiative.change_tier` (`amendment` | `partial_rerun` | `full_rerun`) inside `.sdd/initiatives/<id>/context.yaml`.
+3. Recompile `.sdd/inputs-manifest.md` and run `$0.00` input hygiene check:
+   ```bash
+   bun run compile && bun src/cli.ts check --stage inputs
+   ```
+
 ---
 
 ## 2. Run Initiatives Concurrently (`factory batch`)
@@ -112,6 +123,9 @@ After landing changes, verify live contracts and structural hygiene at `$0.00`:
 ```bash
 # Strongly typed ODCS v3.1 reconciliation against live read-only SQLite / JSON outputs
 bun run reconcile
+
+# Target a specific ODCS contract or non-default SQLite path (with machine-readable JSON output for CI)
+bun run reconcile -- --contract contracts/odcs/customer-orders.odcs.yaml --db data/warehouse.sqlite --json
 
 # 8-probe adversarial fuzzing (distinguishes REGRESSION vs PRE_EXISTING)
 bun run factory fuzz

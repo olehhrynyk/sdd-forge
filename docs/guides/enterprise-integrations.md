@@ -190,7 +190,7 @@ Running `bun run compile` produces `.mcp.json` automatically with the exact `env
 
 ### 3.2 `inputs/sources.yaml` — Declaring Exact Upstream Tables & Reference Repos
 
-Tell Discovery (`/sdd-scan`) and Stage 2/3 specs **which exact tables and schemas** exist upstream without dumping raw data into Git:
+Tell Discovery (`/sdd-scan`) and Stage 2/3 specs **which exact tables and schemas** exist upstream without dumping raw data into Git. Note that `inputs/sources.yaml` is a **reference inventory** indexed into `.sdd/inputs-manifest.md` (and checked by `bun src/cli.ts check --stage inputs` for zero inline credentials); **live MCP connections are always owned by `.sdd/tools.yaml`**:
 
 ```yaml
 # inputs/sources.yaml
@@ -318,7 +318,7 @@ project:
   name: "Customer Orders Data Product"
   type: "data-product"
   issue_tracker:
-    kind: "jira"                 # jira | linear | azure-devops | github-issues
+    kind: "jira"                 # Schema enum: local | github | gitlab | linear | jira (use "local" + .sdd/tools.yaml MCP for Azure DevOps)
     config:
       base_url: "https://acme.atlassian.net"
       project_key: "DATA"        # Scopes ticket queries & child slice linking to DATA-*

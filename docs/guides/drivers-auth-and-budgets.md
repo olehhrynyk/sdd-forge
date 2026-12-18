@@ -4,7 +4,17 @@ SDD Forge supports **five pluggable Factory worker drivers**, cross-vendor separ
 
 ---
 
-## 1. Supported Drivers & Auth Setup
+## 1. Supported Drivers, Installation & Auth Setup
+
+Check installed CLIs first or install missing prerequisites interactively:
+
+```bash
+bun run setup:check                                   # Checks bun, git, gitleaks, claude, codex, agy, openhands, codegraph, docker
+bun run setup                                         # Interactive installer for missing tools
+# Or install CLIs directly:
+#   npm i -g @anthropic-ai/claude-code   && claude --version
+#   npm i -g @openai/codex               && codex login
+```
 
 SDD Forge invokes official, unmodified CLI tools or HTTP servers — **no OAuth scraping and no raw model proxying**:
 
@@ -62,6 +72,21 @@ bun run factory doctor
 bun run factory doctor -- --driver claude-cli --reviewer-driver codex-cli --verifier-driver antigravity-cli
 bun run factory doctor -- --json
 bun run factory doctor -- --strict
+```
+
+**Expected healthy output (`$0.00`):**
+
+```text
+SDD Factory Doctor (362ms, $0.00 LLM cost) — PASS
+
+Drivers:
+  [PASS] claude-cli — Driver 'claude-cli' (claude 2.1.327) passed capability preflight (3 flags verified).
+  [PASS] codex-cli — Driver 'codex-cli' (codex 0.179.0-alpha.5.1) passed capability preflight (3 flags verified).
+  [PASS] antigravity-cli — Driver 'antigravity-cli' (agy 1.5.31) passed capability preflight (2 flags verified).
+
+MCP Servers (.mcp.json):
+  [PASS] sqlite_readonly_mcp — MCP server 'sqlite_readonly_mcp' healthy (3 tool(s) advertised).
+  [PASS] sdd_context_graph — MCP server 'sdd_context_graph' healthy (4 tool(s) advertised).
 ```
 
 Enable automatic preflight before Stage 0 (aborts with `ENVIRONMENT_FAILURE` at `$0.00` if any driver or MCP server is broken):

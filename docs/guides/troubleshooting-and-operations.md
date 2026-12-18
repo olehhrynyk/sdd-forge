@@ -56,8 +56,17 @@ bun run factory inbox
    # Inspect the 4-box Evidence Package (What Changed | Verification Proof | Risks & Undo Cost | Exact Approve Command)
    cat data-products/commerce/customer-orders/.sdd/audit/approval-package-gate_6_promote.md
 
-   # Approve and resume (merges PR & records audit trail)
-   bun run factory resume -- --approve gate_6_promote --actor "tech_lead" --yes
+   # Approve and resume default initiative (or pass --initiative <id> for sharded initiatives, --driver <id> to override)
+   bun run factory resume -- --approve gate_6_promote --actor "tech_lead" --driver claude-cli --yes
+   bun run factory resume -- --initiative add-refund-metrics --approve gate_6_promote --actor "tech_lead" --yes
+   ```
+   **Sample `factory inbox` output:**
+   ```text
+   === SDD Forge Morning Inbox ===
+   [NEEDS APPROVAL] customer-orders (initiative=add-refund-metrics) -> gate_6_promote [CLEANUP_UNDO]
+     Package: .sdd/audit/approval-package-gate_6_promote.md
+     Resume : bun run factory resume -- --initiative add-refund-metrics --approve gate_6_promote --actor "<you>" --yes
+   [HEALTHY] lviv-weather-forecast (stage=done, trust=OK, revert_rate=0.0%)
    ```
 2. **Blocked / Stalled / Environment Failures** — surfaces stuck runs, exhausted fix cycles, or CLI quota/auth failures with the exact blocker reason.
 3. **Healthy / Completed** — confirms green products plus trust-calibration status (`merged`, `reverted`, revert rate).

@@ -25,18 +25,18 @@ For X.com threads (which block unauthenticated scraping) or targeted repo evalua
 
 ```bash
 # Quick inline note
-bun run evolve inbox add \
+bun run evolve -- inbox add \
   --title "Evaluate structured agent context board" \
   --url "https://github.com/microsoft/Agensh" \
   --tags "multi-agent,coordination" \
   --text "Key patterns observed: length-capped typed gists, evidence= validation, unread cursors..."
 
 # Or pipe a longer brief from stdin / file
-cat notes.md | bun run evolve inbox add --title "Deep dive brief" --url "https://x.com/..." --stdin
+cat notes.md | bun run evolve -- inbox add --title "Deep dive brief" --url "https://x.com/..." --stdin
 
 # List or archive inbox items
 bun run evolve inbox list
-bun run evolve inbox archive 003
+bun run evolve -- inbox archive 003
 ```
 
 ### Step B — Curate Ongoing Sources (`improvements/sources.yaml`)
@@ -107,12 +107,19 @@ bun run evolve list
 # Read a specific proposal in full
 bun run evolve show IMP-015
 
+# Inspect the full Advocate vs. Skeptic transcript, scores, and veto reasons from the latest Arena run
+ls -t improvements/arena-runs/*.json | head -n 1 | xargs cat
+
 # Implement a winning spec in an isolated git worktree, verify guardrails/tests, and open a Draft PR (NEVER merges to main)
-bun run evolve apply IMP-015 -- --driver claude-cli --skeptic-driver codex-cli
+bun run evolve -- apply IMP-015 --driver claude-cli --skeptic-driver codex-cli
 
 # Reject a proposal with an audit reason (prevents future Arena runs from re-pitching it)
-bun run evolve reject IMP-018 -- --reason "Duplicates existing workflow; revisit after Q3"
+bun run evolve -- reject IMP-018 --reason "Duplicates existing workflow; revisit after Q3"
 ```
+
+**After `evolve apply` succeeds:**
+1. Inspect the opened Draft PR / worktree branch (`sdd/evolve-IMP-XXX-<slug>`) and verify `bun run check:all && bun run secrets:check`.
+2. Merge the PR manually once satisfied, move the spec from `improvements/proposals/` to `improvements/adopted/` (`status: adopted`), and archive any source inbox item (`bun run evolve -- inbox archive <id>`).
 
 ---
 

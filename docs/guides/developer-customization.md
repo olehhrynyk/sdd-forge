@@ -55,7 +55,7 @@ Point the CLI at your repo using `--root` or `SDD_ROOT`:
 ```bash
 bun src/cli.ts stack --runtimes claude-code --spec-engines github-speckit --factory none --root /path/to/your-repo
 bun src/cli.ts compile --root /path/to/your-repo
-bun src/cli.ts validate --root /path/to/your-repo
+bun src/cli.ts reconcile --schemas --root /path/to/your-repo
 ```
 
 ### Option C: Choose Your Starting Autonomy Level
@@ -120,7 +120,7 @@ In `.sdd/config.yaml`:
 ```yaml
 governance:
   profile: "balanced"   # strict (regulated/data) | balanced (standard SWE) | fast (prototypes)
-  gates:
+  gate_overrides:
     gate_2_requirements: "human"  # Explicit per-gate override: human | auto | disabled
     gate_4_plan: "auto"
   token_budget:
@@ -346,7 +346,7 @@ bun run compile                                  # Recompile skills into all act
 
 > **Deduplication best practice:** Keep `sync_mode: "curated"` so only one authoritative skill owns each concern (e.g., `tdd` for red-green testing, `deslop` for cleanup, `interrogate` for review verification). Duplicate skills compete in agent context and degrade routing accuracy.
 
-### 8.1 Product-Scoped Skills & Opt-In Skill Scout (`bun run skills`)
+### 5.1 Product-Scoped Skills & Opt-In Skill Scout (`bun run skills`)
 
 Need a niche stack skill (e.g., `pyiceberg-partitioning`, `dbt-snowflake-incremental`, or `powerbi-tmdl-modeling`) for **one Data Product** without polluting every other product in the monorepo? You have two complementary paths—both compile automatically into `.claude/skills/`, `.agents/skills/`, and every configured runtime for that product only:
 
@@ -357,7 +357,7 @@ Need a niche stack skill (e.g., `pyiceberg-partitioning`, `dbt-snowflake-increme
      bun run skills add ./path/to/my-skill-or-pack        # Safety-scan, SHA-pin in .sdd/skills-lock.json, and compile
      bun run skills add anthropics/skills/skills/pdf      # Install directly from an allowlisted GitHub repo
      bun run skills check                                 # Verify SHA-256 lockfile integrity of product skills
-     bun run skills promote pyiceberg-partitioning --pack data-engineering  # Promote a proven skill to the shared framework
+     bun run skills promote pyiceberg-partitioning -- --pack data-engineering  # Promote a proven skill to the shared framework
      ```
 
 2. **Opt-In Automated Skill Scout (off by default):**
@@ -378,7 +378,7 @@ Need a niche stack skill (e.g., `pyiceberg-partitioning`, `dbt-snowflake-increme
    - Or run on demand anytime:
      ```bash
      bun run skills scout                     # Dry-run: inspect detected tech signals, matches, overlaps, and safety scan
-     bun run skills scout --apply             # Install allowlisted matches, SHA-pin, and compile projections
+     bun run skills scout -- --apply          # Install allowlisted matches, SHA-pin, and compile projections
      ```
    - **Built-in guardrails:** Every candidate goes through a `$0.00` static safety scanner (blocks prompt-injection overrides, gate bypasses, `curl | sh`, and secret exfiltration) and an overlap deduplicator (skips skills already covered by core/pack/upstream skills). Candidates from non-allowlisted sources are **never** auto-installed; Skill Scout writes `.sdd/audit/skill-scout-proposal.md` for explicit human review.
 
@@ -428,33 +428,24 @@ SDD Forge follows **"Mechanical Guardrails Before LLM Judgment"**: any recurring
    - [src/typed-reconciler.ts](../../src/typed-reconciler.ts) reads `contracts/odcs/*.odcs.yaml` and verifies live SQLite tables (strictly `{ readonly: true }`) or JSON records for physical-to-logical type compatibility, enforced PKs, row-level types/dates/ranges/enums, zero-PII leaks, deterministic content SHA-256 digests, source-to-target key/metric conservation, and executable ODCS `quality[]` rules (`library` + read-only `sql`).
    - Run `bun run reconcile [--contract <path>] [--db <path>] [--json]` and inspect `.sdd/audit/typed-reconcile-<contractId>.json`.
 3. **Adversarial Fuzz Probe:** Add a probe to `runAdversarialFuzzSuite()` in [src/factory/operations.ts](../../src/factory/operations.ts) and test it in [tests/factory-operations.test.ts](../../tests/factory-operations.test.ts).
-4. **Offline Routing / Guardrail Eval:** Add YAML cases to [evals/cases/](../../evals/cases/) (`routing.yaml`, `change-tier.yaml`, `pack-detection.yaml`) or a resilience/precision-recall assertion in [evals/run-evals.ts](../../evals/run-evals.ts).
+4. **Offline Routing / Guardrail Eval:** Add JSON cases to [evals/cases/](../../evals/cases/) (`routing.cases.json`, `governance-and-rationalization.cases.json`, `pressure-tests.cases.json`) or a resilience/precision-recall assertion in [evals/run-evals.ts](../../evals/run-evals.ts).
 5. **Live LLM Behavioral Pressure Test (Opt-In):** Add a prompt scenario to [evals/promptfoo.yaml](../../evals/promptfoo.yaml) and run `bun run evals:live`.
 
 See **[docs/framework/04-evaluations-and-checks.md](../framework/04-evaluations-and-checks.md)** for the full 5-Level Verification Pyramid.
 
-### 10.1 Self-Improvement & Adversarial AI Arena Pipeline (`bun run evolve`)
+### 7.1 Self-Improvement & Adversarial AI Arena Pipeline (`bun run evolve`)
 
-SDD Forge includes an opt-in **Self-Improvement & AI Arena** engine ([src/evolve.ts](../../src/evolve.ts)) backed by a curated, downloadable spec library under [`improvements/`](../../improvements/README.md):
-
-- **Flow 1 — On-Demand Innovation Scout (`bun run evolve scout`):**
-  - Gathers external sources from `improvements/sources.yaml` (zero-auth GitHub releases Atom feeds for `poteto/noodle`, `obra/superpowers`, `anthropics/claude-code`, `openai/codex`, RSS feeds like `simonwillison.net`, and skill repos — ETag/TTL-cached in `.sdd/cache/evolve-feeds/`), user-curated notes/X threads via `bun run evolve inbox add`, and optional `--web` agentic search.
-  - **Best practice for X.com & `--web`:** Because X gates full thread text behind login/paid APIs, use `pbpaste | bun run evolve inbox add --title "..." --url "https://x.com/..." --stdin` to feed specific X threads cleanly at `$0` API cost, and put **`codex-cli`** in the Advocate role when running `--web` (`--driver codex-cli,antigravity-cli --skeptic-driver claude-cli`) for the strongest live engineering-blog and changelog discovery.
-  - Runs a **3-Role Adversarial Arena** (**Advocate** panel vs. cross-vendor **Skeptic** + deterministic **25-point Rubric Judge** requiring `>= 19/25`, `novelty >= 3`, `pillar_alignment >= 3`, and zero Skeptic veto) against the live Codebase Inventory and `adopted/` / `rejected/` specs.
-  - Saves each winner as a standalone downloadable spec (`improvements/proposals/IMP-XXX-<slug>.md`) that any user can cherry-pick and apply via `bun run evolve apply IMP-XXX`.
-- **Flow 2 — Configurable Post-Run Self-Improvement (`factory.self_improve` / `bun run evolve from-run`):**
-  - Off by default (`factory.self_improve.enabled: false`). When enabled, evaluates a **`$0.00` friction gate** after every Factory run (`BLOCKED`/`STALLED`/`ENVIRONMENT_FAILURE` or `fixCycles >= min_fix_cycles`); healthy runs skip at `$0.00`.
-  - Analyzes **run telemetry only** (never searches the internet), filters out one-off Data Product bugs (`scope: "product_bug"`), and emits systemic Harness/Loop/Graph framework specs.
-- **Hard Safety Invariants:**
-  - Every `evolve apply` runs inside an **isolated git worktree** (`sdd/evolve-IMP-XXX-<slug>`), sets `SDD_SELF_IMPROVE_DEPTH=1` (preventing recursion), runs `checkAntiGuardrailWeakening()` (blocks deleting tests/evals or weakening secret scanner / constitution rules) + `bun run check:all && bun run secrets:check` + cross-vendor review, and opens a **Draft PR** for human merge (**never auto-merges to `main`**).
+SDD Forge includes an opt-in **Self-Improvement & AI Arena** engine ([src/evolve.ts](../../src/evolve.ts)) — see the dedicated **[Self-Improvement & Adversarial AI Arena Guide](self-improvement-arena.md)** for the full playbook (`evolve inbox`, `sources.yaml`, multi-Advocate panels, `--critique` subtractive mode, Flow 2 post-run improvement, and `evolve apply`/`reject`):
 
 ```bash
-bun run evolve scout -- --driver claude-cli --skeptic-driver codex-cli [--web]
-bun run evolve from-run -- --driver claude-cli --skeptic-driver codex-cli [--apply]
+pbpaste | bun run evolve -- inbox add --title "Idea from X" --url "https://x.com/..." --stdin
+bun run evolve scout -- --driver codex-cli --skeptic-driver claude-cli --web
+bun run evolve scout -- --critique --offline --driver codex-cli --skeptic-driver claude-cli
+bun run evolve from-run -- --driver claude-cli --skeptic-driver codex-cli
 bun run evolve list
-bun run evolve show IMP-000
-bun run evolve apply IMP-001 -- --driver claude-cli --skeptic-driver codex-cli
-bun run evolve reject IMP-001 -- --reason "Already solved by deterministic hook"
+bun run evolve show IMP-015
+bun run evolve apply -- IMP-015 --driver claude-cli --skeptic-driver codex-cli
+bun run evolve reject -- IMP-018 --reason "Already solved by deterministic hook"
 ```
 
 ---

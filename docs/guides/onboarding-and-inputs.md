@@ -14,11 +14,30 @@ This guide covers how to bootstrap a new Data Product or service into SDD Forge 
    ```bash
    bun run onboard -- --init-template inputs/onboard.yaml
    ```
-2. Edit `inputs/onboard.yaml` (see [templates/onboard.yaml](../../templates/onboard.yaml)) to declare domain, product name, packs, runtimes, spec engine, requirements file, and optional factory/VCS defaults.
+2. Edit `inputs/onboard.yaml` (full reference in [templates/onboard.yaml](../../templates/onboard.yaml)):
+   ```yaml
+   domain: "finance"
+   name: "invoice-reconciliation"
+   title: "Invoice Reconciliation Data Product"
+   project_type: "data-product"        # data-product | ai-data-product | backend-api | devops-platform
+   governance_profile: "strict"        # strict | balanced | fast
+   packs: ["data-engineering", "open-data-product"]
+   runtimes: "all"                     # "all" or subset of ["claude-code", "codex", "antigravity"]
+   spec_engine: "openspec"
+   factory:
+     mode: "headless"                  # none | in-session | headless | all
+     driver: "claude-cli"
+     reviewer_driver: "codex-cli"
+     autonomy_rung: "draft"
+   requirements_file: "./brief.md"     # Imported into inputs/requirements.md
+   install_secret_hook: true
+   set_active_project: true
+   ```
 3. Scaffold, seed, and compile in one command:
    ```bash
    bun run onboard -- --from inputs/onboard.yaml --use
    ```
+   **What `bun run onboard` creates on disk:** `.sdd/{config.yaml,context.yaml,constitution.md,glossary.md,tools.yaml,inputs-manifest.md}`, `inputs/{onboard.yaml,requirements.md}`, `odps.yaml`, `contracts/odcs/<name>.odcs.yaml`, `ONBOARDING.md`, and compiled projections (`.claude/`, `.agents/`, `.agent/`, `openspec/`, `.mcp.json`).
 
 ### Path B — Direct CLI Flags (Zero YAML Needed)
 
@@ -55,7 +74,7 @@ All human-provided source materials belong inside **`inputs/`** (never scattered
 | `inputs/schemas/` | `schemas` | DDL `.sql`, JSON Schema, Avro, Protobuf, OpenAPI, ODCS drafts | Pointer + schema summary |
 | `inputs/samples/` | `samples` | **Synthetic** fixture rows (CSV/JSON/JSONL) — **zero real PII** | Pointer only (zero raw row values emitted!) |
 | `inputs/evals/` | `evals` | Golden Q&A / expected metric assertions for offline or LLM evals | Pointer only (zero raw values emitted!) |
-| `inputs/sources.yaml` | `sources` | Declarative upstream table/catalog or reference repo pointers | Wired into Discovery & `.sdd/inputs-manifest.md` |
+| `inputs/sources.yaml` | `sources` | Reference inventory of upstream table FQNs & reference repos (for `/sdd-scan` & agents; live MCP connections stay in `.sdd/tools.yaml`) | Pointer + env-only credential guard |
 
 ---
 

@@ -157,12 +157,22 @@ model_policy:
 version: "0.1.0"
 
 capabilities:
-  # 1. Read-only warehouse metadata & reconciliation MCP (metadata + aggregate checks only)
+  # 1. Read-only warehouse metadata & reconciliation MCP (compiled into .mcp.json via `bun run compile`)
+  #    See docs/guides/enterprise-integrations.md for full Snowflake, BigQuery, Postgres & Databricks env examples.
   db_inspector:
     kind: "mcp"
+    server_name: "warehouse-readonly-mcp"
     description: "Read-only warehouse inspector backed by a PII-masked service role"
-    mcp_server: "warehouse-readonly-mcp"
-    mcp_tool: "run_readonly_metadata_query"
+    command: "uvx"
+    args: ["mcp-snowflake-server", "--readonly"]
+    env:
+      SNOWFLAKE_ACCOUNT: "${SNOWFLAKE_ACCOUNT}"
+      SNOWFLAKE_DATABASE: "PROD_ANALYTICS"
+      SNOWFLAKE_SCHEMA: "GOLD_MARTS"
+      SNOWFLAKE_WAREHOUSE: "ANALYTICS_RO_WH"
+      SNOWFLAKE_ROLE: "SDD_READONLY_ROLE"
+      SNOWFLAKE_USER: "${SNOWFLAKE_USER}"
+      SNOWFLAKE_PASSWORD: "${SNOWFLAKE_PASSWORD}"
     stages: ["prep", "discovery", "runtime_verify"]
     read_only: true
     required: true
@@ -170,9 +180,14 @@ capabilities:
   # 2. Issue tracker MCP (read requirements, create vertical-slice child tickets, sync status)
   issue_tracker:
     kind: "mcp"
+    server_name: "jira-mcp"
     description: "Scoped Jira/Linear/GitHub Issues MCP"
-    mcp_server: "jira-mcp"
-    mcp_tool: "sync_ticket_graph"
+    command: "uvx"
+    args: ["mcp-atlassian"]
+    env:
+      JIRA_URL: "https://acme.atlassian.net"
+      JIRA_USERNAME: "${JIRA_USERNAME}"
+      JIRA_API_TOKEN: "${JIRA_API_TOKEN}"
     stages: ["discovery", "planning", "status"]
     read_only: false
     required: false
@@ -180,9 +195,13 @@ capabilities:
   # 3. Internal data catalog / docs MCP (glossary, lineage, ownership)
   data_catalog:
     kind: "mcp"
+    server_name: "catalog-readonly-mcp"
     description: "Read-only DataHub / OpenMetadata / Confluence lookup"
-    mcp_server: "catalog-readonly-mcp"
-    mcp_tool: "lookup_lineage"
+    command: "uvx"
+    args: ["mcp-openmetadata", "--readonly"]
+    env:
+      OPENMETADATA_HOST_PORT: "https://metadata.acme.internal/api"
+      OPENMETADATA_JWT_TOKEN: "${OPENMETADATA_JWT_TOKEN}"
     stages: ["discovery", "requirements", "specification"]
     read_only: true
     required: false
@@ -338,8 +357,11 @@ jobs:
         with:
           ref: refs/pull/${{ github.event.issue.number }}/head
       - uses: oven-sh/setup-bun@v2
+      - name: Install Claude Code CLI on ephemeral runner
+        run: npm install -g @anthropic-ai/claude-code
       - name: Resume SDD Factory after Human Gate sign-off
         env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GATE_ID: ${{ github.event.comment.body }}
           APPROVER: ${{ github.actor }}
         run: |
@@ -347,7 +369,9 @@ jobs:
           bun src/cli.ts factory resume \
             --approve "$GATE" \
             --actor "$APPROVER" \
-            --driver claude-cli
+            --driver claude-cli \
+            --preflight \
+            --yes
       - name: Commit updated .sdd/context.yaml & audit trail
         run: |
           git config user.name "sdd-factory-bot"
@@ -377,18 +401,16 @@ When two teams or PR pipelines run the Factory concurrently on the same reposito
 
 ```bash
 # 1. Scaffold two isolated initiatives (zero shared mutable state)
-bun run initiative new --id billing-v2 --title "Billing Ledger V2"
-bun run initiative new --id fraud-alerts --title "Real-Time Fraud Alerts"
+bun run initiative new -- --id billing-v2 --title "Billing Ledger V2"
+bun run initiative new -- --id fraud-alerts --title "Real-Time Fraud Alerts"
 bun run initiative list
 
-# 2. Run both Factory pipelines concurrently in separate CI jobs / terminals
-bun run factory run -- --initiative billing-v2 --driver claude-cli &
-bun run factory run -- --initiative fraud-alerts --driver codex-cli &
-wait
+# 2. Run both Factory pipelines concurrently with bounded slot leases & 429 backpressure (`factory batch`)
+bun run factory batch -- --initiatives billing-v2,fraud-alerts --max-concurrent 2 --max-workers 4 --driver claude-cli --rung draft --vcs github
 
 # 3. Approve & resume each initiative independently at its own human gate
-bun run factory resume -- --initiative billing-v2 --approve gate_2_requirements --actor "data-steward"
-bun run factory resume -- --initiative fraud-alerts --approve gate_3_spec --actor "tech-lead"
+bun run factory resume -- --initiative billing-v2 --approve gate_2_requirements --actor "data-steward" --yes
+bun run factory resume -- --initiative fraud-alerts --approve gate_3_spec --actor "tech-lead" --yes
 ```
 
 ---

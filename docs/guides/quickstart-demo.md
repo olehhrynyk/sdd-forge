@@ -1,13 +1,17 @@
 # SDD Demo Flows Playbook (With & Without Agent Factory + Changes)
 
-Every command below runs directly from the **repository root** (`sdd-forge`), automatically targeting the active data product configured in `.sdd/workspace.yaml` (`data-products/commerce/customer-orders`).
-
-Check or switch the active data product anytime:
+## Prerequisites (30 Seconds)
 
 ```bash
-bun run project
+# 1. Verify Bun 1.3+, Git, and optional CLI agents (Claude Code, Codex, Antigravity)
+bun --version && bun run setup:check
+
+# 2. Point the active workspace to the local SQLite demo Data Product
 bun run project use data-products/commerce/customer-orders
+bun run project
 ```
+
+Every command below runs directly from the **repository root** (`sdd-forge`), targeting the active data product in `.sdd/workspace.yaml`.
 
 ---
 
@@ -145,7 +149,7 @@ To run a new change (or two changes in parallel!) on an existing Data Product wi
 
 ```bash
 # 1. Create an isolated initiative under .sdd/initiatives/<id>/
-bun run initiative new --id high-value-flag --title "Add High-Value Order Flag"
+bun run initiative new -- --id high-value-flag --title "Add High-Value Order Flag"
 bun run initiative list
 
 # 2. Preview cost and run Factory scoped to that initiative
@@ -211,7 +215,7 @@ By default, every Data Product configures `factory.vcs.provider: "local-git"` wi
 - **Every change = a Git branch + PR**: opens `sdd/<initiative-id>` off `main` and creates `.sdd/prs/PR-<n>.yaml` + `.md` (or a real GitHub/GitLab PR when using `github`/`gitlab`).
 - **Every review = a PR comment**: `PHASE_REVIEW`, `WAVE_REVIEW`, `TWO_AXIS_REVIEW`, and `runtime_verify` verdicts & blocking findings are posted as structured PR comments.
 - **Every final approval = PR merge**: when `gate_6_promote` is approved (human or `--autonomous`), the change branch merges cleanly into `main` (`merge` / `squash` / `ff-only`) with the merge commit SHA recorded in the PR ledger.
-- **Read-Only Local SQLite MCP (`sqlite_readonly_mcp`)**: declared in `.sdd/tools.yaml` and automatically compiled into `.mcp.json` so both `bun run explain` and live `explainer` agents inspect `data/warehouse.sqlite` via MCP (`sqlite_list_tables`, `sqlite_describe_table`, `sqlite_read_aggregates`) with mechanical write-blocking and zero-raw-PII enforcement.
+- **Read-Only Local SQLite MCP (`sqlite_readonly_mcp`)**: declared in `.sdd/tools.yaml` and automatically compiled into `.mcp.json` so both `bun run factory doctor` and live `explainer` / `verifier` agents inspect `data/warehouse.sqlite` via MCP (`sqlite_list_tables`, `sqlite_describe_table`, `sqlite_read_aggregates`) with mechanical write-blocking and zero-raw-PII enforcement.
 
 ```bash
 # Inspect all local PRs, review comments, approvals & merge commits
@@ -312,7 +316,7 @@ bun run demo:clean
 Create a brand-new Data Product in a new domain anytime:
 
 ```bash
-bun run project new --domain finance --name daily-ledger --title "Daily General Ledger"
+bun run project new -- --domain finance --name daily-ledger --title "Daily General Ledger"
 bun run project use data-products/finance/daily-ledger
 bun run compile
 ```

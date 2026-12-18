@@ -8,16 +8,31 @@ This guide walks a data engineering team from **zero to production**—covering 
 
 Use this checklist to adopt the framework in an existing dbt, SQLMesh, Airflow, Spark, or lakehouse repository (or a greenfield repo).
 
-### Step 1: Add the Canonical Framework Structure
-Ensure your repository contains the framework directories:
-- `.sdd/` — canonical project config, state, constitution, glossary, and specs
-- `skills/core/` + `skills/packs/data-engineering/` — portable stage skills & Data Product checklists
-- `adapters/` + `schemas/` + `src/` + `scripts/` — runtime/spec-engine adapter compiler & validator
+### Step 1: Onboard Your Repository (One Command)
+Instead of copying framework directories by hand, use **`bun run onboard`** to scaffold `.sdd/`, `inputs/`, `odps.yaml`, `contracts/odcs/`, and compiled runtime projections cleanly:
 
-### Step 2: Configure `.sdd/config.yaml` for Data Products
-Set your governance profile, enable the `data-engineering` pack, and choose your team's active runtimes and spec engine:
+```bash
+# Greenfield Data Product inside this monorepo:
+bun run onboard -- \
+  --domain commerce \
+  --name customer-orders-mart \
+  --title "Customer Orders Data Product" \
+  --packs data-engineering,open-data-product \
+  --runtimes all \
+  --spec-engine openspec \
+  --factory none \
+  --use
+
+# OR onboard an existing dbt/SQLMesh/Airflow/Spark repository in place (never touches existing src/ or models/):
+bun run onboard -- --target /path/to/your-repo --packs data-engineering,open-data-product --install-hook
+```
+
+### Step 2: Review & Tailor `.sdd/config.yaml`
+Check your generated `.sdd/config.yaml` (must include `version: "0.1.0"`) to tune governance profile, Domain Packs, runtimes (`claude-code`, `codex`, `antigravity`), and spec engine:
 
 ```yaml
+version: "0.1.0"
+
 project:
   id: "customer-orders-mart"
   name: "Customer Orders Data Product"
@@ -37,15 +52,17 @@ domain_packs:
     options:
       enforce_pii_steward_gate: true
       require_idempotent_writes: true
-  - id: "backend-api"
-    path: "skills/packs/backend-api/pack.yaml"
-    enabled: false
+  - id: "open-data-product"
+    path: "skills/packs/open-data-product/pack.yaml"
+    enabled: true
 
 adapters:
   runtimes:
     - id: "claude-code"
       enabled: true
     - id: "codex"
+      enabled: true
+    - id: "antigravity"
       enabled: true
   spec_engine:
     id: "openspec"                # native-sdd | openspec | github-speckit | kiro
@@ -54,14 +71,26 @@ adapters:
 ```
 
 ### Step 3: Bind Read-Only Warehouse & Pipeline Tools in `.sdd/tools.yaml`
-Map logical tool capabilities so skills stay portable across environments:
+Map logical tool capabilities so skills stay portable across environments. For `kind: "mcp"`, always include `command:`, `args:`, and `env:` (with `${ENV_VAR}` secret placeholders) so `bun run compile` emits `.mcp.json` cleanly (see **[Enterprise Tool Integrations](enterprise-integrations.md)** for full Snowflake/BigQuery/Postgres/Databricks configs):
 
 ```yaml
+version: "0.1.0"
+
 capabilities:
   db_inspector:
-    kind: "mcp"                    # Read-only warehouse MCP or CLI profiler
-    mcp_server: "warehouse-readonly"
-    mcp_tool: "inspect_schema"
+    kind: "mcp"                    # Read-only warehouse MCP compiled into .mcp.json
+    server_name: "snowflake_readonly"
+    description: "Read-only warehouse schema/metadata inspector & aggregate reconciliation"
+    command: "uvx"
+    args: ["mcp-snowflake-server", "--readonly"]
+    env:
+      SNOWFLAKE_ACCOUNT: "${SNOWFLAKE_ACCOUNT}"
+      SNOWFLAKE_DATABASE: "PROD_ANALYTICS"
+      SNOWFLAKE_SCHEMA: "GOLD_MARTS"
+      SNOWFLAKE_WAREHOUSE: "ANALYTICS_RO_WH"
+      SNOWFLAKE_ROLE: "SDD_READONLY_ROLE"
+      SNOWFLAKE_USER: "${SNOWFLAKE_USER}"
+      SNOWFLAKE_PASSWORD: "${SNOWFLAKE_PASSWORD}"
     read_only: true                # Required! Never grant write access to /sdd-scan
     stages: ["prep", "discovery", "runtime_verify"]
   pipeline_runner:
@@ -152,7 +181,11 @@ When building against a live warehouse or upstream API:
 2. `/sdd-check interviewer` verifies zero open blocking questions remain.
 3. **👤 Gate 2 (Hard Stop in `strict` or whenever PII detected):**
    - **Data Steward** approves PII treatments; **Engineer** confirms SLA, join semantics, and backfill strategy.
-   - Record sign-off in `.sdd/context.yaml#gates.gate_2_requirements` (status `approved`). If corrections are needed, loop back to `/sdd-interviewer`.
+   - In **Headless Factory mode**, approve and resume in one CLI command:
+     ```bash
+     bun run factory resume -- --approve gate_2_requirements --actor "data_steward" --yes
+     ```
+   - In **Pure SDD mode**, record the sign-off in `.sdd/context.yaml#gates.gate_2_requirements` (`status: approved`, with `approvers: [{ actor: "data_steward", role: "data_steward", at: "<ISO-8601>" }]`). If corrections are needed, loop back to `/sdd-interviewer`.
 
 ---
 
@@ -196,7 +229,7 @@ When building against a live warehouse or upstream API:
      - Parameterizes dates (`run_date_utc`) so historical backfills are deterministic.
 2. If teammates or Kiro/OpenSpec check off tasks directly in the Spec Engine's `tasks.md`, sync them back into `.sdd/context.yaml` with:
    ```bash
-   bun run sync --engine openspec   # or --engine kiro | --engine github-speckit
+   bun run sync -- --engine openspec   # or --engine kiro | --engine github-speckit
    ```
    `sync` updates completed tasks to `done` and automatically advances newly unblocked tasks to `ready`.
 3. `/sdd-check code` verifies all declared `output_paths` exist and `tool:test_runner` + `tool:linter` exit `0`.
@@ -278,4 +311,4 @@ jobs:
 | `bun run compile:check` fails with `[stale]` on `CLAUDE.md` or `AGENTS.md` | A generated file was hand-edited instead of editing `.sdd/` | Move your edit into `.sdd/constitution.md`, `.sdd/config.yaml`, or `skills/`, then run `bun run compile`. |
 | Gate 2 stays `mode=human` even under `profile: fast` | `data-engineering` pack detected `pii_candidates > 0` | Intentional compliance escalation. Obtain Data Steward sign-off in `.sdd/context.yaml#gates.gate_2_requirements`, or confirm the column is non-PII during discovery. |
 | `bun src/cli.ts check` reports `Cycle detected in task DAG` | Two tasks mutually reference each other in `blocked_by` | Break the circular dependency by extracting a shared `prefactor` root slice in `.sdd/context.yaml#tasks`. |
-| Teammate checked off tasks in Kiro / OpenSpec but `/sdd-status` still shows `ready` | `.sdd/context.yaml` hasn't ingested the Spec Engine's `tasks.md` yet | Run `bun run sync --engine <kiro\|openspec\|github-speckit>` to pull checkbox progress into `.sdd/context.yaml`. |
+| Teammate checked off tasks in Kiro / OpenSpec but `/sdd-status` still shows `ready` | `.sdd/context.yaml` hasn't ingested the Spec Engine's `tasks.md` yet | Run `bun run sync -- --engine <kiro\|openspec\|github-speckit>` to pull checkbox progress into `.sdd/context.yaml`. |

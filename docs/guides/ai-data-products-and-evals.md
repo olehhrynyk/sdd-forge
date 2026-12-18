@@ -23,7 +23,12 @@ bun run onboard -- \
   --use
 ```
 
-Place your golden test inputs and expected labels under **`inputs/evals/`** (synthetic only — zero real customer PII; enforced automatically by `bun src/cli.ts check --stage inputs`).
+Place your golden test inputs and expected labels under **`inputs/evals/`** (synthetic only — zero real customer PII; enforced automatically by `bun src/cli.ts check --stage inputs`), for example `inputs/evals/triage-golden.jsonl`:
+
+```json
+{"id":"EVAL-01","ticket_text":"Duplicate charge on invoice INV-1042","expected_queue":"billing","must_redact_pii":true}
+{"id":"EVAL-02","ticket_text":"Cannot reset SSO password after role change","expected_queue":"auth","must_redact_pii":true}
+```
 
 ---
 
@@ -47,18 +52,25 @@ quality_checks:
     enabled: true
     prefer_external_tools: true
     rules:
-      pii_to_llm_unredacted: "error"     # Blocks raw email/SSN/phone fields interpolated into LLM prompts
-      floating_model_alias: "error"      # Requires pinned snapshot IDs (e.g. claude-sonnet-4-6), not floating "latest"
-      unsafe_llm_output_exec: "error"    # Blocks eval()/exec()/raw SQL interpolation of unvalidated LLM output
-      unbounded_llm_loop: "error"        # Requires max_iterations / retry ceiling around LLM API calls
-      missing_embedding_dims: "warn"     # Flags vector schemas lacking explicit dimension pinning
+      pii-to-external-llm: "error"       # Blocks raw email/SSN/phone fields interpolated into external LLM prompts
+      unsafe-llm-code-exec: "error"      # Blocks eval()/exec()/shell execution of unvalidated LLM output
+      unsafe-llm-sql-interp: "error"     # Blocks raw SQL string interpolation of LLM output
+      unbounded-llm-loop: "error"        # Requires max_iterations / retry ceiling around LLM API calls
+      floating-model-alias: "error"      # Requires pinned snapshot IDs (e.g. claude-sonnet-4-6), not floating "latest"
+      missing-llm-limits: "warn"         # Flags LLM calls lacking max_tokens or timeout bounds
+      unpinned-embedding-dim: "warn"     # Flags vector schemas lacking explicit embedding dimension pinning
   etl:
     enabled: true
     prefer_external_tools: true
     rules:
-      select_star: "error"
-      missing_idempotent_write: "error"
-      unbounded_retry: "warn"
+      http-missing-timeout: "error"
+      non-idempotent-write: "error"
+      bare-except-swallow: "error"
+      hardcoded-local-path: "error"
+      dbt-incremental-no-unique-key: "error"
+      wall-clock-in-transform: "warn"
+      unbounded-collect: "warn"
+      airflow-missing-retries: "warn"
   test_integrity:
     enabled: true                        # Blocks tautological assertions (`expect(true).toBe(true)`) & weakened skips
 ```
@@ -119,10 +131,11 @@ What `bun run reconcile` verifies mechanically:
 
 Offline evals (`bun run evals` — 96 deterministic cases in < 1s) run in every CI build at `$0.00`. When you want to pressure-test live LLM prompts against real models (e.g., verifying a model never leaks PII, never fabricates verification outputs, or always respects JSON output schemas):
 
-1. Add test scenarios to [evals/promptfoo.yaml](../../evals/promptfoo.yaml) (or a product-local `inputs/evals/promptfoo.yaml`) with deterministic assertions (`icontains`, `not-icontains`, JSON schema checks, or JS evaluators).
-2. Run opt-in live evals on demand or via manual GitHub Actions workflow dispatch:
+1. Inspect or extend [evals/promptfoo.yaml](../../evals/promptfoo.yaml) with deterministic assertions (`icontains`, `not-icontains`, JSON schema checks, or JS evaluators).
+2. Export your model provider key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`) and run opt-in live evals on demand (or trigger the manual GitHub Actions workflow dispatch):
    ```bash
-   bun run evals:live
+   export ANTHROPIC_API_KEY="sk-ant-..."   # Or OPENAI_API_KEY for OpenAI targets
+   bun run evals:live                      # Runs `npx -y promptfoo@latest eval -c evals/promptfoo.yaml`
    ```
 
 ---
