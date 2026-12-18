@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -124,12 +125,29 @@ export interface ApplySpecResult {
 
 export interface CuratedSourceEntry {
   id: string;
-  kind: "github" | "url" | "local";
+  kind: "github" | "github_releases" | "rss" | "url" | "local";
   repo?: string;
   url?: string;
   path?: string;
   focus?: string;
+  max_items?: number;
+  ttl_seconds?: number;
   enabled?: boolean;
+}
+
+export interface ParsedFeedEntry {
+  title: string;
+  date?: string;
+  link?: string;
+  summary: string;
+}
+
+export interface EtagCacheFetchResult {
+  ok: boolean;
+  body: string;
+  fromCache: boolean;
+  status?: number;
+  error?: string;
 }
 
 function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
@@ -443,9 +461,178 @@ export function evaluateRunFriction(
 /**
  * Loads curated external sources (`improvements/sources.yaml`) and user-dropped notes (`improvements/inbox/`).
  */
+const DEFAULT_FEED_TTL_SECONDS = 3600;
+const MAX_AGGREGATE_EVIDENCE_CHARS = 24_000;
+
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, code) => {
+      const n = Number(code);
+      return Number.isFinite(n) && n >= 32 && n <= 126 ? String.fromCharCode(n) : " ";
+    });
+}
+
+function stripHtmlAndScripts(raw: string): string {
+  const unescaped = decodeXmlEntities(raw);
+  return decodeXmlEntities(
+    unescaped
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " "),
+  )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Frames external fetched text strictly as untrusted data with bounded length (IMP-010).
+ * Defense-in-depth: neutralizes closing delimiter collisions without overclaiming prompt-injection immunity.
+ */
+export function wrapUntrustedEvidence(sourceId: string, text: string, maxChars = 3500): string {
+  const cleaned = text
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, " ")
+    .replace(/<\/?untrusted_external_evidence[^>]*>/gi, "[redacted-tag]")
+    .trim()
+    .slice(0, maxChars);
+  return `<untrusted_external_evidence source=${JSON.stringify(sourceId)}>\n${cleaned}\n</untrusted_external_evidence>`;
+}
+
+/**
+ * Fixture-driven zero-dep Atom (`<entry>`) and RSS 2.0 (`<item>`) parser (IMP-010).
+ */
+export function parseFeedEntries(xml: string, maxItems = 5): ParsedFeedEntry[] {
+  const cap = Math.max(1, Math.min(20, maxItems));
+  const out: ParsedFeedEntry[] = [];
+  const tagText = (block: string, tag: string): string => {
+    const m = block.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"));
+    return m ? stripHtmlAndScripts(m[1]) : "";
+  };
+
+  // Prefer Atom <entry> blocks, else RSS 2.0 <item> blocks
+  const atomBlocks = [...xml.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)].map((m) => m[1]);
+  const rssBlocks = atomBlocks.length === 0 ? [...xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)].map((m) => m[1]) : [];
+  const blocks = atomBlocks.length > 0 ? atomBlocks : rssBlocks;
+
+  for (const block of blocks.slice(0, cap)) {
+    const title = tagText(block, "title");
+    const date = tagText(block, "updated") || tagText(block, "published") || tagText(block, "pubDate") || undefined;
+    let link = tagText(block, "link");
+    if (!link) {
+      const hrefMatch = block.match(/<link\b[^>]*href=["']([^"']+)["'][^>]*\/?>/i);
+      if (hrefMatch) link = decodeXmlEntities(hrefMatch[1]).trim();
+    }
+    const rawSummary = tagText(block, "summary") || tagText(block, "content") || tagText(block, "description");
+    if (!title && !rawSummary) continue;
+    out.push({
+      title: (title || "(untitled)").slice(0, 180),
+      date: date ? date.slice(0, 40) : undefined,
+      link: link || undefined,
+      summary: rawSummary.slice(0, 500),
+    });
+  }
+  return out;
+}
+
+/**
+ * Zero-dep HTTP fetch with atomic `.sdd/cache/` ETag + TTL caching and graceful offline fallback (IMP-010).
+ */
+export async function fetchWithEtagCache(
+  cacheDir: string,
+  url: string,
+  opts?: {
+    offline?: boolean;
+    ttlSeconds?: number;
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<EtagCacheFetchResult> {
+  const key = crypto.createHash("sha256").update(url).digest("hex");
+  const cachePath = path.join(cacheDir, `${key}.json`);
+  const ttlMs = Math.max(0, (opts?.ttlSeconds ?? DEFAULT_FEED_TTL_SECONDS) * 1000);
+
+  let cached: { etag?: string; body: string; fetchedAt: number } | null = null;
+  if (fs.existsSync(cachePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8")) as { etag?: string; body?: string; fetchedAt?: number };
+      if (typeof parsed.body === "string" && typeof parsed.fetchedAt === "number") {
+        cached = { etag: parsed.etag, body: parsed.body, fetchedAt: parsed.fetchedAt };
+      }
+    } catch {
+      cached = null;
+    }
+  }
+
+  // Offline mode: zero network requests, return cached body if present
+  if (opts?.offline) {
+    return cached
+      ? { ok: true, body: cached.body, fromCache: true, status: 200 }
+      : { ok: false, body: "", fromCache: false, error: "offline (no cached entry)" };
+  }
+
+  // Fresh TTL hit: zero network requests
+  if (cached && ttlMs > 0 && Date.now() - cached.fetchedAt < ttlMs) {
+    return { ok: true, body: cached.body, fromCache: true, status: 200 };
+  }
+
+  const writeAtomic = (entry: { etag?: string; body: string; fetchedAt: number }) => {
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const tmpPath = `${cachePath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(entry), "utf8");
+    fs.renameSync(tmpPath, cachePath);
+  };
+
+  const doFetch = opts?.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 8000);
+  try {
+    const reqHeaders: Record<string, string> = {
+      "User-Agent": "sdd-forge-evolve",
+      ...(opts?.headers ?? {}),
+    };
+    if (cached?.etag) {
+      reqHeaders["If-None-Match"] = cached.etag;
+    }
+    const resp = await doFetch(url, { headers: reqHeaders, signal: controller.signal });
+    if (resp.status === 304 && cached) {
+      const refreshed = { ...cached, fetchedAt: Date.now() };
+      writeAtomic(refreshed);
+      return { ok: true, body: cached.body, fromCache: true, status: 304 };
+    }
+    if (resp.ok) {
+      const body = await resp.text();
+      const etag = resp.headers.get("etag") ?? undefined;
+      writeAtomic({ etag, body, fetchedAt: Date.now() });
+      return { ok: true, body, fromCache: false, status: resp.status };
+    }
+    if (cached) {
+      return { ok: true, body: cached.body, fromCache: true, status: resp.status };
+    }
+    return { ok: false, body: "", fromCache: false, status: resp.status, error: `HTTP ${resp.status}` };
+  } catch (err) {
+    if (cached) {
+      return { ok: true, body: cached.body, fromCache: true };
+    }
+    return { ok: false, body: "", fromCache: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Gathers external evidence from `improvements/inbox/` (skipping archived/processed items) and
+ * `improvements/sources.yaml` (`github`, `github_releases`, `rss`, `url`, `local`) with
+ * atomic ETag/TTL caching, untrusted-data framing, and a bounded aggregate character budget.
+ */
 export async function gatherExternalEvidence(
   frameworkRoot: string,
-  opts?: { sourcesPath?: string; offline?: boolean; web?: boolean },
+  opts?: { sourcesPath?: string; offline?: boolean; web?: boolean; fetchImpl?: typeof fetch; maxTotalChars?: number },
 ): Promise<{
   inboxItems: Array<{ file: string; content: string }>;
   sourceDigests: Array<{ id: string; ref: string; focus: string; excerpt: string }>;
@@ -458,9 +645,13 @@ export async function gatherExternalEvidence(
       if (f === ".gitkeep" || f.startsWith(".")) continue;
       const full = path.join(inboxDir, f);
       if (!fs.statSync(full).isFile()) continue;
+      const raw = fs.readFileSync(full, "utf8");
+      const fm = parseFrontmatterBlock(raw);
+      const st = String(fm.status ?? "pending").toLowerCase();
+      if (st === "archived" || st === "processed") continue;
       inboxItems.push({
         file: `improvements/inbox/${f}`,
-        content: fs.readFileSync(full, "utf8").slice(0, 8000),
+        content: raw.slice(0, 8000),
       });
     }
   }
@@ -469,52 +660,96 @@ export async function gatherExternalEvidence(
     ? path.resolve(frameworkRoot, opts.sourcesPath)
     : path.join(frameworkRoot, "improvements/sources.yaml");
   const sourceDigests: Array<{ id: string; ref: string; focus: string; excerpt: string }> = [];
+  const cacheDir = path.join(frameworkRoot, ".sdd/cache/evolve-feeds");
+  const maxTotalChars = opts?.maxTotalChars ?? MAX_AGGREGATE_EVIDENCE_CHARS;
+  let usedChars = inboxItems.reduce((sum, i) => sum + i.content.length, 0);
+
+  const pushDigest = (id: string, ref: string, focus: string, rawExcerpt: string, untrusted: boolean) => {
+    const remaining = Math.max(200, maxTotalChars - usedChars);
+    if (usedChars >= maxTotalChars) return;
+    const formatted = untrusted
+      ? wrapUntrustedEvidence(id, rawExcerpt, Math.min(3500, remaining))
+      : rawExcerpt.slice(0, Math.min(4000, remaining));
+    usedChars += formatted.length;
+    sourceDigests.push({ id, ref, focus, excerpt: formatted });
+  };
 
   if (fs.existsSync(sourcesFile)) {
     const parsed = Bun.YAML.parse(fs.readFileSync(sourcesFile, "utf8")) as { sources?: CuratedSourceEntry[] };
+    const ghToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+    const ghHeaders: Record<string, string> = {
+      Accept: "application/vnd.github+json",
+      ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {}),
+    };
+
     for (const src of parsed?.sources ?? []) {
       if (src.enabled === false) continue;
       if (src.kind === "local" && src.path) {
         const localFull = path.resolve(frameworkRoot, src.path);
         const excerpt = fs.existsSync(localFull) ? fs.readFileSync(localFull, "utf8").slice(0, 4000) : "(local file missing)";
-        sourceDigests.push({ id: src.id, ref: src.path, focus: src.focus ?? "", excerpt });
+        pushDigest(src.id, src.path, src.focus ?? "", excerpt, false);
         continue;
       }
       if (src.kind === "github" && src.repo) {
-        let excerpt = `(curated GitHub repo: https://github.com/${src.repo})`;
-        if (!opts?.offline) {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 6000);
-          try {
-            const headers: Record<string, string> = {
-              Accept: "application/vnd.github+json",
-              "User-Agent": "sdd-forge-evolve",
-            };
-            const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
-            if (token) headers.Authorization = `Bearer ${token}`;
-            const resp = await fetch(`https://raw.githubusercontent.com/${src.repo}/HEAD/README.md`, {
-              headers,
-              signal: controller.signal,
-            });
-            if (resp.ok) {
-              excerpt = (await resp.text()).slice(0, 3500);
-            }
-          } catch {
-            // Graceful offline fallback
-          } finally {
-            clearTimeout(timer);
-          }
+        const url = `https://raw.githubusercontent.com/${src.repo}/HEAD/README.md`;
+        const fetched = await fetchWithEtagCache(cacheDir, url, {
+          offline: opts?.offline,
+          ttlSeconds: src.ttl_seconds,
+          headers: ghHeaders,
+          fetchImpl: opts?.fetchImpl,
+        });
+        if (fetched.ok && fetched.body.trim()) {
+          pushDigest(src.id, `github:${src.repo}`, src.focus ?? "", fetched.body, true);
+        } else {
+          pushDigest(src.id, `github:${src.repo}`, src.focus ?? "", `(curated GitHub repo: https://github.com/${src.repo})`, false);
         }
-        sourceDigests.push({ id: src.id, ref: `github:${src.repo}`, focus: src.focus ?? "", excerpt });
+        continue;
+      }
+      if (src.kind === "github_releases" && src.repo) {
+        const url = `https://github.com/${src.repo}/releases.atom`;
+        const fetched = await fetchWithEtagCache(cacheDir, url, {
+          offline: opts?.offline,
+          ttlSeconds: src.ttl_seconds,
+          headers: { Accept: "application/atom+xml, application/xml" },
+          fetchImpl: opts?.fetchImpl,
+        });
+        if (fetched.ok && fetched.body.trim()) {
+          const entries = parseFeedEntries(fetched.body, src.max_items ?? 5);
+          const rendered =
+            entries.length > 0
+              ? entries
+                  .map((e) => `- ${e.title}${e.date ? ` (${e.date})` : ""}${e.link ? ` [${e.link}]` : ""}: ${e.summary}`)
+                  .join("\n")
+              : "(no release entries found in Atom feed)";
+          pushDigest(src.id, `github_releases:${src.repo}`, src.focus ?? "", rendered, true);
+        } else {
+          pushDigest(src.id, `github_releases:${src.repo}`, src.focus ?? "", `(GitHub releases feed unavailable: ${url})`, false);
+        }
+        continue;
+      }
+      if (src.kind === "rss" && src.url) {
+        const fetched = await fetchWithEtagCache(cacheDir, src.url, {
+          offline: opts?.offline,
+          ttlSeconds: src.ttl_seconds,
+          headers: { Accept: "application/rss+xml, application/atom+xml, application/xml" },
+          fetchImpl: opts?.fetchImpl,
+        });
+        if (fetched.ok && fetched.body.trim()) {
+          const entries = parseFeedEntries(fetched.body, src.max_items ?? 5);
+          const rendered =
+            entries.length > 0
+              ? entries
+                  .map((e) => `- ${e.title}${e.date ? ` (${e.date})` : ""}${e.link ? ` [${e.link}]` : ""}: ${e.summary}`)
+                  .join("\n")
+              : "(no feed items parsed)";
+          pushDigest(src.id, `rss:${src.url}`, src.focus ?? "", rendered, true);
+        } else {
+          pushDigest(src.id, `rss:${src.url}`, src.focus ?? "", `(RSS/Atom feed unavailable: ${src.url})`, false);
+        }
         continue;
       }
       if (src.kind === "url" && src.url) {
-        sourceDigests.push({
-          id: src.id,
-          ref: src.url,
-          focus: src.focus ?? "",
-          excerpt: `(curated reference URL: ${src.url})`,
-        });
+        pushDigest(src.id, src.url, src.focus ?? "", `(curated reference URL: ${src.url})`, false);
       }
     }
   }
@@ -657,6 +892,8 @@ export async function runAdversarialArena(opts: {
   minScore?: number;
   maxProposals?: number;
   timeoutMs?: number;
+  /** Opt-in read-only web search permission; mechanically allowed ONLY for Role 1 Advocate in external-scout flow (IMP-008) */
+  allowWebSearch?: boolean;
   onEvent?: (msg: string) => void;
 }): Promise<{
   scored: ScoredArenaCandidate[];
@@ -667,6 +904,7 @@ export async function runAdversarialArena(opts: {
   const minScore = opts.minScore ?? 19;
   const maxProposals = opts.maxProposals ?? 2;
   const timeoutMs = opts.timeoutMs ?? 300_000;
+  const effectiveAllowWebSearch = Boolean(opts.allowWebSearch && opts.flow === "external-scout");
   const inventory = buildCodebaseInventory(opts.frameworkRoot);
   const advocateIds: FactoryDriverId[] =
     opts.advocateDriverIds && opts.advocateDriverIds.length > 0
@@ -699,6 +937,7 @@ export async function runAdversarialArena(opts: {
         workerPreamblePath: ".claude/worker.md",
         pointers: ["improvements/README.md", "improvements/sources.yaml"],
         accessMode: "readonly",
+        allowWebSearch: effectiveAllowWebSearch,
         timeoutMs,
         objective: `You are Role 1 (Advocate via ${adv.id}) in SDD Forge's Adversarial Improvement Arena (flow=${opts.flow}).
 Propose AT MOST ${perAdvocateCap} high-impact, genuinely beneficial improvements to SDD Forge.
@@ -764,6 +1003,7 @@ ${opts.evidenceContext}`,
       workerPreamblePath: ".claude/worker.md",
       pointers: ["improvements/README.md"],
       accessMode: "readonly",
+      allowWebSearch: false,
       timeoutMs,
       objective: `You are Role 2 (Adversarial Skeptic) in SDD Forge's Improvement Arena (flow=${opts.flow}).${opts.flow === "post-run" ? "\nDO NOT search the internet; evaluate strictly from the current run telemetry and Codebase Inventory." : ""}
 Challenge every candidate ruthlessly against the Codebase Inventory.
@@ -841,6 +1081,7 @@ ${JSON.stringify(candidates, null, 2)}
         advocateDriver: advocates.map((a) => a.id).join("+"),
         advocateDrivers: advocates.map((a) => a.id),
         skepticDriver: skeptic.id,
+        webSearchEnabled: effectiveAllowWebSearch,
         minScore,
         candidatesEvaluated: scored.length,
         winnersCount: winners.length,
@@ -1189,6 +1430,9 @@ export async function runEvolutionScout(opts: {
   onEvent?: (msg: string) => void;
 }): Promise<EvolutionRunResult> {
   const fwRoot = findFrameworkRoot(opts.frameworkRoot);
+  if (opts.web && opts.offline) {
+    throw new Error("Conflicting flags: --web and --offline cannot be combined on `evolve scout`.");
+  }
   const advocateDriverIds: FactoryDriverId[] =
     opts.driverIds && opts.driverIds.length > 0
       ? opts.driverIds
@@ -1226,6 +1470,7 @@ export async function runEvolutionScout(opts: {
     mockHandler: opts.mockHandler,
     minScore: opts.minScore ?? 19,
     maxProposals: opts.maxProposals ?? 2,
+    allowWebSearch: Boolean(opts.web),
     onEvent: opts.onEvent,
   });
 

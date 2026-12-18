@@ -33,6 +33,8 @@ export interface WorkerBrief {
   timeoutMs: number;
   /** Tool permission level: "edit" (full read/write/bash), "verify" (read + bash, no source edits), "readonly" (read/grep/glob only) */
   accessMode?: "edit" | "verify" | "readonly";
+  /** Opt-in read-only web search permission (orthogonal to accessMode; used strictly by Flow 1 Advocate with --web, IMP-008) */
+  allowWebSearch?: boolean;
   /** When true, instructs CLI drivers to emit & parse a structured JSON verdict block with issues[] */
   expectStructuredVerdict?: boolean;
   /** Targeted return guard: already-verified files/seams that must be preserved untouched */

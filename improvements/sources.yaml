@@ -1,20 +1,29 @@
 # Curated External Sources for Flow 1 (`bun run evolve scout`)
-# Add GitHub repos (`kind: github`), engineering blogs/URLs (`kind: url`), or local notes (`kind: local`).
-# X/Twitter threads cannot be reliably scraped unauthenticated — drop notes/links into `improvements/inbox/`
-# or pass `--web` to let the Advocate CLI search public discussions.
+# Supported kinds:
+#   - `github_releases`: Public GitHub releases Atom feed (`releases.atom`, zero auth, ETag/TTL cached in `.sdd/cache/`)
+#   - `rss`:             Standard RSS 2.0 / Atom feeds (ETag/TTL cached in `.sdd/cache/`)
+#   - `github`:          Repository README.md (ETag/TTL cached in `.sdd/cache/`)
+#   - `url`:             Curated reference URL (used by subscribed CLIs when `--web` is passed)
+#   - `local`:           Local workspace note/spec file
+#
+# For X.com threads without an x.ai/Grok subscription:
+#   1. Clipboard capture: `pbpaste | bun run evolve inbox add --title "..." --url "https://x.com/..." --stdin`
+#   2. Or pass `--web` to allow subscribed CLI Advocates read-only web search (`site:x.com`, blogs, docs).
 version: 1
 
 sources:
-  - id: "poteto-noodle"
-    kind: "github"
+  - id: "poteto-noodle-releases"
+    kind: "github_releases"
     repo: "poteto/noodle"
-    focus: "Autonomous agent orchestration, harness loops, evaluation & self-healing workflows"
+    max_items: 5
+    focus: "Autonomous agent orchestration releases, harness loops, evaluation & self-healing workflows"
     enabled: true
 
-  - id: "obra-superpowers"
-    kind: "github"
+  - id: "obra-superpowers-releases"
+    kind: "github_releases"
     repo: "obra/superpowers"
-    focus: "Structured agent skills, TDD discipline, planning & verification workflows"
+    max_items: 5
+    focus: "Structured agent skills releases, TDD discipline, planning & verification workflows"
     enabled: true
 
   - id: "anthropics-skills"
@@ -33,6 +42,13 @@ sources:
     kind: "github"
     repo: "mattpocock/skills"
     focus: "Domain modeling, grilling, spec-driven vertical slicing, and bug diagnosis"
+    enabled: true
+
+  - id: "simon-willison-ai"
+    kind: "rss"
+    url: "https://simonwillison.net/atom/everything/"
+    max_items: 5
+    focus: "Practical LLM engineering, coding agent harnesses, evals, and tool-use patterns"
     enabled: true
 
   - id: "anthropic-engineering"

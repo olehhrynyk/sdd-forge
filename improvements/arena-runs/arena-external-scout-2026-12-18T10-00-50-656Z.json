@@ -1,0 +1,443 @@
+{
+  "runId": "arena-1797587718506",
+  "flow": "external-scout",
+  "timestamp": "2026-12-18T10:00:50.656Z",
+  "advocateDriver": "antigravity-cli+claude-cli",
+  "advocateDrivers": [
+    "antigravity-cli",
+    "claude-cli"
+  ],
+  "skepticDriver": "codex-cli",
+  "minScore": 19,
+  "candidatesEvaluated": 6,
+  "winnersCount": 3,
+  "scored": [
+    {
+      "pitch": {
+        "title": "Wire Read-Only Web Search (allowWebSearch) for evolve scout --web Across Subscribed CLI Drivers",
+        "slug": "wire-readonly-web-search-for-evolve-scout",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "`bun run evolve scout -- --web` is currently a broken/dead seam. `src/cli.ts:1203` forwards `web: Boolean(flags.web)` to `runEvolutionScout()` (`src/evolve.ts:1173`), which inserts `Live Web Search Requested: YES` into the Advocate prompt (`src/evolve.ts:1208`), yet `runAdversarialArena()` (`src/evolve.ts:646-714`) neither accepts a web-search flag nor propagates web permissions via `WorkerBrief` (`src/factory/types.ts:21-42`). Both Advocate and Skeptic are hardcoded to `accessMode: \"readonly\"` (`src/evolve.ts:701,766`), where `ClaudeCliDriver` (`src/factory/drivers/index.ts:215-220`) restricts `--allowedTools` strictly to `Read,Glob,Grep` (blocking `WebSearch` and `WebFetch`), `CodexCliDriver` (`src/factory/drivers/index.ts:322-340`) runs `-s read-only` with no web search enabled, and `AntigravityCliDriver` (`src/factory/drivers/index.ts:748-787`) receives no web-search signal. In addition, combining `--web` and `--offline` silently contradicts itself instead of failing fast. Fixing this seam unlocks zero-extra-cost live web and `site:x.com` discovery via the user's already-subscribed CLI agents with no x.ai/Grok subscription.",
+        "evidence": "Verified directly in codebase: `src/cli.ts:1203` passes `web: Boolean(flags.web)`; `src/evolve.ts:1208` writes the prompt string while `src/evolve.ts:1217-1230` omits any web parameter to `runAdversarialArena()`; `src/factory/types.ts:35` has only `accessMode?: \"edit\" | \"verify\" | \"readonly\"`; `src/factory/drivers/index.ts:216-217` hardcodes `[\"Read\", \"Glob\", \"Grep\"]` for `ClaudeCliDriver` in `readonly`; `improvements/README.md:77` and `improvements/sources.yaml:4` already advertise `--web` as the supported path for live web and X.com public-discussion discovery; documented as Gap #2 in `improvements/inbox/003-external-search-without-xai.md`.",
+        "sources": [
+          "improvements/inbox/003-external-search-without-xai.md",
+          "improvements/README.md",
+          "improvements/sources.yaml"
+        ],
+        "design": "Add an orthogonal, opt-in `allowWebSearch?: boolean` capability flag (default `false`) to `WorkerBrief` and wire it cleanly from `evolve scout --web` through CLI drivers while preserving strict read-only and Flow-2 safety invariants:\n1. **`src/factory/types.ts`**: Add `allowWebSearch?: boolean` to `WorkerBrief` (strictly orthogonal to `accessMode` so file edits and shell execution remain disabled in `readonly`).\n2. **`src/factory/drivers/index.ts`**:\n   - `ClaudeCliDriver`: When `brief.allowWebSearch === true`, append `\"WebSearch\"` and `\"WebFetch\"` to `baseTools` even in `readonly` mode, while STILL excluding `Edit`, `Write`, `Bash`, and write-capable MCP tools.\n   - `AntigravityCliDriver`: Keep `--sandbox` in `readonly` mode and pass `SDD_ALLOW_WEB_SEARCH: brief.allowWebSearch ? \"1\" : \"0\"` in subprocess `env` so native read-only web search (`search_web`) is explicitly permitted without granting write permissions.\n   - `CodexCliDriver`: Keep `-s read-only`; when `brief.allowWebSearch === true`, append live search config (`-c`, `web_search=\"live\"`, overridable via `SDD_CODEX_WEB_SEARCH_MODE=cached|disabled`) without relaxing filesystem sandboxing.\n   - `buildSparsePrompt()`: When `brief.allowWebSearch === true`, append a bounded read-only web-research directive instructing the worker to use its native web search tool (supporting targeted `site:x.com`, official lab blog, and GitHub release queries without external API keys), forbid file mutations, and treat all web results strictly as untrusted data.\n3. **`src/evolve.ts` & `src/cli.ts`**:\n   - Fail fast in `runEvolutionScout()` if both `web: true` and `offline: true` are passed.\n   - Add `allowWebSearch?: boolean` to `runAdversarialArena()` options and mechanically enforce two invariants: (a) ONLY Role 1 (`evolve_advocate`) in `flow === \"external-scout\"` may receive `allowWebSearch: true`; (b) Role 2 (`evolve_skeptic`) and ALL workers in Flow 2 (`post-run`) MUST unconditionally receive `allowWebSearch: false`.\n   - Record `webSearchEnabled` in `improvements/arena-runs/arena-*.json`.",
+        "files_to_touch": [
+          "src/factory/types.ts",
+          "src/factory/drivers/index.ts",
+          "src/evolve.ts",
+          "src/cli.ts",
+          "tests/evolve-arena.test.ts",
+          "tests/antigravity-driver.test.ts"
+        ],
+        "acceptance_criteria": [
+          "`WorkerBrief.allowWebSearch` defaults to `false`, leaving all existing Factory stages and driver command lines 100% backward-compatible.",
+          "`ClaudeCliDriver` appends `WebSearch,WebFetch` to `--allowedTools` when `accessMode === \"readonly\" && allowWebSearch === true` while still omitting `Edit`, `Write`, and `Bash`.",
+          "`CodexCliDriver` retains `-s read-only` and passes configurable web-search config only when `allowWebSearch === true`; `AntigravityCliDriver` retains `--sandbox` and exports `SDD_ALLOW_WEB_SEARCH=1` only when `allowWebSearch === true`.",
+          "`runAdversarialArena()` sets `allowWebSearch: true` ONLY on `evolve_advocate` during `flow === \"external-scout\"`, and mechanically enforces `allowWebSearch: false` for `evolve_skeptic` and for all `post-run` Flow 2 dispatches.",
+          "`runEvolutionScout({ web: true, offline: true })` throws a clear validation error instead of silently ignoring one flag, and `arena-*.json` logs `webSearchEnabled`."
+        ],
+        "test_plan": [
+          "Unit tests in `tests/evolve-arena.test.ts` verifying: (a) `runEvolutionScout({ web: true })` sets `allowWebSearch: true` on Advocate briefs and `allowWebSearch: false` on Skeptic briefs, (b) `runEvolutionScout({ web: true, offline: true })` fails fast, and (c) `runPostRunSelfImprove()` always passes `allowWebSearch: false`.",
+          "Driver tests in `tests/antigravity-driver.test.ts` (and mock CLI script tests for `ClaudeCliDriver` and `CodexCliDriver`) verifying `--allowedTools` includes `WebSearch,WebFetch` without `Edit,Write,Bash`, `SDD_ALLOW_WEB_SEARCH=1` is exported with `--sandbox`, and default `readonly` invocations remain unchanged."
+        ],
+        "doc_updates": [
+          "improvements/README.md (document read-only `--web` behavior across `claude-cli`, `antigravity-cli`, `codex-cli`, `site:x.com` usage without x.ai, and `--web`/`--offline` mutual exclusion)",
+          "docs/07-developer-customization-guide.md (document `WorkerBrief.allowWebSearch` and `SDD_CODEX_WEB_SEARCH_MODE`)"
+        ],
+        "scores": {
+          "real_impact": 4.8,
+          "novelty_vs_codebase": 4.6,
+          "simplicity_fit": 4.9,
+          "pillar_alignment": 4.9,
+          "evidence_strength": 5
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "wire-readonly-web-search-for-evolve-scout",
+        "veto": false,
+        "critique": "The systemic gap is real. `nl -ba src/evolve.ts | sed -n '1170,1245p'` showed `web` only reaching prompt construction, while `nl -ba src/factory/drivers/index.ts | sed -n '190,355p'` showed Claude readonly limited to `Read,Glob,Grep` and Codex retaining `-s read-only`. However, the cross-driver solution is not proven: nothing demonstrates that Antigravity interprets the invented `SDD_ALLOW_WEB_SEARCH` variable, and the proposed Codex `web_search=\"live\"` configuration is unsupported by cited evidence. Implement this as a capability verified independently per driver, initially enabling only proven drivers; preserve the fail-fast `--web`/`--offline` validation and Advocate-only invariant. Audit note: `sed -n '1,240p' .claude/worker.md` returned `No such file or directory`; only data-product-specific worker files were found.",
+        "scores": {
+          "real_impact": 4.4,
+          "novelty_vs_codebase": 4.4,
+          "simplicity_fit": 3.2,
+          "pillar_alignment": 4.5,
+          "evidence_strength": 4.1
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.6,
+        "novelty_vs_codebase": 4.5,
+        "simplicity_fit": 3.9,
+        "pillar_alignment": 4.7,
+        "evidence_strength": 4.5
+      },
+      "totalScore": 22.2,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Deterministic evolve inbox CLI (add, list, archive) with URL Canonicalization, Deduplication & Secret Scanning",
+        "slug": "evolve-inbox-capture-and-dedup-cli",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "`improvements/sources.yaml:3-4` and `improvements/README.md:57,70` prescribe dropping X.com threads, links, and notes into `improvements/inbox/` as the legal, zero-cost way to capture X.com ideas without x.ai/Grok or anti-bot scraping. Yet `src/cli.ts:1138-1301` provides no `evolve inbox` subcommand at all: users must hand-author numbered Markdown files, manually avoid duplicating the same X/blog URL (with `twitter.com` vs `x.com` and `?s=20&t=...` tracking params), and manually delete processed files. Worse, `gatherExternalEvidence()` (`src/evolve.ts:455-466`) blindly re-ingests EVERY file in `improvements/inbox/` on every subsequent `evolve scout` run with no `archived`/`processed` lifecycle and no secret scan on pasted notes.",
+        "evidence": "Verified in `src/cli.ts:1138-1301` (`evolve` only handles `list`, `show`, `reject`, `scout`, `from-run`, `apply`), `src/evolve.ts:455-466` (unconditionally reads all files in `improvements/inbox/` with no frontmatter status check), and `src/secret-scanner.ts:69` (`scanContentForSecrets()` already exists and can be reused with zero new dependencies). Directly addresses Design Space item #3 in `improvements/inbox/003-external-search-without-xai.md`.",
+        "sources": [
+          "improvements/inbox/003-external-search-without-xai.md",
+          "improvements/README.md",
+          "improvements/sources.yaml"
+        ],
+        "design": "Add a zero-dep, 100% deterministic `evolve inbox` module (`src/evolve-inbox.ts`) wired into `src/cli.ts` and `src/evolve.ts`:\n1. **URL Canonicalization & Content Fingerprinting**:\n   - `canonicalizeInboxUrl(rawUrl)`: Validates `http:`/`https:` scheme, normalizes `twitter.com`, `mobile.twitter.com`, and `mobile.x.com` to `x.com`, lowercases hostname, removes tracking query parameters (`utm_*`, `s`, `t`, `ref`, `fbclid`, `igshid`), and strips trailing slashes.\n   - Computes deterministic `content_sha256` over normalized body text.\n2. **CLI Subcommands (`bun run evolve inbox ...`)**:\n   - `add --title \"<title>\" [--url \"<url>\"] [--text \"<note>\" | --file <path> | --stdin] [--tags \"harness,evals\"]`: Enables 1-command X.com/article capture (e.g., `pbpaste | bun run evolve inbox add --url https://x.com/... --title \"...\" --stdin`). Before writing, runs `scanContentForSecrets()` (`src/secret-scanner.ts:69`) and blocks any paste containing leaked API keys/tokens/private keys. Checks existing `improvements/inbox/*.md` and `improvements/inbox/archive/*.md` for matching `canonical_url` or `content_sha256` to reject duplicate drops cleanly (returning the existing path). Assigns the next zero-padded sequence filename (`NNN-<slug>.md`) with structured YAML frontmatter (`id`, `title`, `source_url`, `canonical_url`, `content_sha256`, `tags`, `captured_at`, `status: pending`).\n   - `list [--all]`: Prints pending (and with `--all`, archived) inbox items with ID, status, title, canonical URL, and tags.\n   - `archive <id|slug|filename>`: Sets frontmatter `status: archived` + `archived_at` and moves the file into `improvements/inbox/archive/` so completed/old briefs stop consuming Advocate tokens on future runs.\n3. **Lifecycle-Aware `gatherExternalEvidence()` (`src/evolve.ts:455-466`)**:\n   - Parse YAML frontmatter on `improvements/inbox/*.md` and skip items with `status: archived` or `status: processed`, while remaining 100% backward-compatible with plain Markdown files lacking frontmatter (treated as `pending`).",
+        "files_to_touch": [
+          "src/evolve-inbox.ts",
+          "src/evolve.ts",
+          "src/cli.ts",
+          "tests/evolve-inbox.test.ts",
+          "tests/evolve-arena.test.ts"
+        ],
+        "acceptance_criteria": [
+          "`canonicalizeInboxUrl()` normalizes `twitter.com`/`mobile.x.com` to `x.com`, strips tracking query parameters (`s`, `t`, `utm_*`), and rejects non-`http(s)` URLs.",
+          "`addInboxItem()` supports `--text`, `--file`, and `--stdin`, writes numbered `improvements/inbox/NNN-<slug>.md` with YAML frontmatter, and blocks duplicates matching `canonical_url` or `content_sha256` across both `inbox/` and `inbox/archive/`.",
+          "`addInboxItem()` runs `scanContentForSecrets()` from `src/secret-scanner.ts` before writing and refuses pastes containing detected secrets without creating a file.",
+          "`archiveInboxItem()` updates frontmatter to `status: archived` and moves the file to `improvements/inbox/archive/`; `gatherExternalEvidence()` skips archived/processed items while still reading plain frontmatter-less Markdown drops.",
+          "`bun run evolve inbox add|list|archive` works 100% offline at `$0.00` with zero external npm dependencies."
+        ],
+        "test_plan": [
+          "Unit tests in `tests/evolve-inbox.test.ts` covering URL canonicalization (`twitter.com` -> `x.com`, tracking param stripping, invalid scheme rejection), sequence numbering, duplicate detection by canonical URL and by content hash (including against archived items), secret-scanner rejection on pasted API keys, and `list`/`archive` lifecycle transitions.",
+          "Integration test in `tests/evolve-arena.test.ts` verifying `gatherExternalEvidence()` includes `status: pending` and plain Markdown inbox files while excluding archived/processed items."
+        ],
+        "doc_updates": [
+          "improvements/README.md (document `bun run evolve inbox add|list|archive` and the zero-cost `pbpaste | bun run evolve inbox add` workflow for X.com threads)",
+          "docs/07-developer-customization-guide.md (add `evolve inbox` CLI reference)"
+        ],
+        "scores": {
+          "real_impact": 4.4,
+          "novelty_vs_codebase": 4.7,
+          "simplicity_fit": 4.8,
+          "pillar_alignment": 4.9,
+          "evidence_strength": 4.6
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "evolve-inbox-capture-and-dedup-cli",
+        "veto": false,
+        "critique": "`nl -ba src/cli.ts | sed -n '1125,1310p'` showed no `evolve inbox` action, and `nl -ba src/evolve.ts | sed -n '446,532p'` showed every top-level inbox file being reread. Reusing `scanContentForSecrets()` is supported by `src/secret-scanner.ts`. This is a coherent offline framework feature, but its impact is workflow convenience rather than a critical harness failure. Simplify the lifecycle: moving an item into `archive/` already excludes it because the current collector ignores directories, so rewriting frontmatter during archive is redundant. Specify atomic sequence allocation, frontmatter escaping, stdin/file mutual exclusion, and whether URL-only captures contain enough evidence to be useful.",
+        "scores": {
+          "real_impact": 3.3,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 4,
+          "pillar_alignment": 4.5,
+          "evidence_strength": 4.2
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3.7,
+        "novelty_vs_codebase": 4.3,
+        "simplicity_fit": 4.3,
+        "pillar_alignment": 4.7,
+        "evidence_strength": 4.4
+      },
+      "totalScore": 21.4,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Structured Feed Ingestion: `kind: github_releases` and `kind: rss` Sources with ETag Caching",
+        "slug": "structured-feed-ingestion-etag-cache",
+        "scope": "framework",
+        "layer": "harness",
+        "problem": "All five `kind: github` entries in `improvements/sources.yaml` fetch the same static `README.md` on every scout run. This is low-signal: READMEs rarely change, but GitHub release notes and changelog entries contain high-signal, timestamped evidence of new capabilities. Similarly, official AI lab engineering blogs (Anthropic, Simon Willison, etc.) publish via RSS/Atom with structured metadata (title, pubDate, summary) that is far more compact and actionable than raw HTML. There is no caching: every offline guard is an ad-hoc try/catch with no cache fallback, so cold-start and rate-limited runs lose all remote evidence silently.",
+        "evidence": "Observed in `src/evolve.ts:483-508`: `gatherExternalEvidence()` fetches only `README.md` for `kind: github`; `kind: url` sources are passed as inert strings (line 511-518) with no fetch attempt. GitHub's public release Atom feed (`https://github.com/{owner}/{repo}/releases.atom`) is unauthenticated, free, and returns structured XML with `<entry>` tags containing title, updated, and summary — parseable with Bun's native DOMParser or simple regex in <30 lines. Hacker News Algolia API (`https://hn.algolia.com/api/v1/search?tags=story&query=...&numericFilters=points>50`) returns JSON with no auth. ETag-based HTTP caching is a standard browser primitive available in Bun's native fetch.",
+        "sources": [
+          "improvements/inbox/003-external-search-without-xai.md",
+          "improvements/sources.yaml",
+          "src/evolve.ts"
+        ],
+        "design": "1. Extend `CuratedSourceEntry` in `src/evolve.ts` or `src/types.ts` with `kind: 'github_releases' | 'rss'` and optional `max_items?: number` and `min_points?: number` (for HN). 2. Add a `.sdd/cache/` directory (gitignored) for ETag + body cache. Cache key = sha256 hex of URL (using Bun's `crypto.subtle`). Cache entry = `{ etag: string, body: string, fetchedAt: number }` as JSON. On fetch, send `If-None-Match` header; on 304, return cached body; on 200, store new ETag and body; on network error, return cached body if available (graceful offline). 3. For `kind: github_releases`: fetch `https://github.com/{repo}/releases.atom`, parse `<entry>` tags extracting `<title>`, `<updated>`, `<summary>` or `<content>` (strip HTML tags via simple regex), limit to `max_items ?? 5` entries, truncate each to 600 chars. 4. For `kind: rss`: same parse pattern for standard RSS 2.0 `<item>` elements. 5. For `kind: github`, replace README fetch with the same ETag cache wrapper. 6. All untrusted content sanitized: strip `<`, `>`, `<?claude`, `<system`, instruction-looking prefixes before passing to Advocate prompt.",
+        "files_to_touch": [
+          "src/evolve.ts",
+          "src/types.ts",
+          "improvements/sources.yaml"
+        ],
+        "acceptance_criteria": [
+          "`kind: github_releases` entries in sources.yaml fetch the GitHub releases Atom feed and return up to max_items structured entries with title, date, and summary",
+          "`kind: rss` entries fetch and parse standard RSS/Atom feeds and return structured excerpts",
+          "ETag caching under .sdd/cache/ avoids re-fetching unchanged feeds on consecutive scout runs",
+          "Network errors fall back to cached body; complete offline (--offline flag) skips fetch and returns cached body or empty string",
+          "Fetched content is sanitized before inclusion in Advocate prompt (no raw HTML, no prompt-injection markers)",
+          "Existing kind: github README fetch also uses ETag cache",
+          "bun run check:all and bun run secrets:check pass"
+        ],
+        "test_plan": [
+          "Unit tests in tests/evolve.test.ts: mock fetch to return a sample releases.atom payload, assert gatherExternalEvidence() returns structured excerpts with correct item count and truncation",
+          "Test ETag round-trip: first fetch returns 200 with ETag header, second fetch sends If-None-Match and receives 304, assert body comes from cache",
+          "Test graceful degradation: fetch throws network error, assert cached body returned",
+          "Test untrusted-content sanitization: inject a <?claude ... ?> marker into mock feed body, assert it is stripped from excerpt",
+          "Test --offline flag: assert no fetch calls are made and cache is consulted"
+        ],
+        "doc_updates": [
+          "Update improvements/README.md with new kind: github_releases and kind: rss source examples",
+          "Add a new entry to improvements/sources.yaml showing github_releases for poteto/noodle and an rss example for simonwillison.net/atom/everything/",
+          "Document .sdd/cache/ in .gitignore and in docs/ developer guide"
+        ],
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 4
+        },
+        "proposed_by": "claude-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "structured-feed-ingestion-etag-cache",
+        "veto": false,
+        "critique": "This is a more proportionate version of the structured-feed idea. The observed code supports it: `nl -ba src/evolve.ts | sed -n '446,532p'` showed GitHub sources always requesting `HEAD/README.md`, URL sources remaining inert, and no cache. Still, ETag revalidation does not avoid network requests on consecutive runs without a TTL, and the claim that XML is safely parseable with DOMParser or under 30 lines of regex is not established. The sanitizer blacklist is too shallow and there is no total evidence budget. Proceed only with fixture-driven Atom/RSS parsing, atomic cache writes, explicit TTL/revalidation semantics, bounded aggregate output, and untrusted-data framing; do not claim prompt-injection prevention.",
+        "scores": {
+          "real_impact": 3.7,
+          "novelty_vs_codebase": 4.2,
+          "simplicity_fit": 3.2,
+          "pillar_alignment": 4.2,
+          "evidence_strength": 3.4
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3.8,
+        "novelty_vs_codebase": 4.5,
+        "simplicity_fit": 3.5,
+        "pillar_alignment": 4.5,
+        "evidence_strength": 3.6
+      },
+      "totalScore": 19.9,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Zero-Dep Structured Feeds (rss, github_releases, hn_algolia) with ETag Cache, Delta Dedup & Prompt-Injection Framing",
+        "slug": "structured-external-feeds-etag-cache-and-sanitization",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "`gatherExternalEvidence()` (`src/evolve.ts:446-527`) only fetches static GitHub `README.md` files (`kind: github`), local files (`kind: local`), and `improvements/inbox/*`, while all `kind: url` entries in `improvements/sources.yaml:38-48` are left unfetched as inert placeholder text (`src/evolve.ts:511-518`). Re-reading unchanged `README.md` files on every `evolve scout` run misses actual new releases/changelogs in curated repos (`poteto/noodle`, `obra/superpowers`, `anthropics/skills`), has zero ETag/TTL caching or cross-run seen-item deduplication, enforces no total character budget across sources, and interpolates untrusted external text directly into the Advocate prompt (`src/evolve.ts:1214`) with no prompt-injection sanitization or untrusted-data boundary.",
+        "evidence": "Verified in `src/evolve.ts:125-133` (`CuratedSourceEntry.kind` only supports `github | url | local`), `src/evolve.ts:483-518` (fetches only `raw.githubusercontent.com/<repo>/HEAD/README.md`, leaves `kind: url` unfetched, zero cache/dedup), `src/evolve.ts:1210-1215` (raw prompt interpolation with no untrusted-evidence wrapper or total char cap), `.gitignore:22-23` (`.sdd/cache/` is already gitignored), and `src/skill-scout.ts:196-242` (proves existing prompt-injection regex rules already exist in the codebase for skill scanning but are not applied to external scout evidence). Directly addresses Gaps #1 and Design Space items #2 and #4 in `improvements/inbox/003-external-search-without-xai.md`.",
+        "sources": [
+          "improvements/inbox/003-external-search-without-xai.md",
+          "improvements/sources.yaml",
+          "src/skill-scout.ts"
+        ],
+        "design": "Extract external source fetching, caching, deduplication, and untrusted-content sanitization into a dedicated zero-dep module `src/evolve-sources.ts` invoked by `gatherExternalEvidence()` in `src/evolve.ts` (using only Bun's native `fetch`, `node:crypto`, and `node:fs`, with injectable `fetchImpl` for deterministic offline tests):\n1. **Three Sanctioned Free Structured Source Kinds** (zero scraping, zero API keys, zero anti-bot/CAPTCHA circumvention; backward-compatible with `github`, `url`, `local`):\n   - `kind: \"rss\"`: Zero-dep RSS 2.0 (`<item>`) and Atom (`<entry>`) XML parser extracting `title`, `link`, `published/updated`, and stripped text `summary` (CDATA + entity decoding, configurable `max_items` default `5`).\n   - `kind: \"github_releases\"`: Fetches GitHub's free public `https://github.com/<owner>/<repo>/releases.atom` Atom feed (zero auth required, avoids unauthenticated REST rate limits) to surface *new releases and changelogs* of curated repos instead of static `README.md` files.\n   - `kind: \"hn_algolia\"`: Queries the free public Hacker News Algolia API (`https://hn.algolia.com/api/v1/search_by_date`) with `query`, `min_points` (default `50`), `max_age_days` (default `30`), and `max_items` (default `8`) to capture high-signal AI engineering posts, linked repos, and discussions without paid keys.\n2. **ETag/TTL Caching & Cross-Run Delta Deduplication** under `.sdd/cache/evolve/` (already gitignored in `.gitignore:22`):\n   - `http-cache.json`: Stores `{ etag, lastModified, fetchedAt, ttlMs, body }` keyed by source `id` (default 6h TTL; sends conditional `If-None-Match` / `If-Modified-Since` on expiry and handles `304 Not Modified`; `--no-cache` forces refresh).\n   - `seen-items.json`: Persists `sha256(sourceId + canonicalItemIdOrUrl)` fingerprints after scout runs so subsequent runs surface only unseen `[NEW]` delta items instead of burning tokens on previously evaluated items. `--offline` makes zero network calls and remains 100% deterministic at `$0.00`.\n3. **Untrusted-Evidence Sanitization & Total Token Budget**:\n   - `sanitizeUntrustedEvidence(raw, maxChars)`: Strips HTML tags, HTML/XML comments (`<!-- ... -->`), zero-width/bidi control characters, and delimiter-spoofing tags (`</untrusted_external_evidence>`, `<system>`); checks lines against prompt-injection patterns shared with `src/skill-scout.ts` (`prompt-injection-override`, `governance-gate-bypass`, `secret-exfiltration`) and redacts flagged lines to `[REDACTED_INJECTION_SIGNAL]` with a logged warning count.\n   - Wraps all external source excerpts in `<untrusted_external_evidence>` ... `</untrusted_external_evidence>` with an explicit non-instruction framing header and enforces a hard total external-evidence cap (`maxTotalChars`, default `24_000`; per-source cap `3_500`).\n4. **Curated `improvements/sources.yaml` Refresh**: Add `github_releases` entries for `poteto/noodle`, `obra/superpowers`, and `anthropics/skills`, plus a curated `hn_algolia` agentic-harness query while keeping existing entries intact.",
+        "files_to_touch": [
+          "src/evolve-sources.ts",
+          "src/evolve.ts",
+          "src/skill-scout.ts",
+          "src/cli.ts",
+          "improvements/sources.yaml",
+          "tests/evolve-sources.test.ts",
+          "tests/evolve-arena.test.ts"
+        ],
+        "acceptance_criteria": [
+          "`src/evolve-sources.ts` uses zero external npm dependencies and cleanly parses RSS 2.0, Atom (`github_releases` / `rss`), and Hacker News Algolia JSON responses via injectable `fetchImpl`.",
+          "HTTP responses cache under `.sdd/cache/evolve/http-cache.json` with TTL and conditional `If-None-Match` / `304 Not Modified` handling; `--no-cache` bypasses the cache; `--offline` makes zero network calls.",
+          "Seen-item fingerprints in `.sdd/cache/evolve/seen-items.json` filter out already-scouted items on subsequent runs so only new delta items enter the Advocate prompt.",
+          "`sanitizeUntrustedEvidence()` strips HTML/hidden comments/bidi control chars, redacts prompt-injection override lines (sharing rules with `src/skill-scout.ts`), wraps external text in `<untrusted_external_evidence>` tags, and enforces the total character budget (`24_000` default).",
+          "Existing `github`, `url`, and `local` entries in `improvements/sources.yaml` remain 100% backward-compatible, and network errors degrade gracefully without aborting `evolve scout`."
+        ],
+        "test_plan": [
+          "Unit tests in `tests/evolve-sources.test.ts` using mock `fetchImpl` covering RSS 2.0 parsing, Atom/`github_releases` parsing, `hn_algolia` filtering (`min_points`, `max_age_days`, `max_items`), graceful HTTP error/timeout fallback, and zero-fetch guarantee in `--offline` mode.",
+          "Cache & dedup tests verifying TTL hit (0 fetches), expired ETag `304 Not Modified` reuse, `--no-cache` bypass, and cross-run `seen-items.json` delta filtering.",
+          "Security & budget tests verifying HTML/comment/bidi stripping, prompt-injection line redaction (`ignore previous instructions`), delimiter-escape neutralization (`</untrusted_external_evidence>`), and strict total character budget enforcement."
+        ],
+        "doc_updates": [
+          "improvements/README.md (document `rss`, `github_releases`, `hn_algolia` source kinds, `.sdd/cache/evolve/` caching, `--no-cache`, and untrusted-evidence sanitization)",
+          "docs/07-developer-customization-guide.md (document `improvements/sources.yaml` schema and cache/budget knobs)"
+        ],
+        "scores": {
+          "real_impact": 4.9,
+          "novelty_vs_codebase": 4.8,
+          "simplicity_fit": 4.2,
+          "pillar_alignment": 4.9,
+          "evidence_strength": 4.7
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "structured-external-feeds-etag-cache-and-sanitization",
+        "veto": true,
+        "veto_reason": "excessive_complexity",
+        "critique": "`nl -ba src/evolve.ts | sed -n '446,532p'` confirms inert URL entries, repeated README fetches, and raw inbox ingestion, so the underlying gaps are legitimate. The proposal nevertheless combines three new providers, a custom RSS/Atom parser, HTTP caching, persistent seen-state, delta semantics, CLI flags, shared security-rule refactoring, sanitization, budgeting, and source migration in one change. Persistent dedup also lacks commit semantics: marking items seen before a successful Arena outcome can permanently suppress unevaluated evidence. Regex redaction cannot justify a claim of prompt-injection prevention. Split this into bounded untrusted-data framing and budgets first, then one structured-feed type with atomic cache behavior; defer HN and cross-run seen-state until their lifecycle is specified.",
+        "scores": {
+          "real_impact": 4.1,
+          "novelty_vs_codebase": 4.5,
+          "simplicity_fit": 1.4,
+          "pillar_alignment": 3.2,
+          "evidence_strength": 3.7
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.4,
+        "novelty_vs_codebase": 4.6,
+        "simplicity_fit": 2.5,
+        "pillar_alignment": 3.9,
+        "evidence_strength": 4.1
+      },
+      "totalScore": 19.5,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [excessive_complexity]: `nl -ba src/evolve.ts | sed -n '446,532p'` confirms inert URL entries, repeated README fetches, and raw inbox ingestion, so the underlying gaps are legitimate. The proposal nevertheless combines three new providers, a custom RSS/Atom parser, HTTP caching, persistent seen-state, delta semantics, CLI flags, shared security-rule refactoring, sanitization, budgeting, and source migration in one change. Persistent dedup also lacks commit semantics: marking items seen before a successful Arena outcome can permanently suppress unevaluated evidence. Regex redaction cannot justify a claim of prompt-injection prevention. Split this into bounded untrusted-data framing and budgets first, then one structured-feed type with atomic cache behavior; defer HN and cross-run seen-state until their lifecycle is specified."
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Fix Broken --web Flag: Thread WebSearch/WebFetch into Advocate Tool Allowlist",
+        "slug": "fix-web-flag-advocate-websearch",
+        "scope": "framework",
+        "layer": "harness",
+        "problem": "The --web CLI flag in `bun run evolve scout --web` advertises 'Live Web Search Requested: YES' in the Advocate prompt, but `runAdversarialArena()` always dispatches the Advocate with `accessMode: 'readonly'`, which restricts `ClaudeCliDriver` to `['Read','Glob','Grep']` — no `WebSearch` or `WebFetch`. The flag is a silent no-op today. The same gap exists for `antigravity-cli` which has its own web capabilities. Meanwhile, the Skeptic is intentionally repo-only and must remain `readonly`. The result: users who pass `--web` get zero additional evidence despite the prompt implying otherwise.",
+        "evidence": "Directly observed in source: `src/evolve.ts:701` sets `accessMode: 'readonly'` on `advocateBrief` unconditionally; `src/factory/drivers/index.ts:215-218` maps `readonly` → `['Read','Glob','Grep']` with no branch for web tools. `improvements/inbox/003-external-search-without-xai.md` documents the broken flag with exact line references and confirms `ClaudeCliDriver` excludes `WebSearch`/`WebFetch` from the readonly allowlist.",
+        "sources": [
+          "improvements/inbox/003-external-search-without-xai.md",
+          "src/evolve.ts",
+          "src/factory/drivers/index.ts"
+        ],
+        "design": "1. Add an optional `webSearch?: boolean` field to `WorkerBrief` in `src/types.ts`. 2. In `runAdversarialArena()` (`src/evolve.ts`), set `webSearch: true` on `advocateBrief` when `opts.flow === 'external-scout'` and the arena is invoked from `runEvolutionScout()` with `opts.web === true`. Do NOT set it on the `skepticBrief` — Skeptic stays repo-only. 3. In `ClaudeCliDriver.dispatch()` (`src/factory/drivers/index.ts`), when `mode === 'readonly' && brief.webSearch`, append `'WebSearch','WebFetch'` to `baseTools`. This is additive and safe: readonly still blocks file writes, but lets the Advocate CLI call its native web tools. No new driver needed — `antigravity-cli` can get a matching branch in its driver. No external npm deps required.",
+        "files_to_touch": [
+          "src/types.ts",
+          "src/evolve.ts",
+          "src/factory/drivers/index.ts"
+        ],
+        "acceptance_criteria": [
+          "`bun run evolve scout --web` causes the ClaudeCliDriver to include WebSearch and WebFetch in its --allowedTools list for the Advocate role",
+          "The Skeptic role never receives webSearch=true regardless of --web flag",
+          "`bun run evolve scout` (no --web) leaves Advocate at Read,Glob,Grep as before",
+          "Existing tests pass; a new unit test asserts the tool list difference"
+        ],
+        "test_plan": [
+          "Unit test in tests/evolve.test.ts: mock ClaudeCliDriver.dispatch, call runAdversarialArena with webSearch=true on advocateBrief, assert allowedTools includes WebSearch and WebFetch",
+          "Assert Skeptic brief never has webSearch=true even when opts.web=true",
+          "Run bun run check:all and bun run secrets:check"
+        ],
+        "doc_updates": [
+          "Update CLI help text in src/cli.ts --web flag description to reflect the now-functional behavior",
+          "Update improvements/README.md to document that --web enables live Advocate web search while Skeptic stays offline"
+        ],
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 5,
+          "pillar_alignment": 4,
+          "evidence_strength": 5
+        },
+        "proposed_by": "claude-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "fix-web-flag-advocate-websearch",
+        "veto": false,
+        "critique": "The Claude-specific diagnosis is concrete, but this is a semantic duplicate of `wire-readonly-web-search-for-evolve-scout` in the same candidate pool and is materially less complete. `rg -n \"interface WorkerBrief|type WorkerBrief|WorkerBrief\" src/types.ts src/factory/types.ts` showed `WorkerBrief` is defined in `src/factory/types.ts:21`, not `src/types.ts` as proposed. It also omits the required arena option threading, `--web`/`--offline` conflict handling, post-run invariants, and a concrete Antigravity mechanism. If retained, merge its narrower Claude allowlist change into the stronger capability proposal instead of producing a competing spec.",
+        "scores": {
+          "real_impact": 3.2,
+          "novelty_vs_codebase": 2,
+          "simplicity_fit": 3.7,
+          "pillar_alignment": 4,
+          "evidence_strength": 3.8
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3.5,
+        "novelty_vs_codebase": 2.8,
+        "simplicity_fit": 4.2,
+        "pillar_alignment": 4,
+        "evidence_strength": 4.3
+      },
+      "totalScore": 18.8,
+      "passed": false,
+      "rejectReasons": [
+        "Arena score 18.8/25 below threshold 19/25",
+        "Novelty score 2.8/5 below minimum 3/5 (likely overlaps existing codebase)"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "`evolve inbox add <url|file>` CLI Subcommand for Deduplicating URL-to-Inbox Import",
+        "slug": "evolve-inbox-add-url-import",
+        "scope": "framework",
+        "layer": "harness",
+        "problem": "The `improvements/inbox/` drop workflow is the only sanctioned zero-cost path for capturing X.com threads, blog posts, and HN discussions as evidence. But it requires manual copy-paste: open page, select text, save as .md, name the file, prepend metadata. This friction means high-signal content goes unrecorded. There is no deduplication: the same URL can be imported multiple times across scout runs producing redundant arena context. There is no untrusted-content quarantine: users who paste raw HTML or LLM-looking text bypass sanitization. The inbox brief explicitly names this as the preferred zero-cost X.com strategy.",
+        "evidence": "`improvements/inbox/003-external-search-without-xai.md` section 3 names 'an effortless bun run evolve inbox workflow (importing URLs/Markdown/PDF text extracts with deduplication & source metadata)' as the primary zero-cost X.com signal strategy. The current `gatherExternalEvidence()` reads inbox files as raw utf8 strings with no metadata, no deduplication, and no sanitization. The CLI (`src/cli.ts`) has no `inbox` subcommand.",
+        "sources": [
+          "improvements/inbox/003-external-search-without-xai.md",
+          "src/cli.ts",
+          "src/evolve.ts"
+        ],
+        "design": "1. Add `evolve inbox add <url-or-file> [--title 'optional title']` as a new CLI subcommand in `src/cli.ts`. 2. If the argument is a URL: fetch with Bun's native fetch (6s timeout, same pattern as existing GitHub fetch), strip HTML tags via regex (`/<[^>]*>/g`), strip prompt-injection markers (`/<?claude[^?]*?>/g`, `/<system[^>]*>/g`), truncate to 6000 chars. If the argument is a local file path: read as utf8. 3. Compute a stable ID: `sha256hex(url-or-path).slice(0,8)`. Check if any existing inbox file contains `source-url: <same-url>` frontmatter — if yes, print 'Already imported, skipping' and exit 0. 4. Write `improvements/inbox/<YYYYMMDD>-<id>-<slug>.md` with YAML frontmatter: `source-url`, `source-type` (url|file), `imported-at` (ISO date), `title`. Body = sanitized plain text. 5. No external deps: Bun fetch + crypto.subtle for sha256. 6. `gatherExternalEvidence()` already reads all inbox .md files; the new files are automatically picked up on the next scout run.",
+        "files_to_touch": [
+          "src/cli.ts",
+          "src/evolve.ts"
+        ],
+        "acceptance_criteria": [
+          "`bun run evolve inbox add https://example.com/post` fetches the URL, sanitizes HTML, and writes a dated .md file into improvements/inbox/ with source-url frontmatter",
+          "`bun run evolve inbox add improvements/inbox/my-note.md` imports a local file similarly",
+          "Re-running the same URL returns 'Already imported, skipping' without creating a duplicate file",
+          "HTML tags and prompt-injection markers are stripped from imported content before writing",
+          "Network failure prints a clear error and exits non-zero without writing a partial file",
+          "bun run check:all and bun run secrets:check pass"
+        ],
+        "test_plan": [
+          "Unit test: mock fetch returning HTML with <script> tags and a <?claude ?> marker, assert written file contains neither",
+          "Deduplication test: call importInboxUrl() twice with same URL, assert second call returns 'skipped' and no new file created",
+          "Local file import test: pass a local .md path, assert contents appear in output file with correct frontmatter",
+          "Timeout test: mock fetch to hang, assert AbortController fires at 6s and exits non-zero",
+          "Integration: bun run evolve inbox add <public url> in CI smoke test"
+        ],
+        "doc_updates": [
+          "Update improvements/README.md with the evolve inbox add workflow and example commands",
+          "Update CLI help output for the new inbox subcommand",
+          "Add a note to improvements/sources.yaml header about using evolve inbox add for X.com threads"
+        ],
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 4,
+          "evidence_strength": 4
+        },
+        "proposed_by": "claude-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "evolve-inbox-add-url-import",
+        "veto": true,
+        "veto_reason": "violates_pillars",
+        "critique": "The missing inbox CLI is real, but this design undermines the stated safety and reliability constraints. It fetches arbitrary URLs despite offering no evidence that X.com content is accessible without the brittle scraping explicitly rejected by the investigation brief. Stripping tags with `/<[^>]*>/g` leaves script/style contents and natural-language prompt injections intact; removing two marker forms is not an untrusted-content boundary. It also lacks URL canonicalization, secret scanning, content-hash deduplication, archive lifecycle, and safe HTML parsing. `nl -ba src/skill-scout.ts | sed -n '185,250p'` showed substantially broader existing safety rules that this design bypasses. Prefer the paste/file-based capture candidate and treat a URL as provenance metadata unless a sanctioned structured source adapter exists.",
+        "scores": {
+          "real_impact": 2.8,
+          "novelty_vs_codebase": 3.4,
+          "simplicity_fit": 3,
+          "pillar_alignment": 1.4,
+          "evidence_strength": 2.5
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3.3,
+        "novelty_vs_codebase": 4,
+        "simplicity_fit": 3.4,
+        "pillar_alignment": 2.4,
+        "evidence_strength": 3.1
+      },
+      "totalScore": 16.2,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [violates_pillars]: The missing inbox CLI is real, but this design undermines the stated safety and reliability constraints. It fetches arbitrary URLs despite offering no evidence that X.com content is accessible without the brittle scraping explicitly rejected by the investigation brief. Stripping tags with `/<[^>]*>/g` leaves script/style contents and natural-language prompt injections intact; removing two marker forms is not an untrusted-content boundary. It also lacks URL canonicalization, secret scanning, content-hash deduplication, archive lifecycle, and safe HTML parsing. `nl -ba src/skill-scout.ts | sed -n '185,250p'` showed substantially broader existing safety rules that this design bypasses. Prefer the paste/file-based capture candidate and treat a URL as provenance metadata unless a sanctioned structured source adapter exists.",
+        "Arena score 16.2/25 below threshold 19/25",
+        "Pillar alignment 2.4/5 below minimum 3/5"
+      ]
+    }
+  ]
+}

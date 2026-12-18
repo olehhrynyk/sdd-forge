@@ -11,6 +11,11 @@ import {
   verifyProductSkillsLock,
 } from "./skill-scout.ts";
 import {
+  addInboxItem,
+  archiveInboxItem,
+  listInboxItems,
+} from "./evolve-inbox.ts";
+import {
   applyImprovementSpec,
   findFrameworkRoot,
   listImprovementSpecs,
@@ -149,7 +154,7 @@ Usage:
   bun src/cli.ts factory status [--initiative <id>] [--autonomous] [--review-phases] [--qa-mode <direct|human|agent-then-human>] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
-  bun src/cli.ts evolve [scout [--web] [--offline] [--driver <id>] [--skeptic-driver <id>] [--apply] | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | list | show <IMP-XXX> | apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-XXX> --reason "<why>"] [--root <dir>]
+  bun src/cli.ts evolve [scout [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--apply] | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | list | show <IMP-XXX> | apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-XXX> --reason "<why>"] [--root <dir>]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
   bun src/cli.ts estimate [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--root <dir>]
   bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
@@ -1138,6 +1143,66 @@ async function main() {
   if (command === "evolve") {
     const action = subcommand ?? "list";
     const fwRoot = findFrameworkRoot(rootDir);
+
+    if (action === "inbox") {
+      const inboxAction = positionals[2] ?? "list";
+      if (inboxAction === "list") {
+        const items = listInboxItems(fwRoot, { includeArchived: Boolean(flags.all) });
+        if (items.length === 0) {
+          console.log(
+            "No pending inbox items in improvements/inbox/. Add one with: bun run evolve inbox add --title \"...\" --url \"https://x.com/...\" --text \"...\"",
+          );
+          return;
+        }
+        console.log(`Evolution Inbox (${items.length} item(s)):`);
+        for (const it of items) {
+          const urlPart = it.canonicalUrl ? ` | ${it.canonicalUrl}` : "";
+          const tagPart = it.tags.length > 0 ? ` [${it.tags.join(",")}]` : "";
+          console.log(`  - ${it.id} [${it.status}] ${it.title}${tagPart}${urlPart} (${it.relPath})`);
+        }
+        return;
+      }
+
+      if (inboxAction === "add") {
+        const title = typeof flags.title === "string" ? flags.title : "";
+        const url = typeof flags.url === "string" ? flags.url : undefined;
+        const text = typeof flags.text === "string" ? flags.text : undefined;
+        const filePath = typeof flags.file === "string" ? flags.file : undefined;
+        const tags =
+          typeof flags.tags === "string"
+            ? flags.tags.split(",").map((t) => t.trim()).filter(Boolean)
+            : undefined;
+        let stdinText: string | undefined;
+        if (flags.stdin) {
+          stdinText = await new Response(Bun.stdin.stream()).text();
+        }
+        const res = addInboxItem(fwRoot, { title, url, text, filePath, stdinText, tags });
+        if (!res.created && res.duplicateOf) {
+          console.log(
+            `Duplicate inbox item skipped (matches ${res.duplicateOf.relPath} [${res.duplicateOf.status}]).`,
+          );
+          return;
+        }
+        console.log(`Captured inbox item ${res.item.id}: ${res.item.relPath}`);
+        if (res.item.canonicalUrl) console.log(`  Canonical URL : ${res.item.canonicalUrl}`);
+        if (res.warning) console.warn(`  Note          : ${res.warning}`);
+        return;
+      }
+
+      if (inboxAction === "archive") {
+        const target = positionals[3];
+        if (!target) {
+          console.error("Usage: bun src/cli.ts evolve inbox archive <id|slug|filename>");
+          process.exit(1);
+        }
+        const archived = archiveInboxItem(fwRoot, target);
+        console.log(`Archived inbox item ${archived.id} -> ${archived.relPath}`);
+        return;
+      }
+
+      console.error("Usage: bun src/cli.ts evolve inbox [list [--all] | add --title \"...\" [--url <url>] [--text <t> | --file <f> | --stdin] [--tags a,b] | archive <id|slug>]");
+      process.exit(1);
+    }
 
     if (action === "list") {
       const specs = listImprovementSpecs(fwRoot);
