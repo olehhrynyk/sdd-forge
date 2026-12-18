@@ -20,6 +20,16 @@
             "items": { "type": "string" }
           },
           "command": { "type": "string" },
+          "args": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "env": {
+            "type": "object",
+            "description": "Environment variables forwarded to MCP/CLI processes. Use non-secret endpoints/DB/schema names and ${ENV_VAR} placeholders for secrets (never commit raw secrets).",
+            "additionalProperties": { "type": "string" }
+          },
+          "server_name": { "type": "string" },
           "mcp_server": { "type": "string" },
           "mcp_tool": { "type": "string" },
           "read_only": { "type": "boolean", "default": false },

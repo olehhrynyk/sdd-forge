@@ -13,6 +13,7 @@ import {
 } from "../src/factory/harness-check.ts";
 import { runFactory } from "../src/factory/orchestrator.ts";
 import { loadProject } from "../src/loader.ts";
+import { expandEnvPlaceholders } from "../src/mcp-client.ts";
 import type { LoadedProject } from "../src/types.ts";
 import { createTempStarterRepo } from "./helpers/fixture.ts";
 
@@ -261,5 +262,18 @@ echo "Usage: --output-format --allowedTools --no-session-persistence # updated"
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  test("expandEnvPlaceholders resolves ${VAR} and ${VAR:-default} safely for secret-free .mcp.json configs", () => {
+    const env = {
+      SNOWFLAKE_ACCOUNT: "acme-eu.west-1",
+      SNOWFLAKE_PASSWORD: "demo-runtime-value",
+    };
+    expect(expandEnvPlaceholders("${SNOWFLAKE_ACCOUNT}", env)).toBe("acme-eu.west-1");
+    expect(expandEnvPlaceholders("${SNOWFLAKE_WAREHOUSE:-ANALYTICS_RO_WH}", env)).toBe("ANALYTICS_RO_WH");
+    expect(expandEnvPlaceholders("https://${SNOWFLAKE_ACCOUNT}.snowflakecomputing.com", env)).toBe(
+      "https://acme-eu.west-1.snowflakecomputing.com",
+    );
+    expect(expandEnvPlaceholders("${MISSING_TOKEN}", env)).toBe("");
   });
 });

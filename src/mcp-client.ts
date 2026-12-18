@@ -43,6 +43,22 @@ function parseJsonRpcMessages(buffer: string): JsonRpcResponse[] {
 }
 
 /**
+ * Expands `${VAR}` and `${VAR:-default}` placeholders against `process.env` at spawn time so
+ * `.sdd/tools.yaml` and `.mcp.json` can stay 100% secret-free while `factory doctor` and MCP
+ * tool calls resolve real runtime URLs/credentials cleanly.
+ */
+export function expandEnvPlaceholders(
+  value: string,
+  envSource: Record<string, string | undefined> = process.env,
+): string {
+  return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_match, varName: string, fallback?: string) => {
+    const resolved = envSource[varName];
+    if (resolved !== undefined && resolved !== "") return resolved;
+    return fallback !== undefined ? fallback : "";
+  });
+}
+
+/**
  * Runs a single request (or tools/list) against a local stdio MCP server synchronously via Bun.spawnSync.
  * Using a synchronous single-session pipe avoids async event-loop friction inside synchronous VCS adapters
  * while still speaking full MCP JSON-RPC 2.0 handshake + call over stdio.
@@ -74,10 +90,20 @@ function runMcpSessionSync(
     params,
   });
 
+  const resolvedArgs = spec.args.map((a) => expandEnvPlaceholders(a));
+  const resolvedEnv: Record<string, string | undefined> | undefined = spec.env
+    ? {
+        ...process.env,
+        ...Object.fromEntries(
+          Object.entries(spec.env).map(([k, v]) => [k, expandEnvPlaceholders(v)]),
+        ),
+      }
+    : undefined;
+
   const stdinPayload = `${initReq}\n${initializedNotif}\n${callReq}\n`;
-  const proc = Bun.spawnSync([spec.command, ...spec.args], {
+  const proc = Bun.spawnSync([spec.command, ...resolvedArgs], {
     cwd: spec.cwd,
-    env: spec.env ? { ...process.env, ...spec.env } : process.env,
+    env: resolvedEnv ?? process.env,
     stdin: new TextEncoder().encode(stdinPayload),
     stdout: "pipe",
     stderr: "pipe",
