@@ -219,3 +219,9 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 │   └── weather/lviv-weather-forecast/   # End-to-end Python + Open-Meteo -> Apache Iceberg -> SQLite -> HTML App (69 pytest tests, 100/100 garden)
 └── scripts/validate-sdd.mjs             # Deterministic structural & frontmatter validator
 ```
+
+---
+
+## License
+
+Licensed under the **[MIT License](LICENSE)** — free to use, modify, copy, and distribute for commercial or non-commercial purposes. Pinned third-party upstream skills under `skills/upstream/` are likewise MIT-licensed by their respective authors (see `.sdd/upstream.yaml`).
