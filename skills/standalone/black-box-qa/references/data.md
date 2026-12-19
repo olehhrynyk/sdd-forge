@@ -25,5 +25,7 @@ When `soda` or `dbt` are installed in the target repo, run their existing read-o
 
 ## Safety Rules
 
-- **Strictly read-only**: never execute `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `COPY`, `ATTACH`, or multi-statement SQL.
+- **Strictly read-only**: never execute `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `COPY`, `ATTACH`, multi-statement SQL, or side-effecting admin functions (`pg_terminate_backend`, `setval`, `pg_advisory_lock`, `lo_unlink`, `dblink`, `pg_read_file`).
+- **Database-enforced `READ ONLY` transactions + least-privilege role**: Postgres and MySQL queries execute inside `BEGIN TRANSACTION READ ONLY` / `START TRANSACTION READ ONLY` followed by unconditional `ROLLBACK`. Because a privileged DB user can still invoke custom `SECURITY DEFINER` or volatile functions, **always connect using a dedicated read-only database role**.
+- **Minimal MCP env + explicit opt-in**: `engine: mcp` requires `allow_mcp_exec: true` (`--allow-mcp-exec`) and spawns the MCP server with a minimal allowlisted environment (only explicitly declared `env` keys, never the agent's ambient `process.env` or `HOME`).
 - **Env-only credentials**: pass `dsn_env: QA_DB_URL` (variable name only), never inline `postgres://user:pass@...` strings in configs or reports.

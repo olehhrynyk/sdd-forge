@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { buildMinimalSubprocessEnv } from "./mcp-client.ts";
 import {
   redactQaText,
   sanitizeQaUrl,
@@ -717,6 +718,7 @@ export async function runAiQaSurface(
         } else if (fs.existsSync(pCheck.absPath)) {
           const proc = Bun.spawnSync([pfBin, "eval", "-c", pCheck.absPath, "--no-cache"], {
             cwd: ctx.targetRoot,
+            env: buildMinimalSubprocessEnv(),
             stdout: "pipe",
             stderr: "pipe",
             timeout: Math.min(45_000, ctx.maxDurationMs),
@@ -764,6 +766,7 @@ export async function runAiQaSurface(
         } else if (fs.existsSync(pCheck.absPath)) {
           const proc = Bun.spawnSync([pyBin, "-q", pCheck.absPath], {
             cwd: ctx.targetRoot,
+            env: buildMinimalSubprocessEnv(),
             stdout: "pipe",
             stderr: "pipe",
             timeout: Math.min(45_000, ctx.maxDurationMs),

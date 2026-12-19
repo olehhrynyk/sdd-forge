@@ -2,6 +2,9 @@
   "name": "pluggable-sdd-framework",
   "version": "0.1.0",
   "license": "MIT",
+  "engines": {
+    "bun": ">=1.3.0"
+  },
   "private": true,
   "type": "module",
   "description": "Domain-agnostic, pluggable Spec-Driven Development framework compiling canonical .sdd/ specs into Claude Code, Codex, OpenSpec, GitHub Spec Kit, and Kiro.",

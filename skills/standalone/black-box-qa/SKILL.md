@@ -20,7 +20,7 @@ Independently tests any running UI, API, or Data surface from **requirements and
 ## Progressive-Disclosure Process
 
 1. **Detect Surfaces & Available Tools (`$0.00`):**
-   - **If Bun is installed:** run `bun <skill-dir>/scripts/qa.js detect --root <repo>` to inventory requirements, OpenAPI/ODCS contracts, databases, and installed tools (`playwright`, `schemathesis`, `hurl`, `duckdb`, `psql`, `soda`, `dbt`). Never auto-install packages.
+   - **If Bun (`>= 1.3.0`) is installed:** run `bun <skill-dir>/scripts/qa.js detect --root <repo>` to inventory requirements, OpenAPI/ODCS contracts, databases, and installed tools (`playwright`, `schemathesis`, `hurl`, `duckdb`, `psql`, `soda`, `dbt`). Never auto-install packages.
    - **If Bun is not installed:** inspect the repo root for requirements docs, OpenAPI/GraphQL specs, UI configs, and database connection targets (`which playwright schemathesis hurl duckdb psql`).
 2. **Load ONLY Matching Surface Playbooks (Save Context):**
    - UI target present → read [references/ui.md](references/ui.md)

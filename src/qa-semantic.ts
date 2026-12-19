@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { callMcpToolSync, type McpServerSpec } from "./mcp-client.ts";
+import { buildMinimalSubprocessEnv, callMcpToolSync, type McpServerSpec } from "./mcp-client.ts";
 import {
   redactQaText,
   sanitizeQaUrl,
@@ -72,6 +72,7 @@ export interface QaSemanticRunnerContext {
   config: QaSemanticConfig;
   minReproRuns: number;
   maxDurationMs: number;
+  allowMcpExec?: boolean;
   binaryProbe: (name: string) => string | null;
   validateUrl: (rawUrl: string) => { ok: true; url: URL } | { ok: false; error: string };
   fetchGet: (url: string) => Promise<{ ok: true; status: number; body: string } | { ok: false; failureClass: string; error: string }>;
@@ -809,6 +810,15 @@ export async function runSemanticQaSurface(
       }
 
       if (source === "mcp") {
+        if (!ctx.allowMcpExec) {
+          return {
+            ok: false,
+            skipped: true,
+            failureClass: "mcp_exec_not_opted_in",
+            error: "MCP execution from .mcp.json requires explicit opt-in (allow_mcp_exec: true or --allow-mcp-exec).",
+            target: mc.name,
+          };
+        }
         if (!mc.mcp_server || !mc.mcp_tool) {
           return { ok: false, skipped: true, failureClass: "missing_config", error: "Missing mcp_server/mcp_tool", target: mc.name };
         }
@@ -864,6 +874,7 @@ export async function runSemanticQaSurface(
             : [binPath, "query", "--measure", metricName];
       const proc = Bun.spawnSync(argv, {
         cwd: ctx.targetRoot,
+        env: buildMinimalSubprocessEnv(),
         stdout: "pipe",
         stderr: "pipe",
         timeout: Math.min(20_000, ctx.maxDurationMs),

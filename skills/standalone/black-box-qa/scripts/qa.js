@@ -36,6 +36,33 @@ function expandEnvPlaceholders(value, envSource = process.env) {
     return fallback !== undefined ? fallback : "";
   });
 }
+var MINIMAL_SUBPROCESS_ENV_KEYS = [
+  "PATH",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "LC_ALL",
+  "TZ",
+  "NO_COLOR",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT"
+];
+function buildMinimalSubprocessEnv(declaredEnv, envSource = process.env) {
+  const out = {};
+  for (const key of MINIMAL_SUBPROCESS_ENV_KEYS) {
+    const val = envSource[key];
+    if (val !== undefined)
+      out[key] = val;
+  }
+  if (declaredEnv) {
+    for (const [k, v] of Object.entries(declaredEnv)) {
+      out[k] = expandEnvPlaceholders(v, envSource);
+    }
+  }
+  return out;
+}
 function runMcpSessionSync(spec, method, params) {
   const initReq = JSON.stringify({
     jsonrpc: "2.0",
@@ -59,17 +86,14 @@ function runMcpSessionSync(spec, method, params) {
     params
   });
   const resolvedArgs = spec.args.map((a) => expandEnvPlaceholders(a));
-  const resolvedEnv = spec.env ? {
-    ...process.env,
-    ...Object.fromEntries(Object.entries(spec.env).map(([k, v]) => [k, expandEnvPlaceholders(v)]))
-  } : undefined;
+  const minimalEnv = buildMinimalSubprocessEnv(spec.env);
   const stdinPayload = `${initReq}
 ${initializedNotif}
 ${callReq}
 `;
   const proc = Bun.spawnSync([spec.command, ...resolvedArgs], {
     cwd: spec.cwd,
-    env: resolvedEnv ?? process.env,
+    env: minimalEnv,
     stdin: new TextEncoder().encode(stdinPayload),
     stdout: "pipe",
     stderr: "pipe",
@@ -235,7 +259,32 @@ var RAW_PHONE_RE = /(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\
 var RAW_SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
 var SENSITIVE_QUERY_PARAM_RE = /([?&](?:token|access_token|api_key|apikey|key|secret|password|passwd|auth|jwt|session|sig|signature)=)[^&#\s]+/gi;
 var SENSITIVE_HEADER_RE = /((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*[:=]\s*)[^\r\n,;]+/gi;
+var BEARER_OR_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+var SENSITIVE_KEY_PART = "(?:[a-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?id|credential|jwt)[a-z0-9_.-]*)";
+var SENSITIVE_JSON_FIELD_RE = new RegExp(`(["']${SENSITIVE_KEY_PART}["']\\s*:\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^,\\s}\\]"']+)`, "gi");
+var SENSITIVE_KV_FIELD_RE = new RegExp(`(\\b${SENSITIVE_KEY_PART}\\s*=\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]"'&]+)`, "gi");
+var SENSITIVE_KEY_NAME_RE = /(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?id|credential|jwt)/i;
 var CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
+function redactSensitiveObject(value, depth = 0) {
+  if (depth > 6 || value === null || value === undefined)
+    return value;
+  if (typeof value === "string")
+    return redactQaText(value, 320);
+  if (Array.isArray(value))
+    return value.slice(0, 20).map((item) => redactSensitiveObject(item, depth + 1));
+  if (typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (SENSITIVE_KEY_NAME_RE.test(k)) {
+        out[k] = "[REDACTED:secret-field]";
+      } else {
+        out[k] = redactSensitiveObject(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
 function passesLuhn(digits) {
   let sum = 0;
   let alt = false;
@@ -270,6 +319,9 @@ function redactQaText(raw, maxLen = 400) {
   }
   text = text.replace(SENSITIVE_QUERY_PARAM_RE, "$1[REDACTED:query-secret]");
   text = text.replace(SENSITIVE_HEADER_RE, "$1[REDACTED:header-secret]");
+  text = text.replace(BEARER_OR_BASIC_RE, "$1 [REDACTED:auth-token]");
+  text = text.replace(SENSITIVE_JSON_FIELD_RE, '$1"[REDACTED:secret-field]"');
+  text = text.replace(SENSITIVE_KV_FIELD_RE, "$1[REDACTED:secret-field]");
   text = text.replace(RAW_EMAIL_RE, "[REDACTED:email]");
   text = text.replace(RAW_SSN_RE, "[REDACTED:ssn]");
   text = text.replace(RAW_PHONE_RE, "[REDACTED:phone]");
@@ -1204,6 +1256,15 @@ async function runSemanticQaSurface(ctx) {
         }
       }
       if (source === "mcp") {
+        if (!ctx.allowMcpExec) {
+          return {
+            ok: false,
+            skipped: true,
+            failureClass: "mcp_exec_not_opted_in",
+            error: "MCP execution from .mcp.json requires explicit opt-in (allow_mcp_exec: true or --allow-mcp-exec).",
+            target: mc.name
+          };
+        }
         if (!mc.mcp_server || !mc.mcp_tool) {
           return { ok: false, skipped: true, failureClass: "missing_config", error: "Missing mcp_server/mcp_tool", target: mc.name };
         }
@@ -1256,6 +1317,7 @@ async function runSemanticQaSurface(ctx) {
       const argv = source === "tool_mf" ? [binPath, "query", "--metrics", metricName] : source === "tool_dbt" ? [binPath, "sl", "query", "--metrics", metricName] : [binPath, "query", "--measure", metricName];
       const proc = Bun.spawnSync(argv, {
         cwd: ctx.targetRoot,
+        env: buildMinimalSubprocessEnv(),
         stdout: "pipe",
         stderr: "pipe",
         timeout: Math.min(20000, ctx.maxDurationMs)
@@ -2137,6 +2199,7 @@ async function runAiQaSurface(ctx) {
         } else if (fs2.existsSync(pCheck.absPath)) {
           const proc = Bun.spawnSync([pfBin, "eval", "-c", pCheck.absPath, "--no-cache"], {
             cwd: ctx.targetRoot,
+            env: buildMinimalSubprocessEnv(),
             stdout: "pipe",
             stderr: "pipe",
             timeout: Math.min(45000, ctx.maxDurationMs)
@@ -2184,6 +2247,7 @@ async function runAiQaSurface(ctx) {
         } else if (fs2.existsSync(pCheck.absPath)) {
           const proc = Bun.spawnSync([pyBin, "-q", pCheck.absPath], {
             cwd: ctx.targetRoot,
+            env: buildMinimalSubprocessEnv(),
             stdout: "pipe",
             stderr: "pipe",
             timeout: Math.min(45000, ctx.maxDurationMs)
@@ -2831,6 +2895,96 @@ function validateQaHttpMethod(method, policy) {
   }
   return { ok: true, method: upper };
 }
+var FORBIDDEN_SQL_FUNCTIONS_RE = /\b(pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|setval|nextval|pg_advisory_lock|pg_try_advisory_lock|pg_advisory_xact_lock|lo_create|lo_import|lo_export|lo_unlink|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|dblink|dblink_exec|load_file|sys_exec|sys_eval)\s*\(/i;
+function resolveConfinedRepoPath(targetRoot, candidatePath, label = "path") {
+  if (!candidatePath || !candidatePath.trim() || candidatePath.includes("\x00")) {
+    return { ok: false, error: `Invalid ${label}: empty or contains null byte.` };
+  }
+  const absRoot = path6.resolve(targetRoot);
+  const resolved = path6.resolve(absRoot, candidatePath);
+  if (resolved !== absRoot && !resolved.startsWith(absRoot + path6.sep)) {
+    return {
+      ok: false,
+      error: `Refused ${label} '${redactQaText(candidatePath, 100)}': resolves outside target repository.`
+    };
+  }
+  try {
+    const realRoot = fs4.realpathSync(absRoot);
+    let probePath = resolved;
+    while (!fs4.existsSync(probePath)) {
+      const parent = path6.dirname(probePath);
+      if (parent === probePath)
+        break;
+      probePath = parent;
+    }
+    if (fs4.existsSync(probePath)) {
+      const realAncestor = fs4.realpathSync(probePath);
+      if (realAncestor !== realRoot && !realAncestor.startsWith(realRoot + path6.sep)) {
+        return {
+          ok: false,
+          error: `Refused ${label} '${redactQaText(candidatePath, 100)}': symlink resolves outside target repository.`
+        };
+      }
+    }
+  } catch {
+    return { ok: false, error: `Unable to verify realpath containment for ${label}.` };
+  }
+  return { ok: true, absPath: resolved };
+}
+function auditHurlDirectorySafety(hurlDirAbs, policy) {
+  const hurlFiles = [];
+  const collect = (cur) => {
+    const stat = fs4.statSync(cur);
+    if (stat.isFile()) {
+      if (cur.endsWith(".hurl"))
+        hurlFiles.push(cur);
+      return;
+    }
+    for (const e of fs4.readdirSync(cur, { withFileTypes: true })) {
+      const full = path6.join(cur, e.name);
+      if (e.isDirectory())
+        collect(full);
+      else if (e.isFile() && e.name.endsWith(".hurl"))
+        hurlFiles.push(full);
+    }
+  };
+  collect(hurlDirAbs);
+  const reqLineRe = /^\s*(GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE|CONNECT|TRACE)\s+(\S+)/i;
+  for (const file of hurlFiles) {
+    const lines = fs4.readFileSync(file, "utf8").split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#"))
+        continue;
+      const m = trimmed.match(reqLineRe);
+      if (!m)
+        continue;
+      const method = m[1].toUpperCase();
+      const rawTarget = m[2];
+      const methodCheck = validateQaHttpMethod(method, {
+        allowMutations: policy.allowMutations,
+        environment: policy.environment
+      });
+      if (!methodCheck.ok) {
+        return { ok: false, error: `${path6.basename(file)}: ${methodCheck.error}` };
+      }
+      if (rawTarget.includes("{{")) {
+        return {
+          ok: false,
+          error: `${path6.basename(file)}: dynamic Hurl template URL '${redactQaText(rawTarget, 80)}' cannot be statically verified against host allowlist.`
+        };
+      }
+      const urlCheck = validateQaTargetUrl(rawTarget, {
+        allowHosts: policy.allowHosts,
+        allowNonLocal: policy.allowNonLocal
+      });
+      if (!urlCheck.ok) {
+        return { ok: false, error: `${path6.basename(file)}: ${urlCheck.error}` };
+      }
+    }
+  }
+  return { ok: true, filesScanned: hurlFiles.length };
+}
 function validateReadOnlySql(sql) {
   const stripped = sql.replace(/--[^\n]*/g, " ").replace(/\/\*[\s\S]*?\*\//g, " ").trim();
   if (!stripped) {
@@ -2846,7 +3000,47 @@ function validateReadOnlySql(sql) {
   if (FORBIDDEN_SQL_KEYWORDS_RE.test(withoutTrailingSemi)) {
     return { ok: false, error: "SQL query contains a forbidden mutating or system keyword." };
   }
+  if (FORBIDDEN_SQL_FUNCTIONS_RE.test(withoutTrailingSemi)) {
+    return { ok: false, error: "SQL query invokes a forbidden side-effecting or privileged database function." };
+  }
   return { ok: true, normalized: withoutTrailingSemi };
+}
+
+class ReadOnlyRollbackSentinel {
+  rows;
+  constructor(rows) {
+    this.rows = rows;
+  }
+}
+async function executeSqlInReadOnlyTransaction(client, engine, sql) {
+  const check = validateReadOnlySql(sql);
+  if (!check.ok)
+    throw new Error(check.error);
+  if (typeof client.begin === "function") {
+    try {
+      await client.begin(async (tx) => {
+        await tx.unsafe("SET TRANSACTION READ ONLY");
+        const rows = await tx.unsafe(check.normalized);
+        throw new ReadOnlyRollbackSentinel(Array.isArray(rows) ? rows : []);
+      });
+      return [];
+    } catch (err) {
+      if (err instanceof ReadOnlyRollbackSentinel) {
+        return err.rows;
+      }
+      throw err;
+    }
+  }
+  const beginStmt = engine === "mysql" ? "START TRANSACTION READ ONLY" : "BEGIN TRANSACTION READ ONLY";
+  await client.unsafe(beginStmt);
+  try {
+    const rows = await client.unsafe(check.normalized);
+    return Array.isArray(rows) ? rows : [];
+  } finally {
+    try {
+      await client.unsafe("ROLLBACK");
+    } catch {}
+  }
 }
 function resolveEnvOnlyDsn(dsnEnv) {
   const trimmed = dsnEnv.trim();
@@ -3151,13 +3345,17 @@ function checkResponseForSensitiveLeaks(body, url) {
   }
   return null;
 }
-async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe) {
+async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
   const engine = dataCfg.engine ?? "sqlite";
   if (engine === "sqlite") {
     if (!dataCfg.path) {
       return { ok: false, skipped: { surface: "data", adapter: "sqlite", reason: "No sqlite path configured." } };
     }
-    const dbPath = path6.resolve(targetRoot, dataCfg.path);
+    const dbCheck = resolveConfinedRepoPath(targetRoot, dataCfg.path, "surfaces.data.path");
+    if (!dbCheck.ok) {
+      return { ok: false, skipped: { surface: "data", adapter: "sqlite", reason: dbCheck.error } };
+    }
+    const dbPath = dbCheck.absPath;
     if (!fs4.existsSync(dbPath)) {
       return { ok: false, skipped: { surface: "data", adapter: "sqlite", reason: `SQLite DB not found at '${dataCfg.path}'.` } };
     }
@@ -3191,7 +3389,14 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe) {
         }
       };
     }
-    const dbPath = dataCfg.path ? path6.resolve(targetRoot, dataCfg.path) : ":memory:";
+    let dbPath = ":memory:";
+    if (dataCfg.path) {
+      const dbCheck = resolveConfinedRepoPath(targetRoot, dataCfg.path, "surfaces.data.path");
+      if (!dbCheck.ok) {
+        return { ok: false, skipped: { surface: "data", adapter: "duckdb", reason: dbCheck.error } };
+      }
+      dbPath = dbCheck.absPath;
+    }
     return {
       ok: true,
       adapter: {
@@ -3201,7 +3406,12 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe) {
           if (!check.ok)
             throw new Error(check.error);
           const args = dbPath === ":memory:" ? ["-json", "-c", check.normalized] : ["-readonly", "-json", dbPath, "-c", check.normalized];
-          const proc = Bun.spawnSync([bin, ...args], { stdout: "pipe", stderr: "pipe", timeout: 15000 });
+          const proc = Bun.spawnSync([bin, ...args], {
+            env: buildMinimalSubprocessEnv(),
+            stdout: "pipe",
+            stderr: "pipe",
+            timeout: 15000
+          });
           if (proc.exitCode !== 0) {
             throw new Error(new TextDecoder().decode(proc.stderr).trim() || `duckdb exited ${proc.exitCode}`);
           }
@@ -3219,7 +3429,7 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe) {
         skipped: {
           surface: "data",
           adapter: engine,
-          reason: `No env-only dsn_env configured for '${engine}' (set surfaces.data.dsn_env: QA_DB_URL).`
+          reason: `No env-only dsn_env configured for '${engine}' (set surfaces.data.dsn_env: QA_DB_URL using a read-only DB role).`
         }
       };
     }
@@ -3240,11 +3450,7 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe) {
       adapter: {
         engine,
         async query(sql) {
-          const check = validateReadOnlySql(sql);
-          if (!check.ok)
-            throw new Error(check.error);
-          const rows = await client.unsafe(check.normalized);
-          return Array.isArray(rows) ? rows : [];
+          return executeSqlInReadOnlyTransaction(client, engine, sql);
         },
         async close() {
           await client.close();
@@ -3253,6 +3459,16 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe) {
     };
   }
   if (engine === "mcp") {
+    if (!opts?.allowMcpExec) {
+      return {
+        ok: false,
+        skipped: {
+          surface: "data",
+          adapter: "mcp",
+          reason: "MCP command execution from .mcp.json requires explicit opt-in (allow_mcp_exec: true or --allow-mcp-exec)."
+        }
+      };
+    }
     const serverName = dataCfg.mcp_server;
     const toolName = dataCfg.mcp_tool;
     if (!serverName || !toolName) {
@@ -3265,7 +3481,11 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe) {
         }
       };
     }
-    const mcpConfigPath = dataCfg.mcp_config ? path6.resolve(targetRoot, dataCfg.mcp_config) : path6.join(targetRoot, ".mcp.json");
+    const mcpCheck = resolveConfinedRepoPath(targetRoot, dataCfg.mcp_config ?? ".mcp.json", "surfaces.data.mcp_config");
+    if (!mcpCheck.ok) {
+      return { ok: false, skipped: { surface: "data", adapter: "mcp", reason: mcpCheck.error } };
+    }
+    const mcpConfigPath = mcpCheck.absPath;
     let servers = {};
     if (fs4.existsSync(mcpConfigPath)) {
       try {
@@ -3547,7 +3767,13 @@ async function runBlackBoxQa(options) {
           });
         } else if (isLoopbackHostname(baseCheck.url.hostname) || options.allowNonLocal) {
           const finding = await runWithReproConfirmation(minReproRuns, async () => {
-            const proc = Bun.spawnSync([schBin, "run", openapiFile, "--url", baseCheck.url.toString(), "--max-examples", "10", "--method", "GET"], { cwd: absRoot, stdout: "pipe", stderr: "pipe", timeout: Math.min(30000, budgets.maxDurationMs) });
+            const proc = Bun.spawnSync([schBin, "run", openapiFile, "--url", baseCheck.url.toString(), "--max-examples", "10", "--method", "GET"], {
+              cwd: absRoot,
+              env: buildMinimalSubprocessEnv(),
+              stdout: "pipe",
+              stderr: "pipe",
+              timeout: Math.min(30000, budgets.maxDurationMs)
+            });
             if (proc.exitCode === 0)
               return { passed: true };
             const out = new TextDecoder().decode(proc.stdout) + `
@@ -3578,43 +3804,86 @@ async function runBlackBoxQa(options) {
       }
       if (apiCfg.hurl_dir) {
         const hurlBin = probe("hurl");
-        const hurlAbs = path6.resolve(absRoot, apiCfg.hurl_dir);
-        if (!hurlBin) {
+        const hurlConfined = resolveConfinedRepoPath(absRoot, apiCfg.hurl_dir, "surfaces.api.hurl_dir");
+        if (!hurlConfined.ok) {
+          rawFindings.push({
+            severity: "high",
+            surface: "api",
+            adapter: "hurl",
+            failureClass: "path_escape_blocked",
+            title: `Hurl directory rejected: ${apiCfg.hurl_dir}`,
+            target: apiCfg.hurl_dir,
+            expected: "surfaces.api.hurl_dir confined inside target repository",
+            actual: hurlConfined.error,
+            reproRuns: minReproRuns,
+            reproPassed: 0,
+            repro: { kind: "hurl", summary: `Confine '${apiCfg.hurl_dir}' inside target repository` }
+          });
+        } else if (!fileCfg.allow_external_runners || environment !== "local" && environment !== "disposable") {
+          skippedSurfaces.push({
+            surface: "api",
+            adapter: "hurl",
+            reason: "Hurl runner requires BOTH allow_external_runners: true (--allow-external-runners) AND environment: local|disposable."
+          });
+        } else if (!hurlBin) {
           skippedSurfaces.push({
             surface: "api",
             adapter: "hurl",
             reason: "External 'hurl' not found on PATH; skipped Hurl scenario directory."
           });
-        } else if (fs4.existsSync(hurlAbs)) {
-          const finding = await runWithReproConfirmation(minReproRuns, async () => {
-            const proc = Bun.spawnSync([hurlBin, "--test", hurlAbs], {
-              cwd: absRoot,
-              stdout: "pipe",
-              stderr: "pipe",
-              timeout: Math.min(30000, budgets.maxDurationMs)
-            });
-            if (proc.exitCode === 0)
-              return { passed: true };
-            const out = new TextDecoder().decode(proc.stdout) + `
-` + new TextDecoder().decode(proc.stderr);
-            return {
-              passed: false,
-              failure: {
-                severity: "high",
-                surface: "api",
-                adapter: "hurl",
-                failureClass: "hurl_scenario_failure",
-                title: `Hurl API scenarios failed (exit ${proc.exitCode})`,
-                target: apiCfg.hurl_dir,
-                expected: "All Hurl scenario assertions pass",
-                actual: redactQaText(out, 260),
-                repro: { kind: "hurl", summary: `hurl --test '${apiCfg.hurl_dir}'` },
-                evidence: [redactQaText(out, 260)]
-              }
-            };
+        } else if (fs4.existsSync(hurlConfined.absPath)) {
+          const hurlSafety = auditHurlDirectorySafety(hurlConfined.absPath, {
+            allowHosts,
+            allowNonLocal: Boolean(options.allowNonLocal),
+            allowMutations,
+            environment
           });
-          if (finding)
-            rawFindings.push(finding);
+          if (!hurlSafety.ok) {
+            rawFindings.push({
+              severity: "high",
+              surface: "api",
+              adapter: "hurl",
+              failureClass: "safety_policy_violation",
+              title: `Hurl suite '${apiCfg.hurl_dir}' blocked by host/mutation policy`,
+              target: apiCfg.hurl_dir,
+              expected: "All Hurl requests comply with loopback/allow_hosts and HTTP method policies",
+              actual: hurlSafety.error,
+              reproRuns: minReproRuns,
+              reproPassed: 0,
+              repro: { kind: "hurl", summary: `Audit Hurl requests in '${apiCfg.hurl_dir}'` }
+            });
+          } else {
+            const finding = await runWithReproConfirmation(minReproRuns, async () => {
+              const proc = Bun.spawnSync([hurlBin, "--test", hurlConfined.absPath], {
+                cwd: absRoot,
+                env: buildMinimalSubprocessEnv(),
+                stdout: "pipe",
+                stderr: "pipe",
+                timeout: Math.min(30000, budgets.maxDurationMs)
+              });
+              if (proc.exitCode === 0)
+                return { passed: true };
+              const out = new TextDecoder().decode(proc.stdout) + `
+` + new TextDecoder().decode(proc.stderr);
+              return {
+                passed: false,
+                failure: {
+                  severity: "high",
+                  surface: "api",
+                  adapter: "hurl",
+                  failureClass: "hurl_scenario_failure",
+                  title: `Hurl API scenarios failed (exit ${proc.exitCode})`,
+                  target: apiCfg.hurl_dir,
+                  expected: "All Hurl scenario assertions pass",
+                  actual: redactQaText(out, 260),
+                  repro: { kind: "hurl", summary: `hurl --test '${apiCfg.hurl_dir}'` },
+                  evidence: [redactQaText(out, 260)]
+                }
+              };
+            });
+            if (finding)
+              rawFindings.push(finding);
+          }
         }
       }
     }
@@ -3762,50 +4031,68 @@ async function runBlackBoxQa(options) {
       }
       if (uiCfg.playwright_spec) {
         const pwBin = probe("playwright");
-        if (!pwBin) {
+        const specConfined = resolveConfinedRepoPath(absRoot, uiCfg.playwright_spec, "surfaces.ui.playwright_spec");
+        if (!specConfined.ok) {
+          rawFindings.push({
+            severity: "high",
+            surface: "ui",
+            adapter: "playwright",
+            failureClass: "path_escape_blocked",
+            title: `Playwright spec path rejected: ${uiCfg.playwright_spec}`,
+            target: uiCfg.playwright_spec,
+            expected: "surfaces.ui.playwright_spec confined inside target repository",
+            actual: specConfined.error,
+            reproRuns: minReproRuns,
+            reproPassed: 0,
+            repro: { kind: "playwright", summary: `Confine '${uiCfg.playwright_spec}' inside target repository` }
+          });
+        } else if (!pwBin) {
           skippedSurfaces.push({
             surface: "ui",
             adapter: "playwright",
             reason: "External 'playwright' binary not found on PATH/node_modules/.bin (zero-dep UI HTTP/asset checks still ran)."
           });
-        } else {
-          const specAbs = path6.resolve(absRoot, uiCfg.playwright_spec);
-          if (fs4.existsSync(specAbs)) {
-            const finding = await runWithReproConfirmation(minReproRuns, async () => {
-              const proc = Bun.spawnSync([pwBin, "test", specAbs, "--reporter=line"], {
-                cwd: absRoot,
-                env: { ...process.env, QA_BASE_URL: uiBaseCheck.url.toString() },
-                stdout: "pipe",
-                stderr: "pipe",
-                timeout: Math.min(45000, budgets.maxDurationMs)
-              });
-              if (proc.exitCode === 0)
-                return { passed: true };
-              const out = new TextDecoder().decode(proc.stdout) + `
-` + new TextDecoder().decode(proc.stderr);
-              return {
-                passed: false,
-                failure: {
-                  severity: "high",
-                  surface: "ui",
-                  adapter: "playwright",
-                  failureClass: "playwright_e2e_failure",
-                  title: `Playwright UI spec '${uiCfg.playwright_spec}' failed (exit ${proc.exitCode})`,
-                  target: uiBaseCheck.url.toString(),
-                  expected: "Playwright UI assertions pass",
-                  actual: redactQaText(out, 280),
-                  repro: {
-                    kind: "playwright",
-                    url: uiBaseCheck.url.toString(),
-                    summary: `playwright test '${uiCfg.playwright_spec}'`
-                  },
-                  evidence: [redactQaText(out, 260)]
-                }
-              };
+        } else if (!fileCfg.allow_external_runners || environment !== "local" && environment !== "disposable") {
+          skippedSurfaces.push({
+            surface: "ui",
+            adapter: "playwright",
+            reason: "Playwright execution requires BOTH allow_external_runners: true (--allow-external-runners) AND environment: local|disposable."
+          });
+        } else if (fs4.existsSync(specConfined.absPath)) {
+          const finding = await runWithReproConfirmation(minReproRuns, async () => {
+            const proc = Bun.spawnSync([pwBin, "test", specConfined.absPath, "--reporter=line"], {
+              cwd: absRoot,
+              env: buildMinimalSubprocessEnv({ QA_BASE_URL: uiBaseCheck.url.toString() }),
+              stdout: "pipe",
+              stderr: "pipe",
+              timeout: Math.min(45000, budgets.maxDurationMs)
             });
-            if (finding)
-              rawFindings.push(finding);
-          }
+            if (proc.exitCode === 0)
+              return { passed: true };
+            const out = new TextDecoder().decode(proc.stdout) + `
+` + new TextDecoder().decode(proc.stderr);
+            return {
+              passed: false,
+              failure: {
+                severity: "high",
+                surface: "ui",
+                adapter: "playwright",
+                failureClass: "playwright_e2e_failure",
+                title: `Playwright UI spec '${uiCfg.playwright_spec}' failed (exit ${proc.exitCode})`,
+                target: uiBaseCheck.url.toString(),
+                expected: "Playwright UI assertions pass",
+                actual: redactQaText(out, 280),
+                repro: {
+                  kind: "playwright",
+                  url: uiBaseCheck.url.toString(),
+                  summary: `playwright test '${uiCfg.playwright_spec}'`
+                },
+                evidence: [redactQaText(out, 260)]
+              }
+            };
+          });
+          if (finding)
+            rawFindings.push(finding);
         }
       }
     }
@@ -3815,17 +4102,22 @@ async function runBlackBoxQa(options) {
   try {
     if (dataCfg && (dataCfg.path || dataCfg.dsn_env || dataCfg.mcp_server || dataCfg.odcs)) {
       surfacesEvaluated.push("data");
-      const adapterRes = await createReadOnlyDataAdapter(absRoot, dataCfg, probe);
+      const adapterRes = await createReadOnlyDataAdapter(absRoot, dataCfg, probe, {
+        allowMcpExec: Boolean(fileCfg.allow_mcp_exec)
+      });
       if (!adapterRes.ok) {
         skippedSurfaces.push(adapterRes.skipped);
       } else {
         sharedDataAdapter = adapterRes.adapter;
         const adapter = sharedDataAdapter;
         if (dataCfg.odcs && adapter.engine === "sqlite" && dataCfg.path) {
-          const odcsAbs = path6.resolve(absRoot, dataCfg.odcs);
-          const dbAbs = path6.resolve(absRoot, dataCfg.path);
-          if (fs4.existsSync(odcsAbs)) {
-            const recon = reconcileOdcsContractAgainstSqlite(absRoot, odcsAbs, { dbPath: dbAbs, writeAudit: false });
+          const odcsCheck = resolveConfinedRepoPath(absRoot, dataCfg.odcs, "surfaces.data.odcs");
+          const dbCheck = resolveConfinedRepoPath(absRoot, dataCfg.path, "surfaces.data.path");
+          if (odcsCheck.ok && dbCheck.ok && fs4.existsSync(odcsCheck.absPath)) {
+            const recon = reconcileOdcsContractAgainstSqlite(absRoot, odcsCheck.absPath, {
+              dbPath: dbCheck.absPath,
+              writeAudit: false
+            });
             for (const errMsg of recon.errors) {
               rawFindings.push({
                 severity: "critical",
@@ -3840,29 +4132,30 @@ async function runBlackBoxQa(options) {
                 reproPassed: 0,
                 repro: {
                   kind: "odcs",
-                  summary: `bun run reconcile -- --db '${dataCfg.path}' --contract '${dataCfg.odcs}'`
+                  summary: `Reconcile SQLite DB '${dataCfg.path}' against ODCS contract '${dataCfg.odcs}'`
                 },
                 evidence: [errMsg]
               });
             }
             for (const qc of recon.qualityChecks) {
-              if (!qc.passed) {
+              if (!qc.ok) {
+                const detailText = qc.detail ?? `observed=${String(qc.observed)}, expected=${qc.expected}`;
                 rawFindings.push({
-                  severity: "high",
+                  severity: qc.severity === "error" ? "high" : "medium",
                   surface: "data",
                   adapter: "odcs_reconciler",
                   failureClass: "odcs_quality_violation",
-                  title: `ODCS quality check failed: ${qc.description ?? qc.rule}`,
-                  target: `${dataCfg.path} (${qc.table})`,
-                  expected: `ODCS quality rule '${qc.rule}' satisfied`,
-                  actual: qc.message,
+                  title: `ODCS quality check failed: ${qc.label} (${qc.ruleType})`,
+                  target: `${dataCfg.path} (${dataCfg.odcs})`,
+                  expected: qc.expected,
+                  actual: detailText,
                   reproRuns: minReproRuns,
                   reproPassed: 0,
                   repro: {
                     kind: "odcs",
-                    summary: `bun run reconcile -- --db '${dataCfg.path}' --contract '${dataCfg.odcs}'`
+                    summary: `Reconcile SQLite DB '${dataCfg.path}' against ODCS contract '${dataCfg.odcs}'`
                   },
-                  evidence: [qc.message]
+                  evidence: [detailText]
                 });
               }
             }
@@ -3919,7 +4212,7 @@ async function runBlackBoxQa(options) {
                   expected: `<= ${q.expect_max_rows} row(s)`,
                   actual: `${rows.length} row(s) returned`,
                   repro: { kind: "sql_readonly", sql: sqlCheck.normalized, summary: `Execute '${q.name}' on ${adapter.engine}` },
-                  evidence: [redactQaText(JSON.stringify(rows.slice(0, 3)), 240)]
+                  evidence: [redactQaText(JSON.stringify(redactSensitiveObject(rows.slice(0, 3))), 240)]
                 }
               };
             }
@@ -3953,7 +4246,7 @@ async function runBlackBoxQa(options) {
                   expected: "Zero raw email addresses in analytics/output query results",
                   actual: "Raw email pattern detected in returned row(s)",
                   repro: { kind: "sql_readonly", sql: sqlCheck.normalized, summary: `Execute '${q.name}' on ${adapter.engine}` },
-                  evidence: [redactQaText(serialized, 200)]
+                  evidence: [redactQaText(JSON.stringify(redactSensitiveObject(rows.slice(0, 3))), 200)]
                 }
               };
             }
@@ -3972,6 +4265,7 @@ async function runBlackBoxQa(options) {
         config: semCfg,
         minReproRuns,
         maxDurationMs: budgets.maxDurationMs,
+        allowMcpExec: Boolean(fileCfg.allow_mcp_exec),
         binaryProbe: probe,
         validateUrl: (rawUrl) => validateQaTargetUrl(rawUrl, { allowHosts, allowNonLocal: Boolean(options.allowNonLocal) }),
         fetchGet: async (url) => {
@@ -4030,9 +4324,20 @@ async function runBlackBoxQa(options) {
   let mdPath;
   if (options.writeReports !== false) {
     const defaultDir = detected.isSddProject ? ".sdd/audit/qa" : ".qa-reports";
-    const outDirAbs = path6.resolve(absRoot, options.outDir ?? fileCfg.output?.dir ?? defaultDir);
-    jsonPath = fileCfg.output?.json_path ? path6.resolve(absRoot, fileCfg.output.json_path) : path6.join(outDirAbs, "qa-findings.json");
-    mdPath = fileCfg.output?.md_path ? path6.resolve(absRoot, fileCfg.output.md_path) : path6.join(outDirAbs, "qa-findings.md");
+    const outDirCheck = resolveConfinedRepoPath(absRoot, options.outDir ?? fileCfg.output?.dir ?? defaultDir, "output.dir");
+    if (!outDirCheck.ok) {
+      throw new Error(outDirCheck.error);
+    }
+    const jsonCheck = fileCfg.output?.json_path ? resolveConfinedRepoPath(absRoot, fileCfg.output.json_path, "output.json_path") : resolveConfinedRepoPath(absRoot, path6.join(outDirCheck.absPath, "qa-findings.json"), "output.json_path");
+    if (!jsonCheck.ok) {
+      throw new Error(jsonCheck.error);
+    }
+    const mdCheck = fileCfg.output?.md_path ? resolveConfinedRepoPath(absRoot, fileCfg.output.md_path, "output.md_path") : resolveConfinedRepoPath(absRoot, path6.join(outDirCheck.absPath, "qa-findings.md"), "output.md_path");
+    if (!mdCheck.ok) {
+      throw new Error(mdCheck.error);
+    }
+    jsonPath = jsonCheck.absPath;
+    mdPath = mdCheck.absPath;
     fs4.mkdirSync(path6.dirname(jsonPath), { recursive: true });
     fs4.mkdirSync(path6.dirname(mdPath), { recursive: true });
     fs4.writeFileSync(jsonPath, JSON.stringify(report, null, 2) + `
@@ -4079,7 +4384,7 @@ async function runQaCli(argv, opts = {}) {
   const rootFlag = typeof flags.root === "string" ? flags.root : undefined;
   const qaRoot = rootFlag ? path7.resolve(rawCwd, rootFlag) : rawCwd;
   if (flags.help || qaAction === "help" || qaAction === "-h") {
-    console.log(`Usage: ${programLabel} <detect|run|mcp> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`);
+    console.log(`Usage: ${programLabel} <detect|run|mcp> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`);
     return 0;
   }
   if (qaAction === "detect") {
@@ -4119,12 +4424,18 @@ async function runQaCli(argv, opts = {}) {
   if (qaAction === "run") {
     const configPath = typeof flags.config === "string" ? flags.config : undefined;
     const baseCfg = loadQaTargetConfig(qaRoot, configPath);
+    if (flags["allow-mutations"] && typeof flags.env !== "string" && !baseCfg.environment) {
+      console.error("Refusing --allow-mutations without explicit environment confirmation. Pass --env local or --env disposable (or set environment in qa-target.yaml).");
+      return 1;
+    }
     const mergedCfg = {
       ...baseCfg,
       ...typeof flags.env === "string" ? { environment: flags.env } : {},
       ...typeof flags.requirements === "string" ? { requirements: flags.requirements.split(",").map((s) => s.trim()).filter(Boolean) } : {},
       ...typeof flags["allow-hosts"] === "string" ? { allow_hosts: flags["allow-hosts"].split(",").map((s) => s.trim()).filter(Boolean) } : {},
       ...flags["allow-mutations"] ? { allow_mutations: true } : {},
+      ...flags["allow-external-runners"] ? { allow_external_runners: true } : {},
+      ...flags["allow-mcp-exec"] ? { allow_mcp_exec: true } : {},
       ...typeof flags["min-repro"] === "string" ? { min_repro_runs: Number(flags["min-repro"]) } : {},
       surfaces: {
         ...baseCfg.surfaces,

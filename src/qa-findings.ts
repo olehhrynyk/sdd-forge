@@ -118,7 +118,42 @@ const SENSITIVE_QUERY_PARAM_RE =
   /([?&](?:token|access_token|api_key|apikey|key|secret|password|passwd|auth|jwt|session|sig|signature)=)[^&#\s]+/gi;
 const SENSITIVE_HEADER_RE =
   /((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*[:=]\s*)[^\r\n,;]+/gi;
+const BEARER_OR_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const SENSITIVE_KEY_PART =
+  "(?:[a-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?id|credential|jwt)[a-z0-9_.-]*)";
+const SENSITIVE_JSON_FIELD_RE = new RegExp(
+  `(["']${SENSITIVE_KEY_PART}["']\\s*:\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^,\\s}\\]"']+)`,
+  "gi",
+);
+const SENSITIVE_KV_FIELD_RE = new RegExp(
+  `(\\b${SENSITIVE_KEY_PART}\\s*=\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]"'&]+)`,
+  "gi",
+);
+const SENSITIVE_KEY_NAME_RE =
+  /(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?id|credential|jwt)/i;
 const CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
+
+/**
+ * Recursively scrubs sensitive key names (passwords, tokens, secrets, API keys) from structured
+ * JSON/DB row objects before serialization into findings or evidence.
+ */
+export function redactSensitiveObject(value: unknown, depth = 0): unknown {
+  if (depth > 6 || value === null || value === undefined) return value;
+  if (typeof value === "string") return redactQaText(value, 320);
+  if (Array.isArray(value)) return value.slice(0, 20).map((item) => redactSensitiveObject(item, depth + 1));
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_KEY_NAME_RE.test(k)) {
+        out[k] = "[REDACTED:secret-field]";
+      } else {
+        out[k] = redactSensitiveObject(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
 
 function passesLuhn(digits: string): boolean {
   let sum = 0;
@@ -158,6 +193,9 @@ export function redactQaText(raw: unknown, maxLen = 400): string {
   }
   text = text.replace(SENSITIVE_QUERY_PARAM_RE, "$1[REDACTED:query-secret]");
   text = text.replace(SENSITIVE_HEADER_RE, "$1[REDACTED:header-secret]");
+  text = text.replace(BEARER_OR_BASIC_RE, "$1 [REDACTED:auth-token]");
+  text = text.replace(SENSITIVE_JSON_FIELD_RE, '$1"[REDACTED:secret-field]"');
+  text = text.replace(SENSITIVE_KV_FIELD_RE, "$1[REDACTED:secret-field]");
   text = text.replace(RAW_EMAIL_RE, "[REDACTED:email]");
   text = text.replace(RAW_SSN_RE, "[REDACTED:ssn]");
   text = text.replace(RAW_PHONE_RE, "[REDACTED:phone]");
@@ -456,7 +494,7 @@ export function renderQaFindingsMarkdown(report: QaFindingsReport): string {
 export function readSanitizedQaFindingsReport(reportPath: string): QaFindingsReport {
   const abs = path.resolve(reportPath);
   if (!fs.existsSync(abs)) {
-    throw new Error(`QA findings ledger not found at '${abs}'. Run 'bun run qa run' first.`);
+    throw new Error(`QA findings ledger not found at '${abs}'. Run the QA runner first to generate qa-findings.json.`);
   }
   const raw = JSON.parse(fs.readFileSync(abs, "utf8")) as Partial<QaFindingsReport>;
   if (!raw || (raw.schemaVersion !== "1.0.0" && raw.schemaVersion !== "1.1.0") || !Array.isArray(raw.findings)) {

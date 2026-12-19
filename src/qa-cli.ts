@@ -51,7 +51,7 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
 
   if (flags.help || qaAction === "help" || qaAction === "-h") {
     console.log(
-      `Usage: ${programLabel} <detect|run|mcp> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`,
+      `Usage: ${programLabel} <detect|run|mcp> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`,
     );
     return 0;
   }
@@ -110,6 +110,15 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
   if (qaAction === "run") {
     const configPath = typeof flags.config === "string" ? flags.config : undefined;
     const baseCfg: QaTargetConfig = loadQaTargetConfig(qaRoot, configPath);
+
+    // Require explicit environment declaration (`--env local|disposable` or config `environment:`) when passing `--allow-mutations`
+    if (flags["allow-mutations"] && typeof flags.env !== "string" && !baseCfg.environment) {
+      console.error(
+        "Refusing --allow-mutations without explicit environment confirmation. Pass --env local or --env disposable (or set environment in qa-target.yaml).",
+      );
+      return 1;
+    }
+
     const mergedCfg: QaTargetConfig = {
       ...baseCfg,
       ...(typeof flags.env === "string"
@@ -122,6 +131,8 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
         ? { allow_hosts: flags["allow-hosts"].split(",").map((s) => s.trim()).filter(Boolean) }
         : {}),
       ...(flags["allow-mutations"] ? { allow_mutations: true } : {}),
+      ...(flags["allow-external-runners"] ? { allow_external_runners: true } : {}),
+      ...(flags["allow-mcp-exec"] ? { allow_mcp_exec: true } : {}),
       ...(typeof flags["min-repro"] === "string" ? { min_repro_runs: Number(flags["min-repro"]) } : {}),
       surfaces: {
         ...baseCfg.surfaces,

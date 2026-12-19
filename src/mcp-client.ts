@@ -58,6 +58,42 @@ export function expandEnvPlaceholders(
   });
 }
 
+const MINIMAL_SUBPROCESS_ENV_KEYS = [
+  "PATH",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "LC_ALL",
+  "TZ",
+  "NO_COLOR",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+] as const;
+
+/**
+ * Constructs a strictly minimal allowlisted environment for child subprocesses (MCP servers,
+ * QA runners, external CLI tools). Never forwards ambient secrets, API tokens, or `HOME`
+ * from `process.env` unless explicitly declared in `declaredEnv` (with `${VAR}` expansion).
+ */
+export function buildMinimalSubprocessEnv(
+  declaredEnv?: Record<string, string>,
+  envSource: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of MINIMAL_SUBPROCESS_ENV_KEYS) {
+    const val = envSource[key];
+    if (val !== undefined) out[key] = val;
+  }
+  if (declaredEnv) {
+    for (const [k, v] of Object.entries(declaredEnv)) {
+      out[k] = expandEnvPlaceholders(v, envSource);
+    }
+  }
+  return out;
+}
+
 /**
  * Runs a single request (or tools/list) against a local stdio MCP server synchronously via Bun.spawnSync.
  * Using a synchronous single-session pipe avoids async event-loop friction inside synchronous VCS adapters
@@ -91,19 +127,12 @@ function runMcpSessionSync(
   });
 
   const resolvedArgs = spec.args.map((a) => expandEnvPlaceholders(a));
-  const resolvedEnv: Record<string, string | undefined> | undefined = spec.env
-    ? {
-        ...process.env,
-        ...Object.fromEntries(
-          Object.entries(spec.env).map(([k, v]) => [k, expandEnvPlaceholders(v)]),
-        ),
-      }
-    : undefined;
+  const minimalEnv = buildMinimalSubprocessEnv(spec.env);
 
   const stdinPayload = `${initReq}\n${initializedNotif}\n${callReq}\n`;
   const proc = Bun.spawnSync([spec.command, ...resolvedArgs], {
     cwd: spec.cwd,
-    env: resolvedEnv ?? process.env,
+    env: minimalEnv,
     stdin: new TextEncoder().encode(stdinPayload),
     stdout: "pipe",
     stderr: "pipe",

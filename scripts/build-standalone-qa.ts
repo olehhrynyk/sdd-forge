@@ -69,6 +69,12 @@ function auditGeneratedBundleText(text: string, outName: string, repoRoot: strin
     errors.push(`${outName}: absolute repository path '${normRoot}' leaked into standalone bundle`);
   }
 
+  // Exclude the top comment header line (`Rebuild & verify with: bun run qa:bundle...`) when scanning for SDD-only runtime hints
+  const bodyWithoutHeader = text.replace(/^(?:#!.*\n|\/\/.*\n)+/, "");
+  if (/\bbun run (?:qa|reconcile)\b/.test(bodyWithoutHeader)) {
+    errors.push(`${outName}: SDD-Forge-only CLI hint ('bun run qa' / 'bun run reconcile') leaked into standalone bundle`);
+  }
+
   return errors;
 }
 

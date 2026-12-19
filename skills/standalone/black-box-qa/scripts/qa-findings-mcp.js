@@ -84,6 +84,10 @@ var RAW_PHONE_RE = /(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\
 var RAW_SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
 var SENSITIVE_QUERY_PARAM_RE = /([?&](?:token|access_token|api_key|apikey|key|secret|password|passwd|auth|jwt|session|sig|signature)=)[^&#\s]+/gi;
 var SENSITIVE_HEADER_RE = /((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*[:=]\s*)[^\r\n,;]+/gi;
+var BEARER_OR_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+var SENSITIVE_KEY_PART = "(?:[a-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?id|credential|jwt)[a-z0-9_.-]*)";
+var SENSITIVE_JSON_FIELD_RE = new RegExp(`(["']${SENSITIVE_KEY_PART}["']\\s*:\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^,\\s}\\]"']+)`, "gi");
+var SENSITIVE_KV_FIELD_RE = new RegExp(`(\\b${SENSITIVE_KEY_PART}\\s*=\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]"'&]+)`, "gi");
 var CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
 function passesLuhn(digits) {
   let sum = 0;
@@ -119,6 +123,9 @@ function redactQaText(raw, maxLen = 400) {
   }
   text = text.replace(SENSITIVE_QUERY_PARAM_RE, "$1[REDACTED:query-secret]");
   text = text.replace(SENSITIVE_HEADER_RE, "$1[REDACTED:header-secret]");
+  text = text.replace(BEARER_OR_BASIC_RE, "$1 [REDACTED:auth-token]");
+  text = text.replace(SENSITIVE_JSON_FIELD_RE, '$1"[REDACTED:secret-field]"');
+  text = text.replace(SENSITIVE_KV_FIELD_RE, "$1[REDACTED:secret-field]");
   text = text.replace(RAW_EMAIL_RE, "[REDACTED:email]");
   text = text.replace(RAW_SSN_RE, "[REDACTED:ssn]");
   text = text.replace(RAW_PHONE_RE, "[REDACTED:phone]");
@@ -149,7 +156,7 @@ function sanitizeQaUrl(rawUrl) {
 function readSanitizedQaFindingsReport(reportPath) {
   const abs = path.resolve(reportPath);
   if (!fs.existsSync(abs)) {
-    throw new Error(`QA findings ledger not found at '${abs}'. Run 'bun run qa run' first.`);
+    throw new Error(`QA findings ledger not found at '${abs}'. Run the QA runner first to generate qa-findings.json.`);
   }
   const raw = JSON.parse(fs.readFileSync(abs, "utf8"));
   if (!raw || raw.schemaVersion !== "1.0.0" && raw.schemaVersion !== "1.1.0" || !Array.isArray(raw.findings)) {

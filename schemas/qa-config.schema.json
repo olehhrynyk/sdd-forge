@@ -26,6 +26,14 @@
       "type": "boolean",
       "default": false
     },
+    "allow_external_runners": {
+      "type": "boolean",
+      "default": false
+    },
+    "allow_mcp_exec": {
+      "type": "boolean",
+      "default": false
+    },
     "min_repro_runs": {
       "type": "integer",
       "minimum": 1,

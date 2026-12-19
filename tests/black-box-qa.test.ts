@@ -254,10 +254,29 @@ describe("Isolated Adaptive Black-Box QA Harness, Database-Agnostic Data Adapter
       "utf8",
     );
 
+    // Without explicit allow_mcp_exec opt-in, MCP execution from .mcp.json is fail-closed skipped
+    const mcpBlockedRes = await runBlackBoxQa({
+      targetRoot: repo,
+      writeReports: false,
+      configOverride: {
+        min_repro_runs: 2,
+        surfaces: {
+          data: {
+            engine: "mcp",
+            mcp_server: "warehouse",
+            mcp_tool: "sqlite_read_aggregates",
+            queries: [{ name: "q", sql: "SELECT COUNT(*) FROM fact_sales", expect_max_rows: 0 }],
+          },
+        },
+      },
+    });
+    expect(mcpBlockedRes.report.skippedSurfaces.some((s) => s.adapter === "mcp" && s.reason.includes("allow_mcp_exec"))).toBe(true);
+
     const mcpDataRes = await runBlackBoxQa({
       targetRoot: repo,
       writeReports: false,
       configOverride: {
+        allow_mcp_exec: true,
         min_repro_runs: 2,
         surfaces: {
           data: {

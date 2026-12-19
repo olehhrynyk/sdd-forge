@@ -1,11 +1,12 @@
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
-import { callMcpToolSync, type McpServerSpec } from "./mcp-client.ts";
+import { buildMinimalSubprocessEnv, callMcpToolSync, type McpServerSpec } from "./mcp-client.ts";
 import { runAiQaSurface, type QaAiConfig } from "./qa-ai.ts";
 import {
   buildQaFindingsLedger,
   redactQaText,
+  redactSensitiveObject,
   renderQaFindingsMarkdown,
   sanitizeQaUrl,
   type QaEnvironment,
@@ -42,6 +43,10 @@ export interface QaTargetConfig {
   requirements?: string[];
   allow_hosts?: string[];
   allow_mutations?: boolean;
+  /** Explicit opt-in required before executing external test runners (Hurl, Playwright). */
+  allow_external_runners?: boolean;
+  /** Explicit opt-in required before spawning `.mcp.json` commands during QA. */
+  allow_mcp_exec?: boolean;
   min_repro_runs?: number;
   budgets?: {
     max_requests?: number;
@@ -190,8 +195,115 @@ export function validateQaHttpMethod(
   return { ok: true, method: upper };
 }
 
+const FORBIDDEN_SQL_FUNCTIONS_RE =
+  /\b(pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|setval|nextval|pg_advisory_lock|pg_try_advisory_lock|pg_advisory_xact_lock|lo_create|lo_import|lo_export|lo_unlink|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|dblink|dblink_exec|load_file|sys_exec|sys_eval)\s*\(/i;
+
+/**
+ * Resolves a path strictly inside `targetRoot`, defending against both `..` traversal
+ * and symlink escapes (comparing `fs.realpathSync` of the deepest existing ancestor).
+ */
+export function resolveConfinedRepoPath(
+  targetRoot: string,
+  candidatePath: string,
+  label = "path",
+): { ok: true; absPath: string } | { ok: false; error: string } {
+  if (!candidatePath || !candidatePath.trim() || candidatePath.includes("\0")) {
+    return { ok: false, error: `Invalid ${label}: empty or contains null byte.` };
+  }
+  const absRoot = path.resolve(targetRoot);
+  const resolved = path.resolve(absRoot, candidatePath);
+  if (resolved !== absRoot && !resolved.startsWith(absRoot + path.sep)) {
+    return {
+      ok: false,
+      error: `Refused ${label} '${redactQaText(candidatePath, 100)}': resolves outside target repository.`,
+    };
+  }
+  try {
+    const realRoot = fs.realpathSync(absRoot);
+    // Walk up until we find an existing ancestor so non-existent output files still check parent symlinks
+    let probePath = resolved;
+    while (!fs.existsSync(probePath)) {
+      const parent = path.dirname(probePath);
+      if (parent === probePath) break;
+      probePath = parent;
+    }
+    if (fs.existsSync(probePath)) {
+      const realAncestor = fs.realpathSync(probePath);
+      if (realAncestor !== realRoot && !realAncestor.startsWith(realRoot + path.sep)) {
+        return {
+          ok: false,
+          error: `Refused ${label} '${redactQaText(candidatePath, 100)}': symlink resolves outside target repository.`,
+        };
+      }
+    }
+  } catch {
+    return { ok: false, error: `Unable to verify realpath containment for ${label}.` };
+  }
+  return { ok: true, absPath: resolved };
+}
+
+/**
+ * Defense-in-depth static pre-scan of `.hurl` files before spawning `hurl --test`.
+ * Rejects unresolved template hosts (`{{...}}`), non-allowlisted URLs, and mutating verbs
+ * when `allowMutations` is false. Always paired with fail-closed `allow_external_runners` opt-in.
+ */
+export function auditHurlDirectorySafety(
+  hurlDirAbs: string,
+  policy: { allowHosts: string[]; allowNonLocal: boolean; allowMutations: boolean; environment: QaEnvironment },
+): { ok: true; filesScanned: number } | { ok: false; error: string } {
+  const hurlFiles: string[] = [];
+  const collect = (cur: string) => {
+    const stat = fs.statSync(cur);
+    if (stat.isFile()) {
+      if (cur.endsWith(".hurl")) hurlFiles.push(cur);
+      return;
+    }
+    for (const e of fs.readdirSync(cur, { withFileTypes: true })) {
+      const full = path.join(cur, e.name);
+      if (e.isDirectory()) collect(full);
+      else if (e.isFile() && e.name.endsWith(".hurl")) hurlFiles.push(full);
+    }
+  };
+  collect(hurlDirAbs);
+  const reqLineRe = /^\s*(GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE|CONNECT|TRACE)\s+(\S+)/i;
+
+  for (const file of hurlFiles) {
+    const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const m = trimmed.match(reqLineRe);
+      if (!m) continue;
+      const method = m[1].toUpperCase();
+      const rawTarget = m[2];
+      const methodCheck = validateQaHttpMethod(method, {
+        allowMutations: policy.allowMutations,
+        environment: policy.environment,
+      });
+      if (!methodCheck.ok) {
+        return { ok: false, error: `${path.basename(file)}: ${methodCheck.error}` };
+      }
+      if (rawTarget.includes("{{")) {
+        return {
+          ok: false,
+          error: `${path.basename(file)}: dynamic Hurl template URL '${redactQaText(rawTarget, 80)}' cannot be statically verified against host allowlist.`,
+        };
+      }
+      const urlCheck = validateQaTargetUrl(rawTarget, {
+        allowHosts: policy.allowHosts,
+        allowNonLocal: policy.allowNonLocal,
+      });
+      if (!urlCheck.ok) {
+        return { ok: false, error: `${path.basename(file)}: ${urlCheck.error}` };
+      }
+    }
+  }
+  return { ok: true, filesScanned: hurlFiles.length };
+}
+
 /**
  * Mechanical read-only SQL wall shared across ALL database adapters (SQLite, Postgres, MySQL, DuckDB, MCP).
+ * Always paired with DB-enforced read-only connections/transactions and least-privilege DB roles.
  */
 export function validateReadOnlySql(sql: string): { ok: true; normalized: string } | { ok: false; error: string } {
   const stripped = sql
@@ -211,7 +323,66 @@ export function validateReadOnlySql(sql: string): { ok: true; normalized: string
   if (FORBIDDEN_SQL_KEYWORDS_RE.test(withoutTrailingSemi)) {
     return { ok: false, error: "SQL query contains a forbidden mutating or system keyword." };
   }
+  if (FORBIDDEN_SQL_FUNCTIONS_RE.test(withoutTrailingSemi)) {
+    return { ok: false, error: "SQL query invokes a forbidden side-effecting or privileged database function." };
+  }
   return { ok: true, normalized: withoutTrailingSemi };
+}
+
+export interface ReadOnlySqlClientLike {
+  unsafe: (q: string) => Promise<Record<string, unknown>[]>;
+  begin?: <T>(fn: (tx: { unsafe: (q: string) => Promise<Record<string, unknown>[]> }) => Promise<T>) => Promise<T>;
+  close: () => Promise<void>;
+}
+
+class ReadOnlyRollbackSentinel {
+  constructor(public readonly rows: Record<string, unknown>[]) {}
+}
+
+/**
+ * Executes a validated query on Postgres or MySQL strictly inside a database-enforced
+ * `READ ONLY` transaction followed by an unconditional `ROLLBACK` so zero mutations can commit.
+ * Note: operators should still connect using a least-privilege read-only database role.
+ */
+export async function executeSqlInReadOnlyTransaction(
+  client: ReadOnlySqlClientLike,
+  engine: "postgres" | "mysql",
+  sql: string,
+): Promise<Record<string, unknown>[]> {
+  const check = validateReadOnlySql(sql);
+  if (!check.ok) throw new Error(check.error);
+
+  if (typeof client.begin === "function") {
+    try {
+      await client.begin(async (tx) => {
+        // Enforce DB-level read-only transaction mode inside the pinned transaction connection
+        await tx.unsafe("SET TRANSACTION READ ONLY");
+        const rows = await tx.unsafe(check.normalized);
+        // Throwing sentinel forces Bun.SQL to ROLLBACK unconditionally
+        throw new ReadOnlyRollbackSentinel(Array.isArray(rows) ? rows : []);
+      });
+      return [];
+    } catch (err) {
+      if (err instanceof ReadOnlyRollbackSentinel) {
+        return err.rows;
+      }
+      throw err;
+    }
+  }
+
+  // Fallback for single-connection drivers lacking `begin()` callback
+  const beginStmt = engine === "mysql" ? "START TRANSACTION READ ONLY" : "BEGIN TRANSACTION READ ONLY";
+  await client.unsafe(beginStmt);
+  try {
+    const rows = await client.unsafe(check.normalized);
+    return Array.isArray(rows) ? rows : [];
+  } finally {
+    try {
+      await client.unsafe("ROLLBACK");
+    } catch {
+      // Ignore rollback errors if connection already aborted
+    }
+  }
 }
 
 export function resolveEnvOnlyDsn(dsnEnv: string): { ok: true; dsn: string; envName: string } | { ok: false; error: string } {
@@ -628,6 +799,7 @@ async function createReadOnlyDataAdapter(
   targetRoot: string,
   dataCfg: NonNullable<NonNullable<QaTargetConfig["surfaces"]>["data"]>,
   probe: (name: string) => string | null,
+  opts?: { allowMcpExec?: boolean },
 ): Promise<{ ok: true; adapter: QaReadOnlyDataAdapter } | { ok: false; skipped: QaSkippedSurface }> {
   const engine = dataCfg.engine ?? "sqlite";
 
@@ -635,7 +807,11 @@ async function createReadOnlyDataAdapter(
     if (!dataCfg.path) {
       return { ok: false, skipped: { surface: "data", adapter: "sqlite", reason: "No sqlite path configured." } };
     }
-    const dbPath = path.resolve(targetRoot, dataCfg.path);
+    const dbCheck = resolveConfinedRepoPath(targetRoot, dataCfg.path, "surfaces.data.path");
+    if (!dbCheck.ok) {
+      return { ok: false, skipped: { surface: "data", adapter: "sqlite", reason: dbCheck.error } };
+    }
+    const dbPath = dbCheck.absPath;
     if (!fs.existsSync(dbPath)) {
       return { ok: false, skipped: { surface: "data", adapter: "sqlite", reason: `SQLite DB not found at '${dataCfg.path}'.` } };
     }
@@ -669,7 +845,14 @@ async function createReadOnlyDataAdapter(
         },
       };
     }
-    const dbPath = dataCfg.path ? path.resolve(targetRoot, dataCfg.path) : ":memory:";
+    let dbPath = ":memory:";
+    if (dataCfg.path) {
+      const dbCheck = resolveConfinedRepoPath(targetRoot, dataCfg.path, "surfaces.data.path");
+      if (!dbCheck.ok) {
+        return { ok: false, skipped: { surface: "data", adapter: "duckdb", reason: dbCheck.error } };
+      }
+      dbPath = dbCheck.absPath;
+    }
     return {
       ok: true,
       adapter: {
@@ -678,7 +861,12 @@ async function createReadOnlyDataAdapter(
           const check = validateReadOnlySql(sql);
           if (!check.ok) throw new Error(check.error);
           const args = dbPath === ":memory:" ? ["-json", "-c", check.normalized] : ["-readonly", "-json", dbPath, "-c", check.normalized];
-          const proc = Bun.spawnSync([bin, ...args], { stdout: "pipe", stderr: "pipe", timeout: 15_000 });
+          const proc = Bun.spawnSync([bin, ...args], {
+            env: buildMinimalSubprocessEnv(),
+            stdout: "pipe",
+            stderr: "pipe",
+            timeout: 15_000,
+          });
           if (proc.exitCode !== 0) {
             throw new Error(new TextDecoder().decode(proc.stderr).trim() || `duckdb exited ${proc.exitCode}`);
           }
@@ -697,7 +885,7 @@ async function createReadOnlyDataAdapter(
         skipped: {
           surface: "data",
           adapter: engine,
-          reason: `No env-only dsn_env configured for '${engine}' (set surfaces.data.dsn_env: QA_DB_URL).`,
+          reason: `No env-only dsn_env configured for '${engine}' (set surfaces.data.dsn_env: QA_DB_URL using a read-only DB role).`,
         },
       };
     }
@@ -707,10 +895,7 @@ async function createReadOnlyDataAdapter(
     }
     // Use Bun 1.3's native built-in SQL client (zero external npm dependencies)
     const bunGlobal = Bun as unknown as {
-      SQL?: new (url: string) => {
-        unsafe: (q: string) => Promise<Record<string, unknown>[]>;
-        close: () => Promise<void>;
-      };
+      SQL?: new (url: string) => ReadOnlySqlClientLike;
     };
     if (!bunGlobal.SQL) {
       return {
@@ -724,11 +909,7 @@ async function createReadOnlyDataAdapter(
       adapter: {
         engine,
         async query(sql: string) {
-          const check = validateReadOnlySql(sql);
-          if (!check.ok) throw new Error(check.error);
-          // Execute inside read-only session semantics where supported
-          const rows = await client.unsafe(check.normalized);
-          return Array.isArray(rows) ? rows : [];
+          return executeSqlInReadOnlyTransaction(client, engine, sql);
         },
         async close() {
           await client.close();
@@ -738,6 +919,16 @@ async function createReadOnlyDataAdapter(
   }
 
   if (engine === "mcp") {
+    if (!opts?.allowMcpExec) {
+      return {
+        ok: false,
+        skipped: {
+          surface: "data",
+          adapter: "mcp",
+          reason: "MCP command execution from .mcp.json requires explicit opt-in (allow_mcp_exec: true or --allow-mcp-exec).",
+        },
+      };
+    }
     const serverName = dataCfg.mcp_server;
     const toolName = dataCfg.mcp_tool;
     if (!serverName || !toolName) {
@@ -750,9 +941,11 @@ async function createReadOnlyDataAdapter(
         },
       };
     }
-    const mcpConfigPath = dataCfg.mcp_config
-      ? path.resolve(targetRoot, dataCfg.mcp_config)
-      : path.join(targetRoot, ".mcp.json");
+    const mcpCheck = resolveConfinedRepoPath(targetRoot, dataCfg.mcp_config ?? ".mcp.json", "surfaces.data.mcp_config");
+    if (!mcpCheck.ok) {
+      return { ok: false, skipped: { surface: "data", adapter: "mcp", reason: mcpCheck.error } };
+    }
+    const mcpConfigPath = mcpCheck.absPath;
     let servers: Record<string, McpServerSpec> = {};
     if (fs.existsSync(mcpConfigPath)) {
       try {
@@ -1071,7 +1264,13 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
           const finding = await runWithReproConfirmation(minReproRuns, async () => {
             const proc = Bun.spawnSync(
               [schBin, "run", openapiFile, "--url", baseCheck.url.toString(), "--max-examples", "10", "--method", "GET"],
-              { cwd: absRoot, stdout: "pipe", stderr: "pipe", timeout: Math.min(30_000, budgets.maxDurationMs) },
+              {
+                cwd: absRoot,
+                env: buildMinimalSubprocessEnv(),
+                stdout: "pipe",
+                stderr: "pipe",
+                timeout: Math.min(30_000, budgets.maxDurationMs),
+              },
             );
             if (proc.exitCode === 0) return { passed: true };
             const out = new TextDecoder().decode(proc.stdout) + "\n" + new TextDecoder().decode(proc.stderr);
@@ -1099,43 +1298,87 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         }
       }
 
-      // Optional external tool: Hurl (when hurl_dir configured & hurl on PATH)
+      // Optional external tool: Hurl (fail-closed executable runner: requires opt-in + local/disposable + path confinement + static URL/method pre-scan + minimal env)
       if (apiCfg.hurl_dir) {
         const hurlBin = probe("hurl");
-        const hurlAbs = path.resolve(absRoot, apiCfg.hurl_dir);
-        if (!hurlBin) {
+        const hurlConfined = resolveConfinedRepoPath(absRoot, apiCfg.hurl_dir, "surfaces.api.hurl_dir");
+        if (!hurlConfined.ok) {
+          rawFindings.push({
+            severity: "high",
+            surface: "api",
+            adapter: "hurl",
+            failureClass: "path_escape_blocked",
+            title: `Hurl directory rejected: ${apiCfg.hurl_dir}`,
+            target: apiCfg.hurl_dir,
+            expected: "surfaces.api.hurl_dir confined inside target repository",
+            actual: hurlConfined.error,
+            reproRuns: minReproRuns,
+            reproPassed: 0,
+            repro: { kind: "hurl", summary: `Confine '${apiCfg.hurl_dir}' inside target repository` },
+          });
+        } else if (!fileCfg.allow_external_runners || (environment !== "local" && environment !== "disposable")) {
+          skippedSurfaces.push({
+            surface: "api",
+            adapter: "hurl",
+            reason:
+              "Hurl runner requires BOTH allow_external_runners: true (--allow-external-runners) AND environment: local|disposable.",
+          });
+        } else if (!hurlBin) {
           skippedSurfaces.push({
             surface: "api",
             adapter: "hurl",
             reason: "External 'hurl' not found on PATH; skipped Hurl scenario directory.",
           });
-        } else if (fs.existsSync(hurlAbs)) {
-          const finding = await runWithReproConfirmation(minReproRuns, async () => {
-            const proc = Bun.spawnSync([hurlBin, "--test", hurlAbs], {
-              cwd: absRoot,
-              stdout: "pipe",
-              stderr: "pipe",
-              timeout: Math.min(30_000, budgets.maxDurationMs),
-            });
-            if (proc.exitCode === 0) return { passed: true };
-            const out = new TextDecoder().decode(proc.stdout) + "\n" + new TextDecoder().decode(proc.stderr);
-            return {
-              passed: false,
-              failure: {
-                severity: "high",
-                surface: "api",
-                adapter: "hurl",
-                failureClass: "hurl_scenario_failure",
-                title: `Hurl API scenarios failed (exit ${proc.exitCode})`,
-                target: apiCfg.hurl_dir!,
-                expected: "All Hurl scenario assertions pass",
-                actual: redactQaText(out, 260),
-                repro: { kind: "hurl", summary: `hurl --test '${apiCfg.hurl_dir}'` },
-                evidence: [redactQaText(out, 260)],
-              },
-            };
+        } else if (fs.existsSync(hurlConfined.absPath)) {
+          const hurlSafety = auditHurlDirectorySafety(hurlConfined.absPath, {
+            allowHosts,
+            allowNonLocal: Boolean(options.allowNonLocal),
+            allowMutations,
+            environment,
           });
-          if (finding) rawFindings.push(finding);
+          if (!hurlSafety.ok) {
+            rawFindings.push({
+              severity: "high",
+              surface: "api",
+              adapter: "hurl",
+              failureClass: "safety_policy_violation",
+              title: `Hurl suite '${apiCfg.hurl_dir}' blocked by host/mutation policy`,
+              target: apiCfg.hurl_dir,
+              expected: "All Hurl requests comply with loopback/allow_hosts and HTTP method policies",
+              actual: hurlSafety.error,
+              reproRuns: minReproRuns,
+              reproPassed: 0,
+              repro: { kind: "hurl", summary: `Audit Hurl requests in '${apiCfg.hurl_dir}'` },
+            });
+          } else {
+            const finding = await runWithReproConfirmation(minReproRuns, async () => {
+              const proc = Bun.spawnSync([hurlBin, "--test", hurlConfined.absPath], {
+                cwd: absRoot,
+                env: buildMinimalSubprocessEnv(),
+                stdout: "pipe",
+                stderr: "pipe",
+                timeout: Math.min(30_000, budgets.maxDurationMs),
+              });
+              if (proc.exitCode === 0) return { passed: true };
+              const out = new TextDecoder().decode(proc.stdout) + "\n" + new TextDecoder().decode(proc.stderr);
+              return {
+                passed: false,
+                failure: {
+                  severity: "high",
+                  surface: "api",
+                  adapter: "hurl",
+                  failureClass: "hurl_scenario_failure",
+                  title: `Hurl API scenarios failed (exit ${proc.exitCode})`,
+                  target: apiCfg.hurl_dir!,
+                  expected: "All Hurl scenario assertions pass",
+                  actual: redactQaText(out, 260),
+                  repro: { kind: "hurl", summary: `hurl --test '${apiCfg.hurl_dir}'` },
+                  evidence: [redactQaText(out, 260)],
+                },
+              };
+            });
+            if (finding) rawFindings.push(finding);
+          }
         }
       }
     }
@@ -1288,50 +1531,69 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         if (finding) rawFindings.push(finding);
       }
 
-      // Optional external tool: Playwright CLI when spec configured & locally installed (zero auto-install)
+      // Optional external tool: Playwright CLI (fail-closed executable runner: requires opt-in + local/disposable + path confinement + minimal env)
       if (uiCfg.playwright_spec) {
         const pwBin = probe("playwright");
-        if (!pwBin) {
+        const specConfined = resolveConfinedRepoPath(absRoot, uiCfg.playwright_spec, "surfaces.ui.playwright_spec");
+        if (!specConfined.ok) {
+          rawFindings.push({
+            severity: "high",
+            surface: "ui",
+            adapter: "playwright",
+            failureClass: "path_escape_blocked",
+            title: `Playwright spec path rejected: ${uiCfg.playwright_spec}`,
+            target: uiCfg.playwright_spec,
+            expected: "surfaces.ui.playwright_spec confined inside target repository",
+            actual: specConfined.error,
+            reproRuns: minReproRuns,
+            reproPassed: 0,
+            repro: { kind: "playwright", summary: `Confine '${uiCfg.playwright_spec}' inside target repository` },
+          });
+        } else if (!pwBin) {
           skippedSurfaces.push({
             surface: "ui",
             adapter: "playwright",
             reason: "External 'playwright' binary not found on PATH/node_modules/.bin (zero-dep UI HTTP/asset checks still ran).",
           });
-        } else {
-          const specAbs = path.resolve(absRoot, uiCfg.playwright_spec);
-          if (fs.existsSync(specAbs)) {
-            const finding = await runWithReproConfirmation(minReproRuns, async () => {
-              const proc = Bun.spawnSync([pwBin, "test", specAbs, "--reporter=line"], {
-                cwd: absRoot,
-                env: { ...process.env, QA_BASE_URL: uiBaseCheck.url.toString() },
-                stdout: "pipe",
-                stderr: "pipe",
-                timeout: Math.min(45_000, budgets.maxDurationMs),
-              });
-              if (proc.exitCode === 0) return { passed: true };
-              const out = new TextDecoder().decode(proc.stdout) + "\n" + new TextDecoder().decode(proc.stderr);
-              return {
-                passed: false,
-                failure: {
-                  severity: "high",
-                  surface: "ui",
-                  adapter: "playwright",
-                  failureClass: "playwright_e2e_failure",
-                  title: `Playwright UI spec '${uiCfg.playwright_spec}' failed (exit ${proc.exitCode})`,
-                  target: uiBaseCheck.url.toString(),
-                  expected: "Playwright UI assertions pass",
-                  actual: redactQaText(out, 280),
-                  repro: {
-                    kind: "playwright",
-                    url: uiBaseCheck.url.toString(),
-                    summary: `playwright test '${uiCfg.playwright_spec}'`,
-                  },
-                  evidence: [redactQaText(out, 260)],
-                },
-              };
+        } else if (!fileCfg.allow_external_runners || (environment !== "local" && environment !== "disposable")) {
+          skippedSurfaces.push({
+            surface: "ui",
+            adapter: "playwright",
+            reason:
+              "Playwright execution requires BOTH allow_external_runners: true (--allow-external-runners) AND environment: local|disposable.",
+          });
+        } else if (fs.existsSync(specConfined.absPath)) {
+          const finding = await runWithReproConfirmation(minReproRuns, async () => {
+            const proc = Bun.spawnSync([pwBin, "test", specConfined.absPath, "--reporter=line"], {
+              cwd: absRoot,
+              env: buildMinimalSubprocessEnv({ QA_BASE_URL: uiBaseCheck.url.toString() }),
+              stdout: "pipe",
+              stderr: "pipe",
+              timeout: Math.min(45_000, budgets.maxDurationMs),
             });
-            if (finding) rawFindings.push(finding);
-          }
+            if (proc.exitCode === 0) return { passed: true };
+            const out = new TextDecoder().decode(proc.stdout) + "\n" + new TextDecoder().decode(proc.stderr);
+            return {
+              passed: false,
+              failure: {
+                severity: "high",
+                surface: "ui",
+                adapter: "playwright",
+                failureClass: "playwright_e2e_failure",
+                title: `Playwright UI spec '${uiCfg.playwright_spec}' failed (exit ${proc.exitCode})`,
+                target: uiBaseCheck.url.toString(),
+                expected: "Playwright UI assertions pass",
+                actual: redactQaText(out, 280),
+                repro: {
+                  kind: "playwright",
+                  url: uiBaseCheck.url.toString(),
+                  summary: `playwright test '${uiCfg.playwright_spec}'`,
+                },
+                evidence: [redactQaText(out, 260)],
+              },
+            };
+          });
+          if (finding) rawFindings.push(finding);
         }
       }
     }
@@ -1346,7 +1608,9 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
   try {
     if (dataCfg && (dataCfg.path || dataCfg.dsn_env || dataCfg.mcp_server || dataCfg.odcs)) {
       surfacesEvaluated.push("data");
-      const adapterRes = await createReadOnlyDataAdapter(absRoot, dataCfg, probe);
+      const adapterRes = await createReadOnlyDataAdapter(absRoot, dataCfg, probe, {
+        allowMcpExec: Boolean(fileCfg.allow_mcp_exec),
+      });
       if (!adapterRes.ok) {
         skippedSurfaces.push(adapterRes.skipped);
       } else {
@@ -1354,10 +1618,13 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         const adapter = sharedDataAdapter;
         // 3a. ODCS v3.1 contract reconciliation (when odcs + sqlite DB provided)
         if (dataCfg.odcs && adapter.engine === "sqlite" && dataCfg.path) {
-          const odcsAbs = path.resolve(absRoot, dataCfg.odcs);
-          const dbAbs = path.resolve(absRoot, dataCfg.path);
-          if (fs.existsSync(odcsAbs)) {
-            const recon = reconcileOdcsContractAgainstSqlite(absRoot, odcsAbs, { dbPath: dbAbs, writeAudit: false });
+          const odcsCheck = resolveConfinedRepoPath(absRoot, dataCfg.odcs, "surfaces.data.odcs");
+          const dbCheck = resolveConfinedRepoPath(absRoot, dataCfg.path, "surfaces.data.path");
+          if (odcsCheck.ok && dbCheck.ok && fs.existsSync(odcsCheck.absPath)) {
+            const recon = reconcileOdcsContractAgainstSqlite(absRoot, odcsCheck.absPath, {
+              dbPath: dbCheck.absPath,
+              writeAudit: false,
+            });
             for (const errMsg of recon.errors) {
               rawFindings.push({
                 severity: "critical",
@@ -1372,29 +1639,30 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
                 reproPassed: 0,
                 repro: {
                   kind: "odcs",
-                  summary: `bun run reconcile -- --db '${dataCfg.path}' --contract '${dataCfg.odcs}'`,
+                  summary: `Reconcile SQLite DB '${dataCfg.path}' against ODCS contract '${dataCfg.odcs}'`,
                 },
                 evidence: [errMsg],
               });
             }
             for (const qc of recon.qualityChecks) {
-              if (!qc.passed) {
+              if (!qc.ok) {
+                const detailText = qc.detail ?? `observed=${String(qc.observed)}, expected=${qc.expected}`;
                 rawFindings.push({
-                  severity: "high",
+                  severity: qc.severity === "error" ? "high" : "medium",
                   surface: "data",
                   adapter: "odcs_reconciler",
                   failureClass: "odcs_quality_violation",
-                  title: `ODCS quality check failed: ${qc.description ?? qc.rule}`,
-                  target: `${dataCfg.path} (${qc.table})`,
-                  expected: `ODCS quality rule '${qc.rule}' satisfied`,
-                  actual: qc.message,
+                  title: `ODCS quality check failed: ${qc.label} (${qc.ruleType})`,
+                  target: `${dataCfg.path} (${dataCfg.odcs})`,
+                  expected: qc.expected,
+                  actual: detailText,
                   reproRuns: minReproRuns,
                   reproPassed: 0,
                   repro: {
                     kind: "odcs",
-                    summary: `bun run reconcile -- --db '${dataCfg.path}' --contract '${dataCfg.odcs}'`,
+                    summary: `Reconcile SQLite DB '${dataCfg.path}' against ODCS contract '${dataCfg.odcs}'`,
                   },
-                  evidence: [qc.message],
+                  evidence: [detailText],
                 });
               }
             }
@@ -1455,7 +1723,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
                   expected: `<= ${q.expect_max_rows} row(s)`,
                   actual: `${rows.length} row(s) returned`,
                   repro: { kind: "sql_readonly", sql: sqlCheck.normalized, summary: `Execute '${q.name}' on ${adapter.engine}` },
-                  evidence: [redactQaText(JSON.stringify(rows.slice(0, 3)), 240)],
+                  evidence: [redactQaText(JSON.stringify(redactSensitiveObject(rows.slice(0, 3))), 240)],
                 },
               };
             }
@@ -1492,7 +1760,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
                   expected: "Zero raw email addresses in analytics/output query results",
                   actual: "Raw email pattern detected in returned row(s)",
                   repro: { kind: "sql_readonly", sql: sqlCheck.normalized, summary: `Execute '${q.name}' on ${adapter.engine}` },
-                  evidence: [redactQaText(serialized, 200)],
+                  evidence: [redactQaText(JSON.stringify(redactSensitiveObject(rows.slice(0, 3))), 200)],
                 },
               };
             }
@@ -1516,6 +1784,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         config: semCfg,
         minReproRuns,
         maxDurationMs: budgets.maxDurationMs,
+        allowMcpExec: Boolean(fileCfg.allow_mcp_exec),
         binaryProbe: probe,
         validateUrl: (rawUrl) =>
           validateQaTargetUrl(rawUrl, { allowHosts, allowNonLocal: Boolean(options.allowNonLocal) }),
@@ -1590,13 +1859,24 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
   let mdPath: string | undefined;
   if (options.writeReports !== false) {
     const defaultDir = detected.isSddProject ? ".sdd/audit/qa" : ".qa-reports";
-    const outDirAbs = path.resolve(absRoot, options.outDir ?? fileCfg.output?.dir ?? defaultDir);
-    jsonPath = fileCfg.output?.json_path
-      ? path.resolve(absRoot, fileCfg.output.json_path)
-      : path.join(outDirAbs, "qa-findings.json");
-    mdPath = fileCfg.output?.md_path
-      ? path.resolve(absRoot, fileCfg.output.md_path)
-      : path.join(outDirAbs, "qa-findings.md");
+    const outDirCheck = resolveConfinedRepoPath(absRoot, options.outDir ?? fileCfg.output?.dir ?? defaultDir, "output.dir");
+    if (!outDirCheck.ok) {
+      throw new Error(outDirCheck.error);
+    }
+    const jsonCheck = fileCfg.output?.json_path
+      ? resolveConfinedRepoPath(absRoot, fileCfg.output.json_path, "output.json_path")
+      : resolveConfinedRepoPath(absRoot, path.join(outDirCheck.absPath, "qa-findings.json"), "output.json_path");
+    if (!jsonCheck.ok) {
+      throw new Error(jsonCheck.error);
+    }
+    const mdCheck = fileCfg.output?.md_path
+      ? resolveConfinedRepoPath(absRoot, fileCfg.output.md_path, "output.md_path")
+      : resolveConfinedRepoPath(absRoot, path.join(outDirCheck.absPath, "qa-findings.md"), "output.md_path");
+    if (!mdCheck.ok) {
+      throw new Error(mdCheck.error);
+    }
+    jsonPath = jsonCheck.absPath;
+    mdPath = mdCheck.absPath;
     fs.mkdirSync(path.dirname(jsonPath), { recursive: true });
     fs.mkdirSync(path.dirname(mdPath), { recursive: true });
     fs.writeFileSync(jsonPath, JSON.stringify(report, null, 2) + "\n", "utf8");

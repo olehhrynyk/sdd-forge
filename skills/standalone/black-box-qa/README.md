@@ -26,9 +26,9 @@ Or keep it anywhere on your machine (e.g. `~/.skills/black-box-qa`) and run its 
 
 ---
 
-## 2. Quick Start (With Bun Installed)
+## 2. Quick Start (With Bun >= 1.3.0 Installed)
 
-The bundled `scripts/qa.js` and `scripts/qa-findings-mcp.js` are self-contained zero-dependency Bun scripts (only built-in `node:*` and `bun:*` modules).
+Requires **Bun `>= 1.3.0`** (for built-in `Bun.YAML`, `Bun.sql`, and `bun:sqlite`). The bundled `scripts/qa.js` and `scripts/qa-findings-mcp.js` are self-contained zero-dependency scripts (only built-in Node/Bun modules).
 
 ```bash
 # 1. Auto-detect requirements, OpenAPI/ODCS contracts, DBs, and installed external tools ($0.00)
@@ -115,8 +115,10 @@ Available read-only MCP tools:
 | Guardrail | Default Behavior | How to Opt In When Needed |
 |---|---|---|
 | **Host allowlist** | Loopback (`127.0.0.1`, `localhost`, `[::1]`) only; redirects revalidated against SSRF | Set `allow_hosts: ["staging.example.com"]` **and** pass `--allow-non-local` |
-| **HTTP methods** | Read-only (`GET`, `HEAD`, `OPTIONS`) only | Set `allow_mutations: true` **and** `environment: local\|disposable` (always blocked on `production`) |
-| **SQL queries** | `SELECT` / `WITH` / `PRAGMA` / `EXPLAIN` only; single statement; env-only `dsn_env` | Non-negotiable (always read-only) |
+| **HTTP methods** | Read-only (`GET`, `HEAD`, `OPTIONS`) only | Pass BOTH `--allow-mutations` **and** explicit `--env local\|disposable` (always blocked on `production`) |
+| **SQL queries** | `SELECT` / `WITH` / `PRAGMA` / `EXPLAIN` only + blocked admin functions + real `READ ONLY` transactions + `ROLLBACK` on Postgres/MySQL; env-only `dsn_env` | Always connect with a **least-privilege read-only DB role** (a `READ ONLY` transaction cannot block privileged `SECURITY DEFINER` functions) |
+| **Output paths** | Report writes (`output.*`) strictly confined inside the target repo (`realpath` symlink-checked) | Non-negotiable |
+| **External runners & MCP** | `hurl`, `playwright`, and `.mcp.json` commands are **disabled by default** and spawned with a minimal allowlisted env (zero ambient `process.env` / `HOME`) | Opt in explicitly via `allow_external_runners: true` (in `local\|disposable`) or `allow_mcp_exec: true` |
 | **Flake filter** | `min_repro_runs: 2` (`2/2` = `verified`, `1/2` = non-blocking `flaky`) | Tune `min_repro_runs` (`1..5`) in `qa-target.yaml` |
 
 ---

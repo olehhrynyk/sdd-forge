@@ -140,7 +140,7 @@ bun run factory doctor    # $0.00 CLI driver binary/flag & .mcp.json stdio hands
 bun run factory board     # Inspect opt-in DeLM Shared Context Board (list [--all] | grep <q> | clear; configured via factory.context_board)
 bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, agy, openhands, codegraph, docker)
 bun run validate          # Validate schemas, SKILL.md frontmatter, adapter contracts, and active project refs
-bun test                  # Run full test suite (276 tests: compiler, onboard, inputs hygiene/provenance/manifest, specialist lenses, devops pack, test-integrity, test_runner gate, adversarial_critic, pre-impl write fence, watchdog/context-board/harness-check, live-state & read-only replay UI, standalone black-box QA across UI/API/Data/Semantic/AI & MCP, evolve search/inbox/feeds/critique, ODPS/ODCS, typed validation/reconcile, SQL/ETL/AI checks, secrets, drivers, reliability, multi-PR concurrency, operations, fuzz, skill scout)
+bun test                  # Run full test suite (283 tests: compiler, onboard, inputs hygiene/provenance/manifest, specialist lenses, devops pack, test-integrity, test_runner gate, adversarial_critic, pre-impl write fence, watchdog/context-board/harness-check, live-state & read-only replay UI, standalone black-box QA across UI/API/Data/Semantic/AI, security hardening & MCP, evolve search/inbox/feeds/critique, ODPS/ODCS, typed validation/reconcile, SQL/ETL/AI checks, secrets, drivers, reliability, multi-PR concurrency, operations, fuzz, skill scout)
 bun run evals             # Run 5-tier offline eval suite (96 evals: routing, guardrails, parity, anti-slop, resilience & precision/recall)
 bun run evals:report      # Run 5-tier evals and emit structured evals/last-report.json scorecard
 bun run evals:live        # (Opt-in) Run live LLM behavioral pressure evals with Promptfoo (evals/promptfoo.yaml)
@@ -210,7 +210,7 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 ├── templates/                           # Self-documented declarative project templates (`onboard.yaml`)
 ├── assets/factory-ui/                   # Zero-dependency read-only Factory Live Dashboard & Run Replay frontend (`index.html`, `styles.css`, `app.js`)
 ├── src/                                 # Zero-dependency Bun/TS compiler, onboarder, sync, upstream, gatekeeper, secret/SQL/ETL/AI checks, slicer, DAG, live-state, UI server, reliability & operations
-├── tests/                               # 55 test suites (276 tests) + tests/fixtures/starter-project/ isolated reference fixture
+├── tests/                               # 56 test suites (283 tests) + tests/fixtures/starter-project/ isolated reference fixture
 ├── evals/                               # 5-tier offline eval suite (96 evals) + opt-in Promptfoo live LLM pressure evals (promptfoo.yaml)
 ├── .github/workflows/ci.yml             # Automated GitHub Actions CI (check:all, gitleaks, fuzz, garden + manual live Promptfoo dispatch)
 ├── data-products/
