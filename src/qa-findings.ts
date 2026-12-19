@@ -666,3 +666,56 @@ export function resolveConfinedRepoPath(
   }
   return { ok: true, absPath: resolved };
 }
+
+/**
+ * Streams an HTTP response body up to `maxBytes`, cancelling the underlying stream immediately
+ * once the cap is reached so oversized or infinite streams cannot exhaust memory.
+ * Must be invoked while the request's AbortController timeout is still active.
+ */
+export async function readResponseBodyBounded(res: Response, maxBytes: number): Promise<string> {
+  const cap = Math.max(0, Math.floor(maxBytes));
+  if (cap === 0) {
+    try {
+      await res.body?.cancel();
+    } catch {
+      // ignore cancel errors
+    }
+    return "";
+  }
+  if (!res.body) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    return new TextDecoder().decode(buf.byteLength > cap ? buf.subarray(0, cap) : buf);
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < cap) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = cap - total;
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore lock errors
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}

@@ -14,44 +14,93 @@ export interface QaCliOptions {
   programLabel?: string;
 }
 
-function parseQaArgs(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
+const QA_BOOLEAN_FLAGS = new Set([
+  "help",
+  "json",
+  "strict",
+  "allow-non-local",
+  "allow-mutations",
+  "allow-external-runners",
+  "allow-mcp-exec",
+  "allow-external-evals",
+]);
+
+export function parseStrictBooleanFlag(name: string, raw: string | boolean | undefined): { ok: true; value: boolean } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true, value: false };
+  if (typeof raw === "boolean") return { ok: true, value: raw };
+  const norm = raw.trim().toLowerCase();
+  if (norm === "true" || norm === "1" || norm === "yes") return { ok: true, value: true };
+  if (norm === "false" || norm === "0" || norm === "no") return { ok: true, value: false };
+  return {
+    ok: false,
+    error: `Invalid boolean value '${raw}' for --${name} (expected true|1|yes or false|0|no).`,
+  };
+}
+
+function parseQaArgs(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean>; errors: string[] } {
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
+  const errors: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token === "--") continue;
     if (token.startsWith("--")) {
       const eqIdx = token.indexOf("=");
       if (eqIdx !== -1) {
-        flags[token.slice(2, eqIdx)] = token.slice(eqIdx + 1);
+        const key = token.slice(2, eqIdx);
+        const val = token.slice(eqIdx + 1);
+        if (QA_BOOLEAN_FLAGS.has(key)) {
+          const parsed = parseStrictBooleanFlag(key, val);
+          if (!parsed.ok) errors.push(parsed.error);
+          else flags[key] = parsed.value;
+        } else {
+          flags[key] = val;
+        }
       } else {
         const key = token.slice(2);
-        const next = argv[i + 1];
-        if (next && !next.startsWith("--")) {
-          flags[key] = next;
-          i++;
+        if (QA_BOOLEAN_FLAGS.has(key)) {
+          // Only consume explicit boolean literals (`--flag false` / `--flag true`); never swallow positionals!
+          const next = argv[i + 1];
+          if (next && /^(?:true|false|1|0|yes|no)$/i.test(next)) {
+            const parsed = parseStrictBooleanFlag(key, next);
+            if (!parsed.ok) errors.push(parsed.error);
+            else flags[key] = parsed.value;
+            i++;
+          } else {
+            flags[key] = true;
+          }
         } else {
-          flags[key] = true;
+          const next = argv[i + 1];
+          if (next && !next.startsWith("--")) {
+            flags[key] = next;
+            i++;
+          } else {
+            flags[key] = true;
+          }
         }
       }
     } else {
       positionals.push(token);
     }
   }
-  return { positionals, flags };
+  return { positionals, flags, errors };
 }
 
 export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise<number> {
   const rawCwd = opts.cwd ? path.resolve(opts.cwd) : process.cwd();
   const programLabel = opts.programLabel ?? "bun scripts/qa.js";
-  const { positionals, flags } = parseQaArgs(argv);
+  const { positionals, flags, errors: parseErrors } = parseQaArgs(argv);
+  if (parseErrors.length > 0) {
+    for (const e of parseErrors) console.error(e);
+    return 1;
+  }
   const qaAction = positionals[0] ?? "detect";
   const rootFlag = typeof flags.root === "string" ? flags.root : undefined;
   const qaRoot = rootFlag ? path.resolve(rawCwd, rootFlag) : rawCwd;
 
-  if (flags.help || qaAction === "help" || qaAction === "-h") {
+  if (flags.help === true || qaAction === "help" || qaAction === "-h") {
     console.log(
-      `Usage: ${programLabel} <detect|run|mcp> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-external-evals] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`,
+      `Usage: ${programLabel} <detect|run|mcp> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`,
     );
     return 0;
   }
@@ -111,9 +160,10 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
     const configPath = typeof flags.config === "string" ? flags.config : undefined;
     const baseCfg: QaTargetConfig = loadQaTargetConfig(qaRoot, configPath);
 
-    // Require explicit operator CLI `--env local|disposable` whenever `--allow-mutations` is passed (never inherit default or repo config!)
+    // Require explicit operator CLI `--env local|disposable` whenever `--allow-mutations` is enabled (never inherit default or repo config!)
     const cliEnv = typeof flags.env === "string" ? (flags.env as QaTargetConfig["environment"]) : undefined;
-    if (flags["allow-mutations"] && cliEnv !== "local" && cliEnv !== "disposable") {
+    const allowMutationsFlag = flags["allow-mutations"] === true;
+    if (allowMutationsFlag && cliEnv !== "local" && cliEnv !== "disposable") {
       console.error(
         "Refusing --allow-mutations without explicit operator confirmation '--env local' or '--env disposable'.",
       );
@@ -191,19 +241,27 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
       },
     };
 
+    const allowMcpEnvVars =
+      typeof flags["allow-mcp-env"] === "string"
+        ? flags["allow-mcp-env"].split(",").map((s) => s.trim()).filter(Boolean)
+        : [];
+    const cliDsnEnv = typeof flags["dsn-env"] === "string" ? flags["dsn-env"].trim() : undefined;
+
     const res = await runBlackBoxQa({
       targetRoot: qaRoot,
       configOverride: mergedCfg,
-      allowNonLocal: Boolean(flags["allow-non-local"]),
-      allowMutations: Boolean(flags["allow-mutations"]),
-      allowExternalRunners: Boolean(flags["allow-external-runners"]),
-      allowMcpExec: Boolean(flags["allow-mcp-exec"]),
-      allowExternalEvals: Boolean(flags["allow-external-evals"]),
+      allowNonLocal: flags["allow-non-local"] === true,
+      allowMutations: allowMutationsFlag,
+      allowExternalRunners: flags["allow-external-runners"] === true,
+      allowMcpExec: flags["allow-mcp-exec"] === true,
+      allowMcpEnvVars,
+      allowExternalEvals: flags["allow-external-evals"] === true,
+      dsnEnv: cliDsnEnv,
       explicitEnvironment: cliEnv,
       outDir: typeof flags.out === "string" ? flags.out : undefined,
     });
 
-    if (flags.json) {
+    if (flags.json === true) {
       console.log(JSON.stringify(res.report, null, 2));
     } else {
       console.log(
@@ -223,7 +281,7 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
         console.log(`  - [${f.id}] ${f.severity.toUpperCase()} (${f.status}) [${f.surface}/${f.adapter}] ${f.title}`);
       }
     }
-    if (flags.strict && res.report.summary.blockingCount > 0) {
+    if (flags.strict === true && res.report.summary.blockingCount > 0) {
       return 1;
     }
     return 0;

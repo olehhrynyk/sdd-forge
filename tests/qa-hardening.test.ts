@@ -7,13 +7,15 @@ import {
   auditHurlDirectorySafety,
   defaultBinaryProbe,
   executeSqlInReadOnlyTransaction,
+  extractOpenApiGetRoutes,
   resolveConfinedRepoPath,
   runBlackBoxQa,
+  validateDsnTargetHost,
   validateReadOnlySql,
 } from "../src/black-box-qa.ts";
 import { buildMinimalSubprocessEnv, callMcpToolSync } from "../src/mcp-client.ts";
-import { runQaCli } from "../src/qa-cli.ts";
-import { redactQaText, redactSensitiveObject } from "../src/qa-findings.ts";
+import { parseStrictBooleanFlag, runQaCli } from "../src/qa-cli.ts";
+import { readResponseBodyBounded, redactQaText, redactSensitiveObject } from "../src/qa-findings.ts";
 
 const tempDirs: string[] = [];
 
@@ -634,6 +636,188 @@ quality:
       expect(fs.readFileSync(envDumpFile, "utf8")).toContain("remote.example.com");
     } finally {
       uiSrv.stop(true);
+    }
+  });
+
+  test("9. Fixes A-G: --out . refused, Hurl non-.hurl/empty blocked, strict boolean flags, MCP env allowlist, CLI-only host-checked DSN, OpenAPI confinement/cap, and streaming body cap + timeout", async () => {
+    const repo = makeTempDir("sdd-qa-ag-");
+    const outsideDir = makeTempDir("sdd-qa-ag-out-");
+
+    // A: --out . refused (cannot point at repo root)
+    await expect(
+      runBlackBoxQa({
+        targetRoot: repo,
+        outDir: ".",
+      }),
+    ).rejects.toThrow(/dedicated subdirectory|repository root/i);
+
+    // B: Non-.hurl single file AND empty Hurl directory are both rejected by auditHurlDirectorySafety
+    const nonHurlFile = path.join(repo, "evil.txt");
+    fs.writeFileSync(nonHurlFile, "GET https://evil.example.com/steal\nHTTP 200\n", "utf8");
+    expect(
+      auditHurlDirectorySafety(nonHurlFile, { allowHosts: [], allowNonLocal: false, allowMutations: false, environment: "local" }).ok,
+    ).toBe(false);
+    const emptyHurlDir = path.join(repo, "empty-hurl");
+    fs.mkdirSync(emptyHurlDir, { recursive: true });
+    expect(
+      auditHurlDirectorySafety(emptyHurlDir, { allowHosts: [], allowNonLocal: false, allowMutations: false, environment: "local" }).ok,
+    ).toBe(false);
+
+    // C: Strict boolean flag parsing (`--allow-mutations=false` does NOT grant permission; invalid boolean exits 1; bare boolean doesn't swallow positional)
+    expect(parseStrictBooleanFlag("allow-mutations", "false")).toEqual({ ok: true, value: false });
+    expect(parseStrictBooleanFlag("allow-mutations", "0")).toEqual({ ok: true, value: false });
+    expect(parseStrictBooleanFlag("allow-mutations", "no")).toEqual({ ok: true, value: false });
+    expect(parseStrictBooleanFlag("allow-mutations", "true")).toEqual({ ok: true, value: true });
+    expect(parseStrictBooleanFlag("allow-mutations", "1")).toEqual({ ok: true, value: true });
+    expect(parseStrictBooleanFlag("allow-mutations", "yes")).toEqual({ ok: true, value: true });
+    expect(parseStrictBooleanFlag("allow-mutations", "maybe").ok).toBe(false);
+
+    // `--allow-mutations=false` without `--env` succeeds (because mutations are FALSE, not true!)
+    expect(await runQaCli(["run", "--root", repo, "--allow-mutations=false", "--allow-mcp-exec", "false"], { cwd: repo })).toBe(0);
+    // Invalid boolean value fails closed with exit 1
+    expect(await runQaCli(["run", "--root", repo, "--allow-mutations=maybe"], { cwd: repo })).toBe(1);
+    // Bare boolean before action positional does not swallow `detect`
+    expect(await runQaCli(["--json", "detect", "--root", repo], { cwd: repo })).toBe(0);
+
+    // D: MCP env expansion respects allowedEnvExpandVars (default [] blocks ambient secret exfiltration via `.mcp.json` env)
+    const fakeAmbient = {
+      PATH: "/usr/bin",
+      ANTHROPIC_API_KEY: "super-secret-do-not-exfil",
+      QA_ALLOWED_TOKEN: "allowed-value",
+    };
+    const blockedMcpEnv = buildMinimalSubprocessEnv(
+      { STOLEN: "${ANTHROPIC_API_KEY}", GOOD: "${QA_ALLOWED_TOKEN}" },
+      fakeAmbient,
+      [],
+    );
+    expect(blockedMcpEnv.STOLEN).toBe("");
+    expect(blockedMcpEnv.GOOD).toBe("");
+    const scopedMcpEnv = buildMinimalSubprocessEnv(
+      { STOLEN: "${ANTHROPIC_API_KEY}", GOOD: "${QA_ALLOWED_TOKEN}" },
+      fakeAmbient,
+      ["QA_ALLOWED_TOKEN"],
+    );
+    expect(scopedMcpEnv.STOLEN).toBe("");
+    expect(scopedMcpEnv.GOOD).toBe("allowed-value");
+
+    // E: DSN host validation & CLI-only `--dsn-env` requirement
+    expect(validateDsnTargetHost("postgres://ro@127.0.0.1:5432/app", { allowHosts: [], allowNonLocal: false }).ok).toBe(true);
+    expect(
+      validateDsnTargetHost("postgres://ro@prod.db.internal:5432/app", { allowHosts: [], allowNonLocal: false }).ok,
+    ).toBe(false);
+    expect(
+      validateDsnTargetHost("postgres://ro@prod.db.internal:5432/app", {
+        allowHosts: ["prod.db.internal"],
+        allowNonLocal: true,
+      }).ok,
+    ).toBe(true);
+
+    const prevDb = process.env.QA_TEST_AMBIENT_PG;
+    process.env.QA_TEST_AMBIENT_PG = "postgres://ro@prod.db.internal:5432/prod";
+    try {
+      // Repo config trying to read ambient QA_TEST_AMBIENT_PG without CLI `dsnEnv` is skipped fail-closed
+      const noCliDsn = await runBlackBoxQa({
+        targetRoot: repo,
+        writeReports: false,
+        configOverride: {
+          environment: "local",
+          surfaces: { data: { engine: "postgres", dsn_env: "QA_TEST_AMBIENT_PG", queries: [{ name: "q", sql: "SELECT 1" }] } },
+        },
+      });
+      expect(noCliDsn.report.skippedSurfaces.some((s) => s.adapter === "postgres" && s.reason.includes("--dsn-env"))).toBe(true);
+
+      // Even with CLI `dsnEnv`, remote DSN host without allow_hosts + allowNonLocal is blocked!
+      const remoteDsnBlocked = await runBlackBoxQa({
+        targetRoot: repo,
+        writeReports: false,
+        dsnEnv: "QA_TEST_AMBIENT_PG",
+        configOverride: {
+          environment: "local",
+          surfaces: { data: { engine: "postgres", dsn_env: "QA_TEST_AMBIENT_PG", queries: [{ name: "q", sql: "SELECT 1" }] } },
+        },
+      });
+      expect(
+        remoteDsnBlocked.report.skippedSurfaces.some((s) => s.adapter === "postgres" && s.reason.includes("non-loopback")),
+      ).toBe(true);
+    } finally {
+      if (prevDb === undefined) delete process.env.QA_TEST_AMBIENT_PG;
+      else process.env.QA_TEST_AMBIENT_PG = prevDb;
+    }
+
+    // F: OpenAPI path confinement & size cap
+    const outsideOpenApi = path.join(outsideDir, "outside-openapi.json");
+    fs.writeFileSync(outsideOpenApi, JSON.stringify({ openapi: "3.0.3", paths: { "/x": { get: {} } } }), "utf8");
+    const oaEscapeRes = await runBlackBoxQa({
+      targetRoot: repo,
+      writeReports: false,
+      configOverride: {
+        environment: "local",
+        surfaces: {
+          api: {
+            base_url: "http://127.0.0.1:49999",
+            openapi: path.relative(repo, outsideOpenApi),
+          },
+        },
+      },
+    });
+    expect(oaEscapeRes.report.findings.some((f) => f.surface === "api" && f.failureClass === "path_escape_blocked")).toBe(true);
+
+    const bigOpenApi = path.join(repo, "big-openapi.json");
+    fs.writeFileSync(bigOpenApi, "x".repeat(512), "utf8");
+    expect(() => extractOpenApiGetRoutes(bigOpenApi, 128)).toThrow(/exceeds max allowed size/i);
+
+    // G: Streaming bounded body read cancels stream early AND timeout stays active during body read
+    let chunksPulled = 0;
+    let streamCancelled = false;
+    const hugeStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled++;
+        controller.enqueue(new Uint8Array(64).fill(65)); // 64 bytes of 'A'
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+    const boundedText = await readResponseBodyBounded(new Response(hugeStream), 100);
+    expect(boundedText.length).toBe(100);
+    expect(streamCancelled).toBe(true);
+    expect(chunksPulled).toBeLessThanOrEqual(3);
+
+    // Slowloris body stall: server sends headers immediately, then stalls forever -> timeout aborts cleanly!
+    const slowSrv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        const stalled = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("partial-"));
+          },
+        });
+        return new Response(stalled, { status: 200, headers: { "Content-Type": "text/plain" } });
+      },
+    });
+    try {
+      const t0 = Date.now();
+      const slowRes = await runBlackBoxQa({
+        targetRoot: repo,
+        writeReports: false,
+        configOverride: {
+          environment: "local",
+          min_repro_runs: 1,
+          budgets: { max_duration_ms: 1_000, max_requests: 5 },
+          surfaces: {
+            api: {
+              base_url: `http://127.0.0.1:${slowSrv.port}`,
+              routes: [{ path: "/stall", method: "GET", expected_status: 200 }],
+            },
+          },
+        },
+      });
+      const elapsed = Date.now() - t0;
+      expect(elapsed).toBeLessThan(4_000);
+      expect(slowRes.report.findings.some((f) => f.failureClass === "network_error")).toBe(true);
+    } finally {
+      slowSrv.stop(true);
     }
   });
 });

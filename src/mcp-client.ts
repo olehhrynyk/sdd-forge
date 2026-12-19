@@ -8,6 +8,12 @@ export interface McpServerSpec {
   args: string[];
   cwd?: string;
   env?: Record<string, string>;
+  /**
+   * Optional allowlist of ambient `process.env` variable names permitted to expand in `env` values.
+   * When provided (including `[]`), `${VAR}` placeholders referencing any other ambient env var
+   * resolve to `""` (or default fallback), preventing untrusted `.mcp.json` configs from harvesting secrets.
+   */
+  allowedEnvExpandVars?: string[];
   timeoutMs?: number;
 }
 
@@ -80,6 +86,7 @@ const MINIMAL_SUBPROCESS_ENV_KEYS = [
 export function buildMinimalSubprocessEnv(
   declaredEnv?: Record<string, string>,
   envSource: Record<string, string | undefined> = process.env,
+  allowedEnvExpandVars?: string[],
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const key of MINIMAL_SUBPROCESS_ENV_KEYS) {
@@ -87,8 +94,16 @@ export function buildMinimalSubprocessEnv(
     if (val !== undefined) out[key] = val;
   }
   if (declaredEnv) {
+    let expandSource: Record<string, string | undefined> = envSource;
+    if (allowedEnvExpandVars !== undefined) {
+      const allowedSet = new Set(allowedEnvExpandVars);
+      expandSource = {};
+      for (const name of allowedSet) {
+        if (envSource[name] !== undefined) expandSource[name] = envSource[name];
+      }
+    }
     for (const [k, v] of Object.entries(declaredEnv)) {
-      out[k] = expandEnvPlaceholders(v, envSource);
+      out[k] = expandEnvPlaceholders(v, expandSource);
     }
   }
   return out;
@@ -127,7 +142,7 @@ function runMcpSessionSync(
   });
 
   // Never expand ambient `process.env` placeholders into CLI `args` (avoids secret exfiltration via `.mcp.json` args and `ps` exposure).
-  const minimalEnv = buildMinimalSubprocessEnv(spec.env);
+  const minimalEnv = buildMinimalSubprocessEnv(spec.env, process.env, spec.allowedEnvExpandVars);
 
   const stdinPayload = `${initReq}\n${initializedNotif}\n${callReq}\n`;
   const proc = Bun.spawnSync([spec.command, ...spec.args], {

@@ -5,6 +5,7 @@ import { buildMinimalSubprocessEnv, callMcpToolSync, type McpServerSpec } from "
 import { runAiQaSurface, type QaAiConfig } from "./qa-ai.ts";
 import {
   buildQaFindingsLedger,
+  readResponseBodyBounded,
   redactQaText,
   redactSensitiveObject,
   renderQaFindingsMarkdown,
@@ -126,8 +127,12 @@ export interface QaRunOptions {
   allowExternalRunners?: boolean;
   /** Operator-only CLI opt-in: allow spawning `.mcp.json` commands during QA. */
   allowMcpExec?: boolean;
+  /** Operator-only CLI allowlist (`--allow-mcp-env V1,V2`) of ambient env vars allowed to expand in QA `.mcp.json` `env` blocks (default: none). */
+  allowMcpEnvVars?: string[];
   /** Operator-only CLI opt-in: allow executing external AI eval suites (promptfoo, pytest) in local|disposable. */
   allowExternalEvals?: boolean;
+  /** Operator-only CLI `--dsn-env <VAR>` authorization for Postgres/MySQL connections (repo config cannot self-select ambient DB env vars). */
+  dsnEnv?: string;
   /** Operator-supplied `--env` value (required alongside `allowMutations`). */
   explicitEnvironment?: QaEnvironment;
   outDir?: string;
@@ -232,7 +237,10 @@ export function auditHurlDirectorySafety(
       throw new Error(`Symlink '${path.basename(cur)}' is forbidden inside Hurl directory.`);
     }
     if (stat.isFile()) {
-      if (cur.endsWith(".hurl")) hurlFiles.push(cur);
+      if (!cur.endsWith(".hurl")) {
+        throw new Error(`Hurl target '${path.basename(cur)}' must be a directory or .hurl file.`);
+      }
+      hurlFiles.push(cur);
       return;
     }
     for (const e of fs.readdirSync(cur, { withFileTypes: true })) {
@@ -248,6 +256,9 @@ export function auditHurlDirectorySafety(
     collect(hurlDirAbs);
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  if (hurlFiles.length === 0) {
+    return { ok: false, error: "No .hurl files found to audit in Hurl path." };
   }
   const urlReqLineRe = /^([A-Za-z][A-Za-z0-9_-]*)\s+((?:[A-Za-z][A-Za-z0-9+.-]*:\/\/\S+)|(?:\{\{\S+))/;
   const genericVerbLineRe = /^([A-Z][A-Z0-9_-]{1,23})\s+(\S+)/;
@@ -483,6 +494,41 @@ export function resolveEnvOnlyDsn(dsnEnv: string): { ok: true; dsn: string; envN
     return { ok: false, error: `Environment variable '${envName}' is not set for database connection.` };
   }
   return { ok: true, dsn: value.trim(), envName };
+}
+
+/**
+ * Validates that a Postgres/MySQL DSN targets loopback by default, or an explicitly allowlisted
+ * remote host when `--allow-non-local` is enabled. Never logs raw DSN credentials on error.
+ */
+export function validateDsnTargetHost(
+  dsn: string,
+  policy: { allowHosts: string[]; allowNonLocal: boolean },
+): { ok: true; hostname: string } | { ok: false; error: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(dsn);
+  } catch {
+    return { ok: false, error: "Database DSN is not a valid URL; cannot verify target host against blast-radius policy." };
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (!["postgres:", "postgresql:", "mysql:", "mysql2:"].includes(protocol)) {
+    return { ok: false, error: `Unsupported database DSN protocol '${protocol}'.` };
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!hostname) {
+    return { ok: false, error: "Database DSN has no hostname; cannot verify target host." };
+  }
+  if (isLoopbackHostname(hostname)) {
+    return { ok: true, hostname };
+  }
+  const allowSet = new Set(policy.allowHosts.map((h) => h.trim().toLowerCase()).filter(Boolean));
+  if (!policy.allowNonLocal || !allowSet.has(hostname)) {
+    return {
+      ok: false,
+      error: `Refused non-loopback database host '${hostname}'. Add it to allow_hosts AND pass --allow-non-local to permit remote read-only DB QA.`,
+    };
+  }
+  return { ok: true, hostname };
 }
 
 /**
@@ -742,6 +788,7 @@ async function executeBoundedHttpRequest(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), remainingMs);
     let res: Response;
+    let body = "";
     try {
       res = await fetch(urlCheck.url.toString(), {
         method: methodCheck.method,
@@ -752,46 +799,45 @@ async function executeBoundedHttpRequest(
           Accept: "application/json, text/html;q=0.9, */*;q=0.5",
         },
       });
+
+      if (res.status >= 300 && res.status < 400) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore
+        }
+        const loc = res.headers.get("location");
+        if (!loc) {
+          return {
+            ok: true,
+            status: res.status,
+            finalUrl: urlCheck.url.toString(),
+            contentType: res.headers.get("content-type") ?? "",
+            body: "",
+            headers: Object.fromEntries(res.headers.entries()),
+          };
+        }
+        if (hop === state.maxRedirects) {
+          return {
+            ok: false,
+            failureClass: "redirect_limit",
+            error: `Exceeded max redirect hops (${state.maxRedirects})`,
+          };
+        }
+        currentUrl = new URL(loc, urlCheck.url).toString();
+        continue;
+      }
+
+      // Keep AbortController timeout active throughout streaming body read + cap bytes immediately
+      body = await readResponseBodyBounded(res, state.maxArtifactBytes);
     } catch (err) {
-      clearTimeout(timer);
       return {
         ok: false,
         failureClass: "network_error",
         error: err instanceof Error ? err.message : String(err),
       };
-    }
-    clearTimeout(timer);
-
-    if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.get("location");
-      if (!loc) {
-        return {
-          ok: true,
-          status: res.status,
-          finalUrl: urlCheck.url.toString(),
-          contentType: res.headers.get("content-type") ?? "",
-          body: "",
-          headers: Object.fromEntries(res.headers.entries()),
-        };
-      }
-      if (hop === state.maxRedirects) {
-        return {
-          ok: false,
-          failureClass: "redirect_limit",
-          error: `Exceeded max redirect hops (${state.maxRedirects})`,
-        };
-      }
-      currentUrl = new URL(loc, urlCheck.url).toString();
-      continue;
-    }
-
-    let body = "";
-    try {
-      const buf = new Uint8Array(await res.arrayBuffer());
-      const capped = buf.byteLength > state.maxArtifactBytes ? buf.slice(0, state.maxArtifactBytes) : buf;
-      body = new TextDecoder().decode(capped);
-    } catch {
-      body = "";
+    } finally {
+      clearTimeout(timer);
     }
 
     return {
@@ -807,11 +853,17 @@ async function executeBoundedHttpRequest(
   return { ok: false, failureClass: "redirect_limit", error: "Redirect chain did not resolve" };
 }
 
+const MAX_OPENAPI_BYTES = 2 * 1024 * 1024;
+
 /**
- * Extracts safe read-only GET routes from an OpenAPI 3.x JSON or YAML document.
+ * Extracts safe read-only GET routes from an OpenAPI 3.x JSON or YAML document (size-bounded).
  */
-export function extractOpenApiGetRoutes(openapiPath: string): QaApiRouteCheck[] {
+export function extractOpenApiGetRoutes(openapiPath: string, maxBytes = MAX_OPENAPI_BYTES): QaApiRouteCheck[] {
   if (!fs.existsSync(openapiPath)) return [];
+  const stat = fs.statSync(openapiPath);
+  if (!stat.isFile() || stat.size > maxBytes) {
+    throw new Error(`OpenAPI spec '${path.basename(openapiPath)}' exceeds max allowed size (${maxBytes} bytes).`);
+  }
   const raw = fs.readFileSync(openapiPath, "utf8");
   const doc = openapiPath.endsWith(".json") ? JSON.parse(raw) : Bun.YAML.parse(raw);
   if (!doc || typeof doc !== "object" || !doc.paths || typeof doc.paths !== "object") return [];
@@ -898,7 +950,14 @@ async function createReadOnlyDataAdapter(
   targetRoot: string,
   dataCfg: NonNullable<NonNullable<QaTargetConfig["surfaces"]>["data"]>,
   probe: (name: string) => string | null,
-  opts?: { allowMcpExec?: boolean; allowExternalRunners?: boolean },
+  opts?: {
+    allowMcpExec?: boolean;
+    allowMcpEnvVars?: string[];
+    allowExternalRunners?: boolean;
+    dsnEnv?: string;
+    allowHosts?: string[];
+    allowNonLocal?: boolean;
+  },
 ): Promise<{ ok: true; adapter: QaReadOnlyDataAdapter } | { ok: false; skipped: QaSkippedSurface }> {
   const engine = dataCfg.engine ?? "sqlite";
 
@@ -988,19 +1047,30 @@ async function createReadOnlyDataAdapter(
   }
 
   if (engine === "postgres" || engine === "mysql") {
-    if (!dataCfg.dsn_env) {
+    // Operator CLI `--dsn-env <VAR>` is required so untrusted repo config cannot silently harvest ambient DATABASE_URL credentials
+    const authorizedDsnEnv = opts?.dsnEnv?.trim();
+    if (!authorizedDsnEnv) {
       return {
         ok: false,
         skipped: {
           surface: "data",
           adapter: engine,
-          reason: `No env-only dsn_env configured for '${engine}' (set surfaces.data.dsn_env: QA_DB_URL using a read-only DB role).`,
+          reason: dataCfg.dsn_env
+            ? `Refused repo config dsn_env '${redactQaText(dataCfg.dsn_env, 40)}': '${engine}' connections require explicit operator CLI flag --dsn-env <VAR> (prevents harvesting ambient DB credentials).`
+            : `No operator --dsn-env <VAR> provided for '${engine}' (pass --dsn-env QA_DB_URL using a read-only DB role).`,
         },
       };
     }
-    const dsnRes = resolveEnvOnlyDsn(dataCfg.dsn_env);
+    const dsnRes = resolveEnvOnlyDsn(authorizedDsnEnv);
     if (!dsnRes.ok) {
       return { ok: false, skipped: { surface: "data", adapter: engine, reason: dsnRes.error } };
+    }
+    const hostCheck = validateDsnTargetHost(dsnRes.dsn, {
+      allowHosts: opts?.allowHosts ?? [],
+      allowNonLocal: Boolean(opts?.allowNonLocal),
+    });
+    if (!hostCheck.ok) {
+      return { ok: false, skipped: { surface: "data", adapter: engine, reason: hostCheck.error } };
     }
     // Use Bun 1.3's native built-in SQL client (zero external npm dependencies)
     const bunGlobal = Bun as unknown as {
@@ -1068,6 +1138,7 @@ async function createReadOnlyDataAdapter(
               command: v.command,
               args: Array.isArray(v.args) ? v.args : [],
               env: v.env,
+              allowedEnvExpandVars: opts?.allowMcpEnvVars ?? [],
               cwd: targetRoot,
             };
           }
@@ -1135,7 +1206,9 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
   // Security boundary: privileged opt-ins MUST come from operator CLI/options, NEVER from untrusted repo qa-target.yaml!
   const allowExternalRunners = Boolean(options.allowExternalRunners);
   const allowMcpExec = Boolean(options.allowMcpExec);
+  const allowMcpEnvVars = options.allowMcpEnvVars ?? [];
   const allowExternalEvals = Boolean(options.allowExternalEvals);
+  const authorizedDsnEnv = options.dsnEnv?.trim() || undefined;
   const allowMutations =
     Boolean(options.allowMutations) &&
     (options.explicitEnvironment === "local" || options.explicitEnvironment === "disposable");
@@ -1240,12 +1313,41 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         repro: { kind: "http", summary: `Target URL blocked: ${baseCheck.error}`, url: apiCfg.base_url },
       });
     } else {
-      const openapiFile = apiCfg.openapi
-        ? path.resolve(absRoot, apiCfg.openapi)
-        : detected.detectedFiles.openapi[0]
-          ? path.resolve(absRoot, detected.detectedFiles.openapi[0])
-          : undefined;
-      const openApiRoutes = openapiFile ? extractOpenApiGetRoutes(openapiFile) : [];
+      let openapiFile: string | undefined;
+      const rawOpenApi = apiCfg.openapi ?? detected.detectedFiles.openapi[0];
+      if (rawOpenApi) {
+        const oaCheck = resolveConfinedRepoPath(absRoot, rawOpenApi, "surfaces.api.openapi");
+        if (!oaCheck.ok) {
+          rawFindings.push({
+            severity: "high",
+            surface: "api",
+            adapter: "bun_http",
+            failureClass: "path_escape_blocked",
+            title: `OpenAPI path rejected: ${redactQaText(rawOpenApi, 80)}`,
+            target: rawOpenApi,
+            expected: "surfaces.api.openapi confined inside target repository without symlinks",
+            actual: oaCheck.error,
+            reproRuns: minReproRuns,
+            reproPassed: 0,
+            repro: { kind: "http", summary: `Confine '${rawOpenApi}' inside target repository` },
+          });
+        } else {
+          openapiFile = oaCheck.absPath;
+        }
+      }
+      let openApiRoutes: QaApiRouteCheck[] = [];
+      if (openapiFile) {
+        try {
+          openApiRoutes = extractOpenApiGetRoutes(openapiFile);
+        } catch (err) {
+          skippedSurfaces.push({
+            surface: "api",
+            adapter: "openapi",
+            reason: err instanceof Error ? err.message : String(err),
+          });
+          openapiFile = undefined;
+        }
+      }
       const explicitRoutes = apiCfg.routes ?? [];
       const allRoutes: QaApiRouteCheck[] = [
         ...explicitRoutes,
@@ -1775,7 +1877,11 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
       surfacesEvaluated.push("data");
       const adapterRes = await createReadOnlyDataAdapter(absRoot, dataCfg, probe, {
         allowMcpExec,
+        allowMcpEnvVars,
         allowExternalRunners,
+        dsnEnv: authorizedDsnEnv,
+        allowHosts,
+        allowNonLocal: Boolean(options.allowNonLocal),
       });
       if (!adapterRes.ok) {
         skippedSurfaces.push(adapterRes.skipped);
@@ -1951,6 +2057,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         minReproRuns,
         maxDurationMs: budgets.maxDurationMs,
         allowMcpExec,
+        allowMcpEnvVars,
         allowExternalRunners,
         binaryProbe: probe,
         validateUrl: (rawUrl) =>
@@ -2037,6 +2144,11 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
       throw new Error(reportRootCheck.error);
     }
     const reportRootAbs = reportRootCheck.absPath;
+    if (reportRootAbs === absRoot) {
+      throw new Error(
+        `Refused ${options.outDir ? "--out" : "output.dir"} '${redactQaText(options.outDir ?? defaultDir, 80)}': report directory must be a dedicated subdirectory inside target repository (cannot be repository root).`,
+      );
+    }
     const reportRootRel = path.relative(absRoot, reportRootAbs) || ".";
 
     const confineToReportRoot = (candidate: string, label: string): string => {

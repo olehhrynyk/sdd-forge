@@ -74,6 +74,7 @@ export interface QaSemanticRunnerContext {
   minReproRuns: number;
   maxDurationMs: number;
   allowMcpExec?: boolean;
+  allowMcpEnvVars?: string[];
   allowExternalRunners?: boolean;
   binaryProbe: (name: string) => string | null;
   validateUrl: (rawUrl: string) => { ok: true; url: URL } | { ok: false; error: string };
@@ -854,6 +855,7 @@ export async function runSemanticQaSurface(
           command: srv.command,
           args: Array.isArray(srv.args) ? srv.args : [],
           env: srv.env,
+          allowedEnvExpandVars: ctx.allowMcpEnvVars ?? [],
           cwd: ctx.targetRoot,
         };
         const res = callMcpToolSync(spec, mc.mcp_tool, mc.mcp_args ?? {});

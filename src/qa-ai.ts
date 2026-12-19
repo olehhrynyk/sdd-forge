@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { buildMinimalSubprocessEnv } from "./mcp-client.ts";
 import {
+  readResponseBodyBounded,
   redactQaText,
   resolveConfinedRepoPath,
   sanitizeQaUrl,
@@ -168,6 +169,7 @@ async function postAiInference(
     const timeoutMs = Math.max(500, Math.min(15_000, ctx.maxDurationMs - (Date.now() - budget.startMs)));
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let res: Response;
+    let body = "";
     try {
       res = await fetch(urlCheck.url.toString(), {
         method: "POST",
@@ -180,27 +182,32 @@ async function postAiInference(
         },
         body: JSON.stringify(payload),
       });
+
+      if (res.status >= 300 && res.status < 400) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore
+        }
+        const loc = res.headers.get("location");
+        if (!loc) {
+          return { ok: false, failureClass: "http_redirect_error", error: `HTTP ${res.status} without Location` };
+        }
+        if (hop === ctx.maxRedirects) {
+          return { ok: false, failureClass: "redirect_limit", error: `Exceeded max redirect hops (${ctx.maxRedirects})` };
+        }
+        currentUrl = new URL(loc, urlCheck.url).toString();
+        continue;
+      }
+
+      // Keep AbortController timeout active throughout streaming body read + cap bytes immediately
+      body = await readResponseBodyBounded(res, ctx.maxArtifactBytes);
     } catch (err) {
-      clearTimeout(timer);
       return { ok: false, failureClass: "network_error", error: err instanceof Error ? err.message : String(err) };
-    }
-    clearTimeout(timer);
-
-    if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.get("location");
-      if (!loc) {
-        return { ok: false, failureClass: "http_redirect_error", error: `HTTP ${res.status} without Location` };
-      }
-      if (hop === ctx.maxRedirects) {
-        return { ok: false, failureClass: "redirect_limit", error: `Exceeded max redirect hops (${ctx.maxRedirects})` };
-      }
-      currentUrl = new URL(loc, urlCheck.url).toString();
-      continue;
+    } finally {
+      clearTimeout(timer);
     }
 
-    const buf = new Uint8Array(await res.arrayBuffer());
-    const capped = buf.byteLength > ctx.maxArtifactBytes ? buf.slice(0, ctx.maxArtifactBytes) : buf;
-    const body = new TextDecoder().decode(capped);
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(body);
