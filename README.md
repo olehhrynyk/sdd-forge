@@ -116,7 +116,8 @@ bun run upstream:upgrade  # Upgrade pinned upstream SHAs to latest HEAD cleanly
 bun run compile           # Compile active project's .sdd/ + upstream for selected stack (default: all tools)
 bun run compile:check     # Fail non-zero if any generated artifact is missing, stale, or obsolete
 bun run stack             # Inspect/set stack, e.g. -- --runtimes claude-code --spec-engines openspec --factory all
-bun run factory status    # Inspect optional Agent Factory mode & next deterministic action
+bun run factory status    # Inspect optional Agent Factory mode, active in-flight workers (IMP-018), & next deterministic action
+bun run ui                # Read-only loopback live Factory Dashboard & Agensh-style Run Replay (`bun run factory ui [--port 4310] [--export file.html]`)
 bun run factory run -- --driver claude-cli --rung draft --yes  # Run Factory (drivers: mock | claude-cli | codex-cli | antigravity-cli | openhands; rungs: investigate | draft | autopilot | full-autopilot; add --if-changed for $0.00 no-op short-circuit)
 bun run factory resume -- --approve <gate_id> --actor "<name>" # Resume Factory after reviewing the 4-box Approval Evidence Package
 bun run factory inbox     # Multi-product morning approval & blocker digest across data-products/** & sharded initiatives
@@ -138,7 +139,7 @@ bun run factory doctor    # $0.00 CLI driver binary/flag & .mcp.json stdio hands
 bun run factory board     # Inspect opt-in DeLM Shared Context Board (list [--all] | grep <q> | clear; configured via factory.context_board)
 bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, agy, openhands, codegraph, docker)
 bun run validate          # Validate schemas, SKILL.md frontmatter, adapter contracts, and active project refs
-bun test                  # Run full test suite (255 tests: compiler, onboard, inputs hygiene/provenance/manifest, specialist lenses, devops pack, test-integrity, test_runner gate, adversarial_critic, watchdog/context-board/harness-check, evolve search/inbox/feeds/critique, ODPS/ODCS, typed validation/reconcile, SQL/ETL/AI checks, secrets, drivers, reliability, multi-PR concurrency, operations, fuzz, skill scout)
+bun test                  # Run full test suite (264 tests: compiler, onboard, inputs hygiene/provenance/manifest, specialist lenses, devops pack, test-integrity, test_runner gate, adversarial_critic, watchdog/context-board/harness-check, live-state & read-only replay UI, evolve search/inbox/feeds/critique, ODPS/ODCS, typed validation/reconcile, SQL/ETL/AI checks, secrets, drivers, reliability, multi-PR concurrency, operations, fuzz, skill scout)
 bun run evals             # Run 5-tier offline eval suite (96 evals: routing, guardrails, parity, anti-slop, resilience & precision/recall)
 bun run evals:report      # Run 5-tier evals and emit structured evals/last-report.json scorecard
 bun run evals:live        # (Opt-in) Run live LLM behavioral pressure evals with Promptfoo (evals/promptfoo.yaml)
@@ -204,8 +205,9 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 │   ├── runtimes/                        # claude-code.yaml, codex.yaml, antigravity.yaml (GEMINI.md + .agent/)
 │   └── spec-engines/                    # openspec.yaml, github-speckit.yaml, kiro.yaml
 ├── templates/                           # Self-documented declarative project templates (`onboard.yaml`)
-├── src/                                 # Zero-dependency Bun/TS compiler, onboarder, sync, upstream, gatekeeper, secret/SQL/ETL/AI checks, slicer, DAG, reliability & operations
-├── tests/                               # 50 test suites (255 tests) + tests/fixtures/starter-project/ isolated reference fixture
+├── assets/factory-ui/                   # Zero-dependency read-only Factory Live Dashboard & Run Replay frontend (`index.html`, `styles.css`, `app.js`)
+├── src/                                 # Zero-dependency Bun/TS compiler, onboarder, sync, upstream, gatekeeper, secret/SQL/ETL/AI checks, slicer, DAG, live-state, UI server, reliability & operations
+├── tests/                               # 52 test suites (264 tests) + tests/fixtures/starter-project/ isolated reference fixture
 ├── evals/                               # 5-tier offline eval suite (96 evals) + opt-in Promptfoo live LLM pressure evals (promptfoo.yaml)
 ├── .github/workflows/ci.yml             # Automated GitHub Actions CI (check:all, gitleaks, fuzz, garden + manual live Promptfoo dispatch)
 ├── data-products/

@@ -56,6 +56,8 @@ import {
   listBoardEntries,
 } from "./factory/context-board.ts";
 import { formatFactoryDoctorReport, runFactoryDoctor } from "./factory/harness-check.ts";
+import { readLiveRuns } from "./factory/live-state.ts";
+import { exportFactoryUiSnapshot, startFactoryUiServer } from "./factory/ui-server.ts";
 import {
   buildWorkspaceInbox,
   formatFuzzReport,
@@ -160,6 +162,7 @@ Usage:
   bun src/cli.ts factory run [--initiative <id>] [--driver <mock|claude-cli|codex-cli|antigravity-cli|openhands>] [--preset <demo|prod>] [--timeout <sec>] [--silence-timeout <sec>] [--preflight] [--max-cost <usd>] [--max-tokens <n>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dry-run] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory doctor [--driver <id>] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--json] [--strict] [--root <dir>]
   bun src/cli.ts factory board [list | grep <q> | clear] [--scope <id>] [--all] [--root <dir>]
+  bun src/cli.ts factory ui [--port <n>] [--export <file.html>] [--force] [--project <id>] [--initiative <id>] [--root <dir>]
   bun src/cli.ts factory answer [--initiative <id>] [--actor <name>] [--answers-json <file>] [--root <dir>]
   bun src/cli.ts factory resume [--initiative <id>] [--approve <gate_id>] [--actor <name>] [--driver <id>] [--preset <demo|prod>] [--timeout <sec>] [--max-cost <usd>] [--max-tokens <n>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory status [--initiative <id>] [--autonomous] [--review-phases] [--qa-mode <direct|human|agent-then-human>] [--dag [path]] [--root <dir>]
@@ -482,6 +485,22 @@ async function main() {
       );
       console.log(`Parallelism  : max_parallel_workers=${project.config.factory?.max_parallel_workers ?? 3}, worktrees=${project.config.factory?.worktree_isolation ?? true}, max_fix_cycles=${project.config.factory?.max_fix_cycles ?? 3}`);
       console.log(`Next Action  : ${JSON.stringify(next)}`);
+      const activeRuns = readLiveRuns(rootDir);
+      if (activeRuns.length > 0) {
+        console.log(`\nActive Runs (${activeRuns.length}):`);
+        const nowMs = Date.now();
+        for (const run of activeRuns) {
+          console.log(`  - ${run.runId} (pid=${run.pid}, stage=${run.currentStage})`);
+          for (const w of Object.values(run.activeWorkers)) {
+            const elapsedSec = Math.max(0, Math.round((nowMs - Date.parse(w.startedAt)) / 1000));
+            const actAgoSec = Math.max(0, Math.round((nowMs - Date.parse(w.lastWorkerActivityAt)) / 1000));
+            const silenceNote = w.silenceTimeoutMs > 0 ? `, silence_cap=${Math.round(w.silenceTimeoutMs / 1000)}s` : "";
+            console.log(
+              `      * ${w.role}${w.taskId ? `[${w.taskId}]` : ""} (${w.driver}/${w.model}) elapsed=${elapsedSec}s, last_activity=${actAgoSec}s ago${silenceNote}`,
+            );
+          }
+        }
+      }
       maybeEmitDag(rootDir, initiativeId, flags);
       return;
     }
@@ -999,7 +1018,79 @@ async function main() {
       process.exit(1);
     }
 
-    console.error(`Unknown factory subcommand: ${subcommand ?? "(none)"}. Use 'run', 'batch', 'doctor', 'board', 'outcome', 'answer', 'resume', 'status', 'retro', 'inbox', 'fuzz', or 'garden'.`);
+    if (subcommand === "ui") {
+      const uiRoot = rootFlag ? path.resolve(rawCwd, rootFlag) : rawCwd;
+      const projectFilter = typeof flags.project === "string" ? flags.project : undefined;
+      const exportTarget =
+        typeof flags.export === "string"
+          ? flags.export
+          : flags.export === true
+            ? ".sdd/audit/factory-replay.html"
+            : undefined;
+
+      if (exportTarget) {
+        try {
+          const exported = exportFactoryUiSnapshot(uiRoot, exportTarget, {
+            force: Boolean(flags.force),
+            projectFilter,
+            initiativeFilter: initiativeId,
+          });
+          console.log(`Exported read-only Factory UI replay snapshot -> ${exported.outPath} (${exported.bytes} bytes, hash=${exported.snapshot.hash})`);
+          console.log(`  Overview : ${exported.snapshot.overview.products} product(s), ${exported.snapshot.overview.initiatives} initiative(s), ${exported.snapshot.timelines.length} timeline(s)`);
+          console.log(`  Privacy  : ${exported.snapshot.privacyNotice}`);
+          return;
+        } catch (err) {
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exit(1);
+        }
+      }
+
+      const rawPort = flags.port !== undefined ? Number(flags.port) : 4173;
+      if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
+        console.error(`Invalid --port '${String(flags.port)}'. Expected integer between 1 and 65535.`);
+        process.exit(1);
+      }
+
+      try {
+        const running = startFactoryUiServer({
+          workspaceRoot: uiRoot,
+          port: rawPort,
+          projectFilter,
+          initiativeFilter: initiativeId,
+        });
+        console.log(`SDD Forge Read-Only Live UI started (loopback 127.0.0.1 ONLY, zero mutation endpoints):`);
+        console.log(`\n${running.bootstrapUrl}\n`);
+        console.log(`  Security : One-time bootstrap URL -> HttpOnly SameSite=Strict cookie; no CORS; Cache-Control: no-store`);
+        console.log(`  Tip      : Open the full URL above (including ?token=...) or pass --open to launch your browser. Press Ctrl+C to stop.`);
+
+        if (flags.open) {
+          const opener =
+            process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+          const openArgs =
+            process.platform === "win32" ? ["/c", "start", "", running.bootstrapUrl] : [running.bootstrapUrl];
+          try {
+            Bun.spawn([opener, ...openArgs], { stdout: "ignore", stderr: "ignore" });
+          } catch {
+            // Non-fatal if OS browser launcher is unavailable
+          }
+        }
+
+        await new Promise<void>((resolve) => {
+          const shutdown = () => {
+            running.stop();
+            resolve();
+          };
+          process.once("SIGINT", shutdown);
+          process.once("SIGTERM", shutdown);
+        });
+        return;
+      } catch (err) {
+        console.error(`Failed to start Factory UI on 127.0.0.1:${rawPort}: ${err instanceof Error ? err.message : String(err)}`);
+        process.exit(1);
+      }
+    }
+
+    console.error(`Unknown factory subcommand: ${subcommand ?? "(none)"}. Use 'run', 'batch', 'doctor', 'board', 'ui', 'outcome', 'answer', 'resume', 'status', 'retro', 'inbox', 'fuzz', or 'garden'.`);
     process.exit(1);
   }
 

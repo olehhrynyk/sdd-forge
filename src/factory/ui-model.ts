@@ -1,0 +1,677 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { findFrameworkRoot, listImprovementSpecs } from "../evolve.ts";
+import { discoverProjects, listInitiatives, loadProject } from "../loader.ts";
+import { SECRET_PATTERNS } from "../secret-scanner.ts";
+import { resolveGlobalStateDir } from "./concurrency.ts";
+import { listBoardEntries } from "./context-board.ts";
+import { readLiveRuns, type LiveRunSnapshot } from "./live-state.ts";
+import { buildWorkspaceInbox, type InboxItem } from "./operations.ts";
+import { buildFactoryRetro } from "./reliability.ts";
+import { listPullRequests } from "./vcs/index.ts";
+
+export const UI_CAPS = {
+  maxProducts: 50,
+  maxInitiativesPerProduct: 30,
+  maxTimelineSteps: 200,
+  maxRunsHistory: 40,
+  maxBoardEntries: 30,
+  maxPrs: 25,
+  maxArenaRuns: 15,
+  maxSpecs: 40,
+  maxIssues: 30,
+  maxQuestions: 20,
+  maxSummaryChars: 400,
+  maxLabelChars: 140,
+} as const;
+
+const RAW_EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+const CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
+
+/**
+ * Redacts all known secret patterns (from `SECRET_PATTERNS`) and raw email PII,
+ * strips unsafe control characters, and bounds output length.
+ */
+export function redactSensitiveText(input: unknown, maxLen: number = UI_CAPS.maxSummaryChars): string {
+  if (input === null || input === undefined) return "";
+  let text = String(input).replace(CONTROL_CHARS_RE, " ");
+  for (const pat of SECRET_PATTERNS) {
+    const flags = pat.regex.flags.includes("g") ? pat.regex.flags : `${pat.regex.flags}g`;
+    const globalRe = new RegExp(pat.regex.source, flags);
+    text = text.replace(globalRe, `[REDACTED:${pat.id}]`);
+  }
+  text = text.replace(RAW_EMAIL_RE, "[REDACTED:email]");
+  text = text.replace(/\s+/g, " ").trim();
+  if (text.length > maxLen) {
+    return `${text.slice(0, Math.max(0, maxLen - 3))}...`;
+  }
+  return text;
+}
+
+export interface UiReplayStep {
+  index: number;
+  step: number;
+  timestamp: string;
+  action: string;
+  role: string;
+  model: string;
+  taskId?: string;
+  worktree?: string;
+  verdict: string;
+  durationMs: number;
+  tokens: number;
+  costUsd: number;
+  cumDurationMs: number;
+  cumTokens: number;
+  cumCostUsd: number;
+  timeoutKind?: "silence" | "wall";
+  lastActivityAgoMs?: number;
+  summary: string;
+}
+
+export interface UiRunTimeline {
+  projectId: string;
+  projectRelPath: string;
+  initiativeId: string;
+  runId: string;
+  updatedAt: string;
+  totalDurationMs: number;
+  totalTokens: number;
+  totalCostUsd: number;
+  steps: UiReplayStep[];
+  truncatedSteps: number;
+}
+
+export interface UiRunHistoryEntry {
+  projectId: string;
+  timestamp: string;
+  runId: string;
+  initiativeId: string;
+  status: string;
+  driver: string;
+  rung: string;
+  steps: number;
+  fixCycles: number;
+  tokens: number;
+  costUsd: number;
+  note: string;
+}
+
+export interface UiPrSummary {
+  projectId: string;
+  id: string;
+  initiativeId: string;
+  branch: string;
+  baseBranch: string;
+  status: string;
+  provider: string;
+  undoTier?: string;
+  attestationVerdict?: string;
+  attestationHeadSha?: string;
+  commentCount: number;
+}
+
+export interface UiBoardGistSummary {
+  projectId: string;
+  scope: string;
+  id: string;
+  type: string;
+  anchor?: string;
+  author: string;
+  count: number;
+  body: string;
+  evidence?: string;
+  createdAt: string;
+}
+
+export interface UiSlotSummary {
+  pool: string;
+  owner: string;
+  runId?: string;
+  pid: number;
+  acquiredAt: string;
+}
+
+export interface UiGovernanceItem {
+  projectId: string;
+  projectRelPath: string;
+  initiativeId: string;
+  stage: string;
+  status: string;
+  gates: Array<{ id: string; status: string; approverCount: number; invalidatedReason?: string }>;
+  openQuestions: Array<{ id: string; topic: string; question: string }>;
+  openIssues: Array<{ id: string; axis: string; severity: string; description: string }>;
+  approvalPackages: Array<{ gateId: string; relPath: string }>;
+  retroSummary: {
+    runsAnalyzed: number;
+    totalCostUsd: number;
+    selfRecoveryRate: number;
+    reReadSharePct: number;
+    timeoutBreakdown: { silence: number; wall: number; other: number };
+    topHotspots: Array<{ layer: string; key: string; count: number }>;
+  };
+}
+
+export interface UiArenaSummary {
+  runFile: string;
+  timestamp: string;
+  flow: string;
+  advocateDriver: string;
+  skepticDriver: string;
+  candidatesEvaluated: number;
+  winnersCount: number;
+}
+
+export interface UiSpecSummary {
+  id: string;
+  title: string;
+  bucket: "proposals" | "adopted" | "rejected";
+  layer: string;
+  arenaScore: number;
+}
+
+export interface FactoryUiSnapshot {
+  schemaVersion: "1.0.0";
+  mode: "readonly";
+  generatedAt: string;
+  hash: string;
+  workspaceName: string;
+  caps: typeof UI_CAPS;
+  privacyNotice: string;
+  overview: {
+    products: number;
+    initiatives: number;
+    activeRuns: number;
+    activeWorkers: number;
+    staleRuns: number;
+    pendingGates: number;
+    blockedCount: number;
+    totalTokens: number;
+    totalCostUsd: number;
+  };
+  inbox: Array<{
+    projectId: string;
+    projectRelPath: string;
+    initiativeId: string;
+    title: string;
+    bucket: "needs_approval" | "blocked" | "healthy";
+    stage: string;
+    status: string;
+    pendingGateId?: string;
+    undoTier?: string;
+    openQuestions: number;
+    blockingIssues: number;
+    tasksDone: number;
+    tasksTotal: number;
+    recommendedCommand: string;
+    summary: string;
+  }>;
+  activeRuns: LiveRunSnapshot[];
+  activeSlots: UiSlotSummary[];
+  timelines: UiRunTimeline[];
+  runHistory: UiRunHistoryEntry[];
+  prs: UiPrSummary[];
+  boardGists: UiBoardGistSummary[];
+  governance: UiGovernanceItem[];
+  evolution: {
+    arenaRuns: UiArenaSummary[];
+    specs: UiSpecSummary[];
+  };
+}
+
+function readTimelineFile(
+  filePath: string,
+  projectId: string,
+  projectRelPath: string,
+  fallbackInitiativeId: string,
+): UiRunTimeline | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
+      runId?: string;
+      initiativeId?: string | null;
+      updated_at?: string;
+      timeline?: Array<{
+        timestamp?: string;
+        step?: number;
+        action?: string;
+        role?: string;
+        model?: string;
+        taskId?: string;
+        worktree?: string;
+        verdict?: string;
+        durationMs?: number;
+        usage?: { totalTokens?: number; costUsd?: number };
+        timeoutKind?: "silence" | "wall";
+        lastActivityAgoMs?: number;
+        summary?: string;
+      }>;
+    };
+    const entries = Array.isArray(raw.timeline) ? raw.timeline : [];
+    const capped = entries.slice(-UI_CAPS.maxTimelineSteps);
+    let cumDurationMs = 0;
+    let cumTokens = 0;
+    let cumCostUsd = 0;
+    const steps: UiReplayStep[] = capped.map((e, i) => {
+      const dur = typeof e.durationMs === "number" && Number.isFinite(e.durationMs) ? e.durationMs : 0;
+      const tok = typeof e.usage?.totalTokens === "number" && Number.isFinite(e.usage.totalTokens) ? e.usage.totalTokens : 0;
+      const cost = typeof e.usage?.costUsd === "number" && Number.isFinite(e.usage.costUsd) ? e.usage.costUsd : 0;
+      cumDurationMs += dur;
+      cumTokens += tok;
+      cumCostUsd = Math.round((cumCostUsd + cost) * 10_000) / 10_000;
+      return {
+        index: i,
+        step: typeof e.step === "number" ? e.step : i + 1,
+        timestamp: String(e.timestamp ?? ""),
+        action: redactSensitiveText(e.action ?? "STEP", UI_CAPS.maxLabelChars),
+        role: redactSensitiveText(e.role ?? "worker", 80),
+        model: redactSensitiveText(e.model ?? "unknown", 80),
+        ...(e.taskId ? { taskId: redactSensitiveText(e.taskId, 60) } : {}),
+        ...(e.worktree ? { worktree: redactSensitiveText(e.worktree, 100) } : {}),
+        verdict: redactSensitiveText(e.verdict ?? "UNKNOWN", 24),
+        durationMs: dur,
+        tokens: tok,
+        costUsd: Math.round(cost * 10_000) / 10_000,
+        cumDurationMs,
+        cumTokens,
+        cumCostUsd,
+        ...(e.timeoutKind === "silence" || e.timeoutKind === "wall" ? { timeoutKind: e.timeoutKind } : {}),
+        ...(typeof e.lastActivityAgoMs === "number" ? { lastActivityAgoMs: e.lastActivityAgoMs } : {}),
+        summary: redactSensitiveText(e.summary ?? "", UI_CAPS.maxSummaryChars),
+      };
+    });
+    return {
+      projectId,
+      projectRelPath,
+      initiativeId: redactSensitiveText(raw.initiativeId || fallbackInitiativeId, 80),
+      runId: redactSensitiveText(raw.runId || path.basename(filePath, ".json"), 100),
+      updatedAt: String(raw.updated_at ?? ""),
+      totalDurationMs: cumDurationMs,
+      totalTokens: cumTokens,
+      totalCostUsd: cumCostUsd,
+      steps,
+      truncatedSteps: Math.max(0, entries.length - capped.length),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readRunHistoryTsv(projectRoot: string, projectId: string): UiRunHistoryEntry[] {
+  const tsvPath = path.join(projectRoot, ".sdd/audit/factory-runs.tsv");
+  if (!fs.existsSync(tsvPath)) return [];
+  const out: UiRunHistoryEntry[] = [];
+  const lines = fs.readFileSync(tsvPath, "utf8").split(/\r?\n/).slice(1);
+  for (const line of lines.slice(-UI_CAPS.maxRunsHistory)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const cols = trimmed.split("\t");
+    if (cols.length < 10) continue;
+    out.push({
+      projectId,
+      timestamp: redactSensitiveText(cols[0], 40),
+      runId: redactSensitiveText(cols[1], 100),
+      initiativeId: redactSensitiveText(cols[2], 80),
+      status: redactSensitiveText(cols[3], 40),
+      driver: redactSensitiveText(cols[4], 40),
+      rung: redactSensitiveText(cols[5], 30),
+      steps: Number(cols[6]) || 0,
+      fixCycles: Number(cols[7]) || 0,
+      tokens: Number(cols[8]) || 0,
+      costUsd: Math.round((Number(cols[9]) || 0) * 10_000) / 10_000,
+      note: redactSensitiveText(cols[10] ?? "", UI_CAPS.maxSummaryChars),
+    });
+  }
+  return out;
+}
+
+function readGlobalSlotLeases(): UiSlotSummary[] {
+  const slotsRoot = path.join(resolveGlobalStateDir(), "slots");
+  if (!fs.existsSync(slotsRoot)) return [];
+  const out: UiSlotSummary[] = [];
+  try {
+    for (const pool of fs.readdirSync(slotsRoot).sort()) {
+      const poolDir = path.join(slotsRoot, pool);
+      if (!fs.statSync(poolDir).isDirectory()) continue;
+      for (const file of fs.readdirSync(poolDir).filter((f) => f.endsWith(".json")).sort()) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(poolDir, file), "utf8")) as {
+            owner?: string;
+            runId?: string;
+            pid?: number;
+            acquiredAt?: string;
+          };
+          if (typeof parsed.pid !== "number") continue;
+          out.push({
+            pool: redactSensitiveText(pool, 60),
+            owner: redactSensitiveText(parsed.owner ?? "worker", 100),
+            ...(parsed.runId ? { runId: redactSensitiveText(parsed.runId, 100) } : {}),
+            pid: parsed.pid,
+            acquiredAt: String(parsed.acquiredAt ?? ""),
+          });
+        } catch {
+          // Ignore transient slot lease
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable global state dir
+  }
+  return out.slice(0, 64);
+}
+
+function resolveTargetProducts(workspaceRoot: string): Array<{ rootDir: string; relPath: string }> {
+  const discovered = discoverProjects(workspaceRoot);
+  if (discovered.length > 0) {
+    return discovered.slice(0, UI_CAPS.maxProducts).map((d) => ({
+      rootDir: path.resolve(workspaceRoot, d.relPath),
+      relPath: d.relPath,
+    }));
+  }
+  if (fs.existsSync(path.join(workspaceRoot, ".sdd/config.yaml"))) {
+    return [{ rootDir: workspaceRoot, relPath: "." }];
+  }
+  return [];
+}
+
+/**
+ * Pure, allowlisted, bounded, redacted read model for `factory ui` and `--export` (IMP-019).
+ * Never exposes `.env*`, `process.env`, arbitrary paths, raw worker output, or unbounded markdown.
+ */
+export function buildFactoryUiSnapshot(
+  workspaceRoot: string,
+  opts?: { projectFilter?: string; initiativeFilter?: string; nowMs?: number },
+): FactoryUiSnapshot {
+  const absRoot = path.resolve(workspaceRoot);
+  const projectFilter = opts?.projectFilter?.trim().toLowerCase() || "";
+  const initiativeFilter = opts?.initiativeFilter?.trim().toLowerCase() || "";
+
+  const rawInbox = buildWorkspaceInbox(absRoot);
+  const allRawInboxItems: InboxItem[] = [...rawInbox.actionRequired, ...rawInbox.healthy];
+  const taskCountsMap = new Map<string, { title: string; done: number; total: number }>();
+
+  const products = resolveTargetProducts(absRoot);
+  const activeRuns: LiveRunSnapshot[] = [];
+  const seenRunIds = new Set<string>();
+  const timelines: UiRunTimeline[] = [];
+  const runHistory: UiRunHistoryEntry[] = [];
+  const prs: UiPrSummary[] = [];
+  const boardGists: UiBoardGistSummary[] = [];
+  const governance: UiGovernanceItem[] = [];
+
+  for (const prod of products) {
+    let loaded;
+    try {
+      loaded = loadProject(prod.rootDir);
+    } catch {
+      continue;
+    }
+    const projectId = redactSensitiveText(loaded.config.project.id, 80);
+    if (projectFilter && projectId.toLowerCase() !== projectFilter && prod.relPath.toLowerCase() !== projectFilter) {
+      continue;
+    }
+
+    // Live in-flight runs (IMP-018)
+    for (const lr of readLiveRuns(prod.rootDir, { includeStale: true, nowMs: opts?.nowMs })) {
+      if (seenRunIds.has(lr.runId)) continue;
+      if (initiativeFilter && (lr.initiativeId ?? "").toLowerCase() !== initiativeFilter) continue;
+      seenRunIds.add(lr.runId);
+      activeRuns.push(lr);
+    }
+
+    // Timelines in .sdd/audit/
+    const auditDir = path.join(prod.rootDir, ".sdd/audit");
+    if (fs.existsSync(auditDir)) {
+      const tFiles = fs
+        .readdirSync(auditDir)
+        .filter((f) => /^factory-timeline.*\.json$/.test(f))
+        .sort();
+      for (const tf of tFiles) {
+        const initGuess =
+          tf === "factory-timeline.json"
+            ? loaded.context.initiative.id
+            : tf.replace(/^factory-timeline-/, "").replace(/\.json$/, "");
+        if (initiativeFilter && initGuess.toLowerCase() !== initiativeFilter) continue;
+        const parsed = readTimelineFile(path.join(auditDir, tf), projectId, prod.relPath, initGuess);
+        if (parsed) timelines.push(parsed);
+      }
+    }
+
+    // Historical runs TSV
+    for (const h of readRunHistoryTsv(prod.rootDir, projectId)) {
+      if (initiativeFilter && h.initiativeId.toLowerCase() !== initiativeFilter) continue;
+      runHistory.push(h);
+    }
+
+    // Pull requests (metadata only — never raw diff/comment dumps)
+    for (const pr of listPullRequests(prod.rootDir, loaded.config.factory?.vcs?.prs_dir).slice(0, UI_CAPS.maxPrs)) {
+      if (initiativeFilter && (pr.initiative_id ?? "").toLowerCase() !== initiativeFilter) continue;
+      prs.push({
+        projectId,
+        id: redactSensitiveText(pr.id, 40),
+        initiativeId: redactSensitiveText(pr.initiative_id ?? loaded.context.initiative.id, 80),
+        branch: redactSensitiveText(pr.branch, 100),
+        baseBranch: redactSensitiveText(pr.base_branch, 60),
+        status: redactSensitiveText(pr.status, 30),
+        provider: redactSensitiveText(pr.provider, 30),
+        ...(pr.verification_attestation?.undo_tier ? { undoTier: pr.verification_attestation.undo_tier } : {}),
+        ...(pr.verification_attestation?.verdict ? { attestationVerdict: pr.verification_attestation.verdict } : {}),
+        ...(pr.verification_attestation?.head_sha ? { attestationHeadSha: pr.verification_attestation.head_sha.slice(0, 12) } : {}),
+        commentCount: Array.isArray(pr.comments) ? pr.comments.length : 0,
+      });
+    }
+
+    // Governance & DeLM Context Board across default + sharded initiatives
+    const inits = listInitiatives(prod.rootDir).slice(0, UI_CAPS.maxInitiativesPerProduct);
+    const initTargets = inits.length > 0 ? inits : [{ id: loaded.context.initiative.id, sharded: false }];
+    const retro = buildFactoryRetro(prod.rootDir, loaded);
+
+    for (const initMeta of initTargets) {
+      if (initiativeFilter && initMeta.id.toLowerCase() !== initiativeFilter) continue;
+      let initProj = loaded;
+      if (initMeta.sharded) {
+        try {
+          initProj = loadProject(prod.rootDir, { initiativeId: initMeta.id });
+        } catch {
+          continue;
+        }
+      }
+      const tasksList = initProj.context.tasks ?? [];
+      taskCountsMap.set(`${prod.relPath}::${initMeta.id}`, {
+        title: initProj.context.initiative.title || initProj.config.project.name || initProj.config.project.id,
+        done: tasksList.filter((t) => t.status === "done").length,
+        total: tasksList.length,
+      });
+
+      const gates = Object.entries(initProj.context.gates ?? {}).map(([id, g]) => ({
+        id: redactSensitiveText(id, 60),
+        status: redactSensitiveText(g?.status ?? "pending", 30),
+        approverCount: Array.isArray(g?.approvers) ? g.approvers.length : 0,
+        ...(g?.invalidated_reason ? { invalidatedReason: redactSensitiveText(g.invalidated_reason, 160) } : {}),
+      }));
+      const openQuestions = (initProj.context.discovery?.open_questions ?? [])
+        .filter((q) => q && q.status !== "resolved" && q.status !== "answered")
+        .slice(0, UI_CAPS.maxQuestions)
+        .map((q) => ({
+          id: redactSensitiveText(q.id, 40),
+          topic: redactSensitiveText(q.topic ?? "general", 60),
+          question: redactSensitiveText(q.question, 220),
+        }));
+      const openIssues = (initProj.context.issues ?? [])
+        .filter((i) => i && i.status !== "fixed" && i.status !== "waived")
+        .slice(0, UI_CAPS.maxIssues)
+        .map((i) => ({
+          id: redactSensitiveText(i.id, 40),
+          axis: redactSensitiveText(i.axis ?? "standards", 30),
+          severity: redactSensitiveText(i.severity ?? "warning", 20),
+          description: redactSensitiveText(i.description, 220),
+        }));
+      const approvalPackages: Array<{ gateId: string; relPath: string }> = [];
+      if (fs.existsSync(auditDir)) {
+        for (const af of fs.readdirSync(auditDir).filter((f) => /^approval-package-.*\.md$/.test(f)).sort()) {
+          const gateId = af.replace(/^approval-package-/, "").replace(/\.md$/, "");
+          approvalPackages.push({
+            gateId: redactSensitiveText(gateId, 60),
+            relPath: redactSensitiveText(path.posix.join(prod.relPath === "." ? "" : prod.relPath, ".sdd/audit", af), 200),
+          });
+        }
+      }
+      governance.push({
+        projectId,
+        projectRelPath: prod.relPath,
+        initiativeId: redactSensitiveText(initMeta.id, 80),
+        stage: redactSensitiveText(initProj.context.stage.current, 40),
+        status: redactSensitiveText(initProj.context.stage.status, 40),
+        gates,
+        openQuestions,
+        openIssues,
+        approvalPackages,
+        retroSummary: {
+          runsAnalyzed: retro.runsAnalyzed,
+          totalCostUsd: retro.totalCostUsd,
+          selfRecoveryRate: retro.selfRecoveryRate,
+          reReadSharePct: retro.tokenEfficiency.reReadSharePct,
+          timeoutBreakdown: retro.timeoutBreakdown,
+          topHotspots: retro.failureHotspots.slice(0, 5).map((h) => ({
+            layer: h.layer,
+            key: redactSensitiveText(h.key, 80),
+            count: h.count,
+          })),
+        },
+      });
+
+      // Bounded DeLM Shared Context Board gists (IMP-016)
+      for (const entry of listBoardEntries(prod.rootDir, initMeta.id).slice(-UI_CAPS.maxBoardEntries)) {
+        boardGists.push({
+          projectId,
+          scope: redactSensitiveText(initMeta.id, 80),
+          id: entry.id,
+          type: entry.type,
+          ...(entry.anchor ? { anchor: redactSensitiveText(entry.anchor, 100) } : {}),
+          author: redactSensitiveText(entry.author, 80),
+          count: entry.count,
+          body: redactSensitiveText(entry.body, 300),
+          ...(entry.evidence ? { evidence: redactSensitiveText(entry.evidence, 180) } : {}),
+          createdAt: entry.createdAt,
+        });
+      }
+    }
+  }
+
+  // Arena runs & downloadable specs (framework-level, metadata only)
+  const fwRoot = findFrameworkRoot(absRoot);
+  const arenaRuns: UiArenaSummary[] = [];
+  const arenaDir = path.join(fwRoot, "improvements/arena-runs");
+  if (fs.existsSync(arenaDir)) {
+    for (const f of fs.readdirSync(arenaDir).filter((x) => x.endsWith(".json")).sort().slice(-UI_CAPS.maxArenaRuns)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(arenaDir, f), "utf8")) as {
+          timestamp?: string;
+          flow?: string;
+          advocateDriver?: string;
+          skepticDriver?: string;
+          candidatesEvaluated?: number;
+          winnersCount?: number;
+        };
+        arenaRuns.push({
+          runFile: redactSensitiveText(f, 120),
+          timestamp: String(parsed.timestamp ?? ""),
+          flow: redactSensitiveText(parsed.flow ?? "external-scout", 40),
+          advocateDriver: redactSensitiveText(parsed.advocateDriver ?? "", 80),
+          skepticDriver: redactSensitiveText(parsed.skepticDriver ?? "", 60),
+          candidatesEvaluated: Number(parsed.candidatesEvaluated) || 0,
+          winnersCount: Number(parsed.winnersCount) || 0,
+        });
+      } catch {
+        // Ignore malformed arena log
+      }
+    }
+  }
+  const specs: UiSpecSummary[] = listImprovementSpecs(fwRoot)
+    .slice(-UI_CAPS.maxSpecs)
+    .map((s) => ({
+      id: s.id,
+      title: redactSensitiveText(s.title, UI_CAPS.maxLabelChars),
+      bucket: s.bucket,
+      layer: redactSensitiveText(s.layer, 40),
+      arenaScore: s.arenaScore,
+    }));
+
+  const inbox = allRawInboxItems
+    .filter((it) => {
+      if (projectFilter && it.projectId.toLowerCase() !== projectFilter && it.projectRelPath.toLowerCase() !== projectFilter) {
+        return false;
+      }
+      if (initiativeFilter && it.initiativeId.toLowerCase() !== initiativeFilter) {
+        return false;
+      }
+      return true;
+    })
+    .slice(0, UI_CAPS.maxProducts * 4)
+    .map((it) => {
+      const meta = taskCountsMap.get(`${it.projectRelPath}::${it.initiativeId}`);
+      const bucket: "needs_approval" | "blocked" | "healthy" =
+        it.urgency === "HEALTHY" ? "healthy" : it.pendingGateId ? "needs_approval" : "blocked";
+      return {
+        projectId: redactSensitiveText(it.projectId, 80),
+        projectRelPath: redactSensitiveText(it.projectRelPath, 160),
+        initiativeId: redactSensitiveText(it.initiativeId, 80),
+        title: redactSensitiveText(meta?.title ?? it.projectId, UI_CAPS.maxLabelChars),
+        bucket,
+        stage: redactSensitiveText(it.stage, 40),
+        status: redactSensitiveText(it.stageStatus, 40),
+        ...(it.pendingGateId ? { pendingGateId: redactSensitiveText(it.pendingGateId, 60) } : {}),
+        ...(it.undoTier ? { undoTier: redactSensitiveText(it.undoTier, 30) } : {}),
+        openQuestions: it.openQuestionCount,
+        blockingIssues: it.openBlockingIssues,
+        tasksDone: meta?.done ?? 0,
+        tasksTotal: meta?.total ?? 0,
+        recommendedCommand: redactSensitiveText(it.recommendedCommand ?? "", 240),
+        summary: redactSensitiveText(it.reason, UI_CAPS.maxSummaryChars),
+      };
+    });
+
+  const nonStaleRuns = activeRuns.filter((r) => !r.stale);
+  const activeWorkersCount = nonStaleRuns.reduce((sum, r) => sum + Object.keys(r.activeWorkers).length, 0);
+  const totalTokens = timelines.reduce((sum, t) => sum + t.totalTokens, 0);
+  const totalCostUsd = Math.round(timelines.reduce((sum, t) => sum + t.totalCostUsd, 0) * 10_000) / 10_000;
+
+  const corePayload = {
+    schemaVersion: "1.0.0" as const,
+    mode: "readonly" as const,
+    workspaceName: redactSensitiveText(path.basename(absRoot), 80),
+    caps: UI_CAPS,
+    privacyNotice:
+      "Read-only sanitized projection: secret patterns and raw emails are redacted, .env/process.env are excluded, and field/record counts are bounded. Review before sharing exported HTML snapshots externally.",
+    overview: {
+      products: products.length,
+      initiatives: inbox.length,
+      activeRuns: nonStaleRuns.length,
+      activeWorkers: activeWorkersCount,
+      staleRuns: activeRuns.length - nonStaleRuns.length,
+      pendingGates: inbox.filter((i) => i.bucket === "needs_approval").length,
+      blockedCount: inbox.filter((i) => i.bucket === "blocked").length,
+      totalTokens,
+      totalCostUsd,
+    },
+    inbox,
+    activeRuns,
+    activeSlots: readGlobalSlotLeases(),
+    timelines: timelines.slice(-UI_CAPS.maxProducts),
+    runHistory: runHistory.slice(-UI_CAPS.maxRunsHistory),
+    prs: prs.slice(0, UI_CAPS.maxPrs),
+    boardGists: boardGists.slice(-UI_CAPS.maxBoardEntries),
+    governance: governance.slice(0, UI_CAPS.maxProducts * 2),
+    evolution: {
+      arenaRuns,
+      specs,
+    },
+  };
+
+  const hash = crypto.createHash("sha256").update(JSON.stringify(corePayload)).digest("hex").slice(0, 24);
+  return {
+    ...corePayload,
+    generatedAt: new Date(opts?.nowMs ?? Date.now()).toISOString(),
+    hash,
+  };
+}

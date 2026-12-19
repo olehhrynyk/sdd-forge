@@ -29,6 +29,7 @@ import {
   setBoardActiveRunId,
 } from "./context-board.ts";
 import { runFactoryDoctor, type McpToolsLister, type ProbeCommandRunner } from "./harness-check.ts";
+import { LiveRunTracker } from "./live-state.ts";
 import { createDriver, type MockWorkerHandler } from "./drivers/index.ts";
 import {
   acquireConcurrencySlot,
@@ -154,6 +155,10 @@ export interface RunFactoryOptions {
   rateLimitBaseDelayMs?: number;
   /** Internal: original caller rootDir when executing inside an isolated initiative worktree */
   _callerRootDir?: string;
+  /** Internal: per-run live telemetry tracker (IMP-018) */
+  _liveTracker?: LiveRunTracker;
+  /** Internal: pre-assigned runId shared between runFactory() and runFactoryCore() */
+  _runId?: string;
   /** Autonomy rung priced by cost-to-undo: investigate | draft | autopilot | full-autopilot */
   autonomyRung?: AutonomyRung;
   /** Pre-flight $0.00 change check: exit immediately with NO_CHANGE if workspace fingerprint matches last run */
@@ -299,9 +304,20 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
 
   let repoSlot: ConcurrencySlotHandle | null = null;
   let initWt: InitiativeWorktree | null = null;
+  let liveTracker: LiveRunTracker | null = null;
   let result!: FactoryRunResult;
+  const runId = options.initiativeId ? `factory-${options.initiativeId}-${Date.now()}` : `factory-${Date.now()}`;
 
   try {
+    if (!options.dryRun && preProj) {
+      liveTracker = new LiveRunTracker(callerRoot, {
+        runId,
+        projectId: preProj.config.project.id,
+        initiativeId: options.initiativeId ?? preProj.context.initiative.id,
+        driver: options.driverId ?? preProj.config.factory?.driver ?? "mock",
+        currentStage: preProj.context.stage.current,
+      });
+    }
     // Acquire cross-process per-repo active initiative slot (released immediately on return, including PAUSED_AT_GATE)
     if (!options.dryRun && typeof maxConcurrentInitiatives === "number" && maxConcurrentInitiatives > 0) {
       const slotPool = path.join(resolveRepoStateDir(callerRoot), "slots", "initiatives");
@@ -334,8 +350,11 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
       ...options,
       rootDir: initWt?.isolated ? initWt.workDir : callerRoot,
       _callerRootDir: callerRoot,
+      _liveTracker: liveTracker ?? undefined,
+      _runId: runId,
     });
   } finally {
+    liveTracker?.finalize();
     if (initWt && preProj) {
       try {
         syncInitiativeStateToRoot(callerRoot, initWt, preProj.contextPath);
@@ -436,14 +455,19 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const contextBoardDigestEnabled = contextBoardEnabled && boardCfg?.digest_enabled !== false;
   const boardScope = initiativeId ?? initialProject.context.initiative.id ?? "repo";
 
+  const liveTracker = options._liveTracker;
+  let workerSeq = 0;
+
   const wrapDriver = (raw: WorkerDriver): WorkerDriver => {
     const needSlot = typeof maxGlobalLlmWorkers === "number" && maxGlobalLlmWorkers > 0;
     const needBp = useBackpressure && (raw.id !== "mock" || Boolean(options.enableBackpressure));
-    const needBriefEnrich = silenceTimeoutMs > 0 || Boolean(mcpPolicy) || contextBoardDigestEnabled;
+    const needBriefEnrich = silenceTimeoutMs > 0 || Boolean(mcpPolicy) || contextBoardDigestEnabled || Boolean(liveTracker);
     if (!needSlot && !needBp && !needBriefEnrich) return raw;
     return {
       id: raw.id,
       async dispatch(brief: WorkerBrief) {
+        workerSeq++;
+        const workerKey = `${brief.role}:${brief.stage}${brief.taskId ? `:${brief.taskId}` : ""}#${workerSeq}`;
         let enrichedBrief = brief;
         if (needBriefEnrich) {
           let boardDigest = brief.boardDigest;
@@ -456,25 +480,50 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             });
             if (snap.rendered) boardDigest = snap.rendered;
           }
+          const origOnActivity = brief.onActivity;
           enrichedBrief = {
             ...brief,
             ...(silenceTimeoutMs > 0 && brief.silenceTimeoutMs === undefined ? { silenceTimeoutMs } : {}),
             ...(mcpPolicy && !brief.mcpPolicy ? { mcpPolicy } : {}),
             ...(boardDigest ? { boardDigest } : {}),
+            ...(liveTracker
+              ? {
+                  onActivity: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => {
+                    liveTracker.recordWorkerActivity(workerKey, snap.lastActivityEpochMs);
+                    origOnActivity?.(snap);
+                  },
+                }
+              : {}),
           };
         }
         const execOnce = async () => {
-          if (!needSlot) return raw.dispatch(enrichedBrief);
-          const poolDir = path.join(resolveGlobalStateDir(), "slots", `driver-${raw.id}`);
-          const slot = await acquireConcurrencySlot(poolDir, maxGlobalLlmWorkers!, {
-            owner: `${enrichedBrief.role}:${enrichedBrief.stage}`,
-            runId: enrichedBrief.runId,
-            timeoutMs: concCfg?.slot_timeout_ms ?? 120_000,
+          liveTracker?.registerWorker({
+            workerKey,
+            step: step || 1,
+            action: enrichedBrief.stage,
+            role: enrichedBrief.role,
+            model: enrichedBrief.model,
+            driver: raw.id,
+            taskId: enrichedBrief.taskId,
+            worktree: enrichedBrief.cwd !== rootDir ? path.basename(enrichedBrief.cwd) : undefined,
+            timeoutMs: enrichedBrief.timeoutMs,
+            silenceTimeoutMs: enrichedBrief.silenceTimeoutMs,
           });
           try {
-            return await raw.dispatch(enrichedBrief);
+            if (!needSlot) return await raw.dispatch(enrichedBrief);
+            const poolDir = path.join(resolveGlobalStateDir(), "slots", `driver-${raw.id}`);
+            const slot = await acquireConcurrencySlot(poolDir, maxGlobalLlmWorkers!, {
+              owner: `${enrichedBrief.role}:${enrichedBrief.stage}`,
+              runId: enrichedBrief.runId,
+              timeoutMs: concCfg?.slot_timeout_ms ?? 120_000,
+            });
+            try {
+              return await raw.dispatch(enrichedBrief);
+            } finally {
+              slot.release();
+            }
           } finally {
-            slot.release();
+            liveTracker?.unregisterWorker(workerKey);
           }
         };
         if (!needBp) return execOnce();
@@ -535,7 +584,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const verifyDisk = options.verifyOutputFilesOnDisk ?? true;
   const maxSteps = options.maxSteps ?? 60;
 
-  const runId = initiativeId ? `factory-${initiativeId}-${Date.now()}` : `factory-${Date.now()}`;
+  const runId = options._runId ?? (initiativeId ? `factory-${initiativeId}-${Date.now()}` : `factory-${Date.now()}`);
   const requestedRung = options.autonomyRung ?? initialProject.config.factory?.autonomy_rung;
   const rungInfo = requestedRung ? resolveEffectiveAutonomyRung(rootDir, initialProject, requestedRung) : undefined;
   if (rungInfo?.steppedDownReason) {

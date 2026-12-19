@@ -22,6 +22,7 @@ Every command below runs directly from the **repository root** (`sdd-forge`), ta
 | **Offline Baseline (`$0.00`)** | `bun run demo:fresh` | `bun run demo:factory` |
 | **Offline + Change (`$0.00`)** | `bun run demo:fresh && bun run demo:change` | `bun run demo:factory && bun run demo:factory:changes` |
 | **Add Execution DAG (Opt-In)** | `bun run report -- --dag` | `bun run report -- --dag` |
+| **Live Dashboard & Run Replay** | `bun run ui` | `bun run ui` *(or `-- --export replay.html`)* |
 | **Live Agent (Claude / Codex)** | `bun run demo:blank` + slash stages (`/sdd-*`) | `bun run demo:blank` + `bun run stack -- --factory headless\|in-session` |
 | **Reset to Clean `v0.1.0`** | `bun run demo:clean` | `bun run demo:clean` |
 
@@ -101,8 +102,9 @@ bun run demo:factory
 #    - Parallel 2-axis review + tests + refreshed report
 bun run demo:factory:changes
 
-# 3. (Optional) Generate opt-in Execution DAG reflecting all executed agents, waves & skills
+# 3. (Optional) Generate opt-in Execution DAG or launch the read-only Live Dashboard / Run Replay
 bun run report -- --dag
+bun run ui -- --export /tmp/factory-replay.html   # or `bun run ui` for live 127.0.0.1 SSE dashboard
 
 # 4. Verify everything passes
 bun run check:all

@@ -1,0 +1,681 @@
+(function () {
+  "use strict";
+
+  let currentSnapshot = null;
+  let activeTab = "overview";
+  let selectedTimelineIdx = 0;
+  let selectedStepIdx = 0;
+  let playTimer = null;
+
+  function el(tag, attrs, children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === undefined || v === null) continue;
+        if (k === "className") node.className = v;
+        else if (k === "text") node.textContent = String(v);
+        else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
+        else node.setAttribute(k, String(v));
+      }
+    }
+    if (Array.isArray(children)) {
+      for (const child of children) {
+        if (child === null || child === undefined) continue;
+        node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+      }
+    }
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function fmtMs(ms) {
+    if (!ms || ms < 0) return "0ms";
+    if (ms < 1000) return Math.round(ms) + "ms";
+    const s = ms / 1000;
+    if (s < 60) return s.toFixed(1) + "s";
+    const m = Math.floor(s / 60);
+    return m + "m " + Math.round(s % 60) + "s";
+  }
+
+  function fmtTokens(n) {
+    return (Number(n) || 0).toLocaleString("en-US");
+  }
+
+  function fmtUsd(n) {
+    return "$" + (Number(n) || 0).toFixed(4);
+  }
+
+  function ageSec(iso) {
+    const t = Date.parse(iso || "");
+    if (!Number.isFinite(t)) return "--";
+    const diff = Math.max(0, Math.round((Date.now() - t) / 1000));
+    return diff < 60 ? diff + "s ago" : Math.floor(diff / 60) + "m " + (diff % 60) + "s ago";
+  }
+
+  function verdictPill(v) {
+    const up = String(v || "").toUpperCase();
+    let cls = "pill";
+    if (up === "PASS" || up === "DONE" || up === "MERGED" || up === "APPROVED" || up === "HEALTHY") cls += " pill-pass";
+    else if (up === "FAIL" || up === "BLOCKED" || up === "STALLED" || up === "ENVIRONMENT_FAILURE" || up === "BUDGET_EXCEEDED") cls += " pill-fail";
+    else if (up === "PAUSED" || up === "NEEDS_APPROVAL" || up === "PENDING" || up === "STALE" || up === "NO_UNDO") cls += " pill-warn";
+    else cls += " pill-info";
+    return el("span", { className: cls, text: up || "UNKNOWN" });
+  }
+
+  function copyCmdBox(cmd) {
+    const btn = el("button", {
+      className: "btn",
+      text: "Copy CLI",
+      onClick: () => {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(cmd).then(() => {
+            btn.textContent = "Copied";
+            setTimeout(() => { btn.textContent = "Copy CLI"; }, 1200);
+          }).catch(() => {});
+        }
+      },
+    });
+    return el("div", { className: "cmd-box" }, [
+      el("span", { className: "cmd-text", text: cmd }),
+      btn,
+    ]);
+  }
+
+  function renderKpis(snap) {
+    const grid = document.getElementById("kpi-grid");
+    clear(grid);
+    const o = snap.overview;
+    const cards = [
+      ["Products / Inits", o.products + " / " + o.initiatives],
+      ["Active Workers", String(o.activeWorkers)],
+      ["Pending Gates", String(o.pendingGates)],
+      ["Blocked", String(o.blockedCount)],
+      ["Total Tokens", fmtTokens(o.totalTokens)],
+      ["Total Spend", fmtUsd(o.totalCostUsd)],
+    ];
+    for (const [label, val] of cards) {
+      grid.appendChild(el("div", { className: "kpi-card" }, [
+        el("div", { className: "kpi-label", text: label }),
+        el("div", { className: "kpi-value", text: val }),
+      ]));
+    }
+    document.getElementById("tab-workers-count").textContent = String(o.activeWorkers);
+    document.getElementById("tab-replay-count").textContent = String(snap.timelines.length);
+  }
+
+  function renderOverview(snap) {
+    const panel = document.getElementById("panel-overview");
+    clear(panel);
+    const card = el("div", { className: "card" }, [
+      el("h2", { text: "Workspace Fleet & Morning Inbox" }),
+    ]);
+
+    if (!snap.inbox.length) {
+      card.appendChild(el("div", { className: "empty", text: "No Data Products or initiatives found in this workspace." }));
+      panel.appendChild(card);
+      return;
+    }
+
+    const tbody = el("tbody");
+    for (const item of snap.inbox) {
+      const actionCell = el("td");
+      actionCell.appendChild(el("div", { className: "muted", text: item.summary }));
+      if (item.recommendedCommand) {
+        actionCell.appendChild(copyCmdBox(item.recommendedCommand));
+      }
+      const tr = el("tr", {}, [
+        el("td", {}, [
+          el("div", { className: "mono", text: item.projectId }),
+          el("div", { className: "muted mono", text: item.initiativeId }),
+        ]),
+        el("td", {}, [verdictPill(item.bucket)]),
+        el("td", { className: "mono", text: item.stage + " (" + item.status + ")" }),
+        el("td", {}, [
+          item.pendingGateId ? verdictPill(item.pendingGateId) : el("span", { className: "muted", text: "--" }),
+          item.undoTier ? el("div", { style: "margin-top:4px" }, [verdictPill(item.undoTier)]) : null,
+        ]),
+        el("td", { className: "mono", text: item.tasksDone + "/" + item.tasksTotal }),
+        actionCell,
+      ]);
+      tbody.appendChild(tr);
+    }
+
+    card.appendChild(el("table", {}, [
+      el("thead", {}, [
+        el("tr", {}, [
+          el("th", { text: "Product / Initiative" }),
+          el("th", { text: "Bucket" }),
+          el("th", { text: "Stage" }),
+          el("th", { text: "Gate / Undo" }),
+          el("th", { text: "Tasks" }),
+          el("th", { text: "Summary & Copy-Paste CLI Action" }),
+        ]),
+      ]),
+      tbody,
+    ]));
+    panel.appendChild(card);
+  }
+
+  function renderWorkers(snap) {
+    const panel = document.getElementById("panel-workers");
+    clear(panel);
+
+    const activeCard = el("div", { className: "card" }, [
+      el("h2", { text: "In-Flight Factory Runs & Live Watchdog Heartbeats" }),
+    ]);
+
+    if (!snap.activeRuns.length) {
+      activeCard.appendChild(el("div", { className: "empty", text: "No active in-flight Factory workers right now." }));
+    } else {
+      for (const run of snap.activeRuns) {
+        const header = el("div", { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px" }, [
+          verdictPill(run.stale ? "STALE" : "RUNNING"),
+          el("span", { className: "mono", text: run.projectId + " / " + (run.initiativeId || "default") }),
+          el("span", { className: "muted mono", text: "run=" + run.runId + " pid=" + run.pid }),
+          run.staleReason ? el("span", { className: "pill pill-warn", text: run.staleReason }) : null,
+        ]);
+        const block = el("div", { className: "card", style: "background:#0d1526;margin-bottom:10px" }, [header]);
+        const workers = Object.values(run.activeWorkers || {});
+        if (!workers.length) {
+          block.appendChild(el("div", { className: "muted mono", text: "Orchestrator active at stage: " + run.currentStage + " (no worker subprocess currently dispatched)" }));
+        } else {
+          const tbody = el("tbody");
+          for (const w of workers) {
+            tbody.appendChild(el("tr", {}, [
+              el("td", { className: "mono", text: w.role + (w.taskId ? " [" + w.taskId + "]" : "") }),
+              el("td", { className: "mono", text: w.driver + " / " + w.model }),
+              el("td", { className: "mono", text: w.action + (w.worktree ? " (" + w.worktree + ")" : "") }),
+              el("td", { className: "mono", text: ageSec(w.startedAt) }),
+              el("td", { className: "mono", text: ageSec(w.lastWorkerActivityAt) + (w.silenceTimeoutMs > 0 ? " / " + fmtMs(w.silenceTimeoutMs) : "") }),
+              el("td", { className: "mono muted", text: ageSec(w.orchestratorHeartbeatAt) }),
+            ]));
+          }
+          block.appendChild(el("table", {}, [
+            el("thead", {}, [
+              el("tr", {}, [
+                el("th", { text: "Role / Task" }),
+                el("th", { text: "Driver / Model" }),
+                el("th", { text: "Stage / Worktree" }),
+                el("th", { text: "Started" }),
+                el("th", { text: "Worker Activity" }),
+                el("th", { text: "Orch Heartbeat" }),
+              ]),
+            ]),
+            tbody,
+          ]));
+        }
+        activeCard.appendChild(block);
+      }
+    }
+    panel.appendChild(activeCard);
+
+    const slotCard = el("div", { className: "card" }, [
+      el("h2", { text: "Cross-Process Concurrency Slot Leases" }),
+    ]);
+    if (!snap.activeSlots.length) {
+      slotCard.appendChild(el("div", { className: "empty", text: "No active cross-process slot leases." }));
+    } else {
+      const tbody = el("tbody");
+      for (const s of snap.activeSlots) {
+        tbody.appendChild(el("tr", {}, [
+          el("td", { className: "mono", text: s.pool }),
+          el("td", { className: "mono", text: s.owner }),
+          el("td", { className: "mono", text: s.runId || "--" }),
+          el("td", { className: "mono", text: String(s.pid) }),
+          el("td", { className: "mono", text: ageSec(s.acquiredAt) }),
+        ]));
+      }
+      slotCard.appendChild(el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Pool" }),
+            el("th", { text: "Owner" }),
+            el("th", { text: "Run ID" }),
+            el("th", { text: "PID" }),
+            el("th", { text: "Acquired" }),
+          ]),
+        ]),
+        tbody,
+      ]));
+    }
+    panel.appendChild(slotCard);
+  }
+
+  function buildSparklineSvg(steps, activeIdx) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 600 90");
+    svg.setAttribute("class", "spark-svg");
+    if (!steps.length) return svg;
+
+    const maxTok = Math.max(1, ...steps.map((s) => s.cumTokens || 0));
+    const maxDur = Math.max(1, ...steps.map((s) => s.cumDurationMs || 0));
+    const useTokens = maxTok > 1;
+    const maxVal = useTokens ? maxTok : maxDur;
+    const padX = 16;
+    const padY = 12;
+    const w = 600 - padX * 2;
+    const h = 90 - padY * 2;
+
+    const pts = steps.map((s, idx) => {
+      const x = steps.length === 1 ? padX + w / 2 : padX + (idx / (steps.length - 1)) * w;
+      const v = useTokens ? s.cumTokens : s.cumDurationMs;
+      const y = padY + h - (v / maxVal) * h;
+      return { x, y, s };
+    });
+
+    const poly = document.createElementNS(ns, "polyline");
+    poly.setAttribute("fill", "none");
+    poly.setAttribute("stroke", "#38bdf8");
+    poly.setAttribute("stroke-width", "2");
+    poly.setAttribute("points", pts.map((p) => p.x.toFixed(1) + "," + p.y.toFixed(1)).join(" "));
+    svg.appendChild(poly);
+
+    pts.forEach((p, idx) => {
+      const c = document.createElementNS(ns, "circle");
+      c.setAttribute("cx", p.x.toFixed(1));
+      c.setAttribute("cy", p.y.toFixed(1));
+      c.setAttribute("r", idx === activeIdx ? "5.5" : "3");
+      const up = String(p.s.verdict || "").toUpperCase();
+      const fill = idx === activeIdx ? "#fbbf24" : up === "FAIL" || up === "BLOCKED" ? "#f87171" : "#34d399";
+      c.setAttribute("fill", fill);
+      svg.appendChild(c);
+    });
+    return svg;
+  }
+
+  function renderReplay(snap) {
+    const panel = document.getElementById("panel-replay");
+    clear(panel);
+
+    const card = el("div", { className: "card" }, [
+      el("h2", { text: "Deterministic Run Replay Scrubber" }),
+    ]);
+
+    if (!snap.timelines.length) {
+      card.appendChild(el("div", { className: "empty", text: "No persisted factory-timeline*.json runs found yet." }));
+      panel.appendChild(card);
+      return;
+    }
+
+    if (selectedTimelineIdx >= snap.timelines.length) selectedTimelineIdx = 0;
+    const tl = snap.timelines[selectedTimelineIdx];
+    const steps = tl.steps || [];
+    if (selectedStepIdx >= steps.length) selectedStepIdx = Math.max(0, steps.length - 1);
+
+    const select = el("select", {
+      onChange: (e) => {
+        stopReplayTimer();
+        selectedTimelineIdx = Number(e.target.value) || 0;
+        selectedStepIdx = 0;
+        renderReplay(currentSnapshot);
+      },
+    });
+    snap.timelines.forEach((t, idx) => {
+      const opt = el("option", {
+        value: String(idx),
+        text: t.projectId + " / " + t.initiativeId + " (" + t.steps.length + " steps, " + fmtUsd(t.totalCostUsd) + ")",
+      });
+      if (idx === selectedTimelineIdx) opt.selected = true;
+      select.appendChild(opt);
+    });
+
+    const prevBtn = el("button", {
+      className: "btn",
+      text: "Prev",
+      disabled: selectedStepIdx <= 0 ? "disabled" : null,
+      onClick: () => {
+        stopReplayTimer();
+        if (selectedStepIdx > 0) { selectedStepIdx--; renderReplay(currentSnapshot); }
+      },
+    });
+    const nextBtn = el("button", {
+      className: "btn",
+      text: "Next",
+      disabled: selectedStepIdx >= steps.length - 1 ? "disabled" : null,
+      onClick: () => {
+        stopReplayTimer();
+        if (selectedStepIdx < steps.length - 1) { selectedStepIdx++; renderReplay(currentSnapshot); }
+      },
+    });
+    const playBtn = el("button", {
+      className: "btn",
+      text: playTimer ? "Pause" : "Play",
+      onClick: () => {
+        if (playTimer) {
+          stopReplayTimer();
+          renderReplay(currentSnapshot);
+          return;
+        }
+        if (selectedStepIdx >= steps.length - 1) selectedStepIdx = 0;
+        playTimer = setInterval(() => {
+          if (!currentSnapshot) return stopReplayTimer();
+          const curTl = currentSnapshot.timelines[selectedTimelineIdx];
+          if (!curTl || selectedStepIdx >= curTl.steps.length - 1) {
+            stopReplayTimer();
+            renderReplay(currentSnapshot);
+            return;
+          }
+          selectedStepIdx++;
+          renderReplay(currentSnapshot);
+        }, 900);
+        renderReplay(currentSnapshot);
+      },
+    });
+
+    const slider = el("input", {
+      type: "range",
+      min: "0",
+      max: String(Math.max(0, steps.length - 1)),
+      value: String(selectedStepIdx),
+      onInput: (e) => {
+        stopReplayTimer();
+        selectedStepIdx = Number(e.target.value) || 0;
+        renderReplay(currentSnapshot);
+      },
+    });
+
+    card.appendChild(el("div", { className: "replay-controls" }, [
+      select, prevBtn, playBtn, nextBtn, slider,
+      el("span", { className: "mono muted", text: "Step " + (steps.length ? selectedStepIdx + 1 : 0) + "/" + steps.length }),
+    ]));
+
+    if (steps.length) {
+      const sparkWrap = el("div", { className: "spark-wrap" }, [
+        el("div", { className: "muted mono", style: "font-size:11px;margin-bottom:4px", text: "Cumulative Token / Duration Curve (click any step row below or drag slider)" }),
+        buildSparklineSvg(steps, selectedStepIdx),
+      ]);
+      card.appendChild(sparkWrap);
+
+      const cur = steps[selectedStepIdx];
+      const details = el("div", { className: "detail-grid" }, [
+        el("div", { className: "detail-cell" }, [el("div", { className: "label", text: "Action" }), el("div", { className: "val", text: cur.action })]),
+        el("div", { className: "detail-cell" }, [el("div", { className: "label", text: "Role / Model" }), el("div", { className: "val", text: cur.role + " / " + cur.model })]),
+        el("div", { className: "detail-cell" }, [el("div", { className: "label", text: "Verdict" }), el("div", { className: "val" }, [verdictPill(cur.verdict), cur.timeoutKind ? el("span", { style: "margin-left:6px" }, [verdictPill(cur.timeoutKind + "_timeout")]) : null])]),
+        el("div", { className: "detail-cell" }, [el("div", { className: "label", text: "Step / Cumulative Time" }), el("div", { className: "val", text: fmtMs(cur.durationMs) + " / " + fmtMs(cur.cumDurationMs) })]),
+        el("div", { className: "detail-cell" }, [el("div", { className: "label", text: "Step / Cumulative Tokens" }), el("div", { className: "val", text: fmtTokens(cur.tokens) + " / " + fmtTokens(cur.cumTokens) })]),
+        el("div", { className: "detail-cell" }, [el("div", { className: "label", text: "Step / Cumulative Cost" }), el("div", { className: "val", text: fmtUsd(cur.costUsd) + " / " + fmtUsd(cur.cumCostUsd) })]),
+      ]);
+      card.appendChild(details);
+      card.appendChild(el("pre", { className: "summary-pre", text: cur.summary || "(no summary)" }));
+
+      const tbody = el("tbody");
+      steps.forEach((s, idx) => {
+        const tr = el("tr", {
+          className: "clickable" + (idx === selectedStepIdx ? " selected-row" : ""),
+          onClick: () => {
+            stopReplayTimer();
+            selectedStepIdx = idx;
+            renderReplay(currentSnapshot);
+          },
+        }, [
+          el("td", { className: "mono", text: "#" + s.step }),
+          el("td", { className: "mono", text: s.action + (s.taskId ? " [" + s.taskId + "]" : "") }),
+          el("td", { className: "mono", text: s.role + " / " + s.model }),
+          el("td", {}, [verdictPill(s.verdict)]),
+          el("td", { className: "mono", text: fmtMs(s.durationMs) }),
+          el("td", { className: "mono", text: fmtTokens(s.tokens) }),
+          el("td", { className: "mono", text: fmtUsd(s.costUsd) }),
+        ]);
+        tbody.appendChild(tr);
+      });
+      card.appendChild(el("h3", { text: "All Steps (" + tl.runId + (tl.truncatedSteps ? ", " + tl.truncatedSteps + " earlier step(s) capped" : "") + ")" }));
+      card.appendChild(el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Step" }),
+            el("th", { text: "Action / Task" }),
+            el("th", { text: "Role / Model" }),
+            el("th", { text: "Verdict" }),
+            el("th", { text: "Duration" }),
+            el("th", { text: "Tokens" }),
+            el("th", { text: "Cost" }),
+          ]),
+        ]),
+        tbody,
+      ]));
+    }
+    panel.appendChild(card);
+
+    if (snap.runHistory.length) {
+      const histCard = el("div", { className: "card" }, [
+        el("h2", { text: "Recent Run Ledger (factory-runs.tsv)" }),
+      ]);
+      const hbody = el("tbody");
+      for (const h of snap.runHistory.slice().reverse()) {
+        hbody.appendChild(el("tr", {}, [
+          el("td", { className: "mono", text: h.projectId + "/" + h.initiativeId }),
+          el("td", {}, [verdictPill(h.status)]),
+          el("td", { className: "mono", text: h.driver + " (" + (h.rung || "default") + ")" }),
+          el("td", { className: "mono", text: h.steps + " steps / " + h.fixCycles + " fixes" }),
+          el("td", { className: "mono", text: fmtTokens(h.tokens) + " / " + fmtUsd(h.costUsd) }),
+          el("td", { className: "muted", text: h.note }),
+        ]));
+      }
+      histCard.appendChild(el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Initiative" }),
+            el("th", { text: "Status" }),
+            el("th", { text: "Driver / Rung" }),
+            el("th", { text: "Steps / Fixes" }),
+            el("th", { text: "Tokens / Cost" }),
+            el("th", { text: "Note" }),
+          ]),
+        ]),
+        hbody,
+      ]));
+      panel.appendChild(histCard);
+    }
+  }
+
+  function renderGovernance(snap) {
+    const panel = document.getElementById("panel-governance");
+    clear(panel);
+
+    const grid = el("div", { className: "grid-2" });
+
+    // PRs & Attestations
+    const prCard = el("div", { className: "card" }, [el("h2", { text: "Pull Requests & Verification Attestations" })]);
+    if (!snap.prs.length) {
+      prCard.appendChild(el("div", { className: "empty", text: "No local PR records found." }));
+    } else {
+      const tbody = el("tbody");
+      for (const p of snap.prs) {
+        tbody.appendChild(el("tr", {}, [
+          el("td", { className: "mono", text: p.projectId + " " + p.id }),
+          el("td", { className: "mono", text: p.branch + " -> " + p.baseBranch }),
+          el("td", {}, [verdictPill(p.status)]),
+          el("td", {}, [
+            p.attestationVerdict ? verdictPill(p.attestationVerdict) : el("span", { className: "muted", text: "--" }),
+            p.attestationHeadSha ? el("span", { className: "mono muted", style: "margin-left:6px", text: "@" + p.attestationHeadSha }) : null,
+            p.undoTier ? el("div", { style: "margin-top:4px" }, [verdictPill(p.undoTier)]) : null,
+          ]),
+        ]));
+      }
+      prCard.appendChild(el("table", {}, [
+        el("thead", {}, [el("tr", {}, [el("th", { text: "PR" }), el("th", { text: "Branch" }), el("th", { text: "Status" }), el("th", { text: "Attestation / Undo" })])]),
+        tbody,
+      ]));
+    }
+    grid.appendChild(prCard);
+
+    // DeLM Shared Context Board
+    const boardCard = el("div", { className: "card" }, [el("h2", { text: "DeLM Shared Context Board Gists (Bounded)" })]);
+    if (!snap.boardGists.length) {
+      boardCard.appendChild(el("div", { className: "empty", text: "No active shared context board gists." }));
+    } else {
+      const tbody = el("tbody");
+      for (const g of snap.boardGists) {
+        tbody.appendChild(el("tr", {}, [
+          el("td", {}, [verdictPill(g.type), el("div", { className: "mono muted", text: g.id + (g.count > 1 ? " (x" + g.count + ")" : "") })]),
+          el("td", { className: "mono", text: g.scope + (g.anchor ? " @" + g.anchor : "") }),
+          el("td", {}, [
+            el("div", { text: g.body }),
+            g.evidence ? el("div", { className: "mono muted", text: "evidence=" + g.evidence }) : null,
+          ]),
+        ]));
+      }
+      boardCard.appendChild(el("table", {}, [
+        el("thead", {}, [el("tr", {}, [el("th", { text: "Type" }), el("th", { text: "Scope / Anchor" }), el("th", { text: "Gist & Evidence" })])]),
+        tbody,
+      ]));
+    }
+    grid.appendChild(boardCard);
+
+    // Gates, Open Questions & Retro Hotspots
+    const govCard = el("div", { className: "card" }, [el("h2", { text: "Gates, Blockers & Retro Hotspots" })]);
+    if (!snap.governance.length) {
+      govCard.appendChild(el("div", { className: "empty", text: "No governance telemetry found." }));
+    } else {
+      for (const g of snap.governance) {
+        const sub = el("div", { className: "card", style: "background:#0d1526;margin-bottom:10px" }, [
+          el("div", { style: "display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap" }, [
+            el("span", { className: "mono", text: g.projectId + " / " + g.initiativeId + " (" + g.stage + ")" }),
+            el("span", { className: "mono muted", text: "recovery=" + g.retroSummary.selfRecoveryRate + "% | re-read=" + g.retroSummary.reReadSharePct + "% | timeouts(s=" + g.retroSummary.timeoutBreakdown.silence + ",w=" + g.retroSummary.timeoutBreakdown.wall + ")" }),
+          ]),
+        ]);
+        const gateRow = el("div", { style: "display:flex;gap:6px;flex-wrap:wrap;margin-top:8px" });
+        for (const gt of g.gates) {
+          gateRow.appendChild(verdictPill(gt.id + ":" + gt.status));
+        }
+        sub.appendChild(gateRow);
+        if (g.openIssues.length) {
+          sub.appendChild(el("h3", { text: "Open Issues (" + g.openIssues.length + ")" }));
+          for (const iss of g.openIssues.slice(0, 5)) {
+            sub.appendChild(el("div", { className: "mono", style: "font-size:12px;margin-bottom:4px", text: "[" + iss.severity + "/" + iss.axis + "] " + iss.id + ": " + iss.description }));
+          }
+        }
+        if (g.openQuestions.length) {
+          sub.appendChild(el("h3", { text: "Open Questions (" + g.openQuestions.length + ")" }));
+          for (const q of g.openQuestions.slice(0, 5)) {
+            sub.appendChild(el("div", { className: "mono", style: "font-size:12px;margin-bottom:4px", text: "[" + q.id + "] " + q.question }));
+          }
+        }
+        govCard.appendChild(sub);
+      }
+    }
+    grid.appendChild(govCard);
+
+    // Arena & Improvement Specs
+    const evoCard = el("div", { className: "card" }, [el("h2", { text: "Adversarial Arena & Improvement Specs" })]);
+    if (!snap.evolution.specs.length && !snap.evolution.arenaRuns.length) {
+      evoCard.appendChild(el("div", { className: "empty", text: "No Arena runs or improvement specs found." }));
+    } else {
+      const tbody = el("tbody");
+      for (const s of snap.evolution.specs.slice().reverse().slice(0, 12)) {
+        tbody.appendChild(el("tr", {}, [
+          el("td", { className: "mono", text: s.id }),
+          el("td", {}, [verdictPill(s.bucket)]),
+          el("td", { className: "mono", text: s.arenaScore ? s.arenaScore + "/25" : "--" }),
+          el("td", { text: s.title }),
+        ]));
+      }
+      evoCard.appendChild(el("table", {}, [
+        el("thead", {}, [el("tr", {}, [el("th", { text: "ID" }), el("th", { text: "Bucket" }), el("th", { text: "Score" }), el("th", { text: "Title" })])]),
+        tbody,
+      ]));
+    }
+    grid.appendChild(evoCard);
+
+    panel.appendChild(grid);
+  }
+
+  function stopReplayTimer() {
+    if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+    }
+  }
+
+  function renderAll(snap) {
+    currentSnapshot = snap;
+    document.getElementById("workspace-subtitle").textContent =
+      "workspace=" + snap.workspaceName + " | hash=" + snap.hash;
+    document.getElementById("updated-at").textContent = "Updated " + snap.generatedAt;
+    document.getElementById("privacy-notice").textContent = snap.privacyNotice;
+    renderKpis(snap);
+    renderOverview(snap);
+    renderWorkers(snap);
+    renderReplay(snap);
+    renderGovernance(snap);
+  }
+
+  function setupTabs() {
+    document.querySelectorAll(".tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activeTab = btn.getAttribute("data-tab") || "overview";
+        document.querySelectorAll(".tab").forEach((b) => {
+          const isAct = b.getAttribute("data-tab") === activeTab;
+          b.classList.toggle("active", isAct);
+          b.setAttribute("aria-selected", isAct ? "true" : "false");
+        });
+        document.querySelectorAll(".panel").forEach((p) => {
+          p.classList.toggle("active", p.id === "panel-" + activeTab);
+        });
+      });
+    });
+  }
+
+  function setConnState(state, label) {
+    const dot = document.getElementById("conn-dot");
+    const badge = document.getElementById("conn-badge");
+    dot.className = "brand-dot " + state;
+    badge.className = "pill " + (state === "live" ? "pill-live" : state === "err" ? "pill-fail" : "pill-info");
+    badge.textContent = label;
+  }
+
+  function getCleanFilterQuery() {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("token")) {
+      params.delete("token");
+      const cleanQs = params.toString();
+      const nextUrl = window.location.pathname + (cleanQs ? "?" + cleanQs : "") + window.location.hash;
+      try {
+        window.history.replaceState(null, "", nextUrl);
+      } catch {
+        // Ignore history restrictions in sandboxed views
+      }
+    }
+    const qs = params.toString();
+    return qs ? "?" + qs : "";
+  }
+
+  async function fetchSnapshot() {
+    const res = await fetch("/api/snapshot" + getCleanFilterQuery(), { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    renderAll(data);
+  }
+
+  function boot() {
+    setupTabs();
+    if (window.__SDD_STATIC_SNAPSHOT__) {
+      setConnState("static", "STATIC SNAPSHOT");
+      renderAll(window.__SDD_STATIC_SNAPSHOT__);
+      return;
+    }
+    const filterQuery = getCleanFilterQuery();
+    fetchSnapshot()
+      .then(() => {
+        setConnState("live", "LIVE SSE");
+        const es = new EventSource("/api/events" + filterQuery);
+        es.addEventListener("revision", () => {
+          setConnState("live", "LIVE SSE");
+          fetchSnapshot().catch(() => {});
+        });
+        es.onerror = () => {
+          setConnState("err", "RECONNECTING");
+        };
+      })
+      .catch((err) => {
+        setConnState("err", "AUTH / ERROR");
+        document.getElementById("workspace-subtitle").textContent = "Failed to load snapshot: " + err.message;
+      });
+  }
+
+  boot();
+})();

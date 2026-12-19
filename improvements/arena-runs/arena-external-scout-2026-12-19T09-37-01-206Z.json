@@ -1,0 +1,334 @@
+{
+  "runId": "arena-1797672698470",
+  "flow": "external-scout",
+  "timestamp": "2026-12-19T09:37:01.206Z",
+  "advocateDriver": "antigravity-cli+codex-cli",
+  "advocateDrivers": [
+    "antigravity-cli",
+    "codex-cli"
+  ],
+  "skepticDriver": "codex-cli",
+  "webSearchEnabled": false,
+  "minScore": 19,
+  "candidatesEvaluated": 4,
+  "winnersCount": 2,
+  "scored": [
+    {
+      "pitch": {
+        "title": "Live In-Flight Worker Telemetry & Heartbeat State Emitter (`src/factory/live-state.ts`)",
+        "slug": "factory-live-inflight-telemetry",
+        "scope": "framework",
+        "layer": "Loop",
+        "problem": "In `src/factory/orchestrator.ts`, `saveFactoryTimeline()` writes `.sdd/audit/factory-timeline*.json` only *after* a worker finishes, and `runWatchedSubprocess()` (`src/factory/watchdog.ts`) keeps `lastActivityMs` purely in-memory while cleaning up `SDD_ACTIVITY_FILE` on exit. Meanwhile, concurrency slot files (`src/factory/concurrency.ts`) are only created when `max_global_llm_workers` is configured and omit task ID, model, worktree, and silence-watchdog state. Consequently, during a 5–15 minute parallel implementation wave or review pass, any live UI (`factory ui`) or `factory status` command appears frozen until a step completes, preventing operators from seeing which agents are actively running vs. nearing `[silence_timeout]`.",
+        "evidence": "Direct inspection of `src/factory/orchestrator.ts` (`saveFactoryTimeline`, lines 233–256) and `src/factory/watchdog.ts` (`runWatchedSubprocess`, lines 121–258) confirms zero persisted in-flight worker state during execution. Inbox Drop 004 Question #3 specifically highlights this gap as a core design question for real-time Factory observability.",
+        "sources": [
+          "improvements/inbox/004-design-zero-dep-live-ui-for-sdd-forge-run-status-replay-.md",
+          "src/factory/orchestrator.ts",
+          "src/factory/watchdog.ts",
+          "src/factory/concurrency.ts"
+        ],
+        "design": "Introduce a lightweight, crash-safe live-state module (`src/factory/live-state.ts`, ~130 LOC) that persists active in-flight worker telemetry outside tracked git working trees and wires directly into `watchdog.ts` and `orchestrator.ts`:\n\n1. **Non-Dirtying Atomic Live-State Storage (`src/factory/live-state.ts`):**\n   - Stores per-scope live run state at `<resolveRepoStateDir(rootDir)>/live/<sanitized-scope>.json` via existing `atomicWriteFileSync()` from `src/factory/concurrency.ts` — never touches `.sdd/` tracked files or triggers false `--if-changed` fingerprint drift.\n   - Schema `LiveRunState`: `{ runId, projectId, initiativeId, driver, pid, host, status: \"running\" | \"completed\", currentStage, startedAt, updatedAt, activeWorkers: Record<workerKey, { step, action, role, model, taskId?, worktree?, startedAt, lastActivityAt, timeoutMs, silenceTimeoutMs, status: \"running\" }> }`.\n   - Exports `readActiveLiveRuns(rootDir: string): LiveRunState[]` which automatically filters out stale/crashed runs using same-host PID liveness (`process.kill(pid, 0)` returning `ESRCH`) and a fallback TTL (`updatedAt` older than `timeoutMs + 60s`), mirroring `concurrency.ts#isSameHostPidDead` so crashed processes never leave phantom spinners.\n\n2. **Throttled Activity Callback in Watchdog (`src/factory/watchdog.ts`):**\n   - Add optional `onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void` and `activityCallbackIntervalMs?: number` (default 1500ms) to `WatchedSubprocessOptions`.\n   - Invoke `onActivity` (throttled) whenever streaming stdout/stderr chunks arrive or `SDD_ACTIVITY_FILE` mtime advances, with zero change to existing timeout/SIGKILL/drain semantics.\n\n3. **Orchestrator & Driver Lifecycle Hooks (`src/factory/orchestrator.ts`, `src/factory/drivers/index.ts`, `src/factory/types.ts`):**\n   - Add optional `onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void` to `WorkerBrief` (passed through CLI drivers to `runWatchedSubprocess`).\n   - In `runFactoryCore()`'s `wrapDriver`, register the worker in `LiveRunState` immediately before `driver.dispatch()`, update `lastActivityAt` on throttled `onActivity`, remove the worker in `finally`, and remove/finalize the run state file in `runFactory()`'s `finally` block (even on exceptions or `BUDGET_EXCEEDED`).\n\n4. **Consumers (`factory status` + `factory ui`):**\n   - `bun run factory status` prints an `Active Workers` section when a live run is in flight (showing role, taskId, model, elapsed seconds, and seconds since last activity / silence budget remaining).\n   - `src/factory/ui-data.ts` (Candidate 1) reads `readActiveLiveRuns()` directly so SSE pushes real-time worker start, live heartbeat age, and completion transitions.",
+        "files_to_touch": [
+          "src/factory/live-state.ts",
+          "src/factory/types.ts",
+          "src/factory/watchdog.ts",
+          "src/factory/drivers/index.ts",
+          "src/factory/orchestrator.ts",
+          "src/cli.ts",
+          "tests/factory-live-state.test.ts"
+        ],
+        "acceptance_criteria": [
+          "While a Factory run or parallel implementation wave is executing, `<repo-state-dir>/live/<scope>.json` atomically reflects every currently running worker (`role`, `model`, `taskId`, `worktree`, `startedAt`, `lastActivityAt`, `timeoutMs`, `silenceTimeoutMs`) without modifying any git-tracked file.",
+          "`runWatchedSubprocess()` fires throttled `onActivity` updates when stdout/stderr chunks or `SDD_ACTIVITY_FILE` mtime updates occur, without altering existing `silenceTimeoutMs` or SIGKILL escalation behavior.",
+          "When a worker finishes (pass, fail, or timeout) or the orchestrator exits, its entry is removed cleanly in `finally`.",
+          "`readActiveLiveRuns()` deterministically filters out dead-PID or expired live-state files so crashed runs never display ghost active workers.",
+          "`bun run factory status` surfaces active in-flight workers and elapsed/last-activity timing when a live run is active, and stays unchanged when idle."
+        ],
+        "test_plan": [
+          "Unit tests in `tests/factory-live-state.test.ts` verifying atomic register/heartbeat/unregister lifecycle for parallel wave workers under a temp `SDD_STATE_DIR`.",
+          "Stale-PID and TTL-expiry tests writing a dead PID / old timestamp live-state file and asserting `readActiveLiveRuns()` ignores and optionally prunes it.",
+          "Watchdog test running a real Bun subprocess via `runWatchedSubprocess()` that emits periodic stdout chunks and touches `SDD_ACTIVITY_FILE`, asserting throttled `onActivity` invocations update `lastActivityEpochMs`.",
+          "Orchestrator integration test using an injectable mock driver that inspects `<repo-state-dir>/live/` mid-dispatch (inside the mock handler) to confirm the worker is visible while in flight and cleaned up after `runFactory()` returns."
+        ],
+        "doc_updates": [
+          "docs/FACTORY-ARCHITECTURE.md: document `<repo-state-dir>/live/` atomic in-flight state and watchdog `onActivity` heartbeat pipeline.",
+          "README.md: note real-time in-flight worker visibility in `factory status` and `factory ui`."
+        ],
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 5,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "factory-live-inflight-telemetry",
+        "veto": false,
+        "critique": "This is a concrete systemic gap and a useful independently testable seam. `sed -n '200,290p' src/factory/orchestrator.ts` showed `saveFactoryTimeline()` serializes completed timeline entries, while `sed -n '1,310p' src/factory/watchdog.ts` showed `lastActivityMs` is memory-only and the heartbeat file is deleted in `finally`. The proposal still needs concurrency correction: `<repo-state>/live/<scope>.json` stores one run per scope, so two processes running the same scope can overwrite each other and one run's `finally` can remove the other's state. `sed -n '106,126p' src/factory/concurrency.ts` confirmed `atomicWriteFileSync()` only makes replacement crash-safe; it does not serialize read-modify-write updates. Use per-run files or the existing file-lock primitive, verify ownership by `runId` before cleanup, bound/redact path-like metadata, and distinguish actual worker activity from a mere orchestrator heartbeat. The seven-file callback plumbing is moderate complexity but does not require an external dependency or weaken governance.",
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 3,
+          "pillar_alignment": 4,
+          "evidence_strength": 5
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4,
+        "novelty_vs_codebase": 4.4,
+        "simplicity_fit": 3.8,
+        "pillar_alignment": 4.4,
+        "evidence_strength": 5
+      },
+      "totalScore": 21.6,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Read-Only Hybrid Factory Live Dashboard and Deterministic Run Replay",
+        "slug": "readonly-hybrid-factory-live-replay-ui",
+        "scope": "framework",
+        "layer": "Harness/Loop/Graph",
+        "problem": "SDD Forge persists rich operational and governance telemetry, but operators must correlate JSON, TSV, YAML, Markdown, slot leases, context-board records, and CLI output manually. The existing HTML DAG is a point-in-time topology report rather than a run console: it cannot show active workers, replay completed steps, aggregate workspace blockers, or present governance evidence in one safe view.",
+        "evidence": "The required first command, `sed -n '1,240p' .claude/worker.md`, returned `No such file or directory`; `rg --files -uu | rg '(^|/)worker\\\\.md$'` confirmed that only nested data-product copies exist, so no root worker instructions were available. `sed -n '140,230p' src/cli.ts` showed factory run, doctor, board, answer, resume, status, batch, outcome, and retro commands but no UI command. `rg -n 'Bun\\\\.serve|EventSource|text/event-stream|factory ui|factory-ui|Replay|replay' src tests improvements/adopted improvements/proposals improvements/rejected` found no production UI or SSE implementation; the only Bun server match was an OpenHands driver test. `sed -n '1,230p' src/factory/types.ts` showed that `FactoryTimelineEntry` records only completed verdicts, duration, usage, and summary, with no in-progress state. `sed -n '210,270p' src/factory/orchestrator.ts` showed `saveFactoryTimeline()` atomically writing run ID, update time, total usage, and the completed timeline. `rg -n 'saveFactoryTimeline|buildWorkspaceInbox|SDD_ACTIVITY_FILE|factory-runs|slots|approval-package|VerificationAttestation|buildFactoryRetro' src tests` confirmed reusable workspace, cost, governance, trust, heartbeat, and concurrency telemetry. `sed -n '100,215p' src/factory/watchdog.ts` confirmed that activity heartbeats currently use an ephemeral `SDD_ACTIVITY_FILE`, suitable for timeout detection but unavailable to an independent dashboard. `sed -n '470,680p' src/dag-graph.ts` showed an existing zero-dependency, self-contained HTML renderer with HTML escaping. `cat package.json` showed no dependency sections and Bun-based scripts. `find improvements/adopted improvements/proposals improvements/rejected -maxdepth 1 -type f -print | sort` showed IMP-000 through IMP-017 only, with empty proposal and rejected directories. No files were modified and no web search or subagents were used.",
+        "sources": [
+          "improvements/inbox/004-design-zero-dep-live-ui-for-sdd-forge-run-status-replay-.md"
+        ],
+        "design": "Add `bun run factory ui -- --port 4173` as a zero-dependency, read-only local console, plus `--export <file.html>` for a portable snapshot. A pure `buildFactoryUiSnapshot()` read model should project only allowlisted operational fields from `buildWorkspaceInbox()`, factory timelines and run ledgers, contexts, bounded context-board gists, PR verification metadata, approval-package metadata, arena results, slot leases, and `buildFactoryRetro()`; it must never expose arbitrary paths, environment values, `.env` files, raw worker output, or unrestricted artifact contents. Live mode should use `Bun.serve()` bound explicitly to `127.0.0.1`, serve plain HTML/CSS/JavaScript assets without a build tool, and publish debounced snapshot revisions through SSE with an mtime-polling fallback for unreliable filesystem watchers. Add a small live-state writer around the orchestrator's central driver wrapper: before each dispatch, atomically record bounded run/role/stage/model/task/start metadata; refresh a heartbeat while the dispatch promise is pending; mark completion and remove terminal records afterward. Stale records must be visibly classified by TTL and ignored as proof that a worker is healthy. The UI should provide four views: workspace overview, active workers, step replay with cumulative duration/token/cost and verdicts, and governance actions showing gates, undo tier, attestation status, blockers, and copyable existing CLI commands. Keep all controls observational: do not approve gates, answer questions, execute doctor/fuzz/garden, or launch subprocesses from HTTP. Use a one-time bootstrap token that establishes an HttpOnly SameSite=Strict session cookie, reject non-loopback Host and cross-origin requests, set no-store and restrictive CSP/frame/referrer/content-type headers, escape all displayed text, redact detected credentials, cap records and field sizes, and return no CORS permission. Static export must use the same sanitized snapshot and renderer, embed assets and escaped JSON into one offline HTML file, and compute CSP hashes with built-in crypto. Separate model, server/export, live-state, and static assets so the feature does not become a monolithic template.",
+        "files_to_touch": [
+          "src/factory/ui-model.ts",
+          "src/factory/ui-server.ts",
+          "src/factory/live-state.ts",
+          "src/factory/orchestrator.ts",
+          "src/cli.ts",
+          "assets/factory-ui/index.html",
+          "assets/factory-ui/app.js",
+          "assets/factory-ui/styles.css",
+          "tests/factory-ui.test.ts",
+          "README.md",
+          "improvements/README.md"
+        ],
+        "acceptance_criteria": [
+          "`bun run factory ui -- --port 4173` serves only on `127.0.0.1`, prints the authenticated bootstrap URL, and never binds to all interfaces.",
+          "`bun run factory ui -- --export <file.html>` creates one self-contained offline snapshot using the same sanitized read model as the live API.",
+          "The live overview aggregates products and initiatives, pending gates, open questions, blockers, trust/attestation status, total token and USD usage, and existing recommended CLI commands.",
+          "The replay view can select every persisted timeline step and deterministically display its action, role, model, task, verdict, duration, summary, timeout classification, and cumulative usage.",
+          "A slow running worker appears as in progress before its terminal timeline entry exists; its heartbeat advances while pending, terminal completion removes it, and abandoned records become stale after a documented TTL.",
+          "SSE publishes a monotonic revision after relevant telemetry changes, reconnects using the latest snapshot, and falls back to bounded polling when filesystem watching is unavailable.",
+          "The HTTP surface contains no mutation endpoint and cannot approve, answer, resume, execute commands, or write project state; only an explicitly requested export path is written.",
+          "Requests cannot retrieve arbitrary files or paths, environment variables, `.env` contents, raw worker output, or unrestricted artifact bodies.",
+          "Malicious telemetry strings cannot inject HTML, scripts, URLs, or event handlers, and detected credential material is replaced with a redaction marker in API and export output.",
+          "The implementation adds no external npm dependency and requires no frontend compiler, bundler, framework, or headless browser."
+        ],
+        "test_plan": [
+          "Build snapshots from temporary single-project, sharded-initiative, and multi-product fixtures; assert stable ordering, bounded fields, workspace totals, gates, commands, trust, costs, and replay accumulation.",
+          "Run an injected slow mock worker and assert that live-state exists before dispatch resolves, heartbeat time increases, completion clears it, and a fabricated old record is classified stale.",
+          "Start the server on an ephemeral loopback port and test bootstrap authentication, cookie flags, loopback Host validation, Origin rejection, security headers, no-store behavior, and absence of CORS permission.",
+          "Attempt traversal and sensitive-path requests such as `../`, encoded traversal, `.env`, arbitrary absolute paths, and unsupported artifact names; assert rejection without revealing path contents.",
+          "Inject `<script>`, `</script>`, event-handler markup, `javascript:` values, control characters, oversized summaries, and representative secret patterns into fixture telemetry; assert escaped or redacted API and export output.",
+          "Open an SSE response with `fetch`, atomically update a fixture timeline, and assert receipt of one newer revision with a refreshed snapshot; simulate watcher failure and verify polling fallback.",
+          "Generate a static export and assert it has no external asset/network references, contains the same semantic snapshot as the live JSON endpoint, and includes a restrictive hash-based CSP.",
+          "Add CLI smoke tests for help text, invalid ports, occupied ports, explicit export overwrite handling, initiative filtering, and clean shutdown.",
+          "Run `bun test tests/factory-ui.test.ts`, then `bun run check:all` and `bun run secrets:check`."
+        ],
+        "doc_updates": [
+          "Document live and export commands, loopback-only behavior, bootstrap authentication, supported filters, and shutdown behavior in README.md.",
+          "Document the intentionally read-only governance boundary and show copy-paste approve, answer, resume, doctor, fuzz, and garden CLI workflows rather than browser execution.",
+          "Document exactly which telemetry fields are projected, which contents are excluded or redacted, live-state TTL semantics, SSE fallback behavior, and the privacy implications of sharing exported snapshots.",
+          "Update improvements/README.md to distinguish the live/replay UI from the existing opt-in execution DAG report."
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 4
+        },
+        "proposed_by": "codex-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "readonly-hybrid-factory-live-replay-ui",
+        "veto": false,
+        "critique": "This is the strongest UI candidate because it preserves a read-only HTTP boundary and explicitly projects allowlisted, bounded fields. `sed -n '130,260p' src/cli.ts` showed no `factory ui` command; the production-server search found no existing UI/SSE implementation; and `sed -n '470,680p' src/dag-graph.ts` confirmed the existing HTML is a static escaped DAG rather than a run console. Scope remains large: snapshot modeling, authentication, SSE plus polling, export, live-state, frontend assets, and security tests should be staged, with the sanitized snapshot/export first and live-state second. The proposed periodic heartbeat while a dispatch promise is pending must not be presented as worker activity: wire it to watchdog-observed stdout/stderr/activity-file timestamps or label it only as orchestrator liveness. Specify numerical record/field caps, per-run live-state ownership, export overwrite policy, and privacy warnings. `find improvements/adopted improvements/proposals improvements/rejected -maxdepth 1 -type f -print | sort` showed only adopted IMP-000 through IMP-017 plus `.gitkeep` in proposals/rejected, confirming no adopted/rejected duplicate. Final `git status --short` listed only `?? improvements/inbox/004-design-zero-dep-live-ui-for-sdd-forge-run-status-replay-.md`; this audit performed no writes.",
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 2,
+          "pillar_alignment": 4,
+          "evidence_strength": 5
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.4,
+        "novelty_vs_codebase": 4.4,
+        "simplicity_fit": 2.8,
+        "pillar_alignment": 4.4,
+        "evidence_strength": 4.6
+      },
+      "totalScore": 20.6,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Zero-Dep Local Factory Run Dashboard, Step Replay & Static Snapshot Export (`factory ui`)",
+        "slug": "factory-live-ui-replay-dashboard",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "SDD Forge already persists rich run telemetry across `.sdd/context.yaml`, `.sdd/initiatives/*/context.yaml`, `.sdd/audit/factory-timeline*.json`, `.sdd/audit/factory-runs.tsv`, `.sdd/audit/approval-package-*.md`, `.sdd/prs/PR-*.yaml`, `<repo-state>/board/` (IMP-016), `<global-state>/slots/`, `buildFactoryRetro()`, and `improvements/arena-runs/*.json`, yet operators must stitch together 6+ CLI commands (`factory inbox`, `factory status`, `factory retro`, `factory board list`, `pr view`, `evolve list`) and static one-off HTML files (`src/dag-graph.ts`) to inspect what happened in a run or scrub step-by-step through worker dispatches, retries, and costs.",
+        "evidence": "Inbox Drop 004 (`improvements/inbox/004-design-zero-dep-live-ui-for-sdd-forge-run-status-replay-.md`) explicitly requests an Agensh/OpenHands-style live run status and replay UI tailored to SDD Forge's zero-dep Bun core. Codebase inspection confirms: `src/dag-graph.ts` only emits a static execution DAG HTML/MD (`--dag`); `src/factory/operations.ts` (`buildWorkspaceInbox`), `src/factory/reliability.ts` (`buildFactoryRetro`), `src/factory/context-board.ts` (`listBoardEntries`), and `src/factory/vcs/index.ts` (`listPullRequests`) already expose pure data-gathering APIs that can be composed with zero new dependencies.",
+        "sources": [
+          "improvements/inbox/004-design-zero-dep-live-ui-for-sdd-forge-run-status-replay-.md",
+          "src/factory/operations.ts",
+          "src/factory/reliability.ts",
+          "src/factory/context-board.ts",
+          "src/dag-graph.ts"
+        ],
+        "design": "Add a strictly read-only, zero-dependency hybrid UI (`bun run factory ui [--port 4173] [--host 127.0.0.1] [--export [path]] [--root <dir>]`) built solely on Bun 1.3+ built-ins (`Bun.serve`, `node:fs`, `node:path`, `node:crypto`) and split cleanly into three small modules to prevent an unmaintainable HTML monolith:\n\n1. **`src/factory/ui-data.ts` (Pure Snapshot Aggregator & Redactor):**\n   - Exports `collectFactoryUiSnapshot(workspaceRoot: string): FactoryUiSnapshot` assembling a single versioned JSON model from existing deterministic functions: `buildWorkspaceInbox()`, per-product/initiative `.sdd/audit/factory-timeline*.json` + `factory-runs.tsv`, `buildExecutionDag()` wave/task graph, `listPullRequests()` + `VerificationAttestation` + `classifyDiffUndoTier()`, `.sdd/audit/approval-package-*.md` (4-box Human Approval Evidence Packages), `listBoardEntries()` (DeLM context board gists), `buildFactoryRetro()` (Harness/Loop/Graph failure hotspots, token re-read share, silence/wall timeout counts), active slot leases/429 cooldowns from `resolveGlobalStateDir()`/`resolveRepoStateDir()`, and `improvements/arena-runs/*.json` + `listImprovementSpecs()`.\n   - Runs a mandatory `redactSecrets(text)` pass backed by `scanContentForSecrets()` (`src/secret-scanner.ts`) over all timeline summaries, approval packages, PR comments, and board gists before serialization, and never reads `.env*`, arbitrary user paths, or `process.env`.\n   - Enforces canonical workspace-root confinement (`path.resolve` + `fs.realpathSync` prefix check) on every project/initiative selector, returning HTTP 400 on `..`, null bytes, or symlink escapes.\n\n2. **`src/factory/ui-render.ts` (Self-Contained HTML/CSS/JS Renderer + Shared Static Export):**\n   - Exports `renderFactoryUiHtml(snapshot: FactoryUiSnapshot, options: { mode: \"live\" | \"static\"; nonce?: string }): string`.\n   - Uses zero external CDNs or npm packages (works 100% air-gapped) and strict `escapeHtml()` + JSON `</script>`-safe serialization (`replace(/</g, \"\\\\u003c\")`).\n   - Renders 5 focused, keyboard-navigable views: (a) **Workspace Inbox & Fleet Overview** (action-required gates, undo-cost badges, trust calibration, copy-paste CLI commands such as `recommendedCommand`), (b) **Agensh-Style Run Replay Scrubber** (step-by-step timeline playback with prev/next/play controls, cumulative token/USD cost curve, model/role/worktree badges, `[silence_timeout]`/`[wall_timeout]` indicators, and step-level verdict/summary drawer), (c) **Execution DAG & Wave Frontier** (stage progression, parallel task waves, open blocking issues, rejected approaches), (d) **Governance & PR Evidence** (4-box approval packages, PR diff stats, head-bound `VerificationAttestation`, DeLM shared context board feed), and (e) **Retro & Arena** (Harness/Loop/Graph hotspots, token efficiency recommendations, Arena specs).\n   - In `--export [path]` mode, writes the exact same renderer output with `mode: \"static\"` and embedded `window.__SDD_SNAPSHOT__` to `.sdd/audit/factory-replay.html` (or custom path) for CI artifact uploads and async PR review.\n\n3. **`src/factory/ui-server.ts` (Loopback `Bun.serve()` + Pure Testable Fetch Handler + State-Hash SSE):**\n   - Exports `createFactoryUiHandler(options)` (`(req: Request) => Promise<Response>`) separately from `startFactoryUiServer(options)` so unit tests exercise every route directly without binding ports or launching a headless browser.\n   - Binds strictly to `127.0.0.1` (refuses non-loopback `--host` unless explicit `--allow-lan` is passed) and accepts `GET`/`HEAD` ONLY (returns `405 Method Not Allowed` on `POST`/`PUT`/`DELETE`).\n   - Sets strict security headers on every response: per-request nonce `Content-Security-Policy` (`default-src 'none'; style-src 'nonce-...'; script-src 'nonce-...'; connect-src 'self'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`.\n   - Exposes `GET /` (HTML shell), `GET /api/snapshot` (full redacted JSON + ETag/SHA-256), `GET /api/runs?project=...&initiative=...` (scoped detail), and `GET /api/events` (SSE stream pushing `event: snapshot` ONLY when the computed snapshot SHA-256 changes, backed by throttled `fs.watch` + 1500ms fallback poll and clean disconnect cleanup).",
+        "files_to_touch": [
+          "src/factory/ui-data.ts",
+          "src/factory/ui-render.ts",
+          "src/factory/ui-server.ts",
+          "src/cli.ts",
+          "tests/factory-ui.test.ts"
+        ],
+        "acceptance_criteria": [
+          "`bun run factory ui -- --port 4173` starts a local `Bun.serve()` server bound to `127.0.0.1:4173` with zero external npm dependencies and zero external CDN requests.",
+          "Non-loopback `--host` is mechanically rejected unless `--allow-lan` is explicitly set; all non-GET/HEAD HTTP methods return 405.",
+          "`GET /api/snapshot` returns redacted telemetry covering workspace inbox, factory timelines, execution DAG waves, PRs/attestations, approval packages, DeLM board gists, retro hotspots, active slots/cooldowns, and Arena specs.",
+          "Any secret matching `scanContentForSecrets()` in timeline summaries, board gists, or markdown artifacts is masked as `[REDACTED:<rule>]` in both JSON API and rendered HTML.",
+          "Path traversal attempts (`../`, absolute paths, symlinks escaping workspace root) on `/api/runs` return HTTP 400; `<script>` payloads in task titles/summaries are HTML-escaped and `</script>`-escaped in embedded JSON.",
+          "`GET /api/events` streams valid `text/event-stream` updates only when the snapshot content hash changes and closes cleanly when the client disconnects.",
+          "`bun run factory ui -- --export [path]` emits a single self-contained, offline-openable HTML replay snapshot using the shared `ui-render.ts` renderer without starting a server."
+        ],
+        "test_plan": [
+          "Unit tests in `tests/factory-ui.test.ts` building a synthetic workspace fixture (context.yaml, sharded initiative, factory-timeline.json, factory-runs.tsv, PR-*.yaml, approval-package-*.md, board.jsonl, arena-runs/*.json) and verifying `collectFactoryUiSnapshot()` completeness and deterministic hash stability.",
+          "Direct HTTP handler tests invoking `createFactoryUiHandler()` (no real socket or headless browser) for `GET /` (CSP nonce + security headers), `GET /api/snapshot` (200 + ETag/hash), `GET /api/runs` (valid vs. path-traversal 400), `POST /api/snapshot` (405), and `GET /api/events` (SSE `data:` framing + abort cleanup).",
+          "Security regression tests injecting fake API keys/tokens (secret redaction verification), `<img src=x onerror=alert(1)>` and `</script><script>` strings into task titles/timeline summaries (XSS escape verification), and non-loopback host rejection without `--allow-lan`.",
+          "Static export test running `--export` to a temp file and asserting self-contained HTML with embedded snapshot JSON, zero `http://`/`https://` CDN `<script>`/`<link>` tags, and clean replay data hydration."
+        ],
+        "doc_updates": [
+          "README.md: document `bun run factory ui` (live dashboard + Agensh-style replay + `--export` static snapshot) and loopback/read-only security posture.",
+          "docs/FACTORY-ARCHITECTURE.md: add UI observability layer diagram showing `ui-data.ts` -> `ui-render.ts` / `ui-server.ts` consuming existing on-disk telemetry."
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "factory-live-ui-replay-dashboard",
+        "veto": true,
+        "veto_reason": "violates_pillars",
+        "critique": "The capability is novel, but this design exposes an unjustifiably broad data surface. `rg -n 'Bun\\.serve|EventSource|text/event-stream|factory ui|factory-ui|Replay|replay|redactSecrets' src tests improvements/adopted improvements/proposals improvements/rejected` found no production dashboard/SSE implementation, only an OpenHands test server. However, `sed -n '1,280p' src/secret-scanner.ts` showed `scanContentForSecrets()` only reports rule/file/line findings; it provides neither redaction offsets nor PII detection. Aggregating approval-package bodies, PR comments, board gists, timelines, Arena records, and global slot state—then permitting `--allow-lan` and portable exports—therefore creates secret/PII disclosure paths without authentication, an allowlisted field schema, record/field caps, or export warnings. Three nominal modules do not make the workspace-wide aggregator, renderer, SSE watcher/poller, security layer, and five-view frontend simple. Audit prerequisite `sed -n '1,260p' .claude/worker.md` exited 1 with `No such file or directory`; no root worker instructions existed.",
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 1,
+          "pillar_alignment": 1,
+          "evidence_strength": 4
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.4,
+        "novelty_vs_codebase": 4.4,
+        "simplicity_fit": 2.2,
+        "pillar_alignment": 2.6,
+        "evidence_strength": 4.4
+      },
+      "totalScore": 18,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [violates_pillars]: The capability is novel, but this design exposes an unjustifiably broad data surface. `rg -n 'Bun\\.serve|EventSource|text/event-stream|factory ui|factory-ui|Replay|replay|redactSecrets' src tests improvements/adopted improvements/proposals improvements/rejected` found no production dashboard/SSE implementation, only an OpenHands test server. However, `sed -n '1,280p' src/secret-scanner.ts` showed `scanContentForSecrets()` only reports rule/file/line findings; it provides neither redaction offsets nor PII detection. Aggregating approval-package bodies, PR comments, board gists, timelines, Arena records, and global slot state—then permitting `--allow-lan` and portable exports—therefore creates secret/PII disclosure paths without authentication, an allowlisted field schema, record/field caps, or export warnings. Three nominal modules do not make the workspace-wide aggregator, renderer, SSE watcher/poller, security layer, and five-view frontend simple. Audit prerequisite `sed -n '1,260p' .claude/worker.md` exited 1 with `No such file or directory`; no root worker instructions existed.",
+        "Arena score 18/25 below threshold 19/25",
+        "Pillar alignment 2.6/5 below minimum 3/5"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Opt-In Local Governance Control Plane for Factory UI (CSRF-Guarded Gates, Q&A & `$0.00` Checks)",
+        "slug": "factory-ui-gated-governance-controls",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "While default read-only observability is the safest posture for `factory ui`, morning triage across multiple Data Products (`factory inbox`) still forces humans to context-switch back to the terminal to copy-paste gate approvals (`approveGate`), answer `PAUSED_FOR_ANSWERS` requirement questions (`recordHumanAnswers`), or re-run `$0.00` deterministic diagnostics (`factory doctor`, `factory fuzz`, `factory garden`). Conversely, enabling ad-hoc mutations or shell execution in a local HTTP server without strict loopback, CSRF, Origin, and `NO_UNDO` mechanical guards would violate SDD Forge's governance and security pillars.",
+        "evidence": "Inbox Drop 004 Question #2 explicitly asks the Arena to resolve the security boundary between read-only observability and gated interactive controls (gate approval, Q&A answers, `$0.00` `doctor`/`fuzz`/`garden` with CSRF & `NO_UNDO` confirmation). Codebase inspection confirms `approveGate()` and `recordHumanAnswers()` (`src/factory/state-machine.ts`), `runFactoryDoctor()` (`src/factory/harness-check.ts`), `runDataProductFuzz()` & `runCodeGardenSweep()` (`src/factory/operations.ts`), `classifyDiffUndoTier()` (`src/factory/reliability.ts`), and `scanContentForSecrets()` (`src/secret-scanner.ts`) already exist as deterministic, zero-LLM functions.",
+        "sources": [
+          "improvements/inbox/004-design-zero-dep-live-ui-for-sdd-forge-run-status-replay-.md",
+          "src/factory/state-machine.ts",
+          "src/factory/operations.ts",
+          "src/factory/harness-check.ts",
+          "src/factory/reliability.ts"
+        ],
+        "design": "Add an explicitly opt-in local governance control module (`src/factory/ui-actions.ts`) layered cleanly onto `factory ui` via `--controls`, maintaining read-only-by-default safety and strictly prohibiting arbitrary shell commands, browser-triggered LLM runs, or automatic PR merges:\n\n1. **Strict Opt-In & Loopback-Only Enforcement:**\n   - Controls are **disabled by default** (`POST /api/actions/*` returns `403 Forbidden` with guidance to pass `--controls`).\n   - Passing `--controls` with a non-loopback `--host` or `--allow-lan` fails fast at startup (`exit 1`) so mutation endpoints can NEVER be exposed on LAN.\n   - Generates a per-process 256-bit random CSRF token (`crypto.randomBytes(32).toString(\"hex\")`) injected into the loopback HTML shell and enforced via constant-time `crypto.timingSafeEqual` on `X-SDD-CSRF-Token`, paired with strict `Origin` and `Host` header validation (`http://127.0.0.1:<port>` or `http://localhost:<port>`) and `Content-Type: application/json` enforcement.\n\n2. **Three Narrow, Strictly Deterministic Endpoints (`src/factory/ui-actions.ts`):**\n   - `POST /api/actions/approve-gate`: Validates `{ projectRelPath, initiativeId?, gateId, actor, notes?, confirmNoUndo?, confirmGateId? }` against workspace-confined projects. Computes `classifyDiffUndoTier()` and checks if `undoTier === \"NO_UNDO\"` or `gateId === \"gate_6_promote\"`: if so, mechanically requires `confirmNoUndo === true` and `confirmGateId === gateId` (returning `409 Conflict` otherwise). Calls existing `approveGate()` (and mirrors to `vcs.recordApproval()` if VCS is enabled), never merges a PR or spawns an LLM, and returns the exact follow-up CLI resume command.\n   - `POST /api/actions/answer-questions`: Validates `{ projectRelPath, initiativeId?, actor, answers: Array<{ id, answer }> }`, runs `scanContentForSecrets()` over every answer (rejecting with `422` if a secret/credential is detected), and calls `recordHumanAnswers()`.\n   - `POST /api/actions/run-check`: Accepts ONLY `{ projectRelPath, initiativeId?, check: \"doctor\" | \"fuzz\" | \"garden\" }` and invokes the corresponding `$0.00` deterministic check (`runFactoryDoctor()`, `runDataProductFuzz()`, or `runCodeGardenSweep({ emitPlan: false })`), returning structured JSON with zero LLM cost and zero source mutations.\n\n3. **Immutable Governance Audit Trail:**\n   - Every accepted control action appends a sanitized TSV row to the project's audit trail (`actor=ui:<actor>`, `command=sdd-ui:<action>`, `verdict=PASS`) via `lockedAppendLineSync()` (`src/factory/concurrency.ts`) and immediately triggers an SSE snapshot refresh.",
+        "files_to_touch": [
+          "src/factory/ui-actions.ts",
+          "src/factory/ui-server.ts",
+          "src/factory/ui-render.ts",
+          "src/cli.ts",
+          "tests/factory-ui-actions.test.ts"
+        ],
+        "acceptance_criteria": [
+          "Without `--controls`, `factory ui` rejects all `POST /api/actions/*` calls with HTTP 403/405.",
+          "`factory ui --controls --allow-lan` (or any non-loopback `--host`) refuses to start with a non-zero exit code.",
+          "Every `POST /api/actions/*` request missing a valid `X-SDD-CSRF-Token`, carrying a non-loopback `Origin`/`Host`, or using a non-JSON `Content-Type` is rejected with HTTP 403.",
+          "`POST /api/actions/approve-gate` enforces `confirmNoUndo: true` and exact `confirmGateId` match whenever `undoTier === \"NO_UNDO\"` or `gateId === \"gate_6_promote\"`, records the approval via `approveGate()`, appends an audit TSV row, and never merges a PR or spawns an LLM.",
+          "`POST /api/actions/answer-questions` blocks answers containing secrets detected by `scanContentForSecrets()` (HTTP 422) and persists valid answers via `recordHumanAnswers()`.",
+          "`POST /api/actions/run-check` executes only `doctor`, `fuzz`, or `garden` (`$0.00` deterministic checks) and rejects any unknown check name with HTTP 400."
+        ],
+        "test_plan": [
+          "Direct HTTP handler security tests in `tests/factory-ui-actions.test.ts` verifying default-off rejection, missing/invalid CSRF token rejection, cross-origin `Origin: https://evil.example` rejection, and startup refusal when `--controls` is combined with `--allow-lan`.",
+          "Gate approval tests covering reversible gate approval (`ONE_CLICK_UNDO`), `NO_UNDO` / `gate_6_promote` 409 rejection without typed confirmation, successful approval with explicit confirmation, and verification of `.sdd/context.yaml` + audit TSV mutation.",
+          "Q&A answer tests confirming secret-bearing answers fail with HTTP 422 without modifying `.sdd/context.yaml`, while clean answers resolve open questions and append confirmed decisions.",
+          "`$0.00` check tests exercising `doctor` (with injectable probe runner), `fuzz`, and `garden`, plus HTTP 400 rejection for arbitrary/unknown check names."
+        ],
+        "doc_updates": [
+          "README.md: document opt-in `bun run factory ui -- --controls` security model (loopback-only, CSRF token, `NO_UNDO` typed confirmation, `$0.00`-only checks).",
+          "docs/SECURITY-GOVERNANCE.md: document local UI governance threat model and CSRF/Origin/secret-scanning controls."
+        ],
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 4
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "factory-ui-gated-governance-controls",
+        "veto": true,
+        "veto_reason": "already_implemented",
+        "critique": "The proposed user capabilities already exist and the HTTP wrapper adds attack surface rather than framework capability. `rg -n 'subcommand === \"(fuzz|garden|doctor|answer|resume)\"|runDataProductFuzz|runCodeGardenSweep' src/cli.ts` found existing `answer`, `resume`, `fuzz`, `garden`, and `doctor` handlers. `rg -n -A55 -B8 'export function (approveGate|recordHumanAnswers)' src/factory/state-machine.ts` confirmed the underlying mutations already exist. Worse, `approveGate()` creates an unknown gate and marks every configured approver approved; the proposal does not require an existing pending gate or authenticate the caller beyond a token obtainable from the served page, while `actor` is client-supplied. That is inadequate for `NO_UNDO`. The `$0.00` check is also not uniformly read-only: `sed -n '500,680p' src/factory/operations.ts` showed default fuzz execution creates `fuzz-baseline.json` when absent and may rewrite `fuzz-backlog.md`. Calling an appendable TSV an immutable audit trail is inaccurate. Keep these mutations in the existing terminal workflows.",
+        "scores": {
+          "real_impact": 2,
+          "novelty_vs_codebase": 1,
+          "simplicity_fit": 2,
+          "pillar_alignment": 1,
+          "evidence_strength": 4
+        }
+      },
+      "blendedScores": {
+        "real_impact": 2.8,
+        "novelty_vs_codebase": 2.6,
+        "simplicity_fit": 2.8,
+        "pillar_alignment": 2.6,
+        "evidence_strength": 4
+      },
+      "totalScore": 14.8,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [already_implemented]: The proposed user capabilities already exist and the HTTP wrapper adds attack surface rather than framework capability. `rg -n 'subcommand === \"(fuzz|garden|doctor|answer|resume)\"|runDataProductFuzz|runCodeGardenSweep' src/cli.ts` found existing `answer`, `resume`, `fuzz`, `garden`, and `doctor` handlers. `rg -n -A55 -B8 'export function (approveGate|recordHumanAnswers)' src/factory/state-machine.ts` confirmed the underlying mutations already exist. Worse, `approveGate()` creates an unknown gate and marks every configured approver approved; the proposal does not require an existing pending gate or authenticate the caller beyond a token obtainable from the served page, while `actor` is client-supplied. That is inadequate for `NO_UNDO`. The `$0.00` check is also not uniformly read-only: `sed -n '500,680p' src/factory/operations.ts` showed default fuzz execution creates `fuzz-baseline.json` when absent and may rewrite `fuzz-backlog.md`. Calling an appendable TSV an immutable audit trail is inaccurate. Keep these mutations in the existing terminal workflows.",
+        "Arena score 14.8/25 below threshold 19/25",
+        "Novelty score 2.6/5 below minimum 3/5 (likely overlaps existing codebase)",
+        "Pillar alignment 2.6/5 below minimum 3/5"
+      ]
+    }
+  ]
+}

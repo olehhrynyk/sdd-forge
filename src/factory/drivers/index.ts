@@ -183,6 +183,7 @@ async function runSubprocessAsync(
     env?: Record<string, string | undefined>;
     silenceTimeoutMs?: number;
     killGraceMs?: number;
+    onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void;
   },
 ) {
   return runWatchedSubprocess(args, options);
@@ -237,6 +238,7 @@ export class ClaudeCliDriver implements WorkerDriver {
       timeoutMs: brief.timeoutMs,
       silenceTimeoutMs: brief.silenceTimeoutMs,
       killGraceMs: brief.killGraceMs,
+      onActivity: brief.onActivity,
       label: `${brief.role}/${brief.model} (${brief.stage})`,
     });
     const parsed = parseCliUsageFromJson(res.stdout, brief.model);
@@ -340,6 +342,7 @@ export class CodexCliDriver implements WorkerDriver {
         timeoutMs: brief.timeoutMs,
         silenceTimeoutMs: brief.silenceTimeoutMs,
         killGraceMs: brief.killGraceMs,
+        onActivity: brief.onActivity,
         label: `${brief.role}/${explicitModel || "codex-default"} (${brief.stage})`,
       });
       if (fs.existsSync(lastMsgFile)) {
@@ -655,6 +658,7 @@ export class OpenHandsDriver implements WorkerDriver {
       timeoutMs: brief.timeoutMs,
       silenceTimeoutMs: brief.silenceTimeoutMs,
       killGraceMs: brief.killGraceMs,
+      onActivity: brief.onActivity,
       label: `${brief.role}/${model} [openhands] (${brief.stage})`,
       env: {
         LLM_MODEL: model,
@@ -769,6 +773,7 @@ export class AntigravityCliDriver implements WorkerDriver {
       timeoutMs: brief.timeoutMs,
       silenceTimeoutMs: brief.silenceTimeoutMs,
       killGraceMs: brief.killGraceMs,
+      onActivity: brief.onActivity,
       label: `${brief.role}/${resolvedModel} [agy] (${brief.stage})`,
       env: {
         SDD_ACCESS_MODE: mode,

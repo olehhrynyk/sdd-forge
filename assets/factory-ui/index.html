@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SDD Forge — Read-Only Mission Control &amp; Run Replay</title>
+  <!-- SDD_CSP_META -->
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" id="conn-dot"></span>
+      <div>
+        <h1>SDD Forge Mission Control</h1>
+        <div class="subtitle" id="workspace-subtitle">Loading workspace telemetry...</div>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span class="pill pill-readonly">READ-ONLY</span>
+      <span class="pill pill-conn" id="conn-badge">CONNECTING</span>
+      <span class="meta-text" id="updated-at">--</span>
+    </div>
+  </header>
+
+  <section class="kpi-grid" id="kpi-grid"></section>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="overview" role="tab" aria-selected="true">Workspace Overview</button>
+    <button class="tab" data-tab="workers" role="tab" aria-selected="false">Active Workers <span class="tab-count" id="tab-workers-count">0</span></button>
+    <button class="tab" data-tab="replay" role="tab" aria-selected="false">Run Replay <span class="tab-count" id="tab-replay-count">0</span></button>
+    <button class="tab" data-tab="governance" role="tab" aria-selected="false">Governance &amp; Signals</button>
+  </nav>
+
+  <main class="content">
+    <section class="panel active" id="panel-overview"></section>
+    <section class="panel" id="panel-workers"></section>
+    <section class="panel" id="panel-replay"></section>
+    <section class="panel" id="panel-governance"></section>
+  </main>
+
+  <footer class="footer">
+    <span id="privacy-notice"></span>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

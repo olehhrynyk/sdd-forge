@@ -23,6 +23,10 @@ export interface WatchedSubprocessOptions {
   progressIntervalMs?: number;
   /** Poll interval in ms for SDD_ACTIVITY_FILE mtime checks when silenceTimeoutMs > 0. */
   pollIntervalMs?: number;
+  /** Optional throttled callback invoked whenever real stdout/stderr/SDD_ACTIVITY_FILE activity is observed (IMP-018). */
+  onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void;
+  /** Minimum interval in ms between `onActivity` callback invocations (default: 1500ms). */
+  activityCallbackIntervalMs?: number;
 }
 
 export interface WatchedSubprocessResult {
@@ -154,8 +158,22 @@ export async function runWatchedSubprocess(
 
   let lastActivityMs = start;
   let lastSeenHbMtime = initialHbMtime;
+  let lastCallbackMs = 0;
+  const callbackIntervalMs = Math.max(50, options.activityCallbackIntervalMs ?? 1_500);
   const markActivity = () => {
-    lastActivityMs = performance.now();
+    const nowPerf = performance.now();
+    lastActivityMs = nowPerf;
+    if (options.onActivity && nowPerf - lastCallbackMs >= callbackIntervalMs) {
+      lastCallbackMs = nowPerf;
+      try {
+        options.onActivity({
+          lastActivityEpochMs: Date.now(),
+          elapsedMs: Math.round(nowPerf - start),
+        });
+      } catch {
+        // Never allow telemetry callback errors to interrupt worker supervision
+      }
+    }
   };
 
   const proc = Bun.spawn(args, {
@@ -206,9 +224,12 @@ export async function runWatchedSubprocess(
   }, options.timeoutMs);
 
   let silencePoller: ReturnType<typeof setInterval> | undefined;
-  if (silenceTimeoutMs > 0) {
+  if (silenceTimeoutMs > 0 || options.onActivity) {
     const pollMs =
-      options.pollIntervalMs ?? Math.min(1_000, Math.max(40, Math.floor(silenceTimeoutMs / 4)));
+      options.pollIntervalMs ??
+      (silenceTimeoutMs > 0
+        ? Math.min(1_000, Math.max(40, Math.floor(silenceTimeoutMs / 4)))
+        : Math.min(1_500, callbackIntervalMs));
     silencePoller = setInterval(() => {
       if (terminated) return;
       if (heartbeatFile) {
@@ -218,7 +239,7 @@ export async function runWatchedSubprocess(
           markActivity();
         }
       }
-      if (performance.now() - lastActivityMs >= silenceTimeoutMs) {
+      if (silenceTimeoutMs > 0 && performance.now() - lastActivityMs >= silenceTimeoutMs) {
         triggerTerminate("silence");
       }
     }, pollMs);

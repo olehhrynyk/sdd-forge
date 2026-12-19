@@ -81,6 +81,7 @@ Run these commands regularly (locally or in CI — all execute at **`$0.00`** LL
 
 | Command | When to Run | What It Does |
 |---|---|---|
+| **`bun run ui`** *(or `bun run factory ui`)* | During live runs / post-run review | Launches the strictly **read-only loopback (`127.0.0.1`)** Live Factory Dashboard & Deterministic Run Replay (one-time bootstrap token -> `HttpOnly; SameSite=Strict` cookie, SSE live updates, interactive step scrubber + cumulative token/cost sparkline, active in-flight workers, gates & retro hotspots). Pass `-- --export <file.html>` for a self-contained offline HTML replay snapshot (zero external CDNs, SHA-256 CSP, secrets/emails redacted). |
 | **`bun run factory doctor`** | Before live runs / after CLI upgrades | Probes configured CLI driver binaries, required capability flags (fingerprint-cached), and `.mcp.json` stdio MCP handshakes (`--strict`, `--json`). |
 | **`bun run factory board`** | During/after multi-wave runs | Inspects the opt-in file-backed DeLM Shared Context Board (`list [--all]`, `grep <q>`, `clear`). |
 | **`bun run factory fuzz`** | Every PR / nightly CI | Runs the 8-probe adversarial fuzz suite + live read-only SQLite mart invariants (duplicate keys, NULL/negative amounts, orphan customers, PII leaks, idempotent double-runs). Triages failures into **`REGRESSION`** (blocks CI) vs **`PRE_EXISTING`** against `.sdd/audit/fuzz-baseline.json`. |
@@ -160,7 +161,11 @@ bun run factory inbox
 # 2. Zero-cost driver binary/flag & MCP handshake preflight
 bun run factory doctor
 
-# 3. Detailed state machine & next deterministic action for the active product
+# 3. Live read-only Factory Dashboard & Run Replay (or export a self-contained offline HTML snapshot)
+bun run ui
+bun run ui -- --export ./reports/factory-replay.html
+
+# 4. Detailed state machine, active in-flight workers & next deterministic action for the active product
 bun run factory status
 bun run status -- --dag
 

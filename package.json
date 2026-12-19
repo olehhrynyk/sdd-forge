@@ -16,6 +16,7 @@
     "onboard": "bun src/cli.ts onboard",
     "initiative": "bun src/cli.ts initiative",
     "factory": "bun src/cli.ts factory",
+    "ui": "bun src/cli.ts factory ui",
     "pr": "bun src/cli.ts pr",
     "graph": "bun src/cli.ts graph",
     "skills": "bun src/cli.ts skills",

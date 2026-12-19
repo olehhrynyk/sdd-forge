@@ -39,6 +39,8 @@ export interface WorkerBrief {
   boardDigest?: string;
   /** Unified cross-driver MCP tool policy (IMP-017) */
   mcpPolicy?: FactoryMcpPolicyConfig;
+  /** Optional throttled callback invoked on real watchdog-observed worker activity (IMP-018) */
+  onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void;
   /** Tool permission level: "edit" (full read/write/bash), "verify" (read + bash, no source edits), "readonly" (read/grep/glob only) */
   accessMode?: "edit" | "verify" | "readonly";
   /** Opt-in read-only web search permission (orthogonal to accessMode; used strictly by Flow 1 Advocate with --web, IMP-008) */
