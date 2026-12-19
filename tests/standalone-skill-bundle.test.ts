@@ -234,6 +234,33 @@ surfaces:
     expect(drifted.ok).toBe(false);
     expect(drifted.errors.some((e) => e.includes("Stale or modified standalone script"))).toBe(true);
 
+    // Cross-Bun-version parity: a valid bundle built by another Bun version (matching source-sha256 & body-sha256) passes `--check`
+    const crossVerDir = makeTempDir("sdd-cross-bun-bundle-");
+    fs.cpSync(SOURCE_BUNDLE, crossVerDir, { recursive: true });
+    const crossQaPath = path.join(crossVerDir, "scripts/qa.js");
+    const origQa = fs.readFileSync(crossQaPath, "utf8");
+    fs.writeFileSync(crossQaPath, origQa.replace(/\/\/ bun-version: [^\n]+/, "// bun-version: 9.9.9-ci"), "utf8");
+    const crossPass = await buildOrCheckStandaloneQaBundle({
+      repoRoot: REPO_ROOT,
+      checkOnly: true,
+      bundleDir: crossVerDir,
+    });
+    expect(crossPass.ok).toBe(true);
+
+    // Cross-Bun-version with stale source-sha256 MUST still fail
+    fs.writeFileSync(
+      crossQaPath,
+      fs.readFileSync(crossQaPath, "utf8").replace(/\/\/ source-sha256: [a-f0-9]{64}/, `// source-sha256: ${"0".repeat(64)}`),
+      "utf8",
+    );
+    const staleSource = await buildOrCheckStandaloneQaBundle({
+      repoRoot: REPO_ROOT,
+      checkOnly: true,
+      bundleDir: crossVerDir,
+    });
+    expect(staleSource.ok).toBe(false);
+    expect(staleSource.errors.some((e) => e.includes("TypeScript sources changed"))).toBe(true);
+
     // Missing LICENSE inside bundle also fails `--check`
     fs.rmSync(path.join(driftedDir, "LICENSE"));
     const missingLic = await buildOrCheckStandaloneQaBundle({

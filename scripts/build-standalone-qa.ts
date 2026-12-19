@@ -43,6 +43,75 @@ const REQUIRE_RE = /\brequire\s*\(\s*["']([^"']+)["']\s*\)/g;
 
 const NODE_BUILTINS = new Set(builtinModules);
 
+/**
+ * Computes a deterministic SHA-256 over the full local TypeScript/JS import graph of `entryRel`,
+ * independent of OS path separators, CRLF/LF, or Bun compiler version.
+ */
+export function computeSourceGraphSha256(repoRoot: string, entryRel: string): string {
+  const absRoot = path.resolve(repoRoot);
+  const visited = new Map<string, string>();
+  const queue: string[] = [path.resolve(absRoot, entryRel)];
+
+  while (queue.length > 0) {
+    const abs = queue.pop()!;
+    const rel = path.relative(absRoot, abs).replaceAll("\\", "/");
+    if (visited.has(rel) || !fs.existsSync(abs)) continue;
+    const raw = fs.readFileSync(abs, "utf8").replace(/\r\n/g, "\n");
+    visited.set(rel, raw);
+
+    for (const re of [IMPORT_FROM_RE, DYNAMIC_IMPORT_RE, REQUIRE_RE]) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(raw)) !== null) {
+        const spec = m[1];
+        if (!spec.startsWith("./") && !spec.startsWith("../")) continue;
+        const base = path.resolve(path.dirname(abs), spec);
+        const candidates = [base, `${base}.ts`, `${base}.js`, path.join(base, "index.ts"), path.join(base, "index.js")];
+        const hit = candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile());
+        if (hit) queue.push(hit);
+      }
+    }
+  }
+
+  const hash = crypto.createHash("sha256");
+  for (const rel of [...visited.keys()].sort()) {
+    hash.update(rel, "utf8");
+    hash.update("\0", "utf8");
+    hash.update(visited.get(rel)!, "utf8");
+    hash.update("\0", "utf8");
+  }
+  return hash.digest("hex");
+}
+
+function parseBundleHeader(text: string): {
+  sourceSha256?: string;
+  bodySha256?: string;
+  bunVersion?: string;
+  body: string;
+} {
+  const lines = text.split(/\r?\n/);
+  let idx = 0;
+  let sourceSha256: string | undefined;
+  let bodySha256: string | undefined;
+  let bunVersion: string | undefined;
+  while (idx < Math.min(lines.length, 10)) {
+    const line = lines[idx];
+    const sm = line.match(/^\/\/ source-sha256:\s*([a-f0-9]{64})$/);
+    if (sm) sourceSha256 = sm[1];
+    const bm = line.match(/^\/\/ body-sha256:\s*([a-f0-9]{64})$/);
+    if (bm) bodySha256 = bm[1];
+    const vm = line.match(/^\/\/ bun-version:\s*([^\s]+)$/);
+    if (vm) {
+      bunVersion = vm[1];
+      idx++;
+      break;
+    }
+    idx++;
+  }
+  const body = lines.slice(idx).join("\n");
+  return { sourceSha256, bodySha256, bunVersion, body };
+}
+
 function auditGeneratedBundleText(text: string, outName: string, repoRoot: string): string[] {
   const errors: string[] = [];
 
@@ -82,7 +151,7 @@ function sha256(content: string): string {
   return crypto.createHash("sha256").update(content, "utf8").digest("hex");
 }
 
-function normalizeBundledOutput(rawText: string, repoRoot: string): string {
+function normalizeBundledOutput(rawText: string, repoRoot: string, sourceSha256: string): string {
   // Strip any leading duplicate shebangs and ensure exactly one clean `#!/usr/bin/env bun` header
   const stripped = rawText.replace(/^(?:#!\/usr\/bin\/env bun\r?\n)+/g, "");
   // Strip Bun's debug path comments (`// src/...` or absolute paths) if any leaked
@@ -91,8 +160,18 @@ function normalizeBundledOutput(rawText: string, repoRoot: string): string {
     .split(/\r?\n/)
     .map((line) => (line.trimStart().startsWith("// ") && line.replaceAll("\\", "/").includes(normRoot) ? "// [bundled]" : line))
     .join("\n");
-  const header = `#!/usr/bin/env bun\n// GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.\n// Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check\n`;
-  return `${header}${safe.endsWith("\n") ? safe : `${safe}\n`}`;
+  const body = safe.endsWith("\n") ? safe : `${safe}\n`;
+  const bodyDigest = sha256(body);
+  const header = [
+    `#!/usr/bin/env bun`,
+    `// GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.`,
+    `// Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check`,
+    `// source-sha256: ${sourceSha256}`,
+    `// body-sha256: ${bodyDigest}`,
+    `// bun-version: ${Bun.version}`,
+    ``,
+  ].join("\n");
+  return `${header}${body}`;
 }
 
 export async function buildOrCheckStandaloneQaBundle(opts: {
@@ -131,9 +210,10 @@ export async function buildOrCheckStandaloneQaBundle(opts: {
         continue;
       }
 
+      const sourceDigest = computeSourceGraphSha256(repoRoot, entry.source);
       const builtAbs = path.join(tmpDir, entry.outName);
       const rawText = fs.readFileSync(builtAbs, "utf8");
-      const finalText = normalizeBundledOutput(rawText, repoRoot);
+      const finalText = normalizeBundledOutput(rawText, repoRoot, sourceDigest);
 
       errors.push(...auditGeneratedBundleText(finalText, entry.outName, repoRoot));
       const digest = sha256(finalText);
@@ -149,11 +229,25 @@ export async function buildOrCheckStandaloneQaBundle(opts: {
           errors.push(`Missing generated standalone script '${path.relative(repoRoot, targetAbs)}'. Run 'bun run qa:bundle'.`);
         } else {
           const onDisk = fs.readFileSync(targetAbs, "utf8");
-          const diskDigest = sha256(onDisk);
-          if (diskDigest !== digest) {
+          errors.push(...auditGeneratedBundleText(onDisk, entry.outName, repoRoot));
+          const parsedHeader = parseBundleHeader(onDisk);
+          const actualBodyDigest = sha256(parsedHeader.body);
+          if (!parsedHeader.sourceSha256 || parsedHeader.sourceSha256 !== sourceDigest) {
             errors.push(
-              `Stale or modified standalone script '${path.relative(repoRoot, targetAbs)}' (disk=${diskDigest.slice(0, 12)}, expected=${digest.slice(0, 12)}). Run 'bun run qa:bundle'.`,
+              `Stale standalone script '${path.relative(repoRoot, targetAbs)}': TypeScript sources changed (bundle=${(parsedHeader.sourceSha256 ?? "missing").slice(0, 12)}, current=${sourceDigest.slice(0, 12)}). Run 'bun run qa:bundle'.`,
             );
+          } else if (!parsedHeader.bodySha256 || parsedHeader.bodySha256 !== actualBodyDigest) {
+            errors.push(
+              `Stale or modified standalone script '${path.relative(repoRoot, targetAbs)}': hand-edit or body tamper detected (header=${(parsedHeader.bodySha256 ?? "missing").slice(0, 12)}, body=${actualBodyDigest.slice(0, 12)}). Run 'bun run qa:bundle'.`,
+            );
+          } else if (parsedHeader.bunVersion === Bun.version) {
+            // Same Bun version: also enforce exact byte-for-byte output parity
+            const diskDigest = sha256(onDisk);
+            if (diskDigest !== digest) {
+              errors.push(
+                `Stale or modified standalone script '${path.relative(repoRoot, targetAbs)}' (disk=${diskDigest.slice(0, 12)}, expected=${digest.slice(0, 12)}). Run 'bun run qa:bundle'.`,
+              );
+            }
           }
         }
       } else {
