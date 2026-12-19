@@ -11,7 +11,7 @@ Load this reference when the target repository exposes HTTP/REST/GraphQL APIs or
    - Property-based OpenAPI/GraphQL fuzzer that automatically surfaces `5xx` crashes, schema drift, and boundary validation bugs:
      `schemathesis run openapi.json --url http://127.0.0.1:8000 --method GET --max-examples 10`
 3. **Hurl (when `hurl` is installed on `PATH`)**
-   - Declarative HTTP scenario suites under `surfaces.api.hurl_dir`: requires operator CLI `--allow-external-runners` in `local|disposable`. `scripts/qa.js` statically blocks non-allowlisted hosts, dynamic URL templates, unauthorized HTTP methods, and `location: true` / `location-trusted: true`, and invokes `hurl --test --max-redirs 0`.
+   - Declarative HTTP scenario suites under `surfaces.api.hurl_dir`: requires operator CLI `--allow-external-runners` in `local|disposable`. `scripts/qa.js` statically blocks non-allowlisted hosts, dynamic URL templates, unauthorized/non-standard HTTP methods, `location` / `location-trusted`, and network/file override options (`connect-to`, `resolve`, `proxy`, `unix-socket`, `output`), and invokes `hurl --test --max-redirs 0`.
 4. **No-Bun Fallback (`curl`)**
    - Probe documented endpoints with `curl -sS -i --max-redirs 0` (manually checking `Location` headers so redirects never bounce off loopback).
 

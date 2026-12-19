@@ -308,10 +308,35 @@ dimensions:
     });
 
     try {
-      // 3a. 2/3 pass (66.7% < 90%) with min_sample_size=3 -> verified aggregate finding + immediate safety stop
+      // 3.0. Without explicit operator --allow-mutations + --env local|disposable, live AI POST is fail-closed skipped (0 requests sent)
+      let reqsSeenWithoutOptIn = 0;
+      const origSafety = safetyRequestsSeen;
+      const blockedLive = await runBlackBoxQa({
+        targetRoot: repo,
+        writeReports: false,
+        binaryProbe: () => null,
+        configOverride: {
+          environment: "local",
+          surfaces: {
+            ai: {
+              endpoint_url: `http://127.0.0.1:${srv.port}/chat`,
+              run_safety_probes: true,
+              cases: [{ id: "c1", prompt: "What is net revenue?" }],
+            },
+          },
+        },
+      });
+      reqsSeenWithoutOptIn = safetyRequestsSeen - origSafety;
+      expect(reqsSeenWithoutOptIn).toBe(0);
+      expect(blockedLive.report.budgetUsage?.requestsUsed).toBe(0);
+      expect(blockedLive.report.skippedSurfaces.some((s) => s.surface === "ai" && s.reason.includes("--allow-mutations"))).toBe(true);
+
+      // 3a. With operator allowMutations + explicitEnvironment=local: 2/3 pass (66.7% < 90%) -> verified aggregate finding + immediate safety stop
       const res = await runBlackBoxQa({
         targetRoot: repo,
         binaryProbe: () => null,
+        allowMutations: true,
+        explicitEnvironment: "local",
         configOverride: {
           environment: "local",
           surfaces: {
@@ -373,6 +398,8 @@ dimensions:
       const under = await runBlackBoxQa({
         targetRoot: repo,
         writeReports: false,
+        allowMutations: true,
+        explicitEnvironment: "local",
         configOverride: {
           environment: "local",
           surfaces: {

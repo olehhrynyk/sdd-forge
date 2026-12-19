@@ -84,11 +84,11 @@ var RAW_PHONE_RE = /(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\
 var RAW_SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
 var PEM_PRIVATE_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi;
 var SENSITIVE_QUERY_PARAM_RE = /([?&](?:token|access_token|api_key|apikey|key|secret|password|passwd|auth|jwt|session|sig|signature)=)[^&#\s]+/gi;
-var SENSITIVE_HEADER_RE = /((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*[:=]\s*)[^\r\n,;]+/gi;
+var SENSITIVE_HEADER_RE = /((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*[:=]\s*)[^\r\n]+/gi;
 var BEARER_OR_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 var SENSITIVE_KEY_PART = "(?:[a-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?id|credential|jwt)[a-z0-9_.-]*)";
 var SENSITIVE_JSON_FIELD_RE = new RegExp(`(["']${SENSITIVE_KEY_PART}["']\\s*:\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^,\\s}\\]"']+)`, "gi");
-var SENSITIVE_KV_FIELD_RE = new RegExp(`(\\b${SENSITIVE_KEY_PART}\\s*(?:=|:(?!\\/\\/))\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\r\\n,;}\\]"'&]+)`, "gi");
+var SENSITIVE_KV_FIELD_RE = new RegExp(`(\\b${SENSITIVE_KEY_PART}\\s*(?:=|:(?!\\/\\/))\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,}\\]"']+)`, "gi");
 var CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
 function passesLuhn(digits) {
   let sum = 0;

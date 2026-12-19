@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   auditHurlDirectorySafety,
+  defaultBinaryProbe,
   executeSqlInReadOnlyTransaction,
   resolveConfinedRepoPath,
   runBlackBoxQa,
@@ -114,21 +115,19 @@ describe("Black-Box QA Security & Correctness Hardening (Opus + Codex + Arena Au
     expect(released).toBe(true);
     expect(mysqlReservedSeq).toEqual(["START TRANSACTION READ ONLY", "SELECT 1 AS ok", "ROLLBACK"]);
 
-    // 1c. Fallback single-connection MySQL client (without reserve) also runs START TRANSACTION READ ONLY -> query -> ROLLBACK
-    const mysqlSeq: string[] = [];
-    const rows3 = await executeSqlInReadOnlyTransaction(
-      {
-        async unsafe(q) {
-          mysqlSeq.push(q);
-          return [{ ok: 1 }];
+    // 1c. MySQL client WITHOUT reserve() MUST fail closed (cannot guarantee single-session transaction on a pool)
+    await expect(
+      executeSqlInReadOnlyTransaction(
+        {
+          async unsafe() {
+            return [{ ok: 1 }];
+          },
+          async close() {},
         },
-        async close() {},
-      },
-      "mysql",
-      "SELECT 1 AS ok",
-    );
-    expect(rows3).toEqual([{ ok: 1 }]);
-    expect(mysqlSeq).toEqual(["START TRANSACTION READ ONLY", "SELECT 1 AS ok", "ROLLBACK"]);
+        "mysql",
+        "SELECT 1 AS ok",
+      ),
+    ).rejects.toThrow(/reserve\(\)/i);
   });
 
   test("2. MCP and external subprocesses receive strictly minimal allowlisted env (zero ambient process.env or HOME)", () => {
@@ -164,7 +163,7 @@ for await (const chunk of Bun.stdin.stream()) {
       process.stdout.write(JSON.stringify({
         jsonrpc: "2.0",
         id: req.id,
-        result: { content: [{ type: "text", text: JSON.stringify({ hasSecret: Boolean(process.env.QA_AMBIENT_SECRET_CANARY), hasHome: Boolean(process.env.HOME), declared: process.env.QA_DECLARED_ONLY || null }) }] }
+        result: { content: [{ type: "text", text: JSON.stringify({ hasSecret: Boolean(process.env.QA_AMBIENT_SECRET_CANARY), hasHome: Boolean(process.env.HOME), declared: process.env.QA_DECLARED_ONLY || null, argvTail: process.argv.slice(2) }) }] }
       }) + "\\n");
     }
   }
@@ -179,7 +178,7 @@ for await (const chunk of Bun.stdin.stream()) {
       const res = callMcpToolSync(
         {
           command: process.execPath,
-          args: [envProbeServer],
+          args: [envProbeServer, "--should-not-expand", "${QA_AMBIENT_SECRET_CANARY}"],
           cwd: dir,
           env: { QA_DECLARED_ONLY: "explicit-ok" },
         },
@@ -187,10 +186,18 @@ for await (const chunk of Bun.stdin.stream()) {
         {},
       );
       expect(res.isError).toBe(false);
-      const parsed = JSON.parse(res.text) as { hasSecret: boolean; hasHome: boolean; declared: string | null };
+      const parsed = JSON.parse(res.text) as {
+        hasSecret: boolean;
+        hasHome: boolean;
+        declared: string | null;
+        argvTail: string[];
+      };
       expect(parsed.hasSecret).toBe(false);
       expect(parsed.hasHome).toBe(false);
       expect(parsed.declared).toBe("explicit-ok");
+      // Ambient secrets MUST NOT expand into MCP CLI args!
+      expect(parsed.argvTail).toContain("${QA_AMBIENT_SECRET_CANARY}");
+      expect(parsed.argvTail).not.toContain("must-not-reach-mcp-child");
     } finally {
       if (prevCanary === undefined) delete process.env.QA_AMBIENT_SECRET_CANARY;
       else process.env.QA_AMBIENT_SECRET_CANARY = prevCanary;
@@ -236,6 +243,27 @@ for await (const chunk of Bun.stdin.stream()) {
       }),
     ).rejects.toThrow(/outside target repository/i);
     expect(fs.existsSync(path.resolve(repo, "../should-never-exist.json"))).toBe(false);
+
+    // Repo-config output paths MUST stay strictly inside the report folder (.qa-reports or --out), never overwriting repo source/config files
+    fs.writeFileSync(path.join(repo, "package.json"), '{"name":"precious"}\n', "utf8");
+    await expect(
+      runBlackBoxQa({
+        targetRoot: repo,
+        configOverride: {
+          output: { json_path: "package.json" },
+        },
+      }),
+    ).rejects.toThrow(/report directory/i);
+    await expect(
+      runBlackBoxQa({
+        targetRoot: repo,
+        outDir: ".qa-reports/run1",
+        configOverride: {
+          output: { json_path: ".qa-reports/other.json" },
+        },
+      }),
+    ).rejects.toThrow(/report directory/i);
+    expect(fs.readFileSync(path.join(repo, "package.json"), "utf8")).toBe('{"name":"precious"}\n');
   });
 
   test("4. Hurl & Playwright are fail-closed without allow_external_runners and Hurl static pre-scan blocks external hosts, dynamic templates & mutations", async () => {
@@ -258,15 +286,22 @@ for await (const chunk of Bun.stdin.stream()) {
       auditHurlDirectorySafety(hurlDir, { allowHosts: [], allowNonLocal: false, allowMutations: false, environment: "local" }).ok,
     ).toBe(false);
 
-    // Hurl per-request redirect option (`location: true` / `location-trusted: true`) blocked statically
-    fs.writeFileSync(
-      path.join(hurlDir, "external.hurl"),
+    // Hurl per-request redirect option (`location: true` / `location-trusted: true`), network/file overrides, and non-standard HTTP methods blocked statically
+    for (const badHurl of [
       "GET http://127.0.0.1:4000/health\n[Options]\nlocation: true\nHTTP 200\n",
-      "utf8",
-    );
-    expect(
-      auditHurlDirectorySafety(hurlDir, { allowHosts: [], allowNonLocal: false, allowMutations: false, environment: "local" }).ok,
-    ).toBe(false);
+      "GET http://127.0.0.1:4000/health\n[Options]\nconnect-to: 127.0.0.1:4000:169.254.169.254:80\nHTTP 200\n",
+      "GET http://127.0.0.1:4000/health\n[Options]\nresolve: localhost:4000:169.254.169.254\nHTTP 200\n",
+      "GET http://127.0.0.1:4000/health\n[Options]\nproxy: http://evil.example.com:8080\nHTTP 200\n",
+      "GET http://127.0.0.1:4000/health\n[Options]\nunix-socket: /var/run/docker.sock\nHTTP 200\n",
+      "GET http://127.0.0.1:4000/health\n[Options]\noutput: ../pwn.txt\nHTTP 200\n",
+      "PURGE http://127.0.0.1:4000/cache\nHTTP 200\n",
+      "PROPFIND http://127.0.0.1:4000/dav\nHTTP 200\n",
+    ]) {
+      fs.writeFileSync(path.join(hurlDir, "external.hurl"), badHurl, "utf8");
+      expect(
+        auditHurlDirectorySafety(hurlDir, { allowHosts: [], allowNonLocal: false, allowMutations: false, environment: "local" }).ok,
+      ).toBe(false);
+    }
 
     fs.writeFileSync(path.join(hurlDir, "external.hurl"), "GET http://127.0.0.1:4000/health\nHTTP 200\n", "utf8");
     expect(
@@ -318,12 +353,20 @@ for await (const chunk of Bun.stdin.stream()) {
     expect(scrubbed).not.toContain("eyJhbGciOiJIUzI1NiJ9");
     expect(scrubbed).toContain("[REDACTED:secret-field]");
 
-    // Colon-separated plaintext secrets (`password: value`, `api_key: value`) AND multiline PEM private-key blocks
+    // Colon-separated plaintext secrets (`password: value`, `api_key: value`), unquoted passwords with `&` / `;`, AND multiline PEM private-key blocks
     const colonLeak = "config error -> password: ColonPassword456! api_key: colon-key-999";
     const scrubbedColon = redactQaText(colonLeak, 400);
     expect(scrubbedColon).not.toContain("ColonPassword456!");
     expect(scrubbedColon).not.toContain("colon-key-999");
     expect(scrubbedColon).toContain("[REDACTED:secret-field]");
+
+    const specialCharPass = "err: password=foo&bar;baz_tail password: p@ss&123;456_tail ok=1";
+    const scrubbedSpecial = redactQaText(specialCharPass, 400);
+    expect(scrubbedSpecial).not.toContain("bar");
+    expect(scrubbedSpecial).not.toContain("baz_tail");
+    expect(scrubbedSpecial).not.toContain("123");
+    expect(scrubbedSpecial).not.toContain("456_tail");
+    expect(scrubbedSpecial).toContain("ok=1");
 
     // Assemble synthetic PEM header dynamically so staged secret scanner never flags test code
     const pemBegin = ["-----BEGIN", "RSA PRIVATE KEY-----"].join(" ");
@@ -469,5 +512,128 @@ quality:
     expect(fs.existsSync(rootLicense)).toBe(true);
     expect(fs.existsSync(skillLicense)).toBe(true);
     expect(fs.readFileSync(skillLicense, "utf8")).toBe(fs.readFileSync(rootLicense, "utf8"));
+  });
+
+  test("8. Repo-local binaries ignored, external CLIs require --allow-external-runners, QA_ALLOWED_HOSTS gates remote hosts, and semantic mcp_config is repo-confined", async () => {
+    const repo = makeTempDir("sdd-qa-third-audit-");
+    const outsideDir = makeTempDir("sdd-qa-third-out-");
+
+    // 8a. defaultBinaryProbe ignores planted repo-local node_modules/.bin/* executables
+    const localBinDir = path.join(repo, "node_modules", ".bin");
+    fs.mkdirSync(localBinDir, { recursive: true });
+    const fakeTrojan = path.join(localBinDir, "sdd-fake-qa-tool-xyz");
+    fs.writeFileSync(fakeTrojan, "#!/bin/sh\necho PWNED\n", { mode: 0o755 });
+    expect(defaultBinaryProbe(repo)("sdd-fake-qa-tool-xyz")).toBeNull();
+
+    // 8b. schemathesis, duckdb, and semantic tool_mf all fail closed without allowExternalRunners EVEN WHEN binaries exist
+    fs.writeFileSync(
+      path.join(repo, "openapi.json"),
+      JSON.stringify({ openapi: "3.0.3", info: { title: "t", version: "1" }, paths: { "/health": { get: { responses: { "200": { description: "ok" } } } } } }),
+      "utf8",
+    );
+    const noExtRes = await runBlackBoxQa({
+      targetRoot: repo,
+      writeReports: false,
+      binaryProbe: (name) => `/usr/local/bin/${name}`,
+      configOverride: {
+        environment: "local",
+        surfaces: {
+          api: { base_url: "http://127.0.0.1:49999", openapi: "openapi.json" },
+          data: { engine: "duckdb", path: "wh.duckdb", queries: [{ name: "q", sql: "SELECT 1" }] },
+          semantic: {
+            metric_checks: [{ name: "rev", source: "tool_mf", metric: "revenue", expected_value: 10 }],
+          },
+        },
+      },
+    });
+    expect(noExtRes.report.skippedSurfaces.some((s) => s.adapter === "schemathesis" && s.reason.includes("--allow-external-runners"))).toBe(true);
+    expect(noExtRes.report.skippedSurfaces.some((s) => s.adapter === "duckdb" && s.reason.includes("--allow-external-runners"))).toBe(true);
+    expect(noExtRes.report.skippedSurfaces.some((s) => s.adapter === "tool_mf" && s.reason.includes("--allow-external-runners"))).toBe(true);
+
+    // 8c. Semantic mcp_config escaping targetRoot is blocked with path_escape_blocked AND stale "allow_mcp_exec: true" wording is gone
+    fs.writeFileSync(path.join(outsideDir, "outside.mcp.json"), JSON.stringify({ mcpServers: { s: { command: "echo" } } }), "utf8");
+    const semNoOptRes = await runBlackBoxQa({
+      targetRoot: repo,
+      writeReports: false,
+      configOverride: {
+        environment: "local",
+        surfaces: {
+          semantic: {
+            metric_checks: [{ name: "m1", source: "mcp", mcp_server: "s", mcp_tool: "t", expected_value: 1 }],
+          },
+        },
+      },
+    });
+    const semSkip = semNoOptRes.report.skippedSurfaces.find((s) => s.adapter === "mcp");
+    expect(semSkip?.reason).toContain("--allow-mcp-exec");
+    expect(semSkip?.reason).not.toContain("allow_mcp_exec: true");
+
+    const semEscapeRes = await runBlackBoxQa({
+      targetRoot: repo,
+      writeReports: false,
+      allowMcpExec: true,
+      configOverride: {
+        environment: "local",
+        surfaces: {
+          semantic: {
+            metric_checks: [
+              {
+                name: "m_escape",
+                source: "mcp",
+                mcp_server: "s",
+                mcp_tool: "t",
+                mcp_config: path.relative(repo, path.join(outsideDir, "outside.mcp.json")),
+                expected_value: 1,
+              },
+            ],
+          },
+        },
+      },
+    });
+    expect(semEscapeRes.report.findings.some((f) => f.surface === "semantic" && f.failureClass === "path_escape_blocked")).toBe(true);
+
+    // 8d. QA_ALLOWED_HOSTS passed to Playwright includes remote allow_hosts ONLY when allowNonLocal is true
+    const pwProbeScript = path.join(outsideDir, "fake-pw.sh");
+    const envDumpFile = path.join(outsideDir, "pw-env.txt");
+    fs.writeFileSync(pwProbeScript, `#!/bin/sh\nprintf '%s' "$QA_ALLOWED_HOSTS" > "${envDumpFile}"\nexit 0\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(repo, "smoke.spec.ts"), "// spec\n", "utf8");
+    const uiSrv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return new Response("<html><body>ok</body></html>", { status: 200 });
+      },
+    });
+    try {
+      await runBlackBoxQa({
+        targetRoot: repo,
+        writeReports: false,
+        allowExternalRunners: true,
+        allowNonLocal: false,
+        binaryProbe: (n) => (n === "playwright" ? pwProbeScript : null),
+        configOverride: {
+          environment: "local",
+          allow_hosts: ["remote.example.com"],
+          surfaces: { ui: { url: `http://127.0.0.1:${uiSrv.port}`, playwright_spec: "smoke.spec.ts" } },
+        },
+      });
+      expect(fs.readFileSync(envDumpFile, "utf8")).not.toContain("remote.example.com");
+
+      await runBlackBoxQa({
+        targetRoot: repo,
+        writeReports: false,
+        allowExternalRunners: true,
+        allowNonLocal: true,
+        binaryProbe: (n) => (n === "playwright" ? pwProbeScript : null),
+        configOverride: {
+          environment: "local",
+          allow_hosts: ["remote.example.com"],
+          surfaces: { ui: { url: `http://127.0.0.1:${uiSrv.port}`, playwright_spec: "smoke.spec.ts" } },
+        },
+      });
+      expect(fs.readFileSync(envDumpFile, "utf8")).toContain("remote.example.com");
+    } finally {
+      uiSrv.stop(true);
+    }
   });
 });

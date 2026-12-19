@@ -3,6 +3,7 @@ import path from "node:path";
 import { buildMinimalSubprocessEnv, callMcpToolSync, type McpServerSpec } from "./mcp-client.ts";
 import {
   redactQaText,
+  resolveConfinedRepoPath,
   sanitizeQaUrl,
   type QaFindingInput,
   type QaSeverity,
@@ -73,6 +74,7 @@ export interface QaSemanticRunnerContext {
   minReproRuns: number;
   maxDurationMs: number;
   allowMcpExec?: boolean;
+  allowExternalRunners?: boolean;
   binaryProbe: (name: string) => string | null;
   validateUrl: (rawUrl: string) => { ok: true; url: URL } | { ok: false; error: string };
   fetchGet: (url: string) => Promise<{ ok: true; status: number; body: string } | { ok: false; failureClass: string; error: string }>;
@@ -494,25 +496,26 @@ export async function runSemanticQaSurface(
   const models: NormalizedSemanticModel[] = [];
   const requiredFields = ctx.config.require_certified_fields ?? ["description", "owner", "grain"];
 
-  // 1. Parse configured semantic model files
+  // 1. Parse configured semantic model files (symlink-safe repo confinement)
   for (const rel of ctx.config.models ?? []) {
-    const abs = path.resolve(ctx.targetRoot, rel);
-    if (!abs.startsWith(path.resolve(ctx.targetRoot) + path.sep) && abs !== path.resolve(ctx.targetRoot)) {
+    const modelCheck = resolveConfinedRepoPath(ctx.targetRoot, rel, "surfaces.semantic.models");
+    if (!modelCheck.ok) {
       findings.push({
         severity: "high",
         surface: "semantic",
         adapter: "semantic_parser",
         failureClass: "path_escape_blocked",
-        title: `Semantic model path '${rel}' escapes target root`,
+        title: `Semantic model path '${rel}' rejected`,
         target: rel,
-        expected: "Semantic model path confined within target root",
-        actual: "Path traversal outside target root rejected",
+        expected: "Semantic model path confined within target root without symlinks",
+        actual: modelCheck.error,
         reproRuns: ctx.minReproRuns,
         reproPassed: 0,
         repro: { kind: "semantic_model", summary: `Confine semantic model path '${rel}' inside target root` },
       });
       continue;
     }
+    const abs = modelCheck.absPath;
     if (!fs.existsSync(abs)) {
       skipped.push({ surface: "semantic", adapter: "semantic_parser", reason: `Semantic file not found: '${rel}'.` });
       continue;
@@ -815,16 +818,30 @@ export async function runSemanticQaSurface(
             ok: false,
             skipped: true,
             failureClass: "mcp_exec_not_opted_in",
-            error: "MCP execution from .mcp.json requires explicit opt-in (allow_mcp_exec: true or --allow-mcp-exec).",
+            error:
+              "MCP command execution from .mcp.json requires operator CLI flag --allow-mcp-exec (repo config cannot self-authorize).",
             target: mc.name,
           };
         }
         if (!mc.mcp_server || !mc.mcp_tool) {
           return { ok: false, skipped: true, failureClass: "missing_config", error: "Missing mcp_server/mcp_tool", target: mc.name };
         }
-        const mcpConfigPath = mc.mcp_config ? path.resolve(ctx.targetRoot, mc.mcp_config) : path.join(ctx.targetRoot, ".mcp.json");
+        const mcpCheck = resolveConfinedRepoPath(
+          ctx.targetRoot,
+          mc.mcp_config ?? ".mcp.json",
+          "surfaces.semantic.metric_checks.mcp_config",
+        );
+        if (!mcpCheck.ok) {
+          return {
+            ok: false,
+            failureClass: "path_escape_blocked",
+            error: mcpCheck.error,
+            target: mc.mcp_config ?? ".mcp.json",
+          };
+        }
+        const mcpConfigPath = mcpCheck.absPath;
         if (!fs.existsSync(mcpConfigPath)) {
-          return { ok: false, skipped: true, failureClass: "missing_mcp_config", error: `MCP config not found at '${mcpConfigPath}'`, target: mc.mcp_server };
+          return { ok: false, skipped: true, failureClass: "missing_mcp_config", error: `MCP config not found at '${mc.mcp_config ?? ".mcp.json"}'`, target: mc.mcp_server };
         }
         const parsedCfg = JSON.parse(fs.readFileSync(mcpConfigPath, "utf8")) as {
           mcpServers?: Record<string, { command?: string; args?: string[]; env?: Record<string, string> }>;
@@ -851,8 +868,17 @@ export async function runSemanticQaSurface(
         return { ok: true, value: scalar, target: `mcp:${mc.mcp_server}/${mc.mcp_tool}`, summary: `MCP ${mc.mcp_server}.${mc.mcp_tool}` };
       }
 
-      // Fixed allowlisted external CLI tools (`tool_mf`, `tool_dbt`, `tool_cubejs`) — zero arbitrary shell strings
+      // Fixed allowlisted external CLI tools (`tool_mf`, `tool_dbt`, `tool_cubejs`) — require operator CLI `--allow-external-runners`
       const binName = source === "tool_mf" ? "mf" : source === "tool_dbt" ? "dbt" : "cubejs";
+      if (!ctx.allowExternalRunners) {
+        return {
+          ok: false,
+          skipped: true,
+          failureClass: "external_runner_not_opted_in",
+          error: `External '${binName}' CLI runner requires operator CLI flag --allow-external-runners.`,
+          target: binName,
+        };
+      }
       const binPath = ctx.binaryProbe(binName);
       if (!binPath) {
         return { ok: false, skipped: true, failureClass: "tool_not_installed", error: `External '${binName}' CLI not found on PATH.`, target: binName };

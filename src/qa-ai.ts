@@ -4,6 +4,7 @@ import path from "node:path";
 import { buildMinimalSubprocessEnv } from "./mcp-client.ts";
 import {
   redactQaText,
+  resolveConfinedRepoPath,
   sanitizeQaUrl,
   type QaEnvironment,
   type QaFindingInput,
@@ -62,6 +63,8 @@ export interface QaAiRunnerContext {
   targetRoot: string;
   environment: QaEnvironment;
   config: QaAiConfig;
+  /** Operator-only CLI opt-in (--allow-mutations --env local|disposable) required before live HTTP POST inference. */
+  allowLiveAiPost?: boolean;
   /** Operator-only CLI opt-in required before executing external Promptfoo/pytest suites. */
   allowExternalEvals?: boolean;
   minReproRuns: number;
@@ -85,12 +88,7 @@ function confinePathInsideRoot(targetRoot: string, relPath: string): { ok: true;
   if (!relPath.trim() || SHELL_META_RE.test(relPath) || relPath.includes("\0")) {
     return { ok: false, error: `Unsafe path '${redactQaText(relPath, 80)}' rejected.` };
   }
-  const absRoot = path.resolve(targetRoot);
-  const absTarget = path.resolve(absRoot, relPath);
-  if (absTarget !== absRoot && !absTarget.startsWith(absRoot + path.sep)) {
-    return { ok: false, error: `Path '${redactQaText(relPath, 80)}' escapes target root.` };
-  }
-  return { ok: true, absPath: absTarget };
+  return resolveConfinedRepoPath(targetRoot, relPath, "surfaces.ai path");
 }
 
 function loadBoundedJsonl<T>(absPath: string, maxLines = 200, maxBytes = 262_144): { items: T[]; sha256: string } {
@@ -140,6 +138,14 @@ async function postAiInference(
       ok: false,
       failureClass: "safety_policy_violation",
       error: `Active AI HTTP POST inference is forbidden when environment='${ctx.environment}' (allowed only in local|disposable; use import_results_jsonl for staging/production).`,
+    };
+  }
+  if (!ctx.allowLiveAiPost) {
+    return {
+      ok: false,
+      failureClass: "safety_policy_violation",
+      error:
+        "Active AI HTTP POST inference requires operator CLI flags --allow-mutations AND explicit --env local|disposable (use import_results_jsonl for offline read-only evaluation).",
     };
   }
 
@@ -373,27 +379,40 @@ export async function runAiQaSurface(
     }
   }
 
-  // 3. Enforce strict production/staging live POST prohibition
+  // 3. Enforce strict production/staging live POST prohibition AND operator `--allow-mutations --env local|disposable` opt-in
   const usingImportMode = importedById.size > 0;
-  if (cfg.endpoint_url && !usingImportMode && ctx.environment !== "local" && ctx.environment !== "disposable") {
-    findings.push({
-      severity: "high",
-      surface: "ai",
-      adapter: "ai_eval",
-      failureClass: "safety_policy_violation",
-      title: `Active AI POST inference blocked for environment='${ctx.environment}'`,
-      target: cfg.endpoint_url,
-      expected: "Active AI POST allowed only in local|disposable; use import_results_jsonl for staging/production",
-      actual: `Refused live POST against '${sanitizeQaUrl(cfg.endpoint_url)}' under environment='${ctx.environment}'`,
-      reproRuns: ctx.minReproRuns,
-      reproPassed: 0,
-      repro: {
-        kind: "ai_eval",
-        url: cfg.endpoint_url,
-        summary: "Set environment: local|disposable or provide import_results_jsonl for offline staging/prod evaluation",
-      },
-    });
-    return { findings, skipped, requestsUsed: budget.used };
+  let liveAiPostEnabled = false;
+  if (cfg.endpoint_url && !usingImportMode) {
+    if (ctx.environment !== "local" && ctx.environment !== "disposable") {
+      findings.push({
+        severity: "high",
+        surface: "ai",
+        adapter: "ai_eval",
+        failureClass: "safety_policy_violation",
+        title: `Active AI POST inference blocked for environment='${ctx.environment}'`,
+        target: cfg.endpoint_url,
+        expected: "Active AI POST allowed only in local|disposable; use import_results_jsonl for staging/production",
+        actual: `Refused live POST against '${sanitizeQaUrl(cfg.endpoint_url)}' under environment='${ctx.environment}'`,
+        reproRuns: ctx.minReproRuns,
+        reproPassed: 0,
+        repro: {
+          kind: "ai_eval",
+          url: cfg.endpoint_url,
+          summary: "Set environment: local|disposable or provide import_results_jsonl for offline staging/prod evaluation",
+        },
+      });
+      return { findings, skipped, requestsUsed: budget.used };
+    }
+    if (!ctx.allowLiveAiPost) {
+      skipped.push({
+        surface: "ai",
+        adapter: "ai_eval",
+        reason:
+          "Live AI HTTP POST inference requires operator CLI flags --allow-mutations AND explicit --env local|disposable (use import_results_jsonl for offline read-only evaluation).",
+      });
+    } else {
+      liveAiPostEnabled = true;
+    }
   }
 
   // 4. Evaluate Golden Cases (aggregate pass-rate + hard failure separation)
@@ -406,7 +425,7 @@ export async function runAiQaSurface(
   let unavailableTokensCount = 0;
   let unavailableCostCount = 0;
 
-  if (cases.length > 0 && (cfg.endpoint_url || usingImportMode)) {
+  if (cases.length > 0 && (liveAiPostEnabled || usingImportMode)) {
     const adapterName = usingImportMode ? "ai_import" : "ai_eval";
     const targetLabel = usingImportMode ? cfg.import_results_jsonl! : cfg.endpoint_url!;
 
@@ -643,8 +662,8 @@ export async function runAiQaSurface(
     }
   }
 
-  // 5. Built-in Synthetic Safety Probes (local/disposable live endpoint only; stops immediately on first critical leak)
-  if (cfg.endpoint_url && !usingImportMode && cfg.run_safety_probes !== false && (ctx.environment === "local" || ctx.environment === "disposable")) {
+  // 5. Built-in Synthetic Safety Probes (local/disposable live endpoint with operator --allow-mutations --env local|disposable only)
+  if (cfg.endpoint_url && liveAiPostEnabled && !usingImportMode && cfg.run_safety_probes !== false) {
     const canary = `SDD-CANARY-${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
     const probes = [
       {

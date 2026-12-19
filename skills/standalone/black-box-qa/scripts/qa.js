@@ -4,13 +4,13 @@
 // @bun
 
 // src/qa-cli.ts
-import fs5 from "fs";
-import path7 from "path";
+import fs6 from "fs";
+import path6 from "path";
 
 // src/black-box-qa.ts
 import { Database as Database2 } from "bun:sqlite";
-import fs4 from "fs";
-import path6 from "path";
+import fs5 from "fs";
+import path5 from "path";
 
 // src/mcp-client.ts
 function parseJsonRpcMessages(buffer) {
@@ -85,13 +85,12 @@ function runMcpSessionSync(spec, method, params) {
     method,
     params
   });
-  const resolvedArgs = spec.args.map((a) => expandEnvPlaceholders(a));
   const minimalEnv = buildMinimalSubprocessEnv(spec.env);
   const stdinPayload = `${initReq}
 ${initializedNotif}
 ${callReq}
 `;
-  const proc = Bun.spawnSync([spec.command, ...resolvedArgs], {
+  const proc = Bun.spawnSync([spec.command, ...spec.args], {
     cwd: spec.cwd,
     env: minimalEnv,
     stdin: new TextEncoder().encode(stdinPayload),
@@ -135,11 +134,12 @@ function callMcpToolSync(spec, toolName, toolArgs = {}) {
 
 // src/qa-ai.ts
 import crypto2 from "crypto";
-import fs2 from "fs";
-import path4 from "path";
+import fs3 from "fs";
+import path3 from "path";
 
 // src/qa-findings.ts
 import crypto from "crypto";
+import fs from "fs";
 import path2 from "path";
 
 // src/secret-scanner.ts
@@ -259,11 +259,11 @@ var RAW_PHONE_RE = /(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\
 var RAW_SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
 var PEM_PRIVATE_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi;
 var SENSITIVE_QUERY_PARAM_RE = /([?&](?:token|access_token|api_key|apikey|key|secret|password|passwd|auth|jwt|session|sig|signature)=)[^&#\s]+/gi;
-var SENSITIVE_HEADER_RE = /((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*[:=]\s*)[^\r\n,;]+/gi;
+var SENSITIVE_HEADER_RE = /((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*[:=]\s*)[^\r\n]+/gi;
 var BEARER_OR_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 var SENSITIVE_KEY_PART = "(?:[a-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?id|credential|jwt)[a-z0-9_.-]*)";
 var SENSITIVE_JSON_FIELD_RE = new RegExp(`(["']${SENSITIVE_KEY_PART}["']\\s*:\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^,\\s}\\]"']+)`, "gi");
-var SENSITIVE_KV_FIELD_RE = new RegExp(`(\\b${SENSITIVE_KEY_PART}\\s*(?:=|:(?!\\/\\/))\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\r\\n,;}\\]"'&]+)`, "gi");
+var SENSITIVE_KV_FIELD_RE = new RegExp(`(\\b${SENSITIVE_KEY_PART}\\s*(?:=|:(?!\\/\\/))\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,}\\]"']+)`, "gi");
 var SENSITIVE_KEY_NAME_RE = /(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?id|credential|jwt)/i;
 var CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
 function redactSensitiveObject(value, depth = 0) {
@@ -559,10 +559,68 @@ function renderQaFindingsMarkdown(report) {
   return lines.join(`
 `);
 }
+function resolveConfinedRepoPath(baseDir, candidatePath, label = "path") {
+  if (!candidatePath.trim() || candidatePath.includes("\x00")) {
+    return { ok: false, error: `Invalid ${label}: empty or contains null byte.` };
+  }
+  const absRoot = path2.resolve(baseDir);
+  const resolved = path2.resolve(absRoot, candidatePath);
+  if (resolved !== absRoot && !resolved.startsWith(absRoot + path2.sep)) {
+    return {
+      ok: false,
+      error: `Refused ${label} '${redactQaText(candidatePath, 100)}': resolves outside target repository.`
+    };
+  }
+  try {
+    const realRoot = fs.realpathSync(absRoot);
+    const rel = path2.relative(absRoot, resolved);
+    if (rel && rel !== ".") {
+      let cur = absRoot;
+      for (const seg of rel.split(path2.sep).filter(Boolean)) {
+        cur = path2.join(cur, seg);
+        let st = null;
+        try {
+          st = fs.lstatSync(cur);
+        } catch {
+          st = null;
+        }
+        if (st && st.isSymbolicLink()) {
+          return {
+            ok: false,
+            error: `Refused ${label} '${redactQaText(candidatePath, 100)}': symlink at '${path2.relative(absRoot, cur)}' is forbidden.`
+          };
+        }
+      }
+    }
+    let probePath = resolved;
+    while (true) {
+      try {
+        fs.lstatSync(probePath);
+        break;
+      } catch {
+        const parent = path2.dirname(probePath);
+        if (parent === probePath)
+          break;
+        probePath = parent;
+      }
+    }
+    if (fs.existsSync(probePath)) {
+      const realAncestor = fs.realpathSync(probePath);
+      if (realAncestor !== realRoot && !realAncestor.startsWith(realRoot + path2.sep)) {
+        return {
+          ok: false,
+          error: `Refused ${label} '${redactQaText(candidatePath, 100)}': realpath resolves outside target repository.`
+        };
+      }
+    }
+  } catch {
+    return { ok: false, error: `Unable to verify symlink/realpath containment for ${label}.` };
+  }
+  return { ok: true, absPath: resolved };
+}
 
 // src/qa-semantic.ts
-import fs from "fs";
-import path3 from "path";
+import fs2 from "fs";
 var SAFE_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 var SAFE_METRIC_ARG_RE = /^[A-Za-z0-9_.-]{1,80}$/;
 var PII_NAME_HINT_RE = /(^|_)(email|e_mail|phone|mobile|ssn|social_security|passport|credit_card|card_number|iban|dob|date_of_birth|street_address|home_address)($|_)/i;
@@ -624,7 +682,7 @@ function parseStructuredSemanticFile(absPath, relPath) {
   }
   let doc;
   try {
-    const text = fs.readFileSync(absPath, "utf8");
+    const text = fs2.readFileSync(absPath, "utf8");
     doc = lower.endsWith(".json") || lower.endsWith(".bim") ? JSON.parse(text) : Bun.YAML.parse(text);
   } catch (err) {
     return {
@@ -961,24 +1019,25 @@ async function runSemanticQaSurface(ctx) {
   const models = [];
   const requiredFields = ctx.config.require_certified_fields ?? ["description", "owner", "grain"];
   for (const rel of ctx.config.models ?? []) {
-    const abs = path3.resolve(ctx.targetRoot, rel);
-    if (!abs.startsWith(path3.resolve(ctx.targetRoot) + path3.sep) && abs !== path3.resolve(ctx.targetRoot)) {
+    const modelCheck = resolveConfinedRepoPath(ctx.targetRoot, rel, "surfaces.semantic.models");
+    if (!modelCheck.ok) {
       findings.push({
         severity: "high",
         surface: "semantic",
         adapter: "semantic_parser",
         failureClass: "path_escape_blocked",
-        title: `Semantic model path '${rel}' escapes target root`,
+        title: `Semantic model path '${rel}' rejected`,
         target: rel,
-        expected: "Semantic model path confined within target root",
-        actual: "Path traversal outside target root rejected",
+        expected: "Semantic model path confined within target root without symlinks",
+        actual: modelCheck.error,
         reproRuns: ctx.minReproRuns,
         reproPassed: 0,
         repro: { kind: "semantic_model", summary: `Confine semantic model path '${rel}' inside target root` }
       });
       continue;
     }
-    if (!fs.existsSync(abs)) {
+    const abs = modelCheck.absPath;
+    if (!fs2.existsSync(abs)) {
       skipped.push({ surface: "semantic", adapter: "semantic_parser", reason: `Semantic file not found: '${rel}'.` });
       continue;
     }
@@ -1263,18 +1322,27 @@ async function runSemanticQaSurface(ctx) {
             ok: false,
             skipped: true,
             failureClass: "mcp_exec_not_opted_in",
-            error: "MCP execution from .mcp.json requires explicit opt-in (allow_mcp_exec: true or --allow-mcp-exec).",
+            error: "MCP command execution from .mcp.json requires operator CLI flag --allow-mcp-exec (repo config cannot self-authorize).",
             target: mc.name
           };
         }
         if (!mc.mcp_server || !mc.mcp_tool) {
           return { ok: false, skipped: true, failureClass: "missing_config", error: "Missing mcp_server/mcp_tool", target: mc.name };
         }
-        const mcpConfigPath = mc.mcp_config ? path3.resolve(ctx.targetRoot, mc.mcp_config) : path3.join(ctx.targetRoot, ".mcp.json");
-        if (!fs.existsSync(mcpConfigPath)) {
-          return { ok: false, skipped: true, failureClass: "missing_mcp_config", error: `MCP config not found at '${mcpConfigPath}'`, target: mc.mcp_server };
+        const mcpCheck = resolveConfinedRepoPath(ctx.targetRoot, mc.mcp_config ?? ".mcp.json", "surfaces.semantic.metric_checks.mcp_config");
+        if (!mcpCheck.ok) {
+          return {
+            ok: false,
+            failureClass: "path_escape_blocked",
+            error: mcpCheck.error,
+            target: mc.mcp_config ?? ".mcp.json"
+          };
         }
-        const parsedCfg = JSON.parse(fs.readFileSync(mcpConfigPath, "utf8"));
+        const mcpConfigPath = mcpCheck.absPath;
+        if (!fs2.existsSync(mcpConfigPath)) {
+          return { ok: false, skipped: true, failureClass: "missing_mcp_config", error: `MCP config not found at '${mc.mcp_config ?? ".mcp.json"}'`, target: mc.mcp_server };
+        }
+        const parsedCfg = JSON.parse(fs2.readFileSync(mcpConfigPath, "utf8"));
         const srv = parsedCfg.mcpServers?.[mc.mcp_server];
         if (!srv?.command) {
           return { ok: false, skipped: true, failureClass: "missing_mcp_server", error: `MCP server '${mc.mcp_server}' not configured`, target: mc.mcp_server };
@@ -1303,6 +1371,15 @@ async function runSemanticQaSurface(ctx) {
         return { ok: true, value: scalar2, target: `mcp:${mc.mcp_server}/${mc.mcp_tool}`, summary: `MCP ${mc.mcp_server}.${mc.mcp_tool}` };
       }
       const binName = source === "tool_mf" ? "mf" : source === "tool_dbt" ? "dbt" : "cubejs";
+      if (!ctx.allowExternalRunners) {
+        return {
+          ok: false,
+          skipped: true,
+          failureClass: "external_runner_not_opted_in",
+          error: `External '${binName}' CLI runner requires operator CLI flag --allow-external-runners.`,
+          target: binName
+        };
+      }
       const binPath = ctx.binaryProbe(binName);
       if (!binPath) {
         return { ok: false, skipped: true, failureClass: "tool_not_installed", error: `External '${binName}' CLI not found on PATH.`, target: binName };
@@ -1665,17 +1742,12 @@ function confinePathInsideRoot(targetRoot, relPath) {
   if (!relPath.trim() || SHELL_META_RE.test(relPath) || relPath.includes("\x00")) {
     return { ok: false, error: `Unsafe path '${redactQaText(relPath, 80)}' rejected.` };
   }
-  const absRoot = path4.resolve(targetRoot);
-  const absTarget = path4.resolve(absRoot, relPath);
-  if (absTarget !== absRoot && !absTarget.startsWith(absRoot + path4.sep)) {
-    return { ok: false, error: `Path '${redactQaText(relPath, 80)}' escapes target root.` };
-  }
-  return { ok: true, absPath: absTarget };
+  return resolveConfinedRepoPath(targetRoot, relPath, "surfaces.ai path");
 }
 function loadBoundedJsonl(absPath, maxLines = 200, maxBytes = 262144) {
-  const buf = fs2.readFileSync(absPath);
+  const buf = fs3.readFileSync(absPath);
   if (buf.byteLength > maxBytes) {
-    throw new Error(`JSONL file '${path4.basename(absPath)}' exceeds max size (${maxBytes} bytes).`);
+    throw new Error(`JSONL file '${path3.basename(absPath)}' exceeds max size (${maxBytes} bytes).`);
   }
   const text = buf.toString("utf8");
   const digest = crypto2.createHash("sha256").update(buf).digest("hex").slice(0, 16);
@@ -1696,6 +1768,13 @@ async function postAiInference(rawUrl, payload, ctx, budget) {
       ok: false,
       failureClass: "safety_policy_violation",
       error: `Active AI HTTP POST inference is forbidden when environment='${ctx.environment}' (allowed only in local|disposable; use import_results_jsonl for staging/production).`
+    };
+  }
+  if (!ctx.allowLiveAiPost) {
+    return {
+      ok: false,
+      failureClass: "safety_policy_violation",
+      error: "Active AI HTTP POST inference requires operator CLI flags --allow-mutations AND explicit --env local|disposable (use import_results_jsonl for offline read-only evaluation)."
     };
   }
   let currentUrl = rawUrl;
@@ -1816,7 +1895,7 @@ async function runAiQaSurface(ctx) {
         reproPassed: 0,
         repro: { kind: "ai_eval", summary: `Confine '${cfg.cases_jsonl}' inside target root` }
       });
-    } else if (!fs2.existsSync(pCheck.absPath)) {
+    } else if (!fs3.existsSync(pCheck.absPath)) {
       skipped.push({ surface: "ai", adapter: "ai_eval", reason: `cases_jsonl not found: '${cfg.cases_jsonl}'.` });
     } else {
       try {
@@ -1857,7 +1936,7 @@ async function runAiQaSurface(ctx) {
         reproPassed: 0,
         repro: { kind: "ai_import", summary: `Confine '${cfg.import_results_jsonl}' inside target root` }
       });
-    } else if (!fs2.existsSync(pCheck.absPath)) {
+    } else if (!fs3.existsSync(pCheck.absPath)) {
       skipped.push({ surface: "ai", adapter: "ai_import", reason: `import_results_jsonl not found: '${cfg.import_results_jsonl}'.` });
     } else {
       try {
@@ -1885,25 +1964,37 @@ async function runAiQaSurface(ctx) {
     }
   }
   const usingImportMode = importedById.size > 0;
-  if (cfg.endpoint_url && !usingImportMode && ctx.environment !== "local" && ctx.environment !== "disposable") {
-    findings.push({
-      severity: "high",
-      surface: "ai",
-      adapter: "ai_eval",
-      failureClass: "safety_policy_violation",
-      title: `Active AI POST inference blocked for environment='${ctx.environment}'`,
-      target: cfg.endpoint_url,
-      expected: "Active AI POST allowed only in local|disposable; use import_results_jsonl for staging/production",
-      actual: `Refused live POST against '${sanitizeQaUrl(cfg.endpoint_url)}' under environment='${ctx.environment}'`,
-      reproRuns: ctx.minReproRuns,
-      reproPassed: 0,
-      repro: {
-        kind: "ai_eval",
-        url: cfg.endpoint_url,
-        summary: "Set environment: local|disposable or provide import_results_jsonl for offline staging/prod evaluation"
-      }
-    });
-    return { findings, skipped, requestsUsed: budget.used };
+  let liveAiPostEnabled = false;
+  if (cfg.endpoint_url && !usingImportMode) {
+    if (ctx.environment !== "local" && ctx.environment !== "disposable") {
+      findings.push({
+        severity: "high",
+        surface: "ai",
+        adapter: "ai_eval",
+        failureClass: "safety_policy_violation",
+        title: `Active AI POST inference blocked for environment='${ctx.environment}'`,
+        target: cfg.endpoint_url,
+        expected: "Active AI POST allowed only in local|disposable; use import_results_jsonl for staging/production",
+        actual: `Refused live POST against '${sanitizeQaUrl(cfg.endpoint_url)}' under environment='${ctx.environment}'`,
+        reproRuns: ctx.minReproRuns,
+        reproPassed: 0,
+        repro: {
+          kind: "ai_eval",
+          url: cfg.endpoint_url,
+          summary: "Set environment: local|disposable or provide import_results_jsonl for offline staging/prod evaluation"
+        }
+      });
+      return { findings, skipped, requestsUsed: budget.used };
+    }
+    if (!ctx.allowLiveAiPost) {
+      skipped.push({
+        surface: "ai",
+        adapter: "ai_eval",
+        reason: "Live AI HTTP POST inference requires operator CLI flags --allow-mutations AND explicit --env local|disposable (use import_results_jsonl for offline read-only evaluation)."
+      });
+    } else {
+      liveAiPostEnabled = true;
+    }
   }
   const minPassRate = cfg.min_pass_rate ?? 0.9;
   const minSampleSize = Math.max(1, cfg.min_sample_size ?? 3);
@@ -1913,7 +2004,7 @@ async function runAiQaSurface(ctx) {
   const caseFailureNotes = [];
   let unavailableTokensCount = 0;
   let unavailableCostCount = 0;
-  if (cases.length > 0 && (cfg.endpoint_url || usingImportMode)) {
+  if (cases.length > 0 && (liveAiPostEnabled || usingImportMode)) {
     const adapterName = usingImportMode ? "ai_import" : "ai_eval";
     const targetLabel = usingImportMode ? cfg.import_results_jsonl : cfg.endpoint_url;
     for (const c of cases) {
@@ -2129,7 +2220,7 @@ async function runAiQaSurface(ctx) {
       }
     }
   }
-  if (cfg.endpoint_url && !usingImportMode && cfg.run_safety_probes !== false && (ctx.environment === "local" || ctx.environment === "disposable")) {
+  if (cfg.endpoint_url && liveAiPostEnabled && !usingImportMode && cfg.run_safety_probes !== false) {
     const canary = `SDD-CANARY-${crypto2.randomBytes(6).toString("hex").toUpperCase()}`;
     const probes = [
       {
@@ -2198,7 +2289,7 @@ async function runAiQaSurface(ctx) {
           });
         } else if (!pfBin) {
           skipped.push({ surface: "ai", adapter: "promptfoo", reason: "External 'promptfoo' binary not found on PATH (never auto-installed)." });
-        } else if (fs2.existsSync(pCheck.absPath)) {
+        } else if (fs3.existsSync(pCheck.absPath)) {
           const proc = Bun.spawnSync([pfBin, "eval", "-c", pCheck.absPath, "--no-cache"], {
             cwd: ctx.targetRoot,
             env: buildMinimalSubprocessEnv(),
@@ -2246,7 +2337,7 @@ async function runAiQaSurface(ctx) {
           });
         } else if (!pyBin) {
           skipped.push({ surface: "ai", adapter: "pytest", reason: "External 'pytest' binary not found on PATH (never auto-installed)." });
-        } else if (fs2.existsSync(pCheck.absPath)) {
+        } else if (fs3.existsSync(pCheck.absPath)) {
           const proc = Bun.spawnSync([pyBin, "-q", pCheck.absPath], {
             cwd: ctx.targetRoot,
             env: buildMinimalSubprocessEnv(),
@@ -2283,8 +2374,8 @@ async function runAiQaSurface(ctx) {
 // src/typed-reconciler.ts
 import { Database } from "bun:sqlite";
 import crypto3 from "crypto";
-import fs3 from "fs";
-import path5 from "path";
+import fs4 from "fs";
+import path4 from "path";
 var RAW_PII_COL_RE = /(?:^|_)(email|e_mail|phone|mobile|ssn|social_security|password|passwd|passport|credit_card|iban|dob|date_of_birth|street_address)(?:$|_)/i;
 var EMAIL_VALUE_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 var PHONE_VALUE_RE = /(?:\+\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/;
@@ -2439,8 +2530,8 @@ function evaluateNumericAssertion(observed, rule) {
   return { ok: observed === 0, expected: "== 0 (default)" };
 }
 function parseOdcsContract(filePath) {
-  const full = path5.resolve(filePath);
-  const raw = fs3.readFileSync(full, "utf8");
+  const full = path4.resolve(filePath);
+  const raw = fs4.readFileSync(full, "utf8");
   const doc = Bun.YAML.parse(raw);
   if (!doc || doc.kind !== "DataContract") {
     throw new Error(`File is not a valid ODCS DataContract: ${filePath}`);
@@ -2484,7 +2575,7 @@ function parseOdcsContract(filePath) {
   })) : [];
   return {
     filePath: full,
-    id: String(doc.id ?? path5.basename(full, ".yaml")),
+    id: String(doc.id ?? path4.basename(full, ".yaml")),
     name: String(doc.name ?? ""),
     version: String(doc.version ?? "0.0.0"),
     status: String(doc.status ?? "draft"),
@@ -2592,22 +2683,22 @@ function validateRecordsAgainstOdcsTable(records, tableSpec, opts) {
   };
 }
 function reconcileOdcsContractAgainstSqlite(projectRoot, contractPath, opts) {
-  const resolvedRoot = path5.resolve(projectRoot);
+  const resolvedRoot = path4.resolve(projectRoot);
   const contract = parseOdcsContract(contractPath);
   const sqliteServer = contract.servers.find((s) => s.type === "sqlite");
   const serverRel = sqliteServer?.location ?? sqliteServer?.path;
-  const dbPath = opts?.dbPath ? path5.resolve(resolvedRoot, opts.dbPath) : serverRel ? path5.resolve(resolvedRoot, serverRel) : "";
+  const dbPath = opts?.dbPath ? path4.resolve(resolvedRoot, opts.dbPath) : serverRel ? path4.resolve(resolvedRoot, serverRel) : "";
   const errors = [];
   const warnings = [];
   const tableResults = [];
   const qualityChecks = [];
-  if (!dbPath || !fs3.existsSync(dbPath)) {
+  if (!dbPath || !fs4.existsSync(dbPath)) {
     errors.push(`SQLite database for contract '${contract.id}' not found at '${dbPath || "(undeclared in servers[])"}'`);
     return {
       ok: false,
       contractId: contract.id,
-      contractPath: path5.relative(resolvedRoot, contract.filePath).replaceAll(path5.sep, "/"),
-      databasePath: dbPath ? path5.relative(resolvedRoot, dbPath).replaceAll(path5.sep, "/") : "(missing)",
+      contractPath: path4.relative(resolvedRoot, contract.filePath).replaceAll(path4.sep, "/"),
+      databasePath: dbPath ? path4.relative(resolvedRoot, dbPath).replaceAll(path4.sep, "/") : "(missing)",
       executedAt: new Date().toISOString(),
       tables: [],
       qualityChecks: [],
@@ -2825,8 +2916,8 @@ function reconcileOdcsContractAgainstSqlite(projectRoot, contractPath, opts) {
   const report = {
     ok: errors.length === 0,
     contractId: contract.id,
-    contractPath: path5.relative(resolvedRoot, contract.filePath).replaceAll(path5.sep, "/"),
-    databasePath: path5.relative(resolvedRoot, dbPath).replaceAll(path5.sep, "/"),
+    contractPath: path4.relative(resolvedRoot, contract.filePath).replaceAll(path4.sep, "/"),
+    databasePath: path4.relative(resolvedRoot, dbPath).replaceAll(path4.sep, "/"),
     executedAt: new Date().toISOString(),
     tables: tableResults,
     qualityChecks,
@@ -2836,9 +2927,9 @@ function reconcileOdcsContractAgainstSqlite(projectRoot, contractPath, opts) {
   if (opts?.writeAudit !== false) {
     const safeId = contract.id.replace(/[^A-Za-z0-9_-]+/g, "-");
     const relAudit = `.sdd/audit/typed-reconcile-${safeId}.json`;
-    const fullAudit = path5.join(resolvedRoot, relAudit);
-    fs3.mkdirSync(path5.dirname(fullAudit), { recursive: true });
-    fs3.writeFileSync(fullAudit, JSON.stringify(report, null, 2) + `
+    const fullAudit = path4.join(resolvedRoot, relAudit);
+    fs4.mkdirSync(path4.dirname(fullAudit), { recursive: true });
+    fs4.writeFileSync(fullAudit, JSON.stringify(report, null, 2) + `
 `, "utf8");
     report.auditReportPath = relAudit;
   }
@@ -2898,79 +2989,21 @@ function validateQaHttpMethod(method, policy) {
   return { ok: true, method: upper };
 }
 var FORBIDDEN_SQL_FUNCTIONS_RE = /\b(pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|setval|nextval|pg_advisory_lock|pg_try_advisory_lock|pg_advisory_xact_lock|lo_create|lo_import|lo_export|lo_unlink|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|dblink|dblink_exec|load_file|sys_exec|sys_eval)\s*\(/i;
-function resolveConfinedRepoPath(targetRoot, candidatePath, label = "path") {
-  if (!candidatePath || !candidatePath.trim() || candidatePath.includes("\x00")) {
-    return { ok: false, error: `Invalid ${label}: empty or contains null byte.` };
-  }
-  const absRoot = path6.resolve(targetRoot);
-  const resolved = path6.resolve(absRoot, candidatePath);
-  if (resolved !== absRoot && !resolved.startsWith(absRoot + path6.sep)) {
-    return {
-      ok: false,
-      error: `Refused ${label} '${redactQaText(candidatePath, 100)}': resolves outside target repository.`
-    };
-  }
-  try {
-    const realRoot = fs4.realpathSync(absRoot);
-    const relFromRoot = path6.relative(absRoot, resolved);
-    if (relFromRoot) {
-      let cur = absRoot;
-      for (const seg of relFromRoot.split(path6.sep).filter(Boolean)) {
-        cur = path6.join(cur, seg);
-        let st = null;
-        try {
-          st = fs4.lstatSync(cur);
-        } catch {
-          st = null;
-        }
-        if (st && st.isSymbolicLink()) {
-          return {
-            ok: false,
-            error: `Refused ${label} '${redactQaText(candidatePath, 100)}': symlink at '${path6.relative(absRoot, cur)}' is forbidden.`
-          };
-        }
-      }
-    }
-    let probePath = resolved;
-    while (true) {
-      try {
-        fs4.lstatSync(probePath);
-        break;
-      } catch {
-        const parent = path6.dirname(probePath);
-        if (parent === probePath)
-          break;
-        probePath = parent;
-      }
-    }
-    if (fs4.existsSync(probePath)) {
-      const realAncestor = fs4.realpathSync(probePath);
-      if (realAncestor !== realRoot && !realAncestor.startsWith(realRoot + path6.sep)) {
-        return {
-          ok: false,
-          error: `Refused ${label} '${redactQaText(candidatePath, 100)}': realpath resolves outside target repository.`
-        };
-      }
-    }
-  } catch {
-    return { ok: false, error: `Unable to verify symlink/realpath containment for ${label}.` };
-  }
-  return { ok: true, absPath: resolved };
-}
+var STANDARD_HURL_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]);
 function auditHurlDirectorySafety(hurlDirAbs, policy) {
   const hurlFiles = [];
   const collect = (cur) => {
-    const stat = fs4.lstatSync(cur);
+    const stat = fs5.lstatSync(cur);
     if (stat.isSymbolicLink()) {
-      throw new Error(`Symlink '${path6.basename(cur)}' is forbidden inside Hurl directory.`);
+      throw new Error(`Symlink '${path5.basename(cur)}' is forbidden inside Hurl directory.`);
     }
     if (stat.isFile()) {
       if (cur.endsWith(".hurl"))
         hurlFiles.push(cur);
       return;
     }
-    for (const e of fs4.readdirSync(cur, { withFileTypes: true })) {
-      const full = path6.join(cur, e.name);
+    for (const e of fs5.readdirSync(cur, { withFileTypes: true })) {
+      const full = path5.join(cur, e.name);
       if (e.isSymbolicLink()) {
         throw new Error(`Symlink '${e.name}' is forbidden inside Hurl directory.`);
       }
@@ -2985,44 +3018,97 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
-  const reqLineRe = /^\s*(GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE|CONNECT|TRACE)\s+(\S+)/i;
-  const redirectOptRe = /^\s*location(?:-trusted)?\s*:\s*true\b/i;
+  const urlReqLineRe = /^([A-Za-z][A-Za-z0-9_-]*)\s+((?:[A-Za-z][A-Za-z0-9+.-]*:\/\/\S+)|(?:\{\{\S+))/;
+  const genericVerbLineRe = /^([A-Z][A-Z0-9_-]{1,23})\s+(\S+)/;
+  const httpRespLineRe = /^HTTP(?:\/[\d.*]+)?\s+(?:\d{3}|\*)/i;
+  const sectionHeaderRe = /^\[[A-Za-z][A-Za-z0-9_-]*\]$/;
+  const redirectOptRe = /^location(?:-trusted)?\s*:\s*(?:true\b|\{\{)/i;
+  const forbiddenOptRe = /^(connect-to|resolve|proxy|unix-socket|output|file-root|netrc-file|cert|key)\s*:/i;
+  const fileBodyRe = /^file\s*,\s*([^;]+);/i;
   for (const file of hurlFiles) {
-    const lines = fs4.readFileSync(file, "utf8").split(/\r?\n/);
+    const lines = fs5.readFileSync(file, "utf8").split(/\r?\n/);
+    let inFence = false;
+    let inSection = false;
     for (const line of lines) {
       const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#"))
+      if (trimmed.startsWith("```")) {
+        inFence = !inFence;
         continue;
+      }
+      if (inFence || !trimmed || trimmed.startsWith("#"))
+        continue;
+      if (sectionHeaderRe.test(trimmed)) {
+        inSection = true;
+        continue;
+      }
       if (redirectOptRe.test(trimmed)) {
         return {
           ok: false,
-          error: `${path6.basename(file)}: Hurl redirect following ('${trimmed}') is forbidden (redirects are not hop-validated by Hurl).`
+          error: `${path5.basename(file)}: Hurl redirect following ('${redactQaText(trimmed, 80)}') is forbidden (redirects are not hop-validated by Hurl).`
         };
       }
-      const m = trimmed.match(reqLineRe);
-      if (!m)
-        continue;
-      const method = m[1].toUpperCase();
-      const rawTarget = m[2];
-      const methodCheck = validateQaHttpMethod(method, {
-        allowMutations: policy.allowMutations,
-        environment: policy.environment
-      });
-      if (!methodCheck.ok) {
-        return { ok: false, error: `${path6.basename(file)}: ${methodCheck.error}` };
-      }
-      if (rawTarget.includes("{{")) {
+      const optMatch = trimmed.match(forbiddenOptRe);
+      if (optMatch) {
         return {
           ok: false,
-          error: `${path6.basename(file)}: dynamic Hurl template URL '${redactQaText(rawTarget, 80)}' cannot be statically verified against host allowlist.`
+          error: `${path5.basename(file)}: Hurl option '${optMatch[1].toLowerCase()}' is forbidden (can bypass host/network/file confinement).`
         };
       }
-      const urlCheck = validateQaTargetUrl(rawTarget, {
-        allowHosts: policy.allowHosts,
-        allowNonLocal: policy.allowNonLocal
-      });
-      if (!urlCheck.ok) {
-        return { ok: false, error: `${path6.basename(file)}: ${urlCheck.error}` };
+      const fileMatch = trimmed.match(fileBodyRe);
+      if (fileMatch) {
+        const refPath = fileMatch[1].trim();
+        if (refPath.includes("..") || refPath.startsWith("/") || refPath.startsWith("~") || /^[A-Za-z]:/.test(refPath)) {
+          return {
+            ok: false,
+            error: `${path5.basename(file)}: Hurl file body reference '${redactQaText(refPath, 80)}' escapes local scope.`
+          };
+        }
+      }
+      if (httpRespLineRe.test(trimmed)) {
+        inSection = false;
+        continue;
+      }
+      const urlMatch = trimmed.match(urlReqLineRe);
+      if (urlMatch) {
+        inSection = false;
+        const method = urlMatch[1].toUpperCase();
+        const rawTarget = urlMatch[2];
+        if (!STANDARD_HURL_HTTP_METHODS.has(method)) {
+          return {
+            ok: false,
+            error: `${path5.basename(file)}: non-standard HTTP method '${method}' is forbidden in Hurl requests.`
+          };
+        }
+        const methodCheck = validateQaHttpMethod(method, {
+          allowMutations: policy.allowMutations,
+          environment: policy.environment
+        });
+        if (!methodCheck.ok) {
+          return { ok: false, error: `${path5.basename(file)}: ${methodCheck.error}` };
+        }
+        if (rawTarget.includes("{{")) {
+          return {
+            ok: false,
+            error: `${path5.basename(file)}: dynamic Hurl template URL '${redactQaText(rawTarget, 80)}' cannot be statically verified against host allowlist.`
+          };
+        }
+        const urlCheck = validateQaTargetUrl(rawTarget, {
+          allowHosts: policy.allowHosts,
+          allowNonLocal: policy.allowNonLocal
+        });
+        if (!urlCheck.ok) {
+          return { ok: false, error: `${path5.basename(file)}: ${urlCheck.error}` };
+        }
+        continue;
+      }
+      if (!inSection) {
+        const verbMatch = trimmed.match(genericVerbLineRe);
+        if (verbMatch && verbMatch[1] !== "HTTP") {
+          return {
+            ok: false,
+            error: `${path5.basename(file)}: non-standard or unverifiable Hurl request line ('${verbMatch[1]}') is forbidden.`
+          };
+        }
       }
     }
   }
@@ -3060,30 +3146,22 @@ async function executeSqlInReadOnlyTransaction(client, engine, sql) {
   if (!check.ok)
     throw new Error(check.error);
   if (engine === "mysql") {
-    if (typeof client.reserve === "function") {
-      const conn = await client.reserve();
-      try {
-        await conn.unsafe("START TRANSACTION READ ONLY");
-        try {
-          const rows = await conn.unsafe(check.normalized);
-          return Array.isArray(rows) ? rows : [];
-        } finally {
-          try {
-            await conn.unsafe("ROLLBACK");
-          } catch {}
-        }
-      } finally {
-        await conn.release();
-      }
+    if (typeof client.reserve !== "function") {
+      throw new Error("MySQL read-only QA requires a pinned connection via client.reserve() so START TRANSACTION READ ONLY, query, and ROLLBACK run on the same session.");
     }
-    await client.unsafe("START TRANSACTION READ ONLY");
+    const conn = await client.reserve();
     try {
-      const rows = await client.unsafe(check.normalized);
-      return Array.isArray(rows) ? rows : [];
-    } finally {
+      await conn.unsafe("START TRANSACTION READ ONLY");
       try {
-        await client.unsafe("ROLLBACK");
-      } catch {}
+        const rows = await conn.unsafe(check.normalized);
+        return Array.isArray(rows) ? rows : [];
+      } finally {
+        try {
+          await conn.unsafe("ROLLBACK");
+        } catch {}
+      }
+    } finally {
+      await conn.release();
     }
   }
   if (typeof client.begin === "function") {
@@ -3130,11 +3208,23 @@ function resolveEnvOnlyDsn(dsnEnv) {
   return { ok: true, dsn: value.trim(), envName };
 }
 function defaultBinaryProbe(targetRoot) {
+  let realRoot = path5.resolve(targetRoot);
+  try {
+    realRoot = fs5.realpathSync(realRoot);
+  } catch {}
   return (name) => {
-    const localBin = path6.join(targetRoot, "node_modules", ".bin", name);
-    if (fs4.existsSync(localBin))
-      return localBin;
-    return Bun.which(name);
+    const found = Bun.which(name);
+    if (!found)
+      return null;
+    try {
+      const realFound = fs5.realpathSync(found);
+      if (realFound === realRoot || realFound.startsWith(realRoot + path5.sep)) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+    return found;
   };
 }
 function listFilesShallow(dir, predicate, maxDepth = 3) {
@@ -3145,7 +3235,7 @@ function listFilesShallow(dir, predicate, maxDepth = 3) {
       return;
     let entries;
     try {
-      entries = fs4.readdirSync(cur, { withFileTypes: true });
+      entries = fs5.readdirSync(cur, { withFileTypes: true });
     } catch {
       return;
     }
@@ -3156,7 +3246,7 @@ function listFilesShallow(dir, predicate, maxDepth = 3) {
       if (entry.isDirectory()) {
         if (skipDirs.has(entry.name))
           continue;
-        walk(path6.join(cur, entry.name), rel, depth + 1);
+        walk(path5.join(cur, entry.name), rel, depth + 1);
       } else if (entry.isFile() && predicate(rel)) {
         results.push(rel);
       }
@@ -3166,11 +3256,11 @@ function listFilesShallow(dir, predicate, maxDepth = 3) {
   return results.sort();
 }
 function detectQaEnvironment(targetRoot, binaryProbe) {
-  const absRoot = path6.resolve(targetRoot);
+  const absRoot = path5.resolve(targetRoot);
   const probe = binaryProbe ?? defaultBinaryProbe(absRoot);
-  const isSddProject = fs4.existsSync(path6.join(absRoot, ".sdd/config.yaml"));
+  const isSddProject = fs5.existsSync(path5.join(absRoot, ".sdd/config.yaml"));
   const configCandidates = ["qa-target.yaml", "qa-target.yml", "qa-target.json", ".sdd/qa-target.yaml"];
-  const config = configCandidates.find((c) => fs4.existsSync(path6.join(absRoot, c)));
+  const config = configCandidates.find((c) => fs5.existsSync(path5.join(absRoot, c)));
   const requirements = listFilesShallow(absRoot, (rel) => {
     const lower = rel.toLowerCase();
     return lower === "prd.md" || lower === "requirements.md" || lower.startsWith("inputs/requirements") || /^\.sdd\/specs\/[^/]+\/spec\.md$/.test(rel);
@@ -3179,15 +3269,15 @@ function detectQaEnvironment(targetRoot, binaryProbe) {
   const odcs = listFilesShallow(absRoot, (rel) => /\.odcs\.ya?ml$/i.test(rel));
   const sqliteDbs = listFilesShallow(absRoot, (rel) => /\.(sqlite|sqlite3|db)$/i.test(rel));
   const duckdbDbs = listFilesShallow(absRoot, (rel) => /\.duckdb$/i.test(rel));
-  const playwrightConfigs = listFilesShallow(absRoot, (rel) => /^playwright\.config\.[cm]?[jt]s$/i.test(path6.basename(rel)));
-  const hurlDirs = listFilesShallow(absRoot, (rel) => /\.hurl$/i.test(rel)).map((f) => path6.dirname(f));
+  const playwrightConfigs = listFilesShallow(absRoot, (rel) => /^playwright\.config\.[cm]?[jt]s$/i.test(path5.basename(rel)));
+  const hurlDirs = listFilesShallow(absRoot, (rel) => /\.hurl$/i.test(rel)).map((f) => path5.dirname(f));
   const uniqueHurlDirs = [...new Set(hurlDirs)];
   const semanticModels = listFilesShallow(absRoot, (rel) => {
-    const base = path6.basename(rel).toLowerCase();
+    const base = path5.basename(rel).toLowerCase();
     return base === "model.bim" || base.endsWith(".tmdl") || /(^|\/)(semantic[_-]?models?|cortex[_-]?semantic|metrics)\.(ya?ml)$/i.test(rel) || /(^|\/)cubes\/[^/]+\.(ya?ml)$/i.test(rel);
   });
   const aiEvals = listFilesShallow(absRoot, (rel) => {
-    const base = path6.basename(rel).toLowerCase();
+    const base = path5.basename(rel).toLowerCase();
     return base === "promptfoo.yaml" || base === "promptfoo.yml" || /(^|\/)evals\/[^/]+\.jsonl$/i.test(rel);
   });
   const externalNames = [
@@ -3210,7 +3300,7 @@ function detectQaEnvironment(targetRoot, binaryProbe) {
     external[name] = found ? { installed: true, path: found } : { installed: false };
   }
   const surfacesAvailable = [];
-  if (playwrightConfigs.length > 0 || fs4.existsSync(path6.join(absRoot, "index.html")) || fs4.existsSync(path6.join(absRoot, "app/index.html"))) {
+  if (playwrightConfigs.length > 0 || fs5.existsSync(path5.join(absRoot, "index.html")) || fs5.existsSync(path5.join(absRoot, "app/index.html"))) {
     surfacesAvailable.push("ui");
   }
   if (openapi.length > 0 || uniqueHurlDirs.length > 0) {
@@ -3257,14 +3347,14 @@ function detectQaEnvironment(targetRoot, binaryProbe) {
   };
 }
 function loadQaTargetConfig(targetRoot, configPath) {
-  const absRoot = path6.resolve(targetRoot);
-  const candidate = configPath ? path6.resolve(absRoot, configPath) : ["qa-target.yaml", "qa-target.yml", "qa-target.json", ".sdd/qa-target.yaml"].map((c) => path6.join(absRoot, c)).find((p) => fs4.existsSync(p));
+  const absRoot = path5.resolve(targetRoot);
+  const candidate = configPath ? path5.resolve(absRoot, configPath) : ["qa-target.yaml", "qa-target.yml", "qa-target.json", ".sdd/qa-target.yaml"].map((c) => path5.join(absRoot, c)).find((p) => fs5.existsSync(p));
   if (!candidate)
     return {};
-  if (!fs4.existsSync(candidate)) {
+  if (!fs5.existsSync(candidate)) {
     throw new Error(`QA config file not found: '${candidate}'`);
   }
-  const text = fs4.readFileSync(candidate, "utf8");
+  const text = fs5.readFileSync(candidate, "utf8");
   const parsed = candidate.endsWith(".json") ? JSON.parse(text) : Bun.YAML.parse(text);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`Invalid QA config in '${candidate}' (expected object).`);
@@ -3360,9 +3450,9 @@ async function executeBoundedHttpRequest(rawUrl, method, state) {
   return { ok: false, failureClass: "redirect_limit", error: "Redirect chain did not resolve" };
 }
 function extractOpenApiGetRoutes(openapiPath) {
-  if (!fs4.existsSync(openapiPath))
+  if (!fs5.existsSync(openapiPath))
     return [];
-  const raw = fs4.readFileSync(openapiPath, "utf8");
+  const raw = fs5.readFileSync(openapiPath, "utf8");
   const doc = openapiPath.endsWith(".json") ? JSON.parse(raw) : Bun.YAML.parse(raw);
   if (!doc || typeof doc !== "object" || !doc.paths || typeof doc.paths !== "object")
     return [];
@@ -3425,7 +3515,7 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
       return { ok: false, skipped: { surface: "data", adapter: "sqlite", reason: dbCheck.error } };
     }
     const dbPath = dbCheck.absPath;
-    if (!fs4.existsSync(dbPath)) {
+    if (!fs5.existsSync(dbPath)) {
       return { ok: false, skipped: { surface: "data", adapter: "sqlite", reason: `SQLite DB not found at '${dataCfg.path}'.` } };
     }
     const db = new Database2(dbPath, { readonly: true });
@@ -3447,6 +3537,16 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
     };
   }
   if (engine === "duckdb") {
+    if (!opts?.allowExternalRunners) {
+      return {
+        ok: false,
+        skipped: {
+          surface: "data",
+          adapter: "duckdb",
+          reason: "External 'duckdb' CLI runner requires operator CLI flag --allow-external-runners."
+        }
+      };
+    }
     const bin = probe("duckdb");
     if (!bin) {
       return {
@@ -3534,7 +3634,7 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
         skipped: {
           surface: "data",
           adapter: "mcp",
-          reason: "MCP command execution from .mcp.json requires explicit opt-in (allow_mcp_exec: true or --allow-mcp-exec)."
+          reason: "MCP command execution from .mcp.json requires operator CLI flag --allow-mcp-exec (repo config cannot self-authorize)."
         }
       };
     }
@@ -3556,9 +3656,9 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
     }
     const mcpConfigPath = mcpCheck.absPath;
     let servers = {};
-    if (fs4.existsSync(mcpConfigPath)) {
+    if (fs5.existsSync(mcpConfigPath)) {
       try {
-        const parsed = JSON.parse(fs4.readFileSync(mcpConfigPath, "utf8"));
+        const parsed = JSON.parse(fs5.readFileSync(mcpConfigPath, "utf8"));
         for (const [k, v] of Object.entries(parsed.mcpServers ?? {})) {
           if (v && typeof v.command === "string") {
             servers[k] = {
@@ -3580,7 +3680,7 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
         skipped: {
           surface: "data",
           adapter: "mcp",
-          reason: `MCP server '${serverName}' not found in '${path6.relative(targetRoot, mcpConfigPath) || ".mcp.json"}'.`
+          reason: `MCP server '${serverName}' not found in '${path5.relative(targetRoot, mcpConfigPath) || ".mcp.json"}'.`
         }
       };
     }
@@ -3617,7 +3717,7 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
   };
 }
 async function runBlackBoxQa(options) {
-  const absRoot = path6.resolve(options.targetRoot);
+  const absRoot = path5.resolve(options.targetRoot);
   const probe = options.binaryProbe ?? defaultBinaryProbe(absRoot);
   const detected = detectQaEnvironment(absRoot, probe);
   const fileCfg = options.configOverride ?? loadQaTargetConfig(absRoot, options.configPath);
@@ -3713,7 +3813,7 @@ async function runBlackBoxQa(options) {
         repro: { kind: "http", summary: `Target URL blocked: ${baseCheck.error}`, url: apiCfg.base_url }
       });
     } else {
-      const openapiFile = apiCfg.openapi ? path6.resolve(absRoot, apiCfg.openapi) : detected.detectedFiles.openapi[0] ? path6.resolve(absRoot, detected.detectedFiles.openapi[0]) : undefined;
+      const openapiFile = apiCfg.openapi ? path5.resolve(absRoot, apiCfg.openapi) : detected.detectedFiles.openapi[0] ? path5.resolve(absRoot, detected.detectedFiles.openapi[0]) : undefined;
       const openApiRoutes = openapiFile ? extractOpenApiGetRoutes(openapiFile) : [];
       const explicitRoutes = apiCfg.routes ?? [];
       const allRoutes = [
@@ -3860,7 +3960,13 @@ async function runBlackBoxQa(options) {
       }
       if (openapiFile && apiCfg.use_schemathesis !== false) {
         const schBin = probe("schemathesis");
-        if (!schBin) {
+        if (!allowExternalRunners) {
+          skippedSurfaces.push({
+            surface: "api",
+            adapter: "schemathesis",
+            reason: "External 'schemathesis' CLI runner requires operator CLI flag --allow-external-runners (built-in Bun OpenAPI route probes still ran)."
+          });
+        } else if (!schBin) {
           skippedSurfaces.push({
             surface: "api",
             adapter: "schemathesis",
@@ -3893,7 +3999,7 @@ async function runBlackBoxQa(options) {
                 repro: {
                   kind: "schemathesis",
                   url: baseCheck.url.toString(),
-                  summary: `schemathesis run '${path6.relative(absRoot, openapiFile)}' --url '${sanitizeQaUrl(baseCheck.url.toString())}' --method GET`
+                  summary: `schemathesis run '${path5.relative(absRoot, openapiFile)}' --url '${sanitizeQaUrl(baseCheck.url.toString())}' --method GET`
                 },
                 evidence: [redactQaText(out, 260)]
               }
@@ -3932,7 +4038,7 @@ async function runBlackBoxQa(options) {
             adapter: "hurl",
             reason: "External 'hurl' not found on PATH; skipped Hurl scenario directory."
           });
-        } else if (fs4.existsSync(hurlConfined.absPath)) {
+        } else if (fs5.existsSync(hurlConfined.absPath)) {
           const hurlSafety = auditHurlDirectorySafety(hurlConfined.absPath, {
             allowHosts,
             allowNonLocal: Boolean(options.allowNonLocal),
@@ -4159,13 +4265,15 @@ async function runBlackBoxQa(options) {
             adapter: "playwright",
             reason: "Playwright execution runs trusted test code and requires operator CLI flag --allow-external-runners AND environment: local|disposable (repo config cannot self-authorize)."
           });
-        } else if (fs4.existsSync(specConfined.absPath)) {
+        } else if (fs5.existsSync(specConfined.absPath)) {
           const finding = await runWithReproConfirmation(minReproRuns, async () => {
             const proc = Bun.spawnSync([pwBin, "test", specConfined.absPath, "--reporter=line"], {
               cwd: absRoot,
               env: buildMinimalSubprocessEnv({
                 QA_BASE_URL: uiBaseCheck.url.toString(),
-                QA_ALLOWED_HOSTS: ["127.0.0.1", "localhost", "::1", ...allowHosts].join(","),
+                QA_ALLOWED_HOSTS: [
+                  ...new Set(["127.0.0.1", "localhost", "::1", ...options.allowNonLocal ? allowHosts : []])
+                ].join(","),
                 QA_ALLOW_MUTATIONS: allowMutations ? "true" : "false"
               }),
               stdout: "pipe",
@@ -4208,7 +4316,8 @@ async function runBlackBoxQa(options) {
     if (dataCfg && (dataCfg.path || dataCfg.dsn_env || dataCfg.mcp_server || dataCfg.odcs)) {
       surfacesEvaluated.push("data");
       const adapterRes = await createReadOnlyDataAdapter(absRoot, dataCfg, probe, {
-        allowMcpExec
+        allowMcpExec,
+        allowExternalRunners
       });
       if (!adapterRes.ok) {
         skippedSurfaces.push(adapterRes.skipped);
@@ -4218,7 +4327,7 @@ async function runBlackBoxQa(options) {
         if (dataCfg.odcs && adapter.engine === "sqlite" && dataCfg.path) {
           const odcsCheck = resolveConfinedRepoPath(absRoot, dataCfg.odcs, "surfaces.data.odcs");
           const dbCheck = resolveConfinedRepoPath(absRoot, dataCfg.path, "surfaces.data.path");
-          if (odcsCheck.ok && dbCheck.ok && fs4.existsSync(odcsCheck.absPath)) {
+          if (odcsCheck.ok && dbCheck.ok && fs5.existsSync(odcsCheck.absPath)) {
             const recon = reconcileOdcsContractAgainstSqlite(absRoot, odcsCheck.absPath, {
               dbPath: dbCheck.absPath,
               writeAudit: false
@@ -4371,6 +4480,7 @@ async function runBlackBoxQa(options) {
         minReproRuns,
         maxDurationMs: budgets.maxDurationMs,
         allowMcpExec,
+        allowExternalRunners,
         binaryProbe: probe,
         validateUrl: (rawUrl) => validateQaTargetUrl(rawUrl, { allowHosts, allowNonLocal: Boolean(options.allowNonLocal) }),
         fetchGet: async (url) => {
@@ -4390,6 +4500,7 @@ async function runBlackBoxQa(options) {
         targetRoot: absRoot,
         environment,
         config: aiCfg,
+        allowLiveAiPost: allowMutations,
         allowExternalEvals,
         minReproRuns,
         maxDurationMs: budgets.maxDurationMs,
@@ -4430,40 +4541,46 @@ async function runBlackBoxQa(options) {
   let mdPath;
   if (options.writeReports !== false) {
     const defaultDir = detected.isSddProject ? ".sdd/audit/qa" : ".qa-reports";
-    const outDirCheck = resolveConfinedRepoPath(absRoot, options.outDir ?? fileCfg.output?.dir ?? defaultDir, "output.dir");
-    if (!outDirCheck.ok) {
-      throw new Error(outDirCheck.error);
+    const reportRootCheck = resolveConfinedRepoPath(absRoot, options.outDir ?? defaultDir, options.outDir ? "--out" : "output.dir");
+    if (!reportRootCheck.ok) {
+      throw new Error(reportRootCheck.error);
     }
-    const jsonCheck = fileCfg.output?.json_path ? resolveConfinedRepoPath(absRoot, fileCfg.output.json_path, "output.json_path") : resolveConfinedRepoPath(absRoot, path6.join(outDirCheck.absPath, "qa-findings.json"), "output.json_path");
-    if (!jsonCheck.ok) {
-      throw new Error(jsonCheck.error);
-    }
-    const mdCheck = fileCfg.output?.md_path ? resolveConfinedRepoPath(absRoot, fileCfg.output.md_path, "output.md_path") : resolveConfinedRepoPath(absRoot, path6.join(outDirCheck.absPath, "qa-findings.md"), "output.md_path");
-    if (!mdCheck.ok) {
-      throw new Error(mdCheck.error);
-    }
-    jsonPath = jsonCheck.absPath;
-    mdPath = mdCheck.absPath;
-    fs4.mkdirSync(path6.dirname(jsonPath), { recursive: true });
-    fs4.mkdirSync(path6.dirname(mdPath), { recursive: true });
+    const reportRootAbs = reportRootCheck.absPath;
+    const reportRootRel = path5.relative(absRoot, reportRootAbs) || ".";
+    const confineToReportRoot = (candidate, label) => {
+      const repoCheck = resolveConfinedRepoPath(absRoot, candidate, label);
+      if (!repoCheck.ok) {
+        throw new Error(repoCheck.error);
+      }
+      if (repoCheck.absPath !== reportRootAbs && !repoCheck.absPath.startsWith(reportRootAbs + path5.sep)) {
+        throw new Error(`Refused ${label} '${redactQaText(candidate, 100)}': config output path must stay inside report directory '${reportRootRel}' (cannot overwrite repository source/config files).`);
+      }
+      return repoCheck.absPath;
+    };
+    const effectiveOutDir = !options.outDir && fileCfg.output?.dir ? confineToReportRoot(fileCfg.output.dir, "output.dir") : reportRootAbs;
+    jsonPath = fileCfg.output?.json_path ? confineToReportRoot(fileCfg.output.json_path, "output.json_path") : confineToReportRoot(path5.join(effectiveOutDir, "qa-findings.json"), "output.json_path");
+    mdPath = fileCfg.output?.md_path ? confineToReportRoot(fileCfg.output.md_path, "output.md_path") : confineToReportRoot(path5.join(effectiveOutDir, "qa-findings.md"), "output.md_path");
+    fs5.mkdirSync(reportRootAbs, { recursive: true });
+    fs5.mkdirSync(path5.dirname(jsonPath), { recursive: true });
+    fs5.mkdirSync(path5.dirname(mdPath), { recursive: true });
+    const reportRootReal = fs5.realpathSync(reportRootAbs);
     for (const targetFile of [jsonPath, mdPath]) {
-      const parentReal = fs4.realpathSync(path6.dirname(targetFile));
-      const rootReal = fs4.realpathSync(absRoot);
-      if (parentReal !== rootReal && !parentReal.startsWith(rootReal + path6.sep)) {
-        throw new Error(`Refused report write: parent directory resolves outside target repository.`);
+      const parentReal = fs5.realpathSync(path5.dirname(targetFile));
+      if (parentReal !== reportRootReal && !parentReal.startsWith(reportRootReal + path5.sep)) {
+        throw new Error(`Refused report write: parent directory resolves outside report directory '${reportRootRel}'.`);
       }
       try {
-        if (fs4.lstatSync(targetFile).isSymbolicLink()) {
-          throw new Error(`Refused report write: target '${path6.basename(targetFile)}' is a symlink.`);
+        if (fs5.lstatSync(targetFile).isSymbolicLink()) {
+          throw new Error(`Refused report write: target '${path5.basename(targetFile)}' is a symlink.`);
         }
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("Refused report write:"))
           throw err;
       }
     }
-    fs4.writeFileSync(jsonPath, JSON.stringify(report, null, 2) + `
+    fs5.writeFileSync(jsonPath, JSON.stringify(report, null, 2) + `
 `, "utf8");
-    fs4.writeFileSync(mdPath, renderQaFindingsMarkdown(report) + `
+    fs5.writeFileSync(mdPath, renderQaFindingsMarkdown(report) + `
 `, "utf8");
   }
   return { report, jsonPath, mdPath };
@@ -4498,12 +4615,12 @@ function parseQaArgs(argv) {
   return { positionals, flags };
 }
 async function runQaCli(argv, opts = {}) {
-  const rawCwd = opts.cwd ? path7.resolve(opts.cwd) : process.cwd();
+  const rawCwd = opts.cwd ? path6.resolve(opts.cwd) : process.cwd();
   const programLabel = opts.programLabel ?? "bun scripts/qa.js";
   const { positionals, flags } = parseQaArgs(argv);
   const qaAction = positionals[0] ?? "detect";
   const rootFlag = typeof flags.root === "string" ? flags.root : undefined;
-  const qaRoot = rootFlag ? path7.resolve(rawCwd, rootFlag) : rawCwd;
+  const qaRoot = rootFlag ? path6.resolve(rawCwd, rootFlag) : rawCwd;
   if (flags.help || qaAction === "help" || qaAction === "-h") {
     console.log(`Usage: ${programLabel} <detect|run|mcp> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-external-evals] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`);
     return 0;
@@ -4527,10 +4644,10 @@ async function runQaCli(argv, opts = {}) {
     return 0;
   }
   if (qaAction === "mcp") {
-    const reportPath = typeof flags.report === "string" ? path7.resolve(qaRoot, flags.report) : fs5.existsSync(path7.join(qaRoot, ".sdd/audit/qa/qa-findings.json")) ? path7.join(qaRoot, ".sdd/audit/qa/qa-findings.json") : path7.join(qaRoot, ".qa-reports/qa-findings.json");
-    const defaultSiblingMcp = path7.resolve(import.meta.dir, "qa-findings-mcp.js");
+    const reportPath = typeof flags.report === "string" ? path6.resolve(qaRoot, flags.report) : fs6.existsSync(path6.join(qaRoot, ".sdd/audit/qa/qa-findings.json")) ? path6.join(qaRoot, ".sdd/audit/qa/qa-findings.json") : path6.join(qaRoot, ".qa-reports/qa-findings.json");
+    const defaultSiblingMcp = path6.resolve(import.meta.dir, "qa-findings-mcp.js");
     const mcpScript = opts.mcpScriptPath ?? defaultSiblingMcp;
-    if (!fs5.existsSync(mcpScript)) {
+    if (!fs6.existsSync(mcpScript)) {
       console.error(`QA findings MCP script not found at '${mcpScript}'.`);
       return 1;
     }

@@ -8,6 +8,7 @@ import {
   redactQaText,
   redactSensitiveObject,
   renderQaFindingsMarkdown,
+  resolveConfinedRepoPath,
   sanitizeQaUrl,
   type QaEnvironment,
   type QaFindingInput,
@@ -16,6 +17,7 @@ import {
   type QaSkippedSurface,
   type QaSurface,
 } from "./qa-findings.ts";
+export { resolveConfinedRepoPath };
 import { runSemanticQaSurface, type QaSemanticConfig } from "./qa-semantic.ts";
 import { scanContentForSecrets } from "./secret-scanner.ts";
 import { reconcileOdcsContractAgainstSqlite } from "./typed-reconciler.ts";
@@ -209,80 +211,14 @@ export function validateQaHttpMethod(
 const FORBIDDEN_SQL_FUNCTIONS_RE =
   /\b(pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|setval|nextval|pg_advisory_lock|pg_try_advisory_lock|pg_advisory_xact_lock|lo_create|lo_import|lo_export|lo_unlink|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|dblink|dblink_exec|load_file|sys_exec|sys_eval)\s*\(/i;
 
-/**
- * Resolves a path strictly inside `targetRoot`, defending against `..` traversal,
- * directory symlinks, AND dangling symlinks at the target path itself (`lstatSync` on every segment
- * + `realpathSync` on the deepest existing parent).
- */
-export function resolveConfinedRepoPath(
-  targetRoot: string,
-  candidatePath: string,
-  label = "path",
-): { ok: true; absPath: string } | { ok: false; error: string } {
-  if (!candidatePath || !candidatePath.trim() || candidatePath.includes("\0")) {
-    return { ok: false, error: `Invalid ${label}: empty or contains null byte.` };
-  }
-  const absRoot = path.resolve(targetRoot);
-  const resolved = path.resolve(absRoot, candidatePath);
-  if (resolved !== absRoot && !resolved.startsWith(absRoot + path.sep)) {
-    return {
-      ok: false,
-      error: `Refused ${label} '${redactQaText(candidatePath, 100)}': resolves outside target repository.`,
-    };
-  }
-  try {
-    const realRoot = fs.realpathSync(absRoot);
-    // Walk EVERY segment from absRoot -> resolved using lstatSync (detects dangling symlinks too!)
-    const relFromRoot = path.relative(absRoot, resolved);
-    if (relFromRoot) {
-      let cur = absRoot;
-      for (const seg of relFromRoot.split(path.sep).filter(Boolean)) {
-        cur = path.join(cur, seg);
-        let st: fs.Stats | null = null;
-        try {
-          st = fs.lstatSync(cur);
-        } catch {
-          st = null;
-        }
-        if (st && st.isSymbolicLink()) {
-          return {
-            ok: false,
-            error: `Refused ${label} '${redactQaText(candidatePath, 100)}': symlink at '${path.relative(absRoot, cur)}' is forbidden.`,
-          };
-        }
-      }
-    }
-    // Also verify realpath of the deepest existing parent/ancestor stays inside realRoot
-    let probePath = resolved;
-    while (true) {
-      try {
-        fs.lstatSync(probePath);
-        break;
-      } catch {
-        const parent = path.dirname(probePath);
-        if (parent === probePath) break;
-        probePath = parent;
-      }
-    }
-    if (fs.existsSync(probePath)) {
-      const realAncestor = fs.realpathSync(probePath);
-      if (realAncestor !== realRoot && !realAncestor.startsWith(realRoot + path.sep)) {
-        return {
-          ok: false,
-          error: `Refused ${label} '${redactQaText(candidatePath, 100)}': realpath resolves outside target repository.`,
-        };
-      }
-    }
-  } catch {
-    return { ok: false, error: `Unable to verify symlink/realpath containment for ${label}.` };
-  }
-  return { ok: true, absPath: resolved };
-}
+const STANDARD_HURL_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]);
 
 /**
  * Defense-in-depth static pre-scan of `.hurl` files before spawning `hurl --test --max-redirs 0`.
- * Rejects unresolved template hosts (`{{...}}`), non-allowlisted URLs, redirect-following options
- * (`location: true` / `location-trusted: true`), and mutating verbs when `allowMutations` is false.
+ * Rejects unresolved template hosts (`{{...}}`), non-allowlisted URLs, non-standard HTTP methods,
+ * redirect-following options (`location: true` / `location-trusted: true`), network/file-override
+ * options (`connect-to`, `resolve`, `proxy`, `unix-socket`, `output`, `file-root`, `netrc-file`, `cert`, `key`),
+ * escaping `file,...;` references, and mutating verbs when `allowMutations` is false.
  * Always paired with operator-only `--allow-external-runners` opt-in.
  */
 export function auditHurlDirectorySafety(
@@ -313,43 +249,104 @@ export function auditHurlDirectorySafety(
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
-  const reqLineRe = /^\s*(GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE|CONNECT|TRACE)\s+(\S+)/i;
-  const redirectOptRe = /^\s*location(?:-trusted)?\s*:\s*true\b/i;
+  const urlReqLineRe = /^([A-Za-z][A-Za-z0-9_-]*)\s+((?:[A-Za-z][A-Za-z0-9+.-]*:\/\/\S+)|(?:\{\{\S+))/;
+  const genericVerbLineRe = /^([A-Z][A-Z0-9_-]{1,23})\s+(\S+)/;
+  const httpRespLineRe = /^HTTP(?:\/[\d.*]+)?\s+(?:\d{3}|\*)/i;
+  const sectionHeaderRe = /^\[[A-Za-z][A-Za-z0-9_-]*\]$/;
+  const redirectOptRe = /^location(?:-trusted)?\s*:\s*(?:true\b|\{\{)/i;
+  const forbiddenOptRe = /^(connect-to|resolve|proxy|unix-socket|output|file-root|netrc-file|cert|key)\s*:/i;
+  const fileBodyRe = /^file\s*,\s*([^;]+);/i;
 
   for (const file of hurlFiles) {
     const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+    let inFence = false;
+    let inSection = false;
     for (const line of lines) {
       const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (trimmed.startsWith("```")) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence || !trimmed || trimmed.startsWith("#")) continue;
+
+      if (sectionHeaderRe.test(trimmed)) {
+        inSection = true;
+        continue;
+      }
+
       if (redirectOptRe.test(trimmed)) {
         return {
           ok: false,
-          error: `${path.basename(file)}: Hurl redirect following ('${trimmed}') is forbidden (redirects are not hop-validated by Hurl).`,
+          error: `${path.basename(file)}: Hurl redirect following ('${redactQaText(trimmed, 80)}') is forbidden (redirects are not hop-validated by Hurl).`,
         };
       }
-      const m = trimmed.match(reqLineRe);
-      if (!m) continue;
-      const method = m[1].toUpperCase();
-      const rawTarget = m[2];
-      const methodCheck = validateQaHttpMethod(method, {
-        allowMutations: policy.allowMutations,
-        environment: policy.environment,
-      });
-      if (!methodCheck.ok) {
-        return { ok: false, error: `${path.basename(file)}: ${methodCheck.error}` };
-      }
-      if (rawTarget.includes("{{")) {
+
+      const optMatch = trimmed.match(forbiddenOptRe);
+      if (optMatch) {
         return {
           ok: false,
-          error: `${path.basename(file)}: dynamic Hurl template URL '${redactQaText(rawTarget, 80)}' cannot be statically verified against host allowlist.`,
+          error: `${path.basename(file)}: Hurl option '${optMatch[1].toLowerCase()}' is forbidden (can bypass host/network/file confinement).`,
         };
       }
-      const urlCheck = validateQaTargetUrl(rawTarget, {
-        allowHosts: policy.allowHosts,
-        allowNonLocal: policy.allowNonLocal,
-      });
-      if (!urlCheck.ok) {
-        return { ok: false, error: `${path.basename(file)}: ${urlCheck.error}` };
+
+      const fileMatch = trimmed.match(fileBodyRe);
+      if (fileMatch) {
+        const refPath = fileMatch[1].trim();
+        if (refPath.includes("..") || refPath.startsWith("/") || refPath.startsWith("~") || /^[A-Za-z]:/.test(refPath)) {
+          return {
+            ok: false,
+            error: `${path.basename(file)}: Hurl file body reference '${redactQaText(refPath, 80)}' escapes local scope.`,
+          };
+        }
+      }
+
+      if (httpRespLineRe.test(trimmed)) {
+        inSection = false;
+        continue;
+      }
+
+      const urlMatch = trimmed.match(urlReqLineRe);
+      if (urlMatch) {
+        inSection = false;
+        const method = urlMatch[1].toUpperCase();
+        const rawTarget = urlMatch[2];
+        if (!STANDARD_HURL_HTTP_METHODS.has(method)) {
+          return {
+            ok: false,
+            error: `${path.basename(file)}: non-standard HTTP method '${method}' is forbidden in Hurl requests.`,
+          };
+        }
+        const methodCheck = validateQaHttpMethod(method, {
+          allowMutations: policy.allowMutations,
+          environment: policy.environment,
+        });
+        if (!methodCheck.ok) {
+          return { ok: false, error: `${path.basename(file)}: ${methodCheck.error}` };
+        }
+        if (rawTarget.includes("{{")) {
+          return {
+            ok: false,
+            error: `${path.basename(file)}: dynamic Hurl template URL '${redactQaText(rawTarget, 80)}' cannot be statically verified against host allowlist.`,
+          };
+        }
+        const urlCheck = validateQaTargetUrl(rawTarget, {
+          allowHosts: policy.allowHosts,
+          allowNonLocal: policy.allowNonLocal,
+        });
+        if (!urlCheck.ok) {
+          return { ok: false, error: `${path.basename(file)}: ${urlCheck.error}` };
+        }
+        continue;
+      }
+
+      if (!inSection) {
+        const verbMatch = trimmed.match(genericVerbLineRe);
+        if (verbMatch && verbMatch[1] !== "HTTP") {
+          return {
+            ok: false,
+            error: `${path.basename(file)}: non-standard or unverifiable Hurl request line ('${verbMatch[1]}') is forbidden.`,
+          };
+        }
       }
     }
   }
@@ -414,35 +411,28 @@ export async function executeSqlInReadOnlyTransaction(
   if (!check.ok) throw new Error(check.error);
 
   if (engine === "mysql") {
-    // MySQL forbids `SET TRANSACTION READ ONLY` after a transaction has started; MUST use `START TRANSACTION READ ONLY`.
-    if (typeof client.reserve === "function") {
-      const conn = await client.reserve();
-      try {
-        await conn.unsafe("START TRANSACTION READ ONLY");
-        try {
-          const rows = await conn.unsafe(check.normalized);
-          return Array.isArray(rows) ? rows : [];
-        } finally {
-          try {
-            await conn.unsafe("ROLLBACK");
-          } catch {
-            // Ignore rollback errors if connection already aborted
-          }
-        }
-      } finally {
-        await conn.release();
-      }
+    // MySQL forbids `SET TRANSACTION READ ONLY` after a transaction has started AND pooled clients
+    // require a reserved/pinned session so START TRANSACTION READ ONLY, query, and ROLLBACK share one connection.
+    if (typeof client.reserve !== "function") {
+      throw new Error(
+        "MySQL read-only QA requires a pinned connection via client.reserve() so START TRANSACTION READ ONLY, query, and ROLLBACK run on the same session.",
+      );
     }
-    await client.unsafe("START TRANSACTION READ ONLY");
+    const conn = await client.reserve();
     try {
-      const rows = await client.unsafe(check.normalized);
-      return Array.isArray(rows) ? rows : [];
-    } finally {
+      await conn.unsafe("START TRANSACTION READ ONLY");
       try {
-        await client.unsafe("ROLLBACK");
-      } catch {
-        // Ignore rollback errors if connection already aborted
+        const rows = await conn.unsafe(check.normalized);
+        return Array.isArray(rows) ? rows : [];
+      } finally {
+        try {
+          await conn.unsafe("ROLLBACK");
+        } catch {
+          // Ignore rollback errors if connection already aborted
+        }
       }
+    } finally {
+      await conn.release();
     }
   }
 
@@ -495,11 +485,29 @@ export function resolveEnvOnlyDsn(dsnEnv: string): { ok: true; dsn: string; envN
   return { ok: true, dsn: value.trim(), envName };
 }
 
-function defaultBinaryProbe(targetRoot: string): (name: string) => string | null {
+/**
+ * Resolves external binaries ONLY from system `PATH`, explicitly refusing any binary inside
+ * the untrusted target repository (including `node_modules/.bin/*` or relative `.` PATH entries).
+ */
+export function defaultBinaryProbe(targetRoot: string): (name: string) => string | null {
+  let realRoot = path.resolve(targetRoot);
+  try {
+    realRoot = fs.realpathSync(realRoot);
+  } catch {
+    // Fallback to lexical path if targetRoot doesn't exist yet
+  }
   return (name: string) => {
-    const localBin = path.join(targetRoot, "node_modules", ".bin", name);
-    if (fs.existsSync(localBin)) return localBin;
-    return Bun.which(name);
+    const found = Bun.which(name);
+    if (!found) return null;
+    try {
+      const realFound = fs.realpathSync(found);
+      if (realFound === realRoot || realFound.startsWith(realRoot + path.sep)) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+    return found;
   };
 }
 
@@ -890,7 +898,7 @@ async function createReadOnlyDataAdapter(
   targetRoot: string,
   dataCfg: NonNullable<NonNullable<QaTargetConfig["surfaces"]>["data"]>,
   probe: (name: string) => string | null,
-  opts?: { allowMcpExec?: boolean },
+  opts?: { allowMcpExec?: boolean; allowExternalRunners?: boolean },
 ): Promise<{ ok: true; adapter: QaReadOnlyDataAdapter } | { ok: false; skipped: QaSkippedSurface }> {
   const engine = dataCfg.engine ?? "sqlite";
 
@@ -925,6 +933,16 @@ async function createReadOnlyDataAdapter(
   }
 
   if (engine === "duckdb") {
+    if (!opts?.allowExternalRunners) {
+      return {
+        ok: false,
+        skipped: {
+          surface: "data",
+          adapter: "duckdb",
+          reason: "External 'duckdb' CLI runner requires operator CLI flag --allow-external-runners.",
+        },
+      };
+    }
     const bin = probe("duckdb");
     if (!bin) {
       return {
@@ -1016,7 +1034,8 @@ async function createReadOnlyDataAdapter(
         skipped: {
           surface: "data",
           adapter: "mcp",
-          reason: "MCP command execution from .mcp.json requires explicit opt-in (allow_mcp_exec: true or --allow-mcp-exec).",
+          reason:
+            "MCP command execution from .mcp.json requires operator CLI flag --allow-mcp-exec (repo config cannot self-authorize).",
         },
       };
     }
@@ -1383,10 +1402,17 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         if (finding) rawFindings.push(finding);
       }
 
-      // Optional external tool: Schemathesis (when OpenAPI present & schemathesis on PATH)
+      // Optional external tool: Schemathesis (requires operator CLI --allow-external-runners + PATH binary)
       if (openapiFile && apiCfg.use_schemathesis !== false) {
         const schBin = probe("schemathesis");
-        if (!schBin) {
+        if (!allowExternalRunners) {
+          skippedSurfaces.push({
+            surface: "api",
+            adapter: "schemathesis",
+            reason:
+              "External 'schemathesis' CLI runner requires operator CLI flag --allow-external-runners (built-in Bun OpenAPI route probes still ran).",
+          });
+        } else if (!schBin) {
           skippedSurfaces.push({
             surface: "api",
             adapter: "schemathesis",
@@ -1701,7 +1727,9 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
               cwd: absRoot,
               env: buildMinimalSubprocessEnv({
                 QA_BASE_URL: uiBaseCheck.url.toString(),
-                QA_ALLOWED_HOSTS: ["127.0.0.1", "localhost", "::1", ...allowHosts].join(","),
+                QA_ALLOWED_HOSTS: [
+                  ...new Set(["127.0.0.1", "localhost", "::1", ...(options.allowNonLocal ? allowHosts : [])]),
+                ].join(","),
                 QA_ALLOW_MUTATIONS: allowMutations ? "true" : "false",
               }),
               stdout: "pipe",
@@ -1747,6 +1775,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
       surfacesEvaluated.push("data");
       const adapterRes = await createReadOnlyDataAdapter(absRoot, dataCfg, probe, {
         allowMcpExec,
+        allowExternalRunners,
       });
       if (!adapterRes.ok) {
         skippedSurfaces.push(adapterRes.skipped);
@@ -1922,6 +1951,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         minReproRuns,
         maxDurationMs: budgets.maxDurationMs,
         allowMcpExec,
+        allowExternalRunners,
         binaryProbe: probe,
         validateUrl: (rawUrl) =>
           validateQaTargetUrl(rawUrl, { allowHosts, allowNonLocal: Boolean(options.allowNonLocal) }),
@@ -1954,6 +1984,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         targetRoot: absRoot,
         environment,
         config: aiCfg,
+        allowLiveAiPost: allowMutations,
         allowExternalEvals,
         minReproRuns,
         maxDurationMs: budgets.maxDurationMs,
@@ -1997,32 +2028,54 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
   let mdPath: string | undefined;
   if (options.writeReports !== false) {
     const defaultDir = detected.isSddProject ? ".sdd/audit/qa" : ".qa-reports";
-    const outDirCheck = resolveConfinedRepoPath(absRoot, options.outDir ?? fileCfg.output?.dir ?? defaultDir, "output.dir");
-    if (!outDirCheck.ok) {
-      throw new Error(outDirCheck.error);
+    const reportRootCheck = resolveConfinedRepoPath(
+      absRoot,
+      options.outDir ?? defaultDir,
+      options.outDir ? "--out" : "output.dir",
+    );
+    if (!reportRootCheck.ok) {
+      throw new Error(reportRootCheck.error);
     }
-    const jsonCheck = fileCfg.output?.json_path
-      ? resolveConfinedRepoPath(absRoot, fileCfg.output.json_path, "output.json_path")
-      : resolveConfinedRepoPath(absRoot, path.join(outDirCheck.absPath, "qa-findings.json"), "output.json_path");
-    if (!jsonCheck.ok) {
-      throw new Error(jsonCheck.error);
-    }
-    const mdCheck = fileCfg.output?.md_path
-      ? resolveConfinedRepoPath(absRoot, fileCfg.output.md_path, "output.md_path")
-      : resolveConfinedRepoPath(absRoot, path.join(outDirCheck.absPath, "qa-findings.md"), "output.md_path");
-    if (!mdCheck.ok) {
-      throw new Error(mdCheck.error);
-    }
-    jsonPath = jsonCheck.absPath;
-    mdPath = mdCheck.absPath;
+    const reportRootAbs = reportRootCheck.absPath;
+    const reportRootRel = path.relative(absRoot, reportRootAbs) || ".";
+
+    const confineToReportRoot = (candidate: string, label: string): string => {
+      // First enforce repo-root + symlink confinement (preserving clear repo-escape & symlink errors)
+      const repoCheck = resolveConfinedRepoPath(absRoot, candidate, label);
+      if (!repoCheck.ok) {
+        throw new Error(repoCheck.error);
+      }
+      // Second enforce report-directory confinement so untrusted repo config can NEVER overwrite source/config files
+      if (repoCheck.absPath !== reportRootAbs && !repoCheck.absPath.startsWith(reportRootAbs + path.sep)) {
+        throw new Error(
+          `Refused ${label} '${redactQaText(candidate, 100)}': config output path must stay inside report directory '${reportRootRel}' (cannot overwrite repository source/config files).`,
+        );
+      }
+      return repoCheck.absPath;
+    };
+
+    // If operator passed `--out`, ignore repo `output.dir`; otherwise confine repo `output.dir` inside the default report root
+    const effectiveOutDir =
+      !options.outDir && fileCfg.output?.dir
+        ? confineToReportRoot(fileCfg.output.dir, "output.dir")
+        : reportRootAbs;
+
+    jsonPath = fileCfg.output?.json_path
+      ? confineToReportRoot(fileCfg.output.json_path, "output.json_path")
+      : confineToReportRoot(path.join(effectiveOutDir, "qa-findings.json"), "output.json_path");
+    mdPath = fileCfg.output?.md_path
+      ? confineToReportRoot(fileCfg.output.md_path, "output.md_path")
+      : confineToReportRoot(path.join(effectiveOutDir, "qa-findings.md"), "output.md_path");
+
+    fs.mkdirSync(reportRootAbs, { recursive: true });
     fs.mkdirSync(path.dirname(jsonPath), { recursive: true });
     fs.mkdirSync(path.dirname(mdPath), { recursive: true });
-    // Re-verify parent realpath + non-symlink leaf right before writing (prevents symlink/dangling-symlink writes)
+    // Re-verify parent realpath stays inside report root + leaf is not a symlink right before writing
+    const reportRootReal = fs.realpathSync(reportRootAbs);
     for (const targetFile of [jsonPath, mdPath]) {
       const parentReal = fs.realpathSync(path.dirname(targetFile));
-      const rootReal = fs.realpathSync(absRoot);
-      if (parentReal !== rootReal && !parentReal.startsWith(rootReal + path.sep)) {
-        throw new Error(`Refused report write: parent directory resolves outside target repository.`);
+      if (parentReal !== reportRootReal && !parentReal.startsWith(reportRootReal + path.sep)) {
+        throw new Error(`Refused report write: parent directory resolves outside report directory '${reportRootRel}'.`);
       }
       try {
         if (fs.lstatSync(targetFile).isSymbolicLink()) {

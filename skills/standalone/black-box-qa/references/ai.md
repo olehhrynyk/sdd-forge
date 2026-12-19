@@ -6,7 +6,7 @@ Load this reference when the target repository deploys an LLM application, RAG p
 
 | Environment | Live HTTP `POST` Inference | Offline Imported JSONL (`import_results_jsonl`) | Opt-In External Suites (`promptfoo` / `pytest`) |
 |---|---|---|---|
-| **`local` / `disposable`** | Allowed (loopback default; SSRF redirect-revalidated; request & time capped) | Allowed | Allowed only with operator CLI `--allow-external-evals` (never honored from repo `qa-target.yaml`) + fixed argv inside target root |
+| **`local` / `disposable`** | Allowed **only** with operator CLI `--allow-mutations --env local\|disposable` (loopback default; SSRF redirect-revalidated; request & time capped) | Allowed (read-only, zero opt-in) | Allowed only with operator CLI `--allow-external-evals` (never honored from repo `qa-target.yaml`) + fixed argv inside target root |
 | **`staging` / `production`** | **FORBIDDEN** (mechanically blocked) | **Recommended** (records SHA-256 provenance digest) | **FORBIDDEN** |
 
 Ordinary `surfaces.api` `POST` mutation rules remain unchanged.

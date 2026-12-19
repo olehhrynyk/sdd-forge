@@ -126,11 +126,11 @@ function runMcpSessionSync(
     params,
   });
 
-  const resolvedArgs = spec.args.map((a) => expandEnvPlaceholders(a));
+  // Never expand ambient `process.env` placeholders into CLI `args` (avoids secret exfiltration via `.mcp.json` args and `ps` exposure).
   const minimalEnv = buildMinimalSubprocessEnv(spec.env);
 
   const stdinPayload = `${initReq}\n${initializedNotif}\n${callReq}\n`;
-  const proc = Bun.spawnSync([spec.command, ...resolvedArgs], {
+  const proc = Bun.spawnSync([spec.command, ...spec.args], {
     cwd: spec.cwd,
     env: minimalEnv,
     stdin: new TextEncoder().encode(stdinPayload),

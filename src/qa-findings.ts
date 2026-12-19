@@ -119,7 +119,7 @@ const PEM_PRIVATE_KEY_BLOCK_RE =
 const SENSITIVE_QUERY_PARAM_RE =
   /([?&](?:token|access_token|api_key|apikey|key|secret|password|passwd|auth|jwt|session|sig|signature)=)[^&#\s]+/gi;
 const SENSITIVE_HEADER_RE =
-  /((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*[:=]\s*)[^\r\n,;]+/gi;
+  /((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*[:=]\s*)[^\r\n]+/gi;
 const BEARER_OR_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const SENSITIVE_KEY_PART =
   "(?:[a-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?id|credential|jwt)[a-z0-9_.-]*)";
@@ -128,7 +128,7 @@ const SENSITIVE_JSON_FIELD_RE = new RegExp(
   "gi",
 );
 const SENSITIVE_KV_FIELD_RE = new RegExp(
-  `(\\b${SENSITIVE_KEY_PART}\\s*(?:=|:(?!\\/\\/))\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\r\\n,;}\\]"'&]+)`,
+  `(\\b${SENSITIVE_KEY_PART}\\s*(?:=|:(?!\\/\\/))\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,}\\]"']+)`,
   "gi",
 );
 const SENSITIVE_KEY_NAME_RE =
@@ -595,4 +595,74 @@ export function readSanitizedQaFindingsReport(reportPath: string): QaFindingsRep
     },
     findings: sanitizedFindings,
   };
+}
+
+/**
+ * Resolves a path strictly inside `baseDir` (e.g., target repository root or report directory),
+ * rejecting lexical traversal (`..`), any existing OR dangling symlink along every path segment
+ * (`lstatSync`), and any ancestor whose `realpathSync` escapes `baseDir`.
+ */
+export function resolveConfinedRepoPath(
+  baseDir: string,
+  candidatePath: string,
+  label = "path",
+): { ok: true; absPath: string } | { ok: false; error: string } {
+  if (!candidatePath.trim() || candidatePath.includes("\0")) {
+    return { ok: false, error: `Invalid ${label}: empty or contains null byte.` };
+  }
+  const absRoot = path.resolve(baseDir);
+  const resolved = path.resolve(absRoot, candidatePath);
+  if (resolved !== absRoot && !resolved.startsWith(absRoot + path.sep)) {
+    return {
+      ok: false,
+      error: `Refused ${label} '${redactQaText(candidatePath, 100)}': resolves outside target repository.`,
+    };
+  }
+  try {
+    const realRoot = fs.realpathSync(absRoot);
+    // Walk EVERY segment from absRoot down to resolved using lstatSync so BOTH existing and dangling symlinks are rejected
+    const rel = path.relative(absRoot, resolved);
+    if (rel && rel !== ".") {
+      let cur = absRoot;
+      for (const seg of rel.split(path.sep).filter(Boolean)) {
+        cur = path.join(cur, seg);
+        let st: fs.Stats | null = null;
+        try {
+          st = fs.lstatSync(cur);
+        } catch {
+          st = null;
+        }
+        if (st && st.isSymbolicLink()) {
+          return {
+            ok: false,
+            error: `Refused ${label} '${redactQaText(candidatePath, 100)}': symlink at '${path.relative(absRoot, cur)}' is forbidden.`,
+          };
+        }
+      }
+    }
+    // Also verify realpath of the deepest existing parent/ancestor stays inside realRoot
+    let probePath = resolved;
+    while (true) {
+      try {
+        fs.lstatSync(probePath);
+        break;
+      } catch {
+        const parent = path.dirname(probePath);
+        if (parent === probePath) break;
+        probePath = parent;
+      }
+    }
+    if (fs.existsSync(probePath)) {
+      const realAncestor = fs.realpathSync(probePath);
+      if (realAncestor !== realRoot && !realAncestor.startsWith(realRoot + path.sep)) {
+        return {
+          ok: false,
+          error: `Refused ${label} '${redactQaText(candidatePath, 100)}': realpath resolves outside target repository.`,
+        };
+      }
+    }
+  } catch {
+    return { ok: false, error: `Unable to verify symlink/realpath containment for ${label}.` };
+  }
+  return { ok: true, absPath: resolved };
 }
