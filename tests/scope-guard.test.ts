@@ -2,10 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { compileProject } from "../src/compiler.ts";
 import { runFactory } from "../src/factory/orchestrator.ts";
 import {
   auditWorktreeDiffScope,
   captureWorkspaceMutationSnapshot,
+  detectPreImplementationMutations,
   detectUnauthorizedMutations,
   detectWaveOutputPathCollisions,
 } from "../src/factory/scope-guard.ts";
@@ -294,5 +296,96 @@ describe("IMP-011: Cross-Driver Mechanical Diff-Scope, Parallel Wave Collision &
     expect(blockedReview.status).toBe("BLOCKED");
     expect(blockedReview.blockedReason).toContain("Unauthorized readonly mutation");
     expect(fs.readFileSync(path.join(dir2, "src/widget.ts"), "utf8")).toBe("export const w = 1;\n");
+  });
+
+  test("5. IMP-020: pre-implementation write fence allows spec/plan/doc edits, reverts tracked code, quarantines untracked code, and guards compiled PreToolUse hook", async () => {
+    const dir = createTempStarterRepo("sdd-scope-preimpl-");
+    tempDirs.push(dir);
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "src/existing.ts"), "export const ok = true;\n", "utf8");
+    fs.writeFileSync(path.join(dir, "package.json"), '{"name":"demo"}\n', "utf8");
+    initGitRepo(dir);
+
+    // 5a. Legitimate Stage 0-3 edits pass cleanly
+    const beforeClean = captureWorkspaceMutationSnapshot(dir);
+    fs.mkdirSync(path.join(dir, "docs"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "contracts"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "docs/plan-notes.md"), "# Plan notes\n", "utf8");
+    fs.writeFileSync(path.join(dir, "contracts/orders.odcs.yaml"), "kind: DataContract\n", "utf8");
+    const cleanAudit = detectPreImplementationMutations(dir, beforeClean, "planning");
+    expect(cleanAudit.ok).toBe(true);
+    expect(cleanAudit.violations).toHaveLength(0);
+
+    // 5b. Tracked implementation edit is reverted; untracked premature file is quarantined (NO_UNDO safe)
+    const beforeBad = captureWorkspaceMutationSnapshot(dir);
+    fs.writeFileSync(path.join(dir, "src/existing.ts"), "export const ok = false;\n", "utf8");
+    fs.writeFileSync(path.join(dir, "src/premature.ts"), "export const premature = 1;\n", "utf8");
+    fs.appendFileSync(path.join(dir, ".sdd/constitution.md"), "\n# hacked\n", "utf8");
+    const badAudit = detectPreImplementationMutations(dir, beforeBad, "planning", { quarantineTag: "test-q" });
+    expect(badAudit.ok).toBe(false);
+    expect(badAudit.violations.some((v) => v.path === "src/existing.ts")).toBe(true);
+    expect(badAudit.violations.some((v) => v.path === "src/premature.ts")).toBe(true);
+    expect(badAudit.violations.some((v) => v.path === ".sdd/constitution.md" && v.kind === "immutable_governance")).toBe(true);
+    expect(badAudit.revertedPaths).toContain("src/existing.ts");
+    expect(badAudit.revertedPaths).toContain(".sdd/constitution.md");
+    expect(fs.readFileSync(path.join(dir, "src/existing.ts"), "utf8")).toBe("export const ok = true;\n");
+    // Untracked addition was moved to quarantine rather than permanently deleted
+    expect(fs.existsSync(path.join(dir, "src/premature.ts"))).toBe(false);
+    expect(badAudit.quarantinedPaths.length).toBe(1);
+    expect(fs.existsSync(path.join(dir, badAudit.quarantinedPaths[0].quarantinedTo))).toBe(true);
+
+    // 5c. Orchestrator integration: overzealous planner writing src/ before Gate 4 is BLOCKED & quarantined
+    const dir3 = createTempStarterRepo("sdd-scope-preimpl-orch-");
+    tempDirs.push(dir3);
+    const p3 = loadProject(dir3);
+    p3.context.stage.current = "planning";
+    p3.context.stage.status = "in_progress";
+    p3.context.gates.gate_1_discovery = { mode: "auto", status: "approved" };
+    p3.context.gates.gate_2_requirements = { mode: "auto", status: "approved" };
+    p3.context.gates.gate_3_spec = { mode: "auto", status: "approved" };
+    p3.context.gates.gate_4_plan = { mode: "human", status: "pending" };
+    p3.context.checks.planner = { status: "pending" };
+    p3.context.tasks = [];
+    fs.writeFileSync(path.join(dir3, ".sdd/context.yaml"), Bun.YAML.stringify(p3.context, null, 2), "utf8");
+    initGitRepo(dir3);
+
+    const blockedPlan = await runFactory({
+      rootDir: dir3,
+      driverId: "mock",
+      autonomous: false,
+      enforceDiffScope: true,
+      enforceStageGatekeepers: false,
+      mockHandler: (brief) => {
+        if (brief.role === "planner") {
+          fs.mkdirSync(path.join(brief.cwd, "src"), { recursive: true });
+          fs.writeFileSync(path.join(brief.cwd, "src/early-impl.ts"), "export const early = 1;\n", "utf8");
+        }
+        return { ok: true, summary: "Planned + accidentally coded", durationMs: 5 };
+      },
+    });
+    expect(blockedPlan.status).toBe("BLOCKED");
+    expect(blockedPlan.blockedReason).toContain("Pre-implementation write fence");
+    expect(blockedPlan.blockedReason).toContain("src/early-impl.ts");
+    expect(fs.existsSync(path.join(dir3, "src/early-impl.ts"))).toBe(false);
+    const reloaded3 = loadProject(dir3);
+    expect((reloaded3.context.issues ?? []).some((i) => i.id.startsWith("SCOPE-PREIMPL-"))).toBe(true);
+
+    // 5d. Compiled PreToolUse hook blocks src/ and package.json during planning (exit 2) and allows docs/ (exit 0)
+    compileProject({ rootDir: dir3 });
+    const hookScript = path.join(dir3, ".claude/hooks/sdd-pre-tool-use.sh");
+    expect(fs.existsSync(hookScript)).toBe(true);
+
+    const runHook = (toolName: string, filePath: string) =>
+      Bun.spawnSync(["bash", hookScript], {
+        cwd: dir3,
+        stdin: new TextEncoder().encode(JSON.stringify({ tool_name: toolName, tool_input: { file_path: filePath, content: "ok" } })),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+    expect(runHook("Write", "src/app.ts").exitCode).toBe(2);
+    expect(runHook("Edit", "package.json").exitCode).toBe(2);
+    expect(runHook("Write", "docs/design.md").exitCode).toBe(0);
+    expect(runHook("Write", ".sdd/specs/core/tasks.md").exitCode).toBe(0);
   });
 });

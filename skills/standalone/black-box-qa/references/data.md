@@ -1,0 +1,29 @@
+# Data & Database Black-Box Testing Playbook
+
+Load this reference when the target repository owns SQL databases, data pipelines, marts, Parquet/Iceberg lakes, or ODCS contracts.
+
+## Database-Agnostic Read-Only Adapters
+
+`scripts/qa.js` supports multiple engines behind one mechanical read-only SQL wall (`SELECT` / `WITH` / `PRAGMA` / `EXPLAIN` only; single statement; zero DML/DDL):
+
+| Engine (`surfaces.data.engine`) | Connection Mechanism | Works Without Bun? |
+|---|---|---|
+| **`sqlite`** *(default)* | Built-in `bun:sqlite` (`{ readonly: true }` + `PRAGMA query_only = ON`) + ODCS v3.1 reconciliation | Use `sqlite3 -readonly <db> "<sql>"` |
+| **`postgres` / `mysql`** | Built-in Bun `Bun.sql` via env-only `dsn_env: QA_DB_URL` | Use `psql "$QA_DB_URL" -v ON_ERROR_STOP=1 -c "SET TRANSACTION READ ONLY; ..."` |
+| **`duckdb`** | Auto-detected `duckdb -readonly -json` CLI (DuckDB, Parquet, Iceberg) | Same `duckdb -readonly` CLI directly |
+| **`mcp`** | Any configured read-only warehouse MCP (`mcp_server` + `mcp_tool` in `.mcp.json` — Snowflake, BigQuery, Databricks, Postgres) | Call the warehouse MCP tool directly |
+
+When `soda` or `dbt` are installed in the target repo, run their existing read-only check suites (`soda scan` / `dbt test --select ...`) before inventing custom queries.
+
+## High-Signal Data Invariants to Probe
+
+- **Completeness & Freshness**: non-empty target tables (`expect_min_rows: 1`), expected partition dates present, no stale watermarks.
+- **Grain & Uniqueness**: `SELECT pk, COUNT(*) FROM mart GROUP BY pk HAVING COUNT(*) > 1` (`expect_max_rows: 0`).
+- **Domain Bounds & Nullability**: negative amounts/revenues, impossible dates, NULL required keys (`expect_max_rows: 0`).
+- **Referential Integrity**: orphan foreign keys vs. dimension tables.
+- **PII Hygiene**: verify analytics/serving tables expose zero raw emails, phones, SSNs, or unhashed secrets.
+
+## Safety Rules
+
+- **Strictly read-only**: never execute `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `COPY`, `ATTACH`, or multi-statement SQL.
+- **Env-only credentials**: pass `dsn_env: QA_DB_URL` (variable name only), never inline `postgres://user:pass@...` strings in configs or reports.

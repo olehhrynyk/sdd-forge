@@ -1,0 +1,483 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { SECRET_PATTERNS } from "./secret-scanner.ts";
+
+export type QaSurface = "ui" | "api" | "data" | "cross-surface";
+export type QaSeverity = "critical" | "high" | "medium" | "low";
+export type QaFindingStatus = "verified" | "flaky";
+export type QaEnvironment = "local" | "disposable" | "staging" | "production";
+export type QaReproKind = "http" | "sql_readonly" | "playwright" | "schemathesis" | "hurl" | "odcs" | "ui_http";
+
+export interface QaReproDescriptor {
+  kind: QaReproKind;
+  summary: string;
+  method?: string;
+  url?: string;
+  sql?: string;
+  hint?: string;
+}
+
+export interface QaFindingInput {
+  severity: QaSeverity;
+  surface: QaSurface;
+  adapter: string;
+  failureClass: string;
+  title: string;
+  target: string;
+  expected: string;
+  actual: string;
+  reproRuns: number;
+  reproPassed: number;
+  requirementRef?: string;
+  repro: QaReproDescriptor;
+  evidence?: string[];
+}
+
+export interface QaFinding {
+  id: string;
+  fingerprint: string;
+  status: QaFindingStatus;
+  severity: QaSeverity;
+  surface: QaSurface;
+  adapter: string;
+  failureClass: string;
+  title: string;
+  target: string;
+  expected: string;
+  actual: string;
+  reproRuns: number;
+  reproPassed: number;
+  occurrences: number;
+  requirementRef?: string;
+  repro: QaReproDescriptor;
+  evidence: string[];
+}
+
+export interface QaSkippedSurface {
+  surface: string;
+  adapter?: string;
+  reason: string;
+}
+
+export interface QaFindingsReport {
+  schemaVersion: "1.0.0";
+  generatedAt: string;
+  targetRoot: string;
+  environment: QaEnvironment;
+  minReproRuns: number;
+  requirements: string[];
+  surfacesEvaluated: QaSurface[];
+  toolsDetected: Record<string, boolean>;
+  skippedSurfaces: QaSkippedSurface[];
+  budgetUsage?: {
+    requestsUsed: number;
+    maxRequests: number;
+    durationMs: number;
+    maxDurationMs: number;
+  };
+  summary: {
+    total: number;
+    verified: number;
+    flaky: number;
+    blockingCount: number;
+    bySeverity: Record<QaSeverity, number>;
+    bySurface: Record<string, number>;
+  };
+  findings: QaFinding[];
+}
+
+const RAW_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const RAW_PHONE_RE = /(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\d)/g;
+const RAW_SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
+const SENSITIVE_QUERY_PARAM_RE =
+  /([?&](?:token|access_token|api_key|apikey|key|secret|password|passwd|auth|jwt|session|sig|signature)=)[^&#\s]+/gi;
+const SENSITIVE_HEADER_RE =
+  /((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*[:=]\s*)[^\r\n,;]+/gi;
+const CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
+
+function passesLuhn(digits: string): boolean {
+  let sum = 0;
+  let alt = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let n = Number(digits[i]);
+    if (alt) {
+      n *= 2;
+      if (n > 9) n -= 9;
+    }
+    sum += n;
+    alt = !alt;
+  }
+  return sum % 10 === 0;
+}
+
+function redactCreditCards(text: string): string {
+  return text.replace(/\b(?:\d[ -]*?){13,19}\b/g, (match) => {
+    const digits = match.replace(/[^0-9]/g, "");
+    if (digits.length >= 13 && digits.length <= 19 && passesLuhn(digits)) {
+      return "[REDACTED:card]";
+    }
+    return match;
+  });
+}
+
+/**
+ * Redacts credentials (`SECRET_PATTERNS`), auth headers, sensitive URL query parameters,
+ * raw email/phone/SSN/credit-card PII, and unsafe control characters, bounding length.
+ */
+export function redactQaText(raw: unknown, maxLen = 400): string {
+  if (raw === null || raw === undefined) return "";
+  let text = String(raw).replace(CONTROL_CHARS_RE, " ");
+  for (const pat of SECRET_PATTERNS) {
+    const flags = pat.regex.flags.includes("g") ? pat.regex.flags : `${pat.regex.flags}g`;
+    text = text.replace(new RegExp(pat.regex.source, flags), `[REDACTED:${pat.id}]`);
+  }
+  text = text.replace(SENSITIVE_QUERY_PARAM_RE, "$1[REDACTED:query-secret]");
+  text = text.replace(SENSITIVE_HEADER_RE, "$1[REDACTED:header-secret]");
+  text = text.replace(RAW_EMAIL_RE, "[REDACTED:email]");
+  text = text.replace(RAW_SSN_RE, "[REDACTED:ssn]");
+  text = text.replace(RAW_PHONE_RE, "[REDACTED:phone]");
+  text = redactCreditCards(text);
+  text = text.replace(/\s+/g, " ").trim();
+  if (text.length > maxLen) {
+    return `${text.slice(0, Math.max(0, maxLen - 3))}...`;
+  }
+  return text;
+}
+
+export function sanitizeQaUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password) {
+      parsed.username = parsed.username ? "REDACTED" : "";
+      parsed.password = parsed.password ? "REDACTED" : "";
+    }
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (/^(token|access_token|api_key|apikey|key|secret|password|passwd|auth|jwt|session|sig|signature)$/i.test(key)) {
+        parsed.searchParams.set(key, "REDACTED");
+      }
+    }
+    return redactQaText(parsed.toString(), 320);
+  } catch {
+    return redactQaText(rawUrl, 320);
+  }
+}
+
+export function computeFindingFingerprint(input: {
+  surface: QaSurface;
+  target: string;
+  failureClass: string;
+  normalizedSignature: string;
+}): string {
+  const canonical = [
+    input.surface.toLowerCase(),
+    sanitizeQaUrl(input.target).toLowerCase(),
+    input.failureClass.trim().toLowerCase(),
+    redactQaText(input.normalizedSignature, 200)
+      .toLowerCase()
+      .replace(/\b\d{4}-\d{2}-\d{2}t\d{2}:\d{2}:\d{2}(?:\.\d+)?z\b/g, "<ts>")
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, "<uuid>")
+      .replace(/\b\d+ms\b/g, "<ms>"),
+  ].join("|");
+  return crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 24);
+}
+
+const SEVERITY_RANK: Record<QaSeverity, number> = {
+  critical: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+};
+
+/**
+ * Classifies findings (`verified` only when reproduced consistently across `minReproRuns`,
+ * otherwise non-blocking `flaky`), scrubs all secrets/PII, and deduplicates by SHA-256 fingerprint.
+ */
+export function buildQaFindingsLedger(params: {
+  targetRoot: string;
+  environment: QaEnvironment;
+  minReproRuns: number;
+  requirements: string[];
+  surfacesEvaluated: QaSurface[];
+  toolsDetected: Record<string, boolean>;
+  skippedSurfaces: QaSkippedSurface[];
+  rawFindings: QaFindingInput[];
+  budgetUsage?: QaFindingsReport["budgetUsage"];
+  generatedAt?: string;
+}): QaFindingsReport {
+  const minRuns = Math.max(1, params.minReproRuns);
+  const byFingerprint = new Map<string, QaFinding>();
+
+  for (const item of params.rawFindings) {
+    const cleanTarget = sanitizeQaUrl(item.target);
+    const cleanTitle = redactQaText(item.title, 180);
+    const cleanExpected = redactQaText(item.expected, 280);
+    const cleanActual = redactQaText(item.actual, 320);
+    const fingerprint = computeFindingFingerprint({
+      surface: item.surface,
+      target: cleanTarget,
+      failureClass: item.failureClass,
+      normalizedSignature: `${cleanTitle}|${cleanExpected}|${cleanActual}`,
+    });
+
+    const reproRuns = Math.max(1, Math.floor(item.reproRuns));
+    const reproPassed = Math.max(0, Math.min(reproRuns, Math.floor(item.reproPassed)));
+    // A finding is `verified` ONLY if it failed consistently across >= minRuns runs (0 passes).
+    const status: QaFindingStatus = reproRuns >= minRuns && reproPassed === 0 ? "verified" : "flaky";
+
+    const cleanEvidence = (item.evidence ?? [])
+      .map((e) => redactQaText(e, 320))
+      .filter(Boolean)
+      .slice(0, 8);
+
+    const cleanRepro: QaReproDescriptor = {
+      kind: item.repro.kind,
+      summary: redactQaText(item.repro.summary, 280),
+      ...(item.repro.method ? { method: redactQaText(item.repro.method, 16) } : {}),
+      ...(item.repro.url ? { url: sanitizeQaUrl(item.repro.url) } : {}),
+      ...(item.repro.sql ? { sql: redactQaText(item.repro.sql, 320) } : {}),
+      ...(item.repro.hint ? { hint: redactQaText(item.repro.hint, 280) } : {}),
+    };
+
+    const existing = byFingerprint.get(fingerprint);
+    if (existing) {
+      existing.occurrences += 1;
+      if (status === "verified" && existing.status !== "verified") {
+        existing.status = "verified";
+      }
+      if (SEVERITY_RANK[item.severity] < SEVERITY_RANK[existing.severity]) {
+        existing.severity = item.severity;
+      }
+      for (const ev of cleanEvidence) {
+        if (!existing.evidence.includes(ev) && existing.evidence.length < 8) {
+          existing.evidence.push(ev);
+        }
+      }
+      continue;
+    }
+
+    byFingerprint.set(fingerprint, {
+      id: "",
+      fingerprint,
+      status,
+      severity: item.severity,
+      surface: item.surface,
+      adapter: redactQaText(item.adapter, 48),
+      failureClass: redactQaText(item.failureClass, 64),
+      title: cleanTitle,
+      target: cleanTarget,
+      expected: cleanExpected,
+      actual: cleanActual,
+      reproRuns,
+      reproPassed,
+      occurrences: 1,
+      ...(item.requirementRef ? { requirementRef: redactQaText(item.requirementRef, 80) } : {}),
+      repro: cleanRepro,
+      evidence: cleanEvidence,
+    });
+  }
+
+  const findings = [...byFingerprint.values()].sort((a, b) => {
+    if (a.status !== b.status) return a.status === "verified" ? -1 : 1;
+    if (SEVERITY_RANK[a.severity] !== SEVERITY_RANK[b.severity]) {
+      return SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+    }
+    return a.fingerprint.localeCompare(b.fingerprint);
+  });
+
+  findings.forEach((f, idx) => {
+    f.id = `QA-${String(idx + 1).padStart(3, "0")}`;
+  });
+
+  const bySeverity: Record<QaSeverity, number> = { critical: 0, high: 0, medium: 0, low: 0 };
+  const bySurface: Record<string, number> = {};
+  let verified = 0;
+  let flaky = 0;
+  let blockingCount = 0;
+
+  for (const f of findings) {
+    bySeverity[f.severity]++;
+    bySurface[f.surface] = (bySurface[f.surface] ?? 0) + 1;
+    if (f.status === "verified") {
+      verified++;
+      if (f.severity === "critical" || f.severity === "high") blockingCount++;
+    } else {
+      flaky++;
+    }
+  }
+
+  return {
+    schemaVersion: "1.0.0",
+    generatedAt: params.generatedAt ?? new Date().toISOString(),
+    targetRoot: redactQaText(path.basename(path.resolve(params.targetRoot)) || ".", 120),
+    environment: params.environment,
+    minReproRuns: minRuns,
+    requirements: params.requirements.map((r) => redactQaText(r, 160)),
+    surfacesEvaluated: [...new Set(params.surfacesEvaluated)],
+    toolsDetected: params.toolsDetected,
+    skippedSurfaces: params.skippedSurfaces.map((s) => ({
+      surface: redactQaText(s.surface, 40),
+      ...(s.adapter ? { adapter: redactQaText(s.adapter, 40) } : {}),
+      reason: redactQaText(s.reason, 220),
+    })),
+    ...(params.budgetUsage ? { budgetUsage: params.budgetUsage } : {}),
+    summary: {
+      total: findings.length,
+      verified,
+      flaky,
+      blockingCount,
+      bySeverity,
+      bySurface,
+    },
+    findings,
+  };
+}
+
+export function renderQaFindingsMarkdown(report: QaFindingsReport): string {
+  const lines: string[] = [
+    `# Black-Box QA Findings Ledger`,
+    ``,
+    `- **Generated:** ${report.generatedAt}`,
+    `- **Target:** \`${report.targetRoot}\` (environment=\`${report.environment}\`)`,
+    `- **Surfaces Evaluated:** ${report.surfacesEvaluated.length > 0 ? report.surfacesEvaluated.join(", ") : "(none)"}`,
+    `- **Repro Policy:** ${report.minReproRuns}/${report.minReproRuns} consistent failures required for \`verified\` (inconsistent observations are quarantined as non-blocking \`flaky\`)`,
+    `- **Summary:** **${report.summary.verified} verified** (${report.summary.blockingCount} critical/high blocking), ${report.summary.flaky} flaky, ${report.summary.total} unique findings`,
+    ``,
+  ];
+
+  if (report.requirements.length > 0) {
+    lines.push(`## Requirements & Contracts Scoped`, ``);
+    for (const req of report.requirements) lines.push(`- \`${req}\``);
+    lines.push(``);
+  }
+
+  if (report.skippedSurfaces.length > 0) {
+    lines.push(`## Skipped Surfaces / External Adapters`, ``);
+    for (const s of report.skippedSurfaces) {
+      lines.push(`- **${s.surface}**${s.adapter ? ` (${s.adapter})` : ""}: ${s.reason}`);
+    }
+    lines.push(``);
+  }
+
+  lines.push(`## Findings`, ``);
+  if (report.findings.length === 0) {
+    lines.push(`No verified or flaky findings were detected across the evaluated surfaces.`, ``);
+    return lines.join("\n");
+  }
+
+  lines.push(`| ID | Status | Severity | Surface | Adapter | Target | Title | Repro |`);
+  lines.push(`|---|---|---|---|---|---|---|---|`);
+  for (const f of report.findings) {
+    const failCount = f.reproRuns - f.reproPassed;
+    lines.push(
+      `| ${f.id} | \`${f.status}\` | **${f.severity.toUpperCase()}** | ${f.surface} | ${f.adapter} | \`${f.target}\` | ${f.title.replace(/\|/g, "\\|")} | ${failCount}/${f.reproRuns} failed |`,
+    );
+  }
+  lines.push(``);
+
+  for (const f of report.findings) {
+    lines.push(`### ${f.id}: [${f.severity.toUpperCase()} / ${f.status}] ${f.title}`);
+    lines.push(`- **Fingerprint:** \`${f.fingerprint}\` (occurrences: ${f.occurrences})`);
+    lines.push(`- **Surface / Adapter:** \`${f.surface}\` via \`${f.adapter}\` (\`${f.failureClass}\`)`);
+    lines.push(`- **Target:** \`${f.target}\``);
+    lines.push(`- **Expected:** ${f.expected}`);
+    lines.push(`- **Actual:** ${f.actual}`);
+    lines.push(`- **Repro (${f.repro.kind}):** ${f.repro.summary}`);
+    if (f.repro.url) lines.push(`  - URL: \`${f.repro.method ?? "GET"} ${f.repro.url}\``);
+    if (f.repro.sql) lines.push(`  - Read-only SQL: \`${f.repro.sql}\``);
+    if (f.repro.hint) lines.push(`  - Hint: ${f.repro.hint}`);
+    if (f.evidence.length > 0) {
+      lines.push(`- **Redacted Evidence:**`);
+      for (const ev of f.evidence) lines.push(`  - ${ev}`);
+    }
+    lines.push(``);
+  }
+
+  return lines.join("\n");
+}
+
+/**
+ * Reads and re-scrubs a `qa-findings.json` ledger for safe consumption by file consumers
+ * or the strictly read-only MCP server (`scripts/mcp/qa-findings-mcp.ts`).
+ */
+export function readSanitizedQaFindingsReport(reportPath: string): QaFindingsReport {
+  const abs = path.resolve(reportPath);
+  if (!fs.existsSync(abs)) {
+    throw new Error(`QA findings ledger not found at '${abs}'. Run 'bun run qa run' first.`);
+  }
+  const raw = JSON.parse(fs.readFileSync(abs, "utf8")) as Partial<QaFindingsReport>;
+  if (!raw || raw.schemaVersion !== "1.0.0" || !Array.isArray(raw.findings)) {
+    throw new Error(`Invalid QA findings ledger format at '${abs}' (expected schemaVersion "1.0.0" and findings[]).`);
+  }
+  // Re-run through buildQaFindingsLedger? Keep exact IDs while re-scrubbing all text fields defensively
+  const sanitizedFindings: QaFinding[] = raw.findings.map((f, idx) => ({
+    id: redactQaText(f.id || `QA-${String(idx + 1).padStart(3, "0")}`, 32),
+    fingerprint: String(f.fingerprint ?? "").replace(/[^a-f0-9]/gi, "").slice(0, 64) || "0000000000000000",
+    status: f.status === "verified" ? "verified" : "flaky",
+    severity: (["critical", "high", "medium", "low"] as const).includes(f.severity) ? f.severity : "medium",
+    surface: (["ui", "api", "data", "cross-surface"] as const).includes(f.surface) ? f.surface : "api",
+    adapter: redactQaText(f.adapter ?? "unknown", 48),
+    failureClass: redactQaText(f.failureClass ?? "unknown", 64),
+    title: redactQaText(f.title ?? "Untitled finding", 180),
+    target: sanitizeQaUrl(String(f.target ?? "")),
+    expected: redactQaText(f.expected ?? "", 280),
+    actual: redactQaText(f.actual ?? "", 320),
+    reproRuns: Math.max(1, Number(f.reproRuns) || 1),
+    reproPassed: Math.max(0, Number(f.reproPassed) || 0),
+    occurrences: Math.max(1, Number(f.occurrences) || 1),
+    ...(f.requirementRef ? { requirementRef: redactQaText(f.requirementRef, 80) } : {}),
+    repro: {
+      kind: f.repro?.kind ?? "http",
+      summary: redactQaText(f.repro?.summary ?? "", 280),
+      ...(f.repro?.method ? { method: redactQaText(f.repro.method, 16) } : {}),
+      ...(f.repro?.url ? { url: sanitizeQaUrl(String(f.repro.url)) } : {}),
+      ...(f.repro?.sql ? { sql: redactQaText(f.repro.sql, 320) } : {}),
+      ...(f.repro?.hint ? { hint: redactQaText(f.repro.hint, 280) } : {}),
+    },
+    evidence: Array.isArray(f.evidence) ? f.evidence.map((e) => redactQaText(e, 320)).slice(0, 8) : [],
+  }));
+
+  const bySeverity: Record<QaSeverity, number> = { critical: 0, high: 0, medium: 0, low: 0 };
+  const bySurface: Record<string, number> = {};
+  let verified = 0;
+  let flaky = 0;
+  let blockingCount = 0;
+  for (const f of sanitizedFindings) {
+    bySeverity[f.severity]++;
+    bySurface[f.surface] = (bySurface[f.surface] ?? 0) + 1;
+    if (f.status === "verified") {
+      verified++;
+      if (f.severity === "critical" || f.severity === "high") blockingCount++;
+    } else {
+      flaky++;
+    }
+  }
+
+  return {
+    schemaVersion: "1.0.0",
+    generatedAt: redactQaText(raw.generatedAt ?? "", 40),
+    targetRoot: redactQaText(raw.targetRoot ?? ".", 120),
+    environment: raw.environment ?? "local",
+    minReproRuns: Math.max(1, Number(raw.minReproRuns) || 2),
+    requirements: Array.isArray(raw.requirements) ? raw.requirements.map((r) => redactQaText(r, 160)) : [],
+    surfacesEvaluated: Array.isArray(raw.surfacesEvaluated) ? raw.surfacesEvaluated : [],
+    toolsDetected: raw.toolsDetected && typeof raw.toolsDetected === "object" ? raw.toolsDetected : {},
+    skippedSurfaces: Array.isArray(raw.skippedSurfaces)
+      ? raw.skippedSurfaces.map((s) => ({
+          surface: redactQaText(s.surface ?? "", 40),
+          ...(s.adapter ? { adapter: redactQaText(s.adapter, 40) } : {}),
+          reason: redactQaText(s.reason ?? "", 220),
+        }))
+      : [],
+    ...(raw.budgetUsage ? { budgetUsage: raw.budgetUsage } : {}),
+    summary: {
+      total: sanitizedFindings.length,
+      verified,
+      flaky,
+      blockingCount,
+      bySeverity,
+      bySurface,
+    },
+    findings: sanitizedFindings,
+  };
+}

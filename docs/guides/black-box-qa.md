@@ -1,0 +1,138 @@
+# Standalone Black-Box QA Guide (UI, API & Data — Any Repository)
+
+When autonomous coding factories or developers write both implementation code and unit tests, both share the same assumptions. SDD Forge ships Black-Box QA in **two complementary forms** powered by one shared engine:
+
+1. **Drop-In Standalone Skill Bundle (`skills/standalone/black-box-qa/`)** — Copy **one folder** into *any* external repository (Python, Go, Node, Java, Rust — zero `.sdd/` and zero SDD Forge dependency). Ships a slim `SKILL.md`, co-located **[User & Adaptation Guide](../../skills/standalone/black-box-qa/README.md)**, modular `references/{ui,api,data,bug-report}.md`, `templates/qa-target.yaml`, and generated single-file zero-import `scripts/qa.js` + `scripts/qa-findings-mcp.js` (also works without Bun using native tools).
+2. **Integrated SDD Forge CLI & Skill (`bun run qa` + `/sdd-qa`)** — Direct CLI wrapper inside this repository (`bun run qa detect|run|mcp`) backed by the exact same TypeScript sources (`bun run qa:bundle:check` enforces byte-for-byte SHA-256 parity between `src/` and the standalone bundle in CI).
+
+---
+
+## 1. Quick Start (Any Repository, `$0.00` Built-In Engines)
+
+```bash
+# 1. Detect requirements, contracts, databases, and installed external QA tools (never auto-installs packages)
+bun run qa detect -- --root /path/to/any-repo
+
+# 2. Run directly via CLI flags (loopback targets + read-only DB assertions)
+bun run qa run -- --root /path/to/any-repo \
+  --api-url http://127.0.0.1:8000 \
+  --openapi openapi.json \
+  --ui-url http://127.0.0.1:3000 \
+  --db data/warehouse.sqlite \
+  --odcs contracts/orders.odcs.yaml
+
+# 3. Or run from a standalone declarative qa-target.yaml (fail CI on critical/high verified bugs with --strict)
+bun run qa run -- --root /path/to/any-repo --config qa-target.yaml --strict
+```
+
+Outputs are written to `.qa-reports/qa-findings.{json,md}` (or `.sdd/audit/qa/qa-findings.{json,md}` inside SDD Forge projects).
+
+---
+
+## 2. Declarative `qa-target.yaml` (UI + API + Any Database)
+
+```yaml
+version: "1.0.0"
+environment: local          # local | disposable | staging | production
+min_repro_runs: 2           # 2/2 consistent failures -> verified; 1/2 -> non-blocking flaky
+allow_mutations: false      # GET/HEAD/OPTIONS only by default
+allow_hosts: []             # Non-loopback hosts require BOTH allow_hosts AND --allow-non-local
+budgets:
+  max_requests: 50
+  max_duration_ms: 60000
+  max_artifact_bytes: 262144
+  max_redirects: 3
+
+requirements:
+  - PRD.md
+
+surfaces:
+  ui:
+    url: http://127.0.0.1:3000
+    routes: ["/", "/orders"]
+    expect_text: ["Orders Dashboard"]
+    forbid_text: ["Unhandled Runtime Error", "TypeError:"]
+    # Optional: runs locally installed Playwright CLI when present (never auto-downloads)
+    playwright_spec: tests/e2e/smoke.spec.ts
+
+  api:
+    base_url: http://127.0.0.1:8000
+    openapi: openapi.json       # Auto-extracts GET routes + invokes `schemathesis` if on PATH
+    hurl_dir: qa/hurl           # Optional: runs `hurl --test` if on PATH
+    routes:
+      - name: Health endpoint
+        method: GET
+        path: /health
+        expected_status: 200
+        expect_json_keys: ["status"]
+
+  data:
+    # Supported engines: sqlite | postgres | mysql | duckdb | mcp
+    engine: sqlite
+    path: data/warehouse.sqlite
+    odcs: contracts/orders.odcs.yaml
+    queries:
+      - name: no_negative_revenue
+        sql: "SELECT order_id, net_revenue FROM mart_orders WHERE net_revenue < 0"
+        expect_max_rows: 0
+        severity: critical
+      - name: orders_non_empty
+        sql: "SELECT COUNT(*) AS cnt FROM mart_orders"
+        expect_min_rows: 1
+```
+
+### Database-Agnostic Data Surface (Not Just SQLite)
+
+| `surfaces.data.engine` | How It Connects (Strictly Read-Only, Zero npm Deps) |
+|---|---|
+| **`sqlite`** *(default)* | Built-in `bun:sqlite` (`{ readonly: true }` + `PRAGMA query_only = ON`) + ODCS v3.1 reconciliation. |
+| **`postgres` / `mysql`** | Built-in Bun 1.3 `Bun.sql` using env-only `dsn_env: QA_DB_URL` (inline credentials in config are rejected). |
+| **`duckdb`** | Auto-detected `duckdb -readonly -json` CLI (supports DuckDB files, Parquet, and Iceberg tables). |
+| **`mcp`** | Invokes any read-only warehouse/DB MCP server (`mcp_server` + `mcp_tool` in `.mcp.json` — e.g. Snowflake, BigQuery, Databricks, Postgres, or `sqlite-readonly-mcp`). |
+
+Every engine passes through the same mechanical `validateReadOnlySql()` wall (`SELECT` / `WITH` / `PRAGMA` / `EXPLAIN` only; DML/DDL/multi-statement queries are blocked).
+
+---
+
+## 3. Tool-First Strategy (Zero External npm Dependencies)
+
+`bun run qa` never installs npm or Python packages behind your back:
+- **Built-in (`$0.00`, zero install):** Bun `fetch` HTTP/OpenAPI contract probes, UI HTML + same-origin static-asset checks, read-only `bun:sqlite` / `Bun.sql` / ODCS reconciliation, and generic read-only MCP warehouse queries.
+- **Auto-detected external tools (used automatically when on `PATH`):** `playwright`, `schemathesis`, `hurl`, `duckdb`, `psql`, `soda`, `dbt`. When an external tool is absent, `skippedSurfaces[]` logs the exact reason while built-in checks still run.
+
+---
+
+## 4. Safety Guardrails & Anti-"Bug Slop" Policy
+
+1. **Loopback-Only Default + Redirect SSRF Revalidation:** Only `127.0.0.1`, `localhost`, and `[::1]` are contacted by default. Every `3xx` redirect `Location` hop is revalidated so a loopback endpoint cannot bounce the QA runner to internal/cloud metadata IPs (`169.254.169.254`). Non-local hosts require **both** `allow_hosts` in config **and** `--allow-non-local`.
+2. **Mutation & Production Fence:** Only `GET`/`HEAD`/`OPTIONS` run by default. Mutating HTTP methods require **both** `allow_mutations: true` **and** `environment: local|disposable`; `environment: production` unconditionally blocks mutations.
+3. **2/2 Repro Confirmation (`verified` vs. `flaky`):** Every failing probe is re-executed `min_repro_runs` times (default `2`). Only consistent `2/2` failures become `status: "verified"` and count toward `--strict` blocking failures; intermittent `1/2` failures are quarantined as non-blocking `flaky`.
+4. **Deduplication & Mandatory Redaction:** Findings collapse deterministically by SHA-256 fingerprint (`surface + target + failureClass + normalizedSignature`), and all outputs scrub `SECRET_PATTERNS`, auth headers, sensitive URL query parameters (`?token=`, `?api_key=`), and raw email/phone/SSN/credit-card PII.
+
+---
+
+## 5. Consuming Findings via File or Read-Only MCP
+
+Any coding agent (Claude Code, Codex, Antigravity, Cursor, or an SDD Factory fix loop) can consume the ledger directly from disk (`qa-findings.json` / `qa-findings.md`) **or** mount the strictly read-only stdio MCP server:
+
+```bash
+bun run qa mcp -- --report /path/to/.qa-reports/qa-findings.json
+```
+
+```json
+{
+  "mcpServers": {
+    "sdd_qa_findings": {
+      "command": "bun",
+      "args": ["scripts/mcp/qa-findings-mcp.ts", "--report", ".qa-reports/qa-findings.json"]
+    }
+  }
+}
+```
+
+Exposed tools (strictly read-only — **zero shell execution and zero ledger mutation**):
+- `qa_list_findings({ severity?, surface?, status?, limit? })`
+- `qa_get_finding({ id })`
+- `qa_get_repro({ id })`
+
+For copying the self-contained skill folder into an arbitrary non-SDD repository (including no-Bun workflows and customization instructions), see the co-located **[skills/standalone/black-box-qa/README.md](../../skills/standalone/black-box-qa/README.md)**. Inside SDD Forge projects, invoke **`/sdd-qa`** ([skills/core/sdd-qa/SKILL.md](../../skills/core/sdd-qa/SKILL.md)).

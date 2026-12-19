@@ -1,0 +1,339 @@
+{
+  "runId": "arena-1797675678884",
+  "flow": "external-scout",
+  "timestamp": "2026-12-19T10:28:05.730Z",
+  "advocateDriver": "antigravity-cli+codex-cli",
+  "advocateDrivers": [
+    "antigravity-cli",
+    "codex-cli"
+  ],
+  "skepticDriver": "codex-cli",
+  "webSearchEnabled": false,
+  "minScore": 19,
+  "candidatesEvaluated": 4,
+  "winnersCount": 1,
+  "scored": [
+    {
+      "pitch": {
+        "title": "Pre-Implementation Stage Write Fence (`discovery` / `requirements` / `specification` / `planning` Source-Mutation Guard)",
+        "slug": "pre-implementation-stage-source-write-fence",
+        "scope": "framework",
+        "layer": "Loop",
+        "problem": "SDD Forge's mechanical scope walls (`IMP-011`) currently guard ONLY Stage 4 (`implementation`) task `output_paths` and `readonly`/`verify` workers (`stage_reviewer`, `reviewer_standards`, `reviewer_spec`, `adversarial_critic`, `verifier`). Stages 0-3 (`discovery`, `requirements`, `specification`, `planning`) execute with `accessMode: \"edit\"` and ZERO post-dispatch mutation check in `src/factory/orchestrator.ts:1945-1950`, while `renderPreToolUseHook` in `src/adapters/runtimes.ts:184` enforces write guards ONLY when `ctx.stage?.current === \"implementation\"`. Consequently, an overzealous frontier model during Stage 2 (`specification`) or Stage 3 (`planning`) can spontaneously implement `src/`, `tests/`, `scripts/`, or `package.json` before human Gate 3 (spec) and Gate 4 (plan) are even approved—bypassing Pillars 2 and 6 completely.",
+        "evidence": "Directly corroborated by a production failure documented in `obra/superpowers` v6.4.2 ('Some frontier models, including Opus 5.5, could get overzealous during plan writing and, with certain prompting, would sometimes try to implement the entire project while designing the plan'). Verified directly as an open mechanical gap in SDD Forge at `src/factory/orchestrator.ts:1945-1950` (`accessMode: action.stage === \"runtime_verify\" ? \"verify\" : \"edit\"` and `captureWorkspaceMutationSnapshot` is gated strictly on `action.stage === \"runtime_verify\"`) and `src/adapters/runtimes.ts:184` (`if (ctx.stage?.current === \"implementation\")` skips Stages 0-3 entirely).",
+        "sources": [
+          "https://github.com/obra/superpowers/releases/tag/v6.4.2",
+          "src/factory/orchestrator.ts",
+          "src/adapters/runtimes.ts",
+          "src/factory/scope-guard.ts",
+          "skills/core/sdd-planner/SKILL.md"
+        ],
+        "design": "Close the Stages 0-3 write-fence gap with a small, defense-in-depth mechanical guard reusing `IMP-011`'s existing snapshot & revert primitives:\n1. Pre-Implementation Stage Fence (`src/factory/scope-guard.ts`): export `PRE_IMPLEMENTATION_STAGES = new Set([\"discovery\", \"requirements\", \"specification\", \"planning\"])` and `detectPreImplementationMutations(rootDir, beforeSnap, stage, opts?)` that allows edits strictly to planning/spec/doc surfaces (`.sdd/`, `docs/`, `openspec/`, `.specify/`, `specs/`, `.kiro/`, `contracts/`, `odps.yaml`, plus optional `allowedExtraPrefixes` via `factory.pre_impl_allowed_paths`) and blocks + reverts any tracked/untracked mutation to implementation or build surfaces (`src/`, `tests/`, `scripts/`, `infra/`, `package.json`, `pyproject.toml`, `tsconfig.json`, `Makefile`, `Dockerfile`) or immutable governance files (`.sdd/config.yaml`, `.sdd/constitution.md`).\n2. Factory Loop Enforcement (`src/factory/orchestrator.ts`): in `RUN_STAGE` (`orchestrator.ts:1949-1951`), capture `captureWorkspaceMutationSnapshot(rootDir)` whenever `enforceDiffScope` is enabled AND `PRE_IMPLEMENTATION_STAGES.has(action.stage)` (not just `runtime_verify`); after dispatch, run `detectPreImplementationMutations()` and, on violation, revert unauthorized implementation edits, emit a structured `SCOPE-PREIMPL-<step>` blocking issue, and halt the stage so unapproved code never slips past Gate 3/4.\n3. Compiled `PreToolUse` Hook Guard (`src/adapters/runtimes.ts`): extend `renderPreToolUseHook` (`runtimes.ts:184`) so when `ctx.stage?.current` is in `[\"discovery\", \"requirements\", \"specification\", \"planning\"]`, writes to protected implementation paths (`src/`, `tests/`, `scripts/`, `infra/`, `package.json`, `pyproject.toml`) exit 2 immediately at `$0.00` before touching disk across `claude-code`, `codex`, and `antigravity`.\n4. Skill Alignment (`skills/core/sdd-planner/SKILL.md`): add a concise anti-rationalization row reminding planners to record decisions, signatures, seams, and assertions rather than writing implementation code (backed by the mechanical pre-implementation fence).",
+        "files_to_touch": [
+          "src/factory/scope-guard.ts",
+          "src/factory/orchestrator.ts",
+          "src/adapters/runtimes.ts",
+          "skills/core/sdd-planner/SKILL.md",
+          "tests/scope-guard.test.ts"
+        ],
+        "acceptance_criteria": [
+          "`detectPreImplementationMutations()` permits legitimate Stage 0-3 edits (`.sdd/*` excluding immutable `config.yaml`/`constitution.md`, `docs/*`, `openspec/*`, `specs/*`, `.specify/*`, `.kiro/*`, `contracts/*`, `odps.yaml`) and deterministically blocks + reverts writes to `src/`, `tests/`, `scripts/`, `infra/`, `package.json`, or `pyproject.toml`.",
+          "Headless `runFactory()` with `enforceDiffScope: true` catches and reverts a planning/specification worker that writes to `src/` or `tests/` before Gate 3/4 approval across all drivers (`claude-cli`, `codex-cli`, `antigravity-cli`, `openhands`).",
+          "Compiled `sdd-pre-tool-use.sh` blocks writes to `src/`, `tests/`, `scripts/`, `infra/`, `package.json`, `pyproject.toml` (exit 2) whenever `.sdd/context.yaml#stage.current` is `discovery`, `requirements`, `specification`, or `planning`, while permitting `.sdd/specs/*` and `docs/*`.",
+          "Zero regressions to existing mock-driver and live-driver Factory tests, zero external npm dependencies, and `bun run compile:check` passes cleanly."
+        ],
+        "test_plan": [
+          "Unit tests in `tests/scope-guard.test.ts` testing `detectPreImplementationMutations` across `discovery`, `requirements`, `specification`, and `planning` (allows `.sdd/specs/mod/spec.md`, `contracts/orders.odcs.yaml`, `docs/adr.md`; blocks and reverts `src/pipeline.ts`, `tests/pipeline.test.ts`, `package.json`, `.sdd/constitution.md`).",
+          "Orchestrator integration test using `mockHandler` + `enforceDiffScope: true` where a simulated overzealous `planner` worker writes `src/premature.ts`; assert stage fails with `SCOPE-PREIMPL-*` violation and `src/premature.ts` is reverted/removed.",
+          "Subprocess test invoking compiled `sdd-pre-tool-use.sh` with `.sdd/context.yaml` at `stage.current: planning`, verifying exit 2 for `src/app.ts` and exit 0 for `.sdd/specs/core/tasks.md` and `docs/design.md`.",
+          "Run `bun run check:all && bun run secrets:check`."
+        ],
+        "doc_updates": [
+          "docs/framework/02-architecture.md (document Stages 0-3 pre-implementation source-write fence alongside IMP-011 Stage 4 & readonly/verify guards)",
+          "docs/guides/production-factory-deployment.md (note mechanical Gate 3/4 pre-implementation write protection across interactive hooks and headless Factory)"
+        ],
+        "scores": {
+          "real_impact": 4.5,
+          "novelty_vs_codebase": 4.5,
+          "simplicity_fit": 5,
+          "pillar_alignment": 5,
+          "evidence_strength": 4.5
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "pre-implementation-stage-source-write-fence",
+        "veto": false,
+        "critique": "This is a verified systemic gap and the narrowest candidate. `nl -ba src/factory/orchestrator.ts | sed -n '1928,2015p'` showed Stages 0-3 use `accessMode: \"edit\"` at line 1945 and capture a mutation snapshot only for `runtime_verify` at 1949-1950. `nl -ba src/adapters/runtimes.ts | sed -n '171,200p'` showed the hook enforces stage scope only when `stage.current === \"implementation\"`. The external failure mode is directly corroborated by [Superpowers v6.4.2](https://github.com/obra/superpowers/releases/tag/v6.4.2). Two corrections are required before adoption. First, the design introduces `factory.pre_impl_allowed_paths`, but `rg -n \"pre_impl_allowed_paths\" src schemas` returned no matches and the proposed files omit `src/types.ts` and `schemas/config.schema.json`; either add those schema/type changes or remove configurability from v1. Second, existing `detectUnauthorizedMutations` reverts only tracked modified/deleted paths; newly added files remain. The proposed guard must not silently delete untracked additions under a NO_UNDO posture—move them to a deterministic quarantine under `.sdd/audit/` or record a recoverable patch before cleanup. Keep the fixed default allowlist minimal, apply the post-dispatch check even when dispatch fails, and test shell-based writes because interactive hooks do not cover every driver.",
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 4,
+          "evidence_strength": 5
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.2,
+        "novelty_vs_codebase": 4.8,
+        "simplicity_fit": 4.4,
+        "pillar_alignment": 4.4,
+        "evidence_strength": 4.8
+      },
+      "totalScore": 22.6,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Isolated Adaptive Black-Box QA Harness with Repro-Verified Finding Ledger",
+        "slug": "isolated-adaptive-black-box-qa",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "SDD Forge independently reviews source and runs declared tests, but it lacks a source-blind acceptance harness that treats a running UI, API, or data product as a black box. Implementers can therefore encode the same mistaken assumptions in production code and tests. The existing diagnosing-bugs skill helps investigate an already-known defect; it does not discover failures from requirements, enforce holdout isolation, verify reports through repeated reproduction, or expose a portable finding ledger.",
+        "evidence": "Read-only audit: `rg -n -i \"black[- ]box|schemathesis|qa findings|bug ledger|qa runner|ui_url|api_url\" src skills/core tests schemas README.md || true` produced no matches. `find scripts/mcp -maxdepth 2 -type f -print | sort` listed only context-board, context-graph, git-pr, and SQLite-readonly servers. `rg -n 'diagnosing-bugs|Playwright / Puppeteer|already run at least once' skills/upstream/mattpocock/diagnosing-bugs/SKILL.md` confirmed useful existing discipline at lines 2, 29, and 59: browser repros and an already-executed red-capable command, but no discovery harness or ledger. `rg -n '\"dependencies\"|\"devDependencies\"|\"scripts\"' package.json` returned only line 10 (`scripts`), confirming the core is dependency-free. Inbox drop 005 explicitly identifies confirmation bias across UI, API, and data surfaces and requests strict isolation, tool reuse, bounded execution, and file/MCP reporting.",
+        "sources": [
+          "improvements/inbox/005-design-isolated-adaptive-black-box-qa-skill-script-for-u.md",
+          "https://github.com/mattpocock/skills",
+          "https://github.com/anthropics/skills",
+          "https://github.com/vercel-labs/agent-skills"
+        ],
+        "design": "Add a standalone `sdd qa run --config <qa.yaml>` command that works in arbitrary repositories without requiring `.sdd/`. The zero-dependency controller validates explicit requirements/contracts, target surfaces, environment classification, host allowlists, method permissions, and request/step/time budgets. It discovers installed tools without downloading them: Playwright or Playwright MCP for UI; Schemathesis or Hurl for APIs with a bounded Bun `fetch` fallback; and existing reconcile/fuzz/read-only SQLite plus optional DuckDB, Soda, or dbt for data. Agent-assisted adaptation runs only inside a symlink-free temporary capsule containing declared public inputs; hidden scenarios remain controller-only. Agent mode must refuse execution unless a supported OS/runtime sandbox can deny reads outside the capsule, while deterministic adapters remain usable without an agent. Non-loopback targets default to inspect-only, mutating HTTP methods and UI submissions require an explicitly disposable allowlisted environment, redirects are revalidated, and database access remains read-only. Findings are emitted as schema-validated JSON and Markdown with severity, normalized SHA-256 fingerprint, expected versus actual, redacted evidence paths/digests, and an executable repro command. A finding becomes `verified` only after two consistent reruns; inconsistent observations are recorded as non-blocking `flaky`, and duplicate fingerprints merge. A read-only stdio MCP server exposes `qa_list_findings`, `qa_get_finding`, and `qa_get_repro` so Factory or other agents can consume the file ledger without gaining mutation authority. Ship a portable core skill that selects the smallest available surface adapter and reuses the existing diagnosing-bugs discipline after discovery.",
+        "files_to_touch": [
+          "src/black-box-qa.ts",
+          "src/qa-findings.ts",
+          "src/cli.ts",
+          "schemas/qa-config.schema.json",
+          "schemas/qa-findings.schema.json",
+          "skills/core/sdd-black-box-qa/SKILL.md",
+          "scripts/mcp/qa-findings-mcp.ts",
+          "tests/black-box-qa.test.ts",
+          "tests/mcp-servers.test.ts",
+          "tests/compiler.test.ts",
+          "package.json",
+          "README.md",
+          "docs/guides/black-box-qa.md"
+        ],
+        "acceptance_criteria": [
+          "`sdd qa run` operates outside an SDD Forge project from only a config, declared requirements/contracts, and reachable targets.",
+          "Agent-assisted execution cannot start without an enforceable sandbox denying filesystem reads outside its generated capsule; hidden scenarios are never copied into that capsule or prompt.",
+          "UI, API, and data adapters are selected from installed tools, with explicit skipped-surface reasons when unavailable and no automatic package installation.",
+          "Loopback targets work by default; non-loopback or mutating actions require explicit host, method, and disposable-environment authorization, with budgets enforced mechanically.",
+          "Only findings reproduced consistently twice receive `verified`; flaky observations cannot block a gate.",
+          "JSON and Markdown reports are schema-valid, fingerprint-deduplicated, and redact secrets, raw PII, credentials, headers, and query parameters.",
+          "The MCP server is read-only and returns the same redacted ledger data as the file interface.",
+          "`package.json` retains zero `dependencies` and `devDependencies`."
+        ],
+        "test_plan": [
+          "Use fixture Bun HTTP servers and SQLite databases to exercise UI-like HTML, OpenAPI endpoints, redirects, contract failures, and data invariants without external network access.",
+          "Inject fake binaries on PATH to verify deterministic adapter precedence, argument construction, missing-tool degradation, timeouts, and absence of implicit installs.",
+          "Place canary source and secret files outside a QA capsule and verify agent mode refuses an unavailable sandbox and sandbox profiles deny out-of-capsule reads.",
+          "Verify production-like hosts, unauthorized methods, form submission, redirect escapes, excessive requests, and writable database configurations fail closed.",
+          "Inject stable, alternating, and duplicate failures to verify 2/2 confirmation, flaky classification, deterministic fingerprints, and deduplication.",
+          "Run secret/PII fixtures through JSON, Markdown, artifacts, repro commands, and MCP responses and assert no raw values survive.",
+          "Exercise MCP initialize, tools/list, list/get/repro calls, malformed ledgers, and attempted mutation calls in `tests/mcp-servers.test.ts`.",
+          "Run `bun run check:all && bun run secrets:check`."
+        ],
+        "doc_updates": [
+          "Document the standalone QA config, surface discovery order, safety defaults, sandbox requirement, budgets, finding lifecycle, and MCP tools.",
+          "Add examples for UI-only, OpenAPI, read-only data, cross-surface, and hidden-holdout runs.",
+          "Clarify that external QA tools are optional PATH capabilities and are never framework npm dependencies."
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 3,
+          "pillar_alignment": 5,
+          "evidence_strength": 4
+        },
+        "proposed_by": "codex-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "isolated-adaptive-black-box-qa",
+        "veto": true,
+        "veto_reason": "excessive_complexity",
+        "critique": "This version fixes the sibling proposal's worst safety defects: agent mode fails closed without an enforceable read sandbox, nonlocal mutations require a disposable environment, and MCP remains read-only. The missing capability is confirmed: the exact QA-term `rg` audit returned no matches, and the MCP inventory contains no finding ledger. But the evidence establishes absence, not that a thirteen-file, three-surface adaptive platform is the simplest justified response. The proposal simultaneously adds arbitrary-repository configuration, installed-tool discovery, UI/API/data adapters, cross-surface journeys, OS/runtime sandbox profiles, hidden holdouts, budgets, artifact redaction, two report schemas, repro lifecycle, MCP, a skill, and compiler integration. No prototype output, observed Factory failure telemetry, or compatibility matrix demonstrates that these components work coherently across the claimed runtimes. It also substantially duplicates `isolated-adaptive-blackbox-qa-harness-and-mcp` in the same arena batch. Reduce this to staged specs: first a read-only finding schema/ledger plus bounded Bun HTTP/OpenAPI probing and 2/2 verification; separately prove capsule isolation for one driver; only then consider UI, data, external adapters, and MCP. `git status --short` after the audit showed only the pre-existing untracked inbox file, and the final `rg -n \"pre_impl_allowed_paths|PRE_IMPLEMENTATION_STAGES|parameter_rules|qa_(list|run|detect)|black-box-qa|qa-harness\" ...` produced no matches.",
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 1,
+          "pillar_alignment": 4,
+          "evidence_strength": 3
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.4,
+        "novelty_vs_codebase": 5,
+        "simplicity_fit": 1.8,
+        "pillar_alignment": 4.4,
+        "evidence_strength": 3.4
+      },
+      "totalScore": 19,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [excessive_complexity]: This version fixes the sibling proposal's worst safety defects: agent mode fails closed without an enforceable read sandbox, nonlocal mutations require a disposable environment, and MCP remains read-only. The missing capability is confirmed: the exact QA-term `rg` audit returned no matches, and the MCP inventory contains no finding ledger. But the evidence establishes absence, not that a thirteen-file, three-surface adaptive platform is the simplest justified response. The proposal simultaneously adds arbitrary-repository configuration, installed-tool discovery, UI/API/data adapters, cross-surface journeys, OS/runtime sandbox profiles, hidden holdouts, budgets, artifact redaction, two report schemas, repro lifecycle, MCP, a skill, and compiler integration. No prototype output, observed Factory failure telemetry, or compatibility matrix demonstrates that these components work coherently across the claimed runtimes. It also substantially duplicates `isolated-adaptive-blackbox-qa-harness-and-mcp` in the same arena batch. Reduce this to staged specs: first a read-only finding schema/ledger plus bounded Bun HTTP/OpenAPI probing and 2/2 verification; separately prove capsule isolation for one driver; only then consider UI, data, external adapters, and MCP. `git status --short` after the audit showed only the pre-existing untracked inbox file, and the final `rg -n \"pre_impl_allowed_paths|PRE_IMPLEMENTATION_STAGES|parameter_rules|qa_(list|run|detect)|black-box-qa|qa-harness\" ...` produced no matches."
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Parameter-Level MCP Tool Policy Rules Compiled Across Runtimes & Runtime Client Guard",
+        "slug": "parameter-level-mcp-tool-policy-and-runtime-guard",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "IMP-017 introduced server-level and tool-name-level MCP allow/deny lists (`factory.mcp_policy` in `src/types.ts:234-241` and `resolveAllowedMcpTools` in `src/factory/harness-check.ts:185-239`), but cannot constrain tool arguments. Granting an agent `mcp__github__create_pull_request`, `mcp__playwright__browser_navigate`, or a SQL/warehouse MCP tool currently grants blanket access to ANY repository, ANY URL, or ANY schema. Furthermore, `src/adapters/runtimes.ts:479-497` emits zero `permissions.deny`/`permissions.ask` rules in `.claude/settings.json`, `renderPreToolUseHook` (`src/adapters/runtimes.ts:131`) ignores all `mcp__*` calls, and `callMcpToolSync` (`src/mcp-client.ts:135-166`) validates zero argument constraints before invoking external stdio MCP servers.",
+        "evidence": "Directly motivated by `anthropics/claude-code` v2.1.352 (2026-12-17), which shipped parameter-scoped MCP deny/ask rules in settings files (`mcp__github__create_pull_request(repo:acme*)`). Verified directly in SDD Forge's codebase: `src/types.ts:234-241` (`FactoryMcpPolicyConfig` has only `readonly_servers`, `allowed_tools`, `denied_tools`), `src/factory/harness-check.ts:185-239` (emits only `mcp__<server>__<tool>` or `*`), `src/adapters/runtimes.ts:131,479-497` (PreToolUse hook matches only file-write tools; `.claude/settings.json` has no `permissions` block), and `src/mcp-client.ts:135-166` (zero parameter policy check).",
+        "sources": [
+          "https://github.com/anthropics/claude-code/releases/tag/v2.1.352",
+          "src/factory/harness-check.ts",
+          "src/adapters/runtimes.ts",
+          "src/mcp-client.ts",
+          "src/types.ts"
+        ],
+        "design": "Extend canonical `.sdd/config.yaml#factory.mcp_policy` with optional, portable parameter-level rules and compile them deterministically to every runtime plus SDD Forge's own MCP client:\n1. Schema & Type Extension (`src/types.ts`, `schemas/config.schema.json`): add `parameter_rules?: Array<{ server: string; tool: string; param: string; action: \"deny\" | \"ask\" | \"allow_only\"; pattern: string; reason?: string }>` to `FactoryMcpPolicyConfig`. Strict identifier validation (`^[A-Za-z0-9_.-]+$` for `server`/`tool`/`param`, safe glob `*`/`?` for `pattern`).\n2. Pure Deterministic Policy Evaluator & Compiler (`src/factory/harness-check.ts`): (a) `evaluateMcpToolCallPolicy(server, tool, toolArgs, policy)` evaluates `denied_tools`, `allowed_tools`, and `parameter_rules` (`deny` blocks matching values; `allow_only` blocks missing or non-matching values; `ask` flags approval-required) with explicit violation messages and zero regex DoS (linear glob matcher). (b) `compileClaudeMcpPermissionRules(policy)` translates `deny` and `ask` rules into Claude Code v2.1.352 native syntax (`mcp__<server>__<tool>(<param>:<pattern>)`). (c) `runFactoryDoctor` validates `parameter_rules` against `.mcp.json` server names and discovered tool schemas, warning on typos or orphaned rules.\n3. Cross-Runtime Compilation (`src/adapters/runtimes.ts`): (a) Emit compiled `permissions: { deny, ask }` into `.claude/settings.json` when `parameter_rules` are configured. (b) Extend `renderPreToolUseHook` (and add a `mcp__.*` PreToolUse matcher when `parameter_rules` exist) so `deny` AND `allow_only` parameter predicates are mechanically enforced (exit 2) across Claude Code, Codex, and Antigravity.\n4. Direct MCP Client Enforcement (`src/mcp-client.ts`): accept an optional `policy?: FactoryMcpPolicyConfig` + `serverName?: string` on `callMcpToolSync` so framework-initiated MCP calls (VCS, QA, warehouse) obey the exact same parameter rules before spawning stdio processes.",
+        "files_to_touch": [
+          "src/types.ts",
+          "schemas/config.schema.json",
+          "src/factory/harness-check.ts",
+          "src/adapters/runtimes.ts",
+          "src/mcp-client.ts",
+          "tests/harness-check.test.ts"
+        ],
+        "acceptance_criteria": [
+          "`.sdd/config.yaml#factory.mcp_policy.parameter_rules` validates cleanly against `schemas/config.schema.json` and remains 100% optional/backward-compatible when omitted.",
+          "`compileClaudeMcpPermissionRules()` emits exact Claude Code v2.1.352 `permissions.deny` and `permissions.ask` entries (`mcp__<server>__<tool>(<param>:<pattern>)`) into compiled `.claude/settings.json` and passes `compile --check`.",
+          "Generated cross-runtime `PreToolUse` hook intercepts matching `mcp__<server>__<tool>` payloads and exits 2 on `deny` matches or `allow_only` mismatches across `claude-code`, `codex`, and `antigravity`.",
+          "`callMcpToolSync()` rejects violating MCP tool arguments before spawning the stdio server process when `policy` + `serverName` are supplied.",
+          "`factory doctor` flags malformed or orphaned `parameter_rules` (referencing unknown `.mcp.json` servers or non-existent tool names) at $0.00 LLM cost, with zero external npm dependencies."
+        ],
+        "test_plan": [
+          "Unit tests in `tests/harness-check.test.ts` testing `evaluateMcpToolCallPolicy` for `deny`, `ask`, and `allow_only` rules (including missing param, non-string param coercion, glob wildcards `*`/`?`, and multi-rule precedence where `deny` wins).",
+          "Compiler tests verifying `.claude/settings.json` emits `permissions.deny`/`permissions.ask` when `parameter_rules` are configured and omits `permissions` cleanly when absent (zero diff on existing projects).",
+          "Subprocess execution test feeding synthetic `mcp__github__create_pull_request` and `mcp__playwright__browser_navigate` JSON payloads into the compiled `sdd-pre-tool-use.sh` hook, verifying exit 0 for allowed params and exit 2 for denied or non-allowlisted params.",
+          "Unit test for `callMcpToolSync` proving blocked arguments throw synchronously without spawning the target command.",
+          "Run `bun run check:all && bun run secrets:check`."
+        ],
+        "doc_updates": [
+          "docs/guides/drivers-auth-and-budgets.md (document `factory.mcp_policy.parameter_rules` with GitHub repo, SQL schema, and loopback Playwright URL examples)",
+          "docs/guides/production-factory-deployment.md (document parameter-level MCP least-privilege compilation across runtimes)"
+        ],
+        "scores": {
+          "real_impact": 4.5,
+          "novelty_vs_codebase": 4.5,
+          "simplicity_fit": 4.5,
+          "pillar_alignment": 5,
+          "evidence_strength": 4.5
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "parameter-level-mcp-tool-policy-and-runtime-guard",
+        "veto": true,
+        "veto_reason": "violates_pillars",
+        "critique": "The parameter-policy gap is concrete, and the [Claude Code v2.1.352 release](https://github.com/anthropics/claude-code/releases/tag/v2.1.352) supports the cited single-parameter deny/ask syntax. Local evidence also holds: `sed -n '220,250p' src/types.ts` showed only server/tool policy fields, and `sed -n '115,180p' src/mcp-client.ts` showed `callMcpToolSync` invoking `tools/call` without argument policy. The proposed cross-runtime guarantee is nevertheless false for the current architecture. `nl -ba src/adapters/runtimes.ts | sed -n '120,215p;465,525p;545,590p'` showed the hook exits for every non-file-mutating tool at lines 130-133; Claude has actual hook configuration at 479-497; Codex merely receives an unreferenced shell script at 500-515; and Antigravity's matcher is only `write_file|edit_file` at 586-589. Extending the script cannot mechanically intercept Codex MCP calls without a real Codex hook or a mandatory proxy/dispatcher seam. The design also leaves `ask` semantics undefined for noninteractive direct-client and shell-hook paths. Shipping one canonical policy that is enforced by Claude, optionally by framework calls, and not by Codex would create a dangerous least-privilege illusion. A viable replacement must either be explicitly Claude-only plus direct-client enforcement, or route every runtime MCP call through one mandatory guarded broker.",
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 2,
+          "pillar_alignment": 1,
+          "evidence_strength": 4
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.2,
+        "novelty_vs_codebase": 4.2,
+        "simplicity_fit": 3,
+        "pillar_alignment": 2.6,
+        "evidence_strength": 4.2
+      },
+      "totalScore": 18.2,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [violates_pillars]: The parameter-policy gap is concrete, and the [Claude Code v2.1.352 release](https://github.com/anthropics/claude-code/releases/tag/v2.1.352) supports the cited single-parameter deny/ask syntax. Local evidence also holds: `sed -n '220,250p' src/types.ts` showed only server/tool policy fields, and `sed -n '115,180p' src/mcp-client.ts` showed `callMcpToolSync` invoking `tools/call` without argument policy. The proposed cross-runtime guarantee is nevertheless false for the current architecture. `nl -ba src/adapters/runtimes.ts | sed -n '120,215p;465,525p;545,590p'` showed the hook exits for every non-file-mutating tool at lines 130-133; Claude has actual hook configuration at 479-497; Codex merely receives an unreferenced shell script at 500-515; and Antigravity's matcher is only `write_file|edit_file` at 586-589. Extending the script cannot mechanically intercept Codex MCP calls without a real Codex hook or a mandatory proxy/dispatcher seam. The design also leaves `ask` semantics undefined for noninteractive direct-client and shell-hook paths. Shipping one canonical policy that is enforced by Claude, optionally by framework calls, and not by Codex would create a dangerous least-privilege illusion. A viable replacement must either be explicitly Claude-only plus direct-client enforcement, or route every runtime MCP call through one mandatory guarded broker.",
+        "Arena score 18.2/25 below threshold 19/25",
+        "Pillar alignment 2.6/5 below minimum 3/5"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Isolated Adaptive Black-Box QA Harness, Repro-Verified Bug Ledger & Stdio MCP Server (`sdd-qa`)",
+        "slug": "isolated-adaptive-blackbox-qa-harness-and-mcp",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "When the same coding loop writes both implementation and unit tests, it suffers from confirmation bias and reward hacking. SDD Forge currently has no standalone black-box QA runner that works against arbitrary repositories or running apps across UI, API, and Data surfaces: `factory fuzz` (`src/factory/operations.ts:353-634`) is an 8-probe white-box static regex scan over `src/`/`tests/` plus a hardcoded `mart_*` SQLite check requiring an SDD project; `reconcile` (`src/typed-reconciler.ts`) covers only `.sdd/*.yaml` and ODCS v3.1 SQLite tables; `skills/core/sdd-verify/SKILL.md` is a 46-line SDD Stage 6 prompt with no black-box isolation or UI/API harness; and upstream `mattpocock/diagnosing-bugs` is a white-box post-report debugging loop rather than isolated QA discovery. Without deterministic repro verification (2/2 re-runs), strict target blast-radius guards, secret/PII scrubbing, and a portable file + MCP bug interface, autonomous QA either hallucinates flaky 'bug slop' or risks mutating non-local targets.",
+        "evidence": "Explicitly requested with full architectural criteria in `improvements/inbox/005-design-isolated-adaptive-black-box-qa-skill-script-for-u.md`. Verified directly against codebase: `src/factory/operations.ts:353-634` (white-box regex + `mart_*` only), `skills/core/sdd-verify/SKILL.md:1-46` (no UI/API or non-SDD repo support), `src/typed-reconciler.ts:1-120` (ODCS-only), and `scripts/mcp/` (`context-board-mcp.ts`, `context-graph-mcp.ts`, `git-pr-mcp.ts`, `sqlite-readonly-mcp.ts`) proving SDD Forge already standardizes zero-dep JSON-RPC 2.0 stdio MCP servers under `scripts/mcp/` (not `src/mcp/`), alongside reusable zero-dep primitives in `src/secret-scanner.ts`, `src/inputs-hygiene.ts`, `src/factory/scope-guard.ts`, `src/factory/ui-server.ts:56-77`, and `src/factory/drivers/index.ts`.",
+        "sources": [
+          "improvements/inbox/005-design-isolated-adaptive-black-box-qa-skill-script-for-u.md",
+          "scripts/mcp/context-board-mcp.ts",
+          "src/factory/operations.ts",
+          "src/typed-reconciler.ts",
+          "skills/upstream/mattpocock/diagnosing-bugs/SKILL.md"
+        ],
+        "design": "Deliver a thin, strictly zero-external-npm-dependency black-box QA harness, portable skill, and stdio MCP bug server that runs cleanly on ANY repository or running application (no `.sdd/` required) while integrating cleanly with SDD Forge when desired:\n1. Core Harness (`src/qa-harness.ts`): (a) Adaptive Surface & Tool Auto-Discovery (`detectQaEnvironment`): reads an optional standalone `qa-target.yaml`/JSON config or CLI flags (`--spec`, `--holdouts`, `--ui-url`, `--api-url`, `--openapi`, `--db`, `--odcs`, `--out`) without requiring `.sdd/` (auto-discovering `.sdd/specs/` and `odps.yaml` only if present); probes available external tools via `Bun.which` (`playwright`/`@playwright/mcp`, `schemathesis`, `hurl`, `duckdb`) and falls back to built-in zero-dep engines (Bun `fetch` HTTP contract/boundary/5xx probe + `bun:sqlite` `{ readonly: true }` + `PRAGMA query_only = ON` + existing `src/typed-reconciler.ts` ODCS checks). (b) Blast-Radius & Safety Guardrails: hard loopback-only URL enforcement (`127.0.0.1`, `localhost`, `[::1]`, mirroring `src/factory/ui-server.ts:56-77`); non-local hosts require BOTH explicit `allow_hosts` config AND `--allow-non-local` CLI flag; defaults to safe read-only HTTP methods (`GET`/`HEAD`/`OPTIONS`) unless `allow_mutations: true` is opted in; caps `max_requests`, `max_duration_ms`, and `max_artifact_bytes`; enforces read-only DB mode. (c) Mechanical Black-Box / Holdout Isolation: creates an isolated QA context bundle directory containing ONLY pointers/copies of requirements (PRD/`spec.md`), OpenAPI/ODCS contracts, optional holdout scenarios, and running target URLs — never mounting `src/` or `tests/` into the QA brief; when invoking an optional LLM QA worker via `WorkerDriver`, runs with `accessMode: \"readonly\"` wrapped in `captureWorkspaceMutationSnapshot` + `detectUnauthorizedMutations` (`src/factory/scope-guard.ts`) to mechanically prove zero repo files were modified. (d) Anti-'Bug Slop' Repro-Verification Gate & Redacted Ledger: every candidate finding MUST carry an executable repro descriptor (`http` | `sql_readonly` | `command` | `playwright_spec`), MUST reproduce 2/2 consecutive runs (`min_repro_runs: 2`) matching expected vs. actual failure assertions (1/2 or 0/2 findings are quarantined as `UNVERIFIED_FLAKE` outside confirmed bugs), gets a deterministic SHA-256 deduplication fingerprint (`surface + target + failure_class + normalized_signature`) and 4-tier severity rubric (`critical` | `high` | `medium` | `low`), and passes mandatory redaction using `SECRET_PATTERNS` (`src/secret-scanner.ts`) plus email/phone/SSN/Luhn patterns (`src/inputs-hygiene.ts`) before emitting schema-validated `qa-report.json` (`schemas/qa-bug-report.schema.json`) + `qa-report.md`. Supports optional `--export-sdd-issues` to append confirmed `critical`/`high` bugs into `.sdd/context.yaml#issues` (`axis: \"runtime\"`) without coupling into `orchestrator.ts`.\n2. Stdio Bug MCP Server (`scripts/mcp/qa-bugs-mcp.ts`): follows the exact zero-dep JSON-RPC 2.0 stdio pattern of `scripts/mcp/context-board-mcp.ts`, backed by a `qa-report.json` file (`--report <path>`). Exposes 4 redacted tools: `qa_list_bugs({ severity?, surface?, status? })`, `qa_get_bug({ id })`, `qa_retest_bug({ id })` (re-executes the bug's deterministic repro probe live and returns `STILL_FAILING` | `FIXED` | `FLAKY`), and `qa_set_bug_status({ id, status, note?, waiver_reason? })` (mechanically refuses `status: \"fixed\"` unless `qa_retest_bug` returned `FIXED` or an explicit `waiver_reason` is recorded).\n3. Portable Skill (`skills/core/sdd-qa/SKILL.md`) & CLI (`src/cli.ts`, `package.json`): Agent-Skills-compliant `SKILL.md` usable standalone in any repo (Claude Code, Codex, Antigravity, Cursor) enforcing black-box discovery (never reading `src/`/`tests/` before filing verified bugs), tool-first delegation (`@playwright/mcp`/Playwright CLI, `schemathesis`/`hurl`, `sdd qa`), 2/2 repro proof, and handing confirmed bugs to downstream fixers (where `mattpocock/diagnosing-bugs` takes over for white-box root-cause fixing). CLI adds `bun run qa detect`, `bun run qa run`, `bun run qa verify --report <path>`, and `bun run qa mcp --report <path>`.",
+        "files_to_touch": [
+          "src/qa-harness.ts",
+          "scripts/mcp/qa-bugs-mcp.ts",
+          "schemas/qa-bug-report.schema.json",
+          "skills/core/sdd-qa/SKILL.md",
+          "src/cli.ts",
+          "package.json",
+          "tests/qa-harness.test.ts"
+        ],
+        "acceptance_criteria": [
+          "`bun run qa detect` runs at $0.00 in both SDD Forge projects and arbitrary non-SDD repositories (with zero `.sdd/` directory), reporting detected surfaces (UI/API/Data) and installed external tools (`playwright`, `schemathesis`, `hurl`, `duckdb`) vs. built-in zero-dep engines.",
+          "Blast-radius guard mechanically rejects non-loopback target URLs unless both `allow_hosts` and `--allow-non-local` are explicitly provided, blocks mutating HTTP verbs unless `allow_mutations: true`, enforces `max_requests`/`max_duration_ms` caps, and opens SQLite targets strictly read-only (`{ readonly: true }` + `PRAGMA query_only = ON`).",
+          "Black-box isolation bundle excludes `src/` and `tests/` from QA pointers, and any repo-attached QA run fails if `detectUnauthorizedMutations` detects a single modified source or test file.",
+          "Anti-bug-slop verifier executes every candidate repro 2/2 consecutive times; deterministic failures are deduplicated by SHA-256 fingerprint, validated against `schemas/qa-bug-report.schema.json`, scrubbed of all `SECRET_PATTERNS` and raw email/phone/SSN/card PII, and written to `qa-report.json` + `qa-report.md`; flaky 1/2 failures are quarantined as `UNVERIFIED_FLAKE`.",
+          "`scripts/mcp/qa-bugs-mcp.ts` passes MCP JSON-RPC 2.0 stdio handshake via `listMcpToolsSync`/`callMcpToolSync` (`src/mcp-client.ts`), serves redacted bugs via `qa_list_bugs`/`qa_get_bug`, re-runs deterministic probes via `qa_retest_bug`, and rejects `qa_set_bug_status(..., 'fixed')` without passing retest or explicit waiver.",
+          "`skills/core/sdd-qa/SKILL.md` passes `bun run validate` and compiles cleanly across all runtime adapters (`claude-code`, `codex`, `antigravity`), with zero external npm dependencies added to `package.json`."
+        ],
+        "test_plan": [
+          "Unit tests in `tests/qa-harness.test.ts` covering loopback-only URL guard (allows `127.0.0.1`/`localhost`/`[::1]`, blocks external hosts by default, allows only with explicit `allow_hosts` + opt-in), HTTP method safety guard, and request/time budget caps.",
+          "Integration test spinning up an ephemeral `Bun.serve` loopback HTTP API (with a deliberate 500 boundary bug + a deliberate 1-in-2 flaky endpoint + a secret/PII-leaking error body) and a temp read-only SQLite DB with a null/duplicate/PII invariant violation; verify 2/2 deterministic bugs are confirmed & redacted, 1/2 flaky endpoint is quarantined as `UNVERIFIED_FLAKE`, duplicate findings collapse to one SHA-256 fingerprint, and zero files in the temp repo are mutated.",
+          "Standalone non-SDD repo test running `qa detect` and `qa run` in a temp directory with no `.sdd/` folder, only a `PRD.md` + `openapi.json` + loopback server.",
+          "Stdio MCP integration test driving `scripts/mcp/qa-bugs-mcp.ts` via `listMcpToolsSync` and `callMcpToolSync` (`src/mcp-client.ts`) to verify `qa_list_bugs`, `qa_get_bug`, `qa_set_bug_status` rejection before fix, `qa_retest_bug` transitioning `STILL_FAILING -> FIXED` once the loopback server bug is patched, and clean status closure.",
+          "Run `bun run check:all && bun run secrets:check` to confirm schema validation, `SKILL.md` frontmatter, compile parity, and zero regressions."
+        ],
+        "doc_updates": [
+          "README.md (add `bun run qa` CLI commands and black-box QA capability under Pillar 3 Separation of Powers)",
+          "docs/guides/blackbox-qa.md (standalone non-SDD repo usage, tool-first Playwright/Schemathesis/Hurl integration, safety guardrails, and `qa-bugs-mcp.ts` agent workflow)",
+          "docs/README.md (index the new black-box QA guide)"
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "isolated-adaptive-blackbox-qa-harness-and-mcp",
+        "veto": true,
+        "veto_reason": "violates_pillars",
+        "critique": "The capability gap is real, but this design does not mechanically provide its claimed isolation. `rg -n -i \"black[- ]box|schemathesis|qa findings|bug ledger|qa runner|ui_url|api_url\" src skills/core tests schemas README.md` returned no matches, while `find scripts/mcp -maxdepth 2 -type f -print | sort` returned only the four existing context-board, context-graph, git-pr, and SQLite-readonly servers. However, excluding `src/` and `tests/` from a brief and applying `captureWorkspaceMutationSnapshot` proves only that files were not changed; it cannot prevent the QA worker from reading source or holdouts. More seriously, the ledger accepts executable `command` repro descriptors and the MCP server re-executes them from a report file, creating an arbitrary-command boundary with no signature, command allowlist, or OS sandbox. The MCP surface also mutates status and permits waiver-based closure, contradicting the safer read-only ledger pattern and introducing NO_UNDO/trust concerns. `allow_mutations: true` lacks the disposable-environment requirement present in the safer sibling candidate. Scope is also excessive: adaptive UI/API/data discovery, agent isolation, external-tool orchestration, reporting, mutable MCP, CLI, and a portable skill are bundled into one change. Split out a read-only schema/ledger and one bounded deterministic HTTP adapter first. Audit precondition: `sed -n '1,240p' .claude/worker.md` returned `No such file or directory`; `find .. -path '*/.claude/worker.md'` found only Data Product fixture copies, so none was substituted.",
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 1,
+          "pillar_alignment": 1,
+          "evidence_strength": 3
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.4,
+        "novelty_vs_codebase": 5,
+        "simplicity_fit": 2.2,
+        "pillar_alignment": 2.6,
+        "evidence_strength": 3.8
+      },
+      "totalScore": 18,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [violates_pillars]: The capability gap is real, but this design does not mechanically provide its claimed isolation. `rg -n -i \"black[- ]box|schemathesis|qa findings|bug ledger|qa runner|ui_url|api_url\" src skills/core tests schemas README.md` returned no matches, while `find scripts/mcp -maxdepth 2 -type f -print | sort` returned only the four existing context-board, context-graph, git-pr, and SQLite-readonly servers. However, excluding `src/` and `tests/` from a brief and applying `captureWorkspaceMutationSnapshot` proves only that files were not changed; it cannot prevent the QA worker from reading source or holdouts. More seriously, the ledger accepts executable `command` repro descriptors and the MCP server re-executes them from a report file, creating an arbitrary-command boundary with no signature, command allowlist, or OS sandbox. The MCP surface also mutates status and permits waiver-based closure, contradicting the safer read-only ledger pattern and introducing NO_UNDO/trust concerns. `allow_mutations: true` lacks the disposable-environment requirement present in the safer sibling candidate. Scope is also excessive: adaptive UI/API/data discovery, agent isolation, external-tool orchestration, reporting, mutable MCP, CLI, and a portable skill are bundled into one change. Split out a read-only schema/ledger and one bounded deterministic HTTP adapter first. Audit precondition: `sed -n '1,240p' .claude/worker.md` returned `No such file or directory`; `find .. -path '*/.claude/worker.md'` found only Data Product fixture copies, so none was substituted.",
+        "Arena score 18/25 below threshold 19/25",
+        "Pillar alignment 2.6/5 below minimum 3/5"
+      ]
+    }
+  ]
+}

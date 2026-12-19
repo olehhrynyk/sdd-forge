@@ -69,7 +69,9 @@ import {
 import {
   auditWorktreeDiffScope,
   captureWorkspaceMutationSnapshot,
+  detectPreImplementationMutations,
   detectUnauthorizedMutations,
+  PRE_IMPLEMENTATION_STAGES,
   type WorkspaceMutationSnapshot,
 } from "./scope-guard.ts";
 import { approveGate, persistContext, planNextFactoryAction } from "./state-machine.ts";
@@ -939,6 +941,70 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       timestamp: new Date().toISOString(),
       step,
       action: `SCOPE_GUARD(${stageLabel})`,
+      role: roleLabel,
+      model: "deterministic-harness",
+      verdict: "FAIL",
+      durationMs: 0,
+      summary: msg,
+    });
+    saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+    return {
+      runId,
+      status: "BLOCKED",
+      driver: driverId,
+      blockedReason: msg,
+      reconciliation: reconciliationSummary,
+      fixCyclesUsed,
+      stepsExecuted: step,
+      totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+      pullRequest: activePr ?? undefined,
+      timeline,
+    };
+  };
+
+  const enforcePreImplementationFence = (
+    stageLabel: string,
+    roleLabel: string,
+    beforeSnap: WorkspaceMutationSnapshot | null,
+    activeProject: LoadedProject,
+  ): FactoryRunResult | null => {
+    if (!enforceDiffScope || !beforeSnap) return null;
+    const mut = detectPreImplementationMutations(rootDir, beforeSnap, stageLabel, {
+      quarantineTag: `${runId}-${stageLabel}-step-${step}`,
+    });
+    if (mut.ok) return null;
+    const detail = mut.violations.map((v) => v.detail).join("; ");
+    const revertNote =
+      mut.revertedPaths.length > 0 ? ` (reverted tracked: ${mut.revertedPaths.join(", ")})` : "";
+    const quarantineNote =
+      mut.quarantinedPaths.length > 0
+        ? ` (quarantined untracked to: ${mut.quarantinedPaths.map((q) => q.quarantinedTo).join(", ")})`
+        : "";
+    const msg = `Pre-implementation write fence blocked ${roleLabel} during '${stageLabel}': ${detail}${revertNote}${quarantineNote}`;
+    options.onEvent?.(`[SCOPE-GUARD] ${msg}`);
+    activeProject.context.issues = activeProject.context.issues ?? [];
+    activeProject.context.issues.push({
+      id: `SCOPE-PREIMPL-${step}`,
+      axis: "standards",
+      severity: "blocking",
+      description: msg,
+      evidence: mut.violations.map((v) => v.path).join(", "),
+      status: "open",
+    });
+    persistContext(rootDir, activeProject.context, contextPath);
+    appendAudit(
+      rootDir,
+      activeProject.context.artifacts?.audit_trail_path,
+      activeProject.context.stage.current,
+      `factory:scope-guard:${roleLabel}`,
+      `sdd-factory:scope-preimpl-${stageLabel}`,
+      "FAIL",
+      msg,
+    );
+    timeline.push({
+      timestamp: new Date().toISOString(),
+      step,
+      action: `SCOPE_GUARD_PREIMPL(${stageLabel})`,
       role: roleLabel,
       model: "deterministic-harness",
       verdict: "FAIL",
@@ -1948,7 +2014,25 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
       const runtimeVerifyBefore =
         enforceDiffScope && action.stage === "runtime_verify" ? captureWorkspaceMutationSnapshot(rootDir) : null;
-      let res = await stageDriver.dispatch(brief);
+      const preImplBefore =
+        enforceDiffScope && PRE_IMPLEMENTATION_STAGES.has(action.stage)
+          ? captureWorkspaceMutationSnapshot(rootDir)
+          : null;
+      let res: Awaited<ReturnType<typeof stageDriver.dispatch>>;
+      try {
+        res = await stageDriver.dispatch(brief);
+      } catch (dispatchErr) {
+        if (preImplBefore) {
+          const preImplGuardOnErr = enforcePreImplementationFence(
+            action.stage,
+            `${action.role}[${stageDriverId}]`,
+            preImplBefore,
+            loadProject(rootDir, loadOpts),
+          );
+          if (preImplGuardOnErr) return preImplGuardOnErr;
+        }
+        throw dispatchErr;
+      }
 
       // Stage 6 runtime_verify sandbox network/socket fallback:
       // If the verifier driver fails due to sandbox network/localhost socket restrictions (e.g., Codex Seatbelt),
@@ -1997,6 +2081,15 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       }
 
       const reloaded = loadProject(rootDir, loadOpts);
+      if (preImplBefore) {
+        const preImplGuard = enforcePreImplementationFence(
+          action.stage,
+          `${action.role}[${stageDriverId}]`,
+          preImplBefore,
+          reloaded,
+        );
+        if (preImplGuard) return preImplGuard;
+      }
       if (action.stage === "runtime_verify") {
         const verifyGuard = enforceReadonlyOrVerifyGuard(
           "runtime_verify",

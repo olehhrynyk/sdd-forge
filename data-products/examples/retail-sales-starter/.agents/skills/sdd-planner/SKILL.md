@@ -47,6 +47,7 @@ Transforms the approved spec and design into an executable dependency graph (DAG
 |---|---|
 | "Task 1: build all models. Task 2: build all transforms. Task 3: write all tests." | Horizontal slicing hides integration errors until the end and breaks TDD. Slice vertically so every task proves behavior end-to-end. |
 | "Leave `output_paths` vague; we'll figure it out while coding." | Explicit `output_paths` enable deterministic guard hooks, safe parallel worktrees, and surgical Tier 1 Amendments later. |
+| "I already see the full implementation — let me write `src/` and `tests/` right now while planning." | Stage 3 is planning only. Record interfaces, seams, and acceptance criteria in `.sdd/`/`docs/`; writing `src/`, `tests/`, or build manifests before Gate 4 is mechanically blocked and quarantined by the pre-implementation write fence. |
 
 ## Exit Criteria
 

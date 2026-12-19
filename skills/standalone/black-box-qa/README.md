@@ -1,0 +1,124 @@
+# `black-box-qa` — Standalone User & Adaptation Guide
+
+A **100% self-contained, drop-in Agent Skill** for independent black-box QA across **UI**, **API**, and **Data** surfaces. Copy this single folder into **any repository** — no framework, no `package.json` dependencies, and no `.sdd/` directory required.
+
+---
+
+## 1. Install Into Any Repository (Copy 1 Folder)
+
+Copy `black-box-qa/` into your coding agent's skills directory (works across Claude Code, Codex, Antigravity, Cursor, and Windsurf):
+
+```bash
+# Claude Code
+cp -R skills/standalone/black-box-qa /path/to/your-repo/.claude/skills/black-box-qa
+
+# OpenAI Codex
+cp -R skills/standalone/black-box-qa /path/to/your-repo/.agents/skills/black-box-qa
+
+# Google Antigravity
+cp -R skills/standalone/black-box-qa /path/to/your-repo/.agent/skills/black-box-qa
+
+# Cursor
+cp -R skills/standalone/black-box-qa /path/to/your-repo/.cursor/skills/black-box-qa
+```
+
+Or keep it anywhere on your machine (e.g. `~/.skills/black-box-qa`) and run its scripts against any repo with `--root /path/to/repo`.
+
+---
+
+## 2. Quick Start (With Bun Installed)
+
+The bundled `scripts/qa.js` and `scripts/qa-findings-mcp.js` are self-contained zero-dependency Bun scripts (only built-in `node:*` and `bun:*` modules).
+
+```bash
+# 1. Auto-detect requirements, OpenAPI/ODCS contracts, DBs, and installed external tools ($0.00)
+bun .claude/skills/black-box-qa/scripts/qa.js detect --root .
+
+# 2. Copy the starter target config and customize your local URLs / DB / assertions
+cp .claude/skills/black-box-qa/templates/qa-target.yaml ./qa-target.yaml
+
+# 3. Run black-box QA (writes .qa-reports/qa-findings.json + .qa-reports/qa-findings.md)
+bun .claude/skills/black-box-qa/scripts/qa.js run --root . --config qa-target.yaml --strict
+```
+
+Or skip creating a config file and pass flags directly:
+
+```bash
+bun .claude/skills/black-box-qa/scripts/qa.js run --root . \
+  --api-url http://127.0.0.1:8000 \
+  --openapi openapi.json \
+  --ui-url http://127.0.0.1:3000 \
+  --db data/app.sqlite
+```
+
+---
+
+## 3. Quick Start (Without Bun — Pure Python / Go / Java / Any Repo)
+
+If Bun is **not** installed in your target repo or CI container, the skill still works out of the box:
+1. Invoke `/black-box-qa` (or ask your agent: *"Use the `black-box-qa` skill against `PRD.md` and `http://127.0.0.1:8000`"*).
+2. The agent reads `SKILL.md` and loads only the matching surface guides under `references/`:
+   - `references/ui.md` → drives `@playwright/mcp` or local Playwright CLI (`npx playwright test` if installed) or `curl` HTML/asset checks.
+   - `references/api.md` → runs `schemathesis`, `hurl`, or `curl` against OpenAPI / declared routes.
+   - `references/data.md` → runs read-only SQL via `sqlite3`, `psql`, `duckdb -readonly`, warehouse CLIs (`bq`, `snow`), or read-only DB MCP servers.
+   - `references/bug-report.md` → enforces `2/2` repro confirmation, secret/PII redaction, and writes `.qa-reports/qa-findings.md` (and `.json`).
+
+---
+
+## 4. Adapting This Skill to Your Project
+
+### A. Adapt Target Surfaces (`qa-target.yaml`)
+Start from `templates/qa-target.yaml` and enable only the surfaces you have:
+- **UI only**: keep `surfaces.ui` (`url`, `routes`, `expect_text`, `forbid_text`, optional `playwright_spec`).
+- **API only**: keep `surfaces.api` (`base_url`, `openapi`, optional `hurl_dir`, explicit `routes`).
+- **Any Database / Warehouse**: set `surfaces.data.engine`:
+  - `sqlite`: `path: data/app.sqlite` (plus optional `odcs: contracts/orders.odcs.yaml`)
+  - `postgres` / `mysql`: `dsn_env: QA_DB_URL` (env-only — never put inline passwords in YAML!)
+  - `duckdb`: `path: data/warehouse.duckdb` (uses installed `duckdb -readonly -json` CLI; works on Parquet/Iceberg too)
+  - `mcp`: `mcp_server: warehouse` + `mcp_tool: query_readonly` (connects to any Snowflake, BigQuery, Databricks, or Postgres read-only MCP server in `.mcp.json`)
+
+### B. Adapt Domain Rules & Scenarios
+You can tailor the skill to your company's domain without touching any scripts:
+1. Add project-specific invariants (e.g. currency rounding, GDPR fields, SLA headers, role-based access scenarios) directly to `qa-target.yaml` (`routes`, `queries`, `expect_text`, `forbid_text`).
+2. Add or edit bullets in `references/ui.md`, `references/api.md`, or `references/data.md` (for example, adding your app's auth test-user env vars or warehouse naming conventions).
+3. Keep hidden holdout scenarios outside your coding agent's workspace (e.g., `../qa-holdouts/qa-target.yaml`) and invoke `bun .../scripts/qa.js run --config ../qa-holdouts/qa-target.yaml`.
+
+### C. Expose Findings via Read-Only MCP (For Coding Agents / Fix Loops)
+To let Claude Code, Codex, Antigravity, or Cursor query verified findings safely without granting shell-execution or mutation authority, add this to `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "qa_findings": {
+      "command": "bun",
+      "args": [
+        ".claude/skills/black-box-qa/scripts/qa-findings-mcp.js",
+        "--report",
+        ".qa-reports/qa-findings.json"
+      ]
+    }
+  }
+}
+```
+
+Available read-only MCP tools:
+- `qa_list_findings({ severity?, surface?, status?, limit? })`
+- `qa_get_finding({ id })`
+- `qa_get_repro({ id })`
+
+---
+
+## 5. Safety Defaults (Never Relax on Production)
+
+| Guardrail | Default Behavior | How to Opt In When Needed |
+|---|---|---|
+| **Host allowlist** | Loopback (`127.0.0.1`, `localhost`, `[::1]`) only; redirects revalidated against SSRF | Set `allow_hosts: ["staging.example.com"]` **and** pass `--allow-non-local` |
+| **HTTP methods** | Read-only (`GET`, `HEAD`, `OPTIONS`) only | Set `allow_mutations: true` **and** `environment: local\|disposable` (always blocked on `production`) |
+| **SQL queries** | `SELECT` / `WITH` / `PRAGMA` / `EXPLAIN` only; single statement; env-only `dsn_env` | Non-negotiable (always read-only) |
+| **Flake filter** | `min_repro_runs: 2` (`2/2` = `verified`, `1/2` = non-blocking `flaky`) | Tune `min_repro_runs` (`1..5`) in `qa-target.yaml` |
+
+---
+
+## 6. Upgrading the Bundle
+
+Inside SDD Forge, `scripts/qa.js` and `scripts/qa-findings-mcp.js` are generated deterministically from TypeScript sources via `bun run qa:bundle` (and verified in CI via `bun run qa:bundle:check`). To upgrade a copied external repo, replace the `black-box-qa/scripts/` files (and any updated `references/` you haven't customized) with the newer release.

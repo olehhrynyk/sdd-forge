@@ -47,6 +47,29 @@ export interface UnauthorizedMutationResult {
   revertedPaths: string[];
 }
 
+export type PreImplementationStage = "discovery" | "requirements" | "specification" | "planning";
+
+export const PRE_IMPLEMENTATION_STAGES: ReadonlySet<string> = new Set<PreImplementationStage>([
+  "discovery",
+  "requirements",
+  "specification",
+  "planning",
+]);
+
+export interface QuarantinedFileRecord {
+  original: string;
+  quarantinedTo: string;
+}
+
+export interface PreImplementationMutationResult {
+  ok: boolean;
+  stage: string;
+  changedFiles: DiffFileChange[];
+  violations: ScopeViolation[];
+  revertedPaths: string[];
+  quarantinedPaths: QuarantinedFileRecord[];
+}
+
 const IMMUTABLE_GOVERNANCE_PATHS = new Set([".sdd/config.yaml", ".sdd/constitution.md"]);
 
 const IGNORED_WALK_DIRS = new Set([
@@ -94,6 +117,29 @@ const VERIFY_PROTECTED_PREFIXES = [
   "skills/",
   "adapters/",
 ];
+
+const PRE_IMPL_ALLOWED_EXACT = new Set(["odps.yaml"]);
+
+const PRE_IMPL_ALLOWED_PREFIXES = [
+  ".sdd/",
+  "docs/",
+  "openspec/",
+  ".specify/",
+  "specs/",
+  ".kiro/",
+  "contracts/",
+  ".claude/",
+  ".agents/",
+  ".agent/",
+];
+
+function isPreImplementationAllowedPath(rel: string): boolean {
+  const norm = normalizeScopePath(rel);
+  if (!norm) return true;
+  if (IMMUTABLE_GOVERNANCE_PATHS.has(norm)) return false;
+  if (PRE_IMPL_ALLOWED_EXACT.has(norm)) return true;
+  return PRE_IMPL_ALLOWED_PREFIXES.some((prefix) => norm.startsWith(prefix));
+}
 
 export function normalizeScopePath(raw: string): string {
   return raw
@@ -509,5 +555,105 @@ export function detectUnauthorizedMutations(
     changedFiles,
     violations,
     revertedPaths,
+  };
+}
+
+/**
+ * Post-dispatch pre-implementation write fence for Stages 0–3 (`discovery`, `requirements`,
+ * `specification`, `planning`) across all CLI drivers (IMP-020).
+ *
+ * Allows edits strictly to planning/spec/doc/contract surfaces (excluding immutable `.sdd/config.yaml`
+ * and `.sdd/constitution.md`). Reverts tracked violations via `git checkout --` and moves newly added
+ * untracked files into `.sdd/audit/quarantine/` (preserving NO_UNDO recoverability without leaving
+ * premature code in the workspace).
+ */
+export function detectPreImplementationMutations(
+  rootDir: string,
+  before: WorkspaceMutationSnapshot,
+  stage: string,
+  opts?: { revertOnViolation?: boolean; quarantineTag?: string },
+): PreImplementationMutationResult {
+  const revertOnViolation = opts?.revertOnViolation ?? true;
+  const changedFiles = listChangesSinceSnapshot(rootDir, before).filter((c) => !isEphemeralPath(c.path));
+  const violations: ScopeViolation[] = [];
+  const trackedRevertCandidates: string[] = [];
+  const addedQuarantineCandidates: string[] = [];
+
+  for (const change of changedFiles) {
+    const norm = normalizeScopePath(change.path);
+    if (IMMUTABLE_GOVERNANCE_PATHS.has(norm)) {
+      violations.push({
+        kind: "immutable_governance",
+        path: norm,
+        detail: `Pre-implementation stage '${stage}' ${change.kind} immutable governance file '${norm}'.`,
+      });
+      if (change.kind === "modified" || change.kind === "deleted") {
+        trackedRevertCandidates.push(norm);
+      } else {
+        addedQuarantineCandidates.push(norm);
+      }
+      continue;
+    }
+
+    if (!isPreImplementationAllowedPath(norm)) {
+      violations.push({
+        kind: "unauthorized_mutation",
+        path: norm,
+        detail: `Pre-implementation stage '${stage}' ${change.kind} non-planning path '${norm}' before Gate 3/4 approval.`,
+      });
+      if (change.kind === "modified" || change.kind === "deleted") {
+        trackedRevertCandidates.push(norm);
+      } else {
+        addedQuarantineCandidates.push(norm);
+      }
+    }
+  }
+
+  const revertedPaths: string[] = [];
+  const quarantinedPaths: QuarantinedFileRecord[] = [];
+
+  if (revertOnViolation) {
+    if (before.isGitRepo && trackedRevertCandidates.length > 0) {
+      for (const rel of trackedRevertCandidates) {
+        const checkTracked = runGit(["ls-files", "--error-unmatch", "--", rel], rootDir);
+        if (checkTracked.ok) {
+          const res = runGit(["checkout", "--", rel], rootDir);
+          if (res.ok) revertedPaths.push(rel);
+        }
+      }
+    }
+
+    if (addedQuarantineCandidates.length > 0) {
+      const safeTag = (opts?.quarantineTag ?? `${stage}-${Date.now()}`).replace(/[^a-zA-Z0-9._-]/g, "-");
+      const quarantineRoot = path.join(rootDir, ".sdd/audit/quarantine", safeTag);
+      for (const rel of addedQuarantineCandidates) {
+        const srcAbs = path.resolve(rootDir, rel);
+        if (!srcAbs.startsWith(path.resolve(rootDir) + path.sep) || !fs.existsSync(srcAbs)) continue;
+        const dstRel = normalizeScopePath(path.join(".sdd/audit/quarantine", safeTag, rel));
+        const dstAbs = path.join(quarantineRoot, rel);
+        try {
+          fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+          fs.renameSync(srcAbs, dstAbs);
+          quarantinedPaths.push({ original: rel, quarantinedTo: dstRel });
+        } catch {
+          try {
+            fs.copyFileSync(srcAbs, dstAbs);
+            fs.unlinkSync(srcAbs);
+            quarantinedPaths.push({ original: rel, quarantinedTo: dstRel });
+          } catch {
+            // Preserve original file if quarantine copy fails
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    stage,
+    changedFiles,
+    violations,
+    revertedPaths,
+    quarantinedPaths,
   };
 }

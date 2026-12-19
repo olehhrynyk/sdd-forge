@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sdd-forge.local/schemas/qa-findings.schema.json",
+  "title": "SDD Forge Repro-Verified Black-Box QA Findings Ledger",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "generatedAt",
+    "targetRoot",
+    "environment",
+    "minReproRuns",
+    "surfacesEvaluated",
+    "toolsDetected",
+    "skippedSurfaces",
+    "summary",
+    "findings"
+  ],
+  "properties": {
+    "schemaVersion": { "type": "string", "const": "1.0.0" },
+    "generatedAt": { "type": "string", "minLength": 1 },
+    "targetRoot": { "type": "string", "minLength": 1 },
+    "environment": { "type": "string", "enum": ["local", "disposable", "staging", "production"] },
+    "minReproRuns": { "type": "integer", "minimum": 1 },
+    "requirements": { "type": "array", "items": { "type": "string" } },
+    "surfacesEvaluated": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["ui", "api", "data", "cross-surface"] }
+    },
+    "toolsDetected": {
+      "type": "object",
+      "additionalProperties": { "type": "boolean" }
+    },
+    "skippedSurfaces": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["surface", "reason"],
+        "properties": {
+          "surface": { "type": "string" },
+          "adapter": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "budgetUsage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requestsUsed": { "type": "integer", "minimum": 0 },
+        "maxRequests": { "type": "integer", "minimum": 1 },
+        "durationMs": { "type": "integer", "minimum": 0 },
+        "maxDurationMs": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "verified", "flaky", "bySeverity", "bySurface", "blockingCount"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "verified": { "type": "integer", "minimum": 0 },
+        "flaky": { "type": "integer", "minimum": 0 },
+        "blockingCount": { "type": "integer", "minimum": 0 },
+        "bySeverity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["critical", "high", "medium", "low"],
+          "properties": {
+            "critical": { "type": "integer", "minimum": 0 },
+            "high": { "type": "integer", "minimum": 0 },
+            "medium": { "type": "integer", "minimum": 0 },
+            "low": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "bySurface": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "fingerprint",
+          "status",
+          "severity",
+          "surface",
+          "adapter",
+          "failureClass",
+          "title",
+          "target",
+          "expected",
+          "actual",
+          "reproRuns",
+          "reproPassed",
+          "repro",
+          "evidence",
+          "occurrences"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "fingerprint": { "type": "string", "pattern": "^[a-f0-9]{16,64}$" },
+          "status": { "type": "string", "enum": ["verified", "flaky"] },
+          "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+          "surface": { "type": "string", "enum": ["ui", "api", "data", "cross-surface"] },
+          "adapter": { "type": "string", "minLength": 1 },
+          "failureClass": { "type": "string", "minLength": 1 },
+          "title": { "type": "string", "minLength": 1 },
+          "target": { "type": "string", "minLength": 1 },
+          "expected": { "type": "string", "minLength": 1 },
+          "actual": { "type": "string", "minLength": 1 },
+          "reproRuns": { "type": "integer", "minimum": 1 },
+          "reproPassed": { "type": "integer", "minimum": 0 },
+          "occurrences": { "type": "integer", "minimum": 1 },
+          "requirementRef": { "type": "string" },
+          "repro": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "summary"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["http", "sql_readonly", "playwright", "schemathesis", "hurl", "odcs", "ui_http"] },
+              "summary": { "type": "string", "minLength": 1 },
+              "method": { "type": "string" },
+              "url": { "type": "string" },
+              "sql": { "type": "string" },
+              "hint": { "type": "string" }
+            }
+          },
+          "evidence": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

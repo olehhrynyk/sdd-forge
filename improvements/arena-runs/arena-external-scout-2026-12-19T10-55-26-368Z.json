@@ -1,0 +1,278 @@
+{
+  "runId": "arena-1797677351685",
+  "flow": "external-scout",
+  "timestamp": "2026-12-19T10:55:26.368Z",
+  "advocateDriver": "antigravity-cli+codex-cli",
+  "advocateDrivers": [
+    "antigravity-cli",
+    "codex-cli"
+  ],
+  "skepticDriver": "codex-cli",
+  "webSearchEnabled": false,
+  "minScore": 19,
+  "candidatesEvaluated": 3,
+  "winnersCount": 1,
+  "scored": [
+    {
+      "pitch": {
+        "title": "Enforce factory.mcp_policy Denylists & Parameter-Scoped MCP Permission Rules Across Headless Drivers (--disallowedTools), Compiled .claude/settings.json, and PreToolUse Hooks",
+        "slug": "enforced-parameterized-mcp-policy-guards",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "SDD Forge's unified `factory.mcp_policy` (IMP-017) computes `deniedTools` in `src/factory/harness-check.ts:185-239` and documents server-level denylists such as `denied_tools: { gitlab_enterprise: [\"delete_branch\"] }` in `docs/guides/enterprise-integrations.md:467-469`. However, `resolvedMcp.deniedTools` is silently dropped everywhere at runtime: (1) `ClaudeCliDriver.dispatch()` (`src/factory/drivers/index.ts:210-228`) appends `resolvedMcp.allowedTools` (which emits `mcp__gitlab_enterprise__*` when `allowed_tools` is omitted for that server) to `--allowedTools` and NEVER passes `--disallowedTools`, leaving denied tools fully exposed; (2) `src/adapters/runtimes.ts:491-509` compiles `.claude/settings.json` with only `hooks` and zero `permissions.{deny,ask}` rules for interactive sessions; and (3) coarse tool-name rules cannot restrict a single parameter (e.g., denying `mcp__github__create_pull_request(repo:prod-*)` or requiring approval on production targets), a capability Claude Code v2.1.352 now enforces natively.",
+        "evidence": "Verified directly in codebase: `git grep deniedTools src/ tests/` shows `deniedTools` is only produced in `src/factory/harness-check.ts:54,191,223,238` and asserted in `tests/harness-check.test.ts:159`, with ZERO consumers in `src/factory/drivers/index.ts` or `src/adapters/runtimes.ts`. In `src/factory/drivers/index.ts:210-228`, `ClaudeCliDriver` reads only `resolvedMcp.allowedTools` and ignores `resolvedMcp.deniedTools`, making the exact documented config in `docs/guides/enterprise-integrations.md:467-469` (`gitlab_enterprise: [\"delete_branch\"]`) a silent no-op. Curated external evidence: `anthropics/claude-code` release v2.1.352 (2026-12-17) added settings-file support for `deny` and `ask` rules scoped to one parameter of an MCP tool, e.g. `mcp__github__create_pull_request(repo:acme*)`.",
+        "sources": [
+          "https://github.com/anthropics/claude-code/releases/tag/v2.1.352"
+        ],
+        "design": "Close the silent `denied_tools` security hole and unlock canonical parameter-scoped MCP guardrails across both headless Factory drivers and compiled interactive runtimes with zero external npm dependencies:\n\n1. **Canonical Policy Schema (`src/types.ts`, `schemas/config.schema.json`)**:\n   - Add optional `ask_tools?: Record<string, string[]>` to `FactoryMcpPolicyConfig` alongside `allowed_tools` and `denied_tools`.\n   - Allow both plain tool names (`delete_branch`) and single-parameter glob specifiers (`create_pull_request(repo:prod-*)`) in `denied_tools` and `ask_tools`, validated with a strict regex helper `parseMcpToolRule()` (`^[a-zA-Z0-9_.*-]+(?:\\([a-zA-Z0-9_.-]+:[^)\\s]+\\))?$`).\n\n2. **Unified Policy Resolution & Preflight Compatibility (`src/factory/harness-check.ts`)**:\n   - Extend `resolveAllowedMcpTools()` to return `{ allowedTools, deniedTools, askTools, warnings }`, normalizing server-scoped rules to `mcp__<server>__<toolSpec>` (and warning on malformed rule syntax rather than silently ignoring).\n   - Ensure `checkMcpServersPreflight()` (`factory doctor`) strips optional `(...)` parameter predicates when verifying base tool names against live `tools/list` output, and validates that every server referenced in `denied_tools`/`ask_tools` has valid rule syntax.\n\n3. **Headless Driver Enforcement (`src/factory/drivers/index.ts`)**:\n   - Update `ClaudeCliDriver.dispatch()` to pass `--disallowedTools <resolvedMcp.deniedTools.join(\",\")>` whenever `resolvedMcp.deniedTools.length > 0`, ensuring `denied_tools` mechanically overrides `mcp__<server>__*` wildcards.\n   - Record the enforced `--disallowedTools` flag in `commandsRun` for full auditability.\n\n4. **Compiled Interactive Runtime Enforcement (`src/adapters/runtimes.ts`)**:\n   - When `project.config.factory?.mcp_policy` declares non-empty `denied_tools` or `ask_tools`, compile `permissions: { deny: [...], ask: [...] }` deterministically into `.claude/settings.json` (preserving byte-identical `.claude/settings.json` output when `mcp_policy` has no `denied_tools`/`ask_tools`, so zero existing projects drift).\n   - In `renderPreToolUseHook()` (shared by Claude Code and Antigravity interactive hooks), when `mcp_policy.denied_tools` is configured, also register a `PreToolUse` matcher for `mcp__.*` that checks the incoming `tool_name` and optional single-parameter glob (`tool_input[param]`) against the compiled denylist and exits `2` on match—providing defense-in-depth across runtimes and older CLI versions.",
+        "files_to_touch": [
+          "src/types.ts",
+          "schemas/config.schema.json",
+          "src/factory/harness-check.ts",
+          "src/factory/drivers/index.ts",
+          "src/adapters/runtimes.ts",
+          "tests/harness-check.test.ts",
+          "tests/compiler.test.ts",
+          "docs/guides/drivers-auth-and-budgets.md",
+          "docs/guides/enterprise-integrations.md"
+        ],
+        "acceptance_criteria": [
+          "`ClaudeCliDriver.dispatch()` mechanically passes `--disallowedTools` containing every resolved `mcp__<server>__<tool>` (including parameter-scoped rules) whenever `factory.mcp_policy.denied_tools` is non-empty, even when `allowed_tools` is omitted for that server.",
+          "`resolveAllowedMcpTools()` returns `deniedTools` and `askTools` with validated plain and single-parameter `tool(param:glob)` specifiers, and `factory doctor` validates base tool names cleanly without false positives on parameterized rules.",
+          "`compileRuntimeAdapter()` emits `permissions.deny` and `permissions.ask` into `.claude/settings.json` when `factory.mcp_policy.{denied_tools,ask_tools}` are configured, while leaving `.claude/settings.json` byte-identical for projects without `denied_tools`/`ask_tools`.",
+          "Compiled `PreToolUse` hook scripts block matching `mcp__*` tool calls (both exact tool matches and `param:glob` parameter matches) with exit code `2` while allowing non-matching parameter values.",
+          "`bun run check:all` and `bun run secrets:check` pass with zero external dependencies."
+        ],
+        "test_plan": [
+          "Unit tests in `tests/harness-check.test.ts`: Verify `resolveAllowedMcpTools()` resolves plain + parameterized `denied_tools` and `ask_tools` (e.g., `create_pull_request(repo:prod-*)`), rejects/warns on malformed predicates, and verifies `checkMcpServersPreflight()` passes against live `tools/list` when parameterized rules reference real base tools.",
+          "Driver CLI-arg capture test in `tests/harness-check.test.ts` (using a stub `SDD_CLAUDE_BIN` echo script): Verify `ClaudeCliDriver` passes `--disallowedTools mcp__gitlab_enterprise__delete_branch,mcp__github__create_pull_request(repo:prod-*)` alongside `--allowedTools`.",
+          "Compiler & PreToolUse Hook execution test in `tests/compiler.test.ts`: Verify `.claude/settings.json` omits `permissions` when `mcp_policy` is absent (zero drift), emits deterministic `permissions.{deny,ask}` when configured, and piping synthetic `PreToolUse` JSON payloads for `mcp__github__create_pull_request` with `{ repo: \"prod-core\" }` exits `2` while `{ repo: \"sandbox-demo\" }` exits `0`."
+        ],
+        "doc_updates": [
+          "Update `docs/guides/drivers-auth-and-budgets.md` (`mcp_policy` section) with `--disallowedTools` enforcement, `ask_tools`, and parameter-scoped `tool(param:glob)` examples.",
+          "Update `docs/guides/enterprise-integrations.md` Section 7 (`Locking Down Tool Access`) to document parameter-scoped `denied_tools`/`ask_tools` compiled into `.claude/settings.json` and `PreToolUse` hooks."
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 5,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "enforced-parameterized-mcp-policy-guards",
+        "veto": true,
+        "veto_reason": "violates_pillars",
+        "critique": "The underlying security defect is confirmed: `rg -n 'deniedTools|--disallowedTools|permissions:|ask_tools|denied_tools' ...` found `deniedTools` produced in `harness-check.ts` and asserted in one test, but no `--disallowedTools` consumer; `ClaudeCliDriver` only appends `allowedTools`, so a wildcard still exposes denied tools. The external claim is also valid: opening `https://github.com/anthropics/claude-code/releases/tag/v2.1.352` showed parameter-scoped MCP deny/ask support. Nevertheless, this design is fail-open: malformed deny rules merely warn, and it does not capability-gate parameter rules to v2.1.352. Locally, `claude --version` returned `2.1.327`, while `claude --help | rg ...` showed `--disallowedTools` exists but cannot establish the new parameter semantics. It also overclaims cross-driver enforcement: `rg -n 'mcpPolicy|resolveAllowedMcpTools' src/factory src/adapters tests` showed only `ClaudeCliDriver` consumes the policy; Codex and Antigravity headless drivers do not, `ask_tools` has no headless enforcement, and Antigravity parameter-hook semantics are unevidenced. Resubmit with malformed security rules as preflight failures, explicit v2.1.352 capability/version handling, `--disallowedTools` added to required preflight flags, and runtime-specific tests before claiming unified enforcement.",
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 2,
+          "pillar_alignment": 2,
+          "evidence_strength": 5
+        }
+      },
+      "blendedScores": {
+        "real_impact": 5,
+        "novelty_vs_codebase": 4,
+        "simplicity_fit": 3.2,
+        "pillar_alignment": 3.2,
+        "evidence_strength": 5
+      },
+      "totalScore": 20.4,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [violates_pillars]: The underlying security defect is confirmed: `rg -n 'deniedTools|--disallowedTools|permissions:|ask_tools|denied_tools' ...` found `deniedTools` produced in `harness-check.ts` and asserted in one test, but no `--disallowedTools` consumer; `ClaudeCliDriver` only appends `allowedTools`, so a wildcard still exposes denied tools. The external claim is also valid: opening `https://github.com/anthropics/claude-code/releases/tag/v2.1.352` showed parameter-scoped MCP deny/ask support. Nevertheless, this design is fail-open: malformed deny rules merely warn, and it does not capability-gate parameter rules to v2.1.352. Locally, `claude --version` returned `2.1.327`, while `claude --help | rg ...` showed `--disallowedTools` exists but cannot establish the new parameter semantics. It also overclaims cross-driver enforcement: `rg -n 'mcpPolicy|resolveAllowedMcpTools' src/factory src/adapters tests` showed only `ClaudeCliDriver` consumes the policy; Codex and Antigravity headless drivers do not, `ask_tools` has no headless enforcement, and Antigravity parameter-hook semantics are unevidenced. Resubmit with malformed security rules as preflight failures, explicit v2.1.352 capability/version handling, `--disallowedTools` added to required preflight flags, and runtime-specific tests before claiming unified enforcement."
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Portable Skill-Bundle Contract and Self-Contained Black-Box QA Distribution",
+        "slug": "portable-skill-bundle-contract-black-box-qa",
+        "scope": "framework",
+        "layer": "Skill Distribution",
+        "problem": "IMP-021 delivered a repository-agnostic QA engine, but not a portable distribution: copying skills/core/sdd-qa alone leaves users without its CLI and implementation. The skill invokes SDD Forge-local `bun run qa` commands, while its only shipped file is SKILL.md. This proposal does not recreate the adopted QA capability; it adds the missing framework-level packaging and conformance contract that makes such capabilities genuinely transferable.",
+        "evidence": "Read-only audit commands and observed outputs: `sed -n '1,240p' .claude/worker.md` returned `No such file or directory`; `find .. -path '*/.claude/worker.md' -print` found only three Data Product fixture copies, so none was substituted. `find skills/core/sdd-qa -maxdepth 3 -type f -print` returned only `skills/core/sdd-qa/SKILL.md`. `rg -n 'bun run qa' skills/core/sdd-qa/SKILL.md` found Forge-local commands at lines 30, 32, and 41. `wc -l skills/core/sdd-qa/SKILL.md src/black-box-qa.ts src/qa-findings.ts scripts/mcp/qa-findings-mcp.ts` reported 55, 1492, 483, and 253 lines. `rg -n '^import ' src/black-box-qa.ts src/qa-findings.ts scripts/mcp/qa-findings-mcp.ts` showed the engine importing Forge modules and the MCP entrypoint importing `../../src/qa-findings.ts`, proving a copied skill cannot execute independently. Inspection of `src/loader.ts` and `src/adapters/runtimes.ts` confirmed companion files are already recursively collected and emitted, so no new compiler discovery mechanism is required. `evals/run-evals.ts` currently discovers only core and pack skills, allowing `skills/standalone/` to remain an explicit distribution surface. No tests were executed because they create temporary files and this audit was required to perform no writes.",
+        "sources": [
+          "https://github.com/anthropics/skills",
+          "https://agentskills.io",
+          "https://github.com/mattpocock/skills"
+        ],
+        "design": "Keep IMP-021's engine and `sdd-qa` integration stable. Add `skills/standalone/black-box-qa/` as the canonical copyable distribution, named without SDD coupling. It contains a compact SKILL.md, co-located adaptation README, target template, surface-specific progressive-disclosure references, and generated self-contained Bun entrypoints. Preserve a single source of truth by using Bun's built-in bundler to produce the portable QA and read-only MCP scripts from existing TypeScript sources; a `--check` mode rebuilds into a temporary directory and compares hashes, failing on stale generated artifacts or external imports. Extract the QA CLI argument handling into a reusable internal module so both `src/cli.ts` and the standalone entrypoint expose identical behavior. Keep `skills/core/sdd-qa` as a backward-compatible SDD integration skill that links to the portable bundle instead of renaming an adopted core skill. Users without Bun follow the surface-specific native-tool playbooks; no package installation is implied. Do not modify loader/compiler discovery because existing companion-file support is sufficient and standalone bundles should not be auto-compiled into every project.",
+        "files_to_touch": [
+          "skills/standalone/black-box-qa/SKILL.md",
+          "skills/standalone/black-box-qa/README.md",
+          "skills/standalone/black-box-qa/templates/qa-target.yaml",
+          "skills/standalone/black-box-qa/references/ui.md",
+          "skills/standalone/black-box-qa/references/api.md",
+          "skills/standalone/black-box-qa/references/data.md",
+          "skills/standalone/black-box-qa/references/bug-report.md",
+          "skills/standalone/black-box-qa/scripts/qa.js",
+          "skills/standalone/black-box-qa/scripts/qa-findings-mcp.js",
+          "skills/core/sdd-qa/SKILL.md",
+          "src/qa-cli.ts",
+          "src/cli.ts",
+          "scripts/mcp/qa-findings-mcp.ts",
+          "scripts/build-standalone-qa.ts",
+          "scripts/validate-sdd.mjs",
+          "tests/standalone-skill-bundle.test.ts",
+          "tests/black-box-qa.test.ts",
+          "docs/guides/black-box-qa.md"
+        ],
+        "acceptance_criteria": [
+          "Copying only `skills/standalone/black-box-qa/` into an isolated directory containing no `.sdd`, `package.json`, `src`, or SDD Forge files permits QA detection and bounded execution with Bun.",
+          "The copied MCP entrypoint completes JSON-RPC initialize, tools/list, and a sanitized read-only findings query without importing anything outside the copied bundle.",
+          "A mechanical build check proves generated scripts match their TypeScript sources byte-for-byte and contain no external npm imports or bundle-root escape imports.",
+          "Existing `bun run qa detect`, `qa run`, and `qa mcp` behavior remains compatible, including IMP-021 safety walls and report schemas.",
+          "The standalone SKILL.md loads only references matching detected UI, API, or Data surfaces; adaptation and installation guidance is co-located in README.md.",
+          "The existing `sdd-qa` core skill remains available as the backward-compatible SDD integration surface.",
+          "Framework core retains zero external npm dependencies."
+        ],
+        "test_plan": [
+          "Copy the standalone directory to a fresh temporary directory and assert no path references SDD Forge or escapes the bundle root.",
+          "Run the copied `scripts/qa.js detect` against a non-SDD fixture and execute bounded loopback HTTP plus SQLite checks.",
+          "Start the copied findings MCP script, exercise initialize, tools/list, and each read-only tool, and verify redaction and absence of command execution.",
+          "Run the standalone build script in `--check` mode and deliberately alter a generated artifact to prove drift is rejected.",
+          "Run existing black-box QA tests to demonstrate CLI, SSRF, SQL, DSN, repro, redaction, and report behavior remains unchanged.",
+          "Compile a normal SDD fixture and verify `sdd-qa` plus its companion resources still emit correctly for supported runtimes."
+        ],
+        "doc_updates": [
+          "Add the standalone bundle's README with copy, Bun, no-Bun, adaptation, and upgrade instructions.",
+          "Update `docs/guides/black-box-qa.md` to distinguish SDD-integrated execution from the portable distribution.",
+          "Document that generated portable scripts are release artifacts governed by the hash-based build check."
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "codex-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "portable-skill-bundle-contract-black-box-qa",
+        "veto": false,
+        "critique": "This is the narrowest defensible response to the verified packaging gap. `find skills/core/sdd-qa -maxdepth 3 -type f -print` returned only `SKILL.md`; `rg -n 'bun run qa'` found Forge-local commands at lines 30, 32, and 41; and the import audit confirmed the executable implementation cannot accompany a copied skill today. Unlike the competing redesign, this preserves adopted IMP-021 entrypoints and safety logic, introduces no external dependency, and uses a reproducible Bun bundle plus hash check rather than maintaining parallel implementations. Two issues must be resolved in the spec: the advertised reusable “bundle contract” is currently mostly a QA-specific build script, and a compiled `sdd-qa` skill must not link to `skills/standalone/...` unless that target is emitted—`loadProject()` currently loads only the configured core root and enabled packs. Keep the core skill's existing integrated commands self-contained, or mechanically emit a valid companion pointer. Require the build check to reject absolute source paths, source-map leakage, external imports, and stale artifacts. No tests were run because the audit was explicitly read-only and existing QA tests create temporary files.",
+        "scores": {
+          "real_impact": 3,
+          "novelty_vs_codebase": 3,
+          "simplicity_fit": 3,
+          "pillar_alignment": 5,
+          "evidence_strength": 4
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3.8,
+        "novelty_vs_codebase": 3.4,
+        "simplicity_fit": 3.4,
+        "pillar_alignment": 5,
+        "evidence_strength": 4.4
+      },
+      "totalScore": 20,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Refactor sdd-qa into a Truly Standalone, Modular, Drop-In black-box-qa Skill Bundle with Inverted Single-Source Scripts & Co-Located Adaptation Guide",
+        "slug": "standalone-modular-black-box-qa-skill-bundle",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "IMP-021 shipped `skills/core/sdd-qa/SKILL.md`, `src/black-box-qa.ts`, `src/qa-findings.ts`, and `scripts/mcp/qa-findings-mcp.ts`, but adopting it in an arbitrary non-SDD repository (Python, Go, Java, Node, etc.) fails on three concrete coupling points: (1) SDD-coupled naming (`sdd-qa` inside `skills/core/`) implies `.sdd/` lock-in and auto-compiles into every SDD project even when unused; (2) CLI & import coupling (`skills/core/sdd-qa/SKILL.md` tells agents to run `bun run qa detect|run|mcp`, which only exist in SDD Forge's `package.json`/`src/cli.ts`, and `scripts/mcp/qa-findings-mcp.ts:12` imports `../../src/qa-findings.ts`, which imports `./secret-scanner.ts`, while `src/black-box-qa.ts:4-18` imports `./mcp-client.ts`, `./secret-scanner.ts`, and `./typed-reconciler.ts`); (3) monolithic instructions (`SKILL.md` blends UI, API, Data, and bug-report rules into one file and links out to `docs/guides/black-box-qa.md` far outside the skill folder instead of progressive-disclosure `references/` playbooks and a co-located adaptation `README.md`).",
+        "evidence": "Direct codebase inspection and Inbox Drop #006 (`improvements/inbox/006-refactor-sdd-qa-into-a-truly-standalone-modular-drop-in-.md`): `skills/core/sdd-qa/SKILL.md` lines 2, 30, 32, 41 hardcode `name: sdd-qa` and `bun run qa detect|run|mcp`; `scripts/mcp/qa-findings-mcp.ts:12` imports `../../src/qa-findings.ts`; `src/qa-findings.ts:4` imports `./secret-scanner.ts`; `src/black-box-qa.ts:4-18,1302-1348` imports `./mcp-client.ts`, `./secret-scanner.ts`, and `./typed-reconciler.ts` (only 47 lines for ODCS SQLite reconciliation); `scripts/validate-sdd.mjs:151-183` already recursively validates any `SKILL.md` under `skills/**` (frontmatter `name === dirName`, `<=250` lines, `## Exit Criteria`); `src/loader.ts:23-44` already copies all companion files (`scripts/`, `references/`, `templates/`, `README.md`) with executable bits preserved, while `src/loader.ts:877-889` currently only loads the `skills/core` entry from `.sdd/skills.yaml#skill_roots`; `evals/run-evals.ts:38-58` scans `skills/core` and `skills/packs/*/skills` (`Tier3/skill-catalog-parity` requires `>=12` compiled skills, which the 12 remaining core skills + packs + upstream still satisfy). External Agent Skills standards (`anthropics/skills`, `vercel-labs/agent-skills`, `mattpocock/skills`) demonstrate self-contained, copyable skill folders with co-located scripts, progressive-disclosure references, and installation/adaptation docs.",
+        "sources": [
+          "improvements/inbox/006-refactor-sdd-qa-into-a-truly-standalone-modular-drop-in-.md",
+          "https://github.com/anthropics/skills",
+          "https://github.com/vercel-labs/agent-skills",
+          "https://github.com/mattpocock/skills"
+        ],
+        "design": "Resolve all four Inbox #006 design questions with zero code duplication and zero framework churn:\n\n1. **Skill Naming -> `black-box-qa`**: Tool-agnostic, immediately clear across Claude Code (`/black-box-qa`), Codex (`$black-box-qa`), Antigravity, Cursor, and `npx skills add`, without colliding with `sdd-verify` (Stage 6) or `skills scout` / `evolve scout`.\n\n2. **Directory Placement & Opt-In Compilation -> `skills/standalone/black-box-qa/`**:\n   - Place the drop-in bundle at `skills/standalone/black-box-qa/` and remove `skills/core/sdd-qa/` so external users see an unmistakably SDD-independent folder they can `cp -r` into any repo without `.sdd/`.\n   - `scripts/validate-sdd.mjs` automatically validates `skills/standalone/black-box-qa/SKILL.md` with zero changes.\n   - Extend `src/loader.ts` (`loadProject()`, ~6 lines) so any additional non-core, non-pack directory listed in `.sdd/skills.yaml#skill_roots` (e.g., `../../../skills/standalone`) is loaded cleanly alongside `skills/core` (and `bun run skills add skills/standalone/black-box-qa` already works out of the box for per-product opt-in). All companion files (`README.md`, `templates/`, `references/`, `scripts/` with `+x`) compile automatically via `collectCompanionFiles()`.\n   - Update `evals/run-evals.ts` (`loadAllSkillsIncludingDisabledPacks()`) to also scan `skills/standalone/` so Tier 1 routing and Tier 2 guardrail evals cover `black-box-qa`, and update `src/evolve.ts` codebase inventory to list `skills/standalone/` alongside `skills/core/`.\n\n3. **Inverted Single-Source-of-Truth Scripts (Zero Duplicate Code AND Zero `../../src/*` Coupling)**:\n   - Make `skills/standalone/black-box-qa/scripts/` the canonical, zero-external-dep, zero-parent-import implementation:\n     - `scripts/qa-findings.ts`: Imports only `node:crypto`, `node:fs`, `node:path`. Embeds the 10 standard secret regexes + email/phone/SSN/Luhn-card PII redactors, URL sanitizer, SHA-256 deduplicator, 2/2 repro ledger builder, Markdown renderer, and `readSanitizedQaFindingsReport()`. (A unit test in `tests/black-box-qa.test.ts` asserts parity between these 10 pattern IDs and `SECRET_PATTERNS` in protected `src/secret-scanner.ts` so drift is impossible without coupling imports.)\n     - `scripts/qa-engine.ts`: Imports only `bun:sqlite`, `node:fs`, `node:path`, and `./qa-findings.ts`. Includes an inline ~75-line JSON-RPC 2.0 stdio MCP client helper for `engine: \"mcp\"`, all blast-radius/SSRF/method/read-only-SQL/env-DSN guards, `detectQaEnvironment()`, `loadQaTargetConfig()`, `extractOpenApiGetRoutes()`, all 5 read-only DB engines (`sqlite`, `postgres`/`mysql` via `Bun.SQL`, `duckdb`, `mcp`), optional external tool runners (`playwright`, `schemathesis`, `hurl`), and an optional `odcsReconciler` dependency-injection hook on `QaRunOptions` (with a lightweight ~30-line standalone SQLite ODCS table/column check fallback when no external reconciler is injected).\n     - `scripts/qa.ts` (`#!/usr/bin/env bun`): Self-contained CLI (`detect | run | mcp`) importing only `./qa-engine.ts` and `./qa-findings-mcp.ts`.\n     - `scripts/qa-findings-mcp.ts` (`#!/usr/bin/env bun`): Standalone strictly read-only stdio MCP server (`qa_list_findings`, `qa_get_finding`, `qa_get_repro`) importing only `node:path` and `./qa-findings.ts`.\n   - Keep SDD Forge's existing entrypoints 100% backward-compatible as thin composers:\n     - `src/qa-findings.ts` becomes a 1-line re-export of `../skills/standalone/black-box-qa/scripts/qa-findings.ts`.\n     - `src/black-box-qa.ts` becomes a ~25-line wrapper re-exporting `../skills/standalone/black-box-qa/scripts/qa-engine.ts` and injecting `odcsReconciler: reconcileOdcsContractAgainstSqlite` into `runBlackBoxQa()` by default.\n     - `scripts/mcp/qa-findings-mcp.ts` delegates to `../../skills/standalone/black-box-qa/scripts/qa-findings-mcp.ts` (and `src/cli.ts qa mcp` invokes the standalone MCP script directly).\n\n4. **Modular Progressive-Disclosure Layout & Dual Mode (With Bun OR Without Bun)**:\n   - `skills/standalone/black-box-qa/SKILL.md` (<=120 lines): Strict black-box/safety/2-of-2 rules, Bun-present (`bun <skill-dir>/scripts/qa.ts ...`) vs. Bun-absent (pure agent + native tools: `@playwright/mcp`, `schemathesis`, `hurl`, `curl`, `sqlite3`, `psql`, `duckdb`, warehouse MCPs) execution router, progressive-disclosure links to `references/*.md` loaded only for active surfaces, `## Common Rationalizations`, and `## Exit Criteria`.\n   - `skills/standalone/black-box-qa/README.md`: Co-located human adoption & adaptation guide (copy-paste install into Claude Code, Codex, Antigravity, Cursor, or any non-SDD repo; with-Bun vs. without-Bun quickstarts; customizing `qa-target.yaml`, domain invariants, and `references/*.md`; mounting read-only `qa-findings-mcp.ts`).\n   - `skills/standalone/black-box-qa/templates/qa-target.yaml`: Annotated starter config covering UI, API, Data (`sqlite|postgres|mysql|duckdb|mcp`), budgets, and blast-radius controls.\n   - `skills/standalone/black-box-qa/references/{ui,api,data,bug-report}.md`: Surface-specific playbooks + findings JSON/Markdown schema & redaction checklist.",
+        "files_to_touch": [
+          "skills/standalone/black-box-qa/SKILL.md",
+          "skills/standalone/black-box-qa/README.md",
+          "skills/standalone/black-box-qa/templates/qa-target.yaml",
+          "skills/standalone/black-box-qa/references/ui.md",
+          "skills/standalone/black-box-qa/references/api.md",
+          "skills/standalone/black-box-qa/references/data.md",
+          "skills/standalone/black-box-qa/references/bug-report.md",
+          "skills/standalone/black-box-qa/scripts/qa.ts",
+          "skills/standalone/black-box-qa/scripts/qa-engine.ts",
+          "skills/standalone/black-box-qa/scripts/qa-findings.ts",
+          "skills/standalone/black-box-qa/scripts/qa-findings-mcp.ts",
+          "skills/core/sdd-qa/SKILL.md",
+          "src/qa-findings.ts",
+          "src/black-box-qa.ts",
+          "scripts/mcp/qa-findings-mcp.ts",
+          "src/cli.ts",
+          "src/loader.ts",
+          "src/evolve.ts",
+          "evals/run-evals.ts",
+          "evals/cases/routing.cases.json",
+          "evals/cases/governance-and-rationalization.cases.json",
+          "tests/black-box-qa.test.ts",
+          "docs/guides/black-box-qa.md",
+          "docs/README.md",
+          "README.md"
+        ],
+        "acceptance_criteria": [
+          "Copying ONLY `skills/standalone/black-box-qa/` into an isolated temporary non-SDD directory (containing zero SDD Forge files or `.sdd/`) allows `bun <copied>/scripts/qa.ts detect --root <repo>`, `bun <copied>/scripts/qa.ts run --root <repo> ...`, and `bun <copied>/scripts/qa-findings-mcp.ts --report <json>` to execute cleanly with zero broken imports.",
+          "Static import check confirms zero parent-directory (`../`) imports and zero external npm package imports across all `skills/standalone/black-box-qa/scripts/*.ts` files.",
+          "Single source of truth preserved: `src/qa-findings.ts` and `src/black-box-qa.ts` re-export/compose `skills/standalone/black-box-qa/scripts/` (with `reconcileOdcsContractAgainstSqlite` injected via `odcsReconciler`) rather than duplicating engine or ledger logic, and `bun run qa detect|run|mcp` remains 100% backward-compatible.",
+          "`skills/standalone/black-box-qa/SKILL.md` is <=150 lines, contains `## Common Rationalizations` and `## Exit Criteria`, documents both Bun-assisted (`scripts/qa.ts`) and Bun-free native-tool workflows, and progressively routes to `references/{ui,api,data,bug-report}.md` without referencing `bun run qa` as a hard requirement.",
+          "`skills/core/sdd-qa/SKILL.md` is removed, `src/loader.ts` supports opt-in `skills/standalone` roots declared in `.sdd/skills.yaml#skill_roots`, and re-compiling workspace projects cleanly prunes stale `sdd-qa` projections.",
+          "Secret redaction patterns in `skills/standalone/black-box-qa/scripts/qa-findings.ts` mechanically match every rule ID in `src/secret-scanner.ts#SECRET_PATTERNS` via unit test without editing `src/secret-scanner.ts`.",
+          "`bun run check:all` (including `validate`, `compile:check`, `bun test`, and all 5 eval tiers) and `bun run secrets:check` pass cleanly."
+        ],
+        "test_plan": [
+          "Isolated Drop-In Copy Test (`tests/black-box-qa.test.ts`): Copy `skills/standalone/black-box-qa/` to a fresh `os.tmpdir()` directory outside the repo, assert every file in `scripts/*.ts` has zero `../` imports, spin up a loopback HTTP + SQLite target in another temp dir (no `.sdd/`), run `bun <copied>/scripts/qa.ts detect --json`, `bun <copied>/scripts/qa.ts run --strict`, and query `bun <copied>/scripts/qa-findings-mcp.ts --report ...` via `listMcpToolsSync`/`callMcpToolSync`.",
+          "Single-Source Secret Pattern Parity Test (`tests/black-box-qa.test.ts`): Assert every `SECRET_PATTERNS[i].id` from `src/secret-scanner.ts` exists in the standalone redactor and redacts synthetic tokens identically.",
+          "SDD ODCS DI Composition Test (`tests/black-box-qa.test.ts`): Verify `runBlackBoxQa()` from `src/black-box-qa.ts` invokes full `reconcileOdcsContractAgainstSqlite` on an ODCS v3.1 + SQLite fixture, while standalone `scripts/qa.ts run` runs its zero-dep SQLite ODCS table/column check without crashing.",
+          "Opt-In Compilation Test: Verify `loadProject()` + `compileProject()` leaves starter projects clean by default (no `black-box-qa` emitted) and emits `SKILL.md` + `README.md` + `templates/` + `references/` + executable `scripts/` across Claude Code, Codex, and Antigravity when `skills/standalone` is listed in `.sdd/skills.yaml#skill_roots`.",
+          "Eval Coverage (`evals/cases/routing.cases.json`, `evals/cases/governance-and-rationalization.cases.json`): Add a Tier 1 routing case and Tier 2 guardrail check for `black-box-qa` and run `bun run check:all`."
+        ],
+        "doc_updates": [
+          "Create co-located `skills/standalone/black-box-qa/README.md` covering drop-in installation (Claude Code, Codex, Antigravity, Cursor, arbitrary non-SDD repos), with-Bun vs. without-Bun operation, `qa-target.yaml` adaptation, and read-only MCP setup.",
+          "Update `docs/guides/black-box-qa.md` to highlight `skills/standalone/black-box-qa/` as the self-contained drop-in bundle alongside SDD Forge's `bun run qa` wrapper.",
+          "Update `docs/README.md` and `README.md` directory tree/table to reference `skills/standalone/black-box-qa/` instead of `skills/core/sdd-qa/`."
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "standalone-modular-black-box-qa-skill-bundle",
+        "veto": true,
+        "veto_reason": "excessive_complexity",
+        "critique": "The portability gap is real, but this redesign is disproportionate and creates new drift risks. `find skills/core/sdd-qa -maxdepth 3 -type f -print` returned only `skills/core/sdd-qa/SKILL.md`; `wc -l ...` reported 55 skill lines versus 1,492 engine, 483 findings, and 253 MCP lines; and `rg -n '^import '` confirmed Forge-local imports. However, the proposal touches 24 paths, removes the adopted IMP-021 integration skill, reverses the dependency direction so core imports from an optional distribution asset, duplicates secret regexes plus MCP/ODCS implementations, and changes loader/eval discovery. An ID-parity test cannot prove duplicated regex semantics remain identical. `rg -n 'function collectCompanionFiles|companionFiles' src/loader.ts src/adapters/runtimes.ts` confirmed companion-file collection and runtime emission already exist, so a generated bundle can solve portability without relocating core implementation. Prefer the narrower generated-artifact approach in `portable-skill-bundle-contract-black-box-qa`. Audit precondition note: the required first command, `sed -n '1,260p' .claude/worker.md`, returned `sed: .claude/worker.md: No such file or directory`; no fixture copy was substituted.",
+        "scores": {
+          "real_impact": 3,
+          "novelty_vs_codebase": 3,
+          "simplicity_fit": 1,
+          "pillar_alignment": 2,
+          "evidence_strength": 5
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3.8,
+        "novelty_vs_codebase": 3.4,
+        "simplicity_fit": 2.2,
+        "pillar_alignment": 3.2,
+        "evidence_strength": 5
+      },
+      "totalScore": 17.6,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [excessive_complexity]: The portability gap is real, but this redesign is disproportionate and creates new drift risks. `find skills/core/sdd-qa -maxdepth 3 -type f -print` returned only `skills/core/sdd-qa/SKILL.md`; `wc -l ...` reported 55 skill lines versus 1,492 engine, 483 findings, and 253 MCP lines; and `rg -n '^import '` confirmed Forge-local imports. However, the proposal touches 24 paths, removes the adopted IMP-021 integration skill, reverses the dependency direction so core imports from an optional distribution asset, duplicates secret regexes plus MCP/ODCS implementations, and changes loader/eval discovery. An ID-parity test cannot prove duplicated regex semantics remain identical. `rg -n 'function collectCompanionFiles|companionFiles' src/loader.ts src/adapters/runtimes.ts` confirmed companion-file collection and runtime emission already exist, so a generated bundle can solve portability without relocating core implementation. Prefer the narrower generated-artifact approach in `portable-skill-bundle-contract-black-box-qa`. Audit precondition note: the required first command, `sed -n '1,260p' .claude/worker.md`, returned `sed: .claude/worker.md: No such file or directory`; no fixture copy was substituted.",
+        "Arena score 17.6/25 below threshold 19/25"
+      ]
+    }
+  ]
+}

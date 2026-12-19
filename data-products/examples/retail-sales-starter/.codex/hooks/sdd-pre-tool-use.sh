@@ -82,9 +82,21 @@ if (
   process.exit(0);
 }
 
-// Guard 3 & 4: When in Stage 4 implementation, enforce Gate 3/4 approval & task output_paths scope
+// Guard 3 & 4: Pre-implementation Stages 0-3 write fence (IMP-020) & Stage 4 implementation output_paths scope
 if (!fs.existsSync(".sdd/context.yaml")) process.exit(0);
 const ctx = Bun.YAML.parse(fs.readFileSync(".sdd/context.yaml", "utf8")) || {};
+const preImplStages = new Set(["discovery", "requirements", "specification", "planning"]);
+if (preImplStages.has(ctx.stage?.current)) {
+  const preImplBlockedPrefixes = ["src/", "tests/", "scripts/", "infra/"];
+  const preImplBlockedExact = new Set(["package.json", "pyproject.toml", "tsconfig.json", "Makefile", "Dockerfile"]);
+  if (
+    preImplBlockedExact.has(relPath) ||
+    preImplBlockedPrefixes.some((p) => relPath.startsWith(p))
+  ) {
+    console.error("[sdd-guard] BLOCKED: Cannot write implementation/build path " + relPath + " during pre-implementation stage '" + ctx.stage.current + "' (complete & approve Gate 3/4 first).");
+    process.exit(2);
+  }
+}
 if (ctx.stage?.current === "implementation") {
   for (const gateId of ["gate_3_spec", "gate_4_plan"]) {
     const g = ctx.gates?.[gateId];

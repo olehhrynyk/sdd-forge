@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { generateSolutionArchitectureDoc } from "./architecture-docs.ts";
+import { runQaCli } from "./qa-cli.ts";
 import { installGitPreCommitHook, scanStagedSecrets } from "./secret-scanner.ts";
 import {
   addProductSkill,
@@ -1910,6 +1911,17 @@ async function main() {
       `Docs       : ${archRes.relativeDocPath} (${archRes.adrSync.records.length} ADR(s) synced in .sdd/adr/)`,
     );
     maybeEmitDag(rootDir, initiativeId, flags);
+    return;
+  }
+
+  if (command === "qa") {
+    const qaArgv = process.argv.slice(3);
+    const code = await runQaCli(qaArgv, {
+      cwd: rawCwd,
+      mcpScriptPath: path.resolve(import.meta.dir, "../scripts/mcp/qa-findings-mcp.ts"),
+      programLabel: "bun src/cli.ts qa",
+    });
+    if (code !== 0) process.exit(code);
     return;
   }
 

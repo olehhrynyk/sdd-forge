@@ -180,6 +180,15 @@ for (const file of skillFiles) {
       errors.push(`${rel}: missing '## Exit Criteria' section`);
     }
   }
+  if (rel.startsWith("skills/standalone/")) {
+    const bundleDir = path.dirname(file);
+    if (!fs.existsSync(path.join(bundleDir, "README.md"))) {
+      errors.push(`${rel}: standalone skill bundle must include a co-located README.md adaptation guide`);
+    }
+    if (/\bbun run qa\b/.test(content)) {
+      errors.push(`${rel}: standalone skill SKILL.md must not depend on SDD Forge repo script 'bun run qa'`);
+    }
+  }
 }
 
 // 4. Adapter & Domain Pack manifests

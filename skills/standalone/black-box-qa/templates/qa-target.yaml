@@ -1,0 +1,61 @@
+# Starter Black-Box QA Target Config (copy to your repo root as `qa-target.yaml`)
+# Works on ANY repository — remove surfaces you don't use.
+version: "1.0.0"
+environment: local          # local | disposable | staging | production
+min_repro_runs: 2           # 2/2 consistent failures -> verified; 1/2 -> non-blocking flaky
+allow_mutations: false      # GET/HEAD/OPTIONS only by default
+allow_hosts: []             # Non-loopback hosts require BOTH allow_hosts AND --allow-non-local
+
+budgets:
+  max_requests: 50
+  max_duration_ms: 60000
+  max_artifact_bytes: 262144
+  max_redirects: 3
+
+requirements:
+  - PRD.md
+
+surfaces:
+  # --- UI Surface (comment out if no web UI) ---
+  ui:
+    url: http://127.0.0.1:3000
+    routes:
+      - /
+    expect_text:
+      - ""
+    forbid_text:
+      - Unhandled Runtime Error
+      - "TypeError:"
+    # Optional: runs locally installed Playwright CLI when present (never auto-installs)
+    # playwright_spec: tests/e2e/smoke.spec.ts
+
+  # --- API Surface (comment out if no HTTP API) ---
+  api:
+    base_url: http://127.0.0.1:8000
+    # openapi: openapi.json      # Auto-extracts GET routes + uses `schemathesis` if installed
+    # hurl_dir: qa/hurl          # Runs `hurl --test` if installed
+    routes:
+      - name: Health check
+        method: GET
+        path: /health
+        expected_status: 200
+        expect_json_keys:
+          - status
+
+  # --- Data Surface (comment out if no DB/warehouse) ---
+  data:
+    # Supported engines: sqlite | postgres | mysql | duckdb | mcp
+    engine: sqlite
+    path: data/app.sqlite
+    # dsn_env: QA_DB_URL         # Required for postgres/mysql (env var name ONLY, never inline passwords)
+    # odcs: contracts/orders.odcs.yaml
+    # mcp_server: warehouse      # Required when engine: mcp
+    # mcp_tool: query_readonly
+    queries:
+      - name: sample_health_query
+        sql: "SELECT 1 AS ok"
+        expect_min_rows: 1
+        severity: medium
+
+output:
+  dir: .qa-reports
