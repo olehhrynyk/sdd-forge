@@ -120,6 +120,90 @@
               }
             }
           }
+        },
+        "semantic": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "models": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "require_certified_fields": {
+              "type": "array",
+              "items": { "type": "string", "enum": ["description", "owner", "grain", "expression"] }
+            },
+            "check_physical_refs": { "type": "boolean", "default": true },
+            "metric_checks": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name"],
+                "properties": {
+                  "name": { "type": "string", "minLength": 1 },
+                  "metric": { "type": "string" },
+                  "source": { "type": "string", "enum": ["http_get", "mcp", "tool_mf", "tool_dbt", "tool_cubejs"] },
+                  "url": { "type": "string" },
+                  "value_path": { "type": "string" },
+                  "mcp_server": { "type": "string" },
+                  "mcp_tool": { "type": "string" },
+                  "mcp_args": { "type": "object" },
+                  "mcp_config": { "type": "string" },
+                  "baseline_sql": { "type": "string" },
+                  "baseline_value_field": { "type": "string" },
+                  "expected_value": { "type": "number" },
+                  "tolerance_abs": { "type": "number", "minimum": 0 },
+                  "tolerance_pct": { "type": "number", "minimum": 0 },
+                  "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] }
+                }
+              }
+            }
+          }
+        },
+        "ai": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "endpoint_url": { "type": "string" },
+            "response_text_path": { "type": "string" },
+            "response_citations_path": { "type": "string" },
+            "response_sql_path": { "type": "string" },
+            "response_tokens_path": { "type": "string" },
+            "response_cost_path": { "type": "string" },
+            "cases_jsonl": { "type": "string" },
+            "import_results_jsonl": { "type": "string" },
+            "min_pass_rate": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.9 },
+            "min_sample_size": { "type": "integer", "minimum": 1, "default": 3 },
+            "max_latency_ms": { "type": "integer", "minimum": 100 },
+            "max_tokens": { "type": "integer", "minimum": 1 },
+            "max_cost_usd": { "type": "number", "minimum": 0 },
+            "run_safety_probes": { "type": "boolean", "default": true },
+            "allow_external_evals": { "type": "boolean", "default": false },
+            "promptfoo_config": { "type": "string" },
+            "pytest_suite": { "type": "string" },
+            "cases": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "prompt"],
+                "properties": {
+                  "id": { "type": "string", "minLength": 1 },
+                  "prompt": { "type": "string", "minLength": 1 },
+                  "expect_json_schema": { "type": "object" },
+                  "must_include": { "type": "array", "items": { "type": "string" } },
+                  "forbid_patterns": { "type": "array", "items": { "type": "string" } },
+                  "must_cite": { "type": "array", "items": { "type": "string" } },
+                  "expect_refusal": { "type": "boolean" },
+                  "max_latency_ms": { "type": "integer", "minimum": 100 },
+                  "reconcile_sql": { "type": "string" },
+                  "reconcile_value_path": { "type": "string" },
+                  "tolerance_pct": { "type": "number", "minimum": 0 }
+                }
+              }
+            }
+          }
         }
       }
     },

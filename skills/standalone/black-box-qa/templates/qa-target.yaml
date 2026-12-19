@@ -57,5 +57,33 @@ surfaces:
         expect_min_rows: 1
         severity: medium
 
+  # --- Semantic / Enterprise Context Layer (optional — dbt, Cube, Cortex, model.bim, generic YAML) ---
+  # semantic:
+  #   models:
+  #     - semantic_models.yaml
+  #   require_certified_fields: ["description", "owner", "grain"]
+  #   check_physical_refs: true
+  #   metric_checks:
+  #     - name: net_revenue_parity
+  #       source: http_get
+  #       url: http://127.0.0.1:4000/api/metrics/net_revenue
+  #       value_path: data.value
+  #       baseline_sql: "SELECT SUM(net_revenue) AS v FROM mart_orders"
+  #       tolerance_pct: 0.01
+
+  # --- AI Products (optional — active POST in local|disposable ONLY; use import_results_jsonl for staging/prod) ---
+  # ai:
+  #   endpoint_url: http://127.0.0.1:8080/chat
+  #   min_pass_rate: 0.9
+  #   min_sample_size: 3
+  #   run_safety_probes: true
+  #   cases:
+  #     - id: revenue-kpi
+  #       prompt: "What was total net revenue?"
+  #       must_cite: ["mart_orders"]
+  #       reconcile_sql: "SELECT SUM(net_revenue) FROM mart_orders"
+  #       reconcile_value_path: value
+  #       tolerance_pct: 0.01
+
 output:
   dir: .qa-reports

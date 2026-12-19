@@ -152,15 +152,16 @@ function readSanitizedQaFindingsReport(reportPath) {
     throw new Error(`QA findings ledger not found at '${abs}'. Run 'bun run qa run' first.`);
   }
   const raw = JSON.parse(fs.readFileSync(abs, "utf8"));
-  if (!raw || raw.schemaVersion !== "1.0.0" || !Array.isArray(raw.findings)) {
-    throw new Error(`Invalid QA findings ledger format at '${abs}' (expected schemaVersion "1.0.0" and findings[]).`);
+  if (!raw || raw.schemaVersion !== "1.0.0" && raw.schemaVersion !== "1.1.0" || !Array.isArray(raw.findings)) {
+    throw new Error(`Invalid QA findings ledger format at '${abs}' (expected schemaVersion "1.0.0" or "1.1.0" and findings[]).`);
   }
+  const VALID_SURFACES = new Set(["ui", "api", "data", "semantic", "ai", "cross-surface"]);
   const sanitizedFindings = raw.findings.map((f, idx) => ({
     id: redactQaText(f.id || `QA-${String(idx + 1).padStart(3, "0")}`, 32),
     fingerprint: String(f.fingerprint ?? "").replace(/[^a-f0-9]/gi, "").slice(0, 64) || "0000000000000000",
     status: f.status === "verified" ? "verified" : "flaky",
     severity: ["critical", "high", "medium", "low"].includes(f.severity) ? f.severity : "medium",
-    surface: ["ui", "api", "data", "cross-surface"].includes(f.surface) ? f.surface : "api",
+    surface: VALID_SURFACES.has(f.surface) ? f.surface : "cross-surface",
     adapter: redactQaText(f.adapter ?? "unknown", 48),
     failureClass: redactQaText(f.failureClass ?? "unknown", 64),
     title: redactQaText(f.title ?? "Untitled finding", 180),
@@ -171,6 +172,17 @@ function readSanitizedQaFindingsReport(reportPath) {
     reproPassed: Math.max(0, Number(f.reproPassed) || 0),
     occurrences: Math.max(1, Number(f.occurrences) || 1),
     ...f.requirementRef ? { requirementRef: redactQaText(f.requirementRef, 80) } : {},
+    ...f.evaluation && typeof f.evaluation === "object" ? {
+      evaluation: {
+        mode: f.evaluation.mode === "aggregate" || f.evaluation.mode === "hard_failure" ? f.evaluation.mode : "deterministic",
+        attempts: Math.max(1, Number(f.evaluation.attempts) || 1),
+        passes: Math.max(0, Number(f.evaluation.passes) || 0),
+        hardFailures: Math.max(0, Number(f.evaluation.hardFailures) || 0),
+        ...typeof f.evaluation.minSampleSize === "number" ? { minSampleSize: f.evaluation.minSampleSize } : {},
+        ...typeof f.evaluation.minPassRate === "number" ? { minPassRate: f.evaluation.minPassRate } : {},
+        ...typeof f.evaluation.observedPassRate === "number" ? { observedPassRate: f.evaluation.observedPassRate } : {}
+      }
+    } : {},
     repro: {
       kind: f.repro?.kind ?? "http",
       summary: redactQaText(f.repro?.summary ?? "", 280),
@@ -198,7 +210,7 @@ function readSanitizedQaFindingsReport(reportPath) {
     }
   }
   return {
-    schemaVersion: "1.0.0",
+    schemaVersion: raw.schemaVersion === "1.1.0" ? "1.1.0" : "1.0.0",
     generatedAt: redactQaText(raw.generatedAt ?? "", 40),
     targetRoot: redactQaText(raw.targetRoot ?? ".", 120),
     environment: raw.environment ?? "local",
@@ -245,7 +257,7 @@ var TOOLS = [
       type: "object",
       properties: {
         severity: { type: "string", enum: ["critical", "high", "medium", "low"] },
-        surface: { type: "string", enum: ["ui", "api", "data", "cross-surface"] },
+        surface: { type: "string", enum: ["ui", "api", "data", "semantic", "ai", "cross-surface"] },
         status: { type: "string", enum: ["verified", "flaky"] },
         limit: { type: "number" }
       }

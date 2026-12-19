@@ -37,6 +37,8 @@ describe("IMP-022: Portable Self-Contained Black-Box QA Skill Bundle", () => {
       "references/ui.md",
       "references/api.md",
       "references/data.md",
+      "references/semantic.md",
+      "references/ai.md",
       "references/bug-report.md",
       "scripts/qa.js",
       "scripts/qa-findings-mcp.js",

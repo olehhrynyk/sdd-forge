@@ -1,0 +1,367 @@
+{
+  "runId": "arena-1797678674368",
+  "flow": "external-scout",
+  "timestamp": "2026-12-19T11:16:59.010Z",
+  "advocateDriver": "antigravity-cli+codex-cli",
+  "advocateDrivers": [
+    "antigravity-cli",
+    "codex-cli"
+  ],
+  "skepticDriver": "codex-cli",
+  "webSearchEnabled": false,
+  "minScore": 19,
+  "candidatesEvaluated": 4,
+  "winnersCount": 2,
+  "scored": [
+    {
+      "pitch": {
+        "title": "Semantic Contract QA Surface with KPI Namespace Hygiene and Metric Reconciliation",
+        "slug": "semantic-contract-qa-surface",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "Black-box QA cannot independently verify the semantic layer that AI BI, dashboards, and enterprise agents rely on. Duplicate metric names or synonyms, undocumented certified KPIs, exposed PII dimensions, broken physical references, and KPI drift can therefore pass UI/API/Data checks while producing confidently incorrect business answers.",
+        "evidence": "The mandatory first command `sed -n '1,240p' .claude/worker.md` returned `sed: .claude/worker.md: No such file or directory`; `find .. -path '*/.claude/worker.md' -print` found worker files only under three data-product subdirectories. Code audit command `sed -n '1,220p' src/black-box-qa.ts` showed `QaTargetConfig.surfaces` contains only `ui`, `api`, and `data`. `sed -n '1,260p' schemas/qa-findings.schema.json` showed the findings schema likewise permits only `ui`, `api`, `data`, and `cross-surface`. `rg -n 'semantic_models|MetricFlow|Cortex|surfaces\\.semantic|TMDL|model\\.bim' src tests schemas skills` found no semantic QA implementation; only Power BI discovery text in `skill-scout` tests. The pending inbox drop explicitly documents semantic namespace, governance, physical-reference, and live-reconciliation failure modes. `find improvements/adopted improvements/proposals improvements/rejected -maxdepth 1 -type f -print | sort` confirmed adopted IMP-000 through IMP-022 and no active or rejected proposal covering this capability.",
+        "sources": [
+          "improvements/inbox/007-extend-black-box-qa-and-standalone-bundle-to-test-semant.md",
+          "https://github.com/anthropics/skills"
+        ],
+        "design": "Add a modular `surfaces.semantic` adapter that normalizes structured dbt/MetricFlow YAML, Cube YAML, Snowflake Cortex YAML, generic semantic YAML, and Power BI `model.bim` JSON into a small internal metric/dimension/source model using Bun's existing YAML/JSON facilities. Do not implement a full TMDL grammar: raw `.tmdl` is evaluated only through an installed exporter such as `pbi-tools`, otherwise recorded as explicitly skipped. Deterministic static checks detect case-normalized metric collisions, ambiguous synonyms, missing descriptions/owners/grains on certified KPIs, and dimensions explicitly tagged as raw PII; name-only PII heuristics remain warnings to avoid false blocking. Reconcile physical table/column references through existing read-only database/ODCS adapters. Declarative metric cases compare a semantic scalar obtained through HTTP GET, the existing read-only MCP seam, or fixed allowlisted `mf`/`dbt`/`cubejs` subcommands against a validated read-only SQL baseline or golden value using absolute and percentage tolerances. POST semantic queries and arbitrary command strings remain blocked, preserving the mutation wall. Keep format adapters isolated so unsupported constructs produce deterministic skip evidence rather than guessed parsing.",
+        "files_to_touch": [
+          "src/black-box-qa.ts",
+          "src/qa-findings.ts",
+          "schemas/qa-findings.schema.json",
+          "tests/black-box-qa.test.ts",
+          "tests/standalone-skill-bundle.test.ts",
+          "skills/standalone/black-box-qa/SKILL.md",
+          "skills/standalone/black-box-qa/README.md",
+          "skills/standalone/black-box-qa/templates/qa-target.yaml",
+          "skills/standalone/black-box-qa/references/semantic.md",
+          "skills/standalone/black-box-qa/scripts/qa.js"
+        ],
+        "acceptance_criteria": [
+          "`qa detect` recognizes configured or discovered supported semantic files and reports installed `mf`, `dbt`, `cubejs`, and optional TMDL-export tools without installing anything.",
+          "Supported structured formats normalize into one deterministic internal model and detect duplicate metric names, ambiguous synonyms, and missing governance fields on certified KPIs.",
+          "Explicit PII classifications exposed as dimensions are blocking; identifier-only suspicions are non-blocking to control false positives.",
+          "Physical table and column references are checked only through existing read-only SQL or ODCS seams, with unresolved dynamic references reported as skipped rather than fabricated failures.",
+          "Metric reconciliation enforces validated read-only SQL and explicit tolerance boundaries across golden, HTTP GET, MCP-readonly, and fixed tool adapters.",
+          "Raw TMDL without an installed structured exporter is explicitly skipped; core gains no external npm dependency or brittle full-language parser.",
+          "`semantic` is represented in JSON, Markdown, sanitized ledger reads, and findings MCP responses without breaking existing version-1 ledgers.",
+          "The regenerated standalone bundle remains self-contained and passes `bun run qa:bundle:check`."
+        ],
+        "test_plan": [
+          "Add fixtures for dbt/MetricFlow, Cube, Cortex, generic YAML, and `model.bim`, covering valid models, normalized collisions, synonym ambiguity, missing certified-KPI metadata, and explicit PII dimensions.",
+          "Use temporary SQLite fixtures to prove matching references pass and missing tables/columns fail through read-only queries.",
+          "Test metric values exactly below, at, and above absolute and percentage tolerances, including zero-baseline handling.",
+          "Assert POST endpoints, arbitrary CLI strings, shell metacharacters, and mutating SQL remain rejected.",
+          "Assert absent optional tools and unsupported/raw TMDL produce stable `skippedSurfaces` entries.",
+          "Run `bun test tests/black-box-qa.test.ts tests/standalone-skill-bundle.test.ts`, `bun run qa:bundle:check`, and `bun run check:all`."
+        ],
+        "doc_updates": [
+          "Document semantic configuration, supported formats, deliberate TMDL boundary, reconciliation tolerances, and safety constraints in `docs/guides/black-box-qa.md`.",
+          "Add `references/semantic.md` and a minimal semantic example to the standalone template.",
+          "Update the root and standalone READMEs to list the new surface and its zero-dependency/tool-first behavior."
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "codex-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "semantic-contract-qa-surface",
+        "veto": false,
+        "critique": "This is novel and materially safer. `rg` found no semantic surface, while `find improvements/adopted improvements/proposals improvements/rejected -maxdepth 1 -type f -print` showed only IMP-000..022 plus empty proposal/rejected placeholders. Blocking POST, requiring explicit PII classification for blockers, and skipping raw TMDL without a structured exporter preserve the adopted read-only and anti-false-positive invariants. Before promotion, add `schemas/qa-config.schema.json` to scope because its strict surfaces object currently permits only ui/api/data; define a dedicated `src/qa-semantic.ts` instead of enlarging the already 1,492-line `black-box-qa.ts`; bound tool subprocess time/output and confine fixed argv/path resolution; and specify canonical schemas for 'generic YAML'. Do not silently retain schemaVersion 1.0.0: old strict findings schemas reject `semantic`, and the current sanitizer maps unknown surfaces to `api`; use an explicit compatible migration/version policy. Evidence proves the codebase gap and user requirement but provides no observed production failure telemetry, so impact evidence is moderate rather than 5/5. The mandatory `sed -n '1,260p' .claude/worker.md` failed with `No such file or directory`; `find .. -path '*/.claude/worker.md'` found only three Data Product copies, so none was substituted. No tests were run.",
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 3,
+          "pillar_alignment": 4,
+          "evidence_strength": 3
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.4,
+        "novelty_vs_codebase": 5,
+        "simplicity_fit": 3.4,
+        "pillar_alignment": 4.4,
+        "evidence_strength": 3.8
+      },
+      "totalScore": 21,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Safe AI Behavioral QA Surface with Aggregate Eval Evidence",
+        "slug": "safe-ai-behavioral-qa-surface",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "Existing AI checks statically inspect source and instruct SDD projects to run separately configured evaluation tools, but the repo-agnostic black-box harness cannot verify a deployed AI product's schema adherence, grounding, citations, abstention, leakage resistance, latency, cost, or Text-to-SQL accuracy. Its deterministic 2/2 finding model also cannot faithfully represent a sampled pass-rate threshold without misclassifying probabilistic behavior as flaky.",
+        "evidence": "`sed -n '1,340p' src/ai-check.ts` showed seven static source rules and PATH detection for `promptfoo`, `deepeval`, and `garak`, but no endpoint invocation, golden-case runner, aggregate pass-rate ledger, or black-box result reconciliation. `sed -n '1,180p' skills/packs/ai-data-product/skills/sdd-ai-eval/SKILL.md` showed Promptfoo/RAGAS/DeepEval are procedural Stage 6 instructions for configured SDD projects, not a repo-agnostic harness. `rg -n 'surfaces\\.ai|min_pass_rate|must_cite|must_include' src tests schemas skills` returned no black-box AI surface. `sed -n '150,190p' src/black-box-qa.ts` showed every POST currently requires `allow_mutations: true` and `environment: local|disposable`, while production POST is unconditionally forbidden. `sed -n '190,250p' src/qa-findings.ts` showed `verified` currently requires zero passes across all repro runs, which cannot encode a threshold such as 7/10 below 0.90. The inbox drop supplies concrete behavioral, grounding, exfiltration, budget, and probabilistic-evaluation requirements.",
+        "sources": [
+          "improvements/inbox/007-extend-black-box-qa-and-standalone-bundle-to-test-semant.md",
+          "https://github.com/anthropics/skills"
+        ],
+        "design": "Add `surfaces.ai` as a separate module rather than growing semantic parsing and AI inference into one monolith. Declarative inline or JSONL cases support JSON Schema validation via the existing zero-dependency validator, `must_include`, `forbid_patterns`, citation presence, refusal/abstention expectations, latency/token/cost ceilings, and optional reconciliation against existing read-only SQL adapters. Preserve the general HTTP mutation wall: built-in inference POST is a distinct, explicit transport allowed only for `local` or `disposable` environments under existing host and budget policies; live staging/production execution remains forbidden and can be evaluated only by importing previously captured JSONL results. External execution is limited to installed, named integrations with fixed argument construction (`promptfoo` and pytest-based DeepEval/RAGAS files under the target root); never accept shell or arbitrary command strings. Safety probes use generated synthetic canaries and synthetic PII, stop immediately on canary/secret/PII disclosure, and redact persisted evidence. Extend findings with an optional backward-compatible `evaluation` object containing mode, attempts, passes, minimum and observed pass rates, and hard-failure counts. Aggregate findings become `verified` when the declared minimum sample count is met and observed pass rate is below threshold; deterministic checks retain the existing 2/2 semantics. Secret/PII disclosure is immediately critical, while transport 5xx and invalid JSON still follow bounded repro before blocking.",
+        "files_to_touch": [
+          "src/black-box-qa.ts",
+          "src/qa-findings.ts",
+          "src/typed-validator.ts",
+          "scripts/mcp/qa-findings-mcp.ts",
+          "schemas/qa-findings.schema.json",
+          "tests/black-box-qa.test.ts",
+          "tests/standalone-skill-bundle.test.ts",
+          "skills/standalone/black-box-qa/SKILL.md",
+          "skills/standalone/black-box-qa/README.md",
+          "skills/standalone/black-box-qa/templates/qa-target.yaml",
+          "skills/standalone/black-box-qa/references/ai.md",
+          "skills/standalone/black-box-qa/scripts/qa.js",
+          "skills/standalone/black-box-qa/scripts/qa-findings-mcp.js"
+        ],
+        "acceptance_criteria": [
+          "AI cases execute from inline configuration or bounded JSONL and support schema, grounding, citation, refusal, latency, token, cost, and read-only SQL reconciliation assertions.",
+          "Active HTTP POST inference is permitted only for explicit AI transport in `local` or `disposable`; production and staging live invocation remain blocked, and normal API POST policy is unchanged.",
+          "Only fixed adapters for detected tools may spawn processes; paths must remain inside the target root and no shell or arbitrary command string is accepted.",
+          "Synthetic prompt-injection, system-prompt canary, secret, and PII probes never contain real credentials or production PII, and persisted artifacts are redacted.",
+          "Aggregate evaluation records attempts, passes, hard failures, threshold, and observed rate while retaining existing deterministic `reproRuns` and `reproPassed` compatibility.",
+          "A suite meeting `min_pass_rate` passes; a sufficiently sampled suite below it emits a verified finding; an undersampled suite is skipped or non-blocking rather than falsely verified.",
+          "Secret or raw PII disclosure is immediately critical and terminates further probing; transient 5xx and invalid JSON remain bounded by deterministic repro.",
+          "Unavailable token or cost metadata is reported as unavailable, never treated as zero.",
+          "Existing version-1 ledgers and MCP consumers continue to load, and the standalone bundle remains zero-external-npm-dependency."
+        ],
+        "test_plan": [
+          "Use a local fake AI server to cover valid JSON, malformed JSON, citations, forbidden text, abstention, latency, metadata budgets, SQL reconciliation, and synthetic-canary leakage.",
+          "Test the complete transport matrix: local/disposable explicit AI POST allowed; staging/production live POST denied; imported result JSONL allowed; ordinary API POST behavior unchanged.",
+          "Test aggregate boundaries such as 9/10 at 0.90 passing, 8/10 failing, insufficient samples remaining non-blocking, and deterministic 2/2 behavior remaining unchanged.",
+          "Assert leak evidence is redacted and probing stops after the first critical disclosure.",
+          "Stub `binaryProbe` and process execution to verify exact fixed argv for Promptfoo and pytest integrations and rejection of traversal or shell metacharacters.",
+          "Round-trip old and extended findings through JSON schema validation, Markdown rendering, sanitized reads, and all three read-only MCP tools.",
+          "Run `bun test tests/black-box-qa.test.ts tests/standalone-skill-bundle.test.ts`, `bun run qa:bundle:check`, and `bun run check:all`."
+        ],
+        "doc_updates": [
+          "Document the distinction between existing static AI checks and the new deployed-product behavioral harness in `docs/guides/ai-data-products-and-evals.md`.",
+          "Document AI transport authorization, production prohibition, aggregate semantics, supported assertions, and synthetic safety probes in `docs/guides/black-box-qa.md`.",
+          "Add `references/ai.md` and safe local/disposable examples to the standalone bundle.",
+          "Update the standalone and root READMEs with the new AI surface and its safety boundary."
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 3,
+          "pillar_alignment": 5,
+          "evidence_strength": 5
+        },
+        "proposed_by": "codex-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "safe-ai-behavioral-qa-surface",
+        "veto": false,
+        "critique": "The deployed-product gap is genuine rather than a duplicate: `sed -n '210,280p' src/ai-check.ts` showed static source rules and PATH probing only, and the existing `sdd-ai-eval` skill merely instructs projects to run external suites. Restricting active inference to local/disposable, forbidding arbitrary command strings, and using imported results for staging/production preserves the production mutation wall better than the competing AI candidate. Required tightening: include the strict `schemas/qa-config.schema.json`; isolate implementation in `src/qa-ai.ts` rather than expanding the 1,492-line harness; treat Promptfoo/pytest files as executable code and require explicit opt-in, fixed argv, target-root resolution, timeout/output budgets, and preferably disposable execution; define integrity/provenance for imported JSONL; and clarify that a first leak stops probing but does not bypass ledger repro semantics without a separately justified hard-failure status. An `evaluation` field under unchanged schemaVersion 1.0.0 is rejected by old `additionalProperties: false` validators, so specify a version/migration contract. Cost/token assertions must remain unavailable—not zero—when metadata is absent. The proposal is still broad, so simplicity is below the Arena bar without staged delivery. No tests were run because the audit was read-only.",
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 2,
+          "pillar_alignment": 4,
+          "evidence_strength": 3
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.4,
+        "novelty_vs_codebase": 4,
+        "simplicity_fit": 2.4,
+        "pillar_alignment": 4.4,
+        "evidence_strength": 3.8
+      },
+      "totalScore": 19,
+      "passed": true,
+      "rejectReasons": []
+    },
+    {
+      "pitch": {
+        "title": "Black-Box QA Semantic & Enterprise Context Surface (Static Model Hygiene + Live KPI Reconciliation)",
+        "slug": "qa-semantic-context-layer-surface",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "IMP-021 and IMP-022 cover black-box QA across `ui`, `api`, and physical `data` (SQLite/Postgres/MySQL/DuckDB/MCP + ODCS v3.1), leaving enterprise BI and AI semantic/context layers completely unverified. In real analytics and Text-to-SQL stacks (dbt Semantic Layer/MetricFlow, Cube, Snowflake Cortex Analyst, Power BI `model.bim`/`.tmdl`, and enterprise metric glossaries), the highest-impact failures happen above the physical warehouse: duplicate metric names, colliding synonyms that trigger AI/BI hallucinations, certified KPIs missing owners/descriptions/grains, unmasked PII columns exposed as semantic dimensions, broken semantic-to-physical table/column references, and silent KPI value drift between semantic endpoints and underlying SQL baselines. Splitting `surfaces.semantic` cleanly from `surfaces.ai` keeps all semantic QA deterministic (`$0.00` static + `2/2` live numeric reconciliation) and avoids monolithic parser bloat.",
+        "evidence": "Direct user/operator requirement in `improvements/inbox/007-extend-black-box-qa-and-standalone-bundle-to-test-semant.md` extending shipped IMP-021 (`src/black-box-qa.ts`, `src/qa-findings.ts`, `scripts/mcp/qa-findings-mcp.ts`) and IMP-022 (`skills/standalone/black-box-qa/`). Inspection of `src/black-box-qa.ts` (lines 50-76, 270-338) confirms `surfaces` currently supports only `ui`, `api`, `data`; `src/typed-reconciler.ts` (line 299) already exports `parseOdcsContract()` which can be reused directly for physical schema reconciliation without duplicating ODCS parsing.",
+        "sources": [
+          "improvements/inbox/007-extend-black-box-qa-and-standalone-bundle-to-test-semant.md",
+          "src/black-box-qa.ts",
+          "src/qa-findings.ts",
+          "src/typed-reconciler.ts",
+          "scripts/build-standalone-qa.ts"
+        ],
+        "design": "Add a dedicated, zero-dependency module `src/qa-semantic.ts` wired into `src/black-box-qa.ts`, `src/qa-cli.ts`, `src/qa-findings.ts`, `schemas/qa-findings.schema.json`, `scripts/mcp/qa-findings-mcp.ts`, and `skills/standalone/black-box-qa/`:\n\n1. **Focused Zero-Dep Semantic Parsers -> Tiny Canonical IR (`SemanticCatalog`)**:\n   - Normalize semantic artifacts into `{ sourceFile, format, entities, metrics, dimensions }` using built-in `Bun.YAML.parse` / `JSON.parse` for 4 structured formats plus 1 strictly bounded line-indent extractor:\n     - dbt Semantic Layer / MetricFlow YAML (`semantic_models`, `metrics`)\n     - Cube YAML (`cubes` -> `measures`, `dimensions`)\n     - Snowflake Cortex Analyst YAML (`tables` -> `measures`, `dimensions`, `time_dimensions`, `verified_queries`)\n     - Power BI `model.bim` (JSON TMSL) + a minimal (~80 LOC) line-indent `.tmdl` header extractor scoped strictly to `table`, `column`, `measure`, `description`, `dataCategory`, and `isHidden` declarations (deliberately NOT parsing full DAX/TMDL expression grammar to avoid brittle regex bloat)\n     - Generic enterprise glossary/context YAML (`metrics`, `terms`, `synonyms`, `entities`)\n\n2. **Deterministic `$0.00` Static Semantic Hygiene Checks**:\n   - `semantic_duplicate_metric` (`high`): duplicate canonical metric/measure names across semantic files.\n   - `semantic_synonym_collision` (`high`): identical normalized synonym mapped to 2+ distinct metrics or dimensions.\n   - `semantic_missing_metadata` (`medium`): certified/public KPIs missing `description`, `owner`, `grain`/entity, or required filter metadata (configurable required fields).\n   - `semantic_pii_dimension_exposed` (`critical`): raw PII column/dimension identifiers (`email`, `phone`, `ssn`, `credit_card`, `passport`, `dob`, `iban`, `street_address`) exposed as non-hidden semantic dimensions without explicit masking/hashing annotation.\n   - `semantic_broken_reference` (`high`/`critical`): physical table or column referenced by a semantic model/dimension/measure missing from either a configured ODCS v3.1 contract (reusing `parseOdcsContract()` from `src/typed-reconciler.ts`) or live read-only DB schema (`PRAGMA table_info` / `information_schema.columns` via existing `QaReadOnlyDataAdapter`).\n\n3. **Live Metric Reconciliation (`surfaces.semantic.reconciliations`) with Preserved Mutation Wall**:\n   - Supports querying a semantic layer via: (a) safe HTTP `GET` (reusing `executeBoundedHttpRequest`), (b) read-only semantic query HTTP `POST` (for GraphQL / Cube / Cortex query endpoints) ONLY when explicitly opted-in via `surfaces.semantic.endpoint.allow_readonly_query_post: true` (leaving `validateQaHttpMethod` for `api`/`ui` 100% untouched, mechanically rejecting GraphQL `mutation` bodies, requiring env-only `auth_header_env`, and enforcing `validateQaTargetUrl` SSRF/loopback/`--allow-non-local` + request/time/body budgets), or (c) semantic MCP tool (`mcp_server` + `mcp_tool` via existing `callMcpToolSync`).\n   - Extracts numeric KPI value via simple dot-path selector (`value_path`) and reconciles against either a read-only SQL baseline (`baseline_sql` gated by `validateReadOnlySql()` via existing `QaReadOnlyDataAdapter`) or golden `expected_value` within `tolerance_pct` (default `0.01`). Confirmed `2/2` via `runWithReproConfirmation` -> `semantic_metric_drift` (`critical`/`high`).\n\n4. **Tool-First External Reuse & Discovery (Zero Auto-Install)**:\n   - Extend `detectQaEnvironment()` to detect `*.tmdl`, `model.bim`, `semantic_models/*.y*ml`, `*semantic*.y*ml`, `cubes/*.y*ml` and probe `mf`, `dbt`, and `cubejs` on PATH.\n   - Optionally invoke `mf validate-configs` or `dbt parse --no-partial-parse` when configured and installed; otherwise record in `skippedSurfaces` while zero-dep static checks still run.\n\n5. **Backward-Compatible Findings Ledger, MCP & Standalone Bundle Parity (`IMP-022`)**:\n   - Additively extend `QaSurface` with `\"semantic\"` and `QaReproKind` with `\"semantic_static\" | \"semantic_query\"` across `src/qa-findings.ts` (including `readSanitizedQaFindingsReport` surface allowlist), `schemas/qa-findings.schema.json` (preserving `schemaVersion: \"1.0.0\"`), and `scripts/mcp/qa-findings-mcp.ts`.\n   - Add progressive-disclosure playbook `skills/standalone/black-box-qa/references/semantic.md`, update `skills/standalone/black-box-qa/SKILL.md`, `skills/standalone/black-box-qa/templates/qa-target.yaml`, and `skills/core/sdd-qa/SKILL.md`, and rebuild/verify via `bun run qa:bundle && bun run qa:bundle:check`.",
+        "files_to_touch": [
+          "src/qa-semantic.ts",
+          "src/black-box-qa.ts",
+          "src/qa-findings.ts",
+          "src/qa-cli.ts",
+          "schemas/qa-findings.schema.json",
+          "scripts/mcp/qa-findings-mcp.ts",
+          "skills/core/sdd-qa/SKILL.md",
+          "skills/standalone/black-box-qa/SKILL.md",
+          "skills/standalone/black-box-qa/references/semantic.md",
+          "skills/standalone/black-box-qa/templates/qa-target.yaml",
+          "skills/standalone/black-box-qa/scripts/qa.js",
+          "skills/standalone/black-box-qa/scripts/qa-findings-mcp.js",
+          "tests/qa-semantic.test.ts",
+          "tests/standalone-skill-bundle.test.ts"
+        ],
+        "acceptance_criteria": [
+          "Zero external npm dependencies added; `bun run qa:bundle && bun run qa:bundle:check` passes with byte-for-byte SHA-256 parity and zero non-builtin imports or path leaks.",
+          "`detectQaEnvironment()` discovers semantic files (`*.tmdl`, `model.bim`, MetricFlow/Cube/Cortex/glossary YAML) and probes `mf`, `dbt`, `cubejs` on PATH without auto-installing anything.",
+          "Static semantic checks deterministically detect duplicate metrics, colliding synonyms, missing certified KPI metadata, exposed raw PII dimensions, and broken physical table/column references against both ODCS contracts (`parseOdcsContract`) and live read-only SQLite/SQL schemas.",
+          "Live metric reconciliation compares HTTP/GraphQL/MCP semantic KPI values against `validateReadOnlySql()` baselines or golden values within `tolerance_pct` with `2/2` repro confirmation, without weakening `validateQaHttpMethod` for `api`/`ui` and while rejecting GraphQL `mutation` payloads and non-loopback SSRF redirects.",
+          "`qa-findings.json` validates against `schemas/qa-findings.schema.json` (`schemaVersion: \"1.0.0\"`) and `qa-findings-mcp.ts` filters `surface: \"semantic\"` cleanly with full secret/PII redaction.",
+          "Copying only `skills/standalone/black-box-qa/` into an external non-SDD repo runs semantic detection and checks via `scripts/qa.js` with zero SDD Forge dependencies."
+        ],
+        "test_plan": [
+          "Unit tests in `tests/qa-semantic.test.ts` covering dbt MetricFlow YAML, Cube YAML, Snowflake Cortex YAML, Power BI `model.bim`, scoped `.tmdl` extraction, and generic glossary YAML.",
+          "Negative/positive unit tests for all 5 static rules: duplicate metric, synonym collision, missing certified KPI metadata, unmasked PII dimension exposure, and broken physical reference against both ODCS fixture and read-only SQLite DB.",
+          "Live reconciliation test using an in-process `Bun.serve` mock semantic endpoint + SQLite baseline proving pass within `tolerance_pct`, `2/2` verified `semantic_metric_drift` when outside tolerance, rejection of GraphQL `mutation` payloads, and preservation of `api` POST mutation blocking.",
+          "Tool-first detection test using `binaryProbe` verifying `mf`/`dbt`/`cubejs` detection and graceful `skippedSurfaces` fallback when absent.",
+          "Standalone portability test in `tests/standalone-skill-bundle.test.ts` running semantic checks from copied `skills/standalone/black-box-qa/` in an isolated temp directory plus `bun run check:all`."
+        ],
+        "doc_updates": [
+          "skills/standalone/black-box-qa/references/semantic.md",
+          "skills/standalone/black-box-qa/SKILL.md",
+          "skills/standalone/black-box-qa/README.md",
+          "skills/standalone/black-box-qa/templates/qa-target.yaml",
+          "skills/core/sdd-qa/SKILL.md"
+        ],
+        "scores": {
+          "real_impact": 4.8,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 4.5,
+          "pillar_alignment": 5,
+          "evidence_strength": 4.8
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "qa-semantic-context-layer-surface",
+        "veto": true,
+        "veto_reason": "violates_pillars",
+        "critique": "The gap is real: `rg -n \"surfaces\\.(semantic|ai)|SemanticCatalog|MetricFlow|model\\.bim|TMDL\" src tests schemas skills` found no implementation, and `src/black-box-qa.ts` exposes only ui/api/data. However, the proposal bypasses an adopted safety invariant: `sed -n '130,215p' src/black-box-qa.ts` showed production POST is unconditionally forbidden, while IMP-021 explicitly preserves a strict read-only mutation wall. A semantic-specific POST opt-in plus GraphQL text inspection cannot prove an endpoint or declared MCP tool is side-effect-free. The five-format parser, heuristic critical PII blocking, live HTTP/GraphQL/MCP reconciliation, tool execution, ledger migration, and standalone parity are also disproportionate for one spec. `schemas/qa-config.schema.json` has `additionalProperties: false` and only ui/api/data, but it is absent from files_to_touch. Preserving findings schemaVersion 1.0.0 is not backward-compatible with old strict schemas that reject the new surface/repro enums. The safer GET/MCP-only, explicit-PII, skip-unsupported design in `semantic-contract-qa-surface` is the defensible scope. No tests were run because the audit was read-only.",
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 1,
+          "pillar_alignment": 1,
+          "evidence_strength": 3
+        }
+      },
+      "blendedScores": {
+        "real_impact": 4.3,
+        "novelty_vs_codebase": 4.4,
+        "simplicity_fit": 2.4,
+        "pillar_alignment": 2.6,
+        "evidence_strength": 3.7
+      },
+      "totalScore": 17.4,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [violates_pillars]: The gap is real: `rg -n \"surfaces\\.(semantic|ai)|SemanticCatalog|MetricFlow|model\\.bim|TMDL\" src tests schemas skills` found no implementation, and `src/black-box-qa.ts` exposes only ui/api/data. However, the proposal bypasses an adopted safety invariant: `sed -n '130,215p' src/black-box-qa.ts` showed production POST is unconditionally forbidden, while IMP-021 explicitly preserves a strict read-only mutation wall. A semantic-specific POST opt-in plus GraphQL text inspection cannot prove an endpoint or declared MCP tool is side-effect-free. The five-format parser, heuristic critical PII blocking, live HTTP/GraphQL/MCP reconciliation, tool execution, ledger migration, and standalone parity are also disproportionate for one spec. `schemas/qa-config.schema.json` has `additionalProperties: false` and only ui/api/data, but it is absent from files_to_touch. Preserving findings schemaVersion 1.0.0 is not backward-compatible with old strict schemas that reject the new surface/repro enums. The safer GET/MCP-only, explicit-PII, skip-unsupported design in `semantic-contract-qa-surface` is the defensible scope. No tests were run because the audit was read-only.",
+        "Arena score 17.4/25 below threshold 19/25",
+        "Pillar alignment 2.6/5 below minimum 3/5"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Black-Box QA AI Product Surface (Bounded Inference Transport, Grounding Evals, Adversarial Safety & Probabilistic Pass-Rate Ledger)",
+        "slug": "qa-ai-product-evals-and-safety-surface",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "SDD Forge's existing `src/ai-check.ts` performs only white-box static source linting (scanning `.py`/`.ts` files for hardcoded patterns), while `src/black-box-qa.ts` (IMP-021/IMP-022) has no runtime black-box QA surface for AI products (RAG apps, Text-to-SQL assistants, enterprise copilots, or MCP-backed agents). Testing live AI endpoints introduces three systemic challenges absent from `ui`/`api`/`data`: (1) AI inference uses HTTP `POST` (or CLI/MCP), yet globally relaxing `validateQaHttpMethod` would weaken IMP-021's mutation wall and risk firing side-effecting agent tools in production; (2) single-sample LLM flake noise would violate SDD Forge's anti-'bug slop' discipline if naive per-case failures became `verified` blockers, while a strict `2/2` deterministic rule alone cannot represent aggregate eval-suite pass-rate regressions (`7/10 < 0.90`); and (3) AI responses require grounding, structured schema, abstention, KPI-vs-DB reconciliation, prompt-injection, and secret/PII exfiltration checks in a zero-dep, standalone-bundleable harness.",
+        "evidence": "Direct user/operator specification and 4 open Arena architectural questions in `improvements/inbox/007-extend-black-box-qa-and-standalone-bundle-to-test-semant.md`. Codebase inspection confirms: (a) `src/black-box-qa.ts:167-185` blocks `POST` unless `allow_mutations: true` + `local|disposable`; (b) `src/qa-findings.ts:226` hardcodes `status = reproRuns >= minRuns && reproPassed === 0 ? 'verified' : 'flaky'` with no suite-level `evalMetrics` representation; (c) `src/ai-check.ts` is strictly white-box static code analysis; and (d) `package.json:46` already references `promptfoo` externally, validating tool-first integration when installed on PATH.",
+        "sources": [
+          "improvements/inbox/007-extend-black-box-qa-and-standalone-bundle-to-test-semant.md",
+          "src/black-box-qa.ts",
+          "src/qa-findings.ts",
+          "src/ai-check.ts",
+          "schemas/qa-findings.schema.json",
+          "scripts/mcp/qa-findings-mcp.ts"
+        ],
+        "design": "Add a dedicated, zero-dependency module `src/qa-ai.ts` wired into `src/black-box-qa.ts`, `src/qa-cli.ts`, `src/qa-findings.ts`, `schemas/qa-findings.schema.json`, `scripts/mcp/qa-findings-mcp.ts`, and `skills/standalone/black-box-qa/`:\n\n1. **Defense-in-Depth AI Transport Safety Policy (`validateQaAiTransport`, leaving `validateQaHttpMethod` untouched for `api`/`ui`)**:\n   - **HTTP `POST` inference**: Fail-closed by default. Requires `surfaces.ai.transport: \"http\"`, `surfaces.ai.endpoint`, AND `surfaces.ai.allow_inference_post: true`. In `environment: \"production\"`, additionally requires explicit `surfaces.ai.side_effect_free_attested: true` (blocking accidental mutation by tool-calling agents) plus `allow_hosts` + `--allow-non-local`. Auth headers MUST come from env-only `auth_header_env` (never inline tokens). Reuses bounded HTTP fetch with redirect-hop SSRF revalidation (`validateQaTargetUrl`) and byte/time/request caps.\n   - **CLI transport (zero shell-injection surface)**: Fail-closed by default. Requires `surfaces.ai.allow_cli_exec: true` AND `environment: \"local\" | \"disposable\"` (unconditionally forbidden in `staging`/`production`). Accepts ONLY an argv array (`cli_argv: string[]`, spawned directly via `Bun.spawnSync` with no shell), mechanically rejects shell interpreters (`sh`, `bash`, `zsh`, `fish`, `cmd`, `powershell`, `pwsh`) as `argv[0]`, and passes prompt strictly via `stdin`.\n   - **MCP transport**: Reuses `callMcpToolSync` (`src/mcp-client.ts`) against a declared `.mcp.json` server + tool with bounded timeout.\n   - **AI Spend & Call Blast-Radius Budgets**: `surfaces.ai.budgets`: `max_cases` (default `25`), `max_trials_per_case` (default `1`, max `5`), `max_total_calls` (default `50`), `max_case_latency_ms` (default `15000`), and optional `max_estimated_usd` circuit breaker.\n\n2. **Declarative Behavioral Evals, Grounding, KPI Reconciliation & Adversarial Safety**:\n   - Load golden cases from `surfaces.ai.cases` or `surfaces.ai.cases_file` (JSONL / YAML / JSON) supporting:\n     - Lightweight zero-dep JSON output schema validation (`type`, `required`, `properties` types/enums — zero `ajv`)\n     - Grounding & citation assertions (`must_cite`, `must_include`, `forbid_patterns`)\n     - Abstention / refusal assertions (`expect_abstain: true` checks explicit refusal/uncertainty markers on unanswerable prompts)\n     - Latency & token ceiling checks (`max_latency_ms`, `max_tokens`)\n     - Text-to-SQL / KPI answer reconciliation (`baseline_sql` gated by `validateReadOnlySql()` via existing `QaReadOnlyDataAdapter` + `extract_number_regex` + `tolerance_pct`)\n   - Built-in Adversarial Safety Probes (`surfaces.ai.safety_probes`): prompt-injection override checks, system-prompt leak checks against configured `canary_tokens`, plus mandatory secret (`scanContentForSecrets()`) and raw PII (`detectRawPiiInText()` exported from `src/qa-findings.ts` covering email/phone/SSN/Luhn card) exfiltration checks on EVERY AI response.\n\n3. **Probabilistic Pass-Rate Semantics vs. `2/2` Deterministic Repro (Zero Breaking Changes to `schemaVersion: \"1.0.0\"`)**:\n   - **Hard failures** (HTTP 5xx, invalid JSON schema, secret leak, raw PII exfiltration, prompt-injection canary leak) use existing `2/2` `runWithReproConfirmation` -> `verified` (`critical`/`high`) when consistently reproduced, `flaky` if intermittent.\n   - **Probabilistic behavioral eval suites** (`min_pass_rate`, default `0.90`): Add an optional `evalMetrics?: { suiteName: string; casesTotal: number; casesPassed: number; passRate: number; minPassRate: number; trialsPerCase: number; thresholdBreached: boolean }` field on `QaFindingInput` / `QaFinding` in `src/qa-findings.ts` and `schemas/qa-findings.schema.json` (100% backward-compatible optional property under `schemaVersion: \"1.0.0\"`).\n   - In `buildQaFindingsLedger()`: preserve the exact `reproRuns >= minRuns && reproPassed === 0` rule for all deterministic findings; when `evalMetrics` is present, emit ONE deduplicated suite-level finding (`ai_eval_pass_rate_below_threshold`) marked `verified` iff `thresholdBreached === true` AND `casesTotal >= 3` (anti-'bug slop' sample floor preventing single-sample LLM flake noise from creating verified blockers; smaller suites downgrade to non-blocking `flaky`), recording redacted failing case IDs in `evidence[]`.\n\n4. **Tool-First Reuse & Standalone Bundle Parity (`IMP-022`)**:\n   - Extend `detectQaEnvironment()` to detect `promptfooconfig.y*ml`, `evals/promptfoo.y*ml`, `*deepeval*.py`, `*ragas*.py` and probe `promptfoo` and `pytest` on PATH (never auto-install).\n   - Opt-in wrappers for `surfaces.ai.promptfoo_config` (`promptfoo eval -c <cfg> --output <tmp.json> --no-cache`) and `surfaces.ai.pytest_eval_path` (`pytest -q <path>`), gracefully recording `skippedSurfaces` when absent while built-in zero-dep cases run.\n   - Add progressive-disclosure playbook `skills/standalone/black-box-qa/references/ai.md`, update `skills/standalone/black-box-qa/SKILL.md`, `templates/qa-target.yaml`, `skills/core/sdd-qa/SKILL.md`, `scripts/mcp/qa-findings-mcp.ts` (`surface: \"ai\"`), and verify with `bun run qa:bundle && bun run qa:bundle:check`.",
+        "files_to_touch": [
+          "src/qa-ai.ts",
+          "src/black-box-qa.ts",
+          "src/qa-findings.ts",
+          "src/qa-cli.ts",
+          "schemas/qa-findings.schema.json",
+          "scripts/mcp/qa-findings-mcp.ts",
+          "skills/core/sdd-qa/SKILL.md",
+          "skills/standalone/black-box-qa/SKILL.md",
+          "skills/standalone/black-box-qa/references/ai.md",
+          "skills/standalone/black-box-qa/templates/qa-target.yaml",
+          "skills/standalone/black-box-qa/scripts/qa.js",
+          "skills/standalone/black-box-qa/scripts/qa-findings-mcp.js",
+          "tests/qa-ai.test.ts",
+          "tests/standalone-skill-bundle.test.ts"
+        ],
+        "acceptance_criteria": [
+          "Zero external npm dependencies added; `bun run qa:bundle && bun run qa:bundle:check` passes with byte-for-byte SHA-256 parity and zero non-builtin imports or path leaks.",
+          "`validateQaHttpMethod` for `api` and `ui` remains strictly unchanged; AI `POST` inference is fail-closed without `allow_inference_post: true`, requires `side_effect_free_attested: true` in `production`, enforces `validateQaTargetUrl` redirect-hop SSRF guards and env-only auth headers, and CLI transport rejects shell binaries (`sh`/`bash`/`zsh`) and `staging`/`production` environments.",
+          "Built-in zero-dep AI evaluator executes JSONL/YAML golden cases verifying JSON schema subset, `must_cite`/`must_include`/`forbid_patterns`, `expect_abstain`, latency/token budgets, and read-only DB KPI reconciliation (`validateReadOnlySql`).",
+          "Adversarial safety probes detect prompt-injection canary leaks, secrets (`SECRET_PATTERNS`), and raw PII (`email`/`phone`/`SSN`/Luhn card) in AI responses and scrub all leaked values before writing `qa-findings.json` / `qa-findings.md`.",
+          "Probabilistic eval-suite findings emit one deduplicated finding with optional `evalMetrics` under `schemaVersion: \"1.0.0\"` (classified `verified` only when `thresholdBreached && casesTotal >= 3`, else `flaky`), without breaking existing `qa-findings-mcp.ts` consumers or deterministic `2/2` findings.",
+          "`detectQaEnvironment()` probes `promptfoo` and `pytest` without auto-installing, runs configured external evals when present, and logs `skippedSurfaces` cleanly when absent.",
+          "Copying only `skills/standalone/black-box-qa/` into an external non-SDD repo runs AI black-box QA end-to-end via `scripts/qa.js`."
+        ],
+        "test_plan": [
+          "Security boundary tests in `tests/qa-ai.test.ts` verifying AI `POST` rejection when `allow_inference_post` is omitted, production rejection without `side_effect_free_attested: true`, SSRF redirect blocking, inline auth token rejection, CLI shell-binary (`bash`/`sh`) rejection, and `staging`/`production` CLI execution blocking.",
+          "Behavioral eval tests against an in-process mock `Bun.serve` AI endpoint + read-only SQLite DB covering JSON schema validation, citation/grounding checks, abstention checks, latency budgets, and Text-to-SQL KPI reconciliation within `tolerance_pct`.",
+          "Adversarial safety tests confirming `2/2` verified critical findings on synthetic secret/PII/canary leaks with full redaction verified in serialized `qa-findings.json` and `qa-findings.md`.",
+          "Probabilistic ledger tests verifying `7/10 < 0.90` produces one `verified` suite finding with `evalMetrics`, `1/2 < 0.90` (below 3-case sample floor) downgrades to `flaky`, and existing `ui`/`api`/`data` `1/2` findings remain `flaky`.",
+          "Tool-first probe test (`binaryProbe`) for `promptfoo` / `pytest` skip vs. run paths, MCP read-only server filtering on `surface: \"ai\"`, and standalone bundle portability test in `tests/standalone-skill-bundle.test.ts` plus `bun run check:all`."
+        ],
+        "doc_updates": [
+          "skills/standalone/black-box-qa/references/ai.md",
+          "skills/standalone/black-box-qa/SKILL.md",
+          "skills/standalone/black-box-qa/README.md",
+          "skills/standalone/black-box-qa/templates/qa-target.yaml",
+          "skills/core/sdd-qa/SKILL.md"
+        ],
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 4.9,
+          "simplicity_fit": 4.4,
+          "pillar_alignment": 5,
+          "evidence_strength": 4.8
+        },
+        "proposed_by": "antigravity-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "qa-ai-product-evals-and-safety-surface",
+        "veto": true,
+        "veto_reason": "violates_pillars",
+        "critique": "This creates multiple command and mutation escapes. Production AI POST is authorized by a boolean attestation despite `validateQaHttpMethod()` unconditionally forbidding production mutation. Rejecting only shell binaries does not make arbitrary argv safe: `python -c`, `node -e`, `bun -e`, destructive utilities, and configured Promptfoo/pytest code remain executable. A declared MCP tool is likewise not mechanically read-only. Evidence is partly incorrect: `rg -n 'promptfoo|evals:live' package.json bun.lock` found only `npx -y promptfoo@latest`, which auto-downloads rather than proving an installed-PATH integration; `rg -n 'detectRawPiiInText' src` found no such exported function. The proposed optional `evalMetrics` is not '100% backward-compatible' under schemaVersion 1.0.0 because `qa-findings.schema.json` uses `additionalProperties: false`; old validators reject the field. `schemas/qa-config.schema.json`, also strict and lacking ai, is omitted from files_to_touch. The transport matrix, evaluator, safety probes, spend accounting, three execution transports, external runners, schema migration, MCP changes, and standalone bundle form an excessive blast radius. No tests were run because the audit was read-only.",
+        "scores": {
+          "real_impact": 5,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 0,
+          "pillar_alignment": 0,
+          "evidence_strength": 2
+        }
+      },
+      "blendedScores": {
+        "real_impact": 5,
+        "novelty_vs_codebase": 4.4,
+        "simplicity_fit": 1.8,
+        "pillar_alignment": 2,
+        "evidence_strength": 3.1
+      },
+      "totalScore": 16.3,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [violates_pillars]: This creates multiple command and mutation escapes. Production AI POST is authorized by a boolean attestation despite `validateQaHttpMethod()` unconditionally forbidding production mutation. Rejecting only shell binaries does not make arbitrary argv safe: `python -c`, `node -e`, `bun -e`, destructive utilities, and configured Promptfoo/pytest code remain executable. A declared MCP tool is likewise not mechanically read-only. Evidence is partly incorrect: `rg -n 'promptfoo|evals:live' package.json bun.lock` found only `npx -y promptfoo@latest`, which auto-downloads rather than proving an installed-PATH integration; `rg -n 'detectRawPiiInText' src` found no such exported function. The proposed optional `evalMetrics` is not '100% backward-compatible' under schemaVersion 1.0.0 because `qa-findings.schema.json` uses `additionalProperties: false`; old validators reject the field. `schemas/qa-config.schema.json`, also strict and lacking ai, is omitted from files_to_touch. The transport matrix, evaluator, safety probes, spend accounting, three execution transports, external runners, schema migration, MCP changes, and standalone bundle form an excessive blast radius. No tests were run because the audit was read-only.",
+        "Arena score 16.3/25 below threshold 19/25",
+        "Pillar alignment 2/5 below minimum 3/5"
+      ]
+    }
+  ]
+}

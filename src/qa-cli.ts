@@ -74,6 +74,9 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
     console.log(
       `  Databases   : SQLite=[${info.detectedFiles.sqliteDbs.join(", ")}] DuckDB=[${info.detectedFiles.duckdbDbs.join(", ")}]`,
     );
+    console.log(
+      `  Semantic/AI : Semantic=[${info.detectedFiles.semanticModels.join(", ")}] AI-Evals=[${info.detectedFiles.aiEvals.join(", ")}]`,
+    );
     console.log(`  Built-in    : ${info.tools.builtin.join(", ")}`);
     const extSummary = Object.entries(info.tools.external)
       .map(([k, v]) => `${k}=${v.installed ? "installed" : "not-found"}`)
@@ -155,6 +158,26 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
                 ...(typeof flags.odcs === "string" ? { odcs: flags.odcs } : {}),
                 ...(typeof flags["mcp-server"] === "string" ? { mcp_server: flags["mcp-server"] } : {}),
                 ...(typeof flags["mcp-tool"] === "string" ? { mcp_tool: flags["mcp-tool"] } : {}),
+              },
+            }
+          : {}),
+        ...(typeof flags["semantic-model"] === "string"
+          ? {
+              semantic: {
+                ...baseCfg.surfaces?.semantic,
+                models: flags["semantic-model"].split(",").map((s) => s.trim()).filter(Boolean),
+              },
+            }
+          : {}),
+        ...(typeof flags["ai-url"] === "string" ||
+        typeof flags["ai-cases"] === "string" ||
+        typeof flags["ai-import"] === "string"
+          ? {
+              ai: {
+                ...baseCfg.surfaces?.ai,
+                ...(typeof flags["ai-url"] === "string" ? { endpoint_url: flags["ai-url"] } : {}),
+                ...(typeof flags["ai-cases"] === "string" ? { cases_jsonl: flags["ai-cases"] } : {}),
+                ...(typeof flags["ai-import"] === "string" ? { import_results_jsonl: flags["ai-import"] } : {}),
               },
             }
           : {}),

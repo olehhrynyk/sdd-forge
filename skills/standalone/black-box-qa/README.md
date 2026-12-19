@@ -76,6 +76,8 @@ Start from `templates/qa-target.yaml` and enable only the surfaces you have:
   - `postgres` / `mysql`: `dsn_env: QA_DB_URL` (env-only — never put inline passwords in YAML!)
   - `duckdb`: `path: data/warehouse.duckdb` (uses installed `duckdb -readonly -json` CLI; works on Parquet/Iceberg too)
   - `mcp`: `mcp_server: warehouse` + `mcp_tool: query_readonly` (connects to any Snowflake, BigQuery, Databricks, or Postgres read-only MCP server in `.mcp.json`)
+- **Semantic / Enterprise Context Layer**: keep `surfaces.semantic` (`models` for dbt/MetricFlow, Cube, Snowflake Cortex, generic YAML, or Power BI `model.bim`; `metric_checks` reconciling GET / MCP / `mf` / `dbt` / `cubejs` KPIs against read-only SQL within `tolerance_abs` / `tolerance_pct`). See [references/semantic.md](references/semantic.md).
+- **AI / RAG / Agent Products**: keep `surfaces.ai` (`endpoint_url` in `local|disposable` OR offline `import_results_jsonl` for `staging|production`, `cases` / `cases_jsonl`, `min_pass_rate`, `min_sample_size`, synthetic canary/PII safety probes, and opt-in fixed-argv `promptfoo`/`pytest`). See [references/ai.md](references/ai.md).
 
 ### B. Adapt Domain Rules & Scenarios
 You can tailor the skill to your company's domain without touching any scripts:

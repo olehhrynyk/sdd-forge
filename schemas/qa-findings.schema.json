@@ -17,7 +17,7 @@
     "findings"
   ],
   "properties": {
-    "schemaVersion": { "type": "string", "const": "1.0.0" },
+    "schemaVersion": { "type": "string", "enum": ["1.0.0", "1.1.0"] },
     "generatedAt": { "type": "string", "minLength": 1 },
     "targetRoot": { "type": "string", "minLength": 1 },
     "environment": { "type": "string", "enum": ["local", "disposable", "staging", "production"] },
@@ -25,7 +25,7 @@
     "requirements": { "type": "array", "items": { "type": "string" } },
     "surfacesEvaluated": {
       "type": "array",
-      "items": { "type": "string", "enum": ["ui", "api", "data", "cross-surface"] }
+      "items": { "type": "string", "enum": ["ui", "api", "data", "semantic", "ai", "cross-surface"] }
     },
     "toolsDetected": {
       "type": "object",
@@ -108,7 +108,7 @@
           "fingerprint": { "type": "string", "pattern": "^[a-f0-9]{16,64}$" },
           "status": { "type": "string", "enum": ["verified", "flaky"] },
           "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
-          "surface": { "type": "string", "enum": ["ui", "api", "data", "cross-surface"] },
+          "surface": { "type": "string", "enum": ["ui", "api", "data", "semantic", "ai", "cross-surface"] },
           "adapter": { "type": "string", "minLength": 1 },
           "failureClass": { "type": "string", "minLength": 1 },
           "title": { "type": "string", "minLength": 1 },
@@ -119,12 +119,42 @@
           "reproPassed": { "type": "integer", "minimum": 0 },
           "occurrences": { "type": "integer", "minimum": 1 },
           "requirementRef": { "type": "string" },
+          "evaluation": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mode", "attempts", "passes", "hardFailures"],
+            "properties": {
+              "mode": { "type": "string", "enum": ["deterministic", "aggregate", "hard_failure"] },
+              "attempts": { "type": "integer", "minimum": 1 },
+              "passes": { "type": "integer", "minimum": 0 },
+              "hardFailures": { "type": "integer", "minimum": 0 },
+              "minSampleSize": { "type": "integer", "minimum": 1 },
+              "minPassRate": { "type": "number", "minimum": 0, "maximum": 1 },
+              "observedPassRate": { "type": "number", "minimum": 0, "maximum": 1 }
+            }
+          },
           "repro": {
             "type": "object",
             "additionalProperties": false,
             "required": ["kind", "summary"],
             "properties": {
-              "kind": { "type": "string", "enum": ["http", "sql_readonly", "playwright", "schemathesis", "hurl", "odcs", "ui_http"] },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "http",
+                  "sql_readonly",
+                  "playwright",
+                  "schemathesis",
+                  "hurl",
+                  "odcs",
+                  "ui_http",
+                  "semantic_model",
+                  "semantic_metric",
+                  "ai_eval",
+                  "ai_safety",
+                  "ai_import"
+                ]
+              },
               "summary": { "type": "string", "minLength": 1 },
               "method": { "type": "string" },
               "url": { "type": "string" },

@@ -92,6 +92,16 @@ surfaces:
 
 Every engine passes through the same mechanical `validateReadOnlySql()` wall (`SELECT` / `WITH` / `PRAGMA` / `EXPLAIN` only; DML/DDL/multi-statement queries are blocked).
 
+### Semantic / Enterprise Context Layer (`surfaces.semantic` — `IMP-023`)
+
+- **Structured parsers (zero external npm deps):** dbt/MetricFlow YAML, Cube YAML, Snowflake Cortex YAML, Power BI `model.bim` JSON, and generic semantic YAML. Raw `.tmdl` is explicitly skipped unless a structured exporter (`pbi-tools`) is installed.
+- **Checks:** Duplicate metric names (`critical`), ambiguous synonyms (`high`), missing certified KPI governance (`description`/`owner`/`grain`), explicit PII dimensions (`critical` blocking vs. name-only `medium` warning), read-only physical table/column verification, and **live KPI reconciliation** (strictly `GET`, read-only `mcp`, or fixed allowlisted `mf`/`dbt`/`cubejs` subcommands against read-only SQL/golden values with `tolerance_abs` & `tolerance_pct`).
+
+### AI Products Behavioral & Safety Surface (`surfaces.ai` — `IMP-024`)
+
+- **Safe transport wall:** Active HTTP `POST` inference is permitted **only** in `environment: local|disposable` (never `staging`/`production`, where captured offline `import_results_jsonl` transcripts are evaluated with SHA-256 provenance).
+- **Checks:** JSON Schema adherence, `must_include`, `forbid_patterns`, `must_cite`, `expect_refusal`, latency/token/cost ceilings (missing token/cost metadata reported as *unavailable*, never `0`), read-only SQL KPI reconciliation, synthetic canary/PII safety probes (halting immediately on first critical disclosure), aggregate `min_pass_rate` + `min_sample_size` evaluation (`schemaVersion: "1.1.0"`), and opt-in fixed-argv `promptfoo` / `pytest` adapters confined to target root.
+
 ---
 
 ## 3. Tool-First Strategy (Zero External npm Dependencies)

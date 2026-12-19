@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { callMcpToolSync, type McpServerSpec } from "./mcp-client.ts";
+import { runAiQaSurface, type QaAiConfig } from "./qa-ai.ts";
 import {
   buildQaFindingsLedger,
   redactQaText,
@@ -14,6 +15,7 @@ import {
   type QaSkippedSurface,
   type QaSurface,
 } from "./qa-findings.ts";
+import { runSemanticQaSurface, type QaSemanticConfig } from "./qa-semantic.ts";
 import { scanContentForSecrets } from "./secret-scanner.ts";
 import { reconcileOdcsContractAgainstSqlite } from "./typed-reconciler.ts";
 
@@ -73,6 +75,8 @@ export interface QaTargetConfig {
       tables?: string[];
       queries?: QaDataQueryCheck[];
     };
+    semantic?: QaSemanticConfig;
+    ai?: QaAiConfig;
   };
   output?: {
     dir?: string;
@@ -93,6 +97,8 @@ export interface QaDetectResult {
     duckdbDbs: string[];
     playwrightConfigs: string[];
     hurlDirs: string[];
+    semanticModels: string[];
+    aiEvals: string[];
   };
   surfacesAvailable: QaSurface[];
   tools: {
@@ -297,8 +303,34 @@ export function detectQaEnvironment(
   const playwrightConfigs = listFilesShallow(absRoot, (rel) => /^playwright\.config\.[cm]?[jt]s$/i.test(path.basename(rel)));
   const hurlDirs = listFilesShallow(absRoot, (rel) => /\.hurl$/i.test(rel)).map((f) => path.dirname(f));
   const uniqueHurlDirs = [...new Set(hurlDirs)];
+  const semanticModels = listFilesShallow(absRoot, (rel) => {
+    const base = path.basename(rel).toLowerCase();
+    return (
+      base === "model.bim" ||
+      base.endsWith(".tmdl") ||
+      /(^|\/)(semantic[_-]?models?|cortex[_-]?semantic|metrics)\.(ya?ml)$/i.test(rel) ||
+      /(^|\/)cubes\/[^/]+\.(ya?ml)$/i.test(rel)
+    );
+  });
+  const aiEvals = listFilesShallow(absRoot, (rel) => {
+    const base = path.basename(rel).toLowerCase();
+    return base === "promptfoo.yaml" || base === "promptfoo.yml" || /(^|\/)evals\/[^/]+\.jsonl$/i.test(rel);
+  });
 
-  const externalNames = ["playwright", "schemathesis", "hurl", "duckdb", "psql", "soda", "dbt"] as const;
+  const externalNames = [
+    "playwright",
+    "schemathesis",
+    "hurl",
+    "duckdb",
+    "psql",
+    "soda",
+    "dbt",
+    "mf",
+    "cubejs",
+    "pbi-tools",
+    "promptfoo",
+    "pytest",
+  ] as const;
   const external: Record<string, { installed: boolean; path?: string }> = {};
   for (const name of externalNames) {
     const found = probe(name);
@@ -315,6 +347,12 @@ export function detectQaEnvironment(
   if (odcs.length > 0 || sqliteDbs.length > 0 || duckdbDbs.length > 0) {
     surfacesAvailable.push("data");
   }
+  if (semanticModels.length > 0) {
+    surfacesAvailable.push("semantic");
+  }
+  if (aiEvals.length > 0) {
+    surfacesAvailable.push("ai");
+  }
 
   return {
     targetRoot: absRoot,
@@ -328,10 +366,21 @@ export function detectQaEnvironment(
       duckdbDbs,
       playwrightConfigs,
       hurlDirs: uniqueHurlDirs,
+      semanticModels,
+      aiEvals,
     },
     surfacesAvailable,
     tools: {
-      builtin: ["bun_http", "bun_ui_http", "bun_sqlite", "bun_sql", "odcs_reconciler", "mcp_readonly"],
+      builtin: [
+        "bun_http",
+        "bun_ui_http",
+        "bun_sqlite",
+        "bun_sql",
+        "odcs_reconciler",
+        "mcp_readonly",
+        "semantic_parser",
+        "ai_eval",
+      ],
       external,
     },
   };
@@ -815,6 +864,8 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
     bun_sqlite: true,
     odcs_reconciler: true,
     mcp_readonly: true,
+    semantic_parser: true,
+    ai_eval: true,
   };
   for (const [name, info] of Object.entries(detected.tools.external)) {
     toolsDetected[name] = info.installed;
@@ -1287,17 +1338,20 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
   }
 
   // --------------------------------------------------------------------------
-  // 3. DATA SURFACE (Database-Agnostic: SQLite | Postgres | MySQL | DuckDB | MCP + ODCS)
+  // 3. DATA SURFACE (Database-Agnostic) + Shared Read-Only Adapter for Semantic/AI Reconciliation
   // --------------------------------------------------------------------------
   const dataCfg = fileCfg.surfaces?.data;
-  if (dataCfg && (dataCfg.path || dataCfg.dsn_env || dataCfg.mcp_server || dataCfg.odcs)) {
-    surfacesEvaluated.push("data");
-    const adapterRes = await createReadOnlyDataAdapter(absRoot, dataCfg, probe);
-    if (!adapterRes.ok) {
-      skippedSurfaces.push(adapterRes.skipped);
-    } else {
-      const adapter = adapterRes.adapter;
-      try {
+  let sharedDataAdapter: QaReadOnlyDataAdapter | undefined;
+
+  try {
+    if (dataCfg && (dataCfg.path || dataCfg.dsn_env || dataCfg.mcp_server || dataCfg.odcs)) {
+      surfacesEvaluated.push("data");
+      const adapterRes = await createReadOnlyDataAdapter(absRoot, dataCfg, probe);
+      if (!adapterRes.ok) {
+        skippedSurfaces.push(adapterRes.skipped);
+      } else {
+        sharedDataAdapter = adapterRes.adapter;
+        const adapter = sharedDataAdapter;
         // 3a. ODCS v3.1 contract reconciliation (when odcs + sqlite DB provided)
         if (dataCfg.odcs && adapter.engine === "sqlite" && dataCfg.path) {
           const odcsAbs = path.resolve(absRoot, dataCfg.odcs);
@@ -1448,9 +1502,70 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
 
           if (finding) rawFindings.push(finding);
         }
-      } finally {
-        await adapter.close();
       }
+    }
+
+    // --------------------------------------------------------------------------
+    // 4. SEMANTIC / ENTERPRISE CONTEXT LAYER SURFACE (IMP-023)
+    // --------------------------------------------------------------------------
+    const semCfg = fileCfg.surfaces?.semantic;
+    if (semCfg && ((semCfg.models && semCfg.models.length > 0) || (semCfg.metric_checks && semCfg.metric_checks.length > 0))) {
+      surfacesEvaluated.push("semantic");
+      const semRes = await runSemanticQaSurface({
+        targetRoot: absRoot,
+        config: semCfg,
+        minReproRuns,
+        maxDurationMs: budgets.maxDurationMs,
+        binaryProbe: probe,
+        validateUrl: (rawUrl) =>
+          validateQaTargetUrl(rawUrl, { allowHosts, allowNonLocal: Boolean(options.allowNonLocal) }),
+        fetchGet: async (url) => {
+          const r = await executeBoundedHttpRequest(url, "GET", httpState);
+          return r.ok ? { ok: true, status: r.status, body: r.body } : r;
+        },
+        validateSql: validateReadOnlySql,
+        queryData: sharedDataAdapter ? (sql) => sharedDataAdapter!.query(sql) : undefined,
+      });
+      rawFindings.push(...semRes.findings);
+      skippedSurfaces.push(...semRes.skipped);
+    }
+
+    // --------------------------------------------------------------------------
+    // 5. AI PRODUCTS BEHAVIORAL & SAFETY SURFACE (IMP-024)
+    // --------------------------------------------------------------------------
+    const aiCfg = fileCfg.surfaces?.ai;
+    if (
+      aiCfg &&
+      (aiCfg.endpoint_url ||
+        aiCfg.import_results_jsonl ||
+        aiCfg.promptfoo_config ||
+        aiCfg.pytest_suite ||
+        (aiCfg.cases && aiCfg.cases.length > 0) ||
+        aiCfg.cases_jsonl)
+    ) {
+      surfacesEvaluated.push("ai");
+      const aiRes = await runAiQaSurface({
+        targetRoot: absRoot,
+        environment,
+        config: aiCfg,
+        minReproRuns,
+        maxDurationMs: budgets.maxDurationMs,
+        maxRequests: Math.max(1, budgets.maxRequests - httpState.requestsUsed),
+        maxArtifactBytes: budgets.maxArtifactBytes,
+        maxRedirects: budgets.maxRedirects,
+        binaryProbe: probe,
+        validateUrl: (rawUrl) =>
+          validateQaTargetUrl(rawUrl, { allowHosts, allowNonLocal: Boolean(options.allowNonLocal) }),
+        validateSql: validateReadOnlySql,
+        queryData: sharedDataAdapter ? (sql) => sharedDataAdapter!.query(sql) : undefined,
+      });
+      httpState.requestsUsed += aiRes.requestsUsed;
+      rawFindings.push(...aiRes.findings);
+      skippedSurfaces.push(...aiRes.skipped);
+    }
+  } finally {
+    if (sharedDataAdapter) {
+      await sharedDataAdapter.close();
     }
   }
 

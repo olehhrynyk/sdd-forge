@@ -26,6 +26,8 @@ Independently tests any running UI, API, or Data surface from **requirements and
    - UI target present → read [references/ui.md](references/ui.md)
    - API / HTTP target present → read [references/api.md](references/api.md)
    - Database / Warehouse / Data contract present → read [references/data.md](references/data.md)
+   - Semantic / BI / Enterprise Context Layer present → read [references/semantic.md](references/semantic.md)
+   - AI / RAG / LLM / Agent product present → read [references/ai.md](references/ai.md)
    - Always load [references/bug-report.md](references/bug-report.md) before writing findings.
 3. **Run Deterministic Baseline + Adaptive Scenarios:**
    - **With Bun:** copy [templates/qa-target.yaml](templates/qa-target.yaml) (or pass CLI flags) and run:

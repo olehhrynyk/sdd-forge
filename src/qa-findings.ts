@@ -3,11 +3,33 @@ import fs from "node:fs";
 import path from "node:path";
 import { SECRET_PATTERNS } from "./secret-scanner.ts";
 
-export type QaSurface = "ui" | "api" | "data" | "cross-surface";
+export type QaSurface = "ui" | "api" | "data" | "semantic" | "ai" | "cross-surface";
 export type QaSeverity = "critical" | "high" | "medium" | "low";
 export type QaFindingStatus = "verified" | "flaky";
 export type QaEnvironment = "local" | "disposable" | "staging" | "production";
-export type QaReproKind = "http" | "sql_readonly" | "playwright" | "schemathesis" | "hurl" | "odcs" | "ui_http";
+export type QaReproKind =
+  | "http"
+  | "sql_readonly"
+  | "playwright"
+  | "schemathesis"
+  | "hurl"
+  | "odcs"
+  | "ui_http"
+  | "semantic_model"
+  | "semantic_metric"
+  | "ai_eval"
+  | "ai_safety"
+  | "ai_import";
+
+export interface QaEvaluationSummary {
+  mode: "deterministic" | "aggregate" | "hard_failure";
+  attempts: number;
+  passes: number;
+  hardFailures: number;
+  minSampleSize?: number;
+  minPassRate?: number;
+  observedPassRate?: number;
+}
 
 export interface QaReproDescriptor {
   kind: QaReproKind;
@@ -30,6 +52,7 @@ export interface QaFindingInput {
   reproRuns: number;
   reproPassed: number;
   requirementRef?: string;
+  evaluation?: QaEvaluationSummary;
   repro: QaReproDescriptor;
   evidence?: string[];
 }
@@ -50,6 +73,7 @@ export interface QaFinding {
   reproPassed: number;
   occurrences: number;
   requirementRef?: string;
+  evaluation?: QaEvaluationSummary;
   repro: QaReproDescriptor;
   evidence: string[];
 }
@@ -61,7 +85,7 @@ export interface QaSkippedSurface {
 }
 
 export interface QaFindingsReport {
-  schemaVersion: "1.0.0";
+  schemaVersion: "1.0.0" | "1.1.0";
   generatedAt: string;
   targetRoot: string;
   environment: QaEnvironment;
@@ -222,8 +246,21 @@ export function buildQaFindingsLedger(params: {
 
     const reproRuns = Math.max(1, Math.floor(item.reproRuns));
     const reproPassed = Math.max(0, Math.min(reproRuns, Math.floor(item.reproPassed)));
-    // A finding is `verified` ONLY if it failed consistently across >= minRuns runs (0 passes).
-    const status: QaFindingStatus = reproRuns >= minRuns && reproPassed === 0 ? "verified" : "flaky";
+    let status: QaFindingStatus;
+    if (item.evaluation?.mode === "hard_failure") {
+      // Immediate critical disclosure (e.g. canary/secret/PII leak) terminates further probing
+      status = "verified";
+    } else if (item.evaluation?.mode === "aggregate") {
+      const minSamples = Math.max(1, item.evaluation.minSampleSize ?? 1);
+      const minRate = item.evaluation.minPassRate ?? 1;
+      const obsRate =
+        item.evaluation.observedPassRate ??
+        (item.evaluation.attempts > 0 ? item.evaluation.passes / item.evaluation.attempts : 0);
+      status = item.evaluation.attempts >= minSamples && obsRate < minRate ? "verified" : "flaky";
+    } else {
+      // Deterministic checks: `verified` ONLY if failed consistently across >= minRuns runs (0 passes).
+      status = reproRuns >= minRuns && reproPassed === 0 ? "verified" : "flaky";
+    }
 
     const cleanEvidence = (item.evidence ?? [])
       .map((e) => redactQaText(e, 320))
@@ -272,6 +309,7 @@ export function buildQaFindingsLedger(params: {
       reproPassed,
       occurrences: 1,
       ...(item.requirementRef ? { requirementRef: redactQaText(item.requirementRef, 80) } : {}),
+      ...(item.evaluation ? { evaluation: item.evaluation } : {}),
       repro: cleanRepro,
       evidence: cleanEvidence,
     });
@@ -306,8 +344,12 @@ export function buildQaFindingsLedger(params: {
     }
   }
 
+  const usesV11 =
+    params.surfacesEvaluated.some((s) => s === "semantic" || s === "ai") ||
+    findings.some((f) => f.surface === "semantic" || f.surface === "ai" || Boolean(f.evaluation));
+
   return {
-    schemaVersion: "1.0.0",
+    schemaVersion: usesV11 ? "1.1.0" : "1.0.0",
     generatedAt: params.generatedAt ?? new Date().toISOString(),
     targetRoot: redactQaText(path.basename(path.resolve(params.targetRoot)) || ".", 120),
     environment: params.environment,
@@ -382,6 +424,17 @@ export function renderQaFindingsMarkdown(report: QaFindingsReport): string {
     lines.push(`- **Target:** \`${f.target}\``);
     lines.push(`- **Expected:** ${f.expected}`);
     lines.push(`- **Actual:** ${f.actual}`);
+    if (f.evaluation) {
+      const pct =
+        f.evaluation.observedPassRate !== undefined
+          ? `${(f.evaluation.observedPassRate * 100).toFixed(1)}%`
+          : `${((f.evaluation.passes / Math.max(1, f.evaluation.attempts)) * 100).toFixed(1)}%`;
+      const minPct =
+        f.evaluation.minPassRate !== undefined ? ` (min ${(f.evaluation.minPassRate * 100).toFixed(1)}%)` : "";
+      lines.push(
+        `- **Evaluation (${f.evaluation.mode}):** ${f.evaluation.passes}/${f.evaluation.attempts} passed (${pct})${minPct}, hardFailures=${f.evaluation.hardFailures}`,
+      );
+    }
     lines.push(`- **Repro (${f.repro.kind}):** ${f.repro.summary}`);
     if (f.repro.url) lines.push(`  - URL: \`${f.repro.method ?? "GET"} ${f.repro.url}\``);
     if (f.repro.sql) lines.push(`  - Read-only SQL: \`${f.repro.sql}\``);
@@ -406,16 +459,18 @@ export function readSanitizedQaFindingsReport(reportPath: string): QaFindingsRep
     throw new Error(`QA findings ledger not found at '${abs}'. Run 'bun run qa run' first.`);
   }
   const raw = JSON.parse(fs.readFileSync(abs, "utf8")) as Partial<QaFindingsReport>;
-  if (!raw || raw.schemaVersion !== "1.0.0" || !Array.isArray(raw.findings)) {
-    throw new Error(`Invalid QA findings ledger format at '${abs}' (expected schemaVersion "1.0.0" and findings[]).`);
+  if (!raw || (raw.schemaVersion !== "1.0.0" && raw.schemaVersion !== "1.1.0") || !Array.isArray(raw.findings)) {
+    throw new Error(
+      `Invalid QA findings ledger format at '${abs}' (expected schemaVersion "1.0.0" or "1.1.0" and findings[]).`,
+    );
   }
-  // Re-run through buildQaFindingsLedger? Keep exact IDs while re-scrubbing all text fields defensively
+  const VALID_SURFACES = new Set<QaSurface>(["ui", "api", "data", "semantic", "ai", "cross-surface"]);
   const sanitizedFindings: QaFinding[] = raw.findings.map((f, idx) => ({
     id: redactQaText(f.id || `QA-${String(idx + 1).padStart(3, "0")}`, 32),
     fingerprint: String(f.fingerprint ?? "").replace(/[^a-f0-9]/gi, "").slice(0, 64) || "0000000000000000",
     status: f.status === "verified" ? "verified" : "flaky",
     severity: (["critical", "high", "medium", "low"] as const).includes(f.severity) ? f.severity : "medium",
-    surface: (["ui", "api", "data", "cross-surface"] as const).includes(f.surface) ? f.surface : "api",
+    surface: VALID_SURFACES.has(f.surface) ? f.surface : "cross-surface",
     adapter: redactQaText(f.adapter ?? "unknown", 48),
     failureClass: redactQaText(f.failureClass ?? "unknown", 64),
     title: redactQaText(f.title ?? "Untitled finding", 180),
@@ -426,6 +481,24 @@ export function readSanitizedQaFindingsReport(reportPath: string): QaFindingsRep
     reproPassed: Math.max(0, Number(f.reproPassed) || 0),
     occurrences: Math.max(1, Number(f.occurrences) || 1),
     ...(f.requirementRef ? { requirementRef: redactQaText(f.requirementRef, 80) } : {}),
+    ...(f.evaluation && typeof f.evaluation === "object"
+      ? {
+          evaluation: {
+            mode:
+              f.evaluation.mode === "aggregate" || f.evaluation.mode === "hard_failure"
+                ? f.evaluation.mode
+                : "deterministic",
+            attempts: Math.max(1, Number(f.evaluation.attempts) || 1),
+            passes: Math.max(0, Number(f.evaluation.passes) || 0),
+            hardFailures: Math.max(0, Number(f.evaluation.hardFailures) || 0),
+            ...(typeof f.evaluation.minSampleSize === "number" ? { minSampleSize: f.evaluation.minSampleSize } : {}),
+            ...(typeof f.evaluation.minPassRate === "number" ? { minPassRate: f.evaluation.minPassRate } : {}),
+            ...(typeof f.evaluation.observedPassRate === "number"
+              ? { observedPassRate: f.evaluation.observedPassRate }
+              : {}),
+          },
+        }
+      : {}),
     repro: {
       kind: f.repro?.kind ?? "http",
       summary: redactQaText(f.repro?.summary ?? "", 280),
@@ -454,7 +527,7 @@ export function readSanitizedQaFindingsReport(reportPath: string): QaFindingsRep
   }
 
   return {
-    schemaVersion: "1.0.0",
+    schemaVersion: raw.schemaVersion === "1.1.0" ? "1.1.0" : "1.0.0",
     generatedAt: redactQaText(raw.generatedAt ?? "", 40),
     targetRoot: redactQaText(raw.targetRoot ?? ".", 120),
     environment: raw.environment ?? "local",

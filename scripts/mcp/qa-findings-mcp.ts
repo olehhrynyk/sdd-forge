@@ -33,7 +33,7 @@ const TOOLS = [
       type: "object",
       properties: {
         severity: { type: "string", enum: ["critical", "high", "medium", "low"] },
-        surface: { type: "string", enum: ["ui", "api", "data", "cross-surface"] },
+        surface: { type: "string", enum: ["ui", "api", "data", "semantic", "ai", "cross-surface"] },
         status: { type: "string", enum: ["verified", "flaky"] },
         limit: { type: "number" },
       },
