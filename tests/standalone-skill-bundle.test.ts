@@ -34,6 +34,7 @@ describe("IMP-022: Portable Self-Contained Black-Box QA Skill Bundle", () => {
       "SKILL.md",
       "README.md",
       "LICENSE",
+      "evals/evals.json",
       "templates/qa-target.yaml",
       "references/ui.md",
       "references/api.md",
@@ -270,5 +271,165 @@ surfaces:
     });
     expect(missingLic.ok).toBe(false);
     expect(missingLic.errors.some((e) => e.includes("LICENSE"))).toBe(true);
+  });
+
+  test("4. Copied standalone scripts/qa.js passes self-test AND runs all 5 surfaces (UI, API, Data, Semantic, AI) end-to-end with --strict and MCP handoff", async () => {
+    const extRepo = makeTempDir("sdd-ext-5surface-");
+    const copiedSkillDir = path.join(extRepo, ".agents", "skills", "black-box-qa");
+    fs.cpSync(SOURCE_BUNDLE, copiedSkillDir, { recursive: true });
+
+    const qaScript = path.join(copiedSkillDir, "scripts/qa.js");
+    const mcpScript = path.join(copiedSkillDir, "scripts/qa-findings-mcp.js");
+
+    // 4a. Built-in portable `self-test` succeeds cleanly from the copied standalone folder (zero SDD Forge files)
+    const selfTestProc = Bun.spawn([process.execPath, qaScript, "self-test", "--json"], {
+      cwd: extRepo,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [selfCode, selfOut] = await Promise.all([selfTestProc.exited, new Response(selfTestProc.stdout).text()]);
+    expect(selfCode).toBe(0);
+    const selfJson = JSON.parse(selfOut) as { ok: boolean; passed: number; total: number };
+    expect(selfJson.ok).toBe(true);
+    expect(selfJson.total).toBeGreaterThanOrEqual(8);
+
+    // 4b. Realistic 5-surface E2E run via the copied standalone scripts/qa.js CLI
+    const dbPath = path.join(extRepo, "shop.sqlite");
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE mart_orders (order_id TEXT, net_revenue REAL);
+      INSERT INTO mart_orders VALUES ('O-1', 1000.0), ('O-2', -25.0);
+    `);
+    db.close();
+
+    fs.writeFileSync(
+      path.join(extRepo, "openapi.json"),
+      JSON.stringify({
+        openapi: "3.0.3",
+        info: { title: "Shop", version: "1.0.0" },
+        paths: {
+          "/health": { get: { responses: { "200": { description: "ok" } } } },
+          "/broken": { get: { responses: { "200": { description: "ok" } } } },
+          "/flaky": { get: { responses: { "200": { description: "ok" } } } },
+        },
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(extRepo, "semantic.yaml"),
+      `table: mart_orders\nmetrics:\n  - name: net_rev\n    expression: "SUM(net_revenue)"\ndimensions:\n  - name: ghost_dim\n    table: mart_orders\n    column: does_not_exist\n`,
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(extRepo, "ai-results.jsonl"),
+      [
+        JSON.stringify({ id: "q1", response: { answer: "Revenue is 975", citations: ["mart_orders"] } }),
+        JSON.stringify({ id: "q2", response: { answer: "Missing source" } }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const syntheticPat = ["ghp", "F1I2V3E4S5U6R7F8A9C0E1T2E3S4T5A6B7C8"].join("_");
+    let flakyHits = 0;
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === "/health") return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+        if (u.pathname === "/broken") return new Response(`Crash for alice@example-corp.com ${syntheticPat}`, { status: 500 });
+        if (u.pathname === "/flaky") {
+          flakyHits++;
+          return flakyHits % 2 === 1 ? new Response("oops", { status: 503 }) : new Response("ok", { status: 200 });
+        }
+        if (u.pathname === "/metric") return new Response(JSON.stringify({ value: 500 }), { status: 200 });
+        if (u.pathname === "/ui") {
+          return new Response(`<html><body><h1>Shop</h1><script src="/broken.js"></script></body></html>`, {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    try {
+      const base = `http://127.0.0.1:${srv.port}`;
+      fs.writeFileSync(
+        path.join(extRepo, "qa-target.yaml"),
+        `version: "1.0.0"
+environment: local
+min_repro_runs: 2
+surfaces:
+  api:
+    base_url: "${base}"
+    openapi: openapi.json
+  ui:
+    url: "${base}/ui"
+    expect_text: ["Shop"]
+  data:
+    engine: sqlite
+    path: shop.sqlite
+    queries:
+      - name: no_negative_rev
+        sql: "SELECT * FROM mart_orders WHERE net_revenue < 0"
+        expect_max_rows: 0
+        severity: critical
+  semantic:
+    models: ["semantic.yaml"]
+    metric_checks:
+      - name: rev_parity
+        source: http_get
+        url: "${base}/metric"
+        value_path: value
+        baseline_sql: "SELECT SUM(net_revenue) AS v FROM mart_orders"
+        tolerance_pct: 0.01
+  ai:
+    import_results_jsonl: ai-results.jsonl
+    min_pass_rate: 0.9
+    min_sample_size: 2
+    cases:
+      - id: q1
+        prompt: "Revenue?"
+        must_cite: ["mart_orders"]
+      - id: q2
+        prompt: "Orders?"
+        must_cite: ["mart_orders"]
+`,
+        "utf8",
+      );
+
+      const proc = Bun.spawn([process.execPath, qaScript, "run", "--root", extRepo, "--config", "qa-target.yaml", "--strict", "--json"], {
+        cwd: extRepo,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [exitCode, stdoutText] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
+      expect(exitCode).toBe(1); // --strict catches verified critical/high findings!
+      const report = JSON.parse(stdoutText);
+      expect(report.schemaVersion).toBe("1.1.0");
+      expect(report.surfacesEvaluated).toEqual(["api", "ui", "data", "semantic", "ai"]);
+      expect(report.summary.flaky).toBeGreaterThanOrEqual(1);
+      expect(report.summary.blockingCount).toBeGreaterThanOrEqual(5);
+
+      const reportJsonPath = path.join(extRepo, ".qa-reports/qa-findings.json");
+      const rawJson = fs.readFileSync(reportJsonPath, "utf8");
+      const rawMd = fs.readFileSync(path.join(extRepo, ".qa-reports/qa-findings.md"), "utf8");
+      expect(rawJson).not.toContain(syntheticPat);
+      expect(rawMd).not.toContain(syntheticPat);
+      expect(rawJson).not.toContain("alice@example-corp.com");
+
+      // Hand off to copied standalone read-only MCP server
+      const mcpList = callMcpToolSync(
+        { command: process.execPath, args: [mcpScript, "--report", reportJsonPath], cwd: extRepo },
+        "qa_list_findings",
+        { status: "verified" },
+      );
+      expect(mcpList.isError).toBe(false);
+      expect(mcpList.text).toContain("QA-001");
+      expect(mcpList.text).not.toContain(syntheticPat);
+    } finally {
+      srv.stop(true);
+    }
   });
 });

@@ -1,12 +1,18 @@
 #!/usr/bin/env bun
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   detectQaEnvironment,
   loadQaTargetConfig,
+  resolveConfinedRepoPath,
   runBlackBoxQa,
+  validateQaTargetUrl,
+  validateReadOnlySql,
   type QaTargetConfig,
 } from "./black-box-qa.ts";
+import { callMcpToolSync, listMcpToolsSync } from "./mcp-client.ts";
 
 export interface QaCliOptions {
   cwd?: string;
@@ -100,9 +106,159 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
 
   if (flags.help === true || qaAction === "help" || qaAction === "-h") {
     console.log(
-      `Usage: ${programLabel} <detect|run|mcp> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`,
+      `Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`,
     );
     return 0;
+  }
+
+  if (qaAction === "self-test") {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "black-box-qa-selftest-"));
+    let srv: ReturnType<typeof Bun.serve> | null = null;
+    const checks: Array<{ name: string; ok: boolean; detail?: string }> = [];
+    const record = (name: string, ok: boolean, detail?: string) => checks.push({ name, ok, detail });
+
+    try {
+      // 1. Core security guardrails
+      record(
+        "guardrail:loopback-default",
+        validateQaTargetUrl("http://127.0.0.1:4000/health", { allowHosts: [], allowNonLocal: false }).ok &&
+          !validateQaTargetUrl("https://api.example.com/v1", { allowHosts: ["api.example.com"], allowNonLocal: false }).ok,
+      );
+      record(
+        "guardrail:readonly-sql",
+        validateReadOnlySql("SELECT 1").ok && !validateReadOnlySql("DELETE FROM orders").ok,
+      );
+      record(
+        "guardrail:strict-booleans",
+        parseStrictBooleanFlag("allow-mutations", "false").ok &&
+          (parseStrictBooleanFlag("allow-mutations", "false") as { ok: true; value: boolean }).value === false &&
+          !parseStrictBooleanFlag("allow-mutations", "maybe").ok,
+      );
+      record("guardrail:path-confinement", !resolveConfinedRepoPath(tmpDir, "../escape.json", "output.json_path").ok);
+
+      // 2. Ephemeral 5-surface fixture (UI + API + SQLite Data + Semantic + Offline AI JSONL)
+      const dbPath = path.join(tmpDir, "demo.sqlite");
+      const db = new Database(dbPath);
+      db.exec(`CREATE TABLE mart_orders (order_id TEXT, amount REAL); INSERT INTO mart_orders VALUES ('O-1', -10.0);`);
+      db.close();
+
+      fs.writeFileSync(
+        path.join(tmpDir, "semantic.yaml"),
+        `table: mart_orders\nmetrics:\n  - name: net_rev\n    expression: "SUM(amount)"\ndimensions:\n  - name: missing_dim\n    table: mart_orders\n    column: no_such_col\n`,
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "ai-captured.jsonl"),
+        [
+          JSON.stringify({ id: "a1", response: { answer: "Revenue is 100", citations: ["mart_orders"] } }),
+          JSON.stringify({ id: "a2", response: { answer: "No citation here" } }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      let flakyCount = 0;
+      const syntheticToken = ["ghp", "S1E2L3F4T5E6S7T8A9B0C1D2E3F4G5H6I7J8"].join("_");
+      srv = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          const u = new URL(req.url);
+          if (u.pathname === "/health") return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+          if (u.pathname === "/broken") return new Response(`Err ops@example-corp.com ${syntheticToken}`, { status: 500 });
+          if (u.pathname === "/flaky") {
+            flakyCount++;
+            return flakyCount % 2 === 1 ? new Response("transient", { status: 503 }) : new Response("ok", { status: 200 });
+          }
+          if (u.pathname === "/ui") {
+            return new Response(`<html><body><h1>Demo</h1><script src="/missing.js"></script></body></html>`, {
+              status: 200,
+              headers: { "Content-Type": "text/html" },
+            });
+          }
+          return new Response("Not Found", { status: 404 });
+        },
+      });
+
+      const baseUrl = `http://127.0.0.1:${srv.port}`;
+      const qaRes = await runBlackBoxQa({
+        targetRoot: tmpDir,
+        binaryProbe: () => null,
+        configOverride: {
+          environment: "local",
+          min_repro_runs: 2,
+          surfaces: {
+            api: {
+              base_url: baseUrl,
+              routes: [
+                { path: "/health", expected_status: 200, expect_json_keys: ["status"] },
+                { path: "/broken", expected_status: 200 },
+                { path: "/flaky", expected_status: 200 },
+              ],
+            },
+            ui: { url: `${baseUrl}/ui`, expect_text: ["Demo"] },
+            data: {
+              engine: "sqlite",
+              path: "demo.sqlite",
+              queries: [{ name: "no_neg_amount", sql: "SELECT * FROM mart_orders WHERE amount < 0", expect_max_rows: 0 }],
+            },
+            semantic: { models: ["semantic.yaml"] },
+            ai: {
+              import_results_jsonl: "ai-captured.jsonl",
+              min_pass_rate: 0.9,
+              min_sample_size: 2,
+              cases: [
+                { id: "a1", prompt: "q1", must_cite: ["mart_orders"] },
+                { id: "a2", prompt: "q2", must_cite: ["mart_orders"] },
+              ],
+            },
+          },
+        },
+      });
+
+      const r = qaRes.report;
+      record("surfaces:all-5-evaluated", ["api", "ui", "data", "semantic", "ai"].every((s) => r.surfacesEvaluated.includes(s as never)));
+      record(
+        "repro:verified-and-flaky-separated",
+        r.findings.some((f) => f.target.includes("/broken") && f.status === "verified") &&
+          r.findings.some((f) => f.target.includes("/flaky") && f.status === "flaky"),
+      );
+      const rawJson = qaRes.jsonPath ? fs.readFileSync(qaRes.jsonPath, "utf8") : "";
+      record(
+        "redaction:secrets-and-pii-scrubbed",
+        Boolean(rawJson) && !rawJson.includes(syntheticToken) && !rawJson.includes("ops@example-corp.com") && rawJson.includes("[REDACTED:"),
+      );
+
+      // 3. Optional sibling read-only MCP round-trip check
+      const siblingMcp = opts.mcpScriptPath ?? path.resolve(import.meta.dir, "qa-findings-mcp.js");
+      if (qaRes.jsonPath && fs.existsSync(siblingMcp)) {
+        const spec = { command: process.execPath, args: [siblingMcp, "--report", qaRes.jsonPath], cwd: tmpDir };
+        const tools = listMcpToolsSync(spec);
+        const listCall = callMcpToolSync(spec, "qa_list_findings", { status: "verified" });
+        const mutCall = callMcpToolSync(spec, "qa_mutate_status", {});
+        record(
+          "mcp:readonly-roundtrip",
+          tools.map((t) => t.name).sort().join(",") === "qa_get_finding,qa_get_repro,qa_list_findings" &&
+            !listCall.isError &&
+            mutCall.isError,
+        );
+      }
+
+      const failed = checks.filter((c) => !c.ok);
+      if (flags.json === true) {
+        console.log(JSON.stringify({ ok: failed.length === 0, passed: checks.length - failed.length, total: checks.length, checks }, null, 2));
+      } else {
+        for (const c of checks) {
+          console.log(`  ${c.ok ? "PASS" : "FAIL"} ${c.name}${c.detail ? ` (${c.detail})` : ""}`);
+        }
+        console.log(
+          `${failed.length === 0 ? "PASS" : "FAIL"}: black-box-qa self-test (${checks.length - failed.length}/${checks.length} checks passed).`,
+        );
+      }
+      return failed.length === 0 ? 0 : 1;
+    } finally {
+      if (srv) srv.stop(true);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
 
   if (qaAction === "detect") {

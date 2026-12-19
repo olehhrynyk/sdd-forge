@@ -31,6 +31,9 @@ Or keep it anywhere on your machine (e.g. `~/.skills/black-box-qa`) and run its 
 Requires **Bun `>= 1.3.0`** (for built-in `Bun.YAML`, `Bun.sql`, and `bun:sqlite`). The bundled `scripts/qa.js` and `scripts/qa-findings-mcp.js` are self-contained zero-dependency scripts (only built-in Node/Bun modules).
 
 ```bash
+# 0. Optional: run the zero-footprint built-in self-test (verifies all 5 surfaces, redaction & read-only MCP in an ephemeral temp dir)
+bun .claude/skills/black-box-qa/scripts/qa.js self-test
+
 # 1. Auto-detect requirements, OpenAPI/ODCS contracts, DBs, and installed external tools ($0.00)
 bun .claude/skills/black-box-qa/scripts/qa.js detect --root .
 
@@ -40,6 +43,8 @@ cp .claude/skills/black-box-qa/templates/qa-target.yaml ./qa-target.yaml
 # 3. Run black-box QA (writes .qa-reports/qa-findings.json + .qa-reports/qa-findings.md)
 bun .claude/skills/black-box-qa/scripts/qa.js run --root . --config qa-target.yaml --strict
 ```
+
+Portable skill-level trigger & behavioral evaluation prompts are also included in [evals/evals.json](evals/evals.json) so you can validate agent compliance after copying this folder into another repository.
 
 Or skip creating a config file and pass flags directly:
 

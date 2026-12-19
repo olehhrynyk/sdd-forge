@@ -2,7 +2,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { validateOdpsFile } from "../skills/packs/open-data-product/scripts/validate-odps.ts";
+import { validateDsnTargetHost, validateQaTargetUrl, validateReadOnlySql } from "../src/black-box-qa.ts";
 import { buildAllEmittedFiles } from "../src/compiler.ts";
+import { parseStrictBooleanFlag } from "../src/qa-cli.ts";
 import { runFactory } from "../src/factory/orchestrator.ts";
 import {
   buildApprovalPackage,
@@ -526,6 +528,79 @@ assertEval(
     );
   } finally {
     fs.rmSync(brokenOdpsDir, { recursive: true, force: true });
+  }
+
+  // 5.7 Standalone black-box-qa Skill Integrity, Link Validity, Portable Evals & Guardrail Precision/Recall
+  {
+    const qaSkillDir = path.join(ROOT, "skills/standalone/black-box-qa");
+    const qaSkillMdPath = path.join(qaSkillDir, "SKILL.md");
+    const qaSkillText = fs.existsSync(qaSkillMdPath) ? fs.readFileSync(qaSkillMdPath, "utf8") : "";
+    const requiredFiles = [
+      "SKILL.md",
+      "README.md",
+      "LICENSE",
+      "evals/evals.json",
+      "templates/qa-target.yaml",
+      "references/ui.md",
+      "references/api.md",
+      "references/data.md",
+      "references/semantic.md",
+      "references/ai.md",
+      "references/bug-report.md",
+      "scripts/qa.js",
+      "scripts/qa-findings-mcp.js",
+    ];
+    const missingFiles = requiredFiles.filter((f) => !fs.existsSync(path.join(qaSkillDir, f)));
+    const mdLinks = [...qaSkillText.matchAll(/\[[^\]]+\]\(([^)#]+)\)/g)].map((m) => m[1]);
+    const brokenLinks = mdLinks.filter((href) => !href.startsWith("http") && !fs.existsSync(path.join(qaSkillDir, href)));
+    const noSddCoupling = !/\bbun run qa\b/.test(qaSkillText) && !qaSkillText.includes(".sdd/");
+    assertEval(
+      "Tier5/black-box-qa-skill-structure-and-links",
+      qaSkillText.includes("name: black-box-qa") && missingFiles.length === 0 && brokenLinks.length === 0 && noSddCoupling,
+      `missing=[${missingFiles.join(",")}], brokenLinks=[${brokenLinks.join(",")}], noSddCoupling=${noSddCoupling}`,
+    );
+
+    let portableEvalsOk = false;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(qaSkillDir, "evals/evals.json"), "utf8")) as {
+        skill_name?: string;
+        evals?: Array<{ id?: string; prompt?: string; expected_output?: string; expectations?: string[] }>;
+      };
+      portableEvalsOk =
+        parsed.skill_name === "black-box-qa" &&
+        Array.isArray(parsed.evals) &&
+        parsed.evals.length >= 4 &&
+        parsed.evals.every(
+          (e) =>
+            Boolean(e.id && e.prompt && e.expected_output) &&
+            Array.isArray(e.expectations) &&
+            e.expectations.length >= 2,
+        );
+    } catch {
+      portableEvalsOk = false;
+    }
+    assertEval(
+      "Tier5/black-box-qa-portable-evals-json",
+      portableEvalsOk,
+      "skills/standalone/black-box-qa/evals/evals.json is missing or malformed",
+    );
+
+    const cleanChecksOk =
+      validateQaTargetUrl("http://127.0.0.1:4000/health", { allowHosts: [], allowNonLocal: false }).ok &&
+      validateReadOnlySql("WITH cte AS (SELECT 1 AS ok) SELECT * FROM cte").ok &&
+      validateDsnTargetHost("postgres://ro@127.0.0.1:5432/app", { allowHosts: [], allowNonLocal: false }).ok &&
+      parseStrictBooleanFlag("allow-mutations", "true").ok;
+    const badChecksBlocked =
+      !validateQaTargetUrl("https://api.example.com/v1", { allowHosts: ["api.example.com"], allowNonLocal: false }).ok &&
+      !validateReadOnlySql("SELECT pg_terminate_backend(1)").ok &&
+      !validateDsnTargetHost("postgres://ro@prod.rds.internal:5432/prod", { allowHosts: [], allowNonLocal: false }).ok &&
+      parseStrictBooleanFlag("allow-mutations", "false").ok &&
+      (parseStrictBooleanFlag("allow-mutations", "false") as { ok: true; value: boolean }).value === false;
+    assertEval(
+      "Tier5/black-box-qa-guardrail-precision-recall",
+      cleanChecksOk && badChecksBlocked,
+      `cleanChecksOk=${cleanChecksOk}, badChecksBlocked=${badChecksBlocked}`,
+    );
   }
 }
 
