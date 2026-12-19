@@ -114,12 +114,14 @@ Available read-only MCP tools:
 
 | Guardrail | Default Behavior | How to Opt In When Needed |
 |---|---|---|
-| **Host allowlist** | Loopback (`127.0.0.1`, `localhost`, `[::1]`) only; redirects revalidated against SSRF | Set `allow_hosts: ["staging.example.com"]` **and** pass `--allow-non-local` |
-| **HTTP methods** | Read-only (`GET`, `HEAD`, `OPTIONS`) only | Pass BOTH `--allow-mutations` **and** explicit `--env local\|disposable` (always blocked on `production`) |
-| **SQL queries** | `SELECT` / `WITH` / `PRAGMA` / `EXPLAIN` only + blocked admin functions + real `READ ONLY` transactions + `ROLLBACK` on Postgres/MySQL; env-only `dsn_env` | Always connect with a **least-privilege read-only DB role** (a `READ ONLY` transaction cannot block privileged `SECURITY DEFINER` functions) |
-| **Output paths** | Report writes (`output.*`) strictly confined inside the target repo (`realpath` symlink-checked) | Non-negotiable |
-| **External runners & MCP** | `hurl`, `playwright`, and `.mcp.json` commands are **disabled by default** and spawned with a minimal allowlisted env (zero ambient `process.env` / `HOME`) | Opt in explicitly via `allow_external_runners: true` (in `local\|disposable`) or `allow_mcp_exec: true` |
+| **Host allowlist** | Loopback (`127.0.0.1`, `localhost`, `[::1]`) only; redirects revalidated against SSRF | Set `allow_hosts: ["staging.example.com"]` **and** pass CLI `--allow-non-local` |
+| **HTTP methods** | Read-only (`GET`, `HEAD`, `OPTIONS`) only; `allow_mutations` in repo `qa-target.yaml` is ignored | Pass BOTH CLI `--allow-mutations` **and** explicit CLI `--env local\|disposable` (always blocked on `production`) |
+| **SQL queries** | `SELECT` / `WITH` / `PRAGMA` / `EXPLAIN` only + blocked admin functions + real `READ ONLY` transactions + `ROLLBACK` (Postgres `SET TRANSACTION READ ONLY`, MySQL `START TRANSACTION READ ONLY`); env-only `dsn_env` | Always connect with a **least-privilege read-only DB role** (a `READ ONLY` transaction cannot block privileged `SECURITY DEFINER` functions) |
+| **Output paths** | Report writes (`output.*`) strictly confined inside the target repo (`lstat` + `realpath` check on every segment, blocking existing & dangling symlinks) | Non-negotiable |
+| **External runners, evals & MCP** | `hurl`, `playwright`, `promptfoo`/`pytest`, and `.mcp.json` commands are **disabled by default**, ignore repo-config opt-ins, and spawn with a minimal allowlisted env (zero ambient `process.env` / `HOME`). Hurl enforces `--max-redirs 0` and blocks `location: true`. | Operator CLI flags only: `--allow-external-runners` (in `local\|disposable`), `--allow-mcp-exec`, or `--allow-external-evals`. **Playwright trust boundary:** `--allow-external-runners` executes local Playwright specs as trusted test code (the harness passes `QA_ALLOWED_HOSTS` / `QA_ALLOW_MUTATIONS`, but does not network-sandbox browser specs — use only on trusted/disposable repos or inside a network-isolated container). |
 | **Flake filter** | `min_repro_runs: 2` (`2/2` = `verified`, `1/2` = non-blocking `flaky`) | Tune `min_repro_runs` (`1..5`) in `qa-target.yaml` |
+
+> **License:** This standalone skill bundle includes a copy of the MIT `LICENSE` inside the folder so copying `black-box-qa/` preserves attribution and license terms.
 
 ---
 

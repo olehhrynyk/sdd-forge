@@ -161,6 +161,23 @@ export async function buildOrCheckStandaloneQaBundle(opts: {
         fs.writeFileSync(targetAbs, finalText, { encoding: "utf8", mode: 0o755 });
       }
     }
+
+    // Ensure standalone skill folder ships its own LICENSE matching root LICENSE (MIT)
+    const rootLicenseAbs = path.join(repoRoot, "LICENSE");
+    const bundleLicenseAbs = path.join(bundleDir, "LICENSE");
+    if (fs.existsSync(rootLicenseAbs)) {
+      const rootLicenseText = fs.readFileSync(rootLicenseAbs, "utf8");
+      if (opts.checkOnly) {
+        if (!fs.existsSync(bundleLicenseAbs)) {
+          errors.push(`Missing '${path.relative(repoRoot, bundleLicenseAbs)}'. Run 'bun run qa:bundle'.`);
+        } else if (fs.readFileSync(bundleLicenseAbs, "utf8") !== rootLicenseText) {
+          errors.push(`Standalone '${path.relative(repoRoot, bundleLicenseAbs)}' does not match root LICENSE. Run 'bun run qa:bundle'.`);
+        }
+      } else {
+        fs.mkdirSync(bundleDir, { recursive: true });
+        fs.writeFileSync(bundleLicenseAbs, rootLicenseText, "utf8");
+      }
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

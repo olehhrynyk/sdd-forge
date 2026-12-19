@@ -82,12 +82,13 @@ var SECRET_PATTERNS = [
 var RAW_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 var RAW_PHONE_RE = /(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\d)/g;
 var RAW_SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
+var PEM_PRIVATE_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi;
 var SENSITIVE_QUERY_PARAM_RE = /([?&](?:token|access_token|api_key|apikey|key|secret|password|passwd|auth|jwt|session|sig|signature)=)[^&#\s]+/gi;
 var SENSITIVE_HEADER_RE = /((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*[:=]\s*)[^\r\n,;]+/gi;
 var BEARER_OR_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 var SENSITIVE_KEY_PART = "(?:[a-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?id|credential|jwt)[a-z0-9_.-]*)";
 var SENSITIVE_JSON_FIELD_RE = new RegExp(`(["']${SENSITIVE_KEY_PART}["']\\s*:\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^,\\s}\\]"']+)`, "gi");
-var SENSITIVE_KV_FIELD_RE = new RegExp(`(\\b${SENSITIVE_KEY_PART}\\s*=\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]"'&]+)`, "gi");
+var SENSITIVE_KV_FIELD_RE = new RegExp(`(\\b${SENSITIVE_KEY_PART}\\s*(?:=|:(?!\\/\\/))\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\r\\n,;}\\]"'&]+)`, "gi");
 var CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
 function passesLuhn(digits) {
   let sum = 0;
@@ -116,7 +117,8 @@ function redactCreditCards(text) {
 function redactQaText(raw, maxLen = 400) {
   if (raw === null || raw === undefined)
     return "";
-  let text = String(raw).replace(CONTROL_CHARS_RE, " ");
+  let text = String(raw).replace(PEM_PRIVATE_KEY_BLOCK_RE, "[REDACTED:private-key-block]");
+  text = text.replace(CONTROL_CHARS_RE, " ");
   for (const pat of SECRET_PATTERNS) {
     const flags = pat.regex.flags.includes("g") ? pat.regex.flags : `${pat.regex.flags}g`;
     text = text.replace(new RegExp(pat.regex.source, flags), `[REDACTED:${pat.id}]`);

@@ -33,6 +33,7 @@ describe("IMP-022: Portable Self-Contained Black-Box QA Skill Bundle", () => {
     for (const rel of [
       "SKILL.md",
       "README.md",
+      "LICENSE",
       "templates/qa-target.yaml",
       "references/ui.md",
       "references/api.md",
@@ -232,5 +233,15 @@ surfaces:
     });
     expect(drifted.ok).toBe(false);
     expect(drifted.errors.some((e) => e.includes("Stale or modified standalone script"))).toBe(true);
+
+    // Missing LICENSE inside bundle also fails `--check`
+    fs.rmSync(path.join(driftedDir, "LICENSE"));
+    const missingLic = await buildOrCheckStandaloneQaBundle({
+      repoRoot: REPO_ROOT,
+      checkOnly: true,
+      bundleDir: driftedDir,
+    });
+    expect(missingLic.ok).toBe(false);
+    expect(missingLic.errors.some((e) => e.includes("LICENSE"))).toBe(true);
   });
 });

@@ -114,6 +114,8 @@ export interface QaFindingsReport {
 const RAW_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const RAW_PHONE_RE = /(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\d)/g;
 const RAW_SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
+const PEM_PRIVATE_KEY_BLOCK_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi;
 const SENSITIVE_QUERY_PARAM_RE =
   /([?&](?:token|access_token|api_key|apikey|key|secret|password|passwd|auth|jwt|session|sig|signature)=)[^&#\s]+/gi;
 const SENSITIVE_HEADER_RE =
@@ -126,7 +128,7 @@ const SENSITIVE_JSON_FIELD_RE = new RegExp(
   "gi",
 );
 const SENSITIVE_KV_FIELD_RE = new RegExp(
-  `(\\b${SENSITIVE_KEY_PART}\\s*=\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]"'&]+)`,
+  `(\\b${SENSITIVE_KEY_PART}\\s*(?:=|:(?!\\/\\/))\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\r\\n,;}\\]"'&]+)`,
   "gi",
 );
 const SENSITIVE_KEY_NAME_RE =
@@ -186,7 +188,9 @@ function redactCreditCards(text: string): string {
  */
 export function redactQaText(raw: unknown, maxLen = 400): string {
   if (raw === null || raw === undefined) return "";
-  let text = String(raw).replace(CONTROL_CHARS_RE, " ");
+  // Scrub full multiline PEM private-key blocks BEFORE collapsing newlines/control chars
+  let text = String(raw).replace(PEM_PRIVATE_KEY_BLOCK_RE, "[REDACTED:private-key-block]");
+  text = text.replace(CONTROL_CHARS_RE, " ");
   for (const pat of SECRET_PATTERNS) {
     const flags = pat.regex.flags.includes("g") ? pat.regex.flags : `${pat.regex.flags}g`;
     text = text.replace(new RegExp(pat.regex.source, flags), `[REDACTED:${pat.id}]`);

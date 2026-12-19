@@ -13,9 +13,9 @@ Independently tests any running UI, API, or Data surface from **requirements and
 
 1. **Report-Only (Zero Source Edits):** Never edit application code, migrations, or unit tests during QA.
 2. **Source-Blind First:** Derive scenarios strictly from requirements (`PRD.md`, `requirements.md`, `spec.md`), public contracts (`openapi.*`, `*.odcs.yaml`), and live target behavior. Do **not** inspect implementation code to rationalize bugs away.
-3. **Blast-Radius Protection:** Default to loopback (`127.0.0.1` / `localhost` / `[::1]`) and read-only HTTP (`GET`/`HEAD`/`OPTIONS`) + read-only SQL (`SELECT`/`WITH`/`PRAGMA`/`EXPLAIN`). Never mutate production targets.
+3. **Blast-Radius Protection & CLI-Only Privileged Opt-Ins:** Default to loopback (`127.0.0.1` / `localhost` / `[::1]`) and read-only HTTP (`GET`/`HEAD`/`OPTIONS`) + read-only SQL (`SELECT`/`WITH`/`PRAGMA`/`EXPLAIN`). Never mutate production targets. Privileged switches (`--allow-mutations --env local|disposable`, `--allow-external-runners`, `--allow-mcp-exec`, `--allow-external-evals`) are accepted **only from operator CLI flags**, never from untrusted repo `qa-target.yaml`.
 4. **2/2 Repro Proof (Anti-"Bug Slop"):** Confirm every candidate failure twice consecutively (`2/2` = `verified`; inconsistent `1/2` = non-blocking `flaky`).
-5. **Mandatory Redaction:** Scrub secrets, tokens, auth headers, sensitive URL query params, and raw PII (email/phone/SSN/cards) from every finding and artifact.
+5. **Mandatory Redaction:** Scrub secrets, tokens, auth headers, `key: value` / `key=value` credentials, multiline PEM private-key blocks, sensitive URL query params, and raw PII (email/phone/SSN/cards) from every finding and artifact.
 
 ## Progressive-Disclosure Process
 

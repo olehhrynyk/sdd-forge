@@ -62,6 +62,8 @@ export interface QaAiRunnerContext {
   targetRoot: string;
   environment: QaEnvironment;
   config: QaAiConfig;
+  /** Operator-only CLI opt-in required before executing external Promptfoo/pytest suites. */
+  allowExternalEvals?: boolean;
   minReproRuns: number;
   maxDurationMs: number;
   maxRequests: number;
@@ -687,13 +689,14 @@ export async function runAiQaSurface(
     }
   }
 
-  // 6. Opt-In Fixed-Argv External AI Eval Suites (`promptfoo` / `pytest` — local/disposable ONLY, never arbitrary commands)
+  // 6. Opt-In Fixed-Argv External AI Eval Suites (`promptfoo` / `pytest` — operator CLI opt-in + local/disposable ONLY, never repo config)
   if (cfg.promptfoo_config || cfg.pytest_suite) {
-    if (!cfg.allow_external_evals || (ctx.environment !== "local" && ctx.environment !== "disposable")) {
+    if (!ctx.allowExternalEvals || (ctx.environment !== "local" && ctx.environment !== "disposable")) {
       skipped.push({
         surface: "ai",
         adapter: "external_evals",
-        reason: "External AI eval execution (promptfoo/pytest) requires BOTH allow_external_evals: true AND environment: local|disposable.",
+        reason:
+          "External AI eval execution (promptfoo/pytest) requires operator CLI flag --allow-external-evals AND environment: local|disposable (repo config cannot self-authorize).",
       });
     } else {
       if (cfg.promptfoo_config) {

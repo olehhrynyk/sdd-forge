@@ -35,8 +35,9 @@ Outputs are written to `.qa-reports/qa-findings.{json,md}` (or `.sdd/audit/qa/qa
 version: "1.0.0"
 environment: local          # local | disposable | staging | production
 min_repro_runs: 2           # 2/2 consistent failures -> verified; 1/2 -> non-blocking flaky
-allow_mutations: false      # GET/HEAD/OPTIONS only by default
-allow_hosts: []             # Non-loopback hosts require BOTH allow_hosts AND --allow-non-local
+# Privileged switches (--allow-mutations --env local|disposable, --allow-external-runners,
+# --allow-mcp-exec, --allow-external-evals) are CLI-only and ignored in qa-target.yaml.
+allow_hosts: []             # Non-loopback hosts require BOTH allow_hosts AND CLI --allow-non-local
 budgets:
   max_requests: 50
   max_duration_ms: 60000
@@ -114,11 +115,11 @@ Every engine passes through the same mechanical `validateReadOnlySql()` wall (`S
 
 ## 4. Safety Guardrails & Anti-"Bug Slop" Policy
 
-1. **Loopback-Only Default + Redirect SSRF Revalidation:** Only `127.0.0.1`, `localhost`, and `[::1]` are contacted by default. Every `3xx` redirect `Location` hop is revalidated so a loopback endpoint cannot bounce the QA runner to internal/cloud metadata IPs (`169.254.169.254`). Non-local hosts require **both** `allow_hosts` in config **and** `--allow-non-local`.
-2. **Mutation, External Runner & Production Fence:** Only `GET`/`HEAD`/`OPTIONS` run by default. Passing `--allow-mutations` requires an explicit `--env local|disposable` (never silently defaulting); `environment: production` unconditionally blocks mutations. Executable runners (`hurl`, `playwright`) require `allow_external_runners: true` + `local|disposable` + target-root path confinement + `.hurl` static URL/method pre-scan. Spawning `.mcp.json` commands requires `allow_mcp_exec: true`, and all child subprocesses receive a **strictly minimal allowlisted environment** (never full `process.env` or `HOME`).
-3. **Real Read-Only DB Transactions & Output Confinement:** Postgres/MySQL queries execute inside `BEGIN TRANSACTION READ ONLY` / `START TRANSACTION READ ONLY` + unconditional `ROLLBACK` + dangerous-function blocking (always connect using a least-privilege read-only DB role). Report output paths (`output.*`) are `realpath`-confined inside the target repository.
+1. **Loopback-Only Default + Redirect SSRF Revalidation:** Only `127.0.0.1`, `localhost`, and `[::1]` are contacted by default. Every `3xx` redirect `Location` hop is revalidated so a loopback endpoint cannot bounce the QA runner to internal/cloud metadata IPs (`169.254.169.254`). Non-local hosts require **both** `allow_hosts` in config **and** CLI `--allow-non-local`.
+2. **CLI-Only Privileged Opt-Ins & External Runner Trust Boundary:** Repo `qa-target.yaml` can **never** self-authorize mutations, external runners, MCP command execution, or external AI evals — those flags are strictly ignored from repo config and accepted **only** from operator CLI flags (`--allow-mutations --env local|disposable`, `--allow-external-runners`, `--allow-mcp-exec`, `--allow-external-evals`). `environment: production` unconditionally blocks mutations. Hurl runs with `--max-redirs 0` and statically rejects `location: true`, non-allowlisted hosts, dynamic URL templates, and unauthorized methods. **Playwright trust boundary:** `--allow-external-runners` executes local Playwright specs as trusted local code (passing `QA_BASE_URL`, `QA_ALLOWED_HOSTS`, `QA_ALLOW_MUTATIONS`, without network-sandboxing browser code — run only on trusted/disposable repos or inside a network-isolated container). All child subprocesses receive a **strictly minimal allowlisted environment** (never full `process.env` or `HOME`).
+3. **Real Read-Only DB Transactions & Symlink-Safe Output Confinement:** Postgres (`SET TRANSACTION READ ONLY`) and MySQL (`START TRANSACTION READ ONLY` on a dedicated/reserved connection) execute inside real read-only transactions + unconditional `ROLLBACK` + dangerous-function blocking (always connect using a least-privilege read-only DB role). Report output paths (`output.*`) walk every path segment with `lstatSync` + `realpathSync`, rejecting traversal, existing symlinks, and **dangling symlinks**.
 4. **2/2 Repro Confirmation (`verified` vs. `flaky`):** Every failing probe is re-executed `min_repro_runs` times (default `2`). Only consistent `2/2` failures become `status: "verified"` and count toward `--strict` blocking failures; intermittent `1/2` failures are quarantined as non-blocking `flaky`.
-5. **Deduplication & Deep Secret/PII Redaction:** Findings collapse deterministically by SHA-256 fingerprint (`surface + target + failureClass + normalizedSignature`), and all outputs (including `evidence[]` and DB row samples) scrub `SECRET_PATTERNS`, generic plaintext JSON/key-value secrets (`password`, `token`, `secret`, `api_key`, `Bearer ...`), auth headers, sensitive URL query parameters, and raw email/phone/SSN/credit-card PII.
+5. **Deduplication & Deep Secret/PII Redaction:** Findings collapse deterministically by SHA-256 fingerprint (`surface + target + failureClass + normalizedSignature`), and all outputs (including `evidence[]` and DB row samples) scrub `SECRET_PATTERNS`, multiline PEM private-key blocks, plaintext JSON and `key=value` / `key: value` credentials (`password`, `token`, `secret`, `api_key`, `Bearer ...`), auth headers, sensitive URL query parameters, and raw email/phone/SSN/credit-card PII.
 
 ---
 

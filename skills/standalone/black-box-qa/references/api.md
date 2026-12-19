@@ -11,7 +11,7 @@ Load this reference when the target repository exposes HTTP/REST/GraphQL APIs or
    - Property-based OpenAPI/GraphQL fuzzer that automatically surfaces `5xx` crashes, schema drift, and boundary validation bugs:
      `schemathesis run openapi.json --url http://127.0.0.1:8000 --method GET --max-examples 10`
 3. **Hurl (when `hurl` is installed on `PATH`)**
-   - Declarative HTTP scenario suites under `surfaces.api.hurl_dir`: `hurl --test qa/hurl`.
+   - Declarative HTTP scenario suites under `surfaces.api.hurl_dir`: requires operator CLI `--allow-external-runners` in `local|disposable`. `scripts/qa.js` statically blocks non-allowlisted hosts, dynamic URL templates, unauthorized HTTP methods, and `location: true` / `location-trusted: true`, and invokes `hurl --test --max-redirs 0`.
 4. **No-Bun Fallback (`curl`)**
    - Probe documented endpoints with `curl -sS -i --max-redirs 0` (manually checking `Location` headers so redirects never bounce off loopback).
 
@@ -24,5 +24,5 @@ Load this reference when the target repository exposes HTTP/REST/GraphQL APIs or
 
 ## Safety Rules
 
-- Loopback hosts only by default; non-local hosts require BOTH `allow_hosts` AND `--allow-non-local`.
-- Mutating HTTP verbs (`POST`/`PUT`/`PATCH`/`DELETE`) require BOTH `allow_mutations: true` AND `environment: local|disposable`; always blocked on `production`.
+- Loopback hosts only by default; non-local hosts require BOTH `allow_hosts` AND CLI `--allow-non-local`.
+- Mutating HTTP verbs (`POST`/`PUT`/`PATCH`/`DELETE`) require BOTH operator CLI `--allow-mutations` AND explicit CLI `--env local|disposable` (never honored from repo `qa-target.yaml`); always blocked on `production`.

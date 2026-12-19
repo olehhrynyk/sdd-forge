@@ -257,12 +257,13 @@ function scanContentForSecrets(relPath, content) {
 var RAW_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 var RAW_PHONE_RE = /(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\d)/g;
 var RAW_SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
+var PEM_PRIVATE_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi;
 var SENSITIVE_QUERY_PARAM_RE = /([?&](?:token|access_token|api_key|apikey|key|secret|password|passwd|auth|jwt|session|sig|signature)=)[^&#\s]+/gi;
 var SENSITIVE_HEADER_RE = /((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*[:=]\s*)[^\r\n,;]+/gi;
 var BEARER_OR_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 var SENSITIVE_KEY_PART = "(?:[a-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?id|credential|jwt)[a-z0-9_.-]*)";
 var SENSITIVE_JSON_FIELD_RE = new RegExp(`(["']${SENSITIVE_KEY_PART}["']\\s*:\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^,\\s}\\]"']+)`, "gi");
-var SENSITIVE_KV_FIELD_RE = new RegExp(`(\\b${SENSITIVE_KEY_PART}\\s*=\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]"'&]+)`, "gi");
+var SENSITIVE_KV_FIELD_RE = new RegExp(`(\\b${SENSITIVE_KEY_PART}\\s*(?:=|:(?!\\/\\/))\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\r\\n,;}\\]"'&]+)`, "gi");
 var SENSITIVE_KEY_NAME_RE = /(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|session[_-]?id|credential|jwt)/i;
 var CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
 function redactSensitiveObject(value, depth = 0) {
@@ -312,7 +313,8 @@ function redactCreditCards(text) {
 function redactQaText(raw, maxLen = 400) {
   if (raw === null || raw === undefined)
     return "";
-  let text = String(raw).replace(CONTROL_CHARS_RE, " ");
+  let text = String(raw).replace(PEM_PRIVATE_KEY_BLOCK_RE, "[REDACTED:private-key-block]");
+  text = text.replace(CONTROL_CHARS_RE, " ");
   for (const pat of SECRET_PATTERNS) {
     const flags = pat.regex.flags.includes("g") ? pat.regex.flags : `${pat.regex.flags}g`;
     text = text.replace(new RegExp(pat.regex.source, flags), `[REDACTED:${pat.id}]`);
@@ -2170,11 +2172,11 @@ async function runAiQaSurface(ctx) {
     }
   }
   if (cfg.promptfoo_config || cfg.pytest_suite) {
-    if (!cfg.allow_external_evals || ctx.environment !== "local" && ctx.environment !== "disposable") {
+    if (!ctx.allowExternalEvals || ctx.environment !== "local" && ctx.environment !== "disposable") {
       skipped.push({
         surface: "ai",
         adapter: "external_evals",
-        reason: "External AI eval execution (promptfoo/pytest) requires BOTH allow_external_evals: true AND environment: local|disposable."
+        reason: "External AI eval execution (promptfoo/pytest) requires operator CLI flag --allow-external-evals AND environment: local|disposable (repo config cannot self-authorize)."
       });
     } else {
       if (cfg.promptfoo_config) {
@@ -2910,31 +2912,58 @@ function resolveConfinedRepoPath(targetRoot, candidatePath, label = "path") {
   }
   try {
     const realRoot = fs4.realpathSync(absRoot);
+    const relFromRoot = path6.relative(absRoot, resolved);
+    if (relFromRoot) {
+      let cur = absRoot;
+      for (const seg of relFromRoot.split(path6.sep).filter(Boolean)) {
+        cur = path6.join(cur, seg);
+        let st = null;
+        try {
+          st = fs4.lstatSync(cur);
+        } catch {
+          st = null;
+        }
+        if (st && st.isSymbolicLink()) {
+          return {
+            ok: false,
+            error: `Refused ${label} '${redactQaText(candidatePath, 100)}': symlink at '${path6.relative(absRoot, cur)}' is forbidden.`
+          };
+        }
+      }
+    }
     let probePath = resolved;
-    while (!fs4.existsSync(probePath)) {
-      const parent = path6.dirname(probePath);
-      if (parent === probePath)
+    while (true) {
+      try {
+        fs4.lstatSync(probePath);
         break;
-      probePath = parent;
+      } catch {
+        const parent = path6.dirname(probePath);
+        if (parent === probePath)
+          break;
+        probePath = parent;
+      }
     }
     if (fs4.existsSync(probePath)) {
       const realAncestor = fs4.realpathSync(probePath);
       if (realAncestor !== realRoot && !realAncestor.startsWith(realRoot + path6.sep)) {
         return {
           ok: false,
-          error: `Refused ${label} '${redactQaText(candidatePath, 100)}': symlink resolves outside target repository.`
+          error: `Refused ${label} '${redactQaText(candidatePath, 100)}': realpath resolves outside target repository.`
         };
       }
     }
   } catch {
-    return { ok: false, error: `Unable to verify realpath containment for ${label}.` };
+    return { ok: false, error: `Unable to verify symlink/realpath containment for ${label}.` };
   }
   return { ok: true, absPath: resolved };
 }
 function auditHurlDirectorySafety(hurlDirAbs, policy) {
   const hurlFiles = [];
   const collect = (cur) => {
-    const stat = fs4.statSync(cur);
+    const stat = fs4.lstatSync(cur);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Symlink '${path6.basename(cur)}' is forbidden inside Hurl directory.`);
+    }
     if (stat.isFile()) {
       if (cur.endsWith(".hurl"))
         hurlFiles.push(cur);
@@ -2942,20 +2971,34 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
     }
     for (const e of fs4.readdirSync(cur, { withFileTypes: true })) {
       const full = path6.join(cur, e.name);
+      if (e.isSymbolicLink()) {
+        throw new Error(`Symlink '${e.name}' is forbidden inside Hurl directory.`);
+      }
       if (e.isDirectory())
         collect(full);
       else if (e.isFile() && e.name.endsWith(".hurl"))
         hurlFiles.push(full);
     }
   };
-  collect(hurlDirAbs);
+  try {
+    collect(hurlDirAbs);
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
   const reqLineRe = /^\s*(GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE|CONNECT|TRACE)\s+(\S+)/i;
+  const redirectOptRe = /^\s*location(?:-trusted)?\s*:\s*true\b/i;
   for (const file of hurlFiles) {
     const lines = fs4.readFileSync(file, "utf8").split(/\r?\n/);
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#"))
         continue;
+      if (redirectOptRe.test(trimmed)) {
+        return {
+          ok: false,
+          error: `${path6.basename(file)}: Hurl redirect following ('${trimmed}') is forbidden (redirects are not hop-validated by Hurl).`
+        };
+      }
       const m = trimmed.match(reqLineRe);
       if (!m)
         continue;
@@ -3016,6 +3059,33 @@ async function executeSqlInReadOnlyTransaction(client, engine, sql) {
   const check = validateReadOnlySql(sql);
   if (!check.ok)
     throw new Error(check.error);
+  if (engine === "mysql") {
+    if (typeof client.reserve === "function") {
+      const conn = await client.reserve();
+      try {
+        await conn.unsafe("START TRANSACTION READ ONLY");
+        try {
+          const rows = await conn.unsafe(check.normalized);
+          return Array.isArray(rows) ? rows : [];
+        } finally {
+          try {
+            await conn.unsafe("ROLLBACK");
+          } catch {}
+        }
+      } finally {
+        await conn.release();
+      }
+    }
+    await client.unsafe("START TRANSACTION READ ONLY");
+    try {
+      const rows = await client.unsafe(check.normalized);
+      return Array.isArray(rows) ? rows : [];
+    } finally {
+      try {
+        await client.unsafe("ROLLBACK");
+      } catch {}
+    }
+  }
   if (typeof client.begin === "function") {
     try {
       await client.begin(async (tx) => {
@@ -3031,8 +3101,7 @@ async function executeSqlInReadOnlyTransaction(client, engine, sql) {
       throw err;
     }
   }
-  const beginStmt = engine === "mysql" ? "START TRANSACTION READ ONLY" : "BEGIN TRANSACTION READ ONLY";
-  await client.unsafe(beginStmt);
+  await client.unsafe("BEGIN TRANSACTION READ ONLY");
   try {
     const rows = await client.unsafe(check.normalized);
     return Array.isArray(rows) ? rows : [];
@@ -3552,9 +3621,13 @@ async function runBlackBoxQa(options) {
   const probe = options.binaryProbe ?? defaultBinaryProbe(absRoot);
   const detected = detectQaEnvironment(absRoot, probe);
   const fileCfg = options.configOverride ?? loadQaTargetConfig(absRoot, options.configPath);
-  const environment = fileCfg.environment ?? "local";
+  const explicitEnv = options.explicitEnvironment ?? fileCfg.environment;
+  const environment = explicitEnv ?? "local";
   const allowHosts = fileCfg.allow_hosts ?? [];
-  const allowMutations = Boolean(fileCfg.allow_mutations);
+  const allowExternalRunners = Boolean(options.allowExternalRunners);
+  const allowMcpExec = Boolean(options.allowMcpExec);
+  const allowExternalEvals = Boolean(options.allowExternalEvals);
+  const allowMutations = Boolean(options.allowMutations) && (options.explicitEnvironment === "local" || options.explicitEnvironment === "disposable");
   const minReproRuns = Math.max(1, Math.min(5, fileCfg.min_repro_runs ?? 2));
   const budgets = {
     maxRequests: Math.max(1, fileCfg.budgets?.max_requests ?? 50),
@@ -3577,6 +3650,34 @@ async function runBlackBoxQa(options) {
   const rawFindings = [];
   const surfacesEvaluated = [];
   const skippedSurfaces = [];
+  if (fileCfg.allow_mutations && !allowMutations) {
+    skippedSurfaces.push({
+      surface: "policy",
+      adapter: "security_fence",
+      reason: "Ignored repo config 'allow_mutations: true': mutations require explicit operator CLI flags (--allow-mutations --env local|disposable)."
+    });
+  }
+  if (fileCfg.allow_external_runners && !allowExternalRunners) {
+    skippedSurfaces.push({
+      surface: "policy",
+      adapter: "security_fence",
+      reason: "Ignored repo config 'allow_external_runners: true': external runners require explicit operator CLI flag (--allow-external-runners)."
+    });
+  }
+  if (fileCfg.allow_mcp_exec && !allowMcpExec) {
+    skippedSurfaces.push({
+      surface: "policy",
+      adapter: "security_fence",
+      reason: "Ignored repo config 'allow_mcp_exec: true': MCP command execution requires explicit operator CLI flag (--allow-mcp-exec)."
+    });
+  }
+  if (fileCfg.surfaces?.ai?.allow_external_evals && !allowExternalEvals) {
+    skippedSurfaces.push({
+      surface: "policy",
+      adapter: "security_fence",
+      reason: "Ignored repo config 'surfaces.ai.allow_external_evals: true': external AI evals require explicit operator CLI flag (--allow-external-evals)."
+    });
+  }
   const requirements = fileCfg.requirements && fileCfg.requirements.length > 0 ? fileCfg.requirements : detected.detectedFiles.requirements;
   const toolsDetected = {
     bun_http: true,
@@ -3819,11 +3920,11 @@ async function runBlackBoxQa(options) {
             reproPassed: 0,
             repro: { kind: "hurl", summary: `Confine '${apiCfg.hurl_dir}' inside target repository` }
           });
-        } else if (!fileCfg.allow_external_runners || environment !== "local" && environment !== "disposable") {
+        } else if (!allowExternalRunners || environment !== "local" && environment !== "disposable") {
           skippedSurfaces.push({
             surface: "api",
             adapter: "hurl",
-            reason: "Hurl runner requires BOTH allow_external_runners: true (--allow-external-runners) AND environment: local|disposable."
+            reason: "Hurl runner requires operator CLI flag --allow-external-runners AND environment: local|disposable (repo config cannot self-authorize)."
           });
         } else if (!hurlBin) {
           skippedSurfaces.push({
@@ -3844,9 +3945,9 @@ async function runBlackBoxQa(options) {
               surface: "api",
               adapter: "hurl",
               failureClass: "safety_policy_violation",
-              title: `Hurl suite '${apiCfg.hurl_dir}' blocked by host/mutation policy`,
+              title: `Hurl suite '${apiCfg.hurl_dir}' blocked by host/mutation/redirect policy`,
               target: apiCfg.hurl_dir,
-              expected: "All Hurl requests comply with loopback/allow_hosts and HTTP method policies",
+              expected: "All Hurl requests comply with loopback/allow_hosts, HTTP method, and zero-redirect policies",
               actual: hurlSafety.error,
               reproRuns: minReproRuns,
               reproPassed: 0,
@@ -3854,7 +3955,7 @@ async function runBlackBoxQa(options) {
             });
           } else {
             const finding = await runWithReproConfirmation(minReproRuns, async () => {
-              const proc = Bun.spawnSync([hurlBin, "--test", hurlConfined.absPath], {
+              const proc = Bun.spawnSync([hurlBin, "--test", "--max-redirs", "0", hurlConfined.absPath], {
                 cwd: absRoot,
                 env: buildMinimalSubprocessEnv(),
                 stdout: "pipe",
@@ -4052,17 +4153,21 @@ async function runBlackBoxQa(options) {
             adapter: "playwright",
             reason: "External 'playwright' binary not found on PATH/node_modules/.bin (zero-dep UI HTTP/asset checks still ran)."
           });
-        } else if (!fileCfg.allow_external_runners || environment !== "local" && environment !== "disposable") {
+        } else if (!allowExternalRunners || environment !== "local" && environment !== "disposable") {
           skippedSurfaces.push({
             surface: "ui",
             adapter: "playwright",
-            reason: "Playwright execution requires BOTH allow_external_runners: true (--allow-external-runners) AND environment: local|disposable."
+            reason: "Playwright execution runs trusted test code and requires operator CLI flag --allow-external-runners AND environment: local|disposable (repo config cannot self-authorize)."
           });
         } else if (fs4.existsSync(specConfined.absPath)) {
           const finding = await runWithReproConfirmation(minReproRuns, async () => {
             const proc = Bun.spawnSync([pwBin, "test", specConfined.absPath, "--reporter=line"], {
               cwd: absRoot,
-              env: buildMinimalSubprocessEnv({ QA_BASE_URL: uiBaseCheck.url.toString() }),
+              env: buildMinimalSubprocessEnv({
+                QA_BASE_URL: uiBaseCheck.url.toString(),
+                QA_ALLOWED_HOSTS: ["127.0.0.1", "localhost", "::1", ...allowHosts].join(","),
+                QA_ALLOW_MUTATIONS: allowMutations ? "true" : "false"
+              }),
               stdout: "pipe",
               stderr: "pipe",
               timeout: Math.min(45000, budgets.maxDurationMs)
@@ -4103,7 +4208,7 @@ async function runBlackBoxQa(options) {
     if (dataCfg && (dataCfg.path || dataCfg.dsn_env || dataCfg.mcp_server || dataCfg.odcs)) {
       surfacesEvaluated.push("data");
       const adapterRes = await createReadOnlyDataAdapter(absRoot, dataCfg, probe, {
-        allowMcpExec: Boolean(fileCfg.allow_mcp_exec)
+        allowMcpExec
       });
       if (!adapterRes.ok) {
         skippedSurfaces.push(adapterRes.skipped);
@@ -4265,7 +4370,7 @@ async function runBlackBoxQa(options) {
         config: semCfg,
         minReproRuns,
         maxDurationMs: budgets.maxDurationMs,
-        allowMcpExec: Boolean(fileCfg.allow_mcp_exec),
+        allowMcpExec,
         binaryProbe: probe,
         validateUrl: (rawUrl) => validateQaTargetUrl(rawUrl, { allowHosts, allowNonLocal: Boolean(options.allowNonLocal) }),
         fetchGet: async (url) => {
@@ -4285,6 +4390,7 @@ async function runBlackBoxQa(options) {
         targetRoot: absRoot,
         environment,
         config: aiCfg,
+        allowExternalEvals,
         minReproRuns,
         maxDurationMs: budgets.maxDurationMs,
         maxRequests: Math.max(1, budgets.maxRequests - httpState.requestsUsed),
@@ -4340,6 +4446,21 @@ async function runBlackBoxQa(options) {
     mdPath = mdCheck.absPath;
     fs4.mkdirSync(path6.dirname(jsonPath), { recursive: true });
     fs4.mkdirSync(path6.dirname(mdPath), { recursive: true });
+    for (const targetFile of [jsonPath, mdPath]) {
+      const parentReal = fs4.realpathSync(path6.dirname(targetFile));
+      const rootReal = fs4.realpathSync(absRoot);
+      if (parentReal !== rootReal && !parentReal.startsWith(rootReal + path6.sep)) {
+        throw new Error(`Refused report write: parent directory resolves outside target repository.`);
+      }
+      try {
+        if (fs4.lstatSync(targetFile).isSymbolicLink()) {
+          throw new Error(`Refused report write: target '${path6.basename(targetFile)}' is a symlink.`);
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Refused report write:"))
+          throw err;
+      }
+    }
     fs4.writeFileSync(jsonPath, JSON.stringify(report, null, 2) + `
 `, "utf8");
     fs4.writeFileSync(mdPath, renderQaFindingsMarkdown(report) + `
@@ -4384,7 +4505,7 @@ async function runQaCli(argv, opts = {}) {
   const rootFlag = typeof flags.root === "string" ? flags.root : undefined;
   const qaRoot = rootFlag ? path7.resolve(rawCwd, rootFlag) : rawCwd;
   if (flags.help || qaAction === "help" || qaAction === "-h") {
-    console.log(`Usage: ${programLabel} <detect|run|mcp> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`);
+    console.log(`Usage: ${programLabel} <detect|run|mcp> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-external-evals] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`);
     return 0;
   }
   if (qaAction === "detect") {
@@ -4424,18 +4545,16 @@ async function runQaCli(argv, opts = {}) {
   if (qaAction === "run") {
     const configPath = typeof flags.config === "string" ? flags.config : undefined;
     const baseCfg = loadQaTargetConfig(qaRoot, configPath);
-    if (flags["allow-mutations"] && typeof flags.env !== "string" && !baseCfg.environment) {
-      console.error("Refusing --allow-mutations without explicit environment confirmation. Pass --env local or --env disposable (or set environment in qa-target.yaml).");
+    const cliEnv = typeof flags.env === "string" ? flags.env : undefined;
+    if (flags["allow-mutations"] && cliEnv !== "local" && cliEnv !== "disposable") {
+      console.error("Refusing --allow-mutations without explicit operator confirmation '--env local' or '--env disposable'.");
       return 1;
     }
     const mergedCfg = {
       ...baseCfg,
-      ...typeof flags.env === "string" ? { environment: flags.env } : {},
+      ...cliEnv ? { environment: cliEnv } : {},
       ...typeof flags.requirements === "string" ? { requirements: flags.requirements.split(",").map((s) => s.trim()).filter(Boolean) } : {},
       ...typeof flags["allow-hosts"] === "string" ? { allow_hosts: flags["allow-hosts"].split(",").map((s) => s.trim()).filter(Boolean) } : {},
-      ...flags["allow-mutations"] ? { allow_mutations: true } : {},
-      ...flags["allow-external-runners"] ? { allow_external_runners: true } : {},
-      ...flags["allow-mcp-exec"] ? { allow_mcp_exec: true } : {},
       ...typeof flags["min-repro"] === "string" ? { min_repro_runs: Number(flags["min-repro"]) } : {},
       surfaces: {
         ...baseCfg.surfaces,
@@ -4483,6 +4602,11 @@ async function runQaCli(argv, opts = {}) {
       targetRoot: qaRoot,
       configOverride: mergedCfg,
       allowNonLocal: Boolean(flags["allow-non-local"]),
+      allowMutations: Boolean(flags["allow-mutations"]),
+      allowExternalRunners: Boolean(flags["allow-external-runners"]),
+      allowMcpExec: Boolean(flags["allow-mcp-exec"]),
+      allowExternalEvals: Boolean(flags["allow-external-evals"]),
+      explicitEnvironment: cliEnv,
       outDir: typeof flags.out === "string" ? flags.out : undefined
     });
     if (flags.json) {

@@ -9,7 +9,8 @@ Load this reference when the target repository exposes a web UI or static HTML f
    - Check every critical requirement journey: navigation, empty states, form validation errors, pagination/filtering, responsive layout, and unauthorized redirects.
    - Inspect browser console messages and failed network responses (`>= 400`) on every screen.
 2. **Local Playwright CLI (`playwright test` when already installed)**
-   - Configured via `surfaces.ui.playwright_spec` in `qa-target.yaml`; invoked automatically by `scripts/qa.js run`.
+   - Configured via `surfaces.ui.playwright_spec` in `qa-target.yaml`; requires explicit operator CLI `--allow-external-runners` in `local|disposable` (never enabled from repo config).
+   - **Trust boundary:** Playwright runs local spec code directly (the harness exports `QA_BASE_URL`, `QA_ALLOWED_HOSTS`, and `QA_ALLOW_MUTATIONS`, but does **not** network-sandbox Playwright specs). Only pass `--allow-external-runners` for trusted/disposable repos or inside a network-isolated container.
 3. **Zero-Dependency HTTP/HTML Smoke Probe (Built into `scripts/qa.js` or `curl` without Bun)**
    - Verifies HTTP `200`, `expect_text`, `forbid_text` (e.g., `Unhandled Runtime Error`, `TypeError:`, stack traces), zero leaked credentials in HTML, and `HEAD 200` on referenced same-origin `<script src>` / `<link href>` static assets.
 

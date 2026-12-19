@@ -116,7 +116,18 @@ export interface QaRunOptions {
   targetRoot: string;
   configPath?: string;
   configOverride?: QaTargetConfig;
+  /** Operator-only CLI opt-in: allow non-loopback hosts listed in allow_hosts. */
   allowNonLocal?: boolean;
+  /** Operator-only CLI opt-in: allow mutating HTTP verbs (requires explicitEnvironment: local|disposable). */
+  allowMutations?: boolean;
+  /** Operator-only CLI opt-in: allow executing external test runners (Hurl, Playwright) in local|disposable. */
+  allowExternalRunners?: boolean;
+  /** Operator-only CLI opt-in: allow spawning `.mcp.json` commands during QA. */
+  allowMcpExec?: boolean;
+  /** Operator-only CLI opt-in: allow executing external AI eval suites (promptfoo, pytest) in local|disposable. */
+  allowExternalEvals?: boolean;
+  /** Operator-supplied `--env` value (required alongside `allowMutations`). */
+  explicitEnvironment?: QaEnvironment;
   outDir?: string;
   writeReports?: boolean;
   /** Optional override for installed binary probing in deterministic tests. */
@@ -199,8 +210,9 @@ const FORBIDDEN_SQL_FUNCTIONS_RE =
   /\b(pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|setval|nextval|pg_advisory_lock|pg_try_advisory_lock|pg_advisory_xact_lock|lo_create|lo_import|lo_export|lo_unlink|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|dblink|dblink_exec|load_file|sys_exec|sys_eval)\s*\(/i;
 
 /**
- * Resolves a path strictly inside `targetRoot`, defending against both `..` traversal
- * and symlink escapes (comparing `fs.realpathSync` of the deepest existing ancestor).
+ * Resolves a path strictly inside `targetRoot`, defending against `..` traversal,
+ * directory symlinks, AND dangling symlinks at the target path itself (`lstatSync` on every segment
+ * + `realpathSync` on the deepest existing parent).
  */
 export function resolveConfinedRepoPath(
   targetRoot: string,
@@ -220,32 +232,58 @@ export function resolveConfinedRepoPath(
   }
   try {
     const realRoot = fs.realpathSync(absRoot);
-    // Walk up until we find an existing ancestor so non-existent output files still check parent symlinks
+    // Walk EVERY segment from absRoot -> resolved using lstatSync (detects dangling symlinks too!)
+    const relFromRoot = path.relative(absRoot, resolved);
+    if (relFromRoot) {
+      let cur = absRoot;
+      for (const seg of relFromRoot.split(path.sep).filter(Boolean)) {
+        cur = path.join(cur, seg);
+        let st: fs.Stats | null = null;
+        try {
+          st = fs.lstatSync(cur);
+        } catch {
+          st = null;
+        }
+        if (st && st.isSymbolicLink()) {
+          return {
+            ok: false,
+            error: `Refused ${label} '${redactQaText(candidatePath, 100)}': symlink at '${path.relative(absRoot, cur)}' is forbidden.`,
+          };
+        }
+      }
+    }
+    // Also verify realpath of the deepest existing parent/ancestor stays inside realRoot
     let probePath = resolved;
-    while (!fs.existsSync(probePath)) {
-      const parent = path.dirname(probePath);
-      if (parent === probePath) break;
-      probePath = parent;
+    while (true) {
+      try {
+        fs.lstatSync(probePath);
+        break;
+      } catch {
+        const parent = path.dirname(probePath);
+        if (parent === probePath) break;
+        probePath = parent;
+      }
     }
     if (fs.existsSync(probePath)) {
       const realAncestor = fs.realpathSync(probePath);
       if (realAncestor !== realRoot && !realAncestor.startsWith(realRoot + path.sep)) {
         return {
           ok: false,
-          error: `Refused ${label} '${redactQaText(candidatePath, 100)}': symlink resolves outside target repository.`,
+          error: `Refused ${label} '${redactQaText(candidatePath, 100)}': realpath resolves outside target repository.`,
         };
       }
     }
   } catch {
-    return { ok: false, error: `Unable to verify realpath containment for ${label}.` };
+    return { ok: false, error: `Unable to verify symlink/realpath containment for ${label}.` };
   }
   return { ok: true, absPath: resolved };
 }
 
 /**
- * Defense-in-depth static pre-scan of `.hurl` files before spawning `hurl --test`.
- * Rejects unresolved template hosts (`{{...}}`), non-allowlisted URLs, and mutating verbs
- * when `allowMutations` is false. Always paired with fail-closed `allow_external_runners` opt-in.
+ * Defense-in-depth static pre-scan of `.hurl` files before spawning `hurl --test --max-redirs 0`.
+ * Rejects unresolved template hosts (`{{...}}`), non-allowlisted URLs, redirect-following options
+ * (`location: true` / `location-trusted: true`), and mutating verbs when `allowMutations` is false.
+ * Always paired with operator-only `--allow-external-runners` opt-in.
  */
 export function auditHurlDirectorySafety(
   hurlDirAbs: string,
@@ -253,25 +291,42 @@ export function auditHurlDirectorySafety(
 ): { ok: true; filesScanned: number } | { ok: false; error: string } {
   const hurlFiles: string[] = [];
   const collect = (cur: string) => {
-    const stat = fs.statSync(cur);
+    const stat = fs.lstatSync(cur);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Symlink '${path.basename(cur)}' is forbidden inside Hurl directory.`);
+    }
     if (stat.isFile()) {
       if (cur.endsWith(".hurl")) hurlFiles.push(cur);
       return;
     }
     for (const e of fs.readdirSync(cur, { withFileTypes: true })) {
       const full = path.join(cur, e.name);
+      if (e.isSymbolicLink()) {
+        throw new Error(`Symlink '${e.name}' is forbidden inside Hurl directory.`);
+      }
       if (e.isDirectory()) collect(full);
       else if (e.isFile() && e.name.endsWith(".hurl")) hurlFiles.push(full);
     }
   };
-  collect(hurlDirAbs);
+  try {
+    collect(hurlDirAbs);
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
   const reqLineRe = /^\s*(GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE|CONNECT|TRACE)\s+(\S+)/i;
+  const redirectOptRe = /^\s*location(?:-trusted)?\s*:\s*true\b/i;
 
   for (const file of hurlFiles) {
     const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
+      if (redirectOptRe.test(trimmed)) {
+        return {
+          ok: false,
+          error: `${path.basename(file)}: Hurl redirect following ('${trimmed}') is forbidden (redirects are not hop-validated by Hurl).`,
+        };
+      }
       const m = trimmed.match(reqLineRe);
       if (!m) continue;
       const method = m[1].toUpperCase();
@@ -332,6 +387,10 @@ export function validateReadOnlySql(sql: string): { ok: true; normalized: string
 export interface ReadOnlySqlClientLike {
   unsafe: (q: string) => Promise<Record<string, unknown>[]>;
   begin?: <T>(fn: (tx: { unsafe: (q: string) => Promise<Record<string, unknown>[]> }) => Promise<T>) => Promise<T>;
+  reserve?: () => Promise<{
+    unsafe: (q: string) => Promise<Record<string, unknown>[]>;
+    release: () => void | Promise<void>;
+  }>;
   close: () => Promise<void>;
 }
 
@@ -342,6 +401,8 @@ class ReadOnlyRollbackSentinel {
 /**
  * Executes a validated query on Postgres or MySQL strictly inside a database-enforced
  * `READ ONLY` transaction followed by an unconditional `ROLLBACK` so zero mutations can commit.
+ * - MySQL: uses `START TRANSACTION READ ONLY` (never `SET TRANSACTION READ ONLY` inside an active tx, which errors on MySQL).
+ * - Postgres: uses `SET TRANSACTION READ ONLY` inside `begin()` + unconditional rollback sentinel (or `BEGIN TRANSACTION READ ONLY`).
  * Note: operators should still connect using a least-privilege read-only database role.
  */
 export async function executeSqlInReadOnlyTransaction(
@@ -352,13 +413,45 @@ export async function executeSqlInReadOnlyTransaction(
   const check = validateReadOnlySql(sql);
   if (!check.ok) throw new Error(check.error);
 
+  if (engine === "mysql") {
+    // MySQL forbids `SET TRANSACTION READ ONLY` after a transaction has started; MUST use `START TRANSACTION READ ONLY`.
+    if (typeof client.reserve === "function") {
+      const conn = await client.reserve();
+      try {
+        await conn.unsafe("START TRANSACTION READ ONLY");
+        try {
+          const rows = await conn.unsafe(check.normalized);
+          return Array.isArray(rows) ? rows : [];
+        } finally {
+          try {
+            await conn.unsafe("ROLLBACK");
+          } catch {
+            // Ignore rollback errors if connection already aborted
+          }
+        }
+      } finally {
+        await conn.release();
+      }
+    }
+    await client.unsafe("START TRANSACTION READ ONLY");
+    try {
+      const rows = await client.unsafe(check.normalized);
+      return Array.isArray(rows) ? rows : [];
+    } finally {
+      try {
+        await client.unsafe("ROLLBACK");
+      } catch {
+        // Ignore rollback errors if connection already aborted
+      }
+    }
+  }
+
+  // Postgres: `SET TRANSACTION READ ONLY` is valid as first statement inside `begin()` before any query
   if (typeof client.begin === "function") {
     try {
       await client.begin(async (tx) => {
-        // Enforce DB-level read-only transaction mode inside the pinned transaction connection
         await tx.unsafe("SET TRANSACTION READ ONLY");
         const rows = await tx.unsafe(check.normalized);
-        // Throwing sentinel forces Bun.SQL to ROLLBACK unconditionally
         throw new ReadOnlyRollbackSentinel(Array.isArray(rows) ? rows : []);
       });
       return [];
@@ -370,9 +463,7 @@ export async function executeSqlInReadOnlyTransaction(
     }
   }
 
-  // Fallback for single-connection drivers lacking `begin()` callback
-  const beginStmt = engine === "mysql" ? "START TRANSACTION READ ONLY" : "BEGIN TRANSACTION READ ONLY";
-  await client.unsafe(beginStmt);
+  await client.unsafe("BEGIN TRANSACTION READ ONLY");
   try {
     const rows = await client.unsafe(check.normalized);
     return Array.isArray(rows) ? rows : [];
@@ -1019,9 +1110,16 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
   const detected = detectQaEnvironment(absRoot, probe);
   const fileCfg = options.configOverride ?? loadQaTargetConfig(absRoot, options.configPath);
 
-  const environment: QaEnvironment = fileCfg.environment ?? "local";
+  const explicitEnv = options.explicitEnvironment ?? fileCfg.environment;
+  const environment: QaEnvironment = explicitEnv ?? "local";
   const allowHosts = fileCfg.allow_hosts ?? [];
-  const allowMutations = Boolean(fileCfg.allow_mutations);
+  // Security boundary: privileged opt-ins MUST come from operator CLI/options, NEVER from untrusted repo qa-target.yaml!
+  const allowExternalRunners = Boolean(options.allowExternalRunners);
+  const allowMcpExec = Boolean(options.allowMcpExec);
+  const allowExternalEvals = Boolean(options.allowExternalEvals);
+  const allowMutations =
+    Boolean(options.allowMutations) &&
+    (options.explicitEnvironment === "local" || options.explicitEnvironment === "disposable");
   const minReproRuns = Math.max(1, Math.min(5, fileCfg.min_repro_runs ?? 2));
   const budgets = {
     maxRequests: Math.max(1, fileCfg.budgets?.max_requests ?? 50),
@@ -1046,6 +1144,40 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
   const rawFindings: QaFindingInput[] = [];
   const surfacesEvaluated: QaSurface[] = [];
   const skippedSurfaces: QaSkippedSurface[] = [];
+
+  // Record explicit fail-closed notices if untrusted repo config attempted to self-authorize privileged opt-ins
+  if (fileCfg.allow_mutations && !allowMutations) {
+    skippedSurfaces.push({
+      surface: "policy",
+      adapter: "security_fence",
+      reason:
+        "Ignored repo config 'allow_mutations: true': mutations require explicit operator CLI flags (--allow-mutations --env local|disposable).",
+    });
+  }
+  if (fileCfg.allow_external_runners && !allowExternalRunners) {
+    skippedSurfaces.push({
+      surface: "policy",
+      adapter: "security_fence",
+      reason:
+        "Ignored repo config 'allow_external_runners: true': external runners require explicit operator CLI flag (--allow-external-runners).",
+    });
+  }
+  if (fileCfg.allow_mcp_exec && !allowMcpExec) {
+    skippedSurfaces.push({
+      surface: "policy",
+      adapter: "security_fence",
+      reason:
+        "Ignored repo config 'allow_mcp_exec: true': MCP command execution requires explicit operator CLI flag (--allow-mcp-exec).",
+    });
+  }
+  if (fileCfg.surfaces?.ai?.allow_external_evals && !allowExternalEvals) {
+    skippedSurfaces.push({
+      surface: "policy",
+      adapter: "security_fence",
+      reason:
+        "Ignored repo config 'surfaces.ai.allow_external_evals: true': external AI evals require explicit operator CLI flag (--allow-external-evals).",
+    });
+  }
   const requirements =
     fileCfg.requirements && fileCfg.requirements.length > 0
       ? fileCfg.requirements
@@ -1316,12 +1448,12 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
             reproPassed: 0,
             repro: { kind: "hurl", summary: `Confine '${apiCfg.hurl_dir}' inside target repository` },
           });
-        } else if (!fileCfg.allow_external_runners || (environment !== "local" && environment !== "disposable")) {
+        } else if (!allowExternalRunners || (environment !== "local" && environment !== "disposable")) {
           skippedSurfaces.push({
             surface: "api",
             adapter: "hurl",
             reason:
-              "Hurl runner requires BOTH allow_external_runners: true (--allow-external-runners) AND environment: local|disposable.",
+              "Hurl runner requires operator CLI flag --allow-external-runners AND environment: local|disposable (repo config cannot self-authorize).",
           });
         } else if (!hurlBin) {
           skippedSurfaces.push({
@@ -1342,9 +1474,9 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
               surface: "api",
               adapter: "hurl",
               failureClass: "safety_policy_violation",
-              title: `Hurl suite '${apiCfg.hurl_dir}' blocked by host/mutation policy`,
+              title: `Hurl suite '${apiCfg.hurl_dir}' blocked by host/mutation/redirect policy`,
               target: apiCfg.hurl_dir,
-              expected: "All Hurl requests comply with loopback/allow_hosts and HTTP method policies",
+              expected: "All Hurl requests comply with loopback/allow_hosts, HTTP method, and zero-redirect policies",
               actual: hurlSafety.error,
               reproRuns: minReproRuns,
               reproPassed: 0,
@@ -1352,7 +1484,8 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
             });
           } else {
             const finding = await runWithReproConfirmation(minReproRuns, async () => {
-              const proc = Bun.spawnSync([hurlBin, "--test", hurlConfined.absPath], {
+              // Enforce --max-redirs 0 so Hurl never follows unvalidated redirects
+              const proc = Bun.spawnSync([hurlBin, "--test", "--max-redirs", "0", hurlConfined.absPath], {
                 cwd: absRoot,
                 env: buildMinimalSubprocessEnv(),
                 stdout: "pipe",
@@ -1555,18 +1688,22 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
             adapter: "playwright",
             reason: "External 'playwright' binary not found on PATH/node_modules/.bin (zero-dep UI HTTP/asset checks still ran).",
           });
-        } else if (!fileCfg.allow_external_runners || (environment !== "local" && environment !== "disposable")) {
+        } else if (!allowExternalRunners || (environment !== "local" && environment !== "disposable")) {
           skippedSurfaces.push({
             surface: "ui",
             adapter: "playwright",
             reason:
-              "Playwright execution requires BOTH allow_external_runners: true (--allow-external-runners) AND environment: local|disposable.",
+              "Playwright execution runs trusted test code and requires operator CLI flag --allow-external-runners AND environment: local|disposable (repo config cannot self-authorize).",
           });
         } else if (fs.existsSync(specConfined.absPath)) {
           const finding = await runWithReproConfirmation(minReproRuns, async () => {
             const proc = Bun.spawnSync([pwBin, "test", specConfined.absPath, "--reporter=line"], {
               cwd: absRoot,
-              env: buildMinimalSubprocessEnv({ QA_BASE_URL: uiBaseCheck.url.toString() }),
+              env: buildMinimalSubprocessEnv({
+                QA_BASE_URL: uiBaseCheck.url.toString(),
+                QA_ALLOWED_HOSTS: ["127.0.0.1", "localhost", "::1", ...allowHosts].join(","),
+                QA_ALLOW_MUTATIONS: allowMutations ? "true" : "false",
+              }),
               stdout: "pipe",
               stderr: "pipe",
               timeout: Math.min(45_000, budgets.maxDurationMs),
@@ -1609,7 +1746,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
     if (dataCfg && (dataCfg.path || dataCfg.dsn_env || dataCfg.mcp_server || dataCfg.odcs)) {
       surfacesEvaluated.push("data");
       const adapterRes = await createReadOnlyDataAdapter(absRoot, dataCfg, probe, {
-        allowMcpExec: Boolean(fileCfg.allow_mcp_exec),
+        allowMcpExec,
       });
       if (!adapterRes.ok) {
         skippedSurfaces.push(adapterRes.skipped);
@@ -1784,7 +1921,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         config: semCfg,
         minReproRuns,
         maxDurationMs: budgets.maxDurationMs,
-        allowMcpExec: Boolean(fileCfg.allow_mcp_exec),
+        allowMcpExec,
         binaryProbe: probe,
         validateUrl: (rawUrl) =>
           validateQaTargetUrl(rawUrl, { allowHosts, allowNonLocal: Boolean(options.allowNonLocal) }),
@@ -1817,6 +1954,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         targetRoot: absRoot,
         environment,
         config: aiCfg,
+        allowExternalEvals,
         minReproRuns,
         maxDurationMs: budgets.maxDurationMs,
         maxRequests: Math.max(1, budgets.maxRequests - httpState.requestsUsed),
@@ -1879,6 +2017,21 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
     mdPath = mdCheck.absPath;
     fs.mkdirSync(path.dirname(jsonPath), { recursive: true });
     fs.mkdirSync(path.dirname(mdPath), { recursive: true });
+    // Re-verify parent realpath + non-symlink leaf right before writing (prevents symlink/dangling-symlink writes)
+    for (const targetFile of [jsonPath, mdPath]) {
+      const parentReal = fs.realpathSync(path.dirname(targetFile));
+      const rootReal = fs.realpathSync(absRoot);
+      if (parentReal !== rootReal && !parentReal.startsWith(rootReal + path.sep)) {
+        throw new Error(`Refused report write: parent directory resolves outside target repository.`);
+      }
+      try {
+        if (fs.lstatSync(targetFile).isSymbolicLink()) {
+          throw new Error(`Refused report write: target '${path.basename(targetFile)}' is a symlink.`);
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Refused report write:")) throw err;
+      }
+    }
     fs.writeFileSync(jsonPath, JSON.stringify(report, null, 2) + "\n", "utf8");
     fs.writeFileSync(mdPath, renderQaFindingsMarkdown(report) + "\n", "utf8");
   }

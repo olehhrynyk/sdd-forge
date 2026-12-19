@@ -3,8 +3,9 @@
 version: "1.0.0"
 environment: local          # local | disposable | staging | production
 min_repro_runs: 2           # 2/2 consistent failures -> verified; 1/2 -> non-blocking flaky
-allow_mutations: false      # GET/HEAD/OPTIONS only by default
-allow_hosts: []             # Non-loopback hosts require BOTH allow_hosts AND --allow-non-local
+# NOTE: Privileged execution opt-ins (--allow-mutations --env local|disposable, --allow-external-runners,
+# --allow-mcp-exec, --allow-external-evals) are operator CLI flags ONLY and are ignored in qa-target.yaml.
+allow_hosts: []             # Non-loopback hosts require BOTH allow_hosts AND CLI --allow-non-local
 
 budgets:
   max_requests: 50

@@ -254,11 +254,13 @@ describe("Isolated Adaptive Black-Box QA Harness, Database-Agnostic Data Adapter
       "utf8",
     );
 
-    // Without explicit allow_mcp_exec opt-in, MCP execution from .mcp.json is fail-closed skipped
+    // Without operator CLI/option `allowMcpExec: true`, MCP execution from .mcp.json is fail-closed skipped
+    // EVEN IF repo config attempts to self-authorize with `allow_mcp_exec: true`!
     const mcpBlockedRes = await runBlackBoxQa({
       targetRoot: repo,
       writeReports: false,
       configOverride: {
+        allow_mcp_exec: true,
         min_repro_runs: 2,
         surfaces: {
           data: {
@@ -270,13 +272,13 @@ describe("Isolated Adaptive Black-Box QA Harness, Database-Agnostic Data Adapter
         },
       },
     });
-    expect(mcpBlockedRes.report.skippedSurfaces.some((s) => s.adapter === "mcp" && s.reason.includes("allow_mcp_exec"))).toBe(true);
+    expect(mcpBlockedRes.report.skippedSurfaces.some((s) => s.adapter === "mcp" && s.reason.includes("--allow-mcp-exec"))).toBe(true);
 
     const mcpDataRes = await runBlackBoxQa({
       targetRoot: repo,
       writeReports: false,
+      allowMcpExec: true,
       configOverride: {
-        allow_mcp_exec: true,
         min_repro_runs: 2,
         surfaces: {
           data: {

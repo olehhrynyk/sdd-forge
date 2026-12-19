@@ -74,9 +74,49 @@ describe("Black-Box QA Security & Correctness Hardening (Opus + Codex + Arena Au
     expect(transactionRolledBack).toBe(true);
     expect(executedWithBegin).toEqual(["SET TRANSACTION READ ONLY", "SELECT COUNT(*) AS cnt FROM orders"]);
 
-    // 1b. Fallback single-connection MySQL client runs START TRANSACTION READ ONLY -> query -> ROLLBACK
-    const mysqlSeq: string[] = [];
+    // 1b. MySQL client exposing BOTH begin() and reserve() MUST use reserve() + START TRANSACTION READ ONLY -> ROLLBACK (never SET TRANSACTION READ ONLY inside begin())
+    const mysqlReservedSeq: string[] = [];
+    let beginCalledOnMysql = false;
+    let released = false;
     const rows2 = await executeSqlInReadOnlyTransaction(
+      {
+        async unsafe(q) {
+          mysqlReservedSeq.push(`direct:${q}`);
+          return [];
+        },
+        async begin(fn) {
+          beginCalledOnMysql = true;
+          return fn({
+            async unsafe(q) {
+              mysqlReservedSeq.push(`begin:${q}`);
+              return [];
+            },
+          });
+        },
+        async reserve() {
+          return {
+            async unsafe(q) {
+              mysqlReservedSeq.push(q);
+              return [{ ok: 1 }];
+            },
+            release() {
+              released = true;
+            },
+          };
+        },
+        async close() {},
+      },
+      "mysql",
+      "SELECT 1 AS ok",
+    );
+    expect(rows2).toEqual([{ ok: 1 }]);
+    expect(beginCalledOnMysql).toBe(false);
+    expect(released).toBe(true);
+    expect(mysqlReservedSeq).toEqual(["START TRANSACTION READ ONLY", "SELECT 1 AS ok", "ROLLBACK"]);
+
+    // 1c. Fallback single-connection MySQL client (without reserve) also runs START TRANSACTION READ ONLY -> query -> ROLLBACK
+    const mysqlSeq: string[] = [];
+    const rows3 = await executeSqlInReadOnlyTransaction(
       {
         async unsafe(q) {
           mysqlSeq.push(q);
@@ -87,7 +127,7 @@ describe("Black-Box QA Security & Correctness Hardening (Opus + Codex + Arena Au
       "mysql",
       "SELECT 1 AS ok",
     );
-    expect(rows2).toEqual([{ ok: 1 }]);
+    expect(rows3).toEqual([{ ok: 1 }]);
     expect(mysqlSeq).toEqual(["START TRANSACTION READ ONLY", "SELECT 1 AS ok", "ROLLBACK"]);
   });
 
@@ -170,6 +210,22 @@ for await (const chunk of Bun.stdin.stream()) {
     fs.symlinkSync(outsideDir, escapeLink);
     expect(resolveConfinedRepoPath(repo, "escape-link/qa-findings.json", "output.json_path").ok).toBe(false);
 
+    // Dangling symlink at report path pointing to a NONEXISTENT file outside repo MUST also be rejected!
+    const outsideNonExistent = path.join(outsideDir, "dangling-target.json");
+    const danglingLink = path.join(repo, "dangling-report.json");
+    fs.symlinkSync(outsideNonExistent, danglingLink);
+    expect(fs.existsSync(danglingLink)).toBe(false); // Confirm it's genuinely dangling
+    expect(resolveConfinedRepoPath(repo, "dangling-report.json", "output.json_path").ok).toBe(false);
+    await expect(
+      runBlackBoxQa({
+        targetRoot: repo,
+        configOverride: {
+          output: { json_path: "dangling-report.json" },
+        },
+      }),
+    ).rejects.toThrow(/symlink/i);
+    expect(fs.existsSync(outsideNonExistent)).toBe(false);
+
     // runBlackBoxQa throws and writes zero bytes outside repo
     await expect(
       runBlackBoxQa({
@@ -202,27 +258,49 @@ for await (const chunk of Bun.stdin.stream()) {
       auditHurlDirectorySafety(hurlDir, { allowHosts: [], allowNonLocal: false, allowMutations: false, environment: "local" }).ok,
     ).toBe(false);
 
+    // Hurl per-request redirect option (`location: true` / `location-trusted: true`) blocked statically
+    fs.writeFileSync(
+      path.join(hurlDir, "external.hurl"),
+      "GET http://127.0.0.1:4000/health\n[Options]\nlocation: true\nHTTP 200\n",
+      "utf8",
+    );
+    expect(
+      auditHurlDirectorySafety(hurlDir, { allowHosts: [], allowNonLocal: false, allowMutations: false, environment: "local" }).ok,
+    ).toBe(false);
+
     fs.writeFileSync(path.join(hurlDir, "external.hurl"), "GET http://127.0.0.1:4000/health\nHTTP 200\n", "utf8");
     expect(
       auditHurlDirectorySafety(hurlDir, { allowHosts: [], allowNonLocal: false, allowMutations: false, environment: "local" }).ok,
     ).toBe(true);
 
-    // Without allow_external_runners: true, both Hurl & Playwright are fail-closed skipped even if binaries exist
+    // Repo config attempting to self-authorize allow_external_runners / allow_mutations / allow_mcp_exec / allow_external_evals
+    // MUST be ignored (fail-closed) when operator CLI/options do NOT enable them!
     const res = await runBlackBoxQa({
       targetRoot: repo,
       writeReports: false,
       binaryProbe: (name) => (name === "hurl" || name === "playwright" ? "/usr/local/bin/" + name : null),
       configOverride: {
         environment: "local",
-        allow_external_runners: false,
+        allow_mutations: true,
+        allow_external_runners: true,
+        allow_mcp_exec: true,
         surfaces: {
           api: { base_url: "http://127.0.0.1:4000", hurl_dir: "hurl" },
           ui: { url: "http://127.0.0.1:4000", playwright_spec: "smoke.spec.ts" },
+          ai: {
+            import_results_jsonl: "nonexistent.jsonl",
+            promptfoo_config: "promptfoo.yaml",
+            allow_external_evals: true,
+          },
         },
       },
     });
-    expect(res.report.skippedSurfaces.some((s) => s.adapter === "hurl" && s.reason.includes("allow_external_runners"))).toBe(true);
-    expect(res.report.skippedSurfaces.some((s) => s.adapter === "playwright" && s.reason.includes("allow_external_runners"))).toBe(true);
+    expect(res.report.skippedSurfaces.some((s) => s.adapter === "hurl" && s.reason.includes("--allow-external-runners"))).toBe(true);
+    expect(res.report.skippedSurfaces.some((s) => s.adapter === "playwright" && s.reason.includes("--allow-external-runners"))).toBe(true);
+    expect(res.report.skippedSurfaces.some((s) => s.adapter === "security_fence" && s.reason.includes("allow_mutations"))).toBe(true);
+    expect(res.report.skippedSurfaces.some((s) => s.adapter === "security_fence" && s.reason.includes("allow_external_runners"))).toBe(true);
+    expect(res.report.skippedSurfaces.some((s) => s.adapter === "security_fence" && s.reason.includes("allow_mcp_exec"))).toBe(true);
+    expect(res.report.skippedSurfaces.some((s) => s.adapter === "security_fence" && s.reason.includes("allow_external_evals"))).toBe(true);
   });
 
   test("5. Deep secret redaction scrubs plaintext JSON passwords/tokens/Bearer headers and DB row password columns", async () => {
@@ -239,6 +317,22 @@ for await (const chunk of Bun.stdin.stream()) {
     expect(scrubbed).not.toContain("plain-api-key-value");
     expect(scrubbed).not.toContain("eyJhbGciOiJIUzI1NiJ9");
     expect(scrubbed).toContain("[REDACTED:secret-field]");
+
+    // Colon-separated plaintext secrets (`password: value`, `api_key: value`) AND multiline PEM private-key blocks
+    const colonLeak = "config error -> password: ColonPassword456! api_key: colon-key-999";
+    const scrubbedColon = redactQaText(colonLeak, 400);
+    expect(scrubbedColon).not.toContain("ColonPassword456!");
+    expect(scrubbedColon).not.toContain("colon-key-999");
+    expect(scrubbedColon).toContain("[REDACTED:secret-field]");
+
+    // Assemble synthetic PEM header dynamically so staged secret scanner never flags test code
+    const pemBegin = ["-----BEGIN", "RSA PRIVATE KEY-----"].join(" ");
+    const pemEnd = ["-----END", "RSA PRIVATE KEY-----"].join(" ");
+    const pemLeak = `leaked key:\n${pemBegin}\nMIIEowIBAAKCAQEAtokenBodyLine1\nSecondBodyLineSecretXYZ\n${pemEnd}\ntrailing`;
+    const scrubbedPem = redactQaText(pemLeak, 400);
+    expect(scrubbedPem).not.toContain("MIIEowIBAAKCAQEAtokenBodyLine1");
+    expect(scrubbedPem).not.toContain("SecondBodyLineSecretXYZ");
+    expect(scrubbedPem).toContain("[REDACTED:private-key-block]");
 
     const scrubbedRow = redactSensitiveObject({ id: 1, db_password: "plain-db-password", secret_token: "tok-999" }) as Record<
       string,
@@ -356,17 +450,24 @@ quality:
     expect(odcsFail?.repro.summary).not.toContain("bun run reconcile");
   });
 
-  test("7. CLI --allow-mutations fails closed without explicit --env and package.json declares MIT license + Bun >=1.3.0", async () => {
+  test("7. CLI --allow-mutations requires explicit CLI --env even if qa-target.yaml says local, and LICENSE is bundled in root & standalone skill", async () => {
     const repo = makeTempDir("sdd-qa-cli-mut-");
-    const codeNoEnv = await runQaCli(["run", "--root", repo, "--allow-mutations"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "qa-target.yaml"), "version: '1.0.0'\nenvironment: local\nallow_mutations: true\n", "utf8");
+    const codeNoEnv = await runQaCli(["run", "--root", repo, "--config", "qa-target.yaml", "--allow-mutations"], { cwd: repo });
     expect(codeNoEnv).toBe(1);
 
-    const codeWithEnv = await runQaCli(["run", "--root", repo, "--allow-mutations", "--env", "local"], { cwd: repo });
+    const codeWithEnv = await runQaCli(["run", "--root", repo, "--config", "qa-target.yaml", "--allow-mutations", "--env", "local"], {
+      cwd: repo,
+    });
     expect(codeWithEnv).toBe(0);
 
     const pkg = JSON.parse(fs.readFileSync(path.resolve(import.meta.dir, "../package.json"), "utf8"));
     expect(pkg.license).toBe("MIT");
     expect(pkg.engines?.bun).toBe(">=1.3.0");
-    expect(fs.existsSync(path.resolve(import.meta.dir, "../LICENSE"))).toBe(true);
+    const rootLicense = path.resolve(import.meta.dir, "../LICENSE");
+    const skillLicense = path.resolve(import.meta.dir, "../skills/standalone/black-box-qa/LICENSE");
+    expect(fs.existsSync(rootLicense)).toBe(true);
+    expect(fs.existsSync(skillLicense)).toBe(true);
+    expect(fs.readFileSync(skillLicense, "utf8")).toBe(fs.readFileSync(rootLicense, "utf8"));
   });
 });
