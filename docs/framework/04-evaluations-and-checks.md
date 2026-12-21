@@ -134,7 +134,7 @@ npx -y promptfoo@latest view
 |---|---|---:|
 | **Every `git commit` (Local Hook)** | `.git/hooks/pre-commit` (`gitleaks`-first secret scan) | `$0.00` |
 | **Every SDD Stage Transition** | Stage Gatekeeper (`check --stage <stage>`), SQL/DDL check, ODPS/ODCS validator, `PreToolUse` scope/gate hooks, frozen-node fence | `$0.00` |
-| **Every Push / Pull Request (`.github/workflows/ci.yml`)** | `bun run check:all` (`upstream:check` + `validate` + `compile:check` + `155` tests + `96` 5-tier evals), `bun run evals:report` (artifact upload), `bun run factory fuzz`, `bun run factory garden`, `gitleaks/gitleaks-action@v2` | `$0.00` |
+| **Every Push / Pull Request (`.github/workflows/ci.yml`)** | `bun run check:all` (`upstream:check` + `validate` + `compile:check` + `155` tests + `96` 5-tier evals), `bun run evals:report` (artifact upload), `bun run factory fuzz`, `bun run factory garden`, `gitleaks/gitleaks-action@v3` | `$0.00` |
 | **Release Cut / Morning Ops** | `bun run factory inbox`, `bun run factory fuzz`, `bun run reconcile`, `bun run report`, `bun run factory retro -- --emit-constraints` | `$0.00` |
 | **Subtractive Evolution (`evolve scout --critique` / `apply`, IMP-014)** | Deterministic critique dossier (`src/evolve-critique.ts`), protected safety invariant guard (refuses auto-apply on protected paths), **before & after** fixed verification profile (`full` \| `evolve` \| `evals` \| `compiler`), and anti-eval-shrinkage check | `$0.00` (guards) + Arena |
 | **On-Demand Model Benchmark (`workflow_dispatch`)** | `bun run evals:live` (`evals/promptfoo.yaml`) — run manually when evaluating a new model, prompt update, or skill revision | Live API |

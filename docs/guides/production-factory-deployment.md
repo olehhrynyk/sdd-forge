@@ -331,13 +331,13 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
       - name: Run deterministic SDD validation, upstream lock, drift check, tests & evals
         run: bun run check:all
       - name: Upload SDD audit & governance reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sdd-audit-${{ github.run_id }}
           path: |
@@ -353,7 +353,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: sdd-human-gates # Enforce GitHub Environment required reviewers (Data Stewards / Tech Leads)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: refs/pull/${{ github.event.issue.number }}/head
       - uses: oven-sh/setup-bun@v2

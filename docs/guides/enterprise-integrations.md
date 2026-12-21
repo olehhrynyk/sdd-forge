@@ -489,7 +489,7 @@ jobs:
       SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_RO_USER }}
       SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_RO_PASSWORD }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
       - run: bun run secrets:check
       - run: bun run factory doctor -- --driver claude-cli --reviewer-driver codex-cli

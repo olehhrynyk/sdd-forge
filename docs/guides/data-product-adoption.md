@@ -296,7 +296,7 @@ jobs:
   sdd-check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
       - name: Run full SDD validation, drift check, tests, and evals
         run: bun run check:all
