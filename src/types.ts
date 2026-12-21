@@ -1,3 +1,5 @@
+import type { SandboxConfig } from "./sandbox/runner.ts";
+
 export type GovernanceProfile = "strict" | "balanced" | "fast";
 export type GateMode = "human" | "auto" | "disabled";
 export type SyncMode = "canonical-primary" | "engine-primary";
@@ -353,6 +355,8 @@ export interface SddConfig {
     verify_fix_cycles?: number;
     /** Global cumulative fix-cycle circuit breaker across all stages & waves (default: 8) */
     max_total_fix_cycles?: number;
+    /** Opt-in container + egress-filtered worker sandbox (default: host; zero Docker required by default) */
+    sandbox?: SandboxConfig;
     /** Run an independent stage_reviewer after discovery, requirements, specification, planning, and each implementation wave */
     review_every_phase?: boolean;
     /** Stage 1 Q&A mode: "direct" (legacy single-shot) | "human" (pause for human answers) | "agent-then-human" (2nd agent answers -> Gate 2 human) */

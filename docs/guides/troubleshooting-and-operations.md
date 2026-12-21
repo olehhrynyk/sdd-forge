@@ -161,9 +161,14 @@ bun run factory inbox
 # 2. Zero-cost driver binary/flag & MCP handshake preflight
 bun run factory doctor
 
-# 3. Live read-only Factory Dashboard & Run Replay (or export a self-contained offline HTML snapshot)
+# 3. Live Factory Mission Control (read-only by default; pass --control for interactive Gate approvals & Run controls)
 bun run ui
+bun run ui -- --control --open
 bun run ui -- --export ./reports/factory-replay.html
+
+# 3b. Opt-in container + egress-filtered worker sandbox (zero Docker required by default)
+docker build -f assets/sandbox/Dockerfile.worker -t sdd-forge-worker:local .
+bun run factory run -- --sandbox docker            # or --sandbox podman; add --sandbox-runtime runsc on Linux with gVisor
 
 # 4. Detailed state machine, active in-flight workers & next deterministic action for the active product
 bun run factory status

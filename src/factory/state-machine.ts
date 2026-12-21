@@ -14,6 +14,44 @@ export function persistContext(rootDir: string, context: SddContext, contextRelP
   atomicWriteFileSync(fullPath, Bun.YAML.stringify(context, null, 2));
 }
 
+export const KNOWN_GATE_IDS = new Set([
+  "gate_1_discovery",
+  "gate_2_requirements",
+  "gate_3_spec",
+  "gate_4_plan",
+  "gate_5_review",
+  "gate_6_promote",
+]);
+
+export type GateDecisionErrorCode = "UNKNOWN_GATE" | "ARTIFACT_DRIFT" | "INVALID_REASON";
+
+export class GateDecisionError extends Error {
+  readonly code: GateDecisionErrorCode;
+  readonly expectedSha?: string;
+  readonly actualSha?: string;
+
+  constructor(
+    code: GateDecisionErrorCode,
+    message: string,
+    details?: { expectedSha?: string; actualSha?: string },
+  ) {
+    super(message);
+    this.name = "GateDecisionError";
+    this.code = code;
+    this.expectedSha = details?.expectedSha;
+    this.actualSha = details?.actualSha;
+  }
+}
+
+export interface GateDecisionOptions {
+  /** Compare-and-swap guard: if provided and current stage artifact SHA differs, throws `GateDecisionError("ARTIFACT_DRIFT")`. */
+  expectedArtifactSha?: string;
+  /** When true, rejects gate IDs outside `KNOWN_GATE_IDS` instead of creating arbitrary gate entries. */
+  strictKnownGate?: boolean;
+  /** Optional single approver role to sign (leaves other required approver roles untouched). */
+  role?: string;
+}
+
 function gateNeedsHumanPause(
   project: LoadedProject,
   gateId: string,
@@ -22,6 +60,14 @@ function gateNeedsHumanPause(
   const eff = effective[gateId];
   const currentStatus = project.context.gates[gateId]?.status ?? "pending";
 
+  // Explicit human rejection ALWAYS pauses progression regardless of auto/human mode
+  if (currentStatus === "rejected") {
+    return {
+      pause: true,
+      escalatedBy: [...(eff?.escalatedBy ?? []), "gate_rejected_by_human"],
+      requiredApprovers: eff?.requiredApprovers ?? [],
+    };
+  }
   if (!eff || eff.mode === "disabled") {
     return { pause: false, escalatedBy: [], requiredApprovers: [] };
   }
@@ -281,6 +327,7 @@ export function planNextFactoryAction(
 
 /**
  * Records a human gate approval in `.sdd/context.yaml` so `sdd factory resume` can advance.
+ * Supports compare-and-swap (`options.expectedArtifactSha`) to prevent approving drifted artifacts.
  */
 export function approveGate(
   rootDir: string,
@@ -288,28 +335,116 @@ export function approveGate(
   actor = "human-approver",
   notes = "Approved via sdd factory resume",
   initiativeId?: string,
+  options?: GateDecisionOptions,
 ): SddContext {
+  if (options?.strictKnownGate && !KNOWN_GATE_IDS.has(gateId)) {
+    throw new GateDecisionError("UNKNOWN_GATE", `Unknown gate '${gateId}'.`);
+  }
   const project = loadProject(rootDir, { initiativeId });
   const ctx = project.context;
   const now = new Date().toISOString();
+  const currentSha = computeStageArtifactSha(rootDir, project, gateId);
+
+  if (options?.expectedArtifactSha && options.expectedArtifactSha.trim() !== currentSha) {
+    throw new GateDecisionError(
+      "ARTIFACT_DRIFT",
+      `Artifact SHA drifted before approval for '${gateId}' (expected=${options.expectedArtifactSha}, actual=${currentSha}). Refresh and review updated diff before approving.`,
+      { expectedSha: options.expectedArtifactSha, actualSha: currentSha },
+    );
+  }
 
   if (!ctx.gates[gateId]) {
-    ctx.gates[gateId] = { mode: "human", status: "approved", escalated_by: null, approvers: [] };
+    ctx.gates[gateId] = { mode: "human", status: "pending", escalated_by: null, approvers: [] };
   }
-  ctx.gates[gateId].status = "approved";
-  ctx.gates[gateId].artifact_sha = computeStageArtifactSha(rootDir, project, gateId);
-  ctx.gates[gateId].invalidated_reason = null;
 
-  if (ctx.gates[gateId].approvers && ctx.gates[gateId].approvers!.length > 0) {
-    for (const a of ctx.gates[gateId].approvers!) {
-      a.status = "approved";
-      a.actor = a.actor ?? actor;
-      a.signed_at = a.signed_at ?? now;
-      a.notes = a.notes ?? notes;
+  if (options?.role) {
+    const role = options.role.trim();
+    ctx.gates[gateId].approvers = ctx.gates[gateId].approvers ?? [];
+    const existing = ctx.gates[gateId].approvers!.find((a) => a.role === role);
+    if (existing) {
+      existing.status = "approved";
+      existing.actor = actor;
+      existing.signed_at = now;
+      existing.notes = notes;
+    } else {
+      ctx.gates[gateId].approvers!.push({ role, actor, status: "approved", signed_at: now, notes });
     }
+    const allSigned = ctx.gates[gateId].approvers!.every((a) => a.status === "approved");
+    ctx.gates[gateId].status = allSigned ? "approved" : "pending";
   } else {
-    ctx.gates[gateId].approvers = [{ role: "approver", actor, status: "approved", signed_at: now, notes }];
+    ctx.gates[gateId].status = "approved";
+    if (ctx.gates[gateId].approvers && ctx.gates[gateId].approvers!.length > 0) {
+      for (const a of ctx.gates[gateId].approvers!) {
+        a.status = "approved";
+        a.actor = a.actor ?? actor;
+        a.signed_at = a.signed_at ?? now;
+        a.notes = a.notes ?? notes;
+      }
+    } else {
+      ctx.gates[gateId].approvers = [{ role: "approver", actor, status: "approved", signed_at: now, notes }];
+    }
   }
+
+  ctx.gates[gateId].artifact_sha = currentSha;
+  ctx.gates[gateId].invalidated_reason = null;
+  if (ctx.stage.status === "blocked") {
+    ctx.stage.status = "awaiting_gate";
+  }
+
+  persistContext(rootDir, ctx, resolveContextRelPath(initiativeId));
+  return ctx;
+}
+
+/**
+ * Records an explicit human gate rejection in `.sdd/context.yaml`, blocking progression
+ * until artifacts are updated and re-approved.
+ */
+export function rejectGate(
+  rootDir: string,
+  gateId: string,
+  actor = "human-approver",
+  reason = "",
+  initiativeId?: string,
+  options?: GateDecisionOptions,
+): SddContext {
+  if (options?.strictKnownGate && !KNOWN_GATE_IDS.has(gateId)) {
+    throw new GateDecisionError("UNKNOWN_GATE", `Unknown gate '${gateId}'.`);
+  }
+  const cleanReason = reason.trim();
+  if (!cleanReason) {
+    throw new GateDecisionError("INVALID_REASON", `Gate rejection for '${gateId}' requires a non-empty reason.`);
+  }
+  const project = loadProject(rootDir, { initiativeId });
+  const ctx = project.context;
+  const now = new Date().toISOString();
+  const currentSha = computeStageArtifactSha(rootDir, project, gateId);
+
+  if (options?.expectedArtifactSha && options.expectedArtifactSha.trim() !== currentSha) {
+    throw new GateDecisionError(
+      "ARTIFACT_DRIFT",
+      `Artifact SHA drifted before rejection for '${gateId}' (expected=${options.expectedArtifactSha}, actual=${currentSha}).`,
+      { expectedSha: options.expectedArtifactSha, actualSha: currentSha },
+    );
+  }
+
+  if (!ctx.gates[gateId]) {
+    ctx.gates[gateId] = { mode: "human", status: "rejected", escalated_by: null, approvers: [] };
+  }
+  ctx.gates[gateId].status = "rejected";
+  ctx.gates[gateId].artifact_sha = currentSha;
+  ctx.gates[gateId].invalidated_reason = `Rejected by ${actor}: ${cleanReason}`;
+  ctx.gates[gateId].approvers = ctx.gates[gateId].approvers ?? [];
+  const role = options?.role?.trim() || "approver";
+  const existing = ctx.gates[gateId].approvers!.find((a) => a.role === role);
+  if (existing) {
+    existing.status = "rejected";
+    existing.actor = actor;
+    existing.signed_at = now;
+    existing.notes = cleanReason;
+  } else {
+    ctx.gates[gateId].approvers!.push({ role, actor, status: "rejected", signed_at: now, notes: cleanReason });
+  }
+  ctx.stage.status = "blocked";
 
   persistContext(rootDir, ctx, resolveContextRelPath(initiativeId));
   return ctx;

@@ -166,6 +166,28 @@
         "max_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 10 },
         "verify_fix_cycles": { "type": "integer", "minimum": 0, "maximum": 5, "default": 2 },
         "max_total_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 },
+        "sandbox": {
+          "type": "object",
+          "description": "Opt-in container + egress-filtered sandbox wrapper for Factory workers and Playwright QA (default: host, zero Docker required).",
+          "properties": {
+            "mode": { "type": "string", "enum": ["host", "docker", "podman"], "default": "host" },
+            "runtime": { "type": "string", "enum": ["runc", "runsc"], "default": "runc" },
+            "image": { "type": "string" },
+            "playwright_image": { "type": "string" },
+            "network": {
+              "type": "object",
+              "properties": {
+                "mode": { "type": "string", "enum": ["none", "egress-proxy"], "default": "egress-proxy" },
+                "allow_domains": { "type": "array", "items": { "type": "string" } },
+                "allow_loopback_ports": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 65535 } }
+              }
+            },
+            "pass_env": { "type": "array", "items": { "type": "string" } },
+            "memory": { "type": "string" },
+            "cpus": { "type": "string" },
+            "pids_limit": { "type": "integer", "minimum": 32, "maximum": 2048 }
+          }
+        },
         "verifier_fallback_driver": { "type": "string", "enum": ["mock", "claude-cli", "codex-cli", "antigravity-cli", "openhands", "in-session"] },
         "skill_scout": {
           "type": "object",

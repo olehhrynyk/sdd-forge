@@ -142,6 +142,20 @@ bun run qa run -- --root /path/to/repo --config qa-target.yaml --env local --all
 - **Self-gitignored & bounded:** `<reportDir>/evidence/.gitignore` (`*`) is written automatically so `git add -A` never stages evidence; artifacts are capped at 50 MB each, 200 MB total, and the latest 5 runs. Repo `qa-target.yaml` keys `record_video` / `record_trace` are ignored with a `security_fence` notice.
 - **Privacy disclaimer:** Browser video (`.webm`) and trace screenshots contain raw pixels that cannot be mechanically redacted (`redaction: "unredactable-pixels"`). Use synthetic local test data only.
 
+### Opt-In Container + Egress-Filtered Sandbox (`--sandbox=docker|podman`)
+To isolate Playwright UI specs or Factory CLI workers from host credentials, `$HOME`, and arbitrary outbound networks (inspired by OpenBot's `agent-computer` with zero proprietary dependencies):
+
+```bash
+# Credential-free containerized Playwright QA (read-only repo mount, --cap-drop=ALL, single-port loopback egress proxy)
+bun run qa run -- --root /path/to/repo --config qa-target.yaml --env local --allow-external-runners --sandbox docker
+
+# Linux hosts with gVisor installed can harden further:
+bun run qa run -- --root /path/to/repo --config qa-target.yaml --env local --allow-external-runners --sandbox docker --sandbox-runtime runsc
+```
+
+- **Fail-closed:** If `--sandbox` or `--sandbox-runtime=runsc` is requested and unavailable (e.g., `runsc` on macOS Docker Desktop), execution fails explicitly rather than silently falling back to the host.
+- **DNS-rebinding-safe egress filter:** Host-side zero-dep Bun proxy resolves each allowlisted domain once, blocks cloud metadata (`169.254.0.0/16`, `fd00:ec2::254`), RFC1918 private networks, CGNAT, and unauthorized loopback ports, dials the exact validated IP, and logs every decision to `.sdd/audit/egress.jsonl`.
+
 ### SDD Factory Bounded Retry Loops & Automatic `STALLED` Replay
 In `.sdd/config.yaml`, `factory` enforces bounded retries across both implementation review fixes and Stage 6 `runtime_verify` repairs:
 - `factory.max_fix_cycles` (default `3`): per-stage review fix cap.

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { listMcpToolsSync, type McpServerSpec } from "../mcp-client.ts";
+import { probeSandboxCapabilities, type SandboxCapabilitiesReport } from "../sandbox/runner.ts";
 import type { FactoryDriverId, FactoryMcpPolicyConfig, LoadedProject } from "../types.ts";
 
 export type PreflightStatus = "PASS" | "WARN" | "FAIL";
@@ -45,6 +46,7 @@ export interface FactoryDoctorReport {
   durationMs: number;
   drivers: DriverPreflightCheck[];
   mcpServers: McpServerPreflightCheck[];
+  sandbox?: SandboxCapabilitiesReport;
   warnings: string[];
   failures: string[];
 }
@@ -509,6 +511,15 @@ export function runFactoryDoctor(
     mcpLister: opts?.mcpLister,
   });
 
+  const sandboxCfg = factoryCfg?.sandbox;
+  const sandbox =
+    sandboxCfg?.mode && sandboxCfg.mode !== "host"
+      ? probeSandboxCapabilities({
+          preferredEngine: sandboxCfg.mode,
+          image: sandboxCfg.image,
+        })
+      : undefined;
+
   const warnings: string[] = [];
   const failures: string[] = [];
   for (const d of drivers) {
@@ -519,6 +530,19 @@ export function runFactoryDoctor(
     if (m.status === "WARN") warnings.push(`[mcp:${m.server}] ${m.message}`);
     if (m.status === "FAIL") failures.push(`[mcp:${m.server}] ${m.message}`);
   }
+  if (sandbox && sandboxCfg?.mode && sandboxCfg.mode !== "host") {
+    if (!sandbox.available) {
+      failures.push(
+        `[sandbox:${sandboxCfg.mode}] Configured container sandbox '${sandboxCfg.mode}' is unavailable (${sandbox.warnings.join("; ") || "engine not running"}).`,
+      );
+    }
+    if (sandboxCfg.runtime === "runsc" && !sandbox.runscAvailable) {
+      failures.push(`[sandbox:runsc] Configured gVisor runtime 'runsc' is unavailable (${sandbox.runscNote}).`);
+    }
+    for (const sw of sandbox.warnings) {
+      warnings.push(`[sandbox] ${sw}`);
+    }
+  }
 
   return {
     ok: failures.length === 0,
@@ -526,6 +550,7 @@ export function runFactoryDoctor(
     durationMs: Math.round(performance.now() - start),
     drivers,
     mcpServers,
+    ...(sandbox ? { sandbox } : {}),
     warnings,
     failures,
   };
@@ -554,6 +579,13 @@ export function formatFactoryDoctorReport(report: FactoryDoctorReport): string {
         lines.push(`         Fix: ${m.remediation}`);
       }
     }
+  }
+  if (report.sandbox) {
+    lines.push("", "Sandbox:");
+    lines.push(
+      `  [${report.sandbox.available ? "PASS" : "FAIL"}] engine=${report.sandbox.engine} (${report.sandbox.version ?? "unavailable"}, platform=${report.sandbox.platform}, rootless=${String(report.sandbox.rootless ?? false)})`,
+    );
+    lines.push(`  [INFO] gVisor (runsc): ${report.sandbox.runscNote}`);
   }
   return lines.join("\n");
 }

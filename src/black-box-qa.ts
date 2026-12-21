@@ -2,6 +2,12 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { buildMinimalSubprocessEnv, callMcpToolSync, type McpServerSpec } from "./mcp-client.ts";
+import {
+  forceRemoveSandboxContainer,
+  prepareContainerSandboxInvocation,
+  type SandboxEngineMode,
+  type SandboxRuntimeMode,
+} from "./sandbox/runner.ts";
 import { runAiQaSurface, type QaAiConfig } from "./qa-ai.ts";
 import {
   createEvidenceQuotaState,
@@ -147,6 +153,12 @@ export interface QaRunOptions {
   recordVideo?: boolean;
   /** Operator-only CLI opt-in: record Playwright trace + redacted replay evidence on verified 2/2 bugs (requires explicitEnvironment: local|disposable). */
   recordTrace?: boolean;
+  /** Operator-only CLI `--sandbox <host|docker|podman>` opt-in for container-isolated Playwright execution. */
+  sandboxMode?: SandboxEngineMode;
+  /** Operator-only CLI `--sandbox-runtime <runc|runsc>` (gVisor on Linux). */
+  sandboxRuntime?: SandboxRuntimeMode;
+  /** Optional digest-pinned Playwright container image override. */
+  sandboxImage?: string;
   /** Operator-only CLI `--dsn-env <VAR>` authorization for Postgres/MySQL connections (repo config cannot self-select ambient DB env vars). */
   dsnEnv?: string;
   /** Operator-supplied `--env` value (required alongside `allowMutations`). */
@@ -1855,7 +1867,8 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
 
       // Optional external tool: Playwright CLI (fail-closed executable runner: requires opt-in + local/disposable + path confinement + minimal env)
       if (uiCfg.playwright_spec) {
-        const pwBin = probe("playwright");
+        const usePlaywrightSandbox = options.sandboxMode === "docker" || options.sandboxMode === "podman";
+        const pwBin = usePlaywrightSandbox ? "playwright" : probe("playwright");
         const specConfined = resolveConfinedRepoPath(absRoot, uiCfg.playwright_spec, "surfaces.ui.playwright_spec");
         if (!specConfined.ok) {
           rawFindings.push({
@@ -1898,19 +1911,79 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
                 recordVideo,
               });
             }
-            const proc = Bun.spawnSync(cmd, {
-              cwd: absRoot,
-              env: buildMinimalSubprocessEnv({
-                QA_BASE_URL: uiBaseCheck.url.toString(),
-                QA_ALLOWED_HOSTS: [
-                  ...new Set(["127.0.0.1", "localhost", "::1", ...(options.allowNonLocal ? allowHosts : [])]),
-                ].join(","),
-                QA_ALLOW_MUTATIONS: allowMutations ? "true" : "false",
-              }),
-              stdout: "pipe",
-              stderr: "pipe",
-              timeout: Math.min(45_000, budgets.maxDurationMs),
-            });
+            const qaBaseEnv = {
+              QA_BASE_URL: uiBaseCheck.url.toString(),
+              QA_ALLOWED_HOSTS: [
+                ...new Set(["127.0.0.1", "localhost", "::1", ...(options.allowNonLocal ? allowHosts : [])]),
+              ].join(","),
+              QA_ALLOW_MUTATIONS: allowMutations ? "true" : "false",
+            };
+
+            let proc: ReturnType<typeof Bun.spawnSync>;
+            if (usePlaywrightSandbox) {
+              const targetPort = uiBaseCheck.url.port
+                ? Number(uiBaseCheck.url.port)
+                : uiBaseCheck.url.protocol === "https:"
+                  ? 443
+                  : 80;
+              const relSpec = path.relative(absRoot, specConfined.absPath).replaceAll("\\", "/");
+              const containerSpec = `/work/${relSpec}`;
+              const containerCmd = [
+                "npx",
+                "--no-install",
+                "playwright",
+                "test",
+                containerSpec,
+                "--reporter=line",
+                "--retries=0",
+                ...(runPendingDir
+                  ? ["--output=/tmp/pw-out", ...(recordTrace || recordVideo ? ["--trace=retain-on-failure"] : [])]
+                  : []),
+              ];
+              if (runPendingDir) fs.mkdirSync(runPendingDir, { recursive: true });
+              const hostAlias = options.sandboxMode === "podman" ? "host.containers.internal" : "host.docker.internal";
+              const containerBaseUrl = isLoopbackHostname(uiBaseCheck.url.hostname)
+                ? uiBaseCheck.url.toString().replace(uiBaseCheck.url.hostname, hostAlias)
+                : uiBaseCheck.url.toString();
+              const sbx = await prepareContainerSandboxInvocation({
+                engine: options.sandboxMode as "docker" | "podman",
+                runtime: options.sandboxRuntime,
+                provider: "playwright",
+                image: options.sandboxImage,
+                workDir: absRoot,
+                workDirReadOnly: true,
+                extraMounts: runPendingDir
+                  ? [{ hostPath: runPendingDir, containerPath: "/tmp/pw-out", readOnly: false }]
+                  : [],
+                allowLoopbackPorts: isLoopbackHostname(uiBaseCheck.url.hostname) ? [targetPort] : [],
+                allowDomains: options.allowNonLocal ? allowHosts : [],
+                commandArgs: containerCmd,
+                extraEnv: { ...qaBaseEnv, QA_BASE_URL: containerBaseUrl },
+                auditLogPath: resolvedReportRootAbs ? path.join(resolvedReportRootAbs, "egress.jsonl") : undefined,
+              });
+              try {
+                proc = Bun.spawnSync(sbx.args, {
+                  cwd: absRoot,
+                  env: buildMinimalSubprocessEnv(),
+                  stdout: "pipe",
+                  stderr: "pipe",
+                  timeout: Math.min(60_000, budgets.maxDurationMs),
+                });
+                if (proc.exitCode !== 0 && proc.signalCode) {
+                  forceRemoveSandboxContainer(sbx.engine, sbx.containerName);
+                }
+              } finally {
+                await sbx.cleanup();
+              }
+            } else {
+              proc = Bun.spawnSync(cmd, {
+                cwd: absRoot,
+                env: buildMinimalSubprocessEnv(qaBaseEnv),
+                stdout: "pipe",
+                stderr: "pipe",
+                timeout: Math.min(45_000, budgets.maxDurationMs),
+              });
+            }
             if (proc.exitCode === 0) {
               if (runPendingDir && fs.existsSync(runPendingDir)) {
                 fs.rmSync(runPendingDir, { recursive: true, force: true });

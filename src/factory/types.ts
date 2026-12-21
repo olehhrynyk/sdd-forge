@@ -1,3 +1,4 @@
+import type { SandboxConfig } from "../sandbox/runner.ts";
 import type { AutonomyRung, FactoryDriverId, FactoryMcpPolicyConfig, PullRequestRecord, SddTask } from "../types.ts";
 
 export interface OpenQuestionRef {
@@ -51,6 +52,8 @@ export interface WorkerBrief {
   preserveVerified?: string[];
   /** Previously tried approaches that were rejected for this scope (prevents repeating dead ends) */
   rejectedApproaches?: Array<{ cycle: number; approach: string; rejection_reason: string }>;
+  /** Opt-in container + egress-filtered worker sandbox configuration (default: host) */
+  sandbox?: SandboxConfig;
 }
 
 export interface TokenUsage {

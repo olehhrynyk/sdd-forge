@@ -9,6 +9,14 @@ export interface WatchedSubprocessOptions {
   timeoutMs: number;
   label: string;
   env?: Record<string, string | undefined>;
+  /**
+   * When true (default), builds a minimal allowlisted subprocess environment instead of
+   * leaking unrelated host secrets (`AWS_*`, `DATABASE_URL`, etc.) from `process.env`.
+   * Set `minimalEnv: false` only when full host environment inheritance is explicitly required.
+   */
+  minimalEnv?: boolean;
+  /** Additional ambient `process.env` variable names explicitly forwarded when `minimalEnv` is active. */
+  passEnv?: string[];
   /** Opt-in activity-aware silence timeout in ms (0 or omitted disables silence kills while keeping SIGKILL + bounded drain). */
   silenceTimeoutMs?: number;
   /** Grace window in ms between SIGTERM and SIGKILL escalation (default: 3000ms). */
@@ -27,6 +35,100 @@ export interface WatchedSubprocessOptions {
   onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void;
   /** Minimum interval in ms between `onActivity` callback invocations (default: 1500ms). */
   activityCallbackIntervalMs?: number;
+  /** Optional callback invoked immediately after spawn with child PID. */
+  onSpawn?: (pid: number) => void;
+  /** Optional cleanup hook invoked on timeout/termination (e.g., `docker rm -f <cid>`). */
+  onTerminate?: () => void;
+}
+
+const SAFE_WORKER_EXACT_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TERM",
+  "COLORTERM",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_STATE_HOME",
+  "XDG_RUNTIME_DIR",
+  "BUN_INSTALL",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "CI",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  // Explicit LLM / agent provider credentials & runtime controls
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_BASE_URL",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+  "CODEX_HOME",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_CLOUD_PROJECT",
+  "OPENHANDS_API_KEY",
+  "OPENHANDS_BASE_URL",
+  "OPENHANDS_SERVER_URL",
+]);
+
+const SAFE_WORKER_ENV_PREFIXES = ["SDD_", "CLAUDE_", "CODEX_", "ANTIGRAVITY_", "OPENHANDS_"];
+
+/**
+ * Builds an allowlisted worker subprocess environment so unrelated host secrets
+ * (`AWS_SECRET_ACCESS_KEY`, `DATABASE_URL`, `STRIPE_SECRET_KEY`, `GH_TOKEN`, etc.)
+ * are never inherited automatically by spawned agent CLI workers.
+ */
+export function buildWorkerSubprocessEnv(
+  explicitOverrides?: Record<string, string | undefined>,
+  passEnv: string[] = [],
+  sourceEnv: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+  const allowedExtra = new Set(passEnv.map((k) => k.trim()).filter(Boolean));
+  const out: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(sourceEnv)) {
+    if (v === undefined) continue;
+    if (
+      SAFE_WORKER_EXACT_ENV_KEYS.has(k) ||
+      allowedExtra.has(k) ||
+      SAFE_WORKER_ENV_PREFIXES.some((p) => k.startsWith(p))
+    ) {
+      out[k] = v;
+    }
+  }
+  if (explicitOverrides) {
+    for (const [k, v] of Object.entries(explicitOverrides)) {
+      if (v === undefined) {
+        delete out[k];
+      } else {
+        out[k] = v;
+      }
+    }
+  }
+  return out;
 }
 
 export interface WatchedSubprocessResult {
@@ -150,11 +252,20 @@ export async function runWatchedSubprocess(
     heartbeatFile = "";
   }
 
-  const childEnv: Record<string, string | undefined> = {
-    ...process.env,
-    ...(options.env ?? {}),
-    ...(heartbeatFile ? { SDD_ACTIVITY_FILE: heartbeatFile } : {}),
-  };
+  const useMinimalEnv = options.minimalEnv !== false;
+  const childEnv: Record<string, string | undefined> = useMinimalEnv
+    ? buildWorkerSubprocessEnv(
+        {
+          ...(options.env ?? {}),
+          ...(heartbeatFile ? { SDD_ACTIVITY_FILE: heartbeatFile } : {}),
+        },
+        options.passEnv ?? [],
+      )
+    : {
+        ...process.env,
+        ...(options.env ?? {}),
+        ...(heartbeatFile ? { SDD_ACTIVITY_FILE: heartbeatFile } : {}),
+      };
 
   let lastActivityMs = start;
   let lastSeenHbMtime = initialHbMtime;
@@ -183,28 +294,47 @@ export async function runWatchedSubprocess(
     stdout: "pipe",
     stderr: "pipe",
   });
+  if (typeof proc.pid === "number") {
+    try {
+      options.onSpawn?.(proc.pid);
+    } catch {
+      // Ignore spawn callback errors
+    }
+  }
 
   let timedOut = false;
   let timeoutKind: WatchdogTimeoutKind | undefined;
   let killEscalation: ReturnType<typeof setTimeout> | undefined;
   let terminated = false;
 
+  const signalProcessTree = (sig: "SIGTERM" | "SIGKILL") => {
+    if (process.platform !== "win32" && typeof proc.pid === "number" && proc.pid > 1) {
+      try {
+        process.kill(-proc.pid, sig);
+      } catch {
+        // Not a separate process group leader; fall back to direct child signal
+      }
+    }
+    try {
+      proc.kill(sig);
+    } catch {
+      // Already exited
+    }
+  };
+
   const triggerTerminate = (kind: WatchdogTimeoutKind) => {
     if (terminated) return;
     terminated = true;
     timedOut = true;
     timeoutKind = kind;
+    signalProcessTree("SIGTERM");
     try {
-      proc.kill("SIGTERM");
+      options.onTerminate?.();
     } catch {
-      // Already exited
+      // Ignore terminate hook errors
     }
     killEscalation = setTimeout(() => {
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // Already exited
-      }
+      signalProcessTree("SIGKILL");
     }, killGraceMs);
   };
 

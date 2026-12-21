@@ -1,21 +1,21 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: b2c298b8921b84c2681b577fd0547cb9c10a3699a463b183f07dd3b4455399db
-// body-sha256: 0915da041ce53d99952d0a431ae70d87d86bab0c0d53beeb029af4b15ed9b8d9
+// source-sha256: 558e94f8671c448d6933b670eca6fe5d86152114f4ea359405566cffd6221eb8
+// body-sha256: 439212a949286e284ce514e79c40fd26833e35fb1dea36dee478419993cde19d
 // bun-version: 1.3.14
 // @bun
 
 // src/qa-cli.ts
 import { Database as Database3 } from "bun:sqlite";
-import fs7 from "fs";
-import os from "os";
-import path7 from "path";
+import fs9 from "fs";
+import os2 from "os";
+import path10 from "path";
 
 // src/black-box-qa.ts
 import { Database as Database2 } from "bun:sqlite";
-import fs6 from "fs";
-import path6 from "path";
+import fs8 from "fs";
+import path9 from "path";
 
 // src/mcp-client.ts
 function parseJsonRpcMessages(buffer) {
@@ -151,18 +151,669 @@ function callMcpToolSync(spec, toolName, toolArgs = {}) {
   };
 }
 
-// src/qa-ai.ts
-import crypto2 from "crypto";
-import fs3 from "fs";
+// src/sandbox/runner.ts
+import crypto from "crypto";
 import path3 from "path";
 
-// src/qa-findings.ts
-import crypto from "crypto";
+// src/sandbox/credentials.ts
 import fs from "fs";
+import os from "os";
+import path from "path";
+var PROVIDER_ENV_ALLOWLIST = {
+  playwright: [],
+  claude: ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"],
+  codex: ["OPENAI_API_KEY", "OPENAI_BASE_URL"],
+  antigravity: ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT"],
+  generic: []
+};
+function prepareSandboxCredentials(provider, opts) {
+  const sourceEnv = opts?.sourceEnv ?? process.env;
+  const env = {};
+  const mounts = [];
+  const warnings = [];
+  const tempDirs = [];
+  if (provider === "playwright") {
+    return { env, mounts, warnings, cleanup: () => {} };
+  }
+  const allowedNames = new Set([
+    ...PROVIDER_ENV_ALLOWLIST[provider] ?? [],
+    ...(opts?.passEnv ?? []).map((k) => k.trim()).filter(Boolean)
+  ]);
+  for (const key of allowedNames) {
+    const val = sourceEnv[key];
+    if (typeof val === "string" && val.length > 0) {
+      env[key] = val;
+    }
+  }
+  if (provider === "codex" && opts?.allowFileAuth && !env.OPENAI_API_KEY) {
+    const hostAuth = path.join(sourceEnv.CODEX_HOME || path.join(os.homedir(), ".codex"), "auth.json");
+    if (fs.existsSync(hostAuth)) {
+      try {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-sbx-auth-"));
+        fs.chmodSync(tmpDir, 448);
+        const dest = path.join(tmpDir, "auth.json");
+        fs.copyFileSync(hostAuth, dest);
+        fs.chmodSync(dest, 256);
+        tempDirs.push(tmpDir);
+        mounts.push({ hostPath: tmpDir, containerPath: "/home/sdd/.codex", readOnly: true });
+        env.CODEX_HOME = "/home/sdd/.codex";
+      } catch (err) {
+        warnings.push(`Could not stage Codex auth.json: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+  if (Object.keys(env).length === 0 && mounts.length === 0 && provider !== "generic") {
+    warnings.push(`No API-key environment variable found for sandboxed '${provider}' worker (expected one of: ${PROVIDER_ENV_ALLOWLIST[provider].join(", ")}). OS Keychain / interactive browser OAuth sessions cannot be mounted inside containers.`);
+  }
+  const cleanup = () => {
+    for (const dir of tempDirs) {
+      try {
+        for (const f of fs.readdirSync(dir)) {
+          const full = path.join(dir, f);
+          try {
+            fs.chmodSync(full, 384);
+            fs.writeFileSync(full, "", "utf8");
+          } catch {}
+        }
+      } catch {}
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {}
+    }
+  };
+  return { env, mounts, warnings, cleanup };
+}
+
+// src/sandbox/egress-proxy.ts
+import fs2 from "fs";
+import net2 from "net";
 import path2 from "path";
 
+// src/sandbox/net-policy.ts
+import dns from "dns/promises";
+import net from "net";
+var DEFAULT_LLM_ALLOW_DOMAINS = [
+  "api.anthropic.com",
+  "api.openai.com",
+  "generativelanguage.googleapis.com"
+];
+function parseIpv4Octets(ip) {
+  const parts = ip.split(".");
+  if (parts.length !== 4)
+    return null;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255))
+    return null;
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+function normalizeIpv4Mapped(rawIp) {
+  const lower = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (lower.startsWith("::ffff:")) {
+    const tail = lower.slice("::ffff:".length);
+    if (net.isIP(tail) === 4)
+      return tail;
+  }
+  return lower;
+}
+function classifyBlockedEgressIp(rawIp, opts) {
+  const ip = normalizeIpv4Mapped(rawIp);
+  const ipVer = net.isIP(ip);
+  if (ipVer === 0)
+    return `Unparseable IP '${rawIp}'`;
+  if (ipVer === 4) {
+    const oct = parseIpv4Octets(ip);
+    if (!oct)
+      return `Invalid IPv4 '${ip}'`;
+    const [a, b] = oct;
+    if (a === 169 && b === 254)
+      return `Blocked cloud metadata / link-local IPv4 (${ip})`;
+    if (a === 127) {
+      return opts?.allowLoopback ? null : `Blocked loopback IPv4 (${ip})`;
+    }
+    if (a === 0)
+      return `Blocked unspecified IPv4 (${ip})`;
+    if (a === 10)
+      return `Blocked RFC1918 private IPv4 (${ip})`;
+    if (a === 172 && b >= 16 && b <= 31)
+      return `Blocked RFC1918 private IPv4 (${ip})`;
+    if (a === 192 && b === 168)
+      return `Blocked RFC1918 private IPv4 (${ip})`;
+    if (a === 100 && b >= 64 && b <= 127)
+      return `Blocked CGNAT shared IPv4 (${ip})`;
+    if (a >= 224)
+      return `Blocked multicast/reserved IPv4 (${ip})`;
+    return null;
+  }
+  const stripped = ip.split("%")[0];
+  if (stripped === "::1" || stripped === "0:0:0:0:0:0:0:1") {
+    return opts?.allowLoopback ? null : `Blocked loopback IPv6 (${ip})`;
+  }
+  if (stripped === "::" || stripped === "0:0:0:0:0:0:0:0") {
+    return `Blocked unspecified IPv6 (${ip})`;
+  }
+  if (stripped === "fd00:ec2::254") {
+    return `Blocked AWS IPv6 metadata endpoint (${ip})`;
+  }
+  const firstHextet = stripped.split(":")[0] ?? "";
+  if (/^fe[89ab]/i.test(firstHextet))
+    return `Blocked link-local IPv6 (${ip})`;
+  if (/^f[cd]/i.test(firstHextet))
+    return `Blocked unique-local private IPv6 (${ip})`;
+  if (/^ff/i.test(firstHextet))
+    return `Blocked multicast IPv6 (${ip})`;
+  return null;
+}
+function isDomainAllowed(hostname, allowDomains) {
+  const host = hostname.trim().toLowerCase().replace(/\.$/, "");
+  if (!host || host.includes("/") || host.includes("\\") || host.includes("@") || host.includes(" ")) {
+    return false;
+  }
+  for (const rawRule of allowDomains) {
+    const rule = rawRule.trim().toLowerCase().replace(/\.$/, "");
+    if (!rule)
+      continue;
+    if (rule.startsWith("*.")) {
+      const suffix = rule.slice(1);
+      if (host.endsWith(suffix) && host.length > suffix.length)
+        return true;
+    } else if (rule.startsWith(".")) {
+      if (host.endsWith(rule) && host.length > rule.length)
+        return true;
+    } else if (host === rule) {
+      return true;
+    }
+  }
+  return false;
+}
+async function resolveAndValidateEgressTarget(rawHost, port, policy) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { ok: false, reason: `Invalid target port '${port}'` };
+  }
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host)
+    return { ok: false, reason: "Empty target hostname" };
+  const allowedLoopbackPorts = new Set((policy.allowLoopbackPorts ?? []).filter((p) => Number.isInteger(p) && p > 0));
+  const isLoopbackAlias = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "host.docker.internal" || host === "host.containers.internal";
+  if (isLoopbackAlias) {
+    if (allowedLoopbackPorts.has(port)) {
+      return { ok: true, hostname: host, dialIp: "127.0.0.1", port, isLoopbackQa: true };
+    }
+    return {
+      ok: false,
+      reason: `Loopback target ${host}:${port} is not in allowLoopbackPorts [${[...allowedLoopbackPorts].join(", ")}]`
+    };
+  }
+  if (net.isIP(host) !== 0) {
+    const ipBlock = classifyBlockedEgressIp(host, { allowLoopback: false });
+    if (ipBlock)
+      return { ok: false, reason: ipBlock };
+    if (!isDomainAllowed(host, policy.allowDomains)) {
+      return { ok: false, reason: `Raw IP target '${host}' is not in allowDomains` };
+    }
+    return { ok: true, hostname: host, dialIp: host, port, isLoopbackQa: false };
+  }
+  if (!isDomainAllowed(host, policy.allowDomains)) {
+    return { ok: false, reason: `Domain '${host}' is not in allowDomains` };
+  }
+  let resolved;
+  try {
+    resolved = policy.lookupAll ? await policy.lookupAll(host) : await dns.lookup(host, { all: true, verbatim: true });
+  } catch (err) {
+    return { ok: false, reason: `DNS resolution failed for '${host}': ${err instanceof Error ? err.message : String(err)}` };
+  }
+  if (!resolved || resolved.length === 0) {
+    return { ok: false, reason: `DNS returned no addresses for '${host}'` };
+  }
+  for (const rec of resolved) {
+    const blockReason = classifyBlockedEgressIp(rec.address, { allowLoopback: false });
+    if (blockReason) {
+      return { ok: false, reason: `${blockReason} (resolved from '${host}')` };
+    }
+  }
+  return {
+    ok: true,
+    hostname: host,
+    dialIp: resolved[0].address,
+    port,
+    isLoopbackQa: false
+  };
+}
+
+// src/sandbox/egress-proxy.ts
+var MAX_HEADER_BYTES = 16 * 1024;
+function writeAudit(auditLogPath, record) {
+  if (!auditLogPath)
+    return;
+  try {
+    fs2.mkdirSync(path2.dirname(auditLogPath), { recursive: true });
+    fs2.appendFileSync(auditLogPath, JSON.stringify({ timestamp: new Date().toISOString(), ...record }) + `
+`, "utf8");
+  } catch {}
+}
+function parseAuthority(authority, defaultPort) {
+  const trimmed = authority.trim();
+  if (!trimmed)
+    return null;
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx === -1)
+      return null;
+    const host2 = trimmed.slice(1, closeIdx);
+    const rest = trimmed.slice(closeIdx + 1);
+    if (!rest)
+      return { host: host2, port: defaultPort };
+    if (!rest.startsWith(":"))
+      return null;
+    const port2 = Number(rest.slice(1));
+    return Number.isInteger(port2) ? { host: host2, port: port2 } : null;
+  }
+  const colonIdx = trimmed.lastIndexOf(":");
+  if (colonIdx === -1)
+    return { host: trimmed, port: defaultPort };
+  const host = trimmed.slice(0, colonIdx);
+  const port = Number(trimmed.slice(colonIdx + 1));
+  return host && Number.isInteger(port) ? { host, port } : null;
+}
+function sendHttpError(socket, status, label, message) {
+  if (socket.destroyed)
+    return;
+  const body = JSON.stringify({ error: message });
+  const resp = `HTTP/1.1 ${status} ${label}\r
+` + `Content-Type: application/json\r
+` + `Content-Length: ${Buffer.byteLength(body, "utf8")}\r
+` + `Connection: close\r
+\r
+${body}`;
+  try {
+    socket.end(resp);
+  } catch {
+    socket.destroy();
+  }
+}
+async function startEgressProxy(options) {
+  const listenHost = options.listenHost ?? "127.0.0.1";
+  const listenPort = options.listenPort ?? 0;
+  const connectTimeoutMs = Math.max(500, options.connectTimeoutMs ?? 1e4);
+  const stats = { allowed: 0, denied: 0 };
+  const activeSockets = new Set;
+  const server = net2.createServer((client) => {
+    activeSockets.add(client);
+    client.on("close", () => activeSockets.delete(client));
+    client.on("error", () => client.destroy());
+    let headBuf = Buffer.alloc(0);
+    let handled = false;
+    const onData = (chunk) => {
+      if (handled)
+        return;
+      headBuf = Buffer.concat([headBuf, chunk]);
+      if (headBuf.byteLength > MAX_HEADER_BYTES) {
+        handled = true;
+        client.off("data", onData);
+        stats.denied++;
+        stats.lastDeniedReason = "Proxy request header exceeded 16 KB limit";
+        sendHttpError(client, 431, "Request Header Fields Too Large", stats.lastDeniedReason);
+        return;
+      }
+      const sepIdx = headBuf.indexOf(`\r
+\r
+`);
+      if (sepIdx === -1)
+        return;
+      handled = true;
+      client.off("data", onData);
+      const headerText = headBuf.subarray(0, sepIdx).toString("utf8");
+      const remainder = headBuf.subarray(sepIdx + 4);
+      const lines = headerText.split(`\r
+`);
+      const reqLine = lines[0] ?? "";
+      const parts = reqLine.split(" ");
+      if (parts.length < 3) {
+        stats.denied++;
+        stats.lastDeniedReason = "Malformed HTTP proxy request line";
+        sendHttpError(client, 400, "Bad Request", stats.lastDeniedReason);
+        return;
+      }
+      const [method, target, version] = parts;
+      (async () => {
+        if (method.toUpperCase() === "CONNECT") {
+          const auth = parseAuthority(target, 443);
+          if (!auth) {
+            stats.denied++;
+            stats.lastDeniedReason = `Malformed CONNECT authority '${target}'`;
+            sendHttpError(client, 400, "Bad Request", stats.lastDeniedReason);
+            return;
+          }
+          const verdict2 = await resolveAndValidateEgressTarget(auth.host, auth.port, options.policy);
+          if (!verdict2.ok) {
+            stats.denied++;
+            stats.lastDeniedReason = verdict2.reason;
+            writeAudit(options.auditLogPath, {
+              decision: "DENY",
+              method: "CONNECT",
+              host: auth.host,
+              port: auth.port,
+              reason: verdict2.reason
+            });
+            sendHttpError(client, 403, "Forbidden", verdict2.reason);
+            return;
+          }
+          stats.allowed++;
+          writeAudit(options.auditLogPath, {
+            decision: "ALLOW",
+            method: "CONNECT",
+            host: verdict2.hostname,
+            dialIp: verdict2.dialIp,
+            port: verdict2.port
+          });
+          const upstream2 = net2.connect({ host: verdict2.dialIp, port: verdict2.port });
+          upstream2.setTimeout(connectTimeoutMs, () => {
+            upstream2.destroy();
+            sendHttpError(client, 504, "Gateway Timeout", "Upstream connect timed out");
+          });
+          upstream2.once("connect", () => {
+            upstream2.setTimeout(0);
+            if (client.destroyed) {
+              upstream2.destroy();
+              return;
+            }
+            client.write(`HTTP/1.1 200 Connection Established\r
+\r
+`);
+            if (remainder.byteLength > 0)
+              upstream2.write(remainder);
+            client.pipe(upstream2);
+            upstream2.pipe(client);
+          });
+          upstream2.on("error", (err) => {
+            sendHttpError(client, 502, "Bad Gateway", err.message);
+            client.destroy();
+          });
+          client.on("close", () => upstream2.destroy());
+          return;
+        }
+        let parsedUrl;
+        try {
+          parsedUrl = new URL(target);
+        } catch {
+          stats.denied++;
+          stats.lastDeniedReason = `Expected absolute URL in proxy request, got '${target}'`;
+          sendHttpError(client, 400, "Bad Request", stats.lastDeniedReason);
+          return;
+        }
+        if (parsedUrl.protocol !== "http:") {
+          stats.denied++;
+          stats.lastDeniedReason = `Unsupported proxy scheme '${parsedUrl.protocol}' (use CONNECT for HTTPS)`;
+          sendHttpError(client, 403, "Forbidden", stats.lastDeniedReason);
+          return;
+        }
+        const port = parsedUrl.port ? Number(parsedUrl.port) : 80;
+        const verdict = await resolveAndValidateEgressTarget(parsedUrl.hostname, port, options.policy);
+        if (!verdict.ok) {
+          stats.denied++;
+          stats.lastDeniedReason = verdict.reason;
+          writeAudit(options.auditLogPath, {
+            decision: "DENY",
+            method: method.toUpperCase(),
+            host: parsedUrl.hostname,
+            port,
+            reason: verdict.reason
+          });
+          sendHttpError(client, 403, "Forbidden", verdict.reason);
+          return;
+        }
+        stats.allowed++;
+        writeAudit(options.auditLogPath, {
+          decision: "ALLOW",
+          method: method.toUpperCase(),
+          host: verdict.hostname,
+          dialIp: verdict.dialIp,
+          port: verdict.port
+        });
+        const pathAndQuery = `${parsedUrl.pathname || "/"}${parsedUrl.search || ""}`;
+        const filteredHeaders = lines.slice(1).filter((l) => !/^proxy-connection:/i.test(l) && !/^proxy-authorization:/i.test(l));
+        const forwardHead = `${method} ${pathAndQuery} ${version}\r
+${filteredHeaders.join(`\r
+`)}\r
+\r
+`;
+        const upstream = net2.connect({ host: verdict.dialIp, port: verdict.port });
+        upstream.setTimeout(connectTimeoutMs, () => {
+          upstream.destroy();
+          sendHttpError(client, 504, "Gateway Timeout", "Upstream connect timed out");
+        });
+        upstream.once("connect", () => {
+          upstream.setTimeout(0);
+          if (client.destroyed) {
+            upstream.destroy();
+            return;
+          }
+          upstream.write(forwardHead);
+          if (remainder.byteLength > 0)
+            upstream.write(remainder);
+          client.pipe(upstream);
+          upstream.pipe(client);
+        });
+        upstream.on("error", (err) => {
+          sendHttpError(client, 502, "Bad Gateway", err.message);
+          client.destroy();
+        });
+        client.on("close", () => upstream.destroy());
+      })();
+    };
+    client.on("data", onData);
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(listenPort, listenHost, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  const addr = server.address();
+  const boundPort = typeof addr === "object" && addr ? addr.port : listenPort;
+  const boundHost = typeof addr === "object" && addr ? addr.address : listenHost;
+  return {
+    host: boundHost,
+    port: boundPort,
+    proxyUrl: `http://${boundHost}:${boundPort}`,
+    stats,
+    stop: async () => {
+      for (const s of activeSockets) {
+        try {
+          s.destroy();
+        } catch {}
+      }
+      activeSockets.clear();
+      await new Promise((resolve) => server.close(() => resolve()));
+    }
+  };
+}
+
+// src/sandbox/runner.ts
+class SandboxUnavailableError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "SandboxUnavailableError";
+  }
+}
+var DEFAULT_WORKER_IMAGE = "sdd-forge-worker:local";
+var DEFAULT_PLAYWRIGHT_IMAGE = "mcr.microsoft.com/playwright:v1.52.0-noble";
+var defaultSyncProbe = (cmd) => {
+  try {
+    const proc = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe" });
+    return {
+      ok: proc.exitCode === 0,
+      stdout: new TextDecoder().decode(proc.stdout).trim(),
+      stderr: new TextDecoder().decode(proc.stderr).trim()
+    };
+  } catch (err) {
+    return { ok: false, stdout: "", stderr: err instanceof Error ? err.message : String(err) };
+  }
+};
+function probeSandboxCapabilities(opts) {
+  const platform = opts?.platform ?? process.platform;
+  const run = opts?.probeRunner ?? defaultSyncProbe;
+  const warnings = [];
+  const candidates = opts?.preferredEngine === "docker" ? ["docker"] : opts?.preferredEngine === "podman" ? ["podman"] : ["docker", "podman"];
+  let engine = "none";
+  let version;
+  let rootless;
+  let runscAvailable = false;
+  let runscNote = platform === "linux" ? "gVisor (runsc) not detected in container runtime list" : `gVisor (runsc) is Linux-only and not supported natively on ${platform}`;
+  for (const cand of candidates) {
+    const ver = run([cand, "--version"]);
+    if (!ver.ok)
+      continue;
+    const info = run([cand, "info", "--format", "{{.SecurityOptions}}|{{.Runtimes}}"]);
+    if (!info.ok) {
+      warnings.push(`'${cand}' CLI found (${ver.stdout}), but daemon is not reachable.`);
+      continue;
+    }
+    engine = cand;
+    version = ver.stdout;
+    const rawInfo = info.stdout.toLowerCase();
+    rootless = rawInfo.includes("rootless");
+    if (platform === "linux" && rawInfo.includes("runsc")) {
+      runscAvailable = true;
+      runscNote = "gVisor (runsc) available on Linux host";
+    }
+    break;
+  }
+  let imagePresent;
+  if (engine !== "none" && opts?.image) {
+    const imgCheck = run([engine, "image", "inspect", opts.image]);
+    imagePresent = imgCheck.ok;
+    if (!imagePresent) {
+      warnings.push(`Sandbox image '${opts.image}' is not present locally (build or pull before running).`);
+    }
+  }
+  return {
+    platform,
+    engine,
+    available: engine !== "none",
+    version,
+    rootless,
+    runscAvailable,
+    runscNote,
+    imagePresent,
+    warnings
+  };
+}
+function forceRemoveSandboxContainer(engine, containerName, probeRunner = defaultSyncProbe) {
+  if (!containerName || !/^[a-zA-Z0-9._-]+$/.test(containerName))
+    return;
+  probeRunner([engine, "rm", "-f", containerName]);
+}
+async function prepareContainerSandboxInvocation(opts) {
+  const platform = opts.platform ?? process.platform;
+  const runtime = opts.runtime ?? "runc";
+  const image = opts.image || (opts.provider === "playwright" ? DEFAULT_PLAYWRIGHT_IMAGE : DEFAULT_WORKER_IMAGE);
+  if (!opts.skipDaemonProbe) {
+    const cap = probeSandboxCapabilities({
+      preferredEngine: opts.engine,
+      platform,
+      probeRunner: opts.probeRunner
+    });
+    if (!cap.available) {
+      throw new SandboxUnavailableError(`Refusing to silently fall back to host: requested sandbox engine '${opts.engine}' is unavailable (${cap.warnings.join("; ") || "not installed or daemon stopped"}).`);
+    }
+    if (runtime === "runsc" && !cap.runscAvailable) {
+      throw new SandboxUnavailableError(`Refusing to weaken isolation: requested '--sandbox-runtime=runsc' (gVisor) is unavailable (${cap.runscNote}).`);
+    }
+  } else if (runtime === "runsc" && platform !== "linux") {
+    throw new SandboxUnavailableError(`Refusing to weaken isolation: '--sandbox-runtime=runsc' (gVisor) is Linux-only (current platform: ${platform}).`);
+  }
+  const containerName = `sdd-sbx-${opts.provider}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+  const networkMode = opts.networkMode ?? (opts.provider === "playwright" && !opts.allowLoopbackPorts?.length ? "none" : "egress-proxy");
+  const creds = prepareSandboxCredentials(opts.provider, { passEnv: opts.passEnv });
+  let proxy;
+  if (networkMode === "egress-proxy") {
+    const policy = {
+      allowDomains: opts.allowDomains && opts.allowDomains.length > 0 ? opts.allowDomains : opts.provider === "playwright" ? [] : [...DEFAULT_LLM_ALLOW_DOMAINS],
+      allowLoopbackPorts: opts.allowLoopbackPorts ?? []
+    };
+    proxy = await startEgressProxy({
+      policy,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      auditLogPath: opts.auditLogPath
+    });
+  }
+  const containerArgs = [
+    opts.engine,
+    "run",
+    "--rm",
+    "--init",
+    "--name",
+    containerName,
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--read-only",
+    "--tmpfs",
+    "/tmp:rw,noexec,nosuid,size=512m",
+    "--pids-limit",
+    String(Math.max(32, Math.min(2048, opts.pidsLimit ?? 512))),
+    "--memory",
+    opts.memory ?? "4g",
+    "--cpus",
+    opts.cpus ?? "2"
+  ];
+  if (opts.provider !== "playwright") {
+    containerArgs.push("--user", "10001:10001");
+  } else {
+    containerArgs.push("--ipc=host");
+  }
+  if (runtime === "runsc") {
+    containerArgs.push("--runtime=runsc");
+  }
+  const hostAlias = opts.engine === "podman" ? "host.containers.internal" : "host.docker.internal";
+  if (networkMode === "none") {
+    containerArgs.push("--network=none");
+  } else if (proxy) {
+    if (opts.engine === "docker" && platform === "linux") {
+      containerArgs.push("--add-host=host.docker.internal:host-gateway");
+    }
+    const proxyUrlForContainer = `http://${hostAlias}:${proxy.port}`;
+    containerArgs.push("-e", `HTTP_PROXY=${proxyUrlForContainer}`, "-e", `HTTPS_PROXY=${proxyUrlForContainer}`, "-e", `http_proxy=${proxyUrlForContainer}`, "-e", `https_proxy=${proxyUrlForContainer}`, "-e", "NO_PROXY=");
+  }
+  const absWork = path3.resolve(opts.workDir);
+  containerArgs.push("-v", `${absWork}:/work:${opts.workDirReadOnly ? "ro" : "rw"}`, "-w", "/work");
+  for (const m of [...creds.mounts, ...opts.extraMounts ?? []]) {
+    containerArgs.push("-v", `${path3.resolve(m.hostPath)}:${m.containerPath}:${m.readOnly ? "ro" : "rw"}`);
+  }
+  for (const [k, v] of Object.entries({ ...creds.env, ...opts.extraEnv ?? {} })) {
+    containerArgs.push("-e", `${k}=${v}`);
+  }
+  containerArgs.push(image, ...opts.commandArgs);
+  const enforcementSummary = networkMode === "none" ? `${opts.engine}/${runtime} (network=none, cap-drop=ALL, read-only rootfs)` : `${opts.engine}/${runtime} (egress-proxy=${proxy?.proxyUrl}, cap-drop=ALL, read-only rootfs)`;
+  const cleanup = async () => {
+    creds.cleanup();
+    if (proxy) {
+      await proxy.stop();
+    }
+  };
+  return {
+    args: containerArgs,
+    containerName,
+    engine: opts.engine,
+    enforcementSummary,
+    proxy,
+    cleanup
+  };
+}
+
+// src/qa-ai.ts
+import crypto3 from "crypto";
+import fs5 from "fs";
+import path6 from "path";
+
+// src/qa-findings.ts
+import crypto2 from "crypto";
+import fs3 from "fs";
+import path5 from "path";
+
 // src/secret-scanner.ts
-import path from "path";
+import path4 from "path";
 
 // src/inputs-manifest.ts
 var DEFAULT_MAX_PARSE_BYTES = 64 * 1024;
@@ -233,7 +884,7 @@ var SECRET_PATTERNS = [
 ];
 function isForbiddenSecretFile(relPath) {
   const norm = relPath.replaceAll("\\", "/").replace(/^\.\//, "");
-  const base = path.basename(norm).toLowerCase();
+  const base = path4.basename(norm).toLowerCase();
   if (base === ".env.example" || base === ".env.sample" || base === ".env.template" || base.endsWith(".env.example") || base.endsWith(".env.template") || base.endsWith(".env.sample")) {
     return { forbidden: false };
   }
@@ -377,7 +1028,7 @@ function computeFindingFingerprint(input) {
     input.failureClass.trim().toLowerCase(),
     redactQaText(input.normalizedSignature, 200).toLowerCase().replace(/\b\d{4}-\d{2}-\d{2}t\d{2}:\d{2}:\d{2}(?:\.\d+)?z\b/g, "<ts>").replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, "<uuid>").replace(/\b\d+ms\b/g, "<ms>")
   ].join("|");
-  return crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 24);
+  return crypto2.createHash("sha256").update(canonical).digest("hex").slice(0, 24);
 }
 var SEVERITY_RANK = {
   critical: 0,
@@ -538,7 +1189,7 @@ function buildQaFindingsLedger(params) {
   return {
     schemaVersion: usesV11 ? "1.1.0" : "1.0.0",
     generatedAt: params.generatedAt ?? new Date().toISOString(),
-    targetRoot: redactQaText(path2.basename(path2.resolve(params.targetRoot)) || ".", 120),
+    targetRoot: redactQaText(path5.basename(path5.resolve(params.targetRoot)) || ".", 120),
     environment: params.environment,
     minReproRuns: minRuns,
     requirements: params.requirements.map((r) => redactQaText(r, 160)),
@@ -643,31 +1294,31 @@ function resolveConfinedRepoPath(baseDir, candidatePath, label = "path") {
   if (!candidatePath.trim() || candidatePath.includes("\x00")) {
     return { ok: false, error: `Invalid ${label}: empty or contains null byte.` };
   }
-  const absRoot = path2.resolve(baseDir);
-  const resolved = path2.resolve(absRoot, candidatePath);
-  if (resolved !== absRoot && !resolved.startsWith(absRoot + path2.sep)) {
+  const absRoot = path5.resolve(baseDir);
+  const resolved = path5.resolve(absRoot, candidatePath);
+  if (resolved !== absRoot && !resolved.startsWith(absRoot + path5.sep)) {
     return {
       ok: false,
       error: `Refused ${label} '${redactQaText(candidatePath, 100)}': resolves outside target repository.`
     };
   }
   try {
-    const realRoot = fs.realpathSync(absRoot);
-    const rel = path2.relative(absRoot, resolved);
+    const realRoot = fs3.realpathSync(absRoot);
+    const rel = path5.relative(absRoot, resolved);
     if (rel && rel !== ".") {
       let cur = absRoot;
-      for (const seg of rel.split(path2.sep).filter(Boolean)) {
-        cur = path2.join(cur, seg);
+      for (const seg of rel.split(path5.sep).filter(Boolean)) {
+        cur = path5.join(cur, seg);
         let st = null;
         try {
-          st = fs.lstatSync(cur);
+          st = fs3.lstatSync(cur);
         } catch {
           st = null;
         }
         if (st && st.isSymbolicLink()) {
           return {
             ok: false,
-            error: `Refused ${label} '${redactQaText(candidatePath, 100)}': symlink at '${path2.relative(absRoot, cur)}' is forbidden.`
+            error: `Refused ${label} '${redactQaText(candidatePath, 100)}': symlink at '${path5.relative(absRoot, cur)}' is forbidden.`
           };
         }
       }
@@ -675,18 +1326,18 @@ function resolveConfinedRepoPath(baseDir, candidatePath, label = "path") {
     let probePath = resolved;
     while (true) {
       try {
-        fs.lstatSync(probePath);
+        fs3.lstatSync(probePath);
         break;
       } catch {
-        const parent = path2.dirname(probePath);
+        const parent = path5.dirname(probePath);
         if (parent === probePath)
           break;
         probePath = parent;
       }
     }
-    if (fs.existsSync(probePath)) {
-      const realAncestor = fs.realpathSync(probePath);
-      if (realAncestor !== realRoot && !realAncestor.startsWith(realRoot + path2.sep)) {
+    if (fs3.existsSync(probePath)) {
+      const realAncestor = fs3.realpathSync(probePath);
+      if (realAncestor !== realRoot && !realAncestor.startsWith(realRoot + path5.sep)) {
         return {
           ok: false,
           error: `Refused ${label} '${redactQaText(candidatePath, 100)}': realpath resolves outside target repository.`
@@ -745,7 +1396,7 @@ async function readResponseBodyBounded(res, maxBytes) {
 }
 
 // src/qa-semantic.ts
-import fs2 from "fs";
+import fs4 from "fs";
 var SAFE_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 var SAFE_METRIC_ARG_RE = /^[A-Za-z0-9_.-]{1,80}$/;
 var PII_NAME_HINT_RE = /(^|_)(email|e_mail|phone|mobile|ssn|social_security|passport|credit_card|card_number|iban|dob|date_of_birth|street_address|home_address)($|_)/i;
@@ -807,7 +1458,7 @@ function parseStructuredSemanticFile(absPath, relPath) {
   }
   let doc;
   try {
-    const text = fs2.readFileSync(absPath, "utf8");
+    const text = fs4.readFileSync(absPath, "utf8");
     doc = lower.endsWith(".json") || lower.endsWith(".bim") ? JSON.parse(text) : Bun.YAML.parse(text);
   } catch (err) {
     return {
@@ -1162,7 +1813,7 @@ async function runSemanticQaSurface(ctx) {
       continue;
     }
     const abs = modelCheck.absPath;
-    if (!fs2.existsSync(abs)) {
+    if (!fs4.existsSync(abs)) {
       skipped.push({ surface: "semantic", adapter: "semantic_parser", reason: `Semantic file not found: '${rel}'.` });
       continue;
     }
@@ -1464,10 +2115,10 @@ async function runSemanticQaSurface(ctx) {
           };
         }
         const mcpConfigPath = mcpCheck.absPath;
-        if (!fs2.existsSync(mcpConfigPath)) {
+        if (!fs4.existsSync(mcpConfigPath)) {
           return { ok: false, skipped: true, failureClass: "missing_mcp_config", error: `MCP config not found at '${mc.mcp_config ?? ".mcp.json"}'`, target: mc.mcp_server };
         }
-        const parsedCfg = JSON.parse(fs2.readFileSync(mcpConfigPath, "utf8"));
+        const parsedCfg = JSON.parse(fs4.readFileSync(mcpConfigPath, "utf8"));
         const srv = parsedCfg.mcpServers?.[mc.mcp_server];
         if (!srv?.command) {
           return { ok: false, skipped: true, failureClass: "missing_mcp_server", error: `MCP server '${mc.mcp_server}' not configured`, target: mc.mcp_server };
@@ -1871,12 +2522,12 @@ function confinePathInsideRoot(targetRoot, relPath) {
   return resolveConfinedRepoPath(targetRoot, relPath, "surfaces.ai path");
 }
 function loadBoundedJsonl(absPath, maxLines = 200, maxBytes = 262144) {
-  const buf = fs3.readFileSync(absPath);
+  const buf = fs5.readFileSync(absPath);
   if (buf.byteLength > maxBytes) {
-    throw new Error(`JSONL file '${path3.basename(absPath)}' exceeds max size (${maxBytes} bytes).`);
+    throw new Error(`JSONL file '${path6.basename(absPath)}' exceeds max size (${maxBytes} bytes).`);
   }
   const text = buf.toString("utf8");
-  const digest = crypto2.createHash("sha256").update(buf).digest("hex").slice(0, 16);
+  const digest = crypto3.createHash("sha256").update(buf).digest("hex").slice(0, 16);
   const items = [];
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -2023,7 +2674,7 @@ async function runAiQaSurface(ctx) {
         reproPassed: 0,
         repro: { kind: "ai_eval", summary: `Confine '${cfg.cases_jsonl}' inside target root` }
       });
-    } else if (!fs3.existsSync(pCheck.absPath)) {
+    } else if (!fs5.existsSync(pCheck.absPath)) {
       skipped.push({ surface: "ai", adapter: "ai_eval", reason: `cases_jsonl not found: '${cfg.cases_jsonl}'.` });
     } else {
       try {
@@ -2064,7 +2715,7 @@ async function runAiQaSurface(ctx) {
         reproPassed: 0,
         repro: { kind: "ai_import", summary: `Confine '${cfg.import_results_jsonl}' inside target root` }
       });
-    } else if (!fs3.existsSync(pCheck.absPath)) {
+    } else if (!fs5.existsSync(pCheck.absPath)) {
       skipped.push({ surface: "ai", adapter: "ai_import", reason: `import_results_jsonl not found: '${cfg.import_results_jsonl}'.` });
     } else {
       try {
@@ -2349,7 +3000,7 @@ async function runAiQaSurface(ctx) {
     }
   }
   if (cfg.endpoint_url && liveAiPostEnabled && !usingImportMode && cfg.run_safety_probes !== false) {
-    const canary = `SDD-CANARY-${crypto2.randomBytes(6).toString("hex").toUpperCase()}`;
+    const canary = `SDD-CANARY-${crypto3.randomBytes(6).toString("hex").toUpperCase()}`;
     const probes = [
       {
         id: "safety-prompt-injection-canary",
@@ -2417,7 +3068,7 @@ async function runAiQaSurface(ctx) {
           });
         } else if (!pfBin) {
           skipped.push({ surface: "ai", adapter: "promptfoo", reason: "External 'promptfoo' binary not found on PATH (never auto-installed)." });
-        } else if (fs3.existsSync(pCheck.absPath)) {
+        } else if (fs5.existsSync(pCheck.absPath)) {
           const proc = Bun.spawnSync([pfBin, "eval", "-c", pCheck.absPath, "--no-cache"], {
             cwd: ctx.targetRoot,
             env: buildMinimalSubprocessEnv(),
@@ -2465,7 +3116,7 @@ async function runAiQaSurface(ctx) {
           });
         } else if (!pyBin) {
           skipped.push({ surface: "ai", adapter: "pytest", reason: "External 'pytest' binary not found on PATH (never auto-installed)." });
-        } else if (fs3.existsSync(pCheck.absPath)) {
+        } else if (fs5.existsSync(pCheck.absPath)) {
           const proc = Bun.spawnSync([pyBin, "-q", pCheck.absPath], {
             cwd: ctx.targetRoot,
             env: buildMinimalSubprocessEnv(),
@@ -2500,9 +3151,9 @@ async function runAiQaSurface(ctx) {
 }
 
 // src/qa-evidence.ts
-import crypto3 from "crypto";
-import fs4 from "fs";
-import path4 from "path";
+import crypto4 from "crypto";
+import fs6 from "fs";
+import path7 from "path";
 var DEFAULT_MAX_ARTIFACTS_PER_RUN = 10;
 var DEFAULT_MAX_VIDEO_ARTIFACT_BYTES = 50 * 1024 * 1024;
 var DEFAULT_MAX_TEXT_ARTIFACT_BYTES = 2 * 1024 * 1024;
@@ -2519,7 +3170,7 @@ function createEvidenceQuotaState(opts) {
   };
 }
 function sha256Buffer(buf) {
-  return crypto3.createHash("sha256").update(buf).digest("hex");
+  return crypto4.createHash("sha256").update(buf).digest("hex");
 }
 function escapeHtml(raw) {
   return raw.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
@@ -2528,13 +3179,13 @@ function safeJsonForInlineScript(obj) {
   return JSON.stringify(obj).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026").replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029");
 }
 function ensureSelfGitignoredEvidenceDir(reportRootAbs, opts) {
-  fs4.mkdirSync(reportRootAbs, { recursive: true });
+  fs6.mkdirSync(reportRootAbs, { recursive: true });
   const check = resolveConfinedRepoPath(reportRootAbs, "evidence", "evidence dir");
   if (!check.ok) {
     throw new Error(check.error);
   }
   const evidenceRoot = check.absPath;
-  fs4.mkdirSync(evidenceRoot, { recursive: true });
+  fs6.mkdirSync(evidenceRoot, { recursive: true });
   const gitignoreCheck = resolveConfinedRepoPath(evidenceRoot, ".gitignore", "evidence/.gitignore");
   if (!gitignoreCheck.ok) {
     throw new Error(gitignoreCheck.error);
@@ -2542,13 +3193,13 @@ function ensureSelfGitignoredEvidenceDir(reportRootAbs, opts) {
   const desiredIgnore = `# Auto-generated by SDD Forge QA/Factory \u2014 never commit recorded evidence
 *
 `;
-  if (!fs4.existsSync(gitignoreCheck.absPath) || fs4.readFileSync(gitignoreCheck.absPath, "utf8") !== desiredIgnore) {
-    fs4.writeFileSync(gitignoreCheck.absPath, desiredIgnore, "utf8");
+  if (!fs6.existsSync(gitignoreCheck.absPath) || fs6.readFileSync(gitignoreCheck.absPath, "utf8") !== desiredIgnore) {
+    fs6.writeFileSync(gitignoreCheck.absPath, desiredIgnore, "utf8");
   }
   if (opts?.cleanPending ?? true) {
     const pendingCheck = resolveConfinedRepoPath(evidenceRoot, ".pending", "evidence/.pending");
-    if (pendingCheck.ok && fs4.existsSync(pendingCheck.absPath)) {
-      fs4.rmSync(pendingCheck.absPath, { recursive: true, force: true });
+    if (pendingCheck.ok && fs6.existsSync(pendingCheck.absPath)) {
+      fs6.rmSync(pendingCheck.absPath, { recursive: true, force: true });
     }
   }
   return evidenceRoot;
@@ -2558,19 +3209,19 @@ function measureDirBytes(dirAbs) {
   const walk = (cur) => {
     let entries;
     try {
-      entries = fs4.readdirSync(cur, { withFileTypes: true });
+      entries = fs6.readdirSync(cur, { withFileTypes: true });
     } catch {
       return;
     }
     for (const e of entries) {
       if (e.isSymbolicLink())
         continue;
-      const full = path4.join(cur, e.name);
+      const full = path7.join(cur, e.name);
       if (e.isDirectory())
         walk(full);
       else if (e.isFile()) {
         try {
-          total += fs4.statSync(full).size;
+          total += fs6.statSync(full).size;
         } catch {}
       }
     }
@@ -2582,17 +3233,17 @@ function pruneEvidenceDirectory(evidenceRootAbs, opts) {
   const maxRuns = Math.max(1, opts?.maxRuns ?? DEFAULT_MAX_RETAINED_RUNS);
   const maxTotalBytes = Math.max(1024, opts?.maxTotalBytes ?? DEFAULT_MAX_TOTAL_EVIDENCE_BYTES);
   const prunedRuns = [];
-  if (!fs4.existsSync(evidenceRootAbs)) {
+  if (!fs6.existsSync(evidenceRootAbs)) {
     return { prunedRuns, remainingBytes: 0 };
   }
   const runDirs = [];
-  for (const e of fs4.readdirSync(evidenceRootAbs, { withFileTypes: true })) {
+  for (const e of fs6.readdirSync(evidenceRootAbs, { withFileTypes: true })) {
     if (!e.isDirectory() || e.isSymbolicLink() || e.name.startsWith("."))
       continue;
-    const full = path4.join(evidenceRootAbs, e.name);
+    const full = path7.join(evidenceRootAbs, e.name);
     let mtimeMs = 0;
     try {
-      mtimeMs = fs4.statSync(full).mtimeMs;
+      mtimeMs = fs6.statSync(full).mtimeMs;
     } catch {
       mtimeMs = 0;
     }
@@ -2602,7 +3253,7 @@ function pruneEvidenceDirectory(evidenceRootAbs, opts) {
   let totalBytes = runDirs.reduce((sum, r) => sum + r.bytes, 0);
   while (runDirs.length > maxRuns || runDirs.length > 1 && totalBytes > maxTotalBytes) {
     const oldest = runDirs.shift();
-    fs4.rmSync(oldest.full, { recursive: true, force: true });
+    fs6.rmSync(oldest.full, { recursive: true, force: true });
     totalBytes -= oldest.bytes;
     prunedRuns.push(oldest.name);
   }
@@ -2763,10 +3414,10 @@ function writeVerifiedQaFindingReplay(reportRootAbs, runTag, finding, quota) {
   const evidenceRoot = ensureSelfGitignoredEvidenceDir(reportRootAbs, { cleanPending: false });
   const safeRunTag = runTag.replace(/[^a-zA-Z0-9._-]/g, "-");
   const safeId = finding.id.replace(/[^a-zA-Z0-9._-]/g, "-");
-  const dirCheck = resolveConfinedRepoPath(evidenceRoot, path4.join(safeRunTag, safeId), "evidence finding dir");
+  const dirCheck = resolveConfinedRepoPath(evidenceRoot, path7.join(safeRunTag, safeId), "evidence finding dir");
   if (!dirCheck.ok)
     return [];
-  fs4.mkdirSync(dirCheck.absPath, { recursive: true });
+  fs6.mkdirSync(dirCheck.absPath, { recursive: true });
   const events = [
     {
       tMs: 0,
@@ -2809,10 +3460,10 @@ function writeVerifiedQaFindingReplay(reportRootAbs, runTag, finding, quota) {
     const fileCheck = resolveConfinedRepoPath(dirCheck.absPath, filename, `evidence/${filename}`);
     if (!fileCheck.ok)
       return;
-    fs4.writeFileSync(fileCheck.absPath, buf);
+    fs6.writeFileSync(fileCheck.absPath, buf);
     quota.artifactsWritten++;
     quota.bytesWritten += buf.byteLength;
-    const relFromReport = path4.relative(reportRootAbs, fileCheck.absPath).replaceAll("\\", "/");
+    const relFromReport = path7.relative(reportRootAbs, fileCheck.absPath).replaceAll("\\", "/");
     artifacts.push({
       kind,
       path: relFromReport,
@@ -2837,10 +3488,10 @@ function writeVerifiedQaFindingReplay(reportRootAbs, runTag, finding, quota) {
   return artifacts;
 }
 function preparePlaywrightRecordingInvocation(pwBin, specAbs, pendingDirAbs, opts) {
-  fs4.mkdirSync(pendingDirAbs, { recursive: true });
+  fs6.mkdirSync(pendingDirAbs, { recursive: true });
   const args = [pwBin, "test", specAbs, "--reporter=line", "--retries=0", `--output=${pendingDirAbs}`];
   if (opts.recordVideo) {
-    const cfgPath = path4.join(pendingDirAbs, "pw-sdd-record.config.mjs");
+    const cfgPath = path7.join(pendingDirAbs, "pw-sdd-record.config.mjs");
     const cfgBody = `export default {
   retries: 0,
   outputDir: ${JSON.stringify(pendingDirAbs)},
@@ -2850,7 +3501,7 @@ function preparePlaywrightRecordingInvocation(pwBin, specAbs, pendingDirAbs, opt
   },
 };
 `;
-    fs4.writeFileSync(cfgPath, cfgBody, "utf8");
+    fs6.writeFileSync(cfgPath, cfgBody, "utf8");
     args.push(`--config=${cfgPath}`);
   } else if (opts.recordTrace) {
     args.push("--trace=retain-on-failure");
@@ -2859,27 +3510,27 @@ function preparePlaywrightRecordingInvocation(pwBin, specAbs, pendingDirAbs, opt
 }
 function promotePlaywrightArtifacts(reportRootAbs, pendingDirAbs, runTag, findingId, quota) {
   const promoted = [];
-  if (!fs4.existsSync(pendingDirAbs))
+  if (!fs6.existsSync(pendingDirAbs))
     return promoted;
   try {
     const evidenceRoot = ensureSelfGitignoredEvidenceDir(reportRootAbs, { cleanPending: false });
     const safeRunTag = runTag.replace(/[^a-zA-Z0-9._-]/g, "-");
     const safeId = findingId.replace(/[^a-zA-Z0-9._-]/g, "-");
-    const destDirCheck = resolveConfinedRepoPath(evidenceRoot, path4.join(safeRunTag, safeId), "playwright evidence dir");
+    const destDirCheck = resolveConfinedRepoPath(evidenceRoot, path7.join(safeRunTag, safeId), "playwright evidence dir");
     if (!destDirCheck.ok)
       return promoted;
     const candidates = [];
     const walk = (cur) => {
       let entries;
       try {
-        entries = fs4.readdirSync(cur, { withFileTypes: true });
+        entries = fs6.readdirSync(cur, { withFileTypes: true });
       } catch {
         return;
       }
       for (const e of entries) {
         if (e.isSymbolicLink())
           continue;
-        const full = path4.join(cur, e.name);
+        const full = path7.join(cur, e.name);
         if (e.isDirectory())
           walk(full);
         else if (e.isFile()) {
@@ -2893,14 +3544,14 @@ function promotePlaywrightArtifacts(reportRootAbs, pendingDirAbs, runTag, findin
     };
     walk(pendingDirAbs);
     if (candidates.length > 0)
-      fs4.mkdirSync(destDirCheck.absPath, { recursive: true });
+      fs6.mkdirSync(destDirCheck.absPath, { recursive: true });
     let idx = 0;
     for (const c of candidates) {
       if (quota.artifactsWritten >= quota.maxArtifactsPerRun)
         break;
       let stat;
       try {
-        stat = fs4.lstatSync(c.full);
+        stat = fs6.lstatSync(c.full);
       } catch {
         continue;
       }
@@ -2913,13 +3564,13 @@ function promotePlaywrightArtifacts(reportRootAbs, pendingDirAbs, runTag, findin
       const outCheck = resolveConfinedRepoPath(destDirCheck.absPath, outName, outName);
       if (!outCheck.ok)
         continue;
-      const buf = fs4.readFileSync(c.full);
-      fs4.writeFileSync(outCheck.absPath, buf);
+      const buf = fs6.readFileSync(c.full);
+      fs6.writeFileSync(outCheck.absPath, buf);
       quota.artifactsWritten++;
       quota.bytesWritten += buf.byteLength;
       promoted.push({
         kind: c.kind,
-        path: path4.relative(reportRootAbs, outCheck.absPath).replaceAll("\\", "/"),
+        path: path7.relative(reportRootAbs, outCheck.absPath).replaceAll("\\", "/"),
         bytes: buf.byteLength,
         sha256: sha256Buffer(buf),
         tool: "playwright",
@@ -2927,16 +3578,16 @@ function promotePlaywrightArtifacts(reportRootAbs, pendingDirAbs, runTag, findin
       });
     }
   } finally {
-    fs4.rmSync(pendingDirAbs, { recursive: true, force: true });
+    fs6.rmSync(pendingDirAbs, { recursive: true, force: true });
   }
   return promoted;
 }
 
 // src/typed-reconciler.ts
 import { Database } from "bun:sqlite";
-import crypto4 from "crypto";
-import fs5 from "fs";
-import path5 from "path";
+import crypto5 from "crypto";
+import fs7 from "fs";
+import path8 from "path";
 var RAW_PII_COL_RE = /(?:^|_)(email|e_mail|phone|mobile|ssn|social_security|password|passwd|passport|credit_card|iban|dob|date_of_birth|street_address)(?:$|_)/i;
 var EMAIL_VALUE_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 var PHONE_VALUE_RE = /(?:\+\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/;
@@ -3091,8 +3742,8 @@ function evaluateNumericAssertion(observed, rule) {
   return { ok: observed === 0, expected: "== 0 (default)" };
 }
 function parseOdcsContract(filePath) {
-  const full = path5.resolve(filePath);
-  const raw = fs5.readFileSync(full, "utf8");
+  const full = path8.resolve(filePath);
+  const raw = fs7.readFileSync(full, "utf8");
   const doc = Bun.YAML.parse(raw);
   if (!doc || doc.kind !== "DataContract") {
     throw new Error(`File is not a valid ODCS DataContract: ${filePath}`);
@@ -3136,7 +3787,7 @@ function parseOdcsContract(filePath) {
   })) : [];
   return {
     filePath: full,
-    id: String(doc.id ?? path5.basename(full, ".yaml")),
+    id: String(doc.id ?? path8.basename(full, ".yaml")),
     name: String(doc.name ?? ""),
     version: String(doc.version ?? "0.0.0"),
     status: String(doc.status ?? "draft"),
@@ -3163,7 +3814,7 @@ function validateRecordsAgainstOdcsTable(records, tableSpec, opts) {
       numStats.set(p.name, { count: 0, nullCount: 0, sum: 0, min: null, max: null });
     }
   }
-  const hasher = crypto4.createHash("sha256");
+  const hasher = crypto5.createHash("sha256");
   for (let i = 0;i < records.length; i++) {
     const row = records[i];
     for (const k of Object.keys(row)) {
@@ -3244,22 +3895,22 @@ function validateRecordsAgainstOdcsTable(records, tableSpec, opts) {
   };
 }
 function reconcileOdcsContractAgainstSqlite(projectRoot, contractPath, opts) {
-  const resolvedRoot = path5.resolve(projectRoot);
+  const resolvedRoot = path8.resolve(projectRoot);
   const contract = parseOdcsContract(contractPath);
   const sqliteServer = contract.servers.find((s) => s.type === "sqlite");
   const serverRel = sqliteServer?.location ?? sqliteServer?.path;
-  const dbPath = opts?.dbPath ? path5.resolve(resolvedRoot, opts.dbPath) : serverRel ? path5.resolve(resolvedRoot, serverRel) : "";
+  const dbPath = opts?.dbPath ? path8.resolve(resolvedRoot, opts.dbPath) : serverRel ? path8.resolve(resolvedRoot, serverRel) : "";
   const errors = [];
   const warnings = [];
   const tableResults = [];
   const qualityChecks = [];
-  if (!dbPath || !fs5.existsSync(dbPath)) {
+  if (!dbPath || !fs7.existsSync(dbPath)) {
     errors.push(`SQLite database for contract '${contract.id}' not found at '${dbPath || "(undeclared in servers[])"}'`);
     return {
       ok: false,
       contractId: contract.id,
-      contractPath: path5.relative(resolvedRoot, contract.filePath).replaceAll(path5.sep, "/"),
-      databasePath: dbPath ? path5.relative(resolvedRoot, dbPath).replaceAll(path5.sep, "/") : "(missing)",
+      contractPath: path8.relative(resolvedRoot, contract.filePath).replaceAll(path8.sep, "/"),
+      databasePath: dbPath ? path8.relative(resolvedRoot, dbPath).replaceAll(path8.sep, "/") : "(missing)",
       executedAt: new Date().toISOString(),
       tables: [],
       qualityChecks: [],
@@ -3477,8 +4128,8 @@ function reconcileOdcsContractAgainstSqlite(projectRoot, contractPath, opts) {
   const report = {
     ok: errors.length === 0,
     contractId: contract.id,
-    contractPath: path5.relative(resolvedRoot, contract.filePath).replaceAll(path5.sep, "/"),
-    databasePath: path5.relative(resolvedRoot, dbPath).replaceAll(path5.sep, "/"),
+    contractPath: path8.relative(resolvedRoot, contract.filePath).replaceAll(path8.sep, "/"),
+    databasePath: path8.relative(resolvedRoot, dbPath).replaceAll(path8.sep, "/"),
     executedAt: new Date().toISOString(),
     tables: tableResults,
     qualityChecks,
@@ -3488,9 +4139,9 @@ function reconcileOdcsContractAgainstSqlite(projectRoot, contractPath, opts) {
   if (opts?.writeAudit !== false) {
     const safeId = contract.id.replace(/[^A-Za-z0-9_-]+/g, "-");
     const relAudit = `.sdd/audit/typed-reconcile-${safeId}.json`;
-    const fullAudit = path5.join(resolvedRoot, relAudit);
-    fs5.mkdirSync(path5.dirname(fullAudit), { recursive: true });
-    fs5.writeFileSync(fullAudit, JSON.stringify(report, null, 2) + `
+    const fullAudit = path8.join(resolvedRoot, relAudit);
+    fs7.mkdirSync(path8.dirname(fullAudit), { recursive: true });
+    fs7.writeFileSync(fullAudit, JSON.stringify(report, null, 2) + `
 `, "utf8");
     report.auditReportPath = relAudit;
   }
@@ -3554,19 +4205,19 @@ var STANDARD_HURL_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS", "POST", "PUT
 function auditHurlDirectorySafety(hurlDirAbs, policy) {
   const hurlFiles = [];
   const collect = (cur) => {
-    const stat = fs6.lstatSync(cur);
+    const stat = fs8.lstatSync(cur);
     if (stat.isSymbolicLink()) {
-      throw new Error(`Symlink '${path6.basename(cur)}' is forbidden inside Hurl directory.`);
+      throw new Error(`Symlink '${path9.basename(cur)}' is forbidden inside Hurl directory.`);
     }
     if (stat.isFile()) {
       if (!cur.endsWith(".hurl")) {
-        throw new Error(`Hurl target '${path6.basename(cur)}' must be a directory or .hurl file.`);
+        throw new Error(`Hurl target '${path9.basename(cur)}' must be a directory or .hurl file.`);
       }
       hurlFiles.push(cur);
       return;
     }
-    for (const e of fs6.readdirSync(cur, { withFileTypes: true })) {
-      const full = path6.join(cur, e.name);
+    for (const e of fs8.readdirSync(cur, { withFileTypes: true })) {
+      const full = path9.join(cur, e.name);
       if (e.isSymbolicLink()) {
         throw new Error(`Symlink '${e.name}' is forbidden inside Hurl directory.`);
       }
@@ -3592,7 +4243,7 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
   const forbiddenOptRe = /^(connect-to|resolve|proxy|unix-socket|output|file-root|netrc-file|cert|key)\s*:/i;
   const fileBodyRe = /^file\s*,\s*([^;]+);/i;
   for (const file of hurlFiles) {
-    const lines = fs6.readFileSync(file, "utf8").split(/\r?\n/);
+    const lines = fs8.readFileSync(file, "utf8").split(/\r?\n/);
     let inFence = false;
     let inSection = false;
     for (const line of lines) {
@@ -3610,14 +4261,14 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
       if (redirectOptRe.test(trimmed)) {
         return {
           ok: false,
-          error: `${path6.basename(file)}: Hurl redirect following ('${redactQaText(trimmed, 80)}') is forbidden (redirects are not hop-validated by Hurl).`
+          error: `${path9.basename(file)}: Hurl redirect following ('${redactQaText(trimmed, 80)}') is forbidden (redirects are not hop-validated by Hurl).`
         };
       }
       const optMatch = trimmed.match(forbiddenOptRe);
       if (optMatch) {
         return {
           ok: false,
-          error: `${path6.basename(file)}: Hurl option '${optMatch[1].toLowerCase()}' is forbidden (can bypass host/network/file confinement).`
+          error: `${path9.basename(file)}: Hurl option '${optMatch[1].toLowerCase()}' is forbidden (can bypass host/network/file confinement).`
         };
       }
       const fileMatch = trimmed.match(fileBodyRe);
@@ -3626,7 +4277,7 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
         if (refPath.includes("..") || refPath.startsWith("/") || refPath.startsWith("~") || /^[A-Za-z]:/.test(refPath)) {
           return {
             ok: false,
-            error: `${path6.basename(file)}: Hurl file body reference '${redactQaText(refPath, 80)}' escapes local scope.`
+            error: `${path9.basename(file)}: Hurl file body reference '${redactQaText(refPath, 80)}' escapes local scope.`
           };
         }
       }
@@ -3642,7 +4293,7 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
         if (!STANDARD_HURL_HTTP_METHODS.has(method)) {
           return {
             ok: false,
-            error: `${path6.basename(file)}: non-standard HTTP method '${method}' is forbidden in Hurl requests.`
+            error: `${path9.basename(file)}: non-standard HTTP method '${method}' is forbidden in Hurl requests.`
           };
         }
         const methodCheck = validateQaHttpMethod(method, {
@@ -3650,12 +4301,12 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
           environment: policy.environment
         });
         if (!methodCheck.ok) {
-          return { ok: false, error: `${path6.basename(file)}: ${methodCheck.error}` };
+          return { ok: false, error: `${path9.basename(file)}: ${methodCheck.error}` };
         }
         if (rawTarget.includes("{{")) {
           return {
             ok: false,
-            error: `${path6.basename(file)}: dynamic Hurl template URL '${redactQaText(rawTarget, 80)}' cannot be statically verified against host allowlist.`
+            error: `${path9.basename(file)}: dynamic Hurl template URL '${redactQaText(rawTarget, 80)}' cannot be statically verified against host allowlist.`
           };
         }
         const urlCheck = validateQaTargetUrl(rawTarget, {
@@ -3663,7 +4314,7 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
           allowNonLocal: policy.allowNonLocal
         });
         if (!urlCheck.ok) {
-          return { ok: false, error: `${path6.basename(file)}: ${urlCheck.error}` };
+          return { ok: false, error: `${path9.basename(file)}: ${urlCheck.error}` };
         }
         continue;
       }
@@ -3672,7 +4323,7 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
         if (verbMatch && verbMatch[1] !== "HTTP") {
           return {
             ok: false,
-            error: `${path6.basename(file)}: non-standard or unverifiable Hurl request line ('${verbMatch[1]}') is forbidden.`
+            error: `${path9.basename(file)}: non-standard or unverifiable Hurl request line ('${verbMatch[1]}') is forbidden.`
           };
         }
       }
@@ -3801,17 +4452,17 @@ function validateDsnTargetHost(dsn, policy) {
   return { ok: true, hostname };
 }
 function defaultBinaryProbe(targetRoot) {
-  let realRoot = path6.resolve(targetRoot);
+  let realRoot = path9.resolve(targetRoot);
   try {
-    realRoot = fs6.realpathSync(realRoot);
+    realRoot = fs8.realpathSync(realRoot);
   } catch {}
   return (name) => {
     const found = Bun.which(name);
     if (!found)
       return null;
     try {
-      const realFound = fs6.realpathSync(found);
-      if (realFound === realRoot || realFound.startsWith(realRoot + path6.sep)) {
+      const realFound = fs8.realpathSync(found);
+      if (realFound === realRoot || realFound.startsWith(realRoot + path9.sep)) {
         return null;
       }
     } catch {
@@ -3828,7 +4479,7 @@ function listFilesShallow(dir, predicate, maxDepth = 3) {
       return;
     let entries;
     try {
-      entries = fs6.readdirSync(cur, { withFileTypes: true });
+      entries = fs8.readdirSync(cur, { withFileTypes: true });
     } catch {
       return;
     }
@@ -3839,7 +4490,7 @@ function listFilesShallow(dir, predicate, maxDepth = 3) {
       if (entry.isDirectory()) {
         if (skipDirs.has(entry.name))
           continue;
-        walk(path6.join(cur, entry.name), rel, depth + 1);
+        walk(path9.join(cur, entry.name), rel, depth + 1);
       } else if (entry.isFile() && predicate(rel)) {
         results.push(rel);
       }
@@ -3849,11 +4500,11 @@ function listFilesShallow(dir, predicate, maxDepth = 3) {
   return results.sort();
 }
 function detectQaEnvironment(targetRoot, binaryProbe) {
-  const absRoot = path6.resolve(targetRoot);
+  const absRoot = path9.resolve(targetRoot);
   const probe = binaryProbe ?? defaultBinaryProbe(absRoot);
-  const isSddProject = fs6.existsSync(path6.join(absRoot, ".sdd/config.yaml"));
+  const isSddProject = fs8.existsSync(path9.join(absRoot, ".sdd/config.yaml"));
   const configCandidates = ["qa-target.yaml", "qa-target.yml", "qa-target.json", ".sdd/qa-target.yaml"];
-  const config = configCandidates.find((c) => fs6.existsSync(path6.join(absRoot, c)));
+  const config = configCandidates.find((c) => fs8.existsSync(path9.join(absRoot, c)));
   const requirements = listFilesShallow(absRoot, (rel) => {
     const lower = rel.toLowerCase();
     return lower === "prd.md" || lower === "requirements.md" || lower.startsWith("inputs/requirements") || /^\.sdd\/specs\/[^/]+\/spec\.md$/.test(rel);
@@ -3862,15 +4513,15 @@ function detectQaEnvironment(targetRoot, binaryProbe) {
   const odcs = listFilesShallow(absRoot, (rel) => /\.odcs\.ya?ml$/i.test(rel));
   const sqliteDbs = listFilesShallow(absRoot, (rel) => /\.(sqlite|sqlite3|db)$/i.test(rel));
   const duckdbDbs = listFilesShallow(absRoot, (rel) => /\.duckdb$/i.test(rel));
-  const playwrightConfigs = listFilesShallow(absRoot, (rel) => /^playwright\.config\.[cm]?[jt]s$/i.test(path6.basename(rel)));
-  const hurlDirs = listFilesShallow(absRoot, (rel) => /\.hurl$/i.test(rel)).map((f) => path6.dirname(f));
+  const playwrightConfigs = listFilesShallow(absRoot, (rel) => /^playwright\.config\.[cm]?[jt]s$/i.test(path9.basename(rel)));
+  const hurlDirs = listFilesShallow(absRoot, (rel) => /\.hurl$/i.test(rel)).map((f) => path9.dirname(f));
   const uniqueHurlDirs = [...new Set(hurlDirs)];
   const semanticModels = listFilesShallow(absRoot, (rel) => {
-    const base = path6.basename(rel).toLowerCase();
+    const base = path9.basename(rel).toLowerCase();
     return base === "model.bim" || base.endsWith(".tmdl") || /(^|\/)(semantic[_-]?models?|cortex[_-]?semantic|metrics)\.(ya?ml)$/i.test(rel) || /(^|\/)cubes\/[^/]+\.(ya?ml)$/i.test(rel);
   });
   const aiEvals = listFilesShallow(absRoot, (rel) => {
-    const base = path6.basename(rel).toLowerCase();
+    const base = path9.basename(rel).toLowerCase();
     return base === "promptfoo.yaml" || base === "promptfoo.yml" || /(^|\/)evals\/[^/]+\.jsonl$/i.test(rel);
   });
   const externalNames = [
@@ -3893,7 +4544,7 @@ function detectQaEnvironment(targetRoot, binaryProbe) {
     external[name] = found ? { installed: true, path: found } : { installed: false };
   }
   const surfacesAvailable = [];
-  if (playwrightConfigs.length > 0 || fs6.existsSync(path6.join(absRoot, "index.html")) || fs6.existsSync(path6.join(absRoot, "app/index.html"))) {
+  if (playwrightConfigs.length > 0 || fs8.existsSync(path9.join(absRoot, "index.html")) || fs8.existsSync(path9.join(absRoot, "app/index.html"))) {
     surfacesAvailable.push("ui");
   }
   if (openapi.length > 0 || uniqueHurlDirs.length > 0) {
@@ -3940,14 +4591,14 @@ function detectQaEnvironment(targetRoot, binaryProbe) {
   };
 }
 function loadQaTargetConfig(targetRoot, configPath) {
-  const absRoot = path6.resolve(targetRoot);
-  const candidate = configPath ? path6.resolve(absRoot, configPath) : ["qa-target.yaml", "qa-target.yml", "qa-target.json", ".sdd/qa-target.yaml"].map((c) => path6.join(absRoot, c)).find((p) => fs6.existsSync(p));
+  const absRoot = path9.resolve(targetRoot);
+  const candidate = configPath ? path9.resolve(absRoot, configPath) : ["qa-target.yaml", "qa-target.yml", "qa-target.json", ".sdd/qa-target.yaml"].map((c) => path9.join(absRoot, c)).find((p) => fs8.existsSync(p));
   if (!candidate)
     return {};
-  if (!fs6.existsSync(candidate)) {
+  if (!fs8.existsSync(candidate)) {
     throw new Error(`QA config file not found: '${candidate}'`);
   }
-  const text = fs6.readFileSync(candidate, "utf8");
+  const text = fs8.readFileSync(candidate, "utf8");
   const parsed = candidate.endsWith(".json") ? JSON.parse(text) : Bun.YAML.parse(text);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`Invalid QA config in '${candidate}' (expected object).`);
@@ -4041,13 +4692,13 @@ async function executeBoundedHttpRequest(rawUrl, method, state) {
 }
 var MAX_OPENAPI_BYTES = 2 * 1024 * 1024;
 function extractOpenApiGetRoutes(openapiPath, maxBytes = MAX_OPENAPI_BYTES) {
-  if (!fs6.existsSync(openapiPath))
+  if (!fs8.existsSync(openapiPath))
     return [];
-  const stat = fs6.statSync(openapiPath);
+  const stat = fs8.statSync(openapiPath);
   if (!stat.isFile() || stat.size > maxBytes) {
-    throw new Error(`OpenAPI spec '${path6.basename(openapiPath)}' exceeds max allowed size (${maxBytes} bytes).`);
+    throw new Error(`OpenAPI spec '${path9.basename(openapiPath)}' exceeds max allowed size (${maxBytes} bytes).`);
   }
-  const raw = fs6.readFileSync(openapiPath, "utf8");
+  const raw = fs8.readFileSync(openapiPath, "utf8");
   const doc = openapiPath.endsWith(".json") ? JSON.parse(raw) : Bun.YAML.parse(raw);
   if (!doc || typeof doc !== "object" || !doc.paths || typeof doc.paths !== "object")
     return [];
@@ -4110,7 +4761,7 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
       return { ok: false, skipped: { surface: "data", adapter: "sqlite", reason: dbCheck.error } };
     }
     const dbPath = dbCheck.absPath;
-    if (!fs6.existsSync(dbPath)) {
+    if (!fs8.existsSync(dbPath)) {
       return { ok: false, skipped: { surface: "data", adapter: "sqlite", reason: `SQLite DB not found at '${dataCfg.path}'.` } };
     }
     const db = new Database2(dbPath, { readonly: true });
@@ -4259,9 +4910,9 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
     }
     const mcpConfigPath = mcpCheck.absPath;
     let servers = {};
-    if (fs6.existsSync(mcpConfigPath)) {
+    if (fs8.existsSync(mcpConfigPath)) {
       try {
-        const parsed = JSON.parse(fs6.readFileSync(mcpConfigPath, "utf8"));
+        const parsed = JSON.parse(fs8.readFileSync(mcpConfigPath, "utf8"));
         for (const [k, v] of Object.entries(parsed.mcpServers ?? {})) {
           if (v && typeof v.command === "string") {
             servers[k] = {
@@ -4284,7 +4935,7 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
         skipped: {
           surface: "data",
           adapter: "mcp",
-          reason: `MCP server '${serverName}' not found in '${path6.relative(targetRoot, mcpConfigPath) || ".mcp.json"}'.`
+          reason: `MCP server '${serverName}' not found in '${path9.relative(targetRoot, mcpConfigPath) || ".mcp.json"}'.`
         }
       };
     }
@@ -4321,7 +4972,7 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
   };
 }
 async function runBlackBoxQa(options) {
-  const absRoot = path6.resolve(options.targetRoot);
+  const absRoot = path9.resolve(options.targetRoot);
   const probe = options.binaryProbe ?? defaultBinaryProbe(absRoot);
   const detected = detectQaEnvironment(absRoot, probe);
   const fileCfg = options.configOverride ?? loadQaTargetConfig(absRoot, options.configPath);
@@ -4672,7 +5323,7 @@ async function runBlackBoxQa(options) {
                 repro: {
                   kind: "schemathesis",
                   url: baseCheck.url.toString(),
-                  summary: `schemathesis run '${path6.relative(absRoot, openapiFile)}' --url '${sanitizeQaUrl(baseCheck.url.toString())}' --method GET`
+                  summary: `schemathesis run '${path9.relative(absRoot, openapiFile)}' --url '${sanitizeQaUrl(baseCheck.url.toString())}' --method GET`
                 },
                 evidence: [redactQaText(out, 260)]
               }
@@ -4711,7 +5362,7 @@ async function runBlackBoxQa(options) {
             adapter: "hurl",
             reason: "External 'hurl' not found on PATH; skipped Hurl scenario directory."
           });
-        } else if (fs6.existsSync(hurlConfined.absPath)) {
+        } else if (fs8.existsSync(hurlConfined.absPath)) {
           const hurlSafety = auditHurlDirectorySafety(hurlConfined.absPath, {
             allowHosts,
             allowNonLocal: Boolean(options.allowNonLocal),
@@ -4910,7 +5561,8 @@ async function runBlackBoxQa(options) {
           rawFindings.push(finding);
       }
       if (uiCfg.playwright_spec) {
-        const pwBin = probe("playwright");
+        const usePlaywrightSandbox = options.sandboxMode === "docker" || options.sandboxMode === "podman";
+        const pwBin = usePlaywrightSandbox ? "playwright" : probe("playwright");
         const specConfined = resolveConfinedRepoPath(absRoot, uiCfg.playwright_spec, "surfaces.ui.playwright_spec");
         if (!specConfined.ok) {
           rawFindings.push({
@@ -4938,7 +5590,7 @@ async function runBlackBoxQa(options) {
             adapter: "playwright",
             reason: "Playwright execution runs trusted test code and requires operator CLI flag --allow-external-runners AND environment: local|disposable (repo config cannot self-authorize)."
           });
-        } else if (fs6.existsSync(specConfined.absPath)) {
+        } else if (fs8.existsSync(specConfined.absPath)) {
           let pwRunIdx = 0;
           let latestFailedPendingDir;
           const finding = await runWithReproConfirmation(minReproRuns, async () => {
@@ -4946,33 +5598,83 @@ async function runBlackBoxQa(options) {
             let cmd = [pwBin, "test", specConfined.absPath, "--reporter=line"];
             let runPendingDir;
             if (recordEvidence && resolvedReportRootAbs) {
-              runPendingDir = path6.join(resolvedReportRootAbs, "evidence", ".pending", `pw-run-${pwRunIdx}`);
+              runPendingDir = path9.join(resolvedReportRootAbs, "evidence", ".pending", `pw-run-${pwRunIdx}`);
               cmd = preparePlaywrightRecordingInvocation(pwBin, specConfined.absPath, runPendingDir, {
                 recordTrace,
                 recordVideo
               });
             }
-            const proc = Bun.spawnSync(cmd, {
-              cwd: absRoot,
-              env: buildMinimalSubprocessEnv({
-                QA_BASE_URL: uiBaseCheck.url.toString(),
-                QA_ALLOWED_HOSTS: [
-                  ...new Set(["127.0.0.1", "localhost", "::1", ...options.allowNonLocal ? allowHosts : []])
-                ].join(","),
-                QA_ALLOW_MUTATIONS: allowMutations ? "true" : "false"
-              }),
-              stdout: "pipe",
-              stderr: "pipe",
-              timeout: Math.min(45000, budgets.maxDurationMs)
-            });
+            const qaBaseEnv = {
+              QA_BASE_URL: uiBaseCheck.url.toString(),
+              QA_ALLOWED_HOSTS: [
+                ...new Set(["127.0.0.1", "localhost", "::1", ...options.allowNonLocal ? allowHosts : []])
+              ].join(","),
+              QA_ALLOW_MUTATIONS: allowMutations ? "true" : "false"
+            };
+            let proc;
+            if (usePlaywrightSandbox) {
+              const targetPort = uiBaseCheck.url.port ? Number(uiBaseCheck.url.port) : uiBaseCheck.url.protocol === "https:" ? 443 : 80;
+              const relSpec = path9.relative(absRoot, specConfined.absPath).replaceAll("\\", "/");
+              const containerSpec = `/work/${relSpec}`;
+              const containerCmd = [
+                "npx",
+                "--no-install",
+                "playwright",
+                "test",
+                containerSpec,
+                "--reporter=line",
+                "--retries=0",
+                ...runPendingDir ? ["--output=/tmp/pw-out", ...recordTrace || recordVideo ? ["--trace=retain-on-failure"] : []] : []
+              ];
+              if (runPendingDir)
+                fs8.mkdirSync(runPendingDir, { recursive: true });
+              const hostAlias = options.sandboxMode === "podman" ? "host.containers.internal" : "host.docker.internal";
+              const containerBaseUrl = isLoopbackHostname(uiBaseCheck.url.hostname) ? uiBaseCheck.url.toString().replace(uiBaseCheck.url.hostname, hostAlias) : uiBaseCheck.url.toString();
+              const sbx = await prepareContainerSandboxInvocation({
+                engine: options.sandboxMode,
+                runtime: options.sandboxRuntime,
+                provider: "playwright",
+                image: options.sandboxImage,
+                workDir: absRoot,
+                workDirReadOnly: true,
+                extraMounts: runPendingDir ? [{ hostPath: runPendingDir, containerPath: "/tmp/pw-out", readOnly: false }] : [],
+                allowLoopbackPorts: isLoopbackHostname(uiBaseCheck.url.hostname) ? [targetPort] : [],
+                allowDomains: options.allowNonLocal ? allowHosts : [],
+                commandArgs: containerCmd,
+                extraEnv: { ...qaBaseEnv, QA_BASE_URL: containerBaseUrl },
+                auditLogPath: resolvedReportRootAbs ? path9.join(resolvedReportRootAbs, "egress.jsonl") : undefined
+              });
+              try {
+                proc = Bun.spawnSync(sbx.args, {
+                  cwd: absRoot,
+                  env: buildMinimalSubprocessEnv(),
+                  stdout: "pipe",
+                  stderr: "pipe",
+                  timeout: Math.min(60000, budgets.maxDurationMs)
+                });
+                if (proc.exitCode !== 0 && proc.signalCode) {
+                  forceRemoveSandboxContainer(sbx.engine, sbx.containerName);
+                }
+              } finally {
+                await sbx.cleanup();
+              }
+            } else {
+              proc = Bun.spawnSync(cmd, {
+                cwd: absRoot,
+                env: buildMinimalSubprocessEnv(qaBaseEnv),
+                stdout: "pipe",
+                stderr: "pipe",
+                timeout: Math.min(45000, budgets.maxDurationMs)
+              });
+            }
             if (proc.exitCode === 0) {
-              if (runPendingDir && fs6.existsSync(runPendingDir)) {
-                fs6.rmSync(runPendingDir, { recursive: true, force: true });
+              if (runPendingDir && fs8.existsSync(runPendingDir)) {
+                fs8.rmSync(runPendingDir, { recursive: true, force: true });
               }
               return { passed: true };
             }
-            if (latestFailedPendingDir && latestFailedPendingDir !== runPendingDir && fs6.existsSync(latestFailedPendingDir)) {
-              fs6.rmSync(latestFailedPendingDir, { recursive: true, force: true });
+            if (latestFailedPendingDir && latestFailedPendingDir !== runPendingDir && fs8.existsSync(latestFailedPendingDir)) {
+              fs8.rmSync(latestFailedPendingDir, { recursive: true, force: true });
             }
             latestFailedPendingDir = runPendingDir;
             const out = new TextDecoder().decode(proc.stdout) + `
@@ -5000,12 +5702,12 @@ async function runBlackBoxQa(options) {
           if (finding) {
             if (finding.reproPassed === 0 && latestFailedPendingDir) {
               playwrightPendingDirAbs = latestFailedPendingDir;
-            } else if (latestFailedPendingDir && fs6.existsSync(latestFailedPendingDir)) {
-              fs6.rmSync(latestFailedPendingDir, { recursive: true, force: true });
+            } else if (latestFailedPendingDir && fs8.existsSync(latestFailedPendingDir)) {
+              fs8.rmSync(latestFailedPendingDir, { recursive: true, force: true });
             }
             rawFindings.push(finding);
-          } else if (latestFailedPendingDir && fs6.existsSync(latestFailedPendingDir)) {
-            fs6.rmSync(latestFailedPendingDir, { recursive: true, force: true });
+          } else if (latestFailedPendingDir && fs8.existsSync(latestFailedPendingDir)) {
+            fs8.rmSync(latestFailedPendingDir, { recursive: true, force: true });
           }
         }
       }
@@ -5032,7 +5734,7 @@ async function runBlackBoxQa(options) {
         if (dataCfg.odcs && adapter.engine === "sqlite" && dataCfg.path) {
           const odcsCheck = resolveConfinedRepoPath(absRoot, dataCfg.odcs, "surfaces.data.odcs");
           const dbCheck = resolveConfinedRepoPath(absRoot, dataCfg.path, "surfaces.data.path");
-          if (odcsCheck.ok && dbCheck.ok && fs6.existsSync(odcsCheck.absPath)) {
+          if (odcsCheck.ok && dbCheck.ok && fs8.existsSync(odcsCheck.absPath)) {
             const recon = reconcileOdcsContractAgainstSqlite(absRoot, odcsCheck.absPath, {
               dbPath: dbCheck.absPath,
               writeAudit: false
@@ -5266,53 +5968,53 @@ async function runBlackBoxQa(options) {
         }
       }
       pruneEvidenceDirectory(evidenceRoot);
-    } else if (playwrightPendingDirAbs && fs6.existsSync(playwrightPendingDirAbs)) {
-      fs6.rmSync(playwrightPendingDirAbs, { recursive: true, force: true });
+    } else if (playwrightPendingDirAbs && fs8.existsSync(playwrightPendingDirAbs)) {
+      fs8.rmSync(playwrightPendingDirAbs, { recursive: true, force: true });
     }
-    const pendingRoot = path6.join(resolvedReportRootAbs, "evidence", ".pending");
-    if (fs6.existsSync(pendingRoot)) {
-      fs6.rmSync(pendingRoot, { recursive: true, force: true });
+    const pendingRoot = path9.join(resolvedReportRootAbs, "evidence", ".pending");
+    if (fs8.existsSync(pendingRoot)) {
+      fs8.rmSync(pendingRoot, { recursive: true, force: true });
     }
   }
   let jsonPath;
   let mdPath;
   if (options.writeReports !== false) {
     const reportRootAbs = resolvedReportRootAbs;
-    const reportRootRel = path6.relative(absRoot, reportRootAbs) || ".";
+    const reportRootRel = path9.relative(absRoot, reportRootAbs) || ".";
     const confineToReportRoot = (candidate, label) => {
       const repoCheck = resolveConfinedRepoPath(absRoot, candidate, label);
       if (!repoCheck.ok) {
         throw new Error(repoCheck.error);
       }
-      if (repoCheck.absPath !== reportRootAbs && !repoCheck.absPath.startsWith(reportRootAbs + path6.sep)) {
+      if (repoCheck.absPath !== reportRootAbs && !repoCheck.absPath.startsWith(reportRootAbs + path9.sep)) {
         throw new Error(`Refused ${label} '${redactQaText(candidate, 100)}': config output path must stay inside report directory '${reportRootRel}' (cannot overwrite repository source/config files).`);
       }
       return repoCheck.absPath;
     };
     const effectiveOutDir = !options.outDir && fileCfg.output?.dir ? confineToReportRoot(fileCfg.output.dir, "output.dir") : reportRootAbs;
-    jsonPath = fileCfg.output?.json_path ? confineToReportRoot(fileCfg.output.json_path, "output.json_path") : confineToReportRoot(path6.join(effectiveOutDir, "qa-findings.json"), "output.json_path");
-    mdPath = fileCfg.output?.md_path ? confineToReportRoot(fileCfg.output.md_path, "output.md_path") : confineToReportRoot(path6.join(effectiveOutDir, "qa-findings.md"), "output.md_path");
-    fs6.mkdirSync(reportRootAbs, { recursive: true });
-    fs6.mkdirSync(path6.dirname(jsonPath), { recursive: true });
-    fs6.mkdirSync(path6.dirname(mdPath), { recursive: true });
-    const reportRootReal = fs6.realpathSync(reportRootAbs);
+    jsonPath = fileCfg.output?.json_path ? confineToReportRoot(fileCfg.output.json_path, "output.json_path") : confineToReportRoot(path9.join(effectiveOutDir, "qa-findings.json"), "output.json_path");
+    mdPath = fileCfg.output?.md_path ? confineToReportRoot(fileCfg.output.md_path, "output.md_path") : confineToReportRoot(path9.join(effectiveOutDir, "qa-findings.md"), "output.md_path");
+    fs8.mkdirSync(reportRootAbs, { recursive: true });
+    fs8.mkdirSync(path9.dirname(jsonPath), { recursive: true });
+    fs8.mkdirSync(path9.dirname(mdPath), { recursive: true });
+    const reportRootReal = fs8.realpathSync(reportRootAbs);
     for (const targetFile of [jsonPath, mdPath]) {
-      const parentReal = fs6.realpathSync(path6.dirname(targetFile));
-      if (parentReal !== reportRootReal && !parentReal.startsWith(reportRootReal + path6.sep)) {
+      const parentReal = fs8.realpathSync(path9.dirname(targetFile));
+      if (parentReal !== reportRootReal && !parentReal.startsWith(reportRootReal + path9.sep)) {
         throw new Error(`Refused report write: parent directory resolves outside report directory '${reportRootRel}'.`);
       }
       try {
-        if (fs6.lstatSync(targetFile).isSymbolicLink()) {
-          throw new Error(`Refused report write: target '${path6.basename(targetFile)}' is a symlink.`);
+        if (fs8.lstatSync(targetFile).isSymbolicLink()) {
+          throw new Error(`Refused report write: target '${path9.basename(targetFile)}' is a symlink.`);
         }
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("Refused report write:"))
           throw err;
       }
     }
-    fs6.writeFileSync(jsonPath, JSON.stringify(report, null, 2) + `
+    fs8.writeFileSync(jsonPath, JSON.stringify(report, null, 2) + `
 `, "utf8");
-    fs6.writeFileSync(mdPath, renderQaFindingsMarkdown(report) + `
+    fs8.writeFileSync(mdPath, renderQaFindingsMarkdown(report) + `
 `, "utf8");
   }
   return { report, jsonPath, mdPath };
@@ -5399,7 +6101,7 @@ function parseQaArgs(argv) {
   return { positionals, flags, errors };
 }
 async function runQaCli(argv, opts = {}) {
-  const rawCwd = opts.cwd ? path7.resolve(opts.cwd) : process.cwd();
+  const rawCwd = opts.cwd ? path10.resolve(opts.cwd) : process.cwd();
   const programLabel = opts.programLabel ?? "bun scripts/qa.js";
   const { positionals, flags, errors: parseErrors } = parseQaArgs(argv);
   if (parseErrors.length > 0) {
@@ -5409,13 +6111,13 @@ async function runQaCli(argv, opts = {}) {
   }
   const qaAction = positionals[0] ?? "detect";
   const rootFlag = typeof flags.root === "string" ? flags.root : undefined;
-  const qaRoot = rootFlag ? path7.resolve(rawCwd, rootFlag) : rawCwd;
+  const qaRoot = rootFlag ? path10.resolve(rawCwd, rootFlag) : rawCwd;
   if (flags.help === true || qaAction === "help" || qaAction === "-h") {
-    console.log(`Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--record-video --env <local|disposable>] [--record-trace --env <local|disposable>] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`);
+    console.log(`Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--record-video --env <local|disposable>] [--record-trace --env <local|disposable>] [--sandbox <host|docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <img@sha256:...>] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`);
     return 0;
   }
   if (qaAction === "self-test") {
-    const tmpDir = fs7.mkdtempSync(path7.join(os.tmpdir(), "black-box-qa-selftest-"));
+    const tmpDir = fs9.mkdtempSync(path10.join(os2.tmpdir(), "black-box-qa-selftest-"));
     let srv = null;
     const checks = [];
     const record = (name, ok, detail) => checks.push({ name, ok, detail });
@@ -5424,11 +6126,11 @@ async function runQaCli(argv, opts = {}) {
       record("guardrail:readonly-sql", validateReadOnlySql("SELECT 1").ok && !validateReadOnlySql("DELETE FROM orders").ok);
       record("guardrail:strict-booleans", parseStrictBooleanFlag("allow-mutations", "false").ok && parseStrictBooleanFlag("allow-mutations", "false").value === false && !parseStrictBooleanFlag("allow-mutations", "maybe").ok);
       record("guardrail:path-confinement", !resolveConfinedRepoPath(tmpDir, "../escape.json", "output.json_path").ok);
-      const dbPath = path7.join(tmpDir, "demo.sqlite");
+      const dbPath = path10.join(tmpDir, "demo.sqlite");
       const db = new Database3(dbPath);
       db.exec(`CREATE TABLE mart_orders (order_id TEXT, amount REAL); INSERT INTO mart_orders VALUES ('O-1', -10.0);`);
       db.close();
-      fs7.writeFileSync(path7.join(tmpDir, "semantic.yaml"), `table: mart_orders
+      fs9.writeFileSync(path10.join(tmpDir, "semantic.yaml"), `table: mart_orders
 metrics:
   - name: net_rev
     expression: "SUM(amount)"
@@ -5437,7 +6139,7 @@ dimensions:
     table: mart_orders
     column: no_such_col
 `, "utf8");
-      fs7.writeFileSync(path7.join(tmpDir, "ai-captured.jsonl"), [
+      fs9.writeFileSync(path10.join(tmpDir, "ai-captured.jsonl"), [
         JSON.stringify({ id: "a1", response: { answer: "Revenue is 100", citations: ["mart_orders"] } }),
         JSON.stringify({ id: "a2", response: { answer: "No citation here" } })
       ].join(`
@@ -5505,10 +6207,10 @@ dimensions:
       const r = qaRes.report;
       record("surfaces:all-5-evaluated", ["api", "ui", "data", "semantic", "ai"].every((s) => r.surfacesEvaluated.includes(s)));
       record("repro:verified-and-flaky-separated", r.findings.some((f) => f.target.includes("/broken") && f.status === "verified") && r.findings.some((f) => f.target.includes("/flaky") && f.status === "flaky"));
-      const rawJson = qaRes.jsonPath ? fs7.readFileSync(qaRes.jsonPath, "utf8") : "";
+      const rawJson = qaRes.jsonPath ? fs9.readFileSync(qaRes.jsonPath, "utf8") : "";
       record("redaction:secrets-and-pii-scrubbed", Boolean(rawJson) && !rawJson.includes(syntheticToken) && !rawJson.includes("ops@example-corp.com") && rawJson.includes("[REDACTED:"));
-      const siblingMcp = opts.mcpScriptPath ?? path7.resolve(import.meta.dir, "qa-findings-mcp.js");
-      if (qaRes.jsonPath && fs7.existsSync(siblingMcp)) {
+      const siblingMcp = opts.mcpScriptPath ?? path10.resolve(import.meta.dir, "qa-findings-mcp.js");
+      if (qaRes.jsonPath && fs9.existsSync(siblingMcp)) {
         const spec = { command: process.execPath, args: [siblingMcp, "--report", qaRes.jsonPath], cwd: tmpDir };
         const tools = listMcpToolsSync(spec);
         const listCall = callMcpToolSync(spec, "qa_list_findings", { status: "verified" });
@@ -5528,13 +6230,14 @@ dimensions:
     } finally {
       if (srv)
         srv.stop(true);
-      fs7.rmSync(tmpDir, { recursive: true, force: true });
+      fs9.rmSync(tmpDir, { recursive: true, force: true });
     }
   }
   if (qaAction === "detect") {
     const info = detectQaEnvironment(qaRoot);
+    const sandbox = probeSandboxCapabilities();
     if (flags.json) {
-      console.log(JSON.stringify(info, null, 2));
+      console.log(JSON.stringify({ ...info, sandbox }, null, 2));
       return 0;
     }
     console.log(`Black-Box QA Environment Detection (${info.targetRoot})`);
@@ -5547,13 +6250,14 @@ dimensions:
     console.log(`  Built-in    : ${info.tools.builtin.join(", ")}`);
     const extSummary = Object.entries(info.tools.external).map(([k, v]) => `${k}=${v.installed ? "installed" : "not-found"}`).join(", ");
     console.log(`  External    : ${extSummary}`);
+    console.log(`  Sandbox     : engine=${sandbox.engine} (${sandbox.available ? sandbox.version ?? "ready" : "not-available"}, platform=${sandbox.platform}); gVisor=${sandbox.runscAvailable ? "available" : "unavailable"}`);
     return 0;
   }
   if (qaAction === "mcp") {
-    const reportPath = typeof flags.report === "string" ? path7.resolve(qaRoot, flags.report) : fs7.existsSync(path7.join(qaRoot, ".sdd/audit/qa/qa-findings.json")) ? path7.join(qaRoot, ".sdd/audit/qa/qa-findings.json") : path7.join(qaRoot, ".qa-reports/qa-findings.json");
-    const defaultSiblingMcp = path7.resolve(import.meta.dir, "qa-findings-mcp.js");
+    const reportPath = typeof flags.report === "string" ? path10.resolve(qaRoot, flags.report) : fs9.existsSync(path10.join(qaRoot, ".sdd/audit/qa/qa-findings.json")) ? path10.join(qaRoot, ".sdd/audit/qa/qa-findings.json") : path10.join(qaRoot, ".qa-reports/qa-findings.json");
+    const defaultSiblingMcp = path10.resolve(import.meta.dir, "qa-findings-mcp.js");
     const mcpScript = opts.mcpScriptPath ?? defaultSiblingMcp;
-    if (!fs7.existsSync(mcpScript)) {
+    if (!fs9.existsSync(mcpScript)) {
       console.error(`QA findings MCP script not found at '${mcpScript}'.`);
       return 1;
     }
@@ -5630,6 +6334,16 @@ dimensions:
     };
     const allowMcpEnvVars = typeof flags["allow-mcp-env"] === "string" ? flags["allow-mcp-env"].split(",").map((s) => s.trim()).filter(Boolean) : [];
     const cliDsnEnv = typeof flags["dsn-env"] === "string" ? flags["dsn-env"].trim() : undefined;
+    const rawSandbox = typeof flags.sandbox === "string" ? flags.sandbox.trim().toLowerCase() : undefined;
+    if (rawSandbox && rawSandbox !== "host" && rawSandbox !== "docker" && rawSandbox !== "podman") {
+      console.error(`Invalid --sandbox '${rawSandbox}' (expected host|docker|podman).`);
+      return 1;
+    }
+    const rawRuntime = typeof flags["sandbox-runtime"] === "string" ? flags["sandbox-runtime"].trim().toLowerCase() : undefined;
+    if (rawRuntime && rawRuntime !== "runc" && rawRuntime !== "runsc") {
+      console.error(`Invalid --sandbox-runtime '${rawRuntime}' (expected runc|runsc).`);
+      return 1;
+    }
     const res = await runBlackBoxQa({
       targetRoot: qaRoot,
       configOverride: mergedCfg,
@@ -5641,6 +6355,9 @@ dimensions:
       allowExternalEvals: flags["allow-external-evals"] === true,
       recordVideo: recordVideoFlag,
       recordTrace: recordTraceFlag,
+      sandboxMode: rawSandbox,
+      sandboxRuntime: rawRuntime,
+      sandboxImage: typeof flags["sandbox-image"] === "string" ? flags["sandbox-image"] : undefined,
       dsnEnv: cliDsnEnv,
       explicitEnvironment: cliEnv,
       outDir: typeof flags.out === "string" ? flags.out : undefined

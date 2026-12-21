@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SDD Forge — Read-Only Mission Control &amp; Run Replay</title>
+  <title>SDD Forge — Mission Control &amp; Run Replay</title>
   <!-- SDD_CSP_META -->
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -17,7 +17,7 @@
       </div>
     </div>
     <div class="topbar-meta">
-      <span class="pill pill-readonly">READ-ONLY</span>
+      <span class="pill pill-readonly" id="mode-badge">READ-ONLY</span>
       <span class="pill pill-conn" id="conn-badge">CONNECTING</span>
       <span class="meta-text" id="updated-at">--</span>
     </div>
@@ -27,6 +27,10 @@
 
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="overview" role="tab" aria-selected="true">Workspace Overview</button>
+    <button class="tab" data-tab="control" role="tab" aria-selected="false">Control Plane</button>
+    <button class="tab" data-tab="dag" role="tab" aria-selected="false">DAG Waves</button>
+    <button class="tab" data-tab="inspector" role="tab" aria-selected="false">Spec &amp; Diff</button>
+    <button class="tab" data-tab="qa" role="tab" aria-selected="false">QA &amp; Evidence <span class="tab-count" id="tab-qa-count">0</span></button>
     <button class="tab" data-tab="workers" role="tab" aria-selected="false">Active Workers <span class="tab-count" id="tab-workers-count">0</span></button>
     <button class="tab" data-tab="replay" role="tab" aria-selected="false">Run Replay <span class="tab-count" id="tab-replay-count">0</span></button>
     <button class="tab" data-tab="governance" role="tab" aria-selected="false">Governance &amp; Signals</button>
@@ -34,6 +38,10 @@
 
   <main class="content">
     <section class="panel active" id="panel-overview"></section>
+    <section class="panel" id="panel-control"></section>
+    <section class="panel" id="panel-dag"></section>
+    <section class="panel" id="panel-inspector"></section>
+    <section class="panel" id="panel-qa"></section>
     <section class="panel" id="panel-workers"></section>
     <section class="panel" id="panel-replay"></section>
     <section class="panel" id="panel-governance"></section>
@@ -43,6 +51,11 @@
     <span id="privacy-notice"></span>
   </footer>
 
+  <!-- SDD_CONTROL_BOOTSTRAP -->
+  <script src="/modules/dag.js"></script>
+  <script src="/modules/inspector.js"></script>
+  <script src="/modules/qa-replay.js"></script>
+  <script src="/modules/control.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

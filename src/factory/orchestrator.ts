@@ -11,6 +11,7 @@ import { checkInputsHygiene } from "../inputs-hygiene.ts";
 import { computeInputsFingerprint } from "../inputs-manifest.ts";
 import { loadProject } from "../loader.ts";
 import { captureFactoryFailureReplay } from "../qa-evidence.ts";
+import type { SandboxConfig } from "../sandbox/runner.ts";
 import { runSkillScout } from "../skill-scout.ts";
 import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { writeTaskSpecSlice } from "../spec-slicer.ts";
@@ -43,6 +44,7 @@ import {
   type ConcurrencySlotHandle,
 } from "./concurrency.ts";
 import { getFactoryPreset } from "./presets.ts";
+import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
 import {
   appendFactoryRunLog,
   archiveResolvedIssues,
@@ -176,6 +178,8 @@ export interface RunFactoryOptions {
   skillScoutHook?: SkillScoutHookStage;
   /** Opt-in: trigger post-run self-improvement Arena if friction threshold is crossed (clean runs skip at $0.00) */
   selfImprove?: boolean;
+  /** Opt-in container + egress-filtered worker sandbox override (`--sandbox=docker|podman`) */
+  sandbox?: SandboxConfig;
   /** Execute `.sdd/tools.yaml#capabilities.test_runner` pre-review gate even under mock driver (always on for live drivers) */
   runTestGate?: boolean;
   /** Enable/disable `governance.doubt_driven` adversarial_critic dispatch explicitly (defaults to config for live drivers) */
@@ -492,6 +496,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const liveTracker = options._liveTracker;
   let workerSeq = 0;
 
+  const effectiveSandbox: SandboxConfig | undefined = options.sandbox ?? initialProject.config.factory?.sandbox;
   const wrapDriver = (raw: WorkerDriver): WorkerDriver => {
     const needSlot = typeof maxGlobalLlmWorkers === "number" && maxGlobalLlmWorkers > 0;
     const needBp = useBackpressure && (raw.id !== "mock" || Boolean(options.enableBackpressure));
@@ -519,6 +524,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             ...brief,
             ...(silenceTimeoutMs > 0 && brief.silenceTimeoutMs === undefined ? { silenceTimeoutMs } : {}),
             ...(mcpPolicy && !brief.mcpPolicy ? { mcpPolicy } : {}),
+            ...(effectiveSandbox && !brief.sandbox ? { sandbox: effectiveSandbox } : {}),
             ...(boardDigest ? { boardDigest } : {}),
             ...(liveTracker
               ? {
@@ -1079,6 +1085,25 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   let prevVerifyDiffSha: string | null = null;
 
   while (step < maxSteps) {
+    // Cooperative pause checkpoint requested from Control Plane UI (`POST /api/runs/pause`)
+    if (!options.dryRun && isPauseRequested(rootDir, initiativeId)) {
+      clearPauseFlag(rootDir, initiativeId);
+      saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+      options.onEvent?.(`[PAUSE] Cooperative pause requested via Control Plane UI before step ${step + 1}.`);
+      return {
+        runId,
+        status: "BLOCKED",
+        driver: driverId,
+        blockedReason: "Paused cooperatively via Control Plane UI (resume with `sdd factory resume` or UI Resume button).",
+        reconciliation: reconciliationSummary,
+        fixCyclesUsed,
+        stepsExecuted: step,
+        totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+        pullRequest: activePr ?? undefined,
+        timeline,
+      };
+    }
+
     const project = loadProject(rootDir, loadOpts);
     if (step > 0) {
       const budgetHalt = checkRunBudget(`step ${step + 1}`, project);

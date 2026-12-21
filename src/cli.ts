@@ -795,6 +795,25 @@ async function main() {
         }
       }
 
+      const rawSandboxFlag = typeof flags.sandbox === "string" ? flags.sandbox.trim().toLowerCase() : undefined;
+      if (rawSandboxFlag && rawSandboxFlag !== "host" && rawSandboxFlag !== "docker" && rawSandboxFlag !== "podman") {
+        console.error(`Invalid --sandbox '${rawSandboxFlag}' (expected host|docker|podman).`);
+        process.exit(1);
+      }
+      const rawSandboxRuntime =
+        typeof flags["sandbox-runtime"] === "string" ? flags["sandbox-runtime"].trim().toLowerCase() : undefined;
+      if (rawSandboxRuntime && rawSandboxRuntime !== "runc" && rawSandboxRuntime !== "runsc") {
+        console.error(`Invalid --sandbox-runtime '${rawSandboxRuntime}' (expected runc|runsc).`);
+        process.exit(1);
+      }
+      const sandboxOverride =
+        rawSandboxFlag || rawSandboxRuntime
+          ? {
+              mode: (rawSandboxFlag as "host" | "docker" | "podman") ?? "host",
+              ...(rawSandboxRuntime ? { runtime: rawSandboxRuntime as "runc" | "runsc" } : {}),
+            }
+          : undefined;
+
       const res = await runFactory({
         rootDir,
         initiativeId,
@@ -808,6 +827,7 @@ async function main() {
         preset: presetFlag,
         autonomyRung: rungFlag,
         ifChanged: ifChangedFlag,
+        ...(sandboxOverride ? { sandbox: sandboxOverride } : {}),
         scoutSkills: Boolean(flags["scout-skills"]) ? true : undefined,
         skillScoutHook:
           typeof flags["scout-hook"] === "string"
@@ -1052,16 +1072,26 @@ async function main() {
         process.exit(1);
       }
 
+      const controlEnabled = Boolean(flags.control || flags["allow-actions"]);
       try {
         const running = startFactoryUiServer({
           workspaceRoot: uiRoot,
           port: rawPort,
           projectFilter,
           initiativeFilter: initiativeId,
+          controlEnabled,
         });
-        console.log(`SDD Forge Read-Only Live UI started (loopback 127.0.0.1 ONLY, zero mutation endpoints):`);
+        console.log(
+          controlEnabled
+            ? `SDD Forge Interactive Control Plane UI started (loopback 127.0.0.1 ONLY, --control enabled):`
+            : `SDD Forge Read-Only Live UI started (loopback 127.0.0.1 ONLY, zero mutation endpoints; pass --control for interactive actions):`,
+        );
         console.log(`\n${running.bootstrapUrl}\n`);
-        console.log(`  Security : One-time bootstrap URL -> HttpOnly SameSite=Strict cookie; no CORS; Cache-Control: no-store`);
+        console.log(
+          controlEnabled
+            ? `  Security : Exact bound Host/Origin; one-time bootstrap URL -> HttpOnly cookie + memory-only X-SDD-CSRF token; CAS gate approvals; audited to .sdd/audit/ui-actions.jsonl`
+            : `  Security : Exact bound Host; one-time bootstrap URL -> HttpOnly SameSite=Strict cookie; no CORS; Cache-Control: no-store`,
+        );
         console.log(`  Tip      : Open the full URL above (including ?token=...) or pass --open to launch your browser. Press Ctrl+C to stop.`);
 
         if (flags.open) {

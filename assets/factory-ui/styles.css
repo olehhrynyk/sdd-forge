@@ -198,3 +198,25 @@ tr.clickable:hover { background: rgba(148, 163, 184, 0.06); }
   color: var(--muted);
   font-size: 12px;
 }
+
+/* Control Plane, DAG, Inspector & QA Replay extensions */
+.ctrl-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.ctrl-select, .ctrl-input { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; font-family: inherit; font-size: 12px; }
+.btn-primary { background: #238636; border-color: #2ea043; color: #ffffff; }
+.btn-primary:hover { background: #2ea043; }
+.btn-danger { background: #6e1418; border-color: #f85149; color: #ffdcd7; }
+.btn-danger:hover { background: #8c1d22; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.row-between { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.code-box { background: #010409; border: 1px solid #30363d; border-radius: 6px; padding: 12px; font-size: 12px; line-height: 1.5; max-height: 420px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: #c9d1d9; }
+.comment-row { border: 1px solid #21262d; background: #0d1117; border-radius: 6px; padding: 10px 12px; margin-top: 8px; }
+.dag-canvas-wrap { overflow-x: auto; background: #010409; border: 1px solid #30363d; border-radius: 8px; padding: 12px; }
+.dag-svg { display: block; }
+.artifact-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-top: 8px; }
+.artifact-item { border: 1px solid #30363d; background: #0d1117; border-radius: 8px; padding: 10px 12px; }
+.warn-banner { background: #2b1d07; border: 1px solid #9e6a03; border-left: 3px solid #d29922; border-radius: 6px; padding: 10px 12px; font-size: 12px; color: #f2cc60; margin-bottom: 12px; }
+.ok-banner { background: #0d2818; border: 1px solid #238636; border-left: 3px solid #3fb950; border-radius: 6px; padding: 10px 12px; font-size: 12px; color: #7ee787; margin-bottom: 12px; }
+.ctrl-toast { border-radius: 6px; padding: 10px 12px; font-size: 12px; margin-bottom: 12px; border: 1px solid #30363d; }
+.ctrl-toast-ok { background: #0d2818; border-color: #238636; color: #7ee787; }
+.ctrl-toast-err { background: #490202; border-color: #f85149; color: #ffa198; }
+.pill-control { background: #132f21; color: #7ee787; border: 1px solid #2ea043; }

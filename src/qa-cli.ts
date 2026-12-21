@@ -13,6 +13,7 @@ import {
   type QaTargetConfig,
 } from "./black-box-qa.ts";
 import { callMcpToolSync, listMcpToolsSync } from "./mcp-client.ts";
+import { probeSandboxCapabilities, type SandboxEngineMode, type SandboxRuntimeMode } from "./sandbox/runner.ts";
 
 export interface QaCliOptions {
   cwd?: string;
@@ -108,7 +109,7 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
 
   if (flags.help === true || qaAction === "help" || qaAction === "-h") {
     console.log(
-      `Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--record-video --env <local|disposable>] [--record-trace --env <local|disposable>] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`,
+      `Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--record-video --env <local|disposable>] [--record-trace --env <local|disposable>] [--sandbox <host|docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <img@sha256:...>] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`,
     );
     return 0;
   }
@@ -265,8 +266,9 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
 
   if (qaAction === "detect") {
     const info = detectQaEnvironment(qaRoot);
+    const sandbox = probeSandboxCapabilities();
     if (flags.json) {
-      console.log(JSON.stringify(info, null, 2));
+      console.log(JSON.stringify({ ...info, sandbox }, null, 2));
       return 0;
     }
     console.log(`Black-Box QA Environment Detection (${info.targetRoot})`);
@@ -289,6 +291,9 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
       .map(([k, v]) => `${k}=${v.installed ? "installed" : "not-found"}`)
       .join(", ");
     console.log(`  External    : ${extSummary}`);
+    console.log(
+      `  Sandbox     : engine=${sandbox.engine} (${sandbox.available ? sandbox.version ?? "ready" : "not-available"}, platform=${sandbox.platform}); gVisor=${sandbox.runscAvailable ? "available" : "unavailable"}`,
+    );
     return 0;
   }
 
@@ -413,6 +418,17 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
         : [];
     const cliDsnEnv = typeof flags["dsn-env"] === "string" ? flags["dsn-env"].trim() : undefined;
 
+    const rawSandbox = typeof flags.sandbox === "string" ? flags.sandbox.trim().toLowerCase() : undefined;
+    if (rawSandbox && rawSandbox !== "host" && rawSandbox !== "docker" && rawSandbox !== "podman") {
+      console.error(`Invalid --sandbox '${rawSandbox}' (expected host|docker|podman).`);
+      return 1;
+    }
+    const rawRuntime = typeof flags["sandbox-runtime"] === "string" ? flags["sandbox-runtime"].trim().toLowerCase() : undefined;
+    if (rawRuntime && rawRuntime !== "runc" && rawRuntime !== "runsc") {
+      console.error(`Invalid --sandbox-runtime '${rawRuntime}' (expected runc|runsc).`);
+      return 1;
+    }
+
     const res = await runBlackBoxQa({
       targetRoot: qaRoot,
       configOverride: mergedCfg,
@@ -424,6 +440,9 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
       allowExternalEvals: flags["allow-external-evals"] === true,
       recordVideo: recordVideoFlag,
       recordTrace: recordTraceFlag,
+      sandboxMode: rawSandbox as SandboxEngineMode | undefined,
+      sandboxRuntime: rawRuntime as SandboxRuntimeMode | undefined,
+      sandboxImage: typeof flags["sandbox-image"] === "string" ? flags["sandbox-image"] : undefined,
       dsnEnv: cliDsnEnv,
       explicitEnvironment: cliEnv,
       outDir: typeof flags.out === "string" ? flags.out : undefined,

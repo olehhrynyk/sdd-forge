@@ -1,7 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import path from "node:path";
 import { normalizeUsage, parseCliUsageFromJson } from "../../cost-tracker.ts";
+import {
+  forceRemoveSandboxContainer,
+  prepareContainerSandboxInvocation,
+  type SandboxConfig,
+} from "../../sandbox/runner.ts";
+import type { SandboxProviderKind } from "../../sandbox/credentials.ts";
 import type { FactoryDriverId } from "../../types.ts";
 import { resolveAllowedMcpTools } from "../harness-check.ts";
 import { classifyWorkerFailure } from "../reliability.ts";
@@ -184,8 +191,39 @@ async function runSubprocessAsync(
     silenceTimeoutMs?: number;
     killGraceMs?: number;
     onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void;
+    sandbox?: SandboxConfig;
+    provider?: SandboxProviderKind;
+    workDirReadOnly?: boolean;
   },
 ) {
+  const sbx = options.sandbox;
+  if (sbx?.mode === "docker" || sbx?.mode === "podman") {
+    const inv = await prepareContainerSandboxInvocation({
+      engine: sbx.mode,
+      runtime: sbx.runtime,
+      provider: options.provider ?? "generic",
+      image: sbx.image,
+      workDir: options.cwd,
+      workDirReadOnly: options.workDirReadOnly,
+      commandArgs: args,
+      networkMode: sbx.network?.mode,
+      allowDomains: sbx.network?.allow_domains,
+      allowLoopbackPorts: sbx.network?.allow_loopback_ports,
+      passEnv: sbx.pass_env,
+      auditLogPath: path.join(options.cwd, ".sdd/audit/egress.jsonl"),
+      memory: sbx.memory,
+      cpus: sbx.cpus,
+      pidsLimit: sbx.pids_limit,
+    });
+    try {
+      return await runWatchedSubprocess(inv.args, {
+        ...options,
+        onTerminate: () => forceRemoveSandboxContainer(inv.engine, inv.containerName),
+      });
+    } finally {
+      await inv.cleanup();
+    }
+  }
   return runWatchedSubprocess(args, options);
 }
 
@@ -240,6 +278,9 @@ export class ClaudeCliDriver implements WorkerDriver {
       killGraceMs: brief.killGraceMs,
       onActivity: brief.onActivity,
       label: `${brief.role}/${brief.model} (${brief.stage})`,
+      sandbox: brief.sandbox,
+      provider: "claude",
+      workDirReadOnly: mode === "readonly",
     });
     const parsed = parseCliUsageFromJson(res.stdout, brief.model);
     const summaryText = parsed.text ?? res.stdout;
@@ -344,6 +385,9 @@ export class CodexCliDriver implements WorkerDriver {
         killGraceMs: brief.killGraceMs,
         onActivity: brief.onActivity,
         label: `${brief.role}/${explicitModel || "codex-default"} (${brief.stage})`,
+        sandbox: brief.sandbox,
+        provider: "codex",
+        workDirReadOnly: mode === "readonly",
       });
       if (fs.existsSync(lastMsgFile)) {
         lastMessage = fs.readFileSync(lastMsgFile, "utf8").trim();
@@ -775,6 +819,9 @@ export class AntigravityCliDriver implements WorkerDriver {
       killGraceMs: brief.killGraceMs,
       onActivity: brief.onActivity,
       label: `${brief.role}/${resolvedModel} [agy] (${brief.stage})`,
+      sandbox: brief.sandbox,
+      provider: "antigravity",
+      workDirReadOnly: mode === "readonly",
       env: {
         SDD_ACCESS_MODE: mode,
         SDD_ALLOW_WEB_SEARCH: brief.allowWebSearch ? "1" : "0",

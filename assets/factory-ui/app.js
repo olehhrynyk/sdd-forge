@@ -597,11 +597,32 @@
       "workspace=" + snap.workspaceName + " | hash=" + snap.hash;
     document.getElementById("updated-at").textContent = "Updated " + snap.generatedAt;
     document.getElementById("privacy-notice").textContent = snap.privacyNotice;
+    const modeBadge = document.getElementById("mode-badge");
+    if (modeBadge) {
+      const isCtrl = snap.mode === "control";
+      modeBadge.textContent = isCtrl ? "CONTROL PLANE" : "READ-ONLY";
+      modeBadge.className = "pill " + (isCtrl ? "pill-control" : "pill-readonly");
+    }
+    const qaCountEl = document.getElementById("tab-qa-count");
+    if (qaCountEl) {
+      const totalQa = (snap.qaReports || []).reduce((n, r) => n + (r.verifiedCount || 0), 0) + (snap.evidence || []).length;
+      qaCountEl.textContent = String(totalQa);
+    }
     renderKpis(snap);
     renderOverview(snap);
     renderWorkers(snap);
     renderReplay(snap);
     renderGovernance(snap);
+    const mods = window.SddUiModules || {};
+    const helpers = { el, clear, verdictPill, copyCmdBox, refreshSnapshot: fetchSnapshot };
+    const ctrlPanel = document.getElementById("panel-control");
+    if (ctrlPanel && typeof mods.renderControlPanel === "function") mods.renderControlPanel(ctrlPanel, snap, helpers);
+    const dagPanel = document.getElementById("panel-dag");
+    if (dagPanel && typeof mods.renderDagPanel === "function") mods.renderDagPanel(dagPanel, snap, helpers);
+    const inspPanel = document.getElementById("panel-inspector");
+    if (inspPanel && typeof mods.renderInspectorPanel === "function") mods.renderInspectorPanel(inspPanel, snap, helpers);
+    const qaPanel = document.getElementById("panel-qa");
+    if (qaPanel && typeof mods.renderQaReplayPanel === "function") mods.renderQaReplayPanel(qaPanel, snap, helpers);
   }
 
   function setupTabs() {

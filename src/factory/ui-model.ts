@@ -6,9 +6,15 @@ import { discoverProjects, listInitiatives, loadProject } from "../loader.ts";
 import { SECRET_PATTERNS } from "../secret-scanner.ts";
 import { resolveGlobalStateDir } from "./concurrency.ts";
 import { listBoardEntries } from "./context-board.ts";
+import {
+  collectWorkspaceQaAndEvidence,
+  type UiEvidenceArtifactEntry,
+  type UiQaReportSummary,
+} from "./evidence-index.ts";
 import { readLiveRuns, type LiveRunSnapshot } from "./live-state.ts";
 import { buildWorkspaceInbox, type InboxItem } from "./operations.ts";
 import { buildFactoryRetro } from "./reliability.ts";
+import { listSupervisedRuns, type SupervisedRunRecord } from "./run-supervisor.ts";
 import { listPullRequests } from "./vcs/index.ts";
 
 export const UI_CAPS = {
@@ -173,7 +179,7 @@ export interface UiSpecSummary {
 
 export interface FactoryUiSnapshot {
   schemaVersion: "1.0.0";
-  mode: "readonly";
+  mode: "readonly" | "control";
   generatedAt: string;
   hash: string;
   workspaceName: string;
@@ -209,11 +215,14 @@ export interface FactoryUiSnapshot {
   }>;
   activeRuns: LiveRunSnapshot[];
   activeSlots: UiSlotSummary[];
+  supervisedRuns: SupervisedRunRecord[];
   timelines: UiRunTimeline[];
   runHistory: UiRunHistoryEntry[];
   prs: UiPrSummary[];
   boardGists: UiBoardGistSummary[];
   governance: UiGovernanceItem[];
+  qaReports: UiQaReportSummary[];
+  evidence: UiEvidenceArtifactEntry[];
   evolution: {
     arenaRuns: UiArenaSummary[];
     specs: UiSpecSummary[];
@@ -380,7 +389,7 @@ function resolveTargetProducts(workspaceRoot: string): Array<{ rootDir: string; 
  */
 export function buildFactoryUiSnapshot(
   workspaceRoot: string,
-  opts?: { projectFilter?: string; initiativeFilter?: string; nowMs?: number },
+  opts?: { projectFilter?: string; initiativeFilter?: string; nowMs?: number; controlEnabled?: boolean },
 ): FactoryUiSnapshot {
   const absRoot = path.resolve(workspaceRoot);
   const projectFilter = opts?.projectFilter?.trim().toLowerCase() || "";
@@ -636,13 +645,19 @@ export function buildFactoryUiSnapshot(
   const totalTokens = timelines.reduce((sum, t) => sum + t.totalTokens, 0);
   const totalCostUsd = Math.round(timelines.reduce((sum, t) => sum + t.totalCostUsd, 0) * 10_000) / 10_000;
 
+  const qaAndEvidence = collectWorkspaceQaAndEvidence(absRoot, opts?.projectFilter);
+  const supervisedRuns = listSupervisedRuns(absRoot);
+  const uiMode: "readonly" | "control" = opts?.controlEnabled ? "control" : "readonly";
+
   const corePayload = {
     schemaVersion: "1.0.0" as const,
-    mode: "readonly" as const,
+    mode: uiMode,
     workspaceName: redactSensitiveText(path.basename(absRoot), 80),
     caps: UI_CAPS,
     privacyNotice:
-      "Read-only sanitized projection: secret patterns and raw emails are redacted, .env/process.env are excluded, and field/record counts are bounded. Review before sharing exported HTML snapshots externally.",
+      uiMode === "control"
+        ? "Interactive local Control Plane (loopback-only, operator --control enabled): secret patterns and raw emails are redacted, gate approvals enforce compare-and-swap SHA checks, and actions are audited to .sdd/audit/ui-actions.jsonl."
+        : "Read-only sanitized projection: secret patterns and raw emails are redacted, .env/process.env are excluded, and field/record counts are bounded. Review before sharing exported HTML snapshots externally.",
     overview: {
       products: products.length,
       initiatives: inbox.length,
@@ -657,11 +672,14 @@ export function buildFactoryUiSnapshot(
     inbox,
     activeRuns,
     activeSlots: readGlobalSlotLeases(),
+    supervisedRuns,
     timelines: timelines.slice(-UI_CAPS.maxProducts),
     runHistory: runHistory.slice(-UI_CAPS.maxRunsHistory),
     prs: prs.slice(0, UI_CAPS.maxPrs),
     boardGists: boardGists.slice(-UI_CAPS.maxBoardEntries),
     governance: governance.slice(0, UI_CAPS.maxProducts * 2),
+    qaReports: qaAndEvidence.qaReports,
+    evidence: qaAndEvidence.evidence,
     evolution: {
       arenaRuns,
       specs,
