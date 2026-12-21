@@ -15,6 +15,10 @@ node_modules/
 # Ephemeral SDD Factory worktrees & local code-graph caches
 .sdd/worktrees/
 **/.sdd/worktrees/
+.sdd/audit/evidence/
+**/.sdd/audit/evidence/
+.qa-reports/evidence/
+**/.qa-reports/evidence/
 .codegraph/
 **/.codegraph/
 .graphify/

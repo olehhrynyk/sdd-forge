@@ -148,6 +148,8 @@ export interface FactoryRunResult {
   };
   fixCyclesUsed: number;
   stepsExecuted: number;
+  /** Relative path to redacted offline HTML failure replay when STALLED or fix retries exhausted */
+  failureReplayPath?: string;
   totalUsage?: TokenUsage;
   pullRequest?: PullRequestRecord;
   /** Optional post-run self-improvement report (when factory.self_improve.enabled or --self-improve is active) */

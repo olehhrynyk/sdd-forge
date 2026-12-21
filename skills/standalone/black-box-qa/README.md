@@ -108,10 +108,25 @@ To let Claude Code, Codex, Antigravity, or Cursor query verified findings safely
 }
 ```
 
-Available read-only MCP tools:
+Available read-only MCP tools (expose sanitized finding metadata & relative `evidence/` artifact paths only — never raw binary video/trace bytes):
 - `qa_list_findings({ severity?, surface?, status?, limit? })`
 - `qa_get_finding({ id })`
 - `qa_get_repro({ id })`
+
+### D. Optional Failure Video & Replay Recording (Cross-Platform, Local/Disposable Only)
+To capture visual or step-by-step replay evidence for `2/2` confirmed bugs across macOS, Windows, Linux, and headless CI without installing extra packages:
+
+```bash
+# Built-in zero-dep redacted asciicast (.cast) + offline replay.html (+ Playwright trace.zip if --allow-external-runners)
+bun .claude/skills/black-box-qa/scripts/qa.js run --root . --config qa-target.yaml --env local --record-trace
+
+# Also capture Playwright .webm video for failing UI specs (requires Playwright already on PATH + --allow-external-runners)
+bun .claude/skills/black-box-qa/scripts/qa.js run --root . --config qa-target.yaml --env local --allow-external-runners --record-video
+```
+
+- **Retain-on-failure only:** Passing and flaky (`1/2`) probes immediately discard pending recordings. Only `2/2` `verified` findings promote artifacts into `.qa-reports/evidence/<run-id>/<finding-id>/`.
+- **Self-gitignored & bounded:** The harness automatically creates `.qa-reports/evidence/.gitignore` (`*`) so `git add -A` never stages recordings, enforces per-artifact (50 MB) and total (200 MB / latest 5 runs) caps, and ignores `record_video` / `record_trace` if set in untrusted repo `qa-target.yaml`.
+- **Redaction boundary:** Built-in `.cast` and `replay.html` pass every frame through `redactQaText()`. Browser pixels (`.webm` / `trace.zip` screenshots) **cannot** be mechanically redacted — use synthetic test data only and never record against `staging` or `production`.
 
 ---
 
@@ -124,6 +139,7 @@ Available read-only MCP tools:
 | **SQL queries & DSNs** | `SELECT` / `WITH` / `PRAGMA` / `EXPLAIN` only + blocked admin functions + real `READ ONLY` transactions + `ROLLBACK` (Postgres `SET TRANSACTION READ ONLY`, MySQL pinned `reserve()` + `START TRANSACTION READ ONLY`); Postgres/MySQL require operator CLI `--dsn-env <VAR>` (never auto-read from repo config) and validate DSN host against loopback / `allow_hosts + --allow-non-local` | Pass `--dsn-env QA_DB_URL` on CLI and connect with a **least-privilege read-only DB role** (a `READ ONLY` transaction cannot block privileged `SECURITY DEFINER` functions) |
 | **Output paths** | Repo-config `output.*` paths are strictly confined inside a dedicated report subfolder (`.qa-reports/` / `.sdd/audit/qa/` or operator `--out <subdir>`; `--out .` is refused) with `lstat` + `realpath` symlink checks — cannot overwrite repo source/config files | Pass `--out <subdir>` on CLI to choose a different report subdirectory inside the repo |
 | **External runners, evals & MCP** | `schemathesis`, `hurl`, `playwright`, `duckdb`, `mf`/`dbt`/`cubejs`, `promptfoo`/`pytest`, and `.mcp.json` commands are **disabled by default**, ignore repo-config opt-ins, resolve binaries strictly from system `PATH` (never repo `node_modules/.bin`), never expand secrets into MCP `args`, and never expand ambient `process.env` into QA `.mcp.json` `env` blocks unless explicitly listed via `--allow-mcp-env`. Hurl enforces `--max-redirs 0` and blocks non-`.hurl` targets, empty audits, `location`, `connect-to`, `resolve`, `proxy`, `unix-socket`, `output`, and non-standard HTTP methods. | Operator CLI flags only (strict boolean parsing — `--flag=false` disables): `--allow-external-runners`, `--allow-mcp-exec`, `--allow-mcp-env V1,V2`, or `--allow-external-evals`. **Playwright trust boundary:** `--allow-external-runners` executes local Playwright specs as trusted test code (the harness passes `QA_ALLOWED_HOSTS` / `QA_ALLOW_MUTATIONS`, but does not network-sandbox browser specs — use only on trusted/disposable repos or inside a network-isolated container). |
+| **Failure video & replay** | Disabled by default; `record_video` / `record_trace` in repo `qa-target.yaml` are ignored (`security_fence`); unconditionally blocked on `staging`/`production`; auto-writes `evidence/.gitignore` (`*`), retains only `2/2` `verified` failures, caps at 5 runs / 200 MB | Pass CLI `--record-trace` or `--record-video` **and** explicit CLI `--env local\|disposable` (plus `--allow-external-runners` for Playwright `.zip`/`.webm`) |
 | **Flake filter** | `min_repro_runs: 2` (`2/2` = `verified`, `1/2` = non-blocking `flaky`) | Tune `min_repro_runs` (`1..5`) in `qa-target.yaml` |
 
 > **License:** This standalone skill bundle includes a copy of the MIT `LICENSE` inside the folder so copying `black-box-qa/` preserves attribution and license terms.

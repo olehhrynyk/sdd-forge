@@ -164,6 +164,8 @@
         "worktree_isolation": { "type": "boolean", "default": true },
         "enforce_diff_scope": { "type": "boolean", "default": true },
         "max_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "verify_fix_cycles": { "type": "integer", "minimum": 0, "maximum": 5, "default": 2 },
+        "max_total_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 },
         "verifier_fallback_driver": { "type": "string", "enum": ["mock", "claude-cli", "codex-cli", "antigravity-cli", "openhands", "in-session"] },
         "skill_scout": {
           "type": "object",

@@ -514,9 +514,12 @@ export async function dispatchWithBackpressure(
   brief: Pick<WorkerBrief, "runId" | "role" | "stage">,
   opts: BackpressureOptions,
 ): Promise<WorkerResult & { retriesUsed?: number }> {
-  const maxRetries = opts.maxRetries ?? 3;
-  const baseDelayMs = opts.baseDelayMs ?? 1500;
-  const maxDelayMs = opts.maxDelayMs ?? 30_000;
+  const rawRetries = opts.maxRetries ?? 3;
+  const maxRetries = Number.isFinite(rawRetries) ? Math.max(0, Math.min(10, Math.floor(rawRetries))) : 3;
+  const rawBaseDelay = opts.baseDelayMs ?? 1500;
+  const baseDelayMs = Number.isFinite(rawBaseDelay) ? Math.max(1, Math.floor(rawBaseDelay)) : 1500;
+  const rawMaxDelay = opts.maxDelayMs ?? 30_000;
+  const maxDelayMs = Number.isFinite(rawMaxDelay) ? Math.max(baseDelayMs, Math.floor(rawMaxDelay)) : 30_000;
   const now = opts.now ?? (() => Date.now());
   const sleep = opts.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
 

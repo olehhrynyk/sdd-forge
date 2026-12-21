@@ -34,9 +34,10 @@ Every finding MUST record:
 - `title`, `target`, `expected`, `actual`, `reproRuns`, `reproPassed`, `occurrences`
 - `repro` (`kind`, `summary`, plus safe `method`/`url`/`sql`/`hint`)
 - `evidence[]` (redacted snippets only)
+- `artifacts[]` *(optional, when `--record-trace` / `--record-video` is enabled in `local|disposable` for `2/2` `verified` findings)*: sanitized relative paths confined under `evidence/...` (`cast`, `html-replay`, `playwright-trace`, `playwright-video`), byte size, SHA-256, and `redaction` (`"text-redacted"` or `"unredactable-pixels"`). Report root also records `evidencePolicy` (`recorded`, `disclaimer`). **Privacy notice:** `.webm` video and Playwright trace screenshots cannot be mechanically redacted — never record against `staging` or `production`.
 
 ## 5. File & Read-Only MCP Handoff
 
 - **File interface (works everywhere):** `.qa-reports/qa-findings.json` + `.qa-reports/qa-findings.md`.
-- **Read-only MCP interface (with Bun):** `bun <skill-dir>/scripts/qa-findings-mcp.js --report .qa-reports/qa-findings.json` exposes `qa_list_findings`, `qa_get_finding`, and `qa_get_repro` — **never** executes shell commands from the report file and **never** mutates finding status.
+- **Read-only MCP interface (with Bun):** `bun <skill-dir>/scripts/qa-findings-mcp.js --report .qa-reports/qa-findings.json` exposes `qa_list_findings`, `qa_get_finding`, and `qa_get_repro` (returning sanitized `artifacts[]` relative-path metadata only, never raw binary bytes) — **never** executes shell commands from the report file and **never** mutates finding status.
 - Hand verified findings off to a coding agent or debugger (e.g., `diagnosing-bugs`) for white-box root-cause fixing; re-run black-box QA afterward to confirm the fix.

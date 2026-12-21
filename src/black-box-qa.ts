@@ -4,6 +4,15 @@ import path from "node:path";
 import { buildMinimalSubprocessEnv, callMcpToolSync, type McpServerSpec } from "./mcp-client.ts";
 import { runAiQaSurface, type QaAiConfig } from "./qa-ai.ts";
 import {
+  createEvidenceQuotaState,
+  ensureSelfGitignoredEvidenceDir,
+  EVIDENCE_PRIVACY_DISCLAIMER,
+  preparePlaywrightRecordingInvocation,
+  promotePlaywrightArtifacts,
+  pruneEvidenceDirectory,
+  writeVerifiedQaFindingReplay,
+} from "./qa-evidence.ts";
+import {
   buildQaFindingsLedger,
   readResponseBodyBounded,
   redactQaText,
@@ -50,6 +59,9 @@ export interface QaTargetConfig {
   allow_external_runners?: boolean;
   /** Explicit opt-in required before spawning `.mcp.json` commands during QA. */
   allow_mcp_exec?: boolean;
+  /** Ignored in repo config (security fence); recording requires operator CLI --record-video/--record-trace + --env local|disposable. */
+  record_video?: boolean;
+  record_trace?: boolean;
   min_repro_runs?: number;
   budgets?: {
     max_requests?: number;
@@ -131,6 +143,10 @@ export interface QaRunOptions {
   allowMcpEnvVars?: string[];
   /** Operator-only CLI opt-in: allow executing external AI eval suites (promptfoo, pytest) in local|disposable. */
   allowExternalEvals?: boolean;
+  /** Operator-only CLI opt-in: record failure replay/video evidence on verified 2/2 bugs (requires explicitEnvironment: local|disposable). */
+  recordVideo?: boolean;
+  /** Operator-only CLI opt-in: record Playwright trace + redacted replay evidence on verified 2/2 bugs (requires explicitEnvironment: local|disposable). */
+  recordTrace?: boolean;
   /** Operator-only CLI `--dsn-env <VAR>` authorization for Postgres/MySQL connections (repo config cannot self-select ambient DB env vars). */
   dsnEnv?: string;
   /** Operator-supplied `--env` value (required alongside `allowMutations`). */
@@ -1212,6 +1228,11 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
   const allowMutations =
     Boolean(options.allowMutations) &&
     (options.explicitEnvironment === "local" || options.explicitEnvironment === "disposable");
+  const isLocalOrDisposableExplicit =
+    options.explicitEnvironment === "local" || options.explicitEnvironment === "disposable";
+  const recordVideo = Boolean(options.recordVideo) && isLocalOrDisposableExplicit;
+  const recordTrace = Boolean(options.recordTrace) && isLocalOrDisposableExplicit;
+  const recordEvidence = recordVideo || recordTrace;
   const minReproRuns = Math.max(1, Math.min(5, fileCfg.min_repro_runs ?? 2));
   const budgets = {
     maxRequests: Math.max(1, fileCfg.budgets?.max_requests ?? 50),
@@ -1269,6 +1290,46 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
       reason:
         "Ignored repo config 'surfaces.ai.allow_external_evals: true': external AI evals require explicit operator CLI flag (--allow-external-evals).",
     });
+  }
+  if ((fileCfg.record_video || fileCfg.record_trace) && !recordEvidence) {
+    skippedSurfaces.push({
+      surface: "policy",
+      adapter: "security_fence",
+      reason:
+        "Ignored repo config 'record_video'/'record_trace': failure recording requires explicit operator CLI flags (--record-video or --record-trace AND --env local|disposable).",
+    });
+  }
+  if ((options.recordVideo || options.recordTrace) && !recordEvidence) {
+    skippedSurfaces.push({
+      surface: "policy",
+      adapter: "security_fence",
+      reason:
+        "Refused failure evidence recording without explicit operator --env local|disposable (always blocked on staging/production).",
+    });
+  }
+
+  // Pre-resolve report directory when evidence recording or report writing is enabled so Playwright `.pending/` stays confined inside `<reportDir>/evidence/.pending/`
+  const defaultReportDir = detected.isSddProject ? ".sdd/audit/qa" : ".qa-reports";
+  let resolvedReportRootAbs: string | undefined;
+  let playwrightPendingDirAbs: string | undefined;
+  if (options.writeReports !== false || recordEvidence) {
+    const preCheck = resolveConfinedRepoPath(
+      absRoot,
+      options.outDir ?? defaultReportDir,
+      options.outDir ? "--out" : "output.dir",
+    );
+    if (!preCheck.ok) {
+      throw new Error(preCheck.error);
+    }
+    if (preCheck.absPath === absRoot) {
+      throw new Error(
+        `Refused ${options.outDir ? "--out" : "output.dir"} '${redactQaText(options.outDir ?? defaultReportDir, 80)}': report directory must be a dedicated subdirectory inside target repository (cannot be repository root).`,
+      );
+    }
+    resolvedReportRootAbs = preCheck.absPath;
+    if (recordEvidence) {
+      ensureSelfGitignoredEvidenceDir(resolvedReportRootAbs);
+    }
   }
   const requirements =
     fileCfg.requirements && fileCfg.requirements.length > 0
@@ -1824,8 +1885,20 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
               "Playwright execution runs trusted test code and requires operator CLI flag --allow-external-runners AND environment: local|disposable (repo config cannot self-authorize).",
           });
         } else if (fs.existsSync(specConfined.absPath)) {
+          let pwRunIdx = 0;
+          let latestFailedPendingDir: string | undefined;
           const finding = await runWithReproConfirmation(minReproRuns, async () => {
-            const proc = Bun.spawnSync([pwBin, "test", specConfined.absPath, "--reporter=line"], {
+            pwRunIdx++;
+            let cmd = [pwBin, "test", specConfined.absPath, "--reporter=line"];
+            let runPendingDir: string | undefined;
+            if (recordEvidence && resolvedReportRootAbs) {
+              runPendingDir = path.join(resolvedReportRootAbs, "evidence", ".pending", `pw-run-${pwRunIdx}`);
+              cmd = preparePlaywrightRecordingInvocation(pwBin, specConfined.absPath, runPendingDir, {
+                recordTrace,
+                recordVideo,
+              });
+            }
+            const proc = Bun.spawnSync(cmd, {
               cwd: absRoot,
               env: buildMinimalSubprocessEnv({
                 QA_BASE_URL: uiBaseCheck.url.toString(),
@@ -1838,7 +1911,16 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
               stderr: "pipe",
               timeout: Math.min(45_000, budgets.maxDurationMs),
             });
-            if (proc.exitCode === 0) return { passed: true };
+            if (proc.exitCode === 0) {
+              if (runPendingDir && fs.existsSync(runPendingDir)) {
+                fs.rmSync(runPendingDir, { recursive: true, force: true });
+              }
+              return { passed: true };
+            }
+            if (latestFailedPendingDir && latestFailedPendingDir !== runPendingDir && fs.existsSync(latestFailedPendingDir)) {
+              fs.rmSync(latestFailedPendingDir, { recursive: true, force: true });
+            }
+            latestFailedPendingDir = runPendingDir;
             const out = new TextDecoder().decode(proc.stdout) + "\n" + new TextDecoder().decode(proc.stderr);
             return {
               passed: false,
@@ -1860,7 +1942,16 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
               },
             };
           });
-          if (finding) rawFindings.push(finding);
+          if (finding) {
+            if (finding.reproPassed === 0 && latestFailedPendingDir) {
+              playwrightPendingDirAbs = latestFailedPendingDir;
+            } else if (latestFailedPendingDir && fs.existsSync(latestFailedPendingDir)) {
+              fs.rmSync(latestFailedPendingDir, { recursive: true, force: true });
+            }
+            rawFindings.push(finding);
+          } else if (latestFailedPendingDir && fs.existsSync(latestFailedPendingDir)) {
+            fs.rmSync(latestFailedPendingDir, { recursive: true, force: true });
+          }
         }
       }
     }
@@ -2123,6 +2214,14 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
     toolsDetected,
     skippedSurfaces,
     rawFindings,
+    ...(recordEvidence
+      ? {
+          evidencePolicy: {
+            recorded: true,
+            disclaimer: EVIDENCE_PRIVACY_DISCLAIMER,
+          },
+        }
+      : {}),
     budgetUsage: {
       requestsUsed: httpState.requestsUsed,
       maxRequests: budgets.maxRequests,
@@ -2131,24 +2230,37 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
     },
   });
 
+  // Retain-on-failure evidence promotion for `verified` (2/2) findings ONLY when operator enabled recording
+  if (recordEvidence && resolvedReportRootAbs) {
+    const quota = createEvidenceQuotaState();
+    const runTag = `run-${Date.now()}`;
+    const verifiedFindings = report.findings.filter((f) => f.status === "verified");
+    if (verifiedFindings.length > 0) {
+      const evidenceRoot = ensureSelfGitignoredEvidenceDir(resolvedReportRootAbs, { cleanPending: false });
+      for (const vf of verifiedFindings) {
+        const arts = writeVerifiedQaFindingReplay(resolvedReportRootAbs, runTag, vf, quota);
+        if (vf.adapter === "playwright" && playwrightPendingDirAbs) {
+          arts.push(...promotePlaywrightArtifacts(resolvedReportRootAbs, playwrightPendingDirAbs, runTag, vf.id, quota));
+          playwrightPendingDirAbs = undefined;
+        }
+        if (arts.length > 0) {
+          vf.artifacts = [...(vf.artifacts ?? []), ...arts].slice(0, 8);
+        }
+      }
+      pruneEvidenceDirectory(evidenceRoot);
+    } else if (playwrightPendingDirAbs && fs.existsSync(playwrightPendingDirAbs)) {
+      fs.rmSync(playwrightPendingDirAbs, { recursive: true, force: true });
+    }
+    const pendingRoot = path.join(resolvedReportRootAbs, "evidence", ".pending");
+    if (fs.existsSync(pendingRoot)) {
+      fs.rmSync(pendingRoot, { recursive: true, force: true });
+    }
+  }
+
   let jsonPath: string | undefined;
   let mdPath: string | undefined;
   if (options.writeReports !== false) {
-    const defaultDir = detected.isSddProject ? ".sdd/audit/qa" : ".qa-reports";
-    const reportRootCheck = resolveConfinedRepoPath(
-      absRoot,
-      options.outDir ?? defaultDir,
-      options.outDir ? "--out" : "output.dir",
-    );
-    if (!reportRootCheck.ok) {
-      throw new Error(reportRootCheck.error);
-    }
-    const reportRootAbs = reportRootCheck.absPath;
-    if (reportRootAbs === absRoot) {
-      throw new Error(
-        `Refused ${options.outDir ? "--out" : "output.dir"} '${redactQaText(options.outDir ?? defaultDir, 80)}': report directory must be a dedicated subdirectory inside target repository (cannot be repository root).`,
-      );
-    }
+    const reportRootAbs = resolvedReportRootAbs!;
     const reportRootRel = path.relative(absRoot, reportRootAbs) || ".";
 
     const confineToReportRoot = (candidate: string, label: string): string => {

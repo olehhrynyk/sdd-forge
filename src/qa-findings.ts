@@ -40,6 +40,29 @@ export interface QaReproDescriptor {
   hint?: string;
 }
 
+export type QaEvidenceArtifactKind =
+  | "playwright-trace"
+  | "playwright-video"
+  | "cast"
+  | "html-replay"
+  | "factory-replay";
+
+export interface QaEvidenceArtifact {
+  kind: QaEvidenceArtifactKind;
+  /** Relative path strictly confined inside the report folder (e.g. "evidence/run-1/QA-001/replay.html"). */
+  path: string;
+  bytes: number;
+  sha256: string;
+  durationMs?: number;
+  tool: string;
+  redaction: "text-redacted" | "unredactable-pixels";
+}
+
+export interface QaEvidencePolicy {
+  recorded: boolean;
+  disclaimer: string;
+}
+
 export interface QaFindingInput {
   severity: QaSeverity;
   surface: QaSurface;
@@ -55,6 +78,7 @@ export interface QaFindingInput {
   evaluation?: QaEvaluationSummary;
   repro: QaReproDescriptor;
   evidence?: string[];
+  artifacts?: QaEvidenceArtifact[];
 }
 
 export interface QaFinding {
@@ -76,6 +100,7 @@ export interface QaFinding {
   evaluation?: QaEvaluationSummary;
   repro: QaReproDescriptor;
   evidence: string[];
+  artifacts?: QaEvidenceArtifact[];
 }
 
 export interface QaSkippedSurface {
@@ -94,6 +119,7 @@ export interface QaFindingsReport {
   surfacesEvaluated: QaSurface[];
   toolsDetected: Record<string, boolean>;
   skippedSurfaces: QaSkippedSurface[];
+  evidencePolicy?: QaEvidencePolicy;
   budgetUsage?: {
     requestsUsed: number;
     maxRequests: number;
@@ -259,6 +285,46 @@ const SEVERITY_RANK: Record<QaSeverity, number> = {
  * Classifies findings (`verified` only when reproduced consistently across `minReproRuns`,
  * otherwise non-blocking `flaky`), scrubs all secrets/PII, and deduplicates by SHA-256 fingerprint.
  */
+const VALID_ARTIFACT_KINDS = new Set<QaEvidenceArtifactKind>([
+  "playwright-trace",
+  "playwright-video",
+  "cast",
+  "html-replay",
+  "factory-replay",
+]);
+
+/**
+ * Sanitizes and validates `artifacts[]` metadata, strictly rejecting absolute paths,
+ * `..` traversal, backslashes, or unknown artifact kinds. Never reads or embeds raw file bytes.
+ */
+export function sanitizeQaArtifacts(rawArtifacts?: QaEvidenceArtifact[]): QaEvidenceArtifact[] {
+  if (!Array.isArray(rawArtifacts)) return [];
+  const clean: QaEvidenceArtifact[] = [];
+  for (const a of rawArtifacts) {
+    if (!a || typeof a !== "object") continue;
+    if (!VALID_ARTIFACT_KINDS.has(a.kind)) continue;
+    const rel = String(a.path ?? "").replaceAll("\\", "/").trim();
+    if (!rel || rel.startsWith("/") || rel.includes("\0") || /^[A-Za-z]:/.test(rel)) continue;
+    const segments = rel.split("/").filter(Boolean);
+    if (segments.length === 0 || segments.some((s) => s === ".." || s === ".")) continue;
+    const normalizedPath = segments.join("/");
+    if (!normalizedPath.startsWith("evidence/")) continue;
+    clean.push({
+      kind: a.kind,
+      path: normalizedPath,
+      bytes: Math.max(0, Math.floor(Number(a.bytes) || 0)),
+      sha256: String(a.sha256 ?? "").replace(/[^a-f0-9]/gi, "").slice(0, 64),
+      ...(typeof a.durationMs === "number" && Number.isFinite(a.durationMs)
+        ? { durationMs: Math.max(0, Math.round(a.durationMs)) }
+        : {}),
+      tool: redactQaText(a.tool ?? "builtin", 48),
+      redaction: a.redaction === "unredactable-pixels" ? "unredactable-pixels" : "text-redacted",
+    });
+    if (clean.length >= 8) break;
+  }
+  return clean;
+}
+
 export function buildQaFindingsLedger(params: {
   targetRoot: string;
   environment: QaEnvironment;
@@ -268,6 +334,7 @@ export function buildQaFindingsLedger(params: {
   toolsDetected: Record<string, boolean>;
   skippedSurfaces: QaSkippedSurface[];
   rawFindings: QaFindingInput[];
+  evidencePolicy?: QaEvidencePolicy;
   budgetUsage?: QaFindingsReport["budgetUsage"];
   generatedAt?: string;
 }): QaFindingsReport {
@@ -308,6 +375,7 @@ export function buildQaFindingsLedger(params: {
       .map((e) => redactQaText(e, 320))
       .filter(Boolean)
       .slice(0, 8);
+    const cleanArtifacts = sanitizeQaArtifacts(item.artifacts);
 
     const cleanRepro: QaReproDescriptor = {
       kind: item.repro.kind,
@@ -332,6 +400,14 @@ export function buildQaFindingsLedger(params: {
           existing.evidence.push(ev);
         }
       }
+      if (cleanArtifacts.length > 0) {
+        existing.artifacts = existing.artifacts ?? [];
+        for (const art of cleanArtifacts) {
+          if (!existing.artifacts.some((e) => e.path === art.path) && existing.artifacts.length < 8) {
+            existing.artifacts.push(art);
+          }
+        }
+      }
       continue;
     }
 
@@ -354,6 +430,7 @@ export function buildQaFindingsLedger(params: {
       ...(item.evaluation ? { evaluation: item.evaluation } : {}),
       repro: cleanRepro,
       evidence: cleanEvidence,
+      ...(cleanArtifacts.length > 0 ? { artifacts: cleanArtifacts } : {}),
     });
   }
 
@@ -388,7 +465,10 @@ export function buildQaFindingsLedger(params: {
 
   const usesV11 =
     params.surfacesEvaluated.some((s) => s === "semantic" || s === "ai") ||
-    findings.some((f) => f.surface === "semantic" || f.surface === "ai" || Boolean(f.evaluation));
+    Boolean(params.evidencePolicy) ||
+    findings.some(
+      (f) => f.surface === "semantic" || f.surface === "ai" || Boolean(f.evaluation) || Boolean(f.artifacts?.length),
+    );
 
   return {
     schemaVersion: usesV11 ? "1.1.0" : "1.0.0",
@@ -404,6 +484,14 @@ export function buildQaFindingsLedger(params: {
       ...(s.adapter ? { adapter: redactQaText(s.adapter, 40) } : {}),
       reason: redactQaText(s.reason, 220),
     })),
+    ...(params.evidencePolicy
+      ? {
+          evidencePolicy: {
+            recorded: Boolean(params.evidencePolicy.recorded),
+            disclaimer: redactQaText(params.evidencePolicy.disclaimer, 280),
+          },
+        }
+      : {}),
     ...(params.budgetUsage ? { budgetUsage: params.budgetUsage } : {}),
     summary: {
       total: findings.length,
@@ -485,6 +573,12 @@ export function renderQaFindingsMarkdown(report: QaFindingsReport): string {
       lines.push(`- **Redacted Evidence:**`);
       for (const ev of f.evidence) lines.push(`  - ${ev}`);
     }
+    if (f.artifacts && f.artifacts.length > 0) {
+      lines.push(`- **Recorded Failure Artifacts (local/disposable, gitignored):**`);
+      for (const art of f.artifacts) {
+        lines.push(`  - \`${art.kind}\`: \`${art.path}\` (${art.bytes}B, tool=\`${art.tool}\`, redaction=\`${art.redaction}\`)`);
+      }
+    }
     lines.push(``);
   }
 
@@ -550,6 +644,9 @@ export function readSanitizedQaFindingsReport(reportPath: string): QaFindingsRep
       ...(f.repro?.hint ? { hint: redactQaText(f.repro.hint, 280) } : {}),
     },
     evidence: Array.isArray(f.evidence) ? f.evidence.map((e) => redactQaText(e, 320)).slice(0, 8) : [],
+    ...(Array.isArray(f.artifacts) && sanitizeQaArtifacts(f.artifacts).length > 0
+      ? { artifacts: sanitizeQaArtifacts(f.artifacts) }
+      : {}),
   }));
 
   const bySeverity: Record<QaSeverity, number> = { critical: 0, high: 0, medium: 0, low: 0 };
@@ -584,6 +681,14 @@ export function readSanitizedQaFindingsReport(reportPath: string): QaFindingsRep
           reason: redactQaText(s.reason ?? "", 220),
         }))
       : [],
+    ...(raw.evidencePolicy && typeof raw.evidencePolicy === "object"
+      ? {
+          evidencePolicy: {
+            recorded: Boolean(raw.evidencePolicy.recorded),
+            disclaimer: redactQaText(raw.evidencePolicy.disclaimer ?? "", 280),
+          },
+        }
+      : {}),
     ...(raw.budgetUsage ? { budgetUsage: raw.budgetUsage } : {}),
     summary: {
       total: sanitizedFindings.length,

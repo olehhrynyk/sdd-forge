@@ -349,6 +349,10 @@ export interface SddConfig {
     max_parallel_workers?: number;
     worktree_isolation?: boolean;
     max_fix_cycles?: number;
+    /** Maximum Stage 6 runtime_verify / QA repair retries (default: 2, clamped <= max_fix_cycles) */
+    verify_fix_cycles?: number;
+    /** Global cumulative fix-cycle circuit breaker across all stages & waves (default: 8) */
+    max_total_fix_cycles?: number;
     /** Run an independent stage_reviewer after discovery, requirements, specification, planning, and each implementation wave */
     review_every_phase?: boolean;
     /** Stage 1 Q&A mode: "direct" (legacy single-shot) | "human" (pause for human answers) | "agent-then-human" (2nd agent answers -> Gate 2 human) */

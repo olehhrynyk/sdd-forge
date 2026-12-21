@@ -123,7 +123,35 @@ Every engine passes through the same mechanical `validateReadOnlySql()` wall (`S
 
 ---
 
-## 5. Consuming Findings via File or Read-Only MCP
+## 5. Failure Video & Replay Recording + Factory Bounded Retries
+
+### Cross-Platform Failure Evidence (macOS, Windows, Linux, Headless CI)
+When debugging `2/2` confirmed bugs locally, opt into retain-on-failure recording via CLI flags (**never** auto-installs FFmpeg/Playwright/asciinema and **unconditionally blocked** on `staging`/`production`):
+
+```bash
+# Built-in zero-dep redacted asciicast v2 (.cast) + CSP-safe offline replay.html
+# (+ Playwright trace.zip if --allow-external-runners and Playwright is on PATH)
+bun run qa run -- --root /path/to/repo --config qa-target.yaml --env local --record-trace
+
+# Also record Playwright .webm video on UI spec failure
+bun run qa run -- --root /path/to/repo --config qa-target.yaml --env local --allow-external-runners --record-video
+```
+
+- **Zero-dep built-in replay everywhere:** Every `2/2` verified finding emits `repro.cast` (standard asciicast v2) + a self-contained offline `replay.html` (`Content-Security-Policy: default-src 'none'`, fully scrubbed by `redactQaText()`).
+- **Playwright UI traces & video:** `--record-trace` passes `--retries=0 --trace=retain-on-failure`; `--record-video` wraps Playwright in a temporary config with `video: "retain-on-failure"`. Pending captures for passing or flaky (`1/2`) probes are deleted immediately.
+- **Self-gitignored & bounded:** `<reportDir>/evidence/.gitignore` (`*`) is written automatically so `git add -A` never stages evidence; artifacts are capped at 50 MB each, 200 MB total, and the latest 5 runs. Repo `qa-target.yaml` keys `record_video` / `record_trace` are ignored with a `security_fence` notice.
+- **Privacy disclaimer:** Browser video (`.webm`) and trace screenshots contain raw pixels that cannot be mechanically redacted (`redaction: "unredactable-pixels"`). Use synthetic local test data only.
+
+### SDD Factory Bounded Retry Loops & Automatic `STALLED` Replay
+In `.sdd/config.yaml`, `factory` enforces bounded retries across both implementation review fixes and Stage 6 `runtime_verify` repairs:
+- `factory.max_fix_cycles` (default `3`): per-stage review fix cap.
+- `factory.verify_fix_cycles` (`0..5`, default `2`): bounded Stage 6 `runtime_verify` repair attempts for app/assertion defects (transient `environment` / `timeout` failures remain isolated as `ENVIRONMENT_FAILURE`). If the exact defect signature and working-tree diff SHA repeat unchanged, the factory immediately halts as `STALLED` rather than burning tokens.
+- `factory.max_total_fix_cycles` (`1..50`, default `8`): cumulative retry ceiling across all stages combined.
+- **Automatic Failure Replay:** Whenever a factory run terminates as `STALLED` or fix-exhausted `BLOCKED`, `runFactory()` automatically writes a self-gitignored redacted `repro.cast` + offline `replay.html` under `.sdd/audit/evidence/<runId>/` and returns its relative path in `result.failureReplayPath`.
+
+---
+
+## 6. Consuming Findings via File or Read-Only MCP
 
 Any coding agent (Claude Code, Codex, Antigravity, Cursor, or an SDD Factory fix loop) can consume the ledger directly from disk (`qa-findings.json` / `qa-findings.md`) **or** mount the strictly read-only stdio MCP server:
 
@@ -142,9 +170,9 @@ bun run qa mcp -- --report /path/to/.qa-reports/qa-findings.json
 }
 ```
 
-Exposed tools (strictly read-only — **zero shell execution and zero ledger mutation**):
+Exposed tools (strictly read-only — **zero raw binary bytes, zero shell execution, and zero ledger mutation**):
 - `qa_list_findings({ severity?, surface?, status?, limit? })`
 - `qa_get_finding({ id })`
-- `qa_get_repro({ id })`
+- `qa_get_repro({ id })` *(includes sanitized `artifacts[]` relative paths when present)*
 
 For copying the self-contained skill folder into an arbitrary non-SDD repository (including no-Bun workflows and customization instructions), see the co-located **[skills/standalone/black-box-qa/README.md](../../skills/standalone/black-box-qa/README.md)**. Inside SDD Forge projects, invoke **`/sdd-qa`** ([skills/core/sdd-qa/SKILL.md](../../skills/core/sdd-qa/SKILL.md)).

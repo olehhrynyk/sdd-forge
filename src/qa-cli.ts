@@ -29,6 +29,8 @@ const QA_BOOLEAN_FLAGS = new Set([
   "allow-external-runners",
   "allow-mcp-exec",
   "allow-external-evals",
+  "record-video",
+  "record-trace",
 ]);
 
 export function parseStrictBooleanFlag(name: string, raw: string | boolean | undefined): { ok: true; value: boolean } | { ok: false; error: string } {
@@ -106,7 +108,7 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
 
   if (flags.help === true || qaAction === "help" || qaAction === "-h") {
     console.log(
-      `Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`,
+      `Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--record-video --env <local|disposable>] [--record-trace --env <local|disposable>] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`,
     );
     return 0;
   }
@@ -316,12 +318,20 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
     const configPath = typeof flags.config === "string" ? flags.config : undefined;
     const baseCfg: QaTargetConfig = loadQaTargetConfig(qaRoot, configPath);
 
-    // Require explicit operator CLI `--env local|disposable` whenever `--allow-mutations` is enabled (never inherit default or repo config!)
+    // Require explicit operator CLI `--env local|disposable` whenever `--allow-mutations`, `--record-video`, or `--record-trace` is enabled
     const cliEnv = typeof flags.env === "string" ? (flags.env as QaTargetConfig["environment"]) : undefined;
     const allowMutationsFlag = flags["allow-mutations"] === true;
+    const recordVideoFlag = flags["record-video"] === true;
+    const recordTraceFlag = flags["record-trace"] === true;
     if (allowMutationsFlag && cliEnv !== "local" && cliEnv !== "disposable") {
       console.error(
         "Refusing --allow-mutations without explicit operator confirmation '--env local' or '--env disposable'.",
+      );
+      return 1;
+    }
+    if ((recordVideoFlag || recordTraceFlag) && cliEnv !== "local" && cliEnv !== "disposable") {
+      console.error(
+        "Refusing --record-video / --record-trace without explicit operator confirmation '--env local' or '--env disposable' (always blocked on staging/production).",
       );
       return 1;
     }
@@ -412,6 +422,8 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
       allowMcpExec: flags["allow-mcp-exec"] === true,
       allowMcpEnvVars,
       allowExternalEvals: flags["allow-external-evals"] === true,
+      recordVideo: recordVideoFlag,
+      recordTrace: recordTraceFlag,
       dsnEnv: cliDsnEnv,
       explicitEnvironment: cliEnv,
       outDir: typeof flags.out === "string" ? flags.out : undefined,

@@ -10,6 +10,7 @@ import { evaluateStageGate, type GatekeeperStage } from "../gatekeeper.ts";
 import { checkInputsHygiene } from "../inputs-hygiene.ts";
 import { computeInputsFingerprint } from "../inputs-manifest.ts";
 import { loadProject } from "../loader.ts";
+import { captureFactoryFailureReplay } from "../qa-evidence.ts";
 import { runSkillScout } from "../skill-scout.ts";
 import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { writeTaskSpecSlice } from "../spec-slicer.ts";
@@ -288,6 +289,12 @@ function stageToCheckKey(stage: string): GatekeeperStage | null {
   }
 }
 
+export function clampFiniteInt(value: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
 export async function runFactory(options: RunFactoryOptions): Promise<FactoryRunResult> {
   const callerRoot = path.resolve(options.rootDir);
   const loadOpts = options.initiativeId ? { initiativeId: options.initiativeId } : undefined;
@@ -359,6 +366,27 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
       _liveTracker: liveTracker ?? undefined,
       _runId: runId,
     });
+
+    // Centralized failure replay capture on STALLED or fix-exhausted BLOCKED (runs BEFORE worktree cleanup; non-fatal)
+    if (!options.dryRun && (result.status === "STALLED" || (result.status === "BLOCKED" && result.fixCyclesUsed > 0))) {
+      try {
+        const evidenceRoot = initWt?.isolated ? initWt.workDir : callerRoot;
+        const replayRel = captureFactoryFailureReplay({
+          rootDir: evidenceRoot,
+          runId: result.runId,
+          status: result.status,
+          blockedReason: result.blockedReason,
+          fixCyclesUsed: result.fixCyclesUsed,
+          timeline: result.timeline,
+        });
+        if (replayRel) {
+          result.failureReplayPath = replayRel;
+          options.onEvent?.(`[EVIDENCE] Captured redacted failure replay -> ${replayRel}`);
+        }
+      } catch {
+        // Capture failures must never alter the Factory verdict
+      }
+    }
   } finally {
     liveTracker?.finalize();
     if (initWt && preProj) {
@@ -578,9 +606,21 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const autonomous = options.autonomous ?? Boolean(initialProject.config.factory?.autonomous);
   const rawQaMode = options.qaMode ?? initialProject.config.factory?.qa_mode ?? "direct";
   const qaMode = autonomous && rawQaMode === "human" ? "agent-then-human" : rawQaMode;
-  const maxParallel = initialProject.config.factory?.max_parallel_workers ?? 3;
+  const maxParallel = clampFiniteInt(initialProject.config.factory?.max_parallel_workers, 3, 1, 16);
   const useWorktrees = initialProject.config.factory?.worktree_isolation ?? true;
-  const maxFixCycles = initialProject.config.factory?.max_fix_cycles ?? 3;
+  const maxFixCycles = clampFiniteInt(initialProject.config.factory?.max_fix_cycles, 3, 1, 10);
+  const verifyFixCyclesLimit = clampFiniteInt(
+    initialProject.config.factory?.verify_fix_cycles,
+    Math.min(2, maxFixCycles),
+    0,
+    maxFixCycles,
+  );
+  const maxTotalFixCycles = clampFiniteInt(
+    initialProject.config.factory?.max_total_fix_cycles,
+    Math.max(8, maxFixCycles * 2),
+    1,
+    50,
+  );
   const workerTimeoutMs =
     options.workerTimeoutMs ??
     presetSpec?.perWorkerTimeoutMs ??
@@ -588,7 +628,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     600_000;
   const enforceGates = options.enforceStageGatekeepers ?? true;
   const verifyDisk = options.verifyOutputFilesOnDisk ?? true;
-  const maxSteps = options.maxSteps ?? 60;
+  const maxSteps = clampFiniteInt(options.maxSteps, 60, 1, 200);
 
   const runId = options._runId ?? (initiativeId ? `factory-${initiativeId}-${Date.now()}` : `factory-${Date.now()}`);
   const requestedRung = options.autonomyRung ?? initialProject.config.factory?.autonomy_rung;
@@ -1034,6 +1074,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   let prevStage5DefectSig: string | null = null;
   let prevStage5DiffSha: string | null = null;
   let lastStage5FixSummary = "";
+  let verifyFixCyclesUsed = 0;
+  let prevVerifyDefectSig: string | null = null;
+  let prevVerifyDiffSha: string | null = null;
 
   while (step < maxSteps) {
     const project = loadProject(rootDir, loadOpts);
@@ -2118,6 +2161,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       }
 
       if (!res.ok) {
+        const failSummary = res.error ?? res.summary;
         timeline.push({
           timestamp: new Date().toISOString(),
           step,
@@ -2127,15 +2171,100 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           verdict: "FAIL",
           durationMs: res.durationMs,
           usage: res.usage,
-          summary: res.error ?? res.summary,
+          summary: failSummary,
         });
-        saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
         const isEnvFailure = res.failureKind === "environment" || res.failureKind === "timeout";
+
+        // Bounded Stage 6 runtime_verify / QA repair loop with stall detection & global fix-cycle cap
+        if (action.stage === "runtime_verify" && !isEnvFailure && verifyFixCyclesLimit > 0) {
+          const curSig = computeDefectSignature([
+            { id: "VERIFY-FAIL", axis: "spec", severity: "blocking", description: failSummary, evidence: "runtime_verify" },
+          ]);
+          const curDiff = computeWorkingTreeDiffSha(rootDir);
+          if (
+            enableStallDetection &&
+            verifyFixCyclesUsed > 0 &&
+            prevVerifyDefectSig === curSig &&
+            prevVerifyDiffSha === curDiff
+          ) {
+            saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+            return {
+              runId,
+              status: "STALLED",
+              driver: stageDriverId,
+              blockedReason: `Stage 6 runtime_verify stalled after fix cycle ${verifyFixCyclesUsed}: identical failure and zero diff change.`,
+              reconciliation: reconciliationSummary,
+              fixCyclesUsed,
+              stepsExecuted: step,
+              totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+              pullRequest: activePr ?? undefined,
+              timeline,
+            };
+          }
+          prevVerifyDefectSig = curSig;
+          prevVerifyDiffSha = curDiff;
+
+          if (verifyFixCyclesUsed < verifyFixCyclesLimit && fixCyclesUsed < maxTotalFixCycles) {
+            verifyFixCyclesUsed++;
+            fixCyclesUsed++;
+            options.onEvent?.(
+              `[VERIFY-FIX] Stage 6 runtime_verify failed; dispatching bounded repair cycle ${verifyFixCyclesUsed}/${verifyFixCyclesLimit} (global ${fixCyclesUsed}/${maxTotalFixCycles})...`,
+            );
+            const { driver: fixDriver, driverId: fixDriverId } = getDriverForRole("implementer");
+            const { model: fixModel, effort: fixEffort } = roleModel(reloaded, "implementer", fixDriverId);
+            const fixRes = await fixDriver.dispatch({
+              runId,
+              role: "implementer",
+              stage: "fix_cycle",
+              model: fixModel,
+              effort: fixEffort,
+              cwd: rootDir,
+              workerPreamblePath: preamble,
+              pointers: [
+                contextPath,
+                ...(reloaded.context.artifacts?.spec_path ? [reloaded.context.artifacts.spec_path] : []),
+                ...(reloaded.context.artifacts?.design_path ? [reloaded.context.artifacts.design_path] : []),
+              ],
+              objective: `Fix Stage 6 runtime verification / QA failure (verify cycle ${verifyFixCyclesUsed}/${verifyFixCyclesLimit}) and confirm tests pass:\n${failSummary}`,
+              timeoutMs: workerTimeoutMs,
+            });
+            timeline.push({
+              timestamp: new Date().toISOString(),
+              step,
+              action: `RUN_FIX_CYCLE(runtime_verify:${verifyFixCyclesUsed})`,
+              role: "implementer",
+              model: fixModel,
+              verdict: fixRes.ok ? "PASS" : "FAIL",
+              durationMs: fixRes.durationMs,
+              usage: fixRes.usage,
+              summary: fixRes.ok ? fixRes.summary : (fixRes.error ?? fixRes.summary),
+            });
+            if (fixRes.ok) {
+              continue;
+            }
+          } else {
+            saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+            return {
+              runId,
+              status: "STALLED",
+              driver: stageDriverId,
+              blockedReason: `Stage 6 runtime_verify exhausted retry cap (verify=${verifyFixCyclesUsed}/${verifyFixCyclesLimit}, totalFixCycles=${fixCyclesUsed}/${maxTotalFixCycles}): ${failSummary}`,
+              reconciliation: reconciliationSummary,
+              fixCyclesUsed,
+              stepsExecuted: step,
+              totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+              pullRequest: activePr ?? undefined,
+              timeline,
+            };
+          }
+        }
+
+        saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
         return {
           runId,
           status: isEnvFailure ? "ENVIRONMENT_FAILURE" : "BLOCKED",
           driver: stageDriverId,
-          blockedReason: `${isEnvFailure ? `[${res.failureKind}] ` : ""}Worker '${action.role}' failed in stage '${action.stage}': ${res.error ?? res.summary}`,
+          blockedReason: `${isEnvFailure ? `[${res.failureKind}] ` : ""}Worker '${action.role}' failed in stage '${action.stage}': ${failSummary}`,
           reconciliation: reconciliationSummary,
           fixCyclesUsed,
           stepsExecuted: step,
@@ -3447,6 +3576,21 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
     // --- Execute RUN_FIX_CYCLE (Bounded Stage 5 -> Stage 4 Fix Loop with Targeted Returns) ---
     if (action.kind === "RUN_FIX_CYCLE") {
+      if (fixCyclesUsed >= maxTotalFixCycles) {
+        saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+        return {
+          runId,
+          status: "STALLED",
+          driver: driverId,
+          blockedReason: `Factory exhausted global max_total_fix_cycles (${fixCyclesUsed}/${maxTotalFixCycles}) before Stage 5 repair.`,
+          reconciliation: reconciliationSummary,
+          fixCyclesUsed,
+          stepsExecuted: step,
+          totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+          pullRequest: activePr ?? undefined,
+          timeline,
+        };
+      }
       fixCyclesUsed++;
       stage5FixCyclesUsed++;
       const { driver: fixDriver, driverId: fixDriverId } = getDriverForRole("implementer");

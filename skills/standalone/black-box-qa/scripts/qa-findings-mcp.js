@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 127d76df8c21757c216aebd7fdd5ee47b39d22f7969c52c65b33cfa113d92d22
-// body-sha256: c570d06ce41363c98973876809750001b3a625469e761aaed4f327146eac9a9a
+// source-sha256: 7c128483e0cc6f4946ce5be6df457cb0e7ed5b3c34363fad97306f0558b99c3c
+// body-sha256: b0106f7a71be3680e8302a5abc84fe39f71d03794993e2a635b5d3a2c0f2e0b8
 // bun-version: 1.3.14
 // @bun
 
@@ -158,6 +158,45 @@ function sanitizeQaUrl(rawUrl) {
     return redactQaText(rawUrl, 320);
   }
 }
+var VALID_ARTIFACT_KINDS = new Set([
+  "playwright-trace",
+  "playwright-video",
+  "cast",
+  "html-replay",
+  "factory-replay"
+]);
+function sanitizeQaArtifacts(rawArtifacts) {
+  if (!Array.isArray(rawArtifacts))
+    return [];
+  const clean = [];
+  for (const a of rawArtifacts) {
+    if (!a || typeof a !== "object")
+      continue;
+    if (!VALID_ARTIFACT_KINDS.has(a.kind))
+      continue;
+    const rel = String(a.path ?? "").replaceAll("\\", "/").trim();
+    if (!rel || rel.startsWith("/") || rel.includes("\x00") || /^[A-Za-z]:/.test(rel))
+      continue;
+    const segments = rel.split("/").filter(Boolean);
+    if (segments.length === 0 || segments.some((s) => s === ".." || s === "."))
+      continue;
+    const normalizedPath = segments.join("/");
+    if (!normalizedPath.startsWith("evidence/"))
+      continue;
+    clean.push({
+      kind: a.kind,
+      path: normalizedPath,
+      bytes: Math.max(0, Math.floor(Number(a.bytes) || 0)),
+      sha256: String(a.sha256 ?? "").replace(/[^a-f0-9]/gi, "").slice(0, 64),
+      ...typeof a.durationMs === "number" && Number.isFinite(a.durationMs) ? { durationMs: Math.max(0, Math.round(a.durationMs)) } : {},
+      tool: redactQaText(a.tool ?? "builtin", 48),
+      redaction: a.redaction === "unredactable-pixels" ? "unredactable-pixels" : "text-redacted"
+    });
+    if (clean.length >= 8)
+      break;
+  }
+  return clean;
+}
 function readSanitizedQaFindingsReport(reportPath) {
   const abs = path.resolve(reportPath);
   if (!fs.existsSync(abs)) {
@@ -203,7 +242,8 @@ function readSanitizedQaFindingsReport(reportPath) {
       ...f.repro?.sql ? { sql: redactQaText(f.repro.sql, 320) } : {},
       ...f.repro?.hint ? { hint: redactQaText(f.repro.hint, 280) } : {}
     },
-    evidence: Array.isArray(f.evidence) ? f.evidence.map((e) => redactQaText(e, 320)).slice(0, 8) : []
+    evidence: Array.isArray(f.evidence) ? f.evidence.map((e) => redactQaText(e, 320)).slice(0, 8) : [],
+    ...Array.isArray(f.artifacts) && sanitizeQaArtifacts(f.artifacts).length > 0 ? { artifacts: sanitizeQaArtifacts(f.artifacts) } : {}
   }));
   const bySeverity = { critical: 0, high: 0, medium: 0, low: 0 };
   const bySurface = {};
@@ -235,6 +275,12 @@ function readSanitizedQaFindingsReport(reportPath) {
       ...s.adapter ? { adapter: redactQaText(s.adapter, 40) } : {},
       reason: redactQaText(s.reason ?? "", 220)
     })) : [],
+    ...raw.evidencePolicy && typeof raw.evidencePolicy === "object" ? {
+      evidencePolicy: {
+        recorded: Boolean(raw.evidencePolicy.recorded),
+        disclaimer: redactQaText(raw.evidencePolicy.disclaimer ?? "", 280)
+      }
+    } : {},
     ...raw.budgetUsage ? { budgetUsage: raw.budgetUsage } : {},
     summary: {
       total: sanitizedFindings.length,
@@ -386,7 +432,8 @@ function handleToolCall(reportPath, name, args) {
             expected: found.expected,
             actual: found.actual,
             repro: found.repro,
-            evidence: found.evidence
+            evidence: found.evidence,
+            ...found.artifacts && found.artifacts.length > 0 ? { artifacts: found.artifacts } : {}
           }, null, 2)
         }
       ]

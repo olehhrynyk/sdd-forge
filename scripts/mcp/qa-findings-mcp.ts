@@ -163,6 +163,7 @@ function handleToolCall(reportPath: string, name: string, args: Record<string, u
               actual: found.actual,
               repro: found.repro,
               evidence: found.evidence,
+              ...(found.artifacts && found.artifacts.length > 0 ? { artifacts: found.artifacts } : {}),
             },
             null,
             2,
