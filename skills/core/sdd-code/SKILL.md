@@ -32,8 +32,9 @@ Executes ready tasks from `.sdd/context.yaml#tasks` one vertical slice at a time
 2. **Execute Vertical-Slice TDD (`tdd`) + Domain Pack Safety Rules**:
    - Follow upstream `tdd`: red failing behavioral test at `task.seam` → minimal green code inside `task.output_paths`.
    - Enforce every active Domain Pack safety rule (e.g., `MERGE`, null guards, salted PII hashing).
-3. **Mandatory Anti-Slop Pass (`deslop`)**:
+3. **Mandatory Anti-Slop Pass (`deslop`) & Configurable Diff/Comment Hygiene**:
    - Before marking a task `done`, run upstream `deslop` on the diff: remove redundant wrappers, dead code, speculative helpers, leftover `TODO`/`FIXME`, `@ts-ignore`, and narrating comments.
+   - When `quality_checks.comments` (`url_only` / `forbid`) or `quality_checks.pr_size` (`max_changed_lines` / `per_task_max_lines`) are enabled in `.sdd/config.yaml`, keep diffs compact and never add inline/workaround comments without a real `https://` reference URL (exported docblocks, shebangs, and license headers remain exempt).
 4. **Verify & Mechanical Gate**:
    - Run `tool:test_runner` and `tool:linter`; log verdicts to `.sdd/audit/<initiative_id>.tsv`.
    - Update `.sdd/context.yaml#tasks` (and `bun run compile` / `bun run sync`).

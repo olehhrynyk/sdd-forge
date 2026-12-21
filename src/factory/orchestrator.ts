@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { generateSolutionArchitectureDoc, syncAdrsFromContext } from "../architecture-docs.ts";
+import { buildCommentPolicyPromptNote, runCommentPolicyCheck } from "../comment-check.ts";
 import { compileProject } from "../compiler.ts";
 import { refreshContextGraph } from "../context-graph.ts";
 import { sumTokenUsages } from "../cost-tracker.ts";
@@ -68,14 +69,17 @@ import {
 } from "./reliability.ts";
 import {
   auditWorktreeDiffScope,
+  buildPrSizePromptNote,
   captureWorkspaceMutationSnapshot,
   detectPreImplementationMutations,
   detectUnauthorizedMutations,
+  evaluatePrSizeBudget,
+  measureGitDiffBudget,
   PRE_IMPLEMENTATION_STAGES,
   type WorkspaceMutationSnapshot,
 } from "./scope-guard.ts";
 import { approveGate, persistContext, planNextFactoryAction } from "./state-machine.ts";
-import { recordTrustOutcome } from "./trust-ledger.ts";
+import { evaluateTrustCalibration, recordTrustOutcome } from "./trust-ledger.ts";
 import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver } from "./types.ts";
 import { createVcsAdapter, stampVerificationAttestation, type VcsAdapter } from "./vcs/index.ts";
 import {
@@ -2321,6 +2325,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                     ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
                     ...(project.context.artifacts?.design_path ? [project.context.artifacts.design_path] : []),
                   ];
+            const commentPolicyPromptNote = buildCommentPolicyPromptNote(project.config.quality_checks?.comments);
+            const prSizePromptNote = buildPrSizePromptNote(project.config.quality_checks?.pr_size);
             const brief: WorkerBrief = {
               runId,
               role: "implementer",
@@ -2332,7 +2338,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               taskId: task.id,
               outputPaths: task.output_paths,
               pointers,
-              objective: `Implement vertical slice ${task.id} (${task.title}) at seam '${task.seam ?? "public"}' using upstream tdd + deslop.${budgetWrapUpSuffix}`,
+              objective: `Implement vertical slice ${task.id} (${task.title}) at seam '${task.seam ?? "public"}' using upstream tdd + deslop.${commentPolicyPromptNote}${prSizePromptNote}${budgetWrapUpSuffix}`,
               timeoutMs: workerTimeoutMs,
             };
             const res = await implDriver.dispatch(brief);
@@ -2387,9 +2393,57 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             const scopeAudit = auditWorktreeDiffScope(wt.workDir, allowedForAudit, {
               beforeSnapshot: wt.isolated ? undefined : (sharedWaveBefore ?? undefined),
             });
-            if (!scopeAudit.ok) {
-              const scopeDetail = scopeAudit.violations.map((v) => v.detail).join("; ");
-              const scopeMsg = `Diff-scope violation on task ${task.id} (blocked before merge): ${scopeDetail}`;
+            const policyBlockers: Array<{ path: string; detail: string }> = [];
+            if (scopeAudit.ok) {
+              const changedRelPaths = scopeAudit.changedFiles.filter((c) => c.kind !== "deleted").map((c) => c.path);
+              const commentCfg = reloaded.config.quality_checks?.comments;
+              if (commentCfg && commentCfg.mode && commentCfg.mode !== "off" && changedRelPaths.length > 0) {
+                const cReport = runCommentPolicyCheck(wt.workDir, changedRelPaths, commentCfg);
+                for (const w of cReport.warnings) {
+                  options.onEvent?.(`[COMMENT-WARN] ${w.file}:${w.line} ${w.message}`);
+                }
+                for (const e of cReport.errors) {
+                  policyBlockers.push({ path: e.file, detail: `Comment policy (${e.file}:${e.line}): ${e.message}` });
+                }
+              }
+              const prSizeCfg = reloaded.config.quality_checks?.pr_size;
+              if (prSizeCfg && prSizeCfg.mode !== "off" && changedRelPaths.length > 0) {
+                const taskDiff = measureGitDiffBudget(wt.workDir, {
+                  exclude: prSizeCfg.exclude,
+                  onlyPaths: wt.isolated ? undefined : changedRelPaths,
+                });
+                const taskUndoTier = taskDiff.available
+                  ? classifyDiffUndoTier(taskDiff.files.map((f) => f.path)).tier
+                  : undefined;
+                const taskTrustDemoted = evaluateTrustCalibration(
+                  rootDir,
+                  reloaded.config.factory?.trust_calibration,
+                ).shouldDemote;
+                const taskWaivers = task.size_exception?.trim()
+                  ? [{ taskId: task.id, reason: task.size_exception.trim() }]
+                  : [];
+                const sizeEval = evaluatePrSizeBudget(taskDiff, prSizeCfg, {
+                  perTask: true,
+                  taskId: task.id,
+                  undoTier: taskUndoTier,
+                  trustDemoted: taskTrustDemoted,
+                  taskWaivers,
+                });
+                for (const w of sizeEval.warnings) {
+                  options.onEvent?.(`[PR-SIZE-WARN] ${w}`);
+                }
+                for (const e of sizeEval.errors) {
+                  policyBlockers.push({ path: task.output_paths?.[0] ?? task.id, detail: e });
+                }
+              }
+            }
+            if (!scopeAudit.ok || policyBlockers.length > 0) {
+              const allViolations = [
+                ...scopeAudit.violations.map((v) => ({ path: v.path, detail: v.detail })),
+                ...policyBlockers,
+              ];
+              const scopeDetail = allViolations.map((v) => v.detail).join("; ");
+              const scopeMsg = `Diff-scope/policy violation on task ${task.id} (blocked before merge): ${scopeDetail}`;
               options.onEvent?.(`[SCOPE-GUARD] ${scopeMsg}`);
               reloaded.context.issues = reloaded.context.issues ?? [];
               reloaded.context.issues.push({
@@ -2397,7 +2451,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 axis: "standards",
                 severity: "blocking",
                 description: scopeMsg,
-                evidence: scopeAudit.violations.map((v) => v.path).join(", "),
+                evidence: allViolations.map((v) => v.path).join(", "),
                 status: "open",
               });
               persistContext(rootDir, reloaded.context, contextPath);

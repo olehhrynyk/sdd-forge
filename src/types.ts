@@ -99,6 +99,8 @@ export interface TrustCalibrationConfig {
   max_revert_rate?: number;
   /** Immediately demote autopilot -> draft on any single NO_UNDO (DDL/PII/ODPS) revert (default: true) */
   demote_on_no_undo_revert?: boolean;
+  /** Minimum distinct clean (un-reverted) merges required before unattended autopilot autonomy is unlocked (default: 0) */
+  min_clean_merges_for_autonomy?: number;
 }
 
 export interface PullRequestComment {
@@ -210,10 +212,42 @@ export interface ReviewLensConfig {
   checklists?: string[];
 }
 
+export type CommentAllowCategory = "url" | "shebang" | "license" | "pragma" | "doc_block" | "req_link";
+
+export interface CommentPolicyConfig {
+  /** Comment discipline mode: "off" (default) | "url_only" (Lauren Tan rule) | "forbid". */
+  mode?: "off" | "url_only" | "forbid";
+  /** Enforcement severity when mode != "off": "warn" (default) | "error". */
+  severity?: "warn" | "error";
+  /** Scan scope: "diff" (added lines + new files, default) | "file" (entire output_paths files). */
+  scope?: "diff" | "file";
+  /** Exempt comment categories (default: ["url", "shebang", "license", "pragma", "doc_block"]). */
+  allow?: CommentAllowCategory[];
+  /** Optional relative path globs excluded from comment scanning. */
+  exclude?: string[];
+}
+
+export interface PrSizeBudgetConfig {
+  /** Enforcement mode: "off" | "warn" (default) | "error". */
+  mode?: "off" | "warn" | "error";
+  /** Maximum distinct non-excluded changed files per PR (default: 20). */
+  max_changed_files?: number;
+  /** Maximum added+deleted non-excluded lines per PR (default: 400). */
+  max_changed_lines?: number;
+  /** Maximum added+deleted non-excluded lines per individual Stage 4 task (default: 150). */
+  per_task_max_lines?: number;
+  /** Halve PR/task budgets when diff is classified NO_UNDO or product is trust-demoted (default: true). */
+  halve_on_no_undo?: boolean;
+  /** Additional glob patterns excluded from diff-size budgeting (never excluded from scope/secret checks). */
+  exclude?: string[];
+}
+
 export interface QualityChecksConfig {
   etl?: QualityCheckDomainConfig;
   ai?: QualityCheckDomainConfig;
   test_integrity?: QualityCheckDomainConfig;
+  comments?: CommentPolicyConfig;
+  pr_size?: PrSizeBudgetConfig;
 }
 
 export interface FactoryContextBoardConfig {
@@ -380,6 +414,8 @@ export interface SddTask {
   status: "pending" | "ready" | "in_progress" | "done" | "invalidated";
   blocked_by: string[];
   output_paths: string[];
+  /** Optional review-visible waiver rationale when a cohesive vertical slice legitimately exceeds per_task_max_lines */
+  size_exception?: string;
   acceptance_criteria?: string[];
   spec_refs?: string[];
   /** SHA-256 fingerprint of this task's REQ-* spec slice at the time it was completed */

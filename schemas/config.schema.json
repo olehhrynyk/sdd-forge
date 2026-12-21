@@ -249,7 +249,8 @@
             "enabled": { "type": "boolean", "default": true },
             "window_size": { "type": "integer", "minimum": 1, "maximum": 500, "default": 20 },
             "max_revert_rate": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.05 },
-            "demote_on_no_undo_revert": { "type": "boolean", "default": true }
+            "demote_on_no_undo_revert": { "type": "boolean", "default": true },
+            "min_clean_merges_for_autonomy": { "type": "integer", "minimum": 0, "maximum": 100, "default": 0 }
           }
         }
       }
@@ -288,6 +289,32 @@
               "type": "object",
               "additionalProperties": { "type": "string", "enum": ["error", "warn", "off"] }
             }
+          }
+        },
+        "comments": {
+          "type": "object",
+          "description": "Configurable diff-scoped code comment policy (e.g., Lauren Tan's url_only discipline)",
+          "properties": {
+            "mode": { "type": "string", "enum": ["off", "url_only", "forbid"], "default": "off" },
+            "severity": { "type": "string", "enum": ["warn", "error"], "default": "warn" },
+            "scope": { "type": "string", "enum": ["diff", "file"], "default": "diff" },
+            "allow": {
+              "type": "array",
+              "items": { "type": "string", "enum": ["url", "shebang", "license", "pragma", "doc_block", "req_link"] }
+            },
+            "exclude": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "pr_size": {
+          "type": "object",
+          "description": "Configurable small-PR and per-task diff-size budget guardrails",
+          "properties": {
+            "mode": { "type": "string", "enum": ["off", "warn", "error"], "default": "warn" },
+            "max_changed_files": { "type": "integer", "minimum": 1, "maximum": 500, "default": 20 },
+            "max_changed_lines": { "type": "integer", "minimum": 20, "maximum": 20000, "default": 400 },
+            "per_task_max_lines": { "type": "integer", "minimum": 10, "maximum": 5000, "default": 150 },
+            "halve_on_no_undo": { "type": "boolean", "default": true },
+            "exclude": { "type": "array", "items": { "type": "string" } }
           }
         }
       }

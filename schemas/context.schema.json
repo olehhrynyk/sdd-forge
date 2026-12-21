@@ -175,6 +175,7 @@
           "status": { "type": "string", "enum": ["pending", "ready", "in_progress", "done", "invalidated"] },
           "blocked_by": { "type": "array", "items": { "type": "string" } },
           "output_paths": { "type": "array", "items": { "type": "string" } },
+          "size_exception": { "type": "string", "description": "Optional review-visible waiver rationale when a cohesive vertical slice legitimately exceeds per_task_max_lines" },
           "acceptance_criteria": { "type": "array", "items": { "type": "string" } },
           "spec_refs": { "type": "array", "items": { "type": "string" } }
         }

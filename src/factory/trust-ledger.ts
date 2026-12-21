@@ -29,6 +29,10 @@ export interface TrustCalibrationReport {
   windowHeld: number;
   noUndoReverts: number;
   revertRate: number;
+  /** Count of distinct un-reverted clean merges recorded in the ledger */
+  cleanDistinctMerges: number;
+  /** Configured minimum clean merges required before unattended autopilot autonomy (default 0) */
+  minCleanMergesForAutonomy: number;
   shouldDemote: boolean;
   demotionReason?: string;
   recentOutcomes: TrustOutcomeEntry[];
@@ -106,6 +110,7 @@ export function evaluateTrustCalibration(
   const windowSize = Math.max(1, cfg?.window_size ?? 20);
   const maxRevertRate = cfg?.max_revert_rate ?? 0.05;
   const demoteOnNoUndo = cfg?.demote_on_no_undo_revert ?? true;
+  const minCleanMergesForAutonomy = Math.max(0, Math.floor(cfg?.min_clean_merges_for_autonomy ?? 0));
 
   const all = readTrustOutcomes(rootDir);
   const landedOrBad = all.filter(
@@ -113,6 +118,22 @@ export function evaluateTrustCalibration(
   );
   const window = landedOrBad.slice(-windowSize);
   const recentOutcomes = all.slice(-Math.min(10, windowSize));
+
+  // Count distinct clean merges (discounting any PR/initiative that later suffered a revert or escaped defect)
+  const taintedKeys = new Set<string>();
+  const mergedKeys = new Set<string>();
+  for (const e of all) {
+    const key = e.pr_id || e.initiative_id;
+    if (e.outcome === "reverted" || e.outcome === "escaped_defect") {
+      taintedKeys.add(key);
+    } else if (e.outcome === "merged") {
+      mergedKeys.add(key);
+    }
+  }
+  let cleanDistinctMerges = 0;
+  for (const k of mergedKeys) {
+    if (!taintedKeys.has(k)) cleanDistinctMerges++;
+  }
 
   const windowMerges = window.filter((e) => e.outcome === "merged").length;
   const windowReverts = window.filter((e) => e.outcome === "reverted").length;
@@ -139,6 +160,11 @@ export function evaluateTrustCalibration(
     }
   }
 
+  if (enabled && !shouldDemote && minCleanMergesForAutonomy > 0 && cleanDistinctMerges < minCleanMergesForAutonomy) {
+    shouldDemote = true;
+    demotionReason = `trust_hold: ${cleanDistinctMerges}/${minCleanMergesForAutonomy} distinct clean un-reverted merge(s) recorded (prove it before unattended autonomy)`;
+  }
+
   return {
     enabled,
     windowSize,
@@ -150,6 +176,8 @@ export function evaluateTrustCalibration(
     windowHeld,
     noUndoReverts,
     revertRate,
+    cleanDistinctMerges,
+    minCleanMergesForAutonomy,
     shouldDemote,
     demotionReason,
     recentOutcomes,

@@ -422,7 +422,19 @@ SDD Forge follows **"Mechanical Guardrails Before LLM Judgment"**: any recurring
          rules:
            pii-to-external-llm: "error"
            floating-model-alias: "warn"
+       comments:                       # Optional diff-scoped code comment policy (Lauren Tan "url_only" discipline)
+         mode: "url_only"              # off (default) | url_only | forbid
+         severity: "warn"              # warn (default) | error
+         scope: "diff"                 # diff (git added lines + new files) | file
+         allow: ["url", "shebang", "license", "pragma", "doc_block"]
+       pr_size:                        # Optional small-PR & per-task diff budget (halves on NO_UNDO / trust demotion)
+         mode: "warn"                  # off | warn (default) | error
+         max_changed_files: 20
+         max_changed_lines: 400
+         per_task_max_lines: 150
+         halve_on_no_undo: true
      ```
+   - To require positive proof before unattended autonomy (*"prove it before you trust it"*), set `factory.trust_calibration.min_clean_merges_for_autonomy: 3` (default `0`). For legitimately large cohesive slices, add `size_exception: "reason"` to a task in `.sdd/context.yaml` so the waiver stays visible in PR review.
 2. **Strongly Typed Schema Validation & ODCS Reconciliation (`bun run reconcile`):**
    - [src/typed-validator.ts](../../src/typed-validator.ts) recursively validates `.sdd/*.yaml` files against `schemas/*.schema.json` with exact JSON-path error diagnostics.
    - [src/typed-reconciler.ts](../../src/typed-reconciler.ts) reads `contracts/odcs/*.odcs.yaml` and verifies live SQLite tables (strictly `{ readonly: true }`) or JSON records for physical-to-logical type compatibility, enforced PKs, row-level types/dates/ranges/enums, zero-PII leaks, deterministic content SHA-256 digests, source-to-target key/metric conservation, and executable ODCS `quality[]` rules (`library` + read-only `sql`).

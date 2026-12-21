@@ -2,8 +2,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { validateOdpsFile } from "../skills/packs/open-data-product/scripts/validate-odps.ts";
 import { analyzeAiSource, runAiCheck } from "./ai-check.ts";
+import { runCommentPolicyCheck } from "./comment-check.ts";
 import { analyzeEtlSource, runEtlCheck } from "./etl-check.ts";
-import { detectWaveOutputPathCollisions } from "./factory/scope-guard.ts";
+import { classifyDiffUndoTier } from "./factory/reliability.ts";
+import {
+  detectWaveOutputPathCollisions,
+  evaluatePrSizeBudget,
+  measureGitDiffBudget,
+} from "./factory/scope-guard.ts";
+import { evaluateTrustCalibration } from "./factory/trust-ledger.ts";
 import { checkInputsHygiene } from "./inputs-hygiene.ts";
 import { computeTaskWaves, loadProject, resolveEffectiveGates } from "./loader.ts";
 import { scanContentForSecrets } from "./secret-scanner.ts";
@@ -218,6 +225,16 @@ export function evaluateStageGate(
           failures.push(`Spec requirement '${reqId}' is not mapped to any task in spec_refs.`);
         }
       }
+      const prSizeCfg = project.config.quality_checks?.pr_size;
+      if (prSizeCfg && prSizeCfg.mode !== "off") {
+        const distinctPlannedOutputs = new Set(tasks.flatMap((t) => t.output_paths ?? []).filter(Boolean));
+        const maxFiles = Math.max(1, prSizeCfg.max_changed_files ?? 20);
+        if (distinctPlannedOutputs.size > maxFiles) {
+          warnings.push(
+            `Planned initiative declares ${distinctPlannedOutputs.size} distinct output_paths (pr_size.max_changed_files=${maxFiles}); consider splitting into smaller vertical-slice initiatives.`,
+          );
+        }
+      }
     }
   }
 
@@ -331,6 +348,49 @@ export function evaluateStageGate(
             }
           }
         }
+      }
+
+      // Configurable diff-scoped code comment policy (`quality_checks.comments` — default off)
+      const commentCfg = project.config.quality_checks?.comments;
+      if (commentCfg && commentCfg.mode && commentCfg.mode !== "off") {
+        const validSpecReqIds = new Set(extractReqIds(project.specMd));
+        const commentReport = runCommentPolicyCheck(project.rootDir, [...checkedPaths], commentCfg, {
+          baseRef: project.context.pull_request?.base_branch,
+          validSpecReqIds,
+        });
+        for (const e of commentReport.errors) {
+          failures.push(`Comment policy violation in '${e.file}:${e.line}' [${e.rule}]: ${e.message}`);
+        }
+        for (const w of commentReport.warnings) {
+          warnings.push(`Comment policy warning in '${w.file}:${w.line}' [${w.rule}]: ${w.message}`);
+        }
+      }
+
+      // Configurable small-PR diff-size budget (`quality_checks.pr_size` — warn/error, halves on NO_UNDO or trust demotion)
+      const prSizeCfg = project.config.quality_checks?.pr_size;
+      if (prSizeCfg && prSizeCfg.mode !== "off") {
+        const baseRef = project.context.pull_request?.base_branch;
+        const diffMeasurement = measureGitDiffBudget(project.rootDir, {
+          baseRef,
+          exclude: prSizeCfg.exclude,
+        });
+        const undoTier = diffMeasurement.available
+          ? classifyDiffUndoTier(diffMeasurement.files.map((f) => f.path)).tier
+          : undefined;
+        const trustDemoted = evaluateTrustCalibration(
+          project.rootDir,
+          project.config.factory?.trust_calibration,
+        ).shouldDemote;
+        const taskWaivers = (project.context.tasks ?? [])
+          .filter((t) => typeof t.size_exception === "string" && t.size_exception.trim().length > 0)
+          .map((t) => ({ taskId: t.id, reason: t.size_exception!.trim() }));
+        const prSizeEval = evaluatePrSizeBudget(diffMeasurement, prSizeCfg, {
+          undoTier,
+          trustDemoted,
+          taskWaivers,
+        });
+        for (const e of prSizeEval.errors) failures.push(`PR size budget violation: ${e}`);
+        for (const w of prSizeEval.warnings) warnings.push(`PR size budget warning: ${w}`);
       }
       if (project.activePacks.some((p) => p.id === "open-data-product") || fs.existsSync(path.join(project.rootDir, "odps.yaml"))) {
         const odpsPath = path.join(project.rootDir, "odps.yaml");

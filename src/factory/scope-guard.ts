@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { scanContentForSecrets } from "../secret-scanner.ts";
-import type { SddTask } from "../types.ts";
+import type { PrSizeBudgetConfig, SddTask } from "../types.ts";
 
 export interface WaveOutputPathCollision {
   waveIndex: number;
@@ -656,4 +656,302 @@ export function detectPreImplementationMutations(
     revertedPaths,
     quarantinedPaths,
   };
+}
+
+// ============================================================================
+// Small-PR & Per-Task Diff-Size Budget Collector (Lauren Tan / Arena Consensus)
+// ============================================================================
+
+export const DEFAULT_PR_SIZE_EXCLUDES: string[] = [
+  "bun.lock",
+  "bun.lockb",
+  "package-lock.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "uv.lock",
+  "poetry.lock",
+  "Cargo.lock",
+  "go.sum",
+  "**/*.lock",
+  "**/__snapshots__/**",
+  "**/fixtures/**",
+  "**/*.generated.*",
+  "skills/standalone/**/scripts/*.js",
+  ".sdd/audit/**",
+  ".sdd/slices/**",
+  ".sdd/cache/**",
+  ".sdd/worktrees/**",
+  ".sdd/prs/**",
+];
+
+export interface DiffBudgetFileStat {
+  path: string;
+  added: number;
+  deleted: number;
+  binary: boolean;
+}
+
+export interface GitDiffBudgetMeasurement {
+  available: boolean;
+  unavailableReason?: string;
+  changedFilesCount: number;
+  changedLinesCount: number;
+  excludedFiles: string[];
+  files: DiffBudgetFileStat[];
+}
+
+export interface PrSizeBudgetEvaluation {
+  ok: boolean;
+  mode: "off" | "warn" | "error";
+  effectiveMaxFiles: number;
+  effectiveMaxLines: number;
+  tightenedByRisk: boolean;
+  errors: string[];
+  warnings: string[];
+  notes: string[];
+}
+
+function isExcludedFromDiffBudget(relPath: string, patterns: string[]): boolean {
+  const norm = normalizeScopePath(relPath);
+  const base = path.basename(norm);
+  for (const raw of patterns) {
+    const pat = normalizeScopePath(raw);
+    if (!pat) continue;
+    if (!pat.includes("/") && !pat.includes("*") && !pat.includes("?")) {
+      if (base === pat) return true;
+      continue;
+    }
+    if (pat.includes("*") || pat.includes("?")) {
+      if (globToRegExp(pat).test(norm)) return true;
+    } else if (norm === pat || norm.startsWith(`${pat}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Measures cumulative Git diff footprint (`git diff --numstat -z -M` + non-ignored untracked files),
+ * excluding lockfiles, generated bundles, fixtures, snapshots, and audit directories ONLY from budgeting
+ * (never from scope or secret checks). Never fabricates `0` when Git is unavailable.
+ */
+export function measureGitDiffBudget(
+  rootDir: string,
+  opts?: {
+    baseRef?: string;
+    exclude?: string[];
+    onlyPaths?: string[];
+  },
+): GitDiffBudgetMeasurement {
+  const isGit = runGit(["rev-parse", "--is-inside-work-tree"], rootDir);
+  if (!isGit.ok) {
+    return {
+      available: false,
+      unavailableReason: "Not a git repository; diff-size budget cannot be measured.",
+      changedFilesCount: 0,
+      changedLinesCount: 0,
+      excludedFiles: [],
+      files: [],
+    };
+  }
+
+  const excludePatterns = [...DEFAULT_PR_SIZE_EXCLUDES, ...(opts?.exclude ?? [])];
+  const onlySet = opts?.onlyPaths ? new Set(opts.onlyPaths.map(normalizeScopePath).filter(Boolean)) : null;
+
+  const ref = opts?.baseRef && opts.baseRef.trim() ? opts.baseRef.trim() : "HEAD";
+  const hasRef = runGit(["rev-parse", "--verify", ref], rootDir).ok;
+  const numstatRes = hasRef
+    ? runGit(["diff", "--numstat", "-z", "-M", ref], rootDir)
+    : runGit(["diff", "--numstat", "-z", "-M", "--cached"], rootDir);
+  if (!numstatRes.ok) {
+    return {
+      available: false,
+      unavailableReason: `git diff --numstat failed: ${numstatRes.stderr.trim() || "unknown error"}`,
+      changedFilesCount: 0,
+      changedLinesCount: 0,
+      excludedFiles: [],
+      files: [],
+    };
+  }
+
+  const byPath = new Map<string, DiffBudgetFileStat>();
+  const excludedSet = new Set<string>();
+
+  const recordFile = (rawPath: string, added: number, deleted: number, binary: boolean) => {
+    const norm = normalizeScopePath(rawPath);
+    if (!norm) return;
+    if (onlySet && !onlySet.has(norm)) return;
+    if (isExcludedFromDiffBudget(norm, excludePatterns)) {
+      excludedSet.add(norm);
+      return;
+    }
+    byPath.set(norm, { path: norm, added, deleted, binary });
+  };
+
+  // Parse NUL-delimited `--numstat -z -M`:
+  // Standard entry: "<added>\t<deleted>\t<path>\0"
+  // Rename entry:   "<added>\t<deleted>\t\0<oldPath>\0<newPath>\0"
+  const tokens = numstatRes.stdout.split("\0");
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    const firstTab = tok.indexOf("\t");
+    if (firstTab === -1) continue;
+    const secondTab = tok.indexOf("\t", firstTab + 1);
+    if (secondTab === -1) continue;
+    const addRaw = tok.slice(0, firstTab);
+    const delRaw = tok.slice(firstTab + 1, secondTab);
+    let filePath = tok.slice(secondTab + 1);
+    if (filePath === "" && i + 2 < tokens.length) {
+      // Rename: skip oldPath (`tokens[i + 1]`), take newPath (`tokens[i + 2]`)
+      filePath = tokens[i + 2];
+      i += 2;
+    }
+    const binary = addRaw === "-" || delRaw === "-";
+    const added = binary ? 0 : Math.max(0, Number(addRaw) || 0);
+    const deleted = binary ? 0 : Math.max(0, Number(delRaw) || 0);
+    recordFile(filePath, added, deleted, binary);
+  }
+
+  // Enumerate non-ignored untracked files separately
+  const untrackedRes = runGit(["ls-files", "--others", "--exclude-standard", "-z"], rootDir);
+  if (untrackedRes.ok && untrackedRes.stdout) {
+    for (const rawPath of untrackedRes.stdout.split("\0")) {
+      if (!rawPath) continue;
+      const norm = normalizeScopePath(rawPath);
+      if (!norm || byPath.has(norm)) continue;
+      if (onlySet && !onlySet.has(norm)) continue;
+      if (isExcludedFromDiffBudget(norm, excludePatterns)) {
+        excludedSet.add(norm);
+        continue;
+      }
+      const full = path.join(rootDir, norm);
+      if (!fs.existsSync(full)) continue;
+      try {
+        const stat = fs.statSync(full);
+        if (!stat.isFile()) continue;
+        if (stat.size > 2 * 1024 * 1024) {
+          recordFile(norm, 0, 0, true);
+          continue;
+        }
+        const buf = fs.readFileSync(full);
+        const isBinary = buf.subarray(0, 4096).includes(0);
+        if (isBinary) {
+          recordFile(norm, 0, 0, true);
+        } else {
+          const text = buf.toString("utf8");
+          const lineCount = text.length === 0 ? 0 : text.replace(/\r?\n$/, "").split(/\r?\n/).length;
+          recordFile(norm, lineCount, 0, false);
+        }
+      } catch {
+        // Ignore transient unreadable untracked file
+      }
+    }
+  }
+
+  const files = [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
+  const changedLinesCount = files.reduce((sum, f) => sum + f.added + f.deleted, 0);
+
+  return {
+    available: true,
+    changedFilesCount: files.length,
+    changedLinesCount,
+    excludedFiles: [...excludedSet].sort(),
+    files,
+  };
+}
+
+/**
+ * Evaluates a Git diff measurement against `quality_checks.pr_size` budgets.
+ * - Defaults to `mode: "warn"`, `max_changed_files: 20`, `max_changed_lines: 400`, `per_task_max_lines: 150`.
+ * - Halves budgets when `halve_on_no_undo !== false` and diff is `NO_UNDO` or trust-demoted.
+ * - Honors review-visible per-task `size_exception` waivers.
+ */
+export function evaluatePrSizeBudget(
+  measurement: GitDiffBudgetMeasurement,
+  cfg?: PrSizeBudgetConfig,
+  opts?: {
+    perTask?: boolean;
+    taskId?: string;
+    undoTier?: "NO_UNDO" | "CLEANUP_UNDO" | "ONE_CLICK_UNDO";
+    trustDemoted?: boolean;
+    taskWaivers?: Array<{ taskId: string; reason: string }>;
+  },
+): PrSizeBudgetEvaluation {
+  const mode: "off" | "warn" | "error" = cfg?.mode ?? "warn";
+  const baseMaxFiles = Math.max(1, cfg?.max_changed_files ?? 20);
+  const baseMaxLines = Math.max(10, opts?.perTask ? (cfg?.per_task_max_lines ?? 150) : (cfg?.max_changed_lines ?? 400));
+  const halveEnabled = cfg?.halve_on_no_undo !== false;
+  const tightenedByRisk = halveEnabled && (opts?.undoTier === "NO_UNDO" || Boolean(opts?.trustDemoted));
+  const effectiveMaxFiles = tightenedByRisk ? Math.max(1, Math.floor(baseMaxFiles * 0.5)) : baseMaxFiles;
+  const effectiveMaxLines = tightenedByRisk ? Math.max(10, Math.floor(baseMaxLines * 0.5)) : baseMaxLines;
+
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const notes: string[] = [];
+
+  if (mode === "off") {
+    return { ok: true, mode, effectiveMaxFiles, effectiveMaxLines, tightenedByRisk, errors, warnings, notes };
+  }
+
+  if (!measurement.available) {
+    warnings.push(`PR diff-size budget unavailable: ${measurement.unavailableReason ?? "git diff unavailable"}`);
+    return { ok: true, mode, effectiveMaxFiles, effectiveMaxLines, tightenedByRisk, errors, warnings, notes };
+  }
+
+  const label = opts?.perTask ? `Task ${opts.taskId ?? ""}`.trim() : "PR";
+  const riskTag = tightenedByRisk
+    ? ` (tightened 0.5x due to ${opts?.undoTier === "NO_UNDO" ? "NO_UNDO diff" : "trust demotion"})`
+    : "";
+  const activeWaivers = (opts?.taskWaivers ?? []).filter((w) => w.reason.trim().length > 0);
+  const hasWaiver = activeWaivers.length > 0;
+
+  if (hasWaiver) {
+    notes.push(
+      `Diff-size waiver active: ${activeWaivers.map((w) => `${w.taskId}="${w.reason}"`).join("; ")}`,
+    );
+  }
+
+  const pushFinding = (msg: string) => {
+    if (hasWaiver) {
+      warnings.push(`${msg} [waived via size_exception: ${activeWaivers.map((w) => w.reason).join("; ")}]`);
+    } else if (mode === "error") {
+      errors.push(msg);
+    } else {
+      warnings.push(msg);
+    }
+  };
+
+  if (!opts?.perTask && measurement.changedFilesCount > effectiveMaxFiles) {
+    pushFinding(
+      `${label} diff touches ${measurement.changedFilesCount} non-excluded file(s), exceeding max_changed_files=${effectiveMaxFiles}${riskTag}. Split into smaller vertical slices or declare a review-visible size_exception.`,
+    );
+  }
+
+  if (measurement.changedLinesCount > effectiveMaxLines) {
+    pushFinding(
+      `${label} diff changes ${measurement.changedLinesCount} non-excluded line(s), exceeding ${opts?.perTask ? "per_task_max_lines" : "max_changed_lines"}=${effectiveMaxLines}${riskTag}. Shrink the slice, split into follow-up tasks, or declare a review-visible size_exception.`,
+    );
+  }
+
+  return {
+    ok: errors.length === 0,
+    mode,
+    effectiveMaxFiles,
+    effectiveMaxLines,
+    tightenedByRisk,
+    errors,
+    warnings,
+    notes,
+  };
+}
+
+/**
+ * Generates a concise prompt instruction injected into implementer WorkerBriefs when PR/task diff budgets are active.
+ */
+export function buildPrSizePromptNote(cfg?: PrSizeBudgetConfig): string {
+  if (!cfg || cfg.mode === "off") return "";
+  const taskCap = cfg.per_task_max_lines ?? 150;
+  const prCap = cfg.max_changed_lines ?? 400;
+  return ` Keep changes small and reviewable (target <= ${taskCap} changed lines per task, <= ${prCap} per PR; exclude generated files).`;
 }
