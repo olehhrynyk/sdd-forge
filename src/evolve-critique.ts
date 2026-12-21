@@ -162,7 +162,7 @@ export function checkProtectedInvariantTouch(paths: string[]): ProtectedTouchRep
 }
 
 /**
- * Counts deterministic eval cases across `evals/cases/*.yaml` and inline `assertCase(`/`evalCase(` calls
+ * Counts deterministic eval cases across `evals/cases/*.yaml|*.yml|*.json` and inline assertion calls
  * in `evals/run-evals.ts` so subtractive self-edits can never silently shrink eval coverage.
  */
 export function countEvalCases(rootDir: string): number {
@@ -170,13 +170,28 @@ export function countEvalCases(rootDir: string): number {
   const casesDir = path.join(rootDir, "evals/cases");
   if (fs.existsSync(casesDir)) {
     for (const name of fs.readdirSync(casesDir).sort()) {
-      if (!name.endsWith(".yaml") && !name.endsWith(".yml")) continue;
-      try {
-        const raw = fs.readFileSync(path.join(casesDir, name), "utf8");
-        const matches = raw.match(/^\s*-\s+id\s*:/gm);
-        if (matches) count += matches.length;
-      } catch {
-        // Skip unreadable
+      const fullPath = path.join(casesDir, name);
+      if (name.endsWith(".yaml") || name.endsWith(".yml")) {
+        try {
+          const raw = fs.readFileSync(fullPath, "utf8");
+          const matches = raw.match(/^\s*-\s+id\s*:/gm);
+          if (matches) count += matches.length;
+        } catch {
+          // Skip unreadable
+        }
+      } else if (name.endsWith(".json")) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(fullPath, "utf8")) as unknown;
+          if (Array.isArray(parsed)) {
+            count += parsed.length;
+          } else if (parsed && typeof parsed === "object") {
+            for (const val of Object.values(parsed as Record<string, unknown>)) {
+              if (Array.isArray(val)) count += val.length;
+            }
+          }
+        } catch {
+          // Skip unreadable or malformed JSON
+        }
       }
     }
   }

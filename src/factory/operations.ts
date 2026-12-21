@@ -150,7 +150,15 @@ export function buildWorkspaceInbox(workspaceRoot: string): WorkspaceInboxReport
         if (pkgRel && fs.existsSync(path.join(projDir, pkgRel))) {
           approvalPackagePath = pkgRel;
         }
-        reason = `Awaiting human sign-off at ${pendingGateId ?? init.stage} [${undoTier}]`;
+        const updatedMs = Date.parse(project.context.stage.updated_at ?? "");
+        let waitingSuffix = "";
+        if (Number.isFinite(updatedMs)) {
+          const mins = Math.max(0, Math.floor((Date.now() - updatedMs) / 60_000));
+          if (mins >= 60 * 24) waitingSuffix = ` (waiting ${Math.floor(mins / (60 * 24))}d ${Math.floor((mins % (60 * 24)) / 60)}h)`;
+          else if (mins >= 60) waitingSuffix = ` (waiting ${Math.floor(mins / 60)}h ${mins % 60}m)`;
+          else if (mins >= 1) waitingSuffix = ` (waiting ${mins}m)`;
+        }
+        reason = `Awaiting human sign-off at ${pendingGateId ?? init.stage} [${undoTier}]${waitingSuffix}`;
         recommendedCommand = pendingGateId
           ? `bun src/cli.ts factory resume${rootFlag}${initFlag} --approve ${pendingGateId} --actor "<your-name>"`
           : `bun src/cli.ts factory resume${rootFlag}${initFlag}`;

@@ -14,6 +14,7 @@ import {
   type VerificationProfileId,
 } from "./evolve-critique.ts";
 import { createDriver, type MockWorkerHandler } from "./factory/drivers/index.ts";
+import { evaluateIncidentRecurrence, readIncidents } from "./factory/incidents.ts";
 import { buildFactoryRetro, type FactoryRetroReport } from "./factory/reliability.ts";
 import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver } from "./factory/types.ts";
 import { createVcsAdapter, type VcsAdapter } from "./factory/vcs/index.ts";
@@ -83,7 +84,9 @@ export interface FrictionEvaluation {
   status: string;
   fixCycles: number;
   sandboxFallbacks: number;
-  recurringHotspots: Array<{ key: string; count: number; layer: string; sample: string }>;
+  recurringHotspots: Array<{ key: string; count: number; layer: string; sample: string; fp?: string }>;
+  /** Fingerprints of recurring cross-run incidents backing this evaluation (used for IMP provenance & outcome tracking). */
+  sourceFingerprints: string[];
 }
 
 export interface ImprovementSpecSummary {
@@ -102,6 +105,15 @@ export interface ImprovementSpecSummary {
   verificationProfile?: VerificationProfileId;
   targetPaths?: string[];
   touchesProtectedInvariants?: boolean;
+  adoptedAt?: string;
+  mergeSha?: string;
+  sourceFingerprints?: string[];
+  successMetric?: {
+    kind: "fingerprint_recurrence" | "retro_metric";
+    key?: string;
+    direction?: "down" | "up";
+    min_runs?: number;
+  };
 }
 
 export interface EvolutionRunResult {
@@ -331,6 +343,27 @@ export function listImprovementSpecs(frameworkRoot: string): ImprovementSpecSumm
             : rawTargetPaths
               ? checkProtectedInvariantTouch(rawTargetPaths).touchesProtected
               : undefined,
+        adoptedAt: fm.adopted_at ? String(fm.adopted_at) : undefined,
+        mergeSha: fm.merge_sha ? String(fm.merge_sha) : undefined,
+        sourceFingerprints: Array.isArray(fm.source_fingerprints) ? fm.source_fingerprints.map(String) : undefined,
+        successMetric:
+          fm.success_metric && typeof fm.success_metric === "object"
+            ? {
+                kind:
+                  String((fm.success_metric as Record<string, unknown>).kind) === "retro_metric"
+                    ? "retro_metric"
+                    : "fingerprint_recurrence",
+                key: (fm.success_metric as Record<string, unknown>).key
+                  ? String((fm.success_metric as Record<string, unknown>).key)
+                  : undefined,
+                direction:
+                  String((fm.success_metric as Record<string, unknown>).direction) === "up" ? "up" : "down",
+                min_runs:
+                  typeof (fm.success_metric as Record<string, unknown>).min_runs === "number"
+                    ? Number((fm.success_metric as Record<string, unknown>).min_runs)
+                    : undefined,
+              }
+            : undefined,
       });
     }
   }
@@ -379,7 +412,7 @@ export function rejectImprovementSpec(frameworkRoot: string, idOrSlug: string, r
   };
 }
 
-function nextImprovementId(frameworkRoot: string): string {
+export function nextImprovementId(frameworkRoot: string): string {
   const all = listImprovementSpecs(frameworkRoot);
   let maxNum = 0;
   for (const s of all) {
@@ -462,11 +495,27 @@ export function evaluateRunFriction(
     }
     const runsTsv = path.join(projectRoot, ".sdd/audit/factory-runs.tsv");
     if (fs.existsSync(runsTsv)) {
-      const lines = fs.readFileSync(runsTsv, "utf8").trim().split(/\r?\n/).slice(1).filter(Boolean);
-      if (lines.length > 0) {
-        const cols = lines[lines.length - 1].split("\t");
-        if (cols[2]) status = cols[2];
-        if (cols[6]) fixCycles = Math.max(fixCycles, Number(cols[6]) || 0);
+      const rawLines = fs.readFileSync(runsTsv, "utf8").trim().split(/\r?\n/).filter(Boolean);
+      if (rawLines.length > 1) {
+        const headerCols = rawLines[0].split("\t").map((h) => h.trim().toLowerCase());
+        const idxInitiative = headerCols.indexOf("initiative") >= 0 ? headerCols.indexOf("initiative") : 2;
+        const idxStatus = headerCols.indexOf("status") >= 0 ? headerCols.indexOf("status") : 3;
+        const idxFixCycles = headerCols.indexOf("fix_cycles") >= 0 ? headerCols.indexOf("fix_cycles") : 7;
+        const dataLines = rawLines.slice(1);
+        const initiativeId = project.context.initiative.id;
+        // Prefer latest row for the active initiative; fall back to most recent row
+        const matchingRows = initiativeId
+          ? dataLines.filter((line) => line.split("\t")[idxInitiative] === initiativeId)
+          : [];
+        const selectedLine = matchingRows.length > 0 ? matchingRows[matchingRows.length - 1] : dataLines[dataLines.length - 1];
+        const cols = selectedLine.split("\t");
+        if (cols[idxStatus]) status = cols[idxStatus];
+        if (cols[idxFixCycles] !== undefined && cols[idxFixCycles] !== "") {
+          const parsedFixCycles = Number(cols[idxFixCycles]);
+          if (Number.isFinite(parsedFixCycles) && parsedFixCycles >= 0) {
+            fixCycles = Math.max(fixCycles, parsedFixCycles);
+          }
+        }
       }
     }
     if (fixCycles === 0) {
@@ -476,10 +525,26 @@ export function evaluateRunFriction(
 
   const sandboxFallbacks = timeline.filter((t) => t.action.includes("sandbox_fallback")).length;
   const retro: FactoryRetroReport = buildFactoryRetro(projectRoot, project);
-  const recurringHotspots = (retro.failureHotspots ?? [])
-    .filter((h) => h.count >= 2)
-    .slice(0, 5)
-    .map((h) => ({ key: h.key, count: h.count, layer: h.layer, sample: h.sample }));
+  const incidents = readIncidents(projectRoot);
+  let recurringHotspots: Array<{ key: string; count: number; layer: string; sample: string; fp?: string }>;
+  let sourceFingerprints: string[] = [];
+
+  if (incidents.length > 0) {
+    const rec = evaluateIncidentRecurrence(incidents, { minRuns: 2, limit: 5 });
+    recurringHotspots = rec.recurring.map((c) => ({
+      key: c.failureClass,
+      count: c.distinctRuns,
+      layer: c.layer,
+      sample: c.sample,
+      fp: c.fp,
+    }));
+    sourceFingerprints = rec.recurring.map((c) => c.fp);
+  } else {
+    recurringHotspots = (retro.failureHotspots ?? [])
+      .filter((h) => h.count >= 2)
+      .slice(0, 5)
+      .map((h) => ({ key: h.key, count: h.count, layer: h.layer, sample: h.sample }));
+  }
 
   const reasons: string[] = [];
   if (triggerStatuses.has(status)) {
@@ -492,7 +557,9 @@ export function evaluateRunFriction(
     reasons.push(`Stage 6 hit ${sandboxFallbacks} sandbox network/socket fallback(s)`);
   }
   if (recurringHotspots.length > 0 && (fixCycles > 0 || triggerStatuses.has(status))) {
-    reasons.push(`Recurring multi-run hotspot(s): ${recurringHotspots.map((h) => `${h.key} (x${h.count})`).join(", ")}`);
+    reasons.push(
+      `Recurring multi-run incident(s): ${recurringHotspots.map((h) => `${h.key} (${h.count} runs)`).join(", ")}`,
+    );
   }
 
   return {
@@ -502,6 +569,7 @@ export function evaluateRunFriction(
     fixCycles,
     sandboxFallbacks,
     recurringHotspots,
+    sourceFingerprints,
   };
 }
 
@@ -912,6 +980,7 @@ function writeImprovementSpecFile(
   scored: ScoredArenaCandidate,
   advocateDriver: string,
   skepticDriver: string,
+  extra?: { sourceFingerprints?: string[] },
 ): string {
   const slug = slugify(scored.pitch.slug || scored.pitch.title);
   const relPath = `improvements/proposals/${id}-${slug}.md`;
@@ -935,6 +1004,9 @@ function writeImprovementSpecFile(
   if (isSubtractiveChangeKind(changeKind)) {
     extraFrontmatterLines.push(`target_paths: ${JSON.stringify(targetPaths)}`);
     extraFrontmatterLines.push(`touches_protected_invariants: ${protectedTouch.touchesProtected}`);
+  }
+  if (extra?.sourceFingerprints && extra.sourceFingerprints.length > 0) {
+    extraFrontmatterLines.push(`source_fingerprints: ${JSON.stringify(extra.sourceFingerprints)}`);
   }
 
   const subtractiveSection = isSubtractiveChangeKind(changeKind)
@@ -1852,7 +1924,9 @@ export async function runPostRunSelfImprove(opts: {
   const winners: EvolutionRunResult["winners"] = [];
   for (const w of arena.winners) {
     const id = nextImprovementId(fwRoot);
-    const specPath = writeImprovementSpecFile(fwRoot, id, "post-run", w, advocateDriverId, skepticDriverId);
+    const specPath = writeImprovementSpecFile(fwRoot, id, "post-run", w, advocateDriverId, skepticDriverId, {
+      sourceFingerprints: friction.sourceFingerprints,
+    });
     winners.push({
       id,
       slug: slugify(w.pitch.slug || w.pitch.title),

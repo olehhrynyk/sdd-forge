@@ -45,6 +45,7 @@ import {
 } from "./concurrency.ts";
 import { getFactoryPreset } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
+import { recordIncident, recordTimelineIncidents } from "./incidents.ts";
 import {
   appendFactoryRunLog,
   archiveResolvedIssues,
@@ -52,6 +53,7 @@ import {
   captureFileFingerprints,
   checkIfChanged,
   classifyDiffUndoTier,
+  classifyFailureLayer,
   computeDefectSignature,
   computeStageArtifactSha,
   computeTaskSpecSliceSha,
@@ -429,6 +431,12 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
         tokens: result.totalUsage?.totalTokens ?? 0,
         costUsd: result.totalUsage?.costUsd ?? 0,
         note,
+      });
+      recordTimelineIncidents(rootDir, {
+        runId: result.runId,
+        initiativeId: initId,
+        timeline: result.timeline,
+        classify: classifyFailureLayer,
       });
     } catch {
       // Never fail a completed Factory run because of auxiliary run-log I/O
@@ -1388,9 +1396,12 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     }
 
     if (action.kind === "PAUSE_FOR_GATE") {
+      // Explicit human rejection ALWAYS takes precedence over autonomous/draft auto-approval
+      const rejectedByHuman = action.escalatedBy.includes("gate_rejected_by_human");
       const canAutoApproveGate =
-        effectiveAutonomous ||
-        (rungInfo?.effective === "draft" && action.gateId !== "gate_6_promote");
+        !rejectedByHuman &&
+        (effectiveAutonomous ||
+          (rungInfo?.effective === "draft" && action.gateId !== "gate_6_promote"));
       if (canAutoApproveGate && !options.dryRun) {
         step++;
         approveGate(
@@ -2840,14 +2851,28 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
             // Record rejected approach if a prior wave fix failed to clear review
             if (waveFixCycles > 0 && lastWaveFixSummary) {
+              const rejectionReason = (waveBlocking.map((b) => b.description).join("; ") || waveRevRes.summary).slice(0, 220);
               reloaded.context.rejected_approaches = reloaded.context.rejected_approaches ?? [];
               reloaded.context.rejected_approaches.push({
                 scope: waveKey,
                 cycle: waveFixCycles,
                 approach: lastWaveFixSummary.slice(0, 220),
-                rejection_reason: (waveBlocking.map((b) => b.description).join("; ") || waveRevRes.summary).slice(0, 220),
+                rejection_reason: rejectionReason,
                 recorded_at: new Date().toISOString(),
               });
+              try {
+                recordIncident(rootDir, {
+                  runId,
+                  initiativeId: reloaded.context.initiative.id,
+                  kind: "rejected_approach",
+                  failureClass: `rejected_approach:${waveKey}`,
+                  layer: "Loop",
+                  subsystem: "dead-end prevention",
+                  sample: rejectionReason,
+                });
+              } catch {
+                // Non-blocking audit append
+              }
             }
 
             // Record blocking issues and check stall / fix-cycle budget
@@ -3477,17 +3502,31 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         prevStage5DefectSig = null;
         prevStage5DiffSha = null;
       } else if (stage5FixCyclesUsed > 0 && lastStage5FixSummary) {
+        const rejectionReason = openBlocking
+          .map((b) => String(b.description ?? ""))
+          .join("; ")
+          .slice(0, 220);
         reloaded.context.rejected_approaches = reloaded.context.rejected_approaches ?? [];
         reloaded.context.rejected_approaches.push({
           scope: "validation",
           cycle: stage5FixCyclesUsed,
           approach: lastStage5FixSummary.slice(0, 220),
-          rejection_reason: openBlocking
-            .map((b) => String(b.description ?? ""))
-            .join("; ")
-            .slice(0, 220),
+          rejection_reason: rejectionReason,
           recorded_at: new Date().toISOString(),
         });
+        try {
+          recordIncident(rootDir, {
+            runId,
+            initiativeId: reloaded.context.initiative.id,
+            kind: "rejected_approach",
+            failureClass: "rejected_approach:validation",
+            layer: "Loop",
+            subsystem: "dead-end prevention",
+            sample: rejectionReason,
+          });
+        } catch {
+          // Non-blocking audit append
+        }
       }
       reloaded.context.stage.status = openBlocking.length > 0 ? "in_progress" : "awaiting_gate";
       persistContext(rootDir, reloaded.context, contextPath);

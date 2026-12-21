@@ -518,8 +518,41 @@ export function renderQaFindingsMarkdown(report: QaFindingsReport): string {
   ];
 
   if (report.requirements.length > 0) {
-    lines.push(`## Requirements & Contracts Scoped`, ``);
-    for (const req of report.requirements) lines.push(`- \`${req}\``);
+    lines.push(`## Requirements & Contracts Coverage`, ``);
+    lines.push(`| Requirement / Contract | Evaluated Surfaces | Observed Status | Evidence / Findings |`);
+    lines.push(`|---|---|---|---|`);
+    const evaluatedList = report.surfacesEvaluated.length > 0 ? report.surfacesEvaluated.join(", ") : "(none)";
+    const allSkipped = report.surfacesEvaluated.length === 0 && report.skippedSurfaces.length > 0;
+    for (const req of report.requirements) {
+      const idMatch = req.match(/\b([A-Z]{2,8}-\d+(?:\.\d+)?)\b/);
+      const needle = (idMatch ? idMatch[1] : req.slice(0, 48)).toLowerCase();
+      const matchedFindings = report.findings.filter((f) => {
+        const hay = `${f.title} ${f.target} ${f.expected} ${f.actual} ${f.evidence.join(" ")}`.toLowerCase();
+        return hay.includes(needle);
+      });
+      let statusLabel: string;
+      let evidenceLabel: string;
+      if (matchedFindings.some((f) => f.status === "verified")) {
+        const ids = matchedFindings.filter((f) => f.status === "verified").map((f) => f.id);
+        statusLabel = `\`FAIL\``;
+        evidenceLabel = `Verified finding(s): ${ids.join(", ")}`;
+      } else if (matchedFindings.length > 0) {
+        statusLabel = `\`FLAKY\``;
+        evidenceLabel = `Quarantined flaky: ${matchedFindings.map((f) => f.id).join(", ")}`;
+      } else if (allSkipped) {
+        statusLabel = `\`UNTESTED\``;
+        evidenceLabel = `All surfaces skipped (${report.skippedSurfaces.map((s) => s.surface).join(", ")})`;
+      } else if (report.surfacesEvaluated.length === 0) {
+        statusLabel = `\`UNTESTED\``;
+        evidenceLabel = `No QA surfaces evaluated`;
+      } else {
+        statusLabel = `\`OBSERVED_OK\``;
+        evidenceLabel = `Evaluated across ${evaluatedList}; no findings matched`;
+      }
+      lines.push(
+        `| \`${req.replace(/\|/g, "\\|")}\` | ${evaluatedList} | ${statusLabel} | ${evidenceLabel.replace(/\|/g, "\\|")} |`,
+      );
+    }
     lines.push(``);
   }
 

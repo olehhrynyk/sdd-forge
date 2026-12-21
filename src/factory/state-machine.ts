@@ -5,6 +5,7 @@ import { evaluateStageGate } from "../gatekeeper.ts";
 import { computeTaskWaves, loadProject, resolveContextRelPath, resolveEffectiveGates } from "../loader.ts";
 import type { LoadedProject, SddContext } from "../types.ts";
 import { atomicWriteFileSync } from "./concurrency.ts";
+import { recordIncident } from "./incidents.ts";
 import { computeStageArtifactSha } from "./reliability.ts";
 import type { FactoryAction } from "./types.ts";
 
@@ -392,6 +393,19 @@ export function approveGate(
   }
 
   persistContext(rootDir, ctx, resolveContextRelPath(initiativeId));
+  try {
+    recordIncident(rootDir, {
+      runId: `gate-reject-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      initiativeId: ctx.initiative.id,
+      kind: "gate_rejection",
+      failureClass: `gate_rejection:${gateId}`,
+      layer: "Harness",
+      subsystem: "human-gate-review",
+      sample: cleanReason,
+    });
+  } catch {
+    // Never block human gate rejection on auxiliary incident logging
+  }
   return ctx;
 }
 
@@ -447,6 +461,19 @@ export function rejectGate(
   ctx.stage.status = "blocked";
 
   persistContext(rootDir, ctx, resolveContextRelPath(initiativeId));
+  try {
+    recordIncident(rootDir, {
+      runId: `gate-reject-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      initiativeId: ctx.initiative.id,
+      kind: "gate_rejection",
+      failureClass: `gate_rejection:${gateId}`,
+      layer: "Harness",
+      subsystem: "human-gate-review",
+      sample: cleanReason,
+    });
+  } catch {
+    // Never block human gate rejection on auxiliary incident logging
+  }
   return ctx;
 }
 

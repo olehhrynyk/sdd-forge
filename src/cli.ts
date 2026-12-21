@@ -20,11 +20,14 @@ import {
   applyImprovementSpec,
   findFrameworkRoot,
   listImprovementSpecs,
+  nextImprovementId,
   readImprovementSpec,
   rejectImprovementSpec,
   runEvolutionScout,
   runPostRunSelfImprove,
 } from "./evolve.ts";
+import { runSkillAbEval } from "./evolve-ab.ts";
+import { evaluateImprovementOutcomes } from "./evolve-outcomes.ts";
 import {
   loadOnboardManifest,
   onboardProject,
@@ -171,7 +174,7 @@ Usage:
   bun src/cli.ts factory outcome --pr <PR-ID> --status <merged|reverted|escaped_defect|held> [--initiative <id>] [--undo-tier <NO_UNDO|CLEANUP_UNDO|ONE_CLICK_UNDO>] [--note "<why>"] [--root <dir>]
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
-  bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--apply] | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | list | show <IMP-XXX> | apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-XXX> --reason "<why>"] [--root <dir>]
+  bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--apply] | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live --max-usd <N>] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-XXX> | apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-XXX> --reason "<why>"] [--root <dir>]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
   bun src/cli.ts estimate [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--root <dir>]
   bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
@@ -615,10 +618,27 @@ async function main() {
       for (const rec of retro.recommendations) {
         console.log(`  - ${rec}`);
       }
+      if (flags.incidents) {
+        const recurring = retro.recurringIncidents ?? [];
+        const backlog = retro.backlogIncidents ?? [];
+        console.log(`\nCross-Run Incident Clusters (recurring=${recurring.length}, backlog=${backlog.length}):`);
+        for (const c of recurring) {
+          console.log(
+            `  - [RECURRING fp=${c.fp}] ${c.failureClass} (${c.distinctRuns} runs / ${c.totalEvents} events, ${c.layer}/${c.subsystem}): ${c.sample}`,
+          );
+        }
+        for (const c of backlog) {
+          console.log(
+            `  - [BACKLOG fp=${c.fp}] ${c.failureClass} (${c.distinctRuns} run / ${c.totalEvents} events, ${c.layer}/${c.subsystem}): ${c.sample}`,
+          );
+        }
+      }
       if (flags["emit-constraints"]) {
-        const draft = emitPostmortemConstraints(rootDir, project, retro);
+        const minRunsRaw = flags["min-runs"] ? Number(flags["min-runs"]) : undefined;
+        const minRuns = minRunsRaw && Number.isFinite(minRunsRaw) && minRunsRaw >= 1 ? Math.floor(minRunsRaw) : undefined;
+        const draft = emitPostmortemConstraints(rootDir, project, retro, minRuns ? { minRuns } : undefined);
         console.log(
-          `\nEmitted ${draft.upgradeCount} reviewable Stage 7 constraint proposal(s) -> ${draft.relativePath} (never auto-applied).`,
+          `\nEmitted ${draft.upgradeCount} recurring Stage 7 constraint proposal(s) + ${draft.backlogCount} backlog item(s) (min-runs=${draft.minRuns}) -> ${draft.relativePath} (never auto-applied).`,
         );
       }
       return;
@@ -1676,7 +1696,91 @@ async function main() {
       return;
     }
 
-    console.error(`Unknown evolve subcommand: '${action}'. Use 'scout', 'from-run', 'list', 'show', 'apply', or 'reject'.`);
+    if (action === "outcomes") {
+      const targetSpec = positionals[2];
+      const minRunsRaw = flags["min-runs"] ? Number(flags["min-runs"]) : undefined;
+      const minExposedRuns = minRunsRaw && Number.isFinite(minRunsRaw) && minRunsRaw >= 1 ? Math.floor(minRunsRaw) : undefined;
+      const report = evaluateImprovementOutcomes({
+        frameworkRoot: fwRoot,
+        projectRoot: rootDir,
+        specs: listImprovementSpecs(fwRoot),
+        specId: targetSpec,
+        minExposedRuns,
+        proposeDeprecation: Boolean(flags["propose-deprecate"]),
+        nextSpecId: () => nextImprovementId(fwRoot),
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(report, null, 2));
+        return;
+      }
+      console.log(
+        `SDD Forge Improvement Outcomes (evaluated=${report.evaluatedCount} | helped=${report.counts.helped}, no-effect=${report.counts["no-effect"]}, regressed=${report.counts.regressed}, unclear=${report.counts.unclear}):`,
+      );
+      if (report.outcomes.length === 0) {
+        console.log("  (no matching adopted improvement specs found)");
+        return;
+      }
+      for (const o of report.outcomes) {
+        const depNote = o.deprecationProposalPath ? ` -> drafted ${o.deprecationProposalPath}` : "";
+        console.log(
+          `  - [${o.verdict.toUpperCase()}] ${o.id}: ${o.title} (post_runs=${o.exposedPostRuns}/${o.minExposedRuns}) — ${o.reason}${depNote}`,
+        );
+      }
+      return;
+    }
+
+    if (action === "ab") {
+      const skillPath = positionals[2];
+      if (!skillPath) {
+        console.error(
+          "Usage: bun src/cli.ts evolve ab <skill-path> [--base HEAD] [--ablate] [--fixtures <path>] [--live --max-usd 2] [--driver <id>] [--judge-driver <id>] [--json]",
+        );
+        process.exit(1);
+      }
+      const maxUsdRaw = flags["max-usd"] ? Number(flags["max-usd"]) : undefined;
+      const report = await runSkillAbEval({
+        frameworkRoot: fwRoot,
+        skillPath,
+        baseRef: typeof flags.base === "string" ? flags.base : "HEAD",
+        ablate: Boolean(flags.ablate),
+        fixturesPath: typeof flags.fixtures === "string" ? flags.fixtures : undefined,
+        live: Boolean(flags.live),
+        maxUsd: maxUsdRaw && Number.isFinite(maxUsdRaw) ? maxUsdRaw : undefined,
+        driverId: typeof flags.driver === "string" ? (flags.driver as FactoryDriverId) : undefined,
+        judgeDriverId: typeof flags["judge-driver"] === "string" ? (flags["judge-driver"] as FactoryDriverId) : undefined,
+        useCache: !Boolean(flags["no-cache"]),
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(
+          `SDD Forge Skill Paired Eval [${report.mode.toUpperCase()}] ${report.skillName} (${report.skillPath}):`,
+        );
+        console.log(`  Verdict    : ${report.verdict} — ${report.verdictReason}`);
+        console.log(
+          `  Token Rent : base=${report.baseBytes}B -> candidate=${report.candidateBytes}B (delta=${report.estimatedTokenRentDelta >= 0 ? "+" : ""}${report.estimatedTokenRentDelta} est. tokens)`,
+        );
+        console.log(
+          `  Routing    : base=${report.routingDelta.basePassed}/${report.routingDelta.totalCases} -> candidate=${report.routingDelta.candidatePassed}/${report.routingDelta.totalCases} (regressions=${report.routingDelta.regressions.length})`,
+        );
+        if (report.liveExecuted) {
+          console.log(
+            `  Paired Runs: candidateWins=${report.summary.candidateWins}, baseWins=${report.summary.baseWins}, ties=${report.summary.ties}, inconclusive=${report.summary.inconclusive}, vetoes=${report.summary.vetoes} (calls=${report.totalCalls}, cost=$${report.totalCostUsd.toFixed(4)})`,
+          );
+          if (report.sameFamilyJudge) {
+            console.log(`  Warning    : worker (${report.workerDriver}) and judge (${report.judgeDriver}) share model family; pass --judge-driver for cross-family judging.`);
+          }
+        }
+      }
+      if (report.verdict === "VETO_REGRESSION") {
+        process.exit(1);
+      }
+      return;
+    }
+
+    console.error(
+      `Unknown evolve subcommand: '${action}'. Use 'scout', 'from-run', 'outcomes', 'ab', 'inbox', 'list', 'show', 'apply', or 'reject'.`,
+    );
     process.exit(1);
   }
 

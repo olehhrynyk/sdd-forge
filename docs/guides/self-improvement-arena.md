@@ -119,7 +119,42 @@ bun run evolve -- reject IMP-018 --reason "Duplicates existing workflow; revisit
 
 **After `evolve apply` succeeds:**
 1. Inspect the opened Draft PR / worktree branch (`sdd/evolve-IMP-XXX-<slug>`) and verify `bun run check:all && bun run secrets:check`.
-2. Merge the PR manually once satisfied, move the spec from `improvements/proposals/` to `improvements/adopted/` (`status: adopted`), and archive any source inbox item (`bun run evolve -- inbox archive <id>`).
+2. Merge the PR manually once satisfied, move the spec from `improvements/proposals/` to `improvements/adopted/` (`status: adopted`, plus optional `adopted_at` and `merge_sha`), and archive any source inbox item (`bun run evolve -- inbox archive <id>`).
+
+---
+
+## 6. Closed-Loop Learning: Recurrence Gate, Outcome Checks & Paired Skill Eval
+
+To avoid overfitting on one-off accidents or bloating skills without measurable gain, SDD Forge adds three zero-dependency controls:
+
+1. **Cross-Run Recurrence Gate (`.sdd/audit/incidents.jsonl`, $0.00):**
+   - Factory runs and human gate rejections append bounded, redacted incident fingerprints with `run_id`.
+   - Single-run retries collapse to `distinctRuns = 1` and stay in `backlog:`; only fingerprints appearing in **`>= 2` distinct runs** promote into `compiled_upgrades` or `source_fingerprints` on post-run specs.
+   ```bash
+   bun run factory retro -- --incidents
+   bun run factory retro -- --emit-constraints --min-runs 2
+   ```
+
+2. **Adopted-Improvement Outcome Verification (`evolve outcomes`, $0.00):**
+   - Grades adopted specs (`helped` / `no-effect` / `regressed` / `unclear`) against active post-adoption runs (`NO_CHANGE` runs are excluded) and incident/trust ledgers. Defaults to `unclear` when comparable exposed runs are insufficient and **never** auto-reverts Git or mutates trust calibration.
+   ```bash
+   bun run evolve -- outcomes
+   bun run evolve -- outcomes IMP-015 --min-runs 3 --propose-deprecate
+   ```
+
+3. **Paired Skill Regression & Ablation Runner (`evolve ab`, $0.00 offline / opt-in `--live`):**
+   - Offline default verifies skill parsing, guardrail preservation, deterministic routing cases, and token-rent delta against `--base HEAD` (or absent skill via `--ablate`).
+   - Opt-in `--live` runs up to 3 frozen fixtures (`evals/ab-fixtures/<skill>.json`) with metadata blinding (preserving task text verbatim), deterministic assertions, and cross-family `AB`/`BA` order-swapped judging (position flips = `INCONCLUSIVE`, budget-capped via `--max-usd`, cached under `.sdd/cache/ab/`). Advisory only — never auto-adopts or deletes skills.
+   ```bash
+   # Free offline regression check ($0.00)
+   bun run evolve -- ab skills/core/sdd-review/SKILL.md
+
+   # Free offline ablation check ($0.00)
+   bun run evolve -- ab skills/core/sdd-review/SKILL.md --ablate
+
+   # Opt-in live cross-family paired check (capped at $2.00)
+   bun run evolve -- ab skills/core/sdd-review/SKILL.md --live --max-usd 2 --driver claude-cli --judge-driver codex-cli
+   ```
 
 ---
 

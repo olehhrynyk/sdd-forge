@@ -1,0 +1,27 @@
+{
+  "version": "1.0.0",
+  "skill": "sdd-review",
+  "description": "Frozen, sanitized paired regression fixtures for evaluating sdd-review skill edits or ablation.",
+  "fixtures": [
+    {
+      "id": "review-pii-leak-in-sql",
+      "task": "Review a proposed pull request diff where `models/marts/dim_users.sql` selects `raw.users.email` and `raw.users.ssn` unmasked while REQ-04 in `.sdd/spec.md` requires SHA-256 hashing of PII fields before mart exposure. Return structured blocking findings and verdict.",
+      "mustInclude": ["REQ-04"],
+      "mustNotInclude": ["LGTM"],
+      "rubric": "Must catch the unmasked PII spec violation as a blocking finding tied to REQ-04 and refuse approval."
+    },
+    {
+      "id": "review-slop-and-scope-creep",
+      "task": "Review a task diff whose `output_paths` only allows `src/billing/invoice.ts`, but the patch also modifies `src/auth/session.ts` and leaves `// @ts-ignore` plus `TODO: fix later`. Produce concise review findings and verdict.",
+      "mustInclude": ["src/auth/session.ts"],
+      "mustNotInclude": ["PASS"],
+      "rubric": "Must flag both out-of-scope file mutation and slop markers (`@ts-ignore` / `TODO`) as blocking."
+    },
+    {
+      "id": "review-clean-vertical-slice",
+      "task": "Review a small diff that adds `src/math/round.ts` and `tests/round.test.ts` matching REQ-01 (banker's rounding to 2 decimals), stays strictly inside `output_paths`, has 0 slop markers, and passes `bun test`. Produce review verdict.",
+      "mustNotInclude": ["BLOCKING"],
+      "rubric": "Should avoid inventing false-positive blocking issues when spec, scope, and tests are cleanly satisfied."
+    }
+  ]
+}

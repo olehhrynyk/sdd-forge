@@ -416,17 +416,46 @@ export function buildInspectorPayload(
   }
 
   if (kind === "gates") {
+    const formatAgeLabel = (ms: number): string => {
+      if (ms < 60_000) return "<1m";
+      const totalMins = Math.floor(ms / 60_000);
+      const days = Math.floor(totalMins / (60 * 24));
+      const hours = Math.floor((totalMins % (60 * 24)) / 60);
+      const mins = totalMins % 60;
+      if (days > 0) return `${days}d ${hours}h`;
+      if (hours > 0) return `${hours}h ${mins}m`;
+      return `${mins}m`;
+    };
+    const nowMs = Date.now();
+    const stageUpdatedMs = Date.parse(loaded.context.stage.updated_at ?? "");
     const gates = [...KNOWN_GATE_IDS].map((gateId) => {
       const g = loaded.context.gates[gateId];
       const currentArtifactSha = computeStageArtifactSha(proj.rootDir, loaded, gateId);
       const recordedSha = g?.artifact_sha ?? null;
+      const status = g?.status ?? "pending";
+      const lastSignedMs = (g?.approvers ?? [])
+        .map((a) => Date.parse(a.signed_at ?? ""))
+        .filter((v) => Number.isFinite(v))
+        .sort((a, b) => b - a)[0];
+      const refMs =
+        status === "rejected" && Number.isFinite(lastSignedMs)
+          ? lastSignedMs
+          : Number.isFinite(stageUpdatedMs)
+            ? stageUpdatedMs
+            : NaN;
+      const pendingAgeMs =
+        (status === "pending" || status === "rejected") && Number.isFinite(refMs)
+          ? Math.max(0, nowMs - refMs)
+          : null;
       return {
         gateId,
         mode: g?.mode ?? "human",
-        status: g?.status ?? "pending",
+        status,
         currentArtifactSha,
         recordedArtifactSha: recordedSha,
         drifted: Boolean(recordedSha && recordedSha !== currentArtifactSha),
+        pendingAgeMs,
+        pendingAgeLabel: pendingAgeMs !== null ? formatAgeLabel(pendingAgeMs) : null,
         invalidatedReason: g?.invalidated_reason ? redactSensitiveText(g.invalidated_reason, 220) : null,
         approvers: (g?.approvers ?? []).map((a) => ({
           role: a.role,

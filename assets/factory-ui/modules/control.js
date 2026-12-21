@@ -262,7 +262,8 @@
             el("div", { className: "comment-row" }, [
               el("div", { className: "row-between" }, [
                 el("strong", { className: "mono", text: g.gateId + " (mode=" + g.mode + ")" }),
-                el("div", { style: "display:flex;gap:6px" }, [
+                el("div", { style: "display:flex;gap:6px;align-items:center" }, [
+                  g.pendingAgeLabel ? el("span", { className: "muted mono", style: "font-size:11px", text: "waiting " + g.pendingAgeLabel }) : null,
                   g.drifted ? verdictPill("STALE") : null,
                   verdictPill(g.status),
                 ]),

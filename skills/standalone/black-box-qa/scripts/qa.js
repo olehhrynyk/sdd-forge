@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 558e94f8671c448d6933b670eca6fe5d86152114f4ea359405566cffd6221eb8
-// body-sha256: 439212a949286e284ce514e79c40fd26833e35fb1dea36dee478419993cde19d
+// source-sha256: 66a4cc18d77043ed12bc67b255292f9f2b34e6f50f00b3e2ed6b10af6ce0cb80
+// body-sha256: f3d75c00dc7e7fba93a66d1fd54896b048b4ba3afba4ed1212d66d829ba28595
 // bun-version: 1.3.14
 // @bun
 
@@ -1230,9 +1230,39 @@ function renderQaFindingsMarkdown(report) {
     ``
   ];
   if (report.requirements.length > 0) {
-    lines.push(`## Requirements & Contracts Scoped`, ``);
-    for (const req of report.requirements)
-      lines.push(`- \`${req}\``);
+    lines.push(`## Requirements & Contracts Coverage`, ``);
+    lines.push(`| Requirement / Contract | Evaluated Surfaces | Observed Status | Evidence / Findings |`);
+    lines.push(`|---|---|---|---|`);
+    const evaluatedList = report.surfacesEvaluated.length > 0 ? report.surfacesEvaluated.join(", ") : "(none)";
+    const allSkipped = report.surfacesEvaluated.length === 0 && report.skippedSurfaces.length > 0;
+    for (const req of report.requirements) {
+      const idMatch = req.match(/\b([A-Z]{2,8}-\d+(?:\.\d+)?)\b/);
+      const needle = (idMatch ? idMatch[1] : req.slice(0, 48)).toLowerCase();
+      const matchedFindings = report.findings.filter((f) => {
+        const hay = `${f.title} ${f.target} ${f.expected} ${f.actual} ${f.evidence.join(" ")}`.toLowerCase();
+        return hay.includes(needle);
+      });
+      let statusLabel;
+      let evidenceLabel;
+      if (matchedFindings.some((f) => f.status === "verified")) {
+        const ids = matchedFindings.filter((f) => f.status === "verified").map((f) => f.id);
+        statusLabel = `\`FAIL\``;
+        evidenceLabel = `Verified finding(s): ${ids.join(", ")}`;
+      } else if (matchedFindings.length > 0) {
+        statusLabel = `\`FLAKY\``;
+        evidenceLabel = `Quarantined flaky: ${matchedFindings.map((f) => f.id).join(", ")}`;
+      } else if (allSkipped) {
+        statusLabel = `\`UNTESTED\``;
+        evidenceLabel = `All surfaces skipped (${report.skippedSurfaces.map((s) => s.surface).join(", ")})`;
+      } else if (report.surfacesEvaluated.length === 0) {
+        statusLabel = `\`UNTESTED\``;
+        evidenceLabel = `No QA surfaces evaluated`;
+      } else {
+        statusLabel = `\`OBSERVED_OK\``;
+        evidenceLabel = `Evaluated across ${evaluatedList}; no findings matched`;
+      }
+      lines.push(`| \`${req.replace(/\|/g, "\\|")}\` | ${evaluatedList} | ${statusLabel} | ${evidenceLabel.replace(/\|/g, "\\|")} |`);
+    }
     lines.push(``);
   }
   if (report.skippedSurfaces.length > 0) {

@@ -6,6 +6,7 @@ import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { sliceSpecForTask } from "../spec-slicer.ts";
 import type { AutonomyRung, LoadedProject, SddContext, SddTask } from "../types.ts";
 import { lockedAppendLineSync, resolveRepoStateDir } from "./concurrency.ts";
+import { evaluateIncidentRecurrence, readIncidents, type IncidentCluster } from "./incidents.ts";
 import { evaluateTrustCalibration } from "./trust-ledger.ts";
 import type { FactoryTimelineEntry } from "./types.ts";
 
@@ -23,6 +24,8 @@ export interface DiffUndoClassification {
 export interface PostmortemConstraintDraft {
   relativePath: string;
   upgradeCount: number;
+  backlogCount: number;
+  minRuns: number;
   yaml: string;
 }
 
@@ -117,6 +120,10 @@ export interface FactoryRetroReport {
   tokenEfficiency: TokenEfficiencyAudit;
   scheduleHealth?: ScheduleHealthAudit;
   failureHotspots: Array<{ key: string; count: number; layer: FailureOwnerLayer; subsystem: string; sample: string }>;
+  /** Cross-run structured incident clusters meeting the recurrence threshold (`distinctRuns >= 2`). */
+  recurringIncidents?: IncidentCluster[];
+  /** Singleton or below-threshold incident clusters held in backlog to prevent overfitting on one-offs. */
+  backlogIncidents?: IncidentCluster[];
   layerBreakdown: Array<{ layer: FailureOwnerLayer; count: number; topSubsystem: string }>;
   rejectedApproachCount: number;
   rejectedSamples: Array<{ scope: string; cycle: number; approach: string; reason: string }>;
@@ -1080,6 +1087,9 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
     recommendations.push("No recurring systemic hotspots detected — current Harness, Loop, and Graph guardrails are healthy.");
   }
 
+  const incidentEntries = readIncidents(rootDir);
+  const recurrence = evaluateIncidentRecurrence(incidentEntries, { minRuns: 2 });
+
   return {
     runsAnalyzed: timelineFiles.length,
     totalSteps,
@@ -1093,6 +1103,8 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
     tokenEfficiency,
     scheduleHealth,
     failureHotspots,
+    recurringIncidents: recurrence.recurring,
+    backlogIncidents: recurrence.backlog,
     layerBreakdown,
     rejectedApproachCount: rejected.length,
     rejectedSamples: rejected.slice(-5).map((r) => ({
@@ -1421,41 +1433,99 @@ export function emitPostmortemConstraints(
   rootDir: string,
   project: LoadedProject,
   retro: FactoryRetroReport,
+  opts?: { minRuns?: number },
 ): PostmortemConstraintDraft {
+  const minRuns = Math.max(1, Math.floor(opts?.minRuns ?? 2));
   const upgrades: Array<{
     source_hotspot: string;
+    fingerprint?: string;
+    distinct_runs?: number;
     owning_layer: FailureOwnerLayer;
     subsystem: string;
     suggested_target: string;
     proposed_rule: string;
   }> = [];
+  const backlog: Array<{
+    source_hotspot: string;
+    fingerprint?: string;
+    distinct_runs?: number;
+    owning_layer: FailureOwnerLayer;
+    subsystem: string;
+    sample: string;
+    reason: string;
+  }> = [];
 
-  for (const h of retro.failureHotspots) {
-    if (h.count < 2 && retro.failureHotspots.length > 3) continue;
-    const target =
-      h.layer === "Harness"
-        ? "src/gatekeeper.ts"
-        : h.layer === "Graph"
-          ? ".sdd/specs (Stage 2 spec_author / ODPS-ODCS)"
-          : "tests/ (regression assertion or .sdd/constitution.md)";
-    const attr = classifyFailureLayer(h.key, h.sample);
-    upgrades.push({
-      source_hotspot: `${h.key} (${h.count}x)`,
-      owning_layer: h.layer,
-      subsystem: h.subsystem,
-      suggested_target: target,
-      proposed_rule: `${attr.guidance} Example: ${h.sample}`,
-    });
-  }
+  const incidents = readIncidents(rootDir);
+  if (incidents.length > 0) {
+    // Primary path: structured cross-run incident recurrence gate (distinct run_ids >= minRuns)
+    const recurrence = evaluateIncidentRecurrence(incidents, { minRuns });
+    for (const c of recurrence.recurring) {
+      const target =
+        c.layer === "Harness"
+          ? "src/gatekeeper.ts"
+          : c.layer === "Graph"
+            ? ".sdd/specs (Stage 2 spec_author / ODPS-ODCS)"
+            : "tests/ (regression assertion or .sdd/constitution.md)";
+      const attr = classifyFailureLayer(c.failureClass, c.sample);
+      upgrades.push({
+        source_hotspot: `${c.failureClass} (${c.distinctRuns} runs / ${c.totalEvents} events)`,
+        fingerprint: c.fp,
+        distinct_runs: c.distinctRuns,
+        owning_layer: c.layer,
+        subsystem: c.subsystem,
+        suggested_target: target,
+        proposed_rule: `${attr.guidance} Example: ${c.sample}`,
+      });
+    }
+    for (const c of recurrence.backlog) {
+      backlog.push({
+        source_hotspot: `${c.failureClass} (${c.distinctRuns} run / ${c.totalEvents} events)`,
+        fingerprint: c.fp,
+        distinct_runs: c.distinctRuns,
+        owning_layer: c.layer,
+        subsystem: c.subsystem,
+        sample: c.sample,
+        reason: `Below recurrence threshold (${c.distinctRuns}/${minRuns} distinct runs); retained as diagnostic backlog.`,
+      });
+    }
+  } else {
+    // Legacy fallback when no `.sdd/audit/incidents.jsonl` exists yet: still strictly enforce count >= minRuns
+    for (const h of retro.failureHotspots) {
+      if (h.count < minRuns) {
+        backlog.push({
+          source_hotspot: `${h.key} (${h.count}x)`,
+          owning_layer: h.layer,
+          subsystem: h.subsystem,
+          sample: h.sample,
+          reason: `Single-occurrence hotspot (< ${minRuns}); retained in backlog to avoid overfitting.`,
+        });
+        continue;
+      }
+      const target =
+        h.layer === "Harness"
+          ? "src/gatekeeper.ts"
+          : h.layer === "Graph"
+            ? ".sdd/specs (Stage 2 spec_author / ODPS-ODCS)"
+            : "tests/ (regression assertion or .sdd/constitution.md)";
+      const attr = classifyFailureLayer(h.key, h.sample);
+      upgrades.push({
+        source_hotspot: `${h.key} (${h.count}x)`,
+        owning_layer: h.layer,
+        subsystem: h.subsystem,
+        suggested_target: target,
+        proposed_rule: `${attr.guidance} Example: ${h.sample}`,
+      });
+    }
 
-  for (const r of retro.rejectedSamples) {
-    upgrades.push({
-      source_hotspot: `rejected_approach:${r.scope} (cycle ${r.cycle})`,
-      owning_layer: "Loop",
-      subsystem: "dead-end prevention",
-      suggested_target: ".sdd/constitution.md",
-      proposed_rule: `Avoid repeating failed approach (${r.approach}); root rejection: ${r.reason}`,
-    });
+    for (const r of retro.rejectedSamples) {
+      backlog.push({
+        source_hotspot: `rejected_approach:${r.scope} (cycle ${r.cycle})`,
+        owning_layer: "Loop",
+        subsystem: "dead-end prevention",
+        sample: `${r.approach} -> ${r.reason}`,
+        reason: `Unclustered single-run rejected approach; requires >= ${minRuns} distinct runs in incidents ledger for permanent rule promotion.`,
+      });
+    }
   }
 
   if (retro.scheduleHealth && retro.scheduleHealth.verdict !== "KEEP") {
@@ -1472,8 +1542,10 @@ export function emitPostmortemConstraints(
     generated_at: new Date().toISOString(),
     project_id: project.config.project.id,
     initiative_id: project.context.initiative.id,
+    recurrence_min_runs: minRuns,
     note: "Human-reviewable constraint proposals compiled from `bun run factory retro` — NEVER auto-applied.",
     compiled_upgrades: upgrades,
+    backlog,
   };
   const yaml = Bun.YAML.stringify(doc, null, 2);
   const relativePath = ".sdd/audit/postmortem-constraints.yaml";
@@ -1484,6 +1556,8 @@ export function emitPostmortemConstraints(
   return {
     relativePath,
     upgradeCount: upgrades.length,
+    backlogCount: backlog.length,
+    minRuns,
     yaml,
   };
 }
