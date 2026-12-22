@@ -349,6 +349,7 @@ project:
 
 governance:
   profile: "strict"
+  protect_checkout: true
   doubt_driven:
     enabled: true
     max_cycles: 3

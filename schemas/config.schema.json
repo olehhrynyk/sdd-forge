@@ -60,6 +60,11 @@
             "max_lines": { "type": "integer", "minimum": 1, "default": 300 }
           }
         },
+        "protect_checkout": {
+          "type": "boolean",
+          "default": false,
+          "description": "Agents may not edit the main checkout and work in worktrees of their own; commits on factory.vcs.base_branch are refused, only merges change it"
+        },
         "token_budget": {
           "type": "object",
           "properties": {

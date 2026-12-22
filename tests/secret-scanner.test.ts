@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { LocalGitVcsAdapter } from "../src/factory/vcs/index.ts";
-import { installGitPreCommitHook, scanContentForSecrets, scanStagedSecrets } from "../src/secret-scanner.ts";
+import { installGitPreCommitHook } from "../src/commit-hook.ts";
+import { scanContentForSecrets, scanStagedSecrets } from "../src/secret-scanner.ts";
 
 const tempDirs: string[] = [];
 

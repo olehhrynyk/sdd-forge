@@ -6,10 +6,12 @@ import {
   acquireConcurrencySlot,
   atomicWriteFileSync,
   resolveRepoStateDir,
+  resolveWorktreesDir,
   withFileLockSync,
   type ConcurrencySlotHandle,
 } from "./concurrency.ts";
-import { stashFactoryChanges, unstageHeldFiles } from "./user-changes.ts";
+import { runToolCapability } from "../tools-runner.ts";
+import { listUncommittedFactoryFiles, stashFactoryChanges, unstageHeldFiles } from "./user-changes.ts";
 
 export interface TaskWorktree {
   taskId: string;
@@ -29,6 +31,8 @@ export interface InitiativeWorktree {
   branchName?: string;
   baseBranch?: string;
   leaseHandle?: ConcurrencySlotHandle;
+  /** Made just now, as opposed to left by a run that paused. */
+  isNew?: boolean;
   /** Files the person changed without committing them, and which this run uses all the same. */
   uncommitted?: { requirements: string[]; settings: string[] };
 }
@@ -38,10 +42,17 @@ export const REQUIREMENT_PATHS = ["inputs", ".sdd/tickets"];
 /** What steers the run: used, but left to the person to commit. */
 const SETTING_PATHS = [".sdd/config.yaml", ".sdd/tools.yaml", ".sdd/constitution.md", ".sdd/glossary.md", ".sdd/skills.yaml", ".sdd/skills"];
 
+/** State of an initiative, its audit trail and its pull request: the Factory writes them and commits them in every round. */
+export const isFactoryRecord = (file: string): boolean => /^\.sdd\/(audit\/|prs\/|(initiatives\/[^/]+\/)?context\.yaml$)/.test(file);
+const isSetting = (file: string): boolean => SETTING_PATHS.some((p) => file === p || file.startsWith(`${p}/`));
+
 /** The worktree is made from the last commit. People edit a brief or a setting, start a run and expect it to count. */
-function bringUncommitted(rootDir: string, workDir: string, paths: string[]): string[] {
-  const list = (args: string[]) => runGit([...args, "-z", "--", ...paths], rootDir).stdout.split("\0").filter(Boolean);
-  const files = [...new Set([...list(["diff", "--name-only", "--relative", "HEAD"]), ...list(["ls-files", "--others", "--exclude-standard"])])];
+function bringUncommitted(rootDir: string, workDir: string, paths: string[], branch: string): string[] {
+  if (paths.length === 0) return [];
+  const list = (args: string[]) => runGit([...args, "-z", "--", ...paths.map((p) => `:(literal)${p}`)], rootDir).stdout.split("\0").filter(Boolean);
+  // What an earlier start of this run took along may have been changed there since
+  const files = [...new Set([...list(["diff", "--name-only", "--relative", "HEAD"]), ...list(["ls-files", "--others", "--exclude-standard"])])]
+    .filter((file) => !isRecordedOn(rootDir, file, branch));
   for (const file of files) {
     const target = path.join(workDir, file);
     if (!fs.existsSync(path.join(rootDir, file))) fs.rmSync(target, { force: true });
@@ -53,6 +64,8 @@ function bringUncommitted(rootDir: string, workDir: string, paths: string[]): st
   return files;
 }
 
+const isDirty = (rootDir: string, file: string): boolean => runGit(["status", "--porcelain", "--", file], rootDir).stdout !== "";
+
 function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
   const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
   return {
@@ -60,6 +73,53 @@ function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; std
     stdout: new TextDecoder().decode(proc.stdout).trim(),
     stderr: new TextDecoder().decode(proc.stderr).trim(),
   };
+}
+
+export function slugifyBranchPart(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9/_-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "") || "change";
+}
+
+/** The folder a branch is checked out in, if any. */
+export function folderOfBranch(rootDir: string, branch: string): string | undefined {
+  const entry = runGit(["worktree", "list", "--porcelain"], rootDir)
+    .stdout.split(/\r?\n\r?\n/)
+    .find((w) => w.split(/\r?\n/).includes(`branch refs/heads/${branch}`));
+  return entry && /^worktree (.+)$/m.exec(entry)?.[1];
+}
+
+/** This project in the folder where `branch` is checked out, if that is another folder. */
+export function projectOnBranch(rootDir: string, branch: string): string | undefined {
+  const folder = folderOfBranch(rootDir, branch);
+  const project = folder && path.join(folder, runGit(["rev-parse", "--show-prefix"], rootDir).stdout);
+  return project && fs.existsSync(project) && fs.realpathSync(project) !== fs.realpathSync(rootDir) ? project : undefined;
+}
+
+export const currentBranch = (rootDir: string): string => runGit(["branch", "--show-current"], rootDir).stdout;
+
+/** Whether a branch has a commit with exactly this version of a file (or without it, when it is deleted here). */
+export function isRecordedOn(rootDir: string, file: string, branch: string): boolean {
+  const version = fs.existsSync(path.join(rootDir, file)) ? runGit(["hash-object", file], rootDir).stdout : null;
+  // One line per commit: `:<mode> <mode> <version before> <version after> <status>\t<file>`
+  return runGit(["log", "--format=", "--raw", "--no-abbrev", "--no-renames", `HEAD..${branch}`, "--", `:(literal)${file}`], rootDir)
+    .stdout.split(/\r?\n/)
+    .map((line) => line.split(" ")[3])
+    .some((recorded) => recorded && (version ? recorded === version : /^0+$/.test(recorded)));
+}
+
+/** A new folder has only what git has. Installs the rest, and returns what went wrong. */
+export async function prepareWorktree(rootDir: string, workDir: string, onEvent?: (msg: string) => void): Promise<string | null> {
+  const setup = await runToolCapability(workDir, "worktree_setup", { timeoutMs: 10 * 60_000 });
+  if (setup.ran) {
+    if (!setup.ok) return `'${setup.command}' (worktree_setup in .sdd/tools.yaml) failed in the new folder: ${setup.outputTail}`;
+    onEvent?.(`[ISOLATION] Ran '${setup.command}' in the new folder.`);
+  } else if (fs.existsSync(path.join(rootDir, "node_modules")) && !fs.existsSync(path.join(workDir, "node_modules"))) {
+    onEvent?.("[ISOLATION] The new folder has no node_modules. If the tests need it, add worktree_setup (for example `npm ci`) to .sdd/tools.yaml.");
+  }
+  return null;
 }
 
 export function isGitRepoWithCommit(rootDir: string): boolean {
@@ -276,10 +336,15 @@ export async function acquireInitiativeWorktree(opts: {
   baseBranch?: string;
   branchPrefix?: string;
   contextRelPath?: string;
+  /** Its other records that people add to in rootDir, such as the pull request with their approval. */
+  recordFiles?: string[];
   enableWorktrees?: boolean;
   leaseTimeoutMs?: number;
-  /** A small fix is described by its record, and has nothing to do with the requirements lying around. */
-  withoutRequirements?: boolean;
+  /**
+   * Which uncommitted files describe the change. A small fix is described by its record alone, a named initiative by the
+   * requirements, and the project's main initiative by everything the Factory works with. Default: requirements.
+   */
+  takeAlong?: "nothing" | "requirements" | "everything";
 }): Promise<InitiativeWorktree> {
   const slug = opts.initiativeId.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "") || "default";
   const stateDir = resolveRepoStateDir(opts.rootDir);
@@ -304,19 +369,18 @@ export async function acquireInitiativeWorktree(opts: {
     const baseCandidate = opts.baseBranch ?? "main";
     const baseExists = runGit(["rev-parse", "--verify", `refs/heads/${baseCandidate}`], opts.rootDir).ok;
     const baseBranch = baseExists ? baseCandidate : runGit(["branch", "--show-current"], opts.rootDir).stdout || "HEAD";
-    const branchPrefix = opts.branchPrefix ?? "sdd/";
-    const branchName = `${branchPrefix}${slug}`;
+    const branchName = `${opts.branchPrefix ?? "sdd/"}${slugifyBranchPart(opts.initiativeId)}`;
     const repoHash = crypto.createHash("sha256").update(fs.realpathSync(opts.rootDir)).digest("hex").slice(0, 8);
-    let worktreeRoot = path.join(os.tmpdir(), `sdd-init-${repoHash}-${slug}`);
+    let worktreeRoot = path.join(resolveWorktreesDir(), `sdd-init-${repoHash}-${slug}`);
+    let isNew = false;
     const gitLock = path.join(stateDir, "locks", "git-worktree.lock");
 
     withFileLockSync(
       gitLock,
       () => {
         runGit(["worktree", "prune"], opts.rootDir);
-        // An agent's session, an editor and a terminal can each have their own temporary folder
-        const registered = runGit(["worktree", "list", "--porcelain"], opts.rootDir).stdout.split("\n\n").find((w) => w.split("\n").includes(`branch refs/heads/${branchName}`));
-        const usedBy = registered && /^worktree (.+)$/m.exec(registered)?.[1];
+        // An earlier version kept these folders elsewhere, and SDD_GLOBAL_STATE_DIR can move them
+        const usedBy = folderOfBranch(opts.rootDir, branchName);
         if (usedBy && path.basename(usedBy).startsWith("sdd-init-")) worktreeRoot = usedBy;
         else if (usedBy) throw new Error(`'${branchName}' is checked out in ${usedBy}. Switch to another branch there first: git switch ${baseBranch}`);
         // The folder may be left over from an earlier clone at this path, which git no longer knows about
@@ -334,6 +398,7 @@ export async function acquireInitiativeWorktree(opts: {
           if (!add.ok) {
             throw new Error(`Failed to create initiative worktree for '${opts.initiativeId}': ${add.stderr}`);
           }
+          isNew = true;
         }
       },
       { owner: `init-wt:${opts.initiativeId}`, runId: opts.runId },
@@ -355,24 +420,29 @@ export async function acquireInitiativeWorktree(opts: {
     }
     copyTreeIfMissingOrNewer(path.join(rootSdd, "specs"), path.join(wtSdd, "specs"), false);
     copyTreeIfMissingOrNewer(path.join(rootSdd, "skills"), path.join(wtSdd, "skills"), false);
+    const describing = {
+      nothing: () => [],
+      requirements: () => REQUIREMENT_PATHS,
+      everything: () => listUncommittedFactoryFiles(opts.rootDir).filter((f) => !isFactoryRecord(f) && !isSetting(f)),
+    };
     const uncommitted = {
-      requirements: opts.withoutRequirements ? [] : bringUncommitted(opts.rootDir, workDir, REQUIREMENT_PATHS),
-      settings: bringUncommitted(opts.rootDir, workDir, SETTING_PATHS),
+      requirements: bringUncommitted(opts.rootDir, workDir, describing[opts.takeAlong ?? "requirements"](), branchName),
+      settings: bringUncommitted(opts.rootDir, workDir, SETTING_PATHS, branchName),
     };
     if (opts.contextRelPath) {
       const recordDir = path.dirname(opts.contextRelPath);
       if (recordDir !== ".sdd") copyTreeIfMissingOrNewer(path.join(opts.rootDir, recordDir), path.join(workDir, recordDir), false);
-      const srcCtx = path.join(opts.rootDir, opts.contextRelPath);
-      const dstCtx = path.join(workDir, opts.contextRelPath);
-      if (fs.existsSync(srcCtx)) {
-        // Refresh context if rootDir's context is newer (e.g., gate approved on rootDir) or missing in worktree
-        const shouldCopy =
-          !fs.existsSync(dstCtx) ||
-          fs.statSync(srcCtx).mtimeMs > fs.statSync(dstCtx).mtimeMs;
-        if (shouldCopy) {
-          atomicWriteFileSync(dstCtx, fs.readFileSync(srcCtx, "utf8"));
+      // Newer in rootDir when someone approved a gate or answered a question there
+      const bringIfNewer = (rel: string) => {
+        const src = path.join(opts.rootDir, rel);
+        const dst = path.join(workDir, rel);
+        if (!fs.existsSync(src)) return;
+        if ((isNew && isDirty(opts.rootDir, rel)) || !fs.existsSync(dst) || fs.statSync(src).mtimeMs > fs.statSync(dst).mtimeMs) {
+          atomicWriteFileSync(dst, fs.readFileSync(src, "utf8"));
         }
-      }
+      };
+      bringIfNewer(opts.contextRelPath);
+      for (const file of opts.recordFiles ?? []) bringIfNewer(file);
     }
 
     return {
@@ -383,6 +453,7 @@ export async function acquireInitiativeWorktree(opts: {
       branchName,
       baseBranch,
       leaseHandle,
+      isNew,
       uncommitted,
     };
   } catch (err) {

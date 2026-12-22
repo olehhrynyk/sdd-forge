@@ -8,6 +8,8 @@ export interface ToolsCapabilityEntry {
   command?: string;
   read_only?: boolean;
   required?: boolean;
+  /** Files and folders it writes that git ignores, and that `sdd pipeline` keeps on the run's branch all the same. */
+  outputs?: string[];
 }
 
 export interface ToolsManifest {

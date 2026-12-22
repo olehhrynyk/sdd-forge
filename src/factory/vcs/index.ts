@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { callMcpToolSync, type McpServerSpec } from "../../mcp-client.ts";
-import { installGitPreCommitHook, scanStagedSecrets } from "../../secret-scanner.ts";
+import { installGitPreCommitHook } from "../../commit-hook.ts";
+import { scanStagedSecrets } from "../../secret-scanner.ts";
+import { ALLOW_MAIN_ENV } from "../../shared-checkout.ts";
 import type {
   PullRequestComment,
   PullRequestRecord,
@@ -10,8 +12,8 @@ import type {
   VerificationAttestation,
 } from "../../types.ts";
 import { atomicWriteFileSync, resolveRepoStateDir, withFileLockSync } from "../concurrency.ts";
-import { hasFactoryChanges, stageFactoryChanges, unstageHeldFiles } from "../user-changes.ts";
-import { REQUIREMENT_PATHS } from "../worktree.ts";
+import { hasFactoryChanges, stageFactoryChanges, setStagedFilesAside, unstageHeldFiles } from "../user-changes.ts";
+import { folderOfBranch, isFactoryRecord, isRecordedOn, projectOnBranch, REQUIREMENT_PATHS, slugifyBranchPart } from "../worktree.ts";
 
 export interface VcsAdapter {
   id: VcsProviderId;
@@ -37,9 +39,9 @@ export interface VcsAdapter {
 
 export const GIT_AUTHOR_FLAGS = ["-c", "user.name=SDD Factory", "-c", "user.email=sdd-factory@local"];
 
-function runCmd(cmd: string[], cwd: string): { ok: boolean; stdout: string; stderr: string; exitCode: number } {
+function runCmd(cmd: string[], cwd: string, env: Record<string, string> = {}): { ok: boolean; stdout: string; stderr: string; exitCode: number } {
   if (!Bun.which(cmd[0], { PATH: process.env.PATH })) return { ok: false, stdout: "", stderr: `'${cmd[0]}' is not installed`, exitCode: 127 };
-  const proc = Bun.spawnSync(cmd, { cwd, env: process.env, stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawnSync(cmd, { cwd, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
   return {
     ok: proc.exitCode === 0,
     stdout: new TextDecoder().decode(proc.stdout).trim(),
@@ -48,16 +50,9 @@ function runCmd(cmd: string[], cwd: string): { ok: boolean; stdout: string; stde
   };
 }
 
+/** Merging a finished change, and recording that, is the one thing that commits to a protected base branch. */
 function runGit(args: string[], cwd: string) {
-  return runCmd(["git", ...args], cwd);
-}
-
-function slugifyBranchPart(raw: string): string {
-  return raw
-    .toLowerCase()
-    .replace(/[^a-z0-9/_-]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "") || "change";
+  return runCmd(["git", ...args], cwd, { [ALLOW_MAIN_ENV]: "1" });
 }
 
 function getPrsDir(rootDir: string, config?: VcsConfig): string {
@@ -339,9 +334,9 @@ export class DisabledVcsAdapter implements VcsAdapter {
 }
 
 /**
- * A checkout holds uncommitted copies of the `.sdd/` records of a running initiative, and the requirements it was started
- * with. Git refuses to bring in the committed ones over them, so they go first. Requirements only when they are the same;
- * the result puts them back, for when the merge does not happen.
+ * A checkout holds uncommitted copies of the `.sdd/` records of a running initiative, and the files it was started with.
+ * Git refuses to bring in the committed ones over them, so they go first: records always, other files only when exactly
+ * this version is also on the incoming branch. The result puts them back, for when the merge does not happen.
  */
 function removeRecordCopies(checkout: string, incoming: string): () => void {
   const names = (args: string[]) => runGit(["-c", "core.quotepath=off", ...args], checkout).stdout.split(/\r?\n/).filter(Boolean);
@@ -350,11 +345,11 @@ function removeRecordCopies(checkout: string, incoming: string): () => void {
   for (const file of names(["ls-files", "--others", "--exclude-standard"])) {
     if (file.startsWith(".sdd/") && !isRequirement(file) && committed.has(file)) fs.rmSync(path.join(checkout, file), { force: true });
   }
+  const changed = new Set(names(["diff", "--name-only", "--no-renames", "--relative", `HEAD...${incoming}`]));
   const kept = new Map<string, Buffer>();
   for (const file of new Set([...names(["diff", "--name-only", "--relative", "HEAD"]), ...names(["ls-files", "--others", "--exclude-standard"])])) {
     const full = path.join(checkout, file);
-    if (!isRequirement(file) || !committed.has(file) || !fs.existsSync(full)) continue;
-    if (runGit(["hash-object", file], checkout).stdout !== runGit(["rev-parse", `${incoming}:./${file}`], checkout).stdout) continue;
+    if (!changed.has(file) || !fs.existsSync(full) || !(isFactoryRecord(file) || isRecordedOn(checkout, file, incoming))) continue;
     kept.set(full, fs.readFileSync(full));
     if (!runGit(["checkout", "-q", "HEAD", "--", file], checkout).ok) fs.rmSync(full, { force: true }); // Not in the last commit
   }
@@ -569,6 +564,7 @@ export class LocalGitVcsAdapter implements VcsAdapter {
       const stateDir = resolveRepoStateDir(opts.rootDir);
       const mergeLock = path.join(stateDir, "locks", "merge.lock");
       let putBack = () => {};
+      let stageAgain = () => {};
       const merge = () => withFileLockSync(
         mergeLock,
         () => {
@@ -585,7 +581,10 @@ export class LocalGitVcsAdapter implements VcsAdapter {
             }
           }
 
-          putBack = removeRecordCopies(mergeCwd, pr.branch);
+          // Git names the top of that checkout; the project can be a folder below it
+          const project = projectOnBranch(opts.rootDir, pr.base_branch) ?? mergeCwd;
+          if (mergeCwd !== opts.rootDir) stageAgain = setStagedFilesAside(mergeCwd);
+          putBack = removeRecordCopies(project, pr.branch);
 
           const strategy = this.config.merge_strategy ?? "merge";
           if (strategy === "squash") {
@@ -686,7 +685,7 @@ export class LocalGitVcsAdapter implements VcsAdapter {
           }
 
           const sha = runGit(["rev-parse", "--short", "HEAD"], mergeCwd).stdout || null;
-          return { sha, mergeCwd };
+          return { sha, mergeCwd: project };
         },
         { owner: `merge:${pr.id}`, ttlMs: 30_000, timeoutMs: 20_000 },
       );
@@ -696,6 +695,8 @@ export class LocalGitVcsAdapter implements VcsAdapter {
       } catch (error) {
         putBack();
         throw error;
+      } finally {
+        stageAgain();
       }
       mergeSha = mergeOutcome.sha;
       pr.status = "merged";
@@ -903,10 +904,9 @@ abstract class ServerVcsAdapter extends LocalGitVcsAdapter {
   private updateLocalBase(rootDir: string, pr: PullRequestRecord): void {
     const base = pr.base_branch;
     if (!runGit(["fetch", this.remote, base], rootDir).ok) return;
-    const checkout = runGit(["worktree", "list", "--porcelain"], rootDir).stdout.split("\n\n").find((w) => w.split("\n").includes(`branch refs/heads/${base}`));
-    const dir = checkout && /^worktree (.+)$/m.exec(checkout)?.[1];
+    const dir = folderOfBranch(rootDir, base);
     if (dir) {
-      const putBack = removeRecordCopies(dir, `${this.remote}/${base}`);
+      const putBack = removeRecordCopies(projectOnBranch(rootDir, base) ?? dir, `${this.remote}/${base}`);
       if (!runGit(["merge", "--ff-only", `${this.remote}/${base}`], dir).ok) putBack();
     } else runGit(["fetch", this.remote, `${base}:${base}`], rootDir);
   }

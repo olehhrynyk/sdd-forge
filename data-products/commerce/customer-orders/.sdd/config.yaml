@@ -9,6 +9,7 @@ project:
       local_dir: .sdd/tickets
 governance: 
   profile: strict
+  protect_checkout: true
   doubt_driven: 
     enabled: true
     max_cycles: 3

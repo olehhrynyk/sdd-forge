@@ -24,6 +24,7 @@ capabilities:
     description: "Run end-to-end Lviv Weather Python ETL (Open-Meteo -> Apache Iceberg -> SQLite serving -> HTML dashboard)"
     stages: ["runtime_verify"]
     command: "uv run python -m lviv_weather.pipeline"
+    outputs: ["data/"]   # Kept on the run's branch to look at. Iceberg stores full paths, so `sdd pipeline --from` cannot go on from them
     read_only: false
     required: true
 

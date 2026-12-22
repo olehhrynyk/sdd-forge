@@ -101,16 +101,11 @@ export interface HeldFilesReport {
   partiallyStaged: string[];
 }
 
-/**
- * Records which uncommitted files belong to the person running the Factory. Call once before a run touches git.
- * `taskOutputPaths` are project-relative: on a resume, uncommitted task output is the Factory's own unfinished work.
- * `leaveOut` are project-relative globs of Factory files that should stay local.
- */
-export function holdBackUserFiles(rootDir: string, taskOutputPaths: string[] = [], leaveOut: string[] = []): HeldFilesReport {
+/** Uncommitted files, divided into those of the person and those the Factory works with. Null without a first commit. */
+function sortDirtyFiles(rootDir: string, taskOutputPaths: string[] = []): { mine: DirtyFile[]; factory: DirtyFile[]; checkout: Checkout } | null {
   const checkout = resolveCheckout(rootDir);
-  // Without a first commit there is nothing to separate changes from
-  if (!checkout || !git(["rev-parse", "--verify", "HEAD"], rootDir).ok) return { held: [], partiallyStaged: [] };
-  const { top, prefix, stateFile, copiesDir } = checkout;
+  if (!checkout || !git(["rev-parse", "--verify", "HEAD"], rootDir).ok) return null;
+  const { prefix, stateFile } = checkout;
 
   const previous = readState(stateFile);
   const owned = new Set(listManagedPaths(rootDir));
@@ -121,8 +116,36 @@ export function holdBackUserFiles(rootDir: string, taskOutputPaths: string[] = [
     return previous !== null && matchesAllowedOutputPath(rel, taskOutputPaths) && !previous.files.includes(repoPath);
   };
 
-  const mine = listDirty(rootDir).filter((f) => !isFactoryFile(f.path));
-  const held = [...new Set(mine.map((f) => f.path))].sort();
+  const { mine = [], factory = [] } = Object.groupBy(listDirty(rootDir), (f) => (isFactoryFile(f.path) ? "factory" : "mine"));
+  return { mine, factory, checkout };
+}
+
+const pathsOf = (files: DirtyFile[], prefix = ""): string[] =>
+  [...new Set(files.map((f) => f.path))].filter((f) => f.startsWith(prefix)).map((f) => f.slice(prefix.length)).sort();
+
+/** Project-relative uncommitted files that a run takes along: requirements, specs, contracts and what `compile` wrote. */
+export function listUncommittedFactoryFiles(rootDir: string): string[] {
+  const sorted = sortDirtyFiles(rootDir);
+  return sorted ? pathsOf(sorted.factory, sorted.checkout.prefix) : [];
+}
+
+/** Project-relative uncommitted files of the person, for a run that works in another folder and so holds nothing back. */
+export function listUncommittedUserFiles(rootDir: string): string[] {
+  const sorted = sortDirtyFiles(rootDir);
+  return sorted ? pathsOf(sorted.mine, sorted.checkout.prefix) : [];
+}
+
+/**
+ * Records which uncommitted files belong to the person running the Factory. Call once before a run touches git.
+ * `taskOutputPaths` are project-relative: on a resume, uncommitted task output is the Factory's own unfinished work.
+ * `leaveOut` are project-relative globs of Factory files that should stay local.
+ */
+export function holdBackUserFiles(rootDir: string, taskOutputPaths: string[] = [], leaveOut: string[] = []): HeldFilesReport {
+  const sorted = sortDirtyFiles(rootDir, taskOutputPaths);
+  if (!sorted) return { held: [], partiallyStaged: [] };
+  const { mine, checkout } = sorted;
+  const { top, prefix, stateFile, copiesDir } = checkout;
+  const held = pathsOf(mine);
 
   fs.rmSync(copiesDir, { recursive: true, force: true });
   for (const file of held) {
@@ -164,6 +187,23 @@ const PATHSPEC_STDIN = ["--pathspec-from-file=-", "--pathspec-file-nul"];
 export function unstageHeldFiles(rootDir: string, held: string[] = listHeldUserFiles(rootDir)): void {
   if (held.length === 0) return;
   git(["reset", "-q", ...PATHSPEC_STDIN], rootDir, held.map((f) => `:(top,literal)${f}`).join("\0"));
+}
+
+/**
+ * Git refuses to merge into a checkout with staged files, even unrelated ones. Takes them out of the index; the result
+ * stages them again. Throws for a file whose staged version differs from the one on disk, because that version would be lost.
+ */
+export function setStagedFilesAside(checkout: string): () => void {
+  const list = (...args: string[]) => git(["diff", "--name-only", "--no-renames", "-z", ...args], checkout).stdout.split("\0").filter(Boolean);
+  const staged = list("--cached");
+  if (staged.length === 0) return () => {};
+  const edited = new Set(list());
+  const partly = staged.filter((f) => edited.has(f));
+  if (partly.length > 0) {
+    throw new Error(`Partly staged changes in ${checkout} would be lost: ${partly.join(", ")}. Commit, stash or fully stage them, then run again.`);
+  }
+  unstageHeldFiles(checkout, staged);
+  return () => void git(["add", "-A", ...PATHSPEC_STDIN], checkout, staged.map((f) => `:(top,literal)${f}`).join("\0"));
 }
 
 /** Stages every change except held and left-out files. Returns false when there is nothing for the Factory to commit. */

@@ -23,7 +23,7 @@ bun run initiative list
 
 Ticket keys work as ids: `--id DATA-42` creates `.sdd/initiatives/data-42/` and the branch `sdd/data-42`, and puts `DATA-42:` in front of the title, so your tracker links the pull request. `--initiative` accepts both spellings.
 
-Each initiative gets its own `.sdd/initiatives/<id>/context.yaml`, dedicated spec tree, isolated Git worktree (`<git-common-dir>/sdd-worktrees/<id>`), and independent branch (`sdd/<id>`).
+Each initiative gets its own `.sdd/initiatives/<id>/context.yaml`, dedicated spec tree, Git worktree of its own (in `~/.sdd/worktrees/`), and independent branch (`sdd/<id>`).
 
 ### What a Full Initiative Costs
 
