@@ -125,7 +125,7 @@ governance:
   gate_overrides:
     gate_2_requirements: "human"  # Explicit per-gate override: human | auto | disabled
     gate_4_plan: "auto"
-  token_budget:
+  token_budget:                   # for information in reports; limits are in dollars, see costs-and-limits.md
     amendment_max: 10000
     partial_rerun_max: 40000
     full_rerun_max: 270000

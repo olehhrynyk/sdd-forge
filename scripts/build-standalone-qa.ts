@@ -3,9 +3,10 @@
  * Reproducible zero-dependency standalone skill-bundle builder & conformance checker (IMP-022).
  *
  * Uses Bun's built-in `Bun.build({ target: "bun" })` to bundle single-source-of-truth TypeScript
- * entrypoints into self-contained single-file scripts inside `skills/standalone/black-box-qa/scripts/`:
- *   - `src/qa-cli.ts` -> `skills/standalone/black-box-qa/scripts/qa.js`
- *   - `scripts/mcp/qa-findings-mcp.ts` -> `skills/standalone/black-box-qa/scripts/qa-findings-mcp.js`
+ * entrypoints into self-contained single-file scripts inside `skills/standalone/<skill>/scripts/`:
+ *   - `src/qa-cli.ts` -> `black-box-qa/scripts/qa.js`
+ *   - `scripts/mcp/qa-findings-mcp.ts` -> `black-box-qa/scripts/qa-findings-mcp.js`
+ *   - `src/spend/standalone-cli.ts` -> `agent-cost/scripts/cost.js`
  *
  * Conformance checks enforced on every build and `--check`:
  *   - Zero external npm imports (only built-in `node:*` and `bun:*` specifiers allowed)
@@ -29,6 +30,11 @@ export const STANDALONE_QA_BUNDLE_DIR = "skills/standalone/black-box-qa";
 export const STANDALONE_QA_ENTRIES: StandaloneBundleEntry[] = [
   { source: "src/qa-cli.ts", outName: "qa.js" },
   { source: "scripts/mcp/qa-findings-mcp.ts", outName: "qa-findings-mcp.js" },
+];
+/** Every skill that works outside of SDD Forge. */
+export const STANDALONE_BUNDLES: Array<{ dir: string; entries: StandaloneBundleEntry[] }> = [
+  { dir: STANDALONE_QA_BUNDLE_DIR, entries: STANDALONE_QA_ENTRIES },
+  { dir: "skills/standalone/agent-cost", entries: [{ source: "src/spend/standalone-cli.ts", outName: "cost.js" }] },
 ];
 
 export interface BundleConformanceResult {
@@ -178,6 +184,7 @@ export async function buildOrCheckStandaloneQaBundle(opts: {
   repoRoot: string;
   checkOnly?: boolean;
   bundleDir?: string;
+  entries?: StandaloneBundleEntry[];
 }): Promise<BundleConformanceResult> {
   const repoRoot = path.resolve(opts.repoRoot);
   const bundleDir = path.resolve(repoRoot, opts.bundleDir ?? STANDALONE_QA_BUNDLE_DIR);
@@ -187,7 +194,7 @@ export async function buildOrCheckStandaloneQaBundle(opts: {
   const files: Array<{ outName: string; bytes: number; sha256: string }> = [];
 
   try {
-    for (const entry of STANDALONE_QA_ENTRIES) {
+    for (const entry of opts.entries ?? STANDALONE_QA_ENTRIES) {
       const srcAbs = path.join(repoRoot, entry.source);
       if (!fs.existsSync(srcAbs)) {
         errors.push(`Missing source entrypoint '${entry.source}'`);
@@ -286,21 +293,20 @@ export async function buildOrCheckStandaloneQaBundle(opts: {
 if (import.meta.main) {
   const checkOnly = process.argv.includes("--check");
   const repoRoot = path.resolve(import.meta.dir, "..");
-  buildOrCheckStandaloneQaBundle({ repoRoot, checkOnly }).then(
-    (res) => {
+  try {
+    for (const { dir, entries } of STANDALONE_BUNDLES) {
+      const name = path.basename(dir);
+      const res = await buildOrCheckStandaloneQaBundle({ repoRoot, checkOnly, bundleDir: dir, entries });
       if (!res.ok) {
-        console.error(`FAIL: Standalone black-box-qa bundle ${checkOnly ? "check" : "build"} failed:`);
+        console.error(`FAIL: Standalone ${name} bundle ${checkOnly ? "check" : "build"} failed:`);
         for (const err of res.errors) console.error(`  - ${err}`);
         process.exit(1);
       }
       const summary = res.files.map((f) => `${f.outName} (${f.bytes}B, sha256=${f.sha256.slice(0, 12)})`).join(", ");
-      console.log(
-        `PASS: Standalone black-box-qa bundle ${checkOnly ? "up to date & conformant" : "built cleanly"}: ${summary}`,
-      );
-    },
-    (err) => {
-      console.error(err instanceof Error ? err.message : String(err));
-      process.exit(1);
-    },
-  );
+      console.log(`PASS: Standalone ${name} bundle ${checkOnly ? "up to date & conformant" : "built cleanly"}: ${summary}`);
+    }
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
 }

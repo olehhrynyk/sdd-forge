@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ClaudeOutput, normalizeUsage } from "../cost-tracker.ts";
+import { ClaudeOutput, normalizeUsage } from "./usage.ts";
 import { atomicWriteFileSync } from "../factory/concurrency.ts";
 import { spendDir } from "./ledger.ts";
 
@@ -14,7 +14,8 @@ import { spendDir } from "./ledger.ts";
 export interface SessionRequest {
   /** A forked or resumed session starts with a copy of the old one, so the same request can be in several logs. */
   id: string;
-  day: string;
+  at: string;
+  session: string;
   tool: "claude-code" | "codex";
   model: string;
   usd: number;
@@ -28,12 +29,26 @@ export interface PlanLimit {
   windows: Array<{ minutes: number; usedPercent: number; resetsAt: string }>;
 }
 
+/** One thing a person asked for, and everything the agent did for it, subagents included. */
+export interface SessionStep {
+  at: string;
+  session: string;
+  tool: SessionRequest["tool"];
+  model: string;
+  usd: number;
+  requests: number;
+}
+
 interface LogSummary {
   folder: string;
   requests: SessionRequest[];
+  /** When the person wrote something, by session. */
+  asked: Array<{ session: string; at: string }>;
   plan?: PlanLimit;
 }
 type Cache = Record<string, { size: number; mtimeMs: number; summary: LogSummary }>;
+/** Raise this when `LogSummary` changes. Older caches are then read again from the logs. */
+const CACHE_FORMAT = 2;
 type Json = Record<string, any>;
 
 const home = (name: string, fallback: string) => process.env[name]?.trim() || path.join(os.homedir(), fallback);
@@ -51,23 +66,29 @@ function* jsonLines(file: string): Generator<Json> {
 
 function readClaudeLog(file: string): LogSummary {
   const requests: SessionRequest[] = [];
+  const asked: LogSummary["asked"] = [];
   const seen = new Set<string>();
   let folder = "";
   for (const entry of jsonLines(file)) {
     folder ||= String(entry.cwd ?? "");
     const { message } = entry;
+    const session = String(entry.sessionId ?? path.basename(file, ".jsonl"));
+    const isText = typeof message?.content === "string" || (Array.isArray(message?.content) && message.content.every((block: Json) => block.type !== "tool_result"));
+    if (entry.type === "user" && isText && !entry.isMeta && !entry.isSidechain) asked.push({ session, at: String(entry.timestamp) });
     if (entry.type !== "assistant" || !message?.usage || message.model === "<synthetic>" || seen.has(message.id)) continue;
     seen.add(message.id);
     // The log has the same messages as the live stream
     const output = new ClaudeOutput(message.model);
     output.push(JSON.stringify({ type: "assistant", message }));
-    if (output.usage) requests.push({ id: message.id, day: String(entry.timestamp).slice(0, 10), tool: "claude-code", model: message.model, usd: output.usage.costUsd, tokens: output.usage.totalTokens });
+    if (output.usage) requests.push({ id: message.id, at: String(entry.timestamp), session, tool: "claude-code", model: message.model, usd: output.usage.costUsd, tokens: output.usage.totalTokens });
   }
-  return { folder, requests };
+  return { folder, requests, asked };
 }
 
 function readCodexLog(file: string): LogSummary {
   const requests: SessionRequest[] = [];
+  const asked: LogSummary["asked"] = [];
+  const session = path.basename(file, ".jsonl");
   let folder = "";
   let model = "codex";
   let before: Json = {};
@@ -75,6 +96,7 @@ function readCodexLog(file: string): LogSummary {
   for (const { type, payload, timestamp } of jsonLines(file)) {
     if (type === "session_meta") folder = String(payload?.cwd ?? "");
     if (type === "turn_context" && payload?.model) model = String(payload.model);
+    if (payload?.type === "task_started") asked.push({ session, at: String(timestamp) });
     if (payload?.type !== "token_count") continue;
     const windows = [payload.rate_limits?.primary, payload.rate_limits?.secondary].filter((w) => typeof w?.used_percent === "number");
     if (windows.length > 0) {
@@ -89,10 +111,10 @@ function readCodexLog(file: string): LogSummary {
     const since = (name: string) => Math.max(0, Number(total[name] ?? 0) - Number(before[name] ?? 0));
     const cached = since("cached_input_tokens");
     const usage = normalizeUsage(model, { inputTokens: since("input_tokens") - cached, cacheReadTokens: cached, outputTokens: since("output_tokens"), source: "cli" });
-    requests.push({ id: `${timestamp}|${total.total_tokens}`, day: String(timestamp).slice(0, 10), tool: "codex", model, usd: usage.costUsd, tokens: usage.totalTokens });
+    requests.push({ id: `${timestamp}|${total.total_tokens}`, at: String(timestamp), session, tool: "codex", model, usd: usage.costUsd, tokens: usage.totalTokens });
     before = total;
   }
-  return { folder, requests, ...(plan ? { plan } : {}) };
+  return { folder, requests, asked, ...(plan ? { plan } : {}) };
 }
 
 /** The main checkout and every worktree of this repository. */
@@ -104,7 +126,7 @@ function foldersOf(rootDir: string): string[] {
 
 const isInside = (folder: string, parent: string) => folder === parent || folder.startsWith(`${parent}${path.sep}`);
 
-function logFiles(folders: string[], sinceMs: number): Array<{ file: string; size: number; mtimeMs: number; read: (file: string) => LogSummary }> {
+function logFiles(folders: string[] | undefined, sinceMs: number): Array<{ file: string; size: number; mtimeMs: number; read: (file: string) => LogSummary }> {
   const found: ReturnType<typeof logFiles> = [];
   const visit = (dir: string, read: (file: string) => LogSummary, depth: number) => {
     let entries: fs.Dirent[] = [];
@@ -123,37 +145,65 @@ function logFiles(folders: string[], sinceMs: number): Array<{ file: string; siz
   };
   // Claude Code names the folder of a project after its path
   const claude = path.join(home("CLAUDE_CONFIG_DIR", ".claude"), "projects");
-  const names = folders.map((f) => f.replace(/[^a-zA-Z0-9]/g, "-"));
+  const names = folders?.map((f) => f.replace(/[^a-zA-Z0-9]/g, "-"));
   if (fs.existsSync(claude)) {
-    for (const name of fs.readdirSync(claude)) if (names.some((n) => name === n || name.startsWith(`${n}-`))) visit(path.join(claude, name), readClaudeLog, 3);
+    for (const name of fs.readdirSync(claude)) if (!names || names.some((n) => name === n || name.startsWith(`${n}-`))) visit(path.join(claude, name), readClaudeLog, 3);
   }
   visit(path.join(home("CODEX_HOME", ".codex"), "sessions"), readCodexLog, 3);
   return found;
 }
 
-type Sessions = { requests: SessionRequest[]; plan?: PlanLimit };
+export type Sessions = { requests: SessionRequest[]; steps: SessionStep[]; plan?: PlanLimit };
+interface ReadOptions {
+  /** How old an answer may be. A screen that refreshes every second does not need new ones each time. */
+  maxAgeMs?: number;
+  /** All projects on this machine, not only this repository. */
+  everywhere?: boolean;
+  /** Where to remember what was read. Default: the state folder of the repository. */
+  cacheFile?: string;
+}
 const lastRead = new Map<string, { at: number; sessions: Sessions }>();
 
-/** `maxAgeMs`: how old an answer may be. A screen that refreshes every second does not need new ones each time. */
-export function readSessions(rootDir: string, since: Date, maxAgeMs = 0): Sessions {
-  const key = `${rootDir}|${since.toISOString().slice(0, 10)}`;
+export function readSessions(rootDir: string, since: Date, options: ReadOptions = {}): Sessions {
+  const key = `${options.everywhere ? "*" : rootDir}|${since.toISOString().slice(0, 10)}`;
   const last = lastRead.get(key);
-  if (last && Date.now() - last.at < maxAgeMs) return last.sessions;
-  const sessions = readLogs(rootDir, since);
+  if (last && Date.now() - last.at < (options.maxAgeMs ?? 0)) return last.sessions;
+  const sessions = readLogs(rootDir, since, options);
   lastRead.set(key, { at: Date.now(), sessions });
   return sessions;
 }
 
-function readLogs(rootDir: string, since: Date): Sessions {
-  const folders = foldersOf(rootDir);
-  const cacheFile = path.join(spendDir(rootDir), "sessions-cache.json");
+/** Every request belongs to the last thing the person asked for in that session. */
+function toSteps(requests: SessionRequest[], asked: LogSummary["asked"]): SessionStep[] {
+  const starts = new Map<string, string[]>();
+  for (const { session, at } of asked) starts.set(session, [...(starts.get(session) ?? []), at]);
+  for (const times of starts.values()) times.sort();
+  const steps = new Map<string, SessionStep & { most: number }>();
+  for (const r of requests) {
+    const start = starts.get(r.session)?.findLast((at) => at <= r.at) ?? "";
+    const key = `${r.session}|${start}`;
+    const step = steps.get(key) ?? { at: start || r.at, session: r.session, tool: r.tool, model: r.model, usd: 0, requests: 0, most: 0 };
+    step.usd += r.usd;
+    step.requests++;
+    // Named after the model that cost most, not after a small helper
+    if (r.usd > step.most) Object.assign(step, { most: r.usd, model: r.model });
+    steps.set(key, step);
+  }
+  return [...steps.values()].map(({ most, ...step }) => step).sort((a, b) => a.at.localeCompare(b.at));
+}
+
+function readLogs(rootDir: string, since: Date, { everywhere, cacheFile: ownCache }: ReadOptions): Sessions {
+  const folders = everywhere ? undefined : foldersOf(rootDir);
+  const cacheFile = ownCache ?? path.join(spendDir(rootDir), "sessions-cache.json");
   let cache: Cache = {};
   try {
-    cache = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    const kept = JSON.parse(fs.readFileSync(cacheFile, "utf8")) as { format?: number; logs?: Cache };
+    if (kept.format === CACHE_FORMAT && kept.logs) cache = kept.logs;
   } catch {
     // First time
   }
-  const next: Cache = {};
+  const next: Cache = everywhere ? {} : { ...Object.fromEntries(Object.entries(cache).filter(([file]) => fs.existsSync(file))) };
+  const used: LogSummary[] = [];
   let changed = false;
   for (const { file, size, mtimeMs, read } of logFiles(folders, since.getTime())) {
     const known = cache[file];
@@ -162,20 +212,22 @@ function readLogs(rootDir: string, since: Date): Sessions {
       next[file] = { size, mtimeMs, summary: read(file) };
       changed = true;
     }
+    used.push(next[file].summary);
   }
   if (changed) {
     try {
-      atomicWriteFileSync(cacheFile, JSON.stringify(next));
+      atomicWriteFileSync(cacheFile, JSON.stringify({ format: CACHE_FORMAT, logs: next }));
     } catch {
       // Only slower next time
     }
   }
-  const summaries = Object.values(next).map((entry) => entry.summary);
-  const from = since.toISOString().slice(0, 10);
-  const here = summaries.filter(({ folder }) => folders.some((f) => isInside(folder, f))).flatMap(({ requests }) => requests);
+  const from = since.toISOString();
+  const here = used.filter(({ folder }) => !folders || folders.some((f) => isInside(folder, f)));
+  const requests = [...new Map(here.flatMap((s) => s.requests).map((r) => [r.id, r])).values()].filter((r) => r.at >= from);
   return {
-    requests: [...new Map(here.map((r) => [r.id, r])).values()].filter((r) => r.day >= from),
+    requests,
+    steps: toSteps(requests, here.flatMap((s) => s.asked)),
     // The limit belongs to the account, whatever folder it was used in
-    plan: summaries.flatMap(({ plan }) => (plan ? [plan] : [])).sort((a, b) => a.at.localeCompare(b.at)).at(-1),
+    plan: used.flatMap(({ plan }) => (plan ? [plan] : [])).sort((a, b) => a.at.localeCompare(b.at)).at(-1),
   };
 }

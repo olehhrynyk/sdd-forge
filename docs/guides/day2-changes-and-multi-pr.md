@@ -27,11 +27,11 @@ Each initiative gets its own `.sdd/initiatives/<id>/context.yaml`, dedicated spe
 
 ### What a Full Initiative Costs
 
-More than its size suggests: every phase and every wave of tasks has its own agent call and its own review. Expect a few dollars and about 20 minutes even for a small feature. `sdd estimate --initiative <id>` counts these calls, but not the repair rounds after a review. To spend less:
+More than its size suggests: every phase and every wave of tasks has its own agent call and its own review. Expect a few dollars and about 20 minutes even for a small feature. `sdd estimate --initiative <id>` shows a range, repairs included ([Costs and Limits](costs-and-limits.md)). To spend less:
 
 - For a change that one or two sentences describe, use [`sdd fix`](small-fixes.md): about two minutes and half a dollar.
 - Set `factory.review_every_phase: false` to review only the finished code.
-- Pass `--max-cost <usd>` for a hard limit. A run that stops there, or because its repair rounds are used up (`factory.max_total_fix_cycles`), keeps what is done: run it again to go on.
+- Pass `--max-cost <usd>`, or the estimate sets the limit. A run that stops there, or because its repair rounds are used up (`factory.max_total_fix_cycles`), keeps what is done: run it again to go on.
 
 ### Author the Change Brief Before Launching Workers
 

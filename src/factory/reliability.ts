@@ -1002,7 +1002,8 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
         totalSteps++;
         if (/FIX/i.test(e.action)) totalFixCycles++;
         const stepTot = e.usage?.totalTokens ?? 0;
-        const stepIn = e.usage?.inputTokens ?? 0;
+        // Text the model had not seen before, whether or not it was put into the cache
+        const stepIn = (e.usage?.inputTokens ?? 0) + (e.usage?.cacheWriteTokens ?? 0);
         const stepCache = e.usage?.cacheReadTokens ?? 0;
         const stepOut = e.usage?.outputTokens ?? 0;
         const stepCost = e.usage?.costUsd ?? 0;

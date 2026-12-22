@@ -150,8 +150,7 @@ factory:
   budgets:
     max_wall_minutes: 45
     per_worker_timeout_ms: 900000
-    max_cost_usd: 15.0              # Cumulative USD circuit breaker (IMP-012)
-    max_tokens: 500000
+    max_cost_usd: 15.0              # For all runs of an initiative
     warn_at_pct: 80
   concurrency:
     initiative_worktree: true       # Isolate all Stages 0-6 of every run that opens a branch

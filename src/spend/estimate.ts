@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { applyProjectPricing, calculateCostUsd, lookupModelPricing } from "../cost-tracker.ts";
+import { applyProjectPricing, calculateCostUsd, lookupModelPricing } from "./usage.ts";
 import { type ModelRunOptions, resolveRoleDriver, resolveRoleModel, TOOL_DEFAULT } from "../models.ts";
 import type { FactoryDriverId, LoadedProject } from "../types.ts";
 import { readAccuracy, saveEstimate } from "./accuracy.ts";

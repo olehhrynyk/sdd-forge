@@ -365,6 +365,7 @@ export interface SddConfig {
     runner?: FactoryRunnerSelection;
     max_parallel_workers?: number;
     worktree_isolation?: boolean;
+    /** Repairs of the same work before a person is asked (default: 2) */
     max_fix_cycles?: number;
     /** Maximum Stage 6 runtime_verify / QA repair retries (default: 2, clamped <= max_fix_cycles) */
     verify_fix_cycles?: number;
@@ -407,7 +408,7 @@ export interface SddConfig {
       per_worker_timeout_ms?: number;
       /** Opt-in activity-aware silence timeout in ms (IMP-015; 0 or omitted disables silence kills while keeping SIGKILL escalation) */
       silence_timeout_ms?: number;
-      /** Optional cumulative USD cost ceiling across the Factory run (IMP-012) */
+      /** The most an initiative may cost, all its runs together. Without it, what the first estimate suggests. */
       max_cost_usd?: number;
       /** Optional cumulative token ceiling across the Factory run (IMP-012) */
       max_tokens?: number;

@@ -28,6 +28,7 @@ SDD Forge documentation is organized into two tracks:
 | **[working-in-parallel.md](guides/working-in-parallel.md)** | A folder and a branch for every agent, run and pipeline: how it works, how to enforce it (`governance.protect_checkout`), and how to get around it |
 | **[onboarding-and-inputs.md](guides/onboarding-and-inputs.md)** | Declarative `bun run onboard`, canonical `inputs/` contract, mechanical PII/secret hygiene (`IMP-002`), SHA-256 provenance drift (`IMP-001`), and `.sdd/inputs-manifest.md` |
 | **[drivers-auth-and-budgets.md](guides/drivers-auth-and-budgets.md)** | Configuring all 5 drivers (`claude-cli`, `codex-cli`, `antigravity-cli`, `openhands`, `mock`), cross-vendor `role_drivers`, `factory doctor` & `mcp_policy`, USD/token circuit breakers, silence watchdog, and `context_board` |
+| **[costs-and-limits.md](guides/costs-and-limits.md)** | What a run will cost, what it has cost, and how to stop it in time: estimates, limits, `sdd cost`, the Spend tab, `/sdd-cost` |
 | **[data-product-adoption.md](guides/data-product-adoption.md)** | Zero-to-production handbook for Data Engineering teams (Prep -> Stage 6 Reconciliation & Day-2 changes) |
 | **[ai-data-products-and-evals.md](guides/ai-data-products-and-evals.md)** | Building AI/LLM Data Products: `ai-data-product` pack, `quality_checks.ai`, PII-to-LLM blocking, `skills scout`, typed ODCS reconciliation, and opt-in Promptfoo live evals |
 | **[enterprise-integrations.md](guides/enterprise-integrations.md)** | Connecting GitHub/GitLab, Jira/Linear/ADO, Snowflake/BigQuery/Postgres, OpenMetadata/DataHub, dbt, Power BI (`.pbip`/TMDL), and Slack/Teams |
@@ -40,11 +41,11 @@ SDD Forge documentation is organized into two tracks:
 
 ---
 
-## Designs Not Built Yet (`docs/design/`)
+## Design Notes (`docs/design/`)
 
 | Document | What It Covers |
 |---|---|
-| **[cost-estimation-and-control.md](design/cost-estimation-and-control.md)** | Why cost estimates are too low, and a design to measure, estimate and limit spend in the Factory and `evolve` |
+| **[cost-estimation-and-control.md](design/cost-estimation-and-control.md)** | Why cost estimates were 35 times too low, and why they are now simulated from measured calls |
 
 ---
 

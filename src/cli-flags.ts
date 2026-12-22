@@ -34,7 +34,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
     toggle: ["no-run", "done", "approve", "yes", "auto-approve", "force", "preflight", "dag"],
   },
   cost: {
-    value: ["root", "days", "driver", "implementer-driver", "reviewer-driver", "answerer-driver", "verifier-driver", "model", "effort", "preset", "initiative"],
+    value: ["root", "days", "driver", "implementer-driver", "reviewer-driver", "answerer-driver", "verifier-driver", "model", "effort", "preset", "initiative", "sizes"],
     toggle: ["json", "no-sessions"],
   },
   models: {
@@ -59,7 +59,7 @@ export const ALL_FLAGS = new Set<string>([
   "name", "no-audit", "no-cache", "no-run", "no-sessions", "note", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pinned",
   "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "reason", "refresh",
   "replace-existing", "requirements", "review-phases", "reviewer-driver", "root", "rung", "runtimes", "sandbox",
-  "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "self-improve", "silence-timeout",
+  "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "self-improve", "silence-timeout", "sizes",
   "skeptic-driver", "skill-scout", "skip-disk", "skip-gatekeepers", "source", "sources", "spec-engine",
   "spec-engines", "stage", "staged", "status", "stdin", "strict", "tags", "target", "task", "text", "timeout",
   "title", "ts", "type", "undo-tier", "update-baseline", "upgrade", "url", "use", "vcs", "vcs-transport",

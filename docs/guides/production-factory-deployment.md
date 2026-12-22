@@ -82,13 +82,11 @@ factory:
   max_parallel_workers: 3         # Cap concurrent tasks per DAG wave
   worktree_isolation: true        # Isolated git worktree per parallel worker
   enforce_diff_scope: true        # Cross-driver pre-merge diff-scope & readonly/verify mutation guard (IMP-011)
-  max_fix_cycles: 3               # Circuit breaker for Stage 5 <-> Stage 4 fix loop
+  max_fix_cycles: 2               # Repairs of the same work before a person is asked
   budgets:
     max_wall_minutes: 45
     per_worker_timeout_ms: 300000 # 5 min hard cap per worker spawn
-    max_cost_usd: 15.0            # Optional cumulative USD cap (override via --max-cost <usd>, IMP-012)
-    max_tokens: 500000            # Optional cumulative token cap (override via --max-tokens <n>, IMP-012)
-    enforce_tier_token_budget: false # Optional: bind max_tokens to governance.token_budget for active change_tier
+    max_cost_usd: 15.0            # For all runs of an initiative (--max-cost <usd> wins). See costs-and-limits.md
     warn_at_pct: 80               # Emit one-time [BUDGET-WARN] wrap-up signal at 80% utilization
     silence_timeout_ms: 0         # Opt-in activity-aware silence kill (0 disables silence kills; SIGTERM->SIGKILL + bounded drain always active, IMP-015)
   preflight_check: false          # Opt-in $0.00 driver binary/flag & .mcp.json preflight before Stage 0 (or run `bun run factory doctor`, IMP-017)

@@ -1,4 +1,4 @@
-import { applyProjectPricing, normalizeUsage, sumTokenUsages } from "../cost-tracker.ts";
+import { applyProjectPricing, normalizeUsage, sumTokenUsages } from "./usage.ts";
 import type { TokenUsage } from "../factory/types.ts";
 import type { LoadedProject } from "../types.ts";
 import { estimateRemainingCost } from "./estimate.ts";

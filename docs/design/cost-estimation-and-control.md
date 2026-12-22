@@ -1,6 +1,6 @@
-# Design: Cost Estimation, Monitoring and Control
+# Design Note: Cost Estimation, Monitoring and Control
 
-**Status:** proposed on 2026-12-22, nothing here is built. **Data:** [starter-history.jsonl](../../src/spend/starter-history.jsonl), 179 agent calls from past runs (129 of them with measured usage), numbers only.
+**Status:** proposed on 2026-12-22, built on 2026-12-23. How to use it: [Costs and Limits](../guides/costs-and-limits.md). Section 1 describes the state *before*; section 4 says what turned out differently. **Data:** [starter-history.jsonl](../../src/spend/starter-history.jsonl), 179 agent calls from past runs (129 of them with measured usage), numbers only.
 
 ## Summary
 
@@ -205,29 +205,28 @@ A skill that asks a model "what will this cost?" repeats the original mistake in
 | [OpenTelemetry in Claude Code](https://code.claude.com/docs/en/monitoring-usage) (`claude_code.cost.usage`) | **Later, optional,** for teams with a central dashboard. Too much for one machine |
 | Letting the agent predict its own cost | **No.** Low by a wide margin, and for two models in the study above the prediction cost more than twice the task |
 
-## 3. Order of work
+## 3. Decisions
 
-Each step is useful alone, and each needs the one before it.
+Made by the person on 2026-12-23:
 
-| Step | Done when |
-|---|---|
-| **1. Meter and ledger** | Recorded tokens explain at least 98% of the cost Claude Code reports. A stopped call is booked with the tokens that arrived. Fix, evolve, apply and post-run analysis all write rows. The measured calls in this folder are imported as the starting history |
-| **2. Estimator** | It has every role that a mock run of the same configuration uses. The weather run is a test case: the range at the start contains the real cost. `sdd cost accuracy` shows how often past ranges were right |
-| **3. Limits** | A mock run with 3 parallel tasks never exceeds its limit by more than one response. A limit survives `resume`. A loop pauses after the second failed repair |
-| **4. Evolve and UI** | A running `evolve` is visible with phase and cost. The Spend tab shows ranges against real costs |
-| **5. Skill** | `/sdd-cost` and the standalone bundle, with an evaluation that fails when the agent states a number the command did not give |
+1. **Without `--max-cost`** a run stops and asks at the limit the estimate suggests.
+2. **Repairs** stop after the second failed one, and the person decides about another round.
+3. **Own sessions** are part of the Spend tab and of `sdd cost`. Exported files leave them out.
 
-Merge `feat/models-per-role` first. It changes the same functions (`parseCliUsageFromJson`, `pushStep`) and records the model that really ran, which the ledger needs.
+## 4. What turned out differently
 
-## 4. Limits of this design
+- **The estimate for the weather run,** with nothing known from that run: likely $5.81, plan for $7.75, suggested limit $15.50. The run cost about $13.84. So the range holds it, but the likely value is still less than half. 95 of 100 simulated runs need at most 81 calls; the real one took 78.
+- **Repairs are simulated until the work passes,** not until the run stops. People resume a stopped run, and then it costs what it costs.
+- **Failure rates move gradually** from all reviews to those of small fixes or initiatives, then to those of the project. A hard switch made small fixes look twice as expensive as they are.
+- **Two test runs had shared a run id** in the data of section 1, because they had started in the same millisecond. The history that ships with SDD Forge keeps them apart. The totals did not change.
+- **Pausing after the second repair needed no new setting.** It is `factory.max_fix_cycles`, now 2 instead of 3.
+- **`enforce_tier_token_budget` still works.** Someone may rely on it, and a limit that silently stops working is worse than a bad one. The documentation advises against it.
+- **A nearly used-up Claude plan is announced, not a reason to pause.** Pausing would leave the rest of the plan unused, and a run that hits the end can be resumed.
+- **Factory runs of `mock` agents are not recorded.** They would make every average too low.
 
-- **The basis is thin:** one large initiative and several very small ones. The method is sound, but the first ranges will be wide.
-- **Reviews may fail less often now.** The reviewer's instructions changed on 2026-12-22 (`672ceea`), after the weather run. The ledger will show it.
-- **A list price is not a bill.** On a subscription it only shows how fast the plan is used up.
-- **To check in step 1:** whether Claude Code still sends its final message when it is stopped with SIGTERM, and how often it sends `rate_limit_event`. Both need a few paid calls.
+## 5. Limits
 
-## 5. Decisions for the person
-
-1. **Limit without `--max-cost`:** stop and ask at the limit the estimate suggests (recommended), or no limit, as today.
-2. **Repairs:** pause after the second failed repair (recommended), or keep going to the third, as today.
-3. **Your own sessions in the Spend tab:** include their totals from the local logs (recommended, because they are the largest part), or Factory and evolve only.
+- **The basis is thin:** one large initiative and several very small ones. The first ranges are wide on purpose.
+- **Evolve has one comparable run on record.** Its first limits have a lot of room.
+- **Not tried with paid agents:** whether Claude Code still sends its last message when it is stopped with SIGTERM (what it had reported until then is counted either way), and how often it reports the state of the plan.
+- **A list price is not a bill.** On a subscription it shows how fast the plan is used up.

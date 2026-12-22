@@ -60,6 +60,7 @@ import {
 import { runCostCommand } from "./spend/cli.ts";
 import { type EstimateOptions, estimateRemainingCost, formatEstimate } from "./spend/estimate.ts";
 import { type ChosenLimit, chooseLimit } from "./spend/limit.ts";
+import { runStepsCommand } from "./spend/steps.ts";
 import { writeExecutionDag } from "./dag-graph.ts";
 import { runFactoryBatch } from "./factory/dispatcher.ts";
 import {
@@ -235,7 +236,8 @@ Usage:
   bun src/cli.ts fix "<what to fix>" [file ...] [--id DATA-42] [--driver <id>] [--model <m>] [--base <branch>] [--no-run] [--yes] [--root <dir>]
   bun src/cli.ts fix [--id <id> | --approve <id> | --done [file ...]] [--root <dir>]
   bun src/cli.ts models [--model <m>] [--effort <e>] [--preset <demo|prod>] [--driver <id>] [--refresh] [--json] [--root <dir>]
-  bun src/cli.ts estimate [--model <m>] [--effort <e>] [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--root <dir>]
+  bun src/cli.ts estimate [--model <m>] [--effort <e>] [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--json] [--root <dir>]
+  bun src/cli.ts cost [--days <n>] [--no-sessions] [--json] | steps --sizes <small=3,large=1> [--model <m>] | now [--root <dir>]
   bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
   bun src/cli.ts status [--initiative <id>] [--dag [path]] [--root <dir>]
   bun src/cli.ts docs [--out <path>] [--initiative <id>] [--root <dir>]
@@ -1044,7 +1046,22 @@ async function main() {
     return;
   }
 
+  if (command === "cost" && (subcommand === "steps" || subcommand === "now")) {
+    const model = typeof flags.model === "string" ? flags.model : undefined;
+    try {
+      console.log(runStepsCommand(subcommand, { rootDir, sizes: typeof flags.sizes === "string" ? flags.sizes : undefined, model, days: typeof flags.days === "string" ? Number(flags.days) : undefined, json: Boolean(flags.json) }));
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+    return;
+  }
+
   if (command === "cost") {
+    if (subcommand) {
+      console.error(commandHint(`Unknown cost command '${subcommand}'. Usage: bun src/cli.ts cost [estimate | steps --sizes small=3,large=1 | now] [--days <n>] [--json]`));
+      process.exit(1);
+    }
     runCostCommand(rootDir, { json: Boolean(flags.json), days: typeof flags.days === "string" ? Number(flags.days) : undefined, sessions: !flags["no-sessions"] });
     return;
   }

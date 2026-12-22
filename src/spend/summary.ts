@@ -60,7 +60,7 @@ export function summarizeSpend(rootDir: string, options: { days?: number; sessio
     accuracy: { ...accuracy, checked: accuracy.checked.slice(-10) },
   };
   if (options.sessions !== false) {
-    const { requests: found, plan } = readSessions(rootDir, since, options.sessionsMaxAgeMs);
+    const { requests: found, plan } = readSessions(rootDir, since, { maxAgeMs: options.sessionsMaxAgeMs });
     const sum = (some: typeof found, key: "usd" | "tokens") => some.reduce((total, r) => total + r[key], 0);
     summary.sessions = {
       usd: Math.round(sum(found, "usd") * 100) / 100,
