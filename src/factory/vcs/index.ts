@@ -37,7 +37,8 @@ export interface VcsAdapter {
 const GIT_AUTHOR_FLAGS = ["-c", "user.name=SDD Factory", "-c", "user.email=sdd-factory@local"];
 
 function runCmd(cmd: string[], cwd: string): { ok: boolean; stdout: string; stderr: string; exitCode: number } {
-  const proc = Bun.spawnSync(cmd, { cwd, stdout: "pipe", stderr: "pipe" });
+  if (!Bun.which(cmd[0], { PATH: process.env.PATH })) return { ok: false, stdout: "", stderr: `'${cmd[0]}' is not installed`, exitCode: 127 };
+  const proc = Bun.spawnSync(cmd, { cwd, env: process.env, stdout: "pipe", stderr: "pipe" });
   return {
     ok: proc.exitCode === 0,
     stdout: new TextDecoder().decode(proc.stdout).trim(),
@@ -229,9 +230,9 @@ export function buildProviderMergeCommand(
       ? ["gh", "pr", "merge", branch, stratFlag, "--auto"]
       : ["gh", "pr", "merge", branch, stratFlag];
   }
-  return useProviderQueue
-    ? ["glab", "mr", "merge", branch, "--auto-merge", "--yes"]
-    : ["glab", "mr", "merge", branch, "--yes"];
+  // glab waits for the pipeline unless told otherwise
+  const strategy = config?.merge_strategy === "squash" ? ["--squash"] : config?.merge_strategy === "ff-only" ? ["--rebase"] : [];
+  return ["glab", "mr", "merge", branch, ...strategy, `--auto-merge=${useProviderQueue}`, "--yes"];
 }
 
 function ensureGitRepoReady(rootDir: string, config: VcsConfig): { isGit: boolean; baseBranch: string } {
@@ -333,6 +334,18 @@ export class DisabledVcsAdapter implements VcsAdapter {
 
   mergePr(opts: { pr: PullRequestRecord }): PullRequestRecord {
     return opts.pr;
+  }
+}
+
+/**
+ * A checkout holds uncommitted copies of the `.sdd/` records of a running initiative. Git refuses to bring in the committed
+ * ones over them, so they go first.
+ */
+function removeRecordCopies(checkout: string, incoming: string): void {
+  const names = (args: string[]) => runGit(args, checkout).stdout.split(/\r?\n/).filter(Boolean);
+  const committed = new Set(names(["ls-tree", "-r", "--name-only", incoming]));
+  for (const file of names(["ls-files", "--others", "--exclude-standard"])) {
+    if (file.startsWith(".sdd/") && committed.has(file)) fs.rmSync(path.join(checkout, file), { force: true });
   }
 }
 
@@ -557,24 +570,7 @@ export class LocalGitVcsAdapter implements VcsAdapter {
             }
           }
 
-          // Clear stale untracked `.sdd/` seed files in mergeCwd that are tracked on pr.branch
-          // (e.g., `.sdd/initiatives/<id>/context.yaml` initialized before branching) so git merge won't abort.
-          const untrackedRes = runGit(["ls-files", "--others", "--exclude-standard"], mergeCwd);
-          if (untrackedRes.ok && untrackedRes.stdout) {
-            const branchTreeRes = runGit(["ls-tree", "-r", "--name-only", pr.branch], mergeCwd);
-            const branchFiles = new Set(
-              (branchTreeRes.ok ? branchTreeRes.stdout : "")
-                .split(/\r?\n/)
-                .map((s) => s.trim())
-                .filter(Boolean),
-            );
-            for (const rel of untrackedRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
-              if (rel.startsWith(".sdd/") && branchFiles.has(rel)) {
-                const full = path.join(mergeCwd, rel);
-                if (fs.existsSync(full)) fs.rmSync(full, { force: true });
-              }
-            }
-          }
+          removeRecordCopies(mergeCwd, pr.branch);
 
           const strategy = this.config.merge_strategy ?? "merge";
           if (strategy === "squash") {
@@ -740,61 +736,82 @@ export class LocalGitVcsAdapter implements VcsAdapter {
   }
 }
 
-export class GitHubCliVcsAdapter extends LocalGitVcsAdapter {
-  override id: VcsProviderId = "github";
+interface ServerRequest {
+  url: string;
+  state: "open" | "merged" | "closed";
+  mergeCommit: string | null;
+}
 
-  constructor(config?: Partial<VcsConfig>) {
-    super({ ...config, provider: "github", remote: config?.remote ?? "origin" });
+const isUrl = (url: string | undefined) => /^https?:\/\//.test(url ?? "");
+
+/**
+ * Pull requests on a server. The record in `.sdd/prs/` is the Factory's own memory; only the server says what is merged.
+ * If it refuses (a branch rule, a failed check, a conflict), that is the answer: nothing is merged on this machine instead.
+ */
+abstract class ServerVcsAdapter extends LocalGitVcsAdapter {
+  protected abstract readonly service: "GitHub" | "GitLab";
+  protected abstract find(rootDir: string, branch: string): ServerRequest | null;
+  protected abstract createCommand(pr: PullRequestRecord): string[];
+  protected abstract commentCommand(pr: PullRequestRecord, body: string): string[];
+
+  private get remote(): string {
+    return this.config.remote ?? "origin";
+  }
+
+  /** Pushes the branch and opens the request once there is something in it. Returns what went wrong, or null. */
+  private publish(rootDir: string, pr: PullRequestRecord): string | null {
+    const push = runGit(["push", "-u", this.remote, pr.branch], rootDir);
+    if (!push.ok) return `Could not push '${pr.branch}' to '${this.remote}': ${push.stderr}`;
+    if (isUrl(pr.url)) return null;
+    // Servers refuse a request without commits, and at the start the branch is a copy of its base
+    if (runGit(["rev-list", "--count", `${pr.base_branch}..${pr.branch}`], rootDir).stdout === "0") return null;
+    const existing = this.find(rootDir, pr.branch);
+    let url = existing?.state === "open" ? existing.url : undefined;
+    if (!url) {
+      const created = runCmd(this.createCommand(pr), rootDir);
+      url = created.stdout.match(/https?:\/\/\S+/)?.[0];
+      if (!created.ok || !url) return `${this.service} did not open a request for '${pr.branch}': ${created.stderr || created.stdout}`;
+    }
+    pr.url = url;
+    persistPullRequest(rootDir, pr, this.config);
+    return null;
+  }
+
+  private withHint(problem: string): Error {
+    return new Error(`${problem}\nfactory.vcs.provider is '${this.id}'. To work without a server, set it to 'local-git' or pass --vcs local-git.`);
   }
 
   override ensureChangePr(opts: { rootDir: string; initiativeId: string; title: string; body?: string }): PullRequestRecord {
     const pr = super.ensureChangePr(opts);
-    const remote = this.config.remote ?? "origin";
-    const push = runGit(["push", "-u", remote, pr.branch], opts.rootDir);
-    if (push.ok) {
-      const view = runCmd(["gh", "pr", "view", pr.branch, "--json", "url,number"], opts.rootDir);
-      if (view.ok && view.stdout) {
-        try {
-          const parsed = JSON.parse(view.stdout) as { url?: string; number?: number };
-          if (parsed.url) pr.url = parsed.url;
-          persistPullRequest(opts.rootDir, pr, this.config);
-          return pr;
-        } catch {
-          // Fall through to create
-        }
-      }
-      const created = runCmd(
-        [
-          "gh",
-          "pr",
-          "create",
-          "--base",
-          pr.base_branch,
-          "--head",
-          pr.branch,
-          "--title",
-          pr.title,
-          "--body",
-          opts.body ?? `SDD Change PR for initiative \`${pr.initiative_id}\``,
-        ],
-        opts.rootDir,
-      );
-      if (created.ok && created.stdout) {
-        pr.url = created.stdout.split("\n").pop()?.trim() || pr.url;
-        persistPullRequest(opts.rootDir, pr, this.config);
-      }
-    }
+    const problem = this.publish(opts.rootDir, pr);
+    if (problem) throw this.withHint(problem);
     return pr;
+  }
+
+  override commitStage(opts: { rootDir: string; pr: PullRequestRecord; stage: string; message: string; actionId?: string }): string | null {
+    const sha = super.commitStage(opts);
+    const pr = readPullRequest(opts.rootDir, opts.pr.id, this.config.prs_dir) ?? opts.pr;
+    // After the merge the server may have deleted the branch; pushing would bring it back
+    if (!sha || pr.status === "merged") return sha;
+    const problem = this.publish(opts.rootDir, pr);
+    opts.pr.url = pr.url;
+    // Once the request is open, a push that fails is repeated by the next one, and the merge insists on it
+    if (problem && !isUrl(pr.url)) throw this.withHint(problem);
+    return sha;
   }
 
   override postComment(opts: {
     rootDir: string;
     pr: PullRequestRecord;
     comment: Omit<PullRequestComment, "id" | "created_at">;
+    actionId?: string;
   }): PullRequestRecord {
     const pr = super.postComment(opts);
-    const body = `**[${opts.comment.verdict}] ${opts.comment.author} (${opts.comment.stage})**\n\n${opts.comment.body}`;
-    runCmd(["gh", "pr", "comment", pr.branch, "--body", body], opts.rootDir);
+    const { verdict, author, stage, body, issues } = opts.comment;
+    const findings = (issues ?? []).map((i) => `- ${i.description}${i.evidence ? ` (\`${i.evidence}\`)` : ""}`);
+    if (isUrl(pr.url)) {
+      runCmd(this.commentCommand(pr, [`**[${verdict}] ${author} (${stage})**`, body, findings.join("\n")].filter(Boolean).join("\n\n")), opts.rootDir);
+    }
     return pr;
   }
 
@@ -804,113 +821,126 @@ export class GitHubCliVcsAdapter extends LocalGitVcsAdapter {
     gateId: string;
     actor: string;
     notes?: string;
+    actionId?: string;
   }): PullRequestRecord {
     const pr = super.recordApproval(opts);
-    runCmd(
-      ["gh", "pr", "comment", pr.branch, "--body", `Approved gate \`${opts.gateId}\` by \`${opts.actor}\`${opts.notes ? `: ${opts.notes}` : ""}`],
-      opts.rootDir,
-    );
+    if (isUrl(pr.url)) {
+      runCmd(this.commentCommand(pr, `Approved gate \`${opts.gateId}\` by \`${opts.actor}\`${opts.notes ? `: ${opts.notes}` : ""}`), opts.rootDir);
+    }
     return pr;
   }
 
-  override mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string }): PullRequestRecord {
-    const latestPr = readPullRequest(opts.rootDir, opts.pr.id, this.config.prs_dir) ?? opts.pr;
-    const remote = this.config.remote ?? "origin";
-    const attCheck = validateVerificationAttestationForMerge(opts.rootDir, latestPr, {
+  override mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string; actionId?: string }): PullRequestRecord {
+    const { rootDir } = opts;
+    const pr = readPullRequest(rootDir, opts.pr.id, this.config.prs_dir) ?? opts.pr;
+    if (pr.status === "merged") return pr;
+    const attCheck = validateVerificationAttestationForMerge(rootDir, pr, {
       actor: opts.actor,
       requireAttestation: this.config.merge_queue?.require_attestation,
     });
-    if (!attCheck.ok) {
-      throw new Error(attCheck.reason ?? `Verification attestation failed for ${latestPr.id}`);
-    }
-    this.commitStage({ rootDir: opts.rootDir, pr: latestPr, stage: "finalize", message: `finalize ${latestPr.id}` });
-    runGit(["push", remote, latestPr.branch], opts.rootDir);
-    const mergeCmd = buildProviderMergeCommand("github", latestPr.branch, this.config);
-    const remoteMerge = runCmd(mergeCmd, opts.rootDir);
-    if (remoteMerge.ok) {
-      const pr = readPullRequest(opts.rootDir, latestPr.id, this.config.prs_dir) ?? latestPr;
+    if (!attCheck.ok) throw new Error(attCheck.reason ?? `Verification attestation failed for ${pr.id}`);
+
+    let request = this.find(rootDir, pr.branch);
+    // Someone may have merged it on the server already
+    if (request?.state !== "merged") {
+      const previous = pr.status;
+      const putBack = () => {
+        pr.status = previous;
+        pr.merged_at = null;
+        persistPullRequest(rootDir, pr, this.config);
+      };
+      // The last commit already says "merged": it reaches the base branch only by being merged, and nobody has to commit there
       pr.status = "merged";
       pr.merged_at = new Date().toISOString();
-      persistPullRequest(opts.rootDir, pr, this.config);
-      return pr;
+      persistPullRequest(rootDir, pr, this.config);
+      super.commitStage({ rootDir, pr, stage: "finalize", message: `finalize ${pr.id}` });
+      const problem = this.publish(rootDir, pr);
+      if (problem) {
+        putBack();
+        throw new Error(problem);
+      }
+      const command = buildProviderMergeCommand(this.id as "github" | "gitlab", pr.branch, this.config);
+      let merge = runCmd(command, rootDir);
+      // Right after a push the server is still working out whether the branch can be merged
+      for (let i = 0; i < 5 && !merge.ok && /try (the merge )?again|was modified|not mergeable: unknown|being checked/i.test(merge.stderr); i++) {
+        Bun.sleepSync(2_000);
+        merge = runCmd(command, rootDir);
+      }
+      request = this.find(rootDir, pr.branch);
+      if (request?.state !== "merged") {
+        putBack();
+        if (merge.ok) return pr; // Accepted, but it waits for checks or a queue
+        throw new Error(`${this.service} did not merge ${pr.url}: ${merge.stderr || merge.stdout}`);
+      }
     }
-    return super.mergePr(opts);
+    this.updateLocalBase(rootDir, pr);
+    return { ...pr, status: "merged", merged_at: pr.merged_at ?? new Date().toISOString(), merge_commit: request.mergeCommit?.slice(0, 7) ?? null };
+  }
+
+  /** What `git pull` does, where the base branch is checked out. Leaves it alone when that would touch someone's changes. */
+  private updateLocalBase(rootDir: string, pr: PullRequestRecord): void {
+    const base = pr.base_branch;
+    if (!runGit(["fetch", this.remote, base], rootDir).ok) return;
+    const checkout = runGit(["worktree", "list", "--porcelain"], rootDir).stdout.split("\n\n").find((w) => w.split("\n").includes(`branch refs/heads/${base}`));
+    const dir = checkout && /^worktree (.+)$/m.exec(checkout)?.[1];
+    if (dir) {
+      removeRecordCopies(dir, `${this.remote}/${base}`);
+      runGit(["merge", "--ff-only", `${this.remote}/${base}`], dir);
+    } else runGit(["fetch", this.remote, `${base}:${base}`], rootDir);
   }
 }
 
-export class GitLabCliVcsAdapter extends LocalGitVcsAdapter {
+export class GitHubCliVcsAdapter extends ServerVcsAdapter {
+  override id: VcsProviderId = "github";
+  protected readonly service = "GitHub";
+
+  constructor(config?: Partial<VcsConfig>) {
+    super({ ...config, provider: "github", remote: config?.remote ?? "origin" });
+  }
+
+  protected find(rootDir: string, branch: string): ServerRequest | null {
+    const view = runCmd(["gh", "pr", "view", branch, "--json", "url,state,mergeCommit"], rootDir);
+    if (!view.ok) return null;
+    const { url, state, mergeCommit } = JSON.parse(view.stdout) as { url: string; state: string; mergeCommit: { oid: string } | null };
+    return { url, state: state.toLowerCase() as ServerRequest["state"], mergeCommit: mergeCommit?.oid ?? null };
+  }
+
+  protected createCommand(pr: PullRequestRecord): string[] {
+    return ["gh", "pr", "create", "--base", pr.base_branch, "--head", pr.branch, "--title", pr.title, "--body", requestBody(pr)];
+  }
+
+  protected commentCommand(pr: PullRequestRecord, body: string): string[] {
+    return ["gh", "pr", "comment", pr.branch, "--body", body];
+  }
+}
+
+export class GitLabCliVcsAdapter extends ServerVcsAdapter {
   override id: VcsProviderId = "gitlab";
+  protected readonly service = "GitLab";
 
   constructor(config?: Partial<VcsConfig>) {
     super({ ...config, provider: "gitlab", remote: config?.remote ?? "origin" });
   }
 
-  override ensureChangePr(opts: { rootDir: string; initiativeId: string; title: string; body?: string }): PullRequestRecord {
-    const pr = super.ensureChangePr(opts);
-    const remote = this.config.remote ?? "origin";
-    const push = runGit(["push", "-u", remote, pr.branch], opts.rootDir);
-    if (push.ok) {
-      const created = runCmd(
-        [
-          "glab",
-          "mr",
-          "create",
-          "--source-branch",
-          pr.branch,
-          "--target-branch",
-          pr.base_branch,
-          "--title",
-          pr.title,
-          "--description",
-          opts.body ?? `SDD Change MR for initiative \`${pr.initiative_id}\``,
-          "--yes",
-        ],
-        opts.rootDir,
-      );
-      if (created.ok && created.stdout) {
-        const urlMatch = created.stdout.match(/https?:\/\/\S+/);
-        if (urlMatch) pr.url = urlMatch[0];
-        persistPullRequest(opts.rootDir, pr, this.config);
-      }
-    }
-    return pr;
+  protected find(rootDir: string, branch: string): ServerRequest | null {
+    const view = runCmd(["glab", "mr", "view", branch, "--output", "json"], rootDir);
+    if (!view.ok) return null;
+    const mr = JSON.parse(view.stdout) as { web_url: string; state: string; merge_commit_sha?: string | null; squash_commit_sha?: string | null };
+    const state = mr.state === "merged" ? "merged" : mr.state === "opened" ? "open" : "closed";
+    return { url: mr.web_url, state, mergeCommit: mr.merge_commit_sha ?? mr.squash_commit_sha ?? null };
   }
 
-  override postComment(opts: {
-    rootDir: string;
-    pr: PullRequestRecord;
-    comment: Omit<PullRequestComment, "id" | "created_at">;
-  }): PullRequestRecord {
-    const pr = super.postComment(opts);
-    const body = `**[${opts.comment.verdict}] ${opts.comment.author} (${opts.comment.stage})**\n\n${opts.comment.body}`;
-    runCmd(["glab", "mr", "note", pr.branch, "-m", body], opts.rootDir);
-    return pr;
+  protected createCommand(pr: PullRequestRecord): string[] {
+    return ["glab", "mr", "create", "--source-branch", pr.branch, "--target-branch", pr.base_branch, "--title", pr.title, "--description", requestBody(pr), "--yes"];
   }
 
-  override mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string }): PullRequestRecord {
-    const latestPr = readPullRequest(opts.rootDir, opts.pr.id, this.config.prs_dir) ?? opts.pr;
-    const remote = this.config.remote ?? "origin";
-    const attCheck = validateVerificationAttestationForMerge(opts.rootDir, latestPr, {
-      actor: opts.actor,
-      requireAttestation: this.config.merge_queue?.require_attestation,
-    });
-    if (!attCheck.ok) {
-      throw new Error(attCheck.reason ?? `Verification attestation failed for ${latestPr.id}`);
-    }
-    this.commitStage({ rootDir: opts.rootDir, pr: latestPr, stage: "finalize", message: `finalize ${latestPr.id}` });
-    runGit(["push", remote, latestPr.branch], opts.rootDir);
-    const mergeCmd = buildProviderMergeCommand("gitlab", latestPr.branch, this.config);
-    const remoteMerge = runCmd(mergeCmd, opts.rootDir);
-    if (remoteMerge.ok) {
-      const pr = readPullRequest(opts.rootDir, latestPr.id, this.config.prs_dir) ?? latestPr;
-      pr.status = "merged";
-      pr.merged_at = new Date().toISOString();
-      persistPullRequest(opts.rootDir, pr, this.config);
-      return pr;
-    }
-    return super.mergePr(opts);
+  protected commentCommand(pr: PullRequestRecord, body: string): string[] {
+    return ["glab", "mr", "note", pr.branch, "-m", body];
   }
 }
+
+const requestBody = (pr: PullRequestRecord) =>
+  `Made by SDD Forge for \`${pr.initiative_id}\`. The request, the state and the audit trail are in \`.sdd/\` on this branch. Reviews appear below as comments.`;
 
 const DEFAULT_GIT_PR_MCP_SCRIPT = path.resolve(import.meta.dir, "../../../scripts/mcp/git-pr-mcp.ts");
 

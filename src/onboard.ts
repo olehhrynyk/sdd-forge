@@ -879,6 +879,7 @@ Or manage product skills via CLI:
 /audit/evidence/
 /audit/factory-timeline*.json
 /audit/factory-runs.tsv
+/audit/incidents.jsonl
 /audit/last-run-fingerprint*.txt
 /audit/trust-outcomes.jsonl
 `,

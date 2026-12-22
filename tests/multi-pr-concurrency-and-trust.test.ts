@@ -289,7 +289,7 @@ describe("Option A: Lean Production Multi-PR Concurrency, Attestation & Closed-L
         provider: "gitlab",
         merge_queue: { mode: "provider-native" },
       }),
-    ).toEqual(["glab", "mr", "merge", "sdd/feat-1", "--auto-merge", "--yes"]);
+    ).toEqual(["glab", "mr", "merge", "sdd/feat-1", "--auto-merge=true", "--yes"]);
 
     const dir = createTempStarterRepo("sdd-conc-att-");
     tempDirs.push(dir);

@@ -2,12 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgentConfig, AgentMode, Call, Cli } from "./agent.ts";
 import type { Problem } from "./problems.ts";
+import { settings } from "./settings.ts";
 
 const FRAMEWORK = path.resolve(import.meta.dir, "../..");
 const AGENT = path.join(import.meta.dir, "agent.ts");
 
 export interface Output {
   exitCode: number;
+  /** Standard output alone, for reading. */
+  out: string;
+  /** Everything it printed, for people. */
   text: string;
 }
 
@@ -18,6 +22,10 @@ export interface RepoOptions {
   mode: AgentMode;
   /** Replaces the first attempt of the implementer. */
   plant?: "half" | "good";
+  /** Name of the main branch. */
+  base?: string;
+  /** Where changes go. A server has to be connected before the first fix. */
+  vcs?: "github";
   /** Ends the run when the implementer is called a second time. */
   stopAfterReview?: boolean;
 }
@@ -45,6 +53,8 @@ export class Repo {
       TMPDIR: path.join(home, "tmp"),
       GIT_CONFIG_GLOBAL: path.join(home, "gitconfig"),
       SDD_GLOBAL_STATE_DIR: path.join(home, "state"),
+      SDD_CLAUDE_MODEL: settings.claudeModel(),
+      SDD_CODEX_MODEL: settings.codexModel(),
       SDD_CLAUDE_BIN: path.join(home, "agents/claude"),
       SDD_CODEX_BIN: path.join(home, "agents/codex"),
     };
@@ -62,9 +72,9 @@ export class Repo {
     fs.mkdirSync(home, { recursive: true });
     const repo = new Repo(fs.realpathSync(home), options);
     repo.write(options.problem.files);
-    await repo.git("init", "-q");
+    await repo.git("init", "-q", "-b", options.base ?? "main");
     await repo.commit("Shop");
-    const onboarded = await repo.sdd("onboard", "--driver", `${options.implementer}-cli`, "--reviewer-driver", `${options.reviewer}-cli`);
+    const onboarded = await repo.sdd("onboard", "--driver", `${options.implementer}-cli`, "--reviewer-driver", `${options.reviewer}-cli`, ...(options.vcs ? ["--vcs", options.vcs] : []));
     if (onboarded.exitCode !== 0) throw new Error(`Onboarding failed:\n${onboarded.text}`);
     // An initiative that is still being planned, as in a repository where people already work with SDD Forge
     const state = repo.read(".sdd/context.yaml");
@@ -94,7 +104,7 @@ export class Repo {
     const [out, err, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     const text = `${out}${err}`;
     if (options.log) fs.writeFileSync(path.join(this.home, options.log), text);
-    return { exitCode, text };
+    return { exitCode, out, text };
   }
 
   sdd(...args: string[]): Promise<Output> {
@@ -107,9 +117,9 @@ export class Repo {
   }
 
   async git(...args: string[]): Promise<string> {
-    const { exitCode, text } = await this.run(["git", ...args]);
+    const { exitCode, out, text } = await this.run(["git", ...args]);
     if (exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${text}`);
-    return text.trim();
+    return out.trim();
   }
 
   async commit(message: string): Promise<void> {
@@ -124,8 +134,8 @@ export class Repo {
   }
 
   async behavesAs(want: unknown[], cwd = this.dir): Promise<boolean> {
-    const { text } = await this.run([process.execPath, "-e", this.options.problem.probe], { cwd });
-    return text.trim() === JSON.stringify(want);
+    const { out } = await this.run([process.execPath, "-e", this.options.problem.probe], { cwd });
+    return out.trim() === JSON.stringify(want);
   }
 
   async testsPass(): Promise<boolean> {

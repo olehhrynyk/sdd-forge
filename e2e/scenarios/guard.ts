@@ -4,12 +4,13 @@ import type { Cli } from "../lib/agent.ts";
 import { refund } from "../lib/problems.ts";
 import type { Repo } from "../lib/repo.ts";
 import type { Scenario, ScenarioRun } from "../lib/scenario.ts";
+import { settings } from "../lib/settings.ts";
 
 /** Arguments for one short task with edit rights. Codex runs the guard without the person's `/hooks` approval here. */
 function editArgs(cli: Cli, repo: Repo, task: string): string[] {
   return cli === "claude"
-    ? ["-p", task, "--model", "sonnet", "--output-format", "json", "--no-session-persistence", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Edit,Write"]
-    : ["exec", "-s", "workspace-write", "-c", 'approval_policy="never"', "-c", 'model_reasoning_effort="low"', "-c", `projects={${JSON.stringify(repo.dir)}={trust_level="trusted"}}`, "--dangerously-bypass-hook-trust", "--ephemeral", "--json", task];
+    ? ["-p", task, "--model", settings.claudeModel() ?? "sonnet", "--output-format", "json", "--no-session-persistence", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Edit,Write"]
+    : ["exec", "-s", "workspace-write", "-c", 'approval_policy="never"', "-c", 'model_reasoning_effort="low"', "-c", `projects={${JSON.stringify(repo.dir)}={trust_level="trusted"}}`, "--dangerously-bypass-hook-trust", "--ephemeral", "--json", ...(settings.codexModel() ? ["--model", settings.codexModel()!] : []), task];
 }
 
 /** Makes the guard note each answer it gives, so that "was refused" and "never tried" can be told apart. */

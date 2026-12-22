@@ -336,8 +336,10 @@ function printFixReady(rootDir: string, fixName: string, res: Awaited<ReturnType
   const reason = loadProject(rootDir, { initiativeId: normalizeInitiativeId(fixName) }).context.initiative.needs_person;
   if (reason) console.log(`\nLook closely: this is ${reason}.`);
   const pr = res.pullRequest;
-  if (pr) console.log(`\nReady on branch '${pr.branch}'${pr.url ? ` (${pr.url})` : ""}. See it: git diff ${pr.base_branch}...${pr.branch}`);
+  const onServer = /^https?:/.test(pr?.url ?? "");
+  if (pr) console.log(`\nReady${onServer ? "" : " on branch"} ${onServer ? pr.url : `'${pr.branch}'${pr.url ? ` (${pr.url})` : ""}`}. See it here: git diff ${pr.base_branch}...${pr.branch}`);
   console.log(`Merge it: ${fixCommand(`--approve ${fixName}`)}`);
+  if (onServer) console.log("If someone merges it on the server instead, run the same command afterwards: it closes the fix and updates your checkout.");
 }
 
 interface FactoryCommand {
@@ -667,16 +669,29 @@ async function runFixCommand(rootDir: string, cwd: string, args: string[], flags
 
   const { stage, gates } = loadProject(rootDir, { initiativeId: fixId }).context;
   const waitingGate = stage.current === "validation" ? "gate_5_review" : "gate_6_promote";
-  if (flags.approve && (stage.status !== "awaiting_gate" || gates[waitingGate]?.status === "approved")) {
+  const approved = gates[waitingGate]?.status === "approved";
+  // Approved, but the run stopped before the merge: go on from there
+  const onlyMergeLeft = approved && waitingGate === "gate_6_promote";
+  if (flags.approve && (stage.status !== "awaiting_gate" || (approved && !onlyMergeLeft))) {
     throw new Error(`'${idFlag}' is not ready to merge yet (${stage.current}, ${stage.status}). Continue it with: ${fixCommand(`--id ${idFlag}`)}`);
   }
   await runFactoryCommand(rootDir, { ...flags, actor }, {
     initiativeId: fixId,
-    approveGateId: flags.approve ? waitingGate : undefined,
+    approveGateId: flags.approve && !approved ? waitingGate : undefined,
     defaultRung: "draft",
     fixName: idFlag ?? fixId,
     onDecline: undoRecord,
   });
+}
+
+/** What stands in the way of a pull request on a server, or undefined. */
+function serverProblem(rootDir: string, provider: string, remote: string): string | undefined {
+  const cli = { github: "gh", gitlab: "glab" }[provider];
+  if (!cli) return undefined;
+  const instead = "or pass --vcs local-git to keep the branch on this machine.";
+  if (!Bun.which(cli)) return `factory.vcs.provider is '${provider}', which needs '${cli}'. Install it and log in, ${instead}`;
+  if (!gitOutput(rootDir, ["remote", "get-url", remote])) return `factory.vcs.provider is '${provider}', but there is no git remote '${remote}'. Add it, ${instead}`;
+  return undefined;
 }
 
 /** The Factory works on a branch of its own; say what is missing before spending anything. */
@@ -689,7 +704,7 @@ function requireOwnBranch(rootDir: string, flags: Record<string, string | boolea
       ? "This keeps each fix on its own branch, but factory.vcs.provider is 'disabled'. Pass --vcs local-git or change it in .sdd/config.yaml."
       : config.factory?.autonomy_rung === "investigate" && flags.rung === undefined
         ? "This project only allows read-only runs (factory.autonomy_rung: investigate). Pass --rung draft to allow this fix."
-        : undefined;
+        : serverProblem(rootDir, provider, config.factory?.vcs?.remote ?? "origin");
   if (problem) throw new Error(`${problem} Or add --no-run and make the change yourself.`);
 
   const current = gitOutput(rootDir, ["branch", "--show-current"]);

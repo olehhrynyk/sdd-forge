@@ -283,13 +283,18 @@ export async function acquireInitiativeWorktree(opts: {
     const branchPrefix = opts.branchPrefix ?? "sdd/";
     const branchName = `${branchPrefix}${slug}`;
     const repoHash = crypto.createHash("sha256").update(fs.realpathSync(opts.rootDir)).digest("hex").slice(0, 8);
-    const worktreeRoot = path.join(os.tmpdir(), `sdd-init-${repoHash}-${slug}`);
+    let worktreeRoot = path.join(os.tmpdir(), `sdd-init-${repoHash}-${slug}`);
     const gitLock = path.join(stateDir, "locks", "git-worktree.lock");
 
     withFileLockSync(
       gitLock,
       () => {
         runGit(["worktree", "prune"], opts.rootDir);
+        // An agent's session, an editor and a terminal can each have their own temporary folder
+        const registered = runGit(["worktree", "list", "--porcelain"], opts.rootDir).stdout.split("\n\n").find((w) => w.split("\n").includes(`branch refs/heads/${branchName}`));
+        const usedBy = registered && /^worktree (.+)$/m.exec(registered)?.[1];
+        if (usedBy && path.basename(usedBy).startsWith("sdd-init-")) worktreeRoot = usedBy;
+        else if (usedBy) throw new Error(`'${branchName}' is checked out in ${usedBy}. Switch to another branch there first: git switch ${baseBranch}`);
         // The folder may be left over from an earlier clone at this path, which git no longer knows about
         const alreadyExists =
           fs.existsSync(path.join(worktreeRoot, ".git")) && runGit(["rev-parse", "--git-dir"], worktreeRoot).ok;

@@ -5,6 +5,7 @@ import { isExcludedFromDiffBudget } from "./factory/scope-guard.ts";
 import { listHeldProjectFiles } from "./factory/user-changes.ts";
 import { listInitiatives, newContext, normalizeInitiativeId, readYamlFile, resolveContextRelPath, titleWithTicket } from "./loader.ts";
 import { listGeneratedPaths } from "./managed-files.ts";
+import { detectBaseBranch } from "./repo-detect.ts";
 import type { LoadedProject, SddConfig, SddContext } from "./types.ts";
 
 /**
@@ -143,8 +144,20 @@ export function startFix(rootDir: string, request: FixRequest, cwd = rootDir): {
   return { id, title, contextPath };
 }
 
+/** Fixes that wait for approval on a branch of their own, and are on the base branch: someone merged them there by hand. */
+function mergedByHand(rootDir: string): Set<string> {
+  const configured = readYamlFile<SddConfig>(path.join(rootDir, ".sdd/config.yaml")).factory?.vcs?.base_branch ?? "main";
+  const onBranch = (branch: string) => git(["ls-tree", "-r", "--name-only", branch, ".sdd/initiatives/"], rootDir);
+  const listed = onBranch(configured);
+  const files = (listed.ok ? listed : onBranch(detectBaseBranch(rootDir))).stdout.split("\n");
+  return new Set(files.map((f) => /^\.sdd\/initiatives\/([^/]+)\/context\.yaml$/.exec(f)?.[1] ?? "").filter(Boolean));
+}
+
 export function listOpenFixes(rootDir: string): Array<{ id: string; title: string; stage: string; status: string }> {
-  return listInitiatives(rootDir).filter((i) => i.sharded && i.changeTier === "fix" && i.stage !== "done");
+  const open = listInitiatives(rootDir).filter((i) => i.sharded && i.changeTier === "fix" && i.stage !== "done");
+  if (!open.some((i) => i.status === "awaiting_gate")) return open;
+  const merged = mergedByHand(rootDir);
+  return open.filter((i) => i.status !== "awaiting_gate" || !merged.has(i.id));
 }
 
 // --- What the fix changed ----------------------------------------------------------------------

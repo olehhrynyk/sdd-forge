@@ -3,12 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgentMode } from "./lib/agent.ts";
 import { removeFolder, type Result, runScenario, type Scenario } from "./lib/scenario.ts";
+import { settings } from "./lib/settings.ts";
 import { guard } from "./scenarios/guard.ts";
+import { pullRequest } from "./scenarios/pull-request.ts";
 import { smoke, swap } from "./scenarios/review-loop.ts";
 import { reviewers } from "./scenarios/reviewers.ts";
 import { session } from "./scenarios/session.ts";
 
-export const SCENARIOS: Scenario[] = [smoke, swap, guard, session, reviewers];
+export const SCENARIOS: Scenario[] = [smoke, swap, pullRequest, guard, session, reviewers];
 
 const USAGE = `Usage: bun run test:e2e <name ...|all> [--yes] [--keep] [--scripted]
 
@@ -22,7 +24,7 @@ const price = (scenarios: Scenario[]) => `about $${sum(scenarios, "usd").toFixed
 
 function list(): void {
   console.log(USAGE);
-  for (const s of SCENARIOS) console.log(`  ${s.name.padEnd(10)} ~$${s.usd.toFixed(2)}  ${s.shows}`);
+  for (const s of SCENARIOS) console.log(`  ${s.name.padEnd(13)} ~$${s.usd.toFixed(2)}  ${s.shows}`);
   console.log(`\n  all: ${price(SCENARIOS)}`);
 }
 
@@ -41,7 +43,8 @@ function save(results: Result[]): string {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const versions = Object.fromEntries((["claude", "codex"] as const).filter((cli) => Bun.which(cli)).map((cli) => [cli, run(cli, "--version")]));
   const commit = `${run("git", "rev-parse", "--short", "HEAD")}${run("git", "status", "--porcelain") ? " with uncommitted changes" : ""}`;
-  fs.writeFileSync(file, `${JSON.stringify({ commit, versions, results }, null, 2)}\n`);
+  const models = { claude: settings.claudeModel() ?? "sonnet", codex: settings.codexModel() ?? "from the Codex configuration" };
+  fs.writeFileSync(file, `${JSON.stringify({ commit, versions, models, results }, null, 2)}\n`);
   return path.relative(process.cwd(), file);
 }
 

@@ -12,6 +12,8 @@ export interface Scenario {
   /** Measured once at list prices; a guide, not a limit. */
   usd: number;
   codexCalls: number;
+  /** Something else a live run needs: says what is missing, or nothing. */
+  unready?: () => string | undefined;
   run(test: ScenarioRun): Promise<void>;
 }
 
@@ -59,7 +61,8 @@ export async function runScenario(scenario: Scenario, mode: AgentMode): Promise<
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), `sdd-e2e-${scenario.name}-`));
   const run = new ScenarioRun(mode, folder);
   const missing = mode === "real" ? scenario.needs.filter((cli) => !Bun.which(cli, { PATH: process.env.PATH })) : [];
-  if (missing.length === 0) {
+  const unready = missing.length > 0 ? `Not installed: ${missing.join(", ")}` : mode === "real" ? scenario.unready?.() : undefined;
+  if (!unready) {
     try {
       await scenario.run(run);
     } catch (error) {
@@ -67,7 +70,7 @@ export async function runScenario(scenario: Scenario, mode: AgentMode): Promise<
     }
   }
   const calls = run.repos.flatMap((repo) => repo.agentCalls());
-  const reason = missing.length > 0 ? `Not installed: ${missing.join(", ")}` : calls.find((c) => c.unavailable)?.unavailable;
+  const reason = unready ?? calls.find((c) => c.unavailable)?.unavailable;
   return {
     name: scenario.name,
     status: reason ? "not run" : run.checks.length > 0 && run.checks.every((c) => c.ok) ? "passed" : "failed",

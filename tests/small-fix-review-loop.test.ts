@@ -7,7 +7,8 @@ import { createDriver } from "../src/factory/drivers/index.ts";
 import { computeWorkingTreeDiffSha } from "../src/factory/reliability.ts";
 import type { WorkerBrief } from "../src/factory/types.ts";
 import { finishFix } from "../src/fix-finish.ts";
-import { startFix } from "../src/fix.ts";
+import { listOpenFixes, startFix } from "../src/fix.ts";
+import { approveGate } from "../src/factory/state-machine.ts";
 import { loadProject } from "../src/loader.ts";
 import { REPO_ROOT } from "./helpers/fixture.ts";
 import { TOTAL, git, goodFix, makeRepo, read, removeTempDirs, run, tempDirs, write } from "./helpers/small-fix.ts";
@@ -33,6 +34,40 @@ describe("When reviewers or agents do not agree", () => {
     expect(result.status).toBe("PAUSED_AT_GATE");
     expect(briefs.filter((b) => b.role === "reviewer_spec")[1].inlineContext![0].content).toContain("src/round.ts");
     expect(loadProject(dir, { initiativeId: id }).context.tasks[0].output_paths).toEqual(["src/round.ts", "src/total.ts", "tests/total.test.ts"]);
+  }, 30_000);
+
+  test("after a merge conflict the fix stays open, and approving it again works once the conflict is gone", async () => {
+    const dir = makeRepo();
+    const { id } = startFix(dir, { what: "Totals drop half a cent" });
+    await run(dir, id, goodFix);
+    const base = git(dir, "rev-parse", "HEAD").trim();
+    write(dir, "src/total.ts", TOTAL.replace("Math.floor", "Math.trunc"));
+    git(dir, "commit", "-qam", "someone else");
+    const approve = () => {
+      approveGate(dir, "gate_6_promote", "Ann", "ok", id);
+      return run(dir, id, () => {});
+    };
+    expect((await approve()).result).toMatchObject({ status: "BLOCKED", blockedReason: expect.stringContaining("Merge conflict") });
+    expect(listOpenFixes(dir)).toMatchObject([{ id, stage: "runtime_verify", status: "awaiting_gate" }]);
+    expect(loadProject(dir, { initiativeId: id }).context.gates.gate_6_promote.status).toBe("pending");
+
+    git(dir, "reset", "-q", "--hard", base);
+    expect((await approve()).result.status).toBe("DONE");
+    expect(read(dir, "src/total.ts")).toContain("Math.round");
+    expect(listOpenFixes(dir)).toEqual([]);
+  }, 30_000);
+
+  test("is found again from a session with another temporary folder, and an approval that could not finish can be repeated", async () => {
+    const dir = makeRepo();
+    const { id } = startFix(dir, { what: "Totals drop half a cent" });
+    await run(dir, id, goodFix);
+    approveGate(dir, "gate_6_promote", "Ann", "ok", id); // As if the run had stopped right after this
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-other-tmp-"));
+    tempDirs.push(other);
+    const approve = Bun.spawnSync([process.execPath, path.join(REPO_ROOT, "src/cli.ts"), "fix", "--approve", id, "--driver", "mock", "--yes"], { cwd: dir, env: { ...process.env, TMPDIR: other }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    expect(approve.stderr.toString()).toBe("");
+    expect(approve.exitCode).toBe(0);
+    expect(read(dir, "src/total.ts")).toContain("Math.round");
   }, 30_000);
 
   test("stops when a repair changes nothing and the same finding comes back, although each round commits its record", async () => {

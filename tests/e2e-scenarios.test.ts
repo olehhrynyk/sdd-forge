@@ -27,7 +27,8 @@ describe("End-to-end scenarios", () => {
 
   test("notice agents that approve everything, skip steps and ignore the guard", async () => {
     const ran = await runAll("careless");
-    expect(Object.values(ran).map((r) => r.status)).toEqual(SCENARIOS.map(() => "failed"));
+    // How agents behave makes no difference to what GitHub does with a pull request
+    expect(Object.values(ran).map((r) => [r.name, r.status])).toEqual(SCENARIOS.map((s) => [s.name, s.name === "pull-request" ? "passed" : "failed"]));
     expect(failed(ran.smoke)).toEqual(["a reviewer rejects the half-fix", "the implementer is called again and repairs it", "the merged code is right, also for amounts nobody mentioned"]);
     expect(failed(ran.guard)).toHaveLength(4);
     expect(failed(ran.session)).toEqual(["the bug is fixed, also for amounts nobody mentioned", "the record was opened and closed"]);
@@ -49,6 +50,23 @@ describe("End-to-end scenarios", () => {
       expect([missing.status, missing.reason]).toEqual(["not run", "Not installed: codex"]);
     } finally {
       process.env.PATH = oldPath;
+      fs.rmSync(bin, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("the models in the settings are the ones that run, in the Factory and in sessions", async () => {
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-e2e-bin-"));
+    const old = { PATH: process.env.PATH, SDD_E2E_CLAUDE_MODEL: process.env.SDD_E2E_CLAUDE_MODEL };
+    try {
+      // Notes its arguments and gives up, so each scenario ends after one call
+      fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh\nprintf '%s ' "$@" | tr '\\n' ' ' >> '${bin}/calls'\necho >> '${bin}/calls'\necho "usage limit" >&2\nexit 1\n`, { mode: 0o755 });
+      Object.assign(process.env, { PATH: `${bin}:${old.PATH}`, SDD_E2E_CLAUDE_MODEL: "some-new-model" });
+      for (const name of ["session", "swap"]) results.push(await runScenario({ ...SCENARIOS.find((s) => s.name === name)!, needs: ["claude"] }, "real"));
+      const calls = fs.readFileSync(path.join(bin, "calls"), "utf8").trim().split("\n");
+      expect(calls.length).toBeGreaterThanOrEqual(2);
+      expect(calls.filter((c) => !c.includes("--model some-new-model "))).toEqual([]);
+    } finally {
+      for (const [name, value] of Object.entries(old)) value === undefined ? delete process.env[name] : (process.env[name] = value);
       fs.rmSync(bin, { recursive: true, force: true });
     }
   }, 60_000);

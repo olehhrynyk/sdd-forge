@@ -1,5 +1,6 @@
 import { refund } from "../lib/problems.ts";
 import type { Scenario } from "../lib/scenario.ts";
+import { settings } from "../lib/settings.ts";
 
 export const session: Scenario = {
   name: "session",
@@ -11,7 +12,7 @@ export const session: Scenario = {
     const repo = await test.repo("session", { problem: refund, implementer: "claude", reviewer: "claude" });
     const before = await repo.git("rev-parse", "HEAD");
     await repo.agent("claude", "session", [
-      "-p", `/sdd-fix ${refund.request}`, "--model", "sonnet", "--output-format", "json", "--no-session-persistence",
+      "-p", `/sdd-fix ${refund.request}`, "--model", settings.claudeModel() ?? "sonnet", "--output-format", "json", "--no-session-persistence",
       "--permission-mode", "acceptEdits", "--allowedTools", "Read,Edit,Write,Glob,Grep,Skill,Bash(sdd:*),Bash(bun:*),Bash(git status:*),Bash(git diff:*)",
     ]);
     test.check("the bug is fixed, also for amounts nobody mentioned", await repo.behavesAs(refund.want));

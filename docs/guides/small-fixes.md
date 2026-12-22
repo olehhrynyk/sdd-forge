@@ -22,7 +22,16 @@ sdd fix --approve DATA-42
 
 That is four agent calls when nothing goes wrong: about two minutes and half a dollar for a very small fix with the default models. Each round of review findings adds one implementer and two reviewer calls, roughly 25 cents. A change that touches personal data, a schema migration or something irreversible can also get a fifth, critical reviewer (`governance.doubt_driven`). You see an estimate and are asked before anything is spent; `--yes` skips the question.
 
-With `factory.vcs.provider: github` or `gitlab`, the branch gets a real pull request, and `--approve` merges that.
+### With a pull request on GitHub or GitLab
+
+Set `factory.vcs.provider` to `github` or `gitlab` (or pass `--vcs github`). You need `gh` or `glab`, logged in, and a git remote named `origin` (`factory.vcs.remote` changes the name).
+
+- The pull request is opened as soon as the branch has a first commit, and every later commit is pushed to it. Each review and approval is a comment on it.
+- `sdd fix --approve DATA-42` merges it **on the server** and then updates your local base branch. If you have commits of your own there, it leaves the branch alone and tells you to `git pull`.
+- The server has the last word. If it refuses, for example because of a branch rule, a failed check or a conflict, nothing is merged on your machine either. You see the reason and can approve again once it is settled.
+- Someone may also merge it on the server. Run `sdd fix --approve DATA-42` afterwards: it closes the fix and updates your checkout.
+
+GitLab uses the same steps with `glab`, but has only been tested with a stand-in, not with a real server.
 
 ## Useful options
 

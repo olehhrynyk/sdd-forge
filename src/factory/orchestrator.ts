@@ -46,6 +46,7 @@ import {
   type ConcurrencySlotHandle,
 } from "./concurrency.ts";
 import { keepDecisions } from "./decision-guard.ts";
+import { withoutLocalPaths } from "./local-paths.ts";
 import { getFactoryPreset } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
 import { recordIncident, recordTimelineIncidents } from "./incidents.ts";
@@ -373,8 +374,13 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   } finally {
     liveTracker?.finalize();
     if (initWt && preProj) {
+      // A merged fix brought its record along; a newer copy would only leave the person with a file to commit
+      const recordIsMerged =
+        result?.status === "DONE" &&
+        isFix(preProj.context) &&
+        Bun.spawnSync(["git", "ls-files", "--error-unmatch", preProj.contextPath], { cwd: callerRoot, stdout: "ignore", stderr: "ignore" }).exitCode === 0;
       try {
-        syncInitiativeStateToRoot(callerRoot, initWt, preProj.contextPath);
+        if (!recordIsMerged) syncInitiativeStateToRoot(callerRoot, initWt, preProj.contextPath);
       } catch {
         // Best-effort mirror back to callerRoot
       }
@@ -490,7 +496,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     dispatch: async (brief) => {
       const putBack = keepDecisions(path.join(brief.cwd, contextPath));
       try {
-        return await inner.dispatch(brief);
+        return withoutLocalPaths(await inner.dispatch(brief), [brief.cwd, callerRootDir]);
       } finally {
         const changed = putBack();
         if (changed.length > 0) {
@@ -1378,6 +1384,13 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           } catch (mergeErr) {
             const msg = mergeErr instanceof Error ? mergeErr.message : String(mergeErr);
             options.onEvent?.(`[VCS] Merge blocked for ${activePr.id}: ${msg}`);
+            // It was recorded as finished to be merged that way. Back to waiting, so that a person can approve it again
+            const waiting = loadProject(rootDir, loadOpts);
+            waiting.context.stage = { ...waiting.context.stage, current: "runtime_verify", status: "awaiting_gate" };
+            const gate = waiting.context.gates.gate_6_promote;
+            if (gate) waiting.context.gates.gate_6_promote = { ...gate, status: "pending", approvers: [] };
+            persistContext(rootDir, waiting.context, contextPath);
+            appendAudit(rootDir, waiting.context.artifacts?.audit_trail_path, "runtime_verify", `vcs:${activePr.provider}`, "sdd-vcs:merge-pr", "FAIL", msg);
             saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
             return {
               runId,
@@ -1393,14 +1406,17 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               timeline,
             };
           }
-          if (smallFix) {
+          const merged = activePr.status === "merged";
+          const onServer = /^https?:/.test(activePr.url ?? "");
+          if (smallFix && merged) {
             // Its record was merged with it; touching it again would leave the person with a file to commit
-            for (const dir of new Set([rootDir, callerRootDir])) {
-              fs.rmSync(path.join(dir, `.sdd/audit/approval-package-gate_6_promote-${initiativeId}.md`), { force: true });
-            }
+            const leftovers = [`.sdd/audit/approval-package-gate_6_promote-${initiativeId}.md`];
+            // The request on the server is the record of the merge
+            if (onServer) leftovers.push(...["yaml", "md"].map((ext) => path.join(vcs.config.prs_dir ?? ".sdd/prs", `${activePr!.id}.${ext}`)));
+            for (const dir of new Set([rootDir, callerRootDir])) for (const file of leftovers) fs.rmSync(path.join(dir, file), { force: true });
           } else syncPrPointer(activePr);
           try {
-            recordTrustOutcome(callerRootDir, {
+            if (merged) recordTrustOutcome(callerRootDir, {
               initiative_id: project.context.initiative.id,
               pr_id: activePr.id,
               branch: activePr.branch,
@@ -1415,8 +1431,13 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             // Non-blocking trust ledger write
           }
           options.onEvent?.(
-            `[VCS] Merged ${activePr.id}: '${activePr.branch}' -> '${activePr.base_branch}'${activePr.merge_commit ? ` @ ${activePr.merge_commit}` : ""}`,
+            merged
+              ? `[VCS] Merged ${onServer ? activePr.url : activePr.id}: '${activePr.branch}' -> '${activePr.base_branch}'${activePr.merge_commit ? ` @ ${activePr.merge_commit}` : ""}`
+              : `[VCS] ${activePr.url} is accepted and merges by itself when its checks have passed.`,
           );
+          if (merged && activePr.merge_commit && Bun.spawnSync(["git", "merge-base", "--is-ancestor", activePr.merge_commit, activePr.base_branch], { cwd: callerRootDir }).exitCode !== 0) {
+            options.onEvent?.(`[VCS] Your local '${activePr.base_branch}' does not have it yet, because it has changes of its own. Run: git pull`);
+          }
           appendAudit(
             rootDir,
             project.context.artifacts?.audit_trail_path,
@@ -1424,7 +1445,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             `vcs:${activePr.provider}`,
             `sdd-vcs:merge-pr`,
             "PASS",
-            `Merged ${activePr.id} (${activePr.branch} -> ${activePr.base_branch}${activePr.merge_commit ? ` @ ${activePr.merge_commit}` : ""})`,
+            `${merged ? "Merged" : "Waiting for checks:"} ${activePr.id} (${activePr.branch} -> ${activePr.base_branch}${activePr.merge_commit ? ` @ ${activePr.merge_commit}` : ""})`,
           );
           timeline.push({
             timestamp: new Date().toISOString(),
@@ -1434,7 +1455,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             model: "deterministic",
             verdict: "PASS",
             durationMs: 0,
-            summary: `Merged ${activePr.branch} into ${activePr.base_branch}${activePr.merge_commit ? ` (${activePr.merge_commit})` : ""}`,
+            summary: merged
+              ? `Merged ${activePr.branch} into ${activePr.base_branch}${activePr.merge_commit ? ` (${activePr.merge_commit})` : ""}`
+              : `${activePr.url} merges by itself when its checks have passed`,
           });
           saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
           vcs.commitStage({ rootDir, pr: activePr, stage: "done", message: `persist final state after merging ${activePr.id}` });

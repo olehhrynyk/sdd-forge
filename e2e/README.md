@@ -20,6 +20,7 @@ bun run test:e2e all --scripted   # free: stand-in agents, to check the tests th
 | The write guard or hooks | `guard` |
 | What reviewers are told, or how a request is recorded | `reviewers` |
 | The `sdd-fix` skill | `session` |
+| Branches, pull requests or merging | `pull-request` |
 
 ## Reading the result
 
@@ -32,6 +33,20 @@ Each run is saved in `e2e/results/` (not committed) with the commit and the CLI 
 ## Isolation
 
 Repositories, worktrees, Git settings and Factory state live in one temporary folder per scenario, which is removed after a pass (`--keep` keeps it). Your project and your Claude and Codex settings are not changed. The agents do use your logins, and Codex uses the model set in your own configuration.
+
+`pull-request` is the exception, because it needs a real server: it uses one **private** GitHub repository, `<you>/sdd-forge-e2e`. Create it once with `gh repo create <you>/sdd-forge-e2e --private --add-readme`; the test never creates one and refuses a public one. Each run has its own branches and deletes them; the closed pull request stays. Your GitHub login stays with `gh` and is not written anywhere.
+
+## Settings
+
+Copy [`.env.example`](../.env.example) to `.env` at the root of this repository (git ignores it) to use another GitHub repository or to try another model:
+
+| Setting | Default |
+|---|---|
+| `SDD_E2E_GITHUB_REPO` | `<you>/sdd-forge-e2e` |
+| `SDD_E2E_CLAUDE_MODEL` | `sonnet` |
+| `SDD_E2E_CODEX_MODEL` | the model in your Codex configuration |
+
+The prices in the list are for the default models. Keys and passwords do not belong in this file: the tests use the logins of `claude`, `codex` and `gh`.
 
 ## Adding a scenario
 
