@@ -5,7 +5,8 @@ import path from "node:path";
 import { countEvalCases } from "../src/evolve-critique.ts";
 import { buildBlindedWorkerPrompt, runSkillAbEval, type SkillAbFixture } from "../src/evolve-ab.ts";
 import { evaluateImprovementOutcomes } from "../src/evolve-outcomes.ts";
-import { evaluateRunFriction, listImprovementSpecs, nextImprovementId } from "../src/evolve.ts";
+import { newImprovementId } from "../src/evolve-branches.ts";
+import { evaluateRunFriction, listImprovementSpecs } from "../src/evolve.ts";
 import {
   evaluateIncidentRecurrence,
   fingerprintIncident,
@@ -376,7 +377,7 @@ describe("Arena P0 Bugfixes + Self-Improving Loop (Slices 1, 2, 3)", () => {
       projectRoot: fwDir,
       specs: listImprovementSpecs(fwDir),
       proposeDeprecation: true,
-      nextSpecId: () => nextImprovementId(fwDir),
+      nextSpecId: () => newImprovementId([]),
     });
 
     const byId = new Map(report.outcomes.map((o) => [o.id, o]));
@@ -394,7 +395,7 @@ describe("Arena P0 Bugfixes + Self-Improving Loop (Slices 1, 2, 3)", () => {
       projectRoot: fwDir,
       specs: listImprovementSpecs(fwDir),
       proposeDeprecation: true,
-      nextSpecId: () => nextImprovementId(fwDir),
+      nextSpecId: () => newImprovementId([]),
     });
     expect(report2.outcomes.every((o) => !o.deprecationProposalPath)).toBe(true);
   });

@@ -152,6 +152,7 @@ describe("evolve: the chosen model reaches the agents", () => {
     id,
     async dispatch(brief) {
       seen.push(brief);
+      if (brief.accessMode === "edit") fs.writeFileSync(path.join(brief.cwd, "work.ts"), "export {};\n");
       return {
         ok: true,
         summary: rawOutput,

@@ -133,7 +133,7 @@ function extractStableTokens(summary: string): string[] {
  */
 export function extractRuleIdentifier(text: string): string | undefined {
   const upper = String(text ?? "");
-  const bracketMatch = upper.match(/\b(FENCE|SLOP|COMMENT_POLICY|DIFF_BUDGET|BUDGET|PII|SECRETS|SCHEMA|SCOPE_GUARD|GATE_[1-6]_[A-Z]+|REQ-\d+|IMP-\d+)\b/i);
+  const bracketMatch = upper.match(/\b(FENCE|SLOP|COMMENT_POLICY|DIFF_BUDGET|BUDGET|PII|SECRETS|SCHEMA|SCOPE_GUARD|GATE_[1-6]_[A-Z]+|REQ-\d+|IMP-(?:\d{3}|[0-9a-f]{7}))\b/i);
   if (bracketMatch) return bracketMatch[1].toUpperCase();
   if (/fence violation|outside output_paths|out[- ]of[- ]scope/i.test(upper)) return "FENCE_VIOLATION";
   if (/silence_timeout|wall_timeout|timed?\s*out/i.test(upper)) return "TIMEOUT";

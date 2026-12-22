@@ -234,7 +234,7 @@ printf 'ARGS:%s|ENV_WEB:%s' "$*" "\${SDD_ALLOW_WEB_SEARCH:-unset}"
       tags: ["harness", "evals"],
     });
     expect(added.created).toBe(true);
-    expect(added.item.id).toBe("001");
+    expect(added.item.id).toMatch(/^[0-9a-f]{7}$/);
     expect(added.item.canonicalUrl).toBe("https://x.com/poteto/status/999");
 
     // Duplicate by canonical URL (different host + tracking params) is rejected cleanly
@@ -244,10 +244,10 @@ printf 'ARGS:%s|ENV_WEB:%s' "$*" "\${SDD_ALLOW_WEB_SEARCH:-unset}"
       text: "Different summary text",
     });
     expect(dupUrl.created).toBe(false);
-    expect(dupUrl.duplicateOf?.id).toBe("001");
+    expect(dupUrl.duplicateOf?.id).toBe(added.item.id);
 
     // Archive moves to improvements/inbox/archive/ -> excluded from gatherExternalEvidence, still blocks duplicates!
-    const archived = archiveInboxItem(dir, "001");
+    const archived = archiveInboxItem(dir, added.item.id);
     expect(archived.status).toBe("archived");
     expect(archived.relPath).toContain("improvements/inbox/archive/");
     expect(listInboxItems(dir, { includeArchived: false }).length).toBe(0);

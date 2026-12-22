@@ -14,7 +14,26 @@ import {
   type VerificationProfileId,
 } from "./evolve-critique.ts";
 import { sumTokenUsages } from "./cost-tracker.ts";
+import {
+  type Attempt,
+  type BranchFile,
+  claimBriefs,
+  type EvolveWorktree,
+  filesOnBranches,
+  findEvolveBranch,
+  git,
+  hasCommits,
+  ideaBranch,
+  newImprovementId,
+  newRunId,
+  openSnapshot,
+  runBranch as branchForRun,
+  startAttempt,
+  uncommittedFiles,
+  withIdeaLock,
+} from "./evolve-branches.ts";
 import { describeEvolveModel, type EvolveModel, type EvolveSettings, loadEvolveSettings, resolveEvolveModel } from "./evolve-models.ts";
+import { listInboxItems } from "./evolve-inbox.ts";
 import { createDriver, type MockWorkerHandler } from "./factory/drivers/index.ts";
 import { evaluateIncidentRecurrence, readIncidents } from "./factory/incidents.ts";
 import { buildFactoryRetro, type FactoryRetroReport } from "./factory/reliability.ts";
@@ -101,6 +120,9 @@ export interface ImprovementSpecSummary {
   layer: string;
   arenaScore: number;
   filePath: string;
+  createdAt?: string;
+  /** Set when the spec is only on this branch, not in the checkout. */
+  branch?: string;
   rejectedReason?: string;
   changeKind?: EvolutionChangeKind;
   supersedes?: string;
@@ -131,6 +153,8 @@ export interface EvolutionRunResult {
     title: string;
     totalScore: number;
     specPath: string;
+    /** Where the proposal is. Unset without Git, when it is in the checkout. */
+    branch?: string;
   }>;
   rejected: Array<{
     slug: string;
@@ -138,7 +162,9 @@ export interface EvolutionRunResult {
     totalScore: number;
     reasons: string[];
   }>;
+  /** On the winners' branches, or on `runBranch` when nothing won. */
   arenaLogPath?: string;
+  runBranch?: string;
   /** What the arena's agents used. Excludes implementing a winner. */
   usage?: TokenUsage;
   draftPr?: {
@@ -167,7 +193,12 @@ export interface ApplySpecResult {
   reviewerPassed: boolean;
   summary: string;
   error?: string;
+  /** Holds the work when it did not pass. */
+  attemptBranch?: string;
 }
+
+/** Rules for every agent that evolve starts. */
+const EVOLVE_WORKER_GUIDE = "improvements/worker.md";
 
 export interface CuratedSourceEntry {
   id: string;
@@ -310,68 +341,91 @@ function parseFrontmatterBlock(content: string): Record<string, unknown> {
   }
 }
 
+type SpecBucket = ImprovementSpecSummary["bucket"];
+const SPEC_BUCKETS: SpecBucket[] = ["proposals", "adopted", "rejected"];
+
+function summarizeSpec(filePath: string, bucket: SpecBucket, raw: string): ImprovementSpecSummary {
+  const file = path.posix.basename(filePath);
+  const fm = parseFrontmatterBlock(raw);
+  const idMatch = file.match(/^(IMP-[0-9a-f]+)-/i);
+  const rawTargetPaths = Array.isArray(fm.target_paths) ? fm.target_paths.map(String) : undefined;
+  return {
+    id: String(fm.id ?? idMatch?.[1] ?? file.replace(/\.md$/, "")),
+    slug: String(fm.slug ?? file.replace(/^IMP-[0-9a-f]+-/i, "").replace(/\.md$/, "")),
+    title: String(fm.title ?? file.replace(/\.md$/, "")),
+    bucket,
+    status: String(fm.status ?? bucket),
+    origin: String(fm.origin ?? "unknown"),
+    layer: String(fm.layer ?? "Loop"),
+    arenaScore: Number(fm.arena_score ?? 0),
+    filePath,
+    createdAt: fm.created_at ? String(fm.created_at) : undefined,
+    rejectedReason: fm.rejected_reason ? String(fm.rejected_reason) : undefined,
+    changeKind: fm.change_kind ? (String(fm.change_kind) as EvolutionChangeKind) : undefined,
+    supersedes: fm.supersedes ? String(fm.supersedes) : undefined,
+    verificationProfile: fm.verification_profile ? (String(fm.verification_profile) as VerificationProfileId) : undefined,
+    targetPaths: rawTargetPaths,
+    touchesProtectedInvariants:
+      typeof fm.touches_protected_invariants === "boolean"
+        ? fm.touches_protected_invariants
+        : rawTargetPaths
+          ? checkProtectedInvariantTouch(rawTargetPaths).touchesProtected
+          : undefined,
+    adoptedAt: fm.adopted_at ? String(fm.adopted_at) : undefined,
+    mergeSha: fm.merge_sha ? String(fm.merge_sha) : undefined,
+    sourceFingerprints: Array.isArray(fm.source_fingerprints) ? fm.source_fingerprints.map(String) : undefined,
+    successMetric:
+      fm.success_metric && typeof fm.success_metric === "object"
+        ? {
+            kind:
+              String((fm.success_metric as Record<string, unknown>).kind) === "retro_metric"
+                ? "retro_metric"
+                : "fingerprint_recurrence",
+            key: (fm.success_metric as Record<string, unknown>).key
+              ? String((fm.success_metric as Record<string, unknown>).key)
+              : undefined,
+            direction:
+              String((fm.success_metric as Record<string, unknown>).direction) === "up" ? "up" : "down",
+            min_runs:
+              typeof (fm.success_metric as Record<string, unknown>).min_runs === "number"
+                ? Number((fm.success_metric as Record<string, unknown>).min_runs)
+                : undefined,
+          }
+        : undefined,
+  };
+}
+
 /**
- * Lists all curated improvement specs across proposals/, adopted/, and rejected/.
+ * Lists all improvement specs: those in this checkout, and those on evolve branches that are not merged yet
+ * (`branch` is set). On a branch an idea counts as a proposal even when it is implemented: only a merge adopts it.
  */
 export function listImprovementSpecs(frameworkRoot: string): ImprovementSpecSummary[] {
-  const buckets: Array<"proposals" | "adopted" | "rejected"> = ["proposals", "adopted", "rejected"];
   const out: ImprovementSpecSummary[] = [];
-
-  for (const bucket of buckets) {
+  for (const bucket of SPEC_BUCKETS) {
     const dir = path.join(frameworkRoot, "improvements", bucket);
     if (!fs.existsSync(dir)) continue;
-    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".md")).sort()) {
-      const full = path.join(dir, file);
-      const raw = fs.readFileSync(full, "utf8");
-      const fm = parseFrontmatterBlock(raw);
-      const idMatch = file.match(/^(IMP-\d+)/i);
-      const rawTargetPaths = Array.isArray(fm.target_paths) ? fm.target_paths.map(String) : undefined;
-      out.push({
-        id: String(fm.id ?? idMatch?.[1] ?? file.replace(/\.md$/, "")),
-        slug: String(fm.slug ?? file.replace(/^IMP-\d+-/i, "").replace(/\.md$/, "")),
-        title: String(fm.title ?? file.replace(/\.md$/, "")),
-        bucket,
-        status: String(fm.status ?? bucket),
-        origin: String(fm.origin ?? "unknown"),
-        layer: String(fm.layer ?? "Loop"),
-        arenaScore: Number(fm.arena_score ?? 0),
-        filePath: path.relative(frameworkRoot, full).replaceAll(path.sep, "/"),
-        rejectedReason: fm.rejected_reason ? String(fm.rejected_reason) : undefined,
-        changeKind: fm.change_kind ? (String(fm.change_kind) as EvolutionChangeKind) : undefined,
-        supersedes: fm.supersedes ? String(fm.supersedes) : undefined,
-        verificationProfile: fm.verification_profile ? (String(fm.verification_profile) as VerificationProfileId) : undefined,
-        targetPaths: rawTargetPaths,
-        touchesProtectedInvariants:
-          typeof fm.touches_protected_invariants === "boolean"
-            ? fm.touches_protected_invariants
-            : rawTargetPaths
-              ? checkProtectedInvariantTouch(rawTargetPaths).touchesProtected
-              : undefined,
-        adoptedAt: fm.adopted_at ? String(fm.adopted_at) : undefined,
-        mergeSha: fm.merge_sha ? String(fm.merge_sha) : undefined,
-        sourceFingerprints: Array.isArray(fm.source_fingerprints) ? fm.source_fingerprints.map(String) : undefined,
-        successMetric:
-          fm.success_metric && typeof fm.success_metric === "object"
-            ? {
-                kind:
-                  String((fm.success_metric as Record<string, unknown>).kind) === "retro_metric"
-                    ? "retro_metric"
-                    : "fingerprint_recurrence",
-                key: (fm.success_metric as Record<string, unknown>).key
-                  ? String((fm.success_metric as Record<string, unknown>).key)
-                  : undefined,
-                direction:
-                  String((fm.success_metric as Record<string, unknown>).direction) === "up" ? "up" : "down",
-                min_runs:
-                  typeof (fm.success_metric as Record<string, unknown>).min_runs === "number"
-                    ? Number((fm.success_metric as Record<string, unknown>).min_runs)
-                    : undefined,
-              }
-            : undefined,
-      });
+    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".md"))) {
+      out.push(summarizeSpec(`improvements/${bucket}/${file}`, bucket, fs.readFileSync(path.join(dir, file), "utf8")));
     }
   }
-  return out;
+  const known = new Set(out.map((s) => path.posix.basename(s.filePath)));
+  // An idea that started from another one has that one's proposal on its branch too: prefer the idea's own branch
+  const isOwn = (f: BranchFile) => f.branch.startsWith(ideaBranch(path.posix.basename(f.filePath).split("-").slice(0, 2).join("-"), ""));
+  const onBranches = SPEC_BUCKETS.flatMap((bucket) => filesOnBranches(frameworkRoot, `improvements/${bucket}`)).sort(
+    (a, b) => Number(isOwn(b)) - Number(isOwn(a)),
+  );
+  for (const file of onBranches) {
+    const name = path.posix.basename(file.filePath);
+    if (!name.endsWith(".md") || known.has(name)) continue;
+    known.add(name);
+    const implemented = file.filePath.startsWith("improvements/adopted/");
+    out.push({
+      ...summarizeSpec(file.filePath, "proposals", file.read()),
+      status: implemented ? "implemented" : "proposed",
+      branch: file.branch,
+    });
+  }
+  return out.sort((a, b) => (a.createdAt ?? "").localeCompare(b.createdAt ?? "") || a.id.localeCompare(b.id));
 }
 
 export function findImprovementSpec(frameworkRoot: string, idOrSlug: string): ImprovementSpecSummary | null {
@@ -388,18 +442,24 @@ export function findImprovementSpec(frameworkRoot: string, idOrSlug: string): Im
 export function readImprovementSpec(frameworkRoot: string, idOrSlug: string): { summary: ImprovementSpecSummary; content: string } | null {
   const summary = findImprovementSpec(frameworkRoot, idOrSlug);
   if (!summary) return null;
-  const full = path.join(frameworkRoot, summary.filePath);
-  return { summary, content: fs.readFileSync(full, "utf8") };
+  if (summary.branch) {
+    const file = filesOnBranches(frameworkRoot, path.posix.dirname(summary.filePath)).find(
+      (f) => f.branch === summary.branch && f.filePath === summary.filePath,
+    );
+    return file ? { summary, content: file.read() } : null;
+  }
+  return { summary, content: fs.readFileSync(path.join(frameworkRoot, summary.filePath), "utf8") };
 }
 
+/** Records the rejection in this checkout, so that later runs see it. An idea's own branch stays until someone deletes it. */
 export function rejectImprovementSpec(frameworkRoot: string, idOrSlug: string, reason: string): ImprovementSpecSummary {
-  const found = findImprovementSpec(frameworkRoot, idOrSlug);
-  if (!found) {
-    throw new Error(`Improvement spec '${idOrSlug}' not found under improvements/.`);
+  const spec = readImprovementSpec(frameworkRoot, idOrSlug);
+  if (!spec) {
+    throw new Error(`Improvement spec '${idOrSlug}' not found under improvements/ or on an evolve branch.`);
   }
+  const found = spec.summary;
   const srcFull = path.join(frameworkRoot, found.filePath);
-  const raw = fs.readFileSync(srcFull, "utf8");
-  const updated = raw.replace(/^status:\s*.*$/m, "status: rejected").replace(/^---\r?\n/, `---\nrejected_reason: ${JSON.stringify(reason)}\n`);
+  const updated = spec.content.replace(/^status:\s*.*$/m, "status: rejected").replace(/^---\r?\n/, `---\nrejected_reason: ${JSON.stringify(reason)}\n`);
   const rejDir = path.join(frameworkRoot, "improvements/rejected");
   fs.mkdirSync(rejDir, { recursive: true });
   const destFull = path.join(rejDir, path.basename(srcFull));
@@ -414,16 +474,6 @@ export function rejectImprovementSpec(frameworkRoot: string, idOrSlug: string, r
     filePath: path.relative(frameworkRoot, destFull).replaceAll(path.sep, "/"),
     rejectedReason: reason,
   };
-}
-
-export function nextImprovementId(frameworkRoot: string): string {
-  const all = listImprovementSpecs(frameworkRoot);
-  let maxNum = 0;
-  for (const s of all) {
-    const m = s.id.match(/^IMP-(\d+)$/i);
-    if (m) maxNum = Math.max(maxNum, Number(m[1]));
-  }
-  return `IMP-${String(maxNum + 1).padStart(3, "0")}`;
 }
 
 /**
@@ -751,7 +801,15 @@ export async function fetchWithEtagCache(
  */
 export async function gatherExternalEvidence(
   frameworkRoot: string,
-  opts?: { sourcesPath?: string; offline?: boolean; web?: boolean; fetchImpl?: typeof fetch; maxTotalChars?: number },
+  opts?: {
+    sourcesPath?: string;
+    offline?: boolean;
+    web?: boolean;
+    fetchImpl?: typeof fetch;
+    maxTotalChars?: number;
+    /** File names in the inbox to leave out. */
+    skipBriefs?: ReadonlyMap<string, string>;
+  },
 ): Promise<{
   inboxItems: Array<{ file: string; content: string }>;
   sourceDigests: Array<{ id: string; ref: string; focus: string; excerpt: string }>;
@@ -761,7 +819,7 @@ export async function gatherExternalEvidence(
   const inboxDir = path.join(frameworkRoot, "improvements/inbox");
   if (fs.existsSync(inboxDir)) {
     for (const f of fs.readdirSync(inboxDir).sort()) {
-      if (f === ".gitkeep" || f.startsWith(".")) continue;
+      if (f.startsWith(".") || opts?.skipBriefs?.has(f)) continue;
       const full = path.join(inboxDir, f);
       if (!fs.statSync(full).isFile()) continue;
       const raw = fs.readFileSync(full, "utf8");
@@ -1170,7 +1228,7 @@ export async function runAdversarialArena(opts: {
         modelChosen: true,
         effort: models.get(adv.id)!.effort,
         cwd: opts.frameworkRoot,
-        workerPreamblePath: ".claude/worker.md",
+        workerPreamblePath: EVOLVE_WORKER_GUIDE,
         pointers: ["improvements/README.md", "improvements/sources.yaml"],
         accessMode: "readonly",
         allowWebSearch: effectiveAllowWebSearch,
@@ -1253,7 +1311,7 @@ ${opts.evidenceContext}`,
       modelChosen: true,
       effort: models.get(skeptic.id)!.effort,
       cwd: opts.frameworkRoot,
-      workerPreamblePath: ".claude/worker.md",
+      workerPreamblePath: EVOLVE_WORKER_GUIDE,
       pointers: ["improvements/README.md"],
       accessMode: "readonly",
       allowWebSearch: false,
@@ -1327,7 +1385,7 @@ ${JSON.stringify(candidates, null, 2)}
   const arenaDir = path.join(opts.frameworkRoot, "improvements/arena-runs");
   fs.mkdirSync(arenaDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const arenaLogRel = `improvements/arena-runs/arena-${opts.flow}-${stamp}.json`;
+  const arenaLogRel = `improvements/arena-runs/arena-${opts.flow}-${stamp}-${crypto.randomBytes(2).toString("hex")}.json`;
   fs.writeFileSync(
     path.join(opts.frameworkRoot, arenaLogRel),
     JSON.stringify(
@@ -1415,12 +1473,7 @@ export function checkAntiGuardrailWeakening(
   return { ok: violations.length === 0, violations };
 }
 
-/**
- * Implements a standalone Improvement Spec inside an isolated git worktree (`sdd/evolve-IMP-XXX-<slug>`),
- * runs cross-vendor review + anti-guardrail-weakening check + verification command, and opens a Draft PR.
- * NEVER auto-merges to `main` and NEVER mutates the caller's checkout.
- */
-export async function applyImprovementSpec(opts: {
+interface ApplyOptions {
   frameworkRoot: string;
   specId: string;
   driverId?: FactoryDriverId;
@@ -1431,285 +1484,348 @@ export async function applyImprovementSpec(opts: {
   vcsAdapter?: VcsAdapter;
   verificationCommand?: string[];
   allowGuardrailEdit?: boolean;
+  /** Start from the last attempt that did not pass, instead of from the proposal. */
+  continueLast?: boolean;
   /** Models, effort and time limit. Defaults to `improvements/evolve.yaml`. */
   settings?: EvolveSettings;
   onEvent?: (msg: string) => void;
-}): Promise<ApplySpecResult> {
+}
+
+/** Long enough for most changes, and below the 128 KiB that Linux allows for one command-line argument. */
+const MAX_REVIEW_DIFF_CHARS = 60_000;
+
+/**
+ * Implements an improvement spec on the idea's own branch: implementer, guardrail check, review by another model,
+ * verification command, then a pull request from that branch. Never merges, and never changes the person's checkout.
+ * Work that does not pass is kept on `<branch>-attempt-<n>`.
+ */
+export async function applyImprovementSpec(opts: ApplyOptions): Promise<ApplySpecResult> {
   const fwRoot = path.resolve(opts.frameworkRoot);
-  const specData = readImprovementSpec(fwRoot, opts.specId);
-  if (!specData) {
-    throw new Error(`Improvement spec '${opts.specId}' not found under improvements/.`);
+  if (!hasCommits(fwRoot)) {
+    throw new Error(`Cannot apply ${opts.specId}: ${fwRoot} is not a git repository with an initial commit.`);
   }
+  const spec = readImprovementSpec(fwRoot, opts.specId);
+  if (!spec) {
+    throw new Error(`Improvement spec '${opts.specId}' not found under improvements/ or on an evolve branch.`);
+  }
+  const { summary } = spec;
+  if (summary.status === "implemented" && !opts.continueLast) {
+    throw new Error(`${summary.id} is already implemented on '${summary.branch}'. Merge that branch, or add --continue to work on it further.`);
+  }
+  return withIdeaLock(fwRoot, summary.id, () => implementIdea(fwRoot, spec, opts));
+}
 
-  const { summary, content } = specData;
-  const branch = `sdd/evolve-${summary.id.toLowerCase()}-${slugify(summary.slug)}`;
-  const baseHead = runGit(["rev-parse", "HEAD"], fwRoot);
-  if (!baseHead.ok) {
-    throw new Error(`Cannot apply ${summary.id}: ${fwRoot} is not a git repository with an initial commit.`);
-  }
-  const baseSha = baseHead.stdout;
-  const baseBranch = runGit(["branch", "--show-current"], fwRoot).stdout || "main";
+async function implementIdea(
+  fwRoot: string,
+  { summary, content }: { summary: ImprovementSpecSummary; content: string },
+  opts: ApplyOptions,
+): Promise<ApplySpecResult> {
+  const branch = summary.branch ?? ideaBranch(summary.id, slugify(summary.slug));
+  const baseSha = git(["rev-parse", "HEAD"], fwRoot).stdout;
+  const baseBranch = git(["branch", "--show-current"], fwRoot).stdout || "main";
+  const attempt = startAttempt(fwRoot, branch, baseSha, {
+    continueLast: opts.continueLast,
+    proposal: { filePath: summary.filePath, content },
+    onEvent: opts.onEvent,
+  });
 
-  // Create isolated git worktree on a fresh branch
-  const wtRoot = fs.mkdtempSync(path.join(os.tmpdir(), `sdd-evolve-${summary.id.toLowerCase()}-`));
-  const branchExists = runGit(["rev-parse", "--verify", branch], fwRoot).ok;
-  const wtArgs = branchExists
-    ? ["worktree", "add", wtRoot, branch]
-    : ["worktree", "add", "-b", branch, wtRoot, baseSha];
-  const wtAdd = runGit(wtArgs, fwRoot);
-  if (!wtAdd.ok) {
-    fs.rmSync(wtRoot, { recursive: true, force: true });
-    throw new Error(`Failed to create isolated evolution worktree for ${branch}: ${wtAdd.stderr}`);
-  }
+  let keepFolder = false;
+  const setAside = (reason: string): string | undefined => {
+    try {
+      return attempt.setAside(reason) ?? undefined;
+    } catch (err) {
+      keepFolder = true;
+      opts.onEvent?.(`[EVOLVE] The unfinished work stays in ${attempt.dir}. ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
+    }
+  };
 
   const prevDepth = process.env.SDD_SELF_IMPROVE_DEPTH;
   process.env.SDD_SELF_IMPROVE_DEPTH = "1";
   try {
-    const implDriverId = opts.driver?.id ?? opts.driverId ?? "mock";
-    const implDriver = opts.driver ?? createDriver(implDriverId);
-    const revDriverId = opts.skepticDriver?.id ?? opts.skepticDriverId ?? implDriverId;
-    const revDriver = opts.skepticDriver ?? createDriver(revDriverId);
-    const settings = opts.settings ?? loadEvolveSettings(fwRoot);
-    const { timeoutMs } = settings;
-    const models = await pickModels(
-      settings,
-      [
-        { id: implDriver.id, lookUp: !opts.driver },
-        { id: revDriver.id, lookUp: !opts.skepticDriver },
-      ],
-      opts.onEvent,
-    );
-    const runId = `evolve-apply-${summary.id}-${Date.now()}`;
-    const isSubtractive = isSubtractiveChangeKind(summary.changeKind);
-    const verifyCmd =
-      opts.verificationCommand ??
-      resolveVerificationProfileCommand(summary.verificationProfile) ??
-      ["bash", "-lc", "bun run check:all && bun run secrets:check"];
-    const baselineEvalCount = countEvalCases(wtRoot);
-
-    // IMP-014: For subtractive specs (simplify/replace/deprecate), verify untouched baseline BEFORE editing
-    if (isSubtractive) {
-      opts.onEvent?.(`[EVOLVE] Running subtractive baseline verification (${verifyCmd.join(" ")}) before applying ${summary.id}...`);
-      const baseProc = Bun.spawnSync(verifyCmd, { cwd: wtRoot, stdout: "pipe", stderr: "pipe" });
-      if (baseProc.exitCode !== 0) {
-        const bOut = `${new TextDecoder().decode(baseProc.stdout)}\n${new TextDecoder().decode(baseProc.stderr)}`.trim();
-        return {
-          ok: false,
-          specId: summary.id,
-          branch,
-          guardrailCheck: { ok: true, violations: [] },
-          verificationPassed: false,
-          reviewerPassed: false,
-          summary: `Baseline verification failed before subtractive apply of ${summary.id}`,
-          error: bOut.slice(-1500),
-        };
+    let res: ApplySpecResult;
+    try {
+      res = await implementAndCheck(attempt, { summary, content }, branch, baseSha, opts);
+      if (!res.ok) return { ...res, attemptBranch: setAside([res.summary, res.error].filter(Boolean).join("\n\n")) };
+      // On this branch the idea is done; for everyone else it is once the branch is merged
+      const adopted = path.join(attempt.dir, "improvements/adopted", path.basename(summary.filePath));
+      const proposed = path.join(attempt.dir, summary.filePath);
+      if (fs.existsSync(proposed)) {
+        const text = fs.readFileSync(proposed, "utf8").replace(/^status:\s*.*$/m, "status: adopted");
+        fs.mkdirSync(path.dirname(adopted), { recursive: true });
+        fs.rmSync(proposed);
+        fs.writeFileSync(adopted, text);
       }
+      res.commitSha = attempt.commit(`feat(evolve): implement ${summary.id} (${summary.slug})`) ?? undefined;
+      attempt.accept();
+    } catch (err) {
+      setAside(err instanceof Error ? err.message : String(err));
+      throw err;
     }
 
-    opts.onEvent?.(`[EVOLVE] Implementing ${summary.id} in isolated worktree branch '${branch}' via ${implDriver.id}...`);
-    const implRes = await implDriver.dispatch({
-      runId,
-      role: "implementer",
-      stage: `evolve_apply:${summary.id}`,
-      model: models.get(implDriver.id)!.model,
-      modelChosen: true,
-      effort: models.get(implDriver.id)!.effort,
-      cwd: wtRoot,
-      workerPreamblePath: ".claude/worker.md",
-      pointers: [summary.filePath],
-      accessMode: "edit",
-      timeoutMs,
-      objective: `Implement SDD Forge improvement spec ${summary.id} (${summary.title}) cleanly with unit tests and documentation updates.
-Rules:
-- Zero external npm dependencies in framework core.
-- Do NOT delete or weaken existing tests, evals, secret scanner rules, or .sdd/constitution.md.
-- Full Spec:\n\n${content}`,
-    });
-
-    if (!implRes.ok) {
-      return {
-        ok: false,
-        specId: summary.id,
-        branch,
-        guardrailCheck: { ok: true, violations: [] },
-        verificationPassed: false,
-        reviewerPassed: false,
-        summary: implRes.summary,
-        error: implRes.error ?? `Implementer failed on ${summary.id}`,
-      };
-    }
-
-    // Anti-guardrail-weakening check BEFORE verification/commit
-    const guardrailCheck = checkAntiGuardrailWeakening(wtRoot, baseSha, {
-      allowGuardrailEdit: opts.allowGuardrailEdit,
-      baselineEvalCount,
-    });
-    if (!guardrailCheck.ok) {
-      return {
-        ok: false,
-        specId: summary.id,
-        branch,
-        guardrailCheck,
-        verificationPassed: false,
-        reviewerPassed: false,
-        summary: `Blocked by Anti-Guardrail-Weakening check`,
-        error: guardrailCheck.violations.join("; "),
-      };
-    }
-
-    // Cross-vendor read-only review inside worktree
-    opts.onEvent?.(`[EVOLVE] Running cross-vendor review of ${summary.id} via ${revDriver.id}...`);
-    const revRes = await revDriver.dispatch({
-      runId,
-      role: "stage_reviewer",
-      stage: `evolve_review:${summary.id}`,
-      model: models.get(revDriver.id)!.model,
-      modelChosen: true,
-      effort: models.get(revDriver.id)!.effort,
-      cwd: wtRoot,
-      workerPreamblePath: ".claude/worker.md",
-      pointers: [summary.filePath],
-      accessMode: "readonly",
-      expectStructuredVerdict: true,
-      timeoutMs,
-      objective: `Review the implementation of ${summary.id} (${summary.title}) on branch '${branch}'. Verify spec fidelity, zero external deps, test coverage, and zero guardrail weakening.`,
-    });
-    const blockingRevIssues = (revRes.issues ?? []).filter((i) => i.severity === "blocking");
-    const reviewerPassed = revRes.ok && blockingRevIssues.length === 0;
-    if (!reviewerPassed) {
-      return {
-        ok: false,
-        specId: summary.id,
-        branch,
-        guardrailCheck,
-        verificationPassed: false,
-        reviewerPassed: false,
-        summary: revRes.summary,
-        error: `Cross-vendor reviewer blocked ${summary.id}: ${blockingRevIssues.map((i) => i.description).join("; ") || revRes.error || revRes.summary}`,
-      };
-    }
-
-    // Run mechanical verification command (same fixed profile verified at baseline for subtractive specs)
-    opts.onEvent?.(`[EVOLVE] Running verification gate: ${verifyCmd.join(" ")}...`);
-    const vProc = Bun.spawnSync(verifyCmd, { cwd: wtRoot, stdout: "pipe", stderr: "pipe" });
-    const verificationPassed = vProc.exitCode === 0;
-    if (!verificationPassed) {
-      const vOut = `${new TextDecoder().decode(vProc.stdout)}\n${new TextDecoder().decode(vProc.stderr)}`.trim();
-      return {
-        ok: false,
-        specId: summary.id,
-        branch,
-        guardrailCheck,
-        verificationPassed: false,
-        reviewerPassed: true,
-        summary: `Verification gate failed for ${summary.id}`,
-        error: vOut.slice(-1500),
-      };
-    }
-
-    // Commit worktree changes onto isolated branch (never touches main!)
-    runGit(["add", "-A"], wtRoot);
-    const hasChanges = runGit(["status", "--porcelain"], wtRoot).stdout.length > 0;
-    let commitSha: string | undefined;
-    if (hasChanges) {
-      const commitRes = runGit(
-        ["commit", "-m", `feat(evolve): implement ${summary.id} (${summary.slug}) [draft]`],
-        wtRoot,
-      );
-      if (!commitRes.ok) {
-        return {
-          ok: false,
-          specId: summary.id,
-          branch,
-          guardrailCheck,
-          verificationPassed: true,
-          reviewerPassed: true,
-          summary: `Failed to commit branch ${branch}`,
-          error: commitRes.stderr,
-        };
-      }
-      commitSha = runGit(["rev-parse", "--short", "HEAD"], wtRoot).stdout;
-    }
-
-    // Record Draft PR (NEVER auto-merge!)
     const vcsProvider: VcsProviderId = opts.vcsProvider ?? "local-git";
-    let pr: PullRequestRecord | undefined;
-    if (vcsProvider !== "disabled") {
+    const done = `Implemented ${summary.id} on branch '${branch}'${res.commitSha ? ` (@${res.commitSha})` : ""}`;
+    if (vcsProvider === "disabled") return { ...res, summary: `${done}. Review and merge it.` };
+    try {
       const vcs =
         opts.vcsAdapter ??
         createVcsAdapter({
           provider: vcsProvider,
           base_branch: baseBranch,
+          branch_prefix: "sdd/",
           auto_merge_on_approve: false,
           prs_dir: ".sdd/prs",
         });
-      // For local-git, write a clean Draft PR record without switching the caller's checkout branch!
-      if (vcs.id === "local-git" && !opts.vcsAdapter) {
-        const prsDir = path.join(fwRoot, ".sdd/prs");
-        fs.mkdirSync(prsDir, { recursive: true });
-        const existingNums = fs
-          .readdirSync(prsDir)
-          .map((f) => f.match(/^PR-(\d+)\.yaml$/i))
-          .filter(Boolean)
-          .map((m) => Number(m![1]));
-        const nextNum = existingNums.length > 0 ? Math.max(...existingNums) + 1 : 1;
-        const prId = `PR-${nextNum}`;
-        pr = {
-          id: prId,
-          provider: "local-git",
-          initiative_id: summary.id,
-          title: `[DRAFT] ${summary.id}: ${summary.title}`,
-          branch,
-          base_branch: baseBranch,
-          status: "open",
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-          url: `.sdd/prs/${prId}.md`,
-          commits: commitSha ? [commitSha] : [],
-          comments: [
-            {
-              timestamp: new Date().toISOString(),
-              author: `evolve:arena`,
-              role: "stage_reviewer",
-              stage: `evolve:${summary.id}`,
-              verdict: "PASS",
-              body: `Spec: ${summary.filePath} | Arena Score: ${summary.arenaScore}/25 | Anti-guardrail check: PASS | Verification: PASS | Human review & merge required.`,
-            },
-          ],
-          approvals: [],
-        };
-        fs.writeFileSync(path.join(prsDir, `${prId}.yaml`), Bun.YAML.stringify(pr, null, 2), "utf8");
-        fs.writeFileSync(
-          path.join(prsDir, `${prId}.md`),
-          `# ${prId}: [DRAFT] ${summary.id} — ${summary.title}\n\n- **Status:** \`open\` (Draft PR — human merge required; never auto-merged)\n- **Branch:** \`${branch}\` -> \`${baseBranch}\`\n- **Spec:** \`${summary.filePath}\`\n- **Arena Score:** ${summary.arenaScore}/25\n- **Commit:** \`${commitSha ?? "no-diff"}\`\n- **Verification:** PASS (\`${verifyCmd.join(" ")}\`)\n- **Anti-Guardrail-Weakening Guard:** PASS\n`,
-          "utf8",
-        );
-      } else {
-        pr = vcs.ensureChangePr({
-          rootDir: wtRoot,
-          initiativeId: summary.id,
-          title: `[DRAFT] ${summary.id}: ${summary.title}`,
+      const pr = vcs.ensureChangePr({
+        rootDir: attempt.dir,
+        initiativeId: branch.slice("sdd/".length), // The adapter puts the prefix back: the request must come from this branch
+        title: `[DRAFT] ${summary.id}: ${summary.title}`,
+      });
+      if (pr) {
+        vcs.postComment({
+          rootDir: attempt.dir,
+          pr,
+          comment: {
+            author: "evolve",
+            role: "stage_reviewer",
+            stage: `evolve:${summary.id}`,
+            verdict: "PASS",
+            body: `Arena score ${summary.arenaScore}/25. Guardrail check, review and verification passed. A person reviews and merges this.`,
+          },
         });
+        vcs.commitStage({ rootDir: attempt.dir, pr, stage: "evolve", message: `record ${pr.id}` });
       }
+      return { ...res, pr: pr ?? undefined, summary: `${done} and opened ${pr?.id ?? "no pull request"}. Review and merge it.` };
+    } catch (err) {
+      return {
+        ...res,
+        ok: false,
+        summary: done,
+        error: `${done}, but the pull request could not be opened: ${err instanceof Error ? err.message : String(err)}`,
+      };
     }
-
-    return {
-      ok: true,
-      specId: summary.id,
-      branch,
-      commitSha,
-      pr,
-      guardrailCheck,
-      verificationPassed: true,
-      reviewerPassed: true,
-      summary: `Implemented ${summary.id} on isolated branch '${branch}'${commitSha ? ` (@${commitSha})` : ""} and opened Draft PR ${pr?.id ?? "(disabled)"} for human review.`,
-    };
   } finally {
     if (prevDepth === undefined) delete process.env.SDD_SELF_IMPROVE_DEPTH;
     else process.env.SDD_SELF_IMPROVE_DEPTH = prevDepth;
-    runGit(["worktree", "remove", "--force", wtRoot], fwRoot);
-    if (fs.existsSync(wtRoot)) fs.rmSync(wtRoot, { recursive: true, force: true });
-    runGit(["worktree", "prune"], fwRoot);
+    if (!keepFolder) attempt.remove();
+  }
+}
+
+/** Implementer, guardrail check, review and verification inside the attempt's folder. Commits nothing. */
+async function implementAndCheck(
+  attempt: Attempt,
+  { summary, content }: { summary: ImprovementSpecSummary; content: string },
+  branch: string,
+  baseSha: string,
+  opts: ApplyOptions,
+): Promise<ApplySpecResult> {
+  const result = (over: Partial<ApplySpecResult>): ApplySpecResult => ({
+    ok: false,
+    specId: summary.id,
+    branch,
+    guardrailCheck: { ok: true, violations: [] },
+    verificationPassed: false,
+    reviewerPassed: false,
+    summary: "",
+    ...over,
+  });
+  const cwd = attempt.dir;
+  const implDriver = opts.driver ?? createDriver(opts.driverId ?? "mock");
+  const revDriver = opts.skepticDriver ?? createDriver(opts.skepticDriverId ?? implDriver.id);
+  const settings = opts.settings ?? loadEvolveSettings(path.resolve(opts.frameworkRoot));
+  const { timeoutMs } = settings;
+  const models = await pickModels(
+    settings,
+    [
+      { id: implDriver.id, lookUp: !opts.driver },
+      { id: revDriver.id, lookUp: !opts.skepticDriver },
+    ],
+    opts.onEvent,
+  );
+  const runId = `evolve-apply-${summary.id}-${Date.now()}`;
+  const verifyCmd =
+    opts.verificationCommand ??
+    resolveVerificationProfileCommand(summary.verificationProfile) ??
+    ["bash", "-lc", "bun run check:all && bun run secrets:check"];
+  const verify = () => {
+    const proc = Bun.spawnSync(verifyCmd, { cwd, stdout: "pipe", stderr: "pipe" });
+    return { ok: proc.exitCode === 0, output: `${proc.stdout}\n${proc.stderr}`.trim().slice(-1500) };
+  };
+  const baselineEvalCount = countEvalCases(cwd);
+
+  // IMP-014: For subtractive specs (simplify/replace/deprecate), verify untouched baseline BEFORE editing
+  if (isSubtractiveChangeKind(summary.changeKind) && !attempt.earlierReason) {
+    opts.onEvent?.(`[EVOLVE] Checking that everything passes before ${summary.id} is applied (${verifyCmd.join(" ")})...`);
+    const baseline = verify();
+    if (!baseline.ok) {
+      return result({ summary: `Baseline verification failed before subtractive apply of ${summary.id}`, error: baseline.output });
+    }
+  }
+
+  opts.onEvent?.(`[EVOLVE] Implementing ${summary.id} for branch '${branch}' via ${implDriver.id}...`);
+  const implRes = await implDriver.dispatch({
+    runId,
+    role: "implementer",
+    stage: `evolve_apply:${summary.id}`,
+    model: models.get(implDriver.id)!.model,
+    modelChosen: true,
+    effort: models.get(implDriver.id)!.effort,
+    cwd,
+    workerPreamblePath: EVOLVE_WORKER_GUIDE,
+    pointers: [summary.filePath],
+    accessMode: "edit",
+    timeoutMs,
+    objective: `Implement SDD Forge improvement spec ${summary.id} (${summary.title}) cleanly with unit tests and documentation updates.
+Rules:
+- Work only inside the current folder. It is a separate Git worktree; other agents work in other folders of this repository.
+- Do not commit, switch branches or push. Leave your changes uncommitted.
+- Zero external npm dependencies in framework core.
+- Do NOT delete or weaken existing tests, evals, secret scanner rules, or .sdd/constitution.md.
+${attempt.earlierReason ? `- An earlier attempt is already in this folder. Continue from it. It did not pass because:\n${attempt.earlierReason}\n` : ""}- Full Spec:\n\n${content}`,
+  });
+  if (!implRes.ok) {
+    return result({ summary: implRes.summary, error: implRes.error ?? `Implementer failed on ${summary.id}` });
+  }
+  if (!attempt.earlierReason && !attempt.hasWork()) {
+    return result({ summary: `The implementer changed nothing for ${summary.id}`, error: implRes.summary });
+  }
+
+  git(["add", "-A", "--intent-to-add"], cwd); // New files show up in the diffs below
+  const guardrailCheck = checkAntiGuardrailWeakening(cwd, baseSha, {
+    allowGuardrailEdit: opts.allowGuardrailEdit,
+    baselineEvalCount,
+  });
+  if (!guardrailCheck.ok) {
+    return result({ guardrailCheck, summary: `Blocked by Anti-Guardrail-Weakening check`, error: guardrailCheck.violations.join("; ") });
+  }
+
+  opts.onEvent?.(`[EVOLVE] Running cross-vendor review of ${summary.id} via ${revDriver.id}...`);
+  const diff = git(["diff", baseSha, "--", ".", ":(exclude)improvements"], cwd).stdout;
+  const revRes = await revDriver.dispatch({
+    runId,
+    role: "stage_reviewer",
+    stage: `evolve_review:${summary.id}`,
+    model: models.get(revDriver.id)!.model,
+    modelChosen: true,
+    effort: models.get(revDriver.id)!.effort,
+    cwd,
+    workerPreamblePath: EVOLVE_WORKER_GUIDE,
+    pointers: [summary.filePath],
+    // A read-only Claude has no shell to ask Git with
+    inlineContext: [
+      { label: "Changed files", content: git(["diff", "--stat=160", baseSha, "--", ".", ":(exclude)improvements"], cwd).stdout },
+      {
+        label: diff.length > MAX_REVIEW_DIFF_CHARS ? "Diff (cut off; read the changed files for the rest)" : "Diff",
+        content: diff.slice(0, MAX_REVIEW_DIFF_CHARS),
+      },
+    ],
+    accessMode: "readonly",
+    expectStructuredVerdict: true,
+    timeoutMs,
+    objective: `Review the implementation of ${summary.id} (${summary.title}). Verify spec fidelity, zero external deps, test coverage, and zero guardrail weakening.`,
+  });
+  const blockingRevIssues = (revRes.issues ?? []).filter((i) => i.severity === "blocking");
+  if (!revRes.ok || blockingRevIssues.length > 0) {
+    return result({
+      guardrailCheck,
+      summary: revRes.summary,
+      error: `Cross-vendor reviewer blocked ${summary.id}: ${blockingRevIssues.map((i) => i.description).join("; ") || revRes.error || revRes.summary}`,
+    });
+  }
+
+  opts.onEvent?.(`[EVOLVE] Running verification gate: ${verifyCmd.join(" ")}...`);
+  const verification = verify();
+  if (!verification.ok) {
+    return result({ guardrailCheck, reviewerPassed: true, summary: `Verification gate failed for ${summary.id}`, error: verification.output });
+  }
+  return result({ ok: true, guardrailCheck, reviewerPassed: true, verificationPassed: true });
+}
+
+type ArenaResult = Awaited<ReturnType<typeof runAdversarialArena>>;
+
+/**
+ * Runs the arena on a snapshot of the last commit and saves what came out on branches: one per winning idea, with the
+ * brief, the arena log and the proposal, or one with the log when nothing won. The person's checkout stays as it is.
+ * Without Git there is nothing to isolate with, so the files go straight to `improvements/`.
+ */
+async function runArenaOnBranches(opts: {
+  fwRoot: string;
+  flow: "external-scout" | "post-run";
+  /** Continue from an earlier run or idea, so the agents see its files. */
+  from?: string;
+  briefs?: Array<{ fileName: string; content: string }>;
+  arena: (frameworkRoot: string) => Promise<ArenaResult>;
+  skepticDriverId: FactoryDriverId;
+  advocateDriverId: FactoryDriverId;
+  sourceFingerprints?: string[];
+  onEvent?: (msg: string) => void;
+}): Promise<{ arena: ArenaResult; winners: EvolutionRunResult["winners"]; runBranch?: string }> {
+  const { fwRoot, flow } = opts;
+  const taken = listImprovementSpecs(fwRoot).map((s) => s.id);
+  const ideas = (arena: ArenaResult) =>
+    arena.winners.map((scored) => {
+      const id = newImprovementId(taken);
+      taken.push(id);
+      const slug = slugify(scored.pitch.slug || scored.pitch.title);
+      const write = (root: string) =>
+        writeImprovementSpecFile(root, id, flow, scored, scored.pitch.proposed_by ?? opts.advocateDriverId, opts.skepticDriverId, {
+          sourceFingerprints: opts.sourceFingerprints,
+        });
+      return { id, slug, title: scored.pitch.title, totalScore: scored.totalScore, write };
+    });
+
+  if (!hasCommits(fwRoot)) {
+    if (opts.from) throw new Error(`--from needs a Git repository.`);
+    const arena = await opts.arena(fwRoot);
+    return { arena, winners: ideas(arena).map(({ write, ...idea }) => ({ ...idea, specPath: write(fwRoot) })) };
+  }
+
+  const from = opts.from ? findEvolveBranch(fwRoot, opts.from) : null;
+  if (opts.from && !from) throw new Error(`No evolve branch for '${opts.from}'. See \`evolve list\`.`);
+  const left = uncommittedFiles(fwRoot);
+  if (left.length > 0) {
+    opts.onEvent?.(`[EVOLVE] Agents work from your last commit. Not included: ${left.length} uncommitted file(s), such as ${left[0]}.`);
+  }
+
+  const snapshot = openSnapshot(fwRoot, from ?? undefined);
+  let keepFolder = false;
+  try {
+    const arena = await opts.arena(snapshot.dir);
+    if (arena.scored.length === 0) return { arena: { ...arena, arenaLogPath: "" }, winners: [] };
+
+    const put = (rel: string, text: string) => {
+      fs.mkdirSync(path.dirname(path.join(snapshot.dir, rel)), { recursive: true });
+      fs.writeFileSync(path.join(snapshot.dir, rel), text);
+    };
+    keepFolder = true; // Until everything is saved: this run has already been paid for
+    const log = fs.readFileSync(path.join(snapshot.dir, arena.arenaLogPath), "utf8");
+    const winners = ideas(arena).map(({ write, ...idea }) => {
+      const branch = ideaBranch(idea.id, idea.slug);
+      snapshot.startBranch(branch, snapshot.at);
+      put(arena.arenaLogPath, log);
+      for (const brief of opts.briefs ?? []) {
+        fs.rmSync(path.join(snapshot.dir, "improvements/inbox", brief.fileName), { force: true });
+        put(`improvements/inbox/archive/${brief.fileName}`, brief.content);
+      }
+      const specPath = write(snapshot.dir);
+      snapshot.commit(`docs(evolve): propose ${idea.id} (${idea.slug})`);
+      return { ...idea, specPath, branch };
+    });
+    let unsuccessful: string | undefined;
+    if (winners.length === 0) {
+      unsuccessful = branchForRun(newRunId());
+      snapshot.startBranch(unsuccessful, snapshot.at);
+      put(arena.arenaLogPath, log);
+      for (const brief of opts.briefs ?? []) put(`improvements/inbox/${brief.fileName}`, brief.content);
+      snapshot.commit("docs(evolve): arena run without a winner");
+    }
+    keepFolder = false;
+    return { arena, winners, runBranch: unsuccessful };
+  } catch (err) {
+    if (keepFolder) opts.onEvent?.(`[EVOLVE] The results could not be saved on a branch. They stay in ${snapshot.dir}.`);
+    throw err;
+  } finally {
+    if (!keepFolder) snapshot.remove();
   }
 }
 
@@ -1732,6 +1848,8 @@ export async function runEvolutionScout(opts: {
   minScore?: number;
   maxProposals?: number;
   settings?: EvolveSettings;
+  /** Continue from an earlier run or idea (`IMP-7f3a9c2`, a run id or a branch), so the agents see its files. */
+  from?: string;
   applyTop?: boolean;
   vcsProvider?: VcsProviderId;
   verificationCommand?: string[];
@@ -1748,19 +1866,38 @@ export async function runEvolutionScout(opts: {
   const advocateDriverId = advocateDriverIds[0];
   const skepticDriverId = opts.skepticDriver?.id ?? opts.skepticDriverId ?? advocateDriverId;
 
+  const settings = opts.settings ?? loadEvolveSettings(fwRoot); // The person's own settings, committed or not
+  const claims = hasCommits(fwRoot) ? await claimBriefs(fwRoot, listInboxItems(fwRoot).map((i) => i.filename)) : null;
+  try {
+    for (const [file, reason] of claims?.skipped ?? []) opts.onEvent?.(`[EVOLVE] Skipping the brief ${file}: ${reason}.`);
+    return await scoutUnclaimed(fwRoot, { ...opts, settings }, advocateDriverIds, skepticDriverId, claims?.skipped);
+  } finally {
+    claims?.release();
+  }
+}
+
+async function scoutUnclaimed(
+  fwRoot: string,
+  opts: Parameters<typeof runEvolutionScout>[0] & { settings: EvolveSettings },
+  advocateDriverIds: FactoryDriverId[],
+  skepticDriverId: FactoryDriverId,
+  skipBriefs?: ReadonlyMap<string, string>,
+): Promise<EvolutionRunResult> {
+  const advocateDriverId = advocateDriverIds[0];
   opts.onEvent?.(`[EVOLVE] Gathering curated sources (${opts.sourcesPath ?? "improvements/sources.yaml"}) & improvements/inbox/...`);
   const external = await gatherExternalEvidence(fwRoot, {
     sourcesPath: opts.sourcesPath,
     offline: opts.offline,
     web: opts.web,
+    skipBriefs,
   });
 
-  const evidenceLines = [
+  const evidenceLines = (root: string) => [
     `## Flow 1 External Evidence`,
     `- Mode: ${opts.critique ? "SUBTRACTIVE CRITIQUE (simplify / replace / deprecate obsolete scaffolding or outdated skills)" : "INNOVATION SCOUT"}`,
     `- Live Web Search Requested: ${external.webSearchRequested ? "YES (search current agentic engineering best practices, poteto/noodle, Anthropic/OpenAI/DeepMind posts)" : "NO (use curated sources & inbox only)"}`,
     ``,
-    ...(opts.critique ? [formatCritiqueDossierMarkdown(buildCritiqueDossier(fwRoot)), ``] : []),
+    ...(opts.critique ? [formatCritiqueDossierMarkdown(buildCritiqueDossier(root)), ``] : []),
     `### Inbox Drops (${external.inboxItems.length})`,
     ...external.inboxItems.map((i) => `#### ${i.file}\n${i.content}`),
     ``,
@@ -1768,43 +1905,36 @@ export async function runEvolutionScout(opts: {
     ...external.sourceDigests.map((s) => `#### ${s.id} (${s.ref}) — Focus: ${s.focus}\n${s.excerpt}`),
   ];
 
-  const arena = await runAdversarialArena({
-    frameworkRoot: fwRoot,
+  const { arena, winners, runBranch } = await runArenaOnBranches({
+    fwRoot,
     flow: "external-scout",
-    evidenceContext: evidenceLines.join("\n"),
+    from: opts.from,
+    briefs: external.inboxItems.map(({ file }) => ({
+      fileName: path.posix.basename(file),
+      content: fs.readFileSync(path.join(fwRoot, file), "utf8"),
+    })),
     advocateDriverId,
-    advocateDriverIds,
     skepticDriverId,
-    advocateDriver: opts.advocateDriver,
-    skepticDriver: opts.skepticDriver,
-    mockHandler: opts.mockHandler,
-    minScore: opts.minScore ?? 19,
-    maxProposals: opts.maxProposals ?? 2,
-    settings: opts.settings,
-    allowWebSearch: Boolean(opts.web),
-    critique: Boolean(opts.critique),
     onEvent: opts.onEvent,
+    arena: (frameworkRoot) =>
+      runAdversarialArena({
+        frameworkRoot,
+        flow: "external-scout",
+        evidenceContext: evidenceLines(frameworkRoot).join("\n"),
+        advocateDriverId,
+        advocateDriverIds,
+        skepticDriverId,
+        advocateDriver: opts.advocateDriver,
+        skepticDriver: opts.skepticDriver,
+        mockHandler: opts.mockHandler,
+        minScore: opts.minScore ?? 19,
+        maxProposals: opts.maxProposals ?? 2,
+        settings: opts.settings,
+        allowWebSearch: Boolean(opts.web),
+        critique: Boolean(opts.critique),
+        onEvent: opts.onEvent,
+      }),
   });
-
-  const winners: EvolutionRunResult["winners"] = [];
-  for (const w of arena.winners) {
-    const id = nextImprovementId(fwRoot);
-    const specPath = writeImprovementSpecFile(
-      fwRoot,
-      id,
-      "external-scout",
-      w,
-      w.pitch.proposed_by ?? advocateDriverId,
-      skepticDriverId,
-    );
-    winners.push({
-      id,
-      slug: slugify(w.pitch.slug || w.pitch.title),
-      title: w.pitch.title,
-      totalScore: w.totalScore,
-      specPath,
-    });
-  }
 
   let draftPr: EvolutionRunResult["draftPr"];
   if (opts.applyTop && winners.length > 0) {
@@ -1860,7 +1990,8 @@ export async function runEvolutionScout(opts: {
       totalScore: r.totalScore,
       reasons: r.rejectReasons,
     })),
-    arenaLogPath: arena.arenaLogPath,
+    arenaLogPath: arena.arenaLogPath || undefined,
+    runBranch,
     usage: arena.usage,
     draftPr,
   };
@@ -1951,35 +2082,29 @@ export async function runPostRunSelfImprove(opts: {
     `CRITICAL CLASSIFICATION RULE: Separate one-off Data Product bugs (scope="product_bug") from systemic SDD Forge Harness/Loop/Graph framework improvements (scope="framework"). Only systemic framework improvements may pass.`,
   ].join("\n");
 
-  const arena = await runAdversarialArena({
-    frameworkRoot: fwRoot,
+  const { arena, winners, runBranch } = await runArenaOnBranches({
+    fwRoot,
     flow: "post-run",
-    evidenceContext: telemetryContext,
     advocateDriverId,
     skepticDriverId,
-    advocateDriver: opts.advocateDriver,
-    skepticDriver: opts.skepticDriver,
-    mockHandler: opts.mockHandler,
-    minScore: cfg.min_arena_score ?? 19,
-    maxProposals: cfg.max_proposals_per_run ?? 2,
-    settings: opts.settings,
+    sourceFingerprints: friction.sourceFingerprints,
     onEvent: opts.onEvent,
+    arena: (frameworkRoot) =>
+      runAdversarialArena({
+        frameworkRoot,
+        flow: "post-run",
+        evidenceContext: telemetryContext,
+        advocateDriverId,
+        skepticDriverId,
+        advocateDriver: opts.advocateDriver,
+        skepticDriver: opts.skepticDriver,
+        mockHandler: opts.mockHandler,
+        minScore: cfg.min_arena_score ?? 19,
+        maxProposals: cfg.max_proposals_per_run ?? 2,
+        settings: opts.settings ?? loadEvolveSettings(fwRoot),
+        onEvent: opts.onEvent,
+      }),
   });
-
-  const winners: EvolutionRunResult["winners"] = [];
-  for (const w of arena.winners) {
-    const id = nextImprovementId(fwRoot);
-    const specPath = writeImprovementSpecFile(fwRoot, id, "post-run", w, advocateDriverId, skepticDriverId, {
-      sourceFingerprints: friction.sourceFingerprints,
-    });
-    winners.push({
-      id,
-      slug: slugify(w.pitch.slug || w.pitch.title),
-      title: w.pitch.title,
-      totalScore: w.totalScore,
-      specPath,
-    });
-  }
 
   let draftPr: EvolutionRunResult["draftPr"];
   const shouldApply = opts.apply ?? cfg.mode === "draft-pr";
@@ -2020,7 +2145,8 @@ export async function runPostRunSelfImprove(opts: {
       totalScore: r.totalScore,
       reasons: r.rejectReasons,
     })),
-    arenaLogPath: arena.arenaLogPath,
+    arenaLogPath: arena.arenaLogPath || undefined,
+    runBranch,
     usage: arena.usage,
     draftPr,
   };

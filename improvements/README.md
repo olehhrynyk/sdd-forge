@@ -2,7 +2,7 @@
 
 This directory is SDD Forge's **curated, individually downloadable improvement spec library** powered by [src/evolve.ts](../src/evolve.ts).
 
-Anyone using SDD Forge can browse `proposals/` or `adopted/` and **cherry-pick/download individual specs** (`IMP-XXX-<slug>.md`) without taking everything—or run the two opt-in self-improvement pipelines below.
+Anyone using SDD Forge can browse `proposals/` or `adopted/` and **cherry-pick/download individual specs** (`IMP-<id>-<slug>.md`) without taking everything—or run the two opt-in self-improvement pipelines below.
 
 ---
 
@@ -33,13 +33,13 @@ flowchart TD
         A1 --> A2 --> A3
     end
 
-    A3 -- "Below bar / Vetoed" --> LOG["Logged in `arena-runs/`\n(not promoted)"]
-    A3 -- "Winner (>= 19/25)" --> SPEC["Standalone Downloadable Spec\n`improvements/proposals/IMP-XXX-slug.md`"]
+    A3 -- "Below bar / Vetoed" --> LOG["Log kept on branch\n`sdd/evolve-run-<run id>`"]
+    A3 -- "Winner (>= 19/25)" --> SPEC["Spec, log and brief on the idea's own branch\n`sdd/evolve-imp-<id>-slug`"]
 
-    SPEC -->|"User runs `evolve apply IMP-XXX`\n(or Flow 2 `mode: draft-pr`)"| EXEC
+    SPEC -->|"User runs `evolve apply IMP-<id>`\n(or Flow 2 `mode: draft-pr`)"| EXEC
 
     subgraph EXEC["Isolated Self-Edit Pipeline (Never Touches main)"]
-        W1["Isolated Git Worktree\n`sdd/evolve-imp-xxx-slug`"]
+        W1["Isolated Git Worktree\nof the same branch"]
         W2["Implementer Driver\nCode + Unit Tests + Docs\n(`SDD_SELF_IMPROVE_DEPTH=1`)"]
         W3["Verification Gate\nAnti-Guardrail-Weakening Check\n+ Cross-Vendor Review\n+ `bun run check:all && secrets:check`"]
         W4["Open Draft PR\n(local-git / GitHub / GitLab)\nHUMAN MERGES ONLY"]
@@ -55,8 +55,9 @@ flowchart TD
 |---|---|
 | [`sources.yaml`](./sources.yaml) | Curated external GitHub repos, engineering blogs, and references scanned during Flow 1. |
 | [`evolve.yaml`](./evolve.yaml) | Model, effort and time limit for each driver. Uses the newest Opus, Astra and Neon by default; check with `bun run evolve models`. |
+| [`worker.md`](./worker.md) | Rules for every agent that evolve starts. |
 | [`inbox/`](./inbox/) | Drop X thread notes, article links, or Markdown excerpts here to include them in the next `evolve scout` run. |
-| [`proposals/`](./proposals/) | **Standalone downloadable winning specs (`IMP-XXX-<slug>.md`)** ready for human review and selective apply. |
+| [`proposals/`](./proposals/) | **Winning specs (`IMP-<id>-<slug>.md`)** ready for review. Each is on its own branch until you merge it; `bun run evolve list` finds them all. |
 | [`adopted/`](./adopted/) | Implemented & merged specs (automatically read into the Codebase Inventory so the Arena never re-proposes shipped work). |
 | [`rejected/`](./rejected/) | Specs rejected by you with rationale (`rejected_reason`), so future Arena runs skip them. |
 | [`arena-runs/`](./arena-runs/) | Full JSON audit logs of every Advocate pitch, Skeptic critique, veto, and 5-axis rubric score. |
@@ -99,33 +100,33 @@ bun run evolve scout -- --offline --driver claude-cli --skeptic-driver codex-cli
 
 > **Live Web & X.com Coverage Note:** X gates full post/thread reading behind authentication and paid APIs, so free CLI web search (`claude-cli` `WebSearch`, `antigravity-cli` `search_web`, `codex-cli` `--search`) will not reliably scrape full X threads. In live tests, **`codex-cli` (`--search`)** is the strongest `--web` Advocate for deep engineering blogs, docs, and changelogs; for X-only threads, **`evolve inbox add`** gives the Arena 100% of the thread text at `$0` API cost while curated `github_releases` and `rss` feeds in `improvements/sources.yaml` automatically track where AI builders ship their ideas.
 
-Each surviving winner (`>= 19/25` with zero Skeptic veto) is saved as a standalone spec under `improvements/proposals/IMP-XXX-<slug>.md`.
+Each surviving winner (`>= 19/25` with zero Skeptic veto) is saved as a standalone spec, `improvements/proposals/IMP-<id>-<slug>.md`, on its own branch. [How the branches work](../docs/guides/self-improvement-arena.md#every-run-has-its-own-branch).
 
 ### Step 2 — Browse, Inspect, or Download Individual Specs
 ```bash
 bun run evolve list          # Lists [PROPOSALS], [ADOPTED], [REJECTED] with Arena scores
-bun run evolve show IMP-001  # Prints full spec: problem, Arena scorecard, design, tests, doc plan
+bun run evolve show IMP-7f3a9c2  # Prints full spec: problem, Arena scorecard, design, tests, doc plan
 ```
 
-Every `IMP-XXX-<slug>.md` file is self-contained (metadata, evidence, Advocate vs. Skeptic scorecard, target files/seams, acceptance criteria, test plan, doc updates), so you or external users can download individual specs cleanly.
+Every `IMP-<id>-<slug>.md` file is self-contained (metadata, evidence, Advocate vs. Skeptic scorecard, target files/seams, acceptance criteria, test plan, doc updates), so you or external users can download individual specs cleanly.
 
 ### Step 3 — Selectively Apply or Reject
 
-- **Implement a chosen spec in an isolated worktree -> Draft PR:**
+- **Implement a chosen spec on its branch -> pull request:**
   ```bash
-  bun run evolve apply IMP-001 -- --driver claude-cli --skeptic-driver codex-cli
-  # Optional GitHub/GitLab Draft PR instead of local-git:
-  bun run evolve apply IMP-001 -- --driver claude-cli --skeptic-driver codex-cli --vcs github
+  bun run evolve apply IMP-7f3a9c2 -- --driver claude-cli --skeptic-driver codex-cli
+  # A request on GitHub/GitLab instead of only locally:
+  bun run evolve apply IMP-7f3a9c2 -- --driver claude-cli --skeptic-driver codex-cli --vcs github
   ```
-  SDD Forge creates an isolated git worktree (`sdd/evolve-imp-001-<slug>`), implements the spec + unit tests + docs, runs the Anti-Guardrail-Weakening check + cross-vendor review + `bun run check:all && bun run secrets:check`, commits on the isolated branch, and opens a **Draft PR** for you to review and merge. Your working copy and `main` are never modified directly.
+  SDD Forge implements the spec with tests and docs in a separate worktree, runs the Anti-Guardrail-Weakening check, a review by another vendor's model and `bun run check:all && bun run secrets:check`, and opens a request from the idea's branch for you to review and merge. Work that does not pass is kept on `...-attempt-<n>`; continue it with `--continue`.
 
 - **Reject a proposal (so the Arena remembers):**
   ```bash
-  bun run evolve reject IMP-002 -- --reason "Already solved by existing PreToolUse hook"
+  bun run evolve reject IMP-7f3a9c2 -- --reason "Already solved by existing PreToolUse hook"
   ```
   Moves the spec to `improvements/rejected/` with your rationale.
 
-- **Defer for later:** Leave the spec in `improvements/proposals/` until needed.
+- **Defer for later:** Leave the branch until needed.
 
 ---
 
@@ -172,7 +173,7 @@ Every candidate is scored `0–5` across 5 axes by both Advocate and Skeptic, th
 ---
 
 ## Hard Safety Invariants
-1. **Human Merge Only:** Self-improvements always run in an isolated worktree (`sdd/evolve-imp-xxx-*`) and stop at a **Draft PR**—never auto-merged to `main`.
+1. **Human Merge Only:** Self-improvements always run in an isolated worktree on their own branch (`sdd/evolve-imp-*`) and stop at a **pull request**—never auto-merged to `main`.
 2. **Hard Anti-Recursion Guard (`SDD_SELF_IMPROVE_DEPTH=1`):** Flow 2 can never recursively trigger another self-improvement run on itself.
 3. **Anti-Guardrail-Weakening Guard (`checkAntiGuardrailWeakening`):** Mechanically blocks any self-edit that deletes existing `tests/*.test.ts` files, removes `evals/` cases, or weakens `src/secret-scanner.ts` / `.sdd/constitution.md`.
 4. **`$0.00` Healthy-Run Exit:** Clean Factory runs skip Flow 2 with zero LLM calls.

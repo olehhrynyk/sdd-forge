@@ -13,9 +13,25 @@ Every improvement candidate — whether scouted from external sources or mined f
 3. **Role 3 — Deterministic Rubric Judge (`0–25` points):**
    - Weighted **40% Advocate / 60% Skeptic** across 5 axes (`real_impact`, `novelty_vs_codebase`, `simplicity_fit`, `pillar_alignment`, `evidence_strength`).
    - Must clear **>= 19 / 25**, **novelty >= 3**, **pillar alignment >= 3**, and **no Skeptic veto**.
-   - Winners become standalone downloadable Markdown specs under `improvements/proposals/IMP-XXX-<slug>.md`. Full transcripts and scores are logged under `improvements/arena-runs/`.
+   - Each winner becomes a Markdown spec, `improvements/proposals/IMP-<id>-<slug>.md`, on its own Git branch. The full transcript and the scores are next to it in `improvements/arena-runs/`.
 
 ---
+
+### Every run has its own branch
+
+You can start several runs at once, also while you or other agents work in the same repository. No run writes to your checkout.
+
+| Branch | What it holds |
+|---|---|
+| `sdd/evolve-imp-<id>-<slug>` | One idea from start to finish: the brief, the arena log and the proposal, and after `evolve apply` the code. The pull request comes from here |
+| `sdd/evolve-imp-<id>-<slug>-attempt-<n>` | Work that did not pass a check, or that was interrupted |
+| `sdd/evolve-run-<run id>` | The arena log of a run in which nothing won |
+
+- **Agents see your last commit, not your uncommitted changes.** A run tells you what it leaves out. Your inbox, `evolve.yaml` and `sources.yaml` are always read as they are in your checkout.
+- **Each brief is handled once.** A run skips a brief that another run is working on, or that already has a proposal on a branch. Delete that branch to ask again.
+- **`evolve list` shows the ideas of all branches,** also those of your team after a `git fetch`. New runs are told about them, so nobody proposes the same thing twice.
+- **An id like `IMP-7f3a9c2` is random.** Two people on two branches cannot agree on a next number. Specs from before keep theirs (`IMP-000` to `IMP-024`). A brief gets its id from its content.
+- **A folder is not a wall.** Agents that propose, criticize or review cannot write files (Claude Code and Codex). The one that implements works in the branch's folder, but nothing on your machine stops its shell from leaving it.
 
 ### Which models run
 
@@ -65,7 +81,7 @@ cat notes.md | bun run evolve -- inbox add --title "Deep dive brief" --url "http
 
 # List or archive inbox items
 bun run evolve inbox list
-bun run evolve -- inbox archive 003
+bun run evolve -- inbox archive 7f3a9c2
 ```
 
 ### Step B — Curate Ongoing Sources (`improvements/sources.yaml`)
@@ -75,6 +91,9 @@ Add GitHub repos, GitHub Release Atom feeds (e.g., `anthropics/claude-code`, `op
 ### Step C — Run the Cross-Vendor Arena
 
 ```bash
+# Build on an earlier run or idea: its files are there for the agents to read
+bun run evolve scout -- --offline --from 20261222-2139-9f3a
+
 # Focused offline analysis of improvements/inbox/ + cached feeds (recommended for targeted repo evaluations)
 bun run evolve scout -- --offline --driver antigravity-cli,codex-cli --skeptic-driver claude-cli --max-proposals 3
 
@@ -130,25 +149,25 @@ bun run evolve from-run -- --driver claude-cli --skeptic-driver codex-cli
 ## 5. Reviewing, Applying, or Rejecting Winning Specs
 
 ```bash
-# List all specs across proposals/, adopted/, and rejected/
+# All ideas: on branches, adopted and rejected, and the runs without a winner
 bun run evolve list
 
-# Read a specific proposal in full
-bun run evolve show IMP-015
+# Read a proposal, or what a run without a winner came up with and why it failed
+bun run evolve show IMP-7f3a9c2
+bun run evolve show 20261222-2139-9f3a
 
-# Inspect the full Advocate vs. Skeptic transcript, scores, and veto reasons from the latest Arena run
-ls -t improvements/arena-runs/*.json | head -n 1 | xargs cat
+# Implement it on its branch, review and test it, and open a pull request from there. Never merges
+bun run evolve -- apply IMP-7f3a9c2 --driver claude-cli --skeptic-driver codex-cli
+bun run evolve -- apply IMP-7f3a9c2 --vcs github        # on GitHub instead of only locally
 
-# Implement a winning spec in an isolated git worktree, verify guardrails/tests, and open a Draft PR (NEVER merges to main)
-bun run evolve -- apply IMP-015 --driver claude-cli --skeptic-driver codex-cli
+# Something did not pass: the work is kept. Go on from there, or run apply without --continue to start over
+bun run evolve -- apply IMP-7f3a9c2 --continue
 
-# Reject a proposal with an audit reason (prevents future Arena runs from re-pitching it)
-bun run evolve -- reject IMP-018 --reason "Duplicates existing workflow; revisit after Q3"
+# Turn it down. Later runs are told why, once you commit the file
+bun run evolve -- reject IMP-7f3a9c2 --reason "Duplicates existing workflow; revisit after Q3"
 ```
 
-**After `evolve apply` succeeds:**
-1. Inspect the opened Draft PR / worktree branch (`sdd/evolve-IMP-XXX-<slug>`) and verify `bun run check:all && bun run secrets:check`.
-2. Merge the PR manually once satisfied, move the spec from `improvements/proposals/` to `improvements/adopted/` (`status: adopted`, plus optional `adopted_at` and `merge_sha`), and archive any source inbox item (`bun run evolve -- inbox archive <id>`).
+**After `evolve apply` succeeds,** look at the changes and merge the branch (`git merge --no-ff <branch>`, or the pull request). That is all: the branch already moves the spec to `improvements/adopted/` and archives the brief. The merge date counts as the adoption date in `evolve outcomes`.
 
 ---
 
