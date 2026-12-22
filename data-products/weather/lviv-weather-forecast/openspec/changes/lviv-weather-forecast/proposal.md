@@ -16,4 +16,7 @@ Lviv Weather History, Forecast & Prediction Data Product
 - Active Domain Packs: `data-engineering`, `open-data-product`
 
 ## Out of Scope
-- None specified.
+- Scheduling, cron, or orchestration.
+- History beyond the 30-day window, and forecast vintages.
+- Other locations, authentication, or multi-user serving.
+- Official forecast claims, ML models beyond the statistical blend, and any write path from the app.

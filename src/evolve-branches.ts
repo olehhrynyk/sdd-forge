@@ -140,9 +140,17 @@ export async function withIdeaLock<T>(root: string, id: string, fn: () => Promis
   }
 }
 
-/** Inbox briefs that already have a proposal on a branch that is not merged yet: file name -> branch. */
+/**
+ * Briefs that need no new run: file name -> why. After a merge an uncommitted brief is still in the person's inbox
+ * next to its archived copy.
+ */
 export function answeredBriefs(root: string): Map<string, string> {
-  return new Map(filesOnBranches(root, "improvements/inbox/archive").map((f) => [path.basename(f.filePath), f.branch]));
+  const archive = path.join(root, "improvements/inbox/archive");
+  const archived = fs.existsSync(archive) ? fs.readdirSync(archive) : [];
+  return new Map([
+    ...filesOnBranches(root, "improvements/inbox/archive").map((f) => [path.basename(f.filePath), `it already has a proposal on ${f.branch}`] as const),
+    ...archived.map((file) => [file, "it is already in improvements/inbox/archive/"] as const),
+  ]);
 }
 
 /** One run per brief, so nobody pays twice for the same question. `skipped` says which briefs to leave alone, and why. */
@@ -157,8 +165,9 @@ export async function claimBriefs(root: string, fileNames: string[]): Promise<Lo
   // Only now: the run that held a lock until a moment ago may have answered the brief
   const answered = answeredBriefs(root);
   for (const [file, lock] of locks) {
-    if (!answered.has(file)) continue;
-    skipped.set(file, `it already has a proposal on ${answered.get(file)}`);
+    const reason = answered.get(file);
+    if (!reason) continue;
+    skipped.set(file, reason);
     lock.release();
     locks.delete(file);
   }

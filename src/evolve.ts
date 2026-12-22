@@ -32,7 +32,7 @@ import {
   uncommittedFiles,
   withIdeaLock,
 } from "./evolve-branches.ts";
-import { describeEvolveModel, type EvolveModel, type EvolveSettings, loadEvolveSettings, resolveEvolveModel } from "./evolve-models.ts";
+import { describeEvolveModel, type EvolveModel, type EvolveSettings, loadEvolveSettings, MODEL_ENV, resolveEvolveModel } from "./evolve-models.ts";
 import { listInboxItems } from "./evolve-inbox.ts";
 import { createDriver, type MockWorkerHandler } from "./factory/drivers/index.ts";
 import { evaluateIncidentRecurrence, readIncidents } from "./factory/incidents.ts";
@@ -1648,7 +1648,10 @@ async function implementAndCheck(
     resolveVerificationProfileCommand(summary.verificationProfile) ??
     ["bash", "-lc", "bun run check:all && bun run secrets:check"];
   const verify = () => {
-    const proc = Bun.spawnSync(verifyCmd, { cwd, stdout: "pipe", stderr: "pipe" });
+    // These are for the agents. The framework's own test suite fails when it sees another model or the recursion guard
+    const env = { ...process.env };
+    for (const name of [...Object.values(MODEL_ENV).flat(), "SDD_SELF_IMPROVE_DEPTH"]) delete env[name];
+    const proc = Bun.spawnSync(verifyCmd, { cwd, env, stdout: "pipe", stderr: "pipe" });
     return { ok: proc.exitCode === 0, output: `${proc.stdout}\n${proc.stderr}`.trim().slice(-1500) };
   };
   const baselineEvalCount = countEvalCases(cwd);

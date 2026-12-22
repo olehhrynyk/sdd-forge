@@ -14,7 +14,21 @@ Build `mart_customer_orders_daily` in `warehouse.sqlite` from `raw_orders` and `
 - All amounts are integer cents.
 
 ## Behavioral Requirements & Acceptance Criteria
-_Pending `/sdd-spec`._
+- REQ-01: The pipeline MUST accept `--from` and `--to` as inclusive ISO-8601 UTC dates with `from <= to`, and reject invalid input before any read or write.
+- REQ-02: Preflight MUST run read-only and abort with no write if any of the following holds: the salt is unset or empty; any `gross_cents` in the Run Window is NULL or negative; any `order_id` in the Run Window is NULL; any `order_id` in the Run Window is duplicated anywhere in `raw_orders` (global source uniqueness, across all `order_date_utc` values, not only the window); or any `order_id` in the Run Window already exists in `mart_customer_orders_daily` under a different `order_date_utc` (cross-partition conflict). The Run Partition replacement in REQ-09 therefore never needs to delete outside its own date, and the global `PRIMARY KEY (order_id)` cannot be violated by an insert.
+- REQ-03: `deduplicateCustomers(snapshots, salt)` MUST compute `customer_email_hash` per REQ-07 from the supplied salt, and MUST return exactly one Latest Customer Snapshot per non-NULL `customer_id`, ordered by `updated_at` DESC, `segment` ASC, `customer_email_hash` ASC NULLS LAST (snapshots with a NULL `customer_email_hash` sort after all non-NULL hashes).
+- REQ-04: `buildCustomerOrdersDaily` MUST LEFT JOIN orders to Latest Customer Snapshots on `customer_id` and emit exactly one row per `order_id`.
+- REQ-05: An Orphan Order, or an order with NULL `customer_id`, MUST be retained with `customer_email_hash = NULL` and `segment = 'unknown'`.
+- REQ-06: `net_revenue_cents` MUST equal `MAX(0, gross_cents - COALESCE(discount_cents, 0))`.
+- REQ-07: `customer_email_hash` MUST equal `SHA-256(salt + ':' + lower(trim(customer_email)))` as hex; NULL email yields NULL hash.
+- REQ-08: The mart MUST NOT contain `customer_email` or `customer_phone`, and the salt MUST NOT be persisted or logged.
+- REQ-09: Each Run Partition MUST be written in its own transaction by deleting that `order_date_utc` and inserting the rebuilt rows. Blind append is forbidden.
+- REQ-10: Re-running any window MUST yield identical row counts and revenue sums.
+- REQ-11: Partitions MUST be processed in ascending date order. A partition failure MUST roll back that partition and stop the run; earlier committed partitions remain.
+- REQ-12: The mart MUST have `PRIMARY KEY (order_id)` and an index on `order_date_utc`. Raw tables MUST NOT be mutated: file-backed builds MUST read raw tables through a separate `{ readonly: true }` SQLite connection on `db.filename`, and shared `:memory:` test handles MUST install DML guards rejecting `INSERT`/`UPDATE`/`DELETE` on raw tables.
+- REQ-13: Each run MUST report `max(raw_orders.order_date_utc)`, `max(raw_customers.updated_at)` and duration. It MUST emit a non-blocking warning when `max(raw_customers.updated_at)` is over 24h before invocation.
+- REQ-14: Each Run Partition MUST complete within 5 minutes (300 seconds) on the local reference dataset; a Run Partition exceeding 5 minutes FAILS runtime SLA conformance in verification.
+- REQ-15: Every scan, test, and reconciliation run MUST append a verdict row to `.sdd/audit/customer-orders-local.tsv`.
 
 ## Quality Criteria
 - `order_id` is NOT NULL and globally unique across `raw_orders` and across all mart partitions (a window order whose `order_id` sits in the mart under another date aborts Preflight); `gross_cents` is NOT NULL and >= 0 (Preflight).

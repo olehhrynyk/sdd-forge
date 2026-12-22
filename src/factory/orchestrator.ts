@@ -1773,6 +1773,23 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       if (phaseReviewGuard) return phaseReviewGuard;
       reloaded.context.phase_reviews = reloaded.context.phase_reviews ?? {};
       const blocking = (res.issues ?? []).filter((i) => i.severity === "blocking");
+      if (!res.ok && blocking.length === 0 && (res.failureKind === "environment" || res.failureKind === "timeout")) {
+        const reason = `The review of '${action.stage}' could not take place (${revDriverId}): ${res.error ?? res.summary}`;
+        timeline.push({ timestamp: new Date().toISOString(), step, action: `PHASE_REVIEW(${action.stage})`, role: `stage_reviewer[${revDriverId}]`, model, verdict: "FAIL", durationMs: res.durationMs, usage: res.usage, summary: reason });
+        saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+        return {
+          runId,
+          status: "ENVIRONMENT_FAILURE",
+          driver: revDriverId,
+          blockedReason: `${reason}\nNothing is lost: once that is settled, run it again to go on from here.`,
+          reconciliation: reconciliationSummary,
+          fixCyclesUsed,
+          stepsExecuted: step,
+          totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+          pullRequest: activePr ?? undefined,
+          timeline,
+        };
+      }
 
       if (!res.ok || blocking.length > 0) {
         const findingSummary = res.error ?? blocking.map((b) => `[${b.id}] ${b.description} (${b.evidence})`).join("; ") ?? res.summary;

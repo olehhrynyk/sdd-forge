@@ -45,6 +45,8 @@ export const initiative: Scenario = {
     const spec = await show(state.artifacts!.spec_path!);
     const requirements = new Set(spec.match(/REQ-\d+/g));
     test.check("the spec has numbered requirements, and each belongs to a finished task", requirements.size >= 3 && [...requirements].every((r) => state.tasks.some((t) => t.spec_refs?.includes(r) && t.status === "done")), [...requirements].join(", "));
+    const generated = await show(`openspec/changes/${ID}/specs/${state.initiative.active_module}/spec.md`);
+    test.check("the generated OpenSpec documents hold every requirement", [...requirements].every((r) => generated.includes(`### Requirement: ${r}`)), generated.slice(0, 1500));
     test.check("the plan is not bigger than the feature", state.tasks.length <= 3, state.tasks.map((t) => `${t.id} ${t.title}`).join("\n"));
     test.check("no question is left open, and the decisions are recorded", !state.discovery?.open_questions?.some((q) => q.status === "open") && state.decisions.length > 0, JSON.stringify(state.decisions));
     test.check("nothing reaches the main branch before approval", (await repo.git("rev-parse", "main")) === before && (await repo.git("branch", "--show-current")) === "main");

@@ -1807,7 +1807,7 @@ async function main() {
           const urlPart = it.canonicalUrl ? ` | ${it.canonicalUrl}` : "";
           const tagPart = it.tags.length > 0 ? ` [${it.tags.join(",")}]` : "";
           console.log(`  - ${it.id} [${it.status}] ${it.title}${tagPart}${urlPart} (${it.relPath})`);
-          if (it.status === "pending" && answered.has(it.filename)) console.log(`      Has a proposal on ${answered.get(it.filename)}. Runs skip it while that branch exists.`);
+          if (it.status === "pending" && answered.has(it.filename)) console.log(`      Runs skip it: ${answered.get(it.filename)}.`);
         }
         return;
       }

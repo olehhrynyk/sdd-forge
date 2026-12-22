@@ -4,6 +4,29 @@ import { startFix } from "../src/fix.ts";
 import { initInitiative, loadProject } from "../src/loader.ts";
 import { git, goodFix, makeRepo, read, removeTempDirs, run, TOTAL, write } from "./helpers/small-fix.ts";
 
+test("a phase review that could not take place is no rejection, and the run goes on with it later", async () => {
+  const dir = makeRepo();
+  const { contextPath } = initInitiative(dir, { id: "shop-7", title: "Rounding" });
+  const { context } = loadProject(dir, { initiativeId: "shop-7" });
+  context.stage = { current: "discovery", status: "in_progress" };
+  context.discovery = { entities: [{ name: "Total" }], seams: [{ name: "total" }], risks: [], open_questions: [] };
+  context.checks.explainer = { status: "pass" };
+  write(dir, contextPath, Bun.YAML.stringify(context, null, 2));
+  let limited = true;
+  const work = () =>
+    run(dir, "shop-7", () => {}, {
+      reviewEveryPhase: true,
+      other: (brief) => (brief.stage !== "phase_review:discovery" ? { ok: false, error: "stop here" } : limited ? { ok: false, error: "You've hit your usage limit", failureKind: "environment" } : {}),
+    });
+  const first = (await work()).result;
+  expect(first.status).toBe("ENVIRONMENT_FAILURE");
+  expect(first.blockedReason).toStartWith("The review of 'discovery' could not take place (mock): You've hit your usage limit");
+  expect(loadProject(dir, { initiativeId: "shop-7" }).context.phase_reviews?.discovery).toBeUndefined();
+  limited = false;
+  const second = await work();
+  expect(second.briefs.map((b) => b.stage).slice(0, 2)).toEqual(["phase_review:discovery", "requirements"]);
+}, 30_000);
+
 describe("Edits that count without being committed", () => {
   afterEach(removeTempDirs);
 

@@ -60,9 +60,9 @@ export async function run(
   dir: string,
   id: string,
   implement: (cwd: string, brief: WorkerBrief) => unknown,
-  options: Partial<RunFactoryOptions> & { review?: (brief: WorkerBrief) => Partial<WorkerResult> } = {},
+  options: Partial<RunFactoryOptions> & { review?: (brief: WorkerBrief) => Partial<WorkerResult>; other?: (brief: WorkerBrief) => Partial<WorkerResult> } = {},
 ) {
-  const { review, ...runOptions } = options;
+  const { review, other, ...runOptions } = options;
   const briefs: WorkerBrief[] = [];
   const result = await runFactory({
     rootDir: dir,
@@ -77,7 +77,7 @@ export async function run(
       // A real agent stops when a file it is told to read is missing
       expect(brief.pointers.filter((p) => !fs.existsSync(path.join(brief.cwd, p)))).toEqual([]);
       if (brief.role === "implementer") await implement(brief.cwd, brief);
-      return { ok: true, summary: `${brief.role} done`, durationMs: 1, ...(brief.role.startsWith("reviewer") ? review?.(brief) : {}) };
+      return { ok: true, summary: `${brief.role} done`, durationMs: 1, ...(brief.role.startsWith("reviewer") ? review?.(brief) : brief.role === "implementer" ? {} : other?.(brief)) };
     },
   });
   return { result, briefs };
