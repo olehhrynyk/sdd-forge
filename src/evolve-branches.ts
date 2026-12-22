@@ -239,6 +239,10 @@ function folderOf(root: string, branch: string): string | undefined {
   return entry && /^worktree (.+)$/m.exec(entry)?.[1];
 }
 
+/** Only a folder made by `addWorktree` may ever be removed; a person's own folder can have any name. */
+const isTemporary = (folder: string): boolean =>
+  path.basename(folder).startsWith(WORKTREE_FOLDER) && [os.tmpdir(), fs.realpathSync(os.tmpdir())].includes(path.dirname(folder));
+
 export interface Attempt extends EvolveWorktree {
   /** Why the attempt that this one continues did not pass. */
   earlierReason?: string;
@@ -297,14 +301,18 @@ export function startAttempt(
   for (const name of [branch, ...attempts().map((a) => a.name)]) {
     const folder = folderOf(root, name);
     if (!folder) continue;
-    if (!path.basename(folder).startsWith(WORKTREE_FOLDER)) {
+    if (!isTemporary(folder)) {
       throw new Error(`'${name}' is checked out in ${folder}. Switch that folder to another branch first.`);
     }
     // We hold the lock, so the run that left this folder behind is dead. Its work may have cost real money
     const leftover = asWorktree(root, folder);
     if (name !== branch && fs.existsSync(folder)) {
-      const kept = asAttempt(leftover, name, mustGit(["rev-parse", branch], root)).setAside("The run was interrupted.");
-      if (kept) opts.onEvent?.(`[EVOLVE] An earlier run was interrupted. Its work is kept on ${kept}.`);
+      try {
+        const kept = asAttempt(leftover, name, mustGit(["rev-parse", branch], root)).setAside("The run was interrupted.");
+        if (kept) opts.onEvent?.(`[EVOLVE] An earlier run was interrupted. Its work is kept on ${kept}.`);
+      } catch (err) {
+        throw new Error(`The work of an earlier run is still in ${folder}. Clean up or delete that folder first. ${err instanceof Error ? err.message : err}`);
+      }
     }
     leftover.remove();
   }

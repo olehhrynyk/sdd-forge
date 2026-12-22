@@ -1520,7 +1520,7 @@ async function implementIdea(
   { summary, content }: { summary: ImprovementSpecSummary; content: string },
   opts: ApplyOptions,
 ): Promise<ApplySpecResult> {
-  const branch = summary.branch ?? ideaBranch(summary.id, slugify(summary.slug));
+  const branch = ideaBranch(summary.id, slugify(summary.slug)); // Not summary.branch: an idea built on this one has its proposal too
   const baseSha = git(["rev-parse", "HEAD"], fwRoot).stdout;
   const baseBranch = git(["branch", "--show-current"], fwRoot).stdout || "main";
   const attempt = startAttempt(fwRoot, branch, baseSha, {

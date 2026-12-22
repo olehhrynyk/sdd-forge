@@ -257,8 +257,24 @@ describe("evolve apply: continues on the idea's branch", () => {
     await withIdeaLock(dir, idea.id, async () => {
       await expect(apply(dir, idea.id, writes({ "src/a.ts": "" }))).rejects.toThrow(`Another run is already working on ${idea.id}`);
     });
-    git(["checkout", "-q", idea.branch!], dir);
+    // A person's own folder is never taken for the leftover of a dead run, whatever its name
+    const own = path.join(dir, "sdd-evolve-mine");
+    git(["worktree", "add", "-q", own, idea.branch!], dir);
+    fs.writeFileSync(path.join(own, "notes.txt"), "mine\n");
     await expect(apply(dir, idea.id, writes({ "src/a.ts": "" }))).rejects.toThrow("Switch that folder to another branch first");
+    expect(fs.readFileSync(path.join(own, "notes.txt"), "utf8")).toBe("mine\n");
+  });
+
+  test("an idea is built on its own branch, also when another idea carries its proposal", async () => {
+    const dir = makeRepo();
+    const first = (await scout(dir, ["alpha"])).winners[0];
+    const second = (await scout(dir, ["beta"], { from: first.id })).winners[0];
+    expect(readImprovementSpec(dir, first.id)?.summary.branch).toBe(first.branch);
+    git(["branch", "-D", first.branch!], dir);
+    const tip = git(["rev-parse", second.branch!], dir).stdout;
+    const res = await apply(dir, first.id, writes({ "src/a.ts": "export {};\n" }));
+    expect(res).toMatchObject({ ok: true, branch: first.branch });
+    expect(git(["rev-parse", second.branch!], dir).stdout).toBe(tip);
   });
 
   test("secrets are never committed, and the work is not deleted either", async () => {
