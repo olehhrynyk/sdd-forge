@@ -510,7 +510,7 @@ assertEval(
   assertEval(
     "Tier5/false-rejection-clean-odps-accepted",
     validOdpsCheck.ok,
-    `valid ODPS 4.0 + ODCS v3.1 template was falsely rejected: ${validOdpsCheck.errors.join("; ")}`,
+    `valid ODPS + ODCS template was falsely rejected: ${validOdpsCheck.errors.join("; ")}`,
   );
 
   const brokenOdpsDir = createTempStarterRepo("sdd-eval-t5-odps-");
@@ -518,14 +518,14 @@ assertEval(
     const brokenPath = path.join(brokenOdpsDir, "odps.yaml");
     const rawOdps = fs
       .readFileSync(brokenPath, "utf8")
-      .replace('visibility: "internal"', 'visibility: "public"')
-      .replace(/url: "https:\/\/governance\.company\.internal\/licenses\/.*"/, "");
+      .replace("value: internal #", "value: public #")
+      .replace(/ {2}- property: licenseUrl\n.*\n/, "");
     fs.writeFileSync(brokenPath, rawOdps, "utf8");
     const brokenCheck = validateOdpsFile(brokenPath);
     assertEval(
       "Tier5/false-acceptance-broken-odps-rejected",
       !brokenCheck.ok,
-      `public ODPS product without license.url was falsely accepted`,
+      `public ODPS product without licenseUrl was falsely accepted`,
     );
   } finally {
     fs.rmSync(brokenOdpsDir, { recursive: true, force: true });

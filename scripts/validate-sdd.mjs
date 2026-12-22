@@ -131,7 +131,7 @@ const skillsRegistryText = checkProjectYamlKeys(".sdd/skills.yaml", [
 checkProjectYamlKeys(".sdd/tools.yaml", ["version", "capabilities"]);
 
 // 2. JSON Schemas
-const schemaFiles = walkFiles(path.join(ROOT, "schemas"), (_, name) => name.endsWith(".json"));
+const schemaFiles = walkFiles(path.join(ROOT, "schemas"), (_, name) => name.endsWith(".json") && name !== "SOURCES.json");
 if (schemaFiles.length === 0) {
   errors.push("No JSON schemas found under schemas/");
 }

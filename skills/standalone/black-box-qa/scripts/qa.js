@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 1bf0c134fac1f93001e4649edfd9bf4caf3610b540e8445c4dc47e13347cd9f5
-// body-sha256: 73bbfdf339faac76c15ca8e8b3427ba279029ba0253f42315e6b6da3b76781b3
+// source-sha256: d7834d0cd91e36891df68511f3085c7142a1bca9e02444624acaf614da79db2e
+// body-sha256: c6a11b931871f6f59107564b221df81d6789b6c6a176fd78d79261f3e991d3ba
 // bun-version: 1.3.14
 // @bun
 
@@ -906,7 +906,7 @@ var FORBIDDEN_CREDENTIAL_KEYS = new Set([
   "private_key"
 ]);
 
-// src/secret-scanner.ts
+// src/secret-patterns.ts
 var SECRET_PATTERNS = [
   { id: "anthropic-api-key", label: "Anthropic API key", regex: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/ },
   { id: "openai-api-key", label: "OpenAI API key", regex: /\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/ },
@@ -927,6 +927,8 @@ var SECRET_PATTERNS = [
     regex: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s/]+:(?!replace|placeholder|changeme|example|password|\$\{)[^@\s]{6,}@/i
   }
 ];
+
+// src/secret-scanner.ts
 function isForbiddenSecretFile(relPath) {
   const norm = relPath.replaceAll("\\", "/").replace(/^\.\//, "");
   const base = path4.basename(norm).toLowerCase();
@@ -5888,7 +5890,7 @@ async function runBlackBoxQa(options) {
                 failureClass: "odcs_contract_violation",
                 title: `ODCS contract violation: ${redactQaText(errMsg, 120)}`,
                 target: `${dataCfg.path} (${dataCfg.odcs})`,
-                expected: "Live SQLite schema and rows satisfy ODCS v3.1 contract",
+                expected: "Live SQLite schema and rows satisfy the ODCS contract",
                 actual: errMsg,
                 reproRuns: minReproRuns,
                 reproPassed: 0,

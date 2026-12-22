@@ -33,7 +33,7 @@ The main checkout is shared: the person and other agents use it at the same time
 - **Data Engineering & Data Products Pack** (`data-engineering`)
   - Checklists: `skills/packs/data-engineering/checklists/data-product-gates.md`
   - Safety rules: 8 active rule(s) in `../../../skills/packs/data-engineering/pack.yaml`
-- **Open Data Product Specification (ODPS 4.0) Pack** (`open-data-product`)
+- **Open Data Product Pack (ODPS + ODCS)** (`open-data-product`)
   - Checklists: `skills/packs/open-data-product/checklists/odps-governance-gates.md`
   - Safety rules: 5 active rule(s) in `../../../skills/packs/open-data-product/pack.yaml`
 
@@ -60,9 +60,9 @@ The main checkout is shared: the person and other agents use it at the same time
 - `$sdd-verify` — Execute Stage 6 runtime verification after running or deploying the built artifact, delegating to active Domain Pack verifiers (e.g., /sdd-reconcile for Data Engineering) before Gate 6 production promotion.
 - `$sdd-reconcile` — Stage 6 runtime data verifier for the Data Engineering pack. Validates actual pipeline outputs for row counts, duplicate keys, PII leakage, quality rules, SLA conformance, and volume anomalies before Gate 6 promotion.
 - `$sdd-scan` — Optional Preparation stage for the Data Engineering pack. Scans live read-only databases and APIs to capture schemas, row counts, null rates, and PII candidates into .sdd/scan-results/*.yaml.
-- `$sdd-odps-author` — Author or update both a schema-valid Open Data Product Specification (ODPS 4.0) odps.yaml manifest and its companion Open Data Contract Standard (ODCS v3.1) technical schema contract (*.odcs.yaml) from confirmed .sdd/context.yaml decisions, linking DRY $ref SLA/dataQuality profiles, column schemas, PII classifications, output ports, and licensing, then cross-validate with validate-odps.ts and validate-odcs.ts.
-- `$sdd-odps-scan` — Optional Preparation stage for the Open Data Product (ODPS 4.0) pack. Scans existing odps.yaml, ODCS contracts, OpenAPI specs, and data catalog metadata into .sdd/scan-results/odps-surface.yaml to inventory output ports, SLA/quality baselines, license/visibility posture, and consumer impact without storing raw PII.
-- `$sdd-odps-verify` — Stage 6 runtime and contract verifier for the Open Data Product (ODPS 4.0) pack. Executes validate-odps.ts for schema and $ref integrity, checks output port ODCS conformance, compares live metrics against declared SLA and dataQuality objectives, and verifies license and PII compliance before Gate 6 catalog promotion.
+- `$sdd-odps-author` — Write or update a data product's odps.yaml (Bitol ODPS) and its data contracts (ODCS) from confirmed .sdd/context.yaml decisions, then validate both.
+- `$sdd-odps-scan` — Optional preparation for the Open Data Product pack. Inventories the existing product files (ODPS), data contracts (ODCS) and API specs into .sdd/scan-results/odps-surface.yaml, with output ports, service levels, license, visibility and who a change would affect.
+- `$sdd-odps-verify` — Stage 6 verifier for the Open Data Product pack. Validates odps.yaml and its ODCS contracts, compares the live output ports, service levels and quality with what they promise, and checks license and personal data before Gate 6.
 
 ## Role Model Policy (codex)
 

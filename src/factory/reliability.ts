@@ -4,6 +4,8 @@ import { getModelPricing, sumTokenUsages } from "../cost-tracker.ts";
 import { computeInputsFingerprint, diffInputsFiles } from "../inputs-manifest.ts";
 import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { sliceSpecForTask } from "../spec-slicer.ts";
+import { isLive } from "../data-product/product.ts";
+import { PRODUCT_FILE, readProduct } from "../data-product/project.ts";
 import type { AutonomyRung, LoadedProject, SddContext, SddTask } from "../types.ts";
 import { lockedAppendLineSync, resolveRepoStateDir } from "./concurrency.ts";
 import { evaluateIncidentRecurrence, readIncidents, type IncidentCluster } from "./incidents.ts";
@@ -1538,20 +1540,13 @@ export function resolveEffectiveAutonomyRung(
   }
 
   const reasons: string[] = [];
-  const odpsPath = path.join(rootDir, "odps.yaml");
+  const odpsPath = path.join(rootDir, PRODUCT_FILE);
   if (fs.existsSync(odpsPath)) {
-    try {
-      const parsed = Bun.YAML.parse(fs.readFileSync(odpsPath, "utf8")) as {
-        product?: { details?: Record<string, { status?: string; visibility?: string }> };
-      };
-      const details = parsed?.product?.details ?? {};
-      for (const localeObj of Object.values(details)) {
-        if (localeObj?.status === "active") reasons.push("odps.status=active (live data product)");
-        if (localeObj?.visibility === "public") reasons.push("odps.visibility=public");
-      }
-    } catch {
-      // Ignore malformed odps.yaml here; gatekeeper will flag it
-    }
+    const product = readProduct(odpsPath);
+    // A product that cannot be read may be live, so it counts as live.
+    if (!product) reasons.push("odps.yaml cannot be read, so the product may be live");
+    if (product && isLive(product)) reasons.push(`odps.status=${product.status} (live data product)`);
+    if (product?.visibility === "public") reasons.push("odps.visibility=public");
   }
 
   const piiCount = (project.context.discovery?.entities ?? []).reduce((acc, e) => {

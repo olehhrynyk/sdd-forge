@@ -388,7 +388,7 @@ You are executing issue **\`{{ issue.identifier }}\`** (**{{ issue.title }}**) f
 3. **Follow Strict SDD Stage Order + Mechanical Gatekeepers**:
    - **Stage 0b (Discovery)**: update discovery findings & run \`bun src/cli.ts check --stage explainer --initiative "{{ issue.identifier }}"\`.
    - **Stage 1 (Requirements)**: resolve mandatory domain-pack decisions & run \`bun src/cli.ts check --stage interviewer --initiative "{{ issue.identifier }}"\`.
-   - **Stage 2 (Spec + Contracts)**: author \`spec.md\`, \`design.md\`, ODPS 4.0 + ODCS v3.1 contracts & run \`bun src/cli.ts check --stage spec --initiative "{{ issue.identifier }}"\`.
+   - **Stage 2 (Spec + Contracts)**: author \`spec.md\`, \`design.md\`, ODPS + ODCS contracts & run \`bun src/cli.ts check --stage spec --initiative "{{ issue.identifier }}"\`.
    - **Stage 3 (Planning DAG)**: author acyclic task DAG mapping every \`REQ-*\` & run \`bun src/cli.ts check --stage planner --initiative "{{ issue.identifier }}"\`.
    - **Stage 4 (Vertical-Slice TDD)**: for each ready task, slice requirements via \`bun src/cli.ts slice --task <T-ID> --initiative "{{ issue.identifier }}"\`, implement via TDD + deslop, and run \`bun src/cli.ts check --stage code --initiative "{{ issue.identifier }}"\`.
    - **Stage 5 (Review + SQL Hygiene)**: run \`bun src/cli.ts check --stage review --initiative "{{ issue.identifier }}"\` and resolve all blocking issues (max ${maxFixCycles} fix cycles).

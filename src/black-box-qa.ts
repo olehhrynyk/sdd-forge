@@ -2076,7 +2076,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
                 failureClass: "odcs_contract_violation",
                 title: `ODCS contract violation: ${redactQaText(errMsg, 120)}`,
                 target: `${dataCfg.path} (${dataCfg.odcs})`,
-                expected: "Live SQLite schema and rows satisfy ODCS v3.1 contract",
+                expected: "Live SQLite schema and rows satisfy the ODCS contract",
                 actual: errMsg,
                 reproRuns: minReproRuns,
                 reproPassed: 0,

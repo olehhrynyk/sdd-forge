@@ -29,11 +29,11 @@ Zero LLM tokens. These checks block malformed artifacts, security leaks, and str
 | Check | Command / Enforcement Point | What It Enforces |
 |---|---|---|
 | **Upstream Pin Integrity** | `bun run upstream:check` | Offline SHA-256 verification of all pinned upstream craft skills/hooks in `skills/upstream/` against `.upstream-lock.json` (zero hand edits allowed). |
-| **Schema & Frontmatter Validator** | `bun run validate` | Validates all 7 JSON Schemas (`config`, `context`, `skill`, `tools`, `upstream`, `odps-4.0`, `odcs-3.1`), portable `SKILL.md` frontmatter, line budgets, and adapter contracts. |
+| **Schema & Frontmatter Validator** | `bun run validate` | Validates the JSON Schemas in `schemas/`, portable `SKILL.md` frontmatter, line budgets, and adapter contracts. |
 | **Multi-Runtime Compilation Drift** | `bun run compile:check` | Verifies all compiled outputs (`.claude/`, `.agents/`, `CLAUDE.md`, `AGENTS.md`, `openspec/`, `.specify/`, `.kiro/`, `.mcp.json`, runners) match canonical `.sdd/` with zero stale or orphaned files. |
 | **Secret Guard (`gitleaks`-first)** | `bun run secrets:check`, `.git/hooks/pre-commit`, `LocalGitVcsAdapter.commitStage()`, `PreToolUse` | Runs `gitleaks` when installed + zero-dependency fallback catching API keys (`sk-`, `ghp_`, `AKIA`, etc.), PEM private keys, DB URLs with passwords, and `.env` files while allowing `.env.example`. |
 | **Static SQL & Data Model Check** | `bun src/cli.ts check --stage review` (`src/sql-check.ts`) | Rejects `SELECT *`, `DROP TABLE`, non-deterministic `CURRENT_DATE` filters, blind `INSERT` without `ON CONFLICT`/`MERGE`, missing `IF NOT EXISTS` / `PRIMARY KEY`, and raw PII column exposure. |
-| **ODPS 4.0 + ODCS v3.1 Validator** | `check --stage spec\|review` (`validate-odps.ts`) | Validates Open Data Product metadata, internal JSON Pointer `$ref`s, ISO 639-1 locales, numeric SLA objectives, public license requirements, and linked ODCS v3.1 physical/logical schema & PII classification. |
+| **ODPS + ODCS Validator** | `check --stage spec\|review` (`validate-odps.ts`) | Validates `odps.yaml` and its contracts against the official schemas in `schemas/official/`, the links between them, and the SDD rules (owner, visibility, license, no personal data in public products). See [Data Product Standards](../guides/data-product-standards.md). |
 | **Runtime Mechanical Walls** | `.claude/hooks/sdd-pre-tool-use.sh`, `orchestrator.ts` | Blocks coding writes before `gate_4_plan` approval, blocks edits outside declared `output_paths`, and mechanically catches Stage 5 fix mutations to frozen passing nodes (`preserveVerified` fence). |
 
 ---

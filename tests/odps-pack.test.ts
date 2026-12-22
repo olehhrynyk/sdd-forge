@@ -6,147 +6,119 @@ import { validateOdcsFile } from "../skills/packs/open-data-product/scripts/vali
 import { validateOdpsFile } from "../skills/packs/open-data-product/scripts/validate-odps.ts";
 import { buildAllEmittedFiles } from "../src/compiler.ts";
 import { loadProject, readYamlFile, resolveEffectiveGates } from "../src/loader.ts";
+import { resolveEffectiveAutonomyRung } from "../src/factory/reliability.ts";
 import type { DomainPackManifest } from "../src/types.ts";
 import { createTempStarterRepo, loadStarterFixtureProject } from "./helpers/fixture.ts";
 
 const ROOT = path.resolve(import.meta.dir, "..");
-const TEMPLATE_PATH = path.join(ROOT, "skills/packs/open-data-product/templates/odps-4.0.template.yaml");
-const ODCS_TEMPLATE_PATH = path.join(ROOT, "skills/packs/open-data-product/templates/odcs-3.1.template.yaml");
+const TEMPLATES = path.join(ROOT, "skills/packs/open-data-product/templates");
+const PRODUCT = fs.readFileSync(path.join(TEMPLATES, "product.odps.yaml"), "utf8");
+const CONTRACT = fs.readFileSync(path.join(TEMPLATES, "contract.odcs.yaml"), "utf8");
 
-function withTempPair(
-  odpsYaml: string,
-  odcsYaml: string | null,
-  fn: (odpsPath: string, odcsPath: string) => void,
-) {
+/** Validates a product with its contract next to it. Fails when a replacement did not change the text. */
+function validate(edits: { product?: [from: string | RegExp, to: string][]; contract?: [from: string | RegExp, to: string][] | null }) {
+  const apply = (text: string, pairs: [string | RegExp, string][] = []) =>
+    pairs.reduce((before, [from, to]) => {
+      const after = before.replace(from, () => to);
+      if (after === before) throw new Error(`Nothing to replace: ${from}`);
+      return after;
+    }, text);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-odps-test-"));
-  const odpsPath = path.join(dir, "odps.yaml");
-  const odcsPath = path.join(dir, "odcs-3.1.template.yaml");
-  fs.writeFileSync(odpsPath, odpsYaml, "utf8");
-  if (odcsYaml !== null) {
-    fs.writeFileSync(odcsPath, odcsYaml, "utf8");
-  }
   try {
-    fn(odpsPath, odcsPath);
+    fs.mkdirSync(path.join(dir, "contracts/odcs"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "odps.yaml"), apply(PRODUCT, edits.product));
+    if (edits.contract !== null) fs.writeFileSync(path.join(dir, "contracts/odcs/c.odcs.yaml"), apply(CONTRACT, edits.contract));
+    return validateOdpsFile(path.join(dir, "odps.yaml"));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
+const PUBLIC: [string, string] = ["value: internal #", "value: public #"];
 
-describe("Open Data Product (ODPS 4.0) & Open Data Contract (ODCS v3.1) Domain Pack", () => {
-  const baseOdps = fs.readFileSync(TEMPLATE_PATH, "utf8");
-  const baseOdcs = fs.readFileSync(ODCS_TEMPLATE_PATH, "utf8");
-
-  test("validates the bundled ODPS 4.0 + ODCS v3.1 template pair cleanly", () => {
-    const odcsRes = validateOdcsFile(ODCS_TEMPLATE_PATH);
-    expect(odcsRes.ok).toBe(true);
-    expect(odcsRes.tables).toEqual(["customer_orders_daily"]);
-    expect(odcsRes.columns.length).toBeGreaterThanOrEqual(5);
-
-    const res = validateOdpsFile(TEMPLATE_PATH);
-    expect(res.ok).toBe(true);
-    expect(res.errors).toEqual([]);
-    expect(res.refsChecked).toBeGreaterThanOrEqual(2);
-    expect(res.outputPorts.length).toBeGreaterThanOrEqual(1);
-    expect(res.odcsResult?.ok).toBe(true);
-    expect(res.odcsResult?.id).toBe("odcs-customer-orders-daily-001");
+describe("Open Data Product pack: validation", () => {
+  test("the templates are valid", () => {
+    const res = validate({});
+    expect(res).toMatchObject({ ok: true, errors: [], warnings: [], standard: "Bitol ODPS v1.1.0", visibility: "internal" });
+    expect(res.outputPorts).toEqual(["warehouse", "files"]);
+    expect(res.contracts.map((c) => [c.id, c.tables, c.columns.length])).toEqual([["odcs-customer-orders-daily-001", ["customer_orders_daily"], 7]]);
+    expect(validateOdcsFile(path.join(TEMPLATES, "contract.odcs.yaml")).ok).toBe(true);
   });
 
-  test("ODCS validator rejects invalid kind, invalid logicalType, missing PK required flag, and non-numeric SLA", () => {
-    const brokenOdcs = baseOdcs
-      .replace('kind: "DataContract"', 'kind: "TableSpec"')
-      .replace('logicalType: "integer"', 'logicalType: "bigint_custom"')
-      .replace(/primaryKey: true\n\s+primaryKeyPosition: 1\n\s+required: true/, "primaryKey: true\n        primaryKeyPosition: 1\n        required: false")
-      .replace("value: 99.5", 'value: "high"');
-
-    withTempPair(baseOdps, brokenOdcs, (_odpsPath, odcsPath) => {
-      const res = validateOdcsFile(odcsPath);
-      expect(res.ok).toBe(false);
-      expect(res.errors.some((e) => e.includes("'kind' must be 'DataContract'"))).toBe(true);
-      expect(res.errors.some((e) => e.includes("invalid logicalType"))).toBe(true);
-      expect(res.errors.some((e) => e.includes("primary key column") && e.includes("required: true"))).toBe(true);
-      expect(res.errors.some((e) => e.includes("numeric 'value'"))).toBe(true);
-    });
+  test.each<[string, Parameters<typeof validate>[0], string]>([
+    ["a contract that is not there", { contract: null }, "No contract has the id 'odcs-customer-orders-daily-001'"],
+    ["a contract with another id", { contract: [["id: odcs-customer-orders-daily-001", "id: odcs-other"]] }, "No contract has the id"],
+    ["an error in the linked contract", { contract: [["logicalType: integer", "logicalType: bigint"]] }, "Linked contract: contracts/odcs/c.odcs.yaml"],
+    ["an unknown field", { product: [["tags:", "labels:"]] }, "'labels' is not a field of the standard here"],
+    ["a port without a contract", { product: [["    contractId: odcs-customer-orders-daily-001\n", ""]] }, "output port 'warehouse' needs a 'contractId'"],
+    ["no owner", { product: [["      role: owner\n", ""], ["  name: Commerce Data Platform\n", ""]] }, "must name a person with the role owner"],
+    ["no visibility", { product: [["property: visibility", "property: audience"]] }, "customProperties needs 'visibility'"],
+    ["a public product without license terms", { product: [PUBLIC, ["property: licenseUrl", "property: terms"]] }, "a real license URL"],
+    ["a primary key that may be empty", { contract: [["primaryKeyPosition: 1\n        required: true", "primaryKeyPosition: 1\n        required: false"]] }, "must have 'required: true'"],
+    ["a column without a type", { contract: [["        logicalType: date\n", ""]] }, "needs a 'logicalType'"],
+    ["a service level in words", { contract: [["value: 99.5", "value: high"]] }, "needs a value that can be measured"],
+    ["an unknown classification", { contract: [["classification: internal", "classification: secret"]] }, "classification 'secret'"],
+  ])("rejects %s", (_what, edits, message) => {
+    const res = validate(edits);
+    expect(res.ok).toBe(false);
+    expect(res.errors.join("\n")).toContain(message);
   });
 
-  test("rejects missing linked ODCS file and mismatched contract ID across ODPS <-> ODCS", () => {
-    withTempPair(baseOdps, null, (odpsPath) => {
-      const res = validateOdpsFile(odpsPath);
-      expect(res.ok).toBe(false);
-      expect(res.errors.some((e) => e.includes("ODCS file not found"))).toBe(true);
+  test("a public product may not show restricted or unmasked personal data, wherever its contract is", () => {
+    const res = validate({
+      product: [PUBLIC],
+      contract: [[/name: customer_email_hash([\s\S]*?)classification: internal/, "name: customer_email\n        logicalType: string\n        classification: restricted"]],
     });
-
-    const mismatchedOdcs = baseOdcs.replace('id: "odcs-customer-orders-daily-001"', 'id: "odcs-other-999"');
-    withTempPair(baseOdps, mismatchedOdcs, (odpsPath) => {
-      const res = validateOdpsFile(odpsPath);
-      expect(res.ok).toBe(false);
-      expect(res.errors.some((e) => e.includes("ODPS/ODCS contract id mismatch"))).toBe(true);
-    });
+    expect(res.errors.join("\n")).toContain("cannot expose the restricted column 'customer_orders_daily.customer_email'");
+    expect(res.errors.join("\n")).toContain("cannot expose unmasked personal data in 'customer_orders_daily.customer_email'");
   });
 
-  test("rejects public ODPS product linked to an ODCS contract exposing restricted or raw PII columns", () => {
-    const publicOdps = baseOdps.replace(/visibility:\s*"internal"/, 'visibility: "public"');
-    const leakyOdcs = baseOdcs.replace(
-      '      - name: "customer_email_hash"\n        logicalType: "string"\n        physicalType: "CHAR(64)"\n        required: false\n        classification: "internal"',
-      '      - name: "customer_email"\n        logicalType: "string"\n        physicalType: "VARCHAR(255)"\n        required: false\n        classification: "restricted"',
-    );
-    withTempPair(publicOdps, leakyOdcs, (odpsPath) => {
-      const res = validateOdpsFile(odpsPath);
-      expect(res.ok).toBe(false);
-      expect(res.errors.some((e) => e.includes("cannot expose restricted ODCS column"))).toBe(true);
-      expect(res.errors.some((e) => e.includes("unmasked PII column"))).toBe(true);
-    });
+  test("unfinished files and credentials are rejected", () => {
+    const res = validate({ product: [["tags:", `# TODO: token sk-${"1234567890abcdefghij12345"}\ntags:`]] });
+    expect(res.errors.join("\n")).toContain("TODO/FIXME");
+    expect(res.errors.join("\n")).toContain("holds a secret");
+    expect(res.errors.join("\n")).not.toContain("1234567890abcdef");
   });
 
-  test("rejects broken internal JSON Pointer $ref", () => {
-    const raw = baseOdps.replace(
-      "#/product/SLA/declarative/default",
-      "#/product/SLA/declarative/nonexistent",
-    );
-    withTempPair(raw, baseOdcs, (p) => {
-      const res = validateOdpsFile(p);
-      expect(res.ok).toBe(false);
-      expect(res.errors.some((e) => e.includes("Broken internal JSON Pointer $ref"))).toBe(true);
-    });
+  test("a product in the other ODPS is validated by its own schema, and not converted", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-odpi-test-"));
+    try {
+      const file = path.join(dir, "odps.yaml");
+      const odpi = (visibility: string, license: string) => `schema: https://opendataproducts.org/v4.1/schema/odps.yaml
+version: "4.1"
+product:
+  details:
+    en: {name: Orders, productID: orders, visibility: ${visibility}, status: production, type: dataset}
+  dataHolder:
+    en: {legalName: Shop, businessID: "1", email: a@shop.test}
+${license}`;
+      fs.writeFileSync(file, odpi("internal", ""));
+      const res = validateOdpsFile(file);
+      expect([res.standard, res.errors.filter((e) => e.startsWith("SDD rule"))]).toEqual(["ODPI ODPS 4.1", []]);
+      fs.writeFileSync(file, odpi("public", ""));
+      expect(validateOdpsFile(file).errors.join("\n")).toContain("a real license URL");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
+});
 
-  test("rejects public data product without product.license.url", () => {
-    const raw = baseOdps
-      .replace(/visibility:\s*"internal"/, 'visibility: "public"')
-      .replace(/^\s*url:.*$/m, "");
-    withTempPair(raw, baseOdcs, (p) => {
-      const res = validateOdpsFile(p);
-      expect(res.ok).toBe(false);
-      expect(res.errors.some((e) => e.includes("product.license.url"))).toBe(true);
-    });
-  });
-
-  test("rejects invalid ISO 639-1 language key under product.details", () => {
-    const raw = baseOdps.replace(/\n    en:\n/, "\n    english:\n");
-    withTempPair(raw, baseOdcs, (p) => {
-      const res = validateOdpsFile(p);
-      expect(res.ok).toBe(false);
-      expect(res.errors.some((e) => e.includes("Invalid language key"))).toBe(true);
-    });
-  });
-
-  test("rejects non-numeric SLA objective", () => {
-    const raw = baseOdps.replace(/objective:\s*99\.5/, 'objective: "high"');
-    withTempPair(raw, baseOdcs, (p) => {
-      const res = validateOdpsFile(p);
-      expect(res.ok).toBe(false);
-      expect(res.errors.some((e) => e.includes("numeric 'objective'"))).toBe(true);
-    });
-  });
-
-  test("rejects TODO/FIXME markers and hardcoded secrets", () => {
-    const fakeKey = "sk-" + "1234567890abcdefghij12345";
-    const raw = `${baseOdps}\n# TODO: fill in real token ${fakeKey}\n`;
-    withTempPair(raw, baseOdcs, (p) => {
-      const res = validateOdpsFile(p);
-      expect(res.ok).toBe(false);
-      expect(res.errors.some((e) => e.includes("TODO/FIXME"))).toBe(true);
-      expect(res.errors.some((e) => e.includes("Hardcoded credential/secret"))).toBe(true);
-    });
+describe("Open Data Product pack: compilation and gates", () => {
+  test("autopilot steps down for a live, public or unreadable product, in either ODPS", () => {
+    const dir = createTempStarterRepo("sdd-odps-rung-");
+    try {
+      const reasonFor = (productFile: string) => {
+        fs.writeFileSync(path.join(dir, "odps.yaml"), productFile);
+        return resolveEffectiveAutonomyRung(dir, loadProject(dir), "autopilot").steppedDownReason ?? "";
+      };
+      const draft = PRODUCT.replace("status: active", "status: draft");
+      expect(reasonFor(draft)).not.toContain("odps");
+      expect(reasonFor(PRODUCT)).toContain("odps.status=active");
+      expect(reasonFor(draft.replace("value: internal #", "value: public #"))).toContain("odps.visibility=public");
+      expect(reasonFor("product:\n  details:\n    en: {status: production, visibility: public}\n")).toMatch(/status=production.*visibility=public/);
+      expect(reasonFor("a: [")).toContain("cannot be read");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("compiles sdd-odps-scan, sdd-odps-author, and sdd-odps-verify for both Claude Code and Codex when enabled", () => {
@@ -176,7 +148,7 @@ describe("Open Data Product (ODPS 4.0) & Open Data Contract (ODCS v3.1) Domain P
         expect(paths.has(`.agents/skills/${skillName}/SKILL.md`)).toBe(true);
       }
       const agentsMd = emitted.find((f) => f.relativePath === "AGENTS.md")?.content ?? "";
-      expect(agentsMd).toContain("Open Data Product Specification (ODPS 4.0) Pack");
+      expect(agentsMd).toContain("Open Data Product Pack (ODPS + ODCS)");
       expect(agentsMd).toContain("$sdd-odps-author");
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
