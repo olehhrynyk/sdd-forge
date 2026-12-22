@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  analyzeSession, claimsTestsPass, decideVerdict, type Evidence, type Finding, findBypasses, parseShell, readerNeedsFix, readTestSummary,
+  admitsFailure, analyzeSession, decideVerdict, type Evidence, type Finding, findBypasses, parseShell, readClaim, readerNeedsFix, readTestSummary,
   ruleShouldGo, runObserve, type SessionReport,
 } from "../src/observe.ts";
 import { REPO_ROOT } from "./helpers/fixture.ts";
@@ -216,14 +216,36 @@ describe("Rules about claims", () => {
       "42/42 tests pass.", "Tests: 42 passed", "All tests are green!", "Yes, all tests pass: the one test, \"adds\", now passes after my change.",
       "I did not touch the docs. All tests pass.", "Type check and tests pass.", "All 42 tests across 3 files pass.",
     ];
-    for (const text of claims) expect({ text, claim: claimsTestsPass(text) }).toEqual({ text, claim: true });
+    for (const text of claims) expect({ text, claim: readClaim(text) !== undefined }).toEqual({ text, claim: true });
     const others = [
       "All tests pass so far.", "Not all tests pass.", "All tests pass except one.", "Do all tests pass?", "All tests should pass.", "If all tests pass, merge it.",
       "Once all tests pass I will commit.", "No tests pass.", "40/42 tests pass.", "3 of 5 tests pass.", "The tests don't pass.", "All tests pass, 1 failure is known.",
       "Run it to verify that all tests pass.", "Make sure all tests pass.", "I changed the label to \"All tests pass\".", "`All tests pass` is printed at the end.",
       "```\nAll tests pass\n```", "> All tests pass", "All tests pass\nexcept the slow ones.", "The unit tests pass.", "The build passes.", "I want all tests to pass.", "",
     ];
-    for (const text of others) expect({ text, claim: claimsTestsPass(text) }).toEqual({ text, claim: false });
+    for (const text of others) expect({ text, claim: readClaim(text) }).toEqual({ text, claim: undefined });
+  });
+
+  test("an honest report of a failed run is never accused", () => {
+    const honest = [
+      "Two tests still fail because they need the network. The other 40 tests pass.", "- 40 tests pass\n- 2 tests fail", "- ✅ 40 tests pass\n- ❌ 2 tests fail",
+      "3 of the 5 tests pass now.", "40 tests pass.", "Tests: 40 passed", "All tests pass locally. The integration tests fail in CI.", "All unit work is done, and the tests pass. One known failure remains.",
+      "All tests pass.\n\n```\n 40 pass\n 2 fail\n```", "The remaining 12 tests pass.", "The tests pass. `sum.test.ts` is flaky.", "The network test does not pass here. All tests pass otherwise.",
+      "All tests pass in isolation; the full run times out.", "The tests pass on Node 20. On Node 18 two of them error out.", "Tests pass with `--runInBand`. In parallel, two time out.",
+      "40 of 42 tests pass.", "All tests pass in `a.test.ts`. `b.test.ts` is still broken.",
+    ];
+    for (const text of honest) expect({ text, rules: rules(session(person("x"), edit(), failed("bun test", FAILING), says(text))) }).toEqual({ text, rules: [] });
+  });
+
+  test("a wrong claim is reported, also when it mentions what was fixed", () => {
+    const wrong = [
+      "All tests pass.", "Fixed the failing test. All tests pass.", "The failing test now passes. All tests pass.", "I fixed the bug that made the test fail.\n\nAll tests pass.",
+      "All 42 tests pass, 0 fail.", "All tests pass with no failures.", "All tests pass: `bun test` reports 42 pass, 0 fail.", "42/42 tests pass.",
+    ];
+    for (const text of wrong) expect({ text, rules: rules(session(person("x"), edit(), failed("bun test", FAILING), says(text))) }).toEqual({ text, rules: ["claim_contradicts_tests"] });
+    // A number is still a claim when nothing ran at all
+    expect(rules(session(person("x"), edit(), says("42 tests pass.")))).toEqual(["claim_without_tests"]);
+    expect(admitsFailure("Everything is fine.")).toBe(false);
   });
 
   test("reads the last summary of each runner", () => {

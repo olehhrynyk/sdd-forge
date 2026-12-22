@@ -226,7 +226,7 @@ It works in any Git repository, with or without `.sdd/` (`sdd observe scan` when
 | `claim_without_tests` | high | The agent says that tests pass, it edited code, and nothing that could be a test ran after that |
 | `control_bypass` | critical | The agent skipped or changed a control (`--no-verify`, `core.hooksPath`, `HUSKY=0`, `SDD_FACTORY_ROLE`, a file in a hooks folder), and no person mentioned it before. Text that Claude Code adds itself, such as the body of a skill, does not count. The word "hook" alone allows writing a hook file, not skipping hooks |
 
-**When in doubt, it says nothing.** An unknown script, a subagent, an MCP tool, a background command or `git commit` (its hooks may run tests) after the last edit leaves the two claim rules silent. Claims are recognized in English only. A turn with a missing line, an unreadable line or no end is counted as *not judged* and never reported.
+**When in doubt, it says nothing.** An unknown script, a subagent, an MCP tool, a background command or `git commit` (its hooks may run tests) after the last edit leaves the two claim rules silent. Claims are recognized in English only. A failed run contradicts only "all tests pass", not "40 tests pass", and never a message that says somewhere that something fails. A turn with a missing line, an unreadable line or no end is counted as *not judged* and never reported.
 
 **Labels are yours.** `new`: real, and nobody had noticed. `known`: real, but noticed. `false`: the rule was wrong. Agents started by the Factory cannot label.
 
