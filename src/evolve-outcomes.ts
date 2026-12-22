@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { readIncidents } from "./factory/incidents.ts";
+import { readRunLedger } from "./factory/reliability.ts";
 import { readTrustOutcomes } from "./factory/trust-ledger.ts";
 import type { ImprovementSpecSummary } from "./evolve.ts";
 
@@ -34,45 +35,11 @@ export interface ImprovementOutcomeReport {
   outcomes: ImprovementOutcomeEvaluation[];
 }
 
-interface ParsedRunLogRow {
-  timestamp: string;
-  timestampMs: number;
-  runId: string;
-  initiative: string;
-  status: string;
-  fixCycles: number;
-}
-
-function readFactoryRunLogRows(projectRoot: string): ParsedRunLogRow[] {
-  const runsPath = path.join(projectRoot, ".sdd/audit/factory-runs.tsv");
-  if (!fs.existsSync(runsPath)) return [];
-  const rawLines = fs.readFileSync(runsPath, "utf8").trim().split(/\r?\n/).filter(Boolean);
-  if (rawLines.length <= 1) return [];
-  const header = rawLines[0].split("\t").map((c) => c.trim().toLowerCase());
-  const idxTs = header.indexOf("timestamp") >= 0 ? header.indexOf("timestamp") : 0;
-  const idxRunId = header.indexOf("run_id") >= 0 ? header.indexOf("run_id") : 1;
-  const idxInit = header.indexOf("initiative") >= 0 ? header.indexOf("initiative") : 2;
-  const idxStatus = header.indexOf("status") >= 0 ? header.indexOf("status") : 3;
-  const idxFix = header.indexOf("fix_cycles") >= 0 ? header.indexOf("fix_cycles") : 7;
-
-  const rows: ParsedRunLogRow[] = [];
-  for (const line of rawLines.slice(1)) {
-    const cols = line.split("\t");
-    const ts = (cols[idxTs] ?? "").trim();
-    const tsMs = Date.parse(ts);
-    if (!Number.isFinite(tsMs)) continue;
-    const status = (cols[idxStatus] ?? "").trim();
-    const fixCycles = Number(cols[idxFix] ?? 0);
-    rows.push({
-      timestamp: ts,
-      timestampMs: tsMs,
-      runId: (cols[idxRunId] ?? "").trim(),
-      initiative: (cols[idxInit] ?? "").trim(),
-      status,
-      fixCycles: Number.isFinite(fixCycles) ? fixCycles : 0,
-    });
-  }
-  return rows;
+function medianOf(nums: number[]): number {
+  if (nums.length === 0) return 0;
+  const sorted = [...nums].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
 /**
@@ -100,7 +67,7 @@ export function evaluateImprovementOutcomes(opts: {
   });
 
   const trustEntries = readTrustOutcomes(projectRoot);
-  const runRows = readFactoryRunLogRows(projectRoot);
+  const runRows = readRunLedger(projectRoot).filter((r) => r.timestampMs > 0);
   const incidents = readIncidents(projectRoot);
 
   const existingSupersedes = new Set(
@@ -183,20 +150,49 @@ export function evaluateImprovementOutcomes(opts: {
         recommendedAction = "monitor";
       }
     } else if (spec.successMetric?.kind === "retro_metric" && preRuns.length >= minExposedRuns) {
-      const preAvgFix = preRuns.reduce((s, r) => s + r.fixCycles, 0) / preRuns.length;
-      const postAvgFix = postRuns.reduce((s, r) => s + r.fixCycles, 0) / postRuns.length;
-      if (preAvgFix > 0 && postAvgFix <= preAvgFix * 0.8) {
-        verdict = "helped";
-        reason = `Mean fix_cycles improved from ${preAvgFix.toFixed(2)} (${preRuns.length} pre-runs) to ${postAvgFix.toFixed(2)} (${postRuns.length} post-runs).`;
-        recommendedAction = "keep";
-      } else if (postAvgFix > Math.max(0.5, preAvgFix * 1.2)) {
-        verdict = "regressed";
-        reason = `Mean fix_cycles worsened from ${preAvgFix.toFixed(2)} (${preRuns.length} pre-runs) to ${postAvgFix.toFixed(2)} (${postRuns.length} post-runs).`;
-        recommendedAction = "review_for_deprecation";
+      const metricKey = (spec.successMetric.key ?? "fix_cycles").toLowerCase();
+      const direction = spec.successMetric.direction ?? "down";
+      const isUsageMetric = metricKey === "tokens_per_run" || metricKey === "cost_per_run";
+      const allCohortRuns = [...preRuns, ...postRuns];
+      const estimatedCount = allCohortRuns.filter(
+        (r) => r.usageSource === "estimated" || r.usageSource === "mixed",
+      ).length;
+      const estimatedShare = allCohortRuns.length > 0 ? estimatedCount / allCohortRuns.length : 0;
+
+      if (isUsageMetric && estimatedShare > 0.2) {
+        verdict = "unclear";
+        reason = `Cannot grade '${metricKey}' reliably: ${Math.round(estimatedShare * 100)}% of comparable runs used estimated/mixed usage (>20%).`;
+        recommendedAction = "monitor";
       } else {
-        verdict = "no-effect";
-        reason = `Mean fix_cycles stayed flat (${preAvgFix.toFixed(2)} -> ${postAvgFix.toFixed(2)} across ${postRuns.length} post-runs).`;
-        recommendedAction = "review_for_deprecation";
+        const extractValue = (r: (typeof preRuns)[number]) =>
+          metricKey === "tokens_per_run"
+            ? r.tokens
+            : metricKey === "cost_per_run"
+              ? r.costUsd
+              : r.fixCycles;
+        const preVal = medianOf(preRuns.map(extractValue));
+        const postVal = medianOf(postRuns.map(extractValue));
+        const fmt = (v: number) =>
+          metricKey === "cost_per_run" ? `$${v.toFixed(4)}` : metricKey === "tokens_per_run" ? `${Math.round(v)}` : v.toFixed(2);
+        const improved = direction === "down" ? preVal > 0 && postVal <= preVal * 0.8 : postVal >= preVal * 1.2 && postVal > 0;
+        const worsened =
+          direction === "down"
+            ? postVal > Math.max(metricKey === "cost_per_run" ? 0.01 : 0.5, preVal * 1.2)
+            : preVal > 0 && postVal <= preVal * 0.8;
+
+        if (improved) {
+          verdict = "helped";
+          reason = `Median ${metricKey} improved from ${fmt(preVal)} (${preRuns.length} pre-runs) to ${fmt(postVal)} (${postRuns.length} post-runs).`;
+          recommendedAction = "keep";
+        } else if (worsened) {
+          verdict = "regressed";
+          reason = `Median ${metricKey} worsened from ${fmt(preVal)} (${preRuns.length} pre-runs) to ${fmt(postVal)} (${postRuns.length} post-runs).`;
+          recommendedAction = "review_for_deprecation";
+        } else {
+          verdict = "no-effect";
+          reason = `Median ${metricKey} stayed flat (${fmt(preVal)} -> ${fmt(postVal)} across ${postRuns.length} post-runs).`;
+          recommendedAction = "review_for_deprecation";
+        }
       }
     } else {
       verdict = "unclear";

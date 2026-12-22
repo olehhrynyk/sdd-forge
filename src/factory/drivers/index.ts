@@ -110,7 +110,61 @@ export function parseStructuredVerdict(
   return { issues: [] };
 }
 
-function buildSparsePrompt(brief: WorkerBrief): string {
+/**
+ * Evaluates a live driver's result under fail-closed structured-verdict semantics.
+ * When `expectStructuredVerdict` is true, a missing/unparseable verdict (e.g. prose `"BLOCKED ..."`
+ * or truncated output with exit 0) MUST fail closed instead of being accepted as PASS.
+ */
+export function evaluateLiveDriverOutcome(params: {
+  driverLabel: string;
+  exitCode: number;
+  summaryText: string;
+  defaultAxis: StructuredReviewIssue["axis"];
+  expectStructuredVerdict?: boolean;
+  serverFailed?: boolean;
+  timedOut?: boolean;
+  baseError?: string;
+}): {
+  ok: boolean;
+  structured?: ParsedStructuredVerdict;
+  error?: string;
+  failureKind?: "environment" | "timeout" | "defect";
+} {
+  const structured = params.expectStructuredVerdict
+    ? parseStructuredVerdict(params.summaryText, params.defaultAxis)
+    : undefined;
+  const hasBlocking = (structured?.issues ?? []).some((i) => i.severity === "blocking");
+  const processOk = params.exitCode === 0 && !params.serverFailed && !params.timedOut;
+
+  if (!processOk) {
+    return {
+      ok: false,
+      structured,
+      error: params.baseError,
+      failureKind: classifyWorkerFailure(params.baseError ?? params.summaryText, params.exitCode, Boolean(params.timedOut)),
+    };
+  }
+
+  if (params.expectStructuredVerdict && !structured?.verdict) {
+    const snippet = params.summaryText.replace(/\s+/g, " ").trim().slice(0, 180);
+    return {
+      ok: false,
+      structured,
+      error: `[INVALID_VERDICT] ${params.driverLabel} exited 0 without a valid structured JSON verdict (PASS|FAIL)${snippet ? `: "${snippet}"` : "."}`,
+      failureKind: "environment",
+    };
+  }
+
+  const ok = structured?.verdict !== "FAIL" && !hasBlocking;
+  return {
+    ok,
+    structured,
+    error: undefined,
+    failureKind: ok ? undefined : "defect",
+  };
+}
+
+export function buildSparsePrompt(brief: WorkerBrief): string {
   const lines = [
     `Read ${brief.workerPreamblePath} before anything else.`,
     "",
@@ -120,6 +174,12 @@ function buildSparsePrompt(brief: WorkerBrief): string {
     "Context Pointers:",
     ...brief.pointers.map((p) => `- ${p}`),
   ];
+  if (brief.inlineContext && brief.inlineContext.length > 0) {
+    for (const block of brief.inlineContext) {
+      if (!block.content.trim()) continue;
+      lines.push("", `## Inline Context: ${block.label}`, block.content.trim());
+    }
+  }
   if (brief.outputPaths && brief.outputPaths.length > 0) {
     lines.push("", "Allowed output_paths:", ...brief.outputPaths.map((p) => `- ${p}`));
   }
@@ -176,6 +236,7 @@ function buildSparsePrompt(brief: WorkerBrief): string {
   }
   lines.push(
     "",
+    "If a required input, file, or dependency is missing after checking the declared pointers and documented fallbacks, stop immediately and report the exact missing prerequisite once — do not hunt for workarounds or spawn nested subagents.",
     "Return a concise report citing exact commands run and observed outputs. Do not spawn nested subagents.",
   );
   return lines.join("\n");
@@ -286,18 +347,24 @@ export class ClaudeCliDriver implements WorkerDriver {
     const summaryText = parsed.text ?? res.stdout;
     const defaultAxis: StructuredReviewIssue["axis"] =
       brief.role === "reviewer_spec" ? "spec" : brief.role === "verifier" ? "runtime" : "standards";
-    const structured = brief.expectStructuredVerdict
-      ? parseStructuredVerdict(summaryText, defaultAxis)
-      : undefined;
-    const hasBlocking = (structured?.issues ?? []).some((i) => i.severity === "blocking");
-    const ok = res.exitCode === 0 && structured?.verdict !== "FAIL" && !hasBlocking;
-
-    const errorMsg =
+    const baseError =
       res.exitCode === 0
         ? undefined
         : res.timedOut
           ? formatWatchdogTimeoutError("claude-cli", res, brief.timeoutMs, brief.silenceTimeoutMs)
           : res.stderr || summaryText.slice(0, 300) || `claude exited ${res.exitCode}`;
+    const outcome = evaluateLiveDriverOutcome({
+      driverLabel: "claude-cli",
+      exitCode: res.exitCode,
+      summaryText,
+      defaultAxis,
+      expectStructuredVerdict: brief.expectStructuredVerdict,
+      timedOut: res.timedOut,
+      baseError,
+    });
+    const structured = outcome.structured;
+    const ok = outcome.ok;
+    const errorMsg = outcome.error;
 
     return {
       ok,
@@ -317,7 +384,7 @@ export class ClaudeCliDriver implements WorkerDriver {
       commandsRun: [`claude -p ... --model ${brief.model} --allowedTools ${allowedTools} --output-format json`],
       issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
       error: errorMsg,
-      failureKind: ok ? undefined : classifyWorkerFailure(errorMsg ?? summaryText, res.exitCode, res.timedOut),
+      failureKind: outcome.failureKind,
       timeoutKind: res.timeoutKind,
       lastActivityAgoMs: res.timedOut ? res.lastActivityAgoMs : undefined,
     };
@@ -404,18 +471,24 @@ export class CodexCliDriver implements WorkerDriver {
     const summaryText = lastMessage || parsed.text || res.stdout;
     const defaultAxis: StructuredReviewIssue["axis"] =
       brief.role === "reviewer_spec" ? "spec" : brief.role === "verifier" ? "runtime" : "standards";
-    const structured = brief.expectStructuredVerdict
-      ? parseStructuredVerdict(summaryText, defaultAxis)
-      : undefined;
-    const hasBlocking = (structured?.issues ?? []).some((i) => i.severity === "blocking");
-    const ok = res.exitCode === 0 && structured?.verdict !== "FAIL" && !hasBlocking;
-
-    const errorMsg =
+    const baseError =
       res.exitCode === 0
         ? undefined
         : res.timedOut
           ? formatWatchdogTimeoutError("codex-cli", res, brief.timeoutMs, brief.silenceTimeoutMs)
           : extractConciseCliError(res.stderr, summaryText.slice(0, 300) || `codex exited ${res.exitCode}`);
+    const outcome = evaluateLiveDriverOutcome({
+      driverLabel: "codex-cli",
+      exitCode: res.exitCode,
+      summaryText,
+      defaultAxis,
+      expectStructuredVerdict: brief.expectStructuredVerdict,
+      timedOut: res.timedOut,
+      baseError,
+    });
+    const structured = outcome.structured;
+    const ok = outcome.ok;
+    const errorMsg = outcome.error;
 
     return {
       ok,
@@ -437,7 +510,7 @@ export class CodexCliDriver implements WorkerDriver {
       ],
       issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
       error: errorMsg,
-      failureKind: ok ? undefined : classifyWorkerFailure(errorMsg ?? summaryText, res.exitCode, res.timedOut),
+      failureKind: outcome.failureKind,
       timeoutKind: res.timeoutKind,
       lastActivityAgoMs: res.timedOut ? res.lastActivityAgoMs : undefined,
     };
@@ -609,14 +682,19 @@ export class OpenHandsDriver implements WorkerDriver {
       // Poll async conversation endpoint when OpenHands returns a pending conversation_id
       const convId = typeof parsedBody.conversation_id === "string" ? parsedBody.conversation_id : null;
       const status = typeof parsedBody.status === "string" ? parsedBody.status.toLowerCase() : "";
+      const TERMINAL_STATUSES = new Set(["completed", "finished", "stopped", "done", "failed", "error"]);
+      let pollReachedTerminal = true;
       if (convId && (!status || status === "running" || status === "queued" || status === "starting" || status === "pending")) {
+        pollReachedTerminal = false;
         const pollMs = Math.max(50, Number(process.env.SDD_OPENHANDS_POLL_MS ?? "1000"));
         const deadline = start + brief.timeoutMs;
         while (performance.now() < deadline) {
           await new Promise((r) => setTimeout(r, pollMs));
+          const remainingMs = Math.round(deadline - performance.now());
+          if (remainingMs <= 0) break;
           const pollRes = await fetch(`${baseUrl}${endpoint}/${encodeURIComponent(convId)}`, {
             headers,
-            signal: AbortSignal.timeout(Math.max(1000, Math.round(deadline - performance.now()))),
+            signal: AbortSignal.timeout(Math.max(100, remainingMs)),
           });
           const pollText = await pollRes.text();
           if (!pollRes.ok) {
@@ -627,31 +705,60 @@ export class OpenHandsDriver implements WorkerDriver {
               usage: normalizeUsage(model, { source: "estimated" }),
               commandsRun: [`GET ${baseUrl}${endpoint}/${convId}`],
               error: `OpenHands poll HTTP ${pollRes.status}: ${pollText.slice(0, 300)}`,
+              failureKind: "environment",
             };
           }
           finalText = pollText;
           try {
             const pObj = JSON.parse(pollText) as Record<string, unknown>;
+            parsedBody = pObj;
             const pStatus = String(pObj.status ?? "").toLowerCase();
-            if (["completed", "finished", "stopped", "done", "failed", "error"].includes(pStatus)) {
-              parsedBody = pObj;
+            if (TERMINAL_STATUSES.has(pStatus)) {
+              pollReachedTerminal = true;
               break;
             }
           } catch {
+            pollReachedTerminal = true;
             break;
           }
         }
       }
 
-      const terminalStatus = String(parsedBody.status ?? "completed").toLowerCase();
+      const terminalStatus = String(parsedBody.status ?? (pollReachedTerminal ? "completed" : "running")).toLowerCase();
+      if (!pollReachedTerminal) {
+        const elapsedMs = Math.round(performance.now() - start);
+        const timeoutErr = `OpenHands conversation '${convId}' timed out after ${elapsedMs}ms while still '${terminalStatus}'`;
+        return {
+          ok: false,
+          summary: timeoutErr,
+          rawOutput: finalText,
+          durationMs: elapsedMs,
+          usage: normalizeUsage(model, {
+            inputTokens: Math.ceil(prompt.length / 4),
+            outputTokens: Math.ceil(finalText.length / 4),
+            source: "estimated",
+          }),
+          commandsRun: [`POST ${baseUrl}${endpoint} (model=${model}, mode=${mode})`],
+          error: timeoutErr,
+          failureKind: "timeout",
+          timeoutKind: "wall",
+        };
+      }
+
       const serverFailed = terminalStatus === "failed" || terminalStatus === "error";
       const parsed = parseOpenHandsOutput(finalText, model);
       const summaryText = parsed.text || finalText;
-      const structured = brief.expectStructuredVerdict
-        ? parseStructuredVerdict(summaryText, defaultAxis)
-        : undefined;
-      const hasBlocking = (structured?.issues ?? []).some((i) => i.severity === "blocking");
-      const ok = !serverFailed && structured?.verdict !== "FAIL" && !hasBlocking;
+      const outcome = evaluateLiveDriverOutcome({
+        driverLabel: "openhands-server",
+        exitCode: serverFailed ? 1 : 0,
+        summaryText,
+        defaultAxis,
+        expectStructuredVerdict: brief.expectStructuredVerdict,
+        serverFailed,
+        baseError: serverFailed ? String(parsedBody.error ?? summaryText.slice(0, 300)) : undefined,
+      });
+      const structured = outcome.structured;
+      const ok = outcome.ok;
 
       return {
         ok,
@@ -667,7 +774,8 @@ export class OpenHandsDriver implements WorkerDriver {
           }),
         commandsRun: [`POST ${baseUrl}${endpoint} (model=${model}, mode=${mode})`],
         issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
-        error: serverFailed ? String(parsedBody.error ?? summaryText.slice(0, 300)) : undefined,
+        error: outcome.error,
+        failureKind: outcome.failureKind,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -716,18 +824,24 @@ export class OpenHandsDriver implements WorkerDriver {
     const summaryText = parsed.text || res.stdout;
     const defaultAxis: StructuredReviewIssue["axis"] =
       brief.role === "reviewer_spec" ? "spec" : brief.role === "verifier" ? "runtime" : "standards";
-    const structured = brief.expectStructuredVerdict
-      ? parseStructuredVerdict(summaryText, defaultAxis)
-      : undefined;
-    const hasBlocking = (structured?.issues ?? []).some((i) => i.severity === "blocking");
-    const ok = res.exitCode === 0 && structured?.verdict !== "FAIL" && !hasBlocking;
-
-    const errorMsg =
+    const baseError =
       res.exitCode === 0
         ? undefined
         : res.timedOut
           ? formatWatchdogTimeoutError("openhands", res, brief.timeoutMs, brief.silenceTimeoutMs)
           : extractConciseCliError(res.stderr, summaryText.slice(0, 300) || `openhands exited ${res.exitCode}`);
+    const outcome = evaluateLiveDriverOutcome({
+      driverLabel: "openhands",
+      exitCode: res.exitCode,
+      summaryText,
+      defaultAxis,
+      expectStructuredVerdict: brief.expectStructuredVerdict,
+      timedOut: res.timedOut,
+      baseError,
+    });
+    const structured = outcome.structured;
+    const ok = outcome.ok;
+    const errorMsg = outcome.error;
 
     return {
       ok,
@@ -747,7 +861,7 @@ export class OpenHandsDriver implements WorkerDriver {
       commandsRun: [`${rawBin} --headless --json${mode !== "readonly" ? " --always-approve" : ""} -t ... (LLM_MODEL=${model})`],
       issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
       error: errorMsg,
-      failureKind: ok ? undefined : classifyWorkerFailure(errorMsg ?? summaryText, res.exitCode, res.timedOut),
+      failureKind: outcome.failureKind,
       timeoutKind: res.timeoutKind,
       lastActivityAgoMs: res.timedOut ? res.lastActivityAgoMs : undefined,
     };
@@ -834,18 +948,24 @@ export class AntigravityCliDriver implements WorkerDriver {
     const summaryText = parsed.text || res.stdout;
     const defaultAxis: StructuredReviewIssue["axis"] =
       brief.role === "reviewer_spec" ? "spec" : brief.role === "verifier" ? "runtime" : "standards";
-    const structured = brief.expectStructuredVerdict
-      ? parseStructuredVerdict(summaryText, defaultAxis)
-      : undefined;
-    const hasBlocking = (structured?.issues ?? []).some((i) => i.severity === "blocking");
-    const ok = res.exitCode === 0 && structured?.verdict !== "FAIL" && !hasBlocking;
-
-    const errorMsg =
+    const baseError =
       res.exitCode === 0
         ? undefined
         : res.timedOut
           ? formatWatchdogTimeoutError("antigravity-cli", res, brief.timeoutMs, brief.silenceTimeoutMs)
           : extractConciseCliError(res.stderr, summaryText.slice(0, 300) || `agy exited ${res.exitCode}`);
+    const outcome = evaluateLiveDriverOutcome({
+      driverLabel: "antigravity-cli",
+      exitCode: res.exitCode,
+      summaryText,
+      defaultAxis,
+      expectStructuredVerdict: brief.expectStructuredVerdict,
+      timedOut: res.timedOut,
+      baseError,
+    });
+    const structured = outcome.structured;
+    const ok = outcome.ok;
+    const errorMsg = outcome.error;
 
     return {
       ok,
@@ -869,7 +989,7 @@ export class AntigravityCliDriver implements WorkerDriver {
       ],
       issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
       error: errorMsg,
-      failureKind: ok ? undefined : classifyWorkerFailure(errorMsg ?? summaryText, res.exitCode, res.timedOut),
+      failureKind: outcome.failureKind,
       timeoutKind: res.timeoutKind,
       lastActivityAgoMs: res.timedOut ? res.lastActivityAgoMs : undefined,
     };

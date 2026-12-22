@@ -341,7 +341,7 @@ describe("Harness / Loop / Graph Upgrades (Approval Package, Incremental REQ Inv
     expect(third.status).toBe("DONE");
   });
 
-  test("7. Factory retro audits re-read/cache token waste and flags top expensive steps with SLICE/SCRIPT/LOWER_EFFORT", () => {
+  test("7. Factory retro audits uncached input token waste and flags top expensive steps with SLICE/SCRIPT/LOWER_EFFORT", () => {
     const dir = makeRepo("disabled");
     const auditDir = path.join(dir, ".sdd/audit");
     fs.mkdirSync(auditDir, { recursive: true });
@@ -358,7 +358,7 @@ describe("Harness / Loop / Graph Upgrades (Approval Package, Incremental REQ Inv
             model: "sonnet",
             verdict: "PASS",
             durationMs: 500,
-            usage: { inputTokens: 5000, cacheReadTokens: 85000, outputTokens: 2000, totalTokens: 92000, costUsd: 0.28, source: "cli" },
+            usage: { inputTokens: 85000, cacheReadTokens: 5000, outputTokens: 2000, totalTokens: 92000, costUsd: 0.28, source: "cli" },
             summary: "Implemented slice",
           },
           {
@@ -378,7 +378,7 @@ describe("Harness / Loop / Graph Upgrades (Approval Package, Incremental REQ Inv
     );
 
     const retro = buildFactoryRetro(dir, loadProject(dir));
-    expect(retro.tokenEfficiency.reReadSharePct).toBeGreaterThan(80);
+    expect(retro.tokenEfficiency.inputTokens).toBeGreaterThan(80000);
     expect(retro.tokenEfficiency.outputSharePct).toBeLessThan(5);
     expect(retro.tokenEfficiency.topExpensiveSteps[0].suggestion).toBe("SLICE");
     expect(retro.tokenEfficiency.topExpensiveSteps[1].suggestion).toBe("SCRIPT");

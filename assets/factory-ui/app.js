@@ -96,6 +96,10 @@
       ["Total Tokens", fmtTokens(o.totalTokens)],
       ["Total Spend", fmtUsd(o.totalCostUsd)],
     ];
+    if (typeof o.ledgerTokens === "number" && o.ledgerTokens > 0) {
+      const estTag = o.estimatedRunSharePct > 20 ? " (" + o.estimatedRunSharePct + "% est)" : "";
+      cards.push(["Ledger Spend", fmtUsd(o.ledgerCostUsd) + " · " + fmtTokens(o.ledgerTokens) + estTag]);
+    }
     for (const [label, val] of cards) {
       grid.appendChild(el("div", { className: "kpi-card" }, [
         el("div", { className: "kpi-label", text: label }),
@@ -446,12 +450,18 @@
       ]);
       const hbody = el("tbody");
       for (const h of snap.runHistory.slice().reverse()) {
+        const src = h.usageSource || "unknown";
+        const srcNode =
+          src === "estimated" || src === "mixed"
+            ? verdictPill(src.toUpperCase())
+            : el("span", { className: "mono muted", text: src });
         hbody.appendChild(el("tr", {}, [
           el("td", { className: "mono", text: h.projectId + "/" + h.initiativeId }),
           el("td", {}, [verdictPill(h.status)]),
           el("td", { className: "mono", text: h.driver + " (" + (h.rung || "default") + ")" }),
           el("td", { className: "mono", text: h.steps + " steps / " + h.fixCycles + " fixes" }),
           el("td", { className: "mono", text: fmtTokens(h.tokens) + " / " + fmtUsd(h.costUsd) }),
+          el("td", {}, [srcNode]),
           el("td", { className: "muted", text: h.note }),
         ]));
       }
@@ -463,6 +473,7 @@
             el("th", { text: "Driver / Rung" }),
             el("th", { text: "Steps / Fixes" }),
             el("th", { text: "Tokens / Cost" }),
+            el("th", { text: "Source" }),
             el("th", { text: "Note" }),
           ]),
         ]),
@@ -543,6 +554,20 @@
           gateRow.appendChild(verdictPill(gt.id + ":" + gt.status));
         }
         sub.appendChild(gateRow);
+        if (g.retroSummary.windowMeter) {
+          const wm = g.retroSummary.windowMeter;
+          const wmRow = el("div", { style: "margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap" }, [
+            verdictPill(wm.status === "compared" ? (wm.reliable ? "METER" : "UNRELIABLE") : "PENDING"),
+            el("span", { className: "mono muted", style: "font-size:12px", text: wm.note }),
+          ]);
+          sub.appendChild(wmRow);
+        }
+        if (g.retroSummary.offloadCandidates && g.retroSummary.offloadCandidates.length) {
+          sub.appendChild(el("h3", { text: "Efficiency & Offload Signals (" + g.retroSummary.offloadCandidates.length + ")" }));
+          for (const rec of g.retroSummary.offloadCandidates) {
+            sub.appendChild(el("div", { className: "mono muted", style: "font-size:12px;margin-bottom:4px", text: rec }));
+          }
+        }
         if (g.openIssues.length) {
           sub.appendChild(el("h3", { text: "Open Issues (" + g.openIssues.length + ")" }));
           for (const iss of g.openIssues.slice(0, 5)) {

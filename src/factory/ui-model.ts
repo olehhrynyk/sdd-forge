@@ -13,7 +13,7 @@ import {
 } from "./evidence-index.ts";
 import { readLiveRuns, type LiveRunSnapshot } from "./live-state.ts";
 import { buildWorkspaceInbox, type InboxItem } from "./operations.ts";
-import { buildFactoryRetro } from "./reliability.ts";
+import { buildFactoryRetro, readRunLedger, type EfficiencyWindowMeter } from "./reliability.ts";
 import { listSupervisedRuns, type SupervisedRunRecord } from "./run-supervisor.ts";
 import { listPullRequests } from "./vcs/index.ts";
 
@@ -101,6 +101,7 @@ export interface UiRunHistoryEntry {
   fixCycles: number;
   tokens: number;
   costUsd: number;
+  usageSource: "cli" | "estimated" | "mixed" | "offline" | "unknown";
   note: string;
 }
 
@@ -156,6 +157,8 @@ export interface UiGovernanceItem {
     reReadSharePct: number;
     timeoutBreakdown: { silence: number; wall: number; other: number };
     topHotspots: Array<{ layer: string; key: string; count: number }>;
+    windowMeter?: EfficiencyWindowMeter;
+    offloadCandidates?: string[];
   };
 }
 
@@ -195,6 +198,9 @@ export interface FactoryUiSnapshot {
     blockedCount: number;
     totalTokens: number;
     totalCostUsd: number;
+    ledgerTokens: number;
+    ledgerCostUsd: number;
+    estimatedRunSharePct: number;
   };
   inbox: Array<{
     projectId: string;
@@ -307,31 +313,23 @@ function readTimelineFile(
 }
 
 function readRunHistoryTsv(projectRoot: string, projectId: string): UiRunHistoryEntry[] {
-  const tsvPath = path.join(projectRoot, ".sdd/audit/factory-runs.tsv");
-  if (!fs.existsSync(tsvPath)) return [];
-  const out: UiRunHistoryEntry[] = [];
-  const lines = fs.readFileSync(tsvPath, "utf8").split(/\r?\n/).slice(1);
-  for (const line of lines.slice(-UI_CAPS.maxRunsHistory)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const cols = trimmed.split("\t");
-    if (cols.length < 10) continue;
-    out.push({
-      projectId,
-      timestamp: redactSensitiveText(cols[0], 40),
-      runId: redactSensitiveText(cols[1], 100),
-      initiativeId: redactSensitiveText(cols[2], 80),
-      status: redactSensitiveText(cols[3], 40),
-      driver: redactSensitiveText(cols[4], 40),
-      rung: redactSensitiveText(cols[5], 30),
-      steps: Number(cols[6]) || 0,
-      fixCycles: Number(cols[7]) || 0,
-      tokens: Number(cols[8]) || 0,
-      costUsd: Math.round((Number(cols[9]) || 0) * 10_000) / 10_000,
-      note: redactSensitiveText(cols[10] ?? "", UI_CAPS.maxSummaryChars),
-    });
-  }
-  return out;
+  const entries = readRunLedger(projectRoot);
+  if (entries.length === 0) return [];
+  return entries.slice(-UI_CAPS.maxRunsHistory).map((e) => ({
+    projectId,
+    timestamp: redactSensitiveText(e.timestamp, 40),
+    runId: redactSensitiveText(e.runId, 100),
+    initiativeId: redactSensitiveText(e.initiative, 80),
+    status: redactSensitiveText(e.status, 40),
+    driver: redactSensitiveText(e.driver, 40),
+    rung: redactSensitiveText(e.rung, 30),
+    steps: e.steps,
+    fixCycles: e.fixCycles,
+    tokens: e.tokens,
+    costUsd: Math.round(e.costUsd * 10_000) / 10_000,
+    usageSource: e.usageSource,
+    note: redactSensitiveText(e.note, UI_CAPS.maxSummaryChars),
+  }));
 }
 
 function readGlobalSlotLeases(): UiSlotSummary[] {
@@ -546,6 +544,18 @@ export function buildFactoryUiSnapshot(
             key: redactSensitiveText(h.key, 80),
             count: h.count,
           })),
+          ...(retro.windowMeter
+            ? {
+                windowMeter: {
+                  ...retro.windowMeter,
+                  note: redactSensitiveText(retro.windowMeter.note, 260),
+                },
+              }
+            : {}),
+          offloadCandidates: retro.recommendations
+            .filter((r) => r.startsWith("[Harness/Offload]") || r.startsWith("[Budget]"))
+            .slice(0, 4)
+            .map((r) => redactSensitiveText(r, 240)),
         },
       });
 
@@ -644,6 +654,14 @@ export function buildFactoryUiSnapshot(
   const activeWorkersCount = nonStaleRuns.reduce((sum, r) => sum + Object.keys(r.activeWorkers).length, 0);
   const totalTokens = timelines.reduce((sum, t) => sum + t.totalTokens, 0);
   const totalCostUsd = Math.round(timelines.reduce((sum, t) => sum + t.totalCostUsd, 0) * 10_000) / 10_000;
+  const activeLedgerRuns = runHistory.filter((r) => r.status.toUpperCase() !== "NO_CHANGE" && r.tokens > 0);
+  const ledgerTokens = activeLedgerRuns.reduce((sum, r) => sum + r.tokens, 0);
+  const ledgerCostUsd = Math.round(activeLedgerRuns.reduce((sum, r) => sum + r.costUsd, 0) * 10_000) / 10_000;
+  const estimatedLedgerRuns = activeLedgerRuns.filter(
+    (r) => r.usageSource === "estimated" || r.usageSource === "mixed",
+  ).length;
+  const estimatedRunSharePct =
+    activeLedgerRuns.length > 0 ? Math.round((estimatedLedgerRuns / activeLedgerRuns.length) * 1000) / 10 : 0;
 
   const qaAndEvidence = collectWorkspaceQaAndEvidence(absRoot, opts?.projectFilter);
   const supervisedRuns = listSupervisedRuns(absRoot);
@@ -668,6 +686,9 @@ export function buildFactoryUiSnapshot(
       blockedCount: inbox.filter((i) => i.bucket === "blocked").length,
       totalTokens,
       totalCostUsd,
+      ledgerTokens,
+      ledgerCostUsd,
+      estimatedRunSharePct,
     },
     inbox,
     activeRuns,

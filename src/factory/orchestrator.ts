@@ -6,7 +6,7 @@ import { compileProject } from "../compiler.ts";
 import { refreshContextGraph } from "../context-graph.ts";
 import { sumTokenUsages } from "../cost-tracker.ts";
 import { runPostRunSelfImprove } from "../evolve.ts";
-import { evaluateStageGate, type GatekeeperStage } from "../gatekeeper.ts";
+import { evaluateStageGate, evaluateStaticReviewArtifacts, type GatekeeperStage } from "../gatekeeper.ts";
 import { checkInputsHygiene } from "../inputs-hygiene.ts";
 import { computeInputsFingerprint } from "../inputs-manifest.ts";
 import { loadProject } from "../loader.ts";
@@ -14,7 +14,7 @@ import { captureFactoryFailureReplay } from "../qa-evidence.ts";
 import type { SandboxConfig } from "../sandbox/runner.ts";
 import { runSkillScout } from "../skill-scout.ts";
 import { resolveSpecialistLenses } from "../specialist-lenses.ts";
-import { writeTaskSpecSlice } from "../spec-slicer.ts";
+import { sliceSpecForTask, writeTaskSpecSlice } from "../spec-slicer.ts";
 import { runToolCapability } from "../tools-runner.ts";
 import type {
   AutonomyRung,
@@ -430,6 +430,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
         fixCycles: result.fixCyclesUsed,
         tokens: result.totalUsage?.totalTokens ?? 0,
         costUsd: result.totalUsage?.costUsd ?? 0,
+        usageSource: result.totalUsage?.source,
         note,
       });
       recordTimelineIncidents(rootDir, {
@@ -918,19 +919,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         "FAIL",
         reason,
       );
-      const totalUsageSoFar = sumTokenUsages(timeline.map((t) => t.usage));
-      appendFactoryRunLog(rootDir, {
-        runId,
-        initiativeId: activeProject.context.initiative.id,
-        driver: driverId,
-        rung: rungInfo?.effective,
-        status: "BUDGET_EXCEEDED",
-        steps: step,
-        fixCycles: fixCyclesUsed,
-        tokens: totalUsageSoFar?.totalTokens ?? 0,
-        costUsd: totalUsageSoFar?.costUsd ?? 0,
-        note: reason,
-      });
+      // Outer runFactory wrapper appends the single terminal factory-runs.tsv row per runId
       return {
         runId,
         status: "BUDGET_EXCEEDED",
@@ -2341,16 +2330,29 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           reloaded.context.stage.current = action.stage;
           reloaded.context.stage.status = "check_failed";
           persistContext(rootDir, reloaded.context, contextPath);
-          timeline.push({
-            timestamp: new Date().toISOString(),
-            step,
-            action: `CHECK_STAGE(${checkKey})`,
-            role: "gatekeeper",
-            model: "deterministic",
-            verdict: "FAIL",
-            durationMs: res.durationMs,
-            summary: gateCheck.failures.join("; "),
-          });
+          timeline.push(
+            {
+              timestamp: new Date().toISOString(),
+              step,
+              action: `RUN_STAGE(${action.stage})`,
+              role: action.role,
+              model,
+              verdict: "PASS",
+              durationMs: res.durationMs,
+              usage: res.usage,
+              summary: res.summary,
+            },
+            {
+              timestamp: new Date().toISOString(),
+              step,
+              action: `CHECK_STAGE(${checkKey})`,
+              role: "gatekeeper",
+              model: "deterministic",
+              verdict: "FAIL",
+              durationMs: 0,
+              summary: gateCheck.failures.join("; "),
+            },
+          );
           saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
           return {
             runId,
@@ -2359,6 +2361,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             blockedReason: `Stage '${checkKey}' gatekeeper failed: ${gateCheck.failures.join("; ")}`,
             fixCyclesUsed,
             stepsExecuted: step,
+            totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
             timeline,
           };
         }
@@ -2468,6 +2471,42 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       const { driver: implDriver, driverId: implDriverId } = getDriverForRole("implementer");
       const { model, effort } = roleModel(project, "implementer", implDriverId);
       const batch = action.tasks.slice(0, maxParallel);
+      // Pre-validate & build task-scoped spec slices BEFORE creating worktrees or dispatching workers
+      const specHasReqIds = /\bREQ-\d+\b/.test(project.specMd);
+      const prebuiltSlices = new Map<string, ReturnType<typeof writeTaskSpecSlice>>();
+      for (const task of batch) {
+        const hasSpec = Boolean(project.specMd.trim() && (task.spec_refs ?? []).length > 0);
+        if (!hasSpec) continue;
+        const previewSlice = sliceSpecForTask(project, task);
+        if (specHasReqIds && previewSlice.missingReqIds.length > 0) {
+          const reason = `Task ${task.id} references unknown/missing spec_refs [${previewSlice.missingReqIds.join(", ")}] not found in spec.md — refusing to dispatch implementer with incomplete spec slice.`;
+          timeline.push({
+            timestamp: new Date().toISOString(),
+            step,
+            action: `WAVE_${action.waveIndex}_SLICE_CHECK(${task.id})`,
+            role: "gatekeeper",
+            model: "deterministic",
+            verdict: "BLOCKED",
+            durationMs: 0,
+            summary: reason,
+          });
+          saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+          return {
+            runId,
+            status: "BLOCKED",
+            driver: implDriverId,
+            blockedReason: reason,
+            reconciliation: reconciliationSummary,
+            fixCyclesUsed,
+            stepsExecuted: step,
+            totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+            pullRequest: activePr ?? undefined,
+            timeline,
+          };
+        }
+        prebuiltSlices.set(task.id, writeTaskSpecSlice(rootDir, runId, task, project));
+      }
+
       options.onEvent?.(
         `[START] step ${step} WAVE_${action.waveIndex} [${batch.map((t) => t.id).join(", ")}] via implementer/${model} (driver=${implDriverId})...`,
       );
@@ -2479,17 +2518,23 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         const results = await Promise.all(
           batch.map(async (task, idx) => {
             const wt = worktrees[idx];
-            // Generate a task-scoped REQ-* spec slice so workers read only their slice's requirements
-            const hasSpec = Boolean(project.specMd.trim() && (task.spec_refs ?? []).length > 0);
-            const sliceInfo = hasSpec ? writeTaskSpecSlice(rootDir, runId, task, project) : null;
-            const pointers =
-              sliceInfo && sliceInfo.slice.matchedReqIds.length > 0
-                ? [contextPath, sliceInfo.relativePath]
-                : [
-                    contextPath,
-                    ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
-                    ...(project.context.artifacts?.design_path ? [project.context.artifacts.design_path] : []),
-                  ];
+            // Deliver task-scoped REQ-* spec slice cleanly to both shared and isolated worktrees:
+            // - Shared checkout (!wt.isolated): pass slice file pointer + inline context
+            // - Isolated worktree (wt.isolated): deliver slice inline in WorkerBrief (never dangling parent path, never untracked in wt.workDir where `git add -A` would commit it)
+            const sliceInfo = prebuiltSlices.get(task.id) ?? null;
+            const hasMatchedSlice = Boolean(sliceInfo && sliceInfo.slice.matchedReqIds.length > 0);
+            const pointers = hasMatchedSlice
+              ? wt.isolated
+                ? [contextPath]
+                : [contextPath, sliceInfo!.relativePath]
+              : [
+                  contextPath,
+                  ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
+                  ...(project.context.artifacts?.design_path ? [project.context.artifacts.design_path] : []),
+                ];
+            const inlineContext = hasMatchedSlice
+              ? [{ label: `Task Spec Slice (${task.id})`, content: sliceInfo!.slice.markdown }]
+              : undefined;
             const commentPolicyPromptNote = buildCommentPolicyPromptNote(project.config.quality_checks?.comments);
             const prSizePromptNote = buildPrSizePromptNote(project.config.quality_checks?.pr_size);
             const brief: WorkerBrief = {
@@ -2503,6 +2548,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               taskId: task.id,
               outputPaths: task.output_paths,
               pointers,
+              inlineContext,
               objective: `Implement vertical slice ${task.id} (${task.title}) at seam '${task.seam ?? "public"}' using upstream tdd + deslop.${commentPolicyPromptNote}${prSizePromptNote}${budgetWrapUpSuffix}`,
               timeoutMs: workerTimeoutMs,
             };
@@ -2515,9 +2561,12 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         reloaded.context.stage.current = "implementation";
         const sharedBatchAllowedPaths = [...new Set(batch.flatMap((t) => t.output_paths ?? []))];
 
-        for (const { task, wt, res } of results) {
-          if (!res.ok) {
-            if (contextBoardEnabled) {
+        // Accounting invariant: if ANY worker in the parallel batch failed, record usage for ALL
+        // completed workers in the batch before returning BLOCKED so paid sibling spend is never dropped.
+        const firstFailed = results.find((r) => !r.res.ok);
+        if (firstFailed) {
+          for (const { task, wt, res } of results) {
+            if (!res.ok && contextBoardEnabled) {
               postBoardGist(rootDir, boardScope, {
                 type: "FAIL",
                 anchor: task.output_paths?.[0] ?? task.id,
@@ -2534,23 +2583,28 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               model,
               taskId: task.id,
               worktree: wt.isolated ? wt.branchName : "shared",
-              verdict: "FAIL",
+              verdict: res.ok ? "PASS" : "FAIL",
               durationMs: res.durationMs,
+              usage: res.usage,
               timeoutKind: res.timeoutKind,
               lastActivityAgoMs: res.lastActivityAgoMs,
-              summary: res.error ?? res.summary,
+              summary: res.ok ? res.summary : (res.error ?? res.summary),
             });
-            saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
-            return {
-              runId,
-              status: "BLOCKED",
-              driver: driverId,
-              blockedReason: `Task ${task.id} failed: ${res.error ?? res.summary}`,
-              fixCyclesUsed,
-              stepsExecuted: step,
-              timeline,
-            };
           }
+          saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+          return {
+            runId,
+            status: "BLOCKED",
+            driver: driverId,
+            blockedReason: `Task ${firstFailed.task.id} failed: ${firstFailed.res.error ?? firstFailed.res.summary}`,
+            fixCyclesUsed,
+            stepsExecuted: step,
+            totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+            timeline,
+          };
+        }
+
+        for (const { task, wt, res } of results) {
 
           // IMP-011: Cross-driver mechanical diff-scope audit BEFORE merging isolated worktree into parent branch
           if (enforceDiffScope) {
@@ -2721,6 +2775,11 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           let lastWaveFixSummary = "";
           let lastWaveBlocking: Array<{ id: string; description: string; evidence: string }> = [];
 
+          const shouldRunWaveTestGate =
+            !options.dryRun &&
+            verifyDisk &&
+            (options.runTestGate === true || (enforceGates && driverId !== "mock" && !options.driver));
+
           while (!waveClean) {
             const waveRevBudgetHalt = checkRunBudget(`WAVE_${action.waveIndex}_REVIEW`, reloaded);
             if (waveRevBudgetHalt) return waveRevBudgetHalt;
@@ -2728,119 +2787,247 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             const waveReviewedFiles = [...new Set(liveBatchTasks.flatMap((t) => t.output_paths ?? []))];
             const waveLenses = resolveSpecialistLenses(waveReviewedFiles, reloaded);
             const waveTaskIds = batch.map((t) => t.id).join(", ");
-            const isWaveReReview = waveFixCycles > 0 && lastWaveBlocking.length > 0;
-            const waveReviewObjective = isWaveReReview
-              ? `CONVERGENT RE-REVIEW (Cycle ${waveFixCycles + 1}) of Wave ${action.waveIndex} tasks [${waveTaskIds}]. Verify ONLY that the previously raised blocking findings are resolved and caused no direct regressions — do NOT introduce new wishlist or net-new scope findings. Previously raised blocking findings:\n${lastWaveBlocking.map((b) => `- [${b.id}] ${b.description}${b.evidence ? ` (${b.evidence})` : ""}`).join("\n")}${draftRungPolicyNote}${budgetWrapUpSuffix}`
-              : `Independently audit Wave ${action.waveIndex} tasks [${waveTaskIds}] for seam integrity, SQL/data-model hygiene, PII safety, and spec fidelity before Wave ${action.waveIndex + 1} begins. Perform an EXHAUSTIVE single-pass audit and report EVERY blocking defect in one complete list so the fix cycle converges cleanly.${waveLenses.reviewObjectiveAddendum}${draftRungPolicyNote}${budgetWrapUpSuffix}`;
-
-            options.onEvent?.(
-              `[START] step ${step} WAVE_${action.waveIndex}_REVIEW via stage_reviewer/${waveRevModel.model} (driver=${waveRevDriverId})...`,
-            );
-            const waveRevBefore = enforceDiffScope ? captureWorkspaceMutationSnapshot(rootDir) : null;
-            const waveRevRes = await waveRevDriver.dispatch({
-              runId,
-              role: "stage_reviewer",
-              stage: `phase_review:${waveKey}`,
-              model: waveRevModel.model,
-              effort: waveRevModel.effort,
-              cwd: rootDir,
-              workerPreamblePath: preamble,
-              pointers: [
-                ".sdd/constitution.md",
-                contextPath,
-                ...waveLenses.checklistPointers,
-                ...waveReviewedFiles,
-              ],
-              objective: waveReviewObjective,
-              timeoutMs: workerTimeoutMs,
-              accessMode: "readonly",
-              expectStructuredVerdict: true,
-            });
-            const waveRevGuard = enforceReadonlyOrVerifyGuard(
-              `wave_review:${waveKey}`,
-              `stage_reviewer[${waveRevDriverId}]`,
-              "readonly",
-              waveRevBefore,
-              reloaded,
-            );
-            if (waveRevGuard) return waveRevGuard;
-            const waveBlocking = (waveRevRes.issues ?? []).filter((i) => i.severity === "blocking");
             reloaded.context.phase_reviews = reloaded.context.phase_reviews ?? {};
 
-            if (!waveRevRes.ok && (waveRevRes.failureKind === "environment" || waveRevRes.failureKind === "timeout")) {
-              persistContext(rootDir, reloaded.context, contextPath);
-              saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
-              return {
-                runId,
-                status: "ENVIRONMENT_FAILURE",
-                driver: waveRevDriverId,
-                blockedReason: `[${waveRevRes.failureKind}] Wave ${action.waveIndex} reviewer (${waveRevDriverId}) failed: ${waveRevRes.error ?? waveRevRes.summary}`,
-                reconciliation: reconciliationSummary,
-                fixCyclesUsed,
-                stepsExecuted: step,
-                totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
-                timeline,
-              };
-            }
+            let waveBlocking: Array<{
+              id: string;
+              axis: "standards" | "spec" | "runtime" | "doubt";
+              severity: "blocking" | "advisory";
+              description: string;
+              evidence: string;
+              status: "open";
+            }> = [];
+            let waveRevRes: Awaited<ReturnType<typeof waveRevDriver.dispatch>> | null = null;
+            let skippedReviewForTestFailure = false;
 
-            if (waveRevRes.ok && waveBlocking.length === 0) {
-              reloaded.context.phase_reviews[waveKey] = {
-                status: "pass",
-                reviewer_driver: waveRevDriverId,
-                reviewer_model: waveRevModel.model,
-                reviewed_at: new Date().toISOString(),
-                artifact_sha: computeStageArtifactSha(rootDir, reloaded, waveKey, waveReviewedFiles),
-                reviewed_files: waveReviewedFiles,
-                notes: waveRevRes.summary.slice(0, 300),
-              };
-              // Prune resolved rejected_approaches for this wave and archive resolved issues so context stays compact
-              if (reloaded.context.rejected_approaches?.length) {
-                reloaded.context.rejected_approaches = reloaded.context.rejected_approaches.filter(
-                  (r) => r.scope !== waveKey,
-                );
-              }
-              maybeArchiveResolvedIssues(reloaded);
-              lastWaveBlocking = [];
-              timeline.push({
-                timestamp: new Date().toISOString(),
-                step,
-                action: `WAVE_${action.waveIndex}_REVIEW`,
-                role: `stage_reviewer[${waveRevDriverId}]`,
-                model: waveRevModel.model,
-                verdict: "PASS",
-                durationMs: waveRevRes.durationMs,
-                usage: waveRevRes.usage,
-                summary: waveRevRes.summary,
+            // Slice B: $0.00 mechanical test_runner pre-gate before paid per-wave LLM review/re-review
+            if (shouldRunWaveTestGate) {
+              const waveTestRes = await runToolCapability(rootDir, "test_runner", {
+                stage: "implementation",
+                timeoutMs: Math.min(workerTimeoutMs, 180_000),
               });
-              if (activePr) {
-                activePr = vcs.postComment({
-                  rootDir,
-                  pr: activePr,
-                  actionId: makeActionId([
-                    "vcs-wave-review-pass",
-                    reloaded.context.initiative.id,
-                    waveKey,
-                    reloaded.context.phase_reviews[waveKey].artifact_sha,
-                  ]),
-                  comment: {
-                    author: `stage_reviewer[${waveRevDriverId}]`,
-                    role: "stage_reviewer",
-                    stage: `wave_${action.waveIndex}_review`,
+              if (waveTestRes.ran) {
+                const ranAt = new Date().toISOString();
+                reloaded.context.checks = reloaded.context.checks ?? {};
+                if (waveTestRes.missingBinary) {
+                  reloaded.context.checks.test_runner = {
+                    status: "fail",
+                    ran_at: ranAt,
+                    failures: [`Missing test_runner binary for command '${waveTestRes.command}' (exit ${waveTestRes.exitCode})`],
+                  };
+                  persistContext(rootDir, reloaded.context, contextPath);
+                  timeline.push({
+                    timestamp: ranAt,
+                    step,
+                    action: `WAVE_${action.waveIndex}_TEST_GATE`,
+                    role: "gatekeeper:test_runner",
+                    model: "deterministic",
+                    verdict: "FAIL",
+                    durationMs: waveTestRes.durationMs,
+                    summary: `Missing test_runner binary: ${waveTestRes.command}`,
+                  });
+                  saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+                  return {
+                    runId,
+                    status: "ENVIRONMENT_FAILURE",
+                    driver: driverId,
+                    blockedReason: `Configured .sdd/tools.yaml test_runner binary not found for '${waveTestRes.command}' (exit ${waveTestRes.exitCode}).`,
+                    reconciliation: reconciliationSummary,
+                    fixCyclesUsed,
+                    stepsExecuted: step,
+                    totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+                    pullRequest: activePr ?? undefined,
+                    timeline,
+                  };
+                }
+                if (!waveTestRes.ok) {
+                  skippedReviewForTestFailure = true;
+                  const failDetail = `Command '${waveTestRes.command}' failed (exit ${waveTestRes.exitCode}): ${waveTestRes.outputTail.slice(0, 600)}`;
+                  reloaded.context.checks.test_runner = {
+                    status: "fail",
+                    ran_at: ranAt,
+                    failures: [failDetail],
+                  };
+                  waveBlocking = [
+                    {
+                      id: `GATE-WAVE-TEST-${action.waveIndex}-${waveFixCycles + 1}`,
+                      axis: "standards",
+                      severity: "blocking",
+                      description: `Mechanical test_runner pre-wave gate failed (exit ${waveTestRes.exitCode}): ${waveTestRes.command}`,
+                      evidence: waveTestRes.outputTail.slice(0, 500) || `command='${waveTestRes.command}' exit=${waveTestRes.exitCode}`,
+                      status: "open",
+                    },
+                  ];
+                  timeline.push({
+                    timestamp: ranAt,
+                    step,
+                    action: `WAVE_${action.waveIndex}_TEST_GATE`,
+                    role: "gatekeeper:test_runner",
+                    model: "deterministic",
+                    verdict: "FAIL",
+                    durationMs: waveTestRes.durationMs,
+                    summary: failDetail.slice(0, 300),
+                  });
+                  appendAudit(
+                    rootDir,
+                    reloaded.context.artifacts?.audit_trail_path,
+                    "implementation",
+                    "gatekeeper:test_runner",
+                    `sdd-factory:wave-${action.waveIndex}-test-gate`,
+                    "FAIL",
+                    failDetail.slice(0, 200),
+                  );
+                  options.onEvent?.(
+                    `[WAVE-TEST-GATE] Wave ${action.waveIndex} test_runner FAILED (exit ${waveTestRes.exitCode}) — skipping paid wave LLM reviewer ($0.00) and routing to WAVE_FIX.`,
+                  );
+                } else {
+                  reloaded.context.checks.test_runner = {
+                    status: "pass",
+                    ran_at: ranAt,
+                    failures: [],
+                  };
+                  timeline.push({
+                    timestamp: ranAt,
+                    step,
+                    action: `WAVE_${action.waveIndex}_TEST_GATE`,
+                    role: "gatekeeper:test_runner",
+                    model: "deterministic",
                     verdict: "PASS",
-                    body: waveRevRes.summary,
-                  },
-                });
-              }
-              waveClean = true;
-              for (const t of batch) {
-                const targetTask = reloaded.context.tasks.find((x) => x.id === t.id);
-                if (targetTask) {
-                  targetTask.status = "done";
-                  targetTask.spec_slice_sha = computeTaskSpecSliceSha(reloaded, targetTask);
-                  targetTask.invalidated_reason = null;
+                    durationMs: waveTestRes.durationMs,
+                    summary: `Passed '${waveTestRes.command}' in ${waveTestRes.durationMs}ms`,
+                  });
                 }
               }
-              break;
+            }
+
+            if (!skippedReviewForTestFailure) {
+              const isWaveReReview = waveFixCycles > 0 && lastWaveBlocking.length > 0;
+              const waveReviewObjective = isWaveReReview
+                ? `CONVERGENT RE-REVIEW (Cycle ${waveFixCycles + 1}) of Wave ${action.waveIndex} tasks [${waveTaskIds}]. Verify ONLY that the previously raised blocking findings are resolved and caused no direct regressions — do NOT introduce new wishlist or net-new scope findings. Previously raised blocking findings:\n${lastWaveBlocking.map((b) => `- [${b.id}] ${b.description}${b.evidence ? ` (${b.evidence})` : ""}`).join("\n")}${draftRungPolicyNote}${budgetWrapUpSuffix}`
+                : `Independently audit Wave ${action.waveIndex} tasks [${waveTaskIds}] for seam integrity, SQL/data-model hygiene, PII safety, and spec fidelity before Wave ${action.waveIndex + 1} begins. Perform an EXHAUSTIVE single-pass audit and report EVERY blocking defect in one complete list so the fix cycle converges cleanly.${waveLenses.reviewObjectiveAddendum}${draftRungPolicyNote}${budgetWrapUpSuffix}`;
+
+              options.onEvent?.(
+                `[START] step ${step} WAVE_${action.waveIndex}_REVIEW via stage_reviewer/${waveRevModel.model} (driver=${waveRevDriverId})...`,
+              );
+              const waveRevBefore = enforceDiffScope ? captureWorkspaceMutationSnapshot(rootDir) : null;
+              waveRevRes = await waveRevDriver.dispatch({
+                runId,
+                role: "stage_reviewer",
+                stage: `phase_review:${waveKey}`,
+                model: waveRevModel.model,
+                effort: waveRevModel.effort,
+                cwd: rootDir,
+                workerPreamblePath: preamble,
+                pointers: [
+                  ".sdd/constitution.md",
+                  contextPath,
+                  ...waveLenses.checklistPointers,
+                  ...waveReviewedFiles,
+                ],
+                objective: waveReviewObjective,
+                timeoutMs: workerTimeoutMs,
+                accessMode: "readonly",
+                expectStructuredVerdict: true,
+              });
+              const waveRevGuard = enforceReadonlyOrVerifyGuard(
+                `wave_review:${waveKey}`,
+                `stage_reviewer[${waveRevDriverId}]`,
+                "readonly",
+                waveRevBefore,
+                reloaded,
+              );
+              if (waveRevGuard) return waveRevGuard;
+              waveBlocking = (waveRevRes.issues ?? []).filter((i) => i.severity === "blocking");
+
+              if (!waveRevRes.ok && (waveRevRes.failureKind === "environment" || waveRevRes.failureKind === "timeout" || waveBlocking.length === 0)) {
+                timeline.push({
+                  timestamp: new Date().toISOString(),
+                  step,
+                  action: `WAVE_${action.waveIndex}_REVIEW`,
+                  role: `stage_reviewer[${waveRevDriverId}]`,
+                  model: waveRevModel.model,
+                  verdict: "FAIL",
+                  durationMs: waveRevRes.durationMs,
+                  usage: waveRevRes.usage,
+                  timeoutKind: waveRevRes.timeoutKind,
+                  lastActivityAgoMs: waveRevRes.lastActivityAgoMs,
+                  summary: waveRevRes.error ?? waveRevRes.summary,
+                });
+                persistContext(rootDir, reloaded.context, contextPath);
+                saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+                const isEnv = waveRevRes.failureKind === "environment" || waveRevRes.failureKind === "timeout";
+                return {
+                  runId,
+                  status: isEnv ? "ENVIRONMENT_FAILURE" : "BLOCKED",
+                  driver: waveRevDriverId,
+                  blockedReason: `[${waveRevRes.failureKind ?? "invalid_review"}] Wave ${action.waveIndex} reviewer (${waveRevDriverId}) failed without actionable blocking issues: ${waveRevRes.error ?? waveRevRes.summary}`,
+                  reconciliation: reconciliationSummary,
+                  fixCyclesUsed,
+                  stepsExecuted: step,
+                  totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+                  timeline,
+                };
+              }
+
+              if (waveRevRes.ok && waveBlocking.length === 0) {
+                reloaded.context.phase_reviews[waveKey] = {
+                  status: "pass",
+                  reviewer_driver: waveRevDriverId,
+                  reviewer_model: waveRevModel.model,
+                  reviewed_at: new Date().toISOString(),
+                  artifact_sha: computeStageArtifactSha(rootDir, reloaded, waveKey, waveReviewedFiles),
+                  reviewed_files: waveReviewedFiles,
+                  notes: waveRevRes.summary.slice(0, 300),
+                };
+                // Prune resolved rejected_approaches for this wave and archive resolved issues so context stays compact
+                if (reloaded.context.rejected_approaches?.length) {
+                  reloaded.context.rejected_approaches = reloaded.context.rejected_approaches.filter(
+                    (r) => r.scope !== waveKey,
+                  );
+                }
+                maybeArchiveResolvedIssues(reloaded);
+                lastWaveBlocking = [];
+                timeline.push({
+                  timestamp: new Date().toISOString(),
+                  step,
+                  action: `WAVE_${action.waveIndex}_REVIEW`,
+                  role: `stage_reviewer[${waveRevDriverId}]`,
+                  model: waveRevModel.model,
+                  verdict: "PASS",
+                  durationMs: waveRevRes.durationMs,
+                  usage: waveRevRes.usage,
+                  summary: waveRevRes.summary,
+                });
+                if (activePr) {
+                  activePr = vcs.postComment({
+                    rootDir,
+                    pr: activePr,
+                    actionId: makeActionId([
+                      "vcs-wave-review-pass",
+                      reloaded.context.initiative.id,
+                      waveKey,
+                      reloaded.context.phase_reviews[waveKey].artifact_sha,
+                    ]),
+                    comment: {
+                      author: `stage_reviewer[${waveRevDriverId}]`,
+                      role: "stage_reviewer",
+                      stage: `wave_${action.waveIndex}_review`,
+                      verdict: "PASS",
+                      body: waveRevRes.summary,
+                    },
+                  });
+                }
+                waveClean = true;
+                for (const t of batch) {
+                  const targetTask = reloaded.context.tasks.find((x) => x.id === t.id);
+                  if (targetTask) {
+                    targetTask.status = "done";
+                    targetTask.spec_slice_sha = computeTaskSpecSliceSha(reloaded, targetTask);
+                    targetTask.invalidated_reason = null;
+                  }
+                }
+                break;
+              }
             }
 
             lastWaveBlocking = waveBlocking.map((b) => ({
@@ -2849,9 +3036,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               evidence: b.evidence,
             }));
 
-            // Record rejected approach if a prior wave fix failed to clear review
+            // Record rejected approach if a prior wave fix failed to clear review/test gate
             if (waveFixCycles > 0 && lastWaveFixSummary) {
-              const rejectionReason = (waveBlocking.map((b) => b.description).join("; ") || waveRevRes.summary).slice(0, 220);
+              const rejectionReason = (waveBlocking.map((b) => b.description).join("; ") || waveRevRes?.summary || "wave gate failed").slice(0, 220);
               reloaded.context.rejected_approaches = reloaded.context.rejected_approaches ?? [];
               reloaded.context.rejected_approaches.push({
                 scope: waveKey,
@@ -2879,40 +3066,42 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             reloaded.context.issues = [...(reloaded.context.issues ?? []), ...waveBlocking];
             reloaded.context.phase_reviews[waveKey] = {
               status: "fail",
-              reviewer_driver: waveRevDriverId,
-              reviewer_model: waveRevModel.model,
+              reviewer_driver: skippedReviewForTestFailure ? "gatekeeper:test_runner" : waveRevDriverId,
+              reviewer_model: skippedReviewForTestFailure ? "deterministic" : waveRevModel.model,
               reviewed_at: new Date().toISOString(),
-              notes: waveRevRes.error ?? waveBlocking.map((b) => b.description).join("; ") ?? waveRevRes.summary,
+              notes: waveRevRes?.error ?? waveBlocking.map((b) => b.description).join("; ") ?? waveRevRes?.summary ?? "wave check failed",
             };
-            timeline.push({
-              timestamp: new Date().toISOString(),
-              step,
-              action: `WAVE_${action.waveIndex}_REVIEW`,
-              role: `stage_reviewer[${waveRevDriverId}]`,
-              model: waveRevModel.model,
-              verdict: "FAIL",
-              durationMs: waveRevRes.durationMs,
-              usage: waveRevRes.usage,
-              summary: waveRevRes.error ?? waveRevRes.summary,
-            });
-            if (activePr) {
-              activePr = vcs.postComment({
-                rootDir,
-                pr: activePr,
-                comment: {
-                  author: `stage_reviewer[${waveRevDriverId}]`,
-                  role: "stage_reviewer",
-                  stage: `wave_${action.waveIndex}_review`,
-                  verdict: "FAIL",
-                  body: waveRevRes.error ?? waveRevRes.summary,
-                  issues: waveBlocking.map((b) => ({
-                    id: b.id,
-                    severity: b.severity,
-                    description: b.description,
-                    evidence: b.evidence,
-                  })),
-                },
+            if (!skippedReviewForTestFailure && waveRevRes) {
+              timeline.push({
+                timestamp: new Date().toISOString(),
+                step,
+                action: `WAVE_${action.waveIndex}_REVIEW`,
+                role: `stage_reviewer[${waveRevDriverId}]`,
+                model: waveRevModel.model,
+                verdict: "FAIL",
+                durationMs: waveRevRes.durationMs,
+                usage: waveRevRes.usage,
+                summary: waveRevRes.error ?? waveRevRes.summary,
               });
+              if (activePr) {
+                activePr = vcs.postComment({
+                  rootDir,
+                  pr: activePr,
+                  comment: {
+                    author: `stage_reviewer[${waveRevDriverId}]`,
+                    role: "stage_reviewer",
+                    stage: `wave_${action.waveIndex}_review`,
+                    verdict: "FAIL",
+                    body: waveRevRes.error ?? waveRevRes.summary,
+                    issues: waveBlocking.map((b) => ({
+                      id: b.id,
+                      severity: b.severity,
+                      description: b.description,
+                      evidence: b.evidence,
+                    })),
+                  },
+                });
+              }
             }
 
             const curWaveSig = computeDefectSignature(waveBlocking);
@@ -3292,6 +3481,89 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         }
       }
 
+      // Slice B: $0.00 deterministic static review pre-gate (anti-slop, secrets, SQL/ETL/AI, test integrity,
+      // comment policy, PR size budget, ODPS/ODCS) BEFORE paying for Stage 5 LLM reviewers + critic.
+      let staticPreGatePassedDiffSha: string | null = null;
+      if (!options.dryRun && enforceGates && verifyDisk) {
+        const reloadedStatic = loadProject(rootDir, loadOpts);
+        const staticRes = evaluateStaticReviewArtifacts(reloadedStatic);
+        const ranAt = new Date().toISOString();
+        if (staticRes.failures.length > 0) {
+          reloadedStatic.context.stage.current = "validation";
+          reloadedStatic.context.stage.status = "in_progress";
+          reloadedStatic.context.issues = reloadedStatic.context.issues ?? [];
+          for (let i = 0; i < staticRes.failures.length; i++) {
+            reloadedStatic.context.issues.push({
+              id: `GATE-STATIC-${action.cycle}-${i + 1}`,
+              axis: "standards",
+              severity: "blocking",
+              description: staticRes.failures[i],
+              evidence: "sdd check --stage review (pre-review static gate)",
+              status: "open",
+            });
+          }
+          persistContext(rootDir, reloadedStatic.context, contextPath);
+          timeline.push({
+            timestamp: ranAt,
+            step,
+            action: `STATIC_REVIEW_GATE(cycle=${action.cycle})`,
+            role: "gatekeeper:static",
+            model: "deterministic",
+            verdict: "FAIL",
+            durationMs: 0,
+            summary: `${staticRes.failures.length} static violation(s): ${staticRes.failures[0].slice(0, 200)}`,
+          });
+          appendAudit(
+            rootDir,
+            reloadedStatic.context.artifacts?.audit_trail_path,
+            "validation",
+            "gatekeeper:static",
+            `sdd-factory:static-gate-cycle-${action.cycle}`,
+            "FAIL",
+            staticRes.failures.slice(0, 3).join("; ").slice(0, 220),
+          );
+          options.onEvent?.(
+            `[STATIC-GATE] Pre-review static gatekeeper found ${staticRes.failures.length} violation(s) — short-circuiting Stage 5 LLM reviewers ($0.00) and routing to RUN_FIX_CYCLE.`,
+          );
+          const openStatic = reloadedStatic.context.issues.filter(
+            (i) => i.severity === "blocking" && i.status === "open",
+          );
+          const curSig = computeDefectSignature(
+            openStatic.map((b) => ({
+              axis: String(b.axis ?? "standards"),
+              severity: String(b.severity ?? "blocking"),
+              description: String(b.description ?? ""),
+              evidence: String(b.evidence ?? ""),
+            })),
+          );
+          const curDiff = computeWorkingTreeDiffSha(rootDir);
+          if (
+            enableStallDetection &&
+            stage5FixCyclesUsed > 0 &&
+            prevStage5DefectSig === curSig &&
+            prevStage5DiffSha === curDiff
+          ) {
+            saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+            return {
+              runId,
+              status: "STALLED",
+              driver: driverId,
+              blockedReason: `Stage 5 static review gate stalled after fix cycle ${stage5FixCyclesUsed}: identical violations and zero diff change.`,
+              reconciliation: reconciliationSummary,
+              fixCyclesUsed,
+              stepsExecuted: step,
+              totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+              pullRequest: activePr ?? undefined,
+              timeline,
+            };
+          }
+          prevStage5DefectSig = curSig;
+          prevStage5DiffSha = curDiff;
+          continue;
+        }
+        staticPreGatePassedDiffSha = computeWorkingTreeDiffSha(rootDir);
+      }
+
       const { driver: stdDriver, driverId: stdDriverId } = getDriverForRole("reviewer_standards");
       const { driver: specDriver, driverId: specDriverId } = getDriverForRole("reviewer_spec");
       const [stdModel, specModel] = [
@@ -3363,7 +3635,71 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         reloaded.context.issues.push(iss);
       }
 
+      // Accounting invariant: record both completed Stage 5 reviewers ONCE right after dispatch
+      // so the follow-on adversarial_critic budget check and any early exit see accurate spend.
+      const stdHasBlocking = (stdRes.issues ?? []).some((i) => i.severity === "blocking");
+      const specHasBlocking = (specRes.issues ?? []).some((i) => i.severity === "blocking");
+      timeline.push(
+        {
+          timestamp: new Date().toISOString(),
+          step,
+          action: `REVIEW_STANDARDS(cycle=${action.cycle})`,
+          role: "reviewer_standards",
+          model: stdModel.model,
+          verdict: stdRes.ok && !stdHasBlocking ? "PASS" : "FAIL",
+          durationMs: stdRes.durationMs,
+          usage: stdRes.usage,
+          timeoutKind: stdRes.timeoutKind,
+          lastActivityAgoMs: stdRes.lastActivityAgoMs,
+          summary: stdRes.error ?? stdRes.summary,
+        },
+        {
+          timestamp: new Date().toISOString(),
+          step,
+          action: `REVIEW_SPEC(cycle=${action.cycle})`,
+          role: "reviewer_spec",
+          model: specModel.model,
+          verdict: specRes.ok && !specHasBlocking ? "PASS" : "FAIL",
+          durationMs: specRes.durationMs,
+          usage: specRes.usage,
+          timeoutKind: specRes.timeoutKind,
+          lastActivityAgoMs: specRes.lastActivityAgoMs,
+          summary: specRes.error ?? specRes.summary,
+        },
+      );
+
+      // Fail-closed review contract: if either Stage 5 reviewer failed without producing blocking defects
+      // (e.g. malformed/missing structured verdict, timeout, transport error), NEVER advance to awaiting_gate.
+      const stdHarnessFail = !stdRes.ok && !stdHasBlocking;
+      const specHarnessFail = !specRes.ok && !specHasBlocking;
+      if (stdHarnessFail || specHarnessFail) {
+        reloaded.context.stage.status = "in_progress";
+        persistContext(rootDir, reloaded.context, contextPath);
+        saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+        const failParts: string[] = [];
+        if (stdHarnessFail) failParts.push(`reviewer_standards: ${stdRes.error ?? stdRes.summary}`);
+        if (specHarnessFail) failParts.push(`reviewer_spec: ${specRes.error ?? specRes.summary}`);
+        const isEnvFailure =
+          (stdHarnessFail && (stdRes.failureKind === "environment" || stdRes.failureKind === "timeout")) ||
+          (specHarnessFail && (specRes.failureKind === "environment" || specRes.failureKind === "timeout"));
+        return {
+          runId,
+          status: isEnvFailure ? "ENVIRONMENT_FAILURE" : "BLOCKED",
+          driver: stdHarnessFail ? stdDriverId : specDriverId,
+          blockedReason: `Stage 5 two-axis review failed closed without a valid PASS/FAIL verdict: ${failParts.join(" | ")}`,
+          reconciliation: reconciliationSummary,
+          fixCyclesUsed,
+          stepsExecuted: step,
+          totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+          pullRequest: activePr ?? undefined,
+          timeline,
+        };
+      }
+
       // IMP-003: Triggered Evidence-Only `adversarial_critic` (`governance.doubt_driven`)
+      let criticHarnessFailureReason: string | null = null;
+      let criticFailureKind: "environment" | "timeout" | "defect" | undefined;
+      let criticFailedDriverId: FactoryDriverId | undefined;
       const allowDoubtDispatch =
         options.runDoubtCritic ?? (driverId !== "mock" && !options.driver);
       const doubtEval = evaluateDoubtDrivenTriggers(rootDir, reloaded, stage5ChangedFiles);
@@ -3418,6 +3754,11 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         }
         const doubtBlockingCount = verifiedDoubt.filter((i) => i.severity === "blocking").length;
         const doubtPassed = criticRes.ok && doubtBlockingCount === 0;
+        if (!criticRes.ok && doubtBlockingCount === 0) {
+          criticHarnessFailureReason = `adversarial_critic (${criticDriverId}) failed closed without blocking evidence: ${criticRes.error ?? criticRes.summary}`;
+          criticFailureKind = criticRes.failureKind;
+          criticFailedDriverId = criticDriverId;
+        }
         const criticRanAt = new Date().toISOString();
 
         reloaded.context.doubt_audit = {
@@ -3473,9 +3814,13 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         }
       }
 
-      // Also run deterministic anti-slop review gatekeeper
+      // Re-run deterministic review gatekeeper only if pre-review static gate didn't already verify this exact working tree snapshot
       if (enforceGates) {
-        const revGate = evaluateStageGate(reloaded, "review", { verifyOutputFilesOnDisk: verifyDisk });
+        const alreadyVerifiedStatic =
+          staticPreGatePassedDiffSha !== null && staticPreGatePassedDiffSha === computeWorkingTreeDiffSha(rootDir);
+        const revGate = evaluateStageGate(reloaded, "review", {
+          verifyOutputFilesOnDisk: verifyDisk && !alreadyVerifiedStatic,
+        });
         for (const failMsg of revGate.failures) {
           if (!failMsg.includes("unresolved blocking issue")) {
             reloaded.context.issues.push({
@@ -3491,6 +3836,26 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       }
 
       const openBlocking = reloaded.context.issues.filter((i) => i.severity === "blocking" && i.status === "open");
+      if (criticHarnessFailureReason && openBlocking.length === 0) {
+        reloaded.context.stage.status = "in_progress";
+        persistContext(rootDir, reloaded.context, contextPath);
+        saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+        return {
+          runId,
+          status:
+            criticFailureKind === "environment" || criticFailureKind === "timeout"
+              ? "ENVIRONMENT_FAILURE"
+              : "BLOCKED",
+          driver: criticFailedDriverId ?? driverId,
+          blockedReason: criticHarnessFailureReason,
+          reconciliation: reconciliationSummary,
+          fixCyclesUsed,
+          stepsExecuted: step,
+          totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+          pullRequest: activePr ?? undefined,
+          timeline,
+        };
+      }
       if (openBlocking.length === 0) {
         // Prune resolved rejected approaches for validation scope and archive resolved issues once clean
         if (reloaded.context.rejected_approaches?.length) {
@@ -3531,30 +3896,6 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       reloaded.context.stage.status = openBlocking.length > 0 ? "in_progress" : "awaiting_gate";
       persistContext(rootDir, reloaded.context, contextPath);
 
-      timeline.push(
-        {
-          timestamp: new Date().toISOString(),
-          step,
-          action: `REVIEW_STANDARDS(cycle=${action.cycle})`,
-          role: "reviewer_standards",
-          model: stdModel.model,
-          verdict: stdRes.ok && (stdRes.issues ?? []).every((i) => i.severity !== "blocking") ? "PASS" : "FAIL",
-          durationMs: stdRes.durationMs,
-          usage: stdRes.usage,
-          summary: stdRes.summary,
-        },
-        {
-          timestamp: new Date().toISOString(),
-          step,
-          action: `REVIEW_SPEC(cycle=${action.cycle})`,
-          role: "reviewer_spec",
-          model: specModel.model,
-          verdict: specRes.ok && (specRes.issues ?? []).every((i) => i.severity !== "blocking") ? "PASS" : "FAIL",
-          durationMs: specRes.durationMs,
-          usage: specRes.usage,
-          summary: specRes.summary,
-        },
-      );
       appendAudit(
         rootDir,
         reloaded.context.artifacts?.audit_trail_path,
@@ -3694,6 +4035,19 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       lastStage5FixSummary = res.summary;
 
       if (!res.ok && (res.failureKind === "environment" || res.failureKind === "timeout")) {
+        timeline.push({
+          timestamp: new Date().toISOString(),
+          step,
+          action: `FIX_CYCLE(${action.cycle})`,
+          role: "implementer",
+          model,
+          verdict: "FAIL",
+          durationMs: res.durationMs,
+          usage: res.usage,
+          timeoutKind: res.timeoutKind,
+          lastActivityAgoMs: res.lastActivityAgoMs,
+          summary: res.error ?? res.summary,
+        });
         saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
         return {
           runId,

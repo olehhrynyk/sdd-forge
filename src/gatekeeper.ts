@@ -219,10 +219,20 @@ export function evaluateStageGate(
         failures.push("Horizontal-slicing violation: multi-task plan has zero 'vertical_slice' tasks.");
       }
       const specReqs = extractReqIds(project.specMd);
+      const specReqSet = new Set(specReqs);
       const coveredReqs = new Set(tasks.flatMap((t) => t.spec_refs ?? []));
       for (const reqId of specReqs) {
         if (!coveredReqs.has(reqId)) {
           failures.push(`Spec requirement '${reqId}' is not mapped to any task in spec_refs.`);
+        }
+      }
+      if (specReqs.length > 0) {
+        for (const t of tasks) {
+          for (const ref of t.spec_refs ?? []) {
+            if (/^REQ-\d+$/.test(ref) && !specReqSet.has(ref)) {
+              failures.push(`Task ${t.id} references unknown spec_ref '${ref}' not found in spec.md.`);
+            }
+          }
         }
       }
       const prSizeCfg = project.config.quality_checks?.pr_size;
@@ -282,127 +292,9 @@ export function evaluateStageGate(
 
     // Deterministic anti-slop, secret, & SQL/Data-Model static scan on declared output_paths on disk
     if (verifyDisk) {
-      const hasDataPack = project.activePacks.some(
-        (p) => p.id === "data-engineering" || p.id === "open-data-product",
-      );
-      const piiCandidates = (project.context.discovery?.entities ?? []).flatMap((e) =>
-        Array.isArray(e.pii_candidates) ? e.pii_candidates.map(String) : [],
-      );
-      const checkedPaths = new Set<string>();
-      for (const t of project.context.tasks ?? []) {
-        for (const outRel of t.output_paths ?? []) {
-          if (checkedPaths.has(outRel)) continue;
-          checkedPaths.add(outRel);
-          const full = path.join(project.rootDir, outRel);
-          if (!fs.existsSync(full)) continue;
-          const content = fs.readFileSync(full, "utf8");
-          for (const pat of SLOP_PATTERNS) {
-            if (pat.regex.test(content)) {
-              failures.push(`Anti-slop violation in '${outRel}': ${pat.label}`);
-            }
-          }
-          for (const sec of scanContentForSecrets(outRel, content)) {
-            failures.push(`Secret leak violation in '${outRel}' [${sec.rule}]: ${sec.message}`);
-          }
-          if (hasDataPack) {
-            const sqlRes = checkSqlAndDataModel(outRel, content, { piiCandidates });
-            for (const f of sqlRes.findings) {
-              if (f.severity === "error") {
-                failures.push(`SQL/Data-Model violation in '${outRel}' [${f.rule}]: ${f.message}`);
-              } else {
-                warnings.push(`SQL/Data-Model warning in '${outRel}' [${f.rule}]: ${f.message}`);
-              }
-            }
-          }
-          const etlCfg = project.config.quality_checks?.etl;
-          const etlEnabled = etlCfg?.enabled ?? hasDataPack;
-          if (etlEnabled) {
-            const etlRes = analyzeEtlSource(content, outRel, etlCfg);
-            for (const e of etlRes.errors) {
-              failures.push(`ETL violation in '${outRel}' [${e.rule}]: ${e.message}`);
-            }
-            for (const w of etlRes.warnings) {
-              warnings.push(`ETL warning in '${outRel}' [${w.rule}]: ${w.message}`);
-            }
-          }
-          const aiCfg = project.config.quality_checks?.ai;
-          const hasAiPack = project.activePacks.some((p) => p.id === "ai-data-product");
-          const aiEnabled = aiCfg?.enabled ?? hasAiPack;
-          if (aiEnabled) {
-            const aiRes = analyzeAiSource(content, outRel, aiCfg);
-            for (const e of aiRes.errors) {
-              failures.push(`AI Data Product violation in '${outRel}' [${e.rule}]: ${e.message}`);
-            }
-            for (const w of aiRes.warnings) {
-              warnings.push(`AI Data Product warning in '${outRel}' [${w.rule}]: ${w.message}`);
-            }
-          }
-          const testIntCfg = project.config.quality_checks?.test_integrity;
-          if (testIntCfg?.enabled !== false) {
-            const testRes = checkTestIntegrity(outRel, content, testIntCfg);
-            for (const e of testRes.errors) {
-              failures.push(`Test integrity violation in '${outRel}:${e.line}' [${e.rule}]: ${e.message}`);
-            }
-            for (const w of testRes.warnings) {
-              warnings.push(`Test integrity warning in '${outRel}:${w.line}' [${w.rule}]: ${w.message}`);
-            }
-          }
-        }
-      }
-
-      // Configurable diff-scoped code comment policy (`quality_checks.comments` — default off)
-      const commentCfg = project.config.quality_checks?.comments;
-      if (commentCfg && commentCfg.mode && commentCfg.mode !== "off") {
-        const validSpecReqIds = new Set(extractReqIds(project.specMd));
-        const commentReport = runCommentPolicyCheck(project.rootDir, [...checkedPaths], commentCfg, {
-          baseRef: project.context.pull_request?.base_branch,
-          validSpecReqIds,
-        });
-        for (const e of commentReport.errors) {
-          failures.push(`Comment policy violation in '${e.file}:${e.line}' [${e.rule}]: ${e.message}`);
-        }
-        for (const w of commentReport.warnings) {
-          warnings.push(`Comment policy warning in '${w.file}:${w.line}' [${w.rule}]: ${w.message}`);
-        }
-      }
-
-      // Configurable small-PR diff-size budget (`quality_checks.pr_size` — warn/error, halves on NO_UNDO or trust demotion)
-      const prSizeCfg = project.config.quality_checks?.pr_size;
-      if (prSizeCfg && prSizeCfg.mode !== "off") {
-        const baseRef = project.context.pull_request?.base_branch;
-        const diffMeasurement = measureGitDiffBudget(project.rootDir, {
-          baseRef,
-          exclude: prSizeCfg.exclude,
-        });
-        const undoTier = diffMeasurement.available
-          ? classifyDiffUndoTier(diffMeasurement.files.map((f) => f.path)).tier
-          : undefined;
-        const trustDemoted = evaluateTrustCalibration(
-          project.rootDir,
-          project.config.factory?.trust_calibration,
-        ).shouldDemote;
-        const taskWaivers = (project.context.tasks ?? [])
-          .filter((t) => typeof t.size_exception === "string" && t.size_exception.trim().length > 0)
-          .map((t) => ({ taskId: t.id, reason: t.size_exception!.trim() }));
-        const prSizeEval = evaluatePrSizeBudget(diffMeasurement, prSizeCfg, {
-          undoTier,
-          trustDemoted,
-          taskWaivers,
-        });
-        for (const e of prSizeEval.errors) failures.push(`PR size budget violation: ${e}`);
-        for (const w of prSizeEval.warnings) warnings.push(`PR size budget warning: ${w}`);
-      }
-      if (project.activePacks.some((p) => p.id === "open-data-product") || fs.existsSync(path.join(project.rootDir, "odps.yaml"))) {
-        const odpsPath = path.join(project.rootDir, "odps.yaml");
-        if (!fs.existsSync(odpsPath)) {
-          failures.push("Active 'open-data-product' pack requires 'odps.yaml' (ODPS 4.0) + linked ODCS v3.1 contract before Gate 5 review.");
-        } else {
-          const odpsCheck = validateOdpsFile(odpsPath);
-          if (!odpsCheck.ok) {
-            failures.push(`ODPS 4.0 / ODCS v3.1 validation failed: ${odpsCheck.errors.join("; ")}`);
-          }
-        }
-      }
+      const staticRes = evaluateStaticReviewArtifacts(project);
+      failures.push(...staticRes.failures);
+      warnings.push(...staticRes.warnings);
     }
   }
 
@@ -432,6 +324,141 @@ export function evaluateStageGate(
     failures,
     warnings,
   };
+}
+
+/**
+ * Pure deterministic static review artifact checks (anti-slop, secrets, SQL/ETL/AI checks,
+ * test integrity, comment policy, PR diff-size budget, ODPS/ODCS validation).
+ * Used both as a $0.00 pre-review gate before Stage 5 LLM reviewers and inside `evaluateStageGate(..., "review")`.
+ */
+export function evaluateStaticReviewArtifacts(
+  project: LoadedProject,
+): { failures: string[]; warnings: string[] } {
+  const failures: string[] = [];
+  const warnings: string[] = [];
+  const hasDataPack = project.activePacks.some(
+    (p) => p.id === "data-engineering" || p.id === "open-data-product",
+  );
+  const piiCandidates = (project.context.discovery?.entities ?? []).flatMap((e) =>
+    Array.isArray(e.pii_candidates) ? e.pii_candidates.map(String) : [],
+  );
+  const checkedPaths = new Set<string>();
+  for (const t of project.context.tasks ?? []) {
+    for (const outRel of t.output_paths ?? []) {
+      if (checkedPaths.has(outRel)) continue;
+      checkedPaths.add(outRel);
+      const full = path.join(project.rootDir, outRel);
+      if (!fs.existsSync(full)) continue;
+      const content = fs.readFileSync(full, "utf8");
+      for (const pat of SLOP_PATTERNS) {
+        if (pat.regex.test(content)) {
+          failures.push(`Anti-slop violation in '${outRel}': ${pat.label}`);
+        }
+      }
+      for (const sec of scanContentForSecrets(outRel, content)) {
+        failures.push(`Secret leak violation in '${outRel}' [${sec.rule}]: ${sec.message}`);
+      }
+      if (hasDataPack) {
+        const sqlRes = checkSqlAndDataModel(outRel, content, { piiCandidates });
+        for (const f of sqlRes.findings) {
+          if (f.severity === "error") {
+            failures.push(`SQL/Data-Model violation in '${outRel}' [${f.rule}]: ${f.message}`);
+          } else {
+            warnings.push(`SQL/Data-Model warning in '${outRel}' [${f.rule}]: ${f.message}`);
+          }
+        }
+      }
+      const etlCfg = project.config.quality_checks?.etl;
+      const etlEnabled = etlCfg?.enabled ?? hasDataPack;
+      if (etlEnabled) {
+        const etlRes = analyzeEtlSource(content, outRel, etlCfg);
+        for (const e of etlRes.errors) {
+          failures.push(`ETL violation in '${outRel}' [${e.rule}]: ${e.message}`);
+        }
+        for (const w of etlRes.warnings) {
+          warnings.push(`ETL warning in '${outRel}' [${w.rule}]: ${w.message}`);
+        }
+      }
+      const aiCfg = project.config.quality_checks?.ai;
+      const hasAiPack = project.activePacks.some((p) => p.id === "ai-data-product");
+      const aiEnabled = aiCfg?.enabled ?? hasAiPack;
+      if (aiEnabled) {
+        const aiRes = analyzeAiSource(content, outRel, aiCfg);
+        for (const e of aiRes.errors) {
+          failures.push(`AI Data Product violation in '${outRel}' [${e.rule}]: ${e.message}`);
+        }
+        for (const w of aiRes.warnings) {
+          warnings.push(`AI Data Product warning in '${outRel}' [${w.rule}]: ${w.message}`);
+        }
+      }
+      const testIntCfg = project.config.quality_checks?.test_integrity;
+      if (testIntCfg?.enabled !== false) {
+        const testRes = checkTestIntegrity(outRel, content, testIntCfg);
+        for (const e of testRes.errors) {
+          failures.push(`Test integrity violation in '${outRel}:${e.line}' [${e.rule}]: ${e.message}`);
+        }
+        for (const w of testRes.warnings) {
+          warnings.push(`Test integrity warning in '${outRel}:${w.line}' [${w.rule}]: ${w.message}`);
+        }
+      }
+    }
+  }
+
+  // Configurable diff-scoped code comment policy (`quality_checks.comments` — default off)
+  const commentCfg = project.config.quality_checks?.comments;
+  if (commentCfg && commentCfg.mode && commentCfg.mode !== "off") {
+    const validSpecReqIds = new Set(extractReqIds(project.specMd));
+    const commentReport = runCommentPolicyCheck(project.rootDir, [...checkedPaths], commentCfg, {
+      baseRef: project.context.pull_request?.base_branch,
+      validSpecReqIds,
+    });
+    for (const e of commentReport.errors) {
+      failures.push(`Comment policy violation in '${e.file}:${e.line}' [${e.rule}]: ${e.message}`);
+    }
+    for (const w of commentReport.warnings) {
+      warnings.push(`Comment policy warning in '${w.file}:${w.line}' [${w.rule}]: ${w.message}`);
+    }
+  }
+
+  // Configurable small-PR diff-size budget (`quality_checks.pr_size` — warn/error, halves on NO_UNDO or trust demotion)
+  const prSizeCfg = project.config.quality_checks?.pr_size;
+  if (prSizeCfg && prSizeCfg.mode !== "off") {
+    const baseRef = project.context.pull_request?.base_branch;
+    const diffMeasurement = measureGitDiffBudget(project.rootDir, {
+      baseRef,
+      exclude: prSizeCfg.exclude,
+    });
+    const undoTier = diffMeasurement.available
+      ? classifyDiffUndoTier(diffMeasurement.files.map((f) => f.path)).tier
+      : undefined;
+    const trustDemoted = evaluateTrustCalibration(
+      project.rootDir,
+      project.config.factory?.trust_calibration,
+    ).shouldDemote;
+    const taskWaivers = (project.context.tasks ?? [])
+      .filter((t) => typeof t.size_exception === "string" && t.size_exception.trim().length > 0)
+      .map((t) => ({ taskId: t.id, reason: t.size_exception!.trim() }));
+    const prSizeEval = evaluatePrSizeBudget(diffMeasurement, prSizeCfg, {
+      undoTier,
+      trustDemoted,
+      taskWaivers,
+    });
+    for (const e of prSizeEval.errors) failures.push(`PR size budget violation: ${e}`);
+    for (const w of prSizeEval.warnings) warnings.push(`PR size budget warning: ${w}`);
+  }
+  if (project.activePacks.some((p) => p.id === "open-data-product") || fs.existsSync(path.join(project.rootDir, "odps.yaml"))) {
+    const odpsPath = path.join(project.rootDir, "odps.yaml");
+    if (!fs.existsSync(odpsPath)) {
+      failures.push("Active 'open-data-product' pack requires 'odps.yaml' (ODPS 4.0) + linked ODCS v3.1 contract before Gate 5 review.");
+    } else {
+      const odpsCheck = validateOdpsFile(odpsPath);
+      if (!odpsCheck.ok) {
+        failures.push(`ODPS 4.0 / ODCS v3.1 validation failed: ${odpsCheck.errors.join("; ")}`);
+      }
+    }
+  }
+
+  return { failures, warnings };
 }
 
 export function checkStage(

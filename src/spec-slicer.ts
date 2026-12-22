@@ -48,6 +48,10 @@ export function sliceSpecForTask(project: LoadedProject, task: SddTask): SpecSli
       // Include indented continuation lines directly beneath this requirement bullet
       let j = i + 1;
       while (j < specLines.length && /^\s{2,}\S/.test(specLines[j])) {
+        const contIds = [...specLines[j].matchAll(/\b(REQ-\d+)\b/g)].map((m) => m[1]);
+        for (const id of contIds) {
+          if (targetReqs.includes(id)) matchedSet.add(id);
+        }
         matchedLines.push(specLines[j]);
         j++;
       }

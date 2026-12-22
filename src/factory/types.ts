@@ -30,6 +30,8 @@ export interface WorkerBrief {
   taskId?: string;
   outputPaths?: string[];
   pointers: string[];
+  /** Optional read-only inline context blocks (e.g. task-scoped spec slices for isolated worktrees) never written into git worktree diffs */
+  inlineContext?: Array<{ label: string; content: string }>;
   objective: string;
   timeoutMs: number;
   /** Opt-in activity-aware silence timeout in ms (IMP-015; 0 or omitted disables silence termination) */
@@ -62,7 +64,7 @@ export interface TokenUsage {
   cacheReadTokens?: number;
   totalTokens: number;
   costUsd: number;
-  source: "cli" | "estimated" | "offline";
+  source: "cli" | "estimated" | "mixed" | "offline";
 }
 
 export interface WorkerResult {

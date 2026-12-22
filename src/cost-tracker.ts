@@ -109,6 +109,10 @@ export function sumTokenUsages(usages: Array<TokenUsage | undefined>): TokenUsag
     costUsd += u.costUsd ?? 0;
     if (u.source === "cli") hasCli = true;
     else if (u.source === "estimated") hasEstimated = true;
+    else if (u.source === "mixed") {
+      hasCli = true;
+      hasEstimated = true;
+    }
   }
 
   return {
@@ -117,7 +121,7 @@ export function sumTokenUsages(usages: Array<TokenUsage | undefined>): TokenUsag
     cacheReadTokens,
     totalTokens: inputTokens + outputTokens + cacheReadTokens,
     costUsd: Math.round(costUsd * 1_000_000) / 1_000_000,
-    source: hasCli ? "cli" : hasEstimated ? "estimated" : "offline",
+    source: hasCli && hasEstimated ? "mixed" : hasCli ? "cli" : hasEstimated ? "estimated" : "offline",
   };
 }
 

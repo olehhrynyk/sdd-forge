@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { sumTokenUsages } from "../cost-tracker.ts";
+import { getModelPricing, sumTokenUsages } from "../cost-tracker.ts";
 import { computeInputsFingerprint, diffInputsFiles } from "../inputs-manifest.ts";
 import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { sliceSpecForTask } from "../spec-slicer.ts";
@@ -40,6 +40,8 @@ export interface StartupReconciliationReport {
   invalidatedGates: string[];
   invalidatedReviews: string[];
   invalidatedTasks: string[];
+  archivedIssuesCount?: number;
+  archivedRejectedCount?: number;
   warnings: string[];
   mutatedContext: boolean;
 }
@@ -107,6 +109,46 @@ export interface ScheduleHealthAudit {
   reason: string;
 }
 
+export interface RunLedgerEntry {
+  timestamp: string;
+  timestampMs: number;
+  runId: string;
+  initiative: string;
+  status: string;
+  driver: string;
+  rung: string;
+  steps: number;
+  fixCycles: number;
+  tokens: number;
+  costUsd: number;
+  usageSource: "cli" | "estimated" | "mixed" | "offline" | "unknown";
+  note: string;
+}
+
+export interface WindowCohortStats {
+  count: number;
+  doneCount: number;
+  blockedCount: number;
+  completionRatePct: number;
+  blockedSharePct: number;
+  medianTokens: number;
+  medianCostUsd: number;
+  costPerDoneRunUsd: number | null;
+}
+
+export interface EfficiencyWindowMeter {
+  status: "compared" | "insufficient_evidence";
+  windowSize: number;
+  activeRunsAnalyzed: number;
+  estimatedSharePct: number;
+  reliable: boolean;
+  prior?: WindowCohortStats;
+  recent?: WindowCohortStats;
+  medianTokensDeltaPct?: number | null;
+  medianCostDeltaPct?: number | null;
+  note: string;
+}
+
 export interface FactoryRetroReport {
   runsAnalyzed: number;
   totalSteps: number;
@@ -119,6 +161,7 @@ export interface FactoryRetroReport {
   timeoutBreakdown: { silence: number; wall: number; other: number };
   tokenEfficiency: TokenEfficiencyAudit;
   scheduleHealth?: ScheduleHealthAudit;
+  windowMeter?: EfficiencyWindowMeter;
   failureHotspots: Array<{ key: string; count: number; layer: FailureOwnerLayer; subsystem: string; sample: string }>;
   /** Cross-run structured incident clusters meeting the recurrence threshold (`distinctRuns >= 2`). */
   recurringIncidents?: IncidentCluster[];
@@ -330,6 +373,40 @@ export function archiveResolvedIssues(
 }
 
 /**
+ * Caps inline `.sdd/context.yaml#rejected_approaches` to the most recent `maxInline` entries,
+ * archiving older dead-end records into `.sdd/audit/rejected-approaches.jsonl` so long runs
+ * do not carry unbounded history on every worker prompt read.
+ */
+export function archiveOverflowRejectedApproaches(
+  rootDir: string,
+  project: LoadedProject,
+  maxInline = 10,
+): { archivedCount: number; archivePath: string } {
+  const archiveRel = ".sdd/audit/rejected-approaches.jsonl";
+  const cap = Math.max(1, Math.floor(maxInline));
+  const approaches = project.context.rejected_approaches ?? [];
+  if (approaches.length <= cap) {
+    return { archivedCount: 0, archivePath: archiveRel };
+  }
+  const overflow = approaches.slice(0, approaches.length - cap);
+  const kept = approaches.slice(approaches.length - cap);
+  const archiveFull = path.join(rootDir, archiveRel);
+  fs.mkdirSync(path.dirname(archiveFull), { recursive: true });
+  const archivedAt = new Date().toISOString();
+  const initiativeId = project.context.initiative?.id ?? "default";
+  const lines = overflow.map((entry) =>
+    JSON.stringify({
+      archived_at: archivedAt,
+      initiative_id: initiativeId,
+      ...entry,
+    }),
+  );
+  fs.appendFileSync(archiveFull, `${lines.join("\n")}\n`, "utf8");
+  project.context.rejected_approaches = kept;
+  return { archivedCount: overflow.length, archivePath: archiveRel };
+}
+
+/**
  * Computes a deterministic signature for a set of blocking issues to detect stalled fix loops
  * where consecutive cycles reproduce the exact same defects without progress.
  */
@@ -531,6 +608,19 @@ export function reconcileFactoryStateOnStartup(
   const invalidatedTasks = invalidateChangedTaskDependencies(project);
   if (invalidatedTasks.length > 0) {
     report.invalidatedTasks.push(...invalidatedTasks);
+    report.mutatedContext = true;
+  }
+
+  // 6. Keep `.sdd/context.yaml` compact across BLOCKED/resumed runs (not just PASS runs):
+  //    archive `status: "fixed"` issues and cap inline `rejected_approaches` at 10 entries.
+  const archivedIssues = archiveResolvedIssues(rootDir, project);
+  if (archivedIssues.archivedCount > 0) {
+    report.archivedIssuesCount = archivedIssues.archivedCount;
+    report.mutatedContext = true;
+  }
+  const archivedRejected = archiveOverflowRejectedApproaches(rootDir, project, 10);
+  if (archivedRejected.archivedCount > 0) {
+    report.archivedRejectedCount = archivedRejected.archivedCount;
     report.mutatedContext = true;
   }
 
@@ -1002,7 +1092,7 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
   const selfRecoveryRate =
     totalFailureEvents > 0 ? Math.round((recoveredFailureEvents / totalFailureEvents) * 100) : 100;
 
-  // Token Efficiency & Re-Read / Cache-Waste Audit
+  // Token Efficiency & Uncached-Input Cost Audit (cache reads are ~10x cheaper and signal healthy caching)
   const reReadBase = totalCacheReadTokens > 0 ? totalCacheReadTokens : totalInputTokens;
   const reReadSharePct = totalTokens > 0 ? Math.round((reReadBase / totalTokens) * 1000) / 10 : 0;
   const outputSharePct = totalTokens > 0 ? Math.round((totalOutputTokens / totalTokens) * 1000) / 10 : 0;
@@ -1010,16 +1100,21 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
     .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
     .slice(0, 3)
     .map((s) => {
-      const cachePct = s.totalTokens > 0 ? (s.cacheReadTokens / s.totalTokens) * 100 : 0;
-      const inPct = s.totalTokens > 0 ? ((s.cacheReadTokens + s.inputTokens) / s.totalTokens) * 100 : 0;
+      const pricing = getModelPricing(s.model);
+      const uncachedInputCost = (s.inputTokens / 1_000_000) * pricing.inputPer1M;
+      const cacheReadCost = (s.cacheReadTokens / 1_000_000) * pricing.cacheReadPer1M;
+      const outputCost = (s.outputTokens / 1_000_000) * pricing.outputPer1M;
+      const modeledCost = uncachedInputCost + cacheReadCost + outputCost;
+      const effectiveCost = s.costUsd > 0 ? s.costUsd : modeledCost;
+      const uncachedInputCostPct = effectiveCost > 0 ? (uncachedInputCost / effectiveCost) * 100 : 0;
       let suggestion: "SCRIPT" | "SLICE" | "LOWER_EFFORT" | "KEEP" = "KEEP";
       let reason = "Proportionate token & cost profile.";
       if (/REVIEW|VERIFY|DISCOVERY/i.test(s.action) && s.verdict === "FAIL") {
         suggestion = "SCRIPT";
         reason = "Deterministic gatekeeper/lint check can catch recurring failures at $0.00 before LLM review.";
-      } else if (cachePct >= 75 || (inPct >= 92 && s.totalTokens >= 50_000)) {
+      } else if (uncachedInputCostPct >= 75 && s.inputTokens >= 20_000) {
         suggestion = "SLICE";
-        reason = `${Math.round(cachePct > 0 ? cachePct : inPct)}% of tokens went to re-reading context — tighten task spec slice or output_paths scope.`;
+        reason = `${Math.round(uncachedInputCostPct)}% of step cost went to uncached input (${s.inputTokens.toLocaleString("en-US")} tok) — tighten task spec slice or output_paths scope.`;
       } else if (/opus/i.test(s.model) && s.costUsd >= 0.15) {
         suggestion = "LOWER_EFFORT";
         reason = "High reasoning-model spend — consider --preset demo or balanced tier for routine passes.";
@@ -1045,11 +1140,16 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
     topExpensiveSteps,
   };
 
+  const incidentEntries = readIncidents(rootDir);
+  const recurrence = evaluateIncidentRecurrence(incidentEntries, { minRuns: 2 });
+  const scheduleHealth = auditFactoryRunLog(rootDir);
+  const windowMeter = buildEfficiencyWindowMeter(rootDir);
+
   const rejected = project.context.rejected_approaches ?? [];
   const recommendations: string[] = [];
-  if (reReadSharePct >= 75 && totalTokens >= 50_000) {
+  if (totalInputTokens >= 50_000 && totalOutputTokens > 0 && totalInputTokens / (totalInputTokens + totalOutputTokens) >= 0.88) {
     recommendations.push(
-      `[Efficiency] ${reReadSharePct}% of tokens (${reReadBase.toLocaleString("en-US")}/${totalTokens.toLocaleString("en-US")}) went to re-reading/cache reads vs ${outputSharePct}% output — narrow worker pointers or split large slices.`,
+      `[Efficiency] High uncached input ratio (${totalInputTokens.toLocaleString("en-US")} uncached in vs ${totalOutputTokens.toLocaleString("en-US")} out) — narrow worker pointers or split oversized task slices.`,
     );
   }
   if (totalFixCycles > 3) {
@@ -1069,7 +1169,20 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
       `[Harness] ${stdIssueCount} standards-axis review findings recorded — check whether a deterministic lint/gatekeeper rule can catch them at $0.00 before LLM review.`,
     );
   }
-  const scheduleHealth = auditFactoryRunLog(rootDir);
+  for (const c of recurrence.recurring.slice(0, 3)) {
+    recommendations.push(
+      `[Harness/Offload] Recurring cross-run defect [fp=${c.fp}] '${c.failureClass}' (${c.distinctRuns} runs, ${c.layer}/${c.subsystem}): evaluate deterministic lint/gatekeeper offload — sample: ${c.sample}`,
+    );
+  }
+  const hasConfiguredCap = Boolean(
+    project.config.factory?.budgets?.max_cost_usd || project.config.factory?.budgets?.max_tokens,
+  );
+  const medianCost = windowMeter?.recent?.medianCostUsd ?? 0;
+  if (!hasConfiguredCap && medianCost > 1.0) {
+    recommendations.push(
+      `[Budget] No factory.budgets.max_cost_usd / max_tokens cap configured while recent median run spend is $${medianCost.toFixed(2)} — configure a cap so 80% wrap-up and hard circuit breaking activate.`,
+    );
+  }
   if (scheduleHealth && scheduleHealth.verdict !== "KEEP") {
     recommendations.push(`[Schedule] ${scheduleHealth.verdict}: ${scheduleHealth.reason}`);
   }
@@ -1087,9 +1200,6 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
     recommendations.push("No recurring systemic hotspots detected — current Harness, Loop, and Graph guardrails are healthy.");
   }
 
-  const incidentEntries = readIncidents(rootDir);
-  const recurrence = evaluateIncidentRecurrence(incidentEntries, { minRuns: 2 });
-
   return {
     runsAnalyzed: timelineFiles.length,
     totalSteps,
@@ -1102,6 +1212,7 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
     timeoutBreakdown,
     tokenEfficiency,
     scheduleHealth,
+    windowMeter,
     failureHotspots,
     recurringIncidents: recurrence.recurring,
     backlogIncidents: recurrence.backlog,
@@ -1118,7 +1229,8 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
   };
 }
 
-const RUN_LOG_HEADER = "timestamp\trun_id\tinitiative\tstatus\tdriver\trung\tsteps\tfix_cycles\ttokens\tcost_usd\tnote\n";
+const RUN_LOG_HEADER =
+  "timestamp\trun_id\tinitiative\tstatus\tdriver\trung\tsteps\tfix_cycles\ttokens\tcost_usd\tnote\tusage_source\n";
 
 /**
  * Append-only cross-run ledger (`.sdd/audit/factory-runs.tsv`): records every Factory run
@@ -1137,6 +1249,7 @@ export function appendFactoryRunLog(
     fixCycles: number;
     tokens: number;
     costUsd: number;
+    usageSource?: "cli" | "estimated" | "mixed" | "offline";
     note?: string;
   },
 ): string {
@@ -1155,10 +1268,172 @@ export function appendFactoryRunLog(
     String(entry.tokens),
     entry.costUsd.toFixed(4),
     cleanNote,
+    entry.usageSource ?? "unknown",
   ].join("\t");
   const lockPath = path.join(resolveRepoStateDir(rootDir), "locks", "factory-runs.lock");
   lockedAppendLineSync(fullPath, RUN_LOG_HEADER, row, lockPath);
   return relPath;
+}
+
+/**
+ * Unified header-aware reader for `.sdd/audit/factory-runs.tsv` with `run_id` deduplication
+ * (keeping the latest row per non-empty `run_id` so legacy duplicate budget-halt rows never double-count).
+ */
+export function readRunLedger(rootDir: string): RunLedgerEntry[] {
+  const fullPath = path.join(rootDir, ".sdd/audit/factory-runs.tsv");
+  if (!fs.existsSync(fullPath)) return [];
+  const rawLines = fs.readFileSync(fullPath, "utf8").split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (rawLines.length <= 1) return [];
+
+  const header = rawLines[0].split("\t").map((c) => c.trim().toLowerCase());
+  const col = (name: string, fallback: number) => {
+    const idx = header.indexOf(name);
+    return idx >= 0 ? idx : fallback;
+  };
+  const idxTs = col("timestamp", 0);
+  const idxRunId = col("run_id", 1);
+  const idxInit = col("initiative", 2);
+  const idxStatus = col("status", 3);
+  const idxDriver = col("driver", 4);
+  const idxRung = col("rung", 5);
+  const idxSteps = col("steps", 6);
+  const idxFix = col("fix_cycles", 7);
+  const idxTokens = col("tokens", 8);
+  const idxCost = col("cost_usd", 9);
+  const idxNote = col("note", 10);
+  const idxSource = header.indexOf("usage_source") >= 0 ? header.indexOf("usage_source") : 11;
+
+  const parsed: RunLedgerEntry[] = [];
+  const indexByRunId = new Map<string, number>();
+
+  for (const line of rawLines.slice(1)) {
+    if (line.startsWith("timestamp\t")) continue;
+    const cols = line.split("\t");
+    const ts = (cols[idxTs] ?? "").trim();
+    const tsMs = Date.parse(ts);
+    const runId = (cols[idxRunId] ?? "").trim();
+    const rawSource = (cols[idxSource] ?? "").trim().toLowerCase();
+    const usageSource: RunLedgerEntry["usageSource"] =
+      rawSource === "cli" || rawSource === "estimated" || rawSource === "mixed" || rawSource === "offline"
+        ? rawSource
+        : "unknown";
+    const num = (v?: string) => {
+      const n = Number(v ?? 0);
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    };
+    const entry: RunLedgerEntry = {
+      timestamp: ts,
+      timestampMs: Number.isFinite(tsMs) ? tsMs : 0,
+      runId,
+      initiative: (cols[idxInit] ?? "").trim(),
+      status: (cols[idxStatus] ?? "").trim(),
+      driver: (cols[idxDriver] ?? "").trim(),
+      rung: (cols[idxRung] ?? "").trim() || "default",
+      steps: Math.round(num(cols[idxSteps])),
+      fixCycles: Math.round(num(cols[idxFix])),
+      tokens: Math.round(num(cols[idxTokens])),
+      costUsd: num(cols[idxCost]),
+      usageSource,
+      note: (cols[idxNote] ?? "").trim(),
+    };
+    if (runId) {
+      const existingIdx = indexByRunId.get(runId);
+      if (existingIdx !== undefined) {
+        parsed[existingIdx] = entry;
+      } else {
+        indexByRunId.set(runId, parsed.length);
+        parsed.push(entry);
+      }
+    } else {
+      parsed.push(entry);
+    }
+  }
+  return parsed;
+}
+
+function medianOf(nums: number[]): number {
+  if (nums.length === 0) return 0;
+  const sorted = [...nums].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function summarizeCohort(rows: RunLedgerEntry[]): WindowCohortStats {
+  const count = rows.length;
+  const doneCount = rows.filter((r) => r.status.toUpperCase() === "DONE").length;
+  const blockedCount = rows.filter((r) =>
+    ["BLOCKED", "STALLED", "BUDGET_EXCEEDED", "ENVIRONMENT_FAILURE", "FAILED"].includes(r.status.toUpperCase()),
+  ).length;
+  const totalCost = rows.reduce((s, r) => s + r.costUsd, 0);
+  return {
+    count,
+    doneCount,
+    blockedCount,
+    completionRatePct: count > 0 ? Math.round((doneCount / count) * 1000) / 10 : 0,
+    blockedSharePct: count > 0 ? Math.round((blockedCount / count) * 1000) / 10 : 0,
+    medianTokens: Math.round(medianOf(rows.map((r) => r.tokens))),
+    medianCostUsd: Math.round(medianOf(rows.map((r) => r.costUsd)) * 10_000) / 10_000,
+    costPerDoneRunUsd: doneCount > 0 ? Math.round((totalCost / doneCount) * 10_000) / 10_000 : null,
+  };
+}
+
+/**
+ * Descriptive last-N vs. prior-N active-run efficiency meter over `.sdd/audit/factory-runs.tsv`.
+ * Excludes `NO_CHANGE` and zero-token rows, reports medians + completion rates + `% estimated` provenance,
+ * and marks `reliable: false` when >20% of runs rely on estimated usage. Purely descriptive.
+ */
+export function buildEfficiencyWindowMeter(
+  rootDir: string,
+  opts?: { windowSize?: number; initiativeId?: string },
+): EfficiencyWindowMeter | undefined {
+  const allRows = readRunLedger(rootDir);
+  if (allRows.length === 0) return undefined;
+  const scoped = opts?.initiativeId ? allRows.filter((r) => r.initiative === opts.initiativeId) : allRows;
+  const active = scoped.filter((r) => r.status.toUpperCase() !== "NO_CHANGE" && r.tokens > 0);
+  if (active.length === 0) return undefined;
+
+  const requestedN = Math.max(2, Math.floor(opts?.windowSize ?? 5));
+  const estimatedCount = active.filter((r) => r.usageSource === "estimated" || r.usageSource === "mixed").length;
+  const estimatedSharePct = Math.round((estimatedCount / active.length) * 1000) / 10;
+  const reliable = estimatedSharePct <= 20;
+
+  if (active.length < 4) {
+    return {
+      status: "insufficient_evidence",
+      windowSize: Math.min(requestedN, Math.floor(active.length / 2)),
+      activeRunsAnalyzed: active.length,
+      estimatedSharePct,
+      reliable,
+      note: `Need at least 4 active LLM runs with tokens > 0 for prior vs. recent window comparison (found ${active.length}).`,
+    };
+  }
+
+  const n = Math.min(requestedN, Math.floor(active.length / 2));
+  const recentRows = active.slice(active.length - n);
+  const priorRows = active.slice(active.length - 2 * n, active.length - n);
+  const prior = summarizeCohort(priorRows);
+  const recent = summarizeCohort(recentRows);
+
+  const pctDelta = (before: number, after: number): number | null =>
+    before > 0 ? Math.round(((after - before) / before) * 1000) / 10 : null;
+  const medianTokensDeltaPct = pctDelta(prior.medianTokens, recent.medianTokens);
+  const medianCostDeltaPct = pctDelta(prior.medianCostUsd, recent.medianCostUsd);
+
+  const reliabilityNote = reliable
+    ? ""
+    : ` [UNRELIABLE: ${estimatedSharePct}% of active runs used estimated/mixed token counts]`;
+  return {
+    status: "compared",
+    windowSize: n,
+    activeRunsAnalyzed: active.length,
+    estimatedSharePct,
+    reliable,
+    prior,
+    recent,
+    medianTokensDeltaPct,
+    medianCostDeltaPct,
+    note: `Last ${n} vs prior ${n} active runs: median tokens ${prior.medianTokens.toLocaleString("en-US")} -> ${recent.medianTokens.toLocaleString("en-US")} (${medianTokensDeltaPct !== null ? `${medianTokensDeltaPct >= 0 ? "+" : ""}${medianTokensDeltaPct}%` : "n/a"}), median cost $${prior.medianCostUsd.toFixed(4)} -> $${recent.medianCostUsd.toFixed(4)}, DONE rate ${prior.completionRatePct}% -> ${recent.completionRatePct}%.${reliabilityNote}`,
+  };
 }
 
 /**
@@ -1167,21 +1442,15 @@ export function appendFactoryRunLog(
  * (`>95% NO_CHANGE -> SLOW_DOWN`, `>=99% NO_CHANGE -> DELETE_OR_WEBHOOK`, `>10% FAIL -> PAUSE_FAILING`).
  */
 export function auditFactoryRunLog(rootDir: string): ScheduleHealthAudit | undefined {
-  const fullPath = path.join(rootDir, ".sdd/audit/factory-runs.tsv");
-  if (!fs.existsSync(fullPath)) return undefined;
-  const lines = fs
-    .readFileSync(fullPath, "utf8")
-    .split(/\r?\n/)
-    .filter((l) => l.trim() && !l.startsWith("timestamp\t"));
-  if (lines.length === 0) return undefined;
+  const entries = readRunLedger(rootDir);
+  if (entries.length === 0) return undefined;
 
   let noChangeCount = 0;
   let failedCount = 0;
   let draftLeftCount = 0;
 
-  for (const line of lines) {
-    const cols = line.split("\t");
-    const status = (cols[3] ?? "").trim().toUpperCase();
+  for (const e of entries) {
+    const status = e.status.toUpperCase();
     if (status === "NO_CHANGE") noChangeCount++;
     else if (status === "PAUSED_AT_GATE" || status === "PAUSED_FOR_ANSWERS") draftLeftCount++;
     else if (
@@ -1195,7 +1464,7 @@ export function auditFactoryRunLog(rootDir: string): ScheduleHealthAudit | undef
     }
   }
 
-  const loggedRuns = lines.length;
+  const loggedRuns = entries.length;
   const noChangePct = Math.round((noChangeCount / loggedRuns) * 1000) / 10;
   const failedPct = Math.round((failedCount / loggedRuns) * 1000) / 10;
 

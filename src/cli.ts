@@ -582,6 +582,9 @@ async function main() {
           `Schedule Log  : [${sh.verdict}] ${sh.loggedRuns} run(s) | no_change=${sh.noChangePct}% (${sh.noChangeCount}) | failed=${sh.failedPct}% (${sh.failedCount}) | drafts=${sh.draftLeftCount}`,
         );
       }
+      if (retro.windowMeter) {
+        console.log(`Window Meter  : ${retro.windowMeter.note}`);
+      }
       if (retro.tokenEfficiency.topExpensiveSteps.length > 0) {
         console.log(`\nTop Expensive Steps (Cost Audit):`);
         for (const s of retro.tokenEfficiency.topExpensiveSteps) {
