@@ -33,6 +33,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
     value: ["root", "runtimes", "spec-engines", "factory", "factory-runner", "context-graph", "packs"],
     toggle: ["all", "replace-existing"],
   },
+  observe: { value: ["path"], toggle: [] },
 };
 
 /** Every flag read by `src/cli.ts` (kept complete by tests/cli-flags.test.ts). */

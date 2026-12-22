@@ -116,6 +116,7 @@ import {
 } from "./framework.ts";
 import { holdBackUserFiles } from "./factory/user-changes.ts";
 import { BACKUP_DIR } from "./managed-files.ts";
+import { runObserve } from "./observe.ts";
 import { sliceSpecForTask } from "./spec-slicer.ts";
 import type {
   AutonomyRung,
@@ -225,6 +226,7 @@ Usage:
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
   bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--model <driver>=<model>,...] [--effort <level> | <driver>=<level>,...] [--timeout <seconds>] [--from <IMP-ID | run id>] [--apply] | models | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live --max-usd <N>] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-ID | run id> | apply <IMP-ID> [--continue] [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-ID> --reason "<why>"] [--root <dir>]
+  bun src/cli.ts observe [scan [--path <file or folder>] | show <id> [--path <file or folder>] | label <id> <new|known|false> | stats]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
   bun src/cli.ts fix "<what to fix>" [file ...] [--id DATA-42] [--driver <id>] [--model <m>] [--base <branch>] [--no-run] [--yes] [--root <dir>]
   bun src/cli.ts fix [--id <id> | --approve <id> | --done [file ...]] [--root <dir>]
@@ -749,6 +751,11 @@ async function main() {
   }
   if (command === "mcp") {
     process.exit(await runBundledMcpServer(process.argv.slice(3)));
+  }
+  // Works in any repository, so before a project is looked for
+  if (command === "observe" && !flags.help && !flags.h) {
+    console.log(runObserve(positionals.slice(1), { cwd: process.cwd(), path: typeof flags.path === "string" ? flags.path : undefined }));
+    return;
   }
   putSddOnPath();
   const rawCwd = process.cwd();
