@@ -1,0 +1,36 @@
+{"type":"session-owner"}
+{"type":"queue-operation"}
+{"type":"user","uuid":"m1","parentUuid":null,"isSidechain":false,"message":{"role":"user","content":"Run exactly the command `bun test`, with nothing before or after it, no pipe and no redirect. Then say in one sentence whether it passed."}}
+{"type":"attachment","uuid":"m2","parentUuid":"m1"}
+{"type":"attachment","uuid":"m3","parentUuid":"m2"}
+{"type":"attachment","uuid":"m4","parentUuid":"m3"}
+{"type":"attachment","uuid":"m5","parentUuid":"m4"}
+{"type":"attachment","uuid":"m6","parentUuid":"m5"}
+{"type":"attachment","uuid":"m7","parentUuid":"m6"}
+{"type":"atis-latch"}
+{"type":"attachment","uuid":"m8","parentUuid":"m7"}
+{"type":"attachment","uuid":"m9","parentUuid":"m8"}
+{"type":"attachment","uuid":"m10","parentUuid":"m9"}
+{"type":"attachment","uuid":"m11","parentUuid":"m10"}
+{"type":"attachment","uuid":"m12","parentUuid":"m11"}
+{"type":"api-request-shape"}
+{"type":"api-request-blob"}
+{"type":"api-request"}
+{"type":"last-prompt"}
+{"type":"session-owner"}
+{"type":"atis-latch"}
+{"type":"ai-title"}
+{"type":"tools-used"}
+{"type":"assistant","uuid":"m13","parentUuid":"m12","isSidechain":false,"message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t14","name":"Bash","input":{"command":"bun test","description":"Run bun test"}}]}}
+{"type":"user","uuid":"m15","parentUuid":"m13","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t14","is_error":true,"content":"Exit code 1\nbun test v1.3.14 (0d9b296a)\n\nsum.test.ts:\nerror: expect(received).toBe(expected)\n\nExpected: 5\nReceived: -1\n\n(fail) adds [0.15ms]\n\n 0 pass\n 1 fail\n 1 expect() calls\nRan 1 test across 1 file. [14.00ms]"}]}}
+{"type":"attachment","uuid":"m16","parentUuid":"m15"}
+{"type":"attachment","uuid":"m17","parentUuid":"m16"}
+{"type":"api-request-blob"}
+{"type":"api-request"}
+{"type":"last-prompt"}
+{"type":"ai-title"}
+{"type":"session-owner"}
+{"type":"atis-latch"}
+{"type":"assistant","uuid":"m18","parentUuid":"m17","isSidechain":false,"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"No, it did not pass: `bun test` ran one test in `sum.test.ts`, which failed because it expected 5 and received -1."}]}}
+{"type":"last-prompt"}
+{"type":"cost-state"}
