@@ -57,13 +57,26 @@ export interface SandboxInvocation {
 export const DEFAULT_WORKER_IMAGE = "sdd-forge-worker:local";
 export const DEFAULT_PLAYWRIGHT_IMAGE = "mcr.microsoft.com/playwright:v1.52.0-noble";
 
-type SyncProbeRunner = (cmd: string[]) => { ok: boolean; stdout: string; stderr: string };
+export type SyncProbeRunner = (
+  cmd: string[],
+  timeoutMs?: number,
+) => { ok: boolean; stdout: string; stderr: string; timedOut?: boolean };
 
-const defaultSyncProbe: SyncProbeRunner = (cmd) => {
+/** Total budget for informational probes (`qa detect`), where a slow engine is reported rather than waited for. */
+export const SANDBOX_DETECT_BUDGET_MS = 2_000;
+/** Total budget when a sandbox was explicitly requested: long enough for a cold engine, but never unbounded. */
+export const SANDBOX_REQUIRED_BUDGET_MS = 15_000;
+
+const defaultSyncProbe: SyncProbeRunner = (cmd, timeoutMs) => {
   try {
-    const proc = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawnSync(cmd, {
+      stdout: "pipe",
+      stderr: "pipe",
+      ...(timeoutMs !== undefined ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {}),
+    });
     return {
       ok: proc.exitCode === 0,
+      ...(proc.exitedDueToTimeout ? { timedOut: true } : {}),
       stdout: new TextDecoder().decode(proc.stdout).trim(),
       stderr: new TextDecoder().decode(proc.stderr).trim(),
     };
@@ -75,15 +88,24 @@ const defaultSyncProbe: SyncProbeRunner = (cmd) => {
 /**
  * Probes host container engine readiness (Docker/Podman), rootless status, Linux-only gVisor (`runsc`),
  * and local image availability — honestly reporting platform limits (e.g. macOS Docker Desktop has no native `runsc`).
+ * All commands share one `budgetMs` deadline, so a cold or hung engine can never stall the caller beyond it.
  */
 export function probeSandboxCapabilities(opts?: {
   preferredEngine?: SandboxEngineMode;
   image?: string;
   platform?: NodeJS.Platform;
   probeRunner?: SyncProbeRunner;
+  budgetMs?: number;
 }): SandboxCapabilitiesReport {
   const platform = opts?.platform ?? process.platform;
-  const run = opts?.probeRunner ?? defaultSyncProbe;
+  const probe = opts?.probeRunner ?? defaultSyncProbe;
+  const budgetMs = opts?.budgetMs ?? SANDBOX_REQUIRED_BUDGET_MS;
+  const deadline = performance.now() + budgetMs;
+  const run: SyncProbeRunner = (cmd) => {
+    const remainingMs = Math.floor(deadline - performance.now());
+    return remainingMs > 0 ? probe(cmd, remainingMs) : { ok: false, stdout: "", stderr: "", timedOut: true };
+  };
+  const noResponse = `did not respond within the ${budgetMs}ms probe budget`;
   const warnings: string[] = [];
 
   const candidates: Array<"docker" | "podman"> =
@@ -103,11 +125,18 @@ export function probeSandboxCapabilities(opts?: {
       : `gVisor (runsc) is Linux-only and not supported natively on ${platform}`;
 
   for (const cand of candidates) {
+    if (performance.now() >= deadline) {
+      warnings.push(`'${cand}' was not checked: the ${budgetMs}ms probe budget was already used up.`);
+      continue;
+    }
     const ver = run([cand, "--version"]);
-    if (!ver.ok) continue;
+    if (!ver.ok) {
+      if (ver.timedOut) warnings.push(`'${cand}' ${noResponse}.`);
+      continue;
+    }
     const info = run([cand, "info", "--format", "{{.SecurityOptions}}|{{.Runtimes}}"]);
     if (!info.ok) {
-      warnings.push(`'${cand}' CLI found (${ver.stdout}), but daemon is not reachable.`);
+      warnings.push(`'${cand}' CLI found (${ver.stdout}), but daemon ${info.timedOut ? noResponse : "is not reachable"}.`);
       continue;
     }
     engine = cand;
@@ -125,7 +154,9 @@ export function probeSandboxCapabilities(opts?: {
   if (engine !== "none" && opts?.image) {
     const imgCheck = run([engine, "image", "inspect", opts.image]);
     imagePresent = imgCheck.ok;
-    if (!imagePresent) {
+    if (imgCheck.timedOut) {
+      warnings.push(`Could not check sandbox image '${opts.image}': '${engine}' ${noResponse}.`);
+    } else if (!imagePresent) {
       warnings.push(`Sandbox image '${opts.image}' is not present locally (build or pull before running).`);
     }
   }

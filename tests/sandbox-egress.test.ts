@@ -11,9 +11,10 @@ import { classifyBlockedEgressIp, resolveAndValidateEgressTarget } from "../src/
 import {
   prepareContainerSandboxInvocation,
   probeSandboxCapabilities,
+  SANDBOX_DETECT_BUDGET_MS,
   SandboxUnavailableError,
 } from "../src/sandbox/runner.ts";
-import { createTempStarterRepo } from "./helpers/fixture.ts";
+import { createTempStarterRepo, REPO_ROOT } from "./helpers/fixture.ts";
 
 const tempDirs: string[] = [];
 
@@ -268,7 +269,8 @@ describe("Phase 3: Opt-In Container + Egress-Filtered Sandbox Wrapper", () => {
     expect(linuxCap.rootless).toBe(true);
     expect(linuxCap.runscAvailable).toBe(true);
 
-    // 4e. Factory doctor fails cleanly when sandbox.mode=docker and runtime=runsc on non-Linux
+    // 4e. Factory doctor fails cleanly when runtime=runsc is configured but the engine only offers runc
+    // (faked engine probe: the result must not depend on, or wait for, the host's Docker)
     const repo = createTempStarterRepo("sdd-doc-sbx-");
     tempDirs.push(repo);
     const proj = loadProject(repo);
@@ -278,11 +280,59 @@ describe("Phase 3: Opt-In Container + Egress-Filtered Sandbox Wrapper", () => {
       sandbox: { mode: "docker", runtime: "runsc" },
     };
     fs.writeFileSync(path.join(repo, ".sdd/config.yaml"), Bun.YAML.stringify(proj.config, null, 2), "utf8");
-    const docReport = runFactoryDoctor(repo, loadProject(repo));
-    expect(docReport.sandbox).toBeDefined();
-    if (process.platform !== "linux") {
-      expect(docReport.ok).toBe(false);
-      expect(docReport.failures.some((f) => f.includes("[sandbox:"))).toBe(true);
-    }
+    const docReport = runFactoryDoctor(repo, loadProject(repo), {
+      sandboxProbe: (cmd) => ({ ok: true, stdout: cmd[1] === "--version" ? "Docker version 27.0.0" : "seccomp|runc", stderr: "" }),
+    });
+    expect(docReport.sandbox?.available).toBe(true);
+    expect(docReport.ok).toBe(false);
+    expect(docReport.failures.some((f) => f.includes("[sandbox:runsc]"))).toBe(true);
   });
+
+  test("5. Engine probes share one deadline: slow or hung Docker is reported, never waited on", () => {
+    // Every command gets only what is left of the shared budget, and nothing runs once it is spent.
+    const calls: Array<{ cmd: string; timeoutMs: number }> = [];
+    const slow = probeSandboxCapabilities({
+      budgetMs: 200,
+      probeRunner: (cmd, timeoutMs) => {
+        calls.push({ cmd: cmd.slice(0, 2).join(" "), timeoutMs: timeoutMs ?? -1 });
+        if (cmd[1] === "--version") {
+          Bun.sleepSync(60);
+          return { ok: true, stdout: "Docker version 27.0.0", stderr: "" };
+        }
+        Bun.sleepSync((timeoutMs ?? 0) + 5);
+        return { ok: false, stdout: "", stderr: "", timedOut: true };
+      },
+    });
+    expect(calls.map((c) => c.cmd)).toEqual(["docker --version", "docker info"]);
+    expect(calls[0]!.timeoutMs).toBeLessThanOrEqual(200);
+    expect(calls[1]!.timeoutMs).toBeLessThanOrEqual(140);
+    expect(slow.available).toBe(false);
+    expect(slow.warnings).toEqual([
+      "'docker' CLI found (Docker version 27.0.0), but daemon did not respond within the 200ms probe budget.",
+      "'podman' was not checked: the 200ms probe budget was already used up.",
+    ]);
+
+    // A stopped daemon keeps its own, different message.
+    const stopped = probeSandboxCapabilities({
+      preferredEngine: "docker",
+      probeRunner: (cmd) => ({ ok: cmd[1] === "--version", stdout: "Docker version 27.0.0", stderr: "" }),
+    });
+    expect(stopped.warnings).toEqual(["'docker' CLI found (Docker version 27.0.0), but daemon is not reachable."]);
+  });
+
+  test("6. `qa detect` returns promptly when the real docker binary hangs", () => {
+    if (process.platform === "win32") return;
+    const bin = makeTempDir("sdd-hung-docker-");
+    fs.writeFileSync(path.join(bin, "docker"), "#!/bin/sh\n/bin/sleep 30\n", { mode: 0o755 });
+    const t0 = performance.now();
+    const proc = Bun.spawnSync(
+      [process.execPath, path.join(REPO_ROOT, "src/qa-cli.ts"), "detect", "--root", makeTempDir("sdd-hung-repo-"), "--json"],
+      { env: { PATH: bin, HOME: bin }, stdout: "pipe", stderr: "pipe", timeout: 15_000 },
+    );
+    expect(proc.exitCode).toBe(0);
+    expect(performance.now() - t0).toBeLessThan(SANDBOX_DETECT_BUDGET_MS + 5_000);
+    const { sandbox } = JSON.parse(new TextDecoder().decode(proc.stdout));
+    expect(sandbox.available).toBe(false);
+    expect(sandbox.warnings[0]).toContain("'docker' did not respond");
+  }, 20_000);
 });

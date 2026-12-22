@@ -13,12 +13,20 @@ import {
   type QaTargetConfig,
 } from "./black-box-qa.ts";
 import { callMcpToolSync, listMcpToolsSync } from "./mcp-client.ts";
-import { probeSandboxCapabilities, type SandboxEngineMode, type SandboxRuntimeMode } from "./sandbox/runner.ts";
+import {
+  probeSandboxCapabilities,
+  SANDBOX_DETECT_BUDGET_MS,
+  type SandboxEngineMode,
+  type SandboxRuntimeMode,
+  type SyncProbeRunner,
+} from "./sandbox/runner.ts";
 
 export interface QaCliOptions {
   cwd?: string;
   mcpScriptPath?: string;
   programLabel?: string;
+  /** Test hook replacing the real `docker`/`podman` probe used by `detect`. */
+  sandboxProbe?: SyncProbeRunner;
 }
 
 const QA_BOOLEAN_FLAGS = new Set([
@@ -266,7 +274,7 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
 
   if (qaAction === "detect") {
     const info = detectQaEnvironment(qaRoot);
-    const sandbox = probeSandboxCapabilities();
+    const sandbox = probeSandboxCapabilities({ budgetMs: SANDBOX_DETECT_BUDGET_MS, probeRunner: opts.sandboxProbe });
     if (flags.json) {
       console.log(JSON.stringify({ ...info, sandbox }, null, 2));
       return 0;
@@ -294,6 +302,7 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
     console.log(
       `  Sandbox     : engine=${sandbox.engine} (${sandbox.available ? sandbox.version ?? "ready" : "not-available"}, platform=${sandbox.platform}); gVisor=${sandbox.runscAvailable ? "available" : "unavailable"}`,
     );
+    for (const w of sandbox.warnings) console.log(`                [WARN] ${w}`);
     return 0;
   }
 

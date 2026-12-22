@@ -677,7 +677,9 @@ quality:
     // Invalid boolean value fails closed with exit 1
     expect(await runQaCli(["run", "--root", repo, "--allow-mutations=maybe"], { cwd: repo })).toBe(1);
     // Bare boolean before action positional does not swallow `detect`
-    expect(await runQaCli(["--json", "detect", "--root", repo], { cwd: repo })).toBe(0);
+    // (faked engine probe: a cold Docker on the host must not eat this test's timeout)
+    const sandboxProbe = () => ({ ok: false, stdout: "", stderr: "not installed" });
+    expect(await runQaCli(["--json", "detect", "--root", repo], { cwd: repo, sandboxProbe })).toBe(0);
 
     // D: MCP env expansion respects allowedEnvExpandVars (default [] blocks ambient secret exfiltration via `.mcp.json` env)
     const fakeAmbient = {

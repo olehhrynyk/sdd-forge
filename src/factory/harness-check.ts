@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { listMcpToolsSync, type McpServerSpec } from "../mcp-client.ts";
-import { probeSandboxCapabilities, type SandboxCapabilitiesReport } from "../sandbox/runner.ts";
+import { probeSandboxCapabilities, type SandboxCapabilitiesReport, type SyncProbeRunner } from "../sandbox/runner.ts";
 import type { FactoryDriverId, FactoryMcpPolicyConfig, LoadedProject } from "../types.ts";
 
 export type PreflightStatus = "PASS" | "WARN" | "FAIL";
@@ -473,6 +473,7 @@ export function runFactoryDoctor(
     mcpTimeoutMs?: number;
     probeRunner?: ProbeCommandRunner;
     mcpLister?: McpToolsLister;
+    sandboxProbe?: SyncProbeRunner;
     noCache?: boolean;
     env?: Record<string, string | undefined>;
   },
@@ -517,6 +518,7 @@ export function runFactoryDoctor(
       ? probeSandboxCapabilities({
           preferredEngine: sandboxCfg.mode,
           image: sandboxCfg.image,
+          probeRunner: opts?.sandboxProbe,
         })
       : undefined;
 

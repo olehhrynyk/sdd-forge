@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 66a4cc18d77043ed12bc67b255292f9f2b34e6f50f00b3e2ed6b10af6ce0cb80
-// body-sha256: f3d75c00dc7e7fba93a66d1fd54896b048b4ba3afba4ed1212d66d829ba28595
+// source-sha256: eb7dcdd54aa79b3265977c49afe86684b4f5b04de93161267272fcd828c31a19
+// body-sha256: dde727459103061fb38829ff0b144ef10cebcb13560ad01ff18018aff1de9b5a
 // bun-version: 1.3.14
 // @bun
 
@@ -638,11 +638,18 @@ class SandboxUnavailableError extends Error {
 }
 var DEFAULT_WORKER_IMAGE = "sdd-forge-worker:local";
 var DEFAULT_PLAYWRIGHT_IMAGE = "mcr.microsoft.com/playwright:v1.52.0-noble";
-var defaultSyncProbe = (cmd) => {
+var SANDBOX_DETECT_BUDGET_MS = 2000;
+var SANDBOX_REQUIRED_BUDGET_MS = 15000;
+var defaultSyncProbe = (cmd, timeoutMs) => {
   try {
-    const proc = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawnSync(cmd, {
+      stdout: "pipe",
+      stderr: "pipe",
+      ...timeoutMs !== undefined ? { timeout: timeoutMs, killSignal: "SIGKILL" } : {}
+    });
     return {
       ok: proc.exitCode === 0,
+      ...proc.exitedDueToTimeout ? { timedOut: true } : {},
       stdout: new TextDecoder().decode(proc.stdout).trim(),
       stderr: new TextDecoder().decode(proc.stderr).trim()
     };
@@ -652,7 +659,14 @@ var defaultSyncProbe = (cmd) => {
 };
 function probeSandboxCapabilities(opts) {
   const platform = opts?.platform ?? process.platform;
-  const run = opts?.probeRunner ?? defaultSyncProbe;
+  const probe = opts?.probeRunner ?? defaultSyncProbe;
+  const budgetMs = opts?.budgetMs ?? SANDBOX_REQUIRED_BUDGET_MS;
+  const deadline = performance.now() + budgetMs;
+  const run = (cmd) => {
+    const remainingMs = Math.floor(deadline - performance.now());
+    return remainingMs > 0 ? probe(cmd, remainingMs) : { ok: false, stdout: "", stderr: "", timedOut: true };
+  };
+  const noResponse = `did not respond within the ${budgetMs}ms probe budget`;
   const warnings = [];
   const candidates = opts?.preferredEngine === "docker" ? ["docker"] : opts?.preferredEngine === "podman" ? ["podman"] : ["docker", "podman"];
   let engine = "none";
@@ -661,12 +675,19 @@ function probeSandboxCapabilities(opts) {
   let runscAvailable = false;
   let runscNote = platform === "linux" ? "gVisor (runsc) not detected in container runtime list" : `gVisor (runsc) is Linux-only and not supported natively on ${platform}`;
   for (const cand of candidates) {
-    const ver = run([cand, "--version"]);
-    if (!ver.ok)
+    if (performance.now() >= deadline) {
+      warnings.push(`'${cand}' was not checked: the ${budgetMs}ms probe budget was already used up.`);
       continue;
+    }
+    const ver = run([cand, "--version"]);
+    if (!ver.ok) {
+      if (ver.timedOut)
+        warnings.push(`'${cand}' ${noResponse}.`);
+      continue;
+    }
     const info = run([cand, "info", "--format", "{{.SecurityOptions}}|{{.Runtimes}}"]);
     if (!info.ok) {
-      warnings.push(`'${cand}' CLI found (${ver.stdout}), but daemon is not reachable.`);
+      warnings.push(`'${cand}' CLI found (${ver.stdout}), but daemon ${info.timedOut ? noResponse : "is not reachable"}.`);
       continue;
     }
     engine = cand;
@@ -683,7 +704,9 @@ function probeSandboxCapabilities(opts) {
   if (engine !== "none" && opts?.image) {
     const imgCheck = run([engine, "image", "inspect", opts.image]);
     imagePresent = imgCheck.ok;
-    if (!imagePresent) {
+    if (imgCheck.timedOut) {
+      warnings.push(`Could not check sandbox image '${opts.image}': '${engine}' ${noResponse}.`);
+    } else if (!imagePresent) {
       warnings.push(`Sandbox image '${opts.image}' is not present locally (build or pull before running).`);
     }
   }
@@ -6265,7 +6288,7 @@ dimensions:
   }
   if (qaAction === "detect") {
     const info = detectQaEnvironment(qaRoot);
-    const sandbox = probeSandboxCapabilities();
+    const sandbox = probeSandboxCapabilities({ budgetMs: SANDBOX_DETECT_BUDGET_MS, probeRunner: opts.sandboxProbe });
     if (flags.json) {
       console.log(JSON.stringify({ ...info, sandbox }, null, 2));
       return 0;
@@ -6281,6 +6304,8 @@ dimensions:
     const extSummary = Object.entries(info.tools.external).map(([k, v]) => `${k}=${v.installed ? "installed" : "not-found"}`).join(", ");
     console.log(`  External    : ${extSummary}`);
     console.log(`  Sandbox     : engine=${sandbox.engine} (${sandbox.available ? sandbox.version ?? "ready" : "not-available"}, platform=${sandbox.platform}); gVisor=${sandbox.runscAvailable ? "available" : "unavailable"}`);
+    for (const w of sandbox.warnings)
+      console.log(`                [WARN] ${w}`);
     return 0;
   }
   if (qaAction === "mcp") {
