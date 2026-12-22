@@ -6,7 +6,7 @@ import { FRAMEWORK_ROOT, frameworkRef, isInsideFramework, toInstalledCommands } 
 import { newContext, setActiveProject } from "./loader.ts";
 import { BACKUP_DIR, FileJournal, listOnboardedPaths, ONBOARD_MANIFEST } from "./managed-files.ts";
 import { detectBaseBranch, detectDataSignals, detectTestCommand, pickDrivers } from "./repo-detect.ts";
-import { installGitPreCommitHook } from "./secret-scanner.ts";
+import { installGitPreCommitHook } from "./commit-hook.ts";
 import { validateProjectSchemas, type ProjectSchemaValidationReport } from "./typed-validator.ts";
 import type {
   AutonomyRung,
@@ -29,6 +29,8 @@ export interface OnboardManifest {
   target?: string;
   project_type?: string;
   governance_profile?: GovernanceProfile;
+  /** Agents work in worktrees of their own, and the base branch only changes by merging. Default: only for products in this repository. */
+  protect_checkout?: boolean;
   packs?: string[];
   runtimes?: "all" | RuntimeId[];
   spec_engine?: SpecEngineId;
@@ -132,7 +134,7 @@ const MANIFEST_CHOICES: Record<string, readonly string[]> = {
 };
 const MANIFEST_FREE_KEYS = [
   "domain", "name", "title", "target", "factory", "requirements_file", "goal", "install_secret_hook",
-  "set_active_project", "force", "factory.review_every_phase", "factory.skill_scout", "factory.self_improve",
+  "protect_checkout", "set_active_project", "force", "factory.review_every_phase", "factory.skill_scout", "factory.self_improve",
 ];
 
 /** Rejects misspelled keys and unsupported values instead of silently falling back to defaults. */
@@ -561,6 +563,7 @@ project:
 
 governance:
   profile: "${governanceProfile}"
+  protect_checkout: ${manifest.protect_checkout ?? insideMonorepo}
   doubt_driven:
     enabled: true
     max_cycles: 3

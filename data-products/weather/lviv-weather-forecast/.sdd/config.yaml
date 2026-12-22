@@ -11,6 +11,7 @@ project:
 
 governance:
   profile: "strict"
+  protect_checkout: true
   doubt_driven:
     enabled: true
     max_cycles: 3
@@ -51,7 +52,7 @@ factory:
   qa_mode: "agent-then-human"
   vcs:
     provider: "local-git"
-    base_branch: "feat/lviv-weather-forecast"
+    base_branch: "main"
     branch_prefix: "sdd/"
     merge_strategy: "merge"
     auto_merge_on_approve: true

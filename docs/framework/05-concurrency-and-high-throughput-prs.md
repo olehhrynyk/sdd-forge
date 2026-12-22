@@ -35,7 +35,7 @@ flowchart TD
 
 | Level | Scope | Lifetime | Branches From / Merges Into |
 |---|---|---|---|
-| **Initiative Worktree** (`acquireInitiativeWorktree`) | **All Stages 0–6** of a sharded initiative (`--initiative <id>`) — discovery, spec, plan, Stage 4 waves, reviews, Stage 6 verify, and `ensureChangePr` | Persists across `PAUSED_AT_GATE` -> `factory resume`; cleaned up automatically on `DONE` | Branches from `base_branch` (`main`) onto `sdd/<id>`; lands back via PR merge |
+| **Initiative Worktree** (`acquireInitiativeWorktree`) | **All Stages 0–6** of a run that opens a branch, with or without `--initiative <id>` — discovery, spec, plan, Stage 4 waves, reviews, Stage 6 verify, and `ensureChangePr` | Persists across `PAUSED_AT_GATE` -> `factory resume`; cleaned up automatically on `DONE` | Branches from `base_branch` (`main`) onto `sdd/<id>`; lands back via PR merge |
 | **Task Sub-Worktree** (`createTaskWorktree`) | Individual Stage 4 vertical-slice tasks (`T-01..T-N`) running concurrently within one DAG wave | Ephemeral per wave; torn down immediately after pre-merge `scope-guard` audit + merge | Branches from & merges into the **parent initiative worktree** (never `rootDir`) |
 
 ### Solving Untracked `.sdd/` State & Shared Lock Coordination
@@ -46,6 +46,7 @@ flowchart TD
   - `locks/merge.lock` — serializes `local-git` base-branch landing.
   - `locks/audit-tsv.lock`, `locks/factory-runs.lock`, `locks/trust-ledger.lock` — prevents duplicate TSV headers and interleaved writes.
 - **Untracked `.sdd/` Isolation & Sync:** Because `git worktree add` does not clone untracked files, `acquireInitiativeWorktree()` explicitly seeds untracked `.sdd/` files (`config.yaml`, `constitution.md`, `tools.yaml`, `specs/`, `skills/`, `inputs/`, and `.sdd/initiatives/<id>/context.yaml`) into the worktree. On pause or completion, `syncInitiativeStateToRoot()` atomically mirrors updated initiative context, timelines, approval packages, and PR ledgers back to `rootDir` so `factory status`, `factory inbox`, and `pr list` stay live while `rootDir` remains untouched on `main`.
+- **Lasting Location (`resolveWorktreesDir`):** Initiative, evolve and pipeline worktrees are in `~/.sdd/worktrees/` (or `$SDD_GLOBAL_STATE_DIR/worktrees`). They can wait days for an approval, and systems clean up their temporary folders. Task sub-worktrees live for minutes and stay in the temporary folder.
 - **Crash-Safe Atomic Writes (`atomicWriteFileSync`):** All state files (`context.yaml`, `PR-*.yaml/.md`, `factory-timeline-*.json`, cooldown markers) write to a sibling `.tmp.<pid>.<rand>` file and replace via atomic `fs.renameSync`.
 - **Portable Heartbeat Leases (Not PID-Only):** Every lock stores `{ host, pid, run_id, owner, acquired_at, heartbeat_at, ttl_ms }` and renews `heartbeat_at` automatically while active. Stale locks are reclaimed once `now - heartbeat_at > ttl_ms` (or same-host dead PID after grace), avoiding Linux PID wrap issues and cross-host CI false positives.
 
@@ -153,7 +154,7 @@ factory:
     max_tokens: 500000
     warn_at_pct: 80
   concurrency:
-    initiative_worktree: true       # Isolate all Stages 0-6 per sharded initiative
+    initiative_worktree: true       # Isolate all Stages 0-6 of every run that opens a branch
     max_concurrent_initiatives: 2   # Per-repo active initiatives (released on PAUSED_AT_GATE)
     max_global_llm_workers: 4       # Host-wide simultaneous CLI workers per driver
     kestra_max_concurrent: 8        # Optional Kestra flow queue limit (account for PAUSED gates)

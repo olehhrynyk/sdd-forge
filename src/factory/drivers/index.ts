@@ -313,6 +313,17 @@ async function runSubprocessAsync(
   return runWatchedSubprocess(args, options);
 }
 
+/**
+ * Claude Code notes on stderr, such as `[claude-code:unrecognized_model]` on every call with a model newer than itself.
+ * They explain no failure. The reason, for example a usage limit, is the result on stdout.
+ */
+const withoutClaudeNotes = (stderr: string): string =>
+  stderr
+    .split("\n")
+    .filter((line) => !/^\[claude-code:[\w-]+\]/.test(line))
+    .join("\n")
+    .trim();
+
 export class ClaudeCliDriver implements WorkerDriver {
   id: FactoryDriverId = "claude-cli";
 
@@ -382,7 +393,7 @@ export class ClaudeCliDriver implements WorkerDriver {
         ? undefined
         : res.timedOut
           ? formatWatchdogTimeoutError("claude-cli", res, brief.timeoutMs, brief.silenceTimeoutMs)
-          : res.stderr || summaryText.slice(0, 300) || `claude exited ${res.exitCode}`;
+          : parsed.text?.slice(0, 600) || withoutClaudeNotes(res.stderr) || res.stdout.slice(0, 300) || `claude exited ${res.exitCode}`;
     const outcome = evaluateLiveDriverOutcome({
       driverLabel: "claude-cli",
       exitCode: res.exitCode,

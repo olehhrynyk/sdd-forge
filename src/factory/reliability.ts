@@ -11,6 +11,7 @@ import { evaluateTrustCalibration } from "./trust-ledger.ts";
 import type { FactoryTimelineEntry } from "./types.ts";
 import { commandHint } from "../framework.ts";
 import { listHeldUserFiles } from "./user-changes.ts";
+import { isFactoryRecord } from "./worktree.ts";
 
 export type FailureKind = "environment" | "timeout" | "defect";
 export type FailureOwnerLayer = "Harness" | "Loop" | "Graph";
@@ -442,10 +443,9 @@ export function computeWorkingTreeDiffSha(rootDir: string): string {
   const isGit = runGit(["rev-parse", "--is-inside-work-tree"], rootDir).ok;
   if (isGit) {
     const work = ["--", ".", ...FACTORY_RECORDS.map((p) => `:(exclude,glob)${p}`), ...FACTORY_RECORDS.map((p) => `:(exclude,glob)${p}/**`)];
-    const isRecord = (p: string) => /^\.sdd\/(audit\/|prs\/|(initiatives\/[^/]+\/)?context\.yaml$)/.test(p);
     const committed = [
       ...runGit(["ls-tree", "HEAD"], rootDir).stdout.split("\n").filter((l) => !l.endsWith("\t.sdd")),
-      ...runGit(["ls-tree", "-r", "HEAD", ".sdd/"], rootDir).stdout.split("\n").filter((l) => !isRecord(l.split("\t")[1] ?? "")),
+      ...runGit(["ls-tree", "-r", "HEAD", ".sdd/"], rootDir).stdout.split("\n").filter((l) => !isFactoryRecord(l.split("\t")[1] ?? "")),
     ].join("\n");
     const againstHead = runGit(["diff", "HEAD", ...work], rootDir);
     const diff = againstHead.ok ? againstHead.stdout : runGit(["diff", ...work], rootDir).stdout; // No commit yet
@@ -1517,11 +1517,13 @@ export function resolveEffectiveAutonomyRung(
   rootDir: string,
   project: LoadedProject,
   requested: AutonomyRung,
+  /** Where the outcomes of earlier runs are recorded. A run in a worktree has none of them. */
+  ledgerDir = rootDir,
 ): EffectiveAutonomyRung {
   // Closed-loop outcome-calibrated trust: automatically demote autopilot / full-autopilot -> draft
   // whenever rolling revert / escaped-defect rate exceeds configured threshold (or any NO_UNDO revert occurs).
   if (requested === "autopilot" || requested === "full-autopilot") {
-    const trust = evaluateTrustCalibration(rootDir, project.config.factory?.trust_calibration);
+    const trust = evaluateTrustCalibration(ledgerDir, project.config.factory?.trust_calibration);
     if (trust.shouldDemote) {
       return {
         requested,

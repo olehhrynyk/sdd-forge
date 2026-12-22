@@ -15,6 +15,7 @@ title: "My Data Product"
 
 project_type: "data-product"         # data-product | ai-data-product | backend-api | devops-platform
 governance_profile: "strict"         # strict | balanced | fast
+# protect_checkout: true             # agents edit only in worktrees of their own, and commits on the base branch are refused
 
 # Domain Packs to activate ([] for none):
 # - data-engineering   (SQL/ETL checks, PII governance, MERGE idempotency, reconciliation)

@@ -98,7 +98,7 @@ The paths for the last six tools come from each vendor's documentation, checked 
 
 ### The Write Guard
 
-A small script that runs before the agent edits a file. It refuses edits to `src/`, `tests/`, `scripts/`, `infra/` and build files while an initiative is still being planned, edits outside the files of the task being implemented, `.env` and key files, and content that looks like a secret.
+A small script that runs before the agent edits a file. It refuses edits to `src/`, `tests/`, `scripts/`, `infra/` and build files while an initiative is still being planned, edits outside the files of the task being implemented, `.env` and key files, and content that looks like a secret. With `governance.protect_checkout: true` it also refuses every edit in the main checkout, so that agents [work in folders of their own](working-in-parallel.md#make-agents-follow-it).
 
 **Codex needs your approval once.** Codex runs a project's hooks only when you trust the project and have approved the hook. The Codex CLI asks about it at startup; you can also type `/hooks`. One approval in your checkout also covers the worktrees the Factory makes from it. Until then the guard is off, and `codex exec` does not say so. Each person does this on their own machine, and again if the hook's command in `.codex/hooks.json` ever changes.
 
@@ -158,7 +158,7 @@ All human-provided source materials belong inside **`inputs/`** (never scattered
 | `inputs/evals/` | `evals` | Golden Q&A / expected metric assertions for offline or LLM evals | Pointer only (zero raw values emitted!) |
 | `inputs/sources.yaml` | `sources` | Reference inventory of upstream table FQNs & reference repos (for `/sdd-scan` & agents; live MCP connections stay in `.sdd/tools.yaml`) | Pointer + env-only credential guard |
 
-**You do not have to commit first.** The Factory works on a branch of its own, made from the last commit, and brings your uncommitted changes in `inputs/` and `.sdd/tickets/` along: they become part of that change. Uncommitted settings (`.sdd/config.yaml`, `tools.yaml`, `constitution.md`, `glossary.md`, `.sdd/skills/`) also apply to the run, but stay yours to commit. The output says which files it used. A small fix (`sdd fix`) ignores `inputs/`, because its description says it all.
+**You do not have to commit first.** The Factory works on a branch of its own, made from the last commit, and brings your uncommitted changes in `inputs/` and `.sdd/tickets/` along: they become part of that change. The project's main initiative (without `--initiative`) also takes along uncommitted specs, contracts and generated files. Uncommitted settings (`.sdd/config.yaml`, `tools.yaml`, `constitution.md`, `glossary.md`, `.sdd/skills/`) also apply to the run, but stay yours to commit. The output says which files it used. A small fix (`sdd fix`) ignores `inputs/`, because its description says it all.
 
 ---
 

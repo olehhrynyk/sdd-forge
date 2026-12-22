@@ -76,3 +76,5 @@ Each fix leaves a short record that is merged with it: `.sdd/initiatives/<id>/` 
 ## Why did my agent refuse to edit code?
 
 In Claude Code, Codex and Antigravity, a [write guard](onboarding-and-inputs.md#the-write-guard) stops edits to `src/`, `tests/`, `scripts/`, `infra/` and build files while an initiative is in its discovery, requirements, spec or plan stage. It does nothing in a repository where no initiative has started (`stage.status: not_started` in `.sdd/context.yaml`). For a small change next to a running initiative, open a fix first: `/sdd-fix`, or `sdd fix "..." --no-run`. If nobody is working on the initiative any more, set its `stage.status` back to `not_started`.
+
+If it says that the checkout is shared, the project asks agents to work in a folder and on a branch of their own: [Working in Parallel](working-in-parallel.md#make-agents-follow-it).

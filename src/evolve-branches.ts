@@ -2,8 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { acquireConcurrencySlot, resolveRepoStateDir, withFileLockSync } from "./factory/concurrency.ts";
+import { acquireConcurrencySlot, resolveRepoStateDir, resolveWorktreesDir, withFileLockSync } from "./factory/concurrency.ts";
 import { GIT_AUTHOR_FLAGS } from "./factory/vcs/index.ts";
+import { folderOfBranch } from "./factory/worktree.ts";
 import { scanStagedSecrets } from "./secret-scanner.ts";
 
 /**
@@ -208,8 +209,8 @@ function asWorktree(root: string, folder: string): EvolveWorktree {
 const oneAtATime = <T>(root: string, fn: () => T): T =>
   withFileLockSync(path.join(resolveRepoStateDir(root), "locks", "git-worktree.lock"), fn, { owner: "evolve" });
 
-function addWorktree(root: string, args: (folder: string) => string[]): EvolveWorktree {
-  const folder = fs.mkdtempSync(path.join(os.tmpdir(), WORKTREE_FOLDER));
+export function addWorktree(root: string, args: (folder: string) => string[], name = WORKTREE_FOLDER): EvolveWorktree {
+  const folder = fs.mkdtempSync(path.join(resolveWorktreesDir(), name));
   try {
     oneAtATime(root, () => mustGit(["worktree", "add", "-q", ...args(folder)], root));
   } catch (err) {
@@ -240,17 +241,13 @@ export function openSnapshot(root: string, from?: EvolveBranch): EvolveWorktree 
   }
 }
 
-/** The folder a branch is checked out in, if any. */
-function folderOf(root: string, branch: string): string | undefined {
-  const entry = git(["worktree", "list", "--porcelain"], root)
-    .stdout.split("\n\n")
-    .find((w) => lines(w).includes(`branch refs/heads/${branch}`));
-  return entry && /^worktree (.+)$/m.exec(entry)?.[1];
-}
-
-/** Only a folder made by `addWorktree` may ever be removed; a person's own folder can have any name. */
+/**
+ * Only a folder made by `addWorktree` may ever be removed; a person's own folder can have any name. Earlier versions made
+ * them in the system's temporary folder.
+ */
 const isTemporary = (folder: string): boolean =>
-  path.basename(folder).startsWith(WORKTREE_FOLDER) && [os.tmpdir(), fs.realpathSync(os.tmpdir())].includes(path.dirname(folder));
+  path.basename(folder).startsWith(WORKTREE_FOLDER) &&
+  [resolveWorktreesDir(), os.tmpdir()].flatMap((dir) => [dir, fs.realpathSync(dir)]).includes(path.dirname(folder));
 
 export interface Attempt extends EvolveWorktree {
   /** Why the attempt that this one continues did not pass. */
@@ -308,7 +305,7 @@ export function startAttempt(
   });
 
   for (const name of [branch, ...attempts().map((a) => a.name)]) {
-    const folder = folderOf(root, name);
+    const folder = folderOfBranch(root, name);
     if (!folder) continue;
     if (!isTemporary(folder)) {
       throw new Error(`'${name}' is checked out in ${folder}. Switch that folder to another branch first.`);
