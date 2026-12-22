@@ -2114,12 +2114,14 @@ export function evaluateRunBudget(params: {
   elapsedMs: number;
   maxWallMs: number;
   maxCostUsd?: number;
+  /** Paid for the same initiative before this run. Counts towards `maxCostUsd`. */
+  earlierUsd?: number;
   maxTokens?: number;
   warnAtPct?: number;
   checkpointLabel?: string;
 }): RunBudgetEvaluation {
   const usage = sumTokenUsages(params.timeline.map((t) => t.usage));
-  const spentUsd = Number((usage?.costUsd ?? 0).toFixed(6));
+  const spentUsd = Number(((usage?.costUsd ?? 0) + (params.earlierUsd ?? 0)).toFixed(6));
   const spentTokens = usage?.totalTokens ?? 0;
   const elapsedMs = Math.max(0, params.elapsedMs);
   const warnAtPct =
@@ -2171,7 +2173,7 @@ export function evaluateRunBudget(params: {
       spentUsd,
       spentTokens,
       elapsedMs,
-      reason: `Exceeded USD cost budget ($${spentUsd.toFixed(4)} / $${params.maxCostUsd.toFixed(4)})${where} (${spentTokens.toLocaleString()} tokens used). Resume with a higher --max-cost cap.`,
+      reason: `Spent $${spentUsd.toFixed(2)} of the $${params.maxCostUsd.toFixed(2)} limit for this initiative${where}. Nothing is lost: resume with a higher --max-cost to go on.`,
     };
   }
 

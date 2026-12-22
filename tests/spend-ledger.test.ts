@@ -148,7 +148,7 @@ describe("Spend ledger", () => {
   test("the starting history has real measurements, whose tokens explain their price", () => {
     const rows = starterHistory();
     const measured = rows.filter(isMeasured);
-    expect([rows.length, measured.length]).toEqual([179, 129]);
+    expect([rows.length, measured.length]).toEqual([181, 131]);
     for (const r of measured) {
       const explained = calculateCostUsd(r.model, { inputTokens: r.input, outputTokens: r.output, cacheReadTokens: r.cache_read, cacheWriteTokens: r.cache_write, cacheWriteHourTokens: r.cache_write_hour });
       expect(Math.abs(explained - r.usd)).toBeLessThan(0.001);

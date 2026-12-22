@@ -384,7 +384,7 @@ factory:
   runner: "local"
   max_parallel_workers: 3
   worktree_isolation: true
-  max_fix_cycles: 3
+  max_fix_cycles: 2
   review_every_phase: false
   qa_mode: "direct"
   vcs:

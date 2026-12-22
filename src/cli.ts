@@ -57,7 +57,9 @@ import {
   refreshContextGraph,
   resolveEffectiveGraphProvider,
 } from "./context-graph.ts";
-import { estimateRemainingRunCost, formatCostEstimateSummary } from "./cost-tracker.ts";
+import { runCostCommand } from "./spend/cli.ts";
+import { type EstimateOptions, estimateRemainingCost, formatEstimate } from "./spend/estimate.ts";
+import { type ChosenLimit, chooseLimit } from "./spend/limit.ts";
 import { writeExecutionDag } from "./dag-graph.ts";
 import { runFactoryBatch } from "./factory/dispatcher.ts";
 import {
@@ -265,15 +267,36 @@ function maybeEmitDag(rootDir: string, initiativeId: string | undefined, flags: 
   );
 }
 
+/** `null` when there is nobody to answer: input ends, and the question itself would never settle. */
+async function askPerson(question: string): Promise<string | null> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await new Promise<string | null>((resolve) => {
+    rl.once("close", () => resolve(null));
+    rl.question(question).then(resolve, () => resolve(null));
+  });
+  rl.close();
+  return answer;
+}
+const isYes = (answer: string | null) => ["y", "yes"].includes(answer?.trim().toLowerCase() ?? "");
+
 async function confirmPreFlightCost(
   rootDir: string,
   initiativeId: string | undefined,
   driverId: FactoryDriverId,
-  options: { autoApprove: boolean; dryRun?: boolean; run: NonNullable<Parameters<typeof estimateRemainingRunCost>[2]> },
+  options: { autoApprove: boolean; dryRun?: boolean; maxCostUsd?: number; run: EstimateOptions },
 ): Promise<boolean> {
   const project = loadProject(rootDir, { initiativeId });
-  const est = estimateRemainingRunCost(project, driverId, options.run);
-  console.log(formatCostEstimateSummary(est, project.config.project.id));
+  const est = estimateRemainingCost(project, driverId, options.run);
+  const configuredUsd = project.config.factory?.budgets?.max_cost_usd;
+  const configured: ChosenLimit | undefined = configuredUsd ? { usd: configuredUsd, from: "factory.budgets.max_cost_usd" } : undefined;
+  const limit = est.free
+    ? undefined
+    : options.dryRun
+      ? options.maxCostUsd
+        ? ({ usd: options.maxCostUsd, from: "--max-cost" } as const)
+        : configured
+      : chooseLimit(rootDir, { project: est.project, initiative: est.initiative, asked: options.maxCostUsd, configured, suggestedUsd: est.suggestedLimitUsd });
+  console.log(formatEstimate(est, limit));
 
   if (options.dryRun) {
     console.log("[dry-run: skipping confirmation]");
@@ -286,18 +309,12 @@ async function confirmPreFlightCost(
     return true;
   }
 
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  // Without someone to answer, input ends and the question itself would never settle
-  const answer = await new Promise<string | null>((resolve) => {
-    rl.once("close", () => resolve(null));
-    rl.question("\nProceed with execution? [y/N]: ").then(resolve, () => resolve(null));
-  });
-  rl.close();
+  const answer = await askPerson("\nProceed with execution? [y/N]: ");
   if (answer === null) {
     console.log("\nConfirmation required in non-interactive terminal. Re-run with --yes (-y) to auto-approve.");
     return false;
   }
-  if (["y", "yes"].includes(answer.trim().toLowerCase())) {
+  if (isYes(answer)) {
     console.log("");
     return true;
   }
@@ -469,7 +486,12 @@ async function runFactoryCommand(
   }
 
   if (!dryRun) await settleModels(project, driverId, modelRun);
-  const confirmed = await confirmPreFlightCost(rootDir, initiativeId, driverId, { autoApprove, dryRun, run: modelRun });
+  const confirmed = await confirmPreFlightCost(rootDir, initiativeId, driverId, {
+    autoApprove,
+    dryRun,
+    maxCostUsd,
+    run: { ...modelRun, reviewEveryPhase: reviewPhasesFlag, qaMode: effectiveQaMode, autonomyRung: rungFlag ?? project.config.factory?.autonomy_rung },
+  });
   if (!confirmed) {
     onDecline?.();
     process.exit(1);
@@ -591,6 +613,14 @@ async function runFactoryCommand(
   ) {
     maybeEmitDag(rootDir, initiativeId, flags);
     console.error(`\n${res.status}: ${res.blockedReason}`);
+    if (res.status === "BUDGET_EXCEEDED") {
+      const { suggestedLimitUsd, free } = estimateRemainingCost(loadProject(rootDir, { initiativeId }), driverId, modelRun);
+      if (!free && !autoApprove && process.stdin.isTTY && isYes(await askPerson(`\nRaise the limit to $${suggestedLimitUsd.toFixed(2)} and go on? [y/N]: `))) {
+        return runFactoryCommand(rootDir, { ...flags, "max-cost": String(suggestedLimitUsd), yes: true }, { initiativeId, defaultRung, fixName });
+      }
+      const again = fixName ? fixCommand(`--id ${fixName}`) : commandHint(`bun src/cli.ts factory resume${initiativeId ? ` --initiative ${initiativeId}` : ""}`);
+      if (!free) console.error(`To go on: ${again} --max-cost ${suggestedLimitUsd}`);
+    }
     process.exit(1);
   }
   maybeEmitDag(rootDir, initiativeId, flags);
@@ -1001,7 +1031,7 @@ async function main() {
     return;
   }
 
-  if (command === "estimate") {
+  if (command === "estimate" || (command === "cost" && subcommand === "estimate")) {
     const project = loadProject(rootDir, { initiativeId });
     const driverId =
       typeof flags.driver === "string"
@@ -1009,8 +1039,13 @@ async function main() {
         : (project.config.factory?.driver ?? "claude-cli");
     const run = readModelFlags(flags);
     await settleModels(project, driverId, run);
-    const est = estimateRemainingRunCost(project, driverId, run);
-    console.log(formatCostEstimateSummary(est, project.config.project.id));
+    const est = estimateRemainingCost(project, driverId, { ...run, autonomyRung: project.config.factory?.autonomy_rung });
+    console.log(flags.json ? JSON.stringify(est, null, 2) : formatEstimate(est));
+    return;
+  }
+
+  if (command === "cost") {
+    runCostCommand(rootDir, { json: Boolean(flags.json), days: typeof flags.days === "string" ? Number(flags.days) : undefined, sessions: !flags["no-sessions"] });
     return;
   }
 

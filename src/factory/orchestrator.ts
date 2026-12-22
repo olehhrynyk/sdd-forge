@@ -16,7 +16,10 @@ import { captureFactoryFailureReplay } from "../qa-evidence.ts";
 import type { SandboxConfig } from "../sandbox/runner.ts";
 import { runSkillScout } from "../skill-scout.ts";
 import { resolveSpecialistLenses } from "../specialist-lenses.ts";
-import { type MeterContext, meterDriver } from "../spend/meter.ts";
+import { markFinished } from "../spend/accuracy.ts";
+import { estimateRemainingCost, rememberEstimate } from "../spend/estimate.ts";
+import { chooseLimit, type CallKey, SpendLimit, SpendLimitReached } from "../spend/limit.ts";
+import { isPaidDriver, type MeterContext, meterDriver } from "../spend/meter.ts";
 import { sliceSpecForTask, writeTaskSpecSlice } from "../spec-slicer.ts";
 import { runToolCapability } from "../tools-runner.ts";
 import type {
@@ -90,7 +93,7 @@ import {
   matchesAllowedOutputPath,
 } from "./scope-guard.ts";
 import { holdBackUserFiles, listHeldProjectFiles, listUncommittedUserFiles } from "./user-changes.ts";
-import { approveGate, persistContext, planNextFactoryAction } from "./state-machine.ts";
+import { approveGate, DEFAULT_MAX_FIX_CYCLES, persistContext, planNextFactoryAction } from "./state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome } from "./trust-ledger.ts";
 import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver, TokenUsage } from "./types.ts";
 import { createVcsAdapter, stampVerificationAttestation, type VcsAdapter } from "./vcs/index.ts";
@@ -191,6 +194,8 @@ export interface RunFactoryOptions {
   _liveTracker?: LiveRunTracker;
   /** Internal: pre-assigned runId shared between runFactory() and runFactoryCore() */
   _runId?: string;
+  /** Set when an agent was stopped in the middle of its work because its share of the limit was used up. */
+  _money?: { usedUp?: string };
   /** Autonomy rung priced by cost-to-undo: investigate | draft | autopilot | full-autopilot */
   autonomyRung?: AutonomyRung;
   /** Pre-flight $0.00 change check: exit immediately with NO_CHANGE if workspace fingerprint matches last run */
@@ -316,6 +321,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   let initWt: InitiativeWorktree | null = null;
   let liveTracker: LiveRunTracker | null = null;
   let result!: FactoryRunResult;
+  const money: RunFactoryOptions["_money"] = {};
   let setupProblem: string | null = null;
   const runId = options.initiativeId ? `factory-${options.initiativeId}-${Date.now()}` : `factory-${Date.now()}`;
 
@@ -376,7 +382,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
       }
     }
 
-    result = setupProblem ? blockedBeforeStart(setupProblem) : await runFactoryCore({
+    const run = setupProblem ? Promise.resolve(blockedBeforeStart(setupProblem)) : runFactoryCore({
       ...options,
       // Resolved in the person's checkout: inside the worktree, "the current branch" is the initiative's own
       baseBranch: initWt?.isolated ? initWt.baseBranch : options.baseBranch,
@@ -386,7 +392,16 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
       _takenAlong: initWt?.uncommitted?.requirements,
       _liveTracker: liveTracker ?? undefined,
       _runId: runId,
+      _money: money,
     });
+    result = await run.catch((err) => {
+      if (err instanceof RunStopped) return err.result;
+      throw err;
+    });
+    // The step failed, but only for lack of money
+    if (money.usedUp && (result.status === "BLOCKED" || result.status === "ENVIRONMENT_FAILURE")) {
+      result = { ...result, status: "BUDGET_EXCEEDED", blockedReason: `${money.usedUp} It stopped in the middle of: ${result.blockedReason}` };
+    }
 
     // Centralized failure replay capture on STALLED or fix-exhausted BLOCKED (runs BEFORE worktree cleanup; non-fatal)
     if (!options.dryRun && (result.status === "STALLED" || (result.status === "BLOCKED" && result.fixCyclesUsed > 0))) {
@@ -428,6 +443,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   }
 
   if (!options.dryRun) {
+    if (result.status === "DONE" && preProj) markFinished(callerRoot, preProj.config.project.id, preProj.context.initiative.id);
     try {
       const rootDir = callerRoot;
       const initId =
@@ -500,6 +516,15 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   return result;
 }
 
+const AUTHOR_OF_STAGE: Record<string, string> = { discovery: "explainer", requirements: "interviewer", specification: "spec_author", planning: "planner" };
+
+/** Carries the result of a run out of wherever its next call would have started. */
+class RunStopped extends Error {
+  constructor(readonly result: FactoryRunResult) {
+    super(result.blockedReason);
+  }
+}
+
 async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunResult> {
   const rootDir = path.resolve(options.rootDir);
   const callerRootDir = path.resolve(options._callerRootDir ?? rootDir);
@@ -534,9 +559,60 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     project: initialProject.config.project.id,
     initiative: initialProject.context.initiative.id,
   };
+  const modelRun = { preset: options.preset, model: options.model, effort: options.effort, roleDrivers: options.roleDrivers };
+  const estimateOptions = { ...modelRun, reviewEveryPhase: options.reviewEveryPhase, qaMode: options.qaMode, autonomyRung: options.autonomyRung };
+  // An injected driver is a test, or someone who brings their own limit
+  const paid = !options.dryRun && isPaidDriver(driverId) && !options.driver;
+  const estimate = paid ? estimateRemainingCost(initialProject, driverId, estimateOptions) : undefined;
+  if (estimate) rememberEstimate(callerRootDir, estimate);
+  const configuredUsd = initialProject.config.factory?.budgets?.max_cost_usd;
+  const chosenLimit = options.dryRun
+    ? undefined
+    : chooseLimit(callerRootDir, {
+        ...spendContext,
+        asked: options.maxCostUsd,
+        configured: configuredUsd ? { usd: configuredUsd, from: "factory.budgets.max_cost_usd" } : undefined,
+        suggestedUsd: estimate?.suggestedLimitUsd,
+      });
+  const spendLimit = new SpendLimit({
+    ...spendContext,
+    limit: chosenLimit,
+    onChange: (spentUsd) => liveTracker?.setSpend({ ...liveSpend, spentUsd }),
+  });
+  const earlierUsd = spendLimit.spentUsd;
+  let liveSpend = { limitUsd: chosenLimit?.usd, likelyTotalUsd: estimate && estimate.spentUsd + estimate.likelyUsd };
+  liveTracker?.setSpend({ ...liveSpend, spentUsd: earlierUsd });
+  if (chosenLimit && paid) options.onEvent?.(`[SPEND] Limit: $${chosenLimit.usd.toFixed(2)} for all runs of this initiative (${chosenLimit.from}). Spent so far: $${earlierUsd.toFixed(2)}.`);
+  let warnedAbout = 0;
+  /** After every step more is known: how many tasks there are, and what they cost in this project. */
+  const forecast = (current: LoadedProject) => {
+    if (!paid) return;
+    const rest = estimateRemainingCost(current, driverId, { ...estimateOptions, runs: 2_000 });
+    const total = Math.round((spendLimit.spentUsd + rest.likelyUsd) * 100) / 100;
+    liveSpend = { ...liveSpend, likelyTotalUsd: total };
+    liveTracker?.setSpend({ ...liveSpend, spentUsd: spendLimit.spentUsd });
+    if (chosenLimit && total > chosenLimit.usd && total > warnedAbout * 1.2) {
+      warnedAbout = total;
+      options.onEvent?.(`[SPEND] Now likely to cost $${total.toFixed(2)}, more than the limit of $${chosenLimit.usd.toFixed(2)}. The run stops there and asks.`);
+    }
+  };
 
   const effectiveSandbox: SandboxConfig | undefined = options.sandbox ?? initialProject.config.factory?.sandbox;
-  const wrapDriver = (raw: WorkerDriver): WorkerDriver => withChosenModel(raw, withDecisionsKept(limitDriver(raw)));
+  const wrapDriver = (raw: WorkerDriver): WorkerDriver => withinSpendLimit(withChosenModel(raw, withDecisionsKept(limitDriver(raw))));
+  /** Every call goes through here, so none can start without asking for its money first. */
+  const withinSpendLimit = (inner: WorkerDriver): WorkerDriver => ({
+    id: inner.id,
+    dispatch: async (brief) => {
+      try {
+        const result = await spendLimit.guard(inner).dispatch(brief);
+        if (result.stoppedAtLimit && options._money) options._money.usedUp = spendLimit.explain("another try");
+        return result;
+      } catch (err) {
+        if (err instanceof SpendLimitReached) throw new RunStopped(stopForMoney(err.message));
+        throw err;
+      }
+    },
+  });
   const withDecisionsKept = (inner: WorkerDriver): WorkerDriver => ({
     id: inner.id,
     dispatch: async (brief) => {
@@ -686,7 +762,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const qaMode = autonomous && rawQaMode === "human" ? "agent-then-human" : rawQaMode;
   const maxParallel = clampFiniteInt(initialProject.config.factory?.max_parallel_workers, 3, 1, 16);
   const useWorktrees = initialProject.config.factory?.worktree_isolation ?? true;
-  const maxFixCycles = clampFiniteInt(initialProject.config.factory?.max_fix_cycles, 3, 1, 10);
+  const maxFixCycles = clampFiniteInt(initialProject.config.factory?.max_fix_cycles, DEFAULT_MAX_FIX_CYCLES, 1, 10);
   const verifyFixCyclesLimit = clampFiniteInt(
     initialProject.config.factory?.verify_fix_cycles,
     Math.min(2, maxFixCycles),
@@ -709,7 +785,6 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const maxSteps = clampFiniteInt(options.maxSteps, 60, 1, 200);
 
   const runId = options._runId ?? (initiativeId ? `factory-${initiativeId}-${Date.now()}` : `factory-${Date.now()}`);
-  const modelRun = { preset: options.preset, model: options.model, effort: options.effort, roleDrivers: options.roleDrivers };
   if (!options.dryRun && driverId !== "mock" && driverId !== "in-session" && !options.driver) {
     const problems = findModelProblems(initialProject, driverId, modelRun);
     if (problems.length > 0) {
@@ -1018,7 +1093,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const runStartedAt = performance.now();
   const cfgBudgets = initialProject.config.factory?.budgets;
   const maxWallMs = options.maxWallMs ?? (cfgBudgets?.max_wall_minutes ?? 60) * 60_000;
-  const maxCostUsd = options.maxCostUsd ?? cfgBudgets?.max_cost_usd;
+  const maxCostUsd = spendLimit.limitUsd;
   const tokenBudgetResolved = resolveEffectiveTokenBudgetLimit(initialProject, {
     maxTokens: options.maxTokens,
     enforceTierTokenBudget: options.enforceTierTokenBudget,
@@ -1039,6 +1114,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       elapsedMs: performance.now() - runStartedAt,
       maxWallMs,
       maxCostUsd,
+      earlierUsd,
       maxTokens,
       warnAtPct: budgetWarnAtPct,
       checkpointLabel,
@@ -1086,6 +1162,25 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       );
     }
     return null;
+  };
+
+  /** The next call could go over the limit. What is on disk is complete, so resuming goes on from here. */
+  const stopForMoney = (reason: string): FactoryRunResult => {
+    saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+    options.onEvent?.(`[BUDGET-EXCEEDED] ${reason}`);
+    appendAudit(rootDir, initialProject.context.artifacts?.audit_trail_path, initialProject.context.stage.current, "factory:spend-limit", "sdd-factory:budget-cost_usd", "FAIL", reason);
+    return {
+      runId,
+      status: "BUDGET_EXCEEDED",
+      driver: driverId,
+      blockedReason: reason,
+      reconciliation: reconciliationSummary,
+      fixCyclesUsed,
+      stepsExecuted: step,
+      totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+      pullRequest: activePr ?? undefined,
+      timeline,
+    };
   };
 
   const enforceReadonlyOrVerifyGuard = (
@@ -1211,6 +1306,16 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     };
   };
 
+  /** The person decides whether another round is worth its price. */
+  const anotherRound = (reviewers: string[], fixer: string): string => {
+    const usual = (role: string, stage: string) => {
+      const id = resolveRoleDriver(initialProject, role, driverId, options.roleDrivers);
+      return spendLimit.usual({ role, stage, driver: id, ...roleModel(initialProject, role, id) });
+    };
+    const usd = usual(fixer, "fix_cycle") + reviewers.reduce((sum, role) => sum + usual(role, "validation"), 0);
+    return usd > 0 ? ` Another round of repair and review usually costs $${usd.toFixed(2)}. To pay for it, resume the run; to change more yourself first, edit the files and then resume.` : "";
+  };
+
   const enableStallDetection = options.detectStalls ?? driverId !== "mock";
   let prevStage5DefectSig: string | null = null;
   let prevStage5DiffSha: string | null = null;
@@ -1240,6 +1345,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     }
 
     const project = loadProject(rootDir, loadOpts);
+    forecast(project);
     if (step > 0) {
       const budgetHalt = checkRunBudget(`step ${step + 1}`, project);
       if (budgetHalt) return budgetHalt;
@@ -1743,7 +1849,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         runId,
         status: "BLOCKED",
         driver: driverId,
-        blockedReason: action.reason,
+        blockedReason: action.stage === "validation" ? `${action.reason}${anotherRound(["reviewer_standards", "reviewer_spec"], "implementer")}` : action.reason,
         fixCyclesUsed,
         stepsExecuted: step,
         timeline,
@@ -1908,7 +2014,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             runId,
             status: "BLOCKED",
             driver: revDriverId,
-            blockedReason: `Phase review for '${action.stage}' (${revDriverId}/${model}) rejected: ${findingSummary}`,
+            blockedReason: `Phase review for '${action.stage}' (${revDriverId}/${model}) rejected: ${findingSummary}${stageFixUsed >= maxFixCycles ? `.${anotherRound(["stage_reviewer"], AUTHOR_OF_STAGE[action.stage] ?? "explainer")}` : ""}`,
             fixCyclesUsed,
             stepsExecuted: step,
             totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
@@ -1925,13 +2031,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         }));
         fixCyclesUsed++;
         step++;
-        const authorRoleByStage: Record<string, string> = {
-          discovery: "explainer",
-          requirements: "interviewer",
-          specification: "spec_author",
-          planning: "planner",
-        };
-        const authorRole = authorRoleByStage[action.stage] ?? "explainer";
+        const authorRole = AUTHOR_OF_STAGE[action.stage] ?? "explainer";
         const { driver: authorDriver, driverId: authorDriverId } = getDriverForRole(authorRole);
         const authorModel = roleModel(reloaded, authorRole, authorDriverId);
         const numberedFindings = blocking
@@ -2657,7 +2757,11 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     if (action.kind === "RUN_WAVE_TASKS") {
       const { driver: implDriver, driverId: implDriverId } = getDriverForRole("implementer");
       const { model, effort } = roleModel(project, "implementer", implDriverId);
-      const batch = action.tasks.slice(0, maxParallel);
+      const taskCall: CallKey = { role: "implementer", stage: "implementation", driver: implDriverId, model, effort };
+      const affordable = spendLimit.howManyFit(taskCall, maxParallel);
+      if (affordable === 0) return stopForMoney(spendLimit.explain(`task ${action.tasks[0]?.id}`, [taskCall]));
+      if (affordable < Math.min(maxParallel, action.tasks.length)) options.onEvent?.(`[SPEND] ${affordable} task(s) at a time: more could go over the limit of $${maxCostUsd?.toFixed(2)}.`);
+      const batch = action.tasks.slice(0, affordable);
       // A worker writing to a file with someone's uncommitted edits would mix the two beyond separating
       const heldFiles = [...listHeldProjectFiles(rootDir), ...(landing ? listUncommittedUserFiles(landing) : [])];
       const overlap = batch.flatMap((t) =>
@@ -2796,6 +2900,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                   : `Implement vertical slice ${task.id} (${task.title}) at seam '${task.seam ?? "public"}' using upstream tdd + deslop.`
               }${commentPolicyPromptNote}${prSizePromptNote}${budgetWrapUpSuffix}`,
               timeoutMs: workerTimeoutMs,
+              sharesLimitWith: batch.length - idx,
             };
             const res = await implDriver.dispatch(brief);
             return { task, wt, res };
@@ -3403,7 +3508,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 runId,
                 status: "BLOCKED",
                 driver: waveRevDriverId,
-                blockedReason: `Wave ${action.waveIndex} review (${waveRevDriverId}) failed and exhausted max_fix_cycles (${waveFixCycles}/${maxFixCycles}).`,
+                blockedReason: `Wave ${action.waveIndex} review (${waveRevDriverId}) failed and exhausted max_fix_cycles (${waveFixCycles}/${maxFixCycles}): ${waveBlocking.map((b) => b.description).join("; ").slice(0, 400)}.${anotherRound(["stage_reviewer"], "implementer")}`,
                 reconciliation: reconciliationSummary,
                 fixCyclesUsed,
                 stepsExecuted: step,
@@ -3852,12 +3957,18 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           ? "Perform an EXHAUSTIVE single-pass audit across ALL src/, tests/, and scripts/ files and report EVERY blocking defect in one complete list (do not hold findings back for later cycles)."
           : `Re-verify that all previously raised blocking findings are completely resolved across the entire repo (src/, tests/, scripts/) and check ONLY for regressions or incomplete fixes — do not expand scope with unrelated new nits.`;
 
+      const reviewCalls: CallKey[] = [
+        { role: "reviewer_standards", stage: "validation", driver: stdDriverId, model: stdModel.model, effort: stdModel.effort },
+        { role: "reviewer_spec", stage: "validation", driver: specDriverId, model: specModel.model, effort: specModel.effort },
+      ];
+      if (!spendLimit.fits(reviewCalls)) return stopForMoney(spendLimit.explain("the final review", reviewCalls));
       const twoAxisBefore = enforceDiffScope ? captureWorkspaceMutationSnapshot(rootDir) : null;
       const [stdRes, specRes] = await Promise.all([
         stdDriver.dispatch({
           runId,
           role: "reviewer_standards",
           stage: "validation",
+          sharesLimitWith: 2,
           model: stdModel.model,
           effort: stdModel.effort,
           cwd: rootDir,

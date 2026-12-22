@@ -50,7 +50,6 @@ export type CallKind = "first" | "review" | "repair" | "repeat-review";
 export const FRAMEWORK_PROJECT = "sdd-forge";
 
 export const spendDir = (rootDir: string): string => path.join(resolveRepoStateDir(rootDir), "spend");
-const ledgerPath = (rootDir: string) => path.join(spendDir(rootDir), "calls.jsonl");
 
 /** Appends one JSON line to a file in the spend folder. Losing a record must never lose the work it is about. */
 export function appendSpendFile(rootDir: string, file: string, record: object): void {
@@ -82,9 +81,18 @@ export function recordCall(rootDir: string, row: Omit<SpendRow, "id" | "at">): S
   return full;
 }
 
-export const readSpend = (rootDir: string): SpendRow[] => readJsonLines<SpendRow>(ledgerPath(rootDir));
+/** Reads a file of the spend folder. A project that is not on disk, as in a report made from memory, has none. */
+export function readSpendFile<T>(rootDir: string, file: string): T[] {
+  try {
+    return fs.existsSync(rootDir) ? readJsonLines<T>(path.join(spendDir(rootDir), file)) : [];
+  } catch {
+    return [];
+  }
+}
 
-/** 129 measured calls and 50 whose cost is a guess, from runs in December 2026. Used until a repository has its own. */
+export const readSpend = (rootDir: string): SpendRow[] => readSpendFile<SpendRow>(rootDir, "calls.jsonl");
+
+/** 131 measured calls and 50 whose cost is a guess, from runs in December 2026. Used until a repository has its own. */
 export const starterHistory = (): SpendRow[] => readJsonLines<SpendRow>(path.join(import.meta.dir, "starter-history.jsonl"));
 
 export const sameWork = (row: Pick<SpendRow, "project" | "initiative">, project: string, initiative: string): boolean =>

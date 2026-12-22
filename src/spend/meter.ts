@@ -10,7 +10,7 @@ export interface MeterContext {
   initiative: string;
 }
 
-const REVIEWERS = new Set(["stage_reviewer", "reviewer_standards", "reviewer_spec", "adversarial_critic", "verifier", "skeptic", "evolve_reviewer"]);
+const REVIEWERS = new Set(["stage_reviewer", "reviewer_standards", "reviewer_spec", "adversarial_critic", "verifier", "evolve_skeptic"]);
 
 /** The loop a stage belongs to. A review and the repair it asks for name the same one. */
 export function loopOf(stage: string): string {
@@ -19,6 +19,9 @@ export function loopOf(stage: string): string {
 }
 
 const isRepair = (stage: string) => stage === "fix_cycle" || /_fix:/.test(stage);
+
+/** The kind of the first such call. A second review of the same work is a repeat review. */
+export const kindOf = (role: string, stage: string): CallKind => (REVIEWERS.has(role) ? "review" : isRepair(stage) ? "repair" : "first");
 
 /** Tools that cost money. `mock` and `in-session` do not. */
 export const isPaidDriver = (id: string): boolean => id !== "mock" && id !== "in-session";
@@ -40,10 +43,9 @@ export function meterDriver(raw: WorkerDriver, context: MeterContext): WorkerDri
         },
       };
       const loop = loopOf(brief.stage);
-      const reviews = REVIEWERS.has(brief.role);
-      const work = reviews ? "review" : isRepair(brief.stage) ? "repair" : "first";
+      const work = kindOf(brief.role, brief.stage);
       const attempt = attempts.next([brief.runId, brief.role, loop, brief.taskId ?? "", work].join("|"));
-      const kind: CallKind = reviews && attempt > 1 ? "repeat-review" : work;
+      const kind: CallKind = work === "review" && attempt > 1 ? "repeat-review" : work;
 
       const book = (usage: TokenUsage, seconds: number, outcome: SpendRow["outcome"]) => {
         if (!isPaidDriver(raw.id) || (usage.totalTokens === 0 && usage.costUsd === 0)) return;

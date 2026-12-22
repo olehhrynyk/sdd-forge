@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { estimateRemainingRunCost, getModelPricing } from "../src/cost-tracker.ts";
+import { getModelPricing } from "../src/cost-tracker.ts";
+import { estimateRemainingCost } from "../src/spend/estimate.ts";
 import { createDriver, OpenHandsDriver } from "../src/factory/drivers/index.ts";
 import { loadProject } from "../src/loader.ts";
 import { createTempStarterRepo } from "./helpers/fixture.ts";
@@ -190,16 +191,16 @@ fi
 
     // Paid LiteLLM model
     setEnv("SDD_OPENHANDS_MODEL", "gemini/gemini-2.5-pro");
-    const paidEst = estimateRemainingRunCost(project, "openhands", { preset: "demo" });
-    expect(paidEst.isPaidLlm).toBe(true);
-    expect(paidEst.estimatedCostUsd).toBeGreaterThan(0);
+    const paidEst = estimateRemainingCost(project, "openhands", { preset: "demo" });
+    expect(paidEst.free).toBe(false);
+    expect(paidEst.likelyUsd).toBeGreaterThan(0);
     expect(paidEst.steps.every((s) => s.model === "gemini/gemini-2.5-pro")).toBe(true);
 
     // Air-gapped local Ollama model -> $0.00
     expect(getModelPricing("ollama/qwen2.5-coder:32b").inputPer1M).toBe(0);
     setEnv("SDD_OPENHANDS_MODEL", "ollama/qwen2.5-coder:32b");
-    const localEst = estimateRemainingRunCost(project, "openhands", { preset: "demo" });
-    expect(localEst.estimatedCostUsd).toBe(0);
+    const localEst = estimateRemainingCost(project, "openhands", { preset: "demo" });
+    expect(localEst.likelyUsd).toBe(0);
 
     // Verify self-hosted docker-compose.yml is valid YAML with kestra + openhands + postgres services
     const composePath = path.join(REPO_ROOT, "infra/kestra-openhands/docker-compose.yml");

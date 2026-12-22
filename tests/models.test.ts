@@ -3,13 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { compileProject } from "../src/compiler.ts";
-import { calculateCostUsd, estimateRemainingRunCost, formatCostEstimateSummary, lookupModelPricing, parseCliUsageFromJson } from "../src/cost-tracker.ts";
+import { calculateCostUsd, lookupModelPricing, parseCliUsageFromJson } from "../src/cost-tracker.ts";
 import { runFactory } from "../src/factory/orchestrator.ts";
 import { loadProject } from "../src/loader.ts";
 import { newestInList, parseModelId } from "../src/latest-models.ts";
 import { describeModels, formatModels } from "../src/models-report.ts";
 import { findModelProblems, lookUpLatest, parseRoleFlag, resolveRoleDriver, resolveRoleModel } from "../src/models.ts";
 import { onboardProject } from "../src/onboard.ts";
+import { estimateRemainingCost, formatEstimate } from "../src/spend/estimate.ts";
 import { validateProjectSchemas } from "../src/typed-validator.ts";
 import type { LoadedProject } from "../src/types.ts";
 import { createTempStarterRepo, REPO_ROOT } from "./helpers/fixture.ts";
@@ -255,15 +256,15 @@ describe("Prices", () => {
   test("estimates price each role on the CLI it runs on, say when a price is unknown, and use the project's own", () => {
     const project = makeProject({ model: { "claude-cli": "our-private-model" } });
     project.context.stage = { current: "validation", status: "in_progress" };
-    const estimate = () => estimateRemainingRunCost(project, "claude-cli");
-    const reviewers = estimate().steps.filter((s) => s.role.startsWith("reviewer"));
+    const estimate = () => estimateRemainingCost(project, "claude-cli");
+    const reviewers = estimate().steps.filter((s) => s.role.startsWith("reviewer_"));
     expect(reviewers.map((s) => s.model)).toEqual(["our-private-model", "gpt-6.2-sol"]);
-    expect(formatCostEstimateSummary(estimate(), "x")).toContain("Price unknown : our-private-model");
+    expect(formatEstimate(estimate())).toContain("Price unknown  our-private-model");
 
     project.config.model_policy!.pricing = { "our-private-model": { input: 100, output: 0 } };
-    expect(formatCostEstimateSummary(estimate(), "x")).not.toContain("Price unknown");
+    expect(formatEstimate(estimate())).not.toContain("Price unknown");
     expect(calculateCostUsd("our-private-model", { inputTokens: 1_000_000, outputTokens: 5 })).toBe(100);
-    estimateRemainingRunCost(makeProject(), "claude-cli"); // prices belong to a project, not to the process
+    estimateRemainingCost(makeProject(), "claude-cli"); // prices belong to a project, not to the process
     expect(lookupModelPricing("our-private-model").known).toBe(false);
   });
 });

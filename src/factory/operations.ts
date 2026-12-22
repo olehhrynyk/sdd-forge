@@ -12,7 +12,7 @@ import {
   listChangedFilesAgainstBase,
   type UndoCostTier,
 } from "./reliability.ts";
-import { planNextFactoryAction } from "./state-machine.ts";
+import { DEFAULT_MAX_FIX_CYCLES, planNextFactoryAction } from "./state-machine.ts";
 import { evaluateTrustCalibration, type TrustCalibrationReport } from "./trust-ledger.ts";
 
 // ============================================================================
@@ -113,7 +113,7 @@ export function buildWorkspaceInbox(workspaceRoot: string): WorkspaceInboxReport
       const changedFiles = listChangedFilesAgainstBase(projDir, project.context.pull_request?.base_branch);
       const undoTier = classifyDiffUndoTier(changedFiles).tier;
 
-      const next = planNextFactoryAction(project, 0, project.config.factory?.max_fix_cycles ?? 3, {
+      const next = planNextFactoryAction(project, 0, project.config.factory?.max_fix_cycles ?? DEFAULT_MAX_FIX_CYCLES, {
         reviewEveryPhase: Boolean(project.config.factory?.review_every_phase),
         qaMode: project.config.factory?.qa_mode ?? "direct",
         autonomous: false,
