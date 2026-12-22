@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { TokenUsage } from "./factory/types.ts";
+import type { TokenUsage, UsageBasis } from "./factory/types.ts";
 import { computeTaskWaves } from "./loader.ts";
 import { type ModelRunOptions, resolveRoleDriver, resolveRoleModel } from "./models.ts";
 import type { FactoryDriverId, LoadedProject } from "./types.ts";
@@ -111,16 +111,30 @@ export function lookupModelPricing(model: string): { pricing: ModelPricing; know
 
 export const getModelPricing = (model: string): ModelPricing => lookupModelPricing(model).pricing;
 
+/** Storing text in Claude's cache costs 1.25 times the input price, or twice when it is kept for an hour. */
+const CLAUDE_CACHE_WRITE = { minutes: 1.25, hour: 2 };
+const isClaudeModel = (model: string) => /claude|^(opus|sonnet|haiku|fable)\b/i.test(model.trim());
+
 export function calculateCostUsd(
   model: string,
-  usage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; costUsd?: number },
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+    cacheWriteHourTokens?: number;
+    costUsd?: number;
+  },
 ): number {
   if (typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd)) {
     return Math.round(usage.costUsd * 1_000_000) / 1_000_000;
   }
   const p = getModelPricing(model);
+  const writes = usage.cacheWriteTokens ?? 0;
+  const forAnHour = Math.min(writes, usage.cacheWriteHourTokens ?? 0);
+  const factor = isClaudeModel(model) ? CLAUDE_CACHE_WRITE : { minutes: 1, hour: 1 };
   const raw =
-    (usage.inputTokens / 1_000_000) * p.inputPer1M +
+    ((usage.inputTokens + (writes - forAnHour) * factor.minutes + forAnHour * factor.hour) / 1_000_000) * p.inputPer1M +
     (usage.outputTokens / 1_000_000) * p.outputPer1M +
     ((usage.cacheReadTokens ?? 0) / 1_000_000) * p.cacheReadPer1M;
   return Math.round(raw * 1_000_000) / 1_000_000;
@@ -133,18 +147,26 @@ export function normalizeUsage(
     inputTokens?: number;
     outputTokens?: number;
     cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+    cacheWriteHourTokens?: number;
     costUsd?: number;
     source?: TokenUsage["source"];
+    basis?: UsageBasis;
   },
 ): TokenUsage {
   const inputTokens = Math.max(0, Math.round(raw.inputTokens ?? 0));
   const outputTokens = Math.max(0, Math.round(raw.outputTokens ?? 0));
   const cacheReadTokens = Math.max(0, Math.round(raw.cacheReadTokens ?? 0));
-  const totalTokens = inputTokens + outputTokens + cacheReadTokens;
-  const costUsd = calculateCostUsd(model, {
+  const cacheWriteTokens = Math.max(0, Math.round(raw.cacheWriteTokens ?? 0));
+  const cacheWriteHourTokens = Math.min(cacheWriteTokens, Math.max(0, Math.round(raw.cacheWriteHourTokens ?? 0)));
+  const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+  // The exact version that ran is a better guide to the price than the short name it was started with
+  const costUsd = calculateCostUsd(raw.model ?? model, {
     inputTokens,
     outputTokens,
     cacheReadTokens,
+    cacheWriteTokens,
+    cacheWriteHourTokens,
     costUsd: raw.costUsd,
   });
   return {
@@ -152,9 +174,12 @@ export function normalizeUsage(
     inputTokens,
     outputTokens,
     cacheReadTokens,
+    ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+    ...(cacheWriteHourTokens > 0 ? { cacheWriteHourTokens } : {}),
     totalTokens,
     costUsd,
     source: raw.source ?? (totalTokens === 0 ? "offline" : "cli"),
+    ...(raw.basis ? { basis: raw.basis } : {}),
   };
 }
 
@@ -162,6 +187,8 @@ export function sumTokenUsages(usages: Array<TokenUsage | undefined>): TokenUsag
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+  let cacheWriteHourTokens = 0;
   let costUsd = 0;
   let hasCli = false;
   let hasEstimated = false;
@@ -171,6 +198,8 @@ export function sumTokenUsages(usages: Array<TokenUsage | undefined>): TokenUsag
     inputTokens += u.inputTokens ?? 0;
     outputTokens += u.outputTokens ?? 0;
     cacheReadTokens += u.cacheReadTokens ?? 0;
+    cacheWriteTokens += u.cacheWriteTokens ?? 0;
+    cacheWriteHourTokens += u.cacheWriteHourTokens ?? 0;
     costUsd += u.costUsd ?? 0;
     if (u.source === "cli") hasCli = true;
     else if (u.source === "estimated") hasEstimated = true;
@@ -184,58 +213,127 @@ export function sumTokenUsages(usages: Array<TokenUsage | undefined>): TokenUsag
     inputTokens,
     outputTokens,
     cacheReadTokens,
-    totalTokens: inputTokens + outputTokens + cacheReadTokens,
+    ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+    ...(cacheWriteHourTokens > 0 ? { cacheWriteHourTokens } : {}),
+    totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
     costUsd: Math.round(costUsd * 1_000_000) / 1_000_000,
     source: hasCli && hasEstimated ? "mixed" : hasCli ? "cli" : hasEstimated ? "estimated" : "offline",
   };
 }
 
+type Json = Record<string, any>;
+
+const parseObject = (text: string): Json | undefined => {
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 /**
- * Parses token usage & total_cost_usd from `claude -p --output-format json` or Codex JSON output.
+ * Reads what `claude -p --output-format stream-json` prints, one line at a time, so a call that is stopped halfway still
+ * tells what it used. The final `result` line has the exact total; also understands `--output-format json`, which is
+ * only that line.
  */
-export function parseCliUsageFromJson(
-  stdout: string,
-  model: string,
-): { text?: string; usage?: TokenUsage } {
+export class ClaudeOutput {
+  private readonly responses = new Map<string, { usage: Json; model?: string; chars: number }>();
+  private result?: Json;
+  private lastText?: string;
+  /** False when the tool printed something else, such as a plain error message. */
+  isJson = false;
+
+  constructor(private readonly model: string) {}
+
+  /** Returns true when the line changed what is known about usage. */
+  push(line: string): boolean {
+    if (!line.startsWith("{")) return false;
+    const event = parseObject(line);
+    if (!event) return false;
+    this.isJson = true;
+    if (event.type === "assistant" && event.message?.usage) {
+      const { id, usage, model, content } = event.message as Json;
+      // One response can arrive as several messages with the same id and the same usage
+      const seen = this.responses.get(String(id)) ?? { usage, model, chars: 0 };
+      for (const block of Array.isArray(content) ? content : []) {
+        seen.chars += String(block.text ?? block.thinking ?? (block.input ? JSON.stringify(block.input) : "")).length;
+        if (typeof block.text === "string" && block.text.trim()) this.lastText = block.text;
+      }
+      this.responses.set(String(id), seen);
+      return true;
+    }
+    if (event.type === "result" || "result" in event || "total_cost_usd" in event || "usage" in event || "output" in event) {
+      this.result = event;
+      return true;
+    }
+    return false;
+  }
+
+  get text(): string | undefined {
+    const { result, output } = this.result ?? {};
+    return typeof result === "string" ? result : typeof output === "string" ? output : this.lastText;
+  }
+
+  /** The call ended because it reached `--max-budget-usd`. */
+  get stoppedAtLimit(): boolean {
+    return this.result?.subtype === "error_max_budget_usd";
+  }
+
+  get usage(): TokenUsage | undefined {
+    return this.finalUsage() ?? this.partialUsage();
+  }
+
+  private finalUsage(): TokenUsage | undefined {
+    const usage = (this.result?.usage ?? this.result?.token_usage) as Json | undefined;
+    if (!this.result || !usage) return undefined;
+    const cost = [this.result.total_cost_usd, this.result.cost_usd].find((v) => typeof v === "number");
+    // `usage` leaves out subagents and side tasks, `modelUsage` has everything
+    const models = Object.entries((this.result.modelUsage ?? {}) as Record<string, Json>);
+    const sum = (key: string) => models.reduce((total, [, m]) => total + Number(m[key] ?? 0), 0);
+    // The one that wrote most did the work
+    const ran = models.sort(([, a], [, b]) => (b.outputTokens ?? 0) - (a.outputTokens ?? 0))[0]?.[0];
+    const known = models.length > 0 && sum("inputTokens") + sum("cacheReadInputTokens") + sum("outputTokens") > 0;
+    return normalizeUsage(this.model, {
+      model: ran,
+      inputTokens: known ? sum("inputTokens") : Number(usage.input_tokens ?? usage.prompt_tokens ?? 0),
+      outputTokens: known ? sum("outputTokens") : Number(usage.output_tokens ?? usage.completion_tokens ?? 0),
+      cacheReadTokens: known ? sum("cacheReadInputTokens") : Number(usage.cache_read_input_tokens ?? usage.cached_tokens ?? 0),
+      cacheWriteTokens: known ? sum("cacheCreationInputTokens") : Number(usage.cache_creation_input_tokens ?? 0),
+      cacheWriteHourTokens: known
+        ? sum("cacheCreationEphemeral1hInputTokens")
+        : Number(usage.cache_creation?.ephemeral_1h_input_tokens ?? 0),
+      costUsd: cost,
+      source: "cli",
+      basis: cost === undefined ? "calculated" : "reported",
+    });
+  }
+
+  private partialUsage(): TokenUsage | undefined {
+    if (this.responses.size === 0) return undefined;
+    const total = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cacheWriteHourTokens: 0 };
+    let model: string | undefined;
+    for (const { usage, model: ran, chars } of this.responses.values()) {
+      model ??= ran;
+      total.inputTokens += Number(usage.input_tokens ?? 0);
+      total.cacheReadTokens += Number(usage.cache_read_input_tokens ?? 0);
+      total.cacheWriteTokens += Number(usage.cache_creation_input_tokens ?? 0);
+      total.cacheWriteHourTokens += Number(usage.cache_creation?.ephemeral_1h_input_tokens ?? 0);
+      // The output count in these messages is from before the answer was written
+      total.outputTokens += Math.max(Number(usage.output_tokens ?? 0), Math.ceil(chars / 4));
+    }
+    return normalizeUsage(this.model, { model, ...total, source: "estimated", basis: "partial" });
+  }
+}
+
+/** Reads the finished output of `claude -p` or another tool that answers in the same format. */
+export function parseCliUsageFromJson(stdout: string, model: string): { text?: string; usage?: TokenUsage } {
   const trimmed = stdout.trim();
   if (!trimmed.startsWith("{")) return {};
-  try {
-    const parsed = JSON.parse(trimmed) as Record<string, any>;
-    const text =
-      typeof parsed.result === "string"
-        ? parsed.result
-        : typeof parsed.output === "string"
-          ? parsed.output
-          : undefined;
-    const u = parsed.usage ?? parsed.token_usage;
-    if (u && typeof u === "object") {
-      const inputTokens = Number(u.input_tokens ?? u.prompt_tokens ?? 0);
-      const outputTokens = Number(u.output_tokens ?? u.completion_tokens ?? 0);
-      const cacheReadTokens = Number(u.cache_read_input_tokens ?? u.cached_tokens ?? 0);
-      const explicitCost =
-        typeof parsed.total_cost_usd === "number"
-          ? parsed.total_cost_usd
-          : typeof parsed.cost_usd === "number"
-            ? parsed.cost_usd
-            : undefined;
-      // Claude Code also uses a small model for side tasks; the one that wrote most did the work
-      const ran = Object.entries((parsed.modelUsage ?? {}) as Record<string, { outputTokens?: number }>).sort(([, a], [, b]) => (b.outputTokens ?? 0) - (a.outputTokens ?? 0))[0]?.[0];
-      return {
-        text,
-        usage: normalizeUsage(model, {
-          model: ran,
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          costUsd: explicitCost,
-          source: "cli",
-        }),
-      };
-    }
-    return { text };
-  } catch {
-    return {};
-  }
+  const output = new ClaudeOutput(model);
+  const whole = parseObject(trimmed);
+  for (const line of whole ? [JSON.stringify(whole)] : trimmed.split("\n")) output.push(line);
+  return { text: output.text, usage: output.usage };
 }
 
 /** Reads what `codex exec --json` reports: one JSON event per line. */
@@ -258,6 +356,7 @@ export function parseCodexEvents(stdout: string, model: string): { text?: string
         outputTokens: Number(event.usage.output_tokens ?? 0),
         cacheReadTokens: cached,
         source: "cli",
+        basis: "calculated",
       });
       out.usage = out.usage ? sumTokenUsages([out.usage, turn]) : turn;
     }

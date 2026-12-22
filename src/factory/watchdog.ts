@@ -33,6 +33,8 @@ export interface WatchedSubprocessOptions {
   pollIntervalMs?: number;
   /** Optional throttled callback invoked whenever real stdout/stderr/SDD_ACTIVITY_FILE activity is observed (IMP-018). */
   onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void;
+  /** Called with every complete line of stdout as it arrives, also when the process is stopped later. */
+  onStdoutLine?: (line: string) => void;
   /** Minimum interval in ms between `onActivity` callback invocations (default: 1500ms). */
   activityCallbackIntervalMs?: number;
   /** Optional callback invoked immediately after spawn with child PID. */
@@ -152,11 +154,19 @@ async function readStreamWithActivity(
   stream: ReadableStream<Uint8Array> | number | null | undefined,
   maxChars: number,
   onActivity: () => void,
+  onLine?: (line: string) => void,
 ): Promise<string> {
   if (!stream || typeof stream === "number") return "";
   const reader = stream.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: false });
   let acc = "";
+  let line = "";
+  const passLines = (chunk: string) => {
+    if (!onLine) return;
+    const parts = (line + chunk).split("\n");
+    line = parts.pop() ?? "";
+    for (const part of parts) onLine(part);
+  };
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -165,6 +175,7 @@ async function readStreamWithActivity(
         onActivity();
         const chunk = decoder.decode(value, { stream: true });
         if (chunk.length > 0) {
+          passLines(chunk);
           acc += chunk;
           if (acc.length > maxChars) {
             acc = acc.slice(acc.length - maxChars);
@@ -174,6 +185,7 @@ async function readStreamWithActivity(
     }
     const trailing = decoder.decode();
     if (trailing.length > 0) {
+      passLines(trailing);
       acc += trailing;
       if (acc.length > maxChars) {
         acc = acc.slice(acc.length - maxChars);
@@ -182,6 +194,7 @@ async function readStreamWithActivity(
   } catch {
     // Stream aborted or closed after process kill
   } finally {
+    if (line) onLine?.(line);
     try {
       reader.releaseLock();
     } catch {
@@ -338,7 +351,7 @@ export async function runWatchedSubprocess(
     }, killGraceMs);
   };
 
-  const stdoutPromise = readStreamWithActivity(proc.stdout, maxOutputChars, markActivity);
+  const stdoutPromise = readStreamWithActivity(proc.stdout, maxOutputChars, markActivity, options.onStdoutLine);
   const stderrPromise = readStreamWithActivity(proc.stderr, maxOutputChars, markActivity);
 
   const progressTimer =

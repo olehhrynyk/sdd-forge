@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { normalizeUsage, parseCliUsageFromJson, parseCodexEvents } from "../../cost-tracker.ts";
+import { ClaudeOutput, normalizeUsage, parseCliUsageFromJson, parseCodexEvents } from "../../cost-tracker.ts";
 import {
   forceRemoveSandboxContainer,
   prepareContainerSandboxInvocation,
@@ -271,6 +271,7 @@ async function runSubprocessAsync(
     silenceTimeoutMs?: number;
     killGraceMs?: number;
     onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void;
+    onStdoutLine?: (line: string) => void;
     sandbox?: SandboxConfig;
     provider?: SandboxProviderKind;
     workDirReadOnly?: boolean;
@@ -324,6 +325,15 @@ const withoutClaudeNotes = (stderr: string): string =>
     .join("\n")
     .trim();
 
+/** The tool said nothing about its usage. The length of the texts is far too little; the meter puts a better guess in its place. */
+const unmeasured = (model: string, prompt: string, answer: string) =>
+  normalizeUsage(model, {
+    inputTokens: Math.ceil(prompt.length / 4),
+    outputTokens: Math.ceil(answer.length / 4),
+    source: "estimated",
+    basis: "guessed",
+  });
+
 export class ClaudeCliDriver implements WorkerDriver {
   id: FactoryDriverId = "claude-cli";
 
@@ -355,8 +365,10 @@ export class ClaudeCliDriver implements WorkerDriver {
       "-p",
       prompt,
       ...(brief.model === TOOL_DEFAULT ? [] : ["--model", brief.model]),
+      // Says what was used after every step, so a call that is stopped is not booked as free
       "--output-format",
-      "json",
+      "stream-json",
+      "--verbose",
       "--no-session-persistence",
       "--allowedTools",
       allowedTools,
@@ -371,32 +383,39 @@ export class ClaudeCliDriver implements WorkerDriver {
     if (brief.effort && brief.effort !== "session") {
       args.push("--effort", brief.effort);
     }
+    if (brief.maxCostUsd) args.push("--max-budget-usd", brief.maxCostUsd.toFixed(2));
 
+    const output = new ClaudeOutput(brief.model);
     const res = await runSubprocessAsync(args, {
       cwd: brief.cwd,
       timeoutMs: brief.timeoutMs,
       silenceTimeoutMs: brief.silenceTimeoutMs,
       killGraceMs: brief.killGraceMs,
       onActivity: brief.onActivity,
+      onStdoutLine: (line) => {
+        if (output.push(line) && output.usage) brief.onUsage?.(output.usage);
+      },
       label: `${brief.role}/${brief.model} (${brief.stage})`,
       sandbox: brief.sandbox,
       provider: "claude",
       env: agentEnv(brief),
       workDirReadOnly: mode === "readonly",
     });
-    const parsed = parseCliUsageFromJson(res.stdout, brief.model);
-    const summaryText = parsed.text ?? res.stdout;
+    const plainOutput = output.isJson ? "" : res.stdout;
+    const summaryText = output.text ?? plainOutput;
     const defaultAxis: StructuredReviewIssue["axis"] =
       brief.role === "reviewer_spec" ? "spec" : brief.role === "verifier" ? "runtime" : "standards";
     const baseError =
-      res.exitCode === 0
-        ? undefined
-        : res.timedOut
-          ? formatWatchdogTimeoutError("claude-cli", res, brief.timeoutMs, brief.silenceTimeoutMs)
-          : parsed.text?.slice(0, 600) || withoutClaudeNotes(res.stderr) || res.stdout.slice(0, 300) || `claude exited ${res.exitCode}`;
+      output.stoppedAtLimit
+        ? `Stopped at its limit of $${brief.maxCostUsd?.toFixed(2)}`
+        : res.exitCode === 0
+          ? undefined
+          : res.timedOut
+            ? formatWatchdogTimeoutError("claude-cli", res, brief.timeoutMs, brief.silenceTimeoutMs)
+            : output.text?.slice(0, 600) || withoutClaudeNotes(res.stderr) || plainOutput.slice(0, 300) || `claude exited ${res.exitCode}`;
     const outcome = evaluateLiveDriverOutcome({
       driverLabel: "claude-cli",
-      exitCode: res.exitCode,
+      exitCode: output.stoppedAtLimit ? res.exitCode || 1 : res.exitCode,
       summaryText,
       defaultAxis,
       expectStructuredVerdict: brief.expectStructuredVerdict,
@@ -415,14 +434,9 @@ export class ClaudeCliDriver implements WorkerDriver {
         (res.exitCode === 0 ? "Completed via claude-cli" : res.stderr.slice(0, 400)),
       rawOutput: summaryText,
       durationMs: res.durationMs,
-      usage:
-        parsed.usage ??
-        normalizeUsage(brief.model, {
-          inputTokens: Math.ceil(prompt.length / 4),
-          outputTokens: Math.ceil(summaryText.length / 4),
-          source: "estimated",
-        }),
-      commandsRun: [`claude -p ... --model ${brief.model} --allowedTools ${allowedTools} --output-format json`],
+      usage: output.usage ?? unmeasured(brief.model, prompt, summaryText),
+      ...(output.stoppedAtLimit ? { stoppedAtLimit: true } : {}),
+      commandsRun: [`claude -p ... --model ${brief.model} --allowedTools ${allowedTools} --output-format stream-json`],
       issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
       error: errorMsg,
       failureKind: outcome.failureKind,
@@ -542,11 +556,7 @@ export class CodexCliDriver implements WorkerDriver {
       durationMs: res.durationMs,
       usage:
         parsed.usage ??
-        normalizeUsage(explicitModel || brief.model, {
-          inputTokens: Math.ceil(prompt.length / 4),
-          outputTokens: Math.ceil(summaryText.length / 4),
-          source: "estimated",
-        }),
+        unmeasured(explicitModel || brief.model, prompt, summaryText),
       commandsRun: [
         `codex ${brief.allowWebSearch ? "--search " : ""}exec ${sandboxArgs.join(" ")} -c approval_policy=never --ephemeral${explicitModel ? ` --model ${explicitModel}` : ""} ...`,
       ],
@@ -705,7 +715,7 @@ export class OpenHandsDriver implements WorkerDriver {
           ok: false,
           summary: `openhands server error (${createRes.status})`,
           durationMs: Math.round(performance.now() - start),
-          usage: normalizeUsage(model, { source: "estimated" }),
+          usage: unmeasured(model, prompt, ""),
           commandsRun: [`POST ${baseUrl}${endpoint} (model=${model}, mode=${mode})`],
           error: `OpenHands server HTTP ${createRes.status}: ${bodyText.slice(0, 300)}`,
         };
@@ -742,7 +752,7 @@ export class OpenHandsDriver implements WorkerDriver {
               ok: false,
               summary: `openhands poll error (${pollRes.status})`,
               durationMs: Math.round(performance.now() - start),
-              usage: normalizeUsage(model, { source: "estimated" }),
+              usage: unmeasured(model, prompt, ""),
               commandsRun: [`GET ${baseUrl}${endpoint}/${convId}`],
               error: `OpenHands poll HTTP ${pollRes.status}: ${pollText.slice(0, 300)}`,
               failureKind: "environment",
@@ -773,11 +783,7 @@ export class OpenHandsDriver implements WorkerDriver {
           summary: timeoutErr,
           rawOutput: finalText,
           durationMs: elapsedMs,
-          usage: normalizeUsage(model, {
-            inputTokens: Math.ceil(prompt.length / 4),
-            outputTokens: Math.ceil(finalText.length / 4),
-            source: "estimated",
-          }),
+          usage: unmeasured(model, prompt, finalText),
           commandsRun: [`POST ${baseUrl}${endpoint} (model=${model}, mode=${mode})`],
           error: timeoutErr,
           failureKind: "timeout",
@@ -807,11 +813,7 @@ export class OpenHandsDriver implements WorkerDriver {
         durationMs: Math.round(performance.now() - start),
         usage:
           parsed.usage ??
-          normalizeUsage(model, {
-            inputTokens: Math.ceil(prompt.length / 4),
-            outputTokens: Math.ceil(summaryText.length / 4),
-            source: "estimated",
-          }),
+          unmeasured(model, prompt, summaryText),
         commandsRun: [`POST ${baseUrl}${endpoint} (model=${model}, mode=${mode})`],
         issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
         error: outcome.error,
@@ -823,7 +825,7 @@ export class OpenHandsDriver implements WorkerDriver {
         ok: false,
         summary: `openhands server request failed`,
         durationMs: Math.round(performance.now() - start),
-        usage: normalizeUsage(model, { source: "estimated" }),
+        usage: unmeasured(model, prompt, ""),
         commandsRun: [`POST ${baseUrl}${endpoint} (model=${model}, mode=${mode})`],
         error: `OpenHands server error: ${msg}`,
         failureKind: classifyWorkerFailure(`OpenHands server error: ${msg}`),
@@ -894,11 +896,7 @@ export class OpenHandsDriver implements WorkerDriver {
       durationMs: res.durationMs,
       usage:
         parsed.usage ??
-        normalizeUsage(model, {
-          inputTokens: Math.ceil(prompt.length / 4),
-          outputTokens: Math.ceil(summaryText.length / 4),
-          source: "estimated",
-        }),
+        unmeasured(model, prompt, summaryText),
       commandsRun: [`${rawBin} --headless --json${mode !== "readonly" ? " --always-approve" : ""} -t ... (LLM_MODEL=${model})`],
       issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
       error: errorMsg,
@@ -1030,11 +1028,7 @@ export class AntigravityCliDriver implements WorkerDriver {
       durationMs: res.durationMs,
       usage:
         parsed.usage ??
-        normalizeUsage(resolvedModel, {
-          inputTokens: Math.ceil(prompt.length / 4),
-          outputTokens: Math.ceil(summaryText.length / 4),
-          source: "estimated",
-        }),
+        unmeasured(resolvedModel, prompt, summaryText),
       commandsRun: [
         `${rawBin} --print-timeout ${timeoutSecs}s ${modeArgs.join(" ")}${extraArgs.length > 0 ? ` ${extraArgs.join(" ")}` : ""} -p ...`,
       ],

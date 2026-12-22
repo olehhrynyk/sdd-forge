@@ -1,6 +1,6 @@
 # Design: Cost Estimation, Monitoring and Control
 
-**Status:** proposed on 2026-12-22, nothing here is built. **Data:** [measured-agent-calls.tsv](measured-agent-calls.tsv), 179 agent calls from past runs (129 of them with measured usage), numbers only.
+**Status:** proposed on 2026-12-22, nothing here is built. **Data:** [starter-history.jsonl](../../src/spend/starter-history.jsonl), 179 agent calls from past runs (129 of them with measured usage), numbers only.
 
 ## Summary
 

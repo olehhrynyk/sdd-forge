@@ -41,6 +41,8 @@ import { buildFactoryRetro, type FactoryRetroReport } from "./factory/reliabilit
 import type { FactoryRunResult, FactoryTimelineEntry, TokenUsage, WorkerBrief, WorkerDriver } from "./factory/types.ts";
 import { createVcsAdapter, type VcsAdapter } from "./factory/vcs/index.ts";
 import { loadProject } from "./loader.ts";
+import { FRAMEWORK_PROJECT } from "./spend/ledger.ts";
+import { meterDriver } from "./spend/meter.ts";
 import type { FactoryDriverId, LoadedProject, PullRequestRecord, SelfImproveConfig, VcsProviderId } from "./types.ts";
 
 export interface ArenaRubricScores {
@@ -1214,6 +1216,8 @@ export async function runAdversarialArena(opts: {
     opts.onEvent,
   );
   const agentsUsed: Array<{ role: string; driver: FactoryDriverId; model: string; effort: string; usage?: TokenUsage }> = [];
+  const metered = (driver: WorkerDriver) =>
+    meterDriver(driver, { rootDir: opts.frameworkRoot, source: opts.flow === "post-run" ? "self-improve" : "evolve", project: FRAMEWORK_PROJECT, initiative: runId });
 
   opts.onEvent?.(
     `[ARENA] Role 1 (Advocate panel via ${advocates.map((a) => a.id).join(" + ")}): synthesizing concrete improvement candidates in parallel...`,
@@ -1261,7 +1265,7 @@ ${inventory}
 
 ${opts.evidenceContext}`,
       };
-      const advRes = await adv.driver.dispatch(advocateBrief);
+      const advRes = await metered(adv.driver).dispatch(advocateBrief);
       agentsUsed.push({ role: "advocate", driver: adv.id, model: advocateBrief.model, effort: advocateBrief.effort, usage: advRes.usage });
       if (!advRes.ok) {
         opts.onEvent?.(`[ARENA] Advocate (${adv.id}) failed: ${advRes.error ?? advRes.summary}`);
@@ -1334,7 +1338,7 @@ ${JSON.stringify(candidates, null, 2)}
 \`\`\``,
     };
 
-    const skRes = await skeptic.dispatch(skepticBrief);
+    const skRes = await metered(skeptic).dispatch(skepticBrief);
     agentsUsed.push({ role: "skeptic", driver: skeptic.id, model: skepticBrief.model, effort: skepticBrief.effort, usage: skRes.usage });
     if (!skRes.ok) {
       opts.onEvent?.(`[ARENA] Skeptic (${skeptic.id}) failed: ${skRes.error ?? skRes.summary}`);
@@ -1644,6 +1648,7 @@ async function implementAndCheck(
     opts.onEvent,
   );
   const runId = `evolve-apply-${summary.id}-${Date.now()}`;
+  const metered = (driver: WorkerDriver) => meterDriver(driver, { rootDir: cwd, source: "evolve", project: FRAMEWORK_PROJECT, initiative: summary.id });
   const verifyCmd =
     opts.verificationCommand ??
     resolveVerificationProfileCommand(summary.verificationProfile) ??
@@ -1667,7 +1672,7 @@ async function implementAndCheck(
   }
 
   opts.onEvent?.(`[EVOLVE] Implementing ${summary.id} for branch '${branch}' via ${implDriver.id}...`);
-  const implRes = await implDriver.dispatch({
+  const implRes = await metered(implDriver).dispatch({
     runId,
     role: "implementer",
     stage: `evolve_apply:${summary.id}`,
@@ -1705,7 +1710,7 @@ ${attempt.earlierReason ? `- An earlier attempt is already in this folder. Conti
 
   opts.onEvent?.(`[EVOLVE] Running cross-vendor review of ${summary.id} via ${revDriver.id}...`);
   const diff = git(["diff", baseSha, "--", ".", ":(exclude)improvements"], cwd).stdout;
-  const revRes = await revDriver.dispatch({
+  const revRes = await metered(revDriver).dispatch({
     runId,
     role: "stage_reviewer",
     stage: `evolve_review:${summary.id}`,

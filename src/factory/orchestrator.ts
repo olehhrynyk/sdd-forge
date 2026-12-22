@@ -16,6 +16,7 @@ import { captureFactoryFailureReplay } from "../qa-evidence.ts";
 import type { SandboxConfig } from "../sandbox/runner.ts";
 import { runSkillScout } from "../skill-scout.ts";
 import { resolveSpecialistLenses } from "../specialist-lenses.ts";
+import { type MeterContext, meterDriver } from "../spend/meter.ts";
 import { sliceSpecForTask, writeTaskSpecSlice } from "../spec-slicer.ts";
 import { runToolCapability } from "../tools-runner.ts";
 import type {
@@ -91,7 +92,7 @@ import {
 import { holdBackUserFiles, listHeldProjectFiles, listUncommittedUserFiles } from "./user-changes.ts";
 import { approveGate, persistContext, planNextFactoryAction } from "./state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome } from "./trust-ledger.ts";
-import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver } from "./types.ts";
+import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver, TokenUsage } from "./types.ts";
 import { createVcsAdapter, stampVerificationAttestation, type VcsAdapter } from "./vcs/index.ts";
 import {
   acquireInitiativeWorktree,
@@ -527,6 +528,12 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
   const liveTracker = options._liveTracker;
   let workerSeq = 0;
+  const spendContext: MeterContext = {
+    rootDir: callerRootDir,
+    source: isFix(initialProject.context) ? "fix" : "factory",
+    project: initialProject.config.project.id,
+    initiative: initialProject.context.initiative.id,
+  };
 
   const effectiveSandbox: SandboxConfig | undefined = options.sandbox ?? initialProject.config.factory?.sandbox;
   const wrapDriver = (raw: WorkerDriver): WorkerDriver => withChosenModel(raw, withDecisionsKept(limitDriver(raw)));
@@ -555,7 +562,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       return limited.dispatch({ ...brief, modelChosen: brief.model !== TOOL_DEFAULT });
     },
   });
-  const limitDriver = (raw: WorkerDriver): WorkerDriver => {
+  const limitDriver = (unmetered: WorkerDriver): WorkerDriver => {
+    const raw = meterDriver(unmetered, spendContext);
     const needSlot = typeof maxGlobalLlmWorkers === "number" && maxGlobalLlmWorkers > 0;
     const needBp = useBackpressure && (raw.id !== "mock" || Boolean(options.enableBackpressure));
     const needBriefEnrich = silenceTimeoutMs > 0 || Boolean(mcpPolicy) || contextBoardDigestEnabled || Boolean(liveTracker);
@@ -589,6 +597,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                   onActivity: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => {
                     liveTracker.recordWorkerActivity(workerKey, snap.lastActivityEpochMs);
                     origOnActivity?.(snap);
+                  },
+                  onUsage: (usage: TokenUsage) => {
+                    liveTracker.recordWorkerUsage(workerKey, usage.costUsd, usage.totalTokens);
+                    brief.onUsage?.(usage);
                   },
                 }
               : {}),
