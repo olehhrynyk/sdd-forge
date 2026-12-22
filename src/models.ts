@@ -106,7 +106,8 @@ const DRIVER_RUNTIME: Partial<Record<FactoryDriverId, RuntimeId>> = {
   "antigravity-cli": "antigravity",
 };
 
-const DRIVER_MODEL_ENV: Partial<Record<FactoryDriverId, string[]>> = {
+/** Environment variables that name a tool's model on this machine. */
+export const MODEL_ENV: Partial<Record<FactoryDriverId, string[]>> = {
   "claude-cli": ["SDD_CLAUDE_MODEL"],
   "codex-cli": ["SDD_CODEX_MODEL"],
   "antigravity-cli": ["SDD_ANTIGRAVITY_MODEL"],
@@ -184,7 +185,7 @@ export function resolveRoleModel(
     ["medium", "default"],
   ])!;
 
-  const envNames = driverId && !run.ignoreEnv ? (DRIVER_MODEL_ENV[driverId] ?? []) : [];
+  const envNames = driverId && !run.ignoreEnv ? (MODEL_ENV[driverId] ?? []) : [];
   const chosen = first(
     (
       [

@@ -112,7 +112,7 @@ function readInboxFileSummary(frameworkRoot: string, fullPath: string, inArchive
   const raw = fs.readFileSync(fullPath, "utf8");
   const fm = parseFrontmatter(raw);
   const filename = path.basename(fullPath);
-  const idMatch = filename.match(/^(\d{3})-/);
+  const idMatch = filename.match(/^(\d{3}|[0-9a-f]{7})-/);
   const id = String(fm.id ?? idMatch?.[1] ?? filename.replace(/\.md$/i, ""));
   const rawStatus = String(fm.status ?? (inArchiveDir ? "archived" : "pending")).toLowerCase();
   const status: InboxItemSummary["status"] =
@@ -238,56 +238,34 @@ export function addInboxItem(frameworkRoot: string, opts: AddInboxItemOptions): 
   const inboxDir = path.join(frameworkRoot, "improvements/inbox");
   fs.mkdirSync(inboxDir, { recursive: true });
 
-  // Compute next numeric sequence across inbox/ + archive/ and allocate atomically via wx
-  let maxSeq = 0;
-  for (const item of existing) {
-    const m = item.filename.match(/^(\d+)-/);
-    if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
-  }
-
-  const slug = slugifyTitle(title);
+  // From the content, so two branches never give different briefs the same id, and the same brief gets the same one
+  const id = contentSha.slice(0, 7);
+  const fullDest = path.join(inboxDir, `${id}-${slugifyTitle(title)}.md`);
   const tags = (opts.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean);
-  const capturedAt = new Date().toISOString();
-
-  let chosenSeq = maxSeq + 1;
-  let fullDest = "";
-  let idStr = "";
-  let filename = "";
-
-  for (let attempt = 0; attempt < 50; attempt++) {
-    idStr = String(chosenSeq).padStart(3, "0");
-    filename = `${idStr}-${slug}.md`;
-    fullDest = path.join(inboxDir, filename);
-
-    const fmLines = [
-      "---",
-      `id: ${JSON.stringify(idStr)}`,
-      `title: ${JSON.stringify(title)}`,
-      ...(opts.url ? [`source_url: ${JSON.stringify(opts.url.trim())}`] : []),
-      ...(canonicalUrl ? [`canonical_url: ${JSON.stringify(canonicalUrl)}`] : []),
-      `content_sha256: ${JSON.stringify(contentSha)}`,
-      `tags: [${tags.map((t) => JSON.stringify(t)).join(", ")}]`,
-      `captured_at: ${JSON.stringify(capturedAt)}`,
-      `status: "pending"`,
-      "---",
-      "",
-      `# ${title}`,
-      ...(canonicalUrl ? ["", `> **Source:** ${canonicalUrl}`] : []),
-      "",
-      body.trim(),
-      "",
-    ];
-
-    try {
-      fs.writeFileSync(fullDest, fmLines.join("\n"), { encoding: "utf8", flag: "wx" });
-      break;
-    } catch (err: any) {
-      if (err?.code === "EEXIST") {
-        chosenSeq++;
-        continue;
-      }
-      throw err;
-    }
+  const text = [
+    "---",
+    `id: ${JSON.stringify(id)}`,
+    `title: ${JSON.stringify(title)}`,
+    ...(opts.url ? [`source_url: ${JSON.stringify(opts.url.trim())}`] : []),
+    ...(canonicalUrl ? [`canonical_url: ${JSON.stringify(canonicalUrl)}`] : []),
+    `content_sha256: ${JSON.stringify(contentSha)}`,
+    `tags: [${tags.map((t) => JSON.stringify(t)).join(", ")}]`,
+    `captured_at: ${JSON.stringify(new Date().toISOString())}`,
+    `status: "pending"`,
+    "---",
+    "",
+    `# ${title}`,
+    ...(canonicalUrl ? ["", `> **Source:** ${canonicalUrl}`] : []),
+    "",
+    body.trim(),
+    "",
+  ].join("\n");
+  try {
+    fs.writeFileSync(fullDest, text, { encoding: "utf8", flag: "wx" });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+    const item = readInboxFileSummary(frameworkRoot, fullDest, false); // Added by someone else a moment ago
+    return { created: false, item, duplicateOf: item };
   }
 
   const summary = readInboxFileSummary(frameworkRoot, fullDest, false);
@@ -305,7 +283,7 @@ export function archiveInboxItem(frameworkRoot: string, idOrSlug: string): Inbox
     pending.find((i) => i.id.toLowerCase() === needle) ??
     pending.find((i) => i.filename.toLowerCase() === needle) ??
     pending.find((i) => i.filename.replace(/\.md$/i, "").toLowerCase() === needle) ??
-    pending.find((i) => i.filename.replace(/^\d+-/, "").replace(/\.md$/i, "").toLowerCase() === needle);
+    pending.find((i) => i.filename.replace(/^(?:\d+|[0-9a-f]{7})-/, "").replace(/\.md$/i, "").toLowerCase() === needle);
 
   if (!matched) {
     throw new Error(`Pending inbox item '${idOrSlug}' not found in improvements/inbox/.`);

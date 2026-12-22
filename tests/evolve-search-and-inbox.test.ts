@@ -165,10 +165,19 @@ printf 'ARGS:%s|ENV_WEB:%s' "$*" "\${SDD_ALLOW_WEB_SEARCH:-unset}"
 
       const claudeNoWeb = await new ClaudeCliDriver().dispatch({ ...baseBrief, allowWebSearch: false });
       expect(claudeNoWeb.rawOutput).toContain("--allowedTools Read,Glob,Grep");
+      // --allowedTools alone does not stop an agent from writing when the person's default permission mode is "auto"
+      expect(claudeNoWeb.rawOutput).toContain("--tools Read,Glob,Grep --permission-mode dontAsk");
       expect(claudeNoWeb.rawOutput).not.toContain("WebSearch");
 
       const claudeWeb = await new ClaudeCliDriver().dispatch({ ...baseBrief, allowWebSearch: true });
       expect(claudeWeb.rawOutput).toContain("--allowedTools Read,Glob,Grep,WebSearch,WebFetch");
+      expect(claudeWeb.rawOutput).toContain("--tools Read,Glob,Grep,WebSearch,WebFetch --permission-mode dontAsk");
+
+      const claudeVerify = await new ClaudeCliDriver().dispatch({ ...baseBrief, accessMode: "verify" });
+      expect(claudeVerify.rawOutput).toContain("--tools Read,Glob,Grep,Bash --permission-mode dontAsk");
+      const claudeEdit = await new ClaudeCliDriver().dispatch({ ...baseBrief, accessMode: "edit" });
+      expect(claudeEdit.rawOutput).toContain("--permission-mode acceptEdits");
+      expect(claudeEdit.rawOutput).not.toContain("--tools ");
       expect(claudeWeb.rawOutput).not.toContain("Edit");
       expect(claudeWeb.rawOutput).not.toContain("Bash");
 
@@ -225,7 +234,7 @@ printf 'ARGS:%s|ENV_WEB:%s' "$*" "\${SDD_ALLOW_WEB_SEARCH:-unset}"
       tags: ["harness", "evals"],
     });
     expect(added.created).toBe(true);
-    expect(added.item.id).toBe("001");
+    expect(added.item.id).toMatch(/^[0-9a-f]{7}$/);
     expect(added.item.canonicalUrl).toBe("https://x.com/poteto/status/999");
 
     // Duplicate by canonical URL (different host + tracking params) is rejected cleanly
@@ -235,10 +244,10 @@ printf 'ARGS:%s|ENV_WEB:%s' "$*" "\${SDD_ALLOW_WEB_SEARCH:-unset}"
       text: "Different summary text",
     });
     expect(dupUrl.created).toBe(false);
-    expect(dupUrl.duplicateOf?.id).toBe("001");
+    expect(dupUrl.duplicateOf?.id).toBe(added.item.id);
 
     // Archive moves to improvements/inbox/archive/ -> excluded from gatherExternalEvidence, still blocks duplicates!
-    const archived = archiveInboxItem(dir, "001");
+    const archived = archiveInboxItem(dir, added.item.id);
     expect(archived.status).toBe("archived");
     expect(archived.relPath).toContain("improvements/inbox/archive/");
     expect(listInboxItems(dir, { includeArchived: false }).length).toBe(0);

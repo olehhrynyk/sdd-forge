@@ -35,7 +35,7 @@ export interface VcsAdapter {
   mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string; actionId?: string }): PullRequestRecord;
 }
 
-const GIT_AUTHOR_FLAGS = ["-c", "user.name=SDD Factory", "-c", "user.email=sdd-factory@local"];
+export const GIT_AUTHOR_FLAGS = ["-c", "user.name=SDD Factory", "-c", "user.email=sdd-factory@local"];
 
 function runCmd(cmd: string[], cwd: string): { ok: boolean; stdout: string; stderr: string; exitCode: number } {
   if (!Bun.which(cmd[0], { PATH: process.env.PATH })) return { ok: false, stdout: "", stderr: `'${cmd[0]}' is not installed`, exitCode: 127 };

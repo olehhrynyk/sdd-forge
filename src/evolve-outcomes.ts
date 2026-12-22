@@ -3,6 +3,7 @@ import path from "node:path";
 import { readIncidents } from "./factory/incidents.ts";
 import { readRunLedger } from "./factory/reliability.ts";
 import { readTrustOutcomes } from "./factory/trust-ledger.ts";
+import { git } from "./evolve-branches.ts";
 import type { ImprovementSpecSummary } from "./evolve.ts";
 
 export type OutcomeVerdict = "helped" | "no-effect" | "regressed" | "unclear";
@@ -40,6 +41,13 @@ function medianOf(nums: number[]): number {
   const sorted = [...nums].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/** When the spec reached the current branch: the date of the merge, not of the commit on the idea's own branch. */
+function mergedAt(root: string, spec: ImprovementSpecSummary): string | null {
+  if (spec.bucket !== "adopted") return null;
+  const log = git(["log", "--first-parent", "--diff-filter=AR", "--format=%cI", "--", spec.filePath], root);
+  return (log.ok && log.stdout.split("\n").at(-1)) || null;
 }
 
 /**
@@ -93,7 +101,7 @@ export function evaluateImprovementOutcomes(opts: {
       (t) => t.initiative_id.toLowerCase() === spec.id.toLowerCase() || (spec.mergeSha && t.commit_sha === spec.mergeSha),
     );
     const mergedTrust = matchingTrust.find((t) => t.outcome === "merged");
-    const adoptedAt = spec.adoptedAt ?? mergedTrust?.timestamp ?? null;
+    const adoptedAt = spec.adoptedAt ?? mergedTrust?.timestamp ?? mergedAt(fwRoot, spec) ?? null;
     const mergeSha = spec.mergeSha ?? mergedTrust?.commit_sha ?? null;
     const trustRevertsOrDefects = matchingTrust.filter(
       (t) => t.outcome === "reverted" || t.outcome === "escaped_defect",

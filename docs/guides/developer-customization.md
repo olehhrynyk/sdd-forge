@@ -458,9 +458,9 @@ bun run evolve scout -- --driver codex-cli --skeptic-driver claude-cli --web
 bun run evolve scout -- --critique --offline --driver codex-cli --skeptic-driver claude-cli
 bun run evolve from-run -- --driver claude-cli --skeptic-driver codex-cli
 bun run evolve list
-bun run evolve show IMP-015
-bun run evolve apply -- IMP-015 --driver claude-cli --skeptic-driver codex-cli
-bun run evolve reject -- IMP-018 --reason "Already solved by deterministic hook"
+bun run evolve show IMP-7f3a9c2
+bun run evolve apply -- IMP-7f3a9c2 --driver claude-cli --skeptic-driver codex-cli
+bun run evolve reject -- IMP-7f3a9c2 --reason "Already solved by deterministic hook"
 ```
 
 ---
