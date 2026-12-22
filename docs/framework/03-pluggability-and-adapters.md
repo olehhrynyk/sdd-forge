@@ -40,20 +40,23 @@ Every agent harness has different conventions for skill discovery, slash command
 
 ### Runtime Capability Matrix
 
-| Capability | Claude Code (`claude-code`) | OpenAI Codex (`codex`) | Gemini CLI (`gemini-cli`) | Cursor / Copilot / Others |
+| Capability | Claude Code (`claude-code`) | OpenAI Codex (`codex`) | Antigravity (`antigravity`) | `cursor`, `copilot`, `gemini-cli`, `opencode`, `zed`, `kiro-cli` |
 |---|---|---|---|---|
-| **Shared Instructions** | `CLAUDE.md` (imports `.sdd/constitution.md`) | `AGENTS.md` | `GEMINI.md` / `AGENTS.md` | `.cursor/rules/` / `.github/copilot-instructions.md` |
-| **Skill Discovery** | `.claude/skills/<name>/SKILL.md` or `.claude-plugin/` | `.agents/skills/<name>/SKILL.md` + `.codex-plugin/` | `.agents/skills/` / `gemini skills` | `.agents/skills/` (Agent Skills open standard) |
-| **Slash Commands** | `.claude/commands/sdd-*.md` | Skill invocation (`$sdd-*` or `/sdd-*` via skills) | `.gemini/commands/sdd-*.toml` | Prompt/command wrappers or direct skill trigger |
-| **Subagent Dispatch** | `Agent` tool (`subagent_type`, `model`, `effort`) | `spawn_agent` (`model`, `reasoning_effort`) | Subagent / CLI delegation | Native delegate or degraded single-context fallback |
-| **Task Tracking** | `TaskCreate` / `TaskUpdate` | Plan / task tool or `.sdd/context.yaml` | `.sdd/context.yaml` fallback | `.sdd/context.yaml` fallback |
-| **Lifecycle Hooks** | `.claude/settings.json` (`SessionStart`, `PreToolUse`, `PostToolUse`) | Codex hooks (`/hooks`) + `pre-commit` | Shell wrapper scripts | Git hooks / CI checks |
-| **Tool-Mapping Sheet** | Native (canonical tool vocabulary) | Emitted `references/codex-tools.md` | Emitted `references/gemini-tools.md` | Emitted `references/<runtime>-tools.md` |
+| **Shared Instructions** | `CLAUDE.md` | `AGENTS.md` | `GEMINI.md` | `AGENTS.md`, one copy shared with Codex |
+| **Skill Discovery** | `.claude/skills/<name>/SKILL.md` | `.agents/skills/<name>/SKILL.md` | `.agent/skills/<name>/SKILL.md` | `.agents/skills/<name>/SKILL.md`, shared with Codex |
+| **Starting a Stage** | `/sdd-*` (`.claude/commands/`) | `$sdd-*` | `/sdd-*` | `/sdd-*`, or "follow `.agents/skills/<name>/SKILL.md`" |
+| **Subagent Dispatch** | `Agent` tool (`subagent_type`, `model`, `effort`) | `spawn_agent` (`model`, `reasoning_effort`) | `invoke_subagent` | The tool's own, or one after another |
+| **Write Guard** | `.claude/settings.json` (`PreToolUse`) | `.codex/hooks.json` (`PreToolUse` on `apply_patch`), after a one-time approval in `/hooks` | `.agent/hooks.json` | None |
+| **MCP Servers** | `.mcp.json` | Codex settings | `.agent/plugins/sdd/mcp_config.json` | `.cursor/mcp.json`, `.gemini/settings.json`, `.kiro/settings/mcp.json`; Copilot reads `.mcp.json`; OpenCode and Zed by hand |
+| **Tool-Mapping Sheet** | Not needed | `references/codex-tools.md` | `references/antigravity-tools.md` | None |
+| **Factory Driver** | `claude-cli` | `codex-cli` | `antigravity-cli` | None |
+
+What this means for someone choosing a tool: [Which Coding Tools Work](../guides/onboarding-and-inputs.md#which-coding-tools-work).
 
 ### Key Portability Rules
 1. **Portable `SKILL.md` core**: Canonical skills in `skills/` use only the cross-runtime Agent Skills frontmatter (`name`, `description`) plus optional portable hints (`disable-model-invocation`). Runtime-specific controls (tool allowlists, model slugs, hook wiring) live in the adapter config, never hardcoded into skill prose (following `addyosmani/agent-skills`).
 2. **Abstract Tool Capabilities**: Skills refer to capabilities by logical ID from `.sdd/tools.yaml` (e.g., `tool:db_inspector`, `tool:linter`, `tool:secret_scanner`), never raw hardcoded CLI flags.
-3. **Role-Based Model & Effort Policy**: `.sdd/config.yaml` maps SDD roles (`explainer`, `interviewer`, `spec_author`, `planner`, `implementer`, `reviewer_standards`, `reviewer_spec`, `adversarial_critic`) to logical tiers (`reasoning`, `balanced`, `fast`, `panel`), which each Runtime Adapter resolves to native model + effort settings (following `pstack-claude`).
+3. **Role-Based Model & Effort Policy**: `.sdd/config.yaml` maps SDD roles (`explainer`, `interviewer`, `spec_author`, `planner`, `implementer`, `reviewer_standards`, `reviewer_spec`, `adversarial_critic`) to logical tiers (`reasoning`, `balanced`, `fast`, `panel`), which each Runtime Adapter resolves to native model + effort settings (following `pstack-claude`), or to exact models. One resolver ([src/models.ts](../../src/models.ts)) serves runs, estimates, reports and generated files; see [Choosing Models](../guides/drivers-auth-and-budgets.md#3-choosing-models).
 4. **Graceful Degradation**: If a runtime lacks nested subagents or hooks, the adapter declares the fallback explicitly (e.g., sequential isolated review passes with fresh prompt boundaries; manual `/sdd-check` invocation instead of `PreToolUse` enforcement).
 
 ---

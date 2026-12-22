@@ -16,7 +16,7 @@ title: "My Data Product"
 project_type: "data-product"         # data-product | ai-data-product | backend-api | devops-platform
 governance_profile: "strict"         # strict | balanced | fast
 
-# Domain Packs to activate (choose one or more):
+# Domain Packs to activate ([] for none):
 # - data-engineering   (SQL/ETL checks, PII governance, MERGE idempotency, reconciliation)
 # - open-data-product  (ODPS 4.0 odps.yaml + ODCS v3.1 contracts/odcs/*.odcs.yaml)
 # - ai-data-product    (PII-to-LLM guards, model/embedding pinning, Promptfoo/RAGAS/DeepEval pack)
@@ -27,7 +27,8 @@ packs:
   - "open-data-product"
 
 # Agent Runtimes & Spec Engine projections compiled by `bun run compile`
-runtimes: "all"                      # "all" or subset of ["claude-code", "codex", "antigravity"]
+# "all" = claude-code, codex and antigravity. A list can also name: cursor, copilot, gemini-cli, opencode, zed, kiro-cli
+runtimes: "all"
 spec_engine: "openspec"              # openspec | github-speckit | kiro | native-sdd
 
 # Execution Mode & Optional Agent Factory Configuration

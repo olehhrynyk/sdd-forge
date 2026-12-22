@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { FRAMEWORK_ROOT } from "./framework.ts";
 
 export interface SchemaValidationIssue {
   path: string;
@@ -311,7 +312,8 @@ function findSchemasDir(startDir: string): string | null {
     if (parent === cur) break;
     cur = parent;
   }
-  return null;
+  const bundled = path.join(FRAMEWORK_ROOT, "schemas");
+  return fs.existsSync(path.join(bundled, "config.schema.json")) ? bundled : null;
 }
 
 /**

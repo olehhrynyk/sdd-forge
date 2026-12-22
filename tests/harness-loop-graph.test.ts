@@ -355,7 +355,7 @@ describe("Harness / Loop / Graph Upgrades (Approval Package, Incremental REQ Inv
             step: 1,
             action: "WAVE_1_TASK",
             role: "implementer",
-            model: "sonnet",
+            model: "claude-sonnet-4-6",
             verdict: "PASS",
             durationMs: 500,
             usage: { inputTokens: 85000, cacheReadTokens: 5000, outputTokens: 2000, totalTokens: 92000, costUsd: 0.28, source: "cli" },

@@ -21,8 +21,8 @@ This guide covers how to bootstrap a new Data Product or service into SDD Forge 
    title: "Invoice Reconciliation Data Product"
    project_type: "data-product"        # data-product | ai-data-product | backend-api | devops-platform
    governance_profile: "strict"        # strict | balanced | fast
-   packs: ["data-engineering", "open-data-product"]
-   runtimes: "all"                     # "all" or subset of ["claude-code", "codex", "antigravity"]
+   packs: ["data-engineering", "open-data-product"]   # [] for none
+   runtimes: "all"                     # "all" = claude-code, codex, antigravity; or a list, which may also name cursor, copilot, ...
    spec_engine: "openspec"
    factory:
      mode: "headless"                  # none | in-session | headless | all
@@ -58,7 +58,87 @@ bun run onboard -- \
   --use
 ```
 
-> **Existing Repo?** Pass `--target /path/to/your-repo` instead of `--domain`/`--name` to onboard SDD Forge directly into an existing repository without moving your code.
+> **Existing Repo?** With the [installed CLI](../../README.md#install), run `sdd onboard` inside it. From this repository, pass `--target /path/to/your-repo` instead of `--domain`/`--name`. Your code does not move.
+
+### What Onboarding Works Out for You
+
+In a repository of your own, defaults come from what is there. Every one of them can be changed in `.sdd/config.yaml` or `.sdd/tools.yaml`, or set with a flag.
+
+| Setting | Default |
+|---|---|
+| **Domain packs** | None. If the repository looks like a data project (`dbt_project.yml`, `odps.yaml`, `dags/`, ...), onboarding says so. Pass `--packs data-engineering,open-data-product`, or switch packs later with `sdd stack --packs <a,b>` (`none` switches them all off). Products created inside this repository get the two data packs. |
+| **Test command** | From `package.json` and the lock file, a `Makefile`, `pyproject.toml`, `go.mod`, `Cargo.toml`, Gradle, Maven, `.sln`, `mix.exs` or `Gemfile`. If none fits, it stays empty and onboarding tells you: tests then do **not** run before reviews. |
+| **Agent CLIs** | The first installed of Claude Code, Codex and Antigravity does the work, the second one reviews. With only one installed, it does both. |
+| **Branch to merge into** | The remote's default branch, or the branch you are on. |
+
+Nothing is blocked after onboarding: the write guard starts working when somebody starts an initiative.
+
+### Which Coding Tools Work
+
+| Tool | Name for `--runtimes` | What it reads | Start a skill with | Write guard | Can run the Factory |
+|---|---|---|---|---|---|
+| Claude Code | `claude-code` | `CLAUDE.md`, `.claude/`, `.mcp.json` | `/sdd-start` | Yes | Yes |
+| OpenAI Codex | `codex` | `AGENTS.md`, `.agents/`, `.codex/hooks.json` | `$sdd-start` | Yes, [once approved](#the-write-guard) | Yes |
+| Google Antigravity | `antigravity` | `GEMINI.md`, `.agent/` | `/sdd-start` | Yes | Yes |
+| Cursor | `cursor` | `AGENTS.md`, `.agents/skills/`, `.cursor/mcp.json` | `/sdd-start` | No | No |
+| GitHub Copilot (CLI, VS Code) | `copilot` | `AGENTS.md`, `.agents/skills/`, `.mcp.json` | `/sdd-start` | No | No |
+| Gemini CLI | `gemini-cli` | `AGENTS.md` (set in `.gemini/settings.json`), `.agents/skills/` | Ask it to follow `.agents/skills/sdd-start/SKILL.md` | No | No |
+| OpenCode | `opencode` | `AGENTS.md`, `.agents/skills/` | Ask it to follow `.agents/skills/sdd-start/SKILL.md` | No | No |
+| Zed | `zed` | `AGENTS.md`, `.agents/skills/` | `/sdd-start` | No | No |
+| Kiro CLI 3.7.1+ | `kiro-cli` | `AGENTS.md`, `.agents/skills/`, `.kiro/settings/mcp.json` | `/sdd-start` | No | No |
+
+Example: `sdd onboard --runtimes claude-code,cursor`, or later `sdd stack --runtimes claude-code,cursor`.
+
+- **Without a [write guard](#the-write-guard)**, gates are instructions the agent is asked to follow. `sdd check` in CI and the Factory's own checks still enforce them.
+- **"Can run the Factory: No"** means the tool cannot be an unattended worker. People using it can still start Factory runs and `sdd fix`; the work is then done by Claude Code, Codex, Antigravity or OpenHands.
+- **MCP servers for OpenCode and Zed** have to be added by hand: copy them from `.mcp.json` into `opencode.json` or Zed's settings.
+- Cursor, Copilot and OpenCode also read `.claude/skills/`. Next to Claude Code they may list each skill twice; the copies are the same.
+
+The paths for the last six tools come from each vendor's documentation, checked on 2026-12-22. They have not been tried in the tools themselves.
+
+### The Write Guard
+
+A small script that runs before the agent edits a file. It refuses edits to `src/`, `tests/`, `scripts/`, `infra/` and build files while an initiative is still being planned, edits outside the files of the task being implemented, `.env` and key files, and content that looks like a secret.
+
+**Codex needs your approval once.** Codex runs a project's hooks only when you trust the project and have approved the hook. The Codex CLI points it out at startup; you can also type `/hooks`. Until then the guard is off, and `codex exec` does not say so. Each person does this on their own machine, and again if the hook's command in `.codex/hooks.json` ever changes.
+
+**It is a guardrail, not a wall.** It sees the tools' own edit commands (in Codex also patches run through the shell), not every way a shell command can write a file. The Factory checks what its workers really changed, whether or not the guard ran, and `sdd check` in CI does not depend on it either.
+
+### What Happens to Files You Already Have
+
+Add `--dry-run` to see all of this for your repository without writing anything.
+
+| Your file | What onboarding and `compile` do |
+|---|---|
+| `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `openspec/project.md`, `.specify/constitution.md`, `.kiro/steering/{product,structure,tech}.md` | Your text stays. SDD Forge adds one block between `SDD-FORGE:BEGIN` and `SDD-FORGE:END` and only ever rewrites that block. |
+| `.claude/settings.json`, `.mcp.json`, `.codex/hooks.json`, `.agent/hooks.json`, `.cursor/mcp.json`, `.gemini/settings.json`, `.kiro/settings/mcp.json` | Your entries stay. SDD Forge adds its own; if you already have an entry with the same name, yours is kept. |
+| A skill with the same name as one of ours (e.g. `.claude/skills/tdd/`), your own plugin manifest, or your own `ONBOARDING.md` | Kept as is. |
+| Any other file at a path SDD Forge needs, JSON with comments, or a link that leads outside the repository | Onboarding stops before writing anything and lists the files. Rename them, or pass `--replace-existing` to back them up and replace them (never for links outside the repository). |
+
+Before changing a file you wrote, SDD Forge copies it to `.sdd/backup/<timestamp>/` (git-ignored). If onboarding fails partway, the repository is put back exactly as it was, so you can fix the problem and run it again. Switching tools with `bun run stack` removes only what SDD Forge added.
+
+### Teammates and CI
+
+Commit everything onboarding generated. `.sdd/.gitignore` already leaves out what is only useful on one machine: backups, caches and run logs. It contains no paths from your machine: `.sdd/config.yaml` refers to the framework as `@sdd/...`, which resolves to whichever copy of `sdd` is running, and the skills, checklists and templates agents need are copied into the repository.
+
+Teammates install the CLI with the same command: `bun add -g github:olehhrynyk/sdd-forge`. To keep the generated files in sync in CI, install a pinned version and check:
+
+```yaml
+# .github/workflows/sdd.yml
+name: sdd
+on: [pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - run: bun add -g github:olehhrynyk/sdd-forge#<commit>
+      - run: sdd compile --check
+      - run: sdd check --stage inputs
+```
+
+Use the same `<commit>` everywhere, because another version may generate slightly different files.
 
 ---
 

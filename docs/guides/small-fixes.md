@@ -1,0 +1,69 @@
+# Small Fixes
+
+For a bug or a small change that one or two sentences describe. It skips discovery, requirements, spec and plan: your description is the spec.
+
+```bash
+sdd fix "DATA-42: Totals are one cent off for refunds" src/billing/total.ts
+```
+
+(Inside this repository, write `bun src/cli.ts fix ...`.) The file is optional and only says where to start looking.
+
+## What happens
+
+1. **One implementer** gets your text and works on a branch of its own (`sdd/data-42`), in a separate folder. Your checkout is not touched. It is asked to write a failing test first and to change nothing else.
+2. **Your test command runs** (`test_runner` in `.sdd/tools.yaml`), then the static checks. If either fails, the implementer fixes it before anyone pays for a review. Only what the fix added counts: an old `TODO` in the file is not held against it.
+3. **Two reviewers** get the change itself. One checks it against your rules, the other against your description.
+4. **One verifier** runs the result.
+5. **It waits for you.** The output shows how to see the change (`git diff main...sdd/data-42`) and how to merge it:
+
+```bash
+sdd fix --approve DATA-42
+```
+
+That is four agent calls when nothing goes wrong: about two minutes and half a dollar for a very small fix with the default models. Each round of review findings adds one implementer and two reviewer calls. A change that touches personal data, a schema migration or something irreversible can also get a fifth, critical reviewer (`governance.doubt_driven`). You see an estimate and are asked before anything is spent; `--yes` skips the question.
+
+With `factory.vcs.provider: github` or `gitlab`, the branch gets a real pull request, and `--approve` merges that.
+
+## Useful options
+
+| You want to | Do this |
+|---|---|
+| Continue a fix that stopped | `sdd fix --id DATA-42` |
+| See open fixes | `sdd fix` |
+| Start from your feature branch instead of the main branch | `--base my-branch` |
+| Pick the model or the CLI for this one | `--model opus`, `--driver codex-cli` ([more](drivers-auth-and-budgets.md#3-choosing-models)) |
+| Leave out the ticket | `sdd fix "Wrong label on the export button"`; the id is made from the text |
+
+## Doing it yourself, or in the session you are in
+
+Type `/sdd-fix` in your coding agent (`$sdd-fix` in Codex), or do the same by hand:
+
+```bash
+sdd fix "Totals are one cent off for refunds" --no-run   # opens the record, runs nothing
+# ... make the change, with a test ...
+sdd fix --done                                           # runs the tests and static checks, closes the record
+```
+
+`--done` looks at everything that changed since you opened the record. If you had other uncommitted work, name the files: `sdd fix --done src/total.ts tests/total.test.ts`. There are no reviewer agents on this path, and the record says so; your normal code review is the review.
+
+## When it is not small any more
+
+Above 8 files or 300 changed lines (lock files and snapshots are not counted), a fix always waits for a person to merge it, whatever `autonomy_rung` says. Change the limits here:
+
+```yaml
+# .sdd/config.yaml
+governance:
+  fix_limits:
+    max_files: 8
+    max_lines: 300
+```
+
+If the wanted behaviour is still open, or a data contract or a public interface changes, use `/sdd-start` or `sdd factory run` instead.
+
+## What is kept
+
+Each fix leaves a short record that is merged with it: `.sdd/initiatives/<id>/` (your description and the state) and `.sdd/audit/<id>.tsv` (who did what).
+
+## Why did my agent refuse to edit code?
+
+In Claude Code, Codex and Antigravity, a [write guard](onboarding-and-inputs.md#the-write-guard) stops edits to `src/`, `tests/`, `scripts/`, `infra/` and build files while an initiative is in its discovery, requirements, spec or plan stage. It does nothing in a repository where no initiative has started (`stage.status: not_started` in `.sdd/context.yaml`). For a small change next to a running initiative, open a fix first: `/sdd-fix`, or `sdd fix "..." --no-run`. If nobody is working on the initiative any more, set its `stage.status` back to `not_started`.

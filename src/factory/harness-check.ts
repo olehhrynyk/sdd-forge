@@ -85,7 +85,7 @@ const DRIVER_CAPABILITY_SPEC: Record<
     defaultBin: "codex",
     versionArgs: ["--version"],
     helpArgs: ["exec", "--help"],
-    requiredFlags: ["--ephemeral", "-o", "--skip-git-repo-check"],
+    requiredFlags: ["--ephemeral", "-o", "--skip-git-repo-check", "--json"],
     testedVersionRe: /\b0\.\d+\.\d+/,
     installHint: "Install OpenAI Codex CLI (`npm i -g @openai/codex`) or set SDD_CODEX_BIN.",
   },

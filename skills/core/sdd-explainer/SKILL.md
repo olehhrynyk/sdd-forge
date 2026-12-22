@@ -19,7 +19,7 @@ Builds a grounded, evidence-backed map of the existing system before a single re
 
 ## Process
 
-1. **Load state**: Read `.sdd/config.yaml`, `.sdd/context.yaml`, `.sdd/glossary.md`, and any `artifacts.scan_results` files.
+1. **Load state**: If `stage.status` in `.sdd/context.yaml` is `not_started`, set it to `in_progress`. Read `.sdd/config.yaml`, `.sdd/context.yaml`, `.sdd/glossary.md`, and any `artifacts.scan_results` files.
 2. **Explore primary sources**:
    - Read relevant source files, schemas, configs, ADRs, and prior specs.
    - Use only vocabulary from `.sdd/glossary.md` (propose additions for newly discovered domain terms).

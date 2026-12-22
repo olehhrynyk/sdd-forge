@@ -9,6 +9,7 @@ import {
   withFileLockSync,
   type ConcurrencySlotHandle,
 } from "./concurrency.ts";
+import { stashFactoryChanges, unstageHeldFiles } from "./user-changes.ts";
 
 export interface TaskWorktree {
   taskId: string;
@@ -131,12 +132,10 @@ export function mergeTaskWorktree(rootDir: string, wt: TaskWorktree): { merged: 
   const sha = runGit(["rev-parse", "--short", "HEAD"], wt.workDir).stdout;
 
   // Stash any dirty orchestrator metadata (e.g., .sdd/audit/*.tsv or .sdd/context.yaml) on parent before merging
+  // (never the person's own uncommitted files: a conflicting restore below ends in `stash drop`)
+  unstageHeldFiles(rootDir);
   const parentDirty = runGit(["status", "--porcelain", "--untracked-files=no"], rootDir).stdout;
-  let stashed = false;
-  if (parentDirty) {
-    const stashRes = runGit(["stash", "push", "-m", `sdd-factory-pre-merge-${wt.taskId}`], rootDir);
-    stashed = stashRes.ok && !stashRes.stdout.includes("No local changes to save");
-  }
+  const stashed = Boolean(parentDirty) && stashFactoryChanges(rootDir, `sdd-factory-pre-merge-${wt.taskId}`);
 
   const merge = runGit(
     [
@@ -291,7 +290,9 @@ export async function acquireInitiativeWorktree(opts: {
       gitLock,
       () => {
         runGit(["worktree", "prune"], opts.rootDir);
-        const alreadyExists = fs.existsSync(path.join(worktreeRoot, ".git"));
+        // The folder may be left over from an earlier clone at this path, which git no longer knows about
+        const alreadyExists =
+          fs.existsSync(path.join(worktreeRoot, ".git")) && runGit(["rev-parse", "--git-dir"], worktreeRoot).ok;
         if (!alreadyExists) {
           if (fs.existsSync(worktreeRoot)) {
             fs.rmSync(worktreeRoot, { recursive: true, force: true });
@@ -327,6 +328,8 @@ export async function acquireInitiativeWorktree(opts: {
     copyTreeIfMissingOrNewer(path.join(rootSdd, "skills"), path.join(wtSdd, "skills"), false);
     copyTreeIfMissingOrNewer(path.join(opts.rootDir, "inputs"), path.join(workDir, "inputs"), false);
     if (opts.contextRelPath) {
+      const recordDir = path.dirname(opts.contextRelPath);
+      if (recordDir !== ".sdd") copyTreeIfMissingOrNewer(path.join(opts.rootDir, recordDir), path.join(workDir, recordDir), false);
       const srcCtx = path.join(opts.rootDir, opts.contextRelPath);
       const dstCtx = path.join(workDir, opts.contextRelPath);
       if (fs.existsSync(srcCtx)) {
@@ -400,6 +403,9 @@ export function syncInitiativeStateToRoot(
     fs.mkdirSync(dstPrs, { recursive: true });
     for (const name of fs.readdirSync(srcPrs)) {
       if (/^PR-\d+\.(yaml|md)$/.test(name)) {
+        // Merging already committed the final ledger here; a copy would differ only in its timestamp
+        const ledger = path.join(dstPrs, name.replace(/\.md$/, ".yaml"));
+        if (fs.existsSync(ledger) && /^status: "?merged"?$/m.test(fs.readFileSync(ledger, "utf8"))) continue;
         const s = path.join(srcPrs, name);
         const d = path.join(dstPrs, name);
         if (fs.statSync(s).isFile()) {

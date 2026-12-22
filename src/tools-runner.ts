@@ -226,6 +226,7 @@ export async function runToolCapability(
   try {
     proc = Bun.spawn(argv, {
       cwd: resolvedRoot,
+      env: process.env, // explicit, so that a PATH changed at runtime (`sdd` itself) is honoured
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",

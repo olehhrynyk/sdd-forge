@@ -119,7 +119,7 @@ bun run compile       # Emits CLAUDE.md, .claude/, AGENTS.md, .agents/, openspec
 bun run check:all     # Validates schemas, frontmatter, compiled freshness, tests, and evals
 ```
 
-> **Tip (Multi-Agent Teams):** Commit `.sdd/` and compiled adapter files together, and add `bun run compile:check` to CI so no teammate accidentally hand-edits generated `CLAUDE.md` or `AGENTS.md` without updating `.sdd/`.
+> **Tip (Multi-Agent Teams):** Commit `.sdd/` and compiled adapter files together, and add `bun run compile:check` to CI so no teammate accidentally edits the generated block in `CLAUDE.md` or `AGENTS.md` instead of `.sdd/`. Text outside the `SDD-FORGE` markers is theirs to change.
 
 ---
 
@@ -308,7 +308,7 @@ jobs:
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `bun run compile:check` fails with `[stale]` on `CLAUDE.md` or `AGENTS.md` | A generated file was hand-edited instead of editing `.sdd/` | Move your edit into `.sdd/constitution.md`, `.sdd/config.yaml`, or `skills/`, then run `bun run compile`. |
+| `bun run compile:check` fails with `[stale]` on `CLAUDE.md` or `AGENTS.md` | Text inside the `SDD-FORGE` markers was edited (text outside them is yours and never fails the check) | Move your edit outside the markers, or into `.sdd/constitution.md`, `.sdd/config.yaml`, or `skills/`, then run `bun run compile`. |
 | Gate 2 stays `mode=human` even under `profile: fast` | `data-engineering` pack detected `pii_candidates > 0` | Intentional compliance escalation. Obtain Data Steward sign-off in `.sdd/context.yaml#gates.gate_2_requirements`, or confirm the column is non-PII during discovery. |
 | `bun src/cli.ts check` reports `Cycle detected in task DAG` | Two tasks mutually reference each other in `blocked_by` | Break the circular dependency by extracting a shared `prefactor` root slice in `.sdd/context.yaml#tasks`. |
 | Teammate checked off tasks in Kiro / OpenSpec but `/sdd-status` still shows `ready` | `.sdd/context.yaml` hasn't ingested the Spec Engine's `tasks.md` yet | Run `bun run sync -- --engine <kiro\|openspec\|github-speckit>` to pull checkbox progress into `.sdd/context.yaml`. |

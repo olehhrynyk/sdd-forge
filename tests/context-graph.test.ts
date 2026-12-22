@@ -98,7 +98,7 @@ describe("Pluggable Data Product Context Graph (codegraph | graphify | builtin) 
     // Every runtime instruction & subagent worker contract points to the connected graph MCP!
     expect(fs.readFileSync(path.join(tmp, "CLAUDE.md"), "utf8")).toContain("Context Graph MCP");
     expect(fs.readFileSync(path.join(tmp, "AGENTS.md"), "utf8")).toContain("Context Graph MCP");
-    expect(fs.readFileSync(path.join(tmp, ".claude/worker.md"), "utf8")).toContain("Query the Data Product Context Graph First");
+    expect(fs.readFileSync(path.join(tmp, ".claude/worker.md"), "utf8")).toContain("Query the Context Graph First");
 
     // Refresh works cleanly (either external codegraph or builtin fallback)
     const refreshed = refreshContextGraph(tmp, { provider: "codegraph", fallback_to_builtin: true });

@@ -89,14 +89,9 @@ adapters:
     adapter_spec: "../../../adapters/spec-engines/openspec.yaml"
     emit_also: []
 
+# Models come from factory.preset. Anything set here wins over the preset:
+#   model: "opus"                                   one model for every role, or
+#   model: { claude-cli: "opus", codex-cli: "gpt-6.2-sol" }
+#   roles: { implementer: { model: "sonnet", effort: "medium" } }
 model_policy:
   default_tier: "balanced"
-  roles:
-    explainer: { tier: "balanced", effort: "low" }
-    interviewer: { tier: "balanced", effort: "low" }
-    spec_author: { tier: "balanced", effort: "low" }
-    planner: { tier: "balanced", effort: "low" }
-    implementer: { tier: "balanced", effort: "low" }
-    reviewer_standards: { tier: "balanced", effort: "low" }
-    reviewer_spec: { tier: "balanced", effort: "low" }
-    adversarial_critic: { tier: "balanced", effort: "low" }

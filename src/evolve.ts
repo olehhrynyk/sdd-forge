@@ -1077,13 +1077,13 @@ ${(scored.pitch.doc_updates ?? []).map((d) => `- ${d}`).join("\n") || "- Update 
 function resolveArenaModel(driverId: FactoryDriverId): string {
   switch (driverId) {
     case "claude-cli":
-      return process.env.SDD_CLAUDE_MODEL?.trim() || "claude-sonnet-4-6";
+      return process.env.SDD_CLAUDE_MODEL?.trim() || "claude-sonnet-5-5";
     case "codex-cli":
-      return process.env.SDD_CODEX_MODEL?.trim() || "gpt-5.4";
+      return process.env.SDD_CODEX_MODEL?.trim() || "gpt-6.2-sol";
     case "antigravity-cli":
-      return process.env.SDD_ANTIGRAVITY_MODEL?.trim() || "gemini-2.5-pro";
+      return process.env.SDD_ANTIGRAVITY_MODEL?.trim() || "gemini-4-neon";
     case "openhands":
-      return process.env.SDD_OPENHANDS_MODEL?.trim() || process.env.LLM_MODEL?.trim() || "claude-sonnet-4-6";
+      return process.env.SDD_OPENHANDS_MODEL?.trim() || process.env.LLM_MODEL?.trim() || "claude-sonnet-5-5";
     default:
       return driverId;
   }

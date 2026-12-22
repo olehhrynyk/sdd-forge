@@ -10,9 +10,11 @@
       "type": "object",
       "required": ["id", "title", "change_tier"],
       "properties": {
-        "id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
         "title": { "type": "string" },
-        "change_tier": { "type": "string", "enum": ["initial", "amendment", "partial_rerun", "full_rerun"] },
+        "needs_person": { "type": ["string", "null"], "description": "Why a person must approve the merge whatever the autonomy rung" },
+        "base_commit": { "type": ["string", "null"], "description": "Commit a small fix started from" },
+        "change_tier": { "type": "string", "enum": ["initial", "amendment", "partial_rerun", "full_rerun", "fix"] },
         "active_module": { "type": ["string", "null"] },
         "capability_map_path": { "type": ["string", "null"] }
       }
@@ -27,7 +29,7 @@
         },
         "status": {
           "type": "string",
-          "enum": ["in_progress", "awaiting_answers", "awaiting_check", "check_failed", "awaiting_gate", "approved", "blocked", "completed"]
+          "enum": ["not_started", "in_progress", "awaiting_answers", "awaiting_check", "check_failed", "awaiting_gate", "approved", "blocked", "completed"]
         },
         "updated_at": { "type": "string", "format": "date-time" }
       }
@@ -102,7 +104,7 @@
         "properties": {
           "version": { "type": "string" },
           "id": { "type": "string" },
-          "change_tier": { "type": "string", "enum": ["initial", "amendment", "partial_rerun", "full_rerun"] },
+          "change_tier": { "type": "string", "enum": ["initial", "amendment", "partial_rerun", "full_rerun", "fix"] },
           "summary": { "type": "string" },
           "notes": { "type": "string" },
           "affected_tasks": { "type": "array", "items": { "type": "string" } },

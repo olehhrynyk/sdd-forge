@@ -27,19 +27,19 @@ tool_map:
 
 model_tiers:
   reasoning:
-    model: "gemini-2.5-pro"
+    model: "gemini-4-neon"
     effort_field: "thinking_level"
     default_effort: "high"
   balanced:
-    model: "gemini-2.5-pro"
+    model: "gemini-helium"
     effort_field: "thinking_level"
     default_effort: "medium"
   fast:
-    model: "gemini-2.5-flash"
+    model: "gemini-4-hydrogen"
     effort_field: "thinking_level"
     default_effort: "low"
   panel:
-    models: ["gemini-2.5-pro", "gemini-2.5-flash"]
+    models: ["gemini-4-neon", "gemini-helium"]
     effort_field: "thinking_level"
     default_effort: "high"
 

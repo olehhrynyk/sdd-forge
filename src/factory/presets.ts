@@ -19,7 +19,7 @@ export const FACTORY_PRESETS: Record<FactoryPresetId, FactoryPresetSpec> = {
   demo: {
     id: "demo",
     label: "Demo (Fast & Cost-Optimized)",
-    description: "Balanced models (Sonnet / GPT-5.4) with low reasoning effort and 10-minute worker timeout for fast live demos.",
+    description: "Balanced models (Sonnet / GPT-6.2 Sol) with low reasoning effort and 10-minute worker timeout for fast live demos.",
     maxWallMinutes: 60,
     perWorkerTimeoutMs: 600_000,
     defaultTier: "balanced",
@@ -41,7 +41,7 @@ export const FACTORY_PRESETS: Record<FactoryPresetId, FactoryPresetSpec> = {
   prod: {
     id: "prod",
     label: "Production (Recommended Rigor)",
-    description: "Reasoning-tier models (Opus / GPT-5.4) with high reasoning effort and 15-minute worker timeout for production delivery.",
+    description: "Reasoning-tier models (Opus / GPT-6.2 Sol) with high reasoning effort and 15-minute worker timeout for production delivery.",
     maxWallMinutes: 120,
     perWorkerTimeoutMs: 900_000,
     defaultTier: "balanced",

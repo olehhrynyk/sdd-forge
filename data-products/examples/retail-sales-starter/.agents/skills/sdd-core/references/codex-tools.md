@@ -14,16 +14,19 @@ Canonical SDD skills stay portable and tool-neutral. When running on **OpenAI Co
 
 ## Role Model & Effort Mapping
 
-| SDD Role | Logical Tier | Resolved Model(s) | Effort Flag |
-|---|---|---|---|
-| `explainer` | `balanced` | `gpt-5.4` | `reasoning_effort=medium` |
-| `interviewer` | `reasoning` | `gpt-5.4` | `reasoning_effort=high` |
-| `spec_author` | `reasoning` | `gpt-5.4` | `reasoning_effort=high` |
-| `planner` | `reasoning` | `gpt-5.4` | `reasoning_effort=high` |
-| `implementer` | `balanced` | `gpt-5.4` | `reasoning_effort=medium` |
-| `reviewer_standards` | `reasoning` | `gpt-5.4` | `reasoning_effort=high` |
-| `reviewer_spec` | `reasoning` | `gpt-5.4` | `reasoning_effort=high` |
-| `adversarial_critic` | `panel` | `gpt-5.4, gpt-5.4-mini` | `reasoning_effort=xhigh` |
+| SDD Role | Model | Effort |
+|---|---|---|
+| `explainer` | `gpt-6.2-sol` | `low` |
+| `interviewer` | `gpt-6.2-sol` | `low` |
+| `answerer` | `gpt-6.2-sol` | `low` |
+| `spec_author` | `gpt-6.2-sol` | `low` |
+| `planner` | `gpt-6.2-sol` | `low` |
+| `implementer` | `gpt-6.2-sol` | `low` |
+| `stage_reviewer` | `gpt-6.2-sol` | `low` |
+| `reviewer_standards` | `gpt-6.2-sol` | `low` |
+| `reviewer_spec` | `gpt-6.2-sol` | `low` |
+| `adversarial_critic` | `gpt-6.2-sol` | `low` |
+| `verifier` | `gpt-6.2-sol` | `low` |
 
 ## Degradation Fallbacks
 

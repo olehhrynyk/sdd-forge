@@ -52,6 +52,14 @@
             }
           }
         },
+        "fix_limits": {
+          "type": "object",
+          "description": "Above this, a change made with `sdd fix` always needs a person to merge it",
+          "properties": {
+            "max_files": { "type": "integer", "minimum": 1, "default": 8 },
+            "max_lines": { "type": "integer", "minimum": 1, "default": 300 }
+          }
+        },
         "token_budget": {
           "type": "object",
           "properties": {
@@ -106,7 +114,7 @@
             "type": "object",
             "required": ["id"],
             "properties": {
-              "id": { "type": "string", "enum": ["claude-code", "codex", "gemini-cli", "cursor", "copilot", "antigravity"] },
+              "id": { "type": "string", "enum": ["claude-code", "codex", "antigravity", "cursor", "copilot", "gemini-cli", "opencode", "zed", "kiro-cli"] },
               "enabled": { "type": "boolean", "default": true },
               "adapter_spec": { "type": "string" }
             }
@@ -134,7 +142,7 @@
         "runtimes": {
           "oneOf": [
             { "type": "string", "enum": ["all"] },
-            { "type": "array", "items": { "type": "string", "enum": ["claude-code", "codex", "gemini-cli", "cursor", "copilot", "antigravity"] } }
+            { "type": "array", "items": { "type": "string", "enum": ["claude-code", "codex", "antigravity", "cursor", "copilot", "gemini-cli", "opencode", "zed", "kiro-cli"] } }
           ]
         },
         "spec_engines": {
@@ -360,14 +368,32 @@
     },
     "model_policy": {
       "type": "object",
-      "description": "Role-based logical model tiers resolved per runtime adapter",
+      "description": "Which model each agent role runs on: an exact model, or a logical tier resolved per runtime adapter",
       "properties": {
+        "model": {
+          "type": ["string", "object"],
+          "description": "Exact model for every role, or one per driver, e.g. { \"claude-cli\": \"opus\", \"codex-cli\": \"gpt-6.2-sol\" }"
+        },
+        "pricing": {
+          "type": "object",
+          "description": "USD per 1M tokens for models SDD Forge has no price for, or your negotiated rates",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["input", "output"],
+            "properties": {
+              "input": { "type": "number", "minimum": 0 },
+              "output": { "type": "number", "minimum": 0 },
+              "cache_read": { "type": "number", "minimum": 0 }
+            }
+          }
+        },
         "default_tier": { "type": "string", "enum": ["reasoning", "balanced", "fast", "panel"] },
         "roles": {
           "type": "object",
           "additionalProperties": {
             "type": "object",
             "properties": {
+              "model": { "type": ["string", "object"] },
               "tier": { "type": "string", "enum": ["reasoning", "balanced", "fast", "panel"] },
               "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "session"] }
             }

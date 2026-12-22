@@ -190,7 +190,7 @@ fi
 
     // Paid LiteLLM model
     setEnv("SDD_OPENHANDS_MODEL", "gemini/gemini-2.5-pro");
-    const paidEst = estimateRemainingRunCost(project, "openhands", "demo");
+    const paidEst = estimateRemainingRunCost(project, "openhands", { preset: "demo" });
     expect(paidEst.isPaidLlm).toBe(true);
     expect(paidEst.estimatedCostUsd).toBeGreaterThan(0);
     expect(paidEst.steps.every((s) => s.model === "gemini/gemini-2.5-pro")).toBe(true);
@@ -198,7 +198,7 @@ fi
     // Air-gapped local Ollama model -> $0.00
     expect(getModelPricing("ollama/qwen2.5-coder:32b").inputPer1M).toBe(0);
     setEnv("SDD_OPENHANDS_MODEL", "ollama/qwen2.5-coder:32b");
-    const localEst = estimateRemainingRunCost(project, "openhands", "demo");
+    const localEst = estimateRemainingRunCost(project, "openhands", { preset: "demo" });
     expect(localEst.estimatedCostUsd).toBe(0);
 
     // Verify self-hosted docker-compose.yml is valid YAML with kestra + openhands + postgres services

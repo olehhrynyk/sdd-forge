@@ -14,16 +14,19 @@ Canonical SDD skills stay portable and tool-neutral. When running on **Google An
 
 ## Role Model & Effort Mapping
 
-| SDD Role | Logical Tier | Resolved Model(s) | Effort Flag |
-|---|---|---|---|
-| `explainer` | `balanced` | `gemini-2.5-pro` | `thinking_level=medium` |
-| `interviewer` | `reasoning` | `gemini-2.5-pro` | `thinking_level=high` |
-| `spec_author` | `reasoning` | `gemini-2.5-pro` | `thinking_level=high` |
-| `planner` | `reasoning` | `gemini-2.5-pro` | `thinking_level=high` |
-| `implementer` | `balanced` | `gemini-2.5-pro` | `thinking_level=medium` |
-| `reviewer_standards` | `reasoning` | `gemini-2.5-pro` | `thinking_level=high` |
-| `reviewer_spec` | `reasoning` | `gemini-2.5-pro` | `thinking_level=high` |
-| `adversarial_critic` | `panel` | `gemini-2.5-pro, gemini-2.5-flash` | `thinking_level=xhigh` |
+| SDD Role | Model | Effort |
+|---|---|---|
+| `explainer` | `gemini-helium` | `low` |
+| `interviewer` | `gemini-helium` | `low` |
+| `answerer` | `gemini-helium` | `low` |
+| `spec_author` | `gemini-helium` | `low` |
+| `planner` | `gemini-helium` | `low` |
+| `implementer` | `gemini-helium` | `low` |
+| `stage_reviewer` | `gemini-helium` | `low` |
+| `reviewer_standards` | `gemini-helium` | `low` |
+| `reviewer_spec` | `gemini-helium` | `low` |
+| `adversarial_critic` | `gemini-helium` | `low` |
+| `verifier` | `gemini-helium` | `low` |
 
 ## Degradation Fallbacks
 

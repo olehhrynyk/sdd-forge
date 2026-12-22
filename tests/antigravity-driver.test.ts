@@ -5,7 +5,7 @@ import path from "node:path";
 import { compileProject } from "../src/compiler.ts";
 import { estimateRemainingRunCost, getModelPricing } from "../src/cost-tracker.ts";
 import { AntigravityCliDriver, createDriver } from "../src/factory/drivers/index.ts";
-import { resolveRoleModel } from "../src/factory/orchestrator.ts";
+import { resolveRoleModel } from "../src/models.ts";
 import { loadProject } from "../src/loader.ts";
 import { createTempStarterRepo } from "./helpers/fixture.ts";
 
@@ -196,21 +196,22 @@ exit 1
     tempDirs.push(repo);
     const project = loadProject(repo);
 
-    expect(getModelPricing("antigravity-default").inputPer1M).toBe(1.25);
+    expect(getModelPricing("gemini-4-neon").inputPer1M).toBe(3);
 
-    const defaultRole = resolveRoleModel(project, "explainer", "antigravity-cli", "demo");
-    expect(defaultRole.model).toBe("gemini-2.5-pro");
+    const defaultRole = resolveRoleModel(project, "explainer", "antigravity-cli", { preset: "demo" });
+    expect(defaultRole.model).toBe("gemini-helium");
 
-    const est = estimateRemainingRunCost(project, "antigravity-cli", "demo");
+    delete project.config.factory?.role_drivers;
+    const est = estimateRemainingRunCost(project, "antigravity-cli", { preset: "demo" });
     expect(est.isPaidLlm).toBe(true);
     expect(est.estimatedCostUsd).toBeGreaterThan(0);
-    expect(est.steps.every((s) => s.model.startsWith("gemini-2.5-"))).toBe(true);
+    expect(est.steps.every((s) => s.model === "gemini-helium")).toBe(true);
 
-    setEnv("SDD_ANTIGRAVITY_MODEL", "gemini-2.5-flash");
-    const flashRole = resolveRoleModel(project, "explainer", "antigravity-cli", "demo");
-    expect(flashRole.model).toBe("gemini-2.5-flash");
-    const flashEst = estimateRemainingRunCost(project, "antigravity-cli", "demo");
-    expect(flashEst.estimatedCostUsd).toBeLessThan(est.estimatedCostUsd);
+    setEnv("SDD_ANTIGRAVITY_MODEL", "gemini-3.5-flash-lite");
+    const flashRole = resolveRoleModel(project, "explainer", "antigravity-cli", { preset: "demo" });
+    expect(flashRole).toMatchObject({ model: "gemini-3.5-flash-lite", chosen: true });
+    const flashEst = estimateRemainingRunCost(project, "antigravity-cli", { preset: "demo" });
+    expect(flashEst.steps.every((s) => s.model === "gemini-3.5-flash-lite")).toBe(true);
   });
 
   test("Antigravity (agy) runtime adapter compiles GEMINI.md, .agent/skills, plugin MCP config, and blocking PreToolUse hook for write_file", () => {
@@ -230,7 +231,7 @@ exit 1
     const geminiMd = fs.readFileSync(path.join(repo, "GEMINI.md"), "utf8");
     expect(geminiMd).toContain("Google Antigravity (agy) Runtime Adapter");
     expect(geminiMd).toContain(".agent/worker.md");
-    expect(geminiMd).toContain("gemini-2.5-pro");
+    expect(geminiMd).toContain("gemini-helium");
 
     const mcpCfgPath = path.join(repo, ".agent/plugins/sdd/mcp_config.json");
     expect(fs.existsSync(mcpCfgPath)).toBe(true);

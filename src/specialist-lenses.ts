@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { FRAMEWORK_ROOT, toProjectResources } from "./framework.ts";
 import type { LoadedProject, ReviewLensConfig } from "./types.ts";
 
 export interface ResolvedSpecialistLens {
@@ -142,14 +143,19 @@ export function matchesLensGlob(filePath: string, glob: string): boolean {
   return globToRegExp(glob).test(normFile);
 }
 
-function resolveExistingChecklistPointer(rootDir: string, candidatePath: string): string | null {
+function resolveExistingChecklistPointer(project: LoadedProject, candidatePath: string): string | null {
+  const { rootDir } = project;
+  if (project.usesInstalledFramework) {
+    // Only what was copied into the project: a reviewer cannot read files outside the repository
+    const local = toProjectResources(candidatePath);
+    return fs.existsSync(path.join(rootDir, local)) ? local : null;
+  }
   const direct = path.resolve(rootDir, candidatePath);
   if (fs.existsSync(direct)) {
     return path.relative(rootDir, direct).replaceAll(path.sep, "/");
   }
   // Also check framework root relative to this module (for monorepo data products)
-  const fwRoot = path.resolve(import.meta.dir, "..");
-  const fwCandidate = path.resolve(fwRoot, candidatePath);
+  const fwCandidate = path.resolve(FRAMEWORK_ROOT, candidatePath);
   if (fs.existsSync(fwCandidate)) {
     return path.relative(rootDir, fwCandidate).replaceAll(path.sep, "/");
   }
@@ -192,7 +198,7 @@ export function resolveSpecialistLenses(
 
     const resolvedChecklists: string[] = [];
     for (const c of def.checklists ?? []) {
-      const ptr = resolveExistingChecklistPointer(project.rootDir, c);
+      const ptr = resolveExistingChecklistPointer(project, c);
       if (ptr) {
         resolvedChecklists.push(ptr);
         pointerSet.add(ptr);
@@ -213,7 +219,7 @@ export function resolveSpecialistLenses(
   const packChecklists: string[] = [];
   for (const pack of project.activePacks) {
     for (const chk of pack.stage_hooks?.validation?.checklists ?? []) {
-      const ptr = resolveExistingChecklistPointer(project.rootDir, chk);
+      const ptr = resolveExistingChecklistPointer(project, chk);
       if (ptr && !packChecklists.includes(ptr)) {
         packChecklists.push(ptr);
         pointerSet.add(ptr);

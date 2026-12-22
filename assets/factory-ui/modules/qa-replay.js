@@ -42,7 +42,7 @@
       cleanupPlayer();
       clear(viewerBody);
       if (window.__SDD_STATIC_SNAPSHOT__) {
-        viewerBody.appendChild(el("div", { className: "empty", text: "Artifact playback requires live `bun run ui` server." }));
+        viewerBody.appendChild(el("div", { className: "empty", text: "Artifact playback needs the live UI, not an exported file." }));
         return;
       }
 
@@ -156,7 +156,7 @@
       evCard.appendChild(
         el("div", {
           className: "empty",
-          text: "No recorded failure replays yet. Run `bun run qa run -- --env local --record-trace` or inspect a STALLED Factory run.",
+          text: "No recorded failure replays yet. Run `qa run --env local --record-trace` or inspect a STALLED Factory run.",
         }),
       );
     } else {

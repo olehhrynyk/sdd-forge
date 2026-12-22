@@ -91,7 +91,7 @@ export function sliceSpecForTask(project: LoadedProject, task: SddTask): SpecSli
     "## Task Scope & Output Paths",
     `- **Task ID**: \`${task.id}\` (\`${task.slice_type}\`)`,
     `- **Public Seam**: \`${task.seam ?? "unspecified"}\``,
-    `- **Allowed Output Paths**: ${(task.output_paths ?? []).map((p) => `\`${p}\``).join(", ") || "none"}`,
+    `- **Allowed Output Paths**: ${(task.output_paths ?? []).map((p) => `\`${p}\``).join(", ") || "not fixed in advance; touch as few files as possible"}`,
     `- **Mapped Spec Refs**: ${targetReqs.map((r) => `\`${r}\``).join(", ") || "none"}`,
     "",
     "## Acceptance Criteria",

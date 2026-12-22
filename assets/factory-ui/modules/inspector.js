@@ -19,7 +19,7 @@
         el("div", {
           className: "empty",
           text: window.__SDD_STATIC_SNAPSHOT__
-            ? "Live Spec/Diff/PR inspector requires `bun run ui`."
+            ? "The Spec/Diff/PR inspector needs the live UI, not an exported file."
             : "No initiatives discovered in this workspace.",
         }),
       );

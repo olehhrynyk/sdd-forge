@@ -83,13 +83,15 @@ describe("SDD Compiler & Sync Engine", () => {
     expect(cleanCheck.ok).toBe(true);
     expect(cleanCheck.drifted).toHaveLength(0);
 
-    // Tamper with a generated file + delete another
-    fs.appendFileSync(path.join(tmp, "AGENTS.md"), "\n# hand edit\n");
+    // Tamper with generated files + delete another
+    fs.writeFileSync(path.join(tmp, "AGENTS.md"), fs.readFileSync(path.join(tmp, "AGENTS.md"), "utf8").replace("<!-- SDD-FORGE:END", "hand edit\n<!-- SDD-FORGE:END"));
+    fs.appendFileSync(path.join(tmp, ".agents/worker.md"), "\n# hand edit\n");
     fs.rmSync(path.join(tmp, ".specify/constitution.md"));
 
     const driftCheck = compileProject({ rootDir: tmp, checkOnly: true });
     expect(driftCheck.ok).toBe(false);
     expect(driftCheck.drifted).toContainEqual({ path: "AGENTS.md", reason: "stale" });
+    expect(driftCheck.drifted).toContainEqual({ path: ".agents/worker.md", reason: "stale" });
     expect(driftCheck.drifted).toContainEqual({ path: ".specify/constitution.md", reason: "missing" });
   });
 

@@ -4,6 +4,36 @@ A domain-agnostic, technology-pluggable **Spec-Driven Development (SDD)** & **Ag
 
 ---
 
+## Install
+
+You need [Bun](https://bun.sh) 1.3+ and Git. Then:
+
+```bash
+bun add -g github:olehhrynyk/sdd-forge
+
+cd your-repo
+sdd onboard --dry-run   # shows what would be added, writes nothing
+sdd onboard
+```
+
+Then start with something small. This fixes it on its own branch with a test, two reviews and a check, and waits for your approval:
+
+```bash
+sdd fix "DATA-42: Totals are one cent off for refunds"
+```
+
+For anything larger, open your coding agent and run `/sdd-start`. It works in Claude Code, Codex and Antigravity, and [in Cursor, GitHub Copilot, Gemini CLI, OpenCode, Zed and Kiro CLI](docs/guides/onboarding-and-inputs.md#which-coding-tools-work) when you name them: `sdd onboard --runtimes claude-code,cursor`.
+
+**Building data products?** Add the data packs: `sdd onboard --packs data-engineering,open-data-product`, or later `sdd stack --packs ...`. They bring the SQL, PII, contract (ODPS and ODCS) and reconciliation checks described below.
+
+`sdd` works from any folder inside your repository. If the command is not found, add `~/.bun/bin` to your `PATH`. Run the install command again to update; add `#<commit>` to pin a version.
+
+Onboarding never replaces your own `CLAUDE.md`, `AGENTS.md`, settings or MCP servers: see [what happens to files you already have](docs/guides/onboarding-and-inputs.md#what-happens-to-files-you-already-have). Everything it generates is meant to be committed. Teammates and CI [only need the `sdd` command](docs/guides/onboarding-and-inputs.md#teammates-and-ci).
+
+> **Two ways to write the same command:** the docs use the form for working inside this repository, `bun src/cli.ts <command>` or `bun run <script> -- <options>`. With the installed CLI, write `sdd <command> <options>`, for example `sdd factory run --rung draft`.
+
+---
+
 ## Why We Built SDD Forge
 
 Most AI coding setups hit the same ceiling the moment they move from toy demos to production engineering — especially for **Data Products** and governed systems:
@@ -64,6 +94,7 @@ See **[docs/README.md](docs/README.md)** for the full index. Docs are split into
 | Guide | What It Covers | Read This When... |
 |---|---|---|
 | **[docs/guides/quickstart-demo.md](docs/guides/quickstart-demo.md)** | Copy-paste playbook for offline demos, live Claude/Codex/Antigravity Factory runs, cross-driver Q&A, `--rung draft`, `inbox`, `fuzz`, `garden`, & `retro` | You want to run a live demo or test every CLI workflow step by step |
+| **[docs/guides/small-fixes.md](docs/guides/small-fixes.md)** | `sdd fix`: a small change with a test and two reviews, without the full pipeline | You want to fix one thing |
 | **[docs/guides/onboarding-and-inputs.md](docs/guides/onboarding-and-inputs.md)** | Declarative `bun run onboard`, canonical `inputs/` contract, mechanical PII/secret hygiene, SHA-256 provenance drift, & `.sdd/inputs-manifest.md` | You are onboarding a new Data Product or wiring `inputs/` into an existing repo |
 | **[docs/guides/drivers-auth-and-budgets.md](docs/guides/drivers-auth-and-budgets.md)** | All 5 drivers (`claude-cli`, `codex-cli`, `antigravity-cli`, `openhands`, `mock`), `role_drivers`, `factory doctor` & `mcp_policy`, USD/token breakers, silence watchdog, & `context_board` | You are setting up live CLI drivers, cross-vendor reviews, budgets, or reliability controls |
 | **[docs/guides/data-product-adoption.md](docs/guides/data-product-adoption.md)** | Zero-to-production handbook for data engineering teams (Prep → Stage 6 Reconciliation & Day-2 changes) | You are adopting SDD Forge on a real Data Product team |
@@ -84,9 +115,9 @@ See **[docs/README.md](docs/README.md)** for the full index. Docs are split into
 
 | Axis | Default | Supported Targets | Defined In |
 |---|---|---|---|
-| **Agent Runtimes** | `all` | Claude Code (`.claude/`, `CLAUDE.md`, `.mcp.json`), OpenAI Codex (`.agents/`, `AGENTS.md`) | [adapters/runtimes/](adapters/runtimes/) & [src/adapters/runtimes.ts](src/adapters/runtimes.ts) |
+| **Agent Runtimes** | `all` *(the first three)* | Claude Code (`.claude/`, `CLAUDE.md`, `.mcp.json`), OpenAI Codex (`.agents/`, `AGENTS.md`), Antigravity (`.agent/`, `GEMINI.md`); on request: Cursor, GitHub Copilot, Gemini CLI, OpenCode, Zed, Kiro CLI (shared `.agents/`, `AGENTS.md`) | [adapters/runtimes/](adapters/runtimes/) & [src/adapters/runtimes.ts](src/adapters/runtimes.ts) |
 | **Spec Engines** | `all` | Native `.sdd/`, OpenSpec (`openspec/`), GitHub Spec Kit (`.specify/`, `specs/`), Kiro (`.kiro/`) | [adapters/spec-engines/](adapters/spec-engines/) & [src/adapters/spec-engines.ts](src/adapters/spec-engines.ts) |
-| **Domain Packs** | `data-engineering` | **Data Engineering** (`data-engineering`), **Backend API** (`backend-api`), **Open Data Product** (`open-data-product`, ODPS 4.0 + ODCS v3.1) | [skills/packs/](skills/packs/) |
+| **Domain Packs** | none in your repository; the data packs for products in this one | **Data Engineering** (`data-engineering`), **Open Data Product** (`open-data-product`, ODPS 4.0 + ODCS v3.1), **AI Data Product** (`ai-data-product`), **Backend API** (`backend-api`), **DevOps Platform** (`devops-platform`) | [skills/packs/](skills/packs/) |
 | **Agent Factory & Drivers** | `none` *(opt-in)* | Modes: `none` \| `in-session` \| `headless` \| `all`; Drivers: `claude-cli` \| `codex-cli` \| `antigravity-cli` \| `openhands` \| `mock` | [src/factory/](src/factory/) & [src/factory/drivers/index.ts](src/factory/drivers/index.ts) |
 | **Orchestrator Runners** | **`local`** *(zero Docker)* | `local` (Bun), `kestra` (`.kestra/sdd-factory.yaml` + [infra/kestra-openhands/](infra/kestra-openhands/)), `symphony` (`WORKFLOW.md`) | [src/adapters/factory-runners.ts](src/adapters/factory-runners.ts) |
 | **VCS / Pull Requests** | `local-git` (`cli`) | `local-git`, `github`, `gitlab`, `disabled` over `cli` or `mcp` | [src/factory/vcs/index.ts](src/factory/vcs/index.ts) & [scripts/mcp/git-pr-mcp.ts](scripts/mcp/git-pr-mcp.ts) |
@@ -107,6 +138,7 @@ bun run project           # List discovered SDD projects & active target (.sdd/w
 bun run project use <dir> # Set active project (e.g., data-products/commerce/customer-orders) for root CLI commands
 bun run onboard -- --init-template [file] # Generate a self-documented declarative onboarding manifest (templates/onboard.yaml)
 bun run onboard -- --from <onboard.yaml>  # One-shot declarative onboarding (new monorepo Data Product or external --target repo), compiles all runtimes & validates schemas
+bun src/cli.ts fix "<what>" [file ...]    # Small change on its own branch: implementer, two reviewers, verifier; `--approve <id>` merges it, `--no-run`/`--done` do it in your session
 bun run initiative list   # List default + sharded parallel initiatives (.sdd/initiatives/<id>/)
 bun run upstream:discover # Preview ALL newly available upstream skills across mattpocock, pstack, addyosmani
 bun run upstream:sync     # Sync pinned upstream skills/hooks (respects sync_mode: curated | all in .sdd/upstream.yaml)
@@ -115,11 +147,11 @@ bun run upstream:check    # Offline SHA-256 integrity check (fails if upstream f
 bun run upstream:upgrade  # Upgrade pinned upstream SHAs to latest HEAD cleanly
 bun run compile           # Compile active project's .sdd/ + upstream for selected stack (default: all tools)
 bun run compile:check     # Fail non-zero if any generated artifact is missing, stale, or obsolete
-bun run stack             # Inspect/set stack, e.g. -- --runtimes claude-code --spec-engines openspec --factory all
+bun run stack             # Inspect/set stack, e.g. -- --runtimes claude-code,cursor --packs data-engineering --spec-engines openspec --factory all
 bun run factory status    # Inspect optional Agent Factory mode, active in-flight workers (IMP-018), & next deterministic action
 bun run ui                # Read-only loopback live Factory Dashboard & Agensh-style Run Replay (`bun run factory ui [--port 4173] [--open] [--export file.html]`)
 bun run qa detect         # Standalone repo-agnostic Black-Box QA (`qa detect`, `qa run`, `qa mcp`) across UI, API, Data (`sqlite|postgres|mysql|duckdb|mcp`), Semantic layers (`dbt/Cube/Cortex/model.bim`), and AI products; also shipped as drop-in `skills/standalone/black-box-qa/` (`qa:bundle`, `qa:bundle:check`)
-bun run factory run -- --driver claude-cli --rung draft --yes  # Run Factory (drivers: mock | claude-cli | codex-cli | antigravity-cli | openhands; rungs: investigate | draft | autopilot | full-autopilot; add --if-changed for $0.00 no-op short-circuit)
+bun run factory run -- --driver claude-cli --rung draft --yes  # Run Factory (drivers: mock | claude-cli | codex-cli | antigravity-cli | openhands; rungs: investigate | draft | autopilot | full-autopilot; --model picks models; add --if-changed for $0.00 no-op short-circuit)
 bun run factory resume -- --approve <gate_id> --actor "<name>" # Resume Factory after reviewing the 4-box Approval Evidence Package
 bun run factory inbox     # Multi-product morning approval & blocker digest across data-products/** & sharded initiatives
 bun run factory fuzz      # 8-probe adversarial Data Product fuzz suite + REGRESSION vs PRE_EXISTING triage (--update-baseline | --strict)

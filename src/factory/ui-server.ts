@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { commandHint } from "../framework.ts";
 import { resolveRepoStateDir } from "./concurrency.ts";
 import { resolveEvidenceArtifactById } from "./evidence-index.ts";
 import {
@@ -253,7 +254,7 @@ function renderUnauthorizedHtml(reason: string, hint: string): string {
     <h1>SDD Forge Live UI — Local Session Required</h1>
     <p><strong>Reason:</strong> ${esc(reason)}</p>
     <p>${esc(hint)}</p>
-    <p>Run <code>bun run ui</code> (or <code>bun run ui -- --open</code>) in your terminal and open the full bootstrap URL printed there.</p>
+    <p>Run <code>${esc(commandHint("bun run ui"))}</code> (or <code>${esc(commandHint("bun run ui -- --open"))}</code>) in your terminal and open the full bootstrap URL printed there.</p>
   </main>
 </body>
 </html>`;
@@ -386,10 +387,10 @@ export function createFactoryUiHandler(options: FactoryUiServerOptions): Factory
             : "missing_session";
       const message =
         reason === "bootstrap_already_used"
-          ? "This one-time bootstrap URL was already used (for example in another tab/browser). Open the root URL in that authenticated tab, or restart `bun run ui` to mint a fresh URL."
+          ? commandHint("This one-time bootstrap URL was already used (for example in another tab/browser). Open the root URL in that authenticated tab, or restart `bun run ui` to mint a fresh URL.")
           : reason === "invalid_or_truncated_token"
-            ? "The bootstrap token did not match the running server (the URL may be from an older `bun run ui` process or truncated by terminal wrapping). Open the latest full URL printed by `bun run ui`."
-            : "Unauthorized: open the bootstrap URL printed by `bun run factory ui` to establish a local session.";
+            ? commandHint("The bootstrap token did not match the running server (the URL may be from an older `bun run ui` process or truncated by terminal wrapping). Open the latest full URL printed by `bun run ui`.")
+            : commandHint("Unauthorized: open the bootstrap URL printed by `bun run factory ui` to establish a local session.");
 
       const wantsHtml = decodedPath === "/" && (req.headers.get("accept") ?? "").includes("text/html");
       if (wantsHtml) {

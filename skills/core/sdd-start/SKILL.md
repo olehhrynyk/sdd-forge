@@ -15,7 +15,7 @@ Bootstraps a new or evolving SDD initiative. Detects project signals, activates 
 - Starting a new initiative, feature, or data product in this repo.
 - Starting a Tier 3 Full Re-run (`MAJOR` change).
 
-**When NOT to Use:** Small localized fixes (use Tier 1 Amendment directly on Stage 4 `/sdd-code`).
+**When NOT to Use:** Small localized fixes. Use `/sdd-fix`, or a Tier 1 Amendment on Stage 4 `/sdd-code` when they belong to a running initiative.
 
 ## Process
 
@@ -28,6 +28,7 @@ Bootstraps a new or evolving SDD initiative. Detects project signals, activates 
    - **If single capability**: skip Capability Map; set `gates.gate_0_capability_map.status: skipped`.
    - **If multi-capability**: propose `.sdd/specs/capability-map.md` with stable kebab-case module IDs, one-way dependencies (no cycles), and build order. Pause at **Gate 0** if governance profile requires human approval.
 4. **Initialize `.sdd/context.yaml`**:
+   - Set `stage.status: in_progress` (it is `not_started` until someone begins). From here on, the write guard keeps code changes out until Gates 3 and 4 are passed.
    - Populate `initiative` metadata, active module, configured gates per governance profile + Domain Pack escalations, and initialize `.sdd/audit/<initiative_id>.tsv`.
 5. **Check optional Prep hooks**:
    - If an active Domain Pack declares a `prep` skill (e.g., `/sdd-scan` in `data-engineering`), advise running it before `/sdd-explainer` when live schemas/APIs must be inspected.

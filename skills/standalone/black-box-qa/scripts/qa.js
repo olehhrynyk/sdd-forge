@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: aac5caf0e880a0c9be874513c2549df9dd7230c909228a7a4e314a7de20e6cfa
-// body-sha256: 96939fd3511a039f675636ec10afa64658515e729e25db9fcbb89d7abc660768
+// source-sha256: 7aac6ad63c435b4c782c60628a993df13c0d1e7613c3f9de50da4d5ce54b484d
+// body-sha256: db09d3b82843814621a5613c19a0592556ae184e85d5f7f7ae8df3753a987692
 // bun-version: 1.3.14
 // @bun
 
@@ -10,12 +10,12 @@
 import { Database as Database3 } from "bun:sqlite";
 import fs9 from "fs";
 import os2 from "os";
-import path10 from "path";
+import path11 from "path";
 
 // src/black-box-qa.ts
 import { Database as Database2 } from "bun:sqlite";
 import fs8 from "fs";
-import path9 from "path";
+import path10 from "path";
 
 // src/mcp-client.ts
 function parseJsonRpcMessages(buffer) {
@@ -850,7 +850,7 @@ async function prepareContainerSandboxInvocation(opts) {
 // src/qa-ai.ts
 import crypto3 from "crypto";
 import fs5 from "fs";
-import path6 from "path";
+import path7 from "path";
 
 // src/qa-findings.ts
 import crypto2 from "crypto";
@@ -2331,6 +2331,11 @@ async function runSemanticQaSurface(ctx) {
   return { findings, skipped };
 }
 
+// src/framework.ts
+import path6 from "path";
+var FRAMEWORK_ROOT = path6.resolve(import.meta.dir, "..");
+var CLI_ENTRY = path6.join(FRAMEWORK_ROOT, "src/cli.ts");
+
 // src/typed-validator.ts
 var ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 var ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -2599,7 +2604,7 @@ function confinePathInsideRoot(targetRoot, relPath) {
 function loadBoundedJsonl(absPath, maxLines = 200, maxBytes = 262144) {
   const buf = fs5.readFileSync(absPath);
   if (buf.byteLength > maxBytes) {
-    throw new Error(`JSONL file '${path6.basename(absPath)}' exceeds max size (${maxBytes} bytes).`);
+    throw new Error(`JSONL file '${path7.basename(absPath)}' exceeds max size (${maxBytes} bytes).`);
   }
   const text = buf.toString("utf8");
   const digest = crypto3.createHash("sha256").update(buf).digest("hex").slice(0, 16);
@@ -3228,7 +3233,7 @@ async function runAiQaSurface(ctx) {
 // src/qa-evidence.ts
 import crypto4 from "crypto";
 import fs6 from "fs";
-import path7 from "path";
+import path8 from "path";
 var DEFAULT_MAX_ARTIFACTS_PER_RUN = 10;
 var DEFAULT_MAX_VIDEO_ARTIFACT_BYTES = 50 * 1024 * 1024;
 var DEFAULT_MAX_TEXT_ARTIFACT_BYTES = 2 * 1024 * 1024;
@@ -3291,7 +3296,7 @@ function measureDirBytes(dirAbs) {
     for (const e of entries) {
       if (e.isSymbolicLink())
         continue;
-      const full = path7.join(cur, e.name);
+      const full = path8.join(cur, e.name);
       if (e.isDirectory())
         walk(full);
       else if (e.isFile()) {
@@ -3315,7 +3320,7 @@ function pruneEvidenceDirectory(evidenceRootAbs, opts) {
   for (const e of fs6.readdirSync(evidenceRootAbs, { withFileTypes: true })) {
     if (!e.isDirectory() || e.isSymbolicLink() || e.name.startsWith("."))
       continue;
-    const full = path7.join(evidenceRootAbs, e.name);
+    const full = path8.join(evidenceRootAbs, e.name);
     let mtimeMs = 0;
     try {
       mtimeMs = fs6.statSync(full).mtimeMs;
@@ -3489,7 +3494,7 @@ function writeVerifiedQaFindingReplay(reportRootAbs, runTag, finding, quota) {
   const evidenceRoot = ensureSelfGitignoredEvidenceDir(reportRootAbs, { cleanPending: false });
   const safeRunTag = runTag.replace(/[^a-zA-Z0-9._-]/g, "-");
   const safeId = finding.id.replace(/[^a-zA-Z0-9._-]/g, "-");
-  const dirCheck = resolveConfinedRepoPath(evidenceRoot, path7.join(safeRunTag, safeId), "evidence finding dir");
+  const dirCheck = resolveConfinedRepoPath(evidenceRoot, path8.join(safeRunTag, safeId), "evidence finding dir");
   if (!dirCheck.ok)
     return [];
   fs6.mkdirSync(dirCheck.absPath, { recursive: true });
@@ -3538,7 +3543,7 @@ function writeVerifiedQaFindingReplay(reportRootAbs, runTag, finding, quota) {
     fs6.writeFileSync(fileCheck.absPath, buf);
     quota.artifactsWritten++;
     quota.bytesWritten += buf.byteLength;
-    const relFromReport = path7.relative(reportRootAbs, fileCheck.absPath).replaceAll("\\", "/");
+    const relFromReport = path8.relative(reportRootAbs, fileCheck.absPath).replaceAll("\\", "/");
     artifacts.push({
       kind,
       path: relFromReport,
@@ -3566,7 +3571,7 @@ function preparePlaywrightRecordingInvocation(pwBin, specAbs, pendingDirAbs, opt
   fs6.mkdirSync(pendingDirAbs, { recursive: true });
   const args = [pwBin, "test", specAbs, "--reporter=line", "--retries=0", `--output=${pendingDirAbs}`];
   if (opts.recordVideo) {
-    const cfgPath = path7.join(pendingDirAbs, "pw-sdd-record.config.mjs");
+    const cfgPath = path8.join(pendingDirAbs, "pw-sdd-record.config.mjs");
     const cfgBody = `export default {
   retries: 0,
   outputDir: ${JSON.stringify(pendingDirAbs)},
@@ -3591,7 +3596,7 @@ function promotePlaywrightArtifacts(reportRootAbs, pendingDirAbs, runTag, findin
     const evidenceRoot = ensureSelfGitignoredEvidenceDir(reportRootAbs, { cleanPending: false });
     const safeRunTag = runTag.replace(/[^a-zA-Z0-9._-]/g, "-");
     const safeId = findingId.replace(/[^a-zA-Z0-9._-]/g, "-");
-    const destDirCheck = resolveConfinedRepoPath(evidenceRoot, path7.join(safeRunTag, safeId), "playwright evidence dir");
+    const destDirCheck = resolveConfinedRepoPath(evidenceRoot, path8.join(safeRunTag, safeId), "playwright evidence dir");
     if (!destDirCheck.ok)
       return promoted;
     const candidates = [];
@@ -3605,7 +3610,7 @@ function promotePlaywrightArtifacts(reportRootAbs, pendingDirAbs, runTag, findin
       for (const e of entries) {
         if (e.isSymbolicLink())
           continue;
-        const full = path7.join(cur, e.name);
+        const full = path8.join(cur, e.name);
         if (e.isDirectory())
           walk(full);
         else if (e.isFile()) {
@@ -3645,7 +3650,7 @@ function promotePlaywrightArtifacts(reportRootAbs, pendingDirAbs, runTag, findin
       quota.bytesWritten += buf.byteLength;
       promoted.push({
         kind: c.kind,
-        path: path7.relative(reportRootAbs, outCheck.absPath).replaceAll("\\", "/"),
+        path: path8.relative(reportRootAbs, outCheck.absPath).replaceAll("\\", "/"),
         bytes: buf.byteLength,
         sha256: sha256Buffer(buf),
         tool: "playwright",
@@ -3662,7 +3667,7 @@ function promotePlaywrightArtifacts(reportRootAbs, pendingDirAbs, runTag, findin
 import { Database } from "bun:sqlite";
 import crypto5 from "crypto";
 import fs7 from "fs";
-import path8 from "path";
+import path9 from "path";
 var RAW_PII_COL_RE = /(?:^|_)(email|e_mail|phone|mobile|ssn|social_security|password|passwd|passport|credit_card|iban|dob|date_of_birth|street_address)(?:$|_)/i;
 var EMAIL_VALUE_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 var PHONE_VALUE_RE = /(?:\+\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/;
@@ -3817,7 +3822,7 @@ function evaluateNumericAssertion(observed, rule) {
   return { ok: observed === 0, expected: "== 0 (default)" };
 }
 function parseOdcsContract(filePath) {
-  const full = path8.resolve(filePath);
+  const full = path9.resolve(filePath);
   const raw = fs7.readFileSync(full, "utf8");
   const doc = Bun.YAML.parse(raw);
   if (!doc || doc.kind !== "DataContract") {
@@ -3862,7 +3867,7 @@ function parseOdcsContract(filePath) {
   })) : [];
   return {
     filePath: full,
-    id: String(doc.id ?? path8.basename(full, ".yaml")),
+    id: String(doc.id ?? path9.basename(full, ".yaml")),
     name: String(doc.name ?? ""),
     version: String(doc.version ?? "0.0.0"),
     status: String(doc.status ?? "draft"),
@@ -3970,11 +3975,11 @@ function validateRecordsAgainstOdcsTable(records, tableSpec, opts) {
   };
 }
 function reconcileOdcsContractAgainstSqlite(projectRoot, contractPath, opts) {
-  const resolvedRoot = path8.resolve(projectRoot);
+  const resolvedRoot = path9.resolve(projectRoot);
   const contract = parseOdcsContract(contractPath);
   const sqliteServer = contract.servers.find((s) => s.type === "sqlite");
   const serverRel = sqliteServer?.location ?? sqliteServer?.path;
-  const dbPath = opts?.dbPath ? path8.resolve(resolvedRoot, opts.dbPath) : serverRel ? path8.resolve(resolvedRoot, serverRel) : "";
+  const dbPath = opts?.dbPath ? path9.resolve(resolvedRoot, opts.dbPath) : serverRel ? path9.resolve(resolvedRoot, serverRel) : "";
   const errors = [];
   const warnings = [];
   const tableResults = [];
@@ -3984,8 +3989,8 @@ function reconcileOdcsContractAgainstSqlite(projectRoot, contractPath, opts) {
     return {
       ok: false,
       contractId: contract.id,
-      contractPath: path8.relative(resolvedRoot, contract.filePath).replaceAll(path8.sep, "/"),
-      databasePath: dbPath ? path8.relative(resolvedRoot, dbPath).replaceAll(path8.sep, "/") : "(missing)",
+      contractPath: path9.relative(resolvedRoot, contract.filePath).replaceAll(path9.sep, "/"),
+      databasePath: dbPath ? path9.relative(resolvedRoot, dbPath).replaceAll(path9.sep, "/") : "(missing)",
       executedAt: new Date().toISOString(),
       tables: [],
       qualityChecks: [],
@@ -4203,8 +4208,8 @@ function reconcileOdcsContractAgainstSqlite(projectRoot, contractPath, opts) {
   const report = {
     ok: errors.length === 0,
     contractId: contract.id,
-    contractPath: path8.relative(resolvedRoot, contract.filePath).replaceAll(path8.sep, "/"),
-    databasePath: path8.relative(resolvedRoot, dbPath).replaceAll(path8.sep, "/"),
+    contractPath: path9.relative(resolvedRoot, contract.filePath).replaceAll(path9.sep, "/"),
+    databasePath: path9.relative(resolvedRoot, dbPath).replaceAll(path9.sep, "/"),
     executedAt: new Date().toISOString(),
     tables: tableResults,
     qualityChecks,
@@ -4214,8 +4219,8 @@ function reconcileOdcsContractAgainstSqlite(projectRoot, contractPath, opts) {
   if (opts?.writeAudit !== false) {
     const safeId = contract.id.replace(/[^A-Za-z0-9_-]+/g, "-");
     const relAudit = `.sdd/audit/typed-reconcile-${safeId}.json`;
-    const fullAudit = path8.join(resolvedRoot, relAudit);
-    fs7.mkdirSync(path8.dirname(fullAudit), { recursive: true });
+    const fullAudit = path9.join(resolvedRoot, relAudit);
+    fs7.mkdirSync(path9.dirname(fullAudit), { recursive: true });
     fs7.writeFileSync(fullAudit, JSON.stringify(report, null, 2) + `
 `, "utf8");
     report.auditReportPath = relAudit;
@@ -4282,17 +4287,17 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
   const collect = (cur) => {
     const stat = fs8.lstatSync(cur);
     if (stat.isSymbolicLink()) {
-      throw new Error(`Symlink '${path9.basename(cur)}' is forbidden inside Hurl directory.`);
+      throw new Error(`Symlink '${path10.basename(cur)}' is forbidden inside Hurl directory.`);
     }
     if (stat.isFile()) {
       if (!cur.endsWith(".hurl")) {
-        throw new Error(`Hurl target '${path9.basename(cur)}' must be a directory or .hurl file.`);
+        throw new Error(`Hurl target '${path10.basename(cur)}' must be a directory or .hurl file.`);
       }
       hurlFiles.push(cur);
       return;
     }
     for (const e of fs8.readdirSync(cur, { withFileTypes: true })) {
-      const full = path9.join(cur, e.name);
+      const full = path10.join(cur, e.name);
       if (e.isSymbolicLink()) {
         throw new Error(`Symlink '${e.name}' is forbidden inside Hurl directory.`);
       }
@@ -4336,14 +4341,14 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
       if (redirectOptRe.test(trimmed)) {
         return {
           ok: false,
-          error: `${path9.basename(file)}: Hurl redirect following ('${redactQaText(trimmed, 80)}') is forbidden (redirects are not hop-validated by Hurl).`
+          error: `${path10.basename(file)}: Hurl redirect following ('${redactQaText(trimmed, 80)}') is forbidden (redirects are not hop-validated by Hurl).`
         };
       }
       const optMatch = trimmed.match(forbiddenOptRe);
       if (optMatch) {
         return {
           ok: false,
-          error: `${path9.basename(file)}: Hurl option '${optMatch[1].toLowerCase()}' is forbidden (can bypass host/network/file confinement).`
+          error: `${path10.basename(file)}: Hurl option '${optMatch[1].toLowerCase()}' is forbidden (can bypass host/network/file confinement).`
         };
       }
       const fileMatch = trimmed.match(fileBodyRe);
@@ -4352,7 +4357,7 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
         if (refPath.includes("..") || refPath.startsWith("/") || refPath.startsWith("~") || /^[A-Za-z]:/.test(refPath)) {
           return {
             ok: false,
-            error: `${path9.basename(file)}: Hurl file body reference '${redactQaText(refPath, 80)}' escapes local scope.`
+            error: `${path10.basename(file)}: Hurl file body reference '${redactQaText(refPath, 80)}' escapes local scope.`
           };
         }
       }
@@ -4368,7 +4373,7 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
         if (!STANDARD_HURL_HTTP_METHODS.has(method)) {
           return {
             ok: false,
-            error: `${path9.basename(file)}: non-standard HTTP method '${method}' is forbidden in Hurl requests.`
+            error: `${path10.basename(file)}: non-standard HTTP method '${method}' is forbidden in Hurl requests.`
           };
         }
         const methodCheck = validateQaHttpMethod(method, {
@@ -4376,12 +4381,12 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
           environment: policy.environment
         });
         if (!methodCheck.ok) {
-          return { ok: false, error: `${path9.basename(file)}: ${methodCheck.error}` };
+          return { ok: false, error: `${path10.basename(file)}: ${methodCheck.error}` };
         }
         if (rawTarget.includes("{{")) {
           return {
             ok: false,
-            error: `${path9.basename(file)}: dynamic Hurl template URL '${redactQaText(rawTarget, 80)}' cannot be statically verified against host allowlist.`
+            error: `${path10.basename(file)}: dynamic Hurl template URL '${redactQaText(rawTarget, 80)}' cannot be statically verified against host allowlist.`
           };
         }
         const urlCheck = validateQaTargetUrl(rawTarget, {
@@ -4389,7 +4394,7 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
           allowNonLocal: policy.allowNonLocal
         });
         if (!urlCheck.ok) {
-          return { ok: false, error: `${path9.basename(file)}: ${urlCheck.error}` };
+          return { ok: false, error: `${path10.basename(file)}: ${urlCheck.error}` };
         }
         continue;
       }
@@ -4398,7 +4403,7 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
         if (verbMatch && verbMatch[1] !== "HTTP") {
           return {
             ok: false,
-            error: `${path9.basename(file)}: non-standard or unverifiable Hurl request line ('${verbMatch[1]}') is forbidden.`
+            error: `${path10.basename(file)}: non-standard or unverifiable Hurl request line ('${verbMatch[1]}') is forbidden.`
           };
         }
       }
@@ -4527,7 +4532,7 @@ function validateDsnTargetHost(dsn, policy) {
   return { ok: true, hostname };
 }
 function defaultBinaryProbe(targetRoot) {
-  let realRoot = path9.resolve(targetRoot);
+  let realRoot = path10.resolve(targetRoot);
   try {
     realRoot = fs8.realpathSync(realRoot);
   } catch {}
@@ -4537,7 +4542,7 @@ function defaultBinaryProbe(targetRoot) {
       return null;
     try {
       const realFound = fs8.realpathSync(found);
-      if (realFound === realRoot || realFound.startsWith(realRoot + path9.sep)) {
+      if (realFound === realRoot || realFound.startsWith(realRoot + path10.sep)) {
         return null;
       }
     } catch {
@@ -4565,7 +4570,7 @@ function listFilesShallow(dir, predicate, maxDepth = 3) {
       if (entry.isDirectory()) {
         if (skipDirs.has(entry.name))
           continue;
-        walk(path9.join(cur, entry.name), rel, depth + 1);
+        walk(path10.join(cur, entry.name), rel, depth + 1);
       } else if (entry.isFile() && predicate(rel)) {
         results.push(rel);
       }
@@ -4575,11 +4580,11 @@ function listFilesShallow(dir, predicate, maxDepth = 3) {
   return results.sort();
 }
 function detectQaEnvironment(targetRoot, binaryProbe) {
-  const absRoot = path9.resolve(targetRoot);
+  const absRoot = path10.resolve(targetRoot);
   const probe = binaryProbe ?? defaultBinaryProbe(absRoot);
-  const isSddProject = fs8.existsSync(path9.join(absRoot, ".sdd/config.yaml"));
+  const isSddProject = fs8.existsSync(path10.join(absRoot, ".sdd/config.yaml"));
   const configCandidates = ["qa-target.yaml", "qa-target.yml", "qa-target.json", ".sdd/qa-target.yaml"];
-  const config = configCandidates.find((c) => fs8.existsSync(path9.join(absRoot, c)));
+  const config = configCandidates.find((c) => fs8.existsSync(path10.join(absRoot, c)));
   const requirements = listFilesShallow(absRoot, (rel) => {
     const lower = rel.toLowerCase();
     return lower === "prd.md" || lower === "requirements.md" || lower.startsWith("inputs/requirements") || /^\.sdd\/specs\/[^/]+\/spec\.md$/.test(rel);
@@ -4588,15 +4593,15 @@ function detectQaEnvironment(targetRoot, binaryProbe) {
   const odcs = listFilesShallow(absRoot, (rel) => /\.odcs\.ya?ml$/i.test(rel));
   const sqliteDbs = listFilesShallow(absRoot, (rel) => /\.(sqlite|sqlite3|db)$/i.test(rel));
   const duckdbDbs = listFilesShallow(absRoot, (rel) => /\.duckdb$/i.test(rel));
-  const playwrightConfigs = listFilesShallow(absRoot, (rel) => /^playwright\.config\.[cm]?[jt]s$/i.test(path9.basename(rel)));
-  const hurlDirs = listFilesShallow(absRoot, (rel) => /\.hurl$/i.test(rel)).map((f) => path9.dirname(f));
+  const playwrightConfigs = listFilesShallow(absRoot, (rel) => /^playwright\.config\.[cm]?[jt]s$/i.test(path10.basename(rel)));
+  const hurlDirs = listFilesShallow(absRoot, (rel) => /\.hurl$/i.test(rel)).map((f) => path10.dirname(f));
   const uniqueHurlDirs = [...new Set(hurlDirs)];
   const semanticModels = listFilesShallow(absRoot, (rel) => {
-    const base = path9.basename(rel).toLowerCase();
+    const base = path10.basename(rel).toLowerCase();
     return base === "model.bim" || base.endsWith(".tmdl") || /(^|\/)(semantic[_-]?models?|cortex[_-]?semantic|metrics)\.(ya?ml)$/i.test(rel) || /(^|\/)cubes\/[^/]+\.(ya?ml)$/i.test(rel);
   });
   const aiEvals = listFilesShallow(absRoot, (rel) => {
-    const base = path9.basename(rel).toLowerCase();
+    const base = path10.basename(rel).toLowerCase();
     return base === "promptfoo.yaml" || base === "promptfoo.yml" || /(^|\/)evals\/[^/]+\.jsonl$/i.test(rel);
   });
   const externalNames = [
@@ -4619,7 +4624,7 @@ function detectQaEnvironment(targetRoot, binaryProbe) {
     external[name] = found ? { installed: true, path: found } : { installed: false };
   }
   const surfacesAvailable = [];
-  if (playwrightConfigs.length > 0 || fs8.existsSync(path9.join(absRoot, "index.html")) || fs8.existsSync(path9.join(absRoot, "app/index.html"))) {
+  if (playwrightConfigs.length > 0 || fs8.existsSync(path10.join(absRoot, "index.html")) || fs8.existsSync(path10.join(absRoot, "app/index.html"))) {
     surfacesAvailable.push("ui");
   }
   if (openapi.length > 0 || uniqueHurlDirs.length > 0) {
@@ -4666,8 +4671,8 @@ function detectQaEnvironment(targetRoot, binaryProbe) {
   };
 }
 function loadQaTargetConfig(targetRoot, configPath) {
-  const absRoot = path9.resolve(targetRoot);
-  const candidate = configPath ? path9.resolve(absRoot, configPath) : ["qa-target.yaml", "qa-target.yml", "qa-target.json", ".sdd/qa-target.yaml"].map((c) => path9.join(absRoot, c)).find((p) => fs8.existsSync(p));
+  const absRoot = path10.resolve(targetRoot);
+  const candidate = configPath ? path10.resolve(absRoot, configPath) : ["qa-target.yaml", "qa-target.yml", "qa-target.json", ".sdd/qa-target.yaml"].map((c) => path10.join(absRoot, c)).find((p) => fs8.existsSync(p));
   if (!candidate)
     return {};
   if (!fs8.existsSync(candidate)) {
@@ -4771,7 +4776,7 @@ function extractOpenApiGetRoutes(openapiPath, maxBytes = MAX_OPENAPI_BYTES) {
     return [];
   const stat = fs8.statSync(openapiPath);
   if (!stat.isFile() || stat.size > maxBytes) {
-    throw new Error(`OpenAPI spec '${path9.basename(openapiPath)}' exceeds max allowed size (${maxBytes} bytes).`);
+    throw new Error(`OpenAPI spec '${path10.basename(openapiPath)}' exceeds max allowed size (${maxBytes} bytes).`);
   }
   const raw = fs8.readFileSync(openapiPath, "utf8");
   const doc = openapiPath.endsWith(".json") ? JSON.parse(raw) : Bun.YAML.parse(raw);
@@ -5010,7 +5015,7 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
         skipped: {
           surface: "data",
           adapter: "mcp",
-          reason: `MCP server '${serverName}' not found in '${path9.relative(targetRoot, mcpConfigPath) || ".mcp.json"}'.`
+          reason: `MCP server '${serverName}' not found in '${path10.relative(targetRoot, mcpConfigPath) || ".mcp.json"}'.`
         }
       };
     }
@@ -5047,7 +5052,7 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
   };
 }
 async function runBlackBoxQa(options) {
-  const absRoot = path9.resolve(options.targetRoot);
+  const absRoot = path10.resolve(options.targetRoot);
   const probe = options.binaryProbe ?? defaultBinaryProbe(absRoot);
   const detected = detectQaEnvironment(absRoot, probe);
   const fileCfg = options.configOverride ?? loadQaTargetConfig(absRoot, options.configPath);
@@ -5398,7 +5403,7 @@ async function runBlackBoxQa(options) {
                 repro: {
                   kind: "schemathesis",
                   url: baseCheck.url.toString(),
-                  summary: `schemathesis run '${path9.relative(absRoot, openapiFile)}' --url '${sanitizeQaUrl(baseCheck.url.toString())}' --method GET`
+                  summary: `schemathesis run '${path10.relative(absRoot, openapiFile)}' --url '${sanitizeQaUrl(baseCheck.url.toString())}' --method GET`
                 },
                 evidence: [redactQaText(out, 260)]
               }
@@ -5673,7 +5678,7 @@ async function runBlackBoxQa(options) {
             let cmd = [pwBin, "test", specConfined.absPath, "--reporter=line"];
             let runPendingDir;
             if (recordEvidence && resolvedReportRootAbs) {
-              runPendingDir = path9.join(resolvedReportRootAbs, "evidence", ".pending", `pw-run-${pwRunIdx}`);
+              runPendingDir = path10.join(resolvedReportRootAbs, "evidence", ".pending", `pw-run-${pwRunIdx}`);
               cmd = preparePlaywrightRecordingInvocation(pwBin, specConfined.absPath, runPendingDir, {
                 recordTrace,
                 recordVideo
@@ -5689,7 +5694,7 @@ async function runBlackBoxQa(options) {
             let proc;
             if (usePlaywrightSandbox) {
               const targetPort = uiBaseCheck.url.port ? Number(uiBaseCheck.url.port) : uiBaseCheck.url.protocol === "https:" ? 443 : 80;
-              const relSpec = path9.relative(absRoot, specConfined.absPath).replaceAll("\\", "/");
+              const relSpec = path10.relative(absRoot, specConfined.absPath).replaceAll("\\", "/");
               const containerSpec = `/work/${relSpec}`;
               const containerCmd = [
                 "npx",
@@ -5717,7 +5722,7 @@ async function runBlackBoxQa(options) {
                 allowDomains: options.allowNonLocal ? allowHosts : [],
                 commandArgs: containerCmd,
                 extraEnv: { ...qaBaseEnv, QA_BASE_URL: containerBaseUrl },
-                auditLogPath: resolvedReportRootAbs ? path9.join(resolvedReportRootAbs, "egress.jsonl") : undefined
+                auditLogPath: resolvedReportRootAbs ? path10.join(resolvedReportRootAbs, "egress.jsonl") : undefined
               });
               try {
                 proc = Bun.spawnSync(sbx.args, {
@@ -6046,7 +6051,7 @@ async function runBlackBoxQa(options) {
     } else if (playwrightPendingDirAbs && fs8.existsSync(playwrightPendingDirAbs)) {
       fs8.rmSync(playwrightPendingDirAbs, { recursive: true, force: true });
     }
-    const pendingRoot = path9.join(resolvedReportRootAbs, "evidence", ".pending");
+    const pendingRoot = path10.join(resolvedReportRootAbs, "evidence", ".pending");
     if (fs8.existsSync(pendingRoot)) {
       fs8.rmSync(pendingRoot, { recursive: true, force: true });
     }
@@ -6055,32 +6060,32 @@ async function runBlackBoxQa(options) {
   let mdPath;
   if (options.writeReports !== false) {
     const reportRootAbs = resolvedReportRootAbs;
-    const reportRootRel = path9.relative(absRoot, reportRootAbs) || ".";
+    const reportRootRel = path10.relative(absRoot, reportRootAbs) || ".";
     const confineToReportRoot = (candidate, label) => {
       const repoCheck = resolveConfinedRepoPath(absRoot, candidate, label);
       if (!repoCheck.ok) {
         throw new Error(repoCheck.error);
       }
-      if (repoCheck.absPath !== reportRootAbs && !repoCheck.absPath.startsWith(reportRootAbs + path9.sep)) {
+      if (repoCheck.absPath !== reportRootAbs && !repoCheck.absPath.startsWith(reportRootAbs + path10.sep)) {
         throw new Error(`Refused ${label} '${redactQaText(candidate, 100)}': config output path must stay inside report directory '${reportRootRel}' (cannot overwrite repository source/config files).`);
       }
       return repoCheck.absPath;
     };
     const effectiveOutDir = !options.outDir && fileCfg.output?.dir ? confineToReportRoot(fileCfg.output.dir, "output.dir") : reportRootAbs;
-    jsonPath = fileCfg.output?.json_path ? confineToReportRoot(fileCfg.output.json_path, "output.json_path") : confineToReportRoot(path9.join(effectiveOutDir, "qa-findings.json"), "output.json_path");
-    mdPath = fileCfg.output?.md_path ? confineToReportRoot(fileCfg.output.md_path, "output.md_path") : confineToReportRoot(path9.join(effectiveOutDir, "qa-findings.md"), "output.md_path");
+    jsonPath = fileCfg.output?.json_path ? confineToReportRoot(fileCfg.output.json_path, "output.json_path") : confineToReportRoot(path10.join(effectiveOutDir, "qa-findings.json"), "output.json_path");
+    mdPath = fileCfg.output?.md_path ? confineToReportRoot(fileCfg.output.md_path, "output.md_path") : confineToReportRoot(path10.join(effectiveOutDir, "qa-findings.md"), "output.md_path");
     fs8.mkdirSync(reportRootAbs, { recursive: true });
-    fs8.mkdirSync(path9.dirname(jsonPath), { recursive: true });
-    fs8.mkdirSync(path9.dirname(mdPath), { recursive: true });
+    fs8.mkdirSync(path10.dirname(jsonPath), { recursive: true });
+    fs8.mkdirSync(path10.dirname(mdPath), { recursive: true });
     const reportRootReal = fs8.realpathSync(reportRootAbs);
     for (const targetFile of [jsonPath, mdPath]) {
-      const parentReal = fs8.realpathSync(path9.dirname(targetFile));
-      if (parentReal !== reportRootReal && !parentReal.startsWith(reportRootReal + path9.sep)) {
+      const parentReal = fs8.realpathSync(path10.dirname(targetFile));
+      if (parentReal !== reportRootReal && !parentReal.startsWith(reportRootReal + path10.sep)) {
         throw new Error(`Refused report write: parent directory resolves outside report directory '${reportRootRel}'.`);
       }
       try {
         if (fs8.lstatSync(targetFile).isSymbolicLink()) {
-          throw new Error(`Refused report write: target '${path9.basename(targetFile)}' is a symlink.`);
+          throw new Error(`Refused report write: target '${path10.basename(targetFile)}' is a symlink.`);
         }
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("Refused report write:"))
@@ -6176,7 +6181,7 @@ function parseQaArgs(argv) {
   return { positionals, flags, errors };
 }
 async function runQaCli(argv, opts = {}) {
-  const rawCwd = opts.cwd ? path10.resolve(opts.cwd) : process.cwd();
+  const rawCwd = opts.cwd ? path11.resolve(opts.cwd) : process.cwd();
   const programLabel = opts.programLabel ?? "bun scripts/qa.js";
   const { positionals, flags, errors: parseErrors } = parseQaArgs(argv);
   if (parseErrors.length > 0) {
@@ -6186,13 +6191,13 @@ async function runQaCli(argv, opts = {}) {
   }
   const qaAction = positionals[0] ?? "detect";
   const rootFlag = typeof flags.root === "string" ? flags.root : undefined;
-  const qaRoot = rootFlag ? path10.resolve(rawCwd, rootFlag) : rawCwd;
+  const qaRoot = rootFlag ? path11.resolve(rawCwd, rootFlag) : rawCwd;
   if (flags.help === true || qaAction === "help" || qaAction === "-h") {
     console.log(`Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--record-video --env <local|disposable>] [--record-trace --env <local|disposable>] [--sandbox <host|docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <img@sha256:...>] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`);
     return 0;
   }
   if (qaAction === "self-test") {
-    const tmpDir = fs9.mkdtempSync(path10.join(os2.tmpdir(), "black-box-qa-selftest-"));
+    const tmpDir = fs9.mkdtempSync(path11.join(os2.tmpdir(), "black-box-qa-selftest-"));
     let srv = null;
     const checks = [];
     const record = (name, ok, detail) => checks.push({ name, ok, detail });
@@ -6201,11 +6206,11 @@ async function runQaCli(argv, opts = {}) {
       record("guardrail:readonly-sql", validateReadOnlySql("SELECT 1").ok && !validateReadOnlySql("DELETE FROM orders").ok);
       record("guardrail:strict-booleans", parseStrictBooleanFlag("allow-mutations", "false").ok && parseStrictBooleanFlag("allow-mutations", "false").value === false && !parseStrictBooleanFlag("allow-mutations", "maybe").ok);
       record("guardrail:path-confinement", !resolveConfinedRepoPath(tmpDir, "../escape.json", "output.json_path").ok);
-      const dbPath = path10.join(tmpDir, "demo.sqlite");
+      const dbPath = path11.join(tmpDir, "demo.sqlite");
       const db = new Database3(dbPath);
       db.exec(`CREATE TABLE mart_orders (order_id TEXT, amount REAL); INSERT INTO mart_orders VALUES ('O-1', -10.0);`);
       db.close();
-      fs9.writeFileSync(path10.join(tmpDir, "semantic.yaml"), `table: mart_orders
+      fs9.writeFileSync(path11.join(tmpDir, "semantic.yaml"), `table: mart_orders
 metrics:
   - name: net_rev
     expression: "SUM(amount)"
@@ -6214,7 +6219,7 @@ dimensions:
     table: mart_orders
     column: no_such_col
 `, "utf8");
-      fs9.writeFileSync(path10.join(tmpDir, "ai-captured.jsonl"), [
+      fs9.writeFileSync(path11.join(tmpDir, "ai-captured.jsonl"), [
         JSON.stringify({ id: "a1", response: { answer: "Revenue is 100", citations: ["mart_orders"] } }),
         JSON.stringify({ id: "a2", response: { answer: "No citation here" } })
       ].join(`
@@ -6284,7 +6289,7 @@ dimensions:
       record("repro:verified-and-flaky-separated", r.findings.some((f) => f.target.includes("/broken") && f.status === "verified") && r.findings.some((f) => f.target.includes("/flaky") && f.status === "flaky"));
       const rawJson = qaRes.jsonPath ? fs9.readFileSync(qaRes.jsonPath, "utf8") : "";
       record("redaction:secrets-and-pii-scrubbed", Boolean(rawJson) && !rawJson.includes(syntheticToken) && !rawJson.includes("ops@example-corp.com") && rawJson.includes("[REDACTED:"));
-      const siblingMcp = opts.mcpScriptPath ?? path10.resolve(import.meta.dir, "qa-findings-mcp.js");
+      const siblingMcp = opts.mcpScriptPath ?? path11.resolve(import.meta.dir, "qa-findings-mcp.js");
       if (qaRes.jsonPath && fs9.existsSync(siblingMcp)) {
         const spec = { command: process.execPath, args: [siblingMcp, "--report", qaRes.jsonPath], cwd: tmpDir };
         const tools = listMcpToolsSync(spec);
@@ -6331,8 +6336,8 @@ dimensions:
     return 0;
   }
   if (qaAction === "mcp") {
-    const reportPath = typeof flags.report === "string" ? path10.resolve(qaRoot, flags.report) : fs9.existsSync(path10.join(qaRoot, ".sdd/audit/qa/qa-findings.json")) ? path10.join(qaRoot, ".sdd/audit/qa/qa-findings.json") : path10.join(qaRoot, ".qa-reports/qa-findings.json");
-    const defaultSiblingMcp = path10.resolve(import.meta.dir, "qa-findings-mcp.js");
+    const reportPath = typeof flags.report === "string" ? path11.resolve(qaRoot, flags.report) : fs9.existsSync(path11.join(qaRoot, ".sdd/audit/qa/qa-findings.json")) ? path11.join(qaRoot, ".sdd/audit/qa/qa-findings.json") : path11.join(qaRoot, ".qa-reports/qa-findings.json");
+    const defaultSiblingMcp = path11.resolve(import.meta.dir, "qa-findings-mcp.js");
     const mcpScript = opts.mcpScriptPath ?? defaultSiblingMcp;
     if (!fs9.existsSync(mcpScript)) {
       console.error(`QA findings MCP script not found at '${mcpScript}'.`);

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { mcpServerCommand } from "./framework.ts";
 import type { ContextGraphConfig, ContextGraphProviderId } from "./types.ts";
 
 export interface GraphNode {
@@ -51,8 +52,6 @@ export interface ResolvedContextGraphProvider {
   mcpArgs: string[];
 }
 
-const DEFAULT_BUILTIN_MCP_SCRIPT = path.resolve(import.meta.dir, "../scripts/mcp/context-graph-mcp.ts");
-
 function commandExists(bin: string): boolean {
   const proc = Bun.spawnSync(["which", bin], { stdout: "pipe", stderr: "pipe" });
   return proc.exitCode === 0;
@@ -76,14 +75,15 @@ export function resolveEffectiveGraphProvider(
   const fallbackAllowed = config.fallback_to_builtin !== false;
   const deterministic = Boolean(options?.deterministic);
 
+  const builtinServer = mcpServerCommand(rootDir, "context-graph");
   const builtinEntry = (fallbackUsed: boolean, fallbackReason?: string): ResolvedContextGraphProvider => ({
     configured: config.provider,
     effective: "builtin",
     fallbackUsed,
     fallbackReason,
     mcpServerName: "sdd_context_graph",
-    mcpCommand: "bun",
-    mcpArgs: [path.relative(rootDir, DEFAULT_BUILTIN_MCP_SCRIPT) || DEFAULT_BUILTIN_MCP_SCRIPT, "--root", "."],
+    mcpCommand: builtinServer.command,
+    mcpArgs: [...builtinServer.args, "--root", "."],
   });
 
   if (config.provider === "builtin") {

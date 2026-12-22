@@ -11,7 +11,7 @@
   async function postControl(path, payload) {
     const token = getControlToken();
     if (!token) {
-      throw new Error("Control capability token unavailable (reopen the terminal bootstrap URL started with `bun run ui -- --control`).");
+      throw new Error("Control capability token unavailable (restart the UI with `--control` and open the URL it prints).");
     }
     const res = await fetch(path, {
       method: "POST",
@@ -44,7 +44,7 @@
       el("span", {
         text: isControl
           ? "Actions use memory-only X-SDD-CSRF capability, exact bound Origin/Host, compare-and-swap SHA gate approvals, and audit logging to .sdd/audit/ui-actions.jsonl."
-          : "Start with `bun run ui -- --control` (and open the printed one-time bootstrap URL) to enable interactive Gate approvals and Run controls.",
+          : "Restart the UI with `--control` (and open the printed one-time bootstrap URL) to enable interactive Gate approvals and Run controls.",
       }),
     ]);
     panel.appendChild(banner);

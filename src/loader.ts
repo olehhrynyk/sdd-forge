@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { FRAMEWORK_ROOT, frameworkRef, isFrameworkRef, resolveConfiguredPath, toProjectResources } from "./framework.ts";
 import type {
   CompanionFile,
   DomainPackManifest,
@@ -186,7 +187,7 @@ export interface ResolvedProjectRoot {
  * Resolves the active SDD project root in strict priority order:
  *   1. Explicit `--root <dir>` CLI flag
  *   2. `SDD_ROOT` environment variable
- *   3. `.sdd/workspace.yaml#active_project` in `cwd`
+ *   3. The nearest folder, from `cwd` upwards, holding `.sdd/workspace.yaml#active_project` or `.sdd/config.yaml`
  *   4. `cwd` fallback
  */
 export function resolveActiveProjectRoot(options?: {
@@ -202,22 +203,21 @@ export function resolveActiveProjectRoot(options?: {
   if (envVal && envVal.trim()) {
     return { rootDir: path.resolve(baseCwd, envVal), source: "env" };
   }
-  const wsPath = path.join(baseCwd, WORKSPACE_REL_PATH);
-  if (fs.existsSync(wsPath)) {
-    try {
-      const ws = readYamlFile<{ active_project?: string }>(wsPath);
-      if (ws?.active_project && typeof ws.active_project === "string" && ws.active_project.trim()) {
-        return {
-          rootDir: path.resolve(baseCwd, ws.active_project.trim()),
-          source: "workspace",
-          workspaceFile: wsPath,
-        };
+  for (let dir = baseCwd; ; dir = path.dirname(dir)) {
+    const wsPath = path.join(dir, WORKSPACE_REL_PATH);
+    if (fs.existsSync(wsPath)) {
+      try {
+        const ws = readYamlFile<{ active_project?: string }>(wsPath);
+        if (ws?.active_project && typeof ws.active_project === "string" && ws.active_project.trim()) {
+          return { rootDir: path.resolve(dir, ws.active_project.trim()), source: "workspace", workspaceFile: wsPath };
+        }
+      } catch {
+        // Ignore malformed workspace file and keep looking
       }
-    } catch {
-      // Ignore malformed workspace file and fall back to cwd
     }
+    if (fs.existsSync(path.join(dir, ".sdd/config.yaml"))) return { rootDir: dir, source: "cwd" };
+    if (path.dirname(dir) === dir) return { rootDir: baseCwd, source: "cwd" };
   }
-  return { rootDir: baseCwd, source: "cwd" };
 }
 
 export function setActiveProject(
@@ -330,7 +330,6 @@ export function scaffoldDataProduct(
   const title = options.title ?? `${options.domain} / ${options.name}`;
   const tableName = `mart_${options.name.replaceAll("-", "_")}`;
   const odcsRel = `contracts/odcs/${options.name}.odcs.yaml`;
-  const now = new Date().toISOString();
 
   fs.mkdirSync(path.join(targetDir, `.sdd/specs/${options.name}`), { recursive: true });
   fs.mkdirSync(path.join(targetDir, "contracts/odcs"), { recursive: true });
@@ -423,17 +422,9 @@ adapters:
       - "github-speckit"
       - "kiro"
 
+# Models come from factory.preset. To pin one, see "Choosing models" in docs/guides/drivers-auth-and-budgets.md.
 model_policy:
   default_tier: "balanced"
-  roles:
-    explainer: { tier: "balanced", effort: "medium" }
-    interviewer: { tier: "reasoning", effort: "high" }
-    spec_author: { tier: "reasoning", effort: "high" }
-    planner: { tier: "reasoning", effort: "high" }
-    implementer: { tier: "balanced", effort: "medium" }
-    reviewer_standards: { tier: "balanced", effort: "high" }
-    reviewer_spec: { tier: "reasoning", effort: "high" }
-    adversarial_critic: { tier: "panel", effort: "xhigh" }
 `,
     "utf8",
   );
@@ -441,44 +432,19 @@ model_policy:
   fs.writeFileSync(
     path.join(targetDir, ".sdd/context.yaml"),
     Bun.YAML.stringify(
-      {
-        schema_version: "0.1.0",
-        initiative: {
+      newContext(
+        { governance: { profile: "strict" } },
+        {
           id: options.name,
           title,
-          change_tier: "initial",
-          active_module: options.name,
-          capability_map_path: null,
+          artifacts: {
+            spec_path: `.sdd/specs/${options.name}/spec.md`,
+            design_path: `.sdd/specs/${options.name}/design.md`,
+            tasks_path: `.sdd/specs/${options.name}/tasks.md`,
+            audit_trail_path: `.sdd/audit/${options.name}.tsv`,
+          },
         },
-        stage: { current: "discovery", status: "in_progress", updated_at: now },
-        artifacts: {
-          scan_results: [],
-          spec_path: `.sdd/specs/${options.name}/spec.md`,
-          design_path: `.sdd/specs/${options.name}/design.md`,
-          tasks_path: `.sdd/specs/${options.name}/tasks.md`,
-          audit_trail_path: `.sdd/audit/${options.name}.tsv`,
-        },
-        discovery: { entities: [], seams: [], risks: [], open_questions: [] },
-        decisions: [],
-        spec_versions: [],
-        gates: {
-          gate_0_capability_map: { mode: "human", status: "skipped", escalated_by: null, approvers: [] },
-          gate_2_requirements: { mode: "human", status: "pending", escalated_by: null, approvers: [] },
-          gate_3_spec: { mode: "human", status: "pending", escalated_by: null, approvers: [] },
-          gate_4_plan: { mode: "human", status: "pending", escalated_by: null, approvers: [] },
-          gate_5_review: { mode: "human", status: "pending", escalated_by: null, approvers: [] },
-          gate_6_promote: { mode: "human", status: "pending", escalated_by: null, approvers: [] },
-        },
-        checks: {
-          explainer: { status: "not_run", ran_at: null, failures: [] },
-          interviewer: { status: "not_run", ran_at: null, failures: [] },
-          spec: { status: "not_run", ran_at: null, failures: [] },
-          planner: { status: "not_run", ran_at: null, failures: [] },
-          code: { status: "not_run", ran_at: null, failures: [] },
-        },
-        tasks: [],
-        issues: [],
-      },
+      ),
       null,
       2,
     ),
@@ -715,14 +681,29 @@ slaProperties:
   };
 }
 
+/** Ids name folders and branches: `DATA-42` becomes `data-42`, `ABC 7` becomes `abc-7`. */
+export function normalizeInitiativeId(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s#:]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/** Keeps a ticket key readable where people and issue trackers look for it: `DATA-42: Round totals`. */
+export function titleWithTicket(rawId: string, title: string): string {
+  const key = rawId.trim();
+  const isTicketKey = /^[A-Z][A-Z0-9_]*-\d+$/.test(key);
+  return isTicketKey && !title.toUpperCase().includes(key) ? `${key}: ${title}` : title;
+}
+
 export function resolveContextRelPath(initiativeId?: string): string {
   if (!initiativeId) return ".sdd/context.yaml";
-  if (!INITIATIVE_ID_RE.test(initiativeId)) {
-    throw new Error(
-      `Invalid initiative ID '${initiativeId}'. Must match /^[a-z0-9][a-z0-9-_]*$/ (lowercase alphanumeric, hyphen, underscore).`,
-    );
+  const id = normalizeInitiativeId(initiativeId);
+  if (!INITIATIVE_ID_RE.test(id)) {
+    throw new Error(`Invalid initiative id '${initiativeId}'. Use letters, digits and hyphens, for example DATA-42.`);
   }
-  return `.sdd/initiatives/${initiativeId}/context.yaml`;
+  return `.sdd/initiatives/${id}/context.yaml`;
 }
 
 export function listInitiatives(rootDir: string): Array<{
@@ -732,6 +713,7 @@ export function listInitiatives(rootDir: string): Array<{
   sharded: boolean;
   stage: string;
   status: string;
+  changeTier: string;
 }> {
   const resolvedRoot = path.resolve(rootDir);
   const results: Array<{
@@ -741,6 +723,7 @@ export function listInitiatives(rootDir: string): Array<{
     sharded: boolean;
     stage: string;
     status: string;
+    changeTier: string;
   }> = [];
 
   const defaultCtxPath = path.join(resolvedRoot, ".sdd/context.yaml");
@@ -753,6 +736,7 @@ export function listInitiatives(rootDir: string): Array<{
       sharded: false,
       stage: ctx.stage?.current ?? "unknown",
       status: ctx.stage?.status ?? "unknown",
+      changeTier: ctx.initiative?.change_tier ?? "initial",
     });
   }
 
@@ -771,6 +755,7 @@ export function listInitiatives(rootDir: string): Array<{
         sharded: true,
         stage: ctx.stage?.current ?? "unknown",
         status: ctx.stage?.status ?? "unknown",
+        changeTier: ctx.initiative?.change_tier ?? "initial",
       });
     }
   }
@@ -778,24 +763,13 @@ export function listInitiatives(rootDir: string): Array<{
   return results;
 }
 
-export function initInitiative(
-  rootDir: string,
-  options: { id: string; title: string; changeTier?: SddContext["initiative"]["change_tier"] },
-): { contextPath: string; specPath: string; designPath: string; tasksPath: string; auditPath: string } {
-  const resolvedRoot = path.resolve(rootDir);
-  const contextPath = resolveContextRelPath(options.id);
-  const baseRel = `.sdd/initiatives/${options.id}`;
-  const specPath = `${baseRel}/spec.md`;
-  const designPath = `${baseRel}/design.md`;
-  const tasksPath = `${baseRel}/tasks.md`;
-  const auditPath = `.sdd/audit/${options.id}.tsv`;
+type ChangeTier = SddContext["initiative"]["change_tier"];
 
-  const fullCtx = path.join(resolvedRoot, contextPath);
-  if (fs.existsSync(fullCtx)) {
-    throw new Error(`Initiative '${options.id}' already exists at ${contextPath}`);
-  }
-
-  const now = new Date().toISOString();
+/** A context nobody has worked on yet. `config` decides which gates need a person. */
+export function newContext(
+  config: Pick<SddConfig, "governance" | "factory">,
+  options: { id: string; title: string; changeTier?: ChangeTier; artifacts: NonNullable<SddContext["artifacts"]> },
+): SddContext {
   const ctx: SddContext = {
     schema_version: "0.1.0",
     initiative: {
@@ -805,47 +779,59 @@ export function initInitiative(
       active_module: options.id,
       capability_map_path: null,
     },
-    stage: {
-      current: "discovery",
-      status: "in_progress",
-      updated_at: now,
-    },
-    artifacts: {
-      scan_results: [],
-      spec_path: specPath,
-      design_path: designPath,
-      tasks_path: tasksPath,
-      audit_trail_path: auditPath,
-    },
+    stage: { current: "discovery", status: "not_started", updated_at: new Date().toISOString() },
+    artifacts: { scan_results: [], ...options.artifacts },
     discovery: { entities: [], seams: [], risks: [], open_questions: [] },
     decisions: [],
     spec_versions: [],
-    gates: {
-      gate_0_capability_map: { mode: "human", status: "skipped", escalated_by: null, approvers: [] },
-      gate_2_requirements: { mode: "human", status: "pending", escalated_by: null, approvers: [] },
-      gate_3_spec: { mode: "human", status: "pending", escalated_by: null, approvers: [] },
-      gate_4_plan: { mode: "human", status: "pending", escalated_by: null, approvers: [] },
-      gate_5_review: { mode: "human", status: "pending", escalated_by: null, approvers: [] },
-      gate_6_promote: { mode: "human", status: "pending", escalated_by: null, approvers: [] },
-    },
-    checks: {
-      explainer: { status: "not_run", ran_at: null, failures: [] },
-      interviewer: { status: "not_run", ran_at: null, failures: [] },
-      spec: { status: "not_run", ran_at: null, failures: [] },
-      planner: { status: "not_run", ran_at: null, failures: [] },
-      code: { status: "not_run", ran_at: null, failures: [] },
-    },
+    gates: {},
+    checks: Object.fromEntries(
+      ["explainer", "interviewer", "spec", "planner", "code"].map((id) => [id, { status: "not_run", ran_at: null, failures: [] }]),
+    ),
     tasks: [],
     issues: [],
   };
+  for (const [gateId, { mode }] of Object.entries(resolveEffectiveGates(config, ctx, []))) {
+    // Writing Gate 1 switches it on, which is only wanted together with phase reviews
+    if (gateId === "gate_1_discovery" && !config.factory?.review_every_phase) continue;
+    const status = mode === "disabled" || gateId === "gate_0_capability_map" ? "skipped" : "pending";
+    ctx.gates[gateId] = { mode, status, escalated_by: null, approvers: [] };
+  }
+  return ctx;
+}
 
+export function initInitiative(
+  rootDir: string,
+  options: { id: string; title: string; changeTier?: ChangeTier },
+): { id: string; contextPath: string; specPath: string; designPath: string; tasksPath: string; auditPath: string } {
+  const resolvedRoot = path.resolve(rootDir);
+  const contextPath = resolveContextRelPath(options.id);
+  const id = normalizeInitiativeId(options.id);
+  const title = titleWithTicket(options.id, options.title);
+  const baseRel = `.sdd/initiatives/${id}`;
+  const specPath = `${baseRel}/spec.md`;
+  const designPath = `${baseRel}/design.md`;
+  const tasksPath = `${baseRel}/tasks.md`;
+  const auditPath = `.sdd/audit/${id}.tsv`;
+
+  const fullCtx = path.join(resolvedRoot, contextPath);
+  if (fs.existsSync(fullCtx)) {
+    throw new Error(`Initiative '${id}' already exists at ${contextPath}`);
+  }
+
+  const ctx = newContext(readYamlFile<SddConfig>(path.join(resolvedRoot, ".sdd/config.yaml")), {
+    id,
+    title,
+    changeTier: options.changeTier,
+    artifacts: { spec_path: specPath, design_path: designPath, tasks_path: tasksPath, audit_trail_path: auditPath },
+  });
   fs.mkdirSync(path.join(resolvedRoot, baseRel), { recursive: true });
   fs.writeFileSync(fullCtx, Bun.YAML.stringify(ctx, null, 2), "utf8");
-  fs.writeFileSync(path.join(resolvedRoot, specPath), `# Specification: ${options.title}\n\n## Assumptions\n`, "utf8");
-  fs.writeFileSync(path.join(resolvedRoot, designPath), `# Design: ${options.title}\n\n## Public Testing Seams\n`, "utf8");
-  fs.writeFileSync(path.join(resolvedRoot, tasksPath), `# Tasks: ${options.title}\n`, "utf8");
+  fs.writeFileSync(path.join(resolvedRoot, specPath), `# Specification: ${title}\n\n## Assumptions\n`, "utf8");
+  fs.writeFileSync(path.join(resolvedRoot, designPath), `# Design: ${title}\n\n## Public Testing Seams\n`, "utf8");
+  fs.writeFileSync(path.join(resolvedRoot, tasksPath), `# Tasks: ${title}\n`, "utf8");
 
-  return { contextPath, specPath, designPath, tasksPath, auditPath };
+  return { id, contextPath, specPath, designPath, tasksPath, auditPath };
 }
 
 export function loadProject(rootDir: string, options?: { initiativeId?: string }): LoadedProject {
@@ -861,14 +847,32 @@ export function loadProject(rootDir: string, options?: { initiativeId?: string }
   const tasksMd = readOptionalText(context.artifacts?.tasks_path, resolvedRoot);
 
   // Load enabled domain packs
+  const usesInstalledFramework = [
+    ...(config.domain_packs ?? []).map((p) => p.path),
+    ...(config.adapters.runtimes ?? []).map((r) => r.adapter_spec ?? ""),
+    config.adapters.spec_engine.adapter_spec ?? "",
+  ].some(isFrameworkRef);
   const activePacks: DomainPackManifest[] = [];
+  const packSkillDirs = new Map<string, string>();
   for (const packCfg of config.domain_packs ?? []) {
     if (packCfg.enabled === false) continue;
-    const manifestPath = path.resolve(resolvedRoot, packCfg.path);
-    const parsed = readYamlFile<Omit<DomainPackManifest, "packDir">>(manifestPath);
+    const manifestPath = resolveConfiguredPath(resolvedRoot, packCfg.path);
+    if (!fs.existsSync(manifestPath)) {
+      throw new Error(
+        `Domain pack '${packCfg.id}' not found at '${packCfg.path}' (.sdd/config.yaml). Packs that ship with SDD Forge are written as '${frameworkRef(`skills/packs/${packCfg.id}/pack.yaml`)}'.`,
+      );
+    }
+    const rawPack = fs.readFileSync(manifestPath, "utf8");
+    const parsed = Bun.YAML.parse(
+      usesInstalledFramework ? toProjectResources(rawPack) : rawPack,
+    ) as Omit<DomainPackManifest, "packDir">;
+    const packDir = path.dirname(manifestPath);
+    packSkillDirs.set(parsed.id, path.join(packDir, "skills"));
     activePacks.push({
       ...parsed,
-      packDir: path.relative(resolvedRoot, path.dirname(manifestPath)).replaceAll(path.sep, "/"),
+      packDir: isFrameworkRef(packCfg.path)
+        ? `.sdd/packs/${packCfg.id}`
+        : path.relative(resolvedRoot, packDir).replaceAll(path.sep, "/"),
     });
   }
 
@@ -879,7 +883,7 @@ export function loadProject(rootDir: string, options?: { initiativeId?: string }
     const skillsCfg = readYamlFile<{ skill_roots?: string[] }>(skillsYamlPath);
     const coreRoot = (skillsCfg.skill_roots ?? []).find((r) => r.endsWith("skills/core") || r.endsWith("/core"));
     if (coreRoot) {
-      coreSkillsDir = path.resolve(resolvedRoot, coreRoot);
+      coreSkillsDir = resolveConfiguredPath(resolvedRoot, coreRoot);
     }
   }
 
@@ -889,7 +893,7 @@ export function loadProject(rootDir: string, options?: { initiativeId?: string }
   ];
   for (const pack of activePacks) {
     skills.push(
-      ...collectSkillsInDir(path.resolve(resolvedRoot, pack.packDir, "skills"), resolvedRoot, pack.id),
+      ...collectSkillsInDir(packSkillDirs.get(pack.id)!, resolvedRoot, pack.id),
     );
   }
 
@@ -897,7 +901,7 @@ export function loadProject(rootDir: string, options?: { initiativeId?: string }
   const upstreamSources: UpstreamAssetInfo[] = [];
   const claimedSkillNames = new Set(skills.map((s) => s.name));
   const claimedAgentFiles = new Set<string>();
-  const upstreamLoc = resolveUpstreamManifestLocation(resolvedRoot);
+  const upstreamLoc = resolveUpstreamManifestLocation(usesInstalledFramework ? FRAMEWORK_ROOT : resolvedRoot);
   if (upstreamLoc) {
     const manifest = readYamlFile<UpstreamManifest>(upstreamLoc.manifestPath);
     const destRoot = path.join(upstreamLoc.manifestBaseDir, manifest.destination_root);
@@ -977,7 +981,7 @@ export function loadProject(rootDir: string, options?: { initiativeId?: string }
   for (const rt of config.adapters.runtimes ?? []) {
     if (rt.enabled === false) continue;
     const specRel = rt.adapter_spec ?? `adapters/runtimes/${rt.id}.yaml`;
-    const full = path.resolve(resolvedRoot, specRel);
+    const full = resolveConfiguredPath(resolvedRoot, specRel);
     if (fs.existsSync(full)) {
       runtimeAdapters.push(readYamlFile<RuntimeAdapterSpec>(full));
     }
@@ -994,14 +998,15 @@ export function loadProject(rootDir: string, options?: { initiativeId?: string }
     const specRel =
       engineId === config.adapters.spec_engine.id && config.adapters.spec_engine.adapter_spec
         ? config.adapters.spec_engine.adapter_spec
-        : `adapters/spec-engines/${engineId}.yaml`;
-    const full = path.resolve(resolvedRoot, specRel);
+        : `${usesInstalledFramework ? frameworkRef("") : ""}adapters/spec-engines/${engineId}.yaml`;
+    const full = resolveConfiguredPath(resolvedRoot, specRel);
     if (fs.existsSync(full)) {
       specEngineAdapters.set(engineId, readYamlFile<SpecEngineAdapterSpec>(full));
     }
   }
 
   return {
+    usesInstalledFramework,
     rootDir: resolvedRoot,
     contextPath,
     initiativeId: options?.initiativeId,
@@ -1081,45 +1086,48 @@ export function computeTaskWaves(tasks: SddTask[]): {
   return { valid: true, waves, errors: [] };
 }
 
+const PROFILE_GATE_MODES: Record<string, Record<string, "human" | "auto">> = {
+  strict: {
+    gate_0_capability_map: "human",
+    gate_1_discovery: "human",
+    gate_2_requirements: "human",
+    gate_3_spec: "human",
+    gate_4_plan: "human",
+    gate_5_review: "human",
+    gate_6_promote: "human",
+  },
+  balanced: {
+    gate_0_capability_map: "human",
+    gate_1_discovery: "auto",
+    gate_2_requirements: "auto",
+    gate_3_spec: "human",
+    gate_4_plan: "auto",
+    gate_5_review: "human",
+    gate_6_promote: "human",
+  },
+  fast: {
+    gate_0_capability_map: "auto",
+    gate_1_discovery: "auto",
+    gate_2_requirements: "auto",
+    gate_3_spec: "auto",
+    gate_4_plan: "auto",
+    gate_5_review: "auto",
+    gate_6_promote: "auto",
+  },
+};
+
+/** A small fix has no capability map, requirements, spec or plan stage for a person to approve. */
+const GATES_WITHOUT_A_STAGE_IN_A_FIX = ["gate_0_capability_map", "gate_1_discovery", "gate_2_requirements", "gate_3_spec", "gate_4_plan"];
+
 /**
  * Evaluates governance profile defaults + Domain Pack escalation rules against live context signals.
  */
 export function resolveEffectiveGates(
-  config: SddConfig,
+  config: Pick<SddConfig, "governance">,
   context: SddContext,
   activePacks: DomainPackManifest[],
 ): Record<string, { mode: "human" | "auto" | "disabled"; escalatedBy: string[]; requiredApprovers: string[] }> {
-  const profileDefaults: Record<string, Record<string, "human" | "auto">> = {
-    strict: {
-      gate_0_capability_map: "human",
-      gate_1_discovery: "human",
-      gate_2_requirements: "human",
-      gate_3_spec: "human",
-      gate_4_plan: "human",
-      gate_5_review: "human",
-      gate_6_promote: "human",
-    },
-    balanced: {
-      gate_0_capability_map: "human",
-      gate_1_discovery: "auto",
-      gate_2_requirements: "auto",
-      gate_3_spec: "human",
-      gate_4_plan: "auto",
-      gate_5_review: "human",
-      gate_6_promote: "human",
-    },
-    fast: {
-      gate_0_capability_map: "auto",
-      gate_1_discovery: "auto",
-      gate_2_requirements: "auto",
-      gate_3_spec: "auto",
-      gate_4_plan: "auto",
-      gate_5_review: "auto",
-      gate_6_promote: "auto",
-    },
-  };
-
-  const base = profileDefaults[config.governance.profile] ?? profileDefaults.balanced;
+  const base = PROFILE_GATE_MODES[config.governance.profile] ?? PROFILE_GATE_MODES.balanced;
   const overrides = config.governance.gate_overrides ?? {};
 
   const piiCount = (context.discovery?.entities ?? []).reduce((sum, e) => {
@@ -1172,6 +1180,19 @@ export function resolveEffectiveGates(
         result[esc.gate] = entry;
       }
     }
+  }
+
+  if (context.initiative.change_tier === "fix") {
+    for (const gateId of GATES_WITHOUT_A_STAGE_IN_A_FIX) {
+      result[gateId] = { mode: "disabled", escalatedBy: [], requiredApprovers: [] };
+    }
+  }
+  if (context.initiative.needs_person) {
+    result.gate_6_promote = {
+      mode: "human",
+      escalatedBy: [...(result.gate_6_promote?.escalatedBy ?? []), context.initiative.needs_person],
+      requiredApprovers: result.gate_6_promote?.requiredApprovers ?? [],
+    };
   }
 
   return result;

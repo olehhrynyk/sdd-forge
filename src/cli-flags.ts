@@ -1,0 +1,103 @@
+/**
+ * Rejects flags the CLI does not read, so a typo never silently falls back to a default.
+ * Commands listed in `COMMAND_FLAGS` are checked exactly; the rest against every flag the CLI reads anywhere.
+ */
+interface CommandFlags {
+  /** Flags that need a value. */
+  value: string[];
+  /** Flags that work with or without a value, or never take one. */
+  toggle: string[];
+}
+
+const COMMAND_FLAGS: Record<string, CommandFlags> = {
+  onboard: {
+    value: [
+      "from", "domain", "name", "target", "title", "type", "profile", "packs", "runtimes", "spec-engine", "factory",
+      "driver", "reviewer-driver", "rung", "vcs", "preset", "context-graph", "requirements", "goal",
+    ],
+    toggle: ["init-template", "install-hook", "use", "force", "skill-scout", "self-improve", "dry-run", "replace-existing", "yes"],
+  },
+  compile: {
+    value: ["root", "initiative", "runtimes", "spec-engines", "factory", "factory-runner"],
+    toggle: ["check", "dry-run", "replace-existing"],
+  },
+  fix: {
+    value: [
+      "id", "root", "driver", "implementer-driver", "reviewer-driver", "verifier-driver", "model", "preset", "rung", "base",
+      "vcs", "vcs-transport", "actor", "max-cost", "max-cost-usd", "max-tokens", "timeout", "silence-timeout", "sandbox",
+      "sandbox-runtime",
+    ],
+    toggle: ["no-run", "done", "approve", "yes", "auto-approve", "force", "preflight", "dag"],
+  },
+  stack: {
+    value: ["root", "runtimes", "spec-engines", "factory", "factory-runner", "context-graph", "packs"],
+    toggle: ["all", "replace-existing"],
+  },
+};
+
+/** Every flag read by `src/cli.ts` (kept complete by tests/cli-flags.test.ts). */
+export const ALL_FLAGS = new Set<string>([
+  "ablate", "actor", "all", "all-pending", "all-skills", "allow-actions", "allow-guardrail-edit", "allow-unknown",
+  "answerer-driver", "answers-json", "apply", "approve", "auto-approve", "autonomous", "base", "cache-dir",
+  "catalog", "check", "context-graph", "contract", "control", "critique", "dag", "dag-out", "db", "domain", "done",
+  "driver", "dry-run", "emit-constraints", "emit-plan", "engine", "export", "factory", "factory-runner", "file",
+  "fixtures", "force", "from", "goal", "hook", "id", "if-changed", "implementer-driver", "incidents",
+  "init-template", "initiative", "initiatives", "install-hook", "json", "judge-driver", "live", "max-concurrent",
+  "max-cost", "max-cost-usd", "max-proposals", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
+  "name", "no-audit", "no-cache", "no-run", "note", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pinned",
+  "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "reason",
+  "replace-existing", "requirements", "review-phases", "reviewer-driver", "root", "rung", "runtimes", "sandbox",
+  "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "self-improve", "silence-timeout",
+  "skeptic-driver", "skill-scout", "skip-disk", "skip-gatekeepers", "source", "sources", "spec-engine",
+  "spec-engines", "stage", "staged", "status", "stdin", "strict", "tags", "target", "task", "text", "timeout",
+  "title", "ts", "type", "undo-tier", "update-baseline", "upgrade", "url", "use", "vcs", "vcs-transport",
+  "verifier-driver", "web", "yes",
+]);
+
+/** These never take a value, so the word after them is an argument: `sdd fix --no-run "Wrong total"`. */
+export const SWITCHES = new Set(["no-run", "done", "yes", "dry-run"]);
+
+const GLOBAL_FLAGS = ["help", "h", "version"];
+/** These parse and validate their own arguments. */
+const SELF_PARSING_COMMANDS = new Set(["qa", "mcp", "help"]);
+
+function editDistance(a: string, b: string): number {
+  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) {
+      next[j] = Math.min(next[j - 1] + 1, row[j] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    row = next;
+  }
+  return row[b.length];
+}
+
+function closestFlag(flag: string, candidates: string[]): string | undefined {
+  const scored = candidates
+    .map((c) => ({ c, d: flag.split("-").includes(c) || c.split("-").includes(flag) ? 1 : editDistance(flag, c) }))
+    .sort((x, y) => x.d - y.d);
+  return scored[0] && scored[0].d <= Math.max(2, Math.floor(flag.length / 3)) ? scored[0].c : undefined;
+}
+
+/** Returns one message per problem; empty when every flag is valid for `command`. */
+export function findFlagProblems(
+  command: string,
+  flags: Record<string, string | boolean>,
+  positionals: string[] = [],
+): string[] {
+  if (SELF_PARSING_COMMANDS.has(command)) return [];
+  const spec = COMMAND_FLAGS[command];
+  const candidates = spec ? [...spec.value, ...spec.toggle] : [...ALL_FLAGS];
+  const allowed = new Set([...candidates, ...GLOBAL_FLAGS]);
+  const problems = positionals.filter((p) => /^-[a-z]/i.test(p)).map((p) => `Unknown option '${p}'.`);
+  for (const [flag, value] of Object.entries(flags)) {
+    if (!allowed.has(flag)) {
+      const hint = closestFlag(flag, candidates);
+      problems.push(`Unknown option '--${flag}' for '${command}'.${hint ? ` Did you mean '--${hint}'?` : ""}`);
+    } else if (value === true && spec?.value.includes(flag)) {
+      problems.push(`Option '--${flag}' needs a value.`);
+    }
+  }
+  return problems;
+}

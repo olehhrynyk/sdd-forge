@@ -4,12 +4,14 @@ import { generateSolutionArchitectureDoc, syncAdrsFromContext } from "../archite
 import { buildCommentPolicyPromptNote, runCommentPolicyCheck } from "../comment-check.ts";
 import { compileProject } from "../compiler.ts";
 import { refreshContextGraph } from "../context-graph.ts";
-import { sumTokenUsages } from "../cost-tracker.ts";
+import { sumTokenUsages, applyProjectPricing } from "../cost-tracker.ts";
 import { runPostRunSelfImprove } from "../evolve.ts";
+import { FIX_LOCAL_FILES, fixDiff, isFix, measureFix, recordFixChange } from "../fix.ts";
 import { evaluateStageGate, evaluateStaticReviewArtifacts, type GatekeeperStage } from "../gatekeeper.ts";
 import { checkInputsHygiene } from "../inputs-hygiene.ts";
 import { computeInputsFingerprint } from "../inputs-manifest.ts";
-import { loadProject } from "../loader.ts";
+import { loadProject, resolveEffectiveGates } from "../loader.ts";
+import { type ModelFlag, resolveRoleDriver, resolveRoleModel } from "../models.ts";
 import { captureFactoryFailureReplay } from "../qa-evidence.ts";
 import type { SandboxConfig } from "../sandbox/runner.ts";
 import { runSkillScout } from "../skill-scout.ts";
@@ -82,7 +84,9 @@ import {
   measureGitDiffBudget,
   PRE_IMPLEMENTATION_STAGES,
   type WorkspaceMutationSnapshot,
+  matchesAllowedOutputPath,
 } from "./scope-guard.ts";
+import { holdBackUserFiles, listHeldProjectFiles } from "./user-changes.ts";
 import { approveGate, persistContext, planNextFactoryAction } from "./state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome } from "./trust-ledger.ts";
 import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver } from "./types.ts";
@@ -130,6 +134,8 @@ export interface RunFactoryOptions {
   maxSteps?: number;
   /** Execution preset override: "demo" (fast balanced/low-effort + 10m timeout) | "prod" (reasoning/high-effort + 15m timeout) */
   preset?: FactoryPresetId;
+  /** Models chosen for this run (`--model`) */
+  model?: ModelFlag;
   /** Optional explicit per-worker timeout override in milliseconds */
   workerTimeoutMs?: number;
   /** Opt-in activity-aware silence timeout override in milliseconds (IMP-015; 0 disables silence termination) */
@@ -164,6 +170,8 @@ export interface RunFactoryOptions {
   enableBackpressure?: boolean;
   /** Override 429 retry backoff base delay in ms (useful for fast deterministic tests) */
   rateLimitBaseDelayMs?: number;
+  /** Branch to start from and merge into, instead of `factory.vcs.base_branch` */
+  baseBranch?: string;
   /** Internal: original caller rootDir when executing inside an isolated initiative worktree */
   _callerRootDir?: string;
   /** Internal: per-run live telemetry tracker (IMP-018) */
@@ -188,45 +196,6 @@ export interface RunFactoryOptions {
   runDoubtCritic?: boolean;
   /** Optional live progress callback invoked as each worker starts/finishes */
   onEvent?: (message: string) => void;
-}
-
-export function resolveRoleModel(
-  project: LoadedProject,
-  role: string,
-  driverId?: FactoryDriverId,
-  presetOverride?: FactoryPresetId,
-): { model: string; effort: string } {
-  const effectivePreset = presetOverride ?? project.config.factory?.preset;
-  const presetSpec = getFactoryPreset(effectivePreset);
-  const presetRole = presetSpec?.roles?.[role];
-  const policy = project.config.model_policy?.roles?.[role];
-  const tier = presetRole?.tier ?? policy?.tier ?? presetSpec?.defaultTier ?? project.config.model_policy?.default_tier ?? "balanced";
-  const effort = presetRole?.effort ?? policy?.effort ?? presetSpec?.defaultEffort ?? "medium";
-  const preferredRuntimeId =
-    driverId === "codex-cli"
-      ? "codex"
-      : driverId === "claude-cli"
-        ? "claude-code"
-        : driverId === "antigravity-cli"
-          ? "antigravity"
-          : undefined;
-  const matchedRuntime = preferredRuntimeId
-    ? project.runtimeAdapters.find((r) => r.id === preferredRuntimeId)
-    : undefined;
-  const runtime =
-    matchedRuntime ?? (driverId === "antigravity-cli" ? undefined : project.runtimeAdapters[0]);
-  const resolved = runtime?.model_tiers?.[tier];
-  const baseModel =
-    resolved?.models
-      ? resolved.models[0]
-      : resolved?.model ?? (driverId === "antigravity-cli" ? (tier === "fast" ? "gemini-2.5-flash" : "gemini-2.5-pro") : tier);
-  const model =
-    driverId === "openhands"
-      ? (process.env.SDD_OPENHANDS_MODEL?.trim() || process.env.LLM_MODEL?.trim() || baseModel)
-      : driverId === "antigravity-cli"
-        ? (process.env.SDD_ANTIGRAVITY_MODEL?.trim() || baseModel)
-        : baseModel;
-  return { model, effort };
 }
 
 function sanitizeTsvCell(value: string, maxLen = 240): string {
@@ -271,6 +240,11 @@ function saveFactoryTimeline(
       2,
     ) + "\n",
   );
+}
+
+function headCommit(rootDir: string): string | null {
+  const proc = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+  return proc.exitCode === 0 ? proc.stdout.toString().trim() : null;
 }
 
 function resolveWorkerPreamble(rootDir: string): string {
@@ -352,7 +326,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
         rootDir: callerRoot,
         initiativeId: options.initiativeId,
         runId: `init-${options.initiativeId}-${Date.now()}`,
-        baseBranch: preProj.config.factory?.vcs?.base_branch ?? "main",
+        baseBranch: options.baseBranch ?? preProj.config.factory?.vcs?.base_branch ?? "main",
         branchPrefix: preProj.config.factory?.vcs?.branch_prefix ?? "sdd/",
         contextRelPath: preProj.contextPath,
         enableWorktrees: true,
@@ -367,6 +341,8 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
 
     result = await runFactoryCore({
       ...options,
+      // Resolved in the person's checkout: inside the worktree, "the current branch" is the initiative's own
+      baseBranch: initWt?.isolated ? initWt.baseBranch : options.baseBranch,
       rootDir: initWt?.isolated ? initWt.workDir : callerRoot,
       _callerRootDir: callerRoot,
       _liveTracker: liveTracker ?? undefined,
@@ -483,6 +459,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const initiativeId = options.initiativeId;
   const loadOpts = initiativeId ? { initiativeId } : undefined;
   const initialProject = loadProject(rootDir, loadOpts);
+  applyProjectPricing(initialProject);
   const contextPath = initialProject.contextPath;
   const driverId: FactoryDriverId = options.driver?.id ?? options.driverId ?? initialProject.config.factory?.driver ?? "mock";
   const defaultDriver: WorkerDriver = options.driver ?? createDriver(driverId, options.mockHandler);
@@ -506,7 +483,16 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   let workerSeq = 0;
 
   const effectiveSandbox: SandboxConfig | undefined = options.sandbox ?? initialProject.config.factory?.sandbox;
-  const wrapDriver = (raw: WorkerDriver): WorkerDriver => {
+  const wrapDriver = (raw: WorkerDriver): WorkerDriver => withChosenModel(raw, limitDriver(raw));
+  /** Tells drivers whose CLI has its own default model when someone picked one explicitly. */
+  const withChosenModel = (raw: WorkerDriver, limited: WorkerDriver): WorkerDriver => ({
+    id: raw.id,
+    dispatch: (brief) => {
+      const { model, chosen } = roleModel(initialProject, brief.role, raw.id);
+      return limited.dispatch(chosen && model === brief.model ? { ...brief, modelChosen: true } : brief);
+    },
+  });
+  const limitDriver = (raw: WorkerDriver): WorkerDriver => {
     const needSlot = typeof maxGlobalLlmWorkers === "number" && maxGlobalLlmWorkers > 0;
     const needBp = useBackpressure && (raw.id !== "mock" || Boolean(options.enableBackpressure));
     const needBriefEnrich = silenceTimeoutMs > 0 || Boolean(mcpPolicy) || contextBoardDigestEnabled || Boolean(liveTracker);
@@ -596,6 +582,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           ...(initialProject.config.factory?.role_drivers ?? {}),
           ...(options.roleDrivers ?? {}),
         };
+  const roleModel = (p: LoadedProject, role: string, drvId?: FactoryDriverId) =>
+    resolveRoleModel(p, role, drvId, { preset: options.preset, model: options.model });
   const getDriverById = (targetId: FactoryDriverId): WorkerDriver => {
     if (!driverCache.has(targetId)) {
       driverCache.set(targetId, createDriver(targetId, options.mockHandler));
@@ -610,14 +598,14 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       const inst = options.roleDriverInstances[role];
       return { driver: wrapDriver(inst), driverId: inst.id };
     }
-    const targetId = mergedRoleDrivers[role] ?? driverId;
+    const targetId = resolveRoleDriver(initialProject, role, driverId, options.roleDrivers);
     return { driver: getDriverById(targetId), driverId: targetId };
   };
-  const effectivePreset: FactoryPresetId | undefined = options.preset ?? initialProject.config.factory?.preset;
-  const presetSpec = getFactoryPreset(effectivePreset);
-  const roleModel = (p: LoadedProject, role: string, drvId?: FactoryDriverId) =>
-    resolveRoleModel(p, role, drvId, effectivePreset);
-  const reviewEveryPhase = options.reviewEveryPhase ?? Boolean(initialProject.config.factory?.review_every_phase);
+  const presetSpec = getFactoryPreset(options.preset ?? initialProject.config.factory?.preset);
+  const smallFix = isFix(initialProject.context);
+  // A small fix is reviewed once, as a whole
+  const reviewEveryPhase =
+    options.reviewEveryPhase ?? (!smallFix && Boolean(initialProject.config.factory?.review_every_phase));
   const autonomous = options.autonomous ?? Boolean(initialProject.config.factory?.autonomous);
   const rawQaMode = options.qaMode ?? initialProject.config.factory?.qa_mode ?? "direct";
   const qaMode = autonomous && rawQaMode === "human" ? "agent-then-human" : rawQaMode;
@@ -764,6 +752,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const maybeCompileProjections = (stageName: string) => {
     if (
       options.dryRun ||
+      smallFix ||
       (stageName !== "specification" && stageName !== "planning" && !stageName.startsWith("wave_"))
     ) {
       return;
@@ -784,6 +773,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     ...(initialProject.config.factory?.vcs ?? { provider: "disabled" as VcsProviderId }),
     ...(options.vcsProvider ? { provider: options.vcsProvider } : {}),
     ...(options.vcsTransport ? { transport: options.vcsTransport } : {}),
+    ...(options.baseBranch ? { base_branch: options.baseBranch } : {}),
     ...(rungInfo?.effective === "investigate" ? { provider: "disabled" as VcsProviderId } : {}),
   };
   const vcs: VcsAdapter = options.vcsAdapter ?? createVcsAdapter(vcsConfig);
@@ -803,6 +793,39 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     };
     persistContext(rootDir, p.context, contextPath);
   };
+
+  if (!options.dryRun) {
+    const outputPaths = (initialProject.context.tasks ?? []).flatMap((t) => t.output_paths ?? []);
+    const { held, partiallyStaged } = holdBackUserFiles(rootDir, outputPaths, smallFix ? FIX_LOCAL_FILES : []);
+    if (rungInfo?.effective !== "investigate" && partiallyStaged.length > 0) {
+      return {
+        runId,
+        status: "BLOCKED",
+        driver: driverId,
+        autonomyRung: rungInfo,
+        blockedReason: `Partly staged changes would be lost by Factory commits and merges: ${partiallyStaged.join(", ")}. Commit, stash or fully stage them, then run again.`,
+        fixCyclesUsed: 0,
+        stepsExecuted: 0,
+        timeline: [],
+      };
+    }
+    if (smallFix && held.length > 0 && !useWorktrees) {
+      return {
+        runId,
+        status: "BLOCKED",
+        driver: driverId,
+        autonomyRung: rungInfo,
+        blockedReason: `You have uncommitted changes (${held.slice(0, 8).join(", ")}) and factory.worktree_isolation is off, so this fix could overwrite them. Commit or stash them first.`,
+        fixCyclesUsed: 0,
+        stepsExecuted: 0,
+        timeline: [],
+      };
+    }
+    if (held.length > 0) {
+      const shown = held.slice(0, 8).join(", ") + (held.length > 8 ? ` and ${held.length - 8} more` : "");
+      options.onEvent?.(`[VCS] Leaving ${held.length} uncommitted file(s) of yours alone: ${shown}. Commit them first if workers need them.`);
+    }
+  }
 
   if (!options.dryRun && vcs.id !== "disabled") {
     activePr = vcs.ensureChangePr({
@@ -826,6 +849,31 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       );
     }
   }
+
+  if (!options.dryRun) {
+    const p = loadProject(rootDir, loadOpts);
+    const before = JSON.stringify(p.context);
+    if (p.context.stage.status === "not_started") p.context.stage.status = "in_progress";
+    // The write guard inside workers reads gate modes from here
+    for (const [gateId, { mode }] of Object.entries(resolveEffectiveGates(p.config, p.context, p.activePacks))) {
+      if (p.context.gates[gateId]) p.context.gates[gateId].mode = mode;
+    }
+    if (smallFix && p.context.tasks.every((t) => t.status !== "done")) p.context.initiative.base_commit = headCommit(rootDir);
+    if (JSON.stringify(p.context) !== before) persistContext(rootDir, p.context, contextPath);
+  }
+  const ownerRole = initialProject.activePacks.some((p) => p.id === "data-engineering" || p.id === "open-data-product")
+    ? "data_product_owner"
+    : "owner";
+  /** Brings a small fix's record in line with what its workers changed so far. */
+  const updateFixRecord = (p: LoadedProject) => {
+    const change = smallFix && !options.dryRun ? measureFix(rootDir, p.context) : null;
+    if (!change) return null;
+    recordFixChange(p, change);
+    for (const task of p.context.tasks) {
+      if (task.status === "done") task.spec_slice_sha = computeTaskSpecSliceSha(p, task);
+    }
+    return change;
+  };
 
   const graphCfg = initialProject.config.context_graph;
   const maybeRefreshGraph = (trigger: string) => {
@@ -1127,7 +1175,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         gateId: "gate_2_requirements",
         stage: "requirements",
         escalatedBy: ["autonomy_rung=investigate (read-only boundary)"],
-        requiredApprovers: ["data_product_owner"],
+        requiredApprovers: [ownerRole],
       };
     }
 
@@ -1144,7 +1192,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         escalatedBy: [
           rungInfo.steppedDownReason ?? "autonomy_rung=draft (reversible work complete; human approval required before promote/merge)",
         ],
-        requiredApprovers: ["data_product_owner"],
+        requiredApprovers: [ownerRole],
       };
     }
 
@@ -1223,8 +1271,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         project.context.stage.status = "completed";
         persistContext(rootDir, project.context, contextPath);
 
-        // Automatically sync ADRs (.sdd/adr/*.md) and refresh Final As-Built docs/SOLUTION-ARCHITECTURE.md
-        try {
+        // Automatically sync ADRs (.sdd/adr/*.md) and refresh Final As-Built docs/SOLUTION-ARCHITECTURE.md.
+        // A small fix does not change the architecture.
+        if (!smallFix) try {
           const archDocs = generateSolutionArchitectureDoc(project, { backfillContextRefs: true });
           if (archDocs.adrSync.updatedDecisionRefs > 0) {
             persistContext(rootDir, project.context, contextPath);
@@ -1327,7 +1376,12 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               timeline,
             };
           }
-          syncPrPointer(activePr);
+          if (smallFix) {
+            // Its record was merged with it; touching it again would leave the person with a file to commit
+            for (const dir of new Set([rootDir, callerRootDir])) {
+              fs.rmSync(path.join(dir, `.sdd/audit/approval-package-gate_6_promote-${initiativeId}.md`), { force: true });
+            }
+          } else syncPrPointer(activePr);
           try {
             recordTrustOutcome(callerRootDir, {
               initiative_id: project.context.initiative.id,
@@ -1387,8 +1441,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     if (action.kind === "PAUSE_FOR_GATE") {
       // Explicit human rejection ALWAYS takes precedence over autonomous/draft auto-approval
       const rejectedByHuman = action.escalatedBy.includes("gate_rejected_by_human");
+      const needsPerson = action.gateId === "gate_6_promote" && Boolean(project.context.initiative.needs_person);
       const canAutoApproveGate =
         !rejectedByHuman &&
+        !needsPerson &&
         (effectiveAutonomous ||
           (rungInfo?.effective === "draft" && action.gateId !== "gate_6_promote"));
       if (canAutoApproveGate && !options.dryRun) {
@@ -2076,7 +2132,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             : action.stage === "discovery" && fs.existsSync(path.join(rootDir, ".mcp.json"))
               ? `Execute SDD stage 'discovery' cleanly using configured read-only MCP warehouse tools (e.g. sqlite_readonly_mcp: sqlite_list_tables, sqlite_describe_table, sqlite_read_aggregates) where available without reading raw PII values, and persist updates to ${contextPath}.`
               : action.stage === "runtime_verify"
-                ? `Act as an independent runtime verifier. Run tests, data pipeline, reconciliation, and contract checks without editing production source files, and report observed pass/fail evidence.`
+                ? smallFix
+                  ? `Act as an independent runtime verifier of a small fix. Run the test suite, then confirm by running the code that every REQ-* line in ${project.context.artifacts?.spec_path} holds. Do not edit production source files. Report the commands you ran and what you saw.`
+                  : `Act as an independent runtime verifier. Run tests, data pipeline, reconciliation, and contract checks without editing production source files, and report observed pass/fail evidence.`
                 : `Execute SDD stage '${action.stage}' cleanly and persist updates to ${contextPath}.`
         }${budgetWrapUpSuffix}`,
         timeoutMs: workerTimeoutMs,
@@ -2265,6 +2323,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               summary: fixRes.ok ? fixRes.summary : (fixRes.error ?? fixRes.summary),
             });
             if (fixRes.ok) {
+              const afterVerifyFix = loadProject(rootDir, loadOpts);
+              if (updateFixRecord(afterVerifyFix)) persistContext(rootDir, afterVerifyFix.context, contextPath);
               continue;
             }
           } else {
@@ -2471,6 +2531,38 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       const { driver: implDriver, driverId: implDriverId } = getDriverForRole("implementer");
       const { model, effort } = roleModel(project, "implementer", implDriverId);
       const batch = action.tasks.slice(0, maxParallel);
+      // A worker writing to a file with someone's uncommitted edits would mix the two beyond separating
+      const heldFiles = listHeldProjectFiles(rootDir);
+      const overlap = batch.flatMap((t) =>
+        heldFiles.filter((f) => matchesAllowedOutputPath(f, t.output_paths ?? [])).map((f) => `${f} (${t.id})`),
+      );
+      if (overlap.length > 0) {
+        const reason = `You have uncommitted changes in files the next tasks will write: ${overlap.join(", ")}. Commit or stash them, then resume.`;
+        timeline.push({
+          timestamp: new Date().toISOString(),
+          step,
+          action: `WAVE_${action.waveIndex}_UNCOMMITTED_CHECK`,
+          role: "gatekeeper",
+          model: "deterministic",
+          verdict: "BLOCKED",
+          durationMs: 0,
+          summary: reason,
+        });
+        saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+        return {
+          runId,
+          status: "BLOCKED",
+          driver: implDriverId,
+          blockedReason: reason,
+          reconciliation: reconciliationSummary,
+          fixCyclesUsed,
+          stepsExecuted: step,
+          totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+          pullRequest: activePr ?? undefined,
+          timeline,
+        };
+      }
+
       // Pre-validate & build task-scoped spec slices BEFORE creating worktrees or dispatching workers
       const specHasReqIds = /\bREQ-\d+\b/.test(project.specMd);
       const prebuiltSlices = new Map<string, ReturnType<typeof writeTaskSpecSlice>>();
@@ -2510,6 +2602,19 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       options.onEvent?.(
         `[START] step ${step} WAVE_${action.waveIndex} [${batch.map((t) => t.id).join(", ")}] via implementer/${model} (driver=${implDriverId})...`,
       );
+      // Workers get a copy of the last commit, so the state and spec they are told to read have to be in it
+      if (project.context.stage.current !== "implementation") {
+        project.context.stage = { ...project.context.stage, current: "implementation", status: "in_progress" };
+        persistContext(rootDir, project.context, contextPath);
+      }
+      if (activePr) {
+        vcs.commitStage({
+          rootDir,
+          pr: activePr,
+          stage: `wave-${action.waveIndex}-start`,
+          message: `starting wave ${action.waveIndex} tasks [${batch.map((t) => t.id).join(", ")}]`,
+        });
+      }
       const worktrees = batch.map((t) => createTaskWorktree(rootDir, runId, t.id, useWorktrees));
       const sharedWaveBefore =
         enforceDiffScope && worktrees.some((w) => !w.isolated) ? captureWorkspaceMutationSnapshot(rootDir) : null;
@@ -2523,7 +2628,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             // - Isolated worktree (wt.isolated): deliver slice inline in WorkerBrief (never dangling parent path, never untracked in wt.workDir where `git add -A` would commit it)
             const sliceInfo = prebuiltSlices.get(task.id) ?? null;
             const hasMatchedSlice = Boolean(sliceInfo && sliceInfo.slice.matchedReqIds.length > 0);
-            const pointers = hasMatchedSlice
+            const wantedPointers = hasMatchedSlice
               ? wt.isolated
                 ? [contextPath]
                 : [contextPath, sliceInfo!.relativePath]
@@ -2532,9 +2637,15 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                   ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
                   ...(project.context.artifacts?.design_path ? [project.context.artifacts.design_path] : []),
                 ];
-            const inlineContext = hasMatchedSlice
-              ? [{ label: `Task Spec Slice (${task.id})`, content: sliceInfo!.slice.markdown }]
-              : undefined;
+            // Without a VCS provider nothing was committed: hand over the text instead of naming a file that is not there
+            const missing = wantedPointers.filter(
+              (p) => !fs.existsSync(path.join(wt.workDir, p)) && fs.existsSync(path.join(rootDir, p)),
+            );
+            const pointers = wantedPointers.filter((p) => !missing.includes(p));
+            const inlineContext = [
+              ...(hasMatchedSlice ? [{ label: `Task Spec Slice (${task.id})`, content: sliceInfo!.slice.markdown }] : []),
+              ...missing.map((p) => ({ label: p, content: fs.readFileSync(path.join(rootDir, p), "utf8") })),
+            ];
             const commentPolicyPromptNote = buildCommentPolicyPromptNote(project.config.quality_checks?.comments);
             const prSizePromptNote = buildPrSizePromptNote(project.config.quality_checks?.pr_size);
             const brief: WorkerBrief = {
@@ -2549,7 +2660,11 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               outputPaths: task.output_paths,
               pointers,
               inlineContext,
-              objective: `Implement vertical slice ${task.id} (${task.title}) at seam '${task.seam ?? "public"}' using upstream tdd + deslop.${commentPolicyPromptNote}${prSizePromptNote}${budgetWrapUpSuffix}`,
+              objective: `${
+                smallFix
+                  ? "Make this small fix: reproduce the problem with a failing test, make it pass with the smallest change, then run the whole test suite. Change nothing else: no refactoring, renaming or reformatting around it. If it cannot be done as a small change, stop and say why."
+                  : `Implement vertical slice ${task.id} (${task.title}) at seam '${task.seam ?? "public"}' using upstream tdd + deslop.`
+              }${commentPolicyPromptNote}${prSizePromptNote}${budgetWrapUpSuffix}`,
               timeoutMs: workerTimeoutMs,
             };
             const res = await implDriver.dispatch(brief);
@@ -2761,6 +2876,28 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             "PASS",
             res.summary,
           );
+        }
+
+        const fixChange = updateFixRecord(reloaded);
+        if (fixChange && fixChange.files.length + fixChange.deleted.length === 0) {
+          for (const t of reloaded.context.tasks) t.status = "ready";
+          persistContext(rootDir, reloaded.context, contextPath);
+          saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+          return {
+            runId,
+            status: "BLOCKED",
+            driver: implDriverId,
+            blockedReason: `The implementer changed no files. It said: ${results[0].res.summary}`,
+            reconciliation: reconciliationSummary,
+            fixCyclesUsed,
+            stepsExecuted: step,
+            totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+            pullRequest: activePr ?? undefined,
+            timeline,
+          };
+        }
+        if (reloaded.context.initiative.needs_person) {
+          options.onEvent?.(`[FIX] This change is ${reloaded.context.initiative.needs_person}. A person has to approve the merge.`);
         }
 
         // Optional per-wave independent read-only review (under --review-phases) with bounded per-wave fix loop
@@ -3578,8 +3715,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         `[START] step ${step} TWO_AXIS_REVIEW (cycle ${action.cycle}): reviewer_standards/${stdModel.model} (${stdDriverId}) || reviewer_spec/${specModel.model} (${specDriverId})...`,
       );
 
-      const cycleGuidance =
-        action.cycle === 1
+      const fixContext = smallFix ? [{ label: "The change under review", content: fixDiff(rootDir, project.context) }] : undefined;
+      const cycleGuidance = smallFix
+        ? `This is a small fix. Judge the change shown below (${stage5ChangedFiles.join(", ")}) and the code it touches, not the rest of the repository. Block it if it does not do what REQ-01 says, breaks something, lacks a test that was possible, or changes more than it had to.${action.cycle > 1 ? " Earlier blocking findings must be resolved; do not add new minor ones." : ""}`
+        : action.cycle === 1
           ? "Perform an EXHAUSTIVE single-pass audit across ALL src/, tests/, and scripts/ files and report EVERY blocking defect in one complete list (do not hold findings back for later cycles)."
           : `Re-verify that all previously raised blocking findings are completely resolved across the entire repo (src/, tests/, scripts/) and check ONLY for regressions or incomplete fixes — do not expand scope with unrelated new nits.`;
 
@@ -3594,6 +3733,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           cwd: rootDir,
           workerPreamblePath: preamble,
           pointers: [".sdd/constitution.md", contextPath, ...stage5Lenses.checklistPointers],
+          inlineContext: fixContext,
           objective: `Axis A (Standards, cycle ${action.cycle}): audit implementation against constitution, Domain Pack checklists, SQL/data-model hygiene, and anti-slop rules.${stage5Lenses.reviewObjectiveAddendum} ${cycleGuidance}${budgetWrapUpSuffix}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "readonly",
@@ -3611,6 +3751,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             contextPath,
             ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
           ],
+          inlineContext: fixContext,
           objective: `Axis B (Spec Fidelity, cycle ${action.cycle}): audit implementation strictly against spec REQ-* lines and confirmed decisions. ${cycleGuidance}${budgetWrapUpSuffix}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "readonly",
@@ -4027,7 +4168,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         cwd: rootDir,
         workerPreamblePath: preamble,
         pointers: [contextPath, ...scope.targetFiles],
-        objective: `Fix ALL ${action.blockingIssues.length} blocking review issue(s) (cycle ${action.cycle}/${maxFixCycles}) across EVERY matching file in src/, tests/, and scripts/ (not only the single example file cited in evidence), preserve already-verified seams, run deslop, and verify all tests pass:\n${numberedIssues}${budgetWrapUpSuffix}`,
+        objective: `Fix ALL ${action.blockingIssues.length} blocking review issue(s) (cycle ${action.cycle}/${maxFixCycles}) ${smallFix ? "with the smallest change that settles them" : "across EVERY matching file in src/, tests/, and scripts/ (not only the single example file cited in evidence)"}, preserve already-verified seams, run deslop, and verify all tests pass:\n${numberedIssues}${budgetWrapUpSuffix}`,
         timeoutMs: workerTimeoutMs,
         preserveVerified: scope.preserveVerified.length > 0 ? scope.preserveVerified : undefined,
         rejectedApproaches: priorRejected.length > 0 ? priorRejected : undefined,
@@ -4092,6 +4233,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           }
         }
       }
+      updateFixRecord(reloaded);
       // Next iteration will re-run RUN_TWO_AXIS_REVIEW to verify fixes
       reloaded.context.stage.current = "validation";
       reloaded.context.stage.status = "in_progress";

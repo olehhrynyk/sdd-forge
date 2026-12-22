@@ -130,7 +130,7 @@ data-products/<domain>/<product>/
 ├── docs/SOLUTION-ARCHITECTURE.md               # Auto-generated As-Designed / As-Built architecture doc with Mermaid diagrams
 ├── src/ · scripts/ · tests/ · app/             # Implementation, reconciliation scripts, tests & serving app
 ├── data/                                       # Local warehouses / Iceberg / SQLite databases [gitignored]
-└── .claude/ · .agents/ · .agent/ · openspec/ · CLAUDE.md · AGENTS.md · GEMINI.md · .mcp.json   # GENERATED PROJECTIONS — never hand-edit!
+└── .claude/ · .agents/ · .agent/ · openspec/ · CLAUDE.md · AGENTS.md · GEMINI.md · .mcp.json   # GENERATED — text outside the SDD-FORGE markers and your own JSON entries are safe to edit
 ```
 
 ---
@@ -148,6 +148,7 @@ data-products/<domain>/<product>/
 | **Stage 6 live verifier failed on outbound HTTP or `localhost` socket inside Codex** | Inspect `factory-timeline.json` (`failureKind` / `runtime_verify:sandbox_fallback`) | SDD Forge automatically detects Seatbelt/sandbox network & socket errors and retries once with `factory.verifier_fallback_driver`. Pin `factory.verifier_fallback_driver: "claude-cli"` in `.sdd/config.yaml` or pass `--verifier-driver claude-cli`. |
 | **Token spend looks high or scheduled runs keep failing** | `bun run factory retro` + `.sdd/audit/factory-runs.tsv` | Inspect `re-read/cache share %`, top expensive steps (`[SLICE]` / `[SCRIPT]` tags), Harness vs. Graph failure attribution, and ensure scheduled jobs pass `--if-changed`. |
 | **`compile:check` failed in CI** | `bun run compile -- --check` | Someone hand-edited a generated projection (`.claude/`, `.agents/`, `openspec/`, etc.) or forgot to recompile after editing `.sdd/`. Run `bun run compile` and commit the synced output. |
+| **Factory stops with "You have uncommitted changes in files the next tasks will write"** | `git status` | The Factory never commits, stashes or reverts files you had uncommitted when the run started. Commit or stash the named files so a task can write to them, then run `factory resume`. |
 | **Orphaned git worktrees or leftover branches after `Ctrl+C` / crash** | `git worktree list` and `git branch` | Re-run `bun run factory run` — startup recovery-as-reconciliation automatically cleans orphaned `sdd-factory/*` worktrees before dispatching any worker. |
 
 ---

@@ -7,6 +7,7 @@ import {
   estimateRemainingRunCost,
   normalizeUsage,
   parseCliUsageFromJson,
+  parseCodexEvents,
 } from "../src/cost-tracker.ts";
 import { runFactory } from "../src/factory/orchestrator.ts";
 import { createTempStarterRepo, loadStarterFixtureProject, REPO_ROOT } from "./helpers/fixture.ts";
@@ -29,12 +30,12 @@ describe("Execution Token & USD Cost Tracking", () => {
     });
     expect(sonnetCost).toBeCloseTo(0.3 + 0.15 + 0.06, 5);
 
-    // Claude Opus 4.6: $15/1M in, $75/1M out
+    // Claude Opus 4.6: $5/1M in, $25/1M out
     const opusCost = calculateCostUsd("claude-opus-4-6", {
       inputTokens: 10_000,
       outputTokens: 2_000,
     });
-    expect(opusCost).toBeCloseTo(0.15 + 0.15, 5);
+    expect(opusCost).toBeCloseTo(0.05 + 0.05, 5);
 
     // Offline / mock models always cost $0
     expect(calculateCostUsd("mock", { inputTokens: 50_000, outputTokens: 10_000 })).toBe(0);
@@ -194,5 +195,19 @@ describe("Execution Token & USD Cost Tracking", () => {
     const flagOut = new TextDecoder().decode(flagProc.stdout);
     expect(flagOut).toContain("[auto-approved via --yes");
     expect(flagOut).toContain("Factory Run");
+  });
+
+  test("reads what Codex really used, without counting cached tokens twice", () => {
+    const events = [
+      { type: "thread.started" },
+      { type: "item.completed", item: { type: "agent_message", text: "first" } },
+      { type: "turn.completed", usage: { input_tokens: 1_000_000, cached_input_tokens: 900_000, output_tokens: 10_000 } },
+      { type: "item.completed", item: { type: "agent_message", text: "last" } },
+    ];
+    const parsed = parseCodexEvents(`warning: not json\n${events.map((e) => JSON.stringify(e)).join("\n")}\n{broken`, "gpt-6.2-sol");
+    expect(parsed.text).toBe("last");
+    expect(parsed.usage).toMatchObject({ inputTokens: 100_000, cacheReadTokens: 900_000, outputTokens: 10_000, source: "cli" });
+    expect(parsed.usage!.costUsd).toBeCloseTo(0.1 * 2 + 0.9 * 0.1 + 0.01 * 10, 5);
+    expect(parseCodexEvents('{"type":"turn.failed","error":{"message":"429 Too Many Requests"}}', "gpt-6.2-sol")).toEqual({ error: "429 Too Many Requests" });
   });
 });

@@ -9,6 +9,8 @@ import { lockedAppendLineSync, resolveRepoStateDir } from "./concurrency.ts";
 import { evaluateIncidentRecurrence, readIncidents, type IncidentCluster } from "./incidents.ts";
 import { evaluateTrustCalibration } from "./trust-ledger.ts";
 import type { FactoryTimelineEntry } from "./types.ts";
+import { commandHint } from "../framework.ts";
+import { listHeldUserFiles } from "./user-changes.ts";
 
 export type FailureKind = "environment" | "timeout" | "defect";
 export type FailureOwnerLayer = "Harness" | "Loop" | "Graph";
@@ -858,7 +860,7 @@ export function buildApprovalPackage(
     "",
     "## Approve Command",
     "```bash",
-    `bun run factory approve -- --gate ${opts.gateId} --actor "<your-name>" --notes "Reviewed approval package (sha=${artifactSha})"`,
+    commandHint(`bun run factory resume -- --approve ${opts.gateId} --actor "<your-name>"`),
     "```",
     "",
   ];
@@ -1597,6 +1599,7 @@ export function listChangedFilesAgainstBase(rootDir: string, baseBranch?: string
       if (m?.[1]) files.add(m[1].trim().replace(/^"|"$/g, ""));
     }
   }
+  for (const held of listHeldUserFiles(rootDir)) files.delete(held);
   return [...files].sort();
 }
 
@@ -2078,7 +2081,7 @@ export function resolveEffectiveTokenBudgetLimit(
     const tier = project.context.initiative?.change_tier ?? "full_rerun";
     const tb = project.config.governance?.token_budget;
     const limit =
-      tier === "amendment"
+      tier === "amendment" || tier === "fix"
         ? tb?.amendment_max
         : tier === "partial_rerun"
           ? tb?.partial_rerun_max

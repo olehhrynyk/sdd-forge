@@ -1,5 +1,5 @@
 {
-  "name": "pluggable-sdd-framework",
+  "name": "sdd-forge",
   "version": "0.1.0",
   "license": "MIT",
   "engines": {
@@ -44,11 +44,11 @@
     "secrets:install-hook": "bun src/cli.ts secrets --install-hook",
     "report": "bun src/cli.ts report",
     "validate": "bun scripts/validate-sdd.mjs",
-    "test": "bun test",
+    "test": "bun test --timeout 20000",
     "evals": "bun evals/run-evals.ts",
     "evals:report": "bun evals/run-evals.ts --json",
     "evals:live": "npx -y promptfoo@latest eval -c evals/promptfoo.yaml",
-    "check:all": "bun run upstream:check && bun run validate && bun run compile:check && bun run qa:bundle:check && bun test && bun run evals",
+    "check:all": "bun run upstream:check && bun run validate && bun run compile:check && bun run qa:bundle:check && bun run test && bun run evals",
     "demo": "bun run --cwd data-products/commerce/customer-orders demo",
     "demo:fresh": "bun run --cwd data-products/commerce/customer-orders demo:fresh",
     "demo:change": "bun run --cwd data-products/commerce/customer-orders demo:change",

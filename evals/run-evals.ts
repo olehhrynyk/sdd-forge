@@ -277,6 +277,7 @@ assertEval(
   emittedPaths.has(".claude/hooks/sdd-pre-tool-use.sh") &&
     emittedPaths.has(".claude/settings.json") &&
     emittedPaths.has(".codex/hooks/sdd-pre-tool-use.sh") &&
+    emittedPaths.has(".codex/hooks.json") &&
     emittedPaths.has(".agent/hooks/sdd-pre-tool-use.sh") &&
     emittedPaths.has(".agent/hooks.json"),
   "blocking PreToolUse guard hook missing from compiled runtime outputs",

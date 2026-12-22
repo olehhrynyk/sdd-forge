@@ -36,7 +36,7 @@
         el("div", {
           className: "empty",
           text: window.__SDD_STATIC_SNAPSHOT__
-            ? "Interactive DAG explorer requires live server (`bun run ui`)."
+            ? "The interactive DAG explorer needs the live UI, not an exported file."
             : "No initiatives discovered in this workspace.",
         }),
       );

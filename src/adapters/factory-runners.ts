@@ -1,3 +1,4 @@
+import { toInstalledCommands } from "../framework.ts";
 import type { EmittedFile, FactoryRunnerId, LoadedProject } from "../types.ts";
 
 function slugifyId(raw: string): string {
@@ -86,8 +87,8 @@ inputs:
     defaults: "${verifierDriver}"
   - id: openhands_model
     type: STRING
-    defaults: "anthropic/claude-sonnet-4-6"
-    description: "LiteLLM model string for OpenHands workers (e.g., anthropic/claude-sonnet-4-6, openai/gpt-5.4, gemini/gemini-2.5-pro, ollama/qwen2.5-coder)"
+    defaults: "anthropic/claude-sonnet-5-5"
+    description: "LiteLLM model string for OpenHands workers (e.g., anthropic/claude-sonnet-5-5, openai/gpt-6.2-sol, gemini/gemini-4-neon, ollama/qwen2.5-coder)"
   - id: openhands_server_url
     type: STRING
     defaults: "http://openhands:3000"
@@ -405,12 +406,19 @@ You are executing issue **\`{{ issue.identifier }}\`** (**{{ issue.title }}**) f
   };
 }
 
+/** With an installed framework there is no `src/cli.ts` in the repository; the runner image provides `sdd` instead. */
+function forInstalledFramework(project: LoadedProject, file: EmittedFile): EmittedFile {
+  if (!project.usesInstalledFramework) return file;
+  const content = file.content.replace("bun {{ inputs.workspace_dir }}/src/cli.ts", "sdd");
+  return { ...file, content: toInstalledCommands(content) };
+}
+
 export function compileFactoryRunner(project: LoadedProject, runnerId: FactoryRunnerId): EmittedFile[] {
   switch (runnerId) {
     case "kestra":
-      return [emitKestraFlow(project)];
+      return [forInstalledFramework(project, emitKestraFlow(project))];
     case "symphony":
-      return [emitSymphonyWorkflow(project)];
+      return [forInstalledFramework(project, emitSymphonyWorkflow(project))];
     case "local":
     default:
       return [];

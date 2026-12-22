@@ -16,6 +16,10 @@ if [ -z "$PAYLOAD" ]; then
   exit 0
 fi
 
+# The session may be in a subfolder: file paths are relative to it, .sdd/ is in the project this script belongs to
+export SDD_SESSION_DIR="$PWD"
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+
 # Delegate JSON/YAML parsing cleanly to bun (falls back silently if bun unavailable)
 if ! command -v bun >/dev/null 2>&1; then
   exit 0
@@ -28,25 +32,37 @@ import path from "node:path";
 const payload = JSON.parse(process.env.SDD_PAYLOAD || "{}");
 const toolName = String(payload.tool_name || "");
 const input = payload.tool_input || {};
-const filePathRaw = String(input.file_path || input.path || input.Path || "");
-const content = String(input.content || input.new_string || input.Content || input.Replacement || "");
 
-// Only guard file-mutating tools (Claude Code, Codex, and Antigravity/agy)
-if (!/^(Write|Edit|MultiEdit|NotebookEdit|write_file|edit_file)$/i.test(toolName) || !filePathRaw) {
-  process.exit(0);
-}
+// Claude Code and Antigravity edit one file per call. Codex sends a patch that can add, change, move and delete several.
+const filesInPatch = (patch) => {
+  const edits = [];
+  for (const line of patch.split(/\r?\n/)) {
+    const file = /^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/.exec(line);
+    if (file) edits.push({ file: file[1].trim(), content: "" });
+    else if (line.startsWith("+") && edits.length > 0) edits[edits.length - 1].content += line.slice(1) + "\n";
+  }
+  return edits;
+};
+const editedFile = String(input.file_path || input.path || input.Path || "");
+const edits =
+  toolName === "apply_patch"
+    ? filesInPatch(String(input.command || ""))
+    : /^(Write|Edit|MultiEdit|NotebookEdit|write_file|edit_file)$/i.test(toolName) && editedFile
+      ? [{ file: editedFile, content: String(input.content || input.new_string || input.Content || input.Replacement || "") }]
+      : [];
+if (edits.length === 0) process.exit(0);
 
-const relPath = path.isAbsolute(filePathRaw)
-  ? path.relative(process.cwd(), filePathRaw).replaceAll(path.sep, "/")
-  : filePathRaw.replace(/^\.\//, "");
+const root = fs.realpathSync(process.cwd());
+const sessionDir = String(payload.cwd || process.env.SDD_SESSION_DIR || root);
+const toProjectPath = (file) => {
+  const full = path.resolve(sessionDir, file);
+  // The file and its folder may not exist yet, and either side may be reached through a symlink (/tmp on macOS)
+  let folder = path.dirname(full);
+  while (!fs.existsSync(folder)) folder = path.dirname(folder);
+  return path.relative(root, path.join(fs.realpathSync(folder), path.relative(folder, full))).replaceAll(path.sep, "/");
+};
 
 // Guard 1: Never write real .env / private key files or leak raw credentials anywhere
-const baseName = path.basename(relPath).toLowerCase();
-const isEnvTemplate = baseName.endsWith(".example") || baseName.endsWith(".sample") || baseName.endsWith(".template");
-if (!isEnvTemplate && (baseName === ".env" || baseName.startsWith(".env.") || /\.(pem|key|p12|pfx|jks)$/.test(baseName) || baseName === "id_rsa" || baseName === "id_ed25519")) {
-  console.error("[sdd-guard] BLOCKED: Refusing to write secret/key file " + relPath + " (use .env.example for templates).");
-  process.exit(2);
-}
 const secretPatterns = [
   /\bsk-ant-[A-Za-z0-9_-]{20,}\b/,
   /\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/,
@@ -59,57 +75,79 @@ const secretPatterns = [
   /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/,
   /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s/]+:(?!replace|placeholder|changeme|example|password|\$\{)[^@\s]{6,}@/i,
 ];
-for (const re of secretPatterns) {
-  if (re.test(content)) {
-    console.error("[sdd-guard] BLOCKED: Possible hardcoded secret detected when writing " + relPath);
-    process.exit(2);
+const refusalForContent = (relPath, content) => {
+  const baseName = path.basename(relPath).toLowerCase();
+  const isEnvTemplate = baseName.endsWith(".example") || baseName.endsWith(".sample") || baseName.endsWith(".template");
+  if (!isEnvTemplate && (baseName === ".env" || baseName.startsWith(".env.") || /\.(pem|key|p12|pfx|jks)$/.test(baseName) || baseName === "id_rsa" || baseName === "id_ed25519")) {
+    return "Refusing to write secret/key file " + relPath + " (use .env.example for templates).";
   }
-}
-
-// Guard 2: Never dump raw email PII into .sdd/scan-results/
-if (relPath.startsWith(".sdd/scan-results/") && /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(content)) {
-  console.error("[sdd-guard] BLOCKED: Raw email PII detected in scan artifact " + relPath + ". Store metadata only.");
-  process.exit(2);
-}
-
-// Allow .sdd/ state & generated adapter updates outside implementation code scope
-if (
-  relPath.startsWith(".sdd/") ||
-  relPath.startsWith(".claude/") ||
-  relPath.startsWith(".agents/") ||
-  relPath.startsWith(".agent/")
-) {
-  process.exit(0);
-}
-
-// Guard 3 & 4: Pre-implementation Stages 0-3 write fence (IMP-020) & Stage 4 implementation output_paths scope
-if (!fs.existsSync(".sdd/context.yaml")) process.exit(0);
-const ctx = Bun.YAML.parse(fs.readFileSync(".sdd/context.yaml", "utf8")) || {};
-const preImplStages = new Set(["discovery", "requirements", "specification", "planning"]);
-if (preImplStages.has(ctx.stage?.current)) {
-  const preImplBlockedPrefixes = ["src/", "tests/", "scripts/", "infra/"];
-  const preImplBlockedExact = new Set(["package.json", "pyproject.toml", "tsconfig.json", "Makefile", "Dockerfile"]);
-  if (
-    preImplBlockedExact.has(relPath) ||
-    preImplBlockedPrefixes.some((p) => relPath.startsWith(p))
-  ) {
-    console.error("[sdd-guard] BLOCKED: Cannot write implementation/build path " + relPath + " during pre-implementation stage '" + ctx.stage.current + "' (complete & approve Gate 3/4 first).");
-    process.exit(2);
+  if (secretPatterns.some((re) => re.test(content))) return "Possible hardcoded secret detected when writing " + relPath;
+  // Guard 2: Never dump raw email PII into .sdd/scan-results/
+  if (relPath.startsWith(".sdd/scan-results/") && /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(content)) {
+    return "Raw email PII detected in scan artifact " + relPath + ". Store metadata only.";
   }
-}
-if (ctx.stage?.current === "implementation") {
+  return null;
+};
+
+// Guard 3 & 4: Pre-implementation Stages 0-3 write fence (IMP-020) & Stage 4 implementation output_paths scope.
+// Every initiative counts, because a small fix can be open next to the main one. Work nobody has started blocks nothing.
+const readContext = (file) => {
+  try {
+    return Bun.YAML.parse(fs.readFileSync(file, "utf8")) || {};
+  } catch {
+    return {};
+  }
+};
+const initiativesDir = ".sdd/initiatives";
+const contextFiles = [
+  ".sdd/context.yaml",
+  ...(fs.existsSync(initiativesDir) ? fs.readdirSync(initiativesDir).map((id) => initiativesDir + "/" + id + "/context.yaml") : []),
+].filter((file) => fs.existsSync(file));
+const open = contextFiles
+  .map(readContext)
+  .filter((c) => c.stage?.current && c.stage.current !== "done" && !["not_started", "completed"].includes(c.stage.status));
+
+const outsideTask = (relPath, allowedPaths) => "File " + relPath + " is outside active task output_paths (" + allowedPaths.join(", ") + ")";
+const refusalInStage4 = (ctx, relPath) => {
   for (const gateId of ["gate_3_spec", "gate_4_plan"]) {
     const g = ctx.gates?.[gateId];
     if (g?.mode === "human" && g?.status !== "approved") {
-      console.error("[sdd-guard] BLOCKED: Cannot write code in Stage 4 while human gate " + gateId + " is " + (g?.status || "pending"));
-      process.exit(2);
+      return "Cannot write code in Stage 4 while human gate " + gateId + " is " + (g?.status || "pending");
     }
   }
-
   const activeTasks = (ctx.tasks || []).filter((t) => ["ready", "in_progress", "invalidated"].includes(t.status));
   const allowedPaths = new Set(activeTasks.flatMap((t) => t.output_paths || []));
-  if (allowedPaths.size > 0 && !allowedPaths.has(relPath)) {
-    console.error("[sdd-guard] BLOCKED: File " + relPath + " is outside active task output_paths (" + [...allowedPaths].join(", ") + ")");
+  return allowedPaths.size > 0 && !allowedPaths.has(relPath) ? outsideTask(relPath, [...allowedPaths]) : null;
+};
+
+const buildPrefixes = ["src/", "tests/", "scripts/", "infra/"];
+const buildFiles = new Set(["package.json", "pyproject.toml", "tsconfig.json", "Makefile", "Dockerfile"]);
+const refusalForStage = (relPath) => {
+  // .sdd/ state & generated adapter files are never implementation code
+  if ([".sdd/", ".claude/", ".agents/", ".agent/", ".codex/"].some((p) => relPath.startsWith(p))) return null;
+  // Set by the Factory for its implementers, whose copy of the state files is older than their task
+  if (process.env.SDD_TASK_PATHS) {
+    const taskPaths = JSON.parse(process.env.SDD_TASK_PATHS);
+    const isAllowed = (p) => p.includes("*") || relPath === p || relPath.startsWith(p.replace(/\/$/, "") + "/");
+    return taskPaths.length === 0 || taskPaths.some(isAllowed) ? null : outsideTask(relPath, taskPaths);
+  }
+  const refusals = open.filter((c) => c.stage.current === "implementation").map((c) => refusalInStage4(c, relPath));
+  if (refusals.includes(null)) return null;
+  if (open.some((c) => ["validation", "runtime_verify"].includes(c.stage.current))) return null;
+  if (refusals.length > 0) return refusals[0];
+  const planning = open.find((c) => ["discovery", "requirements", "specification", "planning"].includes(c.stage.current));
+  if (!planning || !(buildFiles.has(relPath) || buildPrefixes.some((p) => relPath.startsWith(p)))) return null;
+  return (
+    "Cannot write implementation/build path " + relPath + " during pre-implementation stage " + planning.stage.current +
+    " of initiative " + (planning.initiative?.id || "(unnamed)") + " (complete & approve Gate 3/4 first). For a small change that does not belong to it, open a fix first: bun src/cli.ts fix \"<what to fix>\" --no-run"
+  );
+};
+
+for (const edit of edits) {
+  const relPath = toProjectPath(edit.file);
+  const refusal = refusalForContent(relPath, edit.content) || refusalForStage(relPath);
+  if (refusal) {
+    console.error("[sdd-guard] BLOCKED: " + refusal);
     process.exit(2);
   }
 }

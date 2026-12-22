@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import path from "node:path";
-import { normalizeUsage, parseCliUsageFromJson } from "../../cost-tracker.ts";
+import { normalizeUsage, parseCliUsageFromJson, parseCodexEvents } from "../../cost-tracker.ts";
 import {
   forceRemoveSandboxContainer,
   prepareContainerSandboxInvocation,
@@ -242,6 +242,14 @@ export function buildSparsePrompt(brief: WorkerBrief): string {
   return lines.join("\n");
 }
 
+/**
+ * Tells the write guard inside an implementer what its task may write. Its worktree is made from the last commit, whose
+ * state files still say "planning". An empty list means the task sets no limit; the Factory checks the result anyway.
+ */
+function guardEnv(brief: WorkerBrief): Record<string, string> {
+  return brief.role === "implementer" ? { SDD_TASK_PATHS: JSON.stringify(brief.outputPaths ?? []) } : {};
+}
+
 async function runSubprocessAsync(
   args: string[],
   options: {
@@ -271,6 +279,7 @@ async function runSubprocessAsync(
       allowDomains: sbx.network?.allow_domains,
       allowLoopbackPorts: sbx.network?.allow_loopback_ports,
       passEnv: sbx.pass_env,
+      extraEnv: options.env?.SDD_TASK_PATHS ? { SDD_TASK_PATHS: options.env.SDD_TASK_PATHS } : undefined,
       auditLogPath: path.join(options.cwd, ".sdd/audit/egress.jsonl"),
       memory: sbx.memory,
       cpus: sbx.cpus,
@@ -346,6 +355,7 @@ export class ClaudeCliDriver implements WorkerDriver {
       label: `${brief.role}/${brief.model} (${brief.stage})`,
       sandbox: brief.sandbox,
       provider: "claude",
+      env: guardEnv(brief),
       workDirReadOnly: mode === "readonly",
     });
     const parsed = parseCliUsageFromJson(res.stdout, brief.model);
@@ -431,13 +441,14 @@ export class CodexCliDriver implements WorkerDriver {
       'approval_policy="never"',
       "--ephemeral",
       "--skip-git-repo-check",
+      "--json", // The only output that says how many tokens were used
       "-o",
       lastMsgFile,
     ];
 
-    // Respect explicit model overrides, otherwise let Codex use the user's authenticated ~/.codex/config.toml model
+    // Without an explicit choice, Codex uses the model in the user's own ~/.codex/config.toml
     const explicitModel =
-      process.env.SDD_CODEX_MODEL?.trim() ||
+      (brief.modelChosen ? brief.model : process.env.SDD_CODEX_MODEL?.trim()) ||
       (process.env.SDD_CODEX_STRICT_MODEL === "1" ? brief.model : "");
     if (explicitModel) {
       args.push("--model", explicitModel);
@@ -459,6 +470,7 @@ export class CodexCliDriver implements WorkerDriver {
         label: `${brief.role}/${explicitModel || "codex-default"} (${brief.stage})`,
         sandbox: brief.sandbox,
         provider: "codex",
+        env: guardEnv(brief),
         workDirReadOnly: mode === "readonly",
       });
       if (fs.existsSync(lastMsgFile)) {
@@ -472,8 +484,8 @@ export class CodexCliDriver implements WorkerDriver {
       }
     }
 
-    const parsed = parseCliUsageFromJson(res.stdout, brief.model);
-    const summaryText = lastMessage || parsed.text || res.stdout;
+    const parsed = parseCodexEvents(res.stdout, explicitModel || brief.model);
+    const summaryText = lastMessage || parsed.text || parsed.error || res.stdout;
     const defaultAxis: StructuredReviewIssue["axis"] =
       brief.role === "reviewer_spec" ? "spec" : brief.role === "verifier" ? "runtime" : "standards";
     const baseError =
@@ -481,7 +493,7 @@ export class CodexCliDriver implements WorkerDriver {
         ? undefined
         : res.timedOut
           ? formatWatchdogTimeoutError("codex-cli", res, brief.timeoutMs, brief.silenceTimeoutMs)
-          : extractConciseCliError(res.stderr, summaryText.slice(0, 300) || `codex exited ${res.exitCode}`);
+          : parsed.error || extractConciseCliError(res.stderr, summaryText.slice(0, 300) || `codex exited ${res.exitCode}`);
     const outcome = evaluateLiveDriverOutcome({
       driverLabel: "codex-cli",
       exitCode: res.exitCode,
@@ -618,10 +630,8 @@ export class OpenHandsDriver implements WorkerDriver {
   async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
     const prompt = buildSparsePrompt(brief);
     const mode = brief.accessMode ?? "edit";
-    const resolvedModel =
-      process.env.SDD_OPENHANDS_MODEL?.trim() ||
-      process.env.LLM_MODEL?.trim() ||
-      brief.model;
+    const envModel = process.env.SDD_OPENHANDS_MODEL?.trim() || process.env.LLM_MODEL?.trim();
+    const resolvedModel = (brief.modelChosen ? undefined : envModel) || brief.model;
     const serverUrl = process.env.SDD_OPENHANDS_SERVER_URL?.trim();
 
     if (serverUrl) {
@@ -818,6 +828,7 @@ export class OpenHandsDriver implements WorkerDriver {
       onActivity: brief.onActivity,
       label: `${brief.role}/${model} [openhands] (${brief.stage})`,
       env: {
+        ...guardEnv(brief),
         LLM_MODEL: model,
         SDD_ACCESS_MODE: mode,
         SDD_ROLE: brief.role,
@@ -886,7 +897,7 @@ export class OpenHandsDriver implements WorkerDriver {
  *
  * Optional env overrides:
  *   - `SDD_ANTIGRAVITY_BIN`        : custom binary path (default: `agy`)
- *   - `SDD_ANTIGRAVITY_MODEL`      : model label for cost tracking/reporting (CLI uses ~/.gemini/antigravity-cli/settings.json)
+ *   - `SDD_ANTIGRAVITY_MODEL`      : model to run (`agy models` lists them); unset, the CLI uses its own setting
  *   - `SDD_ANTIGRAVITY_SANDBOX`    : `"1"` to keep `--sandbox` enabled in `edit` mode
  *   - `SDD_ANTIGRAVITY_EXTRA_ARGS` : optional extra CLI flags (space-separated)
  */
@@ -896,7 +907,9 @@ export class AntigravityCliDriver implements WorkerDriver {
   async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
     const prompt = buildSparsePrompt(brief);
     const mode = brief.accessMode ?? "edit";
-    const resolvedModel = process.env.SDD_ANTIGRAVITY_MODEL?.trim() || brief.model || "gemini-2.5-pro";
+    // Without an explicit choice, agy uses the model saved in its own settings
+    const explicitModel = brief.modelChosen ? brief.model : process.env.SDD_ANTIGRAVITY_MODEL?.trim();
+    const resolvedModel = explicitModel || brief.model;
     const rawBin = process.env.SDD_ANTIGRAVITY_BIN?.trim() || "agy";
     const binTokens = rawBin.split(/\s+/).filter(Boolean);
     const timeoutSecs = Math.max(10, Math.ceil(brief.timeoutMs / 1000));
@@ -925,6 +938,7 @@ export class AntigravityCliDriver implements WorkerDriver {
       ...binTokens,
       "--print-timeout",
       `${timeoutSecs}s`,
+      ...(explicitModel ? ["--model", explicitModel] : []),
       ...modeArgs,
       ...extraArgs,
       "-p",
@@ -942,6 +956,7 @@ export class AntigravityCliDriver implements WorkerDriver {
       provider: "antigravity",
       workDirReadOnly: mode === "readonly",
       env: {
+        ...guardEnv(brief),
         SDD_ACCESS_MODE: mode,
         SDD_ALLOW_WEB_SEARCH: brief.allowWebSearch ? "1" : "0",
         SDD_ROLE: brief.role,

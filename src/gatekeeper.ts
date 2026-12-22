@@ -11,6 +11,7 @@ import {
   measureGitDiffBudget,
 } from "./factory/scope-guard.ts";
 import { evaluateTrustCalibration } from "./factory/trust-ledger.ts";
+import { contentBeforeFix, isFix } from "./fix.ts";
 import { checkInputsHygiene } from "./inputs-hygiene.ts";
 import { computeTaskWaves, loadProject, resolveEffectiveGates } from "./loader.ts";
 import { scanContentForSecrets } from "./secret-scanner.ts";
@@ -326,6 +327,18 @@ export function evaluateStageGate(
   };
 }
 
+/** Findings minus those already present before, ignoring that lines moved. */
+function withoutKnown(findings: string[], known: string[]): string[] {
+  const key = (finding: string) => finding.replace(/:\d+/g, "");
+  const left = known.map(key);
+  return findings.filter((finding) => {
+    const at = left.indexOf(key(finding));
+    if (at === -1) return true;
+    left.splice(at, 1);
+    return false;
+  });
+}
+
 /**
  * Pure deterministic static review artifact checks (anti-slop, secrets, SQL/ETL/AI checks,
  * test integrity, comment policy, PR diff-size budget, ODPS/ODCS validation).
@@ -342,6 +355,63 @@ export function evaluateStaticReviewArtifacts(
   const piiCandidates = (project.context.discovery?.entities ?? []).flatMap((e) =>
     Array.isArray(e.pii_candidates) ? e.pii_candidates.map(String) : [],
   );
+  const inspectFile = (outRel: string, content: string): { failures: string[]; warnings: string[] } => {
+    const failures: string[] = [];
+    const warnings: string[] = [];
+    for (const pat of SLOP_PATTERNS) {
+      // One finding per place, so that a small fix is blamed for a new TODO but not for an old one
+      for (const _ of content.matchAll(new RegExp(pat.regex.source, `${pat.regex.flags.replace("g", "")}g`))) {
+        failures.push(`Anti-slop violation in '${outRel}': ${pat.label}`);
+      }
+    }
+    for (const sec of scanContentForSecrets(outRel, content)) {
+      failures.push(`Secret leak violation in '${outRel}' [${sec.rule}]: ${sec.message}`);
+    }
+    if (hasDataPack) {
+      const sqlRes = checkSqlAndDataModel(outRel, content, { piiCandidates });
+      for (const f of sqlRes.findings) {
+        if (f.severity === "error") {
+          failures.push(`SQL/Data-Model violation in '${outRel}' [${f.rule}]: ${f.message}`);
+        } else {
+          warnings.push(`SQL/Data-Model warning in '${outRel}' [${f.rule}]: ${f.message}`);
+        }
+      }
+    }
+    const etlCfg = project.config.quality_checks?.etl;
+    const etlEnabled = etlCfg?.enabled ?? hasDataPack;
+    if (etlEnabled) {
+      const etlRes = analyzeEtlSource(content, outRel, etlCfg);
+      for (const e of etlRes.errors) {
+        failures.push(`ETL violation in '${outRel}' [${e.rule}]: ${e.message}`);
+      }
+      for (const w of etlRes.warnings) {
+        warnings.push(`ETL warning in '${outRel}' [${w.rule}]: ${w.message}`);
+      }
+    }
+    const aiCfg = project.config.quality_checks?.ai;
+    const hasAiPack = project.activePacks.some((p) => p.id === "ai-data-product");
+    const aiEnabled = aiCfg?.enabled ?? hasAiPack;
+    if (aiEnabled) {
+      const aiRes = analyzeAiSource(content, outRel, aiCfg);
+      for (const e of aiRes.errors) {
+        failures.push(`AI Data Product violation in '${outRel}' [${e.rule}]: ${e.message}`);
+      }
+      for (const w of aiRes.warnings) {
+        warnings.push(`AI Data Product warning in '${outRel}' [${w.rule}]: ${w.message}`);
+      }
+    }
+    const testIntCfg = project.config.quality_checks?.test_integrity;
+    if (testIntCfg?.enabled !== false) {
+      const testRes = checkTestIntegrity(outRel, content, testIntCfg);
+      for (const e of testRes.errors) {
+        failures.push(`Test integrity violation in '${outRel}:${e.line}' [${e.rule}]: ${e.message}`);
+      }
+      for (const w of testRes.warnings) {
+        warnings.push(`Test integrity warning in '${outRel}:${w.line}' [${w.rule}]: ${w.message}`);
+      }
+    }
+    return { failures, warnings };
+  };
   const checkedPaths = new Set<string>();
   for (const t of project.context.tasks ?? []) {
     for (const outRel of t.output_paths ?? []) {
@@ -349,58 +419,12 @@ export function evaluateStaticReviewArtifacts(
       checkedPaths.add(outRel);
       const full = path.join(project.rootDir, outRel);
       if (!fs.existsSync(full)) continue;
-      const content = fs.readFileSync(full, "utf8");
-      for (const pat of SLOP_PATTERNS) {
-        if (pat.regex.test(content)) {
-          failures.push(`Anti-slop violation in '${outRel}': ${pat.label}`);
-        }
-      }
-      for (const sec of scanContentForSecrets(outRel, content)) {
-        failures.push(`Secret leak violation in '${outRel}' [${sec.rule}]: ${sec.message}`);
-      }
-      if (hasDataPack) {
-        const sqlRes = checkSqlAndDataModel(outRel, content, { piiCandidates });
-        for (const f of sqlRes.findings) {
-          if (f.severity === "error") {
-            failures.push(`SQL/Data-Model violation in '${outRel}' [${f.rule}]: ${f.message}`);
-          } else {
-            warnings.push(`SQL/Data-Model warning in '${outRel}' [${f.rule}]: ${f.message}`);
-          }
-        }
-      }
-      const etlCfg = project.config.quality_checks?.etl;
-      const etlEnabled = etlCfg?.enabled ?? hasDataPack;
-      if (etlEnabled) {
-        const etlRes = analyzeEtlSource(content, outRel, etlCfg);
-        for (const e of etlRes.errors) {
-          failures.push(`ETL violation in '${outRel}' [${e.rule}]: ${e.message}`);
-        }
-        for (const w of etlRes.warnings) {
-          warnings.push(`ETL warning in '${outRel}' [${w.rule}]: ${w.message}`);
-        }
-      }
-      const aiCfg = project.config.quality_checks?.ai;
-      const hasAiPack = project.activePacks.some((p) => p.id === "ai-data-product");
-      const aiEnabled = aiCfg?.enabled ?? hasAiPack;
-      if (aiEnabled) {
-        const aiRes = analyzeAiSource(content, outRel, aiCfg);
-        for (const e of aiRes.errors) {
-          failures.push(`AI Data Product violation in '${outRel}' [${e.rule}]: ${e.message}`);
-        }
-        for (const w of aiRes.warnings) {
-          warnings.push(`AI Data Product warning in '${outRel}' [${w.rule}]: ${w.message}`);
-        }
-      }
-      const testIntCfg = project.config.quality_checks?.test_integrity;
-      if (testIntCfg?.enabled !== false) {
-        const testRes = checkTestIntegrity(outRel, content, testIntCfg);
-        for (const e of testRes.errors) {
-          failures.push(`Test integrity violation in '${outRel}:${e.line}' [${e.rule}]: ${e.message}`);
-        }
-        for (const w of testRes.warnings) {
-          warnings.push(`Test integrity warning in '${outRel}:${w.line}' [${w.rule}]: ${w.message}`);
-        }
-      }
+      const found = inspectFile(outRel, fs.readFileSync(full, "utf8"));
+      // A small fix answers for what it changed, not for what was already in the file
+      const before = isFix(project.context) ? contentBeforeFix(project.rootDir, project.context, outRel) : null;
+      const known = before === null ? { failures: [], warnings: [] } : inspectFile(outRel, before);
+      failures.push(...new Set(withoutKnown(found.failures, known.failures)));
+      warnings.push(...withoutKnown(found.warnings, known.warnings));
     }
   }
 

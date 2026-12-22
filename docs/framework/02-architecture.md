@@ -158,8 +158,8 @@ flowchart TD
 | **Autonomous Zero-Human** | `factory run --autonomous --review-phases --qa-mode agent-then-human` | Cross-driver agents author, answer, review, fix, and verify end-to-end; gates auto-approve *only* after mechanical gatekeepers and independent reviewers pass (every auto-approval is logged in the audit TSV and PR ledger). |
 
 ### Execution Presets & Pre-Flight Cost Control
-- **`--preset demo`** (`config.demo.yaml`): Balanced models (`sonnet` / `gpt-5.4`) with `low` reasoning effort and `600s` per-worker timeout (~4x faster & lower cost, identical mechanical checks).
-- **`--preset prod`** (`config.prod.yaml`): Reasoning-tier models (`opus` / `gpt-5.4`) with `high` reasoning effort, `900s` timeout, and strict human-in-the-loop gates.
+- **`--preset demo`** (`config.demo.yaml`): Balanced models (`sonnet` / `gpt-6.2-sol`) with `low` reasoning effort and `600s` per-worker timeout (~4x faster & lower cost, identical mechanical checks).
+- **`--preset prod`** (`config.prod.yaml`): Reasoning-tier models (`opus` / `gpt-6.2-sol`) with `high` reasoning effort, `900s` timeout, and strict human-in-the-loop gates.
 - **Pre-Flight Estimator**: Every `factory run` / `resume` (and standalone `bun run estimate`) displays remaining stages, resolved models, estimated tokens, USD spend, and budget status — prompting `[y/N]` unless `--yes` / `SDD_AUTO_APPROVE=1` is set.
 
 ---
@@ -249,6 +249,7 @@ sdd-experiment/
 
 | Tier | Semver | When to Use | Re-Entry Point | Typical Token Cost |
 |---|---|---|---|---|
+| **Small fix** | None | A bug or small change that one or two sentences describe | [`sdd fix`](../guides/small-fixes.md): straight to **Stage 4** with the description as the spec, then review and verification | About four agent calls |
 | **Tier 1: Amendment** | `PATCH` | Localized rule tweak or bug fix affecting 1–2 tasks | Record spec delta → invalidate affected task IDs → **Stage 4 (`/sdd-code`)** with task-scoped spec slice | Lowest (`<= 10k` budget) |
 | **Tier 2: Partial Re-run** | `MINOR` | New field/endpoint, changed join/null rule, updated acceptance criteria | **Stage 2 (`/sdd-spec`)** for affected section → re-plan affected DAG subgraph | Moderate (`<= 40k` budget) |
 | **Tier 3: Full Re-run** | `MAJOR` | Upstream schema overhaul, new bounded context, or architectural pivot | **Stage 0 (`/sdd-scan` + `/sdd-explainer`)** → full lifecycle | Full (`<= 270k` budget) |

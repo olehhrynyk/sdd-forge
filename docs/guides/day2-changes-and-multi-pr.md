@@ -8,6 +8,8 @@ This operational runbook shows how to run **dozens of concurrent feature/fix ini
 
 ## 1. Spin Up Sharded Initiatives (Zero Branch/Context Contention)
 
+For one small change, [`sdd fix`](small-fixes.md) is enough and needs none of the steps below.
+
 Never share a single `.sdd/context.yaml` across concurrent PRs. Create an isolated sharded initiative per feature, ticket, or change request:
 
 ```bash
@@ -18,6 +20,8 @@ bun run initiative new -- --id add-cohort-view --title "Add 30-day cohort retent
 # Inspect all active initiatives and their stages
 bun run initiative list
 ```
+
+Ticket keys work as ids: `--id DATA-42` creates `.sdd/initiatives/data-42/` and the branch `sdd/data-42`, and puts `DATA-42:` in front of the title, so your tracker links the pull request. `--initiative` accepts both spellings.
 
 Each initiative gets its own `.sdd/initiatives/<id>/context.yaml`, dedicated spec tree, isolated Git worktree (`<git-common-dir>/sdd-worktrees/<id>`), and independent branch (`sdd/<id>`).
 

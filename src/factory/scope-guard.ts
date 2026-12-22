@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { scanContentForSecrets } from "../secret-scanner.ts";
 import type { PrSizeBudgetConfig, SddTask } from "../types.ts";
+import { listHeldProjectFiles, listHeldUserFiles, revertWorkerEdit } from "./user-changes.ts";
 
 export interface WaveOutputPathCollision {
   waveIndex: number;
@@ -90,6 +91,7 @@ const EPHEMERAL_PREFIXES = [
   ".sdd/cache/",
   ".sdd/worktrees/",
   ".sdd/prs/",
+  ".sdd/backup/",
   "__pycache__/",
   ".pytest_cache/",
   ".mypy_cache/",
@@ -157,15 +159,14 @@ function isEphemeralPath(rel: string): boolean {
   return EPHEMERAL_PREFIXES.some((prefix) => norm === prefix.slice(0, -1) || norm.startsWith(prefix));
 }
 
-function isTestPath(rel: string): boolean {
+export function isTestPath(rel: string): boolean {
   const norm = normalizeScopePath(rel);
   return (
-    norm.startsWith("tests/") ||
-    norm.includes("/tests/") ||
-    /\.test\.[cm]?[jt]sx?$/i.test(norm) ||
-    /\.spec\.[cm]?[jt]sx?$/i.test(norm) ||
+    /(^|\/)(tests?|spec|__tests__)\//.test(norm) ||
+    /\.(test|spec)\.[cm]?[jt]sx?$/i.test(norm) ||
     /(^|\/)test_[^/]+\.py$/i.test(norm) ||
-    /_test\.py$/i.test(norm)
+    /_(test|spec)\.(py|go|rb|exs|dart)$/i.test(norm) ||
+    /Tests?\.(java|kt|cs|swift|php|scala)$/.test(norm)
   );
 }
 
@@ -457,7 +458,11 @@ export function auditWorktreeDiffScope(
       continue;
     }
 
-    // 3. Declared output_paths scope wall
+    // 3. Declared output_paths scope wall. Without declared paths, the wall is the project itself.
+    if (normalizedAllowed.length === 0 && norm.startsWith("../")) {
+      violations.push({ kind: "out_of_scope", path: norm, detail: `Worker ${change.kind} '${norm}' outside this project.` });
+      continue;
+    }
     if (normalizedAllowed.length > 0 && !matchesAllowedOutputPath(norm, normalizedAllowed)) {
       violations.push({
         kind: "out_of_scope",
@@ -541,11 +546,7 @@ export function detectUnauthorizedMutations(
   const revertedPaths: string[] = [];
   if (revertTracked && before.isGitRepo && revertCandidates.length > 0) {
     for (const rel of revertCandidates) {
-      const checkTracked = runGit(["ls-files", "--error-unmatch", "--", rel], rootDir);
-      if (checkTracked.ok) {
-        const res = runGit(["checkout", "--", rel], rootDir);
-        if (res.ok) revertedPaths.push(rel);
-      }
+      if (revertWorkerEdit(rootDir, rel)) revertedPaths.push(rel);
     }
   }
 
@@ -615,11 +616,7 @@ export function detectPreImplementationMutations(
   if (revertOnViolation) {
     if (before.isGitRepo && trackedRevertCandidates.length > 0) {
       for (const rel of trackedRevertCandidates) {
-        const checkTracked = runGit(["ls-files", "--error-unmatch", "--", rel], rootDir);
-        if (checkTracked.ok) {
-          const res = runGit(["checkout", "--", rel], rootDir);
-          if (res.ok) revertedPaths.push(rel);
-        }
+        if (revertWorkerEdit(rootDir, rel)) revertedPaths.push(rel);
       }
     }
 
@@ -711,7 +708,7 @@ export interface PrSizeBudgetEvaluation {
   notes: string[];
 }
 
-function isExcludedFromDiffBudget(relPath: string, patterns: string[]): boolean {
+export function isExcludedFromDiffBudget(relPath: string, patterns: string[] = DEFAULT_PR_SIZE_EXCLUDES): boolean {
   const norm = normalizeScopePath(relPath);
   const base = path.basename(norm);
   for (const raw of patterns) {
@@ -776,10 +773,12 @@ export function measureGitDiffBudget(
 
   const byPath = new Map<string, DiffBudgetFileStat>();
   const excludedSet = new Set<string>();
+  // Not part of the change under review
+  const heldBack = new Set([...listHeldUserFiles(rootDir), ...listHeldProjectFiles(rootDir)]);
 
   const recordFile = (rawPath: string, added: number, deleted: number, binary: boolean) => {
     const norm = normalizeScopePath(rawPath);
-    if (!norm) return;
+    if (!norm || heldBack.has(norm)) return;
     if (onlySet && !onlySet.has(norm)) return;
     if (isExcludedFromDiffBudget(norm, excludePatterns)) {
       excludedSet.add(norm);

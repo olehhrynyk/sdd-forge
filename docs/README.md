@@ -24,6 +24,7 @@ SDD Forge documentation is organized into two tracks:
 | Guide | What It Covers |
 |---|---|
 | **[quickstart-demo.md](guides/quickstart-demo.md)** | Copy-paste playbook for offline demos, live Claude/Codex/Antigravity Factory runs, Q&A, `--rung draft`, `inbox`, `fuzz`, `garden`, and `retro` |
+| **[small-fixes.md](guides/small-fixes.md)** | `sdd fix`: one small change with a test, two reviews and your approval, or done in your own session |
 | **[onboarding-and-inputs.md](guides/onboarding-and-inputs.md)** | Declarative `bun run onboard`, canonical `inputs/` contract, mechanical PII/secret hygiene (`IMP-002`), SHA-256 provenance drift (`IMP-001`), and `.sdd/inputs-manifest.md` |
 | **[drivers-auth-and-budgets.md](guides/drivers-auth-and-budgets.md)** | Configuring all 5 drivers (`claude-cli`, `codex-cli`, `antigravity-cli`, `openhands`, `mock`), cross-vendor `role_drivers`, `factory doctor` & `mcp_policy`, USD/token circuit breakers, silence watchdog, and `context_board` |
 | **[data-product-adoption.md](guides/data-product-adoption.md)** | Zero-to-production handbook for Data Engineering teams (Prep -> Stage 6 Reconciliation & Day-2 changes) |

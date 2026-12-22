@@ -7,12 +7,12 @@ description: Deterministic completeness, schema, anti-slop, and gatekeeper check
 
 ## Overview
 
-Executable circuit breaker between every SDD stage. Runs `bun src/cli.ts check --stage <stage>` plus `bun run validate` and `bun run upstream:check` so no stage advances on LLM confidence alone.
+Executable circuit breaker between every SDD stage. Runs `bun src/cli.ts check --stage <stage>` plus `bun run compile:check` so no stage advances on LLM confidence alone.
 
 ## When to Use
 
 - Automatically at the end of `/sdd-explainer`, `/sdd-interviewer`, `/sdd-spec`, `/sdd-planner`, `/sdd-code`, and `/sdd-review`.
-- Manually anytime via `bun src/cli.ts check --stage <stage>` or `bun run check:all`.
+- Manually anytime via `bun src/cli.ts check --stage <stage>`.
 
 ## Stage Verification Commands
 

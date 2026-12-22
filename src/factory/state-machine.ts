@@ -98,7 +98,8 @@ export function planNextFactoryAction(
 ): FactoryAction {
   const ctx = project.context;
   const stage = ctx.stage.current;
-  const reviewEveryPhase = overrides?.reviewEveryPhase ?? Boolean(project.config.factory?.review_every_phase);
+  const reviewEveryPhase =
+    overrides?.reviewEveryPhase ?? (ctx.initiative.change_tier !== "fix" && Boolean(project.config.factory?.review_every_phase));
   const autonomous = overrides?.autonomous ?? Boolean(project.config.factory?.autonomous);
   const rawQaMode = overrides?.qaMode ?? project.config.factory?.qa_mode ?? "direct";
   const qaMode = autonomous && rawQaMode === "human" ? "agent-then-human" : rawQaMode;

@@ -4,7 +4,18 @@ export type GovernanceProfile = "strict" | "balanced" | "fast";
 export type GateMode = "human" | "auto" | "disabled";
 export type SyncMode = "canonical-primary" | "engine-primary";
 export type SpecEngineId = "native-sdd" | "openspec" | "github-speckit" | "kiro";
-export type RuntimeId = "claude-code" | "codex" | "gemini-cli" | "cursor" | "copilot" | "antigravity";
+export type RuntimeId =
+  | "claude-code"
+  | "codex"
+  | "antigravity"
+  | "cursor"
+  | "copilot"
+  | "gemini-cli"
+  | "opencode"
+  | "zed"
+  | "kiro-cli";
+/** A model name, or one name per Factory driver (e.g. { "claude-cli": "opus", "codex-cli": "gpt-6.2-sol" }). */
+export type ModelChoice = string | Partial<Record<FactoryDriverId, string>>;
 export type FactoryMode = "none" | "in-session" | "headless" | "all";
 export type FactoryDriverId = "mock" | "claude-cli" | "codex-cli" | "antigravity-cli" | "openhands" | "in-session";
 export type FactoryPresetId = "demo" | "prod";
@@ -315,6 +326,8 @@ export interface SddConfig {
       triggers?: string[];
     };
     token_budget?: Record<string, number>;
+    /** Above this a small fix is not small any more and always needs a person to merge it. Default: 8 files, 300 lines. */
+    fix_limits?: { max_files?: number; max_lines?: number };
     inputs_hygiene?: InputsHygieneConfig;
   };
   domain_packs: Array<{
@@ -410,7 +423,11 @@ export interface SddConfig {
   review_lenses?: ReviewLensConfig[];
   model_policy?: {
     default_tier?: string;
-    roles?: Record<string, { tier: string; effort?: string }>;
+    /** Exact model for every role, or one per driver. */
+    model?: ModelChoice;
+    roles?: Record<string, { tier?: string; effort?: string; model?: ModelChoice }>;
+    /** USD per 1M tokens for models we have no price for, or your negotiated rates. */
+    pricing?: Record<string, { input: number; output: number; cache_read?: number }>;
   };
 }
 
@@ -454,7 +471,11 @@ export interface SddContext {
   initiative: {
     id: string;
     title: string;
-    change_tier: "initial" | "amendment" | "partial_rerun" | "full_rerun";
+    change_tier: "initial" | "amendment" | "partial_rerun" | "full_rerun" | "fix";
+    /** Why a person must approve the merge whatever the autonomy rung, e.g. a small fix that grew large. */
+    needs_person?: string | null;
+    /** Commit a small fix started from, so its change can be told apart from what was there before. */
+    base_commit?: string | null;
     active_module?: string | null;
     capability_map_path?: string | null;
   };
@@ -599,6 +620,10 @@ export interface RuntimeAdapterSpec {
     commands_dir?: string | null;
     plugin_manifest?: string;
     hooks_config?: string;
+    /** The tool's own file for MCP servers (`mcpServers`), when it does not read the shared `.mcp.json`. */
+    mcp_config?: string;
+    /** Other settings this tool needs, written to `mcp_config`. */
+    settings?: Record<string, unknown>;
   };
   invocation: {
     user_stage_format: string;
@@ -669,6 +694,8 @@ export interface EmittedFile {
 }
 
 export interface LoadedProject {
+  /** The project uses a framework installed elsewhere (`@sdd/...` paths), so its generated files must be self-contained. */
+  usesInstalledFramework: boolean;
   rootDir: string;
   /** Relative path to active context file ('.sdd/context.yaml' or '.sdd/initiatives/<id>/context.yaml') */
   contextPath: string;

@@ -6,14 +6,14 @@
 
 ## Non-Negotiable Anti-Slop Rules
 
-1. **Stay Inside Declared `output_paths`**: Never modify files outside your assigned task's `output_paths` in `.sdd/context.yaml`.
+1. **Stay Inside Declared `output_paths`**: Never modify files outside your assigned task's `output_paths`. A small fix declares none: change only what its description needs, plus the test.
 2. **Seam-First TDD (Red → Green)**: Follow the pinned `tdd` skill. Never write tautological assertions or mock internal collaborators.
 3. **Zero Slop Before Handoff**: Follow pinned `deslop`:
    - Remove redundant defensive wrappers, one-use helper abstractions, dead code, leftover `TODO`/`FIXME`, and narrating comments.
    - Never add `@ts-ignore`, `@ts-nocheck`, or `eslint-disable`.
 4. **Evidence Over Confidence**: Every claim ("tests pass", "bug fixed", "no PII leaks") MUST include the exact command run and observed output. Unverified review findings are dropped per `interrogate`.
 5. **No Nested Subagent Spawns**: Do not recursively spawn subagents; return concise evidence and sparse pointers to the main orchestrator.
-6. **Query the Data Product Context Graph First** (`codegraph` via `.mcp.json`): Before broad `Grep`/`Glob`, query the connected graph MCP for structural dependencies, SQL table lineage, contract links, and change blast radius.
+6. **Query the Context Graph First** (`codegraph` via `.mcp.json`): Before broad `Grep`/`Glob`, query the connected graph MCP for structural dependencies, SQL table lineage, contract links, and change blast radius.
 
 ## Inherited Upstream Subagent Discipline (`pstack/worker.md`)
 

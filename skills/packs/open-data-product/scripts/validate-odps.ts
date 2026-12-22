@@ -257,10 +257,9 @@ export function validateOdpsFile(filePath: string): OdpsValidationResult {
   };
 }
 
-if (import.meta.main) {
-  const target = process.argv[2] ?? "skills/packs/open-data-product/templates/odps-4.0.template.yaml";
-  const resolved = path.resolve(process.cwd(), target);
-  const res = validateOdpsFile(resolved);
+/** Prints a validation report for `target` and returns the process exit code. */
+export function reportOdpsValidation(target: string): number {
+  const res = validateOdpsFile(path.resolve(process.cwd(), target));
   if (res.warnings.length > 0) {
     console.warn("Warnings:");
     for (const w of res.warnings) console.warn(`  - ${w}`);
@@ -268,7 +267,7 @@ if (import.meta.main) {
   if (!res.ok) {
     console.error(`FAIL: ODPS 4.0 validation failed for ${target} (${res.errors.length} error(s)):`);
     for (const e of res.errors) console.error(`  - ${e}`);
-    process.exit(1);
+    return 1;
   }
   const odcsNote = res.odcsResult
     ? `, odcs='${res.odcsResult.id}' (${res.odcsResult.tables.length} table(s), ${res.odcsResult.columns.length} cols)`
@@ -276,4 +275,9 @@ if (import.meta.main) {
   console.log(
     `PASS: Valid ODPS 4.0 manifest '${res.productId}' (visibility=${res.visibility}, ports=[${res.outputPorts.join(", ")}], refsChecked=${res.refsChecked}${odcsNote}).`,
   );
+  return 0;
+}
+
+if (import.meta.main) {
+  process.exit(reportOdpsValidation(process.argv[2] ?? "skills/packs/open-data-product/templates/odps-4.0.template.yaml"));
 }

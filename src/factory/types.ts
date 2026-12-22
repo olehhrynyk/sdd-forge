@@ -24,6 +24,8 @@ export interface WorkerBrief {
   role: string;
   stage: string;
   model: string;
+  /** Someone picked `model` explicitly, so a CLI with its own default model must use it. */
+  modelChosen?: boolean;
   effort: string;
   cwd: string;
   workerPreamblePath: string;

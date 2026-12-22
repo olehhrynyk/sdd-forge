@@ -10,6 +10,7 @@ import type {
   VerificationAttestation,
 } from "../../types.ts";
 import { atomicWriteFileSync, resolveRepoStateDir, withFileLockSync } from "../concurrency.ts";
+import { hasFactoryChanges, stageFactoryChanges, unstageHeldFiles } from "../user-changes.ts";
 
 export interface VcsAdapter {
   id: VcsProviderId;
@@ -422,15 +423,14 @@ export class LocalGitVcsAdapter implements VcsAdapter {
       return null;
     }
     if (!runGit(["rev-parse", "--is-inside-work-tree"], opts.rootDir).ok) return null;
-    const status = runGit(["status", "--porcelain"], opts.rootDir);
-    if (!status.stdout) return null;
+    if (!hasFactoryChanges(opts.rootDir)) return null;
 
     if (opts.actionId) {
       pr.completed_action_ids = [...new Set([...(pr.completed_action_ids ?? []), opts.actionId])];
       persistPullRequest(opts.rootDir, pr, this.config);
     }
 
-    runGit(["add", "-A"], opts.rootDir);
+    if (!stageFactoryChanges(opts.rootDir)) return null;
     const secretScan = scanStagedSecrets(opts.rootDir);
     if (!secretScan.ok) {
       runGit(["reset"], opts.rootDir);
@@ -535,6 +535,7 @@ export class LocalGitVcsAdapter implements VcsAdapter {
     if (isGit) {
       // Ensure any final PR ledger metadata on the change branch is committed before merging
       this.commitStage({ rootDir: opts.rootDir, pr, stage: "finalize", message: `finalize ${pr.id} before merge` });
+      unstageHeldFiles(opts.rootDir);
     }
 
     if (isGit) {
@@ -699,14 +700,20 @@ export class LocalGitVcsAdapter implements VcsAdapter {
         mergeLock,
         () => {
           const prsDirRel = this.config.prs_dir ?? ".sdd/prs";
-          runGit(
-            ["add", "--", path.posix.join(prsDirRel, `${pr.id}.yaml`), path.posix.join(prsDirRel, `${pr.id}.md`)],
-            mergeOutcome.mergeCwd,
-          );
-          const staged = runGit(["diff", "--cached", "--name-only"], mergeOutcome.mergeCwd).stdout;
+          const ledgerFiles = [`${pr.id}.yaml`, `${pr.id}.md`].map((f) => path.posix.join(prsDirRel, f));
+          runGit(["add", "--", ...ledgerFiles], mergeOutcome.mergeCwd);
+          const staged = runGit(["diff", "--cached", "--name-only", "--", ...ledgerFiles], mergeOutcome.mergeCwd).stdout;
           if (staged) {
+            // Name the files: this can be the person's own checkout, with other changes already staged
             runGit(
-              [...GIT_AUTHOR_FLAGS, "commit", "-m", `sdd(${pr.initiative_id}/pr-ledger): record merged ${pr.id}`],
+              [
+                ...GIT_AUTHOR_FLAGS,
+                "commit",
+                "-m",
+                `sdd(${pr.initiative_id}/pr-ledger): record merged ${pr.id}`,
+                "--",
+                ...ledgerFiles,
+              ],
               mergeOutcome.mergeCwd,
             );
           }

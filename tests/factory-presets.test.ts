@@ -2,9 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { estimateRemainingRunCost } from "../src/cost-tracker.ts";
-import { resolveRoleModel, runFactory } from "../src/factory/orchestrator.ts";
+import { runFactory } from "../src/factory/orchestrator.ts";
 import { FACTORY_PRESETS } from "../src/factory/presets.ts";
 import { loadProject } from "../src/loader.ts";
+import { resolveRoleModel } from "../src/models.ts";
 import { createTempStarterRepo } from "./helpers/fixture.ts";
 
 const tempDirs: string[] = [];
@@ -21,8 +22,8 @@ describe("Factory Execution Presets (demo vs prod)", () => {
     tempDirs.push(tmp);
     const project = loadProject(tmp);
 
-    const demoSpec = resolveRoleModel(project, "spec_author", "claude-cli", "demo");
-    const prodSpec = resolveRoleModel(project, "spec_author", "claude-cli", "prod");
+    const demoSpec = resolveRoleModel(project, "spec_author", "claude-cli", { preset: "demo" });
+    const prodSpec = resolveRoleModel(project, "spec_author", "claude-cli", { preset: "prod" });
     expect(demoSpec.model).toContain("sonnet");
     expect(demoSpec.effort).toBe("low");
     expect(prodSpec.model).toContain("opus");
@@ -34,8 +35,8 @@ describe("Factory Execution Presets (demo vs prod)", () => {
     // Reset stage to discovery so all stages are estimated
     project.context.stage.current = "discovery";
     project.context.checks = {};
-    const demoEst = estimateRemainingRunCost(project, "claude-cli", "demo");
-    const prodEst = estimateRemainingRunCost(project, "claude-cli", "prod");
+    const demoEst = estimateRemainingRunCost(project, "claude-cli", { preset: "demo" });
+    const prodEst = estimateRemainingRunCost(project, "claude-cli", { preset: "prod" });
     expect(demoEst.estimatedCostUsd).toBeLessThan(prodEst.estimatedCostUsd);
   });
 

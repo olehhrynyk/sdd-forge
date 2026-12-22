@@ -52,7 +52,7 @@ describe("IMP-017: Zero-Cost Driver & MCP Harness Preflight (factory doctor) + U
       return {
         ok: true,
         exitCode: 0,
-        stdout: "codex exec --ephemeral -o FILE --skip-git-repo-check",
+        stdout: "codex exec --ephemeral -o FILE --skip-git-repo-check --json",
         stderr: "",
       };
     };

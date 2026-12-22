@@ -160,7 +160,9 @@ describe("IMP-004: Path-Triggered Specialist Lenses", () => {
       const stdBrief = seenBriefs.find((b) => b.role === "reviewer_standards");
       expect(stdBrief).toBeDefined();
       expect(stdBrief!.objective).toContain("devops-infra");
-      expect(stdBrief!.pointers.some((p) => p.includes("devops-platform-gates.md"))).toBe(true);
+      const checklist = stdBrief!.pointers.find((p) => p.includes("devops-platform-gates.md"));
+      expect(checklist).toBe(".sdd/packs/devops-platform/checklists/devops-platform-gates.md");
+      expect(fs.existsSync(path.join(dir, checklist!))).toBe(true);
       expect(stdBrief!.pointers.some((p) => p.includes("data-product-gates.md"))).toBe(true);
       // Preserves 2-call Stage 5 review budget (only reviewer_standards + reviewer_spec)
       expect(seenBriefs.filter((b) => b.stage === "validation").length).toBe(2);

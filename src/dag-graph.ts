@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { computeTaskWaves, resolveEffectiveGates } from "./loader.ts";
+import { FACTORY_ROLES, resolveRoleDriver, resolveRoleModel } from "./models.ts";
 import type { LoadedProject } from "./types.ts";
 
 export interface DagNode {
@@ -72,16 +73,6 @@ function escHtml(val: unknown): string {
 
 function safeId(prefix: string, raw: string): string {
   return `${prefix}_${raw.replace(/[^a-zA-Z0-9_]/g, "_")}`;
-}
-
-function resolveRoleModel(project: LoadedProject, role: string): { model: string; effort: string } {
-  const policy = project.config.model_policy?.roles?.[role];
-  const tier = policy?.tier ?? project.config.model_policy?.default_tier ?? "balanced";
-  const effort = policy?.effort ?? "medium";
-  const primaryRuntime = project.runtimeAdapters[0];
-  const resolved = primaryRuntime?.model_tiers?.[tier];
-  const model = resolved?.models ? resolved.models.join("+") : resolved?.model ?? tier;
-  return { model, effort };
 }
 
 function readAuditEntries(project: LoadedProject): AuditEntry[] {
@@ -243,10 +234,10 @@ export function buildExecutionDag(project: LoadedProject): ExecutionDagArtifact 
   }
 
   // 1. Agent / Role Nodes
-  const configuredRoles = Object.keys(project.config.model_policy?.roles ?? {});
-  const allRoles = [...new Set([...configuredRoles, ...executedRoles])];
+  const allRoles = [...new Set([...FACTORY_ROLES, ...executedRoles])];
   for (const role of allRoles) {
-    const { model, effort } = resolveRoleModel(project, role);
+    const driverId = resolveRoleDriver(project, role, project.config.factory?.driver ?? "claude-cli");
+    const { model, effort } = resolveRoleModel(project, role, driverId);
     const actualModel = roleModelObserved.get(role) ?? model;
     const ran = executedRoles.has(role);
     addNode({

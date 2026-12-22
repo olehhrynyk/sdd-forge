@@ -22,7 +22,7 @@ SDD Forge invokes official, unmodified CLI tools or HTTP servers — **no OAuth 
 |---|---|---|---|---|
 | **`claude-cli`** | `claude -p` | `claude` login (OAuth/keychain or `ANTHROPIC_API_KEY`) | `readonly`: `Read,Glob,Grep`<br>`verify`: `+Bash`<br>`edit`: `+Edit,Write` + `--permission-mode acceptEdits` | Override binary via `SDD_CLAUDE_BIN`. Honors `factory.mcp_policy`. |
 | **`codex-cli`** | `codex exec` | `codex login` or `OPENAI_API_KEY` | `readonly`: `-s read-only`<br>`verify`: `-s workspace-write`<br>`edit`: `--approve-for-me` | Override binary via `SDD_CODEX_BIN`, model via `SDD_CODEX_MODEL`. Strongest `--web` search driver (`--search`). |
-| **`antigravity-cli`** | `agy -p` | `agy` CLI auth (`~/.gemini/antigravity-cli/settings.json`) | `readonly`: `--sandbox`<br>`verify`: `--sandbox --dangerously-skip-permissions`<br>`edit`: `--dangerously-skip-permissions` | Override binary via `SDD_ANTIGRAVITY_BIN`, model label via `SDD_ANTIGRAVITY_MODEL`, keep sandbox in edit via `SDD_ANTIGRAVITY_SANDBOX=1`. |
+| **`antigravity-cli`** | `agy -p` | `agy` CLI auth (`~/.gemini/antigravity-cli/settings.json`) | `readonly`: `--sandbox`<br>`verify`: `--sandbox --dangerously-skip-permissions`<br>`edit`: `--dangerously-skip-permissions` | Override binary via `SDD_ANTIGRAVITY_BIN`, model via `SDD_ANTIGRAVITY_MODEL`, keep sandbox in edit via `SDD_ANTIGRAVITY_SANDBOX=1`. |
 | **`openhands`** | `openhands --headless --json` **or** HTTP Server | `LLM_API_KEY` / server auth | Passes `SDD_ACCESS_MODE`, omits `--always-approve` in `readonly` | Set `SDD_OPENHANDS_SERVER_URL` (+ `SDD_OPENHANDS_API_KEY`) for containerized HTTP mode, or `SDD_OPENHANDS_BIN` for CLI mode. See [infra/kestra-openhands/](../../infra/kestra-openhands/README.md). |
 | **`mock`** | In-process offline | None (`$0.00`) | Deterministic dry/offline tests | Used by `demo:factory` and CI tests. |
 
@@ -60,7 +60,39 @@ bun run factory run -- \
 
 ---
 
-## 3. `$0.00` Preflight Healthcheck (`factory doctor`) & `mcp_policy` (`IMP-017`)
+## 3. Choosing Models
+
+Without any setting, `factory.preset` decides: `demo` uses each vendor's balanced model at low effort, `prod` uses the stronger one for specs, plans and reviews. To choose yourself:
+
+```yaml
+# .sdd/config.yaml
+model_policy:
+  model: "opus"                              # every role
+  # model:                                   # or one per CLI
+  #   claude-cli: "opus"
+  #   codex-cli: "gpt-6.2-sol"
+  roles:                                     # single roles win over the line above
+    implementer: { model: "sonnet", effort: "medium" }
+    reviewer_spec: { tier: "reasoning", effort: "high" }   # or a tier instead of an exact model
+```
+
+For one run: `--model opus`, or per role `--model implementer=opus,reviewer_spec=gpt-6.2-sol`. This works for `factory run`, `fix` and `estimate`.
+
+**What wins**, from strongest to weakest: `--model`; the CLI's environment variable (`SDD_CLAUDE_MODEL`, `SDD_CODEX_MODEL`, `SDD_ANTIGRAVITY_MODEL`, `SDD_OPENHANDS_MODEL`); the role's `model`; `model_policy.model`; then the tier. For tier and effort: `--preset` on the command line; the role's own settings; `factory.preset`.
+
+- **A model from another vendor is skipped.** `model: "opus"` does not reach a reviewer that runs on Codex; it keeps its default. Names SDD Forge does not recognise, such as those of a gateway, are passed on as they are.
+- **Codex and Antigravity use the model from their own settings** unless you choose one here. Estimates and reports then name the tier's usual model, which may not be the one that ran.
+- **Prices** are the vendors' list prices of 2026-12-22. When a CLI reports its own cost, that is used instead. If the estimate says `Price unknown`, or you have negotiated rates, add them:
+
+```yaml
+model_policy:
+  pricing:                                   # USD per 1M tokens
+    our-gateway-model: { input: 2.0, output: 8.0, cache_read: 0.2 }
+```
+
+---
+
+## 4. `$0.00` Preflight Healthcheck (`factory doctor`) & `mcp_policy` (`IMP-017`)
 
 Upstream CLIs release daily and `.mcp.json` servers can silently break. Run `factory doctor` before paid runs to verify every active driver binary, its exact required CLI flags (cached by executable fingerprint `driver + path + size + mtime`), and live JSON-RPC 2.0 `initialize` + `tools/list` handshakes for every `.mcp.json` server — at **`$0.00` LLM cost**:
 
@@ -81,7 +113,7 @@ SDD Factory Doctor (362ms, $0.00 LLM cost) — PASS
 
 Drivers:
   [PASS] claude-cli — Driver 'claude-cli' (claude 2.1.327) passed capability preflight (3 flags verified).
-  [PASS] codex-cli — Driver 'codex-cli' (codex 0.179.0-alpha.5.1) passed capability preflight (3 flags verified).
+  [PASS] codex-cli — Driver 'codex-cli' (codex 0.179.0-alpha.5.1) passed capability preflight (4 flags verified).
   [PASS] antigravity-cli — Driver 'antigravity-cli' (agy 1.5.31) passed capability preflight (2 flags verified).
 
 MCP Servers (.mcp.json):
@@ -110,7 +142,7 @@ factory:
 
 ---
 
-## 4. Cumulative Cost & Token Circuit Breakers (`IMP-012`)
+## 5. Cumulative Cost & Token Circuit Breakers (`IMP-012`)
 
 Never let a looping run burn unbounded spend. Configure hard ceilings plus a soft wrap-up warning:
 
@@ -134,7 +166,7 @@ bun run factory run -- --driver claude-cli --max-cost 5.0 --max-tokens 250000 --
 
 ---
 
-## 5. Activity-Aware Silence Watchdog & SIGKILL Escalation (`IMP-015`)
+## 6. Activity-Aware Silence Watchdog & SIGKILL Escalation (`IMP-015`)
 
 Every live CLI subprocess runs through `runWatchedSubprocess()` ([src/factory/watchdog.ts](../../src/factory/watchdog.ts)):
 
@@ -149,7 +181,7 @@ Every live CLI subprocess runs through `runWatchedSubprocess()` ([src/factory/wa
 
 ---
 
-## 6. Opt-In DeLM Shared Context Board (`IMP-016`)
+## 7. Opt-In DeLM Shared Context Board (`IMP-016`)
 
 For multi-wave initiatives and parallel batch runs, enable the zero-dependency file-backed **DeLM Shared Context Board** so Wave 1 discoveries, verified `PATCH_SUMMARY` notes, and `FAIL` warnings flow into Wave 2 workers, reviewers, and fix cycles without dirtying Git worktrees or bloating prompts:
 

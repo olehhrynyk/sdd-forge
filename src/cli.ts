@@ -29,6 +29,7 @@ import {
 import { runSkillAbEval } from "./evolve-ab.ts";
 import { evaluateImprovementOutcomes } from "./evolve-outcomes.ts";
 import {
+  DOMAIN_PACKS,
   loadOnboardManifest,
   onboardProject,
   writeOnboardTemplate,
@@ -37,7 +38,9 @@ import {
 import { runProjectTypedReconciliation } from "./typed-reconciler.ts";
 import {
   checkProjectHealth,
+  type CompileResult,
   compileProject,
+  listRuntimeIds,
   resolveSelectedStack,
   setProjectStack,
   syncProject,
@@ -86,6 +89,7 @@ import {
   computeTaskWaves,
   discoverProjects,
   initInitiative,
+  normalizeInitiativeId,
   listInitiatives,
   loadProject,
   resolveActiveProjectRoot,
@@ -93,6 +97,21 @@ import {
   scaffoldDataProduct,
   setActiveProject,
 } from "./loader.ts";
+import { findFlagProblems, SWITCHES } from "./cli-flags.ts";
+import { finishFix } from "./fix-finish.ts";
+import { listOpenFixes, startFix } from "./fix.ts";
+import { type ModelFlag, parseModelFlag } from "./models.ts";
+import {
+  BUNDLED_MCP_SERVERS,
+  type BundledMcpServer,
+  commandHint,
+  frameworkVersion,
+  isInsideFramework,
+  mcpServerScript,
+  putSddOnPath,
+} from "./framework.ts";
+import { holdBackUserFiles } from "./factory/user-changes.ts";
+import { BACKUP_DIR } from "./managed-files.ts";
 import { sliceSpecForTask } from "./spec-slicer.ts";
 import type {
   AutonomyRung,
@@ -120,10 +139,13 @@ function parseArgs(argv: string[]) {
       flags.yes = true;
     } else if (arg === "-h") {
       flags.h = true;
+    } else if (/^--[a-z0-9-]+=/i.test(arg)) {
+      const eq = arg.indexOf("=");
+      flags[arg.slice(2, eq)] = arg.slice(eq + 1) || true;
     } else if (arg.startsWith("--")) {
       const key = arg.slice(2);
       const next = argv[i + 1];
-      if (next && (!next.startsWith("-") || /^-\d+(?:\.\d+)?$/.test(next))) {
+      if (next && !SWITCHES.has(key) && (!next.startsWith("-") || /^-\d+(?:\.\d+)?$/.test(next))) {
         flags[key] = next;
         i++;
       } else {
@@ -149,21 +171,44 @@ function parseListFlag<T extends string>(raw: string | boolean | undefined): "al
 function parseRuntimeListFlag(raw: string | boolean | undefined): "all" | RuntimeId[] | undefined {
   const parsed = parseListFlag<string>(raw);
   if (!parsed || parsed === "all") return parsed;
-  return parsed.map((id) => (id === "agy" ? "antigravity" : id)) as RuntimeId[];
+  const aliases: Record<string, RuntimeId> = { agy: "antigravity", gemini: "gemini-cli", kiro: "kiro-cli", "github-copilot": "copilot" };
+  return parsed.map((id) => aliases[id] ?? id) as RuntimeId[];
+}
+
+/** Reports everything that touched, skipped or preserved a file the user already had. */
+function printFileOutcome(res: Pick<CompileResult, "joined" | "kept" | "backedUp" | "backupDir" | "notices">, dryRun = false) {
+  if (res.joined.length > 0) {
+    console.log(`  ${dryRun ? "Would add to" : "Added to"} your files (your content stays): ${res.joined.join(", ")}`);
+  }
+  for (const notice of res.notices) console.log(`  ${notice}`);
+  if (res.backedUp.length > 0) {
+    console.log(`  ${dryRun ? "Would back up" : "Backed up"} ${res.backedUp.length} file(s) to ${res.backupDir ?? BACKUP_DIR}/: ${res.backedUp.join(", ")}`);
+  }
+}
+
+function summarizeByTopLevel(paths: string[]): string[] {
+  const counts = new Map<string, number>();
+  for (const p of paths) {
+    const top = p.includes("/") ? `${p.slice(0, p.indexOf("/"))}/` : p;
+    counts.set(top, (counts.get(top) ?? 0) + 1);
+  }
+  return [...counts].sort(([a], [b]) => a.localeCompare(b)).map(([top, n]) => (top.endsWith("/") ? `${top} (${n})` : top));
 }
 
 function printHelp() {
-  console.log(`Pluggable SDD Framework CLI
+  console.log(commandHint(`Pluggable SDD Framework CLI
 
 Usage:
   bun src/cli.ts project [list | use <path> | new --domain <domain> --name <product> [--title "<title>"] | reset]
-  bun src/cli.ts onboard [--init-template [file] | --from <onboard.yaml>] [--domain <d> --name <n> | --target <dir>] [--title "<t>"] [--packs <a,b>] [--runtimes <all|a,b>] [--spec-engine <id>] [--factory <mode>] [--driver <id>] [--reviewer-driver <id>] [--rung <r>] [--vcs <p>] [--context-graph <p>] [--requirements <file>] [--goal "<g>"] [--install-hook] [--use] [--force]
-  bun src/cli.ts compile [--check] [--initiative <id>] [--runtimes <all|a,b>] [--spec-engines <all|a,b>] [--factory <none|in-session|headless|all>] [--factory-runner <local|kestra|symphony|all|a,b>] [--root <dir>]
-  bun src/cli.ts stack [--all] [--runtimes <all|a,b>] [--spec-engines <all|a,b>] [--factory <none|in-session|headless|all>] [--factory-runner <local|kestra|symphony|all|a,b>] [--context-graph <codegraph|graphify|builtin|none>] [--root <dir>]
+  bun src/cli.ts onboard [--init-template [file] | --from <onboard.yaml>] [--domain <d> --name <n> | --target <dir>] [--title "<t>"] [--packs <none|a,b>] [--runtimes <all|a,b>] [--spec-engine <id>] [--factory <mode>] [--driver <id>] [--reviewer-driver <id>] [--rung <r>] [--vcs <p>] [--context-graph <p>] [--requirements <file>] [--goal "<g>"] [--install-hook] [--use] [--force] [--dry-run] [--replace-existing]
+  bun src/cli.ts odps validate [odps.yaml]
+  bun src/cli.ts mcp <context-graph | context-board | git-pr | qa-findings | sqlite-readonly> [options]
+  bun src/cli.ts compile [--check | --dry-run] [--replace-existing] [--initiative <id>] [--runtimes <all|a,b>] [--spec-engines <all|a,b>] [--factory <none|in-session|headless|all>] [--factory-runner <local|kestra|symphony|all|a,b>] [--root <dir>]
+  bun src/cli.ts stack [--all] [--packs <none|a,b>] [--runtimes <all|a,b>] [--spec-engines <all|a,b>] [--factory <none|in-session|headless|all>] [--factory-runner <local|kestra|symphony|all|a,b>] [--context-graph <codegraph|graphify|builtin|none>] [--root <dir>]
   bun src/cli.ts graph [build | summary | impact <node_id>] [--provider <codegraph|graphify|builtin>] [--root <dir>]
   bun src/cli.ts initiative list [--root <dir>]
   bun src/cli.ts initiative new --id <slug> --title "<title>" [--root <dir>]
-  bun src/cli.ts factory run [--initiative <id>] [--driver <mock|claude-cli|codex-cli|antigravity-cli|openhands>] [--preset <demo|prod>] [--timeout <sec>] [--silence-timeout <sec>] [--preflight] [--max-cost <usd>] [--max-tokens <n>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dry-run] [--dag [path]] [--root <dir>]
+  bun src/cli.ts factory run [--initiative <id>] [--driver <mock|claude-cli|codex-cli|antigravity-cli|openhands>] [--preset <demo|prod>] [--model <m | role=m,...>] [--timeout <sec>] [--silence-timeout <sec>] [--preflight] [--max-cost <usd>] [--max-tokens <n>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dry-run] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory doctor [--driver <id>] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--json] [--strict] [--root <dir>]
   bun src/cli.ts factory board [list | grep <q> | clear] [--scope <id>] [--all] [--root <dir>]
   bun src/cli.ts factory ui [--port <n>] [--export <file.html>] [--force] [--project <id>] [--initiative <id>] [--root <dir>]
@@ -176,7 +221,9 @@ Usage:
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
   bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--apply] | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live --max-usd <N>] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-XXX> | apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-XXX> --reason "<why>"] [--root <dir>]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
-  bun src/cli.ts estimate [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--root <dir>]
+  bun src/cli.ts fix "<what to fix>" [file ...] [--id DATA-42] [--driver <id>] [--model <m>] [--base <branch>] [--no-run] [--yes] [--root <dir>]
+  bun src/cli.ts fix [--id <id> | --approve <id> | --done [file ...]] [--root <dir>]
+  bun src/cli.ts estimate [--model <m>] [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--root <dir>]
   bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
   bun src/cli.ts status [--initiative <id>] [--dag [path]] [--root <dir>]
   bun src/cli.ts docs [--out <path>] [--initiative <id>] [--root <dir>]
@@ -188,7 +235,7 @@ Usage:
   bun src/cli.ts upstream sync [--upgrade] [--all-skills] [--source <id>] [--cache-dir <dir>]
   bun src/cli.ts upstream discover [--source <id>] [--cache-dir <dir>]
   bun src/cli.ts upstream check [--root <dir>]
-`);
+`));
 }
 
 function maybeEmitDag(rootDir: string, initiativeId: string | undefined, flags: Record<string, string | boolean>) {
@@ -211,46 +258,471 @@ async function confirmPreFlightCost(
   rootDir: string,
   initiativeId: string | undefined,
   driverId: FactoryDriverId,
-  options: { autoApprove: boolean; dryRun?: boolean; preset?: FactoryPresetId },
+  options: { autoApprove: boolean; dryRun?: boolean; run: NonNullable<Parameters<typeof estimateRemainingRunCost>[2]> },
 ): Promise<boolean> {
   const project = loadProject(rootDir, { initiativeId });
-  const est = estimateRemainingRunCost(project, driverId, options.preset);
+  const est = estimateRemainingRunCost(project, driverId, options.run);
   console.log(formatCostEstimateSummary(est, project.config.project.id));
 
   if (options.dryRun) {
     console.log("[dry-run: skipping confirmation]");
     return true;
   }
+  // Nothing left to pay for, e.g. only a merge
+  if (est.steps.length === 0) return true;
   if (options.autoApprove) {
     console.log("[auto-approved via --yes / SDD_AUTO_APPROVE]\n");
     return true;
   }
 
   const rl = createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    const answer = (await rl.question("\nProceed with execution? [y/N]: ")).trim().toLowerCase();
-    if (answer === "y" || answer === "yes") {
-      console.log("");
-      return true;
-    }
-    console.log("Cancelled by user. Re-run with --yes (-y) to auto-approve.");
-    return false;
-  } catch {
+  // Without someone to answer, input ends and the question itself would never settle
+  const answer = await new Promise<string | null>((resolve) => {
+    rl.once("close", () => resolve(null));
+    rl.question("\nProceed with execution? [y/N]: ").then(resolve, () => resolve(null));
+  });
+  rl.close();
+  if (answer === null) {
     console.log("\nConfirmation required in non-interactive terminal. Re-run with --yes (-y) to auto-approve.");
     return false;
-  } finally {
-    rl.close();
+  }
+  if (["y", "yes"].includes(answer.trim().toLowerCase())) {
+    console.log("");
+    return true;
+  }
+  console.log("Cancelled by user. Re-run with --yes (-y) to auto-approve.");
+  return false;
+}
+
+/** Commands about several products look at the current folder, or at the enclosing project when it holds none. */
+function resolveWorkspaceDir(cwd: string, rootFlag: string | undefined, projectRoot: string): string {
+  if (rootFlag) return path.resolve(cwd, rootFlag);
+  return discoverProjects(cwd).length > 0 ? cwd : projectRoot;
+}
+
+/** Runs one of our MCP servers on this process's stdin and stdout. */
+async function runBundledMcpServer(args: string[]): Promise<number> {
+  const [name, ...rest] = args;
+  if (!BUNDLED_MCP_SERVERS.includes(name)) {
+    console.error(`Usage: sdd mcp <${BUNDLED_MCP_SERVERS.join(" | ")}> [options]`);
+    return 1;
+  }
+  const server = Bun.spawn([process.execPath, mcpServerScript(name as BundledMcpServer), ...rest], {
+    stdin: "inherit",
+    stdout: "inherit",
+    stderr: "inherit",
+    env: process.env,
+  });
+  for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => server.kill(signal));
+  return await server.exited;
+}
+
+function readLoopFlags(flags: Record<string, string | boolean>) {
+  const qaModeFlag =
+    typeof flags["qa-mode"] === "string" ? (flags["qa-mode"] as "direct" | "human" | "agent-then-human") : undefined;
+  if (qaModeFlag && !["direct", "human", "agent-then-human"].includes(qaModeFlag)) {
+    console.error(`Invalid --qa-mode '${qaModeFlag}'. Expected: direct | human | agent-then-human`);
+    process.exit(1);
+  }
+  return {
+    qaModeFlag,
+    reviewPhasesFlag: flags["review-phases"] ? true : undefined,
+    autonomousFlag: flags.autonomous ? true : undefined,
+  };
+}
+
+function printFixReady(rootDir: string, fixName: string, res: Awaited<ReturnType<typeof runFactory>>): void {
+  const reason = loadProject(rootDir, { initiativeId: normalizeInitiativeId(fixName) }).context.initiative.needs_person;
+  if (reason) console.log(`\nLook closely: this is ${reason}.`);
+  const pr = res.pullRequest;
+  if (pr) console.log(`\nReady on branch '${pr.branch}'${pr.url ? ` (${pr.url})` : ""}. See it: git diff ${pr.base_branch}...${pr.branch}`);
+  console.log(`Merge it: ${fixCommand(`--approve ${fixName}`)}`);
+}
+
+interface FactoryCommand {
+  initiativeId?: string;
+  /** Record this approval first, then continue the run. */
+  approveGateId?: string;
+  /** Used when neither `--rung` nor the project sets one. */
+  defaultRung?: AutonomyRung;
+  /** Set for `sdd fix`: how the person refers to this fix. */
+  fixName?: string;
+  onDecline?: () => void;
+}
+
+/** `sdd factory run|resume`, and the Factory half of `sdd fix`. */
+async function runFactoryCommand(
+  rootDir: string,
+  flags: Record<string, string | boolean>,
+  { initiativeId, approveGateId, defaultRung, fixName, onDecline }: FactoryCommand,
+): Promise<void> {
+  const { qaModeFlag, reviewPhasesFlag, autonomousFlag } = readLoopFlags(flags);
+  const project = loadProject(rootDir, { initiativeId });
+  const stack = resolveSelectedStack(project);
+  if (stack.factory === "none" && !flags.force) {
+    console.error(
+    commandHint("Factory layer is disabled (stack.factory: none). Enable it with `bun run stack -- --factory headless` (or `--factory all`), or pass `--force`."),
+  );
+    process.exit(1);
+  }
+
+  const driverId: FactoryDriverId =
+    typeof flags.driver === "string"
+      ? (flags.driver as FactoryDriverId)
+      : (project.config.factory?.driver ?? "mock");
+  const autoApprove = Boolean(flags.yes || flags["auto-approve"] || process.env.SDD_AUTO_APPROVE === "1");
+  const dryRun = Boolean(flags["dry-run"]);
+
+  const roleDrivers: Record<string, FactoryDriverId> = {};
+  if (typeof flags["reviewer-driver"] === "string") {
+    const revDrv = flags["reviewer-driver"] as FactoryDriverId;
+    roleDrivers.stage_reviewer = revDrv;
+    roleDrivers.reviewer_standards = revDrv;
+    roleDrivers.reviewer_spec = revDrv;
+  }
+  if (typeof flags["answerer-driver"] === "string") {
+    roleDrivers.answerer = flags["answerer-driver"] as FactoryDriverId;
+  }
+  if (typeof flags["implementer-driver"] === "string") {
+    roleDrivers.implementer = flags["implementer-driver"] as FactoryDriverId;
+  }
+  if (typeof flags["verifier-driver"] === "string") {
+    roleDrivers.verifier = flags["verifier-driver"] as FactoryDriverId;
+  }
+  const effectiveQaMode =
+    qaModeFlag ?? (typeof flags["answerer-driver"] === "string" ? "agent-then-human" : undefined);
+
+  const vcsProviderFlag =
+    typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : undefined;
+  if (vcsProviderFlag && !["disabled", "local-git", "github", "gitlab"].includes(vcsProviderFlag)) {
+    console.error(`Invalid --vcs '${vcsProviderFlag}'. Expected: disabled | local-git | github | gitlab`);
+    process.exit(1);
+  }
+  const vcsTransportFlag =
+    typeof flags["vcs-transport"] === "string" ? (flags["vcs-transport"] as VcsTransport) : undefined;
+  if (vcsTransportFlag && !["cli", "mcp"].includes(vcsTransportFlag)) {
+    console.error(`Invalid --vcs-transport '${vcsTransportFlag}'. Expected: cli | mcp`);
+    process.exit(1);
+  }
+  const presetFlag =
+    typeof flags.preset === "string" ? (flags.preset as FactoryPresetId) : undefined;
+  if (presetFlag && !["demo", "prod"].includes(presetFlag)) {
+    console.error(`Invalid --preset '${presetFlag}'. Expected: demo | prod`);
+    process.exit(1);
+  }
+  const timeoutSec = typeof flags.timeout === "string" ? Number(flags.timeout) : undefined;
+  if (timeoutSec !== undefined && (!Number.isFinite(timeoutSec) || timeoutSec < 10)) {
+    console.error(`Invalid --timeout '${flags.timeout}'. Expected number of seconds >= 10.`);
+    process.exit(1);
+  }
+  const rawSilenceSec = flags["silence-timeout"];
+  const silenceTimeoutSec = rawSilenceSec !== undefined ? Number(rawSilenceSec) : undefined;
+  if (rawSilenceSec !== undefined && (typeof rawSilenceSec !== "string" || !Number.isFinite(silenceTimeoutSec) || (silenceTimeoutSec ?? -1) < 0)) {
+    console.error(`Invalid --silence-timeout '${String(rawSilenceSec)}'. Expected seconds >= 0 (0 disables).`);
+    process.exit(1);
+  }
+  const preflightFlag = Boolean(flags.preflight) ? true : undefined;
+  const rawMaxCostFlag = flags["max-cost"] ?? flags["max-cost-usd"];
+  const maxCostUsd = rawMaxCostFlag !== undefined ? Number(rawMaxCostFlag) : undefined;
+  if (rawMaxCostFlag !== undefined && (typeof rawMaxCostFlag !== "string" || !Number.isFinite(maxCostUsd) || (maxCostUsd ?? 0) <= 0)) {
+    console.error(`Invalid --max-cost '${String(rawMaxCostFlag)}'. Expected positive USD number (e.g. 5.0).`);
+    process.exit(1);
+  }
+  const rawMaxTokensFlag = flags["max-tokens"];
+  const maxTokens = rawMaxTokensFlag !== undefined ? Number(rawMaxTokensFlag) : undefined;
+  if (rawMaxTokensFlag !== undefined && (typeof rawMaxTokensFlag !== "string" || !Number.isFinite(maxTokens) || (maxTokens ?? 0) < 100)) {
+    console.error(`Invalid --max-tokens '${String(rawMaxTokensFlag)}'. Expected integer >= 100.`);
+    process.exit(1);
+  }
+  const model: ModelFlag | undefined = typeof flags.model === "string" ? parseModelFlag(flags.model) : undefined;
+  const rungFlag =
+    typeof flags.rung === "string"
+      ? (flags.rung as AutonomyRung)
+      : project.config.factory?.autonomy_rung
+        ? undefined
+        : defaultRung;
+  if (rungFlag && !["investigate", "draft", "autopilot", "full-autopilot"].includes(rungFlag)) {
+    console.error(`Invalid --rung '${rungFlag}'. Expected: investigate | draft | autopilot | full-autopilot`);
+    process.exit(1);
+  }
+  const ifChangedFlag = Boolean(flags["if-changed"]);
+
+  // Short-circuit BEFORE the pre-flight cost prompt when --if-changed detects nothing changed ($0.00)
+  if (ifChangedFlag && !dryRun) {
+    const changeCheck = checkIfChanged(rootDir, project, initiativeId);
+    if (!changeCheck.changed) {
+      appendFactoryRunLog(rootDir, {
+        runId: `factory-noop-${Date.now()}`,
+        initiativeId: initiativeId ?? project.context.initiative.id,
+        status: "NO_CHANGE",
+        driver: driverId,
+        rung: rungFlag ?? project.config.factory?.autonomy_rung,
+        steps: 0,
+        fixCycles: 0,
+        tokens: 0,
+        costUsd: 0,
+        note: `fingerprint unchanged (${changeCheck.currentSha})`,
+      });
+      console.log(
+        `NO_CHANGE: Workspace fingerprint unchanged (${changeCheck.currentSha}) — skipped LLM execution ($0.00).`,
+      );
+      return;
+    }
+  }
+
+  const confirmed = await confirmPreFlightCost(rootDir, initiativeId, driverId, {
+    autoApprove,
+    dryRun,
+    run: { preset: presetFlag, model, roleDrivers },
+  });
+  if (!confirmed) {
+    onDecline?.();
+    process.exit(1);
+  }
+
+  if (approveGateId) {
+    const actor = typeof flags.actor === "string" ? flags.actor : "human-approver";
+    const updatedCtx = approveGate(rootDir, approveGateId, actor, "Approved via sdd factory resume", initiativeId);
+    console.log(`Approved gate '${approveGateId}' as '${actor}'${initiativeId ? ` (initiative=${initiativeId})` : ""}.`);
+    // Mirror gate approval onto the active Pull Request if VCS is enabled
+    const vcsCfg = {
+      ...(project.config.factory?.vcs ?? { provider: "disabled" as VcsProviderId }),
+      ...(vcsProviderFlag ? { provider: vcsProviderFlag } : {}),
+      ...(vcsTransportFlag ? { transport: vcsTransportFlag } : {}),
+    };
+    if (vcsCfg.provider !== "disabled" && updatedCtx.pull_request?.id) {
+      const vcs = createVcsAdapter(vcsCfg);
+      const existingPr = readPullRequest(rootDir, updatedCtx.pull_request.id, vcsCfg.prs_dir);
+      if (existingPr) {
+        vcs.recordApproval({
+          rootDir,
+          pr: existingPr,
+          gateId: approveGateId,
+          actor,
+          notes: "Approved via sdd factory resume",
+        });
+      }
+    }
+  }
+
+  const rawSandboxFlag = typeof flags.sandbox === "string" ? flags.sandbox.trim().toLowerCase() : undefined;
+  if (rawSandboxFlag && rawSandboxFlag !== "host" && rawSandboxFlag !== "docker" && rawSandboxFlag !== "podman") {
+    console.error(`Invalid --sandbox '${rawSandboxFlag}' (expected host|docker|podman).`);
+    process.exit(1);
+  }
+  const rawSandboxRuntime =
+    typeof flags["sandbox-runtime"] === "string" ? flags["sandbox-runtime"].trim().toLowerCase() : undefined;
+  if (rawSandboxRuntime && rawSandboxRuntime !== "runc" && rawSandboxRuntime !== "runsc") {
+    console.error(`Invalid --sandbox-runtime '${rawSandboxRuntime}' (expected runc|runsc).`);
+    process.exit(1);
+  }
+  const sandboxOverride =
+    rawSandboxFlag || rawSandboxRuntime
+      ? {
+          mode: (rawSandboxFlag as "host" | "docker" | "podman") ?? "host",
+          ...(rawSandboxRuntime ? { runtime: rawSandboxRuntime as "runc" | "runsc" } : {}),
+        }
+      : undefined;
+
+  const res = await runFactory({
+    rootDir,
+    initiativeId,
+    driverId,
+    roleDrivers: Object.keys(roleDrivers).length > 0 ? roleDrivers : undefined,
+    reviewEveryPhase: reviewPhasesFlag,
+    qaMode: effectiveQaMode,
+    autonomous: autonomousFlag,
+    vcsProvider: vcsProviderFlag,
+    vcsTransport: vcsTransportFlag,
+    preset: presetFlag,
+    model,
+    baseBranch: typeof flags.base === "string" ? flags.base : undefined,
+    autonomyRung: rungFlag,
+    ifChanged: ifChangedFlag,
+    ...(sandboxOverride ? { sandbox: sandboxOverride } : {}),
+    scoutSkills: Boolean(flags["scout-skills"]) ? true : undefined,
+    skillScoutHook:
+      typeof flags["scout-hook"] === "string"
+        ? (flags["scout-hook"] as "post_discovery" | "post_requirements" | "pre_implementation")
+        : undefined,
+    selfImprove: Boolean(flags["self-improve"]) ? true : undefined,
+    workerTimeoutMs: timeoutSec ? Math.round(timeoutSec * 1000) : undefined,
+    silenceTimeoutMs: silenceTimeoutSec !== undefined ? Math.round(silenceTimeoutSec * 1000) : undefined,
+    preflightCheck: preflightFlag,
+    maxCostUsd,
+    maxTokens: maxTokens !== undefined ? Math.floor(maxTokens) : undefined,
+    dryRun,
+    enforceStageGatekeepers: !Boolean(flags["skip-gatekeepers"]),
+    verifyOutputFilesOnDisk: !Boolean(flags["skip-disk"]),
+    onEvent: (msg) => console.log(msg),
+  });
+
+  const costNote = res.totalUsage
+    ? `, tokens=${res.totalUsage.totalTokens}, cost=$${res.totalUsage.costUsd.toFixed(4)}`
+    : "";
+  const prNote = res.pullRequest
+    ? `, pr=${res.pullRequest.id}(${res.pullRequest.status}:${res.pullRequest.branch}->${res.pullRequest.base_branch})`
+    : "";
+  console.log(`Factory Run ${res.runId} -> status=${res.status} (driver=${res.driver}, steps=${res.stepsExecuted}, fixCycles=${res.fixCyclesUsed}${costNote}${prNote})`);
+  for (const entry of res.timeline) {
+    const taskPart = entry.taskId ? ` [${entry.taskId}]` : "";
+    const wtPart = entry.worktree ? ` (wt:${entry.worktree})` : "";
+    console.log(`  [${entry.verdict}] step ${entry.step} ${entry.action}${taskPart}${wtPart} (${entry.role}/${entry.model}): ${entry.summary}`);
+  }
+  if (res.status === "PAUSED_FOR_ANSWERS" && res.openQuestions) {
+    const initFlag = initiativeId ? ` --initiative ${initiativeId}` : "";
+    console.log(`\nPaused for human answers (${res.openQuestions.length} open question(s)):`);
+    for (const q of res.openQuestions) {
+      console.log(`  - [${q.id}] (${q.topic ?? "general"}): ${q.question}`);
+    }
+    console.log(
+    commandHint(`\nAnswer them interactively (or pass --answers-json <file>):\n  bun run factory answer --${initFlag}`),
+  );
+  } else if (res.status === "PAUSED_AT_GATE" && res.pausedGate) {
+    const initFlag = initiativeId ? ` --initiative ${initiativeId}` : "";
+    if (res.pausedGate.approvalPackagePath) {
+      console.log(`\nApproval Evidence Package: ${res.pausedGate.approvalPackagePath}`);
+    }
+    if (fixName) printFixReady(rootDir, fixName, res);
+    else console.log(
+    commandHint(`\nPaused at human gate '${res.pausedGate.gateId}'. Resume with:\n  bun src/cli.ts factory resume${initFlag} --approve ${res.pausedGate.gateId} --actor "<your-name>"`),
+  );
+  } else if (
+    res.status === "BLOCKED" ||
+    res.status === "STALLED" ||
+    res.status === "BUDGET_EXCEEDED" ||
+    res.status === "ENVIRONMENT_FAILURE"
+  ) {
+    maybeEmitDag(rootDir, initiativeId, flags);
+    console.error(`\n${res.status}: ${res.blockedReason}`);
+    process.exit(1);
+  }
+  maybeEmitDag(rootDir, initiativeId, flags);
+  return;
+}
+
+const fixCommand = (args: string) => commandHint(`bun src/cli.ts fix ${args}`.trim());
+
+const fixUsage = () => `Usage:
+  ${fixCommand('"<what to fix>" [file ...] [--id DATA-42] [--driver <id>] [--model <m>] [--base <branch>] [--yes]')}
+      Fixes it on its own branch: one implementer, two reviewers, one verifier.
+  ${fixCommand("--approve <id>")}
+      Merges a finished fix.
+  ${fixCommand("--id <id>")}
+      Continues one that stopped.
+  ${fixCommand('"<what to fix>" --no-run')}
+      Only opens the record. Make the change yourself, or let the agent you are talking to do it.
+  ${fixCommand("--done [file ...]")}
+      Checks a change made that way and closes its record.`;
+
+function currentGitUser(rootDir: string): string {
+  const proc = Bun.spawnSync(["git", "config", "user.name"], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+  return proc.stdout.toString().trim() || "human-approver";
+}
+
+function gitOutput(rootDir: string, args: string[]): string {
+  return Bun.spawnSync(["git", ...args], { cwd: rootDir, stdout: "pipe", stderr: "pipe" }).stdout.toString().trim();
+}
+
+/** A small change without the full pipeline. */
+async function runFixCommand(rootDir: string, cwd: string, args: string[], flags: Record<string, string | boolean>): Promise<void> {
+  const idFlag = typeof flags.id === "string" ? flags.id : typeof flags.approve === "string" ? flags.approve : undefined;
+  const actor = typeof flags.actor === "string" ? flags.actor : currentGitUser(rootDir);
+  const open = listOpenFixes(rootDir);
+
+  if (flags.done) {
+    const res = await finishFix(rootDir, { id: idFlag, files: args.length > 0 ? args : undefined, actor }, cwd);
+    console.log(`${res.id}: ${res.title}`);
+    if (res.files.length > 0) console.log(`  Changed: ${res.files.join(", ")}`);
+    for (const note of res.notes) console.log(`  ${note}`);
+    for (const problem of res.problems) console.error(`  PROBLEM: ${problem}`);
+    console.log(res.ok ? "Closed. Commit it and open a pull request as you normally do." : `Still open. Fix the problems, then run: ${fixCommand("--done")}`);
+    if (!res.ok) process.exit(1);
+    return;
+  }
+
+  const [what, ...files] = args;
+  let fixId = idFlag && normalizeInitiativeId(idFlag);
+  let undoRecord: (() => void) | undefined;
+  if (what) {
+    if (!flags["no-run"]) requireOwnBranch(rootDir, flags);
+    const created = startFix(rootDir, { what, files, id: idFlag }, cwd);
+    fixId = created.id;
+    console.log(`Opened ${created.id}: ${created.title}`);
+    if (flags["no-run"]) {
+      const dirty = gitOutput(rootDir, ["status", "--porcelain"]).split("\n").filter((l) => l && !l.includes(".sdd/"));
+      console.log(`Record: ${path.posix.dirname(created.contextPath)}/. Make the change with a test for it, then run: ${fixCommand(open.length > 0 ? `--done --id ${created.id}` : "--done")}`);
+      if (dirty.length > 0) console.log(`You already have ${dirty.length} uncommitted file(s). Name the fix's own files when you finish: ${fixCommand("--done <file ...>")}`);
+      return;
+    }
+    undoRecord = () => fs.rmSync(path.join(rootDir, path.dirname(created.contextPath)), { recursive: true, force: true });
+  } else if (!fixId || !open.some((f) => f.id === fixId)) {
+    if (fixId) console.error(`No open fix '${idFlag}'.`);
+    if (open.length > 0) console.log(`Open fixes:\n${open.map((f) => `  - ${f.id}: ${f.title} (${f.stage}, ${f.status})`).join("\n")}\n`);
+    console.log(fixUsage());
+    if (fixId) process.exit(1);
+    return;
+  }
+
+  const { stage } = loadProject(rootDir, { initiativeId: fixId }).context;
+  if (flags.approve && stage.status !== "awaiting_gate") {
+    throw new Error(`'${idFlag}' is not ready to merge yet (${stage.current}, ${stage.status}). Continue it with: ${fixCommand(`--id ${idFlag}`)}`);
+  }
+  await runFactoryCommand(rootDir, { ...flags, actor }, {
+    initiativeId: fixId,
+    approveGateId: flags.approve ? (stage.current === "validation" ? "gate_5_review" : "gate_6_promote") : undefined,
+    defaultRung: "draft",
+    fixName: idFlag ?? fixId,
+    onDecline: undoRecord,
+  });
+}
+
+/** The Factory works on a branch of its own; say what is missing before spending anything. */
+function requireOwnBranch(rootDir: string, flags: Record<string, string | boolean>): void {
+  const { config } = loadProject(rootDir);
+  const provider = typeof flags.vcs === "string" ? flags.vcs : (config.factory?.vcs?.provider ?? "disabled");
+  const problem = !gitOutput(rootDir, ["rev-parse", "--verify", "HEAD"])
+    ? "This needs a git repository with at least one commit."
+    : provider === "disabled"
+      ? "This keeps each fix on its own branch, but factory.vcs.provider is 'disabled'. Pass --vcs local-git or change it in .sdd/config.yaml."
+      : config.factory?.autonomy_rung === "investigate" && flags.rung === undefined
+        ? "This project only allows read-only runs (factory.autonomy_rung: investigate). Pass --rung draft to allow this fix."
+        : undefined;
+  if (problem) throw new Error(`${problem} Or add --no-run and make the change yourself.`);
+
+  const current = gitOutput(rootDir, ["branch", "--show-current"]);
+  const wanted = typeof flags.base === "string" ? flags.base : (config.factory?.vcs?.base_branch ?? "main");
+  if (typeof flags.base === "string" && !gitOutput(rootDir, ["rev-parse", "--verify", `refs/heads/${wanted}`])) {
+    throw new Error(`No local branch '${wanted}'.`);
+  }
+  const base = gitOutput(rootDir, ["rev-parse", "--verify", `refs/heads/${wanted}`]) ? wanted : current;
+  if (current && current !== base) {
+    console.log(`This fix starts from '${base}', not from your current branch '${current}'. To start there, pass --base ${current}.`);
   }
 }
 
 async function main() {
   const { command, subcommand, positionals, flags } = parseArgs(process.argv.slice(2));
+  const flagProblems = findFlagProblems(command, flags, positionals);
+  if (flagProblems.length > 0) {
+    for (const problem of flagProblems) console.error(problem);
+    console.error(commandHint("Run `bun src/cli.ts help` to see the options of each command."));
+    process.exit(1);
+  }
+  if (flags.version || command === "version") {
+    console.log(frameworkVersion());
+    return;
+  }
+  if (command === "mcp") {
+    process.exit(await runBundledMcpServer(process.argv.slice(3)));
+  }
+  putSddOnPath();
   const rawCwd = process.cwd();
   const rootFlag = typeof flags.root === "string" ? flags.root : undefined;
   const resolvedProject = resolveActiveProjectRoot({ rootFlag, cwd: rawCwd });
   const rootDir = resolvedProject.rootDir;
   const upstreamRoot = rootFlag ?? rawCwd;
-  const initiativeId = typeof flags.initiative === "string" ? flags.initiative : undefined;
+  const initiativeId = typeof flags.initiative === "string" ? normalizeInitiativeId(flags.initiative) : undefined;
 
   if (command === "help" || flags.help || flags.h) {
     printHelp();
@@ -264,7 +736,7 @@ async function main() {
       console.log(`Created declarative onboarding template: ${path.relative(rawCwd, written) || written}`);
       console.log(`\nNext steps:`);
       console.log(`  1. Edit ${path.relative(rawCwd, written) || written} (domain, name or target, packs, runtimes, requirements_file)`);
-      console.log(`  2. Run: bun run onboard -- --from ${path.relative(rawCwd, written) || written}`);
+      console.log(commandHint(`  2. Run: bun run onboard -- --from ${path.relative(rawCwd, written) || written}`));
       return;
     }
 
@@ -286,7 +758,7 @@ async function main() {
     if (typeof flags.type === "string") overrides.project_type = flags.type;
     if (typeof flags.profile === "string") overrides.governance_profile = flags.profile as "strict" | "standard" | "minimal";
     if (typeof flags.packs === "string") {
-      const parsedPacks = parseListFlag<string>(flags.packs);
+      const parsedPacks = flags.packs.trim() === "none" ? [] : parseListFlag<string>(flags.packs);
       if (Array.isArray(parsedPacks)) overrides.packs = parsedPacks;
     }
     if (typeof flags.runtimes === "string") {
@@ -303,24 +775,43 @@ async function main() {
     if (Object.keys(factoryOverrides).length > 0) overrides.factory = factoryOverrides;
 
     const fromFile = typeof flags.from === "string" ? flags.from : undefined;
+    // `sdd onboard` inside a repository means that repository
+    if (!fromFile && !overrides.name && !overrides.target && !isInsideFramework(rawCwd)) overrides.target = ".";
     if (!fromFile && !overrides.name && !overrides.target) {
       console.error(
-        `Usage:\n` +
+        commandHint(`Usage:\n` +
           `  bun run onboard -- --init-template [onboard.yaml]\n` +
           `  bun run onboard -- --from <onboard.yaml> [--force] [--use]\n` +
           `  bun run onboard -- --domain <domain> --name <slug> [--packs data-engineering,open-data-product] [--requirements brief.md]\n` +
-          `  bun run onboard -- --target /path/to/existing-repo [--packs backend-api] [--requirements brief.md]`,
+          `  bun run onboard -- --target /path/to/existing-repo [--packs backend-api] [--requirements brief.md]`),
       );
       process.exit(1);
     }
 
     const manifest = fromFile ? loadOnboardManifest(path.resolve(rawCwd, fromFile), overrides) : overrides;
-    const res = onboardProject(rawCwd, manifest);
+    const res = onboardProject(rawCwd, manifest, {
+      dryRun: Boolean(flags["dry-run"]),
+      replaceExisting: Boolean(flags["replace-existing"]),
+    });
+
+    if (res.dryRun) {
+      const added = [...res.scaffolded.filter((p) => !res.backedUp.includes(p)), ...res.compiled.created];
+      console.log(`Dry run for ${res.targetDir}: nothing was written.`);
+      console.log(`  Would create      : ${added.length} file(s)`);
+      for (const dir of summarizeByTopLevel(added)) console.log(`      ${dir}`);
+      printFileOutcome({ ...res.compiled, backedUp: res.backedUp }, true);
+      return;
+    }
 
     console.log(`Onboarded SDD Forge project: ${res.projectId} (${res.title})`);
     console.log(`  Mode              : ${res.mode}`);
     console.log(`  Target Directory  : ${res.targetDir}`);
-    console.log(`  Domain Packs      : ${res.packs.join(", ")}`);
+    console.log(`  Domain Packs      : ${res.packs.join(", ") || "none"}`);
+    if (res.packs.length === 0) {
+      const looksLikeData = res.dataSignals.length > 0 ? `This looks like a data project (${res.dataSignals.join(", ")}). ` : "";
+      console.log(commandHint(`                      ${looksLikeData}Rules for data products, APIs and infrastructure: bun src/cli.ts stack --packs <${DOMAIN_PACKS.join("|")}>`));
+    }
+    console.log(`  Test Command      : ${res.testCommand ?? "not found; set test_runner.command in .sdd/tools.yaml so tests run before reviews"}`);
     console.log(
       `  Compiled Files    : ${res.compiled.totalFiles} projection file(s) [runtimes=${res.compiled.selectedRuntimes.join(",")}, ok=${res.compiled.ok}]`,
     );
@@ -329,6 +820,7 @@ async function main() {
     );
     if (res.odpsPath) console.log(`  Data Contracts    : ${res.odpsPath} & ${res.odcsPath}`);
     if (res.secretHookInstalled) console.log(`  Secret Hook       : Installed (.git/hooks/pre-commit)`);
+    printFileOutcome({ ...res.compiled, backedUp: res.backedUp, backupDir: res.backupDir });
     if (res.activeProjectUpdated) console.log(`  Active Project    : Switched .sdd/workspace.yaml -> ${res.relativeTarget}`);
 
     const installedTools = res.prereqs.filter((p) => p.installed).map((p) => p.tool);
@@ -338,21 +830,16 @@ async function main() {
       console.log(`  Optional Missing  : ${missingTools.join(", ")} (see ${res.onboardingGuidePath})`);
     }
 
-    const rootArg = res.mode === "external-repo" ? ` --root "${res.targetDir}"` : ` --root ${res.relativeTarget}`;
+    const isHere = !path.relative(res.targetDir, rawCwd).startsWith("..");
+    const rootArg = res.mode !== "external-repo" ? ` --root ${res.relativeTarget}` : isHere ? "" : ` --root "${res.targetDir}"`;
     console.log(`\nWhere to drop files & Next commands:`);
     console.log(`  1. Requirements   : ${res.requirementsPath} (drop any *.md requirements briefs in inputs/)`);
-    console.log(`  2. Product Skills : ${path.join(res.relativeTarget, ".sdd/skills/").replaceAll(path.sep, "/")} (or run \`bun run skills scout${rootArg}\`)`);
+    console.log(commandHint(`  2. Product Skills : ${path.join(res.relativeTarget, ".sdd/skills/").replaceAll(path.sep, "/")} (or run \`bun run skills scout${rootArg}\`)`));
     console.log(`  3. Tools & MCPs   : ${path.join(res.relativeTarget, ".sdd/tools.yaml").replaceAll(path.sep, "/")}`);
     console.log(`  4. Full Guide     : ${res.onboardingGuidePath}`);
-    console.log(`  5. Start Building : open in Claude Code/Codex/Antigravity & run /sdd-start, OR:`);
-    console.log(`                      bun run factory run -- --yes${rootArg}`);
-
-    if (!res.ok) {
-      for (const f of res.schemaValidation.results.filter((r) => !r.ok)) {
-        console.error(`Schema error in ${f.filePath}: ${f.errors.join("; ")}`);
-      }
-      process.exit(1);
-    }
+    console.log(`  5. A Small Fix    : ${fixCommand(`"<what to fix>"${rootArg}`)}`);
+    console.log(`  6. Something Big  : open in your coding agent & run /sdd-start, OR:`);
+    console.log(commandHint(`                      bun run factory run -- --yes${rootArg}`));
     return;
   }
 
@@ -367,7 +854,7 @@ async function main() {
         const domTag = p.domain ? `[domain:${p.domain}] ` : "";
         console.log(`  ${mark} ${domTag}${p.relPath} — ${p.id} (${p.name})`);
       }
-      console.log(`\nSwitch: bun run project use <path> | Create: bun run project new --domain <domain> --name <product> | Reset: bun run project reset`);
+      console.log(commandHint(`\nSwitch: bun run project use <path> | Create: bun run project new --domain <domain> --name <product> | Reset: bun run project reset`));
       return;
     }
     if (action === "new") {
@@ -375,7 +862,7 @@ async function main() {
       const name = typeof flags.name === "string" ? flags.name : "";
       const title = typeof flags.title === "string" ? flags.title : undefined;
       if (!domain || !name) {
-        console.error('Usage: bun run project new --domain <domain> --name <product> [--title "<title>"]');
+        console.error(commandHint('Usage: bun run project new --domain <domain> --name <product> [--title "<title>"]'));
         process.exit(1);
       }
       const created = scaffoldDataProduct(rawCwd, { domain, name, title });
@@ -383,13 +870,13 @@ async function main() {
       console.log(`  - Path : ${created.relPath}`);
       console.log(`  - ODPS : ${created.odpsPath}`);
       console.log(`  - ODCS : ${created.odcsPath}`);
-      console.log(`\nActivate it with: bun run project use ${created.relPath}`);
+      console.log(commandHint(`\nActivate it with: bun run project use ${created.relPath}`));
       return;
     }
     if (action === "use") {
       const target = positionals[2] ?? (typeof flags.path === "string" ? flags.path : "");
       if (!target) {
-        console.error("Usage: bun run project use <path>  (e.g., bun run project use data-products/commerce/customer-orders)");
+        console.error(commandHint("Usage: bun run project use <path>  (e.g., bun run project use data-products/commerce/customer-orders)"));
         process.exit(1);
       }
       const res = setActiveProject(rawCwd, target);
@@ -427,21 +914,26 @@ async function main() {
       const id = typeof flags.id === "string" ? flags.id : "";
       const title = typeof flags.title === "string" ? flags.title : "";
       if (!id || !title) {
-        console.error('Usage: bun src/cli.ts initiative new --id <slug> --title "<title>" [--root <dir>]');
+        console.error(commandHint('Usage: bun src/cli.ts initiative new --id <slug> --title "<title>" [--root <dir>]'));
         process.exit(1);
       }
       const created = initInitiative(rootDir, { id, title });
-      console.log(`Created isolated initiative '${id}':`);
+      console.log(`Created isolated initiative '${created.id}':`);
       console.log(`  - Context : ${created.contextPath}`);
       console.log(`  - Spec    : ${created.specPath}`);
       console.log(`  - Design  : ${created.designPath}`);
       console.log(`  - Tasks   : ${created.tasksPath}`);
       console.log(`  - Audit   : ${created.auditPath}`);
-      console.log(`\nRun commands scoped to this initiative with: --initiative ${id}`);
+      console.log(`\nRun commands scoped to this initiative with: --initiative ${created.id}`);
       return;
     }
     console.error(`Unknown initiative subcommand: ${subcommand ?? "(none)"}. Use 'list' or 'new'.`);
     process.exit(1);
+  }
+
+  if (command === "fix") {
+    await runFixCommand(rootDir, rawCwd, positionals.slice(1), flags);
+    return;
   }
 
   if (command === "estimate") {
@@ -456,22 +948,14 @@ async function main() {
       console.error(`Invalid --preset '${presetFlag}'. Expected: demo | prod`);
       process.exit(1);
     }
-    const est = estimateRemainingRunCost(project, driverId, presetFlag);
+    const model = typeof flags.model === "string" ? parseModelFlag(flags.model) : undefined;
+    const est = estimateRemainingRunCost(project, driverId, { preset: presetFlag, model });
     console.log(formatCostEstimateSummary(est, project.config.project.id));
     return;
   }
 
   if (command === "factory") {
-    const qaModeFlag =
-      typeof flags["qa-mode"] === "string"
-        ? (flags["qa-mode"] as "direct" | "human" | "agent-then-human")
-        : undefined;
-    if (qaModeFlag && !["direct", "human", "agent-then-human"].includes(qaModeFlag)) {
-      console.error(`Invalid --qa-mode '${qaModeFlag}'. Expected: direct | human | agent-then-human`);
-      process.exit(1);
-    }
-    const reviewPhasesFlag = flags["review-phases"] ? true : undefined;
-    const autonomousFlag = flags.autonomous ? true : undefined;
+    const { qaModeFlag, reviewPhasesFlag, autonomousFlag } = readLoopFlags(flags);
 
     if (subcommand === "status") {
       const project = loadProject(rootDir, { initiativeId });
@@ -513,7 +997,7 @@ async function main() {
       const project = loadProject(rootDir, { initiativeId });
       const openQs = (project.context.discovery?.open_questions ?? []).filter((q) => q.status === "open");
       if (openQs.length === 0) {
-        console.log("No open questions pending in context.yaml. Ready to run `bun run factory resume`.");
+        console.log(commandHint("No open questions pending in context.yaml. Ready to run `bun run factory resume`."));
         return;
       }
 
@@ -553,7 +1037,7 @@ async function main() {
           );
         }
         const initFlag = initiativeId ? ` --initiative ${initiativeId}` : "";
-        console.log(`\nNext step:\n  bun run factory resume --${initFlag}`);
+        console.log(commandHint(`\nNext step:\n  bun run factory resume --${initFlag}`));
       }
       return;
     }
@@ -648,7 +1132,7 @@ async function main() {
     }
 
     if (subcommand === "inbox") {
-      const wsDir = typeof flags.root === "string" ? path.resolve(flags.root) : process.cwd();
+      const wsDir = resolveWorkspaceDir(rawCwd, rootFlag, rootDir);
       const inbox = buildWorkspaceInbox(wsDir);
       console.log(formatWorkspaceInbox(inbox));
       return;
@@ -677,243 +1161,14 @@ async function main() {
     }
 
     if (subcommand === "run" || subcommand === "resume") {
-      const project = loadProject(rootDir, { initiativeId });
-      const stack = resolveSelectedStack(project);
-      if (stack.factory === "none" && !flags.force) {
-        console.error(
-          "Factory layer is disabled (stack.factory: none). Enable it with `bun run stack -- --factory headless` (or `--factory all`), or pass `--force`.",
-        );
-        process.exit(1);
-      }
-
-      const driverId: FactoryDriverId =
-        typeof flags.driver === "string"
-          ? (flags.driver as FactoryDriverId)
-          : (project.config.factory?.driver ?? "mock");
-      const autoApprove = Boolean(flags.yes || flags["auto-approve"] || process.env.SDD_AUTO_APPROVE === "1");
-      const dryRun = Boolean(flags["dry-run"]);
-
-      const roleDrivers: Record<string, FactoryDriverId> = {};
-      if (typeof flags["reviewer-driver"] === "string") {
-        const revDrv = flags["reviewer-driver"] as FactoryDriverId;
-        roleDrivers.stage_reviewer = revDrv;
-        roleDrivers.reviewer_standards = revDrv;
-        roleDrivers.reviewer_spec = revDrv;
-      }
-      if (typeof flags["answerer-driver"] === "string") {
-        roleDrivers.answerer = flags["answerer-driver"] as FactoryDriverId;
-      }
-      if (typeof flags["implementer-driver"] === "string") {
-        roleDrivers.implementer = flags["implementer-driver"] as FactoryDriverId;
-      }
-      if (typeof flags["verifier-driver"] === "string") {
-        roleDrivers.verifier = flags["verifier-driver"] as FactoryDriverId;
-      }
-      const effectiveQaMode =
-        qaModeFlag ?? (typeof flags["answerer-driver"] === "string" ? "agent-then-human" : undefined);
-
-      const vcsProviderFlag =
-        typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : undefined;
-      if (vcsProviderFlag && !["disabled", "local-git", "github", "gitlab"].includes(vcsProviderFlag)) {
-        console.error(`Invalid --vcs '${vcsProviderFlag}'. Expected: disabled | local-git | github | gitlab`);
-        process.exit(1);
-      }
-      const vcsTransportFlag =
-        typeof flags["vcs-transport"] === "string" ? (flags["vcs-transport"] as VcsTransport) : undefined;
-      if (vcsTransportFlag && !["cli", "mcp"].includes(vcsTransportFlag)) {
-        console.error(`Invalid --vcs-transport '${vcsTransportFlag}'. Expected: cli | mcp`);
-        process.exit(1);
-      }
-      const presetFlag =
-        typeof flags.preset === "string" ? (flags.preset as FactoryPresetId) : undefined;
-      if (presetFlag && !["demo", "prod"].includes(presetFlag)) {
-        console.error(`Invalid --preset '${presetFlag}'. Expected: demo | prod`);
-        process.exit(1);
-      }
-      const timeoutSec = typeof flags.timeout === "string" ? Number(flags.timeout) : undefined;
-      if (timeoutSec !== undefined && (!Number.isFinite(timeoutSec) || timeoutSec < 10)) {
-        console.error(`Invalid --timeout '${flags.timeout}'. Expected number of seconds >= 10.`);
-        process.exit(1);
-      }
-      const rawSilenceSec = flags["silence-timeout"];
-      const silenceTimeoutSec = rawSilenceSec !== undefined ? Number(rawSilenceSec) : undefined;
-      if (rawSilenceSec !== undefined && (typeof rawSilenceSec !== "string" || !Number.isFinite(silenceTimeoutSec) || (silenceTimeoutSec ?? -1) < 0)) {
-        console.error(`Invalid --silence-timeout '${String(rawSilenceSec)}'. Expected seconds >= 0 (0 disables).`);
-        process.exit(1);
-      }
-      const preflightFlag = Boolean(flags.preflight) ? true : undefined;
-      const rawMaxCostFlag = flags["max-cost"] ?? flags["max-cost-usd"];
-      const maxCostUsd = rawMaxCostFlag !== undefined ? Number(rawMaxCostFlag) : undefined;
-      if (rawMaxCostFlag !== undefined && (typeof rawMaxCostFlag !== "string" || !Number.isFinite(maxCostUsd) || (maxCostUsd ?? 0) <= 0)) {
-        console.error(`Invalid --max-cost '${String(rawMaxCostFlag)}'. Expected positive USD number (e.g. 5.0).`);
-        process.exit(1);
-      }
-      const rawMaxTokensFlag = flags["max-tokens"];
-      const maxTokens = rawMaxTokensFlag !== undefined ? Number(rawMaxTokensFlag) : undefined;
-      if (rawMaxTokensFlag !== undefined && (typeof rawMaxTokensFlag !== "string" || !Number.isFinite(maxTokens) || (maxTokens ?? 0) < 100)) {
-        console.error(`Invalid --max-tokens '${String(rawMaxTokensFlag)}'. Expected integer >= 100.`);
-        process.exit(1);
-      }
-      const rungFlag = typeof flags.rung === "string" ? (flags.rung as AutonomyRung) : undefined;
-      if (rungFlag && !["investigate", "draft", "autopilot", "full-autopilot"].includes(rungFlag)) {
-        console.error(`Invalid --rung '${rungFlag}'. Expected: investigate | draft | autopilot | full-autopilot`);
-        process.exit(1);
-      }
-      const ifChangedFlag = Boolean(flags["if-changed"]);
-
-      // Short-circuit BEFORE the pre-flight cost prompt when --if-changed detects nothing changed ($0.00)
-      if (ifChangedFlag && !dryRun) {
-        const changeCheck = checkIfChanged(rootDir, project, initiativeId);
-        if (!changeCheck.changed) {
-          appendFactoryRunLog(rootDir, {
-            runId: `factory-noop-${Date.now()}`,
-            initiativeId: initiativeId ?? project.context.initiative.id,
-            status: "NO_CHANGE",
-            driver: driverId,
-            rung: rungFlag ?? project.config.factory?.autonomy_rung,
-            steps: 0,
-            fixCycles: 0,
-            tokens: 0,
-            costUsd: 0,
-            note: `fingerprint unchanged (${changeCheck.currentSha})`,
-          });
-          console.log(
-            `NO_CHANGE: Workspace fingerprint unchanged (${changeCheck.currentSha}) — skipped LLM execution ($0.00).`,
-          );
-          return;
-        }
-      }
-
-      const confirmed = await confirmPreFlightCost(rootDir, initiativeId, driverId, {
-        autoApprove,
-        dryRun,
-        preset: presetFlag,
-      });
-      if (!confirmed) {
-        process.exit(1);
-      }
-
-      if (subcommand === "resume" && typeof flags.approve === "string") {
-        const actor = typeof flags.actor === "string" ? flags.actor : "human-approver";
-        const updatedCtx = approveGate(rootDir, flags.approve, actor, "Approved via sdd factory resume", initiativeId);
-        console.log(`Approved gate '${flags.approve}' as '${actor}'${initiativeId ? ` (initiative=${initiativeId})` : ""}.`);
-        // Mirror gate approval onto the active Pull Request if VCS is enabled
-        const vcsCfg = {
-          ...(project.config.factory?.vcs ?? { provider: "disabled" as VcsProviderId }),
-          ...(vcsProviderFlag ? { provider: vcsProviderFlag } : {}),
-          ...(vcsTransportFlag ? { transport: vcsTransportFlag } : {}),
-        };
-        if (vcsCfg.provider !== "disabled" && updatedCtx.pull_request?.id) {
-          const vcs = createVcsAdapter(vcsCfg);
-          const existingPr = readPullRequest(rootDir, updatedCtx.pull_request.id, vcsCfg.prs_dir);
-          if (existingPr) {
-            vcs.recordApproval({
-              rootDir,
-              pr: existingPr,
-              gateId: flags.approve,
-              actor,
-              notes: "Approved via sdd factory resume",
-            });
-          }
-        }
-      }
-
-      const rawSandboxFlag = typeof flags.sandbox === "string" ? flags.sandbox.trim().toLowerCase() : undefined;
-      if (rawSandboxFlag && rawSandboxFlag !== "host" && rawSandboxFlag !== "docker" && rawSandboxFlag !== "podman") {
-        console.error(`Invalid --sandbox '${rawSandboxFlag}' (expected host|docker|podman).`);
-        process.exit(1);
-      }
-      const rawSandboxRuntime =
-        typeof flags["sandbox-runtime"] === "string" ? flags["sandbox-runtime"].trim().toLowerCase() : undefined;
-      if (rawSandboxRuntime && rawSandboxRuntime !== "runc" && rawSandboxRuntime !== "runsc") {
-        console.error(`Invalid --sandbox-runtime '${rawSandboxRuntime}' (expected runc|runsc).`);
-        process.exit(1);
-      }
-      const sandboxOverride =
-        rawSandboxFlag || rawSandboxRuntime
-          ? {
-              mode: (rawSandboxFlag as "host" | "docker" | "podman") ?? "host",
-              ...(rawSandboxRuntime ? { runtime: rawSandboxRuntime as "runc" | "runsc" } : {}),
-            }
-          : undefined;
-
-      const res = await runFactory({
-        rootDir,
-        initiativeId,
-        driverId,
-        roleDrivers: Object.keys(roleDrivers).length > 0 ? roleDrivers : undefined,
-        reviewEveryPhase: reviewPhasesFlag,
-        qaMode: effectiveQaMode,
-        autonomous: autonomousFlag,
-        vcsProvider: vcsProviderFlag,
-        vcsTransport: vcsTransportFlag,
-        preset: presetFlag,
-        autonomyRung: rungFlag,
-        ifChanged: ifChangedFlag,
-        ...(sandboxOverride ? { sandbox: sandboxOverride } : {}),
-        scoutSkills: Boolean(flags["scout-skills"]) ? true : undefined,
-        skillScoutHook:
-          typeof flags["scout-hook"] === "string"
-            ? (flags["scout-hook"] as "post_discovery" | "post_requirements" | "pre_implementation")
-            : undefined,
-        selfImprove: Boolean(flags["self-improve"]) ? true : undefined,
-        workerTimeoutMs: timeoutSec ? Math.round(timeoutSec * 1000) : undefined,
-        silenceTimeoutMs: silenceTimeoutSec !== undefined ? Math.round(silenceTimeoutSec * 1000) : undefined,
-        preflightCheck: preflightFlag,
-        maxCostUsd,
-        maxTokens: maxTokens !== undefined ? Math.floor(maxTokens) : undefined,
-        dryRun,
-        enforceStageGatekeepers: !Boolean(flags["skip-gatekeepers"]),
-        verifyOutputFilesOnDisk: !Boolean(flags["skip-disk"]),
-        onEvent: (msg) => console.log(msg),
-      });
-
-      const costNote = res.totalUsage
-        ? `, tokens=${res.totalUsage.totalTokens}, cost=$${res.totalUsage.costUsd.toFixed(4)}`
-        : "";
-      const prNote = res.pullRequest
-        ? `, pr=${res.pullRequest.id}(${res.pullRequest.status}:${res.pullRequest.branch}->${res.pullRequest.base_branch})`
-        : "";
-      console.log(`Factory Run ${res.runId} -> status=${res.status} (driver=${res.driver}, steps=${res.stepsExecuted}, fixCycles=${res.fixCyclesUsed}${costNote}${prNote})`);
-      for (const entry of res.timeline) {
-        const taskPart = entry.taskId ? ` [${entry.taskId}]` : "";
-        const wtPart = entry.worktree ? ` (wt:${entry.worktree})` : "";
-        console.log(`  [${entry.verdict}] step ${entry.step} ${entry.action}${taskPart}${wtPart} (${entry.role}/${entry.model}): ${entry.summary}`);
-      }
-      if (res.status === "PAUSED_FOR_ANSWERS" && res.openQuestions) {
-        const initFlag = initiativeId ? ` --initiative ${initiativeId}` : "";
-        console.log(`\nPaused for human answers (${res.openQuestions.length} open question(s)):`);
-        for (const q of res.openQuestions) {
-          console.log(`  - [${q.id}] (${q.topic ?? "general"}): ${q.question}`);
-        }
-        console.log(
-          `\nAnswer them interactively (or pass --answers-json <file>):\n  bun run factory answer --${initFlag}`,
-        );
-      } else if (res.status === "PAUSED_AT_GATE" && res.pausedGate) {
-        const initFlag = initiativeId ? ` --initiative ${initiativeId}` : "";
-        if (res.pausedGate.approvalPackagePath) {
-          console.log(`\nApproval Evidence Package: ${res.pausedGate.approvalPackagePath}`);
-        }
-        console.log(
-          `\nPaused at human gate '${res.pausedGate.gateId}'. Resume with:\n  bun src/cli.ts factory resume${initFlag} --approve ${res.pausedGate.gateId} --actor "<your-name>"`,
-        );
-      } else if (
-        res.status === "BLOCKED" ||
-        res.status === "STALLED" ||
-        res.status === "BUDGET_EXCEEDED" ||
-        res.status === "ENVIRONMENT_FAILURE"
-      ) {
-        maybeEmitDag(rootDir, initiativeId, flags);
-        console.error(`\n${res.status}: ${res.blockedReason}`);
-        process.exit(1);
-      }
-      maybeEmitDag(rootDir, initiativeId, flags);
+      const approveGateId = subcommand === "resume" && typeof flags.approve === "string" ? flags.approve : undefined;
+      await runFactoryCommand(rootDir, flags, { initiativeId, approveGateId });
       return;
     }
 
     if (subcommand === "batch") {
       const project = loadProject(rootDir);
-      const rawInits = typeof flags.initiatives === "string" ? flags.initiatives.split(",").map((s) => s.trim()).filter(Boolean) : [];
+      const rawInits = typeof flags.initiatives === "string" ? flags.initiatives.split(",").map(normalizeInitiativeId).filter(Boolean) : [];
       const initTargets =
         rawInits.length > 0
           ? rawInits.map((id) => ({ rootDir, initiativeId: id }))
@@ -922,7 +1177,7 @@ async function main() {
               .map((i) => ({ rootDir, initiativeId: i.id }));
 
       if (initTargets.length === 0) {
-        console.log("No pending sharded initiatives found. Create them with `bun src/cli.ts initiative new --id <slug> --title \"...\"` or pass `--initiatives a,b`.");
+        console.log(commandHint("No pending sharded initiatives found. Create them with `bun src/cli.ts initiative new --id <slug> --title \"...\"` or pass `--initiatives a,b`."));
         return;
       }
 
@@ -966,7 +1221,7 @@ async function main() {
       const prId = typeof flags.pr === "string" ? flags.pr : undefined;
       const rawStatus = typeof flags.status === "string" ? flags.status : "";
       if (!["merged", "reverted", "escaped_defect", "held"].includes(rawStatus)) {
-        console.error('Usage: bun src/cli.ts factory outcome --pr <PR-ID> --status <merged|reverted|escaped_defect|held> [--note "..."] [--root <dir>]');
+        console.error(commandHint('Usage: bun src/cli.ts factory outcome --pr <PR-ID> --status <merged|reverted|escaped_defect|held> [--note "..."] [--root <dir>]'));
         process.exit(1);
       }
       const project = loadProject(rootDir, { initiativeId });
@@ -1058,12 +1313,12 @@ async function main() {
         return;
       }
 
-      console.error("Usage: bun src/cli.ts factory board [list [--all] | grep <q> | clear] [--scope <id>] [--root <dir>]");
+      console.error(commandHint("Usage: bun src/cli.ts factory board [list [--all] | grep <q> | clear] [--scope <id>] [--root <dir>]"));
       process.exit(1);
     }
 
     if (subcommand === "ui") {
-      const uiRoot = rootFlag ? path.resolve(rawCwd, rootFlag) : rawCwd;
+      const uiRoot = resolveWorkspaceDir(rawCwd, rootFlag, rootDir);
       const projectFilter = typeof flags.project === "string" ? flags.project : undefined;
       const exportTarget =
         typeof flags.export === "string"
@@ -1158,7 +1413,7 @@ async function main() {
       const prs = listPullRequests(rootDir, prsDir);
       console.log(`Pull Requests (${project.config.project.id}, vcs=${vcsCfg.provider}):`);
       if (prs.length === 0) {
-        console.log("  (none yet — run `bun run factory run` with vcs enabled to open a change branch & PR)");
+        console.log(commandHint("  (none yet — run `bun run factory run` with vcs enabled to open a change branch & PR)"));
         return;
       }
       for (const pr of prs) {
@@ -1173,7 +1428,7 @@ async function main() {
     if (action === "view") {
       const prId = positionals[2];
       if (!prId) {
-        console.error("Usage: bun src/cli.ts pr view <PR-ID> [--root <dir>]");
+        console.error(commandHint("Usage: bun src/cli.ts pr view <PR-ID> [--root <dir>]"));
         process.exit(1);
       }
       const pr = readPullRequest(rootDir, prId, prsDir);
@@ -1188,7 +1443,7 @@ async function main() {
     if (action === "merge") {
       const prId = positionals[2];
       if (!prId) {
-        console.error("Usage: bun src/cli.ts pr merge <PR-ID> [--actor <name>] [--root <dir>]");
+        console.error(commandHint("Usage: bun src/cli.ts pr merge <PR-ID> [--actor <name>] [--root <dir>]"));
         process.exit(1);
       }
       const pr = readPullRequest(rootDir, prId, prsDir);
@@ -1198,6 +1453,11 @@ async function main() {
       }
       const actor = typeof flags.actor === "string" ? flags.actor : "human-approver";
       const vcs = createVcsAdapter(vcsCfg.provider === "disabled" ? { ...vcsCfg, provider: "local-git" } : vcsCfg);
+      const { partiallyStaged } = holdBackUserFiles(rootDir);
+      if (partiallyStaged.length > 0) {
+        console.error(`Partly staged changes would be lost by the merge commit: ${partiallyStaged.join(", ")}. Commit or stash them first.`);
+        process.exit(1);
+      }
       const merged = vcs.mergePr({ rootDir, pr, actor, notes: "Merged via `sdd pr merge`" });
       console.log(
         `Merged ${merged.id} (${merged.branch} -> ${merged.base_branch}${merged.merge_commit ? ` @ ${merged.merge_commit}` : ""}) as '${actor}'.`,
@@ -1228,7 +1488,10 @@ async function main() {
         ? (flags["context-graph"] as ContextGraphProviderId)
         : undefined;
 
-    if (!runtimes && !specEngines && !factory && !factoryRunner && !contextGraph) {
+    const packs = typeof flags.packs === "string" ? (flags.packs === "none" ? [] : parseListFlag<string>(flags.packs)) : undefined;
+    if (packs === "all") throw new Error(`Name the packs you want: ${DOMAIN_PACKS.join(", ")}`);
+
+    if (!runtimes && !specEngines && !factory && !factoryRunner && !contextGraph && !packs) {
       const project = loadProject(rootDir);
       const active = resolveSelectedStack(project);
       const graphInfo = resolveEffectiveGraphProvider(rootDir, project.config.context_graph);
@@ -1240,25 +1503,38 @@ async function main() {
       console.log(
         `  Context Graph  : ${graphInfo ? `${graphInfo.configured} (active: ${graphInfo.effective}${graphInfo.fallbackUsed ? " fallback" : ""})` : "none"} (pluggable: codegraph | graphify | builtin | none)`,
       );
+      console.log(`  Domain Packs   : ${project.activePacks.map((p) => p.id).join(", ") || "none"}`);
       console.log(`  Prune Old      : ${active.pruneUnselected}`);
-      console.log(`\nAvailable Runtimes        : ${project.runtimeAdapters.map((r) => r.id).join(", ")}`);
+      console.log(`\nAvailable Runtimes        : ${listRuntimeIds().join(", ")}`);
+      console.log(`Available Domain Packs    : ${DOMAIN_PACKS.join(", ")}`);
       console.log(`Available Spec Engines    : openspec, github-speckit, kiro, native-sdd`);
       console.log(`Available Factory Runners : local, kestra, symphony`);
       console.log(`Available Context Graphs  : codegraph, graphify, builtin, none`);
       console.log(`\nExamples:`);
-      console.log(`  bun run stack -- --runtimes claude-code --spec-engines openspec`);
-      console.log(`  bun run stack -- --factory headless --factory-runner all --context-graph codegraph`);
-      console.log(`  bun run stack -- --context-graph graphify`);
+      console.log(commandHint(`  bun run stack -- --runtimes claude-code --spec-engines openspec`));
+      console.log(commandHint(`  bun run stack -- --factory headless --factory-runner all --context-graph codegraph`));
+      console.log(commandHint(`  bun run stack -- --context-graph graphify`));
+      console.log(commandHint(`  bun run stack -- --packs data-engineering,open-data-product`));
       return;
     }
 
-    const res = setProjectStack({ rootDir, runtimes, specEngines, factory, factoryRunner, contextGraph });
+    const res = setProjectStack({
+      rootDir,
+      runtimes,
+      specEngines,
+      factory,
+      factoryRunner,
+      contextGraph,
+      packs,
+      replaceExisting: Boolean(flags["replace-existing"]),
+    });
     console.log(
-      `Updated stack -> runtimes=[${res.selectedRuntimes.join(", ")}], spec_engines=[${res.selectedSpecEngines.join(", ")}], factory=${res.selectedFactory}, runners=[${res.selectedFactoryRunners.join(", ")}]${contextGraph ? `, context_graph=${contextGraph}` : ""}`,
+      `Updated stack -> runtimes=[${res.selectedRuntimes.join(", ")}], spec_engines=[${res.selectedSpecEngines.join(", ")}], factory=${res.selectedFactory}, runners=[${res.selectedFactoryRunners.join(", ")}]${contextGraph ? `, context_graph=${contextGraph}` : ""}${packs ? `, packs=[${packs.join(", ")}]` : ""}`,
     );
     console.log(
       `Compiled ${res.totalFiles} files (${res.created.length} created, ${res.updated.length} updated, ${res.unchanged.length} unchanged, ${res.pruned.length} pruned).`,
     );
+    printFileOutcome(res);
     return;
   }
 
@@ -1291,7 +1567,7 @@ async function main() {
     if (action === "impact") {
       const query = positionals[2] ?? "";
       if (!query) {
-        console.error("Usage: bun src/cli.ts graph impact <node_id_or_label> [--root <dir>]");
+        console.error(commandHint("Usage: bun src/cli.ts graph impact <node_id_or_label> [--root <dir>]"));
         process.exit(1);
       }
       const impact = computeImpactRadius(graph, query, 3);
@@ -1327,7 +1603,7 @@ async function main() {
           console.log(`  Available to add: ${r.newSkills.join(", ")}`);
         }
       }
-      console.log(`\nSync all latest skills with: bun run upstream:sync:all (or add --source pstack)`);
+      console.log(commandHint(`\nSync all latest skills with: bun run upstream:sync:all (or add --source pstack)`));
       return;
     }
     if (subcommand === "sync") {
@@ -1430,7 +1706,7 @@ async function main() {
     if (action === "add") {
       const target = positionals[2];
       if (!target) {
-        console.error("Usage: bun src/cli.ts skills add <local-path | owner/repo/path/to/skill> [--allow-unknown]");
+        console.error(commandHint("Usage: bun src/cli.ts skills add <local-path | owner/repo/path/to/skill> [--allow-unknown]"));
         process.exit(1);
       }
       const res = await addProductSkill(rootDir, target, {
@@ -1450,7 +1726,7 @@ async function main() {
     if (action === "promote") {
       const skillName = positionals[2];
       if (!skillName) {
-        console.error("Usage: bun src/cli.ts skills promote <skill-name> [--pack <pack-id>] [--overwrite]");
+        console.error(commandHint("Usage: bun src/cli.ts skills promote <skill-name> [--pack <pack-id>] [--overwrite]"));
         process.exit(1);
       }
       const res = promoteProductSkill(rootDir, skillName, {
@@ -1458,7 +1734,7 @@ async function main() {
         overwrite: Boolean(flags.overwrite),
       });
       console.log(`Promoted product skill '${skillName}' -> ${res.promotedPath} (scope=${res.targetScope}, sha256=${res.sha256.slice(0, 12)})`);
-      console.log(`Next: run 'bun run validate && bun run compile' to propagate across products.`);
+      console.log(commandHint(`Next: run 'bun run validate && bun run compile' to propagate across products.`));
       return;
     }
 
@@ -1487,8 +1763,8 @@ async function main() {
         const items = listInboxItems(fwRoot, { includeArchived: Boolean(flags.all) });
         if (items.length === 0) {
           console.log(
-            "No pending inbox items in improvements/inbox/. Add one with: bun run evolve inbox add --title \"...\" --url \"https://x.com/...\" --text \"...\"",
-          );
+        commandHint("No pending inbox items in improvements/inbox/. Add one with: bun run evolve inbox add --title \"...\" --url \"https://x.com/...\" --text \"...\""),
+      );
           return;
         }
         console.log(`Evolution Inbox (${items.length} item(s)):`);
@@ -1529,7 +1805,7 @@ async function main() {
       if (inboxAction === "archive") {
         const target = positionals[3];
         if (!target) {
-          console.error("Usage: bun src/cli.ts evolve inbox archive <id|slug|filename>");
+          console.error(commandHint("Usage: bun src/cli.ts evolve inbox archive <id|slug|filename>"));
           process.exit(1);
         }
         const archived = archiveInboxItem(fwRoot, target);
@@ -1537,14 +1813,14 @@ async function main() {
         return;
       }
 
-      console.error("Usage: bun src/cli.ts evolve inbox [list [--all] | add --title \"...\" [--url <url>] [--text <t> | --file <f> | --stdin] [--tags a,b] | archive <id|slug>]");
+      console.error(commandHint("Usage: bun src/cli.ts evolve inbox [list [--all] | add --title \"...\" [--url <url>] [--text <t> | --file <f> | --stdin] [--tags a,b] | archive <id|slug>]"));
       process.exit(1);
     }
 
     if (action === "list") {
       const specs = listImprovementSpecs(fwRoot);
       if (specs.length === 0) {
-        console.log("No improvement specs found under improvements/. Run `bun run evolve scout` or `bun run evolve from-run`.");
+        console.log(commandHint("No improvement specs found under improvements/. Run `bun run evolve scout` or `bun run evolve from-run`."));
         return;
       }
       console.log(`SDD Forge Improvement Specs (${specs.length} total):`);
@@ -1564,7 +1840,7 @@ async function main() {
     if (action === "show") {
       const target = positionals[2];
       if (!target) {
-        console.error("Usage: bun src/cli.ts evolve show <IMP-XXX | slug>");
+        console.error(commandHint("Usage: bun src/cli.ts evolve show <IMP-XXX | slug>"));
         process.exit(1);
       }
       const found = readImprovementSpec(fwRoot, target);
@@ -1580,7 +1856,7 @@ async function main() {
       const target = positionals[2];
       const reason = typeof flags.reason === "string" ? flags.reason : "";
       if (!target || !reason) {
-        console.error('Usage: bun src/cli.ts evolve reject <IMP-XXX> --reason "<why>"');
+        console.error(commandHint('Usage: bun src/cli.ts evolve reject <IMP-XXX> --reason "<why>"'));
         process.exit(1);
       }
       const moved = rejectImprovementSpec(fwRoot, target, reason);
@@ -1620,7 +1896,7 @@ async function main() {
         console.log(`  Winners (${res.winners.length}):`);
         for (const w of res.winners) {
           console.log(`    - ${w.id} (${w.totalScore}/25): ${w.title} -> ${w.specPath}`);
-          console.log(`      Apply selectively: bun run evolve apply ${w.id}`);
+          console.log(commandHint(`      Apply selectively: bun run evolve apply ${w.id}`));
         }
       }
       if (res.rejected.length > 0) {
@@ -1676,7 +1952,7 @@ async function main() {
     if (action === "apply") {
       const target = positionals[2];
       if (!target) {
-        console.error("Usage: bun src/cli.ts evolve apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs local-git|github|gitlab]");
+        console.error(commandHint("Usage: bun src/cli.ts evolve apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs local-git|github|gitlab]"));
         process.exit(1);
       }
       const drv = (typeof flags.driver === "string" ? flags.driver : "claude-cli") as FactoryDriverId;
@@ -1736,8 +2012,8 @@ async function main() {
       const skillPath = positionals[2];
       if (!skillPath) {
         console.error(
-          "Usage: bun src/cli.ts evolve ab <skill-path> [--base HEAD] [--ablate] [--fixtures <path>] [--live --max-usd 2] [--driver <id>] [--judge-driver <id>] [--json]",
-        );
+        commandHint("Usage: bun src/cli.ts evolve ab <skill-path> [--base HEAD] [--ablate] [--fixtures <path>] [--live --max-usd 2] [--driver <id>] [--judge-driver <id>] [--json]"),
+      );
         process.exit(1);
       }
       const maxUsdRaw = flags["max-usd"] ? Number(flags["max-usd"]) : undefined;
@@ -1876,7 +2152,15 @@ async function main() {
           }
         : undefined;
 
-    const res = compileProject({ rootDir, checkOnly, stackOverride, initiativeId });
+    const dryRun = Boolean(flags["dry-run"]);
+    const res = compileProject({
+      rootDir,
+      checkOnly,
+      dryRun,
+      replaceExisting: Boolean(flags["replace-existing"]),
+      stackOverride,
+      initiativeId,
+    });
     if (checkOnly) {
       if (res.ok) {
         console.log(
@@ -1887,13 +2171,16 @@ async function main() {
         for (const d of res.drifted) {
           console.error(`  - [${d.reason}] ${d.path}`);
         }
-        console.error("Run `bun run compile` to regenerate.");
+        if (res.compiledWith && res.compiledWith !== frameworkVersion()) {
+          console.error(`These files were generated by sdd ${res.compiledWith}; you are running ${frameworkVersion()}. Use the same version, or regenerate and commit.`);
+        }
+        console.error(commandHint("Run `bun run compile` to regenerate."));
         process.exit(1);
       }
     } else {
       const prunedNote = res.pruned.length > 0 ? `, ${res.pruned.length} pruned` : "";
       console.log(
-        `Compiled ${res.totalFiles} files (${res.created.length} created, ${res.updated.length} updated, ${res.unchanged.length} unchanged${prunedNote}) [runtimes=${res.selectedRuntimes.join(",")}; spec_engines=${res.selectedSpecEngines.join(",")}; factory=${res.selectedFactory}; runners=${res.selectedFactoryRunners.join(",")}].`,
+        `${dryRun ? "Dry run, nothing was written: would compile" : "Compiled"} ${res.totalFiles} files (${res.created.length} created, ${res.updated.length} updated, ${res.unchanged.length} unchanged${prunedNote}) [runtimes=${res.selectedRuntimes.join(",")}; spec_engines=${res.selectedSpecEngines.join(",")}; factory=${res.selectedFactory}; runners=${res.selectedFactoryRunners.join(",")}].`,
       );
     }
     return;
@@ -2062,10 +2349,15 @@ async function main() {
     return;
   }
 
+  if (command === "odps" && subcommand === "validate") {
+    const { reportOdpsValidation } = await import("../skills/packs/open-data-product/scripts/validate-odps.ts");
+    process.exit(reportOdpsValidation(path.resolve(rawCwd, positionals[2] ?? "odps.yaml")));
+  }
+
   if (command === "slice") {
     const taskId = typeof flags.task === "string" ? flags.task : subcommand ?? "";
     if (!taskId) {
-      console.error("Usage: bun src/cli.ts slice --task <task_id> [--initiative <id>] [--root <dir>]");
+      console.error(commandHint("Usage: bun src/cli.ts slice --task <task_id> [--initiative <id>] [--root <dir>]"));
       process.exit(1);
     }
     const project = loadProject(rootDir, { initiativeId });
@@ -2088,6 +2380,11 @@ async function main() {
 }
 
 main().catch((err) => {
+  const missing = (err as NodeJS.ErrnoException)?.code === "ENOENT" ? (err as NodeJS.ErrnoException).path : undefined;
+  if (missing?.endsWith(path.join(".sdd", "config.yaml"))) {
+    console.error(commandHint(`No SDD project in ${path.dirname(path.dirname(missing))} or any folder above it. Set one up with \`bun src/cli.ts onboard --target .\`.`));
+    process.exit(1);
+  }
   console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
 });
