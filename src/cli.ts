@@ -2247,6 +2247,7 @@ async function main() {
             `  - Quality [${q.ruleType}] ${q.label}: ${q.ok ? "PASS" : "FAIL"} (observed=${q.observed}, expected ${q.expected}${q.detail ? `, ${q.detail}` : ""})`,
           );
         }
+        for (const reason of c.notEvaluated) console.log(`  - SKIPPED: ${reason}`);
         if (c.warnings.length > 0) {
           console.log(`  Warnings (${c.warnings.length}):`);
           for (const w of c.warnings) console.log(`    - ${w}`);

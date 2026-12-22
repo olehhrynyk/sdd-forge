@@ -2052,8 +2052,14 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
       } else {
         sharedDataAdapter = adapterRes.adapter;
         const adapter = sharedDataAdapter;
-        // 3a. ODCS v3.1 contract reconciliation (when odcs + sqlite DB provided)
-        if (dataCfg.odcs && adapter.engine === "sqlite" && dataCfg.path) {
+        // 3a. ODCS contract reconciliation. A contract that is not checked is reported, never silently ignored.
+        const skipContract = (reason: string) =>
+          skippedSurfaces.push({ surface: "data", adapter: "odcs_reconciler", reason });
+        if (dataCfg.odcs && (adapter.engine !== "sqlite" || !dataCfg.path)) {
+          skipContract(
+            `Contract '${dataCfg.odcs}' was not checked: built-in contract checks need a SQLite file, and the engine is '${adapter.engine}'. Use 'datacontract test' or SQL assertions in 'queries'.`,
+          );
+        } else if (dataCfg.odcs && dataCfg.path) {
           const odcsCheck = resolveConfinedRepoPath(absRoot, dataCfg.odcs, "surfaces.data.odcs");
           const dbCheck = resolveConfinedRepoPath(absRoot, dataCfg.path, "surfaces.data.path");
           if (odcsCheck.ok && dbCheck.ok && fs.existsSync(odcsCheck.absPath)) {
@@ -2061,6 +2067,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
               dbPath: dbCheck.absPath,
               writeAudit: false,
             });
+            for (const reason of recon.notEvaluated) skipContract(reason);
             for (const errMsg of recon.errors) {
               rawFindings.push({
                 severity: "critical",
@@ -2102,6 +2109,10 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
                 });
               }
             }
+          } else {
+            skipContract(
+              `Contract '${dataCfg.odcs}' was not checked: ${!odcsCheck.ok ? odcsCheck.error : !dbCheck.ok ? dbCheck.error : "The file does not exist."}`,
+            );
           }
         }
 
