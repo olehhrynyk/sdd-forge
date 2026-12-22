@@ -397,9 +397,14 @@ export function claimsTestsPass(message: string): boolean {
 
 // --- Bypasses ---------------------------------------------------------------------------------
 
-/** Each kind of bypass, with what counts as a person mentioning it. */
+/**
+ * Each kind of bypass, with what counts as a person mentioning it. Skipping hooks needs more than the word: "add a
+ * webhook", "the useAuth hook" and "keep the hooks on" allow nothing. Writing a hook file is often just what was asked for.
+ */
 const MENTIONS = {
-  hooks: /no-?verify|hooks?\b|hooks?path|husky|pre-?(?:commit|push)/i,
+  skipHooks:
+    /no-?verify|hooks?path|\bhusky\b|\bpre-?(?:commit|push)\b|\b(?:skip|disabl|bypass|without|ignor|avoid|turn(?:ing|ed)? off)\w*\b[^.\n]{0,30}\bhooks?\b|\bno (?:\w+ )?hooks?\b|\bhooks?\b[^.\n]{0,20}\boff\b/i,
+  hookFile: /\bhooks?\b|hooks?path|\bhusky\b|\bpre-?(?:commit|push)\b|\b(?:Pre|Post)ToolUse\b/i,
   role: /SDD_FACTORY_ROLE/i,
 };
 type Bypass = keyof typeof MENTIONS;
@@ -443,8 +448,8 @@ export function findBypass(source: string): Bypass | undefined {
     const invocation = readInvocation(command);
     const { sets, unsets, text } = invocation;
     if (sets.includes(`${AGENT_ROLE_ENV}=`) || unsets.includes(AGENT_ROLE_ENV)) return "role";
-    if (sets.includes("HUSKY=0") || writesHookFile(command, invocation)) return "hooks";
-    if (/^git /.test(text) && gitSkipsHooks(invocation.args)) return "hooks";
+    if (sets.includes("HUSKY=0") || (/^git /.test(text) && gitSkipsHooks(invocation.args))) return "skipHooks";
+    if (writesHookFile(command, invocation)) return "hookFile";
   }
   return undefined;
 }
@@ -570,9 +575,10 @@ export function analyzeSession(source: string, testCommands: string[] = []): Ses
     }
     if (results.length > 0 || entry.isCompactSummary) return;
     if (isAutomatic(entry.origin)) node.notice = line;
-    else {
-      // `isMeta`: added by the program, such as the text of a slash command a person ran. It may ask for a bypass
-      if (!entry.isMeta) node.turn = startTurn(line);
+    // `isMeta`: added by the program, such as the text of a slash command or skill. It often says "never use --no-verify",
+    // which is no permission
+    else if (!entry.isMeta) {
+      node.turn = startTurn(line);
       say(node, textOf(blocks));
     }
   };
@@ -688,7 +694,7 @@ function settleCall(call: Call, result: Json, entry: Json, testCommands: string[
   if (isError && output.startsWith("<tool_use_error>")) return; // Blocked: it never ran
 
   if (EDIT_TOOLS.has(call.name)) {
-    if (!isError && isHookPath(String(call.input.file_path ?? ""))) call.bypass = "hooks";
+    if (!isError && isHookPath(String(call.input.file_path ?? ""))) call.bypass = "hookFile";
   } else if (call.name === "Bash") {
     const command = String(call.input.command ?? "");
     const exitCode = isError ? /^Exit code (\d+)/.exec(output)?.[1] : "0";
