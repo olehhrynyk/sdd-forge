@@ -33,6 +33,11 @@
           "mcp_server": { "type": "string" },
           "mcp_tool": { "type": "string" },
           "read_only": { "type": "boolean", "default": false },
+          "outputs": {
+            "type": "array",
+            "description": "pipeline_runner: files and folders it writes that git ignores. `sdd pipeline` keeps them on the run's branch all the same",
+            "items": { "type": "string" }
+          },
           "required": { "type": "boolean", "default": false }
         }
       }

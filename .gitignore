@@ -12,6 +12,9 @@ node_modules/
 *.p12
 *.pfx
 
+# Worktrees that Claude Code makes for its sessions and subagents
+.claude/worktrees/
+
 # Ephemeral SDD Factory worktrees & local code-graph caches
 .sdd/worktrees/
 **/.sdd/worktrees/

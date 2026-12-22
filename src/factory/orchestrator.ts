@@ -88,7 +88,7 @@ import {
   type WorkspaceMutationSnapshot,
   matchesAllowedOutputPath,
 } from "./scope-guard.ts";
-import { holdBackUserFiles, listHeldProjectFiles } from "./user-changes.ts";
+import { holdBackUserFiles, listHeldProjectFiles, listUncommittedUserFiles } from "./user-changes.ts";
 import { approveGate, persistContext, planNextFactoryAction } from "./state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome } from "./trust-ledger.ts";
 import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver } from "./types.ts";
@@ -97,9 +97,13 @@ import {
   acquireInitiativeWorktree,
   cleanupTaskWorktree,
   createTaskWorktree,
+  currentBranch,
   isGitRepoWithCommit,
   mergeTaskWorktree,
+  prepareWorktree,
+  projectOnBranch,
   releaseInitiativeWorktree,
+  slugifyBranchPart,
   syncInitiativeStateToRoot,
   type InitiativeWorktree,
 } from "./worktree.ts";
@@ -162,7 +166,7 @@ export interface RunFactoryOptions {
   budgetWarnAtPct?: number;
   /** Cross-driver mechanical diff-scope & readonly/verify mutation guard (IMP-011; defaults to true for live CLI drivers) */
   enforceDiffScope?: boolean;
-  /** Whole-run git worktree isolation for sharded initiatives (default: true when initiativeId + git repo + worktree_isolation) */
+  /** Run in a worktree of its own (default: true for a named initiative, and for every run that opens a branch) */
   initiativeWorktree?: boolean;
   /** Override per-repo concurrent initiative slot cap */
   maxConcurrentInitiatives?: number;
@@ -178,6 +182,8 @@ export interface RunFactoryOptions {
   _callerRootDir?: string;
   /** @internal Settings the person changed without committing them */
   _localSettings?: string[];
+  /** @internal Other uncommitted files the run took along. They become part of the change */
+  _takenAlong?: string[];
   /** Internal: per-run live telemetry tracker (IMP-018) */
   _liveTracker?: LiveRunTracker;
   /** Internal: pre-assigned runId shared between runFactory() and runFactoryCore() */
@@ -292,9 +298,13 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   const concCfg = preProj?.config.factory?.concurrency;
   const maxConcurrentInitiatives =
     options.maxConcurrentInitiatives ?? concCfg?.max_concurrent_initiatives;
+  // A run that opens a branch would switch the folder it runs in, under everyone else who works there
+  const provider = options.vcsAdapter?.id ?? options.vcsProvider ?? preProj?.config.factory?.vcs?.provider ?? "disabled";
+  const opensBranch = provider !== "disabled" && (options.autonomyRung ?? preProj?.config.factory?.autonomy_rung) !== "investigate";
+  const ownBranch = `${preProj?.config.factory?.vcs?.branch_prefix ?? "sdd/"}${slugifyBranchPart(preProj?.context.initiative.id ?? "")}`;
   const wantInitWorktree =
     !options.dryRun &&
-    Boolean(options.initiativeId) &&
+    (Boolean(options.initiativeId) || (opensBranch && currentBranch(callerRoot) !== ownBranch)) &&
     (options.initiativeWorktree ?? concCfg?.initiative_worktree ?? true) &&
     (preProj?.config.factory?.worktree_isolation ?? true) &&
     isGitRepoWithCommit(callerRoot);
@@ -303,7 +313,18 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   let initWt: InitiativeWorktree | null = null;
   let liveTracker: LiveRunTracker | null = null;
   let result!: FactoryRunResult;
+  let setupProblem: string | null = null;
   const runId = options.initiativeId ? `factory-${options.initiativeId}-${Date.now()}` : `factory-${Date.now()}`;
+
+  const blockedBeforeStart = (blockedReason: string): FactoryRunResult => ({
+    runId,
+    status: "BLOCKED",
+    driver: options.driverId ?? preProj?.config.factory?.driver ?? "mock",
+    blockedReason,
+    fixCyclesUsed: 0,
+    stepsExecuted: 0,
+    timeline: [],
+  });
 
   try {
     if (!options.dryRun && preProj) {
@@ -325,35 +346,41 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
     }
 
     // Acquire whole-run initiative git worktree when sharded initiative + git repo + worktree_isolation
-    if (wantInitWorktree && options.initiativeId && preProj) {
+    if (wantInitWorktree && preProj) {
+      const { initiative, pull_request: openPr } = preProj.context;
+      const initiativeId = options.initiativeId ?? initiative.id;
+      const prsDir = preProj.config.factory?.vcs?.prs_dir ?? ".sdd/prs";
       initWt = await acquireInitiativeWorktree({
         rootDir: callerRoot,
-        initiativeId: options.initiativeId,
-        runId: `init-${options.initiativeId}-${Date.now()}`,
+        initiativeId,
+        runId: `init-${initiativeId}-${Date.now()}`,
         baseBranch: options.baseBranch ?? preProj.config.factory?.vcs?.base_branch ?? "main",
         branchPrefix: preProj.config.factory?.vcs?.branch_prefix ?? "sdd/",
         contextRelPath: preProj.contextPath,
+        recordFiles: openPr?.id ? [`${prsDir}/${openPr.id}.yaml`, `${prsDir}/${openPr.id}.md`] : [],
         enableWorktrees: true,
         leaseTimeoutMs: concCfg?.slot_timeout_ms ?? 5_000,
-        withoutRequirements: isFix(preProj.context),
+        takeAlong: isFix(preProj.context) ? "nothing" : options.initiativeId ? "requirements" : "everything",
       });
       if (initWt.isolated) {
         options.onEvent?.(
-          `[ISOLATION] Executing initiative '${options.initiativeId}' inside isolated worktree '${initWt.workDir}' (branch=${initWt.branchName})`,
+          `[ISOLATION] Executing initiative '${initiativeId}' inside isolated worktree '${initWt.workDir}' (branch=${initWt.branchName})`,
         );
         const { requirements, settings } = initWt.uncommitted ?? { requirements: [], settings: [] };
         if (requirements.length > 0) options.onEvent?.(`[VCS] Using your uncommitted ${requirements.join(", ")}. It becomes part of this change.`);
         if (settings.length > 0) options.onEvent?.(`[VCS] Your uncommitted ${settings.join(", ")} applies to this run. Committing it is up to you.`);
+        if (initWt.isNew) setupProblem = await prepareWorktree(callerRoot, initWt.workDir, options.onEvent);
       }
     }
 
-    result = await runFactoryCore({
+    result = setupProblem ? blockedBeforeStart(setupProblem) : await runFactoryCore({
       ...options,
       // Resolved in the person's checkout: inside the worktree, "the current branch" is the initiative's own
       baseBranch: initWt?.isolated ? initWt.baseBranch : options.baseBranch,
       rootDir: initWt?.isolated ? initWt.workDir : callerRoot,
       _callerRootDir: callerRoot,
       _localSettings: initWt?.uncommitted?.settings,
+      _takenAlong: initWt?.uncommitted?.requirements,
       _liveTracker: liveTracker ?? undefined,
       _runId: runId,
     });
@@ -391,7 +418,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
         // Best-effort mirror back to callerRoot
       }
       releaseInitiativeWorktree(callerRoot, initWt, {
-        removeWorktree: result?.status === "DONE",
+        removeWorktree: result?.status === "DONE" || setupProblem !== null,
       });
     }
     repoSlot?.release();
@@ -428,6 +455,10 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
         timeline: result.timeline,
         classify: classifyFailureLayer,
       });
+      // The run kept one for its own folder; `--if-changed` looks here
+      if (initWt?.isolated && (result.status === "DONE" || result.status === "PAUSED_AT_GATE")) {
+        saveRunFingerprint(rootDir, computeWorkspaceChangeFingerprint(rootDir, loadProject(rootDir, loadOpts)), options.initiativeId);
+      }
     } catch {
       // Never fail a completed Factory run because of auxiliary run-log I/O
     }
@@ -666,7 +697,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
   const runId = options._runId ?? (initiativeId ? `factory-${initiativeId}-${Date.now()}` : `factory-${Date.now()}`);
   const requestedRung = options.autonomyRung ?? initialProject.config.factory?.autonomy_rung;
-  const rungInfo = requestedRung ? resolveEffectiveAutonomyRung(rootDir, initialProject, requestedRung) : undefined;
+  const rungInfo = requestedRung ? resolveEffectiveAutonomyRung(rootDir, initialProject, requestedRung, callerRootDir) : undefined;
   if (rungInfo?.steppedDownReason) {
     options.onEvent?.(`[RUNG] ${rungInfo.steppedDownReason}`);
   }
@@ -809,6 +840,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   };
   const vcs: VcsAdapter = options.vcsAdapter ?? createVcsAdapter(vcsConfig);
   let activePr: PullRequestRecord | null = null;
+  /** The project where the change will be merged, when this run works elsewhere. Git will not merge over someone's changes there. */
+  const landing = rootDir !== callerRootDir && vcs.id === "local-git" ? projectOnBranch(rootDir, vcsConfig.base_branch ?? "main") : undefined;
 
   const syncPrPointer = (pr: PullRequestRecord | null) => {
     if (!pr || options.dryRun) return;
@@ -852,9 +885,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         timeline: [],
       };
     }
-    if (held.length > 0) {
-      const shown = held.slice(0, 8).join(", ") + (held.length > 8 ? ` and ${held.length - 8} more` : "");
-      options.onEvent?.(`[VCS] Leaving ${held.length} uncommitted file(s) of yours alone: ${shown}. Commit them first if workers need them.`);
+    const mine = [...held, ...(landing ? listUncommittedUserFiles(landing) : [])];
+    if (mine.length > 0) {
+      const shown = mine.slice(0, 8).join(", ") + (mine.length > 8 ? ` and ${mine.length - 8} more` : "");
+      options.onEvent?.(`[VCS] Leaving ${mine.length} uncommitted file(s) of yours alone: ${shown}. Commit them first if workers need them.`);
     }
   }
 
@@ -878,6 +912,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         "PASS",
         `${activePr.id} ${activePr.branch} -> ${activePr.base_branch}`,
       );
+      // A commit of their own, so that merging later can tell that nothing in the person's folder is lost
+      if (options._takenAlong?.length) vcs.commitStage({ rootDir, pr: activePr, stage: "inputs", message: "take along uncommitted files" });
     }
   }
 
@@ -2602,7 +2638,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       const { model, effort } = roleModel(project, "implementer", implDriverId);
       const batch = action.tasks.slice(0, maxParallel);
       // A worker writing to a file with someone's uncommitted edits would mix the two beyond separating
-      const heldFiles = listHeldProjectFiles(rootDir);
+      const heldFiles = [...listHeldProjectFiles(rootDir), ...(landing ? listUncommittedUserFiles(landing) : [])];
       const overlap = batch.flatMap((t) =>
         heldFiles.filter((f) => matchesAllowedOutputPath(f, t.output_paths ?? [])).map((f) => `${f} (${t.id})`),
       );
@@ -2686,6 +2722,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         });
       }
       const worktrees = batch.map((t) => createTaskWorktree(rootDir, runId, t.id, useWorktrees));
+      for (const problem of await Promise.all(worktrees.map((w) => (w.isolated ? prepareWorktree(rootDir, w.workDir) : null)))) {
+        if (problem) options.onEvent?.(`[ISOLATION] ${problem}`);
+      }
       const sharedWaveBefore =
         enforceDiffScope && worktrees.some((w) => !w.isolated) ? captureWorkspaceMutationSnapshot(rootDir) : null;
 

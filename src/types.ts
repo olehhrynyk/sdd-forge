@@ -328,6 +328,8 @@ export interface SddConfig {
     token_budget?: Record<string, number>;
     /** Above this a small fix is not small any more and always needs a person to merge it. Default: 8 files, 300 lines. */
     fix_limits?: { max_files?: number; max_lines?: number };
+    /** Agents work in worktrees of their own, and the base branch only changes by merging. Default: false. */
+    protect_checkout?: boolean;
     inputs_hygiene?: InputsHygieneConfig;
   };
   domain_packs: Array<{

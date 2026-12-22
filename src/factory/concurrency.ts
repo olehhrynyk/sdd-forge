@@ -104,6 +104,17 @@ export function resolveGlobalStateDir(): string {
 }
 
 /**
+ * Where worktrees live that may have to outlast a night, because they wait for a person or hold paid work.
+ * Not the system's temporary folder: macOS and Linux delete old files there.
+ */
+export function resolveWorktreesDir(): string {
+  const envOverride = process.env.SDD_GLOBAL_STATE_DIR?.trim();
+  const dir = envOverride ? path.join(path.resolve(envOverride), "worktrees") : path.join(os.homedir(), ".sdd", "worktrees");
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/**
  * Crash-safe atomic file write: writes to a sibling temporary file in the same directory
  * and atomically replaces the target via `fs.renameSync`.
  */

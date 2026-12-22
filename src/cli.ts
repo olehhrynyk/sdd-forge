@@ -4,7 +4,9 @@ import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { generateSolutionArchitectureDoc } from "./architecture-docs.ts";
 import { runQaCli } from "./qa-cli.ts";
-import { installGitPreCommitHook, scanStagedSecrets } from "./secret-scanner.ts";
+import { installGitPreCommitHook } from "./commit-hook.ts";
+import { runPipeline } from "./pipeline-run.ts";
+import { scanStagedSecrets } from "./secret-scanner.ts";
 import {
   addProductSkill,
   promoteProductSkill,
@@ -238,6 +240,7 @@ Usage:
   bun src/cli.ts report [--dag [path]] [--initiative <id>] [--root <dir>]
   bun src/cli.ts check [--initiative <id>] [--stage <inputs|explainer|interviewer|spec|planner|code|review|etl|ai>] [--dag [path]] [--root <dir>]
   bun src/cli.ts reconcile [--contract <path>] [--db <path>] [--schemas] [--json] [--no-audit] [--initiative <id>] [--root <dir>]
+  bun src/cli.ts pipeline ["<command>"] [--from <branch|commit>] [--root <dir>]
   bun src/cli.ts slice --task <task_id> [--initiative <id>] [--root <dir>]
   bun src/cli.ts upstream sync [--upgrade] [--all-skills] [--source <id>] [--cache-dir <dir>]
   bun src/cli.ts upstream discover [--source <id>] [--cache-dir <dir>]
@@ -2183,6 +2186,24 @@ async function main() {
     process.exit(1);
   }
 
+  if (command === "pipeline") {
+    const res = await runPipeline(rootDir, {
+      command: positionals[1],
+      from: typeof flags.from === "string" ? flags.from : undefined,
+      onEvent: (msg) => console.log(`[PIPELINE] ${msg}`),
+    });
+    if (res.exitCode !== 0) console.error(`\nThe pipeline failed (exit code ${res.exitCode}).`);
+    if (!res.branch) console.log("\nIt changed no files, so there is no branch to keep.");
+    else {
+      console.log(`\n${res.files.length} changed file(s) kept on ${res.branch}`);
+      console.log(`  Look at them : git show --stat ${res.branch}`);
+      console.log(commandHint(`  Go on from it: bun src/cli.ts pipeline --from ${res.branch}`));
+      console.log(`  Delete it    : git branch -D ${res.branch}`);
+    }
+    if (res.folder) console.log(`\nAlso kept: ${res.folder}\n  ${res.notKept}\n  Delete it: git worktree remove --force ${res.folder}`);
+    process.exit(res.exitCode);
+  }
+
   if (command === "reconcile") {
     const res = runProjectTypedReconciliation(rootDir, {
       contractPath: typeof flags.contract === "string" ? flags.contract : undefined,
@@ -2397,6 +2418,7 @@ async function main() {
       const res = installGitPreCommitHook(rootDir);
       if (res.installed) {
         console.log(`Installed Git pre-commit secret guard -> ${res.hookPath}`);
+        if (res.protects?.length) console.log(`Commits on ${res.protects.join(", ")} are refused; merges are not (governance.protect_checkout).`);
       } else {
         console.log(`Skipped Git pre-commit hook: ${res.reason ?? "already present"} (${res.hookPath})`);
       }
