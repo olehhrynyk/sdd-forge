@@ -165,10 +165,19 @@ printf 'ARGS:%s|ENV_WEB:%s' "$*" "\${SDD_ALLOW_WEB_SEARCH:-unset}"
 
       const claudeNoWeb = await new ClaudeCliDriver().dispatch({ ...baseBrief, allowWebSearch: false });
       expect(claudeNoWeb.rawOutput).toContain("--allowedTools Read,Glob,Grep");
+      // --allowedTools alone does not stop an agent from writing when the person's default permission mode is "auto"
+      expect(claudeNoWeb.rawOutput).toContain("--tools Read,Glob,Grep --permission-mode dontAsk");
       expect(claudeNoWeb.rawOutput).not.toContain("WebSearch");
 
       const claudeWeb = await new ClaudeCliDriver().dispatch({ ...baseBrief, allowWebSearch: true });
       expect(claudeWeb.rawOutput).toContain("--allowedTools Read,Glob,Grep,WebSearch,WebFetch");
+      expect(claudeWeb.rawOutput).toContain("--tools Read,Glob,Grep,WebSearch,WebFetch --permission-mode dontAsk");
+
+      const claudeVerify = await new ClaudeCliDriver().dispatch({ ...baseBrief, accessMode: "verify" });
+      expect(claudeVerify.rawOutput).toContain("--tools Read,Glob,Grep,Bash --permission-mode dontAsk");
+      const claudeEdit = await new ClaudeCliDriver().dispatch({ ...baseBrief, accessMode: "edit" });
+      expect(claudeEdit.rawOutput).toContain("--permission-mode acceptEdits");
+      expect(claudeEdit.rawOutput).not.toContain("--tools ");
       expect(claudeWeb.rawOutput).not.toContain("Edit");
       expect(claudeWeb.rawOutput).not.toContain("Bash");
 

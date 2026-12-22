@@ -327,6 +327,7 @@ export class ClaudeCliDriver implements WorkerDriver {
       if (!baseTools.includes("WebSearch")) baseTools.push("WebSearch");
       if (!baseTools.includes("WebFetch")) baseTools.push("WebFetch");
     }
+    const builtInTools = baseTools.join(",");
 
     // Unified cross-driver MCP tool policy resolution (IMP-017; backward-compatible when mcpPolicy omitted)
     const resolvedMcp = resolveAllowedMcpTools(brief.cwd, mode, brief.mcpPolicy);
@@ -350,6 +351,10 @@ export class ClaudeCliDriver implements WorkerDriver {
     ];
     if (mode === "edit") {
       args.push("--permission-mode", "acceptEdits");
+    } else {
+      // --allowedTools only skips the question: when the person's own default mode is "auto", every other tool runs too.
+      // --tools takes the other built-in tools away; dontAsk refuses the person's own MCP servers.
+      args.push("--tools", builtInTools, "--permission-mode", "dontAsk");
     }
     if (brief.effort && brief.effort !== "session") {
       args.push("--effort", brief.effort);

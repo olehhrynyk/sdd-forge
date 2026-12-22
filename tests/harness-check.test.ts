@@ -83,7 +83,7 @@ describe("IMP-017: Zero-Cost Driver & MCP Harness Preflight (factory doctor) + U
         fakeBin,
         `#!/usr/bin/env sh
 if [ "$1" = "--version" ]; then echo "2.1.350"; exit 0; fi
-echo "Usage: --output-format --allowedTools --no-session-persistence"
+echo "Usage: --output-format --allowedTools --tools --permission-mode --no-session-persistence"
 `,
         { mode: 0o755 },
       );
@@ -101,7 +101,7 @@ echo "Usage: --output-format --allowedTools --no-session-persistence"
         fakeBin,
         `#!/usr/bin/env sh
 if [ "$1" = "--version" ]; then echo "2.1.351"; exit 0; fi
-echo "Usage: --output-format --allowedTools --no-session-persistence # updated"
+echo "Usage: --output-format --allowedTools --tools --permission-mode --no-session-persistence # updated"
 `,
         { mode: 0o755 },
       );
