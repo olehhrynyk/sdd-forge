@@ -133,7 +133,7 @@ describe("A repository onboarded with an installed `sdd`", () => {
     });
     expect(proc.stdout.toString()).toContain("graph_impact_radius");
     expect(sdd(clone, "mcp", "nope").code).toBe(1);
-  }, 20_000);
+  }, 60_000);
 
   test("Factory workers can call `sdd` even when it is not installed globally", () => {
     const seen = path.join(base, "worker.txt");

@@ -128,6 +128,17 @@ npx -y promptfoo@latest view
 
 ---
 
+### Level 5 — End-to-End Tests with Real Agents (On Demand)
+
+Defined in [e2e/](../../e2e/README.md). Runs `sdd` with the real Claude Code and Codex CLIs on throwaway repositories, from the first command to the merge. Uses your own logins, asks before spending, and never runs in `bun run test`, `bun run check:all` or CI.
+
+```bash
+bun run test:e2e          # lists the scenarios and their cost
+bun run test:e2e smoke    # one fix: half-fix rejected, repaired, approved, merged
+```
+
+---
+
 ## 3. When Each Level Runs (Lifecycle & CI Matrix)
 
 | Trigger | Checks Executed | Token Cost |
@@ -137,6 +148,7 @@ npx -y promptfoo@latest view
 | **Every Push / Pull Request (`.github/workflows/ci.yml`)** | `bun run check:all` (`upstream:check` + `validate` + `compile:check` + `155` tests + `96` 5-tier evals), `bun run evals:report` (artifact upload), `bun run factory fuzz`, `bun run factory garden`, `gitleaks/gitleaks-action@v3` | `$0.00` |
 | **Release Cut / Morning Ops** | `bun run factory inbox`, `bun run factory fuzz`, `bun run reconcile`, `bun run report`, `bun run factory retro -- --emit-constraints` | `$0.00` |
 | **Subtractive Evolution (`evolve scout --critique` / `apply`, IMP-014)** | Deterministic critique dossier (`src/evolve-critique.ts`), protected safety invariant guard (refuses auto-apply on protected paths), **before & after** fixed verification profile (`full` \| `evolve` \| `evals` \| `compiler`), and anti-eval-shrinkage check | `$0.00` (guards) + Arena |
+| **After a Large Change or Before a Release** | `bun run test:e2e all` ([e2e/](../../e2e/README.md)) | Your Claude and Codex plans |
 | **On-Demand Model Benchmark (`workflow_dispatch`)** | `bun run evals:live` (`evals/promptfoo.yaml`) — run manually when evaluating a new model, prompt update, or skill revision | Live API |
 
 ---

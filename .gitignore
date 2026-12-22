@@ -36,6 +36,7 @@ node_modules/
 # Ephemeral local eval reports
 evals/last-report.json
 evals/promptfoo-results.json
+e2e/results/
 
 # Presentations (PowerPoint & slide decks)
 *.ppt

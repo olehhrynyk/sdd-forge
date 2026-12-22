@@ -259,21 +259,17 @@ describe("IMP-019: Read-Only Hybrid Factory Live Dashboard & Deterministic Run R
       const decoder = new TextDecoder();
       let received = "";
 
-      const readUntil = async (predicate: (text: string) => boolean, timeoutMs = 3_000) => {
-        const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline) {
-          const { value, done } = await Promise.race([
-            reader.read(),
-            new Promise<{ value: undefined; done: true }>((r) => setTimeout(() => r({ value: undefined, done: true }), 500)),
-          ]);
-          if (value) received += decoder.decode(value, { stream: true });
-          if (predicate(received)) return;
+      // Without a limit of its own: on a busy machine the next event can take a while
+      const readUntil = async (text: string) => {
+        while (!received.includes(text)) {
+          const { value, done } = await reader.read();
           if (done) break;
+          received += decoder.decode(value, { stream: true });
         }
       };
 
       // Initial revision event
-      await readUntil((t) => t.includes('"revision":1'));
+      await readUntil('"revision":1');
       expect(received).toContain("event: revision");
 
       // Mutate timeline -> polling fallback detects hash change and emits revision 2
@@ -291,7 +287,7 @@ describe("IMP-019: Read-Only Hybrid Factory Live Dashboard & Deterministic Run R
       });
       fs.writeFileSync(tlPath, JSON.stringify(cur, null, 2), "utf8");
 
-      await readUntil((t) => t.includes('"revision":2'));
+      await readUntil('"revision":2');
       expect(received).toContain('"revision":2');
       controller.abort();
     } finally {

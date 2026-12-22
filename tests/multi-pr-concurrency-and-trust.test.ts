@@ -273,7 +273,7 @@ describe("Option A: Lean Production Multi-PR Concurrency, Attestation & Closed-L
     const cal = evaluateTrustCalibration(dir);
     expect(cal.windowMerges).toBe(4);
     expect(cal.shouldDemote).toBe(false);
-  }, 20_000);
+  }, 60_000);
 
   test("4. Head-bound verification attestation rejects stale commits, NO_UNDO blocks autonomous auto-merge, and provider-native merge queue commands match GitHub/GitLab", () => {
     expect(

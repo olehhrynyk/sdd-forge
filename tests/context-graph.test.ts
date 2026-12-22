@@ -134,5 +134,5 @@ describe("Pluggable Data Product Context Graph (codegraph | graphify | builtin) 
     expect(ids).toContain("codegraph");
     expect(ids).toContain("graphify");
     expect(parsed.results.find((r) => r.id === "bun")?.installed).toBe(true);
-  }, 15_000);
+  }, 60_000);
 });

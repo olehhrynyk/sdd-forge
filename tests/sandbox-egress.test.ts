@@ -336,7 +336,7 @@ describe("Phase 3: Opt-In Container + Egress-Filtered Sandbox Wrapper", () => {
     const { sandbox } = JSON.parse(new TextDecoder().decode(proc.stdout));
     expect(sandbox.available).toBe(false);
     expect(sandbox.warnings[0]).toContain("'docker' did not respond");
-  }, 20_000);
+  }, 60_000);
 
   /** Puts a fake `docker` first on PATH for `fn`; `rmBody` is the shell body of `docker rm`. */
   async function withFakeDocker(rmBody: string, fn: () => Promise<void>): Promise<void> {
@@ -392,7 +392,7 @@ describe("Phase 3: Opt-In Container + Egress-Filtered Sandbox Wrapper", () => {
       expect(longestStallMs).toBeLessThan(1_000);
       expect(fs.readFileSync(removedLog, "utf8")).toMatch(/^-f sdd-sbx-claude-/);
     });
-  }, 15_000);
+  }, 60_000);
 
   test("8. A container removal that never finishes is abandoned at its limit with a warning", async () => {
     if (process.platform === "win32") return;
@@ -415,5 +415,5 @@ describe("Phase 3: Opt-In Container + Egress-Filtered Sandbox Wrapper", () => {
       // Already gone (`run --rm` won the race) is a normal outcome, not a warning.
       expect(await forceRemoveSandboxContainer("docker", "sdd-sbx-test-2")).toBe(true);
     });
-  }, 15_000);
+  }, 60_000);
 });

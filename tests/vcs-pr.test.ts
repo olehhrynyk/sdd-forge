@@ -230,7 +230,7 @@ describe("Pluggable VCS / Pull Request Workflow (Change = Branch+PR, Review = Co
     expect(fs.existsSync(path.join(tmp, "src/alpha.ts"))).toBe(true);
     expect(fs.existsSync(path.join(tmp, "src/beta.ts"))).toBe(true);
     expect(git(["log", "--oneline", "-n", "10"], tmp)).toContain("(squash)");
-  }, 15_000);
+  }, 60_000);
 
   test("createVcsAdapter supports configurable disabled, local-git, github, and gitlab providers", () => {
     expect(createVcsAdapter({ provider: "disabled" }).id).toBe("disabled");

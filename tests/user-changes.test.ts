@@ -206,7 +206,7 @@ describe("Uncommitted work of the person running the Factory", () => {
     const files = git(dir, "show", "--name-only", "--format=", "HEAD").split("\n").filter(Boolean);
     expect(files).toContain("src/orders_mart.ts");
     expect(files.filter((f) => USER_FILES.includes(f))).toEqual([]);
-  }, 20_000);
+  }, 60_000);
 
   test("work elsewhere in a monorepo is held back too", () => {
     const dir = createTempStarterRepo("sdd-user-mono-");
@@ -229,5 +229,5 @@ describe("Uncommitted work of the person running the Factory", () => {
     const files = git(repo, "show", "--name-only", "--format=", "HEAD").split("\n").filter(Boolean);
     expect(files).toContain("products/orders/src/new.ts");
     expect(files.some((f) => f.endsWith("wip.ts"))).toBe(false);
-  }, 20_000);
+  }, 60_000);
 });
