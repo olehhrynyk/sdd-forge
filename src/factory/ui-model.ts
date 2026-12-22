@@ -216,6 +216,12 @@ export interface FactoryUiSnapshot {
     blockingIssues: number;
     tasksDone: number;
     tasksTotal: number;
+    latestTokens: number;
+    latestCostUsd: number;
+    ledgerTokens: number;
+    ledgerCostUsd: number;
+    ledgerRuns: number;
+    estimatedRunSharePct: number;
     recommendedCommand: string;
     summary: string;
   }>;
@@ -631,10 +637,33 @@ export function buildFactoryUiSnapshot(
       const meta = taskCountsMap.get(`${it.projectRelPath}::${it.initiativeId}`);
       const bucket: "needs_approval" | "blocked" | "healthy" =
         it.urgency === "HEALTHY" ? "healthy" : it.pendingGateId ? "needs_approval" : "blocked";
+      const safeProjectId = redactSensitiveText(it.projectId, 80);
+      const safeInitId = redactSensitiveText(it.initiativeId, 80);
+      const safeRelPath = redactSensitiveText(it.projectRelPath, 160);
+      const matchedTimeline = timelines.find(
+        (t) =>
+          (t.projectRelPath === safeRelPath || t.projectId === safeProjectId) &&
+          t.initiativeId === safeInitId,
+      );
+      const matchedLedgerRuns = runHistory.filter(
+        (r) =>
+          r.projectId === safeProjectId &&
+          r.initiativeId === safeInitId &&
+          r.status.toUpperCase() !== "NO_CHANGE" &&
+          r.tokens > 0,
+      );
+      const itemLedgerTokens = matchedLedgerRuns.reduce((sum, r) => sum + r.tokens, 0);
+      const itemLedgerCostUsd =
+        Math.round(matchedLedgerRuns.reduce((sum, r) => sum + r.costUsd, 0) * 10_000) / 10_000;
+      const itemEstCount = matchedLedgerRuns.filter(
+        (r) => r.usageSource === "estimated" || r.usageSource === "mixed",
+      ).length;
+      const itemEstPct =
+        matchedLedgerRuns.length > 0 ? Math.round((itemEstCount / matchedLedgerRuns.length) * 1000) / 10 : 0;
       return {
-        projectId: redactSensitiveText(it.projectId, 80),
-        projectRelPath: redactSensitiveText(it.projectRelPath, 160),
-        initiativeId: redactSensitiveText(it.initiativeId, 80),
+        projectId: safeProjectId,
+        projectRelPath: safeRelPath,
+        initiativeId: safeInitId,
         title: redactSensitiveText(meta?.title ?? it.projectId, UI_CAPS.maxLabelChars),
         bucket,
         stage: redactSensitiveText(it.stage, 40),
@@ -645,6 +674,12 @@ export function buildFactoryUiSnapshot(
         blockingIssues: it.openBlockingIssues,
         tasksDone: meta?.done ?? 0,
         tasksTotal: meta?.total ?? 0,
+        latestTokens: matchedTimeline?.totalTokens ?? 0,
+        latestCostUsd: matchedTimeline?.totalCostUsd ?? 0,
+        ledgerTokens: itemLedgerTokens,
+        ledgerCostUsd: itemLedgerCostUsd,
+        ledgerRuns: matchedLedgerRuns.length,
+        estimatedRunSharePct: itemEstPct,
         recommendedCommand: redactSensitiveText(it.recommendedCommand ?? "", 240),
         summary: redactSensitiveText(it.reason, UI_CAPS.maxSummaryChars),
       };

@@ -348,23 +348,24 @@ describe("Slice C: Accounting Invariants, Window Efficiency Meter & Fixed SLICE 
 
   test("6. Factory UI snapshot projects deduplicated runHistory with usageSource, cross-run ledger spend, windowMeter, and offloadCandidates", () => {
     const dir = createTempStarterRepo("sdd-ui-cost-meter-");
+    const initId = loadProject(dir).context.initiative.id;
     const tsvPath = path.join(dir, ".sdd/audit/factory-runs.tsv");
     fs.mkdirSync(path.dirname(tsvPath), { recursive: true });
     fs.writeFileSync(
       tsvPath,
       [
         "timestamp\trun_id\tinitiative\tstatus\tdriver\trung\tsteps\tfix_cycles\ttokens\tcost_usd\tnote\tusage_source",
-        "2026-01-01T00:00:00Z\tr1\tinit-1\tDONE\tclaude-cli\tdraft\t5\t0\t50000\t0.5000\tok\tcli",
-        "2026-01-01T00:00:01Z\tr1\tinit-1\tDONE\tclaude-cli\tdraft\t5\t0\t50000\t0.5000\tdup\tcli",
-        "2026-01-02T00:00:00Z\tr2\tinit-1\tDONE\tclaude-cli\tdraft\t5\t0\t50000\t0.5000\tok\tcli",
-        "2026-01-03T00:00:00Z\tr3\tinit-1\tDONE\tclaude-cli\tdraft\t5\t0\t25000\t0.2500\tok\tcli",
-        "2026-01-04T00:00:00Z\tr4\tinit-1\tDONE\tclaude-cli\tdraft\t5\t0\t25000\t0.2500\tok\testimated",
+        `2026-01-01T00:00:00Z\tr1\t${initId}\tDONE\tclaude-cli\tdraft\t5\t0\t50000\t0.5000\tok\tcli`,
+        `2026-01-01T00:00:01Z\tr1\t${initId}\tDONE\tclaude-cli\tdraft\t5\t0\t50000\t0.5000\tdup\tcli`,
+        `2026-01-02T00:00:00Z\tr2\t${initId}\tDONE\tclaude-cli\tdraft\t5\t0\t50000\t0.5000\tok\tcli`,
+        `2026-01-03T00:00:00Z\tr3\t${initId}\tDONE\tclaude-cli\tdraft\t5\t0\t25000\t0.2500\tok\tcli`,
+        `2026-01-04T00:00:00Z\tr4\t${initId}\tDONE\tclaude-cli\tdraft\t5\t0\t25000\t0.2500\tok\testimated`,
       ].join("\n") + "\n",
       "utf8",
     );
     recordIncident(dir, {
       runId: "r1",
-      initiativeId: "init-1",
+      initiativeId: initId,
       kind: "fix_cycle",
       failureClass: "FIX_CYCLE:implementer",
       layer: "Harness",
@@ -373,7 +374,7 @@ describe("Slice C: Accounting Invariants, Window Efficiency Meter & Fixed SLICE 
     });
     recordIncident(dir, {
       runId: "r2",
-      initiativeId: "init-1",
+      initiativeId: initId,
       kind: "fix_cycle",
       failureClass: "FIX_CYCLE:implementer",
       layer: "Harness",
@@ -388,6 +389,10 @@ describe("Slice C: Accounting Invariants, Window Efficiency Meter & Fixed SLICE 
     expect(snap.overview.ledgerTokens).toBe(150_000);
     expect(snap.overview.ledgerCostUsd).toBeCloseTo(1.5, 4);
     expect(snap.overview.estimatedRunSharePct).toBe(25);
+    expect(snap.inbox[0]?.ledgerRuns).toBe(4);
+    expect(snap.inbox[0]?.ledgerTokens).toBe(150_000);
+    expect(snap.inbox[0]?.ledgerCostUsd).toBeCloseTo(1.5, 4);
+    expect(snap.inbox[0]?.estimatedRunSharePct).toBe(25);
     expect(snap.governance[0]?.retroSummary.windowMeter?.status).toBe("compared");
     expect(snap.governance[0]?.retroSummary.windowMeter?.reliable).toBe(false);
     expect(snap.governance[0]?.retroSummary.offloadCandidates?.some((c) => c.includes("[Harness/Offload]"))).toBe(true);

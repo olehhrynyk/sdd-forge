@@ -44,8 +44,23 @@
     return (Number(n) || 0).toLocaleString("en-US");
   }
 
+  function fmtTokensCompact(n) {
+    const v = Number(n) || 0;
+    if (v >= 1_000_000) return (v / 1_000_000).toFixed(2) + "M tokens";
+    if (v >= 10_000) return (v / 1_000).toFixed(1) + "k tokens";
+    if (v >= 1_000) return (v / 1_000).toFixed(2) + "k tokens";
+    return v.toLocaleString("en-US") + " tokens";
+  }
+
   function fmtUsd(n) {
     return "$" + (Number(n) || 0).toFixed(4);
+  }
+
+  function fmtUsdCompact(n) {
+    const v = Number(n) || 0;
+    if (v === 0) return "$0.00";
+    if (v >= 1) return "$" + v.toFixed(2);
+    return "$" + v.toFixed(4);
   }
 
   function ageSec(iso) {
@@ -60,7 +75,7 @@
     let cls = "pill";
     if (up === "PASS" || up === "DONE" || up === "MERGED" || up === "APPROVED" || up === "HEALTHY") cls += " pill-pass";
     else if (up === "FAIL" || up === "BLOCKED" || up === "STALLED" || up === "ENVIRONMENT_FAILURE" || up === "BUDGET_EXCEEDED") cls += " pill-fail";
-    else if (up === "PAUSED" || up === "NEEDS_APPROVAL" || up === "PENDING" || up === "STALE" || up === "NO_UNDO") cls += " pill-warn";
+    else if (up === "PAUSED" || up === "NEEDS_APPROVAL" || up === "PENDING" || up === "STALE" || up === "NO_UNDO" || up === "UNRELIABLE" || up === "ESTIMATED" || up === "MIXED") cls += " pill-warn";
     else cls += " pill-info";
     return el("span", { className: cls, text: up || "UNKNOWN" });
   }
@@ -88,22 +103,36 @@
     const grid = document.getElementById("kpi-grid");
     clear(grid);
     const o = snap.overview;
+    const activeLedgerRuns = (snap.runHistory || []).filter(
+      (r) => String(r.status || "").toUpperCase() !== "NO_CHANGE" && (Number(r.tokens) || 0) > 0,
+    ).length;
     const cards = [
-      ["Products / Inits", o.products + " / " + o.initiatives],
-      ["Active Workers", String(o.activeWorkers)],
-      ["Pending Gates", String(o.pendingGates)],
-      ["Blocked", String(o.blockedCount)],
-      ["Total Tokens", fmtTokens(o.totalTokens)],
-      ["Total Spend", fmtUsd(o.totalCostUsd)],
+      { label: "Products / Inits", val: o.products + " / " + o.initiatives },
+      { label: "Active Workers", val: String(o.activeWorkers) },
+      { label: "Pending Gates", val: String(o.pendingGates) },
+      { label: "Blocked", val: String(o.blockedCount) },
+      {
+        label: "Latest Run Spend",
+        val: fmtUsdCompact(o.totalCostUsd),
+        sub: fmtTokensCompact(o.totalTokens),
+        title: "Latest timeline snapshots: " + fmtUsd(o.totalCostUsd) + " (" + fmtTokens(o.totalTokens) + " tokens)",
+      },
     ];
     if (typeof o.ledgerTokens === "number" && o.ledgerTokens > 0) {
-      const estTag = o.estimatedRunSharePct > 20 ? " (" + o.estimatedRunSharePct + "% est)" : "";
-      cards.push(["Ledger Spend", fmtUsd(o.ledgerCostUsd) + " · " + fmtTokens(o.ledgerTokens) + estTag]);
+      const estTag = o.estimatedRunSharePct > 20 ? " · " + o.estimatedRunSharePct + "% est" : "";
+      const runTag = activeLedgerRuns > 0 ? " (" + activeLedgerRuns + " runs)" : "";
+      cards.push({
+        label: "All-Time Spend" + runTag,
+        val: fmtUsdCompact(o.ledgerCostUsd),
+        sub: fmtTokensCompact(o.ledgerTokens) + estTag,
+        title: "Cumulative factory-runs.tsv ledger: " + fmtUsd(o.ledgerCostUsd) + " (" + fmtTokens(o.ledgerTokens) + " tokens)",
+      });
     }
-    for (const [label, val] of cards) {
-      grid.appendChild(el("div", { className: "kpi-card" }, [
-        el("div", { className: "kpi-label", text: label }),
-        el("div", { className: "kpi-value", text: val }),
+    for (const c of cards) {
+      grid.appendChild(el("div", { className: "kpi-card", title: c.title || null }, [
+        el("div", { className: "kpi-label", text: c.label }),
+        el("div", { className: "kpi-value", text: c.val }),
+        c.sub ? el("div", { className: "kpi-sub", text: c.sub }) : null,
       ]));
     }
     document.getElementById("tab-workers-count").textContent = String(o.activeWorkers);
@@ -130,6 +159,43 @@
       if (item.recommendedCommand) {
         actionCell.appendChild(copyCmdBox(item.recommendedCommand));
       }
+      const spendCell = el("td");
+      if (item.ledgerRuns > 0) {
+        const estTag = item.estimatedRunSharePct > 20 ? " · " + item.estimatedRunSharePct + "% est" : "";
+        spendCell.title =
+          "All-time ledger (" +
+          item.ledgerRuns +
+          " active runs): " +
+          fmtUsd(item.ledgerCostUsd) +
+          " (" +
+          fmtTokens(item.ledgerTokens) +
+          " tokens) | Latest run: " +
+          fmtUsd(item.latestCostUsd) +
+          " (" +
+          fmtTokens(item.latestTokens) +
+          " tokens)";
+        spendCell.appendChild(
+          el("div", { className: "mono" }, [
+            el("strong", { text: fmtUsdCompact(item.ledgerCostUsd) }),
+            el("span", { className: "muted", style: "font-size:11px;margin-left:5px", text: "(" + item.ledgerRuns + " runs)" }),
+          ]),
+        );
+        spendCell.appendChild(
+          el("div", {
+            className: "muted mono",
+            style: "font-size:11px",
+            text: fmtTokensCompact(item.ledgerTokens) + estTag,
+          }),
+        );
+      } else if (item.latestTokens > 0 || item.latestCostUsd > 0) {
+        spendCell.title = "Latest run: " + fmtUsd(item.latestCostUsd) + " (" + fmtTokens(item.latestTokens) + " tokens)";
+        spendCell.appendChild(el("div", { className: "mono" }, [el("strong", { text: fmtUsdCompact(item.latestCostUsd) })]));
+        spendCell.appendChild(
+          el("div", { className: "muted mono", style: "font-size:11px", text: fmtTokensCompact(item.latestTokens) }),
+        );
+      } else {
+        spendCell.appendChild(el("span", { className: "muted", text: "--" }));
+      }
       const tr = el("tr", {}, [
         el("td", {}, [
           el("div", { className: "mono", text: item.projectId }),
@@ -142,6 +208,7 @@
           item.undoTier ? el("div", { style: "margin-top:4px" }, [verdictPill(item.undoTier)]) : null,
         ]),
         el("td", { className: "mono", text: item.tasksDone + "/" + item.tasksTotal }),
+        spendCell,
         actionCell,
       ]);
       tbody.appendChild(tr);
@@ -155,6 +222,7 @@
           el("th", { text: "Stage" }),
           el("th", { text: "Gate / Undo" }),
           el("th", { text: "Tasks" }),
+          el("th", { text: "Spend" }),
           el("th", { text: "Summary & Copy-Paste CLI Action" }),
         ]),
       ]),

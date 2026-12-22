@@ -74,6 +74,7 @@ body {
 }
 .kpi-label { font-size: 11px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.5px; }
 .kpi-value { font-size: 22px; font-weight: 700; font-family: var(--mono); margin-top: 4px; }
+.kpi-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 3px; }
 
 .tabs {
   display: flex;
