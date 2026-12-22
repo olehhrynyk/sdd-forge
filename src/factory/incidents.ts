@@ -89,7 +89,11 @@ export function sanitizeIncidentSample(text: string, maxLen = 140): string {
     // Redact common bearer/API tokens
     .replace(/\b(?:sk-[a-z0-9_-]{8,}|ghp_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|AKIA[0-9A-Z]{16}|xox[baprs]-[a-z0-9-]{10,})\b/gi, "[REDACTED_TOKEN]")
     .replace(/\b(bearer\s+)[a-z0-9._~+/=-]{12,}/gi, "$1[REDACTED]")
-    .replace(/\b([a-z0-9_]*(?:token|secret|password|passwd|api[_-]?key)[a-z0-9_]*\s*[=:]\s*)[^\s,;'"`]+/gi, "$1[REDACTED]")
+    // Redact named secrets: password=abc, password="a b c", "password": "abc", and escaped JSON. A quote cut off by the caller hides the rest
+    .replace(
+      /\b([a-z0-9_]*(?:token|secret|password|passwd|api[_-]?key)[a-z0-9_]*(?:\\?["'`])?\s*[=:]\s*)(?:\\(["'`]).*?(?:\\\2|$)|(["'`])(?:\\.|[^\\])*?(?:\3|$)|[^\s,;'"`\\]+)/gi,
+      "$1[REDACTED]",
+    )
     // Redact emails
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[REDACTED_EMAIL]")
     .replace(/\s+/g, " ")

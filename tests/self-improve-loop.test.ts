@@ -197,6 +197,20 @@ describe("Arena P0 Bugfixes + Self-Improving Loop (Slices 1, 2, 3)", () => {
     expect(clean).not.toContain("supersecret");
     expect(clean).not.toContain("eyJhbGci");
     expect(clean).not.toContain("alice@example.com");
+    for (const text of [
+      `password=hunter2`,
+      `password="hunter2"`,
+      `password="correct hunter2 staple"`,
+      `password="a\\"hunter2" next`,
+      `{"user":"bob","db_password": "hunter2"}`,
+      `{\\"api_key\\": \\"hunter2\\", \\"port\\": 1}`,
+      `api_key: 'hunter2'`,
+      `password="hunter2 cut off here`,
+    ]) {
+      expect(sanitizeIncidentSample(text)).not.toContain("hunter2");
+    }
+    expect(sanitizeIncidentSample(`password="x" failed in "orders" step`)).toBe(`password=[REDACTED] failed in "orders" step`);
+    expect(sanitizeIncidentSample(`{"password":"x","port":1}`)).toBe(`{"password":[REDACTED],"port":1}`);
 
     const dir = createTempStarterRepo("sdd-incidents-recurrence-");
     // 3 retries inside ONE run -> distinctRuns = 1 -> stays in backlog!
