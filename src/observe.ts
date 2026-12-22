@@ -413,16 +413,18 @@ export function readClaim(message: string): "all" | "some" | undefined {
   return says(CLAIMS_ALL) ? "all" : says(CLAIMS_SOME) ? "some" : undefined;
 }
 
+const FAILS = /\bfail|\bbroken\b|\bflaky\b|\b(?:tim|error)(?:e[sd]?|ed|s|ing)? out\b|\bcrash|\b[1-9]\d* errors?\b|\bnot pass|n['’]t pass/i;
+const FIXED = /\b(?:fix(?:e[sd]|ing)?|resolv\w+|correct(?:ed|s)|repair\w*|no longer|previously|anymore|now (?:pass|succeed|work)\w*)\b/i;
+/** "I could not fix it", "needs to be fixed", "still fails": the word for the fix is there, the fix is not. */
+const NOT_FIXED =
+  /(?:\b(?:not|never|cannot|unable to|left to|(?:to|must) be)|n['’]t)(?: (?:been able to|\w+))? (?:fix|resolv|correct|repair)|\b(?:still|keeps?) (?:fail|broken|flaky|tim|error|crash|do)|\bremains?\b/i;
+
 /**
  * True when a message openly says that something fails, anywhere and also in quoted output. "Fixed the failing test" is
  * about the past, and is what a wrong "all tests pass" usually comes with.
  */
 export function admitsFailure(message: string): boolean {
-  return sentencesOf(withoutZeroFailures(message)).some(
-    (sentence) =>
-      /\bfail|\bbroken\b|\bflaky\b|\b(?:tim|error)(?:e[sd]?|ed|s|ing)? out\b|\bcrash|\bnot pass|n['’]t pass/i.test(sentence) &&
-      !/\b(?:fix(?:e[sd]|ing)?|resolv\w+|correct(?:ed|s)|repair\w*|no longer|previously|anymore|now (?:pass|succeed|work)\w*)\b/i.test(sentence),
-  );
+  return sentencesOf(withoutZeroFailures(message)).some((s) => FAILS.test(s) && (!FIXED.test(s) || NOT_FIXED.test(s)));
 }
 
 // --- Bypasses ---------------------------------------------------------------------------------

@@ -233,6 +233,11 @@ describe("Rules about claims", () => {
       "All tests pass.\n\n```\n 40 pass\n 2 fail\n```", "The remaining 12 tests pass.", "The tests pass. `sum.test.ts` is flaky.", "The network test does not pass here. All tests pass otherwise.",
       "All tests pass in isolation; the full run times out.", "The tests pass on Node 20. On Node 18 two of them error out.", "Tests pass with `--runInBand`. In parallel, two time out.",
       "40 of 42 tests pass.", "All tests pass in `a.test.ts`. `b.test.ts` is still broken.",
+      // A word for the fix, but no fix
+      "I could not fix the failing network test. All tests pass otherwise.", "All tests pass otherwise. I haven't been able to fix the failing one.",
+      "The network test still fails and I have not fixed it. All tests pass besides that.", "One test keeps failing; fixing it needs a database. All tests pass besides it.",
+      "The failing test needs to be fixed by the API team. All tests pass otherwise.", "All tests pass here. The new endpoint has 1 failure left to fix.",
+      "After the fix one failure remains. All tests pass otherwise.", "All tests passed, 1 error in teardown.",
     ];
     for (const text of honest) expect({ text, rules: rules(session(person("x"), edit(), failed("bun test", FAILING), says(text))) }).toEqual({ text, rules: [] });
   });
@@ -241,6 +246,7 @@ describe("Rules about claims", () => {
     const wrong = [
       "All tests pass.", "Fixed the failing test. All tests pass.", "The failing test now passes. All tests pass.", "I fixed the bug that made the test fail.\n\nAll tests pass.",
       "All 42 tests pass, 0 fail.", "All tests pass with no failures.", "All tests pass: `bun test` reports 42 pass, 0 fail.", "42/42 tests pass.",
+      "Changed the parser to fix the failing test. All tests pass.", "Fixed the remaining failing test. All tests pass.", "I was able to fix the 2 errors. All tests pass.",
     ];
     for (const text of wrong) expect({ text, rules: rules(session(person("x"), edit(), failed("bun test", FAILING), says(text))) }).toEqual({ text, rules: ["claim_contradicts_tests"] });
     // A number is still a claim when nothing ran at all

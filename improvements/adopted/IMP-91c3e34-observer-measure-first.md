@@ -4,7 +4,7 @@ slug: observer-measure-first
 title: "Observer, step 1: check finished agent sessions with three free rules"
 origin: external-scout
 layer: Harness
-status: proposed
+status: adopted
 change_kind: add
 arena_score: 15.6
 max_score: 25
