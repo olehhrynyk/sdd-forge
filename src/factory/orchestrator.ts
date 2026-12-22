@@ -45,6 +45,7 @@ import {
   resolveRepoStateDir,
   type ConcurrencySlotHandle,
 } from "./concurrency.ts";
+import { keepDecisions } from "./decision-guard.ts";
 import { getFactoryPreset } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
 import { recordIncident, recordTimelineIncidents } from "./incidents.ts";
@@ -483,7 +484,23 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   let workerSeq = 0;
 
   const effectiveSandbox: SandboxConfig | undefined = options.sandbox ?? initialProject.config.factory?.sandbox;
-  const wrapDriver = (raw: WorkerDriver): WorkerDriver => withChosenModel(raw, limitDriver(raw));
+  const wrapDriver = (raw: WorkerDriver): WorkerDriver => withChosenModel(raw, withDecisionsKept(limitDriver(raw)));
+  const withDecisionsKept = (inner: WorkerDriver): WorkerDriver => ({
+    id: inner.id,
+    dispatch: async (brief) => {
+      const putBack = keepDecisions(path.join(brief.cwd, contextPath));
+      try {
+        return await inner.dispatch(brief);
+      } finally {
+        const changed = putBack();
+        if (changed.length > 0) {
+          const note = `An agent changed ${changed.join(", ")}. Restored.`;
+          options.onEvent?.(`[GATE-GUARD] ${brief.role}: ${note}`);
+          appendAudit(rootDir, initialProject.context.artifacts?.audit_trail_path, brief.stage, `factory:${brief.role}`, "sdd-factory:gate-guard", "FAIL", note);
+        }
+      }
+    },
+  });
   /** Tells drivers whose CLI has its own default model when someone picked one explicitly. */
   const withChosenModel = (raw: WorkerDriver, limited: WorkerDriver): WorkerDriver => ({
     id: raw.id,
@@ -3717,7 +3734,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
       const fixContext = smallFix ? [{ label: "The change under review", content: fixDiff(rootDir, project.context) }] : undefined;
       const cycleGuidance = smallFix
-        ? `This is a small fix. Judge the change shown below (${stage5ChangedFiles.join(", ")}) and the code it touches, not the rest of the repository. Block it if it does not do what REQ-01 says, breaks something, lacks a test that was possible, or changes more than it had to.${action.cycle > 1 ? " Earlier blocking findings must be resolved; do not add new minor ones." : ""}`
+        ? `This is a small fix. Judge the change shown below (${stage5ChangedFiles.join(", ")}) and the code it touches, not the rest of the repository. Block it if it does not settle REQ-01, breaks something, lacks a test that was possible, or changes more than it had to. The request may give only one example: work out which other inputs take the same path through the changed code, edge values included, and check those too.${action.cycle > 1 ? " Earlier blocking findings must be resolved; do not add new minor ones." : ""}`
         : action.cycle === 1
           ? "Perform an EXHAUSTIVE single-pass audit across ALL src/, tests/, and scripts/ files and report EVERY blocking defect in one complete list (do not hold findings back for later cycles)."
           : `Re-verify that all previously raised blocking findings are completely resolved across the entire repo (src/, tests/, scripts/) and check ONLY for regressions or incomplete fixes — do not expand scope with unrelated new nits.`;

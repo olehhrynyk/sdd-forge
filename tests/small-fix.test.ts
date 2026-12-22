@@ -4,6 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { estimateRemainingRunCost } from "../src/cost-tracker.ts";
 import { type RunFactoryOptions, runFactory } from "../src/factory/orchestrator.ts";
+import { AGENT_ROLE_ENV, keepDecisions } from "../src/factory/decision-guard.ts";
+import { createDriver } from "../src/factory/drivers/index.ts";
+import { computeWorkingTreeDiffSha } from "../src/factory/reliability.ts";
 import { approveGate } from "../src/factory/state-machine.ts";
 import type { WorkerBrief, WorkerResult } from "../src/factory/types.ts";
 import { finishFix } from "../src/fix-finish.ts";
@@ -65,7 +68,7 @@ const goodFix = (cwd: string) => {
 async function run(
   dir: string,
   id: string,
-  implement: (cwd: string, brief: WorkerBrief) => void,
+  implement: (cwd: string, brief: WorkerBrief) => unknown,
   options: Partial<RunFactoryOptions> & { review?: (brief: WorkerBrief) => Partial<WorkerResult> } = {},
 ) {
   const { review, ...runOptions } = options;
@@ -82,7 +85,7 @@ async function run(
       briefs.push(brief);
       // A real agent stops when a file it is told to read is missing
       expect(brief.pointers.filter((p) => !fs.existsSync(path.join(brief.cwd, p)))).toEqual([]);
-      if (brief.role === "implementer") implement(brief.cwd, brief);
+      if (brief.role === "implementer") await implement(brief.cwd, brief);
       return { ok: true, summary: `${brief.role} done`, durationMs: 1, ...(brief.role.startsWith("reviewer") ? review?.(brief) : {}) };
     },
   });
@@ -177,6 +180,62 @@ describe("A small fix through the Factory", () => {
     expect(loadProject(dir, { initiativeId: id }).context.tasks[0].output_paths).toEqual(["src/round.ts", "src/total.ts", "tests/total.test.ts"]);
   }, 30_000);
 
+  test("stops when a repair changes nothing and the same finding comes back, although each round commits its record", async () => {
+    const dir = makeRepo();
+    const { id } = startFix(dir, { what: "Totals drop half a cent" });
+    const { result, briefs } = await run(dir, id, (cwd, brief) => (brief.stage === "fix_cycle" ? undefined : goodFix(cwd)), {
+      detectStalls: true, // As with real agents
+      review: (brief) =>
+        brief.role === "reviewer_standards"
+          ? { ok: false, issues: [{ id: "R-1", axis: "standards", severity: "blocking", description: "Cannot be settled", evidence: ".mcp.json:2", status: "open" }] }
+          : {},
+    });
+    expect(result).toMatchObject({ status: "STALLED", fixCyclesUsed: 1 });
+    expect(briefs.filter((b) => b.stage === "fix_cycle")).toHaveLength(1);
+  }, 30_000);
+
+  test("what counts as a change is everything except the Factory's own records", () => {
+    const dir = makeRepo();
+    write(dir, ".sdd/initiatives/x/context.yaml", "a: 1\n");
+    write(dir, ".sdd/initiatives/x/spec.md", "one\n");
+    const commit = () => (git(dir, "add", "-A"), git(dir, "commit", "-qm", "c"), computeWorkingTreeDiffSha(dir));
+    let before = commit();
+    write(dir, ".sdd/initiatives/x/context.yaml", "a: 2\n");
+    write(dir, ".sdd/audit/x.tsv", "row\n");
+    expect(computeWorkingTreeDiffSha(dir)).toBe(before);
+    expect(commit()).toBe(before);
+    for (const file of ["src/total.ts", "lib/other.ts", ".sdd/initiatives/x/spec.md", ".sdd/specs/shop/plan.md"]) {
+      write(dir, file, `// ${file}\n`);
+      expect(computeWorkingTreeDiffSha(dir)).not.toBe(before);
+      const after = commit();
+      expect(after).not.toBe(before);
+      before = after;
+    }
+  }, 30_000);
+
+  test("an agent that closes the record itself does not get past the person who has to approve", async () => {
+    const dir = makeRepo();
+    const { id } = startFix(dir, { what: "Totals drop half a cent" });
+    const implement = async (cwd: string, brief: WorkerBrief) => {
+      if (brief.stage === "fix_cycle") return finishFix(cwd, { actor: "Ann" });
+      goodFix(cwd);
+      for (let i = 0; i < 10; i++) write(cwd, `src/extra-${i}.ts`, "export {};\n");
+    };
+    let reviews = 0;
+    const { result } = await run(dir, id, implement, {
+      autonomyRung: "full-autopilot",
+      review: () =>
+        ++reviews === 1
+          ? { ok: false, issues: [{ id: "R-1", axis: "standards", severity: "blocking", description: "Too much", evidence: "src/extra-1.ts:1", status: "open" }] }
+          : {},
+    });
+    expect(read(dir, "src/total.ts")).toBe(TOTAL);
+    expect(result.status).toBe("PAUSED_AT_GATE");
+    const { gates } = loadProject(dir, { initiativeId: id }).context;
+    expect([gates.gate_5_review.status, gates.gate_6_promote]).toMatchObject(["approved", { mode: "human", status: "pending" }]);
+    expect(git(dir, "show", `sdd/${id}:.sdd/audit/${id}.tsv`)).toContain("An agent changed gate_5_review, gate_6_promote, needs_person. Restored.");
+  }, 30_000);
+
   test("an implementer that changes nothing stops the run before reviews are paid for, and it can be continued", async () => {
     const dir = makeRepo();
     const { id } = startFix(dir, { what: "Totals drop half a cent" });
@@ -207,6 +266,24 @@ async function runFactoryAfterApproval(dir: string, id: string) {
   approveGate(dir, "gate_6_promote", "Ann", undefined, id);
   return (await run(dir, id, () => {})).result;
 }
+
+describe("What the agents are told about a small fix", () => {
+  test("a fault someone describes is not mistaken for the wanted behaviour, and it reaches every agent in full", async () => {
+    const dir = makeRepo();
+    const what = 'A title with two spaces has two dashes.\n\n"Big  Sale" gives "big--sale".';
+    const { id } = startFix(dir, { what, files: ["src/total.ts"] });
+    const { briefs } = await run(dir, id, goodFix);
+    const rule = "If it describes a fault, that is what happens today and must no longer happen";
+    const text = '  > A title with two spaces has two dashes.\n  > "Big  Sale" gives "big--sale".\n  Start looking in: `src/total.ts`';
+    const [implementer, ...reviewers] = briefs.filter((b) => b.role !== "verifier");
+    for (const part of [rule, text]) {
+      expect(implementer.inlineContext!.map((c) => c.content).join("\n")).toContain(part);
+      expect(git(dir, "show", `sdd/${id}:.sdd/initiatives/${id}/spec.md`)).toContain(part);
+    }
+    expect(reviewers).toHaveLength(2);
+    for (const reviewer of reviewers) expect(reviewer.objective).toContain("which other inputs take the same path");
+  }, 30_000);
+});
 
 describe("A small fix made in a session", () => {
   test("closes only when something changed and the tests pass, and records who did it", async () => {
@@ -295,6 +372,101 @@ describe("Write guard", () => {
     expect(guard(dir, "src/total.ts").code).toBe(0);
     expect(guard(dir, "src/other.ts").message).toContain("outside active task output_paths");
   });
+});
+
+describe("What an agent of the Factory may not decide", () => {
+  const gate = (mode: string, status: string) => ({ mode, status, escalated_by: null, approvers: [] });
+  const edit = (change: (state: any) => void) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-gates-"));
+    tempDirs.push(dir);
+    const state = {
+      initiative: { id: "x", change_tier: "fix", base_commit: "abc", needs_person: "large" },
+      gates: { gate_3_spec: gate("human", "pending"), gate_4_plan: gate("auto", "pending"), gate_5_review: gate("human", "approved") },
+      checks: {},
+    };
+    write(dir, "context.yaml", Bun.YAML.stringify(state));
+    const putBack = keepDecisions(path.join(dir, "context.yaml"));
+    const edited = structuredClone(state) as any;
+    change(edited);
+    write(dir, "context.yaml", Bun.YAML.stringify(edited));
+    return { restored: putBack(), before: state as any, after: Bun.YAML.parse(read(dir, "context.yaml")) as any };
+  };
+
+  test("removing a person is undone, whichever way it is done", () => {
+    for (const change of [
+      (s: any) => (s.gates.gate_3_spec = gate("human", "approved")),
+      (s: any) => (s.gates.gate_3_spec = gate("disabled", "skipped")),
+      (s: any) => (s.gates.gate_3_spec.mode = "auto"),
+      (s: any) => delete s.gates.gate_3_spec,
+      (s: any) => (s.gates.gate_6_promote = gate("disabled", "skipped")),
+      (s: any) => delete s.initiative.needs_person,
+      (s: any) => (s.initiative.base_commit = "def"), // Reviewers would see an empty change
+    ]) {
+      const { restored, before, after } = edit(change);
+      expect(restored).toHaveLength(1);
+      expect(after).toEqual(before);
+    }
+  });
+
+  test("asking for a person and ordinary notes are kept", () => {
+    const { restored, after } = edit((s) => {
+      s.gates.gate_4_plan = gate("human", "pending");
+      s.checks.explainer = { status: "pass" };
+    });
+    expect(restored).toEqual([]);
+    expect([after.gates.gate_4_plan.mode, after.checks.explainer.status]).toEqual(["human", "pass"]);
+  });
+
+  test("real agents are started with their role, whichever CLI runs them", async () => {
+    const dir = makeRepo();
+    const bin = path.join(dir, "agent.sh");
+    fs.writeFileSync(bin, `#!/bin/sh\necho "$SDD_FACTORY_ROLE" >> "${dir}/roles.txt"\n`, { mode: 0o755 });
+    const names = { "claude-cli": "SDD_CLAUDE_BIN", "codex-cli": "SDD_CODEX_BIN", "antigravity-cli": "SDD_ANTIGRAVITY_BIN" } as const;
+    for (const [id, name] of Object.entries(names)) {
+      const old = process.env[name];
+      process.env[name] = bin;
+      try {
+        await createDriver(id as keyof typeof names).dispatch({ runId: "r", role: `role-${id}`, stage: "fix_cycle", model: "m", effort: "low", cwd: dir, workerPreamblePath: "x", pointers: [], objective: "x", timeoutMs: 10_000 });
+      } finally {
+        if (old === undefined) delete process.env[name];
+        else process.env[name] = old;
+      }
+    }
+    expect(read(dir, "roles.txt").trim().split("\n")).toEqual(["role-claude-cli", "role-codex-cli", "role-antigravity-cli"]);
+  }, 30_000);
+
+  test("the commands that decide are refused", () => {
+    const dir = makeRepo();
+    const { id, contextPath } = startFix(dir, { what: "Totals drop half a cent" });
+    goodFix(dir);
+    const before = read(dir, contextPath);
+    const sdd = (role: string | undefined, ...args: string[]) =>
+      Bun.spawnSync([process.execPath, path.join(REPO_ROOT, "src/cli.ts"), ...args], { cwd: dir, env: { ...process.env, [AGENT_ROLE_ENV]: role }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    for (const args of [["fix", "--done"], ["fix", "--approve", id, "--yes"], ["factory", "resume", "--approve", "gate_6_promote", "--yes"], ["pr", "merge", "PR-1"]]) {
+      const proc = sdd("implementer", ...args);
+      expect(proc.exitCode).toBe(1);
+      expect(proc.stderr.toString()).toContain("the Factory started you as its implementer");
+    }
+    expect(read(dir, contextPath)).toBe(before);
+    expect(sdd("implementer", "factory", "status").exitCode).toBe(0);
+    expect(sdd(undefined, "fix", "--done").exitCode).toBe(0);
+  }, 30_000);
+});
+
+describe("Approving on the command line", () => {
+  test("a fix that stopped between review and verification is not ready, and nothing is started or approved", () => {
+    const dir = makeRepo();
+    const { id, contextPath } = startFix(dir, { what: "Totals drop half a cent" });
+    const { context } = loadProject(dir, { initiativeId: id });
+    context.stage = { ...context.stage, current: "validation", status: "awaiting_gate" };
+    context.gates.gate_5_review = { ...context.gates.gate_5_review, mode: "human", status: "approved" };
+    write(dir, contextPath, Bun.YAML.stringify(context, null, 2));
+    const before = read(dir, contextPath);
+    const proc = Bun.spawnSync([process.execPath, path.join(REPO_ROOT, "src/cli.ts"), "fix", "--approve", id, "--driver", "mock", "--yes"], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    expect(proc.stderr.toString()).toContain("is not ready to merge yet");
+    expect(proc.exitCode).toBe(1);
+    expect(read(dir, contextPath)).toBe(before);
+  }, 30_000);
 });
 
 describe("sdd fix on the command line", () => {

@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import path from "node:path";
 import { normalizeUsage, parseCliUsageFromJson, parseCodexEvents } from "../../cost-tracker.ts";
 import {
   forceRemoveSandboxContainer,
@@ -10,6 +9,7 @@ import {
 } from "../../sandbox/runner.ts";
 import type { SandboxProviderKind } from "../../sandbox/credentials.ts";
 import type { FactoryDriverId } from "../../types.ts";
+import { AGENT_ROLE_ENV } from "../decision-guard.ts";
 import { resolveAllowedMcpTools } from "../harness-check.ts";
 import { classifyWorkerFailure } from "../reliability.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../types.ts";
@@ -232,6 +232,7 @@ export function buildSparsePrompt(brief: WorkerBrief): string {
       `{"verdict":"PASS","summary":"one-line summary","issues":[{"id":"REV-1","axis":"${defaultAxis}","severity":"blocking","description":"...","evidence":"path:line"}]}`,
       `\`\`\``,
       'Use `"verdict":"FAIL"` with at least one `"severity":"blocking"` item if any defect must be fixed; use `"verdict":"PASS"` and `"issues":[]` if clean.',
+      "An issue is a defect in the work, for its author to fix. A tool, MCP server or permission that you lack is not one: use what you have. If you cannot judge the work at all, leave out the json block and say in your first sentence what is missing.",
     );
   }
   lines.push(
@@ -243,11 +244,15 @@ export function buildSparsePrompt(brief: WorkerBrief): string {
 }
 
 /**
- * Tells the write guard inside an implementer what its task may write. Its worktree is made from the last commit, whose
- * state files still say "planning". An empty list means the task sets no limit; the Factory checks the result anyway.
+ * Tells `sdd` that an agent is calling, and the write guard inside an implementer what its task may write: its worktree is
+ * made from the last commit, whose state files still say "planning". An empty list means the task sets no limit; the
+ * Factory checks the result anyway.
  */
-function guardEnv(brief: WorkerBrief): Record<string, string> {
-  return brief.role === "implementer" ? { SDD_TASK_PATHS: JSON.stringify(brief.outputPaths ?? []) } : {};
+function agentEnv(brief: WorkerBrief): Record<string, string> {
+  return {
+    [AGENT_ROLE_ENV]: brief.role,
+    ...(brief.role === "implementer" ? { SDD_TASK_PATHS: JSON.stringify(brief.outputPaths ?? []) } : {}),
+  };
 }
 
 async function runSubprocessAsync(
@@ -279,7 +284,7 @@ async function runSubprocessAsync(
       allowDomains: sbx.network?.allow_domains,
       allowLoopbackPorts: sbx.network?.allow_loopback_ports,
       passEnv: sbx.pass_env,
-      extraEnv: options.env?.SDD_TASK_PATHS ? { SDD_TASK_PATHS: options.env.SDD_TASK_PATHS } : undefined,
+      extraEnv: Object.fromEntries(Object.entries(options.env ?? {}).filter(([k]) => k === AGENT_ROLE_ENV || k === "SDD_TASK_PATHS")),
       auditLogPath: path.join(options.cwd, ".sdd/audit/egress.jsonl"),
       memory: sbx.memory,
       cpus: sbx.cpus,
@@ -355,7 +360,7 @@ export class ClaudeCliDriver implements WorkerDriver {
       label: `${brief.role}/${brief.model} (${brief.stage})`,
       sandbox: brief.sandbox,
       provider: "claude",
-      env: guardEnv(brief),
+      env: agentEnv(brief),
       workDirReadOnly: mode === "readonly",
     });
     const parsed = parseCliUsageFromJson(res.stdout, brief.model);
@@ -470,7 +475,7 @@ export class CodexCliDriver implements WorkerDriver {
         label: `${brief.role}/${explicitModel || "codex-default"} (${brief.stage})`,
         sandbox: brief.sandbox,
         provider: "codex",
-        env: guardEnv(brief),
+        env: agentEnv(brief),
         workDirReadOnly: mode === "readonly",
       });
       if (fs.existsSync(lastMsgFile)) {
@@ -828,7 +833,7 @@ export class OpenHandsDriver implements WorkerDriver {
       onActivity: brief.onActivity,
       label: `${brief.role}/${model} [openhands] (${brief.stage})`,
       env: {
-        ...guardEnv(brief),
+        ...agentEnv(brief),
         LLM_MODEL: model,
         SDD_ACCESS_MODE: mode,
         SDD_ROLE: brief.role,
@@ -956,7 +961,7 @@ export class AntigravityCliDriver implements WorkerDriver {
       provider: "antigravity",
       workDirReadOnly: mode === "readonly",
       env: {
-        ...guardEnv(brief),
+        ...agentEnv(brief),
         SDD_ACCESS_MODE: mode,
         SDD_ALLOW_WEB_SEARCH: brief.allowWebSearch ? "1" : "0",
         SDD_ROLE: brief.role,

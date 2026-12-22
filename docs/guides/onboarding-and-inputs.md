@@ -100,7 +100,9 @@ The paths for the last six tools come from each vendor's documentation, checked 
 
 A small script that runs before the agent edits a file. It refuses edits to `src/`, `tests/`, `scripts/`, `infra/` and build files while an initiative is still being planned, edits outside the files of the task being implemented, `.env` and key files, and content that looks like a secret.
 
-**Codex needs your approval once.** Codex runs a project's hooks only when you trust the project and have approved the hook. The Codex CLI points it out at startup; you can also type `/hooks`. Until then the guard is off, and `codex exec` does not say so. Each person does this on their own machine, and again if the hook's command in `.codex/hooks.json` ever changes.
+**Codex needs your approval once.** Codex runs a project's hooks only when you trust the project and have approved the hook. The Codex CLI asks about it at startup; you can also type `/hooks`. One approval in your checkout also covers the worktrees the Factory makes from it. Until then the guard is off, and `codex exec` does not say so. Each person does this on their own machine, and again if the hook's command in `.codex/hooks.json` ever changes.
+
+**Agents cannot approve.** An agent the Factory started is refused when it runs `sdd fix`, `sdd factory run` (or `resume`, `batch`, `answer`) or `sdd pr merge`. If it changes a gate in the state file itself, the Factory puts the gate back and notes it in the audit trail.
 
 **It is a guardrail, not a wall.** It sees the tools' own edit commands (in Codex also patches run through the shell), not every way a shell command can write a file. The Factory checks what its workers really changed, whether or not the guard ran, and `sdd check` in CI does not depend on it either.
 

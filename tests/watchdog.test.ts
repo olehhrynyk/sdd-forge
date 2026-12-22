@@ -127,6 +127,19 @@ describe("IMP-015: Activity-Aware Silence Watchdog & SIGKILL Escalation", () => 
     expect(res.stdout).toBe("finished-quietly");
   });
 
+  test("a used-up plan or credit is not a defect to fix in the code", () => {
+    for (const message of [
+      "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again at 7:57 PM.",
+      "Claude AI usage limit reached|1797960000",
+      "You've hit your weekly limit · resets 3pm",
+      "Credit balance is too low",
+      "429 Too Many Requests",
+    ]) {
+      expect(classifyWorkerFailure(message, 1)).toBe("environment");
+    }
+    expect(classifyWorkerFailure("expected -550 but got -450", 1)).toBe("defect");
+  });
+
   test("classifyWorkerFailure and buildFactoryRetro separate silence_timeout vs wall_timeout", () => {
     expect(classifyWorkerFailure("[silence_timeout] codex-cli produced no activity for 180s", 124, true)).toBe("timeout");
     expect(classifyWorkerFailure("[wall_timeout] claude-cli timed out after 600s", 124, true)).toBe("timeout");

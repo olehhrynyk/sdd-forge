@@ -12,8 +12,8 @@
    - Remove redundant defensive wrappers, one-use helper abstractions, dead code, leftover `TODO`/`FIXME`, and narrating comments.
    - Never add `@ts-ignore`, `@ts-nocheck`, or `eslint-disable`.
 4. **Evidence Over Confidence**: Every claim ("tests pass", "bug fixed", "no PII leaks") MUST include the exact command run and observed output. Unverified review findings are dropped per `interrogate`.
-5. **No Nested Subagent Spawns**: Do not recursively spawn subagents; return concise evidence and sparse pointers to the main orchestrator.
-6. **Query the Context Graph First** (`codegraph` via `.mcp.json`): Before broad `Grep`/`Glob`, query the connected graph MCP for structural dependencies, SQL table lineage, contract links, and change blast radius.
+5. **No Nested Subagent Spawns**: Do not recursively spawn subagents; return concise evidence and sparse pointers to the main orchestrator. Do not run `sdd fix` or `sdd factory`, and do not change gates in `.sdd/`: whoever started you keeps the record and gets the approval.
+6. **Query the Context Graph First** (`codegraph` via `.mcp.json`): If your session has its tools, query them before broad `Grep`/`Glob` for structural dependencies, SQL table lineage, contract links, and change blast radius. If not, search the files; that is no reason to stop and no review finding.
 
 ## Inherited Upstream Subagent Discipline (`pstack/worker.md`)
 

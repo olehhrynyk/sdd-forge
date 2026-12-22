@@ -333,7 +333,7 @@ export function classifyWorkerFailure(
   if (/\btimed?\s*out\b|\[silence_timeout\]|\[wall_timeout\]|ETIMEDOUT|AbortError/i.test(text)) return "timeout";
   if (
     isSandboxNetworkError(text) ||
-    /not supported when using|command not found|executable not found|ENOENT|ECONNREFUSED|EACCES|HTTP 401|HTTP 403|HTTP 429|rate limit|insufficient_quota|quota exceeded|authentication failed|invalid api key|not logged in|port_unavailable|OpenHands server error/i.test(
+    /not supported when using|command not found|executable not found|ENOENT|ECONNREFUSED|EACCES|HTTP 401|HTTP 403|HTTP 429|rate limit|insufficient_quota|quota exceeded|usage limit|hit your (?:\S+ )?limit|too many requests|credit balance is too low|authentication failed|invalid api key|not logged in|port_unavailable|OpenHands server error/i.test(
       text,
     )
   ) {
@@ -431,17 +431,26 @@ export function computeDefectSignature(
   return sha256Short(normalized);
 }
 
+/** Files the Factory itself writes and commits in every round: they say nothing about whether the work changed. */
+const FACTORY_RECORDS = [".sdd/audit", ".sdd/prs", ".sdd/context.yaml", ".sdd/initiatives/*/context.yaml"];
+
 /**
- * Computes a fast fingerprint of the current code working tree (git diff + status, or file hash fallback)
- * to detect zero-diff stalls between fix cycles.
+ * Fingerprint of the project's files, committed or not, to notice that a fix cycle changed nothing.
+ * The commit id is no part of it: each cycle commits its own record, so the id is always new.
  */
 export function computeWorkingTreeDiffSha(rootDir: string): string {
   const isGit = runGit(["rev-parse", "--is-inside-work-tree"], rootDir).ok;
   if (isGit) {
-    const head = runGit(["rev-parse", "HEAD"], rootDir).stdout;
-    const diff = runGit(["diff", "--", "src", "tests", "scripts", ".sdd/specs", "odps.yaml", "contracts"], rootDir).stdout;
-    const status = runGit(["status", "--porcelain", "--", "src", "tests", "scripts", ".sdd/specs"], rootDir).stdout;
-    return sha256Short([head, status, diff]);
+    const work = ["--", ".", ...FACTORY_RECORDS.map((p) => `:(exclude,glob)${p}`), ...FACTORY_RECORDS.map((p) => `:(exclude,glob)${p}/**`)];
+    const isRecord = (p: string) => /^\.sdd\/(audit\/|prs\/|(initiatives\/[^/]+\/)?context\.yaml$)/.test(p);
+    const committed = [
+      ...runGit(["ls-tree", "HEAD"], rootDir).stdout.split("\n").filter((l) => !l.endsWith("\t.sdd")),
+      ...runGit(["ls-tree", "-r", "HEAD", ".sdd/"], rootDir).stdout.split("\n").filter((l) => !isRecord(l.split("\t")[1] ?? "")),
+    ].join("\n");
+    const againstHead = runGit(["diff", "HEAD", ...work], rootDir);
+    const diff = againstHead.ok ? againstHead.stdout : runGit(["diff", ...work], rootDir).stdout; // No commit yet
+    const status = runGit(["status", "--porcelain", ...work], rootDir).stdout;
+    return sha256Short([committed, status, diff]);
   }
   return collectFilesHash(rootDir, ["src", "tests", "scripts", ".sdd/specs"]);
 }

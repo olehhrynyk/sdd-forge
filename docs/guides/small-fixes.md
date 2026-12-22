@@ -12,15 +12,15 @@ sdd fix "DATA-42: Totals are one cent off for refunds" src/billing/total.ts
 
 1. **One implementer** gets your text and works on a branch of its own (`sdd/data-42`), in a separate folder. Your checkout is not touched. It is asked to write a failing test first and to change nothing else.
 2. **Your test command runs** (`test_runner` in `.sdd/tools.yaml`), then the static checks. If either fails, the implementer fixes it before anyone pays for a review. Only what the fix added counts: an old `TODO` in the file is not held against it.
-3. **Two reviewers** get the change itself. One checks it against your rules, the other against your description.
+3. **Two reviewers** get the change itself. One checks it against your rules, the other against your description. Both also try inputs you did not mention that take the same path through the code. What they find goes back to the implementer, up to three times (`factory.max_fix_cycles`). If a round changes nothing and the same finding comes back, the run stops.
 4. **One verifier** runs the result.
-5. **It waits for you.** The output shows how to see the change (`git diff main...sdd/data-42`) and how to merge it:
+5. **It waits for you.** The agents cannot approve their own work. The output shows how to see the change (`git diff main...sdd/data-42`) and how to merge it:
 
 ```bash
 sdd fix --approve DATA-42
 ```
 
-That is four agent calls when nothing goes wrong: about two minutes and half a dollar for a very small fix with the default models. Each round of review findings adds one implementer and two reviewer calls. A change that touches personal data, a schema migration or something irreversible can also get a fifth, critical reviewer (`governance.doubt_driven`). You see an estimate and are asked before anything is spent; `--yes` skips the question.
+That is four agent calls when nothing goes wrong: about two minutes and half a dollar for a very small fix with the default models. Each round of review findings adds one implementer and two reviewer calls, roughly 25 cents. A change that touches personal data, a schema migration or something irreversible can also get a fifth, critical reviewer (`governance.doubt_driven`). You see an estimate and are asked before anything is spent; `--yes` skips the question.
 
 With `factory.vcs.provider: github` or `gitlab`, the branch gets a real pull request, and `--approve` merges that.
 

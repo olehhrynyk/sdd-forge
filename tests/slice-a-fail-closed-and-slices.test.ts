@@ -284,5 +284,9 @@ describe("Slice A: Fail-Closed Verdicts, OpenHands Timeout, Worktree Spec Slices
     expect(renderedPrompt).toContain("REQ-02");
     expect(renderedPrompt).not.toContain("REQ-04:");
     expect(renderedPrompt).toContain("stop immediately and report the exact missing prerequisite once");
+    // Only reviewers judge; what they lack themselves must not reach the implementer as a defect
+    const toolRule = "A tool, MCP server or permission that you lack is not one";
+    expect(renderedPrompt).not.toContain(toolRule);
+    expect(buildSparsePrompt({ ...capturedBrief!, role: "reviewer_standards", expectStructuredVerdict: true })).toContain(toolRule);
   });
 });

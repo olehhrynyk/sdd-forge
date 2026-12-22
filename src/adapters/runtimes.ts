@@ -11,7 +11,7 @@ function renderContextGraphRule(project: LoadedProject): string {
   const fallbackNote = resolved.fallbackUsed
     ? ` *(configured: \`${resolved.configured}\`; active fallback: \`${resolved.mcpServerName}\`)*`
     : "";
-  return `6. **Query the Context Graph First** (\`${resolved.mcpServerName}\` via \`.mcp.json\`${fallbackNote}): Before broad \`Grep\`/\`Glob\`, query the connected graph MCP for structural dependencies, SQL table lineage, contract links, and change blast radius.\n`;
+  return `6. **Query the Context Graph First** (\`${resolved.mcpServerName}\` via \`.mcp.json\`${fallbackNote}): If your session has its tools, query them before broad \`Grep\`/\`Glob\` for structural dependencies, SQL table lineage, contract links, and change blast radius. If not, search the files; that is no reason to stop and no review finding.\n`;
 }
 
 const RUNTIME_DRIVER: Partial<Record<RuntimeId, FactoryDriverId>> = {
@@ -88,7 +88,7 @@ function renderWorkerPreamble(project: LoadedProject, runtime: RuntimeAdapterSpe
    - Remove redundant defensive wrappers, one-use helper abstractions, dead code, leftover \`TODO\`/\`FIXME\`, and narrating comments.
    - Never add \`@ts-ignore\`, \`@ts-nocheck\`, or \`eslint-disable\`.
 4. **Evidence Over Confidence**: Every claim ("tests pass", "bug fixed", "no PII leaks") MUST include the exact command run and observed output. Unverified review findings are dropped per \`interrogate\`.
-5. **No Nested Subagent Spawns**: Do not recursively spawn subagents; return concise evidence and sparse pointers to the main orchestrator.
+5. **No Nested Subagent Spawns**: Do not recursively spawn subagents; return concise evidence and sparse pointers to the main orchestrator. Do not run \`sdd fix\` or \`sdd factory\`, and do not change gates in \`.sdd/\`: whoever started you keeps the record and gets the approval.
 ${renderContextGraphRule(project)}${upstreamExcerpt}`;
 }
 
@@ -321,7 +321,7 @@ function renderInstructionDoc(
 2. Read \`.sdd/context.yaml\` to inspect current stage, confirmed decisions, ready task frontier, and open gates.
 3. Enforce domain terminology from \`.sdd/glossary.md\`.
 4. Every delegated subagent MUST open with: \`Read ${workerPath} before anything else.\`
-${inputsManifestLine}${renderContextGraphRule(project) ? `${graphStepNum}. **Context Graph MCP**: Use the connected context graph (\`${resolveEffectiveGraphProvider(project.rootDir, project.config.context_graph, { deterministic: true })?.mcpServerName}\` in \`.mcp.json\`) to inspect file/symbol/SQL/contract blast radius before broad text searches.\n` : ""}${toolSheetNote}
+${inputsManifestLine}${renderContextGraphRule(project) ? `${graphStepNum}. **Context Graph MCP**: If your session has the context graph tools (\`${resolveEffectiveGraphProvider(project.rootDir, project.config.context_graph, { deterministic: true })?.mcpServerName}\` in \`.mcp.json\`), use them to inspect file/symbol/SQL/contract blast radius before broad text searches. If not, search the files.\n` : ""}${toolSheetNote}
 ## Active Domain Packs
 
 ${renderActivePacksSummary(project)}

@@ -17,7 +17,7 @@ The short path. One change, one test, one record in `.sdd/initiatives/<id>/`. Th
 - A bug with a known symptom, or a small change that is clear from one or two sentences.
 - It should touch a handful of files (`governance.fix_limits` in `.sdd/config.yaml`; default 8 files, 300 lines).
 
-**When NOT to Use:** the wanted behaviour is still open, a data contract or public interface changes, or several parts have to change together. Use `/sdd-start` for those.
+**When NOT to Use:** the wanted behaviour is still open, a data contract or public interface changes, or several parts have to change together. Use `/sdd-start` for those. Also not when the Factory started you (your prompt has a line `Role: ... | Stage: ...`): make the change and report, because the record, the reviews and the approval are not yours.
 
 ## Process
 

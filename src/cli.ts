@@ -75,6 +75,7 @@ import {
 } from "./factory/operations.ts";
 import { runFactory } from "./factory/orchestrator.ts";
 import { appendFactoryRunLog, buildFactoryRetro, checkIfChanged, emitPostmortemConstraints } from "./factory/reliability.ts";
+import { refuseAgent } from "./factory/decision-guard.ts";
 import { approveGate, persistContext, planNextFactoryAction, recordHumanAnswers } from "./factory/state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome, type TrustOutcomeKind } from "./factory/trust-ledger.ts";
 import {
@@ -664,13 +665,14 @@ async function runFixCommand(rootDir: string, cwd: string, args: string[], flags
     return;
   }
 
-  const { stage } = loadProject(rootDir, { initiativeId: fixId }).context;
-  if (flags.approve && stage.status !== "awaiting_gate") {
+  const { stage, gates } = loadProject(rootDir, { initiativeId: fixId }).context;
+  const waitingGate = stage.current === "validation" ? "gate_5_review" : "gate_6_promote";
+  if (flags.approve && (stage.status !== "awaiting_gate" || gates[waitingGate]?.status === "approved")) {
     throw new Error(`'${idFlag}' is not ready to merge yet (${stage.current}, ${stage.status}). Continue it with: ${fixCommand(`--id ${idFlag}`)}`);
   }
   await runFactoryCommand(rootDir, { ...flags, actor }, {
     initiativeId: fixId,
-    approveGateId: flags.approve ? (stage.current === "validation" ? "gate_5_review" : "gate_6_promote") : undefined,
+    approveGateId: flags.approve ? waitingGate : undefined,
     defaultRung: "draft",
     fixName: idFlag ?? fixId,
     onDecline: undoRecord,
@@ -707,6 +709,11 @@ async function main() {
   if (flagProblems.length > 0) {
     for (const problem of flagProblems) console.error(problem);
     console.error(commandHint("Run `bun src/cli.ts help` to see the options of each command."));
+    process.exit(1);
+  }
+  const refusal = flags.help || flags.h ? null : refuseAgent(command, subcommand);
+  if (refusal) {
+    console.error(refusal);
     process.exit(1);
   }
   if (flags.version || command === "version") {

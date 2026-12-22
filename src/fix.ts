@@ -69,19 +69,19 @@ export function toProjectPath(rootDir: string, cwd: string, file: string): strin
 
 function renderFixSpec(title: string, what: string, files: string[]): string {
   // One bullet without blank lines: that is what gets cut out of the spec for the implementer
-  const lines = what.trim().split(/\r?\n/).filter((line) => line.trim());
-  if (files.length > 0) lines.push(`Start looking in: ${files.map((f) => `\`${f}\``).join(", ")}`);
-  const description = lines.map((line, i) => (i === 0 ? line : `  ${line}`)).join("\n");
+  const lines = what.trim().split(/\r?\n/).filter((line) => line.trim()).map((line) => `  > ${line}`);
+  if (files.length > 0) lines.push(`  Start looking in: ${files.map((f) => `\`${f}\``).join(", ")}`);
   return `# Fix: ${title}
 
 ## Requirements
 
-- **REQ-01**: ${description}
+- **REQ-01**: The request below is settled. If it describes a fault, that is what happens today and must no longer happen; if it says what should happen, that is what happens.
+${lines.join("\n")}
 - **REQ-02**: A test fails without this change and passes with it. When no automated test can show the problem (wording, documentation, configuration), the report says so and names the check that was run instead.
 
 ## Assumptions
 
-- Everything REQ-01 does not mention keeps working as it does now.
+- What works today keeps working. Settling the same fault for other inputs too is part of REQ-01, not extra scope.
 
 ## Public Testing Seams
 

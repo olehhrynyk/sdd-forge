@@ -99,6 +99,10 @@ describe("Pluggable Data Product Context Graph (codegraph | graphify | builtin) 
     expect(fs.readFileSync(path.join(tmp, "CLAUDE.md"), "utf8")).toContain("Context Graph MCP");
     expect(fs.readFileSync(path.join(tmp, "AGENTS.md"), "utf8")).toContain("Context Graph MCP");
     expect(fs.readFileSync(path.join(tmp, ".claude/worker.md"), "utf8")).toContain("Query the Context Graph First");
+    // Codex does not read .mcp.json, so its reviewers used to block on a tool they could not have
+    for (const file of ["AGENTS.md", "CLAUDE.md", ".claude/worker.md", ".agents/worker.md"]) {
+      expect(fs.readFileSync(path.join(tmp, file), "utf8")).toMatch(/If your session has .*tools.* If not, search the files/);
+    }
 
     // Refresh works cleanly (either external codegraph or builtin fallback)
     const refreshed = refreshContextGraph(tmp, { provider: "codegraph", fallback_to_builtin: true });
