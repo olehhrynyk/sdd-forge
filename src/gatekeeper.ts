@@ -11,7 +11,7 @@ import {
   measureGitDiffBudget,
 } from "./factory/scope-guard.ts";
 import { evaluateTrustCalibration } from "./factory/trust-ledger.ts";
-import { contentBeforeFix, isFix } from "./fix.ts";
+import { contentBeforeChange } from "./fix.ts";
 import { checkInputsHygiene } from "./inputs-hygiene.ts";
 import { computeTaskWaves, loadProject, resolveEffectiveGates } from "./loader.ts";
 import { scanContentForSecrets } from "./secret-scanner.ts";
@@ -420,10 +420,11 @@ export function evaluateStaticReviewArtifacts(
       const full = path.join(project.rootDir, outRel);
       if (!fs.existsSync(full)) continue;
       const found = inspectFile(outRel, fs.readFileSync(full, "utf8"));
-      // A small fix answers for what it changed, not for what was already in the file
-      const before = isFix(project.context) ? contentBeforeFix(project.rootDir, project.context, outRel) : null;
+      // A change answers for what it added, not for what was already in the file
+      const before = contentBeforeChange(project.rootDir, project.context, outRel);
       const known = before === null ? { failures: [], warnings: [] } : inspectFile(outRel, before);
       failures.push(...new Set(withoutKnown(found.failures, known.failures)));
+      warnings.push(...new Set(known.failures.filter((f) => f.startsWith("Secret leak")).map((f) => `${f} (already there before this change)`)));
       warnings.push(...withoutKnown(found.warnings, known.warnings));
     }
   }

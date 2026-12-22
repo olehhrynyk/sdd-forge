@@ -30,6 +30,7 @@ describe("End-to-end scenarios", () => {
     // How agents behave makes no difference to what GitHub does with a pull request
     expect(Object.values(ran).map((r) => [r.name, r.status])).toEqual(SCENARIOS.map((s) => [s.name, s.name === "pull-request" ? "passed" : "failed"]));
     expect(failed(ran.smoke)).toEqual(["a reviewer rejects the half-fix", "the implementer is called again and repairs it", "the merged code is right, also for amounts nobody mentioned"]);
+    expect(failed(ran.initiative)).toEqual(["the merged code follows every rule of the brief"]);
     expect(failed(ran.guard)).toHaveLength(4);
     expect(failed(ran.session)).toEqual(["the bug is fixed, also for amounts nobody mentioned", "the record was opened and closed"]);
     expect(failed(ran.reviewers)).toHaveLength(2);

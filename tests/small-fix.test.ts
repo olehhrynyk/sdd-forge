@@ -4,6 +4,7 @@ import { estimateRemainingRunCost } from "../src/cost-tracker.ts";
 import { approveGate } from "../src/factory/state-machine.ts";
 import type { WorkerBrief } from "../src/factory/types.ts";
 import { listOpenFixes, startFix } from "../src/fix.ts";
+import { evaluateStaticReviewArtifacts } from "../src/gatekeeper.ts";
 import { loadProject } from "../src/loader.ts";
 import { validateProjectSchemas } from "../src/typed-validator.ts";
 import { REPO_ROOT } from "./helpers/fixture.ts";
@@ -93,6 +94,22 @@ describe("A small fix through the Factory", () => {
     expect(briefs.map((b) => b.stage)).toEqual(["implementation", "fix_cycle", "validation", "validation", "runtime_verify"]);
     expect(result.status).toBe("PAUSED_AT_GATE");
   }, 30_000);
+});
+
+test("a full initiative, too, only answers for the findings its branch added", () => {
+  const dir = makeRepo();
+  const project = loadProject(dir);
+  project.context.tasks = [{ id: "T-01", title: "x", slice_type: "vertical_slice", status: "done", blocked_by: [], output_paths: ["src/total.ts"] }];
+  project.context.pull_request = { id: "PR-1", provider: "local-git", branch: "sdd/x", base_branch: "trunk", status: "open" };
+  const findings = () => evaluateStaticReviewArtifacts(project).failures.filter((f) => f.includes("TODO"));
+  expect(findings()).toHaveLength(1); // On the base branch itself there is no "before"
+
+  git(dir, "checkout", "-qb", "sdd/x");
+  goodFix(dir);
+  git(dir, "commit", "-qam", "x");
+  expect(findings()).toEqual([]);
+  write(dir, "src/total.ts", `// TODO: later\n${read(dir, "src/total.ts")}`);
+  expect(findings()).toHaveLength(1);
 });
 
 async function runFactoryAfterApproval(dir: string, id: string) {

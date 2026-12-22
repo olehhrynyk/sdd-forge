@@ -158,6 +158,8 @@ All human-provided source materials belong inside **`inputs/`** (never scattered
 | `inputs/evals/` | `evals` | Golden Q&A / expected metric assertions for offline or LLM evals | Pointer only (zero raw values emitted!) |
 | `inputs/sources.yaml` | `sources` | Reference inventory of upstream table FQNs & reference repos (for `/sdd-scan` & agents; live MCP connections stay in `.sdd/tools.yaml`) | Pointer + env-only credential guard |
 
+**You do not have to commit first.** The Factory works on a branch of its own, made from the last commit, and brings your uncommitted changes in `inputs/` and `.sdd/tickets/` along: they become part of that change. Uncommitted settings (`.sdd/config.yaml`, `tools.yaml`, `constitution.md`, `glossary.md`, `.sdd/skills/`) also apply to the run, but stay yours to commit. The output says which files it used. A small fix (`sdd fix`) ignores `inputs/`, because its description says it all.
+
 ---
 
 ## 3. Pointer-First Manifest (`.sdd/inputs-manifest.md`)

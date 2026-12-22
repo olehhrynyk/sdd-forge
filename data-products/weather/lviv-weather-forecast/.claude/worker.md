@@ -3,6 +3,8 @@
 # SDD Subagent Worker Contract (claude-code)
 
 > Every delegated Stage 4/5 subagent MUST read this file before touching code.
+>
+> **Your state file** is the `context.yaml` in your context pointers. Wherever a skill or guide says `.sdd/context.yaml`, it means that one. The others belong to other initiatives: do not judge by them and do not change them.
 
 ## Non-Negotiable Anti-Slop Rules
 

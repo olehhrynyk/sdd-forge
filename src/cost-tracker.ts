@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { TokenUsage } from "./factory/types.ts";
+import { computeTaskWaves } from "./loader.ts";
 import { type ModelRunOptions, resolveRoleDriver, resolveRoleModel } from "./models.ts";
 import type { FactoryDriverId, LoadedProject } from "./types.ts";
 
@@ -520,6 +521,10 @@ export function estimateRemainingRunCost(
   if (stageIdx <= STAGE_ORDER.indexOf("requirements") && project.context.checks?.interviewer?.status !== "pass") {
     pushStep("Stage 1 Requirements", "interviewer", 1.5, 1800);
   }
+  const { factory } = project.config;
+  if (stageIdx <= STAGE_ORDER.indexOf("requirements") && project.context.checks?.interviewer?.status !== "pass" && factory?.qa_mode === "agent-then-human") {
+    pushStep("Stage 1 Answers", "answerer", 1.2, 1200);
+  }
   if (stageIdx <= STAGE_ORDER.indexOf("specification") && project.context.checks?.spec?.status !== "pass") {
     pushStep("Stage 2 Specification", "spec_author", 1.8, 2600);
   }
@@ -530,6 +535,16 @@ export function estimateRemainingRunCost(
     // Spec slicer reduces per-task input prompt size (~0.85x base per task)
     const sliceFactor = 0.85 * plannedTaskCount;
     pushStep(`Stage 4 Implementation (${plannedTaskCount} task(s))`, "implementer", sliceFactor, 2200 * plannedTaskCount, plannedTaskCount);
+  }
+  if (factory?.review_every_phase && project.context.initiative.change_tier !== "fix") {
+    const phases = ["discovery", "requirements", "specification", "planning"].filter(
+      (phase) => stageIdx <= STAGE_ORDER.indexOf(phase) && project.context.phase_reviews?.[phase]?.status !== "pass",
+    ).length;
+    // Tasks that wait for each other are reviewed one wave after the other. Before there is a plan, assume two waves
+    const plan = project.context.tasks ?? [];
+    const waves =
+      stageIdx > STAGE_ORDER.indexOf("implementation") ? 0 : plan.length === 0 ? 2 : computeTaskWaves(plan).waves.filter((w) => w.some((t) => t.status !== "done")).length;
+    if (phases + waves > 0) pushStep(`Reviews in between (${phases + waves})`, "stage_reviewer", 1.3 * (phases + waves), 1200 * (phases + waves), phases + waves);
   }
   if (stageIdx <= STAGE_ORDER.indexOf("validation") && !(currentStage === "validation" && project.context.stage.status === "awaiting_gate")) {
     pushStep("Stage 5 Review (Standards)", "reviewer_standards", 1.3, 1200);

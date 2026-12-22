@@ -288,5 +288,7 @@ describe("Slice A: Fail-Closed Verdicts, OpenHands Timeout, Worktree Spec Slices
     const toolRule = "A tool, MCP server or permission that you lack is not one";
     expect(renderedPrompt).not.toContain(toolRule);
     expect(buildSparsePrompt({ ...capturedBrief!, role: "reviewer_standards", expectStructuredVerdict: true })).toContain(toolRule);
+    // Or reviewers block on invoices of 90 trillion, and a small feature runs out of repair rounds
+    expect(buildSparsePrompt({ ...capturedBrief!, role: "stage_reviewer", expectStructuredVerdict: true })).toContain("With only warnings the verdict is PASS");
   });
 });

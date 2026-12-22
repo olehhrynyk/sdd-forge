@@ -8,7 +8,7 @@
 ## Session Bootstrap
 
 1. Read `.sdd/config.yaml` (governance profile: **`strict`**, spec engine: **`openspec`**).
-2. Read `.sdd/context.yaml` to inspect current stage, confirmed decisions, ready task frontier, and open gates.
+2. Read the state file to inspect current stage, confirmed decisions, ready task frontier, and open gates. It is `.sdd/initiatives/<id>/context.yaml` when your task names that initiative or your branch is `sdd/<id>`, otherwise `.sdd/context.yaml`. Skills that say `.sdd/context.yaml` mean this file.
 3. Enforce domain terminology from `.sdd/glossary.md`.
 4. Every delegated subagent MUST open with: `Read .agents/worker.md before anything else.`
 5. **Human Project Inputs**: Inspect `.sdd/inputs-manifest.md` first (pointer-first progressive disclosure index of `inputs/`) and read only files needed for your active stage.

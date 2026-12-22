@@ -29,6 +29,28 @@ export interface InitiativeWorktree {
   branchName?: string;
   baseBranch?: string;
   leaseHandle?: ConcurrencySlotHandle;
+  /** Files the person changed without committing them, and which this run uses all the same. */
+  uncommitted?: { requirements: string[]; settings: string[] };
+}
+
+/** What describes the change: it becomes part of it. */
+export const REQUIREMENT_PATHS = ["inputs", ".sdd/tickets"];
+/** What steers the run: used, but left to the person to commit. */
+const SETTING_PATHS = [".sdd/config.yaml", ".sdd/tools.yaml", ".sdd/constitution.md", ".sdd/glossary.md", ".sdd/skills.yaml", ".sdd/skills"];
+
+/** The worktree is made from the last commit. People edit a brief or a setting, start a run and expect it to count. */
+function bringUncommitted(rootDir: string, workDir: string, paths: string[]): string[] {
+  const list = (args: string[]) => runGit([...args, "-z", "--", ...paths], rootDir).stdout.split("\0").filter(Boolean);
+  const files = [...new Set([...list(["diff", "--name-only", "--relative", "HEAD"]), ...list(["ls-files", "--others", "--exclude-standard"])])];
+  for (const file of files) {
+    const target = path.join(workDir, file);
+    if (!fs.existsSync(path.join(rootDir, file))) fs.rmSync(target, { force: true });
+    else {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(path.join(rootDir, file), target);
+    }
+  }
+  return files;
 }
 
 function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
@@ -256,6 +278,8 @@ export async function acquireInitiativeWorktree(opts: {
   contextRelPath?: string;
   enableWorktrees?: boolean;
   leaseTimeoutMs?: number;
+  /** A small fix is described by its record, and has nothing to do with the requirements lying around. */
+  withoutRequirements?: boolean;
 }): Promise<InitiativeWorktree> {
   const slug = opts.initiativeId.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "") || "default";
   const stateDir = resolveRepoStateDir(opts.rootDir);
@@ -331,7 +355,10 @@ export async function acquireInitiativeWorktree(opts: {
     }
     copyTreeIfMissingOrNewer(path.join(rootSdd, "specs"), path.join(wtSdd, "specs"), false);
     copyTreeIfMissingOrNewer(path.join(rootSdd, "skills"), path.join(wtSdd, "skills"), false);
-    copyTreeIfMissingOrNewer(path.join(opts.rootDir, "inputs"), path.join(workDir, "inputs"), false);
+    const uncommitted = {
+      requirements: opts.withoutRequirements ? [] : bringUncommitted(opts.rootDir, workDir, REQUIREMENT_PATHS),
+      settings: bringUncommitted(opts.rootDir, workDir, SETTING_PATHS),
+    };
     if (opts.contextRelPath) {
       const recordDir = path.dirname(opts.contextRelPath);
       if (recordDir !== ".sdd") copyTreeIfMissingOrNewer(path.join(opts.rootDir, recordDir), path.join(workDir, recordDir), false);
@@ -356,6 +383,7 @@ export async function acquireInitiativeWorktree(opts: {
       branchName,
       baseBranch,
       leaseHandle,
+      uncommitted,
     };
   } catch (err) {
     leaseHandle.release();
@@ -372,12 +400,15 @@ export function syncInitiativeStateToRoot(
   rootDir: string,
   initWt: InitiativeWorktree,
   contextRelPath: string,
+  options: { onlyUncommitted?: boolean } = {},
 ): void {
   if (!initWt.isolated || path.resolve(initWt.workDir) === path.resolve(rootDir)) return;
+  const committed = new Set(options.onlyUncommitted ? runGit(["ls-files", "--", ".sdd"], rootDir).stdout.split("\n") : []);
+  const isCommitted = (file: string) => committed.has(path.relative(rootDir, file).replaceAll(path.sep, "/"));
 
   const srcCtx = path.join(initWt.workDir, contextRelPath);
   const dstCtx = path.join(rootDir, contextRelPath);
-  if (fs.existsSync(srcCtx)) {
+  if (fs.existsSync(srcCtx) && !isCommitted(dstCtx)) {
     atomicWriteFileSync(dstCtx, fs.readFileSync(srcCtx, "utf8"));
   }
 
@@ -394,7 +425,7 @@ export function syncInitiativeStateToRoot(
       ) {
         const s = path.join(srcAudit, name);
         const d = path.join(dstAudit, name);
-        if (fs.statSync(s).isFile()) {
+        if (fs.statSync(s).isFile() && !isCommitted(d)) {
           atomicWriteFileSync(d, fs.readFileSync(s, "utf8"));
         }
       }

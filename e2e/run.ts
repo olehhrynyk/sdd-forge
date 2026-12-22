@@ -5,12 +5,13 @@ import type { AgentMode } from "./lib/agent.ts";
 import { removeFolder, type Result, runScenario, type Scenario } from "./lib/scenario.ts";
 import { settings } from "./lib/settings.ts";
 import { guard } from "./scenarios/guard.ts";
+import { initiative } from "./scenarios/initiative.ts";
 import { pullRequest } from "./scenarios/pull-request.ts";
 import { smoke, swap } from "./scenarios/review-loop.ts";
 import { reviewers } from "./scenarios/reviewers.ts";
 import { session } from "./scenarios/session.ts";
 
-export const SCENARIOS: Scenario[] = [smoke, swap, pullRequest, guard, session, reviewers];
+export const SCENARIOS: Scenario[] = [smoke, swap, initiative, pullRequest, guard, session, reviewers];
 
 const USAGE = `Usage: bun run test:e2e <name ...|all> [--yes] [--keep] [--scripted]
 

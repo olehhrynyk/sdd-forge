@@ -45,7 +45,7 @@ import {
   resolveRepoStateDir,
   type ConcurrencySlotHandle,
 } from "./concurrency.ts";
-import { keepDecisions } from "./decision-guard.ts";
+import { keepDecisions, keepOtherInitiatives } from "./decision-guard.ts";
 import { withoutLocalPaths } from "./local-paths.ts";
 import { getFactoryPreset } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
@@ -176,6 +176,8 @@ export interface RunFactoryOptions {
   baseBranch?: string;
   /** Internal: original caller rootDir when executing inside an isolated initiative worktree */
   _callerRootDir?: string;
+  /** @internal Settings the person changed without committing them */
+  _localSettings?: string[];
   /** Internal: per-run live telemetry tracker (IMP-018) */
   _liveTracker?: LiveRunTracker;
   /** Internal: pre-assigned runId shared between runFactory() and runFactoryCore() */
@@ -333,11 +335,15 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
         contextRelPath: preProj.contextPath,
         enableWorktrees: true,
         leaseTimeoutMs: concCfg?.slot_timeout_ms ?? 5_000,
+        withoutRequirements: isFix(preProj.context),
       });
       if (initWt.isolated) {
         options.onEvent?.(
           `[ISOLATION] Executing initiative '${options.initiativeId}' inside isolated worktree '${initWt.workDir}' (branch=${initWt.branchName})`,
         );
+        const { requirements, settings } = initWt.uncommitted ?? { requirements: [], settings: [] };
+        if (requirements.length > 0) options.onEvent?.(`[VCS] Using your uncommitted ${requirements.join(", ")}. It becomes part of this change.`);
+        if (settings.length > 0) options.onEvent?.(`[VCS] Your uncommitted ${settings.join(", ")} applies to this run. Committing it is up to you.`);
       }
     }
 
@@ -347,6 +353,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
       baseBranch: initWt?.isolated ? initWt.baseBranch : options.baseBranch,
       rootDir: initWt?.isolated ? initWt.workDir : callerRoot,
       _callerRootDir: callerRoot,
+      _localSettings: initWt?.uncommitted?.settings,
       _liveTracker: liveTracker ?? undefined,
       _runId: runId,
     });
@@ -374,13 +381,12 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   } finally {
     liveTracker?.finalize();
     if (initWt && preProj) {
-      // A merged fix brought its record along; a newer copy would only leave the person with a file to commit
+      // A merged change brought its record along; a newer copy would only leave the person with a file to commit
       const recordIsMerged =
         result?.status === "DONE" &&
-        isFix(preProj.context) &&
         Bun.spawnSync(["git", "ls-files", "--error-unmatch", preProj.contextPath], { cwd: callerRoot, stdout: "ignore", stderr: "ignore" }).exitCode === 0;
       try {
-        if (!recordIsMerged) syncInitiativeStateToRoot(callerRoot, initWt, preProj.contextPath);
+        syncInitiativeStateToRoot(callerRoot, initWt, preProj.contextPath, { onlyUncommitted: recordIsMerged });
       } catch {
         // Best-effort mirror back to callerRoot
       }
@@ -495,10 +501,12 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     id: inner.id,
     dispatch: async (brief) => {
       const putBack = keepDecisions(path.join(brief.cwd, contextPath));
+      // In the person's own checkout another run may be writing them
+      const putOthersBack = path.resolve(brief.cwd) === callerRootDir ? () => [] : keepOtherInitiatives(brief.cwd, contextPath);
       try {
         return withoutLocalPaths(await inner.dispatch(brief), [brief.cwd, callerRootDir]);
       } finally {
-        const changed = putBack();
+        const changed = [...putBack(), ...putOthersBack()];
         if (changed.length > 0) {
           const note = `An agent changed ${changed.join(", ")}. Restored.`;
           options.onEvent?.(`[GATE-GUARD] ${brief.role}: ${note}`);
@@ -776,7 +784,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     if (
       options.dryRun ||
       smallFix ||
-      (stageName !== "specification" && stageName !== "planning" && !stageName.startsWith("wave_"))
+      (stageName !== "start" && stageName !== "specification" && stageName !== "planning" && !stageName.startsWith("wave_"))
     ) {
       return;
     }
@@ -819,7 +827,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
   if (!options.dryRun) {
     const outputPaths = (initialProject.context.tasks ?? []).flatMap((t) => t.output_paths ?? []);
-    const { held, partiallyStaged } = holdBackUserFiles(rootDir, outputPaths, smallFix ? FIX_LOCAL_FILES : []);
+    const { held, partiallyStaged } = holdBackUserFiles(rootDir, outputPaths, [...(smallFix ? FIX_LOCAL_FILES : []), ...(options._localSettings ?? [])]);
     if (rungInfo?.effective !== "investigate" && partiallyStaged.length > 0) {
       return {
         runId,
@@ -906,6 +914,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       options.onEvent?.(`[GRAPH] Refreshed (${g.effective}) after ${trigger}: ${g.detail}`);
     }
   };
+  // The overview of the requirements has to describe the ones this run starts from
+  if (initialProject.context.stage.current === "discovery") maybeCompileProjections("start");
   maybeRefreshGraph("startup");
 
   // Recovery-as-reconciliation on startup: clean orphaned worktrees, verify branch/PR, invalidate drifted approvals/reviews/tasks
@@ -1347,6 +1357,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           const changedForUndo = listChangedFilesAgainstBase(rootDir, activePr.base_branch);
           const undoClass = classifyDiffUndoTier(changedForUndo);
 
+          // On the base branch this is true, and the last chance to say so in a commit is before the merge
+          syncPrPointer({ ...activePr, status: "merged" });
           // Stamp head/base-bound verification attestation before landing (commit any pending finalized artifacts first)
           vcs.commitStage({ rootDir, pr: activePr, stage: "finalize", message: `finalize ${activePr.id} before attestation` });
           const headProc = Bun.spawnSync(["git", "rev-parse", activePr.branch], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
@@ -1390,6 +1402,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             const gate = waiting.context.gates.gate_6_promote;
             if (gate) waiting.context.gates.gate_6_promote = { ...gate, status: "pending", approvers: [] };
             persistContext(rootDir, waiting.context, contextPath);
+            syncPrPointer(activePr);
             appendAudit(rootDir, waiting.context.artifacts?.audit_trail_path, "runtime_verify", `vcs:${activePr.provider}`, "sdd-vcs:merge-pr", "FAIL", msg);
             saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
             return {
@@ -4168,7 +4181,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           runId,
           status: "STALLED",
           driver: driverId,
-          blockedReason: `Factory exhausted global max_total_fix_cycles (${fixCyclesUsed}/${maxTotalFixCycles}) before Stage 5 repair.`,
+          blockedReason: `This run has used up its repair rounds (factory.max_total_fix_cycles: ${maxTotalFixCycles}), and the review still found: ${action.blockingIssues.map((i) => i.description).join("; ").slice(0, 400)}. Nothing is lost: to go on from here with new rounds, run it again.`,
           reconciliation: reconciliationSummary,
           fixCyclesUsed,
           stepsExecuted: step,

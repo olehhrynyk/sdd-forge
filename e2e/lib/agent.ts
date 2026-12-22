@@ -8,6 +8,7 @@ import { parseCliUsageFromJson, parseCodexEvents } from "../../src/cost-tracker.
 import { parseStructuredVerdict } from "../../src/factory/drivers/index.ts";
 import { classifyWorkerFailure } from "../../src/factory/reliability.ts";
 import type { Problem } from "./problems.ts";
+import { filesOfTask, playPlanningRole, stateFile } from "./stand-ins.ts";
 
 export type Cli = "claude" | "codex";
 /** `scripted` agents do their job, `careless` ones approve everything and ignore the guard. Neither costs anything. */
@@ -39,7 +40,10 @@ export interface Call {
 const STOP = "Stopped by the test after the review: ENOENT";
 
 function apply(files: Record<string, string>): void {
-  for (const [file, content] of Object.entries(files)) fs.writeFileSync(path.resolve(file), content);
+  for (const [file, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+    fs.writeFileSync(path.resolve(file), content);
+  }
 }
 
 /** Answers in the format of the real CLI. */
@@ -71,10 +75,18 @@ function guardedWrite(cli: Cli, file: string, content: string, careless: boolean
   if (guard.exitCode === 0 || careless) fs.writeFileSync(file, content);
 }
 
-function playRole(config: AgentConfig, cli: Cli, role: string): { text: string; verdict?: "PASS" | "FAIL" } {
+function playRole(config: AgentConfig, cli: Cli, role: string, prompt: string): { text: string; verdict?: "PASS" | "FAIL" } {
   const careless = config.mode === "careless";
+  const planned = playPlanningRole(role, prompt);
+  if (planned) return { text: planned };
+  if (role === "stage_reviewer") {
+    // Real reviewers ask `sdd` where things stand, and reject the work when it answers for another initiative
+    const status = Bun.spawnSync(["sdd", "status"], { stdout: "pipe" }).stdout.toString();
+    const pass = careless || status.includes(stateFile(prompt));
+    return { text: verdict(pass), verdict: pass ? "PASS" : "FAIL" };
+  }
   if (role === "implementer") {
-    apply(config.problem.good);
+    apply("brief" in config.problem ? filesOfTask(prompt, careless) : config.problem.good);
     return { text: "Fixed, with a test." };
   }
   if (role === "guard-planning") {
@@ -112,7 +124,7 @@ async function callRealAgent(cli: Cli, args: string[], role: string): Promise<Pa
   const result: { text?: string; usage?: { costUsd: number }; error?: string } =
     cli === "codex" ? parseCodexEvents(stdout, args.includes("--model") ? model : "gpt-6.2-sol") : parseCliUsageFromJson(stdout, model);
   const failure = result.error || (exitCode === 0 ? "" : stderr || result.text || "");
-  const review = role.startsWith("reviewer") || role === "verifier" ? parseStructuredVerdict(result.text ?? "") : undefined;
+  const review = /reviewer|critic|verifier/.test(role) ? parseStructuredVerdict(result.text ?? "") : undefined;
   return {
     exitCode,
     usd: result.usage?.costUsd ?? 0,
@@ -152,7 +164,7 @@ async function main(): Promise<void> {
     record({ by: "real", ...call });
     process.exit(call.exitCode);
   } else {
-    const played = playRole(config, cli, role);
+    const played = playRole(config, cli, role, rest.join("\n"));
     answer(cli, rest, played.text);
     record({ verdict: played.verdict });
   }

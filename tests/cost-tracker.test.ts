@@ -137,6 +137,25 @@ describe("Execution Token & USD Cost Tracking", () => {
     expect(live.byRole[0].role).toBe("implementer");
   });
 
+  test("the estimate of a full initiative includes the reviews in between and the answers to open questions", () => {
+    const project = loadStarterFixtureProject();
+    Object.assign(project.context, { stage: { current: "discovery", status: "in_progress" }, tasks: [], checks: {}, phase_reviews: {} });
+    project.config.factory = { ...project.config.factory!, review_every_phase: true, qa_mode: "agent-then-human" };
+    const inBetween = () => estimateRemainingRunCost(project, "claude-cli").steps.filter((s) => ["stage_reviewer", "answerer"].includes(s.role)).map((s) => s.stage);
+    expect(inBetween()).toEqual(["Stage 1 Answers", "Reviews in between (6)"]);
+
+    const task = (id: string, status: string, ...blocked_by: string[]) => ({ id, title: id, slice_type: "vertical_slice", status, blocked_by });
+    project.context.stage.current = "implementation";
+    project.context.tasks = [task("T-01", "done"), task("T-02", "ready", "T-01"), task("T-03", "ready", "T-02")];
+    expect(inBetween()).toEqual(["Reviews in between (2)"]);
+    project.context.stage.current = "validation";
+    expect(inBetween()).toEqual([]);
+
+    project.config.factory.review_every_phase = false;
+    project.context.stage.current = "discovery";
+    expect(inBetween()).toEqual(["Stage 1 Answers"]);
+  });
+
   test("pre-flight cost estimator calculates remaining work and CLI prompts yes/no unless --yes (-y) is passed", () => {
     const dir = createTempStarterRepo("sdd-preflight-");
     tempDirs.push(dir);

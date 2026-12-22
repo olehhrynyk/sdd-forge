@@ -1,10 +1,13 @@
 import fs from "node:fs";
+import path from "node:path";
 import type { SddContext, SddGate } from "../types.ts";
 import { atomicWriteFileSync } from "./concurrency.ts";
 import { KNOWN_GATE_IDS } from "./state-machine.ts";
 
 /** Set for every agent the Factory starts, so that `sdd` can tell it from a person. */
 export const AGENT_ROLE_ENV = "SDD_FACTORY_ROLE";
+/** The initiative such an agent works on. */
+export const INITIATIVE_ENV = "SDD_INITIATIVE";
 
 /** Fields that decide what reviewers of a small fix see and whether a person has to approve it. */
 const FIX_FIELDS = ["change_tier", "needs_person", "base_commit"] as const;
@@ -47,6 +50,22 @@ export function keepDecisions(stateFile: string): () => string[] {
     if (restored.length > 0) atomicWriteFileSync(stateFile, Bun.YAML.stringify(after, null, 2));
     return restored;
   };
+}
+
+/** Remembers the state of the other initiatives in a worktree. Call the result to put back and name what an agent changed there. */
+export function keepOtherInitiatives(rootDir: string, stateFile: string): () => string[] {
+  const before = new Map<string, string>();
+  for (const file of [".sdd/context.yaml", ...new Bun.Glob(".sdd/initiatives/*/context.yaml").scanSync({ cwd: rootDir, dot: true })]) {
+    const full = path.join(rootDir, file);
+    if (file !== stateFile && fs.existsSync(full)) before.set(file, fs.readFileSync(full, "utf8"));
+  }
+  return () =>
+    [...before].flatMap(([file, content]) => {
+      const full = path.join(rootDir, file);
+      if (fs.existsSync(full) && fs.readFileSync(full, "utf8") === content) return [];
+      atomicWriteFileSync(full, content);
+      return [file];
+    });
 }
 
 /** What an agent must leave to the person or to the Factory that started it, or null when it may run the command. */

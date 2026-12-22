@@ -17,7 +17,7 @@ import {
   toProjectResources,
 } from "./framework.ts";
 import { collectInputsInventory, renderInputsManifestMarkdown } from "./inputs-manifest.ts";
-import { computeTaskWaves, loadProject, resolveEffectiveGates } from "./loader.ts";
+import { computeTaskWaves, listInitiatives, loadProject, resolveEffectiveGates } from "./loader.ts";
 import {
   appendBlock,
   BACKUP_DIR,
@@ -324,6 +324,16 @@ function buildFrameworkResources(project: LoadedProject, runtimes: RuntimeAdapte
   return files;
 }
 
+/**
+ * Every initiative keeps its documents, whichever one a command is about: they are all part of the repository, and the
+ * result must not depend on the branch. One without documents (new, or archived by its spec engine) is left without.
+ */
+function otherInitiatives(project: LoadedProject): LoadedProject[] {
+  return listInitiatives(project.rootDir)
+    .filter((i) => i.contextPath !== project.contextPath && i.changeTier !== "fix")
+    .map((i) => loadProject(project.rootDir, i.sharded ? { initiativeId: i.id } : {}));
+}
+
 export function buildAllEmittedFiles(
   project: LoadedProject,
   override?: StackSelectionOverride,
@@ -339,8 +349,15 @@ export function buildAllEmittedFiles(
     emitted.push(...compileRuntimeAdapter(project, lead, { includeFactorySkills, readers }));
   }
 
+  const others = otherInitiatives(project);
   for (const engineId of stack.specEngines) {
-    emitted.push(...compileSpecEngine(project, engineId));
+    const files = compileSpecEngine(project, engineId);
+    emitted.push(...files);
+    const paths = new Set(files.map((f) => f.relativePath));
+    for (const other of others) {
+      const documents = compileSpecEngine(other, engineId).filter((f) => !paths.has(f.relativePath));
+      if (documents.some((f) => fs.existsSync(path.join(project.rootDir, f.relativePath)))) emitted.push(...documents);
+    }
   }
 
   for (const runnerId of stack.factoryRunners) {

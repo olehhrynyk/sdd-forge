@@ -214,11 +214,18 @@ export function fixDiff(rootDir: string, context: SddContext): string {
     : diff;
 }
 
-/** Text of a file before the fix, or null when it did not exist. */
-export function contentBeforeFix(rootDir: string, context: SddContext, file: string): string | null {
-  const base = context.initiative.base_commit;
+/** Text of a file before this fix or this branch, or null when it did not exist or nobody can tell. */
+export function contentBeforeChange(rootDir: string, context: SddContext, file: string): string | null {
+  const base = isFix(context) ? context.initiative.base_commit : branchPoint(rootDir, context.pull_request?.base_branch);
   const res = base ? git(["show", `${base}:./${file}`], rootDir) : null;
   return res?.ok ? res.stdout : null;
+}
+
+/** Where the current branch left its base, or null on the base itself: there, nothing tells old from new. */
+function branchPoint(rootDir: string, baseBranch: string | undefined): string | null {
+  if (!baseBranch) return null;
+  const point = git(["merge-base", "HEAD", baseBranch], rootDir).stdout.trim();
+  return point && point !== git(["rev-parse", "HEAD"], rootDir).stdout.trim() ? point : null;
 }
 
 function oversizeReason(config: SddConfig, change: FixChange): string | null {

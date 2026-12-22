@@ -79,6 +79,8 @@ function renderWorkerPreamble(project: LoadedProject, runtime: RuntimeAdapterSpe
 # SDD Subagent Worker Contract (${runtime.id})
 
 > Every delegated Stage 4/5 subagent MUST read this file before touching code.
+>
+> **Your state file** is the \`context.yaml\` in your context pointers. Wherever a skill or guide says \`.sdd/context.yaml\`, it means that one. The others belong to other initiatives: do not judge by them and do not change them.
 
 ## Non-Negotiable Anti-Slop Rules
 
@@ -318,7 +320,7 @@ function renderInstructionDoc(
 ## Session Bootstrap
 
 1. Read \`.sdd/config.yaml\` (governance profile: **\`${project.config.governance.profile}\`**, spec engine: **\`${specEngine}\`**).
-2. Read \`.sdd/context.yaml\` to inspect current stage, confirmed decisions, ready task frontier, and open gates.
+2. Read the state file to inspect current stage, confirmed decisions, ready task frontier, and open gates. It is \`.sdd/initiatives/<id>/context.yaml\` when your task names that initiative or your branch is \`sdd/<id>\`, otherwise \`.sdd/context.yaml\`. Skills that say \`.sdd/context.yaml\` mean this file.
 3. Enforce domain terminology from \`.sdd/glossary.md\`.
 4. Every delegated subagent MUST open with: \`Read ${workerPath} before anything else.\`
 ${inputsManifestLine}${renderContextGraphRule(project) ? `${graphStepNum}. **Context Graph MCP**: If your session has the context graph tools (\`${resolveEffectiveGraphProvider(project.rootDir, project.config.context_graph, { deterministic: true })?.mcpServerName}\` in \`.mcp.json\`), use them to inspect file/symbol/SQL/contract blast radius before broad text searches. If not, search the files.\n` : ""}${toolSheetNote}

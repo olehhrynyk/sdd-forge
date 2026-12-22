@@ -75,7 +75,7 @@ import {
 } from "./factory/operations.ts";
 import { runFactory } from "./factory/orchestrator.ts";
 import { appendFactoryRunLog, buildFactoryRetro, checkIfChanged, emitPostmortemConstraints } from "./factory/reliability.ts";
-import { refuseAgent } from "./factory/decision-guard.ts";
+import { INITIATIVE_ENV, refuseAgent } from "./factory/decision-guard.ts";
 import { approveGate, persistContext, planNextFactoryAction, recordHumanAnswers } from "./factory/state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome, type TrustOutcomeKind } from "./factory/trust-ledger.ts";
 import {
@@ -93,6 +93,7 @@ import {
   normalizeInitiativeId,
   listInitiatives,
   loadProject,
+  readYamlFile,
   resolveActiveProjectRoot,
   resolveEffectiveGates,
   scaffoldDataProduct,
@@ -126,6 +127,7 @@ import type {
   SpecEngineId,
   VcsProviderId,
   VcsTransport,
+  SddConfig,
 } from "./types.ts";
 import { checkUpstreamIntegrity, discoverUpstream, syncUpstream } from "./upstream.ts";
 
@@ -716,6 +718,14 @@ function requireOwnBranch(rootDir: string, flags: Record<string, string | boolea
   if (current && current !== base) {
     console.log(`This fix starts from '${base}', not from your current branch '${current}'. To start there, pass --base ${current}.`);
   }
+}
+
+/** The initiative someone is working on without naming it: the one a Factory agent was started for, or whose branch is checked out. */
+function currentInitiative(rootDir: string): string | undefined {
+  const prefix = readYamlFile<SddConfig>(path.join(rootDir, ".sdd/config.yaml")).factory?.vcs?.branch_prefix ?? "sdd/";
+  const branch = gitOutput(rootDir, ["branch", "--show-current"]);
+  const id = process.env[INITIATIVE_ENV] ?? (branch.startsWith(prefix) ? branch.slice(prefix.length) : "");
+  return id && fs.existsSync(path.join(rootDir, `.sdd/initiatives/${id}/context.yaml`)) ? id : undefined;
 }
 
 async function main() {
@@ -2221,7 +2231,7 @@ async function main() {
   }
 
   if (command === "status") {
-    const project = loadProject(rootDir, { initiativeId });
+    const project = loadProject(rootDir, { initiativeId: initiativeId ?? currentInitiative(rootDir) });
     const activeStack = resolveSelectedStack(project);
     const dag = computeTaskWaves(project.context.tasks ?? []);
     const gates = resolveEffectiveGates(project.config, project.context, project.activePacks);
@@ -2257,7 +2267,7 @@ async function main() {
       }
       const res = checkStage(rootDir, stage, {
         verifyOutputFilesOnDisk: !Boolean(flags["skip-disk"]),
-        initiativeId,
+        initiativeId: initiativeId ?? currentInitiative(rootDir),
       });
       if (res.warnings.length > 0) {
         console.warn(`Warnings (${stage}):`);
@@ -2273,7 +2283,7 @@ async function main() {
       return;
     }
 
-    const health = checkProjectHealth(rootDir, { initiativeId });
+    const health = checkProjectHealth(rootDir, { initiativeId: initiativeId ?? currentInitiative(rootDir) });
     if (!health.dag.valid) {
       console.error("FAIL: Task DAG validation errors:");
       for (const e of health.dag.errors) console.error(`  - ${e}`);

@@ -16,6 +16,8 @@ import { TOTAL, git, goodFix, makeRepo, read, removeTempDirs, run, tempDirs, wri
 afterEach(removeTempDirs);
 
 describe("When reviewers or agents do not agree", () => {
+  let once = false;
+
   test("a review finding goes back to the implementer, and what it then changes is reviewed again", async () => {
     const dir = makeRepo();
     const { id } = startFix(dir, { what: "Totals drop half a cent" });
@@ -68,6 +70,36 @@ describe("When reviewers or agents do not agree", () => {
     expect(approve.stderr.toString()).toBe("");
     expect(approve.exitCode).toBe(0);
     expect(read(dir, "src/total.ts")).toContain("Math.round");
+  }, 30_000);
+
+  test("an agent that writes into another initiative's state is undone, and only there", async () => {
+    const dir = makeRepo();
+    const { id } = startFix(dir, { what: "Totals drop half a cent" });
+    const { result } = await run(dir, id, (cwd, brief) => {
+      goodFix(cwd);
+      if (brief.stage === "fix_cycle") write(cwd, ".sdd/context.yaml", read(cwd, ".sdd/context.yaml").replace("current: discovery", "current: done"));
+    }, {
+      review: () => (once ? {} : ((once = true), { ok: false, issues: [{ id: "R-1", axis: "spec", severity: "blocking", description: "x", evidence: "src/total.ts:1", status: "open" }] })),
+    });
+    expect(result.status).toBe("PAUSED_AT_GATE");
+    expect(git(dir, "diff", "--name-only", "HEAD", `sdd/${id}`, "--", ".sdd/context.yaml")).toBe("");
+    expect(git(dir, "show", `sdd/${id}:.sdd/audit/${id}.tsv`)).toContain("An agent changed .sdd/context.yaml. Restored.");
+  }, 30_000);
+
+  test("a run that used up its repair rounds says so, and goes on from there when it is run again", async () => {
+    const dir = makeRepo();
+    write(dir, ".sdd/config.yaml", read(dir, ".sdd/config.yaml").replace("max_fix_cycles: 3", "max_fix_cycles: 3\n  max_total_fix_cycles: 1"));
+    const { id } = startFix(dir, { what: "Totals drop half a cent" });
+    let round = 0;
+    const work = (cwd: string, brief: WorkerBrief) => (brief.stage === "fix_cycle" ? write(cwd, `src/round-${++round}.ts`, "export {};\n") : goodFix(cwd));
+    const review = (brief: WorkerBrief) =>
+      brief.role === "reviewer_spec" && round < 2 ? { ok: false, issues: [{ id: "R-1", axis: "spec" as const, severity: "blocking" as const, description: `Finding ${round}`, evidence: "src/total.ts:1", status: "open" as const }] } : {};
+    const first = (await run(dir, id, work, { review })).result;
+    expect(first.status).toBe("STALLED");
+    expect(first.blockedReason).toBe("This run has used up its repair rounds (factory.max_total_fix_cycles: 1), and the review still found: Finding 1. Nothing is lost: to go on from here with new rounds, run it again.");
+    const second = await run(dir, id, work, { review });
+    expect(second.result.status).toBe("PAUSED_AT_GATE");
+    expect(second.briefs[0].stage).toBe("fix_cycle"); // Nothing is done twice
   }, 30_000);
 
   test("stops when a repair changes nothing and the same finding comes back, although each round commits its record", async () => {

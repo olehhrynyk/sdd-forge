@@ -9,7 +9,7 @@ import {
 } from "../../sandbox/runner.ts";
 import type { SandboxProviderKind } from "../../sandbox/credentials.ts";
 import type { FactoryDriverId } from "../../types.ts";
-import { AGENT_ROLE_ENV } from "../decision-guard.ts";
+import { AGENT_ROLE_ENV, INITIATIVE_ENV } from "../decision-guard.ts";
 import { resolveAllowedMcpTools } from "../harness-check.ts";
 import { classifyWorkerFailure } from "../reliability.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../types.ts";
@@ -232,6 +232,7 @@ export function buildSparsePrompt(brief: WorkerBrief): string {
       `{"verdict":"PASS","summary":"one-line summary","issues":[{"id":"REV-1","axis":"${defaultAxis}","severity":"blocking","description":"...","evidence":"path:line"}]}`,
       `\`\`\``,
       'Use `"verdict":"FAIL"` with at least one `"severity":"blocking"` item if any defect must be fixed; use `"verdict":"PASS"` and `"issues":[]` if clean.',
+      'What is "blocking": something a user of this change would run into with input that really occurs; a requirement or a rule of the constitution that is not met; a check that fails. Everything else is `"severity":"warning"` and does not fail the review: inputs nobody will send, a requirement that could be stricter, a nicer wording or division of the work. With only warnings the verdict is PASS.',
       "An issue is a defect in the work, for its author to fix. A tool, MCP server or permission that you lack is not one: use what you have. If you cannot judge the work at all, leave out the json block and say in your first sentence what is missing.",
     );
   }
@@ -249,8 +250,11 @@ export function buildSparsePrompt(brief: WorkerBrief): string {
  * Factory checks the result anyway.
  */
 function agentEnv(brief: WorkerBrief): Record<string, string> {
+  // `sdd status` and `sdd check` then answer for the initiative the agent works on
+  const initiative = brief.pointers.join("\n").match(/\.sdd\/initiatives\/([^/\s]+)\/context\.yaml/)?.[1];
   return {
     [AGENT_ROLE_ENV]: brief.role,
+    ...(initiative ? { [INITIATIVE_ENV]: initiative } : {}),
     ...(brief.role === "implementer" ? { SDD_TASK_PATHS: JSON.stringify(brief.outputPaths ?? []) } : {}),
   };
 }
@@ -284,7 +288,7 @@ async function runSubprocessAsync(
       allowDomains: sbx.network?.allow_domains,
       allowLoopbackPorts: sbx.network?.allow_loopback_ports,
       passEnv: sbx.pass_env,
-      extraEnv: Object.fromEntries(Object.entries(options.env ?? {}).filter(([k]) => k === AGENT_ROLE_ENV || k === "SDD_TASK_PATHS")),
+      extraEnv: Object.fromEntries(Object.entries(options.env ?? {}).filter(([k]) => [AGENT_ROLE_ENV, INITIATIVE_ENV, "SDD_TASK_PATHS"].includes(k))),
       auditLogPath: path.join(options.cwd, ".sdd/audit/egress.jsonl"),
       memory: sbx.memory,
       cpus: sbx.cpus,

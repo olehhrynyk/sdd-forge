@@ -11,6 +11,8 @@ bun run test:e2e all --yes        # everything, without asking
 bun run test:e2e all --scripted   # free: stand-in agents, to check the tests themselves
 ```
 
+`initiative` is the long one: about 20 minutes and a few dollars, because every phase is reviewed. The others take one to four minutes.
+
 ## When to run them
 
 | After a change to | Run |
@@ -21,6 +23,7 @@ bun run test:e2e all --scripted   # free: stand-in agents, to check the tests th
 | What reviewers are told, or how a request is recorded | `reviewers` |
 | The `sdd-fix` skill | `session` |
 | Branches, pull requests or merging | `pull-request` |
+| Any stage of a full initiative, or how requirements reach the agents | `initiative` |
 
 ## Reading the result
 

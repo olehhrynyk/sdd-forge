@@ -99,6 +99,11 @@ export class Repo {
     }
   }
 
+  /** A file next to the repository. */
+  writeOutside(file: string, content: string): void {
+    fs.writeFileSync(path.join(this.home, file), content);
+  }
+
   async run(command: string[], options: { cwd?: string; env?: Record<string, string>; log?: string } = {}): Promise<Output> {
     const proc = Bun.spawn(command, { cwd: options.cwd ?? this.dir, env: { ...this.env, ...options.env }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     const [out, err, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
@@ -133,9 +138,13 @@ export class Repo {
     return fs.readFileSync(this.calls, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Call);
   }
 
-  async behavesAs(want: unknown[], cwd = this.dir): Promise<boolean> {
-    const { out } = await this.run([process.execPath, "-e", this.options.problem.probe], { cwd });
-    return out.trim() === JSON.stringify(want);
+  /** What the code in the repository answers to the questions of the problem. */
+  async probe(): Promise<string> {
+    return (await this.run([process.execPath, "-e", this.options.problem.probe])).out.trim();
+  }
+
+  async behavesAs(want: unknown[]): Promise<boolean> {
+    return (await this.probe()) === JSON.stringify(want);
   }
 
   async testsPass(): Promise<boolean> {

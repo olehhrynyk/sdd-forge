@@ -24,6 +24,7 @@ Transforms the approved spec and design into an executable dependency graph (DAG
 2. **Identify Prefactoring Opportunities**:
    - *"Make the change easy, then make the easy change."* If a small structural cleanup unlocks cleaner vertical slices, emit it as an explicit `prefactor` root task.
 3. **Decompose Into Vertical Tracer-Bullet Slices**:
+   - **As few as possible; one is fine.** Each task costs an implementer and a review of its own. Split only where parts can be built side by side, or where one part would be too large to review in one go. Tasks that change the same files one after the other are one task. Checking the whole is not a task: the reviewers and the verifier do that.
    - Each task must cut a narrow but **complete** path across layers (schema → logic → seam test) so it is independently verifiable.
    - Each task MUST declare:
      - `id` (e.g., `T-01`), `title`, `slice_type` (`vertical_slice` | `prefactor` | `verification` | `infra`)
@@ -44,6 +45,7 @@ Transforms the approved spec and design into an executable dependency graph (DAG
 | Rationalization | Rebuttal |
 |---|---|
 | "Task 1: build all models. Task 2: build all transforms. Task 3: write all tests." | Horizontal slicing hides integration errors until the end and breaks TDD. Slice vertically so every task proves behavior end-to-end. |
+| "One small task per rule keeps each step simple." | Rules in the same function belong together. Four tasks on the same two files are four rounds of implementing and reviewing for one change. |
 | "Leave `output_paths` vague; we'll figure it out while coding." | Explicit `output_paths` enable deterministic guard hooks, safe parallel worktrees, and surgical Tier 1 Amendments later. |
 | "I already see the full implementation — let me write `src/` and `tests/` right now while planning." | Stage 3 is planning only. Record interfaces, seams, and acceptance criteria in `.sdd/`/`docs/`; writing `src/`, `tests/`, or build manifests before Gate 4 is mechanically blocked and quarantined by the pre-implementation write fence. |
 

@@ -11,6 +11,7 @@ import type {
 } from "../../types.ts";
 import { atomicWriteFileSync, resolveRepoStateDir, withFileLockSync } from "../concurrency.ts";
 import { hasFactoryChanges, stageFactoryChanges, unstageHeldFiles } from "../user-changes.ts";
+import { REQUIREMENT_PATHS } from "../worktree.ts";
 
 export interface VcsAdapter {
   id: VcsProviderId;
@@ -338,15 +339,28 @@ export class DisabledVcsAdapter implements VcsAdapter {
 }
 
 /**
- * A checkout holds uncommitted copies of the `.sdd/` records of a running initiative. Git refuses to bring in the committed
- * ones over them, so they go first.
+ * A checkout holds uncommitted copies of the `.sdd/` records of a running initiative, and the requirements it was started
+ * with. Git refuses to bring in the committed ones over them, so they go first. Requirements only when they are the same;
+ * the result puts them back, for when the merge does not happen.
  */
-function removeRecordCopies(checkout: string, incoming: string): void {
-  const names = (args: string[]) => runGit(args, checkout).stdout.split(/\r?\n/).filter(Boolean);
+function removeRecordCopies(checkout: string, incoming: string): () => void {
+  const names = (args: string[]) => runGit(["-c", "core.quotepath=off", ...args], checkout).stdout.split(/\r?\n/).filter(Boolean);
+  const isRequirement = (file: string) => REQUIREMENT_PATHS.some((p) => file.startsWith(`${p}/`));
   const committed = new Set(names(["ls-tree", "-r", "--name-only", incoming]));
   for (const file of names(["ls-files", "--others", "--exclude-standard"])) {
-    if (file.startsWith(".sdd/") && committed.has(file)) fs.rmSync(path.join(checkout, file), { force: true });
+    if (file.startsWith(".sdd/") && !isRequirement(file) && committed.has(file)) fs.rmSync(path.join(checkout, file), { force: true });
   }
+  const kept = new Map<string, Buffer>();
+  for (const file of new Set([...names(["diff", "--name-only", "--relative", "HEAD"]), ...names(["ls-files", "--others", "--exclude-standard"])])) {
+    const full = path.join(checkout, file);
+    if (!isRequirement(file) || !committed.has(file) || !fs.existsSync(full)) continue;
+    if (runGit(["hash-object", file], checkout).stdout !== runGit(["rev-parse", `${incoming}:./${file}`], checkout).stdout) continue;
+    kept.set(full, fs.readFileSync(full));
+    if (!runGit(["checkout", "-q", "HEAD", "--", file], checkout).ok) fs.rmSync(full, { force: true }); // Not in the last commit
+  }
+  return () => {
+    for (const [file, content] of kept) fs.writeFileSync(file, content);
+  };
 }
 
 export class LocalGitVcsAdapter implements VcsAdapter {
@@ -554,7 +568,8 @@ export class LocalGitVcsAdapter implements VcsAdapter {
     if (isGit) {
       const stateDir = resolveRepoStateDir(opts.rootDir);
       const mergeLock = path.join(stateDir, "locks", "merge.lock");
-      const mergeOutcome = withFileLockSync(
+      let putBack = () => {};
+      const merge = () => withFileLockSync(
         mergeLock,
         () => {
           let mergeCwd = opts.rootDir;
@@ -570,7 +585,7 @@ export class LocalGitVcsAdapter implements VcsAdapter {
             }
           }
 
-          removeRecordCopies(mergeCwd, pr.branch);
+          putBack = removeRecordCopies(mergeCwd, pr.branch);
 
           const strategy = this.config.merge_strategy ?? "merge";
           if (strategy === "squash") {
@@ -675,6 +690,13 @@ export class LocalGitVcsAdapter implements VcsAdapter {
         },
         { owner: `merge:${pr.id}`, ttlMs: 30_000, timeoutMs: 20_000 },
       );
+      let mergeOutcome: ReturnType<typeof merge>;
+      try {
+        mergeOutcome = merge();
+      } catch (error) {
+        putBack();
+        throw error;
+      }
       mergeSha = mergeOutcome.sha;
       pr.status = "merged";
       pr.merged_at = now;
@@ -884,8 +906,8 @@ abstract class ServerVcsAdapter extends LocalGitVcsAdapter {
     const checkout = runGit(["worktree", "list", "--porcelain"], rootDir).stdout.split("\n\n").find((w) => w.split("\n").includes(`branch refs/heads/${base}`));
     const dir = checkout && /^worktree (.+)$/m.exec(checkout)?.[1];
     if (dir) {
-      removeRecordCopies(dir, `${this.remote}/${base}`);
-      runGit(["merge", "--ff-only", `${this.remote}/${base}`], dir);
+      const putBack = removeRecordCopies(dir, `${this.remote}/${base}`);
+      if (!runGit(["merge", "--ff-only", `${this.remote}/${base}`], dir).ok) putBack();
     } else runGit(["fetch", this.remote, `${base}:${base}`], rootDir);
   }
 }
