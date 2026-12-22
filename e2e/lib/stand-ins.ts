@@ -8,10 +8,10 @@ const SPEC = `# Discount on invoices
 
 ## Requirements
 
-- **REQ-01**: \`total(lines, discountPercent)\` takes the percentage off the sum of the positive lines; refund lines are subtracted in full.
-- **REQ-02**: Half a cent is rounded up.
-- **REQ-03**: A percentage below 0 or above 100 throws a \`RangeError\`.
-- **REQ-04**: \`total(lines)\` without a discount is unchanged.
+- **REQ-01** \`total(lines, discountPercent)\` takes the percentage off the sum of the positive lines; refund lines are subtracted in full.
+- **REQ-02** Half a cent is rounded up.
+- **REQ-03** A percentage below 0 or above 100 throws a \`RangeError\`.
+- **REQ-04** \`total(lines)\` without a discount is unchanged.
 
 ## Assumptions
 
