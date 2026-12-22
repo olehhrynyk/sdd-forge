@@ -59,7 +59,7 @@ A person is also asked after **two repairs that did not settle it** (`factory.ma
 
 - **Every agent call is recorded:** Factory, `fix`, `evolve`, and the analysis after a run. Also calls that fail or run into a time limit, with what they had used until then.
 - **Your own sessions** with Claude Code and Codex are added from the logs these tools keep on your machine. Only token counts, models and dates are read. `--no-sessions` leaves them out, and files made with `sdd factory ui --export` never have them.
-- **Prices are list prices.** On a subscription they show how fast you use up your plan. When Codex has reported how much of it is used, you see that too.
+- **Prices are list prices.** On a subscription they show how fast you use up your plan. How much of your plan's 5-hour and 7-day limits is used is shown too, as Claude Code (during runs) and Codex last reported it.
 
 The records are in `.git/sdd-state/spend/` of your repository, shared by all its worktrees, and never committed. They have no prompts and no answers.
 

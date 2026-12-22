@@ -238,6 +238,13 @@ describe("Limits", () => {
     expect(sumUsd(readSpend(project.rootDir))).toBeCloseTo(0.4 * calls.length, 5);
   });
 
+  test("what costs nothing still happens when the last call went over the limit", async () => {
+    const project = makeProject("implementation", [task("T-01")]);
+    const result = await run(project, agents((brief) => done({ usage: cost(brief.role === "verifier" ? 0.9 : 0.1) })), { maxCostUsd: 1, reviewEveryPhase: false });
+    expect(sumUsd(readSpend(project.rootDir))).toBeGreaterThan(1);
+    expect(result.status).toBe("DONE");
+  });
+
   test("an agent that is stopped by its share of the limit is a question of money, not of quality", async () => {
     const project = makeProject("implementation", [task("T-01")]);
     const result = await run(project, agents(() => done({ ok: false, stoppedAtLimit: true, failureKind: "environment", error: "Stopped at its limit of $4.50", usage: cost(4.6) })), { maxCostUsd: 5 });

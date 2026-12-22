@@ -1,4 +1,4 @@
-import type { TokenUsage, UsageBasis } from "../factory/types.ts";
+import type { PlanLimit, TokenUsage, UsageBasis } from "../factory/types.ts";
 import type { LoadedProject } from "../types.ts";
 
 export interface ModelPricing {
@@ -237,7 +237,7 @@ export class ClaudeOutput {
   private readonly responses = new Map<string, { usage: Json; model?: string; chars: number }>();
   private result?: Json;
   private lastText?: string;
-  private plan?: Json;
+  private planInfo?: Json;
   /** False when the tool printed something else, such as a plain error message. */
   isJson = false;
 
@@ -261,7 +261,7 @@ export class ClaudeOutput {
       return true;
     }
     if (event.type === "rate_limit_event") {
-      this.plan = event.rate_limit_info;
+      this.planInfo = { ...event.rate_limit_info, at: new Date().toISOString() };
       return false;
     }
     if (event.type === "result" || "result" in event || "total_cost_usd" in event || "usage" in event || "output" in event) {
@@ -276,13 +276,23 @@ export class ClaudeOutput {
     return typeof result === "string" ? result : typeof output === "string" ? output : this.lastText;
   }
 
-  /** Set when the person's subscription is close to its limit. */
+  /** How much of the person's subscription is used. Not there with an API key. */
+  get plan(): PlanLimit | undefined {
+    const { five_hour, seven_day } = (this.planInfo?.unifiedWindows ?? {}) as Record<string, Json | undefined>;
+    const windows = [{ minutes: 300, window: five_hour }, { minutes: 10_080, window: seven_day }].flatMap(({ minutes, window }) =>
+      typeof window?.utilization === "number" && typeof window.resetsAt === "number"
+        ? [{ minutes, usedPercent: Math.round(window.utilization * 1000) / 10, resetsAt: new Date(window.resetsAt * 1000).toISOString() }]
+        : [],
+    );
+    return windows.length > 0 ? { tool: "claude-code", at: this.planInfo?.at, windows } : undefined;
+  }
+
+  /** Set when the subscription is close to its limit. */
   get planWarning(): string | undefined {
-    if (this.plan?.status !== "allowed_warning") return undefined;
-    const { utilization, resetsAt } = this.plan;
-    const used = typeof utilization === "number" ? ` (${Math.round(utilization <= 1 ? utilization * 100 : utilization)}% used)` : "";
-    const until = typeof resetsAt === "number" ? `, resets ${new Date(resetsAt * (resetsAt > 1e12 ? 1 : 1000)).toISOString().slice(0, 16).replace("T", " ")} UTC` : "";
-    return `Your Claude plan is close to its limit${used}${until}. When it is used up, the run stops and can be resumed.`;
+    if (this.planInfo?.status !== "allowed_warning") return undefined;
+    const fullest = this.plan?.windows.sort((a, b) => b.usedPercent - a.usedPercent)[0];
+    const details = fullest ? ` (${Math.round(fullest.usedPercent)}% used, resets ${fullest.resetsAt.slice(0, 16).replace("T", " ")} UTC)` : "";
+    return `Your Claude plan is close to its limit${details}. When it is used up, the run stops and can be resumed.`;
   }
 
   /** The call ended because it reached `--max-budget-usd`. */

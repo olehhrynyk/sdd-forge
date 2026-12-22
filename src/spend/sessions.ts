@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { ClaudeOutput, normalizeUsage } from "./usage.ts";
 import { atomicWriteFileSync } from "../factory/concurrency.ts";
+import type { PlanLimit } from "../factory/types.ts";
 import { spendDir } from "./ledger.ts";
 
 /**
@@ -20,13 +21,6 @@ export interface SessionRequest {
   model: string;
   usd: number;
   tokens: number;
-}
-
-/** How much of a subscription's limits is used, as Codex last reported it. */
-export interface PlanLimit {
-  tool: "codex";
-  at: string;
-  windows: Array<{ minutes: number; usedPercent: number; resetsAt: string }>;
 }
 
 /** One thing a person asked for, and everything the agent did for it, subagents included. */

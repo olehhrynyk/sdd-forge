@@ -5,7 +5,7 @@ import path from "node:path";
 import { ClaudeOutput, calculateCostUsd, parseCliUsageFromJson } from "../src/cost-tracker.ts";
 import { ClaudeCliDriver } from "../src/factory/drivers/index.ts";
 import type { TokenUsage, WorkerBrief, WorkerDriver, WorkerResult } from "../src/factory/types.ts";
-import { isMeasured, readSpend, starterHistory } from "../src/spend/ledger.ts";
+import { isMeasured, readPlan, readSpend, starterHistory } from "../src/spend/ledger.ts";
 import { loopOf, meterDriver } from "../src/spend/meter.ts";
 
 const dirs: string[] = [];
@@ -111,6 +111,25 @@ describe("Calls that are stopped", () => {
     const result = await new ClaudeCliDriver().dispatch(brief({ cwd: dir, maxCostUsd: 0.5 }));
     expect(result).toMatchObject({ ok: false, stoppedAtLimit: true, usage: { costUsd: 0.51, basis: "reported" } });
     expect(result.error).toContain("limit of $0.50");
+  });
+});
+
+describe("The person's plan", () => {
+  // As Claude Code 2.1.327 sends it
+  const event = (status: string) => JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status, resetsAt: 1797992400, rateLimitType: "five_hour", unifiedWindows: { five_hour: { utilization: 0.85, resetsAt: 1797992400, status }, seven_day: { utilization: 0.07, resetsAt: 1798369200, status: "allowed" } } } });
+
+  test("how much of it is used is kept, and a warning is passed on in words", async () => {
+    const output = new ClaudeOutput("sonnet");
+    output.push(event("allowed"));
+    expect(output.planWarning).toBeUndefined();
+    expect(output.plan).toMatchObject({ tool: "claude-code", windows: [{ minutes: 300, usedPercent: 85 }, { minutes: 10_080, usedPercent: 7 }] });
+    output.push(event("allowed_warning"));
+    expect(output.planWarning).toBe("Your Claude plan is close to its limit (85% used, resets 2026-12-23 02:20 UTC). When it is used up, the run stops and can be resumed.");
+
+    const rootDir = tempDir();
+    const driver: WorkerDriver = { id: "claude-cli", dispatch: async () => ({ ok: true, summary: "", durationMs: 1, plan: output.plan }) };
+    await meterDriver(driver, { rootDir, source: "factory", project: "p", initiative: "i" }).dispatch(brief());
+    expect(readPlan(rootDir)).toEqual(output.plan!);
   });
 });
 

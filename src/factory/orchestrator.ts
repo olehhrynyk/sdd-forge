@@ -1114,16 +1114,18 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
   const checkRunBudget = (checkpointLabel: string, activeProject: LoadedProject): FactoryRunResult | null => {
     if (options.dryRun) return null;
-    const evalRes = evaluateRunBudget({
+    const spending = {
       timeline,
       elapsedMs: performance.now() - runStartedAt,
       maxWallMs,
-      maxCostUsd,
       earlierUsd,
       maxTokens,
       warnAtPct: budgetWarnAtPct,
       checkpointLabel,
-    });
+    };
+    let evalRes = evaluateRunBudget({ ...spending, maxCostUsd });
+    // Money is checked where it is spent (`withinSpendLimit`). What is left may be free, such as the merge
+    if (evalRes.metric === "cost_usd" && evalRes.exceeded) evalRes = evaluateRunBudget(spending);
     if (evalRes.exceeded) {
       persistContext(rootDir, activeProject.context, contextPath);
       saveFactoryTimeline(rootDir, runId, timeline, initiativeId);

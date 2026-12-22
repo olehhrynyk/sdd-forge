@@ -149,8 +149,8 @@ describe("Your own sessions", () => {
     expect(kept).not.toContain("secret words");
 
     const summary = summarizeSpend(repo);
-    expect(summary.plan!.windows).toMatchObject([{ minutes: 300, usedPercent: 24 }]);
-    expect(formatSpend(summary)).toContain("Codex plan       24% of the 5-hour limit used");
+    expect(summary.plans).toMatchObject([{ tool: "codex", windows: [{ minutes: 300, usedPercent: 24 }] }]);
+    expect(formatSpend(summary)).toContain("codex        24% of the 5-hour limit used");
   });
 });
 
@@ -170,7 +170,7 @@ describe("Spend in the UI", () => {
 
     const { snapshot: exported } = exportFactoryUiSnapshot(dir, "snapshot.html");
     expect(exported.spend.summary).not.toHaveProperty("sessions");
-    expect(exported.spend.summary).not.toHaveProperty("plan");
+    expect(exported.spend.summary).not.toHaveProperty("plans");
     const html = fs.readFileSync(path.join(dir, "snapshot.html"), "utf8");
     expect(html).toContain("renderSpendPanel");
     expect(html).not.toContain('src="/modules/');

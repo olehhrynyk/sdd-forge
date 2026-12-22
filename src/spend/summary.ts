@@ -1,7 +1,8 @@
 import { type CheckedEstimate, readAccuracy } from "./accuracy.ts";
-import { type CallKind, readSpend, type SpendRow, type SpendSource, sumUsd } from "./ledger.ts";
+import type { PlanLimit } from "../factory/types.ts";
+import { type CallKind, readPlan, readSpend, type SpendRow, type SpendSource, sumUsd } from "./ledger.ts";
 import { readLimit } from "./limit.ts";
-import { type PlanLimit, readSessions } from "./sessions.ts";
+import { readSessions } from "./sessions.ts";
 
 export interface SpendSummary {
   days: number;
@@ -17,7 +18,8 @@ export interface SpendSummary {
   accuracy: { checked: CheckedEstimate[]; finished: number; inside: number; correction: number };
   /** Sessions of people with their agents, from the logs of the tools. */
   sessions?: { usd: number; tokens: number; requests: number; byTool: Array<{ tool: string; usd: number; requests: number }> };
-  plan?: PlanLimit;
+  /** How much of the person's subscriptions is used. */
+  plans?: PlanLimit[];
 }
 
 function grouped<K extends string>(rows: SpendRow[], key: (row: SpendRow) => K): Array<[K, SpendRow[]]> {
@@ -72,8 +74,8 @@ export function summarizeSpend(rootDir: string, options: { days?: number; sessio
       }),
     };
     // A window that is over says nothing about the current one
-    const windows = plan?.windows.filter((w) => Date.parse(w.resetsAt) > (options.now ?? Date.now())) ?? [];
-    if (plan && windows.length > 0) summary.plan = { ...plan, windows };
+    const current = (p: PlanLimit) => ({ ...p, windows: p.windows.filter((w) => Date.parse(w.resetsAt) > (options.now ?? Date.now())) });
+    summary.plans = [readPlan(rootDir), plan].flatMap((p) => (p ? [current(p)] : [])).filter((p) => p.windows.length > 0);
   }
   return summary;
 }

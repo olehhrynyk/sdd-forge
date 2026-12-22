@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 24ffcd0dad0f58f82770e718e70d6ca8d8dc9618dcb61fd9ec17cb504116186b
-// body-sha256: 13ec7851cb0cb2cf3486d7bcf8b0b849335becb72a356d579974f6cb9336a6e2
+// source-sha256: 38c3f9068b7b174b3684c4e99db599c86433b17981fef380b160ff65e4e6975f
+// body-sha256: 4d8fc4aecf1a5ba2ea74ee14eb00baa6ac386587a8d2e63fcde6ca9b849303cb
 // bun-version: 1.3.14
 // @bun
 
@@ -142,7 +142,7 @@ class ClaudeOutput {
   responses = new Map;
   result;
   lastText;
-  plan;
+  planInfo;
   isJson = false;
   constructor(model) {
     this.model = model;
@@ -166,7 +166,7 @@ class ClaudeOutput {
       return true;
     }
     if (event.type === "rate_limit_event") {
-      this.plan = event.rate_limit_info;
+      this.planInfo = { ...event.rate_limit_info, at: new Date().toISOString() };
       return false;
     }
     if (event.type === "result" || "result" in event || "total_cost_usd" in event || "usage" in event || "output" in event) {
@@ -179,13 +179,17 @@ class ClaudeOutput {
     const { result, output } = this.result ?? {};
     return typeof result === "string" ? result : typeof output === "string" ? output : this.lastText;
   }
+  get plan() {
+    const { five_hour, seven_day } = this.planInfo?.unifiedWindows ?? {};
+    const windows = [{ minutes: 300, window: five_hour }, { minutes: 10080, window: seven_day }].flatMap(({ minutes, window }) => typeof window?.utilization === "number" && typeof window.resetsAt === "number" ? [{ minutes, usedPercent: Math.round(window.utilization * 1000) / 10, resetsAt: new Date(window.resetsAt * 1000).toISOString() }] : []);
+    return windows.length > 0 ? { tool: "claude-code", at: this.planInfo?.at, windows } : undefined;
+  }
   get planWarning() {
-    if (this.plan?.status !== "allowed_warning")
+    if (this.planInfo?.status !== "allowed_warning")
       return;
-    const { utilization, resetsAt } = this.plan;
-    const used = typeof utilization === "number" ? ` (${Math.round(utilization <= 1 ? utilization * 100 : utilization)}% used)` : "";
-    const until = typeof resetsAt === "number" ? `, resets ${new Date(resetsAt * (resetsAt > 1000000000000 ? 1 : 1000)).toISOString().slice(0, 16).replace("T", " ")} UTC` : "";
-    return `Your Claude plan is close to its limit${used}${until}. When it is used up, the run stops and can be resumed.`;
+    const fullest = this.plan?.windows.sort((a, b) => b.usedPercent - a.usedPercent)[0];
+    const details = fullest ? ` (${Math.round(fullest.usedPercent)}% used, resets ${fullest.resetsAt.slice(0, 16).replace("T", " ")} UTC)` : "";
+    return `Your Claude plan is close to its limit${details}. When it is used up, the run stops and can be resumed.`;
   }
   get stoppedAtLimit() {
     return this.result?.subtype === "error_max_budget_usd";

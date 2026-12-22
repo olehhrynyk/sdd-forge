@@ -25,7 +25,10 @@ export function formatSpend(s: SpendSummary): string {
   if (s.sessions) {
     lines.push("", "Your own sessions with agents, from the logs of the tools", ...(s.sessions.requests === 0 ? ["  None found."] : table(s.sessions.byTool.map((t) => [t.tool, usd(t.usd), `${t.requests} requests`]), 1)));
   }
-  if (s.plan) lines.push("", `Codex plan       ${s.plan.windows.map((w) => `${Math.round(w.usedPercent)}% of the ${w.minutes >= 1440 ? `${Math.round(w.minutes / 1440)}-day` : `${Math.round(w.minutes / 60)}-hour`} limit used`).join(", ")} (as of ${s.plan.at.slice(0, 16).replace("T", " ")})`);
+  if (s.plans?.length) {
+    const window = (minutes: number) => (minutes >= 1440 ? `${Math.round(minutes / 1440)}-day` : `${Math.round(minutes / 60)}-hour`);
+    lines.push("", "Your plans", ...s.plans.map((p) => `  ${p.tool.padEnd(11)}  ${p.windows.map((w) => `${Math.round(w.usedPercent)}% of the ${window(w.minutes)} limit used`).join(", ")} (as of ${p.at.slice(0, 16).replace("T", " ")} UTC)`));
+  }
   const { accuracy } = s;
   lines.push("", "Were the estimates right?");
   if (accuracy.finished === 0) lines.push("  No finished initiative with an estimate yet.");

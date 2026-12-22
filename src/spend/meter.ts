@@ -1,6 +1,6 @@
 import { normalizeUsage } from "./usage.ts";
 import type { TokenUsage, WorkerBrief, WorkerDriver, WorkerResult } from "../factory/types.ts";
-import { type CallKind, isMeasured, readSpend, recordCall, type SpendRow, type SpendSource, starterHistory, usageColumns } from "./ledger.ts";
+import { type CallKind, isMeasured, keepPlan, readSpend, recordCall, type SpendRow, type SpendSource, starterHistory, usageColumns } from "./ledger.ts";
 
 /** What the calls of one run have in common. */
 export interface MeterContext {
@@ -75,6 +75,7 @@ export function meterDriver(raw: WorkerDriver, context: MeterContext): WorkerDri
         book(latest ?? guessUsage(rootDir, raw.id, brief.model, seconds), seconds, "error");
         throw err;
       }
+      if (result.plan) keepPlan(rootDir, result.plan);
       const seconds = result.durationMs / 1000;
       const usage = isPaidDriver(raw.id) && result.usage?.basis === "guessed" ? guessUsage(rootDir, raw.id, brief.model, seconds, result.usage) : result.usage;
       if (usage) book(usage, seconds, result.ok ? "pass" : result.failureKind === "defect" ? "fail" : "error");

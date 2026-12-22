@@ -88,13 +88,13 @@
           el("div", { className: "mono num", text: usd(s.usd) }),
         ]),
       ));
-      const plan = summary.plan
-        ? el("div", { className: "muted spend-plan", text: "Codex plan: " + summary.plan.windows.map((w) => Math.round(w.usedPercent) + "% of the " + (w.minutes >= 1440 ? Math.round(w.minutes / 1440) + "-day" : Math.round(w.minutes / 60) + "-hour") + " limit used").join(", ") + " (" + day(summary.plan.at) + ")" })
-        : null;
+      const plans = (summary.plans || []).map((p) =>
+        el("div", { className: "muted spend-plan", text: "Plan of " + p.tool + ": " + p.windows.map((w) => Math.round(w.usedPercent) + "% of the " + (w.minutes >= 1440 ? Math.round(w.minutes / 1440) + "-day" : Math.round(w.minutes / 60) + "-hour") + " limit used").join(", ") + " (" + day(p.at) + ")" }),
+      );
       grid.appendChild(
         card(
           "Last " + summary.days + " days, by source",
-          sources.length === 0 ? [empty("No agent calls recorded yet.")] : [bars, plan],
+          sources.length === 0 ? [empty("No agent calls recorded yet.")] : [bars, ...plans],
           "List prices. " + (summary.sessions ? "Sessions are your own, from the logs of the tools on this machine." : "Your own sessions are left out of exported files."),
         ),
       );

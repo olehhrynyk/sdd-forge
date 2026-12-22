@@ -228,5 +228,5 @@ Made by the person on 2026-12-23:
 
 - **The basis is thin:** one large initiative and several very small ones. The first ranges are wide on purpose.
 - **Evolve has one comparable run on record.** Its first limits have a lot of room.
-- **Not tried with paid agents:** whether Claude Code still sends its last message when it is stopped with SIGTERM (what it had reported until then is counted either way), and how often it reports the state of the plan.
+- **Checked against the real Claude Code 2.1.327** on 2026-12-23, with four calls on Haiku for about 1.5 cents: the recorded tokens explain 100% of the reported price, a call that was cut off after 6.5 seconds was booked with what it had used, and a call over its limit ended with `error_max_budget_usd`. That one had a limit of $0.001 and used $0.008, because Claude Code only stops after the answer that takes it over. No complete run with paid agents was done.
 - **A list price is not a bill.** On a subscription it shows how fast the plan is used up.

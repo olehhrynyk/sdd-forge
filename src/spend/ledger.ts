@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { lockedAppendLineSync, resolveRepoStateDir } from "../factory/concurrency.ts";
-import type { TokenUsage, UsageBasis } from "../factory/types.ts";
+import { atomicWriteFileSync, lockedAppendLineSync, resolveRepoStateDir } from "../factory/concurrency.ts";
+import type { PlanLimit, TokenUsage, UsageBasis } from "../factory/types.ts";
 
 /**
  * One row for every agent call that costs money, from the Factory, `sdd fix`, `evolve` and everything else that starts an
@@ -91,6 +91,18 @@ export function readSpendFile<T>(rootDir: string, file: string): T[] {
 }
 
 export const readSpend = (rootDir: string): SpendRow[] => readSpendFile<SpendRow>(rootDir, "calls.jsonl");
+
+const CLAUDE_PLAN = "claude-plan.json";
+
+/** Only the latest report matters. */
+export function keepPlan(rootDir: string, plan: PlanLimit): void {
+  try {
+    atomicWriteFileSync(path.join(spendDir(rootDir), CLAUDE_PLAN), `${JSON.stringify(plan)}\n`);
+  } catch {
+    // Shown for convenience
+  }
+}
+export const readPlan = (rootDir: string): PlanLimit | undefined => readSpendFile<PlanLimit>(rootDir, CLAUDE_PLAN).at(-1);
 
 /** 131 measured calls and 50 whose cost is a guess, from runs in December 2026. Used until a repository has its own. */
 export const starterHistory = (): SpendRow[] => readJsonLines<SpendRow>(path.join(import.meta.dir, "starter-history.jsonl"));

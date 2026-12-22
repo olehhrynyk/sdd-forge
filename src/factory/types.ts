@@ -89,6 +89,13 @@ export interface TokenUsage {
  */
 export type UsageBasis = "reported" | "calculated" | "partial" | "guessed";
 
+/** How much of a subscription's limits is used, as the tool last reported it. */
+export interface PlanLimit {
+  tool: "claude-code" | "codex";
+  at: string;
+  windows: Array<{ minutes: number; usedPercent: number; resetsAt: string }>;
+}
+
 export interface WorkerResult {
   ok: boolean;
   summary: string;
@@ -104,6 +111,8 @@ export interface WorkerResult {
   stoppedAtLimit?: boolean;
   /** The person's subscription is nearly used up, in words for people. */
   planWarning?: string;
+  /** How much of the subscription is used, for tools that say so. */
+  plan?: PlanLimit;
   /** Distinguishes silent hang kills from hard wall-clock overruns (IMP-015) */
   timeoutKind?: "silence" | "wall";
   /** Milliseconds elapsed since last observed stdout/stderr/heartbeat activity before exit/kill (IMP-015) */
