@@ -167,6 +167,7 @@ bun run sync              # Sync task checkboxes from Spec Engine tasks.md back 
 bun run status            # Read-only observability view (pass `-- --dag` for opt-in Execution DAG MD+HTML)
 bun run docs              # Sync ADRs (.sdd/adr/ + context.yaml adr_ref backfill) & generate docs/SOLUTION-ARCHITECTURE.md
 bun run report            # Generate ADRs, Solution Architecture, & Markdown/HTML Delivery Reports (pass `-- --dag` for Execution DAG)
+bun src/cli.ts models     # Which tool, model and effort every role runs on, and which setting decided it (docs/guides/drivers-auth-and-budgets.md)
 bun run estimate          # Pre-flight token & USD cost estimate (--driver claude-cli|codex-cli|antigravity-cli|openhands --preset demo|prod)
 bun run factory doctor    # $0.00 CLI driver binary/flag & .mcp.json stdio handshake preflight (--strict, --json; opt-in --preflight on factory run)
 bun run factory board     # Inspect opt-in DeLM Shared Context Board (list [--all] | grep <q> | clear; configured via factory.context_board)

@@ -368,12 +368,13 @@
     },
     "model_policy": {
       "type": "object",
-      "description": "Which model each agent role runs on: an exact model, or a logical tier resolved per runtime adapter",
+      "description": "Which tool, model and effort each agent role runs on. `sdd models` shows the result",
       "properties": {
         "model": {
           "type": ["string", "object"],
-          "description": "Exact model for every role, or one per driver, e.g. { \"claude-cli\": \"opus\", \"codex-cli\": \"gpt-6.2-sol\" }"
+          "description": "For every role, or one per driver, e.g. { \"claude-cli\": \"opus\", \"codex-cli\": \"gpt-6.2-sol\" }. A short name (opus), an exact version (claude-opus-5-5), the newest one (latest:opus), or tool-default"
         },
+        "effort": { "type": ["string", "object"], "description": "For every role, or one per driver: low, medium, high, xhigh, max" },
         "pricing": {
           "type": "object",
           "description": "USD per 1M tokens for models SDD Forge has no price for, or your negotiated rates",
@@ -393,9 +394,10 @@
           "additionalProperties": {
             "type": "object",
             "properties": {
+              "driver": { "type": "string", "enum": ["claude-cli", "codex-cli", "antigravity-cli", "openhands", "mock", "in-session"] },
               "model": { "type": ["string", "object"] },
               "tier": { "type": "string", "enum": ["reasoning", "balanced", "fast", "panel"] },
-              "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "session"] }
+              "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "ultra", "session"] }
             }
           }
         }

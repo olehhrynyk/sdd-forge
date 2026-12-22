@@ -49,12 +49,6 @@ factory:
   max_fix_cycles: 3
   review_every_phase: true
   qa_mode: "agent-then-human"
-  role_drivers:
-    answerer: "codex-cli"
-    stage_reviewer: "codex-cli"
-    reviewer_standards: "codex-cli"
-    reviewer_spec: "codex-cli"
-    verifier: "codex-cli"
   vcs:
     provider: "local-git"
     base_branch: "feat/lviv-weather-forecast"
@@ -89,9 +83,18 @@ adapters:
     adapter_spec: "../../../adapters/spec-engines/openspec.yaml"
     emit_also: []
 
-# Models come from factory.preset. Anything set here wins over the preset:
-#   model: "opus"                                   one model for every role, or
-#   model: { claude-cli: "opus", codex-cli: "gpt-6.2-sol" }
-#   roles: { implementer: { model: "sonnet", effort: "medium" } }
+# Which tool, model and effort each role runs on. "sdd models" shows the result.
+#   model:   a short name (opus), an exact version (claude-opus-5-5), the newest one (latest:opus),
+#            or tool-default for the model set in the tool itself
+#   effort:  low, medium, high, xhigh, max
+# What is not set here comes from factory.preset. Examples:
+#   model: { claude-cli: "sonnet", codex-cli: "latest:sol" }          every role, per tool
+#   effort: "medium"                                                  every role
+#   roles: { spec_author: { model: "claude-opus-5-5", effort: "high" } }
 model_policy:
-  default_tier: "balanced"
+  roles:
+    answerer: { driver: "codex-cli" }
+    stage_reviewer: { driver: "codex-cli" }
+    reviewer_standards: { driver: "codex-cli" }
+    reviewer_spec: { driver: "codex-cli" }
+    verifier: { driver: "codex-cli" }

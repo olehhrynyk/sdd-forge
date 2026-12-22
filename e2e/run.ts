@@ -44,7 +44,7 @@ function save(results: Result[]): string {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const versions = Object.fromEntries((["claude", "codex"] as const).filter((cli) => Bun.which(cli)).map((cli) => [cli, run(cli, "--version")]));
   const commit = `${run("git", "rev-parse", "--short", "HEAD")}${run("git", "status", "--porcelain") ? " with uncommitted changes" : ""}`;
-  const models = { claude: settings.claudeModel() ?? "sonnet", codex: settings.codexModel() ?? "from the Codex configuration" };
+  const models = { claude: settings.claudeModel() ?? "sonnet", codex: settings.codexModel() ?? "gpt-6.2-sol" };
   fs.writeFileSync(file, `${JSON.stringify({ commit, versions, models, results }, null, 2)}\n`);
   return path.relative(process.cwd(), file);
 }

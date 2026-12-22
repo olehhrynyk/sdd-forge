@@ -28,7 +28,7 @@ SDD Forge invokes official, unmodified CLI tools or HTTP servers — **no OAuth 
 
 ---
 
-## 2. Cross-Vendor Role Routing (`role_drivers` & `verifier_fallback_driver`)
+## 2. Cross-Vendor Role Routing (`roles.<role>.driver` & `verifier_fallback_driver`)
 
 The highest-leverage quality upgrade in SDD Forge is **separation of powers**: author with one vendor, review and verify with another, and configure a fallback driver if Stage 6 hits sandbox network/socket limits (e.g., Codex Seatbelt blocking `localhost` binds or outbound HTTP API tests):
 
@@ -38,13 +38,14 @@ factory:
   driver: "claude-cli"                # Default authoring & implementation driver
   preset: "prod"                      # "demo" (fast/low effort/10m) | "prod" (reasoning/high effort/15m)
   review_every_phase: true            # Independent read-only audit after Stages 0-3 and each wave
-  role_drivers:
-    answerer: "codex-cli"             # Stage 1 agent-then-human Q&A
-    stage_reviewer: "codex-cli"       # Cross-vendor phase & wave reviewer
-    reviewer_standards: "codex-cli"   # Stage 5 Axis A (code/SQL/PII standards)
-    reviewer_spec: "antigravity-cli"  # Stage 5 Axis B (spec & REQ-* fidelity)
-    verifier: "codex-cli"             # Stage 6 runtime verification
   verifier_fallback_driver: "claude-cli" # Auto-retries Stage 6 once if sandbox blocks sockets/network
+model_policy:
+  roles:
+    answerer: { driver: "codex-cli" }             # Stage 1 agent-then-human Q&A
+    stage_reviewer: { driver: "codex-cli" }       # Cross-vendor phase & wave reviewer
+    reviewer_standards: { driver: "codex-cli" }   # Stage 5 Axis A (code/SQL/PII standards)
+    reviewer_spec: { driver: "antigravity-cli" }  # Stage 5 Axis B (spec & REQ-* fidelity)
+    verifier: { driver: "codex-cli" }             # Stage 6 runtime verification
 ```
 
 CLI overrides for a single run:
@@ -60,28 +61,57 @@ bun run factory run -- \
 
 ---
 
-## 3. Choosing Models
+## 3. Tool, Model and Effort per Role
 
-Without any setting, `factory.preset` decides: `demo` uses each vendor's balanced model at low effort, `prod` uses the stronger one for specs, plans and reviews. To choose yourself:
+`sdd models` shows what every role of a project runs on, and which setting decided it. It costs nothing:
 
-```yaml
-# .sdd/config.yaml
-model_policy:
-  model: "opus"                              # every role
-  # model:                                   # or one per CLI
-  #   claude-cli: "opus"
-  #   codex-cli: "gpt-6.2-sol"
-  roles:                                     # single roles win over the line above
-    implementer: { model: "sonnet", effort: "medium" }
-    reviewer_spec: { tier: "reasoning", effort: "high" }   # or a tier instead of an exact model
+```text
+  Role                Tool        Model                     Effort  Set by
+  spec_author         claude-cli  claude-opus-5-5           high    roles.spec_author.model; effort: roles.spec_author.effort
+  implementer         claude-cli  sonnet                    low     model_policy.model; effort: roles.implementer.effort
+  reviewer_spec       codex-cli   gpt-6.2-sol (latest:sol)  medium  model_policy.model; effort: model_policy.effort
 ```
 
-For one run: `--model opus`, or per role `--model implementer=opus,reviewer_spec=gpt-6.2-sol`. This works for `factory run`, `fix` and `estimate`.
+Each project sets this in its own `.sdd/config.yaml`. Set defaults, then only what differs:
 
-**What wins**, from strongest to weakest: `--model`; the CLI's environment variable (`SDD_CLAUDE_MODEL`, `SDD_CODEX_MODEL`, `SDD_ANTIGRAVITY_MODEL`, `SDD_OPENHANDS_MODEL`); the role's `model`; `model_policy.model`; then the tier. For tier and effort: `--preset` on the command line; the role's own settings; `factory.preset`.
+```yaml
+model_policy:
+  model: { claude-cli: "sonnet", codex-cli: "latest:sol" }   # every role, per tool; or one name for all
+  effort: "medium"                                           # every role; or one per tool
+  roles:
+    spec_author:   { model: "claude-opus-5-5", effort: "high" }
+    implementer:   { effort: "low" }
+    reviewer_spec: { driver: "codex-cli" }                   # which tool runs this role
+```
 
-- **A model from another vendor is skipped.** `model: "opus"` does not reach a reviewer that runs on Codex; it keeps its default. Names SDD Forge does not recognise, such as those of a gateway, are passed on as they are.
-- **Codex and Antigravity use the model from their own settings** unless you choose one here. Estimates and reports then name the tier's usual model, which may not be the one that ran.
+Run `sdd compile` afterwards, so the instructions for agents name the same models.
+
+**The version is part of the model's name:**
+
+| You write | You get |
+|---|---|
+| `opus` | The version the tool itself stands for with that name. It can change when the tool is updated |
+| `claude-opus-5-5` | Exactly this version |
+| `latest:opus` | The newest version you have access to, looked up once a day. For Claude this takes about ten seconds and a cent; `sdd models --refresh` asks again |
+| `tool-default` | Whatever is set in the tool on this machine (for Codex `~/.codex/config.toml`). Can differ from colleague to colleague |
+
+Families for `latest:`: `opus`, `sonnet`, `haiku`, `fable` (Claude); `astra`, `sol`, `terra`, `luna` (Codex); `neon`, `carbon`, `helium`, `hydrogen` (Antigravity). OpenHands needs an exact name.
+
+**Effort** is `low`, `medium`, `high`, `xhigh` or `max` (not for Antigravity); Codex also knows `ultra`. `session` leaves it to the tool. OpenHands has no such setting.
+
+**For one run:** `--model opus`, `--model codex-cli=latest:astra`, `--model implementer=opus,reviewer_spec=gpt-6.2-sol`, and the same with `--effort`. This works for `factory run`, `fix`, `estimate` and `models`.
+
+**What wins**, from strongest to weakest:
+
+- **Tool:** the driver flags of a run, `roles.<role>.driver`, `factory.role_drivers` (the older place, still read), `factory.driver`. The critic runs where the reviewers do unless it has a tool of its own.
+- **Model:** `--model`; the tool's environment variable (`SDD_CLAUDE_MODEL`, `SDD_CODEX_MODEL`, `SDD_ANTIGRAVITY_MODEL`, `SDD_OPENHANDS_MODEL`); `roles.<role>.model`; `model_policy.model`; then `factory.preset`.
+- **Effort:** `--effort`; `--preset`; `roles.<role>.effort`; `model_policy.effort`; then `factory.preset`.
+
+`factory.preset` is the starting point when nothing is set: `demo` uses each vendor's balanced model at low effort, `prod` the stronger one for specs, plans and reviews.
+
+- **Mistakes stop a run before it costs anything:** an unknown role or effort, a misspelled model, or a model for a role whose tool cannot run it.
+- **One name for all roles skips tools of other vendors.** `model: "opus"` does not reach a reviewer that runs on Codex; it keeps its default. Names SDD Forge does not recognise, such as those of a gateway, are passed on as they are.
+- **What is shown is what runs.** Every tool is told its model and effort. Claude also reports the exact version, which then appears in the run's output.
 - **Prices** are the vendors' list prices of 2026-12-22. When a CLI reports its own cost, that is used instead. If the estimate says `Price unknown`, or you have negotiated rates, add them:
 
 ```yaml

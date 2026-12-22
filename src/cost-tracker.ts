@@ -129,6 +129,7 @@ export function calculateCostUsd(
 export function normalizeUsage(
   model: string,
   raw: {
+    model?: string;
     inputTokens?: number;
     outputTokens?: number;
     cacheReadTokens?: number;
@@ -147,6 +148,7 @@ export function normalizeUsage(
     costUsd: raw.costUsd,
   });
   return {
+    ...(raw.model ? { model: raw.model } : {}),
     inputTokens,
     outputTokens,
     cacheReadTokens,
@@ -216,9 +218,12 @@ export function parseCliUsageFromJson(
           : typeof parsed.cost_usd === "number"
             ? parsed.cost_usd
             : undefined;
+      // Claude Code also uses a small model for side tasks; the one that wrote most did the work
+      const ran = Object.entries((parsed.modelUsage ?? {}) as Record<string, { outputTokens?: number }>).sort(([, a], [, b]) => (b.outputTokens ?? 0) - (a.outputTokens ?? 0))[0]?.[0];
       return {
         text,
         usage: normalizeUsage(model, {
+          model: ran,
           inputTokens,
           outputTokens,
           cacheReadTokens,
@@ -276,6 +281,7 @@ export interface StageCostEstimate {
   stage: string;
   role: string;
   model: string;
+  effort?: string;
   /** True when we have no price for `model` and used one from the same family. */
   priceGuessed?: boolean;
   estInputTokens: number;
@@ -507,12 +513,12 @@ export function estimateRemainingRunCost(
   const pushStep = (stage: string, role: string, inMul: number, outTok: number, calls = 1) => {
     const roleDriver = resolveRoleDriver(project, role, driverId, run.roleDrivers);
     const paid = isPaid(roleDriver);
-    const model = paid ? resolveRoleModel(project, role, roleDriver, run).model : roleDriver;
+    const { model, effort } = paid ? resolveRoleModel(project, role, roleDriver, run) : { model: roleDriver, effort: undefined };
     const estimate = paid
       ? estimateAgentCalls(model, basePromptTokens * inMul, outTok, calls)
       : { estInputTokens: 0, estCacheReadTokens: 0, estOutputTokens: 0, estCostUsd: 0 };
     const priceGuessed = paid && !lookupModelPricing(model).known;
-    steps.push({ stage, role, model, ...(priceGuessed ? { priceGuessed } : {}), ...estimate });
+    steps.push({ stage, role, model, ...(effort ? { effort } : {}), ...(priceGuessed ? { priceGuessed } : {}), ...estimate });
   };
 
   if (stageIdx <= STAGE_ORDER.indexOf("discovery") && project.context.checks?.explainer?.status !== "pass") {
@@ -598,7 +604,7 @@ export function formatCostEstimateSummary(est: CommandCostEstimate, projectId: s
     lines.push(`Planned Steps (${est.steps.length}):`);
     for (const s of est.steps) {
       const tok = (s.estInputTokens + s.estCacheReadTokens + s.estOutputTokens).toLocaleString("en-US");
-      lines.push(`  - ${s.stage.padEnd(34)} | ${s.role.padEnd(18)} | ${s.model.padEnd(18)} | ~${tok.padStart(7)} tok | ${fmtUsd(s.estCostUsd)}`);
+      lines.push(`  - ${s.stage.padEnd(34)} | ${s.role.padEnd(18)} | ${(s.effort ? `${s.model} (${s.effort})` : s.model).padEnd(25)} | ~${tok.padStart(7)} tok | ${fmtUsd(s.estCostUsd)}`);
     }
   }
   const guessed = [...new Set(est.steps.filter((s) => s.priceGuessed).map((s) => s.model))];

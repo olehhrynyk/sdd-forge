@@ -40,7 +40,7 @@ GitLab uses the same steps with `glab`, but has only been tested with a stand-in
 | Continue a fix that stopped | `sdd fix --id DATA-42` |
 | See open fixes | `sdd fix` |
 | Start from your feature branch instead of the main branch | `--base my-branch` |
-| Pick the model or the CLI for this one | `--model opus`, `--driver codex-cli` ([more](drivers-auth-and-budgets.md#3-choosing-models)) |
+| Pick the model or the CLI for this one | `--model opus`, `--driver codex-cli` ([more](drivers-auth-and-budgets.md#3-tool-model-and-effort-per-role)) |
 | Leave out the ticket | `sdd fix "Wrong label on the export button"`; the id is made from the text |
 
 ## Doing it yourself, or in the session you are in

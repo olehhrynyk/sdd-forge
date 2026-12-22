@@ -144,15 +144,16 @@ factory:
   preset: "prod"                 # demo (fast/low effort) | prod (reasoning/high effort)
   review_every_phase: true
   qa_mode: "agent-then-human"
-  role_drivers:
-    stage_reviewer: "codex-cli"
-    reviewer_standards: "codex-cli"
-    reviewer_spec: "antigravity-cli"
-    verifier: "codex-cli"
   vcs:
     provider: "github"           # local-git (default) | github | gitlab | disabled
     transport: "cli"             # cli | mcp
     base_branch: "main"
+model_policy:                    # tool, model and effort per role: drivers-auth-and-budgets.md, section 3
+  roles:
+    stage_reviewer: { driver: "codex-cli" }
+    reviewer_standards: { driver: "codex-cli" }
+    reviewer_spec: { driver: "antigravity-cli" }
+    verifier: { driver: "codex-cli" }
 ```
 
 ---

@@ -21,7 +21,7 @@ const failed = (result: Result) => result.checks.filter((c) => !c.ok).map((c) =>
 describe("End-to-end scenarios", () => {
   test("pass when the agents do their job, without calling a real one", async () => {
     const ran = await runAll("scripted");
-    expect(Object.values(ran).map((r) => [r.name, r.status, failed(r)])).toEqual(SCENARIOS.map((s) => [s.name, "passed", []]));
+    expect(Object.values(ran).map((r) => [r.name, r.status, r.checks.filter((c) => !c.ok)])).toEqual(SCENARIOS.map((s) => [s.name, "passed", []]));
     expect(Object.values(ran).flatMap((r) => r.calls).filter((c) => c.by === "real" || c.usd > 0)).toEqual([]);
   }, 60_000);
 
