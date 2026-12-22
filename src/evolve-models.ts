@@ -31,7 +31,7 @@ const DEFAULTS: Partial<Record<FactoryDriverId, ModelSetting>> = {
 /** Deep reasoning over the whole codebase takes far longer than a Factory step. */
 const DEFAULT_TIMEOUT_MINUTES = 30;
 
-const MODEL_ENV: Partial<Record<FactoryDriverId, string[]>> = {
+export const MODEL_ENV: Partial<Record<FactoryDriverId, string[]>> = {
   "claude-cli": ["SDD_CLAUDE_MODEL"],
   "codex-cli": ["SDD_CODEX_MODEL"],
   "antigravity-cli": ["SDD_ANTIGRAVITY_MODEL"],

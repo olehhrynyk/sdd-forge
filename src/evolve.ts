@@ -32,7 +32,7 @@ import {
   uncommittedFiles,
   withIdeaLock,
 } from "./evolve-branches.ts";
-import { describeEvolveModel, type EvolveModel, type EvolveSettings, loadEvolveSettings, resolveEvolveModel } from "./evolve-models.ts";
+import { describeEvolveModel, type EvolveModel, type EvolveSettings, loadEvolveSettings, MODEL_ENV, resolveEvolveModel } from "./evolve-models.ts";
 import { listInboxItems } from "./evolve-inbox.ts";
 import { createDriver, type MockWorkerHandler } from "./factory/drivers/index.ts";
 import { evaluateIncidentRecurrence, readIncidents } from "./factory/incidents.ts";
@@ -1648,7 +1648,10 @@ async function implementAndCheck(
     resolveVerificationProfileCommand(summary.verificationProfile) ??
     ["bash", "-lc", "bun run check:all && bun run secrets:check"];
   const verify = () => {
-    const proc = Bun.spawnSync(verifyCmd, { cwd, stdout: "pipe", stderr: "pipe" });
+    // The person's choice of model is for the agents; the test suite expects the defaults
+    const env = { ...process.env };
+    for (const name of Object.values(MODEL_ENV).flat()) delete env[name];
+    const proc = Bun.spawnSync(verifyCmd, { cwd, env, stdout: "pipe", stderr: "pipe" });
     return { ok: proc.exitCode === 0, output: `${proc.stdout}\n${proc.stderr}`.trim().slice(-1500) };
   };
   const baselineEvalCount = countEvalCases(cwd);

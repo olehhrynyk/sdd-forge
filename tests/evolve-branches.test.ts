@@ -289,6 +289,20 @@ describe("evolve apply: continues on the idea's branch", () => {
     git(["worktree", "remove", "--force", folder], dir);
   });
 
+  test("the model chosen in the environment does not reach the checks", async () => {
+    const dir = makeRepo();
+    const idea = (await scout(dir, ["alpha"])).winners[0];
+    const before = process.env.SDD_CLAUDE_MODEL;
+    process.env.SDD_CLAUDE_MODEL = "claude-haiku-5-5";
+    try {
+      const res = await apply(dir, idea.id, writes({ "src/a.ts": "" }), { verificationCommand: ["sh", "-c", "test -z \"$SDD_CLAUDE_MODEL\""] });
+      expect(res.ok).toBe(true);
+    } finally {
+      if (before === undefined) delete process.env.SDD_CLAUDE_MODEL;
+      else process.env.SDD_CLAUDE_MODEL = before;
+    }
+  });
+
   test("an implementer that changes nothing has not implemented it", async () => {
     const dir = makeRepo();
     const idea = (await scout(dir, ["alpha"])).winners[0];
