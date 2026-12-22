@@ -1,0 +1,180 @@
+timestamp	source	run_id	action	kind	role	driver	model	verdict	seconds	input_tokens	cache_read_tokens	output_tokens	cost_usd	cost_not_explained_by_tokens_usd	usage
+2026-12-14T20:28:06	weather	factory-1797280067346	RUN_STAGE(discovery)	author	explainer	claude-cli	sonnet	PASS	18	10	115197	2297	0.1449	0.1103	measured
+2026-12-14T20:29:14	weather	factory-1797280067346	PHASE_REVIEW(discovery)	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	68	252	0	702	0.0112	0.0000	prompt length only
+2026-12-14T20:29:46	weather	factory-1797280067346	PHASE_FIX(discovery,cycle=1/3)	repair	explainer	claude-cli	sonnet	PASS	31	10	169429	4461	0.1871	0.1255	measured
+2026-12-14T20:30:35	weather	factory-1797280067346	PHASE_REVIEW(discovery)	review	stage_reviewer	codex-cli	gpt-5.4	PASS	49	252	0	389	0.0065	0.0000	prompt length only
+2026-12-14T20:31:04	weather	factory-1797280067346	RUN_STAGE(requirements:questions)	author	interviewer	claude-cli	sonnet	PASS	29	10	166277	4174	0.1825	0.1241	measured
+2026-12-14T20:33:44	weather	factory-1797280067346	RUN_ANSWERER(15)	author	answerer	codex-cli	gpt-5.4	PASS	160	524	0	273	0.0054	0.0000	prompt length only
+2026-12-14T20:34:35	weather	factory-1797280067346	PHASE_REVIEW(requirements)	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	52	253	0	391	0.0065	0.0000	prompt length only
+2026-12-14T20:34:51	weather	factory-1797280067346	PHASE_FIX(requirements,cycle=1/3)	repair	interviewer	claude-cli	sonnet	PASS	15	10	150042	1833	0.1283	0.0949	measured
+2026-12-14T20:35:57	weather	factory-1797280067346	PHASE_REVIEW(requirements)	review	stage_reviewer	codex-cli	gpt-5.4	PASS	66	253	0	304	0.0052	0.0000	prompt length only
+2026-12-14T20:37:07	weather	factory-1797280067346	RUN_STAGE(specification)	author	spec_author	claude-cli	sonnet	PASS	71	28	754159	9910	0.3975	0.2230	measured
+2026-12-14T20:38:18	weather	factory-1797280067346	PHASE_REVIEW(specification)	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	70	254	0	523	0.0085	0.0000	prompt length only
+2026-12-14T20:38:32	weather	factory-1797280067346	PHASE_FIX(specification,cycle=1/3)	repair	spec_author	claude-cli	sonnet	PASS	14	6	79664	1747	0.1191	0.0937	measured
+2026-12-14T20:39:26	weather	factory-1797280067346	PHASE_REVIEW(specification)	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	53	254	0	527	0.0085	0.0000	prompt length only
+2026-12-14T20:39:44	weather	factory-1797280067346	PHASE_FIX(specification,cycle=2/3)	repair	spec_author	claude-cli	sonnet	PASS	18	6	83285	2740	0.1484	0.1126	measured
+2026-12-14T20:40:53	weather	factory-1797280067346	PHASE_REVIEW(specification)	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	69	254	0	418	0.0069	0.0000	prompt length only
+2026-12-14T20:41:11	weather	factory-1797280067346	PHASE_FIX(specification,cycle=3/3)	repair	spec_author	claude-cli	sonnet	PASS	17	8	123875	2274	0.1491	0.1140	measured
+2026-12-14T20:42:26	weather	factory-1797280067346	PHASE_REVIEW(specification)	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	75	254	0	554	0.0089	0.0000	prompt length only
+2026-12-14T20:44:34	weather	factory-1797280998245	PHASE_REVIEW(specification)	review	stage_reviewer	codex-cli	gpt-5.4	PASS	76	254	0	347	0.0058	0.0000	prompt length only
+2026-12-14T20:45:16	weather	factory-1797280998245	RUN_STAGE(planning)	author	planner	claude-cli	sonnet	PASS	42	24	589642	5741	0.3380	0.2216	measured
+2026-12-14T20:46:23	weather	factory-1797280998245	PHASE_REVIEW(planning)	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	67	251	0	673	0.0107	0.0000	prompt length only
+2026-12-14T20:46:48	weather	factory-1797280998245	PHASE_FIX(planning,cycle=1/3)	repair	planner	claude-cli	sonnet	PASS	25	14	241084	3143	0.1673	0.1117	measured
+2026-12-14T20:47:47	weather	factory-1797280998245	PHASE_REVIEW(planning)	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	58	251	0	539	0.0087	0.0000	prompt length only
+2026-12-14T20:48:16	weather	factory-1797280998245	PHASE_FIX(planning,cycle=2/3)	repair	planner	claude-cli	sonnet	PASS	29	12	200587	4116	0.1834	0.1221	measured
+2026-12-14T20:49:33	weather	factory-1797280998245	PHASE_REVIEW(planning)	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	77	251	0	501	0.0081	0.0000	prompt length only
+2026-12-14T20:49:55	weather	factory-1797280998245	PHASE_FIX(planning,cycle=3/3)	repair	planner	claude-cli	sonnet	PASS	22	10	163108	2986	0.1681	0.1219	measured
+2026-12-14T20:50:56	weather	factory-1797280998245	PHASE_REVIEW(planning)	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	60	251	0	514	0.0083	0.0000	prompt length only
+2026-12-14T20:53:27	weather	factory-1797281539590	PHASE_REVIEW(planning)	review	stage_reviewer	codex-cli	gpt-5.4	PASS	67	251	0	247	0.0043	0.0000	prompt length only
+2026-12-14T20:53:51	weather	factory-1797281539590	WAVE_1_TASK	implement	implementer	claude-cli	sonnet	PASS	23	12	195352	2724	0.1617	0.1149	measured
+2026-12-14T20:55:06	weather	factory-1797281539590	WAVE_1_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	76	253	0	386	0.0064	0.0000	prompt length only
+2026-12-14T20:55:17	weather	factory-1797281539590	WAVE_1_FIX(1/3)	repair	implementer	claude-cli	sonnet	PASS	11	8	113851	983	0.1105	0.0892	measured
+2026-12-14T20:56:23	weather	factory-1797281539590	WAVE_1_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	PASS	66	253	0	239	0.0042	0.0000	prompt length only
+2026-12-14T20:57:15	weather	factory-1797281539590	WAVE_2_TASK	implement	implementer	claude-cli	sonnet	PASS	40	12	213574	4930	0.2123	0.1416	measured
+2026-12-14T20:57:16	weather	factory-1797281539590	WAVE_2_TASK	implement	implementer	claude-cli	sonnet	PASS	51	12	206575	7511	0.2473	0.1515	measured
+2026-12-14T20:58:49	weather	factory-1797281539590	WAVE_2_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	PASS	93	256	0	361	0.0061	0.0000	prompt length only
+2026-12-14T20:59:33	weather	factory-1797281539590	WAVE_3_TASK	implement	implementer	claude-cli	sonnet	PASS	43	14	264909	5818	0.2504	0.1657	measured
+2026-12-14T21:00:23	weather	factory-1797281539590	WAVE_3_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	50	240	0	375	0.0062	0.0000	prompt length only
+2026-12-14T21:00:44	weather	factory-1797281539590	WAVE_3_FIX(1/3)	repair	implementer	claude-cli	sonnet	PASS	22	10	152783	2185	0.1411	0.1039	measured
+2026-12-14T21:01:21	weather	factory-1797281539590	WAVE_3_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	37	240	0	384	0.0064	0.0000	prompt length only
+2026-12-14T21:01:38	weather	factory-1797281539590	WAVE_3_FIX(2/3)	repair	implementer	claude-cli	sonnet	PASS	16	10	150525	1836	0.1324	0.0990	measured
+2026-12-14T21:02:26	weather	factory-1797281539590	WAVE_3_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	PASS	48	240	0	292	0.0050	0.0000	prompt length only
+2026-12-14T21:05:22	weather	factory-1797281539590	WAVE_4_TASK	implement	implementer	claude-cli	sonnet	PASS	42	10	161735	5388	0.1943	0.1242	measured
+2026-12-14T21:05:22	weather	factory-1797281539590	WAVE_4_TASK	implement	implementer	claude-cli	sonnet	PASS	175	20	443343	7798	0.3216	0.1993	measured
+2026-12-14T21:07:02	weather	factory-1797281539590	WAVE_4_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	100	283	0	790	0.0126	0.0000	prompt length only
+2026-12-14T21:07:26	weather	factory-1797281539590	WAVE_4_FIX(1/3)	repair	implementer	claude-cli	sonnet	PASS	24	8	120347	3139	0.1669	0.1235	measured
+2026-12-14T21:08:38	weather	factory-1797281539590	WAVE_4_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	72	283	0	408	0.0068	0.0000	prompt length only
+2026-12-14T21:09:02	weather	factory-1797281539590	WAVE_4_FIX(2/3)	repair	implementer	claude-cli	sonnet	PASS	24	10	159589	2681	0.1540	0.1113	measured
+2026-12-14T21:10:10	weather	factory-1797281539590	WAVE_4_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	68	283	0	437	0.0073	0.0000	prompt length only
+2026-12-14T21:10:29	weather	factory-1797281539590	WAVE_4_FIX(3/3)	repair	implementer	claude-cli	sonnet	PASS	19	10	155485	2230	0.1429	0.1050	measured
+2026-12-14T21:11:56	weather	factory-1797281539590	WAVE_4_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	87	283	0	441	0.0073	0.0000	prompt length only
+2026-12-14T21:14:18	weather	factory-1797282813461	WAVE_5_TASK	implement	implementer	claude-cli	sonnet	PASS	44	12	219897	5182	0.2266	0.1528	measured
+2026-12-14T21:15:42	weather	factory-1797282813461	WAVE_5_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	84	242	0	473	0.0077	0.0000	prompt length only
+2026-12-14T21:16:24	weather	factory-1797282813461	WAVE_5_FIX(1/3)	repair	implementer	claude-cli	sonnet	PASS	42	18	320158	4937	0.2086	0.1272	measured
+2026-12-14T21:17:49	weather	factory-1797282813461	WAVE_5_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	84	242	0	425	0.0070	0.0000	prompt length only
+2026-12-14T21:18:13	weather	factory-1797282813461	WAVE_5_FIX(2/3)	repair	implementer	claude-cli	sonnet	PASS	24	12	188297	2556	0.1450	0.1006	measured
+2026-12-14T21:19:25	weather	factory-1797282813461	WAVE_5_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	72	242	0	431	0.0071	0.0000	prompt length only
+2026-12-14T21:19:56	weather	factory-1797282813461	WAVE_5_FIX(3/3)	repair	implementer	claude-cli	sonnet	PASS	31	12	195407	3806	0.1797	0.1221	measured
+2026-12-14T21:20:44	weather	factory-1797282813461	WAVE_5_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	48	242	0	414	0.0068	0.0000	prompt length only
+2026-12-14T21:24:32	weather	factory-1797283398995	WAVE_6_TASK	implement	implementer	claude-cli	sonnet	PASS	73	24	509925	9432	0.3197	0.1743	measured
+2026-12-14T21:25:38	weather	factory-1797283398995	WAVE_6_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	65	250	0	472	0.0077	0.0000	prompt length only
+2026-12-14T21:26:47	weather	factory-1797283398995	WAVE_6_FIX(1/3)	repair	implementer	claude-cli	sonnet	PASS	70	28	638670	8021	0.3221	0.1780	measured
+2026-12-14T21:27:58	weather	factory-1797283398995	WAVE_6_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	71	250	0	457	0.0075	0.0000	prompt length only
+2026-12-14T21:28:15	weather	factory-1797283398995	WAVE_6_FIX(2/3)	repair	implementer	claude-cli	sonnet	PASS	17	8	113873	1709	0.1238	0.0953	measured
+2026-12-14T21:29:17	weather	factory-1797283398995	WAVE_6_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	62	250	0	348	0.0058	0.0000	prompt length only
+2026-12-14T21:29:35	weather	factory-1797283398995	WAVE_6_FIX(3/3)	repair	implementer	claude-cli	sonnet	PASS	18	8	122183	1962	0.1472	0.1153	measured
+2026-12-14T21:30:30	weather	factory-1797283398995	WAVE_6_REVIEW	review	stage_reviewer	codex-cli	gpt-5.4	FAIL	55	250	0	473	0.0077	0.0000	prompt length only
+2026-12-14T21:34:07	weather	factory-1797283913960	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	codex-cli	gpt-5.4	FAIL	133	274	0	641	0.0103	0.0000	prompt length only
+2026-12-14T21:34:07	weather	factory-1797283913960	REVIEW_SPEC(cycle=1)	review	reviewer_spec	codex-cli	gpt-5.4	FAIL	131	269	0	814	0.0129	0.0000	prompt length only
+2026-12-14T21:35:18	weather	factory-1797283913960	FIX_CYCLE(1/3)	repair	implementer	claude-cli	sonnet	PASS	71	18	415017	10325	0.3378	0.1930	measured
+2026-12-14T21:36:55	weather	factory-1797283913960	REVIEW_STANDARDS(cycle=2)	review	reviewer_standards	codex-cli	gpt-5.4	FAIL	69	284	0	568	0.0092	0.0000	prompt length only
+2026-12-14T21:36:55	weather	factory-1797283913960	REVIEW_SPEC(cycle=2)	review	reviewer_spec	codex-cli	gpt-5.4	FAIL	97	279	0	448	0.0074	0.0000	prompt length only
+2026-12-14T21:37:55	weather	factory-1797283913960	FIX_CYCLE(2/3)	repair	implementer	claude-cli	sonnet	PASS	60	20	506157	6874	0.3301	0.2107	measured
+2026-12-14T21:39:11	weather	factory-1797283913960	REVIEW_STANDARDS(cycle=3)	review	reviewer_standards	codex-cli	gpt-5.4	FAIL	75	284	0	395	0.0066	0.0000	prompt length only
+2026-12-14T21:39:11	weather	factory-1797283913960	REVIEW_SPEC(cycle=3)	review	reviewer_spec	codex-cli	gpt-5.4	PASS	72	279	0	302	0.0052	0.0000	prompt length only
+2026-12-14T21:39:30	weather	factory-1797283913960	FIX_CYCLE(3/3)	repair	implementer	claude-cli	sonnet	PASS	19	10	156365	1992	0.1421	0.1065	measured
+2026-12-14T21:40:51	weather	factory-1797283913960	REVIEW_STANDARDS(cycle=4)	review	reviewer_standards	codex-cli	gpt-5.4	PASS	81	284	0	325	0.0056	0.0000	prompt length only
+2026-12-14T21:40:51	weather	factory-1797283913960	REVIEW_SPEC(cycle=4)	review	reviewer_spec	codex-cli	gpt-5.4	PASS	62	279	0	267	0.0047	0.0000	prompt length only
+2026-12-14T21:42:21	weather	factory-1797283913960	RUN_STAGE(runtime_verify)	verify	verifier	codex-cli	gpt-5.4	FAIL	90	271	0	514	0.0084	0.0000	prompt length only
+2026-12-14T21:43:05	weather	factory-1797284558669	RUN_STAGE(runtime_verify)	verify	verifier	claude-cli	sonnet	PASS	26	14	216795	1757	0.1346	0.0953	measured
+2026-12-11T18:24:35	other	factory-1797013374729	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	codex-cli	gpt-5.4	FAIL	95	274	0	696	0.0111	0.0000	prompt length only
+2026-12-11T18:24:35	other	factory-1797013374729	REVIEW_SPEC(cycle=1)	review	reviewer_spec	codex-cli	gpt-5.4	FAIL	100	269	0	520	0.0085	0.0000	prompt length only
+2026-12-11T18:25:35	other	factory-1797013374729	FIX_CYCLE(1/3)	repair	implementer	claude-cli	sonnet	PASS	59	22	511679	8517	0.2875	0.1511	measured
+2026-12-11T18:26:38	other	factory-1797013374729	REVIEW_STANDARDS(cycle=2)	review	reviewer_standards	codex-cli	gpt-5.4	FAIL	63	284	0	313	0.0054	0.0000	prompt length only
+2026-12-11T18:26:38	other	factory-1797013374729	REVIEW_SPEC(cycle=2)	review	reviewer_spec	codex-cli	gpt-5.4	PASS	54	279	0	256	0.0045	0.0000	prompt length only
+2026-12-11T18:26:55	other	factory-1797013374729	FIX_CYCLE(2/3)	repair	implementer	claude-cli	sonnet	PASS	17	8	115735	1913	0.1186	0.0879	measured
+2026-12-11T18:28:06	other	factory-1797013374729	REVIEW_STANDARDS(cycle=3)	review	reviewer_standards	codex-cli	gpt-5.4	PASS	71	284	0	270	0.0048	0.0000	prompt length only
+2026-12-11T18:28:06	other	factory-1797013374729	REVIEW_SPEC(cycle=3)	review	reviewer_spec	codex-cli	gpt-5.4	PASS	68	279	0	248	0.0044	0.0000	prompt length only
+2026-12-11T18:29:28	other	factory-1797013374729	RUN_STAGE(runtime_verify)	verify	verifier	codex-cli	gpt-5.4	PASS	81	271	0	303	0.0052	0.0000	prompt length only
+2026-12-22T15:00:18	other	factory-data-42-1797951528615	WAVE_1_TASK	implement	implementer	codex-cli	gpt-6.2-sol	PASS	89	20831	412693	3863	0.1216	0.0000	measured
+2026-12-22T15:00:33	other	factory-data-42-1797951528615	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	claude-cli	sonnet	PASS	15	8	160860	1241	0.1254	0.0969	measured
+2026-12-22T15:00:33	other	factory-data-42-1797951528615	REVIEW_SPEC(cycle=1)	review	reviewer_spec	claude-cli	sonnet	PASS	11	4	68865	826	0.0950	0.0798	measured
+2026-12-22T15:00:49	other	factory-data-42-1797951528615	RUN_STAGE(runtime_verify)	verify	verifier	claude-cli	sonnet	PASS	16	10	208254	1287	0.1259	0.0922	measured
+2026-12-22T15:03:57	other	factory-data-42-1797951771506	WAVE_1_TASK	implement	implementer	codex-cli	gpt-6.2-sol	PASS	65	16024	266849	2687	0.0856	0.0000	measured
+2026-12-22T15:04:15	other	factory-data-42-1797951771506	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	claude-cli	sonnet	PASS	17	6	112838	1254	0.1154	0.0916	measured
+2026-12-22T15:04:15	other	factory-data-42-1797951771506	REVIEW_SPEC(cycle=1)	review	reviewer_spec	claude-cli	sonnet	PASS	16	6	112858	1347	0.1184	0.0936	measured
+2026-12-22T15:04:34	other	factory-data-42-1797951771506	RUN_STAGE(runtime_verify)	verify	verifier	claude-cli	sonnet	PASS	20	10	208925	1590	0.1308	0.0940	measured
+2026-12-22T16:45:12	other	factory-data-42-1797957893734	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	claude-cli	sonnet	FAIL	12	6	89675	977	0.2019	0.1832	measured
+2026-12-22T16:45:12	other	factory-data-42-1797957893734	REVIEW_SPEC(cycle=1)	review	reviewer_spec	claude-cli	sonnet	FAIL	17	6	115050	1428	0.1126	0.0868	measured
+2026-12-22T16:45:56	other	factory-data-42-1797957893734	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	codex-cli	gpt-6.2-sol	FAIL	61	16295	160334	2591	0.0745	0.0000	measured
+2026-12-22T16:45:56	other	factory-data-42-1797957893734	REVIEW_SPEC(cycle=1)	review	reviewer_spec	codex-cli	gpt-6.2-sol	PASS	51	15791	154901	2150	0.0686	0.0000	measured
+2026-12-22T16:46:12	other	factory-data-42-1797957893734	FIX_CYCLE(1/3)	repair	implementer	claude-cli	sonnet	PASS	16	6	112377	1620	0.1231	0.0957	measured
+2026-12-22T16:46:23	other	factory-data-42-1797957893734	FIX_CYCLE(1/3)	repair	implementer	codex-cli	gpt-6.2-sol	PASS	71	17124	271436	2977	0.0912	0.0000	measured
+2026-12-22T16:46:37	other	factory-data-42-1797957893734	REVIEW_STANDARDS(cycle=2)	review	reviewer_standards	claude-cli	sonnet	PASS	14	6	113992	768	0.1020	0.0829	measured
+2026-12-22T16:46:37	other	factory-data-42-1797957893734	REVIEW_SPEC(cycle=2)	review	reviewer_spec	claude-cli	sonnet	PASS	13	6	116244	1091	0.1118	0.0893	measured
+2026-12-22T16:46:59	other	factory-data-42-1797957893734	REVIEW_STANDARDS(cycle=2)	review	reviewer_standards	codex-cli	gpt-6.2-sol	FAIL	30	8259	81307	1134	0.0360	0.0000	measured
+2026-12-22T16:46:59	other	factory-data-42-1797957893734	REVIEW_SPEC(cycle=2)	review	reviewer_spec	codex-cli	gpt-6.2-sol	PASS	47	13945	131989	2043	0.0615	0.0000	measured
+2026-12-22T16:47:06	other	factory-data-42-1797957893734	RUN_STAGE(runtime_verify)	verify	verifier	claude-cli	sonnet	PASS	29	10	208559	1686	0.1314	0.0936	measured
+2026-12-22T16:47:16	other	factory-data-42-1797957893734	FIX_CYCLE(2/3)	repair	implementer	claude-cli	sonnet	PASS	16	10	206982	1048	0.1215	0.0903	measured
+2026-12-22T16:48:02	other	factory-data-42-1797957893734	REVIEW_STANDARDS(cycle=3)	review	reviewer_standards	codex-cli	gpt-6.2-sol	FAIL	29	12106	88797	1138	0.0445	0.0000	measured
+2026-12-22T16:48:02	other	factory-data-42-1797957893734	REVIEW_SPEC(cycle=3)	review	reviewer_spec	codex-cli	gpt-6.2-sol	PASS	46	12025	168438	1991	0.0608	0.0000	measured
+2026-12-22T16:48:16	other	factory-data-42-1797957893734	FIX_CYCLE(3/3)	repair	implementer	claude-cli	sonnet	PASS	13	10	161532	995	0.1144	0.0882	measured
+2026-12-22T16:48:46	other	factory-data-42-1797957893734	REVIEW_STANDARDS(cycle=4)	review	reviewer_standards	codex-cli	gpt-6.2-sol	FAIL	31	9129	83013	1137	0.0379	0.0000	measured
+2026-12-22T16:48:46	other	factory-data-42-1797957893734	REVIEW_SPEC(cycle=4)	review	reviewer_spec	codex-cli	gpt-6.2-sol	FAIL	30	14138	111100	1228	0.0517	0.0000	measured
+2026-12-22T16:58:14	other	factory-data-42-1797958675746	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	claude-cli	sonnet	FAIL	17	6	113240	1740	0.1218	0.0931	measured
+2026-12-22T16:58:14	other	factory-data-42-1797958675746	REVIEW_SPEC(cycle=1)	review	reviewer_spec	claude-cli	sonnet	FAIL	17	6	113322	1490	0.1217	0.0954	measured
+2026-12-22T16:58:47	other	factory-data-42-1797958675746	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	codex-cli	gpt-6.2-sol	PASS	39	14767	113759	1704	0.0580	0.0000	measured
+2026-12-22T16:58:47	other	factory-data-42-1797958675746	REVIEW_SPEC(cycle=1)	review	reviewer_spec	codex-cli	gpt-6.2-sol	PASS	50	17397	140029	2074	0.0695	0.0000	measured
+2026-12-22T16:58:59	other	factory-data-42-1797958675746	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	codex-cli	gpt-6.2-sol	FAIL	62	20339	149674	2650	0.0821	0.0000	measured
+2026-12-22T16:58:59	other	factory-data-42-1797958675746	REVIEW_SPEC(cycle=1)	review	reviewer_spec	codex-cli	gpt-6.2-sol	PASS	40	12808	109583	1531	0.0519	0.0000	measured
+2026-12-22T16:59:00	other	factory-data-42-1797958675746	WAVE_1_TASK	implement	implementer	codex-cli	gpt-6.2-sol	PASS	64	15931	244399	2541	0.0817	0.0000	measured
+2026-12-22T16:59:15	other	factory-data-42-1797958675746	FIX_CYCLE(1/3)	repair	implementer	claude-cli	sonnet	PASS	15	8	157976	1516	0.1261	0.0951	measured
+2026-12-22T16:59:15	other	factory-data-42-1797958675746	FIX_CYCLE(1/3)	repair	implementer	codex-cli	gpt-6.2-sol	PASS	60	16449	220742	2279	0.0778	0.0000	measured
+2026-12-22T16:59:17	other	factory-data-42-1797958675746	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	claude-cli	sonnet	PASS	17	6	113689	1435	0.1222	0.0965	measured
+2026-12-22T16:59:17	other	factory-data-42-1797958675746	REVIEW_SPEC(cycle=1)	review	reviewer_spec	claude-cli	sonnet	PASS	16	6	113019	1177	0.1164	0.0933	measured
+2026-12-22T16:59:31	other	factory-data-42-1797958675746	REVIEW_STANDARDS(cycle=2)	review	reviewer_standards	claude-cli	sonnet	PASS	12	6	115380	735	0.1071	0.0882	measured
+2026-12-22T16:59:31	other	factory-data-42-1797958675746	REVIEW_SPEC(cycle=2)	review	reviewer_spec	claude-cli	sonnet	PASS	16	6	116077	1438	0.1179	0.0919	measured
+2026-12-22T16:59:43	other	factory-data-42-1797958675746	RUN_STAGE(runtime_verify)	verify	verifier	claude-cli	sonnet	PASS	26	12	254798	2006	0.1433	0.0978	measured
+2026-12-22T16:59:49	other	factory-data-42-1797958675746	RUN_STAGE(runtime_verify)	verify	verifier	codex-cli	gpt-6.2-sol	PASS	62	14100	204716	2767	0.0763	0.0000	measured
+2026-12-22T16:59:51	other	factory-data-42-1797958675746	RUN_STAGE(runtime_verify)	verify	verifier	claude-cli	sonnet	PASS	20	10	206753	1386	0.1303	0.0957	measured
+2026-12-22T17:00:18	other	factory-data-42-1797958675746	REVIEW_STANDARDS(cycle=2)	review	reviewer_standards	codex-cli	gpt-6.2-sol	PASS	44	14108	110336	1908	0.0583	0.0000	measured
+2026-12-22T17:00:18	other	factory-data-42-1797958675746	REVIEW_SPEC(cycle=2)	review	reviewer_spec	codex-cli	gpt-6.2-sol	PASS	63	13225	187396	2796	0.0732	0.0000	measured
+2026-12-22T17:01:11	other	factory-data-42-1797958675746	RUN_STAGE(runtime_verify)	verify	verifier	codex-cli	gpt-6.2-sol	PASS	53	14955	206191	2259	0.0731	0.0000	measured
+2026-12-22T17:19:22	other	factory-data-42-1797959945092	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	claude-cli	sonnet	FAIL	14	6	115705	1382	0.1274	0.1020	measured
+2026-12-22T17:19:22	other	factory-data-42-1797959945092	REVIEW_SPEC(cycle=1)	review	reviewer_spec	claude-cli	sonnet	FAIL	15	6	115058	1108	0.1089	0.0863	measured
+2026-12-22T17:19:24	other	factory-data-42-1797959945092	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	claude-cli	sonnet	FAIL	15	6	113642	1382	0.1208	0.0956	measured
+2026-12-22T17:19:24	other	factory-data-42-1797959945092	REVIEW_SPEC(cycle=1)	review	reviewer_spec	claude-cli	sonnet	FAIL	17	6	113368	1624	0.1240	0.0964	measured
+2026-12-22T17:19:51	other	factory-data-42-1797959945092	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	codex-cli	gpt-6.2-sol	PASS	44	14910	134636	1924	0.0625	0.0000	measured
+2026-12-22T17:19:51	other	factory-data-42-1797959945092	REVIEW_SPEC(cycle=1)	review	reviewer_spec	codex-cli	gpt-6.2-sol	PASS	34	12589	86660	1500	0.0488	0.0000	measured
+2026-12-22T17:20:12	other	factory-data-42-1797959945092	FIX_CYCLE(1/3)	repair	implementer	codex-cli	gpt-6.2-sol	PASS	50	14992	164052	2030	0.0667	0.0000	measured
+2026-12-22T17:20:16	other	factory-data-42-1797959945092	FIX_CYCLE(1/3)	repair	implementer	codex-cli	gpt-6.2-sol	PASS	52	14864	216489	2121	0.0726	0.0000	measured
+2026-12-22T17:20:26	other	factory-data-42-1797959945092	REVIEW_STANDARDS(cycle=2)	review	reviewer_standards	claude-cli	sonnet	PASS	11	4	69139	1154	0.1069	0.0884	measured
+2026-12-22T17:20:26	other	factory-data-42-1797959945092	REVIEW_SPEC(cycle=2)	review	reviewer_spec	claude-cli	sonnet	PASS	14	8	163146	1108	0.1169	0.0895	measured
+2026-12-22T17:20:32	other	factory-data-42-1797959945092	REVIEW_STANDARDS(cycle=2)	review	reviewer_standards	claude-cli	sonnet	PASS	11	6	114454	504	0.0989	0.0824	measured
+2026-12-22T17:20:32	other	factory-data-42-1797959945092	REVIEW_SPEC(cycle=2)	review	reviewer_spec	claude-cli	sonnet	PASS	16	8	161935	1325	0.1218	0.0923	measured
+2026-12-22T17:20:53	other	factory-data-42-1797959945092	RUN_STAGE(runtime_verify)	verify	verifier	claude-cli	sonnet	PASS	21	12	253557	1462	0.1328	0.0928	measured
+2026-12-22T17:20:54	other	factory-data-42-1797959945092	RUN_STAGE(runtime_verify)	verify	verifier	codex-cli	gpt-6.2-sol	PASS	63	14356	199004	2795	0.0766	0.0000	measured
+2026-12-22T17:20:57	other	factory-data-42-1797959945092	RUN_STAGE(runtime_verify)	verify	verifier	claude-cli	sonnet	PASS	30	10	208541	1341	0.1285	0.0942	measured
+2026-12-22T18:12:09	other	factory-data-42-1797963085904	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	codex-cli	gpt-6.2-sol	FAIL	36	12856	89603	1448	0.0492	0.0000	measured
+2026-12-22T18:12:09	other	factory-data-42-1797963085904	REVIEW_SPEC(cycle=1)	review	reviewer_spec	codex-cli	gpt-6.2-sol	FAIL	41	11643	84056	1716	0.0489	0.0000	measured
+2026-12-22T18:12:16	other	factory-data-42-1797963085916	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	codex-cli	gpt-6.2-sol	FAIL	40	13883	109801	1610	0.0548	0.0000	measured
+2026-12-22T18:12:16	other	factory-data-42-1797963085916	REVIEW_SPEC(cycle=1)	review	reviewer_spec	codex-cli	gpt-6.2-sol	FAIL	48	13426	111562	2010	0.0581	0.0000	measured
+2026-12-22T18:12:25	other	factory-data-42-1797963085923	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	codex-cli	gpt-6.2-sol	PASS	52	15347	112311	2354	0.0655	0.0000	measured
+2026-12-22T18:12:25	other	factory-data-42-1797963085923	REVIEW_SPEC(cycle=1)	review	reviewer_spec	codex-cli	gpt-6.2-sol	PASS	58	21243	133140	2555	0.0814	0.0000	measured
+2026-12-22T18:12:38	other	factory-data-42-1797963085945	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	codex-cli	gpt-6.2-sol	PASS	48	14992	114484	2041	0.0618	0.0000	measured
+2026-12-22T18:12:38	other	factory-data-42-1797963085945	REVIEW_SPEC(cycle=1)	review	reviewer_spec	codex-cli	gpt-6.2-sol	PASS	70	17876	139298	3195	0.0816	0.0000	measured
+2026-12-22T19:10:16	other	factory-shop-7-1797966596901	RUN_STAGE(discovery)	author	explainer	claude-cli	sonnet	PASS	19	10	209012	2115	0.1456	0.1036	measured
+2026-12-22T19:11:21	other	factory-shop-7-1797966596901	PHASE_REVIEW(discovery)	review	stage_reviewer	codex-cli	gpt-6.2-sol	FAIL	65	25104	242216	2891	0.1033	0.0000	measured
+2026-12-22T19:11:32	other	factory-shop-7-1797966596901	PHASE_FIX(discovery,cycle=1/3)	repair	explainer	claude-cli	sonnet	PASS	11	6	117096	889	0.1187	0.0981	measured
+2026-12-22T19:12:10	other	factory-shop-7-1797966596901	PHASE_REVIEW(discovery)	review	stage_reviewer	codex-cli	gpt-6.2-sol	FAIL	38	10292	114150	1447	0.0465	0.0000	measured
+2026-12-22T19:12:27	other	factory-shop-7-1797966596901	PHASE_FIX(discovery,cycle=2/3)	repair	explainer	claude-cli	sonnet	PASS	18	10	218289	1821	0.1460	0.1059	measured
+2026-12-22T19:13:10	other	factory-shop-7-1797966596901	PHASE_REVIEW(discovery)	review	stage_reviewer	codex-cli	gpt-6.2-sol	FAIL	42	14372	126098	1617	0.0575	0.0000	measured
+2026-12-22T19:13:36	other	factory-shop-7-1797966596901	PHASE_FIX(discovery,cycle=3/3)	repair	explainer	claude-cli	sonnet	PASS	26	14	320829	2605	0.1738	0.1156	measured
+2026-12-22T19:14:14	other	factory-shop-7-1797966596901	PHASE_REVIEW(discovery)	review	stage_reviewer	codex-cli	gpt-6.2-sol	FAIL	37	11670	111780	1548	0.0500	0.0000	measured
+2026-12-22T19:43:42	other	factory-data-42-1797968583010	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	codex-cli	gpt-6.2-sol	FAIL	33	12402	88896	1319	0.0469	0.0000	measured
+2026-12-22T19:43:42	other	factory-data-42-1797968583010	REVIEW_SPEC(cycle=1)	review	reviewer_spec	codex-cli	gpt-6.2-sol	FAIL	38	12077	109009	1448	0.0495	0.0000	measured
+2026-12-22T19:43:53	other	factory-data-42-1797968583010	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	codex-cli	gpt-6.2-sol	PASS	49	14392	114939	1944	0.0597	0.0000	measured
+2026-12-22T19:43:53	other	factory-data-42-1797968583010	REVIEW_SPEC(cycle=1)	review	reviewer_spec	codex-cli	gpt-6.2-sol	PASS	47	15692	137432	1983	0.0650	0.0000	measured
+2026-12-22T19:43:54	other	factory-data-42-1797968583010	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	codex-cli	gpt-6.2-sol	FAIL	33	13246	89803	1371	0.0492	0.0000	measured
+2026-12-22T19:43:54	other	factory-data-42-1797968583010	REVIEW_SPEC(cycle=1)	review	reviewer_spec	codex-cli	gpt-6.2-sol	FAIL	49	15892	159677	1990	0.0677	0.0000	measured
+2026-12-22T19:44:10	other	factory-data-42-1797968583010	REVIEW_STANDARDS(cycle=1)	review	reviewer_standards	codex-cli	gpt-6.2-sol	PASS	50	21314	127040	1998	0.0753	0.0000	measured
+2026-12-22T19:44:10	other	factory-data-42-1797968583010	REVIEW_SPEC(cycle=1)	review	reviewer_spec	codex-cli	gpt-6.2-sol	PASS	65	17479	163948	2737	0.0787	0.0000	measured
+2026-12-22T19:59:49	other	factory-shop-7-1797969561134	RUN_STAGE(discovery)	author	explainer	claude-cli	sonnet	PASS	28	12	259411	2656	0.1656	0.1130	measured
+2026-12-22T20:00:45	other	factory-shop-7-1797969561134	PHASE_REVIEW(discovery)	review	stage_reviewer	codex-cli	gpt-6.2-sol	PASS	56	14993	152467	2390	0.0691	0.0000	measured
+2026-12-22T20:01:13	other	factory-shop-7-1797969561134	RUN_STAGE(requirements:questions)	author	interviewer	claude-cli	sonnet	PASS	28	10	213816	2940	0.1491	0.0983	measured
+2026-12-22T20:02:37	other	factory-shop-7-1797969561134	RUN_ANSWERER(5)	author	answerer	codex-cli	gpt-6.2-sol	PASS	84	18012	234267	3700	0.0965	0.0000	measured
+2026-12-22T20:03:23	other	factory-shop-7-1797969561134	PHASE_REVIEW(requirements)	review	stage_reviewer	codex-cli	gpt-6.2-sol	PASS	45	19795	146398	2072	0.0750	0.0000	measured
+2026-12-22T20:03:56	other	factory-shop-7-1797969561134	RUN_STAGE(specification)	author	spec_author	claude-cli	sonnet	PASS	33	14	277148	3894	0.1914	0.1247	measured
+2026-12-22T20:05:03	other	factory-shop-7-1797969561134	PHASE_REVIEW(specification)	review	stage_reviewer	codex-cli	gpt-6.2-sol	FAIL	67	19453	218839	3039	0.0912	0.0000	measured
+2026-12-22T20:06:13	other	factory-shop-7-1797969561134	PHASE_FIX(specification,cycle=1/3)	repair	spec_author	claude-cli	sonnet	PASS	70	34	885944	6496	0.2979	0.1443	measured
+2026-12-22T20:06:35	other	factory-shop-7-1797969561134	PHASE_REVIEW(specification)	review	stage_reviewer	codex-cli	gpt-6.2-sol	FAIL	22	694	0	66	0.0020	0.0000	prompt length only

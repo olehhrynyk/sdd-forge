@@ -40,6 +40,14 @@ SDD Forge documentation is organized into two tracks:
 
 ---
 
+## Designs Not Built Yet (`docs/design/`)
+
+| Document | What It Covers |
+|---|---|
+| **[cost-estimation-and-control.md](design/cost-estimation-and-control.md)** | Why cost estimates are too low, and a design to measure, estimate and limit spend in the Factory and `evolve` |
+
+---
+
 ## Related Repo References
 
 - **[Self-Improvement Specs & Adversarial AI Arena](../improvements/README.md)** (`bun run evolve`)
