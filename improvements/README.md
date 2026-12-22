@@ -54,6 +54,7 @@ flowchart TD
 | Path | Purpose |
 |---|---|
 | [`sources.yaml`](./sources.yaml) | Curated external GitHub repos, engineering blogs, and references scanned during Flow 1. |
+| [`evolve.yaml`](./evolve.yaml) | Model, effort and time limit for each driver. Uses the newest Opus, Astra and Neon by default; check with `bun run evolve models`. |
 | [`inbox/`](./inbox/) | Drop X thread notes, article links, or Markdown excerpts here to include them in the next `evolve scout` run. |
 | [`proposals/`](./proposals/) | **Standalone downloadable winning specs (`IMP-XXX-<slug>.md`)** ready for human review and selective apply. |
 | [`adopted/`](./adopted/) | Implemented & merged specs (automatically read into the Codebase Inventory so the Arena never re-proposes shipped work). |

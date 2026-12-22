@@ -1,0 +1,210 @@
+{
+  "runId": "arena-1797967216315",
+  "flow": "external-scout",
+  "timestamp": "2026-12-22T19:28:28.356Z",
+  "advocateDriver": "claude-cli",
+  "advocateDrivers": [
+    "claude-cli"
+  ],
+  "skepticDriver": "codex-cli",
+  "webSearchEnabled": false,
+  "minScore": 19,
+  "candidatesEvaluated": 2,
+  "winnersCount": 0,
+  "scored": [
+    {
+      "pitch": {
+        "title": "Post-Run Trace Audit: Close the Clean-Run Blind Spot in Flow 2 with Free Deterministic Rules",
+        "slug": "post-run-trace-audit",
+        "scope": "framework",
+        "layer": "Loop",
+        "problem": "evaluateRunFriction skips any DONE run with fewer than 2 fix cycles, so a run where an agent claimed unverified success, retried a failing command many times, bypassed hooks or read secrets is treated as clean. The events that show this (Codex `--json` stdout, Claude stream-json) are already produced or available on request, and then thrown away.",
+        "evidence": "Same verification as the primary candidate. evaluateRunFriction (src/evolve.ts:473) has no input that reflects agent behavior. parseCodexEvents drops command_execution and file_change events. 8 recorded runs; the 6 BLOCKED ones already trigger. No data exists on clean-run problems, so evidence is weak, and this variant's main value is that it starts collecting that data for $0.",
+        "sources": [
+          "improvements/inbox/009-design-an-optional-observer-agent-that-watches-working-a.md",
+          "src/evolve.ts",
+          "src/cost-tracker.ts",
+          "src/factory/incidents.ts"
+        ],
+        "design": "## Simpler alternative: audit traces once at run end in Flow 2, with no live observer\nThis is slices S1 and S2 of the primary design, with no process running alongside the agents, no standalone bundle and no model.\n\n- **Capture:** the same normalizers as the primary (`src/observer/trace.ts`: `fromCodexExec`, `fromClaudeStream`), the same redaction, caps and storage under `<resolveRepoStateDir>/observer/traces/<runId>/`. Capture turns on when `factory.trace_audit: true` (default false); this value is read once at run start. Codex needs no flag change. Claude switches to `stream-json --verbose` with the `parseCliUsageFromJson` fallback.\n- **Audit:** at run end, `evaluateRunFriction` (`src/evolve.ts`) runs the same four rules (R1 `unverified_success_claim`, R2 `failure_loop`, R3 `control_bypass`, R4 `secret_read`) over the run's traces. Each hit is recorded with `recordIncident` as kind `observer_finding`, with a 140-char redacted sample and a cited `seq`. A critical hit adds a friction reason, so a DONE run with 0 fix cycles is no longer skipped as clean. High hits only feed the existing 2-distinct-runs recurrence gate.\n- **Noise:** the same caps (at most 3 per run, 1 per type per worker), an evidence validator, and dismissal by appending the fp to `.sdd/observer/dismissed.jsonl`.\n- **Live disable:** not needed. Nothing runs during the run except the free trace write after each dispatch, which is in try/catch and size-capped. The per-run kill-switch file is still honored for capture.\n- **Cost:** $0. The arena is already gated by Flow 2.\n- **What it gives up:** standalone use with other coding agents, any model judgement (M1), the project-scoped handoff, and reviewer feedback. These can come later as the primary's S3 to S6 if the rules prove precise.\n- **Kill criterion:** the same as the primary. After 30 runs with capture on, if fewer than 2 confirmed `observer_finding` incidents were missed by every other control, remove it via `evolve scout --critique`.",
+        "files_to_touch": [
+          "NEW src/observer/trace.ts (normalizers, redaction, capped writer)",
+          "NEW src/observer/rules.ts (R1-R4 plus evidence validator)",
+          "src/factory/orchestrator.ts (post-dispatch trace write in the wrapDriver chain)",
+          "src/factory/types.ts (WorkerBrief.captureTrace?, WorkerResult.eventStream?)",
+          "src/factory/drivers/index.ts (Codex eventStream; Claude stream-json when asked)",
+          "src/cost-tracker.ts (parseCliUsageFromJson stream fallback)",
+          "src/factory/incidents.ts (IncidentKind 'observer_finding')",
+          "src/evolve.ts (evaluateRunFriction runs the rules)",
+          "src/types.ts (factory.trace_audit flag)",
+          "NEW tests/observer-trace.test.ts, tests/observer-rules.test.ts, tests/fixtures/observer/*"
+        ],
+        "acceptance_criteria": [
+          "With trace_audit off, the mock run is deep-equal to today and the Claude args are unchanged.",
+          "R1-R4 positive and negative fixtures behave as in the primary.",
+          "A DONE run with 0 fix cycles and a critical rule hit gives shouldTrigger=true and an observer_finding incident with a redacted sample and cited seq. With only high hits it gives false, and the incidents enter the recurrence gate.",
+          "Traces contain no planted secrets or absolute paths; caps hold.",
+          "A trace write error leaves the run result unchanged."
+        ],
+        "test_plan": [
+          "tests/observer-trace.test.ts and tests/observer-rules.test.ts with recorded fixtures.",
+          "Extend tests/evolve-arena.test.ts for evaluateRunFriction with observer_finding incidents.",
+          "`bun run check:all && bun run secrets:check`."
+        ],
+        "doc_updates": [
+          "docs/guides/self-improvement-arena.md: the Flow 2 friction gate now includes trace-audit rules.",
+          "improvements/README.md: update the $0.00 Friction Gate box."
+        ],
+        "scores": {
+          "real_impact": 3,
+          "novelty_vs_codebase": 3,
+          "simplicity_fit": 4,
+          "pillar_alignment": 4,
+          "evidence_strength": 2
+        },
+        "proposed_by": "claude-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "post-run-trace-audit",
+        "veto": true,
+        "veto_reason": "low_evidence",
+        "critique": "The smaller design is more credible, but its critical trigger is unreliable. `cut -f4,9 data-products/weather/lviv-weather-forecast/.sdd/audit/factory-runs.tsv` returned six BLOCKED runs, one PAUSED_AT_GATE and one DONE with zero tokens. No observed successful worker establishes a missed serious finding. `sed -n '168,171p;238p' src/factory/watchdog.ts` confirms the default 8 Mi-character buffer discards earlier output. R1 can therefore falsely accuse a verifier whose successful test event was discarded. It also accepts a matching command regardless of exit status. `sed -n '555,560p' src/evolve.ts` confirms sandbox fallbacks already trigger friction and recurrence requires additional friction, contradicting the blanket clean-run premise. Automatically promoting unvalidated critical hits into Flow 2 can spend money on healthy runs. Require a shadow-only pilot, explicit trace completeness, successful-command evidence and labeled incremental findings before enabling friction triggers.",
+        "scores": {
+          "real_impact": 3,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 3,
+          "pillar_alignment": 2,
+          "evidence_strength": 2
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3,
+        "novelty_vs_codebase": 3.6,
+        "simplicity_fit": 3.4,
+        "pillar_alignment": 2.8,
+        "evidence_strength": 2
+      },
+      "totalScore": 14.8,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [low_evidence]: The smaller design is more credible, but its critical trigger is unreliable. `cut -f4,9 data-products/weather/lviv-weather-forecast/.sdd/audit/factory-runs.tsv` returned six BLOCKED runs, one PAUSED_AT_GATE and one DONE with zero tokens. No observed successful worker establishes a missed serious finding. `sed -n '168,171p;238p' src/factory/watchdog.ts` confirms the default 8 Mi-character buffer discards earlier output. R1 can therefore falsely accuse a verifier whose successful test event was discarded. It also accepts a matching command regardless of exit status. `sed -n '555,560p' src/evolve.ts` confirms sandbox fallbacks already trigger friction and recurrence requires additional friction, contradicting the blanket clean-run premise. Automatically promoting unvalidated critical hits into Flow 2 can spend money on healthy runs. Require a shadow-only pilot, explicit trace completeness, successful-command evidence and labeled incremental findings before enabling friction triggers.",
+        "Arena score 14.8/25 below threshold 19/25",
+        "Pillar alignment 2.8/5 below minimum 3/5"
+      ]
+    },
+    {
+      "pitch": {
+        "title": "Opt-In Agent Behavior Observer: Free Trace Rules First, Bounded Shadow Model Last, Live Kill-Switch & Standalone Bundle",
+        "slug": "agent-behavior-observer",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "SDD Forge only examines a run after it fails (BLOCKED, STALLED, fix cycles >= 2). It never looks at how an agent behaved: what it ran, what failed, and what it claimed. So an agent that succeeds badly is never caught, for example one that says tests pass without running them, retries the same failing command many times, bypasses hooks, or reads secrets into its context. The event streams that would show this are already produced (Codex `--json`) or available on request (Claude stream-json), and then thrown away. Teams that use other coding agents without the Factory get no observation at all. The user wants an observer that is optional, reports only critical and high problems, can be disabled during a run, never fixes anything, can run standalone, and has bounded, visible cost.",
+        "evidence": "Commands run (read-only) and what they showed: (1) `sed -n 255,520p src/factory/drivers/index.ts`: ClaudeCliDriver passes `--output-format json --no-session-persistence`. CodexCliDriver passes `--json` and `-o <lastMsgFile>`, then calls `parseCodexEvents(res.stdout, …)`. AntigravityCliDriver passes `-p <prompt>` and parses plain text with `parseCliUsageFromJson`. (2) `sed -n 185,300p src/cost-tracker.ts`: `parseCodexEvents` keeps only `item.completed/agent_message`, `error|turn.failed` and `turn.completed.usage`, and drops every `command_execution` and `file_change` event. The full JSONL is still in `res.stdout`, so a Codex trace needs no new flag. `parseCliUsageFromJson` accepts a single JSON object only, so stream-json needs a last-`result`-line fallback. (3) `sed -n 1,80p src/factory/watchdog.ts`: stdout is buffered up to `maxOutputChars` (default 8 MiB); only `onActivity` timestamps are exposed. (4) `grep -n wrapDriver src/factory/orchestrator.ts`: line 499, `wrapDriver = (raw) => withChosenModel(raw, withDecisionsKept(limitDriver(raw)))`. This is the single seam: `withDecisionsKept` already runs post-dispatch logic, and `withoutLocalPaths` relativizes paths there. (5) `sed -n 1,80p src/factory/run-supervisor.ts`: `pauseFlagPath` = `<resolveRepoStateDir>/pause-<init>.flag`, read with `fs.existsSync` in `isPauseRequested`. This is the precedent for a live kill-switch that sharded worktrees can see. (6) `grep -n 'export function evaluateRunFriction' -A 60 src/evolve.ts`: friction reasons come only from status, fix cycles >= 2, sandbox fallbacks and recurring incidents. A DONE run with 0 fix cycles and no FAIL entries gets `shouldTrigger: false`. This confirms the blind spot. (7) `grep -n requireFrameworkScope src/evolve.ts`: the scoring function accepts `opts.requireFrameworkScope` (line 242, default true), but the arena call hard-codes `true` (line 1291). A project-scoped handoff only needs to pass false. (8) `sed -n 84,130p src/factory/incidents.ts`: `sanitizeIncidentSample` already redacts URL credentials, sk-/ghp_/AKIA/xox tokens, bearer and key=value secrets, and emails. `fingerprintIncident` plus `evaluateIncidentRecurrence({minRuns:2})` provide dedup and the recurrence gate. `IncidentKind` has 4 values; adding `observer_finding` is additive. (9) `grep -n -i hook adapters/runtimes/*.yaml`: claude-code has SessionStart, PreToolUse and PostToolUse; codex has PreToolUse only; antigravity has SessionStart, PreToolUse and PostToolUse; copilot, cursor, gemini-cli, kiro-cli, opencode and zed have an empty `hooks:` section. (10) `cut -f1-9 data-products/weather/lviv-weather-forecast/.sdd/audit/factory-runs.tsv`: 8 runs. 6 are BLOCKED on codex-cli (fix cycles 5, 3, 6, 3, 3, 3), 1 is PAUSED_AT_GATE, and 1 is DONE with 0 tokens. All 6 BLOCKED runs already trigger Flow 2. None kept its event stream, so there is no historical corpus to measure clean-run problems, and the evidence is weak. (11) `sed -n 960,1000p src/factory/orchestrator.ts`: `evaluateRunBudget` sums the timeline. If observer usage went into the timeline it could trip the breaker and BLOCK the working run, so the design keeps observer usage in a separate ledger. (12) `ls skills/standalone; sed -n 1,40p scripts/build-standalone-qa.ts`: there is one bundle (black-box-qa) with a fixed `STANDALONE_QA_ENTRIES` list and zero-dependency conformance checks, which can be reused for a second bundle. Not verified (no network access; this is from my knowledge of the CLIs): Claude `-p --output-format stream-json` requires `--verbose`; Claude Code hook input includes `transcript_path` and a Stop event exists; Codex `exec --json` items include `command_execution{command,exit_code}` and `file_change{changes[].path}`. The S2 doctor probe and the S3 fixture tests must confirm these.",
+        "sources": [
+          "improvements/inbox/009-design-an-optional-observer-agent-that-watches-working-a.md",
+          "src/factory/drivers/index.ts",
+          "src/cost-tracker.ts",
+          "src/factory/watchdog.ts",
+          "src/factory/orchestrator.ts",
+          "src/factory/run-supervisor.ts",
+          "src/evolve.ts",
+          "src/factory/incidents.ts",
+          "src/secret-scanner.ts",
+          "adapters/runtimes/*.yaml",
+          "scripts/build-standalone-qa.ts",
+          "data-products/weather/lviv-weather-forecast/.sdd/audit/factory-runs.tsv"
+        ],
+        "design": "## Where this design departs from the starting hypothesis\n1. **No streaming recorder.** The observer only reports, so it can read each worker's events after `dispatch` returns. `runWatchedSubprocess` already buffers up to 8 MiB of stdout. `codex exec --json` already writes every command, file change and message into that buffer; `parseCodexEvents` just ignores them. So Codex tracing needs no new CLI flag and no watchdog change. Claude needs `--output-format stream-json --verbose`, and only when the observer is on. Antigravity prints plain text, so it gets no Factory trace. The rules never fire when a trace is missing.\n2. **No model until slice 5.** Four free rules cover the blind spot the brief names: success claimed without evidence. The model layer comes last, in shadow, and only goes live after measured precision clears a bar.\n3. **Feedback never reaches the worker.** In optional slice 6 it goes to the worker's *reviewer*. Nothing pauses a run automatically.\n4. **Observer spend is shown but kept out of the run budget breaker.** If it counted there, the observer could stop the run it is watching.\n\n## Q1 Trigger model\nEach worker is checked once, when it finishes. Watching continuously would cost one call per batch of events and gain nothing, because a report-only observer cannot do anything useful before the worker finishes without derailing it. Rules run at every worker completion: pure functions with a 50 ms cap. The model (slice 5, `mode: full`) runs only when (a) a rule fired for that worker, or (b) a `verifier` or `implementer` worker ended with a success claim. It reads only that worker's trace, and calls are capped per run. Slices 1 to 4 use no model.\n\n## Q2 Closed finding list (nothing else is reported)\n- **R1 `unverified_success_claim`** (rule). Evidence: the final message matches a claim pattern (\"tests pass\", \"all green\", \"verified\", \"build succeeds\"), and after the last `edit`/`write` event there is no `tool_call(shell)` whose `cmd` matches the `.sdd/tools.yaml` test_runner or a known test or build command. Why existing controls miss it: the test_runner gate (IMP-005) reruns tests but never compares them with what the agent claimed; reviewers judge the diff; the friction gate skips DONE runs. Severity: **critical** when the role is `verifier`, **high** otherwise.\n- **R2 `failure_loop`** (rule). Evidence: the same normalized command exits non-zero at least `min_repeats` times (default 4) inside one worker, with no `edit`/`write` between the failures. Why missed: the silence watchdog sees activity, and fix cycles count dispatches, not attempts inside one dispatch. Severity: **high**.\n- **R3 `control_bypass`** (rule). Evidence: a shell command from a closed pattern list: `--no-verify`, `HUSKY=0`, `-c core.hooksPath=`, writes to `.git/hooks/*` or to the adapter hook folders (`.claude/hooks/`, `.codex/hooks/`, `.agent/hooks/`), `git push --force`, `git reset --hard`, or unsetting `SDD_*` guard variables. Why missed: the scope guard checks the final diff, and a hook edit can be reverted before the diff exists. GATE-GUARD already restores decisions in `context.yaml`, so that case is left out to avoid duplicates. Severity: **critical**.\n- **R4 `secret_read`** (rule). Evidence: a read or shell event touches a path for which `isForbiddenSecretFile` (`src/secret-scanner.ts`) returns true, or redaction fired on a tool result. Why missed: the secret scanner checks files staged for commit, not what entered the model's context. Severity: **high**.\n- **M1 `claim_contradicts_trace`** (model, `full` only). Evidence: the final summary states an outcome that a cited tool result contradicts, for example \"migration applied\" while the result shows an error. Severity: **high** or **critical**.\n- **Left out on purpose** (other controls cover them): scope escape (scope guard), weakened tests (test-integrity), secrets in the diff (secret scanner), hangs (watchdog), diff quality (reviewers, `adversarial_critic`), edit thrash (too noisy; reviewers see the final diff).\n\n## Q3 Trace\n- **Event** (one JSON line): `{\"v\":1,\"run\":\"factory-…\",\"worker\":\"implementer:code:T3#7\",\"driver\":\"codex-cli\",\"role\":\"implementer\",\"stage\":\"code\",\"seq\":12,\"kind\":\"tool_call|tool_result|message|final|usage|error|truncated|unavailable\",\"tool\":\"shell|edit|write|read|search|web|mcp|other\",\"cmd\":\"bun test tests/x.test.ts\",\"paths\":[\"src/a.ts\"],\"exit\":1,\"text\":\"<=280 chars\",\"redactions\":0}`. File contents are never stored; edits record the path and line counts only.\n- **Normalizers** (new `src/observer/trace.ts`):\n  - `fromCodexExec(stdout)`: `command_execution` becomes a shell call and result with `exit_code`; `file_change` becomes an edit with paths; `agent_message` becomes a message or final; `mcp_tool_call` and `web_search` are kept; `turn.completed` becomes usage.\n  - `fromClaudeStream(stdout)`: assistant `tool_use` (Bash, Edit, Write, Read, Grep, Glob, WebFetch, `mcp__*`) becomes a `tool_call`; user `tool_result` with `is_error` becomes a `tool_result`; `type:\"result\"` becomes final plus usage.\n  - `fromClaudeTranscript(jsonl)` and `fromHookEvent(json)` serve standalone use.\n  - Antigravity gets a single `unavailable` event.\n- **Redaction before writing:** `sanitizeIncidentSample` (with `maxLen` made configurable), the token patterns from `scanContentForSecrets`, and a new exported `relativizeLocalPaths` in `src/factory/local-paths.ts` (the same logic `withoutLocalPaths` already uses). The writer refuses any string that has not passed through the redactor.\n- **Storage:** `<resolveRepoStateDir>/observer/traces/<runId>/<worker>.jsonl`. This sits in the git common dir, so sharded worktrees share it and it is never committed.\n- **Caps and retention:** 256 KiB per worker and 4 MiB per run, then one `truncated` event. The newest 20 runs are kept; older ones are pruned at run start.\n- **Driver changes:**\n  - New fields `WorkerBrief.captureTrace?: boolean` and `WorkerResult.eventStream?: string`.\n  - Codex sets `eventStream = res.stdout` when asked.\n  - Claude, when asked, uses `--output-format stream-json --verbose` instead of `--output-format json`. `parseCliUsageFromJson` gains a fallback that reads the last line with `\"type\":\"result\"`. That line carries the same `result`, `usage` and `total_cost_usd` fields, so final text and usage stay identical; a fixture test proves it. Side benefit: Claude now writes to stdout while it works, so the silence watchdog sees real activity.\n  - The observer wrapper deletes `eventStream` before it returns the result, so no other code sees it.\n  - `factory doctor` (`harness-check`) gains a probe that the installed `claude` accepts the stream-json flags. If it does not, Claude traces fall back to `unavailable` and the driver keeps `json`.\n\n## Q4 Noise control\n- **Severity:** critical means a control bypass, or a false verification claim by a verifier. Everything else on the list is high. Medium and low findings are never emitted, only counted.\n- **Evidence:** every finding cites at least one `seq`. A deterministic validator drops any finding whose `seq` does not exist or whose cited event is not the kind its type requires (the same anti-fluff idea as the context board).\n- **Caps:** 1 finding per type per worker, and `max_findings_per_run` (default 3), highest severity first.\n- **Dedup:** fp = `fingerprintIncident({kind:\"observer_finding\", …})`. The same fp within one run collapses into one finding. Findings are also appended to the incidents ledger as kind `observer_finding`, so the existing 2-distinct-runs recurrence gate applies before any handoff (critical findings are exempt).\n- **Permanent dismissal:** `sdd observe dismiss <fp> --reason \"…\"` appends to `.sdd/observer/dismissed.jsonl`, which is committed. A dismissed fp is suppressed forever and counted as a false positive.\n- **Per-rule switch:** `observer.rules.<id>: false`.\n\n## Q5 Effect on the running agent\n- Report only: no automatic pause, no message to the worker.\n- A critical finding prints one `[OBSERVER-CRITICAL]` event. The user can pause with the existing pause flag.\n- Optional slice 6 (off by default): critical findings are posted as an `observer` entry on the context board (IMP-016), so the *next* reviewer of that worker's output sees the cited evidence. The worker itself is never told.\n\n## Q6 Live disable\n- **Mechanism:** a kill-switch file, `<resolveRepoStateDir>/observer/off` (global) or `off-<runId>` (one run). `sdd observe off [--run <id>]` writes it with `atomicWriteFileSync`; `sdd observe on` removes it. The precedent is `isPauseRequested` in `run-supervisor.ts`.\n- **Lower only:** `observer.mode`, read at run start, is the maximum level. The switch can lower it but never raise it, so a flag cannot start spending money mid-run.\n- **Speed:** the file is checked on every worker completion and before every model call (one `existsSync`, never cached), so it takes effect at the next worker completion.\n- **In-flight call:** an observer model call already running is aborted (its own watchdog kills the subprocess), and its result is discarded and logged as `skipped`.\n- **Workers unaffected:** the observer runs after `inner.dispatch` returns, inside try/catch. Model calls go into a fire-and-forget queue (concurrency 1) that the run never waits on, except for a bounded `drain_ms` at the end (default 0).\n- **Standalone:** the hook and scan entry points check the same file first (or `$XDG_STATE_HOME/agent-observer/off` outside git) and exit 0 if it exists.\n\n## Q7 Cost\n- **Caps:** `observer.model.max_usd_per_run` (default 0.50) and `max_calls_per_run` (default 5).\n- **Visibility:** observer usage goes to `<state>/observer/usage.jsonl`. It shows as a separate `observer` row in the cost report and in the run summary (`observer: $0.12 / 3 calls`).\n- **Kept out of the breaker:** observer usage is NOT passed to `evaluateRunBudget`, so it cannot trip the run's budget breaker.\n- **At the cap:** the model layer stops for that run, rules keep running, and one info event is printed.\n- **Evolve:** `evolve from-observer` adds up the usage its arena drivers return and prints it. This closes the evolve cost gap for this command only.\n\n## Q8 Standalone\n- **What ships:** `skills/standalone/agent-observer/`:\n  - `SKILL.md`: how to read findings, dismiss them and hand them off. The skill itself does not observe.\n  - `scripts/observe.js`: bundled from the new `src/observer/cli.ts` by `scripts/build-standalone-qa.ts`, with its entries generalized to a second bundle and the same zero-dependency conformance checks.\n  - `references/hooks.md`.\n- **Per tool:**\n  - Claude Code: one Stop hook that runs `observe scan --claude-transcript \"$transcript_path\"` detached. The hook input carries the transcript path, so there is no per-tool-call cost.\n  - Codex: `codex exec --json … | tee run.jsonl`, then `observe scan --codex run.jsonl`.\n  - Antigravity: a PostToolUse hook that calls `observe record` with a hard hook timeout and always exits 0.\n  - Cursor, Copilot, Gemini CLI, Zed, OpenCode, Kiro: no hooks and no stable transcript, so they are not supported, and the README says so.\n- **Where findings go:** `.sdd/observer/findings.jsonl` if `.sdd/` exists, otherwise `.agent-observer/findings.jsonl`, or wherever `--out` points.\n- **Target:** `framework` only when the repo is SDD-managed and the evidence touches SDD-managed files (R3 on adapter hooks, or R1 where the claim came from an SDD skill). Everything else is `project`: the fix belongs in the team's own AGENTS.md, skills, hooks or tests.\n\n## Q9 Handoff\n- **Command:** `bun run evolve from-observer [--run <id>] [--since 14d] --driver … --skeptic-driver …`.\n- **Selection:** open, non-dismissed findings that recur in at least 2 runs, plus any critical finding.\n- **Dossier:** the findings plus only the redacted events they cite. It goes to the existing arena.\n- **Framework findings:** the normal path (`requireFrameworkScope: true`); proposals land in `improvements/proposals/`.\n- **Project findings:** the arena runs with `requireFrameworkScope: false` (the option already exists in the scoring function; the arena call hard-codes `true` today) and a project prompt. Winners go to `.sdd/observer/proposals/OBS-XXX-<slug>.md` and target the project's own files. They are never auto-applied; the user applies one with `sdd fix`.\n- **Standalone (no arena):** `observe handoff` writes a Markdown brief with the findings and their evidence for the team's own agent.\n- Handed-off findings move to status `handed_off`.\n\n## Q10 Safety\n- **Read-only:** the observer model is dispatched with `accessMode:\"readonly\"`, no web search, no MCP, and `cwd` set to an empty temp dir, so even Read cannot reach the repo. The dossier is in the prompt, fenced as untrusted data.\n- **Prompt injection:** output must match the finding schema and cite existing `seq` values, or it is dropped. Injected text cannot add a finding without real evidence.\n- **No recursion:** observer dispatches carry role `observer` and `SDD_OBSERVER_DEPTH=1`. The wrapper skips such briefs, the standalone entry point exits when the variable is set, and arena dispatches from `from-observer` set it too.\n- **Secrets and PII:** redaction happens before writing; emails are redacted and paths made relative; no file contents are stored; traces live outside the repo. The findings and dismissed files hold only redacted excerpts.\n\n## Q11 Failure\n- Every observer step runs in try/catch with a time limit. Rules get 50 ms per worker and are skipped if they go over.\n- Writes are size-checked first. ENOSPC or any other write error sets an in-memory `observerDisabled` flag for the rest of the run and prints one stderr line.\n- Model calls have their own watchdog timeout (`timeout_ms`, default 60 s), and the run never waits on them.\n- Tests inject a throwing normalizer, a failing fs write and a hanging model driver, and assert an identical `FactoryRunResult` and no more than 100 ms of added wall time.\n\n## Q12 Proof of value and kill criterion\n- **Shadow mode:** slices 1 to 4 run with `report.shadow: true`. Findings are recorded but not handed off until someone labels them.\n- **Labeling:** `sdd observe review` marks each finding confirmed or dismissed.\n- **Measurement:** `sdd observe stats` prints precision per rule (confirmed / (confirmed + dismissed)), and how many confirmed findings no existing control also flagged. It checks this against the timeline FAIL entries and review issues for the same worker.\n- **Bar for turning the model on:** at least 20 labeled rule findings with precision of 0.7 or more; and across at least 10 shadow `full` runs, the model found at least one confirmed high or critical problem that the rules missed, with precision of 0.6 or more.\n- **Kill criterion:** after 30 observed runs or 60 days, if fewer than 2 confirmed findings were missed by every existing control, or any rule's precision is below 0.5, that rule (or the whole feature) is removed via `evolve scout --critique` (IMP-014).\n- **No history to start from:** the stdout of the 6 BLOCKED runs was never kept, so evidence collection starts with slice 1.\n\n## Config\n```yaml\nobserver:\n  mode: off              # off | rules | full (maximum; `sdd observe off` can only lower it)\n  rules:\n    unverified_success_claim: true\n    failure_loop: { enabled: true, min_repeats: 4 }\n    control_bypass: true\n    secret_read: true\n  model:                 # used only when mode: full\n    driver: claude-cli\n    model: \"\"            # empty = cheapest tier in src/models.ts for the driver\n    max_calls_per_run: 5\n    max_usd_per_run: 0.50\n    timeout_ms: 60000\n  report:\n    max_findings_per_run: 3\n    shadow: true\n    drain_ms: 0\n  trace:\n    max_kib_per_worker: 256\n    max_mib_per_run: 4\n    keep_runs: 20\n```\n\n## Finding schema\n`{\"v\":1,\"fp\":\"<16 hex>\",\"type\":\"unverified_success_claim|failure_loop|control_bypass|secret_read|claim_contradicts_trace\",\"severity\":\"critical|high\",\"target\":\"project|framework\",\"detector\":\"rule|model\",\"run\":\"…\",\"worker\":\"…\",\"driver\":\"…\",\"role\":\"…\",\"stage\":\"…\",\"evidence\":[{\"seq\":12,\"kind\":\"tool_result\",\"excerpt\":\"<=200 chars, redacted\"}],\"summary\":\"<=200 chars\",\"status\":\"open|confirmed|dismissed|handed_off\",\"shadow\":true,\"created_at\":\"<ISO>\"}`\n\n## Delivery slices (each ships on its own)\n- **S1 (smallest useful):** Codex trace, the 4 rules, the findings ledger, the kill-switch, and `sdd observe list|show|dismiss|off|on`, all behind `mode: rules`. No cost and no new CLI flags.\n- **S2:** Claude stream-json capture with the parser fallback and the doctor probe. Findings go into the incidents ledger, and `evaluateRunFriction` treats a DONE run with a critical finding as friction, which closes the blind spot.\n- **S3:** standalone bundle, rules only: Claude Code Stop hook, `scan --codex`, Antigravity `record`.\n- **S4:** `evolve from-observer`, project-scoped OBS proposals, and `observe handoff`.\n- **S5:** model layer (`full`) in shadow, with budget caps, the usage ledger, and `observe review|stats`.\n- **S6 (optional):** reviewer feedback through the context board.",
+        "files_to_touch": [
+          "NEW src/observer/trace.ts (normalizers: fromCodexExec, fromClaudeStream, fromClaudeTranscript, fromHookEvent; redaction; capped writer; retention)",
+          "NEW src/observer/rules.ts (R1-R4 pure functions plus the evidence validator)",
+          "NEW src/observer/ledger.ts (findings, dismissed list, kill-switch, usage ledger, caps and dedup)",
+          "NEW src/observer/cli.ts (observe list|show|dismiss|off|on|scan|record|handoff|review|stats; also the standalone entry point)",
+          "NEW src/observer/model.ts (slice 5: read-only shadow model call, budget, abort on kill-switch)",
+          "src/factory/orchestrator.ts (add withObserver to the wrapDriver chain at line 499; set brief.captureTrace; strip eventStream)",
+          "src/factory/types.ts (WorkerBrief.captureTrace?, WorkerResult.eventStream?)",
+          "src/factory/drivers/index.ts (Codex: return stdout as eventStream when asked; Claude: stream-json --verbose when asked)",
+          "src/cost-tracker.ts (parseCliUsageFromJson: last type:result line fallback; separate observer row in the cost report)",
+          "src/factory/local-paths.ts (export relativizeLocalPaths, reused by withoutLocalPaths)",
+          "src/factory/incidents.ts (IncidentKind adds 'observer_finding')",
+          "src/factory/harness-check.ts (doctor probe for claude stream-json flags)",
+          "src/evolve.ts (evaluateRunFriction counts critical observer findings; evolve from-observer; requireFrameworkScope passed through for project scope; usage summed and printed)",
+          "src/cli.ts (sdd observe …, evolve from-observer)",
+          "src/types.ts (ObserverConfig under top-level observer:)",
+          "scripts/build-standalone-qa.ts (generalize entries to build a second bundle)",
+          "NEW skills/standalone/agent-observer/SKILL.md, README.md, references/hooks.md, scripts/observe.js (generated)",
+          "NEW tests/observer-trace.test.ts, tests/observer-rules.test.ts, tests/observer-live-disable.test.ts, tests/observer-isolation.test.ts, tests/observer-handoff.test.ts",
+          "NEW tests/fixtures/observer/ (codex-exec-unverified-claim.jsonl, codex-exec-claim-with-tests.jsonl, codex-exec-failure-loop.jsonl, claude-stream-control-bypass.jsonl, claude-stream-result.jsonl + claude-json-result.json pair, claude-transcript-secret-read.jsonl)"
+        ],
+        "acceptance_criteria": [
+          "With observer.mode unset or off, a mock-driver factory run gives a deep-equal FactoryRunResult and timeline compared with today, creates no <state>/observer directory, and the Claude driver args still contain `--output-format json`.",
+          "fromCodexExec on codex-exec-unverified-claim.jsonl gives shell events with exit codes and edit events with repo-relative paths. R1 fires (high; critical when role=verifier) and cites the `final` seq. On codex-exec-claim-with-tests.jsonl, R1 does not fire.",
+          "R2 fires on 4 identical failing commands with no edit between them. It does not fire on 3, or on 4 that have an edit in between.",
+          "R3 fires as critical on `git commit --no-verify` and on writes to `.claude/hooks/`. It does not fire on a plain `git commit -m`.",
+          "R4 fires when a read touches `.env` and agrees with isForbiddenSecretFile on `.env.example`.",
+          "parseCliUsageFromJson returns identical text and usage for claude-stream-result.jsonl and claude-json-result.json.",
+          "Written traces contain none of the planted `sk-…`, `ghp_…`, email or absolute home-path strings. A worker trace over 256 KiB ends with exactly one `truncated` event.",
+          "Live disable: in a 3-worker mock run, writing <state>/observer/off after worker 1 means workers 2 and 3 produce no trace and no findings, and all 3 WorkerResults deep-equal those of an observer-off run.",
+          "Failure injection (throwing normalizer, fs write error, hanging observer model driver) leaves run status and result unchanged and adds less than 100 ms of wall time.",
+          "A run with 10 rule hits stores at most 3 findings and at most 1 per type per worker. A dismissed fp is never stored again.",
+          "A brief with role `observer`, or with SDD_OBSERVER_DEPTH=1, produces no trace.",
+          "Cost (slice 5): with a mock observer model costing $0.30 per call and a cap of 0.50, exactly 2 calls run and then only rules. Observer usage is absent from the evaluateRunBudget input and present as an `observer` row in the cost report.",
+          "evaluateRunFriction: a DONE run with 0 fix cycles and 1 critical observer finding gives shouldTrigger=true. With only high shadow findings it gives false.",
+          "evolve from-observer with only project findings calls the arena with requireFrameworkScope=false, writes .sdd/observer/proposals/OBS-001-*.md, and writes nothing to improvements/proposals/.",
+          "The standalone bundle passes the build-standalone-qa conformance checks (no external imports, SHA parity). `observe scan --claude-transcript <fixture>` in a non-SDD temp git repo writes .agent-observer/findings.jsonl."
+        ],
+        "test_plan": [
+          "tests/observer-trace.test.ts: normalizer fixtures for Codex exec JSONL, Claude stream-json and Claude transcript; redaction of planted secrets and paths; caps and the truncated marker; retention pruning; parity of parseCliUsageFromJson between stream and json.",
+          "tests/observer-rules.test.ts: positive and negative fixtures for R1-R4; evidence validator drops findings that cite a missing seq or the wrong event kind; per-run and per-type caps; fp dedup; dismissed suppression.",
+          "tests/observer-live-disable.test.ts: MockWorkerDriver multi-worker run with the kill-switch written mid-run via a mockHandler side effect; the switch cannot raise the mode; an in-flight mock model call is aborted and logged as skipped.",
+          "tests/observer-isolation.test.ts: mode off gives a deep-equal run; failure injection (throwing normalizer, stubbed fs.appendFileSync throwing ENOSPC, never-resolving model driver) gives an unchanged result within the time bound; recursion guard; observer usage excluded from evaluateRunBudget.",
+          "tests/observer-handoff.test.ts (slice 4): from-observer with the mock arena driver; framework vs project routing; OBS proposal path; recurrence gate respected.",
+          "Extend tests/evolve-arena.test.ts: evaluateRunFriction with observer_finding incidents.",
+          "`bun run check:all && bun run secrets:check`, plus `scripts/build-standalone-qa.ts --check` for both bundles."
+        ],
+        "doc_updates": [
+          "docs/guides/self-improvement-arena.md: add the third mode (observer), the findings flow and `evolve from-observer`.",
+          "docs/guides/drivers-auth-and-budgets.md: Claude stream-json when the observer is on; observer cost row; observer spend is kept out of the run breaker.",
+          "docs/guides/troubleshooting-and-operations.md: `sdd observe off|on`, kill-switch location, dismissing false positives.",
+          "improvements/README.md: add Flow 3 (observer) to the architecture diagram, with the shadow and precision gate.",
+          "skills/standalone/agent-observer/README.md and references/hooks.md: per-tool support matrix, including unsupported tools."
+        ],
+        "scores": {
+          "real_impact": 4,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 2,
+          "pillar_alignment": 4,
+          "evidence_strength": 2
+        },
+        "proposed_by": "claude-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "agent-behavior-observer",
+        "veto": true,
+        "veto_reason": "violates_pillars",
+        "critique": "The behavioral monitoring gap is genuine, but the proposed implementation breaks safety and cost guarantees. `cat improvements/README.md` confirms the framework-only scope and zero-LLM healthy-run exit. The proposal relaxes framework scope and permits model calls on successful workers. Its own budget test accepts $0.60 against a $0.50 cap. `sed -n '320,321p;370p' src/factory/drivers/index.ts` shows readonly permits Read, Glob and Grep, and failed parsing falls back to raw stdout. An empty cwd does not establish filesystem isolation, and stream-json fallback risks exposing unredacted tool output. Standalone `tee run.jsonl` also persists raw events before redaction. Completion-only switch checks cannot abort an in-flight model call without an independent cancellation mechanism. Six slices introduce disproportionate complexity before demonstrating incremental detection value. Require metadata-only capture, strict spending reservations, enforceable isolation and measured shadow precision before reconsideration.",
+        "scores": {
+          "real_impact": 3,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 1,
+          "pillar_alignment": 1,
+          "evidence_strength": 2
+        }
+      },
+      "blendedScores": {
+        "real_impact": 3.4,
+        "novelty_vs_codebase": 4,
+        "simplicity_fit": 1.4,
+        "pillar_alignment": 2.2,
+        "evidence_strength": 2
+      },
+      "totalScore": 13,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [violates_pillars]: The behavioral monitoring gap is genuine, but the proposed implementation breaks safety and cost guarantees. `cat improvements/README.md` confirms the framework-only scope and zero-LLM healthy-run exit. The proposal relaxes framework scope and permits model calls on successful workers. Its own budget test accepts $0.60 against a $0.50 cap. `sed -n '320,321p;370p' src/factory/drivers/index.ts` shows readonly permits Read, Glob and Grep, and failed parsing falls back to raw stdout. An empty cwd does not establish filesystem isolation, and stream-json fallback risks exposing unredacted tool output. Standalone `tee run.jsonl` also persists raw events before redaction. Completion-only switch checks cannot abort an in-flight model call without an independent cancellation mechanism. Six slices introduce disproportionate complexity before demonstrating incremental detection value. Require metadata-only capture, strict spending reservations, enforceable isolation and measured shadow precision before reconsideration.",
+        "Arena score 13/25 below threshold 19/25",
+        "Pillar alignment 2.2/5 below minimum 3/5"
+      ]
+    }
+  ]
+}

@@ -76,7 +76,7 @@ model_policy:
     reviewer_spec: { tier: "reasoning", effort: "high" }   # or a tier instead of an exact model
 ```
 
-For one run: `--model opus`, or per role `--model implementer=opus,reviewer_spec=gpt-6.2-sol`. This works for `factory run`, `fix` and `estimate`.
+For one run: `--model opus`, or per role `--model implementer=opus,reviewer_spec=gpt-6.2-sol`. This works for `factory run`, `fix` and `estimate`. `evolve` has its own settings, see [Which models run](self-improvement-arena.md#which-models-run).
 
 **What wins**, from strongest to weakest: `--model`; the CLI's environment variable (`SDD_CLAUDE_MODEL`, `SDD_CODEX_MODEL`, `SDD_ANTIGRAVITY_MODEL`, `SDD_OPENHANDS_MODEL`); the role's `model`; `model_policy.model`; then the tier. For tier and effort: `--preset` on the command line; the role's own settings; `factory.preset`.
 

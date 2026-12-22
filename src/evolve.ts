@@ -13,10 +13,12 @@ import {
   type EvolutionChangeKind,
   type VerificationProfileId,
 } from "./evolve-critique.ts";
+import { sumTokenUsages } from "./cost-tracker.ts";
+import { describeEvolveModel, type EvolveModel, type EvolveSettings, loadEvolveSettings, resolveEvolveModel } from "./evolve-models.ts";
 import { createDriver, type MockWorkerHandler } from "./factory/drivers/index.ts";
 import { evaluateIncidentRecurrence, readIncidents } from "./factory/incidents.ts";
 import { buildFactoryRetro, type FactoryRetroReport } from "./factory/reliability.ts";
-import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver } from "./factory/types.ts";
+import type { FactoryRunResult, FactoryTimelineEntry, TokenUsage, WorkerBrief, WorkerDriver } from "./factory/types.ts";
 import { createVcsAdapter, type VcsAdapter } from "./factory/vcs/index.ts";
 import { loadProject } from "./loader.ts";
 import type { FactoryDriverId, LoadedProject, PullRequestRecord, SelfImproveConfig, VcsProviderId } from "./types.ts";
@@ -137,6 +139,8 @@ export interface EvolutionRunResult {
     reasons: string[];
   }>;
   arenaLogPath?: string;
+  /** What the arena's agents used. Excludes implementing a winner. */
+  usage?: TokenUsage;
   draftPr?: {
     specId: string;
     branch: string;
@@ -1074,19 +1078,22 @@ ${(scored.pitch.doc_updates ?? []).map((d) => `- ${d}`).join("\n") || "- Update 
   return relPath;
 }
 
-function resolveArenaModel(driverId: FactoryDriverId): string {
-  switch (driverId) {
-    case "claude-cli":
-      return process.env.SDD_CLAUDE_MODEL?.trim() || "claude-sonnet-5-5";
-    case "codex-cli":
-      return process.env.SDD_CODEX_MODEL?.trim() || "gpt-6.2-sol";
-    case "antigravity-cli":
-      return process.env.SDD_ANTIGRAVITY_MODEL?.trim() || "gemini-4-neon";
-    case "openhands":
-      return process.env.SDD_OPENHANDS_MODEL?.trim() || process.env.LLM_MODEL?.trim() || "claude-sonnet-5-5";
-    default:
-      return driverId;
-  }
+/** Looks up each driver's model once. A driver passed in as an object (tests) never triggers a lookup. */
+async function pickModels(
+  settings: EvolveSettings,
+  drivers: Array<{ id: FactoryDriverId; lookUp: boolean }>,
+  onEvent?: (msg: string) => void,
+): Promise<Map<FactoryDriverId, EvolveModel>> {
+  const picked = new Map<FactoryDriverId, EvolveModel>();
+  await Promise.all(
+    [...new Map(drivers.map((d) => [d.id, d])).values()].map(async ({ id, lookUp }) => {
+      const model = await resolveEvolveModel(settings, id, { lookUp });
+      picked.set(id, model);
+      if (model.warning) onEvent?.(`[EVOLVE] Warning: ${model.warning}`);
+      onEvent?.(`[EVOLVE] Model: ${describeEvolveModel(id, model)}`);
+    }),
+  );
+  return picked;
 }
 
 /**
@@ -1105,7 +1112,8 @@ export async function runAdversarialArena(opts: {
   mockHandler?: MockWorkerHandler;
   minScore?: number;
   maxProposals?: number;
-  timeoutMs?: number;
+  /** Models, effort and time limit. Defaults to `improvements/evolve.yaml`. */
+  settings?: EvolveSettings;
   /** Opt-in read-only web search permission; mechanically allowed ONLY for Role 1 Advocate in external-scout flow (IMP-008) */
   allowWebSearch?: boolean;
   /** Opt-in subtractive critique & harness-shedding mode (`evolve scout --critique`, IMP-014) */
@@ -1116,10 +1124,12 @@ export async function runAdversarialArena(opts: {
   winners: ScoredArenaCandidate[];
   rejected: ScoredArenaCandidate[];
   arenaLogPath: string;
+  usage: TokenUsage;
 }> {
   const minScore = opts.minScore ?? 19;
   const maxProposals = opts.maxProposals ?? 2;
-  const timeoutMs = opts.timeoutMs ?? 300_000;
+  const settings = opts.settings ?? loadEvolveSettings(opts.frameworkRoot);
+  const { timeoutMs } = settings;
   const effectiveAllowWebSearch = Boolean(opts.allowWebSearch && opts.flow === "external-scout");
   const inventory = buildCodebaseInventory(opts.frameworkRoot);
   const advocateIds: FactoryDriverId[] =
@@ -1136,6 +1146,15 @@ export async function runAdversarialArena(opts: {
   const skeptic = opts.skepticDriver ?? createDriver(opts.skepticDriverId, opts.mockHandler);
   const runId = `arena-${Date.now()}`;
   const perAdvocateCap = advocates.length > 1 ? 3 : 5;
+  const models = await pickModels(
+    settings,
+    [
+      ...advocates.map((a) => ({ id: a.id, lookUp: a.driver !== opts.advocateDriver })),
+      { id: skeptic.id, lookUp: skeptic !== opts.skepticDriver },
+    ],
+    opts.onEvent,
+  );
+  const agentsUsed: Array<{ role: string; driver: FactoryDriverId; model: string; effort: string; usage?: TokenUsage }> = [];
 
   opts.onEvent?.(
     `[ARENA] Role 1 (Advocate panel via ${advocates.map((a) => a.id).join(" + ")}): synthesizing concrete improvement candidates in parallel...`,
@@ -1147,8 +1166,9 @@ export async function runAdversarialArena(opts: {
         runId,
         role: "evolve_advocate",
         stage: `evolve:${opts.flow}:advocate:${adv.id}`,
-        model: resolveArenaModel(adv.id),
-        effort: "high",
+        model: models.get(adv.id)!.model,
+        modelChosen: true,
+        effort: models.get(adv.id)!.effort,
         cwd: opts.frameworkRoot,
         workerPreamblePath: ".claude/worker.md",
         pointers: ["improvements/README.md", "improvements/sources.yaml"],
@@ -1183,6 +1203,7 @@ ${inventory}
 ${opts.evidenceContext}`,
       };
       const advRes = await adv.driver.dispatch(advocateBrief);
+      agentsUsed.push({ role: "advocate", driver: adv.id, model: advocateBrief.model, effort: advocateBrief.effort, usage: advRes.usage });
       if (!advRes.ok) {
         opts.onEvent?.(`[ARENA] Advocate (${adv.id}) failed: ${advRes.error ?? advRes.summary}`);
       }
@@ -1228,8 +1249,9 @@ ${opts.evidenceContext}`,
       runId,
       role: "evolve_skeptic",
       stage: `evolve:${opts.flow}:skeptic`,
-      model: resolveArenaModel(opts.skepticDriverId),
-      effort: "high",
+      model: models.get(skeptic.id)!.model,
+      modelChosen: true,
+      effort: models.get(skeptic.id)!.effort,
       cwd: opts.frameworkRoot,
       workerPreamblePath: ".claude/worker.md",
       pointers: ["improvements/README.md"],
@@ -1254,6 +1276,7 @@ ${JSON.stringify(candidates, null, 2)}
     };
 
     const skRes = await skeptic.dispatch(skepticBrief);
+    agentsUsed.push({ role: "skeptic", driver: skeptic.id, model: skepticBrief.model, effort: skepticBrief.effort, usage: skRes.usage });
     if (!skRes.ok) {
       opts.onEvent?.(`[ARENA] Skeptic (${skeptic.id}) failed: ${skRes.error ?? skRes.summary}`);
     }
@@ -1298,6 +1321,8 @@ ${JSON.stringify(candidates, null, 2)}
   const winnerSlugs = new Set(winners.map((w) => slugify(w.pitch.slug || w.pitch.title)));
   const rejected = scored.filter((s) => !winnerSlugs.has(slugify(s.pitch.slug || s.pitch.title)));
 
+  const usage = sumTokenUsages(agentsUsed.map((a) => a.usage));
+
   // Persist Arena audit JSON
   const arenaDir = path.join(opts.frameworkRoot, "improvements/arena-runs");
   fs.mkdirSync(arenaDir, { recursive: true });
@@ -1313,6 +1338,8 @@ ${JSON.stringify(candidates, null, 2)}
         advocateDriver: advocates.map((a) => a.id).join("+"),
         advocateDrivers: advocates.map((a) => a.id),
         skepticDriver: skeptic.id,
+        agents: agentsUsed,
+        costUsd: usage.costUsd,
         webSearchEnabled: effectiveAllowWebSearch,
         minScore,
         candidatesEvaluated: scored.length,
@@ -1325,7 +1352,7 @@ ${JSON.stringify(candidates, null, 2)}
     "utf8",
   );
 
-  return { scored, winners, rejected, arenaLogPath: arenaLogRel };
+  return { scored, winners, rejected, arenaLogPath: arenaLogRel, usage };
 }
 
 /**
@@ -1404,7 +1431,8 @@ export async function applyImprovementSpec(opts: {
   vcsAdapter?: VcsAdapter;
   verificationCommand?: string[];
   allowGuardrailEdit?: boolean;
-  timeoutMs?: number;
+  /** Models, effort and time limit. Defaults to `improvements/evolve.yaml`. */
+  settings?: EvolveSettings;
   onEvent?: (msg: string) => void;
 }): Promise<ApplySpecResult> {
   const fwRoot = path.resolve(opts.frameworkRoot);
@@ -1441,7 +1469,16 @@ export async function applyImprovementSpec(opts: {
     const implDriver = opts.driver ?? createDriver(implDriverId);
     const revDriverId = opts.skepticDriver?.id ?? opts.skepticDriverId ?? implDriverId;
     const revDriver = opts.skepticDriver ?? createDriver(revDriverId);
-    const timeoutMs = opts.timeoutMs ?? 600_000;
+    const settings = opts.settings ?? loadEvolveSettings(fwRoot);
+    const { timeoutMs } = settings;
+    const models = await pickModels(
+      settings,
+      [
+        { id: implDriver.id, lookUp: !opts.driver },
+        { id: revDriver.id, lookUp: !opts.skepticDriver },
+      ],
+      opts.onEvent,
+    );
     const runId = `evolve-apply-${summary.id}-${Date.now()}`;
     const isSubtractive = isSubtractiveChangeKind(summary.changeKind);
     const verifyCmd =
@@ -1474,8 +1511,9 @@ export async function applyImprovementSpec(opts: {
       runId,
       role: "implementer",
       stage: `evolve_apply:${summary.id}`,
-      model: "reasoning",
-      effort: "high",
+      model: models.get(implDriver.id)!.model,
+      modelChosen: true,
+      effort: models.get(implDriver.id)!.effort,
       cwd: wtRoot,
       workerPreamblePath: ".claude/worker.md",
       pointers: [summary.filePath],
@@ -1525,8 +1563,9 @@ Rules:
       runId,
       role: "stage_reviewer",
       stage: `evolve_review:${summary.id}`,
-      model: "reasoning",
-      effort: "high",
+      model: models.get(revDriver.id)!.model,
+      modelChosen: true,
+      effort: models.get(revDriver.id)!.effort,
       cwd: wtRoot,
       workerPreamblePath: ".claude/worker.md",
       pointers: [summary.filePath],
@@ -1692,6 +1731,7 @@ export async function runEvolutionScout(opts: {
   critique?: boolean;
   minScore?: number;
   maxProposals?: number;
+  settings?: EvolveSettings;
   applyTop?: boolean;
   vcsProvider?: VcsProviderId;
   verificationCommand?: string[];
@@ -1740,6 +1780,7 @@ export async function runEvolutionScout(opts: {
     mockHandler: opts.mockHandler,
     minScore: opts.minScore ?? 19,
     maxProposals: opts.maxProposals ?? 2,
+    settings: opts.settings,
     allowWebSearch: Boolean(opts.web),
     critique: Boolean(opts.critique),
     onEvent: opts.onEvent,
@@ -1793,6 +1834,7 @@ export async function runEvolutionScout(opts: {
         skepticDriver: opts.skepticDriver,
         vcsProvider: opts.vcsProvider,
         verificationCommand: opts.verificationCommand,
+        settings: opts.settings,
         onEvent: opts.onEvent,
       });
       draftPr = {
@@ -1819,6 +1861,7 @@ export async function runEvolutionScout(opts: {
       reasons: r.rejectReasons,
     })),
     arenaLogPath: arena.arenaLogPath,
+    usage: arena.usage,
     draftPr,
   };
 }
@@ -1839,6 +1882,7 @@ export async function runPostRunSelfImprove(opts: {
   skepticDriver?: WorkerDriver;
   mockHandler?: MockWorkerHandler;
   apply?: boolean;
+  settings?: EvolveSettings;
   vcsProvider?: VcsProviderId;
   verificationCommand?: string[];
   onEvent?: (msg: string) => void;
@@ -1918,6 +1962,7 @@ export async function runPostRunSelfImprove(opts: {
     mockHandler: opts.mockHandler,
     minScore: cfg.min_arena_score ?? 19,
     maxProposals: cfg.max_proposals_per_run ?? 2,
+    settings: opts.settings,
     onEvent: opts.onEvent,
   });
 
@@ -1949,6 +1994,7 @@ export async function runPostRunSelfImprove(opts: {
       skepticDriver: opts.skepticDriver,
       vcsProvider: opts.vcsProvider,
       verificationCommand: opts.verificationCommand,
+      settings: opts.settings,
       onEvent: opts.onEvent,
     });
     draftPr = {
@@ -1975,6 +2021,7 @@ export async function runPostRunSelfImprove(opts: {
       reasons: r.rejectReasons,
     })),
     arenaLogPath: arena.arenaLogPath,
+    usage: arena.usage,
     draftPr,
   };
 }

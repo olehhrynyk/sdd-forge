@@ -17,6 +17,35 @@ Every improvement candidate — whether scouted from external sources or mined f
 
 ---
 
+### Which models run
+
+By default the arena uses the newest deep-reasoning model of each vendor, looked up on every run:
+
+| Driver | Model | Effort |
+|---|---|---|
+| `claude-cli` | newest Opus | `xhigh` |
+| `codex-cli` | newest Astra | `high` |
+| `antigravity-cli` | newest Neon | `high` |
+
+```bash
+bun run evolve models    # shows the exact models a run would use now
+```
+
+Change them in [improvements/evolve.yaml](../../improvements/evolve.yaml), which applies to `scout`, `from-run`, `apply` and the automatic post-run analysis. `latest:<family>` follows new releases; an exact name such as `claude-opus-5-6` stays fixed. For one run:
+
+```bash
+bun run evolve scout -- --driver claude-cli --skeptic-driver codex-cli \
+  --model claude-cli=claude-opus-5-6,codex-cli=latest:sol --effort claude-cli=high --timeout 3600
+```
+
+What wins, from strongest to weakest: these options; the CLI's environment variable (`SDD_CLAUDE_MODEL`, `SDD_CODEX_MODEL`, `SDD_ANTIGRAVITY_MODEL`); `improvements/evolve.yaml`; the defaults above.
+
+- **How the newest model is found.** Codex and Antigravity list their models. Claude Code does not, and its `opus` shortcut can lag behind a release, so SDD Forge asks the CLI for each version that could come next. This takes about 10 seconds and costs about a cent when a newer one exists.
+- **When a lookup fails,** you get a warning and the newest model SDD Forge already knows.
+- **Cost.** Each run prints what it cost and saves it, with the models used, in `improvements/arena-runs/`.
+
+---
+
 ## 2. Flow 1 — On-Demand External Innovation Scout (`evolve scout`)
 
 ### Step A — Feed Specific Repos, X.com Threads, or Research Notes via `evolve inbox`
@@ -53,7 +82,7 @@ bun run evolve scout -- --offline --driver antigravity-cli,codex-cli --skeptic-d
 bun run evolve scout -- --web --driver codex-cli --skeptic-driver claude-cli --max-proposals 2
 ```
 
-> **Tip on panel sizing:** Running 2 Advocates (`antigravity-cli,codex-cli`) -> 1 Skeptic (`claude-cli`) works great with `--offline` and `--max-proposals 3`. For broad `--web` sweeps, prefer a single `codex-cli` Advocate -> `claude-cli` Skeptic so the Skeptic stays well within its 5-minute review window.
+> **Tip on panel sizing:** Running 2 Advocates (`antigravity-cli,codex-cli`) -> 1 Skeptic (`claude-cli`) works great with `--offline` and `--max-proposals 3`. For broad `--web` sweeps, prefer a single `codex-cli` Advocate -> `claude-cli` Skeptic. Each agent call may take 30 minutes (`timeout_minutes` in `improvements/evolve.yaml`).
 
 ---
 

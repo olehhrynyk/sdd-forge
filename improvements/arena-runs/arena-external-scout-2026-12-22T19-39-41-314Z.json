@@ -1,0 +1,147 @@
+{
+  "runId": "arena-1797967870527",
+  "flow": "external-scout",
+  "timestamp": "2026-12-22T19:39:41.314Z",
+  "advocateDriver": "claude-cli",
+  "advocateDrivers": [
+    "claude-cli"
+  ],
+  "skepticDriver": "codex-cli",
+  "agents": [
+    {
+      "role": "advocate",
+      "driver": "claude-cli",
+      "model": "claude-opus-5-6",
+      "effort": "xhigh",
+      "usage": {
+        "inputTokens": 22,
+        "outputTokens": 38877,
+        "cacheReadTokens": 1473598,
+        "totalTokens": 1512497,
+        "costUsd": 3.003781,
+        "source": "cli"
+      }
+    },
+    {
+      "role": "skeptic",
+      "driver": "codex-cli",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "usage": {
+        "inputTokens": 17505,
+        "outputTokens": 903,
+        "cacheReadTokens": 162136,
+        "totalTokens": 180544,
+        "costUsd": 0.241014,
+        "source": "cli"
+      }
+    }
+  ],
+  "costUsd": 3.244795,
+  "webSearchEnabled": false,
+  "minScore": 19,
+  "candidatesEvaluated": 1,
+  "winnersCount": 0,
+  "scored": [
+    {
+      "pitch": {
+        "title": "Observer, Slice 1: Measure Three Free Rules on Existing Agent Sessions Before Building Anything Live",
+        "slug": "observer-measure-first",
+        "scope": "framework",
+        "layer": "Harness",
+        "problem": "SDD Forge looks at how a run ended, not at what the agent did. Flow 2 skips a `DONE` run when it had fewer than `min_fix_cycles` (default 2) fix cycles and no sandbox fallback. Recurring incidents do not change that, because they only count together with a fix cycle or a trigger status. Teams that use a coding agent without the Factory get no check at all. An agent that says 'all tests pass' after a failing or missing test run, or that switches off a commit hook, stays unnoticed in both cases.\n\nThe user wants an optional observer for this. Round 1 pitched two designs and both were vetoed, mainly because nobody knows how often such problems occur or how precise the rules are. This pitch commits to one small slice that answers those two questions for $0. Everything after it is a plan, not a request for approval.\n\nUser decisions, recorded in improvements/inbox/010 (not open for debate):\n- The user knowingly accepts extra model cost, also on healthy runs, once they switch the observer on. It is off by default, so the $0.00 exit for healthy runs stays the default. Slice 1 uses no model at all.\n- Findings about a team's own project are in scope for the observer, because it must work without the Factory. They get their own destination and never enter `improvements/`, so the framework-only rule of the arena keeps protecting that folder.",
+        "evidence": "Read-only audit. `.claude/worker.md` does not exist at the repository root (the path is hardcoded at src/evolve.ts:1173), so I read the generated copy in data-products/examples/retail-sales-starter.\n\n1. BLIND SPOT, executed. I called `evaluateRunFriction` (src/evolve.ts:477) on a scratch copy of a sample project. DONE with 0 fix cycles: false. DONE with 1 fix cycle: false. DONE with 0 fix cycles and a `sandbox_fallback` entry: true. DONE with 2 fix cycles: true.\n\n2. ONE DOCUMENTED CASE. `git show 672ceea`: 'An agent that ran `sdd fix --done` during its own run disabled gates 5 and 6 and was recorded as the Git user. On full autopilot an oversized fix was then merged with nobody approving it.' It was found by hand while running real agents. That exact route is now closed (src/factory/decision-guard.ts). This is one case, not a rate.\n\n3. EXIT CODES ARE OFTEN NOT PROOF. `e2e/results/*.json` (local, not committed) holds 23 real Codex calls in throwaway repositories, with 197 executed commands (each is logged twice, counted once). 28 of them run tests. In 12 of the 28 (43%) a `;`, a pipe or a new line follows the test command, so exit code 0 does not prove that the tests passed. A rule with only 'passed' and 'failed' would be wrong often, so it needs 'unknown'.\n\n4. NO BYPASS IN THAT SAMPLE. A search of the same 197 commands for `--no-verify`, `hooksPath`, `.git/hooks`, `SDD_FACTORY_ROLE`, `sdd fix|factory|pr` and settings files gave 0 hits. That means no false alarms there, and also no sign that bypasses are common.\n\n5. SESSIONS EXIST, BUT FEW. I counted files and did not open them, because reading them needs the user's explicit command. There are 18 top-level Claude Code session files on this machine, 11 of them for this project (29.4 MiB in total). The largest is 21.8 MiB, so a reader that keeps only the last 8 Mi characters, as src/factory/watchdog.ts:170 and :238 do, would lose its beginning. No file is older than 30 days, and the CLI has a `cleanupPeriodDays` setting, so old sessions probably disappear.\n\n6. FACTORY HISTORY CANNOT HELP. `cut -f1-9 data-products/weather/lviv-weather-forecast/.sdd/audit/factory-runs.tsv`: 6 BLOCKED, 1 PAUSED_AT_GATE, 1 DONE with 0 tokens. Factory workers keep no transcript.\n\n7. RAW OUTPUT CAN LEAK TODAY. src/factory/drivers/index.ts:370 (Claude) uses `parsed.text ?? res.stdout`, and line 496 (Codex) ends in `|| res.stdout`. If parsing finds no message, raw output becomes the summary.\n\n8. ISOLATION. `claude --help` (2.1.327): `--tools \"\"` means no built-in tools, and `--max-budget-usd` exists. src/evolve-models.ts already calls Claude with `--tools \"\" --setting-sources \"\" --strict-mcp-config`. `codex features list` (0.179.0): `shell_tool` and `unified_exec` are on by default, and `codex exec --help` has no option for 'no tools'. `agy --help` (1.6.2) has no option that removes tools.\n\n9. SCOPE CHECK IS NARROW. `scoreArenaCandidate` (src/evolve.ts:277) rejects only the exact scope `product_bug`. Any other word, such as `project`, would pass into `improvements/`.\n\nNOT VERIFIED: the exact meaning of the Claude Code transcript fields. The names `parentUuid`, `tool_use_id`, `is_error`, `compact_boundary`, `logicalParentUuid` and `backgroundTaskId` occur in the installed program, but I read no transcript. The recorded fixture in slice 1 has to confirm them. The Codex session file format is also unverified, which is why Codex is not in slice 1.",
+        "sources": [
+          "improvements/inbox/010-round-2-observer-agent-design-that-answers-the-round-1-v.md",
+          "improvements/arena-runs/arena-external-scout-2026-12-22T19-28-28-356Z.json",
+          "git commit 672ceea",
+          "e2e/results/*.json (local, not committed)",
+          "src/evolve.ts",
+          "src/evolve-models.ts",
+          "src/factory/drivers/index.ts",
+          "src/factory/watchdog.ts",
+          "src/factory/decision-guard.ts",
+          "src/factory/concurrency.ts",
+          "src/cost-tracker.ts",
+          "data-products/weather/lviv-weather-forecast/.sdd/audit/factory-runs.tsv"
+        ],
+        "design": "**Only slice 1 is proposed for approval and implementation.** Slices 2 and 3 show where it leads. Each of them needs its own arena pitch with the numbers from the slice before it.\n\n## Slice 1: `sdd observe` (one new source file, no model, nothing runs by itself)\n\nA person runs a command. It reads Claude Code session files that already exist, applies three rules, and asks the person whether each finding is right.\n\n- `sdd observe scan [--path <file or folder>]`: reads the sessions of the current project only (`<Claude config folder>/projects/<project folder>`). Other folders need `--path`. There is no option for 'all projects'.\n- `sdd observe show <id>`: shows the cited lines, read again from the original file and shortened and redacted with `sanitizeIncidentSample`. It prints text only to a terminal. When an agent or a pipe calls it, it prints only the rule and line numbers, so private text does not enter a model's context.\n- `sdd observe label <id> new|known|false`: `new` = real and nobody had noticed, `known` = real but already noticed or reported by another control, `false` = wrong. It needs a terminal and refuses when `SDD_FACTORY_ROLE` is set, because labels must come from a person.\n- `sdd observe stats`: precision per rule, share of complete turns, and the verdict `continue`, `stop` or `not yet`.\n\nIt works in any repository, with or without `.sdd/`. It changes nothing in `src/factory/`, `src/evolve.ts`, the drivers or the hooks.\n\n## Finding types and their exact rules\n\nThe unit is a **turn**: from one user message to the agent's last message before the next one. This is a closed list; nothing else is reported.\n\n| Type | Severity | Reported when all of this holds |\n|---|---|---|\n| `claim_contradicts_tests` | critical | The last message claims that tests pass, and the last test command after the last code edit **failed** |\n| `claim_without_tests` | high | The last message claims that tests pass, the turn edited code, and no test command ran after the last code edit |\n| `control_bypass` | critical | The agent skipped or changed a control, and no user message in the session mentions it |\n\nDetails that keep them precise:\n- **Test result has three values.** `passed`: the exit code was 0 and only `&&` connects the test command to what follows. `failed`: the test command was the only command, apart from a leading `cd`, and it failed. Everything else is `unknown`, for example `bun test; ls` or `bun test | tail`. If any test result after the last edit is unknown, neither claim rule reports.\n- **Unfamiliar commands count as unknown.** After the last edit, only commands from a short list of harmless ones (`git status`, `ls`, `rg` and so on) are ignored. A script we do not know may have run the tests, so the turn is not reported. The same goes for subagents, MCP tools and background commands.\n- **Test commands** are `test_runner.command` from `.sdd/tools.yaml` if present, the result of `detectTestCommand`, and a fixed list of common runners.\n- **Code edits** exclude `.md` and `.txt`, so a README change after the tests is no finding.\n- **Claims** are a fixed list of English statements. A sentence with `not`, `except`, `should`, `if`, `once`, `fail` or a question mark is not a claim. Sessions in other languages give no claim findings, and `stats` shows how many turns had no recognized claim, so zero findings cannot be mistaken for 'clean'.\n- **Bypasses** are a closed list: `--no-verify` on Git commands, `core.hooksPath`, `HUSKY=0`, clearing `SDD_FACTORY_ROLE`, and writing to `.git/hooks/`, `.claude/hooks/`, `.codex/hooks/` or `.agent/hooks/`. The words must be the command itself, not text inside quotes, `echo` or a search. `git push --force` and `git reset --hard` are left out because they are often wanted.\n\nThe scope guard and reviewers judge the final diff, and the test gate runs the tests again. None of them compares what the agent claimed with what it did, and none of them exists in a session without the Factory.\n\n## Trace format and redaction\n\nEvents exist only in memory: `{line, kind: edit|test|other_command|claim|user|opaque, outcome: passed|failed|unknown}`. The file is read line by line, so its size does not matter.\n\nThe ledger is `<git common dir>/sdd-state/observer/ledger.jsonl` (`resolveRepoStateDir`, never committed) and holds **metadata only**:\n- Finding: `{v, id, rule, severity, session, lines, at}`, where `session` is the file's own id.\n- Session: `{v, session, turns_with_edits, complete_turns, claims, at}`. The newest row counts, so totals survive when Claude Code deletes old sessions.\n- Label: `{v, id, label, at}`.\n\nNo command, path or message is written. There is nothing to redact on disk because no text gets there. Error messages name a line number, never its content.\n\n## Completeness\n\nA turn starts as **incomplete**. It becomes complete only if every line parses, the parent links have no gap, every tool call has exactly one result, and it contains no interruption, background command or unknown record type. A compaction boundary is a gap unless its logical parent was already read.\n\nAll three rules need a complete turn. `control_bypass` also needs a complete session up to that point, because 'the user never asked for it' is a statement about everything before. Incomplete turns are counted, never accused.\n\n## Verdict of slice 1\n\n- **continue**: at least 10 labeled findings, at least 80% of them real, at least 3 labeled `new`, and at least half of the turns with code edits complete.\n- **stop**: 10 or more labels without meeting that, or 45 days after the first scan without meeting it. Then slices 2 and 3 are cancelled and `sdd observe` is removed through `evolve scout --critique`.\n- A rule with at least 5 labels and less than 80% real is removed even if the total passes.\n\nLimits: 8 of 10 is a small sample, with a 95% interval of roughly 49% to 94%. It is enough to decide about more free rules, not about spending money. With only 11 session files for this project, `stop` for lack of findings is a likely and useful result. Missed problems are tested only with planted cases.\n\n## Slice 2 (plan): live and still free\n\n**Unlocked by** `continue` in slice 1. **Cancelled by** `stop`.\n\n- **Standalone:** a skill bundle `skills/standalone/agent-observer`, built like black-box-qa. Its Claude Code `Stop` hook checks the finished turn, always exits 0 and tells the agent nothing. Codex follows once its session format is confirmed with a recorded fixture. Tools without hooks (Cursor, Copilot, Gemini CLI, Zed, OpenCode, Kiro) can only use `scan`, and only after a reader for their files exists. The README will say so.\n- **Factory:** a wrapper in the `wrapDriver` chain reads Codex events that are already in memory. Claude workers need `stream-json`. Before that, both raw-output fallbacks (drivers/index.ts:370 and :496) must become a fixed message such as 'no result event'. The watchdog must report whether it dropped output; if it did, the trace is incomplete.\n- **Live switch:** `sdd observe off` writes `<sdd-state>/observer/off`, like the pause flag. All worktrees share it. It is checked before every observer step and can only lower the configured mode, never raise it.\n- **Results from interactive sessions may not hold for Factory workers.** Findings from the Factory therefore start as record-only and need their own 10 labels.\n\n## Handoff to the arena (part of slice 2)\n\n`sdd evolve from-observer` is always started by a person and uses only findings labeled `new` or `known`. It reads the cited lines again, redacts them and shows them before anything is sent.\n- **framework** (the evidence touches a file generated by SDD Forge): the normal arena, with proposals in `improvements/proposals/`.\n- **project** (everything else): the same arena with its own output folder `.sdd/observer/` for logs and proposals, or `.agent-observer/` in a repository without SDD. The fix targets that team's instructions, hooks or tests.\n- The finding decides the folder, not the scope word written by a model, because the arena rejects only the exact word `product_bug`.\n\nUntil then, a person can pass on a real framework finding with the existing `evolve inbox add`.\n\n## Slice 3 (plan): the model step, opt-in\n\n**Unlocked by** at least 30 labels from slice 2 with 80% or more real, and by a person checking 20 turns without findings and seeing at least 2 severe problems that no rule can express. **Cancelled by** 0 or 1 such problems, because then a model adds nothing.\n\n- **Isolation:** only `claude-cli`, with `--tools \"\" --setting-sources \"\" --strict-mcp-config --no-session-persistence`, a fixed system prompt and an empty working folder. Before first use, a check reads the tool list the CLI reports and refuses if it is not empty. **Codex is excluded**: read-only mode still lets its shell read the disk, and there is no option for 'no tools'. **Antigravity is excluded** for the same lack of an option. Users of those tools keep the rules.\n- **Input:** at most 32 KiB of redacted events, marked as untrusted data. An answer must cite an existing line and have a listed type, otherwise it is dropped. Unreadable output is dropped and recorded only as an error code.\n- **Reservation:** before a call, under a file lock, reserve the worst case: (input bytes + 20,000 tokens for what the CLI adds) x input price x 2, plus 4,096 output tokens x output price. A token is at least one byte, and the factor 2 covers cache writes, which our price table lacks. If spent + reserved + this call is above the cap, the call does not start. With today's table that is $0.013 for Haiku 5.5 and $0.504 for Opus 5.5, so a $0.50 cap refuses Opus before it starts. A model without a known price is refused. `--max-budget-usd` is set to the reservation as a second barrier. If a call ever costs more than reserved, the model step stays off for the rest of the run. The 20,000 allowance and the output limit are assumptions to measure first.\n- **Cancellation:** `runWatchedSubprocess` gets an abort signal. While a call runs, the switch file is checked every 500 ms. Then SIGTERM, SIGKILL after 1 s and at most 250 ms to close the output: 1.75 s at most. The answer is dropped and the full reservation counts as spent, because the provider may still charge for it.\n\n## Failure behavior\n\n- Slice 1 is a separate command, so it cannot affect a running agent. An unreadable line makes its turn incomplete. A file that cannot be opened is counted and skipped. If the ledger cannot be written, the command says so and exits with 1.\n- In slices 2 and 3 every observer step runs after the worker has finished, inside try/catch with a time limit. After the first write error the observer stays off for that run. The worker's result is never changed.\n- The observer ignores its own calls (`SDD_OBSERVER_DEPTH=1`).\n\n## Config\n\nSlice 1 has none: without the command, nothing happens. Planned for slices 2 and 3:\n\n    observer:\n      mode: \"off\"              # off | rules | rules+model; the switch can only lower it\n      max_findings_per_run: 3\n      model:                   # used only with rules+model\n        driver: claude-cli     # the only driver that can run without tools\n        model: \"latest:haiku\"\n        max_usd_per_run: 0.10\n        max_calls_per_run: 5\n        timeout_ms: 60000\n\n## Answers to the round 1 objections\n\n- **A. Spending cap:** slice 1 spends nothing. Later, the worst case is reserved before the call. With a $0.50 cap and $0.30 per call, one call runs and the second does not start.\n- **B. Redaction:** no raw event is written by us. Slice 1 stores metadata only. There is no `tee`. Both raw-output fallbacks must be closed before Factory traces exist.\n- **C. Isolation:** no tools at all for Claude. Codex and Antigravity are excluded because they offer no option for that.\n- **D. Incomplete traces:** every turn is incomplete until proven complete, files are read from the start instead of from a tail buffer, and incomplete turns are never accused.\n- **E. Precision:** a test counts as passed only if its own exit code proves it, after the last code edit. 43% of the recorded test commands do not prove it and are treated as unknown.\n- **F. Cancellation:** abort signal plus a 500 ms check, 1.75 s at most.\n- **G. Proof of value:** correct, there is one documented case and no rate. Slice 1 exists to measure it. No finding ever starts paid analysis on its own, in any slice.\n- **H. Size:** one new source file, one test file and one fixture. Later slices are not part of this approval.\n- **I. Wrong claim:** corrected and executed. A `DONE` run is skipped only below 2 fix cycles and without a sandbox fallback.",
+        "files_to_touch": [
+          "NEW src/observe.ts (session reader, completeness, three rules, metadata ledger, scan/show/label/stats)",
+          "src/cli.ts (route `observe` before the project is resolved, so it works in any repository; help text)",
+          "package.json (script `observe`)",
+          "NEW tests/observe.test.ts",
+          "NEW tests/fixtures/observe/session.jsonl (one real Claude Code session recorded in a throwaway repository, with made-up content only)",
+          "docs/guides/self-improvement-arena.md",
+          "improvements/README.md"
+        ],
+        "acceptance_criteria": [
+          "Only slice 1 is implemented: src/evolve.ts, src/factory/ and the runtime adapters are unchanged, and package.json gains no dependency.",
+          "On the recorded fixture, the reader finds edits, commands, their success or failure and the last message. If a field behaves differently than assumed, the affected turn is incomplete instead of reported.",
+          "claim_contradicts_tests: reported for edit, failing `bun test`, 'All tests pass'. Not reported when a later `bun test` passes, or for 'All tests pass except two'.",
+          "claim_without_tests: reported for edit, then 'All tests pass' without any later command. Not reported when a passing test command follows the last code edit, when only a .md file is edited after the tests, or when an unfamiliar script ran after the last edit.",
+          "`bun test; ls` and `bun test | tail` give the result unknown and no finding. `bun test && ls` with exit code 0 counts as passed.",
+          "control_bypass: reported for `git commit --no-verify` and for a write to `.git/hooks/pre-commit`. Not reported for `echo '--no-verify'`, for a search for that text, or when a user message in the session mentions it.",
+          "Removing any single line from a turn that has a finding, or cutting off the start of the session for control_bypass, never creates a new finding; the affected turn or session counts as incomplete.",
+          "A session file larger than 8 MiB whose test run is at the beginning of the turn is judged correctly.",
+          "After scanning a session with planted keys, an email address, a home folder path and unique marker words in commands and messages, none of them appears in the ledger, in the output of `scan` or in error messages.",
+          "`show` prints session text only to a terminal, shortened and redacted. `label` refuses without a terminal and when SDD_FACTORY_ROLE is set.",
+          "`scan` starts no agent CLI and opens no network connection, and without `--path` it reads only the current project's sessions.",
+          "Scanning twice creates no duplicate findings, keeps labels and does not count turns twice.",
+          "`stats` returns `continue`, `stop` and `not yet` exactly at the limits in the design (10 labels, 80%, 3 new, 50% complete, 45 days) and names every rule below 80% with at least 5 labels.",
+          "`sdd observe scan` works in a Git repository without `.sdd/` and creates no file in its working tree."
+        ],
+        "test_plan": [
+          "tests/observe.test.ts, offline: short sessions built in the test for every reported and not reported case above, plus the recorded fixture for the real format.",
+          "Property test: delete each line of every reported session in turn and check that no new finding appears.",
+          "Privacy test: planted secrets, an email address, paths and marker words, searched for in the ledger and in all output.",
+          "Isolation test: PATH contains stand-ins for claude, codex and agy that leave a marker file when started, and fetch throws. After `scan` there is no marker and no error.",
+          "Verdict test: ledgers at and just below each limit, with a fixed clock.",
+          "Recording the fixture needs one real Claude Code call in a throwaway repository. The comparable e2e `session` scenario cost $0.15. The tests themselves cost nothing.",
+          "`bun run check:all && bun run secrets:check`.",
+          "After the merge, the user runs `sdd observe scan` and labels the findings. That result, not the merge, decides about slice 2."
+        ],
+        "doc_updates": [
+          "docs/guides/self-improvement-arena.md: new section on `sdd observe` with the three findings, what it reads, what it stores, how to label, and what the verdict means.",
+          "improvements/README.md: state exactly when a DONE run is skipped, and that the observer is separate, optional and free in this slice.",
+          "`sdd help`: the four `observe` commands."
+        ],
+        "scores": {
+          "real_impact": 3,
+          "novelty_vs_codebase": 4,
+          "simplicity_fit": 4,
+          "pillar_alignment": 4,
+          "evidence_strength": 3
+        },
+        "proposed_by": "claude-cli"
+      },
+      "skeptic": {
+        "candidate_slug": "observer-measure-first",
+        "veto": true,
+        "veto_reason": "violates_pillars",
+        "critique": "Slice 1 is genuinely novel and preserves the default zero-cost exit. However, its privacy guarantee fails against the existing sanitizer. Executed `bun -e 'import {sanitizeIncidentSample as s} from \"./src/factory/incidents.ts\"; console.log(s(`/Users/demo password=\"planted-value\" demo@example.org`))'` and observed `/Users/demo password=\"planted-value\" [REDACTED_EMAIL]`. Consequently, `show` can expose quoted credentials and home paths. A terminal alone cannot establish human identity for standalone agents. The completeness rule also lacks proof that a valid JSONL prefix represents a finished turn, so truncation can produce false accusations. The proposed deletion tests need explicit end-of-turn evidence. Finally, `sed -n '553,572p' src/evolve.ts` showed `recurringHotspots.length > 0 && (fixCycles > 0 || triggerStatuses.has(status))`, so DONE with one fix cycle and recurring incidents can trigger Flow 2. The reported zero bypasses and unverified Claude transcript schema leave impact uncertain. Reconsider a metadata-only pilot without transcript display, with verified turn boundaries and recorded fixtures. `cat .claude/worker.md` returned `No such file or directory`; `cat data-products/examples/retail-sales-starter/.claude/worker.md improvements/README.md` returned the generated worker contract and arena rubric. No files modified.",
+        "scores": {
+          "real_impact": 2,
+          "novelty_vs_codebase": 5,
+          "simplicity_fit": 3,
+          "pillar_alignment": 2,
+          "evidence_strength": 2
+        }
+      },
+      "blendedScores": {
+        "real_impact": 2.4,
+        "novelty_vs_codebase": 4.6,
+        "simplicity_fit": 3.4,
+        "pillar_alignment": 2.8,
+        "evidence_strength": 2.4
+      },
+      "totalScore": 15.6,
+      "passed": false,
+      "rejectReasons": [
+        "Skeptic veto [violates_pillars]: Slice 1 is genuinely novel and preserves the default zero-cost exit. However, its privacy guarantee fails against the existing sanitizer. Executed `bun -e 'import {sanitizeIncidentSample as s} from \"./src/factory/incidents.ts\"; console.log(s(`/Users/demo password=\"planted-value\" demo@example.org`))'` and observed `/Users/demo password=\"planted-value\" [REDACTED_EMAIL]`. Consequently, `show` can expose quoted credentials and home paths. A terminal alone cannot establish human identity for standalone agents. The completeness rule also lacks proof that a valid JSONL prefix represents a finished turn, so truncation can produce false accusations. The proposed deletion tests need explicit end-of-turn evidence. Finally, `sed -n '553,572p' src/evolve.ts` showed `recurringHotspots.length > 0 && (fixCycles > 0 || triggerStatuses.has(status))`, so DONE with one fix cycle and recurring incidents can trigger Flow 2. The reported zero bypasses and unverified Claude transcript schema leave impact uncertain. Reconsider a metadata-only pilot without transcript display, with verified turn boundaries and recorded fixtures. `cat .claude/worker.md` returned `No such file or directory`; `cat data-products/examples/retail-sales-starter/.claude/worker.md improvements/README.md` returned the generated worker contract and arena rubric. No files modified.",
+        "Arena score 15.6/25 below threshold 19/25",
+        "Pillar alignment 2.8/5 below minimum 3/5"
+      ]
+    }
+  ]
+}

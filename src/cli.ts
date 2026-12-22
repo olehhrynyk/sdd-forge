@@ -27,6 +27,7 @@ import {
   runPostRunSelfImprove,
 } from "./evolve.ts";
 import { runSkillAbEval } from "./evolve-ab.ts";
+import { describeEvolveModel, EVOLVE_CONFIG_PATH, loadEvolveSettings, resolveEvolveModel } from "./evolve-models.ts";
 import { evaluateImprovementOutcomes } from "./evolve-outcomes.ts";
 import {
   DOMAIN_PACKS,
@@ -222,7 +223,7 @@ Usage:
   bun src/cli.ts factory outcome --pr <PR-ID> --status <merged|reverted|escaped_defect|held> [--initiative <id>] [--undo-tier <NO_UNDO|CLEANUP_UNDO|ONE_CLICK_UNDO>] [--note "<why>"] [--root <dir>]
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
-  bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--apply] | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live --max-usd <N>] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-XXX> | apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-XXX> --reason "<why>"] [--root <dir>]
+  bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--model <driver>=<model>,...] [--effort <level> | <driver>=<level>,...] [--timeout <seconds>] [--apply] | models | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live --max-usd <N>] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-XXX> | apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-XXX> --reason "<why>"] [--root <dir>]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
   bun src/cli.ts fix "<what to fix>" [file ...] [--id DATA-42] [--driver <id>] [--model <m>] [--base <branch>] [--no-run] [--yes] [--root <dir>]
   bun src/cli.ts fix [--id <id> | --approve <id> | --done [file ...]] [--root <dir>]
@@ -1896,7 +1897,51 @@ async function main() {
       return;
     }
 
+    const evolveSettings = () => {
+      const timeoutSeconds = flags.timeout === undefined ? undefined : Number(flags.timeout);
+      if (timeoutSeconds !== undefined && !(timeoutSeconds >= 10)) {
+        console.error(`Invalid --timeout '${flags.timeout}'. Expected number of seconds >= 10.`);
+        process.exit(1);
+      }
+      for (const flag of ["model", "effort"]) {
+        if (flags[flag] === true) {
+          console.error(`Option '--${flag}' needs a value.`);
+          process.exit(1);
+        }
+      }
+      try {
+        return loadEvolveSettings(fwRoot, {
+          model: flags.model as string | undefined,
+          effort: flags.effort as string | undefined,
+          timeoutSeconds,
+        });
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    };
+
+    if (action === "models") {
+      const settings = evolveSettings();
+      const ids = (typeof flags.driver === "string" ? flags.driver.split(",") : ["claude-cli", "codex-cli", "antigravity-cli"]) as FactoryDriverId[];
+      let failed = false;
+      for (const id of ids) {
+        try {
+          const model = await resolveEvolveModel(settings, id);
+          console.log(describeEvolveModel(id, model));
+          if (model.warning) console.log(`  Warning: ${model.warning}`);
+        } catch (err) {
+          failed = true;
+          console.error(`${id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      console.log(`Time limit per agent call: ${settings.timeoutMs / 60_000} min. Change these in ${EVOLVE_CONFIG_PATH}.`);
+      if (failed) process.exit(1);
+      return;
+    }
+
     if (action === "scout") {
+      const settings = evolveSettings();
       const rawDriver = typeof flags.driver === "string" ? flags.driver : "claude-cli";
       const driverIds = rawDriver
         .split(",")
@@ -1915,6 +1960,7 @@ async function main() {
         critique: Boolean(flags.critique),
         minScore: typeof flags["min-score"] === "string" ? Number(flags["min-score"]) : undefined,
         maxProposals: typeof flags["max-proposals"] === "string" ? Number(flags["max-proposals"]) : undefined,
+        settings,
         applyTop: Boolean(flags.apply),
         vcsProvider: typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : undefined,
         onEvent: (m) => console.log(m),
@@ -1937,6 +1983,7 @@ async function main() {
           console.log(`    - ${r.slug} (${r.totalScore}/25): ${r.reasons.join("; ")}`);
         }
       }
+      if (res.usage) console.log(`  Cost     : $${(res.usage.costUsd ?? 0).toFixed(2)} (${res.usage.totalTokens} tokens)`);
       if (res.arenaLogPath) console.log(`  Arena Log: ${res.arenaLogPath}`);
       if (res.draftPr) {
         console.log(
@@ -1955,6 +2002,7 @@ async function main() {
         initiativeId,
         driverId: drv,
         skepticDriverId: skDrv,
+        settings: evolveSettings(),
         apply: Boolean(flags.apply),
         vcsProvider: typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : undefined,
         onEvent: (m) => console.log(m),
@@ -1973,6 +2021,7 @@ async function main() {
           console.log(`  - ${w.id} (${w.totalScore}/25): ${w.title} -> ${w.specPath}`);
         }
       }
+      if (res.usage) console.log(`  Cost: $${(res.usage.costUsd ?? 0).toFixed(2)} (${res.usage.totalTokens} tokens)`);
       if (res.draftPr) {
         console.log(
           `  Draft PR: ${res.draftPr.prId ?? "(none)"} on branch '${res.draftPr.branch}' (verified=${res.draftPr.verified}${res.draftPr.error ? `, error=${res.draftPr.error}` : ""})`,
@@ -1996,6 +2045,7 @@ async function main() {
         skepticDriverId: skDrv,
         vcsProvider: typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : "local-git",
         allowGuardrailEdit: Boolean(flags["allow-guardrail-edit"]),
+        settings: evolveSettings(),
         onEvent: (m) => console.log(m),
       });
       if (!res.ok) {
@@ -2090,7 +2140,7 @@ async function main() {
     }
 
     console.error(
-      `Unknown evolve subcommand: '${action}'. Use 'scout', 'from-run', 'outcomes', 'ab', 'inbox', 'list', 'show', 'apply', or 'reject'.`,
+      `Unknown evolve subcommand: '${action}'. Use 'scout', 'from-run', 'models', 'outcomes', 'ab', 'inbox', 'list', 'show', 'apply', or 'reject'.`,
     );
     process.exit(1);
   }
