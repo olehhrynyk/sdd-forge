@@ -351,14 +351,14 @@
     ".claude/worker.md": "a7c725b0f67dd2e8",
     ".codex-plugin/plugin.json": "a6d4f671ae401432",
     ".codex/hooks/sdd-pre-tool-use.sh": "c6028d874381f87d",
-    "AGENTS.md": "6d4b3f8f40c14588",
-    "CLAUDE.md": "4573579fbb92335d",
-    "GEMINI.md": "5d3d7d9a2ea0e1c1",
+    "AGENTS.md": "ca3d422f6b59504e",
+    "CLAUDE.md": "93367787fdf4c9df",
+    "GEMINI.md": "dd44c1bedd0d3240",
     "openspec/changes/lviv-weather-forecast/design.md": "cf7429628b160cfb",
     "openspec/changes/lviv-weather-forecast/proposal.md": "6cc01268a7c66b01",
     "openspec/changes/lviv-weather-forecast/specs/lviv-weather-forecast/spec.md": "349d92218907c1c5",
     "openspec/changes/lviv-weather-forecast/tasks.md": "91cf67a2be9e1795",
-    "openspec/project.md": "053d4c7858decad0"
+    "openspec/project.md": "30573dbf4e0a8b9a"
   },
   "merged": {
     ".agent/hooks.json": {},

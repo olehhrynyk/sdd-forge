@@ -114,9 +114,22 @@ def table_checksums(warehouse_dir, sqlite_path):
     return {name: _checksum(rows, KEYS[name]) for name, rows in _tables(warehouse_dir, sqlite_path).items()}
 
 
+def linked_contract(odps_path):
+    """The one data contract that every output port of the product links to by its id."""
+    odps_path = Path(odps_path)
+    ids = set(re.findall(r'^\s+contractId:\s*"([^"]+)"', odps_path.read_text(), re.M))
+    if len(ids) != 1:
+        raise ValueError(f"contract mismatch: ODPS must reference exactly one ODCS contract, found {sorted(ids)}")
+    contract_id = ids.pop()
+    for path in sorted((odps_path.parent / "contracts/odcs").glob("*.odcs.yaml")):
+        if re.search(rf'^id:\s*"{re.escape(contract_id)}"', path.read_text(), re.M):
+            return path
+    raise ValueError(f"contract mismatch: ODCS contract '{contract_id}' not found")
+
+
 def declared_sla(odps_path):
-    text = Path(odps_path).read_text()
-    freshness = re.search(r'dimension:\s*"freshness"\s*objective:\s*(\d+)\s*unit:\s*"minutes"', text)
+    text = linked_contract(odps_path).read_text()
+    freshness = re.search(r'property:\s*"freshness"\s*value:\s*(\d+)\s*unit:\s*"minutes"', text)
     completion = re.search(r"within (\d+) milliseconds", text)
     return (int(freshness.group(1)) if freshness else None,
             int(completion.group(1)) if completion else None)
@@ -132,7 +145,7 @@ def verify_sla(sqlite_path, odps_path, elapsed_ms, now, metrics=None):
     metrics["duration_ms"] = round(elapsed_ms)
     freshness_min, completion_ms = declared_sla(odps_path)
     if freshness_min is None or completion_ms is None:
-        return ["SLA objectives (freshness minutes / completion milliseconds) missing from manifest"]
+        return ["SLA objectives (freshness minutes / completion milliseconds) missing from the contract"]
     if elapsed_ms > completion_ms:
         failures.append(f"SLA pipelineCompletion: {elapsed_ms:.0f}ms > {completion_ms}ms")
     with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
@@ -223,15 +236,10 @@ def _odcs_schema(text):
 
 
 def verify_contracts(sqlite_path, odps_path=ODPS_PATH):
-    odps_path = Path(odps_path)
-    odps = odps_path.read_text()
-    urls = {m.group(1) for m in re.finditer(r'(?:contractURL|specsURL):\s*"([^"]+)"', odps)}
-    if len(urls) != 1:
-        return [f"contract mismatch: ODPS must reference exactly one ODCS contract, found {sorted(urls)}"]
-    contract_path = odps_path.parent / urls.pop()
-    if not contract_path.is_file():
-        return [f"contract mismatch: ODCS contract {contract_path.name} not found"]
-    contract = _odcs_schema(contract_path.read_text())
+    try:
+        contract = _odcs_schema(linked_contract(odps_path).read_text())
+    except ValueError as exc:
+        return [str(exc)]
     failures = []
     with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as conn:
         for table in (DAILY, METRICS):

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Generates presentation-ready SDD Delivery, Data Product (ODPS 4.0 + ODCS v3.1),
+ * Generates presentation-ready SDD Delivery, Data Product (ODPS + ODCS),
  * and Exhaustive Governance Verification Reports in both:
  *   - reports/sdd-delivery-report.md   (Markdown for PRs / docs / Notion)
  *   - reports/sdd-delivery-report.html (Self-contained offline HTML presentation report)
@@ -11,6 +11,8 @@
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
+import { customProperty } from "../../../../src/data-product/product.ts";
+import { readProjectProduct } from "../../../../src/data-product/project.ts";
 import { validateOdpsFile } from "../../../../skills/packs/open-data-product/scripts/validate-odps.ts";
 import { generateSolutionArchitectureDoc } from "../../../../src/architecture-docs.ts";
 import { buildAllEmittedFiles, compileProject } from "../../../../src/compiler.ts";
@@ -67,7 +69,7 @@ interface ReportCheck {
   category:
     | "Stage Gatekeeper"
     | "Framework & Integrity"
-    | "ODPS 4.0 & ODCS v3.1"
+    | "ODPS & ODCS"
     | "Live Schema Conformance"
     | "Stage 6 Reconciliation"
     | "Reliability, Security & Evals";
@@ -81,52 +83,6 @@ const dag = computeTaskWaves(project.context.tasks ?? []);
 const effectiveGates = resolveEffectiveGates(project.config, project.context, project.activePacks);
 const emittedFiles = buildAllEmittedFiles(project);
 
-interface OdpsDetailsEntry {
-  name?: string;
-  productID?: string;
-  valueProposition?: string;
-  description?: string;
-  productSeries?: string;
-  visibility?: string;
-  status?: string;
-  type?: string;
-  categories?: string[];
-  tags?: string[];
-  outputFileFormats?: string[];
-}
-
-interface OdpsPricingPlan {
-  name?: string;
-  price?: string | number;
-  priceCurrency?: string;
-  billingDuration?: string;
-  unit?: string;
-  maxTransactionQuantity?: string | number;
-}
-
-interface OdpsPortEntry {
-  outputPortType?: string;
-  authenticationMethod?: string;
-  format?: string;
-  accessURL?: string;
-  specsURL?: string;
-}
-
-interface OdpsDocument {
-  version?: string;
-  schema?: string;
-  product?: {
-    details?: Record<string, OdpsDetailsEntry>;
-    dataHolder?: { organization?: string; owner?: string; steward?: string };
-    contract?: { id?: string; type?: string; contractVersion?: string; contractURL?: string };
-    license?: { name?: string; url?: string; title?: { en?: string } };
-    SLA?: { declarative?: { default?: { dimensions?: Array<{ dimension: string; displaytitle?: { en?: string }; objective: number; unit: string }> } } };
-    dataQuality?: { declarative?: { default?: { dimensions?: Array<{ dimension: string; displaytitle?: { en?: string }; objective: number; unit: string }> } } };
-    pricingPlans?: { declarative?: { en?: OdpsPricingPlan[] } };
-    dataAccess?: Record<string, OdpsPortEntry>;
-  };
-}
-
 interface OdcsColumn {
   name?: string;
   logicalType?: string;
@@ -135,14 +91,27 @@ interface OdcsColumn {
   primaryKey?: boolean;
   classification?: string;
   description?: string;
+  partitioned?: boolean;
+  criticalDataElement?: boolean;
+  transformLogic?: string;
+  quality?: OdcsQualityRule[];
 }
 
 interface OdcsQualityRule {
   dimension?: string;
   type?: string;
   description?: string;
-  rule?: string;
+  metric?: string;
+  query?: string;
+  mustBe?: number;
   severity?: string;
+}
+
+interface OdcsServiceLevel {
+  property: string;
+  value: string | number;
+  unit?: string;
+  description?: string;
 }
 
 interface OdcsDocument {
@@ -153,39 +122,34 @@ interface OdcsDocument {
   version?: string;
   status?: string;
   domain?: string;
-  dataProduct?: string;
-  schema?: Array<{ name?: string; physicalName?: string; properties?: OdcsColumn[] }>;
-  quality?: OdcsQualityRule[];
+  servers?: Array<{ server?: string; path?: string }>;
+  schema?: Array<{ name?: string; physicalName?: string; properties?: OdcsColumn[]; quality?: OdcsQualityRule[] }>;
+  slaProperties?: OdcsServiceLevel[];
+  price?: { priceAmount?: number; priceCurrency?: string; priceUnit?: string };
 }
 
-// --- Load ODPS 4.0 + ODCS v3.1 Data Product metadata ---
-const hasOdps = fs.existsSync(ODPS_PATH);
-const odpsDoc = hasOdps ? (Bun.YAML.parse(fs.readFileSync(ODPS_PATH, "utf8")) as OdpsDocument) : null;
-const odpsValidation = hasOdps ? validateOdpsFile(ODPS_PATH) : null;
-const odpsDetails: OdpsDetailsEntry | null =
-  odpsDoc?.product?.details?.en ??
-  (odpsDoc?.product?.details ? Object.values(odpsDoc.product.details)[0] ?? null : null);
-const odpsHolder = odpsDoc?.product?.dataHolder ?? null;
-const odpsLicense = odpsDoc?.product?.license ?? null;
-const odpsSlaDims: Array<{ dimension: string; displaytitle?: { en?: string }; objective: number; unit: string }> =
-  odpsDoc?.product?.SLA?.declarative?.default?.dimensions ?? [];
-const odpsQualityDims: Array<{ dimension: string; displaytitle?: { en?: string }; objective: number; unit: string }> =
-  odpsDoc?.product?.dataQuality?.declarative?.default?.dimensions ?? [];
-const odpsPricingPlans: OdpsPricingPlan[] = odpsDoc?.product?.pricingPlans?.declarative?.en ?? [];
-const odpsPorts: Array<[string, OdpsPortEntry]> = odpsDoc?.product?.dataAccess
-  ? Object.entries(odpsDoc.product.dataAccess)
-  : [];
+// --- Load the data product (ODPS) and its data contract (ODCS) ---
+const productFile = readProjectProduct(ODPS_PATH);
+const product = productFile?.product ?? null;
+const odpsValidation = product ? validateOdpsFile(ODPS_PATH) : null;
+const odpsDoc = product ? (Bun.YAML.parse(fs.readFileSync(ODPS_PATH, "utf8")) as Record<string, any>) : null;
+const teamName: string = odpsDoc?.team?.name ?? "—";
+const memberWithRole = (role: string): string =>
+  (odpsDoc?.team?.members ?? []).find((m: { role?: string }) => m.role === role)?.username ?? "—";
+const license = { name: customProperty(odpsDoc, "license") ?? "—", url: customProperty(odpsDoc, "licenseUrl") ?? "—" };
 
-const odcsContractUrl = odpsDoc?.product?.contract?.contractURL;
-const odcsFullPath =
-  typeof odcsContractUrl === "string" ? path.resolve(path.dirname(ODPS_PATH), odcsContractUrl) : null;
-const odcsDoc =
-  odcsFullPath && fs.existsSync(odcsFullPath)
-    ? (Bun.YAML.parse(fs.readFileSync(odcsFullPath, "utf8")) as OdcsDocument)
-    : null;
-const odcsSchemaTable = Array.isArray(odcsDoc?.schema) ? odcsDoc.schema[0] : null;
-const odcsColumns: OdcsColumn[] = Array.isArray(odcsSchemaTable?.properties) ? odcsSchemaTable.properties : [];
-const odcsQualityRules: OdcsQualityRule[] = Array.isArray(odcsDoc?.quality) ? odcsDoc.quality : [];
+const odcsDoc = (productFile?.contracts[0]?.doc as OdcsDocument | undefined) ?? null;
+const odcsSchemaTable = odcsDoc?.schema?.[0] ?? null;
+const odcsColumns: OdcsColumn[] = odcsSchemaTable?.properties ?? [];
+const serviceLevels: OdcsServiceLevel[] = odcsDoc?.slaProperties ?? [];
+const price = odcsDoc?.price ? `${odcsDoc.price.priceAmount} ${odcsDoc.price.priceCurrency}/${odcsDoc.price.priceUnit}` : "—";
+const serverPath = odcsDoc?.servers?.[0]?.path ?? "—";
+/** Every quality rule with the table or column it is about. */
+const qualityRules = [
+  ...(odcsSchemaTable?.quality ?? []).map((rule) => ({ on: odcsSchemaTable?.name ?? "", rule })),
+  ...odcsColumns.flatMap((c) => (c.quality ?? []).map((rule) => ({ on: c.name ?? "", rule }))),
+];
+const describeRule = (q: OdcsQualityRule): string => `${q.query ?? q.metric} == ${q.mustBe}`;
 
 // --- Load Prep Scan & Current State Delta ---
 const scanData = fs.existsSync(SCAN_PATH)
@@ -368,43 +332,42 @@ addCheck(
     : upstreamCheck.errors.slice(0, 2).join("; "),
 );
 
-// Category C: ODPS 4.0 & ODCS v3.1 Contract Cross-Validation
+// Category C: data product and data contract
 if (odpsValidation) {
+  const problems = (pattern: RegExp) => odpsValidation.errors.filter((e) => pattern.test(e));
   addCheck(
-    "ODPS 4.0 & ODCS v3.1",
-    "odps_4_0_manifest_schema",
+    "ODPS & ODCS",
+    "odps_product_file",
     odpsValidation.ok,
     odpsValidation.ok
-      ? `productID='${odpsValidation.productId}', visibility=${odpsValidation.visibility}, ports=[${odpsValidation.outputPorts.join(", ")}]`
+      ? `${odpsValidation.standard}, id='${odpsValidation.productId}', visibility=${odpsValidation.visibility}, ports=[${odpsValidation.outputPorts.join(", ")}]`
       : odpsValidation.errors.join("; "),
   );
   addCheck(
-    "ODPS 4.0 & ODCS v3.1",
-    "odps_dry_json_pointer_refs",
-    odpsValidation.refsChecked > 0 && !odpsValidation.errors.some((e) => e.includes("$ref")),
-    `${odpsValidation.refsChecked} internal $ref pointer(s) resolved cleanly`,
+    "ODPS & ODCS",
+    "odps_ports_link_to_contracts",
+    odpsValidation.contracts.length > 0 && problems(/contractId|No contract has the id/).length === 0,
+    `${odpsValidation.outputPorts.length} output port(s) link to ${odpsValidation.contracts.length} contract(s)`,
   );
-  const odcsRes = odpsValidation.odcsResult;
+  const contract = odpsValidation.odcsResult;
   addCheck(
-    "ODPS 4.0 & ODCS v3.1",
-    "odcs_3_1_technical_contract",
-    Boolean(odcsRes?.ok),
-    odcsRes?.ok
-      ? `contract='${odcsRes.id}' (${odcsRes.apiVersion}), ${odcsRes.tables.length} table(s), ${odcsRes.columns.length} columns`
-      : odcsRes?.errors.join("; ") ?? "No local ODCS contract linked",
+    "ODPS & ODCS",
+    "odcs_data_contract",
+    Boolean(contract?.ok),
+    contract?.ok
+      ? `contract='${contract.id}' (ODCS ${contract.apiVersion}), ${contract.tables.length} table(s), ${contract.columns.length} columns`
+      : contract?.errors.join("; ") ?? "No linked data contract",
   );
-  const piiBoundaryOk = !odpsValidation.errors.some((e) => e.includes("PII") || e.includes("restricted"));
+  const exposed = problems(/cannot expose/);
   addCheck(
-    "ODPS 4.0 & ODCS v3.1",
-    "odps_odcs_id_and_pii_boundary",
-    odpsValidation.ok && piiBoundaryOk,
-    odpsValidation.ok
-      ? `ODPS<->ODCS contract ID & productID aligned; zero unmasked/restricted PII leakage`
-      : odpsValidation.errors.join("; "),
+    "ODPS & ODCS",
+    "odps_odcs_personal_data_boundary",
+    odpsValidation.ok && exposed.length === 0,
+    odpsValidation.ok ? "No personal or restricted column is open to a wider audience than allowed" : odpsValidation.errors.join("; "),
   );
 }
 
-// Category D: Live SQLite Table vs ODCS v3.1 Schema Conformance & Static SQL/DDL Hygiene
+// Category D: Live SQLite Table vs ODCS Schema Conformance & Static SQL/DDL Hygiene
 if (liveColumns.length > 0 && odcsColumns.length > 0) {
   const liveNames = new Set(liveColumns.map((c) => c.name));
   const odcsNames = new Set(odcsColumns.map((c) => String(c.name)));
@@ -579,7 +542,7 @@ const mdLines: string[] = [
   `| **Current Stage** | \`${project.context.stage.current}\` (\`${project.context.stage.status}\`) |`,
   `| **Total Verification Checks** | **${passedChecks}/${totalChecks} PASS** across ${checkCategories.length} categories |`,
   `| **Stage 6 Live Reconciliation** | ${reconcile ? `${passedReconcile}/${totalReconcile} PASS` : "Not run"} |`,
-  `| **ODPS 4.0 + ODCS v3.1 Contract** | ${odpsValidation?.ok ? `PASS (\`${odpsDetails?.productID}\` / \`${odcsDoc?.id}\`)` : "Missing or failing"} |`,
+  `| **ODPS + ODCS** | ${odpsValidation?.ok ? `PASS (\`${product?.id}\` / \`${odcsDoc?.id}\`)` : "Missing or failing"} |`,
   `| **Governance Profile** | \`${project.config.governance.profile}\` |`,
   `| **Active Domain Pack(s)** | ${project.activePacks.map((p) => `\`${p.id}\``).join(", ") || "none"} |`,
   `| **Compiled Runtime Adapters** | ${project.runtimeAdapters.map((r) => `\`${r.id}\``).join(", ")} |`,
@@ -622,41 +585,35 @@ const mdLines: string[] = [
   `| **Total Full SDD Run** | — | — | — | **${fmtTokens(costReport.referenceLiveEstimate.fullRunTokens)} tok** | **${fmtCost(costReport.referenceLiveEstimate.fullRunCostUsd)}** |`,
   `| **Tier 1 Amendment (with Spec Slicer)** | \`implementer\` | — | — | **${fmtTokens(costReport.referenceLiveEstimate.amendmentTokens)} tok** | **${fmtCost(costReport.referenceLiveEstimate.amendmentCostUsd)}** |`,
   "",
-  "## 2. Data Product Profile (ODPS 4.0 + ODCS v3.1)",
+  "## 2. Data Product Profile (ODPS + ODCS)",
   "",
-  odpsDetails
+  product
     ? [
-        "### 2a. Product Identity, Ownership & Legal Pillar (ODPS 4.0)",
+        "### 2a. Product Identity, Ownership & Legal Pillar (`odps.yaml`)",
         "",
         "| Field | Value |",
         "|---|---|",
-        `| **Product ID / Name** | \`${odpsDetails.productID}\` — ${odpsDetails.name} |`,
-        `| **ODPS Spec Version** | \`${odpsDoc.version}\` (\`${odpsDoc.schema}\`) |`,
-        `| **Visibility / Status / Type** | \`${odpsDetails.visibility}\` / \`${odpsDetails.status}\` / \`${odpsDetails.type}\` |`,
-        `| **Value Proposition** | ${odpsDetails.valueProposition} |`,
-        `| **Data Holder / Owner / Steward** | ${odpsHolder?.organization ?? "—"} · Owner: \`${odpsHolder?.owner ?? "—"}\` · Steward: \`${odpsHolder?.steward ?? "—"}\` |`,
-        `| **License** | \`${odpsLicense?.name ?? "—"}\` — ${odpsLicense?.title?.en ?? ""} (\`${odpsLicense?.url ?? "—"}\`) |`,
-        `| **Pricing / Access Plans** | ${odpsPricingPlans.map((p) => `${p.name} (${p.price} ${p.priceCurrency}/${p.billingDuration}, SLA \`${p.SLA?.$ref}\`)`).join("; ") || "—"} |`,
+        `| **Product ID / Name** | \`${product.id}\` — ${product.name} |`,
+        `| **Standard** | ${odpsValidation?.standard} |`,
+        `| **Visibility / Status / Type** | \`${product.visibility}\` / \`${product.status}\` / \`${odpsDoc?.type ?? "—"}\` |`,
+        `| **Purpose** | ${odpsDoc?.description?.purpose ?? "—"} |`,
+        `| **Team / Owner / Steward** | ${teamName} · Owner: \`${memberWithRole("owner")}\` · Steward: \`${memberWithRole("steward")}\` |`,
+        `| **License** | \`${license.name}\` (\`${license.url}\`) |`,
+        `| **Price** | ${price} |`,
         "",
-        "### 2b. Output Ports (`product.dataAccess`), SLA & Data Quality Objectives",
+        "### 2b. Output Ports & Service Levels",
         "",
-        "| Output Port | Type / Format | Auth | Access URL | Contract (`specsURL`) |",
-        "|---|---|---|---|---|",
-        ...odpsPorts.map(
-          ([portName, p]) =>
-            `| \`${portName}\` | \`${p.outputPortType}\` / \`${p.format}\` | \`${p.authenticationMethod}\` | \`${p.accessURL}\` | \`${p.specsURL ?? "—"}\` |`,
+        "| Output Port | Type / Format | Server | Contract |",
+        "|---|---|---|---|",
+        ...product.outputPorts.map(
+          (port) => `| \`${port.name}\` | \`${port.type}\` / \`${port.format}\` | \`${serverPath}\` | \`${port.contractId}\` |`,
         ),
         "",
-        "| Pillar | Dimension | Description | Objective |",
-        "|---|---|---|---:|",
-        ...odpsSlaDims.map(
-          (d) => `| **SLA** | \`${d.dimension}\` | ${d.displaytitle?.en ?? "—"} | \`${d.objective} ${d.unit}\` |`,
-        ),
-        ...odpsQualityDims.map(
-          (d) => `| **Data Quality** | \`${d.dimension}\` | ${d.displaytitle?.en ?? "—"} | \`${d.objective} ${d.unit}\` |`,
-        ),
+        "| Service Level | Description | Objective |",
+        "|---|---|---:|",
+        ...serviceLevels.map((s) => `| \`${s.property}\` | ${s.description ?? "—"} | \`${s.value} ${s.unit ?? ""}\` |`),
         "",
-        "### 2c. Technical Schema Contract (ODCS v3.1 — `contracts/odcs/customer-orders-daily.odcs.yaml`)",
+        "### 2c. Technical Schema Contract (ODCS — `contracts/odcs/customer-orders-daily.odcs.yaml`)",
         "",
         odcsDoc
           ? [
@@ -676,15 +633,15 @@ const mdLines: string[] = [
                 return `| \`${c.name}\` | \`${c.logicalType}\` / \`${c.physicalType ?? "—"}\` | ${flags} | \`${c.classification ?? "—"}\` | ${c.transformLogic ? `\`${c.transformLogic}\`` : c.description ?? "—"} |`;
               }),
               "",
-              ...(odcsQualityRules.length > 0
+              ...(qualityRules.length > 0
                 ? [
                     "**ODCS Executable Quality Rules:**",
                     "",
-                    "| Type | Dimension | Severity | Rule / Assertion |",
-                    "|---|---|---|---|",
-                    ...odcsQualityRules.map(
-                      (q) =>
-                        `| \`${q.type}\` | \`${q.dimension}\` | \`${q.severity ?? "error"}\` | \`${q.query ?? `${q.metric}(${JSON.stringify(q.arguments ?? {})}) == ${q.mustBe}`}\` |`,
+                    "| On | Type | Dimension | Severity | Rule / Assertion |",
+                    "|---|---|---|---|---|",
+                    ...qualityRules.map(
+                      ({ on, rule }) =>
+                        `| \`${on}\` | \`${rule.type ?? "library"}\` | \`${rule.dimension}\` | \`${rule.severity ?? "error"}\` | \`${describeRule(rule)}\` |`,
                     ),
                   ]
                 : []),
@@ -971,7 +928,7 @@ const html = `<!DOCTYPE html>
       <div class="pill-row">
         ${badge(`Governance: ${project.config.governance.profile}`, "info")}
         ${project.activePacks.map((p) => badge(`Pack: ${p.id}`, "info")).join(" ")}
-        ${odpsDetails ? badge(`ODPS ${odpsDoc.version}: ${odpsDetails.visibility}`, "ok") : ""}
+        ${product ? badge(`${odpsValidation?.standard}: ${product.visibility}`, "ok") : ""}
         ${odcsDoc ? badge(`ODCS ${odcsDoc.apiVersion}`, "ok") : ""}
         ${project.runtimeAdapters.map((r) => badge(`Runtime: ${r.id}`, "ok")).join(" ")}
       </div>
@@ -986,7 +943,7 @@ const html = `<!DOCTYPE html>
       <div class="kpi">
         <div class="kpi-label">ODPS + ODCS Contract</div>
         <div class="kpi-value" style="color: ${odpsValidation?.ok ? "var(--ok)" : "var(--warn)"}">${odpsValidation?.ok ? "VALID" : "N/A"}</div>
-        <div class="kpi-sub">${odcsColumns.length} columns &middot; ${odpsPorts.length} port(s) &middot; ${odpsValidation?.refsChecked ?? 0} $refs</div>
+        <div class="kpi-sub">${odcsColumns.length} columns &middot; ${product?.outputPorts.length ?? 0} port(s) &middot; ${qualityRules.length} quality rules</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">Vertical Slices Delivered</div>
@@ -1069,56 +1026,51 @@ const html = `<!DOCTYPE html>
     </section>
 
     ${
-      odpsDetails
+      product
         ? `<section>
-      <h2>1. Data Product Profile ${badge(`ODPS ${odpsDoc.version}`, "info")} ${odcsDoc ? badge(`ODCS ${odcsDoc.apiVersion}`, "info") : ""}</h2>
+      <h2>1. Data Product Profile ${badge(String(odpsValidation?.standard), "info")} ${odcsDoc ? badge(`ODCS ${odcsDoc.apiVersion}`, "info") : ""}</h2>
       <div class="dp-grid">
         <div class="dp-card">
           <div class="dp-card-title">Business Pillar</div>
-          <div><strong>${escHtml(odpsDetails.name)}</strong> (<code>${escHtml(odpsDetails.productID)}</code>)</div>
-          <div class="kpi-sub">${escHtml(odpsDetails.valueProposition)}</div>
+          <div><strong>${escHtml(product.name)}</strong> (<code>${escHtml(product.id)}</code>)</div>
+          <div class="kpi-sub">${escHtml(odpsDoc?.description?.purpose)}</div>
           <div class="pill-row">
-            ${badge(`visibility: ${odpsDetails.visibility}`, "info")}
-            ${badge(`status: ${odpsDetails.status}`, "ok")}
-            ${badge(odpsDetails.type ?? "derived", "info")}
+            ${badge(`visibility: ${product.visibility}`, "info")}
+            ${badge(`status: ${product.status}`, "ok")}
+            ${badge(odpsDoc?.type ?? "—", "info")}
           </div>
         </div>
         <div class="dp-card">
           <div class="dp-card-title">Ownership &amp; Legal Pillar</div>
-          <div><strong>Holder:</strong> ${escHtml(odpsHolder?.organization ?? "—")}</div>
-          <div><strong>Owner:</strong> <code>${escHtml(odpsHolder?.owner ?? "—")}</code></div>
-          <div><strong>Steward:</strong> <code>${escHtml(odpsHolder?.steward ?? "—")}</code></div>
-          <div><strong>License:</strong> <code>${escHtml(odpsLicense?.name ?? "—")}</code></div>
+          <div><strong>Team:</strong> ${escHtml(teamName)}</div>
+          <div><strong>Owner:</strong> <code>${escHtml(memberWithRole("owner"))}</code></div>
+          <div><strong>Steward:</strong> <code>${escHtml(memberWithRole("steward"))}</code></div>
+          <div><strong>License:</strong> <code>${escHtml(license.name)}</code></div>
         </div>
         <div class="dp-card">
-          <div class="dp-card-title">Access Tier &amp; Output Ports</div>
-          ${odpsPricingPlans
+          <div class="dp-card-title">Price &amp; Output Ports</div>
+          <div><strong>Price:</strong> ${escHtml(price)}</div>
+          ${product.outputPorts
             .map(
-              (p) =>
-                `<div><strong>${escHtml(p.name)}</strong> &mdash; ${escHtml(p.price)} ${escHtml(p.priceCurrency)}/${escHtml(p.billingDuration)} (<code>${escHtml(p.SLA?.$ref)}</code>)</div>`,
-            )
-            .join("")}
-          ${odpsPorts
-            .map(
-              ([name, p]) =>
-                `<div class="kpi-sub">Port <code>${escHtml(name)}</code> (${escHtml(p.outputPortType)}/${escHtml(p.format)}): <code>${escHtml(p.accessURL)}</code></div>`,
+              (port) =>
+                `<div class="kpi-sub">Port <code>${escHtml(port.name)}</code> (${escHtml(port.type)}/${escHtml(port.format)}): <code>${escHtml(serverPath)}</code></div>`,
             )
             .join("")}
         </div>
       </div>
 
-      <h3>Declared SLA &amp; Data Quality Objectives (ODPS 4.0)</h3>
+      <h3>Service Levels &amp; Quality Rules (ODCS)</h3>
       <table>
-        <thead><tr><th>Pillar</th><th>Dimension</th><th>Description</th><th class="num">Objective</th></tr></thead>
+        <thead><tr><th>Kind</th><th>Name</th><th>Description</th><th class="num">Objective</th></tr></thead>
         <tbody>
-          ${odpsSlaDims
+          ${serviceLevels
             .map(
-              (d) => `<tr><td>${badge("SLA", "info")}</td><td><code>${escHtml(d.dimension)}</code></td><td>${escHtml(d.displaytitle?.en ?? "—")}</td><td class="num"><code>${escHtml(d.objective)} ${escHtml(d.unit)}</code></td></tr>`,
+              (s) => `<tr><td>${badge("SLA", "info")}</td><td><code>${escHtml(s.property)}</code></td><td>${escHtml(s.description ?? "—")}</td><td class="num"><code>${escHtml(s.value)} ${escHtml(s.unit ?? "")}</code></td></tr>`,
             )
             .join("")}
-          ${odpsQualityDims
+          ${qualityRules
             .map(
-              (d) => `<tr><td>${badge("Quality", "ok")}</td><td><code>${escHtml(d.dimension)}</code></td><td>${escHtml(d.displaytitle?.en ?? "—")}</td><td class="num"><code>${escHtml(d.objective)} ${escHtml(d.unit)}</code></td></tr>`,
+              ({ on, rule }) => `<tr><td>${badge("Quality", "ok")}</td><td><code>${escHtml(on)}</code></td><td>${escHtml(rule.description ?? rule.metric ?? "—")}</td><td class="num"><code>== ${escHtml(rule.mustBe)}</code></td></tr>`,
             )
             .join("")}
         </tbody>
