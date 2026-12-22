@@ -276,12 +276,17 @@ async function runSubprocessAsync(
       cpus: sbx.cpus,
       pidsLimit: sbx.pids_limit,
     });
+    let removal: Promise<boolean> | undefined;
     try {
       return await runWatchedSubprocess(inv.args, {
         ...options,
-        onTerminate: () => forceRemoveSandboxContainer(inv.engine, inv.containerName),
+        onTerminate: () => {
+          removal = forceRemoveSandboxContainer(inv.engine, inv.containerName);
+        },
       });
     } finally {
+      // The container has the worktree mounted, so it must be gone before a retry reuses that worktree.
+      await removal;
       await inv.cleanup();
     }
   }

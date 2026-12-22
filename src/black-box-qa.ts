@@ -1970,7 +1970,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
                   timeout: Math.min(60_000, budgets.maxDurationMs),
                 });
                 if (proc.exitCode !== 0 && proc.signalCode) {
-                  forceRemoveSandboxContainer(sbx.engine, sbx.containerName);
+                  await forceRemoveSandboxContainer(sbx.engine, sbx.containerName);
                 }
               } finally {
                 await sbx.cleanup();

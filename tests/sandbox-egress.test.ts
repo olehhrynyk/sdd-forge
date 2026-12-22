@@ -1,14 +1,16 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { ClaudeCliDriver } from "../src/factory/drivers/index.ts";
 import { runFactoryDoctor } from "../src/factory/harness-check.ts";
 import { loadProject } from "../src/loader.ts";
 import { prepareSandboxCredentials } from "../src/sandbox/credentials.ts";
 import { startEgressProxy } from "../src/sandbox/egress-proxy.ts";
 import { classifyBlockedEgressIp, resolveAndValidateEgressTarget } from "../src/sandbox/net-policy.ts";
 import {
+  forceRemoveSandboxContainer,
   prepareContainerSandboxInvocation,
   probeSandboxCapabilities,
   SANDBOX_DETECT_BUDGET_MS,
@@ -294,12 +296,12 @@ describe("Phase 3: Opt-In Container + Egress-Filtered Sandbox Wrapper", () => {
     const slow = probeSandboxCapabilities({
       budgetMs: 200,
       probeRunner: (cmd, timeoutMs) => {
-        calls.push({ cmd: cmd.slice(0, 2).join(" "), timeoutMs: timeoutMs ?? -1 });
+        calls.push({ cmd: cmd.slice(0, 2).join(" "), timeoutMs });
         if (cmd[1] === "--version") {
           Bun.sleepSync(60);
           return { ok: true, stdout: "Docker version 27.0.0", stderr: "" };
         }
-        Bun.sleepSync((timeoutMs ?? 0) + 5);
+        Bun.sleepSync(timeoutMs + 5);
         return { ok: false, stdout: "", stderr: "", timedOut: true };
       },
     });
@@ -335,4 +337,83 @@ describe("Phase 3: Opt-In Container + Egress-Filtered Sandbox Wrapper", () => {
     expect(sandbox.available).toBe(false);
     expect(sandbox.warnings[0]).toContain("'docker' did not respond");
   }, 20_000);
+
+  /** Puts a fake `docker` first on PATH for `fn`; `rmBody` is the shell body of `docker rm`. */
+  async function withFakeDocker(rmBody: string, fn: () => Promise<void>): Promise<void> {
+    const bin = makeTempDir("sdd-fake-docker-");
+    fs.writeFileSync(
+      path.join(bin, "docker"),
+      `#!/bin/sh\ncase "$1" in\n--version) echo "Docker version 27.0.0" ;;\ninfo) echo "seccomp|runc" ;;\nrun) exec /bin/sleep 30 ;;\nrm) ${rmBody} ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${bin}${path.delimiter}${prevPath ?? ""}`;
+    try {
+      await fn();
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  }
+
+  test("7. A slow container removal on watchdog timeout never blocks other workers, and is finished before the driver returns", async () => {
+    if (process.platform === "win32") return;
+    const work = makeTempDir("sdd-slow-rm-");
+    const removedLog = path.join(work, "removed.txt");
+    await withFakeDocker(`/bin/sleep 2; echo "$2 $3" > "${removedLog}"`, async () => {
+      let lastTick = performance.now();
+      let longestStallMs = 0;
+      const tick = () => {
+        const now = performance.now();
+        longestStallMs = Math.max(longestStallMs, now - lastTick);
+        lastTick = now;
+      };
+      const ticker = setInterval(tick, 20);
+      try {
+        const res = await new ClaudeCliDriver().dispatch({
+          runId: "run-slow-rm",
+          role: "implementer",
+          stage: "implementation",
+          model: "claude-sonnet-4-6",
+          effort: "session",
+          cwd: work,
+          workerPreamblePath: "",
+          pointers: [],
+          objective: "noop",
+          timeoutMs: 300,
+          killGraceMs: 100,
+          sandbox: { mode: "docker", network: { mode: "none" } },
+        });
+        expect(res.ok).toBe(false);
+        expect(res.timeoutKind).toBe("wall");
+      } finally {
+        clearInterval(ticker);
+        tick(); // a freeze right before the driver returns would otherwise go unmeasured
+      }
+      expect(longestStallMs).toBeLessThan(1_000);
+      expect(fs.readFileSync(removedLog, "utf8")).toMatch(/^-f sdd-sbx-claude-/);
+    });
+  }, 15_000);
+
+  test("8. A container removal that never finishes is abandoned at its limit with a warning", async () => {
+    if (process.platform === "win32") return;
+    await withFakeDocker("/bin/sleep 30", async () => {
+      const written: string[] = [];
+      const stderr = spyOn(process.stderr, "write").mockImplementation((chunk) => {
+        written.push(String(chunk));
+        return true;
+      });
+      const t0 = performance.now();
+      try {
+        expect(await forceRemoveSandboxContainer("docker", "sdd-sbx-test-1", 400)).toBe(false);
+      } finally {
+        stderr.mockRestore();
+      }
+      expect(performance.now() - t0).toBeLessThan(3_000);
+      expect(written.join("")).toContain("'docker rm -f sdd-sbx-test-1' did not finish within 400ms; the container may still be running");
+    });
+    await withFakeDocker("exit 1", async () => {
+      // Already gone (`run --rm` won the race) is a normal outcome, not a warning.
+      expect(await forceRemoveSandboxContainer("docker", "sdd-sbx-test-2")).toBe(true);
+    });
+  }, 15_000);
 });

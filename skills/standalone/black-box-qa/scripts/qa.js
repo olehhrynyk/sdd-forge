@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: eb7dcdd54aa79b3265977c49afe86684b4f5b04de93161267272fcd828c31a19
-// body-sha256: dde727459103061fb38829ff0b144ef10cebcb13560ad01ff18018aff1de9b5a
+// source-sha256: aac5caf0e880a0c9be874513c2549df9dd7230c909228a7a4e314a7de20e6cfa
+// body-sha256: 96939fd3511a039f675636ec10afa64658515e729e25db9fcbb89d7abc660768
 // bun-version: 1.3.14
 // @bun
 
@@ -640,12 +640,15 @@ var DEFAULT_WORKER_IMAGE = "sdd-forge-worker:local";
 var DEFAULT_PLAYWRIGHT_IMAGE = "mcr.microsoft.com/playwright:v1.52.0-noble";
 var SANDBOX_DETECT_BUDGET_MS = 2000;
 var SANDBOX_REQUIRED_BUDGET_MS = 15000;
+var SANDBOX_REMOVE_TIMEOUT_MS = 1e4;
 var defaultSyncProbe = (cmd, timeoutMs) => {
   try {
     const proc = Bun.spawnSync(cmd, {
+      env: process.env,
       stdout: "pipe",
       stderr: "pipe",
-      ...timeoutMs !== undefined ? { timeout: timeoutMs, killSignal: "SIGKILL" } : {}
+      timeout: timeoutMs,
+      killSignal: "SIGKILL"
     });
     return {
       ok: proc.exitCode === 0,
@@ -722,10 +725,29 @@ function probeSandboxCapabilities(opts) {
     warnings
   };
 }
-function forceRemoveSandboxContainer(engine, containerName, probeRunner = defaultSyncProbe) {
+async function forceRemoveSandboxContainer(engine, containerName, timeoutMs = SANDBOX_REMOVE_TIMEOUT_MS) {
   if (!containerName || !/^[a-zA-Z0-9._-]+$/.test(containerName))
-    return;
-  probeRunner([engine, "rm", "-f", containerName]);
+    return true;
+  let timedOut = false;
+  try {
+    const proc = Bun.spawn([engine, "rm", "-f", containerName], {
+      env: process.env,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore"
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      proc.kill("SIGKILL");
+    }, timeoutMs);
+    await proc.exited;
+    clearTimeout(timer);
+  } catch {}
+  if (timedOut) {
+    process.stderr.write(`[sandbox] '${engine} rm -f ${containerName}' did not finish within ${timeoutMs}ms; the container may still be running. Once ${engine} responds, run it again.
+`);
+  }
+  return !timedOut;
 }
 async function prepareContainerSandboxInvocation(opts) {
   const platform = opts.platform ?? process.platform;
@@ -5706,7 +5728,7 @@ async function runBlackBoxQa(options) {
                   timeout: Math.min(60000, budgets.maxDurationMs)
                 });
                 if (proc.exitCode !== 0 && proc.signalCode) {
-                  forceRemoveSandboxContainer(sbx.engine, sbx.containerName);
+                  await forceRemoveSandboxContainer(sbx.engine, sbx.containerName);
                 }
               } finally {
                 await sbx.cleanup();

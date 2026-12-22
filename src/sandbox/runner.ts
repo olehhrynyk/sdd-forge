@@ -59,20 +59,24 @@ export const DEFAULT_PLAYWRIGHT_IMAGE = "mcr.microsoft.com/playwright:v1.52.0-no
 
 export type SyncProbeRunner = (
   cmd: string[],
-  timeoutMs?: number,
+  timeoutMs: number,
 ) => { ok: boolean; stdout: string; stderr: string; timedOut?: boolean };
 
 /** Total budget for informational probes (`qa detect`), where a slow engine is reported rather than waited for. */
 export const SANDBOX_DETECT_BUDGET_MS = 2_000;
 /** Total budget when a sandbox was explicitly requested: long enough for a cold engine, but never unbounded. */
 export const SANDBOX_REQUIRED_BUDGET_MS = 15_000;
+/** Limit for `docker rm -f`, which normally finishes in well under a second. */
+export const SANDBOX_REMOVE_TIMEOUT_MS = 10_000;
 
 const defaultSyncProbe: SyncProbeRunner = (cmd, timeoutMs) => {
   try {
     const proc = Bun.spawnSync(cmd, {
+      env: process.env, // explicit: Bun otherwise resolves the binary with the PATH from process start
       stdout: "pipe",
       stderr: "pipe",
-      ...(timeoutMs !== undefined ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {}),
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
     });
     return {
       ok: proc.exitCode === 0,
@@ -101,7 +105,7 @@ export function probeSandboxCapabilities(opts?: {
   const probe = opts?.probeRunner ?? defaultSyncProbe;
   const budgetMs = opts?.budgetMs ?? SANDBOX_REQUIRED_BUDGET_MS;
   const deadline = performance.now() + budgetMs;
-  const run: SyncProbeRunner = (cmd) => {
+  const run = (cmd: string[]): ReturnType<SyncProbeRunner> => {
     const remainingMs = Math.floor(deadline - performance.now());
     return remainingMs > 0 ? probe(cmd, remainingMs) : { ok: false, stdout: "", stderr: "", timedOut: true };
   };
@@ -176,14 +180,39 @@ export function probeSandboxCapabilities(opts?: {
 
 /**
  * Best-effort forced removal of a sandbox container on watchdog timeout or run cancellation.
+ * Asynchronous because it runs inside the watchdog: a blocking call would freeze every parallel worker,
+ * its egress proxy, and the SIGKILL escalation timer. Never rejects; resolves `false` if the engine did
+ * not answer in time, after warning that the container may have been left running.
  */
-export function forceRemoveSandboxContainer(
+export async function forceRemoveSandboxContainer(
   engine: "docker" | "podman",
   containerName: string,
-  probeRunner: SyncProbeRunner = defaultSyncProbe,
-): void {
-  if (!containerName || !/^[a-zA-Z0-9._-]+$/.test(containerName)) return;
-  probeRunner([engine, "rm", "-f", containerName]);
+  timeoutMs: number = SANDBOX_REMOVE_TIMEOUT_MS,
+): Promise<boolean> {
+  if (!containerName || !/^[a-zA-Z0-9._-]+$/.test(containerName)) return true;
+  let timedOut = false;
+  try {
+    const proc = Bun.spawn([engine, "rm", "-f", containerName], {
+      env: process.env,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      proc.kill("SIGKILL");
+    }, timeoutMs);
+    await proc.exited;
+    clearTimeout(timer);
+  } catch {
+    // Engine binary missing: nothing to remove with
+  }
+  if (timedOut) {
+    process.stderr.write(
+      `[sandbox] '${engine} rm -f ${containerName}' did not finish within ${timeoutMs}ms; the container may still be running. Once ${engine} responds, run it again.\n`,
+    );
+  }
+  return !timedOut;
 }
 
 /**
