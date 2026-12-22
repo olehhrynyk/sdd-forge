@@ -143,7 +143,7 @@
       // Draw task nodes
       for (const [id, info] of posMap.entries()) {
         const colors = statusColor(info.task.status);
-        const g = svgEl("g", { class: "dag-node", style: "cursor:pointer" });
+        const g = svgEl("g", { class: "dag-node" });
         const rect = svgEl("rect", {
           x: info.x,
           y: info.y,

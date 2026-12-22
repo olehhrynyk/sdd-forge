@@ -4,13 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { postBoardGist } from "../src/factory/context-board.ts";
 import { LiveRunTracker } from "../src/factory/live-state.ts";
-import { buildFactoryUiSnapshot, redactSensitiveText } from "../src/factory/ui-model.ts";
+import { buildFactoryUiSnapshot, redactSensitiveText, UI_CAPS } from "../src/factory/ui-model.ts";
 import {
   createFactoryUiHandler,
   exportFactoryUiSnapshot,
   startFactoryUiServer,
 } from "../src/factory/ui-server.ts";
-import { createTempStarterRepo } from "./helpers/fixture.ts";
+import { loadProject } from "../src/loader.ts";
+import { createTempStarterRepo, REPO_ROOT } from "./helpers/fixture.ts";
 
 function createRichUiFixture(): string {
   const tmp = createTempStarterRepo("sdd-ui-fixture-");
@@ -327,5 +328,68 @@ describe("IMP-019: Read-Only Hybrid Factory Live Dashboard & Deterministic Run R
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  test("product drill-down data survives a busier neighbour: per-scope rows, uncapped spend totals, numeric PR order", () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-ui-fleet-"));
+    const addProduct = (id: string, runs: number, day: number, prs: number) => {
+      const root = path.join(ws, "data-products/demo", id);
+      fs.mkdirSync(path.dirname(root), { recursive: true });
+      fs.renameSync(createTempStarterRepo("sdd-ui-product-"), root);
+      const cfg = path.join(root, ".sdd/config.yaml");
+      fs.writeFileSync(cfg, fs.readFileSync(cfg, "utf8").replace(/^(project:\s*\n\s+id:).*$/m, `$1 ${id}`), "utf8");
+      const initId = loadProject(root).context.initiative.id;
+      const rows = Array.from({ length: runs }, (_, i) =>
+        [`2026-01-${day}T00:${String(i).padStart(2, "0")}:00Z`, `${id}-r${i}`, initId, "DONE", "claude-cli", "draft", 5, 0, 1000, "0.1000", "ok", "cli"].join("\t"),
+      );
+      fs.mkdirSync(path.join(root, ".sdd/audit"), { recursive: true });
+      fs.writeFileSync(
+        path.join(root, ".sdd/audit/factory-runs.tsv"),
+        ["timestamp\trun_id\tinitiative\tstatus\tdriver\trung\tsteps\tfix_cycles\ttokens\tcost_usd\tnote\tusage_source", ...rows].join("\n") + "\n",
+        "utf8",
+      );
+      fs.mkdirSync(path.join(root, ".sdd/prs"), { recursive: true });
+      for (let n = 1; n <= prs; n++) {
+        fs.writeFileSync(
+          path.join(root, `.sdd/prs/PR-${n}.yaml`),
+          `id: PR-${n}\ninitiative_id: ${initId}\nbranch: feat/${n}\nbase_branch: main\nstatus: open\nprovider: local\ncomments: []\n`,
+          "utf8",
+        );
+      }
+    };
+    try {
+      // "a-quiet" is discovered first and has only old runs, so a plain global cap would drop all of its rows.
+      addProduct("a-quiet", 3, 10, 2);
+      addProduct("b-busy", 55, 20, 30);
+      const snap = buildFactoryUiSnapshot(ws);
+      const rowsOf = <T extends { projectId: string }>(rows: T[], id: string) => rows.filter((r) => r.projectId === id);
+      const quiet = rowsOf(snap.inbox, "a-quiet")[0]!;
+      const busy = rowsOf(snap.inbox, "b-busy")[0]!;
+
+      expect(rowsOf(snap.runHistory, "a-quiet").map((r) => r.runId)).toEqual(["a-quiet-r0", "a-quiet-r1", "a-quiet-r2"]);
+      expect(rowsOf(snap.runHistory, "b-busy").length).toBe(UI_CAPS.maxRunsHistory);
+      expect(snap.runHistory.at(-1)?.runId).toBe("b-busy-r54");
+
+      // Spend totals count every ledger row, not just the rows shipped to the browser.
+      expect(quiet.ledgerRuns).toBe(3);
+      expect(busy.ledgerRuns).toBe(55);
+      expect(busy.ledgerCostUsd).toBeCloseTo(5.5, 4);
+      expect(snap.overview.ledgerRuns).toBe(58);
+      expect(snap.overview.ledgerCostUsd).toBeCloseTo(5.8, 4);
+
+      expect(rowsOf(snap.prs, "a-quiet").map((p) => p.id)).toEqual(["PR-1", "PR-2"]);
+      expect(rowsOf(snap.prs, "b-busy").at(-1)?.id).toBe("PR-30");
+      expect(rowsOf(snap.prs, "b-busy").length).toBe(UI_CAPS.maxPrs);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test("frontend assets never rely on inline style attributes, which the live CSP (style-src 'self') drops", () => {
+    const dir = path.join(REPO_ROOT, "assets/factory-ui");
+    expect(fs.readFileSync(path.join(dir, "index.html"), "utf8")).not.toMatch(/\sstyle=/);
+    expect(fs.readFileSync(path.join(dir, "app.js"), "utf8")).toContain("node.style.cssText");
+    // dag.js builds SVG nodes through setAttribute, so a style key there would be dropped too.
+    expect(fs.readFileSync(path.join(dir, "modules/dag.js"), "utf8")).not.toMatch(/svgEl\([^)]*\bstyle:/);
   });
 });

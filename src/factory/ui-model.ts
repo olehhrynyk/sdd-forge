@@ -24,6 +24,8 @@ export const UI_CAPS = {
   maxRunsHistory: 40,
   maxBoardEntries: 30,
   maxPrs: 25,
+  /** Newest rows always kept per product/initiative, so drill-down never goes empty because another product is busier. */
+  maxRowsPerScope: 8,
   maxArenaRuns: 15,
   maxSpecs: 40,
   maxIssues: 30,
@@ -53,6 +55,24 @@ export function redactSensitiveText(input: unknown, maxLen: number = UI_CAPS.max
     return `${text.slice(0, Math.max(0, maxLen - 3))}...`;
   }
   return text;
+}
+
+/**
+ * Keeps the newest `globalMax` rows plus the newest `UI_CAPS.maxRowsPerScope` rows of every scope.
+ * Expects rows ordered oldest to newest and preserves that order.
+ */
+export function capRowsWithScopeFloor<T>(rows: T[], globalMax: number, scopeOf: (row: T) => string): T[] {
+  const globalStart = Math.max(0, rows.length - globalMax);
+  const keptPerScope = new Map<string, number>();
+  const kept: T[] = [];
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const scope = scopeOf(rows[i]);
+    const count = keptPerScope.get(scope) ?? 0;
+    if (i < globalStart && count >= UI_CAPS.maxRowsPerScope) continue;
+    keptPerScope.set(scope, count + 1);
+    kept.push(rows[i]);
+  }
+  return kept.reverse();
 }
 
 export interface UiReplayStep {
@@ -200,6 +220,7 @@ export interface FactoryUiSnapshot {
     totalCostUsd: number;
     ledgerTokens: number;
     ledgerCostUsd: number;
+    ledgerRuns: number;
     estimatedRunSharePct: number;
   };
   inbox: Array<{
@@ -319,9 +340,8 @@ function readTimelineFile(
 }
 
 function readRunHistoryTsv(projectRoot: string, projectId: string): UiRunHistoryEntry[] {
-  const entries = readRunLedger(projectRoot);
-  if (entries.length === 0) return [];
-  return entries.slice(-UI_CAPS.maxRunsHistory).map((e) => ({
+  // Uncapped on purpose: all-time spend totals need every row. The emitted payload is capped in buildFactoryUiSnapshot.
+  return readRunLedger(projectRoot).map((e) => ({
     projectId,
     timestamp: redactSensitiveText(e.timestamp, 40),
     runId: redactSensitiveText(e.runId, 100),
@@ -457,7 +477,10 @@ export function buildFactoryUiSnapshot(
     }
 
     // Pull requests (metadata only — never raw diff/comment dumps)
-    for (const pr of listPullRequests(prod.rootDir, loaded.config.factory?.vcs?.prs_dir).slice(0, UI_CAPS.maxPrs)) {
+    const newestPrs = listPullRequests(prod.rootDir, loaded.config.factory?.vcs?.prs_dir)
+      .sort((x, y) => x.id.localeCompare(y.id, "en", { numeric: true }))
+      .slice(-UI_CAPS.maxPrs);
+    for (const pr of newestPrs) {
       if (initiativeFilter && (pr.initiative_id ?? "").toLowerCase() !== initiativeFilter) continue;
       prs.push({
         projectId,
@@ -723,6 +746,7 @@ export function buildFactoryUiSnapshot(
       totalCostUsd,
       ledgerTokens,
       ledgerCostUsd,
+      ledgerRuns: activeLedgerRuns.length,
       estimatedRunSharePct,
     },
     inbox,
@@ -730,9 +754,13 @@ export function buildFactoryUiSnapshot(
     activeSlots: readGlobalSlotLeases(),
     supervisedRuns,
     timelines: timelines.slice(-UI_CAPS.maxProducts),
-    runHistory: runHistory.slice(-UI_CAPS.maxRunsHistory),
-    prs: prs.slice(0, UI_CAPS.maxPrs),
-    boardGists: boardGists.slice(-UI_CAPS.maxBoardEntries),
+    runHistory: capRowsWithScopeFloor(
+      runHistory.slice().sort((a, b) => (Date.parse(a.timestamp) || 0) - (Date.parse(b.timestamp) || 0)),
+      UI_CAPS.maxRunsHistory,
+      (r) => `${r.projectId}::${r.initiativeId}`,
+    ),
+    prs: capRowsWithScopeFloor(prs, UI_CAPS.maxPrs, (p) => `${p.projectId}::${p.initiativeId}`),
+    boardGists: capRowsWithScopeFloor(boardGists, UI_CAPS.maxBoardEntries, (g) => `${g.projectId}::${g.scope}`),
     governance: governance.slice(0, UI_CAPS.maxProducts * 2),
     qaReports: qaAndEvidence.qaReports,
     evidence: qaAndEvidence.evidence,
