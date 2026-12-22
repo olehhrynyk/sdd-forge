@@ -4,7 +4,7 @@ const setting = (name: string) => process.env[name]?.trim() || undefined;
 export const settings = {
   /** `owner/name` of the private GitHub repository for the pull-request scenario. */
   githubRepo: () => setting("SDD_E2E_GITHUB_REPO"),
-  /** Models to test with. Without them: Claude's sonnet, and the model in your own Codex configuration. */
+  /** Models to test with. Without them: the defaults of new projects. */
   claudeModel: () => setting("SDD_E2E_CLAUDE_MODEL"),
   codexModel: () => setting("SDD_E2E_CODEX_MODEL"),
 };

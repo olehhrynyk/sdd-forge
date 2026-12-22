@@ -425,9 +425,11 @@ export interface SddConfig {
   review_lenses?: ReviewLensConfig[];
   model_policy?: {
     default_tier?: string;
-    /** Exact model for every role, or one per driver. */
+    /** Model for every role, or one per driver: a short name, an exact version, or `latest:<family>`. */
     model?: ModelChoice;
-    roles?: Record<string, { tier?: string; effort?: string; model?: ModelChoice }>;
+    /** Effort for every role, or one per driver. */
+    effort?: ModelChoice;
+    roles?: Record<string, { driver?: FactoryDriverId; tier?: string; effort?: string; model?: ModelChoice }>;
     /** USD per 1M tokens for models we have no price for, or your negotiated rates. */
     pricing?: Record<string, { input: number; output: number; cache_read?: number }>;
   };

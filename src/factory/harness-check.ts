@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { listMcpToolsSync, type McpServerSpec } from "../mcp-client.ts";
+import { configuredRoleDrivers } from "../models.ts";
 import { probeSandboxCapabilities, type SandboxCapabilitiesReport, type SyncProbeRunner } from "../sandbox/runner.ts";
 import type { FactoryDriverId, FactoryMcpPolicyConfig, LoadedProject } from "../types.ts";
 
@@ -487,7 +488,7 @@ export function runFactoryDoctor(
   for (const ov of opts?.driverOverrides ?? []) {
     if (ov) driverSet.add(ov);
   }
-  for (const rd of Object.values(factoryCfg?.role_drivers ?? {})) {
+  for (const rd of Object.values(configuredRoleDrivers(project.config))) {
     if (rd) driverSet.add(rd);
   }
   if (factoryCfg?.verifier_fallback_driver) {

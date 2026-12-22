@@ -596,12 +596,6 @@ factory:
   review_every_phase: ${reviewEveryPhase}
   qa_mode: "${qaMode}"
   verifier_fallback_driver: "${verifierFallback}"
-  role_drivers:
-    answerer: "${reviewerDriver}"
-    stage_reviewer: "${reviewerDriver}"
-    reviewer_standards: "${reviewerDriver}"
-    reviewer_spec: "${reviewerDriver}"
-    verifier: "${reviewerDriver}"
   skill_scout:
     enabled: ${skillScoutEnabled}
     hook_stage: "post_requirements"
@@ -659,12 +653,21 @@ ${runtimeYamlBlocks}
     adapter_spec: "${fwPath(`adapters/spec-engines/${specEngine}.yaml`)}"
     emit_also: []
 
-# Models come from factory.preset. Anything set here wins over the preset:
-#   model: "opus"                                   one model for every role, or
-#   model: { claude-cli: "opus", codex-cli: "gpt-6.2-sol" }
-#   roles: { implementer: { model: "sonnet", effort: "medium" } }
+# Which tool, model and effort each role runs on. "sdd models" shows the result.
+#   model:   a short name (opus), an exact version (claude-opus-5-5), the newest one (latest:opus),
+#            or tool-default for the model set in the tool itself
+#   effort:  low, medium, high, xhigh, max
+# What is not set here comes from factory.preset. Examples:
+#   model: { claude-cli: "sonnet", codex-cli: "latest:sol" }          every role, per tool
+#   effort: "medium"                                                  every role
+#   roles: { spec_author: { model: "claude-opus-5-5", effort: "high" } }
 model_policy:
-  default_tier: "balanced"
+  roles:
+    answerer: { driver: "${reviewerDriver}" }
+    stage_reviewer: { driver: "${reviewerDriver}" }
+    reviewer_standards: { driver: "${reviewerDriver}" }
+    reviewer_spec: { driver: "${reviewerDriver}" }
+    verifier: { driver: "${reviewerDriver}" }
 `),
     );
 

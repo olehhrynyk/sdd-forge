@@ -11,7 +11,7 @@ import { evaluateStageGate, evaluateStaticReviewArtifacts, type GatekeeperStage 
 import { checkInputsHygiene } from "../inputs-hygiene.ts";
 import { computeInputsFingerprint } from "../inputs-manifest.ts";
 import { loadProject, resolveEffectiveGates } from "../loader.ts";
-import { type ModelFlag, resolveRoleDriver, resolveRoleModel } from "../models.ts";
+import { configuredRoleDriver, configuredRoleDrivers, findModelProblems, lookUpLatest, type RoleFlag, resolveRoleDriver, resolveRoleModel, TOOL_DEFAULT } from "../models.ts";
 import { captureFactoryFailureReplay } from "../qa-evidence.ts";
 import type { SandboxConfig } from "../sandbox/runner.ts";
 import { runSkillScout } from "../skill-scout.ts";
@@ -141,7 +141,9 @@ export interface RunFactoryOptions {
   /** Execution preset override: "demo" (fast balanced/low-effort + 10m timeout) | "prod" (reasoning/high-effort + 15m timeout) */
   preset?: FactoryPresetId;
   /** Models chosen for this run (`--model`) */
-  model?: ModelFlag;
+  model?: RoleFlag;
+  /** `--effort` */
+  effort?: RoleFlag;
   /** Optional explicit per-worker timeout override in milliseconds */
   workerTimeoutMs?: number;
   /** Opt-in activity-aware silence timeout override in milliseconds (IMP-015; 0 disables silence termination) */
@@ -546,12 +548,11 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       }
     },
   });
-  /** Tells drivers whose CLI has its own default model when someone picked one explicitly. */
+  /** What is shown is what runs: every tool is told its model, unless the setting says it should use its own. */
   const withChosenModel = (raw: WorkerDriver, limited: WorkerDriver): WorkerDriver => ({
     id: raw.id,
     dispatch: (brief) => {
-      const { model, chosen } = roleModel(initialProject, brief.role, raw.id);
-      return limited.dispatch(chosen && model === brief.model ? { ...brief, modelChosen: true } : brief);
+      return limited.dispatch({ ...brief, modelChosen: brief.model !== TOOL_DEFAULT });
     },
   });
   const limitDriver = (raw: WorkerDriver): WorkerDriver => {
@@ -641,11 +642,11 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     driverId === "mock"
       ? { ...(options.roleDrivers ?? {}) }
       : {
-          ...(initialProject.config.factory?.role_drivers ?? {}),
+          ...configuredRoleDrivers(initialProject.config),
           ...(options.roleDrivers ?? {}),
         };
   const roleModel = (p: LoadedProject, role: string, drvId?: FactoryDriverId) =>
-    resolveRoleModel(p, role, drvId, { preset: options.preset, model: options.model });
+    resolveRoleModel(p, role, drvId, { preset: options.preset, model: options.model, effort: options.effort });
   const getDriverById = (targetId: FactoryDriverId): WorkerDriver => {
     if (!driverCache.has(targetId)) {
       driverCache.set(targetId, createDriver(targetId, options.mockHandler));
@@ -696,6 +697,14 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const maxSteps = clampFiniteInt(options.maxSteps, 60, 1, 200);
 
   const runId = options._runId ?? (initiativeId ? `factory-${initiativeId}-${Date.now()}` : `factory-${Date.now()}`);
+  const modelRun = { preset: options.preset, model: options.model, effort: options.effort, roleDrivers: options.roleDrivers };
+  if (!options.dryRun && driverId !== "mock" && driverId !== "in-session" && !options.driver) {
+    const problems = findModelProblems(initialProject, driverId, modelRun);
+    if (problems.length > 0) {
+      return { runId, status: "BLOCKED", driver: driverId, blockedReason: `The model settings need fixing before an agent is paid:\n${problems.map((p) => `  - ${p}`).join("\n")}`, fixCyclesUsed: 0, stepsExecuted: 0, timeline: [] };
+    }
+    for (const warning of await lookUpLatest(initialProject, driverId, modelRun)) options.onEvent?.(`[MODELS] ${warning}`);
+  }
   const requestedRung = options.autonomyRung ?? initialProject.config.factory?.autonomy_rung;
   const rungInfo = requestedRung ? resolveEffectiveAutonomyRung(rootDir, initialProject, requestedRung, callerRootDir) : undefined;
   if (rungInfo?.steppedDownReason) {
@@ -3959,7 +3968,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         const criticRoleExists = Boolean(
           options.roleDriverInstances?.adversarial_critic ||
             options.roleDrivers?.adversarial_critic ||
-            project.config.factory?.role_drivers?.adversarial_critic,
+            configuredRoleDriver(project.config, "adversarial_critic"),
         );
         const { driver: criticDriver, driverId: criticDriverId } = criticRoleExists
           ? getDriverForRole("adversarial_critic")
