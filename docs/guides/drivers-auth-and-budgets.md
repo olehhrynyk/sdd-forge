@@ -20,7 +20,7 @@ SDD Forge invokes official, unmodified CLI tools or HTTP servers — **no OAuth 
 
 | Driver ID | CLI / Transport | Auth Setup | Access-Mode Sandboxing (`readonly` / `verify` / `edit`) | Notes & Env Overrides |
 |---|---|---|---|---|
-| **`claude-cli`** | `claude -p` | `claude` login (OAuth/keychain or `ANTHROPIC_API_KEY`) | `readonly`: `Read,Glob,Grep`<br>`verify`: `+Bash`<br>`edit`: `+Edit,Write` + `--permission-mode acceptEdits` | Override binary via `SDD_CLAUDE_BIN`. Honors `factory.mcp_policy`. |
+| **`claude-cli`** | `claude -p` | `claude` login (OAuth/keychain or `ANTHROPIC_API_KEY`) | `readonly`: only `Read,Glob,Grep` exist (`--tools`)<br>`verify`: `+Bash`<br>`edit`: `+Edit,Write` + `--permission-mode acceptEdits` | Override binary via `SDD_CLAUDE_BIN`. Honors `factory.mcp_policy`. In `readonly` and `verify`, your personal permission settings and MCP servers do not widen this (`--permission-mode dontAsk`). |
 | **`codex-cli`** | `codex exec` | `codex login` or `OPENAI_API_KEY` | `readonly`: `-s read-only`<br>`verify`: `-s workspace-write`<br>`edit`: `--approve-for-me` | Override binary via `SDD_CODEX_BIN`, model via `SDD_CODEX_MODEL`. Strongest `--web` search driver (`--search`). |
 | **`antigravity-cli`** | `agy -p` | `agy` CLI auth (`~/.gemini/antigravity-cli/settings.json`) | `readonly`: `--sandbox`<br>`verify`: `--sandbox --dangerously-skip-permissions`<br>`edit`: `--dangerously-skip-permissions` | Override binary via `SDD_ANTIGRAVITY_BIN`, model via `SDD_ANTIGRAVITY_MODEL`, keep sandbox in edit via `SDD_ANTIGRAVITY_SANDBOX=1`. |
 | **`openhands`** | `openhands --headless --json` **or** HTTP Server | `LLM_API_KEY` / server auth | Passes `SDD_ACCESS_MODE`, omits `--always-approve` in `readonly` | Set `SDD_OPENHANDS_SERVER_URL` (+ `SDD_OPENHANDS_API_KEY`) for containerized HTTP mode, or `SDD_OPENHANDS_BIN` for CLI mode. See [infra/kestra-openhands/](../../infra/kestra-openhands/README.md). |
@@ -76,7 +76,7 @@ model_policy:
     reviewer_spec: { tier: "reasoning", effort: "high" }   # or a tier instead of an exact model
 ```
 
-For one run: `--model opus`, or per role `--model implementer=opus,reviewer_spec=gpt-6.2-sol`. This works for `factory run`, `fix` and `estimate`.
+For one run: `--model opus`, or per role `--model implementer=opus,reviewer_spec=gpt-6.2-sol`. This works for `factory run`, `fix` and `estimate`. `evolve` has its own settings, see [Which models run](self-improvement-arena.md#which-models-run).
 
 **What wins**, from strongest to weakest: `--model`; the CLI's environment variable (`SDD_CLAUDE_MODEL`, `SDD_CODEX_MODEL`, `SDD_ANTIGRAVITY_MODEL`, `SDD_OPENHANDS_MODEL`); the role's `model`; `model_policy.model`; then the tier. For tier and effort: `--preset` on the command line; the role's own settings; `factory.preset`.
 

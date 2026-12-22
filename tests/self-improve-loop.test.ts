@@ -5,7 +5,8 @@ import path from "node:path";
 import { countEvalCases } from "../src/evolve-critique.ts";
 import { buildBlindedWorkerPrompt, runSkillAbEval, type SkillAbFixture } from "../src/evolve-ab.ts";
 import { evaluateImprovementOutcomes } from "../src/evolve-outcomes.ts";
-import { evaluateRunFriction, listImprovementSpecs, nextImprovementId } from "../src/evolve.ts";
+import { newImprovementId } from "../src/evolve-branches.ts";
+import { evaluateRunFriction, listImprovementSpecs } from "../src/evolve.ts";
 import {
   evaluateIncidentRecurrence,
   fingerprintIncident,
@@ -197,6 +198,20 @@ describe("Arena P0 Bugfixes + Self-Improving Loop (Slices 1, 2, 3)", () => {
     expect(clean).not.toContain("supersecret");
     expect(clean).not.toContain("eyJhbGci");
     expect(clean).not.toContain("alice@example.com");
+    for (const text of [
+      `password=hunter2`,
+      `password="hunter2"`,
+      `password="correct hunter2 staple"`,
+      `password="a\\"hunter2" next`,
+      `{"user":"bob","db_password": "hunter2"}`,
+      `{\\"api_key\\": \\"hunter2\\", \\"port\\": 1}`,
+      `api_key: 'hunter2'`,
+      `password="hunter2 cut off here`,
+    ]) {
+      expect(sanitizeIncidentSample(text)).not.toContain("hunter2");
+    }
+    expect(sanitizeIncidentSample(`password="x" failed in "orders" step`)).toBe(`password=[REDACTED] failed in "orders" step`);
+    expect(sanitizeIncidentSample(`{"password":"x","port":1}`)).toBe(`{"password":[REDACTED],"port":1}`);
 
     const dir = createTempStarterRepo("sdd-incidents-recurrence-");
     // 3 retries inside ONE run -> distinctRuns = 1 -> stays in backlog!
@@ -362,7 +377,7 @@ describe("Arena P0 Bugfixes + Self-Improving Loop (Slices 1, 2, 3)", () => {
       projectRoot: fwDir,
       specs: listImprovementSpecs(fwDir),
       proposeDeprecation: true,
-      nextSpecId: () => nextImprovementId(fwDir),
+      nextSpecId: () => newImprovementId([]),
     });
 
     const byId = new Map(report.outcomes.map((o) => [o.id, o]));
@@ -380,7 +395,7 @@ describe("Arena P0 Bugfixes + Self-Improving Loop (Slices 1, 2, 3)", () => {
       projectRoot: fwDir,
       specs: listImprovementSpecs(fwDir),
       proposeDeprecation: true,
-      nextSpecId: () => nextImprovementId(fwDir),
+      nextSpecId: () => newImprovementId([]),
     });
     expect(report2.outcomes.every((o) => !o.deprecationProposalPath)).toBe(true);
   });

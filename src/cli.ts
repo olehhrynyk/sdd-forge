@@ -20,13 +20,15 @@ import {
   applyImprovementSpec,
   findFrameworkRoot,
   listImprovementSpecs,
-  nextImprovementId,
   readImprovementSpec,
   rejectImprovementSpec,
   runEvolutionScout,
   runPostRunSelfImprove,
+  type ScoredArenaCandidate,
 } from "./evolve.ts";
 import { runSkillAbEval } from "./evolve-ab.ts";
+import { answeredBriefs, filesOnBranches, findEvolveBranch, listRunsWithoutWinner, newImprovementId } from "./evolve-branches.ts";
+import { describeEvolveModel, EVOLVE_CONFIG_PATH, loadEvolveSettings, resolveEvolveModel } from "./evolve-models.ts";
 import { evaluateImprovementOutcomes } from "./evolve-outcomes.ts";
 import {
   DOMAIN_PACKS,
@@ -222,7 +224,7 @@ Usage:
   bun src/cli.ts factory outcome --pr <PR-ID> --status <merged|reverted|escaped_defect|held> [--initiative <id>] [--undo-tier <NO_UNDO|CLEANUP_UNDO|ONE_CLICK_UNDO>] [--note "<why>"] [--root <dir>]
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
-  bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--apply] | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live --max-usd <N>] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-XXX> | apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-XXX> --reason "<why>"] [--root <dir>]
+  bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--model <driver>=<model>,...] [--effort <level> | <driver>=<level>,...] [--timeout <seconds>] [--from <IMP-ID | run id>] [--apply] | models | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live --max-usd <N>] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-ID | run id> | apply <IMP-ID> [--continue] [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-ID> --reason "<why>"] [--root <dir>]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
   bun src/cli.ts fix "<what to fix>" [file ...] [--id DATA-42] [--driver <id>] [--model <m>] [--base <branch>] [--no-run] [--yes] [--root <dir>]
   bun src/cli.ts fix [--id <id> | --approve <id> | --done [file ...]] [--root <dir>]
@@ -1800,10 +1802,12 @@ async function main() {
           return;
         }
         console.log(`Evolution Inbox (${items.length} item(s)):`);
+        const answered = answeredBriefs(fwRoot);
         for (const it of items) {
           const urlPart = it.canonicalUrl ? ` | ${it.canonicalUrl}` : "";
           const tagPart = it.tags.length > 0 ? ` [${it.tags.join(",")}]` : "";
           console.log(`  - ${it.id} [${it.status}] ${it.title}${tagPart}${urlPart} (${it.relPath})`);
+          if (it.status === "pending" && answered.has(it.filename)) console.log(`      Runs skip it: ${answered.get(it.filename)}.`);
         }
         return;
       }
@@ -1851,7 +1855,8 @@ async function main() {
 
     if (action === "list") {
       const specs = listImprovementSpecs(fwRoot);
-      if (specs.length === 0) {
+      const lostRuns = listRunsWithoutWinner(fwRoot);
+      if (specs.length + lostRuns.length === 0) {
         console.log(commandHint("No improvement specs found under improvements/. Run `bun run evolve scout` or `bun run evolve from-run`."));
         return;
       }
@@ -1863,8 +1868,14 @@ async function main() {
         for (const s of items) {
           const scorePart = s.arenaScore > 0 ? ` | Arena ${s.arenaScore}/25` : "";
           const rejPart = s.rejectedReason ? ` | Reason: ${s.rejectedReason}` : "";
-          console.log(`    - ${s.id} [${s.layer}/${s.origin}${scorePart}]: ${s.title} (${s.filePath})${rejPart}`);
+          const where = s.branch ? `branch ${s.branch}${s.status === "implemented" ? ", implemented, not merged" : ""}` : s.filePath;
+          console.log(`    - ${s.id} [${s.layer}/${s.origin}${scorePart}]: ${s.title} (${where})${rejPart}`);
         }
+      }
+      if (lostRuns.length > 0) {
+        console.log(`\n  [RUNS WITHOUT A WINNER] (${lostRuns.length}):`);
+        for (const run of lostRuns) console.log(`    - ${run.name.slice("sdd/evolve-run-".length)} (branch ${run.name})`);
+        console.log(commandHint("      Read one: bun run evolve show <run id>   Build on it: bun run evolve scout -- --from <run id>"));
       }
       return;
     }
@@ -1872,15 +1883,25 @@ async function main() {
     if (action === "show") {
       const target = positionals[2];
       if (!target) {
-        console.error(commandHint("Usage: bun src/cli.ts evolve show <IMP-XXX | slug>"));
+        console.error(commandHint("Usage: bun src/cli.ts evolve show <IMP-ID | slug | run id>"));
         process.exit(1);
       }
       const found = readImprovementSpec(fwRoot, target);
-      if (!found) {
-        console.error(`Improvement spec '${target}' not found under improvements/.`);
+      if (found) {
+        console.log(found.content);
+        return;
+      }
+      const run = findEvolveBranch(fwRoot, target);
+      const log = run && filesOnBranches(fwRoot, "improvements/arena-runs").filter((f) => f.branch === run.name).at(-1);
+      if (!log) {
+        console.error(`'${target}' is neither an improvement spec nor an evolve run. See \`evolve list\`.`);
         process.exit(1);
       }
-      console.log(found.content);
+      const { scored } = JSON.parse(log.read()) as { scored: ScoredArenaCandidate[] };
+      for (const { pitch, totalScore, rejectReasons, skeptic } of scored) {
+        console.log(`# ${pitch.title}\n\nScore ${totalScore}/25. ${rejectReasons.join(" ") || skeptic.critique}\n\n## Problem\n\n${pitch.problem}\n\n## Design\n\n${pitch.design}\n`);
+      }
+      console.log(`Full log: git show ${run!.name}:${log.filePath}`);
       return;
     }
 
@@ -1888,15 +1909,60 @@ async function main() {
       const target = positionals[2];
       const reason = typeof flags.reason === "string" ? flags.reason : "";
       if (!target || !reason) {
-        console.error(commandHint('Usage: bun src/cli.ts evolve reject <IMP-XXX> --reason "<why>"'));
+        console.error(commandHint('Usage: bun src/cli.ts evolve reject <IMP-ID> --reason "<why>"'));
         process.exit(1);
       }
       const moved = rejectImprovementSpec(fwRoot, target, reason);
       console.log(`Moved ${moved.id} -> ${moved.filePath} (reason: ${reason})`);
+      if (moved.branch) console.log(`Commit that file so that later runs know. You can delete the branch: git branch -D ${moved.branch}`);
+      return;
+    }
+
+    const evolveSettings = () => {
+      const timeoutSeconds = flags.timeout === undefined ? undefined : Number(flags.timeout);
+      if (timeoutSeconds !== undefined && !(timeoutSeconds >= 10)) {
+        console.error(`Invalid --timeout '${flags.timeout}'. Expected number of seconds >= 10.`);
+        process.exit(1);
+      }
+      for (const flag of ["model", "effort"]) {
+        if (flags[flag] === true) {
+          console.error(`Option '--${flag}' needs a value.`);
+          process.exit(1);
+        }
+      }
+      try {
+        return loadEvolveSettings(fwRoot, {
+          model: flags.model as string | undefined,
+          effort: flags.effort as string | undefined,
+          timeoutSeconds,
+        });
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    };
+
+    if (action === "models") {
+      const settings = evolveSettings();
+      const ids = (typeof flags.driver === "string" ? flags.driver.split(",") : ["claude-cli", "codex-cli", "antigravity-cli"]) as FactoryDriverId[];
+      let failed = false;
+      for (const id of ids) {
+        try {
+          const model = await resolveEvolveModel(settings, id);
+          console.log(describeEvolveModel(id, model));
+          if (model.warning) console.log(`  Warning: ${model.warning}`);
+        } catch (err) {
+          failed = true;
+          console.error(`${id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      console.log(`Time limit per agent call: ${settings.timeoutMs / 60_000} min. Change these in ${EVOLVE_CONFIG_PATH}.`);
+      if (failed) process.exit(1);
       return;
     }
 
     if (action === "scout") {
+      const settings = evolveSettings();
       const rawDriver = typeof flags.driver === "string" ? flags.driver : "claude-cli";
       const driverIds = rawDriver
         .split(",")
@@ -1915,6 +1981,8 @@ async function main() {
         critique: Boolean(flags.critique),
         minScore: typeof flags["min-score"] === "string" ? Number(flags["min-score"]) : undefined,
         maxProposals: typeof flags["max-proposals"] === "string" ? Number(flags["max-proposals"]) : undefined,
+        settings,
+        from: typeof flags.from === "string" ? flags.from : undefined,
         applyTop: Boolean(flags.apply),
         vcsProvider: typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : undefined,
         onEvent: (m) => console.log(m),
@@ -1927,8 +1995,8 @@ async function main() {
       } else {
         console.log(`  Winners (${res.winners.length}):`);
         for (const w of res.winners) {
-          console.log(`    - ${w.id} (${w.totalScore}/25): ${w.title} -> ${w.specPath}`);
-          console.log(commandHint(`      Apply selectively: bun run evolve apply ${w.id}`));
+          console.log(`    - ${w.id} (${w.totalScore}/25): ${w.title} -> ${w.branch ? `branch ${w.branch}` : w.specPath}`);
+          console.log(commandHint(`      Read it: bun run evolve show ${w.id}   Build it: bun run evolve apply ${w.id}`));
         }
       }
       if (res.rejected.length > 0) {
@@ -1937,7 +2005,11 @@ async function main() {
           console.log(`    - ${r.slug} (${r.totalScore}/25): ${r.reasons.join("; ")}`);
         }
       }
-      if (res.arenaLogPath) console.log(`  Arena Log: ${res.arenaLogPath}`);
+      if (res.usage) console.log(`  Cost     : $${(res.usage.costUsd ?? 0).toFixed(2)} (${res.usage.totalTokens} tokens)`);
+      if (res.runBranch) {
+        const runId = res.runBranch.slice("sdd/evolve-run-".length);
+        console.log(commandHint(`  Kept on  : branch ${res.runBranch}\n             Read it: bun run evolve show ${runId}   Build on it: bun run evolve scout -- --from ${runId}`));
+      } else if (res.arenaLogPath) console.log(`  Arena Log: ${res.arenaLogPath}${res.winners[0]?.branch ? " (on the branch)" : ""}`);
       if (res.draftPr) {
         console.log(
           `  Draft PR : ${res.draftPr.prId ?? "(none)"} on branch '${res.draftPr.branch}' (verified=${res.draftPr.verified}${res.draftPr.error ? `, error=${res.draftPr.error}` : ""})`,
@@ -1955,6 +2027,7 @@ async function main() {
         initiativeId,
         driverId: drv,
         skepticDriverId: skDrv,
+        settings: evolveSettings(),
         apply: Boolean(flags.apply),
         vcsProvider: typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : undefined,
         onEvent: (m) => console.log(m),
@@ -1970,9 +2043,11 @@ async function main() {
         console.log("  Systemic Winners: none (friction was product-specific or below Arena threshold).");
       } else {
         for (const w of res.winners) {
-          console.log(`  - ${w.id} (${w.totalScore}/25): ${w.title} -> ${w.specPath}`);
+          console.log(`  - ${w.id} (${w.totalScore}/25): ${w.title} -> ${w.branch ? `branch ${w.branch}` : w.specPath}`);
         }
       }
+      if (res.runBranch) console.log(`  Kept on branch ${res.runBranch}`);
+      if (res.usage) console.log(`  Cost:$${(res.usage.costUsd ?? 0).toFixed(2)} (${res.usage.totalTokens} tokens)`);
       if (res.draftPr) {
         console.log(
           `  Draft PR: ${res.draftPr.prId ?? "(none)"} on branch '${res.draftPr.branch}' (verified=${res.draftPr.verified}${res.draftPr.error ? `, error=${res.draftPr.error}` : ""})`,
@@ -1984,7 +2059,7 @@ async function main() {
     if (action === "apply") {
       const target = positionals[2];
       if (!target) {
-        console.error(commandHint("Usage: bun src/cli.ts evolve apply <IMP-XXX> [--driver <id>] [--skeptic-driver <id>] [--vcs local-git|github|gitlab]"));
+        console.error(commandHint("Usage: bun src/cli.ts evolve apply <IMP-ID> [--continue] [--driver <id>] [--skeptic-driver <id>] [--vcs local-git|github|gitlab]"));
         process.exit(1);
       }
       const drv = (typeof flags.driver === "string" ? flags.driver : "claude-cli") as FactoryDriverId;
@@ -1996,14 +2071,20 @@ async function main() {
         skepticDriverId: skDrv,
         vcsProvider: typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : "local-git",
         allowGuardrailEdit: Boolean(flags["allow-guardrail-edit"]),
+        continueLast: Boolean(flags.continue),
+        settings: evolveSettings(),
         onEvent: (m) => console.log(m),
       });
       if (!res.ok) {
         console.error(`FAIL: Could not apply ${res.specId} on branch '${res.branch}': ${res.error ?? res.summary}`);
+        if (res.attemptBranch) {
+          console.error(commandHint(`The work so far is kept on '${res.attemptBranch}'. Continue from it: bun run evolve apply ${res.specId} -- --continue`));
+        }
         process.exit(1);
       }
       console.log(`PASS: ${res.summary}`);
-      if (res.pr?.url) console.log(`Draft PR: ${res.pr.url} (human review & merge required — never auto-merged to main)`);
+      if (/^https?:/.test(res.pr?.url ?? "")) console.log(`Pull request: ${res.pr!.url}`);
+      else console.log(`Look at it: git diff ${res.pr?.base_branch ?? "main"}...${res.branch}   Merge it: git merge --no-ff ${res.branch}`);
       return;
     }
 
@@ -2018,7 +2099,7 @@ async function main() {
         specId: targetSpec,
         minExposedRuns,
         proposeDeprecation: Boolean(flags["propose-deprecate"]),
-        nextSpecId: () => nextImprovementId(fwRoot),
+        nextSpecId: () => newImprovementId(listImprovementSpecs(fwRoot).map((s) => s.id)),
       });
       if (flags.json) {
         console.log(JSON.stringify(report, null, 2));
@@ -2090,7 +2171,7 @@ async function main() {
     }
 
     console.error(
-      `Unknown evolve subcommand: '${action}'. Use 'scout', 'from-run', 'outcomes', 'ab', 'inbox', 'list', 'show', 'apply', or 'reject'.`,
+      `Unknown evolve subcommand: '${action}'. Use 'scout', 'from-run', 'models', 'outcomes', 'ab', 'inbox', 'list', 'show', 'apply', or 'reject'.`,
     );
     process.exit(1);
   }

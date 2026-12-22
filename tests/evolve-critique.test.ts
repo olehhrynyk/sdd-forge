@@ -258,7 +258,7 @@ describe("IMP-014: Evidence-Gated Subtractive Evolution and Harness-Shedding Mod
     expect(res.winners[0].slug).toBe("simplify-secret-scanner");
 
     // Spec serialized subtractive fields and protected flag
-    const specText = fs.readFileSync(path.join(dir, res.winners[0].specPath), "utf8");
+    const specText = runGit(["show", `${res.winners[0].branch}:${res.winners[0].specPath}`], dir);
     expect(specText).toContain("change_kind: simplify");
     expect(specText).toContain('supersedes: "IMP-002"');
     expect(specText).toContain("verification_profile: full");

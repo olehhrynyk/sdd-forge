@@ -1,0 +1,15 @@
+# Models for `bun run evolve` (scout, from-run, apply). Check what they resolve to: `bun run evolve models`
+#
+# model:  "latest:<family>"  the newest model of that family you can use, looked up on every run
+#                            (opus, sonnet, haiku, fable | astra, sol, terra, luna | neon, carbon, hydrogen, helium)
+#         or an exact name   for example "claude-opus-5-6"
+# effort: low | medium | high | xhigh
+#
+# For one run: --model claude-cli=claude-opus-5-6,codex-cli=latest:sol  --effort claude-cli=high  --timeout 3600
+models:
+  claude-cli: { model: "latest:opus", effort: "xhigh" }
+  codex-cli: { model: "latest:astra", effort: "high" }
+  antigravity-cli: { model: "latest:neon", effort: "high" }
+
+# Time limit for each agent call
+timeout_minutes: 30

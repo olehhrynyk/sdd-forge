@@ -76,7 +76,7 @@ const DRIVER_CAPABILITY_SPEC: Record<
     defaultBin: "claude",
     versionArgs: ["--version"],
     helpArgs: ["--help"],
-    requiredFlags: ["--output-format", "--allowedTools", "--no-session-persistence"],
+    requiredFlags: ["--output-format", "--allowedTools", "--tools", "--permission-mode", "--no-session-persistence"],
     testedVersionRe: /\b[12]\.\d+\.\d+/,
     installHint: "Install Claude Code CLI (`npm i -g @anthropic-ai/claude-code`) or set SDD_CLAUDE_BIN.",
   },

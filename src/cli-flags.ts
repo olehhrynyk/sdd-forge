@@ -39,8 +39,8 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
 export const ALL_FLAGS = new Set<string>([
   "ablate", "actor", "all", "all-pending", "all-skills", "allow-actions", "allow-guardrail-edit", "allow-unknown",
   "answerer-driver", "answers-json", "apply", "approve", "auto-approve", "autonomous", "base", "cache-dir",
-  "catalog", "check", "context-graph", "contract", "control", "critique", "dag", "dag-out", "db", "domain", "done",
-  "driver", "dry-run", "emit-constraints", "emit-plan", "engine", "export", "factory", "factory-runner", "file",
+  "catalog", "check", "context-graph", "continue", "contract", "control", "critique", "dag", "dag-out", "db", "domain", "done",
+  "driver", "dry-run", "effort", "emit-constraints", "emit-plan", "engine", "export", "factory", "factory-runner", "file",
   "fixtures", "force", "from", "goal", "hook", "id", "if-changed", "implementer-driver", "incidents",
   "init-template", "initiative", "initiatives", "install-hook", "json", "judge-driver", "live", "max-concurrent",
   "max-cost", "max-cost-usd", "max-proposals", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
@@ -55,7 +55,7 @@ export const ALL_FLAGS = new Set<string>([
 ]);
 
 /** These never take a value, so the word after them is an argument: `sdd fix --no-run "Wrong total"`. */
-export const SWITCHES = new Set(["no-run", "done", "yes", "dry-run"]);
+export const SWITCHES = new Set(["no-run", "done", "yes", "dry-run", "continue"]);
 
 const GLOBAL_FLAGS = ["help", "h", "version"];
 /** These parse and validate their own arguments. */

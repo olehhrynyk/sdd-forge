@@ -214,23 +214,27 @@ describe("Self-Improvement & Adversarial AI Arena Pipeline (Flow 1 Scout & Flow 
     expect(scoutRes.skepticDriver).toBe("codex-cli");
     expect(scoutRes.candidatesEvaluated).toBe(2);
     expect(scoutRes.winners.length).toBe(1);
-    expect(scoutRes.winners[0].id).toBe("IMP-001");
+    const idea = scoutRes.winners[0];
+    expect(idea.id).toMatch(/^IMP-[0-9a-f]{7}$/);
     expect(scoutRes.rejected.length).toBe(1);
     expect(scoutRes.rejected[0].slug).toBe("hyped-swarm-rewrite");
-    expect(fs.existsSync(path.join(dir, scoutRes.winners[0].specPath))).toBe(true);
-    expect(fs.existsSync(path.join(dir, scoutRes.arenaLogPath!))).toBe(true);
+    const onBranch = runGit(["ls-tree", "-r", "--name-only", idea.branch!], dir);
+    expect(onBranch).toContain(idea.specPath);
+    expect(onBranch).toContain(scoutRes.arenaLogPath!);
+    expect(fs.existsSync(path.join(dir, idea.specPath))).toBe(false);
 
     // List, show, and reject catalog commands
     const listed = listImprovementSpecs(dir);
-    expect(listed.some((s) => s.id === "IMP-001" && s.bucket === "proposals")).toBe(true);
+    expect(listed.some((s) => s.id === idea.id && s.bucket === "proposals" && s.branch === idea.branch)).toBe(true);
 
-    const shown = readImprovementSpec(dir, "IMP-001");
+    const shown = readImprovementSpec(dir, idea.id);
     expect(shown?.content).toContain("Replayable Failure Snapshot Bundle");
     expect(shown?.content).toContain("Adversarial AI Arena Scorecard");
 
-    const moved = rejectImprovementSpec(dir, "IMP-001", "Deferred to Q2");
+    const moved = rejectImprovementSpec(dir, idea.id, "Deferred to Q2");
     expect(moved.bucket).toBe("rejected");
-    expect(fs.existsSync(path.join(dir, "improvements/rejected/IMP-001-replayable-failure-snapshot.md"))).toBe(true);
+    expect(fs.existsSync(path.join(dir, `improvements/rejected/${idea.id}-replayable-failure-snapshot.md`))).toBe(true);
+    expect(listImprovementSpecs(dir).filter((s) => s.id === idea.id).map((s) => s.bucket)).toEqual(["rejected"]);
   });
 
   test("3. Flow 2 (Post-Run Self-Improve) skips clean runs at $0.00, respects SDD_SELF_IMPROVE_DEPTH=1, and filters product bugs vs systemic framework gaps", async () => {
@@ -442,7 +446,9 @@ describe("Self-Improvement & Adversarial AI Arena Pipeline (Flow 1 Scout & Flow 
     expect(goodApply.branch).toBe("sdd/evolve-imp-001-clean-helper");
     expect(goodApply.commitSha).toBeTruthy();
     expect(goodApply.pr?.status).toBe("open");
-    expect(fs.existsSync(path.join(dir, ".sdd/prs/PR-1.md"))).toBe(true);
+    // The request is recorded on the branch it comes from, not in the checkout
+    expect(goodApply.pr?.branch).toBe(goodApply.branch);
+    expect(fs.existsSync(path.join(dir, ".sdd/prs/PR-1.md"))).toBe(false);
 
     // CRITICAL INVARIANT: main branch MUST NEVER be auto-merged or mutated!
     expect(runGit(["rev-parse", "HEAD"], dir)).toBe(mainShaBefore);
@@ -451,6 +457,7 @@ describe("Self-Improvement & Adversarial AI Arena Pipeline (Flow 1 Scout & Flow 
     const branchFiles = runGit(["ls-tree", "-r", "--name-only", goodApply.branch], dir);
     expect(branchFiles).toContain("src/helper.ts");
     expect(branchFiles).toContain("tests/helper.test.ts");
+    expect(branchFiles).toContain(".sdd/prs/PR-1.md");
   });
 
   test("5. Multi-Advocate panel runs Advocates in parallel, deduplicates slug collisions, and logs all Advocate drivers", async () => {
@@ -517,7 +524,7 @@ describe("Self-Improvement & Adversarial AI Arena Pipeline (Flow 1 Scout & Flow 
     expect(res.candidatesEvaluated).toBe(2);
     expect(res.winners.length).toBe(2);
     expect(res.arenaLogPath).toBeTruthy();
-    const log = JSON.parse(fs.readFileSync(path.join(dir, res.arenaLogPath!), "utf8")) as {
+    const log = JSON.parse(runGit(["show", `${res.winners[0].branch}:${res.arenaLogPath}`], dir)) as {
       advocateDriver: string;
       advocateDrivers: string[];
     };
