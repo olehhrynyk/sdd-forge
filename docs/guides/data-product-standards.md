@@ -43,6 +43,10 @@ The same command runs in the spec and review gatekeepers and in the Factory.
 | `"rowCountMatch" is not one of ...` | Write it as a rule with `type: sql`. |
 | `must be text, but 1.0 without quotes is not` | Put the value in quotes. |
 
+## In other repositories
+
+`skills/standalone/data-product/` is the same check as a skill in one folder, for repositories without SDD Forge. It runs on Node 18+ or Bun and needs no packages. It reports what the standards say and leaves out the SDD rules. Its [README](../../skills/standalone/data-product/README.md) covers installation, CI and baselines for old findings.
+
 ## Updating the official schemas
 
 `schemas/official/` has unchanged copies, with the commit and checksum of each in `SOURCES.json`. Bitol corrects the schema of a released version in place, so what is valid can change:
@@ -50,4 +54,5 @@ The same command runs in the spec and review gatekeepers and in the Factory.
 ```bash
 bun scripts/sync-standards.ts             # are the copies unchanged? (offline, also part of the tests)
 bun scripts/sync-standards.ts --upgrade   # take the newest published files, then read the diff
+bun run qa:bundle                         # build them into the standalone skill
 ```

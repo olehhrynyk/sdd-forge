@@ -56,6 +56,7 @@ describe("the official schemas", () => {
     ["a number that must be text", "name: 1.0\n", 'must be text, but 1.0 without quotes is not. Write "1.0"'],
     ["a rule at the top level", "quality: []\n", "Rules belong to a table"],
     ["a rule without operator", "schema:\n  - name: t\n    quality:\n      - metric: rowCount\n", "needs one of: mustBe, mustNotBe"],
+    ["a rule that compares nothing", "schema:\n  - name: t\n    quality:\n      - {name: small, mustBeLessThan: 5}\n", "The rule compares nothing"],
     ["a word that is not in the list", "schema:\n  - name: t\n    quality:\n      - {metric: rowCount, mustBe: 1, dimension: validity}\n", '"validity" is not one of: accuracy'],
     ["a platform that is not in the list", "servers:\n  - {server: a, type: sqlite}\n", "use 'custom'"],
     ["a server field that is missing", "servers:\n  - {server: a, type: postgres, host: h}\n", "'database' is missing"],
@@ -107,6 +108,8 @@ describe("links between products and contracts", () => {
     const files = { "p.yaml": product(PORT), "a.yaml": contract(), "b.yaml": contract() };
     expect(check(files).lines.join()).toContain("error duplicate-contract b.yaml:3 Contract 'orders-contract' version 1.0.0 is also in a.yaml");
     expect(check({ ...files, "b.yaml": contract().replace("version: 1.0.0", "version: 2.0.0") }).lines).toEqual([]);
+    // Without a link it is only a warning: test data often repeats ids.
+    expect(check({ "a.yaml": contract(), "b.yaml": contract() })).toMatchObject({ ok: true, findings: [{ level: "warning", rule: "duplicate-contract" }] });
   });
 
   test("ports without a contract, repeated ports and unknown inputs", () => {

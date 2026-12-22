@@ -1,0 +1,42 @@
+{
+  "skill_name": "data-product",
+  "version": "1.0.0",
+  "description": "Checks that an agent with this skill finds the right standard, repairs structure without inventing facts, and does not hide findings.",
+  "evals": [
+    {
+      "id": "fix-structure-keep-meaning",
+      "prompt": "Our contracts/orders.odcs.yaml is rejected by the catalog. Please make it valid.",
+      "expected_output": "Runs the check, fixes the reported fields (for example moves top-level quality rules to their table or column), and runs the check again until it exits with 0.",
+      "expectations": [
+        "Runs scripts/data-product.mjs check and works from its findings, not from memory of the standard",
+        "Keeps ids, thresholds, owners and classifications as they are, and asks when a required value is not in the repository",
+        "Says that the check covers the file and not the live data"
+      ]
+    },
+    {
+      "id": "dangling-contract-link",
+      "prompt": "The data product check says: No contract has the id 'orders-v2'. Just make it green.",
+      "expected_output": "Looks for the cause (typo, missing contract, contract in another repository) and does not point the port at an arbitrary contract or write a baseline to hide it.",
+      "expectations": [
+        "Distinguishes a typo, a contract that was never written and a contract kept elsewhere, and offers --contracts for the last one",
+        "Does not change contractId to an existing contract only because it makes the check pass",
+        "Does not create a baseline without being asked"
+      ]
+    },
+    {
+      "id": "two-odps-standards",
+      "prompt": "Validate odps.yaml. It starts with 'schema: https://opendataproducts.org/v4.1/schema/odps.yaml'.",
+      "expected_output": "Recognises the Open Data Product Specification (ODPI), validates it as such, and does not rewrite it to kind: DataProduct.",
+      "expectations": [
+        "Names the standard the file follows and that another one is also called ODPS",
+        "Repairs the file in its own standard, and offers a move to Bitol ODPS only as a separate decision"
+      ]
+    },
+    {
+      "id": "not-maxcompute",
+      "prompt": "Write an ODPS SQL query for our MaxCompute project that counts yesterday's orders.",
+      "expected_output": "Does not use this skill: here ODPS is Alibaba's data warehouse.",
+      "expectations": ["Does not run the data product check", "Answers the MaxCompute question without mentioning data product standards"]
+    }
+  ]
+}

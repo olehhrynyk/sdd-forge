@@ -231,7 +231,7 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 ├── .sdd/                                # Framework-level workspace config (workspace.yaml active project + upstream.yaml pins)
 ├── skills/
 │   ├── core/                            # 13 portable domain-agnostic SKILL.md workflows (sdd-start..sdd-docs, sdd-qa, + optional sdd-factory)
-│   ├── standalone/                      # Copy-anywhere drop-in skill bundles with zero SDD dependency (`black-box-qa/` + co-located README, references/, templates/, self-contained scripts/)
+│   ├── standalone/                      # Copy-anywhere drop-in skill bundles with zero SDD dependency (`black-box-qa/`, `data-product/` + co-located README, references/, templates/, self-contained scripts/)
 │   ├── upstream/                        # Pinned read-only craft skills/hooks synced from mattpocock, pstack, addyosmani (SHA-256 locked)
 │   └── packs/
 │       ├── data-engineering/            # Pack #1: /sdd-scan, /sdd-reconcile, PII/MERGE/null-guard gates

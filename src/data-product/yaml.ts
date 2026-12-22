@@ -87,7 +87,7 @@ function yaml11Reading(text: string): string | undefined {
 
 const ESCAPES: Record<string, string> = {
   "0": "\0", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b",
-  " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\u0085", _: " ", L: " ", P: " ",
+  " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\u0085", _: "\u00a0", L: "\u2028", P: "\u2029",
 };
 
 /** Joins the lines of a quoted or plain scalar: one break is a space, more breaks stay breaks. */
@@ -697,7 +697,7 @@ function foldBlock(lines: string[]): string {
 }
 
 export function parseYaml(source: string): YamlDocument {
-  const text = source.replace(/^﻿/, "").replace(/\r\n?/g, "\n");
+  const text = source.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
   const reader = new Reader(text);
   const root = reader.read();
   const ambiguous: YamlDocument["ambiguous"] = [];

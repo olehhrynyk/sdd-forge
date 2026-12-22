@@ -181,12 +181,14 @@ class Checker {
   }
 
   checkLinks(): void {
+    const linked = new Set(this.products.flatMap(({ product }) => [...product.outputPorts, ...product.inputs].map((link) => link.contractId)));
     for (const [id, copies] of this.contracts) {
       for (const [i, copy] of copies.entries()) {
         const same = copies.slice(0, i).find((c) => c.version === copy.version);
         if (same && this.files.some((f) => f.file === this.relative(copy.file))) {
           const source = this.quietly(() => this.load(copy.file, true))!;
-          this.add("error", "duplicate-contract", source, ["id"], `Contract '${id}' version ${copy.version ?? "(none)"} is also in ${this.relative(same.file)}. A link to it has two meanings.`);
+          const consequence = linked.has(id) ? "A product links to it, and it is not clear which one counts." : "A link to it would have two meanings.";
+          this.add(linked.has(id) ? "error" : "warning", "duplicate-contract", source, ["id"], `Contract '${id}' version ${copy.version ?? "(none)"} is also in ${this.relative(same.file)}. ${consequence}`);
         }
       }
     }
@@ -245,6 +247,7 @@ class Checker {
 /** Advice for the mistakes seen most in contracts. */
 function odcsHint(at: string): string {
   if (at === "quality") return ". Rules belong to a table (schema[].quality) or a column (schema[].properties[].quality)";
+  if (/\.quality\[\d+\]\.must\w+$/.test(at)) return ". The rule compares nothing: it needs a 'metric', or 'type: sql' with a 'query'";
   if (/^servers\[\d+\]\.type$/.test(at)) return ". For any other platform, use 'custom'";
   return "";
 }

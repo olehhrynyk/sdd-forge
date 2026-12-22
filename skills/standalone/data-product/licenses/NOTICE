@@ -1,0 +1,7 @@
+The JSON Schemas in this folder are unchanged copies from the projects below.
+SOURCES.json gives the repository, commit and checksum of each file. License: Apache-2.0 (LICENSE).
+
+odcs-*.json        Open Data Contract Standard. Copyright The Bitol Contributors, LF AI & Data Foundation.
+odps-bitol-*.json  Open Data Product Standard. Copyright The Bitol Contributors, LF AI & Data Foundation.
+odps-odpi-*.json   Open Data Product Specification. Copyrights 2022 Mindmote Oy. Original creators of the
+                   specification: Jarkko Moilanen (igniter), Jussi Niilahti & Toni Luhti.

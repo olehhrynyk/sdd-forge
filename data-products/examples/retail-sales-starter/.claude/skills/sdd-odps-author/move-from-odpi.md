@@ -19,4 +19,4 @@ Both are called ODPS. The Specification (`product.details`, `opendataproducts.or
 | `pricingPlans` | Contract: `price`. It holds one price; several plans need `customProperties` or their own contracts. |
 | `productStrategy`, `paymentGateways`, other languages | No place in Bitol ODPS. Ask before leaving them out. |
 
-The move is done when `validate-odps.ts` passes and every value of the old file is in a new place or on a list of dropped values that the person has seen.
+The move is done when the check of both files passes and every value of the old file is in a new place or on a list of dropped values that the person has seen.
