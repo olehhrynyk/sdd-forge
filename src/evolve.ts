@@ -38,11 +38,11 @@ import { listInboxItems } from "./evolve-inbox.ts";
 import { createDriver, type MockWorkerHandler } from "./factory/drivers/index.ts";
 import { evaluateIncidentRecurrence, readIncidents } from "./factory/incidents.ts";
 import { buildFactoryRetro, type FactoryRetroReport } from "./factory/reliability.ts";
-import type { FactoryRunResult, FactoryTimelineEntry, TokenUsage, WorkerBrief, WorkerDriver } from "./factory/types.ts";
+import type { FactoryRunResult, FactoryTimelineEntry, TokenUsage, WorkerBrief, WorkerDriver, WorkerResult } from "./factory/types.ts";
 import { createVcsAdapter, type VcsAdapter } from "./factory/vcs/index.ts";
 import { loadProject } from "./loader.ts";
-import { FRAMEWORK_PROJECT } from "./spend/ledger.ts";
-import { meterDriver } from "./spend/meter.ts";
+import { type CallKey, SpendLimitReached } from "./spend/limit.ts";
+import { PaidRun, recordEvolveOutcome } from "./spend/paid-run.ts";
 import type { FactoryDriverId, LoadedProject, PullRequestRecord, SelfImproveConfig, VcsProviderId } from "./types.ts";
 
 export interface ArenaRubricScores {
@@ -1139,6 +1139,9 @@ ${(scored.pitch.doc_updates ?? []).map((d) => `- ${d}`).join("\n") || "- Update 
   return relPath;
 }
 
+/** `title: "..."` in the header of an inbox brief, or its first heading. */
+const briefTitle = (content: string): string | undefined => (/^title:\s*"?(.+?)"?\s*$/m.exec(content) ?? /^#\s+(.+)$/m.exec(content))?.[1];
+
 /** Looks up each driver's model once. A driver passed in as an object (tests) never triggers a lookup. */
 async function pickModels(
   settings: EvolveSettings,
@@ -1179,6 +1182,10 @@ export async function runAdversarialArena(opts: {
   allowWebSearch?: boolean;
   /** Opt-in subtractive critique & harness-shedding mode (`evolve scout --critique`, IMP-014) */
   critique?: boolean;
+  /** What the run is about, for the UI: the titles of the briefs. */
+  title?: string;
+  /** `--max-cost` */
+  maxCostUsd?: number;
   onEvent?: (msg: string) => void;
 }): Promise<{
   scored: ScoredArenaCandidate[];
@@ -1186,6 +1193,7 @@ export async function runAdversarialArena(opts: {
   rejected: ScoredArenaCandidate[];
   arenaLogPath: string;
   usage: TokenUsage;
+  run: { id: string; title: string; models: string[]; limitUsd?: number };
 }> {
   const minScore = opts.minScore ?? 19;
   const maxProposals = opts.maxProposals ?? 2;
@@ -1216,15 +1224,27 @@ export async function runAdversarialArena(opts: {
     opts.onEvent,
   );
   const agentsUsed: Array<{ role: string; driver: FactoryDriverId; model: string; effort: string; usage?: TokenUsage }> = [];
-  const metered = (driver: WorkerDriver) =>
-    meterDriver(driver, { rootDir: opts.frameworkRoot, source: opts.flow === "post-run" ? "self-improve" : "evolve", project: FRAMEWORK_PROJECT, initiative: runId });
-
+  const callOf = (role: string, id: FactoryDriverId): CallKey => ({ role, stage: `evolve:${opts.flow}`, driver: id, ...models.get(id)! });
+  const skepticCall = callOf("evolve_skeptic", skeptic.id);
+  const title = opts.title ?? (opts.flow === "post-run" ? "Analysis of a Factory run" : "Scout");
+  using paidRun = new PaidRun({
+    rootDir: opts.frameworkRoot,
+    source: opts.flow === "post-run" ? "self-improve" : "evolve",
+    initiative: runId,
+    runId,
+    title,
+    calls: [...advocates.map((a) => callOf("evolve_advocate", a.id)), skepticCall],
+    asked: opts.maxCostUsd,
+    configuredUsd: settings.maxCostUsd,
+    onEvent: opts.onEvent,
+  });
+  paidRun.enter("advocates");
   opts.onEvent?.(
     `[ARENA] Role 1 (Advocate panel via ${advocates.map((a) => a.id).join(" + ")}): synthesizing concrete improvement candidates in parallel...`,
   );
 
   const advocateResults = await Promise.all(
-    advocates.map(async (adv) => {
+    advocates.map(async (adv, index) => {
       const advocateBrief: WorkerBrief = {
         runId,
         role: "evolve_advocate",
@@ -1238,6 +1258,7 @@ export async function runAdversarialArena(opts: {
         accessMode: "readonly",
         allowWebSearch: effectiveAllowWebSearch,
         timeoutMs,
+        sharesLimitWith: advocates.length - index,
         objective: opts.critique
           ? `You are Role 1 (Subtractive Critique Advocate via ${adv.id}) in SDD Forge's Adversarial Improvement Arena (flow=${opts.flow}, mode=critique).
 Audit the current SDD Forge implementation, skills, runtime adapters, and cost model to propose AT MOST ${perAdvocateCap} high-impact **subtractive** improvements ("simplify", "replace", or "deprecate") that shed obsolete scaffolding, simplify over-engineered code, or modernize outdated skills/flags.
@@ -1265,7 +1286,7 @@ ${inventory}
 
 ${opts.evidenceContext}`,
       };
-      const advRes = await metered(adv.driver).dispatch(advocateBrief);
+      const advRes = await paidRun.agent(adv.driver, [skepticCall]).dispatch(advocateBrief);
       agentsUsed.push({ role: "advocate", driver: adv.id, model: advocateBrief.model, effort: advocateBrief.effort, usage: advRes.usage });
       if (!advRes.ok) {
         opts.onEvent?.(`[ARENA] Advocate (${adv.id}) failed: ${advRes.error ?? advRes.summary}`);
@@ -1338,7 +1359,15 @@ ${JSON.stringify(candidates, null, 2)}
 \`\`\``,
     };
 
-    const skRes = await metered(skeptic).dispatch(skepticBrief);
+    paidRun.enter("skeptic");
+    const skRes = await paidRun
+      .agent(skeptic)
+      .dispatch(skepticBrief)
+      // The pitches are paid for and stay in the log
+      .catch((err): WorkerResult => {
+        if (err instanceof SpendLimitReached) return { ok: false, summary: "", durationMs: 0, error: err.message };
+        throw err;
+      });
     agentsUsed.push({ role: "skeptic", driver: skeptic.id, model: skepticBrief.model, effort: skepticBrief.effort, usage: skRes.usage });
     if (!skRes.ok) {
       opts.onEvent?.(`[ARENA] Skeptic (${skeptic.id}) failed: ${skRes.error ?? skRes.summary}`);
@@ -1401,8 +1430,10 @@ ${JSON.stringify(candidates, null, 2)}
         advocateDriver: advocates.map((a) => a.id).join("+"),
         advocateDrivers: advocates.map((a) => a.id),
         skepticDriver: skeptic.id,
+        title,
         agents: agentsUsed,
         costUsd: usage.costUsd,
+        limitUsd: paidRun.chosen?.usd,
         webSearchEnabled: effectiveAllowWebSearch,
         minScore,
         candidatesEvaluated: scored.length,
@@ -1415,7 +1446,7 @@ ${JSON.stringify(candidates, null, 2)}
     "utf8",
   );
 
-  return { scored, winners, rejected, arenaLogPath: arenaLogRel, usage };
+  return { scored, winners, rejected, arenaLogPath: arenaLogRel, usage, run: { id: runId, title, models: agentsUsed.map((a) => a.model), limitUsd: paidRun.chosen?.usd } };
 }
 
 /**
@@ -1493,6 +1524,8 @@ interface ApplyOptions {
   continueLast?: boolean;
   /** Models, effort and time limit. Defaults to `improvements/evolve.yaml`. */
   settings?: EvolveSettings;
+  /** `--max-cost`, for everything that is spent on building this idea. */
+  maxCostUsd?: number;
   onEvent?: (msg: string) => void;
 }
 
@@ -1624,16 +1657,24 @@ async function implementAndCheck(
   baseSha: string,
   opts: ApplyOptions,
 ): Promise<ApplySpecResult> {
-  const result = (over: Partial<ApplySpecResult>): ApplySpecResult => ({
-    ok: false,
-    specId: summary.id,
-    branch,
-    guardrailCheck: { ok: true, violations: [] },
-    verificationPassed: false,
-    reviewerPassed: false,
-    summary: "",
-    ...over,
-  });
+  let paidRun: PaidRun | undefined;
+  const result = (over: Partial<ApplySpecResult>): ApplySpecResult => {
+    const usd = paidRun?.runUsd ?? 0;
+    if (usd > 0) {
+      const outcome = over.ok ? "Built, pull request ready" : `Stopped: ${(over.error ?? over.summary ?? "").replace(/\s+/g, " ").slice(0, 140)}`;
+      recordEvolveOutcome(attempt.dir, { run: runId, kind: "build", title: `${summary.id}: ${summary.title}`, models: [...models.values()].map((m) => m.model), result: outcome, usd, limitUsd: paidRun?.chosen?.usd });
+    }
+    return {
+      ok: false,
+      specId: summary.id,
+      branch,
+      guardrailCheck: { ok: true, violations: [] },
+      verificationPassed: false,
+      reviewerPassed: false,
+      summary: "",
+      ...over,
+    };
+  };
   const cwd = attempt.dir;
   const implDriver = opts.driver ?? createDriver(opts.driverId ?? "mock");
   const revDriver = opts.skepticDriver ?? createDriver(opts.skepticDriverId ?? implDriver.id);
@@ -1648,7 +1689,20 @@ async function implementAndCheck(
     opts.onEvent,
   );
   const runId = `evolve-apply-${summary.id}-${Date.now()}`;
-  const metered = (driver: WorkerDriver) => meterDriver(driver, { rootDir: cwd, source: "evolve", project: FRAMEWORK_PROJECT, initiative: summary.id });
+  const callOf = (role: string, id: FactoryDriverId): CallKey => ({ role, stage: "evolve_apply", driver: id, ...models.get(id)! });
+  const reviewCall = callOf("stage_reviewer", revDriver.id);
+  using building = new PaidRun({
+    rootDir: cwd,
+    source: "evolve",
+    initiative: summary.id,
+    runId,
+    title: `Build: ${summary.title}`,
+    calls: [callOf("implementer", implDriver.id), reviewCall],
+    asked: opts.maxCostUsd,
+    configuredUsd: settings.maxCostUsd,
+    onEvent: opts.onEvent,
+  });
+  paidRun = building;
   const verifyCmd =
     opts.verificationCommand ??
     resolveVerificationProfileCommand(summary.verificationProfile) ??
@@ -1672,7 +1726,13 @@ async function implementAndCheck(
   }
 
   opts.onEvent?.(`[EVOLVE] Implementing ${summary.id} for branch '${branch}' via ${implDriver.id}...`);
-  const implRes = await metered(implDriver).dispatch({
+  building.enter("implement");
+  /** Not enough money left for a call is a result like any other: what is there is kept, and can be continued. */
+  const orStopped = (err: unknown): WorkerResult => {
+    if (err instanceof SpendLimitReached) return { ok: false, summary: "Stopped before its limit", durationMs: 0, error: `${err.message} To go on, add --continue --max-cost <usd>.` };
+    throw err;
+  };
+  const implRes = await building.agent(implDriver, [reviewCall]).dispatch({
     runId,
     role: "implementer",
     stage: `evolve_apply:${summary.id}`,
@@ -1691,7 +1751,7 @@ Rules:
 - Zero external npm dependencies in framework core.
 - Do NOT delete or weaken existing tests, evals, secret scanner rules, or .sdd/constitution.md.
 ${attempt.earlierReason ? `- An earlier attempt is already in this folder. Continue from it. It did not pass because:\n${attempt.earlierReason}\n` : ""}- Full Spec:\n\n${content}`,
-  });
+  }).catch(orStopped);
   if (!implRes.ok) {
     return result({ summary: implRes.summary, error: implRes.error ?? `Implementer failed on ${summary.id}` });
   }
@@ -1710,7 +1770,8 @@ ${attempt.earlierReason ? `- An earlier attempt is already in this folder. Conti
 
   opts.onEvent?.(`[EVOLVE] Running cross-vendor review of ${summary.id} via ${revDriver.id}...`);
   const diff = git(["diff", baseSha, "--", ".", ":(exclude)improvements"], cwd).stdout;
-  const revRes = await metered(revDriver).dispatch({
+  building.enter("review");
+  const revRes = await building.agent(revDriver).dispatch({
     runId,
     role: "stage_reviewer",
     stage: `evolve_review:${summary.id}`,
@@ -1732,7 +1793,7 @@ ${attempt.earlierReason ? `- An earlier attempt is already in this folder. Conti
     expectStructuredVerdict: true,
     timeoutMs,
     objective: `Review the implementation of ${summary.id} (${summary.title}). Verify spec fidelity, zero external deps, test coverage, and zero guardrail weakening.`,
-  });
+  }).catch(orStopped);
   const blockingRevIssues = (revRes.issues ?? []).filter((i) => i.severity === "blocking");
   if (!revRes.ok || blockingRevIssues.length > 0) {
     return result({
@@ -1742,6 +1803,7 @@ ${attempt.earlierReason ? `- An earlier attempt is already in this folder. Conti
     });
   }
 
+  building.enter("verify");
   opts.onEvent?.(`[EVOLVE] Running verification gate: ${verifyCmd.join(" ")}...`);
   const verification = verify();
   if (!verification.ok) {
@@ -1751,6 +1813,12 @@ ${attempt.earlierReason ? `- An earlier attempt is already in this folder. Conti
 }
 
 type ArenaResult = Awaited<ReturnType<typeof runAdversarialArena>>;
+
+function recordArenaOutcome(fwRoot: string, kind: "scout" | "post-run", { run, scored, usage }: ArenaResult, winners: Array<{ id: string }>): void {
+  if (usage.costUsd === 0) return;
+  const result = winners.length > 0 ? `Proposed ${winners.map((w) => w.id).join(", ")}` : scored.length > 0 ? `Nothing won (${scored.length} idea${scored.length === 1 ? "" : "s"})` : "No ideas";
+  recordEvolveOutcome(fwRoot, { run: run.id, kind, title: run.title, models: run.models, result, usd: usage.costUsd, limitUsd: run.limitUsd });
+}
 
 /**
  * Runs the arena on a snapshot of the last commit and saves what came out on branches: one per winning idea, with the
@@ -1860,6 +1928,8 @@ export async function runEvolutionScout(opts: {
   /** Continue from an earlier run or idea (`IMP-7f3a9c2`, a run id or a branch), so the agents see its files. */
   from?: string;
   applyTop?: boolean;
+  /** `--max-cost`, for the whole command, `--apply` included. */
+  maxCostUsd?: number;
   vcsProvider?: VcsProviderId;
   verificationCommand?: string[];
   onEvent?: (msg: string) => void;
@@ -1941,9 +2011,13 @@ async function scoutUnclaimed(
         settings: opts.settings,
         allowWebSearch: Boolean(opts.web),
         critique: Boolean(opts.critique),
+        title: external.inboxItems.map((i) => briefTitle(i.content) ?? path.posix.basename(i.file)).join("; ") || (opts.critique ? "Critique of the framework" : "Curated sources"),
+        maxCostUsd: opts.maxCostUsd,
         onEvent: opts.onEvent,
       }),
   });
+
+  recordArenaOutcome(fwRoot, "scout", arena, winners);
 
   let draftPr: EvolutionRunResult["draftPr"];
   if (opts.applyTop && winners.length > 0) {
@@ -1974,6 +2048,7 @@ async function scoutUnclaimed(
         vcsProvider: opts.vcsProvider,
         verificationCommand: opts.verificationCommand,
         settings: opts.settings,
+        ...(opts.maxCostUsd ? { maxCostUsd: Math.max(0.01, opts.maxCostUsd - arena.usage.costUsd) } : {}),
         onEvent: opts.onEvent,
       });
       draftPr = {
@@ -2023,6 +2098,7 @@ export async function runPostRunSelfImprove(opts: {
   mockHandler?: MockWorkerHandler;
   apply?: boolean;
   settings?: EvolveSettings;
+  maxCostUsd?: number;
   vcsProvider?: VcsProviderId;
   verificationCommand?: string[];
   onEvent?: (msg: string) => void;
@@ -2111,9 +2187,13 @@ export async function runPostRunSelfImprove(opts: {
         minScore: cfg.min_arena_score ?? 19,
         maxProposals: cfg.max_proposals_per_run ?? 2,
         settings: opts.settings ?? loadEvolveSettings(fwRoot),
+        title: `Analysis of ${project.config.project.id}, run ${opts.runResult?.runId ?? "last"}`,
+        maxCostUsd: opts.maxCostUsd,
         onEvent: opts.onEvent,
       }),
   });
+
+  recordArenaOutcome(fwRoot, "post-run", arena, winners);
 
   let draftPr: EvolutionRunResult["draftPr"];
   const shouldApply = opts.apply ?? cfg.mode === "draft-pr";

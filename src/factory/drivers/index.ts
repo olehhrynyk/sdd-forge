@@ -436,6 +436,7 @@ export class ClaudeCliDriver implements WorkerDriver {
       durationMs: res.durationMs,
       usage: output.usage ?? unmeasured(brief.model, prompt, summaryText),
       ...(output.stoppedAtLimit ? { stoppedAtLimit: true } : {}),
+      ...(output.planWarning ? { planWarning: output.planWarning } : {}),
       commandsRun: [`claude -p ... --model ${brief.model} --allowedTools ${allowedTools} --output-format stream-json`],
       issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
       error: errorMsg,

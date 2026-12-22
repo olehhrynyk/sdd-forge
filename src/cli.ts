@@ -2003,6 +2003,16 @@ async function main() {
       }
     };
 
+    const evolveMaxCost = (): number | undefined => {
+      if (flags["max-cost"] === undefined) return undefined;
+      const usd = Number(flags["max-cost"]);
+      if (flags["max-cost"] === true || !(usd > 0)) {
+        console.error(`Invalid --max-cost '${String(flags["max-cost"])}'. Expected positive USD number (e.g. 5.0).`);
+        process.exit(1);
+      }
+      return usd;
+    };
+
     if (action === "models") {
       const settings = evolveSettings();
       const ids = (typeof flags.driver === "string" ? flags.driver.split(",") : ["claude-cli", "codex-cli", "antigravity-cli"]) as FactoryDriverId[];
@@ -2045,6 +2055,7 @@ async function main() {
         settings,
         from: typeof flags.from === "string" ? flags.from : undefined,
         applyTop: Boolean(flags.apply),
+        maxCostUsd: evolveMaxCost(),
         vcsProvider: typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : undefined,
         onEvent: (m) => console.log(m),
       });
@@ -2089,6 +2100,7 @@ async function main() {
         driverId: drv,
         skepticDriverId: skDrv,
         settings: evolveSettings(),
+        maxCostUsd: evolveMaxCost(),
         apply: Boolean(flags.apply),
         vcsProvider: typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : undefined,
         onEvent: (m) => console.log(m),
@@ -2134,6 +2146,7 @@ async function main() {
         allowGuardrailEdit: Boolean(flags["allow-guardrail-edit"]),
         continueLast: Boolean(flags.continue),
         settings: evolveSettings(),
+        maxCostUsd: evolveMaxCost(),
         onEvent: (m) => console.log(m),
       });
       if (!res.ok) {

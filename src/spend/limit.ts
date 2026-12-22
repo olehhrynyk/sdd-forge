@@ -130,16 +130,20 @@ export class SpendLimit {
     return `Spent $${this.spentUsd.toFixed(2)} of the $${(this.limitUsd ?? 0).toFixed(2)} limit (${this.work.limit?.from})${needs}. Nothing is lost.`;
   }
 
-  /** Lets a driver start a call only when its expensive case fits, and tells it how much it may use. */
-  guard(driver: WorkerDriver): WorkerDriver {
+  /**
+   * Lets a driver start a call only when its expensive case fits, and tells it how much it may use. The money for the calls
+   * in `keepFor` is not touched.
+   */
+  guard(driver: WorkerDriver, keepFor: CallKey[] = []): WorkerDriver {
     return {
       id: driver.id,
       // Up to the first `await` nothing else runs, so calls that start side by side see each other's reservation
       dispatch: async (brief: WorkerBrief) => {
         const call: CallKey = { role: brief.role, stage: brief.stage, driver: driver.id, model: brief.model, effort: brief.effort };
         if (this.limitUsd === undefined) return this.track(driver, brief, 0);
-        if (!this.fits([call])) throw new SpendLimitReached(this.explain(`the next call (${brief.role})`, [call]));
-        const share = this.leftUsd / Math.max(1, brief.sharesLimitWith ?? 1);
+        if (!this.fits([call, ...keepFor])) throw new SpendLimitReached(this.explain(`the next call (${[call, ...keepFor].map((c) => c.role).join(", then ")})`, [call, ...keepFor]));
+        const kept = keepFor.reduce((sum, c) => sum + this.expensive(c), 0);
+        const share = (this.leftUsd - kept) / Math.max(1, brief.sharesLimitWith ?? 1);
         return this.track(driver, isPaidDriver(driver.id) ? { ...brief, maxCostUsd: Math.max(0.01, Math.floor(share * HEADROOM * 100 + 1e-6) / 100) } : brief, share);
       },
     };

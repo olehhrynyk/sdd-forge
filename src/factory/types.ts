@@ -102,6 +102,8 @@ export interface WorkerResult {
   failureKind?: "environment" | "timeout" | "defect";
   /** The tool stopped itself because the call reached `WorkerBrief.maxCostUsd`. */
   stoppedAtLimit?: boolean;
+  /** The person's subscription is nearly used up, in words for people. */
+  planWarning?: string;
   /** Distinguishes silent hang kills from hard wall-clock overruns (IMP-015) */
   timeoutKind?: "silence" | "wall";
   /** Milliseconds elapsed since last observed stdout/stderr/heartbeat activity before exit/kill (IMP-015) */

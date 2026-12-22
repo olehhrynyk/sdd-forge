@@ -131,7 +131,20 @@ function logFiles(folders: string[], sinceMs: number): Array<{ file: string; siz
   return found;
 }
 
-export function readSessions(rootDir: string, since: Date): { requests: SessionRequest[]; plan?: PlanLimit } {
+type Sessions = { requests: SessionRequest[]; plan?: PlanLimit };
+const lastRead = new Map<string, { at: number; sessions: Sessions }>();
+
+/** `maxAgeMs`: how old an answer may be. A screen that refreshes every second does not need new ones each time. */
+export function readSessions(rootDir: string, since: Date, maxAgeMs = 0): Sessions {
+  const key = `${rootDir}|${since.toISOString().slice(0, 10)}`;
+  const last = lastRead.get(key);
+  if (last && Date.now() - last.at < maxAgeMs) return last.sessions;
+  const sessions = readLogs(rootDir, since);
+  lastRead.set(key, { at: Date.now(), sessions });
+  return sessions;
+}
+
+function readLogs(rootDir: string, since: Date): Sessions {
   const folders = foldersOf(rootDir);
   const cacheFile = path.join(spendDir(rootDir), "sessions-cache.json");
   let cache: Cache = {};

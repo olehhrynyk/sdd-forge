@@ -237,6 +237,7 @@ export class ClaudeOutput {
   private readonly responses = new Map<string, { usage: Json; model?: string; chars: number }>();
   private result?: Json;
   private lastText?: string;
+  private plan?: Json;
   /** False when the tool printed something else, such as a plain error message. */
   isJson = false;
 
@@ -259,6 +260,10 @@ export class ClaudeOutput {
       this.responses.set(String(id), seen);
       return true;
     }
+    if (event.type === "rate_limit_event") {
+      this.plan = event.rate_limit_info;
+      return false;
+    }
     if (event.type === "result" || "result" in event || "total_cost_usd" in event || "usage" in event || "output" in event) {
       this.result = event;
       return true;
@@ -269,6 +274,15 @@ export class ClaudeOutput {
   get text(): string | undefined {
     const { result, output } = this.result ?? {};
     return typeof result === "string" ? result : typeof output === "string" ? output : this.lastText;
+  }
+
+  /** Set when the person's subscription is close to its limit. */
+  get planWarning(): string | undefined {
+    if (this.plan?.status !== "allowed_warning") return undefined;
+    const { utilization, resetsAt } = this.plan;
+    const used = typeof utilization === "number" ? ` (${Math.round(utilization <= 1 ? utilization * 100 : utilization)}% used)` : "";
+    const until = typeof resetsAt === "number" ? `, resets ${new Date(resetsAt * (resetsAt > 1e12 ? 1 : 1000)).toISOString().slice(0, 16).replace("T", " ")} UTC` : "";
+    return `Your Claude plan is close to its limit${used}${until}. When it is used up, the run stops and can be resumed.`;
   }
 
   /** The call ended because it reached `--max-budget-usd`. */

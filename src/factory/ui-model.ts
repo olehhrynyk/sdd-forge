@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { findFrameworkRoot, listImprovementSpecs } from "../evolve.ts";
+import { type EvolveOutcome, readEvolveOutcomes } from "../spend/paid-run.ts";
+import { type SpendSummary, summarizeSpend } from "../spend/summary.ts";
 import { discoverProjects, listInitiatives, loadProject } from "../loader.ts";
 import { SECRET_PATTERNS } from "../secret-scanner.ts";
 import { resolveGlobalStateDir } from "./concurrency.ts";
@@ -200,6 +202,26 @@ export interface UiSpecSummary {
   arenaScore: number;
 }
 
+/** The Spend tab. */
+export interface UiSpend {
+  running: Array<{
+    runId: string;
+    kind: "factory" | "evolve";
+    projectId: string;
+    initiativeId: string;
+    title: string;
+    phase: string;
+    startedAt: string;
+    agents: number;
+    /** Finished calls and what the running ones have used so far. */
+    spentUsd: number;
+    limitUsd?: number;
+    likelyTotalUsd?: number;
+  }>;
+  summary: SpendSummary;
+  evolve: EvolveOutcome[];
+}
+
 export interface FactoryUiSnapshot {
   schemaVersion: "1.0.0";
   mode: "readonly" | "control";
@@ -260,6 +282,7 @@ export interface FactoryUiSnapshot {
     arenaRuns: UiArenaSummary[];
     specs: UiSpecSummary[];
   };
+  spend: UiSpend;
 }
 
 function readTimelineFile(
@@ -413,7 +436,7 @@ function resolveTargetProducts(workspaceRoot: string): Array<{ rootDir: string; 
  */
 export function buildFactoryUiSnapshot(
   workspaceRoot: string,
-  opts?: { projectFilter?: string; initiativeFilter?: string; nowMs?: number; controlEnabled?: boolean },
+  opts?: { projectFilter?: string; initiativeFilter?: string; nowMs?: number; controlEnabled?: boolean; withoutSessions?: boolean },
 ): FactoryUiSnapshot {
   const absRoot = path.resolve(workspaceRoot);
   const projectFilter = opts?.projectFilter?.trim().toLowerCase() || "";
@@ -423,6 +446,7 @@ export function buildFactoryUiSnapshot(
   const allRawInboxItems: InboxItem[] = [...rawInbox.actionRequired, ...rawInbox.healthy];
   const taskCountsMap = new Map<string, { title: string; done: number; total: number }>();
 
+  const taskCountsMapTitle = (initiativeId?: string) => [...taskCountsMap].find(([key]) => key.endsWith(`::${initiativeId}`))?.[1].title ?? "";
   const products = resolveTargetProducts(absRoot);
   const activeRuns: LiveRunSnapshot[] = [];
   const seenRunIds = new Set<string>();
@@ -721,6 +745,32 @@ export function buildFactoryUiSnapshot(
   const estimatedRunSharePct =
     activeLedgerRuns.length > 0 ? Math.round((estimatedLedgerRuns / activeLedgerRuns.length) * 1000) / 10 : 0;
 
+  const summary = summarizeSpend(absRoot, { now: opts?.nowMs, sessions: !opts?.withoutSessions, sessionsMaxAgeMs: 60_000 });
+  const ofFilter = (project: string, initiative: string) => (!projectFilter || project.toLowerCase() === projectFilter) && (!initiativeFilter || initiative.toLowerCase() === initiativeFilter);
+  const spend: UiSpend = {
+    running: nonStaleRuns.map((r) => ({
+      runId: redactSensitiveText(r.runId, 120),
+      kind: r.kind ?? "factory",
+      projectId: redactSensitiveText(r.projectId, 80),
+      initiativeId: redactSensitiveText(r.initiativeId ?? "", 80),
+      title: redactSensitiveText(r.title ?? taskCountsMapTitle(r.initiativeId), UI_CAPS.maxLabelChars),
+      phase: redactSensitiveText(r.currentStage, 60),
+      startedAt: r.startedAt,
+      agents: Object.keys(r.activeWorkers).length,
+      spentUsd: Math.round(((r.spend?.spentUsd ?? 0) + Object.values(r.activeWorkers).reduce((sum, w) => sum + (w.costUsd ?? 0), 0)) * 100) / 100,
+      ...(r.spend?.limitUsd ? { limitUsd: r.spend.limitUsd } : {}),
+      ...(r.spend?.likelyTotalUsd ? { likelyTotalUsd: r.spend.likelyTotalUsd } : {}),
+    })),
+    summary: {
+      ...summary,
+      work: summary.work.filter((w) => ofFilter(w.project, w.initiative)).slice(0, 12).map((w) => ({ ...w, project: redactSensitiveText(w.project, 80), initiative: redactSensitiveText(w.initiative, 80) })),
+      accuracy: { ...summary.accuracy, checked: summary.accuracy.checked.filter((c) => ofFilter(c.project, c.initiative)) },
+    },
+    evolve: readEvolveOutcomes(absRoot)
+      .slice(-15)
+      .map((e) => ({ ...e, title: redactSensitiveText(e.title, UI_CAPS.maxLabelChars), result: redactSensitiveText(e.result, 200) })),
+  };
+
   const qaAndEvidence = collectWorkspaceQaAndEvidence(absRoot, opts?.projectFilter);
   const supervisedRuns = listSupervisedRuns(absRoot);
   const uiMode: "readonly" | "control" = opts?.controlEnabled ? "control" : "readonly";
@@ -768,6 +818,7 @@ export function buildFactoryUiSnapshot(
       arenaRuns,
       specs,
     },
+    spend,
   };
 
   const hash = crypto.createHash("sha256").update(JSON.stringify(corePayload)).digest("hex").slice(0, 24);

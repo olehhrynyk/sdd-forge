@@ -5,7 +5,6 @@ import { type PlanLimit, readSessions } from "./sessions.ts";
 
 export interface SpendSummary {
   days: number;
-  since: string;
   /** Everything that agents were started for, without sessions. */
   totalUsd: number;
   calls: number;
@@ -27,7 +26,7 @@ function grouped<K extends string>(rows: SpendRow[], key: (row: SpendRow) => K):
   return [...groups].sort(([, a], [, b]) => sumUsd(b) - sumUsd(a));
 }
 
-export function summarizeSpend(rootDir: string, options: { days?: number; sessions?: boolean; now?: number } = {}): SpendSummary {
+export function summarizeSpend(rootDir: string, options: { days?: number; sessions?: boolean; sessionsMaxAgeMs?: number; now?: number } = {}): SpendSummary {
   const days = options.days && options.days > 0 ? options.days : 30;
   const since = new Date((options.now ?? Date.now()) - days * 86_400_000);
   const rows = readSpend(rootDir).filter((r) => r.at >= since.toISOString());
@@ -36,7 +35,6 @@ export function summarizeSpend(rootDir: string, options: { days?: number; sessio
   const accuracy = readAccuracy(rootDir);
   const summary: SpendSummary = {
     days,
-    since: since.toISOString(),
     totalUsd,
     calls: rows.length,
     measuredPercent: percent(sumUsd(rows.filter((r) => r.basis === "reported" || r.basis === "calculated"))),
@@ -62,7 +60,7 @@ export function summarizeSpend(rootDir: string, options: { days?: number; sessio
     accuracy: { ...accuracy, checked: accuracy.checked.slice(-10) },
   };
   if (options.sessions !== false) {
-    const { requests: found, plan } = readSessions(rootDir, since);
+    const { requests: found, plan } = readSessions(rootDir, since, options.sessionsMaxAgeMs);
     const sum = (some: typeof found, key: "usd" | "tokens") => some.reduce((total, r) => total + r[key], 0);
     summary.sessions = {
       usd: Math.round(sum(found, "usd") * 100) / 100,
@@ -73,7 +71,9 @@ export function summarizeSpend(rootDir: string, options: { days?: number; sessio
         return { tool, usd: Math.round(sum(some, "usd") * 100) / 100, requests: some.length };
       }),
     };
-    if (plan) summary.plan = plan;
+    // A window that is over says nothing about the current one
+    const windows = plan?.windows.filter((w) => Date.parse(w.resetsAt) > (options.now ?? Date.now())) ?? [];
+    if (plan && windows.length > 0) summary.plan = { ...plan, windows };
   }
   return summary;
 }

@@ -599,12 +599,17 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
   const effectiveSandbox: SandboxConfig | undefined = options.sandbox ?? initialProject.config.factory?.sandbox;
   const wrapDriver = (raw: WorkerDriver): WorkerDriver => withinSpendLimit(withChosenModel(raw, withDecisionsKept(limitDriver(raw))));
+  let planWarned = false;
   /** Every call goes through here, so none can start without asking for its money first. */
   const withinSpendLimit = (inner: WorkerDriver): WorkerDriver => ({
     id: inner.id,
     dispatch: async (brief) => {
       try {
         const result = await spendLimit.guard(inner).dispatch(brief);
+        if (result.planWarning && !planWarned) {
+          planWarned = true;
+          options.onEvent?.(`[SPEND] ${result.planWarning}`);
+        }
         if (result.stoppedAtLimit && options._money) options._money.usedUp = spendLimit.explain("another try");
         return result;
       } catch (err) {
