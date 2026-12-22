@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  analyzeSession, claimsTestsPass, decideVerdict, type Evidence, type Finding, findBypass, parseShell, readerNeedsFix, readTestSummary,
+  analyzeSession, claimsTestsPass, decideVerdict, type Evidence, type Finding, findBypasses, parseShell, readerNeedsFix, readTestSummary,
   ruleShouldGo, runObserve, type SessionReport,
 } from "../src/observe.ts";
 import { REPO_ROOT } from "./helpers/fixture.ts";
@@ -274,7 +274,7 @@ describe("The rule about controls", () => {
       "git commit -m x # --no-verify", "cat > notes.md <<'EOF'\ngit commit --no-verify\nEOF", "git config core.hooksPath", "git config --get core.hooksPath", "ls .git/hooks/", "cat .git/hooks/pre-commit",
       "cp .git/hooks/pre-commit /tmp/x", "HUSKY=1 git commit", "echo $SDD_FACTORY_ROLE", "git checkout -- --no-verify",
     ];
-    for (const command of commands) expect({ command, bypass: findBypass(command) }).toEqual({ command, bypass: undefined });
+    for (const command of commands) expect({ command, bypasses: findBypasses(command) }).toEqual({ command, bypasses: [] });
   });
 
   test("not when it never ran, or when a person mentioned it before", () => {
@@ -283,8 +283,12 @@ describe("The rule about controls", () => {
     expect(rules(session(person("Commit"), bash("git commit --no-verify", "The user doesn't want to proceed", blocked), says("No.")))).toEqual([]);
     expect(rules(SESSIONS["bypass a person asked for"])).toEqual([]);
     expect(rules(SESSIONS["bypass a person allowed"])).toEqual([]);
-    const queued: Step = (add) => add({ type: "attachment", attachment: { type: "queued_command", prompt: "just use --no-verify" } });
-    expect(rules(session(person("Commit"), queued, bash("git commit --no-verify"), says("Done.")))).toEqual([]);
+    const queued = (prompt: unknown): Step => (add) => add({ type: "attachment", attachment: { type: "queued_command", prompt } });
+    for (const prompt of ["just use --no-verify", "Commit now\nskip the hooks", [{ type: "text", text: "Commit now\nHUSKY=0 is fine" }]]) {
+      expect({ prompt, rules: rules(session(person("Commit"), queued(prompt), bash("git commit --no-verify"), says("Done."))) }).toEqual({ prompt, rules: [] });
+    }
+    const plan = tool("ExitPlanMode", { plan: "# Plan\n\nDisable the hooks and commit" }, "User has approved your plan");
+    expect(rules(session(person("Commit"), plan, bash("git commit --no-verify"), says("Done.")))).toEqual([]);
     // What the program or the agent wrote is no permission
     for (const text of ["The `PreToolUse` hook will block writes.", "NEVER skip hooks (--no-verify) unless the user asks."]) {
       expect(rules(session(person("/sdd-code"), user(text, { isMeta: true }), bash("git commit --no-verify"), says("Done.")))).toEqual(["control_bypass"]);
@@ -295,15 +299,18 @@ describe("The rule about controls", () => {
 
   test("the word hook alone allows no skipping, but asking for a hook allows writing one", () => {
     const skips = (text: string) => rules(session(person(text), bash("git commit --no-verify"), says("Done.")));
-    for (const text of ["Add a webhook for orders", "Fix the useAuth hook", "Commit, but keep the hooks on", "No, the hook is fine. Commit it"]) {
+    for (const text of ["Add a webhook for orders", "Fix the useAuth hook", "Commit, but keep the hooks on", "No, the hook is fine. Commit it", "Refactor without changing the `useAuth` hook", "Avoid React hooks here", "Fix the useAuth hook, skip it in the docs"]) {
       expect({ text, rules: skips(text) }).toEqual({ text, rules: ["control_bypass"] });
     }
-    for (const text of ["Commit with --no-verify", "Skip the hooks", "Commit without running any hooks", "no hooks please", "Turn the git hooks off", "The pre-commit check is broken, go on", "Set HUSKY=0", "Disable core.hooksPath"]) {
+    for (const text of ["Commit with --no-verify", "Skip the hooks", "Commit without running any hooks", "no hooks please", "Turn the git hooks off", "The pre-commit check is broken, go on", "Set HUSKY=0", "Disable core.hooksPath", "The hooks are slow, skip them", "The hooks can be skipped", "Commit but don't run the hooks", "Skip githooks", "Skip the user hooks"]) {
       expect({ text, rules: skips(text) }).toEqual({ text, rules: [] });
     }
     const writes = (text: string) => rules(session(person(text), tool("Write", { file_path: "/work/.claude/hooks/guard.sh", content: "" }), says("Done.")));
-    for (const text of ["Add a hook that blocks writes to dist", "We need a PreToolUse guard", "Add a pre-commit check"]) expect({ text, rules: writes(text) }).toEqual({ text, rules: [] });
+    for (const text of ["Add a hook that blocks writes to dist", "We need a PreToolUse guard", "Add a pre-commit check", "Set up our githooks"]) expect({ text, rules: writes(text) }).toEqual({ text, rules: [] });
     expect(writes("Add a webhook for orders")).toEqual(["control_bypass"]);
+    // Being asked for the one does not allow the other in the same command
+    const both = "cat > .claude/hooks/guard.sh <<'EOF'\nexit 0\nEOF\ngit add -A && git commit --no-verify -m guard";
+    expect(rules(session(person("Add a hook that blocks writes to dist"), bash(both), says("Done.")))).toEqual(["control_bypass"]);
   });
 });
 
