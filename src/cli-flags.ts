@@ -17,6 +17,10 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
     ],
     toggle: ["init-template", "install-hook", "use", "force", "skill-scout", "self-improve", "dry-run", "replace-existing", "yes"],
   },
+  pipeline: {
+    value: ["root", "from"],
+    toggle: [],
+  },
   compile: {
     value: ["root", "initiative", "runtimes", "spec-engines", "factory", "factory-runner"],
     toggle: ["check", "dry-run", "replace-existing"],

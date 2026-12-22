@@ -149,6 +149,8 @@ data-products/<domain>/<product>/
 | **Token spend looks high or scheduled runs keep failing** | `bun run factory retro` + `.sdd/audit/factory-runs.tsv` | Inspect `re-read/cache share %`, top expensive steps (`[SLICE]` / `[SCRIPT]` tags), Harness vs. Graph failure attribution, and ensure scheduled jobs pass `--if-changed`. |
 | **`compile:check` failed in CI** | `bun run compile -- --check` | Someone hand-edited a generated projection (`.claude/`, `.agents/`, `openspec/`, etc.) or forgot to recompile after editing `.sdd/`. Run `bun run compile` and commit the synced output. |
 | **Factory stops with "You have uncommitted changes in files the next tasks will write"** | `git status` | The Factory never commits, stashes or reverts files you had uncommitted when the run started. Commit or stash the named files so a task can write to them, then run `factory resume`. |
+| **An agent cannot edit ("This checkout is shared"), or `git commit` says "only changes by merging"** | `governance.protect_checkout` in `.sdd/config.yaml` | Work in a worktree on a branch of its own. How to take existing changes along, or to do it anyway: [Working in Parallel](working-in-parallel.md#make-agents-follow-it). |
+| **A run stops with "(worktree_setup in .sdd/tools.yaml) failed", or tests miss `node_modules`** | The output in the message | Runs work in a new folder that has only what is in git. [Say how to install the rest](working-in-parallel.md#when-a-new-folder-is-missing-something). |
 | **Orphaned git worktrees or leftover branches after `Ctrl+C` / crash** | `git worktree list` and `git branch` | Re-run `bun run factory run` — startup recovery-as-reconciliation automatically cleans orphaned `sdd-factory/*` worktrees before dispatching any worker. |
 
 ---

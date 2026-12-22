@@ -21,11 +21,11 @@ The short path. One change, one test, one record in `.sdd/initiatives/<id>/`. Th
 
 ## Process
 
-1. **Open the record.** Run `bun src/cli.ts fix "<what the person asked for>" --no-run`. If they named a ticket, start the text with it (`DATA-42: ...`). Until this is done, the write guard may refuse edits.
+1. **Open the record.** If the project's instructions ask for a folder and branch of your own, get them first. Then run `bun src/cli.ts fix "<what the person asked for>" --no-run`. If they named a ticket, start the text with it (`DATA-42: ...`). Until this is done, the write guard may refuse edits.
 2. **Reproduce it.** Find the place, then write a test at the existing public interface that fails because of the problem. If no automated test can show it (wording, documentation, configuration), say so and name the check you will run instead.
 3. **Make the smallest change that turns the test green.** No refactoring, renaming or reformatting around it. If it turns out not to be small, stop and tell the person what you found.
 4. **Close it.** Run `bun src/cli.ts fix --done <the files you changed>`. It runs the test suite and the static checks. Fix what it reports and run it again.
-5. **Report** what was wrong, what you changed, and the test that proves it. Committing is up to the person, unless they asked for it.
+5. **Report** what was wrong, what you changed, and the test that proves it. Committing is up to the person, unless they or the project's instructions ask for it.
 
 To have it done and reviewed by separate agents on its own branch instead, the person can run `bun src/cli.ts fix "<what>"`.
 

@@ -160,7 +160,7 @@
     ".agents/skills/sdd-core/references/codex-tools.md": "1bfe99670a24d226",
     ".agents/skills/sdd-docs/SKILL.md": "3f2db70005336a63",
     ".agents/skills/sdd-explainer/SKILL.md": "7f06055e438fea8d",
-    ".agents/skills/sdd-fix/SKILL.md": "fe3358524261423d",
+    ".agents/skills/sdd-fix/SKILL.md": "c1ac3b55606e8837",
     ".agents/skills/sdd-interviewer/SKILL.md": "35ce191ac4932e6c",
     ".agents/skills/sdd-planner/SKILL.md": "1cc5fe20732d7496",
     ".agents/skills/sdd-qa/SKILL.md": "b5c5ed16cb1446e0",
@@ -196,7 +196,7 @@
     ".claude/commands/sdd-verify.md": "6ce5dc310cc01b1d",
     ".claude/hooks/sdd-cache-post.sh": "2534e12f5e192313",
     ".claude/hooks/sdd-cache-pre.sh": "aa0e03b1e4aca821",
-    ".claude/hooks/sdd-pre-tool-use.sh": "7bd0fe726b309b5d",
+    ".claude/hooks/sdd-pre-tool-use.sh": "8a79d3f30133891b",
     ".claude/hooks/sdd-session-start.sh": "126783072b435943",
     ".claude/skills/code-review/agents/openai.yaml": "8229ca854e11dc8e",
     ".claude/skills/code-review/SKILL.md": "115ee08bff86e79a",
@@ -219,7 +219,7 @@
     ".claude/skills/sdd-code/SKILL.md": "83ff6c9e300977f3",
     ".claude/skills/sdd-docs/SKILL.md": "3ac999a389369d06",
     ".claude/skills/sdd-explainer/SKILL.md": "01577c81216b81d4",
-    ".claude/skills/sdd-fix/SKILL.md": "7c2baf92fea72a73",
+    ".claude/skills/sdd-fix/SKILL.md": "3df41d7cfb17bee9",
     ".claude/skills/sdd-interviewer/SKILL.md": "4326757cce2062d3",
     ".claude/skills/sdd-planner/SKILL.md": "4c128a8cbd956e86",
     ".claude/skills/sdd-qa/SKILL.md": "af8315facd7f2b69",
@@ -239,7 +239,7 @@
     ".claude/skills/tdd/tests.md": "859f9e592c188fda",
     ".claude/worker.md": "81cf76258910ddf6",
     ".codex-plugin/plugin.json": "fa835c183fc15f9d",
-    ".codex/hooks/sdd-pre-tool-use.sh": "8f12ed3df3f6a16f",
+    ".codex/hooks/sdd-pre-tool-use.sh": "c6028d874381f87d",
     ".kiro/specs/customer-orders-local/design.md": "804a9e97cfe982d1",
     ".kiro/specs/customer-orders-local/requirements.md": "5b0abec428fd6dc8",
     ".kiro/specs/customer-orders-local/tasks.md": "af98176b9ddf1efa",
@@ -247,8 +247,8 @@
     ".kiro/steering/structure.md": "4181d4c0453e003a",
     ".kiro/steering/tech.md": "e8d8368650ae9fec",
     ".specify/constitution.md": "c7000ef31e894570",
-    "AGENTS.md": "c28e5182784066fb",
-    "CLAUDE.md": "653a029252e95ad5",
+    "AGENTS.md": "6c14653b3881cc92",
+    "CLAUDE.md": "f17cf0e95547d235",
     "openspec/changes/customer-orders-local/design.md": "184985deab5e97e5",
     "openspec/changes/customer-orders-local/proposal.md": "7bfad8144d2a60d7",
     "openspec/changes/customer-orders-local/specs/customer-orders/spec.md": "3338b886e20f7680",
@@ -302,6 +302,9 @@
             ]
           }
         ]
+      },
+      "worktree": {
+        "baseRef": "head"
       }
     },
     ".codex/hooks.json": {

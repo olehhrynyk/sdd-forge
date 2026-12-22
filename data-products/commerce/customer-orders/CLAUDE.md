@@ -13,6 +13,16 @@
 4. Every delegated subagent MUST open with: `Read .claude/worker.md before anything else.`
 5. **Context Graph MCP**: If your session has the context graph tools (`codegraph` in `.mcp.json`), use them to inspect file/symbol/SQL/contract blast radius before broad text searches. If not, search the files.
 
+## Your Own Folder and Branch
+
+The main checkout is shared: the person and other agents use it at the same time, and a folder can only have one branch. Reading there is fine. Before you change a file or run the pipeline, get a folder and a branch of your own. Skip this when your folder already is a worktree (`git rev-parse --git-dir` then contains `/worktrees/`), or when your prompt has a line `Role: ... | Stage: ...`.
+
+1. **Make it.** Claude Code: the `EnterWorktree` tool, then `git branch -m <branch>`. Other tools: `git worktree add -b <branch> ~/.sdd/worktrees/<name> main`, and work in that folder.
+2. **Name the branch** `sdd/<initiative id>` when you work on an initiative, otherwise `fix/<name>` or `feat/<name>`. One task, one branch.
+3. **Run the pipeline** for its results with `bun ../../../src/cli.ts pipeline` in the product's folder: each run gets a branch of its own and keeps them there. To test a change, run it in your own folder and leave its outputs out of your commit.
+4. **Subagents** that only read share your folder. Subagents that write at the same time each need their own (`isolation: "worktree"`). Merge their branches into yours.
+5. **Commit on your branch** when the work is done and checked. This is the person's standing request to commit, so do not wait to be asked. Then stop: the person decides what is merged into `main`. Never switch branches, stash or reset in the shared checkout.
+
 ## Active Domain Packs
 
 - **Data Engineering & Data Products Pack** (`data-engineering`)

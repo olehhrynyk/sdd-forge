@@ -95,6 +95,7 @@ See **[docs/README.md](docs/README.md)** for the full index. Docs are split into
 |---|---|---|
 | **[docs/guides/quickstart-demo.md](docs/guides/quickstart-demo.md)** | Copy-paste playbook for offline demos, live Claude/Codex/Antigravity Factory runs, cross-driver Q&A, `--rung draft`, `inbox`, `fuzz`, `garden`, & `retro` | You want to run a live demo or test every CLI workflow step by step |
 | **[docs/guides/small-fixes.md](docs/guides/small-fixes.md)** | `sdd fix`: a small change with a test and two reviews, without the full pipeline | You want to fix one thing |
+| **[docs/guides/working-in-parallel.md](docs/guides/working-in-parallel.md)** | A folder and a branch for every agent, Factory run and pipeline run, and how to enforce it | You run several agents at once |
 | **[docs/guides/onboarding-and-inputs.md](docs/guides/onboarding-and-inputs.md)** | Declarative `bun run onboard`, canonical `inputs/` contract, mechanical PII/secret hygiene, SHA-256 provenance drift, & `.sdd/inputs-manifest.md` | You are onboarding a new Data Product or wiring `inputs/` into an existing repo |
 | **[docs/guides/drivers-auth-and-budgets.md](docs/guides/drivers-auth-and-budgets.md)** | All 5 drivers (`claude-cli`, `codex-cli`, `antigravity-cli`, `openhands`, `mock`), `role_drivers`, `factory doctor` & `mcp_policy`, USD/token breakers, silence watchdog, & `context_board` | You are setting up live CLI drivers, cross-vendor reviews, budgets, or reliability controls |
 | **[docs/guides/data-product-adoption.md](docs/guides/data-product-adoption.md)** | Zero-to-production handbook for data engineering teams (Prep → Stage 6 Reconciliation & Day-2 changes) | You are adopting SDD Forge on a real Data Product team |
@@ -139,6 +140,7 @@ bun run project use <dir> # Set active project (e.g., data-products/commerce/cus
 bun run onboard -- --init-template [file] # Generate a self-documented declarative onboarding manifest (templates/onboard.yaml)
 bun run onboard -- --from <onboard.yaml>  # One-shot declarative onboarding (new monorepo Data Product or external --target repo), compiles all runtimes & validates schemas
 bun src/cli.ts fix "<what>" [file ...]    # Small change on its own branch: implementer, two reviewers, verifier; `--approve <id>` merges it, `--no-run`/`--done` do it in your session
+bun src/cli.ts pipeline ["<command>"]     # Run the pipeline in a folder of its own and keep the results on a `run/...` branch (`--from <branch>` goes on from an earlier run)
 bun run initiative list   # List default + sharded parallel initiatives (.sdd/initiatives/<id>/)
 bun run upstream:discover # Preview ALL newly available upstream skills across mattpocock, pstack, addyosmani
 bun run upstream:sync     # Sync pinned upstream skills/hooks (respects sync_mode: curated | all in .sdd/upstream.yaml)
@@ -209,8 +211,9 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 │   │   ├── 03-pluggability-and-adapters.md
 │   │   ├── 04-evaluations-and-checks.md # 5-Level Verification Pyramid, 5-Tier Offline Evals, Fuzz/Garden, & Opt-In Promptfoo
 │   │   └── 05-concurrency-and-high-throughput-prs.md # Multi-PR worktree isolation, slot leases, 429 backpressure, attestation & trust calibration
-│   └── guides/                          # 12 focused playbooks (quickstart, onboarding, drivers/budgets, integrations, multi-PR, AI products, black-box QA, arena, ops/troubleshooting, customization, deployment)
+│   └── guides/                          # 13 focused playbooks (quickstart, onboarding, drivers/budgets, integrations, multi-PR, AI products, black-box QA, arena, ops/troubleshooting, customization, deployment)
 │       ├── quickstart-demo.md
+│       ├── working-in-parallel.md
 │       ├── onboarding-and-inputs.md
 │       ├── drivers-auth-and-budgets.md
 │       ├── data-product-adoption.md

@@ -143,9 +143,29 @@ const refusalForStage = (relPath) => {
   );
 };
 
+// Guard 0: agents edit in a worktree, not in the checkout everyone shares.
+const git = (dir, ...args) => {
+  const proc = Bun.spawnSync(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "ignore" });
+  return proc.exitCode === 0 ? proc.stdout.toString().trim() : "";
+};
+const gitDirs = (dir) => git(dir, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").split("\n");
+// The Factory gives its agents a folder, a CI job or cloud session has the checkout for itself, and a person may allow it
+const isAllowed = ["SDD_FACTORY_ROLE", "CI", "CLAUDE_CODE_REMOTE", "SDD_ALLOW_MAIN"].some((name) => process.env[name]);
+const refusalInSharedCheckout = (file) => {
+  if (isAllowed) return null;
+  const full = path.resolve(sessionDir, file);
+  let folder = path.dirname(full);
+  while (!fs.existsSync(folder)) folder = path.dirname(folder);
+  const [own, common] = gitDirs(folder);
+  const isShared = common && own === common && common === gitDirs(root)[1] && !git(folder, "check-ignore", full);
+  return isShared
+    ? "This checkout is shared, so agents do not edit it: " + full + ". Get a folder and a branch of your own and edit there, see \"Your Own Folder and Branch\" in AGENTS.md or CLAUDE.md."
+    : null;
+};
+
 for (const edit of edits) {
   const relPath = toProjectPath(edit.file);
-  const refusal = refusalForContent(relPath, edit.content) || refusalForStage(relPath);
+  const refusal = refusalForContent(relPath, edit.content) || refusalInSharedCheckout(edit.file) || (relPath.startsWith("../") ? null : refusalForStage(relPath));
   if (refusal) {
     console.error("[sdd-guard] BLOCKED: " + refusal);
     process.exit(2);

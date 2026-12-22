@@ -186,7 +186,7 @@
     "openspec/project.md"
   ],
   "hashes": {
-    ".agent/hooks/sdd-pre-tool-use.sh": "521e2af8604472ec",
+    ".agent/hooks/sdd-pre-tool-use.sh": "ae9e3781877ac27b",
     ".agent/hooks/sdd-session-start.sh": "061fede4df29f4d4",
     ".agent/plugins/sdd/mcp_config.json": "44a37e7e41e6d9f5",
     ".agent/plugins/sdd/plugin.json": "0e3cc05ebf23e991",
@@ -212,7 +212,7 @@
     ".agent/skills/sdd-core/references/antigravity-tools.md": "b03061038bcafc4d",
     ".agent/skills/sdd-docs/SKILL.md": "33e33bf6ed2cc480",
     ".agent/skills/sdd-explainer/SKILL.md": "14cd61cda706f65c",
-    ".agent/skills/sdd-fix/SKILL.md": "d2e02e91fb642abb",
+    ".agent/skills/sdd-fix/SKILL.md": "b59f8240c3a9e2de",
     ".agent/skills/sdd-interviewer/SKILL.md": "c66dac10e1d7769c",
     ".agent/skills/sdd-odps-author/SKILL.md": "9ffb35ea1a191370",
     ".agent/skills/sdd-odps-scan/SKILL.md": "36103ce2f6c87448",
@@ -256,7 +256,7 @@
     ".agents/skills/sdd-core/references/codex-tools.md": "1bfe99670a24d226",
     ".agents/skills/sdd-docs/SKILL.md": "3f2db70005336a63",
     ".agents/skills/sdd-explainer/SKILL.md": "7f06055e438fea8d",
-    ".agents/skills/sdd-fix/SKILL.md": "fe3358524261423d",
+    ".agents/skills/sdd-fix/SKILL.md": "c1ac3b55606e8837",
     ".agents/skills/sdd-interviewer/SKILL.md": "35ce191ac4932e6c",
     ".agents/skills/sdd-odps-author/SKILL.md": "736fdd13cbdd18d0",
     ".agents/skills/sdd-odps-scan/SKILL.md": "9ce73d4aa9a1d552",
@@ -298,7 +298,7 @@
     ".claude/commands/sdd-verify.md": "6ce5dc310cc01b1d",
     ".claude/hooks/sdd-cache-post.sh": "2534e12f5e192313",
     ".claude/hooks/sdd-cache-pre.sh": "aa0e03b1e4aca821",
-    ".claude/hooks/sdd-pre-tool-use.sh": "7bd0fe726b309b5d",
+    ".claude/hooks/sdd-pre-tool-use.sh": "8a79d3f30133891b",
     ".claude/hooks/sdd-session-start.sh": "7af585a972eb19bf",
     ".claude/skills/code-review/agents/openai.yaml": "8229ca854e11dc8e",
     ".claude/skills/code-review/SKILL.md": "115ee08bff86e79a",
@@ -321,7 +321,7 @@
     ".claude/skills/sdd-code/SKILL.md": "83ff6c9e300977f3",
     ".claude/skills/sdd-docs/SKILL.md": "3ac999a389369d06",
     ".claude/skills/sdd-explainer/SKILL.md": "01577c81216b81d4",
-    ".claude/skills/sdd-fix/SKILL.md": "7c2baf92fea72a73",
+    ".claude/skills/sdd-fix/SKILL.md": "3df41d7cfb17bee9",
     ".claude/skills/sdd-interviewer/SKILL.md": "4326757cce2062d3",
     ".claude/skills/sdd-odps-author/SKILL.md": "5797095319726981",
     ".claude/skills/sdd-odps-scan/SKILL.md": "a7d990be4d7e78f2",
@@ -344,10 +344,10 @@
     ".claude/skills/tdd/tests.md": "859f9e592c188fda",
     ".claude/worker.md": "a7c725b0f67dd2e8",
     ".codex-plugin/plugin.json": "a6d4f671ae401432",
-    ".codex/hooks/sdd-pre-tool-use.sh": "8f12ed3df3f6a16f",
-    "AGENTS.md": "86767568d965b75d",
-    "CLAUDE.md": "3b2dcbbb56916cf9",
-    "GEMINI.md": "25006f69e4c71533",
+    ".codex/hooks/sdd-pre-tool-use.sh": "c6028d874381f87d",
+    "AGENTS.md": "72b0675cbc6d3aa7",
+    "CLAUDE.md": "edd00434b940defb",
+    "GEMINI.md": "c39d98931ba570ea",
     "openspec/changes/lviv-weather-forecast/design.md": "cf7429628b160cfb",
     "openspec/changes/lviv-weather-forecast/proposal.md": "6cc01268a7c66b01",
     "openspec/changes/lviv-weather-forecast/specs/lviv-weather-forecast/spec.md": "349d92218907c1c5",
@@ -399,6 +399,9 @@
             ]
           }
         ]
+      },
+      "worktree": {
+        "baseRef": "head"
       }
     },
     ".codex/hooks.json": {
