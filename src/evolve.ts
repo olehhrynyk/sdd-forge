@@ -1648,9 +1648,9 @@ async function implementAndCheck(
     resolveVerificationProfileCommand(summary.verificationProfile) ??
     ["bash", "-lc", "bun run check:all && bun run secrets:check"];
   const verify = () => {
-    // The person's choice of model is for the agents; the test suite expects the defaults
+    // These are for the agents. The framework's own test suite fails when it sees another model or the recursion guard
     const env = { ...process.env };
-    for (const name of Object.values(MODEL_ENV).flat()) delete env[name];
+    for (const name of [...Object.values(MODEL_ENV).flat(), "SDD_SELF_IMPROVE_DEPTH"]) delete env[name];
     const proc = Bun.spawnSync(verifyCmd, { cwd, env, stdout: "pipe", stderr: "pipe" });
     return { ok: proc.exitCode === 0, output: `${proc.stdout}\n${proc.stderr}`.trim().slice(-1500) };
   };

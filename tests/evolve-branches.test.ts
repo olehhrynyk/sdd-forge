@@ -109,6 +109,13 @@ describe("evolve scout: every run on its own branch", () => {
     expect(events.join("\n")).toContain(`Skipping the brief ${brief.filename}: it already has a proposal on sdd/evolve-imp-`);
     // Later runs are told about ideas that are only on branches
     expect(seen[1]).toContain(`${first.winners[0].id}:alpha`);
+
+    // Merged and tidied up, while the brief was never committed and is still in the inbox
+    git(["merge", "-q", "--no-ff", "--no-edit", first.winners[0].branch!], dir);
+    for (const w of first.winners) git(["branch", "-D", w.branch!], dir);
+    expect(fs.existsSync(path.join(dir, brief.relPath))).toBe(true);
+    await scout(dir, ["delta"], { onBrief: (b) => seen.push(b.objective) });
+    expect(seen[2]).not.toContain("Please design an observer.");
   });
 
   test("a brief that another run is working on is left alone", async () => {
@@ -289,13 +296,15 @@ describe("evolve apply: continues on the idea's branch", () => {
     git(["worktree", "remove", "--force", folder], dir);
   });
 
-  test("the model chosen in the environment does not reach the checks", async () => {
+  test("the checks run as they would for a person: no chosen model, no recursion guard", async () => {
     const dir = makeRepo();
     const idea = (await scout(dir, ["alpha"])).winners[0];
     const before = process.env.SDD_CLAUDE_MODEL;
     process.env.SDD_CLAUDE_MODEL = "claude-haiku-5-5";
     try {
-      const res = await apply(dir, idea.id, writes({ "src/a.ts": "" }), { verificationCommand: ["sh", "-c", "test -z \"$SDD_CLAUDE_MODEL\""] });
+      const res = await apply(dir, idea.id, writes({ "src/a.ts": "" }), {
+        verificationCommand: ["sh", "-c", 'test -z "$SDD_CLAUDE_MODEL$SDD_SELF_IMPROVE_DEPTH"'],
+      });
       expect(res.ok).toBe(true);
     } finally {
       if (before === undefined) delete process.env.SDD_CLAUDE_MODEL;
