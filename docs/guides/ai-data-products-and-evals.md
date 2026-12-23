@@ -122,7 +122,7 @@ bun run reconcile -- --json
 What `bun run reconcile` verifies mechanically:
 - Physical-to-logical type compatibility and enforced primary keys.
 - Row-level types, ISO dates, numeric ranges, allowed enums, and zero raw PII leaks.
-- Deterministic content SHA-256 digests and source-to-target key/metric conservation.
+- Deterministic content SHA-256 digests. Comparing a source with a target is [`reconcile compare`](data-reconciliation.md).
 - Executable ODCS `quality[]` rules (`library` checks and strictly read-only `sql` assertions).
 
 ---
