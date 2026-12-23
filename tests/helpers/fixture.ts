@@ -2,10 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { loadProject } from "../../src/loader.ts";
-import type { LoadedProject } from "../../src/types.ts";
+import type { LoadedProject, SddGate } from "../../src/types.ts";
 
 export const REPO_ROOT = path.resolve(import.meta.dir, "../..");
 export const STARTER_FIXTURE_SDD = path.join(REPO_ROOT, "tests/fixtures/starter-project/.sdd");
+
+/** A gate as it looks after an approval. */
+export const approvedBy = (actor: string): SddGate => ({ mode: "human", status: "approved", approvers: [{ role: "approver", actor, status: "approved", signed_at: new Date().toISOString() }] });
 
 /**
  * Creates a clean, isolated temporary SDD project combining the starter fixture

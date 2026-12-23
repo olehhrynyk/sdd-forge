@@ -2,10 +2,12 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { buildProjectCostReport } from "./cost-tracker.ts";
-import { computeTaskWaves, resolveEffectiveGates, type LoadedProject } from "./loader.ts";
+import { computeTaskWaves, resolveEffectiveGates } from "./loader.ts";
 import type { DataProduct } from "./data-product/product.ts";
 import { PRODUCT_FILE, readProjectProduct } from "./data-product/project.ts";
-import type { ConfirmedDecision, TaskItem } from "./types.ts";
+import type { LoadedProject, SddContext, SddTask } from "./types.ts";
+
+type Decision = SddContext["decisions"][number];
 
 export interface AdrRecord {
   number: string;
@@ -131,7 +133,7 @@ function findRelatedReqIds(specMd: string, decisionId: string): string[] {
   return [...matches].sort();
 }
 
-function findRelatedTasks(tasks: TaskItem[], reqIds: string[]): TaskItem[] {
+function findRelatedTasks(tasks: SddTask[], reqIds: string[]): SddTask[] {
   if (reqIds.length === 0) return [];
   const reqSet = new Set(reqIds);
   return tasks.filter((t) => (t.spec_refs ?? []).some((r) => reqSet.has(r)));
@@ -139,7 +141,7 @@ function findRelatedTasks(tasks: TaskItem[], reqIds: string[]): TaskItem[] {
 
 function renderGeneratedAdr(
   number: string,
-  decision: ConfirmedDecision,
+  decision: Decision,
   project: LoadedProject,
 ): string {
   const title = titleFromTopic(decision.topic);
@@ -923,7 +925,7 @@ export function generateSolutionArchitectureDoc(
 
   if ((project.context.discovery?.entities ?? []).length > 0) {
     md.push("### Discovered Entities & Boundaries", "");
-    for (const ent of project.context.discovery.entities) {
+    for (const ent of project.context.discovery?.entities ?? []) {
       md.push(`- ${asEntityText(ent)}`);
     }
     md.push("");

@@ -94,7 +94,7 @@ describe("Agent Reliability Architecture (Artifact-Bound Approvals, Stall Detect
     const proj = loadProject(dir);
     proj.context.stage.current = "discovery";
     proj.context.stage.status = "in_progress";
-    proj.context.checks.explainer = "not_run";
+    proj.context.checks.explainer = { status: "not_run" };
     persistContext(dir, proj.context);
 
     expect(classifyWorkerFailure("ERROR: model not supported when using Codex with ChatGPT", 1, false)).toBe("environment");

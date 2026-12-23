@@ -214,8 +214,8 @@ capabilities:
     expect(report.mutatedContext).toBe(true);
     expect(report.archivedIssuesCount).toBe(5);
     expect(report.archivedRejectedCount).toBe(4);
-    expect(reloaded.context.issues.length).toBe(1);
-    expect(reloaded.context.issues[0].id).toBe("I-OPEN");
+    expect(reloaded.context.issues!.length).toBe(1);
+    expect(reloaded.context.issues![0].id).toBe("I-OPEN");
     expect(reloaded.context.rejected_approaches?.length).toBe(10);
     expect(reloaded.context.rejected_approaches?.[0].approach).toBe("Attempt 5");
 

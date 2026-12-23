@@ -32,7 +32,7 @@ function makeTimelineEntry(totalTokens: number, costUsd: number): FactoryTimelin
       outputTokens: Math.ceil(totalTokens * 0.3),
       totalTokens,
       costUsd,
-      estimated: false,
+      source: "cli",
     },
     summary: "ok",
   };
@@ -200,7 +200,7 @@ describe("IMP-012: Cumulative Token & USD Cost Circuit Breaker with Budget Wrap-
             outputTokens: 5_000,
             totalTokens: 15_000,
             costUsd: cost,
-            estimated: false,
+            source: "cli",
           },
         };
       },
@@ -235,7 +235,7 @@ describe("IMP-012: Cumulative Token & USD Cost Circuit Breaker with Budget Wrap-
           summary: "PASS",
           durationMs: 5,
           issues: [],
-          usage: { inputTokens: 1_000, outputTokens: 500, totalTokens: 1_500, costUsd: 0.05, estimated: false },
+          usage: { inputTokens: 1_000, outputTokens: 500, totalTokens: 1_500, costUsd: 0.05, source: "cli" },
         };
       },
     });
@@ -296,14 +296,14 @@ describe("IMP-012: Cumulative Token & USD Cost Circuit Breaker with Budget Wrap-
                 status: "open",
               },
             ],
-            usage: { inputTokens: 10_000, outputTokens: 5_000, totalTokens: 15_000, costUsd: 0.1, estimated: false },
+            usage: { inputTokens: 10_000, outputTokens: 5_000, totalTokens: 15_000, costUsd: 0.1, source: "cli" },
           };
         }
         return {
           ok: true,
           summary: "Done",
           durationMs: 5,
-          usage: { inputTokens: 6_000, outputTokens: 2_000, totalTokens: 8_000, costUsd: 0.05, estimated: false },
+          usage: { inputTokens: 6_000, outputTokens: 2_000, totalTokens: 8_000, costUsd: 0.05, source: "cli" },
         };
       },
     });

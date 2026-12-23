@@ -1,7 +1,7 @@
 /** What stand-in agents do at the stages of a full initiative: the least that a real one has to deliver there. */
 import fs from "node:fs";
 import path from "node:path";
-import type { SddContext } from "../../src/types.ts";
+import type { SddContext, SddTask } from "../../src/types.ts";
 import { discount } from "./feature.ts";
 
 const SPEC = `# Discount on invoices
@@ -22,7 +22,7 @@ const SPEC = `# Discount on invoices
 - \`discounted(cents, percent)\` and \`total(lines, discountPercent)\`
 `;
 
-const task = (id: string, title: string, seam: string, files: string[], refs: string[], after: string[]) => ({
+const task = (id: string, title: string, seam: string, files: string[], refs: string[], after: string[]): SddTask => ({
   id, title, seam, slice_type: "vertical_slice", status: "pending", blocked_by: after, output_paths: files, acceptance_criteria: ["Its tests pass"], spec_refs: refs,
 });
 

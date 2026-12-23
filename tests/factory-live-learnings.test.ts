@@ -12,7 +12,7 @@ import {
 import { approveGate, persistContext } from "../src/factory/state-machine.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../src/factory/types.ts";
 import { loadProject } from "../src/loader.ts";
-import { createTempStarterRepo } from "./helpers/fixture.ts";
+import { approvedBy, createTempStarterRepo } from "./helpers/fixture.ts";
 
 const tempDirs: string[] = [];
 
@@ -47,10 +47,10 @@ describe("Live Factory Run Learnings (Convergent Review, Wave Escape Hatch, Draf
     const proj = loadProject(dir);
     proj.context.stage.current = "planning";
     proj.context.stage.status = "awaiting_gate";
-    proj.context.gates.gate_1_discovery = { status: "approved", actor: "autonomous:factory", approved_at: new Date().toISOString() };
-    proj.context.gates.gate_2_requirements = { status: "approved", actor: "autonomous:factory", approved_at: new Date().toISOString() };
-    proj.context.gates.gate_3_spec = { status: "approved", actor: "autonomous:factory", approved_at: new Date().toISOString() };
-    proj.context.gates.gate_4_plan = { status: "pending" };
+    proj.context.gates.gate_1_discovery = approvedBy("autonomous:factory");
+    proj.context.gates.gate_2_requirements = approvedBy("autonomous:factory");
+    proj.context.gates.gate_3_spec = approvedBy("autonomous:factory");
+    proj.context.gates.gate_4_plan = { mode: "human", status: "pending" };
     proj.context.phase_reviews = {
       discovery: { status: "pass", artifact_sha: computeStageArtifactSha(dir, proj, "discovery") },
       requirements: { status: "pass", artifact_sha: computeStageArtifactSha(dir, proj, "requirements") },
@@ -141,14 +141,15 @@ describe("Live Factory Run Learnings (Convergent Review, Wave Escape Hatch, Draf
     const proj = loadProject(dir);
     proj.context.stage.current = "implementation";
     proj.context.stage.status = "in_progress";
-    proj.context.gates.gate_1_discovery = { status: "approved", actor: "autonomous:factory", approved_at: new Date().toISOString() };
-    proj.context.gates.gate_2_requirements = { status: "approved", actor: "autonomous:factory", approved_at: new Date().toISOString() };
-    proj.context.gates.gate_3_spec = { status: "approved", actor: "autonomous:factory", approved_at: new Date().toISOString() };
-    proj.context.gates.gate_4_plan = { status: "approved", actor: "autonomous:factory", approved_at: new Date().toISOString() };
+    proj.context.gates.gate_1_discovery = approvedBy("autonomous:factory");
+    proj.context.gates.gate_2_requirements = approvedBy("autonomous:factory");
+    proj.context.gates.gate_3_spec = approvedBy("autonomous:factory");
+    proj.context.gates.gate_4_plan = approvedBy("autonomous:factory");
     proj.context.tasks = [
       {
         id: "T-01",
         title: "Shared store",
+        slice_type: "vertical_slice",
         status: "done",
         blocked_by: [],
         output_paths: ["src/shared_store.ts"],
@@ -156,6 +157,7 @@ describe("Live Factory Run Learnings (Convergent Review, Wave Escape Hatch, Draf
       {
         id: "T-02",
         title: "Consumer B",
+        slice_type: "vertical_slice",
         status: "ready",
         blocked_by: ["T-01"],
         output_paths: ["src/task_b.ts", "tests/task_b.test.ts"],
@@ -325,13 +327,13 @@ describe("Live Factory Run Learnings (Convergent Review, Wave Escape Hatch, Draf
 
     proj.context.stage.current = "validation";
     proj.context.stage.status = "awaiting_gate";
-    proj.context.gates.gate_1_discovery = { status: "approved", actor: "human", approved_at: new Date().toISOString() };
-    proj.context.gates.gate_2_requirements = { status: "approved", actor: "human", approved_at: new Date().toISOString() };
-    proj.context.gates.gate_3_spec = { status: "approved", actor: "human", approved_at: new Date().toISOString() };
-    proj.context.gates.gate_4_plan = { status: "approved", actor: "human", approved_at: new Date().toISOString() };
-    proj.context.gates.gate_5_review = { status: "approved", actor: "human", approved_at: new Date().toISOString() };
-    proj.context.gates.gate_6_promote = { status: "pending" };
-    proj.context.tasks = [{ id: "T-01", title: "Done", status: "done", blocked_by: [], output_paths: [] }];
+    proj.context.gates.gate_1_discovery = approvedBy("human");
+    proj.context.gates.gate_2_requirements = approvedBy("human");
+    proj.context.gates.gate_3_spec = approvedBy("human");
+    proj.context.gates.gate_4_plan = approvedBy("human");
+    proj.context.gates.gate_5_review = approvedBy("human");
+    proj.context.gates.gate_6_promote = { mode: "human", status: "pending" };
+    proj.context.tasks = [{ id: "T-01", title: "Done", slice_type: "vertical_slice", status: "done", blocked_by: [], output_paths: [] }];
     persistContext(dir, proj.context);
 
     const events: string[] = [];

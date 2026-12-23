@@ -7,6 +7,7 @@ import type { LoadedProject, SddContext } from "../types.ts";
 import { atomicWriteFileSync } from "./concurrency.ts";
 import { recordIncident } from "./incidents.ts";
 import { computeStageArtifactSha } from "./reliability.ts";
+import { knownStage } from "./problems.ts";
 import type { FactoryAction } from "./types.ts";
 
 export function persistContext(rootDir: string, context: SddContext, contextRelPath = ".sdd/context.yaml"): void {
@@ -466,7 +467,7 @@ export function rejectGate(
       runId: `gate-reject-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       initiativeId: ctx.initiative.id,
       kind: "gate_rejection",
-      problem: { code: "rejected-by-person", stage: ctx.stage.current },
+      problem: { code: "rejected-by-person", stage: knownStage(ctx.stage.current) },
       failureClass: `gate_rejection:${gateId}`,
       layer: "Harness",
       subsystem: "human-gate-review",

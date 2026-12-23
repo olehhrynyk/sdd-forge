@@ -71,7 +71,7 @@ product:
 const policy = (rules: string, more = "") => `apiVersion: v1\nkind: DataProductPolicy\nrules:\n${rules.trim().split("\n").map((l) => `  ${l}`).join("\n")}\n${more}`;
 
 /** Findings as `rule path message`, for one policy on a product and its contract. */
-function apply(rules: string, { more = "", files = { "c.odcs.yaml": CONTRACT, "p.odps.yaml": PRODUCT }, today = "2026-06-01" } = {}) {
+function apply(rules: string, { more = "", files = { "c.odcs.yaml": CONTRACT, "p.odps.yaml": PRODUCT }, today = "2026-06-01" }: { more?: string; files?: Record<string, string>; today?: string } = {}) {
   const cwd = folder(files);
   const result = applyPolicies([readPolicy(policy(rules, more), "policy.yaml")], checkDataProducts({ paths: ["."], cwd }).documents, today);
   return { ...result, lines: result.findings.map((f) => `${f.place}: ${f.message}${f.advice ? ` ${f.advice}` : ""}`) };

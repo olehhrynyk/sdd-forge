@@ -298,7 +298,7 @@ async function runSubprocessAsync(
       allowDomains: sbx.network?.allow_domains,
       allowLoopbackPorts: sbx.network?.allow_loopback_ports,
       passEnv: sbx.pass_env,
-      extraEnv: Object.fromEntries(Object.entries(options.env ?? {}).filter(([k]) => [AGENT_ROLE_ENV, INITIATIVE_ENV, "SDD_TASK_PATHS"].includes(k))),
+      extraEnv: Object.fromEntries(Object.entries(options.env ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined && [AGENT_ROLE_ENV, INITIATIVE_ENV, "SDD_TASK_PATHS"].includes(entry[0]))),
       auditLogPath: path.join(options.cwd, ".sdd/audit/egress.jsonl"),
       memory: sbx.memory,
       cpus: sbx.cpus,

@@ -16,7 +16,7 @@ import { runFactory } from "../src/factory/orchestrator.ts";
 import { persistContext } from "../src/factory/state-machine.ts";
 import { loadProject } from "../src/loader.ts";
 import { callMcpToolSync, listMcpToolsSync } from "../src/mcp-client.ts";
-import { createTempStarterRepo } from "./helpers/fixture.ts";
+import { approvedBy, createTempStarterRepo } from "./helpers/fixture.ts";
 
 const WORKSPACE_ROOT = path.resolve(import.meta.dir, "..");
 const MCP_SERVER_SCRIPT = path.join(WORKSPACE_ROOT, "scripts/mcp/context-board-mcp.ts");
@@ -332,16 +332,16 @@ describe("IMP-016: File-Backed DeLM Shared Context Board", () => {
       proj.context.stage.status = "in_progress";
       proj.context.gates = {
         ...proj.context.gates,
-        gate_1_discovery: { status: "approved", approvers: [{ actor: "t", role: "owner", at: new Date().toISOString() }] },
-        gate_2_requirements: { status: "approved", approvers: [{ actor: "t", role: "owner", at: new Date().toISOString() }] },
-        gate_3_spec: { status: "approved", approvers: [{ actor: "t", role: "owner", at: new Date().toISOString() }] },
-        gate_4_plan: { status: "approved", approvers: [{ actor: "t", role: "owner", at: new Date().toISOString() }] },
+        gate_1_discovery: approvedBy("t"),
+        gate_2_requirements: approvedBy("t"),
+        gate_3_spec: approvedBy("t"),
+        gate_4_plan: approvedBy("t"),
       };
       proj.context.tasks = [
         {
           id: "T-1",
           title: "Build bronze parser",
-          wave: 1,
+          slice_type: "vertical_slice",
           status: "pending",
           blocked_by: [],
           seam: "bronze",
@@ -350,7 +350,7 @@ describe("IMP-016: File-Backed DeLM Shared Context Board", () => {
         {
           id: "T-2",
           title: "Build silver rollup",
-          wave: 2,
+          slice_type: "vertical_slice",
           status: "pending",
           blocked_by: ["T-1"],
           seam: "silver",

@@ -238,7 +238,7 @@ describe("Cross-Platform Failure Video/Replay Recording & Factory Retry Hardenin
       const kinds = (verifiedFinding?.artifacts ?? []).map((a) => a.kind).sort();
       expect(kinds).toEqual(["cast", "html-replay"]);
 
-      const reportRoot = path.dirname(res.jsonPath);
+      const reportRoot = path.dirname(res.jsonPath!);
       for (const art of verifiedFinding!.artifacts!) {
         expect(art.path.startsWith("evidence/")).toBe(true);
         expect(art.redaction).toBe("text-redacted");
@@ -251,7 +251,7 @@ describe("Cross-Platform Failure Video/Replay Recording & Factory Retry Hardenin
 
       // Pending scratch directory cleaned up and markdown lists artifacts
       expect(fs.existsSync(path.join(reportRoot, "evidence", ".pending"))).toBe(false);
-      const mdText = fs.readFileSync(res.mdPath, "utf8");
+      const mdText = fs.readFileSync(res.mdPath!, "utf8");
       expect(mdText).toContain("Recorded Failure Artifacts");
       expect(mdText).toContain("replay.html");
 

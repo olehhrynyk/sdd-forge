@@ -295,7 +295,7 @@ describe("Inputs Governance Bundle (IMP-001 Provenance, IMP-002 Hygiene & Pointe
       let dispatchedWorkers = 0;
       const run = await runFactory({
         rootDir: proj,
-        driver: "mock",
+        driverId: "mock",
         mockHandler: () => {
           dispatchedWorkers++;
           return { ok: true, summary: "should never run", durationMs: 1 };

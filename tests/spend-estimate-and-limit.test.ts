@@ -81,7 +81,7 @@ describe("What is left to do", () => {
       used.push(brief.role);
       const now = loadProject(project.rootDir);
       if (brief.role === "interviewer" && (now.context.discovery?.open_questions ?? []).length === 0) now.context.discovery = { ...now.context.discovery, open_questions: [{ id: "OQ-1", topic: "x", question: "?", status: "open" }] } as never;
-      if (brief.role === "answerer") for (const q of now.context.discovery.open_questions ?? []) q.status = "resolved";
+      if (brief.role === "answerer") for (const q of now.context.discovery?.open_questions ?? []) q.status = "resolved";
       if (brief.role === "planner") now.context.tasks = [{ ...task("T-01"), output_paths: ["migrations/001_add.sql"] }];
       save(now);
       return done();

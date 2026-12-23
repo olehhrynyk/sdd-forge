@@ -48,12 +48,13 @@
     "secrets:install-hook": "bun src/cli.ts secrets --install-hook",
     "report": "bun src/cli.ts report",
     "validate": "bun scripts/validate-sdd.mjs",
+    "typecheck": "bun install --frozen-lockfile --silent && tsc -p .",
     "test": "bun test --timeout 60000 --parallel",
     "test:e2e": "bun e2e/run.ts",
     "evals": "bun evals/run-evals.ts",
     "evals:report": "bun evals/run-evals.ts --json",
     "evals:live": "npx -y promptfoo@latest eval -c evals/promptfoo.yaml",
-    "check:all": "bun run upstream:check && bun run validate && bun run compile:check && bun run guard:check && bun run qa:bundle:check && bun run test && bun run evals",
+    "check:all": "bun run upstream:check && bun run validate && bun run compile:check && bun run guard:check && bun run qa:bundle:check && bun run typecheck && bun run test && bun run evals",
     "demo": "bun run --cwd data-products/commerce/customer-orders demo",
     "demo:fresh": "bun run --cwd data-products/commerce/customer-orders demo:fresh",
     "demo:change": "bun run --cwd data-products/commerce/customer-orders demo:change",
@@ -61,5 +62,9 @@
     "demo:factory": "bun run --cwd data-products/commerce/customer-orders demo:factory",
     "demo:factory:changes": "bun run --cwd data-products/commerce/customer-orders demo:factory:changes",
     "demo:clean": "bun run --cwd data-products/commerce/customer-orders clean"
+  },
+  "devDependencies": {
+    "@types/bun": "1.3.14",
+    "typescript": "7.1.2"
   }
 }

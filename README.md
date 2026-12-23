@@ -133,7 +133,7 @@ Governance strictness is decoupled from workflow logic via **Governance Profiles
 
 ## CLI Commands
 
-Zero external dependencies (runs directly on Bun 1.3+):
+Runs directly on Bun 1.3+, without npm dependencies. Only the type check, a tool for developing SDD Forge itself, installs packages:
 
 ```bash
 bun run project           # List discovered SDD projects & active target (.sdd/workspace.yaml)
@@ -179,12 +179,13 @@ bun run factory doctor    # $0.00 CLI driver binary/flag & .mcp.json stdio hands
 bun run factory board     # Inspect opt-in DeLM Shared Context Board (list [--all] | grep <q> | clear; configured via factory.context_board)
 bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, agy, openhands, codegraph, docker)
 bun run validate          # Validate schemas, SKILL.md frontmatter, adapter contracts, and active project refs
+bun run typecheck         # Check all TypeScript of the framework (about a second; installs its two tools the first time)
 bun run test              # Run full test suite in parallel (free, about a minute: compiler, onboard, inputs hygiene/provenance/manifest, specialist lenses, devops pack, test-integrity, test_runner gate, adversarial_critic, pre-impl write fence, watchdog/context-board/harness-check, live-state & read-only replay UI, standalone black-box QA across UI/API/Data/Semantic/AI, security hardening & MCP, evolve search/inbox/feeds/critique, ODPS/ODCS, typed validation/reconcile, SQL/ETL/AI checks, secrets, drivers, reliability, multi-PR concurrency, operations, fuzz, skill scout)
 bun run test:e2e          # (On demand, uses your Claude and Codex plans) End-to-end tests with real agents; without a name it only lists them (e2e/README.md)
 bun run evals             # Run 5-tier offline eval suite (96 evals: routing, guardrails, parity, anti-slop, resilience & precision/recall)
 bun run evals:report      # Run 5-tier evals and emit structured evals/last-report.json scorecard
 bun run evals:live        # (Opt-in) Run live LLM behavioral pressure evals with Promptfoo (evals/promptfoo.yaml)
-bun run check:all         # Run full CI verification pipeline (upstream:check + validate + compile:check + test + evals)
+bun run check:all         # Run full CI verification pipeline (upstream:check + validate + compile:check + typecheck + test + evals)
 ```
 
 ---

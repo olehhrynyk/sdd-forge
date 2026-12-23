@@ -25,8 +25,7 @@ function createStrictFreshRepo(): string {
   ctx.stage.current = "discovery";
   ctx.stage.status = "in_progress";
   ctx.decisions = [];
-  ctx.discovery.open_questions = [];
-  ctx.discovery.assumptions = [];
+  ctx.discovery = { ...ctx.discovery, open_questions: [] };
   ctx.checks = {
     explainer: { status: "pending", ran_at: null, failures: [] },
     interviewer: { status: "pending", ran_at: null, failures: [] },
@@ -111,7 +110,7 @@ describe("Cross-Driver Phase Review & Two-Step Q&A Loop", () => {
       id: "claude-cli",
       async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
         const p = loadProject(brief.cwd);
-        p.context.discovery.open_questions = [
+        p.context.discovery!.open_questions = [
           { id: "Q-01", topic: "grain", question: "What is the primary key grain?", status: "open" },
           { id: "Q-02", topic: "pii_handling", question: "How should customer_email PII be masked?", status: "open" },
           { id: "Q-03", topic: "idempotency", question: "Which write mode should be used?", status: "open" },
@@ -164,7 +163,7 @@ describe("Cross-Driver Phase Review & Two-Step Q&A Loop", () => {
     expect(cliProc.exitCode).toBe(0);
 
     const afterAnswer = loadProject(tmp);
-    expect(afterAnswer.context.discovery.open_questions.every((q) => q.status === "resolved")).toBe(true);
+    expect(afterAnswer.context.discovery!.open_questions!.every((q) => q.status === "resolved")).toBe(true);
     expect(afterAnswer.context.decisions.length).toBe(3);
     expect(afterAnswer.context.decisions[0].confirmed_by).toBe("oleh");
     // Mark interviewer check pass (starter fixture pack may require extra topics in strict mode, so test orchestrator transition cleanly)
@@ -211,7 +210,7 @@ describe("Cross-Driver Phase Review & Two-Step Q&A Loop", () => {
       async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
         trace.push({ driver: "claude-cli", role: brief.role, stage: brief.stage });
         const p = loadProject(brief.cwd);
-        p.context.discovery.open_questions = [
+        p.context.discovery!.open_questions = [
           { id: "Q-01", topic: "grain", question: "Target mart grain?", status: "open" },
           { id: "Q-02", topic: "pii_handling", question: "PII handling policy?", status: "open" },
         ];
@@ -226,7 +225,7 @@ describe("Cross-Driver Phase Review & Two-Step Q&A Loop", () => {
         trace.push({ driver: "codex-cli", role: brief.role, stage: brief.stage });
         if (brief.role === "answerer") {
           const p = loadProject(brief.cwd);
-          for (const q of p.context.discovery.open_questions) {
+          for (const q of p.context.discovery!.open_questions!) {
             q.status = "resolved";
           }
           p.context.decisions = [
@@ -424,7 +423,7 @@ describe("Cross-Driver Phase Review & Two-Step Q&A Loop", () => {
           p.context.checks.explainer = { status: "pass", ran_at: new Date().toISOString(), failures: [] };
           persistContext(brief.cwd, p.context);
         } else if (brief.stage === "requirements") {
-          p.context.discovery.open_questions = [
+          p.context.discovery!.open_questions = [
             { id: "Q-01", topic: "grain", question: "Mart grain?", status: "open" },
           ];
           persistContext(brief.cwd, p.context);
@@ -447,7 +446,7 @@ describe("Cross-Driver Phase Review & Two-Step Q&A Loop", () => {
       async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
         if (brief.role === "answerer") {
           const p = loadProject(brief.cwd);
-          for (const q of p.context.discovery.open_questions) q.status = "resolved";
+          for (const q of p.context.discovery!.open_questions!) q.status = "resolved";
           p.context.decisions = [
             {
               id: "D-01",

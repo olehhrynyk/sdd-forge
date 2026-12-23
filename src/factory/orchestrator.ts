@@ -882,7 +882,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   let fixCyclesUsed = 0;
   let stage5FixCyclesUsed = 0;
   /** Not the same as "after the first cycle": failed tests cause a repair before any reviewer has looked. */
-  let lastFixReview: FixReview | null = null;
+  let lastFixReview = null as FixReview | null;
   const phaseFixCyclesByStage: Record<string, number> = {};
   const lastPhaseBlockingByStage: Record<string, Array<{ id: string; description: string; evidence: string }>> = {};
   let step = 0;
@@ -3248,14 +3248,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             const waveTaskIds = batch.map((t) => t.id).join(", ");
             reloaded.context.phase_reviews = reloaded.context.phase_reviews ?? {};
 
-            let waveBlocking: Array<{
-              id: string;
-              axis: "standards" | "spec" | "runtime" | "doubt";
-              severity: "blocking" | "advisory";
-              description: string;
-              evidence: string;
-              status: "open";
-            }> = [];
+            let waveBlocking: NonNullable<WorkerResult["issues"]> = [];
             let waveRevRes: Awaited<ReturnType<typeof waveRevDriver.dispatch>> | null = null;
             let skippedReviewForTestFailure = false;
 

@@ -16,7 +16,7 @@ import {
   scanSkillSafety,
   verifyProductSkillsLock,
 } from "../src/skill-scout.ts";
-import { createTempStarterRepo } from "./helpers/fixture.ts";
+import { approvedBy, createTempStarterRepo } from "./helpers/fixture.ts";
 
 const tempDirs: string[] = [];
 
@@ -243,9 +243,9 @@ describe("Product-Scoped Skills & Opt-In Skill Scout", () => {
     // Position project right after Gate 2 (Requirements approved -> next action is RUN_STAGE specification)
     proj.context.stage.current = "requirements";
     proj.context.stage.status = "awaiting_gate";
-    proj.context.gates.gate_1_discovery = { status: "approved", actor: "human", approved_at: new Date().toISOString() };
-    proj.context.gates.gate_2_requirements = { status: "approved", actor: "human", approved_at: new Date().toISOString() };
-    proj.context.gates.gate_3_spec = { status: "pending" };
+    proj.context.gates.gate_1_discovery = approvedBy("human");
+    proj.context.gates.gate_2_requirements = approvedBy("human");
+    proj.context.gates.gate_3_spec = { mode: "human", status: "pending" };
     persistContext(dir, proj.context);
 
     const events: string[] = [];

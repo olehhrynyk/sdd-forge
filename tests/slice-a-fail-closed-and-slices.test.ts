@@ -157,7 +157,7 @@ describe("Slice A: Fail-Closed Verdicts, OpenHands Timeout, Worktree Spec Slices
       driver: brokenReviewerDriver,
       driverId: "mock",
       enforceStageGatekeepers: false,
-      runTestRunnerGate: false,
+      runTestGate: false,
       maxSteps: 3,
     });
 
@@ -232,7 +232,7 @@ describe("Slice A: Fail-Closed Verdicts, OpenHands Timeout, Worktree Spec Slices
       driverId: "mock",
       enforceStageGatekeepers: false,
       verifyOutputFilesOnDisk: false,
-      runTestRunnerGate: false,
+      runTestGate: false,
       mockHandler: async () => {
         badDispatches++;
         return { ok: true, durationMs: 1, summary: "should not run" };
@@ -257,7 +257,7 @@ describe("Slice A: Fail-Closed Verdicts, OpenHands Timeout, Worktree Spec Slices
       driverId: "mock",
       enforceStageGatekeepers: false,
       verifyOutputFilesOnDisk: false,
-      runTestRunnerGate: false,
+      runTestGate: false,
       mockHandler: async (brief) => {
         if (brief.stage === "implementation" && brief.taskId === "T-01") {
           capturedBrief = brief;

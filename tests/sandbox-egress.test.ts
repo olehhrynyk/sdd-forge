@@ -119,7 +119,7 @@ describe("Phase 3: Opt-In Container + Egress-Filtered Sandbox Wrapper", () => {
     const proxy = await startEgressProxy({
       policy: {
         allowDomains: ["api.anthropic.com"],
-        allowLoopbackPorts: [targetServer.port],
+        allowLoopbackPorts: [targetServer.port!],
       },
       auditLogPath,
     });

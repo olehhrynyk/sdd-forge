@@ -157,8 +157,10 @@ function parseSkillContent(content: string, relPath: string): { ok: boolean; ski
       skill: {
         name,
         description,
+        disableModelInvocation: false,
         body: match[2].trim(),
-        filePath: relPath,
+        canonicalPath: relPath,
+        rawContent: content,
         source: "core",
       },
     };

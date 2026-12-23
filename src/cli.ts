@@ -137,6 +137,7 @@ import type {
   FactoryPresetId,
   FactoryRunnerId,
   FactoryRunnerSelection,
+  GovernanceProfile,
   RuntimeId,
   SpecEngineId,
   VcsProviderId,
@@ -849,7 +850,7 @@ async function main() {
     if (typeof flags.target === "string") overrides.target = flags.target;
     if (typeof flags.title === "string") overrides.title = flags.title;
     if (typeof flags.type === "string") overrides.project_type = flags.type;
-    if (typeof flags.profile === "string") overrides.governance_profile = flags.profile as "strict" | "standard" | "minimal";
+    if (typeof flags.profile === "string") overrides.governance_profile = flags.profile as GovernanceProfile;
     if (typeof flags.packs === "string") {
       const parsedPacks = flags.packs.trim() === "none" ? [] : parseListFlag<string>(flags.packs);
       if (Array.isArray(parsedPacks)) overrides.packs = parsedPacks;

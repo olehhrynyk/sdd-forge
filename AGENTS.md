@@ -27,6 +27,6 @@ A write guard refuses edits in the shared checkout, and a commit hook refuses co
 
 ## Before You Say It Is Done
 
-- `bun run check:all` passes. While working, run single files with `bun test <file>`.
+- `bun run check:all` passes. While working, run single files with `bun test <file>` and check types with `bun run typecheck`. Correct a type error where the type or the data is wrong; do not silence it with `any` or `@ts-ignore`.
 - After a change to `skills/`, `adapters/` or `src/adapters/`: `bun src/cli.ts compile --root <product>` for every product, and `bun run guard`.
-- The docs in `docs/` describe what you changed. Framework code has no npm dependencies.
+- The docs in `docs/` describe what you changed. Framework code has no npm dependencies; `devDependencies` are for the type check only.

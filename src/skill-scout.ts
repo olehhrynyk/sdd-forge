@@ -389,7 +389,6 @@ export function extractProjectTechSignals(
   const chunks: string[] = [];
   chunks.push(project.context.initiative?.id ?? "");
   chunks.push(project.context.initiative?.title ?? "");
-  chunks.push(project.context.initiative?.goal ?? "");
   chunks.push(JSON.stringify(project.context.discovery?.entities ?? []));
   chunks.push(JSON.stringify(project.context.discovery?.seams ?? []));
   chunks.push(JSON.stringify(project.context.discovery?.risks ?? []));

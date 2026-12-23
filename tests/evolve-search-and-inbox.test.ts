@@ -307,7 +307,7 @@ printf 'ARGS:%s|ENV_WEB:%s' "$*" "\${SDD_ALLOW_WEB_SEARCH:-unset}"
 
     // ETag + TTL round-trip & offline fallback
     let fetchCalls = 0;
-    let seenIfNoneMatch: string | null = null;
+    let seenIfNoneMatch = null as string | null;
     const mockFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
       fetchCalls++;
       const headers = (init?.headers ?? {}) as Record<string, string>;

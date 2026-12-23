@@ -96,8 +96,8 @@ describe("Arena P0 Bugfixes + Self-Improving Loop (Slices 1, 2, 3)", () => {
     proj.context.stage.status = "awaiting_gate";
     proj.context.checks = {
       ...proj.context.checks,
-      explainer: { status: "pass", checked_at: new Date().toISOString() },
-      interviewer: { status: "pass", checked_at: new Date().toISOString() },
+      explainer: { status: "pass", ran_at: new Date().toISOString() },
+      interviewer: { status: "pass", ran_at: new Date().toISOString() },
     };
     proj.context.discovery = {
       ...(proj.context.discovery ?? {}),
@@ -428,11 +428,10 @@ describe("Arena P0 Bugfixes + Self-Improving Loop (Slices 1, 2, 3)", () => {
           title: "REQ-02 orders endpoint accepted empty body",
           target: "POST /orders",
           failureClass: "status_mismatch",
-          problem: { code: "tests-failed" },
           expected: "HTTP 400",
           actual: "HTTP 200",
           evidence: ["body={}"],
-          repro: { kind: "api", summary: "POST /orders", method: "POST", url: "http://127.0.0.1:8080/orders" },
+          repro: { kind: "http", summary: "POST /orders", method: "POST", url: "http://127.0.0.1:8080/orders" },
           reproRuns: 2,
           reproPassed: 0,
         },

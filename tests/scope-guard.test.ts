@@ -368,7 +368,7 @@ describe("IMP-011: Cross-Driver Mechanical Diff-Scope, Parallel Wave Collision &
     expect(blockedPlan.blockedReason).toContain("src/early-impl.ts");
     expect(fs.existsSync(path.join(dir3, "src/early-impl.ts"))).toBe(false);
     const reloaded3 = loadProject(dir3);
-    expect((reloaded3.context.issues ?? []).some((i) => i.id.startsWith("SCOPE-PREIMPL-"))).toBe(true);
+    expect((reloaded3.context.issues ?? []).some((i) => String(i.id).startsWith("SCOPE-PREIMPL-"))).toBe(true);
 
     // 5d. Compiled PreToolUse hook blocks src/ and package.json during planning (exit 2) and allows docs/ (exit 0)
     compileProject({ rootDir: dir3 });
