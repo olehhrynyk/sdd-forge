@@ -25,7 +25,7 @@ If `node` is not found, run the same with `bun`. The script reads files only: no
 
 ## Check
 
-1. **Run** `check .`.
+1. **Run** `check .`. When the user only asked to validate, report the findings and the standard of the file, offer the fixes, and stop here.
 2. **Fix the errors**, using the table below. Change the structure of a file freely, and its meaning never: an id, a status, a threshold, an owner or a classification that is not in the repository is a question for the user.
 3. **Run it again** until it exits with `0`. Then go through the warnings: fix each one, or tell the user why it stays.
 4. **Report** what you changed, what needs an answer from the user, and that the check covers files only. It has not compared a contract with live data.
@@ -35,6 +35,7 @@ If `node` is not found, run the same with `bun`. The script reads files only: no
 | `schema` | The message names the field and what is allowed. A field that the standard does not have goes into `customProperties` as `property` and `value`. |
 | `version` | The version of the standard is missing, too old or too new for this check. Raising it can make other fields invalid, so change it alone and check again. |
 | `missing-contract` | Find out which of three it is: a typo in `contractId`, a contract nobody wrote yet, or one that is kept elsewhere (`--contracts <folder>`). |
+| `rule-cannot-run` | The quality rule is valid and never runs, so nobody would see that it fails. Move it as the message says, with the same limit. |
 | `duplicate-contract`, `duplicate-port`, `duplicate-name` | Two files, ports, tables or columns claim to be the same thing. Ask which one counts. |
 | `policy/...` | A rule of the company. See [Policy](#policy). |
 | `secret` | Replace the value by `${VARIABLE}` and tell the user at once: the secret is in the Git history and must be changed. |
@@ -45,7 +46,7 @@ If `node` is not found, run the same with `bun`. The script reads files only: no
 | `unknown-standard` | `kind` is missing, or the file is something else with the name of a contract. |
 | `broken-ref`, `contract-id` | Only in ODPI products: a link inside the product file is wrong. |
 
-A quality rule belongs to its table (`schema[].quality`) or its column (`schema[].properties[].quality`), and needs a `metric`, or a `query` with `type: sql`, and an operator such as `mustBe`.
+A quality rule about one column belongs to that column (`schema[].properties[].quality`), and one about whole rows to the table (`schema[].quality`). In older files, `arguments.property` names the column; it is dropped when the rule has moved there. A rule needs a `metric`, or a `query` with `type: sql`, and an operator such as `mustBe`.
 
 ## Compare
 

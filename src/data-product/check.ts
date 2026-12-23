@@ -7,7 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { SECRET_PATTERNS } from "../secret-patterns.ts";
-import { readTables } from "./contract.ts";
+import { asObject, entriesOf, readTables, type Obj } from "./contract.ts";
 import type { Path } from "./json-schema.ts";
 import { readDataProduct, type DataProduct, type OutputPort } from "./product.ts";
 import type { RuleId } from "./rules.ts";
@@ -217,7 +217,8 @@ class Checker {
     for (const issue of recognised.validator?.validate(doc) ?? []) {
       const plain = yaml.plainText(issue.path);
       const needsQuotes = plain && issue.expected?.split("|").includes("string");
-      const hint = recognised.standard === "odcs" ? odcsHint(formatPath(issue.path)) : "";
+      const noStatus = issue.path.length === 0 && issue.message === "'status' is missing" && recognised.standard !== "odps-odpi";
+      const hint = noStatus ? ". It is proposed, draft, active, deprecated or retired" : recognised.standard === "odcs" ? odcsHint(formatPath(issue.path)) : "";
       const message = needsQuotes ? `must be text, but ${plain} without quotes is not. Write "${plain}"` : issue.message + hint;
       this.add(issue.level, issue.level === "error" ? "schema" : "format", loaded, issue.path, message);
     }
@@ -225,7 +226,24 @@ class Checker {
       this.add("warning", "yaml-ambiguous", loaded, at, `Some tools read ${text} without quotes as ${readAs}. Put it in quotes.`);
     }
     this.documents.push(loaded);
-    if (!product) this.checkNames(loaded);
+    if (!product) {
+      this.checkNames(loaded);
+      this.checkQualityRules(loaded);
+    }
+  }
+
+  /** The standard says on which level a metric works, but its schema does not. A rule in the wrong place is valid and never runs. */
+  private checkQualityRules(source: LoadedDocument): void {
+    const check = (holder: { raw: Obj; path: Path }, level: "table" | "column") => {
+      for (const { raw, index } of entriesOf(holder.raw.quality)) {
+        const problem = whyRuleCannotRun(raw, level);
+        if (problem) this.add("warning", "rule-cannot-run", source, [...holder.path, "quality", index], `No tool can run this rule: ${problem}`);
+      }
+    };
+    for (const table of readTables(source.doc)) {
+      check(table, "table");
+      for (const column of table.columns) check(column, "column");
+    }
   }
 
   /** The schemas cannot say that a name may be there once. */
@@ -304,9 +322,30 @@ class Checker {
   }
 }
 
+/** For the rules that every tool should be able to run: those with a metric of the standard, and SQL. */
+function whyRuleCannotRun(rule: Obj, level: "table" | "column"): string | undefined {
+  const args = asObject(rule.arguments);
+  if (rule.type === "sql") {
+    const wantsColumn = /\{(?:property|column|field)\}/.exec(String(rule.query ?? ""))?.[0];
+    return level === "table" && wantsColumn ? `${wantsColumn} is the column that a rule belongs to, and this one is on a table. Move it to its column, or name the column in the query.` : undefined;
+  }
+  if (rule.type !== undefined && rule.type !== "library") return undefined;
+  const metric = String(rule.metric ?? "");
+  if (level === "column" && metric === "rowCount") return "rowCount counts the rows of a table. Move it to the table.";
+  if (level === "table" && ["nullValues", "missingValues", "invalidValues"].includes(metric)) {
+    const column = typeof args.property === "string" ? `the column '${args.property}'` : "its column";
+    return `${metric} counts values of one column. Move it to ${column} (properties[].quality).`;
+  }
+  if (level === "table" && metric === "duplicateValues" && !Array.isArray(args.properties)) {
+    return "duplicateValues on a table needs the columns in arguments.properties. For one column, move it there.";
+  }
+  if (metric === "invalidValues" && args.validValues === undefined && args.pattern === undefined) return "invalidValues needs validValues or a pattern in its arguments.";
+  return undefined;
+}
+
 /** Advice for the mistakes seen most in contracts. */
 function odcsHint(at: string): string {
-  if (at === "quality") return ". Rules belong to a table (schema[].quality) or a column (schema[].properties[].quality)";
+  if (at === "quality") return ". Move each rule to the column it is about (schema[].properties[].quality), such as the one in arguments.property, or to its table (schema[].quality)";
   if (/\.quality\[\d+\]\.must\w+$/.test(at)) return ". The rule compares nothing: it needs a 'metric', or 'type: sql' with a 'query'";
   if (/^servers\[\d+\]\.type$/.test(at)) return ". For any other platform, use 'custom'";
   return "";

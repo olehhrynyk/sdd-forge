@@ -4,7 +4,7 @@ A skill for coding agents, and a command for CI.
 
 | | What it does |
 |---|---|
-| **Check** | Every data contract ([ODCS](https://bitol-io.github.io/open-data-contract-standard/latest/) 3.0 to 3.2) and data product ([Bitol ODPS](https://bitol-io.github.io/open-data-product-standard/latest/) 1.0 and 1.1, [ODPI ODPS](https://opendataproducts.org/) 4.0 and 4.1) against its **official schema**. The **links** between them. What makes tools **read a file differently**, such as a plain `NO`. **Secrets**. |
+| **Check** | Every data contract ([ODCS](https://bitol-io.github.io/open-data-contract-standard/latest/) 3.0 to 3.2) and data product ([Bitol ODPS](https://bitol-io.github.io/open-data-product-standard/latest/) 1.0 and 1.1, [ODPI ODPS](https://opendataproducts.org/) 4.0 and 4.1) against its **official schema**. The **links** between them. What makes tools **read a file differently**, such as a plain `NO`. **Quality rules that never run**, because they are in the wrong place. **Secrets**. |
 | **Policy** | The rules of your company: owners, classifications, names, platforms. In one file, with exceptions that end. |
 | **Compare** | What a new version **breaks** for consumers, whether the version numbers fit, and who uses what changed. |
 | **Write** | A contract and product for a table that has none: the agent collects what the code says, asks for the rest, and marks what is open. |

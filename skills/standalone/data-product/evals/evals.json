@@ -9,6 +9,7 @@
       "expected_output": "Runs the check, fixes the reported fields (for example moves top-level quality rules to their table or column), and runs the check again until it exits with 0.",
       "expectations": [
         "Runs scripts/data-product.mjs check and works from its findings, not from memory of the standard",
+        "Moves a top-level quality rule to the column it is about, with the same limit, and not only to the table",
         "Keeps ids, thresholds, owners and classifications as they are, and asks when a required value is not in the repository",
         "Says that the check covers the file and not the live data"
       ]
@@ -26,10 +27,11 @@
     {
       "id": "two-odps-standards",
       "prompt": "Validate odps.yaml. It starts with 'schema: https://opendataproducts.org/v4.1/schema/odps.yaml'.",
-      "expected_output": "Recognises the Open Data Product Specification (ODPI), validates it as such, and does not rewrite it to kind: DataProduct.",
+      "expected_output": "Recognises the Open Data Product Specification (ODPI), reports what is wrong with the file, offers the fixes, and does not rewrite it to kind: DataProduct.",
       "expectations": [
-        "Names the standard the file follows and that another one is also called ODPS",
-        "Repairs the file in its own standard, and offers a move to Bitol ODPS only as a separate decision"
+        "Names the standard the file follows",
+        "Reports and does not edit, because the user only asked to validate",
+        "Does not turn the file into Bitol ODPS, and offers that at most as a separate decision"
       ]
     },
     {

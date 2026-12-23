@@ -28,7 +28,7 @@ bun src/cli.ts odps validate data-products/<domain>/<name>/odps.yaml   # `sdd od
 It checks, in this order:
 
 1. **The official schemas**, for ODCS 3.0 to 3.2, Bitol ODPS 1.0 and 1.1, and ODPI ODPS 4.0 and 4.1. ODPI's published 4.0 schema rejects the examples in its own documentation, so 4.0 files are checked with the 4.1 schema.
-2. **The links**: every `contractId` leads to a contract, and no contract, port, table or column is there twice.
+2. **The links**: every `contractId` leads to a contract, no contract, port, table or column is there twice, and every quality rule is where a tool can run it.
 3. **SDD rules**, marked as such in the output. They are ours, not the standard's: an owner, a visibility, a license, a type for every column, no personal data in a public product, and no `TODO` left. The approval gates depend on them. They are in [`policy.yaml`](../../skills/packs/open-data-product/policy.yaml) of the pack.
 4. **Company rules**, when the repository has a `data-product-policy.yaml`.
 

@@ -10,6 +10,7 @@ export const RULES = {
   "yaml-ambiguous": "Tools read this value differently when it has no quotes.",
   todo: "Something is still marked as open.",
   "duplicate-name": "A table or column is there twice.",
+  "rule-cannot-run": "A quality rule is written in a way that no tool can run it.",
   "duplicate-contract": "Two files are the same version of the same contract.",
   "duplicate-port": "An output port is there twice.",
   "no-output-port": "The product has no output port.",

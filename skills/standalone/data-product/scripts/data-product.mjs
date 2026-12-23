@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 797b3164746bd6943a49b898bc510714130ebb893daba61cb3fe878fbce9f0d8
-// body-sha256: a9e849a360a226f3b6bed5255d9eefe3b4771c5ab71ffe39d46c0488697ea2bc
+// source-sha256: 4538e21ed9f5657fffda7eac7fb19df71856e39a5c5b018bd4b45ef3d433f53b
+// body-sha256: 53d9b79145b1969e657ffdf2bf374c19e99570a8ef0ae5866f03da51e0084b7f
 // bun-version: 1.3.14
 // src/data-product/command.ts
 import fs4 from "node:fs";
@@ -13032,7 +13032,8 @@ class Checker {
     for (const issue of recognised.validator?.validate(doc) ?? []) {
       const plain = yaml.plainText(issue.path);
       const needsQuotes = plain && issue.expected?.split("|").includes("string");
-      const hint = recognised.standard === "odcs" ? odcsHint(formatPath(issue.path)) : "";
+      const noStatus = issue.path.length === 0 && issue.message === "'status' is missing" && recognised.standard !== "odps-odpi";
+      const hint = noStatus ? ". It is proposed, draft, active, deprecated or retired" : recognised.standard === "odcs" ? odcsHint(formatPath(issue.path)) : "";
       const message = needsQuotes ? `must be text, but ${plain} without quotes is not. Write "${plain}"` : issue.message + hint;
       this.add(issue.level, issue.level === "error" ? "schema" : "format", loaded, issue.path, message);
     }
@@ -13040,8 +13041,24 @@ class Checker {
       this.add("warning", "yaml-ambiguous", loaded, at, `Some tools read ${text} without quotes as ${readAs}. Put it in quotes.`);
     }
     this.documents.push(loaded);
-    if (!product)
+    if (!product) {
       this.checkNames(loaded);
+      this.checkQualityRules(loaded);
+    }
+  }
+  checkQualityRules(source) {
+    const check = (holder, level) => {
+      for (const { raw, index } of entriesOf(holder.raw.quality)) {
+        const problem = whyRuleCannotRun(raw, level);
+        if (problem)
+          this.add("warning", "rule-cannot-run", source, [...holder.path, "quality", index], `No tool can run this rule: ${problem}`);
+      }
+    };
+    for (const table of readTables(source.doc)) {
+      check(table, "table");
+      for (const column of table.columns)
+        check(column, "column");
+    }
   }
   checkNames(source) {
     const tables = readTables(source.doc);
@@ -13121,9 +13138,31 @@ class Checker {
     }
   }
 }
+function whyRuleCannotRun(rule, level) {
+  const args = asObject(rule.arguments);
+  if (rule.type === "sql") {
+    const wantsColumn = /\{(?:property|column|field)\}/.exec(String(rule.query ?? ""))?.[0];
+    return level === "table" && wantsColumn ? `${wantsColumn} is the column that a rule belongs to, and this one is on a table. Move it to its column, or name the column in the query.` : undefined;
+  }
+  if (rule.type !== undefined && rule.type !== "library")
+    return;
+  const metric = String(rule.metric ?? "");
+  if (level === "column" && metric === "rowCount")
+    return "rowCount counts the rows of a table. Move it to the table.";
+  if (level === "table" && ["nullValues", "missingValues", "invalidValues"].includes(metric)) {
+    const column = typeof args.property === "string" ? `the column '${args.property}'` : "its column";
+    return `${metric} counts values of one column. Move it to ${column} (properties[].quality).`;
+  }
+  if (level === "table" && metric === "duplicateValues" && !Array.isArray(args.properties)) {
+    return "duplicateValues on a table needs the columns in arguments.properties. For one column, move it there.";
+  }
+  if (metric === "invalidValues" && args.validValues === undefined && args.pattern === undefined)
+    return "invalidValues needs validValues or a pattern in its arguments.";
+  return;
+}
 function odcsHint(at) {
   if (at === "quality")
-    return ". Rules belong to a table (schema[].quality) or a column (schema[].properties[].quality)";
+    return ". Move each rule to the column it is about (schema[].properties[].quality), such as the one in arguments.property, or to its table (schema[].quality)";
   if (/\.quality\[\d+\]\.must\w+$/.test(at))
     return ". The rule compares nothing: it needs a 'metric', or 'type: sql' with a 'query'";
   if (/^servers\[\d+\]\.type$/.test(at))
@@ -14084,6 +14123,7 @@ var RULES = {
   "yaml-ambiguous": "Tools read this value differently when it has no quotes.",
   todo: "Something is still marked as open.",
   "duplicate-name": "A table or column is there twice.",
+  "rule-cannot-run": "A quality rule is written in a way that no tool can run it.",
   "duplicate-contract": "Two files are the same version of the same contract.",
   "duplicate-port": "An output port is there twice.",
   "no-output-port": "The product has no output port.",
