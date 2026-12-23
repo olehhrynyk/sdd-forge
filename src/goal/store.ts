@@ -18,6 +18,7 @@ import type {
   GoalGroupEngine,
   GoalGroupRecord,
   GoalGroupStatus,
+  GoalIntegrationIntent,
   GoalRefreshIntent,
   GoalRunRecord,
   GoalStatus,
@@ -30,7 +31,7 @@ import type {
 } from "./types.ts";
 
 /** Kept in `PRAGMA user_version`. */
-export const GOAL_DB_VERSION = 5;
+export const GOAL_DB_VERSION = 6;
 /** The group of everything a goal without an execution plan does. */
 export const DEFAULT_GROUP_ID = "default";
 export const PLAN_GATE_ID = "gate_plan";
@@ -70,6 +71,10 @@ const isText = (value: unknown): boolean => typeof value === "string";
 export const refreshIntentToJson = (intent: GoalRefreshIntent): string => canonicalJson(intent);
 export const refreshIntentOf = (run: Pick<GoalRunRecord, "refreshIntentJson">): GoalRefreshIntent | null =>
   readIntent<GoalRefreshIntent>(run.refreshIntentJson, "started base refresh", { oldHeadSha: isText, targetBaseSha: isText, expectedMergeTreeSha: isText, createdAt: isText });
+
+export const integrationIntentToJson = (intent: GoalIntegrationIntent): string => canonicalJson(intent);
+export const integrationIntentOf = (group: Pick<GoalGroupRecord, "integrationIntentJson">): GoalIntegrationIntent | null =>
+  readIntent<GoalIntegrationIntent>(group.integrationIntentJson, "started integration of a group", { oldHeadSha: isText, groupHeadSha: isText, expectedTreeSha: isText, createdAt: isText });
 
 export const activeRepairToJson = (repair: GoalActiveRepair): string => canonicalJson(repair);
 export const activeRepairOf = (run: Pick<GoalRunRecord, "activeRepairJson">): GoalActiveRepair | null =>
@@ -114,6 +119,39 @@ export interface SettledFindingInput {
   /** Kept with a provisional finding only. */
   category?: string | null;
 }
+
+/** What a call that is about to start is written down with. */
+export interface EffectIntent {
+  effectId: string;
+  runId: string;
+  planRevision: number;
+  groupId: string;
+  /** Left out by goals without groups: all their money goes to the initiative of the run. */
+  initiativeId?: string | null;
+  stepId: string;
+  attempt: number;
+  inputDigest: string;
+  effectClass: EffectClass;
+  metadata?: Record<string, unknown>;
+}
+
+export interface EffectBudget {
+  /** The limit of the whole run. Null: there is none. */
+  limitUsd: number | null;
+  /** How many groups are being built now, this one included. They share what is left. */
+  activeLanes: number;
+  /** With less the call does not start. */
+  minUsd: number;
+  wantUsd: number;
+}
+
+/**
+ * `wait`: there is enough, but calls that run now may still need it. When one of them ends, ask again.
+ * `exceeded`: there is not enough, whatever they leave over.
+ */
+export type EffectReservation =
+  | { kind: "granted"; effectId: string; usd: number }
+  | { kind: "wait" | "exceeded"; settledUsd: number; pendingUsd: number };
 
 /** Which provisional findings of a run. What is left out matches all. */
 export interface ProvisionalFindingFilter {
@@ -249,6 +287,10 @@ export class GoalStore {
         if (from < 3) this.upgradeToVersion3();
         if (from < 4) this.upgradeToVersion4();
         if (from < 5) this.addColumns("plan_approvals", { binding_json: "TEXT" });
+        if (from < 6) {
+          this.addColumns("goal_groups", { worktree_dir: "TEXT", branch_name: "TEXT", integrated_sha: "TEXT", integration_intent_json: "TEXT" });
+          this.addColumns("goal_runs", { max_parallel_groups: "INTEGER" });
+        }
         this.db.exec(`PRAGMA user_version = ${GOAL_DB_VERSION};`);
       })
       .immediate();
@@ -615,6 +657,7 @@ export class GoalStore {
       hasEverHadPlan: Number(row.has_ever_had_plan) === 1,
       postMergeTreeSha: textOrNull(row.post_merge_tree_sha),
       supersededPrIdsJson: textOrNull(row.superseded_pr_ids_json),
+      maxParallelGroups: numberOrNull(row.max_parallel_groups),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -647,6 +690,7 @@ export class GoalStore {
       hasEverHadPlan: Boolean(stored?.hasEverHadPlan || input.hasEverHadPlan || input.executionPlanSha),
       postMergeTreeSha: keep("postMergeTreeSha") ?? null,
       supersededPrIdsJson: keep("supersededPrIdsJson") ?? null,
+      maxParallelGroups: keep("maxParallelGroups") ?? null,
     } satisfies GoalRunRecord;
     this.db
       .query(`
@@ -658,8 +702,8 @@ export class GoalStore {
           execution_plan_sha, delivery_mode, delivery_phase, pr_provider, pr_repo,
           pr_id, pr_url, pr_head_sha, merged_sha, explicit_budget_cap_usd, pr_remote,
           refresh_intent_json, active_repair_json, has_ever_had_plan, post_merge_tree_sha,
-          superseded_pr_ids_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          superseded_pr_ids_json, max_parallel_groups, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(goal_id) DO UPDATE SET
           run_id = excluded.run_id,
           spec_sha = excluded.spec_sha,
@@ -696,6 +740,7 @@ export class GoalStore {
           has_ever_had_plan = excluded.has_ever_had_plan,
           post_merge_tree_sha = excluded.post_merge_tree_sha,
           superseded_pr_ids_json = excluded.superseded_pr_ids_json,
+          max_parallel_groups = excluded.max_parallel_groups,
           updated_at = excluded.updated_at
       `)
       .run(
@@ -735,35 +780,70 @@ export class GoalStore {
         run.hasEverHadPlan ? 1 : 0,
         run.postMergeTreeSha,
         run.supersededPrIdsJson,
+        run.maxParallelGroups,
         run.createdAt,
         updatedAt,
       );
     return { ...run, updatedAt };
   }
 
-  recordEffectIntent(input: {
-    effectId: string;
-    runId: string;
-    planRevision: number;
-    groupId: string;
-    /** Left out by goals without groups: all their money goes to the initiative of the run. */
-    initiativeId?: string | null;
-    stepId: string;
-    attempt: number;
-    inputDigest: string;
-    effectClass: EffectClass;
-    reservedUsd?: number;
-    metadata?: Record<string, unknown>;
-  }): EffectRecord {
-    const existing = this.getEffect(input.effectId);
-    if (existing) return existing;
+  recordEffectIntent(input: EffectIntent & { reservedUsd?: number }): EffectRecord {
+    return this.getEffect(input.effectId) ?? this.insertEffect(input);
+  }
+
+  /**
+   * Sets money aside for a call and writes the call down, both or neither, so calls that ask at the same time never get the
+   * same dollar. A lane gets no more than its share while others are at work. When nobody else has money set aside, a call
+   * that needs more than its share gets it all the same: otherwise it would wait for nothing.
+   */
+  reserveEffect(intent: EffectIntent, budget: EffectBudget): EffectReservation {
+    const { limitUsd, minUsd, wantUsd } = budget;
+    return this.transaction((): EffectReservation => {
+      const grant = (usd: number): EffectReservation => {
+        this.insertEffect({ ...intent, reservedUsd: usd });
+        return { kind: "granted", effectId: intent.effectId, usd };
+      };
+      if (limitUsd === null) return grant(wantUsd);
+
+      const settledUsd = this.settledSpendUsd(intent.runId);
+      const pending = this.db
+        .query(`
+          SELECT COALESCE(SUM(reserved_usd), 0) AS total,
+                 COALESCE(SUM(CASE WHEN group_id = ? AND initiative_id IS ? THEN reserved_usd ELSE 0 END), 0) AS lane
+          FROM effects
+          WHERE run_id = ? AND status = 'pending'
+        `)
+        .get(intent.groupId, this.initiativeOf(intent), intent.runId) as { total: number; lane: number };
+      const pendingUsd = roundUsd(pending.total);
+      const refused = (kind: "wait" | "exceeded"): EffectReservation => ({ kind, settledUsd, pendingUsd });
+
+      const settledLeft = roundUsd(limitUsd - settledUsd);
+      if (!(settledLeft > 0) || settledLeft < minUsd) return refused("exceeded");
+      const lanes = Number(budget.activeLanes) >= 1 ? Math.floor(Number(budget.activeLanes)) : 1;
+      const globalFree = Math.max(0, roundUsd(settledLeft - pendingUsd));
+      const laneShare = Math.max(0, settledLeft / lanes - pending.lane);
+      const alone = pendingUsd === 0;
+      const capped = alone ? Math.min(wantUsd, laneShare >= minUsd ? laneShare : globalFree) : Math.min(wantUsd, laneShare, globalFree);
+      if (!alone && capped < minUsd) return refused("wait");
+      if (capped === wantUsd) return grant(wantUsd);
+      // Tools count in cents. Rounded up it would go over the limit, and 0 is no limit to them
+      const usd = Math.floor(capped * 100 + 1e-6) / 100;
+      return usd > 0 ? grant(usd) : refused(alone ? "exceeded" : "wait");
+    });
+  }
+
+  private initiativeOf(input: Pick<EffectIntent, "runId" | "groupId" | "initiativeId">): string | null {
+    return input.initiativeId ?? (input.groupId === DEFAULT_GROUP_ID ? this.runColumn(input.runId, "initiative_id") : null);
+  }
+
+  private insertEffect(input: EffectIntent & { reservedUsd?: number }): EffectRecord {
     const ts = this.now().toISOString();
     const rec: EffectRecord = {
       effectId: input.effectId,
       runId: input.runId,
       planRevision: input.planRevision,
       groupId: input.groupId,
-      initiativeId: input.initiativeId ?? (input.groupId === DEFAULT_GROUP_ID ? this.runColumn(input.runId, "initiative_id") : null),
+      initiativeId: this.initiativeOf(input),
       stepId: input.stepId,
       attempt: input.attempt,
       inputDigest: input.inputDigest,
@@ -810,13 +890,6 @@ export class GoalStore {
   private runColumn(runId: string, column: "goal_id" | "initiative_id" | "base_sha"): string | null {
     const row = this.db.query(`SELECT ${column} AS value FROM goal_runs WHERE run_id = ?`).get(runId) as { value: string } | null;
     return row?.value ?? null;
-  }
-
-  /** A retry may get more or less money than the first try. What a crash charges has to follow. */
-  setEffectReservation(effectId: string, reservedUsd: number): void {
-    this.db
-      .query("UPDATE effects SET reserved_usd = ?, updated_at = ? WHERE effect_id = ? AND status = 'pending'")
-      .run(reservedUsd, this.now().toISOString(), effectId);
   }
 
   attachEffectPid(effectId: string, pid: number, processStartTime?: string | null): void {
@@ -883,6 +956,14 @@ export class GoalStore {
     return roundUsd(row?.total ?? 0);
   }
 
+  /** What the calls of a run that are over were charged, interrupted ones included. What running calls may still cost is not in it. */
+  settledSpendUsd(runId: string): number {
+    const row = this.db
+      .query("SELECT COALESCE(SUM(settled_usd), 0) AS total FROM effects WHERE run_id = ? AND status != 'pending'")
+      .get(runId) as { total: number };
+    return roundUsd(row.total);
+  }
+
   /** What an initiative's finished calls cost. Those are the calls that its own spend ledger knows about as well. */
   nonAbandonedSettledSpendForInitiative(runId: string, initiativeId: string): number {
     const row = this.db
@@ -904,6 +985,19 @@ export class GoalStore {
   computeRemainingLimitForInitiative(runId: string, initiativeId: string, limitUsd: number | null): number | null {
     if (limitUsd === null) return null;
     return roundUsd(limitUsd - (this.totalCommittedSpendUsd(runId) - this.nonAbandonedSettledSpendForInitiative(runId, initiativeId)));
+  }
+
+  /**
+   * The limit to give an initiative while others are built next to it: the limit without what the calls of the others that
+   * are over cost. What their running calls have set aside is not subtracted, because most of it comes back and this limit
+   * is not worked out again. `reserveEffect` keeps the run within its limit at every moment. Null: the run has no limit.
+   */
+  computeSettledLimitForInitiative(runId: string, initiativeId: string, limitUsd: number | null): number | null {
+    if (limitUsd === null) return null;
+    const others = this.db
+      .query("SELECT COALESCE(SUM(settled_usd), 0) AS total FROM effects WHERE run_id = ? AND status != 'pending' AND initiative_id IS NOT ?")
+      .get(runId, initiativeId) as { total: number };
+    return roundUsd(limitUsd - others.total);
   }
 
   private mapEffect(row: Record<string, unknown>): EffectRecord {
@@ -1303,18 +1397,30 @@ export class GoalStore {
     };
   }
 
-  /** Artifact digests that are left out keep their value while the group's hash and head are the same. `null` clears them. */
-  upsertGroup(group: Omit<GoalGroupRecord, "updatedAt">): GoalGroupRecord {
-    const stored = group.artifactDigestsJson === undefined ? this.getGroup(group.runId, group.planRevision, group.groupId) : null;
-    const kept = stored?.groupHash === group.groupHash && stored.headSha === group.headSha ? stored.artifactDigestsJson : null;
-    const artifactDigestsJson = group.artifactDigestsJson ?? kept ?? null;
+  /**
+   * Fields that are optional and left out keep their value, `null` clears them. Artifact digests are kept only while the
+   * group's hash and head are the same: they are about the files at that commit.
+   */
+  upsertGroup(input: Omit<GoalGroupRecord, "updatedAt">): GoalGroupRecord {
+    const stored = this.getGroup(input.runId, input.planRevision, input.groupId);
+    const keep = (field: "artifactDigestsJson" | "worktreeDir" | "branchName" | "integratedSha" | "integrationIntentJson", from = stored) =>
+      (input[field] !== undefined ? input[field] : from?.[field]) ?? null;
+    const group = {
+      ...input,
+      artifactDigestsJson: keep("artifactDigestsJson", stored?.groupHash === input.groupHash && stored.headSha === input.headSha ? stored : null),
+      worktreeDir: keep("worktreeDir"),
+      branchName: keep("branchName"),
+      integratedSha: keep("integratedSha"),
+      integrationIntentJson: keep("integrationIntentJson"),
+    };
     const updatedAt = this.now().toISOString();
     this.db
       .query(`
         INSERT INTO goal_groups (
           run_id, plan_revision, group_id, group_hash, engine, initiative_id,
-          status, base_sha, head_sha, tree_sha, repairs_used, artifact_digests_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          status, base_sha, head_sha, tree_sha, repairs_used, artifact_digests_json,
+          worktree_dir, branch_name, integrated_sha, integration_intent_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id, plan_revision, group_id) DO UPDATE SET
           group_hash = excluded.group_hash,
           engine = excluded.engine,
@@ -1325,6 +1431,10 @@ export class GoalStore {
           tree_sha = excluded.tree_sha,
           repairs_used = excluded.repairs_used,
           artifact_digests_json = excluded.artifact_digests_json,
+          worktree_dir = excluded.worktree_dir,
+          branch_name = excluded.branch_name,
+          integrated_sha = excluded.integrated_sha,
+          integration_intent_json = excluded.integration_intent_json,
           updated_at = excluded.updated_at
       `)
       .run(
@@ -1339,10 +1449,30 @@ export class GoalStore {
         group.headSha,
         group.treeSha,
         group.repairsUsed,
-        artifactDigestsJson,
+        group.artifactDigestsJson,
+        group.worktreeDir,
+        group.branchName,
+        group.integratedSha,
+        group.integrationIntentJson,
         updatedAt,
       );
-    return { ...group, artifactDigestsJson, updatedAt };
+    return { ...group, updatedAt };
+  }
+
+  /**
+   * The group is finished at `headSha`, on its own branch. Its findings stay provisional: the goal's branch does not have
+   * the code they are about.
+   */
+  markGroupExecuted(group: Omit<GoalGroupRecord, "updatedAt" | "status" | "headSha"> & { headSha: string }): GoalGroupRecord {
+    return this.upsertGroup({ ...group, status: "executed" });
+  }
+
+  /**
+   * The group is part of the goal's branch since `integratedSha`. That, the end of its integration intent and its findings
+   * are saved together. See `completeGroupWithFindings`.
+   */
+  completeIntegratedGroup(group: Omit<GoalGroupRecord, "updatedAt">, integratedSha: string, opts: { planRevision?: number; initiativeId?: string } = {}): GoalGroupRecord {
+    return this.completeGroupWithFindings({ ...group, integratedSha, integrationIntentJson: null }, [], opts);
   }
 
   getGroup(runId: string, planRevision: number, groupId: string): GoalGroupRecord | null {
@@ -1392,6 +1522,10 @@ export class GoalStore {
       treeSha: textOrNull(row.tree_sha),
       repairsUsed: Number(row.repairs_used),
       artifactDigestsJson: textOrNull(row.artifact_digests_json),
+      worktreeDir: textOrNull(row.worktree_dir),
+      branchName: textOrNull(row.branch_name),
+      integratedSha: textOrNull(row.integrated_sha),
+      integrationIntentJson: textOrNull(row.integration_intent_json),
       updatedAt: String(row.updated_at),
     };
   }
@@ -1647,7 +1781,19 @@ export class GoalStore {
     const rows = this.db
       .query("SELECT * FROM settled_findings WHERE run_id = ? ORDER BY id ASC")
       .all(runId) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
+    return rows.map((row) => this.mapSettledFinding(row));
+  }
+
+  /** The same, of these groups only: a group that is built next to others is told what is settled in the code it starts from. */
+  listSettledFindingsForGroups(runId: string, groupIds: Iterable<string>): SettledFindingRecord[] {
+    const rows = this.db
+      .query("SELECT * FROM settled_findings WHERE run_id = ? AND group_id IN (SELECT value FROM json_each(?)) ORDER BY id ASC")
+      .all(runId, JSON.stringify([...groupIds])) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapSettledFinding(row));
+  }
+
+  private mapSettledFinding(row: Record<string, unknown>): SettledFindingRecord {
+    return {
       id: Number(row.id),
       runId: String(row.run_id),
       goalId: String(row.goal_id),
@@ -1656,7 +1802,7 @@ export class GoalStore {
       summary: String(row.summary),
       filePath: textOrNull(row.file_path),
       createdAt: String(row.created_at),
-    }));
+    };
   }
 
   transaction<T>(fn: () => T): T {

@@ -1,14 +1,14 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { notInstalled } from "../factory/problems.ts";
-import type { ResourceGovernor } from "../factory/resource-governor.ts";
+import { notInstalled, RunError } from "../factory/problems.ts";
+import type { ResourceGovernor, ResourceLeaseHandle } from "../factory/resource-governor.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../factory/types.ts";
 import { captureWorktreeTreeSha } from "../factory/worktree.ts";
 import { type LimitOrigin, SpendLimit, SpendLimitReached } from "../spend/limit.ts";
 import { type MeterContext, meterDriver, type MeteredBrief, type SettledAttempt } from "../spend/meter.ts";
 import { canonicalJson, sha256Text } from "./spec.ts";
-import { DEFAULT_GROUP_ID, type GoalStore } from "./store.ts";
+import { DEFAULT_GROUP_ID, type EffectIntent, type GoalStore } from "./store.ts";
 
 export interface GoalMeteredDriverOptions {
   /** The tool itself, without a meter or a limit. */
@@ -31,6 +31,38 @@ export interface GoalMeteredDriverOptions {
   withRetries?: (attempt: WorkerDriver) => WorkerDriver;
   /** Kept with every effect. */
   metadata?: Record<string, unknown>;
+  /** How many heavy slots of this machine may be taken (default: 1). */
+  maxParallel?: number;
+  /** How many groups are being built now, this one included. Each gets its share of what is left (default: 1). */
+  activeLanes?: () => number;
+  /** Once it aborts, no further call starts, also none that waits for its turn. Calls that run are not stopped. */
+  signal?: AbortSignal;
+  /**
+   * Resolves when money that running calls had set aside may be free again. Left out: when a call on the same `store`
+   * ends, and every second to be sure.
+   */
+  onWaitForBudget?: (signal?: AbortSignal) => Promise<void>;
+  /** Called each time a call is over and what it cost is known. */
+  onSettled?: () => void;
+}
+
+/** What an engine hands on to the meter when it builds a group next to others. */
+export type GoalLaneOptions = Pick<GoalMeteredDriverOptions, "maxParallel" | "activeLanes" | "signal" | "onWaitForBudget" | "onSettled">;
+
+/** Set for a worker that has the heavy slot, so that an SDD run inside it does not wait for a slot of its own. */
+const LEASE_ENV = "SDD_HEAVY_LEASE_ID";
+const BUDGET_POLL_MS = 1_000;
+
+/** The calls that have money set aside in this program, and who waits for one of them to end. */
+interface CallsOfStore {
+  running: number;
+  waiting: Set<() => void>;
+}
+const callsByStore = new WeakMap<GoalStore, CallsOfStore>();
+function callsOf(store: GoalStore): CallsOfStore {
+  const calls = callsByStore.get(store) ?? { running: 0, waiting: new Set() };
+  callsByStore.set(store, calls);
+  return calls;
 }
 
 export const goalStepId = (brief: Pick<WorkerBrief, "stage" | "taskId" | "role">): string => `${brief.stage}:${brief.taskId ?? brief.role}`;
@@ -86,20 +118,22 @@ const least = (...limits: Array<number | undefined>): number | undefined => {
 
 /**
  * A driver whose calls all count against the limit of a goal run. From the outside in: a readonly call that was already
- * answered is replayed; the limit lets a call start or throws `SpendLimitReached`; retries, if any; every try is written
- * to the goal's database before it starts, so a crash cannot hide it; the meter says what it cost. A limit that the caller
- * put into the brief stays in force as well.
+ * answered is replayed; the limit lets a call start or throws `SpendLimitReached`; retries, if any; every try first gets
+ * its heavy slot and then its money, which writes it to the goal's database, so a crash can neither hide it nor charge for
+ * a try that was only waiting; the meter says what it cost. A limit that the caller put into the brief stays in force too.
  */
 export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): WorkerDriver {
-  const { driver, store, runId, planRevision, initiativeId, limitUsd, governor } = options;
+  const { driver, store, runId, planRevision, initiativeId, limitUsd, governor, signal } = options;
   const groupId = options.groupId ?? DEFAULT_GROUP_ID;
   const work: MeterContext = { source: "factory", ...options.ledger, initiative: initiativeId };
   const metered = meterDriver(driver, work);
+  const calls = callsOf(store);
 
   /**
    * A fresh one for each call, because other drivers spend from the same run. Its limit is worked out each time it is
-   * asked for: what the database says is left of the run, whoever spends it. This call's own effects are not subtracted;
-   * `SpendLimit` keeps count of them itself.
+   * asked for: what the run has left without the calls that are over, whoever made them. This call's own effects are not
+   * subtracted; `SpendLimit` keeps count of them itself. What running calls have set aside is left to `reserveEffect`,
+   * which can wait for it. Here it would end the run for money that may come back.
    */
   const limitFor = (effectIds: readonly string[]): SpendLimit => {
     if (limitUsd === null) return new SpendLimit(work);
@@ -109,88 +143,139 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
       limit: {
         from: options.limitFrom ?? "--max-cost",
         get usd() {
-          const own = effectIds.map((id) => store.getEffect(id)!);
-          const reserved = own.reduce((sum, e) => sum + (e.status === "pending" ? e.reservedUsd : 0), 0);
-          const settled = own.reduce((sum, e) => sum + (e.status === "pending" ? 0 : e.settledUsd), 0);
-          const forInitiative = store.computeRemainingLimitForInitiative(runId, initiativeId, limitUsd)! + reserved;
+          const own = effectIds.reduce((sum, id) => sum + store.getEffect(id)!.settledUsd, 0);
+          const forInitiative = store.computeSettledLimitForInitiative(runId, initiativeId, limitUsd)!;
           // The same sum from the run's side. It is the lower one when the ledger misses calls that the database has
-          const forRun = limitUsd - store.totalCommittedSpendUsd(runId) + reserved + settled + ledgerUsd;
-          return Math.min(forInitiative, forRun);
+          return Math.min(forInitiative, limitUsd - store.settledSpendUsd(runId) + own + ledgerUsd);
         },
       },
     });
   };
 
-  const leftOfRun = (): number => (limitUsd === null ? Number.POSITIVE_INFINITY : limitUsd - store.totalCommittedSpendUsd(runId));
   const stop = (role: string): SpendLimitReached =>
     new SpendLimitReached(
-      `The goal has used $${store.totalCommittedSpendUsd(runId).toFixed(2)} of its $${(limitUsd ?? 0).toFixed(2)} limit, with what running calls may still cost. Stopped before the next call (${role}). Nothing is lost.`,
+      `The goal has used $${store.settledSpendUsd(runId).toFixed(2)} of its $${(limitUsd ?? 0).toFixed(2)} limit, and what is left is not enough for the next call (${role}). Stopped before it. Nothing is lost.`,
     );
-
-  /**
-   * What one try may use. `SpendLimit` answered before the try waited for its turn, and it also reads the ledger, which can
-   * miss calls. So the database is asked again right before the tool starts: nothing goes over what it says is left.
-   */
-  const withinRun = (maxCostUsd: number | undefined, role: string, attemptId: string): number | undefined => {
-    const own = store.getEffect(attemptId);
-    const leftUsd = leftOfRun() + (own?.status === "pending" ? own.reservedUsd : 0);
-    if (!(leftUsd > 0)) throw stop(role);
-    if (maxCostUsd === undefined || maxCostUsd <= leftUsd) return maxCostUsd;
-    const cents = Math.floor(leftUsd * 100 + 1e-6) / 100; // Tools count in cents, and 0 is no limit to them
-    if (cents < 0.01) throw stop(role);
-    return cents;
+  const stopWhenAborted = (role: string): void => {
+    if (signal?.aborted) throw new RunError("run-interrupted", `The goal was stopped before the next call (${role}). It cost nothing.`);
   };
 
-  /** Writes one try to the database, before it starts and when it is over. `asked` is the brief as the caller gave it. */
-  const journaled = (inputDigest: string, effectIds: string[], asked: MeteredBrief): WorkerDriver => ({
+  /** Ends when a running call may have given money back, or when the goal is stopped. */
+  const waitForBudget = async (): Promise<void> => {
+    let wake = () => {};
+    const woken = new Promise<void>((resolve) => (wake = resolve));
+    signal?.addEventListener("abort", wake, { once: true });
+    calls.waiting.add(wake);
+    const poll = options.onWaitForBudget ? undefined : setTimeout(wake, BUDGET_POLL_MS);
+    try {
+      await (options.onWaitForBudget ? Promise.race([options.onWaitForBudget(signal), woken]) : woken);
+      // An answer that is always ready must not keep the running calls from ending
+      await Bun.sleep(0);
+    } finally {
+      clearTimeout(poll);
+      calls.waiting.delete(wake);
+      signal?.removeEventListener("abort", wake);
+    }
+  };
+
+  interface Admitted {
+    lease?: ResourceLeaseHandle;
+    maxCostUsd?: number;
+  }
+
+  /**
+   * The slot first, then the money: a try that waits for its slot holds back no money, and one that waits for money holds
+   * no slot that a running group needs. `asked` is the brief as the caller gave it.
+   */
+  const admit = async (limit: SpendLimit, nextIntent: () => EffectIntent, brief: MeteredBrief, asked: MeteredBrief): Promise<Admitted> => {
+    const { role, stage } = brief;
+    const shares = Math.max(1, brief.sharesLimitWith ?? 1);
+    for (;;) {
+      stopWhenAborted(role);
+      const lease =
+        governor && brief.accessMode !== "readonly"
+          ? await governor.acquireHeavySlot({ targetDir: brief.cwd, owner: `${initiativeId}:${role}:${brief.taskId ?? stage}`, runId, groupId, maxParallel: options.maxParallel, signal })
+          : undefined;
+      let granted = false;
+      try {
+        stopWhenAborted(role);
+        // Up to the return nothing else runs, so calls side by side see each other's reservation
+        const askedUsd = asked.onAttemptStart ? asked.onAttemptStart() : asked.maxCostUsd;
+        const maxCostUsd = least(brief.onAttemptStart?.(), askedUsd);
+        const priceUsd = limitUsd === null ? 0 : limit.expensive({ role, stage, driver: driver.id, model: brief.model, effort: brief.effort });
+        // The limit does not see what other calls have set aside, so what this one leaves for the ones after it is worked out here
+        const shareUsd = limitUsd === null || shares === 1 ? undefined : Math.max(Math.floor(((limitUsd - store.totalCommittedSpendUsd(runId)) / shares) * 100) / 100, Math.ceil(priceUsd * 100) / 100);
+        const reservation = store.reserveEffect(nextIntent(), {
+          limitUsd,
+          activeLanes: options.activeLanes?.() ?? 1,
+          minUsd: Math.min(priceUsd, maxCostUsd ?? 0),
+          wantUsd: maxCostUsd === undefined ? 0 : least(maxCostUsd, shareUsd)!,
+        });
+        if (reservation.kind === "granted") {
+          granted = true;
+          calls.running++;
+          return { lease, maxCostUsd: maxCostUsd === undefined ? undefined : reservation.usd };
+        }
+        // Without anyone who could give money back, waiting would never end
+        const canWait = calls.running > 0 || (options.activeLanes?.() ?? 1) > 1 || options.onWaitForBudget !== undefined;
+        if (reservation.kind === "exceeded" || !canWait) throw stop(role);
+      } catch (err) {
+        if (!granted && err instanceof SpendLimitReached) {
+          const { effectId } = store.recordEffectIntent(nextIntent());
+          store.settleEffect(effectId, "failed", 0, { error: err.message, neverStarted: true });
+        }
+        throw err;
+      } finally {
+        if (!granted) lease?.release();
+      }
+      await waitForBudget();
+    }
+  };
+
+  /** Writes one try to the database, before it starts and when it is over. */
+  const journaled = (limit: SpendLimit, inputDigest: string, effectIds: string[], asked: MeteredBrief): WorkerDriver => ({
     id: driver.id,
     dispatch: async (brief: MeteredBrief) => {
-      // Up to the first `await` nothing else runs, so calls side by side see each other's reservation
       const stepId = goalStepId(brief);
       const attemptId = brief.attemptId && !store.getEffect(brief.attemptId) ? brief.attemptId : crypto.randomUUID();
-      const earlier = store.listEffects(runId).filter((e) => e.planRevision === planRevision && e.groupId === groupId && e.stepId === stepId);
-      store.recordEffectIntent({
+      const nextIntent = (): EffectIntent => ({
         effectId: attemptId,
         runId,
         planRevision,
         groupId,
         initiativeId,
         stepId,
-        attempt: earlier.length + 1,
+        // Counted when the call may start: others can have started while it waited
+        attempt: store.listEffects(runId).filter((e) => e.planRevision === planRevision && e.groupId === groupId && e.stepId === stepId).length + 1,
         inputDigest,
         effectClass: "paid_llm",
-        reservedUsd: Math.min(brief.maxCostUsd ?? 0, Math.max(0, leftOfRun())),
         metadata: { ...options.metadata, driver: driver.id, role: brief.role, model: brief.model },
       });
+      const { lease, maxCostUsd } = await admit(limit, nextIntent, brief, asked);
       effectIds.push(attemptId);
 
-      let started = false;
       let costUsd: number | undefined;
-      let lease: { release: () => void } | undefined;
       const watched: MeteredBrief = {
         ...brief,
         effectId: brief.effectId ?? attemptId,
         attemptId,
-        onAttemptStart: () => {
-          const askedUsd = asked.onAttemptStart ? asked.onAttemptStart() : asked.maxCostUsd;
-          const maxCostUsd = withinRun(least(brief.onAttemptStart?.(), askedUsd), brief.role, attemptId);
-          if (maxCostUsd !== undefined) store.setEffectReservation(attemptId, maxCostUsd);
-          started = true;
-          return maxCostUsd;
-        },
+        maxCostUsd,
+        onAttemptStart: undefined, // It was asked when the money was set aside
+        ...(lease ? { extraEnv: { ...brief.extraEnv, [LEASE_ENV]: lease.leaseId } } : {}),
         onAttemptSettled: (attempt: SettledAttempt) => {
           costUsd = attempt.costUsd;
           brief.onAttemptSettled?.(attempt);
         },
         onSpawn: (pid) => {
-          store.attachEffectPid(attemptId, pid);
+          try {
+            lease?.attachWorker?.(pid);
+          } finally {
+            store.attachEffectPid(attemptId, pid);
+          }
           brief.onSpawn?.(pid);
         },
       };
       try {
-        if (governor && brief.accessMode !== "readonly") {
-          lease = await governor.acquireHeavySlot({ targetDir: brief.cwd, owner: `${initiativeId}:${brief.role}:${brief.taskId ?? brief.stage}` });
-        }
         const result = await metered.dispatch(watched);
         store.settleEffect(attemptId, result.ok ? "completed" : "failed", costUsd ?? result.usage?.costUsd ?? 0, {
           durationMs: result.durationMs,
@@ -199,15 +284,19 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
         });
         return result;
       } catch (err) {
-        // Free when the limit refused it, when there was no slot for it, or when its program is not installed
-        const free = !started || notInstalled(err, brief) !== null;
-        store.settleEffect(attemptId, "failed", costUsd ?? (free ? 0 : (store.getEffect(attemptId)?.reservedUsd ?? 0)), {
+        // Free when its program is not installed
+        store.settleEffect(attemptId, "failed", costUsd ?? (notInstalled(err, brief) ? 0 : (store.getEffect(attemptId)?.reservedUsd ?? 0)), {
           error: err instanceof Error ? err.message : String(err),
-          ...(started ? {} : { neverStarted: true }),
         });
         throw err;
       } finally {
-        lease?.release();
+        calls.running--;
+        try {
+          lease?.release();
+        } finally {
+          for (const wake of calls.waiting) wake();
+          options.onSettled?.();
+        }
       }
     },
   });
@@ -215,16 +304,18 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
   return {
     id: driver.id,
     dispatch: async (brief: WorkerBrief) => {
+      stopWhenAborted(brief.role);
       const readonly = brief.accessMode === "readonly";
       const inputDigest = readonly ? readonlyCallDigest(brief, driver.id) : editCallDigest(brief, driver.id);
       if (readonly) {
         const cached = store.findCompletedEffect(runId, planRevision, goalStepId(brief), inputDigest, groupId)?.metadata.cachedResult as WorkerResult | undefined;
         if (typeof cached?.ok === "boolean") return withoutUsage(cached);
       }
-      if (!(leftOfRun() > 0)) throw stop(brief.role);
+      if (limitUsd !== null && !(limitUsd - store.settledSpendUsd(runId) > 0)) throw stop(brief.role);
       const effectIds: string[] = [];
-      const attempt = journaled(inputDigest, effectIds, brief);
-      return limitFor(effectIds).guard(options.withRetries?.(attempt) ?? attempt).dispatch(brief);
+      const limit = limitFor(effectIds);
+      const attempt = journaled(limit, inputDigest, effectIds, brief);
+      return limit.guard(options.withRetries?.(attempt) ?? attempt).dispatch(brief);
     },
   };
 }

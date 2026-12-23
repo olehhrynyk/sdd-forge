@@ -49,6 +49,8 @@ export interface WorkerBrief {
   onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void;
   /** Optional callback invoked immediately after worker subprocess spawn with its PID */
   onSpawn?: (pid: number) => void;
+  /** More environment variables for the worker process. They never replace the ones that say who it is. */
+  extraEnv?: Record<string, string>;
   /** Tool permission level: "edit" (full read/write/bash), "verify" (read + bash, no source edits), "readonly" (read/grep/glob only) */
   accessMode?: "edit" | "verify" | "readonly";
   /** Opt-in read-only web search permission (orthogonal to accessMode; used strictly by Flow 1 Advocate with --web, IMP-008) */
