@@ -5,6 +5,7 @@ import path from "node:path";
 import { acquireConcurrencySlot, resolveRepoStateDir, resolveWorktreesDir, withFileLockSync } from "./factory/concurrency.ts";
 import { GIT_AUTHOR_FLAGS } from "./factory/vcs/index.ts";
 import { folderOfBranch } from "./factory/worktree.ts";
+import { runCommand } from "./run-command.ts";
 import { scanStagedSecrets } from "./secret-scanner.ts";
 
 /**
@@ -22,7 +23,7 @@ const WORKTREE_FOLDER = "sdd-evolve-";
 const LOCK_TTL_MS = 6 * 60 * 60_000;
 
 export function git(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
-  const proc = Bun.spawnSync(["git", "-c", "core.quotepath=off", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const proc = runCommand(["git", "-c", "core.quotepath=off", ...args], { cwd });
   return { ok: proc.exitCode === 0, stdout: proc.stdout.toString().trim(), stderr: proc.stderr.toString().trim() };
 }
 

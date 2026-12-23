@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { runCommand } from "./run-command.ts";
 import type { FactoryDriverId } from "./types.ts";
 
 /** What onboarding can tell about an existing repository from its files, so that defaults fit it. */
@@ -54,7 +55,7 @@ export function detectDataSignals(dir: string): string[] {
 
 /** The branch changes go to: what the remote calls its default, or the branch checked out now. */
 export function detectBaseBranch(dir: string): string {
-  const git = (...args: string[]) => Bun.spawnSync(["git", ...args], { cwd: dir, stdout: "pipe", stderr: "ignore" }).stdout.toString().trim();
+  const git = (...args: string[]) => runCommand(["git", ...args], { cwd: dir }).stdout.toString().trim();
   if (!fs.existsSync(dir)) return "main";
   return git("symbolic-ref", "--short", "refs/remotes/origin/HEAD").replace(/^origin\//, "") || git("branch", "--show-current") || "main";
 }

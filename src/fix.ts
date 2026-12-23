@@ -6,6 +6,7 @@ import { listHeldProjectFiles } from "./factory/user-changes.ts";
 import { listInitiatives, newContext, normalizeInitiativeId, readYamlFile, resolveContextRelPath, titleWithTicket } from "./loader.ts";
 import { listGeneratedPaths } from "./managed-files.ts";
 import { detectBaseBranch } from "./repo-detect.ts";
+import { runCommand } from "./run-command.ts";
 import type { LoadedProject, SddConfig, SddContext } from "./types.ts";
 
 /**
@@ -18,7 +19,7 @@ const FIX_LIMITS = { max_files: 8, max_lines: 300 };
 const MAX_DIFF_CHARS = 60_000;
 
 const git = (args: string[], cwd: string) => {
-  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const proc = runCommand(["git", ...args], { cwd });
   return { ok: proc.exitCode === 0, stdout: proc.stdout.toString() };
 };
 

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { getModelPricing, sumTokenUsages } from "../cost-tracker.ts";
 import { computeInputsFingerprint, diffInputsFiles } from "../inputs-manifest.ts";
+import { runCommand } from "../run-command.ts";
 import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { sliceSpecForTask } from "../spec-slicer.ts";
 import type { AutonomyRung, LoadedProject, SddContext, SddTask } from "../types.ts";
@@ -196,7 +197,7 @@ function readFileSafe(fullPath: string): string {
 
 function runGit(args: string[], cwd: string): { ok: boolean; stdout: string } {
   try {
-    const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+    const proc = runCommand(["git", ...args], { cwd });
     return {
       ok: proc.exitCode === 0,
       stdout: new TextDecoder().decode(proc.stdout).trim(),

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { runCommand } from "../run-command.ts";
 import type { WorkerBrief, WorkerResult } from "./types.ts";
 
 export interface FileLockPayload {
@@ -59,18 +60,10 @@ export interface BackpressureOptions {
   onEvent?: (msg: string) => void;
 }
 
-/**
- * What `git rev-parse <option>` prints, or "" when Git refuses, for example outside a repository. On a busy machine Bun
- * 1.3.14 now and then loses the output of a command that worked (4 of 19,000 calls). For an option that always prints
- * something, an empty answer means that, so it is asked again.
- */
+/** What `git rev-parse <option>` prints, or "" when Git refuses, for example outside a repository. */
 export function gitRevParse(option: "--show-toplevel" | "--git-common-dir", cwd: string): string {
-  for (let attempt = 1; ; attempt++) {
-    const proc = Bun.spawnSync(["git", "rev-parse", option], { cwd, stdout: "pipe", stderr: "ignore" });
-    if (proc.exitCode !== 0) return "";
-    const answer = proc.stdout.toString().trim();
-    if (answer || attempt === 5) return answer;
-  }
+  const proc = runCommand(["git", "rev-parse", option], { cwd });
+  return proc.exitCode === 0 ? proc.stdout.toString().trim() : "";
 }
 
 /**

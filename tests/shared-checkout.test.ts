@@ -90,6 +90,16 @@ describe("The write guard in a shared checkout", () => {
     }
   });
 
+  test("asks Git again when an answer got lost, instead of letting the edit through", () => {
+    const dir = makeRepo();
+    const preload = path.join(tempDir(), "lose-every-other-answer.ts");
+    fs.writeFileSync(preload, `const run = Bun.spawnSync; let calls = 0;
+Bun.spawnSync = (...args) => { const proc = run(...args); return calls++ % 2 === 0 ? { ...proc, exitCode: proc.exitCode, stdout: Buffer.from("") } : proc; };`);
+    const env = { BUN_OPTIONS: `--preload ${preload}` };
+    expect(edit(dir, "src/a.ts", { env }).blocked).toBe(true);
+    expect(edit(dir, "local/notes.md", { env })).toEqual({ blocked: false, message: "" });
+  });
+
   test("does not stand in the way of the Factory, CI, cloud sessions, or a person who allows it", () => {
     const dir = makeRepo();
     for (const name of Object.keys(NOT_IN_CI)) expect({ name, ...edit(dir, "docs/a.md", { env: { [name]: "1" } }) }).toMatchObject({ name, blocked: false });

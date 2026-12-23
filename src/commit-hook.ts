@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import { runCommand } from "./run-command.ts";
 import { ALLOW_MAIN_ENV, protectedBranches } from "./shared-checkout.ts";
 
 /** What git prints, or nothing when it fails. */
 function git(args: string[], cwd: string): string {
-  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "ignore" });
+  const proc = runCommand(["git", ...args], { cwd });
   return proc.exitCode === 0 ? proc.stdout.toString().trim() : "";
 }
 

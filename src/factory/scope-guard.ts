@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { runCommand } from "../run-command.ts";
 import { scanContentForSecrets } from "../secret-scanner.ts";
 import type { PrSizeBudgetConfig, SddTask } from "../types.ts";
 import { listHeldProjectFiles, listHeldUserFiles, revertWorkerEdit } from "./user-changes.ts";
@@ -220,7 +221,7 @@ export function matchesAllowedOutputPath(relPath: string, allowedPatterns: strin
 }
 
 function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
-  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const proc = runCommand(["git", ...args], { cwd });
   return {
     ok: proc.exitCode === 0,
     stdout: new TextDecoder().decode(proc.stdout),
