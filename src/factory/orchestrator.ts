@@ -53,7 +53,7 @@ import {
 import { commitsOf, noteRunError, noticeAftermath } from "./aftermath.ts";
 import { keepDecisions, keepOtherInitiatives } from "./decision-guard.ts";
 import { withoutLocalPaths } from "./local-paths.ts";
-import { getFactoryPreset } from "./presets.ts";
+import { agentTimeoutMs, getFactoryPreset } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
 import { noteIncident, recordIncident, recordRunProblems } from "./incidents.ts";
 import { agentProblem, knownStage, notInstalled, type ProblemCode, scopeProblem, type Stage, stageOf } from "./problems.ts";
@@ -773,7 +773,6 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     const targetId = resolveRoleDriver(initialProject, role, driverId, options.roleDrivers);
     return { driver: getDriverById(targetId), driverId: targetId };
   };
-  const presetSpec = getFactoryPreset(options.preset ?? initialProject.config.factory?.preset);
   const smallFix = isFix(initialProject.context);
   // A small fix is reviewed once, as a whole
   const reviewEveryPhase =
@@ -796,11 +795,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     1,
     50,
   );
-  const workerTimeoutMs =
-    options.workerTimeoutMs ??
-    presetSpec?.perWorkerTimeoutMs ??
-    initialProject.config.factory?.budgets?.per_worker_timeout_ms ??
-    600_000;
+  const workerTimeoutMs = agentTimeoutMs(initialProject.config.factory, { timeoutMs: options.workerTimeoutMs, preset: options.preset });
   const enforceGates = options.enforceStageGatekeepers ?? true;
   const verifyDisk = options.verifyOutputFilesOnDisk ?? true;
   const maxSteps = clampFiniteInt(options.maxSteps, 60, 1, 200);
@@ -812,6 +807,14 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       return { runId, status: "BLOCKED", problem: { code: "settings", stage: knownStage(initialProject.context.stage.current) }, driver: driverId, blockedReason: `The model settings need fixing before an agent is paid:\n${problems.map((p) => `  - ${p}`).join("\n")}`, fixCyclesUsed: 0, stepsExecuted: 0, timeline: [] };
     }
     for (const warning of await lookUpLatest(initialProject, driverId, modelRun)) options.onEvent?.(`[MODELS] ${warning}`);
+  }
+  // `onboard` used to write this value into every project, also where the preset gives more time
+  const presetOfProject = getFactoryPreset(initialProject.config.factory?.preset);
+  if (options.workerTimeoutMs === undefined && !options.preset && presetOfProject && workerTimeoutMs < presetOfProject.perWorkerTimeoutMs) {
+    const minutes = (ms: number) => Number((ms / 60_000).toFixed(1));
+    options.onEvent?.(
+      `[TIME] An agent is stopped after ${minutes(workerTimeoutMs)} min, as factory.budgets.per_worker_timeout_ms says. The preset ${presetOfProject.id} gives it ${minutes(presetOfProject.perWorkerTimeoutMs)}: remove that line from .sdd/config.yaml if you did not choose it.`,
+    );
   }
   const requestedRung = options.autonomyRung ?? initialProject.config.factory?.autonomy_rung;
   const rungInfo = requestedRung ? resolveEffectiveAutonomyRung(rootDir, initialProject, requestedRung, callerRootDir) : undefined;

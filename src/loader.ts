@@ -397,7 +397,6 @@ factory:
     prs_dir: ".sdd/prs"
   budgets:
     max_wall_minutes: 120
-    per_worker_timeout_ms: 900000
 
 context_graph:
   provider: "codegraph"

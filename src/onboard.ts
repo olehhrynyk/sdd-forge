@@ -618,7 +618,7 @@ factory:
     prs_dir: ".sdd/prs"
   budgets:
     max_wall_minutes: 60
-    per_worker_timeout_ms: 600000
+    # per_worker_timeout_ms: 1200000   # Time for one agent. Without it, the preset decides: demo 10 min, prod 15
 
 context_graph:
   provider: "${contextGraph}"

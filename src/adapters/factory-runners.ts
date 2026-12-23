@@ -1,3 +1,4 @@
+import { agentTimeoutMs } from "../factory/presets.ts";
 import { DEFAULT_MAX_FIX_CYCLES } from "../factory/state-machine.ts";
 import { toInstalledCommands } from "../framework.ts";
 import { configuredRoleDriver } from "../models.ts";
@@ -330,7 +331,7 @@ function emitSymphonyWorkflow(project: LoadedProject): EmittedFile {
     3;
   const maxRetryBackoffMs = project.config.factory?.concurrency?.rate_limit_max_delay_ms ?? 300000;
   const maxFixCycles = project.config.factory?.max_fix_cycles ?? DEFAULT_MAX_FIX_CYCLES;
-  const timeoutMs = project.config.factory?.budgets?.per_worker_timeout_ms ?? 300000;
+  const timeoutMs = agentTimeoutMs(project.config.factory);
   const vcsProvider = project.config.factory?.vcs?.provider ?? "local-git";
   const vcsTransport = project.config.factory?.vcs?.transport ?? "cli";
   const baseBranch = project.config.factory?.vcs?.base_branch ?? "main";

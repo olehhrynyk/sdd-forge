@@ -12,7 +12,7 @@ import { isListedModel } from "../spend/usage.ts";
 import type { FactoryDriverId, LoadedProject } from "../types.ts";
 import { INCIDENTS_LEDGER_REL_PATH, readIncidents } from "./incidents.ts";
 import { type ProblemCode, PROBLEMS, type Stage } from "./problems.ts";
-import { getFactoryPreset } from "./presets.ts";
+import { agentTimeoutMs } from "./presets.ts";
 import { readRunLedger } from "./reliability.ts";
 import { countMerges, standingOutcomes } from "./trust-ledger.ts";
 
@@ -165,6 +165,7 @@ export function describeSettings(config: LoadedProject["config"]): ProblemSummar
     "quality_checks.etl.enabled": has("data-engineering", "open-data-product"),
     "quality_checks.ai.enabled": has("ai-data-product"),
     "factory.verifier_fallback_driver": config.factory?.driver,
+    "factory.budgets.per_worker_timeout_ms": String(agentTimeoutMs({ preset: config.factory?.preset })),
   };
   const walk = (value: unknown, schema: Schema, name: string) => {
     if (schema.properties) {
@@ -177,9 +178,7 @@ export function describeSettings(config: LoadedProject["config"]): ProblemSummar
     }
     const shown = safeValue(value, schema);
     if (shown === undefined || name === "factory.driver") return; // The tools are told with the agents
-    // The preset has the last word about this one
-    const note = name === "factory.budgets.per_worker_timeout_ms" && getFactoryPreset(config.factory?.preset) ? " (no effect, factory.preset decides)" : "";
-    if (ALWAYS.has(name) || (value !== schema.default && usual[name] !== shown)) found.push({ name, value: `${shown}${note}` });
+    if (ALWAYS.has(name) || (value !== schema.default && usual[name] !== shown)) found.push({ name, value: shown });
   };
   walk(config, configSchema as Schema, "");
   const known = packs.filter((id) => DOMAIN_PACKS.includes(id as never));
