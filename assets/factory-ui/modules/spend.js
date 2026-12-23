@@ -10,6 +10,14 @@
   ];
 
   const usd = (n) => "$" + (Number(n) || 0).toFixed(2);
+  /** Adds up entries by kind, always in the same order. The percentages are shares of the cost. */
+  function split(entries) {
+    const parts = KINDS.map((k) => entries.filter((e) => e.kind === k.kind).reduce((sum, e) => ({ ...sum, usd: sum.usd + e.usd, calls: sum.calls + e.calls }), { ...k, usd: 0, calls: 0 }));
+    const total = parts.reduce((sum, p) => sum + p.usd, 0);
+    return parts.map((p) => ({ ...p, percent: total > 0 ? Math.round((p.usd / total) * 100) : 0 }));
+  }
+  const describe = (p) => p.label + ": " + usd(p.usd) + " (" + p.percent + "%), " + p.calls + " calls";
+  const callsAndShare = (p) => (p.calls > 0 ? p.calls + " (" + p.percent + "%)" : "–");
   const day = (iso) => String(iso || "").slice(0, 16).replace("T", " ");
 
   function minutes(iso) {
@@ -25,6 +33,8 @@
     const card = (title, children, note) =>
       el("div", { className: "card" }, [el("h2", { text: title }), note ? el("div", { className: "muted spend-note", text: note }) : null, ...children]);
     const empty = (text) => el("div", { className: "empty", text });
+    const stack = (parts, className) =>
+      el("div", { className: "spend-stack " + (className || ""), role: "img", "aria-label": parts.map(describe).join("; ") }, parts.filter((p) => p.percent > 0).map((p) => el("div", { className: p.className, style: "width:" + p.percent + "%", title: describe(p) })));
     /** Columns named in `numbers` are aligned right. */
     const table = (heads, rows, numbers) =>
       el("div", { className: "spend-scroll" }, [
@@ -98,22 +108,26 @@
           "List prices. " + (summary.sessions ? "Sessions are your own, from the logs of the tools on this machine." : "Your own sessions are left out of exported files."),
         ),
       );
-
-      // 3. Where it goes
-      const parts = KINDS.map((k) => ({ ...k, ...(summary.byKind.find((b) => b.kind === k.kind) || { usd: 0, calls: 0, percent: 0 }) }));
-      grid.appendChild(
-        card(
-          "Where it goes",
-          summary.calls === 0
-            ? [empty("No agent calls recorded yet.")]
-            : [
-                el("div", { className: "spend-stack" }, parts.filter((p) => p.percent > 0).map((p) => el("div", { className: p.className, style: "width:" + p.percent + "%", title: p.label + ": " + usd(p.usd) + " (" + p.percent + "%), " + p.calls + " calls" }))),
-                el("div", { className: "spend-legend" }, parts.map((p) => el("div", {}, [el("i", { className: "spend-key " + p.className }), p.label + " ", el("strong", { className: "mono", text: p.percent + "%" }), el("span", { className: "muted mono", text: " " + usd(p.usd) })]))),
-              ],
-          "Repairs and repeat reviews are work that did not pass the first time." + (summary.measuredPercent < 100 && summary.calls > 0 ? " " + summary.measuredPercent + "% is measured, the rest are stopped or silent calls." : ""),
-        ),
-      );
     }
+
+    // 3. Where it goes: everything, or only the product or change that is selected
+    const parts = split(scoped ? summary.work.flatMap((w) => w.byKind) : summary.byKind);
+    const calls = parts.reduce((sum, p) => sum + p.calls, 0);
+    const again = parts.filter((p) => p.kind === "repair" || p.kind === "repeat-review").reduce((sum, p) => sum + p.calls, 0);
+    grid.appendChild(
+      card(
+        "Where it goes",
+        calls === 0
+          ? [empty("No agent calls recorded yet.")]
+          : [
+              stack(parts),
+              el("div", { className: "spend-legend" }, parts.map((p) => el("div", {}, [el("i", { className: "spend-key " + p.className }), p.label + " ", el("strong", { className: "mono", text: p.percent + "%" }), el("span", { className: "muted mono", text: " " + usd(p.usd) + ", " + p.calls + " calls" })]))),
+            ],
+        "Last " + summary.days + " days, as shares of the cost. " +
+          (calls > 0 ? again + " of " + calls + " calls were repairs or repeat reviews: work that did not pass the first time." : "Repairs and repeat reviews are work that did not pass the first time.") +
+          (!scoped && summary.measuredPercent < 100 && calls > 0 ? " " + summary.measuredPercent + "% is measured, the rest are stopped or silent calls." : ""),
+      ),
+    );
 
     // 4. Were the estimates right?
     const { accuracy } = summary;
@@ -136,7 +150,19 @@
         "Most expensive work",
         summary.work.length === 0
           ? [empty("No agent calls recorded yet.")]
-          : [table(["Work", "Cost", "Limit", "Calls", "Repairs"], summary.work.slice(0, 8).map((w) => [el("span", {}, [el("strong", { text: about.get(w.initiative) || w.initiative }), el("span", { className: "muted", text: " " + w.source })]), usd(w.usd), w.limitUsd ? usd(w.limitUsd) : "–", String(w.calls), String(w.repairs)]), [1, 2, 3, 4])],
+          : [table(["Work", "Cost", "Limit", "Calls", "Where it goes", "Repairs", "Repeat reviews"], summary.work.slice(0, 8).map((w) => {
+              const own = split(w.byKind);
+              return [
+                el("span", {}, [el("strong", { text: about.get(w.initiative) || w.initiative }), el("span", { className: "muted", text: " " + w.source })]),
+                usd(w.usd),
+                w.limitUsd ? usd(w.limitUsd) : "–",
+                String(w.calls),
+                stack(own, "spend-stack-row"),
+                callsAndShare(own[2]),
+                callsAndShare(own[3]),
+              ];
+            }), [1, 2, 3, 5, 6])],
+        summary.work.length > 0 ? "The bars use the colours of “Where it goes”. Repairs and repeat reviews: calls, and their share of the cost." : null,
       ),
     );
 

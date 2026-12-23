@@ -18,8 +18,14 @@ export function formatSpend(s: SpendSummary): string {
       `  Where it goes  ${s.byKind.map((k) => `${KIND[k.kind]} ${k.percent}%`).join(", ")}`,
       ...(s.measuredPercent < 100 ? [`  Measured       ${s.measuredPercent}% of it. The rest are calls that were stopped or said nothing about their usage`] : []),
       "",
-      "Most expensive",
-      ...table([["", "Work", "Cost", "Calls", "Repairs", "Limit"], ...s.work.slice(0, 8).map((w) => [w.source, w.initiative, usd(w.usd), `${w.calls}`, `${w.repairs}`, w.limitUsd ? usd(w.limitUsd) : "-"])], 2),
+      "Most expensive work: calls, and their share of its cost",
+      ...table(
+        [
+          ["", "Work", "Cost", "Limit", "Calls", ...s.byKind.map((k) => KIND[k.kind])],
+          ...s.work.slice(0, 8).map((w) => [w.source, w.initiative, usd(w.usd), w.limitUsd ? usd(w.limitUsd) : "-", `${w.calls}`, ...w.byKind.map((k) => (k.calls > 0 ? `${k.calls} (${k.percent}%)` : "-"))]),
+        ],
+        2,
+      ),
     );
   }
   if (s.sessions) {

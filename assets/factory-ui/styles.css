@@ -308,6 +308,7 @@ tr.clickable-row:hover { background: rgba(56, 189, 248, 0.08); }
 .spend-note { font-size: 12px; margin: -4px 0 10px; }
 .spend-plan { font-size: 12px; margin-top: 10px; }
 .spend-scroll { overflow-x: auto; }
+.spend-scroll td { vertical-align: middle; }
 .spend-scroll .pill { white-space: nowrap; }
 .spend-run { padding: 10px 0; border-top: 1px solid var(--border); }
 .spend-run:first-of-type { border-top: 0; padding-top: 0; }
@@ -322,6 +323,7 @@ tr.clickable-row:hover { background: rgba(56, 189, 248, 0.08); }
 .spend-bar { height: 12px; background: #3987e5; border-radius: 0 4px 4px 0; }
 .spend-bar-own { background: var(--muted); }
 .spend-stack { display: flex; gap: 2px; height: 16px; border-radius: 4px; overflow: hidden; margin: 4px 0 12px; }
+.spend-stack-row { width: 160px; height: 10px; margin: 0; }
 .spend-legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 6px 14px; }
 .spend-key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 7px; }
 .spend-k1 { background: #3987e5; }

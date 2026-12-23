@@ -10,7 +10,7 @@ import type { WorkerBrief, WorkerDriver, WorkerResult } from "../src/factory/typ
 import { buildFactoryUiSnapshot } from "../src/factory/ui-model.ts";
 import { exportFactoryUiSnapshot } from "../src/factory/ui-server.ts";
 import { formatSpend } from "../src/spend/cli.ts";
-import { readSpend, recordCall, sumUsd } from "../src/spend/ledger.ts";
+import { type CallKind, readSpend, recordCall, sumUsd } from "../src/spend/ledger.ts";
 import { readEvolveOutcomes } from "../src/spend/paid-run.ts";
 import { readSessions } from "../src/spend/sessions.ts";
 import { summarizeSpend } from "../src/spend/summary.ts";
@@ -154,6 +154,60 @@ describe("Your own sessions", () => {
   });
 });
 
+describe("First attempts against repairs", () => {
+  const record = (dir: string, initiative: string, kind: CallKind, usd: number, calls = 1) => {
+    for (let i = 0; i < calls; i++) {
+      recordCall(dir, {
+        source: "factory", project: "shop", initiative, run: "r", stage: "implementation", role: "implementer", kind, loop: "w", attempt: 1,
+        driver: "claude-cli", model: "claude-sonnet-5-5", effort: "low", input: 1, cache_write: 1, cache_write_hour: 1, cache_read: 1, output: 1, seconds: 9, usd, basis: "reported", outcome: "pass",
+      });
+    }
+  };
+  function twoChanges() {
+    const dir = makeRepo();
+    record(dir, "smooth", "first", 1, 3);
+    record(dir, "bumpy", "first", 1, 4);
+    record(dir, "bumpy", "repair", 2, 2);
+    record(dir, "bumpy", "repeat-review", 1, 2);
+    return dir;
+  }
+
+  test("are counted for each change of its own, as calls and as shares of its cost", () => {
+    const summary = summarizeSpend(twoChanges(), { sessions: false });
+    expect(summary.work.map((w) => [w.initiative, w.calls, ...w.byKind.map((k) => `${k.kind} ${k.calls} ${k.percent}%`)])).toEqual([
+      ["bumpy", 8, "first 4 40%", "review 0 0%", "repair 2 40%", "repeat-review 2 20%"],
+      ["smooth", 3, "first 3 100%", "review 0 0%", "repair 0 0%", "repeat-review 0 0%"],
+    ]);
+    const lines = formatSpend(summary).split("\n").map((l) => l.trim().replace(/ {2,}/g, " | "));
+    expect(lines).toContain("Work | Cost | Limit | Calls | first attempts | first reviews | repairs | repeat reviews");
+    expect(lines).toContain("factory | bumpy | $10.00 | - | 8 | 4 (40%) | - | 2 (40%) | 2 (20%)");
+    expect(lines).toContain("factory | smooth | $3.00 | - | 3 | 3 (100%) | - | - | -");
+  });
+
+  test("are shown in the Spend tab for everything, and for a selected change alone", () => {
+    const dir = twoChanges();
+    const scope: Record<string, any> = {};
+    new Function("window", fs.readFileSync(path.resolve(import.meta.dir, "../assets/factory-ui/modules/spend.js"), "utf8"))(scope);
+    // Enough of a page to read what is on it
+    type Node = { props: Record<string, any>; children: Array<Node | string | null> };
+    const el = (_: string, props: Record<string, any> = {}, children: Node["children"] = []): Node & { appendChild(c: Node): void } => ({ props, children, appendChild: (c) => void children.push(c) });
+    const textOf = (n: Node | string | null): string => (typeof n === "string" ? n : n ? [n.props.text ?? "", n.props["aria-label"] ?? "", ...n.children.map(textOf)].filter(Boolean).join(" ") : "");
+    const show = (only?: string) => {
+      const summary = summarizeSpend(dir, { sessions: false });
+      const work = only ? summary.work.filter((w) => w.initiative === only) : summary.work;
+      const panel = el("section");
+      scope.SddUiModules.renderSpendPanel(panel, { spend: { running: [], evolve: [], scoped: Boolean(only), summary: { ...summary, work } } }, { el, clear: () => {} });
+      return textOf(panel);
+    };
+    expect(show()).toContain("4 of 11 calls were repairs or repeat reviews");
+    expect(show("bumpy")).toContain("4 of 8 calls were repairs or repeat reviews");
+    expect(show("bumpy")).toContain("Repairs: $4.00 (40%), 2 calls; Repeat reviews: $2.00 (20%), 2 calls");
+    expect(show("smooth")).toContain("0 of 3 calls were repairs or repeat reviews");
+    expect(show("smooth")).not.toContain("bumpy");
+    expect(show("nothing")).toContain("Where it goes");
+  });
+});
+
 describe("Spend in the UI", () => {
   test("the snapshot has it, stays the same while nothing happens, and an exported file leaves sessions out", () => {
     const dir = createTempStarterRepo("spend-ui-");
@@ -164,7 +218,7 @@ describe("Spend in the UI", () => {
       driver: "claude-cli", model: "claude-sonnet-5-5", effort: "low", input: 1, cache_write: 1, cache_write_hour: 1, cache_read: 1, output: 1, seconds: 9, usd: 1.5, basis: "reported", outcome: "pass",
     });
     const snapshot = buildFactoryUiSnapshot(dir);
-    expect(snapshot.spend.summary).toMatchObject({ totalUsd: 1.5, calls: 1, measuredPercent: 100, work: [{ initiative: "example-sdd-project", repairs: 1 }], sessions: { usd: expect.any(Number) } });
+    expect(snapshot.spend.summary).toMatchObject({ totalUsd: 1.5, calls: 1, measuredPercent: 100, work: [{ initiative: "example-sdd-project" }], sessions: { usd: expect.any(Number) } });
     expect(buildFactoryUiSnapshot(dir).hash).toBe(snapshot.hash);
     expect(buildFactoryUiSnapshot(dir, { projectFilter: "another" }).spend.summary.work).toEqual([]);
 

@@ -85,7 +85,7 @@ factory:
   max_fix_cycles: 2               # Repairs of the same work before a person is asked
   budgets:
     max_wall_minutes: 45
-    per_worker_timeout_ms: 300000 # 5 min hard cap per worker spawn
+    per_worker_timeout_ms: 900000 # Time for one agent. Wins over factory.preset (10 min demo, 15 min prod)
     max_cost_usd: 15.0            # For all runs of an initiative (--max-cost <usd> wins). See costs-and-limits.md
     warn_at_pct: 80               # Emit one-time [BUDGET-WARN] wrap-up signal at 80% utilization
     silence_timeout_ms: 0         # Opt-in activity-aware silence kill (0 disables silence kills; SIGTERM->SIGKILL + bounded drain always active, IMP-015)
