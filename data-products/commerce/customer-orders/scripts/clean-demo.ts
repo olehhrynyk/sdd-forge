@@ -4,6 +4,7 @@
  *   1. Removes all generated runtime data, reports, scan results, audit logs,
  *      compiled Runtime / Spec Engine artifacts, and any extra files created by live agents.
  *   2. Restores all canonical v0.1.0 baseline files from .demo-baseline/*.baseline.
+ * Stops before that when files that are not committed would be lost. `--force` does it anyway.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -51,15 +52,6 @@ const GENERATED_TARGETS = [
   "WORKFLOW.md",
 ];
 
-const removed: string[] = [];
-for (const rel of GENERATED_TARGETS) {
-  const full = path.join(PROJECT_ROOT, rel);
-  if (fs.existsSync(full)) {
-    fs.rmSync(full, { recursive: true, force: true });
-    removed.push(rel);
-  }
-}
-
 const BASELINE_RESTORES: Array<{ baseline: string; target: string }> = [
   { baseline: "config.yaml.baseline", target: ".sdd/config.yaml" },
   { baseline: "context.yaml.baseline", target: ".sdd/context.yaml" },
@@ -73,6 +65,40 @@ const BASELINE_RESTORES: Array<{ baseline: string; target: string }> = [
   { baseline: "pipeline.test.ts.baseline", target: "tests/pipeline.test.ts" },
   { baseline: "invariants.property.test.ts.baseline", target: "tests/invariants.property.test.ts" },
 ];
+
+/** Files the demo would delete although git does not have them. What a demo left behind does not count. */
+function unsavedWork(): string[] | null {
+  const contextPath = path.join(PROJECT_ROOT, ".sdd/context.yaml");
+  const title = fs.existsSync(contextPath) ? /^\s*title:.*$/m.exec(fs.readFileSync(contextPath, "utf8"))?.[0] : undefined;
+  if (title && /\((?:Local SQLite|Factory) Demo\)/.test(title)) return [];
+  const targets = [...GENERATED_TARGETS.filter((rel) => rel !== ".git"), ...BASELINE_RESTORES.map((entry) => entry.target)];
+  const status = Bun.spawnSync(["git", "status", "--porcelain", "--untracked-files=all", "--", ...targets], { cwd: PROJECT_ROOT, stdout: "pipe", stderr: "pipe" });
+  return status.exitCode === 0 ? status.stdout.toString().split("\n").filter(Boolean).map((line) => line.slice(3)) : null;
+}
+
+if (!process.argv.includes("--force")) {
+  const unsaved = unsavedWork();
+  if (unsaved === null || unsaved.length > 0) {
+    console.error("[sdd-demo] Nothing was changed. The demo replaces the files of this product with its own version.");
+    if (unsaved === null) console.error("Git does not know this folder, so it could not bring them back.");
+    else {
+      console.error(`${unsaved.length} of them are not committed and would be lost:`);
+      for (const file of unsaved.slice(0, 10)) console.error(`  ${file}`);
+      if (unsaved.length > 10) console.error(`  ... and ${unsaved.length - 10} more`);
+    }
+    console.error("Commit what you need, or run the same command with --force.");
+    process.exit(1);
+  }
+}
+
+const removed: string[] = [];
+for (const rel of GENERATED_TARGETS) {
+  const full = path.join(PROJECT_ROOT, rel);
+  if (fs.existsSync(full)) {
+    fs.rmSync(full, { recursive: true, force: true });
+    removed.push(rel);
+  }
+}
 
 const restored: string[] = [];
 for (const entry of BASELINE_RESTORES) {

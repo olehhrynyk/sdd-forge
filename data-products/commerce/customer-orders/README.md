@@ -4,7 +4,9 @@ A completely local, self-contained runnable **Data Product** built with **Bun + 
 
 ## Demo Modes (2×2 Quick Reference)
 
-All commands run from `data-products/commerce/customer-orders/`:
+All commands run from `data-products/commerce/customer-orders/`. Set `CUSTOMER_EMAIL_SALT` first, any value will do for the demos.
+
+**The demos replace the files in this folder** with their own version of the product (`v0.1.0`). They stop when work that is not committed would be lost; `--force` does it anyway. To get the committed product back: `git restore . && git clean -fd .`
 
 | Mode | Without Factory (**Pure SDD**, `factory=none`) | With Factory (**Agent Factory**) |
 |---|---|---|
@@ -22,8 +24,8 @@ All commands run from `data-products/commerce/customer-orders/`:
 From `data-products/commerce/customer-orders/`:
 
 ```bash
-bun run demo        # Safe to re-run anytime (idempotent SQLite re-seed, scan, explain, compile, MERGE)
 bun run demo:fresh  # Clean back to v0.1.0 first, then run the full baseline demo
+bun run demo        # The same without the clean-up, to run it again (idempotent SQLite re-seed, scan, explain, compile, MERGE)
 bun run demo:change  # Apply live Tier 1 Amendment (v0.1.0 -> v0.1.1) directly in-place on this folder
 bun run demo:factory # Run the optional Agent Factory end-to-end from blank slate (gates + fix loop + timeline)
 bun run demo:blank   # Wipe specs/code/tests to a blank slate for a live Claude Code / Codex walkthrough
@@ -38,7 +40,7 @@ This executes the full lifecycle locally in under a second:
 3. **Stage 0b (`/sdd-explainer`)** runs `scripts/explain-local.ts` → generates `.sdd/specs/customer-orders-local/current-state.md` documenting observed anomalies and the **As-Is → To-Be Delta**.
 4. **Compiles** `.sdd/` into native artifacts for your selected stack (default: **Claude Code**, **Codex**, **OpenSpec**, **GitHub Spec Kit**, and **Kiro**), then runs all deterministic stage gatekeepers (`explainer` → `code`).
 5. **Stage 4 Seam TDD + Fuzzing (`bun test`)** verifies `deduplicateCustomers`, `buildCustomerOrdersDaily`, and `reconcileMart` plus **200 randomized property-based invariant batches**.
-6. **Stage 6 Run x2 (`bun run build:mart`)** runs the pipeline twice to prove idempotent `MERGE` writes.
+6. **Stage 6 Run x2 (`scripts/demo-pipeline.ts`)** runs the pipeline twice to prove idempotent `MERGE` writes.
 7. **Stage 6 Reconcile (`/sdd-reconcile`)** runs all **6 live data checks** (row counts, duplicate grain, PII leak scan, data quality, SLA runtime, volume bounds) + `sdd check --stage review` anti-slop gatekeeper.
 8. **Status (`/sdd-status`)** prints live initiative stage, confirmed decisions, DAG waves, and PII-escalated gates.
 9. **Presentation Reports (`bun run report`)** generates both `reports/sdd-delivery-report.md` and `reports/sdd-delivery-report.html` (including As-Is → To-Be Delta and, after `demo:factory`, the Agent Factory Execution Timeline).
@@ -56,7 +58,7 @@ bun run sdd:stack     # Show or set stack, e.g. bun run sdd:stack -- --runtimes 
 bun run sdd:factory   # Run optional Agent Factory CLI (status | run | resume)
 bun run sdd:check     # Verify acyclic DAG, drift, or pass -- --stage <explainer|interviewer|spec|planner|code|review>
 bun test              # Run Stage 4 seam-based TDD + 200 property-based invariant fuzz tests
-bun run build:mart    # Execute mart_customer_orders_daily pipeline
+bun run build:mart --from 2026-12-08 --to 2026-12-09   # Build mart_customer_orders_daily (the committed product; v0.1.0 has scripts/demo-pipeline.ts)
 bun run reconcile     # Run Stage 6 /sdd-reconcile (6 live data assertions)
 bun run report        # Generate reports/sdd-delivery-report.{md,html} presentation reports
 bun run sdd:status    # Show current SDD stage, decisions, and escalated gates
