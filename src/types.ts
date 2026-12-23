@@ -405,6 +405,7 @@ export interface SddConfig {
     preflight_check?: boolean;
     budgets?: {
       max_wall_minutes?: number;
+      /** Time for one agent. Without it, `factory.preset` decides. */
       per_worker_timeout_ms?: number;
       /** Opt-in activity-aware silence timeout in ms (IMP-015; 0 or omitted disables silence kills while keeping SIGKILL escalation) */
       silence_timeout_ms?: number;
