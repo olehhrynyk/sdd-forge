@@ -287,28 +287,13 @@ export async function runWatchedSubprocess(
     }
   };
 
-  let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
-  try {
-    proc = Bun.spawn(args, {
-      cwd: options.cwd,
-      env: childEnv,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-  } catch (err) {
-    if (heartbeatFile) fs.rmSync(heartbeatFile, { force: true });
-    // A program that is not installed ends the run in an orderly way, like a login that is missing
-    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT" || !fs.existsSync(options.cwd)) throw err;
-    return {
-      exitCode: 127,
-      stdout: "",
-      stderr: `executable not found: ${args[0]}. Install it, or choose another tool.`,
-      durationMs: Math.round(performance.now() - start),
-      timedOut: false,
-      lastActivityAgoMs: 0,
-    };
-  }
+  const proc = Bun.spawn(args, {
+    cwd: options.cwd,
+    env: childEnv,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   if (typeof proc.pid === "number") {
     try {
       options.onSpawn?.(proc.pid);

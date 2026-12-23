@@ -545,6 +545,7 @@ export async function dispatchWithBackpressure(
             ok: false,
             durationMs: 0,
             failureKind: "timeout",
+            outOfTime: true,
             summary: `Provider '${opts.driverId}' in cooldown (${waitMs}ms) exceeds remaining wall-clock budget (${Math.max(0, Math.round(remaining))}ms).`,
             error: `Rate-limit cooldown exceeded remaining wall-clock budget`,
             retriesUsed,
@@ -573,6 +574,7 @@ export async function dispatchWithBackpressure(
       return {
         ...res,
         failureKind: "timeout",
+        outOfTime: true,
         error: `${res.error ?? "HTTP 429 rate limit"} (retry backoff ${delayMs}ms exceeds remaining wall-clock budget)`,
         retriesUsed,
       };

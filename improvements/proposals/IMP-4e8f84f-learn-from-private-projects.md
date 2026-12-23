@@ -57,7 +57,7 @@ A fixed list in one new file, `src/factory/problems.ts`. The code is set **where
 | `agent-timeout` | An agent is silent or works for too long |
 | `agent-failed` | An agent's program ends with an error, or its answer cannot be read |
 | `no-change` | The agent changes no file |
-| `out-of-scope` | An agent changes files that do not belong to its task |
+| `out-of-scope` | An agent changes files it may not change |
 | `environment` | A login, a tool, the network or the plan's credit is missing |
 | `budget` | The limit for cost, tokens or time is reached |
 | `settings` | The settings or the input files have to be corrected before an agent is paid |
@@ -76,7 +76,7 @@ A fixed list in one new file, `src/factory/problems.ts`. The code is set **where
 - **Size:** about 60 places in `src/factory/orchestrator.ts` name their code. A test reads the file and fails when a new one does not.
 - **One guess is left, and it is old:** whether an agent's program failed because of a login or a limit can only be read from what it prints (`classifyWorkerFailure`).
 - **What a record gets in addition:** `code`, `stage` (such as `specification` or `implementation`) and `version`. The short text (`sample`) stays for the team's own use and never appears next to the counts.
-- **Counting:** once per run and code, as today, so that five retries are one problem.
+- **Counting:** by run. A run can leave several records with the same code, because each keeps its own short text; it still counts once.
 - **`merge-undone`:** when a run, `sdd fix`, `retro` or the dashboard starts, look in the base branch for `This reverts commit <sha>` of recorded merges. Each is recorded once. Undoing without `git revert` is not noticed; the view says so.
 - **`run-killed`:** the live state of a run whose process is gone already exists (`src/factory/live-state.ts`). Record it before it is cleaned up.
 - **`sdd-crashed`:** in the last `catch` of `src/cli.ts`, with the command name and the kind of error. No arguments, no message. Wrong use and "no project here" are not crashes.

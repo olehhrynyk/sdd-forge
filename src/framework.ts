@@ -47,7 +47,8 @@ function readCommit(): string {
   let commit = fs.existsSync(tag) ? (/-([0-9a-f]{7,40})\s*$/.exec(fs.readFileSync(tag, "utf8"))?.[1] ?? "") : "";
   // Only in a checkout of its own. Somewhere inside another repository, Git would name a commit of that one
   if (!commit && fs.existsSync(path.join(FRAMEWORK_ROOT, ".git"))) {
-    const head = runCommand(["git", "rev-parse", "HEAD"], { cwd: FRAMEWORK_ROOT });
+    // Inside a Git hook these name the repository of the hook
+    const head = runCommand(["git", "rev-parse", "HEAD"], { cwd: FRAMEWORK_ROOT, env: { ...process.env, GIT_DIR: undefined, GIT_WORK_TREE: undefined } });
     if (head.exitCode === 0) commit = head.stdout.toString().trim();
   }
   return commit && `(${commit.slice(0, 7)})`;

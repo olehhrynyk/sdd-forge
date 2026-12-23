@@ -207,6 +207,8 @@ function defaultClassifyLayer(failureClass: string, sample: string): { layer: Fa
   return { layer: "Loop", subsystem: "implementation-loop" };
 }
 
+/** What `frameworkBuild` writes. */
+const VERSION = /^\d+\.\d+\.\d+(?: \([0-9a-f]{7}\))?$/;
 /** Only known codes and stages: whatever is written here may be passed on. */
 const readProblem = (code: unknown, stage: unknown): Pick<IncidentEntry, "code" | "stage"> => ({
   code: isProblemCode(code) ? code : "other",
@@ -298,7 +300,7 @@ export function readIncidents(
         subsystem: String(parsed.subsystem ?? "general"),
         sample: sanitizeIncidentSample(String(parsed.sample ?? ""), 140),
         ...readProblem(parsed.code, parsed.stage),
-        ...(typeof parsed.version === "string" ? { version: parsed.version } : {}),
+        ...(VERSION.test(String(parsed.version)) ? { version: parsed.version } : {}),
       });
     } catch {
       // Ignore malformed JSONL line
@@ -311,8 +313,8 @@ export function readIncidents(
 const EXPECTED_ENDS = new Set<FactoryRunResult["status"]>(["DONE", "NO_CHANGE", "DRY_RUN", "PAUSED_AT_GATE", "PAUSED_FOR_ANSWERS"]);
 
 /**
- * Records what went wrong in a finished run: every step that failed, and why it stopped when no step says so. The same
- * problem is recorded once per run, so that five attempts are not five problems.
+ * Records what went wrong in a finished run: every step that failed, and why it stopped when no step says so. Several
+ * records of one run can have the same code, because they keep different texts to learn from. Whoever counts, counts runs.
  */
 export function recordRunProblems(
   rootDir: string,

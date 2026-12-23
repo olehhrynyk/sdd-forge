@@ -85,6 +85,8 @@ export interface WorkerResult {
   failureKind?: "environment" | "timeout" | "defect";
   /** It ended normally, but without the verdict it was asked for. */
   unreadable?: boolean;
+  /** It was not asked again after a rate limit, because the run has no time left. */
+  outOfTime?: boolean;
   /** Distinguishes silent hang kills from hard wall-clock overruns (IMP-015) */
   timeoutKind?: "silence" | "wall";
   /** Milliseconds elapsed since last observed stdout/stderr/heartbeat activity before exit/kill (IMP-015) */

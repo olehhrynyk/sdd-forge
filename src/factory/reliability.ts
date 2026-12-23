@@ -337,7 +337,7 @@ export function classifyWorkerFailure(
   if (/\btimed?\s*out\b|\[silence_timeout\]|\[wall_timeout\]|ETIMEDOUT|AbortError/i.test(text)) return "timeout";
   if (
     isSandboxNetworkError(text) ||
-    /not supported when using|command not found|executable not found|ENOENT|ECONNREFUSED|EACCES|HTTP 401|HTTP 403|HTTP 429|rate limit|insufficient_quota|quota exceeded|usage limit|hit your (?:\S+ )?limit|too many requests|credit balance is too low|authentication failed|invalid api key|not logged in|port_unavailable|OpenHands server error/i.test(
+    /not supported when using|command not found|executable (?:file )?not found|ENOENT|ECONNREFUSED|EACCES|HTTP 401|HTTP 403|HTTP 429|rate limit|insufficient_quota|quota exceeded|usage limit|hit your (?:\S+ )?limit|too many requests|credit balance is too low|authentication failed|invalid api key|not logged in|port_unavailable|OpenHands server error/i.test(
       text,
     )
   ) {

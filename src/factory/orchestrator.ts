@@ -51,7 +51,7 @@ import { withoutLocalPaths } from "./local-paths.ts";
 import { getFactoryPreset } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
 import { recordIncident, recordRunProblems } from "./incidents.ts";
-import { agentProblem, type ProblemCode } from "./problems.ts";
+import { agentProblem, knownStage, notInstalled, type ProblemCode, scopeProblem, type Stage } from "./problems.ts";
 import {
   appendFactoryRunLog,
   archiveResolvedIssues,
@@ -324,7 +324,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   const blockedBeforeStart = (blockedReason: string): FactoryRunResult => ({
     runId,
     status: "BLOCKED",
-    problem: { code: "environment", stage: preProj?.context.stage.current },
+    problem: { code: "environment", stage: knownStage(preProj?.context.stage.current) },
     driver: options.driverId ?? preProj?.config.factory?.driver ?? "mock",
     blockedReason,
     fixCyclesUsed: 0,
@@ -619,6 +619,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             } finally {
               slot.release();
             }
+          } catch (err) {
+            const missing = notInstalled(err, enrichedBrief);
+            if (!missing) throw err;
+            return missing;
           } finally {
             liveTracker?.unregisterWorker(workerKey);
           }
@@ -700,7 +704,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   if (!options.dryRun && driverId !== "mock" && driverId !== "in-session" && !options.driver) {
     const problems = findModelProblems(initialProject, driverId, modelRun);
     if (problems.length > 0) {
-      return { runId, status: "BLOCKED", problem: { code: "settings", stage: initialProject.context.stage.current }, driver: driverId, blockedReason: `The model settings need fixing before an agent is paid:\n${problems.map((p) => `  - ${p}`).join("\n")}`, fixCyclesUsed: 0, stepsExecuted: 0, timeline: [] };
+      return { runId, status: "BLOCKED", problem: { code: "settings", stage: knownStage(initialProject.context.stage.current) }, driver: driverId, blockedReason: `The model settings need fixing before an agent is paid:\n${problems.map((p) => `  - ${p}`).join("\n")}`, fixCyclesUsed: 0, stepsExecuted: 0, timeline: [] };
     }
     for (const warning of await lookUpLatest(initialProject, driverId, modelRun)) options.onEvent?.(`[MODELS] ${warning}`);
   }
@@ -750,7 +754,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       return {
         runId,
         status: "ENVIRONMENT_FAILURE",
-        problem: { code: "environment", stage: initialProject.context.stage.current },
+        problem: { code: "environment", stage: knownStage(initialProject.context.stage.current) },
         driver: driverId,
         autonomyRung: rungInfo,
         blockedReason: `Preflight harness check failed ($0.00 spent): ${failSummary}`,
@@ -889,7 +893,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       return {
         runId,
         status: "BLOCKED",
-        problem: { code: "local-changes", stage: initialProject.context.stage.current },
+        problem: { code: "local-changes", stage: knownStage(initialProject.context.stage.current) },
         driver: driverId,
         autonomyRung: rungInfo,
         blockedReason: `Partly staged changes would be lost by Factory commits and merges: ${partiallyStaged.join(", ")}. Commit, stash or fully stage them, then run again.`,
@@ -902,7 +906,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       return {
         runId,
         status: "BLOCKED",
-        problem: { code: "local-changes", stage: initialProject.context.stage.current },
+        problem: { code: "local-changes", stage: knownStage(initialProject.context.stage.current) },
         driver: driverId,
         autonomyRung: rungInfo,
         blockedReason: `You have uncommitted changes (${held.slice(0, 8).join(", ")}) and factory.worktree_isolation is off, so this fix could overwrite them. Commit or stash them first.`,
@@ -1066,7 +1070,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       return {
         runId,
         status: "BUDGET_EXCEEDED",
-        problem: { code: "budget", stage: activeProject.context.stage.current },
+        problem: { code: "budget", stage: knownStage(activeProject.context.stage.current) },
         driver: driverId,
         blockedReason: reason,
         reconciliation: reconciliationSummary,
@@ -1100,6 +1104,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     accessMode: "readonly" | "verify",
     beforeSnap: WorkspaceMutationSnapshot | null,
     activeProject: LoadedProject,
+    /** Where the agent worked. The state can still name the stage before. */
+    stage: Stage,
   ): FactoryRunResult | null => {
     if (!enforceDiffScope || !beforeSnap) return null;
     const mut = detectUnauthorizedMutations(rootDir, beforeSnap, accessMode);
@@ -1135,7 +1141,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       role: roleLabel,
       model: "deterministic-harness",
       verdict: "FAIL",
-      problem: { code: "out-of-scope", stage: activeProject.context.stage.current },
+      problem: { code: "out-of-scope", stage },
       durationMs: 0,
       summary: msg,
     });
@@ -1143,7 +1149,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     return {
       runId,
       status: "BLOCKED",
-      problem: { code: "out-of-scope", stage: activeProject.context.stage.current },
+      problem: { code: "out-of-scope", stage },
       driver: driverId,
       blockedReason: msg,
       reconciliation: reconciliationSummary,
@@ -1201,7 +1207,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       role: roleLabel,
       model: "deterministic-harness",
       verdict: "FAIL",
-      problem: { code: "out-of-scope", stage: activeProject.context.stage.current },
+      problem: { code: "out-of-scope", stage: knownStage(stageLabel) },
       durationMs: 0,
       summary: msg,
     });
@@ -1209,7 +1215,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     return {
       runId,
       status: "BLOCKED",
-      problem: { code: "out-of-scope", stage: activeProject.context.stage.current },
+      problem: { code: "out-of-scope", stage: knownStage(stageLabel) },
       driver: driverId,
       blockedReason: msg,
       reconciliation: reconciliationSummary,
@@ -1743,7 +1749,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         role: "orchestrator",
         model: "deterministic",
         verdict: "BLOCKED",
-        problem: { code: action.problem, stage: action.stage },
+        problem: { code: action.problem, stage: knownStage(action.stage) },
         durationMs: 0,
         summary: action.reason,
       });
@@ -1755,7 +1761,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       return {
         runId,
         status: "BLOCKED",
-        problem: { code: action.problem, stage: action.stage },
+        problem: { code: action.problem, stage: knownStage(action.stage) },
         driver: driverId,
         blockedReason: action.reason,
         fixCyclesUsed,
@@ -1858,6 +1864,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         "readonly",
         phaseReviewBefore,
         reloaded,
+        action.stage,
       );
       if (phaseReviewGuard) return phaseReviewGuard;
       reloaded.context.phase_reviews = reloaded.context.phase_reviews ?? {};
@@ -2396,6 +2403,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           "verify",
           runtimeVerifyBefore,
           reloaded,
+          "runtime_verify",
         );
         if (verifyGuard) return verifyGuard;
       }
@@ -2957,6 +2965,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 ...policyBlockers,
               ];
               const scopeDetail = allViolations.map((v) => v.detail).join("; ");
+              const scopeProblemCode = scopeProblem(scopeAudit.violations); // The comment policy and the size limit are checks
               const scopeMsg = `Diff-scope/policy violation on task ${task.id} (blocked before merge): ${scopeDetail}`;
               options.onEvent?.(`[SCOPE-GUARD] ${scopeMsg}`);
               reloaded.context.issues = reloaded.context.issues ?? [];
@@ -2987,7 +2996,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 taskId: task.id,
                 worktree: wt.isolated ? wt.branchName : "shared",
                 verdict: "FAIL",
-                problem: { code: "out-of-scope", stage: "implementation" },
+                problem: { code: scopeProblemCode, stage: "implementation" },
                 durationMs: res.durationMs,
                 usage: res.usage,
                 summary: scopeMsg,
@@ -2996,7 +3005,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               return {
                 runId,
                 status: "BLOCKED",
-                problem: { code: "out-of-scope", stage: "implementation" },
+                problem: { code: scopeProblemCode, stage: "implementation" },
                 driver: implDriverId,
                 blockedReason: scopeMsg,
                 reconciliation: reconciliationSummary,
@@ -3258,6 +3267,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 "readonly",
                 waveRevBefore,
                 reloaded,
+                "implementation",
               );
               if (waveRevGuard) return waveRevGuard;
               waveBlocking = (waveRevRes.issues ?? []).filter((i) => i.severity === "blocking");
@@ -3567,7 +3577,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 return {
                   runId,
                   status: "BLOCKED",
-                  problem: { code: "out-of-scope", stage: "implementation" },
+                  problem: { code: scopeProblem(waveFixAudit.violations), stage: "implementation" },
                   driver: implDriverId,
                   blockedReason: scopeMsg,
                   reconciliation: reconciliationSummary,
@@ -3965,6 +3975,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         "readonly",
         twoAxisBefore,
         reloaded,
+        "validation",
       );
       if (twoAxisGuard) return twoAxisGuard;
       reloaded.context.stage.current = "validation";
@@ -4094,6 +4105,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           "verify",
           criticBefore,
           reloaded,
+          "validation",
         );
         if (criticGuard) return criticGuard;
 
@@ -4485,7 +4497,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   return {
     runId,
     status: "BLOCKED",
-    problem: { code: "other", stage: loadProject(rootDir, loadOpts).context.stage.current },
+    problem: { code: "other", stage: knownStage(loadProject(rootDir, loadOpts).context.stage.current) },
     driver: driverId,
     blockedReason: `Reached maxSteps (${maxSteps}) safety bound without completing.`,
     fixCyclesUsed,
