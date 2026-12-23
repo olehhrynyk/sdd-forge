@@ -1,8 +1,8 @@
 # A data product in Bitol's Open Data Product Standard (ODPS) v1.1.0.
 # Reference: https://bitol-io.github.io/open-data-product-standard/v1.1.0/
 #
-# What the standard has no field for goes into customProperties. The properties below are the ones the
-# SDD gates read: visibility, license and licenseUrl.
+# What the standard has no field for goes into customProperties, such as who may use the product and
+# under which license. The gates of SDD Forge read visibility, license and licenseUrl.
 apiVersion: v1.1.0
 kind: DataProduct
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: d7834d0cd91e36891df68511f3085c7142a1bca9e02444624acaf614da79db2e
-// body-sha256: c6a11b931871f6f59107564b221df81d6789b6c6a176fd78d79261f3e991d3ba
+// source-sha256: 2b5e285891cc6f72bd08c1e9ca1dd5fb1d23e171be69dff742d7fa168fa9987c
+// body-sha256: d01cb21570146defe45367070c5617eaf2edde67ef3d78e355dc0d5690dfede4
 // bun-version: 1.3.14
 // @bun
 
@@ -3693,7 +3693,7 @@ function readBounds(raw) {
     const single = SINGLE_LIMIT[name];
     if (single && (typeof value === "number" || typeof value === "boolean")) {
       const [symbol, compare] = single;
-      bounds.push({ expected: `${symbol} ${value}`, holds: (o) => compare(o, Number(value)) });
+      bounds.push({ expected: `${symbol} ${value}`, holds: (o) => compare(o, Number(value)), limits: [Number(value)] });
     }
     if ((name === "mustBeBetween" || name === "mustNotBeBetween") && Array.isArray(value)) {
       const [low, high] = value;
@@ -3702,7 +3702,8 @@ function readBounds(raw) {
       const inside = name === "mustBeBetween";
       bounds.push({
         expected: `${inside ? "" : "not "}between [${low}, ${high}]`,
-        holds: (o) => (o >= low && o <= high) === inside
+        holds: (o) => (o >= low && o <= high) === inside,
+        limits: [low, high]
       });
     }
   }
@@ -3716,6 +3717,7 @@ function readRule(raw, scope) {
   const severity = (text(raw.severity) ?? "error").toLowerCase();
   const place = [scope.table, scope.column].filter(Boolean).join(".");
   return {
+    id: text(raw.id) ?? text(raw.name),
     type,
     metric,
     query,

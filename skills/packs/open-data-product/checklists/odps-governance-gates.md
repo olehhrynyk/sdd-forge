@@ -13,7 +13,7 @@
 - [ ] Every column has a type, a classification and a description with its unit or time zone.
 - [ ] Quality rules are on the table or column they are about, and together cover completeness, uniqueness of the grain, and the business limits.
 - [ ] Service levels are numbers with units, and somebody measures them.
-- [ ] A breaking change has a new major version and a time in which the old port still works, approved by `data_product_owner` at Gate 3.
+- [ ] A breaking change has a new major version and a time in which the old port still works, approved by `data_product_owner` at Gate 3. (`bun src/cli.ts odps compare <old> <new>` lists them, and who uses the contract)
 
 ## 3. Legal
 - [ ] `license` is an SPDX id (such as `CC-BY-4.0`) or the name of the company's own terms; a public product has a `licenseUrl`. (auto)

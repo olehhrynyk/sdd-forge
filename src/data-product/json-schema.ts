@@ -1,6 +1,6 @@
 /**
- * Validates a value against the official JSON Schemas of ODCS and ODPS (drafts 2019-09 and 2020-12),
- * without dependencies.
+ * Validates a value against a JSON Schema (drafts 2019-09 and 2020-12), without dependencies: the
+ * official schemas of ODCS and ODPS, and the conditions in a policy.
  *
  * It knows the keywords those schemas use. A schema with any other keyword is refused, so an updated
  * schema can never be checked only in part.
@@ -23,7 +23,7 @@ const ANNOTATIONS = new Set(["$schema", "$id", "$comment", "$defs", "definitions
 const KEYWORDS = new Set([
   "$ref", "type", "enum", "const", "allOf", "anyOf", "oneOf", "not", "if", "then", "else",
   "properties", "patternProperties", "additionalProperties", "unevaluatedProperties", "required", "minProperties",
-  "items", "minItems", "maxItems", "uniqueItems",
+  "items", "contains", "minItems", "maxItems", "uniqueItems",
   "minLength", "maxLength", "pattern", "format",
   "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
 ]);
@@ -40,7 +40,7 @@ function typeOf(value: unknown): string {
 
 const isType = (value: unknown, type: string) => typeOf(value) === type || (type === "number" && typeOf(value) === "integer");
 
-function sameValue(a: unknown, b: unknown): boolean {
+export function sameValue(a: unknown, b: unknown): boolean {
   if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((x, i) => sameValue(x, b[i]));
   if (isObject(a)) {
     if (!isObject(b)) return false;
@@ -87,7 +87,11 @@ const errorsOf = (r: Result) => r.issues.filter((i) => i.level === "error");
 export class SchemaValidator {
   private readonly refs = new Map<string, Schema>();
 
-  constructor(private readonly root: Schema) {
+  /** `subject` is what an unknown field is not a field of. */
+  constructor(
+    private readonly root: Schema,
+    private readonly subject = "the standard",
+  ) {
     this.audit(root, "#", new Set());
   }
 
@@ -102,11 +106,12 @@ export class SchemaValidator {
       const next = `${at}/${keyword}`;
       if (keyword === "$ref") this.audit(this.resolve(value as string), String(value), seen);
       else if (keyword === "format" && !FORMATS[value as string]) throw new Error(`JSON Schema format '${value}' at ${at} is not supported.`);
+      else if (keyword === "pattern") new RegExp(value as string, "u");
       else if (["properties", "patternProperties"].includes(keyword)) {
         for (const [name, child] of Object.entries(value as object)) this.audit(child, `${next}/${name}`, seen);
       } else if (["allOf", "anyOf", "oneOf"].includes(keyword)) {
         for (const [i, child] of (value as Schema[]).entries()) this.audit(child, `${next}/${i}`, seen);
-      } else if (["not", "if", "then", "else", "items", "additionalProperties", "unevaluatedProperties"].includes(keyword)) {
+      } else if (["not", "if", "then", "else", "items", "contains", "additionalProperties", "unevaluatedProperties"].includes(keyword)) {
         this.audit(value as Schema, next, seen);
       }
     }
@@ -179,7 +184,9 @@ export class SchemaValidator {
 
     for (const child of (s.allOf as Schema[] | undefined) ?? []) include(this.run(child, value, path));
     this.checkAlternatives(s, value, path, result, include);
-    if (s.not !== undefined && errorsOf(this.run(s.not as Schema, value, path)).length === 0) fail("has a combination of fields that is not allowed");
+    if (s.not !== undefined && errorsOf(this.run(s.not as Schema, value, path)).length === 0) {
+      fail(isObject(value) ? "has a combination of fields that is not allowed" : `${show(value)} is not allowed`);
+    }
     if (s.if !== undefined) {
       const condition = this.run(s.if as Schema, value, path);
       const holds = errorsOf(condition).length === 0;
@@ -207,7 +214,7 @@ export class SchemaValidator {
     result.issues.push({
       path: [...path, name],
       level: "error",
-      message: `'${name}' is not a field of the standard here${near ? `. Did you mean '${near}'?` : ""}`,
+      message: `'${name}' is not a field of ${this.subject} here${near ? `. Did you mean '${near}'?` : ""}`,
     });
   }
 
@@ -229,6 +236,9 @@ export class SchemaValidator {
     if (s.uniqueItems === true) {
       const repeated = value.findIndex((item, i) => value.slice(0, i).some((other) => sameValue(other, item)));
       if (repeated >= 0) result.issues.push({ path: [...path, repeated], level: "error", message: `${show(value[repeated])} is in the list twice` });
+    }
+    if (s.contains !== undefined && !value.some((item, i) => errorsOf(this.run(s.contains as Schema, item, [...path, i])).length === 0)) {
+      fail(`has no item that fits ${show(s.contains)}`);
     }
     if (s.items !== undefined) for (const [i, item] of value.entries()) result.issues.push(...this.run(s.items as Schema, item, [...path, i]).issues);
   }

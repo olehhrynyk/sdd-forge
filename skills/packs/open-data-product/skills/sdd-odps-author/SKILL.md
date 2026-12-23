@@ -35,7 +35,15 @@ Another standard is also called ODPS: the Open Data Product **Specification** (`
    - One output port for each way to read the data, each with a `contractId`.
    - `team.members` names a person with the role `owner`.
    - `customProperties` has `visibility` (`public`, `private` or `internal`) and `license`; a public product also has `licenseUrl`. The gates read these.
-4. **Validate** with `bun skills/packs/open-data-product/scripts/validate-odps.ts <path/to/odps.yaml>`. It checks both files against the official schemas, the links between them, and the SDD rules. Fix every error and read every warning. Record the command and its output in `.sdd/audit/<initiative_id>.tsv`.
+4. **For a published contract, compare** the new files with the ones on the main branch, from the root of the repository:
+
+   ```bash
+   old=$(mktemp -d) && git archive "$(git merge-base main HEAD)" | tar -x -C "$old"
+   bun src/cli.ts odps compare "$old" .
+   ```
+
+   A `breaking` finding needs a decision that is recorded in `.sdd/context.yaml#decisions`: take the change back, keep the old version next to the new one, or raise the major version and tell the consumers it names. Read every `unclear` one.
+5. **Validate** with `bun skills/packs/open-data-product/scripts/validate-odps.ts <path/to/odps.yaml>`. It checks both files against the official schemas, the links between them, the SDD rules, and the company's rules in `data-product-policy.yaml` when the repository has that file. A rule is changed by whoever owns it, never to make a file pass. Fix every error and read every warning. Record the command and its output in `.sdd/audit/<initiative_id>.tsv`.
 
 ## Common Rationalizations
 
@@ -48,5 +56,6 @@ Another standard is also called ODPS: the Open Data Product **Specification** (`
 ## Exit Criteria
 
 - [ ] `odps.yaml` and every contract it links to come from confirmed decisions.
+- [ ] For a published contract, every breaking change that `odps compare` lists is a recorded decision.
 - [ ] `validate-odps.ts` exits with `0`, and every warning is fixed or explained in the audit trail.
 - [ ] Command and output are recorded in `.sdd/audit/<initiative_id>.tsv`.

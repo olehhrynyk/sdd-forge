@@ -1,4 +1,5 @@
 /** One view of a data product, whichever of the two ODPS standards describes it. */
+import { asObject as obj, asText as text, ownerOf } from "./contract.ts";
 import type { Path } from "./json-schema.ts";
 
 export interface OutputPort {
@@ -24,10 +25,13 @@ export interface DataProduct {
   specVersion: string;
   id?: string;
   name?: string;
+  version?: string;
   description?: string;
   status?: string;
   visibility?: string;
   owner?: string;
+  license?: string;
+  licenseUrl?: string;
   outputPorts: OutputPort[];
   /** Contracts this product depends on. */
   inputs: ContractLink[];
@@ -36,9 +40,7 @@ export interface DataProduct {
 }
 
 type Obj = Record<string, unknown>;
-const obj = (v: unknown): Obj => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Obj) : {});
 const list = (v: unknown): Obj[] => (Array.isArray(v) ? v.map(obj) : []);
-const text = (v: unknown): string | undefined => (v === undefined || v === null || typeof v === "object" ? undefined : String(v));
 
 /** A value from `customProperties`, the place both Bitol standards give to what they have no field for. */
 export function customProperty(holder: unknown, name: string): string | undefined {
@@ -47,17 +49,19 @@ export function customProperty(holder: unknown, name: string): string | undefine
 
 function readBitol(doc: Obj): DataProduct {
   const outputs = list(doc.outputPorts);
-  const members = list(obj(doc.team).members);
   const description = obj(doc.description);
   return {
     standard: "odps-bitol",
     specVersion: text(doc.apiVersion) ?? "",
     id: text(doc.id),
     name: text(doc.name),
+    version: text(doc.version),
     description: [description.purpose, description.usage].map(text).filter(Boolean).join(" ") || undefined,
     status: text(doc.status),
     visibility: customProperty(doc, "visibility"),
-    owner: text(members.find((m) => /owner/i.test(text(m.role) ?? ""))?.username) ?? text(obj(doc.team).name),
+    owner: ownerOf(doc),
+    license: customProperty(doc, "license"),
+    licenseUrl: customProperty(doc, "licenseUrl"),
     outputPorts: outputs.map((port, i) => ({
       name: text(port.name) ?? `#${i + 1}`,
       version: text(port.version),
@@ -86,16 +90,20 @@ function readOdpi(doc: Obj): DataProduct {
   const details = obj(language && languages[language]);
   const holder = obj(product.dataHolder);
   const contract = obj(product.contract);
+  const license = obj(product.license);
   const location = text(contract.contractURL) ?? text(contract.$ref);
   return {
     standard: "odps-odpi",
     specVersion: text(doc.version) ?? "",
     id: text(details.productID),
     name: text(details.name),
+    version: text(details.productVersion),
     description: text(details.description),
     status: text(details.status),
     visibility: text(details.visibility),
     owner: text(holder.owner) ?? text(holder.organization) ?? text(obj(Object.values(holder)[0]).legalName),
+    license: text(license.name) ?? text(obj(license.scope).definition),
+    licenseUrl: text(license.url),
     outputPorts: Object.entries(obj(product.dataAccess)).map(([name, port]) => ({
       name,
       type: text(obj(port).outputPortType),

@@ -163,6 +163,23 @@ describe("which files are checked", () => {
     expect(check({ "old/x.odcs.yaml": "a: 1\n" }, { exclude: ["old"] }).lines).toEqual([]);
   });
 
+  test("a table or column that is there twice", () => {
+    const names = `schema:\n  - name: t\n    properties:\n      - {name: a}\n      - {name: b, logicalType: object, properties: [{name: a}, {name: a}]}\n      - {name: a}\n`;
+    expect(check({ "c.odcs.yaml": contract(names) }).lines).toEqual([
+      "error duplicate-name c.odcs.yaml:10 Column 't.b.a' is there twice, so it is not clear which one counts.",
+      "error duplicate-name c.odcs.yaml:11 Column 't.a' is there twice, so it is not clear which one counts.",
+    ]);
+  });
+
+  test("open questions are listed, without the secrets next to them", () => {
+    const { lines } = check({ "c.odcs.yaml": contract(`name: "TODO: which name?"\n# FIXME AKIA${"ABCDEFGHIJKLMNOP"}\n`) });
+    expect(lines).toEqual(["warning todo c.odcs.yaml:6 Still open: which name?", expect.stringContaining("error secret c.odcs.yaml:7"), "warning todo c.odcs.yaml:7 Still open."]);
+  });
+
+  test("a catalog may have a copy of our contract", () => {
+    expect(check({ "own/c.odcs.yaml": contract(), "own/p.odps.yaml": product(PORT), "catalog/c.odcs.yaml": contract() }, { paths: ["own"], contracts: ["catalog"] }).lines).toEqual([]);
+  });
+
   test("secrets are found and never repeated", () => {
     const { lines } = check({ "c.odcs.yaml": contract(`description:\n  usage: "AKIA${"ABCDEFGHIJKLMNOP"}"\n`) });
     expect(lines.join()).toContain("error secret c.odcs.yaml:7");

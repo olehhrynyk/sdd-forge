@@ -28,8 +28,9 @@ bun src/cli.ts odps validate data-products/<domain>/<name>/odps.yaml   # `sdd od
 It checks, in this order:
 
 1. **The official schemas**, for ODCS 3.0 to 3.2, Bitol ODPS 1.0 and 1.1, and ODPI ODPS 4.0 and 4.1. ODPI's published 4.0 schema rejects the examples in its own documentation, so 4.0 files are checked with the 4.1 schema.
-2. **The links**: every `contractId` leads to a contract, no contract or port is there twice.
-3. **SDD rules**, marked as such in the output. They are ours, not the standard's: an owner, a visibility, a license, a type for every column, and no personal data in a public product. The approval gates depend on them.
+2. **The links**: every `contractId` leads to a contract, and no contract, port, table or column is there twice.
+3. **SDD rules**, marked as such in the output. They are ours, not the standard's: an owner, a visibility, a license, a type for every column, no personal data in a public product, and no `TODO` left. The approval gates depend on them. They are in [`policy.yaml`](../../skills/packs/open-data-product/policy.yaml) of the pack.
+4. **Company rules**, when the repository has a `data-product-policy.yaml`.
 
 The same command runs in the spec and review gatekeepers and in the Factory.
 
@@ -43,9 +44,38 @@ The same command runs in the spec and review gatekeepers and in the Factory.
 | `"rowCountMatch" is not one of ...` | Write it as a rule with `type: sql`. |
 | `must be text, but 1.0 without quotes is not` | Put the value in quotes. |
 
+## Rules of your company
+
+Copy `skills/packs/open-data-product/templates/data-product-policy.yaml` to the root of the repository and change it. The comments in it explain the format: each rule names what it looks at, a field, and what the value must be, as a JSON Schema.
+
+```yaml
+- id: column-classification
+  for: column
+  field: classification
+  must: { enum: [public, internal, confidential, restricted] }
+  why: Access is granted by classification.
+```
+
+The rules apply to every product of the repository, in the gates and in the Factory, on top of the SDD rules. A field that is missing breaks its rule unless the rule is `optional`. Exceptions need a reason and a last day. A mistake in the file blocks, so a typo cannot switch a rule off.
+
+## What a change breaks
+
+```bash
+old=$(mktemp -d) && git archive "$(git merge-base main HEAD)" | tar -x -C "$old"
+bun src/cli.ts odps compare "$old" .      # `sdd odps compare` in your own repository
+```
+
+| Finding | Meaning |
+|---|---|
+| `breaking` | The new version allows something that the old one ruled out: a column is gone, a value may be empty, a limit is looser, a server moved. An error, or a warning when the major version went up. |
+| `unclear` | A person has to judge it: another calculation, grain, classification or price. |
+| `version-number` | The version does not fit the changes. |
+
+It also names the products that use a changed contract; add those of other teams with `--contracts <folder>`. For columns, types, keys, limits and quality rules it follows the same principle as `datacontract breaking` of the Data Contract CLI. `src/data-product/compare.ts` has the rules.
+
 ## In other repositories
 
-`skills/standalone/data-product/` is the same check as a skill in one folder, for repositories without SDD Forge. It runs on Node 18+ or Bun and needs no packages. It reports what the standards say and leaves out the SDD rules. Its [README](../../skills/standalone/data-product/README.md) covers installation, CI and baselines for old findings.
+`skills/standalone/data-product/` has the same check, policy and comparison as a skill in one folder, for repositories without SDD Forge, and guides an agent in writing a new contract. It runs on Node 18+ or Bun and needs no packages. It leaves out the SDD rules. Its [README](../../skills/standalone/data-product/README.md) covers installation, CI, SARIF reports for code scanning, and baselines for old findings.
 
 ## Updating the official schemas
 

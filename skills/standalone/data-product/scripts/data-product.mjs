@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 879754fd1f8987821bc2b944ba0c746b5f51ea57743110791b85132001025d5b
-// body-sha256: 1e2e398520ce5ff4d75724ca3a2abb003fbc62606ba51181c08089f1e9167ea5
+// source-sha256: ea4620e89c8cc426c0a8ffc4f0b5cc841524d38c9663dca11c87eb777ed27565
+// body-sha256: 946f692bcb7f84626fe658b785ee30591506502dd74d4b186932e648104fd49e
 // bun-version: 1.3.14
-// src/data-product/cli.ts
-import fs2 from "node:fs";
-import path2 from "node:path";
+// src/data-product/command.ts
+import fs3 from "node:fs";
+import path4 from "node:path";
 
 // src/data-product/check.ts
 import fs from "node:fs";
@@ -34,77 +34,120 @@ var SECRET_PATTERNS = [
   }
 ];
 
+// src/data-product/contract.ts
+var asObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v) ? v : {};
+var asText = (v) => v === undefined || v === null || typeof v === "object" ? undefined : String(v);
+var entriesOf = (v) => Array.isArray(v) ? v.flatMap((raw, index) => typeof raw === "object" && raw !== null && !Array.isArray(raw) ? [{ raw, index }] : []) : [];
+function readColumns(list, path, parent) {
+  return entriesOf(list).flatMap(({ raw, index }) => {
+    const name = asText(raw.name) ?? `#${index + 1}`;
+    const column = { name: parent ? `${parent.name}.${name}` : name, physicalName: asText(raw.physicalName) ?? name, raw, path: [...path, index], parent };
+    return [column, ...readInner(column)];
+  });
+}
+function readInner(parent) {
+  const map = asObject(parent.raw.map);
+  const parts = [
+    { inner: parent.raw.items, at: ["items"], suffix: "[]" },
+    { inner: map.key, at: ["map", "key"], suffix: "{key}" },
+    { inner: map.value, at: ["map", "value"], suffix: "{value}" }
+  ].flatMap(({ inner, at, suffix }) => {
+    const raw = asObject(inner);
+    if (Object.keys(raw).length === 0)
+      return [];
+    const column = { name: `${parent.name}${suffix}`, physicalName: suffix, raw, path: [...parent.path, ...at], parent };
+    return [column, ...readInner(column)];
+  });
+  return [...readColumns(parent.raw.properties, [...parent.path, "properties"], parent), ...parts];
+}
+function readTables(doc) {
+  return entriesOf(doc.schema).map(({ raw, index }) => {
+    const name = asText(raw.name) ?? `#${index + 1}`;
+    const path = ["schema", index];
+    return { name, physicalName: asText(raw.physicalName) ?? name, raw, path, columns: readColumns(raw.properties, [...path, "properties"]) };
+  });
+}
+function ownerOf(doc) {
+  const members = entriesOf(Array.isArray(doc.team) ? doc.team : asObject(doc.team).members);
+  const owner = members.find(({ raw }) => /owner/i.test(asText(raw.role) ?? ""))?.raw;
+  return asText(owner?.username) ?? asText(owner?.name) ?? asText(asObject(doc.team).name);
+}
+
 // src/data-product/product.ts
-var obj = (v) => typeof v === "object" && v !== null && !Array.isArray(v) ? v : {};
-var list = (v) => Array.isArray(v) ? v.map(obj) : [];
-var text = (v) => v === undefined || v === null || typeof v === "object" ? undefined : String(v);
+var list = (v) => Array.isArray(v) ? v.map(asObject) : [];
 function customProperty(holder, name) {
-  return text(list(obj(holder).customProperties).find((p) => p.property === name)?.value);
+  return asText(list(asObject(holder).customProperties).find((p) => p.property === name)?.value);
 }
 function readBitol(doc) {
   const outputs = list(doc.outputPorts);
-  const members = list(obj(doc.team).members);
-  const description = obj(doc.description);
+  const description = asObject(doc.description);
   return {
     standard: "odps-bitol",
-    specVersion: text(doc.apiVersion) ?? "",
-    id: text(doc.id),
-    name: text(doc.name),
-    description: [description.purpose, description.usage].map(text).filter(Boolean).join(" ") || undefined,
-    status: text(doc.status),
+    specVersion: asText(doc.apiVersion) ?? "",
+    id: asText(doc.id),
+    name: asText(doc.name),
+    version: asText(doc.version),
+    description: [description.purpose, description.usage].map(asText).filter(Boolean).join(" ") || undefined,
+    status: asText(doc.status),
     visibility: customProperty(doc, "visibility"),
-    owner: text(members.find((m) => /owner/i.test(text(m.role) ?? ""))?.username) ?? text(obj(doc.team).name),
+    owner: ownerOf(doc),
+    license: customProperty(doc, "license"),
+    licenseUrl: customProperty(doc, "licenseUrl"),
     outputPorts: outputs.map((port, i) => ({
-      name: text(port.name) ?? `#${i + 1}`,
-      version: text(port.version),
-      type: text(port.type),
+      name: asText(port.name) ?? `#${i + 1}`,
+      version: asText(port.version),
+      type: asText(port.type),
       format: customProperty(port, "format"),
-      contractId: text(port.contractId),
+      contractId: asText(port.contractId),
       path: ["outputPorts", i]
     })),
     inputs: [
-      ...list(doc.inputPorts).map((port, i) => ({ contractId: text(port.contractId), path: ["inputPorts", i, "contractId"] })),
+      ...list(doc.inputPorts).map((port, i) => ({ contractId: asText(port.contractId), path: ["inputPorts", i, "contractId"] })),
       ...outputs.flatMap((port, i) => list(port.inputContracts).map((input, j) => ({
-        contractId: text(input.id),
-        version: text(input.version),
+        contractId: asText(input.id),
+        version: asText(input.version),
         path: ["outputPorts", i, "inputContracts", j]
       })))
     ]
   };
 }
 function readOdpi(doc) {
-  const product = obj(doc.product);
-  const languages = obj(product.details);
+  const product = asObject(doc.product);
+  const languages = asObject(product.details);
   const language = "en" in languages ? "en" : Object.keys(languages)[0];
-  const details = obj(language && languages[language]);
-  const holder = obj(product.dataHolder);
-  const contract = obj(product.contract);
-  const location = text(contract.contractURL) ?? text(contract.$ref);
+  const details = asObject(language && languages[language]);
+  const holder = asObject(product.dataHolder);
+  const contract = asObject(product.contract);
+  const license = asObject(product.license);
+  const location = asText(contract.contractURL) ?? asText(contract.$ref);
   return {
     standard: "odps-odpi",
-    specVersion: text(doc.version) ?? "",
-    id: text(details.productID),
-    name: text(details.name),
-    description: text(details.description),
-    status: text(details.status),
-    visibility: text(details.visibility),
-    owner: text(holder.owner) ?? text(holder.organization) ?? text(obj(Object.values(holder)[0]).legalName),
-    outputPorts: Object.entries(obj(product.dataAccess)).map(([name, port]) => ({
+    specVersion: asText(doc.version) ?? "",
+    id: asText(details.productID),
+    name: asText(details.name),
+    version: asText(details.productVersion),
+    description: asText(details.description),
+    status: asText(details.status),
+    visibility: asText(details.visibility),
+    owner: asText(holder.owner) ?? asText(holder.organization) ?? asText(asObject(Object.values(holder)[0]).legalName),
+    license: asText(license.name) ?? asText(asObject(license.scope).definition),
+    licenseUrl: asText(license.url),
+    outputPorts: Object.entries(asObject(product.dataAccess)).map(([name, port]) => ({
       name,
-      type: text(obj(port).outputPortType),
-      format: text(obj(port).format),
-      contractId: text(contract.id),
+      type: asText(asObject(port).outputPortType),
+      format: asText(asObject(port).format),
+      contractId: asText(contract.id),
       path: ["product", "dataAccess", name]
     })),
     inputs: [],
-    ...product.contract ? { contract: { contractId: text(contract.id), location, path: ["product", "contract", ...contract.contractURL ? ["contractURL"] : []] } } : {}
+    ...product.contract ? { contract: { contractId: asText(contract.id), location, path: ["product", "contract", ...contract.contractURL ? ["contractURL"] : []] } } : {}
   };
 }
 function readDataProduct(doc) {
-  const d = obj(doc);
+  const d = asObject(doc);
   if (d.kind === "DataProduct")
     return readBitol(d);
-  if ("details" in obj(d.product))
+  if ("details" in asObject(d.product))
     return readOdpi(d);
   return;
 }
@@ -11674,6 +11717,7 @@ var KEYWORDS = new Set([
   "required",
   "minProperties",
   "items",
+  "contains",
   "minItems",
   "maxItems",
   "uniqueItems",
@@ -11709,8 +11753,8 @@ function sameValue(a, b) {
   }
   return Object.is(a, b);
 }
-function isDate(text2) {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text2);
+function isDate(text) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
   if (!match)
     return false;
   const [year, month, day] = match.slice(1).map(Number);
@@ -11727,17 +11771,19 @@ var FORMATS = {
   "uri-reference": (t) => /^[^\s<>"{}|\\^`]*$/.test(t)
 };
 var show = (value) => {
-  const text2 = JSON.stringify(value) ?? "nothing";
-  return text2.length > 60 ? `${text2.slice(0, 57)}...` : text2;
+  const text = JSON.stringify(value) ?? "nothing";
+  return text.length > 60 ? `${text.slice(0, 57)}...` : text;
 };
 var article = (type) => /^[aeio]/.test(type) ? `an ${type}` : `a ${type}`;
 var errorsOf = (r) => r.issues.filter((i) => i.level === "error");
 
 class SchemaValidator {
   root;
+  subject;
   refs = new Map;
-  constructor(root) {
+  constructor(root, subject = "the standard") {
     this.root = root;
+    this.subject = subject;
     this.audit(root, "#", new Set);
   }
   audit(schema, at, seen) {
@@ -11756,13 +11802,15 @@ class SchemaValidator {
         this.audit(this.resolve(value), String(value), seen);
       else if (keyword === "format" && !FORMATS[value])
         throw new Error(`JSON Schema format '${value}' at ${at} is not supported.`);
+      else if (keyword === "pattern")
+        new RegExp(value, "u");
       else if (["properties", "patternProperties"].includes(keyword)) {
         for (const [name, child] of Object.entries(value))
           this.audit(child, `${next}/${name}`, seen);
       } else if (["allOf", "anyOf", "oneOf"].includes(keyword)) {
         for (const [i, child] of value.entries())
           this.audit(child, `${next}/${i}`, seen);
-      } else if (["not", "if", "then", "else", "items", "additionalProperties", "unevaluatedProperties"].includes(keyword)) {
+      } else if (["not", "if", "then", "else", "items", "contains", "additionalProperties", "unevaluatedProperties"].includes(keyword)) {
         this.audit(value, next, seen);
       }
     }
@@ -11843,8 +11891,9 @@ class SchemaValidator {
     for (const child of s.allOf ?? [])
       include(this.run(child, value, path));
     this.checkAlternatives(s, value, path, result, include);
-    if (s.not !== undefined && errorsOf(this.run(s.not, value, path)).length === 0)
-      fail("has a combination of fields that is not allowed");
+    if (s.not !== undefined && errorsOf(this.run(s.not, value, path)).length === 0) {
+      fail(isObject(value) ? "has a combination of fields that is not allowed" : `${show(value)} is not allowed`);
+    }
     if (s.if !== undefined) {
       const condition = this.run(s.if, value, path);
       const holds = errorsOf(condition).length === 0;
@@ -11877,7 +11926,7 @@ class SchemaValidator {
     result.issues.push({
       path: [...path, name],
       level: "error",
-      message: `'${name}' is not a field of the standard here${near ? `. Did you mean '${near}'?` : ""}`
+      message: `'${name}' is not a field of ${this.subject} here${near ? `. Did you mean '${near}'?` : ""}`
     });
   }
   checkString(s, value, path, result) {
@@ -11903,6 +11952,9 @@ class SchemaValidator {
       const repeated = value.findIndex((item, i) => value.slice(0, i).some((other) => sameValue(other, item)));
       if (repeated >= 0)
         result.issues.push({ path: [...path, repeated], level: "error", message: `${show(value[repeated])} is in the list twice` });
+    }
+    if (s.contains !== undefined && !value.some((item, i) => errorsOf(this.run(s.contains, item, [...path, i])).length === 0)) {
+      fail(`has no item that fits ${show(s.contains)}`);
     }
     if (s.items !== undefined)
       for (const [i, item] of value.entries())
@@ -12075,35 +12127,35 @@ var MAX_DEPTH = 100;
 var MAX_NODES = 200000;
 var INT = /^[-+]?[0-9]+$/;
 var FLOAT = /^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$/;
-function readPlain(text2) {
-  if (/^(?:~|null|Null|NULL|)$/.test(text2))
+function readPlain(text) {
+  if (/^(?:~|null|Null|NULL|)$/.test(text))
     return null;
-  if (/^(?:true|True|TRUE)$/.test(text2))
+  if (/^(?:true|True|TRUE)$/.test(text))
     return true;
-  if (/^(?:false|False|FALSE)$/.test(text2))
+  if (/^(?:false|False|FALSE)$/.test(text))
     return false;
-  if (INT.test(text2) || FLOAT.test(text2))
-    return Number(text2);
-  if (/^0o[0-7]+$/.test(text2) || /^0x[0-9a-fA-F]+$/.test(text2))
-    return Number(text2);
-  if (/^[-+]?\.(?:inf|Inf|INF)$/.test(text2))
-    return text2.startsWith("-") ? -Infinity : Infinity;
-  if (/^\.(?:nan|NaN|NAN)$/.test(text2))
+  if (INT.test(text) || FLOAT.test(text))
+    return Number(text);
+  if (/^0o[0-7]+$/.test(text) || /^0x[0-9a-fA-F]+$/.test(text))
+    return Number(text);
+  if (/^[-+]?\.(?:inf|Inf|INF)$/.test(text))
+    return text.startsWith("-") ? -Infinity : Infinity;
+  if (/^\.(?:nan|NaN|NAN)$/.test(text))
     return NaN;
-  return text2;
+  return text;
 }
-function yaml11Reading(text2) {
-  if (/^(?:yes|Yes|YES|on|On|ON)$/.test(text2))
+function yaml11Reading(text) {
+  if (/^(?:yes|Yes|YES|on|On|ON)$/.test(text))
     return "true";
-  if (/^(?:no|No|NO|off|Off|OFF)$/.test(text2))
+  if (/^(?:no|No|NO|off|Off|OFF)$/.test(text))
     return "false";
-  if (/^[-+]?0[0-9]+$/.test(text2))
-    return /[89]/.test(text2) ? `the text "${text2}"` : `the octal number ${Number.parseInt(text2, 8)}`;
-  if (/^[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+$/.test(text2)) {
-    return `the number ${text2.replaceAll("_", "").split(":").reduce((sum, part) => sum * 60 + Number(part), 0)}`;
+  if (/^[-+]?0[0-9]+$/.test(text))
+    return /[89]/.test(text) ? `the text "${text}"` : `the octal number ${Number.parseInt(text, 8)}`;
+  if (/^[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+$/.test(text)) {
+    return `the number ${text.replaceAll("_", "").split(":").reduce((sum, part) => sum * 60 + Number(part), 0)}`;
   }
-  if (/^[-+]?[1-9][0-9]*_[0-9_]*$/.test(text2))
-    return `the number ${text2.replaceAll("_", "")}`;
+  if (/^[-+]?[1-9][0-9]*_[0-9_]*$/.test(text))
+    return `the number ${text.replaceAll("_", "")}`;
   return;
 }
 var ESCAPES = {
@@ -12148,10 +12200,10 @@ class Reader {
   lineStarts = [0];
   anchors = new Map;
   depth = 0;
-  constructor(text2) {
-    this.text = text2;
-    for (let i = 0;i < text2.length; i++)
-      if (text2[i] === `
+  constructor(text) {
+    this.text = text;
+    for (let i = 0;i < text.length; i++)
+      if (text[i] === `
 `)
         this.lineStarts.push(i + 1);
   }
@@ -12790,9 +12842,9 @@ function foldBlock(lines) {
   return out;
 }
 function parseYaml(source) {
-  const text2 = source.replace(/^\uFEFF/, "").replace(/\r\n?/g, `
+  const text = source.replace(/^\uFEFF/, "").replace(/\r\n?/g, `
 `);
-  const reader = new Reader(text2);
+  const reader = new Reader(text);
   const root = reader.read();
   const ambiguous = [];
   let nodes = 0;
@@ -12843,11 +12895,32 @@ function parseYaml(source) {
 }
 
 // src/data-product/check.ts
+var isContract = ({ doc }) => doc.kind === "DataContract" && typeof doc.id === "string";
+var isProduct = (d) => d.product !== undefined;
+var versionOf = ({ doc }) => doc.version === undefined || doc.version === null ? undefined : String(doc.version);
+function contractsOf(source, port, documents) {
+  const location = source.product.contract?.location;
+  const file = location && !/^(?:[a-z][a-z0-9+.-]*:|#)/i.test(location) ? path.resolve(path.dirname(source.file), location) : undefined;
+  const found = documents.filter((d) => isContract(d) && (file ? d.file === file : d.doc.id === port.contractId));
+  return found.some((d) => !d.foreign) ? found.filter((d) => !d.foreign) : found;
+}
 var SKIPPED_FOLDERS = new Set(["node_modules", "venv", "site-packages", "__pycache__", "dbt_packages", "target"]);
 var NAMED_FILE = /\.(?:odcs|odps)\.(?:ya?ml|json)$/i;
 var MAX_BYTES = 1e7;
 function formatPath(segments) {
   return segments.map((s, i) => typeof s === "number" ? `[${s}]` : i === 0 ? s : `.${s}`).join("");
+}
+function findingAt(source, level, rule, at, message) {
+  let node = source.yaml.value;
+  const names = at.map((segment) => {
+    node = node?.[segment];
+    if (typeof segment === "string")
+      return segment;
+    const { name, property, server, username, id } = node ?? {};
+    return { entry: [name, property, server, username, id].find((v) => typeof v === "string") ?? segment };
+  });
+  const place = names.map((s, i) => typeof s === "object" ? `[${s.entry}]` : i === 0 ? s : `.${s}`).join("");
+  return { level, rule, file: source.shown, ...source.yaml.locate(at), path: formatPath(at), place, message };
 }
 function looksRelevant(file, content) {
   if (NAMED_FILE.test(file))
@@ -12859,6 +12932,7 @@ function looksRelevant(file, content) {
     return true;
   return /^["']?product["']?\s*:/m.test(content) && content.includes("opendataproducts");
 }
+var isSkill = (folder) => fs.existsSync(path.join(folder, "SKILL.md"));
 function findFiles(target, excluded) {
   if (fs.statSync(target).isFile())
     return [target];
@@ -12867,7 +12941,7 @@ function findFiles(target, excluded) {
     if (excluded(full))
       return [];
     if (entry.isDirectory())
-      return entry.name.startsWith(".") || SKIPPED_FOLDERS.has(entry.name) ? [] : findFiles(full, excluded);
+      return entry.name.startsWith(".") || SKIPPED_FOLDERS.has(entry.name) || isSkill(full) ? [] : findFiles(full, excluded);
     return entry.isFile() && (/\.ya?ml$/i.test(entry.name) || NAMED_FILE.test(entry.name)) ? [full] : [];
   });
 }
@@ -12876,22 +12950,26 @@ class Checker {
   cwd;
   findings = [];
   files = [];
-  contracts = new Map;
-  products = [];
+  documents = [];
   constructor(cwd) {
     this.cwd = cwd;
+  }
+  contracts(id) {
+    return this.documents.filter((d) => isContract(d) && d.doc.id === id);
   }
   relative(file) {
     return (path.relative(this.cwd, file) || path.basename(file)).split(path.sep).join("/");
   }
   add(level, rule, source, at, message) {
-    const position = Array.isArray(at) ? source.yaml?.locate(at) ?? { line: 1, column: 1 } : at;
-    this.findings.push({ level, rule, file: this.relative(source.file), ...position, path: Array.isArray(at) ? formatPath(at) : "", message });
+    this.findings.push(findingAt(source, level, rule, at, message));
+  }
+  addAtLine(level, rule, file, position, message) {
+    this.findings.push({ level, rule, file: this.relative(file), ...position, path: "", place: "", message });
   }
   load(file, named) {
     if (fs.statSync(file).size > MAX_BYTES) {
       if (named || NAMED_FILE.test(file))
-        this.add("error", "unreadable", { file }, { line: 1, column: 1 }, "The file is larger than 10 MB.");
+        this.addAtLine("error", "unreadable", file, { line: 1, column: 1 }, "The file is larger than 10 MB.");
       return;
     }
     const content = fs.readFileSync(file, "utf8");
@@ -12901,33 +12979,32 @@ class Checker {
       const yaml = parseYaml(content);
       for (const [i, line] of content.split(`
 `).entries()) {
-        for (const { label, regex } of SECRET_PATTERNS) {
-          if (regex.test(line))
-            this.add("error", "secret", { file }, { line: i + 1, column: 1 }, `This line holds a secret (${label}). Remove it, change the secret, and use \${VARIABLE} here.`);
+        const secrets = SECRET_PATTERNS.filter(({ regex }) => regex.test(line));
+        for (const { label } of secrets) {
+          this.addAtLine("error", "secret", file, { line: i + 1, column: 1 }, `This line holds a secret (${label}). Remove it, change the secret, and use \${VARIABLE} here.`);
         }
+        const open = /\b(?:TODO|FIXME)\b[:\s]*(.*)/.exec(line);
+        const what = secrets.length === 0 ? open?.[1].trim().replace(/["']$/, "").slice(0, 120) : "";
+        if (open)
+          this.addAtLine("warning", "todo", file, { line: i + 1, column: open.index + 1 }, what ? `Still open: ${what}` : "Still open.");
       }
-      return { file, yaml, doc: yaml.value ?? {} };
+      const doc = yaml.value ?? {};
+      return { file, shown: this.relative(file), yaml, doc, product: readDataProduct(doc), foreign: false };
     } catch (err) {
       if (!(err instanceof YamlError))
         throw err;
-      this.add("error", "yaml", { file }, err.position, err.message);
+      this.addAtLine("error", "yaml", file, err.position, err.message);
       return;
     }
   }
-  indexContract({ doc, file }) {
-    if (doc.kind !== "DataContract" || typeof doc.id !== "string")
-      return;
-    const known = this.contracts.get(doc.id) ?? [];
-    if (!known.some((c) => c.file === file))
-      this.contracts.set(doc.id, [...known, { file, version: doc.version === undefined ? undefined : String(doc.version) }]);
-  }
-  knownContracts() {
-    return [...this.contracts].flatMap(([id, copies]) => copies.map((copy) => ({ id, ...copy })));
-  }
-  addForeignContracts(file) {
+  addForeign(file) {
+    const known = this.documents.find((d) => d.file === file);
+    if (known)
+      return known;
     const loaded = this.quietly(() => this.load(file, false));
     if (loaded)
-      this.indexContract(loaded);
+      this.documents.push({ ...loaded, foreign: true });
+    return loaded;
   }
   quietly(read) {
     const before = this.findings.length;
@@ -12947,7 +13024,7 @@ class Checker {
       this.add("error", "unknown-standard", loaded, [], "This is not an ODCS contract or an ODPS product. A contract has 'kind: DataContract', a product 'kind: DataProduct'.");
       return;
     }
-    const product = readDataProduct(doc);
+    const { product } = loaded;
     const id = product ? product.id : typeof doc.id === "string" ? doc.id : undefined;
     this.files.push({ file: this.relative(file), standard: recognised.standard, label: recognised.label, id });
     if (recognised.problem)
@@ -12959,26 +13036,37 @@ class Checker {
       const message = needsQuotes ? `must be text, but ${plain} without quotes is not. Write "${plain}"` : issue.message + hint;
       this.add(issue.level, issue.level === "error" ? "schema" : "format", loaded, issue.path, message);
     }
-    for (const { path: at, text: text2, readAs } of yaml.ambiguous) {
-      this.add("warning", "yaml-ambiguous", loaded, at, `Some tools read ${text2} without quotes as ${readAs}. Put it in quotes.`);
+    for (const { path: at, text, readAs } of yaml.ambiguous) {
+      this.add("warning", "yaml-ambiguous", loaded, at, `Some tools read ${text} without quotes as ${readAs}. Put it in quotes.`);
     }
-    this.indexContract(loaded);
-    if (product)
-      this.products.push({ ...loaded, product });
+    this.documents.push(loaded);
+    if (!product)
+      this.checkNames(loaded);
   }
-  checkLinks() {
-    const linked = new Set(this.products.flatMap(({ product }) => [...product.outputPorts, ...product.inputs].map((link) => link.contractId)));
-    for (const [id, copies] of this.contracts) {
-      for (const [i, copy] of copies.entries()) {
-        const same = copies.slice(0, i).find((c) => c.version === copy.version);
-        if (same && this.files.some((f) => f.file === this.relative(copy.file))) {
-          const source = this.quietly(() => this.load(copy.file, true));
-          const consequence = linked.has(id) ? "A product links to it, and it is not clear which one counts." : "A link to it would have two meanings.";
-          this.add(linked.has(id) ? "error" : "warning", "duplicate-contract", source, ["id"], `Contract '${id}' version ${copy.version ?? "(none)"} is also in ${this.relative(same.file)}. ${consequence}`);
-        }
+  checkNames(source) {
+    const tables = readTables(source.doc);
+    for (const [what, things] of [["Table '", tables], ...tables.map((t) => [`Column '${t.name}.`, t.columns])]) {
+      const seen = new Set;
+      for (const { name, path: at } of things) {
+        if (seen.has(name))
+          this.add("error", "duplicate-name", source, at, `${what}${name}' is there twice, so it is not clear which one counts.`);
+        seen.add(name);
       }
     }
-    for (const source of this.products) {
+  }
+  checkLinks() {
+    const products = this.documents.filter(isProduct).filter((d) => !d.foreign);
+    const linked = new Set(products.flatMap(({ product }) => [...product.outputPorts, ...product.inputs].map((link) => link.contractId)));
+    const contracts = this.documents.filter((d) => isContract(d) && !d.foreign);
+    for (const [i, copy] of contracts.entries()) {
+      const id = copy.doc.id;
+      const same = contracts.slice(0, i).find((c) => c.doc.id === id && versionOf(c) === versionOf(copy));
+      if (!same)
+        continue;
+      const consequence = linked.has(id) ? "A product links to it, and it is not clear which one counts." : "A link to it would have two meanings.";
+      this.add(linked.has(id) ? "error" : "warning", "duplicate-contract", copy, ["id"], `Contract '${id}' version ${versionOf(copy) ?? "(none)"} is also in ${same.shown}. ${consequence}`);
+    }
+    for (const source of products) {
       if (source.product.standard === "odps-bitol")
         this.checkBitolLinks(source);
       else
@@ -12995,16 +13083,16 @@ class Checker {
       }
       if (!port.contractId)
         this.add("warning", "port-without-contract", source, port.path, `Output port '${port.name}' has no contractId, so consumers cannot see what it promises.`);
-      else if (!this.contracts.has(port.contractId)) {
+      else if (this.contracts(port.contractId).length === 0) {
         this.add("error", "missing-contract", source, [...port.path, "contractId"], `No contract has the id '${port.contractId}'. If it is kept somewhere else, add that folder with --contracts.`);
       }
     }
     for (const input of inputs) {
-      const found = input.contractId && this.contracts.get(input.contractId);
-      if (input.contractId && !found) {
+      const found = input.contractId ? this.contracts(input.contractId) : [];
+      if (input.contractId && found.length === 0) {
         this.add("warning", "missing-input-contract", source, input.path, `The input contract '${input.contractId}' was not found. If it is kept somewhere else, add that folder with --contracts.`);
-      } else if (found && input.version && !found.some((c) => c.version === input.version)) {
-        this.add("warning", "missing-input-contract", source, input.path, `Version ${input.version} of the input contract '${input.contractId}' was not found, only ${found.map((c) => c.version).join(", ")}.`);
+      } else if (input.contractId && input.version && !found.some((c) => versionOf(c) === input.version)) {
+        this.add("warning", "missing-input-contract", source, input.path, `Version ${input.version} of the input contract '${input.contractId}' was not found, only ${found.map(versionOf).join(", ")}.`);
       }
     }
   }
@@ -13017,7 +13105,7 @@ class Checker {
     if (!contract?.location || contract.location.startsWith("#"))
       return;
     if (/^[a-z][a-z0-9+.-]*:/i.test(contract.location)) {
-      if (!contract.contractId || !this.contracts.has(contract.contractId)) {
+      if (!contract.contractId || this.contracts(contract.contractId).length === 0) {
         this.add("warning", "missing-contract", source, contract.path, "The contract is behind a URL. This check does not use the network, so the link was not checked.");
       }
       return;
@@ -13027,7 +13115,7 @@ class Checker {
       this.add("error", "missing-contract", source, contract.path, `The contract file '${contract.location}' does not exist.`);
       return;
     }
-    const linked = this.quietly(() => this.load(file, true));
+    const linked = this.addForeign(file);
     if (linked && contract.contractId && linked.doc.id !== contract.contractId) {
       this.add("error", "contract-id", source, ["product", "contract", "id"], `The product names contract '${contract.contractId}', but ${contract.location} has the id '${String(linked.doc.id)}'.`);
     }
@@ -13076,34 +13164,946 @@ function checkDataProducts(options) {
   for (const [file, named] of targets)
     checker.checkFile(file, named);
   for (const folder of (options.contracts ?? []).map(full)) {
-    for (const file of findFiles(folder, () => false))
+    for (const file of findFiles(folder, excluded))
       if (!targets.has(file))
-        checker.addForeignContracts(file);
+        checker.addForeign(file);
   }
   checker.checkLinks();
   const findings = checker.findings.sort((a, b) => a.file === b.file ? a.line - b.line || a.column - b.column : a.file < b.file ? -1 : 1);
-  return { ok: !findings.some((f) => f.level === "error"), files: checker.files, findings, contracts: checker.knownContracts() };
+  return { ok: !findings.some((f) => f.level === "error"), files: checker.files, findings, documents: checker.documents };
 }
 
-// src/data-product/cli.ts
-var USAGE = `Checks data products (ODPS) and data contracts (ODCS) against the official schemas, and the links between them.
+// src/odcs-quality.ts
+var NON_BLOCKING = new Set(["info", "warning", "warn", "low", "minor", "trivial"]);
+var SINGLE_LIMIT = {
+  mustBe: ["==", (o, l) => o === l],
+  mustNotBe: ["!=", (o, l) => o !== l],
+  mustBeGreaterThan: [">", (o, l) => o > l],
+  mustBeGreaterOrEqualTo: [">=", (o, l) => o >= l],
+  mustBeLessThan: ["<", (o, l) => o < l],
+  mustBeLessOrEqualTo: ["<=", (o, l) => o <= l]
+};
+var OLD_OPERATOR_NAMES = {
+  mustBeNot: "mustNotBe",
+  mustBeGreaterThanOrEqualTo: "mustBeGreaterOrEqualTo",
+  mustBeLessThanOrEqualTo: "mustBeLessOrEqualTo"
+};
+function readBounds(raw) {
+  const bounds = [];
+  for (const [key, value] of Object.entries(raw)) {
+    const name = OLD_OPERATOR_NAMES[key] ?? key;
+    const single = SINGLE_LIMIT[name];
+    if (single && (typeof value === "number" || typeof value === "boolean")) {
+      const [symbol, compare] = single;
+      bounds.push({ expected: `${symbol} ${value}`, holds: (o) => compare(o, Number(value)), limits: [Number(value)] });
+    }
+    if ((name === "mustBeBetween" || name === "mustNotBeBetween") && Array.isArray(value)) {
+      const [low, high] = value;
+      if (typeof low !== "number" || typeof high !== "number")
+        continue;
+      const inside = name === "mustBeBetween";
+      bounds.push({
+        expected: `${inside ? "" : "not "}between [${low}, ${high}]`,
+        holds: (o) => (o >= low && o <= high) === inside,
+        limits: [low, high]
+      });
+    }
+  }
+  return bounds;
+}
+var text = (v) => typeof v === "string" && v.trim() ? v.trim() : undefined;
+function readRule(raw, scope) {
+  const metric = text(raw.metric) ?? text(raw.rule);
+  const type = text(raw.type) ?? "library";
+  const query = text(raw.query);
+  const severity = (text(raw.severity) ?? "error").toLowerCase();
+  const place = [scope.table, scope.column].filter(Boolean).join(".");
+  return {
+    id: text(raw.id) ?? text(raw.name),
+    type,
+    metric,
+    query,
+    engine: text(raw.engine),
+    arguments: raw.arguments && typeof raw.arguments === "object" ? raw.arguments : {},
+    percent: /^(percent|%)$/i.test(text(raw.unit) ?? ""),
+    severity: NON_BLOCKING.has(severity) ? severity === "info" ? "info" : "warning" : "error",
+    bounds: readBounds(raw),
+    label: text(raw.name) ?? text(raw.description) ?? (metric ? `${metric}(${place || String(raw.id ?? "contract")})` : query?.slice(0, 80) ?? String(raw.id ?? type)),
+    scope
+  };
+}
 
-  data-product check [file or folder ...]   default: the current folder
+// src/data-product/compare.ts
+var show2 = (value) => {
+  const text2 = typeof value === "string" ? `'${value}'` : JSON.stringify(value) ?? "nothing";
+  return text2.length > 80 ? `${text2.slice(0, 77)}...` : text2;
+};
+var capital = (text2) => text2.charAt(0).toUpperCase() + text2.slice(1);
+var same = (a, b) => sameValue(a ?? null, b ?? null);
+var omit = (object, keys) => Object.fromEntries(Object.entries(object).filter(([key]) => !keys.includes(key)));
+var changedKeys = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((key) => !same(a[key], b[key]));
+function pair(before, after, keys) {
+  const both = [];
+  let gone = before;
+  let added = after;
+  for (const key of keys) {
+    const rest = [...added];
+    gone = gone.filter((old) => {
+      const wanted = key(old);
+      const at = wanted === undefined ? -1 : rest.findIndex((item) => key(item) === wanted);
+      if (at < 0)
+        return true;
+      both.push([old, rest.splice(at, 1)[0]]);
+      return false;
+    });
+    added = rest;
+  }
+  return { both, gone, added };
+}
+function limitOf(options, inclusive, exclusive, tighter) {
+  const limits = [];
+  for (const [key, isExclusive] of [[inclusive, false], [exclusive, true]]) {
+    const value = options[key];
+    if (value === undefined || value === null)
+      continue;
+    if (typeof value !== "number" && !(typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value)))
+      return "unknown";
+    limits.push({ value, exclusive: isExclusive });
+  }
+  return limits.length === 2 && tighter(limits[1], limits[0]) ? limits[1] : limits[0];
+}
+var RANGES = [
+  { low: ["minimum", "exclusiveMinimum"], high: ["maximum", "exclusiveMaximum"] },
+  { low: ["minLength", ""], high: ["maxLength", ""] },
+  { low: ["minItems", ""], high: ["maxItems", ""] },
+  { low: ["minProperties", ""], high: ["maxProperties", ""] }
+];
+function compareOptions(before, after, what, path2) {
+  const changes = [];
+  const handled = [];
+  for (const range of RANGES) {
+    for (const [side, sign] of [["low", 1], ["high", -1]]) {
+      const [inclusive, exclusive] = range[side];
+      handled.push(inclusive, exclusive);
+      const tighter = (a, b) => a.value === b.value ? a.exclusive && !b.exclusive : sign > 0 ? a.value > b.value : a.value < b.value;
+      const [old, now] = [limitOf(before, inclusive, exclusive, tighter), limitOf(after, inclusive, exclusive, tighter)];
+      if (sameValue(old ?? null, now ?? null) && old !== "unknown")
+        continue;
+      if ([inclusive, exclusive].every((key) => same(before[key], after[key])))
+        continue;
+      const unclear = old === "unknown" || now === "unknown" || old && now && typeof old.value !== typeof now.value;
+      const loosened = !unclear && old !== undefined && (now === undefined || tighter(old, now));
+      const text2 = (limit) => limit === undefined ? "nothing" : limit === "unknown" ? "another form" : `${limit.exclusive ? "exclusive " : ""}${limit.value}`;
+      changes.push({
+        kind: unclear ? "unclear" : loosened ? "breaking" : "compatible",
+        message: `${what}: ${inclusive} changed from ${text2(old)} to ${text2(now)}.`,
+        path: path2
+      });
+    }
+  }
+  if (!same(before.uniqueItems === true, after.uniqueItems === true)) {
+    changes.push({ kind: before.uniqueItems === true ? "breaking" : "compatible", message: `${what}: items ${before.uniqueItems === true ? "can now be there twice" : "are now unique"}.`, path: path2 });
+  }
+  for (const key of changedKeys(omit(before, [...handled, "uniqueItems"]), omit(after, [...handled, "uniqueItems"]))) {
+    changes.push({ kind: "unclear", message: `${what}: ${key} changed from ${show2(before[key])} to ${show2(after[key])}.`, path: path2 });
+  }
+  return changes;
+}
+function compareAllowedValues(before, after, what, path2) {
+  const [old, now] = [before, after].map((values) => values && new Set(values.map((v) => JSON.stringify(v))));
+  if (!old && !now)
+    return [];
+  if (!old)
+    return [{ kind: "compatible", message: `${what} now has a list of allowed values.`, path: path2 }];
+  if (!now)
+    return [{ kind: "breaking", message: `${what} no longer has a list of allowed values.`, path: path2 }];
+  const added = [...now].filter((v) => !old.has(v));
+  const removed = [...old].filter((v) => !now.has(v));
+  return [
+    ...added.length > 0 ? [{ kind: "breaking", message: `${what} can now also be ${added.join(", ")}.`, path: path2 }] : [],
+    ...removed.length > 0 ? [{ kind: "compatible", message: `${what} can no longer be ${removed.join(", ")}.`, path: path2 }] : []
+  ];
+}
+var typeText = (value) => asText(value)?.toUpperCase().replace(/\s+/g, "");
+var enumValues = (raw) => Array.isArray(raw.enum) ? entriesOf(raw.enum).map((e) => e.raw.value) : undefined;
+function compareColumn(old, now, before, after, table) {
+  const changes = [];
+  const what = `column '${table}.${now.name}'`;
+  const [a, b] = [old.raw, now.raw];
+  const add = (kind, message, field) => changes.push({ kind, message, path: field && field in b ? [...now.path, field] : now.path });
+  const flag = (field, lost, gained) => {
+    if (a[field] === true !== (b[field] === true))
+      add(a[field] === true ? "breaking" : "compatible", `${what} ${a[field] === true ? lost : gained}.`, field);
+  };
+  if (localName(old) !== localName(now))
+    add("unclear", `column '${table}.${old.name}' is now called '${now.name}' in the contract. In the data, its name is the same.`, "name");
+  else if (old.physicalName !== now.physicalName)
+    add("breaking", `${what} has another name in the data: '${now.physicalName}' instead of '${old.physicalName}'.`, "physicalName");
+  for (const field of ["logicalType", "physicalType"]) {
+    if (typeText(a[field]) === typeText(b[field]))
+      continue;
+    if (a[field] === undefined)
+      add("compatible", `${what} now has the ${field} ${show2(b[field])}.`, field);
+    else
+      add("breaking", `${what}: ${field} changed from ${show2(a[field])} to ${show2(b[field])}.`, field);
+  }
+  flag("required", "can now be empty", "is never empty from now on");
+  flag("unique", "no longer has unique values", "has unique values from now on");
+  if (a.primaryKey === true !== (b.primaryKey === true)) {
+    const [had, has2] = [before, after].map((columns) => columns.some((c) => c.raw.primaryKey === true));
+    if (a.primaryKey === true)
+      add("breaking", `${what} is no longer part of the primary key.`);
+    else if (had && has2)
+      add("breaking", `${what} is now part of the primary key, so the key without it is no longer unique.`, "primaryKey");
+    else
+      add("compatible", `${what} is now the primary key.`, "primaryKey");
+  }
+  changes.push(...compareAllowedValues(enumValues(a), enumValues(b), what, "enum" in b ? [...now.path, "enum"] : now.path));
+  changes.push(...compareOptions(asObject(a.logicalTypeOptions), asObject(b.logicalTypeOptions), what, "logicalTypeOptions" in b ? [...now.path, "logicalTypeOptions"] : now.path));
+  for (const [field, meaning] of [
+    ["transformLogic", "is calculated in another way, so its values can mean something else"],
+    ["semanticType", "has another role"]
+  ]) {
+    if (!same(a[field], b[field]))
+      add("unclear", `${what} ${meaning}.`, field);
+  }
+  if (a.classification === undefined && b.classification !== undefined)
+    add("compatible", `${what} is now classified as ${show2(b.classification)}.`, "classification");
+  else if (!same(a.classification, b.classification))
+    add("unclear", `${what}: classification changed from ${show2(a.classification)} to ${show2(b.classification)}. That can change who may read it.`, "classification");
+  if (a.deprecated !== true && b.deprecated === true)
+    add("compatible", `${what} is now deprecated.`, "deprecated");
+  if (!same(a.description, b.description))
+    add("detail", `${what} has another description: ${show2(b.description)}, before ${show2(a.description)}.`, "description");
+  changes.push(...compareRules(a, b, what, now.path), ...compareRelationships(a, b, what, now.path));
+  const handled = [
+    "name",
+    "physicalName",
+    "logicalType",
+    "physicalType",
+    "required",
+    "unique",
+    "primaryKey",
+    "enum",
+    "logicalTypeOptions",
+    "transformLogic",
+    "semanticType",
+    "classification",
+    "deprecated",
+    "description",
+    "quality",
+    "relationships",
+    "properties",
+    "items",
+    "map"
+  ];
+  const other = changedKeys(omit(a, handled), omit(b, handled));
+  if (other.length > 0)
+    add("detail", `${what}: other details changed (${other.join(", ")}).`);
+  return changes;
+}
+var localName = (c) => c.parent ? c.name.slice(c.parent.name.length) : c.name;
+function compareColumns(before, after, table, path2, parents = []) {
+  const [old, now] = [before.filter((c) => c.parent === parents[0]), after.filter((c) => c.parent === parents[1])];
+  const { both, gone, added } = pair(old, now, [localName, (c) => c.physicalName]);
+  return [
+    ...gone.map((c) => ({ kind: "breaking", message: `column '${table}.${c.name}' is gone.`, path: path2 })),
+    ...added.map((c) => ({ kind: "compatible", message: `column '${table}.${c.name}' is new.`, path: c.path })),
+    ...both.flatMap(([a, b]) => [...compareColumn(a, b, before, after, table), ...compareColumns(before, after, table, b.path, [a, b])])
+  ];
+}
+var isGuarantee = ({ rule, raw }) => rule.severity === "error" && (rule.type === "custom" ? raw.implementation !== undefined : rule.bounds.length > 0 && (rule.type === "sql" ? rule.query : rule.metric) !== undefined);
+function probes(rules) {
+  const limits = [...new Set(rules.flatMap((r) => r.bounds.flatMap((b) => b.limits)))].sort((a, b) => a - b);
+  const counts = rules.every((r) => r.type === "library" && !r.percent);
+  if (counts)
+    return limits.flatMap((l) => [Math.floor(l) - 1, Math.floor(l), Math.ceil(l), Math.ceil(l) + 1]).filter((n) => n >= 0);
+  const between = limits.slice(1).map((l, i) => (l + limits[i]) / 2);
+  const all = [...limits, ...between, limits[0] - 1, limits.at(-1) + 1];
+  return rules.every((r) => r.type === "library") ? all.filter((n) => n >= 0 && n <= 100) : all;
+}
+function compareRules(before, after, what, path2) {
+  const read = (raw) => entriesOf(raw.quality).map((e) => ({ rule: readRule(e.raw, { columns: new Map }), ...e }));
+  const content = ({ rule, raw }) => JSON.stringify([rule.type, rule.metric, rule.query?.replace(/\s+/g, " "), rule.arguments, rule.percent, rule.engine, raw.implementation]);
+  const { both, gone, added } = pair(read(before), read(after), [(r) => r.rule.id, content, ({ rule }) => `${rule.type} ${rule.metric}`]);
+  const label = ({ rule }) => `the quality rule '${rule.id ?? rule.metric ?? rule.label}'`;
+  const placeOf = (r) => [...path2, "quality", r.index];
+  return [
+    ...gone.map((r) => ({ kind: isGuarantee(r) ? "breaking" : "detail", message: `${what} no longer has ${label(r)}.`, path: path2 })),
+    ...added.map((r) => ({ kind: isGuarantee(r) ? "compatible" : "detail", message: `${what} now has ${label(r)}.`, path: placeOf(r) })),
+    ...both.flatMap(([old, now]) => {
+      const at = placeOf(now);
+      const [was, is] = [isGuarantee(old), isGuarantee(now)];
+      if (was && !is)
+        return [{ kind: "breaking", message: `${what}: ${label(now)} no longer has to hold.`, path: at }];
+      if (!was && is)
+        return [{ kind: "compatible", message: `${what}: ${label(now)} has to hold from now on.`, path: at }];
+      if (!was)
+        return same(old.raw, now.raw) ? [] : [{ kind: "detail", message: `${what}: ${label(now)} changed.`, path: at }];
+      const [allowedBefore, allowedNow] = [old, now].map(({ rule }) => Array.isArray(rule.arguments.validValues) ? rule.arguments.validValues : undefined);
+      if (allowedBefore && allowedNow && content({ ...old, rule: { ...old.rule, arguments: {} } }) === content({ ...now, rule: { ...now.rule, arguments: {} } })) {
+        const values = compareAllowedValues(allowedBefore, allowedNow, what, at);
+        if (values.length > 0)
+          return values;
+      }
+      if (content(old) !== content(now))
+        return [{ kind: "unclear", message: `${what}: ${label(now)} measures something else.`, path: at }];
+      const allows = (r, n) => r.rule.bounds.every((b) => b.holds(n));
+      const numbers = probes([old.rule, now.rule]);
+      const loosened = numbers.some((n) => allows(now, n) && !allows(old, n));
+      const tightened = numbers.some((n) => allows(old, n) && !allows(now, n));
+      if (!loosened && !tightened)
+        return [];
+      const limits = ({ rule }) => rule.bounds.map((b) => b.expected).join(" and ");
+      return [{ kind: loosened ? "breaking" : "compatible", message: `${what}: the limit of ${label(now)} changed from ${limits(old)} to ${limits(now)}.`, path: at }];
+    })
+  ];
+}
+function compareRelationships(before, after, what, path2) {
+  const read = (raw) => entriesOf(raw.relationships).map((r) => JSON.stringify([r.raw.type ?? "foreignKey", r.raw.from ?? null, r.raw.to ?? null]));
+  const { gone, added } = pair(read(before), read(after), [(r) => r]);
+  const text2 = (r) => show2([JSON.parse(r)[2]].flat().join(", "));
+  return [
+    ...gone.map((r) => ({ kind: "breaking", message: `${what} no longer refers to ${text2(r)}.`, path: path2 })),
+    ...added.map((r) => ({ kind: "compatible", message: `${what} now refers to ${text2(r)}.`, path: [...path2, "relationships"] }))
+  ];
+}
+var MORE_IS_BETTER = {
+  availability: true,
+  throughput: true,
+  retention: true,
+  endofsupport: true,
+  endoflife: true,
+  latency: false,
+  freshness: false,
+  frequency: false,
+  errorrate: false,
+  timetodetect: false,
+  timetonotify: false,
+  timetorepair: false
+};
+var MINUTES = [
+  [/^(?:ms|millis|milliseconds?)$/i, 1 / 60000],
+  [/^(?:s|secs?|seconds?)$/i, 1 / 60],
+  [/^(?:min|mins|minutes?)$/i, 1],
+  [/^(?:h|hrs?|hours?)$/i, 60],
+  [/^(?:d|days?)$/i, 1440],
+  [/^(?:w|wks?|weeks?)$/i, 10080],
+  [/^(?:mo|months?)$/i, 43830],
+  [/^(?:y|yrs?|years?)$/i, 525960]
+];
+function comparable(old, now) {
+  const [a, b] = [old, now].map(({ value, unit }) => {
+    const time = MINUTES.find(([name]) => name.test(asText(unit) ?? ""))?.[1];
+    const date = typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value) ? Date.parse(value) : NaN;
+    const number = typeof value === "number" ? value : typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value) ? Number(value) : date;
+    return { number: number * (time ?? 1), unit: time ? "time" : (asText(unit) ?? "").toLowerCase() };
+  });
+  return Number.isNaN(a.number) || Number.isNaN(b.number) || a.unit !== b.unit ? undefined : [a.number, b.number];
+}
+function compareServiceLevels(before, after) {
+  const read = (doc) => entriesOf(doc.slaProperties);
+  const name = ({ raw, index }) => asText(raw.property) ?? `#${index + 1}`;
+  const { both, gone, added } = pair(read(before), read(after), [(e) => JSON.stringify([name(e), e.raw.element, e.raw.driver]), name]);
+  const text2 = (raw) => [raw.value, raw.unit].filter((v) => v !== undefined).map((v) => asText(v) ?? show2(v)).join(" ");
+  return [
+    ...gone.map((e) => ({ kind: "breaking", message: `the service level '${name(e)}' (${text2(e.raw)}) is gone.`, path: ["slaProperties"] })),
+    ...added.map((e) => ({ kind: "compatible", message: `the service level '${name(e)}' is new.`, path: ["slaProperties", e.index] })),
+    ...both.flatMap(([old, now]) => {
+      const facts = ["value", "valueExt", "unit", "element", "driver", "schedule", "scheduler"];
+      if (facts.every((key) => same(old.raw[key], now.raw[key])))
+        return [];
+      const numbers = facts.slice(3).every((key) => same(old.raw[key], now.raw[key])) && same(old.raw.valueExt, now.raw.valueExt) ? comparable(old.raw, now.raw) : undefined;
+      if (numbers && numbers[0] === numbers[1])
+        return [];
+      const better = MORE_IS_BETTER[name(now).toLowerCase().replace(/[^a-z]/g, "")];
+      const kind = !numbers || better === undefined ? "unclear" : numbers[1] > numbers[0] === better ? "compatible" : "breaking";
+      return [{ kind, message: `the service level '${name(now)}' changed from ${text2(old.raw)} to ${text2(now.raw)}.`, path: ["slaProperties", now.index] }];
+    })
+  ];
+}
+function compareServers(before, after) {
+  const read = (doc) => entriesOf(doc.servers);
+  const name = ({ raw, index }) => asText(raw.server) ?? `#${index + 1}`;
+  const { both, gone, added } = pair(read(before), read(after), [name]);
+  const kind = (raw) => raw.environment === undefined || /^(?:prd|prod|live)/i.test(String(raw.environment)) ? "breaking" : "detail";
+  const words = ["id", "description", "roles", "customProperties"];
+  return [
+    ...gone.map((s) => ({ kind: kind(s.raw), message: `the server '${name(s)}' is gone.`, path: ["servers"] })),
+    ...added.map((s) => ({ kind: "compatible", message: `the server '${name(s)}' is new.`, path: ["servers", s.index] })),
+    ...both.flatMap(([old, now]) => {
+      const keys = changedKeys(omit(old.raw, words), omit(now.raw, words));
+      const text2 = keys.map((key) => `${key} from ${show2(old.raw[key])} to ${show2(now.raw[key])}`).join(", ");
+      return keys.length > 0 ? [{ kind: kind(old.raw), message: `the data on server '${name(now)}' moved: ${text2}.`, path: ["servers", now.index] }] : [];
+    })
+  ];
+}
+function compareStatus(old, now) {
+  if (old === now || now === undefined)
+    return [];
+  const kind = now === "retired" ? "breaking" : now === "active" || now === "production" ? "compatible" : "unclear";
+  return [{ kind, message: `the status changed from ${old ?? "nothing"} to ${now}.${now === "deprecated" ? " Tell the consumers until when it works." : ""}`, path: ["status"] }];
+}
+function compareContracts(before, after) {
+  const changes = compareStatus(asText(before.status), asText(after.status));
+  const { both, gone, added } = pair(readTables(before), readTables(after), [(t) => t.name, (t) => t.physicalName]);
+  changes.push(...gone.map((t) => ({ kind: "breaking", message: `table '${t.name}' is gone.`, path: ["schema"] })), ...added.map((t) => ({ kind: "compatible", message: `table '${t.name}' is new.`, path: t.path })));
+  for (const [old, now] of both) {
+    const what = `table '${now.name}'`;
+    const add = (kind, message, field) => changes.push({ kind, message, path: field in now.raw ? [...now.path, field] : now.path });
+    if (old.name !== now.name)
+      add("unclear", `table '${old.name}' is now called '${now.name}' in the contract. In the data, its name is the same.`, "name");
+    else if (old.physicalName !== now.physicalName)
+      add("breaking", `${what} has another name in the data: '${now.physicalName}' instead of '${old.physicalName}'.`, "physicalName");
+    if (!same(old.raw.dataGranularityDescription, now.raw.dataGranularityDescription)) {
+      add("unclear", `${what}: what one row stands for changed from ${show2(old.raw.dataGranularityDescription)} to ${show2(now.raw.dataGranularityDescription)}.`, "dataGranularityDescription");
+    }
+    changes.push(...compareColumns(old.columns, now.columns, now.name, "properties" in now.raw ? [...now.path, "properties"] : now.path), ...compareRules(old.raw, now.raw, what, now.path), ...compareRelationships(old.raw, now.raw, what, now.path));
+    const handled2 = ["name", "physicalName", "dataGranularityDescription", "properties", "quality", "relationships"];
+    const other2 = changedKeys(omit(old.raw, handled2), omit(now.raw, handled2));
+    if (other2.length > 0)
+      changes.push({ kind: "detail", message: `${what}: other details changed (${other2.join(", ")}).`, path: now.path });
+  }
+  changes.push(...compareServiceLevels(before, after), ...compareServers(before, after));
+  const limitations = (doc) => asObject(doc.description).limitations;
+  if (!same(limitations(before), limitations(after))) {
+    changes.push({ kind: "unclear", message: `the limitations changed from ${show2(limitations(before))} to ${show2(limitations(after))}.`, path: ["description"] });
+  }
+  for (const [key, meaning] of [["price", "the price"], ["roles", "the roles that give access"]]) {
+    if (!same(before[key], after[key]))
+      changes.push({ kind: "unclear", message: `${meaning} changed.`, path: [key] });
+  }
+  const handled = ["id", "version", "status", "schema", "slaProperties", "servers", "price", "roles", "description"];
+  const other = changedKeys(omit(before, handled), omit(after, handled));
+  if (!same(omit(asObject(before.description), ["limitations"]), omit(asObject(after.description), ["limitations"])))
+    other.push("description");
+  if (other.length > 0)
+    changes.push({ kind: "detail", message: `other details changed (${other.join(", ")}).`, path: [] });
+  return changes;
+}
+function raiseOf(before, after) {
+  if (before === after)
+    return "none";
+  const [old, now] = [before, after].map((v) => /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(v ?? "")?.slice(1).map((n) => Number(n ?? 0)));
+  if (!old || !now)
+    return "major";
+  const at = [0, 1, 2].find((i) => old[i] !== now[i]);
+  if (at === undefined)
+    return "minor";
+  if (now[at] < old[at])
+    return "lower";
+  return at === 0 || at === 1 && old[0] === 0 ? "major" : "minor";
+}
+var nextMajor = (version) => {
+  const [major, minor] = (/^v?(\d+)(?:\.(\d+))?/.exec(version ?? "") ?? []).slice(1).map(Number);
+  return major === undefined ? "a new major version" : major === 0 ? `0.${(minor ?? 0) + 1}.0` : `${major + 1}.0.0`;
+};
+var promisesNothing = (status) => ["proposed", "draft", "retired", "announcement", "development", "testing"].includes(status ?? "");
+function compareDocuments(before, after) {
+  const findings = [];
+  const affected = new Set;
+  const own = after.filter((d) => !d.foreign);
+  const add = (level, rule, source, path2, message) => findings.push(findingAt(source, level, rule, path2, capital(message)));
+  const report = (what, source, changes, versions, status) => {
+    const open = promisesNothing(status);
+    const raises = versions.map(([old2, now2]) => raiseOf(old2, now2));
+    const announced = raises.includes("major");
+    for (const { kind, message, path: path2 } of changes) {
+      const rule = kind === "detail" ? "compatible" : kind;
+      const level = open || rule === "compatible" ? "note" : kind === "breaking" && !announced ? "error" : "warning";
+      add(level, rule, source, path2, message);
+    }
+    if (open)
+      return;
+    const [old, now] = versions[0];
+    const at = source.product?.standard === "odps-odpi" ? [] : ["version"];
+    const breaking = changes.filter((c) => c.kind === "breaking").length;
+    if (breaking > 0 && !announced) {
+      add("error", "version-number", source, at, `${what} has ${breaking} breaking change(s), so its version has to go from ${old ?? "nothing"} to ${nextMajor(old)}. It is ${now ?? "missing"}.`);
+    } else if (raises[0] === "lower")
+      add("warning", "version-number", source, at, `${what}: the version went down, from ${old} to ${now}.`);
+    else if (raises.every((r) => r === "none") && changes.some((c) => c.kind !== "detail")) {
+      add("warning", "version-number", source, at, `${what} changed, and its version is still ${now ?? "missing"}.`);
+    }
+  };
+  const reportContract = (old, now, ports = []) => {
+    const changes = compareContracts(old.doc, now.doc);
+    if (changes.some((c) => c.kind === "breaking" || c.kind === "unclear"))
+      for (const { doc } of [old, now])
+        affected.add(doc.id);
+    report(`contract '${now.doc.id}'`, now, changes, [[versionOf(old), versionOf(now)], ...ports], asText(old.doc.status));
+  };
+  const id = (d) => d.doc.id;
+  const contracts = pair(before.filter((d) => isContract(d) && !d.foreign), newestFirst(own.filter(isContract)), [(d) => `${id(d)} ${versionOf(d)}`, id]);
+  for (const [old, now] of contracts.both)
+    reportContract(old, now);
+  const replaced = new Set;
+  const productId = (d) => d.product?.id ?? d.shown;
+  const products = pair(before.filter(isProduct).filter((d) => !d.foreign), own.filter(isProduct), [productId]);
+  const gone = (what, source, status) => {
+    const level = promisesNothing(status) ? "note" : status === "deprecated" || status === "sunset" ? "warning" : "error";
+    add(level, "breaking", source, [], `${what} is gone.`);
+  };
+  for (const source of products.gone)
+    gone(`product '${productId(source)}'`, source, source.product.status);
+  for (const source of products.added)
+    add("note", "compatible", source, [], `product '${productId(source)}' is new.`);
+  for (const [old, now] of products.both) {
+    const sameStandard = old.product.standard === now.product.standard;
+    const changes = (sameStandard ? compareStatus(old.product.status, now.product.status) : []).map((c) => ({ ...c, path: now.product.standard === "odps-odpi" ? [] : c.path }));
+    if (!sameStandard)
+      changes.push({ kind: "detail", message: `it now follows ${now.product.standard === "odps-bitol" ? "Bitol's ODPS" : "ODPI's ODPS"}. Its status and the types of its ports were not compared.`, path: [] });
+    if (old.product.visibility !== now.product.visibility) {
+      changes.push({ kind: "unclear", message: `the visibility changed from ${old.product.visibility ?? "nothing"} to ${now.product.visibility ?? "nothing"}.`, path: [] });
+    }
+    const ports = pair(old.product.outputPorts, newestFirst(now.product.outputPorts), [(p) => `${p.name} ${p.version}`, (p) => p.name]);
+    changes.push(...ports.gone.map((p) => ({ kind: "breaking", message: `output port '${p.name}'${p.version ? ` version ${p.version}` : ""} is gone.`, path: "outputPorts" in now.doc ? ["outputPorts"] : [] })), ...ports.added.map((p) => ({ kind: "compatible", message: `output port '${p.name}'${p.version ? ` version ${p.version}` : ""} is new.`, path: p.path })));
+    for (const [a, b] of ports.both) {
+      const what = `output port '${b.name}'`;
+      const portRaise = raiseOf(a.version, b.version);
+      const kind = portRaise === "major" && a.version ? "unclear" : "breaking";
+      if (portRaise === "lower")
+        changes.push({ kind: "unclear", message: `${what}: the version went down, from ${a.version} to ${b.version}.`, path: b.path });
+      if (sameStandard && a.type !== undefined && a.type !== b.type)
+        changes.push({ kind, message: `${what}: type changed from ${a.type} to ${b.type ?? "nothing"}.`, path: b.path });
+      if (sameStandard && a.format !== undefined && a.format !== b.format)
+        changes.push({ kind, message: `${what}: format changed from ${a.format} to ${b.format ?? "nothing"}.`, path: b.path });
+      if (a.contractId === b.contractId)
+        continue;
+      if (!b.contractId) {
+        changes.push({ kind: "breaking", message: `${what} no longer has a contract.`, path: b.path });
+        continue;
+      }
+      if (!a.contractId) {
+        changes.push({ kind: "compatible", message: `${what} now has a contract.`, path: b.path });
+        continue;
+      }
+      const [was, is] = [contractsOf(old, a, before)[0], contractsOf(now, b, after)[0]];
+      changes.push({ kind: was && is ? "compatible" : "unclear", message: `${what} now has the contract '${b.contractId}' instead of '${a.contractId}'.${was && is ? "" : " One of them was not found, so they were not compared."}`, path: b.path });
+      if (was && is && !contracts.both.some(([x, y]) => x === was && y === is)) {
+        if (!replaced.has(was))
+          reportContract(was, is, [[a.version, b.version]]);
+        replaced.add(was);
+      }
+    }
+    const other = changedKeys(omit(old.doc, ["version"]), omit(now.doc, ["version"]));
+    if (changes.length === 0 && other.length > 0)
+      changes.push({ kind: "detail", message: `other details changed (${other.join(", ")}).`, path: [] });
+    report(`product '${productId(now)}'`, now, changes, [[old.product.version, now.product.version]], old.product.status);
+  }
+  for (const source of contracts.gone) {
+    if (replaced.has(source))
+      continue;
+    affected.add(id(source));
+    const kept = own.some((d) => isContract(d) && id(d) === id(source));
+    gone(`contract '${id(source)}'${kept ? ` version ${versionOf(source)}` : ""}`, source, asText(source.doc.status));
+  }
+  const taken = new Set([...replaced].map(id));
+  for (const source of contracts.added)
+    if (!taken.has(id(source)))
+      add("note", "compatible", source, [], `contract '${id(source)}' version ${versionOf(source)} is new.`);
+  const consumers = after.filter(isProduct).flatMap(({ product, shown }) => [...new Set(product.inputs.map((i) => i.contractId))].flatMap((contract) => contract && affected.has(contract) ? [{ contract, product: product.id ?? shown, file: shown }] : []));
+  const rank = { error: 0, warning: 1, note: 2 };
+  findings.sort((a, b) => a.file === b.file ? rank[a.level] - rank[b.level] || a.line - b.line : a.file < b.file ? -1 : 1);
+  return { findings, consumers };
+}
+function newestFirst(items) {
+  const version = (item) => ("doc" in item) ? versionOf(item) : item.version;
+  return [...items].sort((a, b) => {
+    const raise = raiseOf(version(a), version(b));
+    return raise === "none" ? 0 : raise === "lower" ? -1 : 1;
+  });
+}
 
-  --contracts <folder>    contracts of others, only used to resolve links (repeat for more)
+// src/data-product/policy.ts
+import fs2 from "node:fs";
+import path2 from "node:path";
+// schemas/data-product-policy.schema.json
+var data_product_policy_schema_default = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  title: "Data product policy",
+  description: "Rules of a company or team for its data products (ODPS) and data contracts (ODCS), on top of what the standards ask for.",
+  type: "object",
+  additionalProperties: false,
+  required: ["apiVersion", "kind", "rules"],
+  properties: {
+    apiVersion: { enum: ["v1"] },
+    kind: { enum: ["DataProductPolicy"] },
+    name: { type: "string", minLength: 1, description: "Shown in the output, such as the company or team." },
+    rules: { type: "array", minItems: 1, items: { $ref: "#/$defs/Rule" } },
+    exceptions: { type: "array", items: { $ref: "#/$defs/Exception" } }
+  },
+  $defs: {
+    Rule: {
+      type: "object",
+      additionalProperties: false,
+      required: ["id", "for"],
+      anyOf: [{ required: ["field"] }, { required: ["must"] }],
+      properties: {
+        id: { type: "string", pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$", description: "Reported as policy/<id>." },
+        for: {
+          enum: ["product", "port", "contract", "table", "column", "service-level", "server"],
+          description: "What the rule looks at. It is applied to each of them."
+        },
+        when: {
+          type: "object",
+          minProperties: 1,
+          description: "Fields and the value each must have for the rule to apply: a value, a list of values, or a JSON Schema."
+        },
+        field: {
+          type: "string",
+          minLength: 1,
+          description: "The field to look at, such as classification, team.name or product.visibility. Without 'must', it has to be filled in."
+        },
+        must: {
+          type: "object",
+          minProperties: 1,
+          description: "A JSON Schema for the value of the field, or for the whole thing when there is no 'field'."
+        },
+        optional: { type: "boolean", description: "A missing field is fine. Its value is still checked." },
+        level: { enum: ["error", "warning"], default: "error" },
+        why: { type: "string", minLength: 1, description: "Added to the message, for the person who has to fix it." }
+      }
+    },
+    Exception: {
+      type: "object",
+      additionalProperties: false,
+      required: ["rule", "in", "reason", "until"],
+      properties: {
+        rule: { type: "string", description: "The id of a rule in this file." },
+        in: { type: "string", minLength: 1, description: "The id of the product or contract." },
+        name: { type: "string", description: "One thing in it, such as the column orders.customer_id. Without it, the exception is for all of them." },
+        reason: { type: "string", minLength: 1 },
+        until: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$", format: "date", description: "The last day of the exception." }
+      }
+    }
+  }
+};
+
+// src/data-product/policy.ts
+class PolicyError extends Error {
+}
+var REACH = {
+  product: ["contract"],
+  port: ["product", "contract"],
+  contract: ["product", "port"],
+  table: ["contract", "product", "port"],
+  column: ["table", "contract", "product", "port"],
+  "service-level": ["contract", "product", "port"],
+  server: ["contract", "product", "port"]
+};
+var validatePolicy = new SchemaValidator(data_product_policy_schema_default, "a policy");
+function readPolicy(content, file) {
+  let yaml;
+  try {
+    yaml = parseYaml(content);
+  } catch (err) {
+    if (!(err instanceof YamlError))
+      throw err;
+    throw new PolicyError(`${file}:${err.position.line}: ${err.message}`);
+  }
+  const fail = (at, message) => {
+    throw new PolicyError(`${file}:${yaml.locate(at).line}: ${at.length > 0 ? `${formatPath(at)}: ` : ""}${message}`);
+  };
+  const issue = validatePolicy.validate(yaml.value)[0];
+  if (issue)
+    fail(issue.path, issue.message);
+  const compile = (schema, at) => {
+    try {
+      return new SchemaValidator(schema, "what the policy allows");
+    } catch (err) {
+      return fail(at, err.message);
+    }
+  };
+  const doc = yaml.value;
+  const ids = new Set;
+  const rules = doc.rules.map((raw, i) => {
+    const at = ["rules", i];
+    const id = raw.id;
+    if (ids.has(id))
+      fail([...at, "id"], `there are two rules with the id '${id}'.`);
+    ids.add(id);
+    const kind = raw.for;
+    const checkReach = (field, where) => {
+      const first = field.split(".")[0];
+      const allowed = REACH[kind];
+      if (field.includes(".") && first in REACH && first !== kind && !allowed.includes(first)) {
+        fail(where, `a rule for a ${kind} cannot look at the ${first}. It can look at: ${allowed.join(", ")}.`);
+      }
+      return field;
+    };
+    return {
+      id,
+      for: kind,
+      when: Object.entries(asObject(raw.when)).map(([field, value]) => {
+        const where = [...at, "when", field];
+        const isSchema = typeof value === "object" && value !== null && !Array.isArray(value);
+        return { field: checkReach(field, where), test: compile(isSchema ? value : { enum: [value].flat() }, where) };
+      }),
+      field: raw.field === undefined ? undefined : checkReach(raw.field, [...at, "field"]),
+      must: raw.must === undefined ? undefined : compile(raw.must, [...at, "must"]),
+      optional: raw.optional === true,
+      level: raw.level ?? "error",
+      why: raw.why
+    };
+  });
+  const exceptions = doc.exceptions ?? [];
+  for (const [i, { rule }] of exceptions.entries())
+    if (!ids.has(rule))
+      fail(["exceptions", i, "rule"], `there is no rule '${rule}' in this file.`);
+  return { name: doc.name ?? file, rules, exceptions };
+}
+var POLICY_FILE = "data-product-policy.yaml";
+function findRepository(folder) {
+  for (let at = path2.resolve(folder);; at = path2.dirname(at)) {
+    if (fs2.existsSync(path2.join(at, ".git")))
+      return at;
+    if (at === path2.dirname(at))
+      return;
+  }
+}
+function findPolicyFile(folder) {
+  const root = findRepository(folder) ?? path2.resolve(folder);
+  for (let at = path2.resolve(folder);; at = path2.dirname(at)) {
+    const file = path2.join(at, POLICY_FILE);
+    if (fs2.existsSync(file))
+      return file;
+    if (at === root)
+      return;
+  }
+}
+function loadPolicies(files, cwd) {
+  const policies = [...new Set(files.map((file) => path2.resolve(cwd, file)))].map((file) => {
+    const shown = path2.relative(cwd, file) || file;
+    if (!fs2.statSync(file, { throwIfNoEntry: false })?.isFile())
+      throw new PolicyError(`there is no file '${shown}'.`);
+    return { file: shown, ...readPolicy(fs2.readFileSync(file, "utf8"), shown) };
+  });
+  const seen = new Map;
+  for (const { file, rules } of policies) {
+    for (const { id } of rules) {
+      if (seen.has(id))
+        throw new PolicyError(`the rule '${id}' is in ${seen.get(id)} and in ${file}. Give one of them another id.`);
+      seen.set(id, file);
+    }
+  }
+  return policies;
+}
+var nameOf = (entry) => entry.property ?? entry.name ?? entry.server ?? entry.role;
+function step(node, word, path3) {
+  if (Array.isArray(node)) {
+    return entriesOf(node).filter(({ raw }) => [raw.property, raw.name, raw.server, raw.role].includes(word)).map(({ raw, index }) => ({ node: raw, path: [...path3, index] }));
+  }
+  const object = asObject(node);
+  return Object.prototype.hasOwnProperty.call(object, word) ? [{ node: object[word], path: [...path3, word] }] : [];
+}
+function find(node, words, path3) {
+  const entry = asObject(node);
+  if ("property" in entry && "value" in entry && (words.length === 0 || !(words[0] in entry)))
+    return find(entry.value, words, [...path3, "value"]);
+  if (words.length === 0)
+    return [{ value: node, path: path3 }];
+  for (let n = words.length;n > 0; n--) {
+    const next = step(node, words.slice(0, n).join("."), path3);
+    if (next.length > 0)
+      return next.flatMap((child) => find(child.node, words.slice(n), child.path));
+  }
+  return entry.customProperties === undefined ? [] : find(entry.customProperties, words, [...path3, "customProperties"]);
+}
+function lookUp(thing, field) {
+  const words = field.split(".");
+  const kind = words[0];
+  if (words.length > 1 && kind !== thing.kind && REACH[thing.kind].includes(kind)) {
+    return (thing.related[kind] ?? []).flatMap((other) => lookUp(other, words.slice(1).join("."))).map(({ value }) => ({ value }));
+  }
+  const derived = thing.derived[field] === undefined ? [] : [{ value: thing.derived[field], path: thing.path }];
+  if (derived.length > 0 && thing.source.product?.standard === "odps-odpi")
+    return derived;
+  const found = find(thing.node, words, thing.path);
+  return found.length > 0 ? found : derived;
+}
+var isEmpty = (value) => value === null || value === undefined || typeof value === "string" && /^\s*(?:$|(?:TODO|TBD|FIXME)\b)/.test(value) || typeof value === "object" && Object.keys(value).length === 0;
+function readThings(documents) {
+  const contracts = new Map;
+  const things = [];
+  const add = (thing) => {
+    const full = { derived: {}, ...thing };
+    things.push(full);
+    return full;
+  };
+  for (const source of documents.filter(isContract)) {
+    const name = asText(source.doc.id);
+    const contract = add({ kind: "contract", name, source, node: source.doc, path: [], derived: { owner: ownerOf(source.doc) }, related: { product: [], port: [] } });
+    contracts.set(source, contract);
+    const inside = { ...contract.related, contract: [contract] };
+    for (const table of readTables(source.doc)) {
+      const parent = add({ kind: "table", name: table.name, source, node: table.raw, path: table.path, related: inside });
+      for (const column of table.columns) {
+        add({ kind: "column", name: `${table.name}.${column.name}`, source, node: column.raw, path: column.path, related: { ...inside, table: [parent] } });
+      }
+    }
+    for (const [kind, key] of [["service-level", "slaProperties"], ["server", "servers"]]) {
+      for (const { raw, index } of entriesOf(source.doc[key])) {
+        add({ kind, name: asText(nameOf(raw)) ?? `#${index + 1}`, source, node: raw, path: [key, index], related: inside });
+      }
+    }
+  }
+  for (const source of documents.filter(isProduct)) {
+    const { product, doc } = source;
+    const thing = add({ kind: "product", name: product.id ?? source.shown, source, node: doc, path: [], derived: { ...product }, related: { contract: [] } });
+    const link = (contract, port) => {
+      for (const [kind, other] of [["product", thing], ["port", port]]) {
+        if (other && !contract.related[kind].includes(other))
+          contract.related[kind].push(other);
+      }
+      if (!thing.related.contract.includes(contract))
+        thing.related.contract.push(contract);
+    };
+    for (const port of product.outputPorts) {
+      const linked = contractsOf(source, port, documents).map((d) => contracts.get(d));
+      const node = asObject(port.path.reduce((n, key) => n[key], doc));
+      const portThing = add({ kind: "port", name: port.name, source, node, path: port.path, derived: { ...port }, related: { product: [thing], contract: linked } });
+      for (const contract of linked)
+        link(contract, portThing);
+    }
+    if (product.contract)
+      for (const d of contractsOf(source, product.contract, documents))
+        link(contracts.get(d));
+  }
+  return things;
+}
+function applyPolicies(policies, documents, today = new Date().toISOString().slice(0, 10)) {
+  const result = { findings: [], excepted: 0, idle: [] };
+  const things = readThings(documents).filter((t) => !t.source.foreign);
+  for (const { rule, exceptions } of policies.flatMap((p) => p.rules.map((rule2) => ({ rule: rule2, exceptions: p.exceptions })))) {
+    const applies = (thing) => thing.kind === rule.for && rule.when.every(({ field, test }) => lookUp(thing, field).some(({ value }) => !isEmpty(value) && test.validate(value).length === 0));
+    const targets = things.filter(applies);
+    if (targets.length === 0)
+      result.idle.push(rule.id);
+    for (const thing of targets) {
+      const what = `${rule.for.charAt(0).toUpperCase()}${rule.for.slice(1)} '${thing.name}'`;
+      const report = (path3, message) => {
+        const id = thing.source.product?.id ?? thing.source.doc.id;
+        const exception = exceptions.find((e) => e.rule === rule.id && e.in === id && (e.name === undefined || e.name === thing.name));
+        if (exception && today <= exception.until) {
+          result.excepted++;
+          return;
+        }
+        const advice = [rule.why, exception && `The exception for it ended on ${exception.until}.`].filter(Boolean).join(" ");
+        result.findings.push({ ...findingAt(thing.source, rule.level, `policy/${rule.id}`, path3, message), ...advice ? { advice } : {} });
+      };
+      const found = rule.field === undefined ? [{ value: thing.node, path: thing.path }] : lookUp(thing, rule.field);
+      const filled = found.filter(({ value }) => !isEmpty(value));
+      if (filled.length === 0) {
+        if (!rule.optional)
+          report(found[0]?.path ?? thing.path, `${what} has no ${rule.field}.`);
+        continue;
+      }
+      for (const { value, path: path3 } of filled) {
+        for (const issue of rule.must?.validate(value) ?? []) {
+          const subject = [rule.field, formatPath(issue.path)].filter(Boolean).join(" ");
+          report(path3 ? [...path3, ...issue.path] : thing.path, `${what}:${subject ? ` ${subject}` : ""} ${issue.message}.`);
+        }
+      }
+    }
+  }
+  return result;
+}
+
+// src/data-product/sarif.ts
+import path3 from "node:path";
+
+// src/data-product/rules.ts
+var RULES = {
+  yaml: "The file cannot be read as YAML without guessing.",
+  unreadable: "The file cannot be read.",
+  secret: "The file holds a password, key or token.",
+  "unknown-standard": "The file is neither an ODCS contract nor an ODPS product.",
+  version: "The version of the standard is missing or not supported.",
+  schema: "The file does not fit the official schema of its standard.",
+  format: "A value is not a valid URI, date or email.",
+  "yaml-ambiguous": "Tools read this value differently when it has no quotes.",
+  todo: "Something is still marked as open.",
+  "duplicate-name": "A table or column is there twice.",
+  "duplicate-contract": "Two files are the same version of the same contract.",
+  "duplicate-port": "An output port is there twice.",
+  "no-output-port": "The product has no output port.",
+  "port-without-contract": "An output port has no contract.",
+  "missing-contract": "An output port links to a contract that was not found.",
+  "missing-input-contract": "The product depends on a contract that was not found.",
+  "contract-id": "The product and the contract file name different ids.",
+  "broken-ref": "A reference inside the file leads nowhere.",
+  breaking: "The new version no longer keeps a promise that consumers rely on.",
+  unclear: "The change may affect consumers. A person has to judge it.",
+  compatible: "The change does not affect consumers.",
+  "version-number": "The version number does not fit the change."
+};
+
+// src/data-product/sarif.ts
+function toSarif(findings, { name, cwd, root, policyRules }) {
+  const shown = findings.filter((f) => f.level !== "note");
+  const ids = [...new Set(shown.map((f) => f.rule))].sort();
+  const uriOf = (file) => path3.relative(root, path3.resolve(cwd, file)).split(path3.sep).map(encodeURIComponent).join("/");
+  return {
+    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
+    version: "2.1.0",
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: "data-product",
+            rules: ids.map((id) => {
+              const text2 = RULES[id] ?? policyRules.get(id) ?? id;
+              return { id, name: id, shortDescription: { text: text2 }, fullDescription: { text: text2 }, help: { text: text2 } };
+            })
+          }
+        },
+        automationDetails: { id: `data-product-${name}/` },
+        columnKind: "utf16CodeUnits",
+        results: shown.map((f) => ({
+          ruleId: f.rule,
+          ruleIndex: ids.indexOf(f.rule),
+          level: f.level,
+          message: { text: [f.place && `${f.place}:`, f.message, f.advice].filter(Boolean).join(" ") },
+          locations: [{ physicalLocation: { artifactLocation: { uri: uriOf(f.file) }, region: { startLine: f.line, startColumn: f.column } } }]
+        }))
+      }
+    ]
+  };
+}
+
+// src/data-product/command.ts
+var USAGE = `Checks data products (ODPS) and data contracts (ODCS), and compares two versions of them.
+
+  data-product check [file or folder ...]   official schemas, links, and the policy of the company
+                                            default: the current folder
+  data-product compare <old> <new>          what the new version breaks for consumers
+                                            two folders, or two files
+
+Both:
+  --contracts <folder>    contracts and products of others, to resolve links and find consumers (repeat for more)
   --exclude <path>        leave a file or folder out (repeat for more)
   --strict                warnings fail too
   --json                  print the result as JSON
+  --sarif <file>          also write the findings as SARIF, for code scanning
+
+Only check:
+  --policy <file>         a policy, in addition to ${POLICY_FILE} (repeat for more)
   --baseline <file>       ignore the findings recorded in this file, except secrets
   --update-baseline       write the current findings to the baseline file
 
+${POLICY_FILE} in the current folder, or above it in the same repository, is always used.
 Exit code: 0 no errors, 1 errors found, 2 nothing to check or a wrong command.
 Standards: ODCS 3.0 to 3.2, Bitol ODPS 1.0 and 1.1, ODPI ODPS 4.0 and 4.1. No network, no environment variables.`;
 
 class UsageError extends Error {
 }
-function readOptions(args) {
-  const options = { paths: [], contracts: [], exclude: [], strict: false, json: false, updateBaseline: false };
+var FLAGS = { "--strict": "strict", "--json": "json", "--update-baseline": "updateBaseline" };
+var VALUES = { "--sarif": "sarif", "--baseline": "baseline" };
+var LISTS = { "--contracts": "contracts", "--exclude": "exclude", "--policy": "policy" };
+var ONLY_CHECK = ["--policy", "--baseline", "--update-baseline"];
+function readOptions(command, args) {
+  const options = { paths: [], contracts: [], exclude: [], policy: [] };
   const rest = [...args];
   const value = (flag) => {
     const next = rest.shift();
@@ -13113,42 +14113,119 @@ function readOptions(args) {
   };
   while (rest.length > 0) {
     const arg = rest.shift();
-    if (arg === "--contracts")
-      options.contracts.push(value(arg));
-    else if (arg === "--exclude")
-      options.exclude.push(value(arg));
-    else if (arg === "--baseline")
-      options.baseline = value(arg);
-    else if (arg === "--strict")
-      options.strict = true;
-    else if (arg === "--json")
-      options.json = true;
-    else if (arg === "--update-baseline")
-      options.updateBaseline = true;
+    if (command !== "check" && ONLY_CHECK.includes(arg))
+      throw new UsageError(`${arg} is only for 'check'.`);
+    if (arg in FLAGS)
+      options[FLAGS[arg]] = true;
+    else if (arg in VALUES)
+      options[VALUES[arg]] = value(arg);
+    else if (arg in LISTS)
+      options[LISTS[arg]].push(value(arg));
     else if (arg.startsWith("-"))
       throw new UsageError(`Unknown option '${arg}'.`);
     else
       options.paths.push(arg);
   }
-  if (options.paths.length === 0)
-    options.paths.push(".");
   if (options.updateBaseline && !options.baseline)
     throw new UsageError("--update-baseline needs --baseline <file>.");
   return options;
 }
 var canBeKnown = (f) => f.rule !== "secret";
-var keyOf = ({ file, rule, path: at, message }) => JSON.stringify([file, rule, at, message]);
+var known = ({ file, rule, place, message }) => ({ file, rule, place, message });
+var keyOf = (k) => JSON.stringify(Object.values(known(k)));
 function readBaseline(file) {
   try {
-    const known = JSON.parse(fs2.readFileSync(file, "utf8")).findings;
-    if (Array.isArray(known))
-      return known;
+    const findings = JSON.parse(fs3.readFileSync(file, "utf8")).findings;
+    if (Array.isArray(findings))
+      return findings;
   } catch (err) {
     throw new UsageError(`The baseline '${file}' cannot be read: ${err.message}`);
   }
   throw new UsageError(`'${file}' is not a baseline file.`);
 }
 var printable = (text2) => text2.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, "?");
+var count = (n, what) => `${n} ${what}(s)`;
+var countLabels = (files) => {
+  const counts = new Map;
+  for (const { label } of files)
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  return [...counts].map(([label, n]) => `${n} x ${label}`).join(", ") || "0 readable files";
+};
+function check(options, cwd) {
+  const paths = options.paths.length > 0 ? options.paths : ["."];
+  const repositoryPolicy = findPolicyFile(cwd);
+  const policies = loadPolicies([...repositoryPolicy ? [repositoryPolicy] : [], ...options.policy], cwd);
+  const result = checkDataProducts({ ...options, paths, cwd });
+  const { findings: broken, excepted, idle } = applyPolicies(policies, result.documents);
+  const all = [...result.findings, ...broken].sort((a, b) => a.file === b.file ? a.line - b.line || a.column - b.column : a.file < b.file ? -1 : 1);
+  const baseline = options.baseline && path4.resolve(cwd, options.baseline);
+  if (baseline && options.updateBaseline) {
+    const findings2 = all.filter(canBeKnown).map(known);
+    fs3.writeFileSync(baseline, `${JSON.stringify({ findings: findings2 }, null, 2)}
+`);
+    return `Wrote ${count(findings2.length, "finding")} to ${options.baseline}. They are ignored from now on, until they are fixed or changed.`;
+  }
+  const old = baseline ? readBaseline(baseline) : [];
+  const oldKeys = new Set(old.map(keyOf));
+  const findings = all.filter((f) => !canBeKnown(f) || !oldKeys.has(keyOf(f)));
+  const ignored = all.length - findings.length;
+  const current = new Set(all.map(keyOf));
+  const fixed = old.filter((k) => !current.has(keyOf(k))).length;
+  const rules = policies.flatMap((p) => p.rules);
+  const notes = [];
+  if (policies.length > 0)
+    notes.push(`Policy: ${policies.map((p) => `${p.name} (${count(p.rules.length, "rule")})`).join(", ")}.`);
+  if (idle.length > 0 && result.documents.length > 0)
+    notes.push(`These rules had nothing to look at: ${idle.join(", ")}.`);
+  if (excepted > 0)
+    notes.push(`${count(excepted, "finding")} fall under an exception in the policy.`);
+  if (ignored > 0)
+    notes.push(`${count(ignored, "known finding")} in ${options.baseline} were ignored.`);
+  if (fixed > 0)
+    notes.push(`${count(fixed, "finding")} in ${options.baseline} are fixed. Run with --update-baseline to remove them.`);
+  return {
+    findings,
+    notes,
+    scope: result.files.length > 0 || all.length > 0 ? countLabels(result.files) : undefined,
+    details: { ignored, excepted, policies: policies.map((p) => p.name), files: result.files },
+    policyRules: new Map(rules.map((r) => [`policy/${r.id}`, r.why ?? r.id]))
+  };
+}
+var UNREADABLE = ["yaml", "unreadable", "unknown-standard"];
+function compare(options, cwd) {
+  if (options.paths.length !== 2)
+    throw new UsageError("compare needs two folders or two files: the old one and the new one.");
+  for (const p of options.paths)
+    if (!fs3.existsSync(path4.resolve(cwd, p)))
+      throw new UsageError(`'${p}' does not exist.`);
+  const [before, after] = options.paths.map((p) => fs3.realpathSync(path4.resolve(cwd, p)));
+  if (before === after)
+    throw new UsageError("The old and the new version are the same path.");
+  const isFolder = fs3.statSync(before).isDirectory();
+  if (isFolder !== fs3.statSync(after).isDirectory())
+    throw new UsageError("compare needs two folders or two files, not one of each.");
+  if (isFolder && fs3.readdirSync(before).length === 0)
+    throw new UsageError(`'${options.paths[0]}' is empty, so there is nothing to compare with.`);
+  const excludes = options.exclude.map((p) => path4.resolve(cwd, p));
+  const inOld = excludes.map((p) => path4.resolve(before, path4.relative(after, p)));
+  const inside = (outer, inner) => inner.startsWith(outer + path4.sep) ? [inner] : [];
+  const old = checkDataProducts({ paths: [before], exclude: [...inOld, ...inside(before, after)], cwd: isFolder ? before : path4.dirname(before) });
+  const now = checkDataProducts({ paths: [after], contracts: options.contracts, exclude: [...excludes, ...inside(after, before)], cwd });
+  const { findings, consumers } = compareDocuments(old.documents, now.documents);
+  const unreadable = (list2, which) => list2.filter((f) => UNREADABLE.includes(f.rule)).map((f) => ({ ...f, message: `${which} cannot be compared: ${f.message}` }));
+  const byContract = new Map;
+  for (const c of consumers)
+    byContract.set(c.contract, [...byContract.get(c.contract) ?? [], c]);
+  return {
+    findings: [...unreadable(old.findings, "The old version"), ...unreadable(now.findings, "The new version"), ...findings],
+    notes: [
+      ...old.files.length === 0 ? ["The old version has no data product or data contract, so there was nothing to break."] : [],
+      ...[...byContract].map(([contract, users]) => `Contract '${contract}' is used by ${users.map((u) => `${u.product} (${u.file})`).join(", ")}.`)
+    ],
+    scope: old.files.length > 0 || now.files.length > 0 ? `${countLabels(now.files)}, compared with ${countLabels(old.files)}` : undefined,
+    details: { consumers }
+  };
+}
 function runDataProductCli(args, print, cwd = process.cwd()) {
   const [command, ...rest] = args;
   if (!command || command === "help" || rest.includes("--help") || command === "--help") {
@@ -13156,59 +14233,48 @@ function runDataProductCli(args, print, cwd = process.cwd()) {
     return command ? 0 : 2;
   }
   let options;
-  let result;
-  let known = [];
+  let outcome;
   try {
-    if (command !== "check")
+    if (command !== "check" && command !== "compare")
       throw new UsageError(`Unknown command '${command}'.`);
-    options = readOptions(rest);
-    result = checkDataProducts({ ...options, cwd });
-    const baseline = options.baseline && path2.resolve(cwd, options.baseline);
-    if (baseline && options.updateBaseline) {
-      const findings2 = result.findings.filter(canBeKnown).map(({ file, rule, path: at, message }) => ({ file, rule, path: at, message }));
-      fs2.writeFileSync(baseline, `${JSON.stringify({ findings: findings2 }, null, 2)}
-`);
-      print(`Wrote ${findings2.length} finding(s) to ${options.baseline}. They are ignored from now on, until they are fixed or changed.`);
+    options = readOptions(command, rest);
+    outcome = command === "check" ? check(options, cwd) : compare(options, cwd);
+    if (typeof outcome === "string") {
+      print(outcome);
       return 0;
     }
-    if (baseline)
-      known = readBaseline(baseline);
+    if (options.sarif) {
+      const report = toSarif(outcome.findings, { name: command, cwd, root: findRepository(cwd) ?? cwd, policyRules: outcome.policyRules ?? new Map });
+      fs3.writeFileSync(path4.resolve(cwd, options.sarif), `${JSON.stringify(report, null, 2)}
+`);
+    }
   } catch (err) {
-    print(`${err instanceof UsageError ? "Usage" : "Error"}: ${printable(err.message)}${err instanceof UsageError ? " See --help." : ""}`);
+    const kind = err instanceof UsageError ? "Usage" : err instanceof PolicyError ? "Policy" : "Error";
+    print(`${kind}: ${printable(err.message)}${kind === "Usage" ? " See --help." : ""}`);
     return 2;
   }
-  const knownKeys = new Set(known.map(keyOf));
-  const current = new Set(result.findings.map(keyOf));
-  const findings = result.findings.filter((f) => !canBeKnown(f) || !knownKeys.has(keyOf(f)));
+  const { findings, notes, scope, details } = outcome;
   const errors = findings.filter((f) => f.level === "error").length;
-  const warnings = findings.length - errors;
-  const nothing = result.files.length === 0 && result.findings.length === 0;
-  const failed = errors > 0 || options.strict && warnings > 0;
+  const warnings = findings.filter((f) => f.level === "warning").length;
+  const failed = errors > 0 || options.strict === true && warnings > 0;
+  const code = scope === undefined ? 2 : failed ? 1 : 0;
   if (options.json) {
-    print(JSON.stringify({ ok: !failed && !nothing, errors, warnings, ignored: result.findings.length - findings.length, files: result.files, findings }, null, 2));
-    return nothing ? 2 : failed ? 1 : 0;
+    print(JSON.stringify({ ok: code === 0, errors, warnings, ...details, findings }, null, 2));
+    return code;
   }
   for (const f of findings)
-    print(printable(`${f.file}:${f.line}:${f.column} ${f.level} [${f.rule}]${f.path ? ` ${f.path}` : ""}: ${f.message}`));
-  if (nothing) {
-    print(`Error: no data product or data contract was found in ${printable(options.paths.join(", "))}. A contract has 'kind: DataContract', a product 'kind: DataProduct'.`);
-    return 2;
+    print(printable(`${f.file}:${f.line}:${f.column} ${f.level} [${f.rule}]${f.path ? ` ${f.path}` : ""}: ${f.message}${f.advice ? ` ${f.advice}` : ""}`));
+  if (scope === undefined) {
+    print(`Error: no data product or data contract was found in ${printable(options.paths.join(", ") || ".")}. A contract has 'kind: DataContract', a product 'kind: DataProduct'.`);
+    return code;
   }
-  const counts = new Map;
-  for (const { label } of result.files)
-    counts.set(label, (counts.get(label) ?? 0) + 1);
   if (findings.length > 0)
     print("");
-  print(`${failed ? "FAIL" : "PASS"}: ${errors} error(s), ${warnings} warning(s) in ${printable([...counts].map(([label, n]) => `${n} x ${label}`).join(", ")) || "0 readable files"}.`);
-  const ignored = result.findings.length - findings.length;
-  if (ignored > 0)
-    print(`${ignored} known finding(s) in ${options.baseline} were ignored.`);
-  const fixed = known.filter((k) => !current.has(keyOf(k))).length;
-  if (fixed > 0)
-    print(`${fixed} finding(s) in ${options.baseline} are fixed. Run with --update-baseline to remove them.`);
-  return failed ? 1 : 0;
+  print(`${failed ? "FAIL" : "PASS"}: ${count(errors, "error")}, ${count(warnings, "warning")} in ${printable(scope)}.`);
+  for (const note of notes)
+    print(printable(note));
+  return code;
 }
+
+// src/data-product/cli.ts
 process.exitCode = runDataProductCli(process.argv.slice(2), (line) => console.log(line));
-export {
-  runDataProductCli
-};
