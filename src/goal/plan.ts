@@ -2,17 +2,27 @@ import fs from "node:fs";
 import path from "node:path";
 import { atomicWriteFileSync } from "../factory/concurrency.ts";
 import { RunError } from "../factory/problems.ts";
-import { canonicalJson, normalizeSafeRepoRelPath, resolveGoalDir, sha256Text } from "./spec.ts";
+import { canonicalJson, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, resolveGoalDir, sha256Text } from "./spec.ts";
 import { DEFAULT_GROUP_ID } from "./store.ts";
-import type { GoalDeliveryMode, GoalExecutionPlan, GoalGroupDependency, GoalGroupEngine, GoalGroupSpec, GoalOssProposal, GoalSpec } from "./types.ts";
+import type {
+  GoalDeliveryMode,
+  GoalExecutionPlan,
+  GoalGroupDependency,
+  GoalGroupEngine,
+  GoalGroupSpec,
+  GoalOssProposal,
+  GoalOutcomeIntent,
+  GoalSpec,
+  VerificationBinding,
+} from "./types.ts";
 
 const DELIVERY_MODES: readonly GoalDeliveryMode[] = ["local_handoff", "mode_b_pr"];
 const ENGINES: readonly GoalGroupEngine[] = ["sdd-full", "direct-fix"];
 const REASONS: ReadonlyArray<GoalGroupDependency["reason"]> = ["artifact", "approval", "mutex"];
 const ECOSYSTEMS: ReadonlyArray<GoalOssProposal["ecosystem"]> = ["npm", "pip", "cargo", "binary"];
 const UNDO_TIERS: ReadonlyArray<NonNullable<GoalGroupSpec["undo_tier"]>> = ["NO_UNDO", "CLEANUP_UNDO", "ONE_CLICK_UNDO"];
-/** A group's id becomes part of folder, branch and initiative names. */
-const GROUP_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+/** A group's id becomes part of folder, branch and initiative names. The loader takes no dots or capitals in an initiative. */
+const GROUP_ID_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 
 export interface LoadedExecutionPlan {
   planPath: string;
@@ -74,7 +84,7 @@ function validateOssProposal(raw: unknown, index: number): GoalOssProposal {
 function validateGroupId(raw: unknown): string {
   const id = text(raw, "the id of a group");
   if (idKey(id) === DEFAULT_GROUP_ID || id.startsWith("__")) return refuse(`group id '${id}' is reserved.`);
-  return GROUP_ID_RE.test(id) ? id : refuse(`invalid group id '${id}'. Use letters, digits, '.', '_' or '-'.`);
+  return GROUP_ID_RE.test(id) ? id : refuse(`invalid group id '${id}'. Use small letters, digits, '_' or '-'.`);
 }
 
 /**
@@ -167,12 +177,29 @@ export function topologicalSortGroups(groups: GoalGroupSpec[]): GoalGroupSpec[] 
 
 export const computeExecutionPlanSha = (plan: GoalExecutionPlan): string => sha256Text(canonicalJson(plan));
 
+/** What an outcome means now: what the goal asks for and how it is proven. */
+export type EffectiveOutcomes = Record<string, { intent: GoalOutcomeIntent; binding?: VerificationBinding }>;
+
 /**
- * Digest of what a group is asked to do and of the artifacts it builds on. `depHashes` has the hashes of the groups before
- * it, so work them out in topological order. Waiting for an approval or a mutex says when a group runs, not what it does.
+ * Digest of what a group is asked to do, of the artifacts it builds on and, with `effectiveOutcomes`, of what its outcomes
+ * mean. `depHashes` has the hashes of the groups before it, so work them out in topological order. Waiting for an approval
+ * or a mutex says when a group runs, not what it does.
  */
-export function computeGroupHash(group: GoalGroupSpec, depHashes: Record<string, string>): string {
-  const artifacts = [...new Set((group.depends_on ?? []).filter((d) => d.reason === "artifact").map((d) => d.from))].sort();
+export function computeGroupHash(group: GoalGroupSpec, depHashes: Record<string, string>, effectiveOutcomes?: EffectiveOutcomes): string {
+  const artifacts = (group.depends_on ?? [])
+    .filter((d) => d.reason === "artifact")
+    .map(({ from, ref }) => {
+      if (!Object.hasOwn(depHashes, from)) throw new Error(`The hash of group '${from}' is needed for the hash of '${group.id}'.`);
+      return canonicalJson({ type: "artifact", group: from, ref, predecessorHash: depHashes[from] });
+    });
+  const outcomes = effectiveOutcomes && [...new Set(group.outcome_ids)].sort().map((id) => {
+    if (!Object.hasOwn(effectiveOutcomes, id)) throw new Error(`The definition of outcome '${id}' is needed for the hash of '${group.id}'.`);
+    const { intent, binding } = effectiveOutcomes[id];
+    if (!binding) return { id, intent };
+    // Who approved a check, and when, does not change what has to be built
+    const { human_approved: _approved, approved_by: _by, approved_at: _at, ...check } = binding;
+    return { id, intent, binding: check };
+  });
   return sha256Text(
     canonicalJson({
       id: group.id,
@@ -185,15 +212,18 @@ export function computeGroupHash(group: GoalGroupSpec, depHashes: Record<string,
       outcome_ids: [...group.outcome_ids].sort(),
       max_files: group.max_files,
       max_lines: group.max_lines,
-      artifacts: artifacts.map((from) => {
-        if (!Object.hasOwn(depHashes, from)) throw new Error(`The hash of group '${from}' is needed for the hash of '${group.id}'.`);
-        return [from, depHashes[from]];
-      }),
+      artifacts: [...new Set(artifacts)].sort(),
+      outcomes,
     }),
   );
 }
 
-const executionPlanPath = (rootDir: string, goalId: string): string => path.join(resolveGoalDir(rootDir, goalId), "plan.yaml");
+/** Refused when any part of it below `rootDir` is a symlink. */
+function executionPlanPath(rootDir: string, goalId: string): string {
+  const planPath = path.join(resolveGoalDir(rootDir, goalId), "plan.yaml");
+  resolveConfinedNoSymlink(rootDir, path.relative(path.resolve(rootDir), planPath), "plan.yaml");
+  return planPath;
+}
 
 /** Null for a goal without an execution plan. */
 export function loadExecutionPlan(rootDir: string, goalId: string, spec: GoalSpec, specSha: string, verificationPlanSha: string): LoadedExecutionPlan | null {

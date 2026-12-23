@@ -320,6 +320,7 @@ describe("Goal Phase 1 Core Primitives", () => {
       expect(
         store.hasCurrentApproval({
           goalId: "g-store",
+          runId: "run-1",
           gateId: "gate_6_promote",
           candidateSha: "sha-aaa",
           planRevision: 1,
@@ -330,6 +331,7 @@ describe("Goal Phase 1 Core Primitives", () => {
       expect(
         store.hasCurrentApproval({
           goalId: "g-store",
+          runId: "run-1",
           gateId: "gate_6_promote",
           candidateSha: "sha-bbb",
           planRevision: 1,
@@ -429,6 +431,7 @@ process.exit(0);
       try {
         // Pinned checker blob is restored -> catches broken src/math.ts despite worker tampering!
         const resTampered = await verifyCandidateOutcomes({
+          runId: "run-verify",
           rootDir: dir,
           store,
           spec: bundle.spec,
@@ -449,6 +452,7 @@ process.exit(0);
         const fixedSha = runGit(["rev-parse", "HEAD"], dir);
 
         const resFixed = await verifyCandidateOutcomes({
+          runId: "run-verify",
           rootDir: dir,
           store,
           spec: bundle.spec,
@@ -467,6 +471,7 @@ process.exit(0);
         expect(sameTreeCommitSha).not.toBe(fixedSha);
 
         const resCached = await verifyCandidateOutcomes({
+          runId: "run-verify",
           rootDir: dir,
           store,
           spec: bundle.spec,
@@ -486,6 +491,7 @@ process.exit(0);
         const changedTreeSha = runGit(["rev-parse", "HEAD"], dir);
 
         const resChanged = await verifyCandidateOutcomes({
+          runId: "run-verify",
           rootDir: dir,
           store,
           spec: bundle.spec,

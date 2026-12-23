@@ -6,16 +6,19 @@ import path from "node:path";
 import { atomicWriteFileSync, resolveRepoStateDir } from "../factory/concurrency.ts";
 import { RunError, type ProblemCode } from "../factory/problems.ts";
 import { runCommand } from "../run-command.ts";
+import { canonicalJson } from "./spec.ts";
 import type {
   EffectClass,
   EffectRecord,
   EffectStatus,
+  GoalActiveRepair,
   GoalApprovalRecord,
   GoalDeliveryMode,
   GoalDeliveryPhase,
   GoalGroupEngine,
   GoalGroupRecord,
   GoalGroupStatus,
+  GoalRefreshIntent,
   GoalRunRecord,
   GoalStatus,
   OutcomeProofRecord,
@@ -26,12 +29,67 @@ import type {
 } from "./types.ts";
 
 /** Kept in `PRAGMA user_version`. */
-export const GOAL_DB_VERSION = 2;
+export const GOAL_DB_VERSION = 3;
 /** The group of everything a goal without an execution plan does. */
 export const DEFAULT_GROUP_ID = "default";
+export const PLAN_GATE_ID = "gate_plan";
 
 const textOrNull = (value: unknown): string | null => (value ? String(value) : null);
+const numberOrNull = (value: unknown): number | null => (value === null || value === undefined ? null : Number(value));
 const roundUsd = (usd: number): number => Math.round(usd * 10_000) / 10_000;
+
+/** The same binding gives the same text, however the caller ordered it. */
+function canonicalBinding(json: string | null | undefined): string | null {
+  if (json === null || json === undefined) return null;
+  try {
+    return canonicalJson(JSON.parse(json));
+  } catch {
+    throw new RunError("settings", "The binding of an approval must be JSON.");
+  }
+}
+
+/**
+ * Reads what was written down before a step that a crash can interrupt. Something unreadable is an error and not "nothing
+ * was started": the step would be done, and counted, a second time.
+ */
+function readIntent<T>(json: string | null | undefined, what: string, fields: Record<keyof T, (value: unknown) => boolean>): T | null {
+  if (!json) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    // Reported below
+  }
+  const valid = typeof value === "object" && value !== null && Object.entries<(v: unknown) => boolean>(fields).every(([field, check]) => check((value as Record<string, unknown>)[field]));
+  if (!valid) throw new RunError("environment", `The ${what} in the goal's database cannot be read: ${json.slice(0, 200)}`);
+  return value as T;
+}
+const isText = (value: unknown): boolean => typeof value === "string";
+
+export const refreshIntentToJson = (intent: GoalRefreshIntent): string => canonicalJson(intent);
+export const refreshIntentOf = (run: Pick<GoalRunRecord, "refreshIntentJson">): GoalRefreshIntent | null =>
+  readIntent<GoalRefreshIntent>(run.refreshIntentJson, "started base refresh", { oldHeadSha: isText, targetBaseSha: isText, expectedMergeTreeSha: isText, createdAt: isText });
+
+export const activeRepairToJson = (repair: GoalActiveRepair): string => canonicalJson(repair);
+export const activeRepairOf = (run: Pick<GoalRunRecord, "activeRepairJson">): GoalActiveRepair | null =>
+  readIntent<GoalActiveRepair>(run.activeRepairJson, "started repair", {
+    repairOrdinal: (v) => Number.isSafeInteger(v) && Number(v) > 0,
+    groupId: isText,
+    initiativeId: isText,
+    groupHash: isText,
+    baseSha: isText,
+    failureText: isText,
+    allowedOutputPaths: (v) => Array.isArray(v) && v.every(isText),
+    createdAt: isText,
+  });
+
+/** A finding as an engine reports it. The store knows the goal and the initiative when they are left out. */
+export interface SettledFindingInput {
+  summary: string;
+  filePath?: string | null;
+  goalId?: string;
+  initiativeId?: string;
+}
 
 function sanitizeSegment(raw: string): string {
   return raw.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "default";
@@ -142,19 +200,43 @@ export class GoalStore {
         }
         if (from < 1) this.createBaselineTables();
         if (from < 2) this.upgradeToVersion2();
+        if (from < 3) this.upgradeToVersion3();
         this.db.exec(`PRAGMA user_version = ${GOAL_DB_VERSION};`);
       })
       .immediate();
   }
 
+  private addColumns(table: string, columns: Record<string, string>): void {
+    const present = this.columnsOf(table);
+    for (const [name, type] of Object.entries(columns)) {
+      if (!present.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type};`);
+    }
+  }
+
+  private upgradeToVersion3(): void {
+    this.addColumns("goal_runs", {
+      explicit_budget_cap_usd: "REAL",
+      pr_remote: "TEXT",
+      refresh_intent_json: "TEXT",
+      active_repair_json: "TEXT",
+      has_ever_had_plan: "INTEGER NOT NULL DEFAULT 0",
+      post_merge_tree_sha: "TEXT",
+    });
+    this.addColumns("approvals", { binding_json: "TEXT" });
+    this.addColumns("plan_approvals", { base_sha: "TEXT", verification_plan_json: "TEXT" });
+    // Version 2 did not write it down, but these are the traces that a plan or a draft leaves
+    this.db.exec(`
+      UPDATE goal_runs
+      SET has_ever_had_plan = 1
+      WHERE execution_plan_sha IS NOT NULL
+         OR status = 'PLAN_GATE'
+         OR EXISTS (SELECT 1 FROM plan_approvals p WHERE p.goal_id = goal_runs.goal_id)
+         OR EXISTS (SELECT 1 FROM goal_groups g WHERE g.run_id = goal_runs.run_id);
+    `);
+  }
+
   private upgradeToVersion2(): void {
-    const addColumns = (table: string, columns: Record<string, string>) => {
-      const present = this.columnsOf(table);
-      for (const [name, type] of Object.entries(columns)) {
-        if (!present.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type};`);
-      }
-    };
-    addColumns("goal_runs", {
+    this.addColumns("goal_runs", {
       execution_plan_sha: "TEXT",
       delivery_mode: "TEXT NOT NULL DEFAULT 'local_handoff'",
       delivery_phase: "TEXT NOT NULL DEFAULT 'none'",
@@ -165,8 +247,8 @@ export class GoalStore {
       pr_head_sha: "TEXT",
       merged_sha: "TEXT",
     });
-    addColumns("effects", { initiative_id: "TEXT" });
-    addColumns("approvals", { execution_plan_sha: "TEXT", verified_base_sha: "TEXT" });
+    this.addColumns("effects", { initiative_id: "TEXT" });
+    this.addColumns("approvals", { execution_plan_sha: "TEXT", verified_base_sha: "TEXT" });
     // In Phase 1 a run had one initiative, so its money was spent for that one
     this.db.exec(`
       UPDATE effects
@@ -459,12 +541,21 @@ export class GoalStore {
       prUrl: textOrNull(row.pr_url),
       prHeadSha: textOrNull(row.pr_head_sha),
       mergedSha: textOrNull(row.merged_sha),
+      explicitBudgetCapUsd: numberOrNull(row.explicit_budget_cap_usd),
+      prRemote: textOrNull(row.pr_remote),
+      refreshIntentJson: textOrNull(row.refresh_intent_json),
+      activeRepairJson: textOrNull(row.active_repair_json),
+      hasEverHadPlan: Number(row.has_ever_had_plan) === 1,
+      postMergeTreeSha: textOrNull(row.post_merge_tree_sha),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
   }
 
-  /** Delivery fields that are left out keep their value within the same run. `null` clears them. */
+  /**
+   * Fields that are optional and left out keep their value within the same run. `null` clears them. Only `hasEverHadPlan`
+   * cannot be cleared, not even by a new run: it is about the goal.
+   */
   upsertRun(input: GoalRunRecord): GoalRunRecord {
     const updatedAt = this.now().toISOString();
     const stored = this.getRun(input.goalId);
@@ -481,6 +572,12 @@ export class GoalStore {
       prUrl: keep("prUrl") ?? null,
       prHeadSha: keep("prHeadSha") ?? null,
       mergedSha: keep("mergedSha") ?? null,
+      explicitBudgetCapUsd: keep("explicitBudgetCapUsd") ?? null,
+      prRemote: keep("prRemote") ?? null,
+      refreshIntentJson: keep("refreshIntentJson") ?? null,
+      activeRepairJson: keep("activeRepairJson") ?? null,
+      hasEverHadPlan: Boolean(stored?.hasEverHadPlan || input.hasEverHadPlan || input.executionPlanSha),
+      postMergeTreeSha: keep("postMergeTreeSha") ?? null,
     } satisfies GoalRunRecord;
     this.db
       .query(`
@@ -490,8 +587,9 @@ export class GoalStore {
           initiative_id, worktree_dir, branch_name, status, repairs_used,
           base_refreshes_used, spent_usd, limit_usd, problem_code, problem_detail,
           execution_plan_sha, delivery_mode, delivery_phase, pr_provider, pr_repo,
-          pr_id, pr_url, pr_head_sha, merged_sha, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          pr_id, pr_url, pr_head_sha, merged_sha, explicit_budget_cap_usd, pr_remote,
+          refresh_intent_json, active_repair_json, has_ever_had_plan, post_merge_tree_sha, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(goal_id) DO UPDATE SET
           run_id = excluded.run_id,
           spec_sha = excluded.spec_sha,
@@ -521,6 +619,12 @@ export class GoalStore {
           pr_url = excluded.pr_url,
           pr_head_sha = excluded.pr_head_sha,
           merged_sha = excluded.merged_sha,
+          explicit_budget_cap_usd = excluded.explicit_budget_cap_usd,
+          pr_remote = excluded.pr_remote,
+          refresh_intent_json = excluded.refresh_intent_json,
+          active_repair_json = excluded.active_repair_json,
+          has_ever_had_plan = excluded.has_ever_had_plan,
+          post_merge_tree_sha = excluded.post_merge_tree_sha,
           updated_at = excluded.updated_at
       `)
       .run(
@@ -553,6 +657,12 @@ export class GoalStore {
         run.prUrl,
         run.prHeadSha,
         run.mergedSha,
+        run.explicitBudgetCapUsd,
+        run.prRemote,
+        run.refreshIntentJson,
+        run.activeRepairJson,
+        run.hasEverHadPlan ? 1 : 0,
+        run.postMergeTreeSha,
         run.createdAt,
         updatedAt,
       );
@@ -581,7 +691,7 @@ export class GoalStore {
       runId: input.runId,
       planRevision: input.planRevision,
       groupId: input.groupId,
-      initiativeId: input.initiativeId ?? (input.groupId === DEFAULT_GROUP_ID ? this.initiativeOfRun(input.runId) : null),
+      initiativeId: input.initiativeId ?? (input.groupId === DEFAULT_GROUP_ID ? this.runColumn(input.runId, "initiative_id") : null),
       stepId: input.stepId,
       attempt: input.attempt,
       inputDigest: input.inputDigest,
@@ -625,9 +735,9 @@ export class GoalStore {
     return rec;
   }
 
-  private initiativeOfRun(runId: string): string | null {
-    const row = this.db.query("SELECT initiative_id FROM goal_runs WHERE run_id = ?").get(runId) as { initiative_id: string } | null;
-    return row?.initiative_id ?? null;
+  private runColumn(runId: string, column: "goal_id" | "initiative_id" | "base_sha"): string | null {
+    const row = this.db.query(`SELECT ${column} AS value FROM goal_runs WHERE run_id = ?`).get(runId) as { value: string } | null;
+    return row?.value ?? null;
   }
 
   /** A retry may get more or less money than the first try. What a crash charges has to follow. */
@@ -1023,12 +1133,14 @@ export class GoalStore {
     verificationPlanSha: string | null;
     executionPlanSha?: string | null;
     verifiedBaseSha?: string | null;
+    bindingJson?: string | null;
     notes?: string;
   }): GoalApprovalRecord {
     const record = {
       ...input,
       executionPlanSha: input.executionPlanSha ?? null,
       verifiedBaseSha: input.verifiedBaseSha ?? null,
+      bindingJson: canonicalBinding(input.bindingJson),
       notes: input.notes ?? null,
       approvedAt: this.now().toISOString(),
     };
@@ -1036,8 +1148,8 @@ export class GoalStore {
       .query(`
         INSERT INTO approvals (
           goal_id, run_id, gate_id, actor, candidate_sha, plan_revision, spec_sha,
-          verification_plan_sha, execution_plan_sha, verified_base_sha, notes, approved_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          verification_plan_sha, execution_plan_sha, verified_base_sha, binding_json, notes, approved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         record.goalId,
@@ -1050,6 +1162,7 @@ export class GoalStore {
         record.verificationPlanSha,
         record.executionPlanSha,
         record.verifiedBaseSha,
+        record.bindingJson,
         record.notes,
         record.approvedAt,
       );
@@ -1057,19 +1170,21 @@ export class GoalStore {
   }
 
   /**
-   * The newest approval of exactly this candidate. `runId`, `executionPlanSha` and `verifiedBaseSha` have to match as well
-   * when they are given; `null` matches only an approval that was recorded without one.
+   * The newest approval of exactly this candidate in this run. `executionPlanSha` and `verifiedBaseSha` have to match as well
+   * when they are given; `null` matches only an approval that was recorded without one. A binding always has to match, also
+   * when only one side has it: who approved a pull request to one place did not approve it to every place.
    */
   hasCurrentApproval(query: {
     goalId: string;
+    runId: string;
     gateId: string;
     candidateSha: string;
     planRevision: number;
     specSha: string;
     verificationPlanSha: string | null;
-    runId?: string;
     executionPlanSha?: string | null;
     verifiedBaseSha?: string | null;
+    bindingJson?: string | null;
   }): GoalApprovalRecord | null {
     const bound: Array<[column: string, value: string | number | null | undefined]> = [
       ["goal_id", query.goalId],
@@ -1078,9 +1193,10 @@ export class GoalStore {
       ["plan_revision", query.planRevision],
       ["spec_sha", query.specSha],
       ["verification_plan_sha", query.verificationPlanSha],
-      ["run_id", query.runId],
+      ["run_id", query.runId ?? null], // Matches nothing when a caller without types leaves it out
       ["execution_plan_sha", query.executionPlanSha],
       ["verified_base_sha", query.verifiedBaseSha],
+      ["binding_json", canonicalBinding(query.bindingJson)],
     ];
     const given = bound.flatMap(([column, value]) => (value === undefined ? [] : [{ column, value }]));
     const row = this.db
@@ -1109,6 +1225,7 @@ export class GoalStore {
       verificationPlanSha: textOrNull(row.verification_plan_sha),
       executionPlanSha: textOrNull(row.execution_plan_sha),
       verifiedBaseSha: textOrNull(row.verified_base_sha),
+      bindingJson: textOrNull(row.binding_json),
       notes: textOrNull(row.notes),
       approvedAt: String(row.approved_at),
     };
@@ -1200,14 +1317,21 @@ export class GoalStore {
     };
   }
 
+  /** Without a `baseSha` it is the one the run has now. */
   recordPlanApproval(input: Omit<PlanApprovalRecord, "id" | "approvedAt" | "notes"> & { notes?: string | null }): PlanApprovalRecord {
-    const record = { ...input, notes: input.notes ?? null, approvedAt: this.now().toISOString() };
+    const record = {
+      ...input,
+      baseSha: input.baseSha ?? this.runColumn(input.runId, "base_sha"),
+      verificationPlanJson: input.verificationPlanJson ?? null,
+      notes: input.notes ?? null,
+      approvedAt: this.now().toISOString(),
+    };
     const res = this.db
       .query(`
         INSERT INTO plan_approvals (
           goal_id, run_id, gate_id, plan_revision, spec_sha, verification_plan_sha,
-          execution_plan_sha, actor, notes, approved_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          execution_plan_sha, base_sha, verification_plan_json, actor, notes, approved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         record.goalId,
@@ -1217,6 +1341,8 @@ export class GoalStore {
         record.specSha,
         record.verificationPlanSha,
         record.executionPlanSha,
+        record.baseSha,
+        record.verificationPlanJson,
         record.actor,
         record.notes,
         record.approvedAt,
@@ -1248,6 +1374,25 @@ export class GoalStore {
     return row ? this.mapPlanApproval(row) : null;
   }
 
+  /**
+   * The newest `gate_plan` approval of a plan with these hashes on this base, from any revision. Who puts an approved
+   * plan.yaml back has not made a new plan, so nobody has to approve it again.
+   */
+  findPlanApprovalByHashes(
+    runId: string,
+    query: { goalSpecSha: string; verificationPlanSha: string; executionPlanSha: string; baseSha: string },
+  ): PlanApprovalRecord | null {
+    const row = this.db
+      .query(`
+        SELECT * FROM plan_approvals
+        WHERE run_id = ? AND gate_id = ? AND spec_sha = ? AND verification_plan_sha = ? AND execution_plan_sha = ? AND base_sha = ?
+        ORDER BY id DESC
+        LIMIT 1
+      `)
+      .get(runId, PLAN_GATE_ID, query.goalSpecSha, query.verificationPlanSha, query.executionPlanSha, query.baseSha) as Record<string, unknown> | null;
+    return row ? this.mapPlanApproval(row) : null;
+  }
+
   listPlanApprovals(goalId: string): PlanApprovalRecord[] {
     const rows = this.db
       .query("SELECT * FROM plan_approvals WHERE goal_id = ? ORDER BY id ASC")
@@ -1265,32 +1410,60 @@ export class GoalStore {
       specSha: String(row.spec_sha),
       verificationPlanSha: textOrNull(row.verification_plan_sha),
       executionPlanSha: String(row.execution_plan_sha),
+      baseSha: textOrNull(row.base_sha),
+      verificationPlanJson: textOrNull(row.verification_plan_json),
       actor: String(row.actor),
       notes: textOrNull(row.notes),
       approvedAt: String(row.approved_at),
     };
   }
 
-  /** All or none. A finding that this group already has is not added again, so a crash after recording them does no harm. */
+  /**
+   * All or none. A finding is the same when its run, group, file and text are, so it does no harm to record it when it is
+   * settled, again when the group is finished, and once more after a crash.
+   */
   recordSettledFindings(findings: Array<Omit<SettledFindingRecord, "id" | "createdAt" | "filePath"> & { filePath?: string | null }>): void {
     const createdAt = this.now().toISOString();
     this.db
       .transaction(() => {
         for (const f of findings) {
-          const values = [f.runId, f.goalId, f.groupId, f.initiativeId, f.summary, f.filePath ?? null];
+          const filePath = f.filePath ?? null;
           this.db
             .query(`
               INSERT INTO settled_findings (run_id, goal_id, group_id, initiative_id, summary, file_path, created_at)
               SELECT ?, ?, ?, ?, ?, ?, ?
               WHERE NOT EXISTS (
-                SELECT 1 FROM settled_findings
-                WHERE run_id = ? AND goal_id = ? AND group_id = ? AND initiative_id = ? AND summary = ? AND file_path IS ?
+                SELECT 1 FROM settled_findings WHERE run_id = ? AND group_id = ? AND summary = ? AND file_path IS ?
               )
             `)
-            .run(...values, createdAt, ...values);
+            .run(f.runId, f.goalId, f.groupId, f.initiativeId, f.summary, filePath, createdAt, f.runId, f.groupId, f.summary, filePath);
         }
       })
       .immediate();
+  }
+
+  /** Records findings while their group is still being worked on, so a pause does not lose them. */
+  appendSettledFindings(runId: string, groupId: string, findings: SettledFindingInput[]): void {
+    if (findings.length === 0) return;
+    const goalId = this.runColumn(runId, "goal_id");
+    if (!goalId) throw new RunError("settings", `There is no run '${runId}' to record findings for.`);
+    const group = this.db
+      .query("SELECT initiative_id FROM goal_groups WHERE run_id = ? AND group_id = ? ORDER BY plan_revision DESC LIMIT 1")
+      .get(runId, groupId) as { initiative_id: string } | null;
+    const initiativeId = group?.initiative_id ?? this.runColumn(runId, "initiative_id")!;
+    this.recordSettledFindings(findings.map((f) => ({ runId, groupId, goalId: f.goalId ?? goalId, initiativeId: f.initiativeId ?? initiativeId, summary: f.summary, filePath: f.filePath })));
+  }
+
+  /** Marks a group as completed together with what was settled in it: a crash leaves both or neither. */
+  completeGroupWithFindings(
+    group: Omit<GoalGroupRecord, "updatedAt">,
+    findings: Array<Omit<SettledFindingRecord, "id" | "createdAt" | "filePath"> & { filePath?: string | null }>,
+  ): GoalGroupRecord {
+    return this.transaction(() => {
+      const completed = this.upsertGroup({ ...group, status: "completed" });
+      this.recordSettledFindings(findings);
+      return completed;
+    });
   }
 
   listSettledFindingsForRun(runId: string): SettledFindingRecord[] {

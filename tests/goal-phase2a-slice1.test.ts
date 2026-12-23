@@ -149,7 +149,7 @@ const describeSchema = () =>
   });
 const versionOf = () => inDatabase((db) => (db.query("PRAGMA user_version").get() as { user_version: number }).user_version);
 
-describe("Goal database version 2", () => {
+describe("The goal database", () => {
   for (const version of [0, 1]) {
     test(`a Phase 1 database with version ${version} is upgraded without losing a row`, () => {
       inDatabase((db) => db.exec(`${PHASE_1_TABLES} PRAGMA user_version = ${version};`));
@@ -497,17 +497,17 @@ describe("Approvals, groups and findings", () => {
     expect(store.listApprovals("g")).toEqual([]);
   });
 
-  test("an approval is bound to its run, execution plan and base when they are asked for", () => {
+  test("an approval is bound to its run, and to its execution plan and base when they are asked for", () => {
     const store = openStore();
-    const candidate = { goalId: "g", gateId: "gate_6_promote", candidateSha: "c", planRevision: 1, specSha: "spec", verificationPlanSha: "vplan" };
-    const saved = store.recordApproval({ ...candidate, runId: RUN, actor: "lead", executionPlanSha: "eplan", verifiedBaseSha: "base" });
+    const candidate = { goalId: "g", runId: RUN, gateId: "gate_6_promote", candidateSha: "c", planRevision: 1, specSha: "spec", verificationPlanSha: "vplan" };
+    const saved = store.recordApproval({ ...candidate, actor: "lead", executionPlanSha: "eplan", verifiedBaseSha: "base" });
     expect(store.hasCurrentApproval(candidate)).toEqual(saved); // As Phase 1 asks
-    expect(store.hasCurrentApproval({ ...candidate, runId: RUN, executionPlanSha: "eplan", verifiedBaseSha: "base" })).toEqual(saved);
+    expect(store.hasCurrentApproval({ ...candidate, executionPlanSha: "eplan", verifiedBaseSha: "base" })).toEqual(saved);
     for (const other of [{ runId: "x" }, { executionPlanSha: "x" }, { executionPlanSha: null }, { verifiedBaseSha: "x" }, { verifiedBaseSha: null }]) {
       expect(store.hasCurrentApproval({ ...candidate, ...other })).toBeNull();
     }
-    store.recordApproval({ ...candidate, candidateSha: "old", runId: RUN, actor: "lead" });
-    expect(store.hasCurrentApproval({ ...candidate, candidateSha: "old", runId: RUN, executionPlanSha: "eplan" })).toBeNull();
+    store.recordApproval({ ...candidate, candidateSha: "old", actor: "lead" });
+    expect(store.hasCurrentApproval({ ...candidate, candidateSha: "old", executionPlanSha: "eplan" })).toBeNull();
   });
 
   test("groups are kept per revision, and a completed one is found by its hash", () => {

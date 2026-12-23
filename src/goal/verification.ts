@@ -40,8 +40,9 @@ export interface VerifyCandidateOptions {
   verificationPlanSha: string;
   planRevision: number;
   candidateSha: string;
+  /** Only sign-offs given in this run count. */
+  runId: string;
   /** Optional Phase 2A strict approval binding & post-merge human_signoff carryover. */
-  runId?: string;
   executionPlanSha?: string | null;
   verifiedBaseSha?: string | null;
   priorVerifiedCandidateSha?: string | null;
@@ -442,7 +443,7 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
     if (binding.verification_kind === "human_signoff") {
       const baseQuery = {
         goalId: opts.spec.id,
-        ...(opts.runId ? { runId: opts.runId } : {}),
+        runId: opts.runId,
         gateId: `outcome:${binding.outcome_id}`,
         planRevision: opts.planRevision,
         specSha: opts.specSha,

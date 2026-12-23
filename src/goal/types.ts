@@ -211,6 +211,10 @@ export interface PlanApprovalRecord {
   specSha: string;
   verificationPlanSha: string | null;
   executionPlanSha: string;
+  /** The base commit of the run when it was approved. Null in approvals from before version 3 of the database. */
+  baseSha?: string | null;
+  /** The approved verification plan itself, so a later edit of the file can be compared with it. */
+  verificationPlanJson?: string | null;
   actor: string;
   notes: string | null;
   approvedAt: string;
@@ -267,6 +271,26 @@ export interface PendingEditRecord {
   updatedAt: string;
 }
 
+/** Written before a base refresh touches git, so a crash in the middle is counted once. */
+export interface GoalRefreshIntent {
+  oldHeadSha: string;
+  targetBaseSha: string;
+  expectedMergeTreeSha: string;
+  createdAt: string;
+}
+
+/** Written before a repair starts. Resuming takes this one up again instead of using up another. */
+export interface GoalActiveRepair {
+  repairOrdinal: number;
+  groupId: string;
+  initiativeId: string;
+  groupHash: string;
+  baseSha: string;
+  failureText: string;
+  allowedOutputPaths: string[];
+  createdAt: string;
+}
+
 export interface GoalRunRecord {
   goalId: string;
   runId: string;
@@ -297,6 +321,18 @@ export interface GoalRunRecord {
   prUrl?: string | null;
   prHeadSha?: string | null;
   mergedSha?: string | null;
+  /** What a person set with `--max-cost`. It wins over goal.yaml, also when the goal is resumed. */
+  explicitBudgetCapUsd?: number | null;
+  /** The git remote the pull request goes to. */
+  prRemote?: string | null;
+  /** A `GoalRefreshIntent`. Read and written with the helpers in store.ts. */
+  refreshIntentJson?: string | null;
+  /** A `GoalActiveRepair`. Read and written with the helpers in store.ts. */
+  activeRepairJson?: string | null;
+  /** Once true it stays true: without its plan.yaml such a goal must not run as one without a plan. */
+  hasEverHadPlan?: boolean;
+  /** The tree that was verified after the merge. It differs from the candidate's when the merge changed something. */
+  postMergeTreeSha?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -333,6 +369,8 @@ export interface GoalApprovalRecord {
   verificationPlanSha: string | null;
   executionPlanSha?: string | null;
   verifiedBaseSha?: string | null;
+  /** Canonical JSON of what else was approved, for example where a pull request goes. */
+  bindingJson?: string | null;
   notes: string | null;
   approvedAt: string;
 }
