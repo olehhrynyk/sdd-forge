@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 95fc4b411b7c0efb6d3f11e65f51a8eb39f581959d7b6268418d535f34fffab6
-// body-sha256: 2446db514d0e3a253fc45a0d6c36d858b982f462c5354b71ddda1a7882c2b724
+// source-sha256: 72ca87821c7291ac4e3db4a2b5a11cf2f4d440a680b6cf489d4147d18f849da2
+// body-sha256: 823352c15551d8feb31415811a74c666b02357d6cab1d6e8251b96832bf70725
 // bun-version: 1.3.14
 // src/data-product/command.ts
 import fs5 from "node:fs";
@@ -13820,7 +13820,11 @@ function readOldVersion(ref, target) {
     label = `${commit.slice(0, 7)}, where this branch left ${ref}`;
   } catch {}
   const inside = path3.relative(root, target).split(path3.sep).join("/");
-  const files = git(root, ["ls-tree", "-r", "-z", "--full-tree", commit, "--", ...inside ? [`:(literal)${inside}`] : []]).toString("utf8").split("\x00").flatMap((entry) => {
+  const incomplete = (what) => new GitError(`Git did not return ${what} completely. Run it again.`);
+  const listing = git(root, ["ls-tree", "-r", "-z", "--full-tree", commit, "--", ...inside ? [`:(literal)${inside}`] : []]).toString("utf8");
+  if (listing !== "" && !listing.endsWith("\x00"))
+    throw incomplete("the list of old files");
+  const files = listing.split("\x00").flatMap((entry) => {
     const [, blob, name] = /^100\d{3} blob (\w+)\t(.+)$/s.exec(entry) ?? [];
     return blob && name && /\.(?:ya?ml|json)$/i.test(name) ? [{ blob, name }] : [];
   });
@@ -13830,9 +13834,12 @@ function readOldVersion(ref, target) {
     const answer = files.length > 0 ? git(root, ["cat-file", "--batch"], files.map((f) => `${f.blob}
 `).join("")) : Buffer.alloc(0);
     let at = 0;
-    for (const { name } of files) {
+    for (const { blob, name } of files) {
       const start = answer.indexOf(10, at) + 1;
-      const size = Number(answer.toString("utf8", at, start).trim().split(" ")[2]);
+      const [found, , bytes] = answer.toString("utf8", at, start).trim().split(" ");
+      const size = Number(bytes);
+      if (found !== blob || answer[start + size] !== 10)
+        throw incomplete(`the old version of ${name}`);
       at = start + size + 1;
       const full = path3.resolve(folder, name);
       if (!full.startsWith(folder + path3.sep))
