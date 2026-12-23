@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runCommand } from "../run-command.ts";
+import type { SddConfig } from "../types.ts";
 import {
   acquireConcurrencySlot,
   atomicWriteFileSync,
@@ -42,7 +43,7 @@ export interface InitiativeWorktree {
 /** What describes the change: it becomes part of it. */
 export const REQUIREMENT_PATHS = ["inputs", ".sdd/tickets"];
 /** What steers the run: used, but left to the person to commit. */
-const SETTING_PATHS = [".sdd/config.yaml", ".sdd/tools.yaml", ".sdd/constitution.md", ".sdd/glossary.md", ".sdd/skills.yaml", ".sdd/skills"];
+export const SETTING_PATHS = [".sdd/config.yaml", ".sdd/tools.yaml", ".sdd/constitution.md", ".sdd/glossary.md", ".sdd/skills.yaml", ".sdd/skills"];
 
 /** State of an initiative, its audit trail and its pull request: the Factory writes them and commits them in every round. */
 export const isFactoryRecord = (file: string): boolean => /^\.sdd\/(audit\/|prs\/|(initiatives\/[^/]+\/)?context\.yaml$)/.test(file);
@@ -84,6 +85,10 @@ export function slugifyBranchPart(raw: string): string {
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "") || "change";
 }
+
+/** The branch the change of an initiative is made on. */
+export const initiativeBranch = (config: SddConfig | undefined, initiativeId: string): string =>
+  `${config?.factory?.vcs?.branch_prefix ?? "sdd/"}${slugifyBranchPart(initiativeId)}`;
 
 /** The folder a branch is checked out in, if any. */
 export function folderOfBranch(rootDir: string, branch: string): string | undefined {

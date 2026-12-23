@@ -83,13 +83,19 @@ function gateNeedsHumanPause(
 }
 
 /**
+ * Repairs of the same work before a person is asked. When two did not settle it, a third rarely does, and repairs with their
+ * repeat reviews are where most of the money goes.
+ */
+export const DEFAULT_MAX_FIX_CYCLES = 2;
+
+/**
  * Pure deterministic next-action planner for the SDD Agent Factory.
  * Guarantees acyclic progression and bounded Stage 5 <-> Stage 4 fix cycles.
  */
 export function planNextFactoryAction(
   project: LoadedProject,
   fixCyclesUsed = 0,
-  maxFixCycles = project.config.factory?.max_fix_cycles ?? 3,
+  maxFixCycles = project.config.factory?.max_fix_cycles ?? DEFAULT_MAX_FIX_CYCLES,
   overrides?: {
     reviewEveryPhase?: boolean;
     qaMode?: "direct" | "human" | "agent-then-human";
@@ -284,7 +290,7 @@ export function planNextFactoryAction(
           kind: "BLOCKED",
           stage: "validation",
           problem: "repair-gave-up",
-          reason: `Circuit breaker tripped: ${openBlocking.length} blocking issue(s) remain after ${fixCyclesUsed}/${maxFixCycles} fix cycle(s).`,
+          reason: `Circuit breaker tripped: ${openBlocking.length} blocking issue(s) remain after ${fixCyclesUsed}/${maxFixCycles} fix cycle(s): ${openBlocking.map((i) => i.description).join("; ").slice(0, 400)}`,
         };
       }
       return {

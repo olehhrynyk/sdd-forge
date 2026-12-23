@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { applyProjectPricing, MODEL_PRICING_PER_1M } from "../src/cost-tracker.ts";
+import { applyProjectPricing } from "../src/cost-tracker.ts";
 import { INCIDENTS_LEDGER_REL_PATH, recordIncident } from "../src/factory/incidents.ts";
 import { describeSettings, renderProblemSummary, summarizeProblems } from "../src/factory/problem-summary.ts";
 import type { Problem } from "../src/factory/problems.ts";
@@ -12,6 +12,8 @@ import { frameworkBuild, isOurBuild } from "../src/framework.ts";
 import { isKnownModel } from "../src/latest-models.ts";
 import { loadProject } from "../src/loader.ts";
 import { MODEL_ENV } from "../src/models.ts";
+import { DEFAULT_MAX_FIX_CYCLES } from "../src/factory/state-machine.ts";
+import configSchema from "../schemas/config.schema.json";
 import { onboardProject } from "../src/onboard.ts";
 import { runCommand } from "../src/run-command.ts";
 import { validateProjectSchemas } from "../src/typed-validator.ts";
@@ -120,6 +122,7 @@ describe("Settings", () => {
 
   test("shows what was changed, and nothing below what is switched off", () => {
     const { config } = loadProject(onboarded());
+    expect(configSchema.properties.factory.properties.max_fix_cycles.default).toBe(DEFAULT_MAX_FIX_CYCLES);
     config.factory!.max_fix_cycles = 5;
     config.factory!.budgets!.max_cost_usd = 2.5;
     config.factory!.vcs!.merge_strategy = "squash";
@@ -174,7 +177,8 @@ test("which tool and model each role uses, but not a name somebody gave their ow
     expect(summarizeProblems(dir, project).agents[1].with).toBe("codex-cli, a model of your own, ultra effort");
   } finally {
     delete process.env.SDD_CODEX_MODEL;
-    delete MODEL_PRICING_PER_1M["acme-internal-llm"];
+    project.config.model_policy.pricing = {};
+    applyProjectPricing(project);
   }
   const only = (driver: string, model: string) => {
     project.config.model_policy = { model, effort: "low" };

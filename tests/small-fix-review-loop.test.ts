@@ -186,7 +186,7 @@ describe("When reviewers or agents do not agree", () => {
 
   test("a run that used up its repair rounds says so, and goes on from there when it is run again", async () => {
     const dir = makeRepo();
-    write(dir, ".sdd/config.yaml", read(dir, ".sdd/config.yaml").replace("max_fix_cycles: 3", "max_fix_cycles: 3\n  max_total_fix_cycles: 1"));
+    write(dir, ".sdd/config.yaml", read(dir, ".sdd/config.yaml").replace("max_fix_cycles: 2", "max_fix_cycles: 2\n  max_total_fix_cycles: 1"));
     const { id } = startFix(dir, { what: "Totals drop half a cent" });
     let round = 0;
     const work = (cwd: string, brief: WorkerBrief) => (brief.stage === "fix_cycle" ? write(cwd, `src/round-${++round}.ts`, "export {};\n") : goodFix(cwd));

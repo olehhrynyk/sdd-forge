@@ -1,6 +1,5 @@
 import path from "node:path";
 import configSchema from "../../schemas/config.schema.json";
-import { isListedModel } from "../cost-tracker.ts";
 import { asObject, entriesOf, type Obj, readTables } from "../data-product/contract.ts";
 import { isProduct } from "../data-product/check.ts";
 import { PRODUCT_FILE, readProjectProduct } from "../data-product/project.ts";
@@ -9,6 +8,7 @@ import { frameworkBuild, isOurBuild } from "../framework.ts";
 import { isKnownModel } from "../latest-models.ts";
 import { effortToTell, FACTORY_ROLES, resolveRoleDriver, resolveRoleModel } from "../models.ts";
 import { DOMAIN_PACKS } from "../onboard.ts";
+import { isListedModel } from "../spend/usage.ts";
 import type { FactoryDriverId, LoadedProject } from "../types.ts";
 import { INCIDENTS_LEDGER_REL_PATH, readIncidents } from "./incidents.ts";
 import { type ProblemCode, PROBLEMS, type Stage } from "./problems.ts";

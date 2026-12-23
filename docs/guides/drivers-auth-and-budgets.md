@@ -172,26 +172,22 @@ factory:
 
 ---
 
-## 5. Cumulative Cost & Token Circuit Breakers (`IMP-012`)
+## 5. Limits for Cost and Time
 
-Never let a looping run burn unbounded spend. Configure hard ceilings plus a soft wrap-up warning:
+What a run may cost, where the limit comes from and what happens there: **[Costs and Limits](costs-and-limits.md)**.
 
 ```yaml
 factory:
   budgets:
-    max_wall_minutes: 45             # Hard total run wall-clock cap
-    per_worker_timeout_ms: 900000    # Hard per-worker wall cap (15m prod, 10m demo)
-    max_cost_usd: 10.0               # Hard cumulative USD cap -> BUDGET_EXCEEDED
-    max_tokens: 400000               # Hard cumulative token cap -> BUDGET_EXCEEDED
-    enforce_tier_token_budget: false # Optional: bind max_tokens to governance.token_budget[change_tier]
-    warn_at_pct: 80                  # Injects one-time [BUDGET-WARN] wrap-up signal at 80% utilization
+    max_cost_usd: 10.0               # For all runs of an initiative. Without it, the estimate suggests one
+    max_wall_minutes: 45             # For one run
+    per_worker_timeout_ms: 900000    # For one agent call (15 min prod, 10 min demo)
+    warn_at_pct: 80                  # From here on agents are asked to finish up
 ```
-
-Override on the CLI anytime:
 
 ```bash
 bun run estimate -- --driver claude-cli --preset demo
-bun run factory run -- --driver claude-cli --max-cost 5.0 --max-tokens 250000 --rung draft
+bun run factory run -- --driver claude-cli --max-cost 5 --rung draft
 ```
 
 ---

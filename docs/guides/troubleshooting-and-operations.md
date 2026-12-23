@@ -39,6 +39,20 @@ bun run stack -- --factory headless --factory-runner kestra
 bun run stack -- --factory headless --factory-runner symphony
 ```
 
+What `--if-changed` does depends on how the last run ended:
+
+| The last run | The next scheduled run |
+|---|---|
+| Finished, or waits for an approval | `NO_CHANGE`, exit code 0 |
+| Got stuck on the work itself: repairs used up, tests or checks fail, an agent changed nothing | `NO_CHANGE`, but it says "still BLOCKED" with the reason and ends with exit code 1. No agent starts until something changes |
+| Reached the [cost limit](costs-and-limits.md) of its initiative | `BUDGET_EXCEEDED` again, exit code 1. No agent starts until the limit is higher |
+| Stopped for a reason that can pass by itself: a login, the network, a time limit | Tries again |
+
+- **What counts as a change:** the product's files and settings, committed or not, and the initiative's own branch with the folder it is checked out in. Commits to other products do not count while the initiative has its own branch.
+- **To try again without a change,** start the run without `--if-changed`. It gets new repair rounds.
+- **An approval always counts:** `factory resume --approve <gate> --if-changed` records it and goes on.
+- **The runner must keep its folder.** The comparison is stored in `.sdd/audit/last-run-fingerprint*.txt`, which is not committed. In a fresh clone, as on GitHub-hosted runners, there is nothing to compare with, so every scheduled run starts agents if there is work left. Use a self-hosted runner or Kestra with a permanent folder, or start the run by an event instead of a clock.
+
 ---
 
 ## 3. Daily Morning Triage with `factory inbox`
@@ -71,7 +85,11 @@ bun run factory inbox
 2. **Blocked / Stalled / Environment Failures** — surfaces stuck runs, exhausted fix cycles, or CLI quota/auth failures with the exact blocker reason.
 3. **Healthy / Completed** — confirms green products plus trust-calibration status (`merged`, `reverted`, revert rate).
 
-> **Tip:** Schedule `bun run factory inbox` in a morning CI job or Kestra flow and post the output to Slack/Teams so reviewers only open PRs that need human judgment.
+> **Tip:** Schedule `bun run factory inbox -- --quiet` in a morning job and post its output to Slack or Teams. It lists only what waits for a person and prints nothing when nothing does, so a message always means work:
+> ```bash
+> todo=$(bun run factory inbox -- --quiet)
+> if [ -n "$todo" ]; then post-to-slack "$todo"; fi   # post-to-slack: your own command
+> ```
 
 ---
 
@@ -155,6 +173,7 @@ data-products/<domain>/<product>/
 
 | Symptom / Question | Exact File or Command to Inspect | How to Fix / Recover |
 |---|---|---|
+| **Factory stopped with `BUDGET_EXCEEDED`** | `bun src/cli.ts cost` *(what it was spent on)* | Nothing is lost. The message has the command to go on with a higher limit: `factory resume --max-cost <usd>`. Many repairs mean that the spec or the task is unclear: fix that first ([Costs and Limits](costs-and-limits.md)). |
 | **Factory stopped with `BLOCKED` or exhausted `max_fix_cycles`** | 1. `bun run factory inbox`<br>2. `tail -n 40 .sdd/prs/PR-1.md` *(full blocking findings with file:line evidence)*<br>3. `.sdd/context.yaml` (`issues:` & `rejected_approaches:`) | Fix the root cause (or update a cross-task shared file if a single task hit an `output_paths` boundary), run your tests, and resume `bun run factory run` — completed stages and tasks are preserved automatically. |
 | **Worker killed with `[silence_timeout]` vs `[wall_timeout]`** | `bun run factory retro` + `.sdd/audit/factory-timeline.json` (`timeoutKind`, `lastActivityAgoMs`) | For `[silence_timeout]`, run `bun run factory doctor` to check hung MCP servers or CLI auth (or raise/disable `silence_timeout_ms: 0` for quiet reasoning models). For `[wall_timeout]`, split oversized task slices or increase `per_worker_timeout_ms`. |
 | **Preflight failed with `ENVIRONMENT_FAILURE` at `$0.00`** | `bun run factory doctor` | Follow the printed `Fix:` remediation (install/upgrade CLI binary, fix broken `.mcp.json` server command, or fix `factory.mcp_policy.allowed_tools`). |

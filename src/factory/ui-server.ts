@@ -56,7 +56,7 @@ export interface RunningFactoryUiServer {
 
 const SESSION_COOKIE_NAME = "sdd_ui_session";
 const SAFE_FILTER_RE = /^[a-zA-Z0-9._/-]{1,120}$/;
-const ALLOWED_UI_MODULES = ["dag.js", "inspector.js", "qa-replay.js", "control.js"] as const;
+const ALLOWED_UI_MODULES = ["dag.js", "inspector.js", "qa-replay.js", "control.js", "spend.js"] as const;
 
 function resolveAssetsDir(): string {
   return path.resolve(import.meta.dir, "../../assets/factory-ui");
@@ -211,6 +211,8 @@ export function exportFactoryUiSnapshot(
   const snapshot = buildFactoryUiSnapshot(workspaceRoot, {
     projectFilter: opts?.projectFilter,
     initiativeFilter: opts?.initiativeFilter,
+    // The file may be given to others. What a person's own sessions cost is not theirs to see
+    withoutSessions: true,
   });
   const html = renderStaticFactoryUiHtml(snapshot);
   fs.mkdirSync(path.dirname(absOut), { recursive: true });

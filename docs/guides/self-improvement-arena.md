@@ -58,7 +58,7 @@ What wins, from strongest to weakest: these options; the CLI's environment varia
 
 - **How the newest model is found.** Codex and Antigravity list their models. Claude Code does not, and its `opus` shortcut can lag behind a release, so SDD Forge asks the CLI for each version that could come next. This takes about 10 seconds and costs about a cent when a newer one exists.
 - **When a lookup fails,** you get a warning and the newest model SDD Forge already knows.
-- **Cost.** Each run prints what it cost and saves it, with the models used, in `improvements/arena-runs/`.
+- **Cost.** Each run starts with an estimate and has a limit: `--max-cost <usd>`, `max_cost_usd` in `evolve.yaml`, or what the estimate suggests. `apply` too. The Spend tab of `sdd factory ui` shows it while it runs and what came of it ([Costs and Limits](costs-and-limits.md#evolve)). The models and the cost are also saved in `improvements/arena-runs/`.
 
 ---
 

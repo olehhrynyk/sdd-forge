@@ -7,6 +7,7 @@
  *   - `src/qa-cli.ts` -> `black-box-qa/scripts/qa.js`
  *   - `scripts/mcp/qa-findings-mcp.ts` -> `black-box-qa/scripts/qa-findings-mcp.js`
  *   - `src/data-product/cli.ts` -> `data-product/scripts/data-product.mjs`, which runs on Node as well as Bun
+ *   - `src/spend/standalone-cli.ts` -> `agent-cost/scripts/cost.js`
  *
  * Conformance checks enforced on every build and `--check`:
  *   - Zero external npm imports (only built-in `node:*` specifiers, and `bun:*` in scripts for Bun)
@@ -46,6 +47,12 @@ export const STANDALONE_DATA_PRODUCT_COPIES = [
     from: `skills/packs/open-data-product/templates/${file}`,
     to: `templates/${file}`,
   })),
+];
+/** Every skill that works outside of SDD Forge. */
+export const STANDALONE_BUNDLES: Array<{ dir: string; entries: StandaloneBundleEntry[]; copies?: Array<{ from: string; to: string }> }> = [
+  { dir: STANDALONE_QA_BUNDLE_DIR, entries: STANDALONE_QA_ENTRIES },
+  { dir: STANDALONE_DATA_PRODUCT_DIR, entries: STANDALONE_DATA_PRODUCT_ENTRIES, copies: STANDALONE_DATA_PRODUCT_COPIES },
+  { dir: "skills/standalone/agent-cost", entries: [{ source: "src/spend/standalone-cli.ts", outName: "cost.js", target: "bun" }] },
 ];
 
 export interface BundleConformanceResult {
@@ -311,12 +318,9 @@ export async function buildOrCheckStandaloneQaBundle(opts: {
 if (import.meta.main) {
   const checkOnly = process.argv.includes("--check");
   const repoRoot = path.resolve(import.meta.dir, "..");
-  const bundles = [
-    { name: "black-box-qa", bundleDir: STANDALONE_QA_BUNDLE_DIR, entries: STANDALONE_QA_ENTRIES },
-    { name: "data-product", bundleDir: STANDALONE_DATA_PRODUCT_DIR, entries: STANDALONE_DATA_PRODUCT_ENTRIES, copies: STANDALONE_DATA_PRODUCT_COPIES },
-  ];
-  for (const { name, ...bundle } of bundles) {
-    const res = await buildOrCheckStandaloneQaBundle({ repoRoot, checkOnly, ...bundle });
+  for (const { dir, ...bundle } of STANDALONE_BUNDLES) {
+    const name = path.basename(dir);
+    const res = await buildOrCheckStandaloneQaBundle({ repoRoot, checkOnly, bundleDir: dir, ...bundle });
     if (!res.ok) {
       console.error(`FAIL: Standalone ${name} bundle ${checkOnly ? "check" : "build"} failed:`);
       for (const err of res.errors) console.error(`  - ${err}`);

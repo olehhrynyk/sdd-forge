@@ -211,7 +211,7 @@
         "max_parallel_workers": { "type": "integer", "minimum": 1, "maximum": 16, "default": 3 },
         "worktree_isolation": { "type": "boolean", "default": true },
         "enforce_diff_scope": { "type": "boolean", "default": true },
-        "max_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3 },
+        "max_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 10, "default": 2 },
         "verify_fix_cycles": { "type": "integer", "minimum": 0, "maximum": 5, "default": 2 },
         "max_total_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 },
         "sandbox": {
