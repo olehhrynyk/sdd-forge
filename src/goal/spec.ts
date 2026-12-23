@@ -41,6 +41,29 @@ export function canonicalJson(value: unknown): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
 }
 
+/**
+ * Resolves a repo-relative path strictly inside `baseDir`, rejecting traversal and symlinks
+ * at EVERY ancestor segment and at the target itself (Finding #6).
+ */
+export function resolveConfinedNoSymlink(baseDir: string, rawRelPath: string, label: string): string {
+  const rel = normalizeSafeRepoRelPath(rawRelPath, label);
+  const realBase = fs.realpathSync(baseDir);
+  const segments = rel.split("/");
+  let cur = realBase;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    const stat = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (stat && stat.isSymbolicLink()) {
+      throw new RunError("check-failed", `Refused symlink at '${rel}' (${label}).`);
+    }
+  }
+  const normalizedTarget = path.resolve(cur);
+  if (!normalizedTarget.startsWith(realBase + path.sep)) {
+    throw new RunError("check-failed", `Path '${rel}' escapes confined root (${label}).`);
+  }
+  return normalizedTarget;
+}
+
 export function computeGoalSpecSha(spec: GoalSpec): string {
   return sha256Text(canonicalJson(spec));
 }
@@ -242,7 +265,10 @@ export function validateVerificationPlan(raw: unknown, spec: GoalSpec, specSha: 
       reporter = { kind: rKind as NonNullable<VerificationBinding["reporter"]>["kind"], output_path: outPath };
     }
 
-    if ((kind === "test" || kind === "qa_browser" || kind === "metric") && (!reporter || reporter.kind === "none")) {
+    if (
+      (kind === "test" || kind === "qa_browser" || kind === "metric" || kind === "data_reconcile") &&
+      (!reporter || reporter.kind === "none")
+    ) {
       throw new RunError(
         "settings",
         `Binding '${outcomeId}' of kind '${kind}' requires a structured reporter (bun-junit, junit-xml, or json-summary).`,
@@ -260,6 +286,16 @@ export function validateVerificationPlan(raw: unknown, spec: GoalSpec, specSha: 
           return { path: rel, blob_sha: sha.toLowerCase() };
         })
       : undefined;
+
+    if (
+      (kind === "test" || kind === "qa_browser" || kind === "metric" || kind === "data_reconcile") &&
+      (!pinned || pinned.length === 0)
+    ) {
+      throw new RunError(
+        "settings",
+        `Binding '${outcomeId}' of kind '${kind}' requires at least one pinned_checkers entry so the checker cannot be altered.`,
+      );
+    }
 
     let minTestsExecuted: number | undefined;
     if (b.min_tests_executed !== undefined) {
@@ -280,6 +316,10 @@ export function validateVerificationPlan(raw: unknown, spec: GoalSpec, specSha: 
       ...(Array.isArray(b.allow_env) ? { allow_env: b.allow_env.map(String).filter(Boolean) } : {}),
       ...(b.env_values && typeof b.env_values === "object" && !Array.isArray(b.env_values)
         ? { env_values: Object.fromEntries(Object.entries(b.env_values as Record<string, unknown>).map(([k, v]) => [k, String(v)])) }
+        : {}),
+      ...(Array.isArray(b.assertions) ? { assertions: b.assertions.map(String).filter(Boolean) } : {}),
+      ...(Array.isArray(b.fixture_constraints)
+        ? { fixture_constraints: b.fixture_constraints.map(String).filter(Boolean) }
         : {}),
       ...(minTestsExecuted !== undefined ? { min_tests_executed: minTestsExecuted } : {}),
       ...(b.metric && typeof b.metric === "object" ? { metric: b.metric as OutcomeMetricConstraint } : {}),
@@ -303,12 +343,35 @@ export function validateVerificationPlan(raw: unknown, spec: GoalSpec, specSha: 
         `Binding '${intent.id}' cannot change verification_kind from '${intent.verification_kind}' to '${binding.verification_kind}'.`,
       );
     }
-    const intentMinTests = intent.min_tests_executed ?? (intent.verification_kind === "test" || intent.verification_kind === "qa_browser" ? 1 : 0);
+    const intentMinTests =
+      intent.min_tests_executed ??
+      (intent.verification_kind === "test" ||
+      intent.verification_kind === "qa_browser" ||
+      intent.verification_kind === "metric" ||
+      intent.verification_kind === "data_reconcile"
+        ? 1
+        : 0);
     if (intentMinTests > 0 && (binding.min_tests_executed ?? 0) < intentMinTests) {
       throw new RunError("settings", `Binding '${intent.id}' weakens min_tests_executed (${binding.min_tests_executed ?? 0} < ${intentMinTests}).`);
     }
     if (intent.metric && metricWeakened(intent.metric, binding.metric)) {
       throw new RunError("settings", `Binding '${intent.id}' weakens metric constraint for '${intent.metric.metric}'.`);
+    }
+    if (intent.assertions && intent.assertions.length > 0) {
+      const boundAssertions = new Set(binding.assertions ?? []);
+      for (const a of intent.assertions) {
+        if (!boundAssertions.has(a)) {
+          throw new RunError("settings", `Binding '${intent.id}' dropped required assertion '${a}'.`);
+        }
+      }
+    }
+    if (intent.fixture_constraints && intent.fixture_constraints.length > 0) {
+      const boundFixtures = new Set(binding.fixture_constraints ?? []);
+      for (const f of intent.fixture_constraints) {
+        if (!boundFixtures.has(f)) {
+          throw new RunError("settings", `Binding '${intent.id}' dropped required fixture_constraint '${f}'.`);
+        }
+      }
     }
     if (intent.cacheable_by_tree === false && binding.cacheable_by_tree === true) {
       throw new RunError("settings", `Binding '${intent.id}' cannot enable cacheable_by_tree when outcome intent forbids caching.`);
@@ -361,9 +424,10 @@ export function pinCheckerBlobs(rootDir: string, relPaths: string[]): PinnedChec
   const out: PinnedCheckerBlob[] = [];
   for (const raw of relPaths) {
     const rel = normalizeSafeRepoRelPath(raw, "pinned checker");
-    const abs = path.resolve(rootDir, rel);
-    if (!fs.existsSync(abs) || fs.lstatSync(abs).isSymbolicLink()) {
-      throw new RunError("settings", `Cannot pin missing or symlink checker file '${rel}'.`);
+    // Enforce ancestor-to-leaf no-symlink containment so symlinked parents cannot leak host files (Finding #6)
+    const abs = resolveConfinedNoSymlink(rootDir, rel, "pinned checker");
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      throw new RunError("settings", `Cannot pin missing or non-file checker '${rel}'.`);
     }
     const res = runCommand(["git", "hash-object", "-w", abs], { cwd: rootDir });
     if (res.exitCode !== 0) {

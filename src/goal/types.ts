@@ -109,6 +109,8 @@ export interface VerificationBinding {
   allow_env?: string[];
   env_values?: Record<string, string>;
   /** Inherited mechanical constraints from GoalOutcomeIntent (must not weaken user intent). */
+  assertions?: string[];
+  fixture_constraints?: string[];
   min_tests_executed?: number;
   metric?: OutcomeMetricConstraint;
   cacheable_by_tree?: boolean;
@@ -154,6 +156,19 @@ export interface EffectRecord {
   settledUsd: number;
   metadata: Record<string, unknown>;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface PendingEditRecord {
+  runId: string;
+  planRevision: number;
+  taskId: string;
+  stage: string;
+  baseSha: string;
+  workDir: string;
+  branchName: string;
+  reviewedTreeSha: string;
+  resultJson: string;
   updatedAt: string;
 }
 

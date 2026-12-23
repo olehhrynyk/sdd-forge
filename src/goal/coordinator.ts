@@ -66,9 +66,30 @@ function resolveBaseBranchAndSha(rootDir: string, preferred?: string): { baseBra
 }
 
 /**
- * Reconciles live branch identity, cleanliness, HEAD SHA, and tree SHA in the coordinator worktree (Finding #1).
+ * Validates that `workDir` is a git worktree belonging to the exact same repository as `rootDir`
+ * and is checked out on `expectedBranch`, BEFORE any destructive recovery or reset runs.
  */
-function inspectGoalBranch(workDir: string, expectedBranch: string): { headSha: string; treeSha: string } {
+function assertOwnedGoalWorktree(
+  rootDir: string,
+  workDir: string,
+  expectedBranch: string,
+): void {
+  if (!fs.existsSync(workDir)) {
+    throw new RunError("environment", `Goal worktree directory does not exist: ${workDir}`);
+  }
+  const rootCommon = runGit(["rev-parse", "--git-common-dir"], rootDir);
+  const wtCommon = runGit(["rev-parse", "--git-common-dir"], workDir);
+  if (!rootCommon.ok || !wtCommon.ok) {
+    throw new RunError("environment", `Cannot verify git repository ownership for goal worktree '${workDir}'.`);
+  }
+  const realRootCommon = fs.realpathSync(path.resolve(rootDir, rootCommon.stdout));
+  const realWtCommon = fs.realpathSync(path.resolve(workDir, wtCommon.stdout));
+  if (realRootCommon !== realWtCommon) {
+    throw new RunError(
+      "environment",
+      `Refused operation on '${workDir}': worktree belongs to a different git repository than '${rootDir}'.`,
+    );
+  }
   const branch = runGit(["branch", "--show-current"], workDir);
   if (!branch.ok || branch.stdout !== expectedBranch) {
     throw new RunError(
@@ -76,7 +97,29 @@ function inspectGoalBranch(workDir: string, expectedBranch: string): { headSha: 
       `Goal worktree branch mismatch: expected '${expectedBranch}', found '${branch.stdout || "(detached)"}'.`,
     );
   }
+}
+
+/**
+ * Reconciles live repo ownership, branch identity, cleanliness, base ancestry (`merge-base --is-ancestor`),
+ * HEAD SHA, and tree SHA in the coordinator worktree (Finding #1).
+ */
+function inspectGoalBranch(
+  rootDir: string,
+  workDir: string,
+  expectedBranch: string,
+  requiredBaseSha?: string,
+): { headSha: string; treeSha: string } {
+  assertOwnedGoalWorktree(rootDir, workDir, expectedBranch);
   const frozen = freezeCleanCandidate(workDir);
+  if (requiredBaseSha) {
+    const anc = runGit(["merge-base", "--is-ancestor", requiredBaseSha, frozen.candidateSha], workDir);
+    if (!anc.ok) {
+      throw new RunError(
+        "merge-refused",
+        `Goal branch '${expectedBranch}' (${frozen.candidateSha.slice(0, 8)}) does not incorporate base commit ${requiredBaseSha.slice(0, 8)}. Rebase and re-verify before handoff.`,
+      );
+    }
+  }
   return { headSha: frozen.candidateSha, treeSha: frozen.candidateTreeSha };
 }
 
@@ -104,6 +147,14 @@ function ensureGoalWorktree(opts: {
   };
 
   if (opts.existingWorktreeDir && opts.existingBranchName && fs.existsSync(opts.existingWorktreeDir)) {
+    assertOwnedGoalWorktree(opts.rootDir, opts.existingWorktreeDir, opts.existingBranchName);
+    const anc = runGit(["merge-base", "--is-ancestor", opts.baseSha, "HEAD"], opts.existingWorktreeDir);
+    if (!anc.ok) {
+      throw new RunError(
+        "merge-refused",
+        `Existing goal worktree branch '${opts.existingBranchName}' does not incorporate base commit ${opts.baseSha.slice(0, 8)}.`,
+      );
+    }
     return {
       worktreeDir: opts.existingWorktreeDir,
       branchName: opts.existingBranchName,
@@ -117,6 +168,15 @@ function ensureGoalWorktree(opts: {
   const worktreeDir = path.join(resolveWorktreesDir(), `goal-${safeId}-${crypto.randomBytes(3).toString("hex")}`);
 
   const branchExists = runGit(["rev-parse", "--verify", `refs/heads/${branchName}`], opts.rootDir).ok;
+  if (branchExists) {
+    const anc = runGit(["merge-base", "--is-ancestor", opts.baseSha, `refs/heads/${branchName}`], opts.rootDir);
+    if (!anc.ok) {
+      throw new RunError(
+        "merge-refused",
+        `Refusing to reuse existing goal branch '${branchName}': it does not incorporate base commit ${opts.baseSha.slice(0, 8)}.`,
+      );
+    }
+  }
   const addArgs = branchExists
     ? ["worktree", "add", worktreeDir, branchName]
     : ["worktree", "add", "-b", branchName, worktreeDir, opts.baseSha];
@@ -210,9 +270,10 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
     const abandoned = store.reconcileInterruptedPaidEffects(run.runId);
     run.spentUsd = store.totalCommittedSpendUsd(run.runId);
 
-    // If an existing coordinator worktree has dirty files from a crash, quarantine & reset them before any early exit (E5)
+    // Validate repo & branch ownership BEFORE any destructive crash quarantine/reset (Additional Gap A)
     let quarantinedPatchPath: string | undefined;
-    if (run.worktreeDir && fs.existsSync(run.worktreeDir)) {
+    if (run.worktreeDir && run.branchName && fs.existsSync(run.worktreeDir)) {
+      assertOwnedGoalWorktree(rootDir, run.worktreeDir, run.branchName);
       const quarantineRes = quarantineAndResetCoordinatorWorktree(
         run.worktreeDir,
         (tag, content) => store.writeQuarantinePatch(tag, content),
@@ -274,8 +335,29 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
       liveTreeSha: string,
       proofs: OutcomeProofRecord[],
     ): GoalCoordinatorResult => {
-      // Re-verify live branch HEAD, cleanliness, and baseSha right before handoff (Finding #1)
-      const liveCheck = inspectGoalBranch(wt.workDir, wt.branchName);
+      // Reload goal.yaml + verification_plan.yaml from disk right before handoff so concurrent replans can never slip through (Finding #2)
+      const freshBundle = loadGoalBundle(rootDir, bundle.spec.id);
+      if (
+        freshBundle.specSha !== bundle.specSha ||
+        freshBundle.verificationPlanSha !== bundle.verificationPlanSha
+      ) {
+        run = store.upsertRun({
+          ...run,
+          specSha: freshBundle.specSha,
+          verificationPlanSha: freshBundle.verificationPlanSha,
+          planRevision: run.planRevision + 1,
+          candidateSha: null,
+          candidateTreeSha: null,
+          verifiedBaseSha: null,
+          status: "PREFLIGHT",
+          problemCode: "merge-refused",
+          problemDetail: "goal.yaml or verification_plan.yaml changed during verification. Re-verify against the updated plan before handoff.",
+        });
+        return { run, proofs, approvals: store.listApprovals(bundle.spec.id), abandonedPaidEffects: abandoned.length, quarantinedPatchPath };
+      }
+
+      // Re-verify live branch ownership, cleanliness, base ancestry, and HEAD right before handoff (Finding #1)
+      const liveCheck = inspectGoalBranch(rootDir, wt.workDir, wt.branchName, run.baseSha);
       if (liveCheck.headSha !== liveHeadSha || liveCheck.treeSha !== liveTreeSha) {
         run = store.upsertRun({
           ...run,
@@ -338,13 +420,14 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
     // Bounded execution -> verification -> REPAIR_PENDING loop (Finding #15)
     let lastProofs: OutcomeProofRecord[] = [];
     for (let cycle = 0; cycle <= maxTaskRepairs; cycle++) {
-      // Reconcile live goal branch HEAD before deciding whether we can verify directly (Findings #1, #15)
-      const liveBranch = inspectGoalBranch(wt.workDir, wt.branchName);
+      // Reconcile live goal branch ownership, cleanliness, and base ancestry before deciding whether we can verify directly (Findings #1, #15)
+      const liveBranch = inspectGoalBranch(rootDir, wt.workDir, wt.branchName, run.baseSha);
       const isVerifyOnlyResume =
         run.candidateSha !== null &&
         (run.status === "READY_FOR_VERIFICATION" ||
           run.status === "VERIFYING" ||
           run.status === "VERIFIED" ||
+          run.status === "INCONCLUSIVE" ||
           run.status === "HANDED_OFF" ||
           (run.status === "WAITING_FOR_HUMAN" && run.problemCode === "other" && (run.problemDetail ?? "").includes("human sign-off")));
 
@@ -376,6 +459,7 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
         }
 
         const wasRepairCycle = run.status === "REPAIR_PENDING";
+        const repairsBefore = run.repairsUsed;
         run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
         const engineRes = await runManagedFactoryEngine({
           workDir: wt.workDir,
@@ -399,7 +483,11 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
           onEvent: opts.onEvent,
         });
 
-        run.repairsUsed = engineRes.repairsUsed;
+        // Avoid double-charging: Factory's consumeRepair() charges the repair once; only charge here if Factory returned without charging
+        run.repairsUsed =
+          wasRepairCycle && engineRes.status === "READY_FOR_VERIFICATION" && engineRes.repairsUsed === repairsBefore
+            ? repairsBefore + 1
+            : engineRes.repairsUsed;
         run.spentUsd = engineRes.spentUsd;
 
         if (engineRes.status !== "READY_FOR_VERIFICATION" || !engineRes.candidateSha || !engineRes.candidateTreeSha) {
@@ -464,8 +552,9 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
       }
 
       // If outcomes FAILED and persistent repair budget remains -> transition REPAIR_PENDING and re-enter Factory (Finding #15)
+      // Note: do NOT pre-increment repairsUsed here; Factory's consumeRepair() charges the single repair right before running!
       if (verifyRes.status === "FAILED" && run.repairsUsed < maxTaskRepairs) {
-        const nextRepairs = run.repairsUsed + 1;
+        const repairOrdinal = run.repairsUsed + 1;
         const failureSummaries = verifyRes.proofs
           .filter((p) => p.verdict === "FAIL")
           .map((p) => `${p.outcomeId}: ${p.summary}`);
@@ -480,7 +569,7 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
           ...verifyRes.proofs
             .filter((p) => p.verdict === "FAIL")
             .map((p) => ({
-              id: `OUTCOME-${p.outcomeId}-R${nextRepairs}`,
+              id: `OUTCOME-${p.outcomeId}-R${repairOrdinal}`,
               axis: "runtime" as const,
               severity: "blocking" as const,
               description: `Independent outcome ${p.outcomeId} failed on ${candidateSha!.slice(0, 8)}: ${p.summary}`,
@@ -489,17 +578,16 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
             })),
         ];
         persistContext(wt.workDir, initProj.context, initProj.contextPath);
-        commitLocalCheckpoint(wt.workDir, "repair_pending", `queue outcome repair #${nextRepairs}`);
+        commitLocalCheckpoint(wt.workDir, "repair_pending", `queue outcome repair #${repairOrdinal}`);
 
         run = store.upsertRun({
           ...run,
           candidateSha: null,
           candidateTreeSha: null,
           verifiedBaseSha: null,
-          repairsUsed: nextRepairs,
           status: "REPAIR_PENDING",
           problemCode: "outcome-failed",
-          problemDetail: `Outcome verification failed; starting repair ${nextRepairs}/${maxTaskRepairs}: ${failureSummaries.join("; ")}`,
+          problemDetail: `Outcome verification failed; starting repair ${repairOrdinal}/${maxTaskRepairs}: ${failureSummaries.join("; ")}`,
         });
         opts.onEvent?.(`[GOAL] ${run.problemDetail}`);
         continue;
@@ -579,9 +667,12 @@ export function approveGoalGate(opts: {
   actor: string;
   notes?: string;
 }): GoalApprovalRecord {
-  const project = loadProject(opts.rootDir);
-  const bundle = loadGoalBundle(opts.rootDir, opts.goalId);
-  const store = new GoalStore(opts.rootDir, project.config.project.id, bundle.spec.id);
+  const rootDir = path.resolve(opts.rootDir);
+  const project = loadProject(rootDir);
+  const bundle = loadGoalBundle(rootDir, opts.goalId);
+  const store = new GoalStore(rootDir, project.config.project.id, bundle.spec.id);
+  // Serialize approval recording with coordinator execution & replanning (Finding #2)
+  const lock = store.acquireOwnerLock();
   try {
     const run = store.getRun(bundle.spec.id);
     if (!run) {
@@ -608,14 +699,19 @@ export function approveGoalGate(opts: {
         `Cannot approve '${opts.gateId}' for goal '${opts.goalId}': no frozen candidateSha exists yet. Run 'sdd goal run --id ${opts.goalId}' first.`,
       );
     }
-    if (run.worktreeDir && run.branchName && fs.existsSync(run.worktreeDir)) {
-      const liveHead = runGit(["rev-parse", "HEAD"], run.worktreeDir);
-      if (liveHead.ok && liveHead.stdout && liveHead.stdout !== run.candidateSha) {
-        throw new RunError(
-          "settings",
-          `Cannot approve '${opts.gateId}': goal branch HEAD (${liveHead.stdout.slice(0, 8)}) moved past verified candidateSha (${run.candidateSha.slice(0, 8)}). Re-verify first.`,
-        );
-      }
+    // Fail closed if goal worktree or branch evidence is missing, dirty, or diverged from verified candidateSha (Finding #2)
+    if (!run.worktreeDir || !run.branchName || !fs.existsSync(run.worktreeDir)) {
+      throw new RunError(
+        "environment",
+        `Cannot approve '${opts.gateId}': goal worktree or branch evidence is missing (${run.worktreeDir ?? "none"}). Re-verify first.`,
+      );
+    }
+    const live = inspectGoalBranch(rootDir, run.worktreeDir, run.branchName, run.baseSha);
+    if (live.headSha !== run.candidateSha) {
+      throw new RunError(
+        "settings",
+        `Cannot approve '${opts.gateId}': goal branch HEAD (${live.headSha.slice(0, 8)}) moved past verified candidateSha (${run.candidateSha.slice(0, 8)}). Re-verify first.`,
+      );
     }
     return store.recordApproval({
       goalId: bundle.spec.id,
@@ -629,6 +725,7 @@ export function approveGoalGate(opts: {
       notes: opts.notes,
     });
   } finally {
+    lock.release();
     store.close();
   }
 }

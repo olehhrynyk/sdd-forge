@@ -221,50 +221,84 @@ export class ResourceGovernor {
     const startMs = this.nowFn().getTime();
     let announcedWait = false;
 
-    const tryAcquire = (): boolean => {
-      const payload: HeavyLeasePayload = {
-        leaseId,
-        owner: opts.owner,
-        host: os.hostname(),
-        pid: process.pid,
-        processStartTime: getProcessStartTime(process.pid),
-        acquiredAt: this.nowFn().toISOString(),
-        heartbeatAt: this.nowFn().toISOString(),
-      };
-      // Write complete payload to temp file then linkSync atomically so readers never see a partially written lock (Finding #14)
-      const tmpPath = path.join(this.leaseDir, `.lease-tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
-      try {
-        fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+    const withTxnLock = <T>(fn: () => T): T | undefined => {
+      const txnLockDir = path.join(this.leaseDir, ".txn.lock");
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
         try {
-          fs.linkSync(tmpPath, slotPath);
-          return true;
+          fs.mkdirSync(txnLockDir);
+          try {
+            return fn();
+          } finally {
+            fs.rmSync(txnLockDir, { recursive: true, force: true });
+          }
         } catch (err) {
           if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
-        }
-      } finally {
-        fs.rmSync(tmpPath, { force: true });
-      }
-      try {
-        const existing = JSON.parse(fs.readFileSync(slotPath, "utf8")) as Partial<HeavyLeasePayload>;
-        if (
-          existing.host === os.hostname() &&
-          typeof existing.pid === "number" &&
-          typeof existing.leaseId === "string" &&
-          !this.isAliveFn(existing.pid, existing.processStartTime ?? null)
-        ) {
-          // Rename stale lock away before unlink so a concurrent acquirer's fresh lock is never unlinked
-          const retired = path.join(this.leaseDir, `.stale-${existing.leaseId}-${crypto.randomBytes(3).toString("hex")}`);
           try {
-            fs.renameSync(slotPath, retired);
-            fs.rmSync(retired, { force: true });
+            const st = fs.statSync(txnLockDir);
+            if (Date.now() - st.mtimeMs > 10_000) {
+              fs.rmSync(txnLockDir, { recursive: true, force: true });
+              continue;
+            }
           } catch {
-            // already reclaimed by another process
+            // disappeared concurrently
           }
+          Bun.sleepSync(15);
         }
-      } catch {
-        // Contended or unreadable
       }
-      return false;
+      return undefined;
+    };
+
+    const tryAcquire = (): boolean => {
+      return (
+        withTxnLock(() => {
+          const payload: HeavyLeasePayload = {
+            leaseId,
+            owner: opts.owner,
+            host: os.hostname(),
+            pid: process.pid,
+            processStartTime: getProcessStartTime(process.pid),
+            acquiredAt: this.nowFn().toISOString(),
+            heartbeatAt: this.nowFn().toISOString(),
+          };
+          const writeAndLink = (): boolean => {
+            const tmpPath = path.join(this.leaseDir, `.lease-tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+            try {
+              fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+              try {
+                fs.linkSync(tmpPath, slotPath);
+                return true;
+              } catch (err) {
+                if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+                return false;
+              }
+            } finally {
+              fs.rmSync(tmpPath, { force: true });
+            }
+          };
+
+          if (writeAndLink()) return true;
+
+          // Under serialized txn lock, inspect & reclaim stale lease safely without racing another acquirer (Finding #14)
+          try {
+            const existing = JSON.parse(fs.readFileSync(slotPath, "utf8")) as Partial<HeavyLeasePayload>;
+            if (
+              existing.host === os.hostname() &&
+              typeof existing.pid === "number" &&
+              typeof existing.leaseId === "string" &&
+              !this.isAliveFn(existing.pid, existing.processStartTime ?? null)
+            ) {
+              const retired = path.join(this.leaseDir, `.stale-${existing.leaseId}-${crypto.randomBytes(3).toString("hex")}`);
+              fs.renameSync(slotPath, retired);
+              fs.rmSync(retired, { force: true });
+              return writeAndLink();
+            }
+          } catch {
+            // Unreadable or removed
+          }
+          return false;
+        }) ?? false
+      );
     };
 
     while (true) {

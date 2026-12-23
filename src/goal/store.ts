@@ -15,6 +15,7 @@ import type {
   GoalStatus,
   OutcomeProofRecord,
   OwnerLockHandle,
+  PendingEditRecord,
 } from "./types.ts";
 
 function sanitizeSegment(raw: string): string {
@@ -44,14 +45,31 @@ export function isProcessAliveWithIdentity(pid: number, expectedStartTime?: stri
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-  } catch {
-    return false;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EPERM") return false;
   }
   if (expectedStartTime) {
     const actual = getProcessStartTime(pid);
     if (actual && actual !== expectedStartTime) return false;
   }
   return true;
+}
+
+/**
+ * Checks whether EITHER the process leader (with start-time identity) OR ANY surviving descendant
+ * in its detached POSIX process group (`-pid`) is still alive (Finding #14).
+ */
+export function isProcessGroupAlive(pid: number, expectedStartTime?: string | null): boolean {
+  if (isProcessAliveWithIdentity(pid, expectedStartTime)) return true;
+  if (process.platform !== "win32" && Number.isInteger(pid) && pid > 1) {
+    try {
+      process.kill(-pid, 0);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EPERM") return true;
+    }
+  }
+  return false;
 }
 
 interface OwnerLockPayload {
@@ -157,6 +175,20 @@ export class GoalStore {
         process_start_time TEXT,
         acquired_at TEXT NOT NULL,
         heartbeat_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS pending_edits (
+        run_id TEXT NOT NULL,
+        plan_revision INTEGER NOT NULL,
+        task_id TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        base_sha TEXT NOT NULL,
+        work_dir TEXT NOT NULL,
+        branch_name TEXT NOT NULL,
+        reviewed_tree_sha TEXT NOT NULL,
+        result_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, plan_revision, task_id, stage, base_sha)
       );
 
       CREATE TABLE IF NOT EXISTS approvals (
@@ -501,7 +533,7 @@ export class GoalStore {
       killPid?: (pid: number) => void;
     },
   ): EffectRecord[] {
-    const isAlive = opts?.isAlive ?? isProcessAliveWithIdentity;
+    const isAlive = opts?.isAlive ?? isProcessGroupAlive;
     const killPid =
       opts?.killPid ??
       ((pid: number) => {
@@ -519,19 +551,34 @@ export class GoalStore {
         }
       });
 
+    // Persistently block resume if any earlier effect was left in unresolved 'unknown' state (Finding #14)
+    const unresolved = this.db
+      .query("SELECT * FROM effects WHERE run_id = ? AND status = 'unknown' ORDER BY created_at ASC")
+      .all(runId) as Record<string, unknown>[];
+    if (unresolved.length > 0) {
+      const first = this.mapEffect(unresolved[0]);
+      if (first.pid && isAlive(first.pid, first.processStartTime)) {
+        killPid(first.pid);
+      }
+      throw new RunError(
+        "unknown-effect",
+        `Run '${runId}' has ${unresolved.length} unresolved 'unknown' effect(s) (first: ${first.effectId}, pid=${first.pid ?? "none"}). Confirm termination and resolve before resuming.`,
+      );
+    }
+
     const abandoned: EffectRecord[] = [];
     for (const effect of this.listPendingEffects(runId)) {
       if (effect.effectClass !== "paid_llm") continue;
       if (effect.pid && isAlive(effect.pid, effect.processStartTime)) {
         killPid(effect.pid);
-        // Confirm process-group termination before marking abandoned (Finding #14)
+        // Confirm entire process-group termination before marking abandoned (Finding #14)
         const deadline = Date.now() + 1_500;
         while (Date.now() < deadline && isAlive(effect.pid, effect.processStartTime)) {
           Bun.sleepSync(40);
         }
         if (isAlive(effect.pid, effect.processStartTime)) {
           this.settleEffect(effect.effectId, "unknown", Math.max(effect.settledUsd, effect.reservedUsd), {
-            unknownReason: `Process ${effect.pid} remained alive after termination attempt.`,
+            unknownReason: `Process group ${effect.pid} remained alive after termination attempt.`,
           });
           throw new RunError(
             "unknown-effect",
@@ -548,6 +595,78 @@ export class GoalStore {
       );
     }
     return abandoned;
+  }
+
+  getPendingEdit(key: {
+    runId: string;
+    planRevision: number;
+    taskId: string;
+    stage: string;
+    baseSha: string;
+  }): PendingEditRecord | null {
+    const row = this.db
+      .query(`
+        SELECT * FROM pending_edits
+        WHERE run_id = ? AND plan_revision = ? AND task_id = ? AND stage = ? AND base_sha = ?
+      `)
+      .get(key.runId, key.planRevision, key.taskId, key.stage, key.baseSha) as Record<string, unknown> | null;
+    if (!row) return null;
+    return {
+      runId: String(row.run_id),
+      planRevision: Number(row.plan_revision),
+      taskId: String(row.task_id),
+      stage: String(row.stage),
+      baseSha: String(row.base_sha),
+      workDir: String(row.work_dir),
+      branchName: String(row.branch_name),
+      reviewedTreeSha: String(row.reviewed_tree_sha),
+      resultJson: String(row.result_json),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  savePendingEdit(record: Omit<PendingEditRecord, "updatedAt">): void {
+    const nowIso = this.now().toISOString();
+    this.db
+      .query(`
+        INSERT INTO pending_edits (
+          run_id, plan_revision, task_id, stage, base_sha,
+          work_dir, branch_name, reviewed_tree_sha, result_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, plan_revision, task_id, stage, base_sha) DO UPDATE SET
+          work_dir = excluded.work_dir,
+          branch_name = excluded.branch_name,
+          reviewed_tree_sha = excluded.reviewed_tree_sha,
+          result_json = excluded.result_json,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        record.runId,
+        record.planRevision,
+        record.taskId,
+        record.stage,
+        record.baseSha,
+        record.workDir,
+        record.branchName,
+        record.reviewedTreeSha,
+        record.resultJson,
+        nowIso,
+      );
+  }
+
+  clearPendingEdit(key: {
+    runId: string;
+    planRevision: number;
+    taskId: string;
+    stage: string;
+    baseSha: string;
+  }): void {
+    this.db
+      .query(`
+        DELETE FROM pending_edits
+        WHERE run_id = ? AND plan_revision = ? AND task_id = ? AND stage = ? AND base_sha = ?
+      `)
+      .run(key.runId, key.planRevision, key.taskId, key.stage, key.baseSha);
   }
 
   /**

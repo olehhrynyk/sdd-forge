@@ -5,7 +5,8 @@ import { resolveWorktreesDir } from "../factory/concurrency.ts";
 import { RunError } from "../factory/problems.ts";
 import { runCommand } from "../run-command.ts";
 import { buildAllowlistedVerificationEnv, runArgvAllowlisted } from "../tools-runner.ts";
-import { canonicalJson, normalizeSafeRepoRelPath, sha256Text } from "./spec.ts";
+import { canonicalJson, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, sha256Text } from "./spec.ts";
+export { resolveConfinedNoSymlink };
 import type { GoalStore } from "./store.ts";
 import type {
   GoalOutcomeIntent,
@@ -77,9 +78,31 @@ export function computeCheckerBlobsSha(pinned?: PinnedCheckerBlob[]): string {
   return sha256Text(canonicalJson(sorted));
 }
 
+const binaryDigestCache = new Map<string, string>();
+
+function computeExecutableIdentityDigest(resolvedBin: string): string {
+  if (!resolvedBin) return "";
+  try {
+    const real = fs.realpathSync(resolvedBin);
+    const stat = fs.statSync(real);
+    if (!stat.isFile()) return real;
+    const cacheKey = `${real}:${stat.size}:${stat.mtimeMs}`;
+    const cached = binaryDigestCache.get(cacheKey);
+    if (cached) return cached;
+    // Content-hash the resolved executable so replacing a runtime at the same path invalidates cached proofs
+    const hasher = new Bun.CryptoHasher("sha256");
+    hasher.update(fs.readFileSync(real));
+    const digest = `${real}@${hasher.digest("hex")}`;
+    binaryDigestCache.set(cacheKey, digest);
+    return digest;
+  } catch {
+    return resolvedBin;
+  }
+}
+
 /**
- * Hashes actual resolved allowlisted env VALUES (not just keys!) plus runtime & binary identity,
- * so changing any allowlisted feature flag or toolchain invalidates the Tree-SHA proof cache.
+ * Hashes actual resolved allowlisted env VALUES (not just keys!) plus content-addressed runtime & binary identity,
+ * so changing any allowlisted feature flag or replacing the runtime binary invalidates the Tree-SHA proof cache.
  */
 export function computeAllowlistedEnvDigest(binding: VerificationBinding): string {
   const { env } = buildAllowlistedVerificationEnv({
@@ -92,6 +115,7 @@ export function computeAllowlistedEnvDigest(binding: VerificationBinding): strin
   }
   const binary = binding.argv?.[0] ?? "";
   const resolvedBin = binary ? (Bun.which(binary, { PATH: env.PATH }) ?? binary) : "";
+  const resolvedBinDigest = computeExecutableIdentityDigest(resolvedBin);
   return sha256Text(
     canonicalJson({
       bunVersion: Bun.version,
@@ -99,6 +123,7 @@ export function computeAllowlistedEnvDigest(binding: VerificationBinding): strin
       arch: process.arch,
       argv: binding.argv ?? [],
       resolvedBin,
+      resolvedBinDigest,
       env: sortedEnvValues,
     }),
   );
@@ -129,30 +154,27 @@ export function evaluateMetricConstraint(constraint: OutcomeMetricConstraint, va
   }
 }
 
-/**
- * Resolves a repo-relative path strictly inside `baseDir`, rejecting traversal and symlinks
- * at every ancestor segment and at the target itself.
- */
-export function resolveConfinedNoSymlink(baseDir: string, rawRelPath: string, label: string): string {
-  const rel = normalizeSafeRepoRelPath(rawRelPath, label);
-  const realBase = fs.realpathSync(baseDir);
-  const segments = rel.split("/");
-  let cur = realBase;
-  for (const seg of segments) {
-    cur = path.join(cur, seg);
-    const stat = fs.lstatSync(cur, { throwIfNoEntry: false });
-    if (stat && stat.isSymbolicLink()) {
-      throw new RunError("check-failed", `Refused symlink at '${rel}' (${label}).`);
-    }
+function parseXmlAttrNonNegInt(attrs: string, name: string): number | undefined {
+  const m = attrs.match(new RegExp(`\\b${name}="([^"]*)"`));
+  if (!m) return undefined;
+  const raw = m[1].trim();
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid JUnit XML attribute ${name}="${raw}" (expected non-negative integer).`);
   }
-  const normalizedTarget = path.resolve(cur);
-  if (!normalizedTarget.startsWith(realBase + path.sep)) {
-    throw new RunError("check-failed", `Path '${rel}' escapes verification checkout (${label}).`);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new Error(`Invalid JUnit XML attribute ${name}="${raw}".`);
   }
-  return normalizedTarget;
+  return n;
 }
 
 export function parseJunitXmlReport(xml: string): ParsedStructuredReport {
+  // Strip XML comments so commented-out <testcase> tags never count as executed (Finding #4)
+  const stripped = xml.replace(/<!--[\s\S]*?-->/g, "");
+  if (!/<testsuite(?:s)?\b/i.test(stripped)) {
+    throw new Error("Malformed JUnit XML report: missing <testsuite> or <testsuites> root element.");
+  }
+
   const executedIds: string[] = [];
   const failedIds: string[] = [];
   const skippedIds: string[] = [];
@@ -160,7 +182,7 @@ export function parseJunitXmlReport(xml: string): ParsedStructuredReport {
   const seenOutcomes = new Map<string, { pass: number; fail: number }>();
 
   const caseRe = /<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g;
-  for (const match of xml.matchAll(caseRe)) {
+  for (const match of stripped.matchAll(caseRe)) {
     const attrs = match[1] ?? "";
     const body = match[2] ?? "";
     const nameMatch = attrs.match(/\bname="([^"]+)"/);
@@ -192,21 +214,80 @@ export function parseJunitXmlReport(xml: string): ParsedStructuredReport {
     }
   }
 
+  // Reconcile leaf <testsuite> header counters (avoiding double-counting nested <testsuite> wrappers) against actual <testcase> records (Finding #4)
+  const leafSuiteAttrs: string[] = [];
+  const tagRe = /<(\/?)testsuite\b([^>]*?)(\/?)>/gi;
+  const suiteStack: Array<{ attrs: string; hasChildSuite: boolean }> = [];
+  for (const m of stripped.matchAll(tagRe)) {
+    const isClose = m[1] === "/";
+    const attrs = m[2] ?? "";
+    const isSelfClosing = m[3] === "/";
+    if (isClose) {
+      const top = suiteStack.pop();
+      if (top && !top.hasChildSuite) leafSuiteAttrs.push(top.attrs);
+    } else if (isSelfClosing) {
+      if (suiteStack.length > 0) suiteStack[suiteStack.length - 1].hasChildSuite = true;
+      leafSuiteAttrs.push(attrs);
+    } else {
+      if (suiteStack.length > 0) suiteStack[suiteStack.length - 1].hasChildSuite = true;
+      suiteStack.push({ attrs, hasChildSuite: false });
+    }
+  }
+  while (suiteStack.length > 0) {
+    const top = suiteStack.pop()!;
+    if (!top.hasChildSuite) leafSuiteAttrs.push(top.attrs);
+  }
+
+  let hasDeclaredTests = false;
+  let declaredTests = 0;
+  let declaredFailures = 0;
+  let declaredErrors = 0;
+  let declaredSkipped = 0;
+  for (const attrs of leafSuiteAttrs) {
+    const t = parseXmlAttrNonNegInt(attrs, "tests");
+    const f = parseXmlAttrNonNegInt(attrs, "failures");
+    const e = parseXmlAttrNonNegInt(attrs, "errors");
+    const s = parseXmlAttrNonNegInt(attrs, "skipped");
+    if (t !== undefined) {
+      hasDeclaredTests = true;
+      declaredTests += t;
+    }
+    if (f !== undefined) declaredFailures += f;
+    if (e !== undefined) declaredErrors += e;
+    if (s !== undefined) declaredSkipped += s;
+  }
+
+  const caseTotal = executedIds.length + skippedIds.length;
+  if (caseTotal > 0) {
+    if (declaredFailures + declaredErrors > failedIds.length) {
+      throw new Error(
+        `Contradictory JUnit report: testsuite header declares ${declaredFailures + declaredErrors} failure(s)/error(s), but testcase elements only show ${failedIds.length}.`,
+      );
+    }
+    if (declaredSkipped > skippedIds.length) {
+      throw new Error(
+        `Contradictory JUnit report: testsuite header declares ${declaredSkipped} skipped test(s), but testcase elements only show ${skippedIds.length}.`,
+      );
+    }
+    if (hasDeclaredTests && declaredTests !== caseTotal) {
+      throw new Error(
+        `Contradictory JUnit report: testsuite header declares tests=${declaredTests}, but found ${caseTotal} testcase element(s).`,
+      );
+    }
+  }
+
   let executed = executedIds.length;
   let failed = failedIds.length;
   let skipped = skippedIds.length;
-  if (executed === 0 && skipped === 0) {
-    const suiteMatch = xml.match(/<testsuite\b([^>]*)>/);
-    if (suiteMatch) {
-      const attrs = suiteMatch[1] ?? "";
-      const num = (k: string) => {
-        const m = attrs.match(new RegExp(`\\b${k}="(\\d+)"`));
-        return m ? Number(m[1]) : 0;
-      };
-      const total = num("tests");
-      skipped = num("skipped");
-      failed = num("failures") + num("errors");
-      executed = Math.max(0, total - skipped);
+  if (caseTotal === 0 && hasDeclaredTests) {
+    if (declaredSkipped > declaredTests) {
+      throw new Error(`Contradictory JUnit report: skipped (${declaredSkipped}) > tests (${declaredTests}).`);
+    }
+    skipped = declaredSkipped;
+    failed = declaredFailures + declaredErrors;
+    executed = Math.max(0, declaredTests - skipped);
+    if (failed > executed) {
+      throw new Error(`Contradictory JUnit report: failures+errors (${failed}) > executed (${executed}).`);
     }
   }
 
@@ -247,11 +328,35 @@ export function parseJsonSummaryReport(rawJson: string): ParsedStructuredReport 
     throw new Error(`Inconsistent report counts: passed (${passed}) + failed (${failed}) != executed (${executed}).`);
   }
 
-  const executedIds = Array.isArray(parsed.executedIds) ? parsed.executedIds.map(String) : [];
-  const failedIds = Array.isArray(parsed.failedIds) ? parsed.failedIds.map(String) : [];
-  const skippedIds = Array.isArray(parsed.skippedIds) ? parsed.skippedIds.map(String) : [];
-  const flakyIds = Array.isArray(parsed.flakyIds) ? parsed.flakyIds.map(String) : [];
+  const parseIdList = (raw: unknown, field: string): string[] => {
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw)) throw new Error(`Structured report field '${field}' must be an array of strings.`);
+    const ids = raw.map((x) => {
+      if (typeof x !== "string" || !x.trim()) {
+        throw new Error(`Structured report field '${field}' must contain only non-empty strings.`);
+      }
+      return x;
+    });
+    if (new Set(ids).size !== ids.length) {
+      throw new Error(`Structured report field '${field}' contains duplicate test IDs.`);
+    }
+    return ids;
+  };
 
+  const executedIds = parseIdList(parsed.executedIds, "executedIds");
+  const failedIds = parseIdList(parsed.failedIds, "failedIds");
+  const skippedIds = parseIdList(parsed.skippedIds, "skippedIds");
+  const flakyIds = parseIdList(parsed.flakyIds, "flakyIds");
+
+  if (executedIds.length > executed) {
+    throw new Error(`Inconsistent report: executedIds (${executedIds.length}) exceeds executed (${executed}).`);
+  }
+  if (failedIds.length > failed) {
+    throw new Error(`Inconsistent report: failedIds (${failedIds.length}) exceeds failed (${failed}).`);
+  }
+  if (skippedIds.length > skipped) {
+    throw new Error(`Inconsistent report: skippedIds (${skippedIds.length}) exceeds skipped (${skipped}).`);
+  }
   if (failedIds.length > 0 && failed === 0) {
     throw new Error(`Inconsistent report: failedIds is non-empty (${failedIds.length}) while failed=0.`);
   }
@@ -409,8 +514,8 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
 
     const verifyCwd =
       relSubdir && !relSubdir.startsWith("..") && !path.isAbsolute(relSubdir)
-        ? path.join(wtRoot, relSubdir)
-        : wtRoot;
+        ? resolveConfinedNoSymlink(wtRoot, relSubdir, "verification subdir")
+        : fs.realpathSync(wtRoot);
 
     try {
       if (binding.pinned_checkers && binding.pinned_checkers.length > 0) {
@@ -455,7 +560,12 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       const minTests =
         binding.min_tests_executed ??
         intent.min_tests_executed ??
-        (binding.verification_kind === "test" || binding.verification_kind === "qa_browser" ? 1 : 0);
+        (binding.verification_kind === "test" ||
+        binding.verification_kind === "qa_browser" ||
+        binding.verification_kind === "metric" ||
+        binding.verification_kind === "data_reconcile"
+          ? 1
+          : 0);
 
       const testsExecuted = report ? report.executed : binding.verification_kind === "command" && runRes.ok ? 1 : 0;
       const testsPassed = report ? report.passed : binding.verification_kind === "command" && runRes.ok ? 1 : 0;

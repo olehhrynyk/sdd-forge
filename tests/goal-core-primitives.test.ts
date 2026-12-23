@@ -87,6 +87,8 @@ describe("Goal Phase 1 Core Primitives", () => {
       ),
     ).toThrow(/cannot change verification_kind/);
 
+    const dummyPin = [{ path: "bench.ts", blob_sha: "a".repeat(40) }];
+
     // Relaxed threshold (600 > 500) -> rejected
     expect(() =>
       validateVerificationPlan(
@@ -100,6 +102,7 @@ describe("Goal Phase 1 Core Primitives", () => {
               verification_kind: "metric",
               argv: ["bun", "run", "bench.ts"],
               reporter: { kind: "json-summary", output_path: "bench.json" },
+              pinned_checkers: dummyPin,
               min_tests_executed: 5,
               metric: { metric: "p95_ms", operator: "<", threshold: 600, unit: "ms", population: "n>=50" },
             },
@@ -123,6 +126,7 @@ describe("Goal Phase 1 Core Primitives", () => {
               verification_kind: "metric",
               argv: ["bun", "run", "bench.ts"],
               reporter: { kind: "json-summary", output_path: "bench.json" },
+              pinned_checkers: dummyPin,
               min_tests_executed: 1,
               metric: { metric: "p95_ms", operator: "<", threshold: 500, unit: "ms", population: "n>=50" },
             },
@@ -132,6 +136,88 @@ describe("Goal Phase 1 Core Primitives", () => {
         specSha,
       ),
     ).toThrow(/weakens min_tests_executed/);
+
+    // Missing pinned_checkers on automated outcome -> rejected (Finding #3)
+    expect(() =>
+      validateVerificationPlan(
+        {
+          schema_version: 1,
+          goal_id: spec.id,
+          spec_sha: specSha,
+          bindings: [
+            {
+              outcome_id: "OUT-1",
+              verification_kind: "metric",
+              argv: ["bun", "run", "bench.ts"],
+              reporter: { kind: "json-summary", output_path: "bench.json" },
+              min_tests_executed: 5,
+              metric: { metric: "p95_ms", operator: "<", threshold: 500, unit: "ms", population: "n>=50" },
+            },
+          ],
+        },
+        spec,
+        specSha,
+      ),
+    ).toThrow(/requires at least one pinned_checkers/);
+
+    // data_reconcile without structured reporter + assertions/fixture_constraints dropped -> rejected (Finding #3)
+    const reconcileSpec = validateGoalSpec({
+      schema_version: 1,
+      id: "g-reconcile",
+      title: "Reconcile",
+      goal: "Reconcile tables",
+      expected_outcomes: [
+        {
+          id: "REC-1",
+          description: "Zero row drift",
+          verification_kind: "data_reconcile",
+          assertions: ["row_count_match", "sum_revenue_match"],
+          fixture_constraints: ["prod_snapshot_2026"],
+        },
+      ],
+    });
+    expect(() =>
+      validateVerificationPlan(
+        {
+          schema_version: 1,
+          goal_id: "g-reconcile",
+          spec_sha: "x",
+          bindings: [{ outcome_id: "REC-1", verification_kind: "data_reconcile", argv: ["true"] }],
+        },
+        reconcileSpec,
+        "x",
+      ),
+    ).toThrow(/requires a structured reporter/);
+
+    expect(() =>
+      validateVerificationPlan(
+        {
+          schema_version: 1,
+          goal_id: "g-reconcile",
+          spec_sha: "x",
+          bindings: [
+            {
+              outcome_id: "REC-1",
+              verification_kind: "data_reconcile",
+              argv: ["bun", "run", "reconcile.ts"],
+              reporter: { kind: "json-summary", output_path: "rec.json" },
+              pinned_checkers: dummyPin,
+              min_tests_executed: 1,
+              assertions: ["row_count_match"],
+            },
+          ],
+        },
+        reconcileSpec,
+        "x",
+      ),
+    ).toThrow(/dropped required assertion/);
+
+    // Symlinked parent directory when pinning checkers -> rejected (Finding #6)
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-outside-"));
+    tempDirs.push(outsideDir);
+    fs.writeFileSync(path.join(outsideDir, "secret.txt"), "top-secret\n", "utf8");
+    fs.symlinkSync(outsideDir, path.join(dir, "linked-parent"));
+    expect(() => pinCheckerBlobs(dir, ["linked-parent/secret.txt"])).toThrow(/Refused symlink/);
 
     // Rebinding metric/test intent to command argv:["true"] -> rejected (Finding #3)
     expect(() =>
@@ -211,6 +297,14 @@ describe("Goal Phase 1 Core Primitives", () => {
         }),
       ).toThrow(/could not be confirmed dead/);
       expect(store.getEffect("eff-stuck")?.status).toBe("unknown");
+
+      // Subsequent resume MUST stay blocked while an 'unknown' effect remains unresolved (Finding #14)
+      expect(() =>
+        store.reconcileInterruptedPaidEffects("run-1", {
+          isAlive: () => false,
+          killPid: () => {},
+        }),
+      ).toThrow(/unresolved 'unknown' effect/);
 
       // SQLite approvals are bound to exact candidateSha
       store.recordApproval({
@@ -548,9 +642,19 @@ process.exit(0);
     expect(parsedFlaky.flaky).toBe(1);
     expect(parsedFlaky.flakyIds).toEqual(["auth.login"]);
 
-    // Inconsistent JSON counts -> throws
+    // Contradictory JUnit header (failures="1" with passing testcase) -> rejected (Finding #4)
+    expect(() =>
+      parseJunitXmlReport(`<testsuite tests="1" failures="1"><testcase name="auth.login"/></testsuite>`),
+    ).toThrow(/Contradictory JUnit report/);
+
+    // Commented-out testcase MUST NOT count as executed (Finding #4)
+    const commented = parseJunitXmlReport(`<testsuite tests="0" failures="0"><!-- <testcase name="fake.pass"/> --></testsuite>`);
+    expect(commented.executed).toBe(0);
+
+    // Inconsistent JSON counts & inflated executedIds -> throws (Finding #4)
     expect(() => parseJsonSummaryReport(JSON.stringify({ executed: 2, passed: 2, failed: 1, skipped: 0 }))).toThrow(/Inconsistent report counts/);
     expect(() => parseJsonSummaryReport(JSON.stringify({ executed: 1, passed: 1, failed: 0, failedIds: ["x"] }))).toThrow(/Inconsistent report/);
+    expect(() => parseJsonSummaryReport(JSON.stringify({ executed: 1, passed: 1, failed: 0, executedIds: ["a", "b"] }))).toThrow(/exceeds executed/);
 
     // Changing allowlisted env VALUE changes digest (Finding #7)
     const prevFlag = process.env.GOAL_TEST_FEATURE_FLAG;

@@ -1,10 +1,12 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import type { CoordinatorManagedOptions } from "../../factory/orchestrator.ts";
 import { runFactory } from "../../factory/orchestrator.ts";
 import { type ProblemCode, RunError } from "../../factory/problems.ts";
 import { ResourceGovernor } from "../../factory/resource-governor.ts";
 import { INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETTLE_COMPLETELY } from "../../factory/review-rules.ts";
+import { captureWorktreeTreeSha } from "../../factory/worktree.ts";
 import type { MockWorkerHandler } from "../../factory/drivers/index.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../../factory/types.ts";
 import { loadProject } from "../../loader.ts";
@@ -12,7 +14,7 @@ import { checkCrossVendorReview, resolveRoleDriver, resolveRoleModel, type RoleF
 import { runCommand } from "../../run-command.ts";
 import { type MeteredBrief, type SettledAttempt } from "../../spend/meter.ts";
 import type { FactoryDriverId, FactoryPresetId } from "../../types.ts";
-import { sha256Text } from "../spec.ts";
+import { canonicalJson, sha256Text } from "../spec.ts";
 import type { GoalStore } from "../store.ts";
 import type { GoalSpec, VerificationPlan } from "../types.ts";
 
@@ -152,13 +154,48 @@ function mergeRoleFlags(
   };
 }
 
+function computeImmutableReadonlyDigest(brief: WorkerBrief, driverId: string): string {
+  let treeSha = "";
+  try {
+    treeSha = captureWorktreeTreeSha(brief.cwd);
+  } catch {
+    treeSha = brief.cwd;
+  }
+  const pointerDigests = (brief.pointers ?? []).map((p) => {
+    const abs = path.isAbsolute(p) ? p : path.resolve(brief.cwd, p);
+    try {
+      const content = fs.readFileSync(abs);
+      return [p, new Bun.CryptoHasher("sha256").update(content).digest("hex")];
+    } catch {
+      return [p, "missing"];
+    }
+  });
+  return sha256Text(
+    canonicalJson({
+      driverId,
+      role: brief.role,
+      stage: brief.stage,
+      taskId: brief.taskId ?? "",
+      model: brief.model,
+      effort: brief.effort,
+      objective: brief.objective,
+      treeSha,
+      inlineContext: brief.inlineContext ?? [],
+      pointers: pointerDigests,
+      boardDigest: brief.boardDigest ?? "",
+      outputPaths: brief.outputPaths ?? [],
+      expectStructuredVerdict: Boolean(brief.expectStructuredVerdict),
+    }),
+  );
+}
+
 /**
  * Executes coordinator-managed `sdd-full` via `runFactory()` with:
- * - Merged `goal.yaml` role_models + CLI overrides + canonical cross-vendor enforcement (Finding #11)
+ * - Identical resolved role drivers & models for both preflight cross-vendor check and runtime dispatch (Finding #11)
  * - Goal contract delivered inline to planning/discovery/spec/impl workers (Finding #9)
  * - `preMergeReview` dispatched through the Factory's full wrapped pipeline (`SpendLimit`, meter, backpressure, `modelChosen`, Finding #10)
- * - Single authoritative cumulative budget & metered settlement into SQLite (Finding #12)
- * - Logical effect journaling with completed-result replay on crash resume (Finding #13)
+ * - Authoritative settlement from `meterDriver` into SQLite with shared attemptId (Finding #12)
+ * - Immutable-input readonly replay BEFORE reservation/metering + durable pending-edit worktree recovery (Finding #13)
  */
 export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Promise<FactoryEngineRunResult> {
   const project = loadProject(opts.workDir, { initiativeId: opts.initiativeId });
@@ -173,19 +210,30 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     ...goalRoleDrivers,
     ...(opts.roleDrivers ?? {}),
   };
+  const effectiveRoleDriverInstances: Record<string, WorkerDriver> = {
+    ...(opts.roleDriverInstances ?? {}),
+  };
+  // Align code_reviewer fallback with stage_reviewer BEFORE both preflight and orchestrator dispatch so both use the exact same driver!
+  if (!effectiveRoleDriverInstances.code_reviewer && effectiveRoleDriverInstances.stage_reviewer) {
+    effectiveRoleDriverInstances.code_reviewer = effectiveRoleDriverInstances.stage_reviewer;
+  }
+  if (!effectiveRoleDrivers.code_reviewer && effectiveRoleDrivers.stage_reviewer) {
+    effectiveRoleDrivers.code_reviewer = effectiveRoleDrivers.stage_reviewer;
+  }
+
   const effectiveModelFlag = mergeRoleFlags(opts.spec.role_models, opts.model, "model");
   const effectiveEffortFlag = mergeRoleFlags(opts.spec.role_models, opts.effort, "effort");
 
-  const workerDriverId = opts.roleDriverInstances?.implementer?.id ?? resolveRoleDriver(project, "implementer", mainDriverId, effectiveRoleDrivers);
+  const workerDriverId =
+    effectiveRoleDriverInstances.implementer?.id ??
+    resolveRoleDriver(project, "implementer", mainDriverId, effectiveRoleDrivers);
   const reviewerDriverId =
-    opts.roleDriverInstances?.code_reviewer?.id ??
-    opts.roleDriverInstances?.stage_reviewer?.id ??
-    resolveRoleDriver(
-      project,
-      "code_reviewer",
-      resolveRoleDriver(project, "stage_reviewer", mainDriverId, effectiveRoleDrivers),
-      effectiveRoleDrivers,
-    );
+    effectiveRoleDriverInstances.code_reviewer?.id ??
+    resolveRoleDriver(project, "code_reviewer", mainDriverId, effectiveRoleDrivers);
+  // Pin the exact resolved identities into effectiveRoleDrivers so orchestrator.getDriverForRole() cannot diverge!
+  effectiveRoleDrivers.implementer = workerDriverId;
+  effectiveRoleDrivers.code_reviewer = reviewerDriverId;
+
   const modelRun = { preset: opts.preset, model: effectiveModelFlag, effort: effectiveEffortFlag };
   const workerModel = resolveRoleModel(project, "implementer", workerDriverId, modelRun);
   const reviewerModel = resolveRoleModel(project, "code_reviewer", reviewerDriverId, modelRun);
@@ -221,34 +269,39 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     ...new Set(opts.plan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path))),
   ];
 
-  // Track durable effect intents, settled metered usage, and completed readonly-call replay on resume (Findings #12, #13)
+  // Replay completed readonly effects BEFORE SpendLimit reservation & metering, bound to full immutable inputs (Finding #13)
+  const replayReadonly: NonNullable<CoordinatorManagedOptions["replayReadonly"]> = (brief, drvId) => {
+    const stepId = `${brief.stage}:${brief.taskId ?? brief.role}`;
+    const inputDigest = computeImmutableReadonlyDigest(brief, drvId);
+    const completed = opts.store.findCompletedEffect(opts.goalRunId, opts.planRevision, stepId, inputDigest);
+    const cached = completed?.metadata.cachedResult as WorkerResult | undefined;
+    if (cached && typeof cached.ok === "boolean") {
+      // Strip usage on replay so orchestrator totals never double-count tokens or spend
+      return { ...cached, usage: undefined };
+    }
+    return null;
+  };
+
+  // Wrap metered driver INSIDE backpressure so every attempt records an intent & settles from meterDriver's authoritative costUsd (Finding #12)
   let effectSeq = opts.store.listEffects(opts.goalRunId).length;
-  const decorateDriver = (raw: WorkerDriver): WorkerDriver => ({
-    id: raw.id,
+  const decorateDriver = (meteredDriver: WorkerDriver): WorkerDriver => ({
+    id: meteredDriver.id,
     dispatch: async (brief: WorkerBrief): Promise<WorkerResult> => {
       const metered = brief as MeteredBrief;
       const stepId = `${brief.stage}:${brief.taskId ?? brief.role}`;
-      const inputDigest = sha256Text(
-        `${brief.role}|${brief.stage}|${brief.taskId ?? ""}|${brief.model}|${brief.effort}|${brief.objective}`,
-      ).slice(0, 24);
-
-      // Replay already-completed readonly/review effects on resume instead of re-paying (Finding #13)
-      if (brief.accessMode === "readonly") {
-        const completed = opts.store.findCompletedEffect(opts.goalRunId, opts.planRevision, stepId, inputDigest);
-        const cached = completed?.metadata.cachedResult as WorkerResult | undefined;
-        if (cached && typeof cached.ok === "boolean") {
-          return cached;
-        }
-      }
+      const inputDigest =
+        brief.accessMode === "readonly"
+          ? computeImmutableReadonlyDigest(brief, meteredDriver.id)
+          : sha256Text(
+              `${meteredDriver.id}|${brief.role}|${brief.stage}|${brief.taskId ?? ""}|${brief.model}|${brief.effort}|${brief.objective}`,
+            ).slice(0, 24);
 
       const attemptNum = ++effectSeq;
-      const effectId =
-        metered.attemptId ??
-        `eff-${opts.goalRunId}-rev${opts.planRevision}-${brief.role}-${attemptNum}-${crypto.randomBytes(3).toString("hex")}`;
+      const attemptId = metered.attemptId ?? crypto.randomUUID();
       const reservedUsd = brief.maxCostUsd ?? 0;
 
       opts.store.recordEffectIntent({
-        effectId,
+        effectId: attemptId,
         runId: opts.goalRunId,
         planRevision: opts.planRevision,
         groupId: "default",
@@ -257,7 +310,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
         inputDigest,
         effectClass: "paid_llm",
         reservedUsd,
-        metadata: { driver: raw.id, role: brief.role, model: brief.model, allowSameVendor },
+        metadata: { driver: meteredDriver.id, role: brief.role, model: brief.model, allowSameVendor },
       });
 
       const needsHeavySlot = brief.accessMode !== "readonly";
@@ -273,30 +326,31 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
       const origOnAttemptSettled = metered.onAttemptSettled;
       const wrappedBrief: MeteredBrief = {
         ...metered,
-        effectId,
+        effectId: metered.effectId ?? attemptId,
+        attemptId,
         onSpawn: (pid: number) => {
-          opts.store.attachEffectPid(effectId, pid);
+          opts.store.attachEffectPid(attemptId, pid);
           brief.onSpawn?.(pid);
         },
         onAttemptSettled: (attempt: SettledAttempt) => {
           settledByMeter = true;
-          meteredCostUsd += attempt.costUsd;
+          meteredCostUsd = attempt.costUsd;
           origOnAttemptSettled?.(attempt);
         },
       };
 
       try {
-        const result = await raw.dispatch(wrappedBrief);
+        const result = await meteredDriver.dispatch(wrappedBrief);
         const settledUsd = settledByMeter ? meteredCostUsd : (result.usage?.costUsd ?? 0);
-        opts.store.settleEffect(effectId, result.ok ? "completed" : "failed", settledUsd, {
+        opts.store.settleEffect(attemptId, result.ok ? "completed" : "failed", settledUsd, {
           durationMs: result.durationMs,
           failureKind: result.failureKind,
-          ...(brief.accessMode === "readonly" && result.ok ? { cachedResult: result } : {}),
+          ...(brief.accessMode === "readonly" && result.ok ? { cachedResult: { ...result, usage: undefined } } : {}),
         });
         return result;
       } catch (err) {
         const curUsd = settledByMeter ? meteredCostUsd : reservedUsd;
-        opts.store.settleEffect(effectId, "failed", curUsd, {
+        opts.store.settleEffect(attemptId, "failed", curUsd, {
           error: err instanceof Error ? err.message : String(err),
         });
         throw err;
@@ -373,7 +427,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     initiativeId: opts.initiativeId,
     driverId: mainDriverId,
     roleDrivers: effectiveRoleDrivers,
-    roleDriverInstances: opts.roleDriverInstances,
+    roleDriverInstances: Object.keys(effectiveRoleDriverInstances).length > 0 ? effectiveRoleDriverInstances : undefined,
     mockHandler: opts.mockHandler,
     preset: opts.preset,
     model: effectiveModelFlag,
@@ -389,6 +443,52 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
       goalRunId: opts.goalRunId,
       goalContext: buildGoalInlineContext(opts.spec),
       extraProtectedPaths,
+      replayReadonly,
+      loadPendingEdit: (key) => {
+        const rec = opts.store.getPendingEdit({
+          runId: opts.goalRunId,
+          planRevision: opts.planRevision,
+          taskId: key.taskId,
+          stage: key.stage,
+          baseSha: key.baseSha,
+        });
+        if (!rec) return null;
+        try {
+          const res = JSON.parse(rec.resultJson) as WorkerResult;
+          return {
+            workDir: rec.workDir,
+            branchName: rec.branchName,
+            baseSha: rec.baseSha,
+            reviewedTreeSha: rec.reviewedTreeSha,
+            res,
+          };
+        } catch {
+          return null;
+        }
+      },
+      savePendingEdit: (key, record) => {
+        if (!record) {
+          opts.store.clearPendingEdit({
+            runId: opts.goalRunId,
+            planRevision: opts.planRevision,
+            taskId: key.taskId,
+            stage: key.stage,
+            baseSha: key.baseSha,
+          });
+          return;
+        }
+        opts.store.savePendingEdit({
+          runId: opts.goalRunId,
+          planRevision: opts.planRevision,
+          taskId: key.taskId,
+          stage: key.stage,
+          baseSha: record.baseSha,
+          workDir: record.workDir,
+          branchName: record.branchName,
+          reviewedTreeSha: record.reviewedTreeSha,
+          resultJson: JSON.stringify(record.res),
+        });
+      },
       decorateDriver,
       preMergeReview,
       consumeRepair,

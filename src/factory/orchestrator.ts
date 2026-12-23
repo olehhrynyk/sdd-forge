@@ -21,7 +21,7 @@ import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { markFinished } from "../spend/accuracy.ts";
 import { estimateRemainingCost, rememberEstimate } from "../spend/estimate.ts";
 import { chooseLimit, type CallKey, SpendLimit, SpendLimitReached } from "../spend/limit.ts";
-import { isPaidDriver, type MeterContext, meterDriver } from "../spend/meter.ts";
+import { isPaidDriver, type MeterContext, type MeteredBrief, meterDriver } from "../spend/meter.ts";
 import { sliceSpecForTask, writeTaskSpecSlice } from "../spec-slicer.ts";
 import { findToolCommand, runToolCapability } from "../tools-runner.ts";
 import type {
@@ -147,8 +147,23 @@ export interface CoordinatorManagedOptions {
   goalContext?: { label: string; content: string };
   /** Extra protected paths (e.g., pinned checker blobs) blocked in every managed edit. */
   extraProtectedPaths?: string[];
-  /** Applied to raw driver INSIDE limitDriver (so meterDriver, SpendLimit, backpressure, test gate, model checks stay intact). */
-  decorateDriver?: (raw: WorkerDriver) => WorkerDriver;
+  /** Replays an already-completed readonly call BEFORE SpendLimit reservation and metering (Finding #13). */
+  replayReadonly?: (brief: WorkerBrief, driverId: FactoryDriverId) => WorkerResult | null;
+  /** Loads a durable completed-but-unmerged edit worktree after crash so paid implementation is not redispatched. */
+  loadPendingEdit?: (key: { taskId: string; stage: string; baseSha: string }) => {
+    workDir: string;
+    branchName: string;
+    baseSha: string;
+    reviewedTreeSha: string;
+    res: WorkerResult;
+  } | null;
+  /** Persists or clears a completed-but-unmerged edit worktree around pre-merge review and merge. */
+  savePendingEdit?: (
+    key: { taskId: string; stage: string; baseSha: string },
+    record: { workDir: string; branchName: string; baseSha: string; reviewedTreeSha: string; res: WorkerResult } | null,
+  ) => void;
+  /** Wraps the metered driver INSIDE backpressure so it sees every attempt and receives authoritative meter settlement (Finding #12). */
+  decorateDriver?: (metered: WorkerDriver) => WorkerDriver;
   /** Mandatory pre-merge cross-vendor Code Reviewer invoked on every managed edit tree BEFORE mergeTaskWorktree (E1, E2). */
   preMergeReview?: (ctx: ManagedPreMergeReviewContext) => Promise<ManagedPreMergeReviewResult>;
   /** Persistent repair allowance callback (shared across code reviews, waves, Stage 5, verify). Called once per repair, right before it starts. */
@@ -665,7 +680,20 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
   const effectiveSandbox: SandboxConfig | undefined = options.sandbox ?? initialProject.config.factory?.sandbox;
   let workingStage: Stage | undefined;
-  const wrapDriver = (raw: WorkerDriver): WorkerDriver => withinSpendLimit(withChosenModel(raw, withDecisionsKept(limitDriver(raw))));
+  const wrapDriver = (raw: WorkerDriver): WorkerDriver => {
+    const full = withinSpendLimit(withChosenModel(raw, withDecisionsKept(limitDriver(raw))));
+    if (!managed?.replayReadonly) return full;
+    return {
+      id: full.id,
+      dispatch: async (brief) => {
+        if (brief.accessMode === "readonly") {
+          const replayed = managed.replayReadonly!(brief, raw.id);
+          if (replayed) return replayed;
+        }
+        return full.dispatch(brief);
+      },
+    };
+  };
   let planWarned = false;
   /** Every call goes through here, so none can start without asking for its money first. */
   const withinSpendLimit = (inner: WorkerDriver): WorkerDriver => ({
@@ -712,7 +740,20 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     },
   });
   const limitDriver = (unmetered: WorkerDriver): WorkerDriver => {
-    const raw = meterDriver(managed?.decorateDriver ? managed.decorateDriver(unmetered) : unmetered, spendContext);
+    const metered = meterDriver(unmetered, spendContext);
+    const decorated = managed?.decorateDriver ? managed.decorateDriver(metered) : metered;
+    const raw: WorkerDriver = managed?.decorateDriver
+      ? {
+          id: decorated.id,
+          dispatch: (brief: MeteredBrief) => {
+            const withAttempt: MeteredBrief = {
+              ...brief,
+              attemptId: brief.attemptId ?? crypto.randomUUID(),
+            };
+            return decorated.dispatch(withAttempt);
+          },
+        }
+      : decorated;
     const needSlot = typeof maxGlobalLlmWorkers === "number" && maxGlobalLlmWorkers > 0;
     const needBp = useBackpressure && (raw.id !== "mock" || Boolean(options.enableBackpressure));
     const needBriefEnrich = silenceTimeoutMs > 0 || Boolean(mcpPolicy) || contextBoardDigestEnabled || Boolean(liveTracker);
@@ -1541,16 +1582,42 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
    */
   const runManagedEdit = async (edit: ManagedEdit): Promise<{ res: WorkerResult; wt: TaskWorktree; commitSha?: string; halt?: FactoryRunResult }> => {
     checkpoint();
-    // The run id is the same after a crash, when the branch of the earlier attempt can still be there
-    const wt = { ...createTaskWorktree(rootDir, runId, `${edit.taskId}-${crypto.randomUUID().slice(0, 8)}`, true), taskId: edit.taskId };
+    const headProc = runCommand(["git", "rev-parse", "HEAD"], { cwd: rootDir });
+    const currentHeadSha = headProc.exitCode === 0 ? new TextDecoder().decode(headProc.stdout).trim() : "";
+    const pendingKey = currentHeadSha ? { taskId: edit.taskId, stage: edit.stage, baseSha: currentHeadSha } : null;
+    const recoveredPending = pendingKey ? managed?.loadPendingEdit?.(pendingKey) ?? null : null;
+    const canReusePending =
+      recoveredPending !== null &&
+      fs.existsSync(recoveredPending.workDir) &&
+      captureWorktreeTreeSha(recoveredPending.workDir) === recoveredPending.reviewedTreeSha;
+
+    // Reuse a durable completed-but-unmerged edit worktree after crash instead of redispatching a paid worker
+    const wt: TaskWorktree = canReusePending
+      ? (() => {
+          const topP = runCommand(["git", "rev-parse", "--show-toplevel"], { cwd: recoveredPending.workDir });
+          const treeP = runCommand(["git", "rev-parse", `${recoveredPending.baseSha}^{tree}`], { cwd: recoveredPending.workDir });
+          return {
+            taskId: edit.taskId,
+            workDir: recoveredPending.workDir,
+            worktreeRoot: topP.exitCode === 0 ? new TextDecoder().decode(topP.stdout).trim() : recoveredPending.workDir,
+            branchName: recoveredPending.branchName,
+            baseSha: recoveredPending.baseSha,
+            baseTreeSha: treeP.exitCode === 0 ? new TextDecoder().decode(treeP.stdout).trim() : recoveredPending.baseSha,
+            isolated: true as const,
+          };
+        })()
+      : { ...createTaskWorktree(rootDir, runId, `${edit.taskId}-${crypto.randomUUID().slice(0, 8)}`, true), taskId: edit.taskId };
     if (!wt.isolated) throw new RunError("environment", `No worktree could be made for ${edit.taskId}.`);
+    const effectivePendingKey = { taskId: edit.taskId, stage: edit.stage, baseSha: wt.baseSha };
     const issuePrefix = `PREMERGE:${edit.taskId}:`;
     const isOpen = (iss: Record<string, unknown>) => String(iss.id).startsWith(issuePrefix) && iss.status === "open";
     const protectedPaths = [...(managed?.extraProtectedPaths ?? []), contextPath];
     let keep = false;
     try {
-      const setup = await prepareWorktree(rootDir, wt.workDir);
-      if (setup) options.onEvent?.(`[ISOLATION] ${setup}`);
+      if (!canReusePending) {
+        const setup = await prepareWorktree(rootDir, wt.workDir);
+        if (setup) options.onEvent?.(`[ISOLATION] ${setup}`);
+      }
       const brief: WorkerBrief = {
         ...edit.brief,
         ...handOver(wt.workDir, edit.brief),
@@ -1566,25 +1633,37 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         const where = refusedTree
           ? "A reviewer refused your change before it was merged. It is still in your folder as you left it."
           : "A reviewer refused an earlier attempt, which is not in your folder.";
-        const res = await edit.driver.dispatch(
-          findings.length === 0
-            ? brief
-            : {
-                ...brief,
-                stage: (refusedTree && edit.repairStage) || brief.stage,
-                objective: `${where} ${SETTLE_COMPLETELY}\n${findings.map((f, i) => `${i + 1}. ${f}`).join("\n")}\n\nThe task was: ${brief.objective}`,
-              },
-        );
+        const res =
+          repairs === 0 && canReusePending
+            ? recoveredPending.res
+            : await edit.driver.dispatch(
+                findings.length === 0
+                  ? brief
+                  : {
+                      ...brief,
+                      stage: (refusedTree && edit.repairStage) || brief.stage,
+                      objective: `${where} ${SETTLE_COMPLETELY}\n${findings.map((f, i) => `${i + 1}. ${f}`).join("\n")}\n\nThe task was: ${brief.objective}`,
+                    },
+              );
         if (!res.ok) return { res, wt };
         keep = true;
 
         const reviewedTreeSha = captureWorktreeTreeSha(wt.workDir);
+        // Persist completed edit worktree + reviewed tree BEFORE review/merge so a crash here resumes without re-paying
+        managed?.savePendingEdit?.(effectivePendingKey, {
+          workDir: wt.workDir,
+          branchName: wt.branchName,
+          baseSha: wt.baseSha,
+          reviewedTreeSha,
+          res,
+        });
         const changes = listWorktreeChangesFromBase(wt.workDir, wt.baseSha, reviewedTreeSha);
         const audit = auditWorktreeDiffScope(wt.workDir, edit.outputPaths, { precomputedChanges: changes, extraProtectedPaths: protectedPaths });
         const { changedFiles } = audit;
         // Notes in the audit trail alone are no change either
         if (changedFiles.length === 0 || reviewedTreeSha === refusedTree) {
           keep = false;
+          managed?.savePendingEdit?.(effectivePendingKey, null);
           return { res, wt, halt: haltEdit(edit, "no-change", `The ${brief.role} changed no files. It said: ${res.summary}`, res) };
         }
         const problems = audit.ok
@@ -1592,6 +1671,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           : audit.violations;
         if (problems.length > 0) {
           keep = false;
+          managed?.savePendingEdit?.(effectivePendingKey, null);
           const reason = `Diff-scope/policy violation on ${edit.taskId} (blocked before merge): ${problems.map((p) => p.detail).join("; ")}`;
           options.onEvent?.(`[SCOPE-GUARD] ${reason}`);
           const proj = loadProject(rootDir, loadOpts);
@@ -1648,6 +1728,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           checkpoint();
           const { commitSha } = mergeTaskWorktree(rootDir, wt, { expectedTreeSha: reviewedTreeSha });
           keep = false;
+          managed?.savePendingEdit?.(effectivePendingKey, null);
           const proj = loadProject(rootDir, loadOpts);
           const settled = (proj.context.issues ?? []).filter(isOpen);
           for (const iss of settled) iss.status = "fixed";

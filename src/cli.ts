@@ -84,6 +84,7 @@ import {
 } from "./factory/operations.ts";
 import { runFactory } from "./factory/orchestrator.ts";
 import { approveGoalGate, getGoalStatus, runGoal } from "./goal/coordinator.ts";
+import { GoalStore } from "./goal/store.ts";
 import { initGoalScaffold, loadGoalSpecOnly, pinCheckerBlobs, saveVerificationPlan } from "./goal/spec.ts";
 import type { StructuredReporterKind } from "./goal/types.ts";
 import { parseCommandArgs } from "./tools-runner.ts";
@@ -867,8 +868,17 @@ async function main() {
         process.exit(1);
       }
       const parsedArgv = parseCommandArgs(rawCmd);
-      const pinList = typeof flags.pin === "string" ? flags.pin.split(",").map((s) => s.trim()).filter(Boolean) : [];
-      const pinned = pinList.length > 0 ? pinCheckerBlobs(rootDir, pinList) : undefined;
+      const explicitPinList = typeof flags.pin === "string" ? flags.pin.split(",").map((s) => s.trim()).filter(Boolean) : [];
+      // Auto-discover repo file arguments (e.g. tests/foo.test.ts) if --pin is omitted so automated bindings are always pinned
+      const autoPinList =
+        explicitPinList.length > 0
+          ? explicitPinList
+          : parsedArgv.slice(1).filter((arg) => {
+              if (arg.startsWith("-")) return false;
+              const abs = path.resolve(rootDir, arg);
+              return abs.startsWith(path.resolve(rootDir) + path.sep) && fs.existsSync(abs) && fs.statSync(abs).isFile();
+            });
+      const pinned = autoPinList.length > 0 ? pinCheckerBlobs(rootDir, autoPinList) : undefined;
       const testIds = typeof flags["test-ids"] === "string"
         ? flags["test-ids"].split(",").map((s) => s.trim()).filter(Boolean)
         : undefined;
@@ -878,7 +888,11 @@ async function main() {
       const explicitReporterOut = typeof flags["reporter-out"] === "string" ? flags["reporter-out"].trim() : undefined;
 
       const bindings = base.spec.expected_outcomes.map((o) => {
-        const needsReporter = o.verification_kind === "test" || o.verification_kind === "qa_browser" || o.verification_kind === "metric";
+        const needsReporter =
+          o.verification_kind === "test" ||
+          o.verification_kind === "qa_browser" ||
+          o.verification_kind === "metric" ||
+          o.verification_kind === "data_reconcile";
         const reporterKind: StructuredReporterKind | undefined = explicitReporterKind ?? (needsReporter ? "bun-junit" : undefined);
         const reporterOut = explicitReporterOut ?? (needsReporter ? `.sdd/audit/goal-${goalId}-${o.id.toLowerCase()}.xml` : undefined);
         const isBunTest = parsedArgv[0] === "bun" && parsedArgv[1] === "test";
@@ -894,6 +908,8 @@ async function main() {
           ...(testIds && testIds.length > 0 ? { test_ids: testIds } : {}),
           ...(reporterKind && reporterOut ? { reporter: { kind: reporterKind, output_path: reporterOut } } : {}),
           ...(pinned ? { pinned_checkers: pinned } : {}),
+          ...(o.assertions && o.assertions.length > 0 ? { assertions: o.assertions } : {}),
+          ...(o.fixture_constraints && o.fixture_constraints.length > 0 ? { fixture_constraints: o.fixture_constraints } : {}),
           ...(o.min_tests_executed !== undefined ? { min_tests_executed: o.min_tests_executed } : {}),
           ...(o.metric ? { metric: o.metric } : {}),
           ...(o.cacheable_by_tree !== undefined ? { cacheable_by_tree: o.cacheable_by_tree } : {}),
@@ -902,8 +918,17 @@ async function main() {
           approved_at: nowIso,
         };
       });
-      const saved = saveVerificationPlan(rootDir, goalId, bindings);
-      console.log(`Saved pinned verification plan (${saved.verificationPlanSha.slice(0, 12)}): ${path.relative(rootDir, saved.verificationPlanPath)}`);
+      // Serialize plan writes with coordinator ownership so replanning cannot race with active verification/handoff (Finding #2)
+      const proj = loadProject(rootDir);
+      const store = new GoalStore(rootDir, proj.config.project.id, base.spec.id);
+      const lock = store.acquireOwnerLock();
+      try {
+        const saved = saveVerificationPlan(rootDir, goalId, bindings);
+        console.log(`Saved pinned verification plan (${saved.verificationPlanSha.slice(0, 12)}): ${path.relative(rootDir, saved.verificationPlanPath)}`);
+      } finally {
+        lock.release();
+        store.close();
+      }
       return;
     }
 

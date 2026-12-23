@@ -29,7 +29,7 @@ function initRepo(dir: string): string {
   return runGit(["rev-parse", "HEAD"], dir);
 }
 
-function setupGoalProduct(goalId: string, opts?: { maxCostUsd?: number; checkerPass?: boolean }) {
+function setupGoalProduct(goalId: string, opts?: { maxCostUsd?: number; maxTaskRepairs?: number; checkerPass?: boolean }) {
   const dir = createTempStarterRepo(`sdd-goal-e2e-${goalId}-`);
   tempDirs.push(dir);
   const globalState = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-goal-global-"));
@@ -106,6 +106,11 @@ process.exit(ok ? 0 : 1);
       },
     ],
   });
+  if (opts?.maxTaskRepairs !== undefined) {
+    const specPath = path.join(dir, ".sdd", "goals", goalId, "goal.yaml");
+    const raw = fs.readFileSync(specPath, "utf8").replace(/max_task_repairs:\s*\d+/, `max_task_repairs: ${opts.maxTaskRepairs}`);
+    fs.writeFileSync(specPath, raw, "utf8");
+  }
   saveVerificationPlan(dir, goalId, [
     {
       outcome_id: "OUT-1",
@@ -367,8 +372,8 @@ describe("Goal Phase 1 End-to-End Acceptance Suite", () => {
     expect(new TextDecoder().decode(proc.stderr)).toContain("Not available to you");
   });
 
-  test("7. REPAIR_PENDING loop fixes a failed outcome within repair budget, and a new commit on the goal branch invalidates prior approval (Findings #1, #2, #15)", async () => {
-    const { dir, globalState } = setupGoalProduct("repair-loop");
+  test("7. REPAIR_PENDING loop fixes a failed outcome within max_task_repairs=1 without double-charging, and a new commit on the goal branch invalidates prior approval (Findings #1, #2, #15)", async () => {
+    const { dir, globalState } = setupGoalProduct("repair-loop", { maxTaskRepairs: 1 });
     const prevGlobal = process.env.SDD_GLOBAL_STATE_DIR;
     process.env.SDD_GLOBAL_STATE_DIR = globalState;
 
@@ -387,7 +392,8 @@ describe("Goal Phase 1 End-to-End Acceptance Suite", () => {
 
       const res1 = await runGoal({ rootDir: dir, goalId: "repair-loop", driverId: "mock", mockHandler });
       expect(res1.run.status).toBe("VERIFIED");
-      expect(res1.run.repairsUsed).toBeGreaterThanOrEqual(1);
+      // Strictly 1 repair charged (NOT double-charged by both coordinator and Factory!)
+      expect(res1.run.repairsUsed).toBe(1);
       expect(res1.proofs[0].verdict).toBe("PASS");
 
       // Approve verified candidate
