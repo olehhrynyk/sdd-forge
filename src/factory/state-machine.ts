@@ -406,20 +406,6 @@ export function approveGate(
   }
 
   persistContext(rootDir, ctx, resolveContextRelPath(initiativeId));
-  try {
-    recordIncident(rootDir, {
-      runId: `gate-reject-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      initiativeId: ctx.initiative.id,
-      kind: "gate_rejection",
-      problem: { code: "rejected-by-person", stage: ctx.stage.current },
-      failureClass: `gate_rejection:${gateId}`,
-      layer: "Harness",
-      subsystem: "human-gate-review",
-      sample: cleanReason,
-    });
-  } catch {
-    // Never block human gate rejection on auxiliary incident logging
-  }
   return ctx;
 }
 

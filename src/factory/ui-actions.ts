@@ -526,9 +526,9 @@ export function buildInspectorPayload(
     title: redactSensitiveText(pr.title, 160),
     status: pr.status,
     branch: pr.branch,
-    baseBranch: pr.baseBranch,
+    baseBranch: pr.base_branch,
     url: pr.url ?? null,
-    updatedAt: pr.updatedAt,
+    updatedAt: pr.updated_at,
     comments: (pr.comments ?? []).slice(-10).map((c) => ({
       author: c.author,
       stage: c.stage,
