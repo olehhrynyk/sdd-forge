@@ -255,6 +255,7 @@ Usage:
   bun src/cli.ts report [--dag [path]] [--initiative <id>] [--root <dir>]
   bun src/cli.ts check [--initiative <id>] [--stage <inputs|explainer|interviewer|spec|planner|code|review|etl|ai>] [--dag [path]] [--root <dir>]
   bun src/cli.ts reconcile [--contract <path>] [--db <path>] [--schemas] [--json] [--no-audit] [--initiative <id>] [--root <dir>]
+  bun src/cli.ts reconcile <compare | sql | results> [--mapping <reconcile.yaml>] [--out <dir>] [--cut-off <time>] [--json]
   bun src/cli.ts pipeline ["<command>"] [--from <branch|commit>] [--root <dir>]
   bun src/cli.ts slice --task <task_id> [--initiative <id>] [--root <dir>]
   bun src/cli.ts upstream sync [--upgrade] [--all-skills] [--source <id>] [--cache-dir <dir>]
@@ -2317,7 +2318,8 @@ async function main() {
     process.exit(res.exitCode);
   }
 
-  if (command === "reconcile") {
+  // With a subcommand, it compares a source with a target (below).
+  if (command === "reconcile" && !subcommand) {
     const res = runProjectTypedReconciliation(rootDir, {
       contractPath: typeof flags.contract === "string" ? flags.contract : undefined,
       dbPath: typeof flags.db === "string" ? flags.db : undefined,
@@ -2613,6 +2615,12 @@ async function main() {
   if (command === "odps" && subcommand === "compare") {
     const { runDataProductCli } = await import("./data-product/command.ts");
     process.exitCode = runDataProductCli(["compare", ...process.argv.slice(4)], (line) => console.log(line), rawCwd);
+    return;
+  }
+
+  if (command === "reconcile" && subcommand) {
+    const { runReconcileCli } = await import("./reconcile/command.ts");
+    process.exitCode = runReconcileCli(process.argv.slice(3), (line) => console.log(line), rawCwd);
     return;
   }
 

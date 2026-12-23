@@ -46,6 +46,8 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
     toggle: ["all", "replace-existing"],
   },
   observe: { value: ["path"], toggle: [] },
+  // `mapping`, `out` and `cut-off` are those of `reconcile compare`. src/reconcile/command.ts reads them.
+  reconcile: { value: ["contract", "db", "initiative", "root", "mapping", "out", "cut-off"], toggle: ["schemas", "json", "no-audit"] },
   // Those of `odps compare`. src/data-product/command.ts reads them.
   odps: { value: ["since", "contracts", "exclude", "sarif"], toggle: ["strict", "json"] },
 };
