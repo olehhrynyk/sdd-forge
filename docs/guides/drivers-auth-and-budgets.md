@@ -106,6 +106,7 @@ Families for `latest:`: `opus`, `sonnet`, `haiku`, `fable` (Claude); `astra`, `s
 - **Tool:** the driver flags of a run, `roles.<role>.driver`, `factory.role_drivers` (the older place, still read), `factory.driver`. The critic runs where the reviewers do unless it has a tool of its own.
 - **Model:** `--model`; the tool's environment variable (`SDD_CLAUDE_MODEL`, `SDD_CODEX_MODEL`, `SDD_ANTIGRAVITY_MODEL`, `SDD_OPENHANDS_MODEL`); `roles.<role>.model`; `model_policy.model`; then `factory.preset`.
 - **Effort:** `--effort`; `--preset`; `roles.<role>.effort`; `model_policy.effort`; then `factory.preset`.
+- **Time for one agent:** `--timeout`; `--preset`; `factory.budgets.per_worker_timeout_ms`; then `factory.preset`. Before December 2026 the preset won over the project's own value, and `onboard` wrote 10 minutes into every project. A run tells you when that line now gives an agent less time than the preset. Remove it if you did not choose it.
 
 `factory.preset` is the starting point when nothing is set: `demo` uses each vendor's balanced model at low effort, `prod` the stronger one for specs, plans and reviews.
 
@@ -181,7 +182,7 @@ factory:
   budgets:
     max_cost_usd: 10.0               # For all runs of an initiative. Without it, the estimate suggests one
     max_wall_minutes: 45             # For one run
-    per_worker_timeout_ms: 900000    # For one agent call (15 min prod, 10 min demo)
+    per_worker_timeout_ms: 1200000   # For one agent call. Without it, factory.preset decides: 10 min demo, 15 min prod
     warn_at_pct: 80                  # From here on agents are asked to finish up
 ```
 

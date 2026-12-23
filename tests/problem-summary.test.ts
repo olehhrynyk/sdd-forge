@@ -133,16 +133,18 @@ describe("Settings", () => {
     expect(Object.keys(settings).filter((name) => name.includes("self_improve"))).toEqual([]);
   });
 
-  test("shows a check that was switched off, another tool for the last step, and a setting without effect", () => {
+  test("shows a check that was switched off, another tool for the last step, and another time limit than the preset has", () => {
     const { config } = loadProject(onboarded(["data-engineering"]));
     const shown = () => Object.fromEntries(describeSettings(config).map((s) => [s.name, s.value]));
     expect(shown()).not.toContainAnyKeys(["quality_checks.etl.enabled", "factory.verifier_fallback_driver", "factory.budgets.per_worker_timeout_ms"]);
     config.quality_checks!.etl!.enabled = false;
     config.factory!.verifier_fallback_driver = "codex-cli";
     config.factory!.budgets!.per_worker_timeout_ms = 30_000;
-    expect(shown()).toMatchObject({ "quality_checks.etl.enabled": "no", "factory.verifier_fallback_driver": "codex-cli", "factory.budgets.per_worker_timeout_ms": "30000 (no effect, factory.preset decides)" });
-    delete config.factory!.preset;
-    expect(shown()["factory.budgets.per_worker_timeout_ms"]).toBe("30000");
+    expect(shown()).toMatchObject({ "quality_checks.etl.enabled": "no", "factory.verifier_fallback_driver": "codex-cli", "factory.budgets.per_worker_timeout_ms": "30000" });
+    config.factory!.budgets!.per_worker_timeout_ms = 600_000;
+    expect(shown()).not.toContainKey("factory.budgets.per_worker_timeout_ms"); // As the preset demo has it
+    config.factory!.preset = "prod";
+    expect(shown()["factory.budgets.per_worker_timeout_ms"]).toBe("600000");
   });
 
   test("the schema knows the values it shows, and new projects still pass it", () => {
