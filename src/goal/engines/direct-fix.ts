@@ -1,0 +1,329 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createDriver } from "../../factory/drivers/index.ts";
+import { type CoordinatorManagedOptions, runFactory } from "../../factory/orchestrator.ts";
+import { RunError } from "../../factory/problems.ts";
+import { INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETTLE_COMPLETELY } from "../../factory/review-rules.ts";
+import { persistContext } from "../../factory/state-machine.ts";
+import type { WorkerDriver, WorkerResult } from "../../factory/types.ts";
+import { FIX_LOCAL_FILES, startFix } from "../../fix.ts";
+import { loadProject, resolveContextRelPath } from "../../loader.ts";
+import { checkCrossVendorReview, resolveRoleDriver, resolveRoleModel, type RoleFlag } from "../../models.ts";
+import { runCommand } from "../../run-command.ts";
+import type { FactoryDriverId } from "../../types.ts";
+import { createGoalMeteredDriver, goalStepId, readonlyCallDigest } from "../metered-driver.ts";
+import type { GoalGroupSpec, GoalOutcomeIntent, GoalRunRecord, PendingEditRecord } from "../types.ts";
+import { commitLocalCheckpoint, freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult } from "./factory.ts";
+
+function git(cwd: string, ...args: string[]): string {
+  const result = runCommand(["git", ...args], { cwd });
+  if (result.exitCode !== 0) throw new RunError("environment", `git ${args[0]} failed: ${result.stderr.toString().trim()}`);
+  return result.stdout.toString().trim();
+}
+
+export function installWorktreeLocalExcludes(workDir: string): void {
+  const gitDir = git(workDir, "rev-parse", "--absolute-git-dir");
+  let exclude = path.resolve(fs.realpathSync(workDir), git(workDir, "rev-parse", "--git-path", "info/exclude"));
+  // Git routes info/exclude to the common directory in a linked checkout. Use
+  // its private Git directory and worktree config instead of hiding siblings' files.
+  if (path.dirname(path.dirname(exclude)) !== gitDir) {
+    exclude = path.join(gitDir, "info/exclude");
+    const configured = runCommand(["git", "config", "--path", "--get", "core.excludesFile"], { cwd: workDir });
+    const inherited = configured.stdout.toString().trim() ||
+      path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "git/ignore");
+    if (!fs.existsSync(exclude) && fs.existsSync(inherited)) {
+      fs.mkdirSync(path.dirname(exclude), { recursive: true });
+      fs.copyFileSync(inherited, exclude);
+    }
+    if (inherited !== exclude) {
+      const enabled = runCommand(["git", "config", "--bool", "--get", "extensions.worktreeConfig"], { cwd: workDir });
+      if (enabled.stdout.toString().trim() !== "true") git(workDir, "config", "--local", "extensions.worktreeConfig", "true");
+      git(workDir, "config", "--worktree", "core.excludesFile", exclude);
+    }
+  }
+
+  const prefix = git(workDir, "rev-parse", "--show-prefix");
+  const patterns = [...FIX_LOCAL_FILES, ".sdd/spend.tsv", ".sdd/audit/factory-runs.tsv", "factory-runs.tsv"];
+  const block = [
+    "# sdd-goal-local-exclude-start",
+    ...patterns.map((p) => `/${prefix}${p.replace(/\/\*\*$/, "/")}`),
+    "# sdd-goal-local-exclude-end",
+  ].join("\n");
+  const prior = fs.existsSync(exclude) ? fs.readFileSync(exclude, "utf8") : "";
+  if (prior.includes(block)) return;
+  fs.mkdirSync(path.dirname(exclude), { recursive: true });
+  fs.appendFileSync(exclude, `${prior && !prior.endsWith("\n") ? "\n" : ""}${block}\n`);
+}
+
+interface SeedOptions {
+  workDir: string;
+  initiativeId: string;
+  title: string;
+  objective: string;
+  fileHints?: string[];
+  approvedOutputPaths?: string[];
+  groupOutcomes: GoalOutcomeIntent[];
+}
+
+function requestText(objective: string, outcomes: GoalOutcomeIntent[]): string {
+  return [objective, ...outcomes.map((o) => `- ${o.id} (${o.verification_kind}): ${o.description}`)].join("\n");
+}
+
+export function seedDirectFixGroupInitiative(opts: SeedOptions): { initiativeId: string; seeded: boolean; startingSha: string } {
+  const { workDir, initiativeId, approvedOutputPaths } = opts;
+  const contextPath = resolveContextRelPath(initiativeId);
+  const seeded = !fs.existsSync(path.join(workDir, contextPath));
+  installWorktreeLocalExcludes(workDir);
+  if (seeded) {
+    startFix(workDir, { id: initiativeId, what: requestText(opts.objective, opts.groupOutcomes), files: opts.fileHints });
+    if (approvedOutputPaths?.length) {
+      const { context } = loadProject(workDir, { initiativeId });
+      context.tasks[0].output_paths = [...approvedOutputPaths];
+      persistContext(workDir, context, contextPath);
+    }
+    commitLocalCheckpoint(workDir, "init", opts.title);
+  }
+  return { initiativeId, seeded, startingSha: git(workDir, "rev-parse", "HEAD") };
+}
+
+export interface DirectFixEngineOptions extends FactoryEngineRunOptions {
+  group: GoalGroupSpec;
+  groupHash: string;
+  groupOutcomes?: GoalOutcomeIntent[];
+  approvedOutputPaths?: string[];
+  dependencyGuard?: CoordinatorManagedOptions["dependencyGuard"];
+  settledFindingsContext?: string[];
+  onSettledBlockingFindings?: CoordinatorManagedOptions["onSettledBlockingFindings"];
+}
+
+/** For this gate the execution plan being approved is just the group, including its artifact inputs. */
+export function groupOversizeApproval(run: GoalRunRecord, groupHash: string, headSha: string) {
+  return {
+    goalId: run.goalId, runId: run.runId, gateId: "gate_group_oversize", candidateSha: headSha,
+    planRevision: run.planRevision, specSha: run.specSha, verificationPlanSha: run.verificationPlanSha,
+    executionPlanSha: groupHash,
+  };
+}
+
+function roleOptions(opts: DirectFixEngineOptions, project: ReturnType<typeof loadProject>) {
+  const driverId = opts.driverId ?? project.config.factory?.driver ?? "mock";
+  const roleDrivers: Record<string, FactoryDriverId> = {};
+  const roles = Object.entries(opts.spec.role_models ?? {});
+  for (const [role, cfg] of roles) if (cfg.driver) roleDrivers[role] = cfg.driver as FactoryDriverId;
+  Object.assign(roleDrivers, opts.roleDrivers);
+  const roleDriverInstances = { ...opts.roleDriverInstances };
+  if (roleDriverInstances.stage_reviewer) roleDriverInstances.code_reviewer ??= roleDriverInstances.stage_reviewer;
+  if (roleDrivers.stage_reviewer) roleDrivers.code_reviewer ??= roleDrivers.stage_reviewer;
+  for (const role of ["implementer", "code_reviewer"]) {
+    roleDrivers[role] = roleDriverInstances[role]?.id ?? resolveRoleDriver(project, role, driverId, roleDrivers);
+  }
+  const flag = (key: "model" | "effort", cli?: RoleFlag): RoleFlag => ({
+    ...cli, roles: { ...Object.fromEntries(roles.flatMap(([role, cfg]) => cfg[key] ? [[role, cfg[key]]] : [])), ...cli?.roles },
+  });
+  return {
+    driverId, roleDrivers, roleDriverInstances, preset: opts.preset,
+    model: flag("model", opts.model), effort: flag("effort", opts.effort),
+  };
+}
+
+/** Factory supplies a driver that already has a meter. Replace it with the goal's
+ * meter around the raw tool so each retry produces one ledger row and one effect. */
+function goalDrivers(opts: DirectFixEngineOptions, roles: ReturnType<typeof roleOptions>, project: string, limitUsd: number | null) {
+  const { store, goalRunId: runId, planRevision, initiativeId, group: { id: groupId } } = opts;
+  const drivers = new Map<FactoryDriverId, WorkerDriver>();
+  const prepared = new Set([opts.workDir]);
+  const decorateDriver = ({ id }: WorkerDriver): WorkerDriver => {
+    const existing = drivers.get(id);
+    if (existing) return existing;
+    const fallback = createDriver(id, opts.mockHandler);
+    const metered = createGoalMeteredDriver({
+      driver: {
+        id,
+        dispatch: (brief) => {
+          // A linked task checkout does not inherit its parent's private excludes.
+          if (brief.accessMode !== "readonly" && !prepared.has(brief.cwd)) {
+            installWorktreeLocalExcludes(brief.cwd);
+            prepared.add(brief.cwd);
+          }
+          return (roles.roleDriverInstances[brief.role] ?? fallback).dispatch(brief);
+        },
+      },
+      store, runId, planRevision, groupId, initiativeId, limitUsd, governor: opts.governor,
+      ledger: { rootDir: opts.workDir, project, source: "fix" },
+    });
+    drivers.set(id, metered);
+    return metered;
+  };
+  const replayReadonly: NonNullable<CoordinatorManagedOptions["replayReadonly"]> = (brief, id) => {
+    const cached = store.findCompletedEffect(runId, planRevision, goalStepId(brief), readonlyCallDigest(brief, id), groupId);
+    const result = cached?.metadata.cachedResult as WorkerResult | undefined;
+    return typeof result?.ok === "boolean" ? { ...result, usage: undefined } : null;
+  };
+  return { decorateDriver, replayReadonly };
+}
+
+export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Promise<FactoryEngineRunResult> {
+  const { workDir, goalRunId: runId, spec, group, groupHash, initiativeId, planRevision, store } = opts;
+  const key = { runId, planRevision, groupId: group.id };
+  const run = store.getRun(spec.id);
+  if (!run || run.runId !== runId || run.planRevision !== planRevision || group.engine !== "direct-fix") {
+    throw new RunError("settings", "Direct fix requires the current goal run, plan revision and a direct-fix group.");
+  }
+  const previous = store.getGroup(runId, planRevision, group.id);
+  if (previous && (previous.groupHash !== groupHash || previous.initiativeId !== initiativeId)) {
+    throw new RunError("input-drift", "The group changed without a new plan revision.");
+  }
+  let repairsUsed = previous?.repairsUsed ?? 0;
+  const totals = () => ({ repairsUsed, spentUsd: store.totalCommittedSpendUsd(runId) });
+  const limit = opts.cumulativeLimitUsd ?? run.limitUsd ?? spec.policy?.max_cost_usd ?? null;
+  const remaining = store.computeRemainingLimitForInitiative(runId, initiativeId, limit);
+  if ((remaining !== null && remaining <= 0) || (limit !== null && store.totalCommittedSpendUsd(runId) >= limit)) {
+    return { status: "BUDGET_EXCEEDED", problemCode: "budget", reason: "The goal has exhausted its budget.", ...totals() };
+  }
+
+  const approvedOutputPaths = opts.approvedOutputPaths ?? group.output_paths;
+  const groupOutcomes = opts.groupOutcomes ?? spec.expected_outcomes.filter((o) => group.outcome_ids.includes(o.id));
+  const { startingSha } = seedDirectFixGroupInitiative({
+    workDir, initiativeId, title: group.title, objective: group.objective,
+    fileHints: group.file_hints, approvedOutputPaths, groupOutcomes,
+  });
+  const project = loadProject(workDir, { initiativeId });
+  const roles = roleOptions(opts, project);
+  const workerDriver = roles.roleDrivers.implementer;
+  const reviewerDriver = roles.roleDrivers.code_reviewer;
+  const reviewer = resolveRoleModel(project, "code_reviewer", reviewerDriver, roles);
+  const check = checkCrossVendorReview({
+    workerDriver, reviewerDriver, workerModel: resolveRoleModel(project, "implementer", workerDriver, roles).model,
+    reviewerModel: reviewer.model, policy: spec.policy?.cross_vendor_review,
+    allowSameVendorReview: opts.allowSameVendorReview ?? spec.policy?.allow_same_vendor_review,
+  });
+  if (!check.ok) return { status: "PAUSED_VENDOR_LIMIT", problemCode: "vendor-limit", reason: check.reason, ...totals() };
+  if (check.degraded && check.reason) opts.onEvent?.(check.reason);
+
+  const baseSha = previous?.baseSha ?? startingSha;
+  const record = { ...key, groupHash, engine: group.engine, initiativeId, baseSha };
+  const saveProgress = () => store.upsertGroup({
+    ...record, repairsUsed, status: "executing", headSha: startingSha, treeSha: null,
+  });
+  saveProgress();
+  const approved = Boolean(store.hasCurrentApproval(groupOversizeApproval(run, groupHash, startingSha)));
+  const budget = { baseSha, maxFiles: group.max_files ?? 8, maxLines: group.max_lines ?? 300 };
+  const records = [project.contextPath, `.sdd/initiatives/${initiativeId}/spec.md`, `.sdd/audit/${initiativeId}.tsv`];
+  // Factory compares the whole tree, including its own stage timestamps and
+  // audit rows. Only compensate for those protected paths, never for worker edits.
+  const editBudget = (tree: string) => {
+    const rows = git(workDir, "diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", baseSha, tree, "--", ...records);
+    let { maxFiles, maxLines } = budget;
+    for (const row of rows.split("\n").filter(Boolean)) {
+      const [added, deleted] = row.split("\t");
+      maxFiles++;
+      maxLines += Number(added) + Number(deleted);
+    }
+    return { baseSha, maxFiles, maxLines };
+  };
+  const findings: Array<{ summary: string; filePath?: string }> = [];
+  let approvedEdit = approved && Boolean(project.context.initiative.needs_person);
+  let pending: Omit<PendingEditRecord, "updatedAt"> | undefined;
+  const managed: CoordinatorManagedOptions = {
+    goalRunId: runId,
+    goalContext: {
+      label: `Goal ${spec.id} / ${group.title}`,
+      content: [spec.goal, group.objective, JSON.stringify(groupOutcomes, null, 2), ...(spec.inputs ?? [])].join("\n"),
+    },
+    approvedOutputPaths: approvedOutputPaths?.slice(),
+    dependencyGuard: opts.dependencyGuard ?? {},
+    cumulativeDiffBudget: budget,
+    extraProtectedPaths: [...records, ...opts.plan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path))],
+    settledFindingsContext: opts.settledFindingsContext,
+    onSettledBlockingFindings: (items) => findings.push(...items),
+    ...goalDrivers(opts, roles, project.config.project.id, limit),
+    consumeRepair: () => {
+      const max = spec.policy?.max_task_repairs ?? 2;
+      const allowed = repairsUsed < max;
+      if (allowed) {
+        repairsUsed++;
+        saveProgress();
+      }
+      return { allowed, used: repairsUsed, max };
+    },
+    loadPendingEdit: (edit) => {
+      // Factory may have refreshed its context timestamps in a start
+      // checkpoint since the paused run. The goal HEAD on entry is still exact.
+      const saved = store.getPendingEdit({ ...key, ...edit })
+        ?? store.getPendingEdit({ ...key, ...edit, baseSha: startingSha });
+      if (!saved) return null;
+      const { res, originalBase } = JSON.parse(saved.resultJson) as { res: WorkerResult; originalBase: string };
+      pending = saved;
+      return { ...saved, baseSha: originalBase, res };
+    },
+    savePendingEdit: (edit, saved) => {
+      if (pending && pending.baseSha !== edit.baseSha) store.clearPendingEdit(pending);
+      if (!saved) {
+        store.clearPendingEdit({ ...key, ...edit });
+        pending = undefined;
+        return;
+      }
+      // Approval may only release the preserved edit. A changed worktree or a
+      // subsequent repair goes through the original cumulative limits again.
+      approvedEdit = approved && pending?.reviewedTreeSha === saved.reviewedTreeSha;
+      managed.cumulativeDiffBudget = approvedEdit
+        ? { baseSha, maxFiles: Number.MAX_SAFE_INTEGER, maxLines: Number.MAX_SAFE_INTEGER }
+        : editBudget(saved.reviewedTreeSha);
+      pending = {
+        ...key, ...edit, branchName: saved.branchName, workDir: saved.workDir, reviewedTreeSha: saved.reviewedTreeSha,
+        resultJson: JSON.stringify({ res: saved.res, originalBase: saved.baseSha }),
+      };
+      store.savePendingEdit(pending);
+    },
+    preMergeReview: async (ctx) => {
+      const res = await ctx.dispatchReviewer({
+        runId, taskId: ctx.taskId, role: "code_reviewer", stage: `pre_merge_review:${ctx.stage}`,
+        model: reviewer.model, effort: reviewer.effort, cwd: ctx.workDir, outputPaths: ctx.outputPaths,
+        accessMode: "readonly", expectStructuredVerdict: true, timeoutMs: 300_000,
+        workerPreamblePath: ".sdd/constitution.md", pointers: [".sdd/constitution.md", project.contextPath],
+        objective: [
+          `Review the changes from ${ctx.baseSha} to ${ctx.reviewedTreeSha} in ${ctx.changedFiles.join(", ")}.`,
+          INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETTLE_COMPLETELY,
+        ].join("\n\n"),
+      });
+      const blockingFindings = (res.issues ?? []).filter((i) => i.severity === "blocking" && i.status === "open")
+        .map((i) => `[${i.id}] ${i.description} (${i.evidence})`);
+      return { ok: res.ok && !blockingFindings.length, summary: res.error || res.summary, blockingFindings };
+    },
+    onCheckpointCommit: (dir, stage, message) => { commitLocalCheckpoint(dir, stage, message); },
+  };
+  const result = await runFactory({
+    rootDir: workDir, initiativeId, ...roles, mockHandler: opts.mockHandler,
+    autonomous: true, vcsProvider: "disabled", initiativeWorktree: false, enforceDiffScope: true,
+    maxCostUsd: remaining ?? undefined,
+    maxWallMs: opts.maxWallMs ?? (spec.policy?.max_wall_minutes ? spec.policy.max_wall_minutes * 60_000 : undefined),
+    onEvent: opts.onEvent, coordinatorManaged: managed,
+  });
+
+  const needsPerson = loadProject(workDir, { initiativeId }).context.initiative.needs_person;
+  const oversize = result.blockedReason?.startsWith("cumulativeDiffBudget exceeded");
+  if (oversize || (needsPerson && !approvedEdit)) {
+    // The refusal adds an audit row. Keep the edit addressable at the clean
+    // checkpoint while retaining its original parent for review and merge.
+    const checkpoint = commitLocalCheckpoint(workDir, "paused", "await group size approval");
+    if (checkpoint && pending) {
+      store.savePendingEdit({ ...pending, baseSha: checkpoint });
+      store.clearPendingEdit(pending);
+    }
+    const frozen = freezeCleanCandidate(workDir);
+    store.upsertGroup({ ...record, repairsUsed, status: "executing", headSha: frozen.candidateSha, treeSha: frozen.candidateTreeSha });
+    return {
+      status: "WAITING_FOR_HUMAN", problemCode: "out-of-scope", reason: result.blockedReason ?? needsPerson ?? undefined,
+      ...frozen, ...totals(),
+    };
+  }
+  if (result.status === "DONE") {
+    const frozen = freezeCleanCandidate(workDir);
+    if (findings.length) opts.onSettledBlockingFindings?.(findings);
+    return { status: "READY_FOR_VERIFICATION", ...frozen, ...totals() };
+  }
+  const status = result.status === "PAUSED_AT_GATE" || result.status === "PAUSED_FOR_ANSWERS" ? "WAITING_FOR_HUMAN"
+    : result.status === "BUDGET_EXCEEDED" || result.status === "ENVIRONMENT_FAILURE" ? result.status : "BLOCKED";
+  return { status, reason: result.blockedReason, problemCode: result.problem?.code, ...totals() };
+}
