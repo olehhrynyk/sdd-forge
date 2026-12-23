@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { TRUTH_MAP, truthMapPointers } from "../goal/truth-map.ts";
 import { runCommand } from "../run-command.ts";
 import type { SddConfig } from "../types.ts";
 import {
@@ -50,7 +51,7 @@ export interface InitiativeWorktree {
 /** What describes the change: it becomes part of it. */
 export const REQUIREMENT_PATHS = ["inputs", ".sdd/tickets"];
 /** What steers the run: used, but left to the person to commit. */
-export const SETTING_PATHS = [".sdd/config.yaml", ".sdd/tools.yaml", ".sdd/constitution.md", ".sdd/glossary.md", ".sdd/skills.yaml", ".sdd/skills"];
+export const SETTING_PATHS = [".sdd/config.yaml", ".sdd/tools.yaml", ".sdd/constitution.md", TRUTH_MAP, ".sdd/glossary.md", ".sdd/skills.yaml", ".sdd/skills"];
 
 /** State of an initiative, its audit trail and its pull request: the Factory writes them and commits them in every round. */
 export const isFactoryRecord = (file: string): boolean => /^\.sdd\/(audit\/|prs\/|(initiatives\/[^/]+\/)?context\.yaml$)/.test(file);
@@ -467,7 +468,9 @@ export async function acquireInitiativeWorktree(opts: {
     // made via `factory resume --approve` on rootDir propagate into the resumed worktree.
     const rootSdd = path.join(opts.rootDir, ".sdd");
     const wtSdd = path.join(workDir, ".sdd");
-    for (const staticFile of ["config.yaml", "constitution.md", "glossary.md", "tools.yaml", "upstream.yaml"]) {
+    // Copying reads and writes through symlinks. This file must neither bring in nor change anything outside
+    for (const dir of [opts.rootDir, workDir]) if (fs.lstatSync(path.join(dir, TRUTH_MAP), { throwIfNoEntry: false })) truthMapPointers(dir);
+    for (const staticFile of ["config.yaml", "constitution.md", path.basename(TRUTH_MAP), "glossary.md", "tools.yaml", "upstream.yaml"]) {
       const src = path.join(rootSdd, staticFile);
       const dst = path.join(wtSdd, staticFile);
       if (fs.existsSync(src) && !fs.existsSync(dst)) {

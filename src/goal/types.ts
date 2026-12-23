@@ -181,6 +181,10 @@ export interface GoalExecutionPlan {
   spec_sha: string;
   verification_plan_sha: string;
   delivery_mode: GoalDeliveryMode;
+  /** The goal in the Architect's words, so a person sees what was misunderstood before they approve. */
+  intent_restatement?: string;
+  /** What the plan takes for granted and what nobody has answered yet. */
+  assumptions_and_unknowns?: string[];
   oss_proposals?: GoalOssProposal[];
   groups: GoalGroupSpec[];
 }
@@ -217,6 +221,8 @@ export interface PlanApprovalRecord {
   baseSha?: string | null;
   /** The approved verification plan itself, so a later edit of the file can be compared with it. */
   verificationPlanJson?: string | null;
+  /** Canonical JSON of what else was approved. For `gate_oss_adoption`: `approvedLockfileHashes`. */
+  bindingJson?: string | null;
   actor: string;
   notes: string | null;
   approvedAt: string;

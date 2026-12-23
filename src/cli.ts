@@ -271,7 +271,7 @@ Usage:
   bun src/cli.ts goal init --id <id> [--title "<t>"] [--goal "<g>"] [--base <branch>] [--max-cost <usd>]
   bun src/cli.ts goal plan --id <id> --architect [--delivery <local|mode_b_pr>] [--provider <github|gitlab>] [--remote <name>] [--driver <id>] [--max-cost <usd>] [--json]
   bun src/cli.ts goal plan --id <id> --command "<argv>" [--pin <files>] [--test-ids <ids>] [--reporter-kind <kind>] [--reporter-out <file>]
-  bun src/cli.ts goal approve --id <id> [--gate <gate_plan|gate_oss_adoption|gate_group_oversize|gate_6_promote|gate_open_pr|outcome:<id>>] [--actor <name>] [--group <id>] [--allow-manifests <files>] [--ack-baseline-pass] [--allow-pin-update] [--note "<why>"]
+  bun src/cli.ts goal approve --id <id> [--gate <gate_plan|gate_oss_adoption|gate_group_oversize|gate_6_promote|gate_open_pr|outcome:<id>>] [--actor <name>] [--group <id>] [--allow-manifests <files>] [--allow-lockfile-hash <path>=<sha256>,...] [--ack-baseline-pass] [--allow-pin-update] [--note "<why>"]
   bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--delivery <local|mode_b_pr>] [--provider <github|gitlab>] [--remote <name>] [--no-proof-cache] [--json]
   bun src/cli.ts goal reopen <id> [--provider <github|gitlab>] [--remote <name>]
   bun src/cli.ts goal status --id <id> [--json]
@@ -873,6 +873,9 @@ async function main() {
     }
     const chosen = readGoalFlags(flags);
     const on = readGoalSwitches(flags);
+    if (chosen.allowLockfileHashes && !(subcommand === "approve" && flags.gate === OSS_GATE_ID)) {
+      throw new Error(`--allow-lockfile-hash is part of an approval: sdd goal approve --id ${goalId} --gate ${OSS_GATE_ID} --allow-lockfile-hash <path>=<sha256>`);
+    }
     const remote = typeof flags.remote === "string" ? flags.remote.trim() : undefined;
 
     if (subcommand === "init") {
@@ -1046,9 +1049,11 @@ async function main() {
           goalId,
           actor,
           allowedManifestFiles,
+          allowLockfileHashes: chosen.allowLockfileHashes,
           notes: typeof flags.note === "string" ? flags.note : undefined,
         });
         console.log(`Recorded SQLite OSS approval #${rec.id} for '${goalId}' plan=${rec.executionPlanSha.slice(0, 12)} by ${rec.actor}.`);
+        for (const [file, sha256] of Object.entries(chosen.allowLockfileHashes ?? {})) console.log(`  lockfile ${file}: only with SHA-256 ${sha256}`);
         return;
       }
       const rec = approveGoalGate({

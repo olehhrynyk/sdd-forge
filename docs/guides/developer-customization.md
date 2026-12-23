@@ -45,6 +45,7 @@ your-existing-repo/
 │   ├── config.yaml        # Stack selection, governance profile, domain packs, model policy
 │   ├── context.yaml       # Live state machine (stage, decisions, tasks, gates, checks)
 │   ├── constitution.md    # Non-negotiable engineering & security guardrails
+│   ├── truth-map.md       # Optional: authoritative screens, routes and data sources (for `sdd goal`)
 │   ├── glossary.md        # Canonical domain terms (prevents naming drift)
 │   └── tools.yaml         # Logical capabilities -> CLI / MCP bindings
 └── (your existing src/, sql/, dbt/, tests/, etc.)

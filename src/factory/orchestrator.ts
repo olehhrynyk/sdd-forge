@@ -58,6 +58,7 @@ import { keepDecisions, keepOtherInitiatives } from "./decision-guard.ts";
 import { withoutLocalPaths } from "./local-paths.ts";
 import { shorterThanPreset, timeLimits } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
+import { LOCKFILES } from "./lockfiles.ts";
 import { noteIncident, recordIncident, recordRunProblems, sanitizeIncidentSample } from "./incidents.ts";
 import { agentProblem, knownStage, notInstalled, type ProblemCode, RunError, scopeProblem, type Stage, stageOf } from "./problems.ts";
 import {
@@ -151,6 +152,8 @@ export interface CoordinatorManagedOptions {
   goalRunId: string;
   /** Inline goal contract delivered to planning/discovery/spec/implementation workers (Finding #9). */
   goalContext?: { label: string; content: string };
+  /** Files of the worktree that every worker is pointed to besides its own. The caller has checked where they lead. */
+  contextPointers?: string[];
   /** Group scope survives task output discovery and applies to every repair. */
   approvedOutputPaths?: string[];
   requireApprovedOutputPaths?: boolean;
@@ -203,11 +206,6 @@ type DependencyGuard = NonNullable<CoordinatorManagedOptions["dependencyGuard"]>
 type Proposal = NonNullable<DependencyGuard["approvedProposals"]>[number];
 const REQUIREMENTS = /(?:^|\/)(?:requirements(?:-[^/]*)?\.txt|requirements\/(?:[^/]+\/)*[^/]+\.txt)$/i;
 const OTHER_MANIFEST = /^(?:pyproject\.toml|Cargo\.toml|go\.mod|Gemfile|Pipfile|setup\.py)$/i;
-const LOCKFILES = new Map([
-  ...["package-lock.json", "npm-shrinkwrap.json", "bun.lock", "bun.lockb", "yarn.lock", "pnpm-lock.yaml"].map((name) => [name, "npm"] as const),
-  ["poetry.lock", "pip"], ["uv.lock", "pip"], ["pipfile.lock", "pip"],
-  ["cargo.lock", "cargo"], ["go.sum", "go"], ["gemfile.lock", "gem"],
-]);
 
 function dependencyObject(value: unknown, section: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`Invalid ${section} object.`);
@@ -1105,7 +1103,14 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
   const effectiveSandbox: SandboxConfig | undefined = options.sandbox ?? initialProject.config.factory?.sandbox;
   let workingStage: Stage | undefined;
+  /** The outermost layer, so a saved answer is looked up with the same pointers it was given for. */
   const wrapDriver = (raw: WorkerDriver): WorkerDriver => {
+    const inner = withReplay(raw);
+    const shared = managed?.contextPointers ?? [];
+    if (shared.length === 0) return inner;
+    return { id: inner.id, dispatch: (brief) => inner.dispatch({ ...brief, pointers: [...new Set([...brief.pointers, ...shared])] }) };
+  };
+  const withReplay = (raw: WorkerDriver): WorkerDriver => {
     const full = withinSpendLimit(withChosenModel(raw, withDecisionsKept(limitDriver(raw))));
     if (!managed?.replayReadonly) return full;
     return {
@@ -4608,7 +4613,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               .map(({ cycle, approach, rejection_reason }) => ({ cycle, approach, rejection_reason }));
             // Shared-root-cause escape hatch: union reviewer-cited evidence paths into WAVE_FIX outputPaths
             // (excluding immutable governance files) so cross-task fixes do not hit an output_paths catch-22.
-            const immutableGov = new Set([".sdd/config.yaml", ".sdd/constitution.md"]);
+            const immutableGov = new Set([".sdd/config.yaml", ".sdd/constitution.md", ".sdd/truth-map.md"]);
             const citedFiles = extractTargetAndPreservedScope(
               reloaded,
               waveBlocking.map((b) => ({ evidence: b.evidence, description: b.description })),

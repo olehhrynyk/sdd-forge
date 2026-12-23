@@ -96,6 +96,7 @@ const initGoal = () => initGoalScaffold(dir, { id: GOAL, title: "Return 42", goa
 
 describe("Version 4 of the goal's database", () => {
   const ADDED: Array<{ version: number; columns: Record<string, string[]>; tables: string[] }> = [
+    { version: 5, columns: { plan_approvals: ["binding_json"] }, tables: [] },
     { version: 4, columns: { goal_runs: ["superseded_pr_ids_json"], goal_groups: ["artifact_digests_json"] }, tables: ["provisional_findings"] },
     {
       version: 3,
@@ -148,7 +149,7 @@ describe("Version 4 of the goal's database", () => {
 
       for (let time = 0; time < 2; time++) {
         openStore();
-        expect([GOAL_DB_VERSION, versionOf()]).toEqual([4, 4]);
+        expect([GOAL_DB_VERSION, versionOf()]).toEqual([5, 5]);
         expect(columnsOf("provisional_findings")).toEqual(["run_id", "plan_revision", "group_id", "initiative_id", "file_path", "category", "summary", "fingerprint", "created_at"]);
         expect(columnsOf("goal_groups")).toContain("artifact_digests_json");
         expect(store.getRun(GOAL)).toMatchObject({ candidateSha: "cand", spentUsd: 2.5, supersededPrIdsJson: null });

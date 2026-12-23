@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { resolveWorktreesDir } from "../factory/concurrency.ts";
+import { readLockfileHashes } from "../factory/lockfiles.ts";
 import { needsChange, RunError, type ProblemCode } from "../factory/problems.ts";
 import { ResourceGovernor } from "../factory/resource-governor.ts";
 import { matchesAllowedOutputPath } from "../factory/scope-guard.ts";
@@ -350,6 +351,17 @@ function approvedManifestFiles(notes: string | null): string[] | undefined {
   }
 }
 
+/** The lockfiles whose exact content the person approved. Undefined: none, as in every approval from before version 5. */
+function approvedLockfileHashesOf({ bindingJson }: PlanApprovalRecord): Record<string, string> | undefined {
+  if (!bindingJson) return undefined;
+  try {
+    const hashes = (JSON.parse(bindingJson) as { approvedLockfileHashes?: Record<string, string> } | null)?.approvedLockfileHashes;
+    return hashes && readLockfileHashes(Object.entries(hashes));
+  } catch (err) {
+    throw new RunError("environment", `The approval of ${OSS_GATE_ID} in the goal's database cannot be read: ${messageOf(err)}`);
+  }
+}
+
 /** What the edits of a planned goal may do to manifests and lockfiles: exactly the approved packages, or without an approval nothing. */
 function dependencyGuardFor(proposals: GoalOssProposal[], approval: PlanApprovalRecord | null): NonNullable<DirectFixEngineOptions["dependencyGuard"]> {
   if (!approval) return { allowDependencyChanges: false, approvedProposals: [] };
@@ -357,6 +369,7 @@ function dependencyGuardFor(proposals: GoalOssProposal[], approval: PlanApproval
     allowDependencyChanges: false,
     approvedProposals: proposals.map(({ package: packageName, version, ecosystem }) => ({ packageName, version, ecosystem })),
     allowedManifestFiles: approvedManifestFiles(approval.notes),
+    approvedLockfileHashes: approvedLockfileHashesOf(approval),
   };
 }
 
@@ -1706,16 +1719,31 @@ export function getGoalStatus(rootDir: string, goalId: string): {
 
 /**
  * Records an authoritative SQLite human approval for `gate_oss_adoption` bound to exact
- * `(runId, planRevision, specSha, verificationPlanSha, executionPlanSha)` and explicit manifest files.
+ * `(runId, planRevision, specSha, verificationPlanSha, executionPlanSha)` and explicit manifest files. The newest approval
+ * replaces the ones before it, with its files and hashes.
  */
 export function approveGoalOssAdoption(opts: {
   rootDir: string;
   goalId: string;
   actor: string;
   allowedManifestFiles?: string[];
+  /**
+   * SHA-256 of lockfiles the person reviewed, by their path from the top of the repository. For those that cannot be read
+   * entry by entry (`bun.lock`, `uv.lock`, ...). It does not extend `allowedManifestFiles`: when that is given, it has to name
+   * these files too.
+   */
+  allowLockfileHashes?: Record<string, string>;
   notes?: string;
 }): PlanApprovalRecord {
   const rootDir = path.resolve(opts.rootDir);
+  const approvedLockfileHashes = readLockfileHashes(Object.entries(opts.allowLockfileHashes ?? {}));
+  const lockfiles = Object.keys(approvedLockfileHashes);
+  if (opts.allowedManifestFiles?.length) {
+    const unlisted = lockfiles.filter((file) => !opts.allowedManifestFiles!.includes(file));
+    if (unlisted.length > 0) {
+      throw new RunError("settings", `--allow-manifests limits the changes to the files it names, and ${unlisted.map((f) => `'${f}'`).join(", ")} of --allow-lockfile-hash is not one of them. Add it there, or leave out --allow-manifests.`);
+    }
+  }
   const project = loadProject(rootDir);
   const store = new GoalStore(rootDir, project.config.project.id, opts.goalId);
   const lock = store.acquireOwnerLock();
@@ -1747,6 +1775,7 @@ export function approveGoalOssAdoption(opts: {
       specSha: bundle.specSha,
       verificationPlanSha: bundle.verificationPlanSha,
       executionPlanSha: loadedPlan.executionPlanSha,
+      bindingJson: lockfiles.length > 0 ? canonicalJson({ approvedLockfileHashes }) : null,
       actor: opts.actor,
       notes: notesPayload,
     });

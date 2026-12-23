@@ -30,7 +30,7 @@ import type {
 } from "./types.ts";
 
 /** Kept in `PRAGMA user_version`. */
-export const GOAL_DB_VERSION = 4;
+export const GOAL_DB_VERSION = 5;
 /** The group of everything a goal without an execution plan does. */
 export const DEFAULT_GROUP_ID = "default";
 export const PLAN_GATE_ID = "gate_plan";
@@ -233,6 +233,7 @@ export class GoalStore {
         if (from < 2) this.upgradeToVersion2();
         if (from < 3) this.upgradeToVersion3();
         if (from < 4) this.upgradeToVersion4();
+        if (from < 5) this.addColumns("plan_approvals", { binding_json: "TEXT" });
         this.db.exec(`PRAGMA user_version = ${GOAL_DB_VERSION};`);
       })
       .immediate();
@@ -1386,6 +1387,7 @@ export class GoalStore {
       ...input,
       baseSha: input.baseSha ?? this.runColumn(input.runId, "base_sha"),
       verificationPlanJson: input.verificationPlanJson ?? null,
+      bindingJson: canonicalBinding(input.bindingJson),
       notes: input.notes ?? null,
       approvedAt: this.now().toISOString(),
     };
@@ -1393,8 +1395,8 @@ export class GoalStore {
       .query(`
         INSERT INTO plan_approvals (
           goal_id, run_id, gate_id, plan_revision, spec_sha, verification_plan_sha,
-          execution_plan_sha, base_sha, verification_plan_json, actor, notes, approved_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          execution_plan_sha, base_sha, verification_plan_json, binding_json, actor, notes, approved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         record.goalId,
@@ -1406,6 +1408,7 @@ export class GoalStore {
         record.executionPlanSha,
         record.baseSha,
         record.verificationPlanJson,
+        record.bindingJson,
         record.actor,
         record.notes,
         record.approvedAt,
@@ -1500,6 +1503,7 @@ export class GoalStore {
       executionPlanSha: String(row.execution_plan_sha),
       baseSha: textOrNull(row.base_sha),
       verificationPlanJson: textOrNull(row.verification_plan_json),
+      bindingJson: textOrNull(row.binding_json),
       actor: String(row.actor),
       notes: textOrNull(row.notes),
       approvedAt: String(row.approved_at),

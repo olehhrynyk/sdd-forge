@@ -196,6 +196,7 @@ To avoid overfitting on one-off accidents or bloating skills without measurable 
    - Opt-in `--live` lets real agents do up to 3 tasks (`evals/ab-fixtures/<skill>.json`), once with each version of the skill. Fixed phrases check the answers first, then a judge from another vendor compares them twice, with each answer first once. If its verdict changes with the order, it counts as `INCONCLUSIVE`. Advisory only — never auto-adopts or deletes skills.
      - **The comparison is blind.** Agents answer in an empty folder without write access. In the repository they would find the installed skill, whichever version they were given.
      - **It costs money:** about $1.50 for 3 tasks with the default models. The estimate, the limit (`--max-cost`) and the records are the same as for the [other `evolve` commands](costs-and-limits.md#evolve), and so are `--model`, `--effort` and `--timeout`.
+     - **Tasks must not sound like a test.** A task that says `A/B test`, `benchmark`, `eval`, `score this` or `candidate skill` gives a warning, with and without `--live`.
      - **Finished tasks are kept** in `.sdd/cache/ab/` and not paid for again. An agent that fails, for example without a login, ends the run with exit code 1 and never counts against the skill.
    ```bash
    # Free offline regression check ($0.00)

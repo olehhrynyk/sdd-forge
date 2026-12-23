@@ -1,3 +1,4 @@
+import { readLockfileHashes } from "./factory/lockfiles.ts";
 import type { GoalDeliveryMode } from "./goal/types.ts";
 
 /**
@@ -60,7 +61,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
       "id", "root", "title", "goal", "base", "driver", "implementer-driver", "reviewer-driver",
       "verifier-driver", "model", "effort", "preset", "max-cost", "max-cost-usd", "max-base-refreshes",
       "gate", "actor", "note", "command", "pin", "reporter-kind", "reporter-out", "test-ids",
-      "delivery", "provider", "remote", "group", "allow-manifests",
+      "delivery", "provider", "remote", "group", "allow-manifests", "allow-lockfile-hash",
     ],
     toggle: [...GOAL_SWITCHES],
   },
@@ -73,7 +74,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
 /** Every flag read by `src/cli.ts` (kept complete by tests/cli-flags.test.ts). */
 export const ALL_FLAGS = new Set<string>([
   "ablate", "ack-baseline-pass", "actor", "all", "all-pending", "all-skills", "allow-actions", "allow-guardrail-edit",
-  "allow-manifests", "allow-pin-update", "allow-same-vendor-review", "allow-unknown",
+  "allow-lockfile-hash", "allow-manifests", "allow-pin-update", "allow-same-vendor-review", "allow-unknown",
   "answerer-driver", "answers-json", "apply", "approve", "architect", "auto-approve", "autonomous", "base", "cache-dir",
   "catalog", "check", "command", "context-graph", "continue", "contract", "control", "critique", "dag", "dag-out", "days", "db", "delivery", "domain", "done",
   "driver", "dry-run", "effort", "emit-constraints", "emit-plan", "engine", "export", "factory", "factory-runner", "file",
@@ -125,9 +126,22 @@ export interface GoalFlagValues {
   deliveryProvider?: (typeof PROVIDERS)[number];
   maxBaseRefreshes?: number;
   maxCostUsd?: number;
+  /** SHA-256 by the path of the lockfile. */
+  allowLockfileHashes?: Record<string, string>;
 }
 
-/** The values of `sdd goal` flags that decide where the work goes and what it may cost, with one message per wrong one. */
+/** `<path>=<sha256>`, separated by commas. */
+function parseLockfileHashes(raw: string): Record<string, string> {
+  return readLockfileHashes(
+    raw.split(",").map((entry) => {
+      const at = entry.lastIndexOf("=");
+      if (at === -1) throw new Error("Expected: <path>=<sha256>, for example bun.lock=<64 hexadecimal digits>, with commas between several.");
+      return [entry.slice(0, at), entry.slice(at + 1)] as const;
+    }),
+  );
+}
+
+/** The values of `sdd goal` flags that decide where the work goes and what it may cost or change, with one message per wrong one. */
 function parseGoalFlags(flags: Record<string, string | boolean>): { values: GoalFlagValues; problems: string[] } {
   const problems: string[] = [];
   const read = <T>(flag: string, expected: string, parse: (raw: string) => T | undefined): T | undefined => {
@@ -138,6 +152,13 @@ function parseGoalFlags(flags: Record<string, string | boolean>): { values: Goal
     return value;
   };
   const usd = (raw: string) => (/^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : undefined);
+  const hashes = flags["allow-lockfile-hash"];
+  let allowLockfileHashes: Record<string, string> | undefined;
+  try {
+    if (typeof hashes === "string") allowLockfileHashes = parseLockfileHashes(hashes);
+  } catch (err) {
+    problems.push(`Invalid --allow-lockfile-hash '${hashes}'. ${err instanceof Error ? err.message : String(err)}`);
+  }
   const maxCost = read("max-cost", "a number of US dollars, for example 5.0", usd);
   const maxCostUsd = read("max-cost-usd", "a number of US dollars, for example 5.0", usd);
   return {
@@ -146,6 +167,7 @@ function parseGoalFlags(flags: Record<string, string | boolean>): { values: Goal
       deliveryProvider: read("provider", PROVIDERS.join(" | "), (raw) => PROVIDERS.find((p) => p === raw)),
       maxBaseRefreshes: read("max-base-refreshes", "a whole number, 0 or more", (raw) => (/^\d{1,4}$/.test(raw) ? Number(raw) : undefined)),
       maxCostUsd: maxCost ?? maxCostUsd,
+      allowLockfileHashes,
     },
     problems,
   };

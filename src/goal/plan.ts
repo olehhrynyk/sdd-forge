@@ -147,6 +147,9 @@ export function validateExecutionPlan(raw: unknown, spec: GoalSpec, specSha: str
   const missing = [...outcomeIds].filter((id) => !covered.has(id));
   if (missing.length > 0) refuse(`no group covers outcome ${missing.map((id) => `'${id}'`).join(", ")}.`);
 
+  const given = (value: unknown): boolean => value !== undefined && value !== null;
+  const intent = given(obj.intent_restatement) ? text(obj.intent_restatement, "intent_restatement") : undefined;
+  const assumptions = list(obj.assumptions_and_unknowns, "assumptions_and_unknowns").map((a) => text(a, "an entry of assumptions_and_unknowns"));
   const proposals = list(obj.oss_proposals, "oss_proposals").map(validateOssProposal);
   return {
     schema_version: 1,
@@ -154,6 +157,8 @@ export function validateExecutionPlan(raw: unknown, spec: GoalSpec, specSha: str
     spec_sha: specSha,
     verification_plan_sha: verificationPlanSha,
     delivery_mode: deliveryMode,
+    ...(intent !== undefined ? { intent_restatement: intent } : {}),
+    ...(assumptions.length > 0 ? { assumptions_and_unknowns: assumptions } : {}),
     ...(proposals.length > 0 ? { oss_proposals: proposals } : {}),
     groups,
   };

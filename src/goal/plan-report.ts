@@ -52,12 +52,18 @@ const usd = (n: number): string => `$${n.toFixed(2)}`;
 /** A model wrote these texts. Control characters could hide a part of a command on a terminal. */
 const visible = (text: string): string => text.replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁠-⁩﻿]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
+/** The same for prose, where a line break is nothing suspicious. It must not start a line that looks like one of ours. */
+const oneLine = (text: string): string => visible(text.replace(/\s*\n\s*/g, " "));
+
 export function formatDraftedPlan(goalId: string, drafts: Pick<ArchitectDrafts, "executionPlan" | "verificationPlan" | "checkers" | "paths">, estimates: GroupCostEstimate[]): string {
   const { executionPlan, verificationPlan, checkers, paths } = drafts;
   const proposals = executionPlan.oss_proposals ?? [];
+  const { intent_restatement: intent, assumptions_and_unknowns: assumptions = [] } = executionPlan;
   const total = estimates.reduce((sum, e) => sum + e.planForUsd, 0);
   return [
     `Drafted plan for '${goalId}' (${executionPlan.groups.length} group(s), delivery=${executionPlan.delivery_mode}): ${paths.draftsDir}`,
+    ...(intent ? ["", "Intent restatement:", `  ${oneLine(intent)}`] : []),
+    ...(assumptions.length > 0 ? ["", "Assumptions & unknowns:", ...assumptions.map((a) => `  - ${oneLine(a)}`)] : []),
     "",
     "Groups:",
     ...executionPlan.groups.flatMap((g) => {
