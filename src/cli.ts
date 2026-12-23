@@ -83,6 +83,9 @@ import {
   runDataProductFuzz,
 } from "./factory/operations.ts";
 import { runFactory } from "./factory/orchestrator.ts";
+import { approveGoalGate, getGoalStatus, runGoal } from "./goal/coordinator.ts";
+import { initGoalScaffold, loadGoalBundle, pinCheckerBlobs, saveVerificationPlan } from "./goal/spec.ts";
+import { parseCommandArgs } from "./tools-runner.ts";
 import { buildFactoryRetro, emitPostmortemConstraints, skipUnchangedRun } from "./factory/reliability.ts";
 import { INITIATIVE_ENV, refuseAgent } from "./factory/decision-guard.ts";
 import { renderProblemSummary, summarizeProblems } from "./factory/problem-summary.ts";
@@ -820,6 +823,139 @@ async function main() {
 
   if (command === "help" || flags.help || flags.h) {
     printHelp();
+    return;
+  }
+
+  if (command === "goal") {
+    const goalId = typeof flags.id === "string" ? flags.id.trim() : positionals[2]?.trim() ?? "";
+    if (!subcommand || !["init", "plan", "run", "resume", "status", "approve"].includes(subcommand)) {
+      console.error("Usage: sdd goal <init|plan|run|resume|status|approve> --id <goal-id> [options]");
+      process.exit(1);
+    }
+    if (!goalId) {
+      console.error(`Missing goal id: pass --id <goal-id> for 'sdd goal ${subcommand}'.`);
+      process.exit(1);
+    }
+
+    if (subcommand === "init") {
+      const title = typeof flags.title === "string" ? flags.title : goalId;
+      const goalText = typeof flags.goal === "string" ? flags.goal : title;
+      const maxCost = typeof flags["max-cost"] === "string"
+        ? Number(flags["max-cost"])
+        : typeof flags["max-cost-usd"] === "string"
+          ? Number(flags["max-cost-usd"])
+          : undefined;
+      const created = initGoalScaffold(rootDir, {
+        id: goalId,
+        title,
+        goal: goalText,
+        baseBranch: typeof flags.base === "string" ? flags.base : undefined,
+        maxCostUsd: maxCost !== undefined && Number.isFinite(maxCost) ? maxCost : undefined,
+      });
+      console.log(`Initialized goal '${goalId}': ${path.relative(rootDir, created.specPath)}`);
+      console.log(`Next: bind verification checks with 'sdd goal plan --id ${goalId} --command "<argv>"'`);
+      return;
+    }
+
+    if (subcommand === "plan") {
+      const bundle = loadGoalBundle(rootDir, goalId);
+      const rawCmd = typeof flags.command === "string" ? flags.command.trim() : "";
+      if (!rawCmd) {
+        console.error(`Pass --command "<cmd>" to bind verification checks for goal '${goalId}'.`);
+        process.exit(1);
+      }
+      const argv = parseCommandArgs(rawCmd);
+      const pinList = typeof flags.pin === "string" ? flags.pin.split(",").map((s) => s.trim()).filter(Boolean) : [];
+      const pinned = pinList.length > 0 ? pinCheckerBlobs(rootDir, pinList) : undefined;
+      const actor = typeof flags.actor === "string" ? flags.actor : (process.env.USER ?? "human");
+      const nowIso = new Date().toISOString();
+      const bindings = bundle.spec.expected_outcomes.map((o) => ({
+        outcome_id: o.id,
+        verification_kind: o.verification_kind,
+        ...(o.verification_kind !== "human_signoff" ? { argv } : {}),
+        ...(pinned ? { pinned_checkers: pinned } : {}),
+        ...(o.min_tests_executed !== undefined ? { min_tests_executed: o.min_tests_executed } : {}),
+        ...(o.metric ? { metric: o.metric } : {}),
+        ...(o.cacheable_by_tree !== undefined ? { cacheable_by_tree: o.cacheable_by_tree } : {}),
+        human_approved: true,
+        approved_by: actor,
+        approved_at: nowIso,
+      }));
+      const saved = saveVerificationPlan(rootDir, goalId, bindings);
+      console.log(`Saved pinned verification plan (${saved.verificationPlanSha.slice(0, 12)}): ${path.relative(rootDir, saved.verificationPlanPath)}`);
+      return;
+    }
+
+    if (subcommand === "status") {
+      const st = getGoalStatus(rootDir, goalId);
+      if (flags.json) {
+        console.log(JSON.stringify(st, null, 2));
+        return;
+      }
+      if (!st.run) {
+        console.log(`Goal '${goalId}': not started yet.`);
+        return;
+      }
+      console.log(`Goal '${goalId}' [${st.run.status}] run=${st.run.runId}`);
+      if (st.run.candidateSha) console.log(`  candidate: ${st.run.candidateSha.slice(0, 12)} (tree=${st.run.candidateTreeSha?.slice(0, 12) ?? "-"})`);
+      console.log(`  spend: $${st.run.spentUsd.toFixed(2)}${st.run.limitUsd !== null ? ` / $${st.run.limitUsd.toFixed(2)}` : ""} | repairs: ${st.run.repairsUsed}`);
+      if (st.run.problemDetail) console.log(`  note: ${st.run.problemDetail}`);
+      for (const p of st.proofs) {
+        console.log(`  outcome ${p.outcomeId}: ${p.verdict}${p.reusedFromCache ? " (cached tree)" : ""} — ${p.summary}`);
+      }
+      return;
+    }
+
+    if (subcommand === "approve") {
+      const gateId = typeof flags.gate === "string" ? flags.gate.trim() : "gate_6_promote";
+      const actor = typeof flags.actor === "string" && flags.actor.trim() ? flags.actor.trim() : (process.env.USER ?? "human");
+      const rec = approveGoalGate({
+        rootDir,
+        goalId,
+        gateId,
+        actor,
+        notes: typeof flags.note === "string" ? flags.note : undefined,
+      });
+      console.log(`Recorded SQLite approval #${rec.id} for '${goalId}' gate=${rec.gateId} candidate=${rec.candidateSha.slice(0, 12)} by ${rec.actor}.`);
+      return;
+    }
+
+    // run | resume
+    const roleDrivers: Record<string, FactoryDriverId> = {};
+    if (typeof flags["implementer-driver"] === "string") roleDrivers.implementer = flags["implementer-driver"] as FactoryDriverId;
+    if (typeof flags["reviewer-driver"] === "string") {
+      roleDrivers.code_reviewer = flags["reviewer-driver"] as FactoryDriverId;
+      roleDrivers.stage_reviewer = flags["reviewer-driver"] as FactoryDriverId;
+    }
+    if (typeof flags["verifier-driver"] === "string") roleDrivers.verifier = flags["verifier-driver"] as FactoryDriverId;
+
+    const maxCost = typeof flags["max-cost"] === "string"
+      ? Number(flags["max-cost"])
+      : typeof flags["max-cost-usd"] === "string"
+        ? Number(flags["max-cost-usd"])
+        : undefined;
+
+    const res = await runGoal({
+      rootDir,
+      goalId,
+      driverId: typeof flags.driver === "string" ? (flags.driver as FactoryDriverId) : undefined,
+      roleDrivers: Object.keys(roleDrivers).length > 0 ? roleDrivers : undefined,
+      preset: typeof flags.preset === "string" ? (flags.preset as FactoryPresetId) : undefined,
+      model: typeof flags.model === "string" ? parseRoleFlag("--model", flags.model) : undefined,
+      effort: typeof flags.effort === "string" ? parseRoleFlag("--effort", flags.effort) : undefined,
+      maxCostUsd: maxCost !== undefined && Number.isFinite(maxCost) ? maxCost : undefined,
+      allowSameVendorReview: Boolean(flags["allow-same-vendor-review"]),
+      noProofCache: Boolean(flags["no-proof-cache"]),
+      onEvent: (msg) => console.log(msg),
+    });
+
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`Goal '${goalId}' -> ${res.run.status} (candidate=${res.run.candidateSha?.slice(0, 12) ?? "-"}, spend=$${res.run.spentUsd.toFixed(2)})`);
+      if (res.run.problemDetail) console.log(`Detail: ${res.run.problemDetail}`);
+    }
+    if (!["VERIFIED", "HANDED_OFF"].includes(res.run.status)) process.exit(1);
     return;
   }
 
