@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { applyProjectPricing, MODEL_PRICING_PER_1M } from "../src/cost-tracker.ts";
 import { INCIDENTS_LEDGER_REL_PATH, recordIncident } from "../src/factory/incidents.ts";
 import { describeSettings, renderProblemSummary, summarizeProblems } from "../src/factory/problem-summary.ts";
 import type { Problem } from "../src/factory/problems.ts";
@@ -10,6 +11,7 @@ import { recordTrustOutcome } from "../src/factory/trust-ledger.ts";
 import { frameworkBuild, isOurBuild } from "../src/framework.ts";
 import { isKnownModel } from "../src/latest-models.ts";
 import { loadProject } from "../src/loader.ts";
+import { MODEL_ENV } from "../src/models.ts";
 import { onboardProject } from "../src/onboard.ts";
 import { runCommand } from "../src/run-command.ts";
 import { validateProjectSchemas } from "../src/typed-validator.ts";
@@ -78,7 +80,8 @@ describe("What went wrong", () => {
     recordTrustOutcome(dir, { initiative_id: "a", pr_id: "PR-1", commit_sha: "abc1234", outcome: "merged" });
     recordTrustOutcome(dir, { initiative_id: "a", pr_id: "PR-1", outcome: "merged" });
     expect(summary(dir)).toMatchObject({ runs: 2, merges: 1, mergesUndone: 0 });
-    recordTrustOutcome(dir, { initiative_id: "a", pr_id: "PR-1", outcome: "reverted" });
+    // As `sdd factory outcome --pr PR-1 --status reverted` does it, without the initiative
+    recordTrustOutcome(dir, { initiative_id: "default", pr_id: "PR-1", outcome: "reverted" });
     expect(summary(dir)).toMatchObject({ merges: 1, mergesUndone: 1 });
   });
 
@@ -146,6 +149,8 @@ describe("Settings", () => {
 });
 
 test("which tool and model each role uses, but not a name somebody gave their own model", () => {
+  // Not what this machine happens to have
+  for (const name of Object.values(MODEL_ENV).flat()) delete process.env[name!];
   const dir = onboarded();
   const project = loadProject(dir);
   project.config.model_policy = { model: "opus", effort: "high", roles: { verifier: { model: "acme-internal-llm", effort: "acme" }, implementer: { driver: "codex-cli", model: "gpt-6.3-astra" } } };
@@ -154,20 +159,34 @@ test("which tool and model each role uses, but not a name somebody gave their ow
   expect(agents[1].roles).toEqual(["implementer"]);
 
   // What really runs, with the environment of this machine
-  const before = process.env.SDD_CODEX_MODEL;
   try {
     project.config.model_policy.roles!.implementer.effort = "ultra";
     process.env.SDD_CODEX_MODEL = "gpt-6.2-sol";
     expect(summarizeProblems(dir, project).agents[1].with).toBe("codex-cli, gpt-6.2-sol, ultra effort");
     process.env.SDD_CODEX_MODEL = "gpt-acme";
     expect(summarizeProblems(dir, project).agents[1].with).toBe("codex-cli, a model of your own, ultra effort");
+    process.env.SDD_CODEX_MODEL = "gpt-5.4-mini"; // Older, but in our price list
+    expect(summarizeProblems(dir, project).agents[1].with).toBe("codex-cli, gpt-5.4-mini, ultra effort");
+    // A project can add its own model to that list
+    project.config.model_policy.pricing = { "acme-internal-llm": { input: 1, output: 1 } };
+    applyProjectPricing(project);
+    process.env.SDD_CODEX_MODEL = "acme-internal-llm";
+    expect(summarizeProblems(dir, project).agents[1].with).toBe("codex-cli, a model of your own, ultra effort");
   } finally {
-    if (before === undefined) delete process.env.SDD_CODEX_MODEL;
-    else process.env.SDD_CODEX_MODEL = before;
+    delete process.env.SDD_CODEX_MODEL;
+    delete MODEL_PRICING_PER_1M["acme-internal-llm"];
   }
+  const only = (driver: string, model: string) => {
+    project.config.model_policy = { model, effort: "low" };
+    project.config.factory!.driver = driver as never;
+    return summarizeProblems(dir, project).agents.map((a) => a.with);
+  };
+  expect(only("in-session", "opus")).toEqual(["in-session"]); // Runs no model
+  expect(only("antigravity-cli", "gemini-4-neon-high")).toEqual(["antigravity-cli, gemini-4-neon-high"]);
+  expect(only("openhands", "opus")).toEqual(["openhands, opus"]);
 
   for (const name of ["opus", "claude-opus-5-5", "latest:sol", "gpt-6.2-sol", "gemini-4-neon-high", "gemini-helium-high", "claude-opus-5-5-20261201", "tool-default"]) expect({ name, known: isKnownModel(name) }).toEqual({ name, known: true });
-  for (const name of ["acme", "claude-acme", "gpt-acme-5", "anthropic/claude-opus-5-5", "my-claude-opus-5-5", "opus for Ann", "latest:acme", "", "gpt-6.3-astra-555-123-4567", "claude-opus-5-5-19800101", "claude-5551234567-opus", "gemini-4-neon-acme", "gpt-5551234567-sol"]) expect({ name, known: isKnownModel(name) }).toEqual({ name, known: false });
+  for (const name of ["acme", "claude-acme", "gpt-acme-5", "anthropic/claude-opus-5-5", "my-claude-opus-5-5", "opus for Ann", "latest:acme", "", "gpt-6.3-astra-555-123-4567", "claude-opus-5-5-19800101", "claude-5551234567-opus", "gemini-4-neon-acme", "gpt-5551234567-sol", "gpt-6.3-carbon", "claude-sol-5"]) expect({ name, known: isKnownModel(name) }).toEqual({ name, known: false });
 });
 
 describe("Nothing about the project gets in", () => {
@@ -193,7 +212,7 @@ describe("Nothing about the project gets in", () => {
     const settings = describeSettings(config);
     expect(settings.length).toBeGreaterThan(40);
     expect(settings.filter((s) => MARK.test(`${s.name} ${s.value}`))).toEqual([]);
-    expect(describeSettings({ factory: { budgets: { max_tokens: 5551234567, max_cost_usd: 1.5551234567 } } } as never)).toHaveLength(1);
+    expect(describeSettings({ factory: { max_fix_cycles: 5551234, budgets: { max_tokens: 5551234567, max_cost_usd: 1.5551234567 } } } as never)).toHaveLength(1);
     // A wrong value where a choice belongs is free text as well
     expect(describeSettings({ governance: { profile: "acme" }, factory: { max_fix_cycles: "acme", vcs: { provider: "acme" }, runner: ["local", "acme"] } } as never)).toEqual([{ name: "domain_packs", value: "none" }]);
   });
@@ -222,7 +241,7 @@ describe("Nothing about the project gets in", () => {
 
     const s = summary(dir);
     expect(s).toMatchObject({ runs: 1, merges: 1, problems: [{ code: "busy", count: 2, stages: [], last: expect.stringMatching(/^\d{4}-\d\d-\d\dT[\d:.]+Z$/) }] });
-    expect(s.contracts).toMatchObject({ contracts: [{ version: "of an unknown version", count: 1 }], tables: 1, columns: 1, rules: [{ type: "other", count: 1 }, { type: "sql", count: 1 }] });
+    expect(s.contracts).toMatchObject({ contracts: [{ standard: "a standard or version we do not know", count: 1 }], tables: 1, columns: 1, rules: [{ type: "other", count: 1 }, { type: "sql", count: 1 }] });
     const text = renderProblemSummary(s);
     expect(text).toContain("1 table, 1 column, 2 quality rules (other 1, sql 1)");
     expect(text.split("\n").filter((l) => MARK.test(l))).toEqual([]);
@@ -233,7 +252,7 @@ describe("Nothing about the project gets in", () => {
 test("an ODPS version without quotes, and a version a company gave its own copy", () => {
   const dir = onboarded(["data-engineering", "open-data-product"]);
   fs.writeFileSync(path.join(dir, "odps.yaml"), 'schema: "https://opendataproducts.org/v4.0/schema/odps.yaml"\nversion: 4.0\nproduct:\n  details:\n    en:\n      name: Orders\n      productID: orders\n      visibility: private\n      status: draft\n      type: dataset\n');
-  expect(summary(dir).contracts?.product).toBe("ODPS (ODPI) 4");
+  expect(summary(dir).contracts?.product).toBe("ODPI ODPS 4.0");
 
   const own = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-summary-own-"));
   temp.push(own);
@@ -242,7 +261,7 @@ test("an ODPS version without quotes, and a version a company gave its own copy"
   const res = runCommand([process.execPath, path.join(own, "src/cli.ts"), "factory", "problems", "--root", starter()]);
   expect(res.stdout.toString()).toStartWith("SDD Forge of your own\n");
   expect(isOurBuild("0.1.0 (bc4419e)")).toBe(true);
-  for (const other of ["0.1.0-acme.1", "0.1.0 (acme)", "5551234567.0.0", "0.1.0 (bc4419e) acme"]) expect({ other, ours: isOurBuild(other) }).toEqual({ other, ours: false });
+  for (const other of ["212.555.0123", "2026.12.23", ["0.0.9"], "0.1.0-acme.1", "0.1.0 (acme)", "5551234567.0.0", "0.1.0 (bc4419e) acme"]) expect({ other, ours: isOurBuild(other) }).toEqual({ other, ours: false });
 }, 30_000);
 
 test("an error of the command names nothing either", () => {
@@ -274,5 +293,5 @@ test("the command prints it, and says what is wrong with --days", () => {
   };
   expect(run()).toMatchObject({ exitCode: 0, text: expect.stringContaining("1  agent-timeout  in specification 1") });
   expect(run("--days", "90").text).toContain("Last 90 days");
-  for (const wrong of ["0", "x", "1.5"]) expect(run("--days", wrong)).toMatchObject({ exitCode: 1, text: expect.stringContaining("--days needs a whole number") });
+  for (const wrong of [["--days", "0"], ["--days", "x"], ["--days", "1.5"], ["--days"], ["--days="]]) expect(run(...wrong)).toMatchObject({ exitCode: 1, text: expect.stringContaining("--days needs a whole number") });
 }, 30_000);

@@ -1,10 +1,13 @@
 import path from "node:path";
 import configSchema from "../../schemas/config.schema.json";
+import { isListedModel } from "../cost-tracker.ts";
 import { asObject, entriesOf, type Obj, readTables } from "../data-product/contract.ts";
+import { isProduct } from "../data-product/check.ts";
 import { PRODUCT_FILE, readProjectProduct } from "../data-product/project.ts";
+import { recognise } from "../data-product/standards.ts";
 import { frameworkBuild, isOurBuild } from "../framework.ts";
 import { isKnownModel } from "../latest-models.ts";
-import { FACTORY_ROLES, isKnownEffort, resolveRoleDriver, resolveRoleModel } from "../models.ts";
+import { effortToTell, FACTORY_ROLES, resolveRoleDriver, resolveRoleModel } from "../models.ts";
 import { DOMAIN_PACKS } from "../onboard.ts";
 import type { FactoryDriverId, LoadedProject } from "../types.ts";
 import { INCIDENTS_LEDGER_REL_PATH, readIncidents } from "./incidents.ts";
@@ -44,7 +47,7 @@ export interface ProblemCount {
 
 interface ContractCounts {
   product: string;
-  contracts: { version: string; count: number }[];
+  contracts: { standard: string; count: number }[];
   tables: number;
   columns: number;
   rules: { type: string; count: number }[];
@@ -98,8 +101,10 @@ function describeAgents(project: LoadedProject): ProblemSummary["agents"] {
   const byTool = Map.groupBy(FACTORY_ROLES, (role) => {
     const driver = resolveRoleDriver(project, role, main);
     const { asked, effort } = resolveRoleModel(project, role, driver);
-    const own = [isKnownModel(asked) ? asked : "a model of your own", isKnownEffort(effort) ? `${effort} effort` : "an effort of your own"];
-    return [isOneOf(driver, factorySchema.driver) ? driver : "a tool of your own", ...(driver === "mock" ? [] : own)].join(", ");
+    const model = isKnownModel(asked) || isListedModel(asked) ? asked : "a model of your own";
+    // These two run no model
+    const own = driver === "mock" || driver === "in-session" ? [] : [model, effortToTell(driver, asked, effort)].filter((v) => v !== undefined);
+    return [isOneOf(driver, factorySchema.driver) ? driver : "a tool of your own", ...own].join(", ");
   });
   return [...byTool].map(([tool, roles]) => ({ with: tool, roles: [...roles] }));
 }
@@ -110,6 +115,8 @@ interface Schema {
   type?: string | string[];
   enum?: unknown[];
   default?: unknown;
+  minimum?: number;
+  maximum?: number;
   properties?: Record<string, Schema>;
   items?: Schema;
   oneOf?: Schema[];
@@ -122,8 +129,10 @@ function safeValue(value: unknown, schema: Schema): string | undefined {
   if (schema.enum) return isOneOf(value, schema) ? String(value) : undefined;
   if (schema.oneOf) return schema.oneOf.map((s) => safeValue(value, s)).find((v) => v !== undefined);
   if (schema.type === "boolean" && typeof value === "boolean") return value ? "yes" : "no";
-  // No setting needs more digits. A phone number does
-  if ((schema.type === "integer" || schema.type === "number") && typeof value === "number") return Math.abs(value) < 1e9 && String(value).length <= 10 ? String(value) : undefined;
+  if ((schema.type === "integer" || schema.type === "number") && typeof value === "number") {
+    // No setting needs more digits. A phone number does
+    return value >= (schema.minimum ?? 0) && value <= (schema.maximum ?? 999_999_999) && String(value).length <= 10 ? String(value) : undefined;
+  }
   if (schema.type === "array" && schema.items && Array.isArray(value) && value.length > 0) {
     const values = value.map((v) => safeValue(v, schema.items!));
     return values.every((v) => v !== undefined) ? values.join(", ") : undefined;
@@ -180,10 +189,12 @@ export function describeSettings(config: LoadedProject["config"]): ProblemSummar
 
 // --- Contracts --------------------------------------------------------------------------------
 
-const STANDARDS: Record<string, string> = { "odps-bitol": "ODPS (Bitol)", "odps-odpi": "ODPS (ODPI)" };
 const RULE_TYPES = ["library", "sql", "text", "custom"];
-// `4.0` without quotes is the number 4
-const versionOf = (value: unknown): string => /^v?(\d{1,2}(?:\.\d{1,2}){0,2})$/.exec(String(value))?.[1] ?? "of an unknown version";
+/** Such as `ODCS v3.1.0`, for the versions we have a schema of. */
+function standardOf(doc: unknown): string {
+  const found = recognise(doc);
+  return found?.validator ? found.label : "a standard or version we do not know";
+}
 
 function countContracts(rootDir: string): ContractCounts | undefined {
   const found = readProjectProduct(path.join(rootDir, PRODUCT_FILE));
@@ -193,8 +204,8 @@ function countContracts(rootDir: string): ContractCounts | undefined {
   const holders = [...tables, ...tables.flatMap((t) => t.columns)];
   const rules = holders.flatMap(({ raw }) => entriesOf(raw.quality).map((q) => String(q.raw.type ?? "library")));
   return {
-    product: `${STANDARDS[found.product.standard] ?? "ODPS"} ${versionOf(found.product.specVersion)}`,
-    contracts: count(found.contracts, ({ doc }) => versionOf(doc.apiVersion)).map(({ key, count: n }) => ({ version: key, count: n })),
+    product: standardOf(found.check.documents.find((d) => isProduct(d) && !d.foreign)?.doc),
+    contracts: count(found.contracts, ({ doc }) => standardOf(doc)).map(({ key, count: n }) => ({ standard: key, count: n })),
     tables: tables.length,
     columns: tables.reduce((sum, t) => sum + t.columns.length, 0),
     rules: count(rules, (type) => (RULE_TYPES.includes(type) ? type : "other")).map(({ key, count: n }) => ({ type: key, count: n })),
@@ -231,7 +242,7 @@ export function renderProblemSummary(s: ProblemSummary): string {
   if (s.contracts) {
     const { product, contracts, tables, columns, rules } = s.contracts;
     const all = rules.reduce((sum, r) => sum + r.count, 0);
-    lines.push("", "Contracts:", `  1 product, ${product}`, ...contracts.map((c) => `  ${plural(c.count, "contract")}, ODCS ${c.version}`), `  ${plural(tables, "table")}, ${plural(columns, "column")}, ${plural(all, "quality rule")}${all > 0 ? ` (${rules.map((r) => `${r.type} ${r.count}`).join(", ")})` : ""}`);
+    lines.push("", "Contracts:", `  1 product, ${product}`, ...contracts.map((c) => `  ${plural(c.count, "contract")}, ${c.standard}`), `  ${plural(tables, "table")}, ${plural(columns, "column")}, ${plural(all, "quality rule")}${all > 0 ? ` (${rules.map((r) => `${r.type} ${r.count}`).join(", ")})` : ""}`);
   }
   lines.push("", "Nothing was sent anywhere. Names, paths, commands and other free text are left out. Read it before you pass it on.");
   return lines.join("\n");

@@ -309,7 +309,7 @@ export function readIncidents(
         subsystem: String(parsed.subsystem ?? "general"),
         sample: sanitizeIncidentSample(String(parsed.sample ?? ""), 140),
         ...readProblem(parsed.code, parsed.stage),
-        ...(isOurBuild(String(parsed.version)) ? { version: parsed.version } : {}),
+        ...(isOurBuild(parsed.version) ? { version: parsed.version } : {}),
       });
     } catch {
       // Ignore malformed JSONL line

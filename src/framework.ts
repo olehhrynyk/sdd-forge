@@ -34,8 +34,8 @@ function readPackageJson(): { version?: string; scripts?: Record<string, string>
 
 export const frameworkVersion = (): string => readPackageJson().version ?? "unknown";
 
-/** What a version of ours looks like. A company can give its own copy another one. */
-export const isOurBuild = (text: string): boolean => /^\d{1,4}\.\d{1,4}\.\d{1,4}(?: \([0-9a-f]{7}\))?$/.test(text);
+/** What a version of ours looks like. A company can give its own copy another one, such as a date. */
+export const isOurBuild = (text: unknown): text is string => typeof text === "string" && /^\d\.\d{1,2}\.\d{1,2}(?: \([0-9a-f]{7}\))?$/.test(text);
 
 let build: string | undefined;
 /** The version with the commit it was installed from, as in `0.1.0 (1a2b3c4)`. The number alone does not change often. */

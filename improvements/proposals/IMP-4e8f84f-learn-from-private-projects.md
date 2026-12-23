@@ -114,8 +114,8 @@ Settings (the others are as usual):
   ...
 
 Contracts:
-  1 product, ODPS (Bitol) 1.1.0
-  3 contracts, ODCS 3.1.0
+  1 product, Bitol ODPS v1.1.0
+  3 contracts, ODCS v3.1.0
   8 tables, 41 columns, 12 quality rules (library 8, sql 4)
 ```
 

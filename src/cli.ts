@@ -1119,7 +1119,7 @@ async function main() {
     }
 
     if (subcommand === "problems") {
-      const days = typeof flags.days === "string" ? Number(flags.days) : 30;
+      const days = flags.days === undefined ? 30 : Number(typeof flags.days === "string" && flags.days ? flags.days : "none");
       if (!Number.isInteger(days) || days < 1 || days > 3650) {
         console.error("--days needs a whole number of days, for example --days 90.");
         process.exit(1);

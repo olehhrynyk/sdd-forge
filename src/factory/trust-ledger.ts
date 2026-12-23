@@ -131,9 +131,9 @@ export function standingOutcomes(rootDir: string): TrustOutcomeEntry[] {
     .toReversed();
 }
 
-/** Merges since a time, and how many of them were undone. One that was recorded twice, or once without its commit, is one. */
+/** Merges since a time, and how many of them were undone. One that was recorded twice, once without its commit or under another initiative, is one. */
 export function countMerges(outcomes: TrustOutcomeEntry[], isIn: (time: string) => boolean): { merges: number; undone: number } {
-  const namesOf = (o: TrustOutcomeEntry) => [...(o.commit_sha ? [`commit ${o.commit_sha}`] : []), ...(o.pr_id ? [`pr ${o.initiative_id} ${o.pr_id}`] : []), ...(!o.commit_sha && !o.pr_id ? [`initiative ${o.initiative_id}`] : [])];
+  const namesOf = (o: TrustOutcomeEntry) => [...(o.commit_sha ? [`commit ${o.commit_sha}`] : []), ...(o.pr_id ? [`pr ${o.pr_id}`] : []), ...(!o.commit_sha && !o.pr_id ? [`initiative ${o.initiative_id}`] : [])];
   const found = new Map<string, { undone: boolean; recent: boolean }>();
   for (const o of outcomes) {
     if (o.outcome !== "merged") continue;
