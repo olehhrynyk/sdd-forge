@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { generateSolutionArchitectureDoc, syncAdrsFromContext } from "../architecture-docs.ts";
 import { buildCommentPolicyPromptNote, runCommentPolicyCheck } from "../comment-check.ts";
 import { compileProject } from "../compiler.ts";
@@ -96,6 +97,9 @@ import {
   measureGitDiffBudget,
   PRE_IMPLEMENTATION_STAGES,
   type WorkspaceMutationSnapshot,
+  type DiffFileChange,
+  type ScopeViolation,
+  normalizeScopePath,
   matchesAllowedOutputPath,
 } from "./scope-guard.ts";
 import { clearHeldUserFiles, hasFactoryChanges, holdBackUserFiles, listHeldProjectFiles, listUncommittedUserFiles } from "./user-changes.ts";
@@ -149,12 +153,18 @@ export interface CoordinatorManagedOptions {
   goalContext?: { label: string; content: string };
   /** Group scope survives task output discovery and applies to every repair. */
   approvedOutputPaths?: string[];
-  dependencyGuard?: { allowedManifestFiles?: string[]; allowDependencyChanges?: boolean };
+  requireApprovedOutputPaths?: boolean;
+  dependencyGuard?: {
+    allowedManifestFiles?: string[];
+    allowedManifestPaths?: string[];
+    allowDependencyChanges?: boolean;
+    approvedProposals?: Array<{ packageName: string; version: string; ecosystem?: string; manifestPath?: string }>;
+  };
   /** The group's original base, even after earlier tasks have merged. */
   cumulativeDiffBudget?: { baseSha: string; maxFiles: number; maxLines: number };
   /** Snapshot from completed groups, for implementers only. */
   settledFindingsContext?: string[];
-  /** Buffer these until the coordinator has completed the group. */
+  /** Report settled blockers as each reviewed task lands, even if a later task pauses. */
   onSettledBlockingFindings?: (findings: Array<{ summary: string; filePath?: string }>) => void;
   /** Extra protected paths (e.g., pinned checker blobs) blocked in every managed edit. */
   extraProtectedPaths?: string[];
@@ -187,7 +197,153 @@ export interface CoordinatorManagedOptions {
   onCheckpointCommit?: (rootDir: string, stage: string, message: string) => void;
 }
 
-const DEPENDENCY_FILE = /^(?:package\.json|bun\.lockb?|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.(?:toml|lock)|pyproject\.toml|poetry\.lock|requirements(?:-.*)?\.txt|go\.(?:mod|sum))$/i;
+type DependencyGuard = NonNullable<CoordinatorManagedOptions["dependencyGuard"]>;
+type Proposal = NonNullable<DependencyGuard["approvedProposals"]>[number];
+const REQUIREMENTS = /(?:^|\/)(?:requirements(?:-[^/]*)?\.txt|requirements\/(?:[^/]+\/)*[^/]+\.txt)$/i;
+const OTHER_MANIFEST = /^(?:pyproject\.toml|Cargo\.toml|go\.mod|Gemfile|Pipfile|setup\.py)$/i;
+const LOCKFILES = new Map([
+  ...["package-lock.json", "npm-shrinkwrap.json", "bun.lock", "bun.lockb", "yarn.lock", "pnpm-lock.yaml"].map((name) => [name, "npm"] as const),
+  ["poetry.lock", "pip"], ["uv.lock", "pip"], ["pipfile.lock", "pip"],
+  ["cargo.lock", "cargo"], ["go.sum", "go"], ["gemfile.lock", "gem"],
+]);
+
+function dependencyObject(value: unknown, section: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`Invalid ${section} object.`);
+  return value as Record<string, unknown>;
+}
+
+function validatePackageDelta(before: string, after: string, proposals: Proposal[]): void {
+  const old = dependencyObject(JSON.parse(before), "package.json");
+  const next = dependencyObject(JSON.parse(after), "package.json");
+  let changed = false;
+  for (const key of new Set([...Object.keys(old), ...Object.keys(next)])) {
+    const a = Object.hasOwn(old, key) ? old[key] : undefined;
+    const b = Object.hasOwn(next, key) ? next[key] : undefined;
+    if (isDeepStrictEqual(a, b)) continue;
+    if (!["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].includes(key)) {
+      if (key === "scripts" && b && typeof b === "object") {
+        const prior = a === undefined ? {} : dependencyObject(a, key);
+        const scripts = dependencyObject(b, key);
+        const script = Object.keys(scripts).find((name) => !Object.hasOwn(prior, name) || !isDeepStrictEqual(prior[name], scripts[name]));
+        if (script) throw new Error(`Unapproved change to 'scripts.${script}'.`);
+      }
+      throw new Error(`Unapproved change to field '${key}'.`);
+    }
+    const prior = dependencyObject(a === undefined ? {} : a, key);
+    const current = dependencyObject(b === undefined ? {} : b, key);
+    let updated = false;
+    for (const name of new Set([...Object.keys(prior), ...Object.keys(current)])) {
+      if (!Object.hasOwn(current, name)) throw new Error(`Removal of '${name}' from ${key} is forbidden.`);
+      const version = current[name];
+      if (Object.hasOwn(prior, name) && isDeepStrictEqual(prior[name], version)) continue;
+      if (typeof version !== "string" || !proposals.some((p) => p.packageName === name && p.version === version)) {
+        throw new Error(`Unapproved ${key} entry '${name}@${version}'.`);
+      }
+      updated = true;
+    }
+    if (!updated) throw new Error(`No approved change in '${key}'.`);
+    changed = true;
+  }
+  if (!changed) throw new Error("No approved dependency delta.");
+}
+
+const pipName = (name: string) => name.toLowerCase().replace(/[-_.]+/g, "-");
+
+function requirements(text: string): Map<string, string> {
+  const entries = new Map<string, string>();
+  // Pip can interpret other line separators or an encoding cookie before stripping comments.
+  if (/[\v\f\x1c-\x1e\x85\u2028\u2029]/.test(text) || /^\s*#.*coding[:=]/m.test(text)) {
+    throw new Error("Unsupported requirements encoding or line separator.");
+  }
+  for (const raw of text.split(/\r\n?|\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    // Existing bare requirements and ranges may stay untouched. Never accept options,
+    // direct references, continuations, markers or ambiguous duplicate entries.
+    const requirement = line.replace(/[ \t]+#.*$/, "");
+    const entry = /^([a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)((?:==|!=|>=?|<=?|~=)[a-z0-9][a-z0-9.!+_*-]*)?$/i.exec(requirement);
+    if (!entry) throw new Error("Unsafe requirement. Only package==version changes are supported.");
+    const name = pipName(entry[1]);
+    if (entries.has(name)) throw new Error(`Duplicate requirement '${name}'.`);
+    entries.set(name, entry[2] ?? "");
+  }
+  return entries;
+}
+
+function validateRequirementsDelta(before: string, after: string, proposals: Proposal[]): void {
+  const old = requirements(before);
+  const next = requirements(after);
+  let changed = false;
+  for (const name of old.keys()) if (!next.has(name)) throw new Error(`Removal of '${name}' is forbidden.`);
+  for (const [name, specifier] of next) {
+    if (old.get(name) === specifier) continue;
+    if (!specifier.startsWith("==") || specifier.includes("*") ||
+        !proposals.some((p) => pipName(p.packageName) === name && "==" + p.version === specifier)) {
+      throw new Error(`Unapproved requirement '${name}${specifier}'.`);
+    }
+    changed = true;
+  }
+  if (!changed) throw new Error("No approved dependency delta.");
+}
+
+function manifestBlob(cwd: string, ref: string, file: string): string {
+  const result = runCommand(["git", "cat-file", "blob", `${ref}:${file}`], { cwd });
+  if (result.exitCode !== 0) throw new Error(`Cannot read manifest from ${ref}.`);
+  return new TextDecoder("utf-8", { fatal: true }).decode(result.stdout);
+}
+
+function dependencyViolations(wt: TaskWorktree & { isolated: true }, tree: string, changes: DiffFileChange[], guard: DependencyGuard) {
+  const violations: ScopeViolation[] = [];
+  const refuse = (file: string, reason: string) => violations.push({
+    kind: "out_of_scope", path: file, detail: `dependencyGuard: '${file}': ${reason}`,
+  });
+  const { approvedProposals } = guard;
+  if (!approvedProposals && guard.allowDependencyChanges) return violations;
+  const paths = guard.allowedManifestPaths ?? guard.allowedManifestFiles;
+  const validated = new Set<string>();
+  const locks: string[] = [];
+  for (const change of changes) {
+    const file = path.relative(wt.worktreeRoot, path.join(wt.workDir, change.path)).replaceAll(path.sep, "/");
+    const name = path.posix.basename(file).toLowerCase();
+    const lock = LOCKFILES.get(name);
+    const ecosystem = name === "package.json" ? "npm" : REQUIREMENTS.test(file) ? "pip" : undefined;
+    if (!lock && !ecosystem && !OTHER_MANIFEST.test(name)) continue;
+    if ((!paths && !approvedProposals) || (paths && !paths.includes(file))) {
+      refuse(file, "Unapproved dependency file.");
+      continue;
+    }
+    // Older callers authorize exact paths. Proposal-aware callers must also prove a delta.
+    if (!approvedProposals) continue;
+    try {
+      if (change.kind === "deleted") throw new Error("Deleting dependency files is forbidden.");
+      const entry = runCommand(["git", "--literal-pathspecs", "ls-tree", "-z", tree, "--", file], { cwd: wt.worktreeRoot });
+      if (entry.exitCode !== 0 || !entry.stdout.toString().startsWith("100644 blob ")) {
+        throw new Error("Expected a regular, non-executable dependency file.");
+      }
+      if (lock) {
+        locks.push(file);
+        continue;
+      }
+      if (!ecosystem) throw new Error("No safe parser for this manifest. Review it separately.");
+      const proposals = approvedProposals.filter((p) =>
+        (p.manifestPath === undefined || p.manifestPath === file) && (p.ecosystem === undefined || p.ecosystem === ecosystem));
+      const before = change.kind === "added" ? (ecosystem === "npm" ? "{}" : "") : manifestBlob(wt.worktreeRoot, wt.baseSha, file);
+      const after = manifestBlob(wt.worktreeRoot, tree, file);
+      if (ecosystem === "npm") validatePackageDelta(before, after, proposals);
+      else validateRequirementsDelta(before, after, proposals);
+      validated.add(`${ecosystem}:${path.posix.dirname(file)}`);
+    } catch (err) {
+      refuse(file, err instanceof SyntaxError ? "Invalid JSON in package.json." : err instanceof Error ? err.message : String(err));
+    }
+  }
+  for (const file of locks) {
+    const ecosystem = LOCKFILES.get(path.posix.basename(file).toLowerCase());
+    if (!validated.has(`${ecosystem}:${path.posix.dirname(file)}`)) {
+      refuse(file, "Lockfile requires an approved manifest change in the same directory and ecosystem.");
+    }
+  }
+  return violations;
+}
 
 /** The goal engine also uses blockingFindings for transport failures. Prefer the actual verdict when dispatched here. */
 function reviewFindings(result: WorkerResult | undefined, blocking: string[], files: string[]): Array<{ summary: string; filePath?: string }> {
@@ -665,9 +821,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const rootDir = path.resolve(options.rootDir);
   const callerRootDir = path.resolve(options._callerRootDir ?? rootDir);
   const managed = options.coordinatorManaged;
-  const approvedPaths = managed?.approvedOutputPaths?.length ? [...managed.approvedOutputPaths] : undefined;
-  const allowedManifests = managed?.dependencyGuard && !managed.dependencyGuard.allowDependencyChanges
-    ? new Set(managed.dependencyGuard.allowedManifestFiles) : undefined;
+  const approvedPaths = managed?.requireApprovedOutputPaths
+    ? (managed.approvedOutputPaths ?? []).filter((file) => normalizeScopePath(file))
+    : managed?.approvedOutputPaths?.length ? [...managed.approvedOutputPaths] : undefined;
+  const dependencyGuard = managed?.dependencyGuard && structuredClone(managed.dependencyGuard);
   const groupFindings = managed?.settledFindingsContext?.slice() ?? [];
   const withGoal = (brief: WorkerBrief): WorkerBrief => {
     const goal = managed?.goalContext;
@@ -1742,14 +1899,14 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         const audit = auditWorktreeDiffScope(wt.workDir, outputPaths, {
           precomputedChanges: changes, extraProtectedPaths: protectedPaths, allowAuditLogs: !approvedPaths,
         });
-        if (allowedManifests) {
-          for (const change of changes) {
-            if (!DEPENDENCY_FILE.test(path.basename(change.path))) continue;
-            const file = path.relative(wt.worktreeRoot, path.join(wt.workDir, change.path)).replaceAll(path.sep, "/");
-            if (!allowedManifests.has(file)) {
-              audit.violations.push({ kind: "out_of_scope", path: file, detail: `dependencyGuard: unapproved dependency file '${file}'.` });
-            }
-          }
+        if (approvedPaths?.length === 0 && changes.length) {
+          audit.violations.push({
+            kind: "out_of_scope", path: changes[0].path,
+            detail: `No approvedOutputPaths were provided. Cannot edit '${changes[0].path}'.`,
+          });
+        }
+        if (dependencyGuard) {
+          audit.violations.push(...dependencyViolations(wt, reviewedTreeSha, changes, dependencyGuard));
         }
         const { changedFiles } = audit;
         // Notes in the audit trail alone are no change either
@@ -4378,6 +4535,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               }
             }
             persistContext(rootDir, afterWaveFix.context, contextPath);
+            if (managed?.onSettledBlockingFindings && waveRevRes) {
+              const findings = reviewFindings(waveRevRes, [], waveReviewedFiles);
+              if (findings.length) managed.onSettledBlockingFindings(findings);
+            }
             reloaded.context = afterWaveFix.context;
             if (activePr) {
               vcs.commitStage({
@@ -5257,6 +5418,13 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       reloaded.context.stage.current = "validation";
       reloaded.context.stage.status = "in_progress";
       persistContext(rootDir, reloaded.context, contextPath);
+      if (managed?.onSettledBlockingFindings && res.ok && !fenceViolations.length) {
+        const findings = action.blockingIssues.flatMap((issue) => {
+          const summary = sanitizeIncidentSample(String(issue.description ?? ""), 300);
+          return summary && !String(issue.id).startsWith("GATE-") ? [{ summary }] : [];
+        });
+        if (findings.length) managed.onSettledBlockingFindings(findings);
+      }
       if (activePr) {
         vcs.commitStage({
           rootDir,

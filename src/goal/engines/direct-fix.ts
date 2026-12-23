@@ -92,6 +92,9 @@ export interface DirectFixEngineOptions extends FactoryEngineRunOptions {
   groupHash: string;
   groupOutcomes?: GoalOutcomeIntent[];
   approvedOutputPaths?: string[];
+  requireApprovedOutputPaths?: boolean;
+  /** Original group or outcome-repair base, even if its initiative was already seeded. */
+  explicitBaseSha?: string;
   dependencyGuard?: CoordinatorManagedOptions["dependencyGuard"];
   settledFindingsContext?: string[];
   onSettledBlockingFindings?: CoordinatorManagedOptions["onSettledBlockingFindings"];
@@ -201,7 +204,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
   if (!check.ok) return { status: "PAUSED_VENDOR_LIMIT", problemCode: "vendor-limit", reason: check.reason, ...totals() };
   if (check.degraded && check.reason) opts.onEvent?.(check.reason);
 
-  const baseSha = previous?.baseSha ?? startingSha;
+  const baseSha = previous?.baseSha ?? opts.explicitBaseSha ?? startingSha;
   const record = { ...key, groupHash, engine: group.engine, initiativeId, baseSha };
   const saveProgress = () => store.upsertGroup({
     ...record, repairsUsed, status: "executing", headSha: startingSha, treeSha: null,
@@ -222,7 +225,6 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     }
     return { baseSha, maxFiles, maxLines };
   };
-  const findings: Array<{ summary: string; filePath?: string }> = [];
   let approvedEdit = approved && Boolean(project.context.initiative.needs_person);
   let pending: Omit<PendingEditRecord, "updatedAt"> | undefined;
   const managed: CoordinatorManagedOptions = {
@@ -232,11 +234,12 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
       content: [spec.goal, group.objective, JSON.stringify(groupOutcomes, null, 2), ...(spec.inputs ?? [])].join("\n"),
     },
     approvedOutputPaths: approvedOutputPaths?.slice(),
+    requireApprovedOutputPaths: opts.requireApprovedOutputPaths,
     dependencyGuard: opts.dependencyGuard ?? {},
     cumulativeDiffBudget: budget,
     extraProtectedPaths: [...records, ...opts.plan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path))],
     settledFindingsContext: opts.settledFindingsContext,
-    onSettledBlockingFindings: (items) => findings.push(...items),
+    onSettledBlockingFindings: opts.onSettledBlockingFindings,
     ...goalDrivers(opts, roles, project.config.project.id, limit),
     consumeRepair: () => {
       const max = spec.policy?.max_task_repairs ?? 2;
@@ -320,7 +323,6 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
   }
   if (result.status === "DONE") {
     const frozen = freezeCleanCandidate(workDir);
-    if (findings.length) opts.onSettledBlockingFindings?.(findings);
     return { status: "READY_FOR_VERIFICATION", ...frozen, ...totals() };
   }
   const status = result.status === "PAUSED_AT_GATE" || result.status === "PAUSED_FOR_ANSWERS" ? "WAITING_FOR_HUMAN"
