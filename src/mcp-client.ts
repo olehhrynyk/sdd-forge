@@ -3,6 +3,8 @@
  * Speaks standard MCP `initialize` -> `notifications/initialized` -> `tools/list` | `tools/call`.
  */
 
+import { runCommand } from "./run-command.ts";
+
 export interface McpServerSpec {
   command: string;
   args: string[];
@@ -145,12 +147,10 @@ function runMcpSessionSync(
   const minimalEnv = buildMinimalSubprocessEnv(spec.env, process.env, spec.allowedEnvExpandVars);
 
   const stdinPayload = `${initReq}\n${initializedNotif}\n${callReq}\n`;
-  const proc = Bun.spawnSync([spec.command, ...spec.args], {
+  const proc = runCommand([spec.command, ...spec.args], {
     cwd: spec.cwd,
     env: minimalEnv,
     stdin: new TextEncoder().encode(stdinPayload),
-    stdout: "pipe",
-    stderr: "pipe",
     timeout: spec.timeoutMs ?? 30_000,
   });
 

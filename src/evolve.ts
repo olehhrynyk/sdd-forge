@@ -1653,7 +1653,7 @@ async function implementAndCheck(
     // These are for the agents. The framework's own test suite fails when it sees another model or the recursion guard
     const env = { ...process.env };
     for (const name of [...Object.values(MODEL_ENV).flat(), "SDD_SELF_IMPROVE_DEPTH"]) delete env[name];
-    const proc = Bun.spawnSync(verifyCmd, { cwd, env, stdout: "pipe", stderr: "pipe" });
+    const proc = runCommand(verifyCmd, { cwd, env });
     return { ok: proc.exitCode === 0, output: `${proc.stdout}\n${proc.stderr}`.trim().slice(-1500) };
   };
   const baselineEvalCount = countEvalCases(cwd);

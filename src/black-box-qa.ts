@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { buildMinimalSubprocessEnv, callMcpToolSync, type McpServerSpec } from "./mcp-client.ts";
+import { type CommandResult, runCommand } from "./run-command.ts";
 import {
   forceRemoveSandboxContainer,
   prepareContainerSandboxInvocation,
@@ -1057,10 +1058,8 @@ async function createReadOnlyDataAdapter(
           const check = validateReadOnlySql(sql);
           if (!check.ok) throw new Error(check.error);
           const args = dbPath === ":memory:" ? ["-json", "-c", check.normalized] : ["-readonly", "-json", dbPath, "-c", check.normalized];
-          const proc = Bun.spawnSync([bin, ...args], {
+          const proc = runCommand([bin, ...args], {
             env: buildMinimalSubprocessEnv(),
-            stdout: "pipe",
-            stderr: "pipe",
             timeout: 15_000,
           });
           if (proc.exitCode !== 0) {
@@ -1595,13 +1594,11 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
           });
         } else if (isLoopbackHostname(baseCheck.url.hostname) || options.allowNonLocal) {
           const finding = await runWithReproConfirmation(minReproRuns, async () => {
-            const proc = Bun.spawnSync(
+            const proc = runCommand(
               [schBin, "run", openapiFile, "--url", baseCheck.url.toString(), "--max-examples", "10", "--method", "GET"],
               {
                 cwd: absRoot,
                 env: buildMinimalSubprocessEnv(),
-                stdout: "pipe",
-                stderr: "pipe",
                 timeout: Math.min(30_000, budgets.maxDurationMs),
               },
             );
@@ -1686,11 +1683,9 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
           } else {
             const finding = await runWithReproConfirmation(minReproRuns, async () => {
               // Enforce --max-redirs 0 so Hurl never follows unvalidated redirects
-              const proc = Bun.spawnSync([hurlBin, "--test", "--max-redirs", "0", hurlConfined.absPath], {
+              const proc = runCommand([hurlBin, "--test", "--max-redirs", "0", hurlConfined.absPath], {
                 cwd: absRoot,
                 env: buildMinimalSubprocessEnv(),
-                stdout: "pipe",
-                stderr: "pipe",
                 timeout: Math.min(30_000, budgets.maxDurationMs),
               });
               if (proc.exitCode === 0) return { passed: true };
@@ -1919,7 +1914,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
               QA_ALLOW_MUTATIONS: allowMutations ? "true" : "false",
             };
 
-            let proc: ReturnType<typeof Bun.spawnSync>;
+            let proc: CommandResult;
             if (usePlaywrightSandbox) {
               const targetPort = uiBaseCheck.url.port
                 ? Number(uiBaseCheck.url.port)
@@ -1962,11 +1957,9 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
                 auditLogPath: resolvedReportRootAbs ? path.join(resolvedReportRootAbs, "egress.jsonl") : undefined,
               });
               try {
-                proc = Bun.spawnSync(sbx.args, {
+                proc = runCommand(sbx.args, {
                   cwd: absRoot,
                   env: buildMinimalSubprocessEnv(),
-                  stdout: "pipe",
-                  stderr: "pipe",
                   timeout: Math.min(60_000, budgets.maxDurationMs),
                 });
                 if (proc.exitCode !== 0 && proc.signalCode) {
@@ -1976,11 +1969,9 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
                 await sbx.cleanup();
               }
             } else {
-              proc = Bun.spawnSync(cmd, {
+              proc = runCommand(cmd, {
                 cwd: absRoot,
                 env: buildMinimalSubprocessEnv(qaBaseEnv),
-                stdout: "pipe",
-                stderr: "pipe",
                 timeout: Math.min(45_000, budgets.maxDurationMs),
               });
             }

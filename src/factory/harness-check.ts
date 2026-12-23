@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { listMcpToolsSync, type McpServerSpec } from "../mcp-client.ts";
 import { configuredRoleDrivers } from "../models.ts";
+import { runCommand } from "../run-command.ts";
 import { probeSandboxCapabilities, type SandboxCapabilitiesReport, type SyncProbeRunner } from "../sandbox/runner.ts";
 import type { FactoryDriverId, FactoryMcpPolicyConfig, LoadedProject } from "../types.ts";
 
@@ -118,11 +119,9 @@ export function clearHarnessCheckCache(): void {
 
 function defaultProbeRunner(args: string[], opts: { cwd: string; timeoutMs: number }): ProbeResult {
   try {
-    const proc = Bun.spawnSync(args, {
+    const proc = runCommand(args, {
       cwd: opts.cwd,
       stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
       timeout: opts.timeoutMs,
     });
     const stdout = new TextDecoder().decode(proc.stdout);

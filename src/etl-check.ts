@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { runCommand } from "./run-command.ts";
 import type { QualityCheckDomainConfig, RuleSeverity } from "./types.ts";
 
 export type EtlRuleId =
@@ -90,7 +91,7 @@ function collectEtlFiles(rootDir: string, explicitFiles?: string[]): string[] {
 }
 
 function commandExists(bin: string): boolean {
-  const proc = Bun.spawnSync(["which", bin], { stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawnSync(["which", bin], { stdout: "ignore", stderr: "ignore" });
   return proc.exitCode === 0;
 }
 
@@ -297,10 +298,8 @@ export function runEtlCheck(
     const pyFiles = files.filter((f) => f.endsWith(".py"));
     if (pyFiles.length > 0 && commandExists("ruff")) {
       externalToolsRun.push("ruff");
-      const proc = Bun.spawnSync(["ruff", "check", "--output-format", "json", ...pyFiles], {
+      const proc = runCommand(["ruff", "check", "--output-format", "json", ...pyFiles], {
         cwd: resolvedRoot,
-        stdout: "pipe",
-        stderr: "pipe",
       });
       const out = new TextDecoder().decode(proc.stdout).trim();
       if (out.startsWith("[")) {
@@ -336,10 +335,8 @@ export function runEtlCheck(
     const sqlFiles = files.filter((f) => f.endsWith(".sql"));
     if (sqlFiles.length > 0 && commandExists("sqlfluff")) {
       externalToolsRun.push("sqlfluff");
-      const proc = Bun.spawnSync(["sqlfluff", "lint", "--format", "json", ...sqlFiles], {
+      const proc = runCommand(["sqlfluff", "lint", "--format", "json", ...sqlFiles], {
         cwd: resolvedRoot,
-        stdout: "pipe",
-        stderr: "pipe",
       });
       const out = new TextDecoder().decode(proc.stdout).trim();
       if (out.startsWith("[")) {
@@ -373,10 +370,8 @@ export function runEtlCheck(
 
     if (fs.existsSync(path.join(resolvedRoot, ".semgrep.yml")) && commandExists("semgrep")) {
       externalToolsRun.push("semgrep");
-      const proc = Bun.spawnSync(["semgrep", "--config", ".semgrep.yml", "--json", "--quiet", ...files], {
+      const proc = runCommand(["semgrep", "--config", ".semgrep.yml", "--json", "--quiet", ...files], {
         cwd: resolvedRoot,
-        stdout: "pipe",
-        stderr: "pipe",
       });
       const out = new TextDecoder().decode(proc.stdout).trim();
       if (out.startsWith("{")) {
