@@ -449,15 +449,31 @@ export class LocalGitVcsAdapter implements VcsAdapter {
     if (!runGit(["rev-parse", "--is-inside-work-tree"], opts.rootDir).ok) return null;
     if (!hasFactoryChanges(opts.rootDir)) return null;
 
+    const prevActionIds = [...(pr.completed_action_ids ?? [])];
+    const rollbackActionId = () => {
+      if (!opts.actionId) return;
+      pr.completed_action_ids = prevActionIds;
+      persistPullRequest(opts.rootDir, pr, this.config);
+    };
+
     if (opts.actionId) {
-      pr.completed_action_ids = [...new Set([...(pr.completed_action_ids ?? []), opts.actionId])];
+      pr.completed_action_ids = [...new Set([...prevActionIds, opts.actionId])];
       persistPullRequest(opts.rootDir, pr, this.config);
     }
 
-    if (!stageFactoryChanges(opts.rootDir)) return null;
+    if (!stageFactoryChanges(opts.rootDir)) {
+      rollbackActionId();
+      return null;
+    }
+    const stagedDiff = runGit(["diff", "--cached", "--quiet"], opts.rootDir);
+    if (stagedDiff.ok) {
+      rollbackActionId();
+      return null;
+    }
     const secretScan = scanStagedSecrets(opts.rootDir);
     if (!secretScan.ok) {
       runGit(["reset"], opts.rootDir);
+      rollbackActionId();
       const details = secretScan.findings.map((f) => `[${f.rule}] ${f.file}: ${f.message}`).join("; ");
       throw new RunError("check-failed", `Secret guard (${secretScan.engine}) blocked git commit in stage '${opts.stage}': ${details}`);
     }
@@ -466,7 +482,12 @@ export class LocalGitVcsAdapter implements VcsAdapter {
       [...GIT_AUTHOR_FLAGS, "commit", "-m", `sdd(${opts.stage}): ${cleanMsg}`],
       opts.rootDir,
     );
-    if (!commit.ok) return null;
+    if (!commit.ok) {
+      runGit(["reset"], opts.rootDir);
+      rollbackActionId();
+      const reason = commit.stderr || commit.stdout || `exit ${commit.exitCode}`;
+      throw new RunError("check-failed", `git commit failed in stage '${opts.stage}': ${reason}`);
+    }
     return runGit(["rev-parse", "--short", "HEAD"], opts.rootDir).stdout || null;
   }
 

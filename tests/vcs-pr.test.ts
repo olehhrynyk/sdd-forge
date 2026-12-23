@@ -238,4 +238,28 @@ describe("Pluggable VCS / Pull Request Workflow (Change = Branch+PR, Review = Co
     expect(createVcsAdapter({ provider: "github" }).id).toBe("github");
     expect(createVcsAdapter({ provider: "gitlab" }).id).toBe("gitlab");
   });
+
+  test("commitStage fails loudly and rolls back completed_action_ids when a pre-commit hook refuses", () => {
+    const tmp = createVcsTestRepo("merge");
+    const vcs = createVcsAdapter({ provider: "local-git", base_branch: "main", auto_init_git: true });
+    const pr = vcs.ensureChangePr({ rootDir: tmp, initiativeId: "hook-refuse", title: "Hook test" });
+    expect(pr).toBeTruthy();
+
+    // Install a refusing pre-commit hook
+    const hookPath = path.join(tmp, ".git/hooks/pre-commit");
+    fs.writeFileSync(hookPath, "#!/bin/sh\necho 'hook refused commit' >&2\nexit 1\n", { mode: 0o755 });
+
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "src/new_file.ts"), "export const x = 1;\n", "utf8");
+    const headBefore = git(["rev-parse", "HEAD"], tmp);
+
+    expect(() =>
+      vcs.commitStage({ rootDir: tmp, pr: pr!, stage: "implementation", message: "try commit", actionId: "act-hook-1" }),
+    ).toThrow(/git commit failed.*hook refused commit/);
+
+    // HEAD did not move, index was reset, and actionId was rolled back (not marked completed)
+    expect(git(["rev-parse", "HEAD"], tmp)).toBe(headBefore);
+    const reloaded = readPullRequest(tmp, pr!.id);
+    expect(reloaded?.completed_action_ids ?? []).not.toContain("act-hook-1");
+  });
 });
