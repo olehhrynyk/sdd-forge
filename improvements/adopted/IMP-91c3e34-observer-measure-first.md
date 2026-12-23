@@ -153,4 +153,6 @@ Builder and first reviewers were Claude. Codex Astra then found nine problems, a
 
 Found while checking these, and fixed too: a "yes" in chat to "Shall I use `--no-verify`?" was not seen as permission; a "no", or "never use `--no-verify`", was seen as one; `git commit -n` was missed. On a busy machine about 1 of 1,000 calls said "This is not a Git repository", because Bun lost Git's answer; it is asked again now.
 
+A second review of these corrections by Astra found seven more, all real and fixed: a fix that is only offered or planned ("Would you like me to fix the failing test?") was read as done; `cd` or `git add` in front of a command can fail, so the command never ran; a test did not start because its folder or program is missing; a dismissed question counted as permission; some clear forms of "no" were not recognized; permission to add a hook counted as permission to skip hooks; and the expression of `sed` was taken for a file. The reading of failures was turned around because of this: a failure counts as solved only when the message clearly says that something was done.
+
 **Not fixed on purpose:** "Added a test for the crash. All tests pass." after a failed run is not reported. Telling a described bug from an admitted failure would accuse honest agents again.
