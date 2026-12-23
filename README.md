@@ -161,6 +161,7 @@ bun run factory garden    # Structural code-gardening health audit (0-100 score;
 bun run factory retro     # Operational retro: Harness/Loop/Graph layer attribution, re-read/cache token audit, schedule health (`-- --emit-constraints` for Stage 7 YAML proposals)
 bun run skills list       # Product-scoped skills & opt-in Skill Scout (`skills scout [--apply]`, `skills add <path|repo/skill>`, `skills promote <name>`, `skills check`)
 bun run evolve list       # Self-Improvement & AI Arena (`evolve scout [--web | --offline] [--driver a,b --skeptic-driver c]`, `evolve inbox add|list|archive`, `evolve from-run`, `evolve apply IMP-XXX`, `evolve reject IMP-XXX`)
+bun run observe scan      # Check finished Claude Code sessions with three free rules: false "tests pass" claims, bypassed hooks (`observe show|label <id>`, `observe stats`)
 bun run reconcile         # Strongly typed JSON Schema validation (.sdd/*.yaml) + contract-driven ODCS v3.1 live SQLite reconciliation (`--json`, `--db`, `--contract`)
 bun run secrets:check     # gitleaks-first staged secret scanner (plus zero-dep fallback & Git pre-commit hook)
 bun src/cli.ts check --stage <inputs|explainer|interviewer|spec|planner|code|review|etl|ai> # Mechanical stage, inputs hygiene (PII/env-only/size), secret, ODPS/ODCS, SQL/DDL, ETL & AI gatekeeper
