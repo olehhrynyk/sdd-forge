@@ -1,8 +1,7 @@
 import fs from "node:fs";
-import path from "node:path";
 import { atomicWriteFileSync } from "../factory/concurrency.ts";
 import { RunError } from "../factory/problems.ts";
-import { canonicalJson, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, resolveGoalDir, sha256Text } from "./spec.ts";
+import { canonicalJson, confinedGoalFile, normalizeSafeRepoRelPath, sha256Text } from "./spec.ts";
 import { DEFAULT_GROUP_ID } from "./store.ts";
 import type {
   GoalDeliveryMode,
@@ -180,17 +179,28 @@ export const computeExecutionPlanSha = (plan: GoalExecutionPlan): string => sha2
 /** What an outcome means now: what the goal asks for and how it is proven. */
 export type EffectiveOutcomes = Record<string, { intent: GoalOutcomeIntent; binding?: VerificationBinding }>;
 
+/** How `computeGroupHash` finds the digest of an artifact. A group id has no ':', so two edges never share a key. */
+export const artifactEdgeKey = (from: string, ref: string): string => `${from}:${ref}`;
+
 /**
  * Digest of what a group is asked to do, of the artifacts it builds on and, with `effectiveOutcomes`, of what its outcomes
- * mean. `depHashes` has the hashes of the groups before it, so work them out in topological order. Waiting for an approval
+ * mean. `artifactDigests` says by `artifactEdgeKey` what is in those artifacts now: the group before can be the same while a
+ * later commit changed its file. An artifact without a digest is hashed as before. `depHashes` has the hashes of the groups before it, so work them out in topological order. Waiting for an approval
  * or a mutex says when a group runs, not what it does.
  */
-export function computeGroupHash(group: GoalGroupSpec, depHashes: Record<string, string>, effectiveOutcomes?: EffectiveOutcomes): string {
+export function computeGroupHash(
+  group: GoalGroupSpec,
+  depHashes: Record<string, string>,
+  effectiveOutcomes?: EffectiveOutcomes,
+  artifactDigests: Record<string, string> = {},
+): string {
   const artifacts = (group.depends_on ?? [])
     .filter((d) => d.reason === "artifact")
     .map(({ from, ref }) => {
       if (!Object.hasOwn(depHashes, from)) throw new Error(`The hash of group '${from}' is needed for the hash of '${group.id}'.`);
-      return canonicalJson({ type: "artifact", group: from, ref, predecessorHash: depHashes[from] });
+      const edge = artifactEdgeKey(from, ref);
+      const digest = Object.hasOwn(artifactDigests, edge) ? artifactDigests[edge] : undefined;
+      return canonicalJson({ type: "artifact", group: from, ref, predecessorHash: depHashes[from], digest });
     });
   const outcomes = effectiveOutcomes && [...new Set(group.outcome_ids)].sort().map((id) => {
     if (!Object.hasOwn(effectiveOutcomes, id)) throw new Error(`The definition of outcome '${id}' is needed for the hash of '${group.id}'.`);
@@ -218,16 +228,9 @@ export function computeGroupHash(group: GoalGroupSpec, depHashes: Record<string,
   );
 }
 
-/** Refused when any part of it below `rootDir` is a symlink. */
-function executionPlanPath(rootDir: string, goalId: string): string {
-  const planPath = path.join(resolveGoalDir(rootDir, goalId), "plan.yaml");
-  resolveConfinedNoSymlink(rootDir, path.relative(path.resolve(rootDir), planPath), "plan.yaml");
-  return planPath;
-}
-
 /** Null for a goal without an execution plan. */
 export function loadExecutionPlan(rootDir: string, goalId: string, spec: GoalSpec, specSha: string, verificationPlanSha: string): LoadedExecutionPlan | null {
-  const planPath = executionPlanPath(rootDir, goalId);
+  const planPath = confinedGoalFile(rootDir, goalId, "plan.yaml");
   if (!fs.existsSync(planPath)) return null;
   let raw: unknown;
   try {
@@ -247,7 +250,7 @@ export function saveExecutionPlan(
   specSha: string,
   verificationPlanSha: string,
 ): LoadedExecutionPlan {
-  const planPath = executionPlanPath(rootDir, goalId);
+  const planPath = confinedGoalFile(rootDir, goalId, "plan.yaml");
   const valid = validateExecutionPlan(plan, spec, specSha, verificationPlanSha);
   atomicWriteFileSync(planPath, Bun.YAML.stringify(valid, null, 2));
   return { planPath, plan: valid, executionPlanSha: computeExecutionPlanSha(valid) };

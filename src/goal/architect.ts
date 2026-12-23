@@ -244,6 +244,10 @@ function parseArchitectAnswer(text: string): ArchitectAnswer {
   throw new RunError("settings", "The answer has no JSON or YAML object with 'executionPlan' and 'verificationBindings'.");
 }
 
+/** Manifests and lockfiles of package managers. Their changes are approved in `gate_oss_adoption`, never as part of a check. */
+const DEPENDENCY_FILE =
+  /(?:^|\/)(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|bun\.lockb?|yarn\.lock|pnpm-lock\.yaml|pyproject\.toml|poetry\.lock|uv\.lock|pipfile(?:\.lock)?|setup\.py|requirements(?:-[^/]*)?\.txt|requirements\/(?:[^/]+\/)*[^/]+\.txt|cargo\.(?:toml|lock)|go\.(?:mod|sum)|gemfile(?:\.lock)?)$/i;
+
 /** The blob of a regular file in a commit, or null when there is no such file. */
 function blobAt(rootDir: string, commitSha: string, relPath: string): string | null {
   const [, blobSha] = git(["ls-tree", "-z", commitSha, "--", relPath], rootDir).match(/^100(?:644|755) blob ([0-9a-f]+)\t/) ?? [];
@@ -259,6 +263,7 @@ function newCheckers(rootDir: string, baseSha: string, raw: unknown[]): DraftChe
     const rel = normalizeSafeRepoRelPath(item.path, "checkers.path");
     const segments = rel.toLowerCase().split("/");
     if (segments.includes(".git") || segments[0] === ".sdd") throw new RunError("settings", `A checker cannot be at '${rel}'.`);
+    if (DEPENDENCY_FILE.test(rel)) throw new RunError("settings", `The dependency file '${rel}' cannot be a new checker. Propose what you need in 'oss_proposals'.`);
     const clash = checkers.find((c) => `${c.path.toLowerCase()}/`.startsWith(`${segments.join("/")}/`) || `${segments.join("/")}/`.startsWith(`${c.path.toLowerCase()}/`));
     if (clash) throw new RunError("settings", `The checkers '${clash.path}' and '${rel}' cannot both exist.`);
     const blobSha = git(["hash-object", "-w", "--stdin"], rootDir, Buffer.from(item.content, "utf8")).toLowerCase();
@@ -269,6 +274,16 @@ function newCheckers(rootDir: string, baseSha: string, raw: unknown[]): DraftChe
     checkers.push({ path: rel, blob_sha: blobSha, content: item.content });
   }
   return checkers;
+}
+
+/**
+ * A pinned dependency file is restored before the check runs, so one that is not the file of the base commit would be a
+ * dependency change that `gate_oss_adoption` never sees.
+ */
+function refuseDependencyPins(rootDir: string, baseSha: string, plan: VerificationPlan): void {
+  const pins = plan.bindings.flatMap((b) => b.pinned_checkers ?? []);
+  const changed = pins.find((p) => DEPENDENCY_FILE.test(p.path) && blobAt(rootDir, baseSha, p.path) !== p.blob_sha);
+  if (changed) throw new RunError("settings", `The pinned dependency file '${changed.path}' is not the one of the base commit. A check cannot change dependencies; propose them in 'oss_proposals'.`);
 }
 
 type PinnedBinding = { outcomeId: string; pins: PinnedCheckerBlob[]; testIds: string[]; raw: Record<string, unknown> };
@@ -330,6 +345,7 @@ function draftFromAnswer(text: string, { rootDir, baseSha, spec, specSha, delive
   const intents = new Map(spec.expected_outcomes.map((o) => [o.id, o]));
   const bindings = answer.verificationBindings.map((b) => completeBinding(b, intents, pin));
   const verificationPlan = validateVerificationPlan({ schema_version: 1, goal_id: spec.id, spec_sha: specSha, bindings }, spec, specSha);
+  refuseDependencyPins(rootDir, baseSha, verificationPlan);
   const pinned = new Set(verificationPlan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path)));
   const loose = checkers.filter((c) => !pinned.has(c.path));
   if (loose.length > 0) throw new RunError("settings", `No binding pins the new checker ${loose.map((c) => `'${c.path}'`).join(", ")}, so anyone could change it.`);
@@ -360,7 +376,7 @@ Proof of the outcomes ("verificationBindings"), exactly one per outcome:
 - "verification_kind" is the one in the contract. Thresholds, assertions, fixtures and test counts may be stricter than in the contract, never weaker.
 - "argv" is one command as a list, run without a shell. An outcome of kind "human_signoff" has none.
 - Kinds "test", "qa_browser", "metric" and "data_reconcile" need a "reporter" ({"kind": "bun-junit" | "junit-xml" | "json-summary", "output_path": "..."}) and "pinned_checkers": the paths of the files that decide the verdict. Name exact "test_ids" where you can.
-- Use a check that exists when it proves the outcome. Otherwise write one into "checkers" as {"path", "content"}, at a path that does not exist yet, and pin it.
+- Use a check that exists when it proves the outcome. Otherwise write one into "checkers" as {"path", "content"}, at a path that does not exist yet, and pin it. A manifest or lockfile, such as package.json, is never a checker.
 - Every check is first run on the code as it is now. There it has to run and FAIL AN ASSERTION: one that passes proves nothing, and one that cannot start is refused. So import a module that does not exist yet inside the test, with "await import(...)", not at the top of the file.
 
 Leave out ids of the goal, hashes, the delivery mode and approvals; they are filled in for you.
@@ -633,7 +649,10 @@ async function probeBinding(opts: BaselineProbeOptions, binding: VerificationBin
   const metric = binding.metric ?? opts.spec.expected_outcomes.find((o) => o.id === outcomeId)?.metric;
   const missed = metric !== undefined && proof.metricValue !== null && !evaluateMetricConstraint(metric, proof.metricValue);
   const reported = binding.reporter !== undefined && binding.reporter.kind !== "none";
-  const ran = reported ? proof.testsExecuted > 0 : true;
+  // Another test that fails says nothing about the ones that have to prove the outcome
+  const reasons = Array.isArray(proof.details.reasons) ? proof.details.reasons.map(String) : [];
+  const notRun = (binding.test_ids ?? []).filter((id) => !reported || reasons.some((r) => r.startsWith(`Required test ID '${id}' did not execute`)));
+  const ran = notRun.length === 0 && (!reported || proof.testsExecuted > 0);
   // None of it is true when tests are only skipped or missing: then nothing was found to be wrong with the code
   const failed = exitCode !== 0 || proof.testsFailed > 0 || missed;
   const red = proof.verdict === "FAIL" && ran && failed && !diedWithoutVerdict(exitCode);
@@ -677,7 +696,10 @@ export interface ApprovePlanOptions {
   ackBaselinePass?: boolean;
   /** Only for a plan in which people judge every outcome. */
   skipBaselineProbe?: boolean;
-  /** Refuse a plan that drops or changes a checker or a test id of the plan in force. Always on for a plan written by hand. */
+  /**
+   * Refuse a draft that drops or changes a checker or a test id of the verification_plan.yaml that is there now. What was
+   * approved last is always compared, for a draft and for a plan written by hand.
+   */
   requirePreserveExistingPins?: boolean;
   /** The person wants those changes. */
   allowPinUpdate?: boolean;
@@ -753,7 +775,7 @@ function openGate(opts: ApprovePlanOptions) {
 }
 
 function assertPinsKept(before: PinnedBinding[], verificationPlan: VerificationPlan): void {
-  const changed = changedPins(before, verificationPlan);
+  const changed = [...new Set(changedPins(before, verificationPlan))];
   if (changed.length > 0) throw new RunError("settings", `The plan drops or changes what is pinned now: ${changed.join("; ")}. Allow the update explicitly (--allow-pin-update) if you want it.`);
 }
 
@@ -854,7 +876,12 @@ export async function promoteArchitectDrafts(opts: PromoteDraftsOptions): Promis
   const executionPlan = validateExecutionPlan(drafts.executionPlan, spec, specSha, verificationPlanSha);
   const plan: CheckedPlan = { spec, specSha, verificationPlan, verificationPlanSha, executionPlan, executionPlanSha: computeExecutionPlanSha(executionPlan) };
 
-  if (opts.requirePreserveExistingPins && !opts.allowPinUpdate) assertPinsKept(bindingsInForce(rootDir, files.verificationPlanPath), verificationPlan);
+  refuseDependencyPins(rootDir, planned.baseSha, verificationPlan);
+  if (!opts.allowPinUpdate) {
+    // The file alone does not say what was approved: anyone can delete or change it
+    const live = opts.requirePreserveExistingPins ? bindingsInForce(rootDir, files.verificationPlanPath) : [];
+    assertPinsKept([...live, ...bindingsApproved(opts, rootDir, planned, verificationPlanSha, files.verificationPlanPath)], verificationPlan);
+  }
   const baseline = await probeForApproval(opts, rootDir, plan, planned.baseSha);
 
   if (drafts.checkers.length > 0) await opts.installCheckers?.(drafts.checkers.map(({ path: relPath, content }) => ({ relPath, content })));
@@ -871,15 +898,15 @@ export async function promoteArchitectDrafts(opts: PromoteDraftsOptions): Promis
 }
 
 /**
- * What was pinned before the person edited the files: in the plan that was approved last, or else in the commit the run
+ * What was pinned before the files or the draft at hand: in the plan that was approved last, or else in the commit the run
  * starts from.
  */
-function bindingsBeforeEdit({ goalId, store }: ApprovePlanOptions, rootDir: string, run: GoalRunRecord, verificationPlanSha: string, verificationPlanPath: string): PinnedBinding[] {
-  const approved = store.listPlanApprovals(goalId).filter((a) => a.runId === run.runId && a.gateId === PLAN_GATE_ID).at(-1);
+function bindingsApproved({ store }: ApprovePlanOptions, rootDir: string, run: GoalRunRecord, verificationPlanSha: string, verificationPlanPath: string): PinnedBinding[] {
+  const approved = store.latestPlanApproval(run.runId);
   if (approved) {
     if (approved.verificationPlanSha === verificationPlanSha) return [];
     if (!approved.verificationPlanJson) {
-      throw new RunError("settings", "verification_plan.yaml changed, and the approval before it does not say what was pinned. Allow the update explicitly (--allow-pin-update) if you want it.");
+      throw new RunError("settings", "The verification plan changed, and the approval before it does not say what was pinned. Allow the update explicitly (--allow-pin-update) if you want it.");
     }
     return bindingsOf(JSON.parse(approved.verificationPlanJson), "the plan that was approved last");
   }
@@ -903,7 +930,7 @@ export async function approveManualExecutionPlan(opts: ApprovePlanOptions): Prom
   if (!loaded) throw new RunError("settings", `Goal '${spec.id}' has neither a drafted plan nor a plan.yaml to approve.`);
   const plan: CheckedPlan = { spec, specSha, verificationPlan, verificationPlanSha, executionPlan: loaded.plan, executionPlanSha: loaded.executionPlanSha };
 
-  if (!opts.allowPinUpdate) assertPinsKept(bindingsBeforeEdit(opts, rootDir, planned, verificationPlanSha, files.verificationPlanPath), verificationPlan);
+  if (!opts.allowPinUpdate) assertPinsKept(bindingsApproved(opts, rootDir, planned, verificationPlanSha, files.verificationPlanPath), verificationPlan);
   const baseline = await probeForApproval(opts, rootDir, plan, planned.baseSha);
   return { ...recordApprovedPlan(opts, gate, plan, planned, baseline), executionPlan: loaded.plan, verificationPlan, checkers: [], baseline };
 }
