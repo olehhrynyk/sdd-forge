@@ -20,9 +20,10 @@ import {
   loadGoalSpecOnly,
   normalizeSafeRepoRelPath,
   resolveConfinedNoSymlink,
+  resolveGoalDir,
   validateVerificationPlan,
 } from "./spec.ts";
-import { GoalStore } from "./store.ts";
+import { GoalStore, PLAN_GATE_ID } from "./store.ts";
 import type {
   GoalDeliveryMode,
   GoalExecutionPlan,
@@ -39,7 +40,7 @@ import { evaluateMetricConstraint, verifyCandidateOutcomes } from "./verificatio
 
 const ARCHITECT: GoalRole = "architect";
 export const ARCHITECT_GROUP_ID = "__architect__";
-export const PLAN_GATE_ID = "gate_plan";
+export { PLAN_GATE_ID };
 /** Nothing is built yet. A run in any other status keeps it while a new plan is drafted. */
 const PLANNING_STATUSES: readonly GoalStatus[] = ["PREFLIGHT", "PLANNING", "PLAN_GATE"];
 
@@ -50,6 +51,37 @@ function git(args: string[], cwd: string, stdin?: Uint8Array): string {
   const proc = runCommand(["git", ...args], { cwd, ...(stdin ? { stdin } : {}) });
   if (proc.exitCode !== 0) throw new RunError("environment", `git ${args[0]} failed: ${proc.stderr.toString().trim()}`);
   return proc.stdout.toString().trim();
+}
+
+// --- Reading only what is inside ----------------------------------------------------------------------------------
+
+const CONSTITUTION = ".sdd/constitution.md";
+
+/** Null when there is no such file. A symlink anywhere in its path below `base` is refused, so nothing outside is read. */
+function readConfined(base: string, relPath: string, label: string): string | null {
+  const file = resolveConfinedNoSymlink(base, relPath, label);
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+}
+
+/** The files a plan is made from and those it becomes, refused when one of them is behind a symlink. */
+function confinedGoalFiles(rootDir: string, goalId: string): { planPath: string; verificationPlanPath: string } {
+  const goalDir = resolveGoalDir(rootDir, goalId);
+  const files = ["goal.yaml", "verification_plan.yaml", "plan.yaml"].map((name) => path.join(goalDir, name));
+  for (const relPath of [CONSTITUTION, ...files.map((file) => path.relative(rootDir, file))]) resolveConfinedNoSymlink(rootDir, relPath, "planning input");
+  return { verificationPlanPath: files[1], planPath: files[2] };
+}
+
+/** `inputs` of a goal can be a link or a sentence. The Architect can open those that are files. */
+function confineReferenceInputs(base: string, inputs: string[] = []): void {
+  for (const input of inputs) {
+    let relPath: string;
+    try {
+      relPath = normalizeSafeRepoRelPath(input, "goal input");
+    } catch {
+      continue; // Not a path inside the project
+    }
+    resolveConfinedNoSymlink(base, relPath, "goal input");
+  }
 }
 
 // --- A clean checkout of the base commit --------------------------------------------------------------------------
@@ -159,11 +191,16 @@ const blobShaOf = (content: Buffer): string => crypto.createHash("sha1").update(
  */
 export function readArchitectDrafts(store: GoalStore): ArchitectDrafts | null {
   const paths = draftPaths(store);
-  if (!fs.existsSync(paths.metaPath)) return null;
+  const read = (file: string): string => {
+    const content = readConfined(store.stateDir, path.relative(store.stateDir, file), "drafts");
+    if (content === null) throw new Error(`${path.basename(file)} is missing`);
+    return content;
+  };
+  if (!fs.lstatSync(paths.metaPath, { throwIfNoEntry: false })) return null;
   try {
-    const meta = JSON.parse(fs.readFileSync(paths.metaPath, "utf8")) as ArchitectDraftMeta;
-    const executionPlan = Bun.YAML.parse(fs.readFileSync(paths.planPath, "utf8")) as GoalExecutionPlan;
-    const verificationPlan = Bun.YAML.parse(fs.readFileSync(paths.verificationPlanPath, "utf8")) as VerificationPlan;
+    const meta = JSON.parse(read(paths.metaPath)) as ArchitectDraftMeta;
+    const executionPlan = Bun.YAML.parse(read(paths.planPath)) as GoalExecutionPlan;
+    const verificationPlan = Bun.YAML.parse(read(paths.verificationPlanPath)) as VerificationPlan;
     if (computeExecutionPlanSha(executionPlan) !== meta.executionPlanSha) throw new Error("plan.yaml was changed");
     if (computeVerificationPlanSha(verificationPlan) !== meta.verificationPlanSha) throw new Error("verification_plan.yaml was changed");
     const checkers = meta.checkers.map((pin): DraftChecker => {
@@ -234,17 +271,23 @@ function newCheckers(rootDir: string, baseSha: string, raw: unknown[]): DraftChe
   return checkers;
 }
 
-/** What the plan that is in force pins, by path. Not validated: it may belong to an older goal.yaml. */
-function bindingsInForce(verificationPlanPath: string): Array<{ outcomeId: string; pins: PinnedCheckerBlob[]; testIds: string[]; raw: Record<string, unknown> }> {
-  if (!fs.existsSync(verificationPlanPath)) return [];
-  const plan = parsedOrNull(Bun.YAML.parse, fs.readFileSync(verificationPlanPath, "utf8"));
-  if (!isRecord(plan) || !Array.isArray(plan.bindings)) throw new RunError("settings", `Cannot read the bindings in ${verificationPlanPath}. Correct or remove that file first.`);
+type PinnedBinding = { outcomeId: string; pins: PinnedCheckerBlob[]; testIds: string[]; raw: Record<string, unknown> };
+
+/** What a verification plan pins, by path. Not validated: it may belong to an older goal.yaml. */
+function bindingsOf(plan: unknown, where: string): PinnedBinding[] {
+  if (!isRecord(plan) || !Array.isArray(plan.bindings)) throw new RunError("settings", `Cannot read the bindings in ${where}. Correct or remove that file first.`);
   return plan.bindings.filter(isRecord).map((raw) => ({
     outcomeId: String(raw.outcome_id),
     pins: (Array.isArray(raw.pinned_checkers) ? raw.pinned_checkers : []).filter(isRecord).map((p) => ({ path: String(p.path), blob_sha: String(p.blob_sha) })),
     testIds: (Array.isArray(raw.test_ids) ? raw.test_ids : []).map(String),
     raw,
   }));
+}
+
+/** What the plan that is in force pins. */
+function bindingsInForce(rootDir: string, verificationPlanPath: string): PinnedBinding[] {
+  const content = readConfined(rootDir, path.relative(rootDir, verificationPlanPath), "planning input");
+  return content === null ? [] : bindingsOf(parsedOrNull(Bun.YAML.parse, content), verificationPlanPath);
 }
 
 /**
@@ -269,7 +312,7 @@ interface PlanningBase {
   spec: GoalSpec;
   specSha: string;
   deliveryMode: GoalDeliveryMode;
-  inForce: ReturnType<typeof bindingsInForce>;
+  inForce: PinnedBinding[];
 }
 
 function draftFromAnswer(text: string, { rootDir, baseSha, spec, specSha, deliveryMode, inForce }: PlanningBase) {
@@ -306,7 +349,7 @@ function draftFromAnswer(text: string, { rootDir, baseSha, spec, specSha, delive
 const architectObjective = (fix: { max_files: number; max_lines: number }): string => `Plan how the goal in the Goal Contract is reached and how every expected outcome is proven. You plan only: change no file and run nothing. A person reads your plan, and the commands in it, before anything of it runs.
 
 Groups of work ("executionPlan.groups"):
-- Use ONE group. Split only when parts need different engines, or when one part has to be finished and checked before another can start; say why in the objective of the later group.
+- Use ONE group. Its "id" has small letters, digits, "_" and "-" only. Split only when parts need different engines, or when one part has to be finished and checked before another can start; say why in the objective of the later group.
 - "engine": "direct-fix" for a small change whose files you can name (at most ${fix.max_files} files and ${fix.max_lines} lines; list them in "output_paths"), otherwise "sdd-full". There are no other engines.
 - "outcome_ids": which outcomes the group brings about. Every outcome of the contract must be in at least one group.
 - "depends_on": [{"from": "<group id>", "reason": "artifact" | "approval" | "mutex", "ref": "<what exactly>"}]. No cycles.
@@ -361,7 +404,10 @@ export interface ArchitectResult {
 function ensurePlanningRun(opts: RunArchitectOptions, spec: GoalSpec, specSha: string): GoalRunRecord {
   const { store, baseSha, baseBranch } = opts;
   const existing = store.getRun(spec.id);
-  const limitUsd = opts.maxCostUsd ?? spec.policy?.max_cost_usd ?? existing?.limitUsd ?? null;
+  const explicitBudgetCapUsd = opts.maxCostUsd ?? existing?.explicitBudgetCapUsd ?? null;
+  // Without a person's own limit, goal.yaml may lower the limit of a run that has started, but not raise it unnoticed
+  const known = [existing?.limitUsd, spec.policy?.max_cost_usd].filter((usd): usd is number => typeof usd === "number");
+  const limitUsd = explicitBudgetCapUsd ?? (known.length > 0 ? Math.min(...known) : null);
   if (existing) {
     if (existing.deliveryPhase && existing.deliveryPhase !== "none") {
       throw new RunError("settings", `Goal '${spec.id}' is being delivered (${existing.deliveryPhase}), so it cannot be planned again.`);
@@ -372,6 +418,7 @@ function ensurePlanningRun(opts: RunArchitectOptions, spec: GoalSpec, specSha: s
       ...(built ? {} : { baseSha, baseBranch }),
       ...(PLANNING_STATUSES.includes(existing.status) ? { status: "PLANNING" as const } : {}),
       limitUsd,
+      explicitBudgetCapUsd,
     });
   }
   const at = (opts.now ?? (() => new Date()))().toISOString();
@@ -394,6 +441,7 @@ function ensurePlanningRun(opts: RunArchitectOptions, spec: GoalSpec, specSha: s
     baseRefreshesUsed: 0,
     spentUsd: 0,
     limitUsd,
+    explicitBudgetCapUsd,
     problemCode: null,
     problemDetail: null,
     createdAt: at,
@@ -414,9 +462,10 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
   const { store } = opts;
   const rootDir = path.resolve(opts.rootDir);
   const maxAttempts = Math.max(1, opts.maxAttempts ?? 2);
-  const { spec, specSha, verificationPlanPath } = loadGoalSpecOnly(rootDir, opts.goalId);
+  const { verificationPlanPath } = confinedGoalFiles(rootDir, opts.goalId); // Before anything of it is read
+  const { spec, specSha } = loadGoalSpecOnly(rootDir, opts.goalId);
   const project = loadProject(rootDir);
-  const inForce = bindingsInForce(verificationPlanPath);
+  const inForce = bindingsInForce(rootDir, verificationPlanPath);
   let run = ensurePlanningRun(opts, spec, specSha);
 
   const own = spec.role_models?.[ARCHITECT];
@@ -447,10 +496,12 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
   // It reads the commit the plan is for, not what happens to lie around in the person's folder
   const base = addDetachedWorktree(rootDir, run.baseSha, `goal-architect-${spec.id}`);
   try {
-    const constitutionPath = path.join(base.cwd, ".sdd/constitution.md");
+    // The commit can have symlinks that the person's folder does not have
+    const constitution = readConfined(base.cwd, CONSTITUTION, "planning input");
+    confineReferenceInputs(base.cwd, spec.inputs);
     const context = [
       { label: "Goal Contract (goal.yaml, cannot be changed)", content: Bun.YAML.stringify(spec, null, 2) },
-      { label: "Constitution", content: fs.existsSync(constitutionPath) ? fs.readFileSync(constitutionPath, "utf8") : "" },
+      { label: "Constitution", content: constitution ?? "" },
       { label: "What the code consists of, most relevant first", content: graph.markdown },
       {
         label: "Checks that are approved now (keep their pinned_checkers and test_ids unless they are wrong)",
@@ -468,8 +519,8 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
         modelChosen: model.chosen,
         effort: model.effort,
         cwd: base.cwd,
-        workerPreamblePath: ".sdd/constitution.md",
-        pointers: [".sdd/constitution.md"],
+        workerPreamblePath: CONSTITUTION,
+        pointers: [CONSTITUTION],
         inlineContext: refused ? [...context, refused] : context,
         objective: architectObjective({ max_files: 8, max_lines: 300, ...project.config.governance.fix_limits }), // Same defaults as `sdd fix`
         timeoutMs: opts.timeoutMs ?? timeLimits(project.config.factory, { preset: opts.preset }).agentMs,
@@ -505,6 +556,7 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
         run = store.upsertRun({
           ...run,
           spentUsd: store.totalCommittedSpendUsd(run.runId),
+          hasEverHadPlan: true,
           ...(run.status === "PLANNING" ? { status: "PLAN_GATE" as const, problemCode: null, problemDetail: null } : {}),
         });
         return { run, drafts };
@@ -566,6 +618,7 @@ async function probeBinding(opts: BaselineProbeOptions, binding: VerificationBin
       plan: { ...opts.verificationPlan, bindings: [binding] },
       verificationPlanSha,
       planRevision: 0,
+      runId: "baseline-probe", // Of the database that is only for the probe
       candidateSha: opts.baseSha,
       noProofCache: true,
       timeoutMs: opts.timeoutMs,
@@ -613,7 +666,7 @@ export async function probeDraftBaselineOnBase(opts: BaselineProbeOptions): Prom
   return { ok: brokenOutcomes.length === 0 && (vacuousOutcomes.length === 0 || opts.ackBaselinePass === true), results, vacuousOutcomes, brokenOutcomes };
 }
 
-export interface PromoteDraftsOptions {
+export interface ApprovePlanOptions {
   rootDir: string;
   goalId: string;
   store: GoalStore;
@@ -624,11 +677,19 @@ export interface PromoteDraftsOptions {
   ackBaselinePass?: boolean;
   /** Only for a plan in which people judge every outcome. */
   skipBaselineProbe?: boolean;
-  /** Refuse a draft that drops or changes a checker or a test id of the plan in force. */
+  /** Refuse a plan that drops or changes a checker or a test id of the plan in force. Always on for a plan written by hand. */
   requirePreserveExistingPins?: boolean;
   /** The person wants those changes. */
   allowPinUpdate?: boolean;
   timeoutMs?: number;
+}
+
+export interface PromoteDraftsOptions extends ApprovePlanOptions {
+  /**
+   * Puts the new checkers on the goal's branch. It runs before anything is approved: when it throws, the drafts are still
+   * there, nothing is recorded, and approving again tries once more. So it has to cope with checkers it already installed.
+   */
+  installCheckers?: (checkers: Array<{ relPath: string; content: string }>) => void | Promise<void>;
 }
 
 export interface PromotedPlan {
@@ -636,13 +697,13 @@ export interface PromotedPlan {
   approval: PlanApprovalRecord;
   executionPlan: GoalExecutionPlan;
   verificationPlan: VerificationPlan;
-  /** New files to commit to the goal's branch. */
+  /** New files for the goal's branch. The caller commits them, unless it gave `installCheckers`. */
   checkers: DraftChecker[];
   /** Null when it was skipped. */
   baseline: BaselineProbeReport | null;
 }
 
-function changedPins(inForce: ReturnType<typeof bindingsInForce>, draft: VerificationPlan): string[] {
+function changedPins(inForce: PinnedBinding[], draft: VerificationPlan): string[] {
   return inForce.flatMap(({ outcomeId, pins, testIds }) => {
     const binding = draft.bindings.find((b) => b.outcome_id === outcomeId);
     if (!binding) return []; // The person took the outcome out of goal.yaml
@@ -667,92 +728,185 @@ function restoringOnError<T>(files: string[], work: () => T): T {
   }
 }
 
-/**
- * Approves the drafted plan (`gate_plan`): probes its checks, puts it into `.sdd/goals/<id>/` and records in one transaction
- * which plan the run has and who approved it. The next run then finds nothing changed. A crash in between leaves files
- * without an approval, so nothing is built, and approving again finishes the job. The caller holds the goal's owner lock.
- */
-export async function promoteArchitectDrafts(opts: PromoteDraftsOptions): Promise<PromotedPlan> {
-  const { store } = opts;
+/** A plan that passed every check of `gate_plan` and only has to be recorded. */
+interface CheckedPlan {
+  spec: GoalSpec;
+  specSha: string;
+  verificationPlan: VerificationPlan;
+  verificationPlanSha: string;
+  executionPlan: GoalExecutionPlan;
+  executionPlanSha: string;
+}
+
+/** What has to be true before either kind of plan can be approved. */
+function openGate(opts: ApprovePlanOptions) {
   const rootDir = path.resolve(opts.rootDir);
   const actor = opts.actor.trim();
   if (!actor) throw new RunError("settings", "An approval needs the name of the person who gives it.");
-  const { spec, specSha, verificationPlanPath } = loadGoalSpecOnly(rootDir, opts.goalId);
+  const files = confinedGoalFiles(rootDir, opts.goalId);
+  const { spec, specSha } = loadGoalSpecOnly(rootDir, opts.goalId);
+  const run = opts.store.getRun(spec.id);
+  if (run?.deliveryPhase && run.deliveryPhase !== "none") {
+    throw new RunError("settings", `Goal '${spec.id}' is being delivered (${run.deliveryPhase}), so its plan cannot change.`);
+  }
+  return { rootDir, actor, files, spec, specSha, run };
+}
+
+function assertPinsKept(before: PinnedBinding[], verificationPlan: VerificationPlan): void {
+  const changed = changedPins(before, verificationPlan);
+  if (changed.length > 0) throw new RunError("settings", `The plan drops or changes what is pinned now: ${changed.join("; ")}. Allow the update explicitly (--allow-pin-update) if you want it.`);
+}
+
+async function probeForApproval(opts: ApprovePlanOptions, rootDir: string, { spec, specSha, verificationPlan }: CheckedPlan, baseSha: string): Promise<BaselineProbeReport | null> {
+  if (opts.skipBaselineProbe) {
+    const automated = verificationPlan.bindings.filter((b) => b.verification_kind !== "human_signoff").map((b) => b.outcome_id);
+    if (automated.length > 0) throw new RunError("settings", `The baseline probe can be skipped only when people judge every outcome, but ${automated.join(", ")} has a command.`);
+    return null;
+  }
+  const baseline = await probeDraftBaselineOnBase({ rootDir, spec, specSha, verificationPlan, baseSha, ackBaselinePass: opts.ackBaselinePass, timeoutMs: opts.timeoutMs });
+  const explain = (classification: BaselineClass) => baseline.results.filter((r) => r.classification === classification).map((r) => `${r.outcomeId}: ${r.detail}`).join("; ");
+  if (baseline.brokenOutcomes.length > 0) {
+    throw new RunError("outcome-inconclusive", `Not approved: checks that give no verdict on the code as it is now (broken baseline). ${explain("broken_baseline")}`);
+  }
+  if (!baseline.ok) {
+    throw new RunError("settings", `Not approved: checks that already pass before the work, so they prove nothing. ${explain("vacuous_already_green")}. Acknowledge this explicitly (--ack-baseline-pass) if it is what you want.`);
+  }
+  return baseline;
+}
+
+/**
+ * Records in one transaction which plan the run has and who approved it. `writeFiles` puts the plan where the next run
+ * reads it; either way it has to be there afterwards.
+ */
+function recordApprovedPlan(
+  opts: ApprovePlanOptions,
+  { rootDir, actor }: { rootDir: string; actor: string },
+  plan: CheckedPlan,
+  planned: GoalRunRecord,
+  baseline: BaselineProbeReport | null,
+  writeFiles: () => void = () => {},
+): { run: GoalRunRecord; approval: PlanApprovalRecord } {
+  const { store } = opts;
+  const { spec, specSha, verificationPlanSha, executionPlanSha } = plan;
+  const acknowledged = baseline?.vacuousOutcomes.length ? `Already green before the work, acknowledged: ${baseline.vacuousOutcomes.join(", ")}.` : undefined;
+  const notes = [opts.notes?.trim(), acknowledged].filter(Boolean).join(" ") || null;
+  return store.transaction(() => {
+    const current = store.getRun(spec.id);
+    if (current?.runId !== planned.runId || current.baseSha !== planned.baseSha) throw new RunError("settings", `The run of goal '${spec.id}' changed during the approval. Approve again.`);
+    writeFiles();
+    // As the next run will read them
+    confinedGoalFiles(rootDir, spec.id);
+    const bundle = loadGoalBundle(rootDir, spec.id);
+    const loaded = loadExecutionPlan(rootDir, spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha ?? "");
+    if (bundle.specSha !== specSha || bundle.verificationPlanSha !== verificationPlanSha || loaded?.executionPlanSha !== executionPlanSha) {
+      throw new RunError("settings", `The files in ${bundle.goalDir} changed during the approval. Approve again.`);
+    }
+
+    const unplanned = current.verificationPlanSha === null && !current.executionPlanSha;
+    const changed = current.specSha !== specSha || current.verificationPlanSha !== verificationPlanSha || current.executionPlanSha !== executionPlanSha;
+    const run = store.upsertRun({
+      ...current,
+      specSha,
+      verificationPlanSha,
+      executionPlanSha,
+      hasEverHadPlan: true,
+      deliveryMode: plan.executionPlan.delivery_mode,
+      planRevision: changed && !unplanned ? current.planRevision + 1 : current.planRevision,
+      ...(changed ? { candidateSha: null, candidateTreeSha: null, verifiedBaseSha: null } : {}),
+      ...(changed || PLANNING_STATUSES.includes(current.status) ? { status: "PREFLIGHT" as const, problemCode: null, problemDetail: null } : {}),
+    });
+    const approval = store.recordPlanApproval({
+      goalId: spec.id,
+      runId: run.runId,
+      gateId: PLAN_GATE_ID,
+      planRevision: run.planRevision,
+      specSha,
+      verificationPlanSha,
+      executionPlanSha,
+      baseSha: run.baseSha,
+      verificationPlanJson: JSON.stringify(plan.verificationPlan),
+      actor,
+      notes,
+    });
+    return { run, approval };
+  });
+}
+
+/**
+ * Approves the drafted plan (`gate_plan`): probes its checks, installs its new checkers, puts it into `.sdd/goals/<id>/`,
+ * and records in one transaction which plan the run has and who approved it. The next run then finds nothing changed. The
+ * drafts are removed last. So whatever fails or crashes before the approval leaves them, nothing is built without one, and
+ * approving again finishes the job. The caller holds the goal's owner lock.
+ */
+export async function promoteArchitectDrafts(opts: PromoteDraftsOptions): Promise<PromotedPlan> {
+  const { store } = opts;
+  const gate = openGate(opts);
+  const { rootDir, files, spec, specSha, run: planned } = gate;
 
   const drafts = readArchitectDrafts(store);
-  const planned = store.getRun(spec.id);
   if (!drafts || !planned) throw new RunError("settings", `Goal '${spec.id}' has no drafted plan to approve. Plan it first.`);
-  if (planned.deliveryPhase && planned.deliveryPhase !== "none") {
-    throw new RunError("settings", `Goal '${spec.id}' is being delivered (${planned.deliveryPhase}), so its plan cannot change.`);
-  }
   if (drafts.meta.runId !== planned.runId || drafts.meta.baseSha !== planned.baseSha) {
     throw new RunError("settings", `The drafted plan is for run ${drafts.meta.runId} on ${drafts.meta.baseSha.slice(0, 8)}, not for ${planned.runId} on ${planned.baseSha.slice(0, 8)}. Plan again.`);
   }
   const verificationPlan = validateVerificationPlan(drafts.verificationPlan, spec, specSha);
   const verificationPlanSha = computeVerificationPlanSha(verificationPlan);
   const executionPlan = validateExecutionPlan(drafts.executionPlan, spec, specSha, verificationPlanSha);
-  const executionPlanSha = computeExecutionPlanSha(executionPlan);
+  const plan: CheckedPlan = { spec, specSha, verificationPlan, verificationPlanSha, executionPlan, executionPlanSha: computeExecutionPlanSha(executionPlan) };
 
-  if (opts.requirePreserveExistingPins && !opts.allowPinUpdate) {
-    const changed = changedPins(bindingsInForce(verificationPlanPath), verificationPlan);
-    if (changed.length > 0) throw new RunError("settings", `The drafted plan drops or changes what is pinned now: ${changed.join("; ")}. Allow the update explicitly if you want it.`);
-  }
+  if (opts.requirePreserveExistingPins && !opts.allowPinUpdate) assertPinsKept(bindingsInForce(rootDir, files.verificationPlanPath), verificationPlan);
+  const baseline = await probeForApproval(opts, rootDir, plan, planned.baseSha);
 
-  let baseline: BaselineProbeReport | null = null;
-  if (opts.skipBaselineProbe) {
-    const automated = verificationPlan.bindings.filter((b) => b.verification_kind !== "human_signoff").map((b) => b.outcome_id);
-    if (automated.length > 0) throw new RunError("settings", `The baseline probe can be skipped only when people judge every outcome, but ${automated.join(", ")} has a command.`);
-  } else {
-    baseline = await probeDraftBaselineOnBase({ rootDir, spec, specSha, verificationPlan, baseSha: planned.baseSha, ackBaselinePass: opts.ackBaselinePass, timeoutMs: opts.timeoutMs });
-    const explain = (classification: BaselineClass) => baseline!.results.filter((r) => r.classification === classification).map((r) => `${r.outcomeId}: ${r.detail}`).join("; ");
-    if (baseline.brokenOutcomes.length > 0) {
-      throw new RunError("outcome-inconclusive", `Not approved: checks that give no verdict on the code as it is now (broken baseline). ${explain("broken_baseline")}`);
-    }
-    if (!baseline.ok) {
-      throw new RunError("settings", `Not approved: checks that already pass before the work, so they prove nothing. ${explain("vacuous_already_green")}. Acknowledge this explicitly (--ack-baseline-pass) if it is what you want.`);
-    }
-  }
-  const acknowledged = baseline?.vacuousOutcomes.length ? `Already green before the work, acknowledged: ${baseline.vacuousOutcomes.join(", ")}.` : undefined;
-  const notes = [opts.notes?.trim(), acknowledged].filter(Boolean).join(" ") || null;
+  if (drafts.checkers.length > 0) await opts.installCheckers?.(drafts.checkers.map(({ path: relPath, content }) => ({ relPath, content })));
 
-  const { run, approval } = restoringOnError([verificationPlanPath, path.join(path.dirname(verificationPlanPath), "plan.yaml")], () =>
-    store.transaction(() => {
-      const current = store.getRun(spec.id)!;
-      atomicWriteFileSync(verificationPlanPath, Bun.YAML.stringify(verificationPlan, null, 2));
+  confinedGoalFiles(rootDir, spec.id); // The commands of the plan have run since it was checked
+  const recorded = restoringOnError([files.verificationPlanPath, files.planPath], () =>
+    recordApprovedPlan(opts, gate, plan, planned, baseline, () => {
+      atomicWriteFileSync(files.verificationPlanPath, Bun.YAML.stringify(verificationPlan, null, 2));
       saveExecutionPlan(rootDir, spec.id, executionPlan, spec, specSha, verificationPlanSha);
-      // As the next run will read them
-      const bundle = loadGoalBundle(rootDir, spec.id);
-      const loaded = loadExecutionPlan(rootDir, spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha ?? "");
-      if (bundle.specSha !== specSha || bundle.verificationPlanSha !== verificationPlanSha || loaded?.executionPlanSha !== executionPlanSha) {
-        throw new RunError("settings", `The files in ${path.dirname(verificationPlanPath)} changed during the approval. Approve again.`);
-      }
-
-      const unplanned = current.verificationPlanSha === null && !current.executionPlanSha;
-      const changed = current.specSha !== specSha || current.verificationPlanSha !== verificationPlanSha || current.executionPlanSha !== executionPlanSha;
-      const updated = store.upsertRun({
-        ...current,
-        specSha,
-        verificationPlanSha,
-        executionPlanSha,
-        deliveryMode: executionPlan.delivery_mode,
-        planRevision: changed && !unplanned ? current.planRevision + 1 : current.planRevision,
-        ...(changed ? { candidateSha: null, candidateTreeSha: null, verifiedBaseSha: null } : {}),
-        ...(changed || PLANNING_STATUSES.includes(current.status) ? { status: "PREFLIGHT" as const, problemCode: null, problemDetail: null } : {}),
-      });
-      const recorded = store.recordPlanApproval({
-        goalId: spec.id,
-        runId: updated.runId,
-        gateId: PLAN_GATE_ID,
-        planRevision: updated.planRevision,
-        specSha,
-        verificationPlanSha,
-        executionPlanSha,
-        actor,
-        notes,
-      });
-      return { run: updated, approval: recorded };
     }),
   );
   clearArchitectDrafts(store);
-  return { run, approval, executionPlan, verificationPlan, checkers: drafts.checkers, baseline };
+  return { ...recorded, executionPlan, verificationPlan, checkers: drafts.checkers, baseline };
 }
+
+/**
+ * What was pinned before the person edited the files: in the plan that was approved last, or else in the commit the run
+ * starts from.
+ */
+function bindingsBeforeEdit({ goalId, store }: ApprovePlanOptions, rootDir: string, run: GoalRunRecord, verificationPlanSha: string, verificationPlanPath: string): PinnedBinding[] {
+  const approved = store.listPlanApprovals(goalId).filter((a) => a.runId === run.runId && a.gateId === PLAN_GATE_ID).at(-1);
+  if (approved) {
+    if (approved.verificationPlanSha === verificationPlanSha) return [];
+    if (!approved.verificationPlanJson) {
+      throw new RunError("settings", "verification_plan.yaml changed, and the approval before it does not say what was pinned. Allow the update explicitly (--allow-pin-update) if you want it.");
+    }
+    return bindingsOf(JSON.parse(approved.verificationPlanJson), "the plan that was approved last");
+  }
+  const relPath = path.relative(rootDir, verificationPlanPath);
+  const committed = runCommand(["git", "show", `${run.baseSha}:./${relPath}`], { cwd: rootDir });
+  return committed.exitCode === 0 ? bindingsOf(parsedOrNull(Bun.YAML.parse, committed.stdout.toString()), `${relPath} of ${run.baseSha.slice(0, 8)}`) : [];
+}
+
+/**
+ * Approves (`gate_plan`) the plan.yaml that a person wrote or changed in `.sdd/goals/<id>/`, with the same checks as for a
+ * draft of the Architect. The files stay as the person wrote them. The caller holds the goal's owner lock.
+ */
+export async function approveManualExecutionPlan(opts: ApprovePlanOptions): Promise<PromotedPlan> {
+  const gate = openGate(opts);
+  const { rootDir, files, spec, specSha, run: planned } = gate;
+  if (readArchitectDrafts(opts.store)) throw new RunError("settings", `Goal '${spec.id}' has a drafted plan. Approve or discard that one first.`);
+  if (!planned) throw new RunError("settings", `Goal '${spec.id}' has no run yet, so nobody knows which code the plan is for. Run it first; it stops at this gate.`);
+  const { verificationPlan, verificationPlanSha } = loadGoalBundle(rootDir, spec.id);
+  if (!verificationPlan || !verificationPlanSha) throw new RunError("settings", `Goal '${spec.id}' has no verification_plan.yaml, so nothing says how its outcomes are proven.`);
+  const loaded = loadExecutionPlan(rootDir, spec.id, spec, specSha, verificationPlanSha);
+  if (!loaded) throw new RunError("settings", `Goal '${spec.id}' has neither a drafted plan nor a plan.yaml to approve.`);
+  const plan: CheckedPlan = { spec, specSha, verificationPlan, verificationPlanSha, executionPlan: loaded.plan, executionPlanSha: loaded.executionPlanSha };
+
+  if (!opts.allowPinUpdate) assertPinsKept(bindingsBeforeEdit(opts, rootDir, planned, verificationPlanSha, files.verificationPlanPath), verificationPlan);
+  const baseline = await probeForApproval(opts, rootDir, plan, planned.baseSha);
+  return { ...recordApprovedPlan(opts, gate, plan, planned, baseline), executionPlan: loaded.plan, verificationPlan, checkers: [], baseline };
+}
+
+/** `gate_plan` for whatever waits there: the Architect's draft, or without one the plan.yaml of a person. */
+export const approveExecutionPlan = (opts: PromoteDraftsOptions): Promise<PromotedPlan> =>
+  readArchitectDrafts(opts.store) ? promoteArchitectDrafts(opts) : approveManualExecutionPlan(opts);

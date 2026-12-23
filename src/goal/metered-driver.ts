@@ -79,10 +79,16 @@ const editCallDigest = (brief: WorkerBrief, driverId: string): string =>
 /** The answer costs nothing the second time, so whoever adds up usage must not see it again. */
 const withoutUsage = ({ usage: _usage, ...result }: WorkerResult): WorkerResult => result;
 
+const least = (...limits: Array<number | undefined>): number | undefined => {
+  const given = limits.filter((usd): usd is number => usd !== undefined);
+  return given.length > 0 ? Math.min(...given) : undefined;
+};
+
 /**
  * A driver whose calls all count against the limit of a goal run. From the outside in: a readonly call that was already
  * answered is replayed; the limit lets a call start or throws `SpendLimitReached`; retries, if any; every try is written
- * to the goal's database before it starts, so a crash cannot hide it; the meter says what it cost.
+ * to the goal's database before it starts, so a crash cannot hide it; the meter says what it cost. A limit that the caller
+ * put into the brief stays in force as well.
  */
 export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): WorkerDriver {
   const { driver, store, runId, planRevision, initiativeId, limitUsd, governor } = options;
@@ -115,8 +121,28 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
     });
   };
 
-  /** Writes one try to the database, before it starts and when it is over. */
-  const journaled = (inputDigest: string, effectIds: string[]): WorkerDriver => ({
+  const leftOfRun = (): number => (limitUsd === null ? Number.POSITIVE_INFINITY : limitUsd - store.totalCommittedSpendUsd(runId));
+  const stop = (role: string): SpendLimitReached =>
+    new SpendLimitReached(
+      `The goal has used $${store.totalCommittedSpendUsd(runId).toFixed(2)} of its $${(limitUsd ?? 0).toFixed(2)} limit, with what running calls may still cost. Stopped before the next call (${role}). Nothing is lost.`,
+    );
+
+  /**
+   * What one try may use. `SpendLimit` answered before the try waited for its turn, and it also reads the ledger, which can
+   * miss calls. So the database is asked again right before the tool starts: nothing goes over what it says is left.
+   */
+  const withinRun = (maxCostUsd: number | undefined, role: string, attemptId: string): number | undefined => {
+    const own = store.getEffect(attemptId);
+    const leftUsd = leftOfRun() + (own?.status === "pending" ? own.reservedUsd : 0);
+    if (!(leftUsd > 0)) throw stop(role);
+    if (maxCostUsd === undefined || maxCostUsd <= leftUsd) return maxCostUsd;
+    const cents = Math.floor(leftUsd * 100 + 1e-6) / 100; // Tools count in cents, and 0 is no limit to them
+    if (cents < 0.01) throw stop(role);
+    return cents;
+  };
+
+  /** Writes one try to the database, before it starts and when it is over. `asked` is the brief as the caller gave it. */
+  const journaled = (inputDigest: string, effectIds: string[], asked: MeteredBrief): WorkerDriver => ({
     id: driver.id,
     dispatch: async (brief: MeteredBrief) => {
       // Up to the first `await` nothing else runs, so calls side by side see each other's reservation
@@ -133,7 +159,7 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
         attempt: earlier.length + 1,
         inputDigest,
         effectClass: "paid_llm",
-        reservedUsd: brief.maxCostUsd ?? 0,
+        reservedUsd: Math.min(brief.maxCostUsd ?? 0, Math.max(0, leftOfRun())),
         metadata: { ...options.metadata, driver: driver.id, role: brief.role, model: brief.model },
       });
       effectIds.push(attemptId);
@@ -146,7 +172,8 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
         effectId: brief.effectId ?? attemptId,
         attemptId,
         onAttemptStart: () => {
-          const maxCostUsd = brief.onAttemptStart?.();
+          const askedUsd = asked.onAttemptStart ? asked.onAttemptStart() : asked.maxCostUsd;
+          const maxCostUsd = withinRun(least(brief.onAttemptStart?.(), askedUsd), brief.role, attemptId);
           if (maxCostUsd !== undefined) store.setEffectReservation(attemptId, maxCostUsd);
           started = true;
           return maxCostUsd;
@@ -194,14 +221,9 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
         const cached = store.findCompletedEffect(runId, planRevision, goalStepId(brief), inputDigest, groupId)?.metadata.cachedResult as WorkerResult | undefined;
         if (typeof cached?.ok === "boolean") return withoutUsage(cached);
       }
-      const spentUsd = store.totalCommittedSpendUsd(runId);
-      if (limitUsd !== null && !(spentUsd < limitUsd)) {
-        throw new SpendLimitReached(
-          `The goal has used $${spentUsd.toFixed(2)} of its $${limitUsd.toFixed(2)} limit, with what running calls may still cost. Stopped before the next call (${brief.role}). Nothing is lost.`,
-        );
-      }
+      if (!(leftOfRun() > 0)) throw stop(brief.role);
       const effectIds: string[] = [];
-      const attempt = journaled(inputDigest, effectIds);
+      const attempt = journaled(inputDigest, effectIds, brief);
       return limitFor(effectIds).guard(options.withRetries?.(attempt) ?? attempt).dispatch(brief);
     },
   };

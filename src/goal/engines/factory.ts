@@ -1,20 +1,15 @@
-import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 import type { CoordinatorManagedOptions } from "../../factory/orchestrator.ts";
 import { runFactory } from "../../factory/orchestrator.ts";
 import { type ProblemCode, RunError } from "../../factory/problems.ts";
 import { ResourceGovernor } from "../../factory/resource-governor.ts";
 import { INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETTLE_COMPLETELY } from "../../factory/review-rules.ts";
-import { captureWorktreeTreeSha } from "../../factory/worktree.ts";
-import type { MockWorkerHandler } from "../../factory/drivers/index.ts";
+import { createDriver, type MockWorkerHandler } from "../../factory/drivers/index.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../../factory/types.ts";
 import { loadProject } from "../../loader.ts";
 import { checkCrossVendorReview, resolveRoleDriver, resolveRoleModel, type RoleFlag } from "../../models.ts";
 import { runCommand } from "../../run-command.ts";
-import { type MeteredBrief, type SettledAttempt } from "../../spend/meter.ts";
 import type { FactoryDriverId, FactoryPresetId } from "../../types.ts";
-import { canonicalJson, sha256Text } from "../spec.ts";
+import { createGoalMeteredDriver, goalStepId, readonlyCallDigest } from "../metered-driver.ts";
 import { DEFAULT_GROUP_ID, type GoalStore } from "../store.ts";
 import type { GoalOutcomeIntent, GoalSpec, VerificationPlan } from "../types.ts";
 import { installWorktreeLocalExcludes } from "./direct-fix.ts";
@@ -48,7 +43,12 @@ export interface FactoryEngineRunOptions {
   approvedOutputPaths?: string[];
   dependencyGuard?: CoordinatorManagedOptions["dependencyGuard"];
   settledFindingsContext?: string[];
+  /** Called as soon as the edit that settles them is merged, not only when the group is finished. */
   onSettledBlockingFindings?: CoordinatorManagedOptions["onSettledBlockingFindings"];
+  /** Repairs this group has used up in earlier runs. Left out: those of the whole goal run. */
+  initialRepairsUsed?: number;
+  /** Called with the new count before each repair starts, to keep it with the group. Left out: it is kept with the goal run. */
+  onRepairConsumed?: (repairsUsed: number) => void;
   onEvent?: (msg: string) => void;
 }
 
@@ -170,47 +170,12 @@ function mergeRoleFlags(
   };
 }
 
-function computeImmutableReadonlyDigest(brief: WorkerBrief, driverId: string): string {
-  let treeSha = "";
-  try {
-    treeSha = captureWorktreeTreeSha(brief.cwd);
-  } catch {
-    treeSha = brief.cwd;
-  }
-  const pointerDigests = (brief.pointers ?? []).map((p) => {
-    const abs = path.isAbsolute(p) ? p : path.resolve(brief.cwd, p);
-    try {
-      const content = fs.readFileSync(abs);
-      return [p, new Bun.CryptoHasher("sha256").update(content).digest("hex")];
-    } catch {
-      return [p, "missing"];
-    }
-  });
-  return sha256Text(
-    canonicalJson({
-      driverId,
-      role: brief.role,
-      stage: brief.stage,
-      taskId: brief.taskId ?? "",
-      model: brief.model,
-      effort: brief.effort,
-      objective: brief.objective,
-      treeSha,
-      inlineContext: brief.inlineContext ?? [],
-      pointers: pointerDigests,
-      boardDigest: brief.boardDigest ?? "",
-      outputPaths: brief.outputPaths ?? [],
-      expectStructuredVerdict: Boolean(brief.expectStructuredVerdict),
-    }),
-  );
-}
-
 /**
  * Executes coordinator-managed `sdd-full` via `runFactory()` with:
  * - Identical resolved role drivers & models for both preflight cross-vendor check and runtime dispatch (Finding #11)
  * - Goal contract delivered inline to planning/discovery/spec/impl workers (Finding #9)
  * - `preMergeReview` dispatched through the Factory's full wrapped pipeline (`SpendLimit`, meter, backpressure, `modelChosen`, Finding #10)
- * - Authoritative settlement from `meterDriver` into SQLite with shared attemptId (Finding #12)
+ * - Every call through `createGoalMeteredDriver()`, so SQLite decides what may still be spent and gets the authoritative cost (Finding #12)
  * - Immutable-input readonly replay BEFORE reservation/metering + durable pending-edit worktree recovery (Finding #13)
  */
 export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Promise<FactoryEngineRunResult> {
@@ -264,12 +229,13 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     allowSameVendorReview: allowSameVendor,
   });
 
+  let repairsUsed = opts.initialRepairsUsed ?? opts.store.getRun(opts.spec.id)?.repairsUsed ?? 0;
   if (!crossVendor.ok) {
     return {
       status: "PAUSED_VENDOR_LIMIT",
       reason: crossVendor.reason ?? "Cross-vendor review policy blocked execution.",
       problemCode: "vendor-limit",
-      repairsUsed: opts.store.getRun(opts.spec.id)?.repairsUsed ?? 0,
+      repairsUsed,
       spentUsd: opts.store.totalCommittedSpendUsd(opts.goalRunId),
     };
   }
@@ -281,7 +247,6 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
   installWorktreeLocalExcludes(opts.workDir);
 
   const maxTaskRepairs = Math.max(0, opts.spec.policy?.max_task_repairs ?? 2);
-  let repairsUsed = opts.store.getRun(opts.spec.id)?.repairsUsed ?? 0;
 
   // Authoritative replan-safe aggregate budget check before starting any Factory call (Slice 1)
   const limit = opts.cumulativeLimitUsd ?? null;
@@ -303,9 +268,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
 
   // Replay completed readonly effects BEFORE SpendLimit reservation & metering, bound to full immutable inputs (Finding #13)
   const replayReadonly: NonNullable<CoordinatorManagedOptions["replayReadonly"]> = (brief, drvId) => {
-    const stepId = `${brief.stage}:${brief.taskId ?? brief.role}`;
-    const inputDigest = computeImmutableReadonlyDigest(brief, drvId);
-    const completed = opts.store.findCompletedEffect(opts.goalRunId, opts.planRevision, stepId, inputDigest, groupId);
+    const completed = opts.store.findCompletedEffect(opts.goalRunId, opts.planRevision, goalStepId(brief), readonlyCallDigest(brief, drvId), groupId);
     const cached = completed?.metadata.cachedResult as WorkerResult | undefined;
     if (cached && typeof cached.ok === "boolean") {
       // Strip usage on replay so orchestrator totals never double-count tokens or spend
@@ -314,94 +277,30 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     return null;
   };
 
-  // Wrap metered driver INSIDE backpressure so every attempt records an intent & settles from meterDriver's authoritative costUsd (Finding #12)
-  let effectSeq = opts.store.listEffects(opts.goalRunId).length;
-  const decorateDriver = (meteredDriver: WorkerDriver): WorkerDriver => ({
-    id: meteredDriver.id,
-    dispatch: async (brief: WorkerBrief): Promise<WorkerResult> => {
-      const metered = brief as MeteredBrief;
-      const stepId = `${brief.stage}:${brief.taskId ?? brief.role}`;
-      const inputDigest =
-        brief.accessMode === "readonly"
-          ? computeImmutableReadonlyDigest(brief, meteredDriver.id)
-          : sha256Text(
-              `${meteredDriver.id}|${brief.role}|${brief.stage}|${brief.taskId ?? ""}|${brief.model}|${brief.effort}|${brief.objective}`,
-            ).slice(0, 24);
-
-      const attemptNum = ++effectSeq;
-      const attemptId = metered.attemptId ?? crypto.randomUUID();
-      const reservedUsd = brief.maxCostUsd ?? 0;
-
-      opts.store.recordEffectIntent({
-        effectId: attemptId,
-        runId: opts.goalRunId,
-        planRevision: opts.planRevision,
-        groupId,
-        initiativeId: opts.initiativeId,
-        stepId,
-        attempt: attemptNum,
-        inputDigest,
-        effectClass: "paid_llm",
-        reservedUsd,
-        metadata: { driver: meteredDriver.id, role: brief.role, model: brief.model, allowSameVendor },
-      });
-
-      const needsHeavySlot = brief.accessMode !== "readonly";
-      const lease = needsHeavySlot
-        ? await opts.governor.acquireHeavySlot({
-            targetDir: opts.workDir,
-            owner: `${opts.spec.id}:${brief.role}:${brief.taskId ?? brief.stage}`,
-          })
-        : null;
-
-      let settledByMeter = false;
-      let admittedByLimit = metered.onAttemptStart === undefined;
-      let meteredCostUsd = 0;
-      const origOnAttemptStart = metered.onAttemptStart;
-      const origOnAttemptSettled = metered.onAttemptSettled;
-      const wrappedBrief: MeteredBrief = {
-        ...metered,
-        effectId: metered.effectId ?? attemptId,
-        attemptId,
-        onAttemptStart: origOnAttemptStart
-          ? () => {
-              const limit = origOnAttemptStart();
-              admittedByLimit = true;
-              return limit;
-            }
-          : undefined,
-        onSpawn: (pid: number) => {
-          opts.store.attachEffectPid(attemptId, pid);
-          brief.onSpawn?.(pid);
-        },
-        onAttemptSettled: (attempt: SettledAttempt) => {
-          settledByMeter = true;
-          meteredCostUsd = attempt.costUsd;
-          origOnAttemptSettled?.(attempt);
-        },
-      };
-
-      try {
-        const result = await meteredDriver.dispatch(wrappedBrief);
-        const settledUsd = settledByMeter ? meteredCostUsd : (result.usage?.costUsd ?? 0);
-        opts.store.settleEffect(attemptId, result.ok ? "completed" : "failed", settledUsd, {
-          durationMs: result.durationMs,
-          failureKind: result.failureKind,
-          ...(brief.accessMode === "readonly" && result.ok ? { cachedResult: { ...result, usage: undefined } } : {}),
-        });
-        return result;
-      } catch (err) {
-        // If onAttemptStart refused admission before dispatch started, settle at $0.00 instead of charging the reservation (Finding #12)
-        const curUsd = settledByMeter ? meteredCostUsd : admittedByLimit ? reservedUsd : 0;
-        opts.store.settleEffect(attemptId, "failed", curUsd, {
-          error: err instanceof Error ? err.message : String(err),
-        });
-        throw err;
-      } finally {
-        lease?.release();
-      }
-    },
-  });
+  // Factory hands over a driver that already has a meter of its own. The goal's meter goes around the tool itself instead, so
+  // every attempt is one ledger row and one effect, and SQLite decides whether it may start (Finding #12)
+  const tools = new Map<FactoryDriverId, WorkerDriver>();
+  const toolFor = (id: FactoryDriverId, role: string): WorkerDriver => {
+    // Without a critic of its own, Factory gives the critic's work to the stage reviewer's driver
+    const asRoles = role === "adversarial_critic" ? [role, "stage_reviewer"] : [role];
+    const injected = asRoles.map((r) => effectiveRoleDriverInstances[r]).find((instance) => instance?.id === id);
+    if (injected) return injected;
+    if (!tools.has(id)) tools.set(id, createDriver(id, opts.mockHandler));
+    return tools.get(id)!;
+  };
+  const decorateDriver = ({ id }: WorkerDriver): WorkerDriver =>
+    createGoalMeteredDriver({
+      driver: { id, dispatch: (brief) => toolFor(id, brief.role).dispatch(brief) },
+      store: opts.store,
+      runId: opts.goalRunId,
+      planRevision: opts.planRevision,
+      groupId,
+      initiativeId: opts.initiativeId,
+      limitUsd: limit,
+      governor: opts.governor,
+      ledger: { rootDir: opts.workDir, project: project.config.project.id },
+      metadata: { allowSameVendor },
+    });
 
   // Pre-merge cross-vendor Code Reviewer routed through Factory's FULL wrapped pipeline (Finding #10)
   const preMergeReview: NonNullable<CoordinatorManagedOptions["preMergeReview"]> = async (ctx) => {
@@ -451,8 +350,12 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     const allowed = repairsUsed < maxTaskRepairs;
     if (allowed) {
       repairsUsed++;
-      const cur = opts.store.getRun(opts.spec.id);
-      if (cur) opts.store.upsertRun({ ...cur, repairsUsed });
+      if (opts.onRepairConsumed) {
+        opts.onRepairConsumed(repairsUsed);
+      } else {
+        const cur = opts.store.getRun(opts.spec.id);
+        if (cur) opts.store.upsertRun({ ...cur, repairsUsed });
+      }
     }
     return { allowed, used: repairsUsed, max: maxTaskRepairs };
   };
