@@ -616,9 +616,10 @@ factory:
     merge_strategy: "merge"
     auto_merge_on_approve: true
     prs_dir: ".sdd/prs"
-  budgets:
-    max_wall_minutes: 60
-    # per_worker_timeout_ms: 1200000   # Time for one agent. Without it, the preset decides: demo 10 min, prod 15
+  # Without these, the preset decides: demo gives an agent 10 min and a run 60, prod 15 and 120
+  # budgets:
+  #   per_worker_timeout_ms: 1200000
+  #   max_wall_minutes: 90
 
 context_graph:
   provider: "${contextGraph}"

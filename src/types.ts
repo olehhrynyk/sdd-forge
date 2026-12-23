@@ -404,6 +404,7 @@ export interface SddConfig {
     /** Opt-in zero-cost driver binary/flag & MCP preflight before Stage 0 (IMP-017; default: false) */
     preflight_check?: boolean;
     budgets?: {
+      /** Time for one run. Without it, `factory.preset` decides. */
       max_wall_minutes?: number;
       /** Time for one agent. Without it, `factory.preset` decides. */
       per_worker_timeout_ms?: number;

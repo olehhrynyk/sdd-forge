@@ -12,7 +12,7 @@ import { isListedModel } from "../spend/usage.ts";
 import type { FactoryDriverId, LoadedProject } from "../types.ts";
 import { INCIDENTS_LEDGER_REL_PATH, readIncidents } from "./incidents.ts";
 import { type ProblemCode, PROBLEMS, type Stage } from "./problems.ts";
-import { agentTimeoutMs } from "./presets.ts";
+import { timeLimits } from "./presets.ts";
 import { readRunLedger } from "./reliability.ts";
 import { countMerges, standingOutcomes } from "./trust-ledger.ts";
 
@@ -160,12 +160,14 @@ export function describeSettings(config: LoadedProject["config"]): ProblemSummar
   const found: ProblemSummary["settings"] = [];
   const packs = (config.domain_packs ?? []).filter((p) => p.enabled !== false).map((p) => p.id);
   const has = (...ids: string[]) => (ids.some((id) => packs.includes(id)) ? "yes" : "no");
+  const time = timeLimits({ preset: config.factory?.preset });
   const usual: Record<string, string | undefined> = {
     ...USUAL,
     "quality_checks.etl.enabled": has("data-engineering", "open-data-product"),
     "quality_checks.ai.enabled": has("ai-data-product"),
     "factory.verifier_fallback_driver": config.factory?.driver,
-    "factory.budgets.per_worker_timeout_ms": String(agentTimeoutMs({ preset: config.factory?.preset })),
+    "factory.budgets.per_worker_timeout_ms": String(time.agentMs),
+    "factory.budgets.max_wall_minutes": String(time.runMs / 60_000),
   };
   const walk = (value: unknown, schema: Schema, name: string) => {
     if (schema.properties) {

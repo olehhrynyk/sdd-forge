@@ -51,6 +51,20 @@ describe("Pluggable Orchestrator Runners (local | kestra | symphony | all)", () 
     expect(kestraRaw).toContain("docs --initiative");
     expect(compileProject({ rootDir: tmp, checkOnly: true }).ok).toBe(true);
 
+    // `--preset` wins over the project's own efforts and time limits, so it is only passed on when a person picks one
+    const presetInput = (raw: string) => (Bun.YAML.parse(raw) as Record<string, any>).inputs.find((i: { id: string }) => i.id === "preset").defaults;
+    expect(kestraParsed.variables.common_flags).toContain("{{ inputs.preset == 'project' ? '' : ('--preset ' ~ inputs.preset) }}");
+    expect(presetInput(kestraRaw)).toBe("prod"); // The project has none
+    const configPath = path.join(tmp, ".sdd/config.yaml");
+    const config = Bun.YAML.parse(fs.readFileSync(configPath, "utf8")) as Record<string, any>;
+    config.factory.preset = "demo";
+    config.factory.budgets = { max_wall_minutes: 180, per_worker_timeout_ms: 1_200_000 };
+    fs.writeFileSync(configPath, Bun.YAML.stringify(config, null, 2), "utf8");
+    compileProject({ rootDir: tmp });
+    const withPreset = fs.readFileSync(kestraPath, "utf8");
+    expect(presetInput(withPreset)).toBe("project");
+    expect(withPreset).toContain("timeout: PT200M"); // The run's 180 and one agent more
+
     // 2. Symphony runner -> valid WORKFLOW.md frontmatter + SDD prompt, and prunes .kestra/
     const symphRes = setProjectStack({ rootDir: tmp, factoryRunner: "symphony" });
     expect(symphRes.selectedFactoryRunners).toEqual(["symphony"]);

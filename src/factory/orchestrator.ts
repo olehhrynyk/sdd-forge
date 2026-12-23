@@ -53,7 +53,7 @@ import {
 import { commitsOf, noteRunError, noticeAftermath } from "./aftermath.ts";
 import { keepDecisions, keepOtherInitiatives } from "./decision-guard.ts";
 import { withoutLocalPaths } from "./local-paths.ts";
-import { agentTimeoutMs, getFactoryPreset } from "./presets.ts";
+import { shorterThanPreset, timeLimits } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
 import { noteIncident, recordIncident, recordRunProblems } from "./incidents.ts";
 import { agentProblem, knownStage, notInstalled, type ProblemCode, scopeProblem, type Stage, stageOf } from "./problems.ts";
@@ -164,7 +164,7 @@ export interface RunFactoryOptions {
   preflightMcpLister?: McpToolsLister;
   /** Detect stalled fix loops (identical blocking signature + unchanged diff). Defaults to true for live LLM drivers, false for mock. */
   detectStalls?: boolean;
-  /** Optional wall-clock budget override in milliseconds (defaults to config.factory.budgets.max_wall_minutes) */
+  /** Time for this run in milliseconds. Without it, see `timeLimits`. */
   maxWallMs?: number;
   /** Optional cumulative USD cost ceiling override (IMP-012) */
   maxCostUsd?: number;
@@ -553,7 +553,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     options.enableBackpressure ??
     (driverId !== "mock" && !options.driver);
   const coreStartedAt = performance.now();
-  const coreMaxWallMs = options.maxWallMs ?? (initialProject.config.factory?.budgets?.max_wall_minutes ?? 60) * 60_000;
+  const { agentMs: workerTimeoutMs, runMs: maxWallMs } = timeLimits(initialProject.config.factory, { agentMs: options.workerTimeoutMs, runMs: options.maxWallMs, preset: options.preset });
   const silenceTimeoutMs =
     options.silenceTimeoutMs ?? initialProject.config.factory?.budgets?.silence_timeout_ms ?? 0;
   const mcpPolicy = initialProject.config.factory?.mcp_policy;
@@ -741,7 +741,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           maxRetries: concCfg?.rate_limit_max_retries ?? 3,
           baseDelayMs: options.rateLimitBaseDelayMs ?? concCfg?.rate_limit_base_delay_ms ?? 1500,
           maxDelayMs: concCfg?.rate_limit_max_delay_ms ?? 30_000,
-          remainingWallMs: () => Math.max(0, coreMaxWallMs - (performance.now() - coreStartedAt)),
+          remainingWallMs: () => Math.max(0, maxWallMs - (performance.now() - coreStartedAt)),
           onEvent: options.onEvent,
         });
       },
@@ -796,7 +796,6 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     1,
     50,
   );
-  const workerTimeoutMs = agentTimeoutMs(initialProject.config.factory, { timeoutMs: options.workerTimeoutMs, preset: options.preset });
   const enforceGates = options.enforceStageGatekeepers ?? true;
   const verifyDisk = options.verifyOutputFilesOnDisk ?? true;
   /** Tests run before every review, except in a demo and when the person switched the checks off. */
@@ -812,13 +811,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     }
     for (const warning of await lookUpLatest(initialProject, driverId, modelRun)) options.onEvent?.(`[MODELS] ${warning}`);
   }
-  // `onboard` used to write this value into every project, also where the preset gives more time
-  const presetOfProject = getFactoryPreset(initialProject.config.factory?.preset);
-  if (options.workerTimeoutMs === undefined && !options.preset && presetOfProject && workerTimeoutMs < presetOfProject.perWorkerTimeoutMs) {
-    const minutes = (ms: number) => Number((ms / 60_000).toFixed(1));
-    options.onEvent?.(
-      `[TIME] An agent is stopped after ${minutes(workerTimeoutMs)} min, as factory.budgets.per_worker_timeout_ms says. The preset ${presetOfProject.id} gives it ${minutes(presetOfProject.perWorkerTimeoutMs)}: remove that line from .sdd/config.yaml if you did not choose it.`,
-    );
+  // Somebody who asks for a time or a preset for this run knows what they want
+  if (options.workerTimeoutMs === undefined && options.maxWallMs === undefined && !options.preset) {
+    for (const note of shorterThanPreset(initialProject.config.factory)) options.onEvent?.(`[TIME] ${note}`);
   }
   const requestedRung = options.autonomyRung ?? initialProject.config.factory?.autonomy_rung;
   const rungInfo = requestedRung ? resolveEffectiveAutonomyRung(rootDir, initialProject, requestedRung, callerRootDir) : undefined;
@@ -1123,7 +1118,6 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
   const runStartedAt = performance.now();
   const cfgBudgets = initialProject.config.factory?.budgets;
-  const maxWallMs = options.maxWallMs ?? (cfgBudgets?.max_wall_minutes ?? 60) * 60_000;
   const maxCostUsd = spendLimit.limitUsd;
   const tokenBudgetResolved = resolveEffectiveTokenBudgetLimit(initialProject, {
     maxTokens: options.maxTokens,
