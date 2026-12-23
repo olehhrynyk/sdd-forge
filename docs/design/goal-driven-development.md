@@ -1,6 +1,6 @@
 # Goal & Outcome-Driven Development — Implementation RFC (v4.1)
 
-> **Status:** Locked Implementation RFC (v4.1) — ready for Step 0 prerequisite fixes and Phase 1 implementation.
+> **Status:** Step 0 prerequisite fixes, **Phase 1**, and **Phase 2A** implemented & verified (`PRAGMA user_version = 2` SQLite store, draft-only Architect + serial DAG, `direct-fix` engine, frozen-candidate Mode B PR delivery + merge-only base-refresh, pure `baseSha` Context-Graph, and SQLite cross-group settled findings). Phase 2B–4 remain planned below.
 
 ---
 
@@ -143,7 +143,17 @@ A proof for `OUT-*` on `candidateSha` is valid **if and only if ALL hold**:
 - **Targeted In-Place Edits:** `src/factory/{orchestrator,worktree,user-changes,scope-guard,watchdog,drivers/index,vcs/index,problems,decision-guard}.ts`, `src/tools-runner.ts`, `src/spend/{limit,meter,ledger,usage}.ts`, `src/models.ts`, `src/cli.ts` (`sdd goal init | plan | run | resume | status | approve`)
 - **Phase 1 Exit Criterion:** Crash at every external-effect boundary and resume without repeating any completed paid call, without under-counting any interrupted paid call, and without losing repair limits; prove Factory `DONE` / Gate 6 cannot reach `VERIFIED → HANDED_OFF` when any required outcome is missing, skipped, 0-test, flaky (`INCONCLUSIVE`), weakened, tampered with, or stale against `candidateSha` / `baseSha`, while identical `treeSha` reuses proofs cleanly.
 
-### Phases 2 → 4
-- **Phase 2:** Architect/Planner (typed `{ from, reason: artifact | approval | mutex, ref }` edges, closed built-in `$0.00` Code Nodes, Adopt-OSS-Before-Build + `gate_oss_adoption`, isolated PoC engine), multi-group parallelism + composite inherited leases, Group Observer (`fast_path | adaptive | every_step`), Specialist spawning, Service Harness, Mid-Run Steering, Mode A/B delivery + full-rerun bounded base-refresh, extended `sdd-explainer` brownfield reality check, `direct-fix` & separate framework-root adapter, lean `.sdd/brain/` (separate reviewed PR + `sdd goal learn review`).
+### Phase 2A — Implemented (Draft-Only Architect, Serial Multi-Group DAG, `direct-fix`, Mode B Delivery & Pure Context-Graph)
+- **New Files (5):** `src/goal/{metered-driver,plan,architect,delivery,engines/direct-fix}.ts`
+- **Key Shipped Contracts:**
+  - `PRAGMA user_version = 2` SQLite migrations (`goal_groups`, `plan_approvals`, `settled_findings`, `group_id`-namespaced `pending_edits`, `initiative_id`-tracked `effects`, persisted `delivery_phase` independent of error status).
+  - Replan-safe aggregate goal budget via `createGoalMeteredDriver()` + `computeRemainingLimitForInitiative()` (zero cent-floor bypass).
+  - Draft-only Architect (`<stateDir>/drafts/`) with pure zero-write `collectBuiltinContextGraph()` on detached `baseSha`, `$0` baseline probe inside `sdd goal approve --gate gate_plan` (catching vacuous already-green checks & broken baselines), atomic promotion, and exact `gate_oss_adoption` dependency guardrails.
+  - Managed `direct-fix` engine (`runManagedDirectFixGroup`) with immutable `approvedOutputPaths` across edits & repairs, worktree-private local excludes, pre-merge `cumulativeDiffBudget` + `gate_group_oversize`, fresh `direct-fix` whole-goal outcome repairs (never reopening completed groups), and SQLite `settled_findings` injected only to builders.
+  - Dedicated zero-commit Mode B PR publish-and-observe (`src/goal/delivery.ts`, verifying exact `headRefOid === candidateSha`), merge-only base-refresh (`git merge-tree --write-tree`), post-merge `human_signoff` carryover on identical `treeSha`, and early delivery-phase dispatch.
+  - Separate `.sdd/brain/` store intentionally deferred in favor of pure `baseSha` Context-Graph + `.sdd/constitution.md` + durable SQLite `settled_findings`.
+
+### Phases 2B → 4
+- **Phase 2B:** Multi-group parallelism + composite inherited SQLite leases, Mode A stacked/per-group PRs, Group Observer (`fast_path | adaptive | every_step`), Specialist spawning, Service Harness, Mid-Run Steering, automated `conflict_resolver`, closed read-only Code Nodes, and isolated `poc` engine.
 - **Phase 3:** Typed `fingerprintRootCause()`, combined Escalation Dossier, two-pass at-most-once video capture + `qa-evidence.ts` isolation/quota/crash fixes, durable SQLite Factory UI + live SSE overlay + `scorecard.ts` (**Cost Per Delivered Outcome**).
 - **Phase 4:** `contained` (Docker/Podman isolation) & `RemoteNodeTarget`, operator-approved extensible Environment Resolvers (DBs, social networks, APIs, cloud/K8s), ROI-gated Brain FTS/PoC cache, and redacted `sdd evolve` feedback loop.

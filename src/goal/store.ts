@@ -1309,6 +1309,10 @@ export class GoalStore {
     }));
   }
 
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn).immediate();
+  }
+
   writeQuarantinePatch(tag: string, patchContent: string): string {
     const dir = path.join(this.stateDir, "quarantine");
     fs.mkdirSync(dir, { recursive: true });

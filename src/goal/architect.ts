@@ -715,46 +715,43 @@ export async function promoteArchitectDrafts(opts: PromoteDraftsOptions): Promis
   const acknowledged = baseline?.vacuousOutcomes.length ? `Already green before the work, acknowledged: ${baseline.vacuousOutcomes.join(", ")}.` : undefined;
   const notes = [opts.notes?.trim(), acknowledged].filter(Boolean).join(" ") || null;
 
-  // The store has no transaction over several of its calls to offer, so this borrows its connection
   const { run, approval } = restoringOnError([verificationPlanPath, path.join(path.dirname(verificationPlanPath), "plan.yaml")], () =>
-    store["db"]
-      .transaction(() => {
-        const current = store.getRun(spec.id)!;
-        atomicWriteFileSync(verificationPlanPath, Bun.YAML.stringify(verificationPlan, null, 2));
-        saveExecutionPlan(rootDir, spec.id, executionPlan, spec, specSha, verificationPlanSha);
-        // As the next run will read them
-        const bundle = loadGoalBundle(rootDir, spec.id);
-        const loaded = loadExecutionPlan(rootDir, spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha ?? "");
-        if (bundle.specSha !== specSha || bundle.verificationPlanSha !== verificationPlanSha || loaded?.executionPlanSha !== executionPlanSha) {
-          throw new RunError("settings", `The files in ${path.dirname(verificationPlanPath)} changed during the approval. Approve again.`);
-        }
+    store.transaction(() => {
+      const current = store.getRun(spec.id)!;
+      atomicWriteFileSync(verificationPlanPath, Bun.YAML.stringify(verificationPlan, null, 2));
+      saveExecutionPlan(rootDir, spec.id, executionPlan, spec, specSha, verificationPlanSha);
+      // As the next run will read them
+      const bundle = loadGoalBundle(rootDir, spec.id);
+      const loaded = loadExecutionPlan(rootDir, spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha ?? "");
+      if (bundle.specSha !== specSha || bundle.verificationPlanSha !== verificationPlanSha || loaded?.executionPlanSha !== executionPlanSha) {
+        throw new RunError("settings", `The files in ${path.dirname(verificationPlanPath)} changed during the approval. Approve again.`);
+      }
 
-        const unplanned = current.verificationPlanSha === null && !current.executionPlanSha;
-        const changed = current.specSha !== specSha || current.verificationPlanSha !== verificationPlanSha || current.executionPlanSha !== executionPlanSha;
-        const updated = store.upsertRun({
-          ...current,
-          specSha,
-          verificationPlanSha,
-          executionPlanSha,
-          deliveryMode: executionPlan.delivery_mode,
-          planRevision: changed && !unplanned ? current.planRevision + 1 : current.planRevision,
-          ...(changed ? { candidateSha: null, candidateTreeSha: null, verifiedBaseSha: null } : {}),
-          ...(changed || PLANNING_STATUSES.includes(current.status) ? { status: "PREFLIGHT" as const, problemCode: null, problemDetail: null } : {}),
-        });
-        const recorded = store.recordPlanApproval({
-          goalId: spec.id,
-          runId: updated.runId,
-          gateId: PLAN_GATE_ID,
-          planRevision: updated.planRevision,
-          specSha,
-          verificationPlanSha,
-          executionPlanSha,
-          actor,
-          notes,
-        });
-        return { run: updated, approval: recorded };
-      })
-      .immediate(),
+      const unplanned = current.verificationPlanSha === null && !current.executionPlanSha;
+      const changed = current.specSha !== specSha || current.verificationPlanSha !== verificationPlanSha || current.executionPlanSha !== executionPlanSha;
+      const updated = store.upsertRun({
+        ...current,
+        specSha,
+        verificationPlanSha,
+        executionPlanSha,
+        deliveryMode: executionPlan.delivery_mode,
+        planRevision: changed && !unplanned ? current.planRevision + 1 : current.planRevision,
+        ...(changed ? { candidateSha: null, candidateTreeSha: null, verifiedBaseSha: null } : {}),
+        ...(changed || PLANNING_STATUSES.includes(current.status) ? { status: "PREFLIGHT" as const, problemCode: null, problemDetail: null } : {}),
+      });
+      const recorded = store.recordPlanApproval({
+        goalId: spec.id,
+        runId: updated.runId,
+        gateId: PLAN_GATE_ID,
+        planRevision: updated.planRevision,
+        specSha,
+        verificationPlanSha,
+        executionPlanSha,
+        actor,
+        notes,
+      });
+      return { run: updated, approval: recorded };
+    }),
   );
   clearArchitectDrafts(store);
   return { run, approval, executionPlan, verificationPlan, checkers: drafts.checkers, baseline };

@@ -15,14 +15,17 @@ import { runCommand } from "../../run-command.ts";
 import { type MeteredBrief, type SettledAttempt } from "../../spend/meter.ts";
 import type { FactoryDriverId, FactoryPresetId } from "../../types.ts";
 import { canonicalJson, sha256Text } from "../spec.ts";
-import type { GoalStore } from "../store.ts";
-import type { GoalSpec, VerificationPlan } from "../types.ts";
+import { DEFAULT_GROUP_ID, type GoalStore } from "../store.ts";
+import type { GoalOutcomeIntent, GoalSpec, VerificationPlan } from "../types.ts";
+import { installWorktreeLocalExcludes } from "./direct-fix.ts";
 
 export interface FactoryEngineRunOptions {
   /** Coordinator-owned goal worktree directory (where Factory executes). */
   workDir: string;
   goalRunId: string;
   initiativeId: string;
+  /** Group identifier inside the goal plan (defaults to "default" for single-group Phase 1 goals). */
+  groupId?: string;
   spec: GoalSpec;
   plan: VerificationPlan;
   planRevision: number;
@@ -35,10 +38,17 @@ export interface FactoryEngineRunOptions {
   preset?: FactoryPresetId;
   model?: RoleFlag;
   effort?: RoleFlag;
-  /** Authoritative cumulative goal limit in USD (adjusted only for abandoned calls outside the Factory spend ledger). */
+  /** Authoritative cumulative goal limit in USD. */
   cumulativeLimitUsd?: number;
   maxWallMs?: number;
   allowSameVendorReview?: boolean;
+  /** Phase 2A managed group extensions. */
+  groupOutcomes?: GoalOutcomeIntent[];
+  groupObjective?: string;
+  approvedOutputPaths?: string[];
+  dependencyGuard?: CoordinatorManagedOptions["dependencyGuard"];
+  settledFindingsContext?: string[];
+  onSettledBlockingFindings?: CoordinatorManagedOptions["onSettledBlockingFindings"];
   onEvent?: (msg: string) => void;
 }
 
@@ -114,15 +124,21 @@ export function freezeCleanCandidate(workDir: string): { candidateSha: string; c
   return { candidateSha: head.stdout, candidateTreeSha: tree.stdout };
 }
 
-function buildGoalInlineContext(spec: GoalSpec): { label: string; content: string } {
+function buildGoalInlineContext(
+  spec: GoalSpec,
+  groupOutcomes?: GoalOutcomeIntent[],
+  groupObjective?: string,
+): { label: string; content: string } {
+  const outcomes = groupOutcomes && groupOutcomes.length > 0 ? groupOutcomes : spec.expected_outcomes;
   const lines = [
     `# Goal Contract: ${spec.title} (${spec.id})`,
     "",
     "## Goal",
     spec.goal,
+    ...(groupObjective ? ["", "## Current Group Objective", groupObjective] : []),
     "",
     "## Expected Outcomes (Immutable — Verified Independently)",
-    ...spec.expected_outcomes.map((o) => {
+    ...outcomes.map((o) => {
       const metric = o.metric
         ? ` [metric: ${o.metric.metric} ${o.metric.operator} ${o.metric.threshold}${o.metric.unit ? ` ${o.metric.unit}` : ""}]`
         : "";
@@ -261,8 +277,24 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     opts.onEvent?.(`[VENDOR] ${crossVendor.reason}`);
   }
 
+  const groupId = opts.groupId ?? DEFAULT_GROUP_ID;
+  installWorktreeLocalExcludes(opts.workDir);
+
   const maxTaskRepairs = Math.max(0, opts.spec.policy?.max_task_repairs ?? 2);
   let repairsUsed = opts.store.getRun(opts.spec.id)?.repairsUsed ?? 0;
+
+  // Authoritative replan-safe aggregate budget check before starting any Factory call (Slice 1)
+  const limit = opts.cumulativeLimitUsd ?? null;
+  const factoryMaxCostUsd = opts.store.computeRemainingLimitForInitiative(opts.goalRunId, opts.initiativeId, limit);
+  if ((factoryMaxCostUsd !== null && factoryMaxCostUsd <= 0) || (limit !== null && opts.store.totalCommittedSpendUsd(opts.goalRunId) >= limit)) {
+    return {
+      status: "BUDGET_EXCEEDED",
+      problemCode: "budget",
+      reason: `Goal budget ($${(limit ?? 0).toFixed(2)}) exhausted before starting group '${groupId}'.`,
+      repairsUsed,
+      spentUsd: opts.store.totalCommittedSpendUsd(opts.goalRunId),
+    };
+  }
 
   // Protect all pinned checker paths across all bindings so workers cannot tamper with them (E8)
   const extraProtectedPaths = [
@@ -273,7 +305,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
   const replayReadonly: NonNullable<CoordinatorManagedOptions["replayReadonly"]> = (brief, drvId) => {
     const stepId = `${brief.stage}:${brief.taskId ?? brief.role}`;
     const inputDigest = computeImmutableReadonlyDigest(brief, drvId);
-    const completed = opts.store.findCompletedEffect(opts.goalRunId, opts.planRevision, stepId, inputDigest);
+    const completed = opts.store.findCompletedEffect(opts.goalRunId, opts.planRevision, stepId, inputDigest, groupId);
     const cached = completed?.metadata.cachedResult as WorkerResult | undefined;
     if (cached && typeof cached.ok === "boolean") {
       // Strip usage on replay so orchestrator totals never double-count tokens or spend
@@ -304,7 +336,8 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
         effectId: attemptId,
         runId: opts.goalRunId,
         planRevision: opts.planRevision,
-        groupId: "default",
+        groupId,
+        initiativeId: opts.initiativeId,
         stepId,
         attempt: attemptNum,
         inputDigest,
@@ -424,14 +457,6 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     return { allowed, used: repairsUsed, max: maxTaskRepairs };
   };
 
-  // Single authoritative cumulative budget: subtract ONLY abandoned calls not recorded in Factory's spend ledger (Finding #12)
-  const abandonedUsd = opts.store
-    .listEffects(opts.goalRunId)
-    .filter((e) => e.status === "abandoned")
-    .reduce((sum, e) => sum + e.settledUsd, 0);
-  const factoryMaxCostUsd =
-    opts.cumulativeLimitUsd !== undefined ? Math.max(0.01, opts.cumulativeLimitUsd - abandonedUsd) : undefined;
-
   const factoryRes = await runFactory({
     rootDir: opts.workDir,
     initiativeId: opts.initiativeId,
@@ -442,7 +467,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     preset: opts.preset,
     model: effectiveModelFlag,
     effort: effectiveEffortFlag,
-    maxCostUsd: factoryMaxCostUsd,
+    maxCostUsd: factoryMaxCostUsd ?? undefined,
     maxWallMs: opts.maxWallMs ?? (opts.spec.policy?.max_wall_minutes ? opts.spec.policy.max_wall_minutes * 60_000 : undefined),
     autonomous: true,
     vcsProvider: "disabled",
@@ -451,13 +476,18 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     onEvent: opts.onEvent,
     coordinatorManaged: {
       goalRunId: opts.goalRunId,
-      goalContext: buildGoalInlineContext(opts.spec),
+      goalContext: buildGoalInlineContext(opts.spec, opts.groupOutcomes, opts.groupObjective),
       extraProtectedPaths,
+      ...(opts.approvedOutputPaths ? { approvedOutputPaths: opts.approvedOutputPaths } : {}),
+      ...(opts.dependencyGuard ? { dependencyGuard: opts.dependencyGuard } : {}),
+      ...(opts.settledFindingsContext ? { settledFindingsContext: opts.settledFindingsContext } : {}),
+      ...(opts.onSettledBlockingFindings ? { onSettledBlockingFindings: opts.onSettledBlockingFindings } : {}),
       replayReadonly,
       loadPendingEdit: (key) => {
         const rec = opts.store.getPendingEdit({
           runId: opts.goalRunId,
           planRevision: opts.planRevision,
+          groupId,
           taskId: key.taskId,
           stage: key.stage,
           baseSha: key.baseSha,
@@ -481,6 +511,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
           opts.store.clearPendingEdit({
             runId: opts.goalRunId,
             planRevision: opts.planRevision,
+            groupId,
             taskId: key.taskId,
             stage: key.stage,
             baseSha: key.baseSha,
@@ -490,6 +521,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
         opts.store.savePendingEdit({
           runId: opts.goalRunId,
           planRevision: opts.planRevision,
+          groupId,
           taskId: key.taskId,
           stage: key.stage,
           baseSha: record.baseSha,

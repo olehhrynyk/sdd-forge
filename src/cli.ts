@@ -83,9 +83,19 @@ import {
   runDataProductFuzz,
 } from "./factory/operations.ts";
 import { runFactory } from "./factory/orchestrator.ts";
-import { approveGoalGate, getGoalStatus, runGoal } from "./goal/coordinator.ts";
+import {
+  approveGoalGate,
+  approveGoalOssAdoption,
+  approveGoalPlan,
+  getGoalStatus,
+  OSS_GATE_ID,
+  planGoalWithArchitect,
+  runGoal,
+} from "./goal/coordinator.ts";
+import { PLAN_GATE_ID } from "./goal/architect.ts";
 import { GoalStore } from "./goal/store.ts";
 import { initGoalScaffold, loadGoalSpecOnly, pinCheckerBlobs, saveVerificationPlan } from "./goal/spec.ts";
+import type { GoalDeliveryMode } from "./goal/types.ts";
 import type { StructuredReporterKind } from "./goal/types.ts";
 import { parseCommandArgs } from "./tools-runner.ts";
 import { buildFactoryRetro, emitPostmortemConstraints, skipUnchangedRun } from "./factory/reliability.ts";
@@ -860,6 +870,37 @@ async function main() {
     }
 
     if (subcommand === "plan") {
+      if (flags.architect) {
+        const delivery = typeof flags.delivery === "string" ? (flags.delivery.trim() as GoalDeliveryMode) : undefined;
+        const maxCost = typeof flags["max-cost"] === "string"
+          ? Number(flags["max-cost"])
+          : typeof flags["max-cost-usd"] === "string"
+            ? Number(flags["max-cost-usd"])
+            : undefined;
+        const planned = await planGoalWithArchitect({
+          rootDir,
+          goalId,
+          driverId: typeof flags.driver === "string" ? (flags.driver as FactoryDriverId) : undefined,
+          preset: typeof flags.preset === "string" ? (flags.preset as FactoryPresetId) : undefined,
+          model: typeof flags.model === "string" ? parseRoleFlag("--model", flags.model) : undefined,
+          effort: typeof flags.effort === "string" ? parseRoleFlag("--effort", flags.effort) : undefined,
+          maxCostUsd: maxCost !== undefined && Number.isFinite(maxCost) ? maxCost : undefined,
+          deliveryMode: delivery,
+          remote: typeof flags.remote === "string" ? flags.remote : undefined,
+          onEvent: (msg) => (flags.json ? console.error(msg) : console.log(msg)),
+        });
+        if (flags.json) {
+          console.log(JSON.stringify(planned, null, 2));
+        } else {
+          console.log(`Drafted plan for '${goalId}' (${planned.drafts.executionPlan.groups.length} group(s), delivery=${planned.drafts.executionPlan.delivery_mode}): ${planned.drafts.paths.draftsDir}`);
+          for (const g of planned.drafts.executionPlan.groups) {
+            console.log(`  group ${g.id} [${g.engine}]: ${g.title}`);
+          }
+          console.log(`Next: inspect drafts and approve with 'sdd goal approve --id ${goalId} --gate ${PLAN_GATE_ID} --actor <name>'`);
+        }
+        return;
+      }
+
       // Load only goal.yaml so replanning works cleanly even when an older verification_plan.yaml is stale (Finding #8)
       const base = loadGoalSpecOnly(rootDir, goalId);
       const rawCmd = typeof flags.command === "string" ? flags.command.trim() : "";
@@ -942,10 +983,14 @@ async function main() {
         console.log(`Goal '${goalId}': not started yet.`);
         return;
       }
-      console.log(`Goal '${goalId}' [${st.run.status}] run=${st.run.runId}`);
+      console.log(`Goal '${goalId}' [${st.run.status}] run=${st.run.runId}${st.run.deliveryPhase && st.run.deliveryPhase !== "none" ? ` delivery=${st.run.deliveryPhase}` : ""}`);
       if (st.run.candidateSha) console.log(`  candidate: ${st.run.candidateSha.slice(0, 12)} (tree=${st.run.candidateTreeSha?.slice(0, 12) ?? "-"})`);
+      if (st.run.prUrl) console.log(`  pr: #${st.run.prId ?? ""} ${st.run.prUrl}`);
       console.log(`  spend: $${st.run.spentUsd.toFixed(2)}${st.run.limitUsd !== null ? ` / $${st.run.limitUsd.toFixed(2)}` : ""} | repairs: ${st.run.repairsUsed}`);
       if (st.run.problemDetail) console.log(`  note: ${st.run.problemDetail}`);
+      for (const g of st.groups) {
+        console.log(`  group ${g.groupId} [${g.engine}]: ${g.status}${g.headSha ? ` @ ${g.headSha.slice(0, 8)}` : ""}`);
+      }
       for (const p of st.proofs) {
         console.log(`  outcome ${p.outcomeId}: ${p.verdict}${p.reusedFromCache ? " (cached tree)" : ""} — ${p.summary}`);
       }
@@ -955,11 +1000,39 @@ async function main() {
     if (subcommand === "approve") {
       const gateId = typeof flags.gate === "string" ? flags.gate.trim() : "gate_6_promote";
       const actor = typeof flags.actor === "string" && flags.actor.trim() ? flags.actor.trim() : (process.env.USER ?? "human");
+      if (gateId === PLAN_GATE_ID) {
+        const promoted = await approveGoalPlan({
+          rootDir,
+          goalId,
+          actor,
+          notes: typeof flags.note === "string" ? flags.note : undefined,
+          ackBaselinePass: Boolean(flags["ack-baseline-pass"]),
+          allowPinUpdate: Boolean(flags["allow-pin-update"]),
+        });
+        console.log(`Approved plan (${promoted.approval.executionPlanSha.slice(0, 12)}) for '${goalId}' rev=${promoted.run.planRevision} by ${promoted.approval.actor}.`);
+        return;
+      }
+      if (gateId === OSS_GATE_ID) {
+        const allowedManifestFiles =
+          typeof flags["allow-manifests"] === "string"
+            ? flags["allow-manifests"].split(",").map((s) => s.trim()).filter(Boolean)
+            : undefined;
+        const rec = approveGoalOssAdoption({
+          rootDir,
+          goalId,
+          actor,
+          allowedManifestFiles,
+          notes: typeof flags.note === "string" ? flags.note : undefined,
+        });
+        console.log(`Recorded SQLite OSS approval #${rec.id} for '${goalId}' plan=${rec.executionPlanSha.slice(0, 12)} by ${rec.actor}.`);
+        return;
+      }
       const rec = approveGoalGate({
         rootDir,
         goalId,
         gateId,
         actor,
+        groupId: typeof flags.group === "string" ? flags.group.trim() : undefined,
         notes: typeof flags.note === "string" ? flags.note : undefined,
       });
       console.log(`Recorded SQLite approval #${rec.id} for '${goalId}' gate=${rec.gateId} candidate=${rec.candidateSha.slice(0, 12)} by ${rec.actor}.`);
@@ -980,6 +1053,7 @@ async function main() {
       : typeof flags["max-cost-usd"] === "string"
         ? Number(flags["max-cost-usd"])
         : undefined;
+    const maxBaseRefreshes = typeof flags["max-base-refreshes"] === "string" ? Number(flags["max-base-refreshes"]) : undefined;
 
     const res = await runGoal({
       rootDir,
@@ -990,6 +1064,13 @@ async function main() {
       model: typeof flags.model === "string" ? parseRoleFlag("--model", flags.model) : undefined,
       effort: typeof flags.effort === "string" ? parseRoleFlag("--effort", flags.effort) : undefined,
       maxCostUsd: maxCost !== undefined && Number.isFinite(maxCost) ? maxCost : undefined,
+      maxBaseRefreshes: maxBaseRefreshes !== undefined && Number.isFinite(maxBaseRefreshes) ? maxBaseRefreshes : undefined,
+      deliveryMode: typeof flags.delivery === "string" ? (flags.delivery.trim() as GoalDeliveryMode) : undefined,
+      deliveryProvider:
+        typeof flags.provider === "string" && (flags.provider === "github" || flags.provider === "gitlab")
+          ? flags.provider
+          : undefined,
+      remote: typeof flags.remote === "string" ? flags.remote : undefined,
       allowSameVendorReview: Boolean(flags["allow-same-vendor-review"]),
       noProofCache: Boolean(flags["no-proof-cache"]),
       onEvent: (msg) => (flags.json ? console.error(msg) : console.log(msg)),
@@ -1001,7 +1082,7 @@ async function main() {
       console.log(`Goal '${goalId}' -> ${res.run.status} (candidate=${res.run.candidateSha?.slice(0, 12) ?? "-"}, spend=$${res.run.spentUsd.toFixed(2)})`);
       if (res.run.problemDetail) console.log(`Detail: ${res.run.problemDetail}`);
     }
-    if (!["VERIFIED", "HANDED_OFF"].includes(res.run.status)) process.exit(1);
+    if (!["VERIFIED", "HANDED_OFF", "PR_OPEN", "DELIVERED"].includes(res.run.status)) process.exit(1);
     return;
   }
 

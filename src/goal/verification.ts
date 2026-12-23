@@ -40,6 +40,12 @@ export interface VerifyCandidateOptions {
   verificationPlanSha: string;
   planRevision: number;
   candidateSha: string;
+  /** Optional Phase 2A strict approval binding & post-merge human_signoff carryover. */
+  runId?: string;
+  executionPlanSha?: string | null;
+  verifiedBaseSha?: string | null;
+  priorVerifiedCandidateSha?: string | null;
+  priorVerifiedTreeSha?: string | null;
   noProofCache?: boolean;
   timeoutMs?: number;
   now?: () => Date;
@@ -434,14 +440,32 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
     });
 
     if (binding.verification_kind === "human_signoff") {
-      const approval = opts.store.hasCurrentApproval({
+      const baseQuery = {
         goalId: opts.spec.id,
+        ...(opts.runId ? { runId: opts.runId } : {}),
         gateId: `outcome:${binding.outcome_id}`,
-        candidateSha: opts.candidateSha,
         planRevision: opts.planRevision,
         specSha: opts.specSha,
         verificationPlanSha: opts.verificationPlanSha,
+        ...(opts.executionPlanSha !== undefined ? { executionPlanSha: opts.executionPlanSha } : {}),
+      };
+      const directApproval = opts.store.hasCurrentApproval({
+        ...baseQuery,
+        candidateSha: opts.candidateSha,
+        ...(opts.verifiedBaseSha !== undefined ? { verifiedBaseSha: opts.verifiedBaseSha } : {}),
       });
+      // Carry over pre-merge human_signoff ONLY when post-merge merged commit has the EXACT same treeSha (Slice 4)
+      const carriedApproval =
+        !directApproval &&
+        opts.priorVerifiedCandidateSha &&
+        opts.priorVerifiedTreeSha &&
+        opts.priorVerifiedTreeSha === treeSha
+          ? opts.store.hasCurrentApproval({
+              ...baseQuery,
+              candidateSha: opts.priorVerifiedCandidateSha,
+            })
+          : null;
+      const approval = directApproval ?? carriedApproval;
       if (approval) {
         const rec: OutcomeProofRecord = {
           proofKey,
@@ -457,9 +481,11 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
           testsFailed: 0,
           testsSkipped: 0,
           metricValue: null,
-          reusedFromCache: false,
-          summary: `Human sign-off approved by ${approval.actor} at ${approval.approvedAt}.`,
-          details: { approvalId: approval.id, actor: approval.actor },
+          reusedFromCache: Boolean(carriedApproval),
+          summary: carriedApproval
+            ? `Human sign-off carried over on identical tree from ${approval.actor} at ${approval.approvedAt}.`
+            : `Human sign-off approved by ${approval.actor} at ${approval.approvedAt}.`,
+          details: { approvalId: approval.id, actor: approval.actor, carriedOver: Boolean(carriedApproval) },
           verifiedAt: approval.approvedAt,
         };
         opts.store.saveProof(rec);
