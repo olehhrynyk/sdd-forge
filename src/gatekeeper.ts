@@ -17,7 +17,7 @@ import { computeTaskWaves, loadProject, resolveEffectiveGates } from "./loader.t
 import { scanContentForSecrets } from "./secret-scanner.ts";
 import { checkSqlAndDataModel } from "./sql-check.ts";
 import { checkTestIntegrity } from "./test-integrity-check.ts";
-import type { LoadedProject } from "./types.ts";
+import type { LoadedProject, SddContext } from "./types.ts";
 
 export type GatekeeperStage = "inputs" | "explainer" | "interviewer" | "spec" | "planner" | "code" | "review" | "etl" | "ai";
 
@@ -26,6 +26,21 @@ export interface StageCheckResult {
   ok: boolean;
   failures: string[];
   warnings: string[];
+}
+
+/** The line `sdd check --stage` prints. */
+export const stageCheckVerdict = ({ stage, ok, failures }: StageCheckResult): string =>
+  ok ? `PASS: Stage '${stage}' gatekeeper verified.` : `FAIL: Stage '${stage}' gatekeeper failed (${failures.length} failure(s)):`;
+
+/** What the state file keeps of a check: also which command repeats it and what that prints. */
+export function stageCheckRecord(check: StageCheckResult, options: { verifyOutputFilesOnDisk: boolean }): SddContext["checks"][string] {
+  return {
+    status: check.ok ? "pass" : "fail",
+    ran_at: new Date().toISOString(),
+    command: `sdd check --stage ${check.stage}${options.verifyOutputFilesOnDisk ? "" : " --skip-disk"}`,
+    result: [stageCheckVerdict(check), ...check.failures].join(" "),
+    failures: check.failures,
+  };
 }
 
 const SLOP_PATTERNS: Array<{ label: string; regex: RegExp }> = [

@@ -7,7 +7,7 @@ import { refreshContextGraph } from "../context-graph.ts";
 import { sumTokenUsages, applyProjectPricing } from "../cost-tracker.ts";
 import { runPostRunSelfImprove } from "../evolve.ts";
 import { FIX_LOCAL_FILES, type FixReview, fixDiff, fixReviewTask, isFix, measureFix, openNotes, recordFixChange } from "../fix.ts";
-import { evaluateStageGate, evaluateStaticReviewArtifacts, type GatekeeperStage } from "../gatekeeper.ts";
+import { evaluateStageGate, evaluateStaticReviewArtifacts, type GatekeeperStage, stageCheckRecord } from "../gatekeeper.ts";
 import { checkInputsHygiene } from "../inputs-hygiene.ts";
 import { computeInputsFingerprint } from "../inputs-manifest.ts";
 import { loadProject, resolveEffectiveGates } from "../loader.ts";
@@ -92,7 +92,8 @@ import {
 import { holdBackUserFiles, listHeldProjectFiles, listUncommittedUserFiles } from "./user-changes.ts";
 import { approveGate, persistContext, planNextFactoryAction } from "./state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome } from "./trust-ledger.ts";
-import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver } from "./types.ts";
+import { INPUTS_THAT_COUNT } from "./review-rules.ts";
+import type { FactoryRunResult, FactoryTimelineEntry, WorkerBrief, WorkerDriver, WorkerResult } from "./types.ts";
 import { createVcsAdapter, stampVerificationAttestation, type VcsAdapter } from "./vcs/index.ts";
 import {
   acquireInitiativeWorktree,
@@ -823,6 +824,16 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     }
   };
 
+  /** Checks a stage and writes down what was run and what came out, in the state and in the audit trail. */
+  const runStageCheck = (proj: LoadedProject, checkKey: GatekeeperStage) => {
+    const check = evaluateStageGate(proj, checkKey, { verifyOutputFilesOnDisk: verifyDisk });
+    const record = stageCheckRecord(check, { verifyOutputFilesOnDisk: verifyDisk });
+    proj.context.checks[checkKey] = record;
+    appendAudit(rootDir, proj.context.artifacts?.audit_trail_path, proj.context.stage.current, "factory:gatekeeper", record.command!, check.ok ? "PASS" : "FAIL", record.result!);
+    return check;
+  };
+
+  let lastCompile: string | null = null;
   const maybeCompileProjections = (stageName: string) => {
     if (
       options.dryRun ||
@@ -836,6 +847,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       options.onEvent?.(
         `[COMPILE] Synced projections after ${stageName} (${compiled.updated.length} updated, ${compiled.created.length} created).`,
       );
+      if (stageName === "start") return;
+      lastCompile = `Compiled ${compiled.totalFiles} files (${compiled.created.length} created, ${compiled.updated.length} updated). All are up to date.`;
+      appendAudit(rootDir, initialProject.context.artifacts?.audit_trail_path, stageName, "factory:compiler", "sdd compile", "PASS", lastCompile);
     } catch {
       // Ignore in minimal mock fixtures lacking full adapter paths
     }
@@ -1781,10 +1795,17 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       const priorPhaseBlocking = lastPhaseBlockingByStage[action.stage] ?? [];
       const phaseReviewObjective =
         priorPhaseCycles > 0 && priorPhaseBlocking.length > 0
-          ? `CONVERGENT RE-REVIEW (Cycle ${priorPhaseCycles + 1}) for stage '${action.stage}': Verify ONLY that the prior blocking finding(s) (${priorPhaseBlocking.map((b) => `[${b.id}] ${b.description}`).join("; ")}) are resolved and check for direct regressions introduced by the fix. Do NOT introduce net-new unrelated scope or wishlist findings.${draftRungPolicyNote}`
-          : `Independently audit the outputs of SDD stage '${action.stage}' for accuracy, completeness, PII safety, and constitution compliance. Report any blocking gaps in a single exhaustive pass or confirm PASS.${draftRungPolicyNote}`;
+          ? `CONVERGENT RE-REVIEW (Cycle ${priorPhaseCycles + 1}) for stage '${action.stage}': Verify ONLY that the prior blocking finding(s) (${priorPhaseBlocking.map((b) => `[${b.id}] ${b.description}`).join("; ")}) are resolved and check for direct regressions introduced by the fix. Do NOT introduce net-new unrelated scope or wishlist findings. ${INPUTS_THAT_COUNT}${draftRungPolicyNote}`
+          : `Independently audit the outputs of SDD stage '${action.stage}' for accuracy, completeness, PII safety, and constitution compliance. Report any blocking gaps in a single exhaustive pass or confirm PASS. ${INPUTS_THAT_COUNT}${draftRungPolicyNote}`;
+      // Right before each review, so it never judges by a check from before the last repair
+      const checkKey = enforceGates ? stageToCheckKey(action.stage) : null;
+      const check = checkKey ? runStageCheck(project, checkKey) : null;
+      if (check) persistContext(rootDir, project.context, contextPath);
+      const checkFailed = check !== null && !check.ok;
+      const checkRecord = checkKey ? project.context.checks[checkKey] : null;
+      const reviewedBy = checkFailed ? "gatekeeper" : `stage_reviewer[${revDriverId}]`;
       options.onEvent?.(
-        `[START] step ${step} PHASE_REVIEW(${action.stage}${priorPhaseCycles > 0 ? `, re-review cycle ${priorPhaseCycles + 1}` : ""}) via stage_reviewer/${model} (driver=${revDriverId})...`,
+        checkFailed ? `[CHECK] '${checkRecord!.command}' found ${check.failures.length} problem(s) in '${action.stage}': no review yet.` : `[START] step ${step} PHASE_REVIEW(${action.stage}${priorPhaseCycles > 0 ? `, re-review cycle ${priorPhaseCycles + 1}` : ""}) via stage_reviewer/${model} (driver=${revDriverId})...`,
       );
       const brief: WorkerBrief = {
         runId,
@@ -1802,6 +1823,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
           ...(project.context.artifacts?.scan_results ?? []),
         ],
+        inlineContext: checkRecord
+          ? [{ label: "Checks the Factory ran right before this review", content: [checkRecord.command, checkRecord.result, ...(lastCompile ? ["sdd compile", lastCompile] : [])].join("\n") }]
+          : undefined,
         objective: `${phaseReviewObjective}${budgetWrapUpSuffix}`,
         timeoutMs: workerTimeoutMs,
         accessMode: "readonly",
@@ -1809,7 +1833,15 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       };
 
       const phaseReviewBefore = enforceDiffScope ? captureWorkspaceMutationSnapshot(rootDir) : null;
-      const res = await revDriver.dispatch(brief);
+      // A failed check is a finding like any other, but free
+      const res: WorkerResult = checkFailed
+        ? {
+            ok: false,
+            summary: checkRecord!.result!,
+            durationMs: 0,
+            issues: check.failures.map((failure, i) => ({ id: `CHECK-${i + 1}`, axis: "standards", severity: "blocking", description: failure, evidence: checkRecord!.command!, status: "open" })),
+          }
+        : await revDriver.dispatch(brief);
       const reloaded = loadProject(rootDir, loadOpts);
       const phaseReviewGuard = enforceReadonlyOrVerifyGuard(
         `phase_review:${action.stage}`,
@@ -1843,28 +1875,29 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         const findingSummary = res.error ?? blocking.map((b) => `[${b.id}] ${b.description} (${b.evidence})`).join("; ") ?? res.summary;
         reloaded.context.phase_reviews[action.stage] = {
           status: "fail",
-          reviewer_driver: revDriverId,
-          reviewer_model: model,
+          ...(checkFailed ? { reviewer_driver: "gatekeeper" } : { reviewer_driver: revDriverId, reviewer_model: model }),
           reviewed_at: new Date().toISOString(),
           notes: findingSummary.slice(0, 500),
         };
         reloaded.context.issues = [...(reloaded.context.issues ?? []), ...blocking];
         persistContext(rootDir, reloaded.context, contextPath);
-        appendAudit(
-          rootDir,
-          reloaded.context.artifacts?.audit_trail_path,
-          action.stage,
-          `factory:stage_reviewer:${revDriverId}`,
-          `sdd-factory:phase-review-${action.stage}`,
-          "FAIL",
-          findingSummary,
-        );
+        if (!checkFailed) {
+          appendAudit(
+            rootDir,
+            reloaded.context.artifacts?.audit_trail_path,
+            action.stage,
+            `factory:stage_reviewer:${revDriverId}`,
+            `sdd-factory:phase-review-${action.stage}`,
+            "FAIL",
+            findingSummary,
+          );
+        }
         timeline.push({
           timestamp: new Date().toISOString(),
           step,
-          action: `PHASE_REVIEW(${action.stage})`,
-          role: `stage_reviewer[${revDriverId}]`,
-          model,
+          action: checkFailed ? `CHECK_STAGE(${checkKey})` : `PHASE_REVIEW(${action.stage})`,
+          role: reviewedBy,
+          model: checkFailed ? "deterministic" : model,
           verdict: "FAIL",
           durationMs: res.durationMs,
           usage: res.usage,
@@ -1875,8 +1908,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             rootDir,
             pr: activePr,
             comment: {
-              author: `stage_reviewer[${revDriverId}]`,
-              role: "stage_reviewer",
+              author: reviewedBy,
+              role: checkFailed ? "gatekeeper" : "stage_reviewer",
               stage: `phase_review:${action.stage}`,
               verdict: "FAIL",
               body: res.error ?? res.summary,
@@ -1899,7 +1932,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             runId,
             status: "BLOCKED",
             driver: revDriverId,
-            blockedReason: `Phase review for '${action.stage}' (${revDriverId}/${model}) rejected: ${findingSummary}`,
+            blockedReason: `${checkFailed ? `The check of '${action.stage}'` : `Phase review for '${action.stage}' (${revDriverId}/${model})`} rejected: ${findingSummary}`,
             fixCyclesUsed,
             stepsExecuted: step,
             totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
@@ -1909,11 +1942,14 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
         const nextStageCycle = stageFixUsed + 1;
         phaseFixCyclesByStage[action.stage] = nextStageCycle;
-        lastPhaseBlockingByStage[action.stage] = blocking.map((b) => ({
-          id: b.id,
-          description: b.description,
-          evidence: b.evidence,
-        }));
+        // Only what a reviewer found: with nothing in here, the next review is still a full one
+        if (!checkFailed) {
+          lastPhaseBlockingByStage[action.stage] = blocking.map((b) => ({
+            id: b.id,
+            description: b.description,
+            evidence: b.evidence,
+          }));
+        }
         fixCyclesUsed++;
         step++;
         const authorRoleByStage: Record<string, string> = {
@@ -1947,7 +1983,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             ...(reloaded.context.artifacts?.spec_path ? [reloaded.context.artifacts.spec_path] : []),
             ...(reloaded.context.artifacts?.scan_results ?? []),
           ],
-          objective: `Address ALL blocking findings raised by independent reviewer (${revDriverId}) for stage '${action.stage}' in canonical .sdd/ files (compiled projections like openspec/ will be auto-recompiled right after you finish):\n${numberedFindings}`,
+          objective: `Address ALL blocking findings raised by ${checkFailed ? "the Factory's own check" : `independent reviewer (${revDriverId})`} for stage '${action.stage}' in canonical .sdd/ files (compiled projections like openspec/ will be auto-recompiled right after you finish):\n${numberedFindings}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "edit",
         });
@@ -2111,12 +2147,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       }
 
       if (enforceGates) {
-        const intCheck = evaluateStageGate(reloaded, "interviewer", { verifyOutputFilesOnDisk: verifyDisk });
-        reloaded.context.checks.interviewer = {
-          status: intCheck.ok ? "pass" : "fail",
-          ran_at: new Date().toISOString(),
-          failures: intCheck.failures,
-        };
+        const intCheck = runStageCheck(reloaded, "interviewer");
         if (!intCheck.ok) {
           reloaded.context.stage.current = "requirements";
           reloaded.context.stage.status = "check_failed";
@@ -2498,12 +2529,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
       // Run deterministic gatekeeper check if applicable
       if (enforceGates && checkKey) {
-        const gateCheck = evaluateStageGate(reloaded, checkKey, { verifyOutputFilesOnDisk: verifyDisk });
-        reloaded.context.checks[checkKey] = {
-          status: gateCheck.ok ? "pass" : "fail",
-          ran_at: new Date().toISOString(),
-          failures: gateCheck.failures,
-        };
+        const gateCheck = runStageCheck(reloaded, checkKey);
         if (!gateCheck.ok) {
           reloaded.context.stage.current = action.stage;
           reloaded.context.stage.status = "check_failed";
@@ -3161,8 +3187,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             if (!skippedReviewForTestFailure) {
               const isWaveReReview = waveFixCycles > 0 && lastWaveBlocking.length > 0;
               const waveReviewObjective = isWaveReReview
-                ? `CONVERGENT RE-REVIEW (Cycle ${waveFixCycles + 1}) of Wave ${action.waveIndex} tasks [${waveTaskIds}]. Verify ONLY that the previously raised blocking findings are resolved and caused no direct regressions — do NOT introduce new wishlist or net-new scope findings. Previously raised blocking findings:\n${lastWaveBlocking.map((b) => `- [${b.id}] ${b.description}${b.evidence ? ` (${b.evidence})` : ""}`).join("\n")}${draftRungPolicyNote}${budgetWrapUpSuffix}`
-                : `Independently audit Wave ${action.waveIndex} tasks [${waveTaskIds}] for seam integrity, SQL/data-model hygiene, PII safety, and spec fidelity before Wave ${action.waveIndex + 1} begins. Perform an EXHAUSTIVE single-pass audit and report EVERY blocking defect in one complete list so the fix cycle converges cleanly.${waveLenses.reviewObjectiveAddendum}${draftRungPolicyNote}${budgetWrapUpSuffix}`;
+                ? `CONVERGENT RE-REVIEW (Cycle ${waveFixCycles + 1}) of Wave ${action.waveIndex} tasks [${waveTaskIds}]. Verify ONLY that the previously raised blocking findings are resolved and caused no direct regressions — do NOT introduce new wishlist or net-new scope findings. ${INPUTS_THAT_COUNT} Previously raised blocking findings:\n${lastWaveBlocking.map((b) => `- [${b.id}] ${b.description}${b.evidence ? ` (${b.evidence})` : ""}`).join("\n")}${draftRungPolicyNote}${budgetWrapUpSuffix}`
+                : `Independently audit Wave ${action.waveIndex} tasks [${waveTaskIds}] for seam integrity, SQL/data-model hygiene, PII safety, and spec fidelity before Wave ${action.waveIndex + 1} begins. Perform an EXHAUSTIVE single-pass audit and report EVERY blocking defect in one complete list so the fix cycle converges cleanly. ${INPUTS_THAT_COUNT}${waveLenses.reviewObjectiveAddendum}${draftRungPolicyNote}${budgetWrapUpSuffix}`;
 
               options.onEvent?.(
                 `[START] step ${step} WAVE_${action.waveIndex}_REVIEW via stage_reviewer/${waveRevModel.model} (driver=${waveRevDriverId})...`,
@@ -3544,12 +3570,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         // Check if all tasks are now done -> run Stage 4 code gatekeeper
         const allDone = reloaded.context.tasks.every((t) => t.status === "done");
         if (allDone && enforceGates) {
-          const codeCheck = evaluateStageGate(reloaded, "code", { verifyOutputFilesOnDisk: verifyDisk });
-          reloaded.context.checks.code = {
-            status: codeCheck.ok ? "pass" : "fail",
-            ran_at: new Date().toISOString(),
-            failures: codeCheck.failures,
-          };
+          const codeCheck = runStageCheck(reloaded, "code");
           if (!codeCheck.ok) {
             persistContext(rootDir, reloaded.context, contextPath);
             return {
@@ -3842,8 +3863,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       );
       const cycleGuidance =
         action.cycle === 1
-          ? "Perform an EXHAUSTIVE single-pass audit across ALL src/, tests/, and scripts/ files and report EVERY blocking defect in one complete list (do not hold findings back for later cycles)."
-          : `Re-verify that all previously raised blocking findings are completely resolved across the entire repo (src/, tests/, scripts/) and check ONLY for regressions or incomplete fixes — do not expand scope with unrelated new nits.`;
+          ? `Perform an EXHAUSTIVE single-pass audit across ALL src/, tests/, and scripts/ files and report EVERY blocking defect in one complete list (do not hold findings back for later cycles). ${INPUTS_THAT_COUNT}`
+          : `Re-verify that all previously raised blocking findings are completely resolved across the entire repo (src/, tests/, scripts/) and check ONLY for regressions or incomplete fixes — do not expand scope with unrelated new nits. ${INPUTS_THAT_COUNT}`;
 
       const twoAxisBefore = enforceDiffScope ? captureWorkspaceMutationSnapshot(rootDir) : null;
       const [stdRes, specRes] = await Promise.all([

@@ -14,6 +14,7 @@ import { parseModelId } from "../../latest-models.ts";
 import { TOOL_DEFAULT } from "../../models.ts";
 import { resolveAllowedMcpTools } from "../harness-check.ts";
 import { classifyWorkerFailure } from "../reliability.ts";
+import { RECORD_IS_KEPT_BY_FACTORY } from "../review-rules.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../types.ts";
 import { formatWatchdogTimeoutError, runWatchedSubprocess } from "../watchdog.ts";
 
@@ -235,6 +236,7 @@ export function buildSparsePrompt(brief: WorkerBrief): string {
       `\`\`\``,
       'Use `"verdict":"FAIL"` with at least one `"severity":"blocking"` item if any defect must be fixed; use `"verdict":"PASS"` and `"issues":[]` if clean.',
       'What is "blocking": something a user of this change would run into with input that really occurs; a requirement or a rule of the constitution that is not met; a check that fails. Everything else is `"severity":"warning"` and does not fail the review: inputs nobody will send, a requirement that could be stricter, a nicer wording or division of the work. With only warnings the verdict is PASS.',
+      RECORD_IS_KEPT_BY_FACTORY,
       "An issue is a defect in the work, for its author to fix. A tool, MCP server or permission that you lack is not one: use what you have. If you cannot judge the work at all, leave out the json block and say in your first sentence what is missing.",
     );
   }

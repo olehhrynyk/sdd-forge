@@ -205,6 +205,8 @@ Domain packs automatically promote gates from `auto` to `human` and attach requi
 - **Fix Cycles** receive the exact numbered findings and sweep all matching occurrences repo-wide.
 - **Cycle > 1** performs convergent re-verification of prior blocking findings and fix regressions only (preventing infinite review scope creep), capped by `max_fix_cycles` (circuit breaker halts cleanly as `BLOCKED`).
 - **Small fixes** follow the same rule from the second review on (`fixReviewTask()` in `src/fix.ts`): reviewers get the change before and after the repair and the earlier findings. New observations become warnings, which `sdd fix` lists for the person who approves. In each further review, a reviewer repeats its earlier warnings that still apply; the others are closed.
+- **Phase reviews** start with the Factory's own check (`sdd check --stage ...`), also after each repair. A failed check goes back to the author without a paid review. Command and result go into `checks` and the audit trail, and to the reviewer. That record is the Factory's: reviewers are told not to hold gaps in it against the author.
+- **Which inputs count** is one rule for all reviewers (`src/factory/review-rules.ts`): only those that the request, the requirements, the code or its tests show can block.
 - Compiled projections (`openspec/`, `.specify/`, `.kiro/`) automatically recompile after `specification`, `planning`, and `PHASE_FIX` so reviewers never inspect stale projections.
 
 ---
