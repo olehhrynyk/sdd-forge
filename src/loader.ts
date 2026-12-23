@@ -1005,6 +1005,14 @@ const PROFILE_GATE_MODES: Record<string, Record<string, "human" | "auto">> = {
 /** A small fix has no capability map, requirements, spec or plan stage for a person to approve. */
 const GATES_WITHOUT_A_STAGE_IN_A_FIX = ["gate_0_capability_map", "gate_1_discovery", "gate_2_requirements", "gate_3_spec", "gate_4_plan"];
 
+/** What is special about a change, so that a person has to approve its merge whatever the autonomy rung. Usually nothing. */
+export function whyPersonMerges({ initiative, checks }: SddContext): string[] {
+  const reasons = initiative.needs_person ? [initiative.needs_person] : [];
+  // Only the Factory records this, when it wanted to run them. No error is no proof
+  if (checks?.test_runner?.status === "not_run") reasons.push(`not covered by an automatic test run: ${checks.test_runner.failures?.[0] ?? "no reason recorded"}`);
+  return reasons;
+}
+
 /**
  * Evaluates governance profile defaults + Domain Pack escalation rules against live context signals.
  */
@@ -1073,10 +1081,11 @@ export function resolveEffectiveGates(
       result[gateId] = { mode: "disabled", escalatedBy: [], requiredApprovers: [] };
     }
   }
-  if (context.initiative.needs_person) {
+  const reasons = whyPersonMerges(context);
+  if (reasons.length > 0) {
     result.gate_6_promote = {
       mode: "human",
-      escalatedBy: [...(result.gate_6_promote?.escalatedBy ?? []), context.initiative.needs_person],
+      escalatedBy: [...(result.gate_6_promote?.escalatedBy ?? []), ...reasons],
       requiredApprovers: result.gate_6_promote?.requiredApprovers ?? [],
     };
   }

@@ -10,7 +10,7 @@ import { FIX_LOCAL_FILES, type FixReview, fixDiff, fixReviewTask, isFix, measure
 import { evaluateStageGate, evaluateStaticReviewArtifacts, type GatekeeperStage, stageCheckRecord } from "../gatekeeper.ts";
 import { checkInputsHygiene } from "../inputs-hygiene.ts";
 import { computeInputsFingerprint } from "../inputs-manifest.ts";
-import { loadProject, resolveEffectiveGates } from "../loader.ts";
+import { loadProject, resolveEffectiveGates, whyPersonMerges } from "../loader.ts";
 import { configuredRoleDriver, configuredRoleDrivers, findModelProblems, lookUpLatest, type RoleFlag, resolveRoleDriver, resolveRoleModel, TOOL_DEFAULT } from "../models.ts";
 import { captureFactoryFailureReplay } from "../qa-evidence.ts";
 import { runCommand } from "../run-command.ts";
@@ -18,7 +18,7 @@ import type { SandboxConfig } from "../sandbox/runner.ts";
 import { runSkillScout } from "../skill-scout.ts";
 import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { sliceSpecForTask, writeTaskSpecSlice } from "../spec-slicer.ts";
-import { runToolCapability } from "../tools-runner.ts";
+import { findToolCommand, runToolCapability } from "../tools-runner.ts";
 import type {
   AutonomyRung,
   FactoryDriverId,
@@ -710,6 +710,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     600_000;
   const enforceGates = options.enforceStageGatekeepers ?? true;
   const verifyDisk = options.verifyOutputFilesOnDisk ?? true;
+  /** Tests run before every review, except in a demo and when the person switched the checks off. */
+  const runsTestGate =
+    !options.dryRun && verifyDisk && (options.runTestGate === true || (enforceGates && driverId !== "mock" && !options.driver));
   const maxSteps = clampFiniteInt(options.maxSteps, 60, 1, 200);
 
   const runId = options._runId ?? (initiativeId ? `factory-${initiativeId}-${Date.now()}` : `factory-${Date.now()}`);
@@ -770,6 +773,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       : rungInfo?.effective === "investigate" || rungInfo?.effective === "draft"
         ? false
         : autonomous;
+  const noTests = runsTestGate ? findToolCommand(rootDir, "test_runner", "validation").skippedReason : undefined;
+  if (noTests && !["runtime_verify", "done"].includes(initialProject.context.stage.current)) {
+    options.onEvent?.(`[TESTS] No tests will run before the reviews: ${noTests}. Until that is fixed, a person has to approve the merge.`);
+  }
   const effectiveQaMode =
     (effectiveAutonomous || rungInfo?.effective === "draft") && rawQaMode === "human"
       ? "agent-then-human"
@@ -1564,7 +1571,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     if (action.kind === "PAUSE_FOR_GATE") {
       // Explicit human rejection ALWAYS takes precedence over autonomous/draft auto-approval
       const rejectedByHuman = action.escalatedBy.includes("gate_rejected_by_human");
-      const needsPerson = action.gateId === "gate_6_promote" && Boolean(project.context.initiative.needs_person);
+      const needsPerson = action.gateId === "gate_6_promote" && whyPersonMerges(project.context).length > 0;
       const canAutoApproveGate =
         !rejectedByHuman &&
         !needsPerson &&
@@ -3100,11 +3107,6 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           let lastWaveFixSummary = "";
           let lastWaveBlocking: Array<{ id: string; description: string; evidence: string }> = [];
 
-          const shouldRunWaveTestGate =
-            !options.dryRun &&
-            verifyDisk &&
-            (options.runTestGate === true || (enforceGates && driverId !== "mock" && !options.driver));
-
           while (!waveClean) {
             const waveRevBudgetHalt = checkRunBudget(`WAVE_${action.waveIndex}_REVIEW`, reloaded);
             if (waveRevBudgetHalt) return waveRevBudgetHalt;
@@ -3126,7 +3128,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             let skippedReviewForTestFailure = false;
 
             // Slice B: $0.00 mechanical test_runner pre-gate before paid per-wave LLM review/re-review
-            if (shouldRunWaveTestGate) {
+            if (runsTestGate) {
               const waveTestRes = await runToolCapability(rootDir, "test_runner", {
                 stage: "implementation",
                 timeoutMs: Math.min(workerTimeoutMs, 180_000),
@@ -3664,11 +3666,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     // --- Execute RUN_TWO_AXIS_REVIEW (Mechanical test_runner pre-gate + Parallel Standards || Spec Fidelity + Triggered adversarial_critic) ---
     if (action.kind === "RUN_TWO_AXIS_REVIEW") {
       // IMP-005: Mechanical `.sdd/tools.yaml#capabilities.test_runner` pre-review gate ($0.00 LLM cost on broken merges/fixes)
-      const shouldRunTestGate =
-        !options.dryRun &&
-        verifyDisk &&
-        (options.runTestGate === true || (enforceGates && driverId !== "mock" && !options.driver));
-      if (shouldRunTestGate) {
+      if (runsTestGate) {
         const testGateRes = await runToolCapability(rootDir, "test_runner", {
           stage: "validation",
           timeoutMs: Math.min(workerTimeoutMs, 180_000),
@@ -3816,6 +3814,13 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             "PASS",
             `Passed '${testGateRes.command}' (${testGateRes.durationMs}ms)`,
           );
+        } else {
+          // Nothing failed, but nothing was checked either: `whyPersonMerges` reads this
+          const reason = testGateRes.skippedReason!;
+          const untested = loadProject(rootDir, loadOpts);
+          untested.context.checks = { ...untested.context.checks, test_runner: { status: "not_run", ran_at: new Date().toISOString(), failures: [reason] } };
+          persistContext(rootDir, untested.context, contextPath);
+          appendAudit(rootDir, untested.context.artifacts?.audit_trail_path, "validation", "gatekeeper:test_runner", `sdd-factory:test-gate-cycle-${action.cycle}`, "SKIPPED", reason);
         }
       }
 
