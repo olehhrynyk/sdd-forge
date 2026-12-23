@@ -12,7 +12,7 @@ import { isListedModel } from "../spend/usage.ts";
 import type { FactoryDriverId, LoadedProject } from "../types.ts";
 import { INCIDENTS_LEDGER_REL_PATH, readIncidents } from "./incidents.ts";
 import { type ProblemCode, PROBLEMS, type Stage } from "./problems.ts";
-import { agentTimeoutMs } from "./presets.ts";
+import { timeLimits } from "./presets.ts";
 import { readRunLedger } from "./reliability.ts";
 import { countMerges, standingOutcomes } from "./trust-ledger.ts";
 
@@ -54,16 +54,18 @@ interface ContractCounts {
 }
 
 const DAY = 24 * 60 * 60_000;
+export const USUAL_DAYS = 30;
+/** Whether something happened in the `days` before `end`. */
+export const isInPeriod = (time: string, days: number, end: number): boolean => Date.parse(time) > end - days * DAY && Date.parse(time) <= end;
 
 export function summarizeProblems(rootDir: string, project: LoadedProject, options: { days?: number; now?: number } = {}): ProblemSummary {
-  const days = options.days ?? 30;
+  const days = options.days ?? USUAL_DAYS;
   const now = options.now ?? Date.now();
-  const isIn = (time: string, end: number) => Date.parse(time) > end - days * DAY && Date.parse(time) <= end;
-  const isRecent = (time: string) => isIn(time, now);
+  const isRecent = (time: string) => isInPeriod(time, days, now);
 
   const incidents = readIncidents(rootDir);
   const recent = incidents.filter((i) => isRecent(i.timestamp));
-  const earlier = incidents.filter((i) => isIn(i.timestamp, now - days * DAY));
+  const earlier = incidents.filter((i) => isInPeriod(i.timestamp, days, now - days * DAY));
   const runsOf = (list: typeof incidents) => new Set(list.map((i) => i.run_id)).size;
   const problems = [...Map.groupBy(recent, (i) => i.code)].map(([code, list]) => ({
     code,
@@ -160,12 +162,14 @@ export function describeSettings(config: LoadedProject["config"]): ProblemSummar
   const found: ProblemSummary["settings"] = [];
   const packs = (config.domain_packs ?? []).filter((p) => p.enabled !== false).map((p) => p.id);
   const has = (...ids: string[]) => (ids.some((id) => packs.includes(id)) ? "yes" : "no");
+  const time = timeLimits({ preset: config.factory?.preset });
   const usual: Record<string, string | undefined> = {
     ...USUAL,
     "quality_checks.etl.enabled": has("data-engineering", "open-data-product"),
     "quality_checks.ai.enabled": has("ai-data-product"),
     "factory.verifier_fallback_driver": config.factory?.driver,
-    "factory.budgets.per_worker_timeout_ms": String(agentTimeoutMs({ preset: config.factory?.preset })),
+    "factory.budgets.per_worker_timeout_ms": String(time.agentMs),
+    "factory.budgets.max_wall_minutes": String(time.runMs / 60_000),
   };
   const walk = (value: unknown, schema: Schema, name: string) => {
     if (schema.properties) {

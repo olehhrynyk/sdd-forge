@@ -11,7 +11,7 @@ created_at: "2026-12-23T08:00:00Z"
 
 # IMP-4e8f84f: Learn from private projects
 
-> **A plan from a discussion with the repository owner, not from the arena.** Each step is a change of its own that a person merges. Built so far: 1a, 1b and the command of step 2.
+> **A plan from a discussion with the repository owner, not from the arena.** Each step is a change of its own that a person merges. Built so far: steps 1 and 2.
 
 ## 1. Goal
 
@@ -36,7 +36,7 @@ Most teams use SDD Forge on projects they cannot show to anyone. So:
 | Stops of a run | The status is in `factory-runs.tsv` | A run that was killed, or a crash of `sdd`, leaves no record |
 | Merges | `trust-outcomes.jsonl` records each merge by itself | An undone merge counts only if a person runs `sdd factory outcome`. The record looks better than it is |
 | Proof before working alone | `min_clean_merges_for_autonomy` | The default is 0, so no proof is needed |
-| Dashboard | Gets the five most frequent failures of each initiative | Never shows them (`topHotspots` is not used in `assets/factory-ui`) |
+| Dashboard | Got the five most frequent failures of each initiative | Never showed them (`topHotspots` was not used in `assets/factory-ui`) |
 | Version | `sdd version` prints `0.1.0` | It never changes, so nobody can say which version a problem happened in |
 | This repository | Work is done in sessions by hand, or with `evolve apply` | The Factory is not set up here, so we do not use what we ask others to use |
 
@@ -89,7 +89,7 @@ A fixed list in one new file, `src/factory/problems.ts`. The code is set **where
 ## 5. Step 2: the Problems view
 
 - **A new tab `Problems`** in the dashboard, for the selected project: code, a plain explanation, stage, number of runs, last time, and trend against the 30 days before. Below it: merges that held and merges that were undone.
-- **Opening one** shows the short texts and the run it belongs to. Only there, and only on that computer.
+- **Opening one** shows the short texts and the run it belongs to. Only there, and only on that computer: a page made with `--export` leaves them out, because it is meant to be given to others.
 - **A summary to pass on**, in the tab and as a command. 30 days by default, `--days` for another time:
 
 ```

@@ -131,6 +131,7 @@
     return {
       ...snap,
       spend,
+      problems: (snap.problems || []).filter((p) => p.projectId === sel.projectId),
       overview: {
         ...snap.overview,
         products: inbox.length > 0 ? 1 : 0,
@@ -310,6 +311,7 @@
     document.getElementById("tab-workers-count").textContent = String(o.activeWorkers);
     document.getElementById("tab-replay-count").textContent = String(snap.timelines.length);
     document.getElementById("tab-spend-count").textContent = String(((snap.spend || {}).running || []).length);
+    document.getElementById("tab-problems-count").textContent = String(new Set((snap.problems || []).flatMap((p) => (p.summary ? p.summary.problems.map((x) => x.code) : []))).size);
   }
 
   function renderProductContextBar(fullSnap, scopedSnap) {
@@ -413,6 +415,7 @@
         el("button", { className: "btn", text: "Spec & Diff", onClick: () => switchToTab("inspector") }),
         el("button", { className: "btn", text: "QA & Evidence", onClick: () => switchToTab("qa") }),
         el("button", { className: "btn", text: "Run Replay", onClick: () => switchToTab("replay") }),
+        el("button", { className: "btn", text: "Problems", onClick: () => switchToTab("problems") }),
         el("button", { className: "btn", text: "Governance", onClick: () => switchToTab("governance") }),
       ]),
     ]);
@@ -1293,7 +1296,7 @@
     renderReplay(snap);
     renderGovernance(snap);
     const mods = window.SddUiModules || {};
-    const helpers = { el, clear, verdictPill, copyCmdBox, refreshSnapshot: fetchSnapshot };
+    const helpers = { el, clear, verdictPill, copyCmdBox, selectProduct, refreshSnapshot: fetchSnapshot };
     const ctrlPanel = document.getElementById("panel-control");
     if (ctrlPanel && typeof mods.renderControlPanel === "function") mods.renderControlPanel(ctrlPanel, snap, helpers);
     const dagPanel = document.getElementById("panel-dag");
@@ -1304,6 +1307,8 @@
     if (qaPanel && typeof mods.renderQaReplayPanel === "function") mods.renderQaReplayPanel(qaPanel, snap, helpers);
     const spendPanel = document.getElementById("panel-spend");
     if (spendPanel && snap.spend && typeof mods.renderSpendPanel === "function") mods.renderSpendPanel(spendPanel, snap, helpers);
+    const problemsPanel = document.getElementById("panel-problems");
+    if (problemsPanel && typeof mods.renderProblemsPanel === "function") mods.renderProblemsPanel(problemsPanel, snap, helpers);
   }
 
   function setupTabs() {

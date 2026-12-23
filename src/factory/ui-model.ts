@@ -5,7 +5,9 @@ import { findFrameworkRoot, listImprovementSpecs } from "../evolve.ts";
 import { type EvolveOutcome, readEvolveOutcomes } from "../spend/paid-run.ts";
 import { type SpendSummary, summarizeSpend } from "../spend/summary.ts";
 import { discoverProjects, listInitiatives, loadProject } from "../loader.ts";
+import { commandHint } from "../framework.ts";
 import { SECRET_PATTERNS } from "../secret-scanner.ts";
+import type { LoadedProject } from "../types.ts";
 import { resolveGlobalStateDir } from "./concurrency.ts";
 import { listBoardEntries } from "./context-board.ts";
 import {
@@ -13,8 +15,11 @@ import {
   type UiEvidenceArtifactEntry,
   type UiQaReportSummary,
 } from "./evidence-index.ts";
+import { readIncidents } from "./incidents.ts";
 import { readLiveRuns, type LiveRunSnapshot } from "./live-state.ts";
 import { buildWorkspaceInbox, type InboxItem } from "./operations.ts";
+import { isInPeriod, type ProblemCount, type ProblemSummary, renderProblemSummary, summarizeProblems, USUAL_DAYS } from "./problem-summary.ts";
+import { type ProblemCode, PROBLEMS } from "./problems.ts";
 import { buildFactoryRetro, readRunLedger, type EfficiencyWindowMeter } from "./reliability.ts";
 import { listSupervisedRuns, type SupervisedRunRecord } from "./run-supervisor.ts";
 import { listPullRequests } from "./vcs/index.ts";
@@ -32,6 +37,7 @@ export const UI_CAPS = {
   maxSpecs: 40,
   maxIssues: 30,
   maxQuestions: 20,
+  maxRecordsPerProblem: 5,
   maxSummaryChars: 400,
   maxLabelChars: 140,
 } as const;
@@ -178,7 +184,6 @@ export interface UiGovernanceItem {
     selfRecoveryRate: number;
     reReadSharePct: number;
     timeoutBreakdown: { silence: number; wall: number; other: number };
-    topHotspots: Array<{ layer: string; key: string; count: number }>;
     windowMeter?: EfficiencyWindowMeter;
     offloadCandidates?: string[];
   };
@@ -220,6 +225,18 @@ export interface UiSpend {
   }>;
   summary: SpendSummary;
   evolve: EvolveOutcome[];
+}
+
+/** The Problems tab, by project. */
+export interface UiProblems {
+  projectId: string;
+  /** Prints the same summary in a terminal. */
+  command: string;
+  summary?: ProblemSummary & { problems: Array<ProblemCount & { about: string }> };
+  /** What a person may pass on, as the command prints it. */
+  text?: string;
+  /** What exactly happened. Can name files, tables and people, so it never gets into an exported file. */
+  records?: Partial<Record<ProblemCode, { total: number; latest: Array<{ at: string; runId: string; initiativeId: string; stage?: string; text: string }> }>>;
 }
 
 export interface FactoryUiSnapshot {
@@ -283,6 +300,7 @@ export interface FactoryUiSnapshot {
     specs: UiSpecSummary[];
   };
   spend: UiSpend;
+  problems: UiProblems[];
 }
 
 function readTimelineFile(
@@ -430,13 +448,46 @@ function resolveTargetProducts(workspaceRoot: string): Array<{ rootDir: string; 
   return [];
 }
 
+/** The Problems tab of one project. Without a summary when its settings cannot be read. */
+function readProblems(rootDir: string, project: LoadedProject, days: number, now: number): Pick<UiProblems, "summary" | "text" | "records"> {
+  try {
+    const summary = summarizeProblems(rootDir, project, { days, now });
+    const recent = readIncidents(rootDir).filter((i) => isInPeriod(i.timestamp, days, now));
+    return {
+      summary: { ...summary, problems: summary.problems.map((p) => ({ ...p, about: PROBLEMS[p.code] })) },
+      text: renderProblemSummary(summary),
+      records: Object.fromEntries(
+        [...Map.groupBy(recent, (i) => i.code)].map(([code, list]) => [
+          code,
+          {
+            total: list.length,
+            latest: list
+              .toSorted((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+              .slice(0, UI_CAPS.maxRecordsPerProblem)
+              .map((i) => ({
+                at: new Date(i.timestamp).toISOString(),
+                runId: redactSensitiveText(i.run_id, 120),
+                initiativeId: redactSensitiveText(i.initiative_id, 80),
+                ...(i.stage ? { stage: i.stage } : {}),
+                text: redactSensitiveText(i.sample, 200),
+              })),
+          },
+        ]),
+      ),
+    };
+  } catch {
+    return {};
+  }
+}
+
 /**
  * Pure, allowlisted, bounded, redacted read model for `factory ui` and `--export` (IMP-019).
  * Never exposes `.env*`, `process.env`, arbitrary paths, raw worker output, or unbounded markdown.
+ * `forOthers`: for a file that may be given away. It leaves out what a person's own sessions cost and the texts of problems.
  */
 export function buildFactoryUiSnapshot(
   workspaceRoot: string,
-  opts?: { projectFilter?: string; initiativeFilter?: string; nowMs?: number; controlEnabled?: boolean; withoutSessions?: boolean },
+  opts?: { projectFilter?: string; initiativeFilter?: string; nowMs?: number; controlEnabled?: boolean; forOthers?: boolean },
 ): FactoryUiSnapshot {
   const absRoot = path.resolve(workspaceRoot);
   const projectFilter = opts?.projectFilter?.trim().toLowerCase() || "";
@@ -455,6 +506,7 @@ export function buildFactoryUiSnapshot(
   const prs: UiPrSummary[] = [];
   const boardGists: UiBoardGistSummary[] = [];
   const governance: UiGovernanceItem[] = [];
+  const problems: UiProblems[] = [];
 
   for (const prod of products) {
     let loaded;
@@ -467,6 +519,14 @@ export function buildFactoryUiSnapshot(
     if (projectFilter && projectId.toLowerCase() !== projectFilter && prod.relPath.toLowerCase() !== projectFilter) {
       continue;
     }
+
+    const { records, ...found } = readProblems(prod.rootDir, loaded, USUAL_DAYS, opts?.nowMs ?? Date.now());
+    problems.push({
+      projectId,
+      command: commandHint(`bun src/cli.ts factory problems${prod.relPath === "." ? "" : ` --root ${redactSensitiveText(prod.relPath, 160)}`}`),
+      ...found,
+      ...(records && !opts?.forOthers ? { records } : {}),
+    });
 
     // Live in-flight runs (IMP-018)
     for (const lr of readLiveRuns(prod.rootDir, { includeStale: true, nowMs: opts?.nowMs })) {
@@ -594,11 +654,6 @@ export function buildFactoryUiSnapshot(
           selfRecoveryRate: retro.selfRecoveryRate,
           reReadSharePct: retro.tokenEfficiency.reReadSharePct,
           timeoutBreakdown: retro.timeoutBreakdown,
-          topHotspots: retro.failureHotspots.slice(0, 5).map((h) => ({
-            layer: h.layer,
-            key: redactSensitiveText(h.key, 80),
-            count: h.count,
-          })),
           ...(retro.windowMeter
             ? {
                 windowMeter: {
@@ -747,7 +802,7 @@ export function buildFactoryUiSnapshot(
   const estimatedRunSharePct =
     activeLedgerRuns.length > 0 ? Math.round((estimatedLedgerRuns / activeLedgerRuns.length) * 1000) / 10 : 0;
 
-  const summary = summarizeSpend(absRoot, { now: opts?.nowMs, sessions: !opts?.withoutSessions, sessionsMaxAgeMs: 60_000 });
+  const summary = summarizeSpend(absRoot, { now: opts?.nowMs, sessions: !opts?.forOthers, sessionsMaxAgeMs: 60_000 });
   const ofFilter = (project: string, initiative: string) => (!projectFilter || project.toLowerCase() === projectFilter) && (!initiativeFilter || initiative.toLowerCase() === initiativeFilter);
   const spend: UiSpend = {
     running: nonStaleRuns.map((r) => ({
@@ -821,6 +876,7 @@ export function buildFactoryUiSnapshot(
       specs,
     },
     spend,
+    problems,
   };
 
   const hash = crypto.createHash("sha256").update(JSON.stringify(corePayload)).digest("hex").slice(0, 24);

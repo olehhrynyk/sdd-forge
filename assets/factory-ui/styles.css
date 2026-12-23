@@ -330,3 +330,9 @@ tr.clickable-row:hover { background: rgba(56, 189, 248, 0.08); }
 .spend-k2 { background: #199e70; }
 .spend-k3 { background: #d95926; }
 .spend-k4 { background: #9085e9; }
+
+/* Problems */
+.problem-toggle { margin-top: 6px; }
+.problem-record { padding: 8px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.problem-text { max-height: 480px; overflow: auto; white-space: pre; }
+.problem-copy { margin: 8px 0; }
