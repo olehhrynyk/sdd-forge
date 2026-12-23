@@ -87,6 +87,7 @@ import {
   approveGoalGate,
   approveGoalOssAdoption,
   approveGoalPlan,
+  assertGoalExists,
   getGoalStatus,
   OSS_GATE_ID,
   planGoalWithArchitect,
@@ -126,7 +127,7 @@ import {
   setActiveProject,
   whyPersonMerges,
 } from "./loader.ts";
-import { findFlagProblems, readGoalFlags, SWITCHES } from "./cli-flags.ts";
+import { findFlagProblems, readEmptyValue, readGoalFlags, readGoalSwitches, SWITCHES } from "./cli-flags.ts";
 import { finishFix } from "./fix-finish.ts";
 import { listOpenFixes, openNotes, startFix } from "./fix.ts";
 import { configuredRoleDrivers, findModelProblems, lookUpLatest, type ModelRunOptions, parseRoleFlag } from "./models.ts";
@@ -176,7 +177,7 @@ function parseArgs(argv: string[]) {
       flags.h = true;
     } else if (/^--[a-z0-9-]+=/i.test(arg)) {
       const eq = arg.indexOf("=");
-      flags[arg.slice(2, eq)] = arg.slice(eq + 1) || true;
+      flags[arg.slice(2, eq)] = arg.slice(eq + 1);
     } else if (arg.startsWith("--")) {
       const key = arg.slice(2);
       const next = argv[i + 1];
@@ -190,7 +191,9 @@ function parseArgs(argv: string[]) {
       positionals.push(arg);
     }
   }
-  return { command: positionals[0] ?? "help", subcommand: positionals[1], positionals, flags };
+  const command = positionals[0] ?? "help";
+  for (const [flag, value] of Object.entries(flags)) if (value === "") flags[flag] = readEmptyValue(command, flag);
+  return { command, subcommand: positionals[1], positionals, flags };
 }
 
 function parseListFlag<T extends string>(raw: string | boolean | undefined): "all" | T[] | undefined {
@@ -869,6 +872,7 @@ async function main() {
       process.exit(1);
     }
     const chosen = readGoalFlags(flags);
+    const on = readGoalSwitches(flags);
     const remote = typeof flags.remote === "string" ? flags.remote.trim() : undefined;
 
     if (subcommand === "init") {
@@ -887,7 +891,7 @@ async function main() {
     }
 
     if (subcommand === "plan") {
-      if (flags.architect) {
+      if (on.architect) {
         const driverId = typeof flags.driver === "string" ? (flags.driver as FactoryDriverId) : undefined;
         const models = {
           preset: typeof flags.preset === "string" ? (flags.preset as FactoryPresetId) : undefined,
@@ -903,14 +907,14 @@ async function main() {
           deliveryMode: chosen.deliveryMode,
           deliveryProvider: chosen.deliveryProvider,
           remote,
-          onEvent: (msg) => (flags.json ? console.error(msg) : console.log(msg)),
+          onEvent: (msg) => (on.json ? console.error(msg) : console.log(msg)),
         });
         const estimates = estimateGroups(loadProject(rootDir), loadGoalSpecOnly(rootDir, goalId).spec, planned.drafts.executionPlan.groups, {
           driverId,
           ...models,
           roleDrivers: readGoalRoleDrivers(flags),
         });
-        if (flags.json) {
+        if (on.json) {
           console.log(JSON.stringify({ ...planned, estimates }, null, 2));
         } else {
           console.log(formatDraftedPlan(goalId, planned.drafts, estimates));
@@ -924,7 +928,7 @@ async function main() {
         console.error(`Pass --command "<cmd>" to bind verification checks for goal '${goalId}'.`);
         process.exit(1);
       }
-      loadGoalSpecOnly(rootDir, goalId); // A mistyped id must not leave a state folder behind
+      assertGoalExists(rootDir, goalId);
       // Locked before goal.yaml is read and checkers are pinned, so what is saved belongs to one state of both (Finding #2)
       const store = new GoalStore(rootDir, loadProject(rootDir).config.project.id, goalId);
       const lock = store.acquireOwnerLock();
@@ -995,7 +999,7 @@ async function main() {
 
     if (subcommand === "status") {
       const st = getGoalStatus(rootDir, goalId);
-      if (flags.json) {
+      if (on.json) {
         console.log(JSON.stringify(st, null, 2));
         return;
       }
@@ -1026,8 +1030,8 @@ async function main() {
           goalId,
           actor,
           notes: typeof flags.note === "string" ? flags.note : undefined,
-          ackBaselinePass: Boolean(flags["ack-baseline-pass"]),
-          allowPinUpdate: Boolean(flags["allow-pin-update"]),
+          ackBaselinePass: on["ack-baseline-pass"],
+          allowPinUpdate: on["allow-pin-update"],
         });
         console.log(`Approved plan (${promoted.approval.executionPlanSha.slice(0, 12)}) for '${goalId}' rev=${promoted.run.planRevision} by ${promoted.approval.actor}.`);
         return;
@@ -1063,7 +1067,7 @@ async function main() {
 
     if (subcommand === "reopen") {
       const run = reopenGoalDelivery({ rootDir, goalId, deliveryProvider: chosen.deliveryProvider, remote });
-      console.log(flags.json ? JSON.stringify(run, null, 2) : `Goal '${goalId}' -> ${run.status}. ${run.problemDetail ?? ""}`.trim());
+      console.log(on.json ? JSON.stringify(run, null, 2) : `Goal '${goalId}' -> ${run.status}. ${run.problemDetail ?? ""}`.trim());
       return;
     }
 
@@ -1079,12 +1083,12 @@ async function main() {
       effort: typeof flags.effort === "string" ? parseRoleFlag("--effort", flags.effort) : undefined,
       ...chosen,
       remote,
-      allowSameVendorReview: Boolean(flags["allow-same-vendor-review"]),
-      noProofCache: Boolean(flags["no-proof-cache"]),
-      onEvent: (msg) => (flags.json ? console.error(msg) : console.log(msg)),
+      allowSameVendorReview: on["allow-same-vendor-review"],
+      noProofCache: on["no-proof-cache"],
+      onEvent: (msg) => (on.json ? console.error(msg) : console.log(msg)),
     });
 
-    if (flags.json) {
+    if (on.json) {
       console.log(JSON.stringify(res, null, 2));
     } else {
       console.log(`Goal '${goalId}' -> ${res.run.status} (candidate=${res.run.candidateSha?.slice(0, 12) ?? "-"}, spend=$${res.run.spentUsd.toFixed(2)})`);

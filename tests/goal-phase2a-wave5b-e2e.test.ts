@@ -382,9 +382,8 @@ describe("3. Repairs of the whole goal", () => {
   test("may change what the groups of the failed outcomes were approved to change", () => {
     const groups = [groupA(), groupB(), groupB({ id: "grp-c", output_paths: ["src/c.ts"] }), groupA({ id: "grp-d", output_paths: undefined, outcome_ids: ["OUT-D"] })];
     expect(repairOutputPaths(groups, ["OUT-B"])).toEqual(["src/b.ts", "src/c.ts"]);
-    expect(repairOutputPaths(groups, ["OUT-D"])).toEqual(["src/a.ts", "src/b.ts", "src/c.ts"]);
-    expect(repairOutputPaths(groups, ["OUT-X"])).toEqual(["src/a.ts", "src/b.ts", "src/c.ts"]);
-    expect(repairOutputPaths([groups[3]], ["OUT-D"])).toEqual([]);
+    // Never the paths of a group that has nothing to do with the outcome
+    for (const failed of [["OUT-D"], ["OUT-X"], ["OUT-B", "OUT-D"]]) expect(repairOutputPaths(groups, failed)).toEqual([]);
   });
 
   test("a repair that leaves that scope is refused, and uses up its place", async () => {
@@ -484,8 +483,8 @@ const deliveryRunCmd = undefined;`);
     edit(goalFile("plan.yaml"), "Make b 22", "Make b 22, briefly");
     const gate = await run();
     expect(gate.run.status).toBe("PLAN_GATE");
-    expect(activeRepairOf(gate.run)).not.toBeNull(); // The person may still put the old plan back
-    expect(activeRepairOf((await approvePlan()).run)).toBeNull();
+    expect(activeRepairOf(gate.run)).toBeNull();
+    await approvePlan();
     expect((await run({ mockHandler: workers().handler })).run.status).toBe("VERIFIED");
   }, SLOW);
 
@@ -838,7 +837,7 @@ describe("9. Groups", () => {
     expect(groupsSaved()[0].baseSha).toBe(baseSha);
   }, SLOW);
 
-  test("what a review settled is saved when it is settled, not when the group ends, and only once", async () => {
+  test("what a review settled is saved when it is settled, told to others when the group ends, and only once", async () => {
     await plannedGoal();
     let reviews = 0;
     const settles = (brief: WorkerBrief): WorkerResult | void => {
@@ -847,7 +846,8 @@ describe("9. Groups", () => {
     const paused = await run({ mockHandler: workers(undefined, (brief) => (brief.role === "reviewer_spec" ? offline : settles(brief))).handler });
     expect(paused.run.status).toBe("ENVIRONMENT_FAILURE");
     const findings = () => inStore((s) => s.listSettledFindingsForRun(paused.run.runId).map((f) => [f.groupId, f.summary]));
-    expect(findings()).toEqual([["grp-a", "Return a constant"]]);
+    expect(findings()).toEqual([]);
+    expect(inStore((s) => s.listProvisionalFindings(paused.run.runId))).toMatchObject([{ planRevision: 1, groupId: "grp-a", summary: "Return a constant" }]);
     const work = workers();
     expect((await run({ mockHandler: work.handler })).run.status).toBe("VERIFIED");
     expect(findings()).toEqual([["grp-a", "Return a constant"]]);

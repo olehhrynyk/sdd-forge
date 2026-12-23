@@ -4,6 +4,7 @@ import path from "node:path";
 import { resolveWorktreesDir } from "../factory/concurrency.ts";
 import { needsChange, RunError, type ProblemCode } from "../factory/problems.ts";
 import { ResourceGovernor } from "../factory/resource-governor.ts";
+import { matchesAllowedOutputPath } from "../factory/scope-guard.ts";
 import { persistContext } from "../factory/state-machine.ts";
 import { quarantineAndResetCoordinatorWorktree } from "../factory/user-changes.ts";
 import type { MockWorkerHandler } from "../factory/drivers/index.ts";
@@ -38,9 +39,9 @@ import {
   runManagedDirectFixGroup,
 } from "./engines/direct-fix.ts";
 import { commitLocalCheckpoint, type FactoryEngineRunResult, freezeCleanCandidate, runManagedFactoryEngine } from "./engines/factory.ts";
-import { computeGroupHash, type EffectiveOutcomes, loadExecutionPlan, topologicalSortGroups } from "./plan.ts";
-import { canonicalJson, loadGoalBundle, loadGoalSpecOnly, resolveConfinedNoSymlink } from "./spec.ts";
-import { activeRepairOf, activeRepairToJson, DEFAULT_GROUP_ID, GoalStore, refreshIntentOf, refreshIntentToJson } from "./store.ts";
+import { artifactEdgeKey, computeGroupHash, type EffectiveOutcomes, loadExecutionPlan, topologicalSortGroups } from "./plan.ts";
+import { canonicalJson, loadGoalBundle, loadGoalSpecOnly, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, resolveGoalDir, sha256Text } from "./spec.ts";
+import { activeRepairOf, activeRepairToJson, artifactDigestsOf, artifactDigestsToJson, DEFAULT_GROUP_ID, GoalStore, refreshIntentOf, refreshIntentToJson } from "./store.ts";
 import type {
   GoalActiveRepair,
   GoalApprovalRecord,
@@ -75,7 +76,10 @@ export interface RunGoalOptions {
   maxBaseRefreshes?: number;
   allowSameVendorReview?: boolean;
   noProofCache?: boolean;
-  /** When true (default), requires explicit SQLite human approval on candidateSha to reach HANDED_OFF / PR_OPEN. */
+  /**
+   * When true (default), requires explicit SQLite human approval on candidateSha to reach HANDED_OFF. False skips only that
+   * local sign-off: a pull request always needs `gate_open_pr`.
+   */
   requireHumanHandoff?: boolean;
   /** Optional delivery override (must match approved plan.delivery_mode when plan.yaml is present). */
   deliveryMode?: GoalDeliveryMode;
@@ -125,6 +129,46 @@ function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; std
     stdout: new TextDecoder().decode(proc.stdout).trim(),
     stderr: new TextDecoder().decode(proc.stderr).trim(),
   };
+}
+
+/**
+ * Only whether the goal is there. What its files say counts once the owner lock is held, but a mistyped id must not leave a
+ * state folder behind.
+ */
+export function assertGoalExists(rootDir: string, goalId: string): void {
+  const specPath = path.join(resolveGoalDir(rootDir, goalId), "goal.yaml");
+  if (!fs.lstatSync(specPath, { throwIfNoEntry: false })) {
+    throw new RunError("settings", `Goal '${goalId}' not found at ${specPath}. Run 'sdd goal init --id ${goalId}' first.`);
+  }
+}
+
+/** The digest of an artifact of which nothing can be found in the commit. */
+const MISSING_ARTIFACT = sha256Text("missing");
+
+/**
+ * SHA-256 of what an artifact is in a commit. A `ref` that is a file or folder of the project is identified by its git
+ * object. Any other `ref` is a name for what the group made, so it stands for the files in the group's `outputPaths`.
+ */
+export function computeArtifactDigestAtCommit(workDir: string, commitSha: string, ref: string, outputPaths: string[] = []): string {
+  const commit = runGit(["rev-parse", "--verify", "--quiet", `${commitSha}^{commit}`], workDir);
+  if (!commit.ok) throw new RunError("environment", `Cannot read the artifact '${ref}': commit ${commitSha} does not exist.`);
+  let relPath: string | null = null;
+  try {
+    relPath = normalizeSafeRepoRelPath(ref, "artifact");
+  } catch {
+    // A name, not a path
+  }
+  // `./` because the project can be a folder of the repository
+  const object = relPath === null ? null : runGit(["rev-parse", "--verify", "--quiet", `${commit.stdout}:./${relPath}`], workDir);
+  if (object?.ok) return sha256Text(`git-obj:${object.stdout}`);
+
+  const listed = runGit(["ls-tree", "-r", "-z", commit.stdout], workDir);
+  if (!listed.ok) throw new RunError("environment", `Cannot read the artifact '${ref}' at ${commitSha}: ${listed.stderr}`);
+  const made = listed.stdout.split("\0").filter((entry) => {
+    const file = entry.slice(entry.indexOf("\t") + 1);
+    return file && !file.startsWith(".sdd/") && matchesAllowedOutputPath(file, outputPaths); // Records of the runs are no artifact
+  });
+  return made.length > 0 ? sha256Text(`git-tree:${canonicalJson(made)}`) : MISSING_ARTIFACT;
 }
 
 function resolveDefaultBaseBranch(rootDir: string, preferred?: string): string {
@@ -369,6 +413,48 @@ function resolveDestination(
   }
 }
 
+/** The approval that lets this candidate leave. For a pull request it also has to be about this destination. */
+const handoffApproval = (store: GoalStore, run: GoalRunRecord, candidateSha: string, destination: DeliveryDestination | null): GoalApprovalRecord | null =>
+  store.hasCurrentApproval({
+    goalId: run.goalId,
+    runId: run.runId,
+    gateId: destination ? OPEN_PR_GATE_ID : "gate_6_promote",
+    candidateSha,
+    planRevision: run.planRevision,
+    specSha: run.specSha,
+    verificationPlanSha: run.verificationPlanSha,
+    executionPlanSha: run.executionPlanSha ?? null,
+    verifiedBaseSha: run.baseSha,
+    ...(destination ? { bindingJson: destinationBinding(destination) } : {}),
+  });
+
+/** Pull requests this run gave up. Something unreadable is an error: one of them could be taken for the new one. */
+function supersededPrIdsOf(run: Pick<GoalRunRecord, "supersededPrIdsJson">): string[] {
+  if (!run.supersededPrIdsJson) return [];
+  let ids: unknown;
+  try {
+    ids = JSON.parse(run.supersededPrIdsJson);
+  } catch {
+    // Reported below
+  }
+  if (Array.isArray(ids) && ids.every((id): id is string => typeof id === "string")) return ids;
+  throw new RunError("environment", `The superseded pull requests in the goal's database cannot be read: ${run.supersededPrIdsJson.slice(0, 200)}`);
+}
+
+/** The tip of the target branch of `repository` when it contains the candidate, whatever the provider says about the pull request. */
+function targetWithCandidate(rootDir: string, run: GoalRunRecord, repository: string | null | undefined, opts: { fetchRemote?: boolean; deliveryRunCmd?: DeliveryCommandRunner }): string | null {
+  if (!run.candidateSha) return null;
+  const remote = run.prRemote ?? "origin";
+  let baseSha: string;
+  try {
+    if (resolveRemoteRepository(rootDir, remote, opts.deliveryRunCmd) !== repository) return null;
+    ({ baseSha } = resolveDeliveryBase(rootDir, run.baseBranch, "mode_b_pr", { remote, fetchRemote: opts.fetchRemote, runCmd: opts.deliveryRunCmd }));
+  } catch {
+    return null; // The provider's answer is what is left to go by
+  }
+  return checkCandidateAlreadyMerged({ rootDir, candidateSha: run.candidateSha, baseRef: baseSha }) ? baseSha : null;
+}
+
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 // --- Planning -------------------------------------------------------------------------------------------------------
@@ -434,7 +520,11 @@ export async function planGoalWithArchitect(opts: PlanGoalWithArchitectOptions):
   }
 }
 
-/** Commits the approved checkers to the goal's branch. Doing it again after a crash or a refused commit does no harm. */
+/**
+ * Commits the approved checkers to the goal's branch. Doing it again after a crash or a refused commit does no harm. It
+ * returns only when each of them is in HEAD with exactly the approved content: `git add` leaves out ignored files without
+ * a word, and a hook or a filter can change what is committed.
+ */
 function installPlanCheckers(
   rootDir: string,
   store: GoalStore,
@@ -454,15 +544,32 @@ function installPlanCheckers(
   store.upsertRun({ ...run, worktreeDir: wt.worktreeDir, branchName: wt.branchName });
   const clean = () => quarantineAndResetCoordinatorWorktree(wt.worktreeDir, (tag, content) => store.writeQuarantinePatch(tag, content), "plan-checkers");
   clean();
+  const { candidateSha: before } = freezeCleanCandidate(wt.workDir);
   try {
+    for (const { relPath } of checkers) {
+      const ignored = runCommand(["git", "check-ignore", "--quiet", "--", `./${relPath}`], { cwd: wt.workDir });
+      if (ignored.exitCode === 0) throw new RunError("settings", `Not approved: git ignores the new checker '${relPath}', so it would never be committed. Change .gitignore, or plan again with another path.`);
+      if (ignored.exitCode !== 1) throw new RunError("environment", `Cannot tell whether git ignores '${relPath}': ${ignored.stderr.toString().trim()}`);
+    }
     for (const { relPath, content } of checkers) {
       const dest = resolveConfinedNoSymlink(wt.workDir, relPath, "promoted checker");
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.writeFileSync(dest, content, "utf8");
     }
     commitLocalCheckpoint(wt.workDir, "plan_checkers", `add ${checkers.length} approved checker(s)`);
+    for (const { relPath, content } of checkers) {
+      const entry = runGit(["ls-tree", "HEAD", "--", relPath], wt.workDir);
+      const blob = runCommand(["git", "cat-file", "-p", `HEAD:./${relPath}`], { cwd: wt.workDir });
+      if (!entry.ok || !/^100(?:644|755) blob /.test(entry.stdout) || blob.exitCode !== 0) {
+        throw new RunError("check-failed", `Not approved: the checker '${relPath}' is missing from the commit on '${wt.branchName}'.`);
+      }
+      if (crypto.createHash("sha256").update(blob.stdout).digest("hex") !== sha256Text(content)) {
+        throw new RunError("check-failed", `Not approved: the checker '${relPath}' was committed with other content than was approved. A commit hook or a git filter changes it.`);
+      }
+    }
   } catch (err) {
     clean();
+    runGit(["reset", "--hard", before], wt.worktreeDir); // Our own commit, when it is not what was approved
     throw err;
   }
 }
@@ -566,14 +673,24 @@ const hasFinishedCandidate = (run: GoalRunRecord): boolean =>
     WITH_CANDIDATE.has(run.status) ||
     (run.status === "WAITING_FOR_HUMAN" && run.problemCode === "other" && (run.problemDetail ?? "").includes("human sign-off")));
 
+/** Failed outcomes for which no group was approved to change any named file. */
+const outcomesWithoutScope = (groups: GoalGroupSpec[], failedOutcomes: string[]): string[] =>
+  failedOutcomes.filter((id) => !groups.some((g) => g.outcome_ids.includes(id) && g.output_paths?.length));
+
 /**
  * What a repair of the whole goal may change: the approved paths of the groups that were to bring about the failed
- * outcomes. When one of those outcomes has no such paths, those of all groups. Empty: the plan allows nothing.
+ * outcomes, never those of other groups. Empty when one of the outcomes has none: then the plan allows no repair.
  */
 export function repairOutputPaths(groups: GoalGroupSpec[], failedOutcomes: string[]): string[] {
+  if (outcomesWithoutScope(groups, failedOutcomes).length > 0) return [];
   const covering = groups.filter((g) => g.outcome_ids.some((id) => failedOutcomes.includes(id)));
-  const mapped = failedOutcomes.every((id) => covering.some((g) => g.outcome_ids.includes(id) && g.output_paths?.length));
-  return [...new Set((mapped ? covering : groups).flatMap((g) => g.output_paths ?? []))].sort();
+  return [...new Set(covering.flatMap((g) => g.output_paths ?? []))].sort();
+}
+
+/** The repair that was started for the plan the run has now. One of another plan has another scope, so it is never taken up. */
+function repairOfPlan(run: GoalRunRecord): GoalActiveRepair | null {
+  const repair = activeRepairOf(run);
+  return repair && repair.planRevision === run.planRevision && repair.executionPlanSha === (run.executionPlanSha ?? null) ? repair : null;
 }
 
 const ENGINE_PROBLEMS: Record<FactoryEngineRunResult["status"], ProblemCode> = {
@@ -671,8 +788,10 @@ async function verifyAfterMerge(s: GoalSession, merged: GoalRunRecord, bundle: R
     noProofCache: opts.noProofCache,
     now: s.now,
   });
+  // Whatever the verdict is: from now on the goal is judged by the merged tree and not by the candidate
+  const postMergeTreeSha = verified.treeSha;
   if (verified.status === "VERIFIED") {
-    run = store.upsertRun({ ...run, deliveryPhase: "delivered", status: "DELIVERED", postMergeTreeSha: verified.treeSha, problemCode: null, problemDetail: null });
+    run = store.upsertRun({ ...run, deliveryPhase: "delivered", status: "DELIVERED", postMergeTreeSha, problemCode: null, problemDetail: null });
     return resultOf(store, run, verified.proofs);
   }
   const waiting = verified.status === "WAITING_FOR_HUMAN";
@@ -680,6 +799,7 @@ async function verifyAfterMerge(s: GoalSession, merged: GoalRunRecord, bundle: R
   run = store.upsertRun({
     ...run,
     deliveryPhase: "post_merge_verifying",
+    postMergeTreeSha,
     status: inconclusive ? "INCONCLUSIVE" : "WAITING_FOR_HUMAN",
     problemCode: inconclusive ? "outcome-inconclusive" : waiting ? "other" : "outcome-failed",
     problemDetail: waiting
@@ -709,6 +829,7 @@ function publishCandidate(s: GoalSession, run: GoalRunRecord, bundle: ReadyBundl
       expectedRepo: destination.repository,
       expectedTargetBranch: destination.targetBranch,
       expectedProvider: destination.provider,
+      supersededPrIds: supersededPrIdsOf(run),
       runCmd: opts.deliveryRunCmd,
     });
     return store.upsertRun({
@@ -772,8 +893,20 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
   }
   run = store.upsertRun({ ...run, prProvider: destination.provider, prRemote: destination.remote, prRepo: destination.repository });
 
+  const reopen = `To deliver again: sdd goal reopen ${run.goalId}`;
+
   // Interrupted after the phase was saved and before the pull request was
   if (!run.prId) {
+    // As strict as the first time: the remote can be another one by now, and the phase alone does not prove an approval
+    let refused: string | null = null;
+    try {
+      const { repository } = resolveDestination(rootDir, run, run.baseBranch, destination.provider, opts);
+      if (repository !== destination.repository) refused = `Remote '${destination.remote}' is '${repository}' now, but the PR was to go to '${destination.repository}'.`;
+      else if (!handoffApproval(store, run, run.candidateSha ?? "", destination)) refused = `Nobody approved (${OPEN_PR_GATE_ID}) a PR to ${describeDestination(destination)}.`;
+    } catch (err) {
+      refused = messageOf(err);
+    }
+    if (refused) return stay("WAITING_FOR_HUMAN", "merge-refused", `No PR was published. ${refused} ${reopen}`);
     run = publishCandidate(s, run, bundle, destination);
     if (!run.prId) return resultOf(store, run, provenOutcomes(store, run));
   }
@@ -789,7 +922,14 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
     remote: destination.remote,
     runCmd: opts.deliveryRunCmd,
   });
-  const reopen = `To deliver again: sdd goal reopen ${run.goalId}`;
+  const verifyMerge = (mergedSha: string | null) => {
+    run = store.upsertRun({ ...run, mergedSha, deliveryPhase: "post_merge_verifying", status: "POST_MERGE_VERIFYING", problemCode: null, problemDetail: null });
+    return verifyAfterMerge(s, run, bundle);
+  };
+  if (obs.state === "closed" || obs.state === "head_mismatch" || obs.state === "target_mismatch") {
+    const target = targetWithCandidate(rootDir, run, destination.repository, opts);
+    if (target) return verifyMerge(target); // Somebody merged the candidate without this pull request
+  }
   switch (obs.state) {
     case "open":
       return stay("PR_OPEN", null, `PR #${run.prId} (${run.prUrl ?? ""}) is open and awaiting merge on head ${(run.prHeadSha ?? "").slice(0, 8)}.`);
@@ -802,8 +942,7 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
     case "closed":
       return stay("WAITING_FOR_HUMAN", "merge-refused", `PR #${run.prId} was closed without merging verified candidate ${(run.prHeadSha ?? "").slice(0, 8)}. ${reopen}`);
   }
-  run = store.upsertRun({ ...run, mergedSha: obs.mergeCommitSha, deliveryPhase: "post_merge_verifying", status: "POST_MERGE_VERIFYING", problemCode: null, problemDetail: null });
-  return verifyAfterMerge(s, run, bundle);
+  return verifyMerge(obs.mergeCommitSha);
 }
 
 /** Everything before delivery: plan gate, groups, repairs, verification and the handoff itself. */
@@ -911,7 +1050,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       planChanged && executionPlanSha
         ? store.findPlanApprovalByHashes(existing.runId, { goalSpecSha: bundle.specSha, verificationPlanSha, executionPlanSha, baseSha: existing.baseSha })
         : null;
-    run = store.upsertRun({
+    const next: GoalRunRecord = {
       ...existing,
       ...inForce,
       ...(planChanged
@@ -923,7 +1062,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
             status: "PREFLIGHT",
           }
         : {}),
-    });
+    };
+    // A repair goes with the plan it was started for, also when that plan comes back later
+    run = store.upsertRun({ ...next, activeRepairJson: repairOfPlan(next) ? next.activeRepairJson : null });
   } else {
     const base = resolveBase(baseBranchName);
     run = store.upsertRun({
@@ -1093,28 +1234,13 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       return refreshBase(latestBase, liveHeadSha, proofs);
     }
 
-    // Mode B PR Publication (`gate_open_pr` separate from `gate_6_promote`!)
-    const gateId = destination ? OPEN_PR_GATE_ID : "gate_6_promote";
-    if (requireHumanHandoff) {
-      const approval = store.hasCurrentApproval({
-        goalId,
-        runId: run.runId,
-        gateId,
-        candidateSha: liveHeadSha,
-        planRevision: run.planRevision,
-        specSha: bundle.specSha,
-        verificationPlanSha,
-        executionPlanSha,
-        verifiedBaseSha: run.baseSha,
-        ...(destination ? { bindingJson: destinationBinding(destination) } : {}),
-      });
-      if (!approval) {
-        return finish(stop({
-          status: "VERIFIED",
-          problemCode: null,
-          problemDetail: `All ${proofs.length} outcome(s) verified on ${liveHeadSha.slice(0, 8)}. Run 'sdd goal approve --id ${goalId} --gate ${gateId} --actor <name>' ${destination ? `to publish a PR to ${describeDestination(destination)}` : "to hand off"}.`,
-        }, proofs));
-      }
+    // A pull request leaves this computer, so no option skips its approval (`gate_open_pr`, separate from `gate_6_promote`)
+    if ((destination || requireHumanHandoff) && !handoffApproval(store, run, liveHeadSha, destination)) {
+      return finish(stop({
+        status: "VERIFIED",
+        problemCode: null,
+        problemDetail: `All ${proofs.length} outcome(s) verified on ${liveHeadSha.slice(0, 8)}. Run 'sdd goal approve --id ${goalId} --gate ${destination ? OPEN_PR_GATE_ID : "gate_6_promote"} --actor <name>' ${destination ? `to publish a PR to ${describeDestination(destination)}` : "to hand off"}.`,
+      }, proofs));
     }
     if (!destination) return finish(stop({ status: "HANDED_OFF", problemCode: null, problemDetail: null }, proofs));
 
@@ -1198,21 +1324,20 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     onEvent: opts.onEvent,
   });
 
-  /** What earlier groups settled goes to the builders. What this one settles is saved at once, and again with its completion. */
+  /**
+   * What completed groups settled goes to the builders. What this one settles is saved at once, but stays provisional until
+   * `completeGroup`: when the group fails or is planned again, its findings are about code that nobody kept.
+   */
   const findingsOf = (groupId: string, initiativeId: string) => {
     const earlier = store.listSettledFindingsForRun(run.runId).map((f) => (f.filePath ? `[${f.filePath}] ${f.summary}` : f.summary));
-    const settled: Array<{ summary: string; filePath?: string }> = [];
     return {
-      forEngine: {
-        settledFindingsContext: earlier.length > 0 ? earlier : undefined,
-        onSettledBlockingFindings: (items: Array<{ summary: string; filePath?: string }>) => {
-          settled.push(...items);
-          store.appendSettledFindings(run.runId, groupId, items.map((item) => ({ ...item, initiativeId })));
-        },
-      },
-      toComplete: () => settled.map((f) => ({ runId: run.runId, goalId, groupId, initiativeId, summary: f.summary, filePath: f.filePath ?? null })),
+      settledFindingsContext: earlier.length > 0 ? earlier : undefined,
+      onSettledBlockingFindings: (items: Array<{ summary: string; filePath?: string }>) =>
+        store.appendProvisionalFindings(run.runId, run.planRevision, groupId, initiativeId, items),
     };
   };
+  const completeGroup = (group: Omit<GoalGroupRecord, "updatedAt" | "status">) =>
+    store.completeGroupWithFindings({ ...group, status: "completed" }, [], { planRevision: run.planRevision, initiativeId: group.initiativeId });
 
   const isFinished = (res: FactoryEngineRunResult): res is FactoryEngineRunResult & { candidateSha: string; candidateTreeSha: string } =>
     res.status === "READY_FOR_VERIFICATION" && Boolean(res.candidateSha && res.candidateTreeSha);
@@ -1222,11 +1347,10 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     const { groupId, initiativeId, groupHash, baseSha } = repair;
     const broke = overBudget();
     if (broke) return broke;
-    const findings = findingsOf(groupId, initiativeId);
     run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
     const res = await runManagedDirectFixGroup({
       ...engineOptions(),
-      ...findings.forEngine,
+      ...findingsOf(groupId, initiativeId),
       initiativeId,
       group: repairGroup(repair),
       groupHash,
@@ -1239,10 +1363,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     if (isFinished(res)) {
       const { candidateSha, candidateTreeSha } = res;
       store.transaction(() => {
-        store.completeGroupWithFindings(
-          { runId: run.runId, planRevision: run.planRevision, groupId, groupHash, engine: "direct-fix", initiativeId, status: "completed", baseSha, headSha: candidateSha, treeSha: candidateTreeSha, repairsUsed: res.repairsUsed },
-          findings.toComplete(),
-        );
+        completeGroup({ runId: run.runId, planRevision: run.planRevision, groupId, groupHash, engine: "direct-fix", initiativeId, baseSha, headSha: candidateSha, treeSha: candidateTreeSha, repairsUsed: res.repairsUsed });
         run = store.upsertRun({ ...run, activeRepairJson: null, candidateSha, candidateTreeSha, status: "READY_FOR_VERIFICATION", problemCode: null, problemDetail: null });
       });
       return null;
@@ -1287,6 +1408,8 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         initiativeId: `goal-${goalId}-repair-${repairOrdinal}`,
         groupHash: computeGroupHash(repairGroup(definition), {}, effectiveOutcomes),
         baseSha,
+        planRevision: run.planRevision,
+        executionPlanSha: run.executionPlanSha ?? null,
         createdAt: now().toISOString(),
       }),
     });
@@ -1299,9 +1422,31 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     const reusedGroupIds = new Set<string>();
     installWorktreeLocalExcludes(wt.workDir);
     run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
+    const head = () => runGit(["rev-parse", "HEAD"], wt.workDir).stdout;
+
+    const edges = groups.flatMap((g) => (g.depends_on ?? []).filter((d) => d.reason === "artifact").map(({ from, ref }) => ({ from, ref, to: g.id })));
+    const digestsAt = (sha: string, of: typeof edges): Record<string, string> =>
+      Object.fromEntries(of.map(({ from, ref }) => [artifactEdgeKey(from, ref), computeArtifactDigestAtCommit(wt.workDir, sha, ref, groups.find((g) => g.id === from)?.output_paths)]));
+    const builtOn = (group: GoalGroupSpec, sha: string) => digestsAt(sha, edges.filter((e) => e.to === group.id));
+    /** Includes what is in the artifacts at `sha`: when a later commit changes one, what was built on it is not finished any more. */
+    const hashAt = (group: GoalGroupSpec, sha: string) => computeGroupHash(group, depHashes, effectiveOutcomes, builtOn(group, sha));
+    /**
+     * The same work that was paused, although it already changed an artifact it builds on. Its own commits are no reason to
+     * begin again; what somebody else changed since the pause is.
+     */
+    const goesOn = (group: GoalGroupSpec, live: string, { status, groupHash, baseSha, headSha }: GoalGroupRecord): boolean =>
+      status !== "completed" && baseSha !== null && headSha !== null && hashAt(group, baseSha) === groupHash &&
+      canonicalJson(builtOn(group, headSha)) === canonicalJson(builtOn(group, live));
 
     for (const group of topologicalSortGroups(groups)) {
-      const groupHash = computeGroupHash(group, depHashes, effectiveOutcomes);
+      const startHead = head();
+      const liveHash = hashAt(group, startHead);
+      // Where this group began and what it used up. The same unfinished group of an earlier revision is still the same one
+      const isSame = (g: GoalGroupRecord) => g.groupId === group.id && (g.groupHash === liveHash || goesOn(group, startHead, g));
+      const begun =
+        store.listGroups(run.runId, run.planRevision).find(isSame) ??
+        store.listGroups(run.runId).filter((g) => g.status !== "completed" && isSame(g)).at(-1);
+      const groupHash = begun?.groupHash ?? liveHash;
       depHashes[group.id] = groupHash;
       const key = { runId: run.runId, planRevision: run.planRevision, groupId: group.id, groupHash, engine: group.engine };
 
@@ -1311,6 +1456,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       if (prior?.headSha && checkCandidateAlreadyMerged({ rootDir: wt.workDir, candidateSha: prior.headSha, baseRef: "HEAD" })) {
         reusedGroupIds.add(group.id);
         store.upsertGroup({ ...prior, ...key });
+        const made = digestsAt(startHead, edges.filter((e) => e.from === group.id));
+        const changed = Object.entries(artifactDigestsOf(prior) ?? {}).filter(([edge, digest]) => made[edge] !== undefined && made[edge] !== digest);
+        if (changed.length > 0) opts.onEvent?.(`[GOAL] Changed since '${group.id}' was completed: ${changed.map(([edge]) => edge).join(", ")}. What was built on the older content is made again.`);
         opts.onEvent?.(`[GOAL] Reused completed group '${group.id}' (${groupHash.slice(0, 8)}) already integrated in HEAD.`);
         continue;
       }
@@ -1318,17 +1466,11 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       if (broke) return broke;
 
       const initiativeId = `goal-${goalId}-${group.id}-${groupHash.slice(0, 6)}`;
-      const startHead = runGit(["rev-parse", "HEAD"], wt.workDir).stdout;
-      // Where this group began and what it used up. The same unfinished group of an earlier revision is still the same one
-      const begun =
-        store.getGroup(run.runId, run.planRevision, group.id) ??
-        store.listGroups(run.runId).filter((g) => g.groupId === group.id && g.groupHash === groupHash && g.status !== "completed").at(-1);
       const baseSha = begun?.baseSha ?? startHead;
       let current = store.upsertGroup({ ...key, initiativeId, status: "executing", baseSha, headSha: startHead, treeSha: null, repairsUsed: begun?.repairsUsed ?? 0 });
-      const findings = findingsOf(group.id, initiativeId);
       const shared = {
         ...engineOptions(),
-        ...findings.forEngine,
+        ...findingsOf(group.id, initiativeId),
         initiativeId,
         groupOutcomes: bundle.spec.expected_outcomes.filter((o) => group.outcome_ids.includes(o.id)),
         approvedOutputPaths: group.output_paths,
@@ -1357,16 +1499,22 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         store.upsertGroup({
           ...current,
           status: status === "WAITING_FOR_HUMAN" ? "executing" : "failed",
-          headSha: res.candidateSha ?? runGit(["rev-parse", "HEAD"], wt.workDir).stdout,
+          headSha: res.candidateSha ?? head(),
           treeSha: res.candidateTreeSha ?? null,
           repairsUsed: res.repairsUsed,
         });
         return stop({ status, problemCode: res.problemCode ?? ENGINE_PROBLEMS[res.status], problemDetail: res.reason ?? `Group '${group.id}' halted with ${res.status}.` });
       }
-      store.completeGroupWithFindings(
-        { ...current, status: "completed", headSha: res.candidateSha, treeSha: res.candidateTreeSha, repairsUsed: res.repairsUsed },
-        findings.toComplete(),
-      );
+      // With the artifacts as this group leaves them, so its own changes to one do not make it look out of date
+      depHashes[group.id] = hashAt(group, res.candidateSha);
+      completeGroup({
+        ...current,
+        groupHash: depHashes[group.id],
+        headSha: res.candidateSha,
+        treeSha: res.candidateTreeSha,
+        repairsUsed: res.repairsUsed,
+        artifactDigestsJson: artifactDigestsToJson(digestsAt(res.candidateSha, edges.filter((e) => e.from === group.id))),
+      });
     }
     return null;
   };
@@ -1401,7 +1549,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   const maxLoopIterations = maxTaskRepairs + maxBaseRefreshes + 3;
   for (let cycle = 0; cycle <= maxLoopIterations; cycle++) {
     const liveBranch = inspectGoalBranch(rootDir, wt.workDir, wt.branchName, run.baseSha);
-    const repair = activeRepairOf(run);
+    const repair = repairOfPlan(run);
     if (loadedPlan && repair) {
       const halted = await runRepair(repair);
       if (halted) return halted;
@@ -1466,10 +1614,11 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         // Planned goals never reopen finished groups: a direct fix of its own starts at HEAD
         const allowed = repairOutputPaths(loadedPlan.plan.groups, verifyRes.failedOutcomes);
         if (allowed.length === 0) {
+          const unscoped = outcomesWithoutScope(loadedPlan.plan.groups, verifyRes.failedOutcomes);
           return stop({
             status: "WAITING_FOR_HUMAN",
             problemCode: "outcome-failed",
-            problemDetail: `Failed outcome(s): ${verifyRes.failedOutcomes.join(", ")}. No repair was started, because no group of plan.yaml has output_paths, so nothing says which files it may change. Add them and approve the plan, or fix it on '${wt.branchName}' yourself.`,
+            problemDetail: `Failed outcome(s): ${verifyRes.failedOutcomes.join(", ")}. No repair was started. ${unscoped.map((id) => `Outcome '${id}' has no approved repair output_paths scope; edit plan.yaml to expand scope`).join(". ")}, approve it, and resume. Or fix it on '${wt.branchName}' yourself.`,
           });
         }
         run = { ...run, ...pending };
@@ -1748,21 +1897,24 @@ export function approveGoalGate(opts: {
 /**
  * The way out when a pull request cannot be delivered any more: closed, on another commit, or on another branch. The goal
  * goes back to before its delivery and keeps its verified candidate, so the next run checks it at no cost and publishes it
- * again. `deliveryProvider` and `remote` choose another destination, which needs a new `gate_open_pr`.
+ * again. `deliveryProvider` and `remote` choose another destination, which needs a new `gate_open_pr`. Without an answer of
+ * the provider nothing changes: a squash merge shows nowhere else, and the goal would be delivered twice.
  */
 export function reopenGoalDelivery(opts: {
   rootDir: string;
   goalId: string;
   deliveryProvider?: "github" | "gitlab";
   remote?: string;
+  fetchRemote?: boolean;
   deliveryRunCmd?: DeliveryCommandRunner;
 }): GoalRunRecord {
   const rootDir = path.resolve(opts.rootDir);
   const project = loadProject(rootDir);
-  const { spec } = loadGoalSpecOnly(rootDir, opts.goalId);
-  const store = new GoalStore(rootDir, project.config.project.id, spec.id);
-  const lock = store.acquireOwnerLock();
+  assertGoalExists(rootDir, opts.goalId);
+  const store = new GoalStore(rootDir, project.config.project.id, opts.goalId);
+  const lock = store.acquireOwnerLock(); // Before goal.yaml is read
   try {
+    const { spec } = loadGoalSpecOnly(rootDir, opts.goalId);
     const run = store.getRun(spec.id);
     if (!run) throw new RunError("settings", `Goal '${spec.id}' has not been run yet, so there is no delivery to reopen.`);
     if (run.mergedSha || (isDelivering(run) && run.deliveryPhase !== "pr_open")) {
@@ -1771,20 +1923,33 @@ export function reopenGoalDelivery(opts: {
     const elsewhere = run.deliveryMode === "mode_b_pr" && Boolean(opts.deliveryProvider || opts.remote);
     if (!isDelivering(run) && !elsewhere) throw new RunError("settings", `Goal '${spec.id}' has no pull request, so there is nothing to reopen.`);
 
-    if (run.prId && run.prProvider) {
-      // Nobody may have looked since it was merged. Publishing it once more would be wrong then
-      const provider = run.prProvider === "gitlab" ? "gitlab" : "github";
-      const seen = observePublishedPr({
-        workDir: run.worktreeDir && fs.existsSync(run.worktreeDir) ? run.worktreeDir : rootDir,
-        provider,
-        prId: run.prId,
-        expectedHeadSha: run.prHeadSha ?? run.candidateSha ?? "",
-        expectedRepo: run.prRepo ?? undefined,
-        expectedTargetBranch: run.baseBranch,
-        remote: run.prRemote ?? undefined,
-        runCmd: opts.deliveryRunCmd,
-      });
-      if (seen.state === "merged") throw new RunError("settings", `PR #${run.prId} is merged. Resume the goal to finish its delivery: sdd goal resume ${spec.id}`);
+    let stillOpen = false;
+    if (isDelivering(run)) {
+      const finishInstead = `Resume the goal to finish its delivery: sdd goal resume ${spec.id}`;
+      let repository = run.prRepo;
+      try {
+        const here = resolveRemoteRepository(rootDir, run.prRemote ?? "origin", opts.deliveryRunCmd);
+        if (!repository || here.endsWith(`/${repository}`)) repository = here; // Saved without its host by an earlier version
+      } catch {
+        // The remote is gone or was changed. The provider still knows the pull request
+      }
+      if (run.prId) {
+        // Nobody may have looked since it was merged. Publishing it once more would be wrong then
+        const seen = observePublishedPr({
+          workDir: run.worktreeDir && fs.existsSync(run.worktreeDir) ? run.worktreeDir : rootDir,
+          provider: run.prProvider === "gitlab" ? "gitlab" : "github",
+          prId: run.prId,
+          expectedHeadSha: run.prHeadSha ?? run.candidateSha ?? "",
+          expectedRepo: repository ?? undefined,
+          expectedTargetBranch: run.baseBranch,
+          remote: run.prRemote ?? undefined,
+          runCmd: opts.deliveryRunCmd,
+        });
+        if (seen.state === "error") throw new RunError("environment", `Cannot tell whether PR #${run.prId} is merged, so nothing was changed: ${seen.detail ?? "unknown error"}. Try again when the provider answers.`);
+        if (seen.state === "merged") throw new RunError("settings", `PR #${run.prId} is merged. ${finishInstead}`);
+        stillOpen = seen.state === "open";
+      }
+      if (targetWithCandidate(rootDir, run, repository, opts)) throw new RunError("settings", `Candidate ${run.candidateSha!.slice(0, 8)} is already merged into '${run.baseBranch}'. ${finishInstead}`);
     }
     // Resolved now, so a mistyped remote is refused here and not in the next run
     const destination = elsewhere
@@ -1796,8 +1961,12 @@ export function reopenGoalDelivery(opts: {
           { deliveryRunCmd: opts.deliveryRunCmd },
         )
       : null;
+    const superseded = [...new Set([...supersededPrIdsOf(run), ...(run.prId ? [run.prId] : [])])].sort();
+    // Numbers of another repository say nothing about the ones there
+    const elsewhereNow = destination !== null && (destination.repository !== run.prRepo || destination.provider !== run.prProvider);
     return store.upsertRun({
       ...run,
+      supersededPrIdsJson: elsewhereNow || superseded.length === 0 ? null : canonicalJson(superseded),
       ...(isDelivering(run)
         ? {
             status: "PREFLIGHT" as const,
@@ -1806,7 +1975,7 @@ export function reopenGoalDelivery(opts: {
             prUrl: null,
             prHeadSha: null,
             problemCode: null,
-            problemDetail: `Delivery reopened${run.prId ? ` (before: PR #${run.prId} ${run.prUrl ?? ""})` : ""}. Resume the goal to verify it and deliver it again.`,
+            problemDetail: `Delivery reopened${run.prId ? ` (before: PR #${run.prId} ${run.prUrl ?? ""})` : ""}.${stillOpen ? ` PR #${run.prId} is still open: close it, or the provider refuses a new one for this branch.` : ""} Resume the goal to verify it and deliver it again.`,
           }
         : {}),
       ...(destination ? { prProvider: destination.provider, prRemote: destination.remote, prRepo: destination.repository } : {}),
