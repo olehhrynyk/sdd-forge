@@ -204,6 +204,9 @@ export function buildSparsePrompt(brief: WorkerBrief): string {
       ),
     );
   }
+  if (brief.settledFindings && brief.settledFindings.length > 0) {
+    lines.push("", "Reviewers rejected this in earlier tasks of this change. It is settled there; do not make the same mistakes in yours:", ...brief.settledFindings.map((f) => `- ${f}`));
+  }
   if (brief.boardDigest && brief.boardDigest.trim()) {
     lines.push(
       "",

@@ -9,7 +9,7 @@ import { isLive } from "../data-product/product.ts";
 import { PRODUCT_FILE, readProduct } from "../data-product/project.ts";
 import type { AutonomyRung, LoadedProject, SddContext, SddTask } from "../types.ts";
 import { lockedAppendLineSync, resolveRepoStateDir } from "./concurrency.ts";
-import { evaluateIncidentRecurrence, readIncidents, type IncidentCluster } from "./incidents.ts";
+import { evaluateIncidentRecurrence, readIncidents, sanitizeIncidentSample, type IncidentCluster } from "./incidents.ts";
 import { evaluateTrustCalibration } from "./trust-ledger.ts";
 import { needsChange } from "./problems.ts";
 import type { FactoryRunResult, FactoryTimelineEntry } from "./types.ts";
@@ -351,6 +351,8 @@ export function classifyWorkerFailure(
   return "defect";
 }
 
+const RESOLVED_ISSUES = ".sdd/audit/resolved-issues.jsonl";
+
 /**
  * Archives `status: "fixed"` review issues out of `.sdd/context.yaml#issues` into an append-only
  * `.sdd/audit/resolved-issues.jsonl` ledger so `.sdd/context.yaml` stays compact and avoids
@@ -360,7 +362,7 @@ export function archiveResolvedIssues(
   rootDir: string,
   project: LoadedProject,
 ): { archivedCount: number; archivePath: string } {
-  const archiveRel = ".sdd/audit/resolved-issues.jsonl";
+  const archiveRel = RESOLVED_ISSUES;
   const issues = project.context.issues ?? [];
   const resolved = issues.filter((i) => i.status === "fixed");
   if (resolved.length === 0) {
@@ -381,6 +383,20 @@ export function archiveResolvedIssues(
   fs.appendFileSync(archiveFull, `${lines.join("\n")}\n`, "utf8");
   project.context.issues = issues.filter((i) => i.status !== "fixed");
   return { archivedCount: resolved.length, archivePath: archiveRel };
+}
+
+/** What reviewers of earlier waves found in the code of an initiative and a repair settled: the latest ones, short, without repetitions. */
+export function listSettledFindings(rootDir: string, initiativeId: string, max = 10): string[] {
+  const texts: string[] = [];
+  for (const line of readFileSafe(path.join(rootDir, RESOLVED_ISSUES)).split("\n")) {
+    try {
+      const { initiative_id, found_in, description, evidence } = JSON.parse(line) as Record<string, unknown>;
+      if (initiative_id === initiativeId && found_in && description) texts.push(sanitizeIncidentSample(`${description}${evidence ? ` (${evidence})` : ""}`, 300));
+    } catch {
+      // An empty or broken line
+    }
+  }
+  return [...new Set(texts)].slice(-max);
 }
 
 /**
