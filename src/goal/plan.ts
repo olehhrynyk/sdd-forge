@@ -1,0 +1,224 @@
+import fs from "node:fs";
+import path from "node:path";
+import { atomicWriteFileSync } from "../factory/concurrency.ts";
+import { RunError } from "../factory/problems.ts";
+import { canonicalJson, normalizeSafeRepoRelPath, resolveGoalDir, sha256Text } from "./spec.ts";
+import { DEFAULT_GROUP_ID } from "./store.ts";
+import type { GoalDeliveryMode, GoalExecutionPlan, GoalGroupDependency, GoalGroupEngine, GoalGroupSpec, GoalOssProposal, GoalSpec } from "./types.ts";
+
+const DELIVERY_MODES: readonly GoalDeliveryMode[] = ["local_handoff", "mode_b_pr"];
+const ENGINES: readonly GoalGroupEngine[] = ["sdd-full", "direct-fix"];
+const REASONS: ReadonlyArray<GoalGroupDependency["reason"]> = ["artifact", "approval", "mutex"];
+const ECOSYSTEMS: ReadonlyArray<GoalOssProposal["ecosystem"]> = ["npm", "pip", "cargo", "binary"];
+const UNDO_TIERS: ReadonlyArray<NonNullable<GoalGroupSpec["undo_tier"]>> = ["NO_UNDO", "CLEANUP_UNDO", "ONE_CLICK_UNDO"];
+/** A group's id becomes part of folder, branch and initiative names. */
+const GROUP_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+
+export interface LoadedExecutionPlan {
+  planPath: string;
+  plan: GoalExecutionPlan;
+  executionPlanSha: string;
+}
+
+const refuse = (message: string): never => {
+  throw new RunError("settings", `plan.yaml: ${message}`);
+};
+
+function record(value: unknown, what: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return refuse(`${what} must be an object.`);
+  return value as Record<string, unknown>;
+}
+
+function text(value: unknown, what: string): string {
+  // Not converted: YAML reads `version: 1.10` as the number 1.1
+  if (typeof value !== "string" || !value.trim()) return refuse(`${what} must be a non-empty string${typeof value === "number" ? ` (put ${value} in quotes)` : ""}.`);
+  return value.trim();
+}
+
+function oneOf<T extends string>(value: unknown, allowed: readonly T[], what: string): T {
+  return allowed.find((a) => a === value) ?? refuse(`${what} '${String(value)}' is not supported. Use ${allowed.join(" or ")}.`);
+}
+
+/** Absent, or `null` as in a YAML key without a value: an empty list. */
+function list(value: unknown, what: string): unknown[] {
+  if (value === undefined || value === null) return [];
+  return Array.isArray(value) ? value : refuse(`${what} must be a list.`);
+}
+
+const paths = (value: unknown, what: string): string[] => [...new Set(list(value, what).map((p) => normalizeSafeRepoRelPath(text(p, `an entry of ${what}`), what)))];
+
+function positiveInteger(value: unknown, what: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : refuse(`${what} must be a positive whole number.`);
+}
+
+/** Two ids that differ only in case would share a folder on macOS and Windows. */
+const idKey = (id: string): string => id.trim().toLowerCase();
+
+function validateOssProposal(raw: unknown, index: number): GoalOssProposal {
+  const what = `oss_proposals[${index}]`;
+  const o = record(raw, what);
+  const optional = (field: "publisher" | "registry_url" | "integrity") => (o[field] === undefined || o[field] === null ? {} : { [field]: text(o[field], `${what}.${field}`) });
+  return {
+    package: text(o.package, `${what}.package`),
+    ecosystem: oneOf(o.ecosystem, ECOSYSTEMS, `${what}.ecosystem`),
+    version: text(o.version, `${what}.version`),
+    license: text(o.license, `${what}.license`),
+    ...optional("publisher"),
+    ...optional("registry_url"),
+    ...optional("integrity"),
+    rationale: text(o.rationale, `${what}.rationale`),
+  };
+}
+
+function validateGroupId(raw: unknown): string {
+  const id = text(raw, "the id of a group");
+  if (idKey(id) === DEFAULT_GROUP_ID || id.startsWith("__")) return refuse(`group id '${id}' is reserved.`);
+  return GROUP_ID_RE.test(id) ? id : refuse(`invalid group id '${id}'. Use letters, digits, '.', '_' or '-'.`);
+}
+
+/**
+ * Checks an execution plan and returns it with the known fields only. So nothing a model writes about approvals
+ * (`human_approved`, `approved_by`, `approved_at`), wherever it puts it, gets into the hashed plan: approvals are rows in
+ * the goal's database.
+ */
+export function validateExecutionPlan(raw: unknown, spec: GoalSpec, specSha: string, verificationPlanSha: string): GoalExecutionPlan {
+  const obj = record(raw, "the plan");
+  if (obj.schema_version !== 1) refuse(`schema_version must be 1, not '${String(obj.schema_version)}'.`);
+  if (obj.goal_id !== spec.id) refuse(`goal_id '${String(obj.goal_id)}' does not match goal '${spec.id}'.`);
+  if (obj.spec_sha !== specSha) refuse(`the plan is stale: spec_sha '${String(obj.spec_sha)}' is not the current '${specSha}'. Plan again.`);
+  if (obj.verification_plan_sha !== verificationPlanSha) {
+    refuse(`the plan is stale: verification_plan_sha '${String(obj.verification_plan_sha)}' is not the current '${verificationPlanSha}'. Plan again.`);
+  }
+  const deliveryMode = oneOf(obj.delivery_mode, DELIVERY_MODES, "delivery_mode");
+
+  const rawGroups = list(obj.groups, "groups").map((g, i) => record(g, `groups[${i}]`));
+  if (rawGroups.length === 0) refuse("groups must have at least one group.");
+  const ids = new Map<string, string>();
+  for (const { id: rawId } of rawGroups) {
+    const id = validateGroupId(rawId);
+    if (ids.has(idKey(id))) refuse(`duplicate group id '${id}'.`);
+    ids.set(idKey(id), id);
+  }
+
+  const outcomeIds = new Set(spec.expected_outcomes.map((o) => o.id));
+  const groups = rawGroups.map((g): GoalGroupSpec => {
+    const id = ids.get(idKey(String(g.id)))!;
+    const what = `group '${id}'`;
+    const outputPaths = paths(g.output_paths, `output_paths of ${what}`);
+    const fileHints = paths(g.file_hints, `file_hints of ${what}`);
+    const maxFiles = positiveInteger(g.max_files, `max_files of ${what}`);
+    const maxLines = positiveInteger(g.max_lines, `max_lines of ${what}`);
+    const covered = [...new Set(list(g.outcome_ids, `outcome_ids of ${what}`).map((o) => text(o, `an entry of outcome_ids of ${what}`)))];
+    for (const outcome of covered) if (!outcomeIds.has(outcome)) refuse(`${what} names outcome '${outcome}', which goal.yaml does not have.`);
+    const dependsOn = list(g.depends_on, `depends_on of ${what}`).map((rawDep): GoalGroupDependency => {
+      const dep = record(rawDep, `an entry of depends_on of ${what}`);
+      const from = text(dep.from, `depends_on.from of ${what}`);
+      const known = ids.get(idKey(from)) ?? refuse(`${what} depends on group '${from}', which does not exist.`);
+      if (known === id) refuse(`${what} depends on itself.`);
+      return { from: known, reason: oneOf(dep.reason, REASONS, `depends_on.reason of ${what}`), ref: text(dep.ref, `depends_on.ref of ${what}`) };
+    });
+    return {
+      id,
+      title: text(g.title, `title of ${what}`),
+      engine: oneOf(g.engine, ENGINES, `engine of ${what}`),
+      objective: text(g.objective, `objective of ${what}`),
+      ...(outputPaths.length > 0 ? { output_paths: outputPaths } : {}),
+      ...(fileHints.length > 0 ? { file_hints: fileHints } : {}),
+      outcome_ids: covered,
+      ...(g.undo_tier === undefined || g.undo_tier === null ? {} : { undo_tier: oneOf(g.undo_tier, UNDO_TIERS, `undo_tier of ${what}`) }),
+      ...(dependsOn.length > 0 ? { depends_on: dependsOn } : {}),
+      ...(maxFiles !== undefined ? { max_files: maxFiles } : {}),
+      ...(maxLines !== undefined ? { max_lines: maxLines } : {}),
+    };
+  });
+
+  topologicalSortGroups(groups);
+  const covered = new Set(groups.flatMap((g) => g.outcome_ids));
+  const missing = [...outcomeIds].filter((id) => !covered.has(id));
+  if (missing.length > 0) refuse(`no group covers outcome ${missing.map((id) => `'${id}'`).join(", ")}.`);
+
+  const proposals = list(obj.oss_proposals, "oss_proposals").map(validateOssProposal);
+  return {
+    schema_version: 1,
+    goal_id: spec.id,
+    spec_sha: specSha,
+    verification_plan_sha: verificationPlanSha,
+    delivery_mode: deliveryMode,
+    ...(proposals.length > 0 ? { oss_proposals: proposals } : {}),
+    groups,
+  };
+}
+
+/** Every group after those it depends on. Of the groups that could be next, the one that comes first in the plan is. */
+export function topologicalSortGroups(groups: GoalGroupSpec[]): GoalGroupSpec[] {
+  const sorted: GoalGroupSpec[] = [];
+  const done = new Set<string>();
+  const waiting = [...groups];
+  while (waiting.length > 0) {
+    const next = waiting.findIndex((g) => (g.depends_on ?? []).every((d) => done.has(d.from)));
+    if (next === -1) return refuse(`the groups depend on each other in a cycle: ${waiting.map((g) => `'${g.id}'`).join(", ")}.`);
+    const [group] = waiting.splice(next, 1);
+    done.add(group.id);
+    sorted.push(group);
+  }
+  return sorted;
+}
+
+export const computeExecutionPlanSha = (plan: GoalExecutionPlan): string => sha256Text(canonicalJson(plan));
+
+/**
+ * Digest of what a group is asked to do and of the artifacts it builds on. `depHashes` has the hashes of the groups before
+ * it, so work them out in topological order. Waiting for an approval or a mutex says when a group runs, not what it does.
+ */
+export function computeGroupHash(group: GoalGroupSpec, depHashes: Record<string, string>): string {
+  const artifacts = [...new Set((group.depends_on ?? []).filter((d) => d.reason === "artifact").map((d) => d.from))].sort();
+  return sha256Text(
+    canonicalJson({
+      id: group.id,
+      title: group.title,
+      engine: group.engine,
+      objective: group.objective,
+      // Sets: another order is not another group, and doing it again costs money
+      output_paths: [...(group.output_paths ?? [])].sort(),
+      file_hints: [...(group.file_hints ?? [])].sort(),
+      outcome_ids: [...group.outcome_ids].sort(),
+      max_files: group.max_files,
+      max_lines: group.max_lines,
+      artifacts: artifacts.map((from) => {
+        if (!Object.hasOwn(depHashes, from)) throw new Error(`The hash of group '${from}' is needed for the hash of '${group.id}'.`);
+        return [from, depHashes[from]];
+      }),
+    }),
+  );
+}
+
+const executionPlanPath = (rootDir: string, goalId: string): string => path.join(resolveGoalDir(rootDir, goalId), "plan.yaml");
+
+/** Null for a goal without an execution plan. */
+export function loadExecutionPlan(rootDir: string, goalId: string, spec: GoalSpec, specSha: string, verificationPlanSha: string): LoadedExecutionPlan | null {
+  const planPath = executionPlanPath(rootDir, goalId);
+  if (!fs.existsSync(planPath)) return null;
+  let raw: unknown;
+  try {
+    raw = Bun.YAML.parse(fs.readFileSync(planPath, "utf8"));
+  } catch (err) {
+    return refuse(`cannot be read: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const plan = validateExecutionPlan(raw, spec, specSha, verificationPlanSha);
+  return { planPath, plan, executionPlanSha: computeExecutionPlanSha(plan) };
+}
+
+export function saveExecutionPlan(
+  rootDir: string,
+  goalId: string,
+  plan: GoalExecutionPlan,
+  spec: GoalSpec,
+  specSha: string,
+  verificationPlanSha: string,
+): LoadedExecutionPlan {
+  const planPath = executionPlanPath(rootDir, goalId);
+  const valid = validateExecutionPlan(plan, spec, specSha, verificationPlanSha);
+  atomicWriteFileSync(planPath, Bun.YAML.stringify(valid, null, 2));
+  return { planPath, plan: valid, executionPlanSha: computeExecutionPlanSha(valid) };
+}
