@@ -343,7 +343,7 @@ for (const provider of ["github", "gitlab"] as const) {
       throw new Error(`Unexpected provider call ${args.join(" ")}`);
     };
     const opts = { workDir: repo, branchName: branch, candidateSha, baseBranch: "main", provider, title: "Totals", body: "Fix", runCmd };
-    const expected = { prId: "7", prUrl, prHeadSha: candidateSha };
+    const expected = { prRepo: remote, prId: "7", prUrl, prHeadSha: candidateSha };
     expect(publishFrozenCandidatePr(opts)).toEqual({ ...expected, reusedExisting: false });
     expect(publishFrozenCandidatePr(opts)).toEqual({ ...expected, reusedExisting: true });
     expect(created).toBe(1);
