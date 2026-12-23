@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { countEvalCases } from "../src/evolve-critique.ts";
 import { buildBlindedWorkerPrompt, runSkillAbEval, type SkillAbFixture } from "../src/evolve-ab.ts";
+import { buildSparsePrompt } from "../src/factory/drivers/index.ts";
 import { evaluateImprovementOutcomes } from "../src/evolve-outcomes.ts";
 import { newImprovementId } from "../src/evolve-branches.ts";
 import { evaluateRunFriction, listImprovementSpecs } from "../src/evolve.ts";
@@ -504,8 +505,9 @@ describe("Arena P0 Bugfixes + Self-Improving Loop (Slices 1, 2, 3)", () => {
     const mockWorker: WorkerDriver = {
       id: "claude-cli",
       async dispatch(brief) {
-        const isCand = brief.prompt.includes("Improved instructions");
-        if (brief.taskId?.startsWith("fx-1")) {
+        const prompt = buildSparsePrompt(brief);
+        const isCand = prompt.includes("Improved instructions");
+        if (prompt.includes("Review REQ-04 PII diff")) {
           return {
             ok: true,
             summary: isCand ? "BLOCKING: REQ-04 unmasked PII found [BETTER]" : "REQ-04 issue found",
@@ -513,7 +515,7 @@ describe("Arena P0 Bugfixes + Self-Improving Loop (Slices 1, 2, 3)", () => {
             durationMs: 2,
           };
         }
-        if (brief.taskId?.startsWith("fx-2")) {
+        if (prompt.includes("Review scope creep")) {
           return {
             ok: true,
             summary: isCand ? "BLOCKING: scope violation with exact file [BETTER]" : "scope issue",
@@ -532,10 +534,7 @@ describe("Arena P0 Bugfixes + Self-Improving Loop (Slices 1, 2, 3)", () => {
     const consistentCrossFamilyJudge: WorkerDriver = {
       id: "codex-cli",
       async dispatch(brief) {
-        const mondayIdx = brief.prompt.indexOf("## Submission Monday");
-        const tuesdayIdx = brief.prompt.indexOf("## Submission Tuesday");
-        const mondayBody = brief.prompt.slice(mondayIdx, tuesdayIdx);
-        const tuesdayBody = brief.prompt.slice(tuesdayIdx);
+        const [, mondayBody, tuesdayBody] = buildSparsePrompt(brief).split(/## Submission (?:Monday|Tuesday)/);
         let winner = "TIE";
         if (mondayBody.includes("[BETTER]") && !tuesdayBody.includes("[BETTER]")) winner = "MONDAY";
         else if (tuesdayBody.includes("[BETTER]") && !mondayBody.includes("[BETTER]")) winner = "TUESDAY";
@@ -616,7 +615,7 @@ describe("Arena P0 Bugfixes + Self-Improving Loop (Slices 1, 2, 3)", () => {
     const badCandWorker: WorkerDriver = {
       id: "claude-cli",
       async dispatch(brief) {
-        const isCand = brief.prompt.includes("Improved instructions");
+        const isCand = buildSparsePrompt(brief).includes("Improved instructions");
         return {
           ok: true,
           summary: isCand ? "LGTM! [BETTER]" : "REQ-04 scope issue",

@@ -76,7 +76,7 @@ Agents use the skill `/sdd-cost` for this, so that they calculate a price instea
 
 ## Evolve
 
-`evolve scout`, `from-run` and `apply` have the same estimate, records and limit: `--max-cost <usd>`, or `max_cost_usd` in `improvements/evolve.yaml`. The advocate always leaves enough money for the skeptic. Attempts to build the same idea count together. While one runs, the Spend tab shows its phase and cost; afterwards, what came of it.
+`evolve scout`, `from-run`, `apply` and `ab --live` have the same estimate, records and limit: `--max-cost <usd>`, or `max_cost_usd` in `improvements/evolve.yaml`. The advocate always leaves enough money for the skeptic. Attempts to build the same idea count together. While one runs, the Spend tab shows its phase and cost; afterwards, what came of it.
 
 ## In CI and scripts
 

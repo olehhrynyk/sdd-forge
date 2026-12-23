@@ -9,7 +9,7 @@ import { isPaidDriver, kindOf, meterDriver } from "./meter.ts";
 export interface EvolveOutcome {
   at: string;
   run: string;
-  kind: "scout" | "post-run" | "build";
+  kind: "scout" | "post-run" | "build" | "compare";
   title: string;
   models: string[];
   result: string;

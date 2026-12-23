@@ -104,7 +104,7 @@ export function keepPlan(rootDir: string, plan: PlanLimit): void {
 }
 export const readPlan = (rootDir: string): PlanLimit | undefined => readSpendFile<PlanLimit>(rootDir, CLAUDE_PLAN).at(-1);
 
-/** 131 measured calls and 50 whose cost is a guess, from runs in December 2026. Used until a repository has its own. */
+/** 147 measured calls and 50 whose cost is a guess, from runs in December 2026. Used until a repository has its own. */
 export const starterHistory = (): SpendRow[] => readJsonLines<SpendRow>(path.join(import.meta.dir, "starter-history.jsonl"));
 
 export const sameWork = (row: Pick<SpendRow, "project" | "initiative">, project: string, initiative: string): boolean =>
