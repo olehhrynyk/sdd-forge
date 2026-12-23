@@ -74,7 +74,9 @@ export const refreshIntentOf = (run: Pick<GoalRunRecord, "refreshIntentJson">): 
 
 export const integrationIntentToJson = (intent: GoalIntegrationIntent): string => canonicalJson(intent);
 export const integrationIntentOf = (group: Pick<GoalGroupRecord, "integrationIntentJson">): GoalIntegrationIntent | null =>
-  readIntent<GoalIntegrationIntent>(group.integrationIntentJson, "started integration of a group", { oldHeadSha: isText, groupHeadSha: isText, expectedTreeSha: isText, createdAt: isText });
+  readIntent<GoalIntegrationIntent>(group.integrationIntentJson, "started integration of a group", {
+    oldHeadSha: isText, groupHeadSha: isText, expectedTreeSha: isText, groupHash: (v) => v === undefined || isText(v), createdAt: isText,
+  });
 
 export const activeRepairToJson = (repair: GoalActiveRepair): string => canonicalJson(repair);
 export const activeRepairOf = (run: Pick<GoalRunRecord, "activeRepairJson">): GoalActiveRepair | null =>
@@ -88,6 +90,7 @@ export const activeRepairOf = (run: Pick<GoalRunRecord, "activeRepairJson">): Go
     allowedOutputPaths: (v) => Array.isArray(v) && v.every(isText),
     planRevision: (v) => v === undefined || (Number.isSafeInteger(v) && Number(v) > 0),
     executionPlanSha: (v) => v === undefined || v === null || (isText(v) && v !== ""),
+    combinedGroupIds: (v) => v === undefined || (Array.isArray(v) && v.every(isText)),
     createdAt: isText,
   });
 

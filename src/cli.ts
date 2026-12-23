@@ -1013,10 +1013,10 @@ async function main() {
       console.log(`Goal '${goalId}' [${st.run.status}] run=${st.run.runId}${st.run.deliveryPhase && st.run.deliveryPhase !== "none" ? ` delivery=${st.run.deliveryPhase}` : ""}`);
       if (st.run.candidateSha) console.log(`  candidate: ${st.run.candidateSha.slice(0, 12)} (tree=${st.run.candidateTreeSha?.slice(0, 12) ?? "-"})`);
       if (st.run.prUrl) console.log(`  pr: #${st.run.prId ?? ""} ${st.run.prUrl}`);
-      console.log(`  spend: $${st.run.spentUsd.toFixed(2)}${st.run.limitUsd !== null ? ` / $${st.run.limitUsd.toFixed(2)}` : ""} | repairs: ${st.run.repairsUsed}`);
+      console.log(`  spend: $${st.run.spentUsd.toFixed(2)}${st.run.limitUsd !== null ? ` / $${st.run.limitUsd.toFixed(2)}` : ""} | repairs: ${st.run.repairsUsed}${st.maxParallelGroups > 1 ? ` | groups at once: up to ${st.maxParallelGroups}` : ""}`);
       if (st.run.problemDetail) console.log(`  note: ${st.run.problemDetail}`);
       for (const g of st.groups) {
-        console.log(`  group ${g.groupId} [${g.engine}]: ${g.status}${g.headSha ? ` @ ${g.headSha.slice(0, 8)}` : ""}`);
+        console.log(`  group ${g.groupId} [${g.engine}]: ${g.status}${g.headSha ? ` @ ${g.headSha.slice(0, 8)}` : ""}${g.branchName ? ` on ${g.branchName}, not merged into the goal yet` : ""}`);
       }
       for (const p of st.proofs) {
         console.log(`  outcome ${p.outcomeId}: ${p.verdict}${p.reusedFromCache ? " (cached tree)" : ""} — ${p.summary}`);

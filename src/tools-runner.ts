@@ -138,7 +138,7 @@ export function findToolCommand(rootDir: string, capabilityId: string, stage?: s
 export async function runToolCapability(
   rootDir: string,
   capabilityId: string,
-  opts?: { stage?: string; timeoutMs?: number },
+  opts?: { stage?: string; timeoutMs?: number; /** Left out: the environment of this program. */ env?: Record<string, string> },
 ): Promise<ToolCapabilityRunResult> {
   const resolvedRoot = path.resolve(rootDir);
   const { command, skippedReason } = findToolCommand(resolvedRoot, capabilityId, opts?.stage);
@@ -159,7 +159,7 @@ export async function runToolCapability(
   try {
     proc = Bun.spawn(argv, {
       cwd: resolvedRoot,
-      env: process.env, // explicit, so that a PATH changed at runtime (`sdd` itself) is honoured
+      env: opts?.env ?? process.env, // explicit, so that a PATH changed at runtime (`sdd` itself) is honoured
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
