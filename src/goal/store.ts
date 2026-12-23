@@ -1393,6 +1393,23 @@ export class GoalStore {
     return row ? this.mapPlanApproval(row) : null;
   }
 
+  /**
+   * A revision that no group and no approval of this run has yet. Putting an approved plan back also takes up its old
+   * revision again, so one more than the current revision can be taken already.
+   */
+  nextPlanRevision(runId: string): number {
+    const row = this.db
+      .query(`
+        SELECT MAX(revision) AS last FROM (
+          SELECT plan_revision AS revision FROM goal_runs WHERE run_id = ?1
+          UNION ALL SELECT plan_revision FROM goal_groups WHERE run_id = ?1
+          UNION ALL SELECT plan_revision FROM plan_approvals WHERE run_id = ?1
+        )
+      `)
+      .get(runId) as { last: number | null } | null;
+    return (row?.last ?? 0) + 1;
+  }
+
   listPlanApprovals(goalId: string): PlanApprovalRecord[] {
     const rows = this.db
       .query("SELECT * FROM plan_approvals WHERE goal_id = ? ORDER BY id ASC")

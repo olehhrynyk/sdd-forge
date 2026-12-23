@@ -1,3 +1,5 @@
+import type { GoalDeliveryMode } from "./goal/types.ts";
+
 /**
  * Rejects flags the CLI does not read, so a typo never silently falls back to a default.
  * Commands listed in `COMMAND_FLAGS` are checked exactly; the rest against every flag the CLI reads anywhere.
@@ -107,6 +109,47 @@ function closestFlag(flag: string, candidates: string[]): string | undefined {
   return scored[0] && scored[0].d <= Math.max(2, Math.floor(flag.length / 3)) ? scored[0].c : undefined;
 }
 
+/** `local` is the short name of `local_handoff`, which plan.yaml uses. */
+const DELIVERY_MODES: Record<string, GoalDeliveryMode> = { local: "local_handoff", local_handoff: "local_handoff", mode_b_pr: "mode_b_pr" };
+const PROVIDERS = ["github", "gitlab"] as const;
+
+export interface GoalFlagValues {
+  deliveryMode?: GoalDeliveryMode;
+  deliveryProvider?: (typeof PROVIDERS)[number];
+  maxBaseRefreshes?: number;
+  maxCostUsd?: number;
+}
+
+/** The values of `sdd goal` flags that decide where the work goes and what it may cost, with one message per wrong one. */
+function parseGoalFlags(flags: Record<string, string | boolean>): { values: GoalFlagValues; problems: string[] } {
+  const problems: string[] = [];
+  const read = <T>(flag: string, expected: string, parse: (raw: string) => T | undefined): T | undefined => {
+    const raw = flags[flag];
+    if (typeof raw !== "string") return undefined; // Without a value it is reported already
+    const value = parse(raw.trim());
+    if (value === undefined) problems.push(`Invalid --${flag} '${raw}'. Expected: ${expected}.`);
+    return value;
+  };
+  const usd = (raw: string) => (/^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : undefined);
+  const maxCost = read("max-cost", "a number of US dollars, for example 5.0", usd);
+  const maxCostUsd = read("max-cost-usd", "a number of US dollars, for example 5.0", usd);
+  return {
+    values: {
+      deliveryMode: read("delivery", "local | mode_b_pr", (raw) => (Object.hasOwn(DELIVERY_MODES, raw) ? DELIVERY_MODES[raw] : undefined)),
+      deliveryProvider: read("provider", PROVIDERS.join(" | "), (raw) => PROVIDERS.find((p) => p === raw)),
+      maxBaseRefreshes: read("max-base-refreshes", "a whole number, 0 or more", (raw) => (/^\d{1,4}$/.test(raw) ? Number(raw) : undefined)),
+      maxCostUsd: maxCost ?? maxCostUsd,
+    },
+    problems,
+  };
+}
+
+export function readGoalFlags(flags: Record<string, string | boolean>): GoalFlagValues {
+  const { values, problems } = parseGoalFlags(flags);
+  if (problems.length > 0) throw new Error(problems.join("\n"));
+  return values;
+}
+
 /** Returns one message per problem; empty when every flag is valid for `command`. */
 export function findFlagProblems(
   command: string,
@@ -126,5 +169,5 @@ export function findFlagProblems(
       problems.push(`Option '--${flag}' needs a value.`);
     }
   }
-  return problems;
+  return command === "goal" ? [...problems, ...parseGoalFlags(flags).problems] : problems;
 }

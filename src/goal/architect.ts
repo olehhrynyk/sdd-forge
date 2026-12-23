@@ -811,9 +811,10 @@ function recordApprovedPlan(
       executionPlanSha,
       hasEverHadPlan: true,
       deliveryMode: plan.executionPlan.delivery_mode,
-      planRevision: changed && !unplanned ? current.planRevision + 1 : current.planRevision,
+      planRevision: changed && !unplanned ? store.nextPlanRevision(current.runId) : current.planRevision,
       ...(changed ? { candidateSha: null, candidateTreeSha: null, verifiedBaseSha: null } : {}),
-      ...(changed || PLANNING_STATUSES.includes(current.status) ? { status: "PREFLIGHT" as const, problemCode: null, problemDetail: null } : {}),
+      // A repair that was started for the plan before must not go on with what that plan allowed
+      ...(changed || PLANNING_STATUSES.includes(current.status) ? { status: "PREFLIGHT" as const, activeRepairJson: null, problemCode: null, problemDetail: null } : {}),
     });
     const approval = store.recordPlanApproval({
       goalId: spec.id,

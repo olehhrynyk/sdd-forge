@@ -80,7 +80,7 @@ export function refuseAgent(command: string, subcommand: string | undefined, env
   const decides =
     command === "fix" ||
     (command === "factory" && ["run", "resume", "batch", "answer"].includes(subcommand ?? "")) ||
-    (command === "goal" && ["init", "plan", "run", "resume", "approve", "learn", "respond", "steer"].includes(subcommand ?? "")) ||
+    (command === "goal" && ["init", "plan", "run", "resume", "approve", "reopen", "learn", "respond", "steer"].includes(subcommand ?? "")) ||
     (command === "pr" && subcommand === "merge");
   if (!role || !decides) return null;
   return `Not available to you: the Factory started you as its ${role}. It keeps the record, runs the tests and reviews, and asks a person to approve. Finish your part and report what you did.`;
