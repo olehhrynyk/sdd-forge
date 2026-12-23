@@ -231,24 +231,26 @@ const FIX_REVIEW_TERMS =
  * only the earlier findings and the repair can block: a strict model finds one more unusual input every time, and the run
  * would never end.
  */
-export function fixReviewTask(files: string[], diff: string, previous: FixReview | null): { objective: string; shown: Array<{ label: string; content: string }> } {
+export function fixReviewTask(files: string[], diff: string, previous: FixReview | null, ownNotes: string[]): { objective: string; shown: Array<{ label: string; content: string }> } {
   const change = { label: "The change under review", content: diff };
+  const notes = ownNotes.length > 0 ? [{ label: "Your earlier warnings", content: ownNotes.map((note) => `- ${note}`).join("\n") }] : [];
+  const askNotes = ownNotes.length > 0 ? " You also see your earlier warnings. If one still applies, report it again as a warning; one that you leave out counts as settled." : "";
   const scope = `Judge the change shown below (${files.join(", ")}) and the code it touches, not the rest of the repository.`;
   if (!previous) {
-    const objective = `This is a small fix. ${scope} Block it if it does not settle REQ-01, breaks something, has no test that fails without it although one is possible, or changes more than it had to. The request may give only one example: work out which other inputs take the same path through the changed code, edge values included, and check those too. ${FIX_REVIEW_TERMS} Name everything you find now: a repeat review only checks the repair.`;
-    return { objective, shown: [change] };
+    const objective = `This is a small fix. ${scope} Block it if it does not settle REQ-01, breaks something, has no test that fails without it although one is possible, or changes more than it had to. The request may give only one example: work out which other inputs take the same path through the changed code, edge values included, and check those too. ${FIX_REVIEW_TERMS} Name everything you find now: a repeat review only checks the repair.${askNotes}`;
+    return { objective, shown: [change, ...notes] };
   }
   const findings = previous.findings.map((f) => `- [${f.id}/${f.axis}] ${f.description}${f.evidence ? ` (${f.evidence})` : ""}`);
   return {
-    objective: `This is a repeat review of a small fix, after a repair. ${scope} You also see the change as it was before the repair, and the earlier findings. Only two things can block it now: (1) an earlier finding is not settled, for the inputs it names or for others that fail for the same reason; (2) the repair itself broke something. ${FIX_REVIEW_TERMS} Everything else you notice is a warning, also when it concerns REQ-01: it was there before the repair, and the person who approves the fix gets to see it.`,
-    shown: [change, { label: "The change as it was before the repair", content: previous.diff }, { label: "Earlier findings", content: findings.join("\n") }],
+    objective: `This is a repeat review of a small fix, after a repair. ${scope} You also see the change as it was before the repair, and the earlier findings. Only two things can block it now: (1) an earlier finding is not settled, for the inputs it names or for others that fail for the same reason; (2) the repair itself broke something. ${FIX_REVIEW_TERMS} Everything else you notice is a warning, also when it concerns REQ-01: it was there before the repair, and the person who approves the fix gets to see it.${askNotes}`,
+    shown: [change, { label: "The change as it was before the repair", content: previous.diff }, { label: "Earlier findings", content: findings.join("\n") }, ...notes],
   };
 }
 
 /** What reviewers noticed without blocking the fix, for the person who approves it. Several of them may say the same. */
-export function openNotes(context: SddContext): string[] {
+export function openNotes(context: SddContext, axis?: string): string[] {
   const oneLine = (text: unknown) => String(text ?? "").replace(/\s+/g, " ").trim();
-  const notes = (context.issues ?? []).filter((i) => i.status === "open" && i.severity !== "blocking");
+  const notes = (context.issues ?? []).filter((i) => i.status === "open" && i.severity !== "blocking" && (!axis || i.axis === axis));
   return [...new Set(notes.map((i) => `${oneLine(i.description)}${i.evidence ? ` (${oneLine(i.evidence)})` : ""}`))];
 }
 

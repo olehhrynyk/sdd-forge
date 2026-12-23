@@ -6,7 +6,7 @@ import { compileProject } from "../compiler.ts";
 import { refreshContextGraph } from "../context-graph.ts";
 import { sumTokenUsages, applyProjectPricing } from "../cost-tracker.ts";
 import { runPostRunSelfImprove } from "../evolve.ts";
-import { FIX_LOCAL_FILES, type FixReview, fixDiff, fixReviewTask, isFix, measureFix, recordFixChange } from "../fix.ts";
+import { FIX_LOCAL_FILES, type FixReview, fixDiff, fixReviewTask, isFix, measureFix, openNotes, recordFixChange } from "../fix.ts";
 import { evaluateStageGate, evaluateStaticReviewArtifacts, type GatekeeperStage } from "../gatekeeper.ts";
 import { checkInputsHygiene } from "../inputs-hygiene.ts";
 import { computeInputsFingerprint } from "../inputs-manifest.ts";
@@ -3837,10 +3837,11 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       );
 
       const reviewedDiff = smallFix ? fixDiff(rootDir, project.context) : "";
-      const fixReview = smallFix ? fixReviewTask(stage5ChangedFiles, reviewedDiff, lastFixReview) : null;
-      const cycleGuidance = fixReview
-        ? fixReview.objective
-        : action.cycle === 1
+      const [stdFixReview, specFixReview] = (["standards", "spec"] as const).map((axis) =>
+        smallFix ? fixReviewTask(stage5ChangedFiles, reviewedDiff, lastFixReview, openNotes(project.context, axis)) : null,
+      );
+      const cycleGuidance =
+        action.cycle === 1
           ? "Perform an EXHAUSTIVE single-pass audit across ALL src/, tests/, and scripts/ files and report EVERY blocking defect in one complete list (do not hold findings back for later cycles)."
           : `Re-verify that all previously raised blocking findings are completely resolved across the entire repo (src/, tests/, scripts/) and check ONLY for regressions or incomplete fixes — do not expand scope with unrelated new nits.`;
 
@@ -3855,8 +3856,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           cwd: rootDir,
           workerPreamblePath: preamble,
           pointers: [".sdd/constitution.md", contextPath, ...stage5Lenses.checklistPointers],
-          inlineContext: fixReview?.shown,
-          objective: `Axis A (Standards, cycle ${action.cycle}): audit implementation against constitution, Domain Pack checklists, SQL/data-model hygiene, and anti-slop rules.${stage5Lenses.reviewObjectiveAddendum} ${cycleGuidance}${budgetWrapUpSuffix}`,
+          inlineContext: stdFixReview?.shown,
+          objective: `Axis A (Standards, cycle ${action.cycle}): audit implementation against constitution, Domain Pack checklists, SQL/data-model hygiene, and anti-slop rules.${stage5Lenses.reviewObjectiveAddendum} ${stdFixReview?.objective ?? cycleGuidance}${budgetWrapUpSuffix}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "readonly",
           expectStructuredVerdict: true,
@@ -3873,8 +3874,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             contextPath,
             ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
           ],
-          inlineContext: fixReview?.shown,
-          objective: `Axis B (Spec Fidelity, cycle ${action.cycle}): audit implementation strictly against spec REQ-* lines and confirmed decisions. ${cycleGuidance}${budgetWrapUpSuffix}`,
+          inlineContext: specFixReview?.shown,
+          objective: `Axis B (Spec Fidelity, cycle ${action.cycle}): audit implementation strictly against spec REQ-* lines and confirmed decisions. ${specFixReview?.objective ?? cycleGuidance}${budgetWrapUpSuffix}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "readonly",
           expectStructuredVerdict: true,
@@ -3893,6 +3894,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       reloaded.context.stage.current = "validation";
       reloaded.context.issues = reloaded.context.issues ?? [];
 
+      // The two reviewers were asked to repeat those that still apply
+      const earlierNotes = smallFix
+        ? reloaded.context.issues.filter((i) => i.status === "open" && i.severity !== "blocking" && (i.axis === "standards" || i.axis === "spec"))
+        : [];
       const newIssues = [...(stdRes.issues ?? []), ...(specRes.issues ?? [])];
       for (const iss of newIssues) {
         reloaded.context.issues.push(iss);
@@ -3958,6 +3963,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           timeline,
         };
       }
+
+      for (const note of earlierNotes) note.status = "fixed";
 
       // IMP-003: Triggered Evidence-Only `adversarial_critic` (`governance.doubt_driven`)
       let criticHarnessFailureReason: string | null = null;
