@@ -1,12 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
+import { frameworkBuild } from "../framework.ts";
 import { lockedAppendLineSync, resolveRepoStateDir } from "./concurrency.ts";
 import type { FailureOwnerLayer } from "./reliability.ts";
-import type { FactoryTimelineEntry } from "./types.ts";
+import { isProblemCode, isStage, type Problem, type ProblemCode } from "./problems.ts";
+import type { FactoryRunResult } from "./types.ts";
 
 export const INCIDENTS_LEDGER_REL_PATH = ".sdd/audit/incidents.jsonl";
 
-export type IncidentKind = "fix_cycle" | "rejected_approach" | "gate_rejection" | "review_issue";
+/** `run_stopped`: a run ended without success, and no step of it says why. */
+export type IncidentKind = "fix_cycle" | "rejected_approach" | "gate_rejection" | "review_issue" | "run_stopped";
 
 export interface IncidentEntry {
   timestamp: string;
@@ -19,8 +22,13 @@ export interface IncidentEntry {
   fp: string;
   layer: FailureOwnerLayer;
   subsystem: string;
-  /** Redacted, bounded (<= 140 char) diagnostic sample. */
+  /** Redacted, bounded (<= 140 char) diagnostic sample. It can name files and tables, so it is for the team only. */
   sample: string;
+  /** What went wrong, in words anyone may hear. Records from before codes existed count as `other`. */
+  code: ProblemCode;
+  stage?: string;
+  /** The SDD Forge that recorded it. */
+  version?: string;
 }
 
 export interface IncidentCluster {
@@ -199,6 +207,14 @@ function defaultClassifyLayer(failureClass: string, sample: string): { layer: Fa
   return { layer: "Loop", subsystem: "implementation-loop" };
 }
 
+/** What `frameworkBuild` writes. */
+const VERSION = /^\d+\.\d+\.\d+(?: \([0-9a-f]{7}\))?$/;
+/** Only known codes and stages: whatever is written here may be passed on. */
+const readProblem = (code: unknown, stage: unknown): Pick<IncidentEntry, "code" | "stage"> => ({
+  code: isProblemCode(code) ? code : "other",
+  ...(isStage(stage) ? { stage } : {}),
+});
+
 /**
  * Appends one bounded, sanitized incident record to `.sdd/audit/incidents.jsonl` under an advisory file lock.
  */
@@ -210,6 +226,7 @@ export function recordIncident(
     initiativeId: string;
     kind: IncidentKind;
     failureClass: string;
+    problem: Problem;
     layer?: FailureOwnerLayer;
     subsystem?: string;
     ruleId?: string;
@@ -238,6 +255,8 @@ export function recordIncident(
     layer,
     subsystem,
     sample,
+    ...readProblem(entry.problem.code, entry.problem.stage),
+    version: frameworkBuild(),
   };
 
   const ledgerPath = path.join(rootDir, INCIDENTS_LEDGER_REL_PATH);
@@ -280,6 +299,8 @@ export function readIncidents(
         layer,
         subsystem: String(parsed.subsystem ?? "general"),
         sample: sanitizeIncidentSample(String(parsed.sample ?? ""), 140),
+        ...readProblem(parsed.code, parsed.stage),
+        ...(VERSION.test(String(parsed.version)) ? { version: parsed.version } : {}),
       });
     } catch {
       // Ignore malformed JSONL line
@@ -288,47 +309,43 @@ export function readIncidents(
   return out;
 }
 
+/** A run ends in one of these when it is finished or waits for a person, as planned. */
+const EXPECTED_ENDS = new Set<FactoryRunResult["status"]>(["DONE", "NO_CHANGE", "DRY_RUN", "PAUSED_AT_GATE", "PAUSED_FOR_ANSWERS"]);
+
 /**
- * Persists failure/blocked steps from a completed Factory timeline into `.sdd/audit/incidents.jsonl`,
- * deduplicating identical fingerprints within the same `runId` so one run's retries never inflate recurrence.
+ * Records what went wrong in a finished run: every step that failed, and why it stopped when no step says so. Several
+ * records of one run can have the same code, because they keep different texts to learn from. Whoever counts, counts runs.
  */
-export function recordTimelineIncidents(
+export function recordRunProblems(
   rootDir: string,
   input: {
-    runId: string;
     initiativeId: string;
-    timeline: FactoryTimelineEntry[];
+    result: Pick<FactoryRunResult, "runId" | "status" | "problem" | "blockedReason" | "timeline">;
     classify?: (key: string, sample: string) => { layer: FailureOwnerLayer; subsystem: string };
   },
 ): IncidentEntry[] {
+  const { result, initiativeId } = input;
+  const classify = input.classify ?? defaultClassifyLayer;
   const seenInRun = new Set<string>();
   const written: IncidentEntry[] = [];
-  for (const e of input.timeline) {
+  for (const e of result.timeline) {
     if (e.verdict !== "FAIL" && e.verdict !== "BLOCKED") continue;
     const failureClass = `${e.action}:${e.role}`;
     const kind: IncidentKind = /REVIEW/i.test(e.action) ? "review_issue" : "fix_cycle";
     const sample = sanitizeIncidentSample(e.summary ?? failureClass, 140);
-    const attr = input.classify ? input.classify(failureClass, sample) : defaultClassifyLayer(failureClass, sample);
-    const fp = fingerprintIncident({
-      kind,
-      layer: attr.layer,
-      failureClass,
-      summary: sample,
-    });
-    if (seenInRun.has(fp)) continue;
-    seenInRun.add(fp);
-    written.push(
-      recordIncident(rootDir, {
-        timestamp: e.timestamp,
-        runId: input.runId,
-        initiativeId: input.initiativeId,
-        kind,
-        failureClass,
-        layer: attr.layer,
-        subsystem: attr.subsystem,
-        sample,
-      }),
-    );
+    const { layer, subsystem } = classify(failureClass, sample);
+    const problem = e.problem ?? { code: "other" };
+    const key = `${fingerprintIncident({ kind, layer, failureClass, summary: sample })} ${problem.code} ${problem.stage}`;
+    if (seenInRun.has(key)) continue;
+    seenInRun.add(key);
+    written.push(recordIncident(rootDir, { timestamp: e.timestamp, runId: result.runId, initiativeId, kind, failureClass, problem, layer, subsystem, sample }));
+  }
+  // Null: a person stopped it
+  if (EXPECTED_ENDS.has(result.status) || result.problem === null) return written;
+  const problem = result.problem ?? { code: "other" };
+  if (!written.some((w) => w.code === problem.code && w.stage === problem.stage)) {
+    const failureClass = `RUN_STOPPED:${result.status}`;
+    written.push(recordIncident(rootDir, { runId: result.runId, initiativeId, kind: "run_stopped", failureClass, problem, sample: result.blockedReason }));
   }
   return written;
 }
@@ -357,7 +374,8 @@ export function evaluateIncidentRecurrence(
   >();
 
   for (const e of entries) {
-    if (!e.fp) continue;
+    // A stop is no pattern to learn from: it says how often something happened, not what an agent did wrong
+    if (!e.fp || e.kind === "run_stopped") continue;
     const effectiveRunId = e.run_id.trim() || "unknown-run";
     const cur = grouped.get(e.fp);
     if (!cur) {

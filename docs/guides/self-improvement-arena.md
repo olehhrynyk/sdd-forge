@@ -177,6 +177,7 @@ To avoid overfitting on one-off accidents or bloating skills without measurable 
 
 1. **Cross-Run Recurrence Gate (`.sdd/audit/incidents.jsonl`, $0.00):**
    - Factory runs and human gate rejections append bounded, redacted incident fingerprints with `run_id`.
+   - Each record says what went wrong as a fixed code (`tests-failed`, `review-blocked`, `environment`, ... in [src/factory/problems.ts](../../src/factory/problems.ts)), with the stage and the version of SDD Forge. A run that stops is recorded too. The file stays on your machine: `sample` can name files and tables, the codes cannot.
    - Single-run retries collapse to `distinctRuns = 1` and stay in `backlog:`; only fingerprints appearing in **`>= 2` distinct runs** promote into `compiled_upgrades` or `source_fingerprints` on post-run specs.
    ```bash
    bun run factory retro -- --incidents

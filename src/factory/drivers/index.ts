@@ -132,6 +132,7 @@ export function evaluateLiveDriverOutcome(params: {
   structured?: ParsedStructuredVerdict;
   error?: string;
   failureKind?: "environment" | "timeout" | "defect";
+  unreadable?: boolean;
 } {
   const structured = params.expectStructuredVerdict
     ? parseStructuredVerdict(params.summaryText, params.defaultAxis)
@@ -155,6 +156,7 @@ export function evaluateLiveDriverOutcome(params: {
       structured,
       error: `[INVALID_VERDICT] ${params.driverLabel} exited 0 without a valid structured JSON verdict (PASS|FAIL)${snippet ? `: "${snippet}"` : "."}`,
       failureKind: "environment",
+      unreadable: true,
     };
   }
 
@@ -428,6 +430,7 @@ export class ClaudeCliDriver implements WorkerDriver {
       issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
       error: errorMsg,
       failureKind: outcome.failureKind,
+      unreadable: outcome.unreadable,
       timeoutKind: res.timeoutKind,
       lastActivityAgoMs: res.timedOut ? res.lastActivityAgoMs : undefined,
     };
@@ -555,6 +558,7 @@ export class CodexCliDriver implements WorkerDriver {
       issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
       error: errorMsg,
       failureKind: outcome.failureKind,
+      unreadable: outcome.unreadable,
       timeoutKind: res.timeoutKind,
       lastActivityAgoMs: res.timedOut ? res.lastActivityAgoMs : undefined,
     };
@@ -818,6 +822,7 @@ export class OpenHandsDriver implements WorkerDriver {
         issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
         error: outcome.error,
         failureKind: outcome.failureKind,
+        unreadable: outcome.unreadable,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -905,6 +910,7 @@ export class OpenHandsDriver implements WorkerDriver {
       issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
       error: errorMsg,
       failureKind: outcome.failureKind,
+      unreadable: outcome.unreadable,
       timeoutKind: res.timeoutKind,
       lastActivityAgoMs: res.timedOut ? res.lastActivityAgoMs : undefined,
     };
@@ -1043,6 +1049,7 @@ export class AntigravityCliDriver implements WorkerDriver {
       issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
       error: errorMsg,
       failureKind: outcome.failureKind,
+      unreadable: outcome.unreadable,
       timeoutKind: res.timeoutKind,
       lastActivityAgoMs: res.timedOut ? res.lastActivityAgoMs : undefined,
     };

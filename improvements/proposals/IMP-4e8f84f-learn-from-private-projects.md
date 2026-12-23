@@ -11,7 +11,7 @@ created_at: "2026-12-23T08:00:00Z"
 
 # IMP-4e8f84f: Learn from private projects
 
-> **A plan from a discussion with the repository owner, not from the arena.** Nothing is built yet. Each step is a change of its own that a person merges.
+> **A plan from a discussion with the repository owner, not from the arena.** Each step is a change of its own that a person merges. Built so far: 1a.
 
 ## 1. Goal
 
@@ -46,31 +46,41 @@ Both record files stay on the computer they were made on (Git ignores them). Tha
 
 A fixed list in one new file, `src/factory/problems.ts`. The code is set **where the problem happens**, never guessed from text. Words instead of numbers, because people say them aloud.
 
-| Code | Counted when | Recorded today |
-|---|---|---|
-| `tests-failed` | Tests or static checks fail after an agent's work | yes, without a code |
-| `review-blocked` | A reviewer blocks the work | yes, without a code |
-| `repair-gave-up` | The allowed repair rounds are used up | yes, without a code |
-| `stalled` | The same problem comes back unchanged | status only |
-| `agent-timeout` | An agent was silent or worked too long | yes, without a code |
-| `agent-failed` | An agent's program ended with an error or an unreadable answer | yes, without a code |
-| `environment` | A login, a tool or the plan's credit is missing | status only |
-| `budget` | The cost or token limit is reached | status only |
-| `out-of-scope` | An agent changed files or decisions it may not change, and that was put back | partly |
-| `rejected-by-person` | A person rejects an approval | yes, without a code |
-| `merge-undone` | A merge of the Factory was reverted | only by hand |
-| `bug-after-merge` | A person says that a merged change was wrong (`sdd factory outcome`) | only by hand |
-| `run-killed` | The process ended in the middle of a run | no |
-| `sdd-crashed` | `sdd` itself ended with an unexpected error | no |
-| `other` | Everything else. When this is common, the list needs a new code | - |
+| Code | Counted when |
+|---|---|
+| `tests-failed` | The project's own tests fail |
+| `check-failed` | A check of SDD Forge fails: a missing part in a document, a leftover, a possible secret |
+| `review-blocked` | A reviewer finds something that has to be fixed |
+| `verify-failed` | The last step runs the finished change, and it does not do what it should |
+| `repair-gave-up` | The allowed repair rounds are used up |
+| `stalled` | A repair changes nothing, and the same problem comes back |
+| `agent-timeout` | An agent is silent or works for too long |
+| `agent-failed` | An agent's program ends with an error, or its answer cannot be read |
+| `no-change` | The agent changes no file |
+| `out-of-scope` | An agent changes files it may not change |
+| `environment` | A login, a tool, the network or the plan's credit is missing |
+| `budget` | The limit for cost, tokens or time is reached |
+| `settings` | The settings or the input files have to be corrected before an agent is paid |
+| `local-changes` | Uncommitted changes of a person are in the way |
+| `merge-refused` | The change is approved, but cannot be merged |
+| `rejected-by-person` | A person rejects an approval |
+| `other` | Everything else. When this is common, the list needs a new code |
+| `merge-undone` (1b) | A merge of the Factory is reverted |
+| `bug-after-merge` (1b) | A person says that a merged change was wrong (`sdd factory outcome`) |
+| `decision-restored` (1b) | An agent changed an approval, and the Factory put it back |
+| `run-killed` (1b) | The process ends in the middle of a run |
+| `sdd-crashed` (1b) | `sdd` itself ends with an unexpected error |
 
-- **Size:** `src/factory/orchestrator.ts` ends a run as `BLOCKED` in 24 places, as `STALLED` in 7 and as `ENVIRONMENT_FAILURE` in 5, and notes a failed step in 23. Each gets its code there. The type makes it mandatory, so a new place cannot forget it.
+- **Six more than first planned.** Reading every place showed that stops such as "your own files are in the way" or "the server refused the merge" would all have been `other`.
+- **A run that a person pauses is no problem** and gets no code.
+- **Size:** about 60 places in `src/factory/orchestrator.ts` name their code. A test reads the file and fails when a new one does not.
+- **One guess is left, and it is old:** whether an agent's program failed because of a login or a limit can only be read from what it prints (`classifyWorkerFailure`).
 - **What a record gets in addition:** `code`, `stage` (such as `specification` or `implementation`) and `version`. The short text (`sample`) stays for the team's own use and never appears next to the counts.
-- **Counting:** once per run and code, as today, so that five retries are one problem.
+- **Counting:** by run. A run can leave several records with the same code, because each keeps its own short text; it still counts once.
 - **`merge-undone`:** when a run, `sdd fix`, `retro` or the dashboard starts, look in the base branch for `This reverts commit <sha>` of recorded merges. Each is recorded once. Undoing without `git revert` is not noticed; the view says so.
 - **`run-killed`:** the live state of a run whose process is gone already exists (`src/factory/live-state.ts`). Record it before it is cleaned up.
 - **`sdd-crashed`:** in the last `catch` of `src/cli.ts`, with the command name and the kind of error. No arguments, no message. Wrong use and "no project here" are not crashes.
-- **Version:** `sdd version` also names the commit it was installed from. To find out first: what `bun add -g github:...` leaves on disk for that. If nothing does, a release has to raise the number.
+- **Version:** `sdd version` also names the commit, as in `0.1.0 (bc4419e)`. `bun add` leaves it in a file named `.bun-tag`; a checkout asks Git.
 
 **A side effect to announce:** undone merges now count, so a project on `autopilot` can drop back to `draft` by itself. That is the purpose of the 5% limit, but the release notes have to say it.
 
@@ -122,7 +132,6 @@ This is where we see every detail, and it is our first serious project that is n
 - **First jobs, each with `sdd fix`:**
   - `evolve apply --continue` loses the reviewer's reason when the agent changed nothing in that round.
   - `evolve ab --live` starts agents without an objective and pointers, so it cannot work.
-  - `sdd version` names the commit, if step 1 has not done it.
 - **After five to ten fixes** we look at our own Problems view: which codes, where a person had to step in, cost and time compared with doing it in a session.
 - **To settle on the way:** the full test suite takes one and a half to two minutes and gets slow when several sessions test at once. A repair round should run only the related tests, and `check:all` once at the end.
 
@@ -141,7 +150,7 @@ This is where we see every detail, and it is our first serious project that is n
 ## 9. Acceptance criteria
 
 - [ ] Every value of `FactoryRunResult.status` that is no success, and every failed step in the timeline, leads to exactly one code. A new status without a code fails a test.
-- [ ] No code is derived from a message text.
+- [ ] The Factory derives no code from a message text.
 - [ ] A planted password, e-mail address, file name, table name, project name, path, command and environment variable appear nowhere in the summary, wherever in the configuration, the contracts or the records they are.
 - [ ] A setting that is new in the schema as free text is not shown without any change to the code.
 - [ ] `git revert` of a recorded merge is counted once, also when several commands look for it, and the trust record has it as `reverted`.

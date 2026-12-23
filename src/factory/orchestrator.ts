@@ -50,7 +50,8 @@ import { keepDecisions, keepOtherInitiatives } from "./decision-guard.ts";
 import { withoutLocalPaths } from "./local-paths.ts";
 import { getFactoryPreset } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
-import { recordIncident, recordTimelineIncidents } from "./incidents.ts";
+import { recordIncident, recordRunProblems } from "./incidents.ts";
+import { agentProblem, knownStage, notInstalled, type ProblemCode, scopeProblem, type Stage } from "./problems.ts";
 import {
   appendFactoryRunLog,
   archiveResolvedIssues,
@@ -323,6 +324,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   const blockedBeforeStart = (blockedReason: string): FactoryRunResult => ({
     runId,
     status: "BLOCKED",
+    problem: { code: "environment", stage: knownStage(preProj?.context.stage.current) },
     driver: options.driverId ?? preProj?.config.factory?.driver ?? "mock",
     blockedReason,
     fixCyclesUsed: 0,
@@ -453,12 +455,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
         usageSource: result.totalUsage?.source,
         note,
       });
-      recordTimelineIncidents(rootDir, {
-        runId: result.runId,
-        initiativeId: initId,
-        timeline: result.timeline,
-        classify: classifyFailureLayer,
-      });
+      recordRunProblems(rootDir, { initiativeId: initId, result, classify: classifyFailureLayer });
       // The run kept one for its own folder; `--if-changed` looks here
       if (initWt?.isolated && (result.status === "DONE" || result.status === "PAUSED_AT_GATE")) {
         saveRunFingerprint(rootDir, computeWorkspaceChangeFingerprint(rootDir, loadProject(rootDir, loadOpts)), options.initiativeId);
@@ -622,6 +619,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             } finally {
               slot.release();
             }
+          } catch (err) {
+            const missing = notInstalled(err, enrichedBrief);
+            if (!missing) throw err;
+            return missing;
           } finally {
             liveTracker?.unregisterWorker(workerKey);
           }
@@ -703,7 +704,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   if (!options.dryRun && driverId !== "mock" && driverId !== "in-session" && !options.driver) {
     const problems = findModelProblems(initialProject, driverId, modelRun);
     if (problems.length > 0) {
-      return { runId, status: "BLOCKED", driver: driverId, blockedReason: `The model settings need fixing before an agent is paid:\n${problems.map((p) => `  - ${p}`).join("\n")}`, fixCyclesUsed: 0, stepsExecuted: 0, timeline: [] };
+      return { runId, status: "BLOCKED", problem: { code: "settings", stage: knownStage(initialProject.context.stage.current) }, driver: driverId, blockedReason: `The model settings need fixing before an agent is paid:\n${problems.map((p) => `  - ${p}`).join("\n")}`, fixCyclesUsed: 0, stepsExecuted: 0, timeline: [] };
     }
     for (const warning of await lookUpLatest(initialProject, driverId, modelRun)) options.onEvent?.(`[MODELS] ${warning}`);
   }
@@ -753,6 +754,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       return {
         runId,
         status: "ENVIRONMENT_FAILURE",
+        problem: { code: "environment", stage: knownStage(initialProject.context.stage.current) },
         driver: driverId,
         autonomyRung: rungInfo,
         blockedReason: `Preflight harness check failed ($0.00 spent): ${failSummary}`,
@@ -891,6 +893,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       return {
         runId,
         status: "BLOCKED",
+        problem: { code: "local-changes", stage: knownStage(initialProject.context.stage.current) },
         driver: driverId,
         autonomyRung: rungInfo,
         blockedReason: `Partly staged changes would be lost by Factory commits and merges: ${partiallyStaged.join(", ")}. Commit, stash or fully stage them, then run again.`,
@@ -903,6 +906,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       return {
         runId,
         status: "BLOCKED",
+        problem: { code: "local-changes", stage: knownStage(initialProject.context.stage.current) },
         driver: driverId,
         autonomyRung: rungInfo,
         blockedReason: `You have uncommitted changes (${held.slice(0, 8).join(", ")}) and factory.worktree_isolation is off, so this fix could overwrite them. Commit or stash them first.`,
@@ -1066,6 +1070,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       return {
         runId,
         status: "BUDGET_EXCEEDED",
+        problem: { code: "budget", stage: knownStage(activeProject.context.stage.current) },
         driver: driverId,
         blockedReason: reason,
         reconciliation: reconciliationSummary,
@@ -1099,6 +1104,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     accessMode: "readonly" | "verify",
     beforeSnap: WorkspaceMutationSnapshot | null,
     activeProject: LoadedProject,
+    /** Where the agent worked. The state can still name the stage before. */
+    stage: Stage,
   ): FactoryRunResult | null => {
     if (!enforceDiffScope || !beforeSnap) return null;
     const mut = detectUnauthorizedMutations(rootDir, beforeSnap, accessMode);
@@ -1134,6 +1141,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       role: roleLabel,
       model: "deterministic-harness",
       verdict: "FAIL",
+      problem: { code: "out-of-scope", stage },
       durationMs: 0,
       summary: msg,
     });
@@ -1141,6 +1149,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     return {
       runId,
       status: "BLOCKED",
+      problem: { code: "out-of-scope", stage },
       driver: driverId,
       blockedReason: msg,
       reconciliation: reconciliationSummary,
@@ -1198,6 +1207,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       role: roleLabel,
       model: "deterministic-harness",
       verdict: "FAIL",
+      problem: { code: "out-of-scope", stage: knownStage(stageLabel) },
       durationMs: 0,
       summary: msg,
     });
@@ -1205,6 +1215,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     return {
       runId,
       status: "BLOCKED",
+      problem: { code: "out-of-scope", stage: knownStage(stageLabel) },
       driver: driverId,
       blockedReason: msg,
       reconciliation: reconciliationSummary,
@@ -1233,6 +1244,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       return {
         runId,
         status: "BLOCKED",
+        problem: null,
         driver: driverId,
         blockedReason: "Paused cooperatively via Control Plane UI (resume with `sdd factory resume` or UI Resume button).",
         reconciliation: reconciliationSummary,
@@ -1470,6 +1482,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             return {
               runId,
               status: "BLOCKED",
+              problem: { code: "merge-refused", stage: "runtime_verify" },
               driver: driverId,
               autonomyRung: rungInfo,
               blockedReason: msg,
@@ -1736,6 +1749,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         role: "orchestrator",
         model: "deterministic",
         verdict: "BLOCKED",
+        problem: { code: action.problem, stage: knownStage(action.stage) },
         durationMs: 0,
         summary: action.reason,
       });
@@ -1747,6 +1761,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       return {
         runId,
         status: "BLOCKED",
+        problem: { code: action.problem, stage: knownStage(action.stage) },
         driver: driverId,
         blockedReason: action.reason,
         fixCyclesUsed,
@@ -1849,17 +1864,19 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         "readonly",
         phaseReviewBefore,
         reloaded,
+        action.stage,
       );
       if (phaseReviewGuard) return phaseReviewGuard;
       reloaded.context.phase_reviews = reloaded.context.phase_reviews ?? {};
       const blocking = (res.issues ?? []).filter((i) => i.severity === "blocking");
       if (!res.ok && blocking.length === 0 && (res.failureKind === "environment" || res.failureKind === "timeout")) {
         const reason = `The review of '${action.stage}' could not take place (${revDriverId}): ${res.error ?? res.summary}`;
-        timeline.push({ timestamp: new Date().toISOString(), step, action: `PHASE_REVIEW(${action.stage})`, role: `stage_reviewer[${revDriverId}]`, model, verdict: "FAIL", durationMs: res.durationMs, usage: res.usage, summary: reason });
+        timeline.push({ timestamp: new Date().toISOString(), step, action: `PHASE_REVIEW(${action.stage})`, role: `stage_reviewer[${revDriverId}]`, model, verdict: "FAIL", problem: { code: agentProblem(res), stage: action.stage }, durationMs: res.durationMs, usage: res.usage, summary: reason });
         saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
         return {
           runId,
           status: "ENVIRONMENT_FAILURE",
+          problem: { code: agentProblem(res), stage: action.stage },
           driver: revDriverId,
           blockedReason: `${reason}\nNothing is lost: once that is settled, run it again to go on from here.`,
           reconciliation: reconciliationSummary,
@@ -1899,6 +1916,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           role: reviewedBy,
           model: checkFailed ? "deterministic" : model,
           verdict: "FAIL",
+          problem: { code: checkFailed ? "check-failed" : agentProblem(res), stage: action.stage },
           durationMs: res.durationMs,
           usage: res.usage,
           summary: res.error ?? res.summary,
@@ -1931,6 +1949,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           return {
             runId,
             status: "BLOCKED",
+            problem: { code: !res.error && blocking.length > 0 ? "repair-gave-up" : agentProblem(res), stage: action.stage },
             driver: revDriverId,
             blockedReason: `${checkFailed ? `The check of '${action.stage}'` : `Phase review for '${action.stage}' (${revDriverId}/${model})`} rejected: ${findingSummary}`,
             fixCyclesUsed,
@@ -1996,6 +2015,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           role: `${authorRole}[${authorDriverId}]`,
           model: authorModel.model,
           verdict: fixRes.ok ? "PASS" : "FAIL",
+          problem: fixRes.ok ? undefined : { code: agentProblem(fixRes), stage: action.stage },
           durationMs: fixRes.durationMs,
           usage: fixRes.usage,
           summary: fixRes.error ?? fixRes.summary,
@@ -2015,6 +2035,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           return {
             runId,
             status: "BLOCKED",
+            problem: { code: agentProblem(fixRes), stage: action.stage },
             driver: authorDriverId,
             blockedReason: `Phase fix (${authorRole}) for '${action.stage}' failed: ${fixRes.error ?? fixRes.summary}`,
             fixCyclesUsed,
@@ -2129,6 +2150,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           role: `answerer[${ansDriverId}]`,
           model,
           verdict: "FAIL",
+          problem: { code: agentProblem(res), stage: "requirements" },
           durationMs: res.durationMs,
           usage: res.usage,
           summary: res.error ?? res.summary,
@@ -2137,6 +2159,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         return {
           runId,
           status: "BLOCKED",
+          problem: { code: agentProblem(res), stage: "requirements" },
           driver: ansDriverId,
           blockedReason: `Answerer agent (${ansDriverId}) failed: ${res.error ?? res.summary}`,
           fixCyclesUsed,
@@ -2155,6 +2178,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           return {
             runId,
             status: "BLOCKED",
+            problem: { code: "check-failed", stage: "requirements" },
             driver: ansDriverId,
             blockedReason: `After answerer (${ansDriverId}), interviewer gatekeeper failed: ${intCheck.failures.join("; ")}`,
             fixCyclesUsed,
@@ -2218,6 +2242,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             role: "gatekeeper",
             model: "deterministic",
             verdict: "FAIL",
+            problem: { code: "settings", stage: "discovery" },
             durationMs: 0,
             summary,
           });
@@ -2234,6 +2259,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           return {
             runId,
             status: "BLOCKED",
+            problem: { code: "settings", stage: "discovery" },
             driver: driverId,
             blockedReason: `Inputs hygiene gatekeeper blocked Discovery: ${summary}`,
             reconciliation: reconciliationSummary,
@@ -2331,6 +2357,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             role: `${action.role}[${primaryDriverId}]`,
             model,
             verdict: "FAIL",
+            problem: { code: "environment", stage: "runtime_verify" },
             durationMs: res.durationMs,
             usage: res.usage,
             summary: `Sandbox network/socket restriction on ${primaryDriverId}; falling back to ${fallbackDriverId}: ${primarySummary}`,
@@ -2376,6 +2403,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           "verify",
           runtimeVerifyBefore,
           reloaded,
+          "runtime_verify",
         );
         if (verifyGuard) return verifyGuard;
       }
@@ -2401,6 +2429,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           role: action.role,
           model,
           verdict: "FAIL",
+          problem: { code: agentProblem(res, "verify-failed"), stage: action.stage },
           durationMs: res.durationMs,
           usage: res.usage,
           summary: failSummary,
@@ -2423,6 +2452,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             return {
               runId,
               status: "STALLED",
+              problem: { code: "stalled", stage: "runtime_verify" },
               driver: stageDriverId,
               blockedReason: `Stage 6 runtime_verify stalled after fix cycle ${verifyFixCyclesUsed}: identical failure and zero diff change.`,
               reconciliation: reconciliationSummary,
@@ -2467,6 +2497,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               role: "implementer",
               model: fixModel,
               verdict: fixRes.ok ? "PASS" : "FAIL",
+              problem: fixRes.ok ? undefined : { code: agentProblem(fixRes), stage: "runtime_verify" },
               durationMs: fixRes.durationMs,
               usage: fixRes.usage,
               summary: fixRes.ok ? fixRes.summary : (fixRes.error ?? fixRes.summary),
@@ -2481,6 +2512,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             return {
               runId,
               status: "STALLED",
+              problem: { code: "repair-gave-up", stage: "runtime_verify" },
               driver: stageDriverId,
               blockedReason: `Stage 6 runtime_verify exhausted retry cap (verify=${verifyFixCyclesUsed}/${verifyFixCyclesLimit}, totalFixCycles=${fixCyclesUsed}/${maxTotalFixCycles}): ${failSummary}`,
               reconciliation: reconciliationSummary,
@@ -2497,6 +2529,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         return {
           runId,
           status: isEnvFailure ? "ENVIRONMENT_FAILURE" : "BLOCKED",
+          problem: { code: agentProblem(res, "verify-failed"), stage: action.stage },
           driver: stageDriverId,
           blockedReason: `${isEnvFailure ? `[${res.failureKind}] ` : ""}Worker '${action.role}' failed in stage '${action.stage}': ${failSummary}`,
           reconciliation: reconciliationSummary,
@@ -2553,6 +2586,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               role: "gatekeeper",
               model: "deterministic",
               verdict: "FAIL",
+              problem: { code: "check-failed", stage: action.stage },
               durationMs: 0,
               summary: gateCheck.failures.join("; "),
             },
@@ -2561,6 +2595,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           return {
             runId,
             status: "BLOCKED",
+            problem: { code: "check-failed", stage: action.stage },
             driver: driverId,
             blockedReason: `Stage '${checkKey}' gatekeeper failed: ${gateCheck.failures.join("; ")}`,
             fixCyclesUsed,
@@ -2689,6 +2724,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           role: "gatekeeper",
           model: "deterministic",
           verdict: "BLOCKED",
+          problem: { code: "local-changes", stage: "implementation" },
           durationMs: 0,
           summary: reason,
         });
@@ -2696,6 +2732,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         return {
           runId,
           status: "BLOCKED",
+          problem: { code: "local-changes", stage: "implementation" },
           driver: implDriverId,
           blockedReason: reason,
           reconciliation: reconciliationSummary,
@@ -2723,6 +2760,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             role: "gatekeeper",
             model: "deterministic",
             verdict: "BLOCKED",
+            problem: { code: "check-failed", stage: "implementation" },
             durationMs: 0,
             summary: reason,
           });
@@ -2730,6 +2768,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           return {
             runId,
             status: "BLOCKED",
+            problem: { code: "check-failed", stage: "implementation" },
             driver: implDriverId,
             blockedReason: reason,
             reconciliation: reconciliationSummary,
@@ -2846,6 +2885,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               taskId: task.id,
               worktree: wt.isolated ? wt.branchName : "shared",
               verdict: res.ok ? "PASS" : "FAIL",
+              problem: res.ok ? undefined : { code: agentProblem(res), stage: "implementation" },
               durationMs: res.durationMs,
               usage: res.usage,
               timeoutKind: res.timeoutKind,
@@ -2857,6 +2897,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           return {
             runId,
             status: "BLOCKED",
+            problem: { code: agentProblem(firstFailed.res), stage: "implementation" },
             driver: driverId,
             blockedReason: `Task ${firstFailed.task.id} failed: ${firstFailed.res.error ?? firstFailed.res.summary}`,
             fixCyclesUsed,
@@ -2924,6 +2965,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 ...policyBlockers,
               ];
               const scopeDetail = allViolations.map((v) => v.detail).join("; ");
+              const scopeProblemCode = scopeProblem(scopeAudit.violations); // The comment policy and the size limit are checks
               const scopeMsg = `Diff-scope/policy violation on task ${task.id} (blocked before merge): ${scopeDetail}`;
               options.onEvent?.(`[SCOPE-GUARD] ${scopeMsg}`);
               reloaded.context.issues = reloaded.context.issues ?? [];
@@ -2954,6 +2996,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 taskId: task.id,
                 worktree: wt.isolated ? wt.branchName : "shared",
                 verdict: "FAIL",
+                problem: { code: scopeProblemCode, stage: "implementation" },
                 durationMs: res.durationMs,
                 usage: res.usage,
                 summary: scopeMsg,
@@ -2962,6 +3005,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               return {
                 runId,
                 status: "BLOCKED",
+                problem: { code: scopeProblemCode, stage: "implementation" },
                 driver: implDriverId,
                 blockedReason: scopeMsg,
                 reconciliation: reconciliationSummary,
@@ -3033,6 +3077,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           return {
             runId,
             status: "BLOCKED",
+            problem: { code: "no-change", stage: "implementation" },
             driver: implDriverId,
             blockedReason: `The implementer changed no files. It said: ${results[0].res.summary}`,
             reconciliation: reconciliationSummary,
@@ -3107,6 +3152,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                     role: "gatekeeper:test_runner",
                     model: "deterministic",
                     verdict: "FAIL",
+                    problem: { code: "environment", stage: "implementation" },
                     durationMs: waveTestRes.durationMs,
                     summary: `Missing test_runner binary: ${waveTestRes.command}`,
                   });
@@ -3114,6 +3160,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                   return {
                     runId,
                     status: "ENVIRONMENT_FAILURE",
+                    problem: { code: "environment", stage: "implementation" },
                     driver: driverId,
                     blockedReason: `Configured .sdd/tools.yaml test_runner binary not found for '${waveTestRes.command}' (exit ${waveTestRes.exitCode}).`,
                     reconciliation: reconciliationSummary,
@@ -3149,6 +3196,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                     role: "gatekeeper:test_runner",
                     model: "deterministic",
                     verdict: "FAIL",
+                    problem: { code: "tests-failed", stage: "implementation" },
                     durationMs: waveTestRes.durationMs,
                     summary: failDetail.slice(0, 300),
                   });
@@ -3219,6 +3267,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 "readonly",
                 waveRevBefore,
                 reloaded,
+                "implementation",
               );
               if (waveRevGuard) return waveRevGuard;
               waveBlocking = (waveRevRes.issues ?? []).filter((i) => i.severity === "blocking");
@@ -3231,6 +3280,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                   role: `stage_reviewer[${waveRevDriverId}]`,
                   model: waveRevModel.model,
                   verdict: "FAIL",
+                  problem: { code: agentProblem(waveRevRes), stage: "implementation" },
                   durationMs: waveRevRes.durationMs,
                   usage: waveRevRes.usage,
                   timeoutKind: waveRevRes.timeoutKind,
@@ -3243,6 +3293,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 return {
                   runId,
                   status: isEnv ? "ENVIRONMENT_FAILURE" : "BLOCKED",
+                  problem: { code: agentProblem(waveRevRes), stage: "implementation" },
                   driver: waveRevDriverId,
                   blockedReason: `[${waveRevRes.failureKind ?? "invalid_review"}] Wave ${action.waveIndex} reviewer (${waveRevDriverId}) failed without actionable blocking issues: ${waveRevRes.error ?? waveRevRes.summary}`,
                   reconciliation: reconciliationSummary,
@@ -3337,6 +3388,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                   initiativeId: reloaded.context.initiative.id,
                   kind: "rejected_approach",
                   failureClass: `rejected_approach:${waveKey}`,
+                  problem: { code: skippedReviewForTestFailure ? "tests-failed" : "review-blocked", stage: "implementation" },
                   layer: "Loop",
                   subsystem: "dead-end prevention",
                   sample: rejectionReason,
@@ -3363,6 +3415,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 role: `stage_reviewer[${waveRevDriverId}]`,
                 model: waveRevModel.model,
                 verdict: "FAIL",
+                problem: { code: agentProblem(waveRevRes), stage: "implementation" },
                 durationMs: waveRevRes.durationMs,
                 usage: waveRevRes.usage,
                 summary: waveRevRes.error ?? waveRevRes.summary,
@@ -3401,6 +3454,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               return {
                 runId,
                 status: "STALLED",
+                problem: { code: "stalled", stage: "implementation" },
                 driver: waveRevDriverId,
                 blockedReason: `Wave ${action.waveIndex} stalled after fix cycle ${waveFixCycles}: identical blocking findings and zero diff change.`,
                 reconciliation: reconciliationSummary,
@@ -3419,6 +3473,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               return {
                 runId,
                 status: "BLOCKED",
+                problem: { code: "repair-gave-up", stage: "implementation" },
                 driver: waveRevDriverId,
                 blockedReason: `Wave ${action.waveIndex} review (${waveRevDriverId}) failed and exhausted max_fix_cycles (${waveFixCycles}/${maxFixCycles}).`,
                 reconciliation: reconciliationSummary,
@@ -3486,6 +3541,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               role: "implementer",
               model,
               verdict: fixRes.ok ? "PASS" : "FAIL",
+              problem: fixRes.ok ? undefined : { code: agentProblem(fixRes), stage: "implementation" },
               durationMs: fixRes.durationMs,
               usage: fixRes.usage,
               summary: fixRes.summary,
@@ -3521,6 +3577,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 return {
                   runId,
                   status: "BLOCKED",
+                  problem: { code: scopeProblem(waveFixAudit.violations), stage: "implementation" },
                   driver: implDriverId,
                   blockedReason: scopeMsg,
                   reconciliation: reconciliationSummary,
@@ -3539,6 +3596,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               return {
                 runId,
                 status: isEnvFix ? "ENVIRONMENT_FAILURE" : "BLOCKED",
+                problem: { code: agentProblem(fixRes), stage: "implementation" },
                 driver: implDriverId,
                 blockedReason: `Wave ${action.waveIndex} fix worker failed: ${fixRes.error ?? fixRes.summary}`,
                 reconciliation: reconciliationSummary,
@@ -3576,6 +3634,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             return {
               runId,
               status: "BLOCKED",
+              problem: { code: "check-failed", stage: "implementation" },
               driver: driverId,
               blockedReason: `Stage 'code' gatekeeper failed: ${codeCheck.failures.join("; ")}`,
               fixCyclesUsed,
@@ -3637,6 +3696,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               role: "gatekeeper:test_runner",
               model: "deterministic",
               verdict: "FAIL",
+              problem: { code: "environment", stage: "validation" },
               durationMs: testGateRes.durationMs,
               summary: `Missing test_runner binary: ${testGateRes.command}`,
             });
@@ -3644,6 +3704,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             return {
               runId,
               status: "ENVIRONMENT_FAILURE",
+              problem: { code: "environment", stage: "validation" },
               driver: driverId,
               blockedReason: `Configured .sdd/tools.yaml test_runner binary not found for '${testGateRes.command}' (exit ${testGateRes.exitCode}).`,
               reconciliation: reconciliationSummary,
@@ -3682,6 +3743,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               role: "gatekeeper:test_runner",
               model: "deterministic",
               verdict: "FAIL",
+              problem: { code: "tests-failed", stage: "validation" },
               durationMs: testGateRes.durationMs,
               summary: failDetail.slice(0, 300),
             });
@@ -3717,6 +3779,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               return {
                 runId,
                 status: "STALLED",
+                problem: { code: "stalled", stage: "validation" },
                 driver: driverId,
                 blockedReason: `Stage 5 test_runner gate stalled after fix cycle ${stage5FixCyclesUsed}: identical test failures and zero diff change.`,
                 reconciliation: reconciliationSummary,
@@ -3789,6 +3852,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             role: "gatekeeper:static",
             model: "deterministic",
             verdict: "FAIL",
+            problem: { code: "check-failed", stage: "validation" },
             durationMs: 0,
             summary: `${staticRes.failures.length} static violation(s): ${staticRes.failures[0].slice(0, 200)}`,
           });
@@ -3826,6 +3890,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             return {
               runId,
               status: "STALLED",
+              problem: { code: "stalled", stage: "validation" },
               driver: driverId,
               blockedReason: `Stage 5 static review gate stalled after fix cycle ${stage5FixCyclesUsed}: identical violations and zero diff change.`,
               reconciliation: reconciliationSummary,
@@ -3910,6 +3975,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         "readonly",
         twoAxisBefore,
         reloaded,
+        "validation",
       );
       if (twoAxisGuard) return twoAxisGuard;
       reloaded.context.stage.current = "validation";
@@ -3936,6 +4002,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           role: "reviewer_standards",
           model: stdModel.model,
           verdict: stdRes.ok && !stdHasBlocking ? "PASS" : "FAIL",
+          problem: stdRes.ok && !stdHasBlocking ? undefined : { code: agentProblem(stdRes), stage: "validation" },
           durationMs: stdRes.durationMs,
           usage: stdRes.usage,
           timeoutKind: stdRes.timeoutKind,
@@ -3949,6 +4016,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           role: "reviewer_spec",
           model: specModel.model,
           verdict: specRes.ok && !specHasBlocking ? "PASS" : "FAIL",
+          problem: specRes.ok && !specHasBlocking ? undefined : { code: agentProblem(specRes), stage: "validation" },
           durationMs: specRes.durationMs,
           usage: specRes.usage,
           timeoutKind: specRes.timeoutKind,
@@ -3974,6 +4042,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         return {
           runId,
           status: isEnvFailure ? "ENVIRONMENT_FAILURE" : "BLOCKED",
+          problem: { code: agentProblem(stdHarnessFail ? stdRes : specRes), stage: "validation" },
           driver: stdHarnessFail ? stdDriverId : specDriverId,
           blockedReason: `Stage 5 two-axis review failed closed without a valid PASS/FAIL verdict: ${failParts.join(" | ")}`,
           reconciliation: reconciliationSummary,
@@ -3990,6 +4059,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       // IMP-003: Triggered Evidence-Only `adversarial_critic` (`governance.doubt_driven`)
       let criticHarnessFailureReason: string | null = null;
       let criticFailureKind: "environment" | "timeout" | "defect" | undefined;
+      let criticProblem: ProblemCode = "agent-failed";
       let criticFailedDriverId: FactoryDriverId | undefined;
       const allowDoubtDispatch =
         options.runDoubtCritic ?? (driverId !== "mock" && !options.driver);
@@ -4035,6 +4105,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           "verify",
           criticBefore,
           reloaded,
+          "validation",
         );
         if (criticGuard) return criticGuard;
 
@@ -4048,6 +4119,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         if (!criticRes.ok && doubtBlockingCount === 0) {
           criticHarnessFailureReason = `adversarial_critic (${criticDriverId}) failed closed without blocking evidence: ${criticRes.error ?? criticRes.summary}`;
           criticFailureKind = criticRes.failureKind;
+          criticProblem = agentProblem({ ...criticRes, issues: [] });
           criticFailedDriverId = criticDriverId;
         }
         const criticRanAt = new Date().toISOString();
@@ -4069,6 +4141,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           role: `adversarial_critic[${criticDriverId}]`,
           model: criticModel.model,
           verdict: doubtPassed ? "PASS" : "FAIL",
+          problem: doubtPassed ? undefined : { code: doubtBlockingCount > 0 ? "review-blocked" : criticProblem, stage: "validation" },
           durationMs: criticRes.durationMs,
           usage: criticRes.usage,
           summary: `${criticRes.summary} (triggers=[${doubtEval.matchedTriggers.join(",")}], verified_blocking=${doubtBlockingCount}, dropped_unverified=${droppedUnverifiedCount})`,
@@ -4138,6 +4211,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             criticFailureKind === "environment" || criticFailureKind === "timeout"
               ? "ENVIRONMENT_FAILURE"
               : "BLOCKED",
+          problem: { code: criticProblem, stage: "validation" },
           driver: criticFailedDriverId ?? driverId,
           blockedReason: criticHarnessFailureReason,
           reconciliation: reconciliationSummary,
@@ -4177,6 +4251,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             initiativeId: reloaded.context.initiative.id,
             kind: "rejected_approach",
             failureClass: "rejected_approach:validation",
+            problem: { code: "review-blocked", stage: "validation" },
             layer: "Loop",
             subsystem: "dead-end prevention",
             sample: rejectionReason,
@@ -4255,6 +4330,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           return {
             runId,
             status: "STALLED",
+            problem: { code: "stalled", stage: "validation" },
             driver: stdDriverId,
             blockedReason: `Stage 5 review stalled after fix cycle ${stage5FixCyclesUsed}: identical blocking findings and zero diff change.`,
             reconciliation: reconciliationSummary,
@@ -4278,6 +4354,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         return {
           runId,
           status: "STALLED",
+          problem: { code: "repair-gave-up", stage: "validation" },
           driver: driverId,
           blockedReason: `This run has used up its repair rounds (factory.max_total_fix_cycles: ${maxTotalFixCycles}), and the review still found: ${action.blockingIssues.map((i) => i.description).join("; ").slice(0, 400)}. Nothing is lost: to go on from here with new rounds, run it again.`,
           reconciliation: reconciliationSummary,
@@ -4334,6 +4411,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           role: "implementer",
           model,
           verdict: "FAIL",
+          problem: { code: agentProblem(res), stage: "validation" },
           durationMs: res.durationMs,
           usage: res.usage,
           timeoutKind: res.timeoutKind,
@@ -4344,6 +4422,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         return {
           runId,
           status: "ENVIRONMENT_FAILURE",
+          problem: { code: agentProblem(res), stage: "validation" },
           driver: fixDriverId,
           blockedReason: `[${res.failureKind}] Stage 5 fix worker failed: ${res.error ?? res.summary}`,
           reconciliation: reconciliationSummary,
@@ -4405,6 +4484,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         role: "implementer",
         model,
         verdict: res.ok && fenceViolations.length === 0 ? "PASS" : "FAIL",
+        problem: res.ok && fenceViolations.length === 0 ? undefined : { code: fenceViolations.length > 0 ? "out-of-scope" : agentProblem(res), stage: "validation" },
         durationMs: res.durationMs,
         usage: res.usage,
         summary: fenceViolations.length > 0 ? `FENCE VIOLATION (${fenceViolations.join(", ")}): ${res.summary}` : res.summary,
@@ -4417,6 +4497,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   return {
     runId,
     status: "BLOCKED",
+    problem: { code: "other", stage: knownStage(loadProject(rootDir, loadOpts).context.stage.current) },
     driver: driverId,
     blockedReason: `Reached maxSteps (${maxSteps}) safety bound without completing.`,
     fixCyclesUsed,
