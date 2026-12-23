@@ -159,6 +159,8 @@ export interface CoordinatorManagedOptions {
     allowedManifestPaths?: string[];
     allowDependencyChanges?: boolean;
     approvedProposals?: Array<{ packageName: string; version: string; ecosystem?: string; manifestPath?: string }>;
+    /** SHA-256 of the exact lockfile a person reviewed, by its path. The only way in for a lockfile that has no parser here. */
+    approvedLockfileHashes?: Record<string, string>;
   };
   /** The group's original base, even after earlier tasks have merged. */
   cumulativeDiffBudget?: { baseSha: string; maxFiles: number; maxLines: number };
@@ -212,6 +214,25 @@ function dependencyObject(value: unknown, section: string): Record<string, unkno
   return value as Record<string, unknown>;
 }
 
+const NPM_SECTIONS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
+
+/** Whether a dependency section changed. Throws unless every change is an approved package at its approved version. */
+function validateDirectDependencies(before: unknown, after: unknown, section: string, proposals: Proposal[]): boolean {
+  const prior = dependencyObject(before === undefined ? {} : before, section);
+  const current = dependencyObject(after === undefined ? {} : after, section);
+  let updated = false;
+  for (const name of new Set([...Object.keys(prior), ...Object.keys(current)])) {
+    if (!Object.hasOwn(current, name)) throw new Error(`Removal of '${name}' from ${section} is forbidden.`);
+    const version = current[name];
+    if (Object.hasOwn(prior, name) && isDeepStrictEqual(prior[name], version)) continue;
+    if (typeof version !== "string" || !proposals.some((p) => p.packageName === name && p.version === version)) {
+      throw new Error(`Unapproved ${section} entry '${name}@${version}'.`);
+    }
+    updated = true;
+  }
+  return updated;
+}
+
 function validatePackageDelta(before: string, after: string, proposals: Proposal[]): void {
   const old = dependencyObject(JSON.parse(before), "package.json");
   const next = dependencyObject(JSON.parse(after), "package.json");
@@ -220,7 +241,7 @@ function validatePackageDelta(before: string, after: string, proposals: Proposal
     const a = Object.hasOwn(old, key) ? old[key] : undefined;
     const b = Object.hasOwn(next, key) ? next[key] : undefined;
     if (isDeepStrictEqual(a, b)) continue;
-    if (!["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].includes(key)) {
+    if (!NPM_SECTIONS.includes(key)) {
       if (key === "scripts" && b && typeof b === "object") {
         const prior = a === undefined ? {} : dependencyObject(a, key);
         const scripts = dependencyObject(b, key);
@@ -229,22 +250,181 @@ function validatePackageDelta(before: string, after: string, proposals: Proposal
       }
       throw new Error(`Unapproved change to field '${key}'.`);
     }
-    const prior = dependencyObject(a === undefined ? {} : a, key);
-    const current = dependencyObject(b === undefined ? {} : b, key);
-    let updated = false;
-    for (const name of new Set([...Object.keys(prior), ...Object.keys(current)])) {
-      if (!Object.hasOwn(current, name)) throw new Error(`Removal of '${name}' from ${key} is forbidden.`);
-      const version = current[name];
-      if (Object.hasOwn(prior, name) && isDeepStrictEqual(prior[name], version)) continue;
-      if (typeof version !== "string" || !proposals.some((p) => p.packageName === name && p.version === version)) {
-        throw new Error(`Unapproved ${key} entry '${name}@${version}'.`);
-      }
-      updated = true;
-    }
-    if (!updated) throw new Error(`No approved change in '${key}'.`);
+    if (!validateDirectDependencies(a, b, key, proposals)) throw new Error(`No approved change in '${key}'.`);
     changed = true;
   }
   if (!changed) throw new Error("No approved dependency delta.");
+}
+
+type LockEntry = Record<string, unknown>;
+/** Packages by their place on disk, for example `node_modules/a/node_modules/b`. The project itself has the key "". */
+type LockEntries = Map<string, LockEntry>;
+
+const NPM_REGISTRY = "https://registry.npmjs.org";
+const NPM_LOCK_PATH = /^node_modules\/(?:@[a-z0-9_~-][\w.~-]*\/)?[a-z0-9_~-][\w.~-]*(?:\/node_modules\/(?:@[a-z0-9_~-][\w.~-]*\/)?[a-z0-9_~-][\w.~-]*)*$/i;
+const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?$/i;
+const RANGE_PART = /^(?:[~^]|[<>]=?|=)?(?:v?(?:\d+|[x*])(?:\.(?:\d+|[x*])){0,2}(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?)?$|^-$/i;
+/** npm derives these from the rest of the tree, so they change without a change to the package. */
+const PLACEMENT_FLAGS = ["dev", "optional", "devOptional", "peer", "extraneous"];
+
+const own = (object: LockEntry, key: string): unknown => (Object.hasOwn(object, key) ? object[key] : undefined);
+
+function lockedName(file: string, entry: LockEntry): unknown {
+  const marker = "node_modules/";
+  return own(entry, "name") ?? file.slice(file.lastIndexOf(marker) + marker.length);
+}
+
+/** Whether `entry` is what `name: spec` asks for. `Bun.semver` accepts every version for a spec it cannot read, such as a URL or a tag. */
+function satisfiesSpec(file: string, entry: LockEntry, name: string, spec: unknown): boolean {
+  const version = own(entry, "version");
+  if (typeof spec !== "string" || typeof version !== "string" || !EXACT_VERSION.test(version)) return false;
+  const alias = /^npm:((?:@[^@/]+\/)?[^@/]+)(?:@(.*))?$/.exec(spec);
+  const range = alias ? alias[2] ?? "*" : spec;
+  return lockedName(file, entry) === (alias?.[1] ?? name) &&
+    range.split(/\s+|\|\|/).every((part) => RANGE_PART.test(part)) && Bun.semver.satisfies(version, range);
+}
+
+/** Where Node finds `name` when the package at `from` loads it. */
+function resolveLocked(entries: LockEntries, from: string, name: string): string | undefined {
+  for (let dir = from; ; dir = dir.slice(0, Math.max(0, dir.lastIndexOf("/node_modules/")))) {
+    const file = `${dir ? `${dir}/` : ""}node_modules/${name}`;
+    if (entries.has(file)) return file;
+    if (!dir) return undefined;
+  }
+}
+
+function lockedDependencies(entry: LockEntry, sections = NPM_SECTIONS): Array<[string, unknown]> {
+  return sections.flatMap((section) => Object.entries(dependencyObject(own(entry, section) ?? {}, section)));
+}
+
+/**
+ * The registry that serves this tarball: the URL without `/<name>/-/<name>-<version>.tgz`. The path has to name the locked
+ * package, because the same registry serves every other package as well.
+ */
+function tarballRegistry(file: string, entry: LockEntry): string | undefined {
+  const { resolved, version } = entry;
+  const name = lockedName(file, entry);
+  if (typeof resolved !== "string" || typeof name !== "string" || !/^https:\/\/[^\s\\]+$/.test(resolved) || !URL.canParse(resolved)) return undefined;
+  const url = new URL(resolved);
+  const suffix = `/${name}/-/${name.split("/").at(-1)}-${version}.tgz`;
+  const tarball = url.pathname.replace(/%2f/gi, "/").replace(/%40/g, "@");
+  if (url.username || url.password || url.search || url.hash || !tarball.endsWith(suffix)) return undefined;
+  return url.origin + tarball.slice(0, -suffix.length);
+}
+
+function lockEntries(value: unknown): LockEntries {
+  return new Map(Object.entries(dependencyObject(value ?? {}, "packages")).map(([file, entry]) => [file, dependencyObject(entry, file)]));
+}
+
+/** The nested `dependencies` of lockfile version 1, and of version 2 for old clients, in the form of `packages`. */
+function legacyLockEntries(value: unknown, parent = "", entries: LockEntries = new Map()): LockEntries {
+  for (const [key, child] of Object.entries(dependencyObject(value ?? {}, "dependencies"))) {
+    const { dependencies, requires, ...entry } = dependencyObject(child, key);
+    const file = `${parent ? `${parent}/` : ""}node_modules/${key}`;
+    const alias = /^npm:(.+)@([^@]+)$/.exec(String(entry.version));
+    entries.set(file, { ...entry, ...(alias ? { name: alias[1], version: alias[2] } : {}), dependencies: dependencyObject(requires ?? {}, "requires") });
+    legacyLockEntries(dependencies, file, entries);
+  }
+  return entries;
+}
+
+function validateLockEntries(old: LockEntries, next: LockEntries, root: LockEntry, proposals: Proposal[]): void {
+  // Everything the approved packages need, found the way Node finds it and only at a version they ask for
+  const approved = new Set<string>();
+  for (const [file, entry] of next) {
+    if (proposals.some((p) => file.endsWith(`node_modules/${p.packageName}`) && satisfiesSpec(file, entry, p.packageName, p.version))) approved.add(file);
+  }
+  for (const file of approved) { // Grows while it is read
+    for (const [name, spec] of lockedDependencies(next.get(file)!, ["dependencies", "optionalDependencies", "peerDependencies"])) {
+      const needed = resolveLocked(next, file, name);
+      if (needed && satisfiesSpec(needed, next.get(needed)!, name, spec)) approved.add(needed);
+    }
+  }
+  for (const [name, spec] of lockedDependencies(root)) {
+    const entry = next.get(`node_modules/${name}`);
+    if (entry && proposals.some((p) => p.packageName === name && p.version === spec) && !satisfiesSpec(`node_modules/${name}`, entry, name, spec)) {
+      throw new Error(`'${name}' is locked at '${own(entry, "version")}', not at the approved '${spec}'.`);
+    }
+  }
+
+  const registries = new Set([NPM_REGISTRY, ...[...old].map(([file, entry]) => tarballRegistry(file, entry))]);
+  for (const [file, entry] of next) {
+    const before = old.get(file);
+    if (file === "" || isDeepStrictEqual(before, entry)) continue;
+    const id = `${file}@${own(entry, "version")}`;
+    if (!NPM_LOCK_PATH.test(file) || own(entry, "link")) throw new Error(`Unapproved local package '${file}'.`);
+    if (!approved.has(file)) throw new Error(`Unapproved package '${id}': no approved package needs it.`);
+    if (Object.hasOwn(entry, "resolved")) {
+      const registry = tarballRegistry(file, entry);
+      if (!registry || !registries.has(registry)) throw new Error(`Unapproved download location of '${id}'.`);
+    }
+    const missing = lockedDependencies(entry, ["dependencies"]).find(([name]) => !resolveLocked(next, file, name));
+    if (missing) throw new Error(`'${missing[0]}', which '${id}' needs, is not locked.`);
+    if (Object.hasOwn(entry, "integrity") && typeof entry.integrity !== "string") throw new Error(`Invalid integrity of '${id}'.`);
+    if (before && before.version === entry.version) {
+      const key = [...new Set([...Object.keys(before), ...Object.keys(entry)])]
+        .find((k) => !PLACEMENT_FLAGS.includes(k) && !isDeepStrictEqual(own(before, k), own(entry, k)));
+      if (key) throw new Error(`Unapproved change to '${key}' of '${id}'. A published version does not change.`);
+    }
+  }
+  // An update may drop what nothing needs any more. Dropping more would let the next install choose a version
+  for (const [file, entry] of new Map(next).set("", root)) {
+    for (const [name] of lockedDependencies(entry)) {
+      if (resolveLocked(old, file, name) && !resolveLocked(next, file, name)) throw new Error(`Removal of '${name}', which '${file || "the project"}' needs.`);
+    }
+  }
+}
+
+/** An approved manifest does not vouch for its lockfile, which decides what is downloaded: each change to it needs a reason of its own. */
+function validatePackageLock(before: string | undefined, after: string, manifestText: string, proposals: Proposal[]): void {
+  const old = dependencyObject(JSON.parse(before ?? "{}"), "lockfile");
+  const next = dependencyObject(JSON.parse(after), "lockfile");
+  const manifest = dependencyObject(JSON.parse(manifestText), "package.json");
+  if (![1, 2, 3].includes(next.lockfileVersion as number)) throw new Error("Unsupported lockfileVersion.");
+  if (isDeepStrictEqual(old, next)) throw new Error("No approved dependency delta.");
+  for (const key of ["packages", "dependencies"]) {
+    if (!Object.hasOwn(next, key) && (Object.hasOwn(old, key) || (key === "packages" && next.lockfileVersion !== 1))) {
+      throw new Error(`Missing '${key}' in the lockfile.`);
+    }
+  }
+  // A new lockfile may repeat what the approved package.json says about the project, and nothing else
+  const sameMetadata = (expected: LockEntry, actual: LockEntry, sections: string[]) => {
+    for (const key of new Set([...(before === undefined ? [] : Object.keys(expected)), ...Object.keys(actual)])) {
+      if (!sections.includes(key) && !isDeepStrictEqual(own(expected, key), own(actual, key))) {
+        throw new Error(`Unapproved change to lockfile field '${key}'.`);
+      }
+    }
+  };
+  // npm takes the name of the folder when package.json has none, so any name is fine then
+  sameMetadata(before === undefined ? { name: next.name, ...manifest, lockfileVersion: next.lockfileVersion, requires: true } : old, next, ["packages", "dependencies"]);
+
+  const packages = lockEntries(own(next, "packages"));
+  const oldPackages = lockEntries(own(old, "packages"));
+  if (Object.hasOwn(next, "packages")) {
+    const root = packages.get("");
+    if (!root) throw new Error("Missing the project itself in the lockfile.");
+    const oldRoot = oldPackages.get("") ?? {};
+    sameMetadata(before === undefined ? { name: root.name, ...manifest } : oldRoot, root, NPM_SECTIONS);
+    for (const section of NPM_SECTIONS) validateDirectDependencies(own(oldRoot, section), own(root, section), section, proposals);
+    validateLockEntries(oldPackages, packages, root, proposals);
+  }
+
+  const legacy = legacyLockEntries(own(next, "dependencies"));
+  const oldLegacy = legacyLockEntries(own(old, "dependencies"));
+  if (!Object.hasOwn(next, "packages")) return validateLockEntries(oldLegacy, legacy, manifest, proposals);
+  // Old clients read this copy, so it has to say the same as `packages`
+  for (const [file, entry] of legacy) {
+    if (isDeepStrictEqual(oldLegacy.get(file), entry)) continue;
+    const same = packages.get(file);
+    const declared = new Map(same && lockedDependencies(same));
+    if (!same || ["name", "version", "resolved", "integrity"].some((key) => own(same, key) !== own(entry, key)) ||
+        lockedDependencies(entry).some(([name, spec]) => declared.get(name) !== spec)) {
+      throw new Error(`'${file}' in 'dependencies' differs from 'packages'.`);
+    }
+  }
+  for (const file of oldLegacy.keys()) {
+    if (!legacy.has(file) && packages.has(file)) throw new Error(`Removal of '${file}' from 'dependencies' alone.`);
+  }
 }
 
 const pipName = (name: string) => name.toLowerCase().replace(/[-_.]+/g, "-");
@@ -286,22 +466,29 @@ function validateRequirementsDelta(before: string, after: string, proposals: Pro
   if (!changed) throw new Error("No approved dependency delta.");
 }
 
-function manifestBlob(cwd: string, ref: string, file: string): string {
+function dependencyBlob(cwd: string, ref: string, file: string): Buffer {
   const result = runCommand(["git", "cat-file", "blob", `${ref}:${file}`], { cwd });
-  if (result.exitCode !== 0) throw new Error(`Cannot read manifest from ${ref}.`);
-  return new TextDecoder("utf-8", { fatal: true }).decode(result.stdout);
+  if (result.exitCode !== 0) throw new Error(`Cannot read '${file}' from ${ref}.`);
+  return result.stdout;
 }
+
+const manifestBlob = (cwd: string, ref: string, file: string): string =>
+  new TextDecoder("utf-8", { fatal: true }).decode(dependencyBlob(cwd, ref, file));
 
 function dependencyViolations(wt: TaskWorktree & { isolated: true }, tree: string, changes: DiffFileChange[], guard: DependencyGuard) {
   const violations: ScopeViolation[] = [];
   const refuse = (file: string, reason: string) => violations.push({
     kind: "out_of_scope", path: file, detail: `dependencyGuard: '${file}': ${reason}`,
   });
-  const { approvedProposals } = guard;
+  const { approvedProposals, approvedLockfileHashes } = guard;
   if (!approvedProposals && guard.allowDependencyChanges) return violations;
   const paths = guard.allowedManifestPaths ?? guard.allowedManifestFiles;
   const validated = new Set<string>();
-  const locks: string[] = [];
+  const locks: DiffFileChange[] = [];
+  const explain = (file: string, err: unknown) =>
+    refuse(file, err instanceof SyntaxError ? `Invalid JSON in ${path.posix.basename(file)}.` : err instanceof Error ? err.message : String(err));
+  const approvedFor = (manifest: string, ecosystem: string) => (approvedProposals ?? []).filter((p) =>
+    (p.manifestPath === undefined || p.manifestPath === manifest) && (p.ecosystem === undefined || p.ecosystem === ecosystem));
   for (const change of changes) {
     const file = path.relative(wt.worktreeRoot, path.join(wt.workDir, change.path)).replaceAll(path.sep, "/");
     const name = path.posix.basename(file).toLowerCase();
@@ -313,7 +500,7 @@ function dependencyViolations(wt: TaskWorktree & { isolated: true }, tree: strin
       continue;
     }
     // Older callers authorize exact paths. Proposal-aware callers must also prove a delta.
-    if (!approvedProposals) continue;
+    if (!approvedProposals && !(lock && approvedLockfileHashes)) continue;
     try {
       if (change.kind === "deleted") throw new Error("Deleting dependency files is forbidden.");
       const entry = runCommand(["git", "--literal-pathspecs", "ls-tree", "-z", tree, "--", file], { cwd: wt.worktreeRoot });
@@ -321,25 +508,42 @@ function dependencyViolations(wt: TaskWorktree & { isolated: true }, tree: strin
         throw new Error("Expected a regular, non-executable dependency file.");
       }
       if (lock) {
-        locks.push(file);
+        locks.push({ ...change, path: file });
         continue;
       }
       if (!ecosystem) throw new Error("No safe parser for this manifest. Review it separately.");
-      const proposals = approvedProposals.filter((p) =>
-        (p.manifestPath === undefined || p.manifestPath === file) && (p.ecosystem === undefined || p.ecosystem === ecosystem));
+      const proposals = approvedFor(file, ecosystem);
       const before = change.kind === "added" ? (ecosystem === "npm" ? "{}" : "") : manifestBlob(wt.worktreeRoot, wt.baseSha, file);
       const after = manifestBlob(wt.worktreeRoot, tree, file);
       if (ecosystem === "npm") validatePackageDelta(before, after, proposals);
       else validateRequirementsDelta(before, after, proposals);
       validated.add(`${ecosystem}:${path.posix.dirname(file)}`);
     } catch (err) {
-      refuse(file, err instanceof SyntaxError ? "Invalid JSON in package.json." : err instanceof Error ? err.message : String(err));
+      explain(file, err);
     }
   }
-  for (const file of locks) {
-    const ecosystem = LOCKFILES.get(path.posix.basename(file).toLowerCase());
-    if (!validated.has(`${ecosystem}:${path.posix.dirname(file)}`)) {
-      refuse(file, "Lockfile requires an approved manifest change in the same directory and ecosystem.");
+  for (const { path: file, kind } of locks) {
+    const name = path.posix.basename(file).toLowerCase();
+    const ecosystem = LOCKFILES.get(name)!;
+    try {
+      const sha256 = crypto.createHash("sha256").update(dependencyBlob(wt.worktreeRoot, tree, file)).digest("hex");
+      if (approvedLockfileHashes && Object.hasOwn(approvedLockfileHashes, file) && approvedLockfileHashes[file] === sha256) continue;
+      const dir = path.posix.dirname(file);
+      if (!validated.has(`${ecosystem}:${dir}`)) {
+        throw new Error("Lockfile requires an approved manifest change in the same directory and ecosystem.");
+      }
+      if (name !== "package-lock.json" && name !== "npm-shrinkwrap.json") {
+        throw new Error(`No safe parser for this lockfile. A person has to review it and approve its SHA-256 (${sha256}).`);
+      }
+      const manifest = path.posix.join(dir, "package.json");
+      validatePackageLock(
+        kind === "added" ? undefined : manifestBlob(wt.worktreeRoot, wt.baseSha, file),
+        manifestBlob(wt.worktreeRoot, tree, file),
+        manifestBlob(wt.worktreeRoot, tree, manifest),
+        approvedFor(manifest, ecosystem),
+      );
+    } catch (err) {
+      explain(file, err);
     }
   }
   return violations;

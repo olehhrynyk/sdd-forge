@@ -127,17 +127,55 @@ export function attemptMergeOnlyBaseRefresh(opts: RefreshOptions): HeadSnapshot 
   return { status: "merged", ...after };
 }
 
-export function resolveRemoteRepository(rootDir: string, remote = "origin", runCmd?: DeliveryCommandRunner): string {
-  const value = checked(rootDir, ["git", "remote", "get-url", remote], runCmd);
-  if (!value) throw new Error(`Remote '${remote}' has no repository URL.`);
-  if (value.startsWith("file://")) return path.resolve(fileURLToPath(value));
-  const scp = /^(?:[^/@:]+@)?[^/:]+:(?!\/\/)(.+)$/.exec(value);
-  const urlPath = scp?.[1] ?? (/^[a-z]+:\/\//i.test(value) ? new URL(value).pathname : undefined);
-  if (urlPath === undefined) return path.resolve(rootDir, value);
-  const repo = urlPath.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "");
-  if (!repo) throw new Error(`Cannot identify repository on remote '${remote}'.`);
-  return repo;
+/**
+ * `host/path` of a network remote, or the absolute path of a local one. Git, curl and this parser can read an unusual URL
+ * in different ways, so anything but the plain forms is refused. Errors never repeat the URL: it can hold a token.
+ */
+function canonicalRepository(rootDir: string, value: string, remote: string): string {
+  const refuse = (reason: string): never => {
+    throw new Error(`Cannot identify the repository of remote '${remote}': ${reason}.`);
+  };
+  if (/^file:\/\//i.test(value)) return path.resolve(fileURLToPath(value));
+  // As Git does it: a colon before the first slash is never a local path
+  if (!/^[^/]*:/.test(value)) return path.resolve(rootDir, value);
+  if (/[\s\\\x00-\x1f\x7f]/.test(value)) refuse("its URL has unsafe characters");
+  let host: string;
+  let repo: string;
+  if (/^[^/]*:\/\//.test(value)) {
+    const url = URL.canParse(value) ? new URL(value) : refuse("its URL is invalid");
+    if (!/^(?:https?|ssh|git|git\+ssh|ssh\+git):$/.test(url.protocol)) refuse(`transport '${url.protocol}' is not supported`);
+    if (url.search || url.hash) refuse("its URL has a query or a fragment");
+    // An SSH port says nothing about the web address. Another HTTP port is another server
+    host = /^https?:$/.test(url.protocol) ? url.host : url.hostname;
+    repo = url.pathname;
+  } else {
+    const scp = /^(?:[^/@:]+@)?(\[[^\]/]+\]|[^/:]+):(?!:)(.+)$/.exec(value) ?? refuse("its URL is invalid");
+    [, host, repo] = scp;
+  }
+  if (!/^(?:[a-z0-9._-]+|\[[a-f0-9:.]+\])(?::\d+)?$/i.test(host)) refuse("its host is invalid");
+  repo = repo.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "");
+  if (repo.split("/").some((part) => !part || part === "." || part === "..")) refuse("its path is invalid");
+  return `${host.toLowerCase()}/${repo}`;
 }
+
+/**
+ * The one repository that `remote` reads from and pushes to. Git pushes to every push URL, and `pushurl`, a second `url`
+ * or `pushInsteadOf` can each send commits elsewhere, so a remote with more than one destination has no identity.
+ */
+export function resolveEffectiveRemoteIdentity(rootDir: string, remote = "origin", runCmd?: DeliveryCommandRunner): string {
+  const identities = (...flags: string[]) => {
+    const urls = checked(rootDir, ["git", "remote", "get-url", ...flags, remote], runCmd).split(/\r?\n/).filter(Boolean);
+    if (!urls.length) throw new Error(`Remote '${remote}' has no repository URL.`);
+    return urls.map((url) => canonicalRepository(rootDir, url, remote));
+  };
+  const [repository, ...rest] = [...identities(), ...identities("--push", "--all")];
+  const other = rest.find((pushed) => pushed !== repository);
+  if (other) throw new Error(`Remote '${remote}' reads from repository '${repository}' but pushes to '${other}'. Both must be the same.`);
+  return repository;
+}
+
+/** The name callers know. The push URLs are checked too, so no caller can approve half a remote. */
+export const resolveRemoteRepository = resolveEffectiveRemoteIdentity;
 
 interface ProviderOptions {
   workDir: string;
@@ -168,15 +206,20 @@ function field(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-function repositoryArgs(repo?: string): string[] {
-  return repo && !path.isAbsolute(repo) ? ["--repo", repo] : [];
+/** `glab` reads `host/group/repo` as a group unless it is signed in to that host. A URL is never ambiguous. */
+function repositoryArgs(provider: ProviderOptions["provider"], repo?: string): string[] {
+  return repo && !path.isAbsolute(repo) ? ["--repo", provider === "gitlab" ? `https://${repo}` : repo] : [];
 }
 
 function repositoryMismatch(expected: string | undefined, url: string | null): string | undefined {
   // A local test remote has no provider namespace to compare with a web URL.
-  if (!expected || path.isAbsolute(expected) || !url) return;
-  const observed = new URL(url).pathname.match(/^\/(.+?)\/(?:pull|(?:-\/)?merge_requests)\/\d+\/?$/)?.[1];
-  if (!observed || observed !== expected) return `Expected repository '${expected}', got '${observed ?? "unknown"}'.`;
+  if (!expected || path.isAbsolute(expected)) return;
+  const web = url && URL.canParse(url) ? new URL(url) : null;
+  const repo = web && /^https?:$/.test(web.protocol)
+    ? web.pathname.match(/^\/(.+?)\/(?:pull|(?:-\/)?merge_requests)\/\d+\/?$/)?.[1] : undefined;
+  // An SSH remote does not tell the port of the website, so a port counts only when the remote names one
+  const observed = web && repo ? `${/^[^/]*:\d+\//.test(expected) ? web.host : web.hostname}/${repo}` : "unknown";
+  if (observed !== expected) return `Expected repository '${expected}', got '${observed}'.`;
 }
 
 function parsePr(data: Record<string, unknown>, opts: ProviderOptions, expected: string): PrObservation {
@@ -220,7 +263,7 @@ export function observePublishedPr(opts: ProviderOptions & { prId: string; expec
     const cmd = opts.provider === "github"
       ? ["gh", "pr", "view", opts.prId, "--json", "state,headRefOid,baseRefName,mergeCommit,mergedAt,url"]
       : ["glab", "mr", "view", opts.prId, "--output", "json"];
-    cmd.push(...repositoryArgs(opts.expectedRepo));
+    cmd.push(...repositoryArgs(opts.provider, opts.expectedRepo));
     return parsePr(object(JSON.parse(checked(opts.workDir, cmd, opts.runCmd))), opts, opts.expectedHeadSha);
   } catch (err) {
     return { state: "error", headRefOid: null, mergeCommitSha: null, detail: err instanceof Error ? err.message : String(err) };
@@ -233,6 +276,8 @@ interface PublicationOptions extends ProviderOptions {
   baseBranch: string;
   title: string;
   body: string;
+  /** Pull requests this delivery gave up, for example with `sdd goal reopen`. Never reused, whatever their state. */
+  supersededPrIds?: string[];
 }
 
 interface Publication {
@@ -243,28 +288,24 @@ interface Publication {
   reusedExisting: boolean;
 }
 
-/** A successful empty list is distinct from a failed lookup. Also recover a PR merged immediately after creation. */
+/** The open PR of this branch, if any. A closed or merged one is history. An empty list is distinct from a failed lookup. */
 function existingPr(opts: PublicationOptions & { expectedRepo: string }): Publication | null {
   const { branchName, baseBranch, provider, candidateSha } = opts;
   const github = provider === "github";
   const cmd = github
-    ? ["gh", "pr", "list", "--head", branchName, "--base", baseBranch, "--state", "all",
+    ? ["gh", "pr", "list", "--head", branchName, "--base", baseBranch, "--state", "open",
         "--json", "number,url,state,headRefOid,baseRefName,mergeCommit,isCrossRepository"]
-    : ["glab", "mr", "list", "--source-branch", branchName, "--target-branch", baseBranch, "--all", "--output", "json"];
-  cmd.push(...repositoryArgs(opts.expectedRepo));
+    : ["glab", "mr", "list", "--source-branch", branchName, "--target-branch", baseBranch, "--output", "json"]; // Lists open ones; it has no --state
+  cmd.push(...repositoryArgs(opts.provider, opts.expectedRepo));
   const rows: unknown = JSON.parse(checked(opts.workDir, cmd, opts.runCmd));
   if (!Array.isArray(rows)) throw new Error("Expected a PR list from the provider.");
   for (const row of rows) {
     const data = object(row);
     if (data.isCrossRepository || (data.source_project_id && data.source_project_id !== data.target_project_id)) continue;
-    const observed = parsePr(data, opts, candidateSha);
-    if (observed.state === "target_mismatch") throw new Error(observed.detail);
-    if (observed.state === "head_mismatch") {
-      if (["open", "opened"].includes(field(data.state)?.toLowerCase() ?? "")) throw new Error(observed.detail);
-      continue;
-    }
-    if (observed.state === "closed") throw new Error("The PR for this candidate was closed.");
     const prId = String((github ? data.number : data.iid) ?? "");
+    if (["closed", "merged"].includes(field(data.state)?.toLowerCase() ?? "") || opts.supersededPrIds?.includes(prId)) continue;
+    const observed = parsePr(data, opts, candidateSha);
+    if (observed.state !== "open") throw new Error(observed.detail ?? `Unexpected PR state: ${observed.state}`);
     const prUrl = field(github ? data.url : data.web_url);
     if (!/^\d+$/.test(prId) || !prUrl) throw new Error("Provider omitted the PR number or URL.");
     return { prRepo: opts.expectedRepo, prId, prUrl, prHeadSha: candidateSha, reusedExisting: true };
@@ -279,8 +320,14 @@ export function publishFrozenCandidatePr(opts: PublicationOptions): Publication 
   const run = (...args: string[]) => checked(workDir, args, runCmd);
   if (opts.expectedProvider && opts.expectedProvider !== provider) throw new Error("PR provider changed.");
   if (opts.expectedTargetBranch !== undefined && opts.expectedTargetBranch !== baseBranch) throw new Error("PR target branch changed.");
-  const prRepo = resolveRemoteRepository(workDir, remote, runCmd);
-  if (opts.expectedRepo !== undefined && opts.expectedRepo !== prRepo) throw new Error("PR remote repository changed.");
+  const approvedRepository = (expected = opts.expectedRepo) => {
+    const actual = resolveEffectiveRemoteIdentity(workDir, remote, runCmd);
+    if (expected !== undefined && expected !== actual) {
+      throw new Error(`PR remote repository changed: expected '${expected}', got '${actual}'.`);
+    }
+    return actual;
+  };
+  const prRepo = approvedRepository();
   const destination = { ...opts, expectedRepo: prRepo };
   try {
     const existing = existingPr(destination);
@@ -288,11 +335,14 @@ export function publishFrozenCandidatePr(opts: PublicationOptions): Publication 
 
     const ref = `refs/heads/${branchName}`;
     const remoteHead = run("git", "ls-remote", "--heads", remote, ref).split(/\s+/)[0];
-    if (remoteHead !== candidateSha) run("git", "push", remote, `${candidateSha}:${ref}`);
+    if (remoteHead !== candidateSha) {
+      approvedRepository(prRepo); // Again: the provider calls above leave time to change the remote
+      run("git", "push", remote, `${candidateSha}:${ref}`);
+    }
     const output = provider === "github"
-      ? run("gh", "pr", "create", "--base", baseBranch, "--head", branchName, "--title", title, "--body", body, ...repositoryArgs(prRepo))
+      ? run("gh", "pr", "create", "--base", baseBranch, "--head", branchName, "--title", title, "--body", body, ...repositoryArgs(provider, prRepo))
       : run("glab", "mr", "create", "--source-branch", branchName, "--target-branch", baseBranch,
-          "--title", title, "--description", body, "--yes", ...repositoryArgs(prRepo));
+          "--title", title, "--description", body, "--yes", ...repositoryArgs(provider, prRepo));
     const match = output.match(/https?:\/\/[^\s]+\/(?:pull|merge_requests)\/(\d+)\b/);
     if (!match) throw new Error("Provider did not return a PR URL. Reconcile publication on resume.");
     const [prUrl, prId] = match;

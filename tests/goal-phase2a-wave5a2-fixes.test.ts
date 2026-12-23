@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +16,7 @@ import { GoalStore } from "../src/goal/store.ts";
 import { runCommand } from "../src/run-command.ts";
 import { createTempStarterRepo } from "./helpers/fixture.ts";
 
+const sha256 = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
 let repo: string;
 let state: string;
 const branch = "goal/repair";
@@ -105,19 +107,28 @@ describe("managed direct-fix scope and dependency deltas", () => {
     commit("services/requirements/prod.txt", "# retained\nkeep>=2\nmy-pkg==0.5\n");
     const files = {
       "package.json": JSON.stringify({ devDependencies: { keep: "1", zod: zod.version }, name: "app" }),
-      "package-lock.json": "{}",
+      "package-lock.json": JSON.stringify({
+        name: "app", lockfileVersion: 3, requires: true,
+        packages: {
+          "": { name: "app", devDependencies: { zod: zod.version } },
+          "node_modules/zod": { version: zod.version, resolved: `https://registry.npmjs.org/zod/-/zod-${zod.version}.tgz`, dev: true },
+        },
+      }),
       "services/requirements/prod.txt": "# retained\nkeep>=2\nmy...pkg==1.0\n",
       "services/requirements/uv.lock": "locked\n",
     };
     const result = await edit(files, {
       allowedManifestFiles: Object.keys(files), approvedProposals: [{ ...zod, manifestPath: "package.json" }, pip],
+      approvedLockfileHashes: { "services/requirements/uv.lock": sha256("locked\n") },
     });
     expect(result.status).toBe("READY_FOR_VERIFICATION");
     for (const [file, text] of Object.entries(files)) expect(git("show", "HEAD:" + file)).toBe(text.trim());
   }, 60_000);
 
-  test("a new manifest can authorize a paired lock without a path list", async () => {
-    const result = await edit({ "package.json": approved, "bun.lock": "paired" }, { approvedProposals: [zod] });
+  test("a new manifest and a reviewed lock can land without a path list", async () => {
+    const result = await edit({ "package.json": approved, "bun.lock": "paired" }, {
+      approvedProposals: [zod], approvedLockfileHashes: { "bun.lock": sha256("paired") },
+    });
     expect(result.status).toBe("READY_FOR_VERIFICATION");
     expect(git("show", "HEAD:package.json")).toBe(approved);
   }, 60_000);
@@ -268,9 +279,9 @@ test("repository identity normalizes HTTPS, SCP-style SSH, nested GitLab namespa
   const local = path.join(state, "repo.git");
   git("remote", "add", "upstream", local);
   for (const [url, expected] of [
-    ["https://github.com/owner/repo.git/", "owner/repo"],
-    ["git@github.com:owner/repo.git", "owner/repo"],
-    ["ssh://git@gitlab.example:2222/team/sub/repo.git", "team/sub/repo"],
+    ["https://github.com/owner/repo.git/", "github.com/owner/repo"],
+    ["git@github.com:owner/repo.git", "github.com/owner/repo"],
+    ["ssh://git@gitlab.example:2222/team/sub/repo.git", "gitlab.example/team/sub/repo"],
     ["../repo.git", local], [local, local], ["file://" + local, local],
   ]) {
     git("remote", "set-url", "upstream", url);
@@ -282,7 +293,7 @@ test("even an exact squash head cannot prove delivery to a different branch, rep
   const expectedHeadSha = git("rev-parse", "HEAD");
   const opts = {
     workDir: repo, provider: "github" as const, prId: "10", expectedHeadSha,
-    expectedTargetBranch: "main", expectedRepo: "owner/repo",
+    expectedTargetBranch: "main", expectedRepo: "github.com/owner/repo",
   };
   const data = {
     state: "MERGED", headRefOid: expectedHeadSha, mergeCommit: { oid: "b".repeat(40) },
@@ -291,7 +302,7 @@ test("even an exact squash head cannot prove delivery to a different branch, rep
   const observe = (fields: Record<string, unknown>) => observePublishedPr({
     ...opts, runCmd: (argv) => {
       expect(argv).toContain("state,headRefOid,baseRefName,mergeCommit,mergedAt,url");
-      expect(argv).toContain("owner/repo");
+      expect(argv).toContain("github.com/owner/repo");
       return ok({ ...data, ...fields });
     },
   });
@@ -313,9 +324,9 @@ test("publication checks the remote and refuses retargeted PRs during recovery b
   };
   const opts = {
     workDir: repo, branchName: branch, candidateSha, baseBranch: "main", provider: "github" as const,
-    title: "Fix", body: "Fix", expectedTargetBranch: "main", expectedRepo: "owner/repo", runCmd,
+    title: "Fix", body: "Fix", expectedTargetBranch: "main", expectedRepo: "github.com/owner/repo", runCmd,
   };
-  expect(() => publishFrozenCandidatePr({ ...opts, expectedRepo: "other/repo" })).toThrow("repository");
+  expect(() => publishFrozenCandidatePr({ ...opts, expectedRepo: "github.com/other/repo" })).toThrow("repository");
   expect(() => publishFrozenCandidatePr({ ...opts, expectedProvider: "gitlab" })).toThrow("provider");
   expect(() => publishFrozenCandidatePr({ ...opts, expectedTargetBranch: "release" })).toThrow("branch");
   expect(() => publishFrozenCandidatePr(opts)).toThrow("target branch");
@@ -334,12 +345,12 @@ test("GitLab fast-forward requires an exact head reachable from the freshly fetc
     target_branch: "main", web_url: "https://gitlab.com/team/sub/project/-/merge_requests/7",
   };
   const opts = {
-    workDir: repo, provider: "gitlab" as const, expectedHeadSha, prId: "7", expectedRepo: "team/sub/project",
+    workDir: repo, provider: "gitlab" as const, expectedHeadSha, prId: "7", expectedRepo: "gitlab.com/team/sub/project",
     expectedTargetBranch: "main", remote: "upstream",
     runCmd: ((argv, options) => argv[0] === "git" ? runCommand(argv, options) : ok(data)) satisfies DeliveryCommandRunner,
   };
   expect(observePublishedPr({ ...opts, expectedTargetBranch: "other" }).state).toBe("target_mismatch");
-  expect(observePublishedPr({ ...opts, expectedRepo: "team/project" }).state).toBe("target_mismatch");
+  expect(observePublishedPr({ ...opts, expectedRepo: "gitlab.com/team/project" }).state).toBe("target_mismatch");
   expect(observePublishedPr(opts).state).toBe("error");
   commit("later", "other update");
   git("push", remote, "HEAD:refs/heads/main");
