@@ -19,6 +19,7 @@ import type {
   GoalGroupRecord,
   GoalGroupStatus,
   GoalIntegrationIntent,
+  GoalPendingCombination,
   GoalRefreshIntent,
   GoalRunRecord,
   GoalStatus,
@@ -39,6 +40,9 @@ export const PLAN_GATE_ID = "gate_plan";
 const textOrNull = (value: unknown): string | null => (value ? String(value) : null);
 const numberOrNull = (value: unknown): number | null => (value === null || value === undefined ? null : Number(value));
 const roundUsd = (usd: number): number => Math.round(usd * 10_000) / 10_000;
+const floorToCents = (usd: number): number => Math.floor(usd * 100 + 1e-6) / 100;
+/** How often another coordinator may get the owner lock in between before this one gives up. */
+const OWNER_LOCK_TRIES = 5;
 
 /** The same binding gives the same text, however the caller ordered it. */
 function canonicalBinding(json: string | null | undefined): string | null {
@@ -67,6 +71,7 @@ function readIntent<T>(json: string | null | undefined, what: string, fields: { 
   return value as T;
 }
 const isText = (value: unknown): boolean => typeof value === "string";
+const isTexts = (value: unknown): boolean => Array.isArray(value) && value.every(isText);
 
 export const refreshIntentToJson = (intent: GoalRefreshIntent): string => canonicalJson(intent);
 export const refreshIntentOf = (run: Pick<GoalRunRecord, "refreshIntentJson">): GoalRefreshIntent | null =>
@@ -92,6 +97,12 @@ export const activeRepairOf = (run: Pick<GoalRunRecord, "activeRepairJson">): Go
     executionPlanSha: (v) => v === undefined || v === null || (isText(v) && v !== ""),
     combinedGroupIds: (v) => v === undefined || (Array.isArray(v) && v.every(isText)),
     createdAt: isText,
+  });
+
+export const pendingCombinationToJson = (combination: GoalPendingCombination): string => canonicalJson(combination);
+export const pendingCombinationOf = (run: Pick<GoalRunRecord, "pendingCombinationJson">): GoalPendingCombination | null =>
+  readIntent<GoalPendingCombination>(run.pendingCombinationJson, "untested combination of groups", {
+    treeSha: isText, outputPaths: isTexts, groupIds: isTexts, passedTreeSha: (v) => v === undefined || v === null || isText(v), updatedAt: isText,
   });
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -146,14 +157,17 @@ export interface EffectBudget {
   /** With less the call does not start. */
   minUsd: number;
   wantUsd: number;
+  /** The part of its room that the tool is told it may use, for a tool that notices its limit only after it went over it (default: 1). */
+  capShare?: number;
 }
 
 /**
+ * `usd` is set aside, and `capUsd` is what the tool may be told. It is never more than `usd`.
  * `wait`: there is enough, but calls that run now may still need it. When one of them ends, ask again.
  * `exceeded`: there is not enough, whatever they leave over.
  */
 export type EffectReservation =
-  | { kind: "granted"; effectId: string; usd: number }
+  | { kind: "granted"; effectId: string; usd: number; capUsd: number }
   | { kind: "wait" | "exceeded"; settledUsd: number; pendingUsd: number };
 
 /** Which provisional findings of a run. What is left out matches all. */
@@ -277,8 +291,9 @@ export class GoalStore {
 
   /** Brings the database to `GOAL_DB_VERSION`, all of it or nothing. Databases from Phase 1 have the tables and version 0. */
   private migrate(): void {
-    // Reading a goal that is up to date must not wait for the process that works on it
-    if (this.schemaVersion() === GOAL_DB_VERSION) return;
+    // Reading a goal that is up to date must not wait for the process that works on it.
+    // Version 6 got its last column while it was still being developed, so the number alone does not say that it is there
+    if (this.schemaVersion() === GOAL_DB_VERSION && this.columnsOf("goal_runs").has("pending_combination_json")) return;
     this.db
       .transaction(() => {
         const from = this.schemaVersion(); // Another process may have done it while this one waited for the lock
@@ -290,10 +305,7 @@ export class GoalStore {
         if (from < 3) this.upgradeToVersion3();
         if (from < 4) this.upgradeToVersion4();
         if (from < 5) this.addColumns("plan_approvals", { binding_json: "TEXT" });
-        if (from < 6) {
-          this.addColumns("goal_groups", { worktree_dir: "TEXT", branch_name: "TEXT", integrated_sha: "TEXT", integration_intent_json: "TEXT" });
-          this.addColumns("goal_runs", { max_parallel_groups: "INTEGER" });
-        }
+        this.upgradeToVersion6();
         this.db.exec(`PRAGMA user_version = ${GOAL_DB_VERSION};`);
       })
       .immediate();
@@ -304,6 +316,11 @@ export class GoalStore {
     for (const [name, type] of Object.entries(columns)) {
       if (!present.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type};`);
     }
+  }
+
+  private upgradeToVersion6(): void {
+    this.addColumns("goal_groups", { worktree_dir: "TEXT", branch_name: "TEXT", integrated_sha: "TEXT", integration_intent_json: "TEXT" });
+    this.addColumns("goal_runs", { max_parallel_groups: "INTEGER", pending_combination_json: "TEXT" });
   }
 
   private upgradeToVersion4(): void {
@@ -554,7 +571,9 @@ export class GoalStore {
 
   /**
    * Acquires an exclusive coordinator ownership lock transactionally inside SQLite (`BEGIN IMMEDIATE`),
-   * eliminating partial-write and stale-unlink races (Finding #14).
+   * eliminating partial-write and stale-unlink races (Finding #14). Whether the owner still lives is asked before the
+   * transaction, because `ps` can take seconds and nobody else could write meanwhile. Inside it only the owner that was
+   * found dead is replaced; when it is another one by then, that one is looked at too.
    */
   acquireOwnerLock(): OwnerLockHandle {
     const ownerId = `coord-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
@@ -562,44 +581,34 @@ export class GoalStore {
     const startTime = getProcessStartTime(process.pid);
     const nowIso = this.now().toISOString();
 
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
-      const existing = this.db
-        .query("SELECT * FROM coordinator_lock WHERE lock_name = 'coordinator'")
-        .get() as Record<string, unknown> | null;
-      if (existing) {
-        const exHost = String(existing.host ?? "");
-        const exPid = Number(existing.pid ?? 0);
-        const exStart = existing.process_start_time ? String(existing.process_start_time) : null;
-        if (exHost === host && isProcessAliveWithIdentity(exPid, exStart)) {
-          this.db.exec("ROLLBACK;");
-          throw new RunError(
-            "busy",
-            `Goal coordinator is already running (pid=${exPid}, owner=${String(existing.owner_id)}).`,
-          );
-        }
-      }
-      this.db
-        .query(`
-          INSERT INTO coordinator_lock (lock_name, owner_id, host, pid, process_start_time, acquired_at, heartbeat_at)
-          VALUES ('coordinator', ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(lock_name) DO UPDATE SET
-            owner_id = excluded.owner_id,
-            host = excluded.host,
-            pid = excluded.pid,
-            process_start_time = excluded.process_start_time,
-            acquired_at = excluded.acquired_at,
-            heartbeat_at = excluded.heartbeat_at
-        `)
-        .run(ownerId, host, process.pid, startTime, nowIso, nowIso);
-      this.db.exec("COMMIT;");
-    } catch (err) {
-      try {
-        this.db.exec("ROLLBACK;");
-      } catch {
-        // already rolled back
-      }
-      throw err;
+    const read = () => this.db.query("SELECT * FROM coordinator_lock WHERE lock_name = 'coordinator'").get() as Record<string, unknown> | null;
+    const identityOf = (row: Record<string, unknown>) => JSON.stringify([row.owner_id, row.host, row.pid, row.process_start_time]);
+    const busy = (row: Record<string, unknown>) =>
+      new RunError("busy", `Goal coordinator is already running (pid=${Number(row.pid)}, owner=${String(row.owner_id)}).`);
+
+    for (let tries = 1; ; tries++) {
+      const seen = read();
+      if (seen && String(seen.host) === host && isProcessAliveWithIdentity(Number(seen.pid), textOrNull(seen.process_start_time))) throw busy(seen);
+      const taken = this.transaction(() => {
+        const current = read();
+        if (current && (!seen || identityOf(current) !== identityOf(seen))) return current;
+        this.db
+          .query(`
+            INSERT INTO coordinator_lock (lock_name, owner_id, host, pid, process_start_time, acquired_at, heartbeat_at)
+            VALUES ('coordinator', ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(lock_name) DO UPDATE SET
+              owner_id = excluded.owner_id,
+              host = excluded.host,
+              pid = excluded.pid,
+              process_start_time = excluded.process_start_time,
+              acquired_at = excluded.acquired_at,
+              heartbeat_at = excluded.heartbeat_at
+          `)
+          .run(ownerId, host, process.pid, startTime, nowIso, nowIso);
+        return null;
+      });
+      if (!taken) break;
+      if (tries >= OWNER_LOCK_TRIES) throw busy(taken);
     }
 
     let released = false;
@@ -661,6 +670,7 @@ export class GoalStore {
       postMergeTreeSha: textOrNull(row.post_merge_tree_sha),
       supersededPrIdsJson: textOrNull(row.superseded_pr_ids_json),
       maxParallelGroups: numberOrNull(row.max_parallel_groups),
+      pendingCombinationJson: textOrNull(row.pending_combination_json),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -694,6 +704,7 @@ export class GoalStore {
       postMergeTreeSha: keep("postMergeTreeSha") ?? null,
       supersededPrIdsJson: keep("supersededPrIdsJson") ?? null,
       maxParallelGroups: keep("maxParallelGroups") ?? null,
+      pendingCombinationJson: keep("pendingCombinationJson") ?? null,
     } satisfies GoalRunRecord;
     this.db
       .query(`
@@ -705,8 +716,8 @@ export class GoalStore {
           execution_plan_sha, delivery_mode, delivery_phase, pr_provider, pr_repo,
           pr_id, pr_url, pr_head_sha, merged_sha, explicit_budget_cap_usd, pr_remote,
           refresh_intent_json, active_repair_json, has_ever_had_plan, post_merge_tree_sha,
-          superseded_pr_ids_json, max_parallel_groups, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          superseded_pr_ids_json, max_parallel_groups, pending_combination_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(goal_id) DO UPDATE SET
           run_id = excluded.run_id,
           spec_sha = excluded.spec_sha,
@@ -744,6 +755,7 @@ export class GoalStore {
           post_merge_tree_sha = excluded.post_merge_tree_sha,
           superseded_pr_ids_json = excluded.superseded_pr_ids_json,
           max_parallel_groups = excluded.max_parallel_groups,
+          pending_combination_json = excluded.pending_combination_json,
           updated_at = excluded.updated_at
       `)
       .run(
@@ -784,6 +796,7 @@ export class GoalStore {
         run.postMergeTreeSha,
         run.supersededPrIdsJson,
         run.maxParallelGroups,
+        run.pendingCombinationJson,
         run.createdAt,
         updatedAt,
       );
@@ -797,16 +810,17 @@ export class GoalStore {
   /**
    * Sets money aside for a call and writes the call down, both or neither, so calls that ask at the same time never get the
    * same dollar. A lane gets no more than its share while others are at work. When nobody else has money set aside, a call
-   * that needs more than its share gets it all the same: otherwise it would wait for nothing.
+   * that needs more than its share gets it all the same: otherwise it would wait for nothing. `capShare` is taken from the
+   * share and not from the whole, so that tools which all go a little over their cap still stay within the limit.
    */
   reserveEffect(intent: EffectIntent, budget: EffectBudget): EffectReservation {
     const { limitUsd, minUsd, wantUsd } = budget;
     return this.transaction((): EffectReservation => {
-      const grant = (usd: number): EffectReservation => {
+      const grant = (usd: number, capUsd: number): EffectReservation => {
         this.insertEffect({ ...intent, reservedUsd: usd });
-        return { kind: "granted", effectId: intent.effectId, usd };
+        return { kind: "granted", effectId: intent.effectId, usd, capUsd: Math.min(usd, capUsd) };
       };
-      if (limitUsd === null) return grant(wantUsd);
+      if (limitUsd === null) return grant(wantUsd, wantUsd);
 
       const settledUsd = this.settledSpendUsd(intent.runId);
       const pending = this.db
@@ -824,14 +838,22 @@ export class GoalStore {
       if (!(settledLeft > 0) || settledLeft < minUsd) return refused("exceeded");
       const lanes = Number(budget.activeLanes) >= 1 ? Math.floor(Number(budget.activeLanes)) : 1;
       const globalFree = Math.max(0, roundUsd(settledLeft - pendingUsd));
-      const laneShare = Math.max(0, settledLeft / lanes - pending.lane);
+      const laneFree = Math.min(globalFree, Math.max(0, settledLeft / lanes - pending.lane));
       const alone = pendingUsd === 0;
-      const capped = alone ? Math.min(wantUsd, laneShare >= minUsd ? laneShare : globalFree) : Math.min(wantUsd, laneShare, globalFree);
-      if (!alone && capped < minUsd) return refused("wait");
-      if (capped === wantUsd) return grant(wantUsd);
-      // Tools count in cents. Rounded up it would go over the limit, and 0 is no limit to them
-      const usd = Math.floor(capped * 100 + 1e-6) / 100;
-      return usd > 0 ? grant(usd) : refused(alone ? "exceeded" : "wait");
+
+      /** What the tool may be told when this much is free. Tools count in cents, and 0 is no limit to them. */
+      const capIn = (roomUsd: number): number => {
+        const usable = roomUsd * (budget.capShare ?? 1);
+        return wantUsd <= usable ? wantUsd : Math.min(wantUsd, Math.max(floorToCents(usable), roomUsd >= 0.01 ? 0.01 : 0));
+      };
+      const isEnough = (capUsd: number): boolean => capUsd >= minUsd && (capUsd > 0 || wantUsd === 0);
+      // Asked of what is left after rounding and headroom: a share that is enough only before them would refuse money that is free
+      const fitsShare = isEnough(capIn(laneFree));
+      if (!alone && !fitsShare) return refused("wait");
+      const roomUsd = fitsShare ? laneFree : globalFree;
+      // Rounded up it would go over the limit
+      const usd = wantUsd <= roomUsd ? wantUsd : floorToCents(roomUsd);
+      return usd > 0 || wantUsd === 0 ? grant(usd, capIn(roomUsd)) : refused("exceeded");
     });
   }
 
@@ -1463,6 +1485,63 @@ export class GoalStore {
   }
 
   /**
+   * A group that is still the same goes on under another revision of the plan: its row, its provisional findings and its
+   * edits that wait to be merged move there together, so work that was paid for is not paid for again. What `group` leaves
+   * out is taken from its row at `fromRevision`. That row itself stays as it is; who gives its lane away as well does
+   * both in one `transaction`.
+   */
+  adoptGroupToRevision(opts: {
+    runId: string;
+    fromRevision: number;
+    toRevision: number;
+    group: Omit<GoalGroupRecord, "updatedAt">;
+    /** Default: true. */
+    migratePendingEdits?: boolean;
+  }): GoalGroupRecord {
+    const { runId, fromRevision, toRevision, group } = opts;
+    return this.transaction(() => {
+      const from = this.getGroup(runId, fromRevision, group.groupId);
+      // Null and not undefined, or `upsertGroup` would keep what an earlier try left at `toRevision`
+      const keep = (field: "artifactDigestsJson" | "worktreeDir" | "branchName" | "integratedSha" | "integrationIntentJson", source = from) =>
+        (group[field] !== undefined ? group[field] : source?.[field]) ?? null;
+      const adopted = this.upsertGroup({
+        ...group,
+        runId,
+        planRevision: toRevision,
+        artifactDigestsJson: keep("artifactDigestsJson", from?.groupHash === group.groupHash && from.headSha === group.headSha ? from : null),
+        worktreeDir: keep("worktreeDir"),
+        branchName: keep("branchName"),
+        integratedSha: keep("integratedSha"),
+        integrationIntentJson: keep("integrationIntentJson"),
+      });
+      this.moveProvisionalFindings(runId, fromRevision, toRevision, group.groupId, group.initiativeId);
+      if (opts.migratePendingEdits !== false) this.movePendingEdits(runId, fromRevision, toRevision, group.groupId);
+      return adopted;
+    });
+  }
+
+  /** Only what `adoptGroupToRevision` moves with a group, without the group itself. */
+  migratePendingEditsForGroup(runId: string, fromRevision: number, toRevision: number, groupId: string, initiativeId: string): void {
+    this.transaction(() => {
+      this.moveProvisionalFindings(runId, fromRevision, toRevision, groupId, initiativeId);
+      this.movePendingEdits(runId, fromRevision, toRevision, groupId);
+    });
+  }
+
+  private moveProvisionalFindings(runId: string, fromRevision: number, toRevision: number, groupId: string, initiativeId: string): void {
+    this.db
+      .query("UPDATE OR REPLACE provisional_findings SET plan_revision = ? WHERE run_id = ? AND plan_revision = ? AND group_id = ? AND initiative_id = ?")
+      .run(toRevision, runId, fromRevision, groupId, initiativeId);
+  }
+
+  /** An edit that is at `toRevision` already is of an earlier try, and the moved one takes its place. */
+  private movePendingEdits(runId: string, fromRevision: number, toRevision: number, groupId: string): void {
+    this.db
+      .query("UPDATE OR REPLACE pending_edits SET plan_revision = ? WHERE run_id = ? AND plan_revision = ? AND group_id = ?")
+      .run(toRevision, runId, fromRevision, groupId);
+  }
+
+  /**
    * The group is finished at `headSha`, on its own branch. Its findings stay provisional: the goal's branch does not have
    * the code they are about.
    */
@@ -1663,8 +1742,8 @@ export class GoalStore {
   }
 
   /**
-   * All or none. A finding is the same when its run, group, file and text are, so it does no harm to record it when it is
-   * settled, again when the group is finished, and once more after a crash.
+   * All or none. A finding is the same when its run, group, initiative, file and text are, so it does no harm to record it
+   * when it is settled, again when the group is finished, and once more after a crash.
    */
   recordSettledFindings(findings: Array<Omit<SettledFindingRecord, "id" | "createdAt" | "filePath"> & { filePath?: string | null }>): void {
     const createdAt = this.now().toISOString();
@@ -1677,10 +1756,10 @@ export class GoalStore {
               INSERT INTO settled_findings (run_id, goal_id, group_id, initiative_id, summary, file_path, created_at)
               SELECT ?, ?, ?, ?, ?, ?, ?
               WHERE NOT EXISTS (
-                SELECT 1 FROM settled_findings WHERE run_id = ? AND group_id = ? AND summary = ? AND file_path IS ?
+                SELECT 1 FROM settled_findings WHERE run_id = ? AND group_id = ? AND initiative_id = ? AND summary = ? AND file_path IS ?
               )
             `)
-            .run(f.runId, f.goalId, f.groupId, f.initiativeId, f.summary, filePath, createdAt, f.runId, f.groupId, f.summary, filePath);
+            .run(f.runId, f.goalId, f.groupId, f.initiativeId, f.summary, filePath, createdAt, f.runId, f.groupId, f.initiativeId, f.summary, filePath);
         }
       })
       .immediate();
@@ -1781,17 +1860,35 @@ export class GoalStore {
 
   /** Only what completed groups settled, and what `appendSettledFindings` recorded. Provisional findings are never in it. */
   listSettledFindingsForRun(runId: string): SettledFindingRecord[] {
-    const rows = this.db
-      .query("SELECT * FROM settled_findings WHERE run_id = ? ORDER BY id ASC")
-      .all(runId) as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapSettledFinding(row));
+    return this.settledFindings(runId);
   }
 
   /** The same, of these groups only: a group that is built next to others is told what is settled in the code it starts from. */
   listSettledFindingsForGroups(runId: string, groupIds: Iterable<string>): SettledFindingRecord[] {
+    return this.settledFindings(runId, "group_id IN (SELECT value FROM json_each(?))", JSON.stringify([...groupIds]));
+  }
+
+  /**
+   * The same, of exactly these builds of groups. A group that is planned again gets a new initiative, and what its new
+   * build settled is not in the code of who started from the old one.
+   */
+  listSettledFindingsForInitiatives(runId: string, sources: Iterable<{ groupId: string; initiativeId: string }>): SettledFindingRecord[] {
+    return this.settledFindings(
+      runId,
+      "(group_id, initiative_id) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))",
+      JSON.stringify([...sources].map((s) => [s.groupId, s.initiativeId])),
+    );
+  }
+
+  /** In the order in which they were recorded. What several builds of a group settled in the same words is there once. */
+  private settledFindings(runId: string, where = "TRUE", ...values: string[]): SettledFindingRecord[] {
     const rows = this.db
-      .query("SELECT * FROM settled_findings WHERE run_id = ? AND group_id IN (SELECT value FROM json_each(?)) ORDER BY id ASC")
-      .all(runId, JSON.stringify([...groupIds])) as Array<Record<string, unknown>>;
+      .query(`
+        SELECT * FROM settled_findings
+        WHERE id IN (SELECT MIN(id) FROM settled_findings WHERE run_id = ? AND ${where} GROUP BY group_id, summary, file_path)
+        ORDER BY id ASC
+      `)
+      .all(runId, ...values) as Array<Record<string, unknown>>;
     return rows.map((row) => this.mapSettledFinding(row));
   }
 

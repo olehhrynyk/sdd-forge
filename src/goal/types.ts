@@ -338,6 +338,21 @@ export interface GoalActiveRepair {
   createdAt: string;
 }
 
+/**
+ * Groups that were built without seeing each other and are now on the goal's branch together. Kept until the project's
+ * tests have passed on exactly this tree, so neither a crash nor a new plan revision lets the goal go on without them.
+ */
+export interface GoalPendingCombination {
+  /** The tree (or candidate commit) that needs a passing combined test. */
+  treeSha: string;
+  /** What these groups may change, taken together. */
+  outputPaths: string[];
+  groupIds: string[];
+  /** The same as `treeSha` once the combined test has passed on it. */
+  passedTreeSha?: string | null;
+  updatedAt: string;
+}
+
 export interface GoalRunRecord {
   goalId: string;
   runId: string;
@@ -384,6 +399,8 @@ export interface GoalRunRecord {
   supersededPrIdsJson?: string | null;
   /** What was set with `--max-parallel`. It wins over goal.yaml, also when the goal is resumed. */
   maxParallelGroups?: number | null;
+  /** A `GoalPendingCombination`. Read and written with the helpers in store.ts. */
+  pendingCombinationJson?: string | null;
   createdAt: string;
   updatedAt: string;
 }
