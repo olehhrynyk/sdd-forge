@@ -75,6 +75,7 @@ import {
   filterEvidenceOnlyDoubtIssues,
   isSandboxNetworkError,
   listChangedFilesAgainstBase,
+  listSettledFindings,
   makeActionId,
   reconcileFactoryStateOnStartup,
   rememberRun,
@@ -97,7 +98,7 @@ import {
 import { holdBackUserFiles, listHeldProjectFiles, listUncommittedUserFiles } from "./user-changes.ts";
 import { approveGate, DEFAULT_MAX_FIX_CYCLES, persistContext, planNextFactoryAction } from "./state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome } from "./trust-ledger.ts";
-import { INPUTS_THAT_COUNT } from "./review-rules.ts";
+import { INPUTS_THAT_COUNT, REPAIR_IT_ELSEWHERE, SETTLE_COMPLETELY } from "./review-rules.ts";
 import type { FactoryRunResult, FactoryTimelineEntry, TokenUsage, WorkerBrief, WorkerDriver, WorkerResult } from "./types.ts";
 import { createVcsAdapter, stampVerificationAttestation, type VcsAdapter } from "./vcs/index.ts";
 import {
@@ -2610,7 +2611,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                 ...(reloaded.context.artifacts?.spec_path ? [reloaded.context.artifacts.spec_path] : []),
                 ...(reloaded.context.artifacts?.design_path ? [reloaded.context.artifacts.design_path] : []),
               ],
-              objective: `Fix Stage 6 runtime verification / QA failure (verify cycle ${verifyFixCyclesUsed}/${verifyFixCyclesLimit}) and confirm tests pass:\n${failSummary}`,
+              objective: `Fix Stage 6 runtime verification / QA failure (verify cycle ${verifyFixCyclesUsed}/${verifyFixCyclesLimit}) and confirm tests pass. ${SETTLE_COMPLETELY}\n${failSummary}`,
               timeoutMs: workerTimeoutMs,
             });
             timeline.push({
@@ -2873,6 +2874,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
       // Pre-validate & build task-scoped spec slices BEFORE creating worktrees or dispatching workers
       const specHasReqIds = /\bREQ-\d+\b/.test(project.specMd);
+      const settledFindings = smallFix ? [] : listSettledFindings(rootDir, project.context.initiative.id);
+      if (settledFindings.length > 0) options.onEvent?.(`[LESSONS] The builders of wave ${action.waveIndex} are told ${settledFindings.length} finding(s) that reviewers had in earlier waves.`);
       const prebuiltSlices = new Map<string, ReturnType<typeof writeTaskSpecSlice>>();
       for (const task of batch) {
         const hasSpec = Boolean(project.specMd.trim() && (task.spec_refs ?? []).length > 0);
@@ -2980,6 +2983,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               }${commentPolicyPromptNote}${prSizePromptNote}${budgetWrapUpSuffix}`,
               timeoutMs: workerTimeoutMs,
               sharesLimitWith: batch.length - idx,
+              settledFindings,
             };
             const res = await implDriver.dispatch(brief);
             return { task, wt, res };
@@ -3522,7 +3526,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             }
 
             // Record blocking issues and check stall / fix-cycle budget
-            reloaded.context.issues = [...(reloaded.context.issues ?? []), ...waveBlocking];
+            // `found_in` marks what a reviewer said about code, for the builders of later waves
+            const recorded = skippedReviewForTestFailure ? waveBlocking : waveBlocking.map((b) => ({ ...b, found_in: waveKey }));
+            reloaded.context.issues = [...(reloaded.context.issues ?? []), ...recorded];
             reloaded.context.phase_reviews[waveKey] = {
               status: "fail",
               reviewer_driver: skippedReviewForTestFailure ? "gatekeeper:test_runner" : waveRevDriverId,
@@ -3651,7 +3657,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               workerPreamblePath: preamble,
               pointers: [contextPath, ...expandedOutPaths],
               outputPaths: expandedOutPaths,
-              objective: `Fix blocking Wave ${action.waveIndex} review findings (${waveBlocking.map((b) => b.description).join("; ")}) cleanly and verify tests.${extraCrossTaskFiles.length > 0 ? ` Cross-task shared-root-cause escape hatch enabled for reviewer-cited file(s): ${extraCrossTaskFiles.join(", ")}.` : ""}${budgetWrapUpSuffix}`,
+              objective: `Repair the ${waveBlocking.length} blocking finding(s) below in Wave ${action.waveIndex} and verify that all tests pass. ${SETTLE_COMPLETELY} ${REPAIR_IT_ELSEWHERE}${extraCrossTaskFiles.length > 0 ? ` Cross-task shared-root-cause escape hatch enabled for reviewer-cited file(s): ${extraCrossTaskFiles.join(", ")}.` : ""}\n${waveBlocking.map((b, i) => `${i + 1}. [${b.id}] ${b.description}${b.evidence ? ` (evidence: ${b.evidence})` : ""}`).join("\n")}${budgetWrapUpSuffix}`,
               timeoutMs: workerTimeoutMs,
               accessMode: "edit",
               rejectedApproaches: waveRejected.length > 0 ? waveRejected : undefined,
@@ -4528,7 +4534,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         cwd: rootDir,
         workerPreamblePath: preamble,
         pointers: [contextPath, ...scope.targetFiles],
-        objective: `Fix ALL ${action.blockingIssues.length} blocking review issue(s) (cycle ${action.cycle}/${maxFixCycles}) ${smallFix ? "with the smallest change that settles them" : "across EVERY matching file in src/, tests/, and scripts/ (not only the single example file cited in evidence)"}, preserve already-verified seams, run deslop, and verify all tests pass:\n${numberedIssues}${budgetWrapUpSuffix}`,
+        objective: `Fix ALL ${action.blockingIssues.length} blocking review issue(s) (cycle ${action.cycle}/${maxFixCycles}) ${smallFix ? "with the smallest change that settles them" : "across EVERY matching file in src/, tests/, and scripts/ (not only the single example file cited in evidence)"}, preserve already-verified seams, run deslop, and verify all tests pass. ${SETTLE_COMPLETELY}\n${numberedIssues}${budgetWrapUpSuffix}`,
         timeoutMs: workerTimeoutMs,
         preserveVerified: scope.preserveVerified.length > 0 ? scope.preserveVerified : undefined,
         rejectedApproaches: priorRejected.length > 0 ? priorRejected : undefined,

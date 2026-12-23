@@ -196,6 +196,7 @@
           "severity": { "type": "string", "enum": ["blocking", "warning", "judgment"] },
           "description": { "type": "string" },
           "evidence": { "type": "string" },
+          "found_in": { "type": "string", "description": "The wave whose reviewer found it, such as wave_1" },
           "status": { "type": "string", "enum": ["open", "fixed", "resolved", "waived"] }
         }
       }

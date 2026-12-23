@@ -57,6 +57,8 @@ export interface WorkerBrief {
   preserveVerified?: string[];
   /** Previously tried approaches that were rejected for this scope (prevents repeating dead ends) */
   rejectedApproaches?: Array<{ cycle: number; approach: string; rejection_reason: string }>;
+  /** What reviewers rejected in earlier tasks of this change, so that a later builder does not repeat it */
+  settledFindings?: string[];
   /** Opt-in container + egress-filtered worker sandbox configuration (default: host) */
   sandbox?: SandboxConfig;
   /** The most this call may cost. Tools that can stop themselves are told. */
