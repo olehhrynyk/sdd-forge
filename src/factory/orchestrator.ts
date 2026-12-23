@@ -51,13 +51,12 @@ import { withoutLocalPaths } from "./local-paths.ts";
 import { getFactoryPreset } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
 import { recordIncident, recordRunProblems } from "./incidents.ts";
-import { agentProblem, knownStage, notInstalled, type ProblemCode, scopeProblem, type Stage } from "./problems.ts";
+import { agentProblem, knownStage, needsChange, notInstalled, type ProblemCode, scopeProblem, type Stage } from "./problems.ts";
 import {
   appendFactoryRunLog,
   archiveResolvedIssues,
   buildApprovalPackage,
   captureFileFingerprints,
-  checkIfChanged,
   classifyDiffUndoTier,
   classifyFailureLayer,
   computeDefectSignature,
@@ -70,6 +69,7 @@ import {
   evaluateRunBudget,
   extractTargetAndPreservedScope,
   filterEvidenceOnlyDoubtIssues,
+  forgetRunFingerprint,
   isSandboxNetworkError,
   listChangedFilesAgainstBase,
   makeActionId,
@@ -77,6 +77,7 @@ import {
   resolveEffectiveAutonomyRung,
   resolveEffectiveTokenBudgetLimit,
   saveRunFingerprint,
+  skipUnchangedRun,
 } from "./reliability.ts";
 import {
   auditWorktreeDiffScope,
@@ -101,12 +102,12 @@ import {
   cleanupTaskWorktree,
   createTaskWorktree,
   currentBranch,
+  initiativeBranch,
   isGitRepoWithCommit,
   mergeTaskWorktree,
   prepareWorktree,
   projectOnBranch,
   releaseInitiativeWorktree,
-  slugifyBranchPart,
   syncInitiativeStateToRoot,
   type InitiativeWorktree,
 } from "./worktree.ts";
@@ -306,7 +307,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   // A run that opens a branch would switch the folder it runs in, under everyone else who works there
   const provider = options.vcsAdapter?.id ?? options.vcsProvider ?? preProj?.config.factory?.vcs?.provider ?? "disabled";
   const opensBranch = provider !== "disabled" && (options.autonomyRung ?? preProj?.config.factory?.autonomy_rung) !== "investigate";
-  const ownBranch = `${preProj?.config.factory?.vcs?.branch_prefix ?? "sdd/"}${slugifyBranchPart(preProj?.context.initiative.id ?? "")}`;
+  const ownBranch = initiativeBranch(preProj?.config, preProj?.context.initiative.id ?? "");
   const wantInitWorktree =
     !options.dryRun &&
     (Boolean(options.initiativeId) || (opensBranch && currentBranch(callerRoot) !== ownBranch)) &&
@@ -320,6 +321,17 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   let result!: FactoryRunResult;
   let setupProblem: string | null = null;
   const runId = options.initiativeId ? `factory-${options.initiativeId}-${Date.now()}` : `factory-${Date.now()}`;
+
+  // Before anything is set up: a folder, a slot, an agent
+  if (options.ifChanged && !options.dryRun && preProj) {
+    const driver = options.driverId ?? preProj.config.factory?.driver ?? "mock";
+    const rung = options.autonomyRung ?? preProj.config.factory?.autonomy_rung;
+    const skipped = skipUnchangedRun(callerRoot, preProj, { runId, initiativeId: options.initiativeId, driver, rung });
+    if (skipped) {
+      options.onEvent?.(skipped.message);
+      return { runId, status: "NO_CHANGE", driver, ...(skipped.stopped ? { blockedReason: skipped.message } : {}), fixCyclesUsed: 0, stepsExecuted: 0, timeline: [] };
+    }
+  }
 
   const blockedBeforeStart = (blockedReason: string): FactoryRunResult => ({
     runId,
@@ -437,11 +449,9 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
         options.initiativeId ??
         loadProject(rootDir, options.initiativeId ? { initiativeId: options.initiativeId } : undefined).context.initiative.id;
       const note =
-        result.status === "NO_CHANGE"
-          ? "fingerprint unchanged"
-          : result.status === "PAUSED_AT_GATE" && result.pausedGate
-            ? `paused at ${result.pausedGate.gateId}`
-            : result.blockedReason ?? `completed ${result.stepsExecuted} step(s)`;
+        result.status === "PAUSED_AT_GATE" && result.pausedGate
+          ? `paused at ${result.pausedGate.gateId}`
+          : result.blockedReason ?? `completed ${result.stepsExecuted} step(s)`;
       appendFactoryRunLog(rootDir, {
         runId: result.runId,
         initiativeId: initId,
@@ -456,10 +466,10 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
         note,
       });
       recordRunProblems(rootDir, { initiativeId: initId, result, classify: classifyFailureLayer });
-      // The run kept one for its own folder; `--if-changed` looks here
-      if (initWt?.isolated && (result.status === "DONE" || result.status === "PAUSED_AT_GATE")) {
+      // What `--if-changed` compares with. A stop that can pass by itself leaves none, so the next run tries again
+      if (result.status === "DONE" || result.status === "PAUSED_AT_GATE" || needsChange(result.problem)) {
         saveRunFingerprint(rootDir, computeWorkspaceChangeFingerprint(rootDir, loadProject(rootDir, loadOpts)), options.initiativeId);
-      }
+      } else forgetRunFingerprint(rootDir, options.initiativeId);
     } catch {
       // Never fail a completed Factory run because of auxiliary run-log I/O
     }
@@ -712,25 +722,6 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const rungInfo = requestedRung ? resolveEffectiveAutonomyRung(rootDir, initialProject, requestedRung, callerRootDir) : undefined;
   if (rungInfo?.steppedDownReason) {
     options.onEvent?.(`[RUNG] ${rungInfo.steppedDownReason}`);
-  }
-
-  // Pre-flight $0.00 change check for scheduled/Kestra/CI runs: exit immediately if nothing changed since last run
-  if (options.ifChanged && !options.dryRun) {
-    const changeCheck = checkIfChanged(rootDir, initialProject, initiativeId);
-    if (!changeCheck.changed) {
-      options.onEvent?.(
-        `[NO_CHANGE] Workspace fingerprint unchanged (${changeCheck.currentSha}) — skipped LLM execution ($0.00).`,
-      );
-      return {
-        runId,
-        status: "NO_CHANGE",
-        driver: driverId,
-        autonomyRung: rungInfo,
-        fixCyclesUsed: 0,
-        stepsExecuted: 0,
-        timeline: [],
-      };
-    }
   }
 
   // IMP-017: Opt-in zero-cost driver binary/flag & MCP preflight before Stage 0
@@ -1550,7 +1541,6 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
           vcs.commitStage({ rootDir, pr: activePr, stage: "done", message: `persist final state after merging ${activePr.id}` });
         }
-        saveRunFingerprint(rootDir, computeWorkspaceChangeFingerprint(rootDir, loadProject(rootDir, loadOpts)), initiativeId);
       }
       return {
         runId,
@@ -1690,7 +1680,6 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             // Non-blocking trust ledger write
           }
         }
-        saveRunFingerprint(rootDir, computeWorkspaceChangeFingerprint(rootDir, loadProject(rootDir, loadOpts)), initiativeId);
       }
       return {
         runId,

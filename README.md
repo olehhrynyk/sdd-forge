@@ -155,7 +155,7 @@ bun run ui                # Read-only loopback live Factory Dashboard & Agensh-s
 bun run qa detect         # Standalone repo-agnostic Black-Box QA (`qa detect`, `qa run`, `qa mcp`) across UI, API, Data (`sqlite|postgres|mysql|duckdb|mcp`), Semantic layers (`dbt/Cube/Cortex/model.bim`), and AI products; also shipped as drop-in `skills/standalone/black-box-qa/` (`qa:bundle`, `qa:bundle:check`)
 bun run factory run -- --driver claude-cli --rung draft --yes  # Run Factory (drivers: mock | claude-cli | codex-cli | antigravity-cli | openhands; rungs: investigate | draft | autopilot | full-autopilot; --model picks models; add --if-changed for $0.00 no-op short-circuit)
 bun run factory resume -- --approve <gate_id> --actor "<name>" # Resume Factory after reviewing the 4-box Approval Evidence Package
-bun run factory inbox     # Multi-product morning approval & blocker digest across data-products/** & sharded initiatives
+bun run factory inbox     # Multi-product morning approval & blocker digest across data-products/** & sharded initiatives (`-- --quiet`: only what waits for a person)
 bun run factory fuzz      # 8-probe adversarial Data Product fuzz suite + REGRESSION vs PRE_EXISTING triage (--update-baseline | --strict)
 bun run factory garden    # Structural code-gardening health audit (0-100 score; pass `-- --emit-plan` for reviewable draft tasks)
 bun run factory retro     # Operational retro: Harness/Loop/Graph layer attribution, re-read/cache token audit, schedule health (`-- --emit-constraints` for Stage 7 YAML proposals)

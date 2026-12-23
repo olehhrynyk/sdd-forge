@@ -557,14 +557,15 @@ export function evaluateRunFriction(
         const idxInitiative = headerCols.indexOf("initiative") >= 0 ? headerCols.indexOf("initiative") : 2;
         const idxStatus = headerCols.indexOf("status") >= 0 ? headerCols.indexOf("status") : 3;
         const idxFixCycles = headerCols.indexOf("fix_cycles") >= 0 ? headerCols.indexOf("fix_cycles") : 7;
-        const dataLines = rawLines.slice(1);
+        // Skipped runs say nothing about how the last one went
+        const dataLines = rawLines.slice(1).filter((line) => line.split("\t")[idxStatus] !== "NO_CHANGE");
         const initiativeId = project.context.initiative.id;
         // Prefer latest row for the active initiative; fall back to most recent row
         const matchingRows = initiativeId
           ? dataLines.filter((line) => line.split("\t")[idxInitiative] === initiativeId)
           : [];
         const selectedLine = matchingRows.length > 0 ? matchingRows[matchingRows.length - 1] : dataLines[dataLines.length - 1];
-        const cols = selectedLine.split("\t");
+        const cols = (selectedLine ?? "").split("\t");
         if (cols[idxStatus]) status = cols[idxStatus];
         if (cols[idxFixCycles] !== undefined && cols[idxFixCycles] !== "") {
           const parsedFixCycles = Number(cols[idxFixCycles]);

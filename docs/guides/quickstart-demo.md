@@ -286,11 +286,11 @@ Open `data-products/commerce/customer-orders/` in Claude Code or Codex and invok
 # and park cleanly ONCE right before irreversible promote/merge:
 bun run factory run -- --driver claude-cli --preset demo --rung draft --review-phases --reviewer-driver codex-cli --yes
 
-# Scheduled/CI-safe run: exits NO_CHANGE at $0.00 in <20ms if nothing changed since last run:
+# Scheduled run: exits NO_CHANGE at $0.00 if nothing changed since the last run, also when that one got stuck:
 bun run factory run -- --driver claude-cli --rung draft --if-changed --yes
 
 # Single-screen morning digest across ALL data-products/** & sharded initiatives:
-bun run factory inbox
+bun run factory inbox             # -- --quiet: only what waits for a person, for a scheduled message
 
 # 8-probe adversarial Data Product fuzz suite + REGRESSION vs PRE_EXISTING triage:
 bun run factory fuzz
