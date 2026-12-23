@@ -11,6 +11,13 @@ interface CommandFlags {
   toggle: string[];
 }
 
+/**
+ * Switches of `sdd goal`. Some lift a protection, so their value is read exactly: `--allow-pin-update=false` is off, and
+ * anything but true or false is an error instead of on.
+ */
+const GOAL_SWITCHES = ["json", "allow-same-vendor-review", "no-proof-cache", "architect", "ack-baseline-pass", "allow-pin-update"] as const;
+export type GoalSwitch = (typeof GOAL_SWITCHES)[number];
+
 const COMMAND_FLAGS: Record<string, CommandFlags> = {
   onboard: {
     value: [
@@ -55,7 +62,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
       "gate", "actor", "note", "command", "pin", "reporter-kind", "reporter-out", "test-ids",
       "delivery", "provider", "remote", "group", "allow-manifests",
     ],
-    toggle: ["json", "allow-same-vendor-review", "no-proof-cache", "architect", "ack-baseline-pass", "allow-pin-update"],
+    toggle: [...GOAL_SWITCHES],
   },
   // `mapping`, `out` and `cut-off` are those of `reconcile compare`. src/reconcile/command.ts reads them.
   reconcile: { value: ["contract", "db", "initiative", "root", "mapping", "out", "cut-off"], toggle: ["schemas", "json", "no-audit"] },
@@ -144,11 +151,38 @@ function parseGoalFlags(flags: Record<string, string | boolean>): { values: Goal
   };
 }
 
+function parseGoalSwitches(flags: Record<string, string | boolean>): { values: Record<GoalSwitch, boolean>; problems: string[] } {
+  const problems: string[] = [];
+  const values = Object.fromEntries(
+    GOAL_SWITCHES.map((name) => {
+      const raw = flags[name] ?? false;
+      if (typeof raw === "string" && raw !== "true" && raw !== "false") problems.push(`Invalid --${name} '${raw}'. Expected: --${name}, --${name}=true or --${name}=false.`);
+      return [name, raw === true || raw === "true"];
+    }),
+  ) as Record<GoalSwitch, boolean>;
+  // It takes file names, but it reads like a switch
+  const manifests = flags["allow-manifests"];
+  if (typeof manifests === "string" && /^(?:true|false)$/i.test(manifests.trim())) problems.push(`Invalid --allow-manifests '${manifests}'. Expected: file names, for example package.json,package-lock.json.`);
+  return { values, problems };
+}
+
+export function readGoalSwitches(flags: Record<string, string | boolean>): Record<GoalSwitch, boolean> {
+  const { values, problems } = parseGoalSwitches(flags);
+  if (problems.length > 0) throw new Error(problems.join("\n"));
+  return values;
+}
+
 export function readGoalFlags(flags: Record<string, string | boolean>): GoalFlagValues {
   const { values, problems } = parseGoalFlags(flags);
   if (problems.length > 0) throw new Error(problems.join("\n"));
   return values;
 }
+
+/**
+ * What `--flag=` means, for example when a script puts in an empty variable: the flag without a value. Not for a switch of
+ * `sdd goal`, where that would turn it on.
+ */
+export const readEmptyValue = (command: string, flag: string): string | true => (command === "goal" && GOAL_SWITCHES.some((name) => name === flag) ? "" : true);
 
 /** Returns one message per problem; empty when every flag is valid for `command`. */
 export function findFlagProblems(
@@ -169,5 +203,8 @@ export function findFlagProblems(
       problems.push(`Option '--${flag}' needs a value.`);
     }
   }
-  return command === "goal" ? [...problems, ...parseGoalFlags(flags).problems] : problems;
+  if (command !== "goal") return problems;
+  // `--allow-pin-update "$EMPTY"` leaves the switch without the value that was meant for it
+  if (positionals.includes("")) problems.push("An argument of 'goal' is empty.");
+  return [...problems, ...parseGoalFlags(flags).problems, ...parseGoalSwitches(flags).problems];
 }
