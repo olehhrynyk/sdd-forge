@@ -103,10 +103,12 @@ import type { FactoryRunResult, FactoryTimelineEntry, TokenUsage, WorkerBrief, W
 import { createVcsAdapter, stampVerificationAttestation, type VcsAdapter } from "./vcs/index.ts";
 import {
   acquireInitiativeWorktree,
+  captureWorktreeTreeSha,
   cleanupTaskWorktree,
   createTaskWorktree,
   currentBranch,
   isGitRepoWithCommit,
+  listWorktreeChangesFromBase,
   mergeTaskWorktree,
   prepareWorktree,
   projectOnBranch,
@@ -114,6 +116,7 @@ import {
   slugifyBranchPart,
   syncInitiativeStateToRoot,
   type InitiativeWorktree,
+  type TaskWorktree,
 } from "./worktree.ts";
 
 export interface RunFactoryOptions {
@@ -2925,15 +2928,20 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           message: `starting wave ${action.waveIndex} tasks [${batch.map((t) => t.id).join(", ")}]`,
         });
       }
-      const worktrees = batch.map((t) => createTaskWorktree(rootDir, runId, t.id, useWorktrees));
-      for (const problem of await Promise.all(worktrees.map((w) => (w.isolated ? prepareWorktree(rootDir, w.workDir) : null)))) {
-        if (problem) options.onEvent?.(`[ISOLATION] ${problem}`);
-      }
-      const sharedWaveBefore =
-        enforceDiffScope && worktrees.some((w) => !w.isolated) ? captureWorkspaceMutationSnapshot(rootDir) : null;
-
+      const worktrees: TaskWorktree[] = [];
+      const unmerged = new Set<TaskWorktree>();
       try {
-        const results = await Promise.all(
+        for (const task of batch) worktrees.push(createTaskWorktree(rootDir, runId, task.id, useWorktrees));
+        // All workers start from the same checkout. A filesystem baseline lets the existing guard
+        // scan committed content for secrets, protected files and test deletions even after HEAD moves.
+        const waveBefore = enforceDiffScope ? captureWorkspaceMutationSnapshot(worktrees[0].workDir) : undefined;
+        const prepared = await Promise.allSettled(worktrees.map((w) => w.isolated ? prepareWorktree(rootDir, w.workDir) : null));
+        for (const setup of prepared) {
+          if (setup.status === "rejected") throw setup.reason;
+          if (setup.value) options.onEvent?.(`[ISOLATION] ${setup.value}`);
+        }
+
+        const settled = await Promise.allSettled(
           batch.map(async (task, idx) => {
             const wt = worktrees[idx];
             // Deliver task-scoped REQ-* spec slice cleanly to both shared and isolated worktrees:
@@ -2983,9 +2991,15 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               settledFindings,
             };
             const res = await implDriver.dispatch(brief);
+            if (wt.isolated && res.ok) unmerged.add(wt);
             return { task, wt, res };
           }),
         );
+        // Propagate dispatch errors (including budget stops) only once siblings have stopped writing.
+        const results = settled.map((result) => {
+          if (result.status === "rejected") throw result.reason;
+          return result.value;
+        });
 
         const reloaded = loadProject(rootDir, loadOpts);
         reloaded.context.stage.current = "implementation";
@@ -3037,13 +3051,31 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         }
 
         for (const { task, wt, res } of results) {
-
+          const treeSha = wt.isolated ? captureWorktreeTreeSha(wt.workDir) : undefined;
           // IMP-011: Cross-driver mechanical diff-scope audit BEFORE merging isolated worktree into parent branch
-          if (enforceDiffScope) {
+          if (enforceDiffScope && (!wt.isolated || treeSha !== wt.baseTreeSha)) {
             const allowedForAudit = wt.isolated ? (task.output_paths ?? []) : sharedBatchAllowedPaths;
-            const scopeAudit = auditWorktreeDiffScope(wt.workDir, allowedForAudit, {
-              beforeSnapshot: wt.isolated ? undefined : (sharedWaveBefore ?? undefined),
-            });
+            const scopeAudit = auditWorktreeDiffScope(wt.workDir, allowedForAudit, { beforeSnapshot: waveBefore });
+            if (wt.isolated) {
+              // Git also sees paths outside the project, symlinks and mode changes. Only the
+              // base-to-candidate diff will merge, so discard ignored build output from the walk.
+              const changes = listWorktreeChangesFromBase(wt.workDir, wt.baseSha, treeSha);
+              const paths = new Set(changes.map((c) => c.path));
+              scopeAudit.violations = scopeAudit.violations.filter((v) => paths.has(v.path));
+              const scanned = new Set(scopeAudit.changedFiles.map((c) => c.path));
+              for (const change of changes) {
+                if (scanned.has(change.path)) continue;
+                if (change.path.startsWith("../") || (allowedForAudit.length > 0 && !matchesAllowedOutputPath(change.path, allowedForAudit))) {
+                  scopeAudit.violations.push({
+                    kind: "out_of_scope",
+                    path: change.path,
+                    detail: `Worker ${change.kind} '${change.path}' outside the task's allowed paths.`,
+                  });
+                }
+              }
+              scopeAudit.changedFiles = changes;
+              scopeAudit.ok = scopeAudit.violations.length === 0;
+            }
             const policyBlockers: Array<{ path: string; detail: string }> = [];
             if (scopeAudit.ok) {
               const changedRelPaths = scopeAudit.changedFiles.filter((c) => c.kind !== "deleted").map((c) => c.path);
@@ -3060,6 +3092,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               const prSizeCfg = reloaded.config.quality_checks?.pr_size;
               if (prSizeCfg && prSizeCfg.mode !== "off" && changedRelPaths.length > 0) {
                 const taskDiff = measureGitDiffBudget(wt.workDir, {
+                  baseRef: wt.isolated ? wt.baseSha : undefined,
                   exclude: prSizeCfg.exclude,
                   onlyPaths: wt.isolated ? undefined : changedRelPaths,
                 });
@@ -3089,6 +3122,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               }
             }
             if (!scopeAudit.ok || policyBlockers.length > 0) {
+              unmerged.delete(wt);
               const allViolations = [
                 ...scopeAudit.violations.map((v) => ({ path: v.path, detail: v.detail })),
                 ...policyBlockers,
@@ -3148,7 +3182,24 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           }
 
           // Merge isolated worktree sequentially into parent branch
-          const merged = mergeTaskWorktree(rootDir, wt);
+          const merged = mergeTaskWorktree(rootDir, wt, { expectedTreeSha: treeSha });
+          unmerged.delete(wt);
+          if (merged.emptyDiff) {
+            const problem = { code: "no-change", stage: "implementation" } as const;
+            const reason = `The implementer changed no files. It said: ${res.summary}`;
+            timeline.push({
+              timestamp: new Date().toISOString(), step, action: `WAVE_${action.waveIndex}_TASK`,
+              role: "implementer", model, taskId: task.id, worktree: wt.isolated ? wt.branchName : "shared",
+              verdict: "FAIL", problem, durationMs: res.durationMs, usage: res.usage, summary: reason,
+            });
+            persistContext(rootDir, reloaded.context, contextPath);
+            saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+            return {
+              runId, status: "BLOCKED", problem, driver: implDriverId, blockedReason: reason,
+              reconciliation: reconciliationSummary, fixCyclesUsed, stepsExecuted: step,
+              totalUsage: sumTokenUsages(timeline.map((t) => t.usage)), pullRequest: activePr ?? undefined, timeline,
+            };
+          }
           if (contextBoardEnabled) {
             const filesList = (task.output_paths ?? []).slice(0, 3).join(", ");
             const bodyText = `Wave ${action.waveIndex} ${task.id} (${task.title})${filesList ? ` [${filesList}]` : ""}: ${res.summary}`
@@ -3778,7 +3829,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         maybeRefreshGraph(`wave_${action.waveIndex}`);
       } finally {
         for (const wt of worktrees) {
-          cleanupTaskWorktree(rootDir, wt);
+          if (unmerged.has(wt)) options.onEvent?.(`[ISOLATION] Preserved unmerged task ${wt.taskId} in ${wt.workDir}.`);
+          else cleanupTaskWorktree(rootDir, wt);
         }
       }
       continue;
