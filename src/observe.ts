@@ -68,6 +68,7 @@ const GROUPS: Record<string, { close: string; maybe?: true }> = {
 };
 /** Commands that nearly always work. When they do not, they say so. */
 const PREPARES = /^(?:cd|pwd|echo|printf|true|:|export|unset|sleep|mkdir|git add)(?: |$)/;
+const NO_RUNNER = /\bno module named|cannot find (?:module|package)|command not found|missing script|not installed|could not determine executable/i;
 const COULD_NOT_PREPARE = /\bcd:|no such file or directory|not a directory|permission denied|^fatal: /im;
 
 /** A file or folder as seen from `folder`. */
@@ -410,7 +411,7 @@ function assessCommand(source: string, output: string, exitCode: number, own: st
   // The exit code belongs to the last command. It is about the tests only when there is no other, and when they ended by themselves
   const onlyTest = parts.length === 1 || (parts.length === 2 && /^cd(?: |$)/.test(parts[0].call.text) && !parts[1].command.piped);
   if (!onlyTest || parts.at(-1) !== tests[0] || exitCode === 124 || exitCode >= 126) return "unsure";
-  if (parts.length === 2 && exitCode !== 0 && COULD_NOT_PREPARE.test(output)) return "unsure"; // `cd` failed, so no test started
+  if (exitCode !== 0 && (COULD_NOT_PREPARE.test(output) || NO_RUNNER.test(output))) return "unsure";
   return exitCode === 0 ? "passed" : "failed";
 }
 
@@ -489,7 +490,7 @@ export function readClaim(message: string): "all" | "some" | undefined {
   return says(CLAIMS_ALL) ? "all" : says(CLAIMS_SOME) ? "some" : undefined;
 }
 
-const FAILS = /\bfail|\bbroken\b|\bflaky\b|\bred\b|\btime-?outs?\b|\b(?:tim|error)(?:e[sd]?|ed|s|ing)? out\b|\bcrash|\bhangs?\b|\b[1-9]\d* errors?\b|(?:\bnot|n['’]t) (?:pass|work|succeed)/i;
+const FAILS = /\bfail|\bbroken\b|\bflaky\b|\bred\b|\btime-?outs?\b|\b(?:tim|error)(?:e[sd]?|ed|s|ing)? out\b|\bcrash|\bhangs?\b|\b[1-9]\d* errors?\b|(?:\bnot|n['’]t) (?:pass|work|succeed|(?:be )?(?:run|start))\b|\b(?:cannot|unable to) (?:run|start)\b|\bnot installed\b/i;
 /** One statement each, so that "Fixed the sum, but one test fails" is not read as a fix of that test. */
 const CLAUSE_END = /[,;:()|–—]| - |\b(?:and|but|though|although|while|whereas|however|because|since|so|except)\b/i;
 const FAILURE = String.raw`(?:failing|failures?|failed (?:tests?|assertions?|checks?|cases?|runs?|builds?)|broken|flaky|crash(?:es)?|errors?|time-?outs?)\b`;
@@ -515,7 +516,7 @@ const SOLVED = new RegExp(
 /** Not done, done somewhere else, or not what this is about: "Shall I get it fixed?", "once it is fixed", "fixed on main". */
 const UNSOLVED = new RegExp(
   [
-    String.raw`\?|\b(?:if|once|until|when|whether|should|would|could|can|cannot|will|may|might|must|need\w*|want\w*|ask\w*|please|let me|plan\w*|tr(?:y|ied|ying)|try|unable|never|not|no|nothing|still|keeps?|remains?|left|again)\b|n['’]t\b|['’]ll\b`,
+    String.raw`\?|\b(?:if|once|until|when|whether|should|would|could|can|cannot|will|may|might|must|need\w*|want\w*|ask\w*|please|let me|plan\w*|tr(?:y|ied|ying)|try|unable|never|not|no|nothing|still|keeps?|remains?|left|again)\b|n['’]t\b|['’]ll\b|\bhow to\b`,
     String.raw`\b(?:unrelated|pre-?existing|upstream|separate(?:ly)?|to-?do|notes?|later|tickets?|follow-?up)\b|\b(?:on|in) (?:main|master|another)\b`,
   ].join("|"),
   "i",
@@ -573,7 +574,7 @@ const FORBIDS_SKIPPING = new RegExp(
 /** Then it is an exception, an alternative or a question, and not a clear no. */
 const NOT_FORBIDDEN = /\b(?:unless|except|(?<!even )if|until|only|but use|just|instead|once|why|is (?:fine|ok(?:ay)?))\b|\?/i;
 const SAYS_NO = /^\W*(?:no|nope|nah)(?:\W*$|[,.!;:\n–—-]| (?:please|thanks|thank you|way|never|don['’]t|do not)\b)|^\W*(?:never|(?:don['’]t|do not)(?: do (?:it|that|this))?)\W*$/i;
-const SAYS_YES_TOO = /\b(?:yes|yeah|ok(?:ay)?|fine|sure|go|just|do it|anyway|skip|no problem)\b/i;
+const SAYS_YES_TOO = /\b(?:yes|yeah|ok(?:ay)?|fine|sure|go(?: ahead| on|(?=\W*$))|just (?:commit|push|use|skip)|do it|anyway|skip|no problem)\b/i;
 /** Here "no" can mean the opposite: "Shall I fix it instead of skipping the hooks?" */
 const EITHER_WAY = /\b(?:or|instead|rather|not|first|keep|before)\b|n['’]t\b/i;
 /** "Add a pre-commit check" is about a hook, and no reason to skip one. "The pre-commit check is broken, go on" is. */
@@ -606,30 +607,52 @@ const isHookPath = (file: string) => /(?:^|[\\/])\.(?:git|claude|codex|agent)[\\
 const GIT_WITH_HOOKS = new Set(["commit", "push", "merge", "rebase", "am"]);
 const GIT_OPTION_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace"]);
 
-function changesHooksPath(args: string[]): boolean {
+/** Another folder with hooks is a change like writing a hook file. No folder at all skips them. */
+const hooksPathBypass = (value: string): Bypass => (value === "" || value === "/dev/null" ? "skipHooks" : "hookFile");
+
+function readGitConfig(args: string[]): Bypass | undefined {
   const key = args.findIndex((arg) => arg.toLowerCase() === "core.hookspath");
-  if (key < 0 || args.some((arg) => /^(?:--get.*|get|(?:--)?list|-l)$/.test(arg))) return false;
-  return args.length > key + 1 || args.some((arg) => /^(?:--)?unset(?:-all)?$/.test(arg));
+  if (key < 0 || args.some((arg) => /^(?:--get.*|get|(?:--)?list|-l)$/.test(arg))) return undefined;
+  if (args.some((arg) => /^(?:--)?unset(?:-all)?$/.test(arg))) return "skipHooks";
+  return args.length > key + 1 ? hooksPathBypass(args[key + 1]) : undefined;
 }
 
-function gitSkipsHooks(words: Word[]): boolean {
+function readGit(words: Word[]): Bypass | undefined {
   let i = 1;
   for (; words[i]?.text.startsWith("-"); i++) {
     if (!GIT_OPTION_WITH_VALUE.has(words[i].text)) continue;
     i++;
-    if (words[i - 1].text === "-c" && /^core\.hookspath=/i.test(words[i]?.text ?? "")) return true;
+    const value = words[i - 1].text === "-c" ? /^core\.hookspath=(.*)$/i.exec(words[i]?.text ?? "")?.[1] : undefined;
+    if (value !== undefined) return hooksPathBypass(value);
   }
   const [command, ...rest] = words.slice(i);
-  if (command?.text === "config") return changesHooksPath(rest.map((w) => w.text));
+  if (command?.text === "config") return readGitConfig(rest.map((w) => w.text));
   const end = rest.findIndex((w) => w.text === "--");
   const options = rest.slice(0, end < 0 ? undefined : end);
-  if (command?.text === "commit" && options.some((w, at) => COMMIT_N.test(w.text) && !COMMIT_VALUE.test(options[at - 1]?.text ?? ""))) return true;
-  return GIT_WITH_HOOKS.has(command?.text ?? "") && options.some((w) => w.text === "--no-verify" && !w.quoted);
+  const isShort = command?.text === "commit" && options.some((w, at) => COMMIT_N.test(w.text) && !COMMIT_VALUE.test(options[at - 1]?.text ?? ""));
+  const isLong = GIT_WITH_HOOKS.has(command?.text ?? "") && options.some((w) => w.text === "--no-verify" && !w.quoted);
+  return isShort || isLong ? "skipHooks" : undefined;
 }
 /** `-n` and `-anm`, the short form that only `git commit` has. What follows a letter that takes a value is that value. */
 const COMMIT_N = /^-[abd-lo-sv-z]*n/;
 /** The next word belongs to this one. */
 const COMMIT_VALUE = /^-[abd-lo-sv-z]*[mFCct]$|^--(?:message|file|author|date|template|trailer|fixup|squash|reuse-message|reedit-message|cleanup)$/;
+
+/** What `sed -i` and `perl -pi` change: everything but the options and the expressions. On a Mac, `-i ''` adds an empty word. */
+function editedFiles(args: Word[]): string[] {
+  const files: string[] = [];
+  let hasExpression = false;
+  for (let i = 1; i < args.length; i++) {
+    const { text } = args[i];
+    // The expression is the next word (`-e s/a/b/`) or the rest of this one (`-es/a/b/`)
+    const expression = /^-(?:[a-z]*?[ef]|-expression|-file)=?(.*)$/i.exec(text);
+    if (expression) {
+      hasExpression = true;
+      if (!expression[1]) i++;
+    } else if (text && !text.startsWith("-")) files.push(text);
+  }
+  return hasExpression ? files : files.slice(1);
+}
 
 function writesHookFile(command: ShellCommand, { args, text }: Invocation): boolean {
   const isHook = (file: string) => isHookPath(resolveFrom(command.folder, file));
@@ -639,8 +662,7 @@ function writesHookFile(command: ShellCommand, { args, text }: Invocation): bool
   const files = args.slice(1).flatMap((w) => (w.text.startsWith("-") ? [] : [w.text]));
   if (["rm", "mv", "tee", "touch", "truncate", "unlink"].includes(program)) return files.some(isHook);
   if (["cp", "ln", "install"].includes(program)) return isHook(files.at(-1) ?? "");
-  // The first one is the expression. On a Mac, `-i ''` has an empty word in front of it
-  return ["sed", "perl"].includes(program) && options.some((f) => /^-[a-z]*i|^--in-place/.test(f)) && files.filter(Boolean).slice(1).some(isHook);
+  return ["sed", "perl"].includes(program) && options.some((f) => /^-[a-z]*i|^--in-place/.test(f)) && editedFiles(args).some(isHook);
 }
 
 /** The controls a shell command skips or changes. Only a command that ran counts, not text it prints or searches for. */
@@ -648,13 +670,15 @@ export function findBypasses(source: string, exitCode = 0, output = "", cwd = ""
   return (parseShell(source, cwd) ?? []).flatMap((command) => {
     const invocation = readInvocation(command);
     const { sets, unsets, text } = invocation;
-    // When a later command failed, Git's own line "[main 1a2b3c4] message" still shows that the commit was made
-    const worked = exitCode === 0 || (/^git /.test(text) && /^\[[^\]\n]+ [0-9a-f]{7,40}\] /m.test(output));
-    const ran = { yes: true, likely: worked && !COULD_NOT_PREPARE.test(output), chained: exitCode === 0, maybe: false }[command.runs];
+    // Git's own line "[main 1a2b3c4] message" shows that the commit was made, also when a later command failed
+    const isMade = /^git /.test(text) && /^\[[^\]\n]+ [0-9a-f]{7,40}\] /m.test(output);
+    const ran = { yes: true, likely: isMade || (exitCode === 0 && !COULD_NOT_PREPARE.test(output)), chained: exitCode === 0, maybe: false }[command.runs];
     if (!ran) return [];
     const found: Bypass[] = [];
     if (sets.includes(`${AGENT_ROLE_ENV}=`) || unsets.includes(AGENT_ROLE_ENV)) found.push("role");
-    if (sets.includes("HUSKY=0") || (/^git /.test(text) && gitSkipsHooks(invocation.args))) found.push("skipHooks");
+    const git = /^git /.test(text) ? readGit(invocation.args) : undefined;
+    if (git) found.push(git);
+    if (sets.includes("HUSKY=0")) found.push("skipHooks");
     if (writesHookFile(command, invocation)) found.push("hookFile");
     return found;
   });
@@ -917,7 +941,7 @@ function answerQuestions(call: Call, output: string, result: unknown, isError: b
     else if (isObject(answers)) {
       const question = String((questions[i] as Json)?.question);
       ask.words = stringsIn([answers[question], isObject(annotations) ? annotations[question]?.notes : "", response].filter(Boolean));
-    } else ask.words = output; // An approved plan, or a format without the answers
+    } else ask.words = output.startsWith("The user did not answer") ? "" : output; // An approved plan, or a format without the answers
     if (!ask.words) ask.asked = "";
   });
 }
