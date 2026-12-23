@@ -1145,7 +1145,8 @@ ${(scored.pitch.doc_updates ?? []).map((d) => `- ${d}`).join("\n") || "- Update 
 const briefTitle = (content: string): string | undefined => (/^title:\s*"?(.+?)"?\s*$/m.exec(content) ?? /^#\s+(.+)$/m.exec(content))?.[1];
 
 /** Looks up each driver's model once. A driver passed in as an object (tests) never triggers a lookup. */
-async function pickModels(
+/** The model of each driver, said aloud before anything is paid. */
+export async function pickModels(
   settings: EvolveSettings,
   drivers: Array<{ id: FactoryDriverId; lookUp: boolean }>,
   onEvent?: (msg: string) => void,

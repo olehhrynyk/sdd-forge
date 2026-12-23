@@ -240,7 +240,7 @@ Usage:
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
   bun src/cli.ts factory problems [--days <n>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
-  bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--model <driver>=<model>,...] [--effort <level> | <driver>=<level>,...] [--timeout <seconds>] [--from <IMP-ID | run id>] [--apply] | models | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live --max-usd <N>] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-ID | run id> | apply <IMP-ID> [--continue] [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-ID> --reason "<why>"] [--root <dir>]
+  bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--model <driver>=<model>,...] [--effort <level> | <driver>=<level>,...] [--timeout <seconds>] [--from <IMP-ID | run id>] [--apply] | models | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live [--max-cost <usd>]] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-ID | run id> | apply <IMP-ID> [--continue] [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-ID> --reason "<why>"] [--root <dir>]
   bun src/cli.ts observe [scan [--path <file or folder>] | show <id> [--path <file or folder>] | label <id> <new|known|false> | stats]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
   bun src/cli.ts fix "<what to fix>" [file ...] [--id DATA-42] [--driver <id>] [--model <m>] [--base <branch>] [--no-run] [--yes] [--root <dir>]
@@ -2051,10 +2051,11 @@ async function main() {
     };
 
     const evolveMaxCost = (): number | undefined => {
-      if (flags["max-cost"] === undefined) return undefined;
-      const usd = Number(flags["max-cost"]);
-      if (flags["max-cost"] === true || !(usd > 0)) {
-        console.error(`Invalid --max-cost '${String(flags["max-cost"])}'. Expected positive USD number (e.g. 5.0).`);
+      const flag = flags["max-cost"] ?? flags["max-usd"]; // The older name, from `evolve ab`
+      if (flag === undefined) return undefined;
+      const usd = Number(flag);
+      if (flag === true || !(usd > 0)) {
+        console.error(`Invalid --max-cost '${String(flag)}'. Expected positive USD number (e.g. 5.0).`);
         process.exit(1);
       }
       return usd;
@@ -2246,11 +2247,10 @@ async function main() {
       const skillPath = positionals[2];
       if (!skillPath) {
         console.error(
-        commandHint("Usage: bun src/cli.ts evolve ab <skill-path> [--base HEAD] [--ablate] [--fixtures <path>] [--live --max-usd 2] [--driver <id>] [--judge-driver <id>] [--json]"),
+        commandHint("Usage: bun src/cli.ts evolve ab <skill-path> [--base HEAD] [--ablate] [--fixtures <path>] [--live [--max-cost <usd>]] [--driver <id>] [--judge-driver <id>] [--model <driver>=<model>,...] [--effort <level>] [--json]"),
       );
         process.exit(1);
       }
-      const maxUsdRaw = flags["max-usd"] ? Number(flags["max-usd"]) : undefined;
       const report = await runSkillAbEval({
         frameworkRoot: fwRoot,
         skillPath,
@@ -2258,7 +2258,10 @@ async function main() {
         ablate: Boolean(flags.ablate),
         fixturesPath: typeof flags.fixtures === "string" ? flags.fixtures : undefined,
         live: Boolean(flags.live),
-        maxUsd: maxUsdRaw && Number.isFinite(maxUsdRaw) ? maxUsdRaw : undefined,
+        maxUsd: evolveMaxCost(),
+        settings: evolveSettings(),
+        // With --json, the report is all that goes to stdout
+        onEvent: (m) => (flags.json ? console.error(m) : console.log(m)),
         driverId: typeof flags.driver === "string" ? (flags.driver as FactoryDriverId) : undefined,
         judgeDriverId: typeof flags["judge-driver"] === "string" ? (flags["judge-driver"] as FactoryDriverId) : undefined,
         useCache: !Boolean(flags["no-cache"]),
@@ -2285,7 +2288,7 @@ async function main() {
           }
         }
       }
-      if (report.verdict === "VETO_REGRESSION") {
+      if (report.verdict === "VETO_REGRESSION" || report.agentFailed) {
         process.exit(1);
       }
       return;

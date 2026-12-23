@@ -68,20 +68,17 @@ export const ENOUGH_INITIATIVES = 5;
 /** Nobody lets a loop go on forever. */
 const MOST_REPAIRS = 8;
 
-type Group = "author" | "build" | "repair" | "review" | "verify" | "evolve";
+type Group = "author" | "build" | "repair" | "review" | "verify" | "evolve" | "answer";
 
-const groupOf = ({ role, kind, source }: Pick<SpendRow, "role" | "kind" | "source">): Group =>
-  source === "evolve" || source === "self-improve"
-    ? "evolve"
-    : kind === "repair"
-      ? "repair"
-      : role === "verifier"
-        ? "verify"
-        : role === "implementer"
-          ? "build"
-          : kind === "review" || kind === "repeat-review"
-            ? "review"
-            : "author";
+function groupOf({ role, kind, source }: Pick<SpendRow, "role" | "kind" | "source">): Group {
+  // `evolve ab` asks for short answers, the arena for a look at the whole codebase
+  if (role === "evolve_worker" || role === "evolve_judge") return "answer";
+  if (source === "evolve" || source === "self-improve") return "evolve";
+  if (kind === "repair") return "repair";
+  if (role === "verifier") return "verify";
+  if (role === "implementer") return "build";
+  return kind === "review" || kind === "repeat-review" ? "review" : "author";
+}
 
 /** What the call would have cost on another model: the same tokens at its prices. */
 export function repriced(row: SpendRow, driver: string, model: string): number {
@@ -122,7 +119,7 @@ export function pricesOfSimilarCalls(
     sameRole.filter((r) => r.driver === call.driver),
     sameGroup.filter((r) => r.driver === call.driver),
     sameGroup,
-    ...(group === "evolve" ? [] : [measured.filter((r) => groupOf(r) !== "evolve")]),
+    ...(group === "evolve" ? [] : [measured.filter((r) => r.source !== "evolve" && r.source !== "self-improve")]),
   ];
   const enough = steps.findIndex((rows) => rows.length >= ENOUGH_CALLS);
   const chosen = enough >= 0 ? enough : steps.findIndex((rows) => rows.length > 0);

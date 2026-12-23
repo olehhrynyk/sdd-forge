@@ -193,7 +193,10 @@ To avoid overfitting on one-off accidents or bloating skills without measurable 
 
 3. **Paired Skill Regression & Ablation Runner (`evolve ab`, $0.00 offline / opt-in `--live`):**
    - Offline default verifies skill parsing, guardrail preservation, deterministic routing cases, and token-rent delta against `--base HEAD` (or absent skill via `--ablate`).
-   - Opt-in `--live` runs up to 3 frozen fixtures (`evals/ab-fixtures/<skill>.json`) with metadata blinding (preserving task text verbatim), deterministic assertions, and cross-family `AB`/`BA` order-swapped judging (position flips = `INCONCLUSIVE`, budget-capped via `--max-usd`, cached under `.sdd/cache/ab/`). Advisory only — never auto-adopts or deletes skills.
+   - Opt-in `--live` lets real agents do up to 3 tasks (`evals/ab-fixtures/<skill>.json`), once with each version of the skill. Fixed phrases check the answers first, then a judge from another vendor compares them twice, with each answer first once. If its verdict changes with the order, it counts as `INCONCLUSIVE`. Advisory only — never auto-adopts or deletes skills.
+     - **The comparison is blind.** Agents answer in an empty folder without write access. In the repository they would find the installed skill, whichever version they were given.
+     - **It costs money:** about $1.50 for 3 tasks with the default models. The estimate, the limit (`--max-cost`) and the records are the same as for the [other `evolve` commands](costs-and-limits.md#evolve), and so are `--model`, `--effort` and `--timeout`.
+     - **Finished tasks are kept** in `.sdd/cache/ab/` and not paid for again. An agent that fails, for example without a login, ends the run with exit code 1 and never counts against the skill.
    ```bash
    # Free offline regression check ($0.00)
    bun run evolve -- ab skills/core/sdd-review/SKILL.md
@@ -201,8 +204,11 @@ To avoid overfitting on one-off accidents or bloating skills without measurable 
    # Free offline ablation check ($0.00)
    bun run evolve -- ab skills/core/sdd-review/SKILL.md --ablate
 
-   # Opt-in live cross-family paired check (capped at $2.00)
-   bun run evolve -- ab skills/core/sdd-review/SKILL.md --live --max-usd 2 --driver claude-cli --judge-driver codex-cli
+   # With real agents, after you have changed the skill: your version against the last commit
+   bun run evolve -- ab skills/core/sdd-review/SKILL.md --live --max-cost 2
+
+   # The same for a few cents, for a first impression
+   bun run evolve -- ab skills/core/sdd-review/SKILL.md --live --judge-driver claude-cli --model claude-cli=latest:haiku --effort low
    ```
 
 ---
