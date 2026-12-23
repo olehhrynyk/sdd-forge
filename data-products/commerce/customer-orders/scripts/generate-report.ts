@@ -349,14 +349,17 @@ if (odpsValidation) {
     odpsValidation.contracts.length > 0 && problems(/contractId|No contract has the id/).length === 0,
     `${odpsValidation.outputPorts.length} output port(s) link to ${odpsValidation.contracts.length} contract(s)`,
   );
-  const contract = odpsValidation.odcsResult;
+  const contract = odpsValidation.contracts[0];
+  // The errors of the product and its contracts come in one list, and each one names its file.
+  const contractFile = contract && path.relative(path.dirname(ODPS_PATH), contract.filePath);
+  const contractErrors = contractFile ? odpsValidation.errors.filter((e) => e.includes(contractFile)) : ["No linked data contract"];
   addCheck(
     "ODPS & ODCS",
     "odcs_data_contract",
-    Boolean(contract?.ok),
-    contract?.ok
+    contractErrors.length === 0,
+    contract && contractErrors.length === 0
       ? `contract='${contract.id}' (ODCS ${contract.apiVersion}), ${contract.tables.length} table(s), ${contract.columns.length} columns`
-      : contract?.errors.join("; ") ?? "No linked data contract",
+      : contractErrors.join("; "),
   );
   const exposed = problems(/cannot expose/);
   addCheck(
