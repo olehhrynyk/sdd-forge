@@ -28,7 +28,7 @@ export const PROBLEMS = {
   "rejected-by-person": "A person rejected an approval.",
   "merge-undone": "A merged change was undone with git revert.",
   "bug-after-merge": "A person reported that a merged change was wrong.",
-  "run-killed": "The program ended in the middle of a run: killed, or the computer was turned off.",
+  "run-interrupted": "The program ended in the middle of a run: Ctrl+C, killed, or the computer was turned off.",
   "sdd-crashed": "A mistake in SDD Forge itself.",
   other: "Something else.",
 } as const;

@@ -1,12 +1,13 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { noteCommandError, noteRunError, noticeAftermath } from "../src/factory/aftermath.ts";
+import { commitsOf, noteCommandError, noteRunError, noticeAftermath } from "../src/factory/aftermath.ts";
 import { evaluateIncidentRecurrence, readIncidents } from "../src/factory/incidents.ts";
-import { forgetRun, LiveRunTracker, readLiveRuns } from "../src/factory/live-state.ts";
+import { LiveRunTracker, readLiveRuns } from "../src/factory/live-state.ts";
 import { runFactory } from "../src/factory/orchestrator.ts";
 import { type ProblemCode, RunError } from "../src/factory/problems.ts";
+import { cancelSupervisedFactoryRun, startSupervisedFactoryRun } from "../src/factory/run-supervisor.ts";
 import { persistContext } from "../src/factory/state-machine.ts";
 import { evaluateTrustCalibration, readTrustOutcomes, recordTrustOutcome } from "../src/factory/trust-ledger.ts";
 import type { WorkerBrief, WorkerResult } from "../src/factory/types.ts";
@@ -32,7 +33,7 @@ const PROJECT = { config: { project: { id: "shop" } } } as never;
 
 describe("A merge that is undone later", () => {
   /** A repository with two finished changes. The second one is recorded as merged by the Factory. */
-  function repo(how: "merge" | "squash" = "merge") {
+  function repo(how: "merge" | "squash" | "ff-only" = "merge") {
     const dir = tempDir();
     const commit = (file: string, text: string, message: string) => {
       fs.writeFileSync(path.join(dir, file), text);
@@ -43,17 +44,20 @@ describe("A merge that is undone later", () => {
     git(dir, "init", "-q", "-b", "main");
     commit("a.ts", "1\n", "start");
     const byHand = commit("b.ts", "1\n", "by hand");
+    const base_sha = byHand;
     git(dir, "switch", "-qc", "sdd/shop-7");
     const part = commit("a.ts", "2\n", "sdd(shop-7): total");
-    commit("c.ts", "1\n", "sdd(shop-7): records");
+    const head_sha = commit("c.ts", "1\n", "sdd(shop-7): records");
+    const commits = commitsOf(dir, { verification_attestation: { base_sha, head_sha } as never });
     git(dir, "switch", "-q", "main");
     if (how === "merge") git(dir, "merge", "-q", "--no-ff", "-m", "Merge PR-1", "sdd/shop-7");
+    else if (how === "ff-only") git(dir, "merge", "-q", "--ff-only", "sdd/shop-7");
     else {
       git(dir, "merge", "-q", "--squash", "sdd/shop-7");
       git(dir, "commit", "-qm", "SHOP-7 (squashed)");
     }
     const merge = git(dir, "rev-parse", "--short", "HEAD");
-    recordTrustOutcome(dir, { initiative_id: "shop-7", pr_id: "PR-1", branch: "sdd/shop-7", commit_sha: merge, base_branch: "main", undo_tier: "CLEANUP_UNDO", outcome: "merged" });
+    recordTrustOutcome(dir, { initiative_id: "shop-7", pr_id: "PR-1", branch: "sdd/shop-7", commit_sha: merge, base_branch: "main", commits, undo_tier: "CLEANUP_UNDO", outcome: "merged" });
     return { dir, merge, part, byHand, commit };
   }
   const outcomes = (dir: string) => readTrustOutcomes(dir).map((o) => o.outcome);
@@ -93,28 +97,132 @@ describe("A merge that is undone later", () => {
     expect(outcomes(server.dir)).toEqual(["merged", "reverted"]);
   });
 
-  test("is not taken for one when something else was undone, when it came back, or on another branch", () => {
+  test("is found when a fast-forward merge brought several commits, and on the remote the project uses", () => {
+    const forward = repo("ff-only");
+    git(forward.dir, "revert", "--no-edit", forward.part);
+    noticeAftermath(forward.dir, PROJECT);
+    expect(outcomes(forward.dir)).toEqual(["merged", "reverted"]);
+
+    const server = repo();
+    const clone = path.join(tempDir(), "clone");
+    git(server.dir, "clone", "-q", server.dir, clone);
+    git(clone, "revert", "--no-edit", "-m", "1", server.merge);
+    git(server.dir, "remote", "add", "upstream", clone);
+    git(server.dir, "fetch", "-q", "upstream");
+    noticeAftermath(server.dir, PROJECT); // "origin" would be somebody else's fork
+    expect(outcomes(server.dir)).toEqual(["merged"]);
+    noticeAftermath(server.dir, { config: { factory: { vcs: { remote: "upstream" } } } } as never);
+    expect(outcomes(server.dir)).toEqual(["merged", "reverted"]);
+  });
+
+  test("is not taken for one when something else was undone, on another branch, or in a text about it", () => {
     const other = repo();
     git(other.dir, "revert", "--no-edit", other.byHand);
     noticeAftermath(other.dir, PROJECT);
     expect(outcomes(other.dir)).toEqual(["merged"]);
 
-    const back = repo();
-    git(back.dir, "revert", "--no-edit", "-m", "1", back.merge);
-    git(back.dir, "revert", "--no-edit", "HEAD");
-    noticeAftermath(back.dir, PROJECT);
-    expect(outcomes(back.dir)).toEqual(["merged"]);
+    const text = repo();
+    const full = git(text.dir, "rev-parse", text.merge);
+    text.commit("README.md", "x\n", `docs: how we undo things\n\nThis reverts commit ${full} only on staging.\n> This reverts commit ${full}.`);
+    noticeAftermath(text.dir, PROJECT);
+    expect(outcomes(text.dir)).toEqual(["merged"]);
 
     const branch = repo();
     git(branch.dir, "switch", "-qc", "try-without");
     git(branch.dir, "revert", "--no-edit", "-m", "1", branch.merge);
     noticeAftermath(branch.dir, PROJECT);
     expect(outcomes(branch.dir)).toEqual(["merged"]);
+    // A merge into that other branch is recorded too. The first one still stands on its own
+    recordTrustOutcome(branch.dir, { initiative_id: "shop-8", pr_id: "PR-2", commit_sha: "1234567", base_branch: "try-without", outcome: "merged" });
+    noticeAftermath(branch.dir, PROJECT);
+    expect(outcomes(branch.dir)).toEqual(["merged", "merged"]);
     // Records from before they named the base branch
     const ledger = path.join(branch.dir, ".sdd/audit/trust-outcomes.jsonl");
-    fs.writeFileSync(ledger, fs.readFileSync(ledger, "utf8").replace(',"base_branch":"main"', ""));
+    fs.writeFileSync(ledger, fs.readFileSync(ledger, "utf8").split("\n")[0].replace(',"base_branch":"main"', ""));
     noticeAftermath(branch.dir, PROJECT);
     expect(outcomes(branch.dir)).toEqual(["merged"]);
+  });
+
+  test("is not taken for one when the change stayed: `git revert -m 2` removes the other side", () => {
+    const { dir, commit } = repo();
+    git(dir, "switch", "-qc", "sdd/shop-9");
+    commit("d.ts", "1\n", "sdd(shop-9): d");
+    git(dir, "switch", "-q", "main");
+    commit("e.ts", "1\n", "meanwhile");
+    git(dir, "merge", "-q", "--no-ff", "-m", "Merge PR-9", "sdd/shop-9");
+    const merge = git(dir, "rev-parse", "--short", "HEAD");
+    recordTrustOutcome(dir, { initiative_id: "shop-9", pr_id: "PR-9", commit_sha: merge, base_branch: "main", outcome: "merged" });
+    git(dir, "revert", "--no-edit", "-m", "2", merge);
+    noticeAftermath(dir, PROJECT);
+    expect(outcomes(dir)).toEqual(["merged", "merged"]);
+  });
+
+  test("follows what happens next: brought back, undone again", () => {
+    const { dir, merge } = repo();
+    const next = (...args: string[]) => {
+      git(dir, "revert", "--no-edit", ...args);
+      noticeAftermath(dir, PROJECT);
+      noticeAftermath(dir, PROJECT);
+      return [outcomes(dir).slice(1).join(), evaluateTrustCalibration(dir).shouldDemote];
+    };
+    expect(next("-m", "1", merge)).toEqual(["reverted", true]);
+    expect(next("HEAD")).toEqual(["reverted,restored", false]);
+    expect(next("HEAD")).toEqual(["reverted,restored,reverted", true]);
+    expect(codes(dir)).toEqual(["merge-undone@-", "merge-undone@-"]);
+
+    // The same when nobody looked in between
+    const late = repo();
+    git(late.dir, "revert", "--no-edit", "-m", "1", late.merge);
+    git(late.dir, "revert", "--no-edit", "HEAD");
+    noticeAftermath(late.dir, PROJECT);
+    expect(outcomes(late.dir)).toEqual(["merged"]);
+    git(late.dir, "revert", "--no-edit", "HEAD");
+    noticeAftermath(late.dir, PROJECT);
+    expect(outcomes(late.dir)).toEqual(["merged", "reverted"]);
+  });
+
+  test("a merge that was recorded twice is undone once", () => {
+    const { dir, merge } = repo();
+    recordTrustOutcome(dir, { initiative_id: "shop-7", pr_id: "PR-1", commit_sha: merge, outcome: "merged" });
+    git(dir, "revert", "--no-edit", "-m", "1", merge);
+    noticeAftermath(dir, PROJECT);
+    expect(outcomes(dir)).toEqual(["merged", "merged", "reverted"]);
+    expect(codes(dir)).toHaveLength(1);
+  });
+
+  test("is found the next time when it could not be recorded", () => {
+    const { dir, merge } = repo();
+    git(dir, "revert", "--no-edit", "-m", "1", merge);
+    const incidents = path.join(dir, ".sdd/audit/incidents.jsonl");
+    fs.mkdirSync(incidents); // Nothing can be written there
+    noticeAftermath(dir, PROJECT);
+    expect(outcomes(dir)).toEqual(["merged"]);
+    fs.rmdirSync(incidents);
+    noticeAftermath(dir, PROJECT);
+    expect(outcomes(dir)).toEqual(["merged", "reverted"]);
+    expect(codes(dir)).toEqual(["merge-undone@-"]);
+  });
+
+  test("costs a few Git calls with hundreds of merges, and only two when nothing changed", () => {
+    const { dir, byHand } = repo();
+    for (let i = 0; i < 300; i++) recordTrustOutcome(dir, { initiative_id: `i-${i}`, pr_id: `PR-${i + 2}`, commit_sha: (0x1000000 + i).toString(16), base_branch: "main", outcome: "merged" });
+    git(dir, "revert", "--no-edit", byHand);
+    const calls = () => {
+      const run = Bun.spawnSync;
+      let count = 0;
+      const spy = spyOn(Bun, "spawnSync").mockImplementation(((...args: Parameters<typeof Bun.spawnSync>) => {
+        if ((args[0] as unknown as string[]).includes("--git-common-dir") === false) count++;
+        return run(...args);
+      }) as typeof Bun.spawnSync);
+      try {
+        noticeAftermath(dir, PROJECT);
+      } finally {
+        spy.mockRestore();
+      }
+      return count;
+    };
+    expect(calls()).toBeLessThanOrEqual(4);
+    expect(calls()).toBe(2);
   });
 
   test("one a person reported is not reported again, and without Git nothing happens", () => {
@@ -124,6 +232,10 @@ describe("A merge that is undone later", () => {
     noticeAftermath(dir, PROJECT);
     expect(outcomes(dir)).toEqual(["merged", "reverted"]);
     expect(codes(dir)).toEqual(["merge-undone@-"]);
+    // Brought back, but the person had a reason
+    git(dir, "revert", "--no-edit", "HEAD");
+    noticeAftermath(dir, PROJECT);
+    expect(outcomes(dir)).toEqual(["merged", "reverted"]);
 
     const plain = tempDir();
     recordTrustOutcome(plain, { initiative_id: "a", commit_sha: "1234567", outcome: "merged" });
@@ -149,8 +261,8 @@ const run = (dir: string, answer: (brief: WorkerBrief) => Partial<WorkerResult>)
   runFactory({ rootDir: dir, driverId: "mock", driver: { id: "mock", dispatch: async (brief) => ({ ok: true, summary: "ok", durationMs: 1, ...answer(brief) }) }, enforceStageGatekeepers: false, maxSteps: 8 });
 
 describe("A run whose process ends in the middle", () => {
-  /** Starts a run in a process of its own, sends the signal while a reviewer works, and returns how it ended. */
-  async function interrupted(dir: string, signal: "SIGKILL" | "SIGINT") {
+  /** Starts a run in a process of its own and returns when a reviewer works. */
+  async function started(dir: string) {
     const code = `
       const { runFactory } = await import(${JSON.stringify(path.join(REPO_ROOT, "src/factory/orchestrator.ts"))});
       await runFactory({ rootDir: ${JSON.stringify(dir)}, driverId: "mock", enforceStageGatekeepers: false, maxSteps: 8, driver: { id: "mock", dispatch: async (b) => {
@@ -160,50 +272,89 @@ describe("A run whose process ends in the middle", () => {
     const proc = Bun.spawn([process.execPath, "-e", code], { stdout: "pipe", stderr: "inherit" });
     const reader = proc.stdout.getReader();
     for (let text = ""; !text.includes("working"); ) text += new TextDecoder().decode((await reader.read()).value);
-    proc.kill(signal);
-    await proc.exited;
-    return proc.signalCode;
+    return proc;
   }
-  const id = (dir: string) => loadProject(dir);
 
-  test("is recorded once, with the stage it was in", async () => {
+  test("is recorded once, with the stage it was in, and a signal ends it as always", async () => {
+    for (const signal of ["SIGKILL", "SIGINT"] as const) {
+      const dir = project();
+      const proc = await started(dir);
+      noticeAftermath(dir, PROJECT); // Still working
+      proc.kill(signal);
+      await proc.exited;
+      expect(proc.signalCode).toBe(signal);
+      expect(codes(dir)).toEqual([]);
+      noticeAftermath(dir, PROJECT);
+      noticeAftermath(dir, PROJECT);
+      expect(codes(dir)).toEqual(["run-interrupted@validation"]);
+      expect(readLiveRuns(dir, { includeStale: true })).toEqual([]);
+    }
+  }, 60_000);
+
+  test("is no problem when a person cancelled it in the dashboard, also when somebody looks at that moment", async () => {
     const dir = project();
-    expect(await interrupted(dir, "SIGKILL")).toBe("SIGKILL");
+    const proc = await started(dir);
+    const record = startSupervisedFactoryRun({ workspaceRoot: dir, projectId: "p", projectRoot: dir, command: "run", actor: "ann", spawnOverride: () => ({ pid: proc.pid, exited: proc.exited }) });
+    let busy = true;
+    const looking = (async () => {
+      while (busy) {
+        noticeAftermath(dir, PROJECT);
+        await new Promise((r) => setTimeout(r, 1));
+      }
+    })();
+    expect((await cancelSupervisedFactoryRun(dir, record.runId)).cancelled).toBe(true);
+    busy = false;
+    await looking;
+    noticeAftermath(dir, PROJECT);
     expect(codes(dir)).toEqual([]);
-    noticeAftermath(dir, id(dir));
-    noticeAftermath(dir, id(dir));
-    expect(codes(dir)).toEqual(["run-killed@validation"]);
     expect(readLiveRuns(dir, { includeStale: true })).toEqual([]);
   }, 60_000);
 
-  test("is no problem when a person stopped it, and still ends by the signal", async () => {
-    const dir = project();
-    expect(await interrupted(dir, "SIGINT")).toBe("SIGINT");
-    noticeAftermath(dir, id(dir));
-    expect(codes(dir)).toEqual([]);
+  const dead = { projectId: "shop", driver: "mock", pid: 999_999_9, host: os.hostname(), status: "running", currentStage: "x", stage: "planning", startedAt: "2026-12-01T00:00:00Z", updatedAt: "2026-12-01T00:00:00Z", activeWorkers: {} };
 
-    const init = { projectId: id(dir).config.project.id, driver: "mock", stage: "planning" } as const;
-    new LiveRunTracker(dir, { runId: "cancelled", ...init });
-    forgetRun(dir, process.pid); // The cancel button of the dashboard
-    noticeAftermath(dir, id(dir));
-    expect(codes(dir)).toEqual([]);
-  }, 60_000);
-
-  test("leaves alone what still works, what belongs to another project, and drops what an old version left", () => {
+  test("leaves alone what still works or runs elsewhere, and drops what an old version left", () => {
     const dir = tempDir();
     const live = path.join(dir, ".sdd/.runtime/live");
     fs.mkdirSync(live, { recursive: true });
-    const write = (runId: string, more: object) =>
-      fs.writeFileSync(path.join(live, `${runId}.json`), JSON.stringify({ runId, projectId: "shop", driver: "mock", pid: 999_999_9, host: os.hostname(), status: "running", currentStage: "x", stage: "planning", startedAt: "2026-12-01T00:00:00Z", updatedAt: "2026-12-01T00:00:00Z", activeWorkers: {}, ...more }));
+    const write = (runId: string, more: object) => fs.writeFileSync(path.join(live, `${runId}.json`), JSON.stringify({ runId, ...dead, ...more }));
     write("works", { pid: process.pid });
     write("elsewhere", { host: "another-machine" });
-    write("other-project", { projectId: "stock" });
+    write("other-folder", { folder: "0123456789abcdef" });
     write("old-version", { stage: undefined });
     write("dead", {});
     fs.writeFileSync(path.join(live, "broken.json"), "{");
     noticeAftermath(dir, PROJECT);
-    expect(readIncidents(dir)).toMatchObject([{ run_id: "dead", code: "run-killed", stage: "planning", timestamp: "2026-12-01T00:00:00Z" }]);
-    expect(fs.readdirSync(live).sort()).toEqual(["broken.json", "elsewhere.json", "other-project.json", "works.json"]);
+    expect(readIncidents(dir)).toMatchObject([{ run_id: "dead", code: "run-interrupted", stage: "planning", timestamp: "2026-12-01T00:00:00Z" }]);
+    expect(fs.readdirSync(live).sort()).toEqual(["broken.json", "elsewhere.json", "other-folder.json", "works.json"]);
+  });
+
+  test("is found the next time when it could not be recorded", () => {
+    const dir = tempDir();
+    const live = path.join(dir, ".sdd/.runtime/live");
+    fs.mkdirSync(live, { recursive: true });
+    fs.writeFileSync(path.join(live, "dead.json"), JSON.stringify({ runId: "dead", ...dead }));
+    fs.writeFileSync(path.join(dir, ".sdd/audit"), "a file where the folder should be");
+    noticeAftermath(dir, PROJECT);
+    fs.rmSync(path.join(dir, ".sdd/audit"));
+    noticeAftermath(dir, PROJECT);
+    expect(codes(dir)).toEqual(["run-interrupted@planning"]);
+  });
+
+  test("is recorded in the folder it was started in, and its path goes nowhere", () => {
+    const main = tempDir();
+    git(main, "init", "-q", "-b", "main");
+    git(main, "commit", "-q", "--allow-empty", "-m", "x");
+    const other = path.join(tempDir(), "worktree");
+    git(main, "worktree", "add", "-q", other);
+    new LiveRunTracker(main, { runId: "r", projectId: "shop", driver: "mock", stage: "planning" });
+    const file = path.join(main, ".git/sdd-state/live/r.json");
+    const text = fs.readFileSync(file, "utf8");
+    expect(text).not.toContain(path.basename(main));
+    fs.writeFileSync(file, text.replace(`"pid": ${process.pid}`, '"pid": 9999999'));
+    noticeAftermath(other, PROJECT);
+    expect(codes(other)).toEqual([]);
+    noticeAftermath(main, PROJECT);
+    expect(codes(main)).toEqual(["run-interrupted@planning"]);
   });
 });
 
@@ -223,6 +374,18 @@ describe("An error that ends a run", () => {
       noteCommandError(dir, error, "factory");
       expect(codes(dir)).toHaveLength(1);
     }
+  }, 60_000);
+
+  test("is recorded once when it is no error object, and when Git does not answer before the run starts", async () => {
+    const dir = project();
+    expect(await run(dir, () => { throw "just a text"; }).catch((e) => e)).toBe("just a text");
+    noteCommandError(dir, "just a text", "factory");
+    expect(codes(dir)).toEqual(["sdd-crashed@implementation"]);
+
+    const silent = project();
+    fs.mkdirSync(path.join(silent, ".git")); // Looks like a repository, and Git refuses
+    await expect(runFactory({ rootDir: silent, driverId: "mock", vcsProvider: "local-git", enforceStageGatekeepers: false, maxSteps: 2 })).rejects.toThrow("git does not answer");
+    expect(codes(silent)).toEqual(["environment@implementation"]);
   }, 60_000);
 
   test("a command records a crash with its place in our code, and no wrong use", () => {

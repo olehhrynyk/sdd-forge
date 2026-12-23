@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,6 +36,8 @@ export interface LiveRunState {
   currentStage: string;
   /** The stage of the project it works in. */
   stage?: Stage;
+  /** Where it was started. Not the path: this goes to the dashboard and into its exports. */
+  folder?: string;
   startedAt: string;
   updatedAt: string;
   activeWorkers: Record<string, LiveWorkerEntry>;
@@ -55,6 +58,8 @@ function sanitizeRunFilename(runId: string): string {
     .slice(0, 120);
   return `${cleaned || "run"}.json`;
 }
+
+const folderId = (rootDir: string): string => crypto.createHash("sha256").update(fs.realpathSync(rootDir)).digest("hex").slice(0, 16);
 
 function liveStateDir(rootDir: string): string {
   return path.join(resolveRepoStateDir(rootDir), "live");
@@ -82,13 +87,6 @@ function sanitizeLabel(value: string | undefined, maxLen = 120): string {
     .replace(/[\r\n\t]+/g, " ")
     .trim()
     .slice(0, maxLen);
-}
-
-const running = new Set<LiveRunTracker>();
-/** A person who stops a run with Ctrl+C knows about it. Without this it would look like one that was killed. */
-function onInterrupt(): void {
-  for (const tracker of [...running]) tracker.finalize();
-  process.kill(process.pid, "SIGINT"); // Nobody listens any more, so this ends the process as usual
 }
 
 /**
@@ -126,13 +124,12 @@ export class LiveRunTracker {
       status: "running",
       currentStage: sanitizeLabel(init.currentStage ?? "startup", 80),
       ...(init.stage ? { stage: init.stage } : {}),
+      folder: folderId(rootDir),
       startedAt: nowIso,
       updatedAt: nowIso,
       activeWorkers: {},
     };
     this.persist();
-    if (running.size === 0) process.on("SIGINT", onInterrupt);
-    running.add(this);
   }
 
   private persist(): void {
@@ -227,7 +224,6 @@ export class LiveRunTracker {
    */
   finalize(): void {
     this.disposed = true;
-    if (running.delete(this) && running.size === 0) process.off("SIGINT", onInterrupt);
     try {
       if (!fs.existsSync(this.filePath)) return;
       const onDisk = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as Partial<LiveRunState>;
@@ -303,30 +299,46 @@ export function readLiveRuns(
   return out;
 }
 
-/**
- * The runs of a project whose process is gone, each handed out once: the file goes away with it. A run that ends by itself
- * removes its file, also after an error.
- */
-export function takeDeadRuns(rootDir: string, projectId: string): LiveRunState[] {
-  return takeRuns(rootDir, (run) => run.projectId === sanitizeLabel(projectId, 120) && isSameHostPidDead(run.pid, run.host));
-}
+const isHere = (run: LiveRunState): boolean => run.host === os.hostname();
+const cancelMark = (rootDir: string, pid: number) => path.join(liveStateDir(rootDir), `cancelled-${pid}`);
 
-/** A person stopped it: there is nothing to find later. */
-export function forgetRun(rootDir: string, pid: number): void {
-  takeRuns(rootDir, (run) => run.pid === pid && run.host === os.hostname());
-}
-
-function takeRuns(rootDir: string, which: (run: LiveRunState) => boolean): LiveRunState[] {
+/** The runs started in this folder whose process is gone. A run that ends by itself removes its file, also after an error. */
+export function listDeadRuns(rootDir: string): LiveRunState[] {
   const dir = liveStateDir(rootDir);
   if (!fs.existsSync(dir)) return [];
   return fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort().flatMap((file) => {
     try {
       const run = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as LiveRunState;
-      if (typeof run?.runId !== "string" || typeof run.pid !== "number" || !which(run)) return [];
-      fs.unlinkSync(path.join(dir, file)); // Fails for the second of two that look at the same time
-      return [run];
+      if (typeof run?.runId !== "string" || !Number.isInteger(run.pid) || !isHere(run) || !isSameHostPidDead(run.pid, run.host)) return [];
+      // Worktrees of a repository share this folder, but each keeps its own records. Old versions did not say where they ran
+      const isOurs = run.folder === undefined || run.folder === folderId(rootDir);
+      return isOurs && !fs.existsSync(cancelMark(rootDir, run.pid)) ? [run] : [];
     } catch {
       return [];
     }
   });
+}
+
+export function dropDeadRun(rootDir: string, run: Pick<LiveRunState, "runId">): void {
+  fs.rmSync(liveStatePath(rootDir, run.runId), { force: true });
+}
+
+/** Call it before a person's cancel ends the process: nobody may take that for an accident. */
+export function markCancelled(rootDir: string, pid: number): void {
+  try {
+    fs.mkdirSync(liveStateDir(rootDir), { recursive: true });
+    fs.writeFileSync(cancelMark(rootDir, pid), "");
+  } catch {
+    // Cancelling matters more
+  }
+}
+
+/** Call it after a cancelled process has ended. */
+export function forgetCancelled(rootDir: string, pid: number): void {
+  try {
+    for (const run of readLiveRuns(rootDir, { includeStale: true })) if (run.pid === pid && isHere(run)) dropDeadRun(rootDir, run);
+    fs.rmSync(cancelMark(rootDir, pid), { force: true });
+  } catch {
+    // The mark stays, so it is still no accident
+  }
 }

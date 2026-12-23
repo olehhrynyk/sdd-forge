@@ -2,9 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AutonomyRung, TrustCalibrationConfig } from "../types.ts";
 import { lockedAppendLineSync, resolveRepoStateDir } from "./concurrency.ts";
-import { noteIncident } from "./incidents.ts";
+import { recordIncident } from "./incidents.ts";
 
-export type TrustOutcomeKind = "merged" | "reverted" | "escaped_defect" | "held";
+/** `restored`: a reverted change was brought back, so the revert no longer counts. */
+export type TrustOutcomeKind = "merged" | "reverted" | "restored" | "escaped_defect" | "held";
 
 export interface TrustOutcomeEntry {
   timestamp: string;
@@ -13,6 +14,8 @@ export interface TrustOutcomeEntry {
   branch?: string;
   commit_sha?: string | null;
   base_branch?: string;
+  /** What a merge brought, shortened. */
+  commits?: string[];
   rung?: AutonomyRung | string;
   undo_tier?: "NO_UNDO" | "CLEANUP_UNDO" | "ONE_CLICK_UNDO";
   outcome: TrustOutcomeKind;
@@ -57,6 +60,7 @@ export function recordTrustOutcome(
     branch: entry.branch,
     commit_sha: entry.commit_sha ?? null,
     base_branch: entry.base_branch,
+    commits: entry.commits,
     rung: entry.rung,
     undo_tier: entry.undo_tier,
     outcome: entry.outcome,
@@ -65,9 +69,9 @@ export function recordTrustOutcome(
   };
   const ledgerPath = path.join(rootDir, TRUST_LEDGER_REL_PATH);
   const lockPath = path.join(resolveRepoStateDir(rootDir), "locks", "trust-ledger.lock");
-  lockedAppendLineSync(ledgerPath, null, JSON.stringify(full), lockPath);
+  // First, because the outcome below is what later looks take as done
   if (full.outcome === "reverted" || full.outcome === "escaped_defect") {
-    noteIncident(rootDir, {
+    recordIncident(rootDir, {
       timestamp: full.timestamp,
       runId: `after-merge-${full.commit_sha ?? full.pr_id ?? full.initiative_id}`,
       initiativeId: full.initiative_id,
@@ -77,6 +81,7 @@ export function recordTrustOutcome(
       sample: full.note ?? `${full.pr_id ?? full.initiative_id}`,
     });
   }
+  lockedAppendLineSync(ledgerPath, null, JSON.stringify(full), lockPath);
   return full;
 }
 
@@ -97,6 +102,7 @@ export function readTrustOutcomes(rootDir: string): TrustOutcomeEntry[] {
           branch: parsed.branch ? String(parsed.branch) : undefined,
           commit_sha: parsed.commit_sha ?? null,
           base_branch: parsed.base_branch ? String(parsed.base_branch) : undefined,
+          commits: Array.isArray(parsed.commits) ? parsed.commits.map(String) : undefined,
           rung: parsed.rung,
           undo_tier: parsed.undo_tier,
           outcome: parsed.outcome,
@@ -127,7 +133,7 @@ export function evaluateTrustCalibration(
   const demoteOnNoUndo = cfg?.demote_on_no_undo_revert ?? true;
   const minCleanMergesForAutonomy = Math.max(0, Math.floor(cfg?.min_clean_merges_for_autonomy ?? 0));
 
-  const all = readTrustOutcomes(rootDir);
+  const all = readTrustOutcomes(rootDir).filter((e, i, list) => e.outcome !== "reverted" || !list.slice(i + 1).some((later) => later.outcome === "restored" && later.commit_sha === e.commit_sha));
   const landedOrBad = all.filter(
     (e) => e.outcome === "merged" || e.outcome === "reverted" || e.outcome === "escaped_defect",
   );

@@ -46,7 +46,7 @@ import {
   resolveRepoStateDir,
   type ConcurrencySlotHandle,
 } from "./concurrency.ts";
-import { noteRunError, noticeAftermath } from "./aftermath.ts";
+import { commitsOf, noteRunError, noticeAftermath } from "./aftermath.ts";
 import { keepDecisions, keepOtherInitiatives } from "./decision-guard.ts";
 import { withoutLocalPaths } from "./local-paths.ts";
 import { getFactoryPreset } from "./presets.ts";
@@ -308,7 +308,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   const provider = options.vcsAdapter?.id ?? options.vcsProvider ?? preProj?.config.factory?.vcs?.provider ?? "disabled";
   const opensBranch = provider !== "disabled" && (options.autonomyRung ?? preProj?.config.factory?.autonomy_rung) !== "investigate";
   const ownBranch = `${preProj?.config.factory?.vcs?.branch_prefix ?? "sdd/"}${slugifyBranchPart(preProj?.context.initiative.id ?? "")}`;
-  const wantInitWorktree =
+  const wantsInitWorktree = () =>
     !options.dryRun &&
     (Boolean(options.initiativeId) || (opensBranch && currentBranch(callerRoot) !== ownBranch)) &&
     (options.initiativeWorktree ?? concCfg?.initiative_worktree ?? true) &&
@@ -355,7 +355,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
     }
 
     // Acquire whole-run initiative git worktree when sharded initiative + git repo + worktree_isolation
-    if (wantInitWorktree && preProj) {
+    if (preProj && wantsInitWorktree()) {
       const { initiative, pull_request: openPr } = preProj.context;
       const initiativeId = options.initiativeId ?? initiative.id;
       const prsDir = preProj.config.factory?.vcs?.prs_dir ?? ".sdd/prs";
@@ -415,7 +415,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
       }
     }
   } catch (err) {
-    if (!options.dryRun && preProj) noteRunError(callerRoot, err, { runId, initiativeId: options.initiativeId ?? preProj.context.initiative.id, stage: liveTracker?.stage });
+    if (!options.dryRun && preProj) noteRunError(callerRoot, err, { runId, initiativeId: options.initiativeId ?? preProj.context.initiative.id, stage: liveTracker?.stage ?? knownStage(preProj.context.stage.current) });
     throw err;
   } finally {
     liveTracker?.finalize();
@@ -1518,6 +1518,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               branch: activePr.branch,
               commit_sha: activePr.merge_commit ?? null,
               base_branch: activePr.base_branch,
+              commits: commitsOf(rootDir, activePr),
               rung: rungInfo?.effective ?? (effectiveAutonomous ? "full-autopilot" : "default"),
               undo_tier: undoClass.tier,
               outcome: "merged",

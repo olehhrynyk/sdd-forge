@@ -70,7 +70,7 @@ A fixed list in one new file, `src/factory/problems.ts`. The code is set **where
 | `merge-undone` | A merge of the Factory is reverted |
 | `bug-after-merge` | A person says that a merged change was wrong (`sdd factory outcome`) |
 | `decision-restored` | An agent changed an approval, and the Factory put it back |
-| `run-killed` | The process ends in the middle of a run |
+| `run-interrupted` | The process ends in the middle of a run: Ctrl+C, killed, or the computer is turned off |
 | `sdd-crashed` | A mistake in SDD Forge itself |
 
 - **More than first planned.** Reading every place showed that stops such as "your own files are in the way", "another run is busy" or "the server refused the merge" would all have been `other`, or looked like a crash.
@@ -79,9 +79,9 @@ A fixed list in one new file, `src/factory/problems.ts`. The code is set **where
 - **One guess is left, and it is old:** whether an agent's program failed because of a login or a limit can only be read from what it prints (`classifyWorkerFailure`).
 - **What a record gets in addition:** `code`, `stage` (such as `specification` or `implementation`) and `version`. The short text (`sample`) stays for the team's own use and never appears next to the counts.
 - **Counting:** by run. A run can leave several records with the same code, because each keeps its own short text; it still counts once.
-- **`merge-undone`:** at the start of a run (also `sdd fix`) and in `retro`, look in the base branch, here and as last fetched from the server, for `This reverts commit <sha>` that names a recorded merge or one of its commits. Each is recorded once. One that was brought back does not count. Undoing without `git revert` is not noticed; the view says so. The dashboard only reads, so it does not look by itself.
-- **`run-killed`:** every run keeps a file while it works (`src/factory/live-state.ts`). When the process of such a file is gone, the next run or `retro` records it. A person who presses Ctrl+C or cancels in the dashboard knows about it, so that is no problem and leaves nothing behind.
-- **`sdd-crashed`:** only mistakes of our own code (`TypeError` and the like), with the place in our code. An error with a message for a person is wrong use, or during a run the code of what it says (`busy`, `environment`, ...).
+- **`merge-undone`:** the Factory writes down which commits a merge brings. At the start of a run (also `sdd fix`) and in `retro`, it reads the reverts in the base branch, here and as last fetched from the server, and looks them up. It follows the story: a change that was brought back counts as `restored`, and the trust is as before. Undoing without `git revert` is not noticed; the view says so. The dashboard only reads, so it does not look by itself.
+- **`run-interrupted`:** every run keeps a file while it works (`src/factory/live-state.ts`). When the process of such a file is gone, the next run or `retro` in the same folder records it. Ctrl+C counts too: noticing it would take a handler that could swallow it. A cancel in the dashboard is a person's decision and leaves nothing behind.
+- **`sdd-crashed`:** only mistakes of our own code (`TypeError` and the like), with the place in our code. That includes a wrong setting that makes it stumble instead of saying what is wrong. An error with a message for a person is wrong use, or during a run the code of what it says (`busy`, `environment`, ...).
 - **Version:** `sdd version` also names the commit, as in `0.1.0 (bc4419e)`. `bun add` leaves it in a file named `.bun-tag`; a checkout asks Git.
 
 **A side effect to announce:** undone merges now count, so a project on `autopilot` can drop back to `draft` by itself. That is the purpose of the 5% limit, but the release notes have to say it.
@@ -142,7 +142,7 @@ This is where we see every detail, and it is our first serious project that is n
 | Change | Depends on |
 |---|---|
 | 1a. Codes, version, and the code in every existing record | - |
-| 1b. `merge-undone`, `run-killed`, `sdd-crashed` | 1a |
+| 1b. `merge-undone`, `run-interrupted`, `sdd-crashed` | 1a |
 | 2. `sdd factory problems` and the tab | 1a |
 | 3. The private folder for notes and the page for teams, then the first summary | 2 |
 | 4. The Factory on this repository | 1a, so that its problems are recorded from the first fix |
@@ -156,7 +156,7 @@ This is where we see every detail, and it is our first serious project that is n
 - [ ] A planted password, e-mail address, file name, table name, project name, path, command and environment variable appear nowhere in the summary, wherever in the configuration, the contracts or the records they are.
 - [ ] A setting that is new in the schema as free text is not shown without any change to the code.
 - [ ] `git revert` of a recorded merge is counted once, also when several commands look for it, and the trust record has it as `reverted`.
-- [ ] A killed run and a crash are recorded once. Wrong use of a command is not, and neither is a run that a person stopped.
+- [ ] An interrupted run and a crash are recorded once. Wrong use of a command is not, and neither is a run that a person cancelled in the dashboard.
 - [ ] Recording never changes the result of a run and never makes one fail.
 - [ ] Old records without a code are still read and count as `other`.
 - [ ] Notes about a team cannot be committed: `git add improvements/inbox` leaves the private folder out, and a proposal made from such a note does not quote it.
