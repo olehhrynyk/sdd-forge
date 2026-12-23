@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, SQLiteError } from "bun:sqlite";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -78,7 +78,9 @@ const DEFAULT_MIN_AVAILABLE_MEM_BYTES = 1 * 1024 * 1024 * 1024;
 const INHERITED_LEASE_ENV = "SDD_HEAVY_LEASE_ID";
 
 /** Added to `heavy_leases` later. Versions without them keep working with the table, and with slot 0. */
-const ADDED_LEASE_COLUMNS = { parent_lease_id: "TEXT", run_id: "TEXT", group_id: "TEXT", worker_pid: "INTEGER", worker_start_time: "TEXT" };
+const ADDED_LEASE_COLUMNS = {
+  parent_lease_id: "TEXT", run_id: "TEXT", group_id: "TEXT", worker_pid: "INTEGER", worker_start_time: "TEXT", relinquished_at: "TEXT",
+};
 
 /** A row with a `parent_lease_id` takes no slot: it names one more worker that keeps the slot of its parent taken. */
 interface LeaseRow {
@@ -91,6 +93,7 @@ interface LeaseRow {
   parent_lease_id: string | null;
   worker_pid: number | null;
   worker_start_time: string | null;
+  relinquished_at: string | null;
 }
 
 interface WaiterRow {
@@ -260,9 +263,18 @@ export class ResourceGovernor {
   private openDb(): Database {
     const db = new Database(this.dbPath, { create: true });
     try {
-      // First, because switching to WAL needs a lock too, and without a timeout it fails at once when another process has it
       db.exec("PRAGMA busy_timeout = 5000;");
-      db.exec("PRAGMA journal_mode = WAL;");
+      // Simultaneous first opens can both hold read locks. SQLite skips the busy timeout on this lock upgrade.
+      const deadline = Date.now() + 5000;
+      for (;;) {
+        try {
+          db.exec("PRAGMA journal_mode = WAL;");
+          break;
+        } catch (err) {
+          if (!(err instanceof SQLiteError) || err.code !== "SQLITE_BUSY" || Date.now() >= deadline) throw err;
+          Bun.sleepSync(10);
+        }
+      }
       db.exec(`
         CREATE TABLE IF NOT EXISTS heavy_leases (
           slot_name TEXT PRIMARY KEY,
@@ -314,14 +326,14 @@ export class ResourceGovernor {
   }
 
   /** The leases that something still needs: this program's, its worker's, or that of a run inside it. Starts `ps`, so never call it in a transaction. */
-  private heldLeaseIds(leases: LeaseRow[]): Set<string> {
+  private heldLeaseIds(leases: LeaseRow[], releasingId?: string): Set<string> {
     const held = new Set<string>();
     const isAlive = this.askOnce(this.isAliveFn);
     for (const row of leases) {
       const inUse =
         // Nothing can be found out about a process on another computer
         row.host !== os.hostname() ||
-        isAlive(row.pid, row.process_start_time) ||
+        (row.lease_id !== releasingId && row.relinquished_at === null && isAlive(row.pid, row.process_start_time)) ||
         (row.worker_pid !== null && this.isGroupAliveFn(row.worker_pid, row.worker_start_time));
       if (!inUse) continue;
       held.add(row.lease_id);
@@ -334,6 +346,31 @@ export class ResourceGovernor {
     return db.query("SELECT * FROM heavy_leases").all() as LeaseRow[];
   }
 
+  /** Under the write lock, remove children first. A new child or a changed worker since the scan keeps its slot. */
+  private deleteUnused(db: Database, unused: LeaseRow[]): void {
+    const remove = db.query(`
+      DELETE FROM heavy_leases
+      WHERE lease_id = ? AND worker_pid IS ? AND worker_start_time IS ?
+        AND NOT EXISTS (SELECT 1 FROM heavy_leases WHERE parent_lease_id = ?)
+    `);
+    for (const child of [true, false]) {
+      for (const row of unused) {
+        if ((row.parent_lease_id !== null) === child) remove.run(row.lease_id, row.worker_pid, row.worker_start_time, row.lease_id);
+      }
+    }
+  }
+
+  /** Giving up a handle ends only its owner's claim. Workers and other handles can still need the slot. */
+  private releaseLease(db: Database, rootId: string, releasingId: string): void {
+    const family = this.readLeases(db).filter((row) => row.lease_id === rootId || row.parent_lease_id === rootId);
+    const held = this.heldLeaseIds(family, releasingId);
+    const unused = family.filter((row) => !held.has(row.lease_id));
+    inTransaction(db, () => {
+      this.deleteUnused(db, unused);
+      db.query("UPDATE heavy_leases SET relinquished_at = ? WHERE lease_id = ?").run(this.nowFn().toISOString(), releasingId);
+    });
+  }
+
   /** Removes what dead processes left behind. Finds out outside the transaction, because `ps` can take seconds on a busy computer. */
   private reapDead(db: Database, ownWaiterId: string): void {
     const leases = this.readLeases(db);
@@ -344,8 +381,7 @@ export class ResourceGovernor {
     const deadWaiters = waiters.filter((row) => !isAlive(row.pid, row.process_start_time));
     if (deadLeases.length === 0 && deadWaiters.length === 0) return;
     inTransaction(db, () => {
-      // Not when a worker was attached since
-      for (const row of deadLeases) db.query("DELETE FROM heavy_leases WHERE lease_id = ? AND worker_pid IS ?").run(row.lease_id, row.worker_pid);
+      this.deleteUnused(db, deadLeases);
       for (const row of deadWaiters) db.query("DELETE FROM heavy_waiters WHERE waiter_id = ?").run(row.waiter_id);
     });
   }
@@ -361,8 +397,9 @@ export class ResourceGovernor {
     }
     if (lanes > maxParallel) return `host heavy slot busy (owner=${owner})`;
     if (snap.memoryPressure !== "normal") return `no room for ${lanes} at once: host memory pressure=${snap.memoryPressure}`;
-    if (!(snap.loadAvg1m < snap.cpuCores)) return `no room for ${lanes} at once: load ${snap.loadAvg1m.toFixed(1)} on ${snap.cpuCores} cores`;
-    if (snap.freeDiskBytes !== null && snap.freeDiskBytes < this.minFreeDiskBytes * lanes) return `no room for ${lanes} at once: free disk space`;
+    const machineCap = Math.max(1, Math.floor(snap.cpuCores));
+    if (lanes > machineCap || !(snap.loadAvg1m < snap.cpuCores)) return `no room for ${lanes} at once: load ${snap.loadAvg1m.toFixed(1)} on ${snap.cpuCores} cores`;
+    if (snap.freeDiskBytes === null || snap.freeDiskBytes < this.minFreeDiskBytes * lanes) return `no room for ${lanes} at once: free disk space`;
     if (memoryBelow(this.minAvailableMemoryBytes * lanes)) return `no room for ${lanes} at once: available memory`;
     return null;
   }
@@ -496,7 +533,7 @@ export class ResourceGovernor {
         released = true;
         clearInterval(heartbeat);
         try {
-          db.query("DELETE FROM heavy_leases WHERE lease_id = ? OR parent_lease_id = ?").run(leaseId, leaseId);
+          this.releaseLease(db, leaseId, leaseId);
         } catch {
           // The next one to look removes it when this program has ended
         } finally {
@@ -542,9 +579,9 @@ export class ResourceGovernor {
         if (released) return;
         released = true;
         try {
-          db.query("DELETE FROM heavy_leases WHERE lease_id = ?").run(nestedId);
+          this.releaseLease(db, leaseId, nestedId);
         } catch {
-          // Goes with the parent
+          // A later scan can reclaim it when the owner exits
         } finally {
           db.close();
         }
