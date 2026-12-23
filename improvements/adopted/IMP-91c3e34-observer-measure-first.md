@@ -102,7 +102,7 @@ With 11 session files in this project today, `not yet` is the likely first answe
 
 ## 6. Later steps, not part of this proposal
 
-- **Step 2, live and still free:** the same rules in a Claude Code `Stop` hook (standalone skill bundle) and after each Factory worker, with `sdd observe off` as a switch that also reaches runs in progress. Findings from the Factory need their own labels: interactive sessions may not be representative.
+- **Step 2, live and still free:** the same rules in a Claude Code `Stop` hook (standalone skill bundle) and after each Factory worker, **off by default**: nothing watches an agent until a person runs `sdd observe on`. `sdd observe off` also reaches agents that are already running. Findings from the Factory need their own labels: interactive sessions may not be representative.
 - **Step 3, a model without tools** for what rules cannot express, with a cost cap that is reserved before each call. Only `claude-cli` can run without tools today. Needs evidence that rules miss severe problems.
 
 Each needs its own proposal with the numbers from the step before.
