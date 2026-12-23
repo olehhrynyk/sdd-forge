@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { atomicWriteFileSync, resolveRepoStateDir } from "./concurrency.ts";
+import { forgetCancelled, markCancelled } from "./live-state.ts";
 import { buildWorkerSubprocessEnv } from "./watchdog.ts";
 
 export interface SupervisedRunRecord {
@@ -216,6 +217,7 @@ export async function cancelSupervisedFactoryRun(
   };
 
   if (hit.status === "running" && isPidAlive(hit.pid)) {
+    markCancelled(hit.projectRoot, hit.pid);
     sendSignal("SIGTERM");
     const deadline = Date.now() + Math.max(50, killGraceMs);
     while (Date.now() < deadline && isPidAlive(hit.pid)) {
@@ -223,9 +225,11 @@ export async function cancelSupervisedFactoryRun(
     }
     if (isPidAlive(hit.pid)) {
       sendSignal("SIGKILL");
+      for (let i = 0; i < 50 && isPidAlive(hit.pid); i++) await new Promise((r) => setTimeout(r, 20));
     }
   }
 
+  if (!isPidAlive(hit.pid)) forgetCancelled(hit.projectRoot, hit.pid);
   hit.status = "cancelled";
   hit.finishedAt = new Date().toISOString();
   writeRegistry(workspaceRoot, records);

@@ -107,6 +107,8 @@ export interface QaSkippedSurface {
   surface: string;
   adapter?: string;
   reason: string;
+  /** The config asked for this and it did not run, so `--strict` fails. Without it, this is only a note. */
+  required?: boolean;
 }
 
 export interface QaFindingsReport {
@@ -116,7 +118,10 @@ export interface QaFindingsReport {
   environment: QaEnvironment;
   minReproRuns: number;
   requirements: string[];
+  /** Surfaces with at least one check that gave an answer. */
   surfacesEvaluated: QaSurface[];
+  /** How many checks gave an answer. Missing in reports of older versions. */
+  checks?: { total: number; bySurface: Partial<Record<QaSurface, number>> };
   toolsDetected: Record<string, boolean>;
   skippedSurfaces: QaSkippedSurface[];
   evidencePolicy?: QaEvidencePolicy;
@@ -325,12 +330,42 @@ export function sanitizeQaArtifacts(rawArtifacts?: QaEvidenceArtifact[]): QaEvid
   return clean;
 }
 
+function cleanSkipped(entry: QaSkippedSurface): QaSkippedSurface {
+  return {
+    surface: redactQaText(entry.surface ?? "", 40),
+    ...(entry.adapter ? { adapter: redactQaText(entry.adapter, 40) } : {}),
+    reason: redactQaText(entry.reason ?? "", 480),
+    ...(entry.required === true ? { required: true } : {}),
+  };
+}
+
+function countChecks(bySurface: Partial<Record<QaSurface, number>>): NonNullable<QaFindingsReport["checks"]> {
+  const counts = Object.entries(bySurface).filter(([, count]) => typeof count === "number" && count > 0);
+  return { total: counts.reduce((sum, [, count]) => sum + count, 0), bySurface: Object.fromEntries(counts) };
+}
+
+/** What the config asked for and did not run. */
+export const untestedQaChecks = (report: QaFindingsReport): QaSkippedSurface[] => report.skippedSurfaces.filter((s) => s.required);
+
+/** The exit code of `--strict`: 1 for bugs, 2 when something that was asked for was not tested, 0 when all is well. */
+export function qaStrictExitCode(report: QaFindingsReport): 0 | 1 | 2 {
+  if (report.summary.blockingCount > 0) return 1;
+  return untestedQaChecks(report).length > 0 ? 2 : 0;
+}
+
+export function describeQaChecks(report: QaFindingsReport): string {
+  if (!report.checks) return "unknown";
+  const parts = Object.entries(report.checks.bySurface).map(([surface, count]) => `${surface} ${count}`);
+  return parts.length > 0 ? `${report.checks.total} (${parts.join(", ")})` : "0, so nothing was tested";
+}
+
 export function buildQaFindingsLedger(params: {
   targetRoot: string;
   environment: QaEnvironment;
   minReproRuns: number;
   requirements: string[];
   surfacesEvaluated: QaSurface[];
+  checks?: Partial<Record<QaSurface, number>>;
   toolsDetected: Record<string, boolean>;
   skippedSurfaces: QaSkippedSurface[];
   rawFindings: QaFindingInput[];
@@ -478,12 +513,9 @@ export function buildQaFindingsLedger(params: {
     minReproRuns: minRuns,
     requirements: params.requirements.map((r) => redactQaText(r, 160)),
     surfacesEvaluated: [...new Set(params.surfacesEvaluated)],
+    ...(params.checks ? { checks: countChecks(params.checks) } : {}),
     toolsDetected: params.toolsDetected,
-    skippedSurfaces: params.skippedSurfaces.map((s) => ({
-      surface: redactQaText(s.surface, 40),
-      ...(s.adapter ? { adapter: redactQaText(s.adapter, 40) } : {}),
-      reason: redactQaText(s.reason, 220),
-    })),
+    skippedSurfaces: params.skippedSurfaces.map(cleanSkipped),
     ...(params.evidencePolicy
       ? {
           evidencePolicy: {
@@ -512,10 +544,18 @@ export function renderQaFindingsMarkdown(report: QaFindingsReport): string {
     `- **Generated:** ${report.generatedAt}`,
     `- **Target:** \`${report.targetRoot}\` (environment=\`${report.environment}\`)`,
     `- **Surfaces Evaluated:** ${report.surfacesEvaluated.length > 0 ? report.surfacesEvaluated.join(", ") : "(none)"}`,
+    `- **Checks Run:** ${describeQaChecks(report)}`,
     `- **Repro Policy:** ${report.minReproRuns}/${report.minReproRuns} consistent failures required for \`verified\` (inconsistent observations are quarantined as non-blocking \`flaky\`)`,
     `- **Summary:** **${report.summary.verified} verified** (${report.summary.blockingCount} critical/high blocking), ${report.summary.flaky} flaky, ${report.summary.total} unique findings`,
     ``,
   ];
+
+  const untested = untestedQaChecks(report);
+  if (untested.length > 0) {
+    lines.push(`## Not Tested`, ``, `The config asks for these checks, and they did not run. The findings below say nothing about them.`, ``);
+    for (const s of untested) lines.push(`- **${s.surface}**${s.adapter ? ` (${s.adapter})` : ""}: ${s.reason}`);
+    lines.push(``);
+  }
 
   if (report.requirements.length > 0) {
     lines.push(`## Requirements & Contracts Coverage`, ``);
@@ -546,8 +586,8 @@ export function renderQaFindingsMarkdown(report: QaFindingsReport): string {
         statusLabel = `\`UNTESTED\``;
         evidenceLabel = `No QA surfaces evaluated`;
       } else {
-        statusLabel = `\`OBSERVED_OK\``;
-        evidenceLabel = `Evaluated across ${evaluatedList}; no findings matched`;
+        statusLabel = `\`NO_FINDINGS\``;
+        evidenceLabel = `No finding names it. That does not show that it was tested`;
       }
       lines.push(
         `| \`${req.replace(/\|/g, "\\|")}\` | ${evaluatedList} | ${statusLabel} | ${evidenceLabel.replace(/\|/g, "\\|")} |`,
@@ -556,9 +596,10 @@ export function renderQaFindingsMarkdown(report: QaFindingsReport): string {
     lines.push(``);
   }
 
-  if (report.skippedSurfaces.length > 0) {
+  const notes = report.skippedSurfaces.filter((s) => !s.required);
+  if (notes.length > 0) {
     lines.push(`## Skipped Surfaces / External Adapters`, ``);
-    for (const s of report.skippedSurfaces) {
+    for (const s of notes) {
       lines.push(`- **${s.surface}**${s.adapter ? ` (${s.adapter})` : ""}: ${s.reason}`);
     }
     lines.push(``);
@@ -566,7 +607,12 @@ export function renderQaFindingsMarkdown(report: QaFindingsReport): string {
 
   lines.push(`## Findings`, ``);
   if (report.findings.length === 0) {
-    lines.push(`No verified or flaky findings were detected across the evaluated surfaces.`, ``);
+    lines.push(
+      report.checks?.total === 0
+        ? `Nothing was tested, so there are no findings.`
+        : `No verified or flaky findings were detected across the evaluated surfaces.`,
+      ``,
+    );
     return lines.join("\n");
   }
 
@@ -706,13 +752,10 @@ export function readSanitizedQaFindingsReport(reportPath: string): QaFindingsRep
     minReproRuns: Math.max(1, Number(raw.minReproRuns) || 2),
     requirements: Array.isArray(raw.requirements) ? raw.requirements.map((r) => redactQaText(r, 160)) : [],
     surfacesEvaluated: Array.isArray(raw.surfacesEvaluated) ? raw.surfacesEvaluated : [],
+    ...(raw.checks?.bySurface && typeof raw.checks.bySurface === "object" ? { checks: countChecks(raw.checks.bySurface) } : {}),
     toolsDetected: raw.toolsDetected && typeof raw.toolsDetected === "object" ? raw.toolsDetected : {},
     skippedSurfaces: Array.isArray(raw.skippedSurfaces)
-      ? raw.skippedSurfaces.map((s) => ({
-          surface: redactQaText(s.surface ?? "", 40),
-          ...(s.adapter ? { adapter: redactQaText(s.adapter, 40) } : {}),
-          reason: redactQaText(s.reason ?? "", 220),
-        }))
+      ? raw.skippedSurfaces.map(cleanSkipped)
       : [],
     ...(raw.evidencePolicy && typeof raw.evidencePolicy === "object"
       ? {

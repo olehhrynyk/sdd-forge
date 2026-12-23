@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 0d93c5b2a7f74b35146efbce21187ae6d296b924c84f3fa9b0f338520f6208d4
-// body-sha256: b0106f7a71be3680e8302a5abc84fe39f71d03794993e2a635b5d3a2c0f2e0b8
+// source-sha256: 000b8a88c29f1d804ca7b00a9a82d5e4e1636a4fa79410191436ac78062e3230
+// body-sha256: 41f5ba58faa02e398bbbe6df62f63d8574230e7c813987a690f88bf44bfbcb8a
 // bun-version: 1.3.14
 // @bun
 
@@ -59,7 +59,7 @@ var FORBIDDEN_CREDENTIAL_KEYS = new Set([
   "private_key"
 ]);
 
-// src/secret-scanner.ts
+// src/secret-patterns.ts
 var SECRET_PATTERNS = [
   { id: "anthropic-api-key", label: "Anthropic API key", regex: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/ },
   { id: "openai-api-key", label: "OpenAI API key", regex: /\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/ },
@@ -197,6 +197,19 @@ function sanitizeQaArtifacts(rawArtifacts) {
   }
   return clean;
 }
+function cleanSkipped(entry) {
+  return {
+    surface: redactQaText(entry.surface ?? "", 40),
+    ...entry.adapter ? { adapter: redactQaText(entry.adapter, 40) } : {},
+    reason: redactQaText(entry.reason ?? "", 480),
+    ...entry.required === true ? { required: true } : {}
+  };
+}
+function countChecks(bySurface) {
+  const counts = Object.entries(bySurface).filter(([, count]) => typeof count === "number" && count > 0);
+  return { total: counts.reduce((sum, [, count]) => sum + count, 0), bySurface: Object.fromEntries(counts) };
+}
+var untestedQaChecks = (report) => report.skippedSurfaces.filter((s) => s.required);
 function readSanitizedQaFindingsReport(reportPath) {
   const abs = path.resolve(reportPath);
   if (!fs.existsSync(abs)) {
@@ -269,12 +282,9 @@ function readSanitizedQaFindingsReport(reportPath) {
     minReproRuns: Math.max(1, Number(raw.minReproRuns) || 2),
     requirements: Array.isArray(raw.requirements) ? raw.requirements.map((r) => redactQaText(r, 160)) : [],
     surfacesEvaluated: Array.isArray(raw.surfacesEvaluated) ? raw.surfacesEvaluated : [],
+    ...raw.checks?.bySurface && typeof raw.checks.bySurface === "object" ? { checks: countChecks(raw.checks.bySurface) } : {},
     toolsDetected: raw.toolsDetected && typeof raw.toolsDetected === "object" ? raw.toolsDetected : {},
-    skippedSurfaces: Array.isArray(raw.skippedSurfaces) ? raw.skippedSurfaces.map((s) => ({
-      surface: redactQaText(s.surface ?? "", 40),
-      ...s.adapter ? { adapter: redactQaText(s.adapter, 40) } : {},
-      reason: redactQaText(s.reason ?? "", 220)
-    })) : [],
+    skippedSurfaces: Array.isArray(raw.skippedSurfaces) ? raw.skippedSurfaces.map(cleanSkipped) : [],
     ...raw.evidencePolicy && typeof raw.evidencePolicy === "object" ? {
       evidencePolicy: {
         recorded: Boolean(raw.evidencePolicy.recorded),
@@ -310,7 +320,7 @@ function resolveReportPath() {
 var TOOLS = [
   {
     name: "qa_list_findings",
-    description: "List redacted black-box QA findings from the findings ledger, optionally filtered by severity, surface, or status (verified|flaky). Strictly read-only.",
+    description: "List redacted black-box QA findings from the findings ledger, optionally filtered by severity, surface, or status (verified|flaky). `notTested` lists the checks that were asked for and did not run: no findings there does not mean no bugs. Strictly read-only.",
     inputSchema: {
       type: "object",
       properties: {
@@ -377,6 +387,8 @@ function handleToolCall(reportPath, name, args) {
             targetRoot: report.targetRoot,
             environment: report.environment,
             summary: report.summary,
+            checks: report.checks,
+            notTested: untestedQaChecks(report),
             returned: filtered.length,
             findings: filtered.map((f) => ({
               id: f.id,

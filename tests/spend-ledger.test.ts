@@ -155,12 +155,14 @@ describe("Spend ledger", () => {
     expect([loopOf("fix_cycle"), loopOf("validation"), loopOf("validation:doubt_driven"), loopOf("phase_fix:planning")]).toEqual(["final", "final", "final", "planning"]);
   });
 
-  test("a driver that throws is booked, a mock is not", async () => {
+  test("a driver that throws is booked, a mock and a program that is not installed are not", async () => {
     const rootDir = tempDir();
     const context = { rootDir, source: "evolve" as const, project: "sdd-forge", initiative: "IMP-1" };
     const broken: WorkerDriver = { id: "claude-cli", dispatch: async ({ onUsage }) => (onUsage?.({ inputTokens: 1, outputTokens: 1, totalTokens: 2, costUsd: 0.4, source: "estimated", basis: "partial" }), Promise.reject(new Error("gone"))) };
     await expect(meterDriver(broken, context).dispatch(brief())).rejects.toThrow("gone");
     await meterDriver({ ...paid(), id: "mock" }, context).dispatch(brief());
+    const missing: WorkerDriver = { id: "claude-cli", dispatch: async () => (await Bun.sleep(20), Bun.spawn(["no-such-agent-program"]), { ok: true, summary: "", durationMs: 1 }) };
+    await expect(meterDriver(missing, context).dispatch(brief({ cwd: rootDir }))).rejects.toThrow("not found");
     expect(readSpend(rootDir)).toMatchObject([{ usd: 0.4, outcome: "error", source: "evolve" }]);
   });
 

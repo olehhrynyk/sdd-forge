@@ -5,9 +5,10 @@ import path from "node:path";
 import { AGENT_ROLE_ENV, keepDecisions } from "../src/factory/decision-guard.ts";
 import { createDriver } from "../src/factory/drivers/index.ts";
 import { computeWorkingTreeDiffSha } from "../src/factory/reliability.ts";
+import { INPUTS_THAT_COUNT } from "../src/factory/review-rules.ts";
 import type { WorkerBrief } from "../src/factory/types.ts";
 import { finishFix } from "../src/fix-finish.ts";
-import { listOpenFixes, startFix } from "../src/fix.ts";
+import { listOpenFixes, openNotes, startFix } from "../src/fix.ts";
 import { approveGate } from "../src/factory/state-machine.ts";
 import { loadProject } from "../src/loader.ts";
 import { REPO_ROOT } from "./helpers/fixture.ts";
@@ -36,6 +37,103 @@ describe("When reviewers or agents do not agree", () => {
     expect(result.status).toBe("PAUSED_AT_GATE");
     expect(briefs.filter((b) => b.role === "reviewer_spec")[1].inlineContext![0].content).toContain("src/round.ts");
     expect(loadProject(dir, { initiativeId: id }).context.tasks[0].output_paths).toEqual(["src/round.ts", "src/total.ts", "tests/total.test.ts"]);
+  }, 30_000);
+
+  test("reviewers judge everything once, and after a repair only their earlier findings and the repair", async () => {
+    const dir = makeRepo();
+    const { id } = startFix(dir, { what: "Totals drop half a cent" });
+    let round = 0;
+    const { result, briefs } = await run(
+      dir,
+      id,
+      (cwd, brief) => (brief.stage === "fix_cycle" ? write(cwd, `src/round-${++round}.ts`, "export {};\n") : goodFix(cwd)),
+      {
+        review: (brief) =>
+          brief.role === "reviewer_spec" && round < 2
+            ? { ok: false, issues: [{ id: "R-1", axis: "spec", severity: "blocking", description: `Finding of round ${round}`, evidence: "src/total.ts:2", status: "open" }] }
+            : {},
+      },
+    );
+    expect(result.status).toBe("PAUSED_AT_GATE");
+    for (const role of ["reviewer_standards", "reviewer_spec"]) {
+      const [first, second, third] = briefs.filter((b) => b.role === role);
+      expect(first.objective).toContain("work out which other inputs take the same path");
+      expect(first.inlineContext).toHaveLength(1);
+      for (const review of [first, second, third]) expect(review.objective).toContain(INPUTS_THAT_COUNT);
+      for (const again of [second, third]) {
+        expect(again.objective).toContain("Only two things can block it now");
+        expect(again.objective).not.toContain("work out which other inputs take the same path");
+      }
+      expect(second.inlineContext![2].content).toBe("- [R-1/spec] Finding of round 0 (src/total.ts:2)");
+      expect(third.inlineContext![2].content).toBe("- [R-1/spec] Finding of round 0 (src/total.ts:2)\n- [R-1/spec] Finding of round 1 (src/total.ts:2)");
+      // What the repair did is the difference between these two
+      const [now, before] = third.inlineContext!.map((c) => c.content);
+      expect([now.includes("src/round-2.ts"), before.includes("src/round-2.ts"), before.includes("src/round-1.ts")]).toEqual([true, false, true]);
+    }
+  }, 30_000);
+
+  test("a repair that no reviewer asked for does not shorten the first review", async () => {
+    const dir = makeRepo();
+    const { id } = startFix(dir, { what: "Totals drop half a cent" });
+    const { result, briefs } = await run(dir, id, (cwd, brief) => {
+      if (brief.stage !== "fix_cycle") write(cwd, "tests/total.test.ts", read(cwd, "tests/total.test.ts").replace("toBe(3)", "toBe(4)"));
+      else {
+        write(cwd, "tests/total.test.ts", read(cwd, "tests/total.test.ts").replace("toBe(4)", "toBe(3)"));
+        goodFix(cwd);
+      }
+    });
+    expect(result).toMatchObject({ status: "PAUSED_AT_GATE", fixCyclesUsed: 1 }); // The tests failed first
+    const reviews = briefs.filter((b) => b.role.startsWith("reviewer"));
+    expect(reviews).toHaveLength(2);
+    for (const review of reviews) expect(review.objective).toContain("work out which other inputs take the same path");
+  }, 30_000);
+
+  test("what reviewers noticed without blocking the fix is shown to the person who approves it", async () => {
+    const dir = makeRepo();
+    const { id } = startFix(dir, { what: "Totals drop half a cent" });
+    const note = { id: "R-2", axis: "spec" as const, severity: "warning" as const, description: "A price of '1e-2' was already\nread wrong before", evidence: "src/total.ts:2", status: "open" as const };
+    await run(dir, id, goodFix, { review: () => ({ issues: [note] }) }); // Both reviewers say the same
+    const again = Bun.spawnSync([process.execPath, path.join(REPO_ROOT, "src/cli.ts"), "fix", "--id", id, "--driver", "mock", "--yes"], { cwd: dir, env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    expect(again.stdout.toString()).toContain("Reviewers also noticed (does not block the fix):\n- A price of '1e-2' was already read wrong before (src/total.ts:2)\n\n");
+  }, 30_000);
+
+  test("a note that a repair settled is gone, and one that still applies stays", async () => {
+    const dir = makeRepo();
+    const { id } = startFix(dir, { what: "Totals drop half a cent" });
+    const found = (axis: "spec" | "standards", severity: "blocking" | "warning", description: string) => ({ id: "R", axis, severity, description, evidence: "src/total.ts:2", status: "open" as const });
+    let repaired = false;
+    let cut = true;
+    const work = (cwd: string, brief: WorkerBrief) => {
+      if (brief.stage !== "fix_cycle") return goodFix(cwd);
+      repaired = true;
+      write(cwd, "src/round.ts", "export {};\n");
+    };
+    const review = (brief: WorkerBrief) => {
+      if (brief.role === "reviewer_standards") return { issues: repaired ? [] : [found("standards", "warning", "Name is unclear")] };
+      if (!repaired) return { ok: false, issues: [found("spec", "blocking", "Refunds still wrong"), found("spec", "warning", "No test for zero"), found("spec", "warning", "Slow for long lists")] };
+      return cut ? { ok: false, failureKind: "timeout" as const, error: "cut off" } : { issues: [found("spec", "warning", "Slow for long lists")] };
+    };
+    const notes = () => openNotes(loadProject(dir, { initiativeId: id }).context);
+
+    // A review that did not finish says nothing about them
+    const first = await run(dir, id, work, { review });
+    expect(first.result.status).toBe("ENVIRONMENT_FAILURE");
+    expect(notes()).toEqual(["Name is unclear (src/total.ts:2)", "No test for zero (src/total.ts:2)", "Slow for long lists (src/total.ts:2)"]);
+
+    cut = false;
+    const second = await run(dir, id, work, { review });
+    expect(second.result.status).toBe("PAUSED_AT_GATE");
+    expect(notes()).toEqual(["Slow for long lists (src/total.ts:2)"]);
+
+    // Each reviewer is asked about its own, also when the run was started again in between
+    for (const { briefs } of [first, second]) {
+      const told = (role: string) => briefs.filter((b) => b.role === role).at(-1)!;
+      const earlier = (role: string) => told(role).inlineContext!.find((c) => c.label === "Your earlier warnings")!.content;
+      expect(earlier("reviewer_spec")).toBe("- No test for zero (src/total.ts:2)\n- Slow for long lists (src/total.ts:2)");
+      expect(earlier("reviewer_standards")).toBe("- Name is unclear (src/total.ts:2)");
+      expect(told("reviewer_spec").objective).toContain("report it again");
+    }
+    expect(first.briefs.find((b) => b.role === "reviewer_spec")!.objective).not.toContain("report it again");
   }, 30_000);
 
   test("after a merge conflict the fix stays open, and approving it again works once the conflict is gone", async () => {

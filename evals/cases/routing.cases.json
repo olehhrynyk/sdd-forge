@@ -84,12 +84,12 @@
     },
     {
       "id": "route-odps-author",
-      "prompt": "Author a schema-valid ODPS 4.0 odps.yaml manifest with ODCS contracts, DRY $ref SLA and dataQuality profiles, pricing plans, and validate-odps.ts",
+      "prompt": "Write odps.yaml for a data product with output ports, its owner, and ODCS data contracts, and validate them with validate-odps.ts",
       "expected_skill": "sdd-odps-author"
     },
     {
       "id": "route-odps-verify",
-      "prompt": "Execute validate-odps.ts for ODPS 4.0 schema and $ref integrity, verify output port ODCS conformance, live SLA and dataQuality objectives, and license compliance",
+      "prompt": "Run validate-odps.ts, verify the live output ports against their ODCS contracts, service levels and quality rules, and check the license",
       "expected_skill": "sdd-odps-verify"
     },
     {

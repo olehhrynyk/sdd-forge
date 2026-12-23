@@ -5,7 +5,7 @@ import path from "node:path";
 import { addInboxItem } from "../src/evolve-inbox.ts";
 import { git } from "../src/evolve-branches.ts";
 import { applyImprovementSpec, runEvolutionScout } from "../src/evolve.ts";
-import { type LiveRunSnapshot, readLiveRuns } from "../src/factory/live-state.ts";
+import { type LiveRunSnapshot, LiveRunTracker, readLiveRuns } from "../src/factory/live-state.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../src/factory/types.ts";
 import { buildFactoryUiSnapshot } from "../src/factory/ui-model.ts";
 import { exportFactoryUiSnapshot } from "../src/factory/ui-server.ts";
@@ -174,5 +174,17 @@ describe("Spend in the UI", () => {
     const html = fs.readFileSync(path.join(dir, "snapshot.html"), "utf8");
     expect(html).toContain("renderSpendPanel");
     expect(html).not.toContain('src="/modules/');
+  });
+
+  test("with one product shown, its runs and those of evolve are there, and other products' are not", () => {
+    const dir = createTempStarterRepo("spend-ui-");
+    dirs.push(dir);
+    const runs = [["example-sdd-project", "factory"], ["another", "factory"], ["sdd-forge", "evolve"]] as const;
+    const live = runs.map(([projectId, kind]) => new LiveRunTracker(dir, { runId: `${kind}-${projectId}`, projectId, driver: "claude-cli", kind }));
+    const running = (projectFilter?: string) => buildFactoryUiSnapshot(dir, { projectFilter, withoutSessions: true }).spend.running.map((r) => r.runId).sort();
+    expect(running("example-sdd-project")).toEqual(["evolve-sdd-forge", "factory-example-sdd-project"]);
+    expect(running()).toHaveLength(3);
+    for (const run of live) run.finalize();
+    expect(running()).toEqual([]);
   });
 });

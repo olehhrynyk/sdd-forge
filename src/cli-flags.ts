@@ -45,6 +45,9 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
     value: ["root", "runtimes", "spec-engines", "factory", "factory-runner", "context-graph", "packs"],
     toggle: ["all", "replace-existing"],
   },
+  observe: { value: ["path"], toggle: [] },
+  // Those of `odps compare`. src/data-product/command.ts reads them.
+  odps: { value: ["since", "contracts", "exclude", "sarif"], toggle: ["strict", "json"] },
 };
 
 /** Every flag read by `src/cli.ts` (kept complete by tests/cli-flags.test.ts). */
@@ -57,7 +60,7 @@ export const ALL_FLAGS = new Set<string>([
   "init-template", "initiative", "initiatives", "install-hook", "json", "judge-driver", "live", "max-concurrent",
   "max-cost", "max-cost-usd", "max-proposals", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
   "name", "no-audit", "no-cache", "no-run", "no-sessions", "note", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pinned",
-  "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "reason", "refresh",
+  "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "quiet", "reason", "refresh",
   "replace-existing", "requirements", "review-phases", "reviewer-driver", "root", "rung", "runtimes", "sandbox",
   "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "self-improve", "silence-timeout", "sizes",
   "skeptic-driver", "skill-scout", "skip-disk", "skip-gatekeepers", "source", "sources", "spec-engine",

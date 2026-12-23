@@ -1,4 +1,5 @@
 import type { SandboxConfig } from "../sandbox/runner.ts";
+import type { Problem, ProblemCode } from "./problems.ts";
 import type { AutonomyRung, FactoryDriverId, FactoryMcpPolicyConfig, PullRequestRecord, SddTask } from "../types.ts";
 
 export interface OpenQuestionRef {
@@ -16,7 +17,7 @@ export type FactoryAction =
   | { kind: "RUN_TWO_AXIS_REVIEW"; cycle: number; roles: ["reviewer_standards", "reviewer_spec"] }
   | { kind: "RUN_FIX_CYCLE"; cycle: number; blockingIssues: Array<Record<string, unknown>>; role: "implementer" }
   | { kind: "PAUSE_FOR_GATE"; gateId: string; stage: string; escalatedBy: string[]; requiredApprovers: string[] }
-  | { kind: "BLOCKED"; reason: string; stage: string }
+  | { kind: "BLOCKED"; reason: string; stage: string; problem: ProblemCode }
   | { kind: "DONE" };
 
 export interface WorkerBrief {
@@ -113,6 +114,10 @@ export interface WorkerResult {
   planWarning?: string;
   /** How much of the subscription is used, for tools that say so. */
   plan?: PlanLimit;
+  /** It ended normally, but without the verdict it was asked for. */
+  unreadable?: boolean;
+  /** It was not asked again after a rate limit, because the run has no time left. */
+  outOfTime?: boolean;
   /** Distinguishes silent hang kills from hard wall-clock overruns (IMP-015) */
   timeoutKind?: "silence" | "wall";
   /** Milliseconds elapsed since last observed stdout/stderr/heartbeat activity before exit/kill (IMP-015) */
@@ -142,6 +147,8 @@ export interface FactoryTimelineEntry {
   taskId?: string;
   worktree?: string;
   verdict: "PASS" | "FAIL" | "PAUSED" | "BLOCKED" | "DRY_RUN";
+  /** What went wrong. Every `FAIL` and `BLOCKED` has it. */
+  problem?: Problem;
   durationMs: number;
   usage?: TokenUsage;
   /** Distinguishes silent hang kills from hard wall-clock overruns (IMP-015) */
@@ -163,6 +170,8 @@ export interface FactoryRunResult {
     | "BUDGET_EXCEEDED"
     | "ENVIRONMENT_FAILURE"
     | "DRY_RUN";
+  /** Why it stopped without success. Null when a person stopped it. */
+  problem?: Problem | null;
   driver: FactoryDriverId;
   autonomyRung?: {
     requested: AutonomyRung;

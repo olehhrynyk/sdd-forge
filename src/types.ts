@@ -531,7 +531,7 @@ export interface SddContext {
     timestamp?: string;
   }>;
   gates: Record<string, SddGate>;
-  checks: Record<string, { status: string; ran_at?: string | null; failures?: string[]; artifact_sha?: string | null }>;
+  checks: Record<string, { status: string; ran_at?: string | null; command?: string; result?: string; failures?: string[]; artifact_sha?: string | null }>;
   /** Independent cross-driver/fresh-context phase review records (when review_every_phase is enabled) */
   phase_reviews?: Record<
     string,

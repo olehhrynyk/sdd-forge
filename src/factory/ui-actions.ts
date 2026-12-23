@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { computeTaskWaves, discoverProjects, listInitiatives, loadProject } from "../loader.ts";
+import { runCommand } from "../run-command.ts";
 import { acquireConcurrencySlot, resolveRepoStateDir } from "./concurrency.ts";
 import { computeStageArtifactSha } from "./reliability.ts";
 import {
@@ -497,15 +498,11 @@ export function buildInspectorPayload(
     let diffStat = "";
     let diffText = "";
     try {
-      const statProc = Bun.spawnSync(["git", "diff", "--stat"], { cwd: proj.rootDir, stdout: "pipe", stderr: "pipe" });
+      const statProc = runCommand(["git", "diff", "--stat"], { cwd: proj.rootDir });
       if (statProc.exitCode === 0) {
         diffStat = new TextDecoder().decode(statProc.stdout).trim();
       }
-      const diffProc = Bun.spawnSync(["git", "diff", "--no-color"], {
-        cwd: proj.rootDir,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
+      const diffProc = runCommand(["git", "diff", "--no-color"], { cwd: proj.rootDir });
       if (diffProc.exitCode === 0) {
         diffText = new TextDecoder().decode(diffProc.stdout);
       }

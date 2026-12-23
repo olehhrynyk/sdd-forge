@@ -8,6 +8,7 @@ import { BACKUP_DIR, FileJournal, listOnboardedPaths, ONBOARD_MANIFEST } from ".
 import { detectBaseBranch, detectDataSignals, detectTestCommand, pickDrivers } from "./repo-detect.ts";
 import { installGitPreCommitHook } from "./commit-hook.ts";
 import { validateProjectSchemas, type ProjectSchemaValidationReport } from "./typed-validator.ts";
+import { renderContract, renderProduct } from "./data-product/scaffold.ts";
 import type {
   AutonomyRung,
   ContextGraphProviderId,
@@ -171,7 +172,7 @@ function slugifyId(raw: string): string {
 }
 
 function commandExists(bin: string): boolean {
-  const proc = Bun.spawnSync(["which", bin], { stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawnSync(["which", bin], { stdout: "ignore", stderr: "ignore" });
   return proc.exitCode === 0;
 }
 
@@ -355,7 +356,7 @@ ${
 | **Product-Scoped Skills (Optional)** | \`.sdd/skills/<name>/SKILL.md\` | Drop custom skills/packs here or run \`bun run skills scout${rootFlag}\` / \`bun run skills add <path>${rootFlag}\`. |
 ${
   opts.odpsRel
-    ? `| **Data Product & Schema Contracts** | \`${opts.odpsRel}\` & \`${opts.odcsRel}\` | Open Data Product (ODPS 4.0) & Open Data Contract (ODCS v3.1) validated by \`bun run reconcile${rootFlag}\`. |`
+    ? `| **Data Product & Schema Contracts** | \`${opts.odpsRel}\` & \`${opts.odcsRel}\` | Open Data Product (ODPS) & Open Data Contract (ODCS) validated by \`bun run reconcile${rootFlag}\`. |`
     : ""
 }
 
@@ -893,146 +894,20 @@ Or manage product skills via CLI:
       );
     }
 
-    // 9. Optional ODPS 4.0 & ODCS v3.1 contracts when open-data-product pack is active
+    // 9. The product file and its data contract, when the open-data-product pack is active
     if (odpsRel && odcsOutRel) {
-      const safeDesc = (manifest.goal ?? `Managed Data Product for ${title}`).replaceAll('"', '\\"');
-      put(
-        odpsRel,
-          `schema: "https://opendataproducts.org/v4.0/schema/odps.yaml"
-version: "4.0"
-
-product:
-  details:
-    en:
-      name: "${title}"
-      productID: "${domain}-${projectId}-v1"
-      valueProposition: "${safeDesc}"
-      description: "${safeDesc}"
-      productSeries: "${domain}"
-      visibility: "internal"
-      status: "draft"
-      type: "derived data"
-  dataHolder:
-    organization: "${domain} Domain Team"
-    owner: "data-product-owner@company.internal"
-    steward: "data-engineering@company.internal"
-  contract:
-    id: "odcs-${domain}-${projectId}-001"
-    type: "ODCS"
-    contractVersion: "3.1.0"
-    contractURL: "${odcsOutRel}"
-  license:
-    name: "Internal-Data-License"
-    title:
-      en: "Internal Enterprise Data Product License"
-    url: "https://opendataproducts.org/v4.0/"
-  SLA:
-    declarative:
-      default:
-        name:
-          en: "Standard Batch SLA"
-        dimensions:
-          - dimension: "availability"
-            objective: 99.5
-            unit: "percent"
-          - dimension: "freshness"
-            objective: 1440
-            unit: "minutes"
-  dataQuality:
-    declarative:
-      default:
-        dimensions:
-          - dimension: "completeness"
-            objective: 100
-            unit: "percent"
-            description: "Primary keys are 100% non-null"
-          - dimension: "uniqueness"
-            objective: 100
-            unit: "percent"
-            description: "Primary keys are 100% unique"
-  pricingPlans:
-    declarative:
-      en:
-        - name: "Internal Access"
-          priceCurrency: "USD"
-          price: "0.00"
-          billingDuration: "month"
-          unit: "recurring"
-          SLA:
-            $ref: "#/product/SLA/declarative/default"
-          dataQuality:
-            $ref: "#/product/dataQuality/declarative/default"
-  dataAccess:
-    ${tableName}:
-      outputPortType: "SQL"
-      authenticationMethod: "internal"
-      format: "sqlite"
-      accessURL: "data/warehouse.sqlite#${tableName}"
-      specsURL: "${odcsOutRel}"
-`,
-        "missing-or-force",
-      );
-      put(
-        odcsOutRel,
-          `apiVersion: "v3.1.0"
-kind: "DataContract"
-id: "odcs-${domain}-${projectId}-001"
-name: "${tableName}"
-version: "0.1.0"
-status: "draft"
-domain: "${domain}"
-dataProduct: "${domain}-${projectId}-v1"
-
-servers:
-  - server: "local-sqlite"
-    type: "sqlite"
-    environment: "local"
-    path: "data/warehouse.sqlite"
-    location: "data/warehouse.sqlite"
-
-schema:
-  - name: "${tableName}"
-    logicalType: "object"
-    physicalType: "table"
-    physicalName: "${tableName}"
-    properties:
-      - name: "record_id"
-        logicalType: "string"
-        physicalType: "TEXT"
-        primaryKey: true
-        primaryKeyPosition: 1
-        required: true
-        unique: true
-        classification: "internal"
-      - name: "as_of_date"
-        logicalType: "date"
-        physicalType: "TEXT"
-        required: true
-        classification: "internal"
-
-quality:
-  - type: "library"
-    dimension: "completeness"
-    metric: "nullValues"
-    mustBe: 0
-    severity: "error"
-    arguments:
-      property: "record_id"
-  - type: "library"
-    dimension: "uniqueness"
-    metric: "duplicateValues"
-    mustBe: 0
-    severity: "error"
-    arguments:
-      property: "record_id"
-
-slaProperties:
-  - property: "availability"
-    value: 99.5
-    unit: "percent"
-`,
-        "missing-or-force",
-      );
+      const scaffold = {
+        domain,
+        name: projectId,
+        title,
+        purpose: manifest.goal ?? `Managed Data Product for ${title}`,
+        table: tableName,
+        owner: "data-product-owner@company.internal",
+        steward: "data-engineering@company.internal",
+        sqlitePath: "data/warehouse.sqlite",
+      };
+      put(odpsRel, renderProduct(scaffold), "missing-or-force");
+      put(odcsOutRel, renderContract(scaffold), "missing-or-force");
     }
 
     // 10. Monorepo products get package.json scripts; other repositories use the `sdd` command instead

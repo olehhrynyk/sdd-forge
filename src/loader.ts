@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { FRAMEWORK_ROOT, frameworkRef, isFrameworkRef, resolveConfiguredPath, toProjectResources } from "./framework.ts";
+import { productIdOf, renderContract, renderProduct } from "./data-product/scaffold.ts";
 import type {
   CompanionFile,
   DomainPackManifest,
@@ -306,7 +307,7 @@ export function discoverProjects(workspaceRoot: string): Array<{
 
 /**
  * Scaffolds a new domain-organized Data Product at `data-products/<domain>/<name>/`
- * with canonical `.sdd/`, ODPS 4.0 `odps.yaml`, ODCS v3.1 contract, and `package.json`.
+ * with canonical `.sdd/`, an ODPS `odps.yaml`, its ODCS data contract, and `package.json`.
  */
 export function scaffoldDataProduct(
   workspaceRoot: string,
@@ -326,7 +327,7 @@ export function scaffoldDataProduct(
     throw new Error(`Data product already exists at '${relPath}'.`);
   }
 
-  const productId = `${options.domain}-${options.name}-v1`;
+  const productId = productIdOf(options.domain, options.name);
   const title = options.title ?? `${options.domain} / ${options.name}`;
   const tableName = `mart_${options.name.replaceAll("-", "_")}`;
   const odcsRel = `contracts/odcs/${options.name}.odcs.yaml`;
@@ -505,7 +506,7 @@ capabilities:
 
   fs.writeFileSync(
     path.join(targetDir, ".sdd/constitution.md"),
-    `# Constitution: ${title} (${options.domain})\n\n1. Never expose raw PII in output ports.\n2. Every model write must be idempotent (MERGE / atomic partition overwrite).\n3. Keep ODPS 4.0 and ODCS v3.1 contracts synchronized with live schemas.\n`,
+    `# Constitution: ${title} (${options.domain})\n\n1. Never expose raw PII in output ports.\n2. Every model write must be idempotent (MERGE / atomic partition overwrite).\n3. Keep the ODPS product file and its ODCS contracts in step with the live schemas.\n`,
     "utf8",
   );
   fs.writeFileSync(path.join(targetDir, ".sdd/glossary.md"), `# Domain Glossary: ${options.domain}\n`, "utf8");
@@ -521,133 +522,17 @@ capabilities:
   );
   fs.writeFileSync(path.join(targetDir, `.sdd/specs/${options.name}/tasks.md`), `# Tasks: ${title}\n`, "utf8");
 
-  fs.writeFileSync(
-    path.join(targetDir, "odps.yaml"),
-    `schema: "https://opendataproducts.org/v4.0/schema/odps.yaml"
-version: "4.0"
-
-product:
-  details:
-    en:
-      name: "${title}"
-      productID: "${productId}"
-      valueProposition: "Governed ${options.domain} domain data product for ${options.name}."
-      description: "Domain-aligned data product managed via Pluggable SDD Framework."
-      productSeries: "${options.domain}"
-      visibility: "internal"
-      status: "draft"
-      type: "derived data"
-  dataHolder:
-    organization: "${options.domain} Domain Team"
-    owner: "${options.domain}-owner@company.internal"
-    steward: "${options.domain}-steward@company.internal"
-  contract:
-    id: "odcs-${options.domain}-${options.name}-001"
-    type: "ODCS"
-    contractVersion: "3.1.0"
-    contractURL: "${odcsRel}"
-  license:
-    name: "INTERNAL-ANALYTICS-1.0"
-    title:
-      en: "Internal Analytics Data Usage License"
-    url: "https://governance.company.internal/licenses/internal-analytics-1.0"
-  SLA:
-    declarative:
-      default:
-        name:
-          en: "Standard Batch SLA"
-        dimensions:
-          - dimension: "uptime"
-            objective: 99.5
-            unit: "percent"
-          - dimension: "latency"
-            objective: 60
-            unit: "minutes"
-  dataQuality:
-    declarative:
-      default:
-        dimensions:
-          - dimension: "completeness"
-            objective: 100
-            unit: "percent"
-          - dimension: "uniqueness"
-            objective: 100
-            unit: "percent"
-  pricingPlans:
-    declarative:
-      en:
-        - name: "Internal Domain Consumer"
-          priceCurrency: "USD"
-          price: "0.00"
-          billingDuration: "month"
-          unit: "recurring"
-          SLA:
-            $ref: "#/product/SLA/declarative/default"
-          dataQuality:
-            $ref: "#/product/dataQuality/declarative/default"
-  dataAccess:
-    SQL:
-      outputPortType: "SQL"
-      authenticationMethod: "OIDC-RBAC"
-      format: "table"
-      accessURL: "warehouse://${options.domain}/${tableName}"
-      specsURL: "${odcsRel}"
-`,
-    "utf8",
-  );
-
-  fs.writeFileSync(
-    path.join(targetDir, odcsRel),
-    `apiVersion: "v3.1.0"
-kind: "DataContract"
-id: "odcs-${options.domain}-${options.name}-001"
-name: "${tableName}"
-version: "0.1.0"
-status: "draft"
-domain: "${options.domain}"
-dataProduct: "${productId}"
-
-servers:
-  - server: "SQL"
-    type: "warehouse"
-    environment: "staging"
-
-schema:
-  - name: "${tableName}"
-    logicalType: "object"
-    physicalType: "table"
-    physicalName: "${options.domain}.${tableName}"
-    properties:
-      - name: "record_id"
-        logicalType: "string"
-        physicalType: "VARCHAR(64)"
-        primaryKey: true
-        primaryKeyPosition: 1
-        required: true
-        classification: "internal"
-      - name: "event_date_utc"
-        logicalType: "date"
-        physicalType: "DATE"
-        required: true
-        partitioned: true
-        classification: "internal"
-
-quality:
-  - type: "library"
-    dimension: "uniqueness"
-    metric: "duplicateValues"
-    mustBe: 0
-    severity: "error"
-    arguments:
-      property: "record_id"
-
-slaProperties:
-  - property: "availability"
-    value: 99.5
-    unit: "percent"
-`,
-    "utf8",
-  );
+  const scaffold = {
+    domain: options.domain,
+    name: options.name,
+    title,
+    purpose: `Governed data product of the ${options.domain} domain for ${options.name}.`,
+    table: tableName,
+    owner: `${options.domain}-owner@company.internal`,
+    steward: `${options.domain}-steward@company.internal`,
+  };
+  fs.writeFileSync(path.join(targetDir, "odps.yaml"), renderProduct(scaffold), "utf8");
+  fs.writeFileSync(path.join(targetDir, odcsRel), renderContract(scaffold), "utf8");
 
   fs.writeFileSync(
     path.join(targetDir, "package.json"),

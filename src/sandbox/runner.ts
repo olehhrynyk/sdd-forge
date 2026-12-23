@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import path from "node:path";
+import { runCommand } from "../run-command.ts";
 import { prepareSandboxCredentials, type SandboxProviderKind } from "./credentials.ts";
 import { startEgressProxy, type RunningEgressProxy } from "./egress-proxy.ts";
 import { DEFAULT_LLM_ALLOW_DOMAINS, type SandboxNetworkPolicy } from "./net-policy.ts";
@@ -71,16 +72,14 @@ export const SANDBOX_REMOVE_TIMEOUT_MS = 10_000;
 
 const defaultSyncProbe: SyncProbeRunner = (cmd, timeoutMs) => {
   try {
-    const proc = Bun.spawnSync(cmd, {
+    const proc = runCommand(cmd, {
       env: process.env, // explicit: Bun otherwise resolves the binary with the PATH from process start
-      stdout: "pipe",
-      stderr: "pipe",
       timeout: timeoutMs,
       killSignal: "SIGKILL",
     });
     return {
       ok: proc.exitCode === 0,
-      ...(proc.exitedDueToTimeout ? { timedOut: true } : {}),
+      ...(proc.timedOut ? { timedOut: true } : {}),
       stdout: new TextDecoder().decode(proc.stdout).trim(),
       stderr: new TextDecoder().decode(proc.stderr).trim(),
     };

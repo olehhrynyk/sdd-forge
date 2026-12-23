@@ -13,7 +13,7 @@
 | Governance Profile | `strict` |
 | Active Domain Packs | `data-engineering`, `open-data-product` |
 | VCS / PR | `PR-1` (`sdd/lviv-weather-forecast` -> `feat/lviv-weather-forecast`, status: `merged`) |
-| ODPS 4.0 Product | `weather-lviv-weather-forecast-v2` (ODPS v`4.0`, visibility: `public`, owner: `weather-owner@example.org`) |
+| ODPS Product | `weather-lviv-weather-forecast-v2` (ODPS `v1.1.0`, visibility: `public`, owner: `weather-owner@example.org`) |
 
 Public meteorological observations and forecasts for Lviv (49.8397, 24.0297), served read-only from data/serving.sqlite. Supersedes weather-lviv-weather-forecast-v1. Predictions use a 30-day training window and a 7-day horizon; source data may have gaps; predictions carry uncertainty, are not official forecasts, and must not be used as safety advice or for life-safety decisions.
 
@@ -74,7 +74,7 @@ flowchart TB
     MOD6["src/lviv_weather/serve.py"]
   end
   subgraph DataLayer["Storage, Contracts & Audit Layer"]
-    CONTRACT["ODPS 4.0 + ODCS v3.1 Contracts"]
+    CONTRACT["ODPS Product + ODCS Contracts"]
     AUDIT["Append-Only Audit TSV (.sdd/audit/)"]
   end
   subgraph GovLayer["SDD Governance, MCP & Orchestration"]
@@ -93,7 +93,7 @@ flowchart TB
 | Layer | Technology | Component / Role | Evidence |
 | --- | --- | --- | --- |
 | **Runtime & Language** | Bun 1.3+ / TypeScript + Python | Pipeline execution, CLI adapters, unit & property-based test runner (`bun test`) | `package.json`, `src/*.ts` |
-| **Data Contracts & Metadata** | ODPS 4.0 + ODCS v3.1.0 | Declarative product descriptor, SLAs, column lineage, PII classification & quality rules | `odps.yaml`, `contracts/odcs/*.odcs.yaml` |
+| **Data Contracts & Metadata** | ODPS v1.1.0 + ODCS v3.1.0 | Declarative product descriptor, SLAs, column lineage, PII classification & quality rules | `odps.yaml`, `contracts/odcs/*.odcs.yaml` |
 | **MCP Tooling & Context Graph** | `sqlite_readonly_mcp`, `sdd_context_graph` | Read-only DB metadata inspection, code/data context graph, and pluggable VCS/PR transport | `.mcp.json`, `.sdd/tools.yaml` |
 | **AI Agent Runtimes** | `claude-code`, `codex`, `antigravity` | Compiled skills, PreToolUse guardrails, and cross-driver execution | `.claude/`, `.agents/`, `CLAUDE.md`, `AGENTS.md` |
 | **Spec Engines & Governance** | `openspec` | Canonical `.sdd/` projection under `strict` profile (data-engineering, open-data-product) | `.sdd/config.yaml`, `openspec/`, `.specify/`, `.kiro/` |
@@ -240,4 +240,4 @@ All key architectural decisions are tracked in [`.sdd/adr/README.md`](../.sdd/ad
 - **Technical Design:** [`.sdd/specs/lviv-weather-forecast/design.md`](../.sdd/specs/lviv-weather-forecast/design.md)
 - **Task DAG:** [`.sdd/specs/lviv-weather-forecast/tasks.md`](../.sdd/specs/lviv-weather-forecast/tasks.md)
 - **ADR Index:** [`.sdd/adr/README.md`](../.sdd/adr/README.md)
-- **ODPS 4.0 Manifest:** [`odps.yaml`](../odps.yaml)
+- **ODPS Product File:** [`odps.yaml`](../odps.yaml)

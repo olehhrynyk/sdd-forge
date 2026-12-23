@@ -147,6 +147,8 @@
         "properties": {
           "status": { "type": "string", "enum": ["not_run", "pass", "fail"] },
           "ran_at": { "type": ["string", "null"] },
+          "command": { "type": "string", "description": "Repeats the check" },
+          "result": { "type": "string", "description": "What the command prints" },
           "failures": { "type": "array", "items": { "type": "string" } }
         }
       }

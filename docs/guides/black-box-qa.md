@@ -21,11 +21,27 @@ bun run qa run -- --root /path/to/any-repo \
   --db data/warehouse.sqlite \
   --odcs contracts/orders.odcs.yaml
 
-# 3. Or run from a standalone declarative qa-target.yaml (fail CI on critical/high verified bugs with --strict)
+# 3. Or run from a standalone declarative qa-target.yaml (--strict: see "Reading the Result")
 bun run qa run -- --root /path/to/any-repo --config qa-target.yaml --strict
 ```
 
+If the API needs a login, put it in an environment variable and add `--auth-env NAME`.
+
 Outputs are written to `.qa-reports/qa-findings.{json,md}` (or `.sdd/audit/qa/qa-findings.{json,md}` inside SDD Forge projects).
+
+### Reading the Result
+
+"0 findings" says nothing without the number of checks behind it, so the report has both:
+
+- **`Checks`**: how many checks gave an answer, per surface. A surface without one does not count as evaluated.
+- **`UNTESTED`** (`required: true` in the JSON): what you asked for and did not run, for example because a file is missing, a tool is not installed or the request budget is used up. This is never reported as a bug of the product.
+- **`Skipped`**: what nobody asked for, but you should know. For example the operations that change data, or a page that scripts fill in.
+
+| Exit code of `--strict` | Meaning |
+|---|---|
+| `0` | Everything you asked for was checked, without critical or high bugs |
+| `1` | Critical or high bugs |
+| `2` | No such bugs, but something you asked for was not tested |
 
 ---
 
@@ -39,7 +55,7 @@ min_repro_runs: 2           # 2/2 consistent failures -> verified; 1/2 -> non-bl
 # --allow-mcp-exec, --allow-external-evals) are CLI-only and ignored in qa-target.yaml.
 allow_hosts: []             # Non-loopback hosts require BOTH allow_hosts AND CLI --allow-non-local
 budgets:
-  max_requests: 50
+  max_requests: 200
   max_duration_ms: 60000
   max_artifact_bytes: 262144
   max_redirects: 3
@@ -50,15 +66,17 @@ requirements:
 surfaces:
   ui:
     url: http://127.0.0.1:3000
-    routes: ["/", "/orders"]
-    expect_text: ["Orders Dashboard"]
+    routes:
+      - /
+      - {path: /orders, expect_text: ["Orders"]}   # Text for this page
+    expect_text: ["My Shop"]                       # Text on at least one of the pages
     forbid_text: ["Unhandled Runtime Error", "TypeError:"]
     # Optional: runs locally installed Playwright CLI when present (never auto-downloads)
     playwright_spec: tests/e2e/smoke.spec.ts
 
   api:
     base_url: http://127.0.0.1:8000
-    openapi: openapi.json       # Auto-extracts GET routes + invokes `schemathesis` if on PATH
+    openapi: openapi.json       # Calls the GET routes and compares the answers with their schemas
     hurl_dir: qa/hurl           # Optional: runs `hurl --test` if on PATH
     routes:
       - name: Health endpoint
@@ -66,6 +84,9 @@ surfaces:
         path: /health
         expected_status: 200
         expect_json_keys: ["status"]
+      - {path: "/orders?limit=1", expected_status: 200, expect_max_items: 1}
+      - {path: /admin/users, expected_status: 401, auth: false}                 # Without the login of --auth-env
+      - {method: POST, path: /orders, json: {qty: -1}, expected_status: 422}    # Needs --allow-mutations --env local
 
   data:
     # Supported engines: sqlite | postgres | mysql | duckdb | mcp
@@ -82,14 +103,30 @@ surfaces:
         expect_min_rows: 1
 ```
 
+### API Surface
+
+From the OpenAPI file (3.x or Swagger 2), without any config, QA:
+
+- **calls every `GET` operation** and compares the status and the JSON with the file. A documented 404 is no excuse when a list should be there. Ids for `/orders/{id}` come from the answer of `/orders`, else from an `example`; with an invented id only a crash or a wrong shape counts.
+- **tries wrong input**: an unknown id, and values the file forbids. How the API refuses them is its choice, but it may not crash.
+- **tests the login**: an operation with `security` may not answer without a login, or with a wrong one. With `--auth-env NAME` it is also called with the right one. The file says in which header; `surfaces.api.auth: {header, scheme}` says it when the file does not.
+
+Operations that change data are listed, not called. Write a route with a `json` body for them. Paths of routes are under `base_url`, also when that has a path of its own (`http://127.0.0.1:8000/api/v1`).
+
+### UI Surface
+
+QA reads the HTML and runs no scripts. It checks the status, the texts, leaked secrets, and that every script, style and image from the same host exists. A text that a script may add counts as not tested, because only a browser can tell: use `playwright_spec`.
+
 ### Database-Agnostic Data Surface (Not Just SQLite)
 
 | `surfaces.data.engine` | How It Connects (Strictly Read-Only, Zero npm Deps) |
 |---|---|
-| **`sqlite`** *(default)* | Built-in `bun:sqlite` (`{ readonly: true }` + `PRAGMA query_only = ON`) + ODCS v3.1 reconciliation. |
+| **`sqlite`** *(default)* | Built-in `bun:sqlite` (`{ readonly: true }` + `PRAGMA query_only = ON`) + ODCS v3 contract checks. |
 | **`postgres` / `mysql`** | Built-in Bun 1.3 `Bun.sql` using env-only `dsn_env: QA_DB_URL` (inline credentials in config are rejected). |
 | **`duckdb`** | Auto-detected `duckdb -readonly -json` CLI (supports DuckDB files, Parquet, and Iceberg tables). |
 | **`mcp`** | Invokes any read-only warehouse/DB MCP server (`mcp_server` + `mcp_tool` in `.mcp.json` — e.g. Snowflake, BigQuery, Databricks, Postgres, or `sqlite-readonly-mcp`). |
+
+**ODCS quality rules.** With `odcs:` set and a SQLite file, QA runs the contract's `sql` rules and the library metrics `nullValues`, `missingValues`, `invalidValues`, `duplicateValues` and `rowCount`, on tables (`schema[].quality`) and columns (`properties[].quality`). A rule it cannot run (`text`, `custom`, a variable without a default) and a contract it cannot check (another engine, a missing file) are listed under **Skipped**. Read that list: "0 findings" does not cover what is on it.
 
 Every engine passes through the same mechanical `validateReadOnlySql()` wall (`SELECT` / `WITH` / `PRAGMA` / `EXPLAIN` only; DML/DDL/multi-statement queries are blocked).
 
@@ -116,7 +153,7 @@ Every engine passes through the same mechanical `validateReadOnlySql()` wall (`S
 ## 4. Safety Guardrails & Anti-"Bug Slop" Policy
 
 1. **Loopback-Only Default, Streaming Caps & Redirect SSRF Revalidation:** Only `127.0.0.1`, `localhost`, and `[::1]` are contacted by default. Every `3xx` redirect `Location` hop is revalidated so a loopback endpoint cannot bounce the QA runner to internal/cloud metadata IPs (`169.254.169.254`). Non-local hosts require **both** `allow_hosts` in config **and** CLI `--allow-non-local` (and `QA_ALLOWED_HOSTS` only includes remote hosts when `--allow-non-local` is set). HTTP and AI probes keep their `AbortController` timeout active through streaming body reads, cancelling streams immediately at `max_artifact_bytes`.
-2. **CLI-Only Privileged Opt-Ins & External Runner Trust Boundary:** Repo `qa-target.yaml` can **never** self-authorize mutations, external runners, MCP command execution, live AI `POST` inference, external AI evals, or Postgres/MySQL `dsn_env` selection — those require explicit operator CLI flags with strict boolean parsing (`--allow-mutations --env local|disposable`, `--allow-external-runners`, `--allow-mcp-exec`, `--allow-mcp-env V1,V2`, `--allow-external-evals`, `--dsn-env VAR`). External binaries (`schemathesis`, `hurl`, `playwright`, `duckdb`, `mf`, `dbt`, `cubejs`) resolve strictly from system `PATH` (never repo `node_modules/.bin`), MCP commands never expand ambient secrets into CLI `args`, and QA `.mcp.json` `env` blocks only expand ambient vars explicitly listed in `--allow-mcp-env`. `environment: production` unconditionally blocks mutations and live AI `POST`. Hurl runs with `--max-redirs 0` and statically rejects non-`.hurl` targets, empty audits, `location`, `connect-to`, `resolve`, `proxy`, `unix-socket`, `output`, non-allowlisted hosts, dynamic URL templates, and non-standard/unauthorized HTTP methods. **Playwright trust boundary:** `--allow-external-runners` executes local Playwright specs as trusted local code (passing `QA_BASE_URL`, `QA_ALLOWED_HOSTS`, `QA_ALLOW_MUTATIONS`, without network-sandboxing browser code — run only on trusted/disposable repos or inside a network-isolated container).
+2. **CLI-Only Privileged Opt-Ins & External Runner Trust Boundary:** Repo `qa-target.yaml` can **never** self-authorize mutations, external runners, MCP command execution, live AI `POST` inference, external AI evals, or Postgres/MySQL `dsn_env` selection — those require explicit operator CLI flags with strict boolean parsing (`--allow-mutations --env local|disposable`, `--allow-external-runners`, `--allow-mcp-exec`, `--allow-mcp-env V1,V2`, `--allow-external-evals`, `--dsn-env VAR`, `--auth-env VAR`). A login leaves this machine only for a host the operator names on the command line. External binaries (`schemathesis`, `hurl`, `playwright`, `duckdb`, `mf`, `dbt`, `cubejs`) resolve strictly from system `PATH` (never repo `node_modules/.bin`), MCP commands never expand ambient secrets into CLI `args`, and QA `.mcp.json` `env` blocks only expand ambient vars explicitly listed in `--allow-mcp-env`. `environment: production` unconditionally blocks mutations and live AI `POST`. Hurl runs with `--max-redirs 0` and statically rejects non-`.hurl` targets, empty audits, `location`, `connect-to`, `resolve`, `proxy`, `unix-socket`, `output`, non-allowlisted hosts, dynamic URL templates, and non-standard/unauthorized HTTP methods. **Playwright trust boundary:** `--allow-external-runners` executes local Playwright specs as trusted local code (passing `QA_BASE_URL`, `QA_ALLOWED_HOSTS`, `QA_ALLOW_MUTATIONS`, without network-sandboxing browser code — run only on trusted/disposable repos or inside a network-isolated container).
 3. **Real Read-Only DB Transactions, Host-Checked DSNs & Report-Subfolder Confinement:** Postgres (`SET TRANSACTION READ ONLY`) and MySQL (pinned `reserve()` connection + `START TRANSACTION READ ONLY`, failing closed without `reserve()`) execute inside real read-only transactions + unconditional `ROLLBACK` + dangerous-function blocking, validate DSN hostnames against loopback / `allow_hosts + --allow-non-local`, and require CLI `--dsn-env` (always connect using a least-privilege read-only DB role). Report output paths (`output.*`) in repo config are strictly confined inside a dedicated report subdirectory (`.qa-reports/` / `.sdd/audit/qa/` or operator `--out <subdir>`; `--out .` is refused) with `lstatSync` + `realpathSync` checks on every segment, and OpenAPI specs are likewise repo-confined and size-capped (2 MB).
 4. **2/2 Repro Confirmation (`verified` vs. `flaky`):** Every failing probe is re-executed `min_repro_runs` times (default `2`). Only consistent `2/2` failures become `status: "verified"` and count toward `--strict` blocking failures; intermittent `1/2` failures are quarantined as non-blocking `flaky`.
 5. **Deduplication & Deep Secret/PII Redaction:** Findings collapse deterministically by SHA-256 fingerprint (`surface + target + failureClass + normalizedSignature`), and all outputs (including `evidence[]` and DB row samples) scrub `SECRET_PATTERNS`, multiline PEM private-key blocks, plaintext JSON and `key=value` / `key: value` credentials (`password`, `token`, `secret`, `api_key`, `Bearer ...`), auth headers, sensitive URL query parameters, and raw email/phone/SSN/credit-card PII.
@@ -165,7 +202,15 @@ In `.sdd/config.yaml`, `factory` enforces bounded retries across both implementa
 
 ---
 
-## 6. Consuming Findings via File or Read-Only MCP
+## 6. How Good Is It?
+
+[`evals/qa-shop/`](../../evals/qa-shop/) has a small shop with known bugs, each behind its own switch. `bun run qa:shop` switches them on one at a time and shows which ones QA finds, with only addresses and files (`Flags`) and with a config written from the requirements (`Config`). It also runs QA on the shop without bugs, where it may find nothing.
+
+[`bugs.ts`](../../evals/qa-shop/bugs.ts) says which bugs QA is expected to find, and `tests/qa-shop.test.ts` holds it to that. The others need someone who tries things out: a button that does nothing, a delete that does not delete. To let an agent try, start the shop with `bun run qa:shop serve <new folder>` and give the agent that folder and the address, never this repository.
+
+---
+
+## 7. Consuming Findings via File or Read-Only MCP
 
 Any coding agent (Claude Code, Codex, Antigravity, Cursor, or an SDD Factory fix loop) can consume the ledger directly from disk (`qa-findings.json` / `qa-findings.md`) **or** mount the strictly read-only stdio MCP server:
 
@@ -185,7 +230,7 @@ bun run qa mcp -- --report /path/to/.qa-reports/qa-findings.json
 ```
 
 Exposed tools (strictly read-only — **zero raw binary bytes, zero shell execution, and zero ledger mutation**):
-- `qa_list_findings({ severity?, surface?, status?, limit? })`
+- `qa_list_findings({ severity?, surface?, status?, limit? })` *(also returns `checks` and `notTested`)*
 - `qa_get_finding({ id })`
 - `qa_get_repro({ id })` *(includes sanitized `artifacts[]` relative paths when present)*
 

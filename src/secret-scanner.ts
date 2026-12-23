@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { checkInputFileBlob } from "./inputs-hygiene.ts";
+import { runCommand } from "./run-command.ts";
+import { SECRET_PATTERNS } from "./secret-patterns.ts";
+
+export { SECRET_PATTERNS };
 
 export interface SecretFinding {
   rule: string;
@@ -15,27 +19,6 @@ export interface SecretScanResult {
   findings: SecretFinding[];
   filesScanned: number;
 }
-
-export const SECRET_PATTERNS: Array<{ id: string; label: string; regex: RegExp }> = [
-  { id: "anthropic-api-key", label: "Anthropic API key", regex: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/ },
-  { id: "openai-api-key", label: "OpenAI API key", regex: /\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/ },
-  { id: "github-pat", label: "GitHub token", regex: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b/ },
-  { id: "gitlab-pat", label: "GitLab token", regex: /\bglpat-[A-Za-z0-9_-]{20,}\b/ },
-  { id: "aws-access-key", label: "AWS Access Key ID", regex: /\bAKIA[0-9A-Z]{16}\b/ },
-  { id: "gcp-api-key", label: "Google/GCP API key", regex: /\bAIza[0-9A-Za-z_-]{35}\b/ },
-  { id: "slack-token", label: "Slack token", regex: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/ },
-  { id: "stripe-live-key", label: "Stripe live secret key", regex: /\bsk_live_[0-9a-zA-Z]{24,}\b/ },
-  {
-    id: "private-key-block",
-    label: "Private cryptographic key block",
-    regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/,
-  },
-  {
-    id: "db-url-with-password",
-    label: "Database URL with embedded password",
-    regex: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s/]+:(?!replace|placeholder|changeme|example|password|\$\{)[^@\s]{6,}@/i,
-  },
-];
 
 export function isForbiddenSecretFile(relPath: string): { forbidden: boolean; reason?: string } {
   const norm = relPath.replaceAll("\\", "/").replace(/^\.\//, "");
@@ -98,7 +81,7 @@ export function isGitleaksAvailable(binOverride?: string): boolean {
   if (process.env.SDD_SECRET_SCANNER?.toLowerCase() === "builtin") return false;
   const bin = binOverride ?? process.env.SDD_GITLEAKS_BIN?.trim() ?? "gitleaks";
   try {
-    const proc = Bun.spawnSync([bin, "version"], { stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawnSync([bin, "version"], { stdout: "ignore", stderr: "ignore" });
     return proc.exitCode === 0;
   } catch {
     return false;
@@ -129,7 +112,7 @@ export function scanDirectorySecretsWithGitleaks(
     glArgs.push("--config", cfgPath);
   }
 
-  const gl = Bun.spawnSync(glArgs, { cwd: cfgRoot, stdout: "pipe", stderr: "pipe" });
+  const gl = runCommand(glArgs, { cwd: cfgRoot });
   if (gl.exitCode === 0) {
     return { ran: true, findings: [] };
   }
@@ -154,7 +137,7 @@ export function scanDirectorySecretsWithGitleaks(
 }
 
 function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
-  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const proc = runCommand(["git", ...args], { cwd });
   return {
     ok: proc.exitCode === 0,
     stdout: new TextDecoder().decode(proc.stdout).trim(),
@@ -204,7 +187,7 @@ export function scanStagedSecrets(rootDir: string): SecretScanResult {
     if (fs.existsSync(cfgPath)) {
       glArgs.push("--config", cfgPath);
     }
-    const gl = Bun.spawnSync(glArgs, { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+    const gl = runCommand(glArgs, { cwd: rootDir });
     if (gl.exitCode !== 0) {
       const out = `${new TextDecoder().decode(gl.stdout)}\n${new TextDecoder().decode(gl.stderr)}`.trim();
       const summaryLine =
@@ -252,7 +235,7 @@ export function scanStagedSecrets(rootDir: string): SecretScanResult {
     const inputsIdx = normRel === "inputs" ? -1 : normRel.startsWith("inputs/") ? 0 : normRel.indexOf("/inputs/");
     if (inputsIdx === -1) continue;
     const subInputsRel = inputsIdx === 0 ? normRel : normRel.slice(inputsIdx + 1);
-    const blobProc = Bun.spawnSync(["git", "show", `:${rel}`], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+    const blobProc = runCommand(["git", "show", `:${rel}`], { cwd: rootDir });
     if (blobProc.exitCode !== 0) continue;
     const blobBytes = new Uint8Array(blobProc.stdout);
     const hygieneFindings = checkInputFileBlob(subInputsRel, blobBytes);

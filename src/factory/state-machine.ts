@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { syncAdrsFromContext } from "../architecture-docs.ts";
-import { evaluateStageGate } from "../gatekeeper.ts";
+import { evaluateStageGate, stageCheckRecord } from "../gatekeeper.ts";
 import { computeTaskWaves, loadProject, resolveContextRelPath, resolveEffectiveGates } from "../loader.ts";
 import type { LoadedProject, SddContext } from "../types.ts";
 import { atomicWriteFileSync } from "./concurrency.ts";
@@ -114,9 +114,14 @@ export function planNextFactoryAction(
     return { kind: "DONE" };
   }
 
+  /** A stage starts over without a passed check. While its review is being settled, a repair that broke the check goes back there. */
+  const needsAuthor = (check: string, reviewed: string) =>
+    ctx.checks?.[check]?.status !== "pass" &&
+    !(reviewEveryPhase && ctx.checks?.[check]?.status === "fail" && ctx.phase_reviews?.[reviewed]?.status === "fail");
+
   // Stage 0: Discovery (+ optional Cross-Driver Phase Review & Gate 1)
   if (stage === "prep" || stage === "discovery") {
-    if (ctx.checks?.explainer?.status !== "pass") {
+    if (needsAuthor("explainer", "discovery")) {
       return { kind: "RUN_STAGE", stage: "discovery", role: "explainer" };
     }
     if (reviewEveryPhase && ctx.phase_reviews?.discovery?.status !== "pass") {
@@ -159,7 +164,7 @@ export function planNextFactoryAction(
     if (qaMode === "agent-then-human" && openQs.length > 0) {
       return { kind: "RUN_ANSWERER", stage: "requirements", openQuestions: openQs, role: "answerer" };
     }
-    if (ctx.checks?.interviewer?.status !== "pass") {
+    if (needsAuthor("interviewer", "requirements")) {
       return { kind: "RUN_STAGE", stage: "requirements", role: "interviewer" };
     }
     if (reviewEveryPhase && ctx.phase_reviews?.requirements?.status !== "pass") {
@@ -180,7 +185,7 @@ export function planNextFactoryAction(
 
   // Stage 2: Specification (+ Optional Phase Review + Gate 3)
   if (stage === "specification") {
-    if (ctx.checks?.spec?.status !== "pass") {
+    if (needsAuthor("spec", "specification")) {
       return { kind: "RUN_STAGE", stage: "specification", role: "spec_author" };
     }
     if (reviewEveryPhase && ctx.phase_reviews?.specification?.status !== "pass") {
@@ -201,7 +206,7 @@ export function planNextFactoryAction(
 
   // Stage 3: Planning (+ Optional Phase Review + Gate 4)
   if (stage === "planning") {
-    if (ctx.checks?.planner?.status !== "pass") {
+    if (needsAuthor("planner", "planning")) {
       return { kind: "RUN_STAGE", stage: "planning", role: "planner" };
     }
     if (reviewEveryPhase && ctx.phase_reviews?.planning?.status !== "pass") {
@@ -220,7 +225,7 @@ export function planNextFactoryAction(
     // Fall through to Stage 4 ready wave computation
     const dag = computeTaskWaves(ctx.tasks ?? []);
     if (!dag.valid) {
-      return { kind: "BLOCKED", stage: "planning", reason: `Invalid task DAG: ${dag.errors.join("; ")}` };
+      return { kind: "BLOCKED", stage: "planning", problem: "check-failed", reason: `Invalid task DAG: ${dag.errors.join("; ")}` };
     }
     const doneIds = new Set((ctx.tasks ?? []).filter((t) => t.status === "done").map((t) => t.id));
     const readyWave = (ctx.tasks ?? []).filter(
@@ -257,7 +262,7 @@ export function planNextFactoryAction(
 
     const dag = computeTaskWaves(ctx.tasks ?? []);
     if (!dag.valid) {
-      return { kind: "BLOCKED", stage: "implementation", reason: `Invalid task DAG: ${dag.errors.join("; ")}` };
+      return { kind: "BLOCKED", stage: "implementation", problem: "check-failed", reason: `Invalid task DAG: ${dag.errors.join("; ")}` };
     }
 
     const doneIds = new Set((ctx.tasks ?? []).filter((t) => t.status === "done").map((t) => t.id));
@@ -265,7 +270,7 @@ export function planNextFactoryAction(
     if (remaining.length > 0) {
       const readyWave = remaining.filter((t) => (t.blocked_by ?? []).every((dep) => doneIds.has(dep)));
       if (readyWave.length === 0) {
-        return { kind: "BLOCKED", stage: "implementation", reason: "No ready tasks left in DAG frontier." };
+        return { kind: "BLOCKED", stage: "implementation", problem: "check-failed", reason: "No ready tasks left in DAG frontier." };
       }
       // Compute wave number for observability
       const waveIdx =
@@ -284,6 +289,7 @@ export function planNextFactoryAction(
         return {
           kind: "BLOCKED",
           stage: "validation",
+          problem: "repair-gave-up",
           reason: `Circuit breaker tripped: ${openBlocking.length} blocking issue(s) remain after ${fixCyclesUsed}/${maxFixCycles} fix cycle(s): ${openBlocking.map((i) => i.description).join("; ").slice(0, 400)}`,
         };
       }
@@ -330,7 +336,7 @@ export function planNextFactoryAction(
     return { kind: "DONE" };
   }
 
-  return { kind: "BLOCKED", stage, reason: `Unknown SDD stage '${stage}'` };
+  return { kind: "BLOCKED", stage, problem: "other", reason: `Unknown SDD stage '${stage}'` };
 }
 
 /**
@@ -405,6 +411,7 @@ export function approveGate(
       runId: `gate-reject-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       initiativeId: ctx.initiative.id,
       kind: "gate_rejection",
+      problem: { code: "rejected-by-person", stage: ctx.stage.current },
       failureClass: `gate_rejection:${gateId}`,
       layer: "Harness",
       subsystem: "human-gate-review",
@@ -473,6 +480,7 @@ export function rejectGate(
       runId: `gate-reject-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       initiativeId: ctx.initiative.id,
       kind: "gate_rejection",
+      problem: { code: "rejected-by-person", stage: ctx.stage.current },
       failureClass: `gate_rejection:${gateId}`,
       layer: "Harness",
       subsystem: "human-gate-review",
@@ -536,11 +544,7 @@ export function recordHumanAnswers(
     interviewerGateOk = check.ok;
     interviewerFailures = check.failures;
     ctx.checks = ctx.checks ?? {};
-    ctx.checks.interviewer = {
-      status: check.ok ? "pass" : "fail",
-      ran_at: now,
-      failures: check.failures,
-    };
+    ctx.checks.interviewer = stageCheckRecord(check, { verifyOutputFilesOnDisk: false });
     ctx.stage.status = check.ok ? "awaiting_gate" : "check_failed";
   } else {
     ctx.stage.status = "awaiting_answers";

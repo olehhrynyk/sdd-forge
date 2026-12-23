@@ -1,4 +1,5 @@
 import { normalizeUsage } from "./usage.ts";
+import { notInstalled } from "../factory/problems.ts";
 import type { TokenUsage, WorkerBrief, WorkerDriver, WorkerResult } from "../factory/types.ts";
 import { type CallKind, isMeasured, keepPlan, readSpend, recordCall, type SpendRow, type SpendSource, starterHistory, usageColumns } from "./ledger.ts";
 
@@ -72,7 +73,8 @@ export function meterDriver(raw: WorkerDriver, context: MeterContext): WorkerDri
         result = await raw.dispatch(watched);
       } catch (err) {
         const seconds = (performance.now() - started) / 1000;
-        book(latest ?? guessUsage(rootDir, raw.id, brief.model, seconds), seconds, "error");
+        // Without its program no agent has worked
+        if (!notInstalled(err, brief)) book(latest ?? guessUsage(rootDir, raw.id, brief.model, seconds), seconds, "error");
         throw err;
       }
       if (result.plan) keepPlan(rootDir, result.plan);

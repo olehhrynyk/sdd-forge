@@ -10,7 +10,7 @@ This document is the canonical blueprint for the **Pluggable Spec-Driven Develop
    - The framework's real value is the **canonical `.sdd/` state machine, deterministic gatekeepers, Domain Packs, ODPS/ODCS contracts, and audit trail** — not vendor-locked orchestration boilerplate.
    - Keep a zero-dependency local Bun runner (`factory.runner: local`) as the default for instant laptop demos and CI, while compiling natively to production-grade OSS orchestrators (**Kestra**, **OpenAI Symphony**) and sandboxed harnesses (**OpenHands**, **Claude Code**, **Codex**, **Google Antigravity CLI**).
 2. **Mechanical Guardrails Before LLM Judgment; LLM Judgment Before Human Interruption**
-   - Deterministic scripts (`sdd check --stage ...`, `PreToolUse` hooks, SQL/DDL static checks, ODPS 4.0 / ODCS v3.1 validators, SHA-256 upstream lock checks) catch structural, PII, secret, and drift errors for **$0.00** before spending LLM tokens or pausing a human reviewer.
+   - Deterministic scripts (`sdd check --stage ...`, `PreToolUse` hooks, SQL/DDL static checks, ODPS / ODCS validators, SHA-256 upstream lock checks) catch structural, PII, secret, and drift errors for **$0.00** before spending LLM tokens or pausing a human reviewer.
 3. **Separation of Powers (Cross-Driver Independence)**
    - The agent that authors a spec or code slice should never be the sole judge of its own work. Independent **read-only reviewers** (`stage_reviewer`, `reviewer_standards`, `reviewer_spec`) and **verification-only Stage 6 verifiers** (`verifier`) can run on a completely different model/driver (e.g., `claude-cli` authoring + `codex-cli`, `antigravity-cli`, or `openhands` auditing) with structured JSON verdicts.
 4. **Sparse Context Pointers & Task-Scoped Slicing**
@@ -38,7 +38,7 @@ flowchart TB
 
     subgraph L2 ["Layer 2: Pluggable Domain Packs (skills/packs/)"]
         DP_DE["data-engineering\n/sdd-scan, /sdd-reconcile, PII/MERGE/null/SLA guards"]
-        DP_ODPS["open-data-product\nODPS 4.0 + ODCS v3.1 authoring & cross-validation"]
+        DP_ODPS["open-data-product\nODPS + ODCS authoring & cross-validation"]
         DP_API["backend-api\n/sdd-api-scan, /sdd-smoke-verify, OpenAPI/authz gates"]
     end
 
@@ -109,7 +109,7 @@ flowchart TD
     end
 
     subgraph S2 ["STAGE 2 — SPECIFICATION & CONTRACTS"]
-        SPEC["Spec Author (/sdd-spec)\nAssumptions, REQ-*, seams, design.md\n+ ODPS 4.0 & ODCS v3.1 + auto-recompile"]
+        SPEC["Spec Author (/sdd-spec)\nAssumptions, REQ-*, seams, design.md\n+ ODPS & ODCS + auto-recompile"]
         REV2["Check + Cross-Driver Phase Review"]
         G3{{"Gate 3: Spec & Contract Approval"}}
     end
@@ -170,7 +170,7 @@ flowchart TD
 |---|---|---|---|
 | **Agent Runtimes** | `all` (`claude-code`, `codex`) | Claude Code, OpenAI Codex *(extensible via `adapters/runtimes/*.yaml`)* | `stack.runtimes`, `adapters.runtimes` |
 | **Spec Engines** | `all` (`openspec`, `github-speckit`, `kiro`) | Native `.sdd/`, OpenSpec, GitHub Spec Kit, Kiro | `stack.spec_engines`, `adapters.spec_engine` |
-| **Domain Packs** | `data-engineering` | `data-engineering`, `open-data-product` (ODPS 4.0 + ODCS v3.1), `backend-api` | `domain_packs` in `.sdd/config.yaml` |
+| **Domain Packs** | `data-engineering` | `data-engineering`, `open-data-product` (ODPS + ODCS), `backend-api` | `domain_packs` in `.sdd/config.yaml` |
 | **Worker Drivers** | `mock` *(CLI override per role)* | `claude-cli`, `codex-cli`, `antigravity-cli` (official unmodified `agy -p` CLI, `--sandbox` for readonly/verify), `openhands` (HTTP Agent Server or headless CLI, any LiteLLM/Ollama model), `mock` | `factory.driver`, `factory.role_drivers`, `--driver`, `--reviewer-driver`, `--answerer-driver`, `--verifier-driver` |
 | **Orchestrator Runners** | **`local`** *(zero Docker)* | `local` (built-in Bun loop), `kestra` (`.kestra/sdd-factory.yaml` + `infra/kestra-openhands/`), `symphony` (`WORKFLOW.md`), `all` | `factory.runner`, `--factory-runner` |
 | **VCS / Pull Requests** | `local-git` (`cli`) | `local-git`, `github`, `gitlab`, `disabled` over `cli` or `mcp` (`git-pr-mcp.ts` / external MCP) | `factory.vcs`, `--vcs`, `--vcs-transport` |
@@ -204,6 +204,9 @@ Domain packs automatically promote gates from `auto` to `human` and attach requi
 - **Cycle 1** performs an exhaustive single-pass audit across all `src/`, `tests/`, and `scripts/` files.
 - **Fix Cycles** receive the exact numbered findings and sweep all matching occurrences repo-wide.
 - **Cycle > 1** performs convergent re-verification of prior blocking findings and fix regressions only (preventing infinite review scope creep), capped by `max_fix_cycles` (circuit breaker halts cleanly as `BLOCKED`).
+- **Small fixes** follow the same rule from the second review on (`fixReviewTask()` in `src/fix.ts`): reviewers get the change before and after the repair and the earlier findings. New observations become warnings, which `sdd fix` lists for the person who approves. In each further review, a reviewer repeats its earlier warnings that still apply; the others are closed.
+- **Phase reviews** start with the Factory's own check (`sdd check --stage ...`), also after each repair. A failed check goes back to the author without a paid review. Command and result go into `checks` and the audit trail, and to the reviewer. That record is the Factory's: reviewers are told not to hold gaps in it against the author.
+- **Which inputs count** is one rule for all reviewers (`src/factory/review-rules.ts`): only those that the request, the requirements, the code or its tests show can block.
 - Compiled projections (`openspec/`, `.specify/`, `.kiro/`) automatically recompile after `specification`, `planning`, and `PHASE_FIX` so reviewers never inspect stale projections.
 
 ---
@@ -264,16 +267,16 @@ Spec size is mechanically guarded (`spec_max_lines` soft warning at 350 lines, `
   - **Stage 1 (`requirements` / Q&A / Gate 2)**: Automatically writes `.sdd/adr/NNNN-*.md` + `.sdd/adr/README.md` and backfills `decision.adr_ref` in `.sdd/context.yaml` the moment decisions are confirmed — before Spec or Code starts (manual ADRs preserved verbatim).
   - **Stage 2 (`specification` / Gate 3)**: Automatically generates `Draft (As-Designed)` **`docs/SOLUTION-ARCHITECTURE.md`** before Gate 3 review so Tech Leads review architecture before coding begins.
   - **Stage 6 (`DONE` / `bun run report`)**: Refreshes `Final (As-Built & Verified)` **`docs/SOLUTION-ARCHITECTURE.md`** with:
-    1. Executive Overview & ODPS 4.0 Product Identity
+    1. Executive Overview & ODPS Product Identity
     2. **System Context & Data Flow Diagram** (Mermaid `flowchart LR`)
     3. **Components & Technology Stack Diagram** (Mermaid `flowchart TB` with parsed real module import edges) + **7-Layer Technology Stack & Integrations Table**
-    4. Data Model, ODCS v3.1 Contract & Read-Only SQLite Schema Inventory
+    4. Data Model, ODCS Contract & Read-Only SQLite Schema Inventory
     5. Complete ADR Log
     6. Security, Privacy & Governance Controls
     7. Operational Runbook, Verification & Cost Telemetry
     8. Artifact Links
 - **Presentation & Governance Reports (`bun run report [-- --dag]`)**:
-  - Produces `reports/sdd-delivery-report.md` and self-contained offline `reports/sdd-delivery-report.html` evaluating all live checks across 5 categories (Stage Gatekeepers, Framework & Integrity, ODPS 4.0 & ODCS v3.1, Live Schema Conformance, Stage 6 Reconciliation) plus actual vs. estimated USD/token spend.
+  - Produces `reports/sdd-delivery-report.md` and self-contained offline `reports/sdd-delivery-report.html` evaluating all live checks across 5 categories (Stage Gatekeepers, Framework & Integrity, ODPS & ODCS, Live Schema Conformance, Stage 6 Reconciliation) plus actual vs. estimated USD/token spend.
   - Passing `--dag` emits an opt-in **Execution DAG** (`reports/sdd-execution-dag.md` + `.html`) visualizing every executed agent, task wave, skill, and gate.
 
 ---
@@ -297,7 +300,7 @@ Beyond the 7-stage SDD workflow, the Factory enforces a production reliability a
    - **Artifact-Hash-Bound Approvals (`artifact_sha`) & Per-REQ Incremental Invalidation (`spec_slice_sha`)**: Startup recovery-as-reconciliation cleans orphaned worktrees, invalidates gates/phase reviews whose artifacts drifted post-sign-off, and resets **only** tasks whose referenced `REQ-*` spec slice changed (plus transitive `blocked_by` dependents), preserving unaffected green tasks.
    - **Autonomy Rungs (`--rung`), Diff Undo-Cost Tiers (`NO_UNDO` / `CLEANUP_UNDO` / `ONE_CLICK_UNDO`) & Outcome-Calibrated Trust (`src/factory/trust-ledger.ts`, IMP-013)**: `investigate` (read-only), `draft` (completes all reversible work & parks once before promote/merge with a self-contained **4-box Human Approval Evidence Package** at `.sdd/audit/approval-package-<gate>.md`), `autopilot` (auto-steps down to `draft` on `NO_UNDO` diffs, `odps.status=active`, `visibility=public`, or `pii_candidates > 0`), and `full-autopilot`. Post-merge outcomes (`merged | reverted | escaped_defect | held`) are logged in `.sdd/audit/trust-outcomes.jsonl`; exceeding `factory.trust_calibration.max_revert_rate` (default 5%) or recording any `NO_UNDO` revert automatically demotes `autopilot`/`full-autopilot` -> `draft`.
    - **Multi-PR Whole-Run Worktree Isolation, Slot Leases, 429 Backpressure & Verification Attestation (`src/factory/concurrency.ts`, `src/factory/dispatcher.ts`, IMP-013)**: Sharded initiatives execute Stages 0–6 inside dedicated git worktrees with atomic temp-rename persistence, locked monotonic `PR-N` allocation under `<git-common-dir>/sdd-state/`, cross-process slot leases (`max_concurrent_initiatives` released immediately on `PAUSED_AT_GATE`, `max_global_llm_workers`), shared provider `429` cooldown/jittered retry, head/base-bound `VerificationAttestation` (blocking stale commits and unapproved `NO_UNDO` auto-merges), and `provider-native` GitHub Merge Queue / GitLab Merge Train delegation.
-   - **Idempotent External Commitments (`actionId`) & `$0.00` Pre-Flight Change Check (`--if-changed`)**: Deterministic VCS action keys suppress duplicate PR comments/approvals/commits across crash/resume, and `--if-changed` exits `NO_CHANGE` in <20ms with `$0.00` spent when nothing changed.
+   - **Idempotent External Commitments (`actionId`) & `$0.00` Pre-Flight Change Check (`--if-changed`)**: Deterministic VCS action keys suppress duplicate PR comments/approvals/commits across crash/resume, and `--if-changed` exits `NO_CHANGE` before any agent starts (`$0.00`) when nothing changed since the last run finished, paused or got stuck on the work itself (`needsChange` in `src/factory/problems.ts`). Stops that can pass by themselves are tried again.
 4. **Operational Learning & Fleet Scale**:
    - **`bun run factory retro [-- --emit-constraints]`**: Computes Harness/Loop/Graph layer attribution, Cost per Accepted Artifact, Self-Recovery Rate, Re-Read/Cache Token Waste Audit, cross-run Schedule Health (`.sdd/audit/factory-runs.tsv`), and reviewable `.sdd/audit/postmortem-constraints.yaml` drafts (never auto-applied).
    - **`bun run factory inbox`**: Single-screen morning approval & blocker digest across all `data-products/**` and sharded initiatives.

@@ -27,6 +27,15 @@
       "type": "array",
       "items": { "type": "string", "enum": ["ui", "api", "data", "semantic", "ai", "cross-surface"] }
     },
+    "checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "bySurface"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "bySurface": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } }
+      }
+    },
     "toolsDetected": {
       "type": "object",
       "additionalProperties": { "type": "boolean" }
@@ -40,7 +49,8 @@
         "properties": {
           "surface": { "type": "string" },
           "adapter": { "type": "string" },
-          "reason": { "type": "string" }
+          "reason": { "type": "string" },
+          "required": { "type": "boolean" }
         }
       }
     },

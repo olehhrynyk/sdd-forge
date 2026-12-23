@@ -39,6 +39,20 @@ bun run stack -- --factory headless --factory-runner kestra
 bun run stack -- --factory headless --factory-runner symphony
 ```
 
+What `--if-changed` does depends on how the last run ended:
+
+| The last run | The next scheduled run |
+|---|---|
+| Finished, or waits for an approval | `NO_CHANGE`, exit code 0 |
+| Got stuck on the work itself: repairs used up, tests or checks fail, an agent changed nothing | `NO_CHANGE`, but it says "still BLOCKED" with the reason and ends with exit code 1. No agent starts until something changes |
+| Reached the [cost limit](costs-and-limits.md) of its initiative | `BUDGET_EXCEEDED` again, exit code 1. No agent starts until the limit is higher |
+| Stopped for a reason that can pass by itself: a login, the network, a time limit | Tries again |
+
+- **What counts as a change:** the product's files and settings, committed or not, and the initiative's own branch with the folder it is checked out in. Commits to other products do not count while the initiative has its own branch.
+- **To try again without a change,** start the run without `--if-changed`. It gets new repair rounds.
+- **An approval always counts:** `factory resume --approve <gate> --if-changed` records it and goes on.
+- **The runner must keep its folder.** The comparison is stored in `.sdd/audit/last-run-fingerprint*.txt`, which is not committed. In a fresh clone, as on GitHub-hosted runners, there is nothing to compare with, so every scheduled run starts agents if there is work left. Use a self-hosted runner or Kestra with a permanent folder, or start the run by an event instead of a clock.
+
 ---
 
 ## 3. Daily Morning Triage with `factory inbox`
@@ -71,7 +85,11 @@ bun run factory inbox
 2. **Blocked / Stalled / Environment Failures** — surfaces stuck runs, exhausted fix cycles, or CLI quota/auth failures with the exact blocker reason.
 3. **Healthy / Completed** — confirms green products plus trust-calibration status (`merged`, `reverted`, revert rate).
 
-> **Tip:** Schedule `bun run factory inbox` in a morning CI job or Kestra flow and post the output to Slack/Teams so reviewers only open PRs that need human judgment.
+> **Tip:** Schedule `bun run factory inbox -- --quiet` in a morning job and post its output to Slack or Teams. It lists only what waits for a person and prints nothing when nothing does, so a message always means work:
+> ```bash
+> todo=$(bun run factory inbox -- --quiet)
+> if [ -n "$todo" ]; then post-to-slack "$todo"; fi   # post-to-slack: your own command
+> ```
 
 ---
 
@@ -116,6 +134,7 @@ data-products/<domain>/<product>/
 │       ├── <initiative>.tsv                    # Append-only chronological audit trail (every scan, worker, review, gate, reconcile, VCS op)
 │       ├── factory-timeline.json               # Detailed JSON trace of the latest run (steps, models, durations, timeouts, tokens, USD, issues)
 │       ├── factory-runs.tsv                    # Cross-run ledger (status, rung, fix cycles, tokens, USD) — powers `factory retro`
+│       ├── incidents.jsonl                     # What went wrong in each run: code, stage, version and a short text
 │       ├── resolved-issues.jsonl               # Auto-archived `status: fixed` findings pruned from `.sdd/context.yaml#issues` on clean pass
 │       ├── approval-package-<gate>.md          # 4-box Human Approval Evidence Package (artifacts, ADRs, checks, undo tier, approve cmd)
 │       ├── slices/<runId>-T-XX.md              # Exact task-scoped REQ-* spec slice handed to each Stage 4 worker
@@ -125,8 +144,8 @@ data-products/<domain>/<product>/
 │       ├── garden-tasks.yaml                   # Reviewable tech-debt micro-tasks emitted by `factory garden --emit-plan`
 │       ├── postmortem-constraints.yaml         # Stage 7 guardrail proposals emitted by `factory retro --emit-constraints`
 │       └── last-run-fingerprint.txt            # Workspace hash powering `$0.00` `--if-changed` no-op detection
-├── odps.yaml                                   # Open Data Product Specification (ODPS 4.0)
-├── contracts/odcs/<product>.odcs.yaml          # Open Data Contract Standard (ODCS v3.1) linked to live tables
+├── odps.yaml                                   # Open Data Product Standard (ODPS)
+├── contracts/odcs/<product>.odcs.yaml          # Open Data Contract Standard (ODCS) linked to live tables
 ├── docs/SOLUTION-ARCHITECTURE.md               # Auto-generated As-Designed / As-Built architecture doc with Mermaid diagrams
 ├── src/ · scripts/ · tests/ · app/             # Implementation, reconciliation scripts, tests & serving app
 ├── data/                                       # Local warehouses / Iceberg / SQLite databases [gitignored]

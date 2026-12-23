@@ -8,7 +8,7 @@ min_repro_runs: 2           # 2/2 consistent failures -> verified; 1/2 -> non-bl
 allow_hosts: []             # Non-loopback hosts require BOTH allow_hosts AND CLI --allow-non-local
 
 budgets:
-  max_requests: 50
+  max_requests: 200
   max_duration_ms: 60000
   max_artifact_bytes: 262144
   max_redirects: 3
@@ -22,8 +22,8 @@ surfaces:
     url: http://127.0.0.1:3000
     routes:
       - /
-    expect_text:
-      - ""
+      # - {path: /orders, expect_text: ["Orders"]}   # Text for this page only
+    # expect_text: ["My Shop"]                       # Text that at least one of the pages shows
     forbid_text:
       - Unhandled Runtime Error
       - "TypeError:"
@@ -33,7 +33,8 @@ surfaces:
   # --- API Surface (comment out if no HTTP API) ---
   api:
     base_url: http://127.0.0.1:8000
-    # openapi: openapi.json      # Auto-extracts GET routes + uses `schemathesis` if installed
+    # openapi: openapi.json      # Calls every GET route and compares the answers with their schemas
+    # auth: {header: X-API-Key, scheme: ""}   # Only if the OpenAPI file does not say how; the login itself comes from --auth-env
     # hurl_dir: qa/hurl          # Runs `hurl --test` if installed
     routes:
       - name: Health check
@@ -42,6 +43,9 @@ surfaces:
         expected_status: 200
         expect_json_keys:
           - status
+      # - {path: "/orders?limit=1", expected_status: 200, expect_max_items: 1}
+      # - {path: /admin/users, expected_status: 401, auth: false}     # Without the login of --auth-env
+      # - {method: POST, path: /orders, json: {qty: -1}, expected_status: 422}   # Needs --allow-mutations --env local
 
   # --- Data Surface (comment out if no DB/warehouse) ---
   data:

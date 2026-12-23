@@ -1,0 +1,130 @@
+# The data contract of product.odps.yaml, in the Open Data Contract Standard (ODCS) v3.1.0.
+# Reference: https://bitol-io.github.io/open-data-contract-standard/v3.1.0/
+apiVersion: v3.1.0
+kind: DataContract
+
+id: odcs-customer-orders-daily-001 # the contractId of the output ports
+name: customer_orders_daily
+version: 1.0.0
+status: active # proposed | draft | active | deprecated | retired
+domain: commerce
+
+description:
+  purpose: Columns, meaning, personal data, quality rules and service levels of the customer orders mart.
+  limitations: Amounts are integer cents in UTC, without currency conversion.
+  usage: Join on order_id, or on customer_email_hash for customers.
+
+servers:
+  - server: warehouse
+    type: snowflake # for a platform that ODCS does not list, such as SQLite, use custom
+    environment: production
+    account: company-analytics
+    database: analytics
+    schema: mart
+  - server: files
+    type: s3
+    environment: production
+    location: s3://analytics-data-products/commerce/customer_orders_daily/*.parquet
+    format: parquet
+
+schema:
+  - name: customer_orders_daily
+    logicalType: object
+    physicalType: table
+    description: One row for each order.
+    # Rules about the whole table
+    quality:
+      - type: sql
+        dimension: conformity
+        description: Net revenue is never negative
+        query: SELECT COUNT(*) FROM {object} WHERE net_revenue_cents < 0
+        mustBe: 0
+        severity: error
+    properties:
+      - name: order_id
+        logicalType: string
+        physicalType: VARCHAR(64)
+        primaryKey: true
+        primaryKeyPosition: 1
+        required: true
+        unique: true
+        classification: internal # public | internal | confidential | restricted
+        criticalDataElement: true
+        description: Identifies the order.
+        # Rules about one column
+        quality:
+          - metric: nullValues
+            dimension: completeness
+            mustBe: 0
+            severity: error
+          - metric: duplicateValues
+            dimension: uniqueness
+            mustBe: 0
+            severity: error
+      - name: order_date_utc
+        logicalType: date
+        physicalType: DATE
+        required: true
+        partitioned: true
+        partitionKeyPosition: 1
+        classification: internal
+        description: Day of the order in UTC. The table is partitioned by it.
+      - name: customer_id
+        logicalType: string
+        physicalType: VARCHAR(64)
+        required: true
+        classification: internal
+        description: The customer, from the deduplicated customer snapshot.
+      - name: customer_email_hash
+        logicalType: string
+        physicalType: CHAR(64)
+        required: false
+        classification: internal
+        transformLogic: SHA256(LOWER(TRIM(raw.customers.customer_email)) || :salt)
+        description: Salted hash of the email. The email and phone number themselves are not in the table.
+      - name: gross_revenue_cents
+        logicalType: integer
+        physicalType: BIGINT
+        required: true
+        classification: internal
+        description: Order amount before discount, in cents.
+      - name: discount_cents
+        logicalType: integer
+        physicalType: BIGINT
+        required: true
+        classification: internal
+        transformLogic: COALESCE(raw.orders.discount_cents, 0)
+        description: Discount in cents. A missing discount is 0.
+      - name: net_revenue_cents
+        logicalType: integer
+        physicalType: BIGINT
+        required: true
+        classification: internal
+        criticalDataElement: true
+        transformLogic: GREATEST(gross_revenue_cents - discount_cents, 0)
+        description: Order amount after discount, in cents. Never negative.
+
+slaProperties:
+  - property: availability
+    value: 99.5
+    unit: percent
+  - property: frequency
+    value: 1
+    unit: day
+  - property: latency
+    value: 60
+    unit: minutes
+    description: The day is complete one hour after the 02:00 UTC cutoff.
+
+team:
+  name: Commerce Data Platform
+  members:
+    - username: data-product-owner@company.internal
+      role: owner
+    - username: data-steward@company.internal
+      role: steward
+
+roles:
+  - role: analytics_reader
+    access: read
+    firstLevelApprovers: Data Product Owner

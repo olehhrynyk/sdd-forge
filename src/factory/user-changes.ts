@@ -2,7 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { listManagedPaths } from "../managed-files.ts";
+import { runCommand } from "../run-command.ts";
 import { atomicWriteFileSync, resolveRepoStateDir } from "./concurrency.ts";
+import { RunError } from "./problems.ts";
 import { matchesAllowedOutputPath } from "./scope-guard.ts";
 
 /**
@@ -27,12 +29,7 @@ interface HeldState {
 }
 
 function git(args: string[], cwd: string, stdin?: string): { ok: boolean; stdout: string; stderr: string } {
-  const proc = Bun.spawnSync(["git", ...args], {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-    ...(stdin !== undefined ? { stdin: Buffer.from(stdin) } : {}),
-  });
+  const proc = runCommand(["git", ...args], { cwd, ...(stdin !== undefined ? { stdin: Buffer.from(stdin) } : {}) });
   return { ok: proc.exitCode === 0, stdout: proc.stdout.toString(), stderr: proc.stderr.toString().trim() };
 }
 
@@ -200,7 +197,7 @@ export function setStagedFilesAside(checkout: string): () => void {
   const edited = new Set(list());
   const partly = staged.filter((f) => edited.has(f));
   if (partly.length > 0) {
-    throw new Error(`Partly staged changes in ${checkout} would be lost: ${partly.join(", ")}. Commit, stash or fully stage them, then run again.`);
+    throw new RunError("local-changes", `Partly staged changes in ${checkout} would be lost: ${partly.join(", ")}. Commit, stash or fully stage them, then run again.`);
   }
   unstageHeldFiles(checkout, staged);
   return () => void git(["add", "-A", ...PATHSPEC_STDIN], checkout, staged.map((f) => `:(top,literal)${f}`).join("\0"));
@@ -214,7 +211,7 @@ export function stageFactoryChanges(rootDir: string): boolean {
   if (held.length === 0 && leaveOut.length === 0) return git(["add", "-A"], rootDir).ok;
   unstageHeldFiles(rootDir, held);
   const add = git(["add", "-A", ...PATHSPEC_STDIN], rootDir, excluding(held));
-  if (!add.ok) throw new Error(`Could not stage changes without your uncommitted files: ${add.stderr}`);
+  if (!add.ok) throw new RunError("environment", `Could not stage changes without your uncommitted files: ${add.stderr}`);
   // Not part of the exclusions above: git refuses to exclude something that .gitignore already covers
   if (leaveOut.length > 0) git(["reset", "-q", ...PATHSPEC_STDIN], rootDir, leaveOut.map((g) => `:(top,glob)${g}`).join("\0"));
   return !git(["diff", "--cached", "--quiet"], rootDir).ok;

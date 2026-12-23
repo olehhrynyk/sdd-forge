@@ -22,16 +22,10 @@ export function createTempStarterRepo(prefix = "sdd-fixture-"): string {
   for (const dir of ["skills", "adapters"]) {
     fs.cpSync(path.join(REPO_ROOT, dir), path.join(tmp, dir), { recursive: true });
   }
-  const odpsTpl = path.join(REPO_ROOT, "skills/packs/open-data-product/templates/odps-4.0.template.yaml");
-  const odcsTpl = path.join(REPO_ROOT, "skills/packs/open-data-product/templates/odcs-3.1.template.yaml");
-  if (fs.existsSync(odpsTpl) && fs.existsSync(odcsTpl)) {
-    fs.mkdirSync(path.join(tmp, "contracts/odcs"), { recursive: true });
-    fs.cpSync(odcsTpl, path.join(tmp, "contracts/odcs/starter.odcs.yaml"));
-    const odpsContent = fs
-      .readFileSync(odpsTpl, "utf8")
-      .replaceAll("./odcs-3.1.template.yaml", "./contracts/odcs/starter.odcs.yaml");
-    fs.writeFileSync(path.join(tmp, "odps.yaml"), odpsContent, "utf8");
-  }
+  const templates = path.join(REPO_ROOT, "skills/packs/open-data-product/templates");
+  fs.mkdirSync(path.join(tmp, "contracts/odcs"), { recursive: true });
+  fs.cpSync(path.join(templates, "contract.odcs.yaml"), path.join(tmp, "contracts/odcs/starter.odcs.yaml"));
+  fs.cpSync(path.join(templates, "product.odps.yaml"), path.join(tmp, "odps.yaml"));
   return tmp;
 }
 

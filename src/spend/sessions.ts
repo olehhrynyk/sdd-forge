@@ -4,6 +4,7 @@ import path from "node:path";
 import { ClaudeOutput, normalizeUsage } from "./usage.ts";
 import { atomicWriteFileSync } from "../factory/concurrency.ts";
 import type { PlanLimit } from "../factory/types.ts";
+import { runCommand } from "../run-command.ts";
 import { spendDir } from "./ledger.ts";
 
 /**
@@ -113,7 +114,7 @@ function readCodexLog(file: string): LogSummary {
 
 /** The main checkout and every worktree of this repository. */
 function foldersOf(rootDir: string): string[] {
-  const list = Bun.spawnSync(["git", "worktree", "list", "--porcelain"], { cwd: rootDir, stdout: "pipe", stderr: "ignore" });
+  const list = runCommand(["git", "worktree", "list", "--porcelain"], { cwd: rootDir });
   const folders = list.exitCode === 0 ? [...list.stdout.toString().matchAll(/^worktree (.+)$/gm)].map((m) => m[1]) : [];
   return folders.length > 0 ? folders : [path.resolve(rootDir)];
 }

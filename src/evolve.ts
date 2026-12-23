@@ -41,6 +41,7 @@ import { buildFactoryRetro, type FactoryRetroReport } from "./factory/reliabilit
 import type { FactoryRunResult, FactoryTimelineEntry, TokenUsage, WorkerBrief, WorkerDriver, WorkerResult } from "./factory/types.ts";
 import { createVcsAdapter, type VcsAdapter } from "./factory/vcs/index.ts";
 import { loadProject } from "./loader.ts";
+import { runCommand } from "./run-command.ts";
 import { type CallKey, SpendLimitReached } from "./spend/limit.ts";
 import { PaidRun, recordEvolveOutcome } from "./spend/paid-run.ts";
 import type { FactoryDriverId, LoadedProject, PullRequestRecord, SelfImproveConfig, VcsProviderId } from "./types.ts";
@@ -231,7 +232,7 @@ export interface EtagCacheFetchResult {
 }
 
 function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
-  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const proc = runCommand(["git", ...args], { cwd });
   return {
     ok: proc.exitCode === 0,
     stdout: new TextDecoder().decode(proc.stdout).trim(),
@@ -558,14 +559,15 @@ export function evaluateRunFriction(
         const idxInitiative = headerCols.indexOf("initiative") >= 0 ? headerCols.indexOf("initiative") : 2;
         const idxStatus = headerCols.indexOf("status") >= 0 ? headerCols.indexOf("status") : 3;
         const idxFixCycles = headerCols.indexOf("fix_cycles") >= 0 ? headerCols.indexOf("fix_cycles") : 7;
-        const dataLines = rawLines.slice(1);
+        // Skipped runs say nothing about how the last one went
+        const dataLines = rawLines.slice(1).filter((line) => line.split("\t")[idxStatus] !== "NO_CHANGE");
         const initiativeId = project.context.initiative.id;
         // Prefer latest row for the active initiative; fall back to most recent row
         const matchingRows = initiativeId
           ? dataLines.filter((line) => line.split("\t")[idxInitiative] === initiativeId)
           : [];
         const selectedLine = matchingRows.length > 0 ? matchingRows[matchingRows.length - 1] : dataLines[dataLines.length - 1];
-        const cols = selectedLine.split("\t");
+        const cols = (selectedLine ?? "").split("\t");
         if (cols[idxStatus]) status = cols[idxStatus];
         if (cols[idxFixCycles] !== undefined && cols[idxFixCycles] !== "") {
           const parsedFixCycles = Number(cols[idxFixCycles]);
@@ -1711,7 +1713,7 @@ async function implementAndCheck(
     // These are for the agents. The framework's own test suite fails when it sees another model or the recursion guard
     const env = { ...process.env };
     for (const name of [...Object.values(MODEL_ENV).flat(), "SDD_SELF_IMPROVE_DEPTH"]) delete env[name];
-    const proc = Bun.spawnSync(verifyCmd, { cwd, env, stdout: "pipe", stderr: "pipe" });
+    const proc = runCommand(verifyCmd, { cwd, env });
     return { ok: proc.exitCode === 0, output: `${proc.stdout}\n${proc.stderr}`.trim().slice(-1500) };
   };
   const baselineEvalCount = countEvalCases(cwd);

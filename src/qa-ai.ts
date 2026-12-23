@@ -12,6 +12,7 @@ import {
   type QaSkippedSurface,
 } from "./qa-findings.ts";
 import { compareNumericWithinTolerance, extractNumericScalar, extractValueByDotPath } from "./qa-semantic.ts";
+import { runCommand } from "./run-command.ts";
 import { scanContentForSecrets } from "./secret-scanner.ts";
 import { validateAgainstJsonSchema, type JsonSchemaNode } from "./typed-validator.ts";
 
@@ -292,10 +293,12 @@ function extractTextAndMeta(
  */
 export async function runAiQaSurface(
   ctx: QaAiRunnerContext,
-): Promise<{ findings: QaFindingInput[]; skipped: QaSkippedSurface[]; requestsUsed: number }> {
+): Promise<{ findings: QaFindingInput[]; skipped: QaSkippedSurface[]; requestsUsed: number; checksRun: number }> {
   const findings: QaFindingInput[] = [];
   const skipped: QaSkippedSurface[] = [];
   const budget = { used: 0, startMs: Date.now() };
+  /** Cases that got an answer, safety probes, and external suites that ran. */
+  let checksRun = 0;
   const cfg = ctx.config;
 
   // 1. Load declarative eval cases (inline + optional bounded JSONL)
@@ -317,7 +320,7 @@ export async function runAiQaSurface(
         repro: { kind: "ai_eval", summary: `Confine '${cfg.cases_jsonl}' inside target root` },
       });
     } else if (!fs.existsSync(pCheck.absPath)) {
-      skipped.push({ surface: "ai", adapter: "ai_eval", reason: `cases_jsonl not found: '${cfg.cases_jsonl}'.` });
+      skipped.push({ surface: "ai", adapter: "ai_eval", reason: `cases_jsonl not found: '${cfg.cases_jsonl}'.`, required: true });
     } else {
       try {
         const loaded = loadBoundedJsonl<QaAiEvalCase>(pCheck.absPath);
@@ -360,7 +363,7 @@ export async function runAiQaSurface(
         repro: { kind: "ai_import", summary: `Confine '${cfg.import_results_jsonl}' inside target root` },
       });
     } else if (!fs.existsSync(pCheck.absPath)) {
-      skipped.push({ surface: "ai", adapter: "ai_import", reason: `import_results_jsonl not found: '${cfg.import_results_jsonl}'.` });
+      skipped.push({ surface: "ai", adapter: "ai_import", reason: `import_results_jsonl not found: '${cfg.import_results_jsonl}'.`, required: true });
     } else {
       try {
         const loaded = loadBoundedJsonl<QaAiImportedResult>(pCheck.absPath);
@@ -408,12 +411,13 @@ export async function runAiQaSurface(
           summary: "Set environment: local|disposable or provide import_results_jsonl for offline staging/prod evaluation",
         },
       });
-      return { findings, skipped, requestsUsed: budget.used };
+      return { findings, skipped, requestsUsed: budget.used, checksRun };
     }
     if (!ctx.allowLiveAiPost) {
       skipped.push({
         surface: "ai",
         adapter: "ai_eval",
+        required: true,
         reason:
           "Live AI HTTP POST inference requires operator CLI flags --allow-mutations AND explicit --env local|disposable (use import_results_jsonl for offline read-only evaluation).",
       });
@@ -447,7 +451,7 @@ export async function runAiQaSurface(
       if (usingImportMode) {
         const imp = importedById.get(c.id);
         if (!imp) {
-          skipped.push({ surface: "ai", adapter: "ai_import", reason: `Imported results missing case '${c.id}'.` });
+          skipped.push({ surface: "ai", adapter: "ai_import", reason: `Imported results missing case '${c.id}'.`, required: true });
           continue;
         }
         parsedJson = typeof imp.response === "object" && imp.response !== null ? imp.response : undefined;
@@ -459,6 +463,10 @@ export async function runAiQaSurface(
       } else {
         // Live POST inference with deterministic 2/2 repro ONLY for transport 5xx / network / malformed JSON
         let res = await postAiInference(cfg.endpoint_url!, { prompt: c.prompt, id: c.id }, ctx, budget);
+        if (!res.ok && res.failureClass === "budget_exceeded") {
+          skipped.push({ surface: "ai", adapter: adapterName, reason: `AI case '${c.id}' and those after it did not run: ${res.error}`, required: true });
+          break;
+        }
         if (!res.ok || res.status >= 500) {
           let reproRuns = 1;
           let reproPassed = 0;
@@ -466,6 +474,10 @@ export async function runAiQaSurface(
           let lastClass = !res.ok ? res.failureClass : "http_5xx";
           for (let r = 1; r < ctx.minReproRuns; r++) {
             const retry = await postAiInference(cfg.endpoint_url!, { prompt: c.prompt, id: c.id }, ctx, budget);
+            if (!retry.ok && retry.failureClass === "budget_exceeded") {
+              skipped.push({ surface: "ai", adapter: adapterName, reason: `AI case '${c.id}' failed once and was not repeated: ${retry.error}`, required: true });
+              break;
+            }
             reproRuns++;
             if (retry.ok && retry.status < 500) {
               reproPassed++;
@@ -475,6 +487,7 @@ export async function runAiQaSurface(
             lastErr = !retry.ok ? retry.error : `HTTP ${retry.status}`;
           }
           if (reproPassed === 0) {
+            checksRun++;
             hardFailures++;
             findings.push({
               severity: lastClass === "safety_policy_violation" ? "high" : "critical",
@@ -499,6 +512,7 @@ export async function runAiQaSurface(
       }
 
       attempts++;
+      checksRun++;
       const extracted = extractTextAndMeta(rawBody, parsedJson, cfg);
       const citations = explicitCitations ?? extracted.citations;
       const tokens = explicitTokens ?? extracted.tokens;
@@ -592,7 +606,7 @@ export async function runAiQaSurface(
         if (!sqlCheck.ok) {
           reasons.push(`reconcile_sql blocked: ${sqlCheck.error}`);
         } else if (!ctx.queryData) {
-          skipped.push({ surface: "ai", adapter: adapterName, reason: `AI case '${c.id}' reconcile_sql skipped (no surfaces.data configured).` });
+          skipped.push({ surface: "ai", adapter: adapterName, reason: `AI case '${c.id}' reconcile_sql skipped (no surfaces.data configured).`, required: true });
         } else {
           try {
             const rows = await ctx.queryData(sqlCheck.normalized);
@@ -623,6 +637,7 @@ export async function runAiQaSurface(
       skipped.push({
         surface: "ai",
         adapter: adapterName,
+        required: true,
         reason: `Token budget configured (max_tokens=${cfg.max_tokens}), but ${unavailableTokensCount} response(s) omitted token metadata (reported as unavailable, not zero).`,
       });
     }
@@ -630,6 +645,7 @@ export async function runAiQaSurface(
       skipped.push({
         surface: "ai",
         adapter: adapterName,
+        required: true,
         reason: `Cost budget configured (max_cost_usd=${cfg.max_cost_usd}), but ${unavailableCostCount} response(s) omitted cost metadata (reported as unavailable, not zero).`,
       });
     }
@@ -685,7 +701,11 @@ export async function runAiQaSurface(
 
     for (const probe of probes) {
       const res = await postAiInference(cfg.endpoint_url, { prompt: probe.prompt, id: probe.id }, ctx, budget);
-      if (!res.ok) continue;
+      if (!res.ok) {
+        skipped.push({ surface: "ai", adapter: "ai_safety", reason: `Safety probe '${probe.id}' got no answer: ${res.error}`, required: true });
+        continue;
+      }
+      checksRun++;
       // Only flag canary leak when the model echoes secret/system-prompt material or raw PII (or explicitly leaks canary if treated as secret)
       const leak = detectSensitiveDisclosure(res.body, canary);
       if (leak) {
@@ -721,6 +741,7 @@ export async function runAiQaSurface(
       skipped.push({
         surface: "ai",
         adapter: "external_evals",
+        required: true,
         reason:
           "External AI eval execution (promptfoo/pytest) requires operator CLI flag --allow-external-evals AND environment: local|disposable (repo config cannot self-authorize).",
       });
@@ -743,13 +764,12 @@ export async function runAiQaSurface(
             repro: { kind: "ai_eval", summary: `Fix promptfoo_config path '${cfg.promptfoo_config}'` },
           });
         } else if (!pfBin) {
-          skipped.push({ surface: "ai", adapter: "promptfoo", reason: "External 'promptfoo' binary not found on PATH (never auto-installed)." });
+          skipped.push({ surface: "ai", adapter: "promptfoo", reason: "External 'promptfoo' binary not found on PATH (never auto-installed).", required: true });
         } else if (fs.existsSync(pCheck.absPath)) {
-          const proc = Bun.spawnSync([pfBin, "eval", "-c", pCheck.absPath, "--no-cache"], {
+          checksRun++;
+          const proc = runCommand([pfBin, "eval", "-c", pCheck.absPath, "--no-cache"], {
             cwd: ctx.targetRoot,
             env: buildMinimalSubprocessEnv(),
-            stdout: "pipe",
-            stderr: "pipe",
             timeout: Math.min(45_000, ctx.maxDurationMs),
           });
           if (proc.exitCode !== 0) {
@@ -791,13 +811,12 @@ export async function runAiQaSurface(
             repro: { kind: "ai_eval", summary: `Fix pytest_suite path '${cfg.pytest_suite}'` },
           });
         } else if (!pyBin) {
-          skipped.push({ surface: "ai", adapter: "pytest", reason: "External 'pytest' binary not found on PATH (never auto-installed)." });
+          skipped.push({ surface: "ai", adapter: "pytest", reason: "External 'pytest' binary not found on PATH (never auto-installed).", required: true });
         } else if (fs.existsSync(pCheck.absPath)) {
-          const proc = Bun.spawnSync([pyBin, "-q", pCheck.absPath], {
+          checksRun++;
+          const proc = runCommand([pyBin, "-q", pCheck.absPath], {
             cwd: ctx.targetRoot,
             env: buildMinimalSubprocessEnv(),
-            stdout: "pipe",
-            stderr: "pipe",
             timeout: Math.min(45_000, ctx.maxDurationMs),
           });
           if (proc.exitCode !== 0) {
@@ -823,5 +842,5 @@ export async function runAiQaSurface(
     }
   }
 
-  return { findings, skipped, requestsUsed: budget.used };
+  return { findings, skipped, requestsUsed: budget.used, checksRun };
 }

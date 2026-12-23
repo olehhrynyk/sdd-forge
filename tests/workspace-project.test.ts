@@ -92,7 +92,7 @@ describe("Workspace Active-Project & Domain-Organized Data Products", () => {
     // Verify ODPS 4.0 + linked ODCS v3.1 cross-validation passes out of the box!
     const odpsRes = validateOdpsFile(path.join(ws, created.odpsPath));
     expect(odpsRes.ok).toBe(true);
-    expect(odpsRes.odcsResult?.ok).toBe(true);
+    expect(odpsRes.contracts).toHaveLength(1);
 
     // Verify compiler resolves ../../../skills and ../../../adapters + inherits upstream pins!
     const compiled = compileProject({ rootDir: path.join(ws, created.relPath) });

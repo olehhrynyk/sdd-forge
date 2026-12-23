@@ -1,20 +1,20 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 38c3f9068b7b174b3684c4e99db599c86433b17981fef380b160ff65e4e6975f
-// body-sha256: 4d8fc4aecf1a5ba2ea74ee14eb00baa6ac386587a8d2e63fcde6ca9b849303cb
+// source-sha256: a310d66d0d4b9ede9d0fdba68b509053ba4d70307085f38fbd267a3bdc6bdaab
+// body-sha256: 38fde8defe1f39e7f121dd8fd62783d1c50069ac7a323590ba7d9e5bcc9aa3de
 // bun-version: 1.3.14
 // @bun
 
 // src/spend/standalone-cli.ts
-import os2 from "os";
-import path4 from "path";
+import os3 from "os";
+import path5 from "path";
 import { parseArgs } from "util";
 
 // src/spend/sessions.ts
-import fs2 from "fs";
-import os from "os";
-import path3 from "path";
+import fs4 from "fs";
+import os2 from "os";
+import path4 from "path";
 
 // src/spend/usage.ts
 var price = (inputPer1M, outputPer1M, cacheReadPer1M) => ({
@@ -236,59 +236,107 @@ class ClaudeOutput {
 }
 
 // src/factory/concurrency.ts
+import crypto2 from "crypto";
+import fs3 from "fs";
+import path2 from "path";
+
+// src/run-command.ts
+import fs2 from "fs";
+
+// src/output-file.ts
 import crypto from "crypto";
 import fs from "fs";
+import os from "os";
 import path from "path";
-function runGitSync(args, cwd) {
-  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
-  return {
-    ok: proc.exitCode === 0,
-    stdout: new TextDecoder().decode(proc.stdout).trim()
-  };
+function openOutputFile() {
+  const file = path.join(os.tmpdir(), `sdd-output-${crypto.randomUUID()}`);
+  let fd;
+  try {
+    fd = fs.openSync(file, "wx+", 384);
+  } catch {
+    return null;
+  }
+  fs.rmSync(file, { force: true });
+  return fd;
+}
+function readOutputFile(fd) {
+  const output = Buffer.alloc(fs.fstatSync(fd).size);
+  let at = 0;
+  for (let n = -1;n !== 0 && at < output.length; at += n)
+    n = fs.readSync(fd, output, at, output.length - at, at);
+  return output.subarray(0, at);
+}
+
+// src/run-command.ts
+function runCommand(command, options = {}) {
+  const stdout = openOutputFile();
+  const stderr = openOutputFile();
+  try {
+    const proc = Bun.spawnSync(command, { ...options, stdout: stdout ?? "pipe", stderr: stderr ?? "pipe" });
+    return {
+      exitCode: proc.exitCode,
+      signalCode: proc.signalCode,
+      timedOut: proc.exitedDueToTimeout ?? false,
+      stdout: stdout === null ? Buffer.from(proc.stdout ?? "") : readOutputFile(stdout),
+      stderr: stderr === null ? Buffer.from(proc.stderr ?? "") : readOutputFile(stderr)
+    };
+  } finally {
+    for (const fd of [stdout, stderr])
+      if (fd !== null)
+        fs2.closeSync(fd);
+  }
+}
+
+// src/factory/problems.ts
+var NEEDS_A_CHANGE = new Set(["tests-failed", "check-failed", "review-blocked", "verify-failed", "repair-gave-up", "stalled", "no-change", "out-of-scope"]);
+
+// src/factory/concurrency.ts
+function gitRevParse(option, cwd) {
+  const proc = runCommand(["git", "rev-parse", option], { cwd });
+  return proc.exitCode === 0 ? proc.stdout.toString().trim() : "";
 }
 function resolveRepoStateDir(rootDir) {
   const envOverride = process.env.SDD_STATE_DIR?.trim();
   if (envOverride) {
-    fs.mkdirSync(envOverride, { recursive: true });
-    return path.resolve(envOverride);
+    fs3.mkdirSync(envOverride, { recursive: true });
+    return path2.resolve(envOverride);
   }
-  const common = runGitSync(["rev-parse", "--git-common-dir"], rootDir);
-  if (common.ok && common.stdout) {
-    const resolvedGitDir = path.isAbsolute(common.stdout) ? common.stdout : path.resolve(rootDir, common.stdout);
-    const stateDir = path.join(resolvedGitDir, "sdd-state");
-    fs.mkdirSync(stateDir, { recursive: true });
+  const common = gitRevParse("--git-common-dir", rootDir);
+  if (common) {
+    const stateDir = path2.join(path2.resolve(rootDir, common), "sdd-state");
+    fs3.mkdirSync(stateDir, { recursive: true });
     return stateDir;
   }
-  const fallback = path.join(path.resolve(rootDir), ".sdd/.runtime");
-  fs.mkdirSync(fallback, { recursive: true });
+  const fallback = path2.join(path2.resolve(rootDir), ".sdd/.runtime");
+  fs3.mkdirSync(fallback, { recursive: true });
   return fallback;
 }
 function atomicWriteFileSync(filePath, content) {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const rand = crypto.randomBytes(6).toString("hex");
-  const tmpPath = path.join(dir, `.${path.basename(filePath)}.tmp.${process.pid}.${rand}`);
+  const dir = path2.dirname(filePath);
+  fs3.mkdirSync(dir, { recursive: true });
+  const rand = crypto2.randomBytes(6).toString("hex");
+  const tmpPath = path2.join(dir, `.${path2.basename(filePath)}.tmp.${process.pid}.${rand}`);
   try {
-    fs.writeFileSync(tmpPath, content, "utf8");
-    fs.renameSync(tmpPath, filePath);
+    fs3.writeFileSync(tmpPath, content, "utf8");
+    fs3.renameSync(tmpPath, filePath);
   } catch (err) {
     try {
-      if (fs.existsSync(tmpPath))
-        fs.rmSync(tmpPath, { force: true });
+      if (fs3.existsSync(tmpPath))
+        fs3.rmSync(tmpPath, { force: true });
     } catch {}
     throw err;
   }
 }
 
 // src/spend/ledger.ts
-import path2 from "path";
-var spendDir = (rootDir) => path2.join(resolveRepoStateDir(rootDir), "spend");
+import path3 from "path";
+var spendDir = (rootDir) => path3.join(resolveRepoStateDir(rootDir), "spend");
 
 // src/spend/sessions.ts
 var CACHE_FORMAT = 2;
-var home = (name, fallback) => process.env[name]?.trim() || path3.join(os.homedir(), fallback);
+var home = (name, fallback) => process.env[name]?.trim() || path4.join(os2.homedir(), fallback);
 function* jsonLines(file) {
-  for (const line of fs2.readFileSync(file, "utf8").split(`
+  for (const line of fs4.readFileSync(file, "utf8").split(`
 `)) {
     if (!line.startsWith("{"))
       continue;
@@ -305,7 +353,7 @@ function readClaudeLog(file) {
   for (const entry of jsonLines(file)) {
     folder ||= String(entry.cwd ?? "");
     const { message } = entry;
-    const session = String(entry.sessionId ?? path3.basename(file, ".jsonl"));
+    const session = String(entry.sessionId ?? path4.basename(file, ".jsonl"));
     const isText = typeof message?.content === "string" || Array.isArray(message?.content) && message.content.every((block) => block.type !== "tool_result");
     if (entry.type === "user" && isText && !entry.isMeta && !entry.isSidechain)
       asked.push({ session, at: String(entry.timestamp) });
@@ -322,7 +370,7 @@ function readClaudeLog(file) {
 function readCodexLog(file) {
   const requests = [];
   const asked = [];
-  const session = path3.basename(file, ".jsonl");
+  const session = path4.basename(file, ".jsonl");
   let folder = "";
   let model = "codex";
   let before = {};
@@ -356,39 +404,39 @@ function readCodexLog(file) {
   return { folder, requests, asked, ...plan ? { plan } : {} };
 }
 function foldersOf(rootDir) {
-  const list = Bun.spawnSync(["git", "worktree", "list", "--porcelain"], { cwd: rootDir, stdout: "pipe", stderr: "ignore" });
+  const list = runCommand(["git", "worktree", "list", "--porcelain"], { cwd: rootDir });
   const folders = list.exitCode === 0 ? [...list.stdout.toString().matchAll(/^worktree (.+)$/gm)].map((m) => m[1]) : [];
-  return folders.length > 0 ? folders : [path3.resolve(rootDir)];
+  return folders.length > 0 ? folders : [path4.resolve(rootDir)];
 }
-var isInside = (folder, parent) => folder === parent || folder.startsWith(`${parent}${path3.sep}`);
+var isInside = (folder, parent) => folder === parent || folder.startsWith(`${parent}${path4.sep}`);
 function logFiles(folders, sinceMs) {
   const found = [];
   const visit = (dir, read, depth) => {
     let entries = [];
     try {
-      entries = fs2.readdirSync(dir, { withFileTypes: true });
+      entries = fs4.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const entry of entries) {
-      const full = path3.join(dir, entry.name);
+      const full = path4.join(dir, entry.name);
       if (entry.isDirectory() && depth > 0)
         visit(full, read, depth - 1);
       if (!entry.isFile() || !entry.name.endsWith(".jsonl"))
         continue;
-      const { size, mtimeMs } = fs2.statSync(full);
+      const { size, mtimeMs } = fs4.statSync(full);
       if (mtimeMs >= sinceMs)
         found.push({ file: full, size, mtimeMs, read });
     }
   };
-  const claude = path3.join(home("CLAUDE_CONFIG_DIR", ".claude"), "projects");
+  const claude = path4.join(home("CLAUDE_CONFIG_DIR", ".claude"), "projects");
   const names = folders?.map((f) => f.replace(/[^a-zA-Z0-9]/g, "-"));
-  if (fs2.existsSync(claude)) {
-    for (const name of fs2.readdirSync(claude))
+  if (fs4.existsSync(claude)) {
+    for (const name of fs4.readdirSync(claude))
       if (!names || names.some((n) => name === n || name.startsWith(`${n}-`)))
-        visit(path3.join(claude, name), readClaudeLog, 3);
+        visit(path4.join(claude, name), readClaudeLog, 3);
   }
-  visit(path3.join(home("CODEX_HOME", ".codex"), "sessions"), readCodexLog, 3);
+  visit(path4.join(home("CODEX_HOME", ".codex"), "sessions"), readCodexLog, 3);
   return found;
 }
 var lastRead = new Map;
@@ -422,14 +470,14 @@ function toSteps(requests, asked) {
 }
 function readLogs(rootDir, since, { everywhere, cacheFile: ownCache }) {
   const folders = everywhere ? undefined : foldersOf(rootDir);
-  const cacheFile = ownCache ?? path3.join(spendDir(rootDir), "sessions-cache.json");
+  const cacheFile = ownCache ?? path4.join(spendDir(rootDir), "sessions-cache.json");
   let cache = {};
   try {
-    const kept = JSON.parse(fs2.readFileSync(cacheFile, "utf8"));
+    const kept = JSON.parse(fs4.readFileSync(cacheFile, "utf8"));
     if (kept.format === CACHE_FORMAT && kept.logs)
       cache = kept.logs;
   } catch {}
-  const next = everywhere ? {} : { ...Object.fromEntries(Object.entries(cache).filter(([file]) => fs2.existsSync(file))) };
+  const next = everywhere ? {} : { ...Object.fromEntries(Object.entries(cache).filter(([file]) => fs4.existsSync(file))) };
   const used = [];
   let changed = false;
   for (const { file, size, mtimeMs, read } of logFiles(folders, since.getTime())) {
@@ -586,8 +634,8 @@ try {
     const days = values.days === undefined ? undefined : Number(values.days);
     if (days !== undefined && !(days > 0))
       throw new Error(`--days needs a number above 0, not '${values.days}'.`);
-    const cacheFile = path4.join(process.env.XDG_CACHE_HOME || path4.join(os2.homedir(), ".cache"), "agent-cost", "sessions.json");
-    console.log(runStepsCommand(command, { rootDir: path4.resolve(values.root ?? "."), sizes: values.sizes, model: values.model, days, json: values.json, cacheFile }));
+    const cacheFile = path5.join(process.env.XDG_CACHE_HOME || path5.join(os3.homedir(), ".cache"), "agent-cost", "sessions.json");
+    console.log(runStepsCommand(command, { rootDir: path5.resolve(values.root ?? "."), sizes: values.sizes, model: values.model, days, json: values.json, cacheFile }));
   }
 } catch (err) {
   console.error(err instanceof Error ? err.message : String(err));

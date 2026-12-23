@@ -17,7 +17,7 @@ import { computeTaskWaves, loadProject, resolveEffectiveGates } from "./loader.t
 import { scanContentForSecrets } from "./secret-scanner.ts";
 import { checkSqlAndDataModel } from "./sql-check.ts";
 import { checkTestIntegrity } from "./test-integrity-check.ts";
-import type { LoadedProject } from "./types.ts";
+import type { LoadedProject, SddContext } from "./types.ts";
 
 export type GatekeeperStage = "inputs" | "explainer" | "interviewer" | "spec" | "planner" | "code" | "review" | "etl" | "ai";
 
@@ -26,6 +26,21 @@ export interface StageCheckResult {
   ok: boolean;
   failures: string[];
   warnings: string[];
+}
+
+/** The line `sdd check --stage` prints. */
+export const stageCheckVerdict = ({ stage, ok, failures }: StageCheckResult): string =>
+  ok ? `PASS: Stage '${stage}' gatekeeper verified.` : `FAIL: Stage '${stage}' gatekeeper failed (${failures.length} failure(s)):`;
+
+/** What the state file keeps of a check: also which command repeats it and what that prints. */
+export function stageCheckRecord(check: StageCheckResult, options: { verifyOutputFilesOnDisk: boolean }): SddContext["checks"][string] {
+  return {
+    status: check.ok ? "pass" : "fail",
+    ran_at: new Date().toISOString(),
+    command: `sdd check --stage ${check.stage}${options.verifyOutputFilesOnDisk ? "" : " --skip-disk"}`,
+    result: [stageCheckVerdict(check), ...check.failures].join(" "),
+    failures: check.failures,
+  };
 }
 
 const SLOP_PATTERNS: Array<{ label: string; regex: RegExp }> = [
@@ -167,11 +182,11 @@ export function evaluateStageGate(
         if (fs.existsSync(odpsPath)) {
           const odpsCheck = validateOdpsFile(odpsPath);
           if (!odpsCheck.ok) {
-            failures.push(`ODPS 4.0 / ODCS v3.1 validation failed: ${odpsCheck.errors.join("; ")}`);
+            failures.push(`ODPS / ODCS validation failed: ${odpsCheck.errors.join("; ")}`);
           }
         } else if (project.activePacks.some((p) => p.id === "open-data-product")) {
           warnings.push(
-            "Active 'open-data-product' pack expects 'odps.yaml' (ODPS 4.0) + linked ODCS v3.1 contract before Stage 5 review.",
+            "Active 'open-data-product' pack expects 'odps.yaml' (ODPS) + linked ODCS contract before Stage 5 review.",
           );
         }
         const ctxFull = path.join(project.rootDir, project.contextPath);
@@ -474,11 +489,11 @@ export function evaluateStaticReviewArtifacts(
   if (project.activePacks.some((p) => p.id === "open-data-product") || fs.existsSync(path.join(project.rootDir, "odps.yaml"))) {
     const odpsPath = path.join(project.rootDir, "odps.yaml");
     if (!fs.existsSync(odpsPath)) {
-      failures.push("Active 'open-data-product' pack requires 'odps.yaml' (ODPS 4.0) + linked ODCS v3.1 contract before Gate 5 review.");
+      failures.push("Active 'open-data-product' pack requires 'odps.yaml' (ODPS) + linked ODCS contract before Gate 5 review.");
     } else {
       const odpsCheck = validateOdpsFile(odpsPath);
       if (!odpsCheck.ok) {
-        failures.push(`ODPS 4.0 / ODCS v3.1 validation failed: ${odpsCheck.errors.join("; ")}`);
+        failures.push(`ODPS / ODCS validation failed: ${odpsCheck.errors.join("; ")}`);
       }
     }
   }

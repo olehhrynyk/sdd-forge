@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { runCommand } from "./run-command.ts";
 
 /**
  * Where the framework is installed, and how projects outside of it refer to it.
@@ -32,6 +33,26 @@ function readPackageJson(): { version?: string; scripts?: Record<string, string>
 }
 
 export const frameworkVersion = (): string => readPackageJson().version ?? "unknown";
+
+let build: string | undefined;
+/** The version with the commit it was installed from, as in `0.1.0 (1a2b3c4)`. The number alone does not change often. */
+export function frameworkBuild(): string {
+  build ??= [frameworkVersion(), readCommit()].filter(Boolean).join(" ");
+  return build;
+}
+
+function readCommit(): string {
+  // `bun add github:...` leaves `<owner>-<repository>-<commit>` there
+  const tag = path.join(FRAMEWORK_ROOT, ".bun-tag");
+  let commit = fs.existsSync(tag) ? (/-([0-9a-f]{7,40})\s*$/.exec(fs.readFileSync(tag, "utf8"))?.[1] ?? "") : "";
+  // Only in a checkout of its own. Somewhere inside another repository, Git would name a commit of that one
+  if (!commit && fs.existsSync(path.join(FRAMEWORK_ROOT, ".git"))) {
+    // Inside a Git hook these name the repository of the hook
+    const head = runCommand(["git", "rev-parse", "HEAD"], { cwd: FRAMEWORK_ROOT, env: { ...process.env, GIT_DIR: undefined, GIT_WORK_TREE: undefined } });
+    if (head.exitCode === 0) commit = head.stdout.toString().trim();
+  }
+  return commit && `(${commit.slice(0, 7)})`;
+}
 
 /** True for the framework checkout itself and the products that live inside it. */
 export function isInsideFramework(dir: string): boolean {

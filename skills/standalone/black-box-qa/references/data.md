@@ -8,10 +8,12 @@ Load this reference when the target repository owns SQL databases, data pipeline
 
 | Engine (`surfaces.data.engine`) | Connection Mechanism | Works Without Bun? |
 |---|---|---|
-| **`sqlite`** *(default)* | Built-in `bun:sqlite` (`{ readonly: true }` + `PRAGMA query_only = ON`) + ODCS v3.1 reconciliation | Use `sqlite3 -readonly <db> "<sql>"` |
+| **`sqlite`** *(default)* | Built-in `bun:sqlite` (`{ readonly: true }` + `PRAGMA query_only = ON`) + ODCS v3 contract checks | Use `sqlite3 -readonly <db> "<sql>"` |
 | **`postgres` / `mysql`** | Built-in Bun `Bun.sql` via env-only `dsn_env: QA_DB_URL` | Use `psql "$QA_DB_URL" -v ON_ERROR_STOP=1 -c "SET TRANSACTION READ ONLY; ..."` |
 | **`duckdb`** | Auto-detected `duckdb -readonly -json` CLI (DuckDB, Parquet, Iceberg) | Same `duckdb -readonly` CLI directly |
 | **`mcp`** | Any configured read-only warehouse MCP (`mcp_server` + `mcp_tool` in `.mcp.json` — Snowflake, BigQuery, Databricks, Postgres) | Call the warehouse MCP tool directly |
+
+**ODCS quality rules.** With `odcs:` set and a SQLite file, QA runs the contract's `sql` rules and the library metrics `nullValues`, `missingValues`, `invalidValues`, `duplicateValues` and `rowCount`, on tables (`schema[].quality`) and columns (`properties[].quality`). A rule it cannot run (`text`, `custom`, a variable without a default) and a contract it cannot check (another engine, a missing file) are listed under **Skipped**. Read that list: "0 findings" does not cover what is on it.
 
 When `soda` or `dbt` are installed in the target repo, run their existing read-only check suites (`soda scan` / `dbt test --select ...`) before inventing custom queries.
 

@@ -216,7 +216,7 @@ reference_repos:
     focus: "Standard date-spine and salted PII hashing macros"
 ```
 
-### 3.3 `contracts/odcs/<product>.odcs.yaml` — Binding Target Database & Schema in ODCS v3.1
+### 3.3 `contracts/odcs/<product>.odcs.yaml` — Binding Target Database & Schema in ODCS
 
 Declare the physical target database, schema, and table in your ODCS contract (`servers:` + `dataset:`):
 
@@ -441,7 +441,7 @@ project:
 
 | Tool Category | Practical Notes |
 |---|---|
-| **Governance Catalogs** *(Unity Catalog, OpenMetadata, DataHub, Purview, Collibra)* | Pull schemas, PII tags & owners during `/sdd-scan`; publish verified ODPS 4.0 / ODCS v3.1 contracts back at Gate 6. Keep a thin client-specific mapping script if using custom Purview/Collibra taxonomies. |
+| **Governance Catalogs** *(Unity Catalog, OpenMetadata, DataHub, Purview, Collibra)* | Pull schemas, PII tags & owners during `/sdd-scan`; publish verified ODPS / ODCS contracts back at Gate 6. Keep a thin client-specific mapping script if using custom Purview/Collibra taxonomies. |
 | **Code-First ETL** *(dbt, SQLMesh, Spark/Databricks, Airflow, Dagster)* | Use `env_var('...')` inside `profiles.yml` and scope Stage 6 credentials strictly to dev/staging schemas (e.g., `DEV_SDD_CI`). |
 | **BI & Semantic Layers** *(Power BI `.pbip`/TMDL, LookML)* | Migrate binary `.pbix` to Git-native `.pbip`/TMDL so worktrees, diff-scope guards, and PR reviews work natively. |
 

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
+import { readIncidents } from "../src/factory/incidents.ts";
 import { runFactory, type RunFactoryOptions } from "../src/factory/orchestrator.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../src/factory/types.ts";
 import { loadProject } from "../src/loader.ts";
@@ -225,7 +226,8 @@ describe("Limits", () => {
     const calls: string[] = [];
     const worker = agents((brief) => (calls.push(brief.taskId ?? brief.role), done({ usage: cost(0.4) })));
     const stopped = await run(project, worker, { maxCostUsd: 0.7, reviewEveryPhase: false });
-    expect(stopped).toMatchObject({ status: "BUDGET_EXCEEDED" });
+    expect(stopped).toMatchObject({ status: "BUDGET_EXCEEDED", problem: { code: "budget", stage: "implementation" } });
+    expect(readIncidents(project.rootDir).map((i) => `${i.kind} ${i.code}@${i.stage}`)).toEqual(["run_stopped budget@implementation"]);
     expect(stopped.blockedReason).toContain("Spent $0.40 of the $0.70 limit (--max-cost), and task T-02 can cost up to");
     expect(calls).toEqual(["T-01"]);
     expect(loadProject(project.rootDir).context.tasks.map((t) => t.status)).toEqual(["done", "ready"]);
@@ -248,8 +250,22 @@ describe("Limits", () => {
   test("an agent that is stopped by its share of the limit is a question of money, not of quality", async () => {
     const project = makeProject("implementation", [task("T-01")]);
     const result = await run(project, agents(() => done({ ok: false, stoppedAtLimit: true, failureKind: "environment", error: "Stopped at its limit of $4.50", usage: cost(4.6) })), { maxCostUsd: 5 });
-    expect(result.status).toBe("BUDGET_EXCEEDED");
+    expect(result).toMatchObject({ status: "BUDGET_EXCEEDED", problem: { code: "budget", stage: "implementation" } });
     expect(result.blockedReason).toContain("Spent $4.60 of the $5.00 limit");
+    // Not `environment`: nothing is missing but money
+    expect(result.timeline.filter((t) => t.verdict === "FAIL").map((t) => t.problem?.code)).toEqual(["budget"]);
+    expect(readIncidents(project.rootDir).map((i) => i.code)).toEqual(["budget"]);
+  });
+
+  test("a scheduled run at its limit pays for nothing, and goes on by itself once the limit is higher", async () => {
+    const project = makeProject("implementation", [task("T-01"), task("T-02", "T-01")]);
+    const calls: string[] = [];
+    const worker = agents((brief) => (calls.push(brief.taskId ?? brief.role), done({ usage: cost(0.4) })));
+    const scheduled = (options: Partial<RunFactoryOptions> = {}) => run(project, worker, { ifChanged: true, reviewEveryPhase: false, ...options });
+    expect((await scheduled({ maxCostUsd: 0.7 })).status).toBe("BUDGET_EXCEEDED");
+    for (let night = 0; night < 2; night++) expect((await scheduled()).status).toBe("BUDGET_EXCEEDED");
+    expect(calls).toEqual(["T-01"]);
+    expect((await scheduled({ maxCostUsd: 10 })).status).toBe("DONE");
   });
 
   test("after two repairs that did not settle it, the person decides, and knows the price of another round", async () => {
@@ -261,7 +277,7 @@ describe("Limits", () => {
       return done({ ok: false, failureKind: "defect", issues: [{ id: `REV-${used.length}`, axis: "spec", severity: "blocking", description: `Totals are off by ${used.length}`, evidence: "src/T-01.ts:1", status: "open" }] });
     }), { maxCostUsd: 20, detectStalls: false });
     expect(used).toEqual(["build", "review", "repair", "review", "repair", "review"]);
-    expect(result.status).toBe("BLOCKED");
+    expect(result).toMatchObject({ status: "BLOCKED", problem: { code: "repair-gave-up", stage: "implementation" } });
     expect(result.blockedReason).toMatch(/Totals are off by 6\. Another round of repair and review usually costs \$0\.\d\d\./);
     expect(readSpend(project.rootDir).map((r) => [r.kind, r.outcome]).slice(1)).toEqual([["review", "fail"], ["repair", "pass"], ["repeat-review", "fail"], ["repair", "pass"], ["repeat-review", "fail"]]);
   });

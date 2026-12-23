@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { runCommand } from "../run-command.ts";
+import type { SddConfig } from "../types.ts";
 import {
   acquireConcurrencySlot,
   atomicWriteFileSync,
@@ -11,6 +13,7 @@ import {
   type ConcurrencySlotHandle,
 } from "./concurrency.ts";
 import { runToolCapability } from "../tools-runner.ts";
+import { RunError } from "./problems.ts";
 import { listUncommittedFactoryFiles, stashFactoryChanges, unstageHeldFiles } from "./user-changes.ts";
 
 export interface TaskWorktree {
@@ -40,7 +43,7 @@ export interface InitiativeWorktree {
 /** What describes the change: it becomes part of it. */
 export const REQUIREMENT_PATHS = ["inputs", ".sdd/tickets"];
 /** What steers the run: used, but left to the person to commit. */
-const SETTING_PATHS = [".sdd/config.yaml", ".sdd/tools.yaml", ".sdd/constitution.md", ".sdd/glossary.md", ".sdd/skills.yaml", ".sdd/skills"];
+export const SETTING_PATHS = [".sdd/config.yaml", ".sdd/tools.yaml", ".sdd/constitution.md", ".sdd/glossary.md", ".sdd/skills.yaml", ".sdd/skills"];
 
 /** State of an initiative, its audit trail and its pull request: the Factory writes them and commits them in every round. */
 export const isFactoryRecord = (file: string): boolean => /^\.sdd\/(audit\/|prs\/|(initiatives\/[^/]+\/)?context\.yaml$)/.test(file);
@@ -67,7 +70,7 @@ function bringUncommitted(rootDir: string, workDir: string, paths: string[], bra
 const isDirty = (rootDir: string, file: string): boolean => runGit(["status", "--porcelain", "--", file], rootDir).stdout !== "";
 
 function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
-  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const proc = runCommand(["git", ...args], { cwd });
   return {
     ok: proc.exitCode === 0,
     stdout: new TextDecoder().decode(proc.stdout).trim(),
@@ -82,6 +85,10 @@ export function slugifyBranchPart(raw: string): string {
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "") || "change";
 }
+
+/** The branch the change of an initiative is made on. */
+export const initiativeBranch = (config: SddConfig | undefined, initiativeId: string): string =>
+  `${config?.factory?.vcs?.branch_prefix ?? "sdd/"}${slugifyBranchPart(initiativeId)}`;
 
 /** The folder a branch is checked out in, if any. */
 export function folderOfBranch(rootDir: string, branch: string): string | undefined {
@@ -122,11 +129,26 @@ export async function prepareWorktree(rootDir: string, workDir: string, onEvent?
   return null;
 }
 
+function hasGitFolder(dir: string): boolean {
+  return fs.existsSync(path.join(dir, ".git")) || (path.dirname(dir) !== dir && hasGitFolder(path.dirname(dir)));
+}
+
+/**
+ * Whether there is something to make a worktree from. After a "no" the Factory works in the person's own folder and
+ * switches its branch, so a git that fails is asked again, and an error if it keeps failing.
+ */
 export function isGitRepoWithCommit(rootDir: string): boolean {
-  const top = runGit(["rev-parse", "--is-inside-work-tree"], rootDir);
-  if (!top.ok || top.stdout !== "true") return false;
-  const head = runGit(["rev-parse", "--verify", "HEAD"], rootDir);
-  return head.ok;
+  let failure = "";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) Bun.sleepSync(100);
+    const top = runGit(["rev-parse", "--is-inside-work-tree"], rootDir);
+    if (top.ok && top.stdout !== "true") return false;
+    if (!top.ok && !hasGitFolder(path.resolve(rootDir))) return false;
+    if (top.ok && runGit(["rev-parse", "--verify", "HEAD"], rootDir).ok) return true;
+    failure = top.ok ? "" : top.stderr || "it failed without a message";
+  }
+  if (failure) throw new RunError("environment", `git does not answer in ${rootDir}: ${failure}`);
+  return false; // No commit yet
 }
 
 /**
@@ -156,7 +178,7 @@ export function createTaskWorktree(
   );
   if (!add.ok) {
     fs.rmSync(worktreeRoot, { recursive: true, force: true });
-    throw new Error(`Failed to create git worktree for ${taskId}: ${add.stderr}`);
+    throw new RunError("environment", `Failed to create git worktree for ${taskId}: ${add.stderr}`);
   }
 
   // If rootDir is a subdirectory inside a monorepo, resolve the matching subdirectory inside the worktree
@@ -195,7 +217,7 @@ export function mergeTaskWorktree(rootDir: string, wt: TaskWorktree): { merged: 
   }
 
   const add = runGit(["add", "-A"], wt.workDir);
-  if (!add.ok) throw new Error(`git add failed in worktree ${wt.taskId}: ${add.stderr}`);
+  if (!add.ok) throw new RunError("environment", `git add failed in worktree ${wt.taskId}: ${add.stderr}`);
 
   const commit = runGit(
     [
@@ -209,7 +231,7 @@ export function mergeTaskWorktree(rootDir: string, wt: TaskWorktree): { merged: 
     ],
     wt.workDir,
   );
-  if (!commit.ok) throw new Error(`git commit failed in worktree ${wt.taskId}: ${commit.stderr}`);
+  if (!commit.ok) throw new RunError("environment", `git commit failed in worktree ${wt.taskId}: ${commit.stderr}`);
 
   const sha = runGit(["rev-parse", "--short", "HEAD"], wt.workDir).stdout;
 
@@ -235,7 +257,7 @@ export function mergeTaskWorktree(rootDir: string, wt: TaskWorktree): { merged: 
   if (!merge.ok) {
     runGit(["merge", "--abort"], rootDir);
     if (stashed) runGit(["stash", "pop"], rootDir);
-    throw new Error(`Merge conflict integrating worktree ${wt.taskId} (${wt.branchName}): ${merge.stderr}`);
+    throw new RunError("tasks-collided", `Merge conflict integrating worktree ${wt.taskId} (${wt.branchName}): ${merge.stderr}`);
   }
 
   if (stashed) {
@@ -382,7 +404,7 @@ export async function acquireInitiativeWorktree(opts: {
         // An earlier version kept these folders elsewhere, and SDD_GLOBAL_STATE_DIR can move them
         const usedBy = folderOfBranch(opts.rootDir, branchName);
         if (usedBy && path.basename(usedBy).startsWith("sdd-init-")) worktreeRoot = usedBy;
-        else if (usedBy) throw new Error(`'${branchName}' is checked out in ${usedBy}. Switch to another branch there first: git switch ${baseBranch}`);
+        else if (usedBy) throw new RunError("local-changes", `'${branchName}' is checked out in ${usedBy}. Switch to another branch there first: git switch ${baseBranch}`);
         // The folder may be left over from an earlier clone at this path, which git no longer knows about
         const alreadyExists =
           fs.existsSync(path.join(worktreeRoot, ".git")) && runGit(["rev-parse", "--git-dir"], worktreeRoot).ok;
@@ -396,7 +418,7 @@ export async function acquireInitiativeWorktree(opts: {
             : ["worktree", "add", "-b", branchName, worktreeRoot, baseBranch];
           const add = runGit(addArgs, opts.rootDir);
           if (!add.ok) {
-            throw new Error(`Failed to create initiative worktree for '${opts.initiativeId}': ${add.stderr}`);
+            throw new RunError("environment", `Failed to create initiative worktree for '${opts.initiativeId}': ${add.stderr}`);
           }
           isNew = true;
         }

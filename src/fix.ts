@@ -1,11 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { commandHint } from "./framework.ts";
+import { INPUTS_THAT_COUNT } from "./factory/review-rules.ts";
 import { isExcludedFromDiffBudget } from "./factory/scope-guard.ts";
 import { listHeldProjectFiles } from "./factory/user-changes.ts";
 import { listInitiatives, newContext, normalizeInitiativeId, readYamlFile, resolveContextRelPath, titleWithTicket } from "./loader.ts";
 import { listGeneratedPaths } from "./managed-files.ts";
 import { detectBaseBranch } from "./repo-detect.ts";
+import { runCommand } from "./run-command.ts";
 import type { LoadedProject, SddConfig, SddContext } from "./types.ts";
 
 /**
@@ -18,7 +20,7 @@ const FIX_LIMITS = { max_files: 8, max_lines: 300 };
 const MAX_DIFF_CHARS = 60_000;
 
 const git = (args: string[], cwd: string) => {
-  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const proc = runCommand(["git", ...args], { cwd });
   return { ok: proc.exitCode === 0, stdout: proc.stdout.toString() };
 };
 
@@ -212,6 +214,45 @@ export function fixDiff(rootDir: string, context: SddContext): string {
   return diff.length > MAX_DIFF_CHARS
     ? `${diff.slice(0, MAX_DIFF_CHARS)}\n[cut here: ${diff.length - MAX_DIFF_CHARS} more characters; read the files for the rest]`
     : diff;
+}
+
+/** What reviewers of a small fix have seen and blocked so far in this run. */
+export interface FixReview {
+  /** The change as they saw it last. */
+  diff: string;
+  findings: Array<{ id?: string; axis?: string; description?: string; evidence?: string }>;
+}
+
+/** Without these, a strict model also blocks a correct fix. */
+const FIX_REVIEW_TERMS =
+  `${INPUTS_THAT_COUNT} Something is broken when a result that was right is now wrong, not when a result changes because the same fault is settled there too. A missing test for one more case is a warning.`;
+
+/**
+ * What reviewers of a small fix are asked, and what they get to see. The first review looks at everything. After a repair
+ * only the earlier findings and the repair can block: a strict model finds one more unusual input every time, and the run
+ * would never end.
+ */
+export function fixReviewTask(files: string[], diff: string, previous: FixReview | null, ownNotes: string[]): { objective: string; shown: Array<{ label: string; content: string }> } {
+  const change = { label: "The change under review", content: diff };
+  const notes = ownNotes.length > 0 ? [{ label: "Your earlier warnings", content: ownNotes.map((note) => `- ${note}`).join("\n") }] : [];
+  const askNotes = ownNotes.length > 0 ? " You also see your earlier warnings. If one still applies, report it again as a warning; one that you leave out counts as settled." : "";
+  const scope = `Judge the change shown below (${files.join(", ")}) and the code it touches, not the rest of the repository.`;
+  if (!previous) {
+    const objective = `This is a small fix. ${scope} Block it if it does not settle REQ-01, breaks something, has no test that fails without it although one is possible, or changes more than it had to. The request may give only one example: work out which other inputs take the same path through the changed code, edge values included, and check those too. ${FIX_REVIEW_TERMS} Name everything you find now: a repeat review only checks the repair.${askNotes}`;
+    return { objective, shown: [change, ...notes] };
+  }
+  const findings = previous.findings.map((f) => `- [${f.id}/${f.axis}] ${f.description}${f.evidence ? ` (${f.evidence})` : ""}`);
+  return {
+    objective: `This is a repeat review of a small fix, after a repair. ${scope} You also see the change as it was before the repair, and the earlier findings. Only two things can block it now: (1) an earlier finding is not settled, for the inputs it names or for others that fail for the same reason; (2) the repair itself broke something. ${FIX_REVIEW_TERMS} Everything else you notice is a warning, also when it concerns REQ-01: it was there before the repair, and the person who approves the fix gets to see it.${askNotes}`,
+    shown: [change, { label: "The change as it was before the repair", content: previous.diff }, { label: "Earlier findings", content: findings.join("\n") }, ...notes],
+  };
+}
+
+/** What reviewers noticed without blocking the fix, for the person who approves it. Several of them may say the same. */
+export function openNotes(context: SddContext, axis?: string): string[] {
+  const oneLine = (text: unknown) => String(text ?? "").replace(/\s+/g, " ").trim();
+  const notes = (context.issues ?? []).filter((i) => i.status === "open" && i.severity !== "blocking" && (!axis || i.axis === axis));
+  return [...new Set(notes.map((i) => `${oneLine(i.description)}${i.evidence ? ` (${oneLine(i.evidence)})` : ""}`))];
 }
 
 /** Text of a file before this fix or this branch, or null when it did not exist or nobody can tell. */

@@ -6,6 +6,7 @@ import { generateSolutionArchitectureDoc } from "./architecture-docs.ts";
 import { runQaCli } from "./qa-cli.ts";
 import { installGitPreCommitHook } from "./commit-hook.ts";
 import { runPipeline } from "./pipeline-run.ts";
+import { runCommand } from "./run-command.ts";
 import { scanStagedSecrets } from "./secret-scanner.ts";
 import {
   addProductSkill,
@@ -70,6 +71,7 @@ import {
   listBoardEntries,
 } from "./factory/context-board.ts";
 import { formatFactoryDoctorReport, runFactoryDoctor } from "./factory/harness-check.ts";
+import { noteCommandError, noticeAftermath } from "./factory/aftermath.ts";
 import { readLiveRuns } from "./factory/live-state.ts";
 import { exportFactoryUiSnapshot, startFactoryUiServer } from "./factory/ui-server.ts";
 import {
@@ -81,9 +83,9 @@ import {
   runDataProductFuzz,
 } from "./factory/operations.ts";
 import { runFactory } from "./factory/orchestrator.ts";
-import { appendFactoryRunLog, buildFactoryRetro, checkIfChanged, emitPostmortemConstraints } from "./factory/reliability.ts";
+import { buildFactoryRetro, emitPostmortemConstraints, skipUnchangedRun } from "./factory/reliability.ts";
 import { INITIATIVE_ENV, refuseAgent } from "./factory/decision-guard.ts";
-import { approveGate, persistContext, planNextFactoryAction, recordHumanAnswers } from "./factory/state-machine.ts";
+import { approveGate, DEFAULT_MAX_FIX_CYCLES, persistContext, planNextFactoryAction, recordHumanAnswers } from "./factory/state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome, type TrustOutcomeKind } from "./factory/trust-ledger.ts";
 import {
   createVcsAdapter,
@@ -91,7 +93,7 @@ import {
   listPullRequests,
   readPullRequest,
 } from "./factory/vcs/index.ts";
-import { checkStage, type GatekeeperStage } from "./gatekeeper.ts";
+import { checkStage, type GatekeeperStage, stageCheckVerdict } from "./gatekeeper.ts";
 import {
   clearActiveProject,
   computeTaskWaves,
@@ -108,13 +110,14 @@ import {
 } from "./loader.ts";
 import { findFlagProblems, SWITCHES } from "./cli-flags.ts";
 import { finishFix } from "./fix-finish.ts";
-import { listOpenFixes, startFix } from "./fix.ts";
+import { listOpenFixes, openNotes, startFix } from "./fix.ts";
 import { configuredRoleDrivers, findModelProblems, lookUpLatest, type ModelRunOptions, parseRoleFlag } from "./models.ts";
 import { describeModels, formatModels } from "./models-report.ts";
 import {
   BUNDLED_MCP_SERVERS,
   type BundledMcpServer,
   commandHint,
+  frameworkBuild,
   frameworkVersion,
   isInsideFramework,
   mcpServerScript,
@@ -122,6 +125,7 @@ import {
 } from "./framework.ts";
 import { holdBackUserFiles } from "./factory/user-changes.ts";
 import { BACKUP_DIR } from "./managed-files.ts";
+import { runObserve } from "./observe.ts";
 import { sliceSpecForTask } from "./spec-slicer.ts";
 import type {
   AutonomyRung,
@@ -214,6 +218,7 @@ Usage:
   bun src/cli.ts project [list | use <path> | new --domain <domain> --name <product> [--title "<title>"] | reset]
   bun src/cli.ts onboard [--init-template [file] | --from <onboard.yaml>] [--domain <d> --name <n> | --target <dir>] [--title "<t>"] [--packs <none|a,b>] [--runtimes <all|a,b>] [--spec-engine <id>] [--factory <mode>] [--driver <id>] [--reviewer-driver <id>] [--rung <r>] [--vcs <p>] [--context-graph <p>] [--requirements <file>] [--goal "<g>"] [--install-hook] [--use] [--force] [--dry-run] [--replace-existing]
   bun src/cli.ts odps validate [odps.yaml]
+  bun src/cli.ts odps compare --since <branch> | <old> <new>
   bun src/cli.ts mcp <context-graph | context-board | git-pr | qa-findings | sqlite-readonly> [options]
   bun src/cli.ts compile [--check | --dry-run] [--replace-existing] [--initiative <id>] [--runtimes <all|a,b>] [--spec-engines <all|a,b>] [--factory <none|in-session|headless|all>] [--factory-runner <local|kestra|symphony|all|a,b>] [--root <dir>]
   bun src/cli.ts stack [--all] [--packs <none|a,b>] [--runtimes <all|a,b>] [--spec-engines <all|a,b>] [--factory <none|in-session|headless|all>] [--factory-runner <local|kestra|symphony|all|a,b>] [--context-graph <codegraph|graphify|builtin|none>] [--root <dir>]
@@ -229,9 +234,11 @@ Usage:
   bun src/cli.ts factory status [--initiative <id>] [--autonomous] [--review-phases] [--qa-mode <direct|human|agent-then-human>] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory batch [--initiatives <a,b,c> | --all-pending] [--max-concurrent <n>] [--max-workers <n>] [--driver <id>] [--rung <r>] [--vcs <p>] [--root <dir>]
   bun src/cli.ts factory outcome --pr <PR-ID> --status <merged|reverted|escaped_defect|held> [--initiative <id>] [--undo-tier <NO_UNDO|CLEANUP_UNDO|ONE_CLICK_UNDO>] [--note "<why>"] [--root <dir>]
+  bun src/cli.ts factory inbox [--quiet] [--root <dir>]
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
   bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--model <driver>=<model>,...] [--effort <level> | <driver>=<level>,...] [--timeout <seconds>] [--from <IMP-ID | run id>] [--apply] | models | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live --max-usd <N>] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-ID | run id> | apply <IMP-ID> [--continue] [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-ID> --reason "<why>"] [--root <dir>]
+  bun src/cli.ts observe [scan [--path <file or folder>] | show <id> [--path <file or folder>] | label <id> <new|known|false> | stats]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
   bun src/cli.ts fix "<what to fix>" [file ...] [--id DATA-42] [--driver <id>] [--model <m>] [--base <branch>] [--no-run] [--yes] [--root <dir>]
   bun src/cli.ts fix [--id <id> | --approve <id> | --done [file ...]] [--root <dir>]
@@ -362,8 +369,11 @@ function readLoopFlags(flags: Record<string, string | boolean>) {
 }
 
 function printFixReady(rootDir: string, fixName: string, res: Awaited<ReturnType<typeof runFactory>>): void {
-  const reason = loadProject(rootDir, { initiativeId: normalizeInitiativeId(fixName) }).context.initiative.needs_person;
+  const { context } = loadProject(rootDir, { initiativeId: normalizeInitiativeId(fixName) });
+  const reason = context.initiative.needs_person;
   if (reason) console.log(`\nLook closely: this is ${reason}.`);
+  const notes = openNotes(context);
+  if (notes.length > 0) console.log(`\nReviewers also noticed (does not block the fix):\n${notes.map((note) => `- ${note}`).join("\n")}`);
   const pr = res.pullRequest;
   const onServer = /^https?:/.test(pr?.url ?? "");
   if (pr) console.log(`\nReady${onServer ? "" : " on branch"} ${onServer ? pr.url : `'${pr.branch}'${pr.url ? ` (${pr.url})` : ""}`}. See it here: git diff ${pr.base_branch}...${pr.branch}`);
@@ -462,28 +472,17 @@ async function runFactoryCommand(
     console.error(`Invalid --rung '${rungFlag}'. Expected: investigate | draft | autopilot | full-autopilot`);
     process.exit(1);
   }
-  const ifChangedFlag = Boolean(flags["if-changed"]);
+  // An approval is a change, only not written down yet
+  const ifChangedFlag = Boolean(flags["if-changed"]) && !approveGateId;
 
   // Short-circuit BEFORE the pre-flight cost prompt when --if-changed detects nothing changed ($0.00)
   if (ifChangedFlag && !dryRun) {
-    const changeCheck = checkIfChanged(rootDir, project, initiativeId);
-    if (!changeCheck.changed) {
-      appendFactoryRunLog(rootDir, {
-        runId: `factory-noop-${Date.now()}`,
-        initiativeId: initiativeId ?? project.context.initiative.id,
-        status: "NO_CHANGE",
-        driver: driverId,
-        rung: rungFlag ?? project.config.factory?.autonomy_rung,
-        steps: 0,
-        fixCycles: 0,
-        tokens: 0,
-        costUsd: 0,
-        note: `fingerprint unchanged (${changeCheck.currentSha})`,
-      });
-      console.log(
-        `NO_CHANGE: Workspace fingerprint unchanged (${changeCheck.currentSha}) — skipped LLM execution ($0.00).`,
-      );
-      return;
+    const rung = rungFlag ?? project.config.factory?.autonomy_rung;
+    const skipped = skipUnchangedRun(rootDir, project, { runId: `factory-noop-${Date.now()}`, initiativeId, driver: driverId, rung });
+    if (skipped) {
+      if (!skipped.stopped) return console.log(skipped.message);
+      console.error(skipped.message);
+      process.exit(1);
     }
   }
 
@@ -644,12 +643,12 @@ const fixUsage = () => `Usage:
       Checks a change made that way and closes its record.`;
 
 function currentGitUser(rootDir: string): string {
-  const proc = Bun.spawnSync(["git", "config", "user.name"], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+  const proc = runCommand(["git", "config", "user.name"], { cwd: rootDir });
   return proc.stdout.toString().trim() || "human-approver";
 }
 
 function gitOutput(rootDir: string, args: string[]): string {
-  return Bun.spawnSync(["git", ...args], { cwd: rootDir, stdout: "pipe", stderr: "pipe" }).stdout.toString().trim();
+  return runCommand(["git", ...args], { cwd: rootDir }).stdout.toString().trim();
 }
 
 /** A small change without the full pipeline. */
@@ -793,11 +792,16 @@ async function main() {
     process.exit(1);
   }
   if (flags.version || command === "version") {
-    console.log(frameworkVersion());
+    console.log(frameworkBuild());
     return;
   }
   if (command === "mcp") {
     process.exit(await runBundledMcpServer(process.argv.slice(3)));
+  }
+  // Works in any repository, so before a project is looked for
+  if (command === "observe" && !flags.help && !flags.h) {
+    console.log(runObserve(positionals.slice(1), { cwd: process.cwd(), path: typeof flags.path === "string" ? flags.path : undefined }));
+    return;
   }
   putSddOnPath();
   const rawCwd = process.cwd();
@@ -1083,7 +1087,7 @@ async function main() {
       console.log(
         `Loop Controls: autonomous=${autonomousFlag ?? project.config.factory?.autonomous ?? false}, review_every_phase=${reviewPhasesFlag ?? project.config.factory?.review_every_phase ?? false}, qa_mode=${qaModeFlag ?? project.config.factory?.qa_mode ?? "direct"}${Object.keys(roleDriversCfg).length > 0 ? `, role_drivers=${JSON.stringify(roleDriversCfg)}` : ""}`,
       );
-      console.log(`Parallelism  : max_parallel_workers=${project.config.factory?.max_parallel_workers ?? 3}, worktrees=${project.config.factory?.worktree_isolation ?? true}, max_fix_cycles=${project.config.factory?.max_fix_cycles ?? 3}`);
+      console.log(`Parallelism  : max_parallel_workers=${project.config.factory?.max_parallel_workers ?? 3}, worktrees=${project.config.factory?.worktree_isolation ?? true}, max_fix_cycles=${project.config.factory?.max_fix_cycles ?? DEFAULT_MAX_FIX_CYCLES}`);
       console.log(`Next Action  : ${JSON.stringify(next)}`);
       const activeRuns = readLiveRuns(rootDir);
       if (activeRuns.length > 0) {
@@ -1156,6 +1160,7 @@ async function main() {
 
     if (subcommand === "retro") {
       const project = loadProject(rootDir, { initiativeId });
+      noticeAftermath(rootDir, project);
       const retro = buildFactoryRetro(rootDir, project);
       console.log(`=== SDD Factory Operational Retrospective (${project.config.project.id}) ===`);
       console.log(
@@ -1245,8 +1250,8 @@ async function main() {
 
     if (subcommand === "inbox") {
       const wsDir = resolveWorkspaceDir(rawCwd, rootFlag, rootDir);
-      const inbox = buildWorkspaceInbox(wsDir);
-      console.log(formatWorkspaceInbox(inbox));
+      const text = formatWorkspaceInbox(buildWorkspaceInbox(wsDir), { quiet: Boolean(flags.quiet) });
+      if (text) console.log(text);
       return;
     }
 
@@ -2335,6 +2340,7 @@ async function main() {
             `  - Quality [${q.ruleType}] ${q.label}: ${q.ok ? "PASS" : "FAIL"} (observed=${q.observed}, expected ${q.expected}${q.detail ? `, ${q.detail}` : ""})`,
           );
         }
+        for (const reason of c.notEvaluated) console.log(`  - SKIPPED: ${reason}`);
         if (c.warnings.length > 0) {
           console.log(`  Warnings (${c.warnings.length}):`);
           for (const w of c.warnings) console.log(`    - ${w}`);
@@ -2464,11 +2470,11 @@ async function main() {
         for (const w of res.warnings) console.warn(`  - ${w}`);
       }
       if (!res.ok) {
-        console.error(`FAIL: Stage '${stage}' gatekeeper failed (${res.failures.length} failure(s)):`);
+        console.error(stageCheckVerdict(res));
         for (const f of res.failures) console.error(`  - ${f}`);
         process.exit(1);
       }
-      console.log(`PASS: Stage '${stage}' gatekeeper verified.`);
+      console.log(stageCheckVerdict(res));
       maybeEmitDag(rootDir, initiativeId, flags);
       return;
     }
@@ -2577,6 +2583,12 @@ async function main() {
     process.exit(reportOdpsValidation(path.resolve(rawCwd, positionals[2] ?? "odps.yaml")));
   }
 
+  if (command === "odps" && subcommand === "compare") {
+    const { runDataProductCli } = await import("./data-product/command.ts");
+    process.exitCode = runDataProductCli(["compare", ...process.argv.slice(4)], (line) => console.log(line), rawCwd);
+    return;
+  }
+
   if (command === "slice") {
     const taskId = typeof flags.task === "string" ? flags.task : subcommand ?? "";
     if (!taskId) {
@@ -2602,7 +2614,19 @@ async function main() {
   process.exit(1);
 }
 
+/** Remembers a crash in the project it happened in. */
+function noteCrash(err: unknown): void {
+  try {
+    const { command, flags } = parseArgs(process.argv.slice(2));
+    const { rootDir } = resolveActiveProjectRoot({ rootFlag: typeof flags.root === "string" ? flags.root : undefined, cwd: process.cwd() });
+    if (fs.existsSync(path.join(rootDir, ".sdd/config.yaml"))) noteCommandError(rootDir, err, command);
+  } catch {
+    // The message below matters more
+  }
+}
+
 main().catch((err) => {
+  noteCrash(err);
   const missing = (err as NodeJS.ErrnoException)?.code === "ENOENT" ? (err as NodeJS.ErrnoException).path : undefined;
   if (missing?.endsWith(path.join(".sdd", "config.yaml"))) {
     console.error(commandHint(`No SDD project in ${path.dirname(path.dirname(missing))} or any folder above it. Set one up with \`bun src/cli.ts onboard --target .\`.`));

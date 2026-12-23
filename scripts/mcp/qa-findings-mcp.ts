@@ -9,7 +9,7 @@
  *   - qa_get_repro({ id })
  */
 import path from "node:path";
-import { readSanitizedQaFindingsReport } from "../../src/qa-findings.ts";
+import { readSanitizedQaFindingsReport, untestedQaChecks } from "../../src/qa-findings.ts";
 
 function resolveReportPath(): string {
   const args = process.argv.slice(2);
@@ -28,7 +28,7 @@ const TOOLS = [
   {
     name: "qa_list_findings",
     description:
-      "List redacted black-box QA findings from the findings ledger, optionally filtered by severity, surface, or status (verified|flaky). Strictly read-only.",
+      "List redacted black-box QA findings from the findings ledger, optionally filtered by severity, surface, or status (verified|flaky). `notTested` lists the checks that were asked for and did not run: no findings there does not mean no bugs. Strictly read-only.",
     inputSchema: {
       type: "object",
       properties: {
@@ -101,6 +101,8 @@ function handleToolCall(reportPath: string, name: string, args: Record<string, u
               targetRoot: report.targetRoot,
               environment: report.environment,
               summary: report.summary,
+              checks: report.checks,
+              notTested: untestedQaChecks(report),
               returned: filtered.length,
               findings: filtered.map((f) => ({
                 id: f.id,

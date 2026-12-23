@@ -1,0 +1,81 @@
+# The rules of your company for data products and contracts, on top of what the standards ask for.
+# Keep the file at the root of the repository, where the check finds it by itself, or in a repository
+# of its own, and pass it with --policy.
+#
+# A rule looks at every product, port, contract, table, column, service-level or server (`for`), and
+# says what a `field` must be. Without `must`, the field has to be filled in.
+#   field   a path such as team.name. A name that the standard does not have is looked up in
+#           customProperties. owner is the member of the team with that role. Start with product.,
+#           contract., port. or table. to look at what the thing belongs to.
+#   must    a JSON Schema for the value: enum, pattern, minimum, minLength, contains, not, ...
+#   when    fields and values that have to match before the rule applies
+#   level   error (the default) or warning
+apiVersion: v1
+kind: DataProductPolicy
+name: Example company
+
+rules:
+  # Who answers for it, and who may use it
+  - id: product-owner
+    for: product
+    field: owner
+    why: Add a member with the role owner to the team.
+  - id: product-domain
+    for: product
+    field: domain
+    must: { enum: [commerce, finance, logistics, marketing] }
+  - id: product-visibility
+    for: product
+    field: visibility
+    must: { enum: [public, internal, private] }
+    why: Write it in customProperties.
+
+  # What the data is
+  - id: column-classification
+    for: column
+    field: classification
+    must: { enum: [public, internal, confidential, restricted] }
+    why: Access is granted by classification.
+  - id: column-description
+    for: column
+    field: description
+    level: warning
+  - id: column-names
+    for: column
+    field: name
+    must: { pattern: '^[a-z][a-z0-9_]*$' }
+    level: warning
+    why: Column names are in snake_case.
+  - id: public-columns
+    for: column
+    when: { product.visibility: public }
+    field: classification
+    must: { enum: [public] }
+    why: A public product shows public columns only.
+
+  # What consumers can rely on
+  - id: live-contract
+    for: port
+    when: { product.status: active }
+    field: contract.status
+    must: { enum: [active, deprecated] }
+    why: A live product cannot promise something with a draft.
+  - id: availability
+    for: contract
+    when: { status: active }
+    field: slaProperties.availability
+    must: { minimum: 99 }
+
+  # Where it runs
+  - id: platforms
+    for: server
+    field: type
+    must: { enum: [snowflake, s3, kafka] }
+
+# Every exception has a reason and an end. After that day, the finding is back.
+exceptions: []
+#  - rule: column-names
+#    in: orders-v1               # the id of the product or contract
+#    name: orders.CustomerID     # leave it out for everything in there
+#    reason: The source system is replaced in the second quarter.
+#    until: "2027-06-30"

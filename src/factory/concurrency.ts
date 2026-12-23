@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { runCommand } from "../run-command.ts";
+import { RunError } from "./problems.ts";
 import type { WorkerBrief, WorkerResult } from "./types.ts";
 
 export interface FileLockPayload {
@@ -59,12 +61,10 @@ export interface BackpressureOptions {
   onEvent?: (msg: string) => void;
 }
 
-function runGitSync(args: string[], cwd: string): { ok: boolean; stdout: string } {
-  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
-  return {
-    ok: proc.exitCode === 0,
-    stdout: new TextDecoder().decode(proc.stdout).trim(),
-  };
+/** What `git rev-parse <option>` prints, or "" when Git refuses, for example outside a repository. */
+export function gitRevParse(option: "--show-toplevel" | "--git-common-dir", cwd: string): string {
+  const proc = runCommand(["git", "rev-parse", option], { cwd });
+  return proc.exitCode === 0 ? proc.stdout.toString().trim() : "";
 }
 
 /**
@@ -78,12 +78,9 @@ export function resolveRepoStateDir(rootDir: string): string {
     fs.mkdirSync(envOverride, { recursive: true });
     return path.resolve(envOverride);
   }
-  const common = runGitSync(["rev-parse", "--git-common-dir"], rootDir);
-  if (common.ok && common.stdout) {
-    const resolvedGitDir = path.isAbsolute(common.stdout)
-      ? common.stdout
-      : path.resolve(rootDir, common.stdout);
-    const stateDir = path.join(resolvedGitDir, "sdd-state");
+  const common = gitRevParse("--git-common-dir", rootDir);
+  if (common) {
+    const stateDir = path.join(path.resolve(rootDir, common), "sdd-state");
     fs.mkdirSync(stateDir, { recursive: true });
     return stateDir;
   }
@@ -270,7 +267,8 @@ export function withFileLockSync<T>(lockPath: string, fn: () => T, opts?: FileLo
     }
     if (now() >= deadline) {
       const holder = readLockPayload(lockPath);
-      throw new Error(
+      throw new RunError(
+        "busy",
         `Timed out waiting for lock '${path.basename(lockPath)}' after ${timeoutMs}ms` +
           (holder ? ` (held by owner=${holder.owner}, host=${holder.host}, pid=${holder.pid}, run=${holder.run_id})` : ""),
       );
@@ -319,7 +317,8 @@ export async function withFileLock<T>(
     }
     if (now() >= deadline) {
       const holder = readLockPayload(lockPath);
-      throw new Error(
+      throw new RunError(
+        "busy",
         `Timed out waiting for lock '${path.basename(lockPath)}' after ${timeoutMs}ms` +
           (holder ? ` (held by owner=${holder.owner}, host=${holder.host}, pid=${holder.pid}, run=${holder.run_id})` : ""),
       );
@@ -417,7 +416,8 @@ export async function acquireConcurrencySlot(
       }
     }
     if (now() >= deadline) {
-      throw new Error(
+      throw new RunError(
+        "busy",
         `Timed out waiting for concurrency slot in '${path.basename(poolDir)}' (limit=${cap}, timeoutMs=${timeoutMs})`,
       );
     }
@@ -549,6 +549,7 @@ export async function dispatchWithBackpressure(
             ok: false,
             durationMs: 0,
             failureKind: "timeout",
+            outOfTime: true,
             summary: `Provider '${opts.driverId}' in cooldown (${waitMs}ms) exceeds remaining wall-clock budget (${Math.max(0, Math.round(remaining))}ms).`,
             error: `Rate-limit cooldown exceeded remaining wall-clock budget`,
             retriesUsed,
@@ -577,6 +578,7 @@ export async function dispatchWithBackpressure(
       return {
         ...res,
         failureKind: "timeout",
+        outOfTime: true,
         error: `${res.error ?? "HTTP 429 rate limit"} (retry backoff ${delayMs}ms exceeds remaining wall-clock budget)`,
         retriesUsed,
       };

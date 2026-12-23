@@ -31,7 +31,7 @@ Independently tests any running UI, API, or Data surface **from requirements and
 1. **Discover Surfaces & Installed Tools (`$0.00`):**
    - Run `bun run qa detect -- --root <repo>` to inspect available requirements, OpenAPI specs, ODCS contracts, databases, and installed tools (`playwright`, `schemathesis`, `hurl`, `duckdb`, `psql`, `soda`, `dbt`). Never auto-install npm/pip packages.
 2. **Execute Deterministic Multi-Surface Baseline:**
-   - Run `bun run qa run -- --root <repo> --config qa-target.yaml` (or pass `--ui-url`, `--api-url`, `--openapi`, `--db`, `--db-engine`, `--dsn-env`, `--odcs`).
+   - Run `bun run qa run -- --root <repo> --config qa-target.yaml` (or pass `--ui-url`, `--api-url`, `--openapi`, `--auth-env`, `--db`, `--db-engine`, `--dsn-env`, `--odcs`).
    - Built-in zero-dep probes cover HTTP/OpenAPI routes, UI HTML/static assets, and read-only SQLite/Postgres/MySQL/DuckDB/MCP assertions; installed external tools (`playwright`, `schemathesis`, `hurl`) run automatically when configured.
 3. **Adaptive Exploratory Scenarios (Tool-First):**
    - **UI:** If `@playwright/mcp` or Playwright CLI is available, exercise high-risk user journeys from requirements via accessibility snapshots (navigation, empty/error states, console & failed network requests).
@@ -48,10 +48,12 @@ Independently tests any running UI, API, or Data surface **from requirements and
 |---|---|
 | "The unit tests pass, so skip hitting the running API/UI/DB." | Unit tests share the implementer's blind spots. Black-box QA catches integration, schema, asset, and contract failures unit tests miss. |
 | "Let me quickly patch that bug in `src/` while I'm here." | Mixing QA and patching breaks separation of powers. Record deterministic repro proof in the findings ledger and hand off to a fixer. |
+| "0 findings, so it works." | Only for what was checked. Read `checks` and the "Not Tested" list first; `--strict` exits with 2 when something that was asked for did not run. |
 | "It failed once, let's file a critical blocker." | Single-run failures create bug slop. Confirm 2/2 consistency or classify as non-blocking `flaky`. |
 
 ## Exit Criteria
 
-- [ ] Every configured surface (`ui`, `api`, `data`) was evaluated or explicitly listed in `skippedSurfaces` with reason.
+- [ ] Every configured surface (`ui`, `api`, `data`) was evaluated or explicitly listed in `skippedSurfaces` with reason. The reader is told what was **not** tested (`required: true`), next to the number of checks.
+- [ ] What the script lists as not tested, such as pages that scripts fill in and operations that change data, was tried by hand or named as open.
 - [ ] Zero repository source or test files were modified during the QA session.
 - [ ] All confirmed findings passed 2/2 deterministic reproduction, passed secret/PII redaction, and were written to `qa-findings.json` + `qa-findings.md`.

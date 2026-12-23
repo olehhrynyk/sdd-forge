@@ -98,7 +98,7 @@ function collectAiFiles(rootDir: string, explicitFiles?: string[]): string[] {
 }
 
 function commandExists(bin: string): boolean {
-  const proc = Bun.spawnSync(["which", bin], { stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawnSync(["which", bin], { stdout: "ignore", stderr: "ignore" });
   return proc.exitCode === 0;
 }
 

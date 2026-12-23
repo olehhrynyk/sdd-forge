@@ -14,6 +14,7 @@ import { parseModelId } from "../../latest-models.ts";
 import { TOOL_DEFAULT } from "../../models.ts";
 import { resolveAllowedMcpTools } from "../harness-check.ts";
 import { classifyWorkerFailure } from "../reliability.ts";
+import { RECORD_IS_KEPT_BY_FACTORY } from "../review-rules.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../types.ts";
 import { formatWatchdogTimeoutError, runWatchedSubprocess } from "../watchdog.ts";
 
@@ -131,6 +132,7 @@ export function evaluateLiveDriverOutcome(params: {
   structured?: ParsedStructuredVerdict;
   error?: string;
   failureKind?: "environment" | "timeout" | "defect";
+  unreadable?: boolean;
 } {
   const structured = params.expectStructuredVerdict
     ? parseStructuredVerdict(params.summaryText, params.defaultAxis)
@@ -154,6 +156,7 @@ export function evaluateLiveDriverOutcome(params: {
       structured,
       error: `[INVALID_VERDICT] ${params.driverLabel} exited 0 without a valid structured JSON verdict (PASS|FAIL)${snippet ? `: "${snippet}"` : "."}`,
       failureKind: "environment",
+      unreadable: true,
     };
   }
 
@@ -235,6 +238,7 @@ export function buildSparsePrompt(brief: WorkerBrief): string {
       `\`\`\``,
       'Use `"verdict":"FAIL"` with at least one `"severity":"blocking"` item if any defect must be fixed; use `"verdict":"PASS"` and `"issues":[]` if clean.',
       'What is "blocking": something a user of this change would run into with input that really occurs; a requirement or a rule of the constitution that is not met; a check that fails. Everything else is `"severity":"warning"` and does not fail the review: inputs nobody will send, a requirement that could be stricter, a nicer wording or division of the work. With only warnings the verdict is PASS.',
+      RECORD_IS_KEPT_BY_FACTORY,
       "An issue is a defect in the work, for its author to fix. A tool, MCP server or permission that you lack is not one: use what you have. If you cannot judge the work at all, leave out the json block and say in your first sentence what is missing.",
     );
   }
@@ -443,6 +447,7 @@ export class ClaudeCliDriver implements WorkerDriver {
       error: errorMsg,
       // Not a verdict on the work
       failureKind: output.stoppedAtLimit ? "environment" : outcome.failureKind,
+      unreadable: outcome.unreadable,
       timeoutKind: res.timeoutKind,
       lastActivityAgoMs: res.timedOut ? res.lastActivityAgoMs : undefined,
     };
@@ -566,6 +571,7 @@ export class CodexCliDriver implements WorkerDriver {
       issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
       error: errorMsg,
       failureKind: outcome.failureKind,
+      unreadable: outcome.unreadable,
       timeoutKind: res.timeoutKind,
       lastActivityAgoMs: res.timedOut ? res.lastActivityAgoMs : undefined,
     };
@@ -821,6 +827,7 @@ export class OpenHandsDriver implements WorkerDriver {
         issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
         error: outcome.error,
         failureKind: outcome.failureKind,
+        unreadable: outcome.unreadable,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -904,6 +911,7 @@ export class OpenHandsDriver implements WorkerDriver {
       issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
       error: errorMsg,
       failureKind: outcome.failureKind,
+      unreadable: outcome.unreadable,
       timeoutKind: res.timeoutKind,
       lastActivityAgoMs: res.timedOut ? res.lastActivityAgoMs : undefined,
     };
@@ -1038,6 +1046,7 @@ export class AntigravityCliDriver implements WorkerDriver {
       issues: structured?.issues && structured.issues.length > 0 ? structured.issues : undefined,
       error: errorMsg,
       failureKind: outcome.failureKind,
+      unreadable: outcome.unreadable,
       timeoutKind: res.timeoutKind,
       lastActivityAgoMs: res.timedOut ? res.lastActivityAgoMs : undefined,
     };
