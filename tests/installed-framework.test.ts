@@ -105,7 +105,7 @@ describe("A repository onboarded with an installed `sdd`", () => {
     const deep = path.join(clone, "src/deep");
     expect(sdd(deep, "compile", "--check").out).toStartWith("PASS");
     expect(sdd(deep, "check", "--stage", "inputs").code).toBe(0);
-    expect(sdd(deep, "odps", "validate", "../../odps.yaml").out).toStartWith("PASS: Valid ODPS");
+    expect(sdd(deep, "odps", "validate", "../../odps.yaml").out).toStartWith("PASS: Valid Bitol ODPS");
     expect(sdd(deep, "status").out).toContain("shop");
     expect(sdd(deep, "--version").out.trim()).toBe(JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")).version);
     expect(sdd(clone, "help").out).toContain("sdd onboard");

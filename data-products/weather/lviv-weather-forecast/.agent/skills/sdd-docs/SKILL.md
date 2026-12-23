@@ -26,7 +26,7 @@ Synchronizes confirmed architectural decisions from `.sdd/context.yaml` into MAD
    - **Components & Technology Stack Diagram (`flowchart TB`)**: Layered view covering Entry Points/Output Ports, Core Domain Modules (with real import dependencies), Storage & ODPS/ODCS Contracts, and MCP/Governance/Orchestration tooling.
    - **Technology Stack & Integrations Matrix**: Concrete table mapping Layer, Technology, Component/Role, and File/Config evidence.
    - **Data Flow Architecture (`flowchart LR`)**: End-to-end lineage from Read-Only Sources → Preflight & PII Controls → Public Seams → Materialized Sink → Stage 6 Reconciliation.
-   - **Data Model & Contracts**: ODPS 4.0 product identity + ODCS v3.1 column schema + live metadata inventory.
+   - **Data Model & Contracts**: ODPS product identity + ODCS column schema + live metadata inventory.
    - **ADR Log**: Every confirmed decision linked to `.sdd/adr/NNNN-*.md` without overwriting manually authored ADRs.
    - **Security, Privacy & Operational Runbook**: Constitution invariants, PII candidate metadata, gates, commands, and cost/audit telemetry.
 3. **Diagram & Privacy Hygiene**:

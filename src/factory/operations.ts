@@ -491,7 +491,7 @@ export function runDataProductFuzz(
         : `Found ${sqlErrors.length} static SQL/DDL error(s): ${sqlErrors.slice(0, 4).join("; ")}`,
   });
 
-  // Probe 7: ODPS 4.0 + ODCS v3.1 contract schema drift probe
+  // Probe 7: ODPS + ODCS contract schema drift probe
   const odpsPath = path.join(rootDir, "odps.yaml");
   let contractPassed = true;
   let contractDetail = "No odps.yaml present (open-data-product pack not active).";
@@ -499,12 +499,12 @@ export function runDataProductFuzz(
     const odpsCheck = validateOdpsFile(odpsPath);
     contractPassed = odpsCheck.ok;
     contractDetail = odpsCheck.ok
-      ? "ODPS 4.0 + linked ODCS v3.1 contract validated with zero schema drift."
+      ? "ODPS + linked ODCS contract validated with zero schema drift."
       : `Contract validation failed: ${odpsCheck.errors.join("; ")}`;
   }
   rawProbes.push({
     id: "fuzz:contract-schema-drift",
-    name: "ODPS 4.0 & ODCS v3.1 Contract Integrity Probe",
+    name: "ODPS & ODCS Contract Integrity Probe",
     passed: contractPassed,
     evidence: fs.existsSync(odpsPath) ? "odps.yaml" : "(none)",
     detail: contractDetail,
@@ -790,7 +790,7 @@ export function runCodeGardenSweep(
         undoTier: "NO_UNDO",
         target: "odps.yaml",
         description: `ODPS/ODCS validation error(s): ${check.errors.join("; ")}`,
-        suggestedTaskTitle: `Repair ODPS 4.0 / ODCS v3.1 contract validation errors`,
+        suggestedTaskTitle: `Repair ODPS / ODCS contract validation errors`,
       });
     }
   }

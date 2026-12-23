@@ -107,6 +107,18 @@ describe("An answer that a pipe loses", () => {
     }
   });
 
+  test("does not make an old contract look as if it was not there", () => {
+    const dir = repo();
+    const code = `const cp = require("node:child_process"); const real = cp.execFileSync;
+      cp.execFileSync = (file, args, options) => { const out = real(file, args, options); return options.stdio[1] === "pipe" ? Buffer.from("") : out; };
+      const { readOldVersion } = await import(${JSON.stringify(path.join(REPO_ROOT, "src/data-product/git.ts"))});
+      const old = readOldVersion("HEAD", process.cwd()); console.log(require("node:fs").readFileSync(old.path + "/contract.yaml", "utf8")); old.remove();`;
+    fs.writeFileSync(path.join(dir, "contract.yaml"), "version: 1");
+    for (const args of [["add", "-A"], ["commit", "-qm", "contract"]]) Bun.spawnSync(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", ...args], { cwd: dir, stdout: "ignore", stderr: "ignore" });
+    const res = runCommand([process.execPath, "-e", code], { cwd: dir });
+    expect({ err: res.stderr.toString(), out: res.stdout.toString().trim() }).toEqual({ err: "", out: "version: 1" });
+  });
+
   test("does not hide what a linter found", () => {
     const dir = tempDir();
     const tool = (name: string, report: unknown) => fs.writeFileSync(path.join(dir, name), `#!/bin/sh\necho '${JSON.stringify(report)}'\nexit 1\n`, { mode: 0o755 });
@@ -131,7 +143,8 @@ describe("An answer that a pipe loses", () => {
       // Without `stdout` it is a pipe as well
       for (const [call] of source.matchAll(/(?:\bspawnSync|\bexecSync|\bexecFileSync)\([^;]*/g)) if (!/stdout: "(?:ignore|inherit)"/.test(call)) pipes.push(file);
     }
-    // The first is the function itself. The write guard is a script of its own, and asks again
-    expect(pipes.sort()).toEqual(["src/run-command.ts", "src/shared-checkout.ts"]);
+    // The first runs without Bun too, so it cannot use runCommand, but it sends the output to a file as well. The second is
+    // runCommand itself. The write guard is a script of its own, and asks again
+    expect(pipes.sort()).toEqual(["src/data-product/git.ts", "src/run-command.ts", "src/shared-checkout.ts"]);
   });
 });

@@ -58,35 +58,36 @@ def test_odcs_columns_match_live_sqlite_schema(live_columns):
         assert {p["classification"] for p in props} == {"public"}
 
 
+def custom(holder):
+    return {p["property"]: p["value"] for p in holder["customProperties"]}
+
+
 @needs_bun
-def test_manifest_ports_license_and_sla_refs():
-    product = load_yaml("odps.yaml")["product"]
-    details = product["details"]["en"]
-    assert details["visibility"] == "public"
-    assert details["productID"] == load_yaml(ODCS)["dataProduct"]
-    assert product["license"]["name"] == "CC-BY-4.0"
-    ports = product["dataAccess"]
-    assert set(ports) == set(MARTS)
-    for name, port in ports.items():
-        assert port["outputPortType"] == "SQL"
-        assert port["authenticationMethod"] == "none"
-        assert port["accessURL"] == f"data/serving.sqlite#{name}"
-    dims = product["SLA"]["declarative"]["default"]["dimensions"]
-    assert [(d["dimension"], d["objective"], d["unit"]) for d in dims] == [
-        ("freshness", 1440, "minutes"),
-        ("pipelineCompletion", 99, "percent"),
-    ]
-    description = details["description"].lower()
+def test_product_ports_license_and_limits():
+    product, contract = load_yaml("odps.yaml"), load_yaml(ODCS)
+    assert custom(product) == {
+        "visibility": "public",
+        "license": "CC-BY-4.0",
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+    }
+    assert {p["name"] for p in product["outputPorts"]} == set(MARTS)
+    for port in product["outputPorts"]:
+        assert port["contractId"] == contract["id"]
+        assert port["version"] == contract["version"]
+        assert custom(port) == {"format": "sqlite", "authenticationMethod": "none"}
+    assert contract["servers"][0]["path"] == "data/serving.sqlite"
+    limitations = product["description"]["limitations"].lower()
     for text in ("30-day", "7-day", "gaps", "uncertainty", "safety advice", "life-safety"):
-        assert text in description
-    sla = {p["property"]: (p["value"], p["unit"]) for p in load_yaml(ODCS)["slaProperties"]}
-    assert set(sla) == {"freshness", "pipelineCompletion"}
-    plan = product["pricingPlans"]["declarative"]["en"][0]
-    assert plan["SLA"] == {"$ref": "#/product/SLA/declarative/default"}
-    assert plan["dataQuality"] == {"$ref": "#/product/dataQuality/declarative/default"}
-    dq_dims = {d["dimension"] for d in product["dataQuality"]["declarative"]["default"]["dimensions"]}
-    assert dq_dims == {"completeness", "uniqueness", "consistency", "validity", "reproducibility"}
-    odcs_quality = load_yaml(ODCS)["quality"]
-    odcs_dims = {q["dimension"] for q in odcs_quality}
-    assert odcs_dims == {"completeness", "uniqueness", "validity", "consistency", "reproducibility"}
-    assert len(odcs_quality) == 10
+        assert text in limitations
+
+
+@needs_bun
+def test_contract_service_levels_and_quality_rules():
+    contract = load_yaml(ODCS)
+    sla = {p["property"]: (p["value"], p["unit"]) for p in contract["slaProperties"]}
+    assert sla == {"freshness": (1440, "minutes"), "pipelineCompletion": (99, "percent")}
+    daily, metrics = contract["schema"]
+    assert [q["type"] for q in daily["quality"]] == ["sql"] * 4 + ["custom"] * 2
+    for table, key in ((daily, "weather_date"), (metrics, "run_id")):
+        column = next(p for p in table["properties"] if p["name"] == key)
+        assert [(q["metric"], q["mustBe"]) for q in column["quality"]] == [("nullValues", 0), ("duplicateValues", 0)]

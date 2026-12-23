@@ -1,71 +1,33 @@
-schema: "https://opendataproducts.org/v4.0/schema/odps.yaml"
-version: "4.0"
+# Bitol Open Data Product Standard: https://bitol-io.github.io/open-data-product-standard/v1.1.0/
+apiVersion: v1.1.0
+kind: DataProduct
 
-product:
-  details:
-    en:
-      name: "Retail Daily Sales & Margin Starter"
-      productID: "examples-retail-sales-starter-v1"
-      valueProposition: "Reproducible daily retail sales and gross margin analytics Data Product with ODPS 4.0 / ODCS v3.1 contracts and zero raw PII leakage."
-      description: "Reproducible daily retail sales and gross margin analytics Data Product with ODPS 4.0 / ODCS v3.1 contracts and zero raw PII leakage."
-      productSeries: "examples"
-      visibility: "internal"
-      status: "draft"
-      type: "derived data"
-  dataHolder:
-    organization: "examples Domain Team"
-    owner: "data-product-owner@company.internal"
-    steward: "data-engineering@company.internal"
-  contract:
-    id: "odcs-examples-retail-sales-starter-001"
-    type: "ODCS"
-    contractVersion: "3.1.0"
-    contractURL: "contracts/odcs/retail-sales-starter.odcs.yaml"
-  license:
-    name: "Internal-Data-License"
-    title:
-      en: "Internal Enterprise Data Product License"
-    url: "https://opendataproducts.org/v4.0/"
-  SLA:
-    declarative:
-      default:
-        name:
-          en: "Standard Batch SLA"
-        dimensions:
-          - dimension: "availability"
-            objective: 99.5
-            unit: "percent"
-          - dimension: "freshness"
-            objective: 1440
-            unit: "minutes"
-  dataQuality:
-    declarative:
-      default:
-        dimensions:
-          - dimension: "completeness"
-            objective: 100
-            unit: "percent"
-            description: "Primary keys are 100% non-null"
-          - dimension: "uniqueness"
-            objective: 100
-            unit: "percent"
-            description: "Primary keys are 100% unique"
-  pricingPlans:
-    declarative:
-      en:
-        - name: "Internal Access"
-          priceCurrency: "USD"
-          price: "0.00"
-          billingDuration: "month"
-          unit: "recurring"
-          SLA:
-            $ref: "#/product/SLA/declarative/default"
-          dataQuality:
-            $ref: "#/product/dataQuality/declarative/default"
-  dataAccess:
-    mart_retail_sales_starter:
-      outputPortType: "SQL"
-      authenticationMethod: "internal"
-      format: "sqlite"
-      accessURL: "data/warehouse.sqlite#mart_retail_sales_starter"
-      specsURL: "contracts/odcs/retail-sales-starter.odcs.yaml"
+id: "examples-retail-sales-starter-v1"
+name: "Retail Daily Sales & Margin Starter"
+version: 0.1.0
+status: draft
+domain: "examples"
+type: consumerAligned
+
+description:
+  purpose: "Reproducible daily retail sales and gross margin analytics Data Product with ODPS / ODCS contracts and zero raw PII leakage."
+
+customProperties:
+  - property: visibility
+    value: internal
+  - property: license
+    value: Internal-Data-License
+
+outputPorts:
+  - name: "mart_retail_sales_starter"
+    version: 0.1.0
+    type: table
+    contractId: "odcs-examples-retail-sales-starter-001"
+
+team:
+  name: "examples Domain Team"
+  members:
+    - username: "data-product-owner@company.internal"
+      role: owner
+    - username: "data-engineering@company.internal"
+      role: steward

@@ -3,10 +3,9 @@ apiVersion: "v3.1.0"
 kind: "DataContract"
 id: "odcs-customer-orders-local-001"
 name: "mart_customer_orders_daily"
-version: "1.0.0"
+version: "1.1.0"
 status: "active"
 domain: "commerce"
-dataProduct: "customer-orders-local-v1"
 
 description:
   purpose: "Column-level technical schema, PII classification, transformation lineage, and executable data quality contract for mart_customer_orders_daily."
@@ -15,9 +14,9 @@ description:
 
 servers:
   - server: "SQLite"
-    type: "sqlite"
+    type: "custom" # ODCS has no server type for SQLite
     environment: "local"
-    location: "data/warehouse.sqlite"
+    path: "data/warehouse.sqlite"
     description: "Zero-MCP local SQLite warehouse hosting mart_customer_orders_daily."
 
 schema:
@@ -26,6 +25,19 @@ schema:
     physicalType: "table"
     physicalName: "mart_customer_orders_daily"
     description: "Deduplicated daily customer orders mart at 1-row-per-order_id grain with atomic per-date partition replacement."
+    quality:
+      - type: "sql"
+        dimension: "completeness"
+        description: "The mart has one row for every raw order"
+        query: "SELECT ABS((SELECT COUNT(*) FROM {object}) - (SELECT COUNT(*) FROM raw_orders))"
+        mustBe: 0
+        severity: "error"
+      - type: "sql"
+        dimension: "conformity"
+        description: "order_id and discount are set, and net revenue is not negative"
+        query: "SELECT COUNT(*) FROM {object} WHERE order_id IS NULL OR net_revenue_cents < 0 OR discount_cents IS NULL"
+        mustBe: 0
+        severity: "error"
     properties:
       - name: "order_id"
         logicalType: "string"
@@ -37,6 +49,12 @@ schema:
         classification: "internal"
         criticalDataElement: true
         description: "Primary key identifying each unique order (global uniqueness enforced in read-only Preflight)."
+        quality:
+          - type: "library"
+            dimension: "uniqueness"
+            metric: "duplicateValues"
+            mustBe: 0
+            severity: "error"
       - name: "order_date_utc"
         logicalType: "date"
         physicalType: "TEXT"
@@ -87,40 +105,31 @@ schema:
         transformLogic: "MAX(0, gross_cents - COALESCE(discount_cents, 0))"
         description: "Non-negative net order revenue in integer cents."
 
-quality:
-  - type: "library"
-    dimension: "completeness"
-    metric: "rowCountMatch"
-    mustBe: 0
-    severity: "error"
-    arguments:
-      source: "raw_orders"
-  - type: "library"
-    dimension: "uniqueness"
-    metric: "duplicateValues"
-    mustBe: 0
-    severity: "error"
-    arguments:
-      property: "order_id"
-  - type: "sql"
-    dimension: "validity"
-    query: "SELECT COUNT(*) FROM mart_customer_orders_daily WHERE order_id IS NULL OR net_revenue_cents < 0 OR discount_cents IS NULL"
-    mustBe: 0
-    severity: "error"
-
 slaProperties:
   - property: "availability"
     value: 99.5
     unit: "percent"
+  - property: "frequency"
+    value: 1440
+    unit: "minutes"
+    description: "Daily Batch Refresh Cadence (02:00 UTC)"
   - property: "batch_runtime"
     value: 300000
     unit: "milliseconds"
+    description: "Per-Partition Processing Runtime Ceiling (D-04 / REQ-14)"
+
+price:
+  priceAmount: 0
+  priceCurrency: "USD"
+  priceUnit: "month"
 
 team:
-  - username: "data-product-owner@company.internal"
-    role: "Data Product Owner"
-  - username: "data-steward@company.internal"
-    role: "Data Steward"
+  name: "Local Commerce Data Platform"
+  members:
+    - username: "data-product-owner@company.internal"
+      role: "owner"
+    - username: "data-steward@company.internal"
+      role: "steward"
 
 roles:
   - role: "analytics_reader"

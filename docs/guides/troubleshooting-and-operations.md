@@ -125,8 +125,8 @@ data-products/<domain>/<product>/
 │       ├── garden-tasks.yaml                   # Reviewable tech-debt micro-tasks emitted by `factory garden --emit-plan`
 │       ├── postmortem-constraints.yaml         # Stage 7 guardrail proposals emitted by `factory retro --emit-constraints`
 │       └── last-run-fingerprint.txt            # Workspace hash powering `$0.00` `--if-changed` no-op detection
-├── odps.yaml                                   # Open Data Product Specification (ODPS 4.0)
-├── contracts/odcs/<product>.odcs.yaml          # Open Data Contract Standard (ODCS v3.1) linked to live tables
+├── odps.yaml                                   # Open Data Product Standard (ODPS)
+├── contracts/odcs/<product>.odcs.yaml          # Open Data Contract Standard (ODCS) linked to live tables
 ├── docs/SOLUTION-ARCHITECTURE.md               # Auto-generated As-Designed / As-Built architecture doc with Mermaid diagrams
 ├── src/ · scripts/ · tests/ · app/             # Implementation, reconciliation scripts, tests & serving app
 ├── data/                                       # Local warehouses / Iceberg / SQLite databases [gitignored]

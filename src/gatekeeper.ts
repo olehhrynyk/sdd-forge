@@ -182,11 +182,11 @@ export function evaluateStageGate(
         if (fs.existsSync(odpsPath)) {
           const odpsCheck = validateOdpsFile(odpsPath);
           if (!odpsCheck.ok) {
-            failures.push(`ODPS 4.0 / ODCS v3.1 validation failed: ${odpsCheck.errors.join("; ")}`);
+            failures.push(`ODPS / ODCS validation failed: ${odpsCheck.errors.join("; ")}`);
           }
         } else if (project.activePacks.some((p) => p.id === "open-data-product")) {
           warnings.push(
-            "Active 'open-data-product' pack expects 'odps.yaml' (ODPS 4.0) + linked ODCS v3.1 contract before Stage 5 review.",
+            "Active 'open-data-product' pack expects 'odps.yaml' (ODPS) + linked ODCS contract before Stage 5 review.",
           );
         }
         const ctxFull = path.join(project.rootDir, project.contextPath);
@@ -489,11 +489,11 @@ export function evaluateStaticReviewArtifacts(
   if (project.activePacks.some((p) => p.id === "open-data-product") || fs.existsSync(path.join(project.rootDir, "odps.yaml"))) {
     const odpsPath = path.join(project.rootDir, "odps.yaml");
     if (!fs.existsSync(odpsPath)) {
-      failures.push("Active 'open-data-product' pack requires 'odps.yaml' (ODPS 4.0) + linked ODCS v3.1 contract before Gate 5 review.");
+      failures.push("Active 'open-data-product' pack requires 'odps.yaml' (ODPS) + linked ODCS contract before Gate 5 review.");
     } else {
       const odpsCheck = validateOdpsFile(odpsPath);
       if (!odpsCheck.ok) {
-        failures.push(`ODPS 4.0 / ODCS v3.1 validation failed: ${odpsCheck.errors.join("; ")}`);
+        failures.push(`ODPS / ODCS validation failed: ${odpsCheck.errors.join("; ")}`);
       }
     }
   }

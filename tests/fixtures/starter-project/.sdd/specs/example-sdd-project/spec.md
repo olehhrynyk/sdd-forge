@@ -33,9 +33,9 @@ Analysts currently join raw transactional tables ad hoc, causing inconsistent re
 - Daily batch at `02:00 UTC`; freshness SLA `< 60 minutes`.
 
 ## Product Details & Ownership
-- ODPS 4.0 `productID`: `customer-orders-daily-v1` (`visibility: internal`, `status: active`, `type: derived data`).
+- ODPS product `customer-orders-daily-v1` (`visibility: internal`, `status: active`, `type: consumerAligned`).
 - Data Holder: Commerce Data Platform (`data-product-owner@company.internal`, steward `data-steward@company.internal`).
-- Canonical descriptor template: `skills/packs/open-data-product/templates/odps-4.0.template.yaml`.
+- Canonical descriptor template: `skills/packs/open-data-product/templates/product.odps.yaml`.
 
 ## Output Ports & Data Access
 - **SQL Port**: `warehouse://analytics/mart/customer_orders_daily` (`OIDC-RBAC`, table format, ODCS contract `contracts/odcs/customer-orders-daily.odcs.yaml`).

@@ -213,6 +213,7 @@ Usage:
   bun src/cli.ts project [list | use <path> | new --domain <domain> --name <product> [--title "<title>"] | reset]
   bun src/cli.ts onboard [--init-template [file] | --from <onboard.yaml>] [--domain <d> --name <n> | --target <dir>] [--title "<t>"] [--packs <none|a,b>] [--runtimes <all|a,b>] [--spec-engine <id>] [--factory <mode>] [--driver <id>] [--reviewer-driver <id>] [--rung <r>] [--vcs <p>] [--context-graph <p>] [--requirements <file>] [--goal "<g>"] [--install-hook] [--use] [--force] [--dry-run] [--replace-existing]
   bun src/cli.ts odps validate [odps.yaml]
+  bun src/cli.ts odps compare --since <branch> | <old> <new>
   bun src/cli.ts mcp <context-graph | context-board | git-pr | qa-findings | sqlite-readonly> [options]
   bun src/cli.ts compile [--check | --dry-run] [--replace-existing] [--initiative <id>] [--runtimes <all|a,b>] [--spec-engines <all|a,b>] [--factory <none|in-session|headless|all>] [--factory-runner <local|kestra|symphony|all|a,b>] [--root <dir>]
   bun src/cli.ts stack [--all] [--packs <none|a,b>] [--runtimes <all|a,b>] [--spec-engines <all|a,b>] [--factory <none|in-session|headless|all>] [--factory-runner <local|kestra|symphony|all|a,b>] [--context-graph <codegraph|graphify|builtin|none>] [--root <dir>]
@@ -2281,6 +2282,7 @@ async function main() {
             `  - Quality [${q.ruleType}] ${q.label}: ${q.ok ? "PASS" : "FAIL"} (observed=${q.observed}, expected ${q.expected}${q.detail ? `, ${q.detail}` : ""})`,
           );
         }
+        for (const reason of c.notEvaluated) console.log(`  - SKIPPED: ${reason}`);
         if (c.warnings.length > 0) {
           console.log(`  Warnings (${c.warnings.length}):`);
           for (const w of c.warnings) console.log(`    - ${w}`);
@@ -2521,6 +2523,12 @@ async function main() {
   if (command === "odps" && subcommand === "validate") {
     const { reportOdpsValidation } = await import("../skills/packs/open-data-product/scripts/validate-odps.ts");
     process.exit(reportOdpsValidation(path.resolve(rawCwd, positionals[2] ?? "odps.yaml")));
+  }
+
+  if (command === "odps" && subcommand === "compare") {
+    const { runDataProductCli } = await import("./data-product/command.ts");
+    process.exitCode = runDataProductCli(["compare", ...process.argv.slice(4)], (line) => console.log(line), rawCwd);
+    return;
   }
 
   if (command === "slice") {

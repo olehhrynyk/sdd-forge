@@ -86,10 +86,12 @@ surfaces:
 
 | `surfaces.data.engine` | How It Connects (Strictly Read-Only, Zero npm Deps) |
 |---|---|
-| **`sqlite`** *(default)* | Built-in `bun:sqlite` (`{ readonly: true }` + `PRAGMA query_only = ON`) + ODCS v3.1 reconciliation. |
+| **`sqlite`** *(default)* | Built-in `bun:sqlite` (`{ readonly: true }` + `PRAGMA query_only = ON`) + ODCS v3 contract checks. |
 | **`postgres` / `mysql`** | Built-in Bun 1.3 `Bun.sql` using env-only `dsn_env: QA_DB_URL` (inline credentials in config are rejected). |
 | **`duckdb`** | Auto-detected `duckdb -readonly -json` CLI (supports DuckDB files, Parquet, and Iceberg tables). |
 | **`mcp`** | Invokes any read-only warehouse/DB MCP server (`mcp_server` + `mcp_tool` in `.mcp.json` — e.g. Snowflake, BigQuery, Databricks, Postgres, or `sqlite-readonly-mcp`). |
+
+**ODCS quality rules.** With `odcs:` set and a SQLite file, QA runs the contract's `sql` rules and the library metrics `nullValues`, `missingValues`, `invalidValues`, `duplicateValues` and `rowCount`, on tables (`schema[].quality`) and columns (`properties[].quality`). A rule it cannot run (`text`, `custom`, a variable without a default) and a contract it cannot check (another engine, a missing file) are listed under **Skipped**. Read that list: "0 findings" does not cover what is on it.
 
 Every engine passes through the same mechanical `validateReadOnlySql()` wall (`SELECT` / `WITH` / `PRAGMA` / `EXPLAIN` only; DML/DDL/multi-statement queries are blocked).
 

@@ -12,7 +12,7 @@ This project has been onboarded to **SDD Forge** (`monorepo` mode).
 | **Domain Glossary** | `.sdd/glossary.md` | Canonical business metrics, formulas, and definitions. |
 | **Data Sources, MCPs & CLI Tools** | `.sdd/tools.yaml` | Wire read-only warehouse MCPs (SQLite/Snowflake/BigQuery/Postgres), `dbt`, `pytest`, or `promptfoo`. |
 | **Product-Scoped Skills (Optional)** | `.sdd/skills/<name>/SKILL.md` | Drop custom skills/packs here or run `bun run skills scout --root data-products/examples/retail-sales-starter` / `bun run skills add <path> --root data-products/examples/retail-sales-starter`. |
-| **Data Product & Schema Contracts** | `odps.yaml` & `contracts/odcs/retail-sales-starter.odcs.yaml` | Open Data Product (ODPS 4.0) & Open Data Contract (ODCS v3.1) validated by `bun run reconcile --root data-products/examples/retail-sales-starter`. |
+| **Data Product & Schema Contracts** | `odps.yaml` & `contracts/odcs/retail-sales-starter.odcs.yaml` | Open Data Product (ODPS) & Open Data Contract (ODCS) validated by `bun run reconcile --root data-products/examples/retail-sales-starter`. |
 
 > **What you can edit:** in `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` and `openspec/project.md`, anything outside the `SDD-FORGE` markers is yours. In `.claude/settings.json` and `.mcp.json`, only the entries SDD Forge added are managed. Everything else it generates (`.claude/commands/`, `.agents/`, `.agent/`, ...) is rewritten by `bun run compile --root data-products/examples/retail-sales-starter`: change `.sdd/` instead. If you did edit a generated file, the previous version is kept in `.sdd/backup/`.
 

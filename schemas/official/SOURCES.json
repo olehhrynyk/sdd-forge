@@ -1,0 +1,47 @@
+{
+  "$comment": "Unchanged copies, checked by scripts/sync-standards.ts. All are licensed under Apache-2.0, see LICENSE.",
+  "sources": [
+    {
+      "file": "odcs-v3.0.2.json",
+      "repo": "bitol-io/open-data-contract-standard",
+      "path": "schema/odcs-json-schema-v3.0.2.json",
+      "commit": "7a2b11aca94c13631d2ba5b511389dbf1fd756cb",
+      "sha256": "fc9d774ea73d13b473a52868eb8e66784f3a031794d1d22dd94d76f8c9c07c79"
+    },
+    {
+      "file": "odcs-v3.1.0.json",
+      "repo": "bitol-io/open-data-contract-standard",
+      "path": "schema/odcs-json-schema-v3.1.0.json",
+      "commit": "7a2b11aca94c13631d2ba5b511389dbf1fd756cb",
+      "sha256": "a08dc32c00a6cc8ae871aa7dbd0324c7b430d6876e04af820193a1fe5ac10061"
+    },
+    {
+      "file": "odcs-v3.2.0.json",
+      "repo": "bitol-io/open-data-contract-standard",
+      "path": "schema/odcs-json-schema-v3.2.0.json",
+      "commit": "7a2b11aca94c13631d2ba5b511389dbf1fd756cb",
+      "sha256": "015669375144f70d5b961dcfa0fdaad4a7f6c07e4cead34bd57402e5d466762d"
+    },
+    {
+      "file": "odps-bitol-v1.0.0.json",
+      "repo": "bitol-io/open-data-product-standard",
+      "path": "schema/odps-json-schema-v1.0.0.json",
+      "commit": "e2e8acc7fe21bb3e743ceb1fbefde0f0c506a13e",
+      "sha256": "1724c7a1bba8cbf5da971f2b16a354a5daa79b888b4ef4aeeefd8d3cd7a6d34f"
+    },
+    {
+      "file": "odps-bitol-v1.1.0.json",
+      "repo": "bitol-io/open-data-product-standard",
+      "path": "schema/odps-json-schema-v1.1.0.json",
+      "commit": "e2e8acc7fe21bb3e743ceb1fbefde0f0c506a13e",
+      "sha256": "b7eae1af15b3c6b18e5dffaa2119212acb38ec73286933c76d16c8712e0d90d1"
+    },
+    {
+      "file": "odps-odpi-v4.1.json",
+      "repo": "Open-Data-Product-Initiative/v4.1",
+      "path": "source/schema/odps.json",
+      "commit": "3cab70cdada6206268b6be8b18a07aa17aa4df78",
+      "sha256": "7f6a1cb0ad1e22fb24d8cdab94d0aa11113206f76981e016d907ab0bdd00a66e"
+    }
+  ]
+}
