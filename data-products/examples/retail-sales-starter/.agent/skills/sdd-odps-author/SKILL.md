@@ -40,8 +40,7 @@ Another standard is also called ODPS: the Open Data Product **Specification** (`
 4. **For a published contract, compare** the new files with the ones on the main branch, from the root of the repository:
 
    ```bash
-   old=$(mktemp -d) && git archive "$(git merge-base main HEAD)" | tar -x -C "$old"
-   bun src/cli.ts odps compare "$old" .
+   bun src/cli.ts odps compare --since main
    ```
 
    A `breaking` finding needs a decision that is recorded in `.sdd/context.yaml#decisions`: take the change back, keep the old version next to the new one, or raise the major version and tell the consumers it names. Read every `unclear` one.

@@ -15,7 +15,7 @@ Keep the source of each fact, as file and line. With access to the database, rea
 
 Ask everything in one round, each question with your proposal and where it comes from. Leave out what step 1 has answered.
 
-1. **Owner:** which person answers for the data, and which team?
+1. **Owner:** which person answers for the data, in which team and domain?
 2. **Use:** who may use it (public, internal, private), for what, and what is it not for?
 3. **Grain:** "One row is one order, without cancelled ones. Is that right?"
 4. **Personal data:** go through the columns that could hold it, and propose a classification for each.
@@ -29,6 +29,7 @@ An answer such as "I don't know yet" is fine. It becomes a `TODO`, not a guess.
 
 Start from [../templates/contract.odcs.yaml](../templates/contract.odcs.yaml) and [../templates/product.odps.yaml](../templates/product.odps.yaml), next to the ones the repository has. Their values are an example: replace every one, and remove what does not apply.
 
+- **A value from another contract is a guess about this table**, however likely it is. That is mostly the currency, the domain, the server and the usual classification. Mark each one: `domain: commerce # TODO: taken from orders, confirm`. The same goes for a unit that only the name of a column suggests.
 - `status: draft` and `version: 0.1.0`. The ids follow the ones that exist, and never change later, because consumers link to them.
 - Every column has a `logicalType`, `physicalType` and `description`, with unit and time zone where they matter.
 - Each fact is in one file: columns, quality and service levels in the contract; ownership and ports in the product.

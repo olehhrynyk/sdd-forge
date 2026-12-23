@@ -130,7 +130,7 @@ describe("versions", () => {
 
   test("a breaking change needs a new major version", () => {
     expect(compare({ "c.odcs.yaml": CONTRACT }, { "c.odcs.yaml": edited("1.3.0") }).lines).toEqual([
-      "error version-number c.odcs.yaml: Contract 'orders-contract' has 1 breaking change(s), so its version has to go from 1.2.0 to 2.0.0. It is 1.3.0.",
+      "error version-number c.odcs.yaml: Contract 'orders-contract' has 1 breaking change(s), but its version went from 1.2.0 to 1.3.0. Take them back, keep the old version next to the new one until its consumers have moved, or tell them and raise it to 2.0.0.",
       "error breaking c.odcs.yaml: Column 'orders.id' can now be empty.",
     ]);
     expect(compare({ "c.odcs.yaml": CONTRACT }, { "c.odcs.yaml": edited("2.0.0") }).lines).toEqual(["warning breaking c.odcs.yaml: Column 'orders.id' can now be empty."]);
@@ -159,7 +159,7 @@ describe("whole products", () => {
   test("a port, a contract or a product that is gone", () => {
     const port = PRODUCT.replace("name: sql", "name: files");
     expect(compare(files, { ...files, "p.odps.yaml": port }).lines).toEqual([
-      "error version-number p.odps.yaml: Product 'orders' has 1 breaking change(s), so its version has to go from 1.0.0 to 2.0.0. It is 1.0.0.",
+      "error version-number p.odps.yaml: Product 'orders' has 1 breaking change(s), but its version is still 1.0.0. Take them back, keep the old version next to the new one until its consumers have moved, or tell them and raise it to 2.0.0.",
       "error breaking p.odps.yaml: Output port 'sql' version 1.0.0 is gone.",
     ]);
     expect(compare(files, {}).lines).toEqual(["error breaking c.odcs.yaml: Contract 'orders-contract' is gone.", "error breaking p.odps.yaml: Product 'orders' is gone."]);
@@ -203,7 +203,7 @@ product:
 ${ports}`;
     expect(compare({ "odps.yaml": odpi("    sql: {outputPortType: SQL}\n    api: {outputPortType: API}\n", "public") }, { "odps.yaml": odpi("    sql: {outputPortType: file}\n", "private") }).lines).toEqual([
       "error breaking odps.yaml: Output port 'api' is gone.",
-      "error version-number odps.yaml: Product 'orders' has 2 breaking change(s), so its version has to go from 1.0.0 to 2.0.0. It is 1.0.0.",
+      "error version-number odps.yaml: Product 'orders' has 2 breaking change(s), but its version is still 1.0.0. Take them back, keep the old version next to the new one until its consumers have moved, or tell them and raise it to 2.0.0.",
       "error breaking odps.yaml: Output port 'sql': type changed from SQL to file.",
       "warning unclear odps.yaml: The visibility changed from public to private.",
     ]);

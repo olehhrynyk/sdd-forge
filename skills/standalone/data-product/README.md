@@ -61,17 +61,19 @@ rules:
 ## What a change breaks
 
 ```bash
-node .claude/skills/data-product/scripts/data-product.mjs compare <old folder> .
+node .claude/skills/data-product/scripts/data-product.mjs compare --since origin/main
 ```
 
+It compares your files, also those that are not committed, with the place where your branch left `origin/main`. Without Git, name two folders or files: `compare <old> <new>`.
+
 ```
-contracts/orders.odcs.yaml:8:1 error [version-number] version: Contract 'orders' has 2 breaking change(s), so its version has to go from 1.4.0 to 2.0.0. It is 1.5.0.
+contracts/orders.odcs.yaml:8:1 error [version-number] version: Contract 'orders' has 2 breaking change(s), but its version went from 1.4.0 to 1.5.0. Take them back, keep the old version next to the new one until its consumers have moved, or tell them and raise it to 2.0.0.
 contracts/orders.odcs.yaml:43:5 error [breaking] schema[0].properties: Column 'orders.discount' is gone.
 contracts/orders.odcs.yaml:67:9 error [breaking] schema[0].properties[1].required: Column 'orders.order_date' can now be empty.
 contracts/orders.odcs.yaml:97:9 warning [unclear] schema[0].properties[5].transformLogic: Column 'orders.net' is calculated in another way, so its values can mean something else.
 
 FAIL: 3 error(s), 1 warning(s) in ...
-Contract 'orders' is used by fraud-scores (products/fraud.odps.yaml).
+Contract 'orders' is used by fraud-scores (products/fraud.odps.yaml). They have to know about this change.
 ```
 
 A change is **breaking** when the new contract allows something that the old one ruled out. This is also the rule of `datacontract breaking`, and the two agree on columns, types, keys, limits and quality rules. `compare` adds servers, service levels, output ports, version numbers and consumers. With a new major version, or a new minor one before `1.0.0`, breaking changes are warnings: they are announced. Contracts in status `draft` or `proposed` promise nothing yet.
@@ -88,9 +90,7 @@ On GitHub, runners have Node, so these are all the steps:
   if: github.event_name == 'pull_request'
   run: |
     git fetch --depth=1 origin "$GITHUB_BASE_REF"
-    mkdir "$RUNNER_TEMP/old"
-    git archive FETCH_HEAD | tar -x -C "$RUNNER_TEMP/old"
-    node .claude/skills/data-product/scripts/data-product.mjs compare "$RUNNER_TEMP/old" .
+    node .claude/skills/data-product/scripts/data-product.mjs compare --since FETCH_HEAD
 ```
 
 | Exit code | Meaning |
@@ -120,7 +120,7 @@ The job needs `permissions: { contents: read, security-events: write }`, and `ac
 
 ## Safe to run
 
-It reads the files you name, and writes only the baseline or report you ask for. No network, no environment variables, no other programs, no code from the checked files. Secrets it finds are not printed.
+It reads the files you name, and writes only the baseline or report you ask for. No network, no environment variables, no code from the checked files. Only `compare --since` runs another program: `git`, to read the old version, which it keeps in a temporary folder while it runs. Secrets it finds are not printed.
 
 ## How it decides
 

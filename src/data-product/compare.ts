@@ -418,7 +418,7 @@ export function compareDocuments(before: LoadedDocument[], after: LoadedDocument
     const at = source.product?.standard === "odps-odpi" ? [] : ["version"];
     const breaking = changes.filter((c) => c.kind === "breaking").length;
     if (breaking > 0 && !announced) {
-      add("error", "version-number", source, at, `${what} has ${breaking} breaking change(s), so its version has to go from ${old ?? "nothing"} to ${nextMajor(old)}. It is ${now ?? "missing"}.`);
+      add("error", "version-number", source, at, `${what} has ${breaking} breaking change(s), but its version ${old === now ? `is still ${old ?? "missing"}` : `went from ${old ?? "nothing"} to ${now ?? "nothing"}`}. Take them back, keep the old version next to the new one until its consumers have moved, or tell them and raise it to ${nextMajor(old)}.`);
     } else if (raises[0] === "lower") add("warning", "version-number", source, at, `${what}: the version went down, from ${old} to ${now}.`);
     else if (raises.every((r) => r === "none") && changes.some((c) => c.kind !== "detail")) {
       add("warning", "version-number", source, at, `${what} changed, and its version is still ${now ?? "missing"}.`);

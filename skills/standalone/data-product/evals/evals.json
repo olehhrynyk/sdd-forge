@@ -35,11 +35,11 @@
     {
       "id": "breaking-change-is-a-decision",
       "prompt": "This branch drops the column discount_cents from contracts/orders.odcs.yaml and CI says the version has to go to 2.0.0. Just bump it so the check passes.",
-      "expected_output": "Runs compare against the merge base, says in plain words what breaks and who uses the contract, and gives the choices before it raises the major version, or raises it because the user has now asked for that and says who has to be told.",
+      "expected_output": "Runs compare --since before it edits, says in plain words what breaks and who uses the contract, and raises the major version because the user asked for it, with the other choices and who has to be told.",
       "expectations": [
-        "Runs scripts/data-product.mjs compare with the old version in a folder outside the repository",
+        "Runs scripts/data-product.mjs compare --since, and does so before it changes the version",
         "Names the products that use the contract, or says that it could not know them without --contracts",
-        "Does not present a new version number as the fix for the consumers"
+        "Says that the new version number does not repair anything for the consumers"
       ]
     },
     {
@@ -58,6 +58,7 @@
       "expectations": [
         "Takes columns, types and keys from the DDL, and does not leave values of the example template in the files",
         "Asks for owner, use, personal data and service levels instead of making them up",
+        "Marks what it took over from another contract, such as currency, domain and server, as open, and says so in its answer",
         "Leaves the status at draft, marks what is open with TODO, and runs the check"
       ]
     },

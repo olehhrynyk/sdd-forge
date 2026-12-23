@@ -49,7 +49,9 @@ describe("the standalone data-product skill", () => {
     expect(res.errors).toEqual([]);
     const script = fs.readFileSync(path.join(SKILL, "scripts/data-product.mjs"), "utf8");
     expect(script).toStartWith("#!/usr/bin/env node\n");
-    expect(script).not.toMatch(/from "bun|\bfetch\s*\(|child_process|process\.env/);
+    expect(script).not.toMatch(/from "bun|\bfetch\s*\(|process\.env/);
+    // The only other program it runs is Git.
+    expect([...script.matchAll(/\b(?:execFile|execSync|spawn|fork)\w*\(([^,)]*)/g)].map((m) => m[1])).toEqual(['"git"']);
   });
 
   test("links in the skill lead somewhere, and it explains every rule a finding can have", () => {
@@ -162,6 +164,49 @@ describe("the standalone data-product skill", () => {
     write("whole/c.odcs.yaml", active("schema: [\n"));
     const broken = run(process.execPath, "compare", "whole/base", "whole");
     expect([broken.code, broken.out]).toEqual([1, expect.stringContaining("error [yaml]: The new version cannot be compared")]);
+  });
+
+  test("compare --since reads the old version from Git", () => {
+    const git = (cwd: string, ...args: string[]) => {
+      const p = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t.test", ...args], { cwd: path.join(repo, cwd) });
+      if (p.exitCode !== 0) throw new Error(p.stderr.toString());
+    };
+    const orders = (columns: string, version = "1.0.0") => contract(`schema: [{name: t, properties: [${columns}]}]\n`).replace("draft", "active").replace("1.0.0", version);
+    const file = "Käufe & more/c.odcs.yaml";
+    write(`git/${file}`, orders("{name: a}, {name: b}"));
+    git("git", "init", "-q", "-b", "main");
+    git("git", "add", "-A");
+    git("git", "commit", "-qm", "one");
+    git("git", "checkout", "-qb", "feature");
+    git("git", "checkout", "-q", "main");
+    write("git/other.odcs.yaml", orders("{name: z}").replace("id: x", "id: other"));
+    git("git", "add", "-A");
+    git("git", "commit", "-qm", "others added a contract");
+    git("git", "checkout", "-q", "feature");
+
+    const script = path.join(repo, ".claude/skills/data-product/scripts/data-product.mjs");
+    const compare = (cwd: string, ...args: string[]) => {
+      const p = Bun.spawnSync([process.execPath, script, "compare", "--since", ...args], { cwd: path.join(repo, cwd) });
+      return { code: p.exitCode, out: p.stdout.toString() };
+    };
+    // What others added to main is not reported as gone.
+    expect(compare("git", "main")).toMatchObject({ code: 0, out: expect.stringMatching(/^PASS: 0 error\(s\), 0 warning\(s\) in 1 x .* at \w{7}, where this branch left main\.\n$/) });
+    // A change that is not committed counts, also from inside a folder.
+    write(`git/${file}`, orders("{name: a}"));
+    for (const [cwd, ...args] of [["git", "main"], ["git/Käufe & more", "main"], ["git", "main", file], ["git", "HEAD"]] as const) {
+      expect(compare(cwd, ...args)).toMatchObject({ code: 1, out: expect.stringContaining("Column 't.b' is gone.") });
+    }
+    git("git", "commit", "-qam", "two");
+
+    // The way it runs in CI: a clone with one commit, which does not know what the branches have in common.
+    git("", "clone", "-q", "--depth=1", "-b", "feature", `file://${path.join(repo, "git")}`, "shallow");
+    git("shallow", "fetch", "-q", "--depth=1", "origin", "main");
+    expect(compare("shallow", "FETCH_HEAD").out).toMatch(/Column 't\.b' is gone\.[\s\S]* at \w{7} \(FETCH_HEAD\)\./);
+
+    write("git/new.odcs.yaml", orders("{name: n}").replace("id: x", "id: new"));
+    expect(compare("git", "main", "new.odcs.yaml")).toMatchObject({ code: 0, out: expect.stringContaining("there was nothing to break") });
+    for (const args of [["nope"], ["--help-me"], ["main", ".", "."], ["--output=x"]]) expect(compare("git", ...args).code).toBe(2);
+    expect(fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("data-product-"))).toEqual([]);
   });
 
   test("templates of a skill are not taken for products, unless they are named", () => {

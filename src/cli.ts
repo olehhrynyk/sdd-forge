@@ -209,7 +209,7 @@ Usage:
   bun src/cli.ts project [list | use <path> | new --domain <domain> --name <product> [--title "<title>"] | reset]
   bun src/cli.ts onboard [--init-template [file] | --from <onboard.yaml>] [--domain <d> --name <n> | --target <dir>] [--title "<t>"] [--packs <none|a,b>] [--runtimes <all|a,b>] [--spec-engine <id>] [--factory <mode>] [--driver <id>] [--reviewer-driver <id>] [--rung <r>] [--vcs <p>] [--context-graph <p>] [--requirements <file>] [--goal "<g>"] [--install-hook] [--use] [--force] [--dry-run] [--replace-existing]
   bun src/cli.ts odps validate [odps.yaml]
-  bun src/cli.ts odps compare <old> <new>
+  bun src/cli.ts odps compare --since <branch> | <old> <new>
   bun src/cli.ts mcp <context-graph | context-board | git-pr | qa-findings | sqlite-readonly> [options]
   bun src/cli.ts compile [--check | --dry-run] [--replace-existing] [--initiative <id>] [--runtimes <all|a,b>] [--spec-engines <all|a,b>] [--factory <none|in-session|headless|all>] [--factory-runner <local|kestra|symphony|all|a,b>] [--root <dir>]
   bun src/cli.ts stack [--all] [--packs <none|a,b>] [--runtimes <all|a,b>] [--spec-engines <all|a,b>] [--factory <none|in-session|headless|all>] [--factory-runner <local|kestra|symphony|all|a,b>] [--context-graph <codegraph|graphify|builtin|none>] [--root <dir>]

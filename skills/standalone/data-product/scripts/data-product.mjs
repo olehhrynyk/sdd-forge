@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: ea4620e89c8cc426c0a8ffc4f0b5cc841524d38c9663dca11c87eb777ed27565
-// body-sha256: 946f692bcb7f84626fe658b785ee30591506502dd74d4b186932e648104fd49e
+// source-sha256: 797b3164746bd6943a49b898bc510714130ebb893daba61cb3fe878fbce9f0d8
+// body-sha256: a9e849a360a226f3b6bed5255d9eefe3b4771c5ab71ffe39d46c0488697ea2bc
 // bun-version: 1.3.14
 // src/data-product/command.ts
-import fs3 from "node:fs";
-import path4 from "node:path";
+import fs4 from "node:fs";
+import path5 from "node:path";
 
 // src/data-product/check.ts
 import fs from "node:fs";
@@ -13619,7 +13619,7 @@ function compareDocuments(before, after) {
     const at = source.product?.standard === "odps-odpi" ? [] : ["version"];
     const breaking = changes.filter((c) => c.kind === "breaking").length;
     if (breaking > 0 && !announced) {
-      add("error", "version-number", source, at, `${what} has ${breaking} breaking change(s), so its version has to go from ${old ?? "nothing"} to ${nextMajor(old)}. It is ${now ?? "missing"}.`);
+      add("error", "version-number", source, at, `${what} has ${breaking} breaking change(s), but its version ${old === now ? `is still ${old ?? "missing"}` : `went from ${old ?? "nothing"} to ${now ?? "nothing"}`}. Take them back, keep the old version next to the new one until its consumers have moved, or tell them and raise it to ${nextMajor(old)}.`);
     } else if (raises[0] === "lower")
       add("warning", "version-number", source, at, `${what}: the version went down, from ${old} to ${now}.`);
     else if (raises.every((r) => r === "none") && changes.some((c) => c.kind !== "detail")) {
@@ -13715,9 +13715,68 @@ function newestFirst(items) {
   });
 }
 
-// src/data-product/policy.ts
+// src/data-product/git.ts
+import { execFileSync } from "node:child_process";
 import fs2 from "node:fs";
+import os from "node:os";
 import path2 from "node:path";
+
+class GitError extends Error {
+}
+var git = (cwd, args, input) => execFileSync("git", args, { cwd, input, maxBuffer: 1 << 30, stdio: ["pipe", "pipe", "pipe"] });
+var line = (cwd, args) => git(cwd, args).toString("utf8").trim();
+function readOldVersion(ref, target) {
+  const cwd = fs2.statSync(target).isDirectory() ? target : path2.dirname(target);
+  let root;
+  try {
+    root = fs2.realpathSync(line(cwd, ["rev-parse", "--show-toplevel"]));
+  } catch (err) {
+    if (err.code === "ENOENT")
+      throw new GitError("--since needs Git, and it was not found.");
+    throw new GitError("--since needs a Git repository.");
+  }
+  let commit;
+  try {
+    commit = line(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`]);
+  } catch {
+    throw new GitError(`Git does not know '${ref}' here. Fetch it first, or name another branch or commit.`);
+  }
+  let label = `${commit.slice(0, 7)} (${ref})`;
+  try {
+    commit = line(cwd, ["merge-base", commit, "HEAD"]);
+    label = `${commit.slice(0, 7)}, where this branch left ${ref}`;
+  } catch {}
+  const inside = path2.relative(root, target).split(path2.sep).join("/");
+  const files = git(root, ["ls-tree", "-r", "-z", "--full-tree", commit, "--", ...inside ? [`:(literal)${inside}`] : []]).toString("utf8").split("\x00").flatMap((entry) => {
+    const [, blob, name] = /^100\d{3} blob (\w+)\t(.+)$/s.exec(entry) ?? [];
+    return blob && name && /\.(?:ya?ml|json)$/i.test(name) ? [{ blob, name }] : [];
+  });
+  const folder = fs2.realpathSync(fs2.mkdtempSync(path2.join(os.tmpdir(), "data-product-")));
+  const remove = () => fs2.rmSync(folder, { recursive: true, force: true });
+  try {
+    const answer = files.length > 0 ? git(root, ["cat-file", "--batch"], files.map((f) => `${f.blob}
+`).join("")) : Buffer.alloc(0);
+    let at = 0;
+    for (const { name } of files) {
+      const start = answer.indexOf(10, at) + 1;
+      const size = Number(answer.toString("utf8", at, start).trim().split(" ")[2]);
+      at = start + size + 1;
+      const full = path2.resolve(folder, name);
+      if (!full.startsWith(folder + path2.sep))
+        continue;
+      fs2.mkdirSync(path2.dirname(full), { recursive: true });
+      fs2.writeFileSync(full, answer.subarray(start, start + size));
+    }
+  } catch (err) {
+    remove();
+    throw err;
+  }
+  return { path: path2.join(folder, inside), label, remove };
+}
+
+// src/data-product/policy.ts
+import fs3 from "node:fs";
+import path3 from "node:path";
 // schemas/data-product-policy.schema.json
 var data_product_policy_schema_default = {
   $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -13855,29 +13914,29 @@ function readPolicy(content, file) {
 }
 var POLICY_FILE = "data-product-policy.yaml";
 function findRepository(folder) {
-  for (let at = path2.resolve(folder);; at = path2.dirname(at)) {
-    if (fs2.existsSync(path2.join(at, ".git")))
+  for (let at = path3.resolve(folder);; at = path3.dirname(at)) {
+    if (fs3.existsSync(path3.join(at, ".git")))
       return at;
-    if (at === path2.dirname(at))
+    if (at === path3.dirname(at))
       return;
   }
 }
 function findPolicyFile(folder) {
-  const root = findRepository(folder) ?? path2.resolve(folder);
-  for (let at = path2.resolve(folder);; at = path2.dirname(at)) {
-    const file = path2.join(at, POLICY_FILE);
-    if (fs2.existsSync(file))
+  const root = findRepository(folder) ?? path3.resolve(folder);
+  for (let at = path3.resolve(folder);; at = path3.dirname(at)) {
+    const file = path3.join(at, POLICY_FILE);
+    if (fs3.existsSync(file))
       return file;
     if (at === root)
       return;
   }
 }
 function loadPolicies(files, cwd) {
-  const policies = [...new Set(files.map((file) => path2.resolve(cwd, file)))].map((file) => {
-    const shown = path2.relative(cwd, file) || file;
-    if (!fs2.statSync(file, { throwIfNoEntry: false })?.isFile())
+  const policies = [...new Set(files.map((file) => path3.resolve(cwd, file)))].map((file) => {
+    const shown = path3.relative(cwd, file) || file;
+    if (!fs3.statSync(file, { throwIfNoEntry: false })?.isFile())
       throw new PolicyError(`there is no file '${shown}'.`);
-    return { file: shown, ...readPolicy(fs2.readFileSync(file, "utf8"), shown) };
+    return { file: shown, ...readPolicy(fs3.readFileSync(file, "utf8"), shown) };
   });
   const seen = new Map;
   for (const { file, rules } of policies) {
@@ -13890,25 +13949,25 @@ function loadPolicies(files, cwd) {
   return policies;
 }
 var nameOf = (entry) => entry.property ?? entry.name ?? entry.server ?? entry.role;
-function step(node, word, path3) {
+function step(node, word, path4) {
   if (Array.isArray(node)) {
-    return entriesOf(node).filter(({ raw }) => [raw.property, raw.name, raw.server, raw.role].includes(word)).map(({ raw, index }) => ({ node: raw, path: [...path3, index] }));
+    return entriesOf(node).filter(({ raw }) => [raw.property, raw.name, raw.server, raw.role].includes(word)).map(({ raw, index }) => ({ node: raw, path: [...path4, index] }));
   }
   const object = asObject(node);
-  return Object.prototype.hasOwnProperty.call(object, word) ? [{ node: object[word], path: [...path3, word] }] : [];
+  return Object.prototype.hasOwnProperty.call(object, word) ? [{ node: object[word], path: [...path4, word] }] : [];
 }
-function find(node, words, path3) {
+function find(node, words, path4) {
   const entry = asObject(node);
   if ("property" in entry && "value" in entry && (words.length === 0 || !(words[0] in entry)))
-    return find(entry.value, words, [...path3, "value"]);
+    return find(entry.value, words, [...path4, "value"]);
   if (words.length === 0)
-    return [{ value: node, path: path3 }];
+    return [{ value: node, path: path4 }];
   for (let n = words.length;n > 0; n--) {
-    const next = step(node, words.slice(0, n).join("."), path3);
+    const next = step(node, words.slice(0, n).join("."), path4);
     if (next.length > 0)
       return next.flatMap((child) => find(child.node, words.slice(n), child.path));
   }
-  return entry.customProperties === undefined ? [] : find(entry.customProperties, words, [...path3, "customProperties"]);
+  return entry.customProperties === undefined ? [] : find(entry.customProperties, words, [...path4, "customProperties"]);
 }
 function lookUp(thing, field) {
   const words = field.split(".");
@@ -13982,7 +14041,7 @@ function applyPolicies(policies, documents, today = new Date().toISOString().sli
       result.idle.push(rule.id);
     for (const thing of targets) {
       const what = `${rule.for.charAt(0).toUpperCase()}${rule.for.slice(1)} '${thing.name}'`;
-      const report = (path3, message) => {
+      const report = (path4, message) => {
         const id = thing.source.product?.id ?? thing.source.doc.id;
         const exception = exceptions.find((e) => e.rule === rule.id && e.in === id && (e.name === undefined || e.name === thing.name));
         if (exception && today <= exception.until) {
@@ -13990,7 +14049,7 @@ function applyPolicies(policies, documents, today = new Date().toISOString().sli
           return;
         }
         const advice = [rule.why, exception && `The exception for it ended on ${exception.until}.`].filter(Boolean).join(" ");
-        result.findings.push({ ...findingAt(thing.source, rule.level, `policy/${rule.id}`, path3, message), ...advice ? { advice } : {} });
+        result.findings.push({ ...findingAt(thing.source, rule.level, `policy/${rule.id}`, path4, message), ...advice ? { advice } : {} });
       };
       const found = rule.field === undefined ? [{ value: thing.node, path: thing.path }] : lookUp(thing, rule.field);
       const filled = found.filter(({ value }) => !isEmpty(value));
@@ -13999,10 +14058,10 @@ function applyPolicies(policies, documents, today = new Date().toISOString().sli
           report(found[0]?.path ?? thing.path, `${what} has no ${rule.field}.`);
         continue;
       }
-      for (const { value, path: path3 } of filled) {
+      for (const { value, path: path4 } of filled) {
         for (const issue of rule.must?.validate(value) ?? []) {
           const subject = [rule.field, formatPath(issue.path)].filter(Boolean).join(" ");
-          report(path3 ? [...path3, ...issue.path] : thing.path, `${what}:${subject ? ` ${subject}` : ""} ${issue.message}.`);
+          report(path4 ? [...path4, ...issue.path] : thing.path, `${what}:${subject ? ` ${subject}` : ""} ${issue.message}.`);
         }
       }
     }
@@ -14011,7 +14070,7 @@ function applyPolicies(policies, documents, today = new Date().toISOString().sli
 }
 
 // src/data-product/sarif.ts
-import path3 from "node:path";
+import path4 from "node:path";
 
 // src/data-product/rules.ts
 var RULES = {
@@ -14043,7 +14102,7 @@ var RULES = {
 function toSarif(findings, { name, cwd, root, policyRules }) {
   const shown = findings.filter((f) => f.level !== "note");
   const ids = [...new Set(shown.map((f) => f.rule))].sort();
-  const uriOf = (file) => path3.relative(root, path3.resolve(cwd, file)).split(path3.sep).map(encodeURIComponent).join("/");
+  const uriOf = (file) => path4.relative(root, path4.resolve(cwd, file)).split(path4.sep).map(encodeURIComponent).join("/");
   return {
     $schema: "https://json.schemastore.org/sarif-2.1.0.json",
     version: "2.1.0",
@@ -14077,8 +14136,8 @@ var USAGE = `Checks data products (ODPS) and data contracts (ODCS), and compares
 
   data-product check [file or folder ...]   official schemas, links, and the policy of the company
                                             default: the current folder
-  data-product compare <old> <new>          what the new version breaks for consumers
-                                            two folders, or two files
+  data-product compare --since <branch>     what this branch breaks for consumers, uncommitted changes too
+  data-product compare <old> <new>          the same for two folders or two files
 
 Both:
   --contracts <folder>    contracts and products of others, to resolve links and find consumers (repeat for more)
@@ -14086,6 +14145,9 @@ Both:
   --strict                warnings fail too
   --json                  print the result as JSON
   --sarif <file>          also write the findings as SARIF, for code scanning
+
+Only compare:
+  --since <branch>        compare with the place where this branch left another one, such as origin/main
 
 Only check:
   --policy <file>         a policy, in addition to ${POLICY_FILE} (repeat for more)
@@ -14099,9 +14161,10 @@ Standards: ODCS 3.0 to 3.2, Bitol ODPS 1.0 and 1.1, ODPI ODPS 4.0 and 4.1. No ne
 class UsageError extends Error {
 }
 var FLAGS = { "--strict": "strict", "--json": "json", "--update-baseline": "updateBaseline" };
-var VALUES = { "--sarif": "sarif", "--baseline": "baseline" };
+var VALUES = { "--sarif": "sarif", "--baseline": "baseline", "--since": "since" };
 var LISTS = { "--contracts": "contracts", "--exclude": "exclude", "--policy": "policy" };
 var ONLY_CHECK = ["--policy", "--baseline", "--update-baseline"];
+var ONLY_COMPARE = ["--since"];
 function readOptions(command, args) {
   const options = { paths: [], contracts: [], exclude: [], policy: [] };
   const rest = [...args];
@@ -14115,6 +14178,8 @@ function readOptions(command, args) {
     const arg = rest.shift();
     if (command !== "check" && ONLY_CHECK.includes(arg))
       throw new UsageError(`${arg} is only for 'check'.`);
+    if (command !== "compare" && ONLY_COMPARE.includes(arg))
+      throw new UsageError(`${arg} is only for 'compare'.`);
     if (arg in FLAGS)
       options[FLAGS[arg]] = true;
     else if (arg in VALUES)
@@ -14135,7 +14200,7 @@ var known = ({ file, rule, place, message }) => ({ file, rule, place, message })
 var keyOf = (k) => JSON.stringify(Object.values(known(k)));
 function readBaseline(file) {
   try {
-    const findings = JSON.parse(fs3.readFileSync(file, "utf8")).findings;
+    const findings = JSON.parse(fs4.readFileSync(file, "utf8")).findings;
     if (Array.isArray(findings))
       return findings;
   } catch (err) {
@@ -14158,10 +14223,10 @@ function check(options, cwd) {
   const result = checkDataProducts({ ...options, paths, cwd });
   const { findings: broken, excepted, idle } = applyPolicies(policies, result.documents);
   const all = [...result.findings, ...broken].sort((a, b) => a.file === b.file ? a.line - b.line || a.column - b.column : a.file < b.file ? -1 : 1);
-  const baseline = options.baseline && path4.resolve(cwd, options.baseline);
+  const baseline = options.baseline && path5.resolve(cwd, options.baseline);
   if (baseline && options.updateBaseline) {
     const findings2 = all.filter(canBeKnown).map(known);
-    fs3.writeFileSync(baseline, `${JSON.stringify({ findings: findings2 }, null, 2)}
+    fs4.writeFileSync(baseline, `${JSON.stringify({ findings: findings2 }, null, 2)}
 `);
     return `Wrote ${count(findings2.length, "finding")} to ${options.baseline}. They are ignored from now on, until they are fixed or changed.`;
   }
@@ -14193,23 +14258,41 @@ function check(options, cwd) {
 }
 var UNREADABLE = ["yaml", "unreadable", "unknown-standard"];
 function compare(options, cwd) {
-  if (options.paths.length !== 2)
-    throw new UsageError("compare needs two folders or two files: the old one and the new one.");
-  for (const p of options.paths)
-    if (!fs3.existsSync(path4.resolve(cwd, p)))
+  const { since, paths } = options;
+  if (paths.length !== 2 && !since)
+    throw new UsageError("compare needs --since <branch>, or two folders or files: the old one and the new one.");
+  if (paths.length > 1 && since)
+    throw new UsageError("With --since, name one folder or file, or none for the current folder.");
+  for (const p of paths)
+    if (!fs4.existsSync(path5.resolve(cwd, p)))
       throw new UsageError(`'${p}' does not exist.`);
-  const [before, after] = options.paths.map((p) => fs3.realpathSync(path4.resolve(cwd, p)));
+  const real = (p) => fs4.realpathSync(path5.resolve(cwd, p));
+  if (since) {
+    const after2 = real(paths[0] ?? ".");
+    const old = readOldVersion(since, after2);
+    try {
+      return compareVersions(options, cwd, old.path, after2, old.label);
+    } finally {
+      old.remove();
+    }
+  }
+  const [before, after] = paths.map(real);
   if (before === after)
     throw new UsageError("The old and the new version are the same path.");
-  const isFolder = fs3.statSync(before).isDirectory();
-  if (isFolder !== fs3.statSync(after).isDirectory())
+  const isFolder = fs4.statSync(before).isDirectory();
+  if (isFolder !== fs4.statSync(after).isDirectory())
     throw new UsageError("compare needs two folders or two files, not one of each.");
-  if (isFolder && fs3.readdirSync(before).length === 0)
-    throw new UsageError(`'${options.paths[0]}' is empty, so there is nothing to compare with.`);
-  const excludes = options.exclude.map((p) => path4.resolve(cwd, p));
-  const inOld = excludes.map((p) => path4.resolve(before, path4.relative(after, p)));
-  const inside = (outer, inner) => inner.startsWith(outer + path4.sep) ? [inner] : [];
-  const old = checkDataProducts({ paths: [before], exclude: [...inOld, ...inside(before, after)], cwd: isFolder ? before : path4.dirname(before) });
+  if (isFolder && fs4.readdirSync(before).length === 0)
+    throw new UsageError(`'${paths[0]}' is empty, so there is nothing to compare with.`);
+  return compareVersions(options, cwd, before, after);
+}
+function compareVersions(options, cwd, before, after, label) {
+  const excludes = options.exclude.map((p) => path5.resolve(cwd, p));
+  const inOld = excludes.map((p) => path5.resolve(before, path5.relative(after, p)));
+  const inside = (outer, inner) => inner.startsWith(outer + path5.sep) ? [inner] : [];
+  const existed = fs4.existsSync(before);
+  const oldRoot = existed && fs4.statSync(before).isDirectory() ? before : path5.dirname(before);
+  const old = checkDataProducts({ paths: existed ? [before] : [], exclude: [...inOld, ...inside(before, after)], cwd: oldRoot });
   const now = checkDataProducts({ paths: [after], contracts: options.contracts, exclude: [...excludes, ...inside(after, before)], cwd });
   const { findings, consumers } = compareDocuments(old.documents, now.documents);
   const unreadable = (list2, which) => list2.filter((f) => UNREADABLE.includes(f.rule)).map((f) => ({ ...f, message: `${which} cannot be compared: ${f.message}` }));
@@ -14220,9 +14303,9 @@ function compare(options, cwd) {
     findings: [...unreadable(old.findings, "The old version"), ...unreadable(now.findings, "The new version"), ...findings],
     notes: [
       ...old.files.length === 0 ? ["The old version has no data product or data contract, so there was nothing to break."] : [],
-      ...[...byContract].map(([contract, users]) => `Contract '${contract}' is used by ${users.map((u) => `${u.product} (${u.file})`).join(", ")}.`)
+      ...[...byContract].map(([contract, users]) => `Contract '${contract}' is used by ${users.map((u) => `${u.product} (${u.file})`).join(", ")}. They have to know about this change.`)
     ],
-    scope: old.files.length > 0 || now.files.length > 0 ? `${countLabels(now.files)}, compared with ${countLabels(old.files)}` : undefined,
+    scope: old.files.length > 0 || now.files.length > 0 ? `${countLabels(now.files)}, compared with ${countLabels(old.files)}${label ? ` at ${label}` : ""}` : undefined,
     details: { consumers }
   };
 }
@@ -14245,11 +14328,11 @@ function runDataProductCli(args, print, cwd = process.cwd()) {
     }
     if (options.sarif) {
       const report = toSarif(outcome.findings, { name: command, cwd, root: findRepository(cwd) ?? cwd, policyRules: outcome.policyRules ?? new Map });
-      fs3.writeFileSync(path4.resolve(cwd, options.sarif), `${JSON.stringify(report, null, 2)}
+      fs4.writeFileSync(path5.resolve(cwd, options.sarif), `${JSON.stringify(report, null, 2)}
 `);
     }
   } catch (err) {
-    const kind = err instanceof UsageError ? "Usage" : err instanceof PolicyError ? "Policy" : "Error";
+    const kind = err instanceof UsageError ? "Usage" : err instanceof PolicyError ? "Policy" : err instanceof GitError ? "Git" : "Error";
     print(`${kind}: ${printable(err.message)}${kind === "Usage" ? " See --help." : ""}`);
     return 2;
   }
@@ -14277,4 +14360,4 @@ function runDataProductCli(args, print, cwd = process.cwd()) {
 }
 
 // src/data-product/cli.ts
-process.exitCode = runDataProductCli(process.argv.slice(2), (line) => console.log(line));
+process.exitCode = runDataProductCli(process.argv.slice(2), (line2) => console.log(line2));

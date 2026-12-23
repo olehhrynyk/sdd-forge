@@ -1,6 +1,6 @@
 ---
 name: data-product
-description: Checks, compares and writes data products (ODPS) and data contracts (ODCS). Use when the user wants odps.yaml, *.odps.yaml or *.odcs.yaml files validated or repaired, asks what a contract change breaks for consumers, wants a contract or data product written for a table, or wants company rules for contracts enforced in CI. Not for Alibaba MaxCompute, which is also called ODPS.
+description: Checks, repairs, compares and writes data products (ODPS) and data contracts (ODCS). Use before any edit of an odps.yaml, *.odps.yaml or *.odcs.yaml file, even a small one such as a version number, a column or a classification, and when CI reports a finding about one, such as [schema], [breaking], [version-number] or [policy/...]. Also when the user asks what a contract change breaks for consumers, wants a contract or data product for a table, or wants company rules for contracts. Not for Alibaba MaxCompute, which is also called ODPS.
 ---
 
 # Data Products and Data Contracts
@@ -9,8 +9,8 @@ A **data product** (`kind: DataProduct`, ODPS) says what is offered and by whom.
 
 | The user wants to | Go to |
 |---|---|
-| Validate or repair files | [Check](#check) |
-| Know what a change breaks, or review a change of a contract | [Compare](#compare) |
+| Validate or repair files, or fix a finding of `check` | [Check](#check) |
+| Change a published contract, know what a change breaks, or fix a `breaking` or `version-number` finding | [Compare](#compare) |
 | Describe a table or dataset for the first time | [references/write-new.md](references/write-new.md) |
 | Enforce rules of the company | [Policy](#policy) |
 | Move a product from ODPI's ODPS to Bitol's | [references/move-from-odpi.md](references/move-from-odpi.md) |
@@ -21,7 +21,7 @@ Every command is one script, run from the root of the repository. `<skill>` is t
 node <skill>/scripts/data-product.mjs check .      # or: bun <skill>/scripts/data-product.mjs check .
 ```
 
-It reads files only: no network, no database, no packages. Exit code `0` is no errors, `1` errors, `2` nothing to check or a wrong command. `--help` has all options. Without Node 18+ and Bun, follow [No Node or Bun](#no-node-or-bun).
+If `node` is not found, run the same with `bun`. The script reads files only: no network, no database, no packages. Exit code `0` is no errors, `1` errors, `2` nothing to check or a wrong command. `--help` has all options. Without Node 18+ and Bun, follow [No Node or Bun](#no-node-or-bun).
 
 ## Check
 
@@ -49,14 +49,13 @@ A quality rule belongs to its table (`schema[].quality`) or its column (`schema[
 
 ## Compare
 
-1. **Get the old version** into a folder outside the repository. The merge base leaves out what others changed in the meantime:
+1. **Run it first**, before you change a version number:
 
    ```bash
-   old=$(mktemp -d) && git archive "$(git merge-base origin/main HEAD)" | tar -x -C "$old"
-   node <skill>/scripts/data-product.mjs compare "$old" .
+   node <skill>/scripts/data-product.mjs compare --since origin/main
    ```
 
-   Two single files work too. Add `--contracts <folder>` with the products of other teams to see who uses what changed.
+   It reads the old version from Git, from where this branch left `origin/main`, and includes changes that are not committed. The last lines name the products that use a changed contract. Add `--contracts <folder>` with the products of other teams to find those too. `compare <old> <new>` takes two folders or files instead.
 
 2. **Go through the findings:**
 
@@ -64,7 +63,7 @@ A quality rule belongs to its table (`schema[].quality`) or its column (`schema[
    |---|---|
    | `breaking` | The new contract allows what the old one ruled out. Give the user the choices: take the change back, keep the old version next to the new one (a second contract version and output port) until consumers have moved, or announce it with a new major version. |
    | `unclear` | Read the change and judge it: another calculation, grain, classification or price can matter more than a column that is gone. |
-   | `version-number` | The version does not fit the changes. A new major version tells consumers to act, so raise it only when the user has decided to break them. |
+   | `version-number` | The version does not fit the changes. A new major version tells consumers to act, so raise it only when the user has decided to break them. When the user has asked for exactly that, do it, and name who has to be told: a green check does not repair what breaks for them. |
 
 3. **Report** the breaking changes in plain words, who uses the contract, and which choice is open. `note` lines are for information.
 

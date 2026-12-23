@@ -61,9 +61,10 @@ The rules apply to every product of the repository, in the gates and in the Fact
 ## What a change breaks
 
 ```bash
-old=$(mktemp -d) && git archive "$(git merge-base main HEAD)" | tar -x -C "$old"
-bun src/cli.ts odps compare "$old" .      # `sdd odps compare` in your own repository
+bun src/cli.ts odps compare --since main      # `sdd odps compare` in your own repository
 ```
+
+It compares your files with the place where your branch left `main`. `odps compare <old> <new>` takes two folders or files instead.
 
 | Finding | Meaning |
 |---|---|

@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { checkDataProducts, type Finding } from "./check.ts";
 import { compareDocuments, type Consumer } from "./compare.ts";
+import { GitError, readOldVersion } from "./git.ts";
 import { applyPolicies, findPolicyFile, findRepository, loadPolicies, PolicyError, POLICY_FILE } from "./policy.ts";
 import { toSarif } from "./sarif.ts";
 
@@ -13,8 +14,8 @@ const USAGE = `Checks data products (ODPS) and data contracts (ODCS), and compar
 
   data-product check [file or folder ...]   official schemas, links, and the policy of the company
                                             default: the current folder
-  data-product compare <old> <new>          what the new version breaks for consumers
-                                            two folders, or two files
+  data-product compare --since <branch>     what this branch breaks for consumers, uncommitted changes too
+  data-product compare <old> <new>          the same for two folders or two files
 
 Both:
   --contracts <folder>    contracts and products of others, to resolve links and find consumers (repeat for more)
@@ -22,6 +23,9 @@ Both:
   --strict                warnings fail too
   --json                  print the result as JSON
   --sarif <file>          also write the findings as SARIF, for code scanning
+
+Only compare:
+  --since <branch>        compare with the place where this branch left another one, such as origin/main
 
 Only check:
   --policy <file>         a policy, in addition to ${POLICY_FILE} (repeat for more)
@@ -35,9 +39,10 @@ Standards: ODCS 3.0 to 3.2, Bitol ODPS 1.0 and 1.1, ODPI ODPS 4.0 and 4.1. No ne
 class UsageError extends Error {}
 
 const FLAGS = { "--strict": "strict", "--json": "json", "--update-baseline": "updateBaseline" } as const;
-const VALUES = { "--sarif": "sarif", "--baseline": "baseline" } as const;
+const VALUES = { "--sarif": "sarif", "--baseline": "baseline", "--since": "since" } as const;
 const LISTS = { "--contracts": "contracts", "--exclude": "exclude", "--policy": "policy" } as const;
 const ONLY_CHECK = ["--policy", "--baseline", "--update-baseline"];
+const ONLY_COMPARE = ["--since"];
 
 interface Options {
   paths: string[];
@@ -48,6 +53,7 @@ interface Options {
   json?: boolean;
   sarif?: string;
   baseline?: string;
+  since?: string;
   updateBaseline?: boolean;
 }
 
@@ -62,6 +68,7 @@ function readOptions(command: string, args: string[]): Options {
   while (rest.length > 0) {
     const arg = rest.shift()!;
     if (command !== "check" && ONLY_CHECK.includes(arg)) throw new UsageError(`${arg} is only for 'check'.`);
+    if (command !== "compare" && ONLY_COMPARE.includes(arg)) throw new UsageError(`${arg} is only for 'compare'.`);
     if (arg in FLAGS) options[FLAGS[arg as keyof typeof FLAGS]] = true;
     else if (arg in VALUES) options[VALUES[arg as keyof typeof VALUES]] = value(arg);
     else if (arg in LISTS) options[LISTS[arg as keyof typeof LISTS]].push(value(arg));
@@ -152,22 +159,40 @@ function check(options: Options, cwd: string): Outcome | string {
 const UNREADABLE = ["yaml", "unreadable", "unknown-standard"];
 
 function compare(options: Options, cwd: string): Outcome {
-  if (options.paths.length !== 2) throw new UsageError("compare needs two folders or two files: the old one and the new one.");
-  for (const p of options.paths) if (!fs.existsSync(path.resolve(cwd, p))) throw new UsageError(`'${p}' does not exist.`);
+  const { since, paths } = options;
+  if (paths.length !== 2 && !since) throw new UsageError("compare needs --since <branch>, or two folders or files: the old one and the new one.");
+  if (paths.length > 1 && since) throw new UsageError("With --since, name one folder or file, or none for the current folder.");
+  for (const p of paths) if (!fs.existsSync(path.resolve(cwd, p))) throw new UsageError(`'${p}' does not exist.`);
   // Real paths, so that one place is one path, also through a link.
-  const [before, after] = options.paths.map((p) => fs.realpathSync(path.resolve(cwd, p))) as [string, string];
+  const real = (p: string) => fs.realpathSync(path.resolve(cwd, p));
+
+  if (since) {
+    const after = real(paths[0] ?? ".");
+    const old = readOldVersion(since, after);
+    try {
+      return compareVersions(options, cwd, old.path, after, old.label);
+    } finally {
+      old.remove();
+    }
+  }
+  const [before, after] = paths.map(real) as [string, string];
   if (before === after) throw new UsageError("The old and the new version are the same path.");
   const isFolder = fs.statSync(before).isDirectory();
   if (isFolder !== fs.statSync(after).isDirectory()) throw new UsageError("compare needs two folders or two files, not one of each.");
+  if (isFolder && fs.readdirSync(before).length === 0) throw new UsageError(`'${paths[0]}' is empty, so there is nothing to compare with.`);
+  return compareVersions(options, cwd, before, after);
+}
 
-  if (isFolder && fs.readdirSync(before).length === 0) throw new UsageError(`'${options.paths[0]}' is empty, so there is nothing to compare with.`);
-
+/** `label` says what the old version is, when the person did not name its folder. */
+function compareVersions(options: Options, cwd: string, before: string, after: string, label?: string): Outcome {
   const excludes = options.exclude.map((p) => path.resolve(cwd, p));
   const inOld = excludes.map((p) => path.resolve(before, path.relative(after, p)));
   /** One version can be a folder inside the other, and is then left out of it. */
   const inside = (outer: string, inner: string) => (inner.startsWith(outer + path.sep) ? [inner] : []);
+  const existed = fs.existsSync(before);
   // Messages name an old file by its place in the old version.
-  const old = checkDataProducts({ paths: [before], exclude: [...inOld, ...inside(before, after)], cwd: isFolder ? before : path.dirname(before) });
+  const oldRoot = existed && fs.statSync(before).isDirectory() ? before : path.dirname(before);
+  const old = checkDataProducts({ paths: existed ? [before] : [], exclude: [...inOld, ...inside(before, after)], cwd: oldRoot });
   const now = checkDataProducts({ paths: [after], contracts: options.contracts, exclude: [...excludes, ...inside(after, before)], cwd });
   const { findings, consumers } = compareDocuments(old.documents, now.documents);
 
@@ -178,9 +203,9 @@ function compare(options: Options, cwd: string): Outcome {
     findings: [...unreadable(old.findings, "The old version"), ...unreadable(now.findings, "The new version"), ...findings],
     notes: [
       ...(old.files.length === 0 ? ["The old version has no data product or data contract, so there was nothing to break."] : []),
-      ...[...byContract].map(([contract, users]) => `Contract '${contract}' is used by ${users.map((u) => `${u.product} (${u.file})`).join(", ")}.`),
+      ...[...byContract].map(([contract, users]) => `Contract '${contract}' is used by ${users.map((u) => `${u.product} (${u.file})`).join(", ")}. They have to know about this change.`),
     ],
-    scope: old.files.length > 0 || now.files.length > 0 ? `${countLabels(now.files)}, compared with ${countLabels(old.files)}` : undefined,
+    scope: old.files.length > 0 || now.files.length > 0 ? `${countLabels(now.files)}, compared with ${countLabels(old.files)}${label ? ` at ${label}` : ""}` : undefined,
     details: { consumers },
   };
 }
@@ -206,7 +231,7 @@ export function runDataProductCli(args: string[], print: (line: string) => void,
       fs.writeFileSync(path.resolve(cwd, options.sarif), `${JSON.stringify(report, null, 2)}\n`);
     }
   } catch (err) {
-    const kind = err instanceof UsageError ? "Usage" : err instanceof PolicyError ? "Policy" : "Error";
+    const kind = err instanceof UsageError ? "Usage" : err instanceof PolicyError ? "Policy" : err instanceof GitError ? "Git" : "Error";
     print(`${kind}: ${printable((err as Error).message)}${kind === "Usage" ? " See --help." : ""}`);
     return 2;
   }
