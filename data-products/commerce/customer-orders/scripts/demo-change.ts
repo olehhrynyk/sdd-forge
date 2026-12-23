@@ -80,7 +80,9 @@ interface DemoTask {
   [key: string]: unknown;
 }
 interface DemoContext {
+  initiative: { change_tier: string; [key: string]: unknown };
   stage: { current: string; [key: string]: unknown };
+  spec_versions: Array<Record<string, unknown>>;
   tasks: DemoTask[];
   [key: string]: unknown;
 }
