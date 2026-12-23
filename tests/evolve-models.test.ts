@@ -2,14 +2,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
-  EVOLVE_CONFIG_PATH,
-  loadEvolveSettings,
-  newestInList,
-  parseModelId,
-  resolveEvolveModel,
-  type RunCli,
-} from "../src/evolve-models.ts";
+import { EVOLVE_CONFIG_PATH, loadEvolveSettings, resolveEvolveModel } from "../src/evolve-models.ts";
+import { newestInList, parseModelId, type RunCli } from "../src/latest-models.ts";
 import { applyImprovementSpec, runAdversarialArena } from "../src/evolve.ts";
 import type { WorkerBrief, WorkerDriver } from "../src/factory/types.ts";
 import { REPO_ROOT } from "./helpers/fixture.ts";

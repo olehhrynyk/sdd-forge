@@ -1,13 +1,15 @@
 #!/usr/bin/env bun
 /**
- * Validates a data contract in two layers:
+ * Validates a data contract in three layers:
  *   1. the official ODCS schema of its version (src/data-product/)
- *   2. SDD rules: what the standard leaves open, but our checks and gates rely on
+ *   2. SDD rules: what the standard leaves open, but our checks and gates rely on (../policy.yaml)
+ *   3. the company's data-product-policy.yaml, when the repository has one
  */
 import fs from "node:fs";
 import path from "node:path";
-import { checkDataProducts, type Finding } from "../../../../src/data-product/check.ts";
-import { parseYaml } from "../../../../src/data-product/yaml.ts";
+import { checkDataProducts, isContract, type CheckOptions, type CheckResult, type Finding } from "../../../../src/data-product/check.ts";
+import { asText, entriesOf, readTables, type Obj } from "../../../../src/data-product/contract.ts";
+import { applyPolicies, findPolicyFile, loadPolicies, PolicyError } from "../../../../src/data-product/policy.ts";
 
 export interface OdcsColumnSummary {
   table: string;
@@ -18,8 +20,7 @@ export interface OdcsColumnSummary {
   required: boolean;
 }
 
-export interface OdcsValidationResult {
-  ok: boolean;
+export interface OdcsContractSummary {
   filePath: string;
   id?: string;
   apiVersion?: string;
@@ -27,92 +28,71 @@ export interface OdcsValidationResult {
   servers: string[];
   tables: string[];
   columns: OdcsColumnSummary[];
+}
+
+export interface OdcsValidationResult extends OdcsContractSummary {
+  ok: boolean;
   errors: string[];
   warnings: string[];
 }
 
-const STATUSES = ["proposed", "draft", "active", "deprecated", "retired"];
-const CLASSIFICATIONS = ["public", "internal", "confidential", "restricted"];
+const SDD_RULES = path.resolve(import.meta.dir, "../policy.yaml");
 
-type Obj = Record<string, unknown>;
-const objects = (v: unknown): Obj[] => (Array.isArray(v) ? v.filter((x) => typeof x === "object" && x !== null) : []);
-const text = (v: unknown): string | undefined => (v === undefined || v === null ? undefined : String(v));
-
-export function describeFinding(f: Finding): string {
-  return `${f.file}:${f.line}${f.path ? ` ${f.path}` : ""}: ${f.message}`;
-}
-
-/** Words that mark a file as unfinished. */
-export function findMarkers(raw: string): string[] {
-  return /\b(?:TODO|FIXME)\b/.test(raw) ? ["SDD rule: a TODO/FIXME marker is left in the file."] : [];
-}
-
-function sddRules(doc: Obj): string[] {
+/** The official schemas, the links and all rules. Messages name files relative to `cwd`. */
+export function checkWithRules(options: CheckOptions & { cwd: string }): { check: CheckResult; errors: string[]; warnings: string[] } {
+  const check = checkDataProducts(options);
+  const findings = [...check.findings];
   const errors: string[] = [];
-  if (!STATUSES.includes(text(doc.status) ?? "")) errors.push(`SDD rule: 'status' must be one of ${STATUSES.join(", ")}.`);
-  const tables = objects(doc.schema);
-  if (tables.length === 0) errors.push("SDD rule: the contract must describe at least one table in 'schema'.");
-  for (const table of tables) {
-    const columns = objects(table.properties);
-    if (columns.length === 0) errors.push(`SDD rule: '${table.name}' must list its columns in 'properties'.`);
-    const seen = new Set<string>();
-    for (const column of columns) {
-      const name = `${table.name}.${column.name}`;
-      if (seen.has(name)) errors.push(`SDD rule: column '${name}' is there twice.`);
-      seen.add(name);
-      if (!column.logicalType) errors.push(`SDD rule: '${name}' needs a 'logicalType'. Without it, its values are not checked.`);
-      if (column.primaryKey === true && column.required !== true) errors.push(`SDD rule: primary key column '${name}' must have 'required: true'.`);
-      if (column.classification !== undefined && !CLASSIFICATIONS.includes(String(column.classification))) {
-        errors.push(`SDD rule: classification '${column.classification}' of '${name}' must be one of ${CLASSIFICATIONS.join(", ")}.`);
-      }
+  const company = findPolicyFile(options.cwd);
+  // One by one, so a mistake in the company's file does not switch our own rules off.
+  for (const file of [SDD_RULES, ...(company ? [company] : [])]) {
+    try {
+      findings.push(...applyPolicies(loadPolicies([file], options.cwd), check.documents).findings);
+    } catch (err) {
+      if (!(err instanceof PolicyError)) throw err;
+      errors.push(`The policy cannot be used: ${err.message}`);
     }
   }
-  for (const sla of objects(doc.slaProperties)) {
-    if (!/\d/.test(String(sla.value))) errors.push(`SDD rule: slaProperties '${sla.property}' needs a value that can be measured, not '${sla.value}'.`);
-    if (typeof sla.value === "number" && !sla.unit) errors.push(`SDD rule: slaProperties '${sla.property}' needs a 'unit'.`);
-  }
-  return errors;
+  const describe = (f: Finding) => {
+    const layer = f.rule === "todo" || f.rule.startsWith("policy/sdd-") ? "SDD rule: " : f.rule.startsWith("policy/") ? `Company rule ${f.rule.slice("policy/".length)}: ` : "";
+    return `${layer}${f.file}:${f.line}${f.path ? ` ${f.path}` : ""}: ${f.message}${f.advice ? ` ${f.advice}` : ""}`;
+  };
+  // A file that is marked as unfinished does not pass a gate.
+  const isError = (f: Finding) => f.level === "error" || f.rule === "todo";
+  return { check, errors: [...errors, ...findings.filter(isError).map(describe)], warnings: findings.filter((f) => !isError(f)).map(describe) };
 }
 
-/** Messages name the file relative to `cwd`, by default the folder it is in. */
-export function validateOdcsFile(filePath: string, cwd = path.dirname(path.resolve(filePath))): OdcsValidationResult {
-  const result: OdcsValidationResult = { ok: false, filePath, servers: [], tables: [], columns: [], errors: [], warnings: [] };
-  if (!fs.existsSync(filePath)) {
-    result.errors.push(`ODCS file not found: ${filePath}`);
-    return result;
-  }
-  const check = checkDataProducts({ paths: [path.resolve(filePath)], cwd });
-  for (const f of check.findings) (f.level === "error" ? result.errors : result.warnings).push(describeFinding(f));
-  if (check.findings.some((f) => f.rule === "yaml")) return result;
-
-  const raw = fs.readFileSync(filePath, "utf8");
-  const doc = (parseYaml(raw).value ?? {}) as Obj;
-  if (check.files[0]?.standard !== "odcs") {
-    if (result.errors.length === 0) result.errors.push(`${path.basename(filePath)} is not a data contract. It needs 'kind: DataContract'.`);
-    return result;
-  }
-  result.errors.push(...findMarkers(raw), ...sddRules(doc));
-
-  const tables = objects(doc.schema);
+export function summariseContract(filePath: string, doc: Obj): OdcsContractSummary {
+  const tables = readTables(doc);
   return {
-    ...result,
-    ok: result.errors.length === 0,
-    id: text(doc.id),
-    apiVersion: text(doc.apiVersion),
-    version: text(doc.version),
-    servers: objects(doc.servers).map((s) => String(s.server)),
-    tables: tables.map((t) => String(t.name)),
+    filePath,
+    id: asText(doc.id),
+    apiVersion: asText(doc.apiVersion),
+    version: asText(doc.version),
+    servers: entriesOf(doc.servers).map(({ raw }) => String(raw.server)),
+    tables: tables.map((t) => t.name),
     columns: tables.flatMap((t) =>
-      objects(t.properties).map((c) => ({
-        table: String(t.name),
-        name: String(c.name),
-        logicalType: text(c.logicalType) ?? "",
-        classification: text(c.classification),
-        primaryKey: c.primaryKey === true,
-        required: c.required === true,
+      t.columns.map(({ name, raw }) => ({
+        table: t.name,
+        name,
+        logicalType: asText(raw.logicalType) ?? "",
+        classification: asText(raw.classification),
+        primaryKey: raw.primaryKey === true,
+        required: raw.required === true,
       })),
     ),
   };
+}
+
+export function validateOdcsFile(filePath: string): OdcsValidationResult {
+  const nothing = { ok: false, ...summariseContract(filePath, {}), errors: [] as string[], warnings: [] as string[] };
+  if (!fs.existsSync(filePath)) return { ...nothing, errors: [`ODCS file not found: ${filePath}`] };
+  const { check, errors, warnings } = checkWithRules({ paths: [path.resolve(filePath)], cwd: path.dirname(path.resolve(filePath)) });
+  const contract = check.documents.find(isContract);
+  if (!contract) {
+    return { ...nothing, warnings, errors: errors.length > 0 ? errors : [`${path.basename(filePath)} is not a data contract. It needs 'kind: DataContract'.`] };
+  }
+  return { ok: errors.length === 0, ...summariseContract(filePath, contract.doc), errors, warnings };
 }
 
 if (import.meta.main) {

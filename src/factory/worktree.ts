@@ -122,11 +122,26 @@ export async function prepareWorktree(rootDir: string, workDir: string, onEvent?
   return null;
 }
 
+function hasGitFolder(dir: string): boolean {
+  return fs.existsSync(path.join(dir, ".git")) || (path.dirname(dir) !== dir && hasGitFolder(path.dirname(dir)));
+}
+
+/**
+ * Whether there is something to make a worktree from. After a "no" the Factory works in the person's own folder and
+ * switches its branch, so a git that fails is asked again, and an error if it keeps failing.
+ */
 export function isGitRepoWithCommit(rootDir: string): boolean {
-  const top = runGit(["rev-parse", "--is-inside-work-tree"], rootDir);
-  if (!top.ok || top.stdout !== "true") return false;
-  const head = runGit(["rev-parse", "--verify", "HEAD"], rootDir);
-  return head.ok;
+  let failure = "";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) Bun.sleepSync(100);
+    const top = runGit(["rev-parse", "--is-inside-work-tree"], rootDir);
+    if (top.ok && top.stdout !== "true") return false;
+    if (!top.ok && !hasGitFolder(path.resolve(rootDir))) return false;
+    if (top.ok && runGit(["rev-parse", "--verify", "HEAD"], rootDir).ok) return true;
+    failure = top.ok ? "" : top.stderr || "it failed without a message";
+  }
+  if (failure) throw new Error(`git does not answer in ${rootDir}: ${failure}`);
+  return false; // No commit yet
 }
 
 /**

@@ -10,6 +10,8 @@ import {
 import type { SandboxProviderKind } from "../../sandbox/credentials.ts";
 import type { FactoryDriverId } from "../../types.ts";
 import { AGENT_ROLE_ENV, INITIATIVE_ENV } from "../decision-guard.ts";
+import { parseModelId } from "../../latest-models.ts";
+import { TOOL_DEFAULT } from "../../models.ts";
 import { resolveAllowedMcpTools } from "../harness-check.ts";
 import { classifyWorkerFailure } from "../reliability.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../types.ts";
@@ -352,8 +354,7 @@ export class ClaudeCliDriver implements WorkerDriver {
       claudeBin,
       "-p",
       prompt,
-      "--model",
-      brief.model,
+      ...(brief.model === TOOL_DEFAULT ? [] : ["--model", brief.model]),
       "--output-format",
       "json",
       "--no-session-persistence",
@@ -471,14 +472,13 @@ export class CodexCliDriver implements WorkerDriver {
       lastMsgFile,
     ];
 
-    // Without an explicit choice, Codex uses the model in the user's own ~/.codex/config.toml
+    // Without a model, Codex uses the one in the user's own ~/.codex/config.toml
     const explicitModel =
-      (brief.modelChosen ? brief.model : process.env.SDD_CODEX_MODEL?.trim()) ||
-      (process.env.SDD_CODEX_STRICT_MODEL === "1" ? brief.model : "");
+      (brief.modelChosen ? brief.model : process.env.SDD_CODEX_MODEL?.trim()) || "";
     if (explicitModel) {
       args.push("--model", explicitModel);
     }
-    if (brief.effort && ["low", "medium", "high", "xhigh"].includes(brief.effort)) {
+    if (brief.effort && brief.effort !== "session") {
       args.push("-c", `model_reasoning_effort="${brief.effort}"`);
     }
     args.push(prompt);
@@ -926,14 +926,20 @@ export class OpenHandsDriver implements WorkerDriver {
  *   - `SDD_ANTIGRAVITY_SANDBOX`    : `"1"` to keep `--sandbox` enabled in `edit` mode
  *   - `SDD_ANTIGRAVITY_EXTRA_ARGS` : optional extra CLI flags (space-separated)
  */
+/** Antigravity has one model name per effort: `gemini-4-neon` with high effort is `gemini-4-neon-high`. */
+function antigravityModel(model: string, effort: string | undefined): string {
+  const parsed = model.startsWith("gemini-") ? parseModelId(model) : null;
+  return parsed && !parsed.effort && effort && effort !== "session" ? `${model}-${effort}` : model;
+}
+
 export class AntigravityCliDriver implements WorkerDriver {
   id: FactoryDriverId = "antigravity-cli";
 
   async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
     const prompt = buildSparsePrompt(brief);
     const mode = brief.accessMode ?? "edit";
-    // Without an explicit choice, agy uses the model saved in its own settings
-    const explicitModel = brief.modelChosen ? brief.model : process.env.SDD_ANTIGRAVITY_MODEL?.trim();
+    // Without a model, agy uses the one saved in its own settings
+    const explicitModel = brief.modelChosen ? antigravityModel(brief.model, brief.effort) : process.env.SDD_ANTIGRAVITY_MODEL?.trim();
     const resolvedModel = explicitModel || brief.model;
     const rawBin = process.env.SDD_ANTIGRAVITY_BIN?.trim() || "agy";
     const binTokens = rawBin.split(/\s+/).filter(Boolean);

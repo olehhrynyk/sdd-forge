@@ -22,9 +22,13 @@ export interface RuleScope {
 interface Bound {
   expected: string;
   holds: (observed: number) => boolean;
+  /** The numbers at which the answer can change. */
+  limits: number[];
 }
 
 export interface OdcsQualityRule {
+  /** The id or name in the contract. */
+  id?: string;
   type: "library" | "sql" | "text" | "custom";
   metric?: string;
   query?: string;
@@ -71,7 +75,7 @@ function readBounds(raw: RawRule): Bound[] {
     const single = SINGLE_LIMIT[name];
     if (single && (typeof value === "number" || typeof value === "boolean")) {
       const [symbol, compare] = single;
-      bounds.push({ expected: `${symbol} ${value}`, holds: (o) => compare(o, Number(value)) });
+      bounds.push({ expected: `${symbol} ${value}`, holds: (o) => compare(o, Number(value)), limits: [Number(value)] });
     }
     if ((name === "mustBeBetween" || name === "mustNotBeBetween") && Array.isArray(value)) {
       const [low, high] = value;
@@ -80,6 +84,7 @@ function readBounds(raw: RawRule): Bound[] {
       bounds.push({
         expected: `${inside ? "" : "not "}between [${low}, ${high}]`,
         holds: (o) => (o >= low && o <= high) === inside,
+        limits: [low, high],
       });
     }
   }
@@ -88,7 +93,7 @@ function readBounds(raw: RawRule): Bound[] {
 
 const text = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 
-function readRule(raw: RawRule, scope: RuleScope): OdcsQualityRule {
+export function readRule(raw: RawRule, scope: RuleScope): OdcsQualityRule {
   // `library` is the default type, and `rule` is the old name of `metric`.
   const metric = text(raw.metric) ?? text(raw.rule);
   const type = (text(raw.type) ?? "library") as OdcsQualityRule["type"];
@@ -96,6 +101,7 @@ function readRule(raw: RawRule, scope: RuleScope): OdcsQualityRule {
   const severity = (text(raw.severity) ?? "error").toLowerCase();
   const place = [scope.table, scope.column].filter(Boolean).join(".");
   return {
+    id: text(raw.id) ?? text(raw.name),
     type,
     metric,
     query,

@@ -54,7 +54,7 @@ describe("the official schemas", () => {
     ["a typo", "descripton:\n  purpose: x\n", "'descripton' is not a field of the standard here. Did you mean 'description'?"],
     ["a missing field", "schema:\n  - logicalType: object\n", "'name' is missing"],
     ["a number that must be text", "name: 1.0\n", 'must be text, but 1.0 without quotes is not. Write "1.0"'],
-    ["a rule at the top level", "quality: []\n", "Rules belong to a table"],
+    ["a rule at the top level", "quality: []\n", "Move each rule to the column it is about"],
     ["a rule without operator", "schema:\n  - name: t\n    quality:\n      - metric: rowCount\n", "needs one of: mustBe, mustNotBe"],
     ["a rule that compares nothing", "schema:\n  - name: t\n    quality:\n      - {name: small, mustBeLessThan: 5}\n", "The rule compares nothing"],
     ["a word that is not in the list", "schema:\n  - name: t\n    quality:\n      - {metric: rowCount, mustBe: 1, dimension: validity}\n", '"validity" is not one of: accuracy'],
@@ -161,6 +161,47 @@ describe("which files are checked", () => {
 
   test("excluded folders are skipped", () => {
     expect(check({ "old/x.odcs.yaml": "a: 1\n" }, { exclude: ["old"] }).lines).toEqual([]);
+  });
+
+  test("a missing status comes with the values it can have", () => {
+    // Products do not need one since Bitol ODPS 1.1.
+    const { lines } = check({ "c.odcs.yaml": contract().replace("status: active\n", ""), "p.odps.yaml": product(PORT).replace("status: active\n", "") });
+    expect(lines).toEqual(["error schema c.odcs.yaml:1 'status' is missing. It is proposed, draft, active, deprecated or retired"]);
+  });
+
+  test("a quality rule that is valid, but that no tool can run", () => {
+    const onTable = (rule: string) => `schema:\n  - name: t\n    quality:\n      - ${rule}\n`;
+    const onColumn = (rule: string) => `schema:\n  - name: t\n    properties:\n      - name: a\n        quality:\n          - ${rule}\n`;
+    const warnings = (extra: string) => check({ "c.odcs.yaml": contract(extra) }).lines.map((l) => l.replace(/^warning rule-cannot-run c\.odcs\.yaml:\d+ No tool can run this rule: /, ""));
+    expect(warnings(onTable("{metric: nullValues, arguments: {property: email}, mustBe: 0}"))).toEqual(["nullValues counts values of one column. Move it to the column 'email' (properties[].quality)."]);
+    expect(warnings(onTable("{metric: duplicateValues, mustBe: 0}"))[0]).toContain("needs the columns in arguments.properties");
+    expect(warnings(onColumn("{metric: rowCount, mustBe: 1}"))[0]).toContain("Move it to the table");
+    expect(warnings(onColumn("{metric: invalidValues, mustBe: 0}"))[0]).toContain("needs validValues or a pattern");
+    expect(warnings(onTable("{type: sql, query: 'SELECT COUNT({property}) FROM {object}', mustBe: 0}"))[0]).toContain("{property} is the column");
+    for (const fine of [
+      onTable("{metric: duplicateValues, arguments: {properties: [a, b]}, mustBe: 0}"),
+      onTable("{metric: rowCount, mustBeGreaterThan: 0}"),
+      onColumn("{metric: nullValues, mustBe: 0}"),
+      onColumn("{type: sql, query: 'SELECT COUNT({property}) FROM {object}', mustBe: 0}"),
+      onTable("{type: text, description: Checked by hand}"),
+    ]) expect(warnings(fine)).toEqual([]);
+  });
+
+  test("a table or column that is there twice", () => {
+    const names = `schema:\n  - name: t\n    properties:\n      - {name: a}\n      - {name: b, logicalType: object, properties: [{name: a}, {name: a}]}\n      - {name: a}\n`;
+    expect(check({ "c.odcs.yaml": contract(names) }).lines).toEqual([
+      "error duplicate-name c.odcs.yaml:10 Column 't.b.a' is there twice, so it is not clear which one counts.",
+      "error duplicate-name c.odcs.yaml:11 Column 't.a' is there twice, so it is not clear which one counts.",
+    ]);
+  });
+
+  test("open questions are listed, without the secrets next to them", () => {
+    const { lines } = check({ "c.odcs.yaml": contract(`name: "TODO: which name?"\n# FIXME AKIA${"ABCDEFGHIJKLMNOP"}\n`) });
+    expect(lines).toEqual(["warning todo c.odcs.yaml:6 Still open: which name?", expect.stringContaining("error secret c.odcs.yaml:7"), "warning todo c.odcs.yaml:7 Still open."]);
+  });
+
+  test("a catalog may have a copy of our contract", () => {
+    expect(check({ "own/c.odcs.yaml": contract(), "own/p.odps.yaml": product(PORT), "catalog/c.odcs.yaml": contract() }, { paths: ["own"], contracts: ["catalog"] }).lines).toEqual([]);
   });
 
   test("secrets are found and never repeated", () => {

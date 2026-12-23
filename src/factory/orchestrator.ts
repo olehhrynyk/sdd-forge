@@ -6,12 +6,12 @@ import { compileProject } from "../compiler.ts";
 import { refreshContextGraph } from "../context-graph.ts";
 import { sumTokenUsages, applyProjectPricing } from "../cost-tracker.ts";
 import { runPostRunSelfImprove } from "../evolve.ts";
-import { FIX_LOCAL_FILES, fixDiff, isFix, measureFix, recordFixChange } from "../fix.ts";
+import { FIX_LOCAL_FILES, type FixReview, fixDiff, fixReviewTask, isFix, measureFix, recordFixChange } from "../fix.ts";
 import { evaluateStageGate, evaluateStaticReviewArtifacts, type GatekeeperStage } from "../gatekeeper.ts";
 import { checkInputsHygiene } from "../inputs-hygiene.ts";
 import { computeInputsFingerprint } from "../inputs-manifest.ts";
 import { loadProject, resolveEffectiveGates } from "../loader.ts";
-import { type ModelFlag, resolveRoleDriver, resolveRoleModel } from "../models.ts";
+import { configuredRoleDriver, configuredRoleDrivers, findModelProblems, lookUpLatest, type RoleFlag, resolveRoleDriver, resolveRoleModel, TOOL_DEFAULT } from "../models.ts";
 import { captureFactoryFailureReplay } from "../qa-evidence.ts";
 import type { SandboxConfig } from "../sandbox/runner.ts";
 import { runSkillScout } from "../skill-scout.ts";
@@ -141,7 +141,9 @@ export interface RunFactoryOptions {
   /** Execution preset override: "demo" (fast balanced/low-effort + 10m timeout) | "prod" (reasoning/high-effort + 15m timeout) */
   preset?: FactoryPresetId;
   /** Models chosen for this run (`--model`) */
-  model?: ModelFlag;
+  model?: RoleFlag;
+  /** `--effort` */
+  effort?: RoleFlag;
   /** Optional explicit per-worker timeout override in milliseconds */
   workerTimeoutMs?: number;
   /** Opt-in activity-aware silence timeout override in milliseconds (IMP-015; 0 disables silence termination) */
@@ -546,12 +548,11 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       }
     },
   });
-  /** Tells drivers whose CLI has its own default model when someone picked one explicitly. */
+  /** What is shown is what runs: every tool is told its model, unless the setting says it should use its own. */
   const withChosenModel = (raw: WorkerDriver, limited: WorkerDriver): WorkerDriver => ({
     id: raw.id,
     dispatch: (brief) => {
-      const { model, chosen } = roleModel(initialProject, brief.role, raw.id);
-      return limited.dispatch(chosen && model === brief.model ? { ...brief, modelChosen: true } : brief);
+      return limited.dispatch({ ...brief, modelChosen: brief.model !== TOOL_DEFAULT });
     },
   });
   const limitDriver = (raw: WorkerDriver): WorkerDriver => {
@@ -641,11 +642,11 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     driverId === "mock"
       ? { ...(options.roleDrivers ?? {}) }
       : {
-          ...(initialProject.config.factory?.role_drivers ?? {}),
+          ...configuredRoleDrivers(initialProject.config),
           ...(options.roleDrivers ?? {}),
         };
   const roleModel = (p: LoadedProject, role: string, drvId?: FactoryDriverId) =>
-    resolveRoleModel(p, role, drvId, { preset: options.preset, model: options.model });
+    resolveRoleModel(p, role, drvId, { preset: options.preset, model: options.model, effort: options.effort });
   const getDriverById = (targetId: FactoryDriverId): WorkerDriver => {
     if (!driverCache.has(targetId)) {
       driverCache.set(targetId, createDriver(targetId, options.mockHandler));
@@ -696,6 +697,14 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const maxSteps = clampFiniteInt(options.maxSteps, 60, 1, 200);
 
   const runId = options._runId ?? (initiativeId ? `factory-${initiativeId}-${Date.now()}` : `factory-${Date.now()}`);
+  const modelRun = { preset: options.preset, model: options.model, effort: options.effort, roleDrivers: options.roleDrivers };
+  if (!options.dryRun && driverId !== "mock" && driverId !== "in-session" && !options.driver) {
+    const problems = findModelProblems(initialProject, driverId, modelRun);
+    if (problems.length > 0) {
+      return { runId, status: "BLOCKED", driver: driverId, blockedReason: `The model settings need fixing before an agent is paid:\n${problems.map((p) => `  - ${p}`).join("\n")}`, fixCyclesUsed: 0, stepsExecuted: 0, timeline: [] };
+    }
+    for (const warning of await lookUpLatest(initialProject, driverId, modelRun)) options.onEvent?.(`[MODELS] ${warning}`);
+  }
   const requestedRung = options.autonomyRung ?? initialProject.config.factory?.autonomy_rung;
   const rungInfo = requestedRung ? resolveEffectiveAutonomyRung(rootDir, initialProject, requestedRung, callerRootDir) : undefined;
   if (rungInfo?.steppedDownReason) {
@@ -771,6 +780,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const timeline: FactoryTimelineEntry[] = [];
   let fixCyclesUsed = 0;
   let stage5FixCyclesUsed = 0;
+  /** Not the same as "after the first cycle": failed tests cause a repair before any reviewer has looked. */
+  let lastFixReview: FixReview | null = null;
   const phaseFixCyclesByStage: Record<string, number> = {};
   const lastPhaseBlockingByStage: Record<string, Array<{ id: string; description: string; evidence: string }>> = {};
   let step = 0;
@@ -3824,9 +3835,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         `[START] step ${step} TWO_AXIS_REVIEW (cycle ${action.cycle}): reviewer_standards/${stdModel.model} (${stdDriverId}) || reviewer_spec/${specModel.model} (${specDriverId})...`,
       );
 
-      const fixContext = smallFix ? [{ label: "The change under review", content: fixDiff(rootDir, project.context) }] : undefined;
-      const cycleGuidance = smallFix
-        ? `This is a small fix. Judge the change shown below (${stage5ChangedFiles.join(", ")}) and the code it touches, not the rest of the repository. Block it if it does not settle REQ-01, breaks something, lacks a test that was possible, or changes more than it had to. The request may give only one example: work out which other inputs take the same path through the changed code, edge values included, and check those too.${action.cycle > 1 ? " Earlier blocking findings must be resolved; do not add new minor ones." : ""}`
+      const reviewedDiff = smallFix ? fixDiff(rootDir, project.context) : "";
+      const fixReview = smallFix ? fixReviewTask(stage5ChangedFiles, reviewedDiff, lastFixReview) : null;
+      const cycleGuidance = fixReview
+        ? fixReview.objective
         : action.cycle === 1
           ? "Perform an EXHAUSTIVE single-pass audit across ALL src/, tests/, and scripts/ files and report EVERY blocking defect in one complete list (do not hold findings back for later cycles)."
           : `Re-verify that all previously raised blocking findings are completely resolved across the entire repo (src/, tests/, scripts/) and check ONLY for regressions or incomplete fixes — do not expand scope with unrelated new nits.`;
@@ -3842,7 +3854,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           cwd: rootDir,
           workerPreamblePath: preamble,
           pointers: [".sdd/constitution.md", contextPath, ...stage5Lenses.checklistPointers],
-          inlineContext: fixContext,
+          inlineContext: fixReview?.shown,
           objective: `Axis A (Standards, cycle ${action.cycle}): audit implementation against constitution, Domain Pack checklists, SQL/data-model hygiene, and anti-slop rules.${stage5Lenses.reviewObjectiveAddendum} ${cycleGuidance}${budgetWrapUpSuffix}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "readonly",
@@ -3860,7 +3872,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             contextPath,
             ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
           ],
-          inlineContext: fixContext,
+          inlineContext: fixReview?.shown,
           objective: `Axis B (Spec Fidelity, cycle ${action.cycle}): audit implementation strictly against spec REQ-* lines and confirmed decisions. ${cycleGuidance}${budgetWrapUpSuffix}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "readonly",
@@ -3959,7 +3971,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         const criticRoleExists = Boolean(
           options.roleDriverInstances?.adversarial_critic ||
             options.roleDrivers?.adversarial_critic ||
-            project.config.factory?.role_drivers?.adversarial_critic,
+            configuredRoleDriver(project.config, "adversarial_critic"),
         );
         const { driver: criticDriver, driverId: criticDriverId } = criticRoleExists
           ? getDriverForRole("adversarial_critic")
@@ -4086,6 +4098,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       }
 
       const openBlocking = reloaded.context.issues.filter((i) => i.severity === "blocking" && i.status === "open");
+      if (smallFix) lastFixReview = { diff: reviewedDiff, findings: [...(lastFixReview?.findings ?? []), ...openBlocking] };
       if (criticHarnessFailureReason && openBlocking.length === 0) {
         reloaded.context.stage.status = "in_progress";
         persistContext(rootDir, reloaded.context, contextPath);

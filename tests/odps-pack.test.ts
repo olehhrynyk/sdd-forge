@@ -47,16 +47,16 @@ describe("Open Data Product pack: validation", () => {
   test.each<[string, Parameters<typeof validate>[0], string]>([
     ["a contract that is not there", { contract: null }, "No contract has the id 'odcs-customer-orders-daily-001'"],
     ["a contract with another id", { contract: [["id: odcs-customer-orders-daily-001", "id: odcs-other"]] }, "No contract has the id"],
-    ["an error in the linked contract", { contract: [["logicalType: integer", "logicalType: bigint"]] }, "Linked contract: contracts/odcs/c.odcs.yaml"],
+    ["an error in the linked contract", { contract: [["logicalType: integer", "logicalType: bigint"]] }, "contracts/odcs/c.odcs.yaml:86 schema[0].properties[4].logicalType"],
     ["an unknown field", { product: [["tags:", "labels:"]] }, "'labels' is not a field of the standard here"],
-    ["a port without a contract", { product: [["    contractId: odcs-customer-orders-daily-001\n", ""]] }, "output port 'warehouse' needs a 'contractId'"],
-    ["no owner", { product: [["      role: owner\n", ""], ["  name: Commerce Data Platform\n", ""]] }, "must name a person with the role owner"],
-    ["no visibility", { product: [["property: visibility", "property: audience"]] }, "customProperties needs 'visibility'"],
+    ["a port without a contract", { product: [["    contractId: odcs-customer-orders-daily-001\n", ""]] }, "Port 'warehouse' has no contractId."],
+    ["no owner", { product: [["      role: owner\n", ""], ["  name: Commerce Data Platform\n", ""]] }, "has no owner. Name a person with the role owner"],
+    ["no visibility", { product: [["property: visibility", "property: audience"]] }, "has no visibility. Write it in customProperties"],
     ["a public product without license terms", { product: [PUBLIC, ["property: licenseUrl", "property: terms"]] }, "a real license URL"],
-    ["a primary key that may be empty", { contract: [["primaryKeyPosition: 1\n        required: true", "primaryKeyPosition: 1\n        required: false"]] }, "must have 'required: true'"],
-    ["a column without a type", { contract: [["        logicalType: date\n", ""]] }, "needs a 'logicalType'"],
+    ["a primary key that may be empty", { contract: [["primaryKeyPosition: 1\n        required: true", "primaryKeyPosition: 1\n        required: false"]] }, "required must be true. A primary key cannot be empty"],
+    ["a column without a type", { contract: [["        logicalType: date\n", ""]] }, "has no logicalType."],
     ["a service level in words", { contract: [["value: 99.5", "value: high"]] }, "needs a value that can be measured"],
-    ["an unknown classification", { contract: [["classification: internal", "classification: secret"]] }, "classification 'secret'"],
+    ["an unknown classification", { contract: [["classification: internal", "classification: secret"]] }, 'classification "secret" is not one of'],
   ])("rejects %s", (_what, edits, message) => {
     const res = validate(edits);
     expect(res.ok).toBe(false);
@@ -68,13 +68,13 @@ describe("Open Data Product pack: validation", () => {
       product: [PUBLIC],
       contract: [[/name: customer_email_hash([\s\S]*?)classification: internal/, "name: customer_email\n        logicalType: string\n        classification: restricted"]],
     });
-    expect(res.errors.join("\n")).toContain("cannot expose the restricted column 'customer_orders_daily.customer_email'");
-    expect(res.errors.join("\n")).toContain("cannot expose unmasked personal data in 'customer_orders_daily.customer_email'");
+    expect(res.errors.join("\n")).toContain(`Column 'customer_orders_daily.customer_email': classification "restricted" is not allowed.`);
+    expect(res.errors.join("\n")).toContain("cannot expose unmasked personal data");
   });
 
   test("unfinished files and credentials are rejected", () => {
     const res = validate({ product: [["tags:", `# TODO: token sk-${"1234567890abcdefghij12345"}\ntags:`]] });
-    expect(res.errors.join("\n")).toContain("TODO/FIXME");
+    expect(res.errors.join("\n")).toContain("SDD rule: odps.yaml:21: Still open.");
     expect(res.errors.join("\n")).toContain("holds a secret");
     expect(res.errors.join("\n")).not.toContain("1234567890abcdef");
   });
@@ -93,7 +93,7 @@ product:
 ${license}`;
       fs.writeFileSync(file, odpi("internal", ""));
       const res = validateOdpsFile(file);
-      expect([res.standard, res.errors.filter((e) => e.startsWith("SDD rule"))]).toEqual(["ODPI ODPS 4.1", []]);
+      expect([res.standard, res.errors.filter((e) => e.includes("SDD rule"))]).toEqual(["ODPI ODPS 4.1", []]);
       fs.writeFileSync(file, odpi("public", ""));
       expect(validateOdpsFile(file).errors.join("\n")).toContain("a real license URL");
     } finally {
@@ -103,6 +103,21 @@ ${license}`;
 });
 
 describe("Open Data Product pack: compilation and gates", () => {
+  test("odps compare says what a change breaks", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-odps-compare-"));
+    try {
+      const [old, now] = [path.join(dir, "old.odcs.yaml"), path.join(dir, "new.odcs.yaml")];
+      fs.writeFileSync(old, CONTRACT);
+      fs.writeFileSync(now, CONTRACT.replace("logicalType: integer", "logicalType: number"));
+      const run = (...args: string[]) => Bun.spawnSync([process.execPath, path.join(ROOT, "src/cli.ts"), "odps", "compare", ...args], { cwd: dir });
+      const changed = run("old.odcs.yaml", "new.odcs.yaml");
+      expect([changed.exitCode, changed.stdout.toString()]).toEqual([1, expect.stringContaining("logicalType changed from 'integer' to 'number'")]);
+      expect(run("old.odcs.yaml", old).exitCode).toBe(2);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("autopilot steps down for a live, public or unreadable product, in either ODPS", () => {
     const dir = createTempStarterRepo("sdd-odps-rung-");
     try {

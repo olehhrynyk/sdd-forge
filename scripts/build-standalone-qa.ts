@@ -42,6 +42,10 @@ export const STANDALONE_DATA_PRODUCT_COPIES = [
   { from: "schemas/official/LICENSE", to: "licenses/Apache-2.0.txt" },
   { from: "schemas/official/NOTICE", to: "licenses/NOTICE" },
   { from: "skills/packs/open-data-product/skills/sdd-odps-author/move-from-odpi.md", to: "references/move-from-odpi.md" },
+  ...["product.odps.yaml", "contract.odcs.yaml", "data-product-policy.yaml"].map((file) => ({
+    from: `skills/packs/open-data-product/templates/${file}`,
+    to: `templates/${file}`,
+  })),
 ];
 
 export interface BundleConformanceResult {

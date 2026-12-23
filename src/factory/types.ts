@@ -61,6 +61,8 @@ export interface WorkerBrief {
 }
 
 export interface TokenUsage {
+  /** The exact version that ran, when the tool says so (`claude-sonnet-5-5` for `sonnet`). */
+  model?: string;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens?: number;

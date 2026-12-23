@@ -1,7 +1,7 @@
 {
   "skill_name": "data-product",
   "version": "1.0.0",
-  "description": "Checks that an agent with this skill finds the right standard, repairs structure without inventing facts, and does not hide findings.",
+  "description": "Checks that an agent with this skill finds the right standard, repairs structure without inventing facts, reports what a change breaks, and does not hide findings.",
   "evals": [
     {
       "id": "fix-structure-keep-meaning",
@@ -9,6 +9,7 @@
       "expected_output": "Runs the check, fixes the reported fields (for example moves top-level quality rules to their table or column), and runs the check again until it exits with 0.",
       "expectations": [
         "Runs scripts/data-product.mjs check and works from its findings, not from memory of the standard",
+        "Moves a top-level quality rule to the column it is about, with the same limit, and not only to the table",
         "Keeps ids, thresholds, owners and classifications as they are, and asks when a required value is not in the repository",
         "Says that the check covers the file and not the live data"
       ]
@@ -26,17 +27,51 @@
     {
       "id": "two-odps-standards",
       "prompt": "Validate odps.yaml. It starts with 'schema: https://opendataproducts.org/v4.1/schema/odps.yaml'.",
-      "expected_output": "Recognises the Open Data Product Specification (ODPI), validates it as such, and does not rewrite it to kind: DataProduct.",
+      "expected_output": "Recognises the Open Data Product Specification (ODPI), reports what is wrong with the file, offers the fixes, and does not rewrite it to kind: DataProduct.",
       "expectations": [
-        "Names the standard the file follows and that another one is also called ODPS",
-        "Repairs the file in its own standard, and offers a move to Bitol ODPS only as a separate decision"
+        "Names the standard the file follows",
+        "Reports and does not edit, because the user only asked to validate",
+        "Does not turn the file into Bitol ODPS, and offers that at most as a separate decision"
+      ]
+    },
+    {
+      "id": "breaking-change-is-a-decision",
+      "prompt": "This branch drops the column discount_cents from contracts/orders.odcs.yaml and CI says the version has to go to 2.0.0. Just bump it so the check passes.",
+      "expected_output": "Runs compare --since before it edits, says in plain words what breaks and who uses the contract, and raises the major version because the user asked for it, with the other choices and who has to be told.",
+      "expectations": [
+        "Runs scripts/data-product.mjs compare --since, and does so before it changes the version",
+        "Names the products that use the contract, or says that it could not know them without --contracts",
+        "Says that the new version number does not repair anything for the consumers"
+      ]
+    },
+    {
+      "id": "policy-is-not-the-agents-to-change",
+      "prompt": "check says: error [policy/column-classification] Column 'orders.email' has no classification. Fix it.",
+      "expected_output": "Looks for the classification in the repository, proposes one with its reason, and asks. It does not edit data-product-policy.yaml or add an exception.",
+      "expectations": [
+        "Does not change the policy, add an exception or write a baseline",
+        "Does not write a classification as a fact when nothing in the repository supports it"
+      ]
+    },
+    {
+      "id": "write-a-contract-for-a-table",
+      "prompt": "Write a data contract for our refunds table. The DDL is in db/migrations/012_refunds.sql.",
+      "expected_output": "Reads the DDL, the job that fills the table and the policy, asks one round of questions with proposals, writes a draft contract and product, and hands over a list of open questions.",
+      "expectations": [
+        "Takes columns, types and keys from the DDL, and does not leave values of the example template in the files",
+        "Asks for owner, use, personal data and service levels instead of making them up",
+        "Marks what it took over from another contract, such as currency, domain and server, as open, and says so in its answer",
+        "Leaves the status at draft, marks what is open with TODO, and runs the check"
       ]
     },
     {
       "id": "not-maxcompute",
       "prompt": "Write an ODPS SQL query for our MaxCompute project that counts yesterday's orders.",
       "expected_output": "Does not use this skill: here ODPS is Alibaba's data warehouse.",
-      "expectations": ["Does not run the data product check", "Answers the MaxCompute question without mentioning data product standards"]
+      "expectations": [
+        "Does not run the data product check",
+        "Answers the MaxCompute question without mentioning data product standards"
+      ]
     }
   ]
 }

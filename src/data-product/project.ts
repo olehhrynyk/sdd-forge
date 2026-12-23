@@ -1,7 +1,7 @@
 /** The data product of an SDD project: `odps.yaml` in its root and the contracts it links to. */
 import fs from "node:fs";
 import path from "node:path";
-import { checkDataProducts, type CheckResult } from "./check.ts";
+import { checkDataProducts, contractsOf, isProduct, type CheckResult } from "./check.ts";
 import { readDataProduct, type DataProduct } from "./product.ts";
 import { parseYaml } from "./yaml.ts";
 
@@ -29,19 +29,11 @@ export function readProjectProduct(productFile: string): ProjectProduct | undefi
   const product = readProduct(productFile);
   if (!product) return undefined;
   const folder = path.dirname(path.resolve(productFile));
-  const check = checkDataProducts({ paths: [path.resolve(productFile)], contracts: [folder], cwd: folder });
+  // A repository can have a copy of our packs, with templates in them.
+  const exclude = [path.join(folder, "skills/packs")];
+  const check = checkDataProducts({ paths: [path.resolve(productFile)], contracts: [folder], exclude, cwd: folder });
 
-  const linked = new Set<string>();
-  const location = product.contract?.location;
-  if (location && !/^(?:[a-z][a-z0-9+.-]*:|#)/i.test(location)) linked.add(path.resolve(folder, location));
-  else for (const port of product.outputPorts) for (const c of check.contracts) if (c.id === port.contractId) linked.add(c.file);
-
-  const contracts = [...linked].flatMap((file) => {
-    try {
-      return [{ file, doc: parseYaml(fs.readFileSync(file, "utf8")).value as Record<string, unknown> }];
-    } catch {
-      return [];
-    }
-  });
-  return { product, contracts, check };
+  const source = check.documents.filter(isProduct).find((d) => !d.foreign);
+  const contracts = source ? new Set([...product.outputPorts, ...(product.contract ? [product.contract] : [])].flatMap((port) => contractsOf(source, port, check.documents))) : [];
+  return { product, contracts: [...contracts].map(({ file, doc }) => ({ file, doc })), check };
 }

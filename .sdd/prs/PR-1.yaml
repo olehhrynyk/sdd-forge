@@ -1,0 +1,29 @@
+id: PR-1
+provider: local-git
+initiative_id: evolve-imp-91c3e34-observer-measure-first
+title: "[DRAFT] IMP-91c3e34: Observer, step 1: check finished agent sessions with three free rules"
+branch: sdd/evolve-imp-91c3e34-observer-measure-first
+base_branch: main
+status: open
+url: .sdd/prs/PR-1.md
+created_at: 2026-12-22T21:40:00.198Z
+updated_at: 2026-12-22T21:40:00.237Z
+merged_at: null
+merge_commit: null
+approvals: 
+  []
+comments: 
+  - id: C-1
+    author: sdd-factory
+    role: orchestrator
+    stage: open
+    verdict: INFO
+    body: "Opened change PR `PR-1` on branch `sdd/evolve-imp-91c3e34-observer-measure-first` targeting `main`."
+    created_at: 2026-12-22T21:40:00.198Z
+  - id: C-2
+    created_at: 2026-12-22T21:40:00.237Z
+    author: evolve
+    role: stage_reviewer
+    stage: evolve:IMP-91c3e34
+    verdict: PASS
+    body: "Arena score 15.6/25. Guardrail check, review and verification passed. A person reviews and merges this."
