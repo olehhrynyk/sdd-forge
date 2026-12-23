@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { runCommand } from "./run-command.ts";
 import type { CommentAllowCategory, CommentPolicyConfig } from "./types.ts";
 
 export type CommentLanguage = "ts_js" | "python" | "sql";
@@ -717,33 +718,25 @@ export function extractGitAddedLines(
   baseRef?: string,
 ): { kind: "all" } | { kind: "lines"; lines: Set<number> } | { kind: "unavailable"; reason: string } {
   const norm = relPath.replaceAll("\\", "/").replace(/^\.\//, "");
-  const isGit = Bun.spawnSync(["git", "rev-parse", "--is-inside-work-tree"], {
-    cwd: rootDir,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const isGit = runCommand(["git", "rev-parse", "--is-inside-work-tree"], { cwd: rootDir });
   if (isGit.exitCode !== 0) {
     return { kind: "unavailable", reason: "Not a git repository; diff-scoped comment check cannot compute added lines." };
   }
 
   // Check if file is untracked (new file -> scan all lines)
-  const untracked = Bun.spawnSync(["git", "ls-files", "--others", "--exclude-standard", "--", norm], {
-    cwd: rootDir,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const untracked = runCommand(["git", "ls-files", "--others", "--exclude-standard", "--", norm], { cwd: rootDir });
   if (untracked.exitCode === 0 && new TextDecoder().decode(untracked.stdout).trim().length > 0) {
     return { kind: "all" };
   }
 
   // Check if file is newly added vs baseRef / HEAD
   const ref = baseRef && baseRef.trim() ? baseRef.trim() : "HEAD";
-  const hasRef = Bun.spawnSync(["git", "rev-parse", "--verify", ref], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+  const hasRef = runCommand(["git", "rev-parse", "--verify", ref], { cwd: rootDir });
   const diffArgs =
     hasRef.exitCode === 0
       ? ["diff", "-U0", "--no-color", ref, "--", norm]
       : ["diff", "-U0", "--no-color", "--cached", "--", norm];
-  const proc = Bun.spawnSync(["git", ...diffArgs], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+  const proc = runCommand(["git", ...diffArgs], { cwd: rootDir });
   if (proc.exitCode !== 0) {
     return { kind: "unavailable", reason: `git diff failed for '${norm}'.` };
   }

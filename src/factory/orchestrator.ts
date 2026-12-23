@@ -13,6 +13,7 @@ import { computeInputsFingerprint } from "../inputs-manifest.ts";
 import { loadProject, resolveEffectiveGates } from "../loader.ts";
 import { configuredRoleDriver, configuredRoleDrivers, findModelProblems, lookUpLatest, type RoleFlag, resolveRoleDriver, resolveRoleModel, TOOL_DEFAULT } from "../models.ts";
 import { captureFactoryFailureReplay } from "../qa-evidence.ts";
+import { runCommand } from "../run-command.ts";
 import type { SandboxConfig } from "../sandbox/runner.ts";
 import { runSkillScout } from "../skill-scout.ts";
 import { resolveSpecialistLenses } from "../specialist-lenses.ts";
@@ -255,7 +256,7 @@ function saveFactoryTimeline(
 }
 
 function headCommit(rootDir: string): string | null {
-  const proc = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+  const proc = runCommand(["git", "rev-parse", "HEAD"], { cwd: rootDir });
   return proc.exitCode === 0 ? proc.stdout.toString().trim() : null;
 }
 
@@ -1408,8 +1409,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           syncPrPointer({ ...activePr, status: "merged" });
           // Stamp head/base-bound verification attestation before landing (commit any pending finalized artifacts first)
           vcs.commitStage({ rootDir, pr: activePr, stage: "finalize", message: `finalize ${activePr.id} before attestation` });
-          const headProc = Bun.spawnSync(["git", "rev-parse", activePr.branch], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
-          const baseProc = Bun.spawnSync(["git", "rev-parse", activePr.base_branch], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+          const headProc = runCommand(["git", "rev-parse", activePr.branch], { cwd: rootDir });
+          const baseProc = runCommand(["git", "rev-parse", activePr.base_branch], { cwd: rootDir });
           const headSha = headProc.exitCode === 0 ? new TextDecoder().decode(headProc.stdout).trim() : "";
           const baseSha = baseProc.exitCode === 0 ? new TextDecoder().decode(baseProc.stdout).trim() : "";
           const passedChecks = Object.entries(project.context.checks ?? {})

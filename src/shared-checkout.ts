@@ -44,9 +44,14 @@ The main checkout is shared: the person and other agents use it at the same time
 /** Part of the write guard (JavaScript inside a single-quoted shell string, so without single quotes). */
 export const SHARED_CHECKOUT_GUARD = `
 // Guard 0: agents edit in a worktree, not in the checkout everyone shares.
+// The commands below always print something when they work. An empty answer got lost on the way (see src/run-command.ts)
 const git = (dir, ...args) => {
-  const proc = Bun.spawnSync(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "ignore" });
-  return proc.exitCode === 0 ? proc.stdout.toString().trim() : "";
+  for (let attempt = 1; ; attempt++) {
+    const proc = Bun.spawnSync(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "ignore" });
+    if (proc.exitCode !== 0) return "";
+    const answer = proc.stdout.toString().trim();
+    if (answer || attempt === 5) return answer;
+  }
 };
 const gitDirs = (dir) => git(dir, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").split("\\n");
 // The Factory gives its agents a folder, a CI job or cloud session has the checkout for itself, and a person may allow it

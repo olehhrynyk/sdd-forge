@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { listManagedPaths } from "../managed-files.ts";
+import { runCommand } from "../run-command.ts";
 import { atomicWriteFileSync, resolveRepoStateDir } from "./concurrency.ts";
 import { matchesAllowedOutputPath } from "./scope-guard.ts";
 
@@ -27,12 +28,7 @@ interface HeldState {
 }
 
 function git(args: string[], cwd: string, stdin?: string): { ok: boolean; stdout: string; stderr: string } {
-  const proc = Bun.spawnSync(["git", ...args], {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-    ...(stdin !== undefined ? { stdin: Buffer.from(stdin) } : {}),
-  });
+  const proc = runCommand(["git", ...args], { cwd, ...(stdin !== undefined ? { stdin: Buffer.from(stdin) } : {}) });
   return { ok: proc.exitCode === 0, stdout: proc.stdout.toString(), stderr: proc.stderr.toString().trim() };
 }
 

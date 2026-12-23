@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { checkInputFileBlob } from "./inputs-hygiene.ts";
+import { runCommand } from "./run-command.ts";
 
 export interface SecretFinding {
   rule: string;
@@ -154,7 +155,7 @@ export function scanDirectorySecretsWithGitleaks(
 }
 
 function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
-  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const proc = runCommand(["git", ...args], { cwd });
   return {
     ok: proc.exitCode === 0,
     stdout: new TextDecoder().decode(proc.stdout).trim(),
@@ -252,7 +253,7 @@ export function scanStagedSecrets(rootDir: string): SecretScanResult {
     const inputsIdx = normRel === "inputs" ? -1 : normRel.startsWith("inputs/") ? 0 : normRel.indexOf("/inputs/");
     if (inputsIdx === -1) continue;
     const subInputsRel = inputsIdx === 0 ? normRel : normRel.slice(inputsIdx + 1);
-    const blobProc = Bun.spawnSync(["git", "show", `:${rel}`], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+    const blobProc = runCommand(["git", "show", `:${rel}`], { cwd: rootDir });
     if (blobProc.exitCode !== 0) continue;
     const blobBytes = new Uint8Array(blobProc.stdout);
     const hygieneFindings = checkInputFileBlob(subInputsRel, blobBytes);

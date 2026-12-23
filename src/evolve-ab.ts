@@ -4,6 +4,7 @@ import path from "node:path";
 import { createDriver, type MockWorkerHandler } from "./factory/drivers/index.ts";
 import type { WorkerBrief, WorkerDriver } from "./factory/types.ts";
 import { parseSkillFile } from "./loader.ts";
+import { runCommand } from "./run-command.ts";
 import type { FactoryDriverId, LoadedSkill } from "./types.ts";
 
 export interface SkillAbFixture {
@@ -309,11 +310,7 @@ function checkDeterministicAssertions(output: string, fixture: SkillAbFixture): 
 
 function readGitFile(frameworkRoot: string, ref: string, relPath: string): string | null {
   try {
-    const proc = Bun.spawnSync(["git", "show", `${ref}:${relPath}`], {
-      cwd: frameworkRoot,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    const proc = runCommand(["git", "show", `${ref}:${relPath}`], { cwd: frameworkRoot });
     if (proc.exitCode === 0) return new TextDecoder().decode(proc.stdout);
     return null;
   } catch {
