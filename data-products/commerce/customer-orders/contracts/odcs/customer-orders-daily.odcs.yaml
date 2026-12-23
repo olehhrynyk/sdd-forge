@@ -3,7 +3,7 @@ apiVersion: "v3.1.0"
 kind: "DataContract"
 id: "odcs-customer-orders-local-001"
 name: "mart_customer_orders_daily"
-version: "1.0.0"
+version: "1.1.0"
 status: "active"
 domain: "commerce"
 
