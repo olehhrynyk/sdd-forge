@@ -12,6 +12,7 @@ import {
   type QaSkippedSurface,
 } from "./qa-findings.ts";
 import { compareNumericWithinTolerance, extractNumericScalar, extractValueByDotPath } from "./qa-semantic.ts";
+import { runCommand } from "./run-command.ts";
 import { scanContentForSecrets } from "./secret-scanner.ts";
 import { validateAgainstJsonSchema, type JsonSchemaNode } from "./typed-validator.ts";
 
@@ -745,11 +746,9 @@ export async function runAiQaSurface(
         } else if (!pfBin) {
           skipped.push({ surface: "ai", adapter: "promptfoo", reason: "External 'promptfoo' binary not found on PATH (never auto-installed)." });
         } else if (fs.existsSync(pCheck.absPath)) {
-          const proc = Bun.spawnSync([pfBin, "eval", "-c", pCheck.absPath, "--no-cache"], {
+          const proc = runCommand([pfBin, "eval", "-c", pCheck.absPath, "--no-cache"], {
             cwd: ctx.targetRoot,
             env: buildMinimalSubprocessEnv(),
-            stdout: "pipe",
-            stderr: "pipe",
             timeout: Math.min(45_000, ctx.maxDurationMs),
           });
           if (proc.exitCode !== 0) {
@@ -793,11 +792,9 @@ export async function runAiQaSurface(
         } else if (!pyBin) {
           skipped.push({ surface: "ai", adapter: "pytest", reason: "External 'pytest' binary not found on PATH (never auto-installed)." });
         } else if (fs.existsSync(pCheck.absPath)) {
-          const proc = Bun.spawnSync([pyBin, "-q", pCheck.absPath], {
+          const proc = runCommand([pyBin, "-q", pCheck.absPath], {
             cwd: ctx.targetRoot,
             env: buildMinimalSubprocessEnv(),
-            stdout: "pipe",
-            stderr: "pipe",
             timeout: Math.min(45_000, ctx.maxDurationMs),
           });
           if (proc.exitCode !== 0) {

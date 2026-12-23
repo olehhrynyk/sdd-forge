@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { mcpServerCommand } from "./framework.ts";
+import { runCommand } from "./run-command.ts";
 import type { ContextGraphConfig, ContextGraphProviderId } from "./types.ts";
 
 export interface GraphNode {
@@ -53,12 +54,12 @@ export interface ResolvedContextGraphProvider {
 }
 
 function commandExists(bin: string): boolean {
-  const proc = Bun.spawnSync(["which", bin], { stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawnSync(["which", bin], { stdout: "ignore", stderr: "ignore" });
   return proc.exitCode === 0;
 }
 
 function pythonModuleExists(mod: string): boolean {
-  const proc = Bun.spawnSync(["python3", "-c", `import ${mod}`], { stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawnSync(["python3", "-c", `import ${mod}`], { stdout: "ignore", stderr: "ignore" });
   return proc.exitCode === 0;
 }
 
@@ -457,7 +458,7 @@ export function refreshContextGraph(
           ? ["graphify", "build", "."]
           : ["python3", "-m", "graphify", "build", "."];
 
-  const proc = Bun.spawnSync(indexCmd, { cwd: rootDir, stdout: "pipe", stderr: "pipe", timeout: 60_000 });
+  const proc = runCommand(indexCmd, { cwd: rootDir, timeout: 60_000 });
   if (proc.exitCode === 0) {
     return {
       ran: true,
