@@ -52,6 +52,10 @@ export type GoalLaneOptions = Pick<GoalMeteredDriverOptions, "maxParallel" | "ac
 /** Set for a worker that has the heavy slot, so that an SDD run inside it does not wait for a slot of its own. */
 const LEASE_ENV = "SDD_HEAVY_LEASE_ID";
 const BUDGET_POLL_MS = 1_000;
+/** The tools that stop at `maxCostUsd`. For the others only what is set aside keeps the run within its limit. */
+const STOPS_AT_CAP = new Set(["claude-cli"]);
+/** They notice it only after the answer that took them there, so next to others a call is told less than its share. */
+const LANE_CAP_SHARE = 0.9;
 
 /** The calls that have money set aside in this program, and who waits for one of them to end. */
 interface CallsOfStore {
@@ -205,19 +209,25 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
         const priceUsd = limitUsd === null ? 0 : limit.expensive({ role, stage, driver: driver.id, model: brief.model, effort: brief.effort });
         // The limit does not see what other calls have set aside, so what this one leaves for the ones after it is worked out here
         const shareUsd = limitUsd === null || shares === 1 ? undefined : Math.max(Math.floor(((limitUsd - store.totalCommittedSpendUsd(runId)) / shares) * 100) / 100, Math.ceil(priceUsd * 100) / 100);
+        const activeLanes = options.activeLanes?.() ?? 1;
+        const stopsAtCap = STOPS_AT_CAP.has(driver.id);
+        const askUsd = maxCostUsd === undefined ? 0 : least(maxCostUsd, shareUsd)!;
         const reservation = store.reserveEffect(nextIntent(), {
           limitUsd,
-          activeLanes: options.activeLanes?.() ?? 1,
-          minUsd: Math.min(priceUsd, maxCostUsd ?? 0),
-          wantUsd: maxCostUsd === undefined ? 0 : least(maxCostUsd, shareUsd)!,
+          activeLanes,
+          minUsd: stopsAtCap ? Math.min(priceUsd, maxCostUsd ?? 0) : priceUsd,
+          // A cap below the expensive case does not make a tool cheaper that does not know caps
+          wantUsd: stopsAtCap ? askUsd : Math.max(askUsd, priceUsd),
+          // `SpendLimit` left headroom in the whole limit. A share of it has none yet
+          capShare: stopsAtCap && activeLanes > 1 ? LANE_CAP_SHARE : 1,
         });
         if (reservation.kind === "granted") {
           granted = true;
           calls.running++;
-          return { lease, maxCostUsd: maxCostUsd === undefined ? undefined : reservation.usd };
+          return { lease, maxCostUsd: maxCostUsd === undefined ? undefined : Math.min(maxCostUsd, reservation.capUsd) };
         }
         // Without anyone who could give money back, waiting would never end
-        const canWait = calls.running > 0 || (options.activeLanes?.() ?? 1) > 1 || options.onWaitForBudget !== undefined;
+        const canWait = calls.running > 0 || activeLanes > 1 || options.onWaitForBudget !== undefined;
         if (reservation.kind === "exceeded" || !canWait) throw stop(role);
       } catch (err) {
         if (!granted && err instanceof SpendLimitReached) {

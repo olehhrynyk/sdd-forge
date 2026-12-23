@@ -96,7 +96,7 @@ const group = (over: Partial<GoalGroupRecord> = {}): Omit<GoalGroupRecord, "upda
 describe("Version 6 of the goal's database", () => {
   /** What each version added, so that a new file can be taken back to an old one. */
   const ADDED: Array<{ version: number; columns: Record<string, string[]>; tables: string[] }> = [
-    { version: 6, columns: { goal_groups: ["worktree_dir", "branch_name", "integrated_sha", "integration_intent_json"], goal_runs: ["max_parallel_groups"] }, tables: [] },
+    { version: 6, columns: { goal_groups: ["worktree_dir", "branch_name", "integrated_sha", "integration_intent_json"], goal_runs: ["max_parallel_groups", "pending_combination_json"] }, tables: [] },
     { version: 5, columns: { plan_approvals: ["binding_json"] }, tables: [] },
     { version: 4, columns: { goal_runs: ["superseded_pr_ids_json"], goal_groups: ["artifact_digests_json"] }, tables: ["provisional_findings"] },
     {
@@ -386,7 +386,7 @@ describe("Two lanes share a budget", () => {
     const { started, tool } = heldTool();
     const both = Promise.all([metered("a", tool("a")).dispatch(brief()), metered("b", tool("b")).dispatch(brief())]);
     await until("both run", () => started.length === 2);
-    expect(started.map((s) => s.capUsd)).toEqual([5, 5]);
+    expect(started.map((s) => s.capUsd)).toEqual([4.5, 4.5]); // A tool notices its limit only after it went over it
     expect(store.listPendingEffects(RUN).map((e) => e.reservedUsd)).toEqual([5, 5]);
     for (const s of started) s.end(2);
     expect((await both).map((r) => r.ok)).toEqual([true, true]);
@@ -410,7 +410,7 @@ describe("Two lanes share a budget", () => {
     started[0].end(1);
     await first;
     await until("the second runs", () => started.length === 2);
-    expect(started[1]).toMatchObject({ lane: "b", capUsd: 9 });
+    expect(started[1]).toMatchObject({ lane: "b", capUsd: 8.1 }); // Of the $9 that are left
     started[1].end(6);
     expect((await second).ok).toBe(true);
     expect([settled, waited, store.totalCommittedSpendUsd(RUN)]).toEqual([1, 1, 7]);
