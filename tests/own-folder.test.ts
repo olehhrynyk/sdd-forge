@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { resolveWorktreesDir } from "../src/factory/concurrency.ts";
 import { runFactory, type RunFactoryOptions } from "../src/factory/orchestrator.ts";
@@ -197,4 +198,37 @@ describe("What a new folder is missing", () => {
     write(product, "node_modules/dep/index.js", "\n");
     expect((await run(product)).events.join("\n")).toContain("The new folder has no node_modules");
   }, 60_000);
+});
+
+describe("Whether there is a repository to make a folder from", () => {
+  const WORKTREE = path.resolve(import.meta.dir, "../src/factory/worktree.ts");
+  /** Asks in a process of its own, with a git that fails the first `failures` times. */
+  function ask(dir: string, failures: number): string {
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-git-"));
+    tempDirs.push(bin);
+    const count = path.join(bin, "count");
+    fs.writeFileSync(count, "");
+    fs.writeFileSync(
+      path.join(bin, "git"),
+      `#!/bin/sh\nif [ "$(wc -l < '${count}')" -lt ${failures} ]; then echo x >> '${count}'; echo 'cannot fork' >&2; exit 1; fi\nexec '${Bun.which("git")}' "$@"\n`,
+      { mode: 0o755 },
+    );
+    const code = `import { isGitRepoWithCommit } from ${JSON.stringify(WORKTREE)}; try { console.log(isGitRepoWithCommit(${JSON.stringify(dir)})) } catch (e) { console.log(e.message) }`;
+    return Bun.spawnSync([process.execPath, "-e", code], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, stdout: "pipe", stderr: "inherit" }).stdout.toString().trim();
+  }
+
+  test("a git that fails is not taken for 'no': the run would switch the branch in the person's folder", () => {
+    const { repo, product } = makeRepo();
+    expect(ask(product, 1)).toBe("true");
+    expect(ask(product, 99)).toBe(`git does not answer in ${product}: cannot fork`);
+    expect(ask(repo, 0)).toBe("true");
+  }, 30_000);
+
+  test("a folder without git and a repository without a commit are a clear 'no'", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-no-git-"));
+    tempDirs.push(dir);
+    expect(ask(dir, 0)).toBe("false");
+    git(dir, "init", "-q");
+    expect(ask(dir, 0)).toBe("false");
+  }, 30_000);
 });

@@ -32,7 +32,8 @@ import {
   uncommittedFiles,
   withIdeaLock,
 } from "./evolve-branches.ts";
-import { describeEvolveModel, type EvolveModel, type EvolveSettings, loadEvolveSettings, MODEL_ENV, resolveEvolveModel } from "./evolve-models.ts";
+import { describeEvolveModel, type EvolveModel, type EvolveSettings, loadEvolveSettings, resolveEvolveModel } from "./evolve-models.ts";
+import { MODEL_ENV } from "./models.ts";
 import { listInboxItems } from "./evolve-inbox.ts";
 import { createDriver, type MockWorkerHandler } from "./factory/drivers/index.ts";
 import { evaluateIncidentRecurrence, readIncidents } from "./factory/incidents.ts";

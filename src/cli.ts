@@ -105,8 +105,9 @@ import {
 } from "./loader.ts";
 import { findFlagProblems, SWITCHES } from "./cli-flags.ts";
 import { finishFix } from "./fix-finish.ts";
-import { listOpenFixes, startFix } from "./fix.ts";
-import { type ModelFlag, parseModelFlag } from "./models.ts";
+import { listOpenFixes, openNotes, startFix } from "./fix.ts";
+import { configuredRoleDrivers, findModelProblems, lookUpLatest, type ModelRunOptions, parseRoleFlag } from "./models.ts";
+import { describeModels, formatModels } from "./models-report.ts";
 import {
   BUNDLED_MCP_SERVERS,
   type BundledMcpServer,
@@ -118,6 +119,7 @@ import {
 } from "./framework.ts";
 import { holdBackUserFiles } from "./factory/user-changes.ts";
 import { BACKUP_DIR } from "./managed-files.ts";
+import { runObserve } from "./observe.ts";
 import { sliceSpecForTask } from "./spec-slicer.ts";
 import type {
   AutonomyRung,
@@ -132,6 +134,7 @@ import type {
   VcsProviderId,
   VcsTransport,
   SddConfig,
+  LoadedProject,
 } from "./types.ts";
 import { checkUpstreamIntegrity, discoverUpstream, syncUpstream } from "./upstream.ts";
 
@@ -228,10 +231,12 @@ Usage:
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
   bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--model <driver>=<model>,...] [--effort <level> | <driver>=<level>,...] [--timeout <seconds>] [--from <IMP-ID | run id>] [--apply] | models | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live --max-usd <N>] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-ID | run id> | apply <IMP-ID> [--continue] [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-ID> --reason "<why>"] [--root <dir>]
+  bun src/cli.ts observe [scan [--path <file or folder>] | show <id> [--path <file or folder>] | label <id> <new|known|false> | stats]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
   bun src/cli.ts fix "<what to fix>" [file ...] [--id DATA-42] [--driver <id>] [--model <m>] [--base <branch>] [--no-run] [--yes] [--root <dir>]
   bun src/cli.ts fix [--id <id> | --approve <id> | --done [file ...]] [--root <dir>]
-  bun src/cli.ts estimate [--model <m>] [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--root <dir>]
+  bun src/cli.ts models [--model <m>] [--effort <e>] [--preset <demo|prod>] [--driver <id>] [--refresh] [--json] [--root <dir>]
+  bun src/cli.ts estimate [--model <m>] [--effort <e>] [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--root <dir>]
   bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
   bun src/cli.ts status [--initiative <id>] [--dag [path]] [--root <dir>]
   bun src/cli.ts docs [--out <path>] [--initiative <id>] [--root <dir>]
@@ -341,8 +346,11 @@ function readLoopFlags(flags: Record<string, string | boolean>) {
 }
 
 function printFixReady(rootDir: string, fixName: string, res: Awaited<ReturnType<typeof runFactory>>): void {
-  const reason = loadProject(rootDir, { initiativeId: normalizeInitiativeId(fixName) }).context.initiative.needs_person;
+  const { context } = loadProject(rootDir, { initiativeId: normalizeInitiativeId(fixName) });
+  const reason = context.initiative.needs_person;
   if (reason) console.log(`\nLook closely: this is ${reason}.`);
+  const notes = openNotes(context);
+  if (notes.length > 0) console.log(`\nReviewers also noticed (does not block the fix):\n${notes.map((note) => `- ${note}`).join("\n")}`);
   const pr = res.pullRequest;
   const onServer = /^https?:/.test(pr?.url ?? "");
   if (pr) console.log(`\nReady${onServer ? "" : " on branch"} ${onServer ? pr.url : `'${pr.branch}'${pr.url ? ` (${pr.url})` : ""}`}. See it here: git diff ${pr.base_branch}...${pr.branch}`);
@@ -384,22 +392,8 @@ async function runFactoryCommand(
   const autoApprove = Boolean(flags.yes || flags["auto-approve"] || process.env.SDD_AUTO_APPROVE === "1");
   const dryRun = Boolean(flags["dry-run"]);
 
-  const roleDrivers: Record<string, FactoryDriverId> = {};
-  if (typeof flags["reviewer-driver"] === "string") {
-    const revDrv = flags["reviewer-driver"] as FactoryDriverId;
-    roleDrivers.stage_reviewer = revDrv;
-    roleDrivers.reviewer_standards = revDrv;
-    roleDrivers.reviewer_spec = revDrv;
-  }
-  if (typeof flags["answerer-driver"] === "string") {
-    roleDrivers.answerer = flags["answerer-driver"] as FactoryDriverId;
-  }
-  if (typeof flags["implementer-driver"] === "string") {
-    roleDrivers.implementer = flags["implementer-driver"] as FactoryDriverId;
-  }
-  if (typeof flags["verifier-driver"] === "string") {
-    roleDrivers.verifier = flags["verifier-driver"] as FactoryDriverId;
-  }
+  const modelRun = readModelFlags(flags);
+  const { roleDrivers } = modelRun;
   const effectiveQaMode =
     qaModeFlag ?? (typeof flags["answerer-driver"] === "string" ? "agent-then-human" : undefined);
 
@@ -445,7 +439,6 @@ async function runFactoryCommand(
     console.error(`Invalid --max-tokens '${String(rawMaxTokensFlag)}'. Expected integer >= 100.`);
     process.exit(1);
   }
-  const model: ModelFlag | undefined = typeof flags.model === "string" ? parseModelFlag(flags.model) : undefined;
   const rungFlag =
     typeof flags.rung === "string"
       ? (flags.rung as AutonomyRung)
@@ -481,11 +474,8 @@ async function runFactoryCommand(
     }
   }
 
-  const confirmed = await confirmPreFlightCost(rootDir, initiativeId, driverId, {
-    autoApprove,
-    dryRun,
-    run: { preset: presetFlag, model, roleDrivers },
-  });
+  if (!dryRun) await settleModels(project, driverId, modelRun);
+  const confirmed = await confirmPreFlightCost(rootDir, initiativeId, driverId, { autoApprove, dryRun, run: modelRun });
   if (!confirmed) {
     onDecline?.();
     process.exit(1);
@@ -546,7 +536,8 @@ async function runFactoryCommand(
     vcsProvider: vcsProviderFlag,
     vcsTransport: vcsTransportFlag,
     preset: presetFlag,
-    model,
+    model: modelRun.model,
+    effort: modelRun.effort,
     baseBranch: typeof flags.base === "string" ? flags.base : undefined,
     autonomyRung: rungFlag,
     ifChanged: ifChangedFlag,
@@ -578,7 +569,7 @@ async function runFactoryCommand(
   for (const entry of res.timeline) {
     const taskPart = entry.taskId ? ` [${entry.taskId}]` : "";
     const wtPart = entry.worktree ? ` (wt:${entry.worktree})` : "";
-    console.log(`  [${entry.verdict}] step ${entry.step} ${entry.action}${taskPart}${wtPart} (${entry.role}/${entry.model}): ${entry.summary}`);
+    console.log(`  [${entry.verdict}] step ${entry.step} ${entry.action}${taskPart}${wtPart} (${entry.role}/${entry.usage?.model ?? entry.model}): ${entry.summary}`);
   }
   if (res.status === "PAUSED_FOR_ANSWERS" && res.openQuestions) {
     const initFlag = initiativeId ? ` --initiative ${initiativeId}` : "";
@@ -726,6 +717,34 @@ function requireOwnBranch(rootDir: string, flags: Record<string, string | boolea
   }
 }
 
+/** `--preset`, `--model`, `--effort` and the driver flags of single roles. */
+function readModelFlags(flags: Record<string, string | boolean>): ModelRunOptions & { roleDrivers: Record<string, FactoryDriverId> } {
+  const value = (name: string) => (typeof flags[name] === "string" ? (flags[name] as string) : undefined);
+  const preset = value("preset");
+  if (preset && !["demo", "prod"].includes(preset)) throw new Error(`Invalid --preset '${preset}'. Expected: demo | prod`);
+  const model = value("model");
+  const effort = value("effort");
+  const roleDrivers: Record<string, FactoryDriverId> = {};
+  const flagRoles = { reviewer: ["stage_reviewer", "reviewer_standards", "reviewer_spec"], answerer: ["answerer"], implementer: ["implementer"], verifier: ["verifier"] };
+  for (const [name, roles] of Object.entries(flagRoles)) {
+    const driver = value(`${name}-driver`) as FactoryDriverId | undefined;
+    if (driver) for (const role of roles) roleDrivers[role] = driver;
+  }
+  return {
+    preset: preset as FactoryPresetId | undefined,
+    model: model ? parseRoleFlag("--model", model) : undefined,
+    effort: effort ? parseRoleFlag("--effort", effort) : undefined,
+    roleDrivers,
+  };
+}
+
+/** Stops on mistakes in the model settings, and finds out what `latest:<family>` stands for today. */
+async function settleModels(project: LoadedProject, driverId: FactoryDriverId, run: ReturnType<typeof readModelFlags>): Promise<void> {
+  const problems = findModelProblems(project, driverId, run);
+  if (problems.length > 0) throw new Error(`The model settings need fixing first:\n${problems.map((p) => `  - ${p}`).join("\n")}`);
+  for (const warning of await lookUpLatest(project, driverId, run)) console.error(warning);
+}
+
 /** The initiative someone is working on without naming it: the one a Factory agent was started for, or whose branch is checked out. */
 function currentInitiative(rootDir: string): string | undefined {
   const prefix = readYamlFile<SddConfig>(path.join(rootDir, ".sdd/config.yaml")).factory?.vcs?.branch_prefix ?? "sdd/";
@@ -753,6 +772,11 @@ async function main() {
   }
   if (command === "mcp") {
     process.exit(await runBundledMcpServer(process.argv.slice(3)));
+  }
+  // Works in any repository, so before a project is looked for
+  if (command === "observe" && !flags.help && !flags.h) {
+    console.log(runObserve(positionals.slice(1), { cwd: process.cwd(), path: typeof flags.path === "string" ? flags.path : undefined }));
+    return;
   }
   putSddOnPath();
   const rawCwd = process.cwd();
@@ -974,20 +998,29 @@ async function main() {
     return;
   }
 
+  if (command === "models") {
+    const project = loadProject(rootDir, { initiativeId });
+    const driverId = typeof flags.driver === "string" ? (flags.driver as FactoryDriverId) : (project.config.factory?.driver ?? "claude-cli");
+    const run = readModelFlags(flags);
+    // With mistakes in the settings there is nothing to look up yet
+    if (findModelProblems(project, driverId, run).length === 0) {
+      for (const warning of await lookUpLatest(project, driverId, run, { refresh: Boolean(flags.refresh) })) console.error(warning);
+    }
+    const report = describeModels(project, driverId, run);
+    console.log(flags.json ? JSON.stringify(report, null, 2) : formatModels(report));
+    if (report.problems.length > 0) process.exit(1);
+    return;
+  }
+
   if (command === "estimate") {
     const project = loadProject(rootDir, { initiativeId });
     const driverId =
       typeof flags.driver === "string"
         ? (flags.driver as FactoryDriverId)
         : (project.config.factory?.driver ?? "claude-cli");
-    const presetFlag =
-      typeof flags.preset === "string" ? (flags.preset as FactoryPresetId) : undefined;
-    if (presetFlag && !["demo", "prod"].includes(presetFlag)) {
-      console.error(`Invalid --preset '${presetFlag}'. Expected: demo | prod`);
-      process.exit(1);
-    }
-    const model = typeof flags.model === "string" ? parseModelFlag(flags.model) : undefined;
-    const est = estimateRemainingRunCost(project, driverId, { preset: presetFlag, model });
+    const run = readModelFlags(flags);
+    await settleModels(project, driverId, run);
+    const est = estimateRemainingRunCost(project, driverId, run);
     console.log(formatCostEstimateSummary(est, project.config.project.id));
     return;
   }
@@ -1003,11 +1036,11 @@ async function main() {
         qaMode: qaModeFlag,
         autonomous: autonomousFlag,
       });
-      const roleDriversCfg = project.config.factory?.role_drivers;
+      const roleDriversCfg = configuredRoleDrivers(project.config);
       console.log(`Initiative   : ${project.context.initiative.id} (${project.contextPath})`);
       console.log(`Factory Mode : ${stack.factory} (driver: ${project.config.factory?.driver ?? "mock"})`);
       console.log(
-        `Loop Controls: autonomous=${autonomousFlag ?? project.config.factory?.autonomous ?? false}, review_every_phase=${reviewPhasesFlag ?? project.config.factory?.review_every_phase ?? false}, qa_mode=${qaModeFlag ?? project.config.factory?.qa_mode ?? "direct"}${roleDriversCfg ? `, role_drivers=${JSON.stringify(roleDriversCfg)}` : ""}`,
+        `Loop Controls: autonomous=${autonomousFlag ?? project.config.factory?.autonomous ?? false}, review_every_phase=${reviewPhasesFlag ?? project.config.factory?.review_every_phase ?? false}, qa_mode=${qaModeFlag ?? project.config.factory?.qa_mode ?? "direct"}${Object.keys(roleDriversCfg).length > 0 ? `, role_drivers=${JSON.stringify(roleDriversCfg)}` : ""}`,
       );
       console.log(`Parallelism  : max_parallel_workers=${project.config.factory?.max_parallel_workers ?? 3}, worktrees=${project.config.factory?.worktree_isolation ?? true}, max_fix_cycles=${project.config.factory?.max_fix_cycles ?? 3}`);
       console.log(`Next Action  : ${JSON.stringify(next)}`);

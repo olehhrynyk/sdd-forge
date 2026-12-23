@@ -214,6 +214,43 @@ export function fixDiff(rootDir: string, context: SddContext): string {
     : diff;
 }
 
+/** What reviewers of a small fix have seen and blocked so far in this run. */
+export interface FixReview {
+  /** The change as they saw it last. */
+  diff: string;
+  findings: Array<{ id?: string; axis?: string; description?: string; evidence?: string }>;
+}
+
+/** Without these, a strict model blocks a correct fix for any input the code happens to accept. */
+const FIX_REVIEW_TERMS =
+  "An input counts when the request, the code, its comments or its tests show that it occurs, even if nobody named that exact value; one that the code merely happens to accept is a warning. Something is broken when a result that was right is now wrong, not when a result changes because the same fault is settled there too. A missing test for one more case is a warning.";
+
+/**
+ * What reviewers of a small fix are asked, and what they get to see. The first review looks at everything. After a repair
+ * only the earlier findings and the repair can block: a strict model finds one more unusual input every time, and the run
+ * would never end.
+ */
+export function fixReviewTask(files: string[], diff: string, previous: FixReview | null): { objective: string; shown: Array<{ label: string; content: string }> } {
+  const change = { label: "The change under review", content: diff };
+  const scope = `Judge the change shown below (${files.join(", ")}) and the code it touches, not the rest of the repository.`;
+  if (!previous) {
+    const objective = `This is a small fix. ${scope} Block it if it does not settle REQ-01, breaks something, has no test that fails without it although one is possible, or changes more than it had to. The request may give only one example: work out which other inputs take the same path through the changed code, edge values included, and check those too. ${FIX_REVIEW_TERMS} Name everything you find now: a repeat review only checks the repair.`;
+    return { objective, shown: [change] };
+  }
+  const findings = previous.findings.map((f) => `- [${f.id}/${f.axis}] ${f.description}${f.evidence ? ` (${f.evidence})` : ""}`);
+  return {
+    objective: `This is a repeat review of a small fix, after a repair. ${scope} You also see the change as it was before the repair, and the earlier findings. Only two things can block it now: (1) an earlier finding is not settled, for the inputs it names or for others that fail for the same reason; (2) the repair itself broke something. ${FIX_REVIEW_TERMS} Everything else you notice is a warning, also when it concerns REQ-01: it was there before the repair, and the person who approves the fix gets to see it.`,
+    shown: [change, { label: "The change as it was before the repair", content: previous.diff }, { label: "Earlier findings", content: findings.join("\n") }],
+  };
+}
+
+/** What reviewers noticed without blocking the fix, for the person who approves it. Several of them may say the same. */
+export function openNotes(context: SddContext): string[] {
+  const oneLine = (text: unknown) => String(text ?? "").replace(/\s+/g, " ").trim();
+  const notes = (context.issues ?? []).filter((i) => i.status === "open" && i.severity !== "blocking");
+  return [...new Set(notes.map((i) => `${oneLine(i.description)}${i.evidence ? ` (${oneLine(i.evidence)})` : ""}`))];
+}
+
 /** Text of a file before this fix or this branch, or null when it did not exist or nobody can tell. */
 export function contentBeforeChange(rootDir: string, context: SddContext, file: string): string | null {
   const base = isFix(context) ? context.initiative.base_commit : branchPoint(rootDir, context.pull_request?.base_branch);

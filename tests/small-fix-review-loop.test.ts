@@ -38,6 +38,64 @@ describe("When reviewers or agents do not agree", () => {
     expect(loadProject(dir, { initiativeId: id }).context.tasks[0].output_paths).toEqual(["src/round.ts", "src/total.ts", "tests/total.test.ts"]);
   }, 30_000);
 
+  test("reviewers judge everything once, and after a repair only their earlier findings and the repair", async () => {
+    const dir = makeRepo();
+    const { id } = startFix(dir, { what: "Totals drop half a cent" });
+    let round = 0;
+    const { result, briefs } = await run(
+      dir,
+      id,
+      (cwd, brief) => (brief.stage === "fix_cycle" ? write(cwd, `src/round-${++round}.ts`, "export {};\n") : goodFix(cwd)),
+      {
+        review: (brief) =>
+          brief.role === "reviewer_spec" && round < 2
+            ? { ok: false, issues: [{ id: "R-1", axis: "spec", severity: "blocking", description: `Finding of round ${round}`, evidence: "src/total.ts:2", status: "open" }] }
+            : {},
+      },
+    );
+    expect(result.status).toBe("PAUSED_AT_GATE");
+    for (const role of ["reviewer_standards", "reviewer_spec"]) {
+      const [first, second, third] = briefs.filter((b) => b.role === role);
+      expect(first.objective).toContain("work out which other inputs take the same path");
+      expect(first.inlineContext).toHaveLength(1);
+      for (const review of [first, second, third]) expect(review.objective).toContain("one that the code merely happens to accept is a warning");
+      for (const again of [second, third]) {
+        expect(again.objective).toContain("Only two things can block it now");
+        expect(again.objective).not.toContain("work out which other inputs take the same path");
+      }
+      expect(second.inlineContext![2].content).toBe("- [R-1/spec] Finding of round 0 (src/total.ts:2)");
+      expect(third.inlineContext![2].content).toBe("- [R-1/spec] Finding of round 0 (src/total.ts:2)\n- [R-1/spec] Finding of round 1 (src/total.ts:2)");
+      // What the repair did is the difference between these two
+      const [now, before] = third.inlineContext!.map((c) => c.content);
+      expect([now.includes("src/round-2.ts"), before.includes("src/round-2.ts"), before.includes("src/round-1.ts")]).toEqual([true, false, true]);
+    }
+  }, 30_000);
+
+  test("a repair that no reviewer asked for does not shorten the first review", async () => {
+    const dir = makeRepo();
+    const { id } = startFix(dir, { what: "Totals drop half a cent" });
+    const { result, briefs } = await run(dir, id, (cwd, brief) => {
+      if (brief.stage !== "fix_cycle") write(cwd, "tests/total.test.ts", read(cwd, "tests/total.test.ts").replace("toBe(3)", "toBe(4)"));
+      else {
+        write(cwd, "tests/total.test.ts", read(cwd, "tests/total.test.ts").replace("toBe(4)", "toBe(3)"));
+        goodFix(cwd);
+      }
+    });
+    expect(result).toMatchObject({ status: "PAUSED_AT_GATE", fixCyclesUsed: 1 }); // The tests failed first
+    const reviews = briefs.filter((b) => b.role.startsWith("reviewer"));
+    expect(reviews).toHaveLength(2);
+    for (const review of reviews) expect(review.objective).toContain("work out which other inputs take the same path");
+  }, 30_000);
+
+  test("what reviewers noticed without blocking the fix is shown to the person who approves it", async () => {
+    const dir = makeRepo();
+    const { id } = startFix(dir, { what: "Totals drop half a cent" });
+    const note = { id: "R-2", axis: "spec" as const, severity: "warning" as const, description: "A price of '1e-2' was already\nread wrong before", evidence: "src/total.ts:2", status: "open" as const };
+    await run(dir, id, goodFix, { review: () => ({ issues: [note] }) }); // Both reviewers say the same
+    const again = Bun.spawnSync([process.execPath, path.join(REPO_ROOT, "src/cli.ts"), "fix", "--id", id, "--driver", "mock", "--yes"], { cwd: dir, env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    expect(again.stdout.toString()).toContain("Reviewers also noticed (does not block the fix):\n- A price of '1e-2' was already read wrong before (src/total.ts:2)\n\n");
+  }, 30_000);
+
   test("after a merge conflict the fix stays open, and approving it again works once the conflict is gone", async () => {
     const dir = makeRepo();
     const { id } = startFix(dir, { what: "Totals drop half a cent" });

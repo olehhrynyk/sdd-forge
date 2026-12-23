@@ -1,4 +1,5 @@
 import { toInstalledCommands } from "../framework.ts";
+import { configuredRoleDriver } from "../models.ts";
 import type { EmittedFile, FactoryRunnerId, LoadedProject } from "../types.ts";
 
 function slugifyId(raw: string): string {
@@ -30,9 +31,9 @@ function emitKestraFlow(project: LoadedProject): EmittedFile {
     rawDriver === "antigravity-cli"
       ? rawDriver
       : "openhands";
-  const reviewerDriver = project.config.factory?.role_drivers?.stage_reviewer ?? "openhands";
-  const answererDriver = project.config.factory?.role_drivers?.answerer ?? "openhands";
-  const verifierDriver = project.config.factory?.role_drivers?.verifier ?? "openhands";
+  const reviewerDriver = configuredRoleDriver(project.config, "stage_reviewer") ?? "openhands";
+  const answererDriver = configuredRoleDriver(project.config, "answerer") ?? "openhands";
+  const verifierDriver = configuredRoleDriver(project.config, "verifier") ?? "openhands";
   const defaultPreset = project.config.factory?.preset ?? "prod";
   const maxFixCycles = project.config.factory?.max_fix_cycles ?? 3;
   const maxWallMinutes = project.config.factory?.budgets?.max_wall_minutes ?? 45;
