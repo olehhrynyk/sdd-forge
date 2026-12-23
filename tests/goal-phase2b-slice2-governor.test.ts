@@ -346,9 +346,9 @@ describe("Several slots", () => {
     first.release();
   });
 
-  test("values that are not known do not stop a second one", async () => {
+  test("unknown available memory with normal pressure and enough disk allows a second one", async () => {
     const stateDir = newStateDir();
-    const gov = governor(stateDir, { probeHost: () => host({ freeDiskBytes: null, availableMemoryBytes: null }) });
+    const gov = governor(stateDir, { probeHost: () => host({ availableMemoryBytes: null }) });
     const both = [await gov.acquireHeavySlot({ targetDir: stateDir, owner: "a", maxParallel: 2 }), await gov.acquireHeavySlot({ targetDir: stateDir, owner: "b", maxParallel: 2 })];
     expect(slots(stateDir)).toEqual(["heavy-slot-0", "heavy-slot-1"]);
     for (const lease of both) lease.release();

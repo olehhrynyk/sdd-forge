@@ -180,8 +180,7 @@ export function topologicalSortGroups(groups: GoalGroupSpec[]): GoalGroupSpec[] 
   return sorted;
 }
 
-const MANIFESTS = new Set(["package.json", "pyproject.toml", "cargo.toml", "go.mod", "gemfile", "pipfile", "setup.py"]);
-const REQUIREMENTS_RE = /(?:^|\/)(?:requirements[^/]*|requirements\/.+)\.txt$/;
+const PROTECTED_NAMES = ["package.json", "pyproject.toml", "cargo.toml", "go.mod", "gemfile", "pipfile", "setup.py", "requirements*.txt", ...LOCKFILES.keys()];
 
 /**
  * An output path in the one spelling that is compared: macOS and Windows take `src/A.ts` and `src/a.ts`, and both Unicode
@@ -190,11 +189,37 @@ const REQUIREMENTS_RE = /(?:^|\/)(?:requirements[^/]*|requirements\/.+)\.txt$/;
 function comparablePattern(raw: string): string {
   const slashed = raw.trim().replaceAll("\\", "/");
   const parts = slashed.split("/").filter((part) => part !== "" && part !== ".");
-  return slashed.startsWith("/") || parts.includes("..") ? "" : parts.join("/").normalize("NFC").toLowerCase();
+  if (slashed.startsWith("/") || parts.includes("..")) return "";
+  // Uppercasing first folds long s and expands sharp s. NFC also maps the Kelvin sign to K.
+  return parts.join("/").normalize("NFC").toUpperCase().toLowerCase().replaceAll("ß", "ss").replaceAll("ς", "σ").normalize("NFC");
 }
 
 /** The part before the first wildcard. */
 const beforeWildcard = (pattern: string): string => pattern.split(/[*?]/, 1)[0];
+
+/**
+ * Can the segment name a protected file? Each row tracks the matching prefixes of the protected name.
+ * Either side may have a star (as in requirements*.txt). Allow '?' to be empty too, so package?.json
+ * stays on the safe side. Bounded by the length of the protected name even for many wildcards.
+ */
+function wildcardSegmentMatches(segment: string, protectedName: string): boolean {
+  if (!/[*?]/.test(segment) && !protectedName.includes("*")) return segment === protectedName;
+  const matches = Array<boolean>(protectedName.length + 1).fill(false);
+  matches[0] = true;
+  for (let j = 1; j <= protectedName.length; j++) matches[j] = matches[j - 1] && protectedName[j - 1] === "*";
+  for (const ch of segment) {
+    let diagonal = matches[0];
+    matches[0] = matches[0] && (ch === "*" || ch === "?");
+    for (let j = 1; j <= protectedName.length; j++) {
+      const above = matches[j];
+      const target = protectedName[j - 1];
+      if (ch === "*" || target === "*") matches[j] = above || matches[j - 1];
+      else matches[j] = ch === "?" ? diagonal || above : diagonal && ch === target;
+      diagonal = above;
+    }
+  }
+  return matches[protectedName.length];
+}
 
 /**
  * True for an output path that can clash with any other: one that can be anywhere or that nobody can compare, the records
@@ -202,17 +227,14 @@ const beforeWildcard = (pattern: string): string => pattern.split(/[*?]/, 1)[0];
  */
 export function isParallelUnsafePattern(pattern: string): boolean {
   const p = comparablePattern(pattern);
-  const start = beforeWildcard(p);
-  const name = p.slice(p.lastIndexOf("/") + 1);
-  return (
-    start === "" ||
-    /[{}[\]!]/.test(p) ||
-    /(?:^|\/)\.sdd(?:\/|$)/.test(p) ||
-    (start !== p && ".sdd/".startsWith(start)) || // `.s*` can be `.sdd` too
-    MANIFESTS.has(name) ||
-    LOCKFILES.has(name) ||
-    REQUIREMENTS_RE.test(p)
-  );
+  if (beforeWildcard(p) === "" || /[{}[\]!]/.test(p)) return true;
+  const parts = p.split("/");
+  const name = parts.pop()!;
+  if (parts.some((part) => wildcardSegmentMatches(part, ".sdd"))) return true;
+  if (parts.some((part) => wildcardSegmentMatches(part, "requirements")) && wildcardSegmentMatches(name, "*.txt")) return true;
+  // A trailing directory scope (src/** or .github/*) is compared by its directory prefix.
+  if (name === "*" || name === "**") return false;
+  return wildcardSegmentMatches(name, ".sdd") || PROTECTED_NAMES.some((target) => wildcardSegmentMatches(name, target));
 }
 
 /** False only when it is certain that no file matches both lists. A list without entries can be anything. */
@@ -242,13 +264,20 @@ export function isGroupParallelEligible(group: GoalGroupSpec): boolean {
 
 /**
  * What a group reads of the groups before it. Null when that is unknown. As in `computeArtifactDigestAtCommit`, a `ref` is a
- * path or else a name for everything its group made. It counts as a path alone only where its group writes there.
+ * path at the batch base or else a name for everything its group made.
  */
-function readPathsOf(group: GoalGroupSpec, allGroups: GoalGroupSpec[]): string[] | null {
+function readPathsOf(group: GoalGroupSpec, allGroups: GoalGroupSpec[], refExistsAtBase?: (ref: string) => boolean): string[] | null {
   const reads: string[] = [];
   for (const { from, reason, ref } of group.depends_on ?? []) {
     if (reason !== "artifact") continue;
     const made = allGroups.find((g) => g.id === from)?.output_paths ?? [];
+    if (refExistsAtBase) {
+      if (refExistsAtBase(ref)) reads.push(ref);
+      else if (made.length === 0) return null;
+      else reads.push(...made);
+      continue;
+    }
+    // Callers without a base tree retain the plan-only estimate.
     const looksLikePath = /[./]/.test(ref) && !/\s/.test(ref);
     if (!looksLikePath && made.length === 0) return null;
     const isPath = looksLikePath && (made.length === 0 || made.some((p) => !isParallelUnsafePattern(p) && outputPathsMayOverlap([ref], [p])));
@@ -265,7 +294,7 @@ export function nextBatch(
   sorted: GoalGroupSpec[],
   integrated: ReadonlySet<string>,
   maxParallel: number,
-  opts: { allGroups?: GoalGroupSpec[]; repairGroupIds?: ReadonlySet<string> } = {},
+  opts: { allGroups?: GoalGroupSpec[]; repairGroupIds?: ReadonlySet<string>; refExistsAtBase?: (ref: string) => boolean } = {},
 ): GoalGroupSpec[] {
   const [first, ...rest] = sorted.filter((g) => !integrated.has(g.id));
   if (!first) return [];
@@ -274,8 +303,14 @@ export function nextBatch(
   if (!eligible(first)) return batch;
 
   const allGroups = opts.allGroups ?? sorted;
+  // Resolving a ref can invoke git. Resolve each reader once for this batch base.
+  const readsByGroup = new Map<GoalGroupSpec, string[] | null>();
   const mayChangeWhatIsRead = (writer: GoalGroupSpec, reader: GoalGroupSpec): boolean => {
-    const reads = readPathsOf(reader, allGroups);
+    let reads = readsByGroup.get(reader);
+    if (reads === undefined) {
+      reads = readPathsOf(reader, allGroups, opts.refExistsAtBase);
+      readsByGroup.set(reader, reads);
+    }
     return reads === null || (reads.length > 0 && outputPathsMayOverlap(writer.output_paths ?? [], reads));
   };
   const clash = (a: GoalGroupSpec, b: GoalGroupSpec): boolean =>
