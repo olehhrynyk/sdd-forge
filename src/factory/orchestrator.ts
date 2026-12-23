@@ -51,7 +51,7 @@ import { withoutLocalPaths } from "./local-paths.ts";
 import { getFactoryPreset } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
 import { recordIncident, recordRunProblems } from "./incidents.ts";
-import { agentProblem, knownStage, needsChange, notInstalled, type ProblemCode, scopeProblem, type Stage } from "./problems.ts";
+import { agentProblem, knownStage, notInstalled, type ProblemCode, scopeProblem, type Stage } from "./problems.ts";
 import {
   appendFactoryRunLog,
   archiveResolvedIssues,
@@ -63,20 +63,18 @@ import {
   computeStageArtifactSha,
   computeTaskSpecSliceSha,
   computeWorkingTreeDiffSha,
-  computeWorkspaceChangeFingerprint,
   detectFrozenFenceViolations,
   evaluateDoubtDrivenTriggers,
   evaluateRunBudget,
   extractTargetAndPreservedScope,
   filterEvidenceOnlyDoubtIssues,
-  forgetRunFingerprint,
   isSandboxNetworkError,
   listChangedFilesAgainstBase,
   makeActionId,
   reconcileFactoryStateOnStartup,
+  rememberRun,
   resolveEffectiveAutonomyRung,
   resolveEffectiveTokenBudgetLimit,
-  saveRunFingerprint,
   skipUnchangedRun,
 } from "./reliability.ts";
 import {
@@ -102,12 +100,12 @@ import {
   cleanupTaskWorktree,
   createTaskWorktree,
   currentBranch,
-  initiativeBranch,
   isGitRepoWithCommit,
   mergeTaskWorktree,
   prepareWorktree,
   projectOnBranch,
   releaseInitiativeWorktree,
+  slugifyBranchPart,
   syncInitiativeStateToRoot,
   type InitiativeWorktree,
 } from "./worktree.ts";
@@ -307,7 +305,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   // A run that opens a branch would switch the folder it runs in, under everyone else who works there
   const provider = options.vcsAdapter?.id ?? options.vcsProvider ?? preProj?.config.factory?.vcs?.provider ?? "disabled";
   const opensBranch = provider !== "disabled" && (options.autonomyRung ?? preProj?.config.factory?.autonomy_rung) !== "investigate";
-  const ownBranch = initiativeBranch(preProj?.config, preProj?.context.initiative.id ?? "");
+  const ownBranch = `${preProj?.config.factory?.vcs?.branch_prefix ?? "sdd/"}${slugifyBranchPart(preProj?.context.initiative.id ?? "")}`;
   const wantInitWorktree =
     !options.dryRun &&
     (Boolean(options.initiativeId) || (opensBranch && currentBranch(callerRoot) !== ownBranch)) &&
@@ -466,10 +464,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
         note,
       });
       recordRunProblems(rootDir, { initiativeId: initId, result, classify: classifyFailureLayer });
-      // What `--if-changed` compares with. A stop that can pass by itself leaves none, so the next run tries again
-      if (result.status === "DONE" || result.status === "PAUSED_AT_GATE" || needsChange(result.problem)) {
-        saveRunFingerprint(rootDir, computeWorkspaceChangeFingerprint(rootDir, loadProject(rootDir, loadOpts)), options.initiativeId);
-      } else forgetRunFingerprint(rootDir, options.initiativeId);
+      rememberRun(rootDir, loadProject(rootDir, loadOpts), result, options.initiativeId);
     } catch {
       // Never fail a completed Factory run because of auxiliary run-log I/O
     }

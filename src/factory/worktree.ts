@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runCommand } from "../run-command.ts";
+import type { SddConfig } from "../types.ts";
 import {
   acquireConcurrencySlot,
   atomicWriteFileSync,
@@ -12,7 +13,6 @@ import {
   type ConcurrencySlotHandle,
 } from "./concurrency.ts";
 import { runToolCapability } from "../tools-runner.ts";
-import type { SddConfig } from "../types.ts";
 import { listUncommittedFactoryFiles, stashFactoryChanges, unstageHeldFiles } from "./user-changes.ts";
 
 export interface TaskWorktree {

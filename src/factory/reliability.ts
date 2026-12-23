@@ -11,7 +11,8 @@ import type { AutonomyRung, LoadedProject, SddContext, SddTask } from "../types.
 import { lockedAppendLineSync, resolveRepoStateDir } from "./concurrency.ts";
 import { evaluateIncidentRecurrence, readIncidents, type IncidentCluster } from "./incidents.ts";
 import { evaluateTrustCalibration } from "./trust-ledger.ts";
-import type { FactoryTimelineEntry } from "./types.ts";
+import { needsChange } from "./problems.ts";
+import type { FactoryRunResult, FactoryTimelineEntry } from "./types.ts";
 import { commandHint } from "../framework.ts";
 import { listHeldUserFiles } from "./user-changes.ts";
 import { initiativeBranch, isFactoryRecord, projectOnBranch, SETTING_PATHS } from "./worktree.ts";
@@ -2094,9 +2095,11 @@ export function saveRunFingerprint(rootDir: string, sha: string, initiativeId?: 
   return fingerprintPath;
 }
 
-/** After this, `--if-changed` runs again whether something changed or not. */
-export function forgetRunFingerprint(rootDir: string, initiativeId?: string): void {
-  fs.rmSync(path.join(rootDir, getRunFingerprintRelPath(initiativeId)), { force: true });
+/** Keeps what the next `--if-changed` compares with. A stop that can pass by itself leaves nothing, so the next run tries again. */
+export function rememberRun(rootDir: string, project: LoadedProject, result: Pick<FactoryRunResult, "status" | "problem">, initiativeId?: string): void {
+  if (result.status === "DONE" || result.status === "PAUSED_AT_GATE" || needsChange(result.problem)) {
+    saveRunFingerprint(rootDir, computeWorkspaceChangeFingerprint(rootDir, project), initiativeId);
+  } else fs.rmSync(path.join(rootDir, getRunFingerprintRelPath(initiativeId)), { force: true });
 }
 
 export interface RunBudgetEvaluation {
