@@ -90,10 +90,19 @@ export function pricingOf(project: LoadedProject): ProjectPricing {
   );
 }
 
-/** Applies `model_policy.pricing` to every cost that the caller, and what it starts, computes from here on. */
+/**
+ * Runs `fn` with `project.config.model_policy.pricing` scoped to its async call tree via
+ * `AsyncLocalStorage.run()` (avoids `enterWith()` which triggers a Bun 1.3.14 JSC segfault).
+ */
+export function withProjectPricing<T>(project: LoadedProject, fn: () => T): T {
+  const pricing = pricingOf(project);
+  latestPricing = pricing;
+  return pricingOfThisRun.run(pricing, fn);
+}
+
+/** Applies `model_policy.pricing` as the fallback pricing for callers not wrapped in `withProjectPricing`. */
 export function applyProjectPricing(project: LoadedProject): void {
   latestPricing = pricingOf(project);
-  pricingOfThisRun.enterWith(latestPricing);
 }
 
 const currentPricing = (): ProjectPricing => pricingOfThisRun.getStore() ?? latestPricing;

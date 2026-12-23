@@ -1,4 +1,4 @@
-import { applyProjectPricing, normalizeUsage, sumTokenUsages } from "./usage.ts";
+import { normalizeUsage, sumTokenUsages, withProjectPricing } from "./usage.ts";
 import type { TokenUsage } from "../factory/types.ts";
 import type { LoadedProject } from "../types.ts";
 import { estimateRemainingCost } from "./estimate.ts";
@@ -96,7 +96,13 @@ export function buildProjectCostReport(
   project: LoadedProject,
   timelineEntries: Array<{ role: string; model: string; durationMs: number; usage?: TokenUsage }> = [],
 ): ProjectCostReport {
-  applyProjectPricing(project);
+  return withProjectPricing(project, () => buildProjectCostReportInner(project, timelineEntries));
+}
+
+function buildProjectCostReportInner(
+  project: LoadedProject,
+  timelineEntries: Array<{ role: string; model: string; durationMs: number; usage?: TokenUsage }> = [],
+): ProjectCostReport {
   const roles = new Map<string, RoleSpendRow>();
   const usages: TokenUsage[] = [];
   for (const entry of timelineEntries) {

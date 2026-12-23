@@ -9,7 +9,7 @@ import { loadProject } from "../src/loader.ts";
 import { readSpend, recordCall, type SpendRow, sumUsd } from "../src/spend/ledger.ts";
 import { SpendLimit, SpendLimitReached } from "../src/spend/limit.ts";
 import { kindOf, meterDriver, type SettledAttempt } from "../src/spend/meter.ts";
-import { applyProjectPricing, getModelPricing, lookupModelPricing, normalizeUsage, pricingOf } from "../src/spend/usage.ts";
+import { applyProjectPricing, getModelPricing, lookupModelPricing, normalizeUsage, pricingOf, withProjectPricing } from "../src/spend/usage.ts";
 import type { LoadedProject } from "../src/types.ts";
 import { createTempStarterRepo } from "./helpers/fixture.ts";
 
@@ -207,15 +207,15 @@ describe("Prices of several projects in one process", () => {
   const [cheap, dear] = [priced(1), priced(100)];
 
   test("runs side by side keep their own", async () => {
-    const run = async (project: LoadedProject, pauses: number[]) => {
-      applyProjectPricing(project);
-      const seen: number[] = [];
-      for (const ms of pauses) {
-        await Bun.sleep(ms);
-        seen.push(getModelPricing("acme-llm").inputPer1M, normalizeUsage("acme-llm", { inputTokens: 1_000_000 }).costUsd);
-      }
-      return seen;
-    };
+    const run = (project: LoadedProject, pauses: number[]) =>
+      withProjectPricing(project, async () => {
+        const seen: number[] = [];
+        for (const ms of pauses) {
+          await Bun.sleep(ms);
+          seen.push(getModelPricing("acme-llm").inputPer1M, normalizeUsage("acme-llm", { inputTokens: 1_000_000 }).costUsd);
+        }
+        return seen;
+      });
     const [a, b] = await Promise.all([run(cheap, [1, 10, 1]), run(dear, [5, 1, 10])]);
     expect(a).toEqual(Array(6).fill(1));
     expect(b).toEqual(Array(6).fill(100));

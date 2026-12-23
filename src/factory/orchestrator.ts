@@ -5,7 +5,7 @@ import { generateSolutionArchitectureDoc, syncAdrsFromContext } from "../archite
 import { buildCommentPolicyPromptNote, runCommentPolicyCheck } from "../comment-check.ts";
 import { compileProject } from "../compiler.ts";
 import { refreshContextGraph } from "../context-graph.ts";
-import { sumTokenUsages, applyProjectPricing } from "../cost-tracker.ts";
+import { sumTokenUsages, withProjectPricing } from "../cost-tracker.ts";
 import { runPostRunSelfImprove } from "../evolve.ts";
 import { FIX_LOCAL_FILES, type FixReview, fixDiff, fixReviewTask, isFix, measureFix, openNotes, recordFixChange } from "../fix.ts";
 import { evaluateStageGate, evaluateStaticReviewArtifacts, type GatekeeperStage, stageCheckRecord } from "../gatekeeper.ts";
@@ -464,18 +464,24 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
       }
     }
 
-    const run = setupProblem ? Promise.resolve(blockedBeforeStart(setupProblem)) : runFactoryCore({
-      ...options,
-      // Resolved in the person's checkout: inside the worktree, "the current branch" is the initiative's own
-      baseBranch: initWt?.isolated ? initWt.baseBranch : options.baseBranch,
-      rootDir: initWt?.isolated ? initWt.workDir : callerRoot,
-      _callerRootDir: callerRoot,
-      _localSettings: initWt?.uncommitted?.settings,
-      _takenAlong: initWt?.uncommitted?.requirements,
-      _liveTracker: liveTracker ?? undefined,
-      _runId: runId,
-      _money: money,
-    });
+    const startCore = () =>
+      runFactoryCore({
+        ...options,
+        // Resolved in the person's checkout: inside the worktree, "the current branch" is the initiative's own
+        baseBranch: initWt?.isolated ? initWt.baseBranch : options.baseBranch,
+        rootDir: initWt?.isolated ? initWt.workDir : callerRoot,
+        _callerRootDir: callerRoot,
+        _localSettings: initWt?.uncommitted?.settings,
+        _takenAlong: initWt?.uncommitted?.requirements,
+        _liveTracker: liveTracker ?? undefined,
+        _runId: runId,
+        _money: money,
+      });
+    const run = setupProblem
+      ? Promise.resolve(blockedBeforeStart(setupProblem))
+      : preProj
+        ? withProjectPricing(preProj, startCore)
+        : startCore();
     result = await run.catch((err) => {
       if (err instanceof RunStopped) return err.result;
       throw err;
@@ -612,7 +618,6 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const initiativeId = options.initiativeId;
   const loadOpts = initiativeId ? { initiativeId } : undefined;
   const initialProject = loadProject(rootDir, loadOpts);
-  applyProjectPricing(initialProject);
   const contextPath = initialProject.contextPath;
   const driverId: FactoryDriverId = options.driver?.id ?? options.driverId ?? initialProject.config.factory?.driver ?? "mock";
   const defaultDriver: WorkerDriver = options.driver ?? createDriver(driverId, options.mockHandler);
