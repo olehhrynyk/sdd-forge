@@ -4,7 +4,7 @@
 
 ## Architecture
 
-1. **SDD Governance Core (`bun src/cli.ts`)**: Canonical `.sdd/` specs, ODPS 4.0 + ODCS v3.1, deterministic stage gatekeepers (`sdd check`), ADRs (`.sdd/adr/`), and `docs/SOLUTION-ARCHITECTURE.md`.
+1. **SDD Governance Core (`bun src/cli.ts`)**: Canonical `.sdd/` specs, ODPS + ODCS, deterministic stage gatekeepers (`sdd check`), ADRs (`.sdd/adr/`), and `docs/SOLUTION-ARCHITECTURE.md`.
 2. **Kestra (`http://localhost:8080`)**: Durable workflow engine with native `Pause` UI forms for Gate 2 (`data_steward`) & Gate 6 (`tech_lead`), `LoopUntil` bounded review/fix cycles, retries, RBAC, and secrets.
 3. **OpenHands (`http://openhands:3000`)**: Sandboxed agent worker harness executing each SDD role in an isolated container via `--driver openhands`.
 

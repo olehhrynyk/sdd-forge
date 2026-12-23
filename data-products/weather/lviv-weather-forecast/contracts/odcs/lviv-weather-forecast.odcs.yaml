@@ -5,11 +5,10 @@ name: "lviv_weather_serving"
 version: "2.0.0"
 status: "draft"
 domain: "weather"
-dataProduct: "weather-lviv-weather-forecast-v2"
 
 servers:
   - server: "serving-sqlite"
-    type: "sqlite"
+    type: "custom" # ODCS has no server type for SQLite
     path: "data/serving.sqlite"
     environment: "local"
 
@@ -18,6 +17,43 @@ schema:
     logicalType: "object"
     physicalType: "table"
     physicalName: "mart_lviv_weather_daily"
+    quality:
+      - type: "sql"
+        dimension: "conformity"
+        description: "record_type must be historical or forecast"
+        query: "SELECT COUNT(*) FROM {object} WHERE record_type NOT IN ('historical', 'forecast')"
+        mustBe: 0
+        severity: "error"
+      - type: "sql"
+        dimension: "conformity"
+        description: "Non-null temperatures within [-50, 50] C"
+        query: "SELECT COUNT(*) FROM {object} WHERE (temp_max_c IS NOT NULL AND (temp_max_c < -50 OR temp_max_c > 50)) OR (temp_min_c IS NOT NULL AND (temp_min_c < -50 OR temp_min_c > 50)) OR (temp_mean_c IS NOT NULL AND (temp_mean_c < -50 OR temp_mean_c > 50)) OR (predicted_temp_mean_c IS NOT NULL AND (predicted_temp_mean_c < -50 OR predicted_temp_mean_c > 50))"
+        mustBe: 0
+        severity: "error"
+      - type: "sql"
+        dimension: "conformity"
+        description: "Non-null precipitation_mm, predicted_precip_mm, and wind_max_kmh >= 0"
+        query: "SELECT COUNT(*) FROM {object} WHERE (precipitation_mm IS NOT NULL AND precipitation_mm < 0) OR (predicted_precip_mm IS NOT NULL AND predicted_precip_mm < 0) OR (wind_max_kmh IS NOT NULL AND wind_max_kmh < 0)"
+        mustBe: 0
+        severity: "error"
+      - type: "sql"
+        dimension: "conformity"
+        description: "predicted_* and delta_temp_c populated only on forecast rows"
+        query: "SELECT COUNT(*) FROM {object} WHERE record_type = 'historical' AND (predicted_temp_mean_c IS NOT NULL OR predicted_precip_mm IS NOT NULL OR delta_temp_c IS NOT NULL)"
+        mustBe: 0
+        severity: "error"
+      - type: "custom"
+        dimension: "consistency"
+        description: "Iceberg weather.lviv_daily_raw and SQLite mart_lviv_weather_daily row counts match 1:1; ODPS, ODCS, and live SQLite schemas agree"
+        severity: "error"
+        engine: "lviv-weather-reconcile"
+        implementation: "scripts/reconcile.py"
+      - type: "custom"
+        dimension: "consistency"
+        description: "Consecutive reruns over identical window and reference_date yield identical row counts and SHA-256 content checksums excluding volatile audit/lineage columns (REQ-19)"
+        severity: "error"
+        engine: "lviv-weather-reconcile"
+        implementation: "scripts/reconcile.py"
     properties:
       - name: "weather_date"
         logicalType: "date"
@@ -26,6 +62,17 @@ schema:
         primaryKeyPosition: 1
         required: true
         classification: "public"
+        quality:
+          - type: "library"
+            dimension: "completeness"
+            metric: "nullValues"
+            mustBe: 0
+            severity: "error"
+          - type: "library"
+            dimension: "uniqueness"
+            metric: "duplicateValues"
+            mustBe: 0
+            severity: "error"
       - name: "temp_max_c"
         logicalType: "number"
         physicalType: "REAL"
@@ -89,6 +136,17 @@ schema:
         primaryKeyPosition: 1
         required: true
         classification: "public"
+        quality:
+          - type: "library"
+            dimension: "completeness"
+            metric: "nullValues"
+            mustBe: 0
+            severity: "error"
+          - type: "library"
+            dimension: "uniqueness"
+            metric: "duplicateValues"
+            mustBe: 0
+            severity: "error"
       - name: "model_name"
         logicalType: "string"
         physicalType: "TEXT"
@@ -122,70 +180,6 @@ schema:
         physicalType: "TEXT"
         required: true
         classification: "public"
-
-quality:
-  - type: "library"
-    dimension: "completeness"
-    metric: "nullValues"
-    mustBe: 0
-    severity: "error"
-    arguments:
-      property: "weather_date"
-  - type: "library"
-    dimension: "completeness"
-    metric: "nullValues"
-    mustBe: 0
-    severity: "error"
-    arguments:
-      property: "run_id"
-  - type: "library"
-    dimension: "uniqueness"
-    metric: "duplicateValues"
-    mustBe: 0
-    severity: "error"
-    arguments:
-      property: "weather_date"
-  - type: "library"
-    dimension: "uniqueness"
-    metric: "duplicateValues"
-    mustBe: 0
-    severity: "error"
-    arguments:
-      property: "run_id"
-  - type: "sql"
-    dimension: "validity"
-    description: "record_type must be historical or forecast"
-    query: "SELECT COUNT(*) FROM mart_lviv_weather_daily WHERE record_type NOT IN ('historical', 'forecast')"
-    mustBe: 0
-    severity: "error"
-  - type: "sql"
-    dimension: "validity"
-    description: "Non-null temperatures within [-50, 50] C"
-    query: "SELECT COUNT(*) FROM mart_lviv_weather_daily WHERE (temp_max_c IS NOT NULL AND (temp_max_c < -50 OR temp_max_c > 50)) OR (temp_min_c IS NOT NULL AND (temp_min_c < -50 OR temp_min_c > 50)) OR (temp_mean_c IS NOT NULL AND (temp_mean_c < -50 OR temp_mean_c > 50)) OR (predicted_temp_mean_c IS NOT NULL AND (predicted_temp_mean_c < -50 OR predicted_temp_mean_c > 50))"
-    mustBe: 0
-    severity: "error"
-  - type: "sql"
-    dimension: "validity"
-    description: "Non-null precipitation_mm, predicted_precip_mm, and wind_max_kmh >= 0"
-    query: "SELECT COUNT(*) FROM mart_lviv_weather_daily WHERE (precipitation_mm IS NOT NULL AND precipitation_mm < 0) OR (predicted_precip_mm IS NOT NULL AND predicted_precip_mm < 0) OR (wind_max_kmh IS NOT NULL AND wind_max_kmh < 0)"
-    mustBe: 0
-    severity: "error"
-  - type: "sql"
-    dimension: "validity"
-    description: "predicted_* and delta_temp_c populated only on forecast rows"
-    query: "SELECT COUNT(*) FROM mart_lviv_weather_daily WHERE record_type = 'historical' AND (predicted_temp_mean_c IS NOT NULL OR predicted_precip_mm IS NOT NULL OR delta_temp_c IS NOT NULL)"
-    mustBe: 0
-    severity: "error"
-  - type: "custom"
-    dimension: "consistency"
-    description: "Iceberg weather.lviv_daily_raw and SQLite mart_lviv_weather_daily row counts match 1:1; ODPS, ODCS, and live SQLite schemas agree"
-    mustBe: 0
-    severity: "error"
-  - type: "custom"
-    dimension: "reproducibility"
-    description: "Consecutive reruns over identical window and reference_date yield identical row counts and SHA-256 content checksums excluding volatile audit/lineage columns (REQ-19)"
-    mustBe: 0
-    severity: "error"
 
 slaProperties:
   - property: "freshness"

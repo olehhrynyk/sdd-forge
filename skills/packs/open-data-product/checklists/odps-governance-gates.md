@@ -1,26 +1,26 @@
-# Open Data Product Specification (ODPS 4.0) Governance Checklist
+# Open Data Product Governance Checklist
 
-> Loaded by `/sdd-interviewer`, `/sdd-spec`, `/sdd-code`, `/sdd-review` (Standards axis), and `/sdd-odps-verify` when the `open-data-product` Domain Pack is enabled. Organized around the four Linux Foundation / Bitol ODPS pillars: **Business, Technical, Legal, and Ethical**.
+> Loaded by `/sdd-interviewer`, `/sdd-spec`, `/sdd-code`, `/sdd-review` (Standards axis) and `/sdd-odps-verify` when the `open-data-product` pack is on. `validate-odps.ts` checks the points marked (auto).
 
-## 1. Business Pillar (Product Details & Commercial Model)
-- [ ] `product.details.<lang>` uses valid ISO 639-1 keys (e.g., `en`) with stable `productID`, clear `valueProposition`, `description`, `visibility` (`public` | `private` | `internal`), `status` (`draft` | `active` | `deprecated` | `retired`), and `type`.
-- [ ] Product owner (`dataHolder` / domain owner) and support contact are explicitly named — no orphaned data products.
-- [ ] If external or metered, `pricingPlans` defines `price`, `priceCurrency`, `billingDuration`, `unit`, and `maxTransactionQuantity`.
-- [ ] Every pricing tier links to reusable `SLA` and `dataQuality` profiles via valid JSON Pointers (`$ref: '#/product/SLA/...'`) rather than duplicating thresholds.
+## 1. Business
+- [ ] `description.purpose` says what the product is for, in words a consumer uses. (auto: present)
+- [ ] `team.members` names a person as owner. (auto)
+- [ ] `visibility` is `public`, `private` or `internal`, and matches the confirmed decision. (auto: valid value)
+- [ ] A price, if there is one, is in the contract's `price`.
 
-## 2. Technical Pillar (Output Ports, ODCS Contracts, SLAs & Data Quality)
-- [ ] Every output port under `product.dataAccess` declares `outputPortType` (`API`, `SQL`, `Storage`, `EventStream`, `sFTP`), `authenticationMethod`, `format(s)`, and concrete `accessURL` / `specsURL` (zero `TODO` or `example.com` placeholders in release builds).
-- [ ] Technical schema & field-level semantics are linked via `product.contract` (ODCS v2/v3 or OpenAPI/Avro/JSON Schema).
-- [ ] `product.SLA` defines a `default` profile with measurable numeric dimensions and explicit units (`uptime` in `percent`, `updateFrequency` in `minutes`, `latency`/`responseTime` in `milliseconds`, `timeToRepair`).
-- [ ] `product.dataQuality` defines a `default` profile with executable dimensions (`accuracy`, `completeness`, `uniqueness`, `timeliness`, `validity`, `consistency`) backed by automated Stage 6 checks.
-- [ ] Breaking output-port or schema changes bump the major version and include a deprecation window approved by `data_product_owner` at Gate 3.
+## 2. Technical
+- [ ] `odps.yaml` and its contracts are valid against the official schemas, and every `contractId` leads to a contract. (auto)
+- [ ] Every column has a type, a classification and a description with its unit or time zone.
+- [ ] Quality rules are on the table or column they are about, and together cover completeness, uniqueness of the grain, and the business limits.
+- [ ] Service levels are numbers with units, and somebody measures them.
+- [ ] A breaking change has a new major version and a time in which the old port still works, approved by `data_product_owner` at Gate 3. (`bun src/cli.ts odps compare --since main` lists them, and who uses the contract)
 
-## 3. Legal Pillar (Licensing, IPR & Terms of Use)
-- [ ] `product.license` declares a valid SPDX identifier (e.g., `CC-BY-4.0`, `Apache-2.0`) or explicit commercial license title + URL.
-- [ ] Redistribution, resale, attribution, and geographic residency constraints are confirmed in `.sdd/context.yaml#decisions`.
-- [ ] Publicly visible data products (`visibility: public`) have recorded `legal_counsel` sign-off at Gate 2.
+## 3. Legal
+- [ ] `license` is an SPDX id (such as `CC-BY-4.0`) or the name of the company's own terms; a public product has a `licenseUrl`. (auto)
+- [ ] Limits on redistribution, resale, attribution and location are in `.sdd/context.yaml#decisions` and in `description.limitations`.
+- [ ] A public product has the sign-off of `legal_counsel` at Gate 2.
 
-## 4. Ethical & Privacy Pillar (PII, Bias & Transparency)
-- [ ] All PII / sensitive attributes are either excluded, irreversibly anonymized, or restricted to `visibility: private` with documented legal basis and `data_steward` sign-off.
-- [ ] Zero raw PII, credentials, or internal connection secrets appear in `odps.yaml`, scan outputs, or sample payloads.
-- [ ] Known data caveats, sampling biases, and temporal limitations are disclosed in product documentation.
+## 4. Ethical and Privacy
+- [ ] Personal data is left out, irreversibly anonymized, or in a private product with a legal basis and the sign-off of `data_steward`. (auto: public products)
+- [ ] No personal data, credentials or connection secrets are in the files, scan results or examples. (auto: known credentials)
+- [ ] Known gaps, biases and time limits of the data are in `description.limitations`.

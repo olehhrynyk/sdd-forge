@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Data product policy",
+  "description": "Rules of a company or team for its data products (ODPS) and data contracts (ODCS), on top of what the standards ask for.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "rules"],
+  "properties": {
+    "apiVersion": { "enum": ["v1"] },
+    "kind": { "enum": ["DataProductPolicy"] },
+    "name": { "type": "string", "minLength": 1, "description": "Shown in the output, such as the company or team." },
+    "rules": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/Rule" } },
+    "exceptions": { "type": "array", "items": { "$ref": "#/$defs/Exception" } }
+  },
+  "$defs": {
+    "Rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "for"],
+      "anyOf": [{ "required": ["field"] }, { "required": ["must"] }],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$", "description": "Reported as policy/<id>." },
+        "for": {
+          "enum": ["product", "port", "contract", "table", "column", "service-level", "server"],
+          "description": "What the rule looks at. It is applied to each of them."
+        },
+        "when": {
+          "type": "object",
+          "minProperties": 1,
+          "description": "Fields and the value each must have for the rule to apply: a value, a list of values, or a JSON Schema."
+        },
+        "field": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The field to look at, such as classification, team.name or product.visibility. Without 'must', it has to be filled in."
+        },
+        "must": {
+          "type": "object",
+          "minProperties": 1,
+          "description": "A JSON Schema for the value of the field, or for the whole thing when there is no 'field'."
+        },
+        "optional": { "type": "boolean", "description": "A missing field is fine. Its value is still checked." },
+        "level": { "enum": ["error", "warning"], "default": "error" },
+        "why": { "type": "string", "minLength": 1, "description": "Added to the message, for the person who has to fix it." }
+      }
+    },
+    "Exception": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rule", "in", "reason", "until"],
+      "properties": {
+        "rule": { "type": "string", "description": "The id of a rule in this file." },
+        "in": { "type": "string", "minLength": 1, "description": "The id of the product or contract." },
+        "name": { "type": "string", "description": "One thing in it, such as the column orders.customer_id. Without it, the exception is for all of them." },
+        "reason": { "type": "string", "minLength": 1 },
+        "until": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "format": "date", "description": "The last day of the exception." }
+      }
+    }
+  }
+}

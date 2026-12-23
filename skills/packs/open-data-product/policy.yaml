@@ -1,0 +1,108 @@
+# The SDD rules: what ODPS and ODCS leave open, but the approval gates and checks of SDD Forge rely on.
+# validate-odps.ts and validate-odcs.ts apply them after the official schemas.
+#
+# Rules of your own company go into data-product-policy.yaml at the root of the repository. It has this
+# same format, and applies in addition. See docs/guides/data-product-standards.md.
+apiVersion: v1
+kind: DataProductPolicy
+name: SDD rules
+
+rules:
+  # Products. Those in the other ODPS (ODPI) have these fields in their own schema.
+  - id: sdd-product-purpose
+    for: product
+    when: { kind: DataProduct }
+    field: description.purpose
+    must: { minLength: 10 }
+    why: Say what the product is for.
+  - id: sdd-product-status
+    for: product
+    when: { kind: DataProduct }
+    field: status
+    must: { enum: [proposed, draft, active, deprecated, retired] }
+  - id: sdd-product-visibility
+    for: product
+    when: { kind: DataProduct }
+    field: visibility
+    must: { enum: [public, private, internal] }
+    why: Write it in customProperties. The approval gates depend on it.
+  - id: sdd-product-owner
+    for: product
+    when: { kind: DataProduct }
+    field: owner
+    why: Name a person with the role owner in team.members.
+  - id: sdd-product-license
+    for: product
+    when: { kind: DataProduct }
+    field: license
+    why: Write it in customProperties.
+  - id: sdd-product-ports
+    for: product
+    when: { kind: DataProduct }
+    field: outputPorts
+  - id: sdd-port-contract
+    for: port
+    when: { product.kind: DataProduct }
+    field: contractId
+
+  # Public products
+  - id: sdd-public-license-url
+    for: product
+    when: { visibility: public }
+    field: licenseUrl
+    must: { pattern: '^https?://(?!.*example\.(?:com|org))' }
+    why: A public product needs a real license URL.
+  - id: sdd-public-classification
+    for: column
+    when: { product.visibility: public }
+    field: classification
+    optional: true
+    must: { not: { enum: [confidential, restricted] } }
+    why: A public product cannot expose this column.
+  - id: sdd-public-personal-data
+    for: column
+    when: { product.visibility: public }
+    field: name
+    must:
+      anyOf:
+        - pattern: '(?:_(?:hash|hashed|masked|token|redacted)|_(?:HASH|HASHED|MASKED|TOKEN|REDACTED))$'
+        - not: { pattern: '(?:^|_)(?:[eE]mail|EMAIL|[pP]hone|PHONE|ssn|SSN|[pP]assport|PASSPORT|[nN]ational_[iI]d|NATIONAL_ID)(?:$|_)' }
+    why: A public product cannot expose unmasked personal data.
+
+  # Contracts
+  - id: sdd-contract-status
+    for: contract
+    field: status
+    must: { enum: [proposed, draft, active, deprecated, retired] }
+  - id: sdd-contract-tables
+    for: contract
+    field: schema
+    why: Describe at least one table.
+  - id: sdd-table-columns
+    for: table
+    field: properties
+    why: List the columns.
+  - id: sdd-column-type
+    for: column
+    field: logicalType
+    why: Without it, the values of the column are not checked.
+  - id: sdd-primary-key-required
+    for: column
+    when: { primaryKey: true }
+    field: required
+    must: { const: true }
+    why: A primary key cannot be empty.
+  - id: sdd-column-classification
+    for: column
+    field: classification
+    optional: true
+    must: { enum: [public, internal, confidential, restricted] }
+  - id: sdd-service-level-value
+    for: service-level
+    field: value
+    must: { anyOf: [{ type: number }, { type: string, pattern: '[0-9]' }] }
+    why: A service level needs a value that can be measured.
+  - id: sdd-service-level-unit
+    for: service-level
+    when: { value: { type: number } }
+    field: unit

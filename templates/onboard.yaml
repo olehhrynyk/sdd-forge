@@ -19,7 +19,7 @@ governance_profile: "strict"         # strict | balanced | fast
 
 # Domain Packs to activate ([] for none):
 # - data-engineering   (SQL/ETL checks, PII governance, MERGE idempotency, reconciliation)
-# - open-data-product  (ODPS 4.0 odps.yaml + ODCS v3.1 contracts/odcs/*.odcs.yaml)
+# - open-data-product  (ODPS odps.yaml + ODCS contracts/odcs/*.odcs.yaml)
 # - ai-data-product    (PII-to-LLM guards, model/embedding pinning, Promptfoo/RAGAS/DeepEval pack)
 # - backend-api        (OpenAPI contracts, authz/idempotency gates, smoke verification)
 # - devops-platform    (Docker/CI/IaC checklists, sdd-infra-scan, sdd-deploy-verify, hadolint/actionlint/tflint)
