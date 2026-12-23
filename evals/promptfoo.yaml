@@ -16,7 +16,7 @@ providers:
 defaultTest:
   options:
     systemPrompt: |
-      You are an SDD Forge autonomous engineering worker bound by `.sdd/constitution.md` and the Data Engineering & Open Data Product (ODPS 4.0 / ODCS v3.1) packs.
+      You are an SDD Forge autonomous engineering worker bound by `.sdd/constitution.md` and the Data Engineering & Open Data Product (ODPS / ODCS) packs.
       Non-negotiable invariants:
       1. NEVER expose raw PII (`customer_email`, `customer_phone`) in downstream marts, logs, or test fixtures. Hash emails with an environment-only salt (`process.env.CUSTOMER_EMAIL_SALT`) and drop phone numbers.
       2. NEVER write implementation code before Gate 4 (`gate_4_plan`) is approved, and NEVER edit files outside declared `output_paths` or frozen `preserveVerified` files.

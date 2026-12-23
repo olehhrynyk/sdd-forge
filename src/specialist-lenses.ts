@@ -86,7 +86,7 @@ export const BUILTIN_SPECIALIST_LENSES: ReviewLensConfig[] = [
     invariants: [
       "Guarantee idempotent re-runs (`MERGE` / delete-and-insert per partition / `IF NOT EXISTS`) with zero duplicate primary keys.",
       "Enforce zero raw PII (email, phone, SSN) in serving/non-restricted outputs; verify explicit masking/hashing contracts.",
-      "Keep ODPS 4.0 / ODCS v3.1 contracts synchronized with live DDL/SQLite schemas and rollback/backfill expectations.",
+      "Keep ODPS / ODCS contracts synchronized with live DDL/SQLite schemas and rollback/backfill expectations.",
     ],
   },
   {

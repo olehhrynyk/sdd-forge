@@ -6,7 +6,7 @@ This guide explains how to build and govern **AI / LLM Data Products** (RAG pipe
 
 ## 1. Onboard an AI Data Product
 
-Combine `ai-data-product` with `data-engineering` and `open-data-product` (ODPS 4.0 + ODCS v3.1) during onboarding:
+Combine `ai-data-product` with `data-engineering` and `open-data-product` (ODPS + ODCS) during onboarding:
 
 ```bash
 bun run onboard -- \
@@ -112,7 +112,7 @@ Or enable automatically inside a Factory run via `factory.skill_scout.enabled: t
 Validate both `.sdd/*.yaml` schemas AND live structured outputs (SQLite marts or JSON/JSONL prediction tables) against `contracts/odcs/*.odcs.yaml` at `$0.00`:
 
 ```bash
-# Validate .sdd/*.yaml against JSON Schemas + reconcile live SQLite/JSON outputs against ODCS v3.1
+# Validate .sdd/*.yaml against JSON Schemas + reconcile live SQLite/JSON outputs against ODCS
 bun run reconcile
 
 # Machine-readable JSON output for CI gates

@@ -85,7 +85,7 @@ decisions:
     adr_ref: null
   - id: "D-07"
     topic: "product_identity_and_value_proposition"
-    decision: "ODPS 4.0 productID 'customer-orders-daily-v1' providing deduplicated, PII-safe daily revenue analytics"
+    decision: "ODPS product 'customer-orders-daily-v1' providing deduplicated, PII-safe daily revenue analytics"
     rationale: "Establishes canonical catalog identity and measurable business value"
     status: "confirmed"
     confirmed_by: "data_product_owner"

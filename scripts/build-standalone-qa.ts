@@ -2,13 +2,14 @@
 /**
  * Reproducible zero-dependency standalone skill-bundle builder & conformance checker (IMP-022).
  *
- * Uses Bun's built-in `Bun.build({ target: "bun" })` to bundle single-source-of-truth TypeScript
- * entrypoints into self-contained single-file scripts inside `skills/standalone/black-box-qa/scripts/`:
- *   - `src/qa-cli.ts` -> `skills/standalone/black-box-qa/scripts/qa.js`
- *   - `scripts/mcp/qa-findings-mcp.ts` -> `skills/standalone/black-box-qa/scripts/qa-findings-mcp.js`
+ * Uses Bun's built-in `Bun.build` to bundle single-source-of-truth TypeScript entrypoints into
+ * self-contained single-file scripts inside `skills/standalone/<skill>/scripts/`:
+ *   - `src/qa-cli.ts` -> `black-box-qa/scripts/qa.js`
+ *   - `scripts/mcp/qa-findings-mcp.ts` -> `black-box-qa/scripts/qa-findings-mcp.js`
+ *   - `src/data-product/cli.ts` -> `data-product/scripts/data-product.mjs`, which runs on Node as well as Bun
  *
  * Conformance checks enforced on every build and `--check`:
- *   - Zero external npm imports (only built-in `node:*` and `bun:*` specifiers allowed)
+ *   - Zero external npm imports (only built-in `node:*` specifiers, and `bun:*` in scripts for Bun)
  *   - Zero relative parent (`..`) escape imports
  *   - Zero absolute machine/repo source paths leaked into generated code
  *   - Zero inline or external source-map leakage
@@ -23,12 +24,28 @@ import path from "node:path";
 export interface StandaloneBundleEntry {
   source: string;
   outName: string;
+  /** `node` scripts may not use anything of Bun. They run on both. */
+  target: "bun" | "node";
 }
 
 export const STANDALONE_QA_BUNDLE_DIR = "skills/standalone/black-box-qa";
 export const STANDALONE_QA_ENTRIES: StandaloneBundleEntry[] = [
-  { source: "src/qa-cli.ts", outName: "qa.js" },
-  { source: "scripts/mcp/qa-findings-mcp.ts", outName: "qa-findings-mcp.js" },
+  { source: "src/qa-cli.ts", outName: "qa.js", target: "bun" },
+  { source: "scripts/mcp/qa-findings-mcp.ts", outName: "qa-findings-mcp.js", target: "bun" },
+];
+export const STANDALONE_DATA_PRODUCT_DIR = "skills/standalone/data-product";
+/** `.mjs`, because Node reads a `.js` file outside a package as CommonJS. */
+export const STANDALONE_DATA_PRODUCT_ENTRIES: StandaloneBundleEntry[] = [
+  { source: "src/data-product/cli.ts", outName: "data-product.mjs", target: "node" },
+];
+export const STANDALONE_DATA_PRODUCT_COPIES = [
+  { from: "schemas/official/LICENSE", to: "licenses/Apache-2.0.txt" },
+  { from: "schemas/official/NOTICE", to: "licenses/NOTICE" },
+  { from: "skills/packs/open-data-product/skills/sdd-odps-author/move-from-odpi.md", to: "references/move-from-odpi.md" },
+  ...["product.odps.yaml", "contract.odcs.yaml", "data-product-policy.yaml"].map((file) => ({
+    from: `skills/packs/open-data-product/templates/${file}`,
+    to: `templates/${file}`,
+  })),
 ];
 
 export interface BundleConformanceResult {
@@ -112,11 +129,12 @@ function parseBundleHeader(text: string): {
   return { sourceSha256, bodySha256, bunVersion, body };
 }
 
-function auditGeneratedBundleText(text: string, outName: string, repoRoot: string): string[] {
+function auditGeneratedBundleText(text: string, { outName, target }: StandaloneBundleEntry, repoRoot: string): string[] {
   const errors: string[] = [];
 
   const checkSpecifier = (spec: string) => {
-    if (spec.startsWith("node:") || spec.startsWith("bun:") || spec === "bun") return;
+    if (spec.startsWith("node:")) return;
+    if (target === "bun" && (spec.startsWith("bun:") || spec === "bun")) return;
     if (NODE_BUILTINS.has(spec)) return;
     errors.push(`${outName}: forbidden non-builtin import specifier '${spec}' (must be self-contained with only Node/Bun builtins)`);
   };
@@ -140,6 +158,9 @@ function auditGeneratedBundleText(text: string, outName: string, repoRoot: strin
 
   // Exclude the top comment header line (`Rebuild & verify with: bun run qa:bundle...`) when scanning for SDD-only runtime hints
   const bodyWithoutHeader = text.replace(/^(?:#!.*\n|\/\/.*\n)+/, "");
+  if (target === "node" && /(?<![\w.$'"`])Bun\s*\./.test(bodyWithoutHeader)) {
+    errors.push(`${outName}: uses the Bun API, but must run on Node`);
+  }
   if (/\bbun run (?:qa|reconcile)\b/.test(bodyWithoutHeader)) {
     errors.push(`${outName}: SDD-Forge-only CLI hint ('bun run qa' / 'bun run reconcile') leaked into standalone bundle`);
   }
@@ -151,9 +172,9 @@ function sha256(content: string): string {
   return crypto.createHash("sha256").update(content, "utf8").digest("hex");
 }
 
-function normalizeBundledOutput(rawText: string, repoRoot: string, sourceSha256: string): string {
-  // Strip any leading duplicate shebangs and ensure exactly one clean `#!/usr/bin/env bun` header
-  const stripped = rawText.replace(/^(?:#!\/usr\/bin\/env bun\r?\n)+/g, "");
+function normalizeBundledOutput(rawText: string, repoRoot: string, sourceSha256: string, target: StandaloneBundleEntry["target"]): string {
+  // Strip any leading duplicate shebangs and ensure exactly one clean shebang
+  const stripped = rawText.replace(/^(?:#!\/usr\/bin\/env (?:bun|node)\r?\n)+/g, "");
   // Strip Bun's debug path comments (`// src/...` or absolute paths) if any leaked
   const normRoot = path.resolve(repoRoot).replaceAll("\\", "/");
   const safe = stripped
@@ -163,7 +184,7 @@ function normalizeBundledOutput(rawText: string, repoRoot: string, sourceSha256:
   const body = safe.endsWith("\n") ? safe : `${safe}\n`;
   const bodyDigest = sha256(body);
   const header = [
-    `#!/usr/bin/env bun`,
+    `#!/usr/bin/env ${target}`,
     `// GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.`,
     `// Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check`,
     `// source-sha256: ${sourceSha256}`,
@@ -178,6 +199,8 @@ export async function buildOrCheckStandaloneQaBundle(opts: {
   repoRoot: string;
   checkOnly?: boolean;
   bundleDir?: string;
+  entries?: StandaloneBundleEntry[];
+  copies?: Array<{ from: string; to: string }>;
 }): Promise<BundleConformanceResult> {
   const repoRoot = path.resolve(opts.repoRoot);
   const bundleDir = path.resolve(repoRoot, opts.bundleDir ?? STANDALONE_QA_BUNDLE_DIR);
@@ -187,7 +210,7 @@ export async function buildOrCheckStandaloneQaBundle(opts: {
   const files: Array<{ outName: string; bytes: number; sha256: string }> = [];
 
   try {
-    for (const entry of STANDALONE_QA_ENTRIES) {
+    for (const entry of opts.entries ?? STANDALONE_QA_ENTRIES) {
       const srcAbs = path.join(repoRoot, entry.source);
       if (!fs.existsSync(srcAbs)) {
         errors.push(`Missing source entrypoint '${entry.source}'`);
@@ -198,7 +221,7 @@ export async function buildOrCheckStandaloneQaBundle(opts: {
         entrypoints: [srcAbs],
         outdir: tmpDir,
         naming: entry.outName,
-        target: "bun",
+        target: entry.target,
         format: "esm",
         sourcemap: "none",
         minify: false,
@@ -213,9 +236,9 @@ export async function buildOrCheckStandaloneQaBundle(opts: {
       const sourceDigest = computeSourceGraphSha256(repoRoot, entry.source);
       const builtAbs = path.join(tmpDir, entry.outName);
       const rawText = fs.readFileSync(builtAbs, "utf8");
-      const finalText = normalizeBundledOutput(rawText, repoRoot, sourceDigest);
+      const finalText = normalizeBundledOutput(rawText, repoRoot, sourceDigest, entry.target);
 
-      errors.push(...auditGeneratedBundleText(finalText, entry.outName, repoRoot));
+      errors.push(...auditGeneratedBundleText(finalText, entry, repoRoot));
       const digest = sha256(finalText);
       files.push({
         outName: entry.outName,
@@ -229,7 +252,7 @@ export async function buildOrCheckStandaloneQaBundle(opts: {
           errors.push(`Missing generated standalone script '${path.relative(repoRoot, targetAbs)}'. Run 'bun run qa:bundle'.`);
         } else {
           const onDisk = fs.readFileSync(targetAbs, "utf8");
-          errors.push(...auditGeneratedBundleText(onDisk, entry.outName, repoRoot));
+          errors.push(...auditGeneratedBundleText(onDisk, entry, repoRoot));
           const parsedHeader = parseBundleHeader(onDisk);
           const actualBodyDigest = sha256(parsedHeader.body);
           if (!parsedHeader.sourceSha256 || parsedHeader.sourceSha256 !== sourceDigest) {
@@ -256,20 +279,22 @@ export async function buildOrCheckStandaloneQaBundle(opts: {
       }
     }
 
-    // Ensure standalone skill folder ships its own LICENSE matching root LICENSE (MIT)
-    const rootLicenseAbs = path.join(repoRoot, "LICENSE");
-    const bundleLicenseAbs = path.join(bundleDir, "LICENSE");
-    if (fs.existsSync(rootLicenseAbs)) {
-      const rootLicenseText = fs.readFileSync(rootLicenseAbs, "utf8");
+    // Files with their source elsewhere in this repository, first of all the LICENSE
+    for (const { from, to } of [{ from: "LICENSE", to: "LICENSE" }, ...(opts.copies ?? [])]) {
+      const source = path.join(repoRoot, from);
+      const target = path.join(bundleDir, to);
+      const relative = path.relative(repoRoot, target);
+      if (!fs.existsSync(source)) {
+        if (from !== "LICENSE") errors.push(`Missing source file '${from}'`);
+        continue;
+      }
+      const content = fs.readFileSync(source, "utf8");
       if (opts.checkOnly) {
-        if (!fs.existsSync(bundleLicenseAbs)) {
-          errors.push(`Missing '${path.relative(repoRoot, bundleLicenseAbs)}'. Run 'bun run qa:bundle'.`);
-        } else if (fs.readFileSync(bundleLicenseAbs, "utf8") !== rootLicenseText) {
-          errors.push(`Standalone '${path.relative(repoRoot, bundleLicenseAbs)}' does not match root LICENSE. Run 'bun run qa:bundle'.`);
-        }
+        if (!fs.existsSync(target)) errors.push(`Missing '${relative}'. Run 'bun run qa:bundle'.`);
+        else if (fs.readFileSync(target, "utf8") !== content) errors.push(`Standalone '${relative}' does not match ${from === "LICENSE" ? "root LICENSE" : from}. Run 'bun run qa:bundle'.`);
       } else {
-        fs.mkdirSync(bundleDir, { recursive: true });
-        fs.writeFileSync(bundleLicenseAbs, rootLicenseText, "utf8");
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, content, "utf8");
       }
     }
   } finally {
@@ -286,21 +311,19 @@ export async function buildOrCheckStandaloneQaBundle(opts: {
 if (import.meta.main) {
   const checkOnly = process.argv.includes("--check");
   const repoRoot = path.resolve(import.meta.dir, "..");
-  buildOrCheckStandaloneQaBundle({ repoRoot, checkOnly }).then(
-    (res) => {
-      if (!res.ok) {
-        console.error(`FAIL: Standalone black-box-qa bundle ${checkOnly ? "check" : "build"} failed:`);
-        for (const err of res.errors) console.error(`  - ${err}`);
-        process.exit(1);
-      }
-      const summary = res.files.map((f) => `${f.outName} (${f.bytes}B, sha256=${f.sha256.slice(0, 12)})`).join(", ");
-      console.log(
-        `PASS: Standalone black-box-qa bundle ${checkOnly ? "up to date & conformant" : "built cleanly"}: ${summary}`,
-      );
-    },
-    (err) => {
-      console.error(err instanceof Error ? err.message : String(err));
-      process.exit(1);
-    },
-  );
+  const bundles = [
+    { name: "black-box-qa", bundleDir: STANDALONE_QA_BUNDLE_DIR, entries: STANDALONE_QA_ENTRIES },
+    { name: "data-product", bundleDir: STANDALONE_DATA_PRODUCT_DIR, entries: STANDALONE_DATA_PRODUCT_ENTRIES, copies: STANDALONE_DATA_PRODUCT_COPIES },
+  ];
+  for (const { name, ...bundle } of bundles) {
+    const res = await buildOrCheckStandaloneQaBundle({ repoRoot, checkOnly, ...bundle });
+    if (!res.ok) {
+      console.error(`FAIL: Standalone ${name} bundle ${checkOnly ? "check" : "build"} failed:`);
+      for (const err of res.errors) console.error(`  - ${err}`);
+      process.exitCode = 1;
+      continue;
+    }
+    const summary = res.files.map((f) => `${f.outName} (${f.bytes}B, sha256=${f.sha256.slice(0, 12)})`).join(", ");
+    console.log(`PASS: Standalone ${name} bundle ${checkOnly ? "up to date & conformant" : "built cleanly"}: ${summary}`);
+  }
 }

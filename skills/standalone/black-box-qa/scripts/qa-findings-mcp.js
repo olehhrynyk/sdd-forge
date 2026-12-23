@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 6e22f349d9418f83b44362c4d3bc27f6028d16c815cf2af1fd36a32364aabdef
-// body-sha256: b0106f7a71be3680e8302a5abc84fe39f71d03794993e2a635b5d3a2c0f2e0b8
+// source-sha256: 366fbcfdee4d48911190367cb2f0857aefcfa0bd54e3bb835efb16ad9b88fe8d
+// body-sha256: bccb1272bb8a50422c3c94cce57cc503dfffab0ebf4f6bf1d750d82d87614f34
 // bun-version: 1.3.14
 // @bun
 
@@ -59,7 +59,7 @@ var FORBIDDEN_CREDENTIAL_KEYS = new Set([
   "private_key"
 ]);
 
-// src/secret-scanner.ts
+// src/secret-patterns.ts
 var SECRET_PATTERNS = [
   { id: "anthropic-api-key", label: "Anthropic API key", regex: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/ },
   { id: "openai-api-key", label: "OpenAI API key", regex: /\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/ },

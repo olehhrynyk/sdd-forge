@@ -37,7 +37,7 @@ context_graph: "codegraph"
 
 # Automatically discovered from inputs/ (copied into inputs/requirements.md when imported from outside inputs/)
 requirements_file: "./requirements-brief.md"
-goal: "Reproducible daily retail sales and gross margin analytics Data Product with ODPS 4.0 / ODCS v3.1 contracts and zero raw PII leakage."
+goal: "Reproducible daily retail sales and gross margin analytics Data Product with ODPS / ODCS contracts and zero raw PII leakage."
 
 install_secret_hook: false
 # Keep false in the shared example so .sdd/workspace.yaml stays on the active project

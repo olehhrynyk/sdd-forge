@@ -42,6 +42,8 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
     toggle: ["all", "replace-existing"],
   },
   observe: { value: ["path"], toggle: [] },
+  // Those of `odps compare`. src/data-product/command.ts reads them.
+  odps: { value: ["since", "contracts", "exclude", "sarif"], toggle: ["strict", "json"] },
 };
 
 /** Every flag read by `src/cli.ts` (kept complete by tests/cli-flags.test.ts). */

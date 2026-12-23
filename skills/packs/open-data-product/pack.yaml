@@ -1,7 +1,7 @@
 id: "open-data-product"
-name: "Open Data Product Specification (ODPS 4.0) Pack"
-version: "0.1.0"
-description: "Domain Pack implementing Linux Foundation / Bitol Open Data Product Specification (ODPS 4.0) & ODCS best practices across Technical, Business, Legal, and Ethical pillars."
+name: "Open Data Product Pack (ODPS + ODCS)"
+version: "0.2.0"
+description: "Describes data products in Bitol's Open Data Product Standard (ODPS) with data contracts in the Open Data Contract Standard (ODCS), and checks them against the official schemas."
 
 applies_to:
   project_types: ["open-data-product", "data-product", "data-mesh-product", "marketplace-data"]
@@ -52,10 +52,10 @@ stage_hooks:
 
   implementation:
     safety_rules:
-      - "Author both a schema-valid ODPS 4.0 manifest (odps.yaml) with ISO 639-1 language keys and its companion ODCS v3.1 technical schema contract (*.odcs.yaml)"
-      - "Reuse SLA and dataQuality profiles across pricingPlans via DRY JSON Pointers ($ref) — never duplicate objectives"
+      - "Describe the product in odps.yaml (Bitol ODPS) and what each output port promises in its data contract (*.odcs.yaml, ODCS)"
+      - "Write each fact once: columns, quality rules and service levels in the contract, ownership, visibility and ports in the product"
       - "Declare concrete, measurable numeric SLA & dataQuality objectives with explicit units (percent, minutes, milliseconds)"
-      - "Link technical table/column schemas cleanly via product.contract (ODCS v3.1) and cross-validate ODPS <-> ODCS with validate-odps.ts"
+      - "Link every output port to its contract with contractId, and validate both files with validate-odps.ts"
       - "Never publish public/external data products with unmasked/restricted PII columns, missing license, or placeholder URLs"
 
   validation:
@@ -97,4 +97,4 @@ gate_escalations:
     force_mode: "human"
     add_approvers:
       - role: "data_product_owner"
-        scope: "Verify ODPS 4.0 manifest, live SLAs, and legal compliance prior to catalog publication"
+        scope: "Verify the product file, live SLAs, and legal compliance prior to catalog publication"

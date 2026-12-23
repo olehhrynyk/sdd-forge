@@ -1,56 +1,55 @@
-apiVersion: "v3.1.0"
-kind: "DataContract"
+# Open Data Contract Standard: https://bitol-io.github.io/open-data-contract-standard/v3.1.0/
+apiVersion: v3.1.0
+kind: DataContract
+
 id: "odcs-examples-retail-sales-starter-001"
 name: "mart_retail_sales_starter"
-version: "0.1.0"
-status: "draft"
+version: 0.1.0
+status: draft
 domain: "examples"
-dataProduct: "examples-retail-sales-starter-v1"
+
+description:
+  purpose: "Reproducible daily retail sales and gross margin analytics Data Product with ODPS / ODCS contracts and zero raw PII leakage."
 
 servers:
-  - server: "local-sqlite"
-    type: "sqlite"
-    environment: "local"
+  # ODCS has no server type for SQLite, so it is custom.
+  - server: local-sqlite
+    type: custom
+    environment: local
     path: "data/warehouse.sqlite"
-    location: "data/warehouse.sqlite"
 
 schema:
   - name: "mart_retail_sales_starter"
-    logicalType: "object"
-    physicalType: "table"
-    physicalName: "mart_retail_sales_starter"
+    logicalType: object
+    physicalType: table
     properties:
-      - name: "record_id"
-        logicalType: "string"
-        physicalType: "TEXT"
+      - name: record_id
+        logicalType: string
+        physicalType: TEXT
         primaryKey: true
         primaryKeyPosition: 1
         required: true
         unique: true
-        classification: "internal"
-      - name: "as_of_date"
-        logicalType: "date"
-        physicalType: "TEXT"
+        classification: internal
+        quality:
+          - metric: nullValues
+            dimension: completeness
+            mustBe: 0
+            severity: error
+          - metric: duplicateValues
+            dimension: uniqueness
+            mustBe: 0
+            severity: error
+      - name: as_of_date
+        logicalType: date
+        physicalType: TEXT
         required: true
-        classification: "internal"
-
-quality:
-  - type: "library"
-    dimension: "completeness"
-    metric: "nullValues"
-    mustBe: 0
-    severity: "error"
-    arguments:
-      property: "record_id"
-  - type: "library"
-    dimension: "uniqueness"
-    metric: "duplicateValues"
-    mustBe: 0
-    severity: "error"
-    arguments:
-      property: "record_id"
+        classification: internal
 
 slaProperties:
-  - property: "availability"
+  - property: availability
     value: 99.5
-    unit: "percent"
+    unit: percent
+  - property: latency
+    value: 1440
+    unit: minutes

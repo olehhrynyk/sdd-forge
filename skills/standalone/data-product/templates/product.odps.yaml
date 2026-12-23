@@ -1,0 +1,53 @@
+# A data product in Bitol's Open Data Product Standard (ODPS) v1.1.0.
+# Reference: https://bitol-io.github.io/open-data-product-standard/v1.1.0/
+#
+# What the standard has no field for goes into customProperties, such as who may use the product and
+# under which license. The gates of SDD Forge read visibility, license and licenseUrl.
+apiVersion: v1.1.0
+kind: DataProduct
+
+id: customer-orders-daily-v1
+name: Customer Orders Daily Analytics
+version: 1.0.0
+status: active # proposed | draft | active | deprecated | retired
+domain: commerce
+type: consumerAligned # sourceAligned | aggregate | consumerAligned
+
+description:
+  purpose: Deduplicated, PII-safe daily order revenue for reporting and analysis.
+  limitations: Amounts are integer cents in UTC, without currency conversion. No use outside the company.
+  usage: Query one order_date_utc at a time. Join customers on customer_email_hash.
+
+tags:
+  - orders
+  - daily-mart
+
+customProperties:
+  - property: visibility
+    value: internal # public | private | internal
+  - property: license
+    value: INTERNAL-RESTRICTED-1.0
+  - property: licenseUrl
+    value: https://governance.company.internal/licenses/internal-restricted-1.0
+
+# Every output port links to its data contract by id. Service levels, quality rules, columns and
+# servers are in the contract, so they are written down once.
+outputPorts:
+  - name: warehouse
+    version: 1.0.0
+    type: table
+    description: The mart as a table in the SQL warehouse.
+    contractId: odcs-customer-orders-daily-001
+  - name: files
+    version: 1.0.0
+    type: files
+    description: The same rows as Parquet files.
+    contractId: odcs-customer-orders-daily-001
+
+team:
+  name: Commerce Data Platform
+  members:
+    - username: data-product-owner@company.internal
+      role: owner
+    - username: data-steward@company.internal
+      role: steward

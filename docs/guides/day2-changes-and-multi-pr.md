@@ -133,7 +133,7 @@ What happens automatically:
 After landing changes, verify live contracts and structural hygiene at `$0.00`:
 
 ```bash
-# Strongly typed ODCS v3.1 reconciliation against live read-only SQLite / JSON outputs
+# Strongly typed ODCS reconciliation against live read-only SQLite / JSON outputs
 bun run reconcile
 
 # Target a specific ODCS contract or non-default SQLite path (with machine-readable JSON output for CI)

@@ -1,6 +1,6 @@
 # SDD Forge — Pluggable SDD & Agent Factory Framework
 
-A domain-agnostic, technology-pluggable **Spec-Driven Development (SDD)** & **Agent Factory** framework with a working **Bun/TypeScript compiler & sync CLI**, **pinned upstream craft skills**, **Harness / Loop / Graph reliability architecture**, **three reference Domain Packs (Data Engineering, Backend API, Open Data Product ODPS 4.0 + ODCS v3.1)**, and a **5-tier eval & test suite (`158` tests, `96` offline evals + opt-in live Promptfoo suite)**.
+A domain-agnostic, technology-pluggable **Spec-Driven Development (SDD)** & **Agent Factory** framework with a working **Bun/TypeScript compiler & sync CLI**, **pinned upstream craft skills**, **Harness / Loop / Graph reliability architecture**, **three reference Domain Packs (Data Engineering, Backend API, Open Data Product ODPS + ODCS)**, and a **5-tier eval & test suite (`158` tests, `96` offline evals + opt-in live Promptfoo suite)**.
 
 ---
 
@@ -45,7 +45,7 @@ Most AI coding setups hit the same ceiling the moment they move from toy demos t
 3. **Chat transcripts are a terrible state store (and burn tokens).**
    Long-running chat agents spend 75–98% of their token budget re-reading history, forget what they already tried after compaction, and grade their own homework. SDD Forge keeps state out of chat (`.sdd/context.yaml`), spawns fresh stateless workers with task-scoped spec slices (`sliceSpecForTask`), tracks `rejected_approaches`, and routes verification to **independent cross-driver reviewers**.
 4. **Prompt wishes aren't governance — Data Products have real blast radius.**
-   Saying *"please don't leak PII or break idempotency"* in a prompt fails under load. SDD Forge enforces safety mechanically at **`$0.00` before LLM review**: `gitleaks`-first secret scanning, read-only SQLite MCP discovery, static SQL/DDL hygiene, ODPS 4.0 + ODCS v3.1 contract checks, `PreToolUse` scope walls, frozen-node fences, and `artifact_sha` / per-REQ `spec_slice_sha` staleness invalidation.
+   Saying *"please don't leak PII or break idempotency"* in a prompt fails under load. SDD Forge enforces safety mechanically at **`$0.00` before LLM review**: `gitleaks`-first secret scanning, read-only SQLite MCP discovery, static SQL/DDL hygiene, ODPS + ODCS contract checks, `PreToolUse` scope walls, frozen-node fences, and `artifact_sha` / per-REQ `spec_slice_sha` staleness invalidation.
 5. **Gate on the cost of undo, not model confidence.**
    Interrupting humans at every trivial step creates review fatigue; going blind full-auto ships broken schemas. Autonomy rungs (`--rung draft` / `autopilot`) and deterministic diff undo tiers (`NO_UNDO` / `CLEANUP_UNDO` / `ONE_CLICK_UNDO`) let agents finish every reversible step and park cleanly **once** with a self-contained **4-box Human Approval Evidence Package**.
 6. **Compose proven craft instead of reinventing everything.**
@@ -66,7 +66,7 @@ SDD Forge is built on **7 non-negotiable pillars** that keep it portable, audita
 | Pillar | Principle | How SDD Forge Implements It |
 |---|---|---|
 | **1. Canonical Core, Plug-Anything Edges** | Specs and governance are your durable IP; runtimes, spec tools, LLMs, and orchestrators are swappable adapters. | One source of truth in `.sdd/` compiles deterministically to any combination of Runtimes, Spec Engines, Domain Packs, Worker Drivers (`claude-cli`, `codex-cli`, `antigravity-cli`, `openhands`, `mock`), Orchestrators (`local`, `kestra`, `symphony`), VCS (`local-git`, `github`, `gitlab`), and Context Graphs (`codegraph`, `graphify`, `builtin`) — guarded by `compile --check`. |
-| **2. Mechanical Guardrails Before LLM Judgment** | Never pay an LLM (or interrupt a human) to catch defects a deterministic script can block for `$0.00`. | Stage gatekeepers (`sdd check --stage`), `gitleaks`-first secret scanning, static SQL/DDL hygiene, ODPS 4.0 / ODCS v3.1 schema validation, `PreToolUse` `output_paths` walls, frozen-node fences, and SHA-256 upstream lock checks run before any LLM review. |
+| **2. Mechanical Guardrails Before LLM Judgment** | Never pay an LLM (or interrupt a human) to catch defects a deterministic script can block for `$0.00`. | Stage gatekeepers (`sdd check --stage`), `gitleaks`-first secret scanning, static SQL/DDL hygiene, ODPS / ODCS schema validation, `PreToolUse` `output_paths` walls, frozen-node fences, and SHA-256 upstream lock checks run before any LLM review. |
 | **3. Separation of Powers (Independent Verification)** | The agent that writes a spec or code slice must never be the sole judge of its own work. | Read-only phase reviewers (`stage_reviewer`), parallel two-axis Stage 5 reviewers (`reviewer_standards` ∥ `reviewer_spec`), and verification-only Stage 6 `verifier` workers can run on completely separate drivers/models with strict JSON verdicts. |
 | **4. Harness, Loop & Graph Reliability** | Treat agent execution like a distributed system, not a chat thread. | Explicit state machine over `.sdd/context.yaml`, `artifact_sha` / per-REQ `spec_slice_sha` staleness invalidation, distinct terminal states (`STALLED`, `BUDGET_EXCEEDED`, `ENVIRONMENT_FAILURE`, `NO_CHANGE`), bounded fix-cycle circuit breakers, `rejected_approaches` memory, and idempotent VCS `actionId`s. |
 | **5. Sparse Context & Cost Discipline** | Context bloat destroys both quality and budgets; workers should read only what they need. | Fresh stateless workers receive sparse pointers, task-scoped `REQ-*` spec slices (`>70%` token reduction), and structural navigation via Context Graph MCP — paired with pre-flight USD estimates, `$0.00` `--if-changed` no-op skips, and `factory retro` re-read/cache waste audits. |
@@ -118,7 +118,7 @@ See **[docs/README.md](docs/README.md)** for the full index. Docs are split into
 |---|---|---|---|
 | **Agent Runtimes** | `all` *(the first three)* | Claude Code (`.claude/`, `CLAUDE.md`, `.mcp.json`), OpenAI Codex (`.agents/`, `AGENTS.md`), Antigravity (`.agent/`, `GEMINI.md`); on request: Cursor, GitHub Copilot, Gemini CLI, OpenCode, Zed, Kiro CLI (shared `.agents/`, `AGENTS.md`) | [adapters/runtimes/](adapters/runtimes/) & [src/adapters/runtimes.ts](src/adapters/runtimes.ts) |
 | **Spec Engines** | `all` | Native `.sdd/`, OpenSpec (`openspec/`), GitHub Spec Kit (`.specify/`, `specs/`), Kiro (`.kiro/`) | [adapters/spec-engines/](adapters/spec-engines/) & [src/adapters/spec-engines.ts](src/adapters/spec-engines.ts) |
-| **Domain Packs** | none in your repository; the data packs for products in this one | **Data Engineering** (`data-engineering`), **Open Data Product** (`open-data-product`, ODPS 4.0 + ODCS v3.1), **AI Data Product** (`ai-data-product`), **Backend API** (`backend-api`), **DevOps Platform** (`devops-platform`) | [skills/packs/](skills/packs/) |
+| **Domain Packs** | none in your repository; the data packs for products in this one | **Data Engineering** (`data-engineering`), **Open Data Product** (`open-data-product`, ODPS + ODCS), **AI Data Product** (`ai-data-product`), **Backend API** (`backend-api`), **DevOps Platform** (`devops-platform`) | [skills/packs/](skills/packs/) |
 | **Agent Factory & Drivers** | `none` *(opt-in)* | Modes: `none` \| `in-session` \| `headless` \| `all`; Drivers: `claude-cli` \| `codex-cli` \| `antigravity-cli` \| `openhands` \| `mock` | [src/factory/](src/factory/) & [src/factory/drivers/index.ts](src/factory/drivers/index.ts) |
 | **Orchestrator Runners** | **`local`** *(zero Docker)* | `local` (Bun), `kestra` (`.kestra/sdd-factory.yaml` + [infra/kestra-openhands/](infra/kestra-openhands/)), `symphony` (`WORKFLOW.md`) | [src/adapters/factory-runners.ts](src/adapters/factory-runners.ts) |
 | **VCS / Pull Requests** | `local-git` (`cli`) | `local-git`, `github`, `gitlab`, `disabled` over `cli` or `mcp` | [src/factory/vcs/index.ts](src/factory/vcs/index.ts) & [scripts/mcp/git-pr-mcp.ts](scripts/mcp/git-pr-mcp.ts) |
@@ -162,7 +162,7 @@ bun run factory retro     # Operational retro: Harness/Loop/Graph layer attribut
 bun run skills list       # Product-scoped skills & opt-in Skill Scout (`skills scout [--apply]`, `skills add <path|repo/skill>`, `skills promote <name>`, `skills check`)
 bun run evolve list       # Self-Improvement & AI Arena (`evolve scout [--web | --offline] [--driver a,b --skeptic-driver c]`, `evolve inbox add|list|archive`, `evolve from-run`, `evolve apply IMP-XXX`, `evolve reject IMP-XXX`)
 bun run observe scan      # Check finished Claude Code sessions with three free rules: false "tests pass" claims, bypassed hooks (`observe show|label <id>`, `observe stats`)
-bun run reconcile         # Strongly typed JSON Schema validation (.sdd/*.yaml) + contract-driven ODCS v3.1 live SQLite reconciliation (`--json`, `--db`, `--contract`)
+bun run reconcile         # Strongly typed JSON Schema validation (.sdd/*.yaml) + contract-driven ODCS live SQLite reconciliation (`--json`, `--db`, `--contract`)
 bun run secrets:check     # gitleaks-first staged secret scanner (plus zero-dep fallback & Git pre-commit hook)
 bun src/cli.ts check --stage <inputs|explainer|interviewer|spec|planner|code|review|etl|ai> # Mechanical stage, inputs hygiene (PII/env-only/size), secret, ODPS/ODCS, SQL/DDL, ETL & AI gatekeeper
 bun src/cli.ts slice --task <T-01> # Emit task-scoped REQ-* spec slice for low-token implementation
@@ -229,16 +229,16 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 │       └── production-factory-deployment.md
 ├── infra/kestra-openhands/              # Opt-in self-hosted Kestra + OpenHands Docker Compose stack (local stays default)
 ├── improvements/                        # Curated downloadable improvement specs (`proposals/`, `adopted/`, `rejected/`, `inbox/`, `sources.yaml`, `arena-runs/`)
-├── schemas/                             # JSON Schemas for config, context, skills, tools, upstream, ODPS 4.0, & ODCS v3.1
+├── schemas/                             # JSON Schemas for config, context, skills, tools and upstream; the official ODPS and ODCS schemas in official/
 ├── .sdd/                                # Framework-level workspace config (workspace.yaml active project + upstream.yaml pins)
 ├── skills/
 │   ├── core/                            # 13 portable domain-agnostic SKILL.md workflows (sdd-start..sdd-docs, sdd-qa, + optional sdd-factory)
-│   ├── standalone/                      # Copy-anywhere drop-in skill bundles with zero SDD dependency (`black-box-qa/` + co-located README, references/, templates/, self-contained scripts/)
+│   ├── standalone/                      # Copy-anywhere drop-in skill bundles with zero SDD dependency (`black-box-qa/`, `data-product/` + co-located README, references/, templates/, self-contained scripts/)
 │   ├── upstream/                        # Pinned read-only craft skills/hooks synced from mattpocock, pstack, addyosmani (SHA-256 locked)
 │   └── packs/
 │       ├── data-engineering/            # Pack #1: /sdd-scan, /sdd-reconcile, PII/MERGE/null-guard gates
 │       ├── backend-api/                 # Pack #2: /sdd-api-scan, /sdd-smoke-verify, OpenAPI/authz/idempotency gates
-│       ├── open-data-product/           # Pack #3: /sdd-odps-scan, /sdd-odps-author, /sdd-odps-verify (ODPS 4.0 + ODCS v3.1)
+│       ├── open-data-product/           # Pack #3: /sdd-odps-scan, /sdd-odps-author, /sdd-odps-verify (ODPS + ODCS)
 │       ├── ai-data-product/             # Pack #4: /sdd-ai-scan, /sdd-ai-eval, PII-to-LLM/model-pinning/eval gates & Gate 6 escalation
 │       └── devops-platform/             # Pack #5: /sdd-infra-scan, /sdd-deploy-verify, supply-chain/IAM/rollback gates & OSS linter discovery
 ├── adapters/
@@ -253,7 +253,7 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 ├── evals/                               # 5-tier offline eval suite (96 evals) + opt-in Promptfoo live LLM pressure evals (promptfoo.yaml)
 ├── .github/workflows/ci.yml             # Automated GitHub Actions CI (check:all, gitleaks, fuzz, garden + manual live Promptfoo dispatch)
 ├── data-products/
-│   ├── commerce/customer-orders/        # TypeScript/Bun + SQLite Data Product (ODPS 4.0 + ODCS v3.1 + 26/26 delivery checks)
+│   ├── commerce/customer-orders/        # TypeScript/Bun + SQLite Data Product (ODPS + ODCS + 26/26 delivery checks)
 │   ├── examples/retail-sales-starter/   # Full declarative `bun run onboard` starter example (`inputs/{onboard.yaml,requirements-brief.md}`, `ONBOARDING.md`, `.sdd/`, ODPS/ODCS, compiled runtimes)
 │   └── weather/lviv-weather-forecast/   # End-to-end Python + Open-Meteo -> Apache Iceberg -> SQLite -> HTML App (69 pytest tests, 100/100 garden)
 └── scripts/validate-sdd.mjs             # Deterministic structural & frontmatter validator

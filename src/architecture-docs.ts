@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { buildProjectCostReport } from "./cost-tracker.ts";
 import { computeTaskWaves, resolveEffectiveGates, type LoadedProject } from "./loader.ts";
+import type { DataProduct } from "./data-product/product.ts";
+import { PRODUCT_FILE, readProjectProduct } from "./data-product/project.ts";
 import type { ConfirmedDecision, TaskItem } from "./types.ts";
 
 export interface AdrRecord {
@@ -545,7 +547,7 @@ function detectTechStackAndComponents(
   project: LoadedProject,
   sqliteTables: SqliteTableMeta[],
   sourceFiles: string[],
-  odpsDoc: any,
+  product: DataProduct | undefined,
   odcsDoc: any,
 ): ComponentTechProfile {
   const rootDir = project.rootDir;
@@ -557,7 +559,7 @@ function detectTechStackAndComponents(
   const hasPy = allCodeFiles.some((f) => f.endsWith(".py")) || fs.existsSync(path.join(rootDir, "pyproject.toml"));
   const hasSql = allCodeFiles.some((f) => f.endsWith(".sql")) || fs.existsSync(path.join(rootDir, "dbt_project.yml"));
   const hasSqlite = sqliteTables.length > 0 || fs.existsSync(path.join(rootDir, "data/warehouse.sqlite"));
-  const hasOdps = Boolean(odpsDoc?.product);
+  const hasOdps = Boolean(product);
   const hasOdcs = Boolean(odcsDoc?.apiVersion);
 
   const runtimeParts: string[] = [];
@@ -578,17 +580,11 @@ function detectTechStackAndComponents(
     }
   }
 
-  // Output ports from ODPS 4.0
-  const outputPorts: Array<{ name: string; format: string; protocol: string }> = [];
-  if (odpsDoc?.product?.dataAccess && typeof odpsDoc.product.dataAccess === "object") {
-    for (const [name, port] of Object.entries<any>(odpsDoc.product.dataAccess)) {
-      outputPorts.push({
-        name,
-        format: String(port?.format ?? "table"),
-        protocol: String(port?.outputPortType ?? "SQL"),
-      });
-    }
-  }
+  const outputPorts = (product?.outputPorts ?? []).map((port) => ({
+    name: port.name,
+    format: port.format ?? "table",
+    protocol: port.type ?? "SQL",
+  }));
 
   const techRows: TechStackRow[] = [
     {
@@ -610,7 +606,7 @@ function detectTechStackAndComponents(
   if (hasOdps || hasOdcs) {
     techRows.push({
       layer: "Data Contracts & Metadata",
-      technology: [hasOdps ? `ODPS ${odpsDoc.version ?? "4.0"}` : "", hasOdcs ? `ODCS ${odcsDoc.apiVersion}` : ""]
+      technology: [hasOdps ? `ODPS ${product!.specVersion}` : "", hasOdcs ? `ODCS ${odcsDoc.apiVersion}` : ""]
         .filter(Boolean)
         .join(" + "),
       role: "Declarative product descriptor, SLAs, column lineage, PII classification & quality rules",
@@ -707,7 +703,7 @@ function buildMermaidComponentsAndTechDiagram(
     lines.push(`    DB["SQLite Warehouse (data/warehouse.sqlite)"]`);
   }
   if (profile.hasOdps || profile.hasOdcs) {
-    lines.push(`    CONTRACT["ODPS 4.0 + ODCS v3.1 Contracts"]`);
+    lines.push(`    CONTRACT["ODPS Product + ODCS Contracts"]`);
   }
   lines.push(`    AUDIT["Append-Only Audit TSV (.sdd/audit/)"]`);
   lines.push("  end");
@@ -822,16 +818,11 @@ export function generateSolutionArchitectureDoc(
   const sourceFiles = listSourceFiles(project.rootDir);
   const costReport = buildProjectCostReport(project);
 
-  // Optional ODPS 4.0 + ODCS v3.1 metadata
-  const odpsPath = path.join(project.rootDir, "odps.yaml");
-  const odpsDoc: any = fs.existsSync(odpsPath) ? Bun.YAML.parse(fs.readFileSync(odpsPath, "utf8")) : null;
-  const odpsDetails =
-    odpsDoc?.product?.details?.en ??
-    (odpsDoc?.product?.details ? Object.values<any>(odpsDoc.product.details)[0] : null);
-  const odcsContractUrl = odpsDoc?.product?.contract?.contractURL;
-  const odcsPath =
-    typeof odcsContractUrl === "string" ? path.resolve(project.rootDir, odcsContractUrl) : null;
-  const odcsDoc: any = odcsPath && fs.existsSync(odcsPath) ? Bun.YAML.parse(fs.readFileSync(odcsPath, "utf8")) : null;
+  // The data product and its first contract, when the project has them
+  const odpsPath = path.join(project.rootDir, PRODUCT_FILE);
+  const projectProduct = readProjectProduct(odpsPath);
+  const product = projectProduct?.product;
+  const odcsDoc: any = projectProduct?.contracts[0]?.doc ?? null;
   const odcsTable = Array.isArray(odcsDoc?.schema) ? odcsDoc.schema[0] : null;
   const odcsCols: any[] = Array.isArray(odcsTable?.properties) ? odcsTable.properties : [];
 
@@ -874,7 +865,7 @@ export function generateSolutionArchitectureDoc(
       ? ((specVersions[specVersions.length - 1] as any).version ?? (specVersions[specVersions.length - 1] as any).id ?? "1")
       : "0.1.0";
 
-  const techProfile = detectTechStackAndComponents(project, sqliteTables, sourceFiles, odpsDoc, odcsDoc);
+  const techProfile = detectTechStackAndComponents(project, sqliteTables, sourceFiles, product, odcsDoc);
 
   const sections = [
     "1. Executive Overview & Product Identity",
@@ -913,21 +904,13 @@ export function generateSolutionArchitectureDoc(
     `| VCS / PR | ${project.context.pull_request ? `\`${project.context.pull_request.id}\` (\`${project.context.pull_request.branch}\` -> \`${project.context.pull_request.base_branch}\`, status: \`${project.context.pull_request.status}\`)` : "local workspace"} |`,
   ];
 
-  if (odpsDoc?.product) {
-    const productId = odpsDetails?.productID ?? odpsDoc.product.productID ?? "—";
-    const odpsVer = odpsDoc.version ?? odpsDoc.product.version ?? "4.0";
-    const visibility = odpsDetails?.visibility ?? odpsDoc.product.visibility ?? "—";
-    const owner =
-      odpsDoc.product.dataHolder?.owner ??
-      odpsDoc.product.dataHolder?.organization ??
-      odpsDoc.product.dataHolder?.legalName ??
-      "—";
+  if (product) {
     md.push(
-      `| ODPS 4.0 Product | \`${productId}\` (ODPS v\`${odpsVer}\`, visibility: \`${visibility}\`, owner: \`${owner}\`) |`,
+      `| ODPS Product | \`${product.id ?? "—"}\` (ODPS \`${product.specVersion}\`, visibility: \`${product.visibility ?? "—"}\`, owner: \`${product.owner ?? "—"}\`) |`,
     );
   }
-  if (odpsDetails?.description) {
-    md.push("", odpsDetails.description.trim());
+  if (product?.description) {
+    md.push("", product.description.trim());
   }
 
   md.push(
@@ -1123,7 +1106,7 @@ export function generateSolutionArchitectureDoc(
     ["Technical Design", project.context.artifacts?.design_path],
     ["Task DAG", project.context.artifacts?.tasks_path],
     ["ADR Index", path.relative(project.rootDir, adrSync.readmePath).replaceAll("\\", "/")],
-    ["ODPS 4.0 Manifest", fs.existsSync(odpsPath) ? "odps.yaml" : null],
+    ["ODPS Product File", fs.existsSync(odpsPath) ? "odps.yaml" : null],
     ["Delivery Report (Markdown)", "reports/sdd-delivery-report.md"],
     ["Delivery Report (HTML)", "reports/sdd-delivery-report.html"],
   ];

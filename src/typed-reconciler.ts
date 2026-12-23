@@ -2,13 +2,17 @@ import { Database } from "bun:sqlite";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fillPlaceholders, judge, readQualityRules, type OdcsQualityRule } from "./odcs-quality.ts";
 import { isValidCalendarDate, isValidIsoTimestamp, validateProjectSchemas, type ProjectSchemaValidationReport } from "./typed-validator.ts";
 
 export type OdcsLogicalType = "string" | "number" | "integer" | "boolean" | "date" | "timestamp" | "object" | "array";
 
 export interface OdcsPropertySpec {
   name: string;
-  logicalType: OdcsLogicalType;
+  /** The column name in the database, when it differs from `name`. */
+  physicalName?: string;
+  /** Absent when the contract does not say; then the type is not checked. */
+  logicalType?: OdcsLogicalType;
   physicalType?: string;
   primaryKey?: boolean;
   primaryKeyPosition?: number;
@@ -31,23 +35,6 @@ export interface OdcsTableSpec {
   properties: OdcsPropertySpec[];
 }
 
-export interface OdcsQualityRule {
-  type: "library" | "sql" | "text" | "custom";
-  dimension?: string;
-  metric?: string;
-  description?: string;
-  query?: string;
-  severity?: "error" | "warning" | "info";
-  mustBe?: number;
-  mustBeNot?: number;
-  mustBeGreaterThan?: number;
-  mustBeGreaterThanOrEqualTo?: number;
-  mustBeLessThan?: number;
-  mustBeLessThanOrEqualTo?: number;
-  mustBeBetween?: [number, number];
-  arguments?: Record<string, unknown>;
-}
-
 export interface ParsedOdcsContract {
   filePath: string;
   id: string;
@@ -57,6 +44,8 @@ export interface ParsedOdcsContract {
   servers: Array<{ server: string; type: string; location?: string; path?: string }>;
   tables: OdcsTableSpec[];
   quality: OdcsQualityRule[];
+  /** The contract has `quality` at the top level, where the standard does not allow it. */
+  hasTopLevelQuality: boolean;
 }
 
 export interface NumericColumnProfile {
@@ -122,6 +111,8 @@ export interface TypedContractReconciliationReport {
   executedAt: string;
   tables: TableReconciliationResult[];
   qualityChecks: QualityCheckResult[];
+  /** Quality rules this check could not run, each with the reason. */
+  notEvaluated: string[];
   errors: string[];
   warnings: string[];
   auditReportPath?: string;
@@ -146,7 +137,7 @@ function quoteIdent(ident: string): string {
   return `"${ident}"`;
 }
 
-function isCompatibleSqliteType(logicalType: OdcsLogicalType, declaredRaw: string): boolean {
+function isCompatibleSqliteType(logicalType: OdcsLogicalType | undefined, declaredRaw: string): boolean {
   const decl = declaredRaw.trim().toUpperCase();
   if (!decl) return true; // SQLite allows untyped expressions in views
   switch (logicalType) {
@@ -166,6 +157,11 @@ function isCompatibleSqliteType(logicalType: OdcsLogicalType, declaredRaw: strin
     default:
       return true;
   }
+}
+
+/** The value of a contract property in a row, whether the row uses physical or contract names. */
+function cell(row: Record<string, unknown>, prop: OdcsPropertySpec): unknown {
+  return row[prop.physicalName && prop.physicalName in row ? prop.physicalName : prop.name];
 }
 
 function validateCellValue(value: unknown, prop: OdcsPropertySpec): string | null {
@@ -267,30 +263,11 @@ function validateCellValue(value: unknown, prop: OdcsPropertySpec): string | nul
   return null;
 }
 
-function evaluateNumericAssertion(observed: number, rule: OdcsQualityRule): { ok: boolean; expected: string } {
-  if (typeof rule.mustBe === "number") {
-    return { ok: observed === rule.mustBe, expected: `== ${rule.mustBe}` };
-  }
-  if (typeof rule.mustBeNot === "number") {
-    return { ok: observed !== rule.mustBeNot, expected: `!= ${rule.mustBeNot}` };
-  }
-  if (typeof rule.mustBeGreaterThan === "number") {
-    return { ok: observed > rule.mustBeGreaterThan, expected: `> ${rule.mustBeGreaterThan}` };
-  }
-  if (typeof rule.mustBeGreaterThanOrEqualTo === "number") {
-    return { ok: observed >= rule.mustBeGreaterThanOrEqualTo, expected: `>= ${rule.mustBeGreaterThanOrEqualTo}` };
-  }
-  if (typeof rule.mustBeLessThan === "number") {
-    return { ok: observed < rule.mustBeLessThan, expected: `< ${rule.mustBeLessThan}` };
-  }
-  if (typeof rule.mustBeLessThanOrEqualTo === "number") {
-    return { ok: observed <= rule.mustBeLessThanOrEqualTo, expected: `<= ${rule.mustBeLessThanOrEqualTo}` };
-  }
-  if (Array.isArray(rule.mustBeBetween) && rule.mustBeBetween.length === 2) {
-    const [lo, hi] = rule.mustBeBetween;
-    return { ok: observed >= lo && observed <= hi, expected: `between [${lo}, ${hi}]` };
-  }
-  return { ok: observed === 0, expected: "== 0 (default)" };
+/** ODCS 3.2 lists allowed values in `enum` on the property; older contracts of ours use `logicalTypeOptions.enum`. */
+function readTypeOptions(property: Record<string, unknown>): OdcsPropertySpec["logicalTypeOptions"] {
+  const options = property.logicalTypeOptions as OdcsPropertySpec["logicalTypeOptions"];
+  if (!Array.isArray(property.enum)) return options && typeof options === "object" ? options : undefined;
+  return { ...options, enum: property.enum.map((e) => (e && typeof e === "object" ? (e as { value: unknown }).value : e)) };
 }
 
 /**
@@ -320,41 +297,21 @@ export function parseOdcsContract(filePath: string): ParsedOdcsContract {
         properties: Array.isArray(t.properties)
           ? (t.properties as Array<Record<string, unknown>>).map((p) => ({
               name: String(p.name ?? ""),
-              logicalType: String(p.logicalType ?? "string") as OdcsLogicalType,
+              physicalName: typeof p.physicalName === "string" ? p.physicalName : undefined,
+              logicalType: typeof p.logicalType === "string" ? (p.logicalType as OdcsLogicalType) : undefined,
               physicalType: typeof p.physicalType === "string" ? p.physicalType : undefined,
               primaryKey: Boolean(p.primaryKey),
               primaryKeyPosition: typeof p.primaryKeyPosition === "number" ? p.primaryKeyPosition : undefined,
               required: Boolean(p.required),
               unique: Boolean(p.unique),
               classification: typeof p.classification === "string" ? p.classification : undefined,
-              logicalTypeOptions:
-                p.logicalTypeOptions && typeof p.logicalTypeOptions === "object"
-                  ? (p.logicalTypeOptions as OdcsPropertySpec["logicalTypeOptions"])
-                  : undefined,
+              logicalTypeOptions: readTypeOptions(p),
             }))
           : [],
       }))
     : [];
 
-  const quality: OdcsQualityRule[] = Array.isArray(doc.quality)
-    ? (doc.quality as Array<Record<string, unknown>>).map((q) => ({
-        type: String(q.type ?? "custom") as OdcsQualityRule["type"],
-        dimension: typeof q.dimension === "string" ? q.dimension : undefined,
-        metric: typeof q.metric === "string" ? q.metric : undefined,
-        description: typeof q.description === "string" ? q.description : undefined,
-        query: typeof q.query === "string" ? q.query : undefined,
-        severity: (q.severity as OdcsQualityRule["severity"]) ?? "error",
-        mustBe: typeof q.mustBe === "number" ? q.mustBe : undefined,
-        mustBeNot: typeof q.mustBeNot === "number" ? q.mustBeNot : undefined,
-        mustBeGreaterThan: typeof q.mustBeGreaterThan === "number" ? q.mustBeGreaterThan : undefined,
-        mustBeGreaterThanOrEqualTo:
-          typeof q.mustBeGreaterThanOrEqualTo === "number" ? q.mustBeGreaterThanOrEqualTo : undefined,
-        mustBeLessThan: typeof q.mustBeLessThan === "number" ? q.mustBeLessThan : undefined,
-        mustBeLessThanOrEqualTo: typeof q.mustBeLessThanOrEqualTo === "number" ? q.mustBeLessThanOrEqualTo : undefined,
-        mustBeBetween: Array.isArray(q.mustBeBetween) ? (q.mustBeBetween as [number, number]) : undefined,
-        arguments: q.arguments && typeof q.arguments === "object" ? (q.arguments as Record<string, unknown>) : undefined,
-      }))
-    : [];
+  const { rules, hasTopLevelRules } = readQualityRules(doc);
 
   return {
     filePath: full,
@@ -364,7 +321,8 @@ export function parseOdcsContract(filePath: string): ParsedOdcsContract {
     status: String(doc.status ?? "draft"),
     servers,
     tables,
-    quality,
+    quality: rules,
+    hasTopLevelQuality: hasTopLevelRules,
   };
 }
 
@@ -383,7 +341,7 @@ export function validateRecordsAgainstOdcsTable(
   const piiLeaks: string[] = [];
   const warnings: string[] = [];
 
-  const declaredNames = new Set(tableSpec.properties.map((p) => p.name));
+  const declaredNames = new Set(tableSpec.properties.flatMap((p) => [p.name, p.physicalName ?? p.name]));
   const pkCols = tableSpec.properties
     .filter((p) => p.primaryKey)
     .sort((a, b) => (a.primaryKeyPosition ?? 99) - (b.primaryKeyPosition ?? 99));
@@ -413,7 +371,7 @@ export function validateRecordsAgainstOdcsTable(
 
     const canonicalCells: unknown[] = [];
     for (const prop of tableSpec.properties) {
-      const val = row[prop.name];
+      const val = cell(row, prop);
       canonicalCells.push(val ?? null);
 
       const err = validateCellValue(val, prop);
@@ -448,7 +406,7 @@ export function validateRecordsAgainstOdcsTable(
     }
 
     if (pkCols.length > 0) {
-      const pkKey = JSON.stringify(pkCols.map((c) => row[c.name] ?? null));
+      const pkKey = JSON.stringify(pkCols.map((c) => cell(row, c) ?? null));
       if (seenPk.has(pkKey) && uniquenessErrors.length < maxErrors) {
         uniquenessErrors.push(`Duplicate primary key (${pkCols.map((c) => c.name).join(",")}) at row ${i}`);
       }
@@ -456,7 +414,7 @@ export function validateRecordsAgainstOdcsTable(
     }
 
     for (const u of uniqueCols) {
-      const v = row[u.name];
+      const v = cell(row, u);
       if (v === null || v === undefined) continue;
       const set = seenUnique.get(u.name)!;
       const key = JSON.stringify(v);
@@ -583,6 +541,112 @@ export function reconcileSourceToTarget(
   }
 }
 
+type Row = Record<string, unknown>;
+
+/** The number a library metric counts, or undefined for a metric this check does not know. */
+function countMetric(db: Database, rule: OdcsQualityRule, tables: Set<string>): { count: number; detail?: string } | undefined {
+  const table = quoteIdent(rule.scope.table!);
+  const count = (sql: string) => Number(Object.values(db.query(sql).get() as Row)[0]);
+  const columnName = (name: unknown) => quoteIdent(rule.scope.columns.get(String(name)) ?? String(name));
+  const args = rule.arguments;
+
+  if (rule.metric === "rowCount") return { count: count(`SELECT COUNT(*) FROM ${table}`) };
+  // Not in the standard: compares the row count with another table in the same database.
+  if (rule.metric === "rowCountMatch" && typeof args.source === "string" && tables.has(args.source)) {
+    const target = count(`SELECT COUNT(*) FROM ${table}`);
+    const source = count(`SELECT COUNT(*) FROM ${quoteIdent(args.source)}`);
+    return { count: Math.abs(target - source), detail: `target=${target}, source=${source}` };
+  }
+  if (rule.metric === "duplicateValues" && Array.isArray(args.properties)) {
+    const columns = args.properties.map(columnName).join(", ");
+    return {
+      count: count(`SELECT (SELECT COUNT(*) FROM ${table}) - (SELECT COUNT(*) FROM (SELECT DISTINCT ${columns} FROM ${table}))`),
+    };
+  }
+  if (!rule.scope.column) return undefined;
+
+  const column = quoteIdent(rule.scope.column);
+  if (rule.metric === "nullValues") return { count: count(`SELECT COUNT(*) FROM ${table} WHERE ${column} IS NULL`) };
+  if (rule.metric === "duplicateValues") return { count: count(`SELECT COUNT(${column}) - COUNT(DISTINCT ${column}) FROM ${table}`) };
+
+  const countWhere = (counts: (value: unknown) => boolean) =>
+    (db.query(`SELECT ${column} AS v, COUNT(*) AS n FROM ${table} GROUP BY ${column}`).all() as Array<{ v: unknown; n: number }>)
+      .filter((g) => counts(g.v))
+      .reduce((sum, g) => sum + g.n, 0);
+  if (rule.metric === "missingValues") {
+    const missing = new Set((Array.isArray(args.missingValues) ? args.missingValues : [null, ""]).map(String));
+    return { count: countWhere((v) => missing.has(String(v))) };
+  }
+  if (rule.metric === "invalidValues") {
+    const valid = Array.isArray(args.validValues) ? new Set(args.validValues.map(String)) : undefined;
+    const pattern = typeof args.pattern === "string" ? new RegExp(args.pattern) : undefined;
+    if (!valid && !pattern) return undefined;
+    return {
+      count: countWhere((v) => v !== null && ((valid && !valid.has(String(v))) || (pattern && !pattern.test(String(v))) || false)),
+    };
+  }
+  return undefined;
+}
+
+function evaluateQualityRule(
+  db: Database,
+  rule: OdcsQualityRule,
+  existingTables: Set<string>,
+): QualityCheckResult | { notEvaluated: string } {
+  const skip = (reason: string) => ({ notEvaluated: `Quality rule '${rule.label}' was not evaluated: ${reason}` });
+  const base = { label: rule.label, severity: rule.severity };
+  const ruleType = rule.type === "library" ? `library:${rule.metric}` : rule.type;
+
+  if (rule.type === "text") return skip("it is a text rule for people");
+  if (rule.type === "custom") return skip(`it is for another tool (${rule.engine ?? "no engine named"})`);
+  if (rule.bounds.length === 0) return skip("it has no operator such as mustBe");
+
+  if (rule.type === "library") {
+    if (!rule.metric) return skip("it names no metric");
+    if (!rule.scope.table || !existingTables.has(rule.scope.table)) {
+      return { ...base, ruleType, ok: false, observed: null, expected: "target table present", detail: "The table of this rule is not in the database." };
+    }
+    const counted = countMetric(db, rule, existingTables);
+    if (!counted) return skip(`metric '${rule.metric}' is not supported here, or its arguments are missing`);
+    const total = rule.percent ? Number((db.query(`SELECT COUNT(*) AS n FROM ${quoteIdent(rule.scope.table)}`).get() as { n: number }).n) : 0;
+    const observed = rule.percent ? (total === 0 ? 0 : (counted.count * 100) / total) : counted.count;
+    return { ...base, ruleType, observed, ...judge(observed, rule), ...(counted.detail ? { detail: counted.detail } : {}) };
+  }
+
+  if (!rule.query) return skip("it has no query");
+  let sql: string;
+  try {
+    sql = fillPlaceholders(rule.query, rule.scope, quoteIdent);
+  } catch (err) {
+    return skip(err instanceof Error ? err.message : String(err));
+  }
+  if (!/^(SELECT|WITH)\b/i.test(sql) || WRITE_SQL_RE.test(sql)) {
+    return {
+      ...base,
+      ruleType,
+      severity: "error",
+      ok: false,
+      observed: null,
+      expected: "read-only SELECT",
+      detail: `Blocked non-readonly ODCS SQL quality query: ${sql.slice(0, 100)}`,
+    };
+  }
+  try {
+    const row = db.query(sql).get() as Row | null;
+    const value = row ? Object.values(row)[0] : null;
+    const observed = value === null || value === "" || Number.isNaN(Number(value)) ? null : Number(value);
+    return {
+      ...base,
+      ruleType,
+      observed,
+      ...judge(observed, rule),
+      ...(observed === null ? { detail: "The query returned no number." } : {}),
+    };
+  } catch (err) {
+    return { ...base, ruleType, ok: false, observed: null, expected: "valid SQL", detail: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 /**
  * Contract-Driven Strongly Typed Reconciliation:
  * Validates live SQLite tables, physical/logical types, PK/unique constraints, row-level types,
@@ -595,7 +659,10 @@ export function reconcileOdcsContractAgainstSqlite(
 ): TypedContractReconciliationReport {
   const resolvedRoot = path.resolve(projectRoot);
   const contract = parseOdcsContract(contractPath);
-  const sqliteServer = contract.servers.find((s) => s.type === "sqlite");
+  // ODCS has no server type for SQLite, so a valid contract says `custom` (or `local`) and gives the file.
+  const sqliteServer =
+    contract.servers.find((s) => s.type === "sqlite") ??
+    contract.servers.find((s) => /\.(sqlite3?|db)$/i.test(s.path ?? s.location ?? ""));
   const serverRel = sqliteServer?.location ?? sqliteServer?.path;
   const dbPath = opts?.dbPath
     ? path.resolve(resolvedRoot, opts.dbPath)
@@ -607,6 +674,7 @@ export function reconcileOdcsContractAgainstSqlite(
   const warnings: string[] = [];
   const tableResults: TableReconciliationResult[] = [];
   const qualityChecks: QualityCheckResult[] = [];
+  const notEvaluated: string[] = [];
 
   if (!dbPath || !fs.existsSync(dbPath)) {
     errors.push(
@@ -620,6 +688,7 @@ export function reconcileOdcsContractAgainstSqlite(
       executedAt: new Date().toISOString(),
       tables: [],
       qualityChecks: [],
+      notEvaluated,
       errors,
       warnings,
     };
@@ -665,7 +734,7 @@ export function reconcileOdcsContractAgainstSqlite(
       const tableWarnings: string[] = [];
 
       for (const prop of tableSpec.properties) {
-        const live = liveCols.get(prop.name);
+        const live = liveCols.get(prop.physicalName ?? prop.name);
         if (!live) {
           schemaErrors.push(`Missing declared column '${tName}.${prop.name}' (expected ${prop.logicalType})`);
           continue;
@@ -684,7 +753,7 @@ export function reconcileOdcsContractAgainstSqlite(
       }
 
       // Check for undocumented extra columns (block immediately if raw PII!)
-      const declaredCols = new Set(tableSpec.properties.map((p) => p.name));
+      const declaredCols = new Set(tableSpec.properties.map((p) => p.physicalName ?? p.name));
       for (const liveName of liveCols.keys()) {
         if (!declaredCols.has(liveName)) {
           if (RAW_PII_COL_RE.test(liveName) && !liveName.toLowerCase().endsWith("_hash")) {
@@ -697,9 +766,9 @@ export function reconcileOdcsContractAgainstSqlite(
 
       // Deterministic ordered row scan for row-level typed validation + content digest
       const pkOrderCols = tableSpec.properties
-        .filter((p) => p.primaryKey && liveCols.has(p.name))
+        .filter((p) => p.primaryKey && liveCols.has(p.physicalName ?? p.name))
         .sort((a, b) => (a.primaryKeyPosition ?? 99) - (b.primaryKeyPosition ?? 99))
-        .map((p) => quoteIdent(p.name));
+        .map((p) => quoteIdent(p.physicalName ?? p.name));
       const orderClause = pkOrderCols.length > 0 ? ` ORDER BY ${pkOrderCols.join(", ")}` : "";
       const liveRows = db.query(`SELECT * FROM ${quoteIdent(tName)}${orderClause}`).all() as Array<Record<string, unknown>>;
 
@@ -721,146 +790,21 @@ export function reconcileOdcsContractAgainstSqlite(
       warnings.push(...rowRes.warnings);
     }
 
-    // 3. Executable ODCS quality[] rules (library + read-only sql)
+    // 3. Quality rules: each one is run or listed as not evaluated
+    if (contract.hasTopLevelQuality) {
+      warnings.push("Quality rules are at the top level of the contract. ODCS allows them only under schema[] or its properties.");
+    }
     for (const rule of contract.quality) {
-      const severity = rule.severity ?? "error";
-      if (rule.type === "library" && rule.metric) {
-        const propName = typeof rule.arguments?.property === "string" ? rule.arguments.property : undefined;
-        const ownerTable = propName
-          ? contract.tables.find((t) => t.properties.some((p) => p.name === propName))
-          : contract.tables[0];
-
-        if (!ownerTable || !existingTables.has(ownerTable.physicalName)) {
-          const check: QualityCheckResult = {
-            ruleType: `library:${rule.metric}`,
-            label: `${rule.metric}(${propName ?? ownerTable?.physicalName ?? "?"})`,
-            severity,
-            ok: false,
-            observed: null,
-            expected: "target table present",
-            detail: "Could not resolve live target table for ODCS library quality rule.",
-          };
-          qualityChecks.push(check);
-          if (severity === "error") errors.push(`${check.label}: ${check.detail}`);
-          continue;
-        }
-
-        const tIdent = quoteIdent(ownerTable.physicalName);
-        if (rule.metric === "nullValues" && propName) {
-          const cIdent = quoteIdent(propName);
-          const obs = Number((db.query(`SELECT COUNT(*) AS c FROM ${tIdent} WHERE ${cIdent} IS NULL`).get() as { c: number }).c);
-          const evalRes = evaluateNumericAssertion(obs, rule);
-          qualityChecks.push({
-            ruleType: "library:nullValues",
-            label: `nullValues(${ownerTable.physicalName}.${propName})`,
-            severity,
-            ok: evalRes.ok,
-            observed: obs,
-            expected: evalRes.expected,
-          });
-          if (!evalRes.ok && severity === "error") {
-            errors.push(`ODCS quality nullValues(${ownerTable.physicalName}.${propName}) failed: observed=${obs}, expected ${evalRes.expected}`);
-          }
-        } else if (rule.metric === "duplicateValues" && propName) {
-          const cIdent = quoteIdent(propName);
-          const obs = Number(
-            (db.query(`SELECT COUNT(*) - COUNT(DISTINCT ${cIdent}) AS c FROM ${tIdent}`).get() as { c: number }).c,
-          );
-          const evalRes = evaluateNumericAssertion(obs, rule);
-          qualityChecks.push({
-            ruleType: "library:duplicateValues",
-            label: `duplicateValues(${ownerTable.physicalName}.${propName})`,
-            severity,
-            ok: evalRes.ok,
-            observed: obs,
-            expected: evalRes.expected,
-          });
-          if (!evalRes.ok && severity === "error") {
-            errors.push(`ODCS quality duplicateValues(${ownerTable.physicalName}.${propName}) failed: observed=${obs}, expected ${evalRes.expected}`);
-          }
-        } else if (rule.metric === "rowCountMatch" && typeof rule.arguments?.source === "string") {
-          const srcName = rule.arguments.source;
-          if (!existingTables.has(srcName)) {
-            warnings.push(`ODCS quality rowCountMatch skipped: source table '${srcName}' not present in same SQLite DB`);
-            continue;
-          }
-          const tgtCount = Number((db.query(`SELECT COUNT(*) AS c FROM ${tIdent}`).get() as { c: number }).c);
-          const srcCount = Number((db.query(`SELECT COUNT(*) AS c FROM ${quoteIdent(srcName)}`).get() as { c: number }).c);
-          const delta = Math.abs(tgtCount - srcCount);
-          const evalRes = evaluateNumericAssertion(delta, rule);
-          qualityChecks.push({
-            ruleType: "library:rowCountMatch",
-            label: `rowCountMatch(${ownerTable.physicalName} vs ${srcName})`,
-            severity,
-            ok: evalRes.ok,
-            observed: delta,
-            expected: evalRes.expected,
-            detail: `target=${tgtCount}, source=${srcCount}`,
-          });
-          if (!evalRes.ok && severity === "error") {
-            errors.push(`ODCS quality rowCountMatch(${ownerTable.physicalName} vs ${srcName}) failed: delta=${delta} (target=${tgtCount}, source=${srcCount}), expected ${evalRes.expected}`);
-          }
-        } else if (rule.metric === "rowCount") {
-          const obs = Number((db.query(`SELECT COUNT(*) AS c FROM ${tIdent}`).get() as { c: number }).c);
-          const evalRes = evaluateNumericAssertion(obs, rule);
-          qualityChecks.push({
-            ruleType: "library:rowCount",
-            label: `rowCount(${ownerTable.physicalName})`,
-            severity,
-            ok: evalRes.ok,
-            observed: obs,
-            expected: evalRes.expected,
-          });
-          if (!evalRes.ok && severity === "error") {
-            errors.push(`ODCS quality rowCount(${ownerTable.physicalName}) failed: observed=${obs}, expected ${evalRes.expected}`);
-          }
-        }
-      } else if (rule.type === "sql" && rule.query) {
-        const trimmed = rule.query.trim();
-        if (!/^(SELECT|WITH)\b/i.test(trimmed) || WRITE_SQL_RE.test(trimmed)) {
-          const msg = `Blocked non-readonly ODCS SQL quality query: ${trimmed.slice(0, 100)}`;
-          errors.push(msg);
-          qualityChecks.push({
-            ruleType: "sql",
-            label: rule.description ?? "sql-assertion",
-            severity: "error",
-            ok: false,
-            observed: null,
-            expected: "read-only SELECT",
-            detail: msg,
-          });
-          continue;
-        }
-        try {
-          const row = db.query(trimmed).get() as Record<string, unknown> | null;
-          const firstVal = row ? Object.values(row)[0] : null;
-          const obs = Number(firstVal);
-          const evalRes = evaluateNumericAssertion(obs, rule);
-          const label = rule.description ?? trimmed.slice(0, 80);
-          qualityChecks.push({
-            ruleType: "sql",
-            label,
-            severity,
-            ok: evalRes.ok,
-            observed: obs,
-            expected: evalRes.expected,
-          });
-          if (!evalRes.ok && severity === "error") {
-            errors.push(`ODCS SQL quality '${label}' failed: observed=${obs}, expected ${evalRes.expected}`);
-          }
-        } catch (err) {
-          const detail = err instanceof Error ? err.message : String(err);
-          qualityChecks.push({
-            ruleType: "sql",
-            label: rule.description ?? trimmed.slice(0, 80),
-            severity,
-            ok: false,
-            observed: null,
-            expected: "valid SQL execution",
-            detail,
-          });
-          if (severity === "error") errors.push(`ODCS SQL quality error: ${detail}`);
-        }
+      const check = evaluateQualityRule(db, rule, existingTables);
+      if ("notEvaluated" in check) {
+        notEvaluated.push(check.notEvaluated);
+        continue;
+      }
+      qualityChecks.push(check);
+      if (!check.ok && check.severity === "error") {
+        errors.push(
+          `ODCS quality rule '${check.label}' failed: ${check.detail ?? `observed=${check.observed}, expected ${check.expected}`}`,
+        );
       }
     }
   } finally {
@@ -875,6 +819,7 @@ export function reconcileOdcsContractAgainstSqlite(
     executedAt: new Date().toISOString(),
     tables: tableResults,
     qualityChecks,
+    notEvaluated,
     errors,
     warnings,
   };

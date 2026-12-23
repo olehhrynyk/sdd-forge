@@ -13,7 +13,7 @@
 | Governance Profile | `strict` |
 | Active Domain Packs | `data-engineering` |
 | VCS / PR | `PR-1` (`sdd/customer-orders-local` -> `main`, status: `merged`) |
-| ODPS 4.0 Product | `customer-orders-local-v1` (ODPS v`4.0`, visibility: `internal`, owner: `data-product-owner@company.internal`) |
+| ODPS Product | `customer-orders-local-v1` (ODPS `v1.1.0`, visibility: `internal`, owner: `data-product-owner@company.internal`) |
 
 Daily SQLite analytics mart joining latest deduplicated customer snapshots with net order revenue, null guards, salted SHA-256 email hashing, and read-only raw source isolation.
 
@@ -73,7 +73,7 @@ flowchart TB
   end
   subgraph DataLayer["Storage, Contracts & Audit Layer"]
     DB["SQLite Warehouse (data/warehouse.sqlite)"]
-    CONTRACT["ODPS 4.0 + ODCS v3.1 Contracts"]
+    CONTRACT["ODPS Product + ODCS Contracts"]
     AUDIT["Append-Only Audit TSV (.sdd/audit/)"]
   end
   subgraph GovLayer["SDD Governance, MCP & Orchestration"]
@@ -102,7 +102,7 @@ flowchart TB
 | --- | --- | --- | --- |
 | **Runtime & Language** | Bun 1.3+ / TypeScript | Pipeline execution, CLI adapters, unit & property-based test runner (`bun test`) | `package.json`, `src/*.ts` |
 | **Storage / Data Engine** | SQLite (`bun:sqlite`) | Local zero-dependency analytical store with read-only source handles & transactional mart partitions | `data/warehouse.sqlite` |
-| **Data Contracts & Metadata** | ODPS 4.0 + ODCS v3.1.0 | Declarative product descriptor, SLAs, column lineage, PII classification & quality rules | `odps.yaml`, `contracts/odcs/*.odcs.yaml` |
+| **Data Contracts & Metadata** | ODPS v1.1.0 + ODCS v3.1.0 | Declarative product descriptor, SLAs, column lineage, PII classification & quality rules | `odps.yaml`, `contracts/odcs/*.odcs.yaml` |
 | **MCP Tooling & Context Graph** | `sqlite_readonly_mcp`, `sdd_git_pr`, `codegraph` | Read-only DB metadata inspection, code/data context graph, and pluggable VCS/PR transport | `.mcp.json`, `.sdd/tools.yaml` |
 | **AI Agent Runtimes** | `claude-code`, `codex` | Compiled skills, PreToolUse guardrails, and cross-driver execution | `.claude/`, `.agents/`, `CLAUDE.md`, `AGENTS.md` |
 | **Spec Engines & Governance** | `openspec`, `github-speckit`, `kiro` | Canonical `.sdd/` projection under `strict` profile (data-engineering) | `.sdd/config.yaml`, `openspec/`, `.specify/`, `.kiro/` |
@@ -251,6 +251,6 @@ All key architectural decisions are tracked in [`.sdd/adr/README.md`](../.sdd/ad
 - **Technical Design:** [`.sdd/specs/customer-orders-local/design.md`](../.sdd/specs/customer-orders-local/design.md)
 - **Task DAG:** [`.sdd/specs/customer-orders-local/tasks.md`](../.sdd/specs/customer-orders-local/tasks.md)
 - **ADR Index:** [`.sdd/adr/README.md`](../.sdd/adr/README.md)
-- **ODPS 4.0 Manifest:** [`odps.yaml`](../odps.yaml)
+- **ODPS Product File:** [`odps.yaml`](../odps.yaml)
 - **Delivery Report (Markdown):** [`reports/sdd-delivery-report.md`](../reports/sdd-delivery-report.md)
 - **Delivery Report (HTML):** [`reports/sdd-delivery-report.html`](../reports/sdd-delivery-report.html)

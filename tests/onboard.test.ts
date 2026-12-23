@@ -82,7 +82,7 @@ set_active_project: false
       // ODPS 4.0 + ODCS v3.1 contracts pass deterministic validation
       const odpsCheck = validateOdpsFile(path.join(createdDir, "odps.yaml"));
       expect(odpsCheck.ok).toBe(true);
-      expect(odpsCheck.odcsResult?.ok).toBe(true);
+      expect(odpsCheck.contracts).toHaveLength(1);
 
       // Zero drift check passes immediately
       const driftCheck = compileProject({ rootDir: createdDir, checkOnly: true });
@@ -177,6 +177,6 @@ set_active_project: false
 
     const odps = validateOdpsFile(path.join(exampleDir, "odps.yaml"));
     expect(odps.ok).toBe(true);
-    expect(odps.odcsResult?.ok).toBe(true);
+    expect(odps.contracts).toHaveLength(1);
   });
 });

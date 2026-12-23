@@ -58,7 +58,7 @@ step("6a. Stage 6 Pipeline Run #1 (build mart_customer_orders_daily)", ["scripts
 step("6b. Stage 6 Pipeline Run #2 (prove idempotent MERGE produces identical rows)", ["scripts/run-pipeline.ts"]);
 step("7. Stage 6 Runtime Data Reconciliation (/sdd-reconcile — 6 live checks)", ["scripts/reconcile-local.ts"]);
 step("7b. Mechanical Review & Anti-Slop Gatekeeper (--stage review)", ["../../../src/cli.ts", "check", "--stage", "review", "--root", "."]);
-step("7c. ODPS 4.0 + ODCS v3.1 Contract Cross-Validation (/sdd-odps-verify)", ["../../../skills/packs/open-data-product/scripts/validate-odps.ts", "odps.yaml"]);
+step("7c. ODPS + ODCS Validation (/sdd-odps-verify)", ["../../../skills/packs/open-data-product/scripts/validate-odps.ts", "odps.yaml"]);
 const WITH_DAG = process.argv.includes("--dag");
 
 step("8. Anytime Observability (/sdd-status)", ["../../../src/cli.ts", "status", "--root", "."]);
