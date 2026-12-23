@@ -198,6 +198,8 @@ export interface GoalGroupRecord {
   headSha: string | null;
   treeSha: string | null;
   repairsUsed: number;
+  /** SHA-256 of the artifacts of this group at `headSha`, by `ref`. Read and written with the helpers in store.ts. */
+  artifactDigestsJson?: string | null;
   updatedAt: string;
 }
 
@@ -229,6 +231,19 @@ export interface SettledFindingRecord {
   initiativeId: string;
   summary: string;
   filePath: string | null;
+  createdAt: string;
+}
+
+/** A finding of a group that is not finished. Nobody is told about it until its group is completed. */
+export interface ProvisionalFindingRecord {
+  runId: string;
+  planRevision: number;
+  groupId: string;
+  initiativeId: string;
+  filePath: string | null;
+  category: string | null;
+  summary: string;
+  fingerprint: string;
   createdAt: string;
 }
 
@@ -288,6 +303,10 @@ export interface GoalActiveRepair {
   baseSha: string;
   failureText: string;
   allowedOutputPaths: string[];
+  /** The plan the repair was started for. Left out in repairs from before version 4 of the database. */
+  planRevision?: number;
+  /** Null for a goal without an execution plan. */
+  executionPlanSha?: string | null;
   createdAt: string;
 }
 
@@ -333,6 +352,8 @@ export interface GoalRunRecord {
   hasEverHadPlan?: boolean;
   /** The tree that was verified after the merge. It differs from the candidate's when the merge changed something. */
   postMergeTreeSha?: string | null;
+  /** JSON list of the pull requests this run gave up for another one. */
+  supersededPrIdsJson?: string | null;
   createdAt: string;
   updatedAt: string;
 }

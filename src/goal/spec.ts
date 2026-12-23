@@ -388,6 +388,13 @@ export function validateVerificationPlan(raw: unknown, spec: GoalSpec, specSha: 
   };
 }
 
+/** The path of a goal's file, refused when any part of it below `rootDir` is a symlink. Ask for it before the file is touched. */
+export function confinedGoalFile(rootDir: string, goalId: string, name: string): string {
+  const file = path.join(resolveGoalDir(rootDir, goalId), name);
+  resolveConfinedNoSymlink(rootDir, path.relative(path.resolve(rootDir), file), name);
+  return file;
+}
+
 /** Loads only `goal.yaml` (allowing `sdd goal plan` to overwrite an obsolete `verification_plan.yaml`). */
 export function loadGoalSpecOnly(rootDir: string, goalId: string): {
   goalDir: string;
@@ -397,7 +404,7 @@ export function loadGoalSpecOnly(rootDir: string, goalId: string): {
   specSha: string;
 } {
   const goalDir = resolveGoalDir(rootDir, goalId);
-  const specPath = path.join(goalDir, "goal.yaml");
+  const specPath = confinedGoalFile(rootDir, goalId, "goal.yaml");
   const verificationPlanPath = path.join(goalDir, "verification_plan.yaml");
   if (!fs.existsSync(specPath)) {
     throw new RunError("settings", `Goal '${goalId}' not found at ${specPath}. Run 'sdd goal init --id ${goalId}' first.`);
@@ -411,7 +418,7 @@ export function loadGoalBundle(rootDir: string, goalId: string): LoadedGoalBundl
   const base = loadGoalSpecOnly(rootDir, goalId);
   let verificationPlan: VerificationPlan | null = null;
   let verificationPlanSha: string | null = null;
-  if (fs.existsSync(base.verificationPlanPath)) {
+  if (fs.existsSync(confinedGoalFile(rootDir, goalId, "verification_plan.yaml"))) {
     verificationPlan = validateVerificationPlan(
       Bun.YAML.parse(fs.readFileSync(base.verificationPlanPath, "utf8")),
       base.spec,
