@@ -113,6 +113,7 @@ import {
   BUNDLED_MCP_SERVERS,
   type BundledMcpServer,
   commandHint,
+  frameworkBuild,
   frameworkVersion,
   isInsideFramework,
   mcpServerScript,
@@ -768,7 +769,7 @@ async function main() {
     process.exit(1);
   }
   if (flags.version || command === "version") {
-    console.log(frameworkVersion());
+    console.log(frameworkBuild());
     return;
   }
   if (command === "mcp") {

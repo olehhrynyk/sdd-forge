@@ -116,6 +116,7 @@ data-products/<domain>/<product>/
 │       ├── <initiative>.tsv                    # Append-only chronological audit trail (every scan, worker, review, gate, reconcile, VCS op)
 │       ├── factory-timeline.json               # Detailed JSON trace of the latest run (steps, models, durations, timeouts, tokens, USD, issues)
 │       ├── factory-runs.tsv                    # Cross-run ledger (status, rung, fix cycles, tokens, USD) — powers `factory retro`
+│       ├── incidents.jsonl                     # What went wrong in each run: code, stage, version and a short text
 │       ├── resolved-issues.jsonl               # Auto-archived `status: fixed` findings pruned from `.sdd/context.yaml#issues` on clean pass
 │       ├── approval-package-<gate>.md          # 4-box Human Approval Evidence Package (artifacts, ADRs, checks, undo tier, approve cmd)
 │       ├── slices/<runId>-T-XX.md              # Exact task-scoped REQ-* spec slice handed to each Stage 4 worker
