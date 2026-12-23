@@ -102,3 +102,70 @@ describe("Deterministic SQL Creation & Data Model Static Gatekeeper", () => {
     expect(reviewRes.failures.some((f) => f.includes("[no_nondeterministic_date]"))).toBe(true);
   });
 });
+
+describe("SQL in source code", () => {
+  const rules = (file: string, source: string) => checkSqlAndDataModel(file, source, { piiCandidates: ["customer_email"] }).findings.map((f) => f.rule);
+  const checked = (file: string, source: string) => checkSqlAndDataModel(file, source).statementsChecked;
+  const TABLE = "CREATE TABLE IF NOT EXISTS mart_x (id TEXT PRIMARY KEY, customer_email TEXT)";
+
+  test("is found in every kind of text", () => {
+    for (const [file, source] of [
+      ["src/a.ts", `db.run(\`${TABLE}\`);`],
+      ["src/a.ts", `db.run("${TABLE}");`],
+      ["src/a.js", `db.run('${TABLE}');`],
+      ["src/a.ts", `db.run("CREATE TABLE IF NOT EXISTS mart_x (" +\n  "id TEXT PRIMARY KEY, " + // the key\n  "customer_email TEXT)");`],
+      ["src/a.py", `conn.execute("""\n    ${TABLE}\n""")`],
+      ["src/a.py", `conn.execute('${TABLE}')`],
+      ["src/a.py", `conn.execute(\n    "CREATE TABLE IF NOT EXISTS mart_x ("  # the key\n    "id TEXT PRIMARY KEY, "\n    f"customer_email {kind})"\n)`],
+      ["src/a.py", `DDL = (\n    """CREATE TABLE IF NOT EXISTS mart_y (id TEXT PRIMARY KEY)""",\n    """${TABLE}""",\n)`],
+      ["src/A.java", `char quote = '"';\nst.execute("""\n    ${TABLE}\n    """);`],
+      ["src/a.go", `db.Exec("${TABLE}")`],
+    ] as const) {
+      expect([source, rules(file, source)]).toEqual([source, ["no_raw_pii_in_target_model"]]);
+    }
+  });
+
+  test("a DELETE in a text of its own makes the INSERT safe to repeat, but only for the same table", () => {
+    const insert = `const insert = db.prepare("INSERT INTO mart_x VALUES (?1, ?2)");\n`;
+    expect(rules("src/a.ts", insert)).toEqual(["idempotent_write_required"]);
+    expect(rules("src/a.ts", `${insert}const clear = db.prepare("DELETE FROM mart_x WHERE day = ?1");`)).toEqual([]);
+    expect(rules("src/a.ts", `${insert}const clear = db.prepare("DELETE FROM mart_y WHERE day = ?1");`)).toEqual(["idempotent_write_required"]);
+    expect(rules("src/a.py", `c.execute("INSERT INTO mart_x VALUES (?) "\n          "ON CONFLICT(id) DO UPDATE SET n = excluded.n")`)).toEqual([]);
+  });
+
+  test("names that are only known when the program runs", () => {
+    expect(rules("src/a.ts", 'db.run(`DELETE FROM ${table}`); db.run(`INSERT INTO ${table} VALUES (1)`);')).toEqual([]);
+    expect(rules("src/a.ts", 'db.run("INSERT INTO " + names.mart + " VALUES (1)");')).toEqual(["idempotent_write_required"]);
+    expect(rules("src/a.py", 'c.execute("INSERT INTO %s VALUES (1)" % table)')).toEqual(["idempotent_write_required"]);
+    expect(rules("src/a.py", 'c.execute("INSERT INTO {} VALUES (1)".format(table))')).toEqual(["idempotent_write_required"]);
+    // The columns can have the key
+    expect(rules("src/a.py", 'c.execute(f"CREATE TABLE IF NOT EXISTS {table} ({columns})")')).toEqual([]);
+    expect(checkSqlAndDataModel("src/a.ts", 'db.run(`CREATE TABLE ${table} (id TEXT PRIMARY KEY)`);').findings[0]!.message).toContain("CREATE TABLE '{table}'");
+  });
+
+  test("a text about SQL, a comment and generated code are not SQL", () => {
+    for (const [file, source] of [
+      ["src/a.ts", 'throw new Error("DROP TABLE without IF EXISTS is not allowed");'],
+      ["src/a.ts", 'throw new Error(`CREATE TABLE ${name} must have a key`);'],
+      ["src/a.ts", 'const label = "Delete from basket";'],
+      ["src/a.ts", '// db.run("DROP TABLE mart_x")\n/* db.run("DROP TABLE mart_x") */'],
+      ["src/a.py", '"""DROP TABLE mart_x"""\ndef clear():\n    """DROP TABLE mart_x"""\n    # c.execute("DROP TABLE mart_x")'],
+      ["scripts/a.ts", 'write("x.test.ts", `import { db } from "./db";\ndb.exec("CREATE TABLE a (b)");\nINSERT INTO a VALUES (1);`);'],
+      ["docs/a.md", "Never write `DROP TABLE mart_x`."],
+    ] as const) {
+      expect([source, checked(file, source)]).toEqual([source, 0]);
+    }
+  });
+
+  test("a line the reader does not understand does not hide the rest of the file", () => {
+    for (const before of ["const page = <p>Don't</p>;", "const quoted = name.replace(/[\"'`]/g, '');", "const s = `${name.replace(/\"/g, '\"\"')}`;", "const broken = 'no end", "const half = width / 2; // a `"]) {
+      expect([before, checked("src/a.tsx", `${before}\ndb.run("DROP TABLE mart_x");`)]).toEqual([before, 1]);
+    }
+    expect(checked("src/a.py", `it = 5 # don't\nx = 'no end\nc.execute("DROP TABLE mart_x")`)).toBe(1);
+  });
+
+  test("a real product in Python is read", () => {
+    const file = "data-products/weather/lviv-weather-forecast/src/lviv_weather/serve.py";
+    expect(checked(file, fs.readFileSync(path.join(REPO_ROOT, file), "utf8"))).toBe(5);
+  });
+});
