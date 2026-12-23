@@ -83,6 +83,7 @@ import { runFactory } from "./factory/orchestrator.ts";
 import { appendFactoryRunLog, buildFactoryRetro, checkIfChanged, emitPostmortemConstraints } from "./factory/reliability.ts";
 import { INITIATIVE_ENV, refuseAgent } from "./factory/decision-guard.ts";
 import { approveGate, persistContext, planNextFactoryAction, recordHumanAnswers } from "./factory/state-machine.ts";
+import { renderProblemSummary, summarizeProblems } from "./factory/problem-summary.ts";
 import { evaluateTrustCalibration, recordTrustOutcome, type TrustOutcomeKind } from "./factory/trust-ledger.ts";
 import {
   createVcsAdapter,
@@ -232,6 +233,7 @@ Usage:
   bun src/cli.ts factory batch [--initiatives <a,b,c> | --all-pending] [--max-concurrent <n>] [--max-workers <n>] [--driver <id>] [--rung <r>] [--vcs <p>] [--root <dir>]
   bun src/cli.ts factory outcome --pr <PR-ID> --status <merged|reverted|escaped_defect|held> [--initiative <id>] [--undo-tier <NO_UNDO|CLEANUP_UNDO|ONE_CLICK_UNDO>] [--note "<why>"] [--root <dir>]
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
+  bun src/cli.ts factory problems [--days <n>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
   bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--model <driver>=<model>,...] [--effort <level> | <driver>=<level>,...] [--timeout <seconds>] [--from <IMP-ID | run id>] [--apply] | models | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live --max-usd <N>] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-ID | run id> | apply <IMP-ID> [--continue] [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-ID> --reason "<why>"] [--root <dir>]
   bun src/cli.ts observe [scan [--path <file or folder>] | show <id> [--path <file or folder>] | label <id> <new|known|false> | stats]
@@ -1113,6 +1115,18 @@ async function main() {
         const initFlag = initiativeId ? ` --initiative ${initiativeId}` : "";
         console.log(commandHint(`\nNext step:\n  bun run factory resume --${initFlag}`));
       }
+      return;
+    }
+
+    if (subcommand === "problems") {
+      const days = typeof flags.days === "string" ? Number(flags.days) : 30;
+      if (!Number.isInteger(days) || days < 1 || days > 3650) {
+        console.error("--days needs a whole number of days, for example --days 90.");
+        process.exit(1);
+      }
+      const project = loadProject(rootDir, { initiativeId });
+      noticeAftermath(rootDir, project);
+      console.log(renderProblemSummary(summarizeProblems(rootDir, project, { days })));
       return;
     }
 

@@ -26,6 +26,13 @@ const NEWEST_KNOWN: Record<string, string> = {
   hydrogen: "gemini-4-hydrogen-high",
 };
 
+/** A model of a vendor, however it is written: `opus`, `claude-opus-5-5`, `latest:opus`. Not a name somebody gave their own. */
+export function isKnownModel(name: string): boolean {
+  if (Object.hasOwn(NEWEST_KNOWN, name.replace(/^latest:/, "")) || name === "tool-default") return true;
+  const parsed = /^(?:claude|gpt|gemini)-[a-z0-9.-]+$/.test(name) ? parseModelId(name) : null;
+  return parsed !== null && Object.hasOwn(NEWEST_KNOWN, parsed.family);
+}
+
 /** Runs a CLI and returns its output. Tests replace it. */
 export type RunCli = (args: string[]) => Promise<{ stdout: string; stderr: string }>;
 

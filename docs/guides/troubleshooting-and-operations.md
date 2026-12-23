@@ -86,7 +86,22 @@ Run these commands regularly (locally or in CI — all execute at **`$0.00`** LL
 | **`bun run factory board`** | During/after multi-wave runs | Inspects the opt-in file-backed DeLM Shared Context Board (`list [--all]`, `grep <q>`, `clear`). |
 | **`bun run factory fuzz`** | Every PR / nightly CI | Runs the 8-probe adversarial fuzz suite + live read-only SQLite mart invariants (duplicate keys, NULL/negative amounts, orphan customers, PII leaks, idempotent double-runs). Triages failures into **`REGRESSION`** (blocks CI) vs **`PRE_EXISTING`** against `.sdd/audit/fuzz-baseline.json`. |
 | **`bun run factory garden`** | Weekly / before release | Audits structural repo health (`0–100` score): oversized files, leftover `TODO`/`FIXME`, `: any` casts, missing `adr_ref` links, and stale compiled artifacts. Pass `-- --emit-plan` to turn findings into reviewable draft cleanup tasks. |
+| **`bun run factory problems`** | When something goes wrong often, or before you ask for help | Shows what went wrong in the last 30 days (`-- --days 90` for another time): codes, in how many runs and in which stage, merges that were undone, the version, and the tools, models and settings in use. Made to be passed on although your project is private, see [below](#passing-on-what-went-wrong). |
 | **`bun run factory retro`** | After live Factory runs / sprint retro | Analyzes `.sdd/audit/factory-runs.tsv` and timelines: attributes failures to **Harness vs. Loop vs. Graph**, separates `[silence_timeout]` vs `[wall_timeout]`, flags re-read/cache token waste, audits schedule no-op efficiency, and computes cost per accepted artifact. Pass `-- --emit-constraints` (Stage 7) to emit reviewable YAML constraint proposals. |
+
+### Passing on what went wrong
+
+SDD Forge never sends anything. When you want to tell somebody how it works for you, run `sdd factory problems`, read what it prints, and pass it on in the way your company allows: aloud, or as a copied text.
+
+| In it | Never in it |
+|---|---|
+| Codes such as `tests-failed`, and in how many runs and stages | Messages, code, commands and paths |
+| The version, such as `0.1.0 (bc4419e)` | Names of people, products, files, tables and columns |
+| Settings that are a number, yes or no, or a choice from a list | Everything that is written freely, such as branch names and addresses |
+| Tools and models of the vendors | The name of a model of your own |
+| How many tables, columns and quality rules, and the version of the standard | What is in them |
+
+The records behind it stay on the computer they were made on: `.sdd/audit/incidents.jsonl` has a short text for each problem, for your own use. Git ignores that file.
 
 ---
 

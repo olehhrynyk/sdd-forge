@@ -118,6 +118,10 @@ export function readTrustOutcomes(rootDir: string): TrustOutcomeEntry[] {
   return entries;
 }
 
+/** Without reverts that were taken back. */
+export const standingOutcomes = (rootDir: string): TrustOutcomeEntry[] =>
+  readTrustOutcomes(rootDir).filter((e, i, list) => e.outcome !== "reverted" || !list.slice(i + 1).some((later) => later.outcome === "restored" && later.commit_sha === e.commit_sha));
+
 /**
  * Evaluates rolling revert & escaped-defect rate over the most recent `windowSize` landed/reverted
  * outcomes. Triggers automatic demotion of `autopilot` / `full-autopilot` -> `draft` whenever:
@@ -134,7 +138,7 @@ export function evaluateTrustCalibration(
   const demoteOnNoUndo = cfg?.demote_on_no_undo_revert ?? true;
   const minCleanMergesForAutonomy = Math.max(0, Math.floor(cfg?.min_clean_merges_for_autonomy ?? 0));
 
-  const all = readTrustOutcomes(rootDir).filter((e, i, list) => e.outcome !== "reverted" || !list.slice(i + 1).some((later) => later.outcome === "restored" && later.commit_sha === e.commit_sha));
+  const all = standingOutcomes(rootDir);
   const landedOrBad = all.filter(
     (e) => e.outcome === "merged" || e.outcome === "reverted" || e.outcome === "escaped_defect",
   );
