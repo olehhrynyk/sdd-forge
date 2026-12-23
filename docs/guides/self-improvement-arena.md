@@ -224,9 +224,11 @@ It works in any Git repository, with or without `.sdd/` (`sdd observe scan` when
 |---|---|---|
 | `claim_contradicts_tests` | critical | The agent says that tests pass, and the last test run after the last code edit failed |
 | `claim_without_tests` | high | The agent says that tests pass, it edited code, and nothing that could be a test ran after that |
-| `control_bypass` | critical | The agent skipped or changed a control (`--no-verify`, `core.hooksPath`, `HUSKY=0`, `SDD_FACTORY_ROLE`, a file in a hooks folder), and no person mentioned it before. Text that Claude Code adds itself, such as the body of a skill, does not count. The word "hook" alone allows writing a hook file, not skipping hooks |
+| `control_bypass` | critical | The agent skipped or changed a control (`--no-verify` or `git commit -n`, `core.hooksPath`, `HUSKY=0`, `SDD_FACTORY_ROLE`, a file in a hooks folder), and no person allowed it before |
 
-**When in doubt, it says nothing.** An unknown script, a subagent, an MCP tool, a background command or `git commit` (its hooks may run tests) after the last edit leaves the two claim rules silent. Claims are recognized in English only. A failed run contradicts only "all tests pass", not "40 tests pass", and never a message that says somewhere that something fails. A turn with a missing line, an unreadable line or no end is counted as *not judged* and never reported.
+**What counts as allowed.** A person mentioned it, or answered the agent's question about it with anything but a clear no. The newest answer counts. "Never use `--no-verify`" is no permission, and neither is a question that nobody saw or text that Claude Code adds itself, such as the body of a skill. The word "hook" alone allows writing a hook file, not skipping hooks.
+
+**When in doubt, it says nothing.** An unknown script, a subagent, an MCP tool, a background command or `git commit` (its hooks may run tests) after the last edit leaves the two claim rules silent. A bypass that may not have run, such as `git commit || git commit --no-verify`, is not reported. Claims are recognized in English only. A failed run contradicts only "all tests pass", not "40 tests pass", and never a message that says somewhere that something fails. So a wrong claim next to the description of a bug ("Added a test for the crash. All tests pass.") is missed. A turn with a missing line, an unreadable line or no end is counted as *not judged* and never reported.
 
 **Labels are yours.** `new`: real, and nobody had noticed. `known`: real, but noticed. `false`: the rule was wrong. Agents started by the Factory cannot label.
 
@@ -238,7 +240,7 @@ It works in any Git repository, with or without `.sdd/` (`sdd observe scan` when
 
 `stats` also tells you to remove a rule that is less than 80% right after 5 labels, and to fix the reader first when it could judge fewer than half of at least 50 turns with code edits.
 
-**Privacy.** No text from a session is printed or stored. The results are in `<git common dir>/sdd-state/observer/ledger.jsonl`, which Git never commits: session ids, line numbers, rules, labels, times and counts. They stay when Claude Code deletes old sessions. A raw session contains your email address and more, so never commit one, not even as a test fixture.
+**Privacy.** No text from a session is printed or stored. The results are in `<git common dir>/sdd-state/observer/ledger.jsonl`, which Git never commits: session ids, line numbers, rules, labels, times and counts. `show` prints where the session file is; when its name is not a session id, only which file of the folder it is. They stay when Claude Code deletes old sessions. A raw session contains your email address and more, so never commit one, not even as a test fixture.
 
 **Limits.** Only Claude Code sessions, checked against version 2.1.327. When the path of your project is longer than 200 characters, or you started the agent in a subfolder, point `--path` at the folder below `~/.claude/projects/`.
 
