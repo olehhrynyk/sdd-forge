@@ -1,6 +1,6 @@
 # Goal & Outcome-Driven Development — Implementation RFC (v4.1)
 
-> **Status:** Step 0 prerequisite fixes, **Phase 1**, and **Phase 2A** implemented & verified (`PRAGMA user_version = 4` SQLite store, draft-only Architect + serial DAG, `direct-fix` engine, frozen-candidate Mode B PR delivery + merge-only base-refresh, pure `baseSha` Context-Graph, and SQLite cross-group settled findings). Slice 1 of **Phase 2B** is implemented as well (`PRAGMA user_version = 5`), and of Slice 2 the parts that parallel groups stand on (`PRAGMA user_version = 6`); groups still run one after another. The rest of Phase 2B and Phases 3–4 remain planned below.
+> **Status:** Step 0 prerequisite fixes, **Phase 1**, and **Phase 2A** implemented & verified (`PRAGMA user_version = 4` SQLite store, draft-only Architect + serial DAG, `direct-fix` engine, frozen-candidate Mode B PR delivery + merge-only base-refresh, pure `baseSha` Context-Graph, and SQLite cross-group settled findings). Slices 1 and 2 of **Phase 2B** are implemented as well (`PRAGMA user_version = 6`): intent restatement and truth map, and independent groups that are built at the same time (`--max-parallel`, default 1). The rest of Phase 2B and Phases 3–4 remain planned below.
 
 ---
 
@@ -130,11 +130,13 @@ A proof for `OUT-*` on `candidateSha` is valid **if and only if ALL hold**:
 
 ---
 
-## 7. Resource Governor & Phase 1 Serial Execution
+## 7. Resource Governor: One Heavy Slot, or Several in a Queue
 
-- **Phase 1 (`src/factory/resource-governor.ts`):** Runs one worker at a time (`max_parallel_workers = 1`) under a host-wide atomic reservation pool (`resolveGlobalStateDir()`). Slot waits never time out into worktree cleanup; wave cleanup uses `Promise.allSettled`.
+- **Slots (`src/factory/resource-governor.ts`):** Every worker that may write takes a heavy slot of the computer from `<resolveGlobalStateDir()>/resource-governor/governor.sqlite`, whichever goal or repository it works for. By default there is one. A goal that builds groups at the same time (§8) asks for as many slots as groups.
+- **In order:** Who finds no free slot gets a ticket in `heavy_waiters`, and the first in the queue is served first. Waiters whose program is gone are removed. A wait never times out into a cleanup, and ends when its `AbortSignal` does.
+- **More than one:** The first slot keeps the memory rule it always had. Each further one also needs normal memory pressure, a load below the number of cores, and free disk space for all lanes together.
+- **Who holds a slot:** The coordinator and the worker process are both written down with their start times (read in UTC). A slot is free again only when both are gone, the worker's process group included. The coordinator holds no slot of its own, so two goals cannot block each other. An SDD run inside a worker shares the slot of that worker (`SDD_HEAVY_LEASE_ID`).
 - Accurate zero-dependency telemetry: dynamic `vm_stat` page size + macOS memory pressure/swap trends; Linux `MemAvailable` + cgroup v2 ceilings; sampled CPU + `loadavg`; `5 GB` free-disk floor; process-group leader spawning (`onSpawn`) + `(pid, startTime, command)` identity checks.
-- Composite inherited leases deferred to Phase 2 alongside multi-group parallelism and Service Harness.
 
 ---
 
@@ -177,18 +179,31 @@ A proof for `OUT-*` on `candidateSha` is valid **if and only if ALL hold**:
   - Separate `.sdd/brain/` store intentionally deferred in favor of pure `baseSha` Context-Graph + `.sdd/constitution.md` + durable SQLite `settled_findings`.
 
 ### Phases 2B → 4
-- **Phase 2B:** Slice 1 is implemented, kept by `tests/goal-phase2b-slice1.test.ts`. The other items are planned.
+- **Phase 2B:** Slice 1 is implemented, kept by `tests/goal-phase2b-slice1.test.ts`, and so is slice 2 (groups at the same time), kept by `tests/goal-phase2b-slice2-*.test.ts`. The other items are planned.
   - **Architect Intent Restatement (implemented):** `plan.yaml` can have `intent_restatement` and `assumptions_and_unknowns`. The Architect is asked for both, and `sdd goal plan --architect` prints them first (`src/goal/plan-report.ts`), so a misunderstood goal is caught before `gate_plan`. They stay optional: plans without them are valid and keep their hash.
   - **Product Truth Map (implemented for the Architect, builders and reviewers):** An optional, committed `.sdd/truth-map.md` says which screens, routes and data sources are authoritative and which source wins. The Architect gets its text from the base commit, at most 16 KB of it, and the path; every worker of a group gets the path in its `pointers`. A symlink stops the goal before an agent starts (`src/goal/truth-map.ts`). No agent can create, change or delete it, like `.sdd/constitution.md`. Still planned: Service Harness and QA/reconcile bindings.
   - **Lockfiles without a parser (implemented):** `sdd goal approve --gate gate_oss_adoption --allow-lockfile-hash bun.lock=<sha256>,app/uv.lock=<sha256>` lets in exactly the content a person reviewed. Paths count from the top of the repository. The refusal of an unapproved lockfile names its path and SHA-256. A hash does not extend `--allow-manifests`: when that is given, it has to name the lockfile too, or the approval is refused. The hashes are in `binding_json` of the approval (database version 5), and the newest approval replaces the ones before it. It is about lockfiles only: changes of `pyproject.toml`, `Cargo.toml`, `go.mod`, `Gemfile` and `Pipfile` are still refused.
-  - **Multi-Group Parallelism & Composite SQLite Leases:** Parallel execution of independent DAG groups under composite inherited host leases in `src/factory/resource-governor.ts`, with strict non-overlapping `output_paths` validation. The scheduler in `src/goal/coordinator.ts` is still planned. What is implemented for it, kept by `tests/goal-phase2b-slice2-*.test.ts`:
+  - **Groups at the same time (implemented):** Independent `direct-fix` groups can be built side by side, each in a lane: a folder and a branch of its own. The coordinator (`src/goal/coordinator.ts`) decides when, and `src/goal/lanes.ts` has what lanes do with git.
+
+    | Part | What holds |
+    |---|---|
+    | How many | `--max-parallel <n>` wins, and is kept for the run (`max_parallel_groups`). Without it `policy.max_parallel_groups` of `goal.yaml` counts, and without that it is 1. `factory.max_parallel_workers` is about something else. With 1, or when nothing can run next to a group, the group is built in the goal's own worktree as in Phase 2A. |
+    | Which ones | `nextBatch()` takes the next groups in the order of the plan, as long as it is certain that they do not depend on each other, write the same files, or write what another one reads. `sdd-full` groups, `NO_UNDO` groups, manifests and lockfiles never run next to anything. |
+    | Lanes | Branch `goal-groups/<goal>/<group>-<hash>`, folder `<worktrees>/goal-groups/<run>/<group>-<hash>`. Both are saved with the group before they are made. They are made and removed under `git-worktree.lock`. A paused group goes on in its lane, also with `--max-parallel 1`. The goal's branch is never merged into a lane, so size limits and paid edits that wait for a person stay valid. When what the group builds on has changed, the lane is removed and the group begins again. |
+    | One lane stops | The others start no further call. Calls that run go on to their end, so what they cost is known, and only then is anything merged, saved for the run or closed. The goal reports one reason, in this order: `UNKNOWN_EFFECT`, `ENVIRONMENT_FAILURE`, `BUDGET_EXCEEDED`, `PAUSED_VENDOR_LIMIT`, `WAITING_FOR_HUMAN`, `FAILED`. |
+    | Merging | In the order of the plan, up to the first group that is not finished. A finished one behind it stays `executed` and is merged by a later run at no cost. Each gets a merge commit with two parents. `git merge-tree -X no-renames` makes the tree. The merge is refused when it would change a file outside `.sdd/` in another way than the group did, or change what the group builds on. After a conflict or a refusal both branches are as they were, and the goal waits for a person. One who merged the group by hand only has to resume. |
+    | Crashes | `integration_intent_json` is saved before the branch moves. The next run looks at it before it looks at the worktree, because between `git update-ref` and `git reset --hard` all files of the group look changed. A merge that was made is finished, one that was not is made again. When the branch is anywhere else, a person has to look and nothing is changed. |
+    | Findings | A group in a lane is told what was settled in groups that are part of the commit it began at, not what others settled meanwhile. |
+    | Tests of the combination | Groups that came together without having seen each other are tested with the project's `test_runner`, before anything is built on them and before the goal can be verified. The tests run in the goal's worktree with an allowlisted environment, for at most 10 minutes. What they leave behind is removed. A failure uses up one repair (`max_task_repairs`), limited to the `output_paths` of these groups, and the tests have to pass after it. Without a `test_runner` the goal says so and relies on its outcomes. |
+
+    What this is built on:
 
     | Part | What holds |
     |---|---|
     | Slot, then money | A call takes its heavy slot first and sets money aside after that. A goal that is killed or stopped while a call waits for its slot pays nothing for it. |
     | `reserveEffect` | Reads what is left and writes the reservation in one transaction. Each group that is being built gets an equal share of what is left. `exceeded` counts only calls that are over, abandoned ones included. When only running calls are in the way it is `wait`: the call gives its slot back and asks again when one of them ends. A call that needs more than its share gets it when no other call has money set aside. |
     | Limit of a group | `computeSettledLimitForInitiative()` leaves out what the running calls of other groups have set aside, because Factory gets this limit once and keeps it. |
-    | Workers | The slot and the effect both know the worker process, so the slot stays taken while it lives. The worker gets `SDD_HEAVY_LEASE_ID`; an SDD run inside it shares the slot. Not in a container, which does not see the slots of the computer. |
+    | Workers | The slot and the effect both know the worker process, so the slot stays taken while it lives. Not in a container, which does not see the slots of the computer. |
     | Stopping | After its `AbortSignal` a group starts no further call. Calls that run go on to their end. |
     | Group states | `executed` is a group that is finished on its own branch; its findings stay provisional. `completeIntegratedGroup()` saves `completed`, `integrated_sha`, the end of `integration_intent_json` and the settled findings together. `worktree_dir` and `branch_name` stay until they are cleared. |
     | Run logs | Before each checkpoint of a `direct-fix` group, `.sdd/audit/factory-runs.tsv`, `.sdd/spend.tsv` and `factory-runs.tsv` go back to how git has them in the group's base, so groups do not conflict over them. Logs that git does not track stay. |

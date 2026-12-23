@@ -315,6 +315,8 @@ export interface GoalIntegrationIntent {
   oldHeadSha: string;
   groupHeadSha: string;
   expectedTreeSha: string;
+  /** The hash the group has once it is part of the goal's branch. */
+  groupHash?: string;
   createdAt: string;
 }
 
@@ -331,6 +333,8 @@ export interface GoalActiveRepair {
   planRevision?: number;
   /** Null for a goal without an execution plan. */
   executionPlanSha?: string | null;
+  /** The groups whose combination failed the project's tests. After such a repair the other groups go on. Left out: it is about outcomes. */
+  combinedGroupIds?: string[];
   createdAt: string;
 }
 
