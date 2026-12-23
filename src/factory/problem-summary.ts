@@ -54,16 +54,18 @@ interface ContractCounts {
 }
 
 const DAY = 24 * 60 * 60_000;
+export const USUAL_DAYS = 30;
+/** Whether something happened in the `days` before `end`. */
+export const isInPeriod = (time: string, days: number, end: number): boolean => Date.parse(time) > end - days * DAY && Date.parse(time) <= end;
 
 export function summarizeProblems(rootDir: string, project: LoadedProject, options: { days?: number; now?: number } = {}): ProblemSummary {
-  const days = options.days ?? 30;
+  const days = options.days ?? USUAL_DAYS;
   const now = options.now ?? Date.now();
-  const isIn = (time: string, end: number) => Date.parse(time) > end - days * DAY && Date.parse(time) <= end;
-  const isRecent = (time: string) => isIn(time, now);
+  const isRecent = (time: string) => isInPeriod(time, days, now);
 
   const incidents = readIncidents(rootDir);
   const recent = incidents.filter((i) => isRecent(i.timestamp));
-  const earlier = incidents.filter((i) => isIn(i.timestamp, now - days * DAY));
+  const earlier = incidents.filter((i) => isInPeriod(i.timestamp, days, now - days * DAY));
   const runsOf = (list: typeof incidents) => new Set(list.map((i) => i.run_id)).size;
   const problems = [...Map.groupBy(recent, (i) => i.code)].map(([code, list]) => ({
     code,

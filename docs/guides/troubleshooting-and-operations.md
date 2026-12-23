@@ -99,7 +99,7 @@ Run these commands regularly (locally or in CI — all execute at **`$0.00`** LL
 
 | Command | When to Run | What It Does |
 |---|---|---|
-| **`bun run ui`** *(or `bun run factory ui`)* | During live runs / post-run review | Launches the strictly **read-only loopback (`127.0.0.1`)** Live Factory Dashboard & Deterministic Run Replay (one-time bootstrap token -> `HttpOnly; SameSite=Strict` cookie, SSE live updates, interactive step scrubber + cumulative token/cost sparkline, active in-flight workers, gates & retro hotspots). The Overview searches (`/`), filters, and sorts all data products; click one to open its summary and scope every tab to it (shareable `#product=<id>/<initiative>` link, browser Back or `Esc` returns to all products). Pass `-- --export <file.html>` for a self-contained offline HTML replay snapshot (zero external CDNs, SHA-256 CSP, secrets/emails redacted). |
+| **`bun run ui`** *(or `bun run factory ui`)* | During live runs / post-run review | Launches the strictly **read-only loopback (`127.0.0.1`)** Live Factory Dashboard & Deterministic Run Replay (one-time bootstrap token -> `HttpOnly; SameSite=Strict` cookie, SSE live updates, interactive step scrubber + cumulative token/cost sparkline, active in-flight workers, gates, spend, and [what went wrong](#passing-on-what-went-wrong)). The Overview searches (`/`), filters, and sorts all data products; click one to open its summary and scope every tab to it (shareable `#product=<id>/<initiative>` link, browser Back or `Esc` returns to all products). Pass `-- --export <file.html>` for a self-contained offline HTML replay snapshot (zero external CDNs, SHA-256 CSP, secrets/emails redacted). |
 | **`bun run factory doctor`** | Before live runs / after CLI upgrades | Probes configured CLI driver binaries, required capability flags (fingerprint-cached), and `.mcp.json` stdio MCP handshakes (`--strict`, `--json`). |
 | **`bun run factory board`** | During/after multi-wave runs | Inspects the opt-in file-backed DeLM Shared Context Board (`list [--all]`, `grep <q>`, `clear`). |
 | **`bun run factory fuzz`** | Every PR / nightly CI | Runs the 8-probe adversarial fuzz suite + live read-only SQLite mart invariants (duplicate keys, NULL/negative amounts, orphan customers, PII leaks, idempotent double-runs). Triages failures into **`REGRESSION`** (blocks CI) vs **`PRE_EXISTING`** against `.sdd/audit/fuzz-baseline.json`. |
@@ -119,7 +119,9 @@ SDD Forge never sends anything. When you want to tell somebody how it works for 
 | Tools and models of the vendors | The name of a model of your own |
 | How many tables, columns and quality rules, and the version of the standard | What is in them |
 
-The records behind it stay on the computer they were made on: `.sdd/audit/incidents.jsonl` has a short text for each problem, for your own use. Git ignores that file.
+The **Problems tab** of `sdd factory ui` shows the same for the last 30 days, with a button to copy the summary. It also has what is only for you: "Show records" opens the short text of each problem and the run it belongs to.
+
+These records stay on the computer they were made on, in `.sdd/audit/incidents.jsonl`. Git ignores that file, and a page exported with `--export` leaves the texts out.
 
 ---
 
