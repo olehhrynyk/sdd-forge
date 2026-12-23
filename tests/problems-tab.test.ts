@@ -27,7 +27,7 @@ test("has the summary, what each problem means and the latest records", () => {
   const dir = starter();
   for (let i = 0; i < 7; i++) problem(dir, i + 1, `factory-${i}`, { code: "tests-failed", stage: "implementation" }, `payroll.sql line ${i}, ann@example.org`);
   problem(dir, 40, "factory-old", { code: "tests-failed" }, "too old");
-  const { problems, hash } = buildFactoryUiSnapshot(dir);
+  const { problems } = buildFactoryUiSnapshot(dir);
   expect(problems).toHaveLength(1);
   const [{ summary, text, records, command }] = problems;
   expect(summary).toMatchObject({ days: 30, runs: 7, problems: [{ code: "tests-failed", about: "The project's own tests failed.", count: 7, before: 1 }] });
@@ -38,7 +38,7 @@ test("has the summary, what each problem means and the latest records", () => {
   expect(records!["tests-failed"]!.latest[0]).toEqual({ at: expect.any(String), runId: "factory-0", initiativeId: "orders-7", stage: "implementation", text: "payroll.sql line 0, [REDACTED_EMAIL]" });
   expect(text).not.toContain("payroll");
   // Otherwise the page would be drawn anew all the time
-  expect(buildFactoryUiSnapshot(dir).hash).toBe(hash);
+  expect(buildFactoryUiSnapshot(dir).problems).toEqual(problems);
 });
 
 test("an exported file leaves the texts of the records out", () => {
