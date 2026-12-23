@@ -195,7 +195,7 @@ bun run qa run -- --root /path/to/repo --config qa-target.yaml --env local --all
 
 ### SDD Factory Bounded Retry Loops & Automatic `STALLED` Replay
 In `.sdd/config.yaml`, `factory` enforces bounded retries across both implementation review fixes and Stage 6 `runtime_verify` repairs:
-- `factory.max_fix_cycles` (default `3`): per-stage review fix cap.
+- `factory.max_fix_cycles` (default `2`): per-stage review fix cap.
 - `factory.verify_fix_cycles` (`0..5`, default `2`): bounded Stage 6 `runtime_verify` repair attempts for app/assertion defects (transient `environment` / `timeout` failures remain isolated as `ENVIRONMENT_FAILURE`). If the exact defect signature and working-tree diff SHA repeat unchanged, the factory immediately halts as `STALLED` rather than burning tokens.
 - `factory.max_total_fix_cycles` (`1..50`, default `8`): cumulative retry ceiling across all stages combined.
 - **Automatic Failure Replay:** Whenever a factory run terminates as `STALLED` or fix-exhausted `BLOCKED`, `runFactory()` automatically writes a self-gitignored redacted `repro.cast` + offline `replay.html` under `.sdd/audit/evidence/<runId>/` and returns its relative path in `result.failureReplayPath`.

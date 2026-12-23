@@ -1,4 +1,4 @@
-import type { FactoryPresetId } from "../types.ts";
+import type { FactoryPresetId, SddConfig } from "../types.ts";
 
 export interface FactoryPresetSpec {
   id: FactoryPresetId;
@@ -65,4 +65,15 @@ export const FACTORY_PRESETS: Record<FactoryPresetId, FactoryPresetSpec> = {
 export function getFactoryPreset(preset?: FactoryPresetId): FactoryPresetSpec | null {
   if (!preset) return null;
   return FACTORY_PRESETS[preset] ?? null;
+}
+
+/** How long one agent may work: `--timeout`, `--preset`, the project's own value, then its preset. */
+export function agentTimeoutMs(factory: SddConfig["factory"], run: { timeoutMs?: number; preset?: FactoryPresetId } = {}): number {
+  return (
+    run.timeoutMs ??
+    getFactoryPreset(run.preset)?.perWorkerTimeoutMs ??
+    factory?.budgets?.per_worker_timeout_ms ??
+    getFactoryPreset(factory?.preset)?.perWorkerTimeoutMs ??
+    FACTORY_PRESETS.demo.perWorkerTimeoutMs
+  );
 }

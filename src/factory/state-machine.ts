@@ -83,13 +83,19 @@ function gateNeedsHumanPause(
 }
 
 /**
+ * Repairs of the same work before a person is asked. When two did not settle it, a third rarely does, and repairs with their
+ * repeat reviews are where most of the money goes.
+ */
+export const DEFAULT_MAX_FIX_CYCLES = 2;
+
+/**
  * Pure deterministic next-action planner for the SDD Agent Factory.
  * Guarantees acyclic progression and bounded Stage 5 <-> Stage 4 fix cycles.
  */
 export function planNextFactoryAction(
   project: LoadedProject,
   fixCyclesUsed = 0,
-  maxFixCycles = project.config.factory?.max_fix_cycles ?? 3,
+  maxFixCycles = project.config.factory?.max_fix_cycles ?? DEFAULT_MAX_FIX_CYCLES,
   overrides?: {
     reviewEveryPhase?: boolean;
     qaMode?: "direct" | "human" | "agent-then-human";
@@ -219,7 +225,7 @@ export function planNextFactoryAction(
     // Fall through to Stage 4 ready wave computation
     const dag = computeTaskWaves(ctx.tasks ?? []);
     if (!dag.valid) {
-      return { kind: "BLOCKED", stage: "planning", reason: `Invalid task DAG: ${dag.errors.join("; ")}` };
+      return { kind: "BLOCKED", stage: "planning", problem: "check-failed", reason: `Invalid task DAG: ${dag.errors.join("; ")}` };
     }
     const doneIds = new Set((ctx.tasks ?? []).filter((t) => t.status === "done").map((t) => t.id));
     const readyWave = (ctx.tasks ?? []).filter(
@@ -256,7 +262,7 @@ export function planNextFactoryAction(
 
     const dag = computeTaskWaves(ctx.tasks ?? []);
     if (!dag.valid) {
-      return { kind: "BLOCKED", stage: "implementation", reason: `Invalid task DAG: ${dag.errors.join("; ")}` };
+      return { kind: "BLOCKED", stage: "implementation", problem: "check-failed", reason: `Invalid task DAG: ${dag.errors.join("; ")}` };
     }
 
     const doneIds = new Set((ctx.tasks ?? []).filter((t) => t.status === "done").map((t) => t.id));
@@ -264,7 +270,7 @@ export function planNextFactoryAction(
     if (remaining.length > 0) {
       const readyWave = remaining.filter((t) => (t.blocked_by ?? []).every((dep) => doneIds.has(dep)));
       if (readyWave.length === 0) {
-        return { kind: "BLOCKED", stage: "implementation", reason: "No ready tasks left in DAG frontier." };
+        return { kind: "BLOCKED", stage: "implementation", problem: "check-failed", reason: "No ready tasks left in DAG frontier." };
       }
       // Compute wave number for observability
       const waveIdx =
@@ -283,7 +289,8 @@ export function planNextFactoryAction(
         return {
           kind: "BLOCKED",
           stage: "validation",
-          reason: `Circuit breaker tripped: ${openBlocking.length} blocking issue(s) remain after ${fixCyclesUsed}/${maxFixCycles} fix cycle(s).`,
+          problem: "repair-gave-up",
+          reason: `Circuit breaker tripped: ${openBlocking.length} blocking issue(s) remain after ${fixCyclesUsed}/${maxFixCycles} fix cycle(s): ${openBlocking.map((i) => i.description).join("; ").slice(0, 400)}`,
         };
       }
       return {
@@ -329,7 +336,7 @@ export function planNextFactoryAction(
     return { kind: "DONE" };
   }
 
-  return { kind: "BLOCKED", stage, reason: `Unknown SDD stage '${stage}'` };
+  return { kind: "BLOCKED", stage, problem: "other", reason: `Unknown SDD stage '${stage}'` };
 }
 
 /**
@@ -404,6 +411,7 @@ export function approveGate(
       runId: `gate-reject-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       initiativeId: ctx.initiative.id,
       kind: "gate_rejection",
+      problem: { code: "rejected-by-person", stage: ctx.stage.current },
       failureClass: `gate_rejection:${gateId}`,
       layer: "Harness",
       subsystem: "human-gate-review",
@@ -472,6 +480,7 @@ export function rejectGate(
       runId: `gate-reject-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       initiativeId: ctx.initiative.id,
       kind: "gate_rejection",
+      problem: { code: "rejected-by-person", stage: ctx.stage.current },
       failureClass: `gate_rejection:${gateId}`,
       layer: "Harness",
       subsystem: "human-gate-review",

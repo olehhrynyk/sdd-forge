@@ -32,7 +32,7 @@ describe("Edits that count without being committed", () => {
 
   test("a changed setting applies to the run, and stays the person's own change", async () => {
     const dir = makeRepo();
-    const settings = read(dir, ".sdd/config.yaml").replace("max_fix_cycles: 3", "max_fix_cycles: 1");
+    const settings = read(dir, ".sdd/config.yaml").replace("max_fix_cycles: 2", "max_fix_cycles: 1");
     write(dir, ".sdd/config.yaml", settings);
     write(dir, "inputs/later.md", "# Something else\n");
     const { id } = startFix(dir, { what: "Totals drop half a cent" });

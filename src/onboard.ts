@@ -593,7 +593,7 @@ factory:
   autonomy_rung: "${autonomyRung}"
   max_parallel_workers: 3
   worktree_isolation: true
-  max_fix_cycles: 3
+  max_fix_cycles: 2
   review_every_phase: ${reviewEveryPhase}
   qa_mode: "${qaMode}"
   verifier_fallback_driver: "${verifierFallback}"
@@ -618,7 +618,7 @@ factory:
     prs_dir: ".sdd/prs"
   budgets:
     max_wall_minutes: 60
-    per_worker_timeout_ms: 600000
+    # per_worker_timeout_ms: 1200000   # Time for one agent. Without it, the preset decides: demo 10 min, prod 15
 
 context_graph:
   provider: "${contextGraph}"
@@ -736,7 +736,7 @@ capabilities:
     kind: "cli"
     description: "Runs the whole test suite. The Factory runs it before every review."
     stages: ["implementation", "validation", "runtime_verify"]
-    command: "${testCommand ?? ""}"${testCommand ? "" : " # not found in this repository: fill it in, or tests are not run before reviews"}
+    command: "${testCommand ?? ""}"${testCommand ? "" : " # not found in this repository: fill it in, or no tests run before reviews and a person has to approve every merge"}
     read_only: false
     required: ${Boolean(testCommand)}
   secret_scanner:

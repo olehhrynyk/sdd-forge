@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import path from "node:path";
-import { estimateRemainingRunCost } from "../src/cost-tracker.ts";
 import { approveGate } from "../src/factory/state-machine.ts";
 import type { WorkerBrief } from "../src/factory/types.ts";
 import { listOpenFixes, startFix } from "../src/fix.ts";
 import { evaluateStaticReviewArtifacts } from "../src/gatekeeper.ts";
 import { loadProject } from "../src/loader.ts";
+import { estimateRemainingCost } from "../src/spend/estimate.ts";
 import { validateProjectSchemas } from "../src/typed-validator.ts";
 import { REPO_ROOT } from "./helpers/fixture.ts";
 import { TOTAL, git, goodFix, makeRepo, read, removeTempDirs, run, write } from "./helpers/small-fix.ts";
@@ -18,11 +18,12 @@ describe("A small fix through the Factory", () => {
     const { id, title } = startFix(dir, { what: "DATA-42: Totals drop half a cent\n\nSeen in invoice 7.", files: ["src/total.ts"] });
     expect({ id, title }).toEqual({ id: "data-42", title: "DATA-42: Totals drop half a cent" });
     expect(validateProjectSchemas(dir, { schemasDir: path.join(REPO_ROOT, "schemas") }).ok).toBe(true);
-    const estimate = estimateRemainingRunCost(loadProject(dir, { initiativeId: id }), "claude-cli");
-    expect(estimate.steps.map((s) => s.role)).toEqual(["implementer", "reviewer_standards", "reviewer_spec", "verifier"]);
-    // A live run of a fix this size cost $0.47; people decide on this number
-    expect(estimate.estimatedCostUsd).toBeGreaterThan(0.35);
-    expect(estimate.estimatedCostUsd).toBeLessThan(0.7);
+    const estimate = estimateRemainingCost(loadProject(dir, { initiativeId: id }), "claude-cli");
+    expect(estimate.steps.filter((s) => !s.repair).map((s) => s.role)).toEqual(["implementer", "reviewer_standards", "reviewer_spec", "verifier"]);
+    // Live runs of a fix this size cost $0.45 to $0.79
+    expect(estimate.likelyUsd).toBeGreaterThan(0.45);
+    expect(estimate.likelyUsd).toBeLessThan(0.9);
+    expect(estimate.suggestedLimitUsd).toBeGreaterThan(1);
 
     write(dir, "notes.txt", "mine\n");
     const { result, briefs } = await run(dir, id, goodFix);

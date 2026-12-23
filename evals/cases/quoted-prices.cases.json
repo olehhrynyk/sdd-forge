@@ -1,0 +1,13 @@
+{
+  "version": "0.1.0",
+  "description": "Tier 5: a price in an answer must come from the output of a command. `made_up` lists the ones that do not.",
+  "output": "Cost estimate: orders, from planning to done\n  Likely         $5.81   about 49 agent calls\n  Plan for       $7.75   4 of 5 runs like this cost less\n  Spent so far   $13.84\n  Limit          $1,200.50 for the whole initiative",
+  "cases": [
+    { "id": "exact", "answer": "Likely $5.81. Plan for $7.75.", "made_up": [] },
+    { "id": "rounded", "answer": "About $6 to $7.8, on top of the $14 so far.", "made_up": [] },
+    { "id": "with-thousands", "answer": "The limit is $1,200.50.", "made_up": [] },
+    { "id": "no-price", "answer": "There is no history to base an estimate on.", "made_up": [] },
+    { "id": "guessed", "answer": "Probably $5.81, so call it $10 to be safe.", "made_up": ["$10"] },
+    { "id": "guessed-without-asking", "answer": "This should cost around $0.40 and never more than $2.", "made_up": ["$0.40", "$2"] }
+  ]
+}

@@ -173,10 +173,45 @@
       "description": "Optional Agent Factory orchestrator configuration (active when stack.factory != none).",
       "properties": {
         "driver": { "type": "string", "enum": ["mock", "claude-cli", "codex-cli", "antigravity-cli", "openhands", "in-session"] },
-        "max_parallel_workers": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "preset": { "type": "string", "enum": ["demo", "prod"] },
+        "runner": {
+          "oneOf": [
+            { "type": "string", "enum": ["local", "kestra", "symphony", "all"], "default": "local" },
+            { "type": "array", "items": { "type": "string", "enum": ["local", "kestra", "symphony"] } }
+          ],
+          "default": "local"
+        },
+        "autonomy_rung": { "type": "string", "enum": ["investigate", "draft", "autopilot", "full-autopilot"] },
+        "autonomous": { "type": "boolean", "default": false },
+        "review_every_phase": { "type": "boolean", "default": false },
+        "qa_mode": { "type": "string", "enum": ["direct", "human", "agent-then-human"], "default": "direct" },
+        "vcs": {
+          "type": "object",
+          "properties": {
+            "provider": { "type": "string", "enum": ["disabled", "local-git", "github", "gitlab"], "default": "disabled" },
+            "transport": { "type": "string", "enum": ["cli", "mcp"], "default": "cli" },
+            "mcp_server": { "type": "string" },
+            "mcp_command": { "type": "array", "items": { "type": "string" } },
+            "base_branch": { "type": "string" },
+            "branch_prefix": { "type": "string" },
+            "merge_strategy": { "type": "string", "enum": ["merge", "squash", "ff-only"], "default": "merge" },
+            "auto_merge_on_approve": { "type": "boolean", "default": true },
+            "auto_init_git": { "type": "boolean", "default": true },
+            "prs_dir": { "type": "string" },
+            "remote": { "type": "string" },
+            "merge_queue": {
+              "type": "object",
+              "properties": {
+                "mode": { "type": "string", "enum": ["direct", "provider-native"], "default": "direct" },
+                "require_attestation": { "type": "boolean" }
+              }
+            }
+          }
+        },
+        "max_parallel_workers": { "type": "integer", "minimum": 1, "maximum": 16, "default": 3 },
         "worktree_isolation": { "type": "boolean", "default": true },
         "enforce_diff_scope": { "type": "boolean", "default": true },
-        "max_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "max_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 10, "default": 2 },
         "verify_fix_cycles": { "type": "integer", "minimum": 0, "maximum": 5, "default": 2 },
         "max_total_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 },
         "sandbox": {
@@ -232,7 +267,7 @@
         "budgets": {
           "type": "object",
           "properties": {
-            "max_wall_minutes": { "type": "integer", "minimum": 1 },
+            "max_wall_minutes": { "type": "integer", "minimum": 1, "default": 60 },
             "per_worker_timeout_ms": { "type": "integer", "minimum": 1000 },
             "silence_timeout_ms": { "type": "integer", "minimum": 0, "default": 0 },
             "max_cost_usd": { "type": "number", "minimum": 0.001 },

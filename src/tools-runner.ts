@@ -118,6 +118,19 @@ export function loadToolsManifest(rootDir: string): ToolsManifest | null {
   }
 }
 
+/** The command of a capability in `.sdd/tools.yaml`, or why it does not run in this stage. */
+export function findToolCommand(rootDir: string, capabilityId: string, stage?: string): { command: string; skippedReason?: string } {
+  const manifest = loadToolsManifest(rootDir);
+  if (!manifest) return { command: "", skippedReason: ".sdd/tools.yaml is missing or cannot be read" };
+  const cap = manifest.capabilities?.[capabilityId];
+  if (!cap) return { command: "", skippedReason: `'${capabilityId}' is missing in .sdd/tools.yaml` };
+  if (cap.kind !== "cli" && cap.kind !== "script") return { command: "", skippedReason: `'${capabilityId}' in .sdd/tools.yaml is of kind '${cap.kind}', not a command` };
+  const command = (cap.command ?? "").trim();
+  if (parseCommandArgs(command).length === 0) return { command, skippedReason: `'${capabilityId}' has no command in .sdd/tools.yaml` };
+  if (stage && cap.stages?.length && !cap.stages.includes(stage)) return { command, skippedReason: `'${capabilityId}' in .sdd/tools.yaml does not run in the stage '${stage}'` };
+  return { command };
+}
+
 /**
  * Executes a declared CLI/script capability from `.sdd/tools.yaml` (e.g. `test_runner`) with
  * proper quoted-argument parsing, bounded timeout termination, and ENOENT/exit-127 classification (IMP-005).
@@ -128,77 +141,9 @@ export async function runToolCapability(
   opts?: { stage?: string; timeoutMs?: number },
 ): Promise<ToolCapabilityRunResult> {
   const resolvedRoot = path.resolve(rootDir);
-  const manifest = loadToolsManifest(resolvedRoot);
-  if (!manifest) {
-    return {
-      ran: false,
-      ok: true,
-      exitCode: 0,
-      command: "",
-      durationMs: 0,
-      outputTail: "",
-      missingBinary: false,
-      timedOut: false,
-      skippedReason: ".sdd/tools.yaml not found",
-    };
-  }
-
-  const cap = manifest.capabilities?.[capabilityId];
-  if (!cap) {
-    return {
-      ran: false,
-      ok: true,
-      exitCode: 0,
-      command: "",
-      durationMs: 0,
-      outputTail: "",
-      missingBinary: false,
-      timedOut: false,
-      skippedReason: `capability '${capabilityId}' not declared`,
-    };
-  }
-
-  if (cap.kind !== "cli" && cap.kind !== "script") {
-    return {
-      ran: false,
-      ok: true,
-      exitCode: 0,
-      command: "",
-      durationMs: 0,
-      outputTail: "",
-      missingBinary: false,
-      timedOut: false,
-      skippedReason: `capability '${capabilityId}' has non-CLI kind '${cap.kind}'`,
-    };
-  }
-
-  const command = (cap.command ?? "").trim();
-  if (!command) {
-    return {
-      ran: false,
-      ok: true,
-      exitCode: 0,
-      command: "",
-      durationMs: 0,
-      outputTail: "",
-      missingBinary: false,
-      timedOut: false,
-      skippedReason: `capability '${capabilityId}' has empty command`,
-    };
-  }
-
-  if (opts?.stage && Array.isArray(cap.stages) && cap.stages.length > 0 && !cap.stages.includes(opts.stage)) {
-    return {
-      ran: false,
-      ok: true,
-      exitCode: 0,
-      command,
-      durationMs: 0,
-      outputTail: "",
-      missingBinary: false,
-      timedOut: false,
-      skippedReason: `capability '${capabilityId}' not bound to stage '${opts.stage}'`,
-    };
+  const { command, skippedReason } = findToolCommand(resolvedRoot, capabilityId, opts?.stage);
+  if (skippedReason) {
+    return { ran: false, ok: true, exitCode: 0, command, durationMs: 0, outputTail: "", missingBinary: false, timedOut: false, skippedReason };
   }
 
   const timeoutMs = Math.max(500, opts?.timeoutMs ?? 180_000);
@@ -208,20 +153,6 @@ export async function runToolCapability(
       ? ["cmd", "/c", command]
       : ["sh", "-c", command]
     : parseCommandArgs(command);
-
-  if (argv.length === 0) {
-    return {
-      ran: false,
-      ok: true,
-      exitCode: 0,
-      command,
-      durationMs: 0,
-      outputTail: "",
-      missingBinary: false,
-      timedOut: false,
-      skippedReason: "empty command argv",
-    };
-  }
 
   const start = performance.now();
   let proc: ReturnType<typeof Bun.spawn>;

@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { estimateRemainingRunCost } from "../src/cost-tracker.ts";
 import { runFactory } from "../src/factory/orchestrator.ts";
-import { FACTORY_PRESETS } from "../src/factory/presets.ts";
+import { agentTimeoutMs, FACTORY_PRESETS } from "../src/factory/presets.ts";
 import { loadProject } from "../src/loader.ts";
 import { resolveRoleModel } from "../src/models.ts";
+import { onboardProject } from "../src/onboard.ts";
+import { estimateRemainingCost } from "../src/spend/estimate.ts";
 import { createTempStarterRepo } from "./helpers/fixture.ts";
 
 const tempDirs: string[] = [];
@@ -35,9 +37,9 @@ describe("Factory Execution Presets (demo vs prod)", () => {
     // Reset stage to discovery so all stages are estimated
     project.context.stage.current = "discovery";
     project.context.checks = {};
-    const demoEst = estimateRemainingRunCost(project, "claude-cli", { preset: "demo" });
-    const prodEst = estimateRemainingRunCost(project, "claude-cli", { preset: "prod" });
-    expect(demoEst.estimatedCostUsd).toBeLessThan(prodEst.estimatedCostUsd);
+    const demoEst = estimateRemainingCost(project, "claude-cli", { preset: "demo" });
+    const prodEst = estimateRemainingCost(project, "claude-cli", { preset: "prod" });
+    expect(demoEst.likelyUsd).toBeLessThan(prodEst.likelyUsd);
   });
 
   test("runFactory forwards preset effort & timeout (and explicit workerTimeoutMs override) to workers", async () => {
@@ -67,6 +69,58 @@ describe("Factory Execution Presets (demo vs prod)", () => {
     expect(observed[0].role).toBe("spec_author");
     expect(observed[0].effort).toBe("low");
     expect(observed[0].timeoutMs).toBe(600_000);
+  });
+
+  test("the time limit of a project counts, and a run says when its preset would give more", async () => {
+    const run = async (own: number | undefined, options: { preset?: "demo" | "prod"; workerTimeoutMs?: number } = {}) => {
+      const dir = createTempStarterRepo("sdd-preset-own-limit-");
+      tempDirs.push(dir);
+      const { config, context } = loadProject(dir);
+      context.stage.current = "specification";
+      context.gates.gate_2_requirements.status = "approved";
+      context.checks.spec = { status: "not_run", ran_at: null, failures: [] };
+      fs.writeFileSync(path.join(dir, ".sdd/context.yaml"), Bun.YAML.stringify(context, null, 2), "utf8");
+      config.factory!.preset = "prod";
+      config.factory!.budgets = { ...config.factory!.budgets, per_worker_timeout_ms: own };
+      if (own === undefined) delete config.factory!.budgets.per_worker_timeout_ms;
+      fs.writeFileSync(path.join(dir, ".sdd/config.yaml"), Bun.YAML.stringify(config, null, 2), "utf8");
+      const limits: number[] = [];
+      const events: string[] = [];
+      await runFactory({
+        rootDir: dir,
+        driverId: "mock",
+        enforceStageGatekeepers: false,
+        maxSteps: 1,
+        onEvent: (line) => events.push(line),
+        mockHandler: async (brief) => {
+          limits.push(brief.timeoutMs);
+          return { ok: true, summary: "ok", durationMs: 1 };
+        },
+        ...options,
+      });
+      expect(limits.length).toBeGreaterThan(0);
+      return { limit: limits[0], note: events.find((e) => e.startsWith("[TIME]")) };
+    };
+    expect(await run(undefined)).toEqual({ limit: 900_000, note: undefined });
+    expect(await run(1_200_000)).toEqual({ limit: 1_200_000, note: undefined });
+    const shorter = await run(600_000);
+    expect(shorter.limit).toBe(600_000);
+    expect(shorter.note).toContain("after 10 min");
+    expect(shorter.note).toContain("prod gives it 15");
+    // What is asked for this run wins, and needs no note
+    expect(await run(1_200_000, { preset: "demo" })).toEqual({ limit: 600_000, note: undefined });
+    expect(await run(600_000, { preset: "demo", workerTimeoutMs: 45_000 })).toEqual({ limit: 45_000, note: undefined });
+  });
+
+  test("a new project leaves the time limit to its preset", () => {
+    for (const [preset, limit] of [["demo", 600_000], ["prod", 900_000]] as const) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-preset-onboard-"));
+      tempDirs.push(dir);
+      onboardProject(path.resolve(import.meta.dir, ".."), { target: dir, packs: ["data-engineering"], runtimes: ["claude-code"], factory: { driver: "mock", preset } });
+      const { factory } = loadProject(dir).config;
+      expect(factory!.budgets).not.toContainKey("per_worker_timeout_ms");
+      expect(agentTimeoutMs(factory)).toBe(limit);
+    }
   });
 
   test("bundled config.demo.yaml and config.prod.yaml reference configs parse cleanly", () => {

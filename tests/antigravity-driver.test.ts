@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { compileProject } from "../src/compiler.ts";
-import { estimateRemainingRunCost, getModelPricing } from "../src/cost-tracker.ts";
+import { getModelPricing } from "../src/cost-tracker.ts";
+import { estimateRemainingCost } from "../src/spend/estimate.ts";
 import { AntigravityCliDriver, createDriver } from "../src/factory/drivers/index.ts";
 import { resolveRoleModel } from "../src/models.ts";
 import { loadProject } from "../src/loader.ts";
@@ -202,15 +203,15 @@ exit 1
     expect(defaultRole.model).toBe("gemini-helium");
 
     delete project.config.factory?.role_drivers;
-    const est = estimateRemainingRunCost(project, "antigravity-cli", { preset: "demo" });
-    expect(est.isPaidLlm).toBe(true);
-    expect(est.estimatedCostUsd).toBeGreaterThan(0);
+    const est = estimateRemainingCost(project, "antigravity-cli", { preset: "demo" });
+    expect(est.free).toBe(false);
+    expect(est.likelyUsd).toBeGreaterThan(0);
     expect(est.steps.every((s) => s.model === "gemini-helium")).toBe(true);
 
     setEnv("SDD_ANTIGRAVITY_MODEL", "gemini-3.5-flash-lite");
     const flashRole = resolveRoleModel(project, "explainer", "antigravity-cli", { preset: "demo" });
     expect(flashRole).toMatchObject({ model: "gemini-3.5-flash-lite", chosen: true });
-    const flashEst = estimateRemainingRunCost(project, "antigravity-cli", { preset: "demo" });
+    const flashEst = estimateRemainingCost(project, "antigravity-cli", { preset: "demo" });
     expect(flashEst.steps.every((s) => s.model === "gemini-3.5-flash-lite")).toBe(true);
   });
 

@@ -1,7 +1,9 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { atomicWriteFileSync, resolveRepoStateDir } from "./concurrency.ts";
+import type { Stage } from "./problems.ts";
 
 export interface LiveWorkerEntry {
   workerKey: string;
@@ -19,18 +21,39 @@ export interface LiveWorkerEntry {
   orchestratorHeartbeatAt: string;
   timeoutMs: number;
   silenceTimeoutMs: number;
+  /** What this call has cost so far. Only tools that report while they work have it. */
+  costUsd?: number;
+  tokens?: number;
   status: "running";
+}
+
+/** What a run may cost, what it has cost, and where it is likely to end. */
+export interface LiveSpend {
+  /** Finished calls, earlier runs of the same initiative included. */
+  spentUsd: number;
+  limitUsd?: number;
+  likelyTotalUsd?: number;
 }
 
 export interface LiveRunState {
   runId: string;
+  /** Default: `factory`. */
+  kind?: "factory" | "evolve";
+  /** For people: what an `evolve` run is about. */
+  title?: string;
+  spend?: LiveSpend;
   projectId: string;
   initiativeId?: string;
   driver: string;
   pid: number;
   host: string;
   status: "running";
+  /** What it is doing, to show. */
   currentStage: string;
+  /** The stage of the project it works in. */
+  stage?: Stage;
+  /** Where it was started. Not the path: this goes to the dashboard and into its exports. */
+  folder?: string;
   startedAt: string;
   updatedAt: string;
   activeWorkers: Record<string, LiveWorkerEntry>;
@@ -51,6 +74,8 @@ function sanitizeRunFilename(runId: string): string {
     .slice(0, 120);
   return `${cleaned || "run"}.json`;
 }
+
+const folderId = (rootDir: string): string => crypto.createHash("sha256").update(fs.realpathSync(rootDir)).digest("hex").slice(0, 16);
 
 function liveStateDir(rootDir: string): string {
   return path.join(resolveRepoStateDir(rootDir), "live");
@@ -100,12 +125,17 @@ export class LiveRunTracker {
       initiativeId?: string;
       driver: string;
       currentStage?: string;
+      kind?: LiveRunState["kind"];
+      title?: string;
+      stage?: Stage;
     },
   ) {
     this.filePath = liveStatePath(rootDir, init.runId);
     const nowIso = new Date().toISOString();
     this.state = {
       runId: sanitizeLabel(init.runId, 120),
+      ...(init.kind ? { kind: init.kind } : {}),
+      ...(init.title ? { title: sanitizeLabel(init.title, 160) } : {}),
       projectId: sanitizeLabel(init.projectId, 120),
       ...(init.initiativeId ? { initiativeId: sanitizeLabel(init.initiativeId, 120) } : {}),
       driver: sanitizeLabel(init.driver, 60),
@@ -113,6 +143,8 @@ export class LiveRunTracker {
       host: os.hostname(),
       status: "running",
       currentStage: sanitizeLabel(init.currentStage ?? "startup", 80),
+      ...(init.stage ? { stage: init.stage } : {}),
+      folder: folderId(rootDir),
       startedAt: nowIso,
       updatedAt: nowIso,
       activeWorkers: {},
@@ -131,8 +163,18 @@ export class LiveRunTracker {
     }
   }
 
+  get stage(): Stage | undefined {
+    return this.state.stage;
+  }
+
   setStage(stage: string): void {
     this.state.currentStage = sanitizeLabel(stage, 80) || this.state.currentStage;
+    this.persist();
+  }
+
+  enterStage(stage: Stage | undefined): void {
+    if (!stage || stage === this.state.stage) return;
+    this.state.stage = stage;
     this.persist();
   }
 
@@ -181,6 +223,19 @@ export class LiveRunTracker {
     const iso = new Date(epochMs).toISOString();
     entry.lastWorkerActivityAt = iso;
     entry.orchestratorHeartbeatAt = new Date().toISOString();
+    this.persist();
+  }
+
+  recordWorkerUsage(workerKey: string, costUsd: number, tokens: number): void {
+    const entry = this.state.activeWorkers[workerKey];
+    if (!entry) return;
+    entry.costUsd = Math.round(costUsd * 10_000) / 10_000;
+    entry.tokens = tokens;
+    this.persist();
+  }
+
+  setSpend(spend: LiveSpend): void {
+    this.state.spend = spend;
     this.persist();
   }
 
@@ -255,6 +310,7 @@ export function readLiveRuns(
     try {
       const parsed = JSON.parse(fs.readFileSync(full, "utf8")) as LiveRunState;
       if (!parsed || typeof parsed.runId !== "string" || typeof parsed.pid !== "number") continue;
+      const { folder: _, ...shown } = parsed; // Only to find it again
       const check = evaluateLiveRunStaleness(parsed, nowMs);
       if (check.stale && opts?.pruneDead && isSameHostPidDead(parsed.pid, parsed.host)) {
         try {
@@ -265,7 +321,7 @@ export function readLiveRuns(
       }
       if (!check.stale || opts?.includeStale) {
         out.push({
-          ...parsed,
+          ...shown,
           stale: check.stale,
           ...(check.reason ? { staleReason: check.reason } : {}),
         });
@@ -275,4 +331,48 @@ export function readLiveRuns(
     }
   }
   return out;
+}
+
+const isHere = (run: LiveRunState): boolean => run.host === os.hostname();
+const cancelMark = (rootDir: string, pid: number) => path.join(liveStateDir(rootDir), `cancelled-${pid}`);
+
+/** The runs started in this folder whose process is gone. A run that ends by itself removes its file, also after an error. */
+export function listDeadRuns(rootDir: string): LiveRunState[] {
+  const dir = liveStateDir(rootDir);
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort().flatMap((file) => {
+    try {
+      const run = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as LiveRunState;
+      if (typeof run?.runId !== "string" || !Number.isInteger(run.pid) || !isHere(run) || !isSameHostPidDead(run.pid, run.host)) return [];
+      // Worktrees of a repository share this folder, but each keeps its own records. Old versions did not say where they ran
+      const isOurs = run.folder === undefined || run.folder === folderId(rootDir);
+      return isOurs && !fs.existsSync(cancelMark(rootDir, run.pid)) ? [run] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+export function dropDeadRun(rootDir: string, run: Pick<LiveRunState, "runId">): void {
+  fs.rmSync(liveStatePath(rootDir, run.runId), { force: true });
+}
+
+/** Call it before a person's cancel ends the process: nobody may take that for an accident. */
+export function markCancelled(rootDir: string, pid: number): void {
+  try {
+    fs.mkdirSync(liveStateDir(rootDir), { recursive: true });
+    fs.writeFileSync(cancelMark(rootDir, pid), "");
+  } catch {
+    // Cancelling matters more
+  }
+}
+
+/** Call it after a cancelled process has ended. */
+export function forgetCancelled(rootDir: string, pid: number): void {
+  try {
+    for (const run of readLiveRuns(rootDir, { includeStale: true })) if (run.pid === pid && isHere(run)) dropDeadRun(rootDir, run);
+    fs.rmSync(cancelMark(rootDir, pid), { force: true });
+  } catch {
+    // The mark stays, so it is still no accident
+  }
 }

@@ -13,3 +13,7 @@ models:
 
 # Time limit for each agent call
 timeout_minutes: 30
+
+# The most one arena run, or building one idea, may cost in dollars. Without it, what the estimate suggests.
+# For one run: --max-cost 5
+# max_cost_usd: 10

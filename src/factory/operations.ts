@@ -9,10 +9,11 @@ import { checkSqlAndDataModel } from "../sql-check.ts";
 import type { LoadedProject } from "../types.ts";
 import {
   classifyDiffUndoTier,
+  lastActiveRun,
   listChangedFilesAgainstBase,
   type UndoCostTier,
 } from "./reliability.ts";
-import { planNextFactoryAction } from "./state-machine.ts";
+import { DEFAULT_MAX_FIX_CYCLES, planNextFactoryAction } from "./state-machine.ts";
 import { evaluateTrustCalibration, type TrustCalibrationReport } from "./trust-ledger.ts";
 
 // ============================================================================
@@ -53,22 +54,6 @@ export interface WorkspaceInboxReport {
   trustSummaries?: Array<{ projectId: string; projectRelPath: string; calibration: TrustCalibrationReport }>;
 }
 
-function readLastRunStatus(projectDir: string, initiativeId: string): string | undefined {
-  const logPath = path.join(projectDir, ".sdd/audit/factory-runs.tsv");
-  if (!fs.existsSync(logPath)) return undefined;
-  const lines = fs
-    .readFileSync(logPath, "utf8")
-    .split(/\r?\n/)
-    .filter((l) => l.trim() && !l.startsWith("timestamp\t"));
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const cols = lines[i].split("\t");
-    if ((cols[2] ?? "").trim() === initiativeId || !initiativeId) {
-      return (cols[3] ?? "").trim() || undefined;
-    }
-  }
-  return undefined;
-}
-
 /**
  * Scans every Data Product under the workspace (and all sharded initiatives) to produce
  * one batched single-screen morning digest of pending human approvals, open questions,
@@ -101,7 +86,21 @@ export function buildWorkspaceInbox(workspaceRoot: string): WorkspaceInboxReport
       let project: LoadedProject;
       try {
         project = loadProject(projDir, init.sharded ? { initiativeId: init.id } : undefined);
-      } catch {
+      } catch (err) {
+        // Left out, a broken product would look like one that needs nobody
+        actionRequired.push({
+          projectRelPath: projMeta.relPath,
+          projectId: projMeta.id,
+          domain: projMeta.domain,
+          initiativeId: init.id,
+          sharded: init.sharded,
+          stage: init.stage,
+          stageStatus: init.status,
+          urgency: "ACTION_REQUIRED",
+          reason: `Cannot be read: ${err instanceof Error ? err.message : String(err)}`,
+          openQuestionCount: 0,
+          openBlockingIssues: 0,
+        });
         continue;
       }
 
@@ -109,11 +108,11 @@ export function buildWorkspaceInbox(workspaceRoot: string): WorkspaceInboxReport
       const openBlocking = (project.context.issues ?? []).filter(
         (i) => i.severity === "blocking" && i.status === "open",
       );
-      const lastRunStatus = readLastRunStatus(projDir, init.id);
+      const lastRunStatus = lastActiveRun(projDir, init.id)?.status;
       const changedFiles = listChangedFilesAgainstBase(projDir, project.context.pull_request?.base_branch);
       const undoTier = classifyDiffUndoTier(changedFiles).tier;
 
-      const next = planNextFactoryAction(project, 0, project.config.factory?.max_fix_cycles ?? 3, {
+      const next = planNextFactoryAction(project, 0, project.config.factory?.max_fix_cycles ?? DEFAULT_MAX_FIX_CYCLES, {
         reviewEveryPhase: Boolean(project.config.factory?.review_every_phase),
         qaMode: project.config.factory?.qa_mode ?? "direct",
         autonomous: false,
@@ -206,7 +205,11 @@ export function buildWorkspaceInbox(workspaceRoot: string): WorkspaceInboxReport
   };
 }
 
-export function formatWorkspaceInbox(inbox: WorkspaceInboxReport): string {
+/** `quiet`: only what waits for a person, and an empty text when nothing does. */
+export function formatWorkspaceInbox(inbox: WorkspaceInboxReport, { quiet = false } = {}): string {
+  // In the wrong folder, silence would read as good news
+  if (quiet && inbox.projectsScanned === 0) return `No data products found in ${inbox.workspaceRoot}.`;
+  if (quiet && inbox.actionRequired.length === 0) return "";
   const lines: string[] = [
     `=== SDD Factory Morning Approval & Blocker Inbox ===`,
     `Scanned: ${inbox.projectsScanned} data product(s), ${inbox.initiativesScanned} initiative(s) | Action Required: ${inbox.actionRequired.length} | Healthy: ${inbox.healthy.length}`,
@@ -227,6 +230,8 @@ export function formatWorkspaceInbox(inbox: WorkspaceInboxReport): string {
       }
     }
   }
+
+  if (quiet) return lines.join("\n");
 
   if (inbox.healthy.length > 0) {
     lines.push("", "HEALTHY / COMPLETED:");

@@ -79,7 +79,7 @@ describe("IMP-012: Cumulative Token & USD Cost Circuit Breaker with Budget Wrap-
     });
     expect(costBreach.exceeded).toBe(true);
     expect(costBreach.metric).toBe("cost_usd");
-    expect(costBreach.reason).toContain("Exceeded USD cost budget");
+    expect(costBreach.reason).toContain("$1.10 of the $1.00 limit");
     expect(costBreach.reason).toContain("WAVE_1_FIX");
 
     // Token breach
@@ -208,7 +208,7 @@ describe("IMP-012: Cumulative Token & USD Cost Circuit Breaker with Budget Wrap-
     });
 
     expect(halted.status).toBe("BUDGET_EXCEEDED");
-    expect(halted.blockedReason).toContain("Exceeded USD cost budget");
+    expect(halted.blockedReason).toContain("of the $1.00 limit");
     expect(events.filter((e) => e.includes("[BUDGET-WARN]")).length).toBe(1);
     // Worker 2 received the budget wrap-up signal in its objective
     expect(seenObjectives.length).toBe(2);

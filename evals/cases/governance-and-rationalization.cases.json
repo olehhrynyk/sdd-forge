@@ -11,6 +11,7 @@
     "sdd-review",
     "sdd-verify",
     "sdd-qa",
+    "sdd-cost",
     "sdd-scan",
     "sdd-reconcile",
     "sdd-api-scan",

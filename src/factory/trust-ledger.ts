@@ -2,8 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AutonomyRung, TrustCalibrationConfig } from "../types.ts";
 import { lockedAppendLineSync, resolveRepoStateDir } from "./concurrency.ts";
+import { recordIncident } from "./incidents.ts";
 
-export type TrustOutcomeKind = "merged" | "reverted" | "escaped_defect" | "held";
+/** `restored`: a reverted change was brought back, so the revert no longer counts. */
+export type TrustOutcomeKind = "merged" | "reverted" | "restored" | "escaped_defect" | "held";
 
 export interface TrustOutcomeEntry {
   timestamp: string;
@@ -11,6 +13,9 @@ export interface TrustOutcomeEntry {
   pr_id?: string;
   branch?: string;
   commit_sha?: string | null;
+  base_branch?: string;
+  /** What a merge brought, shortened. */
+  commits?: string[];
   rung?: AutonomyRung | string;
   undo_tier?: "NO_UNDO" | "CLEANUP_UNDO" | "ONE_CLICK_UNDO";
   outcome: TrustOutcomeKind;
@@ -54,6 +59,8 @@ export function recordTrustOutcome(
     pr_id: entry.pr_id,
     branch: entry.branch,
     commit_sha: entry.commit_sha ?? null,
+    base_branch: entry.base_branch,
+    commits: entry.commits,
     rung: entry.rung,
     undo_tier: entry.undo_tier,
     outcome: entry.outcome,
@@ -62,6 +69,19 @@ export function recordTrustOutcome(
   };
   const ledgerPath = path.join(rootDir, TRUST_LEDGER_REL_PATH);
   const lockPath = path.join(resolveRepoStateDir(rootDir), "locks", "trust-ledger.lock");
+  // First, because the outcome below is what later looks take as done. When that one fails, the next look records this
+  // again under the same run id, and it still counts once
+  if (full.outcome === "reverted" || full.outcome === "escaped_defect") {
+    recordIncident(rootDir, {
+      timestamp: full.timestamp,
+      runId: `after-merge-${full.commit_sha ?? full.pr_id ?? full.initiative_id}`,
+      initiativeId: full.initiative_id,
+      kind: "event",
+      failureClass: `AFTER_MERGE:${full.outcome}`,
+      problem: { code: full.outcome === "reverted" ? "merge-undone" : "bug-after-merge" },
+      sample: full.note ?? `${full.pr_id ?? full.initiative_id}`,
+    });
+  }
   lockedAppendLineSync(ledgerPath, null, JSON.stringify(full), lockPath);
   return full;
 }
@@ -82,6 +102,8 @@ export function readTrustOutcomes(rootDir: string): TrustOutcomeEntry[] {
           pr_id: parsed.pr_id ? String(parsed.pr_id) : undefined,
           branch: parsed.branch ? String(parsed.branch) : undefined,
           commit_sha: parsed.commit_sha ?? null,
+          base_branch: parsed.base_branch ? String(parsed.base_branch) : undefined,
+          commits: Array.isArray(parsed.commits) ? parsed.commits.map(String) : undefined,
           rung: parsed.rung,
           undo_tier: parsed.undo_tier,
           outcome: parsed.outcome,
@@ -94,6 +116,35 @@ export function readTrustOutcomes(rootDir: string): TrustOutcomeEntry[] {
     }
   }
   return entries;
+}
+
+/** Without reverts that were taken back. */
+export function standingOutcomes(rootDir: string): TrustOutcomeEntry[] {
+  const restored = new Set<string>();
+  // From the end, where a restored change says that the reverts before it no longer count
+  return readTrustOutcomes(rootDir)
+    .toReversed()
+    .filter((e) => {
+      if (e.outcome === "restored" && e.commit_sha) restored.add(e.commit_sha);
+      return e.outcome !== "reverted" || !e.commit_sha || !restored.has(e.commit_sha);
+    })
+    .toReversed();
+}
+
+/** Merges since a time, and how many of them were undone. One that was recorded twice, once without its commit or under another initiative, is one. */
+export function countMerges(outcomes: TrustOutcomeEntry[], isIn: (time: string) => boolean): { merges: number; undone: number } {
+  const namesOf = (o: TrustOutcomeEntry) => [...(o.commit_sha ? [`commit ${o.commit_sha}`] : []), ...(o.pr_id ? [`pr ${o.pr_id}`] : []), ...(!o.commit_sha && !o.pr_id ? [`initiative ${o.initiative_id}`] : [])];
+  const found = new Map<string, { undone: boolean; recent: boolean }>();
+  for (const o of outcomes) {
+    if (o.outcome !== "merged") continue;
+    const names = namesOf(o);
+    const merge = names.map((n) => found.get(n)).find(Boolean) ?? { undone: false, recent: false };
+    merge.recent ||= isIn(o.timestamp);
+    for (const name of names) found.set(name, merge);
+  }
+  for (const o of outcomes) if (o.outcome === "reverted") for (const name of namesOf(o)) if (found.has(name)) found.get(name)!.undone = true;
+  const recent = [...new Set(found.values())].filter((m) => m.recent);
+  return { merges: recent.length, undone: recent.filter((m) => m.undone).length };
 }
 
 /**
@@ -112,7 +163,7 @@ export function evaluateTrustCalibration(
   const demoteOnNoUndo = cfg?.demote_on_no_undo_revert ?? true;
   const minCleanMergesForAutonomy = Math.max(0, Math.floor(cfg?.min_clean_merges_for_autonomy ?? 0));
 
-  const all = readTrustOutcomes(rootDir);
+  const all = standingOutcomes(rootDir);
   const landedOrBad = all.filter(
     (e) => e.outcome === "merged" || e.outcome === "reverted" || e.outcome === "escaped_defect",
   );

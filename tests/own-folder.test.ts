@@ -6,7 +6,8 @@ import { resolveWorktreesDir } from "../src/factory/concurrency.ts";
 import { runFactory, type RunFactoryOptions } from "../src/factory/orchestrator.ts";
 import { checkIfChanged } from "../src/factory/reliability.ts";
 import { approveGate, persistContext } from "../src/factory/state-machine.ts";
-import type { WorkerBrief } from "../src/factory/types.ts";
+import { readTrustOutcomes } from "../src/factory/trust-ledger.ts";
+import type { WorkerBrief, WorkerResult } from "../src/factory/types.ts";
 import { loadProject } from "../src/loader.ts";
 import { createTempStarterRepo } from "./helpers/fixture.ts";
 
@@ -199,6 +200,70 @@ describe("What a new folder is missing", () => {
     expect((await run(product)).events.join("\n")).toContain("The new folder has no node_modules");
   }, 60_000);
 });
+
+describe("A scheduled run of a change that got stuck on its own branch", () => {
+  const reviewSaysNo = (brief: WorkerBrief): WorkerResult =>
+    brief.role === "reviewer_spec"
+      ? { ok: false, summary: "no", durationMs: 1, issues: [{ id: "R-1", axis: "spec", severity: "blocking", description: "Wrong", evidence: "src/mart.ts:1", status: "open" }] }
+      : { ok: true, summary: "PASS", durationMs: 1, issues: [] };
+
+  async function makeStuckRepo() {
+    const { repo, product } = makeRepo();
+    const { result } = await run(product, {
+      autonomous: true,
+      mockHandler: (brief) => {
+        if (brief.role === "implementer") write(brief.cwd, "src/mart.ts", "export const mart = 0;\n");
+        return reviewSaysNo(brief);
+      },
+    });
+    expect(result).toMatchObject({ status: "BLOCKED", problem: { code: "repair-gave-up" } });
+    const changed = () => checkIfChanged(product, loadProject(product)).changed;
+    expect(changed()).toBe(false);
+    const folder = path.join(git(repo, "worktree", "list", "--porcelain").match(/^worktree (.+sdd-init-.+)$/m)![1], "data-products/shop/orders");
+    return { repo, product, folder, changed };
+  }
+
+  test("work of others on main does not start it again", async () => {
+    const { repo, product } = await makeStuckRepo();
+    write(repo, "data-products/shop/other/README.md", "Another product\n");
+    git(repo, "add", "data-products/shop/other");
+    git(repo, "commit", "-qm", "another product");
+    const { result, briefs } = await run(product, { autonomous: true, ifChanged: true });
+    expect([result.status, briefs.length]).toEqual(["NO_CHANGE", 0]);
+  }, 60_000);
+
+  test("a repair on its branch does, committed or not", async () => {
+    const { product, folder, changed } = await makeStuckRepo();
+    write(folder, "app/new.ts", "export const fixed = 1;\n");
+    expect(changed()).toBe(true);
+    git(folder, "add", "-A");
+    git(folder, "commit", "-qm", "repair");
+    expect(changed()).toBe(true);
+    expect((await run(product, { autonomous: true, ifChanged: true })).result.status).toBe("DONE");
+  }, 60_000);
+
+  test("so does a setting in the person's own folder", async () => {
+    const { product, changed } = await makeStuckRepo();
+    fs.appendFileSync(path.join(product, ".sdd/glossary.md"), "\n- **Mart**: A table.\n");
+    expect(changed()).toBe(true);
+  }, 60_000);
+});
+
+test("a scheduled run notices that a merge was undone, although it skips a finished product", async () => {
+  const { repo, product } = makeRepo();
+  const { result } = await run(product, { autonomous: true });
+  expect(result.pullRequest?.status).toBe("merged");
+  expect((await run(product, { autonomous: true, ifChanged: true })).result.status).toBe("NO_CHANGE");
+
+  const merge = git(repo, "log", "--merges", "-1", "--format=%H");
+  // The Factory's own records changed after the merge, so Git asks what to do with them: keep them
+  Bun.spawnSync(["git", "revert", "--no-commit", "-m", "1", merge], { cwd: repo });
+  git(repo, "checkout", "HEAD", "--", "data-products/shop/orders/.sdd");
+  git(repo, "commit", "-q", "--no-edit");
+  expect(fs.existsSync(path.join(product, "src/mart.ts"))).toBe(false);
+  expect((await run(product, { autonomous: true, ifChanged: true })).result.status).not.toBe("NO_CHANGE");
+  expect(readTrustOutcomes(product).map((o) => o.outcome)).toContain("reverted");
+}, 60_000);
 
 describe("Whether there is a repository to make a folder from", () => {
   const WORKTREE = path.resolve(import.meta.dir, "../src/factory/worktree.ts");

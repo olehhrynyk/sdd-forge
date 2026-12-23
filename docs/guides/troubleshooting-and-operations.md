@@ -13,7 +13,7 @@ Climb the automation ladder rung by rung based on the **cost of undo**:
 | **Rung 1: Investigate** | `--rung investigate` | Runs read-only Discovery (`explainer`), Requirements Q&A, Spec & Plan | Stops before writing production code (`gate_4_plan`) |
 | **Rung 2: Draft *(Recommended)*** | `--rung draft` | Completes **all reversible work** on a branch (discovery -> spec -> plan -> worktree TDD -> 2-axis review -> Stage 6 verify -> ADRs/docs) and generates a **4-box Human Approval Evidence Package** | Parks **once** at `gate_6_promote` before merging the PR |
 | **Rung 3: Autopilot** | `--rung autopilot` | Everything in `draft` + auto-merges **low-risk (`ONE_CLICK_UNDO`)** changes | Still pauses for human sign-off on `CLEANUP_UNDO` / `NO_UNDO` diffs (schema/DDL/PII/auth/contract changes) |
-| **Rung 4: Full Autopilot** | `--rung full-autopilot` *(or `--autonomous`)* | End-to-end autonomous delivery including PR merge **only after** all mechanical checks, cross-driver reviews, and Stage 6 verification pass | Stops only on `BLOCKED`, `STALLED`, `BUDGET_EXCEEDED`, or `ENVIRONMENT_FAILURE` |
+| **Rung 4: Full Autopilot** | `--rung full-autopilot` *(or `--autonomous`)* | End-to-end autonomous delivery including PR merge **only after** all mechanical checks, cross-driver reviews, and Stage 6 verification pass | Stops only on `BLOCKED`, `STALLED`, `BUDGET_EXCEEDED`, or `ENVIRONMENT_FAILURE`, and before the merge when [the tests did not run](#6-troubleshooting-playbook) |
 
 > For full driver, budget, watchdog, and `context_board` configuration options, see **[Drivers, Auth & Budgets](drivers-auth-and-budgets.md)**.
 
@@ -38,6 +38,20 @@ bun run stack -- --factory headless --factory-runner kestra
 # 4. Ticket-Driven via OpenAI Symphony (auto-runs when a Linear/Jira ticket moves to Ready)
 bun run stack -- --factory headless --factory-runner symphony
 ```
+
+What `--if-changed` does depends on how the last run ended:
+
+| The last run | The next scheduled run |
+|---|---|
+| Finished, or waits for an approval | `NO_CHANGE`, exit code 0 |
+| Got stuck on the work itself: repairs used up, tests or checks fail, an agent changed nothing | `NO_CHANGE`, but it says "still BLOCKED" with the reason and ends with exit code 1. No agent starts until something changes |
+| Reached the [cost limit](costs-and-limits.md) of its initiative | `BUDGET_EXCEEDED` again, exit code 1. No agent starts until the limit is higher |
+| Stopped for a reason that can pass by itself: a login, the network, a time limit | Tries again |
+
+- **What counts as a change:** the product's files and settings, committed or not, and the initiative's own branch with the folder it is checked out in. Commits to other products do not count while the initiative has its own branch.
+- **To try again without a change,** start the run without `--if-changed`. It gets new repair rounds.
+- **An approval always counts:** `factory resume --approve <gate> --if-changed` records it and goes on.
+- **The runner must keep its folder.** The comparison is stored in `.sdd/audit/last-run-fingerprint*.txt`, which is not committed. In a fresh clone, as on GitHub-hosted runners, there is nothing to compare with, so every scheduled run starts agents if there is work left. Use a self-hosted runner or Kestra with a permanent folder, or start the run by an event instead of a clock.
 
 ---
 
@@ -71,7 +85,11 @@ bun run factory inbox
 2. **Blocked / Stalled / Environment Failures** — surfaces stuck runs, exhausted fix cycles, or CLI quota/auth failures with the exact blocker reason.
 3. **Healthy / Completed** — confirms green products plus trust-calibration status (`merged`, `reverted`, revert rate).
 
-> **Tip:** Schedule `bun run factory inbox` in a morning CI job or Kestra flow and post the output to Slack/Teams so reviewers only open PRs that need human judgment.
+> **Tip:** Schedule `bun run factory inbox -- --quiet` in a morning job and post its output to Slack or Teams. It lists only what waits for a person and prints nothing when nothing does, so a message always means work:
+> ```bash
+> todo=$(bun run factory inbox -- --quiet)
+> if [ -n "$todo" ]; then post-to-slack "$todo"; fi   # post-to-slack: your own command
+> ```
 
 ---
 
@@ -86,7 +104,22 @@ Run these commands regularly (locally or in CI — all execute at **`$0.00`** LL
 | **`bun run factory board`** | During/after multi-wave runs | Inspects the opt-in file-backed DeLM Shared Context Board (`list [--all]`, `grep <q>`, `clear`). |
 | **`bun run factory fuzz`** | Every PR / nightly CI | Runs the 8-probe adversarial fuzz suite + live read-only SQLite mart invariants (duplicate keys, NULL/negative amounts, orphan customers, PII leaks, idempotent double-runs). Triages failures into **`REGRESSION`** (blocks CI) vs **`PRE_EXISTING`** against `.sdd/audit/fuzz-baseline.json`. |
 | **`bun run factory garden`** | Weekly / before release | Audits structural repo health (`0–100` score): oversized files, leftover `TODO`/`FIXME`, `: any` casts, missing `adr_ref` links, and stale compiled artifacts. Pass `-- --emit-plan` to turn findings into reviewable draft cleanup tasks. |
+| **`bun run factory problems`** | When something goes wrong often, or before you ask for help | Shows what went wrong in the last 30 days (`-- --days 90` for another time): codes, in how many runs and in which stage, merges that were undone, the version, and the tools, models and settings in use. Made to be passed on although your project is private, see [below](#passing-on-what-went-wrong). |
 | **`bun run factory retro`** | After live Factory runs / sprint retro | Analyzes `.sdd/audit/factory-runs.tsv` and timelines: attributes failures to **Harness vs. Loop vs. Graph**, separates `[silence_timeout]` vs `[wall_timeout]`, flags re-read/cache token waste, audits schedule no-op efficiency, and computes cost per accepted artifact. Pass `-- --emit-constraints` (Stage 7) to emit reviewable YAML constraint proposals. |
+
+### Passing on what went wrong
+
+SDD Forge never sends anything. When you want to tell somebody how it works for you, run `sdd factory problems`, read what it prints, and pass it on in the way your company allows: aloud, or as a copied text.
+
+| In it | Never in it |
+|---|---|
+| Codes such as `tests-failed`, and in how many runs and stages | Messages, code, commands and paths |
+| The version, such as `0.1.0 (bc4419e)` | Names of people, products, files, tables and columns |
+| Settings that are a number, yes or no, or a choice from a list | Everything that is written freely, such as branch names and addresses |
+| Tools and models of the vendors | The name of a model of your own |
+| How many tables, columns and quality rules, and the version of the standard | What is in them |
+
+The records behind it stay on the computer they were made on: `.sdd/audit/incidents.jsonl` has a short text for each problem, for your own use. Git ignores that file.
 
 ---
 
@@ -116,7 +149,8 @@ data-products/<domain>/<product>/
 │       ├── <initiative>.tsv                    # Append-only chronological audit trail (every scan, worker, review, gate, reconcile, VCS op)
 │       ├── factory-timeline.json               # Detailed JSON trace of the latest run (steps, models, durations, timeouts, tokens, USD, issues)
 │       ├── factory-runs.tsv                    # Cross-run ledger (status, rung, fix cycles, tokens, USD) — powers `factory retro`
-│       ├── resolved-issues.jsonl               # Auto-archived `status: fixed` findings pruned from `.sdd/context.yaml#issues` on clean pass
+│       ├── incidents.jsonl                     # What went wrong in each run: code, stage, version and a short text
+│       ├── resolved-issues.jsonl               # Auto-archived `status: fixed` findings pruned from `.sdd/context.yaml#issues` on clean pass; builders of later waves are told the last ten
 │       ├── approval-package-<gate>.md          # 4-box Human Approval Evidence Package (artifacts, ADRs, checks, undo tier, approve cmd)
 │       ├── slices/<runId>-T-XX.md              # Exact task-scoped REQ-* spec slice handed to each Stage 4 worker
 │       ├── execution-dag.{md,html}             # Visual Execution DAG (`bun run report -- --dag`): agents, waves, skills, edges
@@ -139,7 +173,9 @@ data-products/<domain>/<product>/
 
 | Symptom / Question | Exact File or Command to Inspect | How to Fix / Recover |
 |---|---|---|
+| **Factory stopped with `BUDGET_EXCEEDED`** | `bun src/cli.ts cost` *(what it was spent on)* | Nothing is lost. The message has the command to go on with a higher limit: `factory resume --max-cost <usd>`. Many repairs mean that the spec or the task is unclear: fix that first ([Costs and Limits](costs-and-limits.md)). |
 | **Factory stopped with `BLOCKED` or exhausted `max_fix_cycles`** | 1. `bun run factory inbox`<br>2. `tail -n 40 .sdd/prs/PR-1.md` *(full blocking findings with file:line evidence)*<br>3. `.sdd/context.yaml` (`issues:` & `rejected_approaches:`) | Fix the root cause (or update a cross-task shared file if a single task hit an `output_paths` boundary), run your tests, and resume `bun run factory run` — completed stages and tasks are preserved automatically. |
+| **A run warns `[TESTS] No tests will run before the reviews`, or autopilot waits for approval because a change is "not covered by an automatic test run"** | `test_runner` in `.sdd/tools.yaml` | Nothing failed, but nothing was checked either, so no autonomy rung merges the change by itself. Set `test_runner.command` (such as `bun test`), and keep `validation` in its `stages`. A change that already waits needs your approval once: its reviews are over. |
 | **Worker killed with `[silence_timeout]` vs `[wall_timeout]`** | `bun run factory retro` + `.sdd/audit/factory-timeline.json` (`timeoutKind`, `lastActivityAgoMs`) | For `[silence_timeout]`, run `bun run factory doctor` to check hung MCP servers or CLI auth (or raise/disable `silence_timeout_ms: 0` for quiet reasoning models). For `[wall_timeout]`, split oversized task slices or increase `per_worker_timeout_ms`. |
 | **Preflight failed with `ENVIRONMENT_FAILURE` at `$0.00`** | `bun run factory doctor` | Follow the printed `Fix:` remediation (install/upgrade CLI binary, fix broken `.mcp.json` server command, or fix `factory.mcp_policy.allowed_tools`). |
 | **Need chronological proof of what ran and when** | `tail -n 30 .sdd/audit/<initiative>.tsv` and `.sdd/audit/factory-timeline.json` | Every worker dispatch, phase review, fix cycle, gate approval, reconciliation checksum, and PR merge is logged with timestamps, actors, verdicts, and redacted details. |

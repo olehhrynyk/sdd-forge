@@ -44,6 +44,13 @@ const EFFORTS: Partial<Record<FactoryDriverId, string[]>> = {
   openhands: [],
 };
 
+/** The effort a tool is really told: none when it takes none, or when the name of the model says it (`gemini-4-neon-high`). */
+export function effortToTell(driverId: FactoryDriverId, model: string, effort: string): string | undefined {
+  const accepted = EFFORTS[driverId] ?? [];
+  if (accepted.length === 0 || accepted.some((e) => driverId === "antigravity-cli" && model.endsWith(`-${e}`))) return undefined;
+  return effort === OWN_EFFORT || accepted.includes(effort) ? `${effort} effort` : "an effort of your own";
+}
+
 /** A value on the command line: for every role, for one tool, and/or for one role. */
 export interface RoleFlag {
   all?: string;

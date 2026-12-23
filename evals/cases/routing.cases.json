@@ -53,6 +53,11 @@
       "expected_skill": "sdd-status"
     },
     {
+      "id": "route-cost",
+      "prompt": "What will the rest of this run cost, and would cheaper models for the reviews help with the budget?",
+      "expected_skill": "sdd-cost"
+    },
+    {
       "id": "route-data-scan",
       "prompt": "Scan live read-only databases and APIs to capture schemas, row counts, null rates, and PII candidates into scan-results",
       "expected_skill": "sdd-scan"

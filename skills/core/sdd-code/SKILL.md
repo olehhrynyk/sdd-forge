@@ -31,6 +31,7 @@ Executes ready tasks from `.sdd/context.yaml#tasks` one vertical slice at a time
    - Every delegated implementer subagent MUST start with `Read .claude/worker.md before anything else.` (or `.agents/worker.md` on Codex) and receive only **sparse context pointers** (`task.id`, `spec_path`, `design_path`, `output_paths`).
 2. **Execute Vertical-Slice TDD (`tdd`) + Domain Pack Safety Rules**:
    - Follow upstream `tdd`: red failing behavioral test at `task.seam` → minimal green code inside `task.output_paths`.
+   - **Repairing a review finding**: settle it completely, not only the example it names. First a test that fails for exactly what the finding says and that would also fail after half a repair, then the repair, then the same mistake in the other files of the task.
    - Enforce every active Domain Pack safety rule (e.g., `MERGE`, null guards, salted PII hashing).
 3. **Mandatory Anti-Slop Pass (`deslop`) & Configurable Diff/Comment Hygiene**:
    - Before marking a task `done`, run upstream `deslop` on the diff: remove redundant wrappers, dead code, speculative helpers, leftover `TODO`/`FIXME`, `@ts-ignore`, and narrating comments.

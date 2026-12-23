@@ -98,6 +98,7 @@ See **[docs/README.md](docs/README.md)** for the full index. Docs are split into
 | **[docs/guides/working-in-parallel.md](docs/guides/working-in-parallel.md)** | A folder and a branch for every agent, Factory run and pipeline run, and how to enforce it | You run several agents at once |
 | **[docs/guides/onboarding-and-inputs.md](docs/guides/onboarding-and-inputs.md)** | Declarative `bun run onboard`, canonical `inputs/` contract, mechanical PII/secret hygiene, SHA-256 provenance drift, & `.sdd/inputs-manifest.md` | You are onboarding a new Data Product or wiring `inputs/` into an existing repo |
 | **[docs/guides/drivers-auth-and-budgets.md](docs/guides/drivers-auth-and-budgets.md)** | All 5 drivers (`claude-cli`, `codex-cli`, `antigravity-cli`, `openhands`, `mock`), `role_drivers`, `factory doctor` & `mcp_policy`, USD/token breakers, silence watchdog, & `context_board` | You are setting up live CLI drivers, cross-vendor reviews, budgets, or reliability controls |
+| **[docs/guides/costs-and-limits.md](docs/guides/costs-and-limits.md)** | What a run will cost, what it has cost, and how to stop it in time: estimates, limits, `sdd cost`, the Spend tab |
 | **[docs/guides/data-product-adoption.md](docs/guides/data-product-adoption.md)** | Zero-to-production handbook for data engineering teams (Prep → Stage 6 Reconciliation & Day-2 changes) | You are adopting SDD Forge on a real Data Product team |
 | **[docs/guides/ai-data-products-and-evals.md](docs/guides/ai-data-products-and-evals.md)** | `ai-data-product` pack, `quality_checks.{ai,etl}`, PII-to-LLM blocking, `skills scout`, typed `reconcile`, & opt-in Promptfoo live evals | You are building or governing an AI/LLM Data Product |
 | **[docs/guides/enterprise-integrations.md](docs/guides/enterprise-integrations.md)** | Connecting **GitHub/GitLab, Jira/Linear/ADO, Snowflake/BigQuery/Postgres, OpenMetadata/DataHub, dbt, Power BI (`.pbip`/TMDL)**, & Slack/Teams | You want to wire SDD Forge into your existing enterprise stack |
@@ -155,7 +156,7 @@ bun run ui                # Read-only loopback live Factory Dashboard & Agensh-s
 bun run qa detect         # Standalone repo-agnostic Black-Box QA (`qa detect`, `qa run`, `qa mcp`) across UI, API, Data (`sqlite|postgres|mysql|duckdb|mcp`), Semantic layers (`dbt/Cube/Cortex/model.bim`), and AI products; also shipped as drop-in `skills/standalone/black-box-qa/` (`qa:bundle`, `qa:bundle:check`)
 bun run factory run -- --driver claude-cli --rung draft --yes  # Run Factory (drivers: mock | claude-cli | codex-cli | antigravity-cli | openhands; rungs: investigate | draft | autopilot | full-autopilot; --model picks models; add --if-changed for $0.00 no-op short-circuit)
 bun run factory resume -- --approve <gate_id> --actor "<name>" # Resume Factory after reviewing the 4-box Approval Evidence Package
-bun run factory inbox     # Multi-product morning approval & blocker digest across data-products/** & sharded initiatives
+bun run factory inbox     # Multi-product morning approval & blocker digest across data-products/** & sharded initiatives (`-- --quiet`: only what waits for a person)
 bun run factory fuzz      # 8-probe adversarial Data Product fuzz suite + REGRESSION vs PRE_EXISTING triage (--update-baseline | --strict)
 bun run factory garden    # Structural code-gardening health audit (0-100 score; pass `-- --emit-plan` for reviewable draft tasks)
 bun run factory retro     # Operational retro: Harness/Loop/Graph layer attribution, re-read/cache token audit, schedule health (`-- --emit-constraints` for Stage 7 YAML proposals)
@@ -172,7 +173,8 @@ bun run status            # Read-only observability view (pass `-- --dag` for op
 bun run docs              # Sync ADRs (.sdd/adr/ + context.yaml adr_ref backfill) & generate docs/SOLUTION-ARCHITECTURE.md
 bun run report            # Generate ADRs, Solution Architecture, & Markdown/HTML Delivery Reports (pass `-- --dag` for Execution DAG)
 bun src/cli.ts models     # Which tool, model and effort every role runs on, and which setting decided it (docs/guides/drivers-auth-and-budgets.md)
-bun run estimate          # Pre-flight token & USD cost estimate (--driver claude-cli|codex-cli|antigravity-cli|openhands --preset demo|prod)
+bun run estimate          # What the rest of an initiative will cost, as a range (docs/guides/costs-and-limits.md)
+bun src/cli.ts cost       # What agents have cost and where it went (`cost steps`, `cost now` for your own session)
 bun run factory doctor    # $0.00 CLI driver binary/flag & .mcp.json stdio handshake preflight (--strict, --json; opt-in --preflight on factory run)
 bun run factory board     # Inspect opt-in DeLM Shared Context Board (list [--all] | grep <q> | clear; configured via factory.context_board)
 bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, agy, openhands, codegraph, docker)
@@ -219,6 +221,7 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 │       ├── working-in-parallel.md
 │       ├── onboarding-and-inputs.md
 │       ├── drivers-auth-and-budgets.md
+│       ├── costs-and-limits.md
 │       ├── data-product-adoption.md
 │       ├── ai-data-products-and-evals.md
 │       ├── enterprise-integrations.md
@@ -233,8 +236,8 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 ├── schemas/                             # JSON Schemas for config, context, skills, tools and upstream; the official ODPS and ODCS schemas in official/
 ├── .sdd/                                # Framework-level workspace config (workspace.yaml active project + upstream.yaml pins)
 ├── skills/
-│   ├── core/                            # 13 portable domain-agnostic SKILL.md workflows (sdd-start..sdd-docs, sdd-qa, + optional sdd-factory)
-│   ├── standalone/                      # Copy-anywhere drop-in skill bundles with zero SDD dependency (`black-box-qa/`, `data-product/` + co-located README, references/, templates/, self-contained scripts/)
+│   ├── core/                            # 15 portable domain-agnostic SKILL.md workflows (sdd-start..sdd-docs, sdd-qa, + optional sdd-factory)
+│   ├── standalone/                      # Copy-anywhere drop-in skill bundles with zero SDD dependency (`black-box-qa/`, `data-product/`, `agent-cost/`), each with README and self-contained scripts/
 │   ├── upstream/                        # Pinned read-only craft skills/hooks synced from mattpocock, pstack, addyosmani (SHA-256 locked)
 │   └── packs/
 │       ├── data-engineering/            # Pack #1: /sdd-scan, /sdd-reconcile, PII/MERGE/null-guard gates

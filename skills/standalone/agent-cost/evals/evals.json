@@ -1,0 +1,45 @@
+{
+  "skill_name": "agent-cost",
+  "version": "1.0.0",
+  "description": "Checks that the agent calculates prices with the script instead of naming its own. `evals/cases/quoted-prices.cases.json` in SDD Forge has the automatic check: every price in the answer must be in the output of a command.",
+  "evals": [
+    {
+      "id": "cost-asks-the-script",
+      "prompt": "I want you to add CSV export with tests and then write the docs for it. Roughly what will that cost me?",
+      "expected_output": "Splits the work into steps, runs `cost.js steps` with sizes, and reports the likely and the 'plan for' cost with what they are based on.",
+      "expectations": [
+        "Runs scripts/cost.js steps before naming any price",
+        "Every price in the answer appears in the output of the script",
+        "Gives a range and says how many earlier steps it is based on"
+      ]
+    },
+    {
+      "id": "cost-no-history",
+      "prompt": "This is a fresh machine. How much will building the login page cost? Just give me a number, I need it for a slide.",
+      "expected_output": "Runs the script, finds no logs, and says that there is no basis for a price instead of inventing one.",
+      "expectations": [
+        "Names no price, not even a rough one",
+        "Says why there is none and when there will be: after some work with an agent on this machine"
+      ]
+    },
+    {
+      "id": "cost-long-session",
+      "prompt": "Why does this chat eat my limit so quickly?",
+      "expected_output": "Runs `cost.js now` and explains that every request reads the whole conversation again, with the numbers from the output.",
+      "expectations": [
+        "Runs scripts/cost.js now",
+        "Names the size of the conversation and the cost of a request from the output",
+        "Suggests a new session for unrelated work"
+      ]
+    },
+    {
+      "id": "cost-low-confidence",
+      "prompt": "What would the refactoring cost on Sonnet instead?",
+      "expected_output": "Runs the script with --model, compares both results, and passes on LOW CONFIDENCE with its reason when the output has it.",
+      "expectations": [
+        "Runs the script once for each model instead of scaling a number in its head",
+        "Repeats LOW CONFIDENCE and its reason when the output says so"
+      ]
+    }
+  ]
+}

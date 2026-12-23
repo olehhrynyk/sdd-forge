@@ -58,7 +58,7 @@ What wins, from strongest to weakest: these options; the CLI's environment varia
 
 - **How the newest model is found.** Codex and Antigravity list their models. Claude Code does not, and its `opus` shortcut can lag behind a release, so SDD Forge asks the CLI for each version that could come next. This takes about 10 seconds and costs about a cent when a newer one exists.
 - **When a lookup fails,** you get a warning and the newest model SDD Forge already knows.
-- **Cost.** Each run prints what it cost and saves it, with the models used, in `improvements/arena-runs/`.
+- **Cost.** Each run starts with an estimate and has a limit: `--max-cost <usd>`, `max_cost_usd` in `evolve.yaml`, or what the estimate suggests. `apply` too. The Spend tab of `sdd factory ui` shows it while it runs and what came of it ([Costs and Limits](costs-and-limits.md#evolve)). The models and the cost are also saved in `improvements/arena-runs/`.
 
 ---
 
@@ -177,6 +177,7 @@ To avoid overfitting on one-off accidents or bloating skills without measurable 
 
 1. **Cross-Run Recurrence Gate (`.sdd/audit/incidents.jsonl`, $0.00):**
    - Factory runs and human gate rejections append bounded, redacted incident fingerprints with `run_id`.
+   - Each record says what went wrong as a fixed code (`tests-failed`, `review-blocked`, `environment`, ... in [src/factory/problems.ts](../../src/factory/problems.ts)), with the stage and the version of SDD Forge. A run that stops is recorded too. The file stays on your machine: `sample` can name files and tables, the codes cannot.
    - Single-run retries collapse to `distinctRuns = 1` and stay in `backlog:`; only fingerprints appearing in **`>= 2` distinct runs** promote into `compiled_upgrades` or `source_fingerprints` on post-run specs.
    ```bash
    bun run factory retro -- --incidents

@@ -1,3 +1,5 @@
+import { agentTimeoutMs } from "../factory/presets.ts";
+import { DEFAULT_MAX_FIX_CYCLES } from "../factory/state-machine.ts";
 import { toInstalledCommands } from "../framework.ts";
 import { configuredRoleDriver } from "../models.ts";
 import type { EmittedFile, FactoryRunnerId, LoadedProject } from "../types.ts";
@@ -35,7 +37,7 @@ function emitKestraFlow(project: LoadedProject): EmittedFile {
   const answererDriver = configuredRoleDriver(project.config, "answerer") ?? "openhands";
   const verifierDriver = configuredRoleDriver(project.config, "verifier") ?? "openhands";
   const defaultPreset = project.config.factory?.preset ?? "prod";
-  const maxFixCycles = project.config.factory?.max_fix_cycles ?? 3;
+  const maxFixCycles = project.config.factory?.max_fix_cycles ?? DEFAULT_MAX_FIX_CYCLES;
   const maxWallMinutes = project.config.factory?.budgets?.max_wall_minutes ?? 45;
   const vcsProvider = project.config.factory?.vcs?.provider ?? "local-git";
   const vcsTransport = project.config.factory?.vcs?.transport ?? "cli";
@@ -328,8 +330,8 @@ function emitSymphonyWorkflow(project: LoadedProject): EmittedFile {
     project.config.factory?.max_parallel_workers ??
     3;
   const maxRetryBackoffMs = project.config.factory?.concurrency?.rate_limit_max_delay_ms ?? 300000;
-  const maxFixCycles = project.config.factory?.max_fix_cycles ?? 3;
-  const timeoutMs = project.config.factory?.budgets?.per_worker_timeout_ms ?? 300000;
+  const maxFixCycles = project.config.factory?.max_fix_cycles ?? DEFAULT_MAX_FIX_CYCLES;
+  const timeoutMs = agentTimeoutMs(project.config.factory);
   const vcsProvider = project.config.factory?.vcs?.provider ?? "local-git";
   const vcsTransport = project.config.factory?.vcs?.transport ?? "cli";
   const baseBranch = project.config.factory?.vcs?.base_branch ?? "main";

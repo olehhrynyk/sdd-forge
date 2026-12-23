@@ -27,11 +27,11 @@ Each initiative gets its own `.sdd/initiatives/<id>/context.yaml`, dedicated spe
 
 ### What a Full Initiative Costs
 
-More than its size suggests: every phase and every wave of tasks has its own agent call and its own review. Expect a few dollars and about 20 minutes even for a small feature. `sdd estimate --initiative <id>` counts these calls, but not the repair rounds after a review. To spend less:
+More than its size suggests: every phase and every wave of tasks has its own agent call and its own review. Expect a few dollars and about 20 minutes even for a small feature. `sdd estimate --initiative <id>` shows a range, repairs included ([Costs and Limits](costs-and-limits.md)). To spend less:
 
 - For a change that one or two sentences describe, use [`sdd fix`](small-fixes.md): about two minutes and half a dollar.
 - Set `factory.review_every_phase: false` to review only the finished code.
-- Pass `--max-cost <usd>` for a hard limit. A run that stops there, or because its repair rounds are used up (`factory.max_total_fix_cycles`), keeps what is done: run it again to go on.
+- Pass `--max-cost <usd>`, or the estimate sets the limit. A run that stops there, or because its repair rounds are used up (`factory.max_total_fix_cycles`), keeps what is done: run it again to go on.
 
 ### Author the Change Brief Before Launching Workers
 
@@ -113,16 +113,16 @@ For each PR parked at `gate_6_promote`:
 
 ## 4. Closed-Loop Trust Calibration (`factory outcome`)
 
-Whenever a merged PR is later reverted or causes an escaped production defect, record the outcome in the trust ledger so SDD Forge calibrates autonomy automatically:
+SDD Forge calibrates autonomy by how its merges turn out. It finds a merge that was undone with `git revert` by itself, at the start of the next run. Record what Git cannot tell: a change that was undone by hand, or an escaped production defect:
 
 ```bash
-# Record a revert or escaped defect
+# Undone by hand, or an escaped defect
 bun run factory outcome -- --pr PR-4 --status reverted --note "Downstream Power BI measure mismatch on NULL currency"
 bun run factory outcome -- --pr PR-5 --status escaped_defect --note "Late-arriving partition missed lookback window"
 ```
 
 What happens automatically:
-- Appends the outcome to `.sdd/audit/trust-ledger.jsonl` (locked across processes).
+- Appends the outcome to `.sdd/audit/trust-outcomes.jsonl` (locked across processes).
 - If the rolling revert rate exceeds `max_revert_rate` (default `5%`) **or** any `NO_UNDO` PR is reverted, SDD Forge **automatically steps down `autopilot` / `full-autopilot` runs to `draft`** until reliability recovers over the rolling window.
 - `bun run factory inbox` surfaces active auto-demotion status clearly at the top of the morning digest.
 

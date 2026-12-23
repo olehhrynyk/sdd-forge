@@ -9,12 +9,13 @@ import { isLive } from "../data-product/product.ts";
 import { PRODUCT_FILE, readProduct } from "../data-product/project.ts";
 import type { AutonomyRung, LoadedProject, SddContext, SddTask } from "../types.ts";
 import { lockedAppendLineSync, resolveRepoStateDir } from "./concurrency.ts";
-import { evaluateIncidentRecurrence, readIncidents, type IncidentCluster } from "./incidents.ts";
+import { evaluateIncidentRecurrence, readIncidents, sanitizeIncidentSample, type IncidentCluster } from "./incidents.ts";
 import { evaluateTrustCalibration } from "./trust-ledger.ts";
-import type { FactoryTimelineEntry } from "./types.ts";
+import { needsChange } from "./problems.ts";
+import type { FactoryRunResult, FactoryTimelineEntry } from "./types.ts";
 import { commandHint } from "../framework.ts";
 import { listHeldUserFiles } from "./user-changes.ts";
-import { isFactoryRecord } from "./worktree.ts";
+import { initiativeBranch, isFactoryRecord, projectOnBranch, SETTING_PATHS } from "./worktree.ts";
 
 export type FailureKind = "environment" | "timeout" | "defect";
 export type FailureOwnerLayer = "Harness" | "Loop" | "Graph";
@@ -209,11 +210,15 @@ function runGit(args: string[], cwd: string): { ok: boolean; stdout: string } {
   }
 }
 
-function collectFilesHash(rootDir: string, relDirs: string[]): string {
+function collectFilesHash(rootDir: string, relPaths: string[]): string {
   const parts: string[] = [];
-  for (const rel of relDirs) {
+  for (const rel of relPaths) {
     const fullDir = path.join(rootDir, rel);
     if (!fs.existsSync(fullDir)) continue;
+    if (!fs.statSync(fullDir).isDirectory()) {
+      parts.push(`${rel}:${readFileSafe(fullDir)}`);
+      continue;
+    }
     const walk = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
         const full = path.join(dir, entry.name);
@@ -337,7 +342,7 @@ export function classifyWorkerFailure(
   if (/\btimed?\s*out\b|\[silence_timeout\]|\[wall_timeout\]|ETIMEDOUT|AbortError/i.test(text)) return "timeout";
   if (
     isSandboxNetworkError(text) ||
-    /not supported when using|command not found|executable not found|ENOENT|ECONNREFUSED|EACCES|HTTP 401|HTTP 403|HTTP 429|rate limit|insufficient_quota|quota exceeded|usage limit|hit your (?:\S+ )?limit|too many requests|credit balance is too low|authentication failed|invalid api key|not logged in|port_unavailable|OpenHands server error/i.test(
+    /not supported when using|command not found|executable (?:file )?not found|ENOENT|ECONNREFUSED|EACCES|HTTP 401|HTTP 403|HTTP 429|rate limit|insufficient_quota|quota exceeded|usage limit|hit your (?:\S+ )?limit|too many requests|credit balance is too low|authentication failed|invalid api key|not logged in|port_unavailable|OpenHands server error/i.test(
       text,
     )
   ) {
@@ -345,6 +350,8 @@ export function classifyWorkerFailure(
   }
   return "defect";
 }
+
+const RESOLVED_ISSUES = ".sdd/audit/resolved-issues.jsonl";
 
 /**
  * Archives `status: "fixed"` review issues out of `.sdd/context.yaml#issues` into an append-only
@@ -355,7 +362,7 @@ export function archiveResolvedIssues(
   rootDir: string,
   project: LoadedProject,
 ): { archivedCount: number; archivePath: string } {
-  const archiveRel = ".sdd/audit/resolved-issues.jsonl";
+  const archiveRel = RESOLVED_ISSUES;
   const issues = project.context.issues ?? [];
   const resolved = issues.filter((i) => i.status === "fixed");
   if (resolved.length === 0) {
@@ -376,6 +383,20 @@ export function archiveResolvedIssues(
   fs.appendFileSync(archiveFull, `${lines.join("\n")}\n`, "utf8");
   project.context.issues = issues.filter((i) => i.status !== "fixed");
   return { archivedCount: resolved.length, archivePath: archiveRel };
+}
+
+/** What reviewers of earlier waves found in the code of an initiative and a repair settled: the latest ones, short, without repetitions. */
+export function listSettledFindings(rootDir: string, initiativeId: string, max = 10): string[] {
+  const texts: string[] = [];
+  for (const line of readFileSafe(path.join(rootDir, RESOLVED_ISSUES)).split("\n")) {
+    try {
+      const { initiative_id, found_in, description, evidence } = JSON.parse(line) as Record<string, unknown>;
+      if (initiative_id === initiativeId && found_in && description) texts.push(sanitizeIncidentSample(`${description}${evidence ? ` (${evidence})` : ""}`, 300));
+    } catch {
+      // An empty or broken line
+    }
+  }
+  return [...new Set(texts)].slice(-max);
 }
 
 /**
@@ -1005,7 +1026,8 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
         totalSteps++;
         if (/FIX/i.test(e.action)) totalFixCycles++;
         const stepTot = e.usage?.totalTokens ?? 0;
-        const stepIn = e.usage?.inputTokens ?? 0;
+        // Text the model had not seen before, whether or not it was put into the cache
+        const stepIn = (e.usage?.inputTokens ?? 0) + (e.usage?.cacheWriteTokens ?? 0);
         const stepCache = e.usage?.cacheReadTokens ?? 0;
         const stepOut = e.usage?.outputTokens ?? 0;
         const stepCost = e.usage?.costUsd ?? 0;
@@ -1842,9 +1864,12 @@ export function emitPostmortemConstraints(
 }
 
 /**
- * Computes a fast $0.00 workspace fingerprint over specs, context, ODPS/ODCS contracts,
+ * Computes a fast $0.00 workspace fingerprint over specs, settings, context, ODPS/ODCS contracts,
  * source/script/test trees, and data file metadata (size+mtime) so scheduled/Kestra/CI runs
  * short-circuit cleanly with NO_CHANGE when nothing moved since the last run.
+ *
+ * It includes the branch of the initiative and the folder it is checked out in: that is where a person repairs a change
+ * that got stuck. Without such a branch the change is made here, on the current commit.
  */
 export function computeWorkspaceChangeFingerprint(
   rootDir: string,
@@ -1852,11 +1877,11 @@ export function computeWorkspaceChangeFingerprint(
 ): string {
   const inputsFp = computeInputsFingerprint(rootDir);
   const parts: string[] = [
-    `config:${readFileSafe(path.join(rootDir, ".sdd/config.yaml"))}`,
     `context:${readFileSafe(path.join(rootDir, project.contextPath))}`,
     `odps:${readFileSafe(path.join(rootDir, "odps.yaml"))}`,
     `inputs:${inputsFp.inputsSha}`,
     `specs:${collectFilesHash(rootDir, [".sdd/specs", "contracts", "src", "scripts", "tests"])}`,
+    `steering:${collectFilesHash(rootDir, [...SETTING_PATHS, ".sdd/tickets"])}`,
   ];
 
   // Include lightweight metadata (size + mtime) for data/ files without reading huge SQLite/Parquet blobs
@@ -1875,9 +1900,15 @@ export function computeWorkspaceChangeFingerprint(
     parts.push(`data:${meta.join(",")}`);
   }
 
-  const head = runGit(["rev-parse", "HEAD"], rootDir);
+  const branch = initiativeBranch(project.config, project.context.initiative.id);
+  const ownHead = runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], rootDir);
+  const head = ownHead.ok ? ownHead : runGit(["rev-parse", "HEAD"], rootDir);
   if (head.ok && head.stdout) {
-    parts.push(`git_head:${head.stdout}`);
+    const folder = projectOnBranch(rootDir, branch) ?? rootDir;
+    parts.push(`git_head:${head.stdout}`, `work:${computeWorkingTreeDiffSha(folder)}`);
+    // Git shows no difference for a file it does not know yet
+    const untracked = runGit(["ls-files", "--others", "--exclude-standard", "-z"], folder).stdout.split("\0");
+    parts.push(...untracked.filter((f) => f && !isFactoryRecord(f) && !f.startsWith("data/")).map((f) => `${f}:${readFileSafe(path.join(folder, f))}`));
   }
 
   return sha256Short(parts);
@@ -1903,6 +1934,34 @@ export function checkIfChanged(
     currentSha,
     previousSha,
     fingerprintPath,
+  };
+}
+
+/** The last run of an initiative that did something. `NO_CHANGE` only says that a later one was not needed. */
+export const lastActiveRun = (rootDir: string, initiativeId: string): RunLedgerEntry | undefined =>
+  readRunLedger(rootDir).findLast((r) => r.initiative === initiativeId && r.status !== "NO_CHANGE");
+
+/**
+ * For `--if-changed`: records that a run is not needed and says why, before it costs anything. Null when there is
+ * something to do. `stopped`: the last run got stuck and still waits for a person, which is no success.
+ */
+export function skipUnchangedRun(
+  rootDir: string,
+  project: LoadedProject,
+  run: { runId: string; initiativeId?: string; driver: string; rung?: string },
+): { message: string; stopped: boolean } | null {
+  const check = checkIfChanged(rootDir, project, run.initiativeId);
+  if (check.changed) return null;
+  const initiativeId = run.initiativeId ?? project.context.initiative.id;
+  const last = lastActiveRun(rootDir, initiativeId);
+  const stopped = last?.status === "BLOCKED" || last?.status === "STALLED";
+  const note = stopped ? `still ${last.status}: ${last.note}` : `fingerprint unchanged (${check.currentSha})`;
+  appendFactoryRunLog(rootDir, { ...run, initiativeId, status: "NO_CHANGE", steps: 0, fixCycles: 0, tokens: 0, costUsd: 0, note });
+  return {
+    stopped,
+    message: stopped
+      ? `NO_CHANGE: still ${last.status} since ${last.timestamp.slice(0, 16).replace("T", " ")} UTC, and nothing has changed since. No agent was started ($0.00).\n  Reason: ${last.note}\n  Fix it, and the next scheduled run goes on. To try again without a change, run it without --if-changed.`
+      : `NO_CHANGE: Workspace fingerprint unchanged (${check.currentSha}) — skipped LLM execution ($0.00).`,
   };
 }
 
@@ -2053,6 +2112,13 @@ export function saveRunFingerprint(rootDir: string, sha: string, initiativeId?: 
   return fingerprintPath;
 }
 
+/** Keeps what the next `--if-changed` compares with. A stop that can pass by itself leaves nothing, so the next run tries again. */
+export function rememberRun(rootDir: string, project: LoadedProject, result: Pick<FactoryRunResult, "status" | "problem">, initiativeId?: string): void {
+  if (result.status === "DONE" || result.status === "PAUSED_AT_GATE" || needsChange(result.problem)) {
+    saveRunFingerprint(rootDir, computeWorkspaceChangeFingerprint(rootDir, project), initiativeId);
+  } else fs.rmSync(path.join(rootDir, getRunFingerprintRelPath(initiativeId)), { force: true });
+}
+
 export interface RunBudgetEvaluation {
   exceeded: boolean;
   metric?: "wall_time" | "cost_usd" | "tokens";
@@ -2110,12 +2176,14 @@ export function evaluateRunBudget(params: {
   elapsedMs: number;
   maxWallMs: number;
   maxCostUsd?: number;
+  /** Paid for the same initiative before this run. Counts towards `maxCostUsd`. */
+  earlierUsd?: number;
   maxTokens?: number;
   warnAtPct?: number;
   checkpointLabel?: string;
 }): RunBudgetEvaluation {
   const usage = sumTokenUsages(params.timeline.map((t) => t.usage));
-  const spentUsd = Number((usage?.costUsd ?? 0).toFixed(6));
+  const spentUsd = Number(((usage?.costUsd ?? 0) + (params.earlierUsd ?? 0)).toFixed(6));
   const spentTokens = usage?.totalTokens ?? 0;
   const elapsedMs = Math.max(0, params.elapsedMs);
   const warnAtPct =
@@ -2167,7 +2235,7 @@ export function evaluateRunBudget(params: {
       spentUsd,
       spentTokens,
       elapsedMs,
-      reason: `Exceeded USD cost budget ($${spentUsd.toFixed(4)} / $${params.maxCostUsd.toFixed(4)})${where} (${spentTokens.toLocaleString()} tokens used). Resume with a higher --max-cost cap.`,
+      reason: `Spent $${spentUsd.toFixed(2)} of the $${params.maxCostUsd.toFixed(2)} limit for this initiative${where}. Nothing is lost: resume with a higher --max-cost to go on.`,
     };
   }
 

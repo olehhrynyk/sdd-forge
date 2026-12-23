@@ -1,4 +1,5 @@
 import type { SandboxConfig } from "../sandbox/runner.ts";
+import type { Problem, ProblemCode } from "./problems.ts";
 import type { AutonomyRung, FactoryDriverId, FactoryMcpPolicyConfig, PullRequestRecord, SddTask } from "../types.ts";
 
 export interface OpenQuestionRef {
@@ -16,7 +17,7 @@ export type FactoryAction =
   | { kind: "RUN_TWO_AXIS_REVIEW"; cycle: number; roles: ["reviewer_standards", "reviewer_spec"] }
   | { kind: "RUN_FIX_CYCLE"; cycle: number; blockingIssues: Array<Record<string, unknown>>; role: "implementer" }
   | { kind: "PAUSE_FOR_GATE"; gateId: string; stage: string; escalatedBy: string[]; requiredApprovers: string[] }
-  | { kind: "BLOCKED"; reason: string; stage: string }
+  | { kind: "BLOCKED"; reason: string; stage: string; problem: ProblemCode }
   | { kind: "DONE" };
 
 export interface WorkerBrief {
@@ -56,8 +57,16 @@ export interface WorkerBrief {
   preserveVerified?: string[];
   /** Previously tried approaches that were rejected for this scope (prevents repeating dead ends) */
   rejectedApproaches?: Array<{ cycle: number; approach: string; rejection_reason: string }>;
+  /** What reviewers rejected in earlier tasks of this change, so that a later builder does not repeat it */
+  settledFindings?: string[];
   /** Opt-in container + egress-filtered worker sandbox configuration (default: host) */
   sandbox?: SandboxConfig;
+  /** The most this call may cost. Tools that can stop themselves are told. */
+  maxCostUsd?: number;
+  /** Calls started side by side that still have to share what is left of the limit, this one included. */
+  sharesLimitWith?: number;
+  /** What the call has used so far, for tools that say so while they work. */
+  onUsage?: (usage: TokenUsage) => void;
 }
 
 export interface TokenUsage {
@@ -66,9 +75,28 @@ export interface TokenUsage {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens?: number;
+  /** Text stored in the model's cache by this call. Costs more than plain input. */
+  cacheWriteTokens?: number;
+  /** The part of `cacheWriteTokens` that is kept for an hour, which costs more still. */
+  cacheWriteHourTokens?: number;
   totalTokens: number;
   costUsd: number;
   source: "cli" | "estimated" | "mixed" | "offline";
+  /** How far the numbers can be trusted. */
+  basis?: UsageBasis;
+}
+
+/**
+ * `reported`: the tool named the price. `calculated`: its tokens at list price. `partial`: a stopped call, what had arrived
+ * until then. `guessed`: the tool said nothing; what such calls usually cost for their duration.
+ */
+export type UsageBasis = "reported" | "calculated" | "partial" | "guessed";
+
+/** How much of a subscription's limits is used, as the tool last reported it. */
+export interface PlanLimit {
+  tool: "claude-code" | "codex";
+  at: string;
+  windows: Array<{ minutes: number; usedPercent: number; resetsAt: string }>;
 }
 
 export interface WorkerResult {
@@ -82,6 +110,16 @@ export interface WorkerResult {
   error?: string;
   /** Distinguishes harness/infra failures from real code/spec defects */
   failureKind?: "environment" | "timeout" | "defect";
+  /** The tool stopped itself because the call reached `WorkerBrief.maxCostUsd`. */
+  stoppedAtLimit?: boolean;
+  /** The person's subscription is nearly used up, in words for people. */
+  planWarning?: string;
+  /** How much of the subscription is used, for tools that say so. */
+  plan?: PlanLimit;
+  /** It ended normally, but without the verdict it was asked for. */
+  unreadable?: boolean;
+  /** It was not asked again after a rate limit, because the run has no time left. */
+  outOfTime?: boolean;
   /** Distinguishes silent hang kills from hard wall-clock overruns (IMP-015) */
   timeoutKind?: "silence" | "wall";
   /** Milliseconds elapsed since last observed stdout/stderr/heartbeat activity before exit/kill (IMP-015) */
@@ -111,6 +149,8 @@ export interface FactoryTimelineEntry {
   taskId?: string;
   worktree?: string;
   verdict: "PASS" | "FAIL" | "PAUSED" | "BLOCKED" | "DRY_RUN";
+  /** What went wrong. Every `FAIL` and `BLOCKED` has it. */
+  problem?: Problem;
   durationMs: number;
   usage?: TokenUsage;
   /** Distinguishes silent hang kills from hard wall-clock overruns (IMP-015) */
@@ -132,6 +172,8 @@ export interface FactoryRunResult {
     | "BUDGET_EXCEEDED"
     | "ENVIRONMENT_FAILURE"
     | "DRY_RUN";
+  /** Why it stopped without success. Null when a person stopped it. */
+  problem?: Problem | null;
   driver: FactoryDriverId;
   autonomyRung?: {
     requested: AutonomyRung;

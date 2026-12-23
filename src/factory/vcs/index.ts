@@ -13,6 +13,7 @@ import type {
   VerificationAttestation,
 } from "../../types.ts";
 import { atomicWriteFileSync, resolveRepoStateDir, withFileLockSync } from "../concurrency.ts";
+import { RunError } from "../problems.ts";
 import { hasFactoryChanges, stageFactoryChanges, setStagedFilesAside, unstageHeldFiles } from "../user-changes.ts";
 import { folderOfBranch, isFactoryRecord, isRecordedOn, projectOnBranch, REQUIREMENT_PATHS, slugifyBranchPart } from "../worktree.ts";
 
@@ -394,11 +395,11 @@ export class LocalGitVcsAdapter implements VcsAdapter {
       if (current !== branch) {
         if (branchExists) {
           const co = runGit(["checkout", branch], opts.rootDir);
-          if (!co.ok) throw new Error(`Failed to checkout branch '${branch}': ${co.stderr}`);
+          if (!co.ok) throw new RunError("environment", `Failed to checkout branch '${branch}': ${co.stderr}`);
         } else {
           // Branch cleanly from baseBranch
           const co = runGit(["checkout", "-b", branch, baseBranch], opts.rootDir);
-          if (!co.ok) throw new Error(`Failed to create branch '${branch}' from '${baseBranch}': ${co.stderr}`);
+          if (!co.ok) throw new RunError("environment", `Failed to create branch '${branch}' from '${baseBranch}': ${co.stderr}`);
         }
       }
     }
@@ -458,7 +459,7 @@ export class LocalGitVcsAdapter implements VcsAdapter {
     if (!secretScan.ok) {
       runGit(["reset"], opts.rootDir);
       const details = secretScan.findings.map((f) => `[${f.rule}] ${f.file}: ${f.message}`).join("; ");
-      throw new Error(`Secret guard (${secretScan.engine}) blocked git commit in stage '${opts.stage}': ${details}`);
+      throw new RunError("check-failed", `Secret guard (${secretScan.engine}) blocked git commit in stage '${opts.stage}': ${details}`);
     }
     const cleanMsg = opts.message.replace(/[\r\n]+/g, " ").trim().slice(0, 120);
     const commit = runGit(
@@ -1025,7 +1026,7 @@ export class McpVcsAdapter implements VcsAdapter {
       vcs_config: this.config,
     });
     if (res.isError || !res.json) {
-      throw new Error(`MCP VCS ensure_pr failed: ${res.text}`);
+      throw new RunError("environment", `MCP VCS ensure_pr failed: ${res.text}`);
     }
     return res.json as PullRequestRecord;
   }
@@ -1058,7 +1059,7 @@ export class McpVcsAdapter implements VcsAdapter {
       vcs_config: this.config,
     });
     if (res.isError || !res.json) {
-      throw new Error(`MCP VCS post_comment failed: ${res.text}`);
+      throw new RunError("environment", `MCP VCS post_comment failed: ${res.text}`);
     }
     return res.json as PullRequestRecord;
   }
@@ -1081,7 +1082,7 @@ export class McpVcsAdapter implements VcsAdapter {
       vcs_config: this.config,
     });
     if (res.isError || !res.json) {
-      throw new Error(`MCP VCS record_approval failed: ${res.text}`);
+      throw new RunError("environment", `MCP VCS record_approval failed: ${res.text}`);
     }
     return res.json as PullRequestRecord;
   }
@@ -1096,7 +1097,7 @@ export class McpVcsAdapter implements VcsAdapter {
       vcs_config: this.config,
     });
     if (res.isError || !res.json) {
-      throw new Error(`MCP VCS merge_pr failed: ${res.text}`);
+      throw new RunError("environment", `MCP VCS merge_pr failed: ${res.text}`);
     }
     return res.json as PullRequestRecord;
   }
