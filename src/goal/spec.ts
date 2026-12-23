@@ -27,6 +27,8 @@ const VALID_VERIFICATION_KINDS = new Set<VerificationKind>([
 const VALID_METRIC_OPERATORS = new Set<OutcomeMetricConstraint["operator"]>(["<", "<=", ">", ">=", "=="]);
 const VALID_REPORTER_KINDS = new Set(["bun-junit", "junit-xml", "json-summary", "none"]);
 const SAFE_GOAL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+/** The highest `policy.max_parallel_groups` and `--max-parallel`. */
+export const MAX_PARALLEL_GROUPS = 32;
 
 export function sha256Text(text: string): string {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
@@ -175,6 +177,13 @@ export function validateGoalSpec(raw: unknown): GoalSpec {
       ...(minTests !== undefined ? { min_tests_executed: minTests } : {}),
       ...(typeof o.cacheable_by_tree === "boolean" ? { cacheable_by_tree: o.cacheable_by_tree } : {}),
     });
+  }
+
+  if (obj.policy && typeof obj.policy === "object" && !Array.isArray(obj.policy)) {
+    const { max_parallel_groups: parallel } = obj.policy as Record<string, unknown>;
+    if (parallel !== undefined && !(typeof parallel === "number" && Number.isInteger(parallel) && parallel >= 1 && parallel <= MAX_PARALLEL_GROUPS)) {
+      throw new RunError("settings", `goal.yaml '${id}' policy.max_parallel_groups must be a whole number from 1 to ${MAX_PARALLEL_GROUPS}, not ${JSON.stringify(parallel)}.`);
+    }
   }
 
   return {

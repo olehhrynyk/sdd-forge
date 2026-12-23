@@ -1,4 +1,5 @@
 import { readLockfileHashes } from "./factory/lockfiles.ts";
+import { MAX_PARALLEL_GROUPS } from "./goal/spec.ts";
 import type { GoalDeliveryMode } from "./goal/types.ts";
 
 /**
@@ -59,7 +60,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
   goal: {
     value: [
       "id", "root", "title", "goal", "base", "driver", "implementer-driver", "reviewer-driver",
-      "verifier-driver", "model", "effort", "preset", "max-cost", "max-cost-usd", "max-base-refreshes",
+      "verifier-driver", "model", "effort", "preset", "max-cost", "max-cost-usd", "max-base-refreshes", "max-parallel",
       "gate", "actor", "note", "command", "pin", "reporter-kind", "reporter-out", "test-ids",
       "delivery", "provider", "remote", "group", "allow-manifests", "allow-lockfile-hash",
     ],
@@ -80,7 +81,7 @@ export const ALL_FLAGS = new Set<string>([
   "driver", "dry-run", "effort", "emit-constraints", "emit-plan", "engine", "export", "factory", "factory-runner", "file",
   "fixtures", "force", "from", "gate", "goal", "group", "hook", "id", "if-changed", "implementer-driver", "incidents",
   "init-template", "initiative", "initiatives", "install-hook", "json", "judge-driver", "live", "max-base-refreshes", "max-concurrent",
-  "max-cost", "max-cost-usd", "max-proposals", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
+  "max-cost", "max-cost-usd", "max-parallel", "max-proposals", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
   "name", "no-audit", "no-cache", "no-proof-cache", "no-run", "no-sessions", "note", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pin", "pinned",
   "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "quiet", "reason", "refresh",
   "remote", "replace-existing", "reporter-kind", "reporter-out", "requirements", "review-phases", "reviewer-driver", "root", "rung", "runtimes", "sandbox",
@@ -125,6 +126,7 @@ export interface GoalFlagValues {
   deliveryMode?: GoalDeliveryMode;
   deliveryProvider?: (typeof PROVIDERS)[number];
   maxBaseRefreshes?: number;
+  maxParallelGroups?: number;
   maxCostUsd?: number;
   /** SHA-256 by the path of the lockfile. */
   allowLockfileHashes?: Record<string, string>;
@@ -166,6 +168,7 @@ function parseGoalFlags(flags: Record<string, string | boolean>): { values: Goal
       deliveryMode: read("delivery", "local | mode_b_pr", (raw) => (Object.hasOwn(DELIVERY_MODES, raw) ? DELIVERY_MODES[raw] : undefined)),
       deliveryProvider: read("provider", PROVIDERS.join(" | "), (raw) => PROVIDERS.find((p) => p === raw)),
       maxBaseRefreshes: read("max-base-refreshes", "a whole number, 0 or more", (raw) => (/^\d{1,4}$/.test(raw) ? Number(raw) : undefined)),
+      maxParallelGroups: read("max-parallel", `a whole number from 1 to ${MAX_PARALLEL_GROUPS}`, (raw) => (/^[1-9]\d?$/.test(raw) && Number(raw) <= MAX_PARALLEL_GROUPS ? Number(raw) : undefined)),
       maxCostUsd: maxCost ?? maxCostUsd,
       allowLockfileHashes,
     },
