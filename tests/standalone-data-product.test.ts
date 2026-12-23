@@ -209,6 +209,36 @@ describe("the standalone data-product skill", () => {
     expect(fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("data-product-"))).toEqual([]);
   });
 
+  test("compare --since stops when Git does not return the old version completely", () => {
+    const real = Bun.which("git")!;
+    const git = (...args: string[]) => Bun.spawnSync([real, "-c", "user.name=t", "-c", "user.email=t@t.test", ...args], { cwd: path.join(repo, "cut") });
+    const names = ["a", "b"];
+    for (const name of names) write(`cut/${name}.yaml`, contract("").replace("id: x", `id: ${name}`).replace("draft", "active"));
+    for (const args of [["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "one"]]) git(...args);
+    for (const name of names) fs.rmSync(path.join(repo, `cut/${name}.yaml`));
+    write("cut/new.yaml", contract("").replace("id: x", "id: new"));
+
+    // Files without `.odcs` in their name are known by their content only, so an empty one would not be missed.
+    /** Runs with a Git that prints only the first bytes of one of its answers. */
+    const compare = (command: string, bytes: number) => {
+      write("fake/git", `#!/bin/sh\nif [ "$1" = ${command} ]; then "${real}" "$@" ${bytes === 0 ? ">/dev/null" : `| head -c ${bytes}`}; else exec "${real}" "$@"; fi\n`);
+      fs.chmodSync(path.join(repo, "fake/git"), 0o755);
+      const script = path.join(repo, ".claude/skills/data-product/scripts/data-product.mjs");
+      const p = Bun.spawnSync([process.execPath, script, "compare", "--since", "HEAD"], { cwd: path.join(repo, "cut"), env: { PATH: `${path.join(repo, "fake")}:${process.env.PATH}` } });
+      return { code: p.exitCode, out: p.stdout.toString() };
+    };
+    const whole = compare("cat-file", 1_000_000);
+    expect([whole.code, whole.out]).toEqual([1, expect.stringMatching(/Contract 'a' is gone[\s\S]*Contract 'b' is gone/)]);
+    // Nothing, part of the first header, part of the first file, the first file without the second, and the last byte missing
+    const size = git("cat-file", "-s", "HEAD:a.yaml").stdout.toString().trim();
+    const file = 40 + ` blob ${size}\n`.length + Number(size) + 1;
+    for (const bytes of [0, 20, 80, file, 2 * file - 1]) {
+      expect({ bytes, ...compare("cat-file", bytes) }).toEqual({ bytes, code: 2, out: expect.stringMatching(/^Git: Git did not return the old version of [ab]\.yaml completely\. Run it again\.\n$/) });
+    }
+    expect(compare("ls-tree", 50)).toEqual({ code: 2, out: "Git: Git did not return the list of old files completely. Run it again.\n" });
+    expect(fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("data-product-"))).toEqual([]);
+  });
+
   test("templates of a skill are not taken for products, unless they are named", () => {
     fs.cpSync(SKILL, path.join(repo, "skills/data-product"), { recursive: true });
     expect(run(process.execPath, "check", "skills").code).toBe(2);

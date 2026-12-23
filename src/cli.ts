@@ -89,7 +89,7 @@ import {
   listPullRequests,
   readPullRequest,
 } from "./factory/vcs/index.ts";
-import { checkStage, type GatekeeperStage } from "./gatekeeper.ts";
+import { checkStage, type GatekeeperStage, stageCheckVerdict } from "./gatekeeper.ts";
 import {
   clearActiveProject,
   computeTaskWaves,
@@ -2412,11 +2412,11 @@ async function main() {
         for (const w of res.warnings) console.warn(`  - ${w}`);
       }
       if (!res.ok) {
-        console.error(`FAIL: Stage '${stage}' gatekeeper failed (${res.failures.length} failure(s)):`);
+        console.error(stageCheckVerdict(res));
         for (const f of res.failures) console.error(`  - ${f}`);
         process.exit(1);
       }
-      console.log(`PASS: Stage '${stage}' gatekeeper verified.`);
+      console.log(stageCheckVerdict(res));
       maybeEmitDag(rootDir, initiativeId, flags);
       return;
     }

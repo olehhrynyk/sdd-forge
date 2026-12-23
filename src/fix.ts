@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { commandHint } from "./framework.ts";
+import { INPUTS_THAT_COUNT } from "./factory/review-rules.ts";
 import { isExcludedFromDiffBudget } from "./factory/scope-guard.ts";
 import { listHeldProjectFiles } from "./factory/user-changes.ts";
 import { listInitiatives, newContext, normalizeInitiativeId, readYamlFile, resolveContextRelPath, titleWithTicket } from "./loader.ts";
@@ -222,9 +223,9 @@ export interface FixReview {
   findings: Array<{ id?: string; axis?: string; description?: string; evidence?: string }>;
 }
 
-/** Without these, a strict model blocks a correct fix for any input the code happens to accept. */
+/** Without these, a strict model also blocks a correct fix. */
 const FIX_REVIEW_TERMS =
-  "An input counts when the request, the code, its comments or its tests show that it occurs, even if nobody named that exact value; one that the code merely happens to accept is a warning. Something is broken when a result that was right is now wrong, not when a result changes because the same fault is settled there too. A missing test for one more case is a warning.";
+  `${INPUTS_THAT_COUNT} Something is broken when a result that was right is now wrong, not when a result changes because the same fault is settled there too. A missing test for one more case is a warning.`;
 
 /**
  * What reviewers of a small fix are asked, and what they get to see. The first review looks at everything. After a repair

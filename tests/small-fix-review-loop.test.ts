@@ -5,6 +5,7 @@ import path from "node:path";
 import { AGENT_ROLE_ENV, keepDecisions } from "../src/factory/decision-guard.ts";
 import { createDriver } from "../src/factory/drivers/index.ts";
 import { computeWorkingTreeDiffSha } from "../src/factory/reliability.ts";
+import { INPUTS_THAT_COUNT } from "../src/factory/review-rules.ts";
 import type { WorkerBrief } from "../src/factory/types.ts";
 import { finishFix } from "../src/fix-finish.ts";
 import { listOpenFixes, openNotes, startFix } from "../src/fix.ts";
@@ -58,7 +59,7 @@ describe("When reviewers or agents do not agree", () => {
       const [first, second, third] = briefs.filter((b) => b.role === role);
       expect(first.objective).toContain("work out which other inputs take the same path");
       expect(first.inlineContext).toHaveLength(1);
-      for (const review of [first, second, third]) expect(review.objective).toContain("one that the code merely happens to accept is a warning");
+      for (const review of [first, second, third]) expect(review.objective).toContain(INPUTS_THAT_COUNT);
       for (const again of [second, third]) {
         expect(again.objective).toContain("Only two things can block it now");
         expect(again.objective).not.toContain("work out which other inputs take the same path");
