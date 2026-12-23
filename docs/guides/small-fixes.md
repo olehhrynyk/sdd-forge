@@ -14,7 +14,7 @@ sdd fix "DATA-42: Totals are one cent off for refunds" src/billing/total.ts
 2. **Your test command runs** (`test_runner` in `.sdd/tools.yaml`), then the static checks. If either fails, the implementer fixes it before anyone pays for a review. Only what the fix added counts: an old `TODO` in the file is not held against it.
 3. **Two reviewers** get the change itself. One checks it against your rules, the other against your description. Both also try inputs you did not mention that take the same path through the code. What they find goes back to the implementer, up to three times (`factory.max_fix_cycles`). If a round changes nothing and the same finding comes back, the run stops. After a repair they only check two things: is what they found settled, and did the repair break anything? Whatever else they notice by then does not hold up the fix.
 4. **One verifier** runs the result.
-5. **It waits for you.** The agents cannot approve their own work. The output lists what reviewers noticed without blocking the fix, and shows how to see the change (`git diff main...sdd/data-42`) and how to merge it:
+5. **It waits for you.** The agents cannot approve their own work. The output lists what reviewers noticed without blocking the fix, as far as it still applies after the last repair, and shows how to see the change (`git diff main...sdd/data-42`) and how to merge it:
 
 ```bash
 sdd fix --approve DATA-42
