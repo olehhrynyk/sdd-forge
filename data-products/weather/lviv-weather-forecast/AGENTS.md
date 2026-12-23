@@ -31,7 +31,7 @@ The main checkout is shared: the person and other agents use it at the same time
 
 - **Data Engineering & Data Products Pack** (`data-engineering`)
   - Checklists: `skills/packs/data-engineering/checklists/data-product-gates.md`
-  - Safety rules: 8 active rule(s) in `../../../skills/packs/data-engineering/pack.yaml`
+  - Safety rules: 9 active rule(s) in `../../../skills/packs/data-engineering/pack.yaml`
 - **Open Data Product Pack (ODPS + ODCS)** (`open-data-product`)
   - Checklists: `skills/packs/open-data-product/checklists/odps-governance-gates.md`
   - Safety rules: 5 active rule(s) in `../../../skills/packs/open-data-product/pack.yaml`

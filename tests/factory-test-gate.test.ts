@@ -1,11 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runFactory } from "../src/factory/orchestrator.ts";
+import { approveGate } from "../src/factory/state-machine.ts";
 import { loadProject } from "../src/loader.ts";
 import { onboardProject } from "../src/onboard.ts";
 import { parseCommandArgs, runToolCapability } from "../src/tools-runner.ts";
+import type { DomainPackManifest } from "../src/types.ts";
 
 const WORKSPACE_ROOT = path.resolve(import.meta.dir, "..");
 
@@ -13,7 +15,7 @@ function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function setupReadyForStage5(dir: string, testRunnerCmd: string) {
+function setupReadyForStage5(dir: string, testRunnerCmd: string, stages = ["implementation", "validation", "runtime_verify"]) {
   onboardProject(WORKSPACE_ROOT, {
     target: dir,
     name: "test-gate-demo",
@@ -26,7 +28,7 @@ function setupReadyForStage5(dir: string, testRunnerCmd: string) {
 capabilities:
   test_runner:
     kind: "cli"
-    stages: ["implementation", "validation", "runtime_verify"]
+    stages: ${JSON.stringify(stages)}
     command: ${JSON.stringify(testRunnerCmd)}
     read_only: false
     required: true
@@ -195,4 +197,80 @@ console.log("TEST_GREEN");
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+describe("A change whose tests did not run is not merged without a person", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    while (dirs.length > 0) fs.rmSync(dirs.pop()!, { recursive: true, force: true });
+  });
+
+  async function runToTheEnd(command: string, stages?: string[], verifier: (cwd: string) => void = () => {}) {
+    const dir = makeTempDir("sdd-no-tests-");
+    dirs.push(dir);
+    setupReadyForStage5(dir, command, stages);
+    const events: string[] = [];
+    const start = () =>
+      runFactory({
+        rootDir: dir,
+        driverId: "mock",
+        autonomyRung: "full-autopilot",
+        runTestGate: true,
+        enforceStageGatekeepers: false,
+        onEvent: (e) => events.push(e),
+        mockHandler: (brief) => {
+          if (brief.role === "verifier") verifier(brief.cwd);
+          return { ok: true, summary: "PASS", durationMs: 1, issues: [] };
+        },
+      });
+    return { dir, events, start, result: await start() };
+  }
+
+  test("without a test command, full autopilot warns at the start and waits for approval", async () => {
+    const { dir, events, start, result } = await runToTheEnd("");
+    const reason = "not covered by an automatic test run: 'test_runner' has no command in .sdd/tools.yaml";
+    expect(events.filter((e) => e.startsWith("[TESTS]"))).toEqual([expect.stringContaining("No tests will run before the reviews: 'test_runner' has no command in .sdd/tools.yaml")]);
+    expect(result).toMatchObject({ status: "PAUSED_AT_GATE", pausedGate: { gateId: "gate_6_promote", escalatedBy: [reason] } });
+    expect(fs.readFileSync(path.join(dir, result.pausedGate!.approvalPackagePath!), "utf8")).toContain(reason);
+
+    approveGate(dir, "gate_6_promote", "Ann");
+    expect((await start()).status).toBe("DONE");
+  });
+
+  test("a command that is not used in the review stage counts as none", async () => {
+    const { result } = await runToTheEnd("true", ["runtime_verify"]);
+    expect(result).toMatchObject({ status: "PAUSED_AT_GATE", pausedGate: { escalatedBy: [expect.stringContaining("does not run in the stage 'validation'")] } });
+  });
+
+  test("with tests that ran, full autopilot goes on as before", async () => {
+    const { events, result } = await runToTheEnd("true");
+    expect(result.status).toBe("DONE");
+    expect(events.join("\n")).not.toContain("[TESTS]");
+  });
+
+  test("an agent cannot say that they passed", async () => {
+    const { dir, events, result } = await runToTheEnd("", undefined, (cwd) => {
+      const file = path.join(cwd, ".sdd/context.yaml");
+      const state = Bun.YAML.parse(fs.readFileSync(file, "utf8")) as Record<string, any>;
+      state.checks.test_runner = { status: "pass", failures: [] };
+      fs.writeFileSync(file, Bun.YAML.stringify(state, null, 2));
+    });
+    expect(events.join("\n")).toContain("An agent changed checks.test_runner. Restored.");
+    expect(result.status).toBe("PAUSED_AT_GATE");
+    expect(loadProject(dir).context.checks.test_runner.status).toBe("not_run");
+  });
+});
+
+test("builders of data products are told what their reviewers check", () => {
+  const pack = path.join(WORKSPACE_ROOT, "skills/packs/data-engineering");
+  const { stage_hooks } = Bun.YAML.parse(fs.readFileSync(path.join(pack, "pack.yaml"), "utf8")) as DomainPackManifest;
+  const rules = stage_hooks!.implementation!.safety_rules!;
+  const checklist = fs.readFileSync(path.join(pack, "checklists/data-product-gates.md"), "utf8").split("\n");
+  // Rules that said less than the checklist cost blocked reviews and repairs
+  for (const [about, terms] of [
+    ["PII patterns", ["column names", "string values", "emails", "phone numbers", "SSNs"]],
+    ["untime metrics", ["row counts", "per-partition duration", "source freshness maxima", "staleness warnings", "pipeline run"]],
+  ] as const) {
+    for (const said of [rules, checklist]) for (const term of terms) expect(said.find((line) => line.includes(about))).toContain(term);
+  }
 });
