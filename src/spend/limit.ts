@@ -1,7 +1,8 @@
-import type { TokenUsage, WorkerBrief, WorkerDriver } from "../factory/types.ts";
+import crypto from "node:crypto";
+import type { TokenUsage, WorkerDriver } from "../factory/types.ts";
 import { type CallPrices, pricedName, pricesOfSimilarCalls, quantile } from "./estimate.ts";
 import { appendSpendFile, readSpend, readSpendFile, sameWork, type SpendRow, type SpendSource, starterHistory, sumUsd } from "./ledger.ts";
-import { isPaidDriver, kindOf } from "./meter.ts";
+import { isPaidDriver, kindOf, type MeteredBrief } from "./meter.ts";
 
 /** Where a limit comes from, in words for people. */
 export type LimitOrigin = "--max-cost" | "factory.budgets.max_cost_usd" | "improvements/evolve.yaml" | "suggested by the estimate";
@@ -63,12 +64,18 @@ export interface CallKey {
 
 const callId = (call: CallKey) => [call.role, kindOf(call.role, call.stage), call.driver, call.model, call.effort].join("|");
 
+/** Money set aside for one guarded call. All its attempts are paid from it. */
+interface Reservation {
+  leftUsd: number;
+  spentUsd: number;
+}
+
 /** Watches over the money of one piece of work while its calls run, also when several run side by side. */
 export class SpendLimit {
   /** A call was stopped by its tool because it had used up its share. */
   stoppedACall = false;
   private spent: number;
-  private readonly reserved = new Map<symbol, number>();
+  private readonly reserved = new Set<Reservation>();
   private readonly prices = new Map<string, number>();
   private readonly medians = new Map<string, number>();
   private history?: SpendRow[];
@@ -88,7 +95,7 @@ export class SpendLimit {
   /** What new calls may still use: the limit without what is spent and without what running calls may spend. */
   get leftUsd(): number {
     if (this.limitUsd === undefined) return Number.POSITIVE_INFINITY;
-    return this.limitUsd - this.spent - [...this.reserved.values()].reduce((sum, usd) => sum + usd, 0);
+    return this.limitUsd - this.spent - [...this.reserved].reduce((sum, r) => sum + r.leftUsd, 0);
   }
 
   /** The expensive case: 95 of 100 calls like this cost less. */
@@ -132,42 +139,70 @@ export class SpendLimit {
 
   /**
    * Lets a driver start a call only when its expensive case fits, and tells it how much it may use. The money for the calls
-   * in `keepFor` is not touched.
+   * in `keepFor` is not touched. When a retry loop starts the tool again, each start counts and has to fit as well.
    */
   guard(driver: WorkerDriver, keepFor: CallKey[] = []): WorkerDriver {
     return {
       id: driver.id,
       // Up to the first `await` nothing else runs, so calls that start side by side see each other's reservation
-      dispatch: async (brief: WorkerBrief) => {
+      dispatch: async (brief: MeteredBrief) => {
         const call: CallKey = { role: brief.role, stage: brief.stage, driver: driver.id, model: brief.model, effort: brief.effort };
-        if (this.limitUsd === undefined) return this.track(driver, brief, 0);
-        if (!this.fits([call, ...keepFor])) throw new SpendLimitReached(this.explain(`the next call (${[call, ...keepFor].map((c) => c.role).join(", then ")})`, [call, ...keepFor]));
+        if (this.limitUsd === undefined) return this.track(driver, brief, 0, () => undefined);
         const kept = keepFor.reduce((sum, c) => sum + this.expensive(c), 0);
+        const capOf = (usd: number) => (isPaidDriver(driver.id) ? Math.max(0.01, Math.floor(usd * HEADROOM * 100 + 1e-6) / 100) : undefined);
+        const refuse = (next: string) => new SpendLimitReached(this.explain(next, [call, ...keepFor]));
+        if (!this.fits([call, ...keepFor])) throw refuse(`the next call (${[call, ...keepFor].map((c) => c.role).join(", then ")})`);
         const share = (this.leftUsd - kept) / Math.max(1, brief.sharesLimitWith ?? 1);
-        return this.track(driver, isPaidDriver(driver.id) ? { ...brief, maxCostUsd: Math.max(0.01, Math.floor(share * HEADROOM * 100 + 1e-6) / 100) } : brief, share);
+        return this.track(driver, brief, share, (reservation) => {
+          // Until something is spent, the reservation is the one that was just made
+          if (reservation.spentUsd > 0) {
+            const free = this.leftUsd + reservation.leftUsd - kept;
+            const price = this.expensive(call);
+            if (free <= 0 || price > free) throw refuse(`another try of ${call.role}`);
+            reservation.leftUsd = Math.min(free, Math.max(reservation.leftUsd, price));
+          }
+          return capOf(reservation.leftUsd);
+        });
       },
     };
   }
 
-  private async track(driver: WorkerDriver, brief: WorkerBrief, reservedUsd: number) {
-    const lease = Symbol(brief.role);
-    this.reserved.set(lease, reservedUsd);
+  private async track(driver: WorkerDriver, brief: MeteredBrief, reservedUsd: number, admit: (reservation: Reservation) => number | undefined) {
+    const reservation: Reservation = { leftUsd: reservedUsd, spentUsd: 0 };
+    this.reserved.add(reservation);
+    let settled = false;
     let used: TokenUsage | undefined;
+    const settle = (usd: number) => {
+      settled = true;
+      this.spent += usd;
+      reservation.spentUsd += usd;
+      reservation.leftUsd = Math.max(0, reservation.leftUsd - usd);
+      this.work.onChange?.(this.spentUsd);
+    };
     try {
-      const result = await driver.dispatch({
+      const maxCostUsd = admit(reservation);
+      const guarded: MeteredBrief = {
         ...brief,
+        ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
+        effectId: brief.effectId ?? crypto.randomUUID(),
+        onAttemptStart: () => admit(reservation),
+        onAttemptSettled: (attempt) => {
+          settle(attempt.costUsd);
+          brief.onAttemptSettled?.(attempt);
+        },
         onUsage: (usage) => {
           used = usage;
           brief.onUsage?.(usage);
         },
-      });
+      };
+      const result = await driver.dispatch(guarded);
       used = result.usage ?? used;
       if (result.stoppedAtLimit) this.stoppedACall = true;
       return result;
     } finally {
-      this.reserved.delete(lease);
-      this.spent += used?.costUsd ?? 0;
-      this.work.onChange?.(this.spentUsd);
+      this.reserved.delete(reservation);
+      // A driver without a meter tells what it used only here
+      if (!settled) settle(used?.costUsd ?? 0);
     }
   }
 }
