@@ -221,6 +221,10 @@ export interface FixReview {
   findings: Array<{ id?: string; axis?: string; description?: string; evidence?: string }>;
 }
 
+/** Without these, a strict model blocks a correct fix for any input the code happens to accept. */
+const FIX_REVIEW_TERMS =
+  "An input counts when the request, the code, its comments or its tests show that it occurs, even if nobody named that exact value; one that the code merely happens to accept is a warning. Something is broken when a result that was right is now wrong, not when a result changes because the same fault is settled there too. A missing test for one more case is a warning.";
+
 /**
  * What reviewers of a small fix are asked, and what they get to see. The first review looks at everything. After a repair
  * only the earlier findings and the repair can block: a strict model finds one more unusual input every time, and the run
@@ -230,12 +234,12 @@ export function fixReviewTask(files: string[], diff: string, previous: FixReview
   const change = { label: "The change under review", content: diff };
   const scope = `Judge the change shown below (${files.join(", ")}) and the code it touches, not the rest of the repository.`;
   if (!previous) {
-    const objective = `This is a small fix. ${scope} Block it if it does not settle REQ-01, breaks something, lacks a test that was possible, or changes more than it had to. The request may give only one example: work out which other inputs take the same path through the changed code, edge values included, and check those too. Name everything you find now: a repeat review only checks the repair.`;
+    const objective = `This is a small fix. ${scope} Block it if it does not settle REQ-01, breaks something, has no test that fails without it although one is possible, or changes more than it had to. The request may give only one example: work out which other inputs take the same path through the changed code, edge values included, and check those too. ${FIX_REVIEW_TERMS} Name everything you find now: a repeat review only checks the repair.`;
     return { objective, shown: [change] };
   }
   const findings = previous.findings.map((f) => `- [${f.id}/${f.axis}] ${f.description}${f.evidence ? ` (${f.evidence})` : ""}`);
   return {
-    objective: `This is a repeat review of a small fix, after a repair. ${scope} You also see the change as it was before the repair, and the earlier findings. Only two things can block it now: (1) an earlier finding is not settled, for the inputs it names or for others that fail for the same reason; (2) the repair itself broke something that worked before it, for input that really occurs. Everything else you notice is a warning, also when it concerns REQ-01: it was there before the repair, and the person who approves the fix gets to see it.`,
+    objective: `This is a repeat review of a small fix, after a repair. ${scope} You also see the change as it was before the repair, and the earlier findings. Only two things can block it now: (1) an earlier finding is not settled, for the inputs it names or for others that fail for the same reason; (2) the repair itself broke something. ${FIX_REVIEW_TERMS} Everything else you notice is a warning, also when it concerns REQ-01: it was there before the repair, and the person who approves the fix gets to see it.`,
     shown: [change, { label: "The change as it was before the repair", content: previous.diff }, { label: "Earlier findings", content: findings.join("\n") }],
   };
 }

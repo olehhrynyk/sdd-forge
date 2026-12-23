@@ -58,6 +58,7 @@ describe("When reviewers or agents do not agree", () => {
       const [first, second, third] = briefs.filter((b) => b.role === role);
       expect(first.objective).toContain("work out which other inputs take the same path");
       expect(first.inlineContext).toHaveLength(1);
+      for (const review of [first, second, third]) expect(review.objective).toContain("one that the code merely happens to accept is a warning");
       for (const again of [second, third]) {
         expect(again.objective).toContain("Only two things can block it now");
         expect(again.objective).not.toContain("work out which other inputs take the same path");
