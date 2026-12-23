@@ -13,7 +13,9 @@ Load this reference when the target repository exposes a web UI or static HTML f
    - **Failure trace & video capture (retain-on-failure):** Pass `--record-trace --env local` to run Playwright with `--retries=0 --trace=retain-on-failure`, or `--record-video --env local` to also capture `.webm` video via an isolated temp wrapper config (`video: "retain-on-failure"`). Passing/flaky runs delete pending captures immediately; only `2/2` `verified` findings promote `trace.zip` / `.webm` into `.qa-reports/evidence/` (which auto-writes its own `.gitignore`). Browser pixels are **unredactable** — use synthetic local data only.
    - **Trust boundary:** Playwright runs local spec code directly (the harness exports `QA_BASE_URL`, `QA_ALLOWED_HOSTS`, and `QA_ALLOW_MUTATIONS`, but does **not** network-sandbox Playwright specs). Only pass `--allow-external-runners` for trusted/disposable repos or inside a network-isolated container.
 3. **Zero-Dependency HTTP/HTML Smoke Probe (Built into `scripts/qa.js` or `curl` without Bun)**
-   - Verifies HTTP `200`, `expect_text`, `forbid_text` (e.g., `Unhandled Runtime Error`, `TypeError:`, stack traces), zero leaked credentials in HTML, and `HEAD 200` on referenced same-origin `<script src>` / `<link href>` static assets.
+   - Verifies HTTP `200`, `forbid_text` (e.g., `Unhandled Runtime Error`, `TypeError:`, stack traces), zero leaked credentials in HTML, and that every script, style and image from the same host exists.
+   - `expect_text` for the whole surface has to be on at least one of the `routes`. For one page: `routes: [{path: /orders, expect_text: ["Orders"]}]`.
+   - It reads the HTML and runs no scripts. A text that a script may add is reported as **not tested**, and so is a page that scripts fill in. A page that stays blank because its script crashes needs a browser: use 1 or 2.
 
 ## High-Signal UI Scenarios to Probe
 

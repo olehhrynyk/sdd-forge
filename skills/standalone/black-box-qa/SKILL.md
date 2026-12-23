@@ -42,6 +42,7 @@ Independently tests any running UI, API, or Data surface from **requirements and
 
 ## Exit Criteria
 
-- [ ] Every configured surface (`ui`, `api`, `data`) was tested or explicitly recorded in `skippedSurfaces` with reason.
+- [ ] Every configured surface (`ui`, `api`, `data`) was tested or explicitly recorded in `skippedSurfaces` with reason. The reader is told what was **not** tested (`required: true`), next to the number of checks.
+- [ ] What the script lists as not tested, such as pages that scripts fill in and operations that change data, was tried by hand or named as open.
 - [ ] Zero repository source or test files were modified during QA.
 - [ ] Every confirmed finding passed `2/2` deterministic reproduction, passed secret/PII redaction, and was persisted to the findings ledger.

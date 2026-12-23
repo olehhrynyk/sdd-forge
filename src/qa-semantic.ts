@@ -492,10 +492,12 @@ export function compareNumericWithinTolerance(
  */
 export async function runSemanticQaSurface(
   ctx: QaSemanticRunnerContext,
-): Promise<{ findings: QaFindingInput[]; skipped: QaSkippedSurface[] }> {
+): Promise<{ findings: QaFindingInput[]; skipped: QaSkippedSurface[]; checksRun: number }> {
   const findings: QaFindingInput[] = [];
   const skipped: QaSkippedSurface[] = [];
   const models: NormalizedSemanticModel[] = [];
+  /** Files that were read and metrics that were compared. */
+  let checksRun = 0;
   const requiredFields = ctx.config.require_certified_fields ?? ["description", "owner", "grain"];
 
   // 1. Parse configured semantic model files (symlink-safe repo confinement)
@@ -519,15 +521,16 @@ export async function runSemanticQaSurface(
     }
     const abs = modelCheck.absPath;
     if (!fs.existsSync(abs)) {
-      skipped.push({ surface: "semantic", adapter: "semantic_parser", reason: `Semantic file not found: '${rel}'.` });
+      skipped.push({ surface: "semantic", adapter: "semantic_parser", reason: `Semantic file not found: '${rel}'.`, required: true });
       continue;
     }
     const parsed = parseStructuredSemanticFile(abs, rel);
     if (!parsed.ok) {
-      skipped.push({ surface: "semantic", adapter: "semantic_parser", reason: parsed.skippedReason });
+      skipped.push({ surface: "semantic", adapter: "semantic_parser", reason: parsed.skippedReason, required: true });
       continue;
     }
     models.push(parsed.model);
+    checksRun++;
   }
 
   // 2. Deterministic static KPI namespace, synonym, governance & PII checks
@@ -749,6 +752,7 @@ export async function runSemanticQaSurface(
         skipped.push({
           surface: "semantic",
           adapter: "metric_reconciliation",
+          required: true,
           reason: `Metric check '${mc.name}' requires surfaces.data adapter to run baseline_sql.`,
         });
         continue;
@@ -779,6 +783,7 @@ export async function runSemanticQaSurface(
       skipped.push({
         surface: "semantic",
         adapter: "metric_reconciliation",
+        required: true,
         reason: `Metric check '${mc.name}' had neither numeric expected_value nor resolvable baseline_sql scalar.`,
       });
       continue;
@@ -797,7 +802,7 @@ export async function runSemanticQaSurface(
         }
         const res = await ctx.fetchGet(urlCheck.url.toString());
         if (!res.ok) {
-          return { ok: false, failureClass: res.failureClass, error: res.error, target: mc.url };
+          return { ok: false, skipped: res.failureClass === "budget_exceeded", failureClass: res.failureClass, error: res.error, target: mc.url };
         }
         if (res.status >= 400) {
           return { ok: false, failureClass: "http_error", error: `HTTP ${res.status}`, target: mc.url };
@@ -930,14 +935,13 @@ export async function runSemanticQaSurface(
     let lastFail: Omit<QaFindingInput, "reproRuns" | "reproPassed"> | null = null;
 
     for (let attempt = 0; attempt < ctx.minReproRuns; attempt++) {
-      runs++;
       const obs = await fetchObservedScalar();
+      if (!obs.ok && obs.skipped) {
+        skipped.push({ surface: "semantic", adapter: source, reason: `Metric check '${mc.name}' did not run: ${obs.error}`, required: true });
+        break;
+      }
+      runs++;
       if (!obs.ok) {
-        if (obs.skipped) {
-          skipped.push({ surface: "semantic", adapter: source, reason: obs.error });
-          lastFail = null;
-          break;
-        }
         lastFail = {
           severity: mc.severity ?? "high",
           surface: "semantic",
@@ -977,6 +981,7 @@ export async function runSemanticQaSurface(
       }
     }
 
+    if (runs > 0) checksRun++;
     if (lastFail) {
       findings.push({
         ...lastFail,
@@ -986,5 +991,5 @@ export async function runSemanticQaSurface(
     }
   }
 
-  return { findings, skipped };
+  return { findings, skipped, checksRun };
 }

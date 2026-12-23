@@ -44,7 +44,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "max_requests": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 50 },
+        "max_requests": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 },
         "max_duration_ms": { "type": "integer", "minimum": 1000, "maximum": 600000, "default": 60000 },
         "max_artifact_bytes": { "type": "integer", "minimum": 1024, "maximum": 5242880, "default": 262144 },
         "max_redirects": { "type": "integer", "minimum": 0, "maximum": 10, "default": 3 }
@@ -59,7 +59,24 @@
           "additionalProperties": false,
           "properties": {
             "url": { "type": "string", "minLength": 1 },
-            "routes": { "type": "array", "items": { "type": "string" } },
+            "routes": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  { "type": "string" },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path"],
+                    "properties": {
+                      "path": { "type": "string", "minLength": 1 },
+                      "expect_text": { "type": "array", "items": { "type": "string" } },
+                      "forbid_text": { "type": "array", "items": { "type": "string" } }
+                    }
+                  }
+                ]
+              }
+            },
             "playwright_spec": { "type": "string" },
             "expect_text": { "type": "array", "items": { "type": "string" } },
             "forbid_text": { "type": "array", "items": { "type": "string" } }
@@ -72,7 +89,15 @@
             "base_url": { "type": "string", "minLength": 1 },
             "openapi": { "type": "string" },
             "hurl_dir": { "type": "string" },
-            "use_schemathesis": { "type": "boolean", "default": true },
+            "use_schemathesis": { "type": "boolean" },
+            "auth": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "header": { "type": "string", "minLength": 1 },
+                "scheme": { "type": "string" }
+              }
+            },
             "routes": {
               "type": "array",
               "items": {
@@ -89,7 +114,11 @@
                       { "type": "array", "items": { "type": "integer", "minimum": 100, "maximum": 599 }, "minItems": 1 }
                     ]
                   },
+                  "json": {},
+                  "auth": { "type": "boolean", "default": true },
                   "expect_json_keys": { "type": "array", "items": { "type": "string" } },
+                  "expect_min_items": { "type": "integer", "minimum": 0 },
+                  "expect_max_items": { "type": "integer", "minimum": 0 },
                   "forbid_body_patterns": { "type": "array", "items": { "type": "string" } }
                 }
               }

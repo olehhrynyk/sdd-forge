@@ -431,7 +431,7 @@ describe("Arena P0 Bugfixes + Self-Improving Loop (Slices 1, 2, 3)", () => {
     });
     const md = renderQaFindingsMarkdown(report);
     expect(md).toContain("## Requirements & Contracts Coverage");
-    expect(md).toContain("`OBSERVED_OK`");
+    expect(md).toContain("`NO_FINDINGS`");
     expect(md).toContain("`FAIL`");
 
     // Pending gate age in UI actions manifest

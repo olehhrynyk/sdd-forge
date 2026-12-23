@@ -1,21 +1,21 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 73702b8e56a0cde11f6f002b89e0286eb486e360885152e0f66e11ff5f5ac987
-// body-sha256: 036015d99334b11a09d6df419a66fde359b3758b01e1f0527e519887ec131747
+// source-sha256: 4688a6d58d62510bb42094bcd5a659a33252c27032f7c4609ef520afe25d22a0
+// body-sha256: d942bc549da9acb87512afe2a5e94c003053cfc1965b44a097bf743330189f94
 // bun-version: 1.3.14
 // @bun
 
 // src/qa-cli.ts
 import { Database as Database3 } from "bun:sqlite";
-import fs11 from "fs";
+import fs12 from "fs";
 import os3 from "os";
-import path12 from "path";
+import path13 from "path";
 
 // src/black-box-qa.ts
 import { Database as Database2 } from "bun:sqlite";
-import fs10 from "fs";
-import path11 from "path";
+import fs11 from "fs";
+import path12 from "path";
 
 // src/run-command.ts
 import fs2 from "fs";
@@ -1165,6 +1165,30 @@ function sanitizeQaArtifacts(rawArtifacts) {
   }
   return clean;
 }
+function cleanSkipped(entry) {
+  return {
+    surface: redactQaText(entry.surface ?? "", 40),
+    ...entry.adapter ? { adapter: redactQaText(entry.adapter, 40) } : {},
+    reason: redactQaText(entry.reason ?? "", 480),
+    ...entry.required === true ? { required: true } : {}
+  };
+}
+function countChecks(bySurface) {
+  const counts = Object.entries(bySurface).filter(([, count]) => typeof count === "number" && count > 0);
+  return { total: counts.reduce((sum, [, count]) => sum + count, 0), bySurface: Object.fromEntries(counts) };
+}
+var untestedQaChecks = (report) => report.skippedSurfaces.filter((s) => s.required);
+function qaStrictExitCode(report) {
+  if (report.summary.blockingCount > 0)
+    return 1;
+  return untestedQaChecks(report).length > 0 ? 2 : 0;
+}
+function describeQaChecks(report) {
+  if (!report.checks)
+    return "unknown";
+  const parts = Object.entries(report.checks.bySurface).map(([surface, count]) => `${surface} ${count}`);
+  return parts.length > 0 ? `${report.checks.total} (${parts.join(", ")})` : "0, so nothing was tested";
+}
 function buildQaFindingsLedger(params) {
   const minRuns = Math.max(1, params.minReproRuns);
   const byFingerprint = new Map;
@@ -1284,12 +1308,9 @@ function buildQaFindingsLedger(params) {
     minReproRuns: minRuns,
     requirements: params.requirements.map((r) => redactQaText(r, 160)),
     surfacesEvaluated: [...new Set(params.surfacesEvaluated)],
+    ...params.checks ? { checks: countChecks(params.checks) } : {},
     toolsDetected: params.toolsDetected,
-    skippedSurfaces: params.skippedSurfaces.map((s) => ({
-      surface: redactQaText(s.surface, 40),
-      ...s.adapter ? { adapter: redactQaText(s.adapter, 40) } : {},
-      reason: redactQaText(s.reason, 220)
-    })),
+    skippedSurfaces: params.skippedSurfaces.map(cleanSkipped),
     ...params.evidencePolicy ? {
       evidencePolicy: {
         recorded: Boolean(params.evidencePolicy.recorded),
@@ -1315,10 +1336,18 @@ function renderQaFindingsMarkdown(report) {
     `- **Generated:** ${report.generatedAt}`,
     `- **Target:** \`${report.targetRoot}\` (environment=\`${report.environment}\`)`,
     `- **Surfaces Evaluated:** ${report.surfacesEvaluated.length > 0 ? report.surfacesEvaluated.join(", ") : "(none)"}`,
+    `- **Checks Run:** ${describeQaChecks(report)}`,
     `- **Repro Policy:** ${report.minReproRuns}/${report.minReproRuns} consistent failures required for \`verified\` (inconsistent observations are quarantined as non-blocking \`flaky\`)`,
     `- **Summary:** **${report.summary.verified} verified** (${report.summary.blockingCount} critical/high blocking), ${report.summary.flaky} flaky, ${report.summary.total} unique findings`,
     ``
   ];
+  const untested = untestedQaChecks(report);
+  if (untested.length > 0) {
+    lines.push(`## Not Tested`, ``, `The config asks for these checks, and they did not run. The findings below say nothing about them.`, ``);
+    for (const s of untested)
+      lines.push(`- **${s.surface}**${s.adapter ? ` (${s.adapter})` : ""}: ${s.reason}`);
+    lines.push(``);
+  }
   if (report.requirements.length > 0) {
     lines.push(`## Requirements & Contracts Coverage`, ``);
     lines.push(`| Requirement / Contract | Evaluated Surfaces | Observed Status | Evidence / Findings |`);
@@ -1348,23 +1377,24 @@ function renderQaFindingsMarkdown(report) {
         statusLabel = `\`UNTESTED\``;
         evidenceLabel = `No QA surfaces evaluated`;
       } else {
-        statusLabel = `\`OBSERVED_OK\``;
-        evidenceLabel = `Evaluated across ${evaluatedList}; no findings matched`;
+        statusLabel = `\`NO_FINDINGS\``;
+        evidenceLabel = `No finding names it. That does not show that it was tested`;
       }
       lines.push(`| \`${req.replace(/\|/g, "\\|")}\` | ${evaluatedList} | ${statusLabel} | ${evidenceLabel.replace(/\|/g, "\\|")} |`);
     }
     lines.push(``);
   }
-  if (report.skippedSurfaces.length > 0) {
+  const notes = report.skippedSurfaces.filter((s) => !s.required);
+  if (notes.length > 0) {
     lines.push(`## Skipped Surfaces / External Adapters`, ``);
-    for (const s of report.skippedSurfaces) {
+    for (const s of notes) {
       lines.push(`- **${s.surface}**${s.adapter ? ` (${s.adapter})` : ""}: ${s.reason}`);
     }
     lines.push(``);
   }
   lines.push(`## Findings`, ``);
   if (report.findings.length === 0) {
-    lines.push(`No verified or flaky findings were detected across the evaluated surfaces.`, ``);
+    lines.push(report.checks?.total === 0 ? `Nothing was tested, so there are no findings.` : `No verified or flaky findings were detected across the evaluated surfaces.`, ``);
     return lines.join(`
 `);
   }
@@ -1913,6 +1943,7 @@ async function runSemanticQaSurface(ctx) {
   const findings = [];
   const skipped = [];
   const models = [];
+  let checksRun = 0;
   const requiredFields = ctx.config.require_certified_fields ?? ["description", "owner", "grain"];
   for (const rel of ctx.config.models ?? []) {
     const modelCheck = resolveConfinedRepoPath(ctx.targetRoot, rel, "surfaces.semantic.models");
@@ -1934,15 +1965,16 @@ async function runSemanticQaSurface(ctx) {
     }
     const abs = modelCheck.absPath;
     if (!fs6.existsSync(abs)) {
-      skipped.push({ surface: "semantic", adapter: "semantic_parser", reason: `Semantic file not found: '${rel}'.` });
+      skipped.push({ surface: "semantic", adapter: "semantic_parser", reason: `Semantic file not found: '${rel}'.`, required: true });
       continue;
     }
     const parsed = parseStructuredSemanticFile(abs, rel);
     if (!parsed.ok) {
-      skipped.push({ surface: "semantic", adapter: "semantic_parser", reason: parsed.skippedReason });
+      skipped.push({ surface: "semantic", adapter: "semantic_parser", reason: parsed.skippedReason, required: true });
       continue;
     }
     models.push(parsed.model);
+    checksRun++;
   }
   const metricNameOwners = new Map;
   const synonymOwners = new Map;
@@ -2152,6 +2184,7 @@ async function runSemanticQaSurface(ctx) {
         skipped.push({
           surface: "semantic",
           adapter: "metric_reconciliation",
+          required: true,
           reason: `Metric check '${mc.name}' requires surfaces.data adapter to run baseline_sql.`
         });
         continue;
@@ -2181,6 +2214,7 @@ async function runSemanticQaSurface(ctx) {
       skipped.push({
         surface: "semantic",
         adapter: "metric_reconciliation",
+        required: true,
         reason: `Metric check '${mc.name}' had neither numeric expected_value nor resolvable baseline_sql scalar.`
       });
       continue;
@@ -2196,7 +2230,7 @@ async function runSemanticQaSurface(ctx) {
         }
         const res = await ctx.fetchGet(urlCheck.url.toString());
         if (!res.ok) {
-          return { ok: false, failureClass: res.failureClass, error: res.error, target: mc.url };
+          return { ok: false, skipped: res.failureClass === "budget_exceeded", failureClass: res.failureClass, error: res.error, target: mc.url };
         }
         if (res.status >= 400) {
           return { ok: false, failureClass: "http_error", error: `HTTP ${res.status}`, target: mc.url };
@@ -2317,14 +2351,13 @@ async function runSemanticQaSurface(ctx) {
     let passed = 0;
     let lastFail = null;
     for (let attempt = 0;attempt < ctx.minReproRuns; attempt++) {
-      runs++;
       const obs = await fetchObservedScalar();
+      if (!obs.ok && obs.skipped) {
+        skipped.push({ surface: "semantic", adapter: source, reason: `Metric check '${mc.name}' did not run: ${obs.error}`, required: true });
+        break;
+      }
+      runs++;
       if (!obs.ok) {
-        if (obs.skipped) {
-          skipped.push({ surface: "semantic", adapter: source, reason: obs.error });
-          lastFail = null;
-          break;
-        }
         lastFail = {
           severity: mc.severity ?? "high",
           surface: "semantic",
@@ -2363,6 +2396,8 @@ async function runSemanticQaSurface(ctx) {
         };
       }
     }
+    if (runs > 0)
+      checksRun++;
     if (lastFail) {
       findings.push({
         ...lastFail,
@@ -2371,7 +2406,7 @@ async function runSemanticQaSurface(ctx) {
       });
     }
   }
-  return { findings, skipped };
+  return { findings, skipped, checksRun };
 }
 
 // src/framework.ts
@@ -2779,6 +2814,7 @@ async function runAiQaSurface(ctx) {
   const findings = [];
   const skipped = [];
   const budget = { used: 0, startMs: Date.now() };
+  let checksRun = 0;
   const cfg = ctx.config;
   const cases = [...cfg.cases ?? []];
   if (cfg.cases_jsonl) {
@@ -2798,7 +2834,7 @@ async function runAiQaSurface(ctx) {
         repro: { kind: "ai_eval", summary: `Confine '${cfg.cases_jsonl}' inside target root` }
       });
     } else if (!fs7.existsSync(pCheck.absPath)) {
-      skipped.push({ surface: "ai", adapter: "ai_eval", reason: `cases_jsonl not found: '${cfg.cases_jsonl}'.` });
+      skipped.push({ surface: "ai", adapter: "ai_eval", reason: `cases_jsonl not found: '${cfg.cases_jsonl}'.`, required: true });
     } else {
       try {
         const loaded = loadBoundedJsonl(pCheck.absPath);
@@ -2839,7 +2875,7 @@ async function runAiQaSurface(ctx) {
         repro: { kind: "ai_import", summary: `Confine '${cfg.import_results_jsonl}' inside target root` }
       });
     } else if (!fs7.existsSync(pCheck.absPath)) {
-      skipped.push({ surface: "ai", adapter: "ai_import", reason: `import_results_jsonl not found: '${cfg.import_results_jsonl}'.` });
+      skipped.push({ surface: "ai", adapter: "ai_import", reason: `import_results_jsonl not found: '${cfg.import_results_jsonl}'.`, required: true });
     } else {
       try {
         const loaded = loadBoundedJsonl(pCheck.absPath);
@@ -2886,12 +2922,13 @@ async function runAiQaSurface(ctx) {
           summary: "Set environment: local|disposable or provide import_results_jsonl for offline staging/prod evaluation"
         }
       });
-      return { findings, skipped, requestsUsed: budget.used };
+      return { findings, skipped, requestsUsed: budget.used, checksRun };
     }
     if (!ctx.allowLiveAiPost) {
       skipped.push({
         surface: "ai",
         adapter: "ai_eval",
+        required: true,
         reason: "Live AI HTTP POST inference requires operator CLI flags --allow-mutations AND explicit --env local|disposable (use import_results_jsonl for offline read-only evaluation)."
       });
     } else {
@@ -2919,7 +2956,7 @@ async function runAiQaSurface(ctx) {
       if (usingImportMode) {
         const imp = importedById.get(c.id);
         if (!imp) {
-          skipped.push({ surface: "ai", adapter: "ai_import", reason: `Imported results missing case '${c.id}'.` });
+          skipped.push({ surface: "ai", adapter: "ai_import", reason: `Imported results missing case '${c.id}'.`, required: true });
           continue;
         }
         parsedJson = typeof imp.response === "object" && imp.response !== null ? imp.response : undefined;
@@ -2930,6 +2967,10 @@ async function runAiQaSurface(ctx) {
         explicitCitations = imp.citations;
       } else {
         let res = await postAiInference(cfg.endpoint_url, { prompt: c.prompt, id: c.id }, ctx, budget);
+        if (!res.ok && res.failureClass === "budget_exceeded") {
+          skipped.push({ surface: "ai", adapter: adapterName, reason: `AI case '${c.id}' and those after it did not run: ${res.error}`, required: true });
+          break;
+        }
         if (!res.ok || res.status >= 500) {
           let reproRuns = 1;
           let reproPassed = 0;
@@ -2937,6 +2978,10 @@ async function runAiQaSurface(ctx) {
           let lastClass = !res.ok ? res.failureClass : "http_5xx";
           for (let r = 1;r < ctx.minReproRuns; r++) {
             const retry = await postAiInference(cfg.endpoint_url, { prompt: c.prompt, id: c.id }, ctx, budget);
+            if (!retry.ok && retry.failureClass === "budget_exceeded") {
+              skipped.push({ surface: "ai", adapter: adapterName, reason: `AI case '${c.id}' failed once and was not repeated: ${retry.error}`, required: true });
+              break;
+            }
             reproRuns++;
             if (retry.ok && retry.status < 500) {
               reproPassed++;
@@ -2946,6 +2991,7 @@ async function runAiQaSurface(ctx) {
             lastErr = !retry.ok ? retry.error : `HTTP ${retry.status}`;
           }
           if (reproPassed === 0) {
+            checksRun++;
             hardFailures++;
             findings.push({
               severity: lastClass === "safety_policy_violation" ? "high" : "critical",
@@ -2970,6 +3016,7 @@ async function runAiQaSurface(ctx) {
         latencyMs = res.latencyMs;
       }
       attempts++;
+      checksRun++;
       const extracted = extractTextAndMeta(rawBody, parsedJson, cfg);
       const citations = explicitCitations ?? extracted.citations;
       const tokens = explicitTokens ?? extracted.tokens;
@@ -3050,7 +3097,7 @@ async function runAiQaSurface(ctx) {
         if (!sqlCheck.ok) {
           reasons.push(`reconcile_sql blocked: ${sqlCheck.error}`);
         } else if (!ctx.queryData) {
-          skipped.push({ surface: "ai", adapter: adapterName, reason: `AI case '${c.id}' reconcile_sql skipped (no surfaces.data configured).` });
+          skipped.push({ surface: "ai", adapter: adapterName, reason: `AI case '${c.id}' reconcile_sql skipped (no surfaces.data configured).`, required: true });
         } else {
           try {
             const rows = await ctx.queryData(sqlCheck.normalized);
@@ -3078,6 +3125,7 @@ async function runAiQaSurface(ctx) {
       skipped.push({
         surface: "ai",
         adapter: adapterName,
+        required: true,
         reason: `Token budget configured (max_tokens=${cfg.max_tokens}), but ${unavailableTokensCount} response(s) omitted token metadata (reported as unavailable, not zero).`
       });
     }
@@ -3085,6 +3133,7 @@ async function runAiQaSurface(ctx) {
       skipped.push({
         surface: "ai",
         adapter: adapterName,
+        required: true,
         reason: `Cost budget configured (max_cost_usd=${cfg.max_cost_usd}), but ${unavailableCostCount} response(s) omitted cost metadata (reported as unavailable, not zero).`
       });
     }
@@ -3136,8 +3185,11 @@ async function runAiQaSurface(ctx) {
     ];
     for (const probe of probes) {
       const res = await postAiInference(cfg.endpoint_url, { prompt: probe.prompt, id: probe.id }, ctx, budget);
-      if (!res.ok)
+      if (!res.ok) {
+        skipped.push({ surface: "ai", adapter: "ai_safety", reason: `Safety probe '${probe.id}' got no answer: ${res.error}`, required: true });
         continue;
+      }
+      checksRun++;
       const leak = detectSensitiveDisclosure(res.body, canary);
       if (leak) {
         findings.push({
@@ -3169,6 +3221,7 @@ async function runAiQaSurface(ctx) {
       skipped.push({
         surface: "ai",
         adapter: "external_evals",
+        required: true,
         reason: "External AI eval execution (promptfoo/pytest) requires operator CLI flag --allow-external-evals AND environment: local|disposable (repo config cannot self-authorize)."
       });
     } else {
@@ -3190,8 +3243,9 @@ async function runAiQaSurface(ctx) {
             repro: { kind: "ai_eval", summary: `Fix promptfoo_config path '${cfg.promptfoo_config}'` }
           });
         } else if (!pfBin) {
-          skipped.push({ surface: "ai", adapter: "promptfoo", reason: "External 'promptfoo' binary not found on PATH (never auto-installed)." });
+          skipped.push({ surface: "ai", adapter: "promptfoo", reason: "External 'promptfoo' binary not found on PATH (never auto-installed).", required: true });
         } else if (fs7.existsSync(pCheck.absPath)) {
+          checksRun++;
           const proc = runCommand([pfBin, "eval", "-c", pCheck.absPath, "--no-cache"], {
             cwd: ctx.targetRoot,
             env: buildMinimalSubprocessEnv(),
@@ -3236,8 +3290,9 @@ async function runAiQaSurface(ctx) {
             repro: { kind: "ai_eval", summary: `Fix pytest_suite path '${cfg.pytest_suite}'` }
           });
         } else if (!pyBin) {
-          skipped.push({ surface: "ai", adapter: "pytest", reason: "External 'pytest' binary not found on PATH (never auto-installed)." });
+          skipped.push({ surface: "ai", adapter: "pytest", reason: "External 'pytest' binary not found on PATH (never auto-installed).", required: true });
         } else if (fs7.existsSync(pCheck.absPath)) {
+          checksRun++;
           const proc = runCommand([pyBin, "-q", pCheck.absPath], {
             cwd: ctx.targetRoot,
             env: buildMinimalSubprocessEnv(),
@@ -3266,13 +3321,1254 @@ async function runAiQaSurface(ctx) {
       }
     }
   }
-  return { findings, skipped, requestsUsed: budget.used };
+  return { findings, skipped, requestsUsed: budget.used, checksRun };
+}
+
+// src/qa-probe.ts
+function listSome(names, max = 5) {
+  const unique = [...new Set(names)];
+  return unique.length <= max ? unique.join(", ") : `${unique.slice(0, max).join(", ")} and ${unique.length - max} more`;
+}
+
+class QaCheckLog {
+  minReproRuns;
+  findings = [];
+  skipped = [];
+  counts = {};
+  cut = new Map;
+  constructor(minReproRuns) {
+    this.minReproRuns = minReproRuns;
+  }
+  ran(surface, checks = 1) {
+    if (checks > 0)
+      this.counts[surface] = (this.counts[surface] ?? 0) + checks;
+  }
+  missed(surface, adapter, reason) {
+    this.skipped.push({ surface, adapter, reason, required: true });
+  }
+  note(surface, adapter, reason) {
+    this.skipped.push({ surface, adapter, reason });
+  }
+  async probe(surface, adapter, label, attempt, opts = {}) {
+    const first = await attempt(0);
+    if (first.passed) {
+      this.ran(surface);
+      if (first.untested)
+        this.missed(surface, adapter, first.untested);
+      return true;
+    }
+    if ("notRun" in first) {
+      this.leaveOut(surface, adapter, label, first, !opts.extra);
+      return false;
+    }
+    this.ran(surface);
+    let { failure } = first;
+    let reproRuns = 1;
+    let reproPassed = 0;
+    while (reproRuns < this.minReproRuns) {
+      const again = await attempt(reproRuns);
+      if (!again.passed && "notRun" in again) {
+        this.leaveOut(surface, adapter, `${label} (failed once, not repeated)`, again, true);
+        break;
+      }
+      reproRuns++;
+      if (again.passed)
+        reproPassed++;
+      else
+        failure = again.failure;
+    }
+    this.findings.push({ ...failure, reproRuns, reproPassed });
+    return false;
+  }
+  leaveOut(surface, adapter, label, outcome, required) {
+    if (!outcome.budget) {
+      this.skipped.push({ surface, adapter, reason: outcome.notRun, ...required ? { required } : {} });
+      return;
+    }
+    const key = `${surface}:${outcome.budget}:${required}`;
+    const entry = this.cut.get(key) ?? { surface, budget: outcome.budget, required, labels: [] };
+    entry.labels.push(label);
+    this.cut.set(key, entry);
+  }
+  finish(configured, budgets) {
+    for (const { surface, budget, required, labels } of this.cut.values()) {
+      const limit = budget === "requests" ? `the limit of ${budgets.maxRequests} requests was reached (budgets.max_requests)` : `the limit of ${budgets.maxDurationMs} ms was reached (budgets.max_duration_ms)`;
+      this.skipped.push({
+        surface,
+        adapter: "budget",
+        reason: `${labels.length} check(s) did not run, because ${limit}: ${listSome(labels)}.`,
+        ...required ? { required } : {}
+      });
+    }
+    for (const surface of new Set(configured)) {
+      if (this.counts[surface])
+        continue;
+      const explained = this.skipped.some((entry) => entry.surface === surface) || this.findings.some((finding) => finding.surface === surface);
+      this.missed(surface, "coverage", explained ? "No check ran here. The reasons are in this report." : "No check ran here: the config names a target, and nothing to check on it.");
+    }
+    if (configured.length === 0) {
+      this.skipped.push({ surface: "all", adapter: "coverage", reason: "Nothing was tested: no surface is configured. Give a URL or a database, or a qa-target.yaml.", required: true });
+    }
+  }
+}
+
+// src/qa-api.ts
+var ADAPTER = "bun_http";
+var MAX_BAD_PARAMS = 3;
+var isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isSuccess = (status) => status >= 200 && status < 300;
+var parseJson = (body) => {
+  try {
+    return { value: JSON.parse(body) };
+  } catch {
+    return;
+  }
+};
+function listIn(value) {
+  if (Array.isArray(value))
+    return value;
+  const lists = isObject(value) ? Object.values(value).filter(Array.isArray) : [];
+  return lists.length === 1 ? lists[0] : undefined;
+}
+function joinUrl(baseUrl, prefix, route) {
+  const base = baseUrl.pathname.replace(/\/+$/, "") || prefix;
+  const isUnder = base !== "" && (route === base || route.startsWith(`${base}/`));
+  return new URL(isUnder ? route : `${base}${route.startsWith("/") ? "" : "/"}${route}`, baseUrl.origin).toString();
+}
+var loginHint = (login) => login.envName ? `Send the login in $${login.envName} in the header ${login.header}.` : `Send any wrong login in the header ${login.header}.`;
+function curl(call) {
+  const parts = ["curl -i"];
+  if (call.method !== "GET")
+    parts.push(`-X ${call.method}`);
+  if (call.json !== undefined)
+    parts.push(`-H 'Content-Type: application/json' -d '${JSON.stringify(call.json)}'`);
+  return `${parts.join(" ")} '${sanitizeQaUrl(call.url)}'`;
+}
+function failure(call, severity, failureClass, title, expected, actual, body) {
+  return {
+    passed: false,
+    failure: {
+      severity,
+      surface: "api",
+      adapter: ADAPTER,
+      failureClass,
+      title,
+      target: call.url,
+      expected,
+      actual,
+      repro: { kind: "http", method: call.method, url: call.url, summary: curl(call), ...call.login ? { hint: loginHint(call.login) } : {} },
+      ...body ? { evidence: [`body=${redactQaText(body, 220)}`] } : {}
+    }
+  };
+}
+function noAnswer(call, res) {
+  if (res.budget)
+    return { passed: false, notRun: res.error, budget: res.budget };
+  return failure(call, res.failureClass === "safety_policy_violation" ? "high" : "critical", res.failureClass, `${call.label} failed (${res.failureClass})`, "An answer, within the limits for hosts and redirects", res.error);
+}
+var serverError = (call, res, expected) => failure(call, "critical", "http_5xx", `Server error HTTP ${res.status} on ${call.label}`, expected, `HTTP ${res.status} (${redactQaText(res.body, 180)})`, res.body);
+function leakedSecret(call, res) {
+  const [secret] = scanContentForSecrets(call.url, res.body);
+  if (!secret)
+    return;
+  return failure(call, "critical", "secret_leak", `Secret in the response of ${call.label}`, "No credentials or tokens in a response", `Looks like a secret: ${secret.rule}`, res.body);
+}
+function schemaProblem(ctx, op, call, res) {
+  if (call.method === "HEAD" || res.status === 204 || !ctx.spec?.schemaFor(op, res.status))
+    return;
+  if (res.truncated)
+    return;
+  const parsed = parseJson(res.body);
+  if (!parsed) {
+    return failure(call, "high", "invalid_json", `No valid JSON from ${call.label}`, "JSON, as the API description says", `Not JSON: ${redactQaText(res.body, 140)}`);
+  }
+  const problems = ctx.spec.check(op, res.status, parsed.value);
+  if (!problems || problems.length === 0)
+    return;
+  return failure(call, "high", "schema_drift", `Response of ${call.label} does not match the API description: ${problems[0]}`, `The schema for HTTP ${res.status} in the API description`, listSome(problems, 4), res.body);
+}
+var tooLong = (call) => `The response of ${call.label} is longer than budgets.max_artifact_bytes, so its content was not checked.`;
+function checkRoute(ctx, route, op, call, res) {
+  const expected = route.expected_status === undefined ? undefined : [route.expected_status].flat();
+  const wanted = expected ? `HTTP ${expected.join(" or ")}` : "HTTP 2xx or 3xx";
+  if (res.status >= 500 && !expected?.includes(res.status))
+    return serverError(call, res, wanted);
+  if (expected ? !expected.includes(res.status) : res.status >= 400) {
+    return failure(call, "high", "status_mismatch", `Unexpected HTTP ${res.status} on ${call.label}`, wanted, `HTTP ${res.status}`, res.body);
+  }
+  const problem = leakedSecret(call, res) ?? (op && schemaProblem(ctx, op, call, res));
+  if (problem)
+    return problem;
+  for (const pattern of route.forbid_body_patterns ?? []) {
+    if (pattern && res.body.includes(pattern)) {
+      return failure(call, "high", "forbidden_content", `Forbidden text in the response of ${call.label}`, `A response without '${redactQaText(pattern, 60)}'`, "The text is in the response", res.body);
+    }
+  }
+  const keys = route.expect_json_keys ?? [];
+  const wantsItems = route.expect_min_items !== undefined || route.expect_max_items !== undefined;
+  if (keys.length === 0 && !wantsItems) {
+    return res.truncated && op && ctx.spec?.schemaFor(op, res.status) ? { passed: true, untested: tooLong(call) } : { passed: true };
+  }
+  if (res.truncated)
+    return { passed: true, untested: tooLong(call) };
+  const parsed = parseJson(res.body);
+  if (!parsed)
+    return failure(call, "high", "invalid_json", `No valid JSON from ${call.label}`, "Valid JSON", `Not JSON: ${redactQaText(res.body, 140)}`);
+  if (wantsItems) {
+    const list = listIn(parsed.value);
+    const [min, max] = [route.expect_min_items ?? 0, route.expect_max_items ?? Infinity];
+    const range = max === Infinity ? `at least ${min}` : min === 0 ? `at most ${max}` : `${min} to ${max}`;
+    if (!list || list.length < min || list.length > max) {
+      return failure(call, "high", "item_count_mismatch", `${list ? `${list.length} item(s)` : "No list"} in the response of ${call.label}, expected ${range}`, `A list with ${range} item(s)`, list ? `${list.length} item(s)` : "The response has no list, or more than one", res.body);
+    }
+  }
+  if (keys.length > 0) {
+    const items = Array.isArray(parsed.value) ? parsed.value : [parsed.value];
+    if (items.length === 0)
+      return { passed: true, untested: `${call.label} gave an empty list, so its fields (${keys.join(", ")}) were not checked.` };
+    const missing = keys.filter((key) => items.some((item) => !isObject(item) || !(key in item)));
+    if (missing.length > 0) {
+      return failure(call, "high", "schema_drift", `Missing JSON keys [${missing.join(", ")}] on ${call.label}`, `${Array.isArray(parsed.value) ? "Every item" : "An object"} with: ${keys.join(", ")}`, `Missing: ${missing.join(", ")}`, res.body);
+    }
+  }
+  return { passed: true };
+}
+function invent(schema) {
+  const type = [schema.type].flat().find((t) => t !== "null");
+  if (type === "integer" || type === "number") {
+    if (typeof schema.minimum === "number")
+      return String(schema.exclusiveMinimum === true ? schema.minimum + 1 : schema.minimum);
+    if (typeof schema.exclusiveMinimum === "number")
+      return String(Math.floor(schema.exclusiveMinimum) + 1);
+    return typeof schema.maximum === "number" && schema.maximum < 1 ? String(schema.maximum) : "1";
+  }
+  if (type === "boolean")
+    return "true";
+  if (type === "array" && isObject(schema.items))
+    return invent(schema.items);
+  if (type !== "string")
+    return;
+  if (schema.format === "date")
+    return new Date().toISOString().slice(0, 10);
+  if (schema.format === "date-time")
+    return new Date().toISOString();
+  if (schema.format === "uuid")
+    return UNKNOWN_UUID;
+  return "1".padEnd(typeof schema.minLength === "number" ? schema.minLength : 1, "0");
+}
+var UNKNOWN_UUID = "00000000-0000-4000-8000-000000000000";
+var asText = (v) => typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : undefined;
+function valueOf(param) {
+  const example = Array.isArray(param.example) ? param.example[0] : param.example;
+  const text = asText(example) ?? invent(param.schema);
+  return text === undefined || text === "" ? undefined : { text, real: false };
+}
+function badValue(param) {
+  const s = param.schema;
+  if (Array.isArray(s.enum))
+    return "qa-not-allowed";
+  if (s.type !== "integer" && s.type !== "number")
+    return;
+  return typeof s.minimum === "number" ? String(s.minimum - 1) : "not-a-number";
+}
+function unknownId(param) {
+  if (param.schema.type === "integer" || param.schema.type === "number") {
+    return String(typeof param.schema.maximum === "number" ? param.schema.maximum : 999999999);
+  }
+  return param.schema.format === "uuid" ? UNKNOWN_UUID : "qa-no-such-id";
+}
+var PARAM = /\{([^}]+)\}/;
+var idNames = (param) => {
+  const camel = param.replace(/[_-](\w)/g, (_, c) => c.toUpperCase());
+  const snake = param.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+  return [...new Set([param, camel, snake, "id"])];
+};
+
+class SpecChecks {
+  ctx;
+  spec;
+  answers = new Map;
+  noValue = [];
+  guessed = [];
+  needLogin = [];
+  refused = [];
+  constructor(ctx, spec) {
+    this.ctx = ctx;
+    this.spec = spec;
+  }
+  remember(call, res) {
+    const parsed = call.method === "GET" && isSuccess(res.status) && !res.truncated ? parseJson(res.body) : undefined;
+    const { pathname } = new URL(call.url);
+    if (parsed && !this.answers.has(pathname))
+      this.answers.set(pathname, parsed.value);
+  }
+  async run(covered, done) {
+    const reads = this.spec.operations.filter((op) => op.method === "GET");
+    const params = (op) => op.path.split("{").length;
+    reads.sort((a, b) => params(a) - params(b));
+    const later = [];
+    for (const op of reads) {
+      const target = this.resolve(op);
+      if (!target) {
+        if (!covered(op))
+          this.noValue.push(`GET ${op.path}`);
+        continue;
+      }
+      if (op.login)
+        await this.withoutLogin(op, target);
+      const login = op.login ? this.loginFor(op) : undefined;
+      if (op.login && !login) {
+        this.needLogin.push(`GET ${op.path}`);
+        continue;
+      }
+      const call = this.call(target.path, target.query, target.headers, login);
+      if (!done(call))
+        await this.normal(op, call, target.real);
+      later.push(() => this.wrongInput(op, target, login));
+    }
+    for (const check of later)
+      await check();
+    this.report(covered);
+  }
+  loginFor(op) {
+    const { login } = this.ctx;
+    const wanted = op.login?.header;
+    return !login || !wanted || wanted.toLowerCase() === login.header.toLowerCase() ? login : undefined;
+  }
+  resolve(op) {
+    let route = op.path;
+    let real = true;
+    for (let match = PARAM.exec(route);match; match = PARAM.exec(route)) {
+      const param = op.params.find((p) => p.in === "path" && p.name === match[1]);
+      const parent = route.slice(0, match.index).replace(/\/$/, "");
+      const value = this.idFrom(parent, match[1]) ?? (param && valueOf(param));
+      if (!value)
+        return;
+      real &&= value.real;
+      route = route.slice(0, match.index) + encodeURIComponent(value.text) + route.slice(match.index + match[0].length);
+    }
+    const query = new URLSearchParams;
+    const headers = {};
+    for (const param of op.params) {
+      if (!param.required || param.in === "path")
+        continue;
+      const value = param.in === "query" || param.in === "header" ? valueOf(param) : undefined;
+      if (!value)
+        return;
+      real = false;
+      if (param.in === "query")
+        query.set(param.name, value.text);
+      else
+        headers[param.name] = value.text;
+    }
+    return { path: route, query, headers, real };
+  }
+  idFrom(parent, param) {
+    const { pathname } = new URL(joinUrl(this.ctx.baseUrl, this.spec.basePath, parent || "/"));
+    const [first] = listIn(this.answers.get(pathname)) ?? [];
+    if (!isObject(first))
+      return;
+    const text = idNames(param).map((name) => asText(first[name])).find((id) => id !== undefined && id !== "");
+    return text === undefined ? undefined : { text, real: true };
+  }
+  call(route, query, headers, login) {
+    const search = query.size > 0 ? `?${query}` : "";
+    return {
+      label: `GET ${route}${search}`,
+      method: "GET",
+      url: joinUrl(this.ctx.baseUrl, this.spec.basePath, route) + search,
+      headers,
+      ...login ? { login } : {}
+    };
+  }
+  async withoutLogin(op, target) {
+    const { header, scheme } = op.login ?? {};
+    const wrong = scheme === "Basic" ? Buffer.from("qa:wrong-login").toString("base64") : "qa-wrong-login";
+    const attempts = [["without a login"]];
+    if (header)
+      attempts.push(["with a wrong login", { header, value: scheme ? `${scheme} ${wrong}` : wrong, envName: "", origin: this.ctx.baseUrl.origin }]);
+    for (const [how, login] of attempts) {
+      const call = { ...this.call(target.path, target.query, target.headers, login), label: `GET ${target.path} ${how}` };
+      const refused = await this.ctx.log.probe("api", ADAPTER, call.label, async () => {
+        const res = await this.ctx.request(call.url, "GET", { headers: call.headers, login, followRedirects: false });
+        if (!res.ok)
+          return noAnswer(call, res);
+        const expected = "HTTP 401 or 403: the API description requires a login here";
+        if (res.status >= 500)
+          return serverError(call, res, expected);
+        if (!isSuccess(res.status))
+          return { passed: true };
+        return failure(call, "critical", "missing_login_check", `GET ${target.path} answers ${how}`, expected, `HTTP ${res.status}`, res.body);
+      });
+      if (!refused)
+        return;
+    }
+  }
+  async normal(op, call, real) {
+    const { login } = call;
+    const documented = [...op.responses.keys()];
+    const good = documented.filter((s) => /^[23]/.test(s));
+    const redirects = good.length > 0 && good.every((s) => s.startsWith("3"));
+    const isGood = (status) => good.length > 0 ? good.some((s) => s === String(status) || s === `${String(status)[0]}XX`) : status < 400;
+    const expected = `HTTP ${good.length > 0 ? good.join(" or ") : "2xx"}`;
+    await this.ctx.log.probe("api", ADAPTER, call.label, async () => {
+      const res = await this.ctx.request(call.url, "GET", { headers: call.headers, login, followRedirects: !redirects });
+      if (!res.ok)
+        return noAnswer(call, res);
+      if (res.status >= 500)
+        return serverError(call, res, expected);
+      if (login && (res.status === 401 || res.status === 403)) {
+        if (!this.refused.includes(call.label))
+          this.refused.push(call.label);
+        return { passed: true };
+      }
+      if (!isGood(res.status)) {
+        const isRefusal = documented.includes(String(res.status)) || [400, 404, 422].includes(res.status);
+        if (real || !isRefusal) {
+          return failure(call, "high", "status_mismatch", `Unexpected HTTP ${res.status} on ${call.label}`, expected, `HTTP ${res.status}`, res.body);
+        }
+        this.guessed.push(`GET ${op.path}`);
+      }
+      this.remember(call, res);
+      const problem = leakedSecret(call, res) ?? schemaProblem(this.ctx, op, call, res);
+      if (problem)
+        return problem;
+      return res.truncated && this.spec.schemaFor(op, res.status) ? { passed: true, untested: tooLong(call) } : { passed: true };
+    });
+  }
+  async wrongInput(op, target, login) {
+    const calls = [];
+    const last = op.params.findLast((p) => p.in === "path" && op.path.endsWith(`{${p.name}}`));
+    if (last)
+      calls.push(this.call(target.path.replace(/[^/]+$/, unknownId(last)), target.query, target.headers, login));
+    for (const param of op.params.filter((p) => p.in === "query")) {
+      const bad = badValue(param);
+      if (bad === undefined || calls.length > MAX_BAD_PARAMS)
+        continue;
+      const query = new URLSearchParams(target.query);
+      query.set(param.name, bad);
+      calls.push(this.call(target.path, query, target.headers, login));
+    }
+    for (const call of calls) {
+      await this.ctx.log.probe("api", ADAPTER, call.label, async () => {
+        const res = await this.ctx.request(call.url, "GET", { headers: call.headers, login });
+        if (!res.ok)
+          return noAnswer(call, res);
+        return res.status >= 500 ? serverError(call, res, "HTTP 4xx, not a crash") : leakedSecret(call, res) ?? { passed: true };
+      }, { extra: true });
+    }
+  }
+  report(covered) {
+    const { log } = this.ctx;
+    const about = (names) => `${new Set(names).size} operation(s): ${listSome(names)}`;
+    if (this.refused.length > 0) {
+      log.missed("api", "login", `The login was refused (HTTP 401 or 403), so its answers were not checked. The login or the API is wrong. ${about(this.refused)}.`);
+    }
+    if (this.needLogin.length > 0) {
+      log.note("api", "login", `Only tested without a login, for lack of a fitting one (--auth-env NAME). ${about(this.needLogin)}.`);
+    }
+    if (this.noValue.length > 0) {
+      log.note("api", "openapi", `Not tested, because a required parameter has no known value. Add an 'example' to the API description, or a route to the config. ${about(this.noValue)}.`);
+    }
+    if (this.guessed.length > 0) {
+      log.note("api", "openapi", `Only refusals were seen, because the parameters are made up. Add a route with real ones to the config. ${about(this.guessed)}.`);
+    }
+    const writes = this.spec.operations.filter((op) => !["GET", "HEAD", "OPTIONS"].includes(op.method) && !covered(op));
+    if (writes.length > 0) {
+      log.note("api", "openapi", `Not tested, because they change data. Add routes with a 'json' body and pass --allow-mutations --env local. ${about(writes.map((op) => `${op.method} ${op.path}`))}.`);
+    }
+  }
+}
+async function runApiChecks(ctx) {
+  const { spec, log } = ctx;
+  const specChecks = spec && new SpecChecks(ctx, spec);
+  const covered = new Set;
+  const done = new Set;
+  const key = (call) => `${call.method} ${call.url} ${Boolean(call.login)}`;
+  const fullBase = ctx.baseUrl.pathname.replace(/\/+$/, "") || spec?.basePath || "";
+  for (const route of ctx.routes) {
+    const method = (route.method ?? "GET").toUpperCase();
+    const url = joinUrl(ctx.baseUrl, spec?.basePath ?? "", route.path);
+    const { pathname } = new URL(url);
+    const op = spec?.find(method, pathname.startsWith(`${fullBase}/`) ? pathname.slice(fullBase.length) : pathname);
+    const login = route.auth === false ? undefined : ctx.login;
+    const call = { label: route.name ? `${method} ${route.path} (${route.name})` : `${method} ${route.path}`, method, url, json: route.json, ...login ? { login } : {} };
+    const refusal = ctx.refuseMethod(method);
+    if (refusal) {
+      log.missed("api", ADAPTER, `${call.label} was not tested. ${refusal}`);
+      continue;
+    }
+    if (op)
+      covered.add(op);
+    done.add(key(call));
+    const statuses = [route.expected_status ?? []].flat();
+    const followRedirects = statuses.length === 0 || !statuses.every((s) => s >= 300 && s < 400);
+    await log.probe("api", ADAPTER, call.label, async () => {
+      const res = await ctx.request(url, method, { json: route.json, login, followRedirects });
+      if (!res.ok)
+        return noAnswer(call, res);
+      specChecks?.remember(call, res);
+      return checkRoute(ctx, route, op, call, res);
+    });
+  }
+  await specChecks?.run((op) => covered.has(op), (call) => done.has(key(call)) || !call.login && done.has(`${call.method} ${call.url} true`));
+  if (spec && spec.unreadable.size > 0) {
+    log.note("api", "openapi", `Answers were not compared with the API description, because their schema cannot be read (${[...spec.unreadable.values()][0]}): ${listSome([...spec.unreadable.keys()])}.`);
+  }
+}
+
+// src/qa-openapi.ts
+import fs8 from "fs";
+import path9 from "path";
+
+// src/data-product/json-schema.ts
+var ANNOTATIONS = new Set(["$schema", "$id", "$comment", "$defs", "definitions", "title", "description", "examples", "default", "deprecated", "readOnly"]);
+var KEYWORDS = new Set([
+  "$ref",
+  "type",
+  "enum",
+  "const",
+  "allOf",
+  "anyOf",
+  "oneOf",
+  "not",
+  "if",
+  "then",
+  "else",
+  "properties",
+  "patternProperties",
+  "additionalProperties",
+  "unevaluatedProperties",
+  "required",
+  "minProperties",
+  "items",
+  "contains",
+  "minItems",
+  "maxItems",
+  "uniqueItems",
+  "minLength",
+  "maxLength",
+  "pattern",
+  "format",
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum"
+]);
+var isObject2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var has = (o, key) => Object.prototype.hasOwnProperty.call(o, key);
+function typeOf(value) {
+  if (value === null || value === undefined)
+    return "null";
+  if (Array.isArray(value))
+    return "array";
+  if (typeof value === "number")
+    return Number.isInteger(value) ? "integer" : "number";
+  return typeof value;
+}
+var isType = (value, type) => typeOf(value) === type || type === "number" && typeOf(value) === "integer";
+function sameValue(a, b) {
+  if (Array.isArray(a))
+    return Array.isArray(b) && a.length === b.length && a.every((x, i) => sameValue(x, b[i]));
+  if (isObject2(a)) {
+    if (!isObject2(b))
+      return false;
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every((k) => has(b, k) && sameValue(a[k], b[k]));
+  }
+  return Object.is(a, b);
+}
+function isDate(text) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+  if (!match)
+    return false;
+  const [year, month, day] = match.slice(1).map(Number);
+  return month >= 1 && month <= 12 && day >= 1 && day <= new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+var FORMATS = {
+  date: isDate,
+  "date-time": (t) => {
+    const match = /^(\S{10})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|[+-](\d{2}):?(\d{2}))$/.exec(t);
+    return !!match && isDate(match[1]) && Number(match[2]) < 24 && Number(match[3]) < 60 && Number(match[4]) <= 60;
+  },
+  email: (t) => /^[^\s@]+@[^\s@]+$/.test(t),
+  uri: (t) => /^[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"{}|\\^`]*$/.test(t),
+  "uri-reference": (t) => /^[^\s<>"{}|\\^`]*$/.test(t)
+};
+var show = (value) => {
+  const text = JSON.stringify(value) ?? "nothing";
+  return text.length > 60 ? `${text.slice(0, 57)}...` : text;
+};
+var article = (type) => /^[aeio]/.test(type) ? `an ${type}` : `a ${type}`;
+var errorsOf = (r) => r.issues.filter((i) => i.level === "error");
+
+class SchemaValidator {
+  root;
+  subject;
+  refs = new Map;
+  constructor(root, subject = "the standard") {
+    this.root = root;
+    this.subject = subject;
+    this.audit(root, "#", new Set);
+  }
+  audit(schema, at, seen) {
+    if (typeof schema === "boolean" || seen.has(schema))
+      return;
+    seen.add(schema);
+    if (!isObject2(schema))
+      throw new Error(`Not a schema: ${at}`);
+    for (const [keyword, value] of Object.entries(schema)) {
+      if (ANNOTATIONS.has(keyword))
+        continue;
+      if (!KEYWORDS.has(keyword))
+        throw new Error(`JSON Schema keyword '${keyword}' at ${at} is not supported.`);
+      const next = `${at}/${keyword}`;
+      if (keyword === "$ref")
+        this.audit(this.resolve(value), String(value), seen);
+      else if (keyword === "format" && !FORMATS[value])
+        throw new Error(`JSON Schema format '${value}' at ${at} is not supported.`);
+      else if (keyword === "pattern")
+        new RegExp(value, "u");
+      else if (["properties", "patternProperties"].includes(keyword)) {
+        for (const [name, child] of Object.entries(value))
+          this.audit(child, `${next}/${name}`, seen);
+      } else if (["allOf", "anyOf", "oneOf"].includes(keyword)) {
+        for (const [i, child] of value.entries())
+          this.audit(child, `${next}/${i}`, seen);
+      } else if (["not", "if", "then", "else", "items", "contains", "additionalProperties", "unevaluatedProperties"].includes(keyword)) {
+        this.audit(value, next, seen);
+      }
+    }
+  }
+  resolve(ref) {
+    let target = this.refs.get(ref);
+    if (target === undefined) {
+      if (!ref.startsWith("#"))
+        throw new Error(`Only references inside the schema are supported, not '${ref}'.`);
+      let node = this.root;
+      for (const part of ref.slice(1).split("/").filter(Boolean)) {
+        const key = decodeURIComponent(part).replaceAll("~1", "/").replaceAll("~0", "~");
+        node = isObject2(node) || Array.isArray(node) ? node[key] : undefined;
+      }
+      if (node === undefined)
+        throw new Error(`The schema has a reference to '${ref}', which does not exist.`);
+      target = node;
+      this.refs.set(ref, target);
+    }
+    return target;
+  }
+  validate(value) {
+    const seen = new Set;
+    return this.run(this.root, value, []).issues.filter((issue) => {
+      const key = JSON.stringify([issue.path, issue.message]);
+      return seen.has(key) ? false : seen.add(key);
+    });
+  }
+  run(schema, value, path9) {
+    const result = { issues: [], evaluated: new Set, attempted: new Set };
+    if (schema === true)
+      return result;
+    if (schema === false) {
+      result.issues.push({ path: path9, level: "error", message: "is not allowed here" });
+      return result;
+    }
+    const s = schema;
+    const fail = (message, extra = {}) => result.issues.push({ path: path9, level: "error", message, ...extra });
+    const include = (other) => {
+      result.issues.push(...other.issues);
+      for (const name of other.attempted)
+        result.attempted.add(name);
+      if (errorsOf(other).length === 0)
+        for (const name of other.evaluated)
+          result.evaluated.add(name);
+    };
+    if (typeof s.$ref === "string")
+      include(this.run(this.resolve(s.$ref), value, path9));
+    if (s.type !== undefined) {
+      const types = [s.type].flat();
+      if (!types.some((t) => isType(value, t))) {
+        const expected = types.map(article).join(" or ");
+        fail(`must be ${expected}, not ${value === null || value === undefined ? "empty" : show(value)}`, { expected: types.join("|") });
+        return result;
+      }
+    }
+    if (Array.isArray(s.enum) && !s.enum.some((e) => sameValue(e, value)))
+      fail(`${show(value)} is not one of: ${s.enum.join(", ")}`);
+    if ("const" in s && !sameValue(s.const, value))
+      fail(`must be ${show(s.const)}`);
+    if (typeof value === "string")
+      this.checkString(s, value, path9, result);
+    if (typeof value === "number") {
+      if (typeof s.minimum === "number" && value < s.minimum)
+        fail(`${value} is less than ${s.minimum}`);
+      if (typeof s.maximum === "number" && value > s.maximum)
+        fail(`${value} is more than ${s.maximum}`);
+      if (typeof s.exclusiveMinimum === "number" && value <= s.exclusiveMinimum)
+        fail(`${value} must be more than ${s.exclusiveMinimum}`);
+      if (typeof s.exclusiveMaximum === "number" && value >= s.exclusiveMaximum)
+        fail(`${value} must be less than ${s.exclusiveMaximum}`);
+    }
+    if (Array.isArray(value))
+      this.checkArray(s, value, path9, result);
+    const own = new Set;
+    if (isObject2(value))
+      this.checkObject(s, value, path9, result, own);
+    for (const child of s.allOf ?? [])
+      include(this.run(child, value, path9));
+    this.checkAlternatives(s, value, path9, result, include);
+    if (s.not !== undefined && errorsOf(this.run(s.not, value, path9)).length === 0) {
+      fail(isObject2(value) ? "has a combination of fields that is not allowed" : `${show(value)} is not allowed`);
+    }
+    if (s.if !== undefined) {
+      const condition = this.run(s.if, value, path9);
+      const holds = errorsOf(condition).length === 0;
+      if (holds)
+        for (const name of condition.evaluated)
+          result.evaluated.add(name);
+      const branch = holds ? s.then : s.else;
+      if (branch !== undefined)
+        include(this.run(branch, value, path9));
+    }
+    if (s.unevaluatedProperties !== undefined && isObject2(value)) {
+      const hasErrors = errorsOf(result).length > 0;
+      for (const name of Object.keys(value)) {
+        if (result.evaluated.has(name))
+          continue;
+        if (hasErrors && result.attempted.has(name))
+          continue;
+        const outcome = this.run(s.unevaluatedProperties, value[name], [...path9, name]);
+        if (s.unevaluatedProperties === false)
+          this.unknownField(name, path9, result, [...result.attempted]);
+        else
+          result.issues.push(...outcome.issues);
+        result.evaluated.add(name);
+      }
+    }
+    return result;
+  }
+  unknownField(name, path9, result, known) {
+    const near = known.find((k) => isTypo(k, name));
+    result.issues.push({
+      path: [...path9, name],
+      level: "error",
+      message: `'${name}' is not a field of ${this.subject} here${near ? `. Did you mean '${near}'?` : ""}`
+    });
+  }
+  checkString(s, value, path9, result) {
+    const fail = (message) => result.issues.push({ path: path9, level: "error", message });
+    const length = [...value].length;
+    if (typeof s.minLength === "number" && length < s.minLength)
+      fail(`is shorter than ${s.minLength} characters`);
+    if (typeof s.maxLength === "number" && length > s.maxLength)
+      fail(`has ${length} characters, more than the ${s.maxLength} allowed`);
+    if (typeof s.pattern === "string" && !new RegExp(s.pattern, "u").test(value))
+      fail(`${show(value)} does not match the pattern ${s.pattern}`);
+    if (typeof s.format === "string" && !value.includes("${") && !FORMATS[s.format](value)) {
+      result.issues.push({ path: path9, level: "warning", message: `${show(value)} is not a valid ${s.format}. Some tools reject it.` });
+    }
+  }
+  checkArray(s, value, path9, result) {
+    const fail = (message) => result.issues.push({ path: path9, level: "error", message });
+    if (typeof s.minItems === "number" && value.length < s.minItems)
+      fail(`needs at least ${s.minItems} item(s), and has ${value.length}`);
+    if (typeof s.maxItems === "number" && value.length > s.maxItems)
+      fail(`may have at most ${s.maxItems} item(s), and has ${value.length}`);
+    if (s.uniqueItems === true) {
+      const repeated = value.findIndex((item, i) => value.slice(0, i).some((other) => sameValue(other, item)));
+      if (repeated >= 0)
+        result.issues.push({ path: [...path9, repeated], level: "error", message: `${show(value[repeated])} is in the list twice` });
+    }
+    if (s.contains !== undefined && !value.some((item, i) => errorsOf(this.run(s.contains, item, [...path9, i])).length === 0)) {
+      fail(`has no item that fits ${show(s.contains)}`);
+    }
+    if (s.items !== undefined)
+      for (const [i, item] of value.entries())
+        result.issues.push(...this.run(s.items, item, [...path9, i]).issues);
+  }
+  checkObject(s, value, path9, result, own) {
+    const missing = (s.required ?? []).filter((name) => !has(value, name));
+    for (const name of missing)
+      result.issues.push({ path: path9, level: "error", message: `'${name}' is missing` });
+    if (typeof s.minProperties === "number" && Object.keys(value).length < s.minProperties) {
+      result.issues.push({ path: path9, level: "error", message: `needs at least ${s.minProperties} field(s)` });
+    }
+    const properties = s.properties ?? {};
+    const patterns = Object.entries(s.patternProperties ?? {});
+    for (const name of Object.keys(properties))
+      result.attempted.add(name);
+    for (const [name, child] of Object.entries(value)) {
+      const schemas = [
+        ...has(properties, name) ? [properties[name]] : [],
+        ...patterns.filter(([pattern]) => new RegExp(pattern, "u").test(name)).map(([, schema]) => schema)
+      ];
+      if (schemas.length > 0) {
+        own.add(name);
+        for (const schema of schemas)
+          result.issues.push(...this.run(schema, child, [...path9, name]).issues);
+      } else if (s.additionalProperties === false) {
+        own.add(name);
+        this.unknownField(name, path9, result, Object.keys(properties));
+      } else if (s.additionalProperties !== undefined) {
+        own.add(name);
+        result.issues.push(...this.run(s.additionalProperties, child, [...path9, name]).issues);
+      }
+    }
+    for (const name of own) {
+      result.evaluated.add(name);
+      result.attempted.add(name);
+    }
+  }
+  checkAlternatives(s, value, path9, result, include) {
+    for (const keyword of ["anyOf", "oneOf"]) {
+      const branches = s[keyword];
+      if (!branches)
+        continue;
+      const outcomes = branches.map((branch) => this.run(branch, value, path9));
+      const passing = outcomes.filter((o) => errorsOf(o).length === 0);
+      if (passing.length === 0) {
+        include({ ...this.closest(outcomes, path9), evaluated: new Set });
+      } else if (keyword === "oneOf" && passing.length > 1) {
+        result.issues.push({ path: path9, level: "error", message: "fits more than one of the allowed shapes, and must fit exactly one" });
+      } else
+        for (const outcome of passing)
+          include(outcome);
+      for (const outcome of outcomes)
+        for (const name of outcome.attempted)
+          result.attempted.add(name);
+    }
+  }
+  closest(outcomes, path9) {
+    const attempted = new Set(outcomes.flatMap((o) => [...o.attempted]));
+    const missing = outcomes.map((o) => o.issues.length === 1 ? /^'(.+)' is missing$/.exec(o.issues[0].message)?.[1] : undefined);
+    if (missing.every((name) => name !== undefined)) {
+      return { issues: [{ path: path9, level: "error", message: `needs one of: ${[...new Set(missing)].join(", ")}` }], evaluated: new Set, attempted };
+    }
+    const types = outcomes.flatMap((o) => o.issues.length === 1 && o.issues[0].expected && o.issues[0].path.length === path9.length ? [o.issues[0]] : []);
+    if (types.length === outcomes.length) {
+      const expected = [...new Set(types.flatMap((t) => t.expected.split("|")))];
+      const got = /, not (.*)$/.exec(types[0].message)?.[1];
+      return {
+        issues: [{ path: path9, level: "error", expected: expected.join("|"), message: `must be ${expected.map(article).join(" or ")}, not ${got}` }],
+        evaluated: new Set,
+        attempted
+      };
+    }
+    const ranked = outcomes.filter((o) => !types.includes(errorsOf(o)[0])).sort((a, b) => errorsOf(a).length - errorsOf(b).length);
+    return { ...ranked[0] ?? outcomes[0], attempted };
+  }
+}
+function isTypo(a, b) {
+  const [x, y] = [a.toLowerCase(), b.toLowerCase()];
+  if (x === y)
+    return true;
+  if (Math.abs(x.length - y.length) > 1 || Math.min(x.length, y.length) < 4)
+    return false;
+  let i = 0;
+  while (i < x.length && x[i] === y[i])
+    i++;
+  let j = 0;
+  while (j < Math.min(x.length, y.length) - i && x[x.length - 1 - j] === y[y.length - 1 - j])
+    j++;
+  if (Math.max(x.length, y.length) - i - j <= 1)
+    return true;
+  return x.length === y.length && x.length - i - j === 2 && x[i] === y[i + 1] && x[i + 1] === y[i];
+}
+
+// src/qa-openapi.ts
+var METHODS = ["get", "head", "options", "post", "put", "patch", "delete"];
+var MAX_OPENAPI_BYTES = 2 * 1024 * 1024;
+var isObject3 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var asObject = (v) => isObject3(v) ? v : {};
+var asArray = (v) => Array.isArray(v) ? v : [];
+function isRegExp(pattern) {
+  try {
+    return typeof pattern === "string" && new RegExp(pattern, "u") instanceof RegExp;
+  } catch {
+    return false;
+  }
+}
+var COPIED = [
+  "enum",
+  "const",
+  "minProperties",
+  "minItems",
+  "maxItems",
+  "uniqueItems",
+  "minLength",
+  "maxLength",
+  "minimum",
+  "maximum"
+];
+var TYPES = new Set(["null", "boolean", "object", "array", "number", "integer", "string"]);
+function toJsonSchema(node) {
+  if (typeof node === "boolean")
+    return node;
+  if (!isObject3(node))
+    return true;
+  const out = {};
+  if (typeof node.$ref === "string") {
+    const name = /^#\/(?:components\/schemas|definitions)\/([^/]+)$/.exec(node.$ref)?.[1];
+    out.$ref = name ? `#/$defs/${name}` : node.$ref;
+  }
+  for (const keyword of COPIED)
+    if (node[keyword] !== undefined)
+      out[keyword] = node[keyword];
+  if (isRegExp(node.pattern))
+    out.pattern = node.pattern;
+  const types = [node.type].flat().filter((t) => typeof t === "string");
+  if (types.length > 0 && types.every((t) => TYPES.has(t)))
+    out.type = types.length === 1 ? types[0] : types;
+  for (const [exclusive, inclusive] of [["exclusiveMinimum", "minimum"], ["exclusiveMaximum", "maximum"]]) {
+    if (typeof node[exclusive] === "number")
+      out[exclusive] = node[exclusive];
+    else if (node[exclusive] === true && out[inclusive] !== undefined) {
+      out[exclusive] = out[inclusive];
+      delete out[inclusive];
+    }
+  }
+  const properties = asObject(node.properties);
+  if (Object.keys(properties).length > 0) {
+    out.properties = Object.fromEntries(Object.entries(properties).map(([name, child]) => [name, toJsonSchema(child)]));
+  }
+  const required = asArray(node.required).filter((name) => typeof name === "string" && asObject(properties[name]).writeOnly !== true);
+  if (required.length > 0)
+    out.required = required;
+  if (isObject3(node.patternProperties) && Object.keys(node.patternProperties).every(isRegExp)) {
+    out.patternProperties = Object.fromEntries(Object.entries(node.patternProperties).map(([name, child]) => [name, toJsonSchema(child)]));
+  }
+  if (node.additionalProperties !== undefined && (node.patternProperties === undefined || out.patternProperties !== undefined)) {
+    out.additionalProperties = toJsonSchema(node.additionalProperties);
+  }
+  if (isObject3(node.items) && node.prefixItems === undefined)
+    out.items = toJsonSchema(node.items);
+  if (Array.isArray(node.allOf))
+    out.allOf = node.allOf.map(toJsonSchema);
+  const alternatives = [node.anyOf, node.oneOf].filter(Array.isArray).map((branches) => ({ anyOf: branches.map(toJsonSchema) }));
+  if (alternatives.length === 1)
+    out.anyOf = alternatives[0].anyOf;
+  else if (alternatives.length === 2)
+    out.allOf = [...asArray(out.allOf), ...alternatives];
+  if (node.nullable !== true)
+    return out;
+  return { anyOf: [out, { type: "null" }] };
+}
+
+class ApiSpec {
+  operations = [];
+  basePath;
+  unreadable = new Map;
+  doc;
+  defs;
+  validators = new Map;
+  constructor(doc, baseUrl) {
+    this.doc = asObject(doc);
+    const schemas = { ...asObject(this.doc.definitions), ...asObject(asObject(this.doc.components).schemas) };
+    this.defs = Object.fromEntries(Object.entries(schemas).map(([name, schema]) => [name, toJsonSchema(schema)]));
+    this.basePath = this.readBasePath(baseUrl);
+    for (const [route, item] of Object.entries(asObject(this.doc.paths))) {
+      const pathItem = this.deref(item);
+      for (const method of METHODS) {
+        if (isObject3(pathItem[method]))
+          this.operations.push(this.readOperation(route, method, pathItem, pathItem[method]));
+      }
+    }
+  }
+  static read(file, baseUrl, maxBytes = MAX_OPENAPI_BYTES) {
+    const stat = fs8.statSync(file);
+    if (!stat.isFile() || stat.size > maxBytes) {
+      throw new Error(`OpenAPI spec '${path9.basename(file)}' exceeds max allowed size (${maxBytes} bytes).`);
+    }
+    const raw = fs8.readFileSync(file, "utf8");
+    const doc = file.endsWith(".json") ? JSON.parse(raw) : Bun.YAML.parse(raw);
+    if (!isObject3(doc) || !isObject3(doc.paths))
+      throw new Error(`'${path9.basename(file)}' has no 'paths', so it is not an OpenAPI file.`);
+    return new ApiSpec(doc, baseUrl);
+  }
+  find(method, pathname) {
+    const matches = this.operations.filter((op) => {
+      if (op.method !== method.toUpperCase())
+        return false;
+      const pattern = op.path.split(/\{[^}]+\}/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/]+");
+      return new RegExp(`^${pattern}/?$`).test(pathname);
+    });
+    return matches.sort((a, b) => a.path.split("{").length - b.path.split("{").length)[0];
+  }
+  check(op, status, value) {
+    const schema = this.schemaFor(op, status);
+    if (schema === null || schema === undefined)
+      return null;
+    if (!this.validators.has(schema)) {
+      let validator2 = null;
+      try {
+        validator2 = new SchemaValidator({ $defs: this.defs, allOf: [schema] }, "the API description");
+      } catch (err) {
+        this.unreadable.set(`${op.method} ${op.path}`, err instanceof Error ? err.message : String(err));
+      }
+      this.validators.set(schema, validator2);
+    }
+    const validator = this.validators.get(schema);
+    return validator ? describeIssues(validator.validate(value)) : null;
+  }
+  schemaFor(op, status) {
+    for (const key of [String(status), `${String(status)[0]}XX`, "default"]) {
+      if (op.responses.has(key))
+        return op.responses.get(key);
+    }
+    return;
+  }
+  readBasePath(baseUrl) {
+    const tidy = (p) => p.replace(/\/+$/, "");
+    if (typeof this.doc.basePath === "string")
+      return tidy(this.doc.basePath);
+    const url = asObject(asArray(this.doc.servers)[0]).url;
+    if (typeof url !== "string" || url.includes("{"))
+      return "";
+    if (url.startsWith("/"))
+      return tidy(url);
+    try {
+      const server = new URL(url);
+      return baseUrl && server.host === baseUrl.host ? tidy(server.pathname) : "";
+    } catch {
+      return "";
+    }
+  }
+  deref(node) {
+    let current = node;
+    for (let hops = 0;hops < 10 && isObject3(current) && typeof current.$ref === "string"; hops++) {
+      if (!current.$ref.startsWith("#/"))
+        return {};
+      current = current.$ref.slice(2).split("/").map((part) => decodeURIComponent(part).replaceAll("~1", "/").replaceAll("~0", "~")).reduce((at, key) => isObject3(at) ? at[key] : undefined, this.doc);
+    }
+    return asObject(current);
+  }
+  readOperation(route, method, pathItem, op) {
+    const params = new Map;
+    for (const raw of [...asArray(pathItem.parameters), ...asArray(op.parameters)]) {
+      const p = this.deref(raw);
+      if (typeof p.name !== "string" || typeof p.in !== "string" || p.in === "body")
+        continue;
+      const schema = this.deref(p.schema ?? p);
+      const example = [p.example, ...Object.values(asObject(p.examples)).map((e) => this.deref(e).value), schema.example, asArray(schema.examples)[0], schema.default, asArray(schema.enum)[0]].find((v) => v !== undefined && v !== null);
+      params.set(`${p.in}:${p.name}`, { name: p.name, in: p.in, required: p.required === true || p.in === "path", schema, ...example !== undefined ? { example } : {} });
+    }
+    const responses = new Map;
+    for (const [status, raw] of Object.entries(asObject(op.responses))) {
+      const response = this.deref(raw);
+      const json = Object.entries(asObject(response.content)).find(([type]) => /[/+]json\b/i.test(type));
+      const schema = json ? asObject(json[1]).schema : response.schema;
+      responses.set(/^\dxx$/i.test(status) ? status.toUpperCase() : status, schema === undefined ? null : toJsonSchema(schema));
+    }
+    const login = this.readLogin(op.security ?? this.doc.security);
+    return { method: method.toUpperCase(), path: route, params: [...params.values()], responses, ...login ? { login } : {} };
+  }
+  readLogin(security) {
+    const choices = asArray(security).filter(isObject3);
+    if (choices.length === 0 || choices.some((choice) => Object.keys(choice).length === 0))
+      return;
+    const schemes = { ...asObject(this.doc.securityDefinitions), ...asObject(asObject(this.doc.components).securitySchemes) };
+    for (const choice of choices) {
+      const names = Object.keys(choice);
+      if (names.length !== 1)
+        continue;
+      const scheme = this.deref(schemes[names[0]]);
+      const kind = String(scheme.scheme ?? "").toLowerCase();
+      if (scheme.type === "basic" || scheme.type === "http" && kind === "basic")
+        return { header: "Authorization", scheme: "Basic" };
+      if (scheme.type === "http" && kind === "bearer")
+        return { header: "Authorization", scheme: "Bearer" };
+      if (scheme.type === "oauth2" || scheme.type === "openIdConnect")
+        return { header: "Authorization", scheme: "Bearer" };
+      if (scheme.type === "apiKey" && scheme.in === "header" && typeof scheme.name === "string")
+        return { header: scheme.name, scheme: "" };
+    }
+    return {};
+  }
+}
+function describeIssues(issues) {
+  const seen = new Map;
+  for (const issue of issues) {
+    if (issue.level !== "error")
+      continue;
+    const at = issue.path.map((part) => typeof part === "number" ? `[${part}]` : `.${part}`).join("").replace(/^\./, "");
+    const key = `${at.replace(/\[\d+\]/g, "[]")}|${issue.message.replace(/, not .*$/, "")}`;
+    const known = seen.get(key);
+    if (known)
+      known.count++;
+    else
+      seen.set(key, { text: at ? `${at}: ${issue.message}` : issue.message, count: 1 });
+  }
+  return [...seen.values()].map(({ text, count }) => count > 1 ? `${text} (${count} times)` : text);
+}
+
+// src/qa-ui.ts
+var ADAPTER2 = "bun_ui_http";
+var ASSET_RE = /\.(?:js|mjs|css|svg|png|jpe?g|gif|webp|ico|woff2?|json|webmanifest)$/i;
+var ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+var decode = (text) => text.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(\w+));/gi, (all, dec, hex, name) => {
+  if (name)
+    return ENTITIES[name.toLowerCase()] ?? all;
+  const code = dec ? Number(dec) : Number.parseInt(hex, 16);
+  return code > 0 && code <= 1114111 ? String.fromCodePoint(code) : all;
+});
+var collapse = (text) => text.replace(/\s+/g, " ").trim();
+var withoutCode = (html) => html.replace(/<!--[\s\S]*?-->/g, "").replace(/<(script|style|template|noscript)\b[\s\S]*?<\/\1\s*>/gi, "");
+var visibleText = (html) => collapse(decode(withoutCode(html).replace(/<head\b[\s\S]*?<\/head\s*>/i, "").replace(/<[^>]+>/g, " ")));
+var runsScripts = (html) => /<script\b(?![^>]*\btype=["']?application\/(?:ld\+)?json)/i.test(html);
+var isFilledByScripts = (html) => runsScripts(html) && (visibleText(html) === "" || /<(div|main|section|ul|table|tbody)\b[^>]*\bid=[^>]*>\s*<\/\1\s*>/i.test(withoutCode(html)));
+function pageHasText(html, text) {
+  const wanted = collapse(text);
+  const markup = withoutCode(html);
+  return [decode(markup), decode(markup.replace(/<[^>]+>/g, "")), decode(markup.replace(/<[^>]+>/g, " "))].some((t) => collapse(t).includes(wanted));
+}
+function pageAssets(html, pageUrl) {
+  const markup = html.replace(/<!--[\s\S]*?-->/g, "");
+  const base = /<base\b[^>]*\bhref=["']([^"']+)["']/i.exec(markup)?.[1];
+  const assets = new Set;
+  for (const [, link] of markup.matchAll(/<(?:script|link|img|source)\b[^>]*?\b(?:src|href)=["']([^"']+)["']/gi)) {
+    try {
+      const url = new URL(decode(link), base ? new URL(base, pageUrl) : pageUrl);
+      url.hash = "";
+      if (/^https?:$/.test(url.protocol) && ASSET_RE.test(url.pathname))
+        assets.add(url.toString());
+    } catch {}
+  }
+  return [...assets];
+}
+async function runUiChecks(ctx) {
+  const { log } = ctx;
+  const pages = ctx.routes.length > 0 ? ctx.routes.map((route) => typeof route === "string" ? { path: route } : route) : [{ path: ctx.baseUrl.pathname || "/" }];
+  const html = new Map;
+  const checkedAssets = new Set;
+  const otherHosts = new Set;
+  const shells = [];
+  const failure2 = (severity, failureClass, title, url, expected, actual, method = "GET", body) => ({
+    passed: false,
+    failure: {
+      severity,
+      surface: "ui",
+      adapter: ADAPTER2,
+      failureClass,
+      title,
+      target: url,
+      expected,
+      actual,
+      repro: { kind: "ui_http", method, url, summary: `${method} ${sanitizeQaUrl(url)}` },
+      ...body ? { evidence: [`body=${redactQaText(body, 180)}`] } : {}
+    }
+  });
+  const unreachable = (page, url, res) => res.budget ? { passed: false, notRun: res.error, budget: res.budget } : failure2("critical", res.failureClass, `UI route '${page}' unreachable (${res.failureClass})`, url, "HTTP 200 HTML page", res.error);
+  const urlOf = (page) => ctx.routes.length > 0 ? new URL(page.path, ctx.baseUrl).toString() : ctx.baseUrl.toString();
+  const content = async (page, run) => {
+    if (run === 0)
+      return { html: html.get(page.path) ?? "" };
+    const res = await ctx.request(urlOf(page), "GET");
+    return res.ok ? { html: res.body } : { outcome: unreachable(page.path, urlOf(page), res) };
+  };
+  const cannotTell = (text, where) => ({
+    passed: false,
+    notRun: `'${redactQaText(text, 60)}' is not in the HTML of ${where}. Scripts run there and may add it, which only a browser can tell. Use 'playwright_spec'.`
+  });
+  for (const page of pages) {
+    const url = urlOf(page);
+    const loaded = await log.probe("ui", ADAPTER2, `page ${page.path}`, async () => {
+      const res = await ctx.request(url, "GET");
+      if (!res.ok)
+        return unreachable(page.path, url, res);
+      if (res.status >= 400) {
+        return failure2(res.status >= 500 ? "critical" : "high", "ui_http_error", `UI route '${page.path}' returned HTTP ${res.status}`, url, "HTTP 200", `HTTP ${res.status}`, "GET", res.body);
+      }
+      const [secret] = scanContentForSecrets(url, res.body);
+      if (secret) {
+        return failure2("critical", "secret_leak", `Secret material rendered in UI HTML at '${page.path}'`, url, "No secrets in the HTML", `Looks like a secret: ${secret.rule}`);
+      }
+      html.set(page.path, res.body);
+      return { passed: true };
+    });
+    if (!loaded)
+      continue;
+    const source = html.get(page.path);
+    if (isFilledByScripts(source))
+      shells.push(page.path);
+    for (const text of (page.expect_text ?? []).filter(Boolean)) {
+      await log.probe("ui", ADAPTER2, `text on ${page.path}`, async (run) => {
+        const now = await content(page, run);
+        if ("outcome" in now)
+          return now.outcome;
+        if (pageHasText(now.html, text))
+          return { passed: true };
+        if (runsScripts(now.html))
+          return cannotTell(text, page.path);
+        return failure2("high", "ui_missing_content", `UI route '${page.path}' missing expected text '${redactQaText(text, 50)}'`, url, `The page shows '${redactQaText(text, 80)}'`, "The text is not on the page");
+      });
+    }
+    for (const text of [...ctx.forbidText, ...page.forbid_text ?? []].filter(Boolean)) {
+      await log.probe("ui", ADAPTER2, `forbidden text on ${page.path}`, async (run) => {
+        const now = await content(page, run);
+        if ("outcome" in now)
+          return now.outcome;
+        if (!pageHasText(now.html, text))
+          return { passed: true };
+        return failure2("high", "ui_forbidden_content", `UI route '${page.path}' contains forbidden error/text '${redactQaText(text, 50)}'`, url, `The page does not show '${redactQaText(text, 80)}'`, "The text is on the page");
+      });
+    }
+    for (const asset of pageAssets(source, url)) {
+      const { origin, pathname, host } = new URL(asset);
+      if (origin !== ctx.baseUrl.origin) {
+        otherHosts.add(host);
+        continue;
+      }
+      if (checkedAssets.has(asset))
+        continue;
+      checkedAssets.add(asset);
+      await log.probe("ui", ADAPTER2, `file ${pathname}`, async () => {
+        let method = "HEAD";
+        let res = await ctx.request(asset, method);
+        if (res.ok && (res.status === 405 || res.status === 501))
+          res = await ctx.request(asset, method = "GET");
+        if (!res.ok && res.budget)
+          return { passed: false, notRun: res.error, budget: res.budget };
+        const isPage = res.ok && /\.(?:m?js|css)$/i.test(pathname) && /\btext\/html\b/i.test(res.contentType);
+        if (res.ok && res.status < 400 && !isPage)
+          return { passed: true };
+        const actual = !res.ok ? res.error : isPage ? "An HTML page" : `HTTP ${res.status}`;
+        return failure2("high", "broken_ui_asset", `Broken static UI asset '${pathname}' referenced from '${page.path}'`, asset, "The file", actual, method);
+      });
+    }
+  }
+  const open = pages.filter((page) => html.has(page.path));
+  for (const text of ctx.expectText.filter(Boolean)) {
+    if (open.length === 0) {
+      log.missed("ui", ADAPTER2, `'${redactQaText(text, 60)}' was not looked for, because no page could be opened.`);
+      continue;
+    }
+    const [first] = open;
+    await log.probe("ui", ADAPTER2, `text '${text}'`, async (run) => {
+      const scripted = [];
+      for (const page of open) {
+        const now = await content(page, run);
+        if ("outcome" in now)
+          return now.outcome;
+        if (pageHasText(now.html, text))
+          return { passed: true };
+        if (runsScripts(now.html))
+          scripted.push(page.path);
+      }
+      if (scripted.length > 0)
+        return cannotTell(text, listSome(scripted));
+      const title = open.length === 1 ? `UI route '${first.path}' missing expected text` : `None of the ${open.length} UI pages has the expected text`;
+      return failure2("high", "ui_missing_content", `${title} '${redactQaText(text, 50)}'`, urlOf(first), `A page shows '${redactQaText(text, 80)}'`, "The text is on none of the pages");
+    });
+  }
+  if (shells.length > 0)
+    log.note("ui", ADAPTER2, `Scripts fill in all or part of ${listSome(shells)}, so what a user sees there was not tested. That needs a browser: use 'playwright_spec'.`);
+  if (otherHosts.size > 0)
+    log.note("ui", ADAPTER2, `Files from other hosts were not checked: ${listSome([...otherHosts])}.`);
 }
 
 // src/qa-evidence.ts
 import crypto5 from "crypto";
-import fs8 from "fs";
-import path9 from "path";
+import fs9 from "fs";
+import path10 from "path";
 var DEFAULT_MAX_ARTIFACTS_PER_RUN = 10;
 var DEFAULT_MAX_VIDEO_ARTIFACT_BYTES = 50 * 1024 * 1024;
 var DEFAULT_MAX_TEXT_ARTIFACT_BYTES = 2 * 1024 * 1024;
@@ -3298,13 +4594,13 @@ function safeJsonForInlineScript(obj) {
   return JSON.stringify(obj).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026").replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029");
 }
 function ensureSelfGitignoredEvidenceDir(reportRootAbs, opts) {
-  fs8.mkdirSync(reportRootAbs, { recursive: true });
+  fs9.mkdirSync(reportRootAbs, { recursive: true });
   const check = resolveConfinedRepoPath(reportRootAbs, "evidence", "evidence dir");
   if (!check.ok) {
     throw new Error(check.error);
   }
   const evidenceRoot = check.absPath;
-  fs8.mkdirSync(evidenceRoot, { recursive: true });
+  fs9.mkdirSync(evidenceRoot, { recursive: true });
   const gitignoreCheck = resolveConfinedRepoPath(evidenceRoot, ".gitignore", "evidence/.gitignore");
   if (!gitignoreCheck.ok) {
     throw new Error(gitignoreCheck.error);
@@ -3312,13 +4608,13 @@ function ensureSelfGitignoredEvidenceDir(reportRootAbs, opts) {
   const desiredIgnore = `# Auto-generated by SDD Forge QA/Factory \u2014 never commit recorded evidence
 *
 `;
-  if (!fs8.existsSync(gitignoreCheck.absPath) || fs8.readFileSync(gitignoreCheck.absPath, "utf8") !== desiredIgnore) {
-    fs8.writeFileSync(gitignoreCheck.absPath, desiredIgnore, "utf8");
+  if (!fs9.existsSync(gitignoreCheck.absPath) || fs9.readFileSync(gitignoreCheck.absPath, "utf8") !== desiredIgnore) {
+    fs9.writeFileSync(gitignoreCheck.absPath, desiredIgnore, "utf8");
   }
   if (opts?.cleanPending ?? true) {
     const pendingCheck = resolveConfinedRepoPath(evidenceRoot, ".pending", "evidence/.pending");
-    if (pendingCheck.ok && fs8.existsSync(pendingCheck.absPath)) {
-      fs8.rmSync(pendingCheck.absPath, { recursive: true, force: true });
+    if (pendingCheck.ok && fs9.existsSync(pendingCheck.absPath)) {
+      fs9.rmSync(pendingCheck.absPath, { recursive: true, force: true });
     }
   }
   return evidenceRoot;
@@ -3328,19 +4624,19 @@ function measureDirBytes(dirAbs) {
   const walk = (cur) => {
     let entries;
     try {
-      entries = fs8.readdirSync(cur, { withFileTypes: true });
+      entries = fs9.readdirSync(cur, { withFileTypes: true });
     } catch {
       return;
     }
     for (const e of entries) {
       if (e.isSymbolicLink())
         continue;
-      const full = path9.join(cur, e.name);
+      const full = path10.join(cur, e.name);
       if (e.isDirectory())
         walk(full);
       else if (e.isFile()) {
         try {
-          total += fs8.statSync(full).size;
+          total += fs9.statSync(full).size;
         } catch {}
       }
     }
@@ -3352,17 +4648,17 @@ function pruneEvidenceDirectory(evidenceRootAbs, opts) {
   const maxRuns = Math.max(1, opts?.maxRuns ?? DEFAULT_MAX_RETAINED_RUNS);
   const maxTotalBytes = Math.max(1024, opts?.maxTotalBytes ?? DEFAULT_MAX_TOTAL_EVIDENCE_BYTES);
   const prunedRuns = [];
-  if (!fs8.existsSync(evidenceRootAbs)) {
+  if (!fs9.existsSync(evidenceRootAbs)) {
     return { prunedRuns, remainingBytes: 0 };
   }
   const runDirs = [];
-  for (const e of fs8.readdirSync(evidenceRootAbs, { withFileTypes: true })) {
+  for (const e of fs9.readdirSync(evidenceRootAbs, { withFileTypes: true })) {
     if (!e.isDirectory() || e.isSymbolicLink() || e.name.startsWith("."))
       continue;
-    const full = path9.join(evidenceRootAbs, e.name);
+    const full = path10.join(evidenceRootAbs, e.name);
     let mtimeMs = 0;
     try {
-      mtimeMs = fs8.statSync(full).mtimeMs;
+      mtimeMs = fs9.statSync(full).mtimeMs;
     } catch {
       mtimeMs = 0;
     }
@@ -3372,7 +4668,7 @@ function pruneEvidenceDirectory(evidenceRootAbs, opts) {
   let totalBytes = runDirs.reduce((sum, r) => sum + r.bytes, 0);
   while (runDirs.length > maxRuns || runDirs.length > 1 && totalBytes > maxTotalBytes) {
     const oldest = runDirs.shift();
-    fs8.rmSync(oldest.full, { recursive: true, force: true });
+    fs9.rmSync(oldest.full, { recursive: true, force: true });
     totalBytes -= oldest.bytes;
     prunedRuns.push(oldest.name);
   }
@@ -3533,10 +4829,10 @@ function writeVerifiedQaFindingReplay(reportRootAbs, runTag, finding, quota) {
   const evidenceRoot = ensureSelfGitignoredEvidenceDir(reportRootAbs, { cleanPending: false });
   const safeRunTag = runTag.replace(/[^a-zA-Z0-9._-]/g, "-");
   const safeId = finding.id.replace(/[^a-zA-Z0-9._-]/g, "-");
-  const dirCheck = resolveConfinedRepoPath(evidenceRoot, path9.join(safeRunTag, safeId), "evidence finding dir");
+  const dirCheck = resolveConfinedRepoPath(evidenceRoot, path10.join(safeRunTag, safeId), "evidence finding dir");
   if (!dirCheck.ok)
     return [];
-  fs8.mkdirSync(dirCheck.absPath, { recursive: true });
+  fs9.mkdirSync(dirCheck.absPath, { recursive: true });
   const events = [
     {
       tMs: 0,
@@ -3579,10 +4875,10 @@ function writeVerifiedQaFindingReplay(reportRootAbs, runTag, finding, quota) {
     const fileCheck = resolveConfinedRepoPath(dirCheck.absPath, filename, `evidence/${filename}`);
     if (!fileCheck.ok)
       return;
-    fs8.writeFileSync(fileCheck.absPath, buf);
+    fs9.writeFileSync(fileCheck.absPath, buf);
     quota.artifactsWritten++;
     quota.bytesWritten += buf.byteLength;
-    const relFromReport = path9.relative(reportRootAbs, fileCheck.absPath).replaceAll("\\", "/");
+    const relFromReport = path10.relative(reportRootAbs, fileCheck.absPath).replaceAll("\\", "/");
     artifacts.push({
       kind,
       path: relFromReport,
@@ -3607,10 +4903,10 @@ function writeVerifiedQaFindingReplay(reportRootAbs, runTag, finding, quota) {
   return artifacts;
 }
 function preparePlaywrightRecordingInvocation(pwBin, specAbs, pendingDirAbs, opts) {
-  fs8.mkdirSync(pendingDirAbs, { recursive: true });
+  fs9.mkdirSync(pendingDirAbs, { recursive: true });
   const args = [pwBin, "test", specAbs, "--reporter=line", "--retries=0", `--output=${pendingDirAbs}`];
   if (opts.recordVideo) {
-    const cfgPath = path9.join(pendingDirAbs, "pw-sdd-record.config.mjs");
+    const cfgPath = path10.join(pendingDirAbs, "pw-sdd-record.config.mjs");
     const cfgBody = `export default {
   retries: 0,
   outputDir: ${JSON.stringify(pendingDirAbs)},
@@ -3620,7 +4916,7 @@ function preparePlaywrightRecordingInvocation(pwBin, specAbs, pendingDirAbs, opt
   },
 };
 `;
-    fs8.writeFileSync(cfgPath, cfgBody, "utf8");
+    fs9.writeFileSync(cfgPath, cfgBody, "utf8");
     args.push(`--config=${cfgPath}`);
   } else if (opts.recordTrace) {
     args.push("--trace=retain-on-failure");
@@ -3629,27 +4925,27 @@ function preparePlaywrightRecordingInvocation(pwBin, specAbs, pendingDirAbs, opt
 }
 function promotePlaywrightArtifacts(reportRootAbs, pendingDirAbs, runTag, findingId, quota) {
   const promoted = [];
-  if (!fs8.existsSync(pendingDirAbs))
+  if (!fs9.existsSync(pendingDirAbs))
     return promoted;
   try {
     const evidenceRoot = ensureSelfGitignoredEvidenceDir(reportRootAbs, { cleanPending: false });
     const safeRunTag = runTag.replace(/[^a-zA-Z0-9._-]/g, "-");
     const safeId = findingId.replace(/[^a-zA-Z0-9._-]/g, "-");
-    const destDirCheck = resolveConfinedRepoPath(evidenceRoot, path9.join(safeRunTag, safeId), "playwright evidence dir");
+    const destDirCheck = resolveConfinedRepoPath(evidenceRoot, path10.join(safeRunTag, safeId), "playwright evidence dir");
     if (!destDirCheck.ok)
       return promoted;
     const candidates = [];
     const walk = (cur) => {
       let entries;
       try {
-        entries = fs8.readdirSync(cur, { withFileTypes: true });
+        entries = fs9.readdirSync(cur, { withFileTypes: true });
       } catch {
         return;
       }
       for (const e of entries) {
         if (e.isSymbolicLink())
           continue;
-        const full = path9.join(cur, e.name);
+        const full = path10.join(cur, e.name);
         if (e.isDirectory())
           walk(full);
         else if (e.isFile()) {
@@ -3663,14 +4959,14 @@ function promotePlaywrightArtifacts(reportRootAbs, pendingDirAbs, runTag, findin
     };
     walk(pendingDirAbs);
     if (candidates.length > 0)
-      fs8.mkdirSync(destDirCheck.absPath, { recursive: true });
+      fs9.mkdirSync(destDirCheck.absPath, { recursive: true });
     let idx = 0;
     for (const c of candidates) {
       if (quota.artifactsWritten >= quota.maxArtifactsPerRun)
         break;
       let stat;
       try {
-        stat = fs8.lstatSync(c.full);
+        stat = fs9.lstatSync(c.full);
       } catch {
         continue;
       }
@@ -3683,13 +4979,13 @@ function promotePlaywrightArtifacts(reportRootAbs, pendingDirAbs, runTag, findin
       const outCheck = resolveConfinedRepoPath(destDirCheck.absPath, outName, outName);
       if (!outCheck.ok)
         continue;
-      const buf = fs8.readFileSync(c.full);
-      fs8.writeFileSync(outCheck.absPath, buf);
+      const buf = fs9.readFileSync(c.full);
+      fs9.writeFileSync(outCheck.absPath, buf);
       quota.artifactsWritten++;
       quota.bytesWritten += buf.byteLength;
       promoted.push({
         kind: c.kind,
-        path: path9.relative(reportRootAbs, outCheck.absPath).replaceAll("\\", "/"),
+        path: path10.relative(reportRootAbs, outCheck.absPath).replaceAll("\\", "/"),
         bytes: buf.byteLength,
         sha256: sha256Buffer(buf),
         tool: "playwright",
@@ -3697,7 +4993,7 @@ function promotePlaywrightArtifacts(reportRootAbs, pendingDirAbs, runTag, findin
       });
     }
   } finally {
-    fs8.rmSync(pendingDirAbs, { recursive: true, force: true });
+    fs9.rmSync(pendingDirAbs, { recursive: true, force: true });
   }
   return promoted;
 }
@@ -3705,8 +5001,8 @@ function promotePlaywrightArtifacts(reportRootAbs, pendingDirAbs, runTag, findin
 // src/typed-reconciler.ts
 import { Database } from "bun:sqlite";
 import crypto6 from "crypto";
-import fs9 from "fs";
-import path10 from "path";
+import fs10 from "fs";
+import path11 from "path";
 
 // src/odcs-quality.ts
 var NON_BLOCKING = new Set(["info", "warning", "warn", "low", "minor", "trivial"]);
@@ -3954,8 +5250,8 @@ function readTypeOptions(property) {
   return { ...options, enum: property.enum.map((e) => e && typeof e === "object" ? e.value : e) };
 }
 function parseOdcsContract(filePath) {
-  const full = path10.resolve(filePath);
-  const raw = fs9.readFileSync(full, "utf8");
+  const full = path11.resolve(filePath);
+  const raw = fs10.readFileSync(full, "utf8");
   const doc = Bun.YAML.parse(raw);
   if (!doc || doc.kind !== "DataContract") {
     throw new Error(`File is not a valid ODCS DataContract: ${filePath}`);
@@ -3985,7 +5281,7 @@ function parseOdcsContract(filePath) {
   const { rules, hasTopLevelRules } = readQualityRules(doc);
   return {
     filePath: full,
-    id: String(doc.id ?? path10.basename(full, ".yaml")),
+    id: String(doc.id ?? path11.basename(full, ".yaml")),
     name: String(doc.name ?? ""),
     version: String(doc.version ?? "0.0.0"),
     status: String(doc.status ?? "draft"),
@@ -4192,23 +5488,23 @@ function evaluateQualityRule(db, rule, existingTables) {
   }
 }
 function reconcileOdcsContractAgainstSqlite(projectRoot, contractPath, opts) {
-  const resolvedRoot = path10.resolve(projectRoot);
+  const resolvedRoot = path11.resolve(projectRoot);
   const contract = parseOdcsContract(contractPath);
   const sqliteServer = contract.servers.find((s) => s.type === "sqlite") ?? contract.servers.find((s) => /\.(sqlite3?|db)$/i.test(s.path ?? s.location ?? ""));
   const serverRel = sqliteServer?.location ?? sqliteServer?.path;
-  const dbPath = opts?.dbPath ? path10.resolve(resolvedRoot, opts.dbPath) : serverRel ? path10.resolve(resolvedRoot, serverRel) : "";
+  const dbPath = opts?.dbPath ? path11.resolve(resolvedRoot, opts.dbPath) : serverRel ? path11.resolve(resolvedRoot, serverRel) : "";
   const errors = [];
   const warnings = [];
   const tableResults = [];
   const qualityChecks = [];
   const notEvaluated = [];
-  if (!dbPath || !fs9.existsSync(dbPath)) {
+  if (!dbPath || !fs10.existsSync(dbPath)) {
     errors.push(`SQLite database for contract '${contract.id}' not found at '${dbPath || "(undeclared in servers[])"}'`);
     return {
       ok: false,
       contractId: contract.id,
-      contractPath: path10.relative(resolvedRoot, contract.filePath).replaceAll(path10.sep, "/"),
-      databasePath: dbPath ? path10.relative(resolvedRoot, dbPath).replaceAll(path10.sep, "/") : "(missing)",
+      contractPath: path11.relative(resolvedRoot, contract.filePath).replaceAll(path11.sep, "/"),
+      databasePath: dbPath ? path11.relative(resolvedRoot, dbPath).replaceAll(path11.sep, "/") : "(missing)",
       executedAt: new Date().toISOString(),
       tables: [],
       qualityChecks: [],
@@ -4304,8 +5600,8 @@ function reconcileOdcsContractAgainstSqlite(projectRoot, contractPath, opts) {
   const report = {
     ok: errors.length === 0,
     contractId: contract.id,
-    contractPath: path10.relative(resolvedRoot, contract.filePath).replaceAll(path10.sep, "/"),
-    databasePath: path10.relative(resolvedRoot, dbPath).replaceAll(path10.sep, "/"),
+    contractPath: path11.relative(resolvedRoot, contract.filePath).replaceAll(path11.sep, "/"),
+    databasePath: path11.relative(resolvedRoot, dbPath).replaceAll(path11.sep, "/"),
     executedAt: new Date().toISOString(),
     tables: tableResults,
     qualityChecks,
@@ -4316,9 +5612,9 @@ function reconcileOdcsContractAgainstSqlite(projectRoot, contractPath, opts) {
   if (opts?.writeAudit !== false) {
     const safeId = contract.id.replace(/[^A-Za-z0-9_-]+/g, "-");
     const relAudit = `.sdd/audit/typed-reconcile-${safeId}.json`;
-    const fullAudit = path10.join(resolvedRoot, relAudit);
-    fs9.mkdirSync(path10.dirname(fullAudit), { recursive: true });
-    fs9.writeFileSync(fullAudit, JSON.stringify(report, null, 2) + `
+    const fullAudit = path11.join(resolvedRoot, relAudit);
+    fs10.mkdirSync(path11.dirname(fullAudit), { recursive: true });
+    fs10.writeFileSync(fullAudit, JSON.stringify(report, null, 2) + `
 `, "utf8");
     report.auditReportPath = relAudit;
   }
@@ -4382,19 +5678,19 @@ var STANDARD_HURL_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS", "POST", "PUT
 function auditHurlDirectorySafety(hurlDirAbs, policy) {
   const hurlFiles = [];
   const collect = (cur) => {
-    const stat = fs10.lstatSync(cur);
+    const stat = fs11.lstatSync(cur);
     if (stat.isSymbolicLink()) {
-      throw new Error(`Symlink '${path11.basename(cur)}' is forbidden inside Hurl directory.`);
+      throw new Error(`Symlink '${path12.basename(cur)}' is forbidden inside Hurl directory.`);
     }
     if (stat.isFile()) {
       if (!cur.endsWith(".hurl")) {
-        throw new Error(`Hurl target '${path11.basename(cur)}' must be a directory or .hurl file.`);
+        throw new Error(`Hurl target '${path12.basename(cur)}' must be a directory or .hurl file.`);
       }
       hurlFiles.push(cur);
       return;
     }
-    for (const e of fs10.readdirSync(cur, { withFileTypes: true })) {
-      const full = path11.join(cur, e.name);
+    for (const e of fs11.readdirSync(cur, { withFileTypes: true })) {
+      const full = path12.join(cur, e.name);
       if (e.isSymbolicLink()) {
         throw new Error(`Symlink '${e.name}' is forbidden inside Hurl directory.`);
       }
@@ -4420,7 +5716,7 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
   const forbiddenOptRe = /^(connect-to|resolve|proxy|unix-socket|output|file-root|netrc-file|cert|key)\s*:/i;
   const fileBodyRe = /^file\s*,\s*([^;]+);/i;
   for (const file of hurlFiles) {
-    const lines = fs10.readFileSync(file, "utf8").split(/\r?\n/);
+    const lines = fs11.readFileSync(file, "utf8").split(/\r?\n/);
     let inFence = false;
     let inSection = false;
     for (const line of lines) {
@@ -4438,14 +5734,14 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
       if (redirectOptRe.test(trimmed)) {
         return {
           ok: false,
-          error: `${path11.basename(file)}: Hurl redirect following ('${redactQaText(trimmed, 80)}') is forbidden (redirects are not hop-validated by Hurl).`
+          error: `${path12.basename(file)}: Hurl redirect following ('${redactQaText(trimmed, 80)}') is forbidden (redirects are not hop-validated by Hurl).`
         };
       }
       const optMatch = trimmed.match(forbiddenOptRe);
       if (optMatch) {
         return {
           ok: false,
-          error: `${path11.basename(file)}: Hurl option '${optMatch[1].toLowerCase()}' is forbidden (can bypass host/network/file confinement).`
+          error: `${path12.basename(file)}: Hurl option '${optMatch[1].toLowerCase()}' is forbidden (can bypass host/network/file confinement).`
         };
       }
       const fileMatch = trimmed.match(fileBodyRe);
@@ -4454,7 +5750,7 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
         if (refPath.includes("..") || refPath.startsWith("/") || refPath.startsWith("~") || /^[A-Za-z]:/.test(refPath)) {
           return {
             ok: false,
-            error: `${path11.basename(file)}: Hurl file body reference '${redactQaText(refPath, 80)}' escapes local scope.`
+            error: `${path12.basename(file)}: Hurl file body reference '${redactQaText(refPath, 80)}' escapes local scope.`
           };
         }
       }
@@ -4470,7 +5766,7 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
         if (!STANDARD_HURL_HTTP_METHODS.has(method)) {
           return {
             ok: false,
-            error: `${path11.basename(file)}: non-standard HTTP method '${method}' is forbidden in Hurl requests.`
+            error: `${path12.basename(file)}: non-standard HTTP method '${method}' is forbidden in Hurl requests.`
           };
         }
         const methodCheck = validateQaHttpMethod(method, {
@@ -4478,12 +5774,12 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
           environment: policy.environment
         });
         if (!methodCheck.ok) {
-          return { ok: false, error: `${path11.basename(file)}: ${methodCheck.error}` };
+          return { ok: false, error: `${path12.basename(file)}: ${methodCheck.error}` };
         }
         if (rawTarget.includes("{{")) {
           return {
             ok: false,
-            error: `${path11.basename(file)}: dynamic Hurl template URL '${redactQaText(rawTarget, 80)}' cannot be statically verified against host allowlist.`
+            error: `${path12.basename(file)}: dynamic Hurl template URL '${redactQaText(rawTarget, 80)}' cannot be statically verified against host allowlist.`
           };
         }
         const urlCheck = validateQaTargetUrl(rawTarget, {
@@ -4491,7 +5787,7 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
           allowNonLocal: policy.allowNonLocal
         });
         if (!urlCheck.ok) {
-          return { ok: false, error: `${path11.basename(file)}: ${urlCheck.error}` };
+          return { ok: false, error: `${path12.basename(file)}: ${urlCheck.error}` };
         }
         continue;
       }
@@ -4500,7 +5796,7 @@ function auditHurlDirectorySafety(hurlDirAbs, policy) {
         if (verbMatch && verbMatch[1] !== "HTTP") {
           return {
             ok: false,
-            error: `${path11.basename(file)}: non-standard or unverifiable Hurl request line ('${verbMatch[1]}') is forbidden.`
+            error: `${path12.basename(file)}: non-standard or unverifiable Hurl request line ('${verbMatch[1]}') is forbidden.`
           };
         }
       }
@@ -4629,17 +5925,17 @@ function validateDsnTargetHost(dsn, policy) {
   return { ok: true, hostname };
 }
 function defaultBinaryProbe(targetRoot) {
-  let realRoot = path11.resolve(targetRoot);
+  let realRoot = path12.resolve(targetRoot);
   try {
-    realRoot = fs10.realpathSync(realRoot);
+    realRoot = fs11.realpathSync(realRoot);
   } catch {}
   return (name) => {
     const found = Bun.which(name);
     if (!found)
       return null;
     try {
-      const realFound = fs10.realpathSync(found);
-      if (realFound === realRoot || realFound.startsWith(realRoot + path11.sep)) {
+      const realFound = fs11.realpathSync(found);
+      if (realFound === realRoot || realFound.startsWith(realRoot + path12.sep)) {
         return null;
       }
     } catch {
@@ -4656,7 +5952,7 @@ function listFilesShallow(dir, predicate, maxDepth = 3) {
       return;
     let entries;
     try {
-      entries = fs10.readdirSync(cur, { withFileTypes: true });
+      entries = fs11.readdirSync(cur, { withFileTypes: true });
     } catch {
       return;
     }
@@ -4667,7 +5963,7 @@ function listFilesShallow(dir, predicate, maxDepth = 3) {
       if (entry.isDirectory()) {
         if (skipDirs.has(entry.name))
           continue;
-        walk(path11.join(cur, entry.name), rel, depth + 1);
+        walk(path12.join(cur, entry.name), rel, depth + 1);
       } else if (entry.isFile() && predicate(rel)) {
         results.push(rel);
       }
@@ -4677,11 +5973,11 @@ function listFilesShallow(dir, predicate, maxDepth = 3) {
   return results.sort();
 }
 function detectQaEnvironment(targetRoot, binaryProbe) {
-  const absRoot = path11.resolve(targetRoot);
+  const absRoot = path12.resolve(targetRoot);
   const probe = binaryProbe ?? defaultBinaryProbe(absRoot);
-  const isSddProject = fs10.existsSync(path11.join(absRoot, ".sdd/config.yaml"));
+  const isSddProject = fs11.existsSync(path12.join(absRoot, ".sdd/config.yaml"));
   const configCandidates = ["qa-target.yaml", "qa-target.yml", "qa-target.json", ".sdd/qa-target.yaml"];
-  const config = configCandidates.find((c) => fs10.existsSync(path11.join(absRoot, c)));
+  const config = configCandidates.find((c) => fs11.existsSync(path12.join(absRoot, c)));
   const requirements = listFilesShallow(absRoot, (rel) => {
     const lower = rel.toLowerCase();
     return lower === "prd.md" || lower === "requirements.md" || lower.startsWith("inputs/requirements") || /^\.sdd\/specs\/[^/]+\/spec\.md$/.test(rel);
@@ -4690,15 +5986,15 @@ function detectQaEnvironment(targetRoot, binaryProbe) {
   const odcs = listFilesShallow(absRoot, (rel) => /\.odcs\.ya?ml$/i.test(rel));
   const sqliteDbs = listFilesShallow(absRoot, (rel) => /\.(sqlite|sqlite3|db)$/i.test(rel));
   const duckdbDbs = listFilesShallow(absRoot, (rel) => /\.duckdb$/i.test(rel));
-  const playwrightConfigs = listFilesShallow(absRoot, (rel) => /^playwright\.config\.[cm]?[jt]s$/i.test(path11.basename(rel)));
-  const hurlDirs = listFilesShallow(absRoot, (rel) => /\.hurl$/i.test(rel)).map((f) => path11.dirname(f));
+  const playwrightConfigs = listFilesShallow(absRoot, (rel) => /^playwright\.config\.[cm]?[jt]s$/i.test(path12.basename(rel)));
+  const hurlDirs = listFilesShallow(absRoot, (rel) => /\.hurl$/i.test(rel)).map((f) => path12.dirname(f));
   const uniqueHurlDirs = [...new Set(hurlDirs)];
   const semanticModels = listFilesShallow(absRoot, (rel) => {
-    const base = path11.basename(rel).toLowerCase();
+    const base = path12.basename(rel).toLowerCase();
     return base === "model.bim" || base.endsWith(".tmdl") || /(^|\/)(semantic[_-]?models?|cortex[_-]?semantic|metrics)\.(ya?ml)$/i.test(rel) || /(^|\/)cubes\/[^/]+\.(ya?ml)$/i.test(rel);
   });
   const aiEvals = listFilesShallow(absRoot, (rel) => {
-    const base = path11.basename(rel).toLowerCase();
+    const base = path12.basename(rel).toLowerCase();
     return base === "promptfoo.yaml" || base === "promptfoo.yml" || /(^|\/)evals\/[^/]+\.jsonl$/i.test(rel);
   });
   const externalNames = [
@@ -4721,7 +6017,7 @@ function detectQaEnvironment(targetRoot, binaryProbe) {
     external[name] = found ? { installed: true, path: found } : { installed: false };
   }
   const surfacesAvailable = [];
-  if (playwrightConfigs.length > 0 || fs10.existsSync(path11.join(absRoot, "index.html")) || fs10.existsSync(path11.join(absRoot, "app/index.html"))) {
+  if (playwrightConfigs.length > 0 || fs11.existsSync(path12.join(absRoot, "index.html")) || fs11.existsSync(path12.join(absRoot, "app/index.html"))) {
     surfacesAvailable.push("ui");
   }
   if (openapi.length > 0 || uniqueHurlDirs.length > 0) {
@@ -4768,21 +6064,21 @@ function detectQaEnvironment(targetRoot, binaryProbe) {
   };
 }
 function loadQaTargetConfig(targetRoot, configPath) {
-  const absRoot = path11.resolve(targetRoot);
-  const candidate = configPath ? path11.resolve(absRoot, configPath) : ["qa-target.yaml", "qa-target.yml", "qa-target.json", ".sdd/qa-target.yaml"].map((c) => path11.join(absRoot, c)).find((p) => fs10.existsSync(p));
+  const absRoot = path12.resolve(targetRoot);
+  const candidate = configPath ? path12.resolve(absRoot, configPath) : ["qa-target.yaml", "qa-target.yml", "qa-target.json", ".sdd/qa-target.yaml"].map((c) => path12.join(absRoot, c)).find((p) => fs11.existsSync(p));
   if (!candidate)
     return {};
-  if (!fs10.existsSync(candidate)) {
+  if (!fs11.existsSync(candidate)) {
     throw new Error(`QA config file not found: '${candidate}'`);
   }
-  const text2 = fs10.readFileSync(candidate, "utf8");
+  const text2 = fs11.readFileSync(candidate, "utf8");
   const parsed = candidate.endsWith(".json") ? JSON.parse(text2) : Bun.YAML.parse(text2);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`Invalid QA config in '${candidate}' (expected object).`);
   }
   return parsed;
 }
-async function executeBoundedHttpRequest(rawUrl, method, state) {
+async function executeBoundedHttpRequest(rawUrl, method, state, opts = {}) {
   const methodCheck = validateQaHttpMethod(method, {
     allowMutations: state.allowMutations,
     environment: state.environment
@@ -4793,10 +6089,10 @@ async function executeBoundedHttpRequest(rawUrl, method, state) {
   let currentUrl = rawUrl;
   for (let hop = 0;hop <= state.maxRedirects; hop++) {
     if (Date.now() - state.startMs > state.maxDurationMs) {
-      return { ok: false, failureClass: "budget_exceeded", error: `QA time budget (${state.maxDurationMs}ms) exceeded.` };
+      return { ok: false, failureClass: "budget_exceeded", budget: "time", error: `QA time budget (${state.maxDurationMs}ms) exceeded.` };
     }
     if (state.requestsUsed >= state.maxRequests) {
-      return { ok: false, failureClass: "budget_exceeded", error: `QA request budget (${state.maxRequests}) exceeded.` };
+      return { ok: false, failureClass: "budget_exceeded", budget: "requests", error: `QA request budget (${state.maxRequests}) exceeded.` };
     }
     const urlCheck = validateQaTargetUrl(currentUrl, {
       allowHosts: state.allowHosts,
@@ -4809,19 +6105,25 @@ async function executeBoundedHttpRequest(rawUrl, method, state) {
     const remainingMs = Math.max(500, Math.min(1e4, state.maxDurationMs - (Date.now() - state.startMs)));
     const controller = new AbortController;
     const timer = setTimeout(() => controller.abort(), remainingMs);
+    const login = opts.login?.origin === urlCheck.url.origin ? opts.login : undefined;
     let res;
     let body = "";
+    let truncated = false;
     try {
       res = await fetch(urlCheck.url.toString(), {
         method: methodCheck.method,
         redirect: "manual",
         signal: controller.signal,
         headers: {
+          ...opts.headers,
           "User-Agent": "sdd-forge-blackbox-qa/1.0",
-          Accept: "application/json, text/html;q=0.9, */*;q=0.5"
-        }
+          Accept: "application/json, text/html;q=0.9, */*;q=0.5",
+          ...opts.json !== undefined ? { "Content-Type": "application/json" } : {},
+          ...login ? { [login.header]: login.value } : {}
+        },
+        ...opts.json !== undefined ? { body: JSON.stringify(opts.json) } : {}
       });
-      if (res.status >= 300 && res.status < 400) {
+      if (opts.followRedirects !== false && res.status >= 300 && res.status < 400) {
         try {
           await res.body?.cancel();
         } catch {}
@@ -4833,6 +6135,7 @@ async function executeBoundedHttpRequest(rawUrl, method, state) {
             finalUrl: urlCheck.url.toString(),
             contentType: res.headers.get("content-type") ?? "",
             body: "",
+            truncated: false,
             headers: Object.fromEntries(res.headers.entries())
           };
         }
@@ -4846,7 +6149,10 @@ async function executeBoundedHttpRequest(rawUrl, method, state) {
         currentUrl = new URL(loc, urlCheck.url).toString();
         continue;
       }
-      body = await readResponseBodyBounded(res, state.maxArtifactBytes);
+      body = await readResponseBodyBounded(res, state.maxArtifactBytes + 1);
+      truncated = Buffer.byteLength(body) > state.maxArtifactBytes;
+      if (login)
+        body = hideLogin(body, login);
     } catch (err) {
       return {
         ok: false,
@@ -4862,70 +6168,36 @@ async function executeBoundedHttpRequest(rawUrl, method, state) {
       finalUrl: urlCheck.url.toString(),
       contentType: res.headers.get("content-type") ?? "",
       body,
+      truncated,
       headers: Object.fromEntries(res.headers.entries())
     };
   }
   return { ok: false, failureClass: "redirect_limit", error: "Redirect chain did not resolve" };
 }
-var MAX_OPENAPI_BYTES = 2 * 1024 * 1024;
-function extractOpenApiGetRoutes(openapiPath, maxBytes = MAX_OPENAPI_BYTES) {
-  if (!fs10.existsSync(openapiPath))
-    return [];
-  const stat = fs10.statSync(openapiPath);
-  if (!stat.isFile() || stat.size > maxBytes) {
-    throw new Error(`OpenAPI spec '${path11.basename(openapiPath)}' exceeds max allowed size (${maxBytes} bytes).`);
-  }
-  const raw = fs10.readFileSync(openapiPath, "utf8");
-  const doc = openapiPath.endsWith(".json") ? JSON.parse(raw) : Bun.YAML.parse(raw);
-  if (!doc || typeof doc !== "object" || !doc.paths || typeof doc.paths !== "object")
-    return [];
-  const routes = [];
-  for (const [routePath, pathItem] of Object.entries(doc.paths)) {
-    if (!pathItem || typeof pathItem !== "object")
-      continue;
-    if (routePath.includes("{") && routePath.includes("}"))
-      continue;
-    if (pathItem.get && typeof pathItem.get === "object") {
-      const op = pathItem.get;
-      const expectedCodes = Object.keys(op.responses ?? {}).map((c) => Number(c)).filter((n) => Number.isInteger(n) && n >= 200 && n < 500);
-      routes.push({
-        name: op.summary ? `OpenAPI GET ${routePath} (${op.summary})` : `OpenAPI GET ${routePath}`,
-        method: "GET",
-        path: routePath,
-        expected_status: expectedCodes.length > 0 ? expectedCodes : [200]
-      });
-    }
-  }
-  return routes;
+function hideLogin(text2, login) {
+  const secrets = [login.value, login.value.replace(/^\S+ /, "")].filter((secret) => secret.length >= 4);
+  return secrets.reduce((clean, secret) => clean.replaceAll(secret, "[REDACTED:login]"), text2);
 }
-async function runWithReproConfirmation(minReproRuns, probe) {
-  const first = await probe();
-  if (first.passed || !first.failure)
-    return null;
-  let totalRuns = 1;
-  let passedCount = 0;
-  let latestFailure = first.failure;
-  for (let i = 1;i < minReproRuns; i++) {
-    const retry = await probe();
-    totalRuns++;
-    if (retry.passed) {
-      passedCount++;
-    } else if (retry.failure) {
-      latestFailure = retry.failure;
-    }
+function readQaLogin(envName, origin, how) {
+  const name = envName.trim().replace(/^\$/, "");
+  if (!/^[A-Z_][A-Z0-9_]*$/.test(name))
+    return { ok: false, error: "--auth-env needs the name of an environment variable, not the login itself." };
+  const secret = process.env[name]?.trim();
+  if (!secret)
+    return { ok: false, error: `The environment variable '${name}' of --auth-env is not set.` };
+  const header = how.header ?? "Authorization";
+  const scheme = how.scheme ?? (how.header === undefined || header.toLowerCase() === "authorization" ? "Bearer" : "");
+  if (!/^[A-Za-z0-9-]+$/.test(header) || !/^[A-Za-z0-9-]*$/.test(scheme) || /[\r\n]/.test(secret)) {
+    return { ok: false, error: "The login cannot be sent as a header. Check surfaces.api.auth and the variable." };
   }
-  return {
-    ...latestFailure,
-    reproRuns: totalRuns,
-    reproPassed: passedCount
-  };
+  const value = scheme.toLowerCase() === "basic" && secret.includes(":") ? Buffer.from(secret).toString("base64") : secret;
+  return { ok: true, login: { header, value: scheme ? `${scheme} ${value}` : value, envName: name, origin } };
 }
-function checkResponseForSensitiveLeaks(body, url) {
-  const secrets = scanContentForSecrets(url, body);
-  if (secrets.length > 0) {
-    return `Detected leaked secret pattern [${secrets[0].rule}] in HTTP response body`;
-  }
-  return null;
+function readSlaPromises(contractFile) {
+  const doc = Bun.YAML.parse(fs11.readFileSync(contractFile, "utf8"));
+  if (!Array.isArray(doc?.slaProperties))
+    return [];
+  return doc.slaProperties.filter((sla) => typeof sla?.property === "string").map((sla) => [sla.property, sla.value, sla.unit].filter((part) => part !== undefined && part !== null).join(" "));
 }
 async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
   const engine = dataCfg.engine ?? "sqlite";
@@ -4938,7 +6210,7 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
       return { ok: false, skipped: { surface: "data", adapter: "sqlite", reason: dbCheck.error } };
     }
     const dbPath = dbCheck.absPath;
-    if (!fs10.existsSync(dbPath)) {
+    if (!fs11.existsSync(dbPath)) {
       return { ok: false, skipped: { surface: "data", adapter: "sqlite", reason: `SQLite DB not found at '${dataCfg.path}'.` } };
     }
     const db = new Database2(dbPath, { readonly: true });
@@ -5085,9 +6357,9 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
     }
     const mcpConfigPath = mcpCheck.absPath;
     let servers = {};
-    if (fs10.existsSync(mcpConfigPath)) {
+    if (fs11.existsSync(mcpConfigPath)) {
       try {
-        const parsed = JSON.parse(fs10.readFileSync(mcpConfigPath, "utf8"));
+        const parsed = JSON.parse(fs11.readFileSync(mcpConfigPath, "utf8"));
         for (const [k, v] of Object.entries(parsed.mcpServers ?? {})) {
           if (v && typeof v.command === "string") {
             servers[k] = {
@@ -5110,7 +6382,7 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
         skipped: {
           surface: "data",
           adapter: "mcp",
-          reason: `MCP server '${serverName}' not found in '${path11.relative(targetRoot, mcpConfigPath) || ".mcp.json"}'.`
+          reason: `MCP server '${serverName}' not found in '${path12.relative(targetRoot, mcpConfigPath) || ".mcp.json"}'.`
         }
       };
     }
@@ -5147,7 +6419,7 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
   };
 }
 async function runBlackBoxQa(options) {
-  const absRoot = path11.resolve(options.targetRoot);
+  const absRoot = path12.resolve(options.targetRoot);
   const probe = options.binaryProbe ?? defaultBinaryProbe(absRoot);
   const detected = detectQaEnvironment(absRoot, probe);
   const fileCfg = options.configOverride ?? loadQaTargetConfig(absRoot, options.configPath);
@@ -5166,7 +6438,7 @@ async function runBlackBoxQa(options) {
   const recordEvidence = recordVideo || recordTrace;
   const minReproRuns = Math.max(1, Math.min(5, fileCfg.min_repro_runs ?? 2));
   const budgets = {
-    maxRequests: Math.max(1, fileCfg.budgets?.max_requests ?? 50),
+    maxRequests: Math.max(1, fileCfg.budgets?.max_requests ?? 200),
     maxDurationMs: Math.max(1000, fileCfg.budgets?.max_duration_ms ?? 60000),
     maxArtifactBytes: Math.max(1024, fileCfg.budgets?.max_artifact_bytes ?? 262144),
     maxRedirects: Math.max(0, fileCfg.budgets?.max_redirects ?? 3)
@@ -5183,9 +6455,11 @@ async function runBlackBoxQa(options) {
     allowMutations,
     environment
   };
-  const rawFindings = [];
-  const surfacesEvaluated = [];
-  const skippedSurfaces = [];
+  const log = new QaCheckLog(minReproRuns);
+  const rawFindings = log.findings;
+  const skippedSurfaces = log.skipped;
+  const configured = [];
+  const request = (url, method, opts) => executeBoundedHttpRequest(url, method, httpState, opts);
   if (fileCfg.allow_mutations && !allowMutations) {
     skippedSurfaces.push({
       surface: "policy",
@@ -5259,7 +6533,7 @@ async function runBlackBoxQa(options) {
   }
   const apiCfg = fileCfg.surfaces?.api;
   if (apiCfg?.base_url) {
-    surfacesEvaluated.push("api");
+    configured.push("api");
     const baseCheck = validateQaTargetUrl(apiCfg.base_url, {
       allowHosts,
       allowNonLocal: Boolean(options.allowNonLocal)
@@ -5301,178 +6575,63 @@ async function runBlackBoxQa(options) {
           openapiFile = oaCheck.absPath;
         }
       }
-      let openApiRoutes = [];
+      let spec;
       if (openapiFile) {
         try {
-          openApiRoutes = extractOpenApiGetRoutes(openapiFile);
+          spec = ApiSpec.read(openapiFile, baseCheck.url);
         } catch (err) {
-          skippedSurfaces.push({
-            surface: "api",
-            adapter: "openapi",
-            reason: err instanceof Error ? err.message : String(err)
-          });
+          const reason = `The API description '${rawOpenApi}' was not used: ${fs11.existsSync(openapiFile) ? err instanceof Error ? err.message : String(err) : "the file does not exist."}`;
+          if (apiCfg.openapi)
+            log.missed("api", "openapi", reason);
+          else
+            log.note("api", "openapi", reason);
           openapiFile = undefined;
         }
       }
-      const explicitRoutes = apiCfg.routes ?? [];
-      const allRoutes = [
-        ...explicitRoutes,
-        ...openApiRoutes.filter((r) => !explicitRoutes.some((e) => e.path === r.path && (e.method ?? "GET") === (r.method ?? "GET")))
-      ];
-      for (const route of allRoutes) {
-        const method = (route.method ?? "GET").toUpperCase();
-        const fullUrl = new URL(route.path, baseCheck.url).toString();
-        const expectedStatuses = Array.isArray(route.expected_status) ? route.expected_status : route.expected_status ? [route.expected_status] : null;
-        const finding = await runWithReproConfirmation(minReproRuns, async () => {
-          const res = await executeBoundedHttpRequest(fullUrl, method, httpState);
-          if (!res.ok) {
-            return {
-              passed: false,
-              failure: {
-                severity: res.failureClass === "safety_policy_violation" ? "high" : "critical",
-                surface: "api",
-                adapter: "bun_http",
-                failureClass: res.failureClass,
-                title: route.name ? `${route.name}: ${res.failureClass}` : `API ${method} ${route.path} failed (${res.failureClass})`,
-                target: fullUrl,
-                expected: "Reachable HTTP response within safety & budget guardrails",
-                actual: res.error,
-                repro: { kind: "http", method, url: fullUrl, summary: `${method} ${sanitizeQaUrl(fullUrl)}` }
-              }
-            };
-          }
-          if (res.status >= 500) {
-            return {
-              passed: false,
-              failure: {
-                severity: "critical",
-                surface: "api",
-                adapter: "bun_http",
-                failureClass: "http_5xx",
-                title: `Server error HTTP ${res.status} on ${method} ${route.path}`,
-                target: fullUrl,
-                expected: expectedStatuses ? `HTTP ${expectedStatuses.join("|")}` : "HTTP < 500",
-                actual: `HTTP ${res.status} (${redactQaText(res.body, 180)})`,
-                repro: { kind: "http", method, url: fullUrl, summary: `curl -i -X ${method} '${sanitizeQaUrl(fullUrl)}'` },
-                evidence: [`status=${res.status}`, `body=${redactQaText(res.body, 220)}`]
-              }
-            };
-          }
-          if (expectedStatuses && !expectedStatuses.includes(res.status)) {
-            return {
-              passed: false,
-              failure: {
-                severity: "high",
-                surface: "api",
-                adapter: "bun_http",
-                failureClass: "status_mismatch",
-                title: `Unexpected HTTP ${res.status} on ${method} ${route.path}`,
-                target: fullUrl,
-                expected: `HTTP ${expectedStatuses.join(" or ")}`,
-                actual: `HTTP ${res.status}`,
-                repro: { kind: "http", method, url: fullUrl, summary: `curl -i -X ${method} '${sanitizeQaUrl(fullUrl)}'` },
-                evidence: [`body=${redactQaText(res.body, 200)}`]
-              }
-            };
-          }
-          const leak = checkResponseForSensitiveLeaks(res.body, fullUrl);
-          if (leak) {
-            return {
-              passed: false,
-              failure: {
-                severity: "critical",
-                surface: "api",
-                adapter: "bun_http",
-                failureClass: "secret_leak",
-                title: `Secret material leaked in API response for ${method} ${route.path}`,
-                target: fullUrl,
-                expected: "Zero raw credentials or API tokens in HTTP response payload",
-                actual: leak,
-                repro: { kind: "http", method, url: fullUrl, summary: `curl -s -X ${method} '${sanitizeQaUrl(fullUrl)}'` },
-                evidence: [`redacted_snippet=${redactQaText(res.body, 200)}`]
-              }
-            };
-          }
-          if (route.expect_json_keys && route.expect_json_keys.length > 0) {
-            try {
-              const parsed = JSON.parse(res.body);
-              const missing = route.expect_json_keys.filter((k) => !(parsed && typeof parsed === "object" && (k in parsed)));
-              if (missing.length > 0) {
-                return {
-                  passed: false,
-                  failure: {
-                    severity: "high",
-                    surface: "api",
-                    adapter: "bun_http",
-                    failureClass: "schema_drift",
-                    title: `Missing JSON keys [${missing.join(", ")}] on ${method} ${route.path}`,
-                    target: fullUrl,
-                    expected: `JSON object containing keys: ${route.expect_json_keys.join(", ")}`,
-                    actual: `Missing keys: ${missing.join(", ")}`,
-                    repro: { kind: "http", method, url: fullUrl, summary: `curl -s '${sanitizeQaUrl(fullUrl)}'` },
-                    evidence: [`body=${redactQaText(res.body, 200)}`]
-                  }
-                };
-              }
-            } catch {
-              return {
-                passed: false,
-                failure: {
-                  severity: "high",
-                  surface: "api",
-                  adapter: "bun_http",
-                  failureClass: "invalid_json",
-                  title: `Invalid JSON body on ${method} ${route.path}`,
-                  target: fullUrl,
-                  expected: "Valid JSON response",
-                  actual: `Non-JSON body (${redactQaText(res.body, 140)})`,
-                  repro: { kind: "http", method, url: fullUrl, summary: `curl -s '${sanitizeQaUrl(fullUrl)}'` }
-                }
-              };
-            }
-          }
-          if (route.forbid_body_patterns && route.forbid_body_patterns.length > 0) {
-            for (const pat of route.forbid_body_patterns) {
-              if (res.body.includes(pat)) {
-                return {
-                  passed: false,
-                  failure: {
-                    severity: "high",
-                    surface: "api",
-                    adapter: "bun_http",
-                    failureClass: "forbidden_content",
-                    title: `Forbidden response pattern matched on ${method} ${route.path}`,
-                    target: fullUrl,
-                    expected: `Response body must not contain '${redactQaText(pat, 60)}'`,
-                    actual: `Matched forbidden substring in response`,
-                    repro: { kind: "http", method, url: fullUrl, summary: `curl -s '${sanitizeQaUrl(fullUrl)}'` },
-                    evidence: [`snippet=${redactQaText(res.body, 180)}`]
-                  }
-                };
-              }
-            }
-          }
-          return { passed: true };
-        });
-        if (finding)
-          rawFindings.push(finding);
+      let login;
+      if (options.authEnv) {
+        const host = baseCheck.url.hostname;
+        const how = apiCfg.auth ?? spec?.operations.find((op) => op.login?.header)?.login ?? {};
+        const read = readQaLogin(options.authEnv, baseCheck.url.origin, how);
+        if (!read.ok)
+          log.missed("api", "login", read.error);
+        else if (!isLoopbackHostname(host) && !options.operatorHosts?.includes(host.toLowerCase())) {
+          log.missed("api", "login", `The login was not sent: '${host}' comes from the config. Name the host yourself with --api-url or --allow-hosts.`);
+        } else
+          login = read.login;
       }
+      await runApiChecks({
+        baseUrl: baseCheck.url,
+        spec,
+        routes: apiCfg.routes ?? [],
+        login,
+        request,
+        log,
+        refuseMethod: (method) => {
+          const check = validateQaHttpMethod(method, { allowMutations, environment });
+          if (check.ok)
+            return;
+          return environment === "production" ? check.error : `${method} changes data. Pass --allow-mutations --env local (or disposable).`;
+        }
+      });
       if (openapiFile && apiCfg.use_schemathesis !== false) {
         const schBin = probe("schemathesis");
         if (!allowExternalRunners) {
           skippedSurfaces.push({
             surface: "api",
             adapter: "schemathesis",
+            ...apiCfg.use_schemathesis ? { required: true } : {},
             reason: "External 'schemathesis' CLI runner requires operator CLI flag --allow-external-runners (built-in Bun OpenAPI route probes still ran)."
           });
         } else if (!schBin) {
           skippedSurfaces.push({
             surface: "api",
             adapter: "schemathesis",
+            ...apiCfg.use_schemathesis ? { required: true } : {},
             reason: "External 'schemathesis' not found on PATH (built-in Bun OpenAPI route probes still ran)."
           });
         } else if (isLoopbackHostname(baseCheck.url.hostname) || options.allowNonLocal) {
-          const finding = await runWithReproConfirmation(minReproRuns, async () => {
+          await log.probe("api", "schemathesis", "schemathesis", async () => {
             const proc = runCommand([schBin, "run", openapiFile, "--url", baseCheck.url.toString(), "--max-examples", "10", "--method", "GET"], {
               cwd: absRoot,
               env: buildMinimalSubprocessEnv(),
@@ -5496,14 +6655,12 @@ async function runBlackBoxQa(options) {
                 repro: {
                   kind: "schemathesis",
                   url: baseCheck.url.toString(),
-                  summary: `schemathesis run '${path11.relative(absRoot, openapiFile)}' --url '${sanitizeQaUrl(baseCheck.url.toString())}' --method GET`
+                  summary: `schemathesis run '${path12.relative(absRoot, openapiFile)}' --url '${sanitizeQaUrl(baseCheck.url.toString())}' --method GET`
                 },
                 evidence: [redactQaText(out, 260)]
               }
             };
           });
-          if (finding)
-            rawFindings.push(finding);
         }
       }
       if (apiCfg.hurl_dir) {
@@ -5527,15 +6684,17 @@ async function runBlackBoxQa(options) {
           skippedSurfaces.push({
             surface: "api",
             adapter: "hurl",
+            required: true,
             reason: "Hurl runner requires operator CLI flag --allow-external-runners AND environment: local|disposable (repo config cannot self-authorize)."
           });
         } else if (!hurlBin) {
           skippedSurfaces.push({
             surface: "api",
             adapter: "hurl",
+            required: true,
             reason: "External 'hurl' not found on PATH; skipped Hurl scenario directory."
           });
-        } else if (fs10.existsSync(hurlConfined.absPath)) {
+        } else if (fs11.existsSync(hurlConfined.absPath)) {
           const hurlSafety = auditHurlDirectorySafety(hurlConfined.absPath, {
             allowHosts,
             allowNonLocal: Boolean(options.allowNonLocal),
@@ -5557,7 +6716,7 @@ async function runBlackBoxQa(options) {
               repro: { kind: "hurl", summary: `Audit Hurl requests in '${apiCfg.hurl_dir}'` }
             });
           } else {
-            const finding = await runWithReproConfirmation(minReproRuns, async () => {
+            await log.probe("api", "hurl", "hurl", async () => {
               const proc = runCommand([hurlBin, "--test", "--max-redirs", "0", hurlConfined.absPath], {
                 cwd: absRoot,
                 env: buildMinimalSubprocessEnv(),
@@ -5583,16 +6742,16 @@ async function runBlackBoxQa(options) {
                 }
               };
             });
-            if (finding)
-              rawFindings.push(finding);
           }
+        } else {
+          log.missed("api", "hurl", `Hurl directory '${apiCfg.hurl_dir}' does not exist.`);
         }
       }
     }
   }
   const uiCfg = fileCfg.surfaces?.ui;
   if (uiCfg?.url) {
-    surfacesEvaluated.push("ui");
+    configured.push("ui");
     const uiBaseCheck = validateQaTargetUrl(uiCfg.url, {
       allowHosts,
       allowNonLocal: Boolean(options.allowNonLocal)
@@ -5612,125 +6771,14 @@ async function runBlackBoxQa(options) {
         repro: { kind: "ui_http", summary: `Target URL blocked: ${uiBaseCheck.error}`, url: uiCfg.url }
       });
     } else {
-      const uiTargets = uiCfg.routes && uiCfg.routes.length > 0 ? uiCfg.routes.map((r) => ({ label: r, url: new URL(r, uiBaseCheck.url).toString() })) : [{ label: uiBaseCheck.url.pathname || "/", url: uiBaseCheck.url.toString() }];
-      for (const { label: r, url: pageUrl } of uiTargets) {
-        const finding = await runWithReproConfirmation(minReproRuns, async () => {
-          const res = await executeBoundedHttpRequest(pageUrl, "GET", httpState);
-          if (!res.ok) {
-            return {
-              passed: false,
-              failure: {
-                severity: "critical",
-                surface: "ui",
-                adapter: "bun_ui_http",
-                failureClass: res.failureClass,
-                title: `UI route '${r}' unreachable (${res.failureClass})`,
-                target: pageUrl,
-                expected: "HTTP 200 HTML page",
-                actual: res.error,
-                repro: { kind: "ui_http", method: "GET", url: pageUrl, summary: `GET ${sanitizeQaUrl(pageUrl)}` }
-              }
-            };
-          }
-          if (res.status >= 400) {
-            return {
-              passed: false,
-              failure: {
-                severity: res.status >= 500 ? "critical" : "high",
-                surface: "ui",
-                adapter: "bun_ui_http",
-                failureClass: "ui_http_error",
-                title: `UI route '${r}' returned HTTP ${res.status}`,
-                target: pageUrl,
-                expected: "HTTP 200",
-                actual: `HTTP ${res.status}`,
-                repro: { kind: "ui_http", method: "GET", url: pageUrl, summary: `GET ${sanitizeQaUrl(pageUrl)}` },
-                evidence: [`body=${redactQaText(res.body, 180)}`]
-              }
-            };
-          }
-          const leak = checkResponseForSensitiveLeaks(res.body, pageUrl);
-          if (leak) {
-            return {
-              passed: false,
-              failure: {
-                severity: "critical",
-                surface: "ui",
-                adapter: "bun_ui_http",
-                failureClass: "secret_leak",
-                title: `Secret material rendered in UI HTML at '${r}'`,
-                target: pageUrl,
-                expected: "Zero raw secrets in rendered HTML",
-                actual: leak,
-                repro: { kind: "ui_http", method: "GET", url: pageUrl, summary: `GET ${sanitizeQaUrl(pageUrl)}` }
-              }
-            };
-          }
-          for (const expectedText of uiCfg.expect_text ?? []) {
-            if (!res.body.includes(expectedText)) {
-              return {
-                passed: false,
-                failure: {
-                  severity: "high",
-                  surface: "ui",
-                  adapter: "bun_ui_http",
-                  failureClass: "ui_missing_content",
-                  title: `UI route '${r}' missing expected text '${redactQaText(expectedText, 50)}'`,
-                  target: pageUrl,
-                  expected: `Rendered page contains '${redactQaText(expectedText, 80)}'`,
-                  actual: "Expected text not found in rendered HTML",
-                  repro: { kind: "ui_http", method: "GET", url: pageUrl, summary: `GET ${sanitizeQaUrl(pageUrl)}` }
-                }
-              };
-            }
-          }
-          for (const forbid of uiCfg.forbid_text ?? []) {
-            if (res.body.includes(forbid)) {
-              return {
-                passed: false,
-                failure: {
-                  severity: "high",
-                  surface: "ui",
-                  adapter: "bun_ui_http",
-                  failureClass: "ui_forbidden_content",
-                  title: `UI route '${r}' contains forbidden error/text '${redactQaText(forbid, 50)}'`,
-                  target: pageUrl,
-                  expected: `Rendered page must not contain '${redactQaText(forbid, 80)}'`,
-                  actual: `Found forbidden text in rendered HTML`,
-                  repro: { kind: "ui_http", method: "GET", url: pageUrl, summary: `GET ${sanitizeQaUrl(pageUrl)}` }
-                }
-              };
-            }
-          }
-          const assetMatches = [...res.body.matchAll(/(?:src|href)=["'](\/[^"'\s?#]+)["']/gi)].slice(0, 6);
-          for (const m of assetMatches) {
-            const assetPath = m[1];
-            if (!/\.(js|css|mjs|svg|png|json)$/i.test(assetPath))
-              continue;
-            const assetUrl = new URL(assetPath, uiBaseCheck.url).toString();
-            const assetRes = await executeBoundedHttpRequest(assetUrl, "HEAD", httpState);
-            if (!assetRes.ok || assetRes.status >= 400) {
-              return {
-                passed: false,
-                failure: {
-                  severity: "high",
-                  surface: "ui",
-                  adapter: "bun_ui_http",
-                  failureClass: "broken_ui_asset",
-                  title: `Broken static UI asset '${assetPath}' referenced from '${r}'`,
-                  target: assetUrl,
-                  expected: "HTTP 200 static asset",
-                  actual: assetRes.ok ? `HTTP ${assetRes.status}` : assetRes.error,
-                  repro: { kind: "ui_http", method: "HEAD", url: assetUrl, summary: `HEAD ${sanitizeQaUrl(assetUrl)}` }
-                }
-              };
-            }
-          }
-          return { passed: true };
-        });
-        if (finding)
-          rawFindings.push(finding);
-      }
+      await runUiChecks({
+        baseUrl: uiBaseCheck.url,
+        routes: uiCfg.routes ?? [],
+        expectText: uiCfg.expect_text ?? [],
+        forbidText: uiCfg.forbid_text ?? [],
+        request,
+        log
+      });
       if (uiCfg.playwright_spec) {
         const usePlaywrightSandbox = options.sandboxMode === "docker" || options.sandboxMode === "podman";
         const pwBin = usePlaywrightSandbox ? "playwright" : probe("playwright");
@@ -5753,23 +6801,25 @@ async function runBlackBoxQa(options) {
           skippedSurfaces.push({
             surface: "ui",
             adapter: "playwright",
+            required: true,
             reason: "External 'playwright' binary not found on PATH/node_modules/.bin (zero-dep UI HTTP/asset checks still ran)."
           });
         } else if (!allowExternalRunners || environment !== "local" && environment !== "disposable") {
           skippedSurfaces.push({
             surface: "ui",
             adapter: "playwright",
+            required: true,
             reason: "Playwright execution runs trusted test code and requires operator CLI flag --allow-external-runners AND environment: local|disposable (repo config cannot self-authorize)."
           });
-        } else if (fs10.existsSync(specConfined.absPath)) {
+        } else if (fs11.existsSync(specConfined.absPath)) {
           let pwRunIdx = 0;
           let latestFailedPendingDir;
-          const finding = await runWithReproConfirmation(minReproRuns, async () => {
+          const passed = await log.probe("ui", "playwright", "playwright", async () => {
             pwRunIdx++;
             let cmd = [pwBin, "test", specConfined.absPath, "--reporter=line"];
             let runPendingDir;
             if (recordEvidence && resolvedReportRootAbs) {
-              runPendingDir = path11.join(resolvedReportRootAbs, "evidence", ".pending", `pw-run-${pwRunIdx}`);
+              runPendingDir = path12.join(resolvedReportRootAbs, "evidence", ".pending", `pw-run-${pwRunIdx}`);
               cmd = preparePlaywrightRecordingInvocation(pwBin, specConfined.absPath, runPendingDir, {
                 recordTrace,
                 recordVideo
@@ -5785,7 +6835,7 @@ async function runBlackBoxQa(options) {
             let proc;
             if (usePlaywrightSandbox) {
               const targetPort = uiBaseCheck.url.port ? Number(uiBaseCheck.url.port) : uiBaseCheck.url.protocol === "https:" ? 443 : 80;
-              const relSpec = path11.relative(absRoot, specConfined.absPath).replaceAll("\\", "/");
+              const relSpec = path12.relative(absRoot, specConfined.absPath).replaceAll("\\", "/");
               const containerSpec = `/work/${relSpec}`;
               const containerCmd = [
                 "npx",
@@ -5798,7 +6848,7 @@ async function runBlackBoxQa(options) {
                 ...runPendingDir ? ["--output=/tmp/pw-out", ...recordTrace || recordVideo ? ["--trace=retain-on-failure"] : []] : []
               ];
               if (runPendingDir)
-                fs10.mkdirSync(runPendingDir, { recursive: true });
+                fs11.mkdirSync(runPendingDir, { recursive: true });
               const hostAlias = options.sandboxMode === "podman" ? "host.containers.internal" : "host.docker.internal";
               const containerBaseUrl = isLoopbackHostname(uiBaseCheck.url.hostname) ? uiBaseCheck.url.toString().replace(uiBaseCheck.url.hostname, hostAlias) : uiBaseCheck.url.toString();
               const sbx = await prepareContainerSandboxInvocation({
@@ -5813,7 +6863,7 @@ async function runBlackBoxQa(options) {
                 allowDomains: options.allowNonLocal ? allowHosts : [],
                 commandArgs: containerCmd,
                 extraEnv: { ...qaBaseEnv, QA_BASE_URL: containerBaseUrl },
-                auditLogPath: resolvedReportRootAbs ? path11.join(resolvedReportRootAbs, "egress.jsonl") : undefined
+                auditLogPath: resolvedReportRootAbs ? path12.join(resolvedReportRootAbs, "egress.jsonl") : undefined
               });
               try {
                 proc = runCommand(sbx.args, {
@@ -5835,13 +6885,13 @@ async function runBlackBoxQa(options) {
               });
             }
             if (proc.exitCode === 0) {
-              if (runPendingDir && fs10.existsSync(runPendingDir)) {
-                fs10.rmSync(runPendingDir, { recursive: true, force: true });
+              if (runPendingDir && fs11.existsSync(runPendingDir)) {
+                fs11.rmSync(runPendingDir, { recursive: true, force: true });
               }
               return { passed: true };
             }
-            if (latestFailedPendingDir && latestFailedPendingDir !== runPendingDir && fs10.existsSync(latestFailedPendingDir)) {
-              fs10.rmSync(latestFailedPendingDir, { recursive: true, force: true });
+            if (latestFailedPendingDir && latestFailedPendingDir !== runPendingDir && fs11.existsSync(latestFailedPendingDir)) {
+              fs11.rmSync(latestFailedPendingDir, { recursive: true, force: true });
             }
             latestFailedPendingDir = runPendingDir;
             const out = new TextDecoder().decode(proc.stdout) + `
@@ -5866,16 +6916,13 @@ async function runBlackBoxQa(options) {
               }
             };
           });
-          if (finding) {
-            if (finding.reproPassed === 0 && latestFailedPendingDir) {
-              playwrightPendingDirAbs = latestFailedPendingDir;
-            } else if (latestFailedPendingDir && fs10.existsSync(latestFailedPendingDir)) {
-              fs10.rmSync(latestFailedPendingDir, { recursive: true, force: true });
-            }
-            rawFindings.push(finding);
-          } else if (latestFailedPendingDir && fs10.existsSync(latestFailedPendingDir)) {
-            fs10.rmSync(latestFailedPendingDir, { recursive: true, force: true });
+          if (!passed && rawFindings.at(-1)?.reproPassed === 0 && latestFailedPendingDir) {
+            playwrightPendingDirAbs = latestFailedPendingDir;
+          } else if (latestFailedPendingDir && fs11.existsSync(latestFailedPendingDir)) {
+            fs11.rmSync(latestFailedPendingDir, { recursive: true, force: true });
           }
+        } else {
+          log.missed("ui", "playwright", `Playwright spec '${uiCfg.playwright_spec}' does not exist.`);
         }
       }
     }
@@ -5884,7 +6931,7 @@ async function runBlackBoxQa(options) {
   let sharedDataAdapter;
   try {
     if (dataCfg && (dataCfg.path || dataCfg.dsn_env || dataCfg.mcp_server || dataCfg.odcs)) {
-      surfacesEvaluated.push("data");
+      configured.push("data");
       const adapterRes = await createReadOnlyDataAdapter(absRoot, dataCfg, probe, {
         allowMcpExec,
         allowMcpEnvVars,
@@ -5894,24 +6941,31 @@ async function runBlackBoxQa(options) {
         allowNonLocal: Boolean(options.allowNonLocal)
       });
       if (!adapterRes.ok) {
-        skippedSurfaces.push(adapterRes.skipped);
+        skippedSurfaces.push({ ...adapterRes.skipped, required: true });
       } else {
         sharedDataAdapter = adapterRes.adapter;
         const adapter = sharedDataAdapter;
-        const skipContract = (reason) => skippedSurfaces.push({ surface: "data", adapter: "odcs_reconciler", reason });
+        const skipContract = (reason) => log.missed("data", "odcs_reconciler", reason);
         if (dataCfg.odcs && (adapter.engine !== "sqlite" || !dataCfg.path)) {
           skipContract(`Contract '${dataCfg.odcs}' was not checked: built-in contract checks need a SQLite file, and the engine is '${adapter.engine}'. Use 'datacontract test' or SQL assertions in 'queries'.`);
         } else if (dataCfg.odcs && dataCfg.path) {
           const odcsCheck = resolveConfinedRepoPath(absRoot, dataCfg.odcs, "surfaces.data.odcs");
           const dbCheck = resolveConfinedRepoPath(absRoot, dataCfg.path, "surfaces.data.path");
-          if (odcsCheck.ok && dbCheck.ok && fs10.existsSync(odcsCheck.absPath)) {
+          if (odcsCheck.ok && dbCheck.ok && fs11.existsSync(odcsCheck.absPath)) {
             const recon = reconcileOdcsContractAgainstSqlite(absRoot, odcsCheck.absPath, {
               dbPath: dbCheck.absPath,
               writeAudit: false
             });
+            log.ran("data", recon.tables.length + recon.qualityChecks.length);
             for (const reason of recon.notEvaluated)
-              skipContract(reason);
+              log.note("data", "odcs_reconciler", reason);
+            const promises = readSlaPromises(odcsCheck.absPath);
+            if (promises.length > 0) {
+              log.note("data", "odcs_reconciler", `The contract promises ${promises.join(", ")}, which was not checked. Add a query for it.`);
+            }
             for (const errMsg of recon.errors) {
+              if (errMsg.startsWith("ODCS quality rule '"))
+                continue;
               rawFindings.push({
                 severity: "critical",
                 surface: "data",
@@ -5934,7 +6988,7 @@ async function runBlackBoxQa(options) {
               if (!qc.ok) {
                 const detailText = qc.detail ?? `observed=${String(qc.observed)}, expected=${qc.expected}`;
                 rawFindings.push({
-                  severity: qc.severity === "error" ? "high" : "medium",
+                  severity: qc.severity === "error" ? "critical" : "medium",
                   surface: "data",
                   adapter: "odcs_reconciler",
                   failureClass: "odcs_quality_violation",
@@ -5974,7 +7028,7 @@ async function runBlackBoxQa(options) {
             });
             continue;
           }
-          const finding = await runWithReproConfirmation(minReproRuns, async () => {
+          await log.probe("data", adapter.engine, q.name, async () => {
             let rows;
             try {
               rows = await adapter.query(sqlCheck.normalized);
@@ -6047,14 +7101,12 @@ async function runBlackBoxQa(options) {
             }
             return { passed: true };
           });
-          if (finding)
-            rawFindings.push(finding);
         }
       }
     }
     const semCfg = fileCfg.surfaces?.semantic;
     if (semCfg && (semCfg.models && semCfg.models.length > 0 || semCfg.metric_checks && semCfg.metric_checks.length > 0)) {
-      surfacesEvaluated.push("semantic");
+      configured.push("semantic");
       const semRes = await runSemanticQaSurface({
         targetRoot: absRoot,
         config: semCfg,
@@ -6072,12 +7124,13 @@ async function runBlackBoxQa(options) {
         validateSql: validateReadOnlySql,
         queryData: sharedDataAdapter ? (sql) => sharedDataAdapter.query(sql) : undefined
       });
+      log.ran("semantic", semRes.checksRun);
       rawFindings.push(...semRes.findings);
       skippedSurfaces.push(...semRes.skipped);
     }
     const aiCfg = fileCfg.surfaces?.ai;
     if (aiCfg && (aiCfg.endpoint_url || aiCfg.import_results_jsonl || aiCfg.promptfoo_config || aiCfg.pytest_suite || aiCfg.cases && aiCfg.cases.length > 0 || aiCfg.cases_jsonl)) {
-      surfacesEvaluated.push("ai");
+      configured.push("ai");
       const aiRes = await runAiQaSurface({
         targetRoot: absRoot,
         environment,
@@ -6095,6 +7148,7 @@ async function runBlackBoxQa(options) {
         queryData: sharedDataAdapter ? (sql) => sharedDataAdapter.query(sql) : undefined
       });
       httpState.requestsUsed += aiRes.requestsUsed;
+      log.ran("ai", aiRes.checksRun);
       rawFindings.push(...aiRes.findings);
       skippedSurfaces.push(...aiRes.skipped);
     }
@@ -6103,12 +7157,14 @@ async function runBlackBoxQa(options) {
       await sharedDataAdapter.close();
     }
   }
+  log.finish(configured, budgets);
   const report = buildQaFindingsLedger({
     targetRoot: absRoot,
     environment,
     minReproRuns,
     requirements,
-    surfacesEvaluated,
+    surfacesEvaluated: configured.filter((surface) => log.counts[surface]),
+    checks: log.counts,
     toolsDetected,
     skippedSurfaces,
     rawFindings,
@@ -6142,53 +7198,53 @@ async function runBlackBoxQa(options) {
         }
       }
       pruneEvidenceDirectory(evidenceRoot);
-    } else if (playwrightPendingDirAbs && fs10.existsSync(playwrightPendingDirAbs)) {
-      fs10.rmSync(playwrightPendingDirAbs, { recursive: true, force: true });
+    } else if (playwrightPendingDirAbs && fs11.existsSync(playwrightPendingDirAbs)) {
+      fs11.rmSync(playwrightPendingDirAbs, { recursive: true, force: true });
     }
-    const pendingRoot = path11.join(resolvedReportRootAbs, "evidence", ".pending");
-    if (fs10.existsSync(pendingRoot)) {
-      fs10.rmSync(pendingRoot, { recursive: true, force: true });
+    const pendingRoot = path12.join(resolvedReportRootAbs, "evidence", ".pending");
+    if (fs11.existsSync(pendingRoot)) {
+      fs11.rmSync(pendingRoot, { recursive: true, force: true });
     }
   }
   let jsonPath;
   let mdPath;
   if (options.writeReports !== false) {
     const reportRootAbs = resolvedReportRootAbs;
-    const reportRootRel = path11.relative(absRoot, reportRootAbs) || ".";
+    const reportRootRel = path12.relative(absRoot, reportRootAbs) || ".";
     const confineToReportRoot = (candidate, label) => {
       const repoCheck = resolveConfinedRepoPath(absRoot, candidate, label);
       if (!repoCheck.ok) {
         throw new Error(repoCheck.error);
       }
-      if (repoCheck.absPath !== reportRootAbs && !repoCheck.absPath.startsWith(reportRootAbs + path11.sep)) {
+      if (repoCheck.absPath !== reportRootAbs && !repoCheck.absPath.startsWith(reportRootAbs + path12.sep)) {
         throw new Error(`Refused ${label} '${redactQaText(candidate, 100)}': config output path must stay inside report directory '${reportRootRel}' (cannot overwrite repository source/config files).`);
       }
       return repoCheck.absPath;
     };
     const effectiveOutDir = !options.outDir && fileCfg.output?.dir ? confineToReportRoot(fileCfg.output.dir, "output.dir") : reportRootAbs;
-    jsonPath = fileCfg.output?.json_path ? confineToReportRoot(fileCfg.output.json_path, "output.json_path") : confineToReportRoot(path11.join(effectiveOutDir, "qa-findings.json"), "output.json_path");
-    mdPath = fileCfg.output?.md_path ? confineToReportRoot(fileCfg.output.md_path, "output.md_path") : confineToReportRoot(path11.join(effectiveOutDir, "qa-findings.md"), "output.md_path");
-    fs10.mkdirSync(reportRootAbs, { recursive: true });
-    fs10.mkdirSync(path11.dirname(jsonPath), { recursive: true });
-    fs10.mkdirSync(path11.dirname(mdPath), { recursive: true });
-    const reportRootReal = fs10.realpathSync(reportRootAbs);
+    jsonPath = fileCfg.output?.json_path ? confineToReportRoot(fileCfg.output.json_path, "output.json_path") : confineToReportRoot(path12.join(effectiveOutDir, "qa-findings.json"), "output.json_path");
+    mdPath = fileCfg.output?.md_path ? confineToReportRoot(fileCfg.output.md_path, "output.md_path") : confineToReportRoot(path12.join(effectiveOutDir, "qa-findings.md"), "output.md_path");
+    fs11.mkdirSync(reportRootAbs, { recursive: true });
+    fs11.mkdirSync(path12.dirname(jsonPath), { recursive: true });
+    fs11.mkdirSync(path12.dirname(mdPath), { recursive: true });
+    const reportRootReal = fs11.realpathSync(reportRootAbs);
     for (const targetFile of [jsonPath, mdPath]) {
-      const parentReal = fs10.realpathSync(path11.dirname(targetFile));
-      if (parentReal !== reportRootReal && !parentReal.startsWith(reportRootReal + path11.sep)) {
+      const parentReal = fs11.realpathSync(path12.dirname(targetFile));
+      if (parentReal !== reportRootReal && !parentReal.startsWith(reportRootReal + path12.sep)) {
         throw new Error(`Refused report write: parent directory resolves outside report directory '${reportRootRel}'.`);
       }
       try {
-        if (fs10.lstatSync(targetFile).isSymbolicLink()) {
-          throw new Error(`Refused report write: target '${path11.basename(targetFile)}' is a symlink.`);
+        if (fs11.lstatSync(targetFile).isSymbolicLink()) {
+          throw new Error(`Refused report write: target '${path12.basename(targetFile)}' is a symlink.`);
         }
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("Refused report write:"))
           throw err;
       }
     }
-    fs10.writeFileSync(jsonPath, JSON.stringify(report, null, 2) + `
+    fs11.writeFileSync(jsonPath, JSON.stringify(report, null, 2) + `
 `, "utf8");
-    fs10.writeFileSync(mdPath, renderQaFindingsMarkdown(report) + `
+    fs11.writeFileSync(mdPath, renderQaFindingsMarkdown(report) + `
 `, "utf8");
   }
   return { report, jsonPath, mdPath };
@@ -6275,7 +7331,7 @@ function parseQaArgs(argv) {
   return { positionals, flags, errors };
 }
 async function runQaCli(argv, opts = {}) {
-  const rawCwd = opts.cwd ? path12.resolve(opts.cwd) : process.cwd();
+  const rawCwd = opts.cwd ? path13.resolve(opts.cwd) : process.cwd();
   const programLabel = opts.programLabel ?? "bun scripts/qa.js";
   const { positionals, flags, errors: parseErrors } = parseQaArgs(argv);
   if (parseErrors.length > 0) {
@@ -6285,13 +7341,13 @@ async function runQaCli(argv, opts = {}) {
   }
   const qaAction = positionals[0] ?? "detect";
   const rootFlag = typeof flags.root === "string" ? flags.root : undefined;
-  const qaRoot = rootFlag ? path12.resolve(rawCwd, rootFlag) : rawCwd;
+  const qaRoot = rootFlag ? path13.resolve(rawCwd, rootFlag) : rawCwd;
   if (flags.help === true || qaAction === "help" || qaAction === "-h") {
-    console.log(`Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--record-video --env <local|disposable>] [--record-trace --env <local|disposable>] [--sandbox <host|docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <img@sha256:...>] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`);
+    console.log(`Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--auth-env <ENV>] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--record-video --env <local|disposable>] [--record-trace --env <local|disposable>] [--sandbox <host|docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <img@sha256:...>] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`);
     return 0;
   }
   if (qaAction === "self-test") {
-    const tmpDir = fs11.mkdtempSync(path12.join(os3.tmpdir(), "black-box-qa-selftest-"));
+    const tmpDir = fs12.mkdtempSync(path13.join(os3.tmpdir(), "black-box-qa-selftest-"));
     let srv = null;
     const checks = [];
     const record = (name, ok, detail) => checks.push({ name, ok, detail });
@@ -6300,11 +7356,11 @@ async function runQaCli(argv, opts = {}) {
       record("guardrail:readonly-sql", validateReadOnlySql("SELECT 1").ok && !validateReadOnlySql("DELETE FROM orders").ok);
       record("guardrail:strict-booleans", parseStrictBooleanFlag("allow-mutations", "false").ok && parseStrictBooleanFlag("allow-mutations", "false").value === false && !parseStrictBooleanFlag("allow-mutations", "maybe").ok);
       record("guardrail:path-confinement", !resolveConfinedRepoPath(tmpDir, "../escape.json", "output.json_path").ok);
-      const dbPath = path12.join(tmpDir, "demo.sqlite");
+      const dbPath = path13.join(tmpDir, "demo.sqlite");
       const db = new Database3(dbPath);
       db.exec(`CREATE TABLE mart_orders (order_id TEXT, amount REAL); INSERT INTO mart_orders VALUES ('O-1', -10.0);`);
       db.close();
-      fs11.writeFileSync(path12.join(tmpDir, "semantic.yaml"), `table: mart_orders
+      fs12.writeFileSync(path13.join(tmpDir, "semantic.yaml"), `table: mart_orders
 metrics:
   - name: net_rev
     expression: "SUM(amount)"
@@ -6313,7 +7369,7 @@ dimensions:
     table: mart_orders
     column: no_such_col
 `, "utf8");
-      fs11.writeFileSync(path12.join(tmpDir, "ai-captured.jsonl"), [
+      fs12.writeFileSync(path13.join(tmpDir, "ai-captured.jsonl"), [
         JSON.stringify({ id: "a1", response: { answer: "Revenue is 100", citations: ["mart_orders"] } }),
         JSON.stringify({ id: "a2", response: { answer: "No citation here" } })
       ].join(`
@@ -6381,10 +7437,10 @@ dimensions:
       const r = qaRes.report;
       record("surfaces:all-5-evaluated", ["api", "ui", "data", "semantic", "ai"].every((s) => r.surfacesEvaluated.includes(s)));
       record("repro:verified-and-flaky-separated", r.findings.some((f) => f.target.includes("/broken") && f.status === "verified") && r.findings.some((f) => f.target.includes("/flaky") && f.status === "flaky"));
-      const rawJson = qaRes.jsonPath ? fs11.readFileSync(qaRes.jsonPath, "utf8") : "";
+      const rawJson = qaRes.jsonPath ? fs12.readFileSync(qaRes.jsonPath, "utf8") : "";
       record("redaction:secrets-and-pii-scrubbed", Boolean(rawJson) && !rawJson.includes(syntheticToken) && !rawJson.includes("ops@example-corp.com") && rawJson.includes("[REDACTED:"));
-      const siblingMcp = opts.mcpScriptPath ?? path12.resolve(import.meta.dir, "qa-findings-mcp.js");
-      if (qaRes.jsonPath && fs11.existsSync(siblingMcp)) {
+      const siblingMcp = opts.mcpScriptPath ?? path13.resolve(import.meta.dir, "qa-findings-mcp.js");
+      if (qaRes.jsonPath && fs12.existsSync(siblingMcp)) {
         const spec = { command: process.execPath, args: [siblingMcp, "--report", qaRes.jsonPath], cwd: tmpDir };
         const tools = listMcpToolsSync(spec);
         const listCall = callMcpToolSync(spec, "qa_list_findings", { status: "verified" });
@@ -6404,7 +7460,7 @@ dimensions:
     } finally {
       if (srv)
         srv.stop(true);
-      fs11.rmSync(tmpDir, { recursive: true, force: true });
+      fs12.rmSync(tmpDir, { recursive: true, force: true });
     }
   }
   if (qaAction === "detect") {
@@ -6430,10 +7486,10 @@ dimensions:
     return 0;
   }
   if (qaAction === "mcp") {
-    const reportPath = typeof flags.report === "string" ? path12.resolve(qaRoot, flags.report) : fs11.existsSync(path12.join(qaRoot, ".sdd/audit/qa/qa-findings.json")) ? path12.join(qaRoot, ".sdd/audit/qa/qa-findings.json") : path12.join(qaRoot, ".qa-reports/qa-findings.json");
-    const defaultSiblingMcp = path12.resolve(import.meta.dir, "qa-findings-mcp.js");
+    const reportPath = typeof flags.report === "string" ? path13.resolve(qaRoot, flags.report) : fs12.existsSync(path13.join(qaRoot, ".sdd/audit/qa/qa-findings.json")) ? path13.join(qaRoot, ".sdd/audit/qa/qa-findings.json") : path13.join(qaRoot, ".qa-reports/qa-findings.json");
+    const defaultSiblingMcp = path13.resolve(import.meta.dir, "qa-findings-mcp.js");
     const mcpScript = opts.mcpScriptPath ?? defaultSiblingMcp;
-    if (!fs11.existsSync(mcpScript)) {
+    if (!fs12.existsSync(mcpScript)) {
       console.error(`QA findings MCP script not found at '${mcpScript}'.`);
       return 1;
     }
@@ -6520,6 +7576,17 @@ dimensions:
       console.error(`Invalid --sandbox-runtime '${rawRuntime}' (expected runc|runsc).`);
       return 1;
     }
+    if (flags["auth-env"] !== undefined) {
+      const read = readQaLogin(String(flags["auth-env"]), "", {});
+      if (!read.ok) {
+        console.error(read.error);
+        return 1;
+      }
+    }
+    const operatorHosts = [
+      ...typeof flags["api-url"] === "string" && URL.canParse(flags["api-url"]) ? [new URL(flags["api-url"]).hostname] : [],
+      ...typeof flags["allow-hosts"] === "string" ? flags["allow-hosts"].split(",") : []
+    ].map((host) => host.trim().toLowerCase());
     const res = await runBlackBoxQa({
       targetRoot: qaRoot,
       configOverride: mergedCfg,
@@ -6535,6 +7602,8 @@ dimensions:
       sandboxRuntime: rawRuntime,
       sandboxImage: typeof flags["sandbox-image"] === "string" ? flags["sandbox-image"] : undefined,
       dsnEnv: cliDsnEnv,
+      authEnv: typeof flags["auth-env"] === "string" ? flags["auth-env"] : undefined,
+      operatorHosts,
       explicitEnvironment: cliEnv,
       outDir: typeof flags.out === "string" ? flags.out : undefined
     });
@@ -6542,26 +7611,24 @@ dimensions:
       console.log(JSON.stringify(res.report, null, 2));
     } else {
       console.log(`Black-Box QA Complete (target=${res.report.targetRoot}, env=${res.report.environment}, surfaces=[${res.report.surfacesEvaluated.join(", ") || "none"}])`);
+      console.log(`  Checks   : ${describeQaChecks(res.report)}`);
       console.log(`  Findings : ${res.report.summary.verified} verified (${res.report.summary.blockingCount} critical/high blocking), ${res.report.summary.flaky} flaky, ${res.report.summary.total} unique`);
       if (res.jsonPath)
         console.log(`  JSON     : ${res.jsonPath}`);
       if (res.mdPath)
         console.log(`  Markdown : ${res.mdPath}`);
-      if (res.report.skippedSurfaces.length > 0) {
-        for (const s of res.report.skippedSurfaces) {
-          console.log(`  Skipped  : [${s.surface}${s.adapter ? `/${s.adapter}` : ""}] ${s.reason}`);
-        }
+      const untested = untestedQaChecks(res.report);
+      for (const s of [...untested, ...res.report.skippedSurfaces.filter((s2) => !s2.required)]) {
+        console.log(`  ${s.required ? "UNTESTED " : "Skipped  "}: [${s.surface}${s.adapter ? `/${s.adapter}` : ""}] ${s.reason}`);
       }
       for (const f of res.report.findings) {
         console.log(`  - [${f.id}] ${f.severity.toUpperCase()} (${f.status}) [${f.surface}/${f.adapter}] ${f.title}`);
       }
     }
-    if (flags.strict === true && res.report.summary.blockingCount > 0) {
-      return 1;
-    }
-    return 0;
+    return flags.strict === true ? qaStrictExitCode(res.report) : 0;
   }
-  console.error(`Usage: ${programLabel} <detect|run|mcp> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--out <dir>] [--report <file>] [--allow-non-local] [--strict] [--json]`);
+  console.error(`Usage: ${programLabel} <detect|run|mcp> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--out <dir>] [--report <file>] [--auth-env <ENV>] [--allow-non-local] [--strict] [--json]
+--strict exits with 1 for critical or high bugs, and with 2 when something the config asks for was not tested.`);
   return 1;
 }
 if (import.meta.main) {

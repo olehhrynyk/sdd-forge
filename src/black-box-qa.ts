@@ -10,6 +10,10 @@ import {
   type SandboxRuntimeMode,
 } from "./sandbox/runner.ts";
 import { runAiQaSurface, type QaAiConfig } from "./qa-ai.ts";
+import { runApiChecks, type QaApiRouteCheck } from "./qa-api.ts";
+import { ApiSpec, MAX_OPENAPI_BYTES } from "./qa-openapi.ts";
+import { QaCheckLog, type QaHttpError, type QaHttpResponse, type QaLogin, type QaRequest, type QaRequestOptions } from "./qa-probe.ts";
+import { runUiChecks, type QaUiPageCheck } from "./qa-ui.ts";
 import {
   createEvidenceQuotaState,
   ensureSelfGitignoredEvidenceDir,
@@ -28,7 +32,6 @@ import {
   resolveConfinedRepoPath,
   sanitizeQaUrl,
   type QaEnvironment,
-  type QaFindingInput,
   type QaFindingsReport,
   type QaSeverity,
   type QaSkippedSurface,
@@ -36,17 +39,9 @@ import {
 } from "./qa-findings.ts";
 export { resolveConfinedRepoPath };
 import { runSemanticQaSurface, type QaSemanticConfig } from "./qa-semantic.ts";
-import { scanContentForSecrets } from "./secret-scanner.ts";
 import { reconcileOdcsContractAgainstSqlite } from "./typed-reconciler.ts";
 
-export interface QaApiRouteCheck {
-  name?: string;
-  method?: "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH" | "DELETE";
-  path: string;
-  expected_status?: number | number[];
-  expect_json_keys?: string[];
-  forbid_body_patterns?: string[];
-}
+export type { QaApiRouteCheck };
 
 export interface QaDataQueryCheck {
   name: string;
@@ -79,8 +74,9 @@ export interface QaTargetConfig {
   surfaces?: {
     ui?: {
       url?: string;
-      routes?: string[];
+      routes?: Array<string | QaUiPageCheck>;
       playwright_spec?: string;
+      /** Each text has to be on at least one of the routes. */
       expect_text?: string[];
       forbid_text?: string[];
     };
@@ -89,6 +85,8 @@ export interface QaTargetConfig {
       openapi?: string;
       hurl_dir?: string;
       use_schemathesis?: boolean;
+      /** How to send the login of `--auth-env`, when the API description does not say it. Never the login itself. */
+      auth?: { header?: string; scheme?: string };
       routes?: QaApiRouteCheck[];
     };
     data?: {
@@ -162,6 +160,10 @@ export interface QaRunOptions {
   sandboxImage?: string;
   /** Operator-only CLI `--dsn-env <VAR>` authorization for Postgres/MySQL connections (repo config cannot self-select ambient DB env vars). */
   dsnEnv?: string;
+  /** Operator-only CLI `--auth-env <VAR>`: the variable with the login for the API (repo config cannot choose it). */
+  authEnv?: string;
+  /** Hosts the operator named on the command line. A login leaves this machine only for one of them. */
+  operatorHosts?: string[];
   /** Operator-supplied `--env` value (required alongside `allowMutations`). */
   explicitEnvironment?: QaEnvironment;
   outDir?: string;
@@ -763,21 +765,6 @@ interface HttpBudgetState {
   environment: QaEnvironment;
 }
 
-interface BoundedFetchResponse {
-  ok: true;
-  status: number;
-  finalUrl: string;
-  contentType: string;
-  body: string;
-  headers: Record<string, string>;
-}
-
-interface BoundedFetchError {
-  ok: false;
-  failureClass: string;
-  error: string;
-}
-
 /**
  * Executes a single bounded HTTP request with redirect-hop SSRF revalidation,
  * request/time/body-size budget enforcement, and method guardrails.
@@ -786,7 +773,8 @@ async function executeBoundedHttpRequest(
   rawUrl: string,
   method: string,
   state: HttpBudgetState,
-): Promise<BoundedFetchResponse | BoundedFetchError> {
+  opts: QaRequestOptions = {},
+): Promise<QaHttpResponse | QaHttpError> {
   const methodCheck = validateQaHttpMethod(method, {
     allowMutations: state.allowMutations,
     environment: state.environment,
@@ -798,10 +786,10 @@ async function executeBoundedHttpRequest(
   let currentUrl = rawUrl;
   for (let hop = 0; hop <= state.maxRedirects; hop++) {
     if (Date.now() - state.startMs > state.maxDurationMs) {
-      return { ok: false, failureClass: "budget_exceeded", error: `QA time budget (${state.maxDurationMs}ms) exceeded.` };
+      return { ok: false, failureClass: "budget_exceeded", budget: "time", error: `QA time budget (${state.maxDurationMs}ms) exceeded.` };
     }
     if (state.requestsUsed >= state.maxRequests) {
-      return { ok: false, failureClass: "budget_exceeded", error: `QA request budget (${state.maxRequests}) exceeded.` };
+      return { ok: false, failureClass: "budget_exceeded", budget: "requests", error: `QA request budget (${state.maxRequests}) exceeded.` };
     }
 
     const urlCheck = validateQaTargetUrl(currentUrl, {
@@ -816,20 +804,26 @@ async function executeBoundedHttpRequest(
     const remainingMs = Math.max(500, Math.min(10_000, state.maxDurationMs - (Date.now() - state.startMs)));
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), remainingMs);
+    const login = opts.login?.origin === urlCheck.url.origin ? opts.login : undefined;
     let res: Response;
     let body = "";
+    let truncated = false;
     try {
       res = await fetch(urlCheck.url.toString(), {
         method: methodCheck.method,
         redirect: "manual",
         signal: controller.signal,
         headers: {
+          ...opts.headers,
           "User-Agent": "sdd-forge-blackbox-qa/1.0",
           Accept: "application/json, text/html;q=0.9, */*;q=0.5",
+          ...(opts.json !== undefined ? { "Content-Type": "application/json" } : {}),
+          ...(login ? { [login.header]: login.value } : {}),
         },
+        ...(opts.json !== undefined ? { body: JSON.stringify(opts.json) } : {}),
       });
 
-      if (res.status >= 300 && res.status < 400) {
+      if (opts.followRedirects !== false && res.status >= 300 && res.status < 400) {
         try {
           await res.body?.cancel();
         } catch {
@@ -843,6 +837,7 @@ async function executeBoundedHttpRequest(
             finalUrl: urlCheck.url.toString(),
             contentType: res.headers.get("content-type") ?? "",
             body: "",
+            truncated: false,
             headers: Object.fromEntries(res.headers.entries()),
           };
         }
@@ -858,7 +853,10 @@ async function executeBoundedHttpRequest(
       }
 
       // Keep AbortController timeout active throughout streaming body read + cap bytes immediately
-      body = await readResponseBodyBounded(res, state.maxArtifactBytes);
+      // One byte more than allowed tells a long body from one that just fits
+      body = await readResponseBodyBounded(res, state.maxArtifactBytes + 1);
+      truncated = Buffer.byteLength(body) > state.maxArtifactBytes;
+      if (login) body = hideLogin(body, login);
     } catch (err) {
       return {
         ok: false,
@@ -875,6 +873,7 @@ async function executeBoundedHttpRequest(
       finalUrl: urlCheck.url.toString(),
       contentType: res.headers.get("content-type") ?? "",
       body,
+      truncated,
       headers: Object.fromEntries(res.headers.entries()),
     };
   }
@@ -882,87 +881,47 @@ async function executeBoundedHttpRequest(
   return { ok: false, failureClass: "redirect_limit", error: "Redirect chain did not resolve" };
 }
 
-const MAX_OPENAPI_BYTES = 2 * 1024 * 1024;
+/** Some APIs repeat the login in their answer. It may not reach the report. */
+function hideLogin(text: string, login: QaLogin): string {
+  const secrets = [login.value, login.value.replace(/^\S+ /, "")].filter((secret) => secret.length >= 4);
+  return secrets.reduce((clean, secret) => clean.replaceAll(secret, "[REDACTED:login]"), text);
+}
 
-/**
- * Extracts safe read-only GET routes from an OpenAPI 3.x JSON or YAML document (size-bounded).
- */
+/** Reads the login for the API from the variable the operator named, and prepares the header that carries it. */
+export function readQaLogin(
+  envName: string,
+  origin: string,
+  how: { header?: string; scheme?: string },
+): { ok: true; login: QaLogin } | { ok: false; error: string } {
+  const name = envName.trim().replace(/^\$/, "");
+  if (!/^[A-Z_][A-Z0-9_]*$/.test(name)) return { ok: false, error: "--auth-env needs the name of an environment variable, not the login itself." };
+  const secret = process.env[name]?.trim();
+  if (!secret) return { ok: false, error: `The environment variable '${name}' of --auth-env is not set.` };
+  const header = how.header ?? "Authorization";
+  const scheme = how.scheme ?? (how.header === undefined || header.toLowerCase() === "authorization" ? "Bearer" : "");
+  if (!/^[A-Za-z0-9-]+$/.test(header) || !/^[A-Za-z0-9-]*$/.test(scheme) || /[\r\n]/.test(secret)) {
+    return { ok: false, error: "The login cannot be sent as a header. Check surfaces.api.auth and the variable." };
+  }
+  // `user:password` is what a person has; Basic wants it encoded.
+  const value = scheme.toLowerCase() === "basic" && secret.includes(":") ? Buffer.from(secret).toString("base64") : secret;
+  return { ok: true, login: { header, value: scheme ? `${scheme} ${value}` : value, envName: name, origin } };
+}
+
+/** The GET routes in an OpenAPI file that need no parameters. */
 export function extractOpenApiGetRoutes(openapiPath: string, maxBytes = MAX_OPENAPI_BYTES): QaApiRouteCheck[] {
   if (!fs.existsSync(openapiPath)) return [];
-  const stat = fs.statSync(openapiPath);
-  if (!stat.isFile() || stat.size > maxBytes) {
-    throw new Error(`OpenAPI spec '${path.basename(openapiPath)}' exceeds max allowed size (${maxBytes} bytes).`);
-  }
-  const raw = fs.readFileSync(openapiPath, "utf8");
-  const doc = openapiPath.endsWith(".json") ? JSON.parse(raw) : Bun.YAML.parse(raw);
-  if (!doc || typeof doc !== "object" || !doc.paths || typeof doc.paths !== "object") return [];
-
-  const routes: QaApiRouteCheck[] = [];
-  for (const [routePath, pathItem] of Object.entries(doc.paths as Record<string, Record<string, unknown>>)) {
-    if (!pathItem || typeof pathItem !== "object") continue;
-    // Skip paths with unresolved template variables unless simple static paths
-    if (routePath.includes("{") && routePath.includes("}")) continue;
-    if (pathItem.get && typeof pathItem.get === "object") {
-      const op = pathItem.get as { summary?: string; responses?: Record<string, unknown> };
-      const expectedCodes = Object.keys(op.responses ?? {})
-        .map((c) => Number(c))
-        .filter((n) => Number.isInteger(n) && n >= 200 && n < 500);
-      routes.push({
-        name: op.summary ? `OpenAPI GET ${routePath} (${op.summary})` : `OpenAPI GET ${routePath}`,
-        method: "GET",
-        path: routePath,
-        expected_status: expectedCodes.length > 0 ? expectedCodes : [200],
-      });
-    }
-  }
-  return routes;
+  return ApiSpec.read(openapiPath, undefined, maxBytes)
+    .operations.filter((op) => op.method === "GET" && !op.path.includes("{"))
+    .map((op) => ({ method: "GET", path: op.path }));
 }
 
-interface ProbeOutcome {
-  passed: boolean;
-  failure?: Omit<QaFindingInput, "reproRuns" | "reproPassed">;
-}
-
-/**
- * Anti-"bug slop" 2/2 deterministic repro verifier:
- * A passing check costs 1 run. A failing check is re-executed up to `minReproRuns` times;
- * only consistent failures (`reproPassed === 0`) become `verified`, while intermittent
- * failures (`reproPassed > 0`) are quarantined as non-blocking `flaky`.
- */
-async function runWithReproConfirmation(
-  minReproRuns: number,
-  probe: () => Promise<ProbeOutcome>,
-): Promise<QaFindingInput | null> {
-  const first = await probe();
-  if (first.passed || !first.failure) return null;
-
-  let totalRuns = 1;
-  let passedCount = 0;
-  let latestFailure = first.failure;
-
-  for (let i = 1; i < minReproRuns; i++) {
-    const retry = await probe();
-    totalRuns++;
-    if (retry.passed) {
-      passedCount++;
-    } else if (retry.failure) {
-      latestFailure = retry.failure;
-    }
-  }
-
-  return {
-    ...latestFailure,
-    reproRuns: totalRuns,
-    reproPassed: passedCount,
-  };
-}
-
-function checkResponseForSensitiveLeaks(body: string, url: string): string | null {
-  const secrets = scanContentForSecrets(url, body);
-  if (secrets.length > 0) {
-    return `Detected leaked secret pattern [${secrets[0].rule}] in HTTP response body`;
-  }
-  return null;
+/** What a contract promises about its service, such as how fresh the data is. */
+function readSlaPromises(contractFile: string): string[] {
+  const doc = Bun.YAML.parse(fs.readFileSync(contractFile, "utf8")) as { slaProperties?: unknown } | null;
+  if (!Array.isArray(doc?.slaProperties)) return [];
+  return doc.slaProperties
+    .filter((sla): sla is { property: string; value?: unknown; unit?: unknown } => typeof sla?.property === "string")
+    .map((sla) => [sla.property, sla.value, sla.unit].filter((part) => part !== undefined && part !== null).join(" "));
 }
 
 // ============================================================================
@@ -1246,7 +1205,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
   const recordEvidence = recordVideo || recordTrace;
   const minReproRuns = Math.max(1, Math.min(5, fileCfg.min_repro_runs ?? 2));
   const budgets = {
-    maxRequests: Math.max(1, fileCfg.budgets?.max_requests ?? 50),
+    maxRequests: Math.max(1, fileCfg.budgets?.max_requests ?? 200),
     maxDurationMs: Math.max(1_000, fileCfg.budgets?.max_duration_ms ?? 60_000),
     maxArtifactBytes: Math.max(1024, fileCfg.budgets?.max_artifact_bytes ?? 262_144),
     maxRedirects: Math.max(0, fileCfg.budgets?.max_redirects ?? 3),
@@ -1265,9 +1224,11 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
     environment,
   };
 
-  const rawFindings: QaFindingInput[] = [];
-  const surfacesEvaluated: QaSurface[] = [];
-  const skippedSurfaces: QaSkippedSurface[] = [];
+  const log = new QaCheckLog(minReproRuns);
+  const rawFindings = log.findings;
+  const skippedSurfaces = log.skipped;
+  const configured: QaSurface[] = [];
+  const request: QaRequest = (url, method, opts) => executeBoundedHttpRequest(url, method, httpState, opts);
 
   // Record explicit fail-closed notices if untrusted repo config attempted to self-authorize privileged opt-ins
   if (fileCfg.allow_mutations && !allowMutations) {
@@ -1365,7 +1326,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
   // --------------------------------------------------------------------------
   const apiCfg = fileCfg.surfaces?.api;
   if (apiCfg?.base_url) {
-    surfacesEvaluated.push("api");
+    configured.push("api");
     const baseCheck = validateQaTargetUrl(apiCfg.base_url, {
       allowHosts,
       allowNonLocal: Boolean(options.allowNonLocal),
@@ -1407,174 +1368,42 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
           openapiFile = oaCheck.absPath;
         }
       }
-      let openApiRoutes: QaApiRouteCheck[] = [];
+      let spec: ApiSpec | undefined;
       if (openapiFile) {
         try {
-          openApiRoutes = extractOpenApiGetRoutes(openapiFile);
+          spec = ApiSpec.read(openapiFile, baseCheck.url);
         } catch (err) {
-          skippedSurfaces.push({
-            surface: "api",
-            adapter: "openapi",
-            reason: err instanceof Error ? err.message : String(err),
-          });
+          const reason = `The API description '${rawOpenApi}' was not used: ${fs.existsSync(openapiFile) ? (err instanceof Error ? err.message : String(err)) : "the file does not exist."}`;
+          if (apiCfg.openapi) log.missed("api", "openapi", reason);
+          else log.note("api", "openapi", reason);
           openapiFile = undefined;
         }
       }
-      const explicitRoutes = apiCfg.routes ?? [];
-      const allRoutes: QaApiRouteCheck[] = [
-        ...explicitRoutes,
-        ...openApiRoutes.filter((r) => !explicitRoutes.some((e) => e.path === r.path && (e.method ?? "GET") === (r.method ?? "GET"))),
-      ];
 
-      for (const route of allRoutes) {
-        const method = (route.method ?? "GET").toUpperCase();
-        const fullUrl = new URL(route.path, baseCheck.url).toString();
-        const expectedStatuses = Array.isArray(route.expected_status)
-          ? route.expected_status
-          : route.expected_status
-            ? [route.expected_status]
-            : null;
-
-        const finding = await runWithReproConfirmation(minReproRuns, async () => {
-          const res = await executeBoundedHttpRequest(fullUrl, method, httpState);
-          if (!res.ok) {
-            return {
-              passed: false,
-              failure: {
-                severity: res.failureClass === "safety_policy_violation" ? "high" : "critical",
-                surface: "api",
-                adapter: "bun_http",
-                failureClass: res.failureClass,
-                title: route.name ? `${route.name}: ${res.failureClass}` : `API ${method} ${route.path} failed (${res.failureClass})`,
-                target: fullUrl,
-                expected: "Reachable HTTP response within safety & budget guardrails",
-                actual: res.error,
-                repro: { kind: "http", method, url: fullUrl, summary: `${method} ${sanitizeQaUrl(fullUrl)}` },
-              },
-            };
-          }
-
-          if (res.status >= 500) {
-            return {
-              passed: false,
-              failure: {
-                severity: "critical",
-                surface: "api",
-                adapter: "bun_http",
-                failureClass: "http_5xx",
-                title: `Server error HTTP ${res.status} on ${method} ${route.path}`,
-                target: fullUrl,
-                expected: expectedStatuses ? `HTTP ${expectedStatuses.join("|")}` : "HTTP < 500",
-                actual: `HTTP ${res.status} (${redactQaText(res.body, 180)})`,
-                repro: { kind: "http", method, url: fullUrl, summary: `curl -i -X ${method} '${sanitizeQaUrl(fullUrl)}'` },
-                evidence: [`status=${res.status}`, `body=${redactQaText(res.body, 220)}`],
-              },
-            };
-          }
-
-          if (expectedStatuses && !expectedStatuses.includes(res.status)) {
-            return {
-              passed: false,
-              failure: {
-                severity: "high",
-                surface: "api",
-                adapter: "bun_http",
-                failureClass: "status_mismatch",
-                title: `Unexpected HTTP ${res.status} on ${method} ${route.path}`,
-                target: fullUrl,
-                expected: `HTTP ${expectedStatuses.join(" or ")}`,
-                actual: `HTTP ${res.status}`,
-                repro: { kind: "http", method, url: fullUrl, summary: `curl -i -X ${method} '${sanitizeQaUrl(fullUrl)}'` },
-                evidence: [`body=${redactQaText(res.body, 200)}`],
-              },
-            };
-          }
-
-          const leak = checkResponseForSensitiveLeaks(res.body, fullUrl);
-          if (leak) {
-            return {
-              passed: false,
-              failure: {
-                severity: "critical",
-                surface: "api",
-                adapter: "bun_http",
-                failureClass: "secret_leak",
-                title: `Secret material leaked in API response for ${method} ${route.path}`,
-                target: fullUrl,
-                expected: "Zero raw credentials or API tokens in HTTP response payload",
-                actual: leak,
-                repro: { kind: "http", method, url: fullUrl, summary: `curl -s -X ${method} '${sanitizeQaUrl(fullUrl)}'` },
-                evidence: [`redacted_snippet=${redactQaText(res.body, 200)}`],
-              },
-            };
-          }
-
-          if (route.expect_json_keys && route.expect_json_keys.length > 0) {
-            try {
-              const parsed = JSON.parse(res.body) as Record<string, unknown>;
-              const missing = route.expect_json_keys.filter((k) => !(parsed && typeof parsed === "object" && k in parsed));
-              if (missing.length > 0) {
-                return {
-                  passed: false,
-                  failure: {
-                    severity: "high",
-                    surface: "api",
-                    adapter: "bun_http",
-                    failureClass: "schema_drift",
-                    title: `Missing JSON keys [${missing.join(", ")}] on ${method} ${route.path}`,
-                    target: fullUrl,
-                    expected: `JSON object containing keys: ${route.expect_json_keys.join(", ")}`,
-                    actual: `Missing keys: ${missing.join(", ")}`,
-                    repro: { kind: "http", method, url: fullUrl, summary: `curl -s '${sanitizeQaUrl(fullUrl)}'` },
-                    evidence: [`body=${redactQaText(res.body, 200)}`],
-                  },
-                };
-              }
-            } catch {
-              return {
-                passed: false,
-                failure: {
-                  severity: "high",
-                  surface: "api",
-                  adapter: "bun_http",
-                  failureClass: "invalid_json",
-                  title: `Invalid JSON body on ${method} ${route.path}`,
-                  target: fullUrl,
-                  expected: "Valid JSON response",
-                  actual: `Non-JSON body (${redactQaText(res.body, 140)})`,
-                  repro: { kind: "http", method, url: fullUrl, summary: `curl -s '${sanitizeQaUrl(fullUrl)}'` },
-                },
-              };
-            }
-          }
-
-          if (route.forbid_body_patterns && route.forbid_body_patterns.length > 0) {
-            for (const pat of route.forbid_body_patterns) {
-              if (res.body.includes(pat)) {
-                return {
-                  passed: false,
-                  failure: {
-                    severity: "high",
-                    surface: "api",
-                    adapter: "bun_http",
-                    failureClass: "forbidden_content",
-                    title: `Forbidden response pattern matched on ${method} ${route.path}`,
-                    target: fullUrl,
-                    expected: `Response body must not contain '${redactQaText(pat, 60)}'`,
-                    actual: `Matched forbidden substring in response`,
-                    repro: { kind: "http", method, url: fullUrl, summary: `curl -s '${sanitizeQaUrl(fullUrl)}'` },
-                    evidence: [`snippet=${redactQaText(res.body, 180)}`],
-                  },
-                };
-              }
-            }
-          }
-
-          return { passed: true };
-        });
-
-        if (finding) rawFindings.push(finding);
+      let login: QaLogin | undefined;
+      if (options.authEnv) {
+        const host = baseCheck.url.hostname;
+        const how = apiCfg.auth ?? spec?.operations.find((op) => op.login?.header)?.login ?? {};
+        const read = readQaLogin(options.authEnv, baseCheck.url.origin, how);
+        if (!read.ok) log.missed("api", "login", read.error);
+        else if (!isLoopbackHostname(host) && !options.operatorHosts?.includes(host.toLowerCase())) {
+          log.missed("api", "login", `The login was not sent: '${host}' comes from the config. Name the host yourself with --api-url or --allow-hosts.`);
+        } else login = read.login;
       }
+
+      await runApiChecks({
+        baseUrl: baseCheck.url,
+        spec,
+        routes: apiCfg.routes ?? [],
+        login,
+        request,
+        log,
+        refuseMethod: (method) => {
+          const check = validateQaHttpMethod(method, { allowMutations, environment });
+          if (check.ok) return undefined;
+          return environment === "production" ? check.error : `${method} changes data. Pass --allow-mutations --env local (or disposable).`;
+        },
+      });
 
       // Optional external tool: Schemathesis (requires operator CLI --allow-external-runners + PATH binary)
       if (openapiFile && apiCfg.use_schemathesis !== false) {
@@ -1583,6 +1412,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
           skippedSurfaces.push({
             surface: "api",
             adapter: "schemathesis",
+            ...(apiCfg.use_schemathesis ? { required: true } : {}),
             reason:
               "External 'schemathesis' CLI runner requires operator CLI flag --allow-external-runners (built-in Bun OpenAPI route probes still ran).",
           });
@@ -1590,10 +1420,11 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
           skippedSurfaces.push({
             surface: "api",
             adapter: "schemathesis",
+            ...(apiCfg.use_schemathesis ? { required: true } : {}),
             reason: "External 'schemathesis' not found on PATH (built-in Bun OpenAPI route probes still ran).",
           });
         } else if (isLoopbackHostname(baseCheck.url.hostname) || options.allowNonLocal) {
-          const finding = await runWithReproConfirmation(minReproRuns, async () => {
+          await log.probe("api", "schemathesis", "schemathesis", async () => {
             const proc = runCommand(
               [schBin, "run", openapiFile, "--url", baseCheck.url.toString(), "--max-examples", "10", "--method", "GET"],
               {
@@ -1624,7 +1455,6 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
               },
             };
           });
-          if (finding) rawFindings.push(finding);
         }
       }
 
@@ -1650,6 +1480,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
           skippedSurfaces.push({
             surface: "api",
             adapter: "hurl",
+            required: true,
             reason:
               "Hurl runner requires operator CLI flag --allow-external-runners AND environment: local|disposable (repo config cannot self-authorize).",
           });
@@ -1657,6 +1488,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
           skippedSurfaces.push({
             surface: "api",
             adapter: "hurl",
+            required: true,
             reason: "External 'hurl' not found on PATH; skipped Hurl scenario directory.",
           });
         } else if (fs.existsSync(hurlConfined.absPath)) {
@@ -1681,7 +1513,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
               repro: { kind: "hurl", summary: `Audit Hurl requests in '${apiCfg.hurl_dir}'` },
             });
           } else {
-            const finding = await runWithReproConfirmation(minReproRuns, async () => {
+            await log.probe("api", "hurl", "hurl", async () => {
               // Enforce --max-redirs 0 so Hurl never follows unvalidated redirects
               const proc = runCommand([hurlBin, "--test", "--max-redirs", "0", hurlConfined.absPath], {
                 cwd: absRoot,
@@ -1706,8 +1538,9 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
                 },
               };
             });
-            if (finding) rawFindings.push(finding);
           }
+        } else {
+          log.missed("api", "hurl", `Hurl directory '${apiCfg.hurl_dir}' does not exist.`);
         }
       }
     }
@@ -1718,7 +1551,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
   // --------------------------------------------------------------------------
   const uiCfg = fileCfg.surfaces?.ui;
   if (uiCfg?.url) {
-    surfacesEvaluated.push("ui");
+    configured.push("ui");
     const uiBaseCheck = validateQaTargetUrl(uiCfg.url, {
       allowHosts,
       allowNonLocal: Boolean(options.allowNonLocal),
@@ -1738,127 +1571,14 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         repro: { kind: "ui_http", summary: `Target URL blocked: ${uiBaseCheck.error}`, url: uiCfg.url },
       });
     } else {
-      const uiTargets =
-        uiCfg.routes && uiCfg.routes.length > 0
-          ? uiCfg.routes.map((r) => ({ label: r, url: new URL(r, uiBaseCheck.url).toString() }))
-          : [{ label: uiBaseCheck.url.pathname || "/", url: uiBaseCheck.url.toString() }];
-      for (const { label: r, url: pageUrl } of uiTargets) {
-        const finding = await runWithReproConfirmation(minReproRuns, async () => {
-          const res = await executeBoundedHttpRequest(pageUrl, "GET", httpState);
-          if (!res.ok) {
-            return {
-              passed: false,
-              failure: {
-                severity: "critical",
-                surface: "ui",
-                adapter: "bun_ui_http",
-                failureClass: res.failureClass,
-                title: `UI route '${r}' unreachable (${res.failureClass})`,
-                target: pageUrl,
-                expected: "HTTP 200 HTML page",
-                actual: res.error,
-                repro: { kind: "ui_http", method: "GET", url: pageUrl, summary: `GET ${sanitizeQaUrl(pageUrl)}` },
-              },
-            };
-          }
-          if (res.status >= 400) {
-            return {
-              passed: false,
-              failure: {
-                severity: res.status >= 500 ? "critical" : "high",
-                surface: "ui",
-                adapter: "bun_ui_http",
-                failureClass: "ui_http_error",
-                title: `UI route '${r}' returned HTTP ${res.status}`,
-                target: pageUrl,
-                expected: "HTTP 200",
-                actual: `HTTP ${res.status}`,
-                repro: { kind: "ui_http", method: "GET", url: pageUrl, summary: `GET ${sanitizeQaUrl(pageUrl)}` },
-                evidence: [`body=${redactQaText(res.body, 180)}`],
-              },
-            };
-          }
-          const leak = checkResponseForSensitiveLeaks(res.body, pageUrl);
-          if (leak) {
-            return {
-              passed: false,
-              failure: {
-                severity: "critical",
-                surface: "ui",
-                adapter: "bun_ui_http",
-                failureClass: "secret_leak",
-                title: `Secret material rendered in UI HTML at '${r}'`,
-                target: pageUrl,
-                expected: "Zero raw secrets in rendered HTML",
-                actual: leak,
-                repro: { kind: "ui_http", method: "GET", url: pageUrl, summary: `GET ${sanitizeQaUrl(pageUrl)}` },
-              },
-            };
-          }
-          for (const expectedText of uiCfg.expect_text ?? []) {
-            if (!res.body.includes(expectedText)) {
-              return {
-                passed: false,
-                failure: {
-                  severity: "high",
-                  surface: "ui",
-                  adapter: "bun_ui_http",
-                  failureClass: "ui_missing_content",
-                  title: `UI route '${r}' missing expected text '${redactQaText(expectedText, 50)}'`,
-                  target: pageUrl,
-                  expected: `Rendered page contains '${redactQaText(expectedText, 80)}'`,
-                  actual: "Expected text not found in rendered HTML",
-                  repro: { kind: "ui_http", method: "GET", url: pageUrl, summary: `GET ${sanitizeQaUrl(pageUrl)}` },
-                },
-              };
-            }
-          }
-          for (const forbid of uiCfg.forbid_text ?? []) {
-            if (res.body.includes(forbid)) {
-              return {
-                passed: false,
-                failure: {
-                  severity: "high",
-                  surface: "ui",
-                  adapter: "bun_ui_http",
-                  failureClass: "ui_forbidden_content",
-                  title: `UI route '${r}' contains forbidden error/text '${redactQaText(forbid, 50)}'`,
-                  target: pageUrl,
-                  expected: `Rendered page must not contain '${redactQaText(forbid, 80)}'`,
-                  actual: `Found forbidden text in rendered HTML`,
-                  repro: { kind: "ui_http", method: "GET", url: pageUrl, summary: `GET ${sanitizeQaUrl(pageUrl)}` },
-                },
-              };
-            }
-          }
-          // Check same-origin static <script src="..."> and <link rel="stylesheet" href="..."> links
-          const assetMatches = [...res.body.matchAll(/(?:src|href)=["'](\/[^"'\s?#]+)["']/gi)].slice(0, 6);
-          for (const m of assetMatches) {
-            const assetPath = m[1];
-            if (!/\.(js|css|mjs|svg|png|json)$/i.test(assetPath)) continue;
-            const assetUrl = new URL(assetPath, uiBaseCheck.url).toString();
-            const assetRes = await executeBoundedHttpRequest(assetUrl, "HEAD", httpState);
-            if (!assetRes.ok || assetRes.status >= 400) {
-              return {
-                passed: false,
-                failure: {
-                  severity: "high",
-                  surface: "ui",
-                  adapter: "bun_ui_http",
-                  failureClass: "broken_ui_asset",
-                  title: `Broken static UI asset '${assetPath}' referenced from '${r}'`,
-                  target: assetUrl,
-                  expected: "HTTP 200 static asset",
-                  actual: assetRes.ok ? `HTTP ${assetRes.status}` : assetRes.error,
-                  repro: { kind: "ui_http", method: "HEAD", url: assetUrl, summary: `HEAD ${sanitizeQaUrl(assetUrl)}` },
-                },
-              };
-            }
-          }
-          return { passed: true };
-        });
-        if (finding) rawFindings.push(finding);
-      }
+      await runUiChecks({
+        baseUrl: uiBaseCheck.url,
+        routes: uiCfg.routes ?? [],
+        expectText: uiCfg.expect_text ?? [],
+        forbidText: uiCfg.forbid_text ?? [],
+        request,
+        log,
+      });
 
       // Optional external tool: Playwright CLI (fail-closed executable runner: requires opt-in + local/disposable + path confinement + minimal env)
       if (uiCfg.playwright_spec) {
@@ -1883,19 +1603,21 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
           skippedSurfaces.push({
             surface: "ui",
             adapter: "playwright",
+            required: true,
             reason: "External 'playwright' binary not found on PATH/node_modules/.bin (zero-dep UI HTTP/asset checks still ran).",
           });
         } else if (!allowExternalRunners || (environment !== "local" && environment !== "disposable")) {
           skippedSurfaces.push({
             surface: "ui",
             adapter: "playwright",
+            required: true,
             reason:
               "Playwright execution runs trusted test code and requires operator CLI flag --allow-external-runners AND environment: local|disposable (repo config cannot self-authorize).",
           });
         } else if (fs.existsSync(specConfined.absPath)) {
           let pwRunIdx = 0;
           let latestFailedPendingDir: string | undefined;
-          const finding = await runWithReproConfirmation(minReproRuns, async () => {
+          const passed = await log.probe("ui", "playwright", "playwright", async () => {
             pwRunIdx++;
             let cmd = [pwBin, "test", specConfined.absPath, "--reporter=line"];
             let runPendingDir: string | undefined;
@@ -2006,16 +1728,13 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
               },
             };
           });
-          if (finding) {
-            if (finding.reproPassed === 0 && latestFailedPendingDir) {
-              playwrightPendingDirAbs = latestFailedPendingDir;
-            } else if (latestFailedPendingDir && fs.existsSync(latestFailedPendingDir)) {
-              fs.rmSync(latestFailedPendingDir, { recursive: true, force: true });
-            }
-            rawFindings.push(finding);
+          if (!passed && rawFindings.at(-1)?.reproPassed === 0 && latestFailedPendingDir) {
+            playwrightPendingDirAbs = latestFailedPendingDir;
           } else if (latestFailedPendingDir && fs.existsSync(latestFailedPendingDir)) {
             fs.rmSync(latestFailedPendingDir, { recursive: true, force: true });
           }
+        } else {
+          log.missed("ui", "playwright", `Playwright spec '${uiCfg.playwright_spec}' does not exist.`);
         }
       }
     }
@@ -2029,7 +1748,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
 
   try {
     if (dataCfg && (dataCfg.path || dataCfg.dsn_env || dataCfg.mcp_server || dataCfg.odcs)) {
-      surfacesEvaluated.push("data");
+      configured.push("data");
       const adapterRes = await createReadOnlyDataAdapter(absRoot, dataCfg, probe, {
         allowMcpExec,
         allowMcpEnvVars,
@@ -2039,13 +1758,12 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         allowNonLocal: Boolean(options.allowNonLocal),
       });
       if (!adapterRes.ok) {
-        skippedSurfaces.push(adapterRes.skipped);
+        skippedSurfaces.push({ ...adapterRes.skipped, required: true });
       } else {
         sharedDataAdapter = adapterRes.adapter;
         const adapter = sharedDataAdapter;
         // 3a. ODCS contract reconciliation. A contract that is not checked is reported, never silently ignored.
-        const skipContract = (reason: string) =>
-          skippedSurfaces.push({ surface: "data", adapter: "odcs_reconciler", reason });
+        const skipContract = (reason: string) => log.missed("data", "odcs_reconciler", reason);
         if (dataCfg.odcs && (adapter.engine !== "sqlite" || !dataCfg.path)) {
           skipContract(
             `Contract '${dataCfg.odcs}' was not checked: built-in contract checks need a SQLite file, and the engine is '${adapter.engine}'. Use 'datacontract test' or SQL assertions in 'queries'.`,
@@ -2058,8 +1776,15 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
               dbPath: dbCheck.absPath,
               writeAudit: false,
             });
-            for (const reason of recon.notEvaluated) skipContract(reason);
+            log.ran("data", recon.tables.length + recon.qualityChecks.length);
+            for (const reason of recon.notEvaluated) log.note("data", "odcs_reconciler", reason);
+            const promises = readSlaPromises(odcsCheck.absPath);
+            if (promises.length > 0) {
+              log.note("data", "odcs_reconciler", `The contract promises ${promises.join(", ")}, which was not checked. Add a query for it.`);
+            }
             for (const errMsg of recon.errors) {
+              // A quality rule that failed is reported below, with its values.
+              if (errMsg.startsWith("ODCS quality rule '")) continue;
               rawFindings.push({
                 severity: "critical",
                 surface: "data",
@@ -2082,7 +1807,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
               if (!qc.ok) {
                 const detailText = qc.detail ?? `observed=${String(qc.observed)}, expected=${qc.expected}`;
                 rawFindings.push({
-                  severity: qc.severity === "error" ? "high" : "medium",
+                  severity: qc.severity === "error" ? "critical" : "medium",
                   surface: "data",
                   adapter: "odcs_reconciler",
                   failureClass: "odcs_quality_violation",
@@ -2127,7 +1852,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
             continue;
           }
 
-          const finding = await runWithReproConfirmation(minReproRuns, async () => {
+          await log.probe("data", adapter.engine, q.name, async () => {
             let rows: Record<string, unknown>[];
             try {
               rows = await adapter.query(sqlCheck.normalized);
@@ -2205,8 +1930,6 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
 
             return { passed: true };
           });
-
-          if (finding) rawFindings.push(finding);
         }
       }
     }
@@ -2216,7 +1939,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
     // --------------------------------------------------------------------------
     const semCfg = fileCfg.surfaces?.semantic;
     if (semCfg && ((semCfg.models && semCfg.models.length > 0) || (semCfg.metric_checks && semCfg.metric_checks.length > 0))) {
-      surfacesEvaluated.push("semantic");
+      configured.push("semantic");
       const semRes = await runSemanticQaSurface({
         targetRoot: absRoot,
         config: semCfg,
@@ -2235,6 +1958,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         validateSql: validateReadOnlySql,
         queryData: sharedDataAdapter ? (sql) => sharedDataAdapter!.query(sql) : undefined,
       });
+      log.ran("semantic", semRes.checksRun);
       rawFindings.push(...semRes.findings);
       skippedSurfaces.push(...semRes.skipped);
     }
@@ -2252,7 +1976,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         (aiCfg.cases && aiCfg.cases.length > 0) ||
         aiCfg.cases_jsonl)
     ) {
-      surfacesEvaluated.push("ai");
+      configured.push("ai");
       const aiRes = await runAiQaSurface({
         targetRoot: absRoot,
         environment,
@@ -2271,6 +1995,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         queryData: sharedDataAdapter ? (sql) => sharedDataAdapter!.query(sql) : undefined,
       });
       httpState.requestsUsed += aiRes.requestsUsed;
+      log.ran("ai", aiRes.checksRun);
       rawFindings.push(...aiRes.findings);
       skippedSurfaces.push(...aiRes.skipped);
     }
@@ -2280,12 +2005,14 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
     }
   }
 
+  log.finish(configured, budgets);
   const report = buildQaFindingsLedger({
     targetRoot: absRoot,
     environment,
     minReproRuns,
     requirements,
-    surfacesEvaluated,
+    surfacesEvaluated: configured.filter((surface) => log.counts[surface]),
+    checks: log.counts,
     toolsDetected,
     skippedSurfaces,
     rawFindings,

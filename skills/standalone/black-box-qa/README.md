@@ -56,6 +56,10 @@ bun .claude/skills/black-box-qa/scripts/qa.js run --root . \
   --db data/app.sqlite
 ```
 
+If the API needs a login, put it in an environment variable and add `--auth-env NAME`.
+
+**Reading the result.** `Checks` says how many checks gave an answer, and `UNTESTED` lists what you asked for and did not run. With `--strict` the exit code is `0` when all is well, `1` for critical or high bugs, and `2` when something you asked for was not tested.
+
 ---
 
 ## 3. Quick Start (Without Bun — Pure Python / Go / Java / Any Repo)
@@ -75,7 +79,7 @@ If Bun is **not** installed in your target repo or CI container, the skill still
 ### A. Adapt Target Surfaces (`qa-target.yaml`)
 Start from `templates/qa-target.yaml` and enable only the surfaces you have:
 - **UI only**: keep `surfaces.ui` (`url`, `routes`, `expect_text`, `forbid_text`, optional `playwright_spec`).
-- **API only**: keep `surfaces.api` (`base_url`, `openapi`, optional `hurl_dir`, explicit `routes`).
+- **API only**: keep `surfaces.api` (`base_url`, `openapi`, optional `hurl_dir`, explicit `routes`). See [references/api.md](references/api.md) for what a route can check.
 - **Any Database / Warehouse**: set `surfaces.data.engine`:
   - `sqlite`: `path: data/app.sqlite` (plus optional `odcs: contracts/orders.odcs.yaml`)
   - `postgres` / `mysql`: `dsn_env: QA_DB_URL` (env-only — never put inline passwords in YAML!)
@@ -136,6 +140,7 @@ bun .claude/skills/black-box-qa/scripts/qa.js run --root . --config qa-target.ya
 |---|---|---|
 | **Host allowlist** | Loopback (`127.0.0.1`, `localhost`, `[::1]`) only; redirects revalidated against SSRF; `QA_ALLOWED_HOSTS` omits remote hosts unless `--allow-non-local` is set | Set `allow_hosts: ["staging.example.com"]` **and** pass CLI `--allow-non-local` |
 | **HTTP methods & live AI POST** | Read-only (`GET`, `HEAD`, `OPTIONS`) only; live AI `POST` inference is disabled by default (use `import_results_jsonl` for offline read-only evals); `allow_mutations` in repo `qa-target.yaml` is ignored | Pass BOTH CLI `--allow-mutations` **and** explicit CLI `--env local\|disposable` (always blocked on `production`) |
+| **Login for the API** | None. `surfaces.api.auth` in the config can only say how to send one. It goes to the origin of `base_url` only, not along a redirect, and is cut out of every answer | Pass CLI `--auth-env <VAR>`. For a host other than this machine, also name that host on the command line (`--api-url` or `--allow-hosts`) |
 | **SQL queries & DSNs** | `SELECT` / `WITH` / `PRAGMA` / `EXPLAIN` only + blocked admin functions + real `READ ONLY` transactions + `ROLLBACK` (Postgres `SET TRANSACTION READ ONLY`, MySQL pinned `reserve()` + `START TRANSACTION READ ONLY`); Postgres/MySQL require operator CLI `--dsn-env <VAR>` (never auto-read from repo config) and validate DSN host against loopback / `allow_hosts + --allow-non-local` | Pass `--dsn-env QA_DB_URL` on CLI and connect with a **least-privilege read-only DB role** (a `READ ONLY` transaction cannot block privileged `SECURITY DEFINER` functions) |
 | **Output paths** | Repo-config `output.*` paths are strictly confined inside a dedicated report subfolder (`.qa-reports/` / `.sdd/audit/qa/` or operator `--out <subdir>`; `--out .` is refused) with `lstat` + `realpath` symlink checks — cannot overwrite repo source/config files | Pass `--out <subdir>` on CLI to choose a different report subdirectory inside the repo |
 | **External runners, evals & MCP** | `schemathesis`, `hurl`, `playwright`, `duckdb`, `mf`/`dbt`/`cubejs`, `promptfoo`/`pytest`, and `.mcp.json` commands are **disabled by default**, ignore repo-config opt-ins, resolve binaries strictly from system `PATH` (never repo `node_modules/.bin`), never expand secrets into MCP `args`, and never expand ambient `process.env` into QA `.mcp.json` `env` blocks unless explicitly listed via `--allow-mcp-env`. Hurl enforces `--max-redirs 0` and blocks non-`.hurl` targets, empty audits, `location`, `connect-to`, `resolve`, `proxy`, `unix-socket`, `output`, and non-standard HTTP methods. | Operator CLI flags only (strict boolean parsing — `--flag=false` disables): `--allow-external-runners`, `--allow-mcp-exec`, `--allow-mcp-env V1,V2`, or `--allow-external-evals`. **Playwright trust boundary:** `--allow-external-runners` executes local Playwright specs as trusted test code (the harness passes `QA_ALLOWED_HOSTS` / `QA_ALLOW_MUTATIONS`, but does not network-sandbox browser specs — use only on trusted/disposable repos or inside a network-isolated container). |
