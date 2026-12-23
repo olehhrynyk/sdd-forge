@@ -56,8 +56,11 @@ export function readOldVersion(ref: string, target: string): OldVersion {
   }
 
   const inside = path.relative(root, target).split(path.sep).join("/");
-  const files = git(root, ["ls-tree", "-r", "-z", "--full-tree", commit, "--", ...(inside ? [`:(literal)${inside}`] : [])])
-    .toString("utf8")
+  /** What is missing from an answer would look as if it had not been there, and then nothing can break. */
+  const incomplete = (what: string) => new GitError(`Git did not return ${what} completely. Run it again.`);
+  const listing = git(root, ["ls-tree", "-r", "-z", "--full-tree", commit, "--", ...(inside ? [`:(literal)${inside}`] : [])]).toString("utf8");
+  if (listing !== "" && !listing.endsWith("\0")) throw incomplete("the list of old files");
+  const files = listing
     .split("\0")
     .flatMap((entry) => {
       const [, blob, name] = /^100\d{3} blob (\w+)\t(.+)$/s.exec(entry) ?? [];
@@ -70,9 +73,11 @@ export function readOldVersion(ref: string, target: string): OldVersion {
     // The answer has `<blob> blob <size>` and a line break before each file, and a line break after it.
     const answer = files.length > 0 ? git(root, ["cat-file", "--batch"], files.map((f) => `${f.blob}\n`).join("")) : Buffer.alloc(0);
     let at = 0;
-    for (const { name } of files) {
+    for (const { blob, name } of files) {
       const start = answer.indexOf(10, at) + 1;
-      const size = Number(answer.toString("utf8", at, start).trim().split(" ")[2]);
+      const [found, , bytes] = answer.toString("utf8", at, start).trim().split(" ");
+      const size = Number(bytes);
+      if (found !== blob || answer[start + size] !== 10) throw incomplete(`the old version of ${name}`);
       at = start + size + 1;
       const full = path.resolve(folder, name);
       if (!full.startsWith(folder + path.sep)) continue;
