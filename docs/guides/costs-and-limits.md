@@ -57,6 +57,8 @@ A person is also asked after **two repairs that did not settle it** (`factory.ma
 
 `sdd cost` shows the last 30 days (`--days <n>`, `--json`): by source, first attempts against repairs, the most expensive work, and whether past estimates were right.
 
+**To see how well a change went,** look at its row under "Most expensive work". It has the calls and the share of the cost for first attempts, first reviews, repairs and repeat reviews. The last two are work that did not pass the first time. In the Spend tab, select a product or a change on the Overview, and "Where it goes" shows only that.
+
 - **Every agent call is recorded:** Factory, `fix`, `evolve`, and the analysis after a run. Also calls that fail or run into a time limit, with what they had used until then.
 - **Your own sessions** with Claude Code and Codex are added from the logs these tools keep on your machine. Only token counts, models and dates are read. `--no-sessions` leaves them out, and files made with `sdd factory ui --export` never have them.
 - **Prices are list prices.** On a subscription they show how fast you use up your plan. How much of your plan's 5-hour and 7-day limits is used is shown too, as Claude Code (during runs) and Codex last reported it.
