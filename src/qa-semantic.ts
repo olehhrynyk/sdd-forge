@@ -9,6 +9,7 @@ import {
   type QaSeverity,
   type QaSkippedSurface,
 } from "./qa-findings.ts";
+import { runCommand } from "./run-command.ts";
 
 export interface QaSemanticMetricCheck {
   name: string;
@@ -900,11 +901,9 @@ export async function runSemanticQaSurface(
           : source === "tool_dbt"
             ? [binPath, "sl", "query", "--metrics", metricName]
             : [binPath, "query", "--measure", metricName];
-      const proc = Bun.spawnSync(argv, {
+      const proc = runCommand(argv, {
         cwd: ctx.targetRoot,
         env: buildMinimalSubprocessEnv(),
-        stdout: "pipe",
-        stderr: "pipe",
         timeout: Math.min(20_000, ctx.maxDurationMs),
       });
       if (proc.exitCode !== 0) {

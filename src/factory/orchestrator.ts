@@ -1496,7 +1496,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               ? `[VCS] Merged ${onServer ? activePr.url : activePr.id}: '${activePr.branch}' -> '${activePr.base_branch}'${activePr.merge_commit ? ` @ ${activePr.merge_commit}` : ""}`
               : `[VCS] ${activePr.url} is accepted and merges by itself when its checks have passed.`,
           );
-          if (merged && activePr.merge_commit && Bun.spawnSync(["git", "merge-base", "--is-ancestor", activePr.merge_commit, activePr.base_branch], { cwd: callerRootDir }).exitCode !== 0) {
+          if (merged && activePr.merge_commit && Bun.spawnSync(["git", "merge-base", "--is-ancestor", activePr.merge_commit, activePr.base_branch], { cwd: callerRootDir, stdout: "ignore", stderr: "ignore" }).exitCode !== 0) {
             options.onEvent?.(`[VCS] Your local '${activePr.base_branch}' does not have it yet, because it has changes of its own. Run: git pull`);
           }
           appendAudit(

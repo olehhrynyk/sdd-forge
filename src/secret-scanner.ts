@@ -99,7 +99,7 @@ export function isGitleaksAvailable(binOverride?: string): boolean {
   if (process.env.SDD_SECRET_SCANNER?.toLowerCase() === "builtin") return false;
   const bin = binOverride ?? process.env.SDD_GITLEAKS_BIN?.trim() ?? "gitleaks";
   try {
-    const proc = Bun.spawnSync([bin, "version"], { stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawnSync([bin, "version"], { stdout: "ignore", stderr: "ignore" });
     return proc.exitCode === 0;
   } catch {
     return false;
@@ -130,7 +130,7 @@ export function scanDirectorySecretsWithGitleaks(
     glArgs.push("--config", cfgPath);
   }
 
-  const gl = Bun.spawnSync(glArgs, { cwd: cfgRoot, stdout: "pipe", stderr: "pipe" });
+  const gl = runCommand(glArgs, { cwd: cfgRoot });
   if (gl.exitCode === 0) {
     return { ran: true, findings: [] };
   }
@@ -205,7 +205,7 @@ export function scanStagedSecrets(rootDir: string): SecretScanResult {
     if (fs.existsSync(cfgPath)) {
       glArgs.push("--config", cfgPath);
     }
-    const gl = Bun.spawnSync(glArgs, { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+    const gl = runCommand(glArgs, { cwd: rootDir });
     if (gl.exitCode !== 0) {
       const out = `${new TextDecoder().decode(gl.stdout)}\n${new TextDecoder().decode(gl.stderr)}`.trim();
       const summaryLine =
