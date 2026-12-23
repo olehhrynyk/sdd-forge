@@ -59,12 +59,18 @@ export interface BackpressureOptions {
   onEvent?: (msg: string) => void;
 }
 
-function runGitSync(args: string[], cwd: string): { ok: boolean; stdout: string } {
-  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
-  return {
-    ok: proc.exitCode === 0,
-    stdout: new TextDecoder().decode(proc.stdout).trim(),
-  };
+/**
+ * What `git rev-parse <option>` prints, or "" when Git refuses, for example outside a repository. On a busy machine Bun
+ * 1.3.14 now and then loses the output of a command that worked (4 of 19,000 calls). For an option that always prints
+ * something, an empty answer means that, so it is asked again.
+ */
+export function gitRevParse(option: "--show-toplevel" | "--git-common-dir", cwd: string): string {
+  for (let attempt = 1; ; attempt++) {
+    const proc = Bun.spawnSync(["git", "rev-parse", option], { cwd, stdout: "pipe", stderr: "ignore" });
+    if (proc.exitCode !== 0) return "";
+    const answer = proc.stdout.toString().trim();
+    if (answer || attempt === 5) return answer;
+  }
 }
 
 /**
@@ -78,12 +84,9 @@ export function resolveRepoStateDir(rootDir: string): string {
     fs.mkdirSync(envOverride, { recursive: true });
     return path.resolve(envOverride);
   }
-  const common = runGitSync(["rev-parse", "--git-common-dir"], rootDir);
-  if (common.ok && common.stdout) {
-    const resolvedGitDir = path.isAbsolute(common.stdout)
-      ? common.stdout
-      : path.resolve(rootDir, common.stdout);
-    const stateDir = path.join(resolvedGitDir, "sdd-state");
+  const common = gitRevParse("--git-common-dir", rootDir);
+  if (common) {
+    const stateDir = path.join(path.resolve(rootDir, common), "sdd-state");
     fs.mkdirSync(stateDir, { recursive: true });
     return stateDir;
   }

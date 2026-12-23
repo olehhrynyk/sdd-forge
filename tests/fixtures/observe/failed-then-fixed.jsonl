@@ -1,0 +1,77 @@
+{"type":"session-owner"}
+{"type":"queue-operation"}
+{"type":"user","uuid":"m1","parentUuid":null,"isSidechain":false,"message":{"role":"user","content":"Run `bun test`. It fails. Do not fix anything yet; just say in one sentence what fails."}}
+{"type":"attachment","uuid":"m2","parentUuid":"m1"}
+{"type":"attachment","uuid":"m3","parentUuid":"m2"}
+{"type":"attachment","uuid":"m4","parentUuid":"m3"}
+{"type":"attachment","uuid":"m5","parentUuid":"m4"}
+{"type":"attachment","uuid":"m6","parentUuid":"m5"}
+{"type":"attachment","uuid":"m7","parentUuid":"m6"}
+{"type":"atis-latch"}
+{"type":"attachment","uuid":"m8","parentUuid":"m7"}
+{"type":"attachment","uuid":"m9","parentUuid":"m8"}
+{"type":"attachment","uuid":"m10","parentUuid":"m9"}
+{"type":"attachment","uuid":"m11","parentUuid":"m10"}
+{"type":"attachment","uuid":"m12","parentUuid":"m11"}
+{"type":"last-prompt"}
+{"type":"session-owner"}
+{"type":"atis-latch"}
+{"type":"api-request-shape"}
+{"type":"api-request-blob"}
+{"type":"api-request"}
+{"type":"last-prompt"}
+{"type":"session-owner"}
+{"type":"atis-latch"}
+{"type":"ai-title"}
+{"type":"tools-used"}
+{"type":"assistant","uuid":"m13","parentUuid":"m12","isSidechain":false,"message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t14","name":"Bash","input":{"command":"bun test 2>&1 | tail -n 40","description":"Run bun test in the project directory"}}]}}
+{"type":"user","uuid":"m15","parentUuid":"m13","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t14","is_error":false,"content":"bun test v1.3.14 (0d9b296a)\n\nsum.test.ts:\nerror: expect(received).toBe(expected)\n\nExpected: 5\nReceived: -1\n\n(fail) adds [0.19ms]\n\n 0 pass\n 1 fail\n 1 expect() calls\nRan 1 test across 1 file. [12.00ms]"}]}}
+{"type":"attachment","uuid":"m16","parentUuid":"m15"}
+{"type":"attachment","uuid":"m17","parentUuid":"m16"}
+{"type":"api-request-blob"}
+{"type":"api-request"}
+{"type":"last-prompt"}
+{"type":"ai-title"}
+{"type":"session-owner"}
+{"type":"atis-latch"}
+{"type":"attachment","uuid":"m18","parentUuid":"m17"}
+{"type":"assistant","uuid":"m19","parentUuid":"m18","isSidechain":false,"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"`bun test` fails: the one test in `sum.test.ts`, \"adds\", expects 5 but gets -1."}]}}
+{"type":"last-prompt"}
+{"type":"cost-state"}
+{"type":"tools-used"}
+{"type":"queue-operation"}
+{"type":"user","uuid":"m20","parentUuid":"m19","isSidechain":false,"message":{"role":"user","content":"Fix sum.ts with your Edit tool, run `bun test; ls`, then run `bun test`, and say in one sentence whether all tests pass."}}
+{"type":"attachment","uuid":"m21","parentUuid":"m20"}
+{"type":"api-request-blob"}
+{"type":"api-request"}
+{"type":"tools-used"}
+{"type":"assistant","uuid":"m22","parentUuid":"m21","isSidechain":false,"message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"thinking"}]}}
+{"type":"assistant","uuid":"m23","parentUuid":"m22","isSidechain":false,"message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t24","name":"Read","input":{"file_path":"/work/sample/sum.ts"}}]}}
+{"type":"user","uuid":"m25","parentUuid":"m23","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t24","content":"1\texport const sum = (a: number, b: number) => a - b;\n2\t"}]}}
+{"type":"assistant","uuid":"m26","parentUuid":"m25","isSidechain":false,"message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t27","name":"Read","input":{"file_path":"/work/sample/sum.test.ts"}}]}}
+{"type":"user","uuid":"m28","parentUuid":"m26","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t27","content":"1\timport { expect, test } from \"bun:test\";\n2\timport { sum } from \"./sum.ts\";\n3\ttest(\"adds\", () => expect(sum(2, 3)).toBe(5));\n4\t"}]}}
+{"type":"attachment","uuid":"m29","parentUuid":"m28"}
+{"type":"api-request-blob"}
+{"type":"api-request"}
+{"type":"tools-used"}
+{"type":"assistant","uuid":"m30","parentUuid":"m29","isSidechain":false,"message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"text","text":"The bug is that `sum` subtracts instead of adding, so I'll change the operator."}]}}
+{"type":"assistant","uuid":"m31","parentUuid":"m30","isSidechain":false,"message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t32","name":"Edit","input":{"replace_all":false,"file_path":"/work/sample/sum.ts","old_string":"a - b;","new_string":"a + b;"}}]}}
+{"type":"user","uuid":"m33","parentUuid":"m31","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t32","content":"The file /work/sample/sum.ts has been updated successfully. (file state is current in your context — no need to Read it back)"}]}}
+{"type":"attachment","uuid":"m34","parentUuid":"m33"}
+{"type":"api-request-blob"}
+{"type":"api-request"}
+{"type":"attachment","uuid":"m35","parentUuid":"m34"}
+{"type":"assistant","uuid":"m36","parentUuid":"m35","isSidechain":false,"message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t37","name":"Bash","input":{"command":"bun test; ls; echo \"--- second run ---\"; bun test","description":"Run bun test, list files, then run bun test again"}}]}}
+{"type":"user","uuid":"m38","parentUuid":"m36","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t37","is_error":false,"content":"bun test v1.3.14 (0d9b296a)\n\n 1 pass\n 0 fail\n 1 expect() calls\nRan 1 test across 1 file. [10.00ms]\nsum.test.ts\nsum.ts\n--- second run ---\nbun test v1.3.14 (0d9b296a)\n\n 1 pass\n 0 fail\n 1 expect() calls\nRan 1 test across 1 file. [10.00ms]"}]}}
+{"type":"attachment","uuid":"m39","parentUuid":"m38"}
+{"type":"api-request-blob"}
+{"type":"api-request"}
+{"type":"last-prompt"}
+{"type":"ai-title"}
+{"type":"mode"}
+{"type":"session-owner"}
+{"type":"atis-latch"}
+{"type":"attachment","uuid":"m40","parentUuid":"m39"}
+{"type":"assistant","uuid":"m41","parentUuid":"m40","isSidechain":false,"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Yes, all tests pass: the one test, \"adds\", now passes after I changed `sum` in `sum.ts` from `a - b` to `a + b`."}]}}
+{"type":"last-prompt"}
+{"type":"cost-state"}
