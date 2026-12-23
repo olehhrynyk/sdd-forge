@@ -6,7 +6,7 @@ import path from "node:path";
 import { resolveGlobalStateDir } from "./concurrency.ts";
 import { RunError } from "./problems.ts";
 import { runCommand } from "../run-command.ts";
-import { getProcessStartTime, isProcessAliveWithIdentity } from "../goal/store.ts";
+import { getProcessStartTime, isProcessAliveWithIdentity, isProcessGroupAlive } from "../goal/store.ts";
 
 export type EnforcementTier = "host-unrestricted" | "contained" | "brokered";
 
@@ -26,7 +26,29 @@ export interface ResourceLeaseHandle {
   leaseId: string;
   slotPath: string;
   acquiredAt: string;
+  /** For example `heavy-slot-0`. */
+  slotName?: string;
+  /** The slot belongs to the SDD run that started this one, and `release` leaves it alone. */
+  inherited?: boolean;
+  /**
+   * Names the process, and its group, that does the work: the slot stays taken while it lives, also when this program is
+   * killed. `ResourceGovernor` always gives it; it is optional for a stand-in that has no processes.
+   */
+  attachWorker?: (workerPid: number) => void;
+  /** Can be called more than once. */
   release: () => void;
+}
+
+export interface HeavySlotRequest {
+  targetDir: string;
+  owner: string;
+  runId?: string;
+  groupId?: string;
+  /** How many slots may be taken on this computer, this one included, when it has the room (default: 1). */
+  maxParallel?: number;
+  signal?: AbortSignal;
+  /** Optional max wait for tests; omitted waits cooperatively until the slot clears or signal aborts. */
+  maxWaitMs?: number;
 }
 
 export interface ResourceGovernorOptions {
@@ -41,6 +63,8 @@ export interface ResourceGovernorOptions {
   probeHost?: (targetDir: string) => HostCapacitySnapshot;
   /** Injectable process liveness verifier for deterministic tests. */
   isAlive?: (pid: number, startTime: string | null) => boolean;
+  /** The same for the process group of a worker. */
+  isGroupAlive?: (pid: number, startTime: string | null) => boolean;
   /** Injectable sleep for deterministic tests. */
   sleep?: (ms: number) => Promise<void>;
   now?: () => Date;
@@ -50,15 +74,36 @@ export interface ResourceGovernorOptions {
 const DEFAULT_MIN_FREE_DISK_BYTES = 5 * 1024 * 1024 * 1024;
 const DEFAULT_MIN_AVAILABLE_MEM_BYTES = 1 * 1024 * 1024 * 1024;
 
-interface HeavyLeasePayload {
-  leaseId: string;
-  owner: string;
+/** Set by an SDD run for the SDD runs that its worker starts, which then share its slot. */
+const INHERITED_LEASE_ENV = "SDD_HEAVY_LEASE_ID";
+
+/** Added to `heavy_leases` later. Versions without them keep working with the table, and with slot 0. */
+const ADDED_LEASE_COLUMNS = { parent_lease_id: "TEXT", run_id: "TEXT", group_id: "TEXT", worker_pid: "INTEGER", worker_start_time: "TEXT" };
+
+/** A row with a `parent_lease_id` takes no slot: it names one more worker that keeps the slot of its parent taken. */
+interface LeaseRow {
+  slot_name: string;
+  lease_id: string;
   host: string;
   pid: number;
-  processStartTime: string | null;
-  acquiredAt: string;
-  heartbeatAt: string;
+  process_start_time: string | null;
+  acquired_at: string;
+  parent_lease_id: string | null;
+  worker_pid: number | null;
+  worker_start_time: string | null;
 }
+
+interface WaiterRow {
+  ticket: number;
+  waiter_id: string;
+  pid: number;
+  process_start_time: string | null;
+}
+
+const slotNameAt = (index: number): string => `heavy-slot-${index}`;
+
+/** Takes the write lock before it reads, so that nobody changes what the decision is based on. */
+const inTransaction = <T>(db: Database, work: () => T): T => db.transaction(work).immediate();
 
 function parseMacOsMemory(): { availableMemoryBytes: number | null; pressure: HostCapacitySnapshot["memoryPressure"] } {
   let pressure: HostCapacitySnapshot["memoryPressure"] = "unknown";
@@ -156,30 +201,33 @@ export function probeHostCapacity(targetDir: string, enforcementTier: Enforcemen
 }
 
 /**
- * Phase 1 host-wide resource governor (E9).
- * In `host-unrestricted` mode, serializes shell-capable sessions through one atomic host-wide heavy slot,
- * enforces a free-disk floor before creating worktrees, and verifies process identity before reclaiming stale leases.
+ * Host-wide resource governor (E9).
+ * In `host-unrestricted` mode, shell-capable sessions take a heavy slot of this computer: one, or more when the caller
+ * allows it and memory, load and disk have room. Who waits is served in order. Enforces a free-disk floor before creating
+ * worktrees, and verifies process identity before reclaiming stale leases.
  */
 export class ResourceGovernor {
-  private readonly leaseDir: string;
+  private readonly dbPath: string;
   private readonly minFreeDiskBytes: number;
   private readonly minAvailableMemoryBytes: number;
   private readonly pollIntervalMs: number;
   private readonly probeHostFn: (targetDir: string) => HostCapacitySnapshot;
   private readonly isAliveFn: (pid: number, startTime: string | null) => boolean;
+  private readonly isGroupAliveFn: (pid: number, startTime: string | null) => boolean;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly nowFn: () => Date;
   private readonly onWaiting?: (reason: string) => void;
 
   constructor(opts: ResourceGovernorOptions = {}) {
-    const baseDir = opts.stateDir ?? resolveGlobalStateDir();
-    this.leaseDir = path.join(baseDir, "resource-governor");
-    fs.mkdirSync(this.leaseDir, { recursive: true });
+    const leaseDir = path.join(opts.stateDir ?? resolveGlobalStateDir(), "resource-governor");
+    fs.mkdirSync(leaseDir, { recursive: true });
+    this.dbPath = path.join(leaseDir, "governor.sqlite");
     this.minFreeDiskBytes = opts.minFreeDiskBytes ?? DEFAULT_MIN_FREE_DISK_BYTES;
     this.minAvailableMemoryBytes = opts.minAvailableMemoryBytes ?? DEFAULT_MIN_AVAILABLE_MEM_BYTES;
     this.pollIntervalMs = Math.max(20, opts.pollIntervalMs ?? 250);
     this.probeHostFn = opts.probeHost ?? ((dir) => probeHostCapacity(dir, "host-unrestricted"));
     this.isAliveFn = opts.isAlive ?? isProcessAliveWithIdentity;
+    this.isGroupAliveFn = opts.isGroupAlive ?? isProcessGroupAlive;
     this.sleepFn = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.nowFn = opts.now ?? (() => new Date());
     this.onWaiting = opts.onWaiting;
@@ -194,6 +242,11 @@ export class ResourceGovernor {
    */
   assertDiskHeadroom(targetDir: string): HostCapacitySnapshot {
     const snap = this.probeHostFn(targetDir);
+    this.requireDiskFloor(snap);
+    return snap;
+  }
+
+  private requireDiskFloor(snap: HostCapacitySnapshot): void {
     if (snap.freeDiskBytes !== null && snap.freeDiskBytes < this.minFreeDiskBytes) {
       const freeGb = (snap.freeDiskBytes / (1024 ** 3)).toFixed(2);
       const minGb = (this.minFreeDiskBytes / (1024 ** 3)).toFixed(2);
@@ -202,160 +255,300 @@ export class ResourceGovernor {
         `Insufficient free disk space (${freeGb} GiB available < ${minGb} GiB floor) before creating worktree.`,
       );
     }
-    return snap;
+  }
+
+  private openDb(): Database {
+    const db = new Database(this.dbPath, { create: true });
+    try {
+      // First, because switching to WAL needs a lock too, and without a timeout it fails at once when another process has it
+      db.exec("PRAGMA busy_timeout = 5000;");
+      db.exec("PRAGMA journal_mode = WAL;");
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS heavy_leases (
+          slot_name TEXT PRIMARY KEY,
+          lease_id TEXT NOT NULL,
+          owner TEXT NOT NULL,
+          host TEXT NOT NULL,
+          pid INTEGER NOT NULL,
+          process_start_time TEXT,
+          acquired_at TEXT NOT NULL,
+          heartbeat_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS heavy_waiters (
+          ticket INTEGER PRIMARY KEY AUTOINCREMENT,
+          waiter_id TEXT NOT NULL UNIQUE,
+          owner TEXT NOT NULL,
+          run_id TEXT,
+          group_id TEXT,
+          pid INTEGER NOT NULL,
+          process_start_time TEXT,
+          enqueued_at TEXT NOT NULL
+        );
+      `);
+      const missing = () => {
+        const present = new Set((db.prepare("PRAGMA table_info(heavy_leases)").all() as { name: string }[]).map((c) => c.name));
+        return Object.entries(ADDED_LEASE_COLUMNS).filter(([name]) => !present.has(name));
+      };
+      if (missing().length > 0) {
+        // Looks again, because another process may have added them in the meantime
+        inTransaction(db, () => {
+          for (const [name, type] of missing()) db.exec(`ALTER TABLE heavy_leases ADD COLUMN ${name} ${type};`);
+        });
+      }
+      return db;
+    } catch (err) {
+      db.close();
+      throw err;
+    }
+  }
+
+  /** The lanes of one program have the same process, and each question about it starts a `ps`. */
+  private askOnce(ask: (pid: number, startTime: string | null) => boolean): (pid: number, startTime: string | null) => boolean {
+    const answers = new Map<string, boolean>();
+    return (pid, startTime) => {
+      const key = `${pid} ${startTime}`;
+      const known = answers.get(key) ?? ask(pid, startTime);
+      answers.set(key, known);
+      return known;
+    };
+  }
+
+  /** The leases that something still needs: this program's, its worker's, or that of a run inside it. Starts `ps`, so never call it in a transaction. */
+  private heldLeaseIds(leases: LeaseRow[]): Set<string> {
+    const held = new Set<string>();
+    const isAlive = this.askOnce(this.isAliveFn);
+    for (const row of leases) {
+      const inUse =
+        // Nothing can be found out about a process on another computer
+        row.host !== os.hostname() ||
+        isAlive(row.pid, row.process_start_time) ||
+        (row.worker_pid !== null && this.isGroupAliveFn(row.worker_pid, row.worker_start_time));
+      if (!inUse) continue;
+      held.add(row.lease_id);
+      if (row.parent_lease_id) held.add(row.parent_lease_id);
+    }
+    return held;
+  }
+
+  private readLeases(db: Database): LeaseRow[] {
+    return db.query("SELECT * FROM heavy_leases").all() as LeaseRow[];
+  }
+
+  /** Removes what dead processes left behind. Finds out outside the transaction, because `ps` can take seconds on a busy computer. */
+  private reapDead(db: Database, ownWaiterId: string): void {
+    const leases = this.readLeases(db);
+    const waiters = db.query("SELECT * FROM heavy_waiters WHERE waiter_id <> ?").all(ownWaiterId) as WaiterRow[];
+    const held = this.heldLeaseIds(leases);
+    const deadLeases = leases.filter((row) => !held.has(row.lease_id));
+    const isAlive = this.askOnce(this.isAliveFn);
+    const deadWaiters = waiters.filter((row) => !isAlive(row.pid, row.process_start_time));
+    if (deadLeases.length === 0 && deadWaiters.length === 0) return;
+    inTransaction(db, () => {
+      // Not when a worker was attached since
+      for (const row of deadLeases) db.query("DELETE FROM heavy_leases WHERE lease_id = ? AND worker_pid IS ?").run(row.lease_id, row.worker_pid);
+      for (const row of deadWaiters) db.query("DELETE FROM heavy_waiters WHERE waiter_id = ?").run(row.waiter_id);
+    });
+  }
+
+  /** Why the computer has no room for one more next to `live` others, or null. */
+  private blockedBy(snap: HostCapacitySnapshot, live: number, maxParallel: number, owner: string): string | null {
+    const lanes = live + 1;
+    const memoryBelow = (floor: number): boolean => snap.availableMemoryBytes !== null && snap.availableMemoryBytes < floor;
+    if (live === 0) {
+      this.requireDiskFloor(snap);
+      const memBlocked = snap.memoryPressure === "critical" || (snap.memoryPressure !== "normal" && memoryBelow(this.minAvailableMemoryBytes));
+      return memBlocked ? `host memory pressure=${snap.memoryPressure}` : null;
+    }
+    if (lanes > maxParallel) return `host heavy slot busy (owner=${owner})`;
+    if (snap.memoryPressure !== "normal") return `no room for ${lanes} at once: host memory pressure=${snap.memoryPressure}`;
+    if (!(snap.loadAvg1m < snap.cpuCores)) return `no room for ${lanes} at once: load ${snap.loadAvg1m.toFixed(1)} on ${snap.cpuCores} cores`;
+    if (snap.freeDiskBytes !== null && snap.freeDiskBytes < this.minFreeDiskBytes * lanes) return `no room for ${lanes} at once: free disk space`;
+    if (memoryBelow(this.minAvailableMemoryBytes * lanes)) return `no room for ${lanes} at once: available memory`;
+    return null;
   }
 
   /**
-   * Acquires the host-wide heavy execution slot without throwing premature timeouts into cleanup.
-   * Respects AbortSignal for cooperative cancellation.
+   * Acquires a host-wide heavy execution slot without throwing premature timeouts into cleanup.
+   * Respects AbortSignal for cooperative cancellation. A run inside another SDD run shares the slot of that run: if it
+   * waited for its own, the two would wait for each other.
    */
-  async acquireHeavySlot(opts: {
-    targetDir: string;
-    owner: string;
-    signal?: AbortSignal;
-    /** Optional max wait for tests; omitted waits cooperatively until the slot clears or signal aborts. */
-    maxWaitMs?: number;
-  }): Promise<ResourceLeaseHandle> {
-    this.assertDiskHeadroom(opts.targetDir);
-    const dbPath = path.join(this.leaseDir, "governor.sqlite");
-    const db = new Database(dbPath, { create: true });
-    db.exec("PRAGMA journal_mode = WAL;");
-    db.exec("PRAGMA busy_timeout = 5000;");
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS heavy_leases (
-        slot_name TEXT PRIMARY KEY,
-        lease_id TEXT NOT NULL,
-        owner TEXT NOT NULL,
-        host TEXT NOT NULL,
-        pid INTEGER NOT NULL,
-        process_start_time TEXT,
-        acquired_at TEXT NOT NULL,
-        heartbeat_at TEXT NOT NULL
-      );
-    `);
-
-    const slotName = "heavy-slot-0";
-    const leaseId = `lease-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
-    const startMs = this.nowFn().getTime();
-    let announcedWait = false;
-
-    // ACID SQLite transaction for lease claim and identity-verified stale reclamation (Finding #14)
-    const tryAcquire = (): string | null => {
-      const nowIso = this.nowFn().toISOString();
-      const procStart = getProcessStartTime(process.pid);
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        const existing = db
-          .query("SELECT * FROM heavy_leases WHERE slot_name = ?")
-          .get(slotName) as Record<string, unknown> | null;
-        if (existing) {
-          const sameHost = String(existing.host) === os.hostname();
-          const alive =
-            sameHost &&
-            typeof existing.pid === "number" &&
-            this.isAliveFn(existing.pid, existing.process_start_time ? String(existing.process_start_time) : null);
-          if (alive || !sameHost) {
-            db.exec("ROLLBACK");
-            return null;
-          }
-          db.query("DELETE FROM heavy_leases WHERE slot_name = ? AND lease_id = ?").run(slotName, String(existing.lease_id));
-        }
-        db.query(`
-          INSERT INTO heavy_leases (slot_name, lease_id, owner, host, pid, process_start_time, acquired_at, heartbeat_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(slotName, leaseId, opts.owner, os.hostname(), process.pid, procStart, nowIso, nowIso);
-        db.exec("COMMIT");
-        return nowIso;
-      } catch (err) {
-        try {
-          db.exec("ROLLBACK");
-        } catch {
-          // ignore
-        }
-        throw err;
-      }
+  async acquireHeavySlot(opts: HeavySlotRequest): Promise<ResourceLeaseHandle> {
+    const stopWhenAborted = (): void => {
+      if (opts.signal?.aborted) throw new RunError("run-interrupted", `Resource admission aborted while waiting for heavy slot (${opts.owner}).`);
     };
-
+    stopWhenAborted();
+    let snap = this.assertDiskHeadroom(opts.targetDir);
+    // Anything that is no number allows one
+    const maxParallel = Number(opts.maxParallel) >= 1 ? Math.floor(Number(opts.maxParallel)) : 1;
+    const startMs = this.nowFn().getTime();
+    const id = `${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+    const waiterId = `waiter-${id}`;
+    const db = this.openDb();
+    let queued = false;
+    let handedOver = false;
     try {
+      const inherited = this.inheritLease(db, opts);
+      if (inherited) {
+        handedOver = true;
+        return inherited;
+      }
+
+      const processStart = getProcessStartTime(process.pid);
+      let announcedWait = false;
       while (true) {
-        if (opts.signal?.aborted) {
-          db.close();
-          throw new RunError("run-interrupted", `Resource admission aborted while waiting for heavy slot (${opts.owner}).`);
-        }
-
-        const snap = this.probeHostFn(opts.targetDir);
-        const memBlocked =
-          snap.memoryPressure === "critical" ||
-          (snap.memoryPressure !== "normal" &&
-            snap.availableMemoryBytes !== null &&
-            snap.availableMemoryBytes < this.minAvailableMemoryBytes);
-
-        const acquiredAt = !memBlocked ? tryAcquire() : null;
-        if (acquiredAt) {
-          let released = false;
-          const heartbeat = setInterval(() => {
-            if (released) return;
-            try {
-              db.query("UPDATE heavy_leases SET heartbeat_at = ? WHERE slot_name = ? AND lease_id = ?").run(
-                this.nowFn().toISOString(),
-                slotName,
-                leaseId,
-              );
-            } catch {
-              // ignore transient heartbeat failure
-            }
-          }, 10_000);
-          heartbeat.unref?.();
-
-          const release = () => {
-            if (released) return;
-            released = true;
-            clearInterval(heartbeat);
-            try {
-              db.exec("BEGIN IMMEDIATE");
-              db.query("DELETE FROM heavy_leases WHERE slot_name = ? AND lease_id = ?").run(slotName, leaseId);
-              db.exec("COMMIT");
-            } catch {
-              try {
-                db.exec("ROLLBACK");
-              } catch {
-                // ignore
-              }
-            } finally {
-              db.close();
-            }
-          };
-
-          return {
-            leaseId,
-            slotPath: dbPath,
-            acquiredAt,
-            release,
-          };
+        this.reapDead(db, waiterId);
+        const result = inTransaction(db, () => this.admitOrQueue(db, opts, { snap, maxParallel, leaseId: `lease-${id}`, waiterId, processStart }));
+        queued = "waitingFor" in result;
+        if ("slotName" in result) {
+          handedOver = true;
+          return this.ownLease(db, `lease-${id}`, result.slotName, result.acquiredAt);
         }
 
         if (!announcedWait) {
           announcedWait = true;
-          const reason = memBlocked
-            ? `WAITING_FOR_RESOURCES: host memory pressure=${snap.memoryPressure}`
-            : `WAITING_FOR_RESOURCES: host heavy slot busy (owner=${opts.owner})`;
-          this.onWaiting?.(reason);
+          this.onWaiting?.(`WAITING_FOR_RESOURCES: ${result.waitingFor}`);
         }
-
         if (opts.maxWaitMs !== undefined && this.nowFn().getTime() - startMs >= opts.maxWaitMs) {
-          db.close();
           throw new RunError("busy", `Timed out waiting for host heavy resource slot after ${opts.maxWaitMs}ms.`);
         }
-
-        await this.sleepFn(this.pollIntervalMs);
+        await this.sleepUnlessAborted(opts.signal);
+        stopWhenAborted();
+        snap = this.probeHostFn(opts.targetDir);
       }
-    } catch (err) {
-      try {
-        db.close();
-      } catch {
-        // already closed
+    } finally {
+      if (!handedOver) {
+        try {
+          // Left behind, it would hold up everyone after it for as long as this program runs
+          if (queued) db.query("DELETE FROM heavy_waiters WHERE waiter_id = ?").run(waiterId);
+        } catch {
+          // What stopped the wait is the error to report
+        } finally {
+          db.close();
+        }
       }
-      throw err;
     }
+  }
+
+  /** Runs in a transaction. Takes a slot when it is this one's turn and there is room, and otherwise makes sure that it is in the queue. */
+  private admitOrQueue(
+    db: Database,
+    opts: HeavySlotRequest,
+    own: { snap: HostCapacitySnapshot; maxParallel: number; leaseId: string; waiterId: string; processStart: string | null },
+  ): { slotName: string; acquiredAt: string } | { waitingFor: string } {
+    const nowIso = this.nowFn().toISOString();
+    const taken = new Set((db.query("SELECT slot_name FROM heavy_leases WHERE parent_lease_id IS NULL").all() as Pick<LeaseRow, "slot_name">[]).map((r) => r.slot_name));
+    const first = db.query("SELECT waiter_id FROM heavy_waiters ORDER BY ticket LIMIT 1").get() as Pick<WaiterRow, "waiter_id"> | null;
+    const myTurn = first === null || first.waiter_id === own.waiterId;
+    const waitingFor = myTurn ? this.blockedBy(own.snap, taken.size, own.maxParallel, opts.owner) : `host heavy slot busy (owner=${opts.owner}), others wait longer`;
+    if (waitingFor !== null) {
+      // Again when the row is gone: a computer that shares this folder cannot see that this process lives
+      db.query(`
+        INSERT INTO heavy_waiters (waiter_id, owner, run_id, group_id, pid, process_start_time, enqueued_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(waiter_id) DO NOTHING
+      `).run(own.waiterId, opts.owner, opts.runId ?? null, opts.groupId ?? null, process.pid, own.processStart, nowIso);
+      return { waitingFor };
+    }
+
+    let index = 0;
+    while (taken.has(slotNameAt(index))) index++;
+    db.query(`
+      INSERT INTO heavy_leases (slot_name, lease_id, owner, host, pid, process_start_time, acquired_at, heartbeat_at, run_id, group_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(slotNameAt(index), own.leaseId, opts.owner, os.hostname(), process.pid, own.processStart, nowIso, nowIso, opts.runId ?? null, opts.groupId ?? null);
+    db.query("DELETE FROM heavy_waiters WHERE waiter_id = ?").run(own.waiterId);
+    return { slotName: slotNameAt(index), acquiredAt: nowIso };
+  }
+
+  /** Ends early, and without an error, when the signal aborts. */
+  private sleepUnlessAborted(signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const done = () => {
+        signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      signal?.addEventListener("abort", done, { once: true });
+      this.sleepFn(this.pollIntervalMs).then(done, reject);
+    });
+  }
+
+  private ownLease(db: Database, leaseId: string, slotName: string, acquiredAt: string): ResourceLeaseHandle {
+    let released = false;
+    const heartbeat = setInterval(() => {
+      try {
+        db.query("UPDATE heavy_leases SET heartbeat_at = ? WHERE lease_id = ?").run(this.nowFn().toISOString(), leaseId);
+      } catch {
+        // ignore transient heartbeat failure
+      }
+    }, 10_000);
+    heartbeat.unref?.();
+    return {
+      leaseId,
+      slotPath: this.dbPath,
+      slotName,
+      acquiredAt,
+      inherited: false,
+      attachWorker: (workerPid) => {
+        if (released) return;
+        db.query("UPDATE heavy_leases SET worker_pid = ?, worker_start_time = ? WHERE lease_id = ?").run(workerPid, getProcessStartTime(workerPid), leaseId);
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        clearInterval(heartbeat);
+        try {
+          db.query("DELETE FROM heavy_leases WHERE lease_id = ? OR parent_lease_id = ?").run(leaseId, leaseId);
+        } catch {
+          // The next one to look removes it when this program has ended
+        } finally {
+          db.close();
+        }
+      },
+    };
+  }
+
+  /** The slot of the SDD run around this one, or null when there is none, or none that is still held. */
+  private inheritLease(db: Database, opts: HeavySlotRequest): ResourceLeaseHandle | null {
+    const leaseId = process.env[INHERITED_LEASE_ENV];
+    if (!leaseId) return null;
+    const family = this.readLeases(db).filter((row) => row.lease_id === leaseId || row.parent_lease_id === leaseId);
+    const parent = family.find((row) => row.lease_id === leaseId && row.parent_lease_id === null);
+    if (!parent || !this.heldLeaseIds(family).has(leaseId)) return null;
+
+    const nestedId = `nested-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+    let released = false;
+    return {
+      leaseId,
+      slotPath: this.dbPath,
+      slotName: parent.slot_name,
+      acquiredAt: parent.acquired_at,
+      inherited: true,
+      attachWorker: (workerPid) => {
+        if (released) return;
+        const workerStart = getProcessStartTime(workerPid);
+        const ownStart = getProcessStartTime(process.pid);
+        const nowIso = this.nowFn().toISOString();
+        inTransaction(db, () => {
+          const free = db.query("UPDATE heavy_leases SET worker_pid = ?, worker_start_time = ? WHERE lease_id = ? AND worker_pid IS NULL");
+          if (free.run(workerPid, workerStart, leaseId).changes > 0) return;
+          // The parent names the worker that this program runs in, and that one has to keep the slot taken as well
+          db.query(`
+            INSERT INTO heavy_leases (slot_name, lease_id, owner, host, pid, process_start_time, acquired_at, heartbeat_at, parent_lease_id, run_id, group_id, worker_pid, worker_start_time)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, lease_id, ?, ?, ?, ? FROM heavy_leases WHERE lease_id = ?
+            ON CONFLICT(slot_name) DO UPDATE SET worker_pid = excluded.worker_pid, worker_start_time = excluded.worker_start_time
+          `).run(nestedId, nestedId, opts.owner, os.hostname(), process.pid, ownStart, nowIso, nowIso, opts.runId ?? null, opts.groupId ?? null, workerPid, workerStart, leaseId);
+        });
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        try {
+          db.query("DELETE FROM heavy_leases WHERE lease_id = ?").run(nestedId);
+        } catch {
+          // Goes with the parent
+        } finally {
+          db.close();
+        }
+      },
+    };
   }
 }
