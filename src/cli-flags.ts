@@ -54,7 +54,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
 export const ALL_FLAGS = new Set<string>([
   "ablate", "actor", "all", "all-pending", "all-skills", "allow-actions", "allow-guardrail-edit", "allow-unknown",
   "answerer-driver", "answers-json", "apply", "approve", "auto-approve", "autonomous", "base", "cache-dir",
-  "catalog", "check", "context-graph", "continue", "contract", "control", "critique", "dag", "days", "dag-out", "db", "domain", "done",
+  "catalog", "check", "context-graph", "continue", "contract", "control", "critique", "dag", "dag-out", "days", "db", "domain", "done",
   "driver", "dry-run", "effort", "emit-constraints", "emit-plan", "engine", "export", "factory", "factory-runner", "file",
   "fixtures", "force", "from", "goal", "hook", "id", "if-changed", "implementer-driver", "incidents",
   "init-template", "initiative", "initiatives", "install-hook", "json", "judge-driver", "live", "max-concurrent",
