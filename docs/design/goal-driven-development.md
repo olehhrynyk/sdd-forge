@@ -1,0 +1,149 @@
+# Goal & Outcome-Driven Development — Implementation RFC (v4.1)
+
+> **Status:** Locked Implementation RFC (v4.1) — ready for Step 0 prerequisite fixes and Phase 1 implementation.
+
+---
+
+## 0. Prerequisite `fix/` Changes (Live Factory Bugs)
+
+Before building `src/goal/`, land four standalone regression-tested fixes for live bugs in `sdd factory`:
+
+| Fix | Live Bug | Required Fix |
+|---|---|---|
+| `worktree-committed-edits` | Workers that commit inside task worktrees return `merged: false` (`src/factory/worktree.ts`), mark the task done (`src/factory/orchestrator.ts`), and lose paid work on cleanup; or commit out-of-scope files alongside dirty allowed files. | Compute candidate tree via temporary `GIT_INDEX_FILE` + `git write-tree` covering committed + uncommitted + untracked edits; audit `base..tree`, merge that exact tree, and treat an empty diff as `no-change` (never `done`). |
+| `scope-guard-immutable-approvals` | `.sdd/prs/` is listed as ephemeral (`src/factory/scope-guard.ts`), allowing a worker to forge a human `gate_6_promote` approval and bypass `NO_UNDO` merge gates. | Remove `.sdd/prs/` from ephemeral allowlist; add `.sdd/prs/`, `.sdd/goals/`, `.sdd/tools.yaml`, `.claude/`, and `.mcp.json` to immutable protected paths. |
+| `vcs-swallowed-commit-failure` | `commitStage` (`src/factory/vcs/index.ts`) returns `null` when a pre-commit hook refuses, leaving `HEAD` stale while tests pass against uncommitted disk changes. | Fail loudly on any non-zero commit exit; never advance or claim a clean checkpoint when `git commit` failed. |
+| `spend-retry-accounting` | `SpendLimit` wraps retries while `meter` runs inside them — 3 billed attempts recorded `$3` in ledger but only `$1` in `spentUsd`. | Map one budget reservation to many `attemptId`s and settle every billed attempt against `SpendLimit`; add `code_reviewer` to `REVIEWERS`; isolate per-project pricing in `src/spend/usage.ts`. |
+
+---
+
+## 1. Fundamental Completion Invariants & State Machine
+
+The **Goal Coordinator** (`src/goal/`) is the sole authority over completion, aggregate budgets, cross-group integration, independent outcome verification, and delivery.
+
+### Explicit Goal State Machine
+```text
+PREFLIGHT → PLANNING → PLAN_GATE → EXECUTING → INTEGRATING
+          → READY_FOR_VERIFICATION → VERIFYING
+             ├── (all OUT-* valid)    → VERIFIED
+             │     ├── Phase 1 MVP    → HANDED_OFF   (local verified candidate handoff)
+             │     └── Phase 2+ Mode B → PR_OPEN → MERGED → DELIVERED
+             │     └── Phase 2+ Mode A → PR_OPEN → MERGED → POST_MERGE_VERIFYING → DELIVERED
+             ├── (failed, cap left)   → REPAIR_PENDING → EXECUTING
+             ├── (flaky / unresolved) → INCONCLUSIVE → WAITING_FOR_HUMAN
+             └── (cap exhausted)      → WAITING_FOR_HUMAN (Phase 1) / OBSERVER (Phase 2+)
+
+From any active state: PAUSED | WAITING_FOR_HUMAN | PAUSED_VENDOR_LIMIT |
+                       BUDGET_EXCEEDED | ENVIRONMENT_FAILURE | UNKNOWN_EFFECT |
+                       FAILED | CANCELLED
+```
+
+### Frozen-Candidate & Completion Predicates
+1. **Freeze Before Verification — Zero Post-Freeze Commits:**
+   - In coordinator-managed mode, reaching Factory **Gate 6** stops and transitions to **`READY_FOR_VERIFICATION`** (never asking a human to promote before `OUT-*` proofs exist).
+   - Freezing `candidateSha` **fails** unless every prior commit succeeded and the worktree is completely clean (`git status --porcelain` empty).
+   - **Zero commits after freeze:** In managed mode, PR metadata, verification attestations, and human approvals live in **`state.sqlite`** (never committed into the candidate tree or tracked `context.yaml`). Brain updates land in a **separate reviewed PR**.
+2. **Whole-Goal Delivery Predicates:**
+   - **Phase 1 (`HANDED_OFF`) & Mode B (Consolidated Integration PR):**
+     ```ts
+     const verified =
+       requiredGroups.every(isIntegrated) &&
+       expectedOutcomes.length > 0 &&
+       expectedOutcomes.every((o) =>
+         hasValidIndependentProof(o, candidateSha, specSha, verificationPlanSha),
+       ) &&
+       currentBaseSha === verifiedBaseSha;
+
+     const deliverable =
+       verified &&
+       requiredApprovals.every((a) => isCurrentInSqlite(a, candidateSha, planRevision));
+     ```
+   - **Mode A (Per-Group / Stacked PRs):** Separates *per-PR merge eligibility* (group's `candidateSha` passes its bound outcomes + Code Reviewer + SQLite approvals + `currentBaseSha === groupVerifiedBaseSha`) from *whole-goal `DELIVERED`* (all required PRs `MERGED` and `POST_MERGE_VERIFYING` proves every cross-group/whole-goal `OUT-*` on the post-merge base commit).
+3. **Candidate Mutation & Content-Addressed Tree-SHA Reuse Rule:** Any rebase, base-refresh, or edit that **changes the git tree SHA** (`git rev-parse <candidateSha>^{tree}`) invalidates prior proofs and **re-runs every required outcome**. Conversely, if nothing changed or a clean fast-forward/merge produces an **identical `treeSha`** (with identical pinned checker blobs, verification plan, and runtime/env digest), passing deterministic proofs are **reused from `state.sqlite` at `$0.00` compute** instead of redundantly re-running tests across stages or post-merge.
+
+---
+
+## 2. Core Architectural Principles
+
+1. **Single Coordinator Authority; Execution Engines Underneath:** Existing `sdd-full` (`src/factory/state-machine.ts`) and `direct-fix` (`src/fix.ts`) act as Execution Engines; parallelism and spikes are DAG composition patterns.
+2. **Independent Outcome Fidelity, Not Mere Coverage:** Structured user assertions, thresholds, units, populations, and fixture constraints are inherited mechanically into `verification_plan.yaml`. Every proof runs in a **fresh detached worktree at `candidateSha`** using pinned checker blobs and structured reporter outputs. Worker-written tests are supporting evidence only.
+3. **Honest Isolation Boundaries:** Bare `host-unrestricted` execution is explicitly labeled **trusted-local admission control** (not a malicious-code sandbox). Sensitive credentials require **`contained`** mode (`src/sandbox/runner.ts`), and **all external writes are prohibited in MVP**.
+4. **Managed Pre-Merge Cross-Vendor Code Review:** Every code-editing dispatch — including **all** code repairs (`wave`, `Stage 5`, `runtime_verify`) — runs through **`runManagedEdit()`** in an isolated task worktree → mechanical guards → cross-vendor `readonly` Code Reviewer → exact-tree merge.
+5. **Blast-Radius Gating (`UndoCostTier`):** `NO_UNDO` (migrations, deletions, external writes) is a **permanently closed lane** requiring human sign-off regardless of model confidence; open lanes weigh deterministic results → run trajectory → historical revert rate → model self-assessment last.
+6. **Adopt-Open-Source-Before-Build (Phase 2):** Architect evaluates mature OSS tools before proposing custom code, verified for registry identity, publisher, tarball hash, license, transitive lockfile diff, and install scripts, batched into one required human sign-off gate.
+7. **Human-Approved Continuous Learning & Cost-Per-Delivered-Outcome:** Post-run learnings (`PostRunProposalBundle`) — including `.sdd/brain/` hints (separate reviewed PR), script/skill promotions, subtractive cleanups, and redacted `sdd evolve` briefs — **always** require per-item human **Approve / Edit / Reject**, with repo-scoped `rejected_proposals` suppression and `$0.00` skip on clean runs.
+
+---
+
+## 3. Structured Outcome Fidelity & Independent Proof Contract
+
+### 3.1 Two-Layer Outcome Contract
+- **Layer 1 — Immutable Outcome Intents (`.sdd/goals/<id>/goal.yaml`):**
+  - Rejects empty `expected_outcomes[]`. Each `OUT-*` specifies `description`, `verification_kind` (`command | test | qa_browser | data_reconcile | metric | human_signoff`), and structured mechanical constraints (`assertions[]`, `metric`, `threshold`, `unit`, `population`, `fixture_constraints`, `min_tests_executed >= 1`).
+- **Layer 2 — Pinned Verification Plan (`.sdd/goals/<id>/verification_plan.yaml`):**
+  - **Phase 1:** Human-authored or human-approved executable verification bindings directly.
+  - **Phase 2+:** Architect proposes bindings inheriting every structured constraint mechanically; any non-mechanical semantic translation **always requires human approval**.
+  - **Immutable After Approval:** No agent may remove an `OUT-*`, lower a threshold, skip assertions, or convert an automated check to `human_signoff`.
+
+### 3.2 Definition of a Valid Independent Proof (`src/goal/verification.ts`)
+A proof for `OUT-*` on `candidateSha` is valid **if and only if ALL hold**:
+1. **Fresh Detached Checkout:** Executed in a clean detached git worktree checked out at exact `candidateSha`.
+2. **Allowlisted Environment:** Runs with an explicit allowlisted env (never ambient `process.env` or copied `.env`).
+3. **Pinned Checkers & Runner Config:** Checker scripts, test runner command, and test configuration are **restored from git blobs / hashes pinned at plan approval** — never read from the candidate's mutable `.sdd/tools.yaml` or test configs.
+4. **Structured Reporter Output & Exact Test IDs:** Names exact test IDs/targets and parses a **structured reporter artifact** (JSON / JUnit / TAP file written outside stdout truncation).
+5. **Strict Pass Criteria:** Exit code `0` AND `executed >= min_tests_executed` (`>= 1`) AND `failed === 0` AND `skipped === 0` (for required IDs) AND all structured thresholds met. Unresolved flakes transition to **`INCONCLUSIVE`**, never `VERIFIED`.
+6. **Worker-Written Tests Are Supporting Evidence Only:** Worker-authored tests cannot serve as the sole proof of an `OUT-*` unless explicitly promoted and pinned by a human at Plan Gate.
+7. **Content-Addressed Tree-SHA Proof Cache:** Every passing deterministic proof is indexed in `state.sqlite` by `sha256({ outcomeId, treeSha, checkerBlobsSha, verificationPlanSha, allowlistedEnvDigest })`. Identical `treeSha` reuses the proof across stages and clean merges at `$0.00`; any 1-byte tree/checker/plan/runtime change forces a fresh run. Outcomes marked `cacheable_by_tree: false` or `--no-proof-cache` always execute fresh.
+
+---
+
+## 4. Exclusive Coordinator Store, Effect Classification & Crash Recovery
+
+- **Exclusive Ownership & Stable `goalRunId`:** One coordinator process owns `(project, goalId)` via an atomic PID + process-start-time lease in `<resolveRepoStateDir>/goals/<project>/<id>/state.sqlite`. `goalRunId` is persisted and never overwritten by `Date.now()`.
+- **Two-Class Effect Reconciliation:**
+  - **Queryable effects** (Git commits/branches, PR state, evidence): reconcile deterministically against reality (`UNKNOWN_EFFECT` only if provider state genuinely cannot be resolved).
+  - **Unqueryable paid effects** (ephemeral LLM CLI calls): verify process-group tree is dead, charge full worst-case reservation, mark `abandoned`, and redispatch cleanly within budget.
+- **Hold-Back Disabled in Coordinator Worktrees:** Turn off `holdBackUserFiles` inside coordinator-owned worktrees; quarantine dirty crash files to an audit patch, then reset to last checkpoint commit.
+- **Durable Task Worktrees:** Store managed task worktrees under `resolveWorktreesDir()` so startup recovery finds finished unmerged work. Preserve completed sibling worktrees when one task fails.
+- **Persistent Allowances:** `repairsUsed` and `baseRefreshesUsed` persist in `state.sqlite` across plan revisions.
+
+---
+
+## 5. Managed Edit Seam (`runManagedEdit`) & `orchestrator.ts` Integration
+
+1. **`runManagedEdit()` for Every Code-Editing Dispatch:** Every task implementation and every code repair (`wave`, `Stage 5`, `runtime_verify`) executes in a durable task worktree:
+   - Compute `reviewedTreeSha` via temporary `GIT_INDEX_FILE` + `git write-tree` (committed + dirty + untracked). Empty diff → `no-change`.
+   - Audit `base..reviewedTreeSha` against `output_paths`, secret scanner, diff budget, and immutable protected paths (`.sdd/{config.yaml,constitution.md,goals,prs,tools.yaml}`, `.claude/`, `.mcp.json`, pinned checkers). Never read approvals from the git tree.
+   - Run mandatory pre-merge cross-vendor `readonly` Code Reviewer using `src/factory/review-rules.ts`. Findings charge the single persistent SQLite `repairsUsed` cap (escalating to human in Phase 1, Observer/Architect in Phase 2+).
+   - Merge exact `reviewedTreeSha` into the group branch.
+2. **`decorateDriver` Hook:** Applied to the raw driver inside `limitDriver` to attach `attemptId`s, resource leases, and process-group PID tracking without bypassing `SpendLimit`, backpressure, test gate, model checks, or doubt critic.
+
+---
+
+## 6. Per-Role Models & Strict Cross-Vendor Enforcement
+
+- Separate `GOAL_ROLES` registry in `src/models.ts` (never mutating `FACTORY_ROLES` or compiled product role tables).
+- Resolve exact executed model identity *after* aliases, `latest:`, presets, and env overrides; map to canonical model vendor (`anthropic | openai | google | meta | deepseek | qwen | mistral | ... | unknown`).
+- Default `policy.cross_vendor_review = "enforce"` with one explicit audited opt-out (`--allow-same-vendor-review`).
+
+---
+
+## 7. Resource Governor & Phase 1 Serial Execution
+
+- **Phase 1 (`src/factory/resource-governor.ts`):** Runs one worker at a time (`max_parallel_workers = 1`) under a host-wide atomic reservation pool (`resolveGlobalStateDir()`). Slot waits never time out into worktree cleanup; wave cleanup uses `Promise.allSettled`.
+- Accurate zero-dependency telemetry: dynamic `vm_stat` page size + macOS memory pressure/swap trends; Linux `MemAvailable` + cgroup v2 ceilings; sampled CPU + `loadavg`; `5 GB` free-disk floor; process-group leader spawning (`onSpawn`) + `(pid, startTime, command)` identity checks.
+- Composite inherited leases deferred to Phase 2 alongside multi-group parallelism and Service Harness.
+
+---
+
+## 8. Implementation Roadmap & Phase 1 File Map
+
+### Phase 1 — Resumable Single-Group Core & Independent Verification
+- **New Files (6):** `src/goal/{spec,store,coordinator,verification,engines/factory}.ts`, `src/factory/resource-governor.ts`
+- **Targeted In-Place Edits:** `src/factory/{orchestrator,worktree,user-changes,scope-guard,watchdog,drivers/index,vcs/index,problems,decision-guard}.ts`, `src/tools-runner.ts`, `src/spend/{limit,meter,ledger,usage}.ts`, `src/models.ts`, `src/cli.ts` (`sdd goal init | plan | run | resume | status | approve`)
+- **Phase 1 Exit Criterion:** Crash at every external-effect boundary and resume without repeating any completed paid call, without under-counting any interrupted paid call, and without losing repair limits; prove Factory `DONE` / Gate 6 cannot reach `VERIFIED → HANDED_OFF` when any required outcome is missing, skipped, 0-test, flaky (`INCONCLUSIVE`), weakened, tampered with, or stale against `candidateSha` / `baseSha`, while identical `treeSha` reuses proofs cleanly.
+
+### Phases 2 → 4
+- **Phase 2:** Architect/Planner (typed `{ from, reason: artifact | approval | mutex, ref }` edges, closed built-in `$0.00` Code Nodes, Adopt-OSS-Before-Build + `gate_oss_adoption`, isolated PoC engine), multi-group parallelism + composite inherited leases, Group Observer (`fast_path | adaptive | every_step`), Specialist spawning, Service Harness, Mid-Run Steering, Mode A/B delivery + full-rerun bounded base-refresh, extended `sdd-explainer` brownfield reality check, `direct-fix` & separate framework-root adapter, lean `.sdd/brain/` (separate reviewed PR + `sdd goal learn review`).
+- **Phase 3:** Typed `fingerprintRootCause()`, combined Escalation Dossier, two-pass at-most-once video capture + `qa-evidence.ts` isolation/quota/crash fixes, durable SQLite Factory UI + live SSE overlay + `scorecard.ts` (**Cost Per Delivered Outcome**).
+- **Phase 4:** `contained` (Docker/Podman isolation) & `RemoteNodeTarget`, operator-approved extensible Environment Resolvers (DBs, social networks, APIs, cloud/K8s), ROI-gated Brain FTS/PoC cache, and redacted `sdd evolve` feedback loop.
