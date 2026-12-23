@@ -11,12 +11,27 @@ import type {
   EffectRecord,
   EffectStatus,
   GoalApprovalRecord,
+  GoalDeliveryMode,
+  GoalDeliveryPhase,
+  GoalGroupEngine,
+  GoalGroupRecord,
+  GoalGroupStatus,
   GoalRunRecord,
   GoalStatus,
   OutcomeProofRecord,
   OwnerLockHandle,
   PendingEditRecord,
+  PlanApprovalRecord,
+  SettledFindingRecord,
 } from "./types.ts";
+
+/** Kept in `PRAGMA user_version`. */
+export const GOAL_DB_VERSION = 2;
+/** The group of everything a goal without an execution plan does. */
+export const DEFAULT_GROUP_ID = "default";
+
+const textOrNull = (value: unknown): string | null => (value ? String(value) : null);
+const roundUsd = (usd: number): number => Math.round(usd * 10_000) / 10_000;
 
 function sanitizeSegment(raw: string): string {
   return raw.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "default";
@@ -95,13 +110,145 @@ export class GoalStore {
     this.stateDir = resolveGoalStateDir(rootDir, projectId, goalId);
     this.dbPath = path.join(this.stateDir, "state.sqlite");
     this.db = new Database(this.dbPath, { create: true });
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA busy_timeout = 5000;");
-    this.db.exec("PRAGMA foreign_keys = ON;");
-    this.migrate();
+    try {
+      // First, because switching to WAL needs a lock too, and without a timeout it fails at once when another process has it
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA foreign_keys = ON;");
+      this.migrate();
+    } catch (err) {
+      this.db.close();
+      throw err;
+    }
   }
 
+  private schemaVersion(): number {
+    return (this.db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
+  }
+
+  private columnsOf(table: string): Set<string> {
+    return new Set((this.db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name));
+  }
+
+  /** Brings the database to `GOAL_DB_VERSION`, all of it or nothing. Databases from Phase 1 have the tables and version 0. */
   private migrate(): void {
+    // Reading a goal that is up to date must not wait for the process that works on it
+    if (this.schemaVersion() === GOAL_DB_VERSION) return;
+    this.db
+      .transaction(() => {
+        const from = this.schemaVersion(); // Another process may have done it while this one waited for the lock
+        if (from > GOAL_DB_VERSION) {
+          throw new RunError("settings", `${this.dbPath} was written by a newer version of sdd (schema ${from}, this one knows ${GOAL_DB_VERSION}). Update sdd first.`);
+        }
+        if (from < 1) this.createBaselineTables();
+        if (from < 2) this.upgradeToVersion2();
+        this.db.exec(`PRAGMA user_version = ${GOAL_DB_VERSION};`);
+      })
+      .immediate();
+  }
+
+  private upgradeToVersion2(): void {
+    const addColumns = (table: string, columns: Record<string, string>) => {
+      const present = this.columnsOf(table);
+      for (const [name, type] of Object.entries(columns)) {
+        if (!present.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type};`);
+      }
+    };
+    addColumns("goal_runs", {
+      execution_plan_sha: "TEXT",
+      delivery_mode: "TEXT NOT NULL DEFAULT 'local_handoff'",
+      delivery_phase: "TEXT NOT NULL DEFAULT 'none'",
+      pr_provider: "TEXT",
+      pr_repo: "TEXT",
+      pr_id: "TEXT",
+      pr_url: "TEXT",
+      pr_head_sha: "TEXT",
+      merged_sha: "TEXT",
+    });
+    addColumns("effects", { initiative_id: "TEXT" });
+    addColumns("approvals", { execution_plan_sha: "TEXT", verified_base_sha: "TEXT" });
+    // In Phase 1 a run had one initiative, so its money was spent for that one
+    this.db.exec(`
+      UPDATE effects
+      SET initiative_id = (SELECT initiative_id FROM goal_runs WHERE goal_runs.run_id = effects.run_id)
+      WHERE initiative_id IS NULL;
+    `);
+
+    // SQLite cannot change a primary key, so the table is built again
+    if (!this.columnsOf("pending_edits").has("group_id")) {
+      this.db.exec(`
+        CREATE TABLE pending_edits_v2 (
+          run_id TEXT NOT NULL,
+          plan_revision INTEGER NOT NULL,
+          group_id TEXT NOT NULL DEFAULT '${DEFAULT_GROUP_ID}',
+          task_id TEXT NOT NULL,
+          stage TEXT NOT NULL,
+          base_sha TEXT NOT NULL,
+          work_dir TEXT NOT NULL,
+          branch_name TEXT NOT NULL,
+          reviewed_tree_sha TEXT NOT NULL,
+          result_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (run_id, plan_revision, group_id, task_id, stage, base_sha)
+        );
+        INSERT INTO pending_edits_v2 (
+          run_id, plan_revision, group_id, task_id, stage, base_sha,
+          work_dir, branch_name, reviewed_tree_sha, result_json, updated_at
+        )
+        SELECT run_id, plan_revision, '${DEFAULT_GROUP_ID}', task_id, stage, base_sha,
+               work_dir, branch_name, reviewed_tree_sha, result_json, updated_at
+        FROM pending_edits;
+        DROP TABLE pending_edits;
+        ALTER TABLE pending_edits_v2 RENAME TO pending_edits;
+      `);
+    }
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS goal_groups (
+        run_id TEXT NOT NULL,
+        plan_revision INTEGER NOT NULL,
+        group_id TEXT NOT NULL,
+        group_hash TEXT NOT NULL,
+        engine TEXT NOT NULL,
+        initiative_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        base_sha TEXT,
+        head_sha TEXT,
+        tree_sha TEXT,
+        repairs_used INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, plan_revision, group_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS plan_approvals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        goal_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        gate_id TEXT NOT NULL,
+        plan_revision INTEGER NOT NULL,
+        spec_sha TEXT NOT NULL,
+        verification_plan_sha TEXT,
+        execution_plan_sha TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        notes TEXT,
+        approved_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS settled_findings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        goal_id TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        initiative_id TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        file_path TEXT,
+        created_at TEXT NOT NULL
+      );
+    `);
+  }
+
+  /** Version 1: the tables of Phase 1. Later columns come from the upgrades, so new and old databases take the same way. */
+  private createBaselineTables(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS goal_runs (
         goal_id TEXT PRIMARY KEY,
@@ -303,13 +450,38 @@ export class GoalStore {
       limitUsd: row.limit_usd !== null && row.limit_usd !== undefined ? Number(row.limit_usd) : null,
       problemCode: row.problem_code ? (String(row.problem_code) as ProblemCode) : null,
       problemDetail: row.problem_detail ? String(row.problem_detail) : null,
+      executionPlanSha: textOrNull(row.execution_plan_sha),
+      deliveryMode: String(row.delivery_mode) as GoalDeliveryMode,
+      deliveryPhase: String(row.delivery_phase) as GoalDeliveryPhase,
+      prProvider: textOrNull(row.pr_provider),
+      prRepo: textOrNull(row.pr_repo),
+      prId: textOrNull(row.pr_id),
+      prUrl: textOrNull(row.pr_url),
+      prHeadSha: textOrNull(row.pr_head_sha),
+      mergedSha: textOrNull(row.merged_sha),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
   }
 
-  upsertRun(run: GoalRunRecord): GoalRunRecord {
+  /** Delivery fields that are left out keep their value within the same run. `null` clears them. */
+  upsertRun(input: GoalRunRecord): GoalRunRecord {
     const updatedAt = this.now().toISOString();
+    const stored = this.getRun(input.goalId);
+    const kept = stored?.runId === input.runId ? stored : null;
+    const keep = <K extends keyof GoalRunRecord>(field: K) => (input[field] !== undefined ? input[field] : kept?.[field]);
+    const run = {
+      ...input,
+      executionPlanSha: keep("executionPlanSha") ?? null,
+      deliveryMode: keep("deliveryMode") ?? "local_handoff",
+      deliveryPhase: keep("deliveryPhase") ?? "none",
+      prProvider: keep("prProvider") ?? null,
+      prRepo: keep("prRepo") ?? null,
+      prId: keep("prId") ?? null,
+      prUrl: keep("prUrl") ?? null,
+      prHeadSha: keep("prHeadSha") ?? null,
+      mergedSha: keep("mergedSha") ?? null,
+    } satisfies GoalRunRecord;
     this.db
       .query(`
         INSERT INTO goal_runs (
@@ -317,8 +489,9 @@ export class GoalStore {
           base_branch, base_sha, candidate_sha, candidate_tree_sha, verified_base_sha,
           initiative_id, worktree_dir, branch_name, status, repairs_used,
           base_refreshes_used, spent_usd, limit_usd, problem_code, problem_detail,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          execution_plan_sha, delivery_mode, delivery_phase, pr_provider, pr_repo,
+          pr_id, pr_url, pr_head_sha, merged_sha, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(goal_id) DO UPDATE SET
           run_id = excluded.run_id,
           spec_sha = excluded.spec_sha,
@@ -339,6 +512,15 @@ export class GoalStore {
           limit_usd = excluded.limit_usd,
           problem_code = excluded.problem_code,
           problem_detail = excluded.problem_detail,
+          execution_plan_sha = excluded.execution_plan_sha,
+          delivery_mode = excluded.delivery_mode,
+          delivery_phase = excluded.delivery_phase,
+          pr_provider = excluded.pr_provider,
+          pr_repo = excluded.pr_repo,
+          pr_id = excluded.pr_id,
+          pr_url = excluded.pr_url,
+          pr_head_sha = excluded.pr_head_sha,
+          merged_sha = excluded.merged_sha,
           updated_at = excluded.updated_at
       `)
       .run(
@@ -362,6 +544,15 @@ export class GoalStore {
         run.limitUsd,
         run.problemCode,
         run.problemDetail,
+        run.executionPlanSha,
+        run.deliveryMode,
+        run.deliveryPhase,
+        run.prProvider,
+        run.prRepo,
+        run.prId,
+        run.prUrl,
+        run.prHeadSha,
+        run.mergedSha,
         run.createdAt,
         updatedAt,
       );
@@ -373,6 +564,8 @@ export class GoalStore {
     runId: string;
     planRevision: number;
     groupId: string;
+    /** Left out by goals without groups: all their money goes to the initiative of the run. */
+    initiativeId?: string | null;
     stepId: string;
     attempt: number;
     inputDigest: string;
@@ -388,6 +581,7 @@ export class GoalStore {
       runId: input.runId,
       planRevision: input.planRevision,
       groupId: input.groupId,
+      initiativeId: input.initiativeId ?? (input.groupId === DEFAULT_GROUP_ID ? this.initiativeOfRun(input.runId) : null),
       stepId: input.stepId,
       attempt: input.attempt,
       inputDigest: input.inputDigest,
@@ -404,16 +598,17 @@ export class GoalStore {
     this.db
       .query(`
         INSERT INTO effects (
-          effect_id, run_id, plan_revision, group_id, step_id, attempt, input_digest,
+          effect_id, run_id, plan_revision, group_id, initiative_id, step_id, attempt, input_digest,
           effect_class, status, pid, process_start_time, reserved_usd, settled_usd,
           metadata_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         rec.effectId,
         rec.runId,
         rec.planRevision,
         rec.groupId,
+        rec.initiativeId ?? null,
         rec.stepId,
         rec.attempt,
         rec.inputDigest,
@@ -428,6 +623,18 @@ export class GoalStore {
         rec.updatedAt,
       );
     return rec;
+  }
+
+  private initiativeOfRun(runId: string): string | null {
+    const row = this.db.query("SELECT initiative_id FROM goal_runs WHERE run_id = ?").get(runId) as { initiative_id: string } | null;
+    return row?.initiative_id ?? null;
+  }
+
+  /** A retry may get more or less money than the first try. What a crash charges has to follow. */
+  setEffectReservation(effectId: string, reservedUsd: number): void {
+    this.db
+      .query("UPDATE effects SET reserved_usd = ?, updated_at = ? WHERE effect_id = ? AND status = 'pending'")
+      .run(reservedUsd, this.now().toISOString(), effectId);
   }
 
   attachEffectPid(effectId: string, pid: number, processStartTime?: string | null): void {
@@ -491,7 +698,30 @@ export class GoalStore {
         WHERE run_id = ?
       `)
       .get(runId) as { total: number } | null;
-    return Math.round((row?.total ?? 0) * 10_000) / 10_000;
+    return roundUsd(row?.total ?? 0);
+  }
+
+  /** What an initiative's finished calls cost. Those are the calls that its own spend ledger knows about as well. */
+  nonAbandonedSettledSpendForInitiative(runId: string, initiativeId: string): number {
+    const row = this.db
+      .query(`
+        SELECT COALESCE(SUM(settled_usd), 0) AS total
+        FROM effects
+        WHERE run_id = ? AND initiative_id = ? AND status != 'abandoned' AND status != 'pending'
+      `)
+      .get(runId, initiativeId) as { total: number } | null;
+    return roundUsd(row?.total ?? 0);
+  }
+
+  /**
+   * The limit to give an initiative, for all its calls together: what the rest of the run has not used. The initiative's
+   * own finished calls are not subtracted here, because `SpendLimit` subtracts them from its ledger. A group that is
+   * planned again gets a new initiative, so what it spent before counts as the rest of the run.
+   * 0 or less means that no call may start; it is not rounded up. Null: the run has no limit.
+   */
+  computeRemainingLimitForInitiative(runId: string, initiativeId: string, limitUsd: number | null): number | null {
+    if (limitUsd === null) return null;
+    return roundUsd(limitUsd - (this.totalCommittedSpendUsd(runId) - this.nonAbandonedSettledSpendForInitiative(runId, initiativeId)));
   }
 
   private mapEffect(row: Record<string, unknown>): EffectRecord {
@@ -506,6 +736,7 @@ export class GoalStore {
       runId: String(row.run_id),
       planRevision: Number(row.plan_revision),
       groupId: String(row.group_id),
+      initiativeId: textOrNull(row.initiative_id),
       stepId: String(row.step_id),
       attempt: Number(row.attempt),
       inputDigest: String(row.input_digest),
@@ -600,6 +831,7 @@ export class GoalStore {
   getPendingEdit(key: {
     runId: string;
     planRevision: number;
+    groupId?: string;
     taskId: string;
     stage: string;
     baseSha: string;
@@ -607,13 +839,14 @@ export class GoalStore {
     const row = this.db
       .query(`
         SELECT * FROM pending_edits
-        WHERE run_id = ? AND plan_revision = ? AND task_id = ? AND stage = ? AND base_sha = ?
+        WHERE run_id = ? AND plan_revision = ? AND group_id = ? AND task_id = ? AND stage = ? AND base_sha = ?
       `)
-      .get(key.runId, key.planRevision, key.taskId, key.stage, key.baseSha) as Record<string, unknown> | null;
+      .get(key.runId, key.planRevision, key.groupId ?? DEFAULT_GROUP_ID, key.taskId, key.stage, key.baseSha) as Record<string, unknown> | null;
     if (!row) return null;
     return {
       runId: String(row.run_id),
       planRevision: Number(row.plan_revision),
+      groupId: String(row.group_id),
       taskId: String(row.task_id),
       stage: String(row.stage),
       baseSha: String(row.base_sha),
@@ -630,10 +863,10 @@ export class GoalStore {
     this.db
       .query(`
         INSERT INTO pending_edits (
-          run_id, plan_revision, task_id, stage, base_sha,
+          run_id, plan_revision, group_id, task_id, stage, base_sha,
           work_dir, branch_name, reviewed_tree_sha, result_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(run_id, plan_revision, task_id, stage, base_sha) DO UPDATE SET
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, plan_revision, group_id, task_id, stage, base_sha) DO UPDATE SET
           work_dir = excluded.work_dir,
           branch_name = excluded.branch_name,
           reviewed_tree_sha = excluded.reviewed_tree_sha,
@@ -643,6 +876,7 @@ export class GoalStore {
       .run(
         record.runId,
         record.planRevision,
+        record.groupId ?? DEFAULT_GROUP_ID,
         record.taskId,
         record.stage,
         record.baseSha,
@@ -657,6 +891,7 @@ export class GoalStore {
   clearPendingEdit(key: {
     runId: string;
     planRevision: number;
+    groupId?: string;
     taskId: string;
     stage: string;
     baseSha: string;
@@ -664,24 +899,30 @@ export class GoalStore {
     this.db
       .query(`
         DELETE FROM pending_edits
-        WHERE run_id = ? AND plan_revision = ? AND task_id = ? AND stage = ? AND base_sha = ?
+        WHERE run_id = ? AND plan_revision = ? AND group_id = ? AND task_id = ? AND stage = ? AND base_sha = ?
       `)
-      .run(key.runId, key.planRevision, key.taskId, key.stage, key.baseSha);
+      .run(key.runId, key.planRevision, key.groupId ?? DEFAULT_GROUP_ID, key.taskId, key.stage, key.baseSha);
   }
 
   /**
    * Finds a previously completed effect matching logical step + input digest so resume never replays
    * a completed paid call (Finding #13).
    */
-  findCompletedEffect(runId: string, planRevision: number, stepId: string, inputDigest: string): EffectRecord | null {
+  findCompletedEffect(
+    runId: string,
+    planRevision: number,
+    stepId: string,
+    inputDigest: string,
+    groupId: string = DEFAULT_GROUP_ID,
+  ): EffectRecord | null {
     const row = this.db
       .query(`
         SELECT * FROM effects
-        WHERE run_id = ? AND plan_revision = ? AND step_id = ? AND input_digest = ? AND status = 'completed'
+        WHERE run_id = ? AND plan_revision = ? AND group_id = ? AND step_id = ? AND input_digest = ? AND status = 'completed'
         ORDER BY updated_at DESC
         LIMIT 1
       `)
-      .get(runId, planRevision, stepId, inputDigest) as Record<string, unknown> | null;
+      .get(runId, planRevision, groupId, stepId, inputDigest) as Record<string, unknown> | null;
     return row ? this.mapEffect(row) : null;
   }
 
@@ -780,43 +1021,45 @@ export class GoalStore {
     planRevision: number;
     specSha: string;
     verificationPlanSha: string | null;
+    executionPlanSha?: string | null;
+    verifiedBaseSha?: string | null;
     notes?: string;
   }): GoalApprovalRecord {
-    const approvedAt = this.now().toISOString();
+    const record = {
+      ...input,
+      executionPlanSha: input.executionPlanSha ?? null,
+      verifiedBaseSha: input.verifiedBaseSha ?? null,
+      notes: input.notes ?? null,
+      approvedAt: this.now().toISOString(),
+    };
     const res = this.db
       .query(`
         INSERT INTO approvals (
-          goal_id, run_id, gate_id, actor, candidate_sha, plan_revision,
-          spec_sha, verification_plan_sha, notes, approved_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          goal_id, run_id, gate_id, actor, candidate_sha, plan_revision, spec_sha,
+          verification_plan_sha, execution_plan_sha, verified_base_sha, notes, approved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
-        input.goalId,
-        input.runId,
-        input.gateId,
-        input.actor,
-        input.candidateSha,
-        input.planRevision,
-        input.specSha,
-        input.verificationPlanSha,
-        input.notes ?? null,
-        approvedAt,
+        record.goalId,
+        record.runId,
+        record.gateId,
+        record.actor,
+        record.candidateSha,
+        record.planRevision,
+        record.specSha,
+        record.verificationPlanSha,
+        record.executionPlanSha,
+        record.verifiedBaseSha,
+        record.notes,
+        record.approvedAt,
       );
-    return {
-      id: Number(res.lastInsertRowid),
-      goalId: input.goalId,
-      runId: input.runId,
-      gateId: input.gateId,
-      actor: input.actor,
-      candidateSha: input.candidateSha,
-      planRevision: input.planRevision,
-      specSha: input.specSha,
-      verificationPlanSha: input.verificationPlanSha,
-      notes: input.notes ?? null,
-      approvedAt,
-    };
+    return { id: Number(res.lastInsertRowid), ...record };
   }
 
+  /**
+   * The newest approval of exactly this candidate. `runId`, `executionPlanSha` and `verifiedBaseSha` have to match as well
+   * when they are given; `null` matches only an approval that was recorded without one.
+   */
   hasCurrentApproval(query: {
     goalId: string;
     gateId: string;
@@ -824,29 +1067,36 @@ export class GoalStore {
     planRevision: number;
     specSha: string;
     verificationPlanSha: string | null;
+    runId?: string;
+    executionPlanSha?: string | null;
+    verifiedBaseSha?: string | null;
   }): GoalApprovalRecord | null {
+    const bound: Array<[column: string, value: string | number | null | undefined]> = [
+      ["goal_id", query.goalId],
+      ["gate_id", query.gateId],
+      ["candidate_sha", query.candidateSha],
+      ["plan_revision", query.planRevision],
+      ["spec_sha", query.specSha],
+      ["verification_plan_sha", query.verificationPlanSha],
+      ["run_id", query.runId],
+      ["execution_plan_sha", query.executionPlanSha],
+      ["verified_base_sha", query.verifiedBaseSha],
+    ];
+    const given = bound.flatMap(([column, value]) => (value === undefined ? [] : [{ column, value }]));
     const row = this.db
-      .query(`
-        SELECT * FROM approvals
-        WHERE goal_id = ?
-          AND gate_id = ?
-          AND candidate_sha = ?
-          AND plan_revision = ?
-          AND spec_sha = ?
-          AND (verification_plan_sha IS ? OR verification_plan_sha = ?)
-        ORDER BY id DESC
-        LIMIT 1
-      `)
-      .get(
-        query.goalId,
-        query.gateId,
-        query.candidateSha,
-        query.planRevision,
-        query.specSha,
-        query.verificationPlanSha,
-        query.verificationPlanSha,
-      ) as Record<string, unknown> | null;
-    if (!row) return null;
+      .query(`SELECT * FROM approvals WHERE ${given.map((g) => `${g.column} IS ?`).join(" AND ")} ORDER BY id DESC LIMIT 1`)
+      .get(...given.map((g) => g.value)) as Record<string, unknown> | null;
+    return row ? this.mapApproval(row) : null;
+  }
+
+  listApprovals(goalId: string): GoalApprovalRecord[] {
+    const rows = this.db
+      .query("SELECT * FROM approvals WHERE goal_id = ? ORDER BY id ASC")
+      .all(goalId) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapApproval(row));
+  }
+
+  private mapApproval(row: Record<string, unknown>): GoalApprovalRecord {
     return {
       id: Number(row.id),
       goalId: String(row.goal_id),
@@ -856,28 +1106,206 @@ export class GoalStore {
       candidateSha: String(row.candidate_sha),
       planRevision: Number(row.plan_revision),
       specSha: String(row.spec_sha),
-      verificationPlanSha: row.verification_plan_sha ? String(row.verification_plan_sha) : null,
-      notes: row.notes ? String(row.notes) : null,
+      verificationPlanSha: textOrNull(row.verification_plan_sha),
+      executionPlanSha: textOrNull(row.execution_plan_sha),
+      verifiedBaseSha: textOrNull(row.verified_base_sha),
+      notes: textOrNull(row.notes),
       approvedAt: String(row.approved_at),
     };
   }
 
-  listApprovals(goalId: string): GoalApprovalRecord[] {
+  upsertGroup(group: Omit<GoalGroupRecord, "updatedAt">): GoalGroupRecord {
+    const updatedAt = this.now().toISOString();
+    this.db
+      .query(`
+        INSERT INTO goal_groups (
+          run_id, plan_revision, group_id, group_hash, engine, initiative_id,
+          status, base_sha, head_sha, tree_sha, repairs_used, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, plan_revision, group_id) DO UPDATE SET
+          group_hash = excluded.group_hash,
+          engine = excluded.engine,
+          initiative_id = excluded.initiative_id,
+          status = excluded.status,
+          base_sha = excluded.base_sha,
+          head_sha = excluded.head_sha,
+          tree_sha = excluded.tree_sha,
+          repairs_used = excluded.repairs_used,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        group.runId,
+        group.planRevision,
+        group.groupId,
+        group.groupHash,
+        group.engine,
+        group.initiativeId,
+        group.status,
+        group.baseSha,
+        group.headSha,
+        group.treeSha,
+        group.repairsUsed,
+        updatedAt,
+      );
+    return { ...group, updatedAt };
+  }
+
+  getGroup(runId: string, planRevision: number, groupId: string): GoalGroupRecord | null {
+    const row = this.db
+      .query("SELECT * FROM goal_groups WHERE run_id = ? AND plan_revision = ? AND group_id = ?")
+      .get(runId, planRevision, groupId) as Record<string, unknown> | null;
+    return row ? this.mapGroup(row) : null;
+  }
+
+  /** In the order in which they were added. Without a revision: those of all revisions. */
+  listGroups(runId: string, planRevision?: number): GoalGroupRecord[] {
+    const rows = (
+      planRevision === undefined
+        ? this.db.query("SELECT * FROM goal_groups WHERE run_id = ? ORDER BY plan_revision ASC, rowid ASC").all(runId)
+        : this.db.query("SELECT * FROM goal_groups WHERE run_id = ? AND plan_revision = ? ORDER BY rowid ASC").all(runId, planRevision)
+    ) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapGroup(row));
+  }
+
+  /**
+   * The newest completed group with this hash, from any revision of the plan. Whether its commit is still part of the
+   * branch is for the caller to check.
+   */
+  findCompletedGroupByHash(runId: string, groupHash: string): GoalGroupRecord | null {
+    const row = this.db
+      .query(`
+        SELECT * FROM goal_groups
+        WHERE run_id = ? AND group_hash = ? AND status = 'completed'
+        ORDER BY plan_revision DESC, updated_at DESC, rowid DESC
+        LIMIT 1
+      `)
+      .get(runId, groupHash) as Record<string, unknown> | null;
+    return row ? this.mapGroup(row) : null;
+  }
+
+  private mapGroup(row: Record<string, unknown>): GoalGroupRecord {
+    return {
+      runId: String(row.run_id),
+      planRevision: Number(row.plan_revision),
+      groupId: String(row.group_id),
+      groupHash: String(row.group_hash),
+      engine: String(row.engine) as GoalGroupEngine,
+      initiativeId: String(row.initiative_id),
+      status: String(row.status) as GoalGroupStatus,
+      baseSha: textOrNull(row.base_sha),
+      headSha: textOrNull(row.head_sha),
+      treeSha: textOrNull(row.tree_sha),
+      repairsUsed: Number(row.repairs_used),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  recordPlanApproval(input: Omit<PlanApprovalRecord, "id" | "approvedAt" | "notes"> & { notes?: string | null }): PlanApprovalRecord {
+    const record = { ...input, notes: input.notes ?? null, approvedAt: this.now().toISOString() };
+    const res = this.db
+      .query(`
+        INSERT INTO plan_approvals (
+          goal_id, run_id, gate_id, plan_revision, spec_sha, verification_plan_sha,
+          execution_plan_sha, actor, notes, approved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        record.goalId,
+        record.runId,
+        record.gateId,
+        record.planRevision,
+        record.specSha,
+        record.verificationPlanSha,
+        record.executionPlanSha,
+        record.actor,
+        record.notes,
+        record.approvedAt,
+      );
+    return { id: Number(res.lastInsertRowid), ...record };
+  }
+
+  /** The newest approval of exactly this plan in this run. */
+  hasCurrentPlanApproval(
+    query: Pick<PlanApprovalRecord, "goalId" | "runId" | "gateId" | "planRevision" | "specSha" | "verificationPlanSha" | "executionPlanSha">,
+  ): PlanApprovalRecord | null {
+    const row = this.db
+      .query(`
+        SELECT * FROM plan_approvals
+        WHERE goal_id = ? AND run_id = ? AND gate_id = ? AND plan_revision = ?
+          AND spec_sha = ? AND verification_plan_sha IS ? AND execution_plan_sha = ?
+        ORDER BY id DESC
+        LIMIT 1
+      `)
+      .get(
+        query.goalId,
+        query.runId,
+        query.gateId,
+        query.planRevision,
+        query.specSha,
+        query.verificationPlanSha,
+        query.executionPlanSha,
+      ) as Record<string, unknown> | null;
+    return row ? this.mapPlanApproval(row) : null;
+  }
+
+  listPlanApprovals(goalId: string): PlanApprovalRecord[] {
     const rows = this.db
-      .query("SELECT * FROM approvals WHERE goal_id = ? ORDER BY id ASC")
+      .query("SELECT * FROM plan_approvals WHERE goal_id = ? ORDER BY id ASC")
       .all(goalId) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
+    return rows.map((row) => this.mapPlanApproval(row));
+  }
+
+  private mapPlanApproval(row: Record<string, unknown>): PlanApprovalRecord {
+    return {
       id: Number(row.id),
       goalId: String(row.goal_id),
       runId: String(row.run_id),
       gateId: String(row.gate_id),
-      actor: String(row.actor),
-      candidateSha: String(row.candidate_sha),
       planRevision: Number(row.plan_revision),
       specSha: String(row.spec_sha),
-      verificationPlanSha: row.verification_plan_sha ? String(row.verification_plan_sha) : null,
-      notes: row.notes ? String(row.notes) : null,
+      verificationPlanSha: textOrNull(row.verification_plan_sha),
+      executionPlanSha: String(row.execution_plan_sha),
+      actor: String(row.actor),
+      notes: textOrNull(row.notes),
       approvedAt: String(row.approved_at),
+    };
+  }
+
+  /** All or none. A finding that this group already has is not added again, so a crash after recording them does no harm. */
+  recordSettledFindings(findings: Array<Omit<SettledFindingRecord, "id" | "createdAt" | "filePath"> & { filePath?: string | null }>): void {
+    const createdAt = this.now().toISOString();
+    this.db
+      .transaction(() => {
+        for (const f of findings) {
+          const values = [f.runId, f.goalId, f.groupId, f.initiativeId, f.summary, f.filePath ?? null];
+          this.db
+            .query(`
+              INSERT INTO settled_findings (run_id, goal_id, group_id, initiative_id, summary, file_path, created_at)
+              SELECT ?, ?, ?, ?, ?, ?, ?
+              WHERE NOT EXISTS (
+                SELECT 1 FROM settled_findings
+                WHERE run_id = ? AND goal_id = ? AND group_id = ? AND initiative_id = ? AND summary = ? AND file_path IS ?
+              )
+            `)
+            .run(...values, createdAt, ...values);
+        }
+      })
+      .immediate();
+  }
+
+  listSettledFindingsForRun(runId: string): SettledFindingRecord[] {
+    const rows = this.db
+      .query("SELECT * FROM settled_findings WHERE run_id = ? ORDER BY id ASC")
+      .all(runId) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: Number(row.id),
+      runId: String(row.run_id),
+      goalId: String(row.goal_id),
+      groupId: String(row.group_id),
+      initiativeId: String(row.initiative_id),
+      summary: String(row.summary),
+      filePath: textOrNull(row.file_path),
+      createdAt: String(row.created_at),
     }));
   }
 

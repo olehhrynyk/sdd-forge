@@ -137,6 +137,97 @@ export interface LoadedGoalBundle {
   verificationPlanSha: string | null;
 }
 
+/** `local_handoff` ends with a verified local branch; `mode_b_pr` publishes a pull request and observes its merge. */
+export type GoalDeliveryMode = "local_handoff" | "mode_b_pr";
+/** How far delivery got. Kept apart from `GoalStatus`, so an error during delivery never sends a goal back to building. */
+export type GoalDeliveryPhase = "none" | "pr_open" | "merged" | "post_merge_verifying" | "delivered";
+export type GoalGroupEngine = "sdd-full" | "direct-fix";
+export type GoalGroupStatus = "pending" | "executing" | "completed" | "failed";
+
+export interface GoalGroupDependency {
+  from: string;
+  reason: "artifact" | "approval" | "mutex";
+  ref: string;
+}
+
+export interface GoalOssProposal {
+  package: string;
+  ecosystem: "npm" | "pip" | "cargo" | "binary";
+  version: string;
+  license: string;
+  publisher?: string;
+  registry_url?: string;
+  integrity?: string;
+  rationale: string;
+}
+
+export interface GoalGroupSpec {
+  id: string;
+  title: string;
+  engine: GoalGroupEngine;
+  objective: string;
+  output_paths?: string[];
+  file_hints?: string[];
+  outcome_ids: string[];
+  undo_tier?: "NO_UNDO" | "CLEANUP_UNDO" | "ONE_CLICK_UNDO";
+  depends_on?: GoalGroupDependency[];
+  max_files?: number;
+  max_lines?: number;
+}
+
+export interface GoalExecutionPlan {
+  schema_version: 1;
+  goal_id: string;
+  spec_sha: string;
+  verification_plan_sha: string;
+  delivery_mode: GoalDeliveryMode;
+  oss_proposals?: GoalOssProposal[];
+  groups: GoalGroupSpec[];
+}
+
+export interface GoalGroupRecord {
+  runId: string;
+  planRevision: number;
+  groupId: string;
+  /** Digest of the group's definition and of the artifacts it depends on. */
+  groupHash: string;
+  engine: GoalGroupEngine;
+  initiativeId: string;
+  status: GoalGroupStatus;
+  baseSha: string | null;
+  headSha: string | null;
+  treeSha: string | null;
+  repairsUsed: number;
+  updatedAt: string;
+}
+
+/** Approval of a plan before anything is built, so there is no candidate commit to bind it to. */
+export interface PlanApprovalRecord {
+  id: number;
+  goalId: string;
+  runId: string;
+  gateId: string;
+  planRevision: number;
+  specSha: string;
+  verificationPlanSha: string | null;
+  executionPlanSha: string;
+  actor: string;
+  notes: string | null;
+  approvedAt: string;
+}
+
+/** A blocking review finding that was settled in a completed group. */
+export interface SettledFindingRecord {
+  id: number;
+  runId: string;
+  goalId: string;
+  groupId: string;
+  initiativeId: string;
+  summary: string;
+  filePath: string | null;
+  createdAt: string;
+}
+
 export type EffectClass = "queryable" | "paid_llm";
 export type EffectStatus = "pending" | "completed" | "abandoned" | "failed" | "unknown";
 
@@ -145,6 +236,8 @@ export interface EffectRecord {
   runId: string;
   planRevision: number;
   groupId: string;
+  /** The initiative the money was spent for. A replanned group gets a new one. Null when nobody recorded it. */
+  initiativeId?: string | null;
   stepId: string;
   attempt: number;
   inputDigest: string;
@@ -162,6 +255,8 @@ export interface EffectRecord {
 export interface PendingEditRecord {
   runId: string;
   planRevision: number;
+  /** `default` when the goal has no groups. */
+  groupId?: string;
   taskId: string;
   stage: string;
   baseSha: string;
@@ -193,6 +288,15 @@ export interface GoalRunRecord {
   limitUsd: number | null;
   problemCode: ProblemCode | null;
   problemDetail: string | null;
+  executionPlanSha?: string | null;
+  deliveryMode?: GoalDeliveryMode;
+  deliveryPhase?: GoalDeliveryPhase;
+  prProvider?: string | null;
+  prRepo?: string | null;
+  prId?: string | null;
+  prUrl?: string | null;
+  prHeadSha?: string | null;
+  mergedSha?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -227,6 +331,8 @@ export interface GoalApprovalRecord {
   planRevision: number;
   specSha: string;
   verificationPlanSha: string | null;
+  executionPlanSha?: string | null;
+  verifiedBaseSha?: string | null;
   notes: string | null;
   approvedAt: string;
 }
