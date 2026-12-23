@@ -204,8 +204,12 @@ describe("Goal Phase 1 End-to-End Acceptance Suite", () => {
 
       const res = await runGoal({ rootDir: dir, goalId: "fail-outcome", driverId: "mock", mockHandler });
       expect(res.run.status).toBe("WAITING_FOR_HUMAN");
-      expect(res.run.problemCode).toBe("outcome-failed");
+      expect(["outcome-failed", "repair-gave-up"]).toContain(res.run.problemCode ?? "");
       expect(res.proofs[0].verdict).toBe("FAIL");
+      // Premature promotion approval on a failed/non-VERIFIED candidate MUST be refused (Finding #2)
+      expect(() =>
+        approveGoalGate({ rootDir: dir, goalId: "fail-outcome", gateId: "gate_6_promote", actor: "oleh-lead" }),
+      ).toThrow(/must be 'VERIFIED'/);
     } finally {
       if (prevGlobal === undefined) delete process.env.SDD_GLOBAL_STATE_DIR;
       else process.env.SDD_GLOBAL_STATE_DIR = prevGlobal;
@@ -252,9 +256,15 @@ describe("Goal Phase 1 End-to-End Acceptance Suite", () => {
     process.env.SDD_GLOBAL_STATE_DIR = globalState;
 
     try {
-      // Simulate a previous crashed process that left a pending $5.00 paid_llm effect + dirty files in worktree
+      // Simulate a previous crashed process that left a pending $5.00 paid_llm effect + dirty files in its goal worktree
       const store = new GoalStore(dir, projectId, "crash-resume");
       const baseSha = runGit(["rev-parse", "HEAD"], dir);
+      const crashedWt = path.join(globalState, "worktrees", "crash-resume-wt");
+      const crashedBranch = "goal/crash-resume/crashed";
+      fs.mkdirSync(path.dirname(crashedWt), { recursive: true });
+      runGit(["worktree", "add", "-b", crashedBranch, crashedWt, baseSha], dir);
+      fs.writeFileSync(path.join(crashedWt, "WIP_CRASH.txt"), "partial interrupted write\n", "utf8");
+
       store.upsertRun({
         goalId: "crash-resume",
         runId: "goal-crash-resume-run1",
@@ -267,8 +277,8 @@ describe("Goal Phase 1 End-to-End Acceptance Suite", () => {
         candidateTreeSha: null,
         verifiedBaseSha: null,
         initiativeId: "goal-crash-resume",
-        worktreeDir: null,
-        branchName: null,
+        worktreeDir: crashedWt,
+        branchName: crashedBranch,
         status: "EXECUTING",
         repairsUsed: 1,
         baseRefreshesUsed: 0,
@@ -292,7 +302,8 @@ describe("Goal Phase 1 End-to-End Acceptance Suite", () => {
       });
       store.close();
 
-      // Resume: interrupted $5.00 call is charged -> BUDGET_EXCEEDED without repeating any paid call, and repairsUsed=1 is preserved!
+      // Resume: interrupted $5.00 call is charged -> BUDGET_EXCEEDED without repeating any paid call,
+      // repairsUsed=1 is preserved, and dirty worktree files are quarantined & reset cleanly!
       let callsMade = 0;
       const res = await runGoal({
         rootDir: dir,
@@ -309,6 +320,9 @@ describe("Goal Phase 1 End-to-End Acceptance Suite", () => {
       expect(res.run.problemCode).toBe("budget");
       expect(res.run.spentUsd).toBe(5.0);
       expect(res.run.repairsUsed).toBe(1);
+      expect(res.quarantinedPatchPath).toBeTruthy();
+      expect(fs.existsSync(res.quarantinedPatchPath!)).toBe(true);
+      expect(fs.existsSync(path.join(crashedWt, "WIP_CRASH.txt"))).toBe(false);
     } finally {
       if (prevGlobal === undefined) delete process.env.SDD_GLOBAL_STATE_DIR;
       else process.env.SDD_GLOBAL_STATE_DIR = prevGlobal;
@@ -352,4 +366,44 @@ describe("Goal Phase 1 End-to-End Acceptance Suite", () => {
     expect(proc.exitCode).toBe(1);
     expect(new TextDecoder().decode(proc.stderr)).toContain("Not available to you");
   });
+
+  test("7. REPAIR_PENDING loop fixes a failed outcome within repair budget, and a new commit on the goal branch invalidates prior approval (Findings #1, #2, #15)", async () => {
+    const { dir, globalState } = setupGoalProduct("repair-loop");
+    const prevGlobal = process.env.SDD_GLOBAL_STATE_DIR;
+    process.env.SDD_GLOBAL_STATE_DIR = globalState;
+
+    try {
+      let implCalls = 0;
+      const mockHandler = (brief: WorkerBrief): WorkerResult => {
+        if (brief.role === "implementer") {
+          implCalls++;
+          // First attempt writes wrong value (41); REPAIR_PENDING fix cycle writes 42!
+          const val = implCalls === 1 ? 41 : 42;
+          fs.writeFileSync(path.join(brief.cwd, "src/feature.ts"), `export const answer = () => ${val};\n`, "utf8");
+          return { ok: true, summary: `Wrote ${val}`, durationMs: 5 };
+        }
+        return { ok: true, summary: "PASS", durationMs: 2, issues: [] };
+      };
+
+      const res1 = await runGoal({ rootDir: dir, goalId: "repair-loop", driverId: "mock", mockHandler });
+      expect(res1.run.status).toBe("VERIFIED");
+      expect(res1.run.repairsUsed).toBeGreaterThanOrEqual(1);
+      expect(res1.proofs[0].verdict).toBe("PASS");
+
+      // Approve verified candidate
+      approveGoalGate({ rootDir: dir, goalId: "repair-loop", gateId: "gate_6_promote", actor: "oleh-lead" });
+
+      // Now add a rogue commit onto the goal branch worktree -> prior approval MUST NOT hand off stale candidate (Finding #1)
+      fs.writeFileSync(path.join(res1.run.worktreeDir!, "src/feature.ts"), "export const answer = () => 42; // extra commit\n", "utf8");
+      runGit(["add", "src/feature.ts"], res1.run.worktreeDir!);
+      runGit(["commit", "-m", "extra commit after approval"], res1.run.worktreeDir!);
+
+      const res2 = await runGoal({ rootDir: dir, goalId: "repair-loop", driverId: "mock", mockHandler });
+      expect(res2.run.status).toBe("VERIFIED"); // Re-verified on new HEAD, NOT HANDED_OFF with stale approval!
+      expect(res2.run.candidateSha).not.toBe(res1.run.candidateSha);
+    } finally {
+      if (prevGlobal === undefined) delete process.env.SDD_GLOBAL_STATE_DIR;
+      else process.env.SDD_GLOBAL_STATE_DIR = prevGlobal;
+    }
+  }, 60_000);
 });

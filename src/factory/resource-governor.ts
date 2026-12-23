@@ -97,13 +97,15 @@ function parseLinuxMemory(): { availableMemoryBytes: number | null; pressure: Ho
   }
 
   // Respect Linux cgroup v2 memory ceiling when running inside a container
+  let effectiveTotal = os.totalmem();
   try {
     const maxRaw = fs.readFileSync("/sys/fs/cgroup/memory.max", "utf8").trim();
     const curRaw = fs.readFileSync("/sys/fs/cgroup/memory.current", "utf8").trim();
     if (maxRaw !== "max") {
       const limit = Number(maxRaw);
       const current = Number(curRaw);
-      if (Number.isFinite(limit) && Number.isFinite(current)) {
+      if (Number.isFinite(limit) && Number.isFinite(current) && limit > 0) {
+        effectiveTotal = Math.min(effectiveTotal, limit);
         const cgroupAvail = Math.max(0, limit - current);
         memAvailable = memAvailable === null ? cgroupAvail : Math.min(memAvailable, cgroupAvail);
       }
@@ -112,8 +114,7 @@ function parseLinuxMemory(): { availableMemoryBytes: number | null; pressure: Ho
     // Not in cgroup v2 or unreadable
   }
 
-  const total = os.totalmem();
-  const ratio = memAvailable !== null && total > 0 ? memAvailable / total : 1;
+  const ratio = memAvailable !== null && effectiveTotal > 0 ? memAvailable / effectiveTotal : 1;
   const pressure: HostCapacitySnapshot["memoryPressure"] =
     memAvailable === null ? "unknown" : ratio < 0.08 ? "critical" : ratio < 0.18 ? "warn" : "normal";
   return { availableMemoryBytes: memAvailable, pressure };
@@ -230,30 +231,40 @@ export class ResourceGovernor {
         acquiredAt: this.nowFn().toISOString(),
         heartbeatAt: this.nowFn().toISOString(),
       };
+      // Write complete payload to temp file then linkSync atomically so readers never see a partially written lock (Finding #14)
+      const tmpPath = path.join(this.leaseDir, `.lease-tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
       try {
-        const fd = fs.openSync(slotPath, "wx", 0o600);
+        fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
         try {
-          fs.writeSync(fd, JSON.stringify(payload, null, 2), 0, "utf8");
-        } finally {
-          fs.closeSync(fd);
+          fs.linkSync(tmpPath, slotPath);
+          return true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
         }
-        return true;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
-        try {
-          const existing = JSON.parse(fs.readFileSync(slotPath, "utf8")) as Partial<HeavyLeasePayload>;
-          if (
-            existing.host === os.hostname() &&
-            typeof existing.pid === "number" &&
-            !this.isAliveFn(existing.pid, existing.processStartTime ?? null)
-          ) {
-            fs.unlinkSync(slotPath);
-          }
-        } catch {
-          // Contended or unreadable
-        }
-        return false;
+      } finally {
+        fs.rmSync(tmpPath, { force: true });
       }
+      try {
+        const existing = JSON.parse(fs.readFileSync(slotPath, "utf8")) as Partial<HeavyLeasePayload>;
+        if (
+          existing.host === os.hostname() &&
+          typeof existing.pid === "number" &&
+          typeof existing.leaseId === "string" &&
+          !this.isAliveFn(existing.pid, existing.processStartTime ?? null)
+        ) {
+          // Rename stale lock away before unlink so a concurrent acquirer's fresh lock is never unlinked
+          const retired = path.join(this.leaseDir, `.stale-${existing.leaseId}-${crypto.randomBytes(3).toString("hex")}`);
+          try {
+            fs.renameSync(slotPath, retired);
+            fs.rmSync(retired, { force: true });
+          } catch {
+            // already reclaimed by another process
+          }
+        }
+      } catch {
+        // Contended or unreadable
+      }
+      return false;
     };
 
     while (true) {

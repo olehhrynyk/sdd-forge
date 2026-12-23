@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: f5b95b5d2180388cf6b5419fb1afa1acd03491d27a8eddb4de0ce659f18cb4ee
-// body-sha256: 38fde8defe1f39e7f121dd8fd62783d1c50069ac7a323590ba7d9e5bcc9aa3de
+// source-sha256: bc60564e34c6d5018142b8c94708baf9d98a3766b5149d71af89fc3f2f232090
+// body-sha256: 9a79004171fdf8ae5673458db96629a267a97467901183ce428f9da5e3036ce8
 // bun-version: 1.3.14
 // @bun
 
@@ -17,6 +17,7 @@ import os2 from "os";
 import path4 from "path";
 
 // src/spend/usage.ts
+import { AsyncLocalStorage } from "async_hooks";
 var price = (inputPer1M, outputPer1M, cacheReadPer1M) => ({
   inputPer1M,
   outputPer1M,
@@ -68,11 +69,13 @@ var FAMILY_GUESS = [
 ];
 var UNKNOWN_MODEL_PRICE = price(3, 15, 0.3);
 var ZERO_COST_MODELS = new Set(["mock", "deterministic", "human", "dry-run", "offline", ""]);
-var projectPricing = {};
+var pricingOfThisRun = new AsyncLocalStorage;
+var latestPricing = {};
+var currentPricing = () => pricingOfThisRun.getStore() ?? latestPricing;
 function bareModelName(model) {
   return model.replace(/^.*\//, "").replace(/^(?:[a-z-]+\.)?anthropic\./, "").replace(/\[.*\]$/, "").replace(/@.*$/, "").replace(/-v\d+(?::\d+)?$/, "").replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2}|latest|preview|low|medium|high|xhigh)$/, "");
 }
-function lookupModelPricing(model) {
+function lookupModelPricing(model, projectPricing = currentPricing()) {
   const name = model.trim().toLowerCase();
   const bare = bareModelName(name);
   const own = projectPricing[name] ?? projectPricing[bare];
@@ -86,14 +89,14 @@ function lookupModelPricing(model) {
   const family = FAMILY_GUESS.find(([re]) => re.test(name));
   return { pricing: family ? MODEL_PRICING_PER_1M[family[1]] : UNKNOWN_MODEL_PRICE, known: false };
 }
-var getModelPricing = (model) => lookupModelPricing(model).pricing;
+var getModelPricing = (model, projectPricing) => lookupModelPricing(model, projectPricing).pricing;
 var CLAUDE_CACHE_WRITE = { minutes: 1.25, hour: 2 };
 var isClaudeModel = (model) => /claude|^(opus|sonnet|haiku|fable)\b/i.test(model.trim());
-function calculateCostUsd(model, usage) {
+function calculateCostUsd(model, usage, projectPricing) {
   if (typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd)) {
     return Math.round(usage.costUsd * 1e6) / 1e6;
   }
-  const p = getModelPricing(model);
+  const p = getModelPricing(model, projectPricing);
   const writes = usage.cacheWriteTokens ?? 0;
   const forAnHour = Math.min(writes, usage.cacheWriteHourTokens ?? 0);
   const factor = isClaudeModel(model) ? CLAUDE_CACHE_WRITE : { minutes: 1, hour: 1 };
@@ -288,7 +291,7 @@ function runCommand(command, options = {}) {
 }
 
 // src/factory/problems.ts
-var NEEDS_A_CHANGE = new Set(["tests-failed", "check-failed", "review-blocked", "verify-failed", "repair-gave-up", "stalled", "no-change", "out-of-scope"]);
+var NEEDS_A_CHANGE = new Set(["tests-failed", "check-failed", "review-blocked", "verify-failed", "repair-gave-up", "stalled", "no-change", "out-of-scope", "outcome-failed"]);
 
 // src/factory/concurrency.ts
 function gitRevParse(option, cwd) {

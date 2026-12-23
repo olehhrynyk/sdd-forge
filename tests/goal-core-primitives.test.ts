@@ -85,7 +85,7 @@ describe("Goal Phase 1 Core Primitives", () => {
         spec,
         specSha,
       ),
-    ).toThrow(/cannot downgrade/);
+    ).toThrow(/cannot change verification_kind/);
 
     // Relaxed threshold (600 > 500) -> rejected
     expect(() =>
@@ -99,6 +99,7 @@ describe("Goal Phase 1 Core Primitives", () => {
               outcome_id: "OUT-1",
               verification_kind: "metric",
               argv: ["bun", "run", "bench.ts"],
+              reporter: { kind: "json-summary", output_path: "bench.json" },
               min_tests_executed: 5,
               metric: { metric: "p95_ms", operator: "<", threshold: 600, unit: "ms", population: "n>=50" },
             },
@@ -121,6 +122,7 @@ describe("Goal Phase 1 Core Primitives", () => {
               outcome_id: "OUT-1",
               verification_kind: "metric",
               argv: ["bun", "run", "bench.ts"],
+              reporter: { kind: "json-summary", output_path: "bench.json" },
               min_tests_executed: 1,
               metric: { metric: "p95_ms", operator: "<", threshold: 500, unit: "ms", population: "n>=50" },
             },
@@ -130,6 +132,20 @@ describe("Goal Phase 1 Core Primitives", () => {
         specSha,
       ),
     ).toThrow(/weakens min_tests_executed/);
+
+    // Rebinding metric/test intent to command argv:["true"] -> rejected (Finding #3)
+    expect(() =>
+      validateVerificationPlan(
+        {
+          schema_version: 1,
+          goal_id: spec.id,
+          spec_sha: specSha,
+          bindings: [{ outcome_id: "OUT-1", verification_kind: "command", argv: ["true"] }],
+        },
+        spec,
+        specSha,
+      ),
+    ).toThrow(/cannot change verification_kind/);
   });
 
   test("store.ts enforces exclusive owner lock, reconciles interrupted paid_llm effects without under-counting, and binds SQLite approvals to candidateSha", () => {
@@ -161,15 +177,40 @@ describe("Goal Phase 1 Core Primitives", () => {
       store.attachEffectPid("eff-1", 999999, "dead-start");
 
       const killed: number[] = [];
+      let alive = true;
       const abandoned = store.reconcileInterruptedPaidEffects("run-1", {
-        isAlive: () => true,
-        killPid: (pid) => killed.push(pid),
+        isAlive: () => alive,
+        killPid: (pid) => {
+          killed.push(pid);
+          alive = false;
+        },
       });
       expect(killed).toEqual([999999]);
       expect(abandoned).toHaveLength(1);
       expect(abandoned[0].status).toBe("abandoned");
       expect(abandoned[0].settledUsd).toBe(2.5);
       expect(store.totalCommittedSpendUsd("run-1")).toBe(2.5);
+
+      // Process that refuses to die MUST fail closed as unknown-effect instead of continuing (Finding #14)
+      store.recordEffectIntent({
+        effectId: "eff-stuck",
+        runId: "run-1",
+        planRevision: 1,
+        groupId: "g1",
+        stepId: "T-02",
+        attempt: 1,
+        inputDigest: "def",
+        effectClass: "paid_llm",
+        reservedUsd: 1.0,
+      });
+      store.attachEffectPid("eff-stuck", 888888, "stuck-start");
+      expect(() =>
+        store.reconcileInterruptedPaidEffects("run-1", {
+          isAlive: () => true,
+          killPid: () => {},
+        }),
+      ).toThrow(/could not be confirmed dead/);
+      expect(store.getEffect("eff-stuck")?.status).toBe("unknown");
 
       // SQLite approvals are bound to exact candidateSha
       store.recordApproval({
@@ -398,6 +439,16 @@ process.exit(0);
     });
     expect(unknownVendor.ok).toBe(false);
 
+    // Mixed live/mock cross-vendor -> blocked under enforce (Finding #11)
+    const mixedMock = checkCrossVendorReview({
+      workerDriver: "codex-cli",
+      workerModel: "gpt-6.3-astra",
+      reviewerDriver: "mock",
+      reviewerModel: "mock",
+    });
+    expect(mixedMock.ok).toBe(false);
+    expect(mixedMock.reason).toContain("Mixed live/mock");
+
     // Different verified vendors -> pass!
     const crossVendor = checkCrossVendorReview({
       workerDriver: "claude-cli",
@@ -486,5 +537,32 @@ process.exit(0);
     expect(refuseAgent("goal", "approve", { SDD_FACTORY_ROLE: "implementer" })).toContain("Not available to you");
     expect(refuseAgent("goal", "run", { SDD_FACTORY_ROLE: "implementer" })).toContain("Not available to you");
     expect(refuseAgent("goal", "status", { SDD_FACTORY_ROLE: "implementer" })).toBeNull();
+  });
+
+  test("verification.ts rejects flaky JUnit, inconsistent JSON counts, substring IDs, pre-existing stale reports, and digests allowlisted env values (Findings #4-#7)", async () => {
+    const { parseJunitXmlReport, parseJsonSummaryReport, computeAllowlistedEnvDigest } = await import("../src/goal/verification.ts");
+
+    // Flaky JUnit -> flaky > 0
+    const flakyXml = `<testsuite tests="1" failures="0"><testcase name="auth.login"><flakyFailure message="timeout"/></testcase></testsuite>`;
+    const parsedFlaky = parseJunitXmlReport(flakyXml);
+    expect(parsedFlaky.flaky).toBe(1);
+    expect(parsedFlaky.flakyIds).toEqual(["auth.login"]);
+
+    // Inconsistent JSON counts -> throws
+    expect(() => parseJsonSummaryReport(JSON.stringify({ executed: 2, passed: 2, failed: 1, skipped: 0 }))).toThrow(/Inconsistent report counts/);
+    expect(() => parseJsonSummaryReport(JSON.stringify({ executed: 1, passed: 1, failed: 0, failedIds: ["x"] }))).toThrow(/Inconsistent report/);
+
+    // Changing allowlisted env VALUE changes digest (Finding #7)
+    const prevFlag = process.env.GOAL_TEST_FEATURE_FLAG;
+    try {
+      process.env.GOAL_TEST_FEATURE_FLAG = "alpha";
+      const d1 = computeAllowlistedEnvDigest({ outcome_id: "OUT-1", verification_kind: "command", argv: ["true"], allow_env: ["GOAL_TEST_FEATURE_FLAG"] });
+      process.env.GOAL_TEST_FEATURE_FLAG = "beta";
+      const d2 = computeAllowlistedEnvDigest({ outcome_id: "OUT-1", verification_kind: "command", argv: ["true"], allow_env: ["GOAL_TEST_FEATURE_FLAG"] });
+      expect(d1).not.toBe(d2);
+    } finally {
+      if (prevFlag === undefined) delete process.env.GOAL_TEST_FEATURE_FLAG;
+      else process.env.GOAL_TEST_FEATURE_FLAG = prevFlag;
+    }
   });
 });

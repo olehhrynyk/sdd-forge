@@ -50,7 +50,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
     value: [
       "id", "root", "title", "goal", "base", "driver", "implementer-driver", "reviewer-driver",
       "verifier-driver", "model", "effort", "preset", "max-cost", "max-cost-usd", "gate", "actor", "note",
-      "command", "pin",
+      "command", "pin", "reporter-kind", "reporter-out", "test-ids",
     ],
     toggle: ["json", "allow-same-vendor-review", "no-proof-cache"],
   },
@@ -71,10 +71,10 @@ export const ALL_FLAGS = new Set<string>([
   "max-cost", "max-cost-usd", "max-proposals", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
   "name", "no-audit", "no-cache", "no-proof-cache", "no-run", "no-sessions", "note", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pin", "pinned",
   "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "quiet", "reason", "refresh",
-  "replace-existing", "requirements", "review-phases", "reviewer-driver", "root", "rung", "runtimes", "sandbox",
+  "replace-existing", "reporter-kind", "reporter-out", "requirements", "review-phases", "reviewer-driver", "root", "rung", "runtimes", "sandbox",
   "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "self-improve", "silence-timeout", "sizes",
   "skeptic-driver", "skill-scout", "skip-disk", "skip-gatekeepers", "source", "sources", "spec-engine",
-  "spec-engines", "stage", "staged", "status", "stdin", "strict", "tags", "target", "task", "text", "timeout",
+  "spec-engines", "stage", "staged", "status", "stdin", "strict", "tags", "target", "task", "test-ids", "text", "timeout",
   "title", "ts", "type", "undo-tier", "update-baseline", "upgrade", "url", "use", "vcs", "vcs-transport",
   "verifier-driver", "web", "yes",
 ]);

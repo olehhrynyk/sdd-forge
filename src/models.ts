@@ -222,15 +222,17 @@ export function checkCrossVendorReview(opts: {
     return { ok: true, policy, workerVendor, reviewerVendor, degraded: false };
   }
 
+  const mixedMockLive = (workerVendor === "mock") !== (reviewerVendor === "mock");
   const sameOrUnknown =
-    workerVendor === "unknown" || reviewerVendor === "unknown" || workerVendor === reviewerVendor;
+    mixedMockLive || workerVendor === "unknown" || reviewerVendor === "unknown" || workerVendor === reviewerVendor;
 
   if (!sameOrUnknown) {
     return { ok: true, policy, workerVendor, reviewerVendor, degraded: false };
   }
 
-  const detail =
-    workerVendor === "unknown" || reviewerVendor === "unknown"
+  const detail = mixedMockLive
+    ? `Mixed live/mock review is not valid cross-vendor independence: worker=${opts.workerDriver}/${opts.workerModel} (${workerVendor}), reviewer=${opts.reviewerDriver}/${opts.reviewerModel} (${reviewerVendor}).`
+    : workerVendor === "unknown" || reviewerVendor === "unknown"
       ? `Cannot verify cross-vendor review: worker=${opts.workerDriver}/${opts.workerModel} (${workerVendor}), reviewer=${opts.reviewerDriver}/${opts.reviewerModel} (${reviewerVendor}).`
       : `Worker and code_reviewer resolve to the same vendor '${workerVendor}' (${opts.workerDriver}/${opts.workerModel} vs ${opts.reviewerDriver}/${opts.reviewerModel}).`;
 

@@ -149,6 +149,16 @@ export class GoalStore {
         verified_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS coordinator_lock (
+        lock_name TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        host TEXT NOT NULL,
+        pid INTEGER NOT NULL,
+        process_start_time TEXT,
+        acquired_at TEXT NOT NULL,
+        heartbeat_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS approvals (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         goal_id TEXT NOT NULL,
@@ -170,62 +180,53 @@ export class GoalStore {
   }
 
   /**
-   * Acquires an exclusive coordinator ownership lock for this goal.
-   * Refuses concurrent ownership while an active PID/processStartTime holds the lock.
+   * Acquires an exclusive coordinator ownership lock transactionally inside SQLite (`BEGIN IMMEDIATE`),
+   * eliminating partial-write and stale-unlink races (Finding #14).
    */
   acquireOwnerLock(): OwnerLockHandle {
-    const lockPath = path.join(this.stateDir, "coordinator.lock");
     const ownerId = `coord-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-    const payload: OwnerLockPayload = {
-      ownerId,
-      host: os.hostname(),
-      pid: process.pid,
-      processStartTime: getProcessStartTime(process.pid),
-      acquiredAt: this.now().toISOString(),
-      heartbeatAt: this.now().toISOString(),
-    };
+    const host = os.hostname();
+    const startTime = getProcessStartTime(process.pid);
+    const nowIso = this.now().toISOString();
 
-    const tryCreate = (): boolean => {
-      try {
-        const fd = fs.openSync(lockPath, "wx", 0o600);
-        try {
-          fs.writeSync(fd, JSON.stringify(payload, null, 2), 0, "utf8");
-        } finally {
-          fs.closeSync(fd);
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const existing = this.db
+        .query("SELECT * FROM coordinator_lock WHERE lock_name = 'coordinator'")
+        .get() as Record<string, unknown> | null;
+      if (existing) {
+        const exHost = String(existing.host ?? "");
+        const exPid = Number(existing.pid ?? 0);
+        const exStart = existing.process_start_time ? String(existing.process_start_time) : null;
+        if (exHost === host && isProcessAliveWithIdentity(exPid, exStart)) {
+          this.db.exec("ROLLBACK;");
+          throw new RunError(
+            "busy",
+            `Goal coordinator is already running (pid=${exPid}, owner=${String(existing.owner_id)}).`,
+          );
         }
-        return true;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
-        return false;
       }
-    };
-
-    if (!tryCreate()) {
-      let existing: OwnerLockPayload | null = null;
+      this.db
+        .query(`
+          INSERT INTO coordinator_lock (lock_name, owner_id, host, pid, process_start_time, acquired_at, heartbeat_at)
+          VALUES ('coordinator', ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(lock_name) DO UPDATE SET
+            owner_id = excluded.owner_id,
+            host = excluded.host,
+            pid = excluded.pid,
+            process_start_time = excluded.process_start_time,
+            acquired_at = excluded.acquired_at,
+            heartbeat_at = excluded.heartbeat_at
+        `)
+        .run(ownerId, host, process.pid, startTime, nowIso, nowIso);
+      this.db.exec("COMMIT;");
+    } catch (err) {
       try {
-        existing = JSON.parse(fs.readFileSync(lockPath, "utf8")) as OwnerLockPayload;
+        this.db.exec("ROLLBACK;");
       } catch {
-        existing = null;
+        // already rolled back
       }
-      if (
-        existing &&
-        existing.host === os.hostname() &&
-        isProcessAliveWithIdentity(existing.pid, existing.processStartTime)
-      ) {
-        throw new RunError(
-          "busy",
-          `Goal coordinator is already running (pid=${existing.pid}, owner=${existing.ownerId}).`,
-        );
-      }
-      // Stale lock from a dead process — reclaim cleanly
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-        // ignore race
-      }
-      if (!tryCreate()) {
-        throw new RunError("busy", "Another goal coordinator acquired ownership concurrently.");
-      }
+      throw err;
     }
 
     let released = false;
@@ -233,14 +234,15 @@ export class GoalStore {
       if (released) return;
       released = true;
       try {
-        const cur = JSON.parse(fs.readFileSync(lockPath, "utf8")) as Partial<OwnerLockPayload>;
-        if (cur.ownerId === ownerId) fs.unlinkSync(lockPath);
+        this.db
+          .query("DELETE FROM coordinator_lock WHERE lock_name = 'coordinator' AND owner_id = ?")
+          .run(ownerId);
       } catch {
-        // already removed
+        // db may already be closed
       }
     };
 
-    return { ownerId, lockPath, release };
+    return { ownerId, lockPath: this.dbPath, release };
   }
 
   getRun(goalId: string): GoalRunRecord | null {
@@ -522,6 +524,20 @@ export class GoalStore {
       if (effect.effectClass !== "paid_llm") continue;
       if (effect.pid && isAlive(effect.pid, effect.processStartTime)) {
         killPid(effect.pid);
+        // Confirm process-group termination before marking abandoned (Finding #14)
+        const deadline = Date.now() + 1_500;
+        while (Date.now() < deadline && isAlive(effect.pid, effect.processStartTime)) {
+          Bun.sleepSync(40);
+        }
+        if (isAlive(effect.pid, effect.processStartTime)) {
+          this.settleEffect(effect.effectId, "unknown", Math.max(effect.settledUsd, effect.reservedUsd), {
+            unknownReason: `Process ${effect.pid} remained alive after termination attempt.`,
+          });
+          throw new RunError(
+            "unknown-effect",
+            `Interrupted paid worker process (pid=${effect.pid}, effect=${effect.effectId}) could not be confirmed dead.`,
+          );
+        }
       }
       const charged = Math.max(effect.settledUsd, effect.reservedUsd);
       abandoned.push(
@@ -532,6 +548,22 @@ export class GoalStore {
       );
     }
     return abandoned;
+  }
+
+  /**
+   * Finds a previously completed effect matching logical step + input digest so resume never replays
+   * a completed paid call (Finding #13).
+   */
+  findCompletedEffect(runId: string, planRevision: number, stepId: string, inputDigest: string): EffectRecord | null {
+    const row = this.db
+      .query(`
+        SELECT * FROM effects
+        WHERE run_id = ? AND plan_revision = ? AND step_id = ? AND input_digest = ? AND status = 'completed'
+        ORDER BY updated_at DESC
+        LIMIT 1
+      `)
+      .get(runId, planRevision, stepId, inputDigest) as Record<string, unknown> | null;
+    return row ? this.mapEffect(row) : null;
   }
 
   getCachedProof(proofKey: string): OutcomeProofRecord | null {

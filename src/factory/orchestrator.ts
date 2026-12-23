@@ -129,6 +129,8 @@ export interface ManagedPreMergeReviewContext {
   reviewedTreeSha: string;
   changedFiles: string[];
   outputPaths: string[];
+  /** Dispatches a reviewer brief through the Factory's full wrapped pipeline (SpendLimit, meter, backpressure, modelChosen). */
+  dispatchReviewer: (brief: WorkerBrief) => Promise<WorkerResult>;
 }
 
 export interface ManagedPreMergeReviewResult {
@@ -141,6 +143,8 @@ export interface ManagedPreMergeReviewResult {
 export interface CoordinatorManagedOptions {
   /** Stable caller-owned goalRunId (never overwritten by Date.now()). */
   goalRunId: string;
+  /** Inline goal contract delivered to planning/discovery/spec/implementation workers (Finding #9). */
+  goalContext?: { label: string; content: string };
   /** Extra protected paths (e.g., pinned checker blobs) blocked in every managed edit. */
   extraProtectedPaths?: string[];
   /** Applied to raw driver INSIDE limitDriver (so meterDriver, SpendLimit, backpressure, test gate, model checks stay intact). */
@@ -1614,6 +1618,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             reviewedTreeSha,
             changedFiles: changes.map((c) => c.path),
             outputPaths: edit.outputPaths,
+            dispatchReviewer: (reviewBrief) => getDriverForRole("code_reviewer").driver.dispatch(reviewBrief),
           });
           // The reviewer reads files, and what is merged is the tree. A process the worker left behind can make them differ
           const reviewed = new Set(changes.map((c) => c.path));
@@ -2806,6 +2811,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           ...(includeTickets ? collectTicketPointers() : []),
           ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
         ],
+        ...(managed?.goalContext ? { inlineContext: [managed.goalContext] } : {}),
         objective: `${
           isTwoStepQuestionGen
             ? `Generate concise, prioritized open_questions[] (with concrete options & recommended defaults) for all mandatory pack topics in ${contextPath}#discovery.open_questions (status: open). Do NOT auto-confirm decisions — pause so human or answerer agent can answer them.`

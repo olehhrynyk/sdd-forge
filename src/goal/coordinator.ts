@@ -4,6 +4,7 @@ import path from "node:path";
 import { resolveWorktreesDir } from "../factory/concurrency.ts";
 import { RunError, type ProblemCode } from "../factory/problems.ts";
 import { ResourceGovernor } from "../factory/resource-governor.ts";
+import { persistContext } from "../factory/state-machine.ts";
 import { quarantineAndResetCoordinatorWorktree } from "../factory/user-changes.ts";
 import type { MockWorkerHandler } from "../factory/drivers/index.ts";
 import type { WorkerDriver } from "../factory/types.ts";
@@ -11,7 +12,7 @@ import { initInitiative, loadProject } from "../loader.ts";
 import type { RoleFlag } from "../models.ts";
 import { runCommand } from "../run-command.ts";
 import type { FactoryDriverId, FactoryPresetId } from "../types.ts";
-import { runManagedFactoryEngine } from "./engines/factory.ts";
+import { commitLocalCheckpoint, freezeCleanCandidate, runManagedFactoryEngine } from "./engines/factory.ts";
 import { loadGoalBundle } from "./spec.ts";
 import { GoalStore } from "./store.ts";
 import type { GoalApprovalRecord, GoalRunRecord, OutcomeProofRecord } from "./types.ts";
@@ -33,7 +34,6 @@ export interface RunGoalOptions {
   noProofCache?: boolean;
   /** When true (default in Phase 1), requires an explicit SQLite human approval on candidateSha to reach HANDED_OFF. */
   requireHumanHandoff?: boolean;
-  /** Injectable governor for deterministic tests. */
   governor?: ResourceGovernor;
   now?: () => Date;
   onEvent?: (msg: string) => void;
@@ -63,6 +63,21 @@ function resolveBaseBranchAndSha(rootDir: string, preferred?: string): { baseBra
     throw new RunError("environment", `Cannot resolve base branch '${branch}': ${sha.stderr}`);
   }
   return { baseBranch: branch, baseSha: sha.stdout };
+}
+
+/**
+ * Reconciles live branch identity, cleanliness, HEAD SHA, and tree SHA in the coordinator worktree (Finding #1).
+ */
+function inspectGoalBranch(workDir: string, expectedBranch: string): { headSha: string; treeSha: string } {
+  const branch = runGit(["branch", "--show-current"], workDir);
+  if (!branch.ok || branch.stdout !== expectedBranch) {
+    throw new RunError(
+      "environment",
+      `Goal worktree branch mismatch: expected '${expectedBranch}', found '${branch.stdout || "(detached)"}'.`,
+    );
+  }
+  const frozen = freezeCleanCandidate(workDir);
+  return { headSha: frozen.candidateSha, treeSha: frozen.candidateTreeSha };
 }
 
 function ensureGoalWorktree(opts: {
@@ -115,13 +130,6 @@ function ensureGoalWorktree(opts: {
 
 /**
  * Primary Phase 1 Goal Coordinator entry point (`sdd goal run` / `sdd goal resume`).
- *
- * Enforces:
- * - Exclusive coordinator lock (`GoalStore.acquireOwnerLock()`)
- * - Crash reconciliation of interrupted `paid_llm` effects (charge full reservation -> abandoned, E6)
- * - Quarantine-and-reset of dirty coordinator worktree files on resume (E5)
- * - Frozen `candidateSha` strictly before independent outcome verification (E3, E4, E7)
- * - Exact completion predicate: all `OUT-*` proven on `candidateSha` + `currentBaseSha === verifiedBaseSha` + SQLite approval -> `VERIFIED -> HANDED_OFF`
  */
 export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResult> {
   const now = opts.now ?? (() => new Date());
@@ -150,12 +158,23 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
     const runId = existing?.runId ?? `goal-${bundle.spec.id}-${crypto.randomBytes(4).toString("hex")}`;
     const initiativeId = existing?.initiativeId ?? `goal-${bundle.spec.id}`;
     const limitUsd = opts.maxCostUsd ?? bundle.spec.policy?.max_cost_usd ?? existing?.limitUsd ?? null;
+    const maxTaskRepairs = Math.max(0, bundle.spec.policy?.max_task_repairs ?? 2);
+
+    // Advance planRevision & invalidate stale candidate/approvals whenever spec or verification plan changes (Finding #2)
+    const planChanged =
+      existing !== null &&
+      (existing.specSha !== bundle.specSha || existing.verificationPlanSha !== bundle.verificationPlanSha);
 
     let run: GoalRunRecord = existing
       ? {
           ...existing,
           specSha: bundle.specSha,
           verificationPlanSha: bundle.verificationPlanSha,
+          planRevision: planChanged ? existing.planRevision + 1 : existing.planRevision,
+          candidateSha: planChanged ? null : existing.candidateSha,
+          candidateTreeSha: planChanged ? null : existing.candidateTreeSha,
+          verifiedBaseSha: planChanged ? null : existing.verifiedBaseSha,
+          status: planChanged ? "PREFLIGHT" : existing.status,
           limitUsd,
         }
       : {
@@ -183,9 +202,29 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
           updatedAt: now().toISOString(),
         };
 
-    // Reconcile any interrupted paid LLM effects from a previous crashed process (E6)
+    if (planChanged) {
+      run = store.upsertRun(run);
+    }
+
+    // Reconcile any interrupted paid LLM effects from a previous crashed process (E6 + Finding #14)
     const abandoned = store.reconcileInterruptedPaidEffects(run.runId);
     run.spentUsd = store.totalCommittedSpendUsd(run.runId);
+
+    // If an existing coordinator worktree has dirty files from a crash, quarantine & reset them before any early exit (E5)
+    let quarantinedPatchPath: string | undefined;
+    if (run.worktreeDir && fs.existsSync(run.worktreeDir)) {
+      const quarantineRes = quarantineAndResetCoordinatorWorktree(
+        run.worktreeDir,
+        (tag, content) => store.writeQuarantinePatch(tag, content),
+        `resume-${run.runId}`,
+      );
+      if (quarantineRes.hadDirtyFiles) {
+        quarantinedPatchPath = quarantineRes.quarantinePatchPath;
+        opts.onEvent?.(
+          `[RECOVERY] Quarantined ${quarantineRes.dirtyFiles.length} dirty file(s) from interrupted effect -> ${quarantinedPatchPath}`,
+        );
+      }
+    }
 
     if (run.limitUsd !== null && run.spentUsd >= run.limitUsd) {
       run = store.upsertRun({
@@ -199,59 +238,11 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
         proofs: run.candidateTreeSha ? store.listProofsForTree(run.candidateTreeSha, bundle.verificationPlanSha) : [],
         approvals: store.listApprovals(bundle.spec.id),
         abandonedPaidEffects: abandoned.length,
+        quarantinedPatchPath,
       };
     }
 
-    // Check if already verified and waiting solely for human handoff approval on the frozen candidate
-    const requireHumanHandoff = opts.requireHumanHandoff ?? true;
-    const tryFinishHandoff = (candidateSha: string, candidateTreeSha: string, proofs: OutcomeProofRecord[]): GoalCoordinatorResult => {
-      const latestBase = resolveBaseBranchAndSha(rootDir, run.baseBranch).baseSha;
-      if (latestBase !== run.baseSha) {
-        run = store.upsertRun({
-          ...run,
-          status: "WAITING_FOR_HUMAN",
-          problemCode: "merge-refused",
-          problemDetail: `Base branch '${run.baseBranch}' moved from ${run.baseSha.slice(0, 8)} to ${latestBase.slice(0, 8)} since verification. Rebase and re-verify before handoff.`,
-        });
-        return { run, proofs, approvals: store.listApprovals(bundle.spec.id), abandonedPaidEffects: abandoned.length };
-      }
-
-      if (requireHumanHandoff) {
-        const approval = store.hasCurrentApproval({
-          goalId: bundle.spec.id,
-          gateId: "gate_6_promote",
-          candidateSha,
-          planRevision: run.planRevision,
-          specSha: bundle.specSha,
-          verificationPlanSha: bundle.verificationPlanSha,
-        });
-        if (!approval) {
-          run = store.upsertRun({
-            ...run,
-            candidateSha,
-            candidateTreeSha,
-            verifiedBaseSha: run.baseSha,
-            status: "VERIFIED",
-            problemCode: null,
-            problemDetail: `All ${proofs.length} outcome(s) verified on ${candidateSha.slice(0, 8)}. Run 'sdd goal approve --id ${bundle.spec.id} --gate gate_6_promote --actor <name>' to hand off.`,
-          });
-          return { run, proofs, approvals: store.listApprovals(bundle.spec.id), abandonedPaidEffects: abandoned.length };
-        }
-      }
-
-      run = store.upsertRun({
-        ...run,
-        candidateSha,
-        candidateTreeSha,
-        verifiedBaseSha: run.baseSha,
-        status: "HANDED_OFF",
-        problemCode: null,
-        problemDetail: null,
-      });
-      return { run, proofs, approvals: store.listApprovals(bundle.spec.id), abandonedPaidEffects: abandoned.length };
-    };
-
-    // Ensure coordinator-owned worktree exists; quarantine & reset any dirty files left by a crash (E5)
+    // Ensure coordinator-owned worktree exists; quarantine & reset any dirty files if it was just discovered/reused (E5)
     const wt = ensureGoalWorktree({
       rootDir,
       goalId: bundle.spec.id,
@@ -262,144 +253,293 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
     });
     run = store.upsertRun({ ...run, worktreeDir: wt.worktreeDir, branchName: wt.branchName });
 
-    let quarantinedPatchPath: string | undefined;
-    const quarantineRes = quarantineAndResetCoordinatorWorktree(
-      wt.workDir,
-      (tag, content) => store.writeQuarantinePatch(tag, content),
-      `resume-${run.runId}`,
-    );
-    if (quarantineRes.hadDirtyFiles) {
-      quarantinedPatchPath = quarantineRes.quarantinePatchPath;
-      opts.onEvent?.(
-        `[RECOVERY] Quarantined ${quarantineRes.dirtyFiles.length} dirty file(s) from interrupted effect -> ${quarantinedPatchPath}`,
+    if (!quarantinedPatchPath) {
+      const quarantineRes = quarantineAndResetCoordinatorWorktree(
+        wt.workDir,
+        (tag, content) => store.writeQuarantinePatch(tag, content),
+        `resume-${run.runId}`,
       );
+      if (quarantineRes.hadDirtyFiles) {
+        quarantinedPatchPath = quarantineRes.quarantinePatchPath;
+        opts.onEvent?.(
+          `[RECOVERY] Quarantined ${quarantineRes.dirtyFiles.length} dirty file(s) from interrupted effect -> ${quarantinedPatchPath}`,
+        );
+      }
     }
 
-    // If we already have a frozen candidateSha awaiting verification or handoff (e.g. after `sdd goal approve`), verify directly
-    let candidateSha = run.candidateSha;
-    let candidateTreeSha = run.candidateTreeSha;
+    const requireHumanHandoff = opts.requireHumanHandoff ?? true;
 
-    if (!candidateSha || (run.status !== "READY_FOR_VERIFICATION" && run.status !== "VERIFIED" && run.status !== "HANDED_OFF")) {
-      // Ensure sharded initiative exists inside the coordinator worktree
-      const initPath = path.join(wt.workDir, ".sdd", "initiatives", run.initiativeId, "context.yaml");
-      if (!fs.existsSync(initPath)) {
-        initInitiative(wt.workDir, { id: run.initiativeId, title: bundle.spec.title });
-      }
-
-      run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
-      const engineRes = await runManagedFactoryEngine({
-        workDir: wt.workDir,
-        goalRunId: run.runId,
-        initiativeId: run.initiativeId,
-        spec: bundle.spec,
-        plan: bundle.verificationPlan,
-        planRevision: run.planRevision,
-        store,
-        governor,
-        driverId: opts.driverId,
-        roleDrivers: opts.roleDrivers,
-        roleDriverInstances: opts.roleDriverInstances,
-        mockHandler: opts.mockHandler,
-        preset: opts.preset,
-        model: opts.model,
-        effort: opts.effort,
-        maxCostUsd: run.limitUsd !== null ? Math.max(0.01, run.limitUsd - run.spentUsd) : undefined,
-        maxWallMs: opts.maxWallMs,
-        allowSameVendorReview: opts.allowSameVendorReview,
-        onEvent: opts.onEvent,
-      });
-
-      run.repairsUsed = engineRes.repairsUsed;
-      run.spentUsd = engineRes.spentUsd;
-
-      if (engineRes.status !== "READY_FOR_VERIFICATION" || !engineRes.candidateSha || !engineRes.candidateTreeSha) {
-        const problemMap: Record<typeof engineRes.status, ProblemCode> = {
-          READY_FOR_VERIFICATION: "other",
-          WAITING_FOR_HUMAN: "other",
-          PAUSED_VENDOR_LIMIT: "vendor-limit",
-          BUDGET_EXCEEDED: "budget",
-          ENVIRONMENT_FAILURE: "environment",
-          BLOCKED: "review-blocked",
-        };
-        const statusMap =
-          engineRes.status === "BLOCKED" ? "WAITING_FOR_HUMAN" : engineRes.status;
+    const tryFinishHandoff = (
+      liveHeadSha: string,
+      liveTreeSha: string,
+      proofs: OutcomeProofRecord[],
+    ): GoalCoordinatorResult => {
+      // Re-verify live branch HEAD, cleanliness, and baseSha right before handoff (Finding #1)
+      const liveCheck = inspectGoalBranch(wt.workDir, wt.branchName);
+      if (liveCheck.headSha !== liveHeadSha || liveCheck.treeSha !== liveTreeSha) {
         run = store.upsertRun({
           ...run,
-          status: statusMap,
-          problemCode: problemMap[engineRes.status],
-          problemDetail: engineRes.reason ?? `Execution halted with ${engineRes.status}.`,
+          candidateSha: liveCheck.headSha,
+          candidateTreeSha: liveCheck.treeSha,
+          verifiedBaseSha: null,
+          status: "READY_FOR_VERIFICATION",
+          problemCode: "merge-refused",
+          problemDetail: `Goal branch '${wt.branchName}' moved from ${liveHeadSha.slice(0, 8)} to ${liveCheck.headSha.slice(0, 8)} during verification. Re-verify required.`,
         });
-        return {
-          run,
-          proofs: [],
-          approvals: store.listApprovals(bundle.spec.id),
-          abandonedPaidEffects: abandoned.length,
-          quarantinedPatchPath,
-        };
+        return { run, proofs, approvals: store.listApprovals(bundle.spec.id), abandonedPaidEffects: abandoned.length, quarantinedPatchPath };
       }
 
-      candidateSha = engineRes.candidateSha;
-      candidateTreeSha = engineRes.candidateTreeSha;
+      const latestBase = resolveBaseBranchAndSha(rootDir, run.baseBranch).baseSha;
+      if (latestBase !== run.baseSha) {
+        run = store.upsertRun({
+          ...run,
+          status: "WAITING_FOR_HUMAN",
+          problemCode: "merge-refused",
+          problemDetail: `Base branch '${run.baseBranch}' moved from ${run.baseSha.slice(0, 8)} to ${latestBase.slice(0, 8)} since verification. Rebase and re-verify before handoff.`,
+        });
+        return { run, proofs, approvals: store.listApprovals(bundle.spec.id), abandonedPaidEffects: abandoned.length, quarantinedPatchPath };
+      }
+
+      if (requireHumanHandoff) {
+        const approval = store.hasCurrentApproval({
+          goalId: bundle.spec.id,
+          gateId: "gate_6_promote",
+          candidateSha: liveHeadSha,
+          planRevision: run.planRevision,
+          specSha: bundle.specSha,
+          verificationPlanSha: bundle.verificationPlanSha,
+        });
+        if (!approval) {
+          run = store.upsertRun({
+            ...run,
+            candidateSha: liveHeadSha,
+            candidateTreeSha: liveTreeSha,
+            verifiedBaseSha: run.baseSha,
+            status: "VERIFIED",
+            problemCode: null,
+            problemDetail: `All ${proofs.length} outcome(s) verified on ${liveHeadSha.slice(0, 8)}. Run 'sdd goal approve --id ${bundle.spec.id} --gate gate_6_promote --actor <name>' to hand off.`,
+          });
+          return { run, proofs, approvals: store.listApprovals(bundle.spec.id), abandonedPaidEffects: abandoned.length, quarantinedPatchPath };
+        }
+      }
+
       run = store.upsertRun({
         ...run,
-        candidateSha,
-        candidateTreeSha,
-        status: "READY_FOR_VERIFICATION",
+        candidateSha: liveHeadSha,
+        candidateTreeSha: liveTreeSha,
+        verifiedBaseSha: run.baseSha,
+        status: "HANDED_OFF",
         problemCode: null,
         problemDetail: null,
       });
-    }
-
-    // Independent verification on exact frozen candidateSha (E7 + Tree-SHA Proof Cache)
-    run = store.upsertRun({ ...run, status: "VERIFYING" });
-    const verifyRes = await verifyCandidateOutcomes({
-      rootDir: wt.workDir,
-      store,
-      spec: bundle.spec,
-      specSha: bundle.specSha,
-      plan: bundle.verificationPlan,
-      verificationPlanSha: bundle.verificationPlanSha,
-      planRevision: run.planRevision,
-      candidateSha,
-      noProofCache: opts.noProofCache,
-      now,
-    });
-
-    if (verifyRes.status === "VERIFIED") {
-      const done = tryFinishHandoff(candidateSha, verifyRes.treeSha, verifyRes.proofs);
-      return { ...done, quarantinedPatchPath };
-    }
-
-    const problemCode: ProblemCode =
-      verifyRes.status === "INCONCLUSIVE"
-        ? "outcome-inconclusive"
-        : verifyRes.status === "WAITING_FOR_HUMAN"
-          ? "other"
-          : "outcome-failed";
-
-    const detail =
-      verifyRes.status === "WAITING_FOR_HUMAN"
-        ? `Awaiting human sign-off for outcome(s): ${verifyRes.awaitingApprovalOutcomes.join(", ")}.`
-        : verifyRes.status === "INCONCLUSIVE"
-          ? `Inconclusive outcome(s): ${verifyRes.inconclusiveOutcomes.join(", ")}.`
-          : `Failed outcome(s): ${verifyRes.failedOutcomes.join(", ")}.`;
-
-    run = store.upsertRun({
-      ...run,
-      candidateSha,
-      candidateTreeSha: verifyRes.treeSha,
-      status: verifyRes.status === "INCONCLUSIVE" ? "INCONCLUSIVE" : "WAITING_FOR_HUMAN",
-      problemCode,
-      problemDetail: detail,
-    });
-
-    return {
-      run,
-      proofs: verifyRes.proofs,
-      approvals: store.listApprovals(bundle.spec.id),
-      abandonedPaidEffects: abandoned.length,
-      quarantinedPatchPath,
+      return { run, proofs, approvals: store.listApprovals(bundle.spec.id), abandonedPaidEffects: abandoned.length, quarantinedPatchPath };
     };
+
+    // Bounded execution -> verification -> REPAIR_PENDING loop (Finding #15)
+    let lastProofs: OutcomeProofRecord[] = [];
+    for (let cycle = 0; cycle <= maxTaskRepairs; cycle++) {
+      // Reconcile live goal branch HEAD before deciding whether we can verify directly (Findings #1, #15)
+      const liveBranch = inspectGoalBranch(wt.workDir, wt.branchName);
+      const isVerifyOnlyResume =
+        run.candidateSha !== null &&
+        (run.status === "READY_FOR_VERIFICATION" ||
+          run.status === "VERIFYING" ||
+          run.status === "VERIFIED" ||
+          run.status === "HANDED_OFF" ||
+          (run.status === "WAITING_FOR_HUMAN" && run.problemCode === "other" && (run.problemDetail ?? "").includes("human sign-off")));
+
+      let candidateSha = run.candidateSha;
+      let candidateTreeSha = run.candidateTreeSha;
+
+      if (isVerifyOnlyResume) {
+        // Always bind verification to live HEAD (if someone added a commit on the goal branch, re-verify that commit!)
+        if (liveBranch.headSha !== candidateSha) {
+          candidateSha = liveBranch.headSha;
+          candidateTreeSha = liveBranch.treeSha;
+          run = store.upsertRun({
+            ...run,
+            candidateSha,
+            candidateTreeSha,
+            verifiedBaseSha: null,
+            status: "READY_FOR_VERIFICATION",
+          });
+        }
+      } else {
+        // Ensure sharded initiative exists & carries goal context before running Factory (Finding #9)
+        const initPath = path.join(wt.workDir, ".sdd", "initiatives", run.initiativeId, "context.yaml");
+        if (!fs.existsSync(initPath)) {
+          initInitiative(wt.workDir, { id: run.initiativeId, title: bundle.spec.title });
+          const initProj = loadProject(wt.workDir, { initiativeId: run.initiativeId });
+          initProj.context.initiative.title = `${bundle.spec.title} — ${bundle.spec.goal.slice(0, 140)}`;
+          persistContext(wt.workDir, initProj.context, initProj.contextPath);
+          commitLocalCheckpoint(wt.workDir, "init", `seed initiative ${run.initiativeId} for goal ${bundle.spec.id}`);
+        }
+
+        const wasRepairCycle = run.status === "REPAIR_PENDING";
+        run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
+        const engineRes = await runManagedFactoryEngine({
+          workDir: wt.workDir,
+          goalRunId: run.runId,
+          initiativeId: run.initiativeId,
+          spec: bundle.spec,
+          plan: bundle.verificationPlan,
+          planRevision: run.planRevision,
+          store,
+          governor,
+          driverId: opts.driverId,
+          roleDrivers: opts.roleDrivers,
+          roleDriverInstances: opts.roleDriverInstances,
+          mockHandler: opts.mockHandler,
+          preset: opts.preset,
+          model: opts.model,
+          effort: opts.effort,
+          cumulativeLimitUsd: run.limitUsd ?? undefined,
+          maxWallMs: opts.maxWallMs,
+          allowSameVendorReview: opts.allowSameVendorReview,
+          onEvent: opts.onEvent,
+        });
+
+        run.repairsUsed = engineRes.repairsUsed;
+        run.spentUsd = engineRes.spentUsd;
+
+        if (engineRes.status !== "READY_FOR_VERIFICATION" || !engineRes.candidateSha || !engineRes.candidateTreeSha) {
+          const problemMap: Record<typeof engineRes.status, ProblemCode> = {
+            READY_FOR_VERIFICATION: "other",
+            WAITING_FOR_HUMAN: "other",
+            PAUSED_VENDOR_LIMIT: "vendor-limit",
+            BUDGET_EXCEEDED: "budget",
+            ENVIRONMENT_FAILURE: "environment",
+            BLOCKED: "review-blocked",
+          };
+          const statusMap = engineRes.status === "BLOCKED" ? "WAITING_FOR_HUMAN" : engineRes.status;
+          const resolvedProblemCode: ProblemCode =
+            wasRepairCycle && (engineRes.problemCode === "no-change" || engineRes.problemCode === "repair-gave-up")
+              ? "repair-gave-up"
+              : (engineRes.problemCode ?? problemMap[engineRes.status]);
+          run = store.upsertRun({
+            ...run,
+            status: statusMap,
+            problemCode: resolvedProblemCode,
+            problemDetail: engineRes.reason ?? `Execution halted with ${engineRes.status}.`,
+          });
+          return {
+            run,
+            proofs: lastProofs,
+            approvals: store.listApprovals(bundle.spec.id),
+            abandonedPaidEffects: abandoned.length,
+            quarantinedPatchPath,
+          };
+        }
+
+        candidateSha = engineRes.candidateSha;
+        candidateTreeSha = engineRes.candidateTreeSha;
+        run = store.upsertRun({
+          ...run,
+          candidateSha,
+          candidateTreeSha,
+          status: "READY_FOR_VERIFICATION",
+          problemCode: null,
+          problemDetail: null,
+        });
+      }
+
+      // Independent verification on exact frozen live candidateSha (E7 + Tree-SHA Proof Cache)
+      run = store.upsertRun({ ...run, status: "VERIFYING" });
+      const verifyRes = await verifyCandidateOutcomes({
+        rootDir: wt.workDir,
+        store,
+        spec: bundle.spec,
+        specSha: bundle.specSha,
+        plan: bundle.verificationPlan,
+        verificationPlanSha: bundle.verificationPlanSha,
+        planRevision: run.planRevision,
+        candidateSha: candidateSha!,
+        noProofCache: opts.noProofCache,
+        now,
+      });
+      lastProofs = verifyRes.proofs;
+
+      if (verifyRes.status === "VERIFIED") {
+        return tryFinishHandoff(candidateSha!, verifyRes.treeSha, verifyRes.proofs);
+      }
+
+      // If outcomes FAILED and persistent repair budget remains -> transition REPAIR_PENDING and re-enter Factory (Finding #15)
+      if (verifyRes.status === "FAILED" && run.repairsUsed < maxTaskRepairs) {
+        const nextRepairs = run.repairsUsed + 1;
+        const failureSummaries = verifyRes.proofs
+          .filter((p) => p.verdict === "FAIL")
+          .map((p) => `${p.outcomeId}: ${p.summary}`);
+
+        // Inject failed outcome findings into initiative context so Factory runs a targeted managed fix cycle
+        const initProj = loadProject(wt.workDir, { initiativeId: run.initiativeId });
+        initProj.context.stage.current = "validation";
+        initProj.context.stage.status = "in_progress";
+        initProj.context.gates.gate_5_review = { ...initProj.context.gates.gate_5_review, status: "pending" };
+        initProj.context.issues = [
+          ...(initProj.context.issues ?? []),
+          ...verifyRes.proofs
+            .filter((p) => p.verdict === "FAIL")
+            .map((p) => ({
+              id: `OUTCOME-${p.outcomeId}-R${nextRepairs}`,
+              axis: "runtime" as const,
+              severity: "blocking" as const,
+              description: `Independent outcome ${p.outcomeId} failed on ${candidateSha!.slice(0, 8)}: ${p.summary}`,
+              evidence: p.outcomeId,
+              status: "open" as const,
+            })),
+        ];
+        persistContext(wt.workDir, initProj.context, initProj.contextPath);
+        commitLocalCheckpoint(wt.workDir, "repair_pending", `queue outcome repair #${nextRepairs}`);
+
+        run = store.upsertRun({
+          ...run,
+          candidateSha: null,
+          candidateTreeSha: null,
+          verifiedBaseSha: null,
+          repairsUsed: nextRepairs,
+          status: "REPAIR_PENDING",
+          problemCode: "outcome-failed",
+          problemDetail: `Outcome verification failed; starting repair ${nextRepairs}/${maxTaskRepairs}: ${failureSummaries.join("; ")}`,
+        });
+        opts.onEvent?.(`[GOAL] ${run.problemDetail}`);
+        continue;
+      }
+
+      const problemCode: ProblemCode =
+        verifyRes.status === "INCONCLUSIVE"
+          ? "outcome-inconclusive"
+          : verifyRes.status === "WAITING_FOR_HUMAN"
+            ? "other"
+            : run.repairsUsed >= maxTaskRepairs && maxTaskRepairs > 0
+              ? "repair-gave-up"
+              : "outcome-failed";
+
+      const detail =
+        verifyRes.status === "WAITING_FOR_HUMAN"
+          ? `Awaiting human sign-off for outcome(s): ${verifyRes.awaitingApprovalOutcomes.join(", ")}.`
+          : verifyRes.status === "INCONCLUSIVE"
+            ? `Inconclusive outcome(s): ${verifyRes.inconclusiveOutcomes.join(", ")}.`
+            : `Failed outcome(s): ${verifyRes.failedOutcomes.join(", ")} (repairs used: ${run.repairsUsed}/${maxTaskRepairs}).`;
+
+      run = store.upsertRun({
+        ...run,
+        candidateSha: candidateSha!,
+        candidateTreeSha: verifyRes.treeSha,
+        status: verifyRes.status === "INCONCLUSIVE" ? "INCONCLUSIVE" : "WAITING_FOR_HUMAN",
+        problemCode,
+        problemDetail: detail,
+      });
+
+      return {
+        run,
+        proofs: verifyRes.proofs,
+        approvals: store.listApprovals(bundle.spec.id),
+        abandonedPaidEffects: abandoned.length,
+        quarantinedPatchPath,
+      };
+    }
+
+    throw new RunError("repair-gave-up", `Goal '${bundle.spec.id}' exhausted repair loop.`);
   } finally {
     lock.release();
     store.close();
@@ -427,6 +567,11 @@ export function getGoalStatus(rootDir: string, goalId: string): {
   }
 }
 
+/**
+ * Records an authoritative SQLite human approval bound to exact `candidateSha`, `planRevision`,
+ * `specSha`, and `verificationPlanSha`. Promotion (`gate_6_promote`) strictly requires `status === "VERIFIED"`
+ * and a live branch HEAD matching `candidateSha` (Finding #2).
+ */
 export function approveGoalGate(opts: {
   rootDir: string;
   goalId: string;
@@ -439,11 +584,38 @@ export function approveGoalGate(opts: {
   const store = new GoalStore(opts.rootDir, project.config.project.id, bundle.spec.id);
   try {
     const run = store.getRun(bundle.spec.id);
-    if (!run || !run.candidateSha) {
+    if (!run) {
+      throw new RunError(
+        "settings",
+        `Cannot approve '${opts.gateId}' for goal '${opts.goalId}': no run exists yet. Run 'sdd goal run --id ${opts.goalId}' first.`,
+      );
+    }
+    if (run.specSha !== bundle.specSha || run.verificationPlanSha !== bundle.verificationPlanSha) {
+      throw new RunError(
+        "settings",
+        `Cannot approve '${opts.gateId}' for goal '${opts.goalId}': goal.yaml or verification_plan.yaml changed since last run. Re-run verification first.`,
+      );
+    }
+    if (opts.gateId === "gate_6_promote" && run.status !== "VERIFIED") {
+      throw new RunError(
+        "settings",
+        `Cannot approve promotion gate '${opts.gateId}' while goal status is '${run.status}' (must be 'VERIFIED' with all outcomes passing).`,
+      );
+    }
+    if (!run.candidateSha) {
       throw new RunError(
         "settings",
         `Cannot approve '${opts.gateId}' for goal '${opts.goalId}': no frozen candidateSha exists yet. Run 'sdd goal run --id ${opts.goalId}' first.`,
       );
+    }
+    if (run.worktreeDir && run.branchName && fs.existsSync(run.worktreeDir)) {
+      const liveHead = runGit(["rev-parse", "HEAD"], run.worktreeDir);
+      if (liveHead.ok && liveHead.stdout && liveHead.stdout !== run.candidateSha) {
+        throw new RunError(
+          "settings",
+          `Cannot approve '${opts.gateId}': goal branch HEAD (${liveHead.stdout.slice(0, 8)}) moved past verified candidateSha (${run.candidateSha.slice(0, 8)}). Re-verify first.`,
+        );
+      }
     }
     return store.recordApproval({
       goalId: bundle.spec.id,

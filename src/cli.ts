@@ -84,7 +84,8 @@ import {
 } from "./factory/operations.ts";
 import { runFactory } from "./factory/orchestrator.ts";
 import { approveGoalGate, getGoalStatus, runGoal } from "./goal/coordinator.ts";
-import { initGoalScaffold, loadGoalBundle, pinCheckerBlobs, saveVerificationPlan } from "./goal/spec.ts";
+import { initGoalScaffold, loadGoalSpecOnly, pinCheckerBlobs, saveVerificationPlan } from "./goal/spec.ts";
+import type { StructuredReporterKind } from "./goal/types.ts";
 import { parseCommandArgs } from "./tools-runner.ts";
 import { buildFactoryRetro, emitPostmortemConstraints, skipUnchangedRun } from "./factory/reliability.ts";
 import { INITIATIVE_ENV, refuseAgent } from "./factory/decision-guard.ts";
@@ -858,29 +859,49 @@ async function main() {
     }
 
     if (subcommand === "plan") {
-      const bundle = loadGoalBundle(rootDir, goalId);
+      // Load only goal.yaml so replanning works cleanly even when an older verification_plan.yaml is stale (Finding #8)
+      const base = loadGoalSpecOnly(rootDir, goalId);
       const rawCmd = typeof flags.command === "string" ? flags.command.trim() : "";
       if (!rawCmd) {
         console.error(`Pass --command "<cmd>" to bind verification checks for goal '${goalId}'.`);
         process.exit(1);
       }
-      const argv = parseCommandArgs(rawCmd);
+      const parsedArgv = parseCommandArgs(rawCmd);
       const pinList = typeof flags.pin === "string" ? flags.pin.split(",").map((s) => s.trim()).filter(Boolean) : [];
       const pinned = pinList.length > 0 ? pinCheckerBlobs(rootDir, pinList) : undefined;
+      const testIds = typeof flags["test-ids"] === "string"
+        ? flags["test-ids"].split(",").map((s) => s.trim()).filter(Boolean)
+        : undefined;
       const actor = typeof flags.actor === "string" ? flags.actor : (process.env.USER ?? "human");
       const nowIso = new Date().toISOString();
-      const bindings = bundle.spec.expected_outcomes.map((o) => ({
-        outcome_id: o.id,
-        verification_kind: o.verification_kind,
-        ...(o.verification_kind !== "human_signoff" ? { argv } : {}),
-        ...(pinned ? { pinned_checkers: pinned } : {}),
-        ...(o.min_tests_executed !== undefined ? { min_tests_executed: o.min_tests_executed } : {}),
-        ...(o.metric ? { metric: o.metric } : {}),
-        ...(o.cacheable_by_tree !== undefined ? { cacheable_by_tree: o.cacheable_by_tree } : {}),
-        human_approved: true,
-        approved_by: actor,
-        approved_at: nowIso,
-      }));
+      const explicitReporterKind = typeof flags["reporter-kind"] === "string" ? (flags["reporter-kind"].trim() as StructuredReporterKind) : undefined;
+      const explicitReporterOut = typeof flags["reporter-out"] === "string" ? flags["reporter-out"].trim() : undefined;
+
+      const bindings = base.spec.expected_outcomes.map((o) => {
+        const needsReporter = o.verification_kind === "test" || o.verification_kind === "qa_browser" || o.verification_kind === "metric";
+        const reporterKind: StructuredReporterKind | undefined = explicitReporterKind ?? (needsReporter ? "bun-junit" : undefined);
+        const reporterOut = explicitReporterOut ?? (needsReporter ? `.sdd/audit/goal-${goalId}-${o.id.toLowerCase()}.xml` : undefined);
+        const isBunTest = parsedArgv[0] === "bun" && parsedArgv[1] === "test";
+        const hasReporterFlag = parsedArgv.some((a) => a.startsWith("--reporter"));
+        const effectiveArgv =
+          reporterKind === "bun-junit" && reporterOut && isBunTest && !hasReporterFlag
+            ? [...parsedArgv, "--reporter=junit", `--reporter-outfile=${reporterOut}`]
+            : parsedArgv;
+        return {
+          outcome_id: o.id,
+          verification_kind: o.verification_kind,
+          ...(o.verification_kind !== "human_signoff" ? { argv: effectiveArgv } : {}),
+          ...(testIds && testIds.length > 0 ? { test_ids: testIds } : {}),
+          ...(reporterKind && reporterOut ? { reporter: { kind: reporterKind, output_path: reporterOut } } : {}),
+          ...(pinned ? { pinned_checkers: pinned } : {}),
+          ...(o.min_tests_executed !== undefined ? { min_tests_executed: o.min_tests_executed } : {}),
+          ...(o.metric ? { metric: o.metric } : {}),
+          ...(o.cacheable_by_tree !== undefined ? { cacheable_by_tree: o.cacheable_by_tree } : {}),
+          human_approved: true,
+          approved_by: actor,
+          approved_at: nowIso,
+        };
+      });
       const saved = saveVerificationPlan(rootDir, goalId, bindings);
       console.log(`Saved pinned verification plan (${saved.verificationPlanSha.slice(0, 12)}): ${path.relative(rootDir, saved.verificationPlanPath)}`);
       return;
@@ -946,7 +967,7 @@ async function main() {
       maxCostUsd: maxCost !== undefined && Number.isFinite(maxCost) ? maxCost : undefined,
       allowSameVendorReview: Boolean(flags["allow-same-vendor-review"]),
       noProofCache: Boolean(flags["no-proof-cache"]),
-      onEvent: (msg) => console.log(msg),
+      onEvent: (msg) => (flags.json ? console.error(msg) : console.log(msg)),
     });
 
     if (flags.json) {

@@ -5,7 +5,7 @@ import { resolveWorktreesDir } from "../factory/concurrency.ts";
 import { RunError } from "../factory/problems.ts";
 import { runCommand } from "../run-command.ts";
 import { buildAllowlistedVerificationEnv, runArgvAllowlisted } from "../tools-runner.ts";
-import { canonicalJson, sha256Text } from "./spec.ts";
+import { canonicalJson, normalizeSafeRepoRelPath, sha256Text } from "./spec.ts";
 import type { GoalStore } from "./store.ts";
 import type {
   GoalOutcomeIntent,
@@ -22,9 +22,11 @@ export interface ParsedStructuredReport {
   passed: number;
   failed: number;
   skipped: number;
+  flaky: number;
   executedIds: string[];
   failedIds: string[];
   skippedIds: string[];
+  flakyIds: string[];
   metrics: Record<string, number>;
 }
 
@@ -75,19 +77,29 @@ export function computeCheckerBlobsSha(pinned?: PinnedCheckerBlob[]): string {
   return sha256Text(canonicalJson(sorted));
 }
 
+/**
+ * Hashes actual resolved allowlisted env VALUES (not just keys!) plus runtime & binary identity,
+ * so changing any allowlisted feature flag or toolchain invalidates the Tree-SHA proof cache.
+ */
 export function computeAllowlistedEnvDigest(binding: VerificationBinding): string {
   const { env } = buildAllowlistedVerificationEnv({
     allowEnv: binding.allow_env,
     envValues: binding.env_values,
   });
+  const sortedEnvValues: Record<string, string> = {};
+  for (const key of Object.keys(env).sort()) {
+    sortedEnvValues[key] = env[key];
+  }
+  const binary = binding.argv?.[0] ?? "";
+  const resolvedBin = binary ? (Bun.which(binary, { PATH: env.PATH }) ?? binary) : "";
   return sha256Text(
     canonicalJson({
       bunVersion: Bun.version,
       platform: process.platform,
       arch: process.arch,
-      allowEnv: [...(binding.allow_env ?? [])].sort(),
-      envValues: binding.env_values ?? {},
-      resolvedKeys: Object.keys(env).sort(),
+      argv: binding.argv ?? [],
+      resolvedBin,
+      env: sortedEnvValues,
     }),
   );
 }
@@ -117,10 +129,35 @@ export function evaluateMetricConstraint(constraint: OutcomeMetricConstraint, va
   }
 }
 
+/**
+ * Resolves a repo-relative path strictly inside `baseDir`, rejecting traversal and symlinks
+ * at every ancestor segment and at the target itself.
+ */
+export function resolveConfinedNoSymlink(baseDir: string, rawRelPath: string, label: string): string {
+  const rel = normalizeSafeRepoRelPath(rawRelPath, label);
+  const realBase = fs.realpathSync(baseDir);
+  const segments = rel.split("/");
+  let cur = realBase;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    const stat = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (stat && stat.isSymbolicLink()) {
+      throw new RunError("check-failed", `Refused symlink at '${rel}' (${label}).`);
+    }
+  }
+  const normalizedTarget = path.resolve(cur);
+  if (!normalizedTarget.startsWith(realBase + path.sep)) {
+    throw new RunError("check-failed", `Path '${rel}' escapes verification checkout (${label}).`);
+  }
+  return normalizedTarget;
+}
+
 export function parseJunitXmlReport(xml: string): ParsedStructuredReport {
   const executedIds: string[] = [];
   const failedIds: string[] = [];
   const skippedIds: string[] = [];
+  const flakyIds: string[] = [];
+  const seenOutcomes = new Map<string, { pass: number; fail: number }>();
 
   const caseRe = /<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g;
   for (const match of xml.matchAll(caseRe)) {
@@ -130,16 +167,31 @@ export function parseJunitXmlReport(xml: string): ParsedStructuredReport {
     const classMatch = attrs.match(/\bclassname="([^"]+)"/);
     const testId = nameMatch?.[1] ?? classMatch?.[1] ?? `case-${executedIds.length + 1}`;
     const isSkipped = /<skipped\b/i.test(body);
+    const isFlakyTag = /<(?:flakyFailure|flakyError|rerunFailure|rerunError)\b/i.test(body);
     const isFailed = /<(?:failure|error)\b/i.test(body);
+
     if (isSkipped) {
       skippedIds.push(testId);
+      continue;
+    }
+    executedIds.push(testId);
+    const tracker = seenOutcomes.get(testId) ?? { pass: 0, fail: 0 };
+    if (isFailed) {
+      failedIds.push(testId);
+      tracker.fail++;
     } else {
-      executedIds.push(testId);
-      if (isFailed) failedIds.push(testId);
+      tracker.pass++;
+    }
+    seenOutcomes.set(testId, tracker);
+    if (isFlakyTag) flakyIds.push(testId);
+  }
+
+  for (const [id, rec] of seenOutcomes.entries()) {
+    if (rec.pass > 0 && rec.fail > 0 && !flakyIds.includes(id)) {
+      flakyIds.push(id);
     }
   }
 
-  // Fallback to aggregate testsuite attributes if no individual testcase nodes exist
   let executed = executedIds.length;
   let failed = failedIds.length;
   let skipped = skippedIds.length;
@@ -158,50 +210,86 @@ export function parseJunitXmlReport(xml: string): ParsedStructuredReport {
     }
   }
 
+  const passed = Math.max(0, executed - failed);
   return {
     executed,
-    passed: Math.max(0, executed - failed),
+    passed,
     failed,
     skipped,
+    flaky: flakyIds.length,
     executedIds,
     failedIds,
     skippedIds,
+    flakyIds,
     metrics: {},
   };
 }
 
+function assertNonNegInt(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new Error(`Structured report field '${field}' must be a finite non-negative integer (got ${String(value)}).`);
+  }
+  return value;
+}
+
 export function parseJsonSummaryReport(rawJson: string): ParsedStructuredReport {
   const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-  const executed = Number(parsed.executed ?? 0);
-  const failed = Number(parsed.failed ?? 0);
-  const skipped = Number(parsed.skipped ?? 0);
-  const passed = parsed.passed !== undefined ? Number(parsed.passed) : Math.max(0, executed - failed);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Structured JSON report must be an object.");
+  }
+  const executed = assertNonNegInt(parsed.executed, "executed");
+  const failed = assertNonNegInt(parsed.failed, "failed");
+  const skipped = assertNonNegInt(parsed.skipped ?? 0, "skipped");
+  const passed = parsed.passed !== undefined ? assertNonNegInt(parsed.passed, "passed") : Math.max(0, executed - failed);
+  const flaky = assertNonNegInt(parsed.flaky ?? 0, "flaky");
+
+  if (passed + failed !== executed) {
+    throw new Error(`Inconsistent report counts: passed (${passed}) + failed (${failed}) != executed (${executed}).`);
+  }
+
   const executedIds = Array.isArray(parsed.executedIds) ? parsed.executedIds.map(String) : [];
   const failedIds = Array.isArray(parsed.failedIds) ? parsed.failedIds.map(String) : [];
   const skippedIds = Array.isArray(parsed.skippedIds) ? parsed.skippedIds.map(String) : [];
+  const flakyIds = Array.isArray(parsed.flakyIds) ? parsed.flakyIds.map(String) : [];
+
+  if (failedIds.length > 0 && failed === 0) {
+    throw new Error(`Inconsistent report: failedIds is non-empty (${failedIds.length}) while failed=0.`);
+  }
+  if (skippedIds.length > 0 && skipped === 0) {
+    throw new Error(`Inconsistent report: skippedIds is non-empty (${skippedIds.length}) while skipped=0.`);
+  }
+
   const metrics: Record<string, number> = {};
   if (parsed.metrics && typeof parsed.metrics === "object" && !Array.isArray(parsed.metrics)) {
     for (const [k, v] of Object.entries(parsed.metrics as Record<string, unknown>)) {
       if (typeof v === "number" && Number.isFinite(v)) metrics[k] = v;
     }
   }
-  return { executed, passed, failed, skipped, executedIds, failedIds, skippedIds, metrics };
+
+  return {
+    executed,
+    passed,
+    failed,
+    skipped,
+    flaky: Math.max(flaky, flakyIds.length),
+    executedIds,
+    failedIds,
+    skippedIds,
+    flakyIds,
+    metrics,
+  };
 }
 
 function restorePinnedCheckers(rootDir: string, verifyWorktree: string, pinned: PinnedCheckerBlob[]): void {
   for (const item of pinned) {
-    const rel = item.path.replaceAll("\\", "/").replace(/^\.\//, "");
-    if (rel.startsWith("..") || path.isAbsolute(rel)) {
-      throw new RunError("settings", `Pinned checker path '${item.path}' escapes repository root.`);
-    }
+    const dest = resolveConfinedNoSymlink(verifyWorktree, item.path, "pinned_checkers");
     const blobProc = runCommand(["git", "cat-file", "blob", item.blob_sha], { cwd: rootDir });
     if (blobProc.exitCode !== 0) {
       throw new RunError(
         "environment",
-        `Cannot restore pinned checker blob ${item.blob_sha} for '${rel}': ${new TextDecoder().decode(blobProc.stderr)}`,
+        `Cannot restore pinned checker blob ${item.blob_sha} for '${item.path}': ${new TextDecoder().decode(blobProc.stderr)}`,
       );
     }
-    const dest = path.join(verifyWorktree, rel);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(dest, blobProc.stdout);
   }
@@ -210,9 +298,10 @@ function restorePinnedCheckers(rootDir: string, verifyWorktree: string, pinned: 
 /**
  * Independent Outcome Verification Engine (E7 + Content-Addressed Tree-SHA Proof Cache).
  *
- * Executes every automated binding in a fresh detached worktree checked out at exact `candidateSha`,
- * restores pinned checker blobs, runs with an allowlisted environment, parses structured reporter
- * artifacts, and reuses cached passing proofs when `treeSha`, pinned checkers, plan, and env match.
+ * Each uncached outcome runs in its own fresh detached git worktree at exact `candidateSha`,
+ * restores pinned checker blobs safely (no symlinks/traversal), deletes any pre-existing report file
+ * before execution, parses validated structured reports with exact ID matching & flake detection,
+ * and reuses cached passing proofs only when treeSha, pinned checkers, plan, and resolved env values match.
  */
 export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Promise<VerifyCandidateResult> {
   const now = opts.now ?? (() => new Date());
@@ -224,14 +313,12 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
   const inconclusiveOutcomes: string[] = [];
   const awaitingApprovalOutcomes: string[] = [];
 
-  // Determine which bindings need fresh execution (skipping Tree-SHA cache hits and human_signoff)
   const pendingBindings: Array<{
     intent: GoalOutcomeIntent;
     binding: VerificationBinding;
     proofKey: string;
     checkerBlobsSha: string;
     allowlistedEnvDigest: string;
-    cacheable: boolean;
   }> = [];
 
   for (const binding of opts.plan.bindings) {
@@ -299,149 +386,167 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       }
     }
 
-    pendingBindings.push({ intent, binding, proofKey, checkerBlobsSha, allowlistedEnvDigest, cacheable });
+    pendingBindings.push({ intent, binding, proofKey, checkerBlobsSha, allowlistedEnvDigest });
   }
 
-  // Create ONE fresh detached worktree at exact candidateSha only if at least one binding must run
-  if (pendingBindings.length > 0) {
+  const topRes = runGit(["rev-parse", "--show-toplevel"], opts.rootDir);
+  const relSubdir =
+    topRes.ok && topRes.stdout
+      ? path.relative(fs.realpathSync(topRes.stdout), fs.realpathSync(opts.rootDir))
+      : "";
+
+  // Fresh isolated detached worktree PER outcome binding (zero cross-outcome contamination!)
+  for (const item of pendingBindings) {
+    const { intent, binding, proofKey, checkerBlobsSha, allowlistedEnvDigest } = item;
     const wtRoot = path.join(
       resolveWorktreesDir(),
-      `verify-${opts.spec.id}-${crypto.randomBytes(4).toString("hex")}`,
+      `verify-${opts.spec.id}-${binding.outcome_id.replace(/[^a-z0-9._-]+/gi, "-")}-${crypto.randomBytes(4).toString("hex")}`,
     );
     const add = runGit(["worktree", "add", "--detach", wtRoot, opts.candidateSha], opts.rootDir);
     if (!add.ok) {
       throw new RunError("environment", `Failed to create detached verification worktree at ${opts.candidateSha}: ${add.stderr}`);
     }
 
-    // Resolve subdirectory if rootDir is a nested data product inside a monorepo
-    let verifyCwd = wtRoot;
-    const topRes = runGit(["rev-parse", "--show-toplevel"], opts.rootDir);
-    if (topRes.ok && topRes.stdout) {
-      const rel = path.relative(fs.realpathSync(topRes.stdout), fs.realpathSync(opts.rootDir));
-      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-        verifyCwd = path.join(wtRoot, rel);
-      }
-    }
+    const verifyCwd =
+      relSubdir && !relSubdir.startsWith("..") && !path.isAbsolute(relSubdir)
+        ? path.join(wtRoot, relSubdir)
+        : wtRoot;
 
     try {
-      for (const item of pendingBindings) {
-        const { intent, binding, proofKey, checkerBlobsSha, allowlistedEnvDigest } = item;
-        if (binding.pinned_checkers && binding.pinned_checkers.length > 0) {
-          restorePinnedCheckers(opts.rootDir, verifyCwd, binding.pinned_checkers);
-        }
-
-        const argv = binding.argv ?? [];
-        const runRes = await runArgvAllowlisted(verifyCwd, argv, {
-          allowEnv: binding.allow_env,
-          envValues: binding.env_values,
-          timeoutMs: opts.timeoutMs,
-        });
-
-        let report: ParsedStructuredReport | null = null;
-        let reportError: string | null = null;
-        if (binding.reporter && binding.reporter.kind !== "none") {
-          const reportPath = path.resolve(verifyCwd, binding.reporter.output_path);
-          if (!fs.existsSync(reportPath)) {
-            reportError = `Structured reporter artifact missing at '${binding.reporter.output_path}'.`;
-          } else {
-            try {
-              const raw = fs.readFileSync(reportPath, "utf8");
-              report =
-                binding.reporter.kind === "json-summary"
-                  ? parseJsonSummaryReport(raw)
-                  : parseJunitXmlReport(raw);
-            } catch (err) {
-              reportError = `Failed to parse ${binding.reporter.kind} report: ${err instanceof Error ? err.message : String(err)}`;
-            }
-          }
-        }
-
-        const minTests =
-          binding.min_tests_executed ??
-          intent.min_tests_executed ??
-          (binding.verification_kind === "test" || binding.verification_kind === "qa_browser" ? 1 : 0);
-
-        const testsExecuted = report ? report.executed : binding.verification_kind === "command" && runRes.ok ? 1 : 0;
-        const testsPassed = report ? report.passed : binding.verification_kind === "command" && runRes.ok ? 1 : 0;
-        const testsFailed = report ? report.failed : runRes.ok ? 0 : 1;
-        const testsSkipped = report ? report.skipped : 0;
-
-        const reasons: string[] = [];
-        if (runRes.timedOut) reasons.push("Verification command timed out.");
-        if (runRes.missingBinary) reasons.push(`Verification binary not found (${argv[0] ?? ""}).`);
-        if (!runRes.ok) reasons.push(`Command exited with code ${runRes.exitCode}.`);
-        if (reportError) reasons.push(reportError);
-        if (minTests > 0 && testsExecuted < minTests) {
-          reasons.push(`Executed ${testsExecuted} test(s), below required minimum ${minTests}.`);
-        }
-        if (testsFailed > 0) reasons.push(`${testsFailed} test(s) failed.`);
-        if (testsSkipped > 0) reasons.push(`${testsSkipped} required test(s) were skipped.`);
-
-        if (binding.test_ids && binding.test_ids.length > 0) {
-          if (!report) {
-            reasons.push("Exact test_ids required but no structured reporter was configured.");
-          } else {
-            for (const reqId of binding.test_ids) {
-              const ran = report.executedIds.some((id) => id === reqId || id.includes(reqId));
-              const failed = report.failedIds.some((id) => id === reqId || id.includes(reqId));
-              const skipped = report.skippedIds.some((id) => id === reqId || id.includes(reqId));
-              if (!ran) reasons.push(`Required test ID '${reqId}' did not execute.`);
-              if (failed) reasons.push(`Required test ID '${reqId}' failed.`);
-              if (skipped) reasons.push(`Required test ID '${reqId}' was skipped.`);
-            }
-          }
-        }
-
-        let metricValue: number | null = null;
-        const metricRule = binding.metric ?? intent.metric;
-        if (metricRule) {
-          const val = report?.metrics[metricRule.metric];
-          if (val === undefined) {
-            reasons.push(`Required metric '${metricRule.metric}' missing from structured report.`);
-          } else {
-            metricValue = val;
-            if (!evaluateMetricConstraint(metricRule, val)) {
-              reasons.push(
-                `Metric '${metricRule.metric}'=${val}${metricRule.unit ? ` ${metricRule.unit}` : ""} failed constraint ${metricRule.operator} ${metricRule.threshold}.`,
-              );
-            }
-          }
-        }
-
-        const verdict: OutcomeProofRecord["verdict"] =
-          reasons.length === 0 ? "PASS" : runRes.timedOut ? "INCONCLUSIVE" : "FAIL";
-
-        const proof: OutcomeProofRecord = {
-          proofKey,
-          outcomeId: binding.outcome_id,
-          candidateSha: opts.candidateSha,
-          treeSha,
-          checkerBlobsSha,
-          verificationPlanSha: opts.verificationPlanSha,
-          allowlistedEnvDigest,
-          verdict,
-          testsExecuted,
-          testsPassed,
-          testsFailed,
-          testsSkipped,
-          metricValue,
-          reusedFromCache: false,
-          summary: verdict === "PASS" ? `PASS (${testsPassed}/${testsExecuted} executed)` : reasons.join(" "),
-          details: {
-            exitCode: runRes.exitCode,
-            durationMs: runRes.durationMs,
-            stdoutTail: runRes.stdout.slice(-2000),
-            stderrTail: runRes.stderr.slice(-2000),
-            reasons,
-          },
-          verifiedAt: now().toISOString(),
-        };
-
-        opts.store.saveProof(proof);
-        proofs.push(proof);
-        if (verdict === "FAIL") failedOutcomes.push(binding.outcome_id);
-        if (verdict === "INCONCLUSIVE") inconclusiveOutcomes.push(binding.outcome_id);
+      if (binding.pinned_checkers && binding.pinned_checkers.length > 0) {
+        restorePinnedCheckers(opts.rootDir, verifyCwd, binding.pinned_checkers);
       }
+
+      // Remove any pre-existing/committed reporter artifact BEFORE running so a silent command cannot consume stale files
+      let confinedReportPath: string | null = null;
+      if (binding.reporter && binding.reporter.kind !== "none") {
+        confinedReportPath = resolveConfinedNoSymlink(verifyCwd, binding.reporter.output_path, "reporter.output_path");
+        fs.rmSync(confinedReportPath, { force: true });
+        fs.mkdirSync(path.dirname(confinedReportPath), { recursive: true });
+      }
+
+      const argv = binding.argv ?? [];
+      const runRes = await runArgvAllowlisted(verifyCwd, argv, {
+        allowEnv: binding.allow_env,
+        envValues: binding.env_values,
+        timeoutMs: opts.timeoutMs,
+      });
+
+      let report: ParsedStructuredReport | null = null;
+      let reportError: string | null = null;
+      if (binding.reporter && binding.reporter.kind !== "none" && confinedReportPath) {
+        // Re-check symlink safety after execution before reading
+        const checkedPath = resolveConfinedNoSymlink(verifyCwd, binding.reporter.output_path, "reporter.output_path");
+        if (!fs.existsSync(checkedPath)) {
+          reportError = `Structured reporter artifact missing at '${binding.reporter.output_path}'.`;
+        } else {
+          try {
+            const raw = fs.readFileSync(checkedPath, "utf8");
+            report =
+              binding.reporter.kind === "json-summary"
+                ? parseJsonSummaryReport(raw)
+                : parseJunitXmlReport(raw);
+          } catch (err) {
+            reportError = `Failed to parse ${binding.reporter.kind} report: ${err instanceof Error ? err.message : String(err)}`;
+          }
+        }
+      }
+
+      const minTests =
+        binding.min_tests_executed ??
+        intent.min_tests_executed ??
+        (binding.verification_kind === "test" || binding.verification_kind === "qa_browser" ? 1 : 0);
+
+      const testsExecuted = report ? report.executed : binding.verification_kind === "command" && runRes.ok ? 1 : 0;
+      const testsPassed = report ? report.passed : binding.verification_kind === "command" && runRes.ok ? 1 : 0;
+      const testsFailed = report ? report.failed : runRes.ok ? 0 : 1;
+      const testsSkipped = report ? report.skipped : 0;
+      const testsFlaky = report ? report.flaky : 0;
+
+      const reasons: string[] = [];
+      let flakyDetected = testsFlaky > 0;
+      if (runRes.timedOut) reasons.push("Verification command timed out.");
+      if (runRes.missingBinary) reasons.push(`Verification binary not found (${argv[0] ?? ""}).`);
+      if (!runRes.ok) reasons.push(`Command exited with code ${runRes.exitCode}.`);
+      if (reportError) reasons.push(reportError);
+      if (minTests > 0 && testsExecuted < minTests) {
+        reasons.push(`Executed ${testsExecuted} test(s), below required minimum ${minTests}.`);
+      }
+      if (testsFailed > 0) reasons.push(`${testsFailed} test(s) failed.`);
+      if (testsSkipped > 0) reasons.push(`${testsSkipped} required test(s) were skipped.`);
+      if (testsFlaky > 0) reasons.push(`${testsFlaky} flaky test(s) detected (${report?.flakyIds.join(", ") || "flaky"}).`);
+
+      // Exact test ID matching (never substring matching!)
+      if (binding.test_ids && binding.test_ids.length > 0) {
+        if (!report) {
+          reasons.push("Exact test_ids required but no structured reporter was configured.");
+        } else {
+          const executedSet = new Set(report.executedIds);
+          const failedSet = new Set(report.failedIds);
+          const skippedSet = new Set(report.skippedIds);
+          const flakySet = new Set(report.flakyIds);
+          for (const reqId of binding.test_ids) {
+            if (!executedSet.has(reqId)) reasons.push(`Required test ID '${reqId}' did not execute (exact match required).`);
+            if (failedSet.has(reqId)) reasons.push(`Required test ID '${reqId}' failed.`);
+            if (skippedSet.has(reqId)) reasons.push(`Required test ID '${reqId}' was skipped.`);
+            if (flakySet.has(reqId)) {
+              flakyDetected = true;
+              reasons.push(`Required test ID '${reqId}' was flaky.`);
+            }
+          }
+        }
+      }
+
+      let metricValue: number | null = null;
+      const metricRule = binding.metric ?? intent.metric;
+      if (metricRule) {
+        const val = report?.metrics[metricRule.metric];
+        if (val === undefined) {
+          reasons.push(`Required metric '${metricRule.metric}' missing from structured report.`);
+        } else {
+          metricValue = val;
+          if (!evaluateMetricConstraint(metricRule, val)) {
+            reasons.push(
+              `Metric '${metricRule.metric}'=${val}${metricRule.unit ? ` ${metricRule.unit}` : ""} failed constraint ${metricRule.operator} ${metricRule.threshold}.`,
+            );
+          }
+        }
+      }
+
+      const verdict: OutcomeProofRecord["verdict"] =
+        reasons.length === 0 ? "PASS" : runRes.timedOut || flakyDetected ? "INCONCLUSIVE" : "FAIL";
+
+      const proof: OutcomeProofRecord = {
+        proofKey,
+        outcomeId: binding.outcome_id,
+        candidateSha: opts.candidateSha,
+        treeSha,
+        checkerBlobsSha,
+        verificationPlanSha: opts.verificationPlanSha,
+        allowlistedEnvDigest,
+        verdict,
+        testsExecuted,
+        testsPassed,
+        testsFailed,
+        testsSkipped,
+        metricValue,
+        reusedFromCache: false,
+        summary: verdict === "PASS" ? `PASS (${testsPassed}/${testsExecuted} executed)` : reasons.join(" "),
+        details: {
+          exitCode: runRes.exitCode,
+          durationMs: runRes.durationMs,
+          stdoutTail: runRes.stdout.slice(-2000),
+          stderrTail: runRes.stderr.slice(-2000),
+          reasons,
+          flaky: testsFlaky,
+        },
+        verifiedAt: now().toISOString(),
+      };
+
+      opts.store.saveProof(proof);
+      proofs.push(proof);
+      if (verdict === "FAIL") failedOutcomes.push(binding.outcome_id);
+      if (verdict === "INCONCLUSIVE") inconclusiveOutcomes.push(binding.outcome_id);
     } finally {
       runGit(["worktree", "remove", "--force", wtRoot], opts.rootDir);
       if (fs.existsSync(wtRoot)) fs.rmSync(wtRoot, { recursive: true, force: true });

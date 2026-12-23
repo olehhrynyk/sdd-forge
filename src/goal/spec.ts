@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { RunError } from "../factory/problems.ts";
 import { atomicWriteFileSync } from "../factory/concurrency.ts";
+import { RunError } from "../factory/problems.ts";
 import { runCommand } from "../run-command.ts";
 import type {
   GoalOutcomeIntent,
@@ -25,6 +25,7 @@ const VALID_VERIFICATION_KINDS = new Set<VerificationKind>([
 ]);
 
 const VALID_METRIC_OPERATORS = new Set<OutcomeMetricConstraint["operator"]>(["<", "<=", ">", ">=", "=="]);
+const VALID_REPORTER_KINDS = new Set(["bun-junit", "junit-xml", "json-summary", "none"]);
 const SAFE_GOAL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 export function sha256Text(text: string): string {
@@ -46,6 +47,25 @@ export function computeGoalSpecSha(spec: GoalSpec): string {
 
 export function computeVerificationPlanSha(plan: VerificationPlan): string {
   return sha256Text(canonicalJson(plan));
+}
+
+/**
+ * Validates and normalizes a repo-relative path, rejecting absolute paths, backslashes,
+ * null bytes, and embedded `..` traversal segments.
+ */
+export function normalizeSafeRepoRelPath(raw: string, label: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.includes("\\")) {
+    throw new RunError("settings", `Invalid ${label} path '${raw}'.`);
+  }
+  if (path.isAbsolute(trimmed) || trimmed.startsWith("/")) {
+    throw new RunError("settings", `${label} path '${raw}' must be repository-relative.`);
+  }
+  const parts = trimmed.replace(/^\.\//, "").split("/").filter((seg) => seg.length > 0 && seg !== ".");
+  if (parts.length === 0 || parts.some((seg) => seg === "..")) {
+    throw new RunError("settings", `${label} path '${raw}' contains illegal traversal segment.`);
+  }
+  return parts.join("/");
 }
 
 export function resolveGoalDir(rootDir: string, goalId: string): string {
@@ -156,6 +176,7 @@ function metricWeakened(intent: OutcomeMetricConstraint, bound?: OutcomeMetricCo
   if (bound.metric !== intent.metric || bound.operator !== intent.operator) return true;
   if (intent.unit && bound.unit !== intent.unit) return true;
   if (intent.population && bound.population !== intent.population) return true;
+  if (!Number.isFinite(bound.threshold)) return true;
   switch (intent.operator) {
     case "<":
     case "<=":
@@ -170,8 +191,8 @@ function metricWeakened(intent: OutcomeMetricConstraint, bound?: OutcomeMetricCo
 
 /**
  * Validates that `verification_plan.yaml` covers every outcome in `spec`, matches `specSha`,
- * and NEVER weakens user intent (cannot downgrade automated checks to human_signoff, lower
- * min_tests_executed, or relax metric thresholds).
+ * enforces matching verification kinds, valid structured reporters for test/qa_browser/metric
+ * outcomes, safe pinned checker & reporter paths, and NEVER weakens user intent.
  */
 export function validateVerificationPlan(raw: unknown, spec: GoalSpec, specSha: string): VerificationPlan {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -207,30 +228,60 @@ export function validateVerificationPlan(raw: unknown, spec: GoalSpec, specSha: 
       throw new RunError("settings", `Automated binding '${outcomeId}' must specify non-empty 'argv' command array.`);
     }
 
+    let reporter: VerificationBinding["reporter"];
+    if (b.reporter !== undefined) {
+      if (!b.reporter || typeof b.reporter !== "object" || Array.isArray(b.reporter)) {
+        throw new RunError("settings", `Binding '${outcomeId}' has invalid 'reporter' object.`);
+      }
+      const r = b.reporter as Record<string, unknown>;
+      const rKind = String(r.kind ?? "");
+      if (!VALID_REPORTER_KINDS.has(rKind)) {
+        throw new RunError("settings", `Binding '${outcomeId}' has unsupported reporter kind '${rKind}'.`);
+      }
+      const outPath = rKind === "none" ? "" : normalizeSafeRepoRelPath(String(r.output_path ?? ""), `reporter.output_path for '${outcomeId}'`);
+      reporter = { kind: rKind as NonNullable<VerificationBinding["reporter"]>["kind"], output_path: outPath };
+    }
+
+    if ((kind === "test" || kind === "qa_browser" || kind === "metric") && (!reporter || reporter.kind === "none")) {
+      throw new RunError(
+        "settings",
+        `Binding '${outcomeId}' of kind '${kind}' requires a structured reporter (bun-junit, junit-xml, or json-summary).`,
+      );
+    }
+
     const pinned: PinnedCheckerBlob[] | undefined = Array.isArray(b.pinned_checkers)
       ? b.pinned_checkers.map((p) => {
           const rec = p as Record<string, unknown>;
-          const rel = typeof rec.path === "string" ? rec.path.trim() : "";
+          const rel = normalizeSafeRepoRelPath(String(rec.path ?? ""), `pinned_checkers.path for '${outcomeId}'`);
           const sha = typeof rec.blob_sha === "string" ? rec.blob_sha.trim() : "";
-          if (!rel || !/^[0-9a-f]{40}$/i.test(sha)) {
-            throw new RunError("settings", `Binding '${outcomeId}' has invalid pinned_checkers entry (${rel}:${sha}).`);
+          if (!/^[0-9a-f]{40}$/i.test(sha)) {
+            throw new RunError("settings", `Binding '${outcomeId}' has invalid pinned_checkers blob_sha '${sha}' for '${rel}'.`);
           }
           return { path: rel, blob_sha: sha.toLowerCase() };
         })
       : undefined;
+
+    let minTestsExecuted: number | undefined;
+    if (b.min_tests_executed !== undefined) {
+      const n = Number(b.min_tests_executed);
+      if (!Number.isInteger(n) || n < 0) {
+        throw new RunError("settings", `Binding '${outcomeId}' min_tests_executed must be a finite non-negative integer.`);
+      }
+      minTestsExecuted = n;
+    }
 
     const binding: VerificationBinding = {
       outcome_id: outcomeId,
       verification_kind: kind,
       ...(argv ? { argv } : {}),
       ...(Array.isArray(b.test_ids) ? { test_ids: b.test_ids.map(String).filter(Boolean) } : {}),
-      ...(b.reporter && typeof b.reporter === "object" ? { reporter: b.reporter as VerificationBinding["reporter"] } : {}),
+      ...(reporter ? { reporter } : {}),
       ...(pinned ? { pinned_checkers: pinned } : {}),
       ...(Array.isArray(b.allow_env) ? { allow_env: b.allow_env.map(String).filter(Boolean) } : {}),
       ...(b.env_values && typeof b.env_values === "object" && !Array.isArray(b.env_values)
         ? { env_values: Object.fromEntries(Object.entries(b.env_values as Record<string, unknown>).map(([k, v]) => [k, String(v)])) }
         : {}),
-      ...(b.min_tests_executed !== undefined ? { min_tests_executed: Number(b.min_tests_executed) } : {}),
+      ...(minTestsExecuted !== undefined ? { min_tests_executed: minTestsExecuted } : {}),
       ...(b.metric && typeof b.metric === "object" ? { metric: b.metric as OutcomeMetricConstraint } : {}),
       ...(typeof b.cacheable_by_tree === "boolean" ? { cacheable_by_tree: b.cacheable_by_tree } : {}),
       ...(typeof b.human_approved === "boolean" ? { human_approved: b.human_approved } : {}),
@@ -240,14 +291,17 @@ export function validateVerificationPlan(raw: unknown, spec: GoalSpec, specSha: 
     byOutcome.set(outcomeId, binding);
   }
 
-  // Enforce 100% outcome fidelity (no dropped outcomes, no weakened thresholds, no unauthorized downgrade)
+  // Enforce 100% outcome fidelity (exact kind compatibility, no weakened thresholds or dropped constraints)
   for (const intent of spec.expected_outcomes) {
     const binding = byOutcome.get(intent.id);
     if (!binding) {
       throw new RunError("settings", `verification_plan.yaml is missing binding for expected outcome '${intent.id}'.`);
     }
-    if (intent.verification_kind !== "human_signoff" && binding.verification_kind === "human_signoff") {
-      throw new RunError("settings", `Binding '${intent.id}' cannot downgrade automated outcome '${intent.verification_kind}' to 'human_signoff'.`);
+    if (binding.verification_kind !== intent.verification_kind) {
+      throw new RunError(
+        "settings",
+        `Binding '${intent.id}' cannot change verification_kind from '${intent.verification_kind}' to '${binding.verification_kind}'.`,
+      );
     }
     const intentMinTests = intent.min_tests_executed ?? (intent.verification_kind === "test" || intent.verification_kind === "qa_browser" ? 1 : 0);
     if (intentMinTests > 0 && (binding.min_tests_executed ?? 0) < intentMinTests) {
@@ -269,7 +323,14 @@ export function validateVerificationPlan(raw: unknown, spec: GoalSpec, specSha: 
   };
 }
 
-export function loadGoalBundle(rootDir: string, goalId: string): LoadedGoalBundle {
+/** Loads only `goal.yaml` (allowing `sdd goal plan` to overwrite an obsolete `verification_plan.yaml`). */
+export function loadGoalSpecOnly(rootDir: string, goalId: string): {
+  goalDir: string;
+  specPath: string;
+  verificationPlanPath: string;
+  spec: GoalSpec;
+  specSha: string;
+} {
   const goalDir = resolveGoalDir(rootDir, goalId);
   const specPath = path.join(goalDir, "goal.yaml");
   const verificationPlanPath = path.join(goalDir, "verification_plan.yaml");
@@ -278,36 +339,31 @@ export function loadGoalBundle(rootDir: string, goalId: string): LoadedGoalBundl
   }
   const spec = validateGoalSpec(Bun.YAML.parse(fs.readFileSync(specPath, "utf8")));
   const specSha = computeGoalSpecSha(spec);
+  return { goalDir, specPath, verificationPlanPath, spec, specSha };
+}
 
+export function loadGoalBundle(rootDir: string, goalId: string): LoadedGoalBundle {
+  const base = loadGoalSpecOnly(rootDir, goalId);
   let verificationPlan: VerificationPlan | null = null;
   let verificationPlanSha: string | null = null;
-  if (fs.existsSync(verificationPlanPath)) {
+  if (fs.existsSync(base.verificationPlanPath)) {
     verificationPlan = validateVerificationPlan(
-      Bun.YAML.parse(fs.readFileSync(verificationPlanPath, "utf8")),
-      spec,
-      specSha,
+      Bun.YAML.parse(fs.readFileSync(base.verificationPlanPath, "utf8")),
+      base.spec,
+      base.specSha,
     );
     verificationPlanSha = computeVerificationPlanSha(verificationPlan);
   }
-
-  return {
-    goalDir,
-    specPath,
-    verificationPlanPath,
-    spec,
-    specSha,
-    verificationPlan,
-    verificationPlanSha,
-  };
+  return { ...base, verificationPlan, verificationPlanSha };
 }
 
 export function pinCheckerBlobs(rootDir: string, relPaths: string[]): PinnedCheckerBlob[] {
   const out: PinnedCheckerBlob[] = [];
   for (const raw of relPaths) {
-    const rel = raw.trim().replaceAll("\\", "/").replace(/^\.\//, "");
+    const rel = normalizeSafeRepoRelPath(raw, "pinned checker");
     const abs = path.resolve(rootDir, rel);
-    if (!fs.existsSync(abs)) {
-      throw new RunError("settings", `Cannot pin missing checker file '${rel}'.`);
+    if (!fs.existsSync(abs) || fs.lstatSync(abs).isSymbolicLink()) {
+      throw new RunError("settings", `Cannot pin missing or symlink checker file '${rel}'.`);
     }
     const res = runCommand(["git", "hash-object", "-w", abs], { cwd: rootDir });
     if (res.exitCode !== 0) {
@@ -371,18 +427,18 @@ export function saveVerificationPlan(
   goalId: string,
   bindings: VerificationBinding[],
 ): { verificationPlanPath: string; plan: VerificationPlan; verificationPlanSha: string } {
-  const bundle = loadGoalBundle(rootDir, goalId);
+  const base = loadGoalSpecOnly(rootDir, goalId);
   const plan = validateVerificationPlan(
     {
       schema_version: 1,
-      goal_id: bundle.spec.id,
-      spec_sha: bundle.specSha,
+      goal_id: base.spec.id,
+      spec_sha: base.specSha,
       bindings,
     },
-    bundle.spec,
-    bundle.specSha,
+    base.spec,
+    base.specSha,
   );
   const verificationPlanSha = computeVerificationPlanSha(plan);
-  atomicWriteFileSync(bundle.verificationPlanPath, Bun.YAML.stringify(plan, null, 2));
-  return { verificationPlanPath: bundle.verificationPlanPath, plan, verificationPlanSha };
+  atomicWriteFileSync(base.verificationPlanPath, Bun.YAML.stringify(plan, null, 2));
+  return { verificationPlanPath: base.verificationPlanPath, plan, verificationPlanSha };
 }

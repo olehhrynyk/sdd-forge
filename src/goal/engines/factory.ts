@@ -1,17 +1,16 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import type { CoordinatorManagedOptions } from "../../factory/orchestrator.ts";
 import { runFactory } from "../../factory/orchestrator.ts";
-import { RunError } from "../../factory/problems.ts";
+import { type ProblemCode, RunError } from "../../factory/problems.ts";
 import { ResourceGovernor } from "../../factory/resource-governor.ts";
 import { INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETTLE_COMPLETELY } from "../../factory/review-rules.ts";
-import { createDriver, type MockWorkerHandler } from "../../factory/drivers/index.ts";
+import type { MockWorkerHandler } from "../../factory/drivers/index.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../../factory/types.ts";
 import { loadProject } from "../../loader.ts";
 import { checkCrossVendorReview, resolveRoleDriver, resolveRoleModel, type RoleFlag } from "../../models.ts";
 import { runCommand } from "../../run-command.ts";
-import { type MeteredBrief } from "../../spend/meter.ts";
+import { type MeteredBrief, type SettledAttempt } from "../../spend/meter.ts";
 import type { FactoryDriverId, FactoryPresetId } from "../../types.ts";
 import { sha256Text } from "../spec.ts";
 import type { GoalStore } from "../store.ts";
@@ -34,7 +33,8 @@ export interface FactoryEngineRunOptions {
   preset?: FactoryPresetId;
   model?: RoleFlag;
   effort?: RoleFlag;
-  maxCostUsd?: number;
+  /** Authoritative cumulative goal limit in USD (adjusted only for abandoned calls outside the Factory spend ledger). */
+  cumulativeLimitUsd?: number;
   maxWallMs?: number;
   allowSameVendorReview?: boolean;
   onEvent?: (msg: string) => void;
@@ -51,6 +51,7 @@ export interface FactoryEngineRunResult {
   candidateSha?: string;
   candidateTreeSha?: string;
   reason?: string;
+  problemCode?: ProblemCode;
   repairsUsed: number;
   spentUsd: number;
 }
@@ -111,18 +112,59 @@ export function freezeCleanCandidate(workDir: string): { candidateSha: string; c
   return { candidateSha: head.stdout, candidateTreeSha: tree.stdout };
 }
 
+function buildGoalInlineContext(spec: GoalSpec): { label: string; content: string } {
+  const lines = [
+    `# Goal Contract: ${spec.title} (${spec.id})`,
+    "",
+    "## Goal",
+    spec.goal,
+    "",
+    "## Expected Outcomes (Immutable — Verified Independently)",
+    ...spec.expected_outcomes.map((o) => {
+      const metric = o.metric
+        ? ` [metric: ${o.metric.metric} ${o.metric.operator} ${o.metric.threshold}${o.metric.unit ? ` ${o.metric.unit}` : ""}]`
+        : "";
+      return `- ${o.id} (${o.verification_kind}): ${o.description}${metric}`;
+    }),
+  ];
+  if (spec.inputs && spec.inputs.length > 0) {
+    lines.push("", "## Reference Inputs", ...spec.inputs.map((i) => `- ${i}`));
+  }
+  return { label: `Goal Contract (${spec.id})`, content: lines.join("\n") };
+}
+
+function mergeRoleFlags(
+  specRoles: GoalSpec["role_models"],
+  cliFlag: RoleFlag | undefined,
+  field: "model" | "effort",
+): RoleFlag | undefined {
+  const fromSpec: Record<string, string> = {};
+  for (const [role, cfg] of Object.entries(specRoles ?? {})) {
+    const val = cfg[field]?.trim();
+    if (val) fromSpec[role] = val;
+  }
+  const mergedRoles = { ...fromSpec, ...(cliFlag?.roles ?? {}) };
+  if (Object.keys(mergedRoles).length === 0 && !cliFlag?.all && !cliFlag?.drivers) return cliFlag;
+  return {
+    ...(cliFlag?.all ? { all: cliFlag.all } : {}),
+    ...(cliFlag?.drivers ? { drivers: cliFlag.drivers } : {}),
+    ...(Object.keys(mergedRoles).length > 0 ? { roles: mergedRoles } : {}),
+  };
+}
+
 /**
  * Executes coordinator-managed `sdd-full` via `runFactory()` with:
- * - Pre-flight canonical cross-vendor check (worker != code_reviewer, default `enforce`, E11)
- * - `decorateDriver` inside `limitDriver` for durable `paid_llm` WAL intents, PID tracking, and host heavy-slot admission (E6, E9, E10)
- * - Mandatory pre-merge cross-vendor Code Reviewer on every `runManagedEdit()` tree (E1, E2, E8)
- * - Deferred delivery: Factory Gate 6 / `DONE` maps to `READY_FOR_VERIFICATION` with frozen `candidateSha` (E3, E4)
+ * - Merged `goal.yaml` role_models + CLI overrides + canonical cross-vendor enforcement (Finding #11)
+ * - Goal contract delivered inline to planning/discovery/spec/impl workers (Finding #9)
+ * - `preMergeReview` dispatched through the Factory's full wrapped pipeline (`SpendLimit`, meter, backpressure, `modelChosen`, Finding #10)
+ * - Single authoritative cumulative budget & metered settlement into SQLite (Finding #12)
+ * - Logical effect journaling with completed-result replay on crash resume (Finding #13)
  */
 export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Promise<FactoryEngineRunResult> {
   const project = loadProject(opts.workDir, { initiativeId: opts.initiativeId });
   const mainDriverId: FactoryDriverId = opts.driverId ?? project.config.factory?.driver ?? "mock";
 
-  // Merge role drivers from goal.yaml role_models + explicit CLI overrides
+  // Merge role drivers, models, and efforts from goal.yaml role_models + CLI overrides (Finding #11)
   const goalRoleDrivers: Record<string, FactoryDriverId> = {};
   for (const [role, cfg] of Object.entries(opts.spec.role_models ?? {})) {
     if (cfg.driver) goalRoleDrivers[role] = cfg.driver as FactoryDriverId;
@@ -131,17 +173,23 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     ...goalRoleDrivers,
     ...(opts.roleDrivers ?? {}),
   };
+  const effectiveModelFlag = mergeRoleFlags(opts.spec.role_models, opts.model, "model");
+  const effectiveEffortFlag = mergeRoleFlags(opts.spec.role_models, opts.effort, "effort");
 
-  const workerDriverId = resolveRoleDriver(project, "implementer", mainDriverId, effectiveRoleDrivers);
-  const reviewerDriverId = resolveRoleDriver(
-    project,
-    "code_reviewer",
-    resolveRoleDriver(project, "stage_reviewer", mainDriverId, effectiveRoleDrivers),
-    effectiveRoleDrivers,
-  );
-  const modelRun = { preset: opts.preset, model: opts.model, effort: opts.effort };
+  const workerDriverId = opts.roleDriverInstances?.implementer?.id ?? resolveRoleDriver(project, "implementer", mainDriverId, effectiveRoleDrivers);
+  const reviewerDriverId =
+    opts.roleDriverInstances?.code_reviewer?.id ??
+    opts.roleDriverInstances?.stage_reviewer?.id ??
+    resolveRoleDriver(
+      project,
+      "code_reviewer",
+      resolveRoleDriver(project, "stage_reviewer", mainDriverId, effectiveRoleDrivers),
+      effectiveRoleDrivers,
+    );
+  const modelRun = { preset: opts.preset, model: effectiveModelFlag, effort: effectiveEffortFlag };
   const workerModel = resolveRoleModel(project, "implementer", workerDriverId, modelRun);
   const reviewerModel = resolveRoleModel(project, "code_reviewer", reviewerDriverId, modelRun);
+  const allowSameVendor = opts.allowSameVendorReview ?? opts.spec.policy?.allow_same_vendor_review ?? false;
 
   const crossVendor = checkCrossVendorReview({
     workerDriver: workerDriverId,
@@ -149,13 +197,14 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     reviewerDriver: reviewerDriverId,
     reviewerModel: reviewerModel.model,
     policy: opts.spec.policy?.cross_vendor_review ?? "enforce",
-    allowSameVendorReview: opts.allowSameVendorReview ?? opts.spec.policy?.allow_same_vendor_review ?? false,
+    allowSameVendorReview: allowSameVendor,
   });
 
   if (!crossVendor.ok) {
     return {
       status: "PAUSED_VENDOR_LIMIT",
       reason: crossVendor.reason ?? "Cross-vendor review policy blocked execution.",
+      problemCode: "vendor-limit",
       repairsUsed: opts.store.getRun(opts.spec.id)?.repairsUsed ?? 0,
       spentUsd: opts.store.totalCommittedSpendUsd(opts.goalRunId),
     };
@@ -167,24 +216,35 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
   const maxTaskRepairs = Math.max(0, opts.spec.policy?.max_task_repairs ?? 2);
   let repairsUsed = opts.store.getRun(opts.spec.id)?.repairsUsed ?? 0;
 
-  // Collect all pinned checker paths across all bindings so workers cannot tamper with them (E8)
+  // Protect all pinned checker paths across all bindings so workers cannot tamper with them (E8)
   const extraProtectedPaths = [
     ...new Set(opts.plan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path))),
   ];
 
-  // Track durable effect intents & host heavy-slot serialization per attempt inside limitDriver (E6, E9, E10)
-  let effectSeq = 0;
+  // Track durable effect intents, settled metered usage, and completed readonly-call replay on resume (Findings #12, #13)
+  let effectSeq = opts.store.listEffects(opts.goalRunId).length;
   const decorateDriver = (raw: WorkerDriver): WorkerDriver => ({
     id: raw.id,
     dispatch: async (brief: WorkerBrief): Promise<WorkerResult> => {
       const metered = brief as MeteredBrief;
-      const attemptNum = ++effectSeq;
+      const stepId = `${brief.stage}:${brief.taskId ?? brief.role}`;
       const inputDigest = sha256Text(
-        `${brief.role}|${brief.stage}|${brief.taskId ?? ""}|${brief.model}|${brief.objective.slice(0, 200)}`,
-      ).slice(0, 16);
+        `${brief.role}|${brief.stage}|${brief.taskId ?? ""}|${brief.model}|${brief.effort}|${brief.objective}`,
+      ).slice(0, 24);
+
+      // Replay already-completed readonly/review effects on resume instead of re-paying (Finding #13)
+      if (brief.accessMode === "readonly") {
+        const completed = opts.store.findCompletedEffect(opts.goalRunId, opts.planRevision, stepId, inputDigest);
+        const cached = completed?.metadata.cachedResult as WorkerResult | undefined;
+        if (cached && typeof cached.ok === "boolean") {
+          return cached;
+        }
+      }
+
+      const attemptNum = ++effectSeq;
       const effectId =
         metered.attemptId ??
-        `eff-${opts.goalRunId}-${opts.planRevision}-${brief.role}-${attemptNum}-${crypto.randomBytes(3).toString("hex")}`;
+        `eff-${opts.goalRunId}-rev${opts.planRevision}-${brief.role}-${attemptNum}-${crypto.randomBytes(3).toString("hex")}`;
       const reservedUsd = brief.maxCostUsd ?? 0;
 
       opts.store.recordEffectIntent({
@@ -192,12 +252,12 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
         runId: opts.goalRunId,
         planRevision: opts.planRevision,
         groupId: "default",
-        stepId: `${brief.stage}:${brief.taskId ?? brief.role}`,
+        stepId,
         attempt: attemptNum,
         inputDigest,
         effectClass: "paid_llm",
         reservedUsd,
-        metadata: { driver: raw.id, role: brief.role, model: brief.model },
+        metadata: { driver: raw.id, role: brief.role, model: brief.model, allowSameVendor },
       });
 
       const needsHeavySlot = brief.accessMode !== "readonly";
@@ -208,22 +268,35 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
           })
         : null;
 
+      let settledByMeter = false;
+      let meteredCostUsd = 0;
+      const origOnAttemptSettled = metered.onAttemptSettled;
+      const wrappedBrief: MeteredBrief = {
+        ...metered,
+        effectId,
+        onSpawn: (pid: number) => {
+          opts.store.attachEffectPid(effectId, pid);
+          brief.onSpawn?.(pid);
+        },
+        onAttemptSettled: (attempt: SettledAttempt) => {
+          settledByMeter = true;
+          meteredCostUsd += attempt.costUsd;
+          origOnAttemptSettled?.(attempt);
+        },
+      };
+
       try {
-        const result = await raw.dispatch({
-          ...brief,
-          onSpawn: (pid: number) => {
-            opts.store.attachEffectPid(effectId, pid);
-            brief.onSpawn?.(pid);
-          },
-        });
-        const settledUsd = result.usage?.costUsd ?? 0;
+        const result = await raw.dispatch(wrappedBrief);
+        const settledUsd = settledByMeter ? meteredCostUsd : (result.usage?.costUsd ?? 0);
         opts.store.settleEffect(effectId, result.ok ? "completed" : "failed", settledUsd, {
           durationMs: result.durationMs,
           failureKind: result.failureKind,
+          ...(brief.accessMode === "readonly" && result.ok ? { cachedResult: result } : {}),
         });
         return result;
       } catch (err) {
-        opts.store.settleEffect(effectId, "failed", reservedUsd, {
+        const curUsd = settledByMeter ? meteredCostUsd : reservedUsd;
+        opts.store.settleEffect(effectId, "failed", curUsd, {
           error: err instanceof Error ? err.message : String(err),
         });
         throw err;
@@ -233,13 +306,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     },
   });
 
-  // Pre-merge cross-vendor Code Reviewer invoked on every runManagedEdit() candidate tree (E1, E2)
-  const rawReviewerDriver =
-    opts.roleDriverInstances?.code_reviewer ??
-    opts.roleDriverInstances?.stage_reviewer ??
-    createDriver(reviewerDriverId, opts.mockHandler);
-  const decoratedReviewer = decorateDriver(rawReviewerDriver);
-
+  // Pre-merge cross-vendor Code Reviewer routed through Factory's FULL wrapped pipeline (Finding #10)
   const preMergeReview: NonNullable<CoordinatorManagedOptions["preMergeReview"]> = async (ctx) => {
     const diffRes = runGit(["diff", "--stat", ctx.baseSha, ctx.reviewedTreeSha], ctx.workDir);
     const reviewBrief: WorkerBrief = {
@@ -268,7 +335,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
         .join("\n\n"),
     };
 
-    const res = await decoratedReviewer.dispatch(reviewBrief);
+    const res = await ctx.dispatchReviewer(reviewBrief);
     const blocking = (res.issues ?? []).filter((i) => i.severity === "blocking" && i.status !== "fixed" && i.status !== "waived");
     if (!res.ok || blocking.length > 0) {
       return {
@@ -293,6 +360,14 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     return { allowed, used: repairsUsed, max: maxTaskRepairs };
   };
 
+  // Single authoritative cumulative budget: subtract ONLY abandoned calls not recorded in Factory's spend ledger (Finding #12)
+  const abandonedUsd = opts.store
+    .listEffects(opts.goalRunId)
+    .filter((e) => e.status === "abandoned")
+    .reduce((sum, e) => sum + e.settledUsd, 0);
+  const factoryMaxCostUsd =
+    opts.cumulativeLimitUsd !== undefined ? Math.max(0.01, opts.cumulativeLimitUsd - abandonedUsd) : undefined;
+
   const factoryRes = await runFactory({
     rootDir: opts.workDir,
     initiativeId: opts.initiativeId,
@@ -301,9 +376,9 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     roleDriverInstances: opts.roleDriverInstances,
     mockHandler: opts.mockHandler,
     preset: opts.preset,
-    model: opts.model,
-    effort: opts.effort,
-    maxCostUsd: opts.maxCostUsd ?? opts.spec.policy?.max_cost_usd,
+    model: effectiveModelFlag,
+    effort: effectiveEffortFlag,
+    maxCostUsd: factoryMaxCostUsd,
     maxWallMs: opts.maxWallMs ?? (opts.spec.policy?.max_wall_minutes ? opts.spec.policy.max_wall_minutes * 60_000 : undefined),
     autonomous: true,
     vcsProvider: "disabled",
@@ -312,6 +387,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     onEvent: opts.onEvent,
     coordinatorManaged: {
       goalRunId: opts.goalRunId,
+      goalContext: buildGoalInlineContext(opts.spec),
       extraProtectedPaths,
       decorateDriver,
       preMergeReview,
@@ -325,7 +401,6 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
   const spentUsd = opts.store.totalCommittedSpendUsd(opts.goalRunId);
 
   if (factoryRes.status === "DONE") {
-    // Commit any final clean state, then freeze candidateSha strictly before verification (E3, E4)
     commitLocalCheckpoint(opts.workDir, "freeze", `freeze candidate for ${opts.spec.id}`);
     const frozen = freezeCleanCandidate(opts.workDir);
     return {
@@ -338,17 +413,36 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
   }
 
   if (factoryRes.status === "BUDGET_EXCEEDED") {
-    return { status: "BUDGET_EXCEEDED", reason: factoryRes.blockedReason, repairsUsed, spentUsd };
+    return {
+      status: "BUDGET_EXCEEDED",
+      reason: factoryRes.blockedReason,
+      problemCode: factoryRes.problem?.code ?? "budget",
+      repairsUsed,
+      spentUsd,
+    };
   }
   if (factoryRes.status === "ENVIRONMENT_FAILURE") {
-    return { status: "ENVIRONMENT_FAILURE", reason: factoryRes.blockedReason, repairsUsed, spentUsd };
+    return {
+      status: "ENVIRONMENT_FAILURE",
+      reason: factoryRes.blockedReason,
+      problemCode: factoryRes.problem?.code ?? "environment",
+      repairsUsed,
+      spentUsd,
+    };
   }
   if (factoryRes.status === "PAUSED_AT_GATE" || factoryRes.status === "PAUSED_FOR_ANSWERS") {
-    return { status: "WAITING_FOR_HUMAN", reason: factoryRes.blockedReason ?? `Paused at ${factoryRes.status}`, repairsUsed, spentUsd };
+    return {
+      status: "WAITING_FOR_HUMAN",
+      reason: factoryRes.blockedReason ?? `Paused at ${factoryRes.status}`,
+      problemCode: factoryRes.problem?.code,
+      repairsUsed,
+      spentUsd,
+    };
   }
   return {
     status: "BLOCKED",
     reason: factoryRes.blockedReason ?? `Factory stopped with status ${factoryRes.status}`,
+    problemCode: factoryRes.problem?.code,
     repairsUsed,
     spentUsd,
   };
