@@ -5,7 +5,10 @@ Load this reference when the target repository exposes HTTP/REST/GraphQL APIs or
 ## Tool-First Priority (Never Auto-Install Packages)
 
 1. **Built-in Zero-Dep HTTP/OpenAPI Probe (`scripts/qa.js run`)**
-   - Auto-extracts safe `GET` routes from `openapi.json` / `openapi.yaml` plus explicit `surfaces.api.routes`.
+   - Calls every `GET` operation in the OpenAPI file and compares the status and the JSON with what the file says. Ids for `/orders/{id}` come from the answer of `/orders`, else from an `example`.
+   - Tries an unknown id and values the file forbids (a crash is a bug), and operations with `security` without a login and with a wrong one (an answer is a bug).
+   - `surfaces.api.routes` is for what the file cannot say. Per route: `expected_status`, `expect_json_keys` (in every item of a list), `expect_min_items`, `expect_max_items`, `forbid_body_patterns`, `json` (the body), and `auth: false` (without the login). Paths are under `base_url`.
+   - **Login:** put it in an environment variable and pass `--auth-env NAME`. It is sent only to `base_url` and never reported. The OpenAPI file says which header; `surfaces.api.auth` (`header`, `scheme`) says it when the file does not.
    - Enforces loopback-only default, **redirect-hop SSRF revalidation**, `GET`/`HEAD`/`OPTIONS` default, request/time/artifact-size budgets, JSON key assertions, `forbid_body_patterns`, and secret-leak scanning.
 2. **Schemathesis (when `schemathesis` is installed on `PATH`)**
    - Property-based OpenAPI/GraphQL fuzzer that automatically surfaces `5xx` crashes, schema drift, and boundary validation bugs:

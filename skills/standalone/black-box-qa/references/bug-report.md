@@ -9,7 +9,15 @@ Always follow this contract before writing `.qa-reports/qa-findings.json` and `.
   - **2/2 failed (`reproPassed === 0`)** → `status: "verified"` (eligible to block CI/gates if `critical` or `high`).
   - **1/2 failed (`reproPassed > 0`)** → `status: "flaky"` (recorded transparently for visibility, **never** blocks CI/gates).
 
-## 2. Severity Rubric
+## 2. Say What Was Not Tested
+
+"0 findings" means nothing without the number of checks behind it. A check that could not run is never a bug of the product, and never a pass.
+
+- `checks` counts the checks that gave an answer. A surface is in `surfacesEvaluated` only if it has one.
+- `skippedSurfaces[]` lists what was left out. `required: true` marks what the config asked for: name these to the reader, and fix the config, the tool or the environment.
+- `--strict` exits with `1` for critical or high bugs, and with `2` when something that was asked for did not run.
+
+## 3. Severity Rubric
 
 | Severity | Criteria |
 |---|---|
@@ -18,7 +26,7 @@ Always follow this contract before writing `.qa-reports/qa-findings.json` and `.
 | **`medium`** | Non-blocking warning, minor contract mismatch, degraded secondary behavior. |
 | **`low`** | Cosmetic or low-impact edge-case observation. |
 
-## 3. Deduplication & Mandatory Redaction
+## 4. Deduplication & Mandatory Redaction
 
 - **SHA-256 Fingerprint:** Normalize `surface + sanitized_target + failureClass + signature` (normalizing timestamps, UUIDs, and `Nms` timings) and merge duplicate occurrences (`occurrences += 1`, keeping highest severity).
 - **Mandatory Redaction:** Before writing any JSON, Markdown, or MCP output, scrub:
@@ -27,7 +35,7 @@ Always follow this contract before writing `.qa-reports/qa-findings.json` and `.
   - Sensitive URL query params (`token`, `api_key`, `secret`, `password`, `auth`, `jwt`, `session`, `sig`)
   - Raw emails, phone numbers, SSNs, and Luhn-valid credit-card numbers
 
-## 4. Required Fields per Finding
+## 5. Required Fields per Finding
 
 Every finding MUST record:
 - `id` (`QA-001`), `fingerprint`, `status` (`verified` | `flaky`), `severity`, `surface`, `adapter`, `failureClass`
@@ -36,7 +44,7 @@ Every finding MUST record:
 - `evidence[]` (redacted snippets only)
 - `artifacts[]` *(optional, when `--record-trace` / `--record-video` is enabled in `local|disposable` for `2/2` `verified` findings)*: sanitized relative paths confined under `evidence/...` (`cast`, `html-replay`, `playwright-trace`, `playwright-video`), byte size, SHA-256, and `redaction` (`"text-redacted"` or `"unredactable-pixels"`). Report root also records `evidencePolicy` (`recorded`, `disclaimer`). **Privacy notice:** `.webm` video and Playwright trace screenshots cannot be mechanically redacted — never record against `staging` or `production`.
 
-## 5. File & Read-Only MCP Handoff
+## 6. File & Read-Only MCP Handoff
 
 - **File interface (works everywhere):** `.qa-reports/qa-findings.json` + `.qa-reports/qa-findings.md`.
 - **Read-only MCP interface (with Bun):** `bun <skill-dir>/scripts/qa-findings-mcp.js --report .qa-reports/qa-findings.json` exposes `qa_list_findings`, `qa_get_finding`, and `qa_get_repro` (returning sanitized `artifacts[]` relative-path metadata only, never raw binary bytes) — **never** executes shell commands from the report file and **never** mutates finding status.

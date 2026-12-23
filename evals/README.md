@@ -25,6 +25,12 @@ bun run evals:report   # Same + writes structured evals/last-report.json scoreca
 
 ---
 
+## Black-Box QA Shop ([qa-shop/](qa-shop/), `$0.00`)
+
+A small shop with known bugs measures how many of them black-box QA finds, and whether it makes any up: `bun run qa:shop`. See [How Good Is It?](../docs/guides/black-box-qa.md#6-how-good-is-it).
+
+---
+
 ## Opt-In Live LLM Behavioral Evals ([promptfoo.yaml](promptfoo.yaml))
 
 Never runs during default `bun run check:all` or PR CI (`$0.00` by default). Trigger on demand locally or via GitHub Actions `workflow_dispatch` (`run_live_evals: true`) to pressure-test real frontier models (**Claude Sonnet 4.6** vs. **OpenAI GPT-5.4**) on:

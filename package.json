@@ -24,6 +24,7 @@
     "qa": "bun src/cli.ts qa",
     "guard": "bun scripts/build-root-guard.ts",
     "guard:check": "bun scripts/build-root-guard.ts --check",
+    "qa:shop": "bun evals/qa-shop/run.ts",
     "qa:bundle": "bun scripts/build-standalone-qa.ts",
     "qa:bundle:check": "bun scripts/build-standalone-qa.ts --check",
     "pr": "bun src/cli.ts pr",

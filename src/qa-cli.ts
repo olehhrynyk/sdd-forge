@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   detectQaEnvironment,
   loadQaTargetConfig,
+  readQaLogin,
   resolveConfinedRepoPath,
   runBlackBoxQa,
   validateQaTargetUrl,
@@ -13,6 +14,7 @@ import {
   type QaTargetConfig,
 } from "./black-box-qa.ts";
 import { callMcpToolSync, listMcpToolsSync } from "./mcp-client.ts";
+import { describeQaChecks, qaStrictExitCode, untestedQaChecks } from "./qa-findings.ts";
 import {
   probeSandboxCapabilities,
   SANDBOX_DETECT_BUDGET_MS,
@@ -117,7 +119,7 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
 
   if (flags.help === true || qaAction === "help" || qaAction === "-h") {
     console.log(
-      `Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--record-video --env <local|disposable>] [--record-trace --env <local|disposable>] [--sandbox <host|docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <img@sha256:...>] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`,
+      `Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--auth-env <ENV>] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--record-video --env <local|disposable>] [--record-trace --env <local|disposable>] [--sandbox <host|docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <img@sha256:...>] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`,
     );
     return 0;
   }
@@ -438,6 +440,18 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
       return 1;
     }
 
+    if (flags["auth-env"] !== undefined) {
+      const read = readQaLogin(String(flags["auth-env"]), "", {});
+      if (!read.ok) {
+        console.error(read.error);
+        return 1;
+      }
+    }
+    const operatorHosts = [
+      ...(typeof flags["api-url"] === "string" && URL.canParse(flags["api-url"]) ? [new URL(flags["api-url"]).hostname] : []),
+      ...(typeof flags["allow-hosts"] === "string" ? flags["allow-hosts"].split(",") : []),
+    ].map((host) => host.trim().toLowerCase());
+
     const res = await runBlackBoxQa({
       targetRoot: qaRoot,
       configOverride: mergedCfg,
@@ -453,6 +467,8 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
       sandboxRuntime: rawRuntime as SandboxRuntimeMode | undefined,
       sandboxImage: typeof flags["sandbox-image"] === "string" ? flags["sandbox-image"] : undefined,
       dsnEnv: cliDsnEnv,
+      authEnv: typeof flags["auth-env"] === "string" ? flags["auth-env"] : undefined,
+      operatorHosts,
       explicitEnvironment: cliEnv,
       outDir: typeof flags.out === "string" ? flags.out : undefined,
     });
@@ -463,28 +479,25 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
       console.log(
         `Black-Box QA Complete (target=${res.report.targetRoot}, env=${res.report.environment}, surfaces=[${res.report.surfacesEvaluated.join(", ") || "none"}])`,
       );
+      console.log(`  Checks   : ${describeQaChecks(res.report)}`);
       console.log(
         `  Findings : ${res.report.summary.verified} verified (${res.report.summary.blockingCount} critical/high blocking), ${res.report.summary.flaky} flaky, ${res.report.summary.total} unique`,
       );
       if (res.jsonPath) console.log(`  JSON     : ${res.jsonPath}`);
       if (res.mdPath) console.log(`  Markdown : ${res.mdPath}`);
-      if (res.report.skippedSurfaces.length > 0) {
-        for (const s of res.report.skippedSurfaces) {
-          console.log(`  Skipped  : [${s.surface}${s.adapter ? `/${s.adapter}` : ""}] ${s.reason}`);
-        }
+      const untested = untestedQaChecks(res.report);
+      for (const s of [...untested, ...res.report.skippedSurfaces.filter((s) => !s.required)]) {
+        console.log(`  ${s.required ? "UNTESTED " : "Skipped  "}: [${s.surface}${s.adapter ? `/${s.adapter}` : ""}] ${s.reason}`);
       }
       for (const f of res.report.findings) {
         console.log(`  - [${f.id}] ${f.severity.toUpperCase()} (${f.status}) [${f.surface}/${f.adapter}] ${f.title}`);
       }
     }
-    if (flags.strict === true && res.report.summary.blockingCount > 0) {
-      return 1;
-    }
-    return 0;
+    return flags.strict === true ? qaStrictExitCode(res.report) : 0;
   }
 
   console.error(
-    `Usage: ${programLabel} <detect|run|mcp> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--out <dir>] [--report <file>] [--allow-non-local] [--strict] [--json]`,
+    `Usage: ${programLabel} <detect|run|mcp> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--out <dir>] [--report <file>] [--auth-env <ENV>] [--allow-non-local] [--strict] [--json]\n--strict exits with 1 for critical or high bugs, and with 2 when something the config asks for was not tested.`,
   );
   return 1;
 }
