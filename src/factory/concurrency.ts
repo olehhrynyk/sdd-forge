@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runCommand } from "../run-command.ts";
+import { RunError } from "./problems.ts";
 import type { WorkerBrief, WorkerResult } from "./types.ts";
 
 export interface FileLockPayload {
@@ -266,7 +267,8 @@ export function withFileLockSync<T>(lockPath: string, fn: () => T, opts?: FileLo
     }
     if (now() >= deadline) {
       const holder = readLockPayload(lockPath);
-      throw new Error(
+      throw new RunError(
+        "busy",
         `Timed out waiting for lock '${path.basename(lockPath)}' after ${timeoutMs}ms` +
           (holder ? ` (held by owner=${holder.owner}, host=${holder.host}, pid=${holder.pid}, run=${holder.run_id})` : ""),
       );
@@ -315,7 +317,8 @@ export async function withFileLock<T>(
     }
     if (now() >= deadline) {
       const holder = readLockPayload(lockPath);
-      throw new Error(
+      throw new RunError(
+        "busy",
         `Timed out waiting for lock '${path.basename(lockPath)}' after ${timeoutMs}ms` +
           (holder ? ` (held by owner=${holder.owner}, host=${holder.host}, pid=${holder.pid}, run=${holder.run_id})` : ""),
       );
@@ -413,7 +416,8 @@ export async function acquireConcurrencySlot(
       }
     }
     if (now() >= deadline) {
-      throw new Error(
+      throw new RunError(
+        "busy",
         `Timed out waiting for concurrency slot in '${path.basename(poolDir)}' (limit=${cap}, timeoutMs=${timeoutMs})`,
       );
     }

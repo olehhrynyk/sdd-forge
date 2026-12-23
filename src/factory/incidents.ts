@@ -8,8 +8,10 @@ import type { FactoryRunResult } from "./types.ts";
 
 export const INCIDENTS_LEDGER_REL_PATH = ".sdd/audit/incidents.jsonl";
 
-/** `run_stopped`: a run ended without success, and no step of it says why. */
-export type IncidentKind = "fix_cycle" | "rejected_approach" | "gate_rejection" | "review_issue" | "run_stopped";
+/** `run_stopped`: a run ended without success, and no step of it says why. `event`: something outside the steps of a run. */
+export type IncidentKind = "fix_cycle" | "rejected_approach" | "gate_rejection" | "review_issue" | "run_stopped" | "event";
+/** The others say how often something happened, not what an agent did wrong. */
+const LEARNED_FROM = new Set<IncidentKind>(["fix_cycle", "rejected_approach", "gate_rejection", "review_issue"]);
 
 export interface IncidentEntry {
   timestamp: string;
@@ -265,6 +267,15 @@ export function recordIncident(
   return record;
 }
 
+/** Records something in passing. Whatever goes wrong with that must not reach the run. */
+export function noteIncident(...args: Parameters<typeof recordIncident>): void {
+  try {
+    recordIncident(...args);
+  } catch {
+    // Not worth a run
+  }
+}
+
 /**
  * Reads structured incidents from `.sdd/audit/incidents.jsonl`, safely skipping malformed lines.
  */
@@ -374,8 +385,7 @@ export function evaluateIncidentRecurrence(
   >();
 
   for (const e of entries) {
-    // A stop is no pattern to learn from: it says how often something happened, not what an agent did wrong
-    if (!e.fp || e.kind === "run_stopped") continue;
+    if (!e.fp || !LEARNED_FROM.has(e.kind)) continue;
     const effectiveRunId = e.run_id.trim() || "unknown-run";
     const cur = grouped.get(e.fp);
     if (!cur) {

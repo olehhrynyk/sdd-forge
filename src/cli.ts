@@ -68,6 +68,7 @@ import {
   listBoardEntries,
 } from "./factory/context-board.ts";
 import { formatFactoryDoctorReport, runFactoryDoctor } from "./factory/harness-check.ts";
+import { noteCommandError, noticeAftermath } from "./factory/aftermath.ts";
 import { readLiveRuns } from "./factory/live-state.ts";
 import { exportFactoryUiSnapshot, startFactoryUiServer } from "./factory/ui-server.ts";
 import {
@@ -1107,6 +1108,7 @@ async function main() {
 
     if (subcommand === "retro") {
       const project = loadProject(rootDir, { initiativeId });
+      noticeAftermath(rootDir, project);
       const retro = buildFactoryRetro(rootDir, project);
       console.log(`=== SDD Factory Operational Retrospective (${project.config.project.id}) ===`);
       console.log(
@@ -2547,7 +2549,19 @@ async function main() {
   process.exit(1);
 }
 
+/** Remembers a crash in the project it happened in. */
+function noteCrash(err: unknown): void {
+  try {
+    const { command, flags } = parseArgs(process.argv.slice(2));
+    const { rootDir } = resolveActiveProjectRoot({ rootFlag: typeof flags.root === "string" ? flags.root : undefined, cwd: process.cwd() });
+    if (fs.existsSync(path.join(rootDir, ".sdd/config.yaml"))) noteCommandError(rootDir, err, command);
+  } catch {
+    // The message below matters more
+  }
+}
+
 main().catch((err) => {
+  noteCrash(err);
   const missing = (err as NodeJS.ErrnoException)?.code === "ENOENT" ? (err as NodeJS.ErrnoException).path : undefined;
   if (missing?.endsWith(path.join(".sdd", "config.yaml"))) {
     console.error(commandHint(`No SDD project in ${path.dirname(path.dirname(missing))} or any folder above it. Set one up with \`bun src/cli.ts onboard --target .\`.`));

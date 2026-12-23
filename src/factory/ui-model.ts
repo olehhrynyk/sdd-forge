@@ -447,6 +447,8 @@ export function buildFactoryUiSnapshot(
     // Live in-flight runs (IMP-018)
     for (const lr of readLiveRuns(prod.rootDir, { includeStale: true, nowMs: opts?.nowMs })) {
       if (seenRunIds.has(lr.runId)) continue;
+      // Products of one repository share the folder of these files
+      if (projectFilter && lr.projectId !== loaded.config.project.id) continue;
       if (initiativeFilter && (lr.initiativeId ?? "").toLowerCase() !== initiativeFilter) continue;
       seenRunIds.add(lr.runId);
       activeRuns.push(lr);
