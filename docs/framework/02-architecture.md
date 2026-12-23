@@ -198,6 +198,8 @@ Domain packs automatically promote gates from `auto` to `human` and attach requi
 - `public_visibility == true` → escalates `gate_2_requirements` (`data_product_owner` + `legal_counsel`) and `gate_6_promote` (`data_product_owner`).
 - `breaking_contract_change == true` → escalates `gate_3_spec` (`data_product_owner`).
 
+The triggers read `discovery` in `.sdd/context.yaml` ([src/discovery.ts](../../src/discovery.ts)): the fields of its objects, such as `pii_candidates`, and lines of text, such as `raw_customers (PII: customer_email)`. A text that says there is personal data without naming a column counts too: when in doubt, a person is asked.
+
 ### Convergent Two-Axis Review & Circuit Breaker
 - **Axis A (Standards)** audits constitution invariants, Domain Pack checklists, SQL/data-model hygiene, PII/secret safety, and anti-slop rules.
 - **Axis B (Spec Fidelity)** audits strict compliance with `REQ-*` lines and confirmed `D-*` decisions.

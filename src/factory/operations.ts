@@ -5,6 +5,7 @@ import { commandHint } from "../framework.ts";
 import { discoverProjects, listInitiatives, loadProject } from "../loader.ts";
 import { validateOdpsFile } from "../../skills/packs/open-data-product/scripts/validate-odps.ts";
 import { scanContentForSecrets } from "../secret-scanner.ts";
+import { personalData } from "../discovery.ts";
 import { checkSqlAndDataModel } from "../sql-check.ts";
 import type { LoadedProject } from "../types.ts";
 import {
@@ -476,9 +477,7 @@ export function runDataProductFuzz(
 
   // Probe 6: SQL / Data-Model static hygiene across src/ & scripts/
   const sqlErrors: string[] = [];
-  const piiCandidates = (project.context.discovery?.entities ?? []).flatMap((e) =>
-    Array.isArray(e.pii_candidates) ? e.pii_candidates.map(String) : [],
-  );
+  const piiCandidates = personalData(project.context).columns;
   for (const f of codeFiles) {
     const res = checkSqlAndDataModel(f.rel, f.content, { piiCandidates });
     for (const finding of res.findings) {

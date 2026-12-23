@@ -34,7 +34,7 @@ Builds a grounded, evidence-backed map of the existing system before a single re
    - Record only questions that *cannot* be resolved by reading code or scans.
    - Attach `depends_on` edges between questions so `/sdd-interviewer` can walk the frontier cleanly.
 5. **Persist & Trigger Escalations**:
-   - Write findings into `.sdd/context.yaml#discovery`.
+   - Write findings into `.sdd/context.yaml#discovery`. Each of `entities` is an object with a `name` and, for data, `pii_candidates`: the list of its columns with personal data, or `[]` once you have checked that there are none. Each of `risks` is an object with an `id` and a `description`.
    - Evaluate Domain Pack `gate_escalations` (e.g., if `pii_candidates > 0`, escalate `gate_2_requirements` to `human` with `data_steward`).
    - Run `/sdd-check explainer` before advancing.
 

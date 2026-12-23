@@ -502,13 +502,19 @@ export interface SddContext {
     inputs_files?: Array<{ path: string; sha256: string; bytes: number }>;
   };
   discovery?: {
-    entities?: Array<Record<string, unknown>>;
-    seams?: Array<Record<string, unknown>>;
-    risks?: Array<Record<string, unknown>>;
+    /** A line of text or an object. Read what they say through `src/discovery.ts`. */
+    entities?: Array<string | Record<string, unknown>>;
+    seams?: Array<string | Record<string, unknown>>;
+    risks?: Array<string | Record<string, unknown>>;
+    /** Not asked for, but some agents write their findings here instead of at the entity. */
+    pii_candidates?: unknown;
     open_questions?: Array<{
       id: string;
       topic?: string;
       question: string;
+      priority?: string | number;
+      options?: string[];
+      recommended?: string;
       depends_on?: string[];
       status: string;
       source_pack?: string;

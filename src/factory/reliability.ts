@@ -7,6 +7,7 @@ import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { sliceSpecForTask } from "../spec-slicer.ts";
 import { isLive } from "../data-product/product.ts";
 import { PRODUCT_FILE, readProduct } from "../data-product/project.ts";
+import { personalData, riskTexts } from "../discovery.ts";
 import type { AutonomyRung, LoadedProject, SddContext, SddTask } from "../types.ts";
 import { lockedAppendLineSync, resolveRepoStateDir } from "./concurrency.ts";
 import { evaluateIncidentRecurrence, readIncidents, sanitizeIncidentSample, type IncidentCluster } from "./incidents.ts";
@@ -438,7 +439,7 @@ export function archiveOverflowRejectedApproaches(
  * where consecutive cycles reproduce the exact same defects without progress.
  */
 export function computeDefectSignature(
-  issues: Array<{ axis?: string; severity?: string; description?: string; evidence?: string }>,
+  issues: Array<{ id?: string; axis?: string; severity?: string; description?: string; evidence?: string }>,
 ): string {
   const normalized = issues
     .filter((i) => !i.severity || i.severity === "blocking")
@@ -850,10 +851,7 @@ export function buildApprovalPackage(
   for (const q of openQs) {
     caveats.push(`Open Question ${q.id}: ${q.question}`);
   }
-  for (const r of project.context.discovery?.risks ?? []) {
-    const desc = String((r as Record<string, unknown>).risk ?? (r as Record<string, unknown>).description ?? "").trim();
-    if (desc) caveats.push(`Risk: ${desc}`);
-  }
+  for (const risk of riskTexts(project.context)) caveats.push(`Risk: ${risk}`);
   const openIssues = (project.context.issues ?? []).filter((i) => i.status === "open");
   for (const iss of openIssues) {
     caveats.push(`Open Issue ${String(iss.id ?? "")} [${String(iss.severity ?? "warning")}]: ${String(iss.description ?? "")}`);
@@ -1572,15 +1570,8 @@ export function resolveEffectiveAutonomyRung(
     if (product?.visibility === "public") reasons.push("odps.visibility=public");
   }
 
-  const piiCount = (project.context.discovery?.entities ?? []).reduce((acc, e) => {
-    const arr = Array.isArray((e as Record<string, unknown>).pii_candidates)
-      ? ((e as Record<string, unknown>).pii_candidates as unknown[])
-      : [];
-    return acc + arr.length;
-  }, 0);
-  if (piiCount > 0) {
-    reasons.push(`pii_candidates=${piiCount}`);
-  }
+  const pii = personalData(project.context);
+  if (pii.found) reasons.push(`pii_candidates=${pii.columns.length || "yes"}`);
 
   // Separate labeling from authority: inspect actual git diff to price undo cost deterministically
   const changedFiles = listChangedFilesAgainstBase(rootDir, project.context.pull_request?.base_branch);
@@ -2020,9 +2011,8 @@ export function evaluateDoubtDrivenTriggers(
   const matched: string[] = [];
 
   if (configuredCanonical.has("pii_detected")) {
-    const piiCols = (project.context.discovery?.entities ?? []).flatMap((e) =>
-      Array.isArray(e.pii_candidates) ? e.pii_candidates.map((x) => String(x).toLowerCase()) : [],
-    );
+    const pii = personalData(project.context);
+    const piiCols = pii.columns.map((name) => name.toLowerCase());
     const hasPiiSurfaceChange = normFiles.some((f) => {
       if (!PII_SURFACE_FILE_RE.test(f)) return false;
       if (f.startsWith("docs/") || f.endsWith(".md")) return false;
@@ -2035,7 +2025,7 @@ export function evaluateDoubtDrivenTriggers(
           return true;
         }
       }
-      return piiCols.length > 0;
+      return pii.found;
     });
     if (hasPiiSurfaceChange) {
       matched.push("pii_detected");

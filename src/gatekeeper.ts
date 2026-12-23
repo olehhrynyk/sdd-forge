@@ -3,6 +3,7 @@ import path from "node:path";
 import { validateOdpsFile } from "../skills/packs/open-data-product/scripts/validate-odps.ts";
 import { analyzeAiSource, runAiCheck } from "./ai-check.ts";
 import { runCommentPolicyCheck } from "./comment-check.ts";
+import { personalData } from "./discovery.ts";
 import { analyzeEtlSource, runEtlCheck } from "./etl-check.ts";
 import { classifyDiffUndoTier } from "./factory/reliability.ts";
 import {
@@ -367,9 +368,7 @@ export function evaluateStaticReviewArtifacts(
   const hasDataPack = project.activePacks.some(
     (p) => p.id === "data-engineering" || p.id === "open-data-product",
   );
-  const piiCandidates = (project.context.discovery?.entities ?? []).flatMap((e) =>
-    Array.isArray(e.pii_candidates) ? e.pii_candidates.map(String) : [],
-  );
+  const piiCandidates = personalData(project.context).columns;
   const inspectFile = (outRel: string, content: string): { failures: string[]; warnings: string[] } => {
     const failures: string[] = [];
     const warnings: string[] = [];

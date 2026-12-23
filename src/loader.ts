@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { FRAMEWORK_ROOT, frameworkRef, isFrameworkRef, resolveConfiguredPath, toProjectResources } from "./framework.ts";
 import { productIdOf, renderContract, renderProduct } from "./data-product/scaffold.ts";
+import { discoverySignals } from "./discovery.ts";
 import type {
   CompanionFile,
   DomainPackManifest,
@@ -1023,32 +1024,7 @@ export function resolveEffectiveGates(
   const base = PROFILE_GATE_MODES[config.governance.profile] ?? PROFILE_GATE_MODES.balanced;
   const overrides = config.governance.gate_overrides ?? {};
 
-  const piiCount = (context.discovery?.entities ?? []).reduce((sum, e) => {
-    const candidates = Array.isArray(e.pii_candidates) ? e.pii_candidates.length : 0;
-    return sum + candidates;
-  }, 0);
-  const breakingContract = (context.discovery?.risks ?? []).some((r) =>
-    String(r.description ?? "").toLowerCase().includes("breaking"),
-  );
-  const authBoundaryChanged = (context.discovery?.risks ?? []).some((r) =>
-    String(r.description ?? "").toLowerCase().includes("auth"),
-  );
-  const publicVisibility =
-    (context.discovery?.entities ?? []).some(
-      (e) => String(e.visibility ?? "").toLowerCase() === "public",
-    ) ||
-    (context.discovery?.risks ?? []).some((r) => {
-      const desc = String(r.description ?? "").toLowerCase();
-      return desc.includes("public visibility") || desc.includes("external visibility") || desc.includes("public data product");
-    });
-
-  const signals: Record<string, boolean> = {
-    "pii_candidates > 0": piiCount > 0,
-    "breaking_contract_change == true": breakingContract,
-    "auth_boundary_changed == true": authBoundaryChanged,
-    "public_visibility == true": publicVisibility,
-  };
-
+  const signals = discoverySignals(context);
   const result: Record<string, { mode: "human" | "auto" | "disabled"; escalatedBy: string[]; requiredApprovers: string[] }> = {};
 
   for (const [gateId, defaultMode] of Object.entries(base)) {
