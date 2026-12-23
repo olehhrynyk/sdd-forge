@@ -108,6 +108,7 @@ import {
   resolveEffectiveGates,
   scaffoldDataProduct,
   setActiveProject,
+  whyPersonMerges,
 } from "./loader.ts";
 import { findFlagProblems, SWITCHES } from "./cli-flags.ts";
 import { finishFix } from "./fix-finish.ts";
@@ -372,8 +373,8 @@ function readLoopFlags(flags: Record<string, string | boolean>) {
 
 function printFixReady(rootDir: string, fixName: string, res: Awaited<ReturnType<typeof runFactory>>): void {
   const { context } = loadProject(rootDir, { initiativeId: normalizeInitiativeId(fixName) });
-  const reason = context.initiative.needs_person;
-  if (reason) console.log(`\nLook closely: this is ${reason}.`);
+  const reasons = whyPersonMerges(context);
+  if (reasons.length > 0) console.log(`\nLook closely: this is ${reasons.join("; and ")}.`);
   const notes = openNotes(context);
   if (notes.length > 0) console.log(`\nReviewers also noticed (does not block the fix):\n${notes.map((note) => `- ${note}`).join("\n")}`);
   const pr = res.pullRequest;
@@ -605,9 +606,11 @@ async function runFactoryCommand(
       console.log(`\nApproval Evidence Package: ${res.pausedGate.approvalPackagePath}`);
     }
     if (fixName) printFixReady(rootDir, fixName, res);
-    else console.log(
-    commandHint(`\nPaused at human gate '${res.pausedGate.gateId}'. Resume with:\n  bun src/cli.ts factory resume${initFlag} --approve ${res.pausedGate.gateId} --actor "<your-name>"`),
-  );
+    else {
+      const why = res.pausedGate.escalatedBy;
+      if (why.length > 0) console.log(`\nWhy a person decides: ${why.join("; ")}`);
+      console.log(commandHint(`\nPaused at human gate '${res.pausedGate.gateId}'. Resume with:\n  bun src/cli.ts factory resume${initFlag} --approve ${res.pausedGate.gateId} --actor "<your-name>"`));
+    }
   } else if (
     res.status === "BLOCKED" ||
     res.status === "STALLED" ||
@@ -900,7 +903,7 @@ async function main() {
       const looksLikeData = res.dataSignals.length > 0 ? `This looks like a data project (${res.dataSignals.join(", ")}). ` : "";
       console.log(commandHint(`                      ${looksLikeData}Rules for data products, APIs and infrastructure: bun src/cli.ts stack --packs <${DOMAIN_PACKS.join("|")}>`));
     }
-    console.log(`  Test Command      : ${res.testCommand ?? "not found; set test_runner.command in .sdd/tools.yaml so tests run before reviews"}`);
+    console.log(`  Test Command      : ${res.testCommand ?? "not found; set test_runner.command in .sdd/tools.yaml. Without it no tests run before reviews, and a person has to approve every merge"}`);
     console.log(
       `  Compiled Files    : ${res.compiled.totalFiles} projection file(s) [runtimes=${res.compiled.selectedRuntimes.join(",")}, ok=${res.compiled.ok}]`,
     );

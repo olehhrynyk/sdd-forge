@@ -736,7 +736,7 @@ capabilities:
     kind: "cli"
     description: "Runs the whole test suite. The Factory runs it before every review."
     stages: ["implementation", "validation", "runtime_verify"]
-    command: "${testCommand ?? ""}"${testCommand ? "" : " # not found in this repository: fill it in, or tests are not run before reviews"}
+    command: "${testCommand ?? ""}"${testCommand ? "" : " # not found in this repository: fill it in, or no tests run before reviews and a person has to approve every merge"}
     read_only: false
     required: ${Boolean(testCommand)}
   secret_scanner:

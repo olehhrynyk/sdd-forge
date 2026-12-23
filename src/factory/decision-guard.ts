@@ -40,6 +40,12 @@ export function keepDecisions(stateFile: string): () => string[] {
       else delete after.gates[id];
       restored.push(id);
     }
+    // The Factory runs the tests itself. "They passed" from an agent would also mean that nobody has to approve the merge
+    if (!same(before.checks?.test_runner, after.checks?.test_runner)) {
+      after.checks = { ...after.checks, test_runner: before.checks?.test_runner };
+      if (!before.checks?.test_runner) delete after.checks.test_runner;
+      restored.push("checks.test_runner");
+    }
     if (before.initiative.change_tier === "fix" || after.initiative.change_tier === "fix") {
       for (const field of FIX_FIELDS) {
         if (same(before.initiative[field], after.initiative[field])) continue;
