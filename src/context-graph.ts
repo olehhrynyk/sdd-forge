@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { mcpServerCommand } from "./framework.ts";
 import { runCommand } from "./run-command.ts";
+import { RUNTIME_VALUE, textsInCode } from "./strings-in-code.ts";
 import type { ContextGraphConfig, ContextGraphProviderId } from "./types.ts";
 
 export interface GraphNode {
@@ -206,7 +208,7 @@ function walkDataProductFiles(rootDir: string): string[] {
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name) || SKIP_DIRS.has(rel)) continue;
         visit(full);
-      } else if (/\.(ts|tsx|js|mjs|sql|md|yaml|yml|py)$/i.test(entry.name)) {
+      } else if (entry.isFile() && /\.(ts|tsx|js|mjs|sql|md|yaml|yml|py)$/i.test(entry.name)) {
         out.push(rel);
       }
     }
@@ -215,12 +217,31 @@ function walkDataProductFiles(rootDir: string): string[] {
   return out.sort();
 }
 
-/**
- * Zero-dependency Data Product Context Graph builder.
- * Indexes files, exported symbols, SQL tables (reads/writes), REQ-* specs, ODPS/ODCS contracts, and ADRs
- * into `.sdd/graph/context-graph.json` and `.sdd/graph/summary.md`.
- */
-export function buildBuiltinDataProductGraph(rootDir: string): BuiltinContextGraph {
+const SQL_NON_TABLES = new Set([
+  "a", "for", "it", "the", "in", "on", "to", "of", "as", "is", "be", "or", "by", "at", "if", "an", "all",
+  "not", "and", "set", "new", "end", "use", "run", "any", "select", "values", "table", "sqlite_master",
+  "dual", "json_each", "this", "each", "raw",
+]);
+
+/** Only scan SQL statements, including queries embedded in code and contract YAML. */
+function* sqlStatements(file: string, content: string): Generator<string> {
+  const sqlFile = /\.sql$/i.test(file);
+  const chunks = sqlFile ? [content] : /\.ya?ml$/i.test(file)
+    ? Array.from(content.matchAll(/^([ \t]*)(?:-\s+)?(?:query|sql):[ \t]*(.*(?:\n\1[ \t]+.*)*)/gim), (m) => m[2].replace(/^[|>"'][-+]?/, ""))
+    : textsInCode(file, content) ?? [];
+  for (const text of chunks) {
+    for (const statement of text.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, " ").split(";")) {
+      // Sentence-case messages such as "Delete from basket" are common in application code.
+      if (!sqlFile && /^\s*[A-Z][a-z]/.test(statement)) continue;
+      if (/^\s*(?:select|with|delete|create|insert|merge|update)\b/i.test(statement)) yield statement;
+    }
+  }
+}
+
+const compareIds = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+
+/** Read only the supplied checkout. No provider lookup, cache, host paths or clock. */
+export function collectBuiltinContextGraph(rootDir: string): BuiltinContextGraph {
   const resolvedRoot = path.resolve(rootDir);
   const files = walkDataProductFiles(resolvedRoot);
   const nodeMap = new Map<string, GraphNode>();
@@ -296,29 +317,25 @@ export function buildBuiltinDataProductGraph(rootDir: string): BuiltinContextGra
       }
     }
 
-    // SQL tables (CREATE/INSERT/UPDATE/MERGE writes & FROM/JOIN reads)
-    if (/\.(ts|js|sql|py|yaml|yml)$/i.test(rel)) {
-      for (const m of content.matchAll(
-        /\b(?:CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|INSERT(?:\s+OR\s+REPLACE)?\s+INTO|MERGE\s+INTO|UPDATE)\s+[`"']?([a-zA-Z_][a-zA-Z0-9_.]*)[`"']?/gi,
-      )) {
-        const tbl = m[1].toLowerCase();
-        if (["select", "values", "set", "table"].includes(tbl)) continue;
-        const tblId = `table:${tbl}`;
-        addNode({ id: tblId, kind: "table", label: tbl });
-        addEdge(fileNodeId, tblId, "writes_table");
-      }
-      for (const m of content.matchAll(/\b(?:FROM|JOIN)\s+[`"']?([a-zA-Z_][a-zA-Z0-9_.]*)[`"']?/gi)) {
-        const tbl = m[1].toLowerCase();
-        if (["sqlite_master", "select", "dual", "json_each", "the", "a", "this", "each", "raw"].includes(tbl)) continue;
-        if (!tbl.includes("_") && !rel.endsWith(".sql")) continue;
-        const tblId = `table:${tbl}`;
-        addNode({ id: tblId, kind: "table", label: tbl });
-        addEdge(fileNodeId, tblId, "reads_table");
+    for (const sql of sqlStatements(rel, content)) {
+      const addTable = (name: string, relation: "reads_table" | "writes_table") => {
+        const label = name.toLowerCase();
+        if (SQL_NON_TABLES.has(label) || label.includes(RUNTIME_VALUE)) return;
+        const id = `table:${label}`;
+        addNode({ id, kind: "table", label });
+        addEdge(fileNodeId, id, relation);
+      };
+      for (const m of sql.matchAll(
+        /\b(?:CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|INSERT(?:\s+OR\s+REPLACE)?\s+INTO|MERGE\s+INTO|UPDATE(?=\s+\S+\s+SET\b))\s+[`"']?([a-z_][\w.]*)/gi,
+      )) addTable(m[1], "writes_table");
+      if (/\b(?:SELECT|DELETE)\b/i.test(sql)) {
+        for (const m of sql.matchAll(/\b(?:FROM|JOIN)\s+[`"']?([a-z_][\w.]*)/gi)) addTable(m[1], "reads_table");
       }
     }
   }
 
-  const nodes = [...nodeMap.values()].sort((a, b) => a.id.localeCompare(b.id));
+  const nodes = [...nodeMap.values()].sort((a, b) => compareIds(a.id, b.id));
+  edges.sort((a, b) => compareIds(a.from, b.from) || compareIds(a.to, b.to) || compareIds(a.relation, b.relation));
   const summary = {
     files: nodes.filter((n) => n.kind === "file").length,
     symbols: nodes.filter((n) => n.kind === "symbol").length,
@@ -329,21 +346,61 @@ export function buildBuiltinDataProductGraph(rootDir: string): BuiltinContextGra
     edges: edges.length,
   };
 
-  const graph: BuiltinContextGraph = {
+  return {
     version: "0.1.0",
-    generated_at: new Date().toISOString(),
-    root_dir: resolvedRoot,
+    generated_at: "",
+    root_dir: ".",
     provider: "builtin",
     nodes,
     edges,
     summary,
   };
+}
 
+/** Stamp and persist the live graph for MCP consumers. */
+export function buildBuiltinDataProductGraph(rootDir: string): BuiltinContextGraph {
+  const resolvedRoot = path.resolve(rootDir);
+  const graph = collectBuiltinContextGraph(resolvedRoot);
+  graph.generated_at = new Date().toISOString();
+  graph.root_dir = resolvedRoot;
   const graphDir = path.join(resolvedRoot, ".sdd/graph");
   fs.mkdirSync(graphDir, { recursive: true });
   fs.writeFileSync(path.join(graphDir, "context-graph.json"), `${JSON.stringify(graph, null, 2)}\n`, "utf8");
   fs.writeFileSync(path.join(graphDir, "summary.md"), formatGraphSummaryMd(graph), "utf8");
   return graph;
+}
+
+/** Rank by distinct matching terms, then connectivity. Emit only whole rows, even for tiny byte budgets. */
+export function renderRankedContextGraphSummary(
+  graph: BuiltinContextGraph, queryText: string, maxUtf8Bytes = 4096,
+): { markdown: string; digest: string; includedNodes: number; totalNodes: number } {
+  const tokens = (text: string) => new Set(text.replace(/(\p{Ll})(\p{Lu})/gu, "$1 $2").toLowerCase().match(/[\p{L}\p{N}]+/gu));
+  const query = tokens(queryText);
+  const degree = new Map<string, number>();
+  for (const { from, to } of graph.edges) {
+    degree.set(from, (degree.get(from) ?? 0) + 1);
+    degree.set(to, (degree.get(to) ?? 0) + 1);
+  }
+  const ranked = graph.nodes.map((node) => {
+    let overlap = 0;
+    for (const term of tokens(`${node.kind} ${node.label} ${node.file ?? ""}`)) if (query.has(term)) overlap++;
+    return { node, overlap, degree: degree.get(node.id) ?? 0 };
+  });
+  ranked.sort((a, b) => b.overlap - a.overlap || b.degree - a.degree || compareIds(a.node.id, b.node.id));
+
+  const rows: string[] = [];
+  let remaining = maxUtf8Bytes;
+  for (const { node } of ranked) {
+    const location = node.file && node.file !== node.label ? ` in \`${node.file}\`` : "";
+    const row = `- ${node.kind} \`${node.label}\`${location}\n`;
+    const bytes = Buffer.byteLength(row, "utf8");
+    if (bytes > remaining) continue;
+    rows.push(row);
+    remaining -= bytes;
+  }
+  const markdown = rows.join("");
+  const digest = createHash("sha256").update(markdown).digest("hex");
+  return { markdown, digest, includedNodes: rows.length, totalNodes: graph.nodes.length };
 }
 
 export function formatGraphSummaryMd(graph: BuiltinContextGraph): string {
