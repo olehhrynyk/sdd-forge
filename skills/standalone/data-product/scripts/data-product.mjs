@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 4538e21ed9f5657fffda7eac7fb19df71856e39a5c5b018bd4b45ef3d433f53b
-// body-sha256: 53d9b79145b1969e657ffdf2bf374c19e99570a8ef0ae5866f03da51e0084b7f
+// source-sha256: 95fc4b411b7c0efb6d3f11e65f51a8eb39f581959d7b6268418d535f34fffab6
+// body-sha256: 2446db514d0e3a253fc45a0d6c36d858b982f462c5354b71ddda1a7882c2b724
 // bun-version: 1.3.14
 // src/data-product/command.ts
-import fs4 from "node:fs";
-import path5 from "node:path";
+import fs5 from "node:fs";
+import path6 from "node:path";
 
 // src/data-product/check.ts
 import fs from "node:fs";
@@ -13756,19 +13756,53 @@ function newestFirst(items) {
 
 // src/data-product/git.ts
 import { execFileSync } from "node:child_process";
+import fs3 from "node:fs";
+import os2 from "node:os";
+import path3 from "node:path";
+
+// src/output-file.ts
+import crypto from "node:crypto";
 import fs2 from "node:fs";
 import os from "node:os";
 import path2 from "node:path";
+function openOutputFile() {
+  const file = path2.join(os.tmpdir(), `sdd-output-${crypto.randomUUID()}`);
+  let fd;
+  try {
+    fd = fs2.openSync(file, "wx+", 384);
+  } catch {
+    return null;
+  }
+  fs2.rmSync(file, { force: true });
+  return fd;
+}
+function readOutputFile(fd) {
+  const output = Buffer.alloc(fs2.fstatSync(fd).size);
+  let at = 0;
+  for (let n = -1;n !== 0 && at < output.length; at += n)
+    n = fs2.readSync(fd, output, at, output.length - at, at);
+  return output.subarray(0, at);
+}
 
+// src/data-product/git.ts
 class GitError extends Error {
 }
-var git = (cwd, args, input) => execFileSync("git", args, { cwd, input, maxBuffer: 1 << 30, stdio: ["pipe", "pipe", "pipe"] });
+function git(cwd, args, input) {
+  const output = openOutputFile();
+  try {
+    const piped = execFileSync("git", args, { cwd, input, maxBuffer: 1 << 30, stdio: ["pipe", output ?? "pipe", "pipe"] });
+    return output === null ? piped : readOutputFile(output);
+  } finally {
+    if (output !== null)
+      fs3.closeSync(output);
+  }
+}
 var line = (cwd, args) => git(cwd, args).toString("utf8").trim();
 function readOldVersion(ref, target) {
-  const cwd = fs2.statSync(target).isDirectory() ? target : path2.dirname(target);
+  const cwd = fs3.statSync(target).isDirectory() ? target : path3.dirname(target);
   let root;
   try {
-    root = fs2.realpathSync(line(cwd, ["rev-parse", "--show-toplevel"]));
+    root = fs3.realpathSync(line(cwd, ["rev-parse", "--show-toplevel"]));
   } catch (err) {
     if (err.code === "ENOENT")
       throw new GitError("--since needs Git, and it was not found.");
@@ -13785,13 +13819,13 @@ function readOldVersion(ref, target) {
     commit = line(cwd, ["merge-base", commit, "HEAD"]);
     label = `${commit.slice(0, 7)}, where this branch left ${ref}`;
   } catch {}
-  const inside = path2.relative(root, target).split(path2.sep).join("/");
+  const inside = path3.relative(root, target).split(path3.sep).join("/");
   const files = git(root, ["ls-tree", "-r", "-z", "--full-tree", commit, "--", ...inside ? [`:(literal)${inside}`] : []]).toString("utf8").split("\x00").flatMap((entry) => {
     const [, blob, name] = /^100\d{3} blob (\w+)\t(.+)$/s.exec(entry) ?? [];
     return blob && name && /\.(?:ya?ml|json)$/i.test(name) ? [{ blob, name }] : [];
   });
-  const folder = fs2.realpathSync(fs2.mkdtempSync(path2.join(os.tmpdir(), "data-product-")));
-  const remove = () => fs2.rmSync(folder, { recursive: true, force: true });
+  const folder = fs3.realpathSync(fs3.mkdtempSync(path3.join(os2.tmpdir(), "data-product-")));
+  const remove = () => fs3.rmSync(folder, { recursive: true, force: true });
   try {
     const answer = files.length > 0 ? git(root, ["cat-file", "--batch"], files.map((f) => `${f.blob}
 `).join("")) : Buffer.alloc(0);
@@ -13800,22 +13834,22 @@ function readOldVersion(ref, target) {
       const start = answer.indexOf(10, at) + 1;
       const size = Number(answer.toString("utf8", at, start).trim().split(" ")[2]);
       at = start + size + 1;
-      const full = path2.resolve(folder, name);
-      if (!full.startsWith(folder + path2.sep))
+      const full = path3.resolve(folder, name);
+      if (!full.startsWith(folder + path3.sep))
         continue;
-      fs2.mkdirSync(path2.dirname(full), { recursive: true });
-      fs2.writeFileSync(full, answer.subarray(start, start + size));
+      fs3.mkdirSync(path3.dirname(full), { recursive: true });
+      fs3.writeFileSync(full, answer.subarray(start, start + size));
     }
   } catch (err) {
     remove();
     throw err;
   }
-  return { path: path2.join(folder, inside), label, remove };
+  return { path: path3.join(folder, inside), label, remove };
 }
 
 // src/data-product/policy.ts
-import fs3 from "node:fs";
-import path3 from "node:path";
+import fs4 from "node:fs";
+import path4 from "node:path";
 // schemas/data-product-policy.schema.json
 var data_product_policy_schema_default = {
   $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -13953,29 +13987,29 @@ function readPolicy(content, file) {
 }
 var POLICY_FILE = "data-product-policy.yaml";
 function findRepository(folder) {
-  for (let at = path3.resolve(folder);; at = path3.dirname(at)) {
-    if (fs3.existsSync(path3.join(at, ".git")))
+  for (let at = path4.resolve(folder);; at = path4.dirname(at)) {
+    if (fs4.existsSync(path4.join(at, ".git")))
       return at;
-    if (at === path3.dirname(at))
+    if (at === path4.dirname(at))
       return;
   }
 }
 function findPolicyFile(folder) {
-  const root = findRepository(folder) ?? path3.resolve(folder);
-  for (let at = path3.resolve(folder);; at = path3.dirname(at)) {
-    const file = path3.join(at, POLICY_FILE);
-    if (fs3.existsSync(file))
+  const root = findRepository(folder) ?? path4.resolve(folder);
+  for (let at = path4.resolve(folder);; at = path4.dirname(at)) {
+    const file = path4.join(at, POLICY_FILE);
+    if (fs4.existsSync(file))
       return file;
     if (at === root)
       return;
   }
 }
 function loadPolicies(files, cwd) {
-  const policies = [...new Set(files.map((file) => path3.resolve(cwd, file)))].map((file) => {
-    const shown = path3.relative(cwd, file) || file;
-    if (!fs3.statSync(file, { throwIfNoEntry: false })?.isFile())
+  const policies = [...new Set(files.map((file) => path4.resolve(cwd, file)))].map((file) => {
+    const shown = path4.relative(cwd, file) || file;
+    if (!fs4.statSync(file, { throwIfNoEntry: false })?.isFile())
       throw new PolicyError(`there is no file '${shown}'.`);
-    return { file: shown, ...readPolicy(fs3.readFileSync(file, "utf8"), shown) };
+    return { file: shown, ...readPolicy(fs4.readFileSync(file, "utf8"), shown) };
   });
   const seen = new Map;
   for (const { file, rules } of policies) {
@@ -13988,25 +14022,25 @@ function loadPolicies(files, cwd) {
   return policies;
 }
 var nameOf = (entry) => entry.property ?? entry.name ?? entry.server ?? entry.role;
-function step(node, word, path4) {
+function step(node, word, path5) {
   if (Array.isArray(node)) {
-    return entriesOf(node).filter(({ raw }) => [raw.property, raw.name, raw.server, raw.role].includes(word)).map(({ raw, index }) => ({ node: raw, path: [...path4, index] }));
+    return entriesOf(node).filter(({ raw }) => [raw.property, raw.name, raw.server, raw.role].includes(word)).map(({ raw, index }) => ({ node: raw, path: [...path5, index] }));
   }
   const object = asObject(node);
-  return Object.prototype.hasOwnProperty.call(object, word) ? [{ node: object[word], path: [...path4, word] }] : [];
+  return Object.prototype.hasOwnProperty.call(object, word) ? [{ node: object[word], path: [...path5, word] }] : [];
 }
-function find(node, words, path4) {
+function find(node, words, path5) {
   const entry = asObject(node);
   if ("property" in entry && "value" in entry && (words.length === 0 || !(words[0] in entry)))
-    return find(entry.value, words, [...path4, "value"]);
+    return find(entry.value, words, [...path5, "value"]);
   if (words.length === 0)
-    return [{ value: node, path: path4 }];
+    return [{ value: node, path: path5 }];
   for (let n = words.length;n > 0; n--) {
-    const next = step(node, words.slice(0, n).join("."), path4);
+    const next = step(node, words.slice(0, n).join("."), path5);
     if (next.length > 0)
       return next.flatMap((child) => find(child.node, words.slice(n), child.path));
   }
-  return entry.customProperties === undefined ? [] : find(entry.customProperties, words, [...path4, "customProperties"]);
+  return entry.customProperties === undefined ? [] : find(entry.customProperties, words, [...path5, "customProperties"]);
 }
 function lookUp(thing, field) {
   const words = field.split(".");
@@ -14080,7 +14114,7 @@ function applyPolicies(policies, documents, today = new Date().toISOString().sli
       result.idle.push(rule.id);
     for (const thing of targets) {
       const what = `${rule.for.charAt(0).toUpperCase()}${rule.for.slice(1)} '${thing.name}'`;
-      const report = (path4, message) => {
+      const report = (path5, message) => {
         const id = thing.source.product?.id ?? thing.source.doc.id;
         const exception = exceptions.find((e) => e.rule === rule.id && e.in === id && (e.name === undefined || e.name === thing.name));
         if (exception && today <= exception.until) {
@@ -14088,7 +14122,7 @@ function applyPolicies(policies, documents, today = new Date().toISOString().sli
           return;
         }
         const advice = [rule.why, exception && `The exception for it ended on ${exception.until}.`].filter(Boolean).join(" ");
-        result.findings.push({ ...findingAt(thing.source, rule.level, `policy/${rule.id}`, path4, message), ...advice ? { advice } : {} });
+        result.findings.push({ ...findingAt(thing.source, rule.level, `policy/${rule.id}`, path5, message), ...advice ? { advice } : {} });
       };
       const found = rule.field === undefined ? [{ value: thing.node, path: thing.path }] : lookUp(thing, rule.field);
       const filled = found.filter(({ value }) => !isEmpty(value));
@@ -14097,10 +14131,10 @@ function applyPolicies(policies, documents, today = new Date().toISOString().sli
           report(found[0]?.path ?? thing.path, `${what} has no ${rule.field}.`);
         continue;
       }
-      for (const { value, path: path4 } of filled) {
+      for (const { value, path: path5 } of filled) {
         for (const issue of rule.must?.validate(value) ?? []) {
           const subject = [rule.field, formatPath(issue.path)].filter(Boolean).join(" ");
-          report(path4 ? [...path4, ...issue.path] : thing.path, `${what}:${subject ? ` ${subject}` : ""} ${issue.message}.`);
+          report(path5 ? [...path5, ...issue.path] : thing.path, `${what}:${subject ? ` ${subject}` : ""} ${issue.message}.`);
         }
       }
     }
@@ -14109,7 +14143,7 @@ function applyPolicies(policies, documents, today = new Date().toISOString().sli
 }
 
 // src/data-product/sarif.ts
-import path4 from "node:path";
+import path5 from "node:path";
 
 // src/data-product/rules.ts
 var RULES = {
@@ -14142,7 +14176,7 @@ var RULES = {
 function toSarif(findings, { name, cwd, root, policyRules }) {
   const shown = findings.filter((f) => f.level !== "note");
   const ids = [...new Set(shown.map((f) => f.rule))].sort();
-  const uriOf = (file) => path4.relative(root, path4.resolve(cwd, file)).split(path4.sep).map(encodeURIComponent).join("/");
+  const uriOf = (file) => path5.relative(root, path5.resolve(cwd, file)).split(path5.sep).map(encodeURIComponent).join("/");
   return {
     $schema: "https://json.schemastore.org/sarif-2.1.0.json",
     version: "2.1.0",
@@ -14240,7 +14274,7 @@ var known = ({ file, rule, place, message }) => ({ file, rule, place, message })
 var keyOf = (k) => JSON.stringify(Object.values(known(k)));
 function readBaseline(file) {
   try {
-    const findings = JSON.parse(fs4.readFileSync(file, "utf8")).findings;
+    const findings = JSON.parse(fs5.readFileSync(file, "utf8")).findings;
     if (Array.isArray(findings))
       return findings;
   } catch (err) {
@@ -14263,10 +14297,10 @@ function check(options, cwd) {
   const result = checkDataProducts({ ...options, paths, cwd });
   const { findings: broken, excepted, idle } = applyPolicies(policies, result.documents);
   const all = [...result.findings, ...broken].sort((a, b) => a.file === b.file ? a.line - b.line || a.column - b.column : a.file < b.file ? -1 : 1);
-  const baseline = options.baseline && path5.resolve(cwd, options.baseline);
+  const baseline = options.baseline && path6.resolve(cwd, options.baseline);
   if (baseline && options.updateBaseline) {
     const findings2 = all.filter(canBeKnown).map(known);
-    fs4.writeFileSync(baseline, `${JSON.stringify({ findings: findings2 }, null, 2)}
+    fs5.writeFileSync(baseline, `${JSON.stringify({ findings: findings2 }, null, 2)}
 `);
     return `Wrote ${count(findings2.length, "finding")} to ${options.baseline}. They are ignored from now on, until they are fixed or changed.`;
   }
@@ -14304,9 +14338,9 @@ function compare(options, cwd) {
   if (paths.length > 1 && since)
     throw new UsageError("With --since, name one folder or file, or none for the current folder.");
   for (const p of paths)
-    if (!fs4.existsSync(path5.resolve(cwd, p)))
+    if (!fs5.existsSync(path6.resolve(cwd, p)))
       throw new UsageError(`'${p}' does not exist.`);
-  const real = (p) => fs4.realpathSync(path5.resolve(cwd, p));
+  const real = (p) => fs5.realpathSync(path6.resolve(cwd, p));
   if (since) {
     const after2 = real(paths[0] ?? ".");
     const old = readOldVersion(since, after2);
@@ -14319,19 +14353,19 @@ function compare(options, cwd) {
   const [before, after] = paths.map(real);
   if (before === after)
     throw new UsageError("The old and the new version are the same path.");
-  const isFolder = fs4.statSync(before).isDirectory();
-  if (isFolder !== fs4.statSync(after).isDirectory())
+  const isFolder = fs5.statSync(before).isDirectory();
+  if (isFolder !== fs5.statSync(after).isDirectory())
     throw new UsageError("compare needs two folders or two files, not one of each.");
-  if (isFolder && fs4.readdirSync(before).length === 0)
+  if (isFolder && fs5.readdirSync(before).length === 0)
     throw new UsageError(`'${paths[0]}' is empty, so there is nothing to compare with.`);
   return compareVersions(options, cwd, before, after);
 }
 function compareVersions(options, cwd, before, after, label) {
-  const excludes = options.exclude.map((p) => path5.resolve(cwd, p));
-  const inOld = excludes.map((p) => path5.resolve(before, path5.relative(after, p)));
-  const inside = (outer, inner) => inner.startsWith(outer + path5.sep) ? [inner] : [];
-  const existed = fs4.existsSync(before);
-  const oldRoot = existed && fs4.statSync(before).isDirectory() ? before : path5.dirname(before);
+  const excludes = options.exclude.map((p) => path6.resolve(cwd, p));
+  const inOld = excludes.map((p) => path6.resolve(before, path6.relative(after, p)));
+  const inside = (outer, inner) => inner.startsWith(outer + path6.sep) ? [inner] : [];
+  const existed = fs5.existsSync(before);
+  const oldRoot = existed && fs5.statSync(before).isDirectory() ? before : path6.dirname(before);
   const old = checkDataProducts({ paths: existed ? [before] : [], exclude: [...inOld, ...inside(before, after)], cwd: oldRoot });
   const now = checkDataProducts({ paths: [after], contracts: options.contracts, exclude: [...excludes, ...inside(after, before)], cwd });
   const { findings, consumers } = compareDocuments(old.documents, now.documents);
@@ -14368,7 +14402,7 @@ function runDataProductCli(args, print, cwd = process.cwd()) {
     }
     if (options.sarif) {
       const report = toSarif(outcome.findings, { name: command, cwd, root: findRepository(cwd) ?? cwd, policyRules: outcome.policyRules ?? new Map });
-      fs4.writeFileSync(path5.resolve(cwd, options.sarif), `${JSON.stringify(report, null, 2)}
+      fs5.writeFileSync(path6.resolve(cwd, options.sarif), `${JSON.stringify(report, null, 2)}
 `);
     }
   } catch (err) {

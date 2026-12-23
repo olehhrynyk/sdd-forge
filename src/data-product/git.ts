@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { openOutputFile, readOutputFile } from "../output-file.ts";
 
 export class GitError extends Error {}
 
@@ -17,8 +18,16 @@ export interface OldVersion {
   remove: () => void;
 }
 
-const git = (cwd: string, args: string[], input?: string): Buffer =>
-  execFileSync("git", args, { cwd, input, maxBuffer: 1 << 30, stdio: ["pipe", "pipe", "pipe"] });
+/** Its output goes through a file, because Bun now and then loses what comes through a pipe. An empty list of old files would read as "all new". */
+function git(cwd: string, args: string[], input?: string): Buffer {
+  const output = openOutputFile();
+  try {
+    const piped = execFileSync("git", args, { cwd, input, maxBuffer: 1 << 30, stdio: ["pipe", output ?? "pipe", "pipe"] });
+    return output === null ? piped : readOutputFile(output);
+  } finally {
+    if (output !== null) fs.closeSync(output);
+  }
+}
 const line = (cwd: string, args: string[]) => git(cwd, args).toString("utf8").trim();
 
 /** Writes the YAML and JSON files under `target` to a temporary folder, as they were where the branch left `ref`. */
