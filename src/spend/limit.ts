@@ -30,7 +30,8 @@ export function chooseLimit(
   { project, initiative, asked, configured, suggestedUsd }: { project: string; initiative: string; asked?: number; configured?: ChosenLimit; suggestedUsd?: number },
 ): ChosenLimit | undefined {
   const earlier = readLimit(rootDir, project, initiative);
-  const chosen: ChosenLimit | undefined = asked
+  // 0 is an answer too: nothing is left. It must not fall through to a higher limit
+  const chosen: ChosenLimit | undefined = asked !== undefined && !Number.isNaN(asked)
     ? { usd: asked, from: "--max-cost" }
     : earlier?.from === "--max-cost"
       ? earlier
@@ -149,11 +150,18 @@ export class SpendLimit {
         const call: CallKey = { role: brief.role, stage: brief.stage, driver: driver.id, model: brief.model, effort: brief.effort };
         if (this.limitUsd === undefined) return this.track(driver, brief, 0, () => undefined);
         const kept = keepFor.reduce((sum, c) => sum + this.expensive(c), 0);
-        const capOf = (usd: number) => (isPaidDriver(driver.id) ? Math.max(0.01, Math.floor(usd * HEADROOM * 100 + 1e-6) / 100) : undefined);
         const refuse = (next: string) => new SpendLimitReached(this.explain(next, [call, ...keepFor]));
+        // Tools count in cents. Less than one cannot be handed out: rounded up it goes over the limit, and 0 is no limit to them
+        const capOf = (usd: number) => {
+          if (!isPaidDriver(driver.id)) return undefined;
+          if (!(usd >= 0.01 - 1e-6)) throw refuse(`the next call (${call.role})`);
+          return Math.max(0.01, Math.floor(usd * HEADROOM * 100 + 1e-6) / 100);
+        };
         if (!this.fits([call, ...keepFor])) throw refuse(`the next call (${[call, ...keepFor].map((c) => c.role).join(", then ")})`);
         const share = (this.leftUsd - kept) / Math.max(1, brief.sharesLimitWith ?? 1);
         return this.track(driver, brief, share, (reservation) => {
+          // Since this call was let in, another one may have used up more than its share
+          if (!(this.leftUsd + reservation.leftUsd > 0)) throw refuse(`the next call (${call.role})`);
           // Until something is spent, the reservation is the one that was just made
           if (reservation.spentUsd > 0) {
             const free = this.leftUsd + reservation.leftUsd - kept;
