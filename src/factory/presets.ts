@@ -67,13 +67,33 @@ export function getFactoryPreset(preset?: FactoryPresetId): FactoryPresetSpec | 
   return FACTORY_PRESETS[preset] ?? null;
 }
 
-/** How long one agent may work: `--timeout`, `--preset`, the project's own value, then its preset. */
-export function agentTimeoutMs(factory: SddConfig["factory"], run: { timeoutMs?: number; preset?: FactoryPresetId } = {}): number {
-  return (
-    run.timeoutMs ??
-    getFactoryPreset(run.preset)?.perWorkerTimeoutMs ??
-    factory?.budgets?.per_worker_timeout_ms ??
-    getFactoryPreset(factory?.preset)?.perWorkerTimeoutMs ??
-    FACTORY_PRESETS.demo.perWorkerTimeoutMs
-  );
+/**
+ * How long one agent and a whole run may work. What is asked for this run wins, then `--preset`, the project's own value
+ * and its preset.
+ */
+export function timeLimits(
+  factory: SddConfig["factory"],
+  run: { agentMs?: number; runMs?: number; preset?: FactoryPresetId } = {},
+): { agentMs: number; runMs: number } {
+  const asked = getFactoryPreset(run.preset);
+  const preset = getFactoryPreset(factory?.preset) ?? FACTORY_PRESETS.demo;
+  const own = factory?.budgets;
+  return {
+    agentMs: run.agentMs ?? asked?.perWorkerTimeoutMs ?? own?.per_worker_timeout_ms ?? preset.perWorkerTimeoutMs,
+    runMs: run.runMs ?? (asked?.maxWallMinutes ?? own?.max_wall_minutes ?? preset.maxWallMinutes) * 60_000,
+  };
+}
+
+/** `onboard` used to write 10 minutes for an agent and 60 for a run into every project, also where the preset gives more. */
+export function shorterThanPreset(factory: SddConfig["factory"]): string[] {
+  const preset = getFactoryPreset(factory?.preset);
+  if (!preset) return [];
+  const [now, withPreset] = [timeLimits(factory), timeLimits({ preset: preset.id })];
+  const say = (what: string, ms: number, presetMs: number, setting: string) => {
+    const minutes = (value: number) => Number((value / 60_000).toFixed(1));
+    return ms < presetMs
+      ? [`${what} is stopped after ${minutes(ms)} min, as factory.budgets.${setting} says. The preset ${preset.id} gives it ${minutes(presetMs)}: remove that line from .sdd/config.yaml if you did not choose it.`]
+      : [];
+  };
+  return [...say("An agent", now.agentMs, withPreset.agentMs, "per_worker_timeout_ms"), ...say("A run", now.runMs, withPreset.runMs, "max_wall_minutes")];
 }

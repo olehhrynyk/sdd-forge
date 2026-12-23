@@ -395,8 +395,6 @@ factory:
     merge_strategy: "merge"
     auto_merge_on_approve: true
     prs_dir: ".sdd/prs"
-  budgets:
-    max_wall_minutes: 120
 
 context_graph:
   provider: "codegraph"

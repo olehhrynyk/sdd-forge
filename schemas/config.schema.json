@@ -267,7 +267,7 @@
         "budgets": {
           "type": "object",
           "properties": {
-            "max_wall_minutes": { "type": "integer", "minimum": 1, "default": 60 },
+            "max_wall_minutes": { "type": "integer", "minimum": 1 },
             "per_worker_timeout_ms": { "type": "integer", "minimum": 1000 },
             "silence_timeout_ms": { "type": "integer", "minimum": 0, "default": 0 },
             "max_cost_usd": { "type": "number", "minimum": 0.001 },

@@ -149,7 +149,7 @@ factory:
   enforce_diff_scope: true          # Cross-driver pre-merge scope & readonly/verify guard (IMP-011)
   max_parallel_workers: 3           # Stage 4 tasks per wave inside one initiative
   budgets:
-    max_wall_minutes: 45
+    max_wall_minutes: 120
     per_worker_timeout_ms: 900000
     max_cost_usd: 15.0              # For all runs of an initiative
     warn_at_pct: 80

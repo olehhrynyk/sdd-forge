@@ -1,4 +1,4 @@
-import { agentTimeoutMs } from "../factory/presets.ts";
+import { FACTORY_PRESETS, timeLimits } from "../factory/presets.ts";
 import { DEFAULT_MAX_FIX_CYCLES } from "../factory/state-machine.ts";
 import { toInstalledCommands } from "../framework.ts";
 import { configuredRoleDriver } from "../models.ts";
@@ -36,9 +36,12 @@ function emitKestraFlow(project: LoadedProject): EmittedFile {
   const reviewerDriver = configuredRoleDriver(project.config, "stage_reviewer") ?? "openhands";
   const answererDriver = configuredRoleDriver(project.config, "answerer") ?? "openhands";
   const verifierDriver = configuredRoleDriver(project.config, "verifier") ?? "openhands";
-  const defaultPreset = project.config.factory?.preset ?? "prod";
+  // `--preset` wins over what the project sets itself, so it is only passed on when somebody picks one at the start
+  const defaultPreset = project.config.factory?.preset ? "project" : "prod";
   const maxFixCycles = project.config.factory?.max_fix_cycles ?? DEFAULT_MAX_FIX_CYCLES;
-  const maxWallMinutes = project.config.factory?.budgets?.max_wall_minutes ?? 45;
+  // The Factory stops at its own limit, whatever preset is picked. This is for a run that hangs: the last agent may start just before that
+  const longest = [undefined, ...Object.values(FACTORY_PRESETS)].map((preset) => timeLimits(project.config.factory, { preset: preset?.id })).map(({ agentMs, runMs }) => agentMs + runMs);
+  const maxWallMinutes = Math.ceil(Math.max(...longest) / 60_000);
   const vcsProvider = project.config.factory?.vcs?.provider ?? "local-git";
   const vcsTransport = project.config.factory?.vcs?.transport ?? "cli";
   const qaMode = project.config.factory?.qa_mode ?? "human";
@@ -98,8 +101,9 @@ inputs:
     description: "OpenHands Agent Server URL inside Docker/K8s (leave empty to use headless CLI)"
   - id: preset
     type: SELECT
-    values: ["prod", "demo"]
+    values: ["project", "prod", "demo"]
     defaults: "${defaultPreset}"
+    description: "project = what .sdd/config.yaml says. The others win over the efforts and time limits set there"
   - id: qa_mode
     type: SELECT
     values: ["human", "agent-then-human", "direct"]
@@ -138,7 +142,7 @@ variables:
     --reviewer-driver {{ inputs.reviewer_driver }}
     --answerer-driver {{ inputs.answerer_driver }}
     --verifier-driver {{ inputs.verifier_driver }}
-    --preset {{ inputs.preset }}
+    {{ inputs.preset == 'project' ? '' : ('--preset ' ~ inputs.preset) }}
     --rung {{ inputs.autonomy_rung }}
     {{ inputs.if_changed ? '--if-changed' : '' }}
     --qa-mode {{ inputs.qa_mode }}
@@ -331,7 +335,7 @@ function emitSymphonyWorkflow(project: LoadedProject): EmittedFile {
     3;
   const maxRetryBackoffMs = project.config.factory?.concurrency?.rate_limit_max_delay_ms ?? 300000;
   const maxFixCycles = project.config.factory?.max_fix_cycles ?? DEFAULT_MAX_FIX_CYCLES;
-  const timeoutMs = agentTimeoutMs(project.config.factory);
+  const timeoutMs = timeLimits(project.config.factory).agentMs;
   const vcsProvider = project.config.factory?.vcs?.provider ?? "local-git";
   const vcsTransport = project.config.factory?.vcs?.transport ?? "cli";
   const baseBranch = project.config.factory?.vcs?.base_branch ?? "main";
