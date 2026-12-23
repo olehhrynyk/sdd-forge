@@ -72,7 +72,14 @@ export interface PreImplementationMutationResult {
   quarantinedPaths: QuarantinedFileRecord[];
 }
 
-const IMMUTABLE_GOVERNANCE_PATHS = new Set([".sdd/config.yaml", ".sdd/constitution.md"]);
+const IMMUTABLE_GOVERNANCE_PATHS = new Set([
+  ".sdd/config.yaml",
+  ".sdd/constitution.md",
+  ".sdd/tools.yaml",
+  ".mcp.json",
+]);
+
+const IMMUTABLE_GOVERNANCE_PREFIXES = [".sdd/prs/", ".sdd/goals/", ".claude/"];
 
 const IGNORED_WALK_DIRS = new Set([
   ".git",
@@ -91,7 +98,6 @@ const EPHEMERAL_PREFIXES = [
   ".sdd/slices/",
   ".sdd/cache/",
   ".sdd/worktrees/",
-  ".sdd/prs/",
   ".sdd/backup/",
   "__pycache__/",
   ".pytest_cache/",
@@ -131,15 +137,27 @@ const PRE_IMPL_ALLOWED_PREFIXES = [
   "specs/",
   ".kiro/",
   "contracts/",
-  ".claude/",
   ".agents/",
   ".agent/",
 ];
 
+export function isImmutableGovernancePath(rel: string, extraProtectedPaths?: string[]): boolean {
+  const norm = normalizeScopePath(rel);
+  if (!norm) return false;
+  if (IMMUTABLE_GOVERNANCE_PATHS.has(norm)) return true;
+  if (IMMUTABLE_GOVERNANCE_PREFIXES.some((prefix) => norm === prefix.slice(0, -1) || norm.startsWith(prefix))) {
+    return true;
+  }
+  if (extraProtectedPaths && extraProtectedPaths.length > 0 && matchesAllowedOutputPath(norm, extraProtectedPaths)) {
+    return true;
+  }
+  return false;
+}
+
 function isPreImplementationAllowedPath(rel: string): boolean {
   const norm = normalizeScopePath(rel);
   if (!norm) return true;
-  if (IMMUTABLE_GOVERNANCE_PATHS.has(norm)) return false;
+  if (isImmutableGovernancePath(norm)) return false;
   if (PRE_IMPL_ALLOWED_EXACT.has(norm)) return true;
   return PRE_IMPL_ALLOWED_PREFIXES.some((prefix) => norm.startsWith(prefix));
 }
@@ -173,6 +191,7 @@ export function isTestPath(rel: string): boolean {
 
 function isVerifyProtectedPath(rel: string): boolean {
   const norm = normalizeScopePath(rel);
+  if (isImmutableGovernancePath(norm)) return true;
   if (VERIFY_PROTECTED_EXACT.has(norm)) return true;
   return VERIFY_PROTECTED_PREFIXES.some((prefix) => norm.startsWith(prefix));
 }
@@ -421,6 +440,8 @@ export function auditWorktreeDiffScope(
   allowedOutputPaths: string[],
   opts?: {
     beforeSnapshot?: WorkspaceMutationSnapshot;
+    precomputedChanges?: DiffFileChange[];
+    extraProtectedPaths?: string[];
     allowAuditLogs?: boolean;
     scanSecrets?: boolean;
   },
@@ -428,9 +449,11 @@ export function auditWorktreeDiffScope(
   const allowAuditLogs = opts?.allowAuditLogs ?? true;
   const scanSecrets = opts?.scanSecrets ?? true;
 
-  const rawChanges = opts?.beforeSnapshot
-    ? listChangesSinceSnapshot(workDir, opts.beforeSnapshot)
-    : (listWorktreeGitChanges(workDir) ?? []);
+  const rawChanges = opts?.precomputedChanges
+    ? opts.precomputedChanges
+    : opts?.beforeSnapshot
+      ? listChangesSinceSnapshot(workDir, opts.beforeSnapshot)
+      : (listWorktreeGitChanges(workDir) ?? []);
 
   const changedFiles = rawChanges.filter((c) => !(allowAuditLogs && isEphemeralPath(c.path)));
   const violations: ScopeViolation[] = [];
@@ -439,12 +462,12 @@ export function auditWorktreeDiffScope(
   for (const change of changedFiles) {
     const norm = normalizeScopePath(change.path);
 
-    // 1. Immutable governance files are NEVER editable by Stage 4/wave edit workers
-    if (IMMUTABLE_GOVERNANCE_PATHS.has(norm)) {
+    // 1. Immutable governance & pinned checker paths are NEVER editable by edit workers
+    if (isImmutableGovernancePath(norm, opts?.extraProtectedPaths)) {
       violations.push({
         kind: "immutable_governance",
         path: norm,
-        detail: `Worker mutated immutable governance file '${norm}'.`,
+        detail: `Worker mutated immutable governance or protected path '${norm}'.`,
       });
       continue;
     }
@@ -583,7 +606,7 @@ export function detectPreImplementationMutations(
 
   for (const change of changedFiles) {
     const norm = normalizeScopePath(change.path);
-    if (IMMUTABLE_GOVERNANCE_PATHS.has(norm)) {
+    if (isImmutableGovernancePath(norm)) {
       violations.push({
         kind: "immutable_governance",
         path: norm,
