@@ -68,6 +68,8 @@ export interface GoalPolicyConfig {
   max_base_refreshes?: number;
   max_cost_usd?: number;
   max_wall_minutes?: number;
+  /** How many independent `direct-fix` groups may be built at the same time. 1 when left out. Not `factory.max_parallel_workers`. */
+  max_parallel_groups?: number;
 }
 
 export interface GoalSpec {

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { atomicWriteFileSync } from "../factory/concurrency.ts";
+import { LOCKFILES } from "../factory/lockfiles.ts";
 import { RunError } from "../factory/problems.ts";
 import { canonicalJson, confinedGoalFile, normalizeSafeRepoRelPath, sha256Text } from "./spec.ts";
 import { DEFAULT_GROUP_ID } from "./store.ts";
@@ -177,6 +178,115 @@ export function topologicalSortGroups(groups: GoalGroupSpec[]): GoalGroupSpec[] 
     sorted.push(group);
   }
   return sorted;
+}
+
+const MANIFESTS = new Set(["package.json", "pyproject.toml", "cargo.toml", "go.mod", "gemfile", "pipfile", "setup.py"]);
+const REQUIREMENTS_RE = /(?:^|\/)(?:requirements[^/]*|requirements\/.+)\.txt$/;
+
+/**
+ * An output path in the one spelling that is compared: macOS and Windows take `src/A.ts` and `src/a.ts`, and both Unicode
+ * forms of an accent, for the same file. Empty for the top of the project and for what is not inside it.
+ */
+function comparablePattern(raw: string): string {
+  const slashed = raw.trim().replaceAll("\\", "/");
+  const parts = slashed.split("/").filter((part) => part !== "" && part !== ".");
+  return slashed.startsWith("/") || parts.includes("..") ? "" : parts.join("/").normalize("NFC").toLowerCase();
+}
+
+/** The part before the first wildcard. */
+const beforeWildcard = (pattern: string): string => pattern.split(/[*?]/, 1)[0];
+
+/**
+ * True for an output path that can clash with any other: one that can be anywhere or that nobody can compare, the records
+ * in `.sdd/`, and manifests and lockfiles, because installing packages changes more than the file that is named.
+ */
+export function isParallelUnsafePattern(pattern: string): boolean {
+  const p = comparablePattern(pattern);
+  const start = beforeWildcard(p);
+  const name = p.slice(p.lastIndexOf("/") + 1);
+  return (
+    start === "" ||
+    /[{}[\]!]/.test(p) ||
+    /(?:^|\/)\.sdd(?:\/|$)/.test(p) ||
+    (start !== p && ".sdd/".startsWith(start)) || // `.s*` can be `.sdd` too
+    MANIFESTS.has(name) ||
+    LOCKFILES.has(name) ||
+    REQUIREMENTS_RE.test(p)
+  );
+}
+
+/** False only when it is certain that no file matches both lists. A list without entries can be anything. */
+export function outputPathsMayOverlap(a: string[], b: string[]): boolean {
+  if (a.length === 0 || b.length === 0 || [...a, ...b].some(isParallelUnsafePattern)) return true;
+  const others = b.map(comparablePattern);
+  return a.map(comparablePattern).some((p) =>
+    others.some((q) => {
+      const [start, otherStart] = [beforeWildcard(p), beforeWildcard(q)];
+      // A path without a wildcard is a file or a whole folder, so `src/a` has nothing to do with `src/ab`
+      if (start === p && otherStart === q) return p === q || p.startsWith(`${q}/`) || q.startsWith(`${p}/`);
+      return start.startsWith(otherStart) || otherStart.startsWith(start);
+    }),
+  );
+}
+
+/** Whether a group may be built next to another one at all. An `sdd-full` group never is: all of them write the same generated files. */
+export function isGroupParallelEligible(group: GoalGroupSpec): boolean {
+  return (
+    group.engine === "direct-fix" &&
+    group.undo_tier !== "NO_UNDO" &&
+    !group.id.startsWith("__repair_") &&
+    !!group.output_paths?.length &&
+    !group.output_paths.some(isParallelUnsafePattern)
+  );
+}
+
+/**
+ * What a group reads of the groups before it. Null when that is unknown. As in `computeArtifactDigestAtCommit`, a `ref` is a
+ * path or else a name for everything its group made. It counts as a path alone only where its group writes there.
+ */
+function readPathsOf(group: GoalGroupSpec, allGroups: GoalGroupSpec[]): string[] | null {
+  const reads: string[] = [];
+  for (const { from, reason, ref } of group.depends_on ?? []) {
+    if (reason !== "artifact") continue;
+    const made = allGroups.find((g) => g.id === from)?.output_paths ?? [];
+    const looksLikePath = /[./]/.test(ref) && !/\s/.test(ref);
+    if (!looksLikePath && made.length === 0) return null;
+    const isPath = looksLikePath && (made.length === 0 || made.some((p) => !isParallelUnsafePattern(p) && outputPathsMayOverlap([ref], [p])));
+    reads.push(ref, ...(isPath ? [] : made));
+  }
+  return reads;
+}
+
+/**
+ * The groups to build next, at the same time: the first ones in `sorted` that are not in `integrated`, without leaving one
+ * out, so the history keeps the order of the plan. Only one group when there is any doubt that they are independent.
+ */
+export function nextBatch(
+  sorted: GoalGroupSpec[],
+  integrated: ReadonlySet<string>,
+  maxParallel: number,
+  opts: { allGroups?: GoalGroupSpec[]; repairGroupIds?: ReadonlySet<string> } = {},
+): GoalGroupSpec[] {
+  const [first, ...rest] = sorted.filter((g) => !integrated.has(g.id));
+  if (!first) return [];
+  const batch = [first];
+  const eligible = (g: GoalGroupSpec): boolean => isGroupParallelEligible(g) && !opts.repairGroupIds?.has(g.id);
+  if (!eligible(first)) return batch;
+
+  const allGroups = opts.allGroups ?? sorted;
+  const mayChangeWhatIsRead = (writer: GoalGroupSpec, reader: GoalGroupSpec): boolean => {
+    const reads = readPathsOf(reader, allGroups);
+    return reads === null || (reads.length > 0 && outputPathsMayOverlap(writer.output_paths ?? [], reads));
+  };
+  const clash = (a: GoalGroupSpec, b: GoalGroupSpec): boolean =>
+    outputPathsMayOverlap(a.output_paths ?? [], b.output_paths ?? []) || mayChangeWhatIsRead(a, b) || mayChangeWhatIsRead(b, a);
+  for (const next of rest) {
+    // What is integrated has everything it depends on, so this covers indirect dependencies too
+    const ready = (next.depends_on ?? []).every((d) => integrated.has(d.from));
+    if (!(batch.length + 1 <= maxParallel) || !eligible(next) || !ready || batch.some((g) => clash(g, next))) break;
+    batch.push(next);
+  }
+  return batch;
 }
 
 export const computeExecutionPlanSha = (plan: GoalExecutionPlan): string => sha256Text(canonicalJson(plan));

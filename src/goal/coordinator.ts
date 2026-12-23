@@ -75,6 +75,8 @@ export interface RunGoalOptions {
   maxCostUsd?: number;
   maxWallMs?: number;
   maxBaseRefreshes?: number;
+  /** `--max-parallel`: wins over `policy.max_parallel_groups`. Not read yet: groups are still built one after another. */
+  maxParallelGroups?: number;
   allowSameVendorReview?: boolean;
   noProofCache?: boolean;
   /**
