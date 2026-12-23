@@ -235,7 +235,7 @@ describe("Spend in the UI", () => {
     dirs.push(dir);
     const runs = [["example-sdd-project", "factory"], ["another", "factory"], ["sdd-forge", "evolve"]] as const;
     const live = runs.map(([projectId, kind]) => new LiveRunTracker(dir, { runId: `${kind}-${projectId}`, projectId, driver: "claude-cli", kind }));
-    const running = (projectFilter?: string) => buildFactoryUiSnapshot(dir, { projectFilter, withoutSessions: true }).spend.running.map((r) => r.runId).sort();
+    const running = (projectFilter?: string) => buildFactoryUiSnapshot(dir, { projectFilter, forOthers: true }).spend.running.map((r) => r.runId).sort();
     expect(running("example-sdd-project")).toEqual(["evolve-sdd-forge", "factory-example-sdd-project"]);
     expect(running()).toHaveLength(3);
     for (const run of live) run.finalize();

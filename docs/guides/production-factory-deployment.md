@@ -84,7 +84,7 @@ factory:
   enforce_diff_scope: true        # Cross-driver pre-merge diff-scope & readonly/verify mutation guard (IMP-011)
   max_fix_cycles: 2               # Repairs of the same work before a person is asked
   budgets:
-    max_wall_minutes: 45
+    max_wall_minutes: 120         # Time for one run. Wins over factory.preset (60 min demo, 120 min prod)
     per_worker_timeout_ms: 900000 # Time for one agent. Wins over factory.preset (10 min demo, 15 min prod)
     max_cost_usd: 15.0            # For all runs of an initiative (--max-cost <usd> wins). See costs-and-limits.md
     warn_at_pct: 80               # Emit one-time [BUDGET-WARN] wrap-up signal at 80% utilization

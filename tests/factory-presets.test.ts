@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runFactory } from "../src/factory/orchestrator.ts";
-import { agentTimeoutMs, FACTORY_PRESETS } from "../src/factory/presets.ts";
+import { FACTORY_PRESETS, shorterThanPreset, timeLimits } from "../src/factory/presets.ts";
 import { loadProject } from "../src/loader.ts";
 import { resolveRoleModel } from "../src/models.ts";
 import { onboardProject } from "../src/onboard.ts";
@@ -81,8 +81,7 @@ describe("Factory Execution Presets (demo vs prod)", () => {
       context.checks.spec = { status: "not_run", ran_at: null, failures: [] };
       fs.writeFileSync(path.join(dir, ".sdd/context.yaml"), Bun.YAML.stringify(context, null, 2), "utf8");
       config.factory!.preset = "prod";
-      config.factory!.budgets = { ...config.factory!.budgets, per_worker_timeout_ms: own };
-      if (own === undefined) delete config.factory!.budgets.per_worker_timeout_ms;
+      config.factory!.budgets = own === undefined ? {} : { per_worker_timeout_ms: own };
       fs.writeFileSync(path.join(dir, ".sdd/config.yaml"), Bun.YAML.stringify(config, null, 2), "utf8");
       const limits: number[] = [];
       const events: string[] = [];
@@ -112,14 +111,25 @@ describe("Factory Execution Presets (demo vs prod)", () => {
     expect(await run(600_000, { preset: "demo", workerTimeoutMs: 45_000 })).toEqual({ limit: 45_000, note: undefined });
   });
 
-  test("a new project leaves the time limit to its preset", () => {
-    for (const [preset, limit] of [["demo", 600_000], ["prod", 900_000]] as const) {
+  test("the time for a whole run follows the same order", () => {
+    const own = { preset: "prod", budgets: { max_wall_minutes: 90 } } as const;
+    expect(timeLimits(undefined).runMs).toBe(60 * 60_000);
+    expect(timeLimits({ preset: "prod" }).runMs).toBe(120 * 60_000);
+    expect(timeLimits(own).runMs).toBe(90 * 60_000);
+    expect(timeLimits(own, { preset: "demo" }).runMs).toBe(60 * 60_000);
+    expect(timeLimits(own, { preset: "demo", runMs: 5_000 }).runMs).toBe(5_000);
+    expect(shorterThanPreset(own)).toEqual(["A run is stopped after 90 min, as factory.budgets.max_wall_minutes says. The preset prod gives it 120: remove that line from .sdd/config.yaml if you did not choose it."]);
+    expect(shorterThanPreset({ ...own, preset: "demo" })).toEqual([]);
+  });
+
+  test("a new project leaves the time limits to its preset", () => {
+    for (const [preset, agentMs, runMs] of [["demo", 600_000, 3_600_000], ["prod", 900_000, 7_200_000]] as const) {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-preset-onboard-"));
       tempDirs.push(dir);
       onboardProject(path.resolve(import.meta.dir, ".."), { target: dir, packs: ["data-engineering"], runtimes: ["claude-code"], factory: { driver: "mock", preset } });
       const { factory } = loadProject(dir).config;
-      expect(factory!.budgets).not.toContainKey("per_worker_timeout_ms");
-      expect(agentTimeoutMs(factory)).toBe(limit);
+      expect(factory!.budgets).toBeUndefined();
+      expect(timeLimits(factory)).toEqual({ agentMs, runMs });
     }
   });
 
