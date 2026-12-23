@@ -46,12 +46,13 @@ import {
   resolveRepoStateDir,
   type ConcurrencySlotHandle,
 } from "./concurrency.ts";
+import { commitsOf, noteRunError, noticeAftermath } from "./aftermath.ts";
 import { keepDecisions, keepOtherInitiatives } from "./decision-guard.ts";
 import { withoutLocalPaths } from "./local-paths.ts";
 import { getFactoryPreset } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
-import { recordIncident, recordRunProblems } from "./incidents.ts";
-import { agentProblem, knownStage, notInstalled, type ProblemCode, scopeProblem, type Stage } from "./problems.ts";
+import { noteIncident, recordIncident, recordRunProblems } from "./incidents.ts";
+import { agentProblem, knownStage, notInstalled, type ProblemCode, scopeProblem, type Stage, stageOf } from "./problems.ts";
 import {
   appendFactoryRunLog,
   archiveResolvedIssues,
@@ -306,10 +307,10 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   // A run that opens a branch would switch the folder it runs in, under everyone else who works there
   const provider = options.vcsAdapter?.id ?? options.vcsProvider ?? preProj?.config.factory?.vcs?.provider ?? "disabled";
   const opensBranch = provider !== "disabled" && (options.autonomyRung ?? preProj?.config.factory?.autonomy_rung) !== "investigate";
-  const ownBranch = `${preProj?.config.factory?.vcs?.branch_prefix ?? "sdd/"}${slugifyBranchPart(preProj?.context.initiative.id ?? "")}`;
-  const wantInitWorktree =
+  const ownBranch = () => `${preProj?.config.factory?.vcs?.branch_prefix ?? "sdd/"}${slugifyBranchPart(preProj?.context.initiative.id ?? "")}`;
+  const wantsInitWorktree = () =>
     !options.dryRun &&
-    (Boolean(options.initiativeId) || (opensBranch && currentBranch(callerRoot) !== ownBranch)) &&
+    (Boolean(options.initiativeId) || (opensBranch && currentBranch(callerRoot) !== ownBranch())) &&
     (options.initiativeWorktree ?? concCfg?.initiative_worktree ?? true) &&
     (preProj?.config.factory?.worktree_isolation ?? true) &&
     isGitRepoWithCommit(callerRoot);
@@ -334,12 +335,14 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
 
   try {
     if (!options.dryRun && preProj) {
+      noticeAftermath(callerRoot, preProj);
       liveTracker = new LiveRunTracker(callerRoot, {
         runId,
         projectId: preProj.config.project.id,
         initiativeId: options.initiativeId ?? preProj.context.initiative.id,
         driver: options.driverId ?? preProj.config.factory?.driver ?? "mock",
         currentStage: preProj.context.stage.current,
+        stage: knownStage(preProj.context.stage.current),
       });
     }
     // Acquire cross-process per-repo active initiative slot (released immediately on return, including PAUSED_AT_GATE)
@@ -352,7 +355,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
     }
 
     // Acquire whole-run initiative git worktree when sharded initiative + git repo + worktree_isolation
-    if (wantInitWorktree && preProj) {
+    if (preProj && wantsInitWorktree()) {
       const { initiative, pull_request: openPr } = preProj.context;
       const initiativeId = options.initiativeId ?? initiative.id;
       const prsDir = preProj.config.factory?.vcs?.prs_dir ?? ".sdd/prs";
@@ -411,6 +414,9 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
         // Capture failures must never alter the Factory verdict
       }
     }
+  } catch (err) {
+    if (!options.dryRun && preProj) noteRunError(callerRoot, err, { runId, initiativeId: options.initiativeId ?? preProj.context.initiative.id, stage: liveTracker?.stage ?? knownStage(preProj.context.stage.current) });
+    throw err;
   } finally {
     liveTracker?.finalize();
     if (initWt && preProj) {
@@ -529,6 +535,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
   const effectiveSandbox: SandboxConfig | undefined = options.sandbox ?? initialProject.config.factory?.sandbox;
   const wrapDriver = (raw: WorkerDriver): WorkerDriver => withChosenModel(raw, withDecisionsKept(limitDriver(raw)));
+  let workingStage: Stage | undefined;
   const withDecisionsKept = (inner: WorkerDriver): WorkerDriver => ({
     id: inner.id,
     dispatch: async (brief) => {
@@ -543,6 +550,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           const note = `An agent changed ${changed.join(", ")}. Restored.`;
           options.onEvent?.(`[GATE-GUARD] ${brief.role}: ${note}`);
           appendAudit(rootDir, initialProject.context.artifacts?.audit_trail_path, brief.stage, `factory:${brief.role}`, "sdd-factory:gate-guard", "FAIL", note);
+          noteIncident(callerRootDir, { runId, initiativeId: initialProject.context.initiative.id, kind: "event", failureClass: `GATE_GUARD:${brief.role}`, problem: { code: "decision-restored", stage: workingStage }, sample: note });
         }
       }
     },
@@ -1509,6 +1517,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               pr_id: activePr.id,
               branch: activePr.branch,
               commit_sha: activePr.merge_commit ?? null,
+              base_branch: activePr.base_branch,
+              commits: commitsOf(rootDir, activePr),
               rung: rungInfo?.effective ?? (effectiveAutonomous ? "full-autopilot" : "default"),
               undo_tier: undoClass.tier,
               outcome: "merged",
@@ -1771,6 +1781,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     }
 
     step++;
+    workingStage = stageOf(action);
+    options._liveTracker?.enterStage(workingStage);
     const preamble = resolveWorkerPreamble(rootDir);
 
     if (options.dryRun) {

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import type { ScopeViolation } from "./scope-guard.ts";
-import type { WorkerBrief, WorkerResult } from "./types.ts";
+import type { FactoryAction, WorkerBrief, WorkerResult } from "./types.ts";
 
 /**
  * What can go wrong, as codes a person may pass on: they say nothing about the project. A code is set where the problem
@@ -17,12 +17,19 @@ export const PROBLEMS = {
   "agent-failed": "An agent's program ended with an error, or its answer could not be read.",
   "no-change": "The agent changed no file.",
   "out-of-scope": "An agent changed files it may not change.",
+  "decision-restored": "An agent changed an approval. The Factory put it back.",
+  "tasks-collided": "Two tasks of one run changed the same lines.",
   environment: "A login, a tool, the network or the plan's credit was missing.",
   budget: "The limit for cost, tokens or time was reached.",
   settings: "The settings or the input files have to be corrected before an agent is paid.",
-  "local-changes": "Uncommitted changes of a person were in the way.",
+  "local-changes": "Uncommitted changes or a branch in a person's own folder were in the way.",
+  busy: "Another run held what this one needed.",
   "merge-refused": "The change was approved, but could not be merged.",
   "rejected-by-person": "A person rejected an approval.",
+  "merge-undone": "A merged change was undone with git revert.",
+  "bug-after-merge": "A person reported that a merged change was wrong.",
+  "run-interrupted": "The program ended in the middle of a run: Ctrl+C, killed, or the computer was turned off.",
+  "sdd-crashed": "A mistake in SDD Forge itself.",
   other: "Something else.",
 } as const;
 export type ProblemCode = keyof typeof PROBLEMS;
@@ -40,6 +47,23 @@ export const isProblemCode = (value: unknown): value is ProblemCode => typeof va
 export const isStage = (value: unknown): value is Stage => (STAGES as readonly unknown[]).includes(value);
 /** The stage in a project's state is whatever somebody wrote there. */
 export const knownStage = (value: unknown): Stage | undefined => (isStage(value) ? value : undefined);
+
+/** Where a run works when it does this. */
+export function stageOf(action: FactoryAction): Stage | undefined {
+  if (action.kind === "RUN_WAVE_TASKS") return "implementation";
+  if (action.kind === "RUN_TWO_AXIS_REVIEW" || action.kind === "RUN_FIX_CYCLE") return "validation";
+  return "stage" in action ? knownStage(action.stage) : undefined;
+}
+
+/** An error that ends a run and says which problem it is. */
+export class RunError extends Error {
+  constructor(
+    readonly problem: ProblemCode,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
 /** Why an agent's work does not count. `saysNo`: what it means when the agent did its job and its verdict is a no. */
 export function agentProblem(result: Pick<WorkerResult, "failureKind" | "unreadable" | "outOfTime" | "issues">, saysNo: ProblemCode = "review-blocked"): ProblemCode {
