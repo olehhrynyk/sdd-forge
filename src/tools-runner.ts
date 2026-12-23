@@ -230,3 +230,140 @@ export async function runToolCapability(
     if (killEscalation) clearTimeout(killEscalation);
   }
 }
+
+export interface AllowlistedArgvRunResult {
+  ok: boolean;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  timedOut: boolean;
+  missingBinary: boolean;
+  envKeysUsed: string[];
+}
+
+const BASE_ALLOWLISTED_ENV_KEYS = ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ", "USER"];
+
+/**
+ * Builds a strictly allowlisted environment (no ambient API keys, tokens, or `.env` secrets)
+ * for independent verification runs.
+ */
+export function buildAllowlistedVerificationEnv(opts?: {
+  allowEnv?: string[];
+  envValues?: Record<string, string>;
+  sourceEnv?: Record<string, string | undefined>;
+}): { env: Record<string, string>; keysUsed: string[] } {
+  const source = opts?.sourceEnv ?? process.env;
+  const env: Record<string, string> = {};
+  const allowed = new Set([...BASE_ALLOWLISTED_ENV_KEYS, ...(opts?.allowEnv ?? []).map((k) => k.trim()).filter(Boolean)]);
+  for (const key of allowed) {
+    const val = source[key];
+    if (typeof val === "string") env[key] = val;
+  }
+  for (const [k, v] of Object.entries(opts?.envValues ?? {})) {
+    env[k] = v;
+  }
+  return { env, keysUsed: Object.keys(env).sort() };
+}
+
+/**
+ * Executes an explicit argv command directly (without a shell so piped exit codes can never mask failures)
+ * using a strictly allowlisted environment and returning untruncated stdout/stderr.
+ */
+export async function runArgvAllowlisted(
+  cwd: string,
+  argv: string[],
+  opts?: {
+    allowEnv?: string[];
+    envValues?: Record<string, string>;
+    timeoutMs?: number;
+    sourceEnv?: Record<string, string | undefined>;
+  },
+): Promise<AllowlistedArgvRunResult> {
+  const resolvedCwd = path.resolve(cwd);
+  if (argv.length === 0) {
+    return {
+      ok: false,
+      exitCode: 127,
+      stdout: "",
+      stderr: "Verification command argv is empty.",
+      durationMs: 0,
+      timedOut: false,
+      missingBinary: true,
+      envKeysUsed: [],
+    };
+  }
+  const { env, keysUsed } = buildAllowlistedVerificationEnv(opts);
+  const timeoutMs = Math.max(500, opts?.timeoutMs ?? 180_000);
+  const start = performance.now();
+
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn(argv, {
+      cwd: resolvedCwd,
+      env,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      exitCode: 127,
+      stdout: "",
+      stderr: msg,
+      durationMs: Math.round(performance.now() - start),
+      timedOut: false,
+      missingBinary: /ENOENT|not found|No such file|Executable not found/i.test(msg),
+      envKeysUsed: keysUsed,
+    };
+  }
+
+  let timedOut = false;
+  let killEscalation: ReturnType<typeof setTimeout> | undefined;
+  const stdoutPromise = new Response(proc.stdout as ReadableStream).text().catch(() => "");
+  const stderrPromise = new Response(proc.stderr as ReadableStream).text().catch(() => "");
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    killEscalation = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }, 300);
+  }, timeoutMs);
+
+  try {
+    const exitCode = await proc.exited;
+    const drainLimit = new Promise<string>((resolve) => setTimeout(() => resolve(""), timedOut ? 200 : 2000));
+    const [stdout, stderr] = await Promise.all([
+      Promise.race([stdoutPromise, drainLimit]),
+      Promise.race([stderrPromise, drainLimit]),
+    ]);
+    const effectiveExit = timedOut ? 124 : exitCode;
+    const missingBinary =
+      effectiveExit === 127 ||
+      /command not found|not recognized as an internal or external command|ENOENT/i.test(stderr);
+    return {
+      ok: !timedOut && effectiveExit === 0,
+      exitCode: effectiveExit,
+      stdout,
+      stderr,
+      durationMs: Math.round(performance.now() - start),
+      timedOut,
+      missingBinary: !timedOut && missingBinary,
+      envKeysUsed: keysUsed,
+    };
+  } finally {
+    clearTimeout(timer);
+    if (killEscalation) clearTimeout(killEscalation);
+  }
+}
