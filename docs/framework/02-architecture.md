@@ -204,6 +204,7 @@ Domain packs automatically promote gates from `auto` to `human` and attach requi
 - **Cycle 1** performs an exhaustive single-pass audit across all `src/`, `tests/`, and `scripts/` files.
 - **Fix Cycles** receive the exact numbered findings and sweep all matching occurrences repo-wide.
 - **Cycle > 1** performs convergent re-verification of prior blocking findings and fix regressions only (preventing infinite review scope creep), capped by `max_fix_cycles` (circuit breaker halts cleanly as `BLOCKED`).
+- **Small fixes** follow the same rule from the second review on (`fixReviewTask()` in `src/fix.ts`): reviewers get the change before and after the repair and the earlier findings. New observations become warnings, which `sdd fix` lists for the person who approves.
 - Compiled projections (`openspec/`, `.specify/`, `.kiro/`) automatically recompile after `specification`, `planning`, and `PHASE_FIX` so reviewers never inspect stale projections.
 
 ---

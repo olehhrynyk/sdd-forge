@@ -6,7 +6,7 @@ import { compileProject } from "../compiler.ts";
 import { refreshContextGraph } from "../context-graph.ts";
 import { sumTokenUsages, applyProjectPricing } from "../cost-tracker.ts";
 import { runPostRunSelfImprove } from "../evolve.ts";
-import { FIX_LOCAL_FILES, fixDiff, isFix, measureFix, recordFixChange } from "../fix.ts";
+import { FIX_LOCAL_FILES, type FixReview, fixDiff, fixReviewTask, isFix, measureFix, recordFixChange } from "../fix.ts";
 import { evaluateStageGate, evaluateStaticReviewArtifacts, type GatekeeperStage } from "../gatekeeper.ts";
 import { checkInputsHygiene } from "../inputs-hygiene.ts";
 import { computeInputsFingerprint } from "../inputs-manifest.ts";
@@ -780,6 +780,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const timeline: FactoryTimelineEntry[] = [];
   let fixCyclesUsed = 0;
   let stage5FixCyclesUsed = 0;
+  /** Not the same as "after the first cycle": failed tests cause a repair before any reviewer has looked. */
+  let lastFixReview: FixReview | null = null;
   const phaseFixCyclesByStage: Record<string, number> = {};
   const lastPhaseBlockingByStage: Record<string, Array<{ id: string; description: string; evidence: string }>> = {};
   let step = 0;
@@ -3833,9 +3835,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         `[START] step ${step} TWO_AXIS_REVIEW (cycle ${action.cycle}): reviewer_standards/${stdModel.model} (${stdDriverId}) || reviewer_spec/${specModel.model} (${specDriverId})...`,
       );
 
-      const fixContext = smallFix ? [{ label: "The change under review", content: fixDiff(rootDir, project.context) }] : undefined;
-      const cycleGuidance = smallFix
-        ? `This is a small fix. Judge the change shown below (${stage5ChangedFiles.join(", ")}) and the code it touches, not the rest of the repository. Block it if it does not settle REQ-01, breaks something, lacks a test that was possible, or changes more than it had to. The request may give only one example: work out which other inputs take the same path through the changed code, edge values included, and check those too.${action.cycle > 1 ? " Earlier blocking findings must be resolved; do not add new minor ones." : ""}`
+      const reviewedDiff = smallFix ? fixDiff(rootDir, project.context) : "";
+      const fixReview = smallFix ? fixReviewTask(stage5ChangedFiles, reviewedDiff, lastFixReview) : null;
+      const cycleGuidance = fixReview
+        ? fixReview.objective
         : action.cycle === 1
           ? "Perform an EXHAUSTIVE single-pass audit across ALL src/, tests/, and scripts/ files and report EVERY blocking defect in one complete list (do not hold findings back for later cycles)."
           : `Re-verify that all previously raised blocking findings are completely resolved across the entire repo (src/, tests/, scripts/) and check ONLY for regressions or incomplete fixes — do not expand scope with unrelated new nits.`;
@@ -3851,7 +3854,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           cwd: rootDir,
           workerPreamblePath: preamble,
           pointers: [".sdd/constitution.md", contextPath, ...stage5Lenses.checklistPointers],
-          inlineContext: fixContext,
+          inlineContext: fixReview?.shown,
           objective: `Axis A (Standards, cycle ${action.cycle}): audit implementation against constitution, Domain Pack checklists, SQL/data-model hygiene, and anti-slop rules.${stage5Lenses.reviewObjectiveAddendum} ${cycleGuidance}${budgetWrapUpSuffix}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "readonly",
@@ -3869,7 +3872,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             contextPath,
             ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
           ],
-          inlineContext: fixContext,
+          inlineContext: fixReview?.shown,
           objective: `Axis B (Spec Fidelity, cycle ${action.cycle}): audit implementation strictly against spec REQ-* lines and confirmed decisions. ${cycleGuidance}${budgetWrapUpSuffix}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "readonly",
@@ -4095,6 +4098,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       }
 
       const openBlocking = reloaded.context.issues.filter((i) => i.severity === "blocking" && i.status === "open");
+      if (smallFix) lastFixReview = { diff: reviewedDiff, findings: [...(lastFixReview?.findings ?? []), ...openBlocking] };
       if (criticHarnessFailureReason && openBlocking.length === 0) {
         reloaded.context.stage.status = "in_progress";
         persistContext(rootDir, reloaded.context, contextPath);

@@ -105,7 +105,7 @@ import {
 } from "./loader.ts";
 import { findFlagProblems, SWITCHES } from "./cli-flags.ts";
 import { finishFix } from "./fix-finish.ts";
-import { listOpenFixes, startFix } from "./fix.ts";
+import { listOpenFixes, openNotes, startFix } from "./fix.ts";
 import { configuredRoleDrivers, findModelProblems, lookUpLatest, type ModelRunOptions, parseRoleFlag } from "./models.ts";
 import { describeModels, formatModels } from "./models-report.ts";
 import {
@@ -343,8 +343,11 @@ function readLoopFlags(flags: Record<string, string | boolean>) {
 }
 
 function printFixReady(rootDir: string, fixName: string, res: Awaited<ReturnType<typeof runFactory>>): void {
-  const reason = loadProject(rootDir, { initiativeId: normalizeInitiativeId(fixName) }).context.initiative.needs_person;
+  const { context } = loadProject(rootDir, { initiativeId: normalizeInitiativeId(fixName) });
+  const reason = context.initiative.needs_person;
   if (reason) console.log(`\nLook closely: this is ${reason}.`);
+  const notes = openNotes(context);
+  if (notes.length > 0) console.log(`\nReviewers also noticed (does not block the fix):\n${notes.map((note) => `- ${note}`).join("\n")}`);
   const pr = res.pullRequest;
   const onServer = /^https?:/.test(pr?.url ?? "");
   if (pr) console.log(`\nReady${onServer ? "" : " on branch"} ${onServer ? pr.url : `'${pr.branch}'${pr.url ? ` (${pr.url})` : ""}`}. See it here: git diff ${pr.base_branch}...${pr.branch}`);
