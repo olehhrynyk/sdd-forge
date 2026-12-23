@@ -249,3 +249,57 @@ export function revertWorkerEdit(rootDir: string, relPath: string): boolean {
   if (!git(["ls-files", "--error-unmatch", "--", relPath], rootDir).ok) return false;
   return git(["checkout", "--", relPath], rootDir).ok;
 }
+
+/**
+ * Clears any held-file state for a coordinator-owned worktree (E5: hold-back is disabled there).
+ */
+export function clearHeldUserFiles(rootDir: string): void {
+  const checkout = resolveCheckout(rootDir);
+  if (!checkout) return;
+  fs.rmSync(checkout.stateFile, { force: true });
+  fs.rmSync(checkout.copiesDir, { recursive: true, force: true });
+}
+
+/**
+ * Quarantines any dirty files left in a coordinator-owned worktree after an interrupted effect
+ * and resets the worktree cleanly to HEAD (E5).
+ */
+export function quarantineAndResetCoordinatorWorktree(
+  rootDir: string,
+  writePatch: (tag: string, content: string) => string,
+  tag = "interrupted-effect",
+): { hadDirtyFiles: boolean; quarantinePatchPath?: string; dirtyFiles: string[] } {
+  clearHeldUserFiles(rootDir);
+  const dirty = listDirty(rootDir).map((f) => f.path);
+  if (dirty.length === 0) return { hadDirtyFiles: false, dirtyFiles: [] };
+
+  const diffTracked = git(["diff", "HEAD"], rootDir).stdout;
+  const untracked = git(["ls-files", "--others", "--exclude-standard"], rootDir)
+    .stdout.split(/\r?\n/)
+    .filter(Boolean);
+  const patchSections = [
+    `# Quarantined dirty coordinator worktree (${tag}) at ${new Date().toISOString()}`,
+    `# Dirty paths: ${dirty.join(", ")}`,
+    diffTracked ? `\n${diffTracked}` : "",
+    ...untracked.map((rel) => {
+      try {
+        const full = path.join(rootDir, rel);
+        const stat = fs.statSync(full);
+        if (stat.isFile() && stat.size <= 512 * 1024) {
+          return `\n--- /dev/null\n+++ b/${rel}\n${fs.readFileSync(full, "utf8")}`;
+        }
+      } catch {
+        // ignore unreadable untracked file
+      }
+      return `\n# Untracked binary/large file omitted: ${rel}`;
+    }),
+  ];
+  const quarantinePatchPath = writePatch(tag, patchSections.join("\n"));
+
+  const reset = git(["reset", "--hard", "HEAD"], rootDir);
+  if (!reset.ok) throw new RunError("environment", `Failed to reset coordinator worktree: ${reset.stderr}`);
+  const clean = git(["clean", "-fd"], rootDir);
+  if (!clean.ok) throw new RunError("environment", `Failed to clean coordinator worktree: ${clean.stderr}`);
+
+  return { hadDirtyFiles: true, quarantinePatchPath, dirtyFiles: dirty };
+}
