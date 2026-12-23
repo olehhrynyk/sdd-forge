@@ -11,7 +11,7 @@ created_at: "2026-12-23T08:00:00Z"
 
 # IMP-4e8f84f: Learn from private projects
 
-> **A plan from a discussion with the repository owner, not from the arena.** Each step is a change of its own that a person merges. Built so far: 1a and 1b.
+> **A plan from a discussion with the repository owner, not from the arena.** Each step is a change of its own that a person merges. Built so far: 1a, 1b and the command of step 2.
 
 ## 1. Goal
 
@@ -94,22 +94,32 @@ A fixed list in one new file, `src/factory/problems.ts`. The code is set **where
 
 ```
 $ sdd factory problems
-SDD Forge 0.1.0 (4ac2130), last 30 days: 14 runs, 9 merges
-  tests-failed        5 runs   implementation 4, validation 1
-  agent-timeout       2 runs   specification 2
-  merge-undone        1 of 9 merges
+SDD Forge 0.1.0 (d62d33c)
+Last 30 days: 14 runs, 9 merges (8 still there, 1 undone)
 
-Settings that differ from the default
-  governance.profile          balanced
-  factory.driver              claude-cli
-  factory.max_fix_cycles      5
+What went wrong, and in how many runs:
+    5  tests-failed  in implementation 4, validation 1  (1 in the 30 days before)
+       The project's own tests failed.
+    1  merge-undone  (0 in the 30 days before)
+       A merged change was undone with git revert.
+
+Agents:
+  claude-cli, sonnet, low effort      explainer, interviewer, spec_author, planner, implementer
+  codex-cli, gpt-6.2-sol, low effort  answerer, stage_reviewer, reviewer_standards, reviewer_spec, adversarial_critic, verifier
+
+Settings (the others are as usual):
   domain_packs                data-engineering, open-data-product
-  3 more are set, not shown because they are free text
+  factory.autonomy_rung       draft
+  factory.max_fix_cycles      5
+  ...
 
-Contracts: 1 ODPS 4.1 product, 3 ODCS 3.1 contracts, 41 columns, 12 quality rules (8 library, 4 sql)
+Contracts:
+  1 product, Bitol ODPS v1.1.0
+  3 contracts, ODCS v3.1.0
+  8 tables, 41 columns, 12 quality rules (library 8, sql 4)
 ```
 
-- **Which settings are shown** is decided by `schemas/config.schema.json`, not by a list somebody has to maintain: numbers, yes or no, and values from a fixed choice, plus packs, drivers and models that SDD Forge knows by name. Free text is only counted, and so is every setting the schema does not know: project names, paths, commands, addresses, names of environment variables, approvers.
+- **Which settings are shown** is decided by `schemas/config.schema.json`, not by a list somebody has to maintain: numbers, yes or no, and values from a fixed choice, plus packs, tools and models that SDD Forge knows by name. Free text is left out, also when it is new in the schema, and so is every setting the schema does not know. The few that always matter are always there, the others only when they are not as `sdd onboard` or SDD Forge itself sets them.
 - **Contracts** are only counted, with the version of the standard. No names.
 - `topHotspots` is removed from the dashboard's data. It was never shown, and this replaces it.
 

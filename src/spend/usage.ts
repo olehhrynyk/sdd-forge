@@ -45,6 +45,9 @@ export const MODEL_PRICING_PER_1M: Record<string, ModelPricing> = {
   "gemini-3.1-pro": price(2, 12, 0.2),
 };
 
+/** A model we list ourselves, not one a project named in `model_policy.pricing`. */
+export const isListedModel = (model: string): boolean => Object.hasOwn(MODEL_PRICING_PER_1M, model);
+
 /** What the CLIs' short names point to. */
 const MODEL_ALIASES: Record<string, string> = {
   fable: "claude-fable-5-2",
