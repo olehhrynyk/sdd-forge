@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { runCommand } from "./run-command.ts";
 
 export interface UpstreamSkillEntry {
   source_path: string;
@@ -61,11 +62,7 @@ function walkFiles(dir: string, acc: string[] = []): string[] {
 }
 
 function runGit(args: string[], cwd?: string): string {
-  const proc = Bun.spawnSync(["git", ...args], {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const proc = runCommand(["git", ...args], { cwd });
   if (proc.exitCode !== 0) {
     const err = new TextDecoder().decode(proc.stderr).trim();
     throw new Error(`git ${args.join(" ")} failed: ${err}`);

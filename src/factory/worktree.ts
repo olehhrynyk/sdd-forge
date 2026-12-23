@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { runCommand } from "../run-command.ts";
 import {
   acquireConcurrencySlot,
   atomicWriteFileSync,
@@ -67,7 +68,7 @@ function bringUncommitted(rootDir: string, workDir: string, paths: string[], bra
 const isDirty = (rootDir: string, file: string): boolean => runGit(["status", "--porcelain", "--", file], rootDir).stdout !== "";
 
 function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
-  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const proc = runCommand(["git", ...args], { cwd });
   return {
     ok: proc.exitCode === 0,
     stdout: new TextDecoder().decode(proc.stdout).trim(),

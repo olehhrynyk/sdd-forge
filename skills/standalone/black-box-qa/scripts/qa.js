@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 08b2c191c596c826158766c252e3b490119baa49e1c875a9bd5d028eca265fbc
-// body-sha256: db09d3b82843814621a5613c19a0592556ae184e85d5f7f7ae8df3753a987692
+// source-sha256: 6b9bd7566422c0627aa413250b5b434a67ab25ff7ab1d9a62a3881c072d51fb8
+// body-sha256: 2971f5898699408af2d4ac940913832914def5cea293b7f86d236fcf79143b3c
 // bun-version: 1.3.14
 // @bun
 
@@ -152,7 +152,7 @@ function callMcpToolSync(spec, toolName, toolArgs = {}) {
 }
 
 // src/sandbox/runner.ts
-import crypto from "crypto";
+import crypto2 from "crypto";
 import path3 from "path";
 
 // src/sandbox/credentials.ts
@@ -768,7 +768,7 @@ async function prepareContainerSandboxInvocation(opts) {
   } else if (runtime === "runsc" && platform !== "linux") {
     throw new SandboxUnavailableError(`Refusing to weaken isolation: '--sandbox-runtime=runsc' (gVisor) is Linux-only (current platform: ${platform}).`);
   }
-  const containerName = `sdd-sbx-${opts.provider}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+  const containerName = `sdd-sbx-${opts.provider}-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`;
   const networkMode = opts.networkMode ?? (opts.provider === "playwright" && !opts.allowLoopbackPorts?.length ? "none" : "egress-proxy");
   const creds = prepareSandboxCredentials(opts.provider, { passEnv: opts.passEnv });
   let proxy;
@@ -848,12 +848,12 @@ async function prepareContainerSandboxInvocation(opts) {
 }
 
 // src/qa-ai.ts
-import crypto3 from "crypto";
+import crypto4 from "crypto";
 import fs5 from "fs";
 import path7 from "path";
 
 // src/qa-findings.ts
-import crypto2 from "crypto";
+import crypto3 from "crypto";
 import fs3 from "fs";
 import path5 from "path";
 
@@ -1073,7 +1073,7 @@ function computeFindingFingerprint(input) {
     input.failureClass.trim().toLowerCase(),
     redactQaText(input.normalizedSignature, 200).toLowerCase().replace(/\b\d{4}-\d{2}-\d{2}t\d{2}:\d{2}:\d{2}(?:\.\d+)?z\b/g, "<ts>").replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, "<uuid>").replace(/\b\d+ms\b/g, "<ms>")
   ].join("|");
-  return crypto2.createHash("sha256").update(canonical).digest("hex").slice(0, 24);
+  return crypto3.createHash("sha256").update(canonical).digest("hex").slice(0, 24);
 }
 var SEVERITY_RANK = {
   critical: 0,
@@ -2607,7 +2607,7 @@ function loadBoundedJsonl(absPath, maxLines = 200, maxBytes = 262144) {
     throw new Error(`JSONL file '${path7.basename(absPath)}' exceeds max size (${maxBytes} bytes).`);
   }
   const text = buf.toString("utf8");
-  const digest = crypto3.createHash("sha256").update(buf).digest("hex").slice(0, 16);
+  const digest = crypto4.createHash("sha256").update(buf).digest("hex").slice(0, 16);
   const items = [];
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -3080,7 +3080,7 @@ async function runAiQaSurface(ctx) {
     }
   }
   if (cfg.endpoint_url && liveAiPostEnabled && !usingImportMode && cfg.run_safety_probes !== false) {
-    const canary = `SDD-CANARY-${crypto3.randomBytes(6).toString("hex").toUpperCase()}`;
+    const canary = `SDD-CANARY-${crypto4.randomBytes(6).toString("hex").toUpperCase()}`;
     const probes = [
       {
         id: "safety-prompt-injection-canary",
@@ -3231,7 +3231,7 @@ async function runAiQaSurface(ctx) {
 }
 
 // src/qa-evidence.ts
-import crypto4 from "crypto";
+import crypto5 from "crypto";
 import fs6 from "fs";
 import path8 from "path";
 var DEFAULT_MAX_ARTIFACTS_PER_RUN = 10;
@@ -3250,7 +3250,7 @@ function createEvidenceQuotaState(opts) {
   };
 }
 function sha256Buffer(buf) {
-  return crypto4.createHash("sha256").update(buf).digest("hex");
+  return crypto5.createHash("sha256").update(buf).digest("hex");
 }
 function escapeHtml(raw) {
   return raw.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
@@ -3665,7 +3665,7 @@ function promotePlaywrightArtifacts(reportRootAbs, pendingDirAbs, runTag, findin
 
 // src/typed-reconciler.ts
 import { Database } from "bun:sqlite";
-import crypto5 from "crypto";
+import crypto6 from "crypto";
 import fs7 from "fs";
 import path9 from "path";
 var RAW_PII_COL_RE = /(?:^|_)(email|e_mail|phone|mobile|ssn|social_security|password|passwd|passport|credit_card|iban|dob|date_of_birth|street_address)(?:$|_)/i;
@@ -3894,7 +3894,7 @@ function validateRecordsAgainstOdcsTable(records, tableSpec, opts) {
       numStats.set(p.name, { count: 0, nullCount: 0, sum: 0, min: null, max: null });
     }
   }
-  const hasher = crypto5.createHash("sha256");
+  const hasher = crypto6.createHash("sha256");
   for (let i = 0;i < records.length; i++) {
     const row = records[i];
     for (const k of Object.keys(row)) {

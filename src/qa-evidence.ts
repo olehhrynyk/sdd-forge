@@ -7,6 +7,7 @@ import {
   type QaEvidenceArtifact,
   type QaFinding,
 } from "./qa-findings.ts";
+import { runCommand } from "./run-command.ts";
 
 export interface EvidenceReplayEvent {
   tMs: number;
@@ -583,7 +584,7 @@ export function captureFactoryFailureReplay(opts: {
     // Best-effort git diffstat (read-only, never fails capture)
     let diffstat = "";
     try {
-      const proc = Bun.spawnSync(["git", "diff", "--stat"], { cwd: opts.rootDir, stdout: "pipe", stderr: "pipe" });
+      const proc = runCommand(["git", "diff", "--stat"], { cwd: opts.rootDir });
       if (proc.exitCode === 0) {
         diffstat = new TextDecoder().decode(proc.stdout).trim();
       }

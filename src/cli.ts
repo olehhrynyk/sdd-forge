@@ -6,6 +6,7 @@ import { generateSolutionArchitectureDoc } from "./architecture-docs.ts";
 import { runQaCli } from "./qa-cli.ts";
 import { installGitPreCommitHook } from "./commit-hook.ts";
 import { runPipeline } from "./pipeline-run.ts";
+import { runCommand } from "./run-command.ts";
 import { scanStagedSecrets } from "./secret-scanner.ts";
 import {
   addProductSkill,
@@ -617,12 +618,12 @@ const fixUsage = () => `Usage:
       Checks a change made that way and closes its record.`;
 
 function currentGitUser(rootDir: string): string {
-  const proc = Bun.spawnSync(["git", "config", "user.name"], { cwd: rootDir, stdout: "pipe", stderr: "pipe" });
+  const proc = runCommand(["git", "config", "user.name"], { cwd: rootDir });
   return proc.stdout.toString().trim() || "human-approver";
 }
 
 function gitOutput(rootDir: string, args: string[]): string {
-  return Bun.spawnSync(["git", ...args], { cwd: rootDir, stdout: "pipe", stderr: "pipe" }).stdout.toString().trim();
+  return runCommand(["git", ...args], { cwd: rootDir }).stdout.toString().trim();
 }
 
 /** A small change without the full pipeline. */

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { callMcpToolSync, type McpServerSpec } from "../../mcp-client.ts";
 import { installGitPreCommitHook } from "../../commit-hook.ts";
+import { runCommand } from "../../run-command.ts";
 import { scanStagedSecrets } from "../../secret-scanner.ts";
 import { ALLOW_MAIN_ENV } from "../../shared-checkout.ts";
 import type {
@@ -41,7 +42,7 @@ export const GIT_AUTHOR_FLAGS = ["-c", "user.name=SDD Factory", "-c", "user.emai
 
 function runCmd(cmd: string[], cwd: string, env: Record<string, string> = {}): { ok: boolean; stdout: string; stderr: string; exitCode: number } {
   if (!Bun.which(cmd[0], { PATH: process.env.PATH })) return { ok: false, stdout: "", stderr: `'${cmd[0]}' is not installed`, exitCode: 127 };
-  const proc = Bun.spawnSync(cmd, { cwd, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
+  const proc = runCommand(cmd, { cwd, env: { ...process.env, ...env } });
   return {
     ok: proc.exitCode === 0,
     stdout: new TextDecoder().decode(proc.stdout).trim(),

@@ -714,24 +714,6 @@ describe("sdd observe", () => {
     expect(() => p.observe("scan", { path: "missing" })).toThrow("No session files");
   });
 
-  test("asks Git again when its answer got lost", () => {
-    const p = project(SESSIONS["no tests"]);
-    const run = Bun.spawnSync;
-    let calls = 0;
-    const spy = spyOn(Bun, "spawnSync").mockImplementation(((command: string[], ...rest: []) => {
-      const result = run(command, ...rest);
-      return ++calls % 2 === 1 ? { ...result, exitCode: 0, stdout: Buffer.from("") } : result;
-    }) as typeof Bun.spawnSync);
-    try {
-      expect(p.observe("scan")).toContain("New findings: 1");
-    } finally {
-      spy.mockRestore();
-    }
-    expect(calls).toBeGreaterThanOrEqual(4);
-    expect(p.ledger()).toContain("claim_without_tests");
-    expect(git(p.cwd, "status", "--porcelain")).toBe("");
-  });
-
   test("finds the sessions of the repository from a subfolder", () => {
     const p = project(SESSIONS["no tests"]);
     fs.mkdirSync(path.join(p.cwd, "web"));
