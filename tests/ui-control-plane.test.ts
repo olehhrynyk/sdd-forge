@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
+import { readIncidents } from "../src/factory/incidents.ts";
 import { runFactory } from "../src/factory/orchestrator.ts";
 import { computeStageArtifactSha } from "../src/factory/reliability.ts";
 import { requestPauseFactoryRun } from "../src/factory/run-supervisor.ts";
@@ -113,6 +114,7 @@ describe("Phase 1 & 2: Worker Env Allowlist, CAS Gates & Interactive Control Pla
     });
     expect(approved.gates.gate_3_spec.status).toBe("approved");
     expect(approved.gates.gate_3_spec.artifact_sha).toBe(currentSha);
+    expect(readIncidents(dir)).toEqual([]); // Nothing went wrong, so there is nothing to learn from
 
     // Rejecting gate marks status=rejected, stage.status=blocked, and blocks planNextFactoryAction even in auto mode
     const rejected = rejectGate(dir, "gate_3_spec", "ui:tester", "Missing edge-case REQ", undefined, {
@@ -121,6 +123,7 @@ describe("Phase 1 & 2: Worker Env Allowlist, CAS Gates & Interactive Control Pla
     });
     expect(rejected.gates.gate_3_spec.status).toBe("rejected");
     expect(rejected.stage.status).toBe("blocked");
+    expect(readIncidents(dir)).toMatchObject([{ kind: "gate_rejection", code: "rejected-by-person", sample: "Missing edge-case REQ" }]);
 
     const reloaded = loadProject(dir);
     reloaded.context.stage.current = "specification";
@@ -389,6 +392,11 @@ describe("Phase 1 & 2: Worker Env Allowlist, CAS Gates & Interactive Control Pla
       const r = await ctx.handler(new Request(`http://127.0.0.1:4173${ep}?${primaryQs}`, { headers: authHeaders }));
       expect(r.status).toBe(200);
     }
+    const pr = { id: "PR-1", provider: "local-git", initiative_id: "shop-7", title: "Discount", branch: "sdd/shop-7", base_branch: "main", status: "open", created_at: "2026-12-22T08:00:00.000Z", updated_at: "2026-12-23T09:30:00.000Z", approvals: [], comments: [] };
+    fs.mkdirSync(path.join(dir, ".sdd/prs"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".sdd/prs/PR-1.yaml"), Bun.YAML.stringify(pr, null, 2));
+    const shown = await (await ctx.handler(new Request(`http://127.0.0.1:4173/api/inspect/pr?${primaryQs}`, { headers: authHeaders }))).json();
+    expect(shown.pullRequests).toMatchObject([{ id: "PR-1", branch: "sdd/shop-7", baseBranch: "main", updatedAt: "2026-12-23T09:30:00.000Z" }]);
     // Non-existent initiative returns clean 404 (never unhandled 500 ENOENT)
     const missingInit = await ctx.handler(
       new Request(`http://127.0.0.1:4173/api/dag?project=${encodeURIComponent(primaryItem.projectId)}&initiative=missing-init`, {
