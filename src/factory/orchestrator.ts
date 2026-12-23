@@ -307,10 +307,10 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   // A run that opens a branch would switch the folder it runs in, under everyone else who works there
   const provider = options.vcsAdapter?.id ?? options.vcsProvider ?? preProj?.config.factory?.vcs?.provider ?? "disabled";
   const opensBranch = provider !== "disabled" && (options.autonomyRung ?? preProj?.config.factory?.autonomy_rung) !== "investigate";
-  const ownBranch = `${preProj?.config.factory?.vcs?.branch_prefix ?? "sdd/"}${slugifyBranchPart(preProj?.context.initiative.id ?? "")}`;
+  const ownBranch = () => `${preProj?.config.factory?.vcs?.branch_prefix ?? "sdd/"}${slugifyBranchPart(preProj?.context.initiative.id ?? "")}`;
   const wantsInitWorktree = () =>
     !options.dryRun &&
-    (Boolean(options.initiativeId) || (opensBranch && currentBranch(callerRoot) !== ownBranch)) &&
+    (Boolean(options.initiativeId) || (opensBranch && currentBranch(callerRoot) !== ownBranch())) &&
     (options.initiativeWorktree ?? concCfg?.initiative_worktree ?? true) &&
     (preProj?.config.factory?.worktree_isolation ?? true) &&
     isGitRepoWithCommit(callerRoot);

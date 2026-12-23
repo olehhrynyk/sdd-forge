@@ -225,6 +225,7 @@ export async function cancelSupervisedFactoryRun(
     }
     if (isPidAlive(hit.pid)) {
       sendSignal("SIGKILL");
+      for (let i = 0; i < 50 && isPidAlive(hit.pid); i++) await new Promise((r) => setTimeout(r, 20));
     }
   }
 

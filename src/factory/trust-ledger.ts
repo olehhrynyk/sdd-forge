@@ -69,7 +69,8 @@ export function recordTrustOutcome(
   };
   const ledgerPath = path.join(rootDir, TRUST_LEDGER_REL_PATH);
   const lockPath = path.join(resolveRepoStateDir(rootDir), "locks", "trust-ledger.lock");
-  // First, because the outcome below is what later looks take as done
+  // First, because the outcome below is what later looks take as done. When that one fails, the next look records this
+  // again under the same run id, and it still counts once
   if (full.outcome === "reverted" || full.outcome === "escaped_defect") {
     recordIncident(rootDir, {
       timestamp: full.timestamp,

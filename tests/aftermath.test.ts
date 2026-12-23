@@ -124,6 +124,7 @@ describe("A merge that is undone later", () => {
     const text = repo();
     const full = git(text.dir, "rev-parse", text.merge);
     text.commit("README.md", "x\n", `docs: how we undo things\n\nThis reverts commit ${full} only on staging.\n> This reverts commit ${full}.`);
+    text.commit("README.md", "y\n", `docs: what Git writes\n\nThis reverts commit ${full}.`);
     noticeAftermath(text.dir, PROJECT);
     expect(outcomes(text.dir)).toEqual(["merged"]);
 
@@ -175,10 +176,59 @@ describe("A merge that is undone later", () => {
     git(late.dir, "revert", "--no-edit", "-m", "1", late.merge);
     git(late.dir, "revert", "--no-edit", "HEAD");
     noticeAftermath(late.dir, PROJECT);
-    expect(outcomes(late.dir)).toEqual(["merged"]);
-    git(late.dir, "revert", "--no-edit", "HEAD");
     noticeAftermath(late.dir, PROJECT);
-    expect(outcomes(late.dir)).toEqual(["merged", "reverted"]);
+    expect(outcomes(late.dir)).toEqual(["merged", "reverted", "restored"]);
+    expect(codes(late.dir)).toEqual(["merge-undone@-"]);
+    expect(evaluateTrustCalibration(late.dir).shouldDemote).toBe(false);
+  });
+
+  test("is brought back only when all of it is back", () => {
+    const { dir, part, commit } = repo();
+    const other = git(dir, "log", "--format=%H", "-1", "--grep=records");
+    git(dir, "revert", "--no-edit", part);
+    git(dir, "revert", "--no-edit", other);
+    noticeAftermath(dir, PROJECT);
+    git(dir, "revert", "--no-edit", "HEAD");
+    noticeAftermath(dir, PROJECT);
+    expect(outcomes(dir)).toEqual(["merged", "reverted"]);
+    commit("z.ts", "1\n", "in between");
+    git(dir, "revert", "--no-edit", "HEAD~2~1"); // The revert of the first part
+    noticeAftermath(dir, PROJECT);
+    expect(outcomes(dir)).toEqual(["merged", "reverted", "restored"]);
+  });
+
+  test("is not taken for one when the branch changed its mind before the merge", () => {
+    const { dir } = repo();
+    const base_sha = git(dir, "rev-parse", "HEAD");
+    git(dir, "switch", "-qc", "sdd/shop-8");
+    fs.writeFileSync(path.join(dir, "try.ts"), "1\n");
+    git(dir, "add", "try.ts");
+    git(dir, "commit", "-qm", "sdd(shop-8): try");
+    git(dir, "revert", "--no-edit", "HEAD");
+    fs.writeFileSync(path.join(dir, "better.ts"), "1\n");
+    git(dir, "add", "better.ts");
+    git(dir, "commit", "-qm", "sdd(shop-8): better");
+    const commits = commitsOf(dir, { verification_attestation: { base_sha, head_sha: git(dir, "rev-parse", "HEAD") } as never });
+    git(dir, "switch", "-q", "main");
+    git(dir, "merge", "-q", "--no-ff", "-m", "Merge PR-2", "sdd/shop-8");
+    recordTrustOutcome(dir, { initiative_id: "shop-8", pr_id: "PR-2", commit_sha: git(dir, "rev-parse", "--short", "HEAD"), base_branch: "main", commits, outcome: "merged" });
+    noticeAftermath(dir, PROJECT);
+    expect(outcomes(dir)).toEqual(["merged", "merged"]);
+  });
+
+  test("follows pull requests: one that undoes it, and one that undoes that", () => {
+    const { dir, merge } = repo();
+    const pullRequest = (n: number, ...args: string[]) => {
+      git(dir, "switch", "-qc", `revert-${n}`);
+      git(dir, "revert", "--no-edit", ...args);
+      git(dir, "switch", "-q", "main");
+      git(dir, "merge", "-q", "--no-ff", "-m", `Merge pull request #${n} from ann/revert-${n}`, `revert-${n}`);
+      noticeAftermath(dir, PROJECT);
+      return outcomes(dir).slice(1).join();
+    };
+    expect(pullRequest(2, "-m", "1", merge)).toBe("reverted");
+    expect(pullRequest(3, "-m", "1", "main")).toBe("reverted,restored");
+    expect(pullRequest(4, "-m", "1", "main")).toBe("reverted,restored,reverted");
   });
 
   test("a merge that was recorded twice is undone once", () => {
@@ -203,9 +253,23 @@ describe("A merge that is undone later", () => {
     expect(codes(dir)).toEqual(["merge-undone@-"]);
   });
 
+  test("is found the next time when Git did not answer", () => {
+    const { dir, merge } = repo();
+    git(dir, "revert", "--no-edit", "-m", "1", merge);
+    const run = Bun.spawnSync;
+    const spy = spyOn(Bun, "spawnSync").mockImplementation(((...args: Parameters<typeof Bun.spawnSync>) =>
+      (args[0] as unknown as string[])[1] === "log" ? { exitCode: 128 } : run(...args)) as typeof Bun.spawnSync);
+    noticeAftermath(dir, PROJECT);
+    spy.mockRestore();
+    expect(outcomes(dir)).toEqual(["merged"]);
+    noticeAftermath(dir, PROJECT);
+    expect(outcomes(dir)).toEqual(["merged", "reverted"]);
+  });
+
   test("costs a few Git calls with hundreds of merges, and only two when nothing changed", () => {
     const { dir, byHand } = repo();
-    for (let i = 0; i < 300; i++) recordTrustOutcome(dir, { initiative_id: `i-${i}`, pr_id: `PR-${i + 2}`, commit_sha: (0x1000000 + i).toString(16), base_branch: "main", outcome: "merged" });
+    const more = Array.from({ length: 300 }, (_, i) => JSON.stringify({ timestamp: new Date().toISOString(), initiative_id: `i-${i}`, commit_sha: (0x1000000 + i).toString(16), base_branch: "main", outcome: "merged" }));
+    fs.appendFileSync(path.join(dir, ".sdd/audit/trust-outcomes.jsonl"), `${more.join("\n")}\n`);
     git(dir, "revert", "--no-edit", byHand);
     const calls = () => {
       const run = Bun.spawnSync;
@@ -350,6 +414,7 @@ describe("A run whose process ends in the middle", () => {
     const file = path.join(main, ".git/sdd-state/live/r.json");
     const text = fs.readFileSync(file, "utf8");
     expect(text).not.toContain(path.basename(main));
+    expect(readLiveRuns(main)[0]).not.toHaveProperty("folder"); // What the dashboard gets
     fs.writeFileSync(file, text.replace(`"pid": ${process.pid}`, '"pid": 9999999'));
     noticeAftermath(other, PROJECT);
     expect(codes(other)).toEqual([]);

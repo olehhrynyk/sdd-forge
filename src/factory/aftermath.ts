@@ -64,21 +64,27 @@ interface Revert {
   targets: { sha: string; keeps?: string }[];
 }
 
-/** Exactly what Git, GitHub and GitLab write. Text that only talks about a revert has more on the line. */
+/** Exactly what Git, GitHub and GitLab write. Text that only talks about a revert has more on the line, or another title. */
 const REVERTS = /^This reverts commit ([0-9a-f]{40})(?:\.?$|, reversing\nchanges made to ([0-9a-f]{40})\.?$)/gm;
+const TITLE = /revert|reapply|undo|(?:roll|back)(?:ed|ing|s)? ?(?:back|out)/i;
 
 /** Finds merges of the Factory that somebody undid with `git revert`, here or on the server, and those that came back. */
 function noticeUndoneMerges(rootDir: string, vcs: VcsSettings): void {
   const outcomes = readTrustOutcomes(rootDir);
-  const merges = new Map(outcomes.flatMap((o) => (o.outcome === "merged" && o.commit_sha ? [[o.commit_sha, o] as const] : [])));
+  const merges = new Map<string, TrustOutcomeEntry>();
+  // A person can record one again by hand, without its commits
+  for (const o of outcomes) if (o.outcome === "merged" && o.commit_sha && !merges.get(o.commit_sha)?.commits) merges.set(o.commit_sha, o);
   if (merges.size === 0) return;
-  const git = (...args: string[]) => {
-    const res = runCommand(["git", ...args], { cwd: rootDir });
-    return res.exitCode === 0 ? res.stdout.toString().trim() : "";
+  const run = (...args: string[]) => runCommand(["git", ...args], { cwd: rootDir, timeout: 10_000 });
+  const find = (rev: string) => run("rev-parse", "--verify", "--quiet", rev).stdout.toString().trim();
+  const list = (...args: string[]) => {
+    const res = run(...args);
+    if (res.exitCode !== 0) throw new Error(`git ${args[0]} failed`); // Looks like "no reverts" otherwise
+    return res.stdout.toString();
   };
 
   const byBase = Map.groupBy(merges.values(), (m) => m.base_branch ?? vcs?.base_branch ?? "main");
-  const tips = new Map([...byBase.keys()].map((base) => [base, [`refs/heads/${base}`, `refs/remotes/${vcs?.remote ?? "origin"}/${base}`].map((ref) => git("rev-parse", "--verify", "--quiet", ref)).filter(Boolean)]));
+  const tips = new Map([...byBase.keys()].map((base) => [base, [`refs/heads/${base}`, `refs/remotes/${vcs?.remote ?? "origin"}/${base}`].map(find).filter(Boolean)]));
   // Most of the time nothing has changed since the last look
   const memory = path.join(resolveRepoStateDir(rootDir), "undone-merges", `${fingerprint(path.resolve(rootDir))}.json`);
   const seen = fingerprint(JSON.stringify([[...tips], outcomes.length]));
@@ -88,39 +94,53 @@ function noticeUndoneMerges(rootDir: string, vcs: VcsSettings): void {
     if (tips.get(base)!.length === 0) continue;
     const since = Math.min(...own.map((m) => Date.parse(m.timestamp)).filter(Number.isFinite)) - 24 * 60 * 60_000;
     // Oldest first
-    const log = git("log", "--reverse", "--topo-order", `--since=@${Math.floor(since / 1000)}`, "--grep=^This reverts commit", "--format=%H%x00%cI%x00%B%x01", ...tips.get(base)!, "--");
+    const log = list("log", "--reverse", "--topo-order", `--since=@${Math.floor(since / 1000)}`, "--grep=^This reverts commit", "--format=%H%x00%cI%x00%B%x01", ...tips.get(base)!, "--");
     const reverts = log.split("\x01").flatMap((entry): Revert[] => {
       const [commit, date, message = ""] = entry.trim().split("\0");
-      const targets = [...message.replaceAll("\r", "").matchAll(REVERTS)].map(([, sha, keeps]) => ({ sha, keeps }));
+      const targets = TITLE.test(message.split("\n", 1)[0]) ? [...message.replaceAll("\r", "").matchAll(REVERTS)].map(([, sha, keeps]) => ({ sha, keeps })) : [];
       return targets.length > 0 ? [{ commit, date, targets }] : [];
     });
-    for (const [merge, { undone, by }] of whatHappened(reverts, own, (sha) => git("rev-parse", "--verify", "--quiet", `${sha}^1`))) {
-      const known = outcomes.findLast((o) => (o.outcome === "reverted" || o.outcome === "restored") && isSame(o, merge));
-      const note = `${undone ? "Reverted" : "Brought back"} by ${by.commit.slice(0, 7)}`;
+    const git = { firstParent: (sha: string) => find(`${sha}^1`), brought: (sha: string) => list("rev-list", "--max-count=200", `${sha}^1..${sha}`).split("\n").filter(Boolean) };
+    for (const [merge, steps] of historyOf(reverts, own, git)) {
+      const known = outcomes.filter((o) => (o.outcome === "reverted" || o.outcome === "restored") && isSame(o, merge));
+      if (known.some((o) => o.actor !== "git")) continue; // A person who reported it had a reason
       const { commits: _, ...same } = merge;
-      if (undone && known?.outcome !== "reverted") recordTrustOutcome(rootDir, { ...same, timestamp: by.date, outcome: "reverted", actor: "git", note });
-      // Only what was found here: a person who reported it had a reason
-      if (!undone && known?.outcome === "reverted" && known.actor === "git") recordTrustOutcome(rootDir, { ...same, timestamp: by.date, outcome: "restored", actor: "git", note });
+      for (const { undone, by } of steps.slice(known.length)) {
+        recordTrustOutcome(rootDir, { ...same, timestamp: by.date, outcome: undone ? "reverted" : "restored", actor: "git", note: `${undone ? "Reverted" : "Brought back"} by ${by.commit.slice(0, 7)}` });
+      }
     }
   }
   fs.mkdirSync(path.dirname(memory), { recursive: true });
   atomicWriteFileSync(memory, seen);
 }
 
-/** Follows the reverts in their order: undone, brought back, undone again. Only merges that a revert is about are in the result. */
-function whatHappened(reverts: Revert[], merges: TrustOutcomeEntry[], firstParent: (sha: string) => string): Map<TrustOutcomeEntry, { undone: boolean; by: Revert }> {
+type Step = { undone: boolean; by: Revert };
+
+/** Follows the reverts in their order. A merge counts as undone as long as any part of it is. */
+function historyOf(reverts: Revert[], merges: TrustOutcomeEntry[], git: { firstParent(sha: string): string; brought(sha: string): string[] }): Map<TrustOutcomeEntry, Step[]> {
   const byCommit = new Map(reverts.map((r) => [r.commit, r]));
-  const state = new Map<TrustOutcomeEntry, { undone: boolean; by: Revert }>();
-  const apply = ({ sha, keeps }: Revert["targets"][number], undone: boolean, by: Revert) => {
-    const earlier = byCommit.get(sha);
+  const history = new Map<TrustOutcomeEntry, { missing: Set<string>; steps: Step[] }>();
+  const apply = ({ sha, keeps }: Revert["targets"][number], undone: boolean, by: Revert): void => {
     // A revert of a revert brings the change back
+    const earlier = byCommit.get(sha);
     if (earlier) return earlier.targets.forEach((target) => apply(target, !undone, by));
+    if (keeps && keeps !== git.firstParent(sha)) return; // `git revert -m 2` keeps the change and removes what the base branch had
     const merge = merges.find((m) => sha.startsWith(m.commit_sha!)) ?? merges.find((m) => m.commits?.some((c) => sha.startsWith(c)));
-    // `git revert -m 2` keeps the change and removes what the base branch had
-    if (merge && (!keeps || keeps === firstParent(sha))) state.set(merge, { undone, by });
+    if (!merge) {
+      // The merge of a pull request that was itself a revert
+      if (keeps) for (const commit of git.brought(sha)) byCommit.get(commit)?.targets.forEach((target) => apply(target, !undone, by));
+      return;
+    }
+    if (merge.commits?.some((c) => by.commit.startsWith(c))) return; // Changed its mind before it was merged
+    const { missing, steps } = history.get(merge) ?? { missing: new Set<string>(), steps: [] };
+    history.set(merge, { missing, steps });
+    const before = missing.size > 0;
+    if (undone) missing.add(sha);
+    else missing.delete(sha);
+    if (missing.size > 0 !== before) steps.push({ undone: !before, by });
   };
   for (const revert of reverts) for (const target of revert.targets) apply(target, true, revert);
-  return state;
+  return new Map([...history].map(([merge, { steps }]) => [merge, steps]));
 }
 
 const isSame = (a: TrustOutcomeEntry, b: TrustOutcomeEntry): boolean => (a.commit_sha ? a.commit_sha === b.commit_sha : Boolean(a.pr_id) && a.pr_id === b.pr_id && a.initiative_id === b.initiative_id);

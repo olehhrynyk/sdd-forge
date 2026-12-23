@@ -277,6 +277,7 @@ export function readLiveRuns(
     try {
       const parsed = JSON.parse(fs.readFileSync(full, "utf8")) as LiveRunState;
       if (!parsed || typeof parsed.runId !== "string" || typeof parsed.pid !== "number") continue;
+      const { folder: _, ...shown } = parsed; // Only to find it again
       const check = evaluateLiveRunStaleness(parsed, nowMs);
       if (check.stale && opts?.pruneDead && isSameHostPidDead(parsed.pid, parsed.host)) {
         try {
@@ -287,7 +288,7 @@ export function readLiveRuns(
       }
       if (!check.stale || opts?.includeStale) {
         out.push({
-          ...parsed,
+          ...shown,
           stale: check.stale,
           ...(check.reason ? { staleReason: check.reason } : {}),
         });
