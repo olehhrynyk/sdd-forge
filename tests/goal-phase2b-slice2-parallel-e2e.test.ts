@@ -786,7 +786,8 @@ if (!units.includes("none") && units[0] !== units[1]) { console.error("units dif
       const work = withUnits(sameUnit);
       const res = await run({ mockHandler: work.handler });
       expect(res.run).toMatchObject({ status: "VERIFIED", repairsUsed: 1, activeRepairJson: null });
-      expect(testRuns()).toEqual(["cm-inch clean", "cm-cm clean"]);
+      // The last one because the third group changed the files that were tested
+      expect(testRuns()).toEqual(["cm-inch clean", "cm-cm clean", "cm-cm clean"]);
       const repair = work.builds().find((c) => isRepair(c.brief))!.brief;
       expect(repair.outputPaths).toEqual(["src/a.ts", "src/b.ts"]);
       expect(JSON.stringify(repair)).toContain("units differ: cm and inch");
