@@ -54,3 +54,4 @@ e2e/results/
 *.odp
 ~$*.ppt*
 
+.gstack/
