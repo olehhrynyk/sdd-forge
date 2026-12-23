@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { applyProjectPricing, calculateCostUsd, lookupModelPricing } from "./usage.ts";
+import { calculateCostUsd, lookupModelPricing, withProjectPricing } from "./usage.ts";
 import { type ModelRunOptions, resolveRoleDriver, resolveRoleModel, TOOL_DEFAULT } from "../models.ts";
 import type { FactoryDriverId, LoadedProject } from "../types.ts";
 import { readAccuracy, saveEstimate } from "./accuracy.ts";
@@ -283,7 +283,10 @@ export function drawPrice({ usd }: CallPrices, next: () => number): number {
 }
 
 export function estimateRemainingCost(project: LoadedProject, mainDriver: FactoryDriverId, options: EstimateOptions = {}): CostEstimate {
-  applyProjectPricing(project);
+  return withProjectPricing(project, () => estimateRemainingCostInner(project, mainDriver, options));
+}
+
+function estimateRemainingCostInner(project: LoadedProject, mainDriver: FactoryDriverId, options: EstimateOptions = {}): CostEstimate {
   const { id } = project.config.project;
   const initiative = project.context.initiative.id;
   const own = readSpend(project.rootDir);

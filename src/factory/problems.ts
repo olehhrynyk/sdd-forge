@@ -30,6 +30,12 @@ export const PROBLEMS = {
   "bug-after-merge": "A person reported that a merged change was wrong.",
   "run-interrupted": "The program ended in the middle of a run: Ctrl+C, killed, or the computer was turned off.",
   "sdd-crashed": "A mistake in SDD Forge itself.",
+  "outcome-failed": "One or more required goal outcomes failed independent verification.",
+  "outcome-inconclusive": "One or more required goal outcomes were flaky or inconclusive.",
+  "unknown-effect": "An external effect from an interrupted run could not be reconciled.",
+  "vendor-limit": "Required cross-vendor model or provider is unavailable or rate-limited.",
+  "oss-unapproved": "An open-source dependency or tool adoption requires human sign-off.",
+  "input-drift": "Input specifications or requirements contradict the observed codebase or environment.",
   other: "Something else.",
 } as const;
 export type ProblemCode = keyof typeof PROBLEMS;
@@ -38,7 +44,7 @@ export type ProblemCode = keyof typeof PROBLEMS;
  * The work itself is the problem, so another run with the same files most likely ends here again and costs as much. The
  * others can pass by themselves (a login, a time limit) or cost nothing to try again (settings, uncommitted changes).
  */
-const NEEDS_A_CHANGE = new Set<ProblemCode>(["tests-failed", "check-failed", "review-blocked", "verify-failed", "repair-gave-up", "stalled", "no-change", "out-of-scope"]);
+const NEEDS_A_CHANGE = new Set<ProblemCode>(["tests-failed", "check-failed", "review-blocked", "verify-failed", "repair-gave-up", "stalled", "no-change", "out-of-scope", "outcome-failed"]);
 export const needsChange = (problem: Problem | null | undefined): boolean => problem != null && NEEDS_A_CHANGE.has(problem.code);
 
 export const STAGES = ["prep", "discovery", "requirements", "specification", "planning", "implementation", "validation", "runtime_verify", "done"] as const;

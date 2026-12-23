@@ -278,6 +278,7 @@ async function runSubprocessAsync(
     silenceTimeoutMs?: number;
     killGraceMs?: number;
     onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void;
+    onSpawn?: (pid: number) => void;
     onStdoutLine?: (line: string) => void;
     sandbox?: SandboxConfig;
     provider?: SandboxProviderKind;
@@ -399,6 +400,7 @@ export class ClaudeCliDriver implements WorkerDriver {
       silenceTimeoutMs: brief.silenceTimeoutMs,
       killGraceMs: brief.killGraceMs,
       onActivity: brief.onActivity,
+      onSpawn: brief.onSpawn,
       onStdoutLine: (line) => {
         if (output.push(line) && output.usage) brief.onUsage?.(output.usage);
       },
@@ -517,6 +519,7 @@ export class CodexCliDriver implements WorkerDriver {
         silenceTimeoutMs: brief.silenceTimeoutMs,
         killGraceMs: brief.killGraceMs,
         onActivity: brief.onActivity,
+      onSpawn: brief.onSpawn,
         label: `${brief.role}/${explicitModel || "codex-default"} (${brief.stage})`,
         sandbox: brief.sandbox,
         provider: "codex",
@@ -866,6 +869,7 @@ export class OpenHandsDriver implements WorkerDriver {
       silenceTimeoutMs: brief.silenceTimeoutMs,
       killGraceMs: brief.killGraceMs,
       onActivity: brief.onActivity,
+      onSpawn: brief.onSpawn,
       label: `${brief.role}/${model} [openhands] (${brief.stage})`,
       env: {
         ...agentEnv(brief),
@@ -994,6 +998,7 @@ export class AntigravityCliDriver implements WorkerDriver {
       silenceTimeoutMs: brief.silenceTimeoutMs,
       killGraceMs: brief.killGraceMs,
       onActivity: brief.onActivity,
+      onSpawn: brief.onSpawn,
       label: `${brief.role}/${resolvedModel} [agy] (${brief.stage})`,
       sandbox: brief.sandbox,
       provider: "antigravity",

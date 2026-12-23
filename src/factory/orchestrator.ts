@@ -1,10 +1,11 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { generateSolutionArchitectureDoc, syncAdrsFromContext } from "../architecture-docs.ts";
 import { buildCommentPolicyPromptNote, runCommentPolicyCheck } from "../comment-check.ts";
 import { compileProject } from "../compiler.ts";
 import { refreshContextGraph } from "../context-graph.ts";
-import { sumTokenUsages, applyProjectPricing } from "../cost-tracker.ts";
+import { sumTokenUsages, withProjectPricing } from "../cost-tracker.ts";
 import { runPostRunSelfImprove } from "../evolve.ts";
 import { FIX_LOCAL_FILES, type FixReview, fixDiff, fixReviewTask, isFix, measureFix, openNotes, recordFixChange } from "../fix.ts";
 import { evaluateStageGate, evaluateStaticReviewArtifacts, type GatekeeperStage, stageCheckRecord } from "../gatekeeper.ts";
@@ -20,7 +21,7 @@ import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { markFinished } from "../spend/accuracy.ts";
 import { estimateRemainingCost, rememberEstimate } from "../spend/estimate.ts";
 import { chooseLimit, type CallKey, SpendLimit, SpendLimitReached } from "../spend/limit.ts";
-import { isPaidDriver, type MeterContext, meterDriver } from "../spend/meter.ts";
+import { isPaidDriver, type MeterContext, type MeteredBrief, meterDriver } from "../spend/meter.ts";
 import { sliceSpecForTask, writeTaskSpecSlice } from "../spec-slicer.ts";
 import { findToolCommand, runToolCapability } from "../tools-runner.ts";
 import type {
@@ -29,6 +30,7 @@ import type {
   FactoryPresetId,
   LoadedProject,
   PullRequestRecord,
+  SddTask,
   SkillScoutHookStage,
   VcsProviderId,
   VcsTransport,
@@ -56,7 +58,7 @@ import { withoutLocalPaths } from "./local-paths.ts";
 import { shorterThanPreset, timeLimits } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
 import { noteIncident, recordIncident, recordRunProblems } from "./incidents.ts";
-import { agentProblem, knownStage, notInstalled, type ProblemCode, scopeProblem, type Stage, stageOf } from "./problems.ts";
+import { agentProblem, knownStage, notInstalled, type ProblemCode, RunError, scopeProblem, type Stage, stageOf } from "./problems.ts";
 import {
   appendFactoryRunLog,
   archiveResolvedIssues,
@@ -95,7 +97,7 @@ import {
   type WorkspaceMutationSnapshot,
   matchesAllowedOutputPath,
 } from "./scope-guard.ts";
-import { holdBackUserFiles, listHeldProjectFiles, listUncommittedUserFiles } from "./user-changes.ts";
+import { clearHeldUserFiles, hasFactoryChanges, holdBackUserFiles, listHeldProjectFiles, listUncommittedUserFiles } from "./user-changes.ts";
 import { approveGate, DEFAULT_MAX_FIX_CYCLES, persistContext, planNextFactoryAction } from "./state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome } from "./trust-ledger.ts";
 import { INPUTS_THAT_COUNT, REPAIR_IT_ELSEWHERE, SETTLE_COMPLETELY } from "./review-rules.ts";
@@ -103,10 +105,12 @@ import type { FactoryRunResult, FactoryTimelineEntry, TokenUsage, WorkerBrief, W
 import { createVcsAdapter, stampVerificationAttestation, type VcsAdapter } from "./vcs/index.ts";
 import {
   acquireInitiativeWorktree,
+  captureWorktreeTreeSha,
   cleanupTaskWorktree,
   createTaskWorktree,
   currentBranch,
   isGitRepoWithCommit,
+  listWorktreeChangesFromBase,
   mergeTaskWorktree,
   prepareWorktree,
   projectOnBranch,
@@ -114,7 +118,63 @@ import {
   slugifyBranchPart,
   syncInitiativeStateToRoot,
   type InitiativeWorktree,
+  type TaskWorktree,
 } from "./worktree.ts";
+
+export interface ManagedPreMergeReviewContext {
+  taskId: string;
+  stage: string;
+  workDir: string;
+  baseSha: string;
+  reviewedTreeSha: string;
+  changedFiles: string[];
+  outputPaths: string[];
+  /** Dispatches a reviewer brief through the Factory's full wrapped pipeline (SpendLimit, meter, backpressure, modelChosen). */
+  dispatchReviewer: (brief: WorkerBrief) => Promise<WorkerResult>;
+}
+
+export interface ManagedPreMergeReviewResult {
+  ok: boolean;
+  summary: string;
+  blockingFindings?: string[];
+}
+
+/** For a caller that owns the worktree, the budget and the delivery: the Goal Coordinator. */
+export interface CoordinatorManagedOptions {
+  /** Stable caller-owned goalRunId (never overwritten by Date.now()). */
+  goalRunId: string;
+  /** Inline goal contract delivered to planning/discovery/spec/implementation workers (Finding #9). */
+  goalContext?: { label: string; content: string };
+  /** Extra protected paths (e.g., pinned checker blobs) blocked in every managed edit. */
+  extraProtectedPaths?: string[];
+  /** Replays an already-completed readonly call BEFORE SpendLimit reservation and metering (Finding #13). */
+  replayReadonly?: (brief: WorkerBrief, driverId: FactoryDriverId) => WorkerResult | null;
+  /** Loads a durable completed-but-unmerged edit worktree after crash so paid implementation is not redispatched. */
+  loadPendingEdit?: (key: { taskId: string; stage: string; baseSha: string }) => {
+    workDir: string;
+    branchName: string;
+    baseSha: string;
+    reviewedTreeSha: string;
+    res: WorkerResult;
+  } | null;
+  /** Persists or clears a completed-but-unmerged edit worktree around pre-merge review and merge. */
+  savePendingEdit?: (
+    key: { taskId: string; stage: string; baseSha: string },
+    record: { workDir: string; branchName: string; baseSha: string; reviewedTreeSha: string; res: WorkerResult } | null,
+  ) => void;
+  /** Wraps the metered driver INSIDE backpressure so it sees every attempt and receives authoritative meter settlement (Finding #12). */
+  decorateDriver?: (metered: WorkerDriver) => WorkerDriver;
+  /** Mandatory pre-merge cross-vendor Code Reviewer invoked on every managed edit tree BEFORE mergeTaskWorktree (E1, E2). */
+  preMergeReview?: (ctx: ManagedPreMergeReviewContext) => Promise<ManagedPreMergeReviewResult>;
+  /** Persistent repair allowance callback (shared across code reviews, waves, Stage 5, verify). Called once per repair, right before it starts. */
+  consumeRepair?: (ctx: { taskId: string; stage: string; reason: string }) => { allowed: boolean; used: number; max: number };
+  /**
+   * Optional local checkpoint commit callback (must fail loudly on git commit error; never pushes or merges PRs).
+   * Between steps it is called only when there is something to commit. The last call of a finished run has the stage
+   * `ready_for_verification` and always comes; nothing is written to the worktree after it.
+   */
+  onCheckpointCommit?: (rootDir: string, stage: string, message: string) => void;
+}
 
 export interface RunFactoryOptions {
   rootDir: string;
@@ -188,6 +248,8 @@ export interface RunFactoryOptions {
   rateLimitBaseDelayMs?: number;
   /** Branch to start from and merge into, instead of `factory.vcs.base_branch` */
   baseBranch?: string;
+  /** Run as the execution engine of a coordinator: serial, in its worktree, without branches, pull requests or a merge */
+  coordinatorManaged?: CoordinatorManagedOptions;
   /** Internal: original caller rootDir when executing inside an isolated initiative worktree */
   _callerRootDir?: string;
   /** @internal Settings the person changed without committing them */
@@ -299,6 +361,7 @@ export function clampFiniteInt(value: unknown, fallback: number, min: number, ma
 
 export async function runFactory(options: RunFactoryOptions): Promise<FactoryRunResult> {
   const callerRoot = path.resolve(options.rootDir);
+  const managed = options.coordinatorManaged;
   const loadOpts = options.initiativeId ? { initiativeId: options.initiativeId } : undefined;
   let preProj: LoadedProject | null = null;
   try {
@@ -315,6 +378,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   const opensBranch = provider !== "disabled" && (options.autonomyRung ?? preProj?.config.factory?.autonomy_rung) !== "investigate";
   const ownBranch = () => `${preProj?.config.factory?.vcs?.branch_prefix ?? "sdd/"}${slugifyBranchPart(preProj?.context.initiative.id ?? "")}`;
   const wantsInitWorktree = () =>
+    !managed &&
     !options.dryRun &&
     (Boolean(options.initiativeId) || (opensBranch && currentBranch(callerRoot) !== ownBranch())) &&
     (options.initiativeWorktree ?? concCfg?.initiative_worktree ?? true) &&
@@ -327,7 +391,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
   let result!: FactoryRunResult;
   const money: RunFactoryOptions["_money"] = {};
   let setupProblem: string | null = null;
-  const runId = options.initiativeId ? `factory-${options.initiativeId}-${Date.now()}` : `factory-${Date.now()}`;
+  const runId = managed?.goalRunId ?? (options.initiativeId ? `factory-${options.initiativeId}-${Date.now()}` : `factory-${Date.now()}`);
 
   // Before anything is set up: a folder, a slot, an agent
   if (options.ifChanged && !options.dryRun && preProj) {
@@ -400,18 +464,24 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
       }
     }
 
-    const run = setupProblem ? Promise.resolve(blockedBeforeStart(setupProblem)) : runFactoryCore({
-      ...options,
-      // Resolved in the person's checkout: inside the worktree, "the current branch" is the initiative's own
-      baseBranch: initWt?.isolated ? initWt.baseBranch : options.baseBranch,
-      rootDir: initWt?.isolated ? initWt.workDir : callerRoot,
-      _callerRootDir: callerRoot,
-      _localSettings: initWt?.uncommitted?.settings,
-      _takenAlong: initWt?.uncommitted?.requirements,
-      _liveTracker: liveTracker ?? undefined,
-      _runId: runId,
-      _money: money,
-    });
+    const startCore = () =>
+      runFactoryCore({
+        ...options,
+        // Resolved in the person's checkout: inside the worktree, "the current branch" is the initiative's own
+        baseBranch: initWt?.isolated ? initWt.baseBranch : options.baseBranch,
+        rootDir: initWt?.isolated ? initWt.workDir : callerRoot,
+        _callerRootDir: callerRoot,
+        _localSettings: initWt?.uncommitted?.settings,
+        _takenAlong: initWt?.uncommitted?.requirements,
+        _liveTracker: liveTracker ?? undefined,
+        _runId: runId,
+        _money: money,
+      });
+    const run = setupProblem
+      ? Promise.resolve(blockedBeforeStart(setupProblem))
+      : preProj
+        ? withProjectPricing(preProj, startCore)
+        : startCore();
     result = await run.catch((err) => {
       if (err instanceof RunStopped) return err.result;
       throw err;
@@ -494,7 +564,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
     }
 
     // Optional Flow 2: Post-Run Self-Improvement Arena (off by default; clean runs exit at $0.00; recursion-guarded)
-    if (process.env.SDD_SELF_IMPROVE_DEPTH !== "1") {
+    if (!managed && process.env.SDD_SELF_IMPROVE_DEPTH !== "1") {
       try {
         const rootDir = path.resolve(options.rootDir);
         const postProj = loadProject(rootDir, options.initiativeId ? { initiativeId: options.initiativeId } : undefined);
@@ -523,6 +593,11 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
         );
       }
     }
+    // After the run log above: a candidate is frozen only when its worktree is clean
+    if (result.status === "DONE") managed?.onCheckpointCommit?.(callerRoot, "ready_for_verification", `ready for verification (${runId})`);
+    else if (result.status === "PAUSED_AT_GATE" || result.status === "PAUSED_FOR_ANSWERS") {
+      managed?.onCheckpointCommit?.(callerRoot, "paused", `waiting for a person${result.pausedGate ? ` at ${result.pausedGate.gateId}` : ""} (${runId})`);
+    }
   }
   return result;
 }
@@ -539,10 +614,10 @@ class RunStopped extends Error {
 async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunResult> {
   const rootDir = path.resolve(options.rootDir);
   const callerRootDir = path.resolve(options._callerRootDir ?? rootDir);
+  const managed = options.coordinatorManaged;
   const initiativeId = options.initiativeId;
   const loadOpts = initiativeId ? { initiativeId } : undefined;
   const initialProject = loadProject(rootDir, loadOpts);
-  applyProjectPricing(initialProject);
   const contextPath = initialProject.contextPath;
   const driverId: FactoryDriverId = options.driver?.id ?? options.driverId ?? initialProject.config.factory?.driver ?? "mock";
   const defaultDriver: WorkerDriver = options.driver ?? createDriver(driverId, options.mockHandler);
@@ -610,7 +685,32 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
   const effectiveSandbox: SandboxConfig | undefined = options.sandbox ?? initialProject.config.factory?.sandbox;
   let workingStage: Stage | undefined;
-  const wrapDriver = (raw: WorkerDriver): WorkerDriver => withinSpendLimit(withChosenModel(raw, withDecisionsKept(limitDriver(raw))));
+  const wrapDriver = (raw: WorkerDriver): WorkerDriver => {
+    const full = withinSpendLimit(withChosenModel(raw, withDecisionsKept(limitDriver(raw))));
+    if (!managed?.replayReadonly) return full;
+    return {
+      id: full.id,
+      dispatch: async (brief) => {
+        if (brief.accessMode === "readonly") {
+          // Resolve board digest ONCE before replay lookup so lookup & dispatch use the exact same enriched brief (Finding #13)
+          let readyBrief = brief;
+          if (contextBoardDigestEnabled && !readyBrief.boardDigest) {
+            const readerId = `${readyBrief.role}:${readyBrief.stage}${readyBrief.taskId ? `:${readyBrief.taskId}` : ""}`;
+            const snap = getUnreadBoardSnapshot(rootDir, boardScope, readerId, {
+              maxEntries: boardCfg?.max_digest_entries,
+              maxBytes: boardCfg?.max_digest_bytes,
+              claimTtlSeconds: boardCfg?.claim_ttl_seconds,
+            });
+            if (snap.rendered) readyBrief = { ...readyBrief, boardDigest: snap.rendered };
+          }
+          const replayed = managed.replayReadonly!(readyBrief, raw.id);
+          if (replayed) return replayed;
+          return full.dispatch(readyBrief);
+        }
+        return full.dispatch(brief);
+      },
+    };
+  };
   let planWarned = false;
   /** Every call goes through here, so none can start without asking for its money first. */
   const withinSpendLimit = (inner: WorkerDriver): WorkerDriver => ({
@@ -657,7 +757,20 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     },
   });
   const limitDriver = (unmetered: WorkerDriver): WorkerDriver => {
-    const raw = meterDriver(unmetered, spendContext);
+    const metered = meterDriver(unmetered, spendContext);
+    const decorated = managed?.decorateDriver ? managed.decorateDriver(metered) : metered;
+    const raw: WorkerDriver = managed?.decorateDriver
+      ? {
+          id: decorated.id,
+          dispatch: (brief: MeteredBrief) => {
+            const withAttempt: MeteredBrief = {
+              ...brief,
+              attemptId: brief.attemptId ?? crypto.randomUUID(),
+            };
+            return decorated.dispatch(withAttempt);
+          },
+        }
+      : decorated;
     const needSlot = typeof maxGlobalLlmWorkers === "number" && maxGlobalLlmWorkers > 0;
     const needBp = useBackpressure && (raw.id !== "mock" || Boolean(options.enableBackpressure));
     const needBriefEnrich = silenceTimeoutMs > 0 || Boolean(mcpPolicy) || contextBoardDigestEnabled || Boolean(liveTracker);
@@ -781,8 +894,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const autonomous = options.autonomous ?? Boolean(initialProject.config.factory?.autonomous);
   const rawQaMode = options.qaMode ?? initialProject.config.factory?.qa_mode ?? "direct";
   const qaMode = autonomous && rawQaMode === "human" ? "agent-then-human" : rawQaMode;
-  const maxParallel = clampFiniteInt(initialProject.config.factory?.max_parallel_workers, 3, 1, 16);
-  const useWorktrees = initialProject.config.factory?.worktree_isolation ?? true;
+  const maxParallel = managed ? 1 : clampFiniteInt(initialProject.config.factory?.max_parallel_workers, 3, 1, 16);
+  const useWorktrees = managed !== undefined || (initialProject.config.factory?.worktree_isolation ?? true);
   const maxFixCycles = clampFiniteInt(initialProject.config.factory?.max_fix_cycles, DEFAULT_MAX_FIX_CYCLES, 1, 10);
   const verifyFixCyclesLimit = clampFiniteInt(
     initialProject.config.factory?.verify_fix_cycles,
@@ -803,7 +916,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     !options.dryRun && verifyDisk && (options.runTestGate === true || (enforceGates && driverId !== "mock" && !options.driver));
   const maxSteps = clampFiniteInt(options.maxSteps, 60, 1, 200);
 
-  const runId = options._runId ?? (initiativeId ? `factory-${initiativeId}-${Date.now()}` : `factory-${Date.now()}`);
+  const runId = managed?.goalRunId ?? options._runId ?? (initiativeId ? `factory-${initiativeId}-${Date.now()}` : `factory-${Date.now()}`);
   if (!options.dryRun && driverId !== "mock" && driverId !== "in-session" && !options.driver) {
     const problems = findModelProblems(initialProject, driverId, modelRun);
     if (problems.length > 0) {
@@ -956,9 +1069,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     ...(options.vcsProvider ? { provider: options.vcsProvider } : {}),
     ...(options.vcsTransport ? { transport: options.vcsTransport } : {}),
     ...(options.baseBranch ? { base_branch: options.baseBranch } : {}),
-    ...(rungInfo?.effective === "investigate" ? { provider: "disabled" as VcsProviderId } : {}),
+    // A coordinator has the branch checked out itself, and keeps pull requests and approvals outside the tree
+    ...(managed || rungInfo?.effective === "investigate" ? { provider: "disabled" as VcsProviderId } : {}),
   };
-  const vcs: VcsAdapter = options.vcsAdapter ?? createVcsAdapter(vcsConfig);
+  const vcs: VcsAdapter = (managed ? undefined : options.vcsAdapter) ?? createVcsAdapter(vcsConfig);
   let activePr: PullRequestRecord | null = null;
   /** The project where the change will be merged, when this run works elsewhere. Git will not merge over someone's changes there. */
   const landing = rootDir !== callerRootDir && vcs.id === "local-git" ? projectOnBranch(rootDir, vcsConfig.base_branch ?? "main") : undefined;
@@ -978,7 +1092,22 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     persistContext(rootDir, p.context, contextPath);
   };
 
-  if (!options.dryRun) {
+  if (managed && !options.dryRun) {
+    if (!isGitRepoWithCommit(rootDir)) {
+      return {
+        runId,
+        status: "BLOCKED",
+        problem: { code: "environment", stage: knownStage(initialProject.context.stage.current) },
+        driver: driverId,
+        blockedReason: `A coordinator-managed run needs a git worktree with a commit, and ${path.basename(rootDir)} is none.`,
+        fixCyclesUsed: 0,
+        stepsExecuted: 0,
+        timeline: [],
+      };
+    }
+    // Nobody else works in the coordinator's worktree
+    clearHeldUserFiles(rootDir);
+  } else if (!options.dryRun) {
     const outputPaths = (initialProject.context.tasks ?? []).flatMap((t) => t.output_paths ?? []);
     const { held, partiallyStaged } = holdBackUserFiles(rootDir, outputPaths, [...(smallFix ? FIX_LOCAL_FILES : []), ...(options._localSettings ?? [])]);
     if (rungInfo?.effective !== "investigate" && partiallyStaged.length > 0) {
@@ -1126,9 +1255,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const maxTokens = tokenBudgetResolved.maxTokens;
   const budgetWarnAtPct = options.budgetWarnAtPct ?? cfgBudgets?.warn_at_pct ?? 80;
   const enforceDiffScope =
-    options.enforceDiffScope ??
-    initialProject.config.factory?.enforce_diff_scope ??
-    (driverId !== "mock" && !options.driver);
+    managed !== undefined ||
+    (options.enforceDiffScope ??
+      initialProject.config.factory?.enforce_diff_scope ??
+      (driverId !== "mock" && !options.driver));
   let budgetWarnEmitted = false;
   let budgetWrapUpSuffix = "";
 
@@ -1351,6 +1481,349 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     return usd > 0 ? ` Another round of repair and review usually costs $${usd.toFixed(2)}. To pay for it, resume the run; to change more yourself first, edit the files and then resume.` : "";
   };
 
+  /** Side by side, or one after the other where only one worker may run at a time. */
+  const bothOf = async <T>(first: () => Promise<T>, second: () => Promise<T>): Promise<[T, T]> =>
+    managed ? [await first(), await second()] : Promise.all([first(), second()]);
+
+  /** What an isolated worker is told to read. What was never committed is not in its folder: it gets the text instead. */
+  const handOver = (workDir: string, brief: Pick<WorkerBrief, "pointers" | "inlineContext">) => {
+    const missing = brief.pointers.filter((p) => !fs.existsSync(path.join(workDir, p)) && fs.existsSync(path.join(rootDir, p)));
+    return {
+      pointers: brief.pointers.filter((p) => !missing.includes(p)),
+      inlineContext: [...(brief.inlineContext ?? []), ...missing.map((p) => ({ label: p, content: fs.readFileSync(path.join(rootDir, p), "utf8") }))],
+    };
+  };
+
+  /** What the comment policy and the size limit say about an edit that is about to be merged. */
+  const policyProblems = (
+    workDir: string,
+    changed: string[],
+    { label, tasks, baseRef }: { label: string; tasks: SddTask[]; baseRef?: string },
+  ): Array<{ path: string; detail: string }> => {
+    if (changed.length === 0) return [];
+    const { comments, pr_size: size } = initialProject.config.quality_checks ?? {};
+    const problems: Array<{ path: string; detail: string }> = [];
+    if (comments?.mode && comments.mode !== "off") {
+      const report = runCommentPolicyCheck(workDir, changed, comments);
+      for (const w of report.warnings) options.onEvent?.(`[COMMENT-WARN] ${w.file}:${w.line} ${w.message}`);
+      for (const e of report.errors) problems.push({ path: e.file, detail: `Comment policy (${e.file}:${e.line}): ${e.message}` });
+    }
+    if (size && size.mode !== "off") {
+      const diff = measureGitDiffBudget(workDir, { baseRef, exclude: size.exclude, onlyPaths: baseRef ? undefined : changed });
+      const verdict = evaluatePrSizeBudget(diff, size, {
+        perTask: true,
+        taskId: label,
+        undoTier: diff.available ? classifyDiffUndoTier(diff.files.map((f) => f.path)).tier : undefined,
+        trustDemoted: evaluateTrustCalibration(rootDir, initialProject.config.factory?.trust_calibration).shouldDemote,
+        taskWaivers: tasks.flatMap((t) => (t.size_exception?.trim() ? [{ taskId: t.id, reason: t.size_exception.trim() }] : [])),
+      });
+      for (const w of verdict.warnings) options.onEvent?.(`[PR-SIZE-WARN] ${w}`);
+      for (const e of verdict.errors) problems.push({ path: tasks[0]?.output_paths?.[0] ?? label, detail: e });
+    }
+    return problems;
+  };
+
+  /** Lets the coordinator commit what is on disk, so that a crash loses at most the step it happens in. */
+  const checkpoint = () => {
+    if (options.dryRun || !managed?.onCheckpointCommit || !hasFactoryChanges(rootDir)) return;
+    managed.onCheckpointCommit(rootDir, workingStage ?? "start", timeline.at(-1)?.action ?? "start");
+  };
+
+  /** Files a repair of the whole change may touch. Without declared paths that is the project, as it was for the task. */
+  const repairPaths = (proj: LoadedProject, cited: string[]): string[] => {
+    const tasks = proj.context.tasks ?? [];
+    if (smallFix || tasks.some((t) => !t.output_paths?.length)) return [];
+    // A reviewer cites the spec as evidence. That does not allow a repair to rewrite it
+    return [...new Set([...tasks.flatMap((t) => t.output_paths ?? []), ...cited.filter((f) => !f.startsWith(".sdd/"))])];
+  };
+
+  interface ManagedEdit {
+    taskId: string;
+    /** What the coordinator is told: `implementation`, `wave_fix:<wave>`, `fix_cycle` or `verify_fix`. */
+    stage: string;
+    at: Stage;
+    /** The name in the timeline. */
+    action: string;
+    driver: WorkerDriver;
+    /** Written for the coordinator's worktree. It is moved to the edit's own. */
+    brief: WorkerBrief;
+    /** The brief's stage when a refused edit is repaired, if it is another one. */
+    repairStage?: string;
+    outputPaths: string[];
+    tasks: SddTask[];
+    /** Verified files this edit has to leave alone. */
+    frozen?: ReadonlyMap<string, string>;
+  }
+
+  /** Ends the run at an edit that was not merged. `spent`: its last call, when the timeline does not have it yet. */
+  const haltEdit = (edit: ManagedEdit, code: ProblemCode, reason: string, spent?: WorkerResult): FactoryRunResult => {
+    timeline.push({
+      timestamp: new Date().toISOString(),
+      step,
+      action: edit.action,
+      role: edit.brief.role,
+      model: edit.brief.model,
+      taskId: edit.taskId,
+      verdict: "FAIL",
+      problem: { code, stage: edit.at },
+      durationMs: spent?.durationMs ?? 0,
+      usage: spent?.usage,
+      summary: reason,
+    });
+    appendAudit(rootDir, initialProject.context.artifacts?.audit_trail_path, edit.at, `factory:managed-edit:${edit.taskId}`, `sdd-factory:${edit.stage}`, "FAIL", reason);
+    saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+    return {
+      runId,
+      status: "BLOCKED",
+      problem: { code, stage: edit.at },
+      driver: edit.driver.id,
+      blockedReason: reason,
+      reconciliation: reconciliationSummary,
+      fixCyclesUsed,
+      stepsExecuted: step,
+      totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+      timeline,
+    };
+  };
+
+  /** Asks the coordinator for one repair. Its allowance outlasts this run. Returns why there is none left. */
+  const refusedRepair = (edit: Pick<ManagedEdit, "taskId" | "stage">, reason: string): string | null => {
+    const grant = managed?.consumeRepair?.({ taskId: edit.taskId, stage: edit.stage, reason });
+    return grant && !grant.allowed ? `The goal has used up its repairs (${grant.used}/${grant.max}).` : null;
+  };
+
+  /**
+   * One code edit under a coordinator. It is made in a worktree of its own, checked and reviewed there, and only the tree
+   * that passed is merged. What a reviewer refuses goes back to the worker in the same worktree, as long as repairs are
+   * allowed. `halt` is set when the run has to end; without it, a failed `res` is the caller's to report.
+   */
+  const runManagedEdit = async (edit: ManagedEdit): Promise<{ res: WorkerResult; wt: TaskWorktree; commitSha?: string; halt?: FactoryRunResult }> => {
+    checkpoint();
+    const headProc = runCommand(["git", "rev-parse", "HEAD"], { cwd: rootDir });
+    const currentHeadSha = headProc.exitCode === 0 ? new TextDecoder().decode(headProc.stdout).trim() : "";
+    const pendingKey = currentHeadSha ? { taskId: edit.taskId, stage: edit.stage, baseSha: currentHeadSha } : null;
+    const recoveredPending = pendingKey ? managed?.loadPendingEdit?.(pendingKey) ?? null : null;
+    const canReusePending =
+      recoveredPending !== null &&
+      fs.existsSync(recoveredPending.workDir) &&
+      captureWorktreeTreeSha(recoveredPending.workDir) === recoveredPending.reviewedTreeSha;
+
+    // Reuse a durable completed-but-unmerged edit worktree after crash instead of redispatching a paid worker
+    const wt: TaskWorktree = canReusePending
+      ? (() => {
+          const topP = runCommand(["git", "rev-parse", "--show-toplevel"], { cwd: recoveredPending.workDir });
+          const treeP = runCommand(["git", "rev-parse", `${recoveredPending.baseSha}^{tree}`], { cwd: recoveredPending.workDir });
+          return {
+            taskId: edit.taskId,
+            workDir: recoveredPending.workDir,
+            worktreeRoot: topP.exitCode === 0 ? new TextDecoder().decode(topP.stdout).trim() : recoveredPending.workDir,
+            branchName: recoveredPending.branchName,
+            baseSha: recoveredPending.baseSha,
+            baseTreeSha: treeP.exitCode === 0 ? new TextDecoder().decode(treeP.stdout).trim() : recoveredPending.baseSha,
+            isolated: true as const,
+          };
+        })()
+      : { ...createTaskWorktree(rootDir, runId, `${edit.taskId}-${crypto.randomUUID().slice(0, 8)}`, true), taskId: edit.taskId };
+    if (!wt.isolated) throw new RunError("environment", `No worktree could be made for ${edit.taskId}.`);
+    const effectivePendingKey = { taskId: edit.taskId, stage: edit.stage, baseSha: wt.baseSha };
+    const issuePrefix = `PREMERGE:${edit.taskId}:`;
+    const isOpen = (iss: Record<string, unknown>) => String(iss.id).startsWith(issuePrefix) && iss.status === "open";
+    const protectedPaths = [...(managed?.extraProtectedPaths ?? []), contextPath];
+    let keep = false;
+    try {
+      if (!canReusePending) {
+        const setup = await prepareWorktree(rootDir, wt.workDir);
+        if (setup) options.onEvent?.(`[ISOLATION] ${setup}`);
+      }
+      const brief: WorkerBrief = {
+        ...edit.brief,
+        ...handOver(wt.workDir, edit.brief),
+        cwd: wt.workDir,
+        outputPaths: edit.outputPaths.length > 0 ? edit.outputPaths : undefined,
+      };
+      // Left open by a run that ended there
+      let findings = (loadProject(rootDir, loadOpts).context.issues ?? []).filter(isOpen).map((iss) => String(iss.description));
+      let refusedTree: string | undefined;
+
+      for (let repairs = 0; ; repairs++) {
+        keep = false;
+        const where = refusedTree
+          ? "A reviewer refused your change before it was merged. It is still in your folder as you left it."
+          : "A reviewer refused an earlier attempt, which is not in your folder.";
+        const res =
+          repairs === 0 && canReusePending
+            ? recoveredPending.res
+            : await edit.driver.dispatch(
+                findings.length === 0
+                  ? brief
+                  : {
+                      ...brief,
+                      stage: (refusedTree && edit.repairStage) || brief.stage,
+                      objective: `${where} ${SETTLE_COMPLETELY}\n${findings.map((f, i) => `${i + 1}. ${f}`).join("\n")}\n\nThe task was: ${brief.objective}`,
+                    },
+              );
+        if (!res.ok) return { res, wt };
+        keep = true;
+
+        const reviewedTreeSha = captureWorktreeTreeSha(wt.workDir);
+        // Persist completed edit worktree + reviewed tree BEFORE review/merge so a crash here resumes without re-paying
+        managed?.savePendingEdit?.(effectivePendingKey, {
+          workDir: wt.workDir,
+          branchName: wt.branchName,
+          baseSha: wt.baseSha,
+          reviewedTreeSha,
+          res,
+        });
+        const changes = listWorktreeChangesFromBase(wt.workDir, wt.baseSha, reviewedTreeSha);
+        const audit = auditWorktreeDiffScope(wt.workDir, edit.outputPaths, { precomputedChanges: changes, extraProtectedPaths: protectedPaths });
+        const { changedFiles } = audit;
+        // Notes in the audit trail alone are no change either
+        if (changedFiles.length === 0 || reviewedTreeSha === refusedTree) {
+          keep = false;
+          managed?.savePendingEdit?.(effectivePendingKey, null);
+          return { res, wt, halt: haltEdit(edit, "no-change", `The ${brief.role} changed no files. It said: ${res.summary}`, res) };
+        }
+        const problems = audit.ok
+          ? policyProblems(wt.workDir, changedFiles.filter((c) => c.kind !== "deleted").map((c) => c.path), { label: edit.taskId, tasks: edit.tasks, baseRef: wt.baseSha })
+          : audit.violations;
+        if (problems.length > 0) {
+          keep = false;
+          managed?.savePendingEdit?.(effectivePendingKey, null);
+          const reason = `Diff-scope/policy violation on ${edit.taskId} (blocked before merge): ${problems.map((p) => p.detail).join("; ")}`;
+          options.onEvent?.(`[SCOPE-GUARD] ${reason}`);
+          const proj = loadProject(rootDir, loadOpts);
+          proj.context.issues = [
+            ...(proj.context.issues ?? []),
+            { id: `SCOPE-${edit.taskId}`, axis: "standards", severity: "blocking", description: reason, evidence: problems.map((p) => p.path).join(", "), status: "open" },
+          ];
+          persistContext(rootDir, proj.context, contextPath);
+          return { res, wt, halt: haltEdit(edit, scopeProblem(audit.violations), reason, res) };
+        }
+
+        const frozen = changes.filter((c) => edit.frozen?.has(c.path)).map((c) => c.path);
+        let refusal: { code: ProblemCode; findings: string[] } | null = null;
+        if (frozen.length > 0) {
+          refusal = { code: "out-of-scope", findings: [`It changed files that were already verified and have nothing to do with the findings. Put them back: ${frozen.join(", ")}`] };
+        } else if (managed?.preMergeReview) {
+          options.onEvent?.(`[START] step ${step} PRE_MERGE_REVIEW(${edit.taskId}, ${edit.stage}) of ${changes.length} file(s)...`);
+          const started = performance.now();
+          const review = await managed.preMergeReview({
+            taskId: edit.taskId,
+            stage: edit.stage,
+            workDir: wt.workDir,
+            baseSha: wt.baseSha,
+            reviewedTreeSha,
+            changedFiles: changes.map((c) => c.path),
+            outputPaths: edit.outputPaths,
+            dispatchReviewer: (reviewBrief) => getDriverForRole("code_reviewer").driver.dispatch(reviewBrief),
+          });
+          // The reviewer reads files, and what is merged is the tree. A process the worker left behind can make them differ
+          const reviewed = new Set(changes.map((c) => c.path));
+          const moved = listWorktreeChangesFromBase(wt.workDir, reviewedTreeSha).filter((c) => reviewed.has(c.path));
+          if (moved.length > 0) {
+            return { res, wt, halt: haltEdit(edit, "out-of-scope", `${edit.taskId} was not merged, because files changed during its review: ${moved.map((c) => c.path).join(", ")}`, res) };
+          }
+          const blocking = review.blockingFindings ?? [];
+          if (!review.ok || blocking.length > 0) refusal = { code: "review-blocked", findings: blocking.length > 0 ? blocking : [review.summary] };
+          else {
+            timeline.push({
+              timestamp: new Date().toISOString(),
+              step,
+              action: `PRE_MERGE_REVIEW(${edit.taskId})`,
+              role: "code_reviewer",
+              model: "coordinator",
+              taskId: edit.taskId,
+              verdict: "PASS",
+              durationMs: Math.round(performance.now() - started),
+              summary: review.summary,
+            });
+          }
+        }
+
+        if (!refusal) {
+          // With nothing uncommitted here, merging does not need the stash that all worktrees share
+          checkpoint();
+          const { commitSha } = mergeTaskWorktree(rootDir, wt, { expectedTreeSha: reviewedTreeSha });
+          keep = false;
+          managed?.savePendingEdit?.(effectivePendingKey, null);
+          const proj = loadProject(rootDir, loadOpts);
+          const settled = (proj.context.issues ?? []).filter(isOpen);
+          for (const iss of settled) iss.status = "fixed";
+          if (settled.length > 0) persistContext(rootDir, proj.context, contextPath);
+          return { res, wt, commitSha };
+        }
+
+        findings = refusal.findings;
+        refusedTree = reviewedTreeSha;
+        const reason = findings.join("; ");
+        options.onEvent?.(`[PRE-MERGE] ${edit.taskId} was refused and is not merged: ${reason}`);
+        appendAudit(rootDir, initialProject.context.artifacts?.audit_trail_path, edit.at, `factory:pre-merge:${edit.taskId}`, `sdd-factory:${edit.stage}`, "FAIL", reason);
+        timeline.push({
+          timestamp: new Date().toISOString(),
+          step,
+          action: edit.action,
+          role: brief.role,
+          model: brief.model,
+          taskId: edit.taskId,
+          worktree: wt.branchName,
+          verdict: "FAIL",
+          problem: { code: refusal.code, stage: edit.at },
+          durationMs: res.durationMs,
+          usage: res.usage,
+          summary: `Refused before the merge: ${reason}`,
+        });
+        const proj = loadProject(rootDir, loadOpts);
+        for (const iss of (proj.context.issues ?? []).filter(isOpen)) iss.status = "fixed"; // Replaced by what the latest review says
+        proj.context.issues = [
+          ...(proj.context.issues ?? []),
+          ...findings.map((description, i) => ({
+            id: `${issuePrefix}${repairs + 1}.${i + 1}`,
+            axis: "standards",
+            severity: "blocking",
+            description,
+            evidence: changes.map((c) => c.path).join(", "),
+            status: "open",
+          })),
+        ];
+        persistContext(rootDir, proj.context, contextPath);
+
+        const overBudget = checkRunBudget(`the repair of ${edit.taskId}`, proj);
+        if (overBudget) return { res, wt, halt: overBudget };
+        const noneLeft =
+          repairs >= maxFixCycles || fixCyclesUsed >= maxTotalFixCycles
+            ? `This run has used up its repair rounds (${repairs} here, ${fixCyclesUsed} in all).`
+            : refusedRepair(edit, reason);
+        if (noneLeft) return { res, wt, halt: haltEdit(edit, "repair-gave-up", `${noneLeft} ${edit.taskId} is not merged. Its reviewer still found: ${reason.slice(0, 400)}`) };
+        fixCyclesUsed++;
+      }
+    } finally {
+      if (keep) options.onEvent?.(`[ISOLATION] Preserved unmerged task ${edit.taskId} in ${wt.workDir}.`);
+      else cleanupTaskWorktree(rootDir, wt);
+    }
+  };
+
+  /** A repair of merged code. Recovers an already-completed pending edit before charging a new repair (Gap B / #15). */
+  const runManagedRepair = async ({ reason, ...edit }: ManagedEdit & { reason: string }): Promise<{ halt: FactoryRunResult } | { halt?: undefined; res: WorkerResult }> => {
+    let hasReusablePending = false;
+    if (managed?.loadPendingEdit) {
+      const headProc = runCommand(["git", "rev-parse", "HEAD"], { cwd: rootDir });
+      const headSha = headProc.exitCode === 0 ? new TextDecoder().decode(headProc.stdout).trim() : "";
+      if (headSha) {
+        const saved = managed.loadPendingEdit({ taskId: edit.taskId, stage: edit.stage, baseSha: headSha });
+        hasReusablePending =
+          saved !== null &&
+          fs.existsSync(saved.workDir) &&
+          captureWorktreeTreeSha(saved.workDir) === saved.reviewedTreeSha;
+      }
+    }
+    if (!hasReusablePending) {
+      const noneLeft = refusedRepair(edit, reason);
+      if (noneLeft) return { halt: haltEdit(edit, "repair-gave-up", `${noneLeft} Still open: ${reason.slice(0, 400)}`) };
+    }
+    const { res, halt } = await runManagedEdit(edit);
+    return halt ? { halt } : { res };
+  };
+
   const enableStallDetection = options.detectStalls ?? driverId !== "mock";
   let prevStage5DefectSig: string | null = null;
   let prevStage5DiffSha: string | null = null;
@@ -1360,6 +1833,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   let prevVerifyDiffSha: string | null = null;
 
   while (step < maxSteps) {
+    checkpoint();
     // Cooperative pause checkpoint requested from Control Plane UI (`POST /api/runs/pause`)
     if (!options.dryRun && isPauseRequested(rootDir, initiativeId)) {
       clearPauseFlag(rootDir, initiativeId);
@@ -1428,9 +1902,36 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       };
     }
 
+    // Promotion comes after the coordinator has proven the outcomes: no approval, no pull request and no merge here
+    if (managed && (action.kind === "DONE" || (action.kind === "PAUSE_FOR_GATE" && action.gateId === "gate_6_promote"))) {
+      const forPerson = whyPersonMerges(project.context);
+      timeline.push({
+        timestamp: new Date().toISOString(),
+        step,
+        action: "READY_FOR_VERIFICATION",
+        role: "coordinator",
+        model: "deterministic",
+        verdict: "PASS",
+        durationMs: 0,
+        summary: `All stages are complete. Promotion is left to the coordinator.${forPerson.length > 0 ? ` A person has to approve it: ${forPerson.join("; ")}.` : ""}`,
+      });
+      if (!options.dryRun) saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+      return {
+        runId,
+        status: "DONE",
+        driver: driverId,
+        autonomyRung: rungInfo,
+        reconciliation: reconciliationSummary,
+        fixCyclesUsed,
+        stepsExecuted: step,
+        totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+        timeline,
+      };
+    }
+
     // Opt-in Skill Scout Hook: runs once per configured hook stage (post_discovery | post_requirements | pre_implementation)
     const skillScoutCfg = project.config.factory?.skill_scout;
-    const skillScoutEnabled = options.scoutSkills ?? Boolean(skillScoutCfg?.enabled);
+    const skillScoutEnabled = !managed && (options.scoutSkills ?? Boolean(skillScoutCfg?.enabled));
     if (skillScoutEnabled && !options.dryRun) {
       const targetHook: SkillScoutHookStage =
         options.skillScoutHook ?? skillScoutCfg?.hook_stage ?? "post_requirements";
@@ -2422,6 +2923,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           ...(includeTickets ? collectTicketPointers() : []),
           ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
         ],
+        ...(managed?.goalContext ? { inlineContext: [managed.goalContext] } : {}),
         objective: `${
           isTwoStepQuestionGen
             ? `Generate concise, prioritized open_questions[] (with concrete options & recommended defaults) for all mandatory pack topics in ${contextPath}#discovery.open_questions (status: open). Do NOT auto-confirm decisions — pause so human or answerer agent can answer them.`
@@ -2595,7 +3097,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             );
             const { driver: fixDriver, driverId: fixDriverId } = getDriverForRole("implementer");
             const { model: fixModel, effort: fixEffort } = roleModel(reloaded, "implementer", fixDriverId);
-            const fixRes = await fixDriver.dispatch({
+            const verifyFixBrief: WorkerBrief = {
               runId,
               role: "implementer",
               stage: "fix_cycle",
@@ -2610,7 +3112,20 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               ],
               objective: `Fix Stage 6 runtime verification / QA failure (verify cycle ${verifyFixCyclesUsed}/${verifyFixCyclesLimit}) and confirm tests pass. ${SETTLE_COMPLETELY}\n${failSummary}`,
               timeoutMs: workerTimeoutMs,
+            };
+            const verifyFixEdit = managed && await runManagedRepair({
+              taskId: "verify-fix",
+              stage: "verify_fix",
+              at: "runtime_verify",
+              action: `RUN_FIX_CYCLE(runtime_verify:${verifyFixCyclesUsed})`,
+              driver: fixDriver,
+              brief: verifyFixBrief,
+              outputPaths: repairPaths(reloaded, []),
+              tasks: reloaded.context.tasks ?? [],
+              reason: failSummary,
             });
+            if (verifyFixEdit?.halt) return verifyFixEdit.halt;
+            const fixRes = verifyFixEdit ? verifyFixEdit.res : await fixDriver.dispatch(verifyFixBrief);
             timeline.push({
               timestamp: new Date().toISOString(),
               step,
@@ -2925,24 +3440,31 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           message: `starting wave ${action.waveIndex} tasks [${batch.map((t) => t.id).join(", ")}]`,
         });
       }
-      const worktrees = batch.map((t) => createTaskWorktree(rootDir, runId, t.id, useWorktrees));
-      for (const problem of await Promise.all(worktrees.map((w) => (w.isolated ? prepareWorktree(rootDir, w.workDir) : null)))) {
-        if (problem) options.onEvent?.(`[ISOLATION] ${problem}`);
-      }
-      const sharedWaveBefore =
-        enforceDiffScope && worktrees.some((w) => !w.isolated) ? captureWorkspaceMutationSnapshot(rootDir) : null;
-
+      const worktrees: TaskWorktree[] = [];
+      const unmerged = new Set<TaskWorktree>();
       try {
-        const results = await Promise.all(
+        for (const task of managed ? [] : batch) worktrees.push(createTaskWorktree(rootDir, runId, task.id, useWorktrees));
+        // All workers start from the same checkout. A filesystem baseline lets the existing guard
+        // scan committed content for secrets, protected files and test deletions even after HEAD moves.
+        const waveBefore = enforceDiffScope && !managed ? captureWorkspaceMutationSnapshot(worktrees[0].workDir) : undefined;
+        const prepared = await Promise.allSettled(worktrees.map((w) => w.isolated ? prepareWorktree(rootDir, w.workDir) : null));
+        for (const setup of prepared) {
+          if (setup.status === "rejected") throw setup.reason;
+          if (setup.value) options.onEvent?.(`[ISOLATION] ${setup.value}`);
+        }
+
+        const settled = await Promise.allSettled(
           batch.map(async (task, idx) => {
-            const wt = worktrees[idx];
+            // Under a coordinator `runManagedEdit` makes the worktree, and moves the brief there
+            const wt = worktrees.at(idx);
+            const isolated = wt?.isolated ?? true;
             // Deliver task-scoped REQ-* spec slice cleanly to both shared and isolated worktrees:
             // - Shared checkout (!wt.isolated): pass slice file pointer + inline context
             // - Isolated worktree (wt.isolated): deliver slice inline in WorkerBrief (never dangling parent path, never untracked in wt.workDir where `git add -A` would commit it)
             const sliceInfo = prebuiltSlices.get(task.id) ?? null;
             const hasMatchedSlice = Boolean(sliceInfo && sliceInfo.slice.matchedReqIds.length > 0);
             const wantedPointers = hasMatchedSlice
-              ? wt.isolated
+              ? isolated
                 ? [contextPath]
                 : [contextPath, sliceInfo!.relativePath]
               : [
@@ -2950,15 +3472,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                   ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
                   ...(project.context.artifacts?.design_path ? [project.context.artifacts.design_path] : []),
                 ];
-            // Without a VCS provider nothing was committed: hand over the text instead of naming a file that is not there
-            const missing = wantedPointers.filter(
-              (p) => !fs.existsSync(path.join(wt.workDir, p)) && fs.existsSync(path.join(rootDir, p)),
-            );
-            const pointers = wantedPointers.filter((p) => !missing.includes(p));
-            const inlineContext = [
-              ...(hasMatchedSlice ? [{ label: `Task Spec Slice (${task.id})`, content: sliceInfo!.slice.markdown }] : []),
-              ...missing.map((p) => ({ label: p, content: fs.readFileSync(path.join(rootDir, p), "utf8") })),
-            ];
+            const { pointers, inlineContext } = handOver(wt?.workDir ?? rootDir, {
+              pointers: wantedPointers,
+              inlineContext: hasMatchedSlice ? [{ label: `Task Spec Slice (${task.id})`, content: sliceInfo!.slice.markdown }] : [],
+            });
             const commentPolicyPromptNote = buildCommentPolicyPromptNote(project.config.quality_checks?.comments);
             const prSizePromptNote = buildPrSizePromptNote(project.config.quality_checks?.pr_size);
             const brief: WorkerBrief = {
@@ -2967,7 +3484,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               stage: "implementation",
               model,
               effort,
-              cwd: wt.workDir,
+              cwd: wt?.workDir ?? rootDir,
               workerPreamblePath: preamble,
               taskId: task.id,
               outputPaths: task.output_paths,
@@ -2982,10 +3499,32 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               sharesLimitWith: batch.length - idx,
               settledFindings,
             };
+            if (!wt) {
+              const edit = await runManagedEdit({
+                taskId: task.id,
+                stage: "implementation",
+                at: "implementation",
+                action: `WAVE_${action.waveIndex}_TASK`,
+                driver: implDriver,
+                brief,
+                repairStage: `wave_fix:wave_${action.waveIndex}`,
+                outputPaths: task.output_paths ?? [],
+                tasks: [task],
+              });
+              return { task, ...edit };
+            }
             const res = await implDriver.dispatch(brief);
-            return { task, wt, res };
+            if (wt.isolated && res.ok) unmerged.add(wt);
+            return { task, wt, res, commitSha: undefined, halt: undefined };
           }),
         );
+        // Propagate dispatch errors (including budget stops) only once siblings have stopped writing.
+        const results = settled.map((result) => {
+          if (result.status === "rejected") throw result.reason;
+          return result.value;
+        });
+        const halted = results.find((r) => r.halt)?.halt;
+        if (halted) return halted;
 
         const reloaded = loadProject(rootDir, loadOpts);
         reloaded.context.stage.current = "implementation";
@@ -3036,59 +3575,40 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           };
         }
 
-        for (const { task, wt, res } of results) {
-
+        for (const { task, wt, res, commitSha } of results) {
+          // `runManagedEdit` has audited, reviewed and merged it already
+          const treeSha = wt.isolated && !managed ? captureWorktreeTreeSha(wt.workDir) : undefined;
           // IMP-011: Cross-driver mechanical diff-scope audit BEFORE merging isolated worktree into parent branch
-          if (enforceDiffScope) {
+          if (enforceDiffScope && !managed && (!wt.isolated || treeSha !== wt.baseTreeSha)) {
             const allowedForAudit = wt.isolated ? (task.output_paths ?? []) : sharedBatchAllowedPaths;
-            const scopeAudit = auditWorktreeDiffScope(wt.workDir, allowedForAudit, {
-              beforeSnapshot: wt.isolated ? undefined : (sharedWaveBefore ?? undefined),
-            });
+            const scopeAudit = auditWorktreeDiffScope(wt.workDir, allowedForAudit, { beforeSnapshot: waveBefore });
+            if (wt.isolated) {
+              // Git also sees paths outside the project, symlinks and mode changes. Only the
+              // base-to-candidate diff will merge, so discard ignored build output from the walk.
+              const changes = listWorktreeChangesFromBase(wt.workDir, wt.baseSha, treeSha);
+              const paths = new Set(changes.map((c) => c.path));
+              scopeAudit.violations = scopeAudit.violations.filter((v) => paths.has(v.path));
+              const scanned = new Set(scopeAudit.changedFiles.map((c) => c.path));
+              for (const change of changes) {
+                if (scanned.has(change.path)) continue;
+                if (change.path.startsWith("../") || (allowedForAudit.length > 0 && !matchesAllowedOutputPath(change.path, allowedForAudit))) {
+                  scopeAudit.violations.push({
+                    kind: "out_of_scope",
+                    path: change.path,
+                    detail: `Worker ${change.kind} '${change.path}' outside the task's allowed paths.`,
+                  });
+                }
+              }
+              scopeAudit.changedFiles = changes;
+              scopeAudit.ok = scopeAudit.violations.length === 0;
+            }
             const policyBlockers: Array<{ path: string; detail: string }> = [];
             if (scopeAudit.ok) {
               const changedRelPaths = scopeAudit.changedFiles.filter((c) => c.kind !== "deleted").map((c) => c.path);
-              const commentCfg = reloaded.config.quality_checks?.comments;
-              if (commentCfg && commentCfg.mode && commentCfg.mode !== "off" && changedRelPaths.length > 0) {
-                const cReport = runCommentPolicyCheck(wt.workDir, changedRelPaths, commentCfg);
-                for (const w of cReport.warnings) {
-                  options.onEvent?.(`[COMMENT-WARN] ${w.file}:${w.line} ${w.message}`);
-                }
-                for (const e of cReport.errors) {
-                  policyBlockers.push({ path: e.file, detail: `Comment policy (${e.file}:${e.line}): ${e.message}` });
-                }
-              }
-              const prSizeCfg = reloaded.config.quality_checks?.pr_size;
-              if (prSizeCfg && prSizeCfg.mode !== "off" && changedRelPaths.length > 0) {
-                const taskDiff = measureGitDiffBudget(wt.workDir, {
-                  exclude: prSizeCfg.exclude,
-                  onlyPaths: wt.isolated ? undefined : changedRelPaths,
-                });
-                const taskUndoTier = taskDiff.available
-                  ? classifyDiffUndoTier(taskDiff.files.map((f) => f.path)).tier
-                  : undefined;
-                const taskTrustDemoted = evaluateTrustCalibration(
-                  rootDir,
-                  reloaded.config.factory?.trust_calibration,
-                ).shouldDemote;
-                const taskWaivers = task.size_exception?.trim()
-                  ? [{ taskId: task.id, reason: task.size_exception.trim() }]
-                  : [];
-                const sizeEval = evaluatePrSizeBudget(taskDiff, prSizeCfg, {
-                  perTask: true,
-                  taskId: task.id,
-                  undoTier: taskUndoTier,
-                  trustDemoted: taskTrustDemoted,
-                  taskWaivers,
-                });
-                for (const w of sizeEval.warnings) {
-                  options.onEvent?.(`[PR-SIZE-WARN] ${w}`);
-                }
-                for (const e of sizeEval.errors) {
-                  policyBlockers.push({ path: task.output_paths?.[0] ?? task.id, detail: e });
-                }
-              }
+              policyBlockers.push(...policyProblems(wt.workDir, changedRelPaths, { label: task.id, tasks: [task], baseRef: wt.baseSha }));
             }
             if (!scopeAudit.ok || policyBlockers.length > 0) {
+              unmerged.delete(wt);
               const allViolations = [
                 ...scopeAudit.violations.map((v) => ({ path: v.path, detail: v.detail })),
                 ...policyBlockers,
@@ -3148,7 +3668,26 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           }
 
           // Merge isolated worktree sequentially into parent branch
-          const merged = mergeTaskWorktree(rootDir, wt);
+          const merged: ReturnType<typeof mergeTaskWorktree> = managed
+            ? { merged: true, commitSha }
+            : mergeTaskWorktree(rootDir, wt, { expectedTreeSha: treeSha });
+          unmerged.delete(wt);
+          if (merged.emptyDiff && (verifyDisk || Boolean(options.coordinatorManaged) || implDriverId !== "mock")) {
+            const problem = { code: "no-change", stage: "implementation" } as const;
+            const reason = `The implementer changed no files. It said: ${res.summary}`;
+            timeline.push({
+              timestamp: new Date().toISOString(), step, action: `WAVE_${action.waveIndex}_TASK`,
+              role: "implementer", model, taskId: task.id, worktree: wt.isolated ? wt.branchName : "shared",
+              verdict: "FAIL", problem, durationMs: res.durationMs, usage: res.usage, summary: reason,
+            });
+            persistContext(rootDir, reloaded.context, contextPath);
+            saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+            return {
+              runId, status: "BLOCKED", problem, driver: implDriverId, blockedReason: reason,
+              reconciliation: reconciliationSummary, fixCyclesUsed, stepsExecuted: step,
+              totalUsage: sumTokenUsages(timeline.map((t) => t.usage)), pullRequest: activePr ?? undefined, timeline,
+            };
+          }
           if (contextBoardEnabled) {
             const filesList = (task.output_paths ?? []).slice(0, 3).join(", ");
             const bodyText = `Wave ${action.waveIndex} ${task.id} (${task.title})${filesList ? ` [${filesList}]` : ""}: ${res.summary}`
@@ -3618,7 +4157,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             const citedFiles = extractTargetAndPreservedScope(
               reloaded,
               waveBlocking.map((b) => ({ evidence: b.evidence, description: b.description })),
-            ).targetFiles.filter((f) => !immutableGov.has(f));
+            ).targetFiles.filter((f) => !immutableGov.has(f) && !(managed && f.startsWith(".sdd/")));
             const extraCrossTaskFiles = citedFiles.filter((f) => !waveReviewedFiles.includes(f));
             const expandedOutPaths = [...new Set([...waveReviewedFiles, ...extraCrossTaskFiles])];
             if (extraCrossTaskFiles.length > 0) {
@@ -3636,8 +4175,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             }
             const waveFixBudgetHalt = checkRunBudget(`WAVE_${action.waveIndex}_FIX`, reloaded);
             if (waveFixBudgetHalt) return waveFixBudgetHalt;
-            const waveFixBefore = enforceDiffScope ? captureWorkspaceMutationSnapshot(rootDir) : null;
-            const fixRes = await implDriver.dispatch({
+            const waveFixBefore = enforceDiffScope && !managed ? captureWorkspaceMutationSnapshot(rootDir) : null;
+            const waveFixBrief: WorkerBrief = {
               runId,
               role: "implementer",
               stage: `wave_fix:${waveKey}`,
@@ -3651,7 +4190,20 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               timeoutMs: workerTimeoutMs,
               accessMode: "edit",
               rejectedApproaches: waveRejected.length > 0 ? waveRejected : undefined,
+            };
+            const waveFixEdit = managed && await runManagedRepair({
+              taskId: `wave-${action.waveIndex}-fix`,
+              stage: `wave_fix:${waveKey}`,
+              at: "implementation",
+              action: `WAVE_${action.waveIndex}_FIX(${waveFixCycles}/${maxFixCycles})`,
+              driver: implDriver,
+              brief: waveFixBrief,
+              outputPaths: liveBatchTasks.every((t) => t.output_paths?.length) ? expandedOutPaths : [],
+              tasks: liveBatchTasks,
+              reason: waveBlocking.map((b) => b.description).join("; "),
             });
+            if (waveFixEdit?.halt) return waveFixEdit.halt;
+            const fixRes = waveFixEdit ? waveFixEdit.res : await implDriver.dispatch(waveFixBrief);
             lastWaveFixSummary = fixRes.summary;
             timeline.push({
               timestamp: new Date().toISOString(),
@@ -3778,7 +4330,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         maybeRefreshGraph(`wave_${action.waveIndex}`);
       } finally {
         for (const wt of worktrees) {
-          cleanupTaskWorktree(rootDir, wt);
+          if (unmerged.has(wt)) options.onEvent?.(`[ISOLATION] Preserved unmerged task ${wt.taskId} in ${wt.workDir}.`);
+          else cleanupTaskWorktree(rootDir, wt);
         }
       }
       continue;
@@ -4059,8 +4612,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       ];
       if (!spendLimit.fits(reviewCalls)) return stopForMoney(spendLimit.explain("the final review", reviewCalls));
       const twoAxisBefore = enforceDiffScope ? captureWorkspaceMutationSnapshot(rootDir) : null;
-      const [stdRes, specRes] = await Promise.all([
-        stdDriver.dispatch({
+      const [stdRes, specRes] = await bothOf(
+        () => stdDriver.dispatch({
           runId,
           role: "reviewer_standards",
           stage: "validation",
@@ -4076,7 +4629,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           accessMode: "readonly",
           expectStructuredVerdict: true,
         }),
-        specDriver.dispatch({
+        () => specDriver.dispatch({
           runId,
           role: "reviewer_spec",
           stage: "validation",
@@ -4094,7 +4647,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           accessMode: "readonly",
           expectStructuredVerdict: true,
         }),
-      ]);
+      );
 
       const reloaded = loadProject(rootDir, loadOpts);
       const twoAxisGuard = enforceReadonlyOrVerifyGuard(
@@ -4515,7 +5068,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         scope.targetFiles.length > 0 && scope.preserveVerified.length > 0
           ? captureFileFingerprints(rootDir, scope.preserveVerified)
           : new Map<string, string>();
-      const res = await fixDriver.dispatch({
+      const fixBrief: WorkerBrief = {
         runId,
         role: "implementer",
         stage: "fix_cycle",
@@ -4524,11 +5077,25 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         cwd: rootDir,
         workerPreamblePath: preamble,
         pointers: [contextPath, ...scope.targetFiles],
-        objective: `Fix ALL ${action.blockingIssues.length} blocking review issue(s) (cycle ${action.cycle}/${maxFixCycles}) ${smallFix ? "with the smallest change that settles them" : "across EVERY matching file in src/, tests/, and scripts/ (not only the single example file cited in evidence)"}, preserve already-verified seams, run deslop, and verify all tests pass. ${SETTLE_COMPLETELY}\n${numberedIssues}${budgetWrapUpSuffix}`,
+        objective: `Fix ALL ${action.blockingIssues.length} blocking review issue(s) (cycle ${action.cycle}/${maxFixCycles}) ${smallFix ? "with the smallest change that settles them" : `across EVERY matching file ${managed ? "you may change" : "in src/, tests/, and scripts/"} (not only the single example file cited in evidence)`}, preserve already-verified seams, run deslop, and verify all tests pass. ${SETTLE_COMPLETELY}\n${numberedIssues}${budgetWrapUpSuffix}`,
         timeoutMs: workerTimeoutMs,
         preserveVerified: scope.preserveVerified.length > 0 ? scope.preserveVerified : undefined,
         rejectedApproaches: priorRejected.length > 0 ? priorRejected : undefined,
+      };
+      const fixEdit = managed && await runManagedRepair({
+        taskId: "review-fix",
+        stage: "fix_cycle",
+        at: "validation",
+        action: `FIX_CYCLE(${action.cycle}/${maxFixCycles})`,
+        driver: fixDriver,
+        brief: fixBrief,
+        outputPaths: repairPaths(project, scope.targetFiles),
+        tasks: project.context.tasks ?? [],
+        frozen: frozenBefore,
+        reason: action.blockingIssues.map((iss) => String(iss.description ?? "")).join("; "),
       });
+      if (fixEdit?.halt) return fixEdit.halt;
+      const res = fixEdit ? fixEdit.res : await fixDriver.dispatch(fixBrief);
       lastStage5FixSummary = res.summary;
 
       if (!res.ok && (res.failureKind === "environment" || res.failureKind === "timeout")) {

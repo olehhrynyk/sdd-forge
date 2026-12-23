@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { normalizeUsage } from "./usage.ts";
 import { notInstalled } from "../factory/problems.ts";
 import type { TokenUsage, WorkerBrief, WorkerDriver, WorkerResult } from "../factory/types.ts";
@@ -11,7 +12,26 @@ export interface MeterContext {
   initiative: string;
 }
 
-const REVIEWERS = new Set(["stage_reviewer", "reviewer_standards", "reviewer_spec", "adversarial_critic", "verifier", "evolve_skeptic"]);
+/** One start of a tool and what it cost, also when it failed. */
+export interface SettledAttempt {
+  attemptId: string;
+  costUsd: number;
+}
+
+/**
+ * What a brief carries from the spend limit to the meter. A retry loop between the two starts the tool several times for
+ * one reservation, and only the meter sees each of them.
+ */
+export interface MeteredBrief extends WorkerBrief {
+  effectId?: string;
+  attemptId?: string;
+  /** Asked before the tool starts. Throws when there is no money for it, otherwise says how much it may use. */
+  onAttemptStart?: () => number | undefined;
+  /** Called once for every attempt. */
+  onAttemptSettled?: (attempt: SettledAttempt) => void;
+}
+
+const REVIEWERS = new Set(["stage_reviewer", "code_reviewer", "reviewer_standards", "reviewer_spec", "adversarial_critic", "verifier", "evolve_skeptic"]);
 
 /** The loop a stage belongs to. A review and the repair it asks for name the same one. */
 export function loopOf(stage: string): string {
@@ -33,11 +53,15 @@ export function meterDriver(raw: WorkerDriver, context: MeterContext): WorkerDri
   const attempts = attemptCounters(context);
   return {
     id: raw.id,
-    async dispatch(brief) {
+    async dispatch(brief: MeteredBrief) {
+      const maxCostUsd = brief.onAttemptStart?.() ?? brief.maxCostUsd;
+      const attemptId = brief.attemptId ?? crypto.randomUUID();
       const started = performance.now();
       let latest: TokenUsage | undefined;
-      const watched: WorkerBrief = {
+      const watched: MeteredBrief = {
         ...brief,
+        attemptId,
+        ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
         onUsage: (usage) => {
           latest = usage;
           brief.onUsage?.(usage);
@@ -49,6 +73,7 @@ export function meterDriver(raw: WorkerDriver, context: MeterContext): WorkerDri
       const kind: CallKind = work === "review" && attempt > 1 ? "repeat-review" : work;
 
       const book = (usage: TokenUsage, seconds: number, outcome: SpendRow["outcome"]) => {
+        brief.onAttemptSettled?.({ attemptId, costUsd: usage.costUsd });
         if (!isPaidDriver(raw.id) || (usage.totalTokens === 0 && usage.costUsd === 0)) return;
         recordCall(rootDir, {
           ...columns,
@@ -65,6 +90,8 @@ export function meterDriver(raw: WorkerDriver, context: MeterContext): WorkerDri
           ...usageColumns(usage),
           seconds: Math.round(seconds),
           outcome,
+          ...(brief.effectId ? { effectId: brief.effectId } : {}),
+          attemptId,
         });
       };
 
@@ -74,12 +101,14 @@ export function meterDriver(raw: WorkerDriver, context: MeterContext): WorkerDri
       } catch (err) {
         const seconds = (performance.now() - started) / 1000;
         // Without its program no agent has worked
-        if (!notInstalled(err, brief)) book(latest ?? guessUsage(rootDir, raw.id, brief.model, seconds), seconds, "error");
+        const usage = latest ?? (isPaidDriver(raw.id) && !notInstalled(err, brief) ? guessUsage(rootDir, raw.id, brief.model, seconds) : undefined);
+        if (usage) book(usage, seconds, "error");
         throw err;
       }
       if (result.plan) keepPlan(rootDir, result.plan);
       const seconds = result.durationMs / 1000;
-      const usage = isPaidDriver(raw.id) && result.usage?.basis === "guessed" ? guessUsage(rootDir, raw.id, brief.model, seconds, result.usage) : result.usage;
+      const reported = result.usage ?? latest;
+      const usage = isPaidDriver(raw.id) && reported?.basis === "guessed" ? guessUsage(rootDir, raw.id, brief.model, seconds, reported) : reported;
       if (usage) book(usage, seconds, result.ok ? "pass" : result.failureKind === "defect" ? "fail" : "error");
       return { ...result, usage };
     },

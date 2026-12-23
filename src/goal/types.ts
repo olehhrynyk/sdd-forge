@@ -1,0 +1,238 @@
+import type { ProblemCode } from "../factory/problems.ts";
+
+export type GoalStatus =
+  | "PREFLIGHT"
+  | "PLANNING"
+  | "PLAN_GATE"
+  | "EXECUTING"
+  | "INTEGRATING"
+  | "READY_FOR_VERIFICATION"
+  | "VERIFYING"
+  | "VERIFIED"
+  | "HANDED_OFF"
+  | "PR_OPEN"
+  | "MERGED"
+  | "POST_MERGE_VERIFYING"
+  | "DELIVERED"
+  | "REPAIR_PENDING"
+  | "INCONCLUSIVE"
+  | "PAUSED"
+  | "WAITING_FOR_HUMAN"
+  | "PAUSED_VENDOR_LIMIT"
+  | "BUDGET_EXCEEDED"
+  | "ENVIRONMENT_FAILURE"
+  | "UNKNOWN_EFFECT"
+  | "FAILED"
+  | "CANCELLED";
+
+export type VerificationKind =
+  | "command"
+  | "test"
+  | "qa_browser"
+  | "data_reconcile"
+  | "metric"
+  | "human_signoff";
+
+export type CrossVendorPolicy = "enforce" | "prefer" | "off";
+
+export interface OutcomeMetricConstraint {
+  metric: string;
+  operator: "<" | "<=" | ">" | ">=" | "==";
+  threshold: number;
+  unit?: string;
+  population?: string;
+}
+
+export interface GoalOutcomeIntent {
+  id: string;
+  description: string;
+  verification_kind: VerificationKind;
+  assertions?: string[];
+  metric?: OutcomeMetricConstraint;
+  fixture_constraints?: string[];
+  min_tests_executed?: number;
+  /** Defaults to true for deterministic repo checks; set false for live mutable external systems. */
+  cacheable_by_tree?: boolean;
+}
+
+export interface GoalRoleModelOverride {
+  driver?: string;
+  model?: string;
+  effort?: string;
+}
+
+export interface GoalPolicyConfig {
+  cross_vendor_review?: CrossVendorPolicy;
+  allow_same_vendor_review?: boolean;
+  max_task_repairs?: number;
+  max_base_refreshes?: number;
+  max_cost_usd?: number;
+  max_wall_minutes?: number;
+}
+
+export interface GoalSpec {
+  schema_version: 1;
+  id: string;
+  title: string;
+  goal: string;
+  expected_outcomes: GoalOutcomeIntent[];
+  inputs?: string[];
+  policy?: GoalPolicyConfig;
+  role_models?: Record<string, GoalRoleModelOverride>;
+  base_branch?: string;
+}
+
+export type StructuredReporterKind = "bun-junit" | "junit-xml" | "json-summary" | "none";
+
+export interface PinnedCheckerBlob {
+  /** Repo-relative path to restore into the detached verification worktree. */
+  path: string;
+  /** Git blob SHA pinned at plan approval (`git hash-object`). */
+  blob_sha: string;
+}
+
+export interface VerificationBinding {
+  outcome_id: string;
+  verification_kind: VerificationKind;
+  /** Command argv array (executed directly without shell piping so exit codes are never masked). */
+  argv?: string[];
+  /** Exact test IDs or test file paths that must execute and pass. */
+  test_ids?: string[];
+  /** Structured reporter kind and relative output file path (avoids stdout tail truncation). */
+  reporter?: {
+    kind: StructuredReporterKind;
+    output_path: string;
+  };
+  /** Checker files and test configs restored from pinned git blobs before running. */
+  pinned_checkers?: PinnedCheckerBlob[];
+  /** Explicit non-secret env variable names allowed into verification (or fixed key=value pairs). */
+  allow_env?: string[];
+  env_values?: Record<string, string>;
+  /** Inherited mechanical constraints from GoalOutcomeIntent (must not weaken user intent). */
+  assertions?: string[];
+  fixture_constraints?: string[];
+  min_tests_executed?: number;
+  metric?: OutcomeMetricConstraint;
+  cacheable_by_tree?: boolean;
+  /** True only if human explicitly approved this binding (required when semantic translation is non-mechanical). */
+  human_approved?: boolean;
+  approved_by?: string;
+  approved_at?: string;
+}
+
+export interface VerificationPlan {
+  schema_version: 1;
+  goal_id: string;
+  spec_sha: string;
+  bindings: VerificationBinding[];
+}
+
+export interface LoadedGoalBundle {
+  goalDir: string;
+  specPath: string;
+  verificationPlanPath: string;
+  spec: GoalSpec;
+  specSha: string;
+  verificationPlan: VerificationPlan | null;
+  verificationPlanSha: string | null;
+}
+
+export type EffectClass = "queryable" | "paid_llm";
+export type EffectStatus = "pending" | "completed" | "abandoned" | "failed" | "unknown";
+
+export interface EffectRecord {
+  effectId: string;
+  runId: string;
+  planRevision: number;
+  groupId: string;
+  stepId: string;
+  attempt: number;
+  inputDigest: string;
+  effectClass: EffectClass;
+  status: EffectStatus;
+  pid: number | null;
+  processStartTime: string | null;
+  reservedUsd: number;
+  settledUsd: number;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PendingEditRecord {
+  runId: string;
+  planRevision: number;
+  taskId: string;
+  stage: string;
+  baseSha: string;
+  workDir: string;
+  branchName: string;
+  reviewedTreeSha: string;
+  resultJson: string;
+  updatedAt: string;
+}
+
+export interface GoalRunRecord {
+  goalId: string;
+  runId: string;
+  specSha: string;
+  verificationPlanSha: string | null;
+  planRevision: number;
+  baseBranch: string;
+  baseSha: string;
+  candidateSha: string | null;
+  candidateTreeSha: string | null;
+  verifiedBaseSha: string | null;
+  initiativeId: string;
+  worktreeDir: string | null;
+  branchName: string | null;
+  status: GoalStatus;
+  repairsUsed: number;
+  baseRefreshesUsed: number;
+  spentUsd: number;
+  limitUsd: number | null;
+  problemCode: ProblemCode | null;
+  problemDetail: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OutcomeProofRecord {
+  proofKey: string;
+  outcomeId: string;
+  candidateSha: string;
+  treeSha: string;
+  checkerBlobsSha: string;
+  verificationPlanSha: string;
+  allowlistedEnvDigest: string;
+  verdict: "PASS" | "FAIL" | "INCONCLUSIVE";
+  testsExecuted: number;
+  testsPassed: number;
+  testsFailed: number;
+  testsSkipped: number;
+  metricValue: number | null;
+  reusedFromCache: boolean;
+  summary: string;
+  details: Record<string, unknown>;
+  verifiedAt: string;
+}
+
+export interface GoalApprovalRecord {
+  id: number;
+  goalId: string;
+  runId: string;
+  gateId: string;
+  actor: string;
+  candidateSha: string;
+  planRevision: number;
+  specSha: string;
+  verificationPlanSha: string | null;
+  notes: string | null;
+  approvedAt: string;
+}
+
+export interface OwnerLockHandle {
+  ownerId: string;
+  lockPath: string;
+  release: () => void;
+}

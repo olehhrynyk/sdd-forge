@@ -46,6 +46,14 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
     toggle: ["all", "replace-existing"],
   },
   observe: { value: ["path"], toggle: [] },
+  goal: {
+    value: [
+      "id", "root", "title", "goal", "base", "driver", "implementer-driver", "reviewer-driver",
+      "verifier-driver", "model", "effort", "preset", "max-cost", "max-cost-usd", "gate", "actor", "note",
+      "command", "pin", "reporter-kind", "reporter-out", "test-ids",
+    ],
+    toggle: ["json", "allow-same-vendor-review", "no-proof-cache"],
+  },
   // `mapping`, `out` and `cut-off` are those of `reconcile compare`. src/reconcile/command.ts reads them.
   reconcile: { value: ["contract", "db", "initiative", "root", "mapping", "out", "cut-off"], toggle: ["schemas", "json", "no-audit"] },
   // Those of `odps compare`. src/data-product/command.ts reads them.
@@ -54,19 +62,19 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
 
 /** Every flag read by `src/cli.ts` (kept complete by tests/cli-flags.test.ts). */
 export const ALL_FLAGS = new Set<string>([
-  "ablate", "actor", "all", "all-pending", "all-skills", "allow-actions", "allow-guardrail-edit", "allow-unknown",
+  "ablate", "actor", "all", "all-pending", "all-skills", "allow-actions", "allow-guardrail-edit", "allow-same-vendor-review", "allow-unknown",
   "answerer-driver", "answers-json", "apply", "approve", "auto-approve", "autonomous", "base", "cache-dir",
-  "catalog", "check", "context-graph", "continue", "contract", "control", "critique", "dag", "dag-out", "days", "db", "domain", "done",
+  "catalog", "check", "command", "context-graph", "continue", "contract", "control", "critique", "dag", "dag-out", "days", "db", "domain", "done",
   "driver", "dry-run", "effort", "emit-constraints", "emit-plan", "engine", "export", "factory", "factory-runner", "file",
-  "fixtures", "force", "from", "goal", "hook", "id", "if-changed", "implementer-driver", "incidents",
+  "fixtures", "force", "from", "gate", "goal", "hook", "id", "if-changed", "implementer-driver", "incidents",
   "init-template", "initiative", "initiatives", "install-hook", "json", "judge-driver", "live", "max-concurrent",
   "max-cost", "max-cost-usd", "max-proposals", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
-  "name", "no-audit", "no-cache", "no-run", "no-sessions", "note", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pinned",
+  "name", "no-audit", "no-cache", "no-proof-cache", "no-run", "no-sessions", "note", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pin", "pinned",
   "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "quiet", "reason", "refresh",
-  "replace-existing", "requirements", "review-phases", "reviewer-driver", "root", "rung", "runtimes", "sandbox",
+  "replace-existing", "reporter-kind", "reporter-out", "requirements", "review-phases", "reviewer-driver", "root", "rung", "runtimes", "sandbox",
   "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "self-improve", "silence-timeout", "sizes",
   "skeptic-driver", "skill-scout", "skip-disk", "skip-gatekeepers", "source", "sources", "spec-engine",
-  "spec-engines", "stage", "staged", "status", "stdin", "strict", "tags", "target", "task", "text", "timeout",
+  "spec-engines", "stage", "staged", "status", "stdin", "strict", "tags", "target", "task", "test-ids", "text", "timeout",
   "title", "ts", "type", "undo-tier", "update-baseline", "upgrade", "url", "use", "vcs", "vcs-transport",
   "verifier-driver", "web", "yes",
 ]);

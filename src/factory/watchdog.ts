@@ -306,6 +306,7 @@ export async function runWatchedSubprocess(
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
+    ...(process.platform !== "win32" ? { detached: true } : {}),
   });
   if (typeof proc.pid === "number") {
     try {

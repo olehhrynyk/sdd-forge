@@ -30,6 +30,32 @@ export const FACTORY_ROLES = [
   "verifier",
 ] as const;
 
+/** Goal-Driven Development roles (kept separate from FACTORY_ROLES so ordinary factory configs & compiled tables stay untouched). */
+export const GOAL_ROLES = [
+  "architect",
+  "poc_worker",
+  "observer",
+  "worker",
+  "code_reviewer",
+  "tester",
+  "specialist",
+  "conflict_resolver",
+] as const;
+
+export type GoalRole = (typeof GOAL_ROLES)[number];
+
+export type ModelVendorId =
+  | "anthropic"
+  | "openai"
+  | "google"
+  | "meta"
+  | "deepseek"
+  | "qwen"
+  | "mistral"
+  | "xai"
+  | "mock"
+  | "unknown";
+
 /** Instead of a model: the tool uses the one from its own settings on this machine. */
 export const TOOL_DEFAULT = "tool-default";
 /** Instead of an effort: the tool's own setting. */
@@ -81,7 +107,8 @@ export interface ResolvedModel {
   effortFrom: string;
 }
 
-const isRole = (name: string) => (FACTORY_ROLES as readonly string[]).includes(name);
+const isRole = (name: string) =>
+  (FACTORY_ROLES as readonly string[]).includes(name) || (GOAL_ROLES as readonly string[]).includes(name);
 
 /** `--model opus`, `--model codex-cli=latest:sol`, `--model implementer=opus,reviewer_spec=gpt-6.2-sol`, or combined. Same for `--effort`. */
 export function parseRoleFlag(flagName: "--model" | "--effort", raw: string): RoleFlag {
@@ -131,6 +158,104 @@ const DRIVER_FALLBACK_MODEL: Partial<Record<FactoryDriverId, Record<string, stri
 const CLAUDE_FAMILIES = ["opus", "sonnet", "haiku", "fable"];
 const OPENAI_FAMILIES = ["astra", "sol", "terra", "luna"];
 const GEMINI_FAMILIES = ["neon", "carbon", "helium", "hydrogen"];
+
+/**
+ * Resolves the canonical underlying model vendor AFTER aliases, `latest:`, presets, and env overrides.
+ * Treats `tool-default`, unknown gateways, and unverified mappings honestly as `"unknown"`.
+ */
+export function resolveModelVendor(driverId: FactoryDriverId | undefined, resolvedModel: string): ModelVendorId {
+  if (driverId === "mock") return "mock";
+  const raw = resolvedModel.trim().toLowerCase();
+  if (!raw || raw === TOOL_DEFAULT || raw === "default" || raw === "balanced" || raw === "reasoning" || raw === "fast") {
+    return "unknown";
+  }
+  const name = raw.replace(LATEST, "");
+  const startsWith = (families: string[]) => families.some((f) => new RegExp(`(^|[/:-])${f}(\\b|[-_0-9])`).test(name));
+  if (name.includes("claude") || name.includes("anthropic") || startsWith(CLAUDE_FAMILIES)) return "anthropic";
+  if (/(^|\/)(gpt-|o\d(\b|-)|codex|openai)/.test(name) || startsWith(OPENAI_FAMILIES)) return "openai";
+  if (name.includes("gemini") || name.includes("google") || startsWith(GEMINI_FAMILIES)) return "google";
+  if (/(^|\/)(llama|meta-llama)/.test(name)) return "meta";
+  if (name.includes("deepseek")) return "deepseek";
+  if (name.includes("qwen")) return "qwen";
+  if (/(^|\/)(mistral|mixtral|codestral|devstral)/.test(name)) return "mistral";
+  if (/(^|\/)(grok|xai)/.test(name)) return "xai";
+  return "unknown";
+}
+
+export interface CrossVendorCheckResult {
+  ok: boolean;
+  policy: "enforce" | "prefer" | "off";
+  workerVendor: ModelVendorId;
+  reviewerVendor: ModelVendorId;
+  degraded: boolean;
+  reason?: string;
+}
+
+/**
+ * Enforces cross-vendor independence between a worker and its code reviewer (E11).
+ * Defaults to `"enforce"`; `"unknown"` vendor fails under `"enforce"`.
+ */
+export function checkCrossVendorReview(opts: {
+  workerDriver: FactoryDriverId;
+  workerModel: string;
+  reviewerDriver: FactoryDriverId;
+  reviewerModel: string;
+  policy?: "enforce" | "prefer" | "off";
+  allowSameVendorReview?: boolean;
+}): CrossVendorCheckResult {
+  const policy = opts.policy ?? "enforce";
+  const workerVendor = resolveModelVendor(opts.workerDriver, opts.workerModel);
+  const reviewerVendor = resolveModelVendor(opts.reviewerDriver, opts.reviewerModel);
+
+  if (policy === "off" || opts.allowSameVendorReview) {
+    return {
+      ok: true,
+      policy,
+      workerVendor,
+      reviewerVendor,
+      degraded: workerVendor === reviewerVendor || workerVendor === "unknown" || reviewerVendor === "unknown",
+      ...(opts.allowSameVendorReview ? { reason: "Explicitly allowed via --allow-same-vendor-review." } : {}),
+    };
+  }
+
+  if (workerVendor === "mock" && reviewerVendor === "mock") {
+    return { ok: true, policy, workerVendor, reviewerVendor, degraded: false };
+  }
+
+  const mixedMockLive = (workerVendor === "mock") !== (reviewerVendor === "mock");
+  const sameOrUnknown =
+    mixedMockLive || workerVendor === "unknown" || reviewerVendor === "unknown" || workerVendor === reviewerVendor;
+
+  if (!sameOrUnknown) {
+    return { ok: true, policy, workerVendor, reviewerVendor, degraded: false };
+  }
+
+  const detail = mixedMockLive
+    ? `Mixed live/mock review is not valid cross-vendor independence: worker=${opts.workerDriver}/${opts.workerModel} (${workerVendor}), reviewer=${opts.reviewerDriver}/${opts.reviewerModel} (${reviewerVendor}).`
+    : workerVendor === "unknown" || reviewerVendor === "unknown"
+      ? `Cannot verify cross-vendor review: worker=${opts.workerDriver}/${opts.workerModel} (${workerVendor}), reviewer=${opts.reviewerDriver}/${opts.reviewerModel} (${reviewerVendor}).`
+      : `Worker and code_reviewer resolve to the same vendor '${workerVendor}' (${opts.workerDriver}/${opts.workerModel} vs ${opts.reviewerDriver}/${opts.reviewerModel}).`;
+
+  if (policy === "enforce") {
+    return {
+      ok: false,
+      policy,
+      workerVendor,
+      reviewerVendor,
+      degraded: true,
+      reason: `${detail} Configure a different vendor for code_reviewer or pass --allow-same-vendor-review.`,
+    };
+  }
+
+  return {
+    ok: true,
+    policy,
+    workerVendor,
+    reviewerVendor,
+    degraded: true,
+    reason: `${detail} Proceeding in degraded single-vendor review mode (policy=prefer).`,
+  };
+}
 
 /**
  * False only when the model plainly belongs to another vendor's CLI, so that one model for "every role" does not

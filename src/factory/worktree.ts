@@ -14,17 +14,24 @@ import {
 } from "./concurrency.ts";
 import { runToolCapability } from "../tools-runner.ts";
 import { RunError } from "./problems.ts";
+import type { DiffFileChange } from "./scope-guard.ts";
 import { listUncommittedFactoryFiles, stashFactoryChanges, unstageHeldFiles } from "./user-changes.ts";
 
-export interface TaskWorktree {
+export type TaskWorktree = {
   taskId: string;
-  isolated: boolean;
   /** Project working directory inside the worktree (equals worktreeRoot for standalone repos, or worktreeRoot/<relSubdir> in monorepos). */
   workDir: string;
-  /** Root directory passed to `git worktree add/remove`. */
-  worktreeRoot?: string;
-  branchName?: string;
-}
+} & (
+  | { isolated: false; worktreeRoot?: never; branchName?: never; baseSha?: never; baseTreeSha?: never }
+  | {
+      isolated: true;
+      worktreeRoot: string;
+      branchName: string;
+      /** The checkout point stays fixed even if the worker commits or other tasks merge first. */
+      baseSha: string;
+      baseTreeSha: string;
+    }
+);
 
 export interface InitiativeWorktree {
   initiativeId: string;
@@ -69,13 +76,19 @@ function bringUncommitted(rootDir: string, workDir: string, paths: string[], bra
 
 const isDirty = (rootDir: string, file: string): boolean => runGit(["status", "--porcelain", "--", file], rootDir).stdout !== "";
 
-function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
-  const proc = runCommand(["git", ...args], { cwd });
+function runGit(args: string[], cwd: string, env?: NodeJS.ProcessEnv): { ok: boolean; stdout: string; stderr: string } {
+  const proc = runCommand(["git", ...args], { cwd, env });
   return {
     ok: proc.exitCode === 0,
     stdout: new TextDecoder().decode(proc.stdout).trim(),
     stderr: new TextDecoder().decode(proc.stderr).trim(),
   };
+}
+
+function checkedGit(args: string[], cwd: string, env?: NodeJS.ProcessEnv): string {
+  const result = runGit(args, cwd, env);
+  if (!result.ok) throw new RunError("environment", `git ${args.join(" ")} failed in ${cwd}: ${result.stderr}`);
+  return result.stdout;
 }
 
 export function slugifyBranchPart(raw: string): string {
@@ -168,72 +181,95 @@ export function createTaskWorktree(
 
   const slug = `${runId}-${taskId}`.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
   const branchName = `sdd-factory/${slug}`;
-  const worktreeRoot = fs.mkdtempSync(path.join(os.tmpdir(), `sdd-wt-${slug}-`));
+  const baseSha = checkedGit(["rev-parse", "--verify", "HEAD"], rootDir);
+  const baseTreeSha = checkedGit(["rev-parse", `${baseSha}^{tree}`], rootDir);
+  const worktreeRoot = fs.mkdtempSync(path.join(resolveWorktreesDir(), `sdd-wt-${slug}-`));
   const gitLock = path.join(resolveRepoStateDir(rootDir), "locks", "git-worktree.lock");
 
-  const add = withFileLockSync(
-    gitLock,
-    () => runGit(["worktree", "add", "-b", branchName, worktreeRoot, "HEAD"], rootDir),
-    { owner: `task-wt:${taskId}` },
-  );
-  if (!add.ok) {
+  try {
+    withFileLockSync(
+      gitLock,
+      () => checkedGit(["worktree", "add", "-b", branchName, worktreeRoot, baseSha], rootDir),
+      { owner: `task-wt:${taskId}` },
+    );
+  } catch (err) {
     fs.rmSync(worktreeRoot, { recursive: true, force: true });
-    throw new RunError("environment", `Failed to create git worktree for ${taskId}: ${add.stderr}`);
-  }
-
-  // If rootDir is a subdirectory inside a monorepo, resolve the matching subdirectory inside the worktree
-  const topRes = runGit(["rev-parse", "--show-toplevel"], rootDir);
-  let workDir = worktreeRoot;
-  if (topRes.ok && topRes.stdout) {
-    const rel = path.relative(fs.realpathSync(topRes.stdout), fs.realpathSync(rootDir));
-    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-      const candidate = path.join(worktreeRoot, rel);
-      fs.mkdirSync(candidate, { recursive: true });
-      workDir = candidate;
-    }
+    throw err;
   }
 
   return {
     taskId,
     isolated: true,
-    workDir,
+    workDir: resolveWorkDirInWorktree(rootDir, worktreeRoot),
     worktreeRoot,
     branchName,
+    baseSha,
+    baseTreeSha,
   };
 }
 
-/**
- * Commits any changes made by a task worker inside its isolated worktree and merges
- * the task branch back into the parent checkout cleanly.
- */
-export function mergeTaskWorktree(rootDir: string, wt: TaskWorktree): { merged: boolean; commitSha?: string } {
-  if (!wt.isolated || !wt.branchName) {
-    return { merged: false };
+/** Freeze the entire checkout without staging anything in the worker's own index. */
+export function captureWorktreeTreeSha(workDir: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-index-"));
+  try {
+    const env = { ...process.env, GIT_INDEX_FILE: path.join(dir, "index") };
+    checkedGit(["read-tree", "HEAD"], workDir, env);
+    checkedGit(["add", "-A"], workDir, env);
+    return checkedGit(["write-tree"], workDir, env);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
+}
 
-  const status = runGit(["status", "--porcelain"], wt.workDir);
-  if (!status.stdout) {
-    return { merged: false };
+/** Keep both sides of renames and paths outside a monorepo project visible to the scope guard. */
+export function listWorktreeChangesFromBase(
+  workDir: string,
+  baseSha: string,
+  treeSha = captureWorktreeTreeSha(workDir),
+): DiffFileChange[] {
+  const top = checkedGit(["rev-parse", "--show-toplevel"], workDir);
+  const project = fs.realpathSync(workDir);
+  const fields = checkedGit(
+    ["diff-tree", "-r", "--no-commit-id", "--name-status", "--no-renames", "-z", baseSha, treeSha, "--"],
+    top,
+  ).split("\0");
+  const changes: DiffFileChange[] = [];
+  for (let i = 0; i < fields.length - 1; i += 2) {
+    changes.push({
+      path: path.relative(project, path.join(top, fields[i + 1])).replaceAll(path.sep, "/"),
+      kind: fields[i] === "A" ? "added" : fields[i] === "D" ? "deleted" : "modified",
+    });
   }
+  return changes;
+}
 
-  const add = runGit(["add", "-A"], wt.workDir);
-  if (!add.ok) throw new RunError("environment", `git add failed in worktree ${wt.taskId}: ${add.stderr}`);
+/** Integrate exactly the tree that passed the audit, regardless of the worker's commit history. */
+export function mergeTaskWorktree(
+  rootDir: string,
+  wt: TaskWorktree,
+  opts?: { expectedTreeSha?: string },
+): { merged: boolean; commitSha?: string; emptyDiff?: boolean } {
+  if (!wt.isolated) return { merged: false };
 
-  const commit = runGit(
+  const treeSha = opts?.expectedTreeSha ?? captureWorktreeTreeSha(wt.workDir);
+  if (treeSha === wt.baseTreeSha) return { merged: false, emptyDiff: true };
+
+  const sha = checkedGit(
     [
       "-c",
       "user.name=SDD Factory Worker",
       "-c",
       "user.email=sdd-factory@local",
-      "commit",
+      "commit-tree",
+      treeSha,
+      "-p",
+      wt.baseSha,
       "-m",
       `sdd-factory(${wt.taskId}): implement vertical slice`,
     ],
     wt.workDir,
   );
-  if (!commit.ok) throw new RunError("environment", `git commit failed in worktree ${wt.taskId}: ${commit.stderr}`);
-
-  const sha = runGit(["rev-parse", "--short", "HEAD"], wt.workDir).stdout;
+  checkedGit(["update-ref", `refs/heads/${wt.branchName}`, sha], wt.workDir);
 
   // Stash any dirty orchestrator metadata (e.g., .sdd/audit/*.tsv or .sdd/context.yaml) on parent before merging
   // (never the person's own uncommitted files: a conflicting restore below ends in `stash drop`)
@@ -250,7 +286,7 @@ export function mergeTaskWorktree(rootDir: string, wt: TaskWorktree): { merged: 
       "merge",
       "--no-ff",
       "--no-edit",
-      wt.branchName,
+      sha,
     ],
     rootDir,
   );
@@ -296,7 +332,7 @@ export function mergeTaskWorktree(rootDir: string, wt: TaskWorktree): { merged: 
  */
 export function cleanupTaskWorktree(rootDir: string, wt: TaskWorktree): void {
   if (!wt.isolated) return;
-  const targetRoot = wt.worktreeRoot ?? wt.workDir;
+  const targetRoot = wt.worktreeRoot;
   const gitLock = path.join(resolveRepoStateDir(rootDir), "locks", "git-worktree.lock");
   withFileLockSync(
     gitLock,
@@ -305,9 +341,7 @@ export function cleanupTaskWorktree(rootDir: string, wt: TaskWorktree): void {
       if (fs.existsSync(targetRoot)) {
         fs.rmSync(targetRoot, { recursive: true, force: true });
       }
-      if (wt.branchName) {
-        runGit(["branch", "-D", wt.branchName], rootDir);
-      }
+      runGit(["branch", "-D", wt.branchName], rootDir);
     },
     { owner: `task-wt-cleanup:${wt.taskId}` },
   );

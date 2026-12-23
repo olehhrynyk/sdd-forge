@@ -143,6 +143,10 @@ describe("In a real run", () => {
 
   test("a reviewer that writes: the stage is the review, although the state still says implementation", async () => {
     const { result, codes } = await runWith((b) => {
+      if (b.role === "implementer") {
+        fs.mkdirSync(path.join(b.cwd, "src"), { recursive: true });
+        fs.writeFileSync(path.join(b.cwd, "src/mart.ts"), "export {};\n");
+      }
       if (b.role === "reviewer_spec") fs.writeFileSync(path.join(b.cwd, "added-by-reviewer.ts"), "export {};\n");
       return {};
     }, { guard: true });

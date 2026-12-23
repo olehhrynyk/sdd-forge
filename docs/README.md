@@ -48,6 +48,7 @@ SDD Forge documentation is organized into two tracks:
 | Document | What It Covers |
 |---|---|
 | **[cost-estimation-and-control.md](design/cost-estimation-and-control.md)** | Why cost estimates were 35 times too low, and why they are now simulated from measured calls |
+| **[goal-driven-development.md](design/goal-driven-development.md)** | Goal & Outcome-Driven Development RFC (v4.1): prerequisite Factory fixes, completion invariants, independent proofs, Tree-SHA proof reuse, and phased rollout |
 
 ---
 
