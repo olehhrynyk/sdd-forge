@@ -383,6 +383,7 @@ describe("Phase 1 & 2: Worker Env Allowlist, CAS Gates & Interactive Control Pla
 
     // Inspector endpoints return structured JSON (including when explicit primary non-sharded initiativeId is passed!)
     const snap = buildFactoryUiSnapshot(dir);
+    expect(snap.qaReports).toMatchObject([{ verifiedCount: 1, blockingCount: 1, flakyCount: 0 }]);
     const primaryItem = snap.inbox[0]!;
     const primaryQs = new URLSearchParams({
       project: primaryItem.projectId,

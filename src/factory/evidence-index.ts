@@ -182,7 +182,7 @@ function scanProjectEvidence(
       generatedAt: parsed.generatedAt,
       environment: parsed.environment,
       verifiedCount: parsed.summary.verified,
-      blockingCount: parsed.summary.blocking,
+      blockingCount: parsed.summary.blockingCount,
       flakyCount: parsed.summary.flaky,
       disclaimer: parsed.evidencePolicy?.disclaimer,
       findings: mappedFindings,
