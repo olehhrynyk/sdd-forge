@@ -322,12 +322,21 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
         : null;
 
       let settledByMeter = false;
+      let admittedByLimit = metered.onAttemptStart === undefined;
       let meteredCostUsd = 0;
+      const origOnAttemptStart = metered.onAttemptStart;
       const origOnAttemptSettled = metered.onAttemptSettled;
       const wrappedBrief: MeteredBrief = {
         ...metered,
         effectId: metered.effectId ?? attemptId,
         attemptId,
+        onAttemptStart: origOnAttemptStart
+          ? () => {
+              const limit = origOnAttemptStart();
+              admittedByLimit = true;
+              return limit;
+            }
+          : undefined,
         onSpawn: (pid: number) => {
           opts.store.attachEffectPid(attemptId, pid);
           brief.onSpawn?.(pid);
@@ -349,7 +358,8 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
         });
         return result;
       } catch (err) {
-        const curUsd = settledByMeter ? meteredCostUsd : reservedUsd;
+        // If onAttemptStart refused admission before dispatch started, settle at $0.00 instead of charging the reservation (Finding #12)
+        const curUsd = settledByMeter ? meteredCostUsd : admittedByLimit ? reservedUsd : 0;
         opts.store.settleEffect(attemptId, "failed", curUsd, {
           error: err instanceof Error ? err.message : String(err),
         });

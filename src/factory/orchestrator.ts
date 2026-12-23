@@ -687,8 +687,20 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       id: full.id,
       dispatch: async (brief) => {
         if (brief.accessMode === "readonly") {
-          const replayed = managed.replayReadonly!(brief, raw.id);
+          // Resolve board digest ONCE before replay lookup so lookup & dispatch use the exact same enriched brief (Finding #13)
+          let readyBrief = brief;
+          if (contextBoardDigestEnabled && !readyBrief.boardDigest) {
+            const readerId = `${readyBrief.role}:${readyBrief.stage}${readyBrief.taskId ? `:${readyBrief.taskId}` : ""}`;
+            const snap = getUnreadBoardSnapshot(rootDir, boardScope, readerId, {
+              maxEntries: boardCfg?.max_digest_entries,
+              maxBytes: boardCfg?.max_digest_bytes,
+              claimTtlSeconds: boardCfg?.claim_ttl_seconds,
+            });
+            if (snap.rendered) readyBrief = { ...readyBrief, boardDigest: snap.rendered };
+          }
+          const replayed = managed.replayReadonly!(readyBrief, raw.id);
           if (replayed) return replayed;
+          return full.dispatch(readyBrief);
         }
         return full.dispatch(brief);
       },
@@ -1785,10 +1797,24 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     }
   };
 
-  /** A repair of merged code. It counts against the coordinator's allowance before it starts. */
+  /** A repair of merged code. Recovers an already-completed pending edit before charging a new repair (Gap B / #15). */
   const runManagedRepair = async ({ reason, ...edit }: ManagedEdit & { reason: string }): Promise<{ halt: FactoryRunResult } | { halt?: undefined; res: WorkerResult }> => {
-    const noneLeft = refusedRepair(edit, reason);
-    if (noneLeft) return { halt: haltEdit(edit, "repair-gave-up", `${noneLeft} Still open: ${reason.slice(0, 400)}`) };
+    let hasReusablePending = false;
+    if (managed?.loadPendingEdit) {
+      const headProc = runCommand(["git", "rev-parse", "HEAD"], { cwd: rootDir });
+      const headSha = headProc.exitCode === 0 ? new TextDecoder().decode(headProc.stdout).trim() : "";
+      if (headSha) {
+        const saved = managed.loadPendingEdit({ taskId: edit.taskId, stage: edit.stage, baseSha: headSha });
+        hasReusablePending =
+          saved !== null &&
+          fs.existsSync(saved.workDir) &&
+          captureWorktreeTreeSha(saved.workDir) === saved.reviewedTreeSha;
+      }
+    }
+    if (!hasReusablePending) {
+      const noneLeft = refusedRepair(edit, reason);
+      if (noneLeft) return { halt: haltEdit(edit, "repair-gave-up", `${noneLeft} Still open: ${reason.slice(0, 400)}`) };
+    }
     const { res, halt } = await runManagedEdit(edit);
     return halt ? { halt } : { res };
   };

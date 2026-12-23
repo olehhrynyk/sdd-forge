@@ -78,33 +78,29 @@ export function computeCheckerBlobsSha(pinned?: PinnedCheckerBlob[]): string {
   return sha256Text(canonicalJson(sorted));
 }
 
-const binaryDigestCache = new Map<string, string>();
-
-function computeExecutableIdentityDigest(resolvedBin: string): string {
-  if (!resolvedBin) return "";
+/**
+ * Directly hashes the resolved executable's bytes (no size/mtime memoization) so replacing a runtime
+ * at the same path always invalidates cached proofs. Returns null if the executable cannot be hashed,
+ * which disables proof reuse for that binding (Gap C).
+ */
+function computeExecutableIdentityDigest(resolvedBin: string): string | null {
+  if (!resolvedBin) return null;
   try {
     const real = fs.realpathSync(resolvedBin);
     const stat = fs.statSync(real);
-    if (!stat.isFile()) return real;
-    const cacheKey = `${real}:${stat.size}:${stat.mtimeMs}`;
-    const cached = binaryDigestCache.get(cacheKey);
-    if (cached) return cached;
-    // Content-hash the resolved executable so replacing a runtime at the same path invalidates cached proofs
+    if (!stat.isFile()) return null;
     const hasher = new Bun.CryptoHasher("sha256");
     hasher.update(fs.readFileSync(real));
-    const digest = `${real}@${hasher.digest("hex")}`;
-    binaryDigestCache.set(cacheKey, digest);
-    return digest;
+    return `${real}@${hasher.digest("hex")}`;
   } catch {
-    return resolvedBin;
+    return null;
   }
 }
 
-/**
- * Hashes actual resolved allowlisted env VALUES (not just keys!) plus content-addressed runtime & binary identity,
- * so changing any allowlisted feature flag or replacing the runtime binary invalidates the Tree-SHA proof cache.
- */
-export function computeAllowlistedEnvDigest(binding: VerificationBinding): string {
+export function computeAllowlistedEnvDigestWithCacheability(binding: VerificationBinding): {
+  digest: string;
+  executableHashed: boolean;
+} {
   const { env } = buildAllowlistedVerificationEnv({
     allowEnv: binding.allow_env,
     envValues: binding.env_values,
@@ -116,17 +112,26 @@ export function computeAllowlistedEnvDigest(binding: VerificationBinding): strin
   const binary = binding.argv?.[0] ?? "";
   const resolvedBin = binary ? (Bun.which(binary, { PATH: env.PATH }) ?? binary) : "";
   const resolvedBinDigest = computeExecutableIdentityDigest(resolvedBin);
-  return sha256Text(
+  const digest = sha256Text(
     canonicalJson({
       bunVersion: Bun.version,
       platform: process.platform,
       arch: process.arch,
       argv: binding.argv ?? [],
       resolvedBin,
-      resolvedBinDigest,
+      resolvedBinDigest: resolvedBinDigest ?? `unhashed:${crypto.randomUUID()}`,
       env: sortedEnvValues,
     }),
   );
+  return { digest, executableHashed: resolvedBinDigest !== null };
+}
+
+/**
+ * Hashes actual resolved allowlisted env VALUES (not just keys!) plus content-addressed runtime & binary identity,
+ * so changing any allowlisted feature flag or replacing the runtime binary invalidates the Tree-SHA proof cache.
+ */
+export function computeAllowlistedEnvDigest(binding: VerificationBinding): string {
+  return computeAllowlistedEnvDigestWithCacheability(binding).digest;
 }
 
 export function computeProofKey(input: {
@@ -214,83 +219,69 @@ export function parseJunitXmlReport(xml: string): ParsedStructuredReport {
     }
   }
 
-  // Reconcile leaf <testsuite> header counters (avoiding double-counting nested <testsuite> wrappers) against actual <testcase> records (Finding #4)
-  const leafSuiteAttrs: string[] = [];
+  // Reconcile counters PER leaf <testsuite> block (and require actual <testcase> evidence — never synthesize passing tests from headers alone, Finding #4)
+  const leafSuites: Array<{ attrs: string; body: string }> = [];
   const tagRe = /<(\/?)testsuite\b([^>]*?)(\/?)>/gi;
-  const suiteStack: Array<{ attrs: string; hasChildSuite: boolean }> = [];
+  const suiteStack: Array<{ attrs: string; bodyStart: number; hasChildSuite: boolean }> = [];
   for (const m of stripped.matchAll(tagRe)) {
     const isClose = m[1] === "/";
     const attrs = m[2] ?? "";
     const isSelfClosing = m[3] === "/";
+    const idx = m.index ?? 0;
+    const endIdx = idx + m[0].length;
     if (isClose) {
       const top = suiteStack.pop();
-      if (top && !top.hasChildSuite) leafSuiteAttrs.push(top.attrs);
+      if (top && !top.hasChildSuite) {
+        leafSuites.push({ attrs: top.attrs, body: stripped.slice(top.bodyStart, idx) });
+      }
     } else if (isSelfClosing) {
       if (suiteStack.length > 0) suiteStack[suiteStack.length - 1].hasChildSuite = true;
-      leafSuiteAttrs.push(attrs);
+      leafSuites.push({ attrs, body: "" });
     } else {
       if (suiteStack.length > 0) suiteStack[suiteStack.length - 1].hasChildSuite = true;
-      suiteStack.push({ attrs, hasChildSuite: false });
+      suiteStack.push({ attrs, bodyStart: endIdx, hasChildSuite: false });
     }
   }
-  while (suiteStack.length > 0) {
-    const top = suiteStack.pop()!;
-    if (!top.hasChildSuite) leafSuiteAttrs.push(top.attrs);
-  }
-
-  let hasDeclaredTests = false;
-  let declaredTests = 0;
-  let declaredFailures = 0;
-  let declaredErrors = 0;
-  let declaredSkipped = 0;
-  for (const attrs of leafSuiteAttrs) {
-    const t = parseXmlAttrNonNegInt(attrs, "tests");
-    const f = parseXmlAttrNonNegInt(attrs, "failures");
-    const e = parseXmlAttrNonNegInt(attrs, "errors");
-    const s = parseXmlAttrNonNegInt(attrs, "skipped");
-    if (t !== undefined) {
-      hasDeclaredTests = true;
-      declaredTests += t;
-    }
-    if (f !== undefined) declaredFailures += f;
-    if (e !== undefined) declaredErrors += e;
-    if (s !== undefined) declaredSkipped += s;
+  if (suiteStack.length > 0) {
+    throw new Error("Malformed JUnit XML report: unclosed <testsuite> element.");
   }
 
-  const caseTotal = executedIds.length + skippedIds.length;
-  if (caseTotal > 0) {
-    if (declaredFailures + declaredErrors > failedIds.length) {
+  for (const suite of leafSuites) {
+    const t = parseXmlAttrNonNegInt(suite.attrs, "tests");
+    const f = parseXmlAttrNonNegInt(suite.attrs, "failures");
+    const e = parseXmlAttrNonNegInt(suite.attrs, "errors");
+    const s = parseXmlAttrNonNegInt(suite.attrs, "skipped");
+
+    let suiteCases = 0;
+    let suiteFailed = 0;
+    let suiteSkipped = 0;
+    for (const cm of suite.body.matchAll(/<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g)) {
+      const body = cm[2] ?? "";
+      suiteCases++;
+      if (/<skipped\b/i.test(body)) suiteSkipped++;
+      else if (/<(?:failure|error)\b/i.test(body)) suiteFailed++;
+    }
+
+    if (t !== undefined && t !== suiteCases) {
       throw new Error(
-        `Contradictory JUnit report: testsuite header declares ${declaredFailures + declaredErrors} failure(s)/error(s), but testcase elements only show ${failedIds.length}.`,
+        `Contradictory JUnit report: testsuite header declares tests=${t}, but contains ${suiteCases} <testcase> element(s).`,
       );
     }
-    if (declaredSkipped > skippedIds.length) {
+    if ((f ?? 0) + (e ?? 0) > suiteFailed) {
       throw new Error(
-        `Contradictory JUnit report: testsuite header declares ${declaredSkipped} skipped test(s), but testcase elements only show ${skippedIds.length}.`,
+        `Contradictory JUnit report: testsuite header declares ${(f ?? 0) + (e ?? 0)} failure(s)/error(s), but <testcase> elements only show ${suiteFailed}.`,
       );
     }
-    if (hasDeclaredTests && declaredTests !== caseTotal) {
+    if ((s ?? 0) > suiteSkipped) {
       throw new Error(
-        `Contradictory JUnit report: testsuite header declares tests=${declaredTests}, but found ${caseTotal} testcase element(s).`,
+        `Contradictory JUnit report: testsuite header declares ${s} skipped test(s), but <testcase> elements only show ${suiteSkipped}.`,
       );
     }
   }
 
-  let executed = executedIds.length;
-  let failed = failedIds.length;
-  let skipped = skippedIds.length;
-  if (caseTotal === 0 && hasDeclaredTests) {
-    if (declaredSkipped > declaredTests) {
-      throw new Error(`Contradictory JUnit report: skipped (${declaredSkipped}) > tests (${declaredTests}).`);
-    }
-    skipped = declaredSkipped;
-    failed = declaredFailures + declaredErrors;
-    executed = Math.max(0, declaredTests - skipped);
-    if (failed > executed) {
-      throw new Error(`Contradictory JUnit report: failures+errors (${failed}) > executed (${executed}).`);
-    }
-  }
-
+  const executed = executedIds.length;
+  const failed = failedIds.length;
+  const skipped = skippedIds.length;
   const passed = Math.max(0, executed - failed);
   return {
     executed,
@@ -432,7 +423,8 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       throw new RunError("settings", `Verification binding '${binding.outcome_id}' not found in goal.yaml.`);
     }
     const checkerBlobsSha = computeCheckerBlobsSha(binding.pinned_checkers);
-    const allowlistedEnvDigest = computeAllowlistedEnvDigest(binding);
+    const envDigestInfo = computeAllowlistedEnvDigestWithCacheability(binding);
+    const allowlistedEnvDigest = envDigestInfo.digest;
     const proofKey = computeProofKey({
       outcomeId: binding.outcome_id,
       treeSha,
@@ -480,6 +472,7 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
 
     const cacheable =
       !opts.noProofCache &&
+      envDigestInfo.executableHashed &&
       intent.cacheable_by_tree !== false &&
       binding.cacheable_by_tree !== false;
 

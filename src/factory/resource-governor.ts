@@ -1,8 +1,9 @@
+import { Database } from "bun:sqlite";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { atomicWriteFileSync, resolveGlobalStateDir } from "./concurrency.ts";
+import { resolveGlobalStateDir } from "./concurrency.ts";
 import { RunError } from "./problems.ts";
 import { runCommand } from "../run-command.ts";
 import { getProcessStartTime, isProcessAliveWithIdentity } from "../goal/store.ts";
@@ -216,151 +217,145 @@ export class ResourceGovernor {
     maxWaitMs?: number;
   }): Promise<ResourceLeaseHandle> {
     this.assertDiskHeadroom(opts.targetDir);
-    const slotPath = path.join(this.leaseDir, "heavy-slot-0.lock");
+    const dbPath = path.join(this.leaseDir, "governor.sqlite");
+    const db = new Database(dbPath, { create: true });
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS heavy_leases (
+        slot_name TEXT PRIMARY KEY,
+        lease_id TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        host TEXT NOT NULL,
+        pid INTEGER NOT NULL,
+        process_start_time TEXT,
+        acquired_at TEXT NOT NULL,
+        heartbeat_at TEXT NOT NULL
+      );
+    `);
+
+    const slotName = "heavy-slot-0";
     const leaseId = `lease-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
     const startMs = this.nowFn().getTime();
     let announcedWait = false;
 
-    const withTxnLock = <T>(fn: () => T): T | undefined => {
-      const txnLockDir = path.join(this.leaseDir, ".txn.lock");
-      const deadline = Date.now() + 2_000;
-      while (Date.now() < deadline) {
-        try {
-          fs.mkdirSync(txnLockDir);
-          try {
-            return fn();
-          } finally {
-            fs.rmSync(txnLockDir, { recursive: true, force: true });
+    // ACID SQLite transaction for lease claim and identity-verified stale reclamation (Finding #14)
+    const tryAcquire = (): string | null => {
+      const nowIso = this.nowFn().toISOString();
+      const procStart = getProcessStartTime(process.pid);
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = db
+          .query("SELECT * FROM heavy_leases WHERE slot_name = ?")
+          .get(slotName) as Record<string, unknown> | null;
+        if (existing) {
+          const sameHost = String(existing.host) === os.hostname();
+          const alive =
+            sameHost &&
+            typeof existing.pid === "number" &&
+            this.isAliveFn(existing.pid, existing.process_start_time ? String(existing.process_start_time) : null);
+          if (alive || !sameHost) {
+            db.exec("ROLLBACK");
+            return null;
           }
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
-          try {
-            const st = fs.statSync(txnLockDir);
-            if (Date.now() - st.mtimeMs > 10_000) {
-              fs.rmSync(txnLockDir, { recursive: true, force: true });
-              continue;
-            }
-          } catch {
-            // disappeared concurrently
-          }
-          Bun.sleepSync(15);
+          db.query("DELETE FROM heavy_leases WHERE slot_name = ? AND lease_id = ?").run(slotName, String(existing.lease_id));
         }
+        db.query(`
+          INSERT INTO heavy_leases (slot_name, lease_id, owner, host, pid, process_start_time, acquired_at, heartbeat_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(slotName, leaseId, opts.owner, os.hostname(), process.pid, procStart, nowIso, nowIso);
+        db.exec("COMMIT");
+        return nowIso;
+      } catch (err) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // ignore
+        }
+        throw err;
       }
-      return undefined;
     };
 
-    const tryAcquire = (): boolean => {
-      return (
-        withTxnLock(() => {
-          const payload: HeavyLeasePayload = {
-            leaseId,
-            owner: opts.owner,
-            host: os.hostname(),
-            pid: process.pid,
-            processStartTime: getProcessStartTime(process.pid),
-            acquiredAt: this.nowFn().toISOString(),
-            heartbeatAt: this.nowFn().toISOString(),
-          };
-          const writeAndLink = (): boolean => {
-            const tmpPath = path.join(this.leaseDir, `.lease-tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+    try {
+      while (true) {
+        if (opts.signal?.aborted) {
+          db.close();
+          throw new RunError("run-interrupted", `Resource admission aborted while waiting for heavy slot (${opts.owner}).`);
+        }
+
+        const snap = this.probeHostFn(opts.targetDir);
+        const memBlocked =
+          snap.memoryPressure === "critical" ||
+          (snap.memoryPressure !== "normal" &&
+            snap.availableMemoryBytes !== null &&
+            snap.availableMemoryBytes < this.minAvailableMemoryBytes);
+
+        const acquiredAt = !memBlocked ? tryAcquire() : null;
+        if (acquiredAt) {
+          let released = false;
+          const heartbeat = setInterval(() => {
+            if (released) return;
             try {
-              fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+              db.query("UPDATE heavy_leases SET heartbeat_at = ? WHERE slot_name = ? AND lease_id = ?").run(
+                this.nowFn().toISOString(),
+                slotName,
+                leaseId,
+              );
+            } catch {
+              // ignore transient heartbeat failure
+            }
+          }, 10_000);
+          heartbeat.unref?.();
+
+          const release = () => {
+            if (released) return;
+            released = true;
+            clearInterval(heartbeat);
+            try {
+              db.exec("BEGIN IMMEDIATE");
+              db.query("DELETE FROM heavy_leases WHERE slot_name = ? AND lease_id = ?").run(slotName, leaseId);
+              db.exec("COMMIT");
+            } catch {
               try {
-                fs.linkSync(tmpPath, slotPath);
-                return true;
-              } catch (err) {
-                if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
-                return false;
+                db.exec("ROLLBACK");
+              } catch {
+                // ignore
               }
             } finally {
-              fs.rmSync(tmpPath, { force: true });
+              db.close();
             }
           };
 
-          if (writeAndLink()) return true;
+          return {
+            leaseId,
+            slotPath: dbPath,
+            acquiredAt,
+            release,
+          };
+        }
 
-          // Under serialized txn lock, inspect & reclaim stale lease safely without racing another acquirer (Finding #14)
-          try {
-            const existing = JSON.parse(fs.readFileSync(slotPath, "utf8")) as Partial<HeavyLeasePayload>;
-            if (
-              existing.host === os.hostname() &&
-              typeof existing.pid === "number" &&
-              typeof existing.leaseId === "string" &&
-              !this.isAliveFn(existing.pid, existing.processStartTime ?? null)
-            ) {
-              const retired = path.join(this.leaseDir, `.stale-${existing.leaseId}-${crypto.randomBytes(3).toString("hex")}`);
-              fs.renameSync(slotPath, retired);
-              fs.rmSync(retired, { force: true });
-              return writeAndLink();
-            }
-          } catch {
-            // Unreadable or removed
-          }
-          return false;
-        }) ?? false
-      );
-    };
+        if (!announcedWait) {
+          announcedWait = true;
+          const reason = memBlocked
+            ? `WAITING_FOR_RESOURCES: host memory pressure=${snap.memoryPressure}`
+            : `WAITING_FOR_RESOURCES: host heavy slot busy (owner=${opts.owner})`;
+          this.onWaiting?.(reason);
+        }
 
-    while (true) {
-      if (opts.signal?.aborted) {
-        throw new RunError("run-interrupted", `Resource admission aborted while waiting for heavy slot (${opts.owner}).`);
+        if (opts.maxWaitMs !== undefined && this.nowFn().getTime() - startMs >= opts.maxWaitMs) {
+          db.close();
+          throw new RunError("busy", `Timed out waiting for host heavy resource slot after ${opts.maxWaitMs}ms.`);
+        }
+
+        await this.sleepFn(this.pollIntervalMs);
       }
-
-      const snap = this.probeHostFn(opts.targetDir);
-      const memBlocked =
-        snap.memoryPressure === "critical" ||
-        (snap.memoryPressure !== "normal" &&
-          snap.availableMemoryBytes !== null &&
-          snap.availableMemoryBytes < this.minAvailableMemoryBytes);
-
-      if (!memBlocked && tryAcquire()) {
-        let released = false;
-        const heartbeat = setInterval(() => {
-          if (released) return;
-          try {
-            const cur = JSON.parse(fs.readFileSync(slotPath, "utf8")) as HeavyLeasePayload;
-            if (cur.leaseId === leaseId) {
-              atomicWriteFileSync(slotPath, JSON.stringify({ ...cur, heartbeatAt: this.nowFn().toISOString() }, null, 2));
-            }
-          } catch {
-            // ignore transient heartbeat failure
-          }
-        }, 10_000);
-        heartbeat.unref?.();
-
-        const release = () => {
-          if (released) return;
-          released = true;
-          clearInterval(heartbeat);
-          try {
-            const cur = JSON.parse(fs.readFileSync(slotPath, "utf8")) as Partial<HeavyLeasePayload>;
-            if (cur.leaseId === leaseId) fs.unlinkSync(slotPath);
-          } catch {
-            // already removed
-          }
-        };
-
-        return {
-          leaseId,
-          slotPath,
-          acquiredAt: this.nowFn().toISOString(),
-          release,
-        };
+    } catch (err) {
+      try {
+        db.close();
+      } catch {
+        // already closed
       }
-
-      if (!announcedWait) {
-        announcedWait = true;
-        const reason = memBlocked
-          ? `WAITING_FOR_RESOURCES: host memory pressure=${snap.memoryPressure}`
-          : `WAITING_FOR_RESOURCES: host heavy slot busy (owner=${opts.owner})`;
-        this.onWaiting?.(reason);
-      }
-
-      if (opts.maxWaitMs !== undefined && this.nowFn().getTime() - startMs >= opts.maxWaitMs) {
-        throw new RunError("busy", `Timed out waiting for host heavy resource slot after ${opts.maxWaitMs}ms.`);
-      }
-
-      await this.sleepFn(this.pollIntervalMs);
+      throw err;
     }
   }
 }

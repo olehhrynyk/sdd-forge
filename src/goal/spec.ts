@@ -158,7 +158,7 @@ export function validateGoalSpec(raw: unknown): GoalSpec {
     const minTests =
       o.min_tests_executed !== undefined
         ? Number(o.min_tests_executed)
-        : kind === "test" || kind === "qa_browser"
+        : kind === "test" || kind === "qa_browser" || kind === "metric" || kind === "data_reconcile"
           ? 1
           : undefined;
     if (minTests !== undefined && (!Number.isInteger(minTests) || minTests < 1)) {
@@ -304,6 +304,8 @@ export function validateVerificationPlan(raw: unknown, spec: GoalSpec, specSha: 
         throw new RunError("settings", `Binding '${outcomeId}' min_tests_executed must be a finite non-negative integer.`);
       }
       minTestsExecuted = n;
+    } else if (kind === "test" || kind === "qa_browser" || kind === "metric" || kind === "data_reconcile") {
+      minTestsExecuted = 1;
     }
 
     const binding: VerificationBinding = {

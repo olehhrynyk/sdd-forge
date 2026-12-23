@@ -13,7 +13,7 @@ import type { RoleFlag } from "../models.ts";
 import { runCommand } from "../run-command.ts";
 import type { FactoryDriverId, FactoryPresetId } from "../types.ts";
 import { commitLocalCheckpoint, freezeCleanCandidate, runManagedFactoryEngine } from "./engines/factory.ts";
-import { loadGoalBundle } from "./spec.ts";
+import { loadGoalBundle, resolveConfinedNoSymlink } from "./spec.ts";
 import { GoalStore } from "./store.ts";
 import type { GoalApprovalRecord, GoalRunRecord, OutcomeProofRecord } from "./types.ts";
 import { verifyCandidateOutcomes } from "./verification.ts";
@@ -139,11 +139,11 @@ function ensureGoalWorktree(opts: {
 
   const toWorkDir = (wtRoot: string): string => {
     if (relSubdir && !relSubdir.startsWith("..") && !path.isAbsolute(relSubdir)) {
-      const sub = path.join(wtRoot, relSubdir);
+      const sub = resolveConfinedNoSymlink(wtRoot, relSubdir, "goal worktree subdir");
       fs.mkdirSync(sub, { recursive: true });
       return sub;
     }
-    return wtRoot;
+    return fs.realpathSync(wtRoot);
   };
 
   if (opts.existingWorktreeDir && opts.existingBranchName && fs.existsSync(opts.existingWorktreeDir)) {
@@ -315,6 +315,8 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
     run = store.upsertRun({ ...run, worktreeDir: wt.worktreeDir, branchName: wt.branchName });
 
     if (!quarantinedPatchPath) {
+      // Re-verify repo & branch ownership immediately before any destructive quarantine/reset (Gap A)
+      assertOwnedGoalWorktree(rootDir, wt.workDir, wt.branchName);
       const quarantineRes = quarantineAndResetCoordinatorWorktree(
         wt.workDir,
         (tag, content) => store.writeQuarantinePatch(tag, content),
@@ -521,6 +523,14 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
 
         candidateSha = engineRes.candidateSha;
         candidateTreeSha = engineRes.candidateTreeSha;
+        // Recheck live ownership, cleanliness, and base ancestry of the candidate returned by Factory immediately before verification (Finding #1)
+        const postExecCheck = inspectGoalBranch(rootDir, wt.workDir, wt.branchName, run.baseSha);
+        if (postExecCheck.headSha !== candidateSha || postExecCheck.treeSha !== candidateTreeSha) {
+          throw new RunError(
+            "merge-refused",
+            `Candidate SHA drifted after execution (expected ${candidateSha.slice(0, 8)}, live HEAD is ${postExecCheck.headSha.slice(0, 8)}).`,
+          );
+        }
         run = store.upsertRun({
           ...run,
           candidateSha,
@@ -669,11 +679,11 @@ export function approveGoalGate(opts: {
 }): GoalApprovalRecord {
   const rootDir = path.resolve(opts.rootDir);
   const project = loadProject(rootDir);
-  const bundle = loadGoalBundle(rootDir, opts.goalId);
-  const store = new GoalStore(rootDir, project.config.project.id, bundle.spec.id);
-  // Serialize approval recording with coordinator execution & replanning (Finding #2)
+  const store = new GoalStore(rootDir, project.config.project.id, opts.goalId);
+  // Acquire coordinator ownership lock BEFORE loading goal.yaml + verification_plan.yaml to prevent stale approvals (Finding #2)
   const lock = store.acquireOwnerLock();
   try {
+    const bundle = loadGoalBundle(rootDir, opts.goalId);
     const run = store.getRun(bundle.spec.id);
     if (!run) {
       throw new RunError(

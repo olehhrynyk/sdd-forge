@@ -647,9 +647,12 @@ process.exit(0);
       parseJunitXmlReport(`<testsuite tests="1" failures="1"><testcase name="auth.login"/></testsuite>`),
     ).toThrow(/Contradictory JUnit report/);
 
-    // Commented-out testcase MUST NOT count as executed (Finding #4)
+    // Commented-out testcase MUST NOT count as executed and header-only tests="1" MUST be rejected (Finding #4)
     const commented = parseJunitXmlReport(`<testsuite tests="0" failures="0"><!-- <testcase name="fake.pass"/> --></testsuite>`);
     expect(commented.executed).toBe(0);
+    expect(() =>
+      parseJunitXmlReport(`<testsuite tests="1" failures="0"><!-- <testcase name="fake.pass"/> --></testsuite>`),
+    ).toThrow(/Contradictory JUnit report/);
 
     // Inconsistent JSON counts & inflated executedIds -> throws (Finding #4)
     expect(() => parseJsonSummaryReport(JSON.stringify({ executed: 2, passed: 2, failed: 1, skipped: 0 }))).toThrow(/Inconsistent report counts/);
