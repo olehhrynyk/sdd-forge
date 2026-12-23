@@ -39,6 +39,19 @@ bun run stack -- --factory headless --factory-runner kestra
 bun run stack -- --factory headless --factory-runner symphony
 ```
 
+What `--if-changed` does depends on how the last run ended:
+
+| The last run | The next scheduled run |
+|---|---|
+| Finished, or waits for an approval | `NO_CHANGE`, exit code 0 |
+| Got stuck on the work itself: repairs used up, tests or checks fail, an agent changed nothing | `NO_CHANGE`, but it says "still BLOCKED" with the reason and ends with exit code 1. No agent starts until something changes |
+| Stopped for a reason that can pass by itself: a login, the network, a time or cost limit | Tries again |
+
+- **What counts as a change:** the product's files and settings, committed or not, and the initiative's own branch with the folder it is checked out in. Commits to other products do not count while the initiative has its own branch.
+- **To try again without a change,** start the run without `--if-changed`. It gets new repair rounds.
+- **An approval always counts:** `factory resume --approve <gate> --if-changed` records it and goes on.
+- **The runner must keep its folder.** The comparison is stored in `.sdd/audit/last-run-fingerprint*.txt`, which is not committed. In a fresh clone, as on GitHub-hosted runners, there is nothing to compare with, so every scheduled run starts agents if there is work left. Use a self-hosted runner or Kestra with a permanent folder, or start the run by an event instead of a clock.
+
 ---
 
 ## 3. Daily Morning Triage with `factory inbox`
@@ -71,7 +84,11 @@ bun run factory inbox
 2. **Blocked / Stalled / Environment Failures** — surfaces stuck runs, exhausted fix cycles, or CLI quota/auth failures with the exact blocker reason.
 3. **Healthy / Completed** — confirms green products plus trust-calibration status (`merged`, `reverted`, revert rate).
 
-> **Tip:** Schedule `bun run factory inbox` in a morning CI job or Kestra flow and post the output to Slack/Teams so reviewers only open PRs that need human judgment.
+> **Tip:** Schedule `bun run factory inbox -- --quiet` in a morning job and post its output to Slack or Teams. It lists only what waits for a person and prints nothing when nothing does, so a message always means work:
+> ```bash
+> todo=$(bun run factory inbox -- --quiet)
+> if [ -n "$todo" ]; then post-to-slack "$todo"; fi   # post-to-slack: your own command
+> ```
 
 ---
 

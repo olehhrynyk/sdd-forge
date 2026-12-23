@@ -34,6 +34,13 @@ export const PROBLEMS = {
 } as const;
 export type ProblemCode = keyof typeof PROBLEMS;
 
+/**
+ * The work itself is the problem, so another run with the same files most likely ends here again and costs as much. The
+ * others can pass by themselves (a login, a time limit) or cost nothing to try again (settings, uncommitted changes).
+ */
+const NEEDS_A_CHANGE = new Set<ProblemCode>(["tests-failed", "check-failed", "review-blocked", "verify-failed", "repair-gave-up", "stalled", "no-change", "out-of-scope"]);
+export const needsChange = (problem: Problem | null | undefined): boolean => problem != null && NEEDS_A_CHANGE.has(problem.code);
+
 export const STAGES = ["prep", "discovery", "requirements", "specification", "planning", "implementation", "validation", "runtime_verify", "done"] as const;
 
 export type Stage = (typeof STAGES)[number];

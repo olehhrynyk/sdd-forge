@@ -80,7 +80,7 @@ import {
   runDataProductFuzz,
 } from "./factory/operations.ts";
 import { runFactory } from "./factory/orchestrator.ts";
-import { appendFactoryRunLog, buildFactoryRetro, checkIfChanged, emitPostmortemConstraints } from "./factory/reliability.ts";
+import { buildFactoryRetro, emitPostmortemConstraints, skipUnchangedRun } from "./factory/reliability.ts";
 import { INITIATIVE_ENV, refuseAgent } from "./factory/decision-guard.ts";
 import { approveGate, persistContext, planNextFactoryAction, recordHumanAnswers } from "./factory/state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome, type TrustOutcomeKind } from "./factory/trust-ledger.ts";
@@ -231,6 +231,7 @@ Usage:
   bun src/cli.ts factory status [--initiative <id>] [--autonomous] [--review-phases] [--qa-mode <direct|human|agent-then-human>] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory batch [--initiatives <a,b,c> | --all-pending] [--max-concurrent <n>] [--max-workers <n>] [--driver <id>] [--rung <r>] [--vcs <p>] [--root <dir>]
   bun src/cli.ts factory outcome --pr <PR-ID> --status <merged|reverted|escaped_defect|held> [--initiative <id>] [--undo-tier <NO_UNDO|CLEANUP_UNDO|ONE_CLICK_UNDO>] [--note "<why>"] [--root <dir>]
+  bun src/cli.ts factory inbox [--quiet] [--root <dir>]
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
   bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--model <driver>=<model>,...] [--effort <level> | <driver>=<level>,...] [--timeout <seconds>] [--from <IMP-ID | run id>] [--apply] | models | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live --max-usd <N>] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-ID | run id> | apply <IMP-ID> [--continue] [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-ID> --reason "<why>"] [--root <dir>]
@@ -452,28 +453,17 @@ async function runFactoryCommand(
     console.error(`Invalid --rung '${rungFlag}'. Expected: investigate | draft | autopilot | full-autopilot`);
     process.exit(1);
   }
-  const ifChangedFlag = Boolean(flags["if-changed"]);
+  // An approval is a change, only not written down yet
+  const ifChangedFlag = Boolean(flags["if-changed"]) && !approveGateId;
 
   // Short-circuit BEFORE the pre-flight cost prompt when --if-changed detects nothing changed ($0.00)
   if (ifChangedFlag && !dryRun) {
-    const changeCheck = checkIfChanged(rootDir, project, initiativeId);
-    if (!changeCheck.changed) {
-      appendFactoryRunLog(rootDir, {
-        runId: `factory-noop-${Date.now()}`,
-        initiativeId: initiativeId ?? project.context.initiative.id,
-        status: "NO_CHANGE",
-        driver: driverId,
-        rung: rungFlag ?? project.config.factory?.autonomy_rung,
-        steps: 0,
-        fixCycles: 0,
-        tokens: 0,
-        costUsd: 0,
-        note: `fingerprint unchanged (${changeCheck.currentSha})`,
-      });
-      console.log(
-        `NO_CHANGE: Workspace fingerprint unchanged (${changeCheck.currentSha}) — skipped LLM execution ($0.00).`,
-      );
-      return;
+    const rung = rungFlag ?? project.config.factory?.autonomy_rung;
+    const skipped = skipUnchangedRun(rootDir, project, { runId: `factory-noop-${Date.now()}`, initiativeId, driver: driverId, rung });
+    if (skipped) {
+      if (!skipped.stopped) return console.log(skipped.message);
+      console.error(skipped.message);
+      process.exit(1);
     }
   }
 
@@ -1208,8 +1198,8 @@ async function main() {
 
     if (subcommand === "inbox") {
       const wsDir = resolveWorkspaceDir(rawCwd, rootFlag, rootDir);
-      const inbox = buildWorkspaceInbox(wsDir);
-      console.log(formatWorkspaceInbox(inbox));
+      const text = formatWorkspaceInbox(buildWorkspaceInbox(wsDir), { quiet: Boolean(flags.quiet) });
+      if (text) console.log(text);
       return;
     }
 
