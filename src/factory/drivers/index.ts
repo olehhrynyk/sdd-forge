@@ -262,6 +262,7 @@ function agentEnv(brief: WorkerBrief): Record<string, string> {
   // `sdd status` and `sdd check` then answer for the initiative the agent works on
   const initiative = brief.pointers.join("\n").match(/\.sdd\/initiatives\/([^/\s]+)\/context\.yaml/)?.[1];
   return {
+    ...brief.extraEnv,
     [AGENT_ROLE_ENV]: brief.role,
     ...(initiative ? { [INITIATIVE_ENV]: initiative } : {}),
     ...(brief.role === "implementer" ? { SDD_TASK_PATHS: JSON.stringify(brief.outputPaths ?? []) } : {}),

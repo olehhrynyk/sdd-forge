@@ -15,12 +15,24 @@ import type { FactoryDriverId } from "../../types.ts";
 import { createGoalMeteredDriver, goalStepId, readonlyCallDigest } from "../metered-driver.ts";
 import { truthMapPointers } from "../truth-map.ts";
 import type { GoalGroupSpec, GoalOutcomeIntent, GoalRunRecord, PendingEditRecord } from "../types.ts";
-import { commitLocalCheckpoint, freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult } from "./factory.ts";
+import { commitLocalCheckpoint, freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult, laneOptionsOf } from "./factory.ts";
 
 function git(cwd: string, ...args: string[]): string {
   const result = runCommand(["git", ...args], { cwd });
   if (result.exitCode !== 0) throw new RunError("environment", `git ${args[0]} failed: ${result.stderr.toString().trim()}`);
   return result.stdout.toString().trim();
+}
+
+/** Every run appends a line to these, wherever it runs. */
+const RUN_LOGS = [".sdd/audit/factory-runs.tsv", ".sdd/spend.tsv", "factory-runs.tsv"];
+
+/**
+ * Puts the run logs that git tracks at `baseSha` back as they are there, so that groups built side by side do not conflict
+ * over lines that say nothing about the product. A log that git does not track there stays as it is.
+ */
+export function restoreTrackedRunLogs(workDir: string, baseSha: string): void {
+  const tracked = git(workDir, "ls-tree", "--name-only", baseSha, "--", ...RUN_LOGS).split("\n").filter(Boolean);
+  if (tracked.length > 0) git(workDir, "checkout", baseSha, "--", ...tracked);
 }
 
 export function installWorktreeLocalExcludes(workDir: string): void {
@@ -45,7 +57,7 @@ export function installWorktreeLocalExcludes(workDir: string): void {
   }
 
   const prefix = git(workDir, "rev-parse", "--show-prefix");
-  const patterns = [...FIX_LOCAL_FILES, ".sdd/spend.tsv", ".sdd/audit/factory-runs.tsv", "factory-runs.tsv"];
+  const patterns = [...FIX_LOCAL_FILES, ...RUN_LOGS];
   const block = [
     "# sdd-goal-local-exclude-start",
     ...patterns.map((p) => `/${prefix}${p.replace(/\/\*\*$/, "/")}`),
@@ -155,6 +167,7 @@ function goalDrivers(opts: DirectFixEngineOptions, roles: ReturnType<typeof role
       },
       store, runId, planRevision, groupId, initiativeId, limitUsd, governor: opts.governor,
       ledger: { rootDir: opts.workDir, project, source: "fix" },
+      ...laneOptionsOf(opts),
     });
     drivers.set(id, metered);
     return metered;
@@ -181,8 +194,9 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
   let repairsUsed = previous?.repairsUsed ?? 0;
   const totals = () => ({ repairsUsed, spentUsd: store.totalCommittedSpendUsd(runId) });
   const limit = opts.cumulativeLimitUsd ?? run.limitUsd ?? spec.policy?.max_cost_usd ?? null;
-  const remaining = store.computeRemainingLimitForInitiative(runId, initiativeId, limit);
-  if ((remaining !== null && remaining <= 0) || (limit !== null && store.totalCommittedSpendUsd(runId) >= limit)) {
+  // Without what other groups have only set aside: this limit stays the same until the group ends, and most of that comes back
+  const remaining = store.computeSettledLimitForInitiative(runId, initiativeId, limit);
+  if ((remaining !== null && remaining <= 0) || (limit !== null && store.settledSpendUsd(runId) >= limit)) {
     return { status: "BUDGET_EXCEEDED", problemCode: "budget", reason: "The goal has exhausted its budget.", ...totals() };
   }
 
@@ -208,6 +222,10 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
 
   const baseSha = previous?.baseSha ?? opts.explicitBaseSha ?? startingSha;
   const record = { ...key, groupHash, engine: group.engine, initiativeId, baseSha };
+  const checkpoint = (dir: string, stage: string, message: string) => {
+    restoreTrackedRunLogs(dir, baseSha);
+    return commitLocalCheckpoint(dir, stage, message);
+  };
   const saveProgress = () => store.upsertGroup({
     ...record, repairsUsed, status: "executing", headSha: startingSha, treeSha: null,
   });
@@ -297,7 +315,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
         .map((i) => `[${i.id}] ${i.description} (${i.evidence})`);
       return { ok: res.ok && !blockingFindings.length, summary: res.error || res.summary, blockingFindings };
     },
-    onCheckpointCommit: (dir, stage, message) => { commitLocalCheckpoint(dir, stage, message); },
+    onCheckpointCommit: (dir, stage, message) => { checkpoint(dir, stage, message); },
   };
   const result = await runFactory({
     rootDir: workDir, initiativeId, ...roles, mockHandler: opts.mockHandler,
@@ -312,9 +330,9 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
   if (oversize || (needsPerson && !approvedEdit)) {
     // The refusal adds an audit row. Keep the edit addressable at the clean
     // checkpoint while retaining its original parent for review and merge.
-    const checkpoint = commitLocalCheckpoint(workDir, "paused", "await group size approval");
-    if (checkpoint && pending) {
-      store.savePendingEdit({ ...pending, baseSha: checkpoint });
+    const paused = checkpoint(workDir, "paused", "await group size approval");
+    if (paused && pending) {
+      store.savePendingEdit({ ...pending, baseSha: paused });
       store.clearPendingEdit(pending);
     }
     const frozen = freezeCleanCandidate(workDir);

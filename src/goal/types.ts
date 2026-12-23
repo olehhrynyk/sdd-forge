@@ -144,7 +144,8 @@ export type GoalDeliveryMode = "local_handoff" | "mode_b_pr";
 /** How far delivery got. Kept apart from `GoalStatus`, so an error during delivery never sends a goal back to building. */
 export type GoalDeliveryPhase = "none" | "pr_open" | "merged" | "post_merge_verifying" | "delivered";
 export type GoalGroupEngine = "sdd-full" | "direct-fix";
-export type GoalGroupStatus = "pending" | "executing" | "completed" | "failed";
+/** `executed`: finished on a branch of its own, and not yet part of the goal's branch. */
+export type GoalGroupStatus = "pending" | "executing" | "executed" | "completed" | "failed";
 
 export interface GoalGroupDependency {
   from: string;
@@ -206,6 +207,13 @@ export interface GoalGroupRecord {
   repairsUsed: number;
   /** SHA-256 of the artifacts of this group at `headSha`, by `ref`. Read and written with the helpers in store.ts. */
   artifactDigestsJson?: string | null;
+  /** The folder and the branch of a group that is built next to others. */
+  worktreeDir?: string | null;
+  branchName?: string | null;
+  /** The commit on the goal's branch that brought the group in. */
+  integratedSha?: string | null;
+  /** A `GoalIntegrationIntent`. Read and written with the helpers in store.ts. */
+  integrationIntentJson?: string | null;
   updatedAt: string;
 }
 
@@ -302,6 +310,14 @@ export interface GoalRefreshIntent {
   createdAt: string;
 }
 
+/** Written before an executed group is brought into the goal's branch, so a crash in the middle brings it in once. */
+export interface GoalIntegrationIntent {
+  oldHeadSha: string;
+  groupHeadSha: string;
+  expectedTreeSha: string;
+  createdAt: string;
+}
+
 /** Written before a repair starts. Resuming takes this one up again instead of using up another. */
 export interface GoalActiveRepair {
   repairOrdinal: number;
@@ -362,6 +378,8 @@ export interface GoalRunRecord {
   postMergeTreeSha?: string | null;
   /** JSON list of the pull requests this run gave up for another one. */
   supersededPrIdsJson?: string | null;
+  /** What was set with `--max-parallel`. It wins over goal.yaml, also when the goal is resumed. */
+  maxParallelGroups?: number | null;
   createdAt: string;
   updatedAt: string;
 }

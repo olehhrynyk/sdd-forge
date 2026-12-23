@@ -9,13 +9,14 @@ import { loadProject } from "../../loader.ts";
 import { checkCrossVendorReview, resolveRoleDriver, resolveRoleModel, type RoleFlag } from "../../models.ts";
 import { runCommand } from "../../run-command.ts";
 import type { FactoryDriverId, FactoryPresetId } from "../../types.ts";
-import { createGoalMeteredDriver, goalStepId, readonlyCallDigest } from "../metered-driver.ts";
+import { createGoalMeteredDriver, type GoalLaneOptions, goalStepId, readonlyCallDigest } from "../metered-driver.ts";
 import { DEFAULT_GROUP_ID, type GoalStore } from "../store.ts";
 import type { GoalOutcomeIntent, GoalSpec, VerificationPlan } from "../types.ts";
 import { truthMapPointers } from "../truth-map.ts";
 import { installWorktreeLocalExcludes } from "./direct-fix.ts";
 
-export interface FactoryEngineRunOptions {
+/** With `GoalLaneOptions`, for a group that is built next to others. */
+export interface FactoryEngineRunOptions extends GoalLaneOptions {
   /** Coordinator-owned goal worktree directory (where Factory executes). */
   workDir: string;
   goalRunId: string;
@@ -52,6 +53,9 @@ export interface FactoryEngineRunOptions {
   onRepairConsumed?: (repairsUsed: number) => void;
   onEvent?: (msg: string) => void;
 }
+
+export const laneOptionsOf = ({ maxParallel, activeLanes, signal, onWaitForBudget, onSettled }: GoalLaneOptions): GoalLaneOptions =>
+  ({ maxParallel, activeLanes, signal, onWaitForBudget, onSettled });
 
 export interface FactoryEngineRunResult {
   status:
@@ -252,8 +256,9 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
 
   // Authoritative replan-safe aggregate budget check before starting any Factory call (Slice 1)
   const limit = opts.cumulativeLimitUsd ?? null;
-  const factoryMaxCostUsd = opts.store.computeRemainingLimitForInitiative(opts.goalRunId, opts.initiativeId, limit);
-  if ((factoryMaxCostUsd !== null && factoryMaxCostUsd <= 0) || (limit !== null && opts.store.totalCommittedSpendUsd(opts.goalRunId) >= limit)) {
+  // Without what other groups have only set aside: this limit stays the same until the group ends, and most of that comes back
+  const factoryMaxCostUsd = opts.store.computeSettledLimitForInitiative(opts.goalRunId, opts.initiativeId, limit);
+  if ((factoryMaxCostUsd !== null && factoryMaxCostUsd <= 0) || (limit !== null && opts.store.settledSpendUsd(opts.goalRunId) >= limit)) {
     return {
       status: "BUDGET_EXCEEDED",
       problemCode: "budget",
@@ -301,6 +306,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
       limitUsd: limit,
       governor: opts.governor,
       ledger: { rootDir: opts.workDir, project: project.config.project.id },
+      ...laneOptionsOf(opts),
       metadata: { allowSameVendor },
     });
 
