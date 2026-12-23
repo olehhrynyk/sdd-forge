@@ -29,8 +29,11 @@ const NEWEST_KNOWN: Record<string, string> = {
 /** A model of a vendor, however it is written: `opus`, `claude-opus-5-5`, `latest:opus`. Not a name somebody gave their own. */
 export function isKnownModel(name: string): boolean {
   if (Object.hasOwn(NEWEST_KNOWN, name.replace(/^latest:/, "")) || name === "tool-default") return true;
-  const parsed = /^(?:claude|gpt|gemini)-[a-z0-9.-]+$/.test(name) ? parseModelId(name) : null;
-  return parsed !== null && Object.hasOwn(NEWEST_KNOWN, parsed.family);
+  const family =
+    /^claude-([a-z]+)-\d{1,2}(?:-\d{1,2})?(?:-20\d{6})?$/.exec(name) ??
+    /^gpt-\d{1,2}(?:\.\d{1,2})?-([a-z]+)$/.exec(name) ??
+    /^gemini(?:-\d{1,2}(?:\.\d{1,2})?)?-([a-z]+)(?:-(?:low|medium|high|xhigh))?$/.exec(name);
+  return family !== null && Object.hasOwn(NEWEST_KNOWN, family[1]);
 }
 
 /** Runs a CLI and returns its output. Tests replace it. */

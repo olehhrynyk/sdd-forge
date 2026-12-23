@@ -7,7 +7,7 @@ import { describeSettings, renderProblemSummary, summarizeProblems } from "../sr
 import type { Problem } from "../src/factory/problems.ts";
 import { appendFactoryRunLog } from "../src/factory/reliability.ts";
 import { recordTrustOutcome } from "../src/factory/trust-ledger.ts";
-import { frameworkBuild } from "../src/framework.ts";
+import { frameworkBuild, isOurBuild } from "../src/framework.ts";
 import { isKnownModel } from "../src/latest-models.ts";
 import { loadProject } from "../src/loader.ts";
 import { onboardProject } from "../src/onboard.ts";
@@ -69,6 +69,29 @@ describe("What went wrong", () => {
     expect(renderProblemSummary(summary(dir))).toContain("Last 30 days: 2 runs, 3 merges (2 still there, 1 undone)");
   });
 
+  test("counts a run that only the incidents know, and a merge that was recorded in two ways", () => {
+    const dir = starter();
+    appendFactoryRunLog(dir, { runId: "factory-1", initiativeId: "a", status: "BLOCKED", driver: "mock", steps: 1, fixCycles: 0, tokens: 0, costUsd: 0 });
+    problem(dir, 1, "factory-1", { code: "tests-failed" });
+    problem(dir, 1, "factory-2", { code: "run-interrupted" }); // Ended before it could be logged
+    problem(dir, 1, "command-3", { code: "sdd-crashed" }); // No run
+    recordTrustOutcome(dir, { initiative_id: "a", pr_id: "PR-1", commit_sha: "abc1234", outcome: "merged" });
+    recordTrustOutcome(dir, { initiative_id: "a", pr_id: "PR-1", outcome: "merged" });
+    expect(summary(dir)).toMatchObject({ runs: 2, merges: 1, mergesUndone: 0 });
+    recordTrustOutcome(dir, { initiative_id: "a", pr_id: "PR-1", outcome: "reverted" });
+    expect(summary(dir)).toMatchObject({ merges: 1, mergesUndone: 1 });
+  });
+
+  test("is quick with very large records", () => {
+    const dir = starter();
+    const line = (i: number) => JSON.stringify({ timestamp: ago(1), initiative_id: `i${i}`, pr_id: `PR-${i}`, commit_sha: `c${i}`, outcome: i % 10 === 0 ? "reverted" : "merged" });
+    fs.mkdirSync(path.join(dir, ".sdd/audit"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".sdd/audit/trust-outcomes.jsonl"), `${Array.from({ length: 60_000 }, (_, i) => line(i)).join("\n")}\n`);
+    const started = performance.now();
+    expect(summary(dir).merges).toBe(54_000);
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
   test("tells which other versions recorded something", () => {
     const dir = starter();
     problem(dir, 1, "r1", { code: "busy" });
@@ -104,6 +127,18 @@ describe("Settings", () => {
     expect(Object.keys(settings).filter((name) => name.includes("self_improve"))).toEqual([]);
   });
 
+  test("shows a check that was switched off, another tool for the last step, and a setting without effect", () => {
+    const { config } = loadProject(onboarded(["data-engineering"]));
+    const shown = () => Object.fromEntries(describeSettings(config).map((s) => [s.name, s.value]));
+    expect(shown()).not.toContainAnyKeys(["quality_checks.etl.enabled", "factory.verifier_fallback_driver", "factory.budgets.per_worker_timeout_ms"]);
+    config.quality_checks!.etl!.enabled = false;
+    config.factory!.verifier_fallback_driver = "codex-cli";
+    config.factory!.budgets!.per_worker_timeout_ms = 30_000;
+    expect(shown()).toMatchObject({ "quality_checks.etl.enabled": "no", "factory.verifier_fallback_driver": "codex-cli", "factory.budgets.per_worker_timeout_ms": "30000 (no effect, factory.preset decides)" });
+    delete config.factory!.preset;
+    expect(shown()["factory.budgets.per_worker_timeout_ms"]).toBe("30000");
+  });
+
   test("the schema knows the values it shows, and new projects still pass it", () => {
     const dir = onboarded(["data-engineering", "open-data-product"]);
     expect(validateProjectSchemas(dir).results.flatMap((r) => r.issues)).toEqual([]);
@@ -118,8 +153,21 @@ test("which tool and model each role uses, but not a name somebody gave their ow
   expect(agents.map((a) => a.with)).toEqual(["claude-cli, opus, high effort", "codex-cli, gpt-6.3-astra, high effort", "claude-cli, a model of your own, an effort of your own"]);
   expect(agents[1].roles).toEqual(["implementer"]);
 
-  for (const name of ["opus", "claude-opus-5-5", "latest:sol", "gpt-6.2-sol", "gemini-4-neon-high", "tool-default"]) expect({ name, known: isKnownModel(name) }).toEqual({ name, known: true });
-  for (const name of ["acme", "claude-acme", "gpt-acme-5", "anthropic/claude-opus-5-5", "my-claude-opus-5-5", "opus for Ann", "latest:acme", ""]) expect({ name, known: isKnownModel(name) }).toEqual({ name, known: false });
+  // What really runs, with the environment of this machine
+  const before = process.env.SDD_CODEX_MODEL;
+  try {
+    project.config.model_policy.roles!.implementer.effort = "ultra";
+    process.env.SDD_CODEX_MODEL = "gpt-6.2-sol";
+    expect(summarizeProblems(dir, project).agents[1].with).toBe("codex-cli, gpt-6.2-sol, ultra effort");
+    process.env.SDD_CODEX_MODEL = "gpt-acme";
+    expect(summarizeProblems(dir, project).agents[1].with).toBe("codex-cli, a model of your own, ultra effort");
+  } finally {
+    if (before === undefined) delete process.env.SDD_CODEX_MODEL;
+    else process.env.SDD_CODEX_MODEL = before;
+  }
+
+  for (const name of ["opus", "claude-opus-5-5", "latest:sol", "gpt-6.2-sol", "gemini-4-neon-high", "gemini-helium-high", "claude-opus-5-5-20261201", "tool-default"]) expect({ name, known: isKnownModel(name) }).toEqual({ name, known: true });
+  for (const name of ["acme", "claude-acme", "gpt-acme-5", "anthropic/claude-opus-5-5", "my-claude-opus-5-5", "opus for Ann", "latest:acme", "", "gpt-6.3-astra-555-123-4567", "claude-opus-5-5-19800101", "claude-5551234567-opus", "gemini-4-neon-acme", "gpt-5551234567-sol"]) expect({ name, known: isKnownModel(name) }).toEqual({ name, known: false });
 });
 
 describe("Nothing about the project gets in", () => {
@@ -145,6 +193,7 @@ describe("Nothing about the project gets in", () => {
     const settings = describeSettings(config);
     expect(settings.length).toBeGreaterThan(40);
     expect(settings.filter((s) => MARK.test(`${s.name} ${s.value}`))).toEqual([]);
+    expect(describeSettings({ factory: { budgets: { max_tokens: 5551234567, max_cost_usd: 1.5551234567 } } } as never)).toHaveLength(1);
     // A wrong value where a choice belongs is free text as well
     expect(describeSettings({ governance: { profile: "acme" }, factory: { max_fix_cycles: "acme", vcs: { provider: "acme" }, runner: ["local", "acme"] } } as never)).toEqual([{ name: "domain_packs", value: "none" }]);
   });
@@ -166,11 +215,13 @@ describe("Nothing about the project gets in", () => {
     doc.schema = [{ name: "MARKER_orders", properties: [{ name: "ann@example.org", logicalType: "string", quality: [{ type: "acme", description: "MARKER" }, { type: "sql", query: "select hunter2" }] }] }];
     fs.writeFileSync(path.join(dir, "contracts", contract), Bun.YAML.stringify(doc));
     recordIncident(dir, { runId: "MARKER", initiativeId: "acme-7", kind: "event", failureClass: "MARKER", problem: { code: "busy", stage: "acme" as never }, sample: "/Users/ann/orders.sql hunter2" });
+    // Every part of a record, as somebody could write it by hand
+    recordIncident(dir, { timestamp: `${new Date().toUTCString()} (acme payroll)`, runId: "MARKER 2", initiativeId: "acme", kind: "event", failureClass: "x", problem: { code: "busy" } });
     recordTrustOutcome(dir, { initiative_id: "acme-7", pr_id: "MARKER", branch: "acme/7", commit_sha: "abc1234", outcome: "merged", actor: "ann@example.org", note: "MARKER" });
     appendFactoryRunLog(dir, { runId: "MARKER", initiativeId: "acme", status: "MARKER", driver: "acme", steps: 1, fixCycles: 0, tokens: 1, costUsd: 0, note: "MARKER" });
 
     const s = summary(dir);
-    expect(s).toMatchObject({ runs: 1, merges: 1, problems: [{ code: "busy", count: 1, stages: [] }] });
+    expect(s).toMatchObject({ runs: 1, merges: 1, problems: [{ code: "busy", count: 2, stages: [], last: expect.stringMatching(/^\d{4}-\d\d-\d\dT[\d:.]+Z$/) }] });
     expect(s.contracts).toMatchObject({ contracts: [{ version: "of an unknown version", count: 1 }], tables: 1, columns: 1, rules: [{ type: "other", count: 1 }, { type: "sql", count: 1 }] });
     const text = renderProblemSummary(s);
     expect(text).toContain("1 table, 1 column, 2 quality rules (other 1, sql 1)");
@@ -178,6 +229,41 @@ describe("Nothing about the project gets in", () => {
     expect(MARK.test(JSON.stringify(s))).toBe(false);
   });
 });
+
+test("an ODPS version without quotes, and a version a company gave its own copy", () => {
+  const dir = onboarded(["data-engineering", "open-data-product"]);
+  fs.writeFileSync(path.join(dir, "odps.yaml"), 'schema: "https://opendataproducts.org/v4.0/schema/odps.yaml"\nversion: 4.0\nproduct:\n  details:\n    en:\n      name: Orders\n      productID: orders\n      visibility: private\n      status: draft\n      type: dataset\n');
+  expect(summary(dir).contracts?.product).toBe("ODPS (ODPI) 4");
+
+  const own = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-summary-own-"));
+  temp.push(own);
+  for (const part of ["src", "schemas", "skills", "adapters", "scripts", "package.json"]) fs.cpSync(path.join(REPO_ROOT, part), path.join(own, part), { recursive: true });
+  fs.writeFileSync(path.join(own, "package.json"), fs.readFileSync(path.join(own, "package.json"), "utf8").replace(/"version": "[^"]+"/, '"version": "0.1.0-acme.1"'));
+  const res = runCommand([process.execPath, path.join(own, "src/cli.ts"), "factory", "problems", "--root", starter()]);
+  expect(res.stdout.toString()).toStartWith("SDD Forge of your own\n");
+  expect(isOurBuild("0.1.0 (bc4419e)")).toBe(true);
+  for (const other of ["0.1.0-acme.1", "0.1.0 (acme)", "5551234567.0.0", "0.1.0 (bc4419e) acme"]) expect({ other, ours: isOurBuild(other) }).toEqual({ other, ours: false });
+}, 30_000);
+
+test("an error of the command names nothing either", () => {
+  const run = (dir: string) => {
+    const res = runCommand([process.execPath, path.join(REPO_ROOT, "src/cli.ts"), "factory", "problems", "--root", dir]);
+    return { exitCode: res.exitCode, text: res.stdout.toString() + res.stderr.toString() };
+  };
+  const broken = onboarded();
+  const config = path.join(broken, ".sdd/config.yaml");
+  const text = fs.readFileSync(config, "utf8");
+  for (const wrong of [text.replace(/domain_packs:[\s\S]*?\nstack:/, 'domain_packs:\n  - id: "acme"\n    path: "private/payroll.yaml"\nstack:'), `${text}\n  acme: [payroll`, "domain_packs: acme"]) {
+    fs.writeFileSync(config, wrong);
+    const { exitCode, text: said } = run(broken);
+    expect(exitCode).toBe(1);
+    expect(said).toContain("so there is no summary");
+    expect(said).not.toMatch(/acme|payroll|sdd-summary/);
+  }
+  const nothing = fs.mkdtempSync(path.join(os.tmpdir(), "acme-payroll-"));
+  temp.push(nothing);
+  expect(run(nothing).text).not.toMatch(/acme|payroll/);
+}, 30_000);
 
 test("the command prints it, and says what is wrong with --days", () => {
   const dir = starter();

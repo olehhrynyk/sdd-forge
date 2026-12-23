@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { frameworkBuild } from "../framework.ts";
+import { frameworkBuild, isOurBuild } from "../framework.ts";
 import { lockedAppendLineSync, resolveRepoStateDir } from "./concurrency.ts";
 import type { FailureOwnerLayer } from "./reliability.ts";
 import { isProblemCode, isStage, type Problem, type ProblemCode } from "./problems.ts";
@@ -209,8 +209,6 @@ function defaultClassifyLayer(failureClass: string, sample: string): { layer: Fa
   return { layer: "Loop", subsystem: "implementation-loop" };
 }
 
-/** What `frameworkBuild` writes. */
-const VERSION = /^\d+\.\d+\.\d+(?: \([0-9a-f]{7}\))?$/;
 /** Only known codes and stages: whatever is written here may be passed on. */
 const readProblem = (code: unknown, stage: unknown): Pick<IncidentEntry, "code" | "stage"> => ({
   code: isProblemCode(code) ? code : "other",
@@ -311,7 +309,7 @@ export function readIncidents(
         subsystem: String(parsed.subsystem ?? "general"),
         sample: sanitizeIncidentSample(String(parsed.sample ?? ""), 140),
         ...readProblem(parsed.code, parsed.stage),
-        ...(VERSION.test(String(parsed.version)) ? { version: parsed.version } : {}),
+        ...(isOurBuild(String(parsed.version)) ? { version: parsed.version } : {}),
       });
     } catch {
       // Ignore malformed JSONL line

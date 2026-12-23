@@ -1124,9 +1124,16 @@ async function main() {
         console.error("--days needs a whole number of days, for example --days 90.");
         process.exit(1);
       }
-      const project = loadProject(rootDir, { initiativeId });
-      noticeAftermath(rootDir, project);
-      console.log(renderProblemSummary(summarizeProblems(rootDir, project, { days })));
+      try {
+        const project = loadProject(rootDir, { initiativeId });
+        noticeAftermath(rootDir, project);
+        console.log(renderProblemSummary(summarizeProblems(rootDir, project, { days })));
+      } catch (err) {
+        noteCommandError(rootDir, err, "factory");
+        // Whatever this command prints may be passed on, and the error can name files and folders
+        console.error(commandHint("The settings of this project cannot be read, so there is no summary. `bun src/cli.ts factory status` says why. That text is only for yourself."));
+        process.exit(1);
+      }
       return;
     }
 

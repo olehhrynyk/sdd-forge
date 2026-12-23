@@ -119,8 +119,33 @@ export function readTrustOutcomes(rootDir: string): TrustOutcomeEntry[] {
 }
 
 /** Without reverts that were taken back. */
-export const standingOutcomes = (rootDir: string): TrustOutcomeEntry[] =>
-  readTrustOutcomes(rootDir).filter((e, i, list) => e.outcome !== "reverted" || !list.slice(i + 1).some((later) => later.outcome === "restored" && later.commit_sha === e.commit_sha));
+export function standingOutcomes(rootDir: string): TrustOutcomeEntry[] {
+  const restored = new Set<string>();
+  // From the end, where a restored change says that the reverts before it no longer count
+  return readTrustOutcomes(rootDir)
+    .toReversed()
+    .filter((e) => {
+      if (e.outcome === "restored" && e.commit_sha) restored.add(e.commit_sha);
+      return e.outcome !== "reverted" || !e.commit_sha || !restored.has(e.commit_sha);
+    })
+    .toReversed();
+}
+
+/** Merges since a time, and how many of them were undone. One that was recorded twice, or once without its commit, is one. */
+export function countMerges(outcomes: TrustOutcomeEntry[], isIn: (time: string) => boolean): { merges: number; undone: number } {
+  const namesOf = (o: TrustOutcomeEntry) => [...(o.commit_sha ? [`commit ${o.commit_sha}`] : []), ...(o.pr_id ? [`pr ${o.initiative_id} ${o.pr_id}`] : []), ...(!o.commit_sha && !o.pr_id ? [`initiative ${o.initiative_id}`] : [])];
+  const found = new Map<string, { undone: boolean; recent: boolean }>();
+  for (const o of outcomes) {
+    if (o.outcome !== "merged") continue;
+    const names = namesOf(o);
+    const merge = names.map((n) => found.get(n)).find(Boolean) ?? { undone: false, recent: false };
+    merge.recent ||= isIn(o.timestamp);
+    for (const name of names) found.set(name, merge);
+  }
+  for (const o of outcomes) if (o.outcome === "reverted") for (const name of namesOf(o)) if (found.has(name)) found.get(name)!.undone = true;
+  const recent = [...new Set(found.values())].filter((m) => m.recent);
+  return { merges: recent.length, undone: recent.filter((m) => m.undone).length };
+}
 
 /**
  * Evaluates rolling revert & escaped-defect rate over the most recent `windowSize` landed/reverted

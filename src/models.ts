@@ -44,6 +44,9 @@ const EFFORTS: Partial<Record<FactoryDriverId, string[]>> = {
   openhands: [],
 };
 
+/** Every effort some tool accepts, and the word for its own setting. */
+export const isKnownEffort = (effort: string): boolean => effort === OWN_EFFORT || Object.values(EFFORTS).some((list) => list!.includes(effort));
+
 /** A value on the command line: for every role, for one tool, and/or for one role. */
 export interface RoleFlag {
   all?: string;

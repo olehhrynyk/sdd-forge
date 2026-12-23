@@ -2,15 +2,16 @@ import path from "node:path";
 import configSchema from "../../schemas/config.schema.json";
 import { asObject, entriesOf, type Obj, readTables } from "../data-product/contract.ts";
 import { PRODUCT_FILE, readProjectProduct } from "../data-product/project.ts";
-import { frameworkBuild } from "../framework.ts";
+import { frameworkBuild, isOurBuild } from "../framework.ts";
 import { isKnownModel } from "../latest-models.ts";
-import { FACTORY_ROLES, resolveRoleDriver, resolveRoleModel } from "../models.ts";
+import { FACTORY_ROLES, isKnownEffort, resolveRoleDriver, resolveRoleModel } from "../models.ts";
 import { DOMAIN_PACKS } from "../onboard.ts";
 import type { FactoryDriverId, LoadedProject } from "../types.ts";
 import { INCIDENTS_LEDGER_REL_PATH, readIncidents } from "./incidents.ts";
 import { type ProblemCode, PROBLEMS, type Stage } from "./problems.ts";
+import { getFactoryPreset } from "./presets.ts";
 import { readRunLedger } from "./reliability.ts";
-import { standingOutcomes } from "./trust-ledger.ts";
+import { countMerges, standingOutcomes } from "./trust-ledger.ts";
 
 /**
  * What went wrong lately, in a form a person may pass on although the project is private: codes, counts, stages, versions
@@ -55,9 +56,10 @@ export function summarizeProblems(rootDir: string, project: LoadedProject, optio
   const days = options.days ?? 30;
   const now = options.now ?? Date.now();
   const isIn = (time: string, end: number) => Date.parse(time) > end - days * DAY && Date.parse(time) <= end;
+  const isRecent = (time: string) => isIn(time, now);
 
   const incidents = readIncidents(rootDir);
-  const recent = incidents.filter((i) => isIn(i.timestamp, now));
+  const recent = incidents.filter((i) => isRecent(i.timestamp));
   const earlier = incidents.filter((i) => isIn(i.timestamp, now - days * DAY));
   const runsOf = (list: typeof incidents) => new Set(list.map((i) => i.run_id)).size;
   const problems = [...Map.groupBy(recent, (i) => i.code)].map(([code, list]) => ({
@@ -65,19 +67,22 @@ export function summarizeProblems(rootDir: string, project: LoadedProject, optio
     count: runsOf(list),
     before: runsOf(earlier.filter((i) => i.code === code)),
     stages: [...Map.groupBy(list.filter((i) => i.stage), (i) => i.stage as Stage)].map(([stage, of]) => ({ stage, count: runsOf(of) })).sort((a, b) => b.count - a.count),
-    last: list.map((i) => i.timestamp).sort().at(-1)!,
+    // Written anew: a date can have a comment in it
+    last: new Date(Math.max(...list.map((i) => Date.parse(i.timestamp)))).toISOString(),
   }));
 
-  const version = frameworkBuild();
-  const outcomes = standingOutcomes(rootDir);
-  const merged = new Set(outcomes.filter((o) => o.outcome === "merged" && isIn(o.timestamp, now)).map((o) => o.commit_sha ?? `${o.initiative_id} ${o.pr_id}`));
-  const undone = new Set(outcomes.filter((o) => o.outcome === "reverted").map((o) => o.commit_sha ?? `${o.initiative_id} ${o.pr_id}`));
+  const build = frameworkBuild();
+  const version = isOurBuild(build) ? build : "of your own";
+  const { merges, undone } = countMerges(standingOutcomes(rootDir), isRecent);
+  // A run that was interrupted or ended by an error is only in the incidents. Other events have ids of another form
+  const runs = new Set(recent.filter((i) => i.run_id.startsWith("factory-")).map((i) => i.run_id));
+  for (const r of readRunLedger(rootDir)) if (r.status !== "NO_CHANGE" && isRecent(r.timestamp)) runs.add(r.runId);
   return {
     version,
     days,
-    runs: readRunLedger(rootDir).filter((r) => r.status !== "NO_CHANGE" && isIn(r.timestamp, now)).length,
-    merges: merged.size,
-    mergesUndone: [...merged].filter((m) => undone.has(m)).length,
+    runs: runs.size,
+    merges,
+    mergesUndone: undone,
     problems: problems.sort((a, b) => b.count - a.count || a.code.localeCompare(b.code)),
     otherVersions: [...Map.groupBy(recent, (i) => i.version ?? "older")].filter(([v]) => v !== version).map(([v, list]) => ({ version: v, records: list.length })),
     agents: describeAgents(project),
@@ -92,8 +97,8 @@ function describeAgents(project: LoadedProject): ProblemSummary["agents"] {
   const main: FactoryDriverId = project.config.factory?.driver ?? "mock";
   const byTool = Map.groupBy(FACTORY_ROLES, (role) => {
     const driver = resolveRoleDriver(project, role, main);
-    const { asked, effort } = resolveRoleModel(project, role, driver, { ignoreEnv: true });
-    const own = [isKnownModel(asked) ? asked : "a model of your own", ["low", "medium", "high", "xhigh", "max", "session"].includes(effort) ? `${effort} effort` : "an effort of your own"];
+    const { asked, effort } = resolveRoleModel(project, role, driver);
+    const own = [isKnownModel(asked) ? asked : "a model of your own", isKnownEffort(effort) ? `${effort} effort` : "an effort of your own"];
     return [isOneOf(driver, factorySchema.driver) ? driver : "a tool of your own", ...(driver === "mock" ? [] : own)].join(", ");
   });
   return [...byTool].map(([tool, roles]) => ({ with: tool, roles: [...roles] }));
@@ -117,7 +122,8 @@ function safeValue(value: unknown, schema: Schema): string | undefined {
   if (schema.enum) return isOneOf(value, schema) ? String(value) : undefined;
   if (schema.oneOf) return schema.oneOf.map((s) => safeValue(value, s)).find((v) => v !== undefined);
   if (schema.type === "boolean" && typeof value === "boolean") return value ? "yes" : "no";
-  if ((schema.type === "integer" || schema.type === "number") && typeof value === "number") return String(value);
+  // No setting needs more digits. A phone number does
+  if ((schema.type === "integer" || schema.type === "number") && typeof value === "number") return Math.abs(value) < 1e9 && String(value).length <= 10 ? String(value) : undefined;
   if (schema.type === "array" && schema.items && Array.isArray(value) && value.length > 0) {
     const values = value.map((v) => safeValue(v, schema.items!));
     return values.every((v) => v !== undefined) ? values.join(", ") : undefined;
@@ -127,26 +133,30 @@ function safeValue(value: unknown, schema: Schema): string | undefined {
 
 /** Worth telling whatever they are. */
 const ALWAYS = new Set(["governance.profile", "stack.runtimes", "factory.preset", "factory.autonomy_rung", "factory.review_every_phase", "factory.qa_mode", "factory.vcs.provider"]);
-/** What \`sdd onboard\` writes although it is not the built-in value, or what follows from the packs. */
-const USUAL: Record<string, string[]> = {
-  "project.issue_tracker.kind": ["local"],
-  "governance.doubt_driven.enabled": ["yes"],
-  "governance.doubt_driven.max_cycles": ["3"],
-  "governance.token_budget.amendment_max": ["45000"],
-  "governance.token_budget.partial_rerun_max": ["110000"],
-  "governance.token_budget.full_rerun_max": ["270000"],
-  "adapters.spec_engine.id": ["openspec"],
-  "adapters.spec_engine.sync_mode": ["canonical-primary"],
-  "stack.spec_engines": ["openspec"],
-  "stack.factory": ["headless"],
-  "quality_checks.etl.enabled": ["yes", "no"],
-  "quality_checks.ai.enabled": ["yes", "no"],
+/** What `sdd onboard` writes although it is not the built-in value. */
+const USUAL: Record<string, string> = {
+  "project.issue_tracker.kind": "local",
+  "governance.doubt_driven.enabled": "yes",
+  "governance.doubt_driven.max_cycles": "3",
+  "governance.token_budget.amendment_max": "45000",
+  "governance.token_budget.partial_rerun_max": "110000",
+  "governance.token_budget.full_rerun_max": "270000",
+  "adapters.spec_engine.id": "openspec",
+  "adapters.spec_engine.sync_mode": "canonical-primary",
+  "stack.spec_engines": "openspec",
+  "stack.factory": "headless",
 };
-/** Told with the agents. */
-const TOOLS = new Set(["factory.driver", "factory.verifier_fallback_driver"]);
 
 export function describeSettings(config: LoadedProject["config"]): ProblemSummary["settings"] {
   const found: ProblemSummary["settings"] = [];
+  const packs = (config.domain_packs ?? []).filter((p) => p.enabled !== false).map((p) => p.id);
+  const has = (...ids: string[]) => (ids.some((id) => packs.includes(id)) ? "yes" : "no");
+  const usual: Record<string, string | undefined> = {
+    ...USUAL,
+    "quality_checks.etl.enabled": has("data-engineering", "open-data-product"),
+    "quality_checks.ai.enabled": has("ai-data-product"),
+    "factory.verifier_fallback_driver": config.factory?.driver,
+  };
   const walk = (value: unknown, schema: Schema, name: string) => {
     if (schema.properties) {
       const holder = asObject(value);
@@ -157,11 +167,12 @@ export function describeSettings(config: LoadedProject["config"]): ProblemSummar
       return;
     }
     const shown = safeValue(value, schema);
-    if (shown === undefined || TOOLS.has(name)) return;
-    if (ALWAYS.has(name) || (value !== schema.default && !USUAL[name]?.includes(shown))) found.push({ name, value: shown });
+    if (shown === undefined || name === "factory.driver") return; // The tools are told with the agents
+    // The preset has the last word about this one
+    const note = name === "factory.budgets.per_worker_timeout_ms" && getFactoryPreset(config.factory?.preset) ? " (no effect, factory.preset decides)" : "";
+    if (ALWAYS.has(name) || (value !== schema.default && usual[name] !== shown)) found.push({ name, value: `${shown}${note}` });
   };
   walk(config, configSchema as Schema, "");
-  const packs = (config.domain_packs ?? []).filter((p) => p.enabled !== false).map((p) => p.id);
   const known = packs.filter((id) => DOMAIN_PACKS.includes(id as never));
   const own = packs.length - known.length;
   return [{ name: "domain_packs", value: [...known, ...(own > 0 ? [`${own} of your own`] : [])].join(", ") || "none" }, ...found];
@@ -171,7 +182,8 @@ export function describeSettings(config: LoadedProject["config"]): ProblemSummar
 
 const STANDARDS: Record<string, string> = { "odps-bitol": "ODPS (Bitol)", "odps-odpi": "ODPS (ODPI)" };
 const RULE_TYPES = ["library", "sql", "text", "custom"];
-const versionOf = (value: unknown): string => /^v?(\d+(?:\.\d+){1,2})$/.exec(String(value))?.[1] ?? "of an unknown version";
+// `4.0` without quotes is the number 4
+const versionOf = (value: unknown): string => /^v?(\d{1,2}(?:\.\d{1,2}){0,2})$/.exec(String(value))?.[1] ?? "of an unknown version";
 
 function countContracts(rootDir: string): ContractCounts | undefined {
   const found = readProjectProduct(path.join(rootDir, PRODUCT_FILE));
