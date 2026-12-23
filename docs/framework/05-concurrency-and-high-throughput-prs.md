@@ -123,7 +123,8 @@ High-throughput autonomy is only safe when **trust is measured, not assumed**.
 
 1. **Append-Only Trust Ledger (`.sdd/audit/trust-outcomes.jsonl`):**
    - SDD Forge automatically logs `merged` (on PR landing) and `held` (when pausing at `gate_6_promote`).
-   - When a merged PR is later reverted or causes an escaped production defect, record it via CLI (or from a CI rollback hook):
+   - A merge that somebody undoes with `git revert`, locally or on the server, is found at the start of the next run and by `factory retro`, and logged as `reverted`. Fetch first if it was undone on the server.
+   - Record what Git cannot tell via CLI (or from a CI rollback hook): a change that was undone by hand, or an escaped production defect.
      ```bash
      bun src/cli.ts factory outcome --pr PR-14 --status reverted --note "Downstream dbt test failed after column rename"
      bun src/cli.ts factory outcome --pr PR-15 --status escaped_defect --undo-tier NO_UNDO --note "Null leak in mart"

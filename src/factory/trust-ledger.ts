@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AutonomyRung, TrustCalibrationConfig } from "../types.ts";
 import { lockedAppendLineSync, resolveRepoStateDir } from "./concurrency.ts";
+import { noteIncident } from "./incidents.ts";
 
 export type TrustOutcomeKind = "merged" | "reverted" | "escaped_defect" | "held";
 
@@ -11,6 +12,7 @@ export interface TrustOutcomeEntry {
   pr_id?: string;
   branch?: string;
   commit_sha?: string | null;
+  base_branch?: string;
   rung?: AutonomyRung | string;
   undo_tier?: "NO_UNDO" | "CLEANUP_UNDO" | "ONE_CLICK_UNDO";
   outcome: TrustOutcomeKind;
@@ -54,6 +56,7 @@ export function recordTrustOutcome(
     pr_id: entry.pr_id,
     branch: entry.branch,
     commit_sha: entry.commit_sha ?? null,
+    base_branch: entry.base_branch,
     rung: entry.rung,
     undo_tier: entry.undo_tier,
     outcome: entry.outcome,
@@ -63,6 +66,17 @@ export function recordTrustOutcome(
   const ledgerPath = path.join(rootDir, TRUST_LEDGER_REL_PATH);
   const lockPath = path.join(resolveRepoStateDir(rootDir), "locks", "trust-ledger.lock");
   lockedAppendLineSync(ledgerPath, null, JSON.stringify(full), lockPath);
+  if (full.outcome === "reverted" || full.outcome === "escaped_defect") {
+    noteIncident(rootDir, {
+      timestamp: full.timestamp,
+      runId: `after-merge-${full.commit_sha ?? full.pr_id ?? full.initiative_id}`,
+      initiativeId: full.initiative_id,
+      kind: "event",
+      failureClass: `AFTER_MERGE:${full.outcome}`,
+      problem: { code: full.outcome === "reverted" ? "merge-undone" : "bug-after-merge" },
+      sample: full.note ?? `${full.pr_id ?? full.initiative_id}`,
+    });
+  }
   return full;
 }
 
@@ -82,6 +96,7 @@ export function readTrustOutcomes(rootDir: string): TrustOutcomeEntry[] {
           pr_id: parsed.pr_id ? String(parsed.pr_id) : undefined,
           branch: parsed.branch ? String(parsed.branch) : undefined,
           commit_sha: parsed.commit_sha ?? null,
+          base_branch: parsed.base_branch ? String(parsed.base_branch) : undefined,
           rung: parsed.rung,
           undo_tier: parsed.undo_tier,
           outcome: parsed.outcome,

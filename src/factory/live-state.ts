@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { atomicWriteFileSync, resolveRepoStateDir } from "./concurrency.ts";
+import type { Stage } from "./problems.ts";
 
 export interface LiveWorkerEntry {
   workerKey: string;
@@ -30,7 +31,10 @@ export interface LiveRunState {
   pid: number;
   host: string;
   status: "running";
+  /** What it is doing, to show. */
   currentStage: string;
+  /** The stage of the project it works in. */
+  stage?: Stage;
   startedAt: string;
   updatedAt: string;
   activeWorkers: Record<string, LiveWorkerEntry>;
@@ -80,6 +84,13 @@ function sanitizeLabel(value: string | undefined, maxLen = 120): string {
     .slice(0, maxLen);
 }
 
+const running = new Set<LiveRunTracker>();
+/** A person who stops a run with Ctrl+C knows about it. Without this it would look like one that was killed. */
+function onInterrupt(): void {
+  for (const tracker of [...running]) tracker.finalize();
+  process.kill(process.pid, "SIGINT"); // Nobody listens any more, so this ends the process as usual
+}
+
 /**
  * Per-run, crash-safe live telemetry tracker (IMP-018).
  *
@@ -100,6 +111,7 @@ export class LiveRunTracker {
       initiativeId?: string;
       driver: string;
       currentStage?: string;
+      stage?: Stage;
     },
   ) {
     this.filePath = liveStatePath(rootDir, init.runId);
@@ -113,11 +125,14 @@ export class LiveRunTracker {
       host: os.hostname(),
       status: "running",
       currentStage: sanitizeLabel(init.currentStage ?? "startup", 80),
+      ...(init.stage ? { stage: init.stage } : {}),
       startedAt: nowIso,
       updatedAt: nowIso,
       activeWorkers: {},
     };
     this.persist();
+    if (running.size === 0) process.on("SIGINT", onInterrupt);
+    running.add(this);
   }
 
   private persist(): void {
@@ -131,8 +146,18 @@ export class LiveRunTracker {
     }
   }
 
+  get stage(): Stage | undefined {
+    return this.state.stage;
+  }
+
   setStage(stage: string): void {
     this.state.currentStage = sanitizeLabel(stage, 80) || this.state.currentStage;
+    this.persist();
+  }
+
+  enterStage(stage: Stage | undefined): void {
+    if (!stage || stage === this.state.stage) return;
+    this.state.stage = stage;
     this.persist();
   }
 
@@ -202,6 +227,7 @@ export class LiveRunTracker {
    */
   finalize(): void {
     this.disposed = true;
+    if (running.delete(this) && running.size === 0) process.off("SIGINT", onInterrupt);
     try {
       if (!fs.existsSync(this.filePath)) return;
       const onDisk = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as Partial<LiveRunState>;
@@ -275,4 +301,32 @@ export function readLiveRuns(
     }
   }
   return out;
+}
+
+/**
+ * The runs of a project whose process is gone, each handed out once: the file goes away with it. A run that ends by itself
+ * removes its file, also after an error.
+ */
+export function takeDeadRuns(rootDir: string, projectId: string): LiveRunState[] {
+  return takeRuns(rootDir, (run) => run.projectId === sanitizeLabel(projectId, 120) && isSameHostPidDead(run.pid, run.host));
+}
+
+/** A person stopped it: there is nothing to find later. */
+export function forgetRun(rootDir: string, pid: number): void {
+  takeRuns(rootDir, (run) => run.pid === pid && run.host === os.hostname());
+}
+
+function takeRuns(rootDir: string, which: (run: LiveRunState) => boolean): LiveRunState[] {
+  const dir = liveStateDir(rootDir);
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort().flatMap((file) => {
+    try {
+      const run = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as LiveRunState;
+      if (typeof run?.runId !== "string" || typeof run.pid !== "number" || !which(run)) return [];
+      fs.unlinkSync(path.join(dir, file)); // Fails for the second of two that look at the same time
+      return [run];
+    } catch {
+      return [];
+    }
+  });
 }

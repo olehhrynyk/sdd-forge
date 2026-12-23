@@ -12,6 +12,7 @@ import {
   type ConcurrencySlotHandle,
 } from "./concurrency.ts";
 import { runToolCapability } from "../tools-runner.ts";
+import { RunError } from "./problems.ts";
 import { listUncommittedFactoryFiles, stashFactoryChanges, unstageHeldFiles } from "./user-changes.ts";
 
 export interface TaskWorktree {
@@ -141,7 +142,7 @@ export function isGitRepoWithCommit(rootDir: string): boolean {
     if (top.ok && runGit(["rev-parse", "--verify", "HEAD"], rootDir).ok) return true;
     failure = top.ok ? "" : top.stderr || "it failed without a message";
   }
-  if (failure) throw new Error(`git does not answer in ${rootDir}: ${failure}`);
+  if (failure) throw new RunError("environment", `git does not answer in ${rootDir}: ${failure}`);
   return false; // No commit yet
 }
 
@@ -172,7 +173,7 @@ export function createTaskWorktree(
   );
   if (!add.ok) {
     fs.rmSync(worktreeRoot, { recursive: true, force: true });
-    throw new Error(`Failed to create git worktree for ${taskId}: ${add.stderr}`);
+    throw new RunError("environment", `Failed to create git worktree for ${taskId}: ${add.stderr}`);
   }
 
   // If rootDir is a subdirectory inside a monorepo, resolve the matching subdirectory inside the worktree
@@ -211,7 +212,7 @@ export function mergeTaskWorktree(rootDir: string, wt: TaskWorktree): { merged: 
   }
 
   const add = runGit(["add", "-A"], wt.workDir);
-  if (!add.ok) throw new Error(`git add failed in worktree ${wt.taskId}: ${add.stderr}`);
+  if (!add.ok) throw new RunError("environment", `git add failed in worktree ${wt.taskId}: ${add.stderr}`);
 
   const commit = runGit(
     [
@@ -225,7 +226,7 @@ export function mergeTaskWorktree(rootDir: string, wt: TaskWorktree): { merged: 
     ],
     wt.workDir,
   );
-  if (!commit.ok) throw new Error(`git commit failed in worktree ${wt.taskId}: ${commit.stderr}`);
+  if (!commit.ok) throw new RunError("environment", `git commit failed in worktree ${wt.taskId}: ${commit.stderr}`);
 
   const sha = runGit(["rev-parse", "--short", "HEAD"], wt.workDir).stdout;
 
@@ -251,7 +252,7 @@ export function mergeTaskWorktree(rootDir: string, wt: TaskWorktree): { merged: 
   if (!merge.ok) {
     runGit(["merge", "--abort"], rootDir);
     if (stashed) runGit(["stash", "pop"], rootDir);
-    throw new Error(`Merge conflict integrating worktree ${wt.taskId} (${wt.branchName}): ${merge.stderr}`);
+    throw new RunError("tasks-collided", `Merge conflict integrating worktree ${wt.taskId} (${wt.branchName}): ${merge.stderr}`);
   }
 
   if (stashed) {
@@ -398,7 +399,7 @@ export async function acquireInitiativeWorktree(opts: {
         // An earlier version kept these folders elsewhere, and SDD_GLOBAL_STATE_DIR can move them
         const usedBy = folderOfBranch(opts.rootDir, branchName);
         if (usedBy && path.basename(usedBy).startsWith("sdd-init-")) worktreeRoot = usedBy;
-        else if (usedBy) throw new Error(`'${branchName}' is checked out in ${usedBy}. Switch to another branch there first: git switch ${baseBranch}`);
+        else if (usedBy) throw new RunError("local-changes", `'${branchName}' is checked out in ${usedBy}. Switch to another branch there first: git switch ${baseBranch}`);
         // The folder may be left over from an earlier clone at this path, which git no longer knows about
         const alreadyExists =
           fs.existsSync(path.join(worktreeRoot, ".git")) && runGit(["rev-parse", "--git-dir"], worktreeRoot).ok;
@@ -412,7 +413,7 @@ export async function acquireInitiativeWorktree(opts: {
             : ["worktree", "add", "-b", branchName, worktreeRoot, baseBranch];
           const add = runGit(addArgs, opts.rootDir);
           if (!add.ok) {
-            throw new Error(`Failed to create initiative worktree for '${opts.initiativeId}': ${add.stderr}`);
+            throw new RunError("environment", `Failed to create initiative worktree for '${opts.initiativeId}': ${add.stderr}`);
           }
           isNew = true;
         }
