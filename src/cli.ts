@@ -90,12 +90,13 @@ import {
   getGoalStatus,
   OSS_GATE_ID,
   planGoalWithArchitect,
+  reopenGoalDelivery,
   runGoal,
 } from "./goal/coordinator.ts";
 import { PLAN_GATE_ID } from "./goal/architect.ts";
+import { estimateGroups, formatDraftedPlan } from "./goal/plan-report.ts";
 import { GoalStore } from "./goal/store.ts";
 import { initGoalScaffold, loadGoalSpecOnly, pinCheckerBlobs, saveVerificationPlan } from "./goal/spec.ts";
-import type { GoalDeliveryMode } from "./goal/types.ts";
 import type { StructuredReporterKind } from "./goal/types.ts";
 import { parseCommandArgs } from "./tools-runner.ts";
 import { buildFactoryRetro, emitPostmortemConstraints, skipUnchangedRun } from "./factory/reliability.ts";
@@ -125,7 +126,7 @@ import {
   setActiveProject,
   whyPersonMerges,
 } from "./loader.ts";
-import { findFlagProblems, SWITCHES } from "./cli-flags.ts";
+import { findFlagProblems, readGoalFlags, SWITCHES } from "./cli-flags.ts";
 import { finishFix } from "./fix-finish.ts";
 import { listOpenFixes, openNotes, startFix } from "./fix.ts";
 import { configuredRoleDrivers, findModelProblems, lookUpLatest, type ModelRunOptions, parseRoleFlag } from "./models.ts";
@@ -264,6 +265,13 @@ Usage:
   bun src/cli.ts models [--model <m>] [--effort <e>] [--preset <demo|prod>] [--driver <id>] [--refresh] [--json] [--root <dir>]
   bun src/cli.ts estimate [--model <m>] [--effort <e>] [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--json] [--root <dir>]
   bun src/cli.ts cost [--days <n>] [--no-sessions] [--json] | steps --sizes <small=3,large=1> [--model <m>] | now [--root <dir>]
+  bun src/cli.ts goal init --id <id> [--title "<t>"] [--goal "<g>"] [--base <branch>] [--max-cost <usd>]
+  bun src/cli.ts goal plan --id <id> --architect [--delivery <local|mode_b_pr>] [--provider <github|gitlab>] [--remote <name>] [--driver <id>] [--max-cost <usd>] [--json]
+  bun src/cli.ts goal plan --id <id> --command "<argv>" [--pin <files>] [--test-ids <ids>] [--reporter-kind <kind>] [--reporter-out <file>]
+  bun src/cli.ts goal approve --id <id> [--gate <gate_plan|gate_oss_adoption|gate_group_oversize|gate_6_promote|gate_open_pr|outcome:<id>>] [--actor <name>] [--group <id>] [--allow-manifests <files>] [--ack-baseline-pass] [--allow-pin-update] [--note "<why>"]
+  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--delivery <local|mode_b_pr>] [--provider <github|gitlab>] [--remote <name>] [--no-proof-cache] [--json]
+  bun src/cli.ts goal reopen <id> [--provider <github|gitlab>] [--remote <name>]
+  bun src/cli.ts goal status --id <id> [--json]
   bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
   bun src/cli.ts status [--initiative <id>] [--dag [path]] [--root <dir>]
   bun src/cli.ts docs [--out <path>] [--initiative <id>] [--root <dir>]
@@ -785,6 +793,18 @@ function readModelFlags(flags: Record<string, string | boolean>): ModelRunOption
   };
 }
 
+/** The reviewer of `sdd goal` also reviews code before it is merged, so it is not the same list as above. */
+function readGoalRoleDrivers(flags: Record<string, string | boolean>): Record<string, FactoryDriverId> {
+  const roleDrivers: Record<string, FactoryDriverId> = {};
+  if (typeof flags["implementer-driver"] === "string") roleDrivers.implementer = flags["implementer-driver"] as FactoryDriverId;
+  if (typeof flags["reviewer-driver"] === "string") {
+    roleDrivers.code_reviewer = flags["reviewer-driver"] as FactoryDriverId;
+    roleDrivers.stage_reviewer = flags["reviewer-driver"] as FactoryDriverId;
+  }
+  if (typeof flags["verifier-driver"] === "string") roleDrivers.verifier = flags["verifier-driver"] as FactoryDriverId;
+  return roleDrivers;
+}
+
 /** Stops on mistakes in the model settings, and finds out what `latest:<family>` stands for today. */
 async function settleModels(project: LoadedProject, driverId: FactoryDriverId, run: ReturnType<typeof readModelFlags>): Promise<void> {
   const problems = findModelProblems(project, driverId, run);
@@ -840,29 +860,26 @@ async function main() {
 
   if (command === "goal") {
     const goalId = typeof flags.id === "string" ? flags.id.trim() : positionals[2]?.trim() ?? "";
-    if (!subcommand || !["init", "plan", "run", "resume", "status", "approve"].includes(subcommand)) {
-      console.error("Usage: sdd goal <init|plan|run|resume|status|approve> --id <goal-id> [options]");
+    if (!subcommand || !["init", "plan", "run", "resume", "status", "approve", "reopen"].includes(subcommand)) {
+      console.error("Usage: sdd goal <init|plan|run|resume|status|approve|reopen> --id <goal-id> [options]");
       process.exit(1);
     }
     if (!goalId) {
       console.error(`Missing goal id: pass --id <goal-id> for 'sdd goal ${subcommand}'.`);
       process.exit(1);
     }
+    const chosen = readGoalFlags(flags);
+    const remote = typeof flags.remote === "string" ? flags.remote.trim() : undefined;
 
     if (subcommand === "init") {
       const title = typeof flags.title === "string" ? flags.title : goalId;
       const goalText = typeof flags.goal === "string" ? flags.goal : title;
-      const maxCost = typeof flags["max-cost"] === "string"
-        ? Number(flags["max-cost"])
-        : typeof flags["max-cost-usd"] === "string"
-          ? Number(flags["max-cost-usd"])
-          : undefined;
       const created = initGoalScaffold(rootDir, {
         id: goalId,
         title,
         goal: goalText,
         baseBranch: typeof flags.base === "string" ? flags.base : undefined,
-        maxCostUsd: maxCost !== undefined && Number.isFinite(maxCost) ? maxCost : undefined,
+        maxCostUsd: chosen.maxCostUsd,
       });
       console.log(`Initialized goal '${goalId}': ${path.relative(rootDir, created.specPath)}`);
       console.log(`Next: bind verification checks with 'sdd goal plan --id ${goalId} --command "<argv>"'`);
@@ -871,99 +888,102 @@ async function main() {
 
     if (subcommand === "plan") {
       if (flags.architect) {
-        const delivery = typeof flags.delivery === "string" ? (flags.delivery.trim() as GoalDeliveryMode) : undefined;
-        const maxCost = typeof flags["max-cost"] === "string"
-          ? Number(flags["max-cost"])
-          : typeof flags["max-cost-usd"] === "string"
-            ? Number(flags["max-cost-usd"])
-            : undefined;
-        const planned = await planGoalWithArchitect({
-          rootDir,
-          goalId,
-          driverId: typeof flags.driver === "string" ? (flags.driver as FactoryDriverId) : undefined,
+        const driverId = typeof flags.driver === "string" ? (flags.driver as FactoryDriverId) : undefined;
+        const models = {
           preset: typeof flags.preset === "string" ? (flags.preset as FactoryPresetId) : undefined,
           model: typeof flags.model === "string" ? parseRoleFlag("--model", flags.model) : undefined,
           effort: typeof flags.effort === "string" ? parseRoleFlag("--effort", flags.effort) : undefined,
-          maxCostUsd: maxCost !== undefined && Number.isFinite(maxCost) ? maxCost : undefined,
-          deliveryMode: delivery,
-          remote: typeof flags.remote === "string" ? flags.remote : undefined,
+        };
+        const planned = await planGoalWithArchitect({
+          rootDir,
+          goalId,
+          driverId,
+          ...models,
+          maxCostUsd: chosen.maxCostUsd,
+          deliveryMode: chosen.deliveryMode,
+          deliveryProvider: chosen.deliveryProvider,
+          remote,
           onEvent: (msg) => (flags.json ? console.error(msg) : console.log(msg)),
         });
+        const estimates = estimateGroups(loadProject(rootDir), loadGoalSpecOnly(rootDir, goalId).spec, planned.drafts.executionPlan.groups, {
+          driverId,
+          ...models,
+          roleDrivers: readGoalRoleDrivers(flags),
+        });
         if (flags.json) {
-          console.log(JSON.stringify(planned, null, 2));
+          console.log(JSON.stringify({ ...planned, estimates }, null, 2));
         } else {
-          console.log(`Drafted plan for '${goalId}' (${planned.drafts.executionPlan.groups.length} group(s), delivery=${planned.drafts.executionPlan.delivery_mode}): ${planned.drafts.paths.draftsDir}`);
-          for (const g of planned.drafts.executionPlan.groups) {
-            console.log(`  group ${g.id} [${g.engine}]: ${g.title}`);
-          }
-          console.log(`Next: inspect drafts and approve with 'sdd goal approve --id ${goalId} --gate ${PLAN_GATE_ID} --actor <name>'`);
+          console.log(formatDraftedPlan(goalId, planned.drafts, estimates));
+          console.log(`\nNext: inspect drafts and approve with 'sdd goal approve --id ${goalId} --gate ${PLAN_GATE_ID} --actor <name>'`);
         }
         return;
       }
 
-      // Load only goal.yaml so replanning works cleanly even when an older verification_plan.yaml is stale (Finding #8)
-      const base = loadGoalSpecOnly(rootDir, goalId);
       const rawCmd = typeof flags.command === "string" ? flags.command.trim() : "";
       if (!rawCmd) {
         console.error(`Pass --command "<cmd>" to bind verification checks for goal '${goalId}'.`);
         process.exit(1);
       }
-      const parsedArgv = parseCommandArgs(rawCmd);
-      const explicitPinList = typeof flags.pin === "string" ? flags.pin.split(",").map((s) => s.trim()).filter(Boolean) : [];
-      // Auto-discover repo file arguments (e.g. tests/foo.test.ts) if --pin is omitted so automated bindings are always pinned
-      const autoPinList =
-        explicitPinList.length > 0
-          ? explicitPinList
-          : parsedArgv.slice(1).filter((arg) => {
-              if (arg.startsWith("-")) return false;
-              const abs = path.resolve(rootDir, arg);
-              return abs.startsWith(path.resolve(rootDir) + path.sep) && fs.existsSync(abs) && fs.statSync(abs).isFile();
-            });
-      const pinned = autoPinList.length > 0 ? pinCheckerBlobs(rootDir, autoPinList) : undefined;
-      const testIds = typeof flags["test-ids"] === "string"
-        ? flags["test-ids"].split(",").map((s) => s.trim()).filter(Boolean)
-        : undefined;
-      const actor = typeof flags.actor === "string" ? flags.actor : (process.env.USER ?? "human");
-      const nowIso = new Date().toISOString();
-      const explicitReporterKind = typeof flags["reporter-kind"] === "string" ? (flags["reporter-kind"].trim() as StructuredReporterKind) : undefined;
-      const explicitReporterOut = typeof flags["reporter-out"] === "string" ? flags["reporter-out"].trim() : undefined;
-
-      const bindings = base.spec.expected_outcomes.map((o) => {
-        const needsReporter =
-          o.verification_kind === "test" ||
-          o.verification_kind === "qa_browser" ||
-          o.verification_kind === "metric" ||
-          o.verification_kind === "data_reconcile";
-        const reporterKind: StructuredReporterKind | undefined = explicitReporterKind ?? (needsReporter ? "bun-junit" : undefined);
-        const reporterOut = explicitReporterOut ?? (needsReporter ? `.sdd/audit/goal-${goalId}-${o.id.toLowerCase()}.xml` : undefined);
-        const isBunTest = parsedArgv[0] === "bun" && parsedArgv[1] === "test";
-        const hasReporterFlag = parsedArgv.some((a) => a.startsWith("--reporter"));
-        const effectiveArgv =
-          reporterKind === "bun-junit" && reporterOut && isBunTest && !hasReporterFlag
-            ? [...parsedArgv, "--reporter=junit", `--reporter-outfile=${reporterOut}`]
-            : parsedArgv;
-        return {
-          outcome_id: o.id,
-          verification_kind: o.verification_kind,
-          ...(o.verification_kind !== "human_signoff" ? { argv: effectiveArgv } : {}),
-          ...(testIds && testIds.length > 0 ? { test_ids: testIds } : {}),
-          ...(reporterKind && reporterOut ? { reporter: { kind: reporterKind, output_path: reporterOut } } : {}),
-          ...(pinned ? { pinned_checkers: pinned } : {}),
-          ...(o.assertions && o.assertions.length > 0 ? { assertions: o.assertions } : {}),
-          ...(o.fixture_constraints && o.fixture_constraints.length > 0 ? { fixture_constraints: o.fixture_constraints } : {}),
-          ...(o.min_tests_executed !== undefined ? { min_tests_executed: o.min_tests_executed } : {}),
-          ...(o.metric ? { metric: o.metric } : {}),
-          ...(o.cacheable_by_tree !== undefined ? { cacheable_by_tree: o.cacheable_by_tree } : {}),
-          human_approved: true,
-          approved_by: actor,
-          approved_at: nowIso,
-        };
-      });
-      // Serialize plan writes with coordinator ownership so replanning cannot race with active verification/handoff (Finding #2)
-      const proj = loadProject(rootDir);
-      const store = new GoalStore(rootDir, proj.config.project.id, base.spec.id);
+      loadGoalSpecOnly(rootDir, goalId); // A mistyped id must not leave a state folder behind
+      // Locked before goal.yaml is read and checkers are pinned, so what is saved belongs to one state of both (Finding #2)
+      const store = new GoalStore(rootDir, loadProject(rootDir).config.project.id, goalId);
       const lock = store.acquireOwnerLock();
       try {
+        const phase = store.getRun(goalId)?.deliveryPhase ?? "none";
+        if (phase !== "none") throw new Error(`Goal '${goalId}' is being delivered (${phase}), so its checks cannot change.${phase === "pr_open" ? ` To deliver something else: sdd goal reopen ${goalId}` : ""}`);
+        // Load only goal.yaml so replanning works cleanly even when an older verification_plan.yaml is stale (Finding #8)
+        const base = loadGoalSpecOnly(rootDir, goalId);
+        const parsedArgv = parseCommandArgs(rawCmd);
+        const explicitPinList = typeof flags.pin === "string" ? flags.pin.split(",").map((s) => s.trim()).filter(Boolean) : [];
+        // Auto-discover repo file arguments (e.g. tests/foo.test.ts) if --pin is omitted so automated bindings are always pinned
+        const autoPinList =
+          explicitPinList.length > 0
+            ? explicitPinList
+            : parsedArgv.slice(1).filter((arg) => {
+                if (arg.startsWith("-")) return false;
+                const abs = path.resolve(rootDir, arg);
+                return abs.startsWith(path.resolve(rootDir) + path.sep) && fs.existsSync(abs) && fs.statSync(abs).isFile();
+              });
+        const pinned = autoPinList.length > 0 ? pinCheckerBlobs(rootDir, autoPinList) : undefined;
+        const testIds = typeof flags["test-ids"] === "string"
+          ? flags["test-ids"].split(",").map((s) => s.trim()).filter(Boolean)
+          : undefined;
+        const actor = typeof flags.actor === "string" ? flags.actor : (process.env.USER ?? "human");
+        const nowIso = new Date().toISOString();
+        const explicitReporterKind = typeof flags["reporter-kind"] === "string" ? (flags["reporter-kind"].trim() as StructuredReporterKind) : undefined;
+        const explicitReporterOut = typeof flags["reporter-out"] === "string" ? flags["reporter-out"].trim() : undefined;
+
+        const bindings = base.spec.expected_outcomes.map((o) => {
+          const needsReporter =
+            o.verification_kind === "test" ||
+            o.verification_kind === "qa_browser" ||
+            o.verification_kind === "metric" ||
+            o.verification_kind === "data_reconcile";
+          const reporterKind: StructuredReporterKind | undefined = explicitReporterKind ?? (needsReporter ? "bun-junit" : undefined);
+          const reporterOut = explicitReporterOut ?? (needsReporter ? `.sdd/audit/goal-${goalId}-${o.id.toLowerCase()}.xml` : undefined);
+          const isBunTest = parsedArgv[0] === "bun" && parsedArgv[1] === "test";
+          const hasReporterFlag = parsedArgv.some((a) => a.startsWith("--reporter"));
+          const effectiveArgv =
+            reporterKind === "bun-junit" && reporterOut && isBunTest && !hasReporterFlag
+              ? [...parsedArgv, "--reporter=junit", `--reporter-outfile=${reporterOut}`]
+              : parsedArgv;
+          return {
+            outcome_id: o.id,
+            verification_kind: o.verification_kind,
+            ...(o.verification_kind !== "human_signoff" ? { argv: effectiveArgv } : {}),
+            ...(testIds && testIds.length > 0 ? { test_ids: testIds } : {}),
+            ...(reporterKind && reporterOut ? { reporter: { kind: reporterKind, output_path: reporterOut } } : {}),
+            ...(pinned ? { pinned_checkers: pinned } : {}),
+            ...(o.assertions && o.assertions.length > 0 ? { assertions: o.assertions } : {}),
+            ...(o.fixture_constraints && o.fixture_constraints.length > 0 ? { fixture_constraints: o.fixture_constraints } : {}),
+            ...(o.min_tests_executed !== undefined ? { min_tests_executed: o.min_tests_executed } : {}),
+            ...(o.metric ? { metric: o.metric } : {}),
+            ...(o.cacheable_by_tree !== undefined ? { cacheable_by_tree: o.cacheable_by_tree } : {}),
+            human_approved: true,
+            approved_by: actor,
+            approved_at: nowIso,
+          };
+        });
         const saved = saveVerificationPlan(rootDir, goalId, bindings);
         console.log(`Saved pinned verification plan (${saved.verificationPlanSha.slice(0, 12)}): ${path.relative(rootDir, saved.verificationPlanPath)}`);
       } finally {
@@ -1034,27 +1054,21 @@ async function main() {
         actor,
         groupId: typeof flags.group === "string" ? flags.group.trim() : undefined,
         notes: typeof flags.note === "string" ? flags.note : undefined,
+        deliveryProvider: chosen.deliveryProvider,
+        remote,
       });
       console.log(`Recorded SQLite approval #${rec.id} for '${goalId}' gate=${rec.gateId} candidate=${rec.candidateSha.slice(0, 12)} by ${rec.actor}.`);
       return;
     }
 
-    // run | resume
-    const roleDrivers: Record<string, FactoryDriverId> = {};
-    if (typeof flags["implementer-driver"] === "string") roleDrivers.implementer = flags["implementer-driver"] as FactoryDriverId;
-    if (typeof flags["reviewer-driver"] === "string") {
-      roleDrivers.code_reviewer = flags["reviewer-driver"] as FactoryDriverId;
-      roleDrivers.stage_reviewer = flags["reviewer-driver"] as FactoryDriverId;
+    if (subcommand === "reopen") {
+      const run = reopenGoalDelivery({ rootDir, goalId, deliveryProvider: chosen.deliveryProvider, remote });
+      console.log(flags.json ? JSON.stringify(run, null, 2) : `Goal '${goalId}' -> ${run.status}. ${run.problemDetail ?? ""}`.trim());
+      return;
     }
-    if (typeof flags["verifier-driver"] === "string") roleDrivers.verifier = flags["verifier-driver"] as FactoryDriverId;
 
-    const maxCost = typeof flags["max-cost"] === "string"
-      ? Number(flags["max-cost"])
-      : typeof flags["max-cost-usd"] === "string"
-        ? Number(flags["max-cost-usd"])
-        : undefined;
-    const maxBaseRefreshes = typeof flags["max-base-refreshes"] === "string" ? Number(flags["max-base-refreshes"]) : undefined;
-
+    // run | resume
+    const roleDrivers = readGoalRoleDrivers(flags);
     const res = await runGoal({
       rootDir,
       goalId,
@@ -1063,14 +1077,8 @@ async function main() {
       preset: typeof flags.preset === "string" ? (flags.preset as FactoryPresetId) : undefined,
       model: typeof flags.model === "string" ? parseRoleFlag("--model", flags.model) : undefined,
       effort: typeof flags.effort === "string" ? parseRoleFlag("--effort", flags.effort) : undefined,
-      maxCostUsd: maxCost !== undefined && Number.isFinite(maxCost) ? maxCost : undefined,
-      maxBaseRefreshes: maxBaseRefreshes !== undefined && Number.isFinite(maxBaseRefreshes) ? maxBaseRefreshes : undefined,
-      deliveryMode: typeof flags.delivery === "string" ? (flags.delivery.trim() as GoalDeliveryMode) : undefined,
-      deliveryProvider:
-        typeof flags.provider === "string" && (flags.provider === "github" || flags.provider === "gitlab")
-          ? flags.provider
-          : undefined,
-      remote: typeof flags.remote === "string" ? flags.remote : undefined,
+      ...chosen,
+      remote,
       allowSameVendorReview: Boolean(flags["allow-same-vendor-review"]),
       noProofCache: Boolean(flags["no-proof-cache"]),
       onEvent: (msg) => (flags.json ? console.error(msg) : console.log(msg)),

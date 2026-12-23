@@ -269,22 +269,10 @@ describe("Goal Phase 2A End-to-End Coordinator Acceptance Suite", () => {
       const gateBlocked = await runGoal({ rootDir: dir, goalId: "dag-e2e", driverId: "mock", mockHandler });
       expect(gateBlocked.run.status).toBe("PLAN_GATE");
 
-      // Record plan approval for updated plan revision directly in SQLite
-      const proj = loadProject(dir);
-      const store = new GoalStore(dir, proj.config.project.id, "dag-e2e");
-      const curRun = store.getRun("dag-e2e")!;
-      store.recordPlanApproval({
-        goalId: "dag-e2e",
-        runId: curRun.runId,
-        gateId: "gate_plan",
-        planRevision: curRun.planRevision,
-        specSha: curRun.specSha,
-        verificationPlanSha: curRun.verificationPlanSha!,
-        executionPlanSha: curRun.executionPlanSha!,
-        actor: "oleh-lead",
-        notes: "replan approved",
-      });
-      store.close();
+      // The person approves the edited plan.yaml the same way as a draft: with a baseline probe and a check of the pins
+      const reapproved = await approveGoalPlan({ rootDir: dir, goalId: "dag-e2e", actor: "oleh-lead", notes: "replan approved" });
+      expect(reapproved.baseline?.results[0]?.classification).toBe("red_as_expected");
+      expect(reapproved.run).toMatchObject({ planRevision: gateBlocked.run.planRevision, executionPlanSha: gateBlocked.run.executionPlanSha, status: "PREFLIGHT" });
 
       // Make grp-b produce a small clean comment change so it isn't no-change
       const resReplan = await runGoal({
@@ -412,6 +400,7 @@ describe("Goal Phase 2A End-to-End Coordinator Acceptance Suite", () => {
 
       let prState: "OPEN" | "MERGED" | "ERROR" | "WRONG_HEAD" = "OPEN";
       let mergedCommitSha = "";
+      const pr = { baseRefName: "main", url: "https://github.com/acme/repo/pull/77" };
       const fakeProvider: DeliveryCommandRunner = (argv, opts) => {
         if (argv[0] === "git") return runCommand(argv, opts);
         if (argv[0] === "gh" && argv[1] === "pr" && argv[2] === "list") {
@@ -423,12 +412,12 @@ describe("Goal Phase 2A End-to-End Coordinator Acceptance Suite", () => {
         if (argv[0] === "gh" && argv[1] === "pr" && argv[2] === "view") {
           if (prState === "ERROR") return { exitCode: 1, stdout: "", stderr: "HTTP 502 Bad Gateway" };
           if (prState === "WRONG_HEAD") {
-            return { exitCode: 0, stdout: JSON.stringify({ state: "MERGED", headRefOid: "0".repeat(40), mergeCommit: { oid: "1".repeat(40) } }), stderr: "" };
+            return { exitCode: 0, stdout: JSON.stringify({ ...pr, state: "MERGED", headRefOid: "0".repeat(40), mergeCommit: { oid: "1".repeat(40) } }), stderr: "" };
           }
           if (prState === "MERGED") {
-            return { exitCode: 0, stdout: JSON.stringify({ state: "MERGED", headRefOid: candidateSha, mergeCommit: { oid: mergedCommitSha } }), stderr: "" };
+            return { exitCode: 0, stdout: JSON.stringify({ ...pr, state: "MERGED", headRefOid: candidateSha, mergeCommit: { oid: mergedCommitSha } }), stderr: "" };
           }
-          return { exitCode: 0, stdout: JSON.stringify({ state: "OPEN", headRefOid: candidateSha, mergeCommit: null }), stderr: "" };
+          return { exitCode: 0, stdout: JSON.stringify({ ...pr, state: "OPEN", headRefOid: candidateSha, mergeCommit: null }), stderr: "" };
         }
         return { exitCode: 1, stdout: "", stderr: `unexpected ${argv.join(" ")}` };
       };
@@ -443,7 +432,7 @@ describe("Goal Phase 2A End-to-End Coordinator Acceptance Suite", () => {
       });
       expect(r3.run.status).toBe("PR_OPEN");
       expect(r3.run.deliveryPhase).toBe("pr_open");
-      expect(r3.run.prId).toBe("77");
+      expect(r3.run).toMatchObject({ prId: "77", prProvider: "github", prRemote: "origin", prRepo: bareRemote });
       // Candidate tree MUST remain 100% frozen after PR publication!
       expect(runGit(["rev-parse", "HEAD"], r2.run.worktreeDir!)).toBe(candidateSha);
       expect(runGit(["rev-parse", "HEAD^{tree}"], r2.run.worktreeDir!)).toBe(beforeTree);
@@ -508,6 +497,7 @@ describe("Goal Phase 2A End-to-End Coordinator Acceptance Suite", () => {
         mockHandler: () => { throw new Error("NO LLM CALLS AFTER DELIVERED!"); },
       });
       expect(rFinal.run.status).toBe("DELIVERED");
+      expect(rFinal.run.postMergeTreeSha).toBe(runGit(["rev-parse", "HEAD^{tree}"], squashDir));
     } finally {
       if (prevGlobal === undefined) delete process.env.SDD_GLOBAL_STATE_DIR;
       else process.env.SDD_GLOBAL_STATE_DIR = prevGlobal;
@@ -606,7 +596,7 @@ describe("Goal Phase 2A End-to-End Coordinator Acceptance Suite", () => {
       const r3 = await runGoal({ rootDir: dir, goalId: "refresh-e2e", driverId: "mock", mockHandler });
       expect(r3.run.status).toBe("WAITING_FOR_HUMAN");
       expect(r3.run.problemCode).toBe("merge-refused");
-      expect(r3.run.baseRefreshesUsed).toBe(2);
+      expect(r3.run.baseRefreshesUsed).toBe(1); // Nothing was merged, so the conflict uses up no refresh
       expect(runGit(["branch", "--show-current"], r3.run.worktreeDir!)).toBe("goal/refresh-e2e");
       expect(runGit(["status", "--porcelain"], r3.run.worktreeDir!)).toBe("");
     } finally {

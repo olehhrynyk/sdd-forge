@@ -1,0 +1,86 @@
+import { newContext } from "../loader.ts";
+import type { ModelRunOptions, RoleFlag } from "../models.ts";
+import { type CostEstimate, estimateRemainingCost } from "../spend/estimate.ts";
+import type { FactoryDriverId, LoadedProject } from "../types.ts";
+import type { ArchitectDrafts } from "./architect.ts";
+import type { GoalGroupSpec, GoalSpec } from "./types.ts";
+
+/** What a person has to see before they approve `gate_plan`: from then on these commands run on their machine, and this is what it may cost. */
+
+export interface GroupCostEstimate extends Pick<CostEstimate, "free" | "likelyUsd" | "planForUsd" | "highUsd" | "guessedPrices"> {
+  groupId: string;
+  confidence: CostEstimate["basis"]["confidence"];
+}
+
+type EstimateGroupsOptions = Pick<ModelRunOptions, "preset" | "model" | "effort"> & { driverId?: FactoryDriverId; roleDrivers?: Record<string, FactoryDriverId> };
+
+/** goal.yaml may name a tool, model and effort for a role; the command line wins. */
+function withGoalRoles(spec: GoalSpec, options: EstimateGroupsOptions) {
+  const roles = Object.entries(spec.role_models ?? {});
+  const named = (field: "driver" | "model" | "effort") => Object.fromEntries(roles.flatMap(([role, own]) => (own[field]?.trim() ? [[role, own[field].trim()]] : [])));
+  const flag = (field: "model" | "effort", given: RoleFlag | undefined): RoleFlag => ({ ...given, roles: { ...named(field), ...given?.roles } });
+  return {
+    preset: options.preset,
+    model: flag("model", options.model),
+    effort: flag("effort", options.effort),
+    roleDrivers: { ...(named("driver") as Record<string, FactoryDriverId>), ...options.roleDrivers },
+  };
+}
+
+/** The same estimate as `sdd estimate` gives for an initiative, for the one that each group will be. */
+export function estimateGroups(project: LoadedProject, spec: GoalSpec, groups: GoalGroupSpec[], options: EstimateGroupsOptions = {}): GroupCostEstimate[] {
+  const mainDriver = options.driverId ?? project.config.factory?.driver ?? "mock";
+  return groups.map((group) => {
+    const small = group.engine === "direct-fix";
+    const context = newContext(project.config, { id: `goal-${spec.id}-${group.id}`, title: group.title, ...(small ? { changeTier: "fix" as const } : {}), artifacts: {} });
+    if (small) {
+      context.stage = { ...context.stage, current: "implementation", status: "in_progress" };
+      context.checks = {};
+      context.tasks = [{ id: "T-01", title: group.title, slice_type: "vertical_slice", seam: "", status: "ready", blocked_by: [], output_paths: group.output_paths ?? [], acceptance_criteria: [], spec_refs: [] }];
+    }
+    const estimate = estimateRemainingCost({ ...project, context }, mainDriver, {
+      ...withGoalRoles(spec, options),
+      // The code review before each merge has about the size of a review after each wave
+      ...(small ? { reviewEveryPhase: true } : {}),
+    });
+    const { free, likelyUsd, planForUsd, highUsd, guessedPrices } = estimate;
+    return { groupId: group.id, free, likelyUsd, planForUsd, highUsd, guessedPrices, confidence: estimate.basis.confidence };
+  });
+}
+
+const usd = (n: number): string => `$${n.toFixed(2)}`;
+/** A model wrote these texts. Control characters could hide a part of a command on a terminal. */
+const visible = (text: string): string => text.replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁠-⁩﻿]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
+export function formatDraftedPlan(goalId: string, drafts: Pick<ArchitectDrafts, "executionPlan" | "verificationPlan" | "checkers" | "paths">, estimates: GroupCostEstimate[]): string {
+  const { executionPlan, verificationPlan, checkers, paths } = drafts;
+  const proposals = executionPlan.oss_proposals ?? [];
+  const total = estimates.reduce((sum, e) => sum + e.planForUsd, 0);
+  return [
+    `Drafted plan for '${goalId}' (${executionPlan.groups.length} group(s), delivery=${executionPlan.delivery_mode}): ${paths.draftsDir}`,
+    "",
+    "Groups:",
+    ...executionPlan.groups.flatMap((g) => {
+      const e = estimates.find((x) => x.groupId === g.id);
+      const cost = !e ? "unknown" : e.free ? "$0.00 (no paid agent)" : `likely ${usd(e.likelyUsd)}, plan for ${usd(e.planForUsd)}${e.confidence === "low" ? " (low confidence)" : ""}`;
+      return [
+        `  group ${g.id} [${g.engine}]: ${visible(g.title)}`,
+        `    estimated cost: ${cost}`,
+        `    outcomes: ${g.outcome_ids.map(visible).join(", ") || "none"}`,
+        `    may change: ${g.output_paths?.map(visible).join(", ") ?? "not restricted by the plan"}`,
+        ...(g.depends_on?.length ? [`    after: ${g.depends_on.map((d) => `${d.from} (${d.reason}: ${visible(d.ref)})`).join(", ")}`] : []),
+      ];
+    }),
+    ...(executionPlan.groups.length > 1 ? [`  all groups: plan for ${usd(total)}`] : []),
+    "",
+    "Checks. Approving the plan runs these commands on this machine:",
+    ...verificationPlan.bindings.flatMap((b) => [
+      `  ${visible(b.outcome_id)} [${b.verification_kind}]: ${b.argv ? visible(JSON.stringify(b.argv)) : "a person decides"}`,
+      ...(b.env_values && Object.keys(b.env_values).length > 0 ? [`    environment: ${visible(JSON.stringify(b.env_values))}`] : []),
+      ...(b.pinned_checkers?.length ? [`    pinned: ${b.pinned_checkers.map((p) => `${visible(p.path)}${checkers.some((c) => c.path === p.path) ? " (new)" : ""}`).join(", ")}`] : []),
+    ]),
+    "",
+    proposals.length > 0 ? "Proposed dependencies. They need an approval of their own (gate_oss_adoption):" : "Proposed dependencies: none",
+    ...proposals.map((p) => `  ${visible(`${p.package}@${p.version}`)} [${p.ecosystem}, ${visible(p.license)}]: ${visible(p.rationale)}`),
+  ].join("\n");
+}

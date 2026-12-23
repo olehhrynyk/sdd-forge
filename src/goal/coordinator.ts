@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { resolveWorktreesDir } from "../factory/concurrency.ts";
-import { RunError, type ProblemCode } from "../factory/problems.ts";
+import { needsChange, RunError, type ProblemCode } from "../factory/problems.ts";
 import { ResourceGovernor } from "../factory/resource-governor.ts";
 import { persistContext } from "../factory/state-machine.ts";
 import { quarantineAndResetCoordinatorWorktree } from "../factory/user-changes.ts";
@@ -11,10 +11,10 @@ import type { WorkerDriver } from "../factory/types.ts";
 import { initInitiative, loadProject } from "../loader.ts";
 import type { RoleFlag } from "../models.ts";
 import { runCommand } from "../run-command.ts";
-import type { FactoryDriverId, FactoryPresetId } from "../types.ts";
+import type { FactoryDriverId, FactoryPresetId, LoadedProject } from "../types.ts";
 import {
+  approveExecutionPlan,
   PLAN_GATE_ID,
-  promoteArchitectDrafts,
   readArchitectDrafts,
   runArchitectPlanner,
   type ArchitectResult,
@@ -24,27 +24,36 @@ import {
   attemptMergeOnlyBaseRefresh,
   checkCandidateAlreadyMerged,
   observePublishedPr,
+  probeRefreshMergeTree,
   publishFrozenCandidatePr,
+  reconcileRefreshedHead,
   resolveDeliveryBase,
+  resolveRemoteRepository,
   type DeliveryCommandRunner,
 } from "./delivery.ts";
 import {
+  type DirectFixEngineOptions,
   groupOversizeApproval,
   installWorktreeLocalExcludes,
   runManagedDirectFixGroup,
 } from "./engines/direct-fix.ts";
-import { commitLocalCheckpoint, freezeCleanCandidate, runManagedFactoryEngine } from "./engines/factory.ts";
-import { computeGroupHash, loadExecutionPlan, topologicalSortGroups, type LoadedExecutionPlan } from "./plan.ts";
-import { loadGoalBundle, loadGoalSpecOnly, resolveConfinedNoSymlink } from "./spec.ts";
-import { DEFAULT_GROUP_ID, GoalStore } from "./store.ts";
+import { commitLocalCheckpoint, type FactoryEngineRunResult, freezeCleanCandidate, runManagedFactoryEngine } from "./engines/factory.ts";
+import { computeGroupHash, type EffectiveOutcomes, loadExecutionPlan, topologicalSortGroups } from "./plan.ts";
+import { canonicalJson, loadGoalBundle, loadGoalSpecOnly, resolveConfinedNoSymlink } from "./spec.ts";
+import { activeRepairOf, activeRepairToJson, DEFAULT_GROUP_ID, GoalStore, refreshIntentOf, refreshIntentToJson } from "./store.ts";
 import type {
+  GoalActiveRepair,
   GoalApprovalRecord,
   GoalDeliveryMode,
   GoalGroupRecord,
   GoalGroupSpec,
+  GoalOssProposal,
   GoalRunRecord,
+  GoalStatus,
+  LoadedGoalBundle,
   OutcomeProofRecord,
   PlanApprovalRecord,
+  VerificationPlan,
 } from "./types.ts";
 import { verifyCandidateOutcomes } from "./verification.ts";
 
@@ -91,6 +100,7 @@ export interface PlanGoalWithArchitectOptions {
   effort?: RoleFlag;
   maxCostUsd?: number;
   deliveryMode?: GoalDeliveryMode;
+  deliveryProvider?: "github" | "gitlab";
   remote?: string;
   fetchRemote?: boolean;
   deliveryRunCmd?: DeliveryCommandRunner;
@@ -196,6 +206,23 @@ function inspectGoalBranch(
   return { headSha: frozen.candidateSha, treeSha: frozen.candidateTreeSha };
 }
 
+/**
+ * The worktree in which a branch is checked out already. A run that ended right after it made the worktree did not get to
+ * save where that is. Only one that has the name we give them counts, because a person can check the branch out as well.
+ */
+function findUnsavedWorktree(rootDir: string, branchName: string, ourPrefix: string): string | null {
+  runGit(["worktree", "prune"], rootDir); // Git keeps a branch reserved for a folder that is gone
+  for (const entry of runGit(["worktree", "list", "--porcelain"], rootDir).stdout.split(/\n\n/)) {
+    const lines = entry.split("\n");
+    const dir = lines.find((l) => l.startsWith("worktree "))?.slice("worktree ".length);
+    if (!dir || !lines.includes(`branch refs/heads/${branchName}`) || !fs.existsSync(dir)) continue;
+    const worktrees = resolveWorktreesDir();
+    const ours = fs.existsSync(worktrees) && path.dirname(fs.realpathSync(dir)) === fs.realpathSync(worktrees) && path.basename(dir).startsWith(ourPrefix);
+    if (ours) return dir;
+  }
+  return null;
+}
+
 function ensureGoalWorktree(opts: {
   rootDir: string;
   goalId: string;
@@ -249,6 +276,11 @@ function ensureGoalWorktree(opts: {
         `Refusing to reuse existing goal branch '${branchName}': it does not incorporate base commit ${opts.baseSha.slice(0, 8)}.`,
       );
     }
+    const unsaved = findUnsavedWorktree(opts.rootDir, branchName, `goal-${safeId}-`);
+    if (unsaved) {
+      assertOwnedGoalWorktree(opts.rootDir, unsaved, branchName);
+      return { worktreeDir: unsaved, branchName, workDir: toWorkDir(unsaved) };
+    }
   }
   const addArgs = branchExists
     ? ["worktree", "add", worktreeDir, branchName]
@@ -261,27 +293,85 @@ function ensureGoalWorktree(opts: {
   return { worktreeDir, branchName, workDir: toWorkDir(worktreeDir) };
 }
 
-function parseApprovedManifestFiles(notes: string | null | undefined): string[] {
-  if (!notes) return [];
+/** Only what the person listed. Undefined: they approved the packages and did not restrict the files. */
+function approvedManifestFiles(notes: string | null): string[] | undefined {
+  if (!notes) return undefined;
   try {
-    const parsed = JSON.parse(notes) as { allowedManifestFiles?: unknown };
-    if (Array.isArray(parsed.allowedManifestFiles)) {
-      return parsed.allowedManifestFiles.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
-    }
+    const parsed = JSON.parse(notes) as { allowedManifestFiles?: unknown } | null;
+    const files = Array.isArray(parsed?.allowedManifestFiles) ? parsed.allowedManifestFiles : [];
+    const named = files.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+    return named.length > 0 ? named : undefined;
   } catch {
-    // plain text notes
+    return undefined; // Plain text
   }
-  return [];
 }
 
-function resolveDeliveryProvider(
-  projectProvider: string | undefined,
-  explicit?: "github" | "gitlab",
-): "github" | "gitlab" {
-  if (explicit) return explicit;
-  if (projectProvider === "gitlab") return "gitlab";
-  return "github";
+/** What the edits of a planned goal may do to manifests and lockfiles: exactly the approved packages, or without an approval nothing. */
+function dependencyGuardFor(proposals: GoalOssProposal[], approval: PlanApprovalRecord | null): NonNullable<DirectFixEngineOptions["dependencyGuard"]> {
+  if (!approval) return { allowDependencyChanges: false, approvedProposals: [] };
+  return {
+    allowDependencyChanges: false,
+    approvedProposals: proposals.map(({ package: packageName, version, ecosystem }) => ({ packageName, version, ecosystem })),
+    allowedManifestFiles: approvedManifestFiles(approval.notes),
+  };
 }
+
+// --- Where a pull request goes --------------------------------------------------------------------------------------
+
+type DeliveryProvider = "github" | "gitlab";
+
+interface DeliveryDestination {
+  provider: DeliveryProvider;
+  remote: string;
+  repository: string;
+  targetBranch: string;
+}
+
+interface DestinationChoice {
+  deliveryProvider?: DeliveryProvider;
+  remote?: string;
+  deliveryRunCmd?: DeliveryCommandRunner;
+}
+
+/** What `gate_open_pr` approves besides the candidate. Another repository, branch, remote or provider needs another approval. */
+const destinationBinding = ({ provider, repository, targetBranch, remote }: DeliveryDestination): string => canonicalJson({ provider, repository, targetBranch, remote });
+const describeDestination = (d: DeliveryDestination): string => `branch '${d.targetBranch}' of '${d.repository}' (${d.provider}, remote '${d.remote}')`;
+
+/** A goal keeps the destination it has: a different `--provider` or `--remote` on a resume would act on another repository. */
+function refuseOtherDestination(run: GoalRunRecord | null, choice: DestinationChoice & { deliveryMode?: GoalDeliveryMode }): void {
+  if (!run) return;
+  const refuse = (flag: string, asked: string, saved: string): never => {
+    throw new RunError("settings", `${flag} '${asked}' conflicts with '${saved}', where goal '${run.goalId}' delivers. To choose another destination: sdd goal reopen ${run.goalId} ${flag} ${asked}`);
+  };
+  if (choice.deliveryProvider && run.prProvider && choice.deliveryProvider !== run.prProvider) refuse("--provider", choice.deliveryProvider, run.prProvider);
+  if (choice.remote && run.prRemote && choice.remote !== run.prRemote) refuse("--remote", choice.remote, run.prRemote);
+  if (isDelivering(run) && choice.deliveryMode && choice.deliveryMode !== run.deliveryMode) {
+    throw new RunError("settings", `Delivery mode '${choice.deliveryMode}' conflicts with '${run.deliveryMode}': goal '${run.goalId}' is being delivered (${run.deliveryPhase}).`);
+  }
+}
+
+const isDelivering = (run: GoalRunRecord): boolean => (run.deliveryPhase ?? "none") !== "none";
+
+/** What was saved for the run wins; then what was asked for; then the project's settings. */
+function resolveDestination(
+  rootDir: string,
+  run: Pick<GoalRunRecord, "prProvider" | "prRemote"> | null,
+  targetBranch: string,
+  configuredProvider: string | undefined,
+  choice: DestinationChoice,
+): DeliveryDestination {
+  const provider = run?.prProvider ?? choice.deliveryProvider ?? configuredProvider;
+  const remote = run?.prRemote ?? choice.remote ?? "origin";
+  try {
+    return { provider: provider === "gitlab" ? "gitlab" : "github", remote, repository: resolveRemoteRepository(rootDir, remote, choice.deliveryRunCmd), targetBranch };
+  } catch (err) {
+    throw new RunError("environment", messageOf(err));
+  }
+}
+
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+// --- Planning -------------------------------------------------------------------------------------------------------
 
 /**
  * Runs the Phase 2A draft-only Architect planner under the coordinator's exclusive owner lock.
@@ -296,12 +386,13 @@ export async function planGoalWithArchitect(opts: PlanGoalWithArchitectOptions):
   try {
     const base = loadGoalSpecOnly(rootDir, opts.goalId);
     const existing = store.getRun(base.spec.id);
-    if (existing?.deliveryPhase && existing.deliveryPhase !== "none") {
+    if (existing && isDelivering(existing)) {
       throw new RunError(
         "settings",
         `Goal '${base.spec.id}' is in delivery phase '${existing.deliveryPhase}' and cannot be replanned.`,
       );
     }
+    refuseOtherDestination(existing, opts);
     if (existing) {
       store.reconcileInterruptedPaidEffects(existing.runId);
     }
@@ -310,12 +401,13 @@ export async function planGoalWithArchitect(opts: PlanGoalWithArchitectOptions):
       rootDir,
       existing?.baseBranch ?? base.spec.base_branch ?? project.config.factory?.vcs?.base_branch,
     );
+    const destination = deliveryMode === "mode_b_pr" ? resolveDestination(rootDir, existing, baseBranch, project.config.factory?.vcs?.provider, opts) : null;
     const resolvedBase = resolveBaseForDelivery(rootDir, baseBranch, deliveryMode, {
-      remote: opts.remote,
+      remote: destination?.remote,
       fetchRemote: opts.fetchRemote,
       runCmd: opts.deliveryRunCmd,
     });
-    return await runArchitectPlanner({
+    const planned = await runArchitectPlanner({
       rootDir,
       goalId: base.spec.id,
       store,
@@ -333,15 +425,51 @@ export async function planGoalWithArchitect(opts: PlanGoalWithArchitectOptions):
       now,
       onEvent: opts.onEvent,
     });
+    if (!destination) return planned;
+    // The base came from this remote, so the pull request has to go there too
+    return { ...planned, run: store.upsertRun({ ...planned.run, prProvider: destination.provider, prRemote: destination.remote, prRepo: destination.repository }) };
   } finally {
     lock.release();
     store.close();
   }
 }
 
+/** Commits the approved checkers to the goal's branch. Doing it again after a crash or a refused commit does no harm. */
+function installPlanCheckers(
+  rootDir: string,
+  store: GoalStore,
+  goalId: string,
+  governor: ResourceGovernor,
+  checkers: Array<{ relPath: string; content: string }>,
+): void {
+  const run = store.getRun(goalId)!;
+  const wt = ensureGoalWorktree({
+    rootDir,
+    goalId,
+    baseSha: run.baseSha,
+    existingWorktreeDir: run.worktreeDir,
+    existingBranchName: run.branchName,
+    governor,
+  });
+  store.upsertRun({ ...run, worktreeDir: wt.worktreeDir, branchName: wt.branchName });
+  const clean = () => quarantineAndResetCoordinatorWorktree(wt.worktreeDir, (tag, content) => store.writeQuarantinePatch(tag, content), "plan-checkers");
+  clean();
+  try {
+    for (const { relPath, content } of checkers) {
+      const dest = resolveConfinedNoSymlink(wt.workDir, relPath, "promoted checker");
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, content, "utf8");
+    }
+    commitLocalCheckpoint(wt.workDir, "plan_checkers", `add ${checkers.length} approved checker(s)`);
+  } catch (err) {
+    clean();
+    throw err;
+  }
+}
+
 /**
- * Approves a drafted Architect plan (`gate_plan`): probes proposed checks on `baseSha`, promotes drafts atomically
- * with `goal_runs` + `plan_approvals`, and commits any new `drafts/checkers/` onto the goal branch.
+ * Approves (`gate_plan`) the Architect's draft or, without one, the plan.yaml that a person wrote or edited. Its checks are
+ * probed on `baseSha` and its new checkers are committed to the goal branch first, so a refused commit approves nothing.
  */
 export async function approveGoalPlan(opts: {
   rootDir: string;
@@ -360,7 +488,7 @@ export async function approveGoalPlan(opts: {
   const store = new GoalStore(rootDir, project.config.project.id, opts.goalId);
   const lock = store.acquireOwnerLock();
   try {
-    const promoted = await promoteArchitectDrafts({
+    return await approveExecutionPlan({
       rootDir,
       goalId: opts.goalId,
       store,
@@ -371,35 +499,92 @@ export async function approveGoalPlan(opts: {
       requirePreserveExistingPins: opts.requirePreserveExistingPins ?? true,
       allowPinUpdate: opts.allowPinUpdate,
       timeoutMs: opts.timeoutMs,
+      installCheckers: (checkers) => installPlanCheckers(rootDir, store, opts.goalId, opts.governor ?? new ResourceGovernor(), checkers),
     });
-    if (promoted.checkers.length > 0) {
-      const governor = opts.governor ?? new ResourceGovernor();
-      const wt = ensureGoalWorktree({
-        rootDir,
-        goalId: promoted.run.goalId,
-        baseSha: promoted.run.baseSha,
-        existingWorktreeDir: promoted.run.worktreeDir,
-        existingBranchName: promoted.run.branchName,
-        governor,
-      });
-      for (const checker of promoted.checkers) {
-        const dest = resolveConfinedNoSymlink(wt.workDir, checker.path, "promoted checker");
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, checker.content, "utf8");
-      }
-      commitLocalCheckpoint(wt.workDir, "plan_checkers", `add ${promoted.checkers.length} approved checker(s)`);
-      promoted.run = store.upsertRun({
-        ...promoted.run,
-        worktreeDir: wt.worktreeDir,
-        branchName: wt.branchName,
-      });
-    }
-    return promoted;
   } finally {
     lock.release();
     store.close();
   }
 }
+
+// --- Running a goal -------------------------------------------------------------------------------------------------
+
+type ReadyBundle = LoadedGoalBundle & { verificationPlan: VerificationPlan; verificationPlanSha: string };
+
+interface GoalSession {
+  opts: RunGoalOptions;
+  now: () => Date;
+  rootDir: string;
+  project: LoadedProject;
+  governor: ResourceGovernor;
+  store: GoalStore;
+}
+
+function resultOf(
+  store: GoalStore,
+  run: GoalRunRecord,
+  proofs: OutcomeProofRecord[],
+  recovery: Pick<GoalCoordinatorResult, "abandonedPaidEffects" | "quarantinedPatchPath"> = { abandonedPaidEffects: 0 },
+): GoalCoordinatorResult {
+  return {
+    run,
+    proofs,
+    approvals: store.listApprovals(run.goalId),
+    planApprovals: store.listPlanApprovals(run.goalId),
+    groups: store.listGroups(run.runId, run.planRevision),
+    ...recovery,
+  };
+}
+
+/** After the merge the proofs are about the merged tree, which is another one when the merge changed something. */
+function provenOutcomes(store: GoalStore, run: GoalRunRecord): OutcomeProofRecord[] {
+  const treeSha = run.postMergeTreeSha ?? run.candidateTreeSha;
+  return treeSha && run.verificationPlanSha ? store.listProofsForTree(treeSha, run.verificationPlanSha) : [];
+}
+
+/**
+ * The limit of the run. What a person asked for stays in force until they ask for something else. Without that, goal.yaml
+ * may lower the limit of a run that has started, but not raise it unnoticed.
+ */
+function budgetOf(existing: GoalRunRecord | null, fromGoal: number | undefined, asked: number | undefined): { limitUsd: number | null; explicitBudgetCapUsd: number | null } {
+  if (asked !== undefined && !(asked >= 0)) throw new RunError("settings", `The cost limit must be a number of US dollars, not '${asked}'.`);
+  const explicitBudgetCapUsd = asked ?? existing?.explicitBudgetCapUsd ?? null;
+  const known = [existing?.limitUsd, fromGoal].filter((usd): usd is number => typeof usd === "number");
+  return { explicitBudgetCapUsd, limitUsd: explicitBudgetCapUsd ?? (known.length > 0 ? Math.min(...known) : null) };
+}
+
+/** Such a goal must not run as one without a plan, also when its plan.yaml is gone. */
+const hasBeenPlanned = (store: GoalStore, run: GoalRunRecord): boolean =>
+  Boolean(run.hasEverHadPlan || run.executionPlanSha) || store.listPlanApprovals(run.goalId).length > 0 || store.listGroups(run.runId).length > 0;
+
+const WITH_CANDIDATE: ReadonlySet<GoalStatus> = new Set(["READY_FOR_VERIFICATION", "VERIFYING", "VERIFIED", "INCONCLUSIVE", "HANDED_OFF"]);
+
+/** There is a finished candidate, so what is left is to verify and to deliver it. That costs nothing. */
+const hasFinishedCandidate = (run: GoalRunRecord): boolean =>
+  run.candidateSha !== null &&
+  (run.verifiedBaseSha !== null ||
+    WITH_CANDIDATE.has(run.status) ||
+    (run.status === "WAITING_FOR_HUMAN" && run.problemCode === "other" && (run.problemDetail ?? "").includes("human sign-off")));
+
+/**
+ * What a repair of the whole goal may change: the approved paths of the groups that were to bring about the failed
+ * outcomes. When one of those outcomes has no such paths, those of all groups. Empty: the plan allows nothing.
+ */
+export function repairOutputPaths(groups: GoalGroupSpec[], failedOutcomes: string[]): string[] {
+  const covering = groups.filter((g) => g.outcome_ids.some((id) => failedOutcomes.includes(id)));
+  const mapped = failedOutcomes.every((id) => covering.some((g) => g.outcome_ids.includes(id) && g.output_paths?.length));
+  return [...new Set((mapped ? covering : groups).flatMap((g) => g.output_paths ?? []))].sort();
+}
+
+const ENGINE_PROBLEMS: Record<FactoryEngineRunResult["status"], ProblemCode> = {
+  READY_FOR_VERIFICATION: "other",
+  WAITING_FOR_HUMAN: "other",
+  PAUSED_VENDOR_LIMIT: "vendor-limit",
+  BUDGET_EXCEEDED: "budget",
+  ENVIRONMENT_FAILURE: "environment",
+  BLOCKED: "review-blocked",
+};
+const statusAfter = (status: FactoryEngineRunResult["status"]): GoalStatus => (status === "BLOCKED" ? "WAITING_FOR_HUMAN" : status);
 
 /**
  * Primary Goal Coordinator entry point (`sdd goal run` / `sdd goal resume`), supporting both legacy Phase 1
@@ -414,1464 +599,938 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
   const store = new GoalStore(rootDir, project.config.project.id, opts.goalId, now);
   // Acquire coordinator ownership lock BEFORE loading any YAML or mutating state (Slice 1)
   const lock = store.acquireOwnerLock();
-
   try {
+    const session: GoalSession = { opts, now, rootDir, project, governor, store };
     const existing = store.getRun(opts.goalId);
-
-    // ------------------------------------------------------------------------
-    // 1. Early Delivery-Phase Dispatch (BEFORE plan-change reset, quarantine, budget, or Factory!)
-    // ------------------------------------------------------------------------
-    if (existing?.deliveryPhase === "delivered") {
-      const proofs =
-        existing.candidateTreeSha && existing.verificationPlanSha
-          ? store.listProofsForTree(existing.candidateTreeSha, existing.verificationPlanSha)
-          : [];
-      return {
-        run: existing,
-        proofs,
-        approvals: store.listApprovals(existing.goalId),
-        planApprovals: store.listPlanApprovals(existing.goalId),
-        groups: store.listGroups(existing.runId, existing.planRevision),
-        abandonedPaidEffects: 0,
-      };
-    }
-
-    if (
-      existing &&
-      (existing.deliveryPhase === "pr_open" ||
-        existing.deliveryPhase === "merged" ||
-        existing.deliveryPhase === "post_merge_verifying")
-    ) {
-      const bundle = loadGoalBundle(rootDir, existing.goalId);
-      if (!bundle.verificationPlan || !bundle.verificationPlanSha) {
-        throw new RunError("settings", `Goal '${existing.goalId}' verification_plan.yaml is missing during active delivery (${existing.deliveryPhase}).`);
-      }
-      const loadedPlan = loadExecutionPlan(rootDir, bundle.spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha);
-      const execPlanSha = loadedPlan?.executionPlanSha ?? null;
-      if (
-        existing.specSha !== bundle.specSha ||
-        existing.verificationPlanSha !== bundle.verificationPlanSha ||
-        (existing.executionPlanSha ?? null) !== execPlanSha
-      ) {
-        throw new RunError(
-          "settings",
-          `Cannot modify goal.yaml, verification_plan.yaml, or plan.yaml while goal '${existing.goalId}' is in active delivery phase '${existing.deliveryPhase}'.`,
-        );
-      }
-
-      let run = existing;
-      const provider = resolveDeliveryProvider(
-        (run.prProvider as "github" | "gitlab" | null) ?? project.config.factory?.vcs?.provider,
-        opts.deliveryProvider,
-      );
-      const workDir = run.worktreeDir && fs.existsSync(run.worktreeDir) ? run.worktreeDir : rootDir;
-
-      if (run.deliveryPhase === "pr_open") {
-        // Reconcile interrupted publication if crashed after setting deliveryPhase="pr_open" before saving prId
-        if (!run.prId) {
-          if (!run.candidateSha || !run.branchName || !run.worktreeDir) {
-            throw new RunError("environment", `Cannot reconcile interrupted PR publication for '${run.goalId}': missing candidate/branch metadata.`);
-          }
-          try {
-            const pub = publishFrozenCandidatePr({
-              workDir: run.worktreeDir,
-              branchName: run.branchName,
-              candidateSha: run.candidateSha,
-              baseBranch: run.baseBranch,
-              provider,
-              title: `${bundle.spec.title} (${bundle.spec.id})`,
-              body: `Goal: ${bundle.spec.goal}\nCandidate: ${run.candidateSha}`,
-              remote: opts.remote,
-              runCmd: opts.deliveryRunCmd,
-            });
-            run = store.upsertRun({
-              ...run,
-              prProvider: provider,
-              prId: pub.prId,
-              prUrl: pub.prUrl,
-              prHeadSha: pub.prHeadSha,
-              status: "PR_OPEN",
-              problemCode: null,
-              problemDetail: `Published PR #${pub.prId} (${pub.prUrl}) for frozen candidate ${pub.prHeadSha.slice(0, 8)}.`,
-            });
-          } catch (err) {
-            run = store.upsertRun({
-              ...run,
-              status: "ENVIRONMENT_FAILURE",
-              deliveryPhase: "pr_open",
-              problemCode: "environment",
-              problemDetail: `PR publication reconciliation failed: ${err instanceof Error ? err.message : String(err)}`,
-            });
-            return {
-              run,
-              proofs: run.candidateTreeSha ? store.listProofsForTree(run.candidateTreeSha, bundle.verificationPlanSha) : [],
-              approvals: store.listApprovals(bundle.spec.id),
-              planApprovals: store.listPlanApprovals(bundle.spec.id),
-              groups: store.listGroups(run.runId, run.planRevision),
-              abandonedPaidEffects: 0,
-            };
-          }
-        }
-
-        const obs = observePublishedPr({
-          workDir,
-          provider,
-          prId: run.prId!,
-          expectedHeadSha: run.prHeadSha ?? run.candidateSha!,
-          runCmd: opts.deliveryRunCmd,
-        });
-
-        if (obs.state === "open") {
-          run = store.upsertRun({
-            ...run,
-            status: "PR_OPEN",
-            deliveryPhase: "pr_open",
-            problemCode: null,
-            problemDetail: `PR #${run.prId} (${run.prUrl ?? ""}) is open and awaiting merge on head ${(run.prHeadSha ?? "").slice(0, 8)}.`,
-          });
-          return {
-            run,
-            proofs: run.candidateTreeSha ? store.listProofsForTree(run.candidateTreeSha, bundle.verificationPlanSha) : [],
-            approvals: store.listApprovals(bundle.spec.id),
-            planApprovals: store.listPlanApprovals(bundle.spec.id),
-            groups: store.listGroups(run.runId, run.planRevision),
-            abandonedPaidEffects: 0,
-          };
-        }
-
-        if (obs.state === "error") {
-          // Preserve deliveryPhase="pr_open" so next resume retries observation instead of re-entering Factory!
-          run = store.upsertRun({
-            ...run,
-            status: "ENVIRONMENT_FAILURE",
-            deliveryPhase: "pr_open",
-            problemCode: "environment",
-            problemDetail: `Provider query failed for PR #${run.prId}: ${obs.detail ?? "unknown error"}`,
-          });
-          return {
-            run,
-            proofs: run.candidateTreeSha ? store.listProofsForTree(run.candidateTreeSha, bundle.verificationPlanSha) : [],
-            approvals: store.listApprovals(bundle.spec.id),
-            planApprovals: store.listPlanApprovals(bundle.spec.id),
-            groups: store.listGroups(run.runId, run.planRevision),
-            abandonedPaidEffects: 0,
-          };
-        }
-
-        if (obs.state === "head_mismatch" || obs.state === "closed") {
-          run = store.upsertRun({
-            ...run,
-            status: "WAITING_FOR_HUMAN",
-            deliveryPhase: "pr_open",
-            problemCode: "merge-refused",
-            problemDetail:
-              obs.state === "head_mismatch"
-                ? `PR #${run.prId} head mismatch: ${obs.detail ?? "headRefOid differs from verified candidateSha"}`
-                : `PR #${run.prId} was closed without merging verified candidate ${(run.prHeadSha ?? "").slice(0, 8)}.`,
-          });
-          return {
-            run,
-            proofs: run.candidateTreeSha ? store.listProofsForTree(run.candidateTreeSha, bundle.verificationPlanSha) : [],
-            approvals: store.listApprovals(bundle.spec.id),
-            planApprovals: store.listPlanApprovals(bundle.spec.id),
-            groups: store.listGroups(run.runId, run.planRevision),
-            abandonedPaidEffects: 0,
-          };
-        }
-
-        // obs.state === "merged" with exact matching headRefOid!
-        run = store.upsertRun({
-          ...run,
-          mergedSha: obs.mergeCommitSha,
-          deliveryPhase: "post_merge_verifying",
-          status: "POST_MERGE_VERIFYING",
-          problemCode: null,
-          problemDetail: null,
-        });
-      }
-
-      // Post-merge verification on persisted mergedSha (supports both merge commits & squash merges!)
-      if (run.deliveryPhase === "merged" || run.deliveryPhase === "post_merge_verifying") {
-        // Ensure mergedSha is fetched locally if remote
-        const mergedTarget = run.mergedSha;
-        if (!mergedTarget) {
-          throw new RunError("environment", `Goal '${run.goalId}' is in '${run.deliveryPhase}' without a persisted mergedSha.`);
-        }
-        const hasMergedObj = runGit(["rev-parse", "--verify", "--quiet", `${mergedTarget}^{commit}`], rootDir).ok;
-        if (!hasMergedObj) {
-          try {
-            resolveBaseForDelivery(rootDir, run.baseBranch, run.deliveryMode ?? "mode_b_pr", {
-              remote: opts.remote,
-              fetchRemote: opts.fetchRemote,
-              runCmd: opts.deliveryRunCmd,
-            });
-          } catch (err) {
-            run = store.upsertRun({
-              ...run,
-              status: "ENVIRONMENT_FAILURE",
-              deliveryPhase: "post_merge_verifying",
-              problemCode: "environment",
-              problemDetail: `Failed to fetch merged commit ${mergedTarget.slice(0, 8)}: ${err instanceof Error ? err.message : String(err)}`,
-            });
-            return {
-              run,
-              proofs: [],
-              approvals: store.listApprovals(bundle.spec.id),
-              planApprovals: store.listPlanApprovals(bundle.spec.id),
-              groups: store.listGroups(run.runId, run.planRevision),
-              abandonedPaidEffects: 0,
-            };
-          }
-        }
-
-        const postVerify = await verifyCandidateOutcomes({
-          rootDir,
-          store,
-          spec: bundle.spec,
-          specSha: bundle.specSha,
-          plan: bundle.verificationPlan,
-          verificationPlanSha: bundle.verificationPlanSha,
-          planRevision: run.planRevision,
-          candidateSha: mergedTarget,
-          runId: run.runId,
-          executionPlanSha: execPlanSha,
-          priorVerifiedCandidateSha: run.candidateSha,
-          priorVerifiedTreeSha: run.candidateTreeSha,
-          noProofCache: opts.noProofCache,
-          now,
-        });
-
-        if (postVerify.status === "VERIFIED") {
-          run = store.upsertRun({
-            ...run,
-            deliveryPhase: "delivered",
-            status: "DELIVERED",
-            problemCode: null,
-            problemDetail: null,
-          });
-        } else {
-          run = store.upsertRun({
-            ...run,
-            deliveryPhase: "post_merge_verifying",
-            status: postVerify.status === "INCONCLUSIVE" ? "INCONCLUSIVE" : "WAITING_FOR_HUMAN",
-            problemCode:
-              postVerify.status === "INCONCLUSIVE"
-                ? "outcome-inconclusive"
-                : postVerify.status === "WAITING_FOR_HUMAN"
-                  ? "other"
-                  : "outcome-failed",
-            problemDetail:
-              postVerify.status === "WAITING_FOR_HUMAN"
-                ? `Post-merge human sign-off required on merged commit ${mergedTarget.slice(0, 8)} for: ${postVerify.awaitingApprovalOutcomes.join(", ")}.`
-                : `Post-merge verification ${postVerify.status} on ${mergedTarget.slice(0, 8)}.`,
-          });
-        }
-        return {
-          run,
-          proofs: postVerify.proofs,
-          approvals: store.listApprovals(bundle.spec.id),
-          planApprovals: store.listPlanApprovals(bundle.spec.id),
-          groups: store.listGroups(run.runId, run.planRevision),
-          abandonedPaidEffects: 0,
-        };
-      }
-    }
-
-    // ------------------------------------------------------------------------
-    // 2. Load Bundle & Optional Execution Plan Inside the Lock
-    // ------------------------------------------------------------------------
-    const specOnly = loadGoalSpecOnly(rootDir, opts.goalId);
-    const hasVPlan = fs.existsSync(specOnly.verificationPlanPath);
-    if (!hasVPlan) {
-      const drafts = readArchitectDrafts(store);
-      if (drafts && existing) {
-        const paused = store.upsertRun({
-          ...existing,
-          status: "PLAN_GATE",
-          problemCode: null,
-          problemDetail: `Architect draft awaiting human approval. Run 'sdd goal approve --id ${specOnly.spec.id} --gate gate_plan --actor <name>'.`,
-        });
-        return {
-          run: paused,
-          proofs: [],
-          approvals: store.listApprovals(specOnly.spec.id),
-          planApprovals: store.listPlanApprovals(specOnly.spec.id),
-          groups: store.listGroups(paused.runId, paused.planRevision),
-          abandonedPaidEffects: 0,
-        };
-      }
-      throw new RunError(
-        "settings",
-        `Goal '${opts.goalId}' has no approved verification_plan.yaml at ${specOnly.verificationPlanPath}. Bind outcomes first ('sdd goal plan --id ${opts.goalId}').`,
-      );
-    }
-
-    const bundle = loadGoalBundle(rootDir, opts.goalId);
-    if (!bundle.verificationPlan || !bundle.verificationPlanSha) {
-      throw new RunError("settings", `Goal '${opts.goalId}' has no valid verification_plan.yaml.`);
-    }
-    const loadedPlan: LoadedExecutionPlan | null = loadExecutionPlan(
-      rootDir,
-      bundle.spec.id,
-      bundle.spec,
-      bundle.specSha,
-      bundle.verificationPlanSha,
-    );
-    const executionPlanSha = loadedPlan?.executionPlanSha ?? null;
-
-    // Reject delivery override conflicting with an approved plan.yaml!
-    if (loadedPlan && opts.deliveryMode && opts.deliveryMode !== loadedPlan.plan.delivery_mode) {
-      throw new RunError(
-        "settings",
-        `CLI delivery mode '${opts.deliveryMode}' conflicts with approved plan delivery_mode '${loadedPlan.plan.delivery_mode}'.`,
-      );
-    }
-    const effectiveDeliveryMode: GoalDeliveryMode =
-      loadedPlan?.plan.delivery_mode ?? opts.deliveryMode ?? existing?.deliveryMode ?? "local_handoff";
-
-    // Early HANDED_OFF check: if human already merged our exact candidate locally, transition to DELIVERED at $0!
-    if (
-      existing &&
-      existing.status === "HANDED_OFF" &&
-      existing.candidateSha &&
-      existing.specSha === bundle.specSha &&
-      existing.verificationPlanSha === bundle.verificationPlanSha &&
-      (existing.executionPlanSha ?? null) === executionPlanSha
-    ) {
-      const latestBase = resolveBaseForDelivery(rootDir, existing.baseBranch, effectiveDeliveryMode, {
-        remote: opts.remote,
-        fetchRemote: opts.fetchRemote,
-        runCmd: opts.deliveryRunCmd,
-      });
-      if (checkCandidateAlreadyMerged({ rootDir, candidateSha: existing.candidateSha, baseRef: latestBase.baseRef })) {
-        const postVerify = await verifyCandidateOutcomes({
-          rootDir,
-          store,
-          spec: bundle.spec,
-          specSha: bundle.specSha,
-          plan: bundle.verificationPlan,
-          verificationPlanSha: bundle.verificationPlanSha,
-          planRevision: existing.planRevision,
-          candidateSha: latestBase.baseSha,
-          runId: existing.runId,
-          executionPlanSha,
-          priorVerifiedCandidateSha: existing.candidateSha,
-          priorVerifiedTreeSha: existing.candidateTreeSha,
-          noProofCache: opts.noProofCache,
-          now,
-        });
-        if (postVerify.status === "VERIFIED") {
-          const delivered = store.upsertRun({
-            ...existing,
-            mergedSha: latestBase.baseSha,
-            deliveryPhase: "delivered",
-            status: "DELIVERED",
-            problemCode: null,
-            problemDetail: null,
-          });
-          return {
-            run: delivered,
-            proofs: postVerify.proofs,
-            approvals: store.listApprovals(bundle.spec.id),
-            planApprovals: store.listPlanApprovals(bundle.spec.id),
-            groups: store.listGroups(delivered.runId, delivered.planRevision),
-            abandonedPaidEffects: 0,
-          };
-        }
-      }
-      if (latestBase.baseSha === existing.baseSha) {
-        return {
-          run: existing,
-          proofs: existing.candidateTreeSha ? store.listProofsForTree(existing.candidateTreeSha, bundle.verificationPlanSha) : [],
-          approvals: store.listApprovals(bundle.spec.id),
-          planApprovals: store.listPlanApprovals(bundle.spec.id),
-          groups: store.listGroups(existing.runId, existing.planRevision),
-          abandonedPaidEffects: 0,
-        };
-      }
-    }
-
-    const baseBranchName = resolveDefaultBaseBranch(
-      rootDir,
-      existing?.baseBranch ?? bundle.spec.base_branch ?? project.config.factory?.vcs?.base_branch,
-    );
-    const resolvedInitialBase = existing
-      ? { baseBranch: existing.baseBranch, baseRef: existing.baseBranch, baseSha: existing.baseSha }
-      : resolveBaseForDelivery(rootDir, baseBranchName, effectiveDeliveryMode, {
-          remote: opts.remote,
-          fetchRemote: opts.fetchRemote,
-          runCmd: opts.deliveryRunCmd,
-        });
-
-    const runId = existing?.runId ?? `goal-${bundle.spec.id}-${crypto.randomBytes(4).toString("hex")}`;
-    const initiativeId = existing?.initiativeId ?? `goal-${bundle.spec.id}`;
-    const limitUsd = opts.maxCostUsd ?? bundle.spec.policy?.max_cost_usd ?? existing?.limitUsd ?? null;
-    const maxTaskRepairs = Math.max(0, bundle.spec.policy?.max_task_repairs ?? 2);
-    const maxBaseRefreshes = Math.max(0, opts.maxBaseRefreshes ?? bundle.spec.policy?.max_base_refreshes ?? 0);
-
-    // Advance planRevision & invalidate stale candidate/approvals whenever spec, verification plan, or execution plan changes
-    const planChanged =
-      existing !== null &&
-      (existing.specSha !== bundle.specSha ||
-        existing.verificationPlanSha !== bundle.verificationPlanSha ||
-        (existing.executionPlanSha ?? null) !== executionPlanSha);
-
-    let run: GoalRunRecord = existing
-      ? {
-          ...existing,
-          specSha: bundle.specSha,
-          verificationPlanSha: bundle.verificationPlanSha,
-          executionPlanSha,
-          deliveryMode: effectiveDeliveryMode,
-          planRevision: planChanged ? existing.planRevision + 1 : existing.planRevision,
-          candidateSha: planChanged ? null : existing.candidateSha,
-          candidateTreeSha: planChanged ? null : existing.candidateTreeSha,
-          verifiedBaseSha: planChanged ? null : existing.verifiedBaseSha,
-          status: planChanged ? "PREFLIGHT" : existing.status,
-          limitUsd,
-        }
-      : {
-          goalId: bundle.spec.id,
-          runId,
-          specSha: bundle.specSha,
-          verificationPlanSha: bundle.verificationPlanSha,
-          executionPlanSha,
-          deliveryMode: effectiveDeliveryMode,
-          deliveryPhase: "none",
-          planRevision: 1,
-          baseBranch: resolvedInitialBase.baseBranch,
-          baseSha: resolvedInitialBase.baseSha,
-          candidateSha: null,
-          candidateTreeSha: null,
-          verifiedBaseSha: null,
-          initiativeId,
-          worktreeDir: null,
-          branchName: null,
-          status: "PREFLIGHT",
-          repairsUsed: 0,
-          baseRefreshesUsed: 0,
-          spentUsd: 0,
-          limitUsd,
-          problemCode: null,
-          problemDetail: null,
-          createdAt: now().toISOString(),
-          updatedAt: now().toISOString(),
-        };
-
-    if (!existing || planChanged) {
-      run = store.upsertRun(run);
-    }
-
-    // Reconcile any interrupted paid LLM effects from a previous crashed process
-    const abandoned = store.reconcileInterruptedPaidEffects(run.runId);
-    run.spentUsd = store.totalCommittedSpendUsd(run.runId);
-
-    // Enforce PLAN_GATE approval whenever plan.yaml is present (zero executions before human approves!)
-    if (loadedPlan) {
-      const planApproved = store.hasCurrentPlanApproval({
-        goalId: bundle.spec.id,
-        runId: run.runId,
-        gateId: PLAN_GATE_ID,
-        planRevision: run.planRevision,
-        specSha: bundle.specSha,
-        verificationPlanSha: bundle.verificationPlanSha,
-        executionPlanSha: loadedPlan.executionPlanSha,
-      });
-      if (!planApproved) {
-        run = store.upsertRun({
-          ...run,
-          status: "PLAN_GATE",
-          problemCode: null,
-          problemDetail: `Execution plan (${loadedPlan.executionPlanSha.slice(0, 12)}) requires human approval before execution. Run 'sdd goal approve --id ${bundle.spec.id} --gate gate_plan --actor <name>'.`,
-        });
-        return {
-          run,
-          proofs: [],
-          approvals: store.listApprovals(bundle.spec.id),
-          planApprovals: store.listPlanApprovals(bundle.spec.id),
-          groups: store.listGroups(run.runId, run.planRevision),
-          abandonedPaidEffects: abandoned.length,
-        };
-      }
-    }
-
-    // Validate repo & branch ownership BEFORE any destructive crash quarantine/reset
-    let quarantinedPatchPath: string | undefined;
-    if (run.worktreeDir && run.branchName && fs.existsSync(run.worktreeDir)) {
-      assertOwnedGoalWorktree(rootDir, run.worktreeDir, run.branchName);
-      const quarantineRes = quarantineAndResetCoordinatorWorktree(
-        run.worktreeDir,
-        (tag, content) => store.writeQuarantinePatch(tag, content),
-        `resume-${run.runId}`,
-      );
-      if (quarantineRes.hadDirtyFiles) {
-        quarantinedPatchPath = quarantineRes.quarantinePatchPath;
-        opts.onEvent?.(
-          `[RECOVERY] Quarantined ${quarantineRes.dirtyFiles.length} dirty file(s) from interrupted effect -> ${quarantinedPatchPath}`,
-        );
-      }
-    }
-
-    if (run.limitUsd !== null && run.spentUsd >= run.limitUsd) {
-      run = store.upsertRun({
-        ...run,
-        status: "BUDGET_EXCEEDED",
-        problemCode: "budget",
-        problemDetail: `Committed spend ($${run.spentUsd.toFixed(2)}, including ${abandoned.length} abandoned interrupted call(s)) reached limit $${run.limitUsd.toFixed(2)}.`,
-      });
-      return {
-        run,
-        proofs: run.candidateTreeSha ? store.listProofsForTree(run.candidateTreeSha, bundle.verificationPlanSha) : [],
-        approvals: store.listApprovals(bundle.spec.id),
-        planApprovals: store.listPlanApprovals(bundle.spec.id),
-        groups: store.listGroups(run.runId, run.planRevision),
-        abandonedPaidEffects: abandoned.length,
-        quarantinedPatchPath,
-      };
-    }
-
-    // Ensure coordinator-owned worktree exists; quarantine & reset any dirty files if just discovered
-    const wt = ensureGoalWorktree({
-      rootDir,
-      goalId: bundle.spec.id,
-      baseSha: run.baseSha,
-      existingWorktreeDir: run.worktreeDir,
-      existingBranchName: run.branchName,
-      governor,
-    });
-    run = store.upsertRun({ ...run, worktreeDir: wt.worktreeDir, branchName: wt.branchName });
-
-    if (!quarantinedPatchPath) {
-      assertOwnedGoalWorktree(rootDir, wt.workDir, wt.branchName);
-      const quarantineRes = quarantineAndResetCoordinatorWorktree(
-        wt.workDir,
-        (tag, content) => store.writeQuarantinePatch(tag, content),
-        `resume-${run.runId}`,
-      );
-      if (quarantineRes.hadDirtyFiles) {
-        quarantinedPatchPath = quarantineRes.quarantinePatchPath;
-        opts.onEvent?.(
-          `[RECOVERY] Quarantined ${quarantineRes.dirtyFiles.length} dirty file(s) from interrupted effect -> ${quarantinedPatchPath}`,
-        );
-      }
-    }
-
-    const requireHumanHandoff = opts.requireHumanHandoff ?? true;
-
-    // Resolve dependency guard from approved gate_oss_adoption (blocks unapproved manifests/lockfiles mechanically!)
-    let dependencyGuard: { allowDependencyChanges: boolean; allowedManifestFiles: string[] } | undefined;
-    if (loadedPlan) {
-      const ossApproval = loadedPlan.plan.oss_proposals?.length
-        ? store.hasCurrentPlanApproval({
-            goalId: bundle.spec.id,
-            runId: run.runId,
-            gateId: OSS_GATE_ID,
-            planRevision: run.planRevision,
-            specSha: bundle.specSha,
-            verificationPlanSha: bundle.verificationPlanSha,
-            executionPlanSha: loadedPlan.executionPlanSha,
-          })
-        : null;
-      const allowedManifestFiles = ossApproval ? parseApprovedManifestFiles(ossApproval.notes) : [];
-      dependencyGuard = {
-        allowDependencyChanges: false,
-        allowedManifestFiles,
-      };
-    }
-
-    const tryFinishHandoff = async (
-      liveHeadSha: string,
-      liveTreeSha: string,
-      proofs: OutcomeProofRecord[],
-    ): Promise<{ done: true; result: GoalCoordinatorResult } | { done: false; refreshedSha: string; refreshedTreeSha: string }> => {
-      // Reload goal.yaml + verification_plan.yaml + plan.yaml from disk right before handoff
-      const freshBundle = loadGoalBundle(rootDir, bundle.spec.id);
-      const freshExecPlan = freshBundle.verificationPlanSha
-        ? loadExecutionPlan(rootDir, freshBundle.spec.id, freshBundle.spec, freshBundle.specSha, freshBundle.verificationPlanSha)
-        : null;
-      if (
-        freshBundle.specSha !== bundle.specSha ||
-        freshBundle.verificationPlanSha !== bundle.verificationPlanSha ||
-        (freshExecPlan?.executionPlanSha ?? null) !== executionPlanSha
-      ) {
-        run = store.upsertRun({
-          ...run,
-          specSha: freshBundle.specSha,
-          verificationPlanSha: freshBundle.verificationPlanSha,
-          executionPlanSha: freshExecPlan?.executionPlanSha ?? null,
-          planRevision: run.planRevision + 1,
-          candidateSha: null,
-          candidateTreeSha: null,
-          verifiedBaseSha: null,
-          status: "PREFLIGHT",
-          problemCode: "merge-refused",
-          problemDetail: "goal.yaml, verification_plan.yaml, or plan.yaml changed during verification. Re-verify against the updated plan before handoff.",
-        });
-        return {
-          done: true,
-          result: {
-            run,
-            proofs,
-            approvals: store.listApprovals(bundle.spec.id),
-            planApprovals: store.listPlanApprovals(bundle.spec.id),
-            groups: store.listGroups(run.runId, run.planRevision),
-            abandonedPaidEffects: abandoned.length,
-            quarantinedPatchPath,
-          },
-        };
-      }
-
-      // Re-verify live branch ownership, cleanliness, base ancestry, and HEAD right before handoff
-      const liveCheck = inspectGoalBranch(rootDir, wt.workDir, wt.branchName, run.baseSha);
-      if (liveCheck.headSha !== liveHeadSha || liveCheck.treeSha !== liveTreeSha) {
-        run = store.upsertRun({
-          ...run,
-          candidateSha: liveCheck.headSha,
-          candidateTreeSha: liveCheck.treeSha,
-          verifiedBaseSha: null,
-          status: "READY_FOR_VERIFICATION",
-          problemCode: "merge-refused",
-          problemDetail: `Goal branch '${wt.branchName}' moved from ${liveHeadSha.slice(0, 8)} to ${liveCheck.headSha.slice(0, 8)} during verification. Re-verify required.`,
-        });
-        return {
-          done: true,
-          result: {
-            run,
-            proofs,
-            approvals: store.listApprovals(bundle.spec.id),
-            planApprovals: store.listPlanApprovals(bundle.spec.id),
-            groups: store.listGroups(run.runId, run.planRevision),
-            abandonedPaidEffects: abandoned.length,
-            quarantinedPatchPath,
-          },
-        };
-      }
-
-      // Delivery-aware base check + own-merge recognition + bounded merge-only base-refresh!
-      const latestBase = resolveBaseForDelivery(rootDir, run.baseBranch, effectiveDeliveryMode, {
-        remote: opts.remote,
-        fetchRemote: opts.fetchRemote,
-        runCmd: opts.deliveryRunCmd,
-      });
-
-      if (latestBase.baseSha !== run.baseSha) {
-        // Check if our own candidate was already merged into base!
-        if (checkCandidateAlreadyMerged({ rootDir, candidateSha: liveHeadSha, baseRef: latestBase.baseRef })) {
-          const postVerify = await verifyCandidateOutcomes({
-            rootDir,
-            store,
-            spec: bundle.spec,
-            specSha: bundle.specSha,
-            plan: bundle.verificationPlan!,
-            verificationPlanSha: bundle.verificationPlanSha!,
-            planRevision: run.planRevision,
-            candidateSha: latestBase.baseSha,
-            runId: run.runId,
-            executionPlanSha,
-            priorVerifiedCandidateSha: liveHeadSha,
-            priorVerifiedTreeSha: liveTreeSha,
-            noProofCache: opts.noProofCache,
-            now,
-          });
-          run = store.upsertRun({
-            ...run,
-            candidateSha: liveHeadSha,
-            candidateTreeSha: liveTreeSha,
-            mergedSha: latestBase.baseSha,
-            deliveryPhase: postVerify.status === "VERIFIED" ? "delivered" : "post_merge_verifying",
-            status: postVerify.status === "VERIFIED" ? "DELIVERED" : "WAITING_FOR_HUMAN",
-            problemCode: postVerify.status === "VERIFIED" ? null : "outcome-failed",
-            problemDetail: postVerify.status === "VERIFIED" ? null : `Post-merge verification ${postVerify.status}.`,
-          });
-          return {
-            done: true,
-            result: {
-              run,
-              proofs: postVerify.proofs,
-              approvals: store.listApprovals(bundle.spec.id),
-              planApprovals: store.listPlanApprovals(bundle.spec.id),
-              groups: store.listGroups(run.runId, run.planRevision),
-              abandonedPaidEffects: abandoned.length,
-              quarantinedPatchPath,
-            },
-          };
-        }
-
-        // Bounded merge-only base-refresh (NEVER git rebase!)
-        if (run.baseRefreshesUsed < maxBaseRefreshes) {
-          const refresh = attemptMergeOnlyBaseRefresh({
-            workDir: wt.workDir,
-            expectedBranch: wt.branchName,
-            targetBaseSha: latestBase.baseSha,
-            currentHeadSha: liveHeadSha,
-          });
-          if (refresh.status === "conflict") {
-            run = store.upsertRun({
-              ...run,
-              baseRefreshesUsed: run.baseRefreshesUsed + 1,
-              status: "WAITING_FOR_HUMAN",
-              problemCode: "merge-refused",
-              problemDetail: `Merge-only base refresh against '${latestBase.baseRef}' (${latestBase.baseSha.slice(0, 8)}) hit a conflict: ${refresh.detail ?? "merge conflict"}.`,
-            });
-            return {
-              done: true,
-              result: {
-                run,
-                proofs,
-                approvals: store.listApprovals(bundle.spec.id),
-                planApprovals: store.listPlanApprovals(bundle.spec.id),
-                groups: store.listGroups(run.runId, run.planRevision),
-                abandonedPaidEffects: abandoned.length,
-                quarantinedPatchPath,
-              },
-            };
-          }
-          if (refresh.status === "merged") {
-            run = store.upsertRun({
-              ...run,
-              baseSha: latestBase.baseSha,
-              candidateSha: refresh.headSha,
-              candidateTreeSha: refresh.treeSha,
-              verifiedBaseSha: null,
-              baseRefreshesUsed: run.baseRefreshesUsed + 1,
-              status: "READY_FOR_VERIFICATION",
-              problemCode: null,
-              problemDetail: null,
-            });
-            opts.onEvent?.(
-              `[REFRESH] Merged base ${latestBase.baseSha.slice(0, 8)} cleanly (${run.baseRefreshesUsed}/${maxBaseRefreshes}) -> re-verifying ${refresh.headSha.slice(0, 8)}.`,
-            );
-            return { done: false, refreshedSha: refresh.headSha, refreshedTreeSha: refresh.treeSha };
-          }
-        }
-
-        run = store.upsertRun({
-          ...run,
-          status: "WAITING_FOR_HUMAN",
-          problemCode: "merge-refused",
-          problemDetail: `Base branch '${run.baseBranch}' moved from ${run.baseSha.slice(0, 8)} to ${latestBase.baseSha.slice(0, 8)} since verification. Refresh and re-verify before handoff.`,
-        });
-        return {
-          done: true,
-          result: {
-            run,
-            proofs,
-            approvals: store.listApprovals(bundle.spec.id),
-            planApprovals: store.listPlanApprovals(bundle.spec.id),
-            groups: store.listGroups(run.runId, run.planRevision),
-            abandonedPaidEffects: abandoned.length,
-            quarantinedPatchPath,
-          },
-        };
-      }
-
-      // Mode B PR Publication (`gate_open_pr` separate from `gate_6_promote`!)
-      if (effectiveDeliveryMode === "mode_b_pr") {
-        if (requireHumanHandoff) {
-          const openPrApproval = store.hasCurrentApproval({
-            goalId: bundle.spec.id,
-            runId: run.runId,
-            gateId: OPEN_PR_GATE_ID,
-            candidateSha: liveHeadSha,
-            planRevision: run.planRevision,
-            specSha: bundle.specSha,
-            verificationPlanSha: bundle.verificationPlanSha!,
-            executionPlanSha,
-            verifiedBaseSha: run.baseSha,
-          });
-          if (!openPrApproval) {
-            run = store.upsertRun({
-              ...run,
-              candidateSha: liveHeadSha,
-              candidateTreeSha: liveTreeSha,
-              verifiedBaseSha: run.baseSha,
-              status: "VERIFIED",
-              problemCode: null,
-              problemDetail: `All ${proofs.length} outcome(s) verified on ${liveHeadSha.slice(0, 8)}. Run 'sdd goal approve --id ${bundle.spec.id} --gate ${OPEN_PR_GATE_ID} --actor <name>' to publish PR.`,
-            });
-            return {
-              done: true,
-              result: {
-                run,
-                proofs,
-                approvals: store.listApprovals(bundle.spec.id),
-                planApprovals: store.listPlanApprovals(bundle.spec.id),
-                groups: store.listGroups(run.runId, run.planRevision),
-                abandonedPaidEffects: abandoned.length,
-                quarantinedPatchPath,
-              },
-            };
-          }
-        }
-
-        const provider = resolveDeliveryProvider(project.config.factory?.vcs?.provider, opts.deliveryProvider);
-        // Persist publication intent BEFORE pushing/creating PR so crash recovery reconciles without duplicate PRs!
-        run = store.upsertRun({
-          ...run,
-          candidateSha: liveHeadSha,
-          candidateTreeSha: liveTreeSha,
-          verifiedBaseSha: run.baseSha,
-          deliveryPhase: "pr_open",
-          prProvider: provider,
-          prHeadSha: liveHeadSha,
-        });
-        try {
-          const pub = publishFrozenCandidatePr({
-            workDir: wt.workDir,
-            branchName: wt.branchName,
-            candidateSha: liveHeadSha,
-            baseBranch: run.baseBranch,
-            provider,
-            title: `${bundle.spec.title} (${bundle.spec.id})`,
-            body: `Goal: ${bundle.spec.goal}\nCandidate: ${liveHeadSha}\nVerified Outcomes: ${proofs.map((p) => `${p.outcomeId}=${p.verdict}`).join(", ")}`,
-            remote: opts.remote,
-            runCmd: opts.deliveryRunCmd,
-          });
-          run = store.upsertRun({
-            ...run,
-            prId: pub.prId,
-            prUrl: pub.prUrl,
-            prHeadSha: pub.prHeadSha,
-            deliveryPhase: "pr_open",
-            status: "PR_OPEN",
-            problemCode: null,
-            problemDetail: `Published PR #${pub.prId} (${pub.prUrl}) for frozen candidate ${pub.prHeadSha.slice(0, 8)}.`,
-          });
-        } catch (err) {
-          run = store.upsertRun({
-            ...run,
-            deliveryPhase: "pr_open",
-            status: "ENVIRONMENT_FAILURE",
-            problemCode: "environment",
-            problemDetail: `Failed to publish PR: ${err instanceof Error ? err.message : String(err)}`,
-          });
-        }
-        return {
-          done: true,
-          result: {
-            run,
-            proofs,
-            approvals: store.listApprovals(bundle.spec.id),
-            planApprovals: store.listPlanApprovals(bundle.spec.id),
-            groups: store.listGroups(run.runId, run.planRevision),
-            abandonedPaidEffects: abandoned.length,
-            quarantinedPatchPath,
-          },
-        };
-      }
-
-      // Local handoff (`gate_6_promote`)
-      if (requireHumanHandoff) {
-        const approval = store.hasCurrentApproval({
-          goalId: bundle.spec.id,
-          runId: run.runId,
-          gateId: "gate_6_promote",
-          candidateSha: liveHeadSha,
-          planRevision: run.planRevision,
-          specSha: bundle.specSha,
-          verificationPlanSha: bundle.verificationPlanSha!,
-          executionPlanSha,
-          verifiedBaseSha: run.baseSha,
-        });
-        if (!approval) {
-          run = store.upsertRun({
-            ...run,
-            candidateSha: liveHeadSha,
-            candidateTreeSha: liveTreeSha,
-            verifiedBaseSha: run.baseSha,
-            status: "VERIFIED",
-            problemCode: null,
-            problemDetail: `All ${proofs.length} outcome(s) verified on ${liveHeadSha.slice(0, 8)}. Run 'sdd goal approve --id ${bundle.spec.id} --gate gate_6_promote --actor <name>' to hand off.`,
-          });
-          return {
-            done: true,
-            result: {
-              run,
-              proofs,
-              approvals: store.listApprovals(bundle.spec.id),
-              planApprovals: store.listPlanApprovals(bundle.spec.id),
-              groups: store.listGroups(run.runId, run.planRevision),
-              abandonedPaidEffects: abandoned.length,
-              quarantinedPatchPath,
-            },
-          };
-        }
-      }
-
-      run = store.upsertRun({
-        ...run,
-        candidateSha: liveHeadSha,
-        candidateTreeSha: liveTreeSha,
-        verifiedBaseSha: run.baseSha,
-        status: "HANDED_OFF",
-        problemCode: null,
-        problemDetail: null,
-      });
-      return {
-        done: true,
-        result: {
-          run,
-          proofs,
-          approvals: store.listApprovals(bundle.spec.id),
-          planApprovals: store.listPlanApprovals(bundle.spec.id),
-          groups: store.listGroups(run.runId, run.planRevision),
-          abandonedPaidEffects: abandoned.length,
-          quarantinedPatchPath,
-        },
-      };
-    };
-
-    // ------------------------------------------------------------------------
-    // 3. Bounded Execution -> Verification -> REPAIR_PENDING / Base-Refresh Loop
-    // ------------------------------------------------------------------------
-    let lastProofs: OutcomeProofRecord[] = [];
-    let pendingOutcomeRepairFailureText: string | null = null;
-    const maxLoopIterations = maxTaskRepairs + maxBaseRefreshes + 1;
-
-    for (let cycle = 0; cycle <= maxLoopIterations; cycle++) {
-      const liveBranch = inspectGoalBranch(rootDir, wt.workDir, wt.branchName, run.baseSha);
-      const isVerifyOnlyResume =
-        run.candidateSha !== null &&
-        (run.status === "READY_FOR_VERIFICATION" ||
-          run.status === "VERIFYING" ||
-          run.status === "VERIFIED" ||
-          run.status === "INCONCLUSIVE" ||
-          run.status === "HANDED_OFF" ||
-          (run.status === "WAITING_FOR_HUMAN" && run.problemCode === "other" && (run.problemDetail ?? "").includes("human sign-off")));
-
-      let candidateSha = run.candidateSha;
-      let candidateTreeSha = run.candidateTreeSha;
-
-      if (isVerifyOnlyResume) {
-        if (liveBranch.headSha !== candidateSha) {
-          candidateSha = liveBranch.headSha;
-          candidateTreeSha = liveBranch.treeSha;
-          run = store.upsertRun({
-            ...run,
-            candidateSha,
-            candidateTreeSha,
-            verifiedBaseSha: null,
-            status: "READY_FOR_VERIFICATION",
-          });
-        }
-      } else if (loadedPlan && run.status === "REPAIR_PENDING" && pendingOutcomeRepairFailureText) {
-        // Whole-goal outcome repair on a planned goal: NEVER reopen finished groups — seed a fresh direct-fix at HEAD!
-        const repairOrdinal = run.repairsUsed + 1;
-        const repairGroupId = `__repair_${repairOrdinal}__`;
-        const repairInitId = `goal-${bundle.spec.id}-repair-${repairOrdinal}`;
-        const repairGroupSpec: GoalGroupSpec = {
-          id: repairGroupId,
-          title: `Outcome repair #${repairOrdinal}`,
-          engine: "direct-fix",
-          objective: pendingOutcomeRepairFailureText,
-          outcome_ids: bundle.spec.expected_outcomes.map((o) => o.id),
-        };
-        const repairHash = computeGroupHash(repairGroupSpec, {});
-        const settledFindings = store.listSettledFindingsForRun(run.runId).map((f) =>
-          f.filePath ? `[${f.filePath}] ${f.summary}` : f.summary,
-        );
-        const collectedFindings: Array<{ summary: string; filePath?: string }> = [];
-
-        run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
-        const engineRes = await runManagedDirectFixGroup({
-          workDir: wt.workDir,
-          goalRunId: run.runId,
-          initiativeId: repairInitId,
-          spec: bundle.spec,
-          plan: bundle.verificationPlan,
-          planRevision: run.planRevision,
-          store,
-          governor,
-          group: repairGroupSpec,
-          groupHash: repairHash,
-          driverId: opts.driverId,
-          roleDrivers: opts.roleDrivers,
-          roleDriverInstances: opts.roleDriverInstances,
-          mockHandler: opts.mockHandler,
-          preset: opts.preset,
-          model: opts.model,
-          effort: opts.effort,
-          cumulativeLimitUsd: run.limitUsd ?? undefined,
-          maxWallMs: opts.maxWallMs,
-          allowSameVendorReview: opts.allowSameVendorReview,
-          dependencyGuard,
-          settledFindingsContext: settledFindings.length > 0 ? settledFindings : undefined,
-          onSettledBlockingFindings: (items) => collectedFindings.push(...items),
-          onEvent: opts.onEvent,
-        });
-
-        run.repairsUsed = repairOrdinal;
-        run.spentUsd = engineRes.spentUsd;
-
-        if (engineRes.status !== "READY_FOR_VERIFICATION" || !engineRes.candidateSha || !engineRes.candidateTreeSha) {
-          const statusMap = engineRes.status === "BLOCKED" ? "WAITING_FOR_HUMAN" : engineRes.status;
-          const resolvedCode: ProblemCode =
-            engineRes.problemCode === "no-change" || engineRes.problemCode === "repair-gave-up"
-              ? "repair-gave-up"
-              : (engineRes.problemCode ?? "review-blocked");
-          run = store.upsertRun({
-            ...run,
-            status: statusMap,
-            problemCode: resolvedCode,
-            problemDetail: engineRes.reason ?? `Outcome repair halted with ${engineRes.status}.`,
-          });
-          return {
-            run,
-            proofs: lastProofs,
-            approvals: store.listApprovals(bundle.spec.id),
-            planApprovals: store.listPlanApprovals(bundle.spec.id),
-            groups: store.listGroups(run.runId, run.planRevision),
-            abandonedPaidEffects: abandoned.length,
-            quarantinedPatchPath,
-          };
-        }
-
-        if (collectedFindings.length > 0) {
-          store.recordSettledFindings(
-            collectedFindings.map((f) => ({
-              runId: run.runId,
-              goalId: bundle.spec.id,
-              groupId: repairGroupId,
-              initiativeId: repairInitId,
-              summary: f.summary,
-              filePath: f.filePath ?? null,
-            })),
-          );
-        }
-        candidateSha = engineRes.candidateSha;
-        candidateTreeSha = engineRes.candidateTreeSha;
-        pendingOutcomeRepairFailureText = null;
-        run = store.upsertRun({
-          ...run,
-          candidateSha,
-          candidateTreeSha,
-          status: "READY_FOR_VERIFICATION",
-          problemCode: null,
-          problemDetail: null,
-        });
-      } else if (loadedPlan) {
-        // Multi-group serial DAG execution on consolidated branch `goal/<id>` (Slices 2, 3, 5)
-        const sortedGroups = topologicalSortGroups(loadedPlan.plan.groups);
-        const depHashes: Record<string, string> = {};
-        const reusedGroupIds = new Set<string>();
-        installWorktreeLocalExcludes(wt.workDir);
-
-        run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
-
-        for (const group of sortedGroups) {
-          const groupHash = computeGroupHash(group, depHashes);
-          depHashes[group.id] = groupHash;
-
-          // Selective replan reuse: only reuse if completed with exact groupHash, all upstream deps reused, and integrated in HEAD!
-          const allDepsReused = (group.depends_on ?? []).every((d) => reusedGroupIds.has(d.from));
-          const priorCompleted = allDepsReused ? store.findCompletedGroupByHash(run.runId, groupHash) : null;
-          if (
-            priorCompleted?.headSha &&
-            checkCandidateAlreadyMerged({ rootDir: wt.workDir, candidateSha: priorCompleted.headSha, baseRef: "HEAD" })
-          ) {
-            reusedGroupIds.add(group.id);
-            store.upsertGroup({
-              runId: run.runId,
-              planRevision: run.planRevision,
-              groupId: group.id,
-              groupHash,
-              engine: group.engine,
-              initiativeId: priorCompleted.initiativeId,
-              status: "completed",
-              baseSha: priorCompleted.baseSha,
-              headSha: priorCompleted.headSha,
-              treeSha: priorCompleted.treeSha,
-              repairsUsed: priorCompleted.repairsUsed,
-            });
-            opts.onEvent?.(`[GOAL] Reused completed group '${group.id}' (${groupHash.slice(0, 8)}) already integrated in HEAD.`);
-            continue;
-          }
-
-          const groupInitId = `goal-${bundle.spec.id}-${group.id}-${groupHash.slice(0, 6)}`;
-          const groupOutcomes = bundle.spec.expected_outcomes.filter((o) => group.outcome_ids.includes(o.id));
-          const settledFindings = store.listSettledFindingsForRun(run.runId).map((f) =>
-            f.filePath ? `[${f.filePath}] ${f.summary}` : f.summary,
-          );
-          const collectedFindings: Array<{ summary: string; filePath?: string }> = [];
-          const groupStartHead = runGit(["rev-parse", "HEAD"], wt.workDir).stdout;
-
-          let engineRes;
-          if (group.engine === "direct-fix") {
-            engineRes = await runManagedDirectFixGroup({
-              workDir: wt.workDir,
-              goalRunId: run.runId,
-              initiativeId: groupInitId,
-              spec: bundle.spec,
-              plan: bundle.verificationPlan,
-              planRevision: run.planRevision,
-              store,
-              governor,
-              group,
-              groupHash,
-              groupOutcomes,
-              approvedOutputPaths: group.output_paths,
-              dependencyGuard,
-              settledFindingsContext: settledFindings.length > 0 ? settledFindings : undefined,
-              onSettledBlockingFindings: (items) => collectedFindings.push(...items),
-              driverId: opts.driverId,
-              roleDrivers: opts.roleDrivers,
-              roleDriverInstances: opts.roleDriverInstances,
-              mockHandler: opts.mockHandler,
-              preset: opts.preset,
-              model: opts.model,
-              effort: opts.effort,
-              cumulativeLimitUsd: run.limitUsd ?? undefined,
-              maxWallMs: opts.maxWallMs,
-              allowSameVendorReview: opts.allowSameVendorReview,
-              onEvent: opts.onEvent,
-            });
-          } else {
-            const initPath = path.join(wt.workDir, ".sdd", "initiatives", groupInitId, "context.yaml");
-            if (!fs.existsSync(initPath)) {
-              initInitiative(wt.workDir, { id: groupInitId, title: group.title });
-              const initProj = loadProject(wt.workDir, { initiativeId: groupInitId });
-              initProj.context.initiative.title = `${group.title} — ${group.objective.slice(0, 140)}`;
-              persistContext(wt.workDir, initProj.context, initProj.contextPath);
-              commitLocalCheckpoint(wt.workDir, "init", `seed group ${group.id} (${groupInitId})`);
-            }
-            store.upsertGroup({
-              runId: run.runId,
-              planRevision: run.planRevision,
-              groupId: group.id,
-              groupHash,
-              engine: group.engine,
-              initiativeId: groupInitId,
-              status: "executing",
-              baseSha: groupStartHead,
-              headSha: groupStartHead,
-              treeSha: null,
-              repairsUsed: store.getGroup(run.runId, run.planRevision, group.id)?.repairsUsed ?? 0,
-            });
-            engineRes = await runManagedFactoryEngine({
-              workDir: wt.workDir,
-              goalRunId: run.runId,
-              initiativeId: groupInitId,
-              groupId: group.id,
-              spec: bundle.spec,
-              plan: bundle.verificationPlan,
-              planRevision: run.planRevision,
-              store,
-              governor,
-              groupOutcomes,
-              groupObjective: group.objective,
-              approvedOutputPaths: group.output_paths,
-              dependencyGuard,
-              settledFindingsContext: settledFindings.length > 0 ? settledFindings : undefined,
-              onSettledBlockingFindings: (items) => collectedFindings.push(...items),
-              driverId: opts.driverId,
-              roleDrivers: opts.roleDrivers,
-              roleDriverInstances: opts.roleDriverInstances,
-              mockHandler: opts.mockHandler,
-              preset: opts.preset,
-              model: opts.model,
-              effort: opts.effort,
-              cumulativeLimitUsd: run.limitUsd ?? undefined,
-              maxWallMs: opts.maxWallMs,
-              allowSameVendorReview: opts.allowSameVendorReview,
-              onEvent: opts.onEvent,
-            });
-          }
-
-          run.spentUsd = engineRes.spentUsd;
-
-          if (engineRes.status !== "READY_FOR_VERIFICATION" || !engineRes.candidateSha || !engineRes.candidateTreeSha) {
-            const problemMap: Record<typeof engineRes.status, ProblemCode> = {
-              READY_FOR_VERIFICATION: "other",
-              WAITING_FOR_HUMAN: "other",
-              PAUSED_VENDOR_LIMIT: "vendor-limit",
-              BUDGET_EXCEEDED: "budget",
-              ENVIRONMENT_FAILURE: "environment",
-              BLOCKED: "review-blocked",
-            };
-            const statusMap = engineRes.status === "BLOCKED" ? "WAITING_FOR_HUMAN" : engineRes.status;
-            store.upsertGroup({
-              runId: run.runId,
-              planRevision: run.planRevision,
-              groupId: group.id,
-              groupHash,
-              engine: group.engine,
-              initiativeId: groupInitId,
-              status: statusMap === "WAITING_FOR_HUMAN" ? "executing" : "failed",
-              baseSha: groupStartHead,
-              headSha: engineRes.candidateSha ?? runGit(["rev-parse", "HEAD"], wt.workDir).stdout,
-              treeSha: engineRes.candidateTreeSha ?? null,
-              repairsUsed: engineRes.repairsUsed,
-            });
-            run = store.upsertRun({
-              ...run,
-              status: statusMap,
-              problemCode: engineRes.problemCode ?? problemMap[engineRes.status],
-              problemDetail: engineRes.reason ?? `Group '${group.id}' halted with ${engineRes.status}.`,
-            });
-            return {
-              run,
-              proofs: lastProofs,
-              approvals: store.listApprovals(bundle.spec.id),
-              planApprovals: store.listPlanApprovals(bundle.spec.id),
-              groups: store.listGroups(run.runId, run.planRevision),
-              abandonedPaidEffects: abandoned.length,
-              quarantinedPatchPath,
-            };
-          }
-
-          // Group completed cleanly! Persist checkpoint & export genuine settled blocking findings into SQLite (Slice 5)
-          store.upsertGroup({
-            runId: run.runId,
-            planRevision: run.planRevision,
-            groupId: group.id,
-            groupHash,
-            engine: group.engine,
-            initiativeId: groupInitId,
-            status: "completed",
-            baseSha: groupStartHead,
-            headSha: engineRes.candidateSha,
-            treeSha: engineRes.candidateTreeSha,
-            repairsUsed: engineRes.repairsUsed,
-          });
-          if (collectedFindings.length > 0) {
-            store.recordSettledFindings(
-              collectedFindings.map((f) => ({
-                runId: run.runId,
-                goalId: bundle.spec.id,
-                groupId: group.id,
-                initiativeId: groupInitId,
-                summary: f.summary,
-                filePath: f.filePath ?? null,
-              })),
-            );
-          }
-          reusedGroupIds.add(group.id);
-        }
-
-        const frozen = freezeCleanCandidate(wt.workDir);
-        candidateSha = frozen.candidateSha;
-        candidateTreeSha = frozen.candidateTreeSha;
-        const postExecCheck = inspectGoalBranch(rootDir, wt.workDir, wt.branchName, run.baseSha);
-        if (postExecCheck.headSha !== candidateSha || postExecCheck.treeSha !== candidateTreeSha) {
-          throw new RunError(
-            "merge-refused",
-            `Candidate SHA drifted after group execution (expected ${candidateSha.slice(0, 8)}, live HEAD is ${postExecCheck.headSha.slice(0, 8)}).`,
-          );
-        }
-        run = store.upsertRun({
-          ...run,
-          candidateSha,
-          candidateTreeSha,
-          status: "READY_FOR_VERIFICATION",
-          problemCode: null,
-          problemDetail: null,
-        });
-      } else {
-        // Legacy Phase 1 single-group path (no plan.yaml)
-        const initPath = path.join(wt.workDir, ".sdd", "initiatives", run.initiativeId, "context.yaml");
-        if (!fs.existsSync(initPath)) {
-          initInitiative(wt.workDir, { id: run.initiativeId, title: bundle.spec.title });
-          const initProj = loadProject(wt.workDir, { initiativeId: run.initiativeId });
-          initProj.context.initiative.title = `${bundle.spec.title} — ${bundle.spec.goal.slice(0, 140)}`;
-          persistContext(wt.workDir, initProj.context, initProj.contextPath);
-          commitLocalCheckpoint(wt.workDir, "init", `seed initiative ${run.initiativeId} for goal ${bundle.spec.id}`);
-        }
-
-        const wasRepairCycle = run.status === "REPAIR_PENDING";
-        const repairsBefore = run.repairsUsed;
-        run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
-        const engineRes = await runManagedFactoryEngine({
-          workDir: wt.workDir,
-          goalRunId: run.runId,
-          initiativeId: run.initiativeId,
-          groupId: DEFAULT_GROUP_ID,
-          spec: bundle.spec,
-          plan: bundle.verificationPlan,
-          planRevision: run.planRevision,
-          store,
-          governor,
-          driverId: opts.driverId,
-          roleDrivers: opts.roleDrivers,
-          roleDriverInstances: opts.roleDriverInstances,
-          mockHandler: opts.mockHandler,
-          preset: opts.preset,
-          model: opts.model,
-          effort: opts.effort,
-          cumulativeLimitUsd: run.limitUsd ?? undefined,
-          maxWallMs: opts.maxWallMs,
-          allowSameVendorReview: opts.allowSameVendorReview,
-          onEvent: opts.onEvent,
-        });
-
-        run.repairsUsed =
-          wasRepairCycle && engineRes.status === "READY_FOR_VERIFICATION" && engineRes.repairsUsed === repairsBefore
-            ? repairsBefore + 1
-            : engineRes.repairsUsed;
-        run.spentUsd = engineRes.spentUsd;
-
-        if (engineRes.status !== "READY_FOR_VERIFICATION" || !engineRes.candidateSha || !engineRes.candidateTreeSha) {
-          const problemMap: Record<typeof engineRes.status, ProblemCode> = {
-            READY_FOR_VERIFICATION: "other",
-            WAITING_FOR_HUMAN: "other",
-            PAUSED_VENDOR_LIMIT: "vendor-limit",
-            BUDGET_EXCEEDED: "budget",
-            ENVIRONMENT_FAILURE: "environment",
-            BLOCKED: "review-blocked",
-          };
-          const statusMap = engineRes.status === "BLOCKED" ? "WAITING_FOR_HUMAN" : engineRes.status;
-          const resolvedProblemCode: ProblemCode =
-            wasRepairCycle && (engineRes.problemCode === "no-change" || engineRes.problemCode === "repair-gave-up")
-              ? "repair-gave-up"
-              : (engineRes.problemCode ?? problemMap[engineRes.status]);
-          run = store.upsertRun({
-            ...run,
-            status: statusMap,
-            problemCode: resolvedProblemCode,
-            problemDetail: engineRes.reason ?? `Execution halted with ${engineRes.status}.`,
-          });
-          return {
-            run,
-            proofs: lastProofs,
-            approvals: store.listApprovals(bundle.spec.id),
-            planApprovals: store.listPlanApprovals(bundle.spec.id),
-            groups: store.listGroups(run.runId, run.planRevision),
-            abandonedPaidEffects: abandoned.length,
-            quarantinedPatchPath,
-          };
-        }
-
-        candidateSha = engineRes.candidateSha;
-        candidateTreeSha = engineRes.candidateTreeSha;
-        const postExecCheck = inspectGoalBranch(rootDir, wt.workDir, wt.branchName, run.baseSha);
-        if (postExecCheck.headSha !== candidateSha || postExecCheck.treeSha !== candidateTreeSha) {
-          throw new RunError(
-            "merge-refused",
-            `Candidate SHA drifted after execution (expected ${candidateSha.slice(0, 8)}, live HEAD is ${postExecCheck.headSha.slice(0, 8)}).`,
-          );
-        }
-        run = store.upsertRun({
-          ...run,
-          candidateSha,
-          candidateTreeSha,
-          status: "READY_FOR_VERIFICATION",
-          problemCode: null,
-          problemDetail: null,
-        });
-      }
-
-      // Independent verification on exact frozen live candidateSha (E7 + Tree-SHA Proof Cache)
-      run = store.upsertRun({ ...run, status: "VERIFYING" });
-      const verifyRes = await verifyCandidateOutcomes({
-        rootDir: wt.workDir,
-        store,
-        spec: bundle.spec,
-        specSha: bundle.specSha,
-        plan: bundle.verificationPlan,
-        verificationPlanSha: bundle.verificationPlanSha,
-        planRevision: run.planRevision,
-        candidateSha: candidateSha!,
-        runId: run.runId,
-        executionPlanSha,
-        verifiedBaseSha: run.baseSha,
-        noProofCache: opts.noProofCache,
-        now,
-      });
-      lastProofs = verifyRes.proofs;
-
-      if (verifyRes.status === "VERIFIED") {
-        const handoff = await tryFinishHandoff(candidateSha!, verifyRes.treeSha, verifyRes.proofs);
-        if (handoff.done) return handoff.result;
-        // Clean base-refresh occurred -> loop to re-verify refreshed candidateSha!
-        continue;
-      }
-
-      // Outcome FAILED with repairs left -> REPAIR_PENDING
-      if (verifyRes.status === "FAILED" && run.repairsUsed < maxTaskRepairs) {
-        const repairOrdinal = run.repairsUsed + 1;
-        const failureSummaries = verifyRes.proofs
-          .filter((p) => p.verdict === "FAIL")
-          .map((p) => `${p.outcomeId}: ${p.summary}`);
-
-        if (loadedPlan) {
-          // Planned goals: seed a fresh direct-fix repair at HEAD next iteration (never reopen completed groups!)
-          pendingOutcomeRepairFailureText = `Fix failed independent goal outcome(s) on ${candidateSha!.slice(0, 8)}:\n${failureSummaries.map((s) => `- ${s}`).join("\n")}`;
-        } else {
-          // Legacy Phase 1 single-group path
-          const initProj = loadProject(wt.workDir, { initiativeId: run.initiativeId });
-          initProj.context.stage.current = "validation";
-          initProj.context.stage.status = "in_progress";
-          initProj.context.gates.gate_5_review = { ...initProj.context.gates.gate_5_review, status: "pending" };
-          initProj.context.issues = [
-            ...(initProj.context.issues ?? []),
-            ...verifyRes.proofs
-              .filter((p) => p.verdict === "FAIL")
-              .map((p) => ({
-                id: `OUTCOME-${p.outcomeId}-R${repairOrdinal}`,
-                axis: "runtime" as const,
-                severity: "blocking" as const,
-                description: `Independent outcome ${p.outcomeId} failed on ${candidateSha!.slice(0, 8)}: ${p.summary}`,
-                evidence: p.outcomeId,
-                status: "open" as const,
-              })),
-          ];
-          persistContext(wt.workDir, initProj.context, initProj.contextPath);
-          commitLocalCheckpoint(wt.workDir, "repair_pending", `queue outcome repair #${repairOrdinal}`);
-        }
-
-        run = store.upsertRun({
-          ...run,
-          candidateSha: null,
-          candidateTreeSha: null,
-          verifiedBaseSha: null,
-          status: "REPAIR_PENDING",
-          problemCode: "outcome-failed",
-          problemDetail: `Outcome verification failed; starting repair ${repairOrdinal}/${maxTaskRepairs}: ${failureSummaries.join("; ")}`,
-        });
-        opts.onEvent?.(`[GOAL] ${run.problemDetail}`);
-        continue;
-      }
-
-      const problemCode: ProblemCode =
-        verifyRes.status === "INCONCLUSIVE"
-          ? "outcome-inconclusive"
-          : verifyRes.status === "WAITING_FOR_HUMAN"
-            ? "other"
-            : run.repairsUsed >= maxTaskRepairs && maxTaskRepairs > 0
-              ? "repair-gave-up"
-              : "outcome-failed";
-
-      const detail =
-        verifyRes.status === "WAITING_FOR_HUMAN"
-          ? `Awaiting human sign-off for outcome(s): ${verifyRes.awaitingApprovalOutcomes.join(", ")}.`
-          : verifyRes.status === "INCONCLUSIVE"
-            ? `Inconclusive outcome(s): ${verifyRes.inconclusiveOutcomes.join(", ")}.`
-            : `Failed outcome(s): ${verifyRes.failedOutcomes.join(", ")} (repairs used: ${run.repairsUsed}/${maxTaskRepairs}).`;
-
-      run = store.upsertRun({
-        ...run,
-        candidateSha: candidateSha!,
-        candidateTreeSha: verifyRes.treeSha,
-        status: verifyRes.status === "INCONCLUSIVE" ? "INCONCLUSIVE" : "WAITING_FOR_HUMAN",
-        problemCode,
-        problemDetail: detail,
-      });
-
-      return {
-        run,
-        proofs: verifyRes.proofs,
-        approvals: store.listApprovals(bundle.spec.id),
-        planApprovals: store.listPlanApprovals(bundle.spec.id),
-        groups: store.listGroups(run.runId, run.planRevision),
-        abandonedPaidEffects: abandoned.length,
-        quarantinedPatchPath,
-      };
-    }
-
-    throw new RunError("repair-gave-up", `Goal '${bundle.spec.id}' exhausted repair loop.`);
+    refuseOtherDestination(existing, opts);
+    // A goal that is being delivered never gets to plan changes, quarantine, budget or an engine
+    if (existing?.deliveryPhase === "delivered") return resultOf(store, existing, provenOutcomes(store, existing));
+    if (existing && isDelivering(existing)) return await continueDelivery(session, existing);
+    return await buildAndVerify(session, existing);
   } finally {
     lock.release();
     store.close();
   }
+}
+
+function loadReadyBundle(rootDir: string, goalId: string, missing: string): ReadyBundle {
+  const bundle = loadGoalBundle(rootDir, goalId);
+  const { verificationPlan, verificationPlanSha } = bundle;
+  if (!verificationPlan || !verificationPlanSha) throw new RunError("settings", missing);
+  return { ...bundle, verificationPlan, verificationPlanSha };
+}
+
+/**
+ * Verifies the commit that contains the merged candidate. The caller has saved it with the phase `post_merge_verifying`,
+ * so whatever the verdict is, the goal stays in delivery and is never built again.
+ */
+async function verifyAfterMerge(s: GoalSession, merged: GoalRunRecord, bundle: ReadyBundle): Promise<GoalCoordinatorResult> {
+  const { store, rootDir, opts } = s;
+  const { mergedSha } = merged;
+  if (!mergedSha) {
+    throw new RunError("environment", `Goal '${merged.goalId}' is in '${merged.deliveryPhase}' without a persisted mergedSha.`);
+  }
+  let run = merged;
+  const isHere = () => runGit(["rev-parse", "--verify", "--quiet", `${mergedSha}^{commit}`], rootDir).ok;
+  if (!isHere()) {
+    let problem = "the target branch does not contain it";
+    try {
+      resolveBaseForDelivery(rootDir, run.baseBranch, run.deliveryMode ?? "mode_b_pr", {
+        remote: run.prRemote ?? opts.remote,
+        fetchRemote: opts.fetchRemote,
+        runCmd: opts.deliveryRunCmd,
+      });
+    } catch (err) {
+      problem = messageOf(err);
+    }
+    if (!isHere()) {
+      run = store.upsertRun({
+        ...run,
+        status: "ENVIRONMENT_FAILURE",
+        deliveryPhase: "post_merge_verifying",
+        problemCode: "environment",
+        problemDetail: `Failed to fetch merged commit ${mergedSha.slice(0, 8)}: ${problem}`,
+      });
+      return resultOf(store, run, []);
+    }
+  }
+
+  const verified = await verifyCandidateOutcomes({
+    rootDir,
+    store,
+    spec: bundle.spec,
+    specSha: bundle.specSha,
+    plan: bundle.verificationPlan,
+    verificationPlanSha: bundle.verificationPlanSha,
+    planRevision: run.planRevision,
+    candidateSha: mergedSha,
+    runId: run.runId,
+    executionPlanSha: run.executionPlanSha ?? null,
+    priorVerifiedCandidateSha: run.candidateSha,
+    priorVerifiedTreeSha: run.candidateTreeSha,
+    noProofCache: opts.noProofCache,
+    now: s.now,
+  });
+  if (verified.status === "VERIFIED") {
+    run = store.upsertRun({ ...run, deliveryPhase: "delivered", status: "DELIVERED", postMergeTreeSha: verified.treeSha, problemCode: null, problemDetail: null });
+    return resultOf(store, run, verified.proofs);
+  }
+  const waiting = verified.status === "WAITING_FOR_HUMAN";
+  const inconclusive = verified.status === "INCONCLUSIVE";
+  run = store.upsertRun({
+    ...run,
+    deliveryPhase: "post_merge_verifying",
+    status: inconclusive ? "INCONCLUSIVE" : "WAITING_FOR_HUMAN",
+    problemCode: inconclusive ? "outcome-inconclusive" : waiting ? "other" : "outcome-failed",
+    problemDetail: waiting
+      ? `Post-merge human sign-off required on merged commit ${mergedSha.slice(0, 8)} for: ${verified.awaitingApprovalOutcomes.join(", ")}.`
+      : `Post-merge verification ${verified.status} on ${mergedSha.slice(0, 8)}: ${[...verified.failedOutcomes, ...verified.inconclusiveOutcomes].join(", ")}.`,
+  });
+  return resultOf(store, run, verified.proofs);
+}
+
+/** Pushes the frozen candidate and opens its pull request. The caller has saved the phase `pr_open`, so a crash in here is reconciled. */
+function publishCandidate(s: GoalSession, run: GoalRunRecord, bundle: ReadyBundle, destination: DeliveryDestination): GoalRunRecord {
+  const { store, opts } = s;
+  if (!run.candidateSha || !run.branchName || !run.worktreeDir) {
+    throw new RunError("environment", `Cannot publish the PR of '${run.goalId}': missing candidate/branch metadata.`);
+  }
+  const outcomes = provenOutcomes(store, run).map((p) => `${p.outcomeId}=${p.verdict}`);
+  try {
+    const pub = publishFrozenCandidatePr({
+      workDir: run.worktreeDir,
+      branchName: run.branchName,
+      candidateSha: run.candidateSha,
+      baseBranch: run.baseBranch,
+      provider: destination.provider,
+      title: `${bundle.spec.title} (${bundle.spec.id})`,
+      body: `Goal: ${bundle.spec.goal}\nCandidate: ${run.candidateSha}\nVerified Outcomes: ${outcomes.join(", ")}`,
+      remote: destination.remote,
+      expectedRepo: destination.repository,
+      expectedTargetBranch: destination.targetBranch,
+      expectedProvider: destination.provider,
+      runCmd: opts.deliveryRunCmd,
+    });
+    return store.upsertRun({
+      ...run,
+      prRepo: pub.prRepo,
+      prId: pub.prId,
+      prUrl: pub.prUrl,
+      prHeadSha: pub.prHeadSha,
+      deliveryPhase: "pr_open",
+      status: "PR_OPEN",
+      problemCode: null,
+      problemDetail: `Published PR #${pub.prId} (${pub.prUrl}) for frozen candidate ${pub.prHeadSha.slice(0, 8)}.`,
+    });
+  } catch (err) {
+    return store.upsertRun({
+      ...run,
+      deliveryPhase: "pr_open",
+      status: "ENVIRONMENT_FAILURE",
+      problemCode: "environment",
+      problemDetail: `Failed to publish PR: ${messageOf(err)}`,
+    });
+  }
+}
+
+/** Where the pull request of this run is. Runs from before version 3 did not save the repository and the remote. */
+function savedDestination(s: GoalSession, run: GoalRunRecord): DeliveryDestination {
+  const configured = s.project.config.factory?.vcs?.provider;
+  if (!run.prRepo) return resolveDestination(s.rootDir, run, run.baseBranch, configured, s.opts);
+  return { provider: run.prProvider === "gitlab" ? "gitlab" : "github", remote: run.prRemote ?? s.opts.remote ?? "origin", repository: run.prRepo, targetBranch: run.baseBranch };
+}
+
+/** The phases `pr_open`, `merged` and `post_merge_verifying`: only the provider, git and the pinned checks are asked, never an agent. */
+async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promise<GoalCoordinatorResult> {
+  const { store, rootDir, opts } = s;
+  const bundle = loadReadyBundle(rootDir, existing.goalId, `Goal '${existing.goalId}' verification_plan.yaml is missing during active delivery (${existing.deliveryPhase}).`);
+  const loadedPlan = loadExecutionPlan(rootDir, bundle.spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha);
+  if (
+    existing.specSha !== bundle.specSha ||
+    existing.verificationPlanSha !== bundle.verificationPlanSha ||
+    (existing.executionPlanSha ?? null) !== (loadedPlan?.executionPlanSha ?? null)
+  ) {
+    throw new RunError(
+      "settings",
+      `Cannot modify goal.yaml, verification_plan.yaml, or plan.yaml while goal '${existing.goalId}' is in active delivery phase '${existing.deliveryPhase}'.`,
+    );
+  }
+  if (existing.deliveryPhase !== "pr_open") return verifyAfterMerge(s, existing, bundle);
+
+  let run = existing;
+  const stay = (status: GoalStatus, problemCode: ProblemCode | null, problemDetail: string): GoalCoordinatorResult => {
+    // The phase stays `pr_open`, so the next resume asks the provider again and does not build again
+    run = store.upsertRun({ ...run, status, deliveryPhase: "pr_open", problemCode, problemDetail });
+    return resultOf(store, run, provenOutcomes(store, run));
+  };
+
+  let destination: DeliveryDestination;
+  try {
+    destination = savedDestination(s, run);
+  } catch (err) {
+    return stay("ENVIRONMENT_FAILURE", "environment", `Cannot tell where the PR of this goal is: ${messageOf(err)}`);
+  }
+  run = store.upsertRun({ ...run, prProvider: destination.provider, prRemote: destination.remote, prRepo: destination.repository });
+
+  // Interrupted after the phase was saved and before the pull request was
+  if (!run.prId) {
+    run = publishCandidate(s, run, bundle, destination);
+    if (!run.prId) return resultOf(store, run, provenOutcomes(store, run));
+  }
+
+  const obs = observePublishedPr({
+    workDir: run.worktreeDir && fs.existsSync(run.worktreeDir) ? run.worktreeDir : rootDir,
+    provider: destination.provider,
+    prId: run.prId!,
+    expectedHeadSha: run.prHeadSha ?? run.candidateSha!,
+    expectedProvider: destination.provider,
+    expectedRepo: destination.repository,
+    expectedTargetBranch: destination.targetBranch,
+    remote: destination.remote,
+    runCmd: opts.deliveryRunCmd,
+  });
+  const reopen = `To deliver again: sdd goal reopen ${run.goalId}`;
+  switch (obs.state) {
+    case "open":
+      return stay("PR_OPEN", null, `PR #${run.prId} (${run.prUrl ?? ""}) is open and awaiting merge on head ${(run.prHeadSha ?? "").slice(0, 8)}.`);
+    case "error":
+      return stay("ENVIRONMENT_FAILURE", "environment", `Provider query failed for PR #${run.prId}: ${obs.detail ?? "unknown error"}`);
+    case "head_mismatch":
+      return stay("WAITING_FOR_HUMAN", "merge-refused", `PR #${run.prId} head mismatch: ${obs.detail ?? "headRefOid differs from verified candidateSha"} ${reopen}`);
+    case "target_mismatch":
+      return stay("WAITING_FOR_HUMAN", "merge-refused", `PR #${run.prId} does not go where it was approved to go (${describeDestination(destination)}): ${obs.detail ?? "target differs"} ${reopen}`);
+    case "closed":
+      return stay("WAITING_FOR_HUMAN", "merge-refused", `PR #${run.prId} was closed without merging verified candidate ${(run.prHeadSha ?? "").slice(0, 8)}. ${reopen}`);
+  }
+  run = store.upsertRun({ ...run, mergedSha: obs.mergeCommitSha, deliveryPhase: "post_merge_verifying", status: "POST_MERGE_VERIFYING", problemCode: null, problemDetail: null });
+  return verifyAfterMerge(s, run, bundle);
+}
+
+/** Everything before delivery: plan gate, groups, repairs, verification and the handoff itself. */
+async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Promise<GoalCoordinatorResult> {
+  const { opts, now, rootDir, project, governor, store } = s;
+  let existing = known;
+
+  // ------------------------------------------------------------------------
+  // 1. What a person has to do first
+  // ------------------------------------------------------------------------
+  const specOnly = loadGoalSpecOnly(rootDir, opts.goalId);
+  const goalId = specOnly.spec.id;
+  const budget = budgetOf(existing, specOnly.spec.policy?.max_cost_usd, opts.maxCostUsd);
+  // At once: also when this run stops at a gate, the next one has to know what the person asked for
+  if (existing) existing = store.upsertRun({ ...existing, ...budget });
+
+  const stopAtPlanGate = (run: GoalRunRecord, problemCode: ProblemCode | null, problemDetail: string, abandonedPaidEffects = 0) =>
+    resultOf(store, store.upsertRun({ ...run, status: "PLAN_GATE", hasEverHadPlan: true, problemCode, problemDetail }), [], { abandonedPaidEffects });
+
+  // Before any plan that is in force: a person asked for a new one and has not decided about it yet
+  const drafts = readArchitectDrafts(store);
+  if (drafts) {
+    if (!existing || drafts.meta.runId !== existing.runId) {
+      throw new RunError("settings", `The drafted plan in ${drafts.paths.draftsDir} belongs to another run (${drafts.meta.runId}). Plan the goal again, or remove that folder.`);
+    }
+    return stopAtPlanGate(existing, null, `Architect draft awaiting human approval. Run 'sdd goal approve --id ${goalId} --gate gate_plan --actor <name>', or remove ${drafts.paths.draftsDir} to discard it.`);
+  }
+  const bundle = loadReadyBundle(
+    rootDir,
+    opts.goalId,
+    `Goal '${opts.goalId}' has no approved verification_plan.yaml at ${specOnly.verificationPlanPath}. Bind outcomes first ('sdd goal plan --id ${opts.goalId}').`,
+  );
+  const { verificationPlan, verificationPlanSha } = bundle;
+  const loadedPlan = loadExecutionPlan(rootDir, goalId, bundle.spec, bundle.specSha, verificationPlanSha);
+  const executionPlanSha = loadedPlan?.executionPlanSha ?? null;
+  if (!loadedPlan && existing && hasBeenPlanned(store, existing)) {
+    return stopAtPlanGate(existing, "settings", `Goal '${goalId}' was planned, but its plan.yaml is gone. Put it back, or plan again ('sdd goal plan --id ${goalId} --architect'). Nothing runs without it.`);
+  }
+
+  // Reject delivery override conflicting with an approved plan.yaml!
+  if (loadedPlan && opts.deliveryMode && opts.deliveryMode !== loadedPlan.plan.delivery_mode) {
+    throw new RunError(
+      "settings",
+      `CLI delivery mode '${opts.deliveryMode}' conflicts with approved plan delivery_mode '${loadedPlan.plan.delivery_mode}'.`,
+    );
+  }
+  const effectiveDeliveryMode: GoalDeliveryMode =
+    loadedPlan?.plan.delivery_mode ?? opts.deliveryMode ?? existing?.deliveryMode ?? "local_handoff";
+  const baseBranchName = resolveDefaultBaseBranch(
+    rootDir,
+    existing?.baseBranch ?? bundle.spec.base_branch ?? project.config.factory?.vcs?.base_branch,
+  );
+  const { destination, noDestination } = ((): { destination: DeliveryDestination | null; noDestination?: unknown } => {
+    if (effectiveDeliveryMode !== "mode_b_pr") return { destination: null };
+    try {
+      return { destination: resolveDestination(rootDir, existing, baseBranchName, project.config.factory?.vcs?.provider, opts) };
+    } catch (err) {
+      return { destination: null, noDestination: err }; // Thrown before anything is paid for or delivered
+    }
+  })();
+  const resolveBase = (branch: string) =>
+    resolveBaseForDelivery(rootDir, branch, effectiveDeliveryMode, {
+      remote: existing?.prRemote ?? opts.remote,
+      fetchRemote: opts.fetchRemote,
+      runCmd: opts.deliveryRunCmd,
+    });
+
+  // Our own candidate is part of the base. Saved before it is verified, so the goal stays in delivery whatever comes out
+  const deliverOwnMerge = (merged: GoalRunRecord, mergedSha: string) =>
+    verifyAfterMerge(s, store.upsertRun({ ...merged, mergedSha, deliveryPhase: "post_merge_verifying", status: "POST_MERGE_VERIFYING", problemCode: null, problemDetail: null }), bundle);
+
+  if (
+    existing?.status === "HANDED_OFF" &&
+    existing.candidateSha &&
+    existing.specSha === bundle.specSha &&
+    existing.verificationPlanSha === verificationPlanSha &&
+    (existing.executionPlanSha ?? null) === executionPlanSha
+  ) {
+    const latestBase = resolveBase(existing.baseBranch);
+    if (checkCandidateAlreadyMerged({ rootDir, candidateSha: existing.candidateSha, baseRef: latestBase.baseSha })) return deliverOwnMerge(existing, latestBase.baseSha);
+    if (latestBase.baseSha === existing.baseSha) return resultOf(store, existing, provenOutcomes(store, existing));
+  }
+
+  // ------------------------------------------------------------------------
+  // 2. The run and its plan revision
+  // ------------------------------------------------------------------------
+  const maxTaskRepairs = Math.max(0, bundle.spec.policy?.max_task_repairs ?? 2);
+  const maxBaseRefreshes = Math.max(0, opts.maxBaseRefreshes ?? bundle.spec.policy?.max_base_refreshes ?? 0);
+  const inForce = {
+    specSha: bundle.specSha,
+    verificationPlanSha,
+    executionPlanSha,
+    deliveryMode: effectiveDeliveryMode,
+    ...(destination ? { prProvider: destination.provider, prRemote: destination.remote, prRepo: destination.repository } : {}),
+    ...budget,
+  };
+  let run: GoalRunRecord;
+  if (existing) {
+    const planChanged =
+      existing.specSha !== bundle.specSha ||
+      existing.verificationPlanSha !== verificationPlanSha ||
+      (existing.executionPlanSha ?? null) !== executionPlanSha;
+    // A plan that was approved before and is back is not a new one: its approvals and groups are those of its old revision
+    const approvedBefore =
+      planChanged && executionPlanSha
+        ? store.findPlanApprovalByHashes(existing.runId, { goalSpecSha: bundle.specSha, verificationPlanSha, executionPlanSha, baseSha: existing.baseSha })
+        : null;
+    run = store.upsertRun({
+      ...existing,
+      ...inForce,
+      ...(planChanged
+        ? {
+            planRevision: approvedBefore?.planRevision ?? store.nextPlanRevision(existing.runId),
+            candidateSha: null,
+            candidateTreeSha: null,
+            verifiedBaseSha: null,
+            status: "PREFLIGHT",
+          }
+        : {}),
+    });
+  } else {
+    const base = resolveBase(baseBranchName);
+    run = store.upsertRun({
+      goalId,
+      runId: `goal-${goalId}-${crypto.randomBytes(4).toString("hex")}`,
+      planRevision: 1,
+      baseBranch: base.baseBranch,
+      baseSha: base.baseSha,
+      candidateSha: null,
+      candidateTreeSha: null,
+      verifiedBaseSha: null,
+      deliveryPhase: "none",
+      initiativeId: `goal-${goalId}`,
+      worktreeDir: null,
+      branchName: null,
+      status: "PREFLIGHT",
+      repairsUsed: 0,
+      baseRefreshesUsed: 0,
+      spentUsd: 0,
+      problemCode: null,
+      problemDetail: null,
+      createdAt: now().toISOString(),
+      updatedAt: now().toISOString(),
+      ...inForce,
+    });
+  }
+
+  // Reconcile any interrupted paid LLM effects from a previous crashed process
+  const recovery: { abandonedPaidEffects: number; quarantinedPatchPath?: string } = { abandonedPaidEffects: store.reconcileInterruptedPaidEffects(run.runId).length };
+  run = store.upsertRun({ ...run, spentUsd: store.totalCommittedSpendUsd(run.runId) });
+  const planApproval = (gateId: string) =>
+    loadedPlan &&
+    store.hasCurrentPlanApproval({
+      goalId,
+      runId: run.runId,
+      gateId,
+      planRevision: run.planRevision,
+      specSha: bundle.specSha,
+      verificationPlanSha,
+      executionPlanSha: loadedPlan.executionPlanSha,
+    });
+
+  // Enforce PLAN_GATE approval whenever plan.yaml is present (zero executions before human approves!)
+  if (loadedPlan && !planApproval(PLAN_GATE_ID)) {
+    return stopAtPlanGate(
+      run,
+      null,
+      `Execution plan (${loadedPlan.executionPlanSha.slice(0, 12)}) requires human approval before execution. Run 'sdd goal approve --id ${goalId} --gate gate_plan --actor <name>'.`,
+      recovery.abandonedPaidEffects,
+    );
+  }
+
+  let lastProofs: OutcomeProofRecord[] = [];
+  const stop = (fields: Partial<GoalRunRecord>, proofs = lastProofs): GoalCoordinatorResult => {
+    run = store.upsertRun({ ...run, ...fields });
+    return resultOf(store, run, proofs, recovery);
+  };
+
+  /** Asked right before an agent is paid, and nowhere else: verifying and delivering what is finished costs nothing. */
+  const overBudget = (): GoalCoordinatorResult | null => {
+    const spentUsd = store.totalCommittedSpendUsd(run.runId);
+    if (run.limitUsd === null || spentUsd < run.limitUsd) {
+      if (noDestination) throw noDestination; // Do not pay for what could not be delivered
+      return null;
+    }
+    return stop({
+      spentUsd,
+      status: "BUDGET_EXCEEDED",
+      problemCode: "budget",
+      problemDetail: `Committed spend ($${spentUsd.toFixed(2)}, including ${recovery.abandonedPaidEffects} abandoned interrupted call(s)) reached limit $${run.limitUsd.toFixed(2)}. To allow more: --max-cost <usd>.`,
+    }, lastProofs.length > 0 ? lastProofs : provenOutcomes(store, run));
+  };
+
+  // Without a worktree nothing can be finished yet, so there is no reason to make one
+  if (!run.worktreeDir) {
+    const broke = overBudget();
+    if (broke) return broke;
+  }
+
+  // ------------------------------------------------------------------------
+  // 3. The goal's worktree, as the last checkpoint left it
+  // ------------------------------------------------------------------------
+  // Repo and branch ownership are checked BEFORE anything is reset
+  const wt = ensureGoalWorktree({
+    rootDir,
+    goalId,
+    baseSha: run.baseSha,
+    existingWorktreeDir: run.worktreeDir,
+    existingBranchName: run.branchName,
+    governor,
+  });
+  run = store.upsertRun({ ...run, worktreeDir: wt.worktreeDir, branchName: wt.branchName });
+  const quarantined = quarantineAndResetCoordinatorWorktree(wt.worktreeDir, (tag, content) => store.writeQuarantinePatch(tag, content), `resume-${run.runId}`);
+  if (quarantined.hadDirtyFiles) {
+    recovery.quarantinedPatchPath = quarantined.quarantinePatchPath;
+    opts.onEvent?.(`[RECOVERY] Quarantined ${quarantined.dirtyFiles.length} dirty file(s) from interrupted effect -> ${quarantined.quarantinePatchPath}`);
+  }
+  const refreshTarget = { workDir: wt.workDir, expectedBranch: wt.branchName, runCmd: opts.deliveryRunCmd };
+
+  /** The goal's branch contains the new base. What was merged for us counts as a refresh; what a person merged does not. */
+  const takeRefreshedHead = (head: { headSha: string; treeSha: string }, baseSha: string, counts: boolean): GoalRunRecord =>
+    store.upsertRun({
+      ...run,
+      refreshIntentJson: null,
+      baseRefreshesUsed: run.baseRefreshesUsed + (counts ? 1 : 0),
+      baseSha,
+      // Without a candidate the groups are not finished, for example because the plan changed
+      ...(run.candidateSha
+        ? { candidateSha: head.headSha, candidateTreeSha: head.treeSha, verifiedBaseSha: null, status: "READY_FOR_VERIFICATION" as const, problemCode: null, problemDetail: null }
+        : {}),
+    });
+
+  // A refresh that was interrupted. Judged by the base it was for: by now there may be an even newer one
+  const interrupted = refreshIntentOf(run);
+  if (interrupted) {
+    const head = reconcileRefreshedHead({ ...refreshTarget, targetBaseSha: interrupted.targetBaseSha, intent: interrupted });
+    run = head.status === "not_merged" ? store.upsertRun({ ...run, refreshIntentJson: null }) : takeRefreshedHead(head, interrupted.targetBaseSha, head.status === "intent_matched");
+  }
+
+  const requireHumanHandoff = opts.requireHumanHandoff ?? true;
+  const dependencyGuard = loadedPlan ? dependencyGuardFor(loadedPlan.plan.oss_proposals ?? [], planApproval(OSS_GATE_ID)) : undefined;
+  const effectiveOutcomes: EffectiveOutcomes = Object.fromEntries(
+    bundle.spec.expected_outcomes.map((intent) => [intent.id, { intent, binding: verificationPlan.bindings.find((b) => b.outcome_id === intent.id) }]),
+  );
+
+  type Handoff = { done: true; result: GoalCoordinatorResult } | { done: false };
+  const finish = (result: GoalCoordinatorResult): Handoff => ({ done: true, result });
+
+  /** The candidate is verified: refresh its base if that moved, then hand it over. `done: false`: it has to be verified again. */
+  const tryFinishHandoff = async (liveHeadSha: string, liveTreeSha: string, proofs: OutcomeProofRecord[]): Promise<Handoff> => {
+    if (noDestination) throw noDestination;
+    // Reload goal.yaml + verification_plan.yaml + plan.yaml from disk right before handoff
+    const fresh = loadGoalBundle(rootDir, goalId);
+    const freshPlan = fresh.verificationPlanSha ? loadExecutionPlan(rootDir, goalId, fresh.spec, fresh.specSha, fresh.verificationPlanSha) : null;
+    if (fresh.specSha !== bundle.specSha || fresh.verificationPlanSha !== verificationPlanSha || (freshPlan?.executionPlanSha ?? null) !== executionPlanSha) {
+      // The next run compares the files with this one, and gives them a revision or finds their approval
+      return finish(stop({
+        candidateSha: null,
+        candidateTreeSha: null,
+        verifiedBaseSha: null,
+        status: "PREFLIGHT",
+        problemCode: "merge-refused",
+        problemDetail: "goal.yaml, verification_plan.yaml, or plan.yaml changed during verification. Re-verify against the updated plan before handoff.",
+      }, proofs));
+    }
+
+    // Re-verify live branch ownership, cleanliness, base ancestry, and HEAD right before handoff
+    const live = inspectGoalBranch(rootDir, wt.workDir, wt.branchName, run.baseSha);
+    if (live.headSha !== liveHeadSha || live.treeSha !== liveTreeSha) {
+      return finish(stop({
+        candidateSha: live.headSha,
+        candidateTreeSha: live.treeSha,
+        verifiedBaseSha: null,
+        status: "READY_FOR_VERIFICATION",
+        problemCode: "merge-refused",
+        problemDetail: `Goal branch '${wt.branchName}' moved from ${liveHeadSha.slice(0, 8)} to ${live.headSha.slice(0, 8)} during verification. Re-verify required.`,
+      }, proofs));
+    }
+    // From here on the candidate counts as verified, also when a later step has to wait for something
+    run = store.upsertRun({ ...run, candidateSha: liveHeadSha, candidateTreeSha: liveTreeSha, verifiedBaseSha: run.baseSha });
+
+    const latestBase = resolveBase(run.baseBranch);
+    if (latestBase.baseSha !== run.baseSha) {
+      if (checkCandidateAlreadyMerged({ rootDir, candidateSha: liveHeadSha, baseRef: latestBase.baseSha })) {
+        return finish({ ...(await deliverOwnMerge(run, latestBase.baseSha)), ...recovery });
+      }
+      return refreshBase(latestBase, liveHeadSha, proofs);
+    }
+
+    // Mode B PR Publication (`gate_open_pr` separate from `gate_6_promote`!)
+    const gateId = destination ? OPEN_PR_GATE_ID : "gate_6_promote";
+    if (requireHumanHandoff) {
+      const approval = store.hasCurrentApproval({
+        goalId,
+        runId: run.runId,
+        gateId,
+        candidateSha: liveHeadSha,
+        planRevision: run.planRevision,
+        specSha: bundle.specSha,
+        verificationPlanSha,
+        executionPlanSha,
+        verifiedBaseSha: run.baseSha,
+        ...(destination ? { bindingJson: destinationBinding(destination) } : {}),
+      });
+      if (!approval) {
+        return finish(stop({
+          status: "VERIFIED",
+          problemCode: null,
+          problemDetail: `All ${proofs.length} outcome(s) verified on ${liveHeadSha.slice(0, 8)}. Run 'sdd goal approve --id ${goalId} --gate ${gateId} --actor <name>' ${destination ? `to publish a PR to ${describeDestination(destination)}` : "to hand off"}.`,
+        }, proofs));
+      }
+    }
+    if (!destination) return finish(stop({ status: "HANDED_OFF", problemCode: null, problemDetail: null }, proofs));
+
+    // Persist publication intent BEFORE pushing/creating PR so crash recovery reconciles without duplicate PRs!
+    run = store.upsertRun({ ...run, deliveryPhase: "pr_open", prId: null, prUrl: null, prHeadSha: liveHeadSha });
+    run = publishCandidate(s, run, bundle, destination);
+    return finish(resultOf(store, run, proofs, recovery));
+  };
+
+  /** Bounded merge-only base refresh (NEVER git rebase!). Only a merge that is really made uses up a refresh. */
+  const refreshBase = (latestBase: { baseRef: string; baseSha: string }, liveHeadSha: string, proofs: OutcomeProofRecord[]): Handoff => {
+    const target = { ...refreshTarget, targetBaseSha: latestBase.baseSha };
+    const from = `Base branch '${run.baseBranch}' moved from ${run.baseSha.slice(0, 8)} to ${latestBase.baseSha.slice(0, 8)} since verification.`;
+    const head = reconcileRefreshedHead({ ...target, intent: refreshIntentOf(run) });
+    if (head.status !== "not_merged") {
+      run = takeRefreshedHead(head, latestBase.baseSha, head.status === "intent_matched");
+      opts.onEvent?.(`[REFRESH] The goal branch already contains base ${latestBase.baseSha.slice(0, 8)} -> re-verifying ${head.headSha.slice(0, 8)}.`);
+      return { done: false };
+    }
+    if (run.baseRefreshesUsed >= maxBaseRefreshes) {
+      return finish(stop({
+        status: "WAITING_FOR_HUMAN",
+        problemCode: "merge-refused",
+        problemDetail: `${from} Refresh and re-verify before handoff: allow it with --max-base-refreshes (used ${run.baseRefreshesUsed} of ${maxBaseRefreshes}), or merge it into '${wt.branchName}' yourself and resume.`,
+      }, proofs));
+    }
+    const failed = (detail: string | undefined) =>
+      finish(stop({ refreshIntentJson: null, status: "ENVIRONMENT_FAILURE", problemCode: "environment", problemDetail: `${from} It could not be merged into the goal branch: ${detail ?? "unknown git error"}` }, proofs));
+    const conflicted = (detail: string | undefined) =>
+      finish(stop({
+        refreshIntentJson: null,
+        status: "WAITING_FOR_HUMAN",
+        problemCode: "merge-refused",
+        problemDetail: `Merge-only base refresh against '${latestBase.baseRef}' (${latestBase.baseSha.slice(0, 8)}) hit a conflict: ${detail ?? "merge conflict"}. Merge it into '${wt.branchName}' in ${wt.worktreeDir} yourself, commit, and resume.`,
+      }, proofs));
+
+    const probe = probeRefreshMergeTree({ ...target, currentHeadSha: liveHeadSha });
+    if (probe.status === "conflict") return conflicted(probe.detail);
+    if (probe.status !== "clean" || !probe.expectedMergeTreeSha) return failed(probe.detail);
+    // Before git is touched, so a crash after the merge is recognised and counted once
+    run = store.upsertRun({
+      ...run,
+      refreshIntentJson: refreshIntentToJson({
+        oldHeadSha: liveHeadSha,
+        targetBaseSha: latestBase.baseSha,
+        expectedMergeTreeSha: probe.expectedMergeTreeSha,
+        createdAt: now().toISOString(),
+      }),
+    });
+    const refresh = attemptMergeOnlyBaseRefresh({ ...target, currentHeadSha: liveHeadSha });
+    if (refresh.status === "conflict") return conflicted(refresh.detail);
+    if (refresh.status !== "merged") return failed(refresh.detail);
+    run = takeRefreshedHead(refresh, latestBase.baseSha, true);
+    opts.onEvent?.(
+      `[REFRESH] Merged base ${latestBase.baseSha.slice(0, 8)} cleanly (${run.baseRefreshesUsed}/${maxBaseRefreshes}) -> re-verifying ${refresh.headSha.slice(0, 8)}.`,
+    );
+    return { done: false };
+  };
+
+  // ------------------------------------------------------------------------
+  // 4. Groups and repairs
+  // ------------------------------------------------------------------------
+  const engineOptions = () => ({
+    workDir: wt.workDir,
+    goalRunId: run.runId,
+    spec: bundle.spec,
+    plan: verificationPlan,
+    planRevision: run.planRevision,
+    store,
+    governor,
+    driverId: opts.driverId,
+    roleDrivers: opts.roleDrivers,
+    roleDriverInstances: opts.roleDriverInstances,
+    mockHandler: opts.mockHandler,
+    preset: opts.preset,
+    model: opts.model,
+    effort: opts.effort,
+    cumulativeLimitUsd: run.limitUsd ?? undefined,
+    maxWallMs: opts.maxWallMs,
+    allowSameVendorReview: opts.allowSameVendorReview,
+    onEvent: opts.onEvent,
+  });
+
+  /** What earlier groups settled goes to the builders. What this one settles is saved at once, and again with its completion. */
+  const findingsOf = (groupId: string, initiativeId: string) => {
+    const earlier = store.listSettledFindingsForRun(run.runId).map((f) => (f.filePath ? `[${f.filePath}] ${f.summary}` : f.summary));
+    const settled: Array<{ summary: string; filePath?: string }> = [];
+    return {
+      forEngine: {
+        settledFindingsContext: earlier.length > 0 ? earlier : undefined,
+        onSettledBlockingFindings: (items: Array<{ summary: string; filePath?: string }>) => {
+          settled.push(...items);
+          store.appendSettledFindings(run.runId, groupId, items.map((item) => ({ ...item, initiativeId })));
+        },
+      },
+      toComplete: () => settled.map((f) => ({ runId: run.runId, goalId, groupId, initiativeId, summary: f.summary, filePath: f.filePath ?? null })),
+    };
+  };
+
+  const isFinished = (res: FactoryEngineRunResult): res is FactoryEngineRunResult & { candidateSha: string; candidateTreeSha: string } =>
+    res.status === "READY_FOR_VERIFICATION" && Boolean(res.candidateSha && res.candidateTreeSha);
+
+  /** Takes up the repair that is saved with the run. Until it ends, it stays the same one, whatever interrupts it. */
+  const runRepair = async (repair: GoalActiveRepair): Promise<GoalCoordinatorResult | null> => {
+    const { groupId, initiativeId, groupHash, baseSha } = repair;
+    const broke = overBudget();
+    if (broke) return broke;
+    const findings = findingsOf(groupId, initiativeId);
+    run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
+    const res = await runManagedDirectFixGroup({
+      ...engineOptions(),
+      ...findings.forEngine,
+      initiativeId,
+      group: repairGroup(repair),
+      groupHash,
+      explicitBaseSha: baseSha,
+      approvedOutputPaths: repair.allowedOutputPaths,
+      requireApprovedOutputPaths: true,
+      dependencyGuard,
+    });
+    run = { ...run, spentUsd: res.spentUsd };
+    if (isFinished(res)) {
+      const { candidateSha, candidateTreeSha } = res;
+      store.transaction(() => {
+        store.completeGroupWithFindings(
+          { runId: run.runId, planRevision: run.planRevision, groupId, groupHash, engine: "direct-fix", initiativeId, status: "completed", baseSha, headSha: candidateSha, treeSha: candidateTreeSha, repairsUsed: res.repairsUsed },
+          findings.toComplete(),
+        );
+        run = store.upsertRun({ ...run, activeRepairJson: null, candidateSha, candidateTreeSha, status: "READY_FOR_VERIFICATION", problemCode: null, problemDetail: null });
+      });
+      return null;
+    }
+    const code: ProblemCode = res.problemCode === "no-change" ? "repair-gave-up" : (res.problemCode ?? ENGINE_PROBLEMS[res.status]);
+    // A verdict on the work ends this repair: trying the same one again would pay for repairs that nobody counts
+    const ended = res.status === "BLOCKED" && needsChange({ code });
+    const group = store.getGroup(run.runId, run.planRevision, groupId);
+    if (ended && group) store.upsertGroup({ ...group, status: "failed" });
+    return stop({
+      ...(ended ? { activeRepairJson: null } : {}),
+      status: statusAfter(res.status),
+      problemCode: code,
+      problemDetail: res.reason ?? `Outcome repair ${repair.repairOrdinal} halted with ${res.status}.`,
+    });
+  };
+
+  const repairGroup = (repair: Pick<GoalActiveRepair, "repairOrdinal" | "groupId" | "failureText" | "allowedOutputPaths">): GoalGroupSpec => ({
+    id: repair.groupId,
+    title: `Outcome repair #${repair.repairOrdinal}`,
+    engine: "direct-fix",
+    objective: repair.failureText,
+    output_paths: repair.allowedOutputPaths,
+    outcome_ids: bundle.spec.expected_outcomes.map((o) => o.id),
+  });
+
+  /** Uses up one repair and saves what it is, in one step and before anything of it runs. */
+  const startRepair = (allowedOutputPaths: string[], failures: string[], baseSha: string): GoalRunRecord => {
+    const repairOrdinal = run.repairsUsed + 1;
+    const definition = {
+      repairOrdinal,
+      groupId: `__repair_${repairOrdinal}__`,
+      // Without the candidate's SHA: the text is part of the group's hash, and commits come and go
+      failureText: `Fix failed independent goal outcome(s):\n${failures.map((f) => `- ${f}`).join("\n")}`,
+      allowedOutputPaths,
+    };
+    return store.upsertRun({
+      ...run,
+      repairsUsed: repairOrdinal,
+      activeRepairJson: activeRepairToJson({
+        ...definition,
+        initiativeId: `goal-${goalId}-repair-${repairOrdinal}`,
+        groupHash: computeGroupHash(repairGroup(definition), {}, effectiveOutcomes),
+        baseSha,
+        createdAt: now().toISOString(),
+      }),
+    });
+  };
+
+  /** Multi-group serial DAG execution on consolidated branch `goal/<id>` (Slices 2, 3, 5). Null: every group is finished. */
+  const runGroups = async (groups: GoalGroupSpec[]): Promise<GoalCoordinatorResult | null> => {
+    const depHashes: Record<string, string> = {};
+    /** Finished before, and not only just now. What builds on a group that was made again is made again too. */
+    const reusedGroupIds = new Set<string>();
+    installWorktreeLocalExcludes(wt.workDir);
+    run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
+
+    for (const group of topologicalSortGroups(groups)) {
+      const groupHash = computeGroupHash(group, depHashes, effectiveOutcomes);
+      depHashes[group.id] = groupHash;
+      const key = { runId: run.runId, planRevision: run.planRevision, groupId: group.id, groupHash, engine: group.engine };
+
+      // Waiting for an approval or a mutex says when a group runs, not what it builds on
+      const reusable = (group.depends_on ?? []).every((d) => d.reason !== "artifact" || reusedGroupIds.has(d.from));
+      const prior = reusable ? store.findCompletedGroupByHash(run.runId, groupHash) : null;
+      if (prior?.headSha && checkCandidateAlreadyMerged({ rootDir: wt.workDir, candidateSha: prior.headSha, baseRef: "HEAD" })) {
+        reusedGroupIds.add(group.id);
+        store.upsertGroup({ ...prior, ...key });
+        opts.onEvent?.(`[GOAL] Reused completed group '${group.id}' (${groupHash.slice(0, 8)}) already integrated in HEAD.`);
+        continue;
+      }
+      const broke = overBudget();
+      if (broke) return broke;
+
+      const initiativeId = `goal-${goalId}-${group.id}-${groupHash.slice(0, 6)}`;
+      const startHead = runGit(["rev-parse", "HEAD"], wt.workDir).stdout;
+      // Where this group began and what it used up. The same unfinished group of an earlier revision is still the same one
+      const begun =
+        store.getGroup(run.runId, run.planRevision, group.id) ??
+        store.listGroups(run.runId).filter((g) => g.groupId === group.id && g.groupHash === groupHash && g.status !== "completed").at(-1);
+      const baseSha = begun?.baseSha ?? startHead;
+      let current = store.upsertGroup({ ...key, initiativeId, status: "executing", baseSha, headSha: startHead, treeSha: null, repairsUsed: begun?.repairsUsed ?? 0 });
+      const findings = findingsOf(group.id, initiativeId);
+      const shared = {
+        ...engineOptions(),
+        ...findings.forEngine,
+        initiativeId,
+        groupOutcomes: bundle.spec.expected_outcomes.filter((o) => group.outcome_ids.includes(o.id)),
+        approvedOutputPaths: group.output_paths,
+        dependencyGuard,
+      };
+
+      let res: FactoryEngineRunResult;
+      if (group.engine === "direct-fix") {
+        res = await runManagedDirectFixGroup({ ...shared, group, groupHash, explicitBaseSha: baseSha });
+      } else {
+        seedInitiative(wt.workDir, initiativeId, { title: group.title, text: group.objective, message: `seed group ${group.id} (${initiativeId})` });
+        res = await runManagedFactoryEngine({
+          ...shared,
+          groupId: group.id,
+          groupObjective: group.objective,
+          initialRepairsUsed: current.repairsUsed,
+          onRepairConsumed: (repairsUsed) => {
+            current = store.upsertGroup({ ...current, repairsUsed });
+          },
+        });
+      }
+      run = { ...run, spentUsd: res.spentUsd };
+
+      if (!isFinished(res)) {
+        const status = statusAfter(res.status);
+        store.upsertGroup({
+          ...current,
+          status: status === "WAITING_FOR_HUMAN" ? "executing" : "failed",
+          headSha: res.candidateSha ?? runGit(["rev-parse", "HEAD"], wt.workDir).stdout,
+          treeSha: res.candidateTreeSha ?? null,
+          repairsUsed: res.repairsUsed,
+        });
+        return stop({ status, problemCode: res.problemCode ?? ENGINE_PROBLEMS[res.status], problemDetail: res.reason ?? `Group '${group.id}' halted with ${res.status}.` });
+      }
+      store.completeGroupWithFindings(
+        { ...current, status: "completed", headSha: res.candidateSha, treeSha: res.candidateTreeSha, repairsUsed: res.repairsUsed },
+        findings.toComplete(),
+      );
+    }
+    return null;
+  };
+
+  /** Legacy Phase 1 single-group path (no plan.yaml). Null: it is finished. */
+  const runWithoutPlan = async (): Promise<GoalCoordinatorResult | null> => {
+    const broke = overBudget();
+    if (broke) return broke;
+    seedInitiative(wt.workDir, run.initiativeId, { title: bundle.spec.title, text: bundle.spec.goal, message: `seed initiative ${run.initiativeId} for goal ${goalId}` });
+    const wasRepairCycle = run.status === "REPAIR_PENDING";
+    const repairsBefore = run.repairsUsed;
+    run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
+    const res = await runManagedFactoryEngine({ ...engineOptions(), initiativeId: run.initiativeId, groupId: DEFAULT_GROUP_ID });
+    run = {
+      ...run,
+      spentUsd: res.spentUsd,
+      repairsUsed: wasRepairCycle && res.status === "READY_FOR_VERIFICATION" && res.repairsUsed === repairsBefore ? repairsBefore + 1 : res.repairsUsed,
+    };
+    if (isFinished(res)) return null;
+    return stop({
+      status: statusAfter(res.status),
+      problemCode:
+        wasRepairCycle && (res.problemCode === "no-change" || res.problemCode === "repair-gave-up") ? "repair-gave-up" : (res.problemCode ?? ENGINE_PROBLEMS[res.status]),
+      problemDetail: res.reason ?? `Execution halted with ${res.status}.`,
+    });
+  };
+
+  // ------------------------------------------------------------------------
+  // 5. Bounded Execution -> Verification -> REPAIR_PENDING / Base-Refresh Loop
+  // ------------------------------------------------------------------------
+  // The two extra rounds are for a base that somebody else merged into the branch, which uses up no refresh
+  const maxLoopIterations = maxTaskRepairs + maxBaseRefreshes + 3;
+  for (let cycle = 0; cycle <= maxLoopIterations; cycle++) {
+    const liveBranch = inspectGoalBranch(rootDir, wt.workDir, wt.branchName, run.baseSha);
+    const repair = activeRepairOf(run);
+    if (loadedPlan && repair) {
+      const halted = await runRepair(repair);
+      if (halted) return halted;
+    } else if (hasFinishedCandidate(run)) {
+      if (liveBranch.headSha !== run.candidateSha) {
+        run = store.upsertRun({ ...run, candidateSha: liveBranch.headSha, candidateTreeSha: liveBranch.treeSha, verifiedBaseSha: null });
+      }
+    } else {
+      const halted = loadedPlan ? await runGroups(loadedPlan.plan.groups) : await runWithoutPlan();
+      if (halted) return halted;
+      const frozen = freezeCleanCandidate(wt.workDir);
+      run = store.upsertRun({ ...run, ...frozen, status: "READY_FOR_VERIFICATION", problemCode: null, problemDetail: null });
+    }
+
+    const { candidateSha, candidateTreeSha } = run;
+    const frozenNow = inspectGoalBranch(rootDir, wt.workDir, wt.branchName, run.baseSha);
+    if (!candidateSha || frozenNow.headSha !== candidateSha || frozenNow.treeSha !== candidateTreeSha) {
+      throw new RunError(
+        "merge-refused",
+        `Candidate SHA drifted after execution (expected ${candidateSha?.slice(0, 8)}, live HEAD is ${frozenNow.headSha.slice(0, 8)}).`,
+      );
+    }
+
+    // Independent verification on exact frozen live candidateSha (E7 + Tree-SHA Proof Cache)
+    run = store.upsertRun({ ...run, status: "VERIFYING" });
+    const verifyRes = await verifyCandidateOutcomes({
+      rootDir: wt.workDir,
+      store,
+      spec: bundle.spec,
+      specSha: bundle.specSha,
+      plan: verificationPlan,
+      verificationPlanSha,
+      planRevision: run.planRevision,
+      candidateSha,
+      runId: run.runId,
+      executionPlanSha,
+      verifiedBaseSha: run.baseSha,
+      noProofCache: opts.noProofCache,
+      now,
+    });
+    lastProofs = verifyRes.proofs;
+
+    if (verifyRes.status === "VERIFIED") {
+      const handoff = await tryFinishHandoff(candidateSha, verifyRes.treeSha, verifyRes.proofs);
+      if (handoff.done) return handoff.result;
+      continue; // The base was refreshed: verify the new candidate
+    }
+
+    // It is not verified, whatever an earlier check of the same commit said
+    run = { ...run, candidateSha, candidateTreeSha: verifyRes.treeSha, verifiedBaseSha: null };
+    if (verifyRes.status === "FAILED" && run.repairsUsed < maxTaskRepairs) {
+      const failures = verifyRes.proofs.filter((p) => p.verdict === "FAIL").map((p) => `${p.outcomeId}: ${p.summary}`);
+      const ordinal = run.repairsUsed + 1;
+      const pending = {
+        candidateSha: null,
+        candidateTreeSha: null,
+        status: "REPAIR_PENDING" as const,
+        problemCode: "outcome-failed" as const,
+        problemDetail: `Outcome verification failed; starting repair ${ordinal}/${maxTaskRepairs}: ${failures.join("; ")}`,
+      };
+      if (loadedPlan) {
+        // Planned goals never reopen finished groups: a direct fix of its own starts at HEAD
+        const allowed = repairOutputPaths(loadedPlan.plan.groups, verifyRes.failedOutcomes);
+        if (allowed.length === 0) {
+          return stop({
+            status: "WAITING_FOR_HUMAN",
+            problemCode: "outcome-failed",
+            problemDetail: `Failed outcome(s): ${verifyRes.failedOutcomes.join(", ")}. No repair was started, because no group of plan.yaml has output_paths, so nothing says which files it may change. Add them and approve the plan, or fix it on '${wt.branchName}' yourself.`,
+          });
+        }
+        run = { ...run, ...pending };
+        run = startRepair(allowed, failures, candidateSha);
+      } else {
+        // Legacy Phase 1 single-group path
+        const initProj = loadProject(wt.workDir, { initiativeId: run.initiativeId });
+        initProj.context.stage.current = "validation";
+        initProj.context.stage.status = "in_progress";
+        initProj.context.gates.gate_5_review = { ...initProj.context.gates.gate_5_review, status: "pending" };
+        initProj.context.issues = [
+          ...(initProj.context.issues ?? []),
+          ...verifyRes.proofs
+            .filter((p) => p.verdict === "FAIL")
+            .map((p) => ({
+              id: `OUTCOME-${p.outcomeId}-R${ordinal}`,
+              axis: "runtime" as const,
+              severity: "blocking" as const,
+              description: `Independent outcome ${p.outcomeId} failed on ${candidateSha.slice(0, 8)}: ${p.summary}`,
+              evidence: p.outcomeId,
+              status: "open" as const,
+            })),
+        ];
+        persistContext(wt.workDir, initProj.context, initProj.contextPath);
+        commitLocalCheckpoint(wt.workDir, "repair_pending", `queue outcome repair #${ordinal}`);
+        run = store.upsertRun({ ...run, ...pending });
+      }
+      opts.onEvent?.(`[GOAL] ${run.problemDetail}`);
+      continue;
+    }
+
+    const { status } = verifyRes;
+    return stop({
+      status: status === "INCONCLUSIVE" ? "INCONCLUSIVE" : "WAITING_FOR_HUMAN",
+      problemCode:
+        status === "INCONCLUSIVE"
+          ? "outcome-inconclusive"
+          : status === "WAITING_FOR_HUMAN"
+            ? "other"
+            : run.repairsUsed >= maxTaskRepairs && maxTaskRepairs > 0
+              ? "repair-gave-up"
+              : "outcome-failed",
+      problemDetail:
+        status === "WAITING_FOR_HUMAN"
+          ? `Awaiting human sign-off for outcome(s): ${verifyRes.awaitingApprovalOutcomes.join(", ")}.`
+          : status === "INCONCLUSIVE"
+            ? `Inconclusive outcome(s): ${verifyRes.inconclusiveOutcomes.join(", ")}.`
+            : `Failed outcome(s): ${verifyRes.failedOutcomes.join(", ")} (repairs used: ${run.repairsUsed}/${maxTaskRepairs}).`,
+    });
+  }
+
+  throw new RunError("repair-gave-up", `Goal '${goalId}' exhausted repair loop.`);
+}
+
+function seedInitiative(workDir: string, id: string, { title, text, message }: { title: string; text: string; message: string }): void {
+  if (fs.existsSync(path.join(workDir, ".sdd", "initiatives", id, "context.yaml"))) return;
+  initInitiative(workDir, { id, title });
+  const { context, contextPath } = loadProject(workDir, { initiativeId: id });
+  context.initiative.title = `${title} — ${text.slice(0, 140)}`;
+  persistContext(workDir, context, contextPath);
+  commitLocalCheckpoint(workDir, "init", message);
 }
 
 export function getGoalStatus(rootDir: string, goalId: string): {
@@ -1886,10 +1545,7 @@ export function getGoalStatus(rootDir: string, goalId: string): {
   const store = new GoalStore(rootDir, project.config.project.id, specOnly.spec.id);
   try {
     const run = store.getRun(specOnly.spec.id);
-    const proofs =
-      run?.candidateTreeSha && run.verificationPlanSha
-        ? store.listProofsForTree(run.candidateTreeSha, run.verificationPlanSha)
-        : [];
+    const proofs = run ? provenOutcomes(store, run) : [];
     const approvals = store.listApprovals(specOnly.spec.id);
     const planApprovals = store.listPlanApprovals(specOnly.spec.id);
     const groups = run ? store.listGroups(run.runId, run.planRevision) : [];
@@ -1955,7 +1611,7 @@ export function approveGoalOssAdoption(opts: {
  * Records an authoritative SQLite human approval bound to exact `runId`, `candidateSha`, `planRevision`,
  * `specSha`, `verificationPlanSha`, `executionPlanSha`, and `verifiedBaseSha`.
  * Promotion (`gate_6_promote` and `gate_open_pr`) strictly requires `status === "VERIFIED"`
- * and a live branch HEAD matching `candidateSha`.
+ * and a live branch HEAD matching `candidateSha`. `gate_open_pr` is also bound to where the pull request goes.
  */
 export function approveGoalGate(opts: {
   rootDir: string;
@@ -1964,6 +1620,10 @@ export function approveGoalGate(opts: {
   actor: string;
   groupId?: string;
   notes?: string;
+  /** For `gate_open_pr`: must be where the goal delivers. The approval holds only for that place. */
+  deliveryProvider?: "github" | "gitlab";
+  remote?: string;
+  deliveryRunCmd?: DeliveryCommandRunner;
 }): GoalApprovalRecord {
   const rootDir = path.resolve(opts.rootDir);
   const project = loadProject(rootDir);
@@ -2053,11 +1713,24 @@ export function approveGoalGate(opts: {
         `Cannot approve '${opts.gateId}': goal branch HEAD (${live.headSha.slice(0, 8)}) moved past verified candidateSha (${run.candidateSha.slice(0, 8)}). Re-verify first.`,
       );
     }
+    let bindingJson: string | undefined;
+    if (opts.gateId === OPEN_PR_GATE_ID) {
+      if (run.deliveryMode !== "mode_b_pr") {
+        throw new RunError("settings", `Goal '${opts.goalId}' is handed over locally and opens no PR. Approve 'gate_6_promote' instead.`);
+      }
+      refuseOtherDestination(run, opts);
+      const destination = resolveDestination(rootDir, run, run.baseBranch, project.config.factory?.vcs?.provider, opts);
+      if (run.prRepo && run.prRepo !== destination.repository) {
+        throw new RunError("settings", `Remote '${destination.remote}' pointed to '${run.prRepo}' when the goal was verified, and now to '${destination.repository}'. Run the goal again first.`);
+      }
+      bindingJson = destinationBinding(destination);
+    }
     return store.recordApproval({
       goalId: bundle.spec.id,
       runId: run.runId,
       gateId: opts.gateId,
       actor: opts.actor,
+      bindingJson,
       candidateSha: run.candidateSha,
       planRevision: run.planRevision,
       specSha: bundle.specSha,
@@ -2065,6 +1738,78 @@ export function approveGoalGate(opts: {
       executionPlanSha,
       verifiedBaseSha: run.verifiedBaseSha ?? run.baseSha,
       notes: opts.notes,
+    });
+  } finally {
+    lock.release();
+    store.close();
+  }
+}
+
+/**
+ * The way out when a pull request cannot be delivered any more: closed, on another commit, or on another branch. The goal
+ * goes back to before its delivery and keeps its verified candidate, so the next run checks it at no cost and publishes it
+ * again. `deliveryProvider` and `remote` choose another destination, which needs a new `gate_open_pr`.
+ */
+export function reopenGoalDelivery(opts: {
+  rootDir: string;
+  goalId: string;
+  deliveryProvider?: "github" | "gitlab";
+  remote?: string;
+  deliveryRunCmd?: DeliveryCommandRunner;
+}): GoalRunRecord {
+  const rootDir = path.resolve(opts.rootDir);
+  const project = loadProject(rootDir);
+  const { spec } = loadGoalSpecOnly(rootDir, opts.goalId);
+  const store = new GoalStore(rootDir, project.config.project.id, spec.id);
+  const lock = store.acquireOwnerLock();
+  try {
+    const run = store.getRun(spec.id);
+    if (!run) throw new RunError("settings", `Goal '${spec.id}' has not been run yet, so there is no delivery to reopen.`);
+    if (run.mergedSha || (isDelivering(run) && run.deliveryPhase !== "pr_open")) {
+      throw new RunError("settings", `Goal '${spec.id}' is already merged (${run.deliveryPhase}), so its delivery cannot be reopened. Start a new goal for what is left.`);
+    }
+    const elsewhere = run.deliveryMode === "mode_b_pr" && Boolean(opts.deliveryProvider || opts.remote);
+    if (!isDelivering(run) && !elsewhere) throw new RunError("settings", `Goal '${spec.id}' has no pull request, so there is nothing to reopen.`);
+
+    if (run.prId && run.prProvider) {
+      // Nobody may have looked since it was merged. Publishing it once more would be wrong then
+      const provider = run.prProvider === "gitlab" ? "gitlab" : "github";
+      const seen = observePublishedPr({
+        workDir: run.worktreeDir && fs.existsSync(run.worktreeDir) ? run.worktreeDir : rootDir,
+        provider,
+        prId: run.prId,
+        expectedHeadSha: run.prHeadSha ?? run.candidateSha ?? "",
+        expectedRepo: run.prRepo ?? undefined,
+        expectedTargetBranch: run.baseBranch,
+        remote: run.prRemote ?? undefined,
+        runCmd: opts.deliveryRunCmd,
+      });
+      if (seen.state === "merged") throw new RunError("settings", `PR #${run.prId} is merged. Resume the goal to finish its delivery: sdd goal resume ${spec.id}`);
+    }
+    // Resolved now, so a mistyped remote is refused here and not in the next run
+    const destination = elsewhere
+      ? resolveDestination(
+          rootDir,
+          { prProvider: opts.deliveryProvider ?? run.prProvider, prRemote: opts.remote ?? run.prRemote },
+          run.baseBranch,
+          project.config.factory?.vcs?.provider,
+          { deliveryRunCmd: opts.deliveryRunCmd },
+        )
+      : null;
+    return store.upsertRun({
+      ...run,
+      ...(isDelivering(run)
+        ? {
+            status: "PREFLIGHT" as const,
+            deliveryPhase: "none" as const,
+            prId: null,
+            prUrl: null,
+            prHeadSha: null,
+            problemCode: null,
+            problemDetail: `Delivery reopened${run.prId ? ` (before: PR #${run.prId} ${run.prUrl ?? ""})` : ""}. Resume the goal to verify it and deliver it again.`,
+          }
+        : {}),
+      ...(destination ? { prProvider: destination.provider, prRemote: destination.remote, prRepo: destination.repository } : {}),
     });
   } finally {
     lock.release();

@@ -1,6 +1,6 @@
 # Goal & Outcome-Driven Development — Implementation RFC (v4.1)
 
-> **Status:** Step 0 prerequisite fixes, **Phase 1**, and **Phase 2A** implemented & verified (`PRAGMA user_version = 2` SQLite store, draft-only Architect + serial DAG, `direct-fix` engine, frozen-candidate Mode B PR delivery + merge-only base-refresh, pure `baseSha` Context-Graph, and SQLite cross-group settled findings). Phase 2B–4 remain planned below.
+> **Status:** Step 0 prerequisite fixes, **Phase 1**, and **Phase 2A** implemented & verified (`PRAGMA user_version = 3` SQLite store, draft-only Architect + serial DAG, `direct-fix` engine, frozen-candidate Mode B PR delivery + merge-only base-refresh, pure `baseSha` Context-Graph, and SQLite cross-group settled findings). Phase 2B–4 remain planned below.
 
 ---
 
@@ -32,6 +32,8 @@ PREFLIGHT → PLANNING → PLAN_GATE → EXECUTING → INTEGRATING
              ├── (failed, cap left)   → REPAIR_PENDING → EXECUTING
              ├── (flaky / unresolved) → INCONCLUSIVE → WAITING_FOR_HUMAN
              └── (cap exhausted)      → WAITING_FOR_HUMAN (Phase 1) / OBSERVER (Phase 2+)
+
+A closed, diverged or retargeted PR stays in PR_OPEN / WAITING_FOR_HUMAN: `sdd goal reopen` → PREFLIGHT
 
 From any active state: PAUSED | WAITING_FOR_HUMAN | PAUSED_VENDOR_LIMIT |
                        BUDGET_EXCEEDED | ENVIRONMENT_FAILURE | UNKNOWN_EFFECT |
@@ -144,13 +146,30 @@ A proof for `OUT-*` on `candidateSha` is valid **if and only if ALL hold**:
 - **Phase 1 Exit Criterion:** Crash at every external-effect boundary and resume without repeating any completed paid call, without under-counting any interrupted paid call, and without losing repair limits; prove Factory `DONE` / Gate 6 cannot reach `VERIFIED → HANDED_OFF` when any required outcome is missing, skipped, 0-test, flaky (`INCONCLUSIVE`), weakened, tampered with, or stale against `candidateSha` / `baseSha`, while identical `treeSha` reuses proofs cleanly.
 
 ### Phase 2A — Implemented (Draft-Only Architect, Serial Multi-Group DAG, `direct-fix`, Mode B Delivery & Pure Context-Graph)
-- **New Files (5):** `src/goal/{metered-driver,plan,architect,delivery,engines/direct-fix}.ts`
+- **New Files (6):** `src/goal/{metered-driver,plan,plan-report,architect,delivery,engines/direct-fix}.ts`
 - **Key Shipped Contracts:**
-  - `PRAGMA user_version = 2` SQLite migrations (`goal_groups`, `plan_approvals`, `settled_findings`, `group_id`-namespaced `pending_edits`, `initiative_id`-tracked `effects`, persisted `delivery_phase` independent of error status).
+  - `PRAGMA user_version = 3` SQLite migrations. Version 2: `goal_groups`, `plan_approvals`, `settled_findings`, `group_id`-namespaced `pending_edits`, `initiative_id`-tracked `effects`, persisted `delivery_phase` independent of error status. Version 3: `explicit_budget_cap_usd`, `pr_remote`, `refresh_intent_json`, `active_repair_json`, `has_ever_had_plan`, `post_merge_tree_sha`; `binding_json` of approvals; `base_sha` and `verification_plan_json` of plan approvals.
   - Replan-safe aggregate goal budget via `createGoalMeteredDriver()` + `computeRemainingLimitForInitiative()` (zero cent-floor bypass).
-  - Draft-only Architect (`<stateDir>/drafts/`) with pure zero-write `collectBuiltinContextGraph()` on detached `baseSha`, `$0` baseline probe inside `sdd goal approve --gate gate_plan` (catching vacuous already-green checks & broken baselines), atomic promotion, and exact `gate_oss_adoption` dependency guardrails.
-  - Managed `direct-fix` engine (`runManagedDirectFixGroup`) with immutable `approvedOutputPaths` across edits & repairs, worktree-private local excludes, pre-merge `cumulativeDiffBudget` + `gate_group_oversize`, fresh `direct-fix` whole-goal outcome repairs (never reopening completed groups), and SQLite `settled_findings` injected only to builders.
-  - Dedicated zero-commit Mode B PR publish-and-observe (`src/goal/delivery.ts`, verifying exact `headRefOid === candidateSha`), merge-only base-refresh (`git merge-tree --write-tree`), post-merge `human_signoff` carryover on identical `treeSha`, and early delivery-phase dispatch.
+  - Draft-only Architect (`<stateDir>/drafts/`) with pure zero-write `collectBuiltinContextGraph()` on detached `baseSha`, `$0` baseline probe inside `sdd goal approve --gate gate_plan` (catching vacuous already-green checks & broken baselines), atomic promotion, and exact `gate_oss_adoption` dependency guardrails. See the contracts below.
+  - Managed `direct-fix` engine (`runManagedDirectFixGroup`) with immutable `approvedOutputPaths` across edits & repairs, worktree-private local excludes, pre-merge `cumulativeDiffBudget` + `gate_group_oversize`, fresh `direct-fix` whole-goal outcome repairs within the approved `output_paths` (never reopening completed groups), and SQLite `settled_findings` injected only to builders.
+  - Dedicated zero-commit Mode B PR publish-and-observe (`src/goal/delivery.ts`, verifying exact `headRefOid === candidateSha`, repository, target branch and provider), merge-only base-refresh (`git merge-tree --write-tree`), post-merge `human_signoff` carryover on identical `treeSha`, and early delivery-phase dispatch.
+  - Contracts of the coordinator (`src/goal/coordinator.ts`), each kept by `tests/goal-phase2a-wave5b-e2e.test.ts`:
+
+    | Contract | What holds |
+    |---|---|
+    | Plan gate | A pending draft stops the goal first, whatever is approved already. A goal that ever had a plan stops at `PLAN_GATE` when its `plan.yaml` is gone; it never runs as a single group. |
+    | Manual plans | `sdd goal approve --gate gate_plan` approves the Architect's draft or an edited `plan.yaml`, with the same baseline probe and pin check. An approved plan that is put back gets its old revision and approvals back. |
+    | Checker promotion | New checkers are committed to the goal branch before anything is approved. When a commit hook refuses them, the draft stays, nothing is recorded, and approving again tries once more. |
+    | Dependencies | Every edit gets the approved proposals (package, version, ecosystem), and without `gate_oss_adoption` an empty list. `--allow-manifests` can only narrow this down to named files. |
+    | Repairs | A repair is saved (`active_repair_json`) before it starts and uses up one of `max_task_repairs` once. A crash, an oversize, budget, vendor or environment pause takes the same one up again. It ends when it succeeds, when its result is refused, or when a new plan is approved. |
+    | Groups | The hash covers the artifact `ref`s and the definitions of the outcomes. The base of the size limit, the used repairs and the settled findings survive a pause. Only `artifact` dependencies make a later group run again. |
+    | Budget | `--max-cost` stays in force on every resume until another one is given; `goal.yaml` can only lower a limit. It is checked right before an agent is paid, so verifying, handing over and delivering a finished candidate work at any spend. |
+    | Base refresh | A clean `git merge-tree` probe and `refresh_intent_json` come before `git merge`, so a crash in between counts once. Conflicts and git errors use up no refresh. A base that a person merged into the goal branch is taken as it is. |
+    | `gate_open_pr` | Bound to provider, repository, target branch and remote besides the candidate. The destination is saved with the run; other `--provider` or `--remote` values are refused. |
+    | After the merge | `merged_sha` and `post_merge_verifying` are saved before the check, for pull requests and for local merges. Whatever its verdict, the goal is not built again. |
+    | `sdd goal reopen <id>` | The way out of a closed, diverged or retargeted PR: back to `PREFLIGHT` with the verified candidate. `--provider` and `--remote` choose another destination, which needs a new `gate_open_pr`. Refused once the candidate is merged. |
+
+  - `sdd goal plan --architect` prints the check commands, the estimated cost of each group and the proposed dependencies (`src/goal/plan-report.ts`), because approving the plan runs those commands.
   - Separate `.sdd/brain/` store intentionally deferred in favor of pure `baseSha` Context-Graph + `.sdd/constitution.md` + durable SQLite `settled_findings`.
 
 ### Phases 2B → 4
