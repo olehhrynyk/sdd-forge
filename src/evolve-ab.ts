@@ -74,6 +74,8 @@ export interface SkillAbReport {
   budgetStoppedEarly: boolean;
   /** An agent gave no answer: no login, a time limit, a program that is missing. */
   agentFailed: boolean;
+  /** Tasks that tell the agent it is being tested. Left out when there were no tasks. */
+  fixtureLintWarnings?: Array<{ fixtureId: string; warning: string }>;
   fixtureResults: FixturePairedResult[];
   summary: {
     candidateWins: number;
@@ -345,6 +347,30 @@ function loadAbFixtures(frameworkRoot: string, skillName: string, fixturesPath?:
   }
 }
 
+/**
+ * Words of a test and not of a task. Whole phrases, because `unit test`, `evaluate the query`, `score` and `compare` are
+ * ordinary work, and so is `eval(...)` in code.
+ */
+const EVAL_GIVEAWAYS = new RegExp(
+  [
+    /\b(?:a\/b|ab)[\s-]+test(?:s|ed|ing)?\b/,
+    /\bbenchmark(?:s|ed|ing)?\b/,
+    /(?<![\w`.$-])evals?\b(?![`(])/,
+    /\bevaluation\s+rubric\b/,
+    /\bscore\s+this\b/,
+    /\bcompare\s+(?:(?:the|these|both|two)\s+)*submissions\b/,
+    /\bcandidate\s+skills?\b/,
+    /\bmonday\s+vs\.?\s+tuesday\b/,
+  ].map((giveaway) => giveaway.source).join("|"),
+  "gi",
+);
+
+/** What in the task tells the agent that it is being tested, which changes how it works. The rubric is only for the judge. */
+export function lintAbFixturePrompt(fixture: SkillAbFixture): string[] {
+  const found = new Set([...fixture.task.matchAll(EVAL_GIVEAWAYS)].map(([phrase]) => phrase.toLowerCase().replace(/\s+/g, " ")));
+  return [...found].map((phrase) => `The task says '${phrase}', so the agent can tell that it is being tested. Describe only the work.`);
+}
+
 function driverFamily(id: string): string {
   const low = id.toLowerCase();
   if (low.includes("claude") || low.includes("opus") || low.includes("sonnet")) return "anthropic";
@@ -511,10 +537,10 @@ export async function runSkillAbEval(opts: {
   const candidateBytes = candidateContent !== null ? Buffer.byteLength(candidateContent, "utf8") : 0;
   const estimatedTokenRentDelta = Math.round((candidateBytes - baseBytes) / 4);
 
-  const fixtures = (opts.fixtures ?? loadAbFixtures(fwRoot, skillName, opts.fixturesPath)).slice(
-    0,
-    Math.max(1, opts.maxFixtures ?? 3),
-  );
+  const allFixtures = opts.fixtures ?? loadAbFixtures(fwRoot, skillName, opts.fixturesPath);
+  const fixtures = allFixtures.slice(0, Math.max(1, opts.maxFixtures ?? 3));
+  const fixtureLintWarnings = allFixtures.length > 0 ? allFixtures.flatMap((fx) => lintAbFixturePrompt(fx).map((warning) => ({ fixtureId: fx.id, warning }))) : undefined;
+  for (const { fixtureId, warning } of fixtureLintWarnings ?? []) opts.onEvent?.(`[AB] Warning: ${fixtureId}: ${warning}`);
 
   const shouldRunLive = Boolean(opts.live || opts.workerDriver || opts.judgeDriver);
   const fixtureResults: FixturePairedResult[] = [];
@@ -713,6 +739,7 @@ export async function runSkillAbEval(opts: {
     totalCostUsd: Math.round(totalCostUsd * 10_000) / 10_000,
     budgetStoppedEarly,
     agentFailed,
+    fixtureLintWarnings,
     fixtureResults,
     summary,
     verdict,

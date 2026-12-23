@@ -12,6 +12,7 @@ import type { FactoryDriverId, FactoryPresetId } from "../../types.ts";
 import { createGoalMeteredDriver, goalStepId, readonlyCallDigest } from "../metered-driver.ts";
 import { DEFAULT_GROUP_ID, type GoalStore } from "../store.ts";
 import type { GoalOutcomeIntent, GoalSpec, VerificationPlan } from "../types.ts";
+import { truthMapPointers } from "../truth-map.ts";
 import { installWorktreeLocalExcludes } from "./direct-fix.ts";
 
 export interface FactoryEngineRunOptions {
@@ -179,6 +180,7 @@ function mergeRoleFlags(
  * - Immutable-input readonly replay BEFORE reservation/metering + durable pending-edit worktree recovery (Finding #13)
  */
 export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Promise<FactoryEngineRunResult> {
+  const contextPointers = truthMapPointers(opts.workDir); // First: it throws when the file leads outside
   const project = loadProject(opts.workDir, { initiativeId: opts.initiativeId });
   const mainDriverId: FactoryDriverId = opts.driverId ?? project.config.factory?.driver ?? "mock";
 
@@ -380,6 +382,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     coordinatorManaged: {
       goalRunId: opts.goalRunId,
       goalContext: buildGoalInlineContext(opts.spec, opts.groupOutcomes, opts.groupObjective),
+      contextPointers,
       extraProtectedPaths,
       ...(opts.approvedOutputPaths ? { approvedOutputPaths: opts.approvedOutputPaths } : {}),
       ...(opts.dependencyGuard ? { dependencyGuard: opts.dependencyGuard } : {}),

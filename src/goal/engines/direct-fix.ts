@@ -13,6 +13,7 @@ import { checkCrossVendorReview, resolveRoleDriver, resolveRoleModel, type RoleF
 import { runCommand } from "../../run-command.ts";
 import type { FactoryDriverId } from "../../types.ts";
 import { createGoalMeteredDriver, goalStepId, readonlyCallDigest } from "../metered-driver.ts";
+import { truthMapPointers } from "../truth-map.ts";
 import type { GoalGroupSpec, GoalOutcomeIntent, GoalRunRecord, PendingEditRecord } from "../types.ts";
 import { commitLocalCheckpoint, freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult } from "./factory.ts";
 
@@ -185,6 +186,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     return { status: "BUDGET_EXCEEDED", problemCode: "budget", reason: "The goal has exhausted its budget.", ...totals() };
   }
 
+  const contextPointers = truthMapPointers(workDir); // Before anything is written: it throws when the file leads outside
   const approvedOutputPaths = opts.approvedOutputPaths ?? group.output_paths;
   const groupOutcomes = opts.groupOutcomes ?? spec.expected_outcomes.filter((o) => group.outcome_ids.includes(o.id));
   const { startingSha } = seedDirectFixGroupInitiative({
@@ -233,6 +235,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
       label: `Goal ${spec.id} / ${group.title}`,
       content: [spec.goal, group.objective, JSON.stringify(groupOutcomes, null, 2), ...(spec.inputs ?? [])].join("\n"),
     },
+    contextPointers,
     approvedOutputPaths: approvedOutputPaths?.slice(),
     requireApprovedOutputPaths: opts.requireApprovedOutputPaths,
     dependencyGuard: opts.dependencyGuard ?? {},

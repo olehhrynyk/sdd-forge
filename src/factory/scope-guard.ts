@@ -75,6 +75,7 @@ export interface PreImplementationMutationResult {
 const IMMUTABLE_GOVERNANCE_PATHS = new Set([
   ".sdd/config.yaml",
   ".sdd/constitution.md",
+  ".sdd/truth-map.md",
   ".sdd/tools.yaml",
   ".mcp.json",
 ]);
@@ -108,6 +109,7 @@ const EPHEMERAL_PREFIXES = [
 const VERIFY_PROTECTED_EXACT = new Set([
   ".sdd/config.yaml",
   ".sdd/constitution.md",
+  ".sdd/truth-map.md",
   ".sdd/spec.md",
   ".sdd/design.md",
   ".sdd/tools.yaml",
@@ -144,7 +146,8 @@ const PRE_IMPL_ALLOWED_PREFIXES = [
 export function isImmutableGovernancePath(rel: string, extraProtectedPaths?: string[]): boolean {
   const norm = normalizeScopePath(rel);
   if (!norm) return false;
-  if (IMMUTABLE_GOVERNANCE_PATHS.has(norm)) return true;
+  // On macOS and Windows `.sdd/Truth-Map.md` is the same file. One that does not exist yet could be forged that way
+  if (IMMUTABLE_GOVERNANCE_PATHS.has(norm.toLowerCase())) return true;
   if (IMMUTABLE_GOVERNANCE_PREFIXES.some((prefix) => norm === prefix.slice(0, -1) || norm.startsWith(prefix))) {
     return true;
   }
@@ -432,7 +435,7 @@ export function listWorktreeGitChanges(workDir: string): DiffFileChange[] | null
 
 /**
  * Mechanically audits actual files changed by an edit worker against declared `allowedOutputPaths`,
- * immutable governance files (`.sdd/config.yaml`, `.sdd/constitution.md`), undeclared test deletions,
+ * immutable governance files (`.sdd/config.yaml`, `.sdd/constitution.md`, `.sdd/truth-map.md`), undeclared test deletions,
  * and hardcoded secret leaks.
  */
 export function auditWorktreeDiffScope(

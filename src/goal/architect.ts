@@ -24,6 +24,7 @@ import {
   validateVerificationPlan,
 } from "./spec.ts";
 import { GoalStore, PLAN_GATE_ID } from "./store.ts";
+import { readTruthMapInline, TRUTH_MAP, truthMapPointers } from "./truth-map.ts";
 import type {
   GoalDeliveryMode,
   GoalExecutionPlan,
@@ -67,7 +68,7 @@ function readConfined(base: string, relPath: string, label: string): string | nu
 function confinedGoalFiles(rootDir: string, goalId: string): { planPath: string; verificationPlanPath: string } {
   const goalDir = resolveGoalDir(rootDir, goalId);
   const files = ["goal.yaml", "verification_plan.yaml", "plan.yaml"].map((name) => path.join(goalDir, name));
-  for (const relPath of [CONSTITUTION, ...files.map((file) => path.relative(rootDir, file))]) resolveConfinedNoSymlink(rootDir, relPath, "planning input");
+  for (const relPath of [CONSTITUTION, TRUTH_MAP, ...files.map((file) => path.relative(rootDir, file))]) resolveConfinedNoSymlink(rootDir, relPath, "planning input");
   return { verificationPlanPath: files[1], planPath: files[2] };
 }
 
@@ -364,6 +365,10 @@ function draftFromAnswer(text: string, { rootDir, baseSha, spec, specSha, delive
 
 const architectObjective = (fix: { max_files: number; max_lines: number }): string => `Plan how the goal in the Goal Contract is reached and how every expected outcome is proven. You plan only: change no file and run nothing. A person reads your plan, and the commands in it, before anything of it runs.
 
+What you understood ("executionPlan"). The person reads this first, to catch a misunderstanding before they approve:
+- "intent_restatement": 1 to 3 sentences in your own words: which problem is solved, for whom, and what is different afterwards.
+- "assumptions_and_unknowns": a list of short sentences: every assumption the plan depends on, and every open question that the user has not answered. Do not guess silently.
+
 Groups of work ("executionPlan.groups"):
 - Use ONE group. Its "id" has small letters, digits, "_" and "-" only. Split only when parts need different engines, or when one part has to be finished and checked before another can start; say why in the objective of the later group.
 - "engine": "direct-fix" for a small change whose files you can name (at most ${fix.max_files} files and ${fix.max_lines} lines; list them in "output_paths"), otherwise "sdd-full". There are no other engines.
@@ -383,7 +388,7 @@ Leave out ids of the goal, hashes, the delivery mode and approvals; they are fil
 
 End with a single fenced json block:
 \`\`\`json
-{"executionPlan":{"groups":[{"id":"main","title":"...","engine":"sdd-full","objective":"...","output_paths":["src/..."],"file_hints":["src/..."],"outcome_ids":["OUT-1"]}]},"verificationBindings":[{"outcome_id":"OUT-1","verification_kind":"test","argv":["bun","test","tests/new.test.ts","--reporter=junit","--reporter-outfile=out/new.xml"],"test_ids":["does the new thing"],"reporter":{"kind":"bun-junit","output_path":"out/new.xml"},"pinned_checkers":["tests/new.test.ts"]}],"checkers":[{"path":"tests/new.test.ts","content":"..."}]}
+{"executionPlan":{"intent_restatement":"...","assumptions_and_unknowns":["Assumed: ...","Open: ..."],"groups":[{"id":"main","title":"...","engine":"sdd-full","objective":"...","output_paths":["src/..."],"file_hints":["src/..."],"outcome_ids":["OUT-1"]}]},"verificationBindings":[{"outcome_id":"OUT-1","verification_kind":"test","argv":["bun","test","tests/new.test.ts","--reporter=junit","--reporter-outfile=out/new.xml"],"test_ids":["does the new thing"],"reporter":{"kind":"bun-junit","output_path":"out/new.xml"},"pinned_checkers":["tests/new.test.ts"]}],"checkers":[{"path":"tests/new.test.ts","content":"..."}]}
 \`\`\``;
 
 export interface RunArchitectOptions {
@@ -514,10 +519,13 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
   try {
     // The commit can have symlinks that the person's folder does not have
     const constitution = readConfined(base.cwd, CONSTITUTION, "planning input");
+    const truthMap = readTruthMapInline(base.cwd);
+    const pointers = [CONSTITUTION, ...truthMapPointers(base.cwd)];
     confineReferenceInputs(base.cwd, spec.inputs);
     const context = [
       { label: "Goal Contract (goal.yaml, cannot be changed)", content: Bun.YAML.stringify(spec, null, 2) },
       { label: "Constitution", content: constitution ?? "" },
+      { label: `Product truth map (${TRUTH_MAP}: what exists in the product, and which source wins)`, content: truthMap },
       { label: "What the code consists of, most relevant first", content: graph.markdown },
       {
         label: "Checks that are approved now (keep their pinned_checkers and test_ids unless they are wrong)",
@@ -536,7 +544,7 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
         effort: model.effort,
         cwd: base.cwd,
         workerPreamblePath: CONSTITUTION,
-        pointers: [CONSTITUTION],
+        pointers,
         inlineContext: refused ? [...context, refused] : context,
         objective: architectObjective({ max_files: 8, max_lines: 300, ...project.config.governance.fix_limits }), // Same defaults as `sdd fix`
         timeoutMs: opts.timeoutMs ?? timeLimits(project.config.factory, { preset: opts.preset }).agentMs,
