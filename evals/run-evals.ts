@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import fs from "node:fs";
 import path from "node:path";
+import { pricesWithoutSource } from "../src/spend/steps.ts";
 import { validateOdpsFile } from "../skills/packs/open-data-product/scripts/validate-odps.ts";
 import { validateDsnTargetHost, validateQaTargetUrl, validateReadOnlySql } from "../src/black-box-qa.ts";
 import { buildAllEmittedFiles } from "../src/compiler.ts";
@@ -529,6 +530,23 @@ assertEval(
     );
   } finally {
     fs.rmSync(brokenOdpsDir, { recursive: true, force: true });
+  }
+
+  // 5.6b Standalone agent-cost skill, and prices that no command printed
+  {
+    const dir = path.join(ROOT, "skills/standalone/agent-cost");
+    const missing = ["SKILL.md", "README.md", "LICENSE", "evals/evals.json", "scripts/cost.js"].filter((f) => !fs.existsSync(path.join(dir, f)));
+    const text = missing.includes("SKILL.md") ? "" : fs.readFileSync(path.join(dir, "SKILL.md"), "utf8");
+    assertEval(
+      "Tier5/agent-cost-skill-structure",
+      missing.length === 0 && text.includes("name: agent-cost") && !/\bbun run |src\/cli\.ts|\.sdd\//.test(text),
+      `missing=[${missing.join(",")}], or it refers to SDD Forge`,
+    );
+    const { output, cases } = JSON.parse(fs.readFileSync(path.join(ROOT, "evals/cases/quoted-prices.cases.json"), "utf8")) as { output: string; cases: Array<{ id: string; answer: string; made_up: string[] }> };
+    for (const c of cases) {
+      const found = pricesWithoutSource(c.answer, output);
+      assertEval(`Tier5/quoted-prices-${c.id}`, JSON.stringify(found) === JSON.stringify(c.made_up), `expected ${JSON.stringify(c.made_up)}, got ${JSON.stringify(found)}`);
+    }
   }
 
   // 5.7 Standalone black-box-qa Skill Integrity, Link Validity, Portable Evals & Guardrail Precision/Recall

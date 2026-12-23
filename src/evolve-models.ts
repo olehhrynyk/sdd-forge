@@ -34,6 +34,8 @@ const DEFAULT_TIMEOUT_MINUTES = 30;
 export interface EvolveSettings {
   drivers: Partial<Record<FactoryDriverId, ModelSetting>>;
   timeoutMs: number;
+  /** The most one arena run, or building one idea, may cost. Without it, what the estimate suggests. */
+  maxCostUsd?: number;
 }
 
 export interface EvolveModel extends ModelSetting {
@@ -73,12 +75,14 @@ export function loadEvolveSettings(
 ): EvolveSettings {
   const drivers = structuredClone(DEFAULTS);
   let timeoutMs = DEFAULT_TIMEOUT_MINUTES * 60_000;
+  let maxCostUsd: number | undefined;
 
   const file = path.join(frameworkRoot, EVOLVE_CONFIG_PATH);
   if (fs.existsSync(file)) {
     const cfg = (Bun.YAML.parse(fs.readFileSync(file, "utf8")) ?? {}) as {
       models?: Record<string, Partial<ModelSetting>>;
       timeout_minutes?: number;
+      max_cost_usd?: number;
     };
     for (const [name, own] of Object.entries(cfg.models ?? {})) {
       const setting = drivers[checkDriver(name, EVOLVE_CONFIG_PATH)]!;
@@ -88,6 +92,10 @@ export function loadEvolveSettings(
     if (cfg.timeout_minutes !== undefined) {
       if (!(Number(cfg.timeout_minutes) > 0)) throw new Error(`${EVOLVE_CONFIG_PATH}: timeout_minutes must be above 0.`);
       timeoutMs = Number(cfg.timeout_minutes) * 60_000;
+    }
+    if (cfg.max_cost_usd !== undefined) {
+      if (!(Number(cfg.max_cost_usd) > 0)) throw new Error(`${EVOLVE_CONFIG_PATH}: max_cost_usd must be above 0.`);
+      maxCostUsd = Number(cfg.max_cost_usd);
     }
   }
 
@@ -104,7 +112,7 @@ export function loadEvolveSettings(
     for (const [driver, effort] of parsePerDriver(flags.effort, "--effort")) drivers[driver]!.effort = checkEffort(effort, "--effort");
   }
   if (flags.timeoutSeconds !== undefined) timeoutMs = flags.timeoutSeconds * 1000;
-  return { drivers, timeoutMs };
+  return { drivers, timeoutMs, ...(maxCostUsd ? { maxCostUsd } : {}) };
 }
 
 export async function resolveEvolveModel(

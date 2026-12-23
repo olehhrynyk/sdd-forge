@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { estimateRemainingRunCost } from "../src/cost-tracker.ts";
 import { runFactory } from "../src/factory/orchestrator.ts";
 import { FACTORY_PRESETS } from "../src/factory/presets.ts";
 import { loadProject } from "../src/loader.ts";
 import { resolveRoleModel } from "../src/models.ts";
+import { estimateRemainingCost } from "../src/spend/estimate.ts";
 import { createTempStarterRepo } from "./helpers/fixture.ts";
 
 const tempDirs: string[] = [];
@@ -35,9 +35,9 @@ describe("Factory Execution Presets (demo vs prod)", () => {
     // Reset stage to discovery so all stages are estimated
     project.context.stage.current = "discovery";
     project.context.checks = {};
-    const demoEst = estimateRemainingRunCost(project, "claude-cli", { preset: "demo" });
-    const prodEst = estimateRemainingRunCost(project, "claude-cli", { preset: "prod" });
-    expect(demoEst.estimatedCostUsd).toBeLessThan(prodEst.estimatedCostUsd);
+    const demoEst = estimateRemainingCost(project, "claude-cli", { preset: "demo" });
+    const prodEst = estimateRemainingCost(project, "claude-cli", { preset: "prod" });
+    expect(demoEst.likelyUsd).toBeLessThan(prodEst.likelyUsd);
   });
 
   test("runFactory forwards preset effort & timeout (and explicit workerTimeoutMs override) to workers", async () => {

@@ -117,8 +117,20 @@
     // Totals come from the server-computed row: runHistory is capped, so re-summing it here would undercount.
     const item = inbox[0] || {};
 
+    const spend = snap.spend && {
+      ...snap.spend,
+      scoped: true,
+      running: snap.spend.running.filter((r) => matchItem(r.projectId, r.initiativeId)),
+      summary: {
+        ...snap.spend.summary,
+        work: snap.spend.summary.work.filter((w) => matchItem(w.project, w.initiative)),
+        accuracy: { ...snap.spend.summary.accuracy, checked: snap.spend.summary.accuracy.checked.filter((c) => matchItem(c.project, c.initiative)) },
+      },
+    };
+
     return {
       ...snap,
+      spend,
       overview: {
         ...snap.overview,
         products: inbox.length > 0 ? 1 : 0,
@@ -297,6 +309,7 @@
     }
     document.getElementById("tab-workers-count").textContent = String(o.activeWorkers);
     document.getElementById("tab-replay-count").textContent = String(snap.timelines.length);
+    document.getElementById("tab-spend-count").textContent = String(((snap.spend || {}).running || []).length);
   }
 
   function renderProductContextBar(fullSnap, scopedSnap) {
@@ -1289,6 +1302,8 @@
     if (inspPanel && typeof mods.renderInspectorPanel === "function") mods.renderInspectorPanel(inspPanel, snap, helpers);
     const qaPanel = document.getElementById("panel-qa");
     if (qaPanel && typeof mods.renderQaReplayPanel === "function") mods.renderQaReplayPanel(qaPanel, snap, helpers);
+    const spendPanel = document.getElementById("panel-spend");
+    if (spendPanel && snap.spend && typeof mods.renderSpendPanel === "function") mods.renderSpendPanel(spendPanel, snap, helpers);
   }
 
   function setupTabs() {

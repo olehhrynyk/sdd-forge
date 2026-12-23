@@ -59,6 +59,12 @@ export interface WorkerBrief {
   rejectedApproaches?: Array<{ cycle: number; approach: string; rejection_reason: string }>;
   /** Opt-in container + egress-filtered worker sandbox configuration (default: host) */
   sandbox?: SandboxConfig;
+  /** The most this call may cost. Tools that can stop themselves are told. */
+  maxCostUsd?: number;
+  /** Calls started side by side that still have to share what is left of the limit, this one included. */
+  sharesLimitWith?: number;
+  /** What the call has used so far, for tools that say so while they work. */
+  onUsage?: (usage: TokenUsage) => void;
 }
 
 export interface TokenUsage {
@@ -67,9 +73,28 @@ export interface TokenUsage {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens?: number;
+  /** Text stored in the model's cache by this call. Costs more than plain input. */
+  cacheWriteTokens?: number;
+  /** The part of `cacheWriteTokens` that is kept for an hour, which costs more still. */
+  cacheWriteHourTokens?: number;
   totalTokens: number;
   costUsd: number;
   source: "cli" | "estimated" | "mixed" | "offline";
+  /** How far the numbers can be trusted. */
+  basis?: UsageBasis;
+}
+
+/**
+ * `reported`: the tool named the price. `calculated`: its tokens at list price. `partial`: a stopped call, what had arrived
+ * until then. `guessed`: the tool said nothing; what such calls usually cost for their duration.
+ */
+export type UsageBasis = "reported" | "calculated" | "partial" | "guessed";
+
+/** How much of a subscription's limits is used, as the tool last reported it. */
+export interface PlanLimit {
+  tool: "claude-code" | "codex";
+  at: string;
+  windows: Array<{ minutes: number; usedPercent: number; resetsAt: string }>;
 }
 
 export interface WorkerResult {
@@ -83,6 +108,12 @@ export interface WorkerResult {
   error?: string;
   /** Distinguishes harness/infra failures from real code/spec defects */
   failureKind?: "environment" | "timeout" | "defect";
+  /** The tool stopped itself because the call reached `WorkerBrief.maxCostUsd`. */
+  stoppedAtLimit?: boolean;
+  /** The person's subscription is nearly used up, in words for people. */
+  planWarning?: string;
+  /** How much of the subscription is used, for tools that say so. */
+  plan?: PlanLimit;
   /** It ended normally, but without the verdict it was asked for. */
   unreadable?: boolean;
   /** It was not asked again after a rate limit, because the run has no time left. */

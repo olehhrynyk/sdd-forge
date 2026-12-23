@@ -40,7 +40,7 @@ factory:
   runner: "local"
   max_parallel_workers: 3
   worktree_isolation: true
-  max_fix_cycles: 3
+  max_fix_cycles: 2
   review_every_phase: true
   qa_mode: "agent-then-human"
   autonomous: true

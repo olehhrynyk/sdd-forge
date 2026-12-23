@@ -21,11 +21,27 @@ export interface LiveWorkerEntry {
   orchestratorHeartbeatAt: string;
   timeoutMs: number;
   silenceTimeoutMs: number;
+  /** What this call has cost so far. Only tools that report while they work have it. */
+  costUsd?: number;
+  tokens?: number;
   status: "running";
+}
+
+/** What a run may cost, what it has cost, and where it is likely to end. */
+export interface LiveSpend {
+  /** Finished calls, earlier runs of the same initiative included. */
+  spentUsd: number;
+  limitUsd?: number;
+  likelyTotalUsd?: number;
 }
 
 export interface LiveRunState {
   runId: string;
+  /** Default: `factory`. */
+  kind?: "factory" | "evolve";
+  /** For people: what an `evolve` run is about. */
+  title?: string;
+  spend?: LiveSpend;
   projectId: string;
   initiativeId?: string;
   driver: string;
@@ -109,6 +125,8 @@ export class LiveRunTracker {
       initiativeId?: string;
       driver: string;
       currentStage?: string;
+      kind?: LiveRunState["kind"];
+      title?: string;
       stage?: Stage;
     },
   ) {
@@ -116,6 +134,8 @@ export class LiveRunTracker {
     const nowIso = new Date().toISOString();
     this.state = {
       runId: sanitizeLabel(init.runId, 120),
+      ...(init.kind ? { kind: init.kind } : {}),
+      ...(init.title ? { title: sanitizeLabel(init.title, 160) } : {}),
       projectId: sanitizeLabel(init.projectId, 120),
       ...(init.initiativeId ? { initiativeId: sanitizeLabel(init.initiativeId, 120) } : {}),
       driver: sanitizeLabel(init.driver, 60),
@@ -203,6 +223,19 @@ export class LiveRunTracker {
     const iso = new Date(epochMs).toISOString();
     entry.lastWorkerActivityAt = iso;
     entry.orchestratorHeartbeatAt = new Date().toISOString();
+    this.persist();
+  }
+
+  recordWorkerUsage(workerKey: string, costUsd: number, tokens: number): void {
+    const entry = this.state.activeWorkers[workerKey];
+    if (!entry) return;
+    entry.costUsd = Math.round(costUsd * 10_000) / 10_000;
+    entry.tokens = tokens;
+    this.persist();
+  }
+
+  setSpend(spend: LiveSpend): void {
+    this.state.spend = spend;
     this.persist();
   }
 

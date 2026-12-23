@@ -73,8 +73,8 @@ export class RunError extends Error {
 }
 
 /** Why an agent's work does not count. `saysNo`: what it means when the agent did its job and its verdict is a no. */
-export function agentProblem(result: Pick<WorkerResult, "failureKind" | "unreadable" | "outOfTime" | "issues">, saysNo: ProblemCode = "review-blocked"): ProblemCode {
-  if (result.outOfTime) return "budget";
+export function agentProblem(result: Pick<WorkerResult, "failureKind" | "unreadable" | "outOfTime" | "stoppedAtLimit" | "issues">, saysNo: ProblemCode = "review-blocked"): ProblemCode {
+  if (result.outOfTime || result.stoppedAtLimit) return "budget";
   if (result.failureKind === "timeout") return "agent-timeout";
   if (result.unreadable) return "agent-failed";
   if (result.failureKind === "environment") return "environment";

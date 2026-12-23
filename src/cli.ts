@@ -58,7 +58,10 @@ import {
   refreshContextGraph,
   resolveEffectiveGraphProvider,
 } from "./context-graph.ts";
-import { estimateRemainingRunCost, formatCostEstimateSummary } from "./cost-tracker.ts";
+import { runCostCommand } from "./spend/cli.ts";
+import { type EstimateOptions, estimateRemainingCost, formatEstimate } from "./spend/estimate.ts";
+import { type ChosenLimit, chooseLimit } from "./spend/limit.ts";
+import { runStepsCommand } from "./spend/steps.ts";
 import { writeExecutionDag } from "./dag-graph.ts";
 import { runFactoryBatch } from "./factory/dispatcher.ts";
 import {
@@ -82,7 +85,7 @@ import {
 import { runFactory } from "./factory/orchestrator.ts";
 import { buildFactoryRetro, emitPostmortemConstraints, skipUnchangedRun } from "./factory/reliability.ts";
 import { INITIATIVE_ENV, refuseAgent } from "./factory/decision-guard.ts";
-import { approveGate, persistContext, planNextFactoryAction, recordHumanAnswers } from "./factory/state-machine.ts";
+import { approveGate, DEFAULT_MAX_FIX_CYCLES, persistContext, planNextFactoryAction, recordHumanAnswers } from "./factory/state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome, type TrustOutcomeKind } from "./factory/trust-ledger.ts";
 import {
   createVcsAdapter,
@@ -241,7 +244,8 @@ Usage:
   bun src/cli.ts fix "<what to fix>" [file ...] [--id DATA-42] [--driver <id>] [--model <m>] [--base <branch>] [--no-run] [--yes] [--root <dir>]
   bun src/cli.ts fix [--id <id> | --approve <id> | --done [file ...]] [--root <dir>]
   bun src/cli.ts models [--model <m>] [--effort <e>] [--preset <demo|prod>] [--driver <id>] [--refresh] [--json] [--root <dir>]
-  bun src/cli.ts estimate [--model <m>] [--effort <e>] [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--root <dir>]
+  bun src/cli.ts estimate [--model <m>] [--effort <e>] [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--json] [--root <dir>]
+  bun src/cli.ts cost [--days <n>] [--no-sessions] [--json] | steps --sizes <small=3,large=1> [--model <m>] | now [--root <dir>]
   bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
   bun src/cli.ts status [--initiative <id>] [--dag [path]] [--root <dir>]
   bun src/cli.ts docs [--out <path>] [--initiative <id>] [--root <dir>]
@@ -273,15 +277,36 @@ function maybeEmitDag(rootDir: string, initiativeId: string | undefined, flags: 
   );
 }
 
+/** `null` when there is nobody to answer: input ends, and the question itself would never settle. */
+async function askPerson(question: string): Promise<string | null> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await new Promise<string | null>((resolve) => {
+    rl.once("close", () => resolve(null));
+    rl.question(question).then(resolve, () => resolve(null));
+  });
+  rl.close();
+  return answer;
+}
+const isYes = (answer: string | null) => ["y", "yes"].includes(answer?.trim().toLowerCase() ?? "");
+
 async function confirmPreFlightCost(
   rootDir: string,
   initiativeId: string | undefined,
   driverId: FactoryDriverId,
-  options: { autoApprove: boolean; dryRun?: boolean; run: NonNullable<Parameters<typeof estimateRemainingRunCost>[2]> },
+  options: { autoApprove: boolean; dryRun?: boolean; maxCostUsd?: number; run: EstimateOptions },
 ): Promise<boolean> {
   const project = loadProject(rootDir, { initiativeId });
-  const est = estimateRemainingRunCost(project, driverId, options.run);
-  console.log(formatCostEstimateSummary(est, project.config.project.id));
+  const est = estimateRemainingCost(project, driverId, options.run);
+  const configuredUsd = project.config.factory?.budgets?.max_cost_usd;
+  const configured: ChosenLimit | undefined = configuredUsd ? { usd: configuredUsd, from: "factory.budgets.max_cost_usd" } : undefined;
+  const limit = est.free
+    ? undefined
+    : options.dryRun
+      ? options.maxCostUsd
+        ? ({ usd: options.maxCostUsd, from: "--max-cost" } as const)
+        : configured
+      : chooseLimit(rootDir, { project: est.project, initiative: est.initiative, asked: options.maxCostUsd, configured, suggestedUsd: est.suggestedLimitUsd });
+  console.log(formatEstimate(est, limit));
 
   if (options.dryRun) {
     console.log("[dry-run: skipping confirmation]");
@@ -294,18 +319,12 @@ async function confirmPreFlightCost(
     return true;
   }
 
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  // Without someone to answer, input ends and the question itself would never settle
-  const answer = await new Promise<string | null>((resolve) => {
-    rl.once("close", () => resolve(null));
-    rl.question("\nProceed with execution? [y/N]: ").then(resolve, () => resolve(null));
-  });
-  rl.close();
+  const answer = await askPerson("\nProceed with execution? [y/N]: ");
   if (answer === null) {
     console.log("\nConfirmation required in non-interactive terminal. Re-run with --yes (-y) to auto-approve.");
     return false;
   }
-  if (["y", "yes"].includes(answer.trim().toLowerCase())) {
+  if (isYes(answer)) {
     console.log("");
     return true;
   }
@@ -469,7 +488,12 @@ async function runFactoryCommand(
   }
 
   if (!dryRun) await settleModels(project, driverId, modelRun);
-  const confirmed = await confirmPreFlightCost(rootDir, initiativeId, driverId, { autoApprove, dryRun, run: modelRun });
+  const confirmed = await confirmPreFlightCost(rootDir, initiativeId, driverId, {
+    autoApprove,
+    dryRun,
+    maxCostUsd,
+    run: { ...modelRun, reviewEveryPhase: reviewPhasesFlag, qaMode: effectiveQaMode, autonomyRung: rungFlag ?? project.config.factory?.autonomy_rung },
+  });
   if (!confirmed) {
     onDecline?.();
     process.exit(1);
@@ -593,6 +617,14 @@ async function runFactoryCommand(
   ) {
     maybeEmitDag(rootDir, initiativeId, flags);
     console.error(`\n${res.status}: ${res.blockedReason}`);
+    if (res.status === "BUDGET_EXCEEDED") {
+      const { suggestedLimitUsd, free } = estimateRemainingCost(loadProject(rootDir, { initiativeId }), driverId, modelRun);
+      if (!free && !autoApprove && process.stdin.isTTY && isYes(await askPerson(`\nRaise the limit to $${suggestedLimitUsd.toFixed(2)} and go on? [y/N]: `))) {
+        return runFactoryCommand(rootDir, { ...flags, "max-cost": String(suggestedLimitUsd), yes: true }, { initiativeId, defaultRung, fixName });
+      }
+      const again = fixName ? fixCommand(`--id ${fixName}`) : commandHint(`bun src/cli.ts factory resume${initiativeId ? ` --initiative ${initiativeId}` : ""}`);
+      if (!free) console.error(`To go on: ${again} --max-cost ${suggestedLimitUsd}`);
+    }
     process.exit(1);
   }
   maybeEmitDag(rootDir, initiativeId, flags);
@@ -1008,7 +1040,7 @@ async function main() {
     return;
   }
 
-  if (command === "estimate") {
+  if (command === "estimate" || (command === "cost" && subcommand === "estimate")) {
     const project = loadProject(rootDir, { initiativeId });
     const driverId =
       typeof flags.driver === "string"
@@ -1016,8 +1048,28 @@ async function main() {
         : (project.config.factory?.driver ?? "claude-cli");
     const run = readModelFlags(flags);
     await settleModels(project, driverId, run);
-    const est = estimateRemainingRunCost(project, driverId, run);
-    console.log(formatCostEstimateSummary(est, project.config.project.id));
+    const est = estimateRemainingCost(project, driverId, { ...run, autonomyRung: project.config.factory?.autonomy_rung });
+    console.log(flags.json ? JSON.stringify(est, null, 2) : formatEstimate(est));
+    return;
+  }
+
+  if (command === "cost" && (subcommand === "steps" || subcommand === "now")) {
+    const model = typeof flags.model === "string" ? flags.model : undefined;
+    try {
+      console.log(runStepsCommand(subcommand, { rootDir, sizes: typeof flags.sizes === "string" ? flags.sizes : undefined, model, days: typeof flags.days === "string" ? Number(flags.days) : undefined, json: Boolean(flags.json) }));
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+    return;
+  }
+
+  if (command === "cost") {
+    if (subcommand) {
+      console.error(commandHint(`Unknown cost command '${subcommand}'. Usage: bun src/cli.ts cost [estimate | steps --sizes small=3,large=1 | now] [--days <n>] [--json]`));
+      process.exit(1);
+    }
+    runCostCommand(rootDir, { json: Boolean(flags.json), days: typeof flags.days === "string" ? Number(flags.days) : undefined, sessions: !flags["no-sessions"] });
     return;
   }
 
@@ -1038,7 +1090,7 @@ async function main() {
       console.log(
         `Loop Controls: autonomous=${autonomousFlag ?? project.config.factory?.autonomous ?? false}, review_every_phase=${reviewPhasesFlag ?? project.config.factory?.review_every_phase ?? false}, qa_mode=${qaModeFlag ?? project.config.factory?.qa_mode ?? "direct"}${Object.keys(roleDriversCfg).length > 0 ? `, role_drivers=${JSON.stringify(roleDriversCfg)}` : ""}`,
       );
-      console.log(`Parallelism  : max_parallel_workers=${project.config.factory?.max_parallel_workers ?? 3}, worktrees=${project.config.factory?.worktree_isolation ?? true}, max_fix_cycles=${project.config.factory?.max_fix_cycles ?? 3}`);
+      console.log(`Parallelism  : max_parallel_workers=${project.config.factory?.max_parallel_workers ?? 3}, worktrees=${project.config.factory?.worktree_isolation ?? true}, max_fix_cycles=${project.config.factory?.max_fix_cycles ?? DEFAULT_MAX_FIX_CYCLES}`);
       console.log(`Next Action  : ${JSON.stringify(next)}`);
       const activeRuns = readLiveRuns(rootDir);
       if (activeRuns.length > 0) {
@@ -1976,6 +2028,16 @@ async function main() {
       }
     };
 
+    const evolveMaxCost = (): number | undefined => {
+      if (flags["max-cost"] === undefined) return undefined;
+      const usd = Number(flags["max-cost"]);
+      if (flags["max-cost"] === true || !(usd > 0)) {
+        console.error(`Invalid --max-cost '${String(flags["max-cost"])}'. Expected positive USD number (e.g. 5.0).`);
+        process.exit(1);
+      }
+      return usd;
+    };
+
     if (action === "models") {
       const settings = evolveSettings();
       const ids = (typeof flags.driver === "string" ? flags.driver.split(",") : ["claude-cli", "codex-cli", "antigravity-cli"]) as FactoryDriverId[];
@@ -2018,6 +2080,7 @@ async function main() {
         settings,
         from: typeof flags.from === "string" ? flags.from : undefined,
         applyTop: Boolean(flags.apply),
+        maxCostUsd: evolveMaxCost(),
         vcsProvider: typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : undefined,
         onEvent: (m) => console.log(m),
       });
@@ -2062,6 +2125,7 @@ async function main() {
         driverId: drv,
         skepticDriverId: skDrv,
         settings: evolveSettings(),
+        maxCostUsd: evolveMaxCost(),
         apply: Boolean(flags.apply),
         vcsProvider: typeof flags.vcs === "string" ? (flags.vcs as VcsProviderId) : undefined,
         onEvent: (m) => console.log(m),
@@ -2107,6 +2171,7 @@ async function main() {
         allowGuardrailEdit: Boolean(flags["allow-guardrail-edit"]),
         continueLast: Boolean(flags.continue),
         settings: evolveSettings(),
+        maxCostUsd: evolveMaxCost(),
         onEvent: (m) => console.log(m),
       });
       if (!res.ok) {

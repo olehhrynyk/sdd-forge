@@ -160,7 +160,7 @@ flowchart TD
 ### Execution Presets & Pre-Flight Cost Control
 - **`--preset demo`** (`config.demo.yaml`): Balanced models (`sonnet` / `gpt-6.2-sol`) with `low` reasoning effort and `600s` per-worker timeout (~4x faster & lower cost, identical mechanical checks).
 - **`--preset prod`** (`config.prod.yaml`): Reasoning-tier models (`opus` / `gpt-6.2-sol`) with `high` reasoning effort, `900s` timeout, and strict human-in-the-loop gates.
-- **Pre-Flight Estimator**: Every `factory run` / `resume` (and standalone `bun run estimate`) displays remaining stages, resolved models, estimated tokens, USD spend, and budget status — prompting `[y/N]` unless `--yes` / `SDD_AUTO_APPROVE=1` is set.
+- **Estimate and limit** ([guide](../guides/costs-and-limits.md)): every `factory run` / `resume` / `fix` (and `bun run estimate`) shows what is left to pay for as a range and the limit that applies, and asks `[y/N]` unless `--yes` / `SDD_AUTO_APPROVE=1` is set. `src/spend/plan.ts` walks `planNextFactoryAction()`, so an estimate cannot miss a role; `src/spend/estimate.ts` simulates the run from measured calls; `src/spend/meter.ts` and `ledger.ts` record every agent call.
 
 ---
 
@@ -292,7 +292,8 @@ Beyond the 7-stage SDD workflow, the Factory enforces a production reliability a
    - **Environment vs. Defect Isolation**: Classifies worker failures (`environment` | `timeout` | `defect`) so auth errors, missing binaries, and timeouts halt immediately as `ENVIRONMENT_FAILURE` without burning code-fix cycles.
 2. **Loop (Converging Feedback & Explicit Terminal States)**:
    - Distinct terminal statuses: `DONE`, `NO_CHANGE`, `PAUSED_AT_GATE`, `PAUSED_FOR_ANSWERS`, `BLOCKED`, `STALLED`, `BUDGET_EXCEEDED`, `ENVIRONMENT_FAILURE`.
-   - **Cumulative Token & USD Cost Circuit Breaker (`evaluateRunBudget()` in `src/factory/reliability.ts`, IMP-012)**: Enforces `factory.budgets.max_cost_usd`, `factory.budgets.max_tokens`, optional `enforce_tier_token_budget` (binding to `governance.token_budget` for the active `change_tier`), and `max_wall_minutes` across outer loop steps, inner per-wave `WAVE_REVIEW`/`WAVE_FIX` loops, and Stage 5 `adversarial_critic`. Emits a one-time `[BUDGET-WARN]` wrap-up signal at `warn_at_pct` (default 80%) into subsequent worker briefs and cleanly checkpoints `.sdd/context.yaml` + `factory-timeline.json` on `BUDGET_EXCEEDED` for resume with a raised `--max-cost` / `--max-tokens` cap.
+   - **Limit in dollars (`SpendLimit` in `src/spend/limit.ts`)**: every paid run has one, and it counts all runs of an initiative. A call starts only when its expensive case fits into what is left; parallel calls share it.
+   - **Token and time limits (`evaluateRunBudget()` in `src/factory/reliability.ts`, IMP-012)**: Enforces `factory.budgets.max_tokens`, optional `enforce_tier_token_budget` (binding to `governance.token_budget` for the active `change_tier`), and `max_wall_minutes` across outer loop steps, inner per-wave `WAVE_REVIEW`/`WAVE_FIX` loops, and Stage 5 `adversarial_critic`. Emits a one-time `[BUDGET-WARN]` wrap-up signal at `warn_at_pct` (default 80%) into subsequent worker briefs and cleanly checkpoints `.sdd/context.yaml` + `factory-timeline.json` on `BUDGET_EXCEEDED` for resume with a raised `--max-cost` / `--max-tokens` cap.
    - **Stall Detection**: Tracks normalized blocking defect signatures + working-tree diff fingerprints across fix cycles and halts early as `STALLED` on zero-progress loops.
    - **Scoped `rejected_approaches` Ledger**: Records failed fix strategies per scope in `.sdd/context.yaml`, injects them into the next fix brief (`DO NOT REPEAT`), and prunes once resolved.
 3. **Graph (Artifact-Bound Approvals, Incremental Invalidation & Undo-Priced Gates)**:

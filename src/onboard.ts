@@ -593,7 +593,7 @@ factory:
   autonomy_rung: "${autonomyRung}"
   max_parallel_workers: 3
   worktree_isolation: true
-  max_fix_cycles: 3
+  max_fix_cycles: 2
   review_every_phase: ${reviewEveryPhase}
   qa_mode: "${qaMode}"
   verifier_fallback_driver: "${verifierFallback}"

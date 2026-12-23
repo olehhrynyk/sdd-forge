@@ -1010,7 +1010,8 @@ export function buildFactoryRetro(rootDir: string, project: LoadedProject): Fact
         totalSteps++;
         if (/FIX/i.test(e.action)) totalFixCycles++;
         const stepTot = e.usage?.totalTokens ?? 0;
-        const stepIn = e.usage?.inputTokens ?? 0;
+        // Text the model had not seen before, whether or not it was put into the cache
+        const stepIn = (e.usage?.inputTokens ?? 0) + (e.usage?.cacheWriteTokens ?? 0);
         const stepCache = e.usage?.cacheReadTokens ?? 0;
         const stepOut = e.usage?.outputTokens ?? 0;
         const stepCost = e.usage?.costUsd ?? 0;
@@ -2159,12 +2160,14 @@ export function evaluateRunBudget(params: {
   elapsedMs: number;
   maxWallMs: number;
   maxCostUsd?: number;
+  /** Paid for the same initiative before this run. Counts towards `maxCostUsd`. */
+  earlierUsd?: number;
   maxTokens?: number;
   warnAtPct?: number;
   checkpointLabel?: string;
 }): RunBudgetEvaluation {
   const usage = sumTokenUsages(params.timeline.map((t) => t.usage));
-  const spentUsd = Number((usage?.costUsd ?? 0).toFixed(6));
+  const spentUsd = Number(((usage?.costUsd ?? 0) + (params.earlierUsd ?? 0)).toFixed(6));
   const spentTokens = usage?.totalTokens ?? 0;
   const elapsedMs = Math.max(0, params.elapsedMs);
   const warnAtPct =
@@ -2216,7 +2219,7 @@ export function evaluateRunBudget(params: {
       spentUsd,
       spentTokens,
       elapsedMs,
-      reason: `Exceeded USD cost budget ($${spentUsd.toFixed(4)} / $${params.maxCostUsd.toFixed(4)})${where} (${spentTokens.toLocaleString()} tokens used). Resume with a higher --max-cost cap.`,
+      reason: `Spent $${spentUsd.toFixed(2)} of the $${params.maxCostUsd.toFixed(2)} limit for this initiative${where}. Nothing is lost: resume with a higher --max-cost to go on.`,
     };
   }
 
