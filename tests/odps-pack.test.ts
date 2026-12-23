@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { validateOdcsFile } from "../skills/packs/open-data-product/scripts/validate-odcs.ts";
 import { validateOdpsFile } from "../skills/packs/open-data-product/scripts/validate-odps.ts";
+import { findFlagProblems } from "../src/cli-flags.ts";
 import { buildAllEmittedFiles } from "../src/compiler.ts";
 import { loadProject, readYamlFile, resolveEffectiveGates } from "../src/loader.ts";
 import { resolveEffectiveAutonomyRung } from "../src/factory/reliability.ts";
@@ -113,6 +114,9 @@ describe("Open Data Product pack: compilation and gates", () => {
       const changed = run("old.odcs.yaml", "new.odcs.yaml");
       expect([changed.exitCode, changed.stdout.toString()]).toEqual([1, expect.stringContaining("logicalType changed from 'integer' to 'number'")]);
       expect(run("old.odcs.yaml", old).exitCode).toBe(2);
+      // The options get through to the command, and a typo does not.
+      expect(run("--since", "main", "--strict").stdout.toString()).toContain("--since needs a Git repository");
+      expect(findFlagProblems("odps", { sinse: "main" })).toEqual(["Unknown option '--sinse' for 'odps'. Did you mean '--since'?"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
