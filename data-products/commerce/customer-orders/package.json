@@ -27,7 +27,7 @@
     "sdd:status": "bun ../../../src/cli.ts status --root .",
     "clean": "bun scripts/clean-demo.ts",
     "demo": "bun scripts/run-demo.ts",
-    "demo:fresh": "bun scripts/clean-demo.ts && bun scripts/run-demo.ts",
+    "demo:fresh": "bun scripts/run-demo.ts --fresh",
     "demo:change": "bun scripts/demo-change.ts",
     "demo:blank": "bun scripts/init-blank.ts",
     "demo:factory": "bun scripts/demo-factory.ts",

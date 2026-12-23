@@ -24,9 +24,9 @@ function createTestDb(): Database {
   // Duplicate customer snapshots (C-1 updated twice) + raw PII
   db.exec(`
     INSERT INTO raw_customers VALUES
-      ('C-1', 'Alice@Example.com', '+1-555-0100', 'standard', '2026-12-08T10:00:00Z'),
-      ('C-1', 'alice@example.com', '+1-555-0100', 'vip',      '2026-12-09T01:00:00Z'),
-      ('C-2', 'bob@example.com',   '+1-555-0101', 'standard', '2026-12-09T00:30:00Z');
+      ('C-1', 'Alice@example.invalid', '+1-555-0100', 'standard', '2026-12-08T10:00:00Z'),
+      ('C-1', 'alice@example.invalid', '+1-555-0100', 'vip',      '2026-12-09T01:00:00Z'),
+      ('C-2', 'bob@example.invalid', '+1-555-0101', 'standard', '2026-12-09T00:30:00Z');
 
     INSERT INTO raw_orders VALUES
       ('ORD-100', '2026-12-09', 'C-1', 5000, NULL),   -- NULL discount_cents guard
@@ -50,7 +50,7 @@ describe("Customer Orders Daily Mart (Seam-Based Vertical Slice TDD)", () => {
       )
       .get();
     expect(c1?.segment).toBe("vip");
-    expect(c1?.customer_email_hash).toBe(hashEmailSalted("alice@example.com", SALT));
+    expect(c1?.customer_email_hash).toBe(hashEmailSalted("alice@example.invalid", SALT));
     expect(c1?.customer_email_hash).not.toContain("@");
 
     const cols = db.query<{ name: string }, []>("PRAGMA table_info(stg_customers_dedup)").all().map((c) => c.name);

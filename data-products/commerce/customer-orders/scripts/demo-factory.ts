@@ -20,10 +20,12 @@ import { approveGate, persistContext } from "../../../../src/factory/state-machi
 import { loadProject } from "../../../../src/loader.ts";
 import type { FactoryTimelineEntry, WorkerBrief, WorkerResult } from "../../../../src/factory/types.ts";
 import type { SddContext, SddTask } from "../../../../src/types.ts";
+import { demoSalt, inThisFolder, replaceFiles } from "./demo-common.ts";
 
 const PROJECT_ROOT = path.resolve(import.meta.dir, "..");
 const BASELINE_DIR = path.join(PROJECT_ROOT, ".demo-baseline");
 const BUN = process.execPath;
+demoSalt();
 
 function banner(title: string) {
   console.log(`\n======================================================================`);
@@ -47,7 +49,11 @@ function restoreBaselineFile(baselineName: string, targetRel: string) {
 }
 
 banner("1. Initialize Blank Slate & Enable Optional Factory Layer (stack.factory=all)");
-runScript(["scripts/init-blank.ts"]);
+replaceFiles("scripts/init-blank.ts");
+// `clean-demo.ts` knows by this title that the files are from a demo and can go
+const blank = loadProject(PROJECT_ROOT);
+blank.context.initiative.title = "Customer Orders Daily Mart (Factory Demo)";
+persistContext(PROJECT_ROOT, blank.context);
 const stackRes = setProjectStack({ rootDir: PROJECT_ROOT, factory: "all" });
 console.log(
   `Enabled Factory Layer -> compiled ${stackRes.totalFiles} files (includes sdd-factory, upstream implement-spec & swarm).`,
@@ -177,8 +183,8 @@ const demoDriverHandler = async (brief: WorkerBrief): Promise<WorkerResult> => {
   }
 
   if (brief.stage === "runtime_verify") {
-    runScript(["scripts/run-pipeline.ts"]);
-    runScript(["scripts/run-pipeline.ts"]);
+    runScript(["scripts/demo-pipeline.ts"]);
+    runScript(["scripts/demo-pipeline.ts"]);
     runScript(["scripts/reconcile-local.ts"]);
     return { ok: true, durationMs: ms(), summary: "Executed idempotent MERGE x2 + 6/6 live Stage 6 reconciliation PASS" };
   }
@@ -190,12 +196,15 @@ banner("2. Run Autonomous Factory Loop (Pausing & Resuming at Human Gates 2-6)")
 let guard = 0;
 while (guard < 10) {
   guard++;
-  const res = await runFactory({
-    rootDir: PROJECT_ROOT,
-    mockHandler: demoDriverHandler,
-    enforceStageGatekeepers: true,
-    verifyOutputFilesOnDisk: true,
-  });
+  const res = await inThisFolder(() =>
+    runFactory({
+      rootDir: PROJECT_ROOT,
+      mockHandler: demoDriverHandler,
+      vcsProvider: "disabled",
+      enforceStageGatekeepers: true,
+      verifyOutputFilesOnDisk: true,
+    }),
+  );
 
   for (const e of res.timeline) {
     allTimeline.push({ ...e, step: allTimeline.length + 1 });
