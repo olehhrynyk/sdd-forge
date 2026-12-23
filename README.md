@@ -163,6 +163,7 @@ bun run skills list       # Product-scoped skills & opt-in Skill Scout (`skills 
 bun run evolve list       # Self-Improvement & AI Arena (`evolve scout [--web | --offline] [--driver a,b --skeptic-driver c]`, `evolve inbox add|list|archive`, `evolve from-run`, `evolve apply IMP-XXX`, `evolve reject IMP-XXX`)
 bun run observe scan      # Check finished Claude Code sessions with three free rules: false "tests pass" claims, bypassed hooks (`observe show|label <id>`, `observe stats`)
 bun run reconcile         # Strongly typed JSON Schema validation (.sdd/*.yaml) + contract-driven ODCS live SQLite reconciliation (`--json`, `--db`, `--contract`)
+bun run reconcile compare # Compare a source with a target, down to the cell (SQLite). `reconcile sql` and `reconcile results` for Oracle and Snowflake
 bun run secrets:check     # gitleaks-first staged secret scanner (plus zero-dep fallback & Git pre-commit hook)
 bun src/cli.ts check --stage <inputs|explainer|interviewer|spec|planner|code|review|etl|ai> # Mechanical stage, inputs hygiene (PII/env-only/size), secret, ODPS/ODCS, SQL/DDL, ETL & AI gatekeeper
 bun src/cli.ts slice --task <T-01> # Emit task-scoped REQ-* spec slice for low-token implementation

@@ -1,0 +1,186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Data reconciliation mapping",
+  "description": "Which table of the source belongs to which table of the target, how they are compared, and which differences are approved. Written and approved before the comparison.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "source", "target", "groups"],
+  "properties": {
+    "version": { "enum": ["1.0.0"] },
+    "source": { "$ref": "#/$defs/Side" },
+    "target": { "$ref": "#/$defs/Side" },
+    "groups": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/Group" } },
+    "out_of_scope": {
+      "type": "array",
+      "description": "What is left out on purpose.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["object", "because"],
+        "properties": {
+          "object": { "$ref": "#/$defs/Name", "description": "A table or view of the source, or a column of a mapped table: ORDERS.NOTE." },
+          "because": { "$ref": "#/$defs/Text" },
+          "approved_by": { "$ref": "#/$defs/Text" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "Text": { "type": "string", "minLength": 1 },
+    "Name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "As in SQL: SALES.ORDERS, or \"Orders\" in double quotes when upper and lower case count."
+    },
+    "Side": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["engine"],
+      "properties": {
+        "engine": { "enum": ["sqlite", "oracle", "snowflake"] },
+        "path": { "$ref": "#/$defs/Text", "description": "Only for sqlite: the file, from the folder of the mapping." },
+        "database": { "$ref": "#/$defs/Name", "description": "Only for snowflake: put in front of names that have only a schema and a table." }
+      }
+    },
+    "Group": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "tables"],
+      "description": "Tables that belong together. They are read as of one moment and pass or fail as a whole.",
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+        "tables": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/Table" } },
+        "relations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["child", "parent"],
+            "description": "Every value of the child column exists in the parent column. Both are columns of the source, in tables of this group.",
+            "properties": { "child": { "$ref": "#/$defs/Name" }, "parent": { "$ref": "#/$defs/Name" } }
+          }
+        },
+        "figures": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "source_sql", "target_sql"],
+            "description": "A number people know, calculated on both sides. Each file has one query with a column PART (text) and a column RESULT (number).",
+            "properties": {
+              "name": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+              "source_sql": { "$ref": "#/$defs/Text" },
+              "target_sql": { "$ref": "#/$defs/Text" },
+              "tolerance": { "type": "number", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "Slices": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["by", "size"],
+      "properties": { "by": { "$ref": "#/$defs/Name" }, "size": { "enum": ["day", "month", "year"] } }
+    },
+    "Table": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to"],
+      "properties": {
+        "from": { "$ref": "#/$defs/Name" },
+        "to": { "$ref": "#/$defs/Name" },
+        "key": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Columns of the source that identify a row. Without them, a report can say that rows differ, but not where.",
+          "items": {
+            "anyOf": [
+              { "$ref": "#/$defs/Name" },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["column", "type"],
+                "properties": {
+                  "column": { "$ref": "#/$defs/Name" },
+                  "type": { "enum": ["text", "integer", "char", "date", "timestamp"], "description": "How both databases write the value for the checksum. char ignores spaces at the end." }
+                }
+              }
+            ]
+          }
+        },
+        "depth": { "enum": ["structure", "totals", "rows"], "description": "rows is the default. Less needs a reason in because." },
+        "because": { "$ref": "#/$defs/Text" },
+        "columns": {
+          "type": "object",
+          "minProperties": 1,
+          "description": "Only columns with another name in the target: {ORDER_DT: ORDER_DATE}.",
+          "additionalProperties": { "$ref": "#/$defs/Name" }
+        },
+        "only_rows": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["because"],
+          "anyOf": [{ "required": ["source"] }, { "required": ["target"] }],
+          "description": "SQL conditions for the rows that are compared, such as only the last five years.",
+          "properties": {
+            "source": { "$ref": "#/$defs/Text" },
+            "target": { "$ref": "#/$defs/Text" },
+            "because": { "$ref": "#/$defs/Text" },
+            "approved_by": { "$ref": "#/$defs/Text" }
+          }
+        },
+        "slices": { "$ref": "#/$defs/Slices", "description": "Counts and keys are compared for each slice, which shows where rows are missing." },
+        "totals": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["by"],
+            "properties": {
+              "by": { "$ref": "#/$defs/Name" },
+              "size": { "enum": ["day", "month", "year"], "description": "Only when by is a date." },
+              "sum": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/Name" } },
+              "tolerance": { "type": "number", "minimum": 0 }
+            }
+          }
+        },
+        "expected": {
+          "type": "array",
+          "description": "Differences that are meant to be there.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "column", "because"],
+            "oneOf": [{ "required": ["pairs"] }, { "required": ["change"] }],
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+              "column": { "$ref": "#/$defs/Name" },
+              "pairs": {
+                "type": "array",
+                "minItems": 1,
+                "description": "Each value of the source becomes this value in the target. A row where that did not happen is a difference.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["from", "to"],
+                  "properties": {
+                    "from": { "type": ["string", "number", "boolean", "null"] },
+                    "to": { "type": ["string", "number", "boolean", "null"] }
+                  }
+                }
+              },
+              "change": { "$ref": "#/$defs/Text", "description": "The kind of change as the report names it in brackets, such as moved+1h or rounded-2." },
+              "at_most": {
+                "anyOf": [{ "type": "integer", "minimum": 0 }, { "type": "string", "pattern": "^\\d+(?:\\.\\d+)?%$" }],
+                "description": "Rows, or percent of the rows: 60%. More than this opens the question again."
+              },
+              "because": { "$ref": "#/$defs/Text" },
+              "approved_by": { "$ref": "#/$defs/Text" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

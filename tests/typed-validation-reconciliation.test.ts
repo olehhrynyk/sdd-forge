@@ -6,7 +6,6 @@ import path from "node:path";
 import {
   parseOdcsContract,
   reconcileOdcsContractAgainstSqlite,
-  reconcileSourceToTarget,
   runProjectTypedReconciliation,
   validateRecordsAgainstOdcsTable,
 } from "../src/typed-reconciler.ts";
@@ -225,44 +224,7 @@ quality:
     expect(res.errors.some((e) => e.includes("Blocked non-readonly ODCS SQL quality query"))).toBe(true);
   });
 
-  test("4. Source-to-Target typed reconciliation verifies key parity & metric conservation and catches drift", () => {
-    const dir = makeTempDir("sdd-s2t-");
-    const dbPath = path.join(dir, "s2t.sqlite");
-    const db = new Database(dbPath);
-    db.exec(`
-      CREATE TABLE raw_tx (id TEXT PRIMARY KEY, gross INTEGER);
-      CREATE TABLE mart_tx (id TEXT PRIMARY KEY, gross INTEGER);
-      INSERT INTO raw_tx VALUES ('A', 100), ('B', 250);
-      INSERT INTO mart_tx VALUES ('A', 100), ('B', 250);
-    `);
-
-    const okRes = reconcileSourceToTarget(dbPath, {
-      sourceTable: "raw_tx",
-      targetTable: "mart_tx",
-      keyColumn: "id",
-      metricColumns: [{ sourceCol: "gross", targetCol: "gross", tolerance: 0 }],
-    });
-    expect(okRes.ok).toBe(true);
-    expect(okRes.missingInTarget).toBe(0);
-    expect(okRes.metricDiffs[0].delta).toBe(0);
-
-    // Introduce missing key + metric drift
-    db.exec(`DELETE FROM mart_tx WHERE id = 'B'; UPDATE mart_tx SET gross = 90 WHERE id = 'A';`);
-    db.close();
-
-    const failRes = reconcileSourceToTarget(dbPath, {
-      sourceTable: "raw_tx",
-      targetTable: "mart_tx",
-      keyColumn: "id",
-      metricColumns: [{ sourceCol: "gross", targetCol: "gross", tolerance: 0 }],
-    });
-    expect(failRes.ok).toBe(false);
-    expect(failRes.missingInTarget).toBe(1);
-    expect(failRes.metricDiffs[0].ok).toBe(false);
-    expect(failRes.metricDiffs[0].delta).toBe(260);
-  });
-
-  test("5. In-memory record validator enforces logicalTypeOptions (enum, range, pattern) and idempotency digest", () => {
+  test("4. In-memory record validator enforces logicalTypeOptions (enum, range, pattern) and idempotency digest", () => {
     const contract = parseOdcsContract(
       path.resolve("data-products/weather/lviv-weather-forecast/contracts/odcs/lviv-weather-forecast.odcs.yaml"),
     );

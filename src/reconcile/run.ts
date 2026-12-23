@@ -1,0 +1,348 @@
+/** Compares the groups of a mapping and judges what came out: with two SQLite files, or with the results of our queries. */
+import { explainChange } from "./changes.ts";
+import { checksOf, compareCheck, NO_VALUE, sideOf, type Check, type Measured, type PartDifference } from "./checks.ts";
+import { targetColumn, usedColumns, type Group, type Mapping, type TableMapping } from "./mapping.ts";
+import { nameKey } from "./names.ts";
+import { count, worst, type CheckLine, type Details, type Difference, type ExpectedReport, type Report, type State, type TableReport } from "./report.ts";
+import { compareRows, MAX_SAMPLES, type RowResult, type Sample } from "./rows.ts";
+import { SqliteFile, type SqliteColumn } from "./sqlite.ts";
+
+export interface Outcome {
+  report: Report;
+  details: Details;
+}
+
+export interface RunOptions {
+  /** As shown in the report. */
+  mappingFile: string;
+  cutOff?: string;
+  now?: Date;
+}
+
+const VALIDATOR = "Snowflake's validator compares this. Reading its result is not built yet.";
+
+/** Collects what a run finds, and turns it into the report. */
+class Findings {
+  readonly differences: Difference[] = [];
+  readonly samples: Record<string, Sample[]> = {};
+  readonly notCompared: Report["notCompared"] = [];
+  readonly expected: ExpectedReport[] = [];
+  readonly notes: string[] = [];
+  private readonly groups: Report["groups"] = [];
+
+  constructor(private readonly mapping: Mapping) {}
+
+  difference(d: Omit<Difference, "id">, samples: Sample[] = []): void {
+    const id = `D${this.differences.length + 1}`;
+    this.differences.push({ id, ...d });
+    if (samples.length > 0) this.samples[id] = samples;
+  }
+
+  addGroup(group: Group, lines: Map<TableMapping, CheckLine[]>, checks: CheckLine[]): void {
+    const tables = group.tables.map((t): TableReport => {
+      const own = lines.get(t) ?? [];
+      for (const s of t.skipped) if (!s.approvedBy) own.push({ check: `column ${s.column}`, state: "not-compared", detail: "It is out of scope, but nobody approved that." });
+      for (const line of own) if (line.state === "not-compared") this.notCompared.push({ object: `${t.label}, ${line.check}`, because: line.detail });
+      return { table: t.label, to: t.toLabel, depth: t.depth, state: worst(own.map((l) => l.state)), checks: own };
+    });
+    for (const line of checks) if (line.state === "not-compared") this.notCompared.push({ object: line.check, because: line.detail });
+    this.groups.push({ name: group.name, state: worst([...tables, ...checks].map((x) => x.state)), tables, checks });
+  }
+
+  finish(options: RunOptions): Outcome {
+    const { mapping } = this;
+    const outOfScope: Report["outOfScope"] = [];
+    const leaveOut = (object: string, because: string, approvedBy?: string) => {
+      if (approvedBy) outOfScope.push({ object, because, approvedBy });
+    };
+    for (const o of mapping.outOfScope) {
+      leaveOut(o.label, o.because, o.approvedBy);
+      if (!o.approvedBy) this.notCompared.push({ object: o.label, because: "It is out of scope, but nobody approved that." });
+    }
+    for (const t of mapping.groups.flatMap((g) => g.tables)) for (const s of t.skipped) leaveOut(`${t.label}.${s.column}`, s.because, s.approvedBy);
+    if (!options.cutOff) this.notes.push("No cut-off was named. When data was written while it was compared or loaded, differences can come from that.");
+    const state = worst([...this.groups.map((g) => g.state), ...(this.differences.length > 0 ? (["different"] as const) : []), ...(this.notCompared.length > 0 ? (["not-compared"] as const) : [])]);
+    return {
+      report: {
+        state,
+        mapping: { file: options.mappingFile, sha: mapping.sha },
+        comparedAt: (options.now ?? new Date()).toISOString(),
+        ...(options.cutOff ? { cutOff: options.cutOff } : {}),
+        groups: this.groups,
+        differences: this.differences,
+        notCompared: this.notCompared,
+        outOfScope,
+        expected: this.expected,
+        notes: this.notes,
+      },
+      details: {
+        about: `Values of the data, at most ${MAX_SAMPLES} for each difference. Do not commit this file or pass it on, and let no agent read it unless its owner agrees.`,
+        mapping: mapping.sha,
+        differences: this.samples,
+      },
+    };
+  }
+}
+
+/** Slices are dates, so they can be named. Other groups are values of the data. */
+function namePlaces(parts: string[], total: number, areDates: boolean): string {
+  if (total === 1 && parts[0] === "") return "";
+  const shown = areDates ? `: ${parts.slice(0, 5).join(", ")}${parts.length > 5 ? ", ..." : ""}` : "";
+  return `in ${parts.length} of ${total} ${areDates ? "slices" : "groups"}${shown}`;
+}
+
+const sentence = (text: string): string => `${text[0]!.toUpperCase()}${text.slice(1)}.`;
+
+const samplesOf = (differences: PartDifference[]): Sample[] => differences.slice(0, MAX_SAMPLES).map((d) => ({ key: [d.part, ...(d.measure ? [d.measure] : [])], source: d.source ?? null, target: d.target ?? null }));
+
+/** Judges the counts, totals, relationships and figures. Returns the lines for the group itself. */
+function judgeChecks(group: Group, checks: Check[], source: Measured, target: Measured, mapping: Mapping, findings: Findings, lines: Map<TableMapping, CheckLine[]>, failed: Map<string, string>): CheckLine[] {
+  const own: CheckLine[] = [];
+  for (const check of checks) {
+    const table = "table" in check ? check.table : undefined;
+    const add = (line: CheckLine) => (table ? lines.get(table)!.push(line) : own.push(line));
+    const title =
+      check.kind === "counts" ? (check.table.key.length > 0 ? "rows and keys counted" : "rows counted") : check.kind === "left-out" ? "rows left out" : check.kind === "totals" ? `totals by ${check.total.by}` : check.kind === "relation" ? `relation ${check.relation.label}` : `figure ${check.figure.name}`;
+    const result = compareCheck(check, source, target, mapping.source.engine);
+    if (!result) {
+      add({ check: title, state: "not-compared", detail: failed.get(check.id) ?? "There is no result for it." });
+      continue;
+    }
+    const { parts, differences } = result;
+    if (check.kind === "left-out") {
+      const all = Number(source.get(check.id)?.get("")?.rows ?? 0);
+      const counts = source.get(checks.find((c) => c.kind === "counts" && c.table === check.table)!.id);
+      const compared = [...(counts?.values() ?? [])].reduce((n, p) => n + Number(p.rows), 0);
+      const { because, approvedBy } = check.table.onlyRows!;
+      add({ check: title, state: approvedBy ? "matched" : "not-compared", detail: `${count(all - compared, "row")} of ${all.toLocaleString("en-US")} in the source: ${because} (${approvedBy ?? "nobody approved that"})` });
+      continue;
+    }
+    if (check.kind === "relation") {
+      const [before, after] = [source, target].map((m) => Number(m.get(check.id)?.get("")?.broken ?? 0)) as [number, number];
+      if (after > before) findings.difference({ group: group.name, object: check.relation.label, kind: "relation", what: `${count(after - before, "row")} lost the row they belong to`, rows: after - before });
+      add({ check: title, state: after > before ? "different" : "matched", detail: before === 0 && after === 0 ? "Every row has the row it belongs to." : `Rows without the row they belong to: ${before.toLocaleString("en-US")} in the source, ${after.toLocaleString("en-US")} in the target.` });
+      continue;
+    }
+    if (differences.length === 0) {
+      add({ check: title, state: "matched", detail: parts <= 1 ? "The same on both sides." : `The same in all ${parts} parts.` });
+      continue;
+    }
+    if (check.kind === "counts") {
+      const areRows = (d: PartDifference) => d.measure === undefined || d.measure === "rows";
+      const places = (some: PartDifference[]) => namePlaces([...new Set(some.map((d) => d.part))], parts, true);
+      const inRows = differences.filter(areRows);
+      const onlyKeys = differences.filter((d) => !inRows.some((r) => r.part === d.part));
+      const texts = [
+        ...(inRows.length > 0 ? [{ kind: "row-count", what: `another number of rows ${places(inRows)}`.trim(), some: inRows }] : []),
+        ...(onlyKeys.length > 0 ? [{ kind: "keys", what: `the same number of rows, but other keys ${places(onlyKeys)}`.trim(), some: onlyKeys }] : []),
+      ];
+      add({ check: title, state: "different", detail: sentence(texts.map((t) => t.what).join(", and ")) });
+      // When the rows were compared, they are already there one by one.
+      if (!lines.get(check.table)!.some((l) => l.check === ROWS && l.state !== "not-compared")) for (const { kind, what, some } of texts) findings.difference({ group: group.name, object: check.table.label, kind, what }, samplesOf(some));
+      continue;
+    }
+    const places = [...new Set(differences.map((d) => d.part))];
+    const what = check.kind === "figure" ? `the figure differs in ${places.length} of ${parts} parts` : `other totals ${namePlaces(places, parts, check.total.size !== undefined)}`;
+    findings.difference(
+      { group: group.name, object: check.kind === "figure" ? check.figure.name : check.table.label, ...(check.kind === "totals" ? { column: check.total.by } : {}), kind: check.kind === "figure" ? "figure" : "group-total", what },
+      samplesOf(differences),
+    );
+    add({ check: title, state: "different", detail: sentence(what) });
+  }
+  return own;
+}
+
+const ROWS = "rows";
+
+/** Undefined when SQLite would take the type for anything. */
+function familyOf({ type }: SqliteColumn): string | undefined {
+  const t = type.toUpperCase();
+  if (/INT|REAL|FLOA|DOUB|NUM|DEC|BOOL/.test(t)) return "number";
+  if (/CHAR|CLOB|TEXT/.test(t)) return "text";
+  return /BLOB|BINARY/.test(t) ? "bytes" : undefined;
+}
+
+interface OpenTable {
+  /** The names as they are in the files. */
+  columns: Array<{ source: string; target: string }>;
+}
+
+export function compareSqlite(mapping: Mapping, options: RunOptions): Outcome {
+  const findings = new Findings(mapping);
+  const engine = mapping.source.engine;
+  const same = (a: string, b: string) => nameKey([a], engine) === nameKey([b], engine);
+  const source = new SqliteFile(mapping.source.path!, "source", mapping);
+  let target: SqliteFile;
+  try {
+    target = new SqliteFile(mapping.target.path!, "target", mapping);
+  } catch (err) {
+    source.close();
+    throw err;
+  }
+
+  /** Compares the structure. Undefined when nothing more can be compared. */
+  const openTable = (group: Group, table: TableMapping, add: (line: CheckLine) => void): OpenTable | undefined => {
+    const [from, to] = [source.columns(table.from), target.columns(table.to)];
+    if (!from) {
+      add({ check: "structure", state: "not-compared", detail: `The source has no ${table.label}. The mapping is wrong, or the file is.` });
+      return undefined;
+    }
+    if (!to) {
+      findings.difference({ group: group.name, object: table.label, kind: "table-missing", what: `the target has no ${table.toLabel}` });
+      add({ check: "structure", state: "different", detail: `The target has no ${table.toLabel}.` });
+      return undefined;
+    }
+    const needed = usedColumns(table);
+    // SQLite reads an unknown name in quotes as a text, so a typo has to be found before any query.
+    const unknown = [...new Set([...needed, ...table.renamed.map((r) => r.from), ...table.skipped.map((s) => s.column)])].filter((c) => !from.some((f) => same(f.name, c)));
+    if (unknown.length > 0) {
+      add({ check: "structure", state: "not-compared", detail: `The mapping names columns that ${table.label} does not have: ${unknown.join(", ")}.` });
+      return undefined;
+    }
+    const columns: OpenTable["columns"] = [];
+    const problems: string[] = [];
+    for (const column of from) {
+      if (table.skipped.some((s) => same(s.column, column.name))) continue;
+      const wanted = targetColumn(table, column.name, engine);
+      const other = to.find((c) => same(c.name, wanted));
+      if (!other) {
+        problems.push(`${column.name} is missing`);
+        findings.difference({ group: group.name, object: table.label, column: column.name, kind: "column-missing", what: `the target has no column ${wanted}` });
+        continue;
+      }
+      columns.push({ source: column.name, target: other.name });
+      const [a, b] = [familyOf(column), familyOf(other)];
+      if (a && b && a !== b) {
+        problems.push(`${column.name} has another type`);
+        findings.difference({ group: group.name, object: table.label, column: column.name, kind: "column-type", what: `${column.type} became ${other.type}` });
+      }
+    }
+    const extra = to.filter((c) => !columns.some((x) => x.target === c.name)).map((c) => c.name);
+    if (extra.length > 0) findings.notes.push(`${table.toLabel} has columns that do not come from the source: ${extra.join(", ")}.`);
+    add({ check: "structure", state: problems.length > 0 ? "different" : "matched", detail: problems.length > 0 ? `${problems.join(", ")}.` : `${count(columns.length, "column")} compared.` });
+    const lost = needed.filter((c) => !columns.some((x) => same(x.source, c)));
+    if (lost.length > 0 && table.depth !== "structure") {
+      add({ check: table.depth === "rows" ? ROWS : "totals", state: "not-compared", detail: `This needs columns that the target does not have: ${[...new Set(lost)].join(", ")}.` });
+      return undefined;
+    }
+    return { columns };
+  };
+
+  const compareAllRows = (group: Group, table: TableMapping, { columns }: OpenTable): CheckLine => {
+    const at = (name: string) => columns.findIndex((c) => same(c.source, name));
+    const result = compareRows(
+      () => source.rows(sideOf(table, "source", mapping), columns.map((c) => c.source)),
+      () => target.rows(sideOf(table, "target", mapping), columns.map((c) => c.target)),
+      { columns: columns.map((c) => c.source), key: table.key.map((k) => at(k.column)), expected: table.expected.map((expected) => ({ at: at(expected.column), expected })) },
+    );
+    const before = findings.differences.length;
+    reportRows(group, table, result, findings);
+    const compared = `${count(result.source, "row")} in the source, ${result.target.toLocaleString("en-US")} in the target`;
+    return { check: ROWS, state: findings.differences.length > before ? "different" : "matched", detail: `${compared}${table.key.length === 0 ? ", compared without a key" : ""}.` };
+  };
+
+  const compareTotals = (group: Group, table: TableMapping, { columns }: OpenTable): CheckLine => {
+    const before = source.columnTotals(sideOf(table, "source", mapping), columns.map((c) => c.source));
+    const after = target.columnTotals(sideOf(table, "target", mapping), columns.map((c) => c.target));
+    let different = 0;
+    for (const [i, { source: column }] of columns.entries()) {
+      const measures = Object.keys(before[i]!).filter((m) => before[i]![m] !== after[i]![m]);
+      if (measures.length === 0) continue;
+      different++;
+      findings.difference(
+        { group: group.name, object: table.label, column, kind: "column-total", what: `another ${measures.join(", another ")}` },
+        measures.map((m) => ({ key: [m], source: before[i]![m], target: after[i]![m] })),
+      );
+    }
+    return { check: "totals of the columns", state: different > 0 ? "different" : "matched", detail: different > 0 ? `${count(different, "column")} of ${columns.length} differ.` : `The same in ${count(columns.length, "column")}. Values that were exchanged between rows would not show.` };
+  };
+
+  try {
+    for (const group of mapping.groups) {
+      const lines = new Map<TableMapping, CheckLine[]>(group.tables.map((t) => [t, []]));
+      const usable = new Set<TableMapping>();
+      for (const table of group.tables) {
+        const add = (line: CheckLine) => lines.get(table)!.push(line);
+        const open = openTable(group, table, add);
+        if (!open) continue;
+        usable.add(table);
+        if (table.depth === "structure") continue;
+        try {
+          add(table.depth === "rows" ? compareAllRows(group, table, open) : compareTotals(group, table, open));
+        } catch (err) {
+          add({ check: table.depth === "rows" ? ROWS : "totals of the columns", state: "not-compared", detail: `SQLite refused it: ${(err as Error).message}` });
+        }
+      }
+      const checks = checksOf(group).filter((c) => c.kind === "relation" || c.kind === "figure" || (usable.has(c.table) && c.table.depth !== "structure"));
+      const failed = new Map<string, string>();
+      const measure = (file: SqliteFile, which: string): Measured => {
+        const measured: Measured = new Map();
+        for (const check of checks) {
+          const closed = check.kind === "relation" ? [check.relation.child.table, check.relation.parent.table].find((t) => !usable.has(t)) : undefined;
+          if (closed) {
+            failed.set(check.id, `${closed.label} could not be opened on both sides.`);
+            continue;
+          }
+          try {
+            if (check.kind === "relation") {
+              for (const { table, column } of [check.relation.child, check.relation.parent]) {
+                const name = sideOf(table, which as "source" | "target", mapping);
+                if (!file.columns(name.name)?.some((c) => same(c.name, name.column(column)))) throw new Error(`there is no column ${name.column(column)}`);
+              }
+            }
+            measured.set(check.id, file.measure(check));
+          } catch (err) {
+            failed.set(check.id, `The query failed in the ${which}: ${(err as Error).message}`);
+          }
+        }
+        return measured;
+      };
+      findings.addGroup(group, lines, judgeChecks(group, checks, measure(source, "source"), measure(target, "target"), mapping, findings, lines, failed));
+    }
+
+    const known = new Set([...mapping.groups.flatMap((g) => g.tables.map((t) => t.from)), ...mapping.outOfScope.map((o) => o.name)].map((n) => nameKey(n.slice(-1), engine)));
+    // Before and after a change, both can be in one file.
+    if (source.realPath === target.realPath) for (const t of mapping.groups.flatMap((g) => g.tables)) known.add(nameKey(t.to.slice(-1), engine));
+    const objects = source.objects();
+    for (const name of objects) if (!known.has(nameKey([name], engine))) findings.notCompared.push({ object: name, because: "The mapping does not mention it." });
+    for (const o of mapping.outOfScope) if (!objects.some((name) => nameKey([name], engine) === nameKey(o.name.slice(-1), engine))) findings.notes.push(`${o.label} is out of scope, but the source does not have it.`);
+    return findings.finish(options);
+  } finally {
+    source.close();
+    target.close();
+  }
+}
+
+function reportRows(group: Group, table: TableMapping, result: RowResult, findings: Findings): void {
+  const add = (kind: string, rows: number, what: string, samples: Sample[], column?: string) => {
+    if (rows > 0) findings.difference({ group: group.name, object: table.label, ...(column ? { column } : {}), kind, what, rows }, samples);
+  };
+  const noKey = table.key.length === 0 ? ", or changed. Without a key, nobody can tell" : "";
+  add("rows-missing", result.missing.rows, `${count(result.missing.rows, "row")} missing in the target${noKey}`, result.missing.samples);
+  add("rows-extra", result.extra.rows, `${count(result.extra.rows, "row")} only in the target${noKey}`, result.extra.samples);
+  add("key-twice-in-source", result.twiceInSource.rows, `${count(result.twiceInSource.rows, "key")} with more than one row in the source. The key of the mapping is not unique`, result.twiceInSource.samples);
+  add("key-twice-in-target", result.twiceInTarget.rows, `${count(result.twiceInTarget.rows, "key")} with more than one row in the target`, result.twiceInTarget.samples);
+  for (const { column, kind, rows, samples } of result.changed) add(kind, rows, `${count(rows, "row")}: ${explainChange(kind)}`, samples, column);
+
+  for (const e of table.expected) {
+    const rows = result.expected.get(e.id) ?? 0;
+    findings.expected.push({ table: table.label, id: e.id, rows, of: result.source, atMost: e.atMostText, because: e.because, approvedBy: e.approvedBy });
+    if (rows === 0) findings.notes.push(`${table.label}: the expected difference '${e.id}' did not occur. The mapping is wrong, or the source has no such value any more.`);
+    else if (!e.approvedBy) add("not-approved", rows, `${count(rows, "row")} changed as in '${e.id}', and nobody approved that`, [], e.column);
+    else if (e.atMost && rows > ("rows" in e.atMost ? e.atMost.rows : e.atMost.share * result.source)) add("more-than-approved", rows, `${count(rows, "row")} changed as in '${e.id}', and at most ${e.atMostText} were approved`, [], e.column);
+  }
+}
+
+/** With what the queries of `sql.ts` returned. Rows and structure stay open until the result of the validator can be read. */
+export function compareResults(mapping: Mapping, results: Map<string, { source: Measured; target: Measured }>, options: RunOptions): Outcome {
+  const findings = new Findings(mapping);
+  for (const group of mapping.groups) {
+    const lines = new Map<TableMapping, CheckLine[]>(
+      group.tables.map((t) => [t, [{ check: "structure", state: "not-compared", detail: VALIDATOR }, ...(t.depth === "structure" ? [] : [{ check: t.depth === "rows" ? ROWS : "totals of the columns", state: "not-compared" as const, detail: VALIDATOR }])]]),
+    );
+    const { source, target } = results.get(group.name)!;
+    findings.addGroup(group, lines, judgeChecks(group, checksOf(group), source, target, mapping, findings, lines, new Map()));
+  }
+  findings.notCompared.push({ object: "All other objects of the source", because: "Nobody has listed them. The list of all objects is not built yet." });
+  return findings.finish(options);
+}

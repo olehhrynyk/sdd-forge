@@ -80,29 +80,6 @@ export interface QualityCheckResult {
   detail?: string;
 }
 
-export interface SourceToTargetMetricDiff {
-  sourceCol: string;
-  targetCol: string;
-  sourceSum: number;
-  targetSum: number;
-  delta: number;
-  tolerance: number;
-  ok: boolean;
-}
-
-export interface SourceToTargetReconciliationResult {
-  ok: boolean;
-  sourceTable: string;
-  targetTable: string;
-  keyColumn: string;
-  sourceRows: number;
-  targetRows: number;
-  missingInTarget: number;
-  extraInTarget: number;
-  metricDiffs: SourceToTargetMetricDiff[];
-  errors: string[];
-}
-
 export interface TypedContractReconciliationReport {
   ok: boolean;
   contractId: string;
@@ -449,96 +426,6 @@ export function validateRecordsAgainstOdcsTable(
     warnings,
     numericProfiles,
   };
-}
-
-/**
- * Strongly-typed Source-to-Target SQLite reconciliation (row counts, key parity, and metric conservation).
- */
-export function reconcileSourceToTarget(
-  dbPath: string,
-  spec: {
-    sourceTable: string;
-    targetTable: string;
-    keyColumn: string;
-    metricColumns?: Array<{ sourceCol: string; targetCol?: string; tolerance?: number }>;
-  },
-): SourceToTargetReconciliationResult {
-  const db = new Database(dbPath, { readonly: true });
-  try {
-    const src = quoteIdent(spec.sourceTable);
-    const tgt = quoteIdent(spec.targetTable);
-    const key = quoteIdent(spec.keyColumn);
-
-    const sourceRows = Number((db.query(`SELECT COUNT(*) AS c FROM ${src}`).get() as { c: number }).c);
-    const targetRows = Number((db.query(`SELECT COUNT(*) AS c FROM ${tgt}`).get() as { c: number }).c);
-
-    const missingInTarget = Number(
-      (
-        db
-          .query(`SELECT COUNT(*) AS c FROM ${src} s LEFT JOIN ${tgt} t ON s.${key} = t.${key} WHERE t.${key} IS NULL`)
-          .get() as { c: number }
-      ).c,
-    );
-    const extraInTarget = Number(
-      (
-        db
-          .query(`SELECT COUNT(*) AS c FROM ${tgt} t LEFT JOIN ${src} s ON t.${key} = s.${key} WHERE s.${key} IS NULL`)
-          .get() as { c: number }
-      ).c,
-    );
-
-    const errors: string[] = [];
-    if (sourceRows !== targetRows) {
-      errors.push(`Row count mismatch: ${spec.sourceTable}=${sourceRows} vs ${spec.targetTable}=${targetRows}`);
-    }
-    if (missingInTarget > 0) {
-      errors.push(`${missingInTarget} key(s) in '${spec.sourceTable}.${spec.keyColumn}' missing from '${spec.targetTable}'`);
-    }
-    if (extraInTarget > 0) {
-      errors.push(`${extraInTarget} extra key(s) in '${spec.targetTable}.${spec.keyColumn}' not present in '${spec.sourceTable}'`);
-    }
-
-    const metricDiffs: SourceToTargetMetricDiff[] = [];
-    for (const mc of spec.metricColumns ?? []) {
-      const sCol = quoteIdent(mc.sourceCol);
-      const tColName = mc.targetCol ?? mc.sourceCol;
-      const tCol = quoteIdent(tColName);
-      const tol = mc.tolerance ?? 0;
-      const sourceSum = Number((db.query(`SELECT COALESCE(SUM(${sCol}), 0) AS s FROM ${src}`).get() as { s: number }).s);
-      const targetSum = Number((db.query(`SELECT COALESCE(SUM(${tCol}), 0) AS s FROM ${tgt}`).get() as { s: number }).s);
-      const delta = Math.round(Math.abs(targetSum - sourceSum) * 1e6) / 1e6;
-      const ok = delta <= tol;
-      metricDiffs.push({
-        sourceCol: mc.sourceCol,
-        targetCol: tColName,
-        sourceSum,
-        targetSum,
-        delta,
-        tolerance: tol,
-        ok,
-      });
-      if (!ok) {
-        errors.push(
-          `Metric conservation failed for '${mc.sourceCol}'->'${tColName}': source=${sourceSum}, target=${targetSum}, delta=${delta} > tolerance=${tol}`,
-        );
-      }
-    }
-
-    return {
-      ok: errors.length === 0,
-      sourceTable: spec.sourceTable,
-      targetTable: spec.targetTable,
-      keyColumn: spec.keyColumn,
-      sourceRows,
-      targetRows,
-      missingInTarget,
-      extraInTarget,
-      metricDiffs,
-      errors,
-    };
-  } finally {
-    db.close();
-  }
 }
 
 type Row = Record<string, unknown>;
