@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { PlanLimit, TokenUsage, UsageBasis } from "../factory/types.ts";
 import type { LoadedProject } from "../types.ts";
 
@@ -72,17 +73,30 @@ const UNKNOWN_MODEL_PRICE = price(3, 15, 0.3);
 
 const ZERO_COST_MODELS = new Set(["mock", "deterministic", "human", "dry-run", "offline", ""]);
 
-let projectPricing: Record<string, ModelPricing> = {};
+/** Prices of one project, by model name in lower case. They win over the list above. */
+export type ProjectPricing = Readonly<Record<string, ModelPricing>>;
 
-/** Applies `model_policy.pricing` to every cost computed in this process from here on. */
-export function applyProjectPricing(project: LoadedProject): void {
-  projectPricing = Object.fromEntries(
+/** Runs of several products can share a process. Each keeps its own prices, also across an `await`. */
+const pricingOfThisRun = new AsyncLocalStorage<ProjectPricing>();
+/** For code that no run started, such as a callback registered before it. */
+let latestPricing: ProjectPricing = {};
+
+export function pricingOf(project: LoadedProject): ProjectPricing {
+  return Object.fromEntries(
     Object.entries(project.config.model_policy?.pricing ?? {}).map(([model, p]) => [
       model.trim().toLowerCase(),
       price(p.input, p.output, p.cache_read ?? p.input),
     ]),
   );
 }
+
+/** Applies `model_policy.pricing` to every cost that the caller, and what it starts, computes from here on. */
+export function applyProjectPricing(project: LoadedProject): void {
+  latestPricing = pricingOf(project);
+  pricingOfThisRun.enterWith(latestPricing);
+}
+
+const currentPricing = (): ProjectPricing => pricingOfThisRun.getStore() ?? latestPricing;
 
 /** `us.anthropic.claude-opus-5-5-v1:0`, `anthropic/claude-opus-5-5`, `claude-opus-5-5-20261001[1m]` -> `claude-opus-5-5` */
 function bareModelName(model: string): string {
@@ -96,7 +110,7 @@ function bareModelName(model: string): string {
 }
 
 /** `known: false` means the numbers are a guess from the same model family. */
-export function lookupModelPricing(model: string): { pricing: ModelPricing; known: boolean } {
+export function lookupModelPricing(model: string, projectPricing: ProjectPricing = currentPricing()): { pricing: ModelPricing; known: boolean } {
   const name = model.trim().toLowerCase();
   const bare = bareModelName(name);
   const own = projectPricing[name] ?? projectPricing[bare];
@@ -108,7 +122,7 @@ export function lookupModelPricing(model: string): { pricing: ModelPricing; know
   return { pricing: family ? MODEL_PRICING_PER_1M[family[1]] : UNKNOWN_MODEL_PRICE, known: false };
 }
 
-export const getModelPricing = (model: string): ModelPricing => lookupModelPricing(model).pricing;
+export const getModelPricing = (model: string, projectPricing?: ProjectPricing): ModelPricing => lookupModelPricing(model, projectPricing).pricing;
 
 /** Storing text in Claude's cache costs 1.25 times the input price, or twice when it is kept for an hour. */
 const CLAUDE_CACHE_WRITE = { minutes: 1.25, hour: 2 };
@@ -124,11 +138,12 @@ export function calculateCostUsd(
     cacheWriteHourTokens?: number;
     costUsd?: number;
   },
+  projectPricing?: ProjectPricing,
 ): number {
   if (typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd)) {
     return Math.round(usage.costUsd * 1_000_000) / 1_000_000;
   }
-  const p = getModelPricing(model);
+  const p = getModelPricing(model, projectPricing);
   const writes = usage.cacheWriteTokens ?? 0;
   const forAnHour = Math.min(writes, usage.cacheWriteHourTokens ?? 0);
   const factor = isClaudeModel(model) ? CLAUDE_CACHE_WRITE : { minutes: 1, hour: 1 };

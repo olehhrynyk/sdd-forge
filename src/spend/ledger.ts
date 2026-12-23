@@ -40,6 +40,10 @@ export interface SpendRow {
   basis: UsageBasis;
   /** `error`: no verdict on the work, for example a time limit or a missing tool. */
   outcome: "pass" | "fail" | "error";
+  /** The guarded call this attempt belongs to. Retries after a rate limit share it. */
+  effectId?: string;
+  /** One start of the tool. Each of them costs money. */
+  attemptId?: string;
   /** Starting history only: a test had put a mistake into the work on purpose, so the verdict says nothing about real work. */
   planted?: boolean;
 }
