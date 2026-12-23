@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "types": ["bun"]
   },
-  "include": ["src/**/*.ts", "scripts/**/*.ts", "skills/**/*.ts", "tests/**/*.ts", "evals/**/*.ts", "e2e/**/*.ts"]
+  "include": ["src/**/*.ts", "scripts/**/*.ts", "skills/**/*.ts", "tests/**/*.ts", "evals/**/*.ts", "e2e/**/*.ts", "data-products/**/*.ts"]
 }

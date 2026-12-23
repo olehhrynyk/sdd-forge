@@ -23,7 +23,7 @@ function run(args: string[]) {
 }
 
 // 1. Clean generated artifacts first
-run(["scripts/clean-demo.ts"]);
+run(["scripts/clean-demo.ts", ...process.argv.slice(2)]);
 
 // 2. Wipe ALL pre-written specs, ADRs, ODPS/ODCS contracts, pipeline code, and tests
 const TO_WIPE = [

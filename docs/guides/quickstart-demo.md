@@ -9,6 +9,9 @@ bun --version && bun run setup:check
 # 2. Point the active workspace to the local SQLite demo Data Product
 bun run project use data-products/commerce/customer-orders
 bun run project
+
+# 3. The demos hash emails with this. There is no fallback, and any value will do
+export CUSTOMER_EMAIL_SALT=only-for-the-demo
 ```
 
 Every command below runs directly from the **repository root** (`sdd-forge`), targeting the active data product in `.sdd/workspace.yaml`.
@@ -25,6 +28,20 @@ Every command below runs directly from the **repository root** (`sdd-forge`), ta
 | **Live Dashboard & Run Replay** | `bun run ui` | `bun run ui` *(or `-- --export replay.html`)* |
 | **Live Agent (Claude / Codex)** | `bun run demo:blank` + slash stages (`/sdd-*`) | `bun run demo:blank` + `bun run stack -- --factory headless\|in-session` |
 | **Reset to Clean `v0.1.0`** | `bun run demo:clean` | `bun run demo:clean` |
+
+### The Demos Replace the Product in Your Folder
+
+`customer-orders` is committed as a real agent run left it. The demos bring their own, smaller version (`v0.1.0`) and put it in the same place, so git shows many changes afterwards. They commit nothing.
+
+- **Your own work is safe:** when files that are not committed would be lost, the demo changes nothing and names them. `--force` does it anyway, for example `bun run demo:fresh --force`.
+- **Back to the committed product:**
+
+  ```bash
+  git restore data-products/commerce/customer-orders
+  git clean -fd data-products/commerce/customer-orders
+  ```
+
+- **`bun run check:all` is for the committed product.** To check what a demo built, use `bun run --cwd data-products/commerce/customer-orders check:all`.
 
 ---
 
@@ -63,8 +80,8 @@ bun run demo:change
 # 3. (Optional) Generate the opt-in Execution DAG (agents, tasks, skills, gates)
 bun run report -- --dag
 
-# 4. Run full framework + data product verification
-bun run check:all
+# 4. Check what the demo built
+bun run --cwd data-products/commerce/customer-orders check:all
 ```
 
 **Inspect generated outputs:**
@@ -106,8 +123,8 @@ bun run demo:factory:changes
 bun run report -- --dag
 bun run ui -- --export /tmp/factory-replay.html   # or `bun run ui` for live 127.0.0.1 SSE dashboard
 
-# 4. Verify everything passes
-bun run check:all
+# 4. Check what the demo built
+bun run --cwd data-products/commerce/customer-orders check:all
 ```
 
 ### 2B. Live LLM Headless Factory (Claude CLI / Codex CLI / Antigravity CLI) — Full Step-by-Step

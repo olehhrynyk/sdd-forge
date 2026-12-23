@@ -19,10 +19,12 @@
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
+import { demoSalt, replaceFiles } from "./demo-common.ts";
 
 const PROJECT_ROOT = path.resolve(import.meta.dir, "..");
 const CLI = path.resolve(PROJECT_ROOT, "../../../src/cli.ts");
 const BUN = process.execPath;
+demoSalt();
 
 function banner(title: string) {
   console.log(`\n======================================================================`);
@@ -54,12 +56,12 @@ function run(cmd: string[], options?: { expectFail?: boolean; stdin?: string }) 
 
 // --- ACT 0: Ensure clean v0.1.0 baseline directly in data-products/commerce/customer-orders/ ---
 banner("ACT 0 — Ensure Clean v0.1.0 Baseline in data-products/commerce/customer-orders/");
-run([BUN, "scripts/clean-demo.ts"]);
+replaceFiles("scripts/clean-demo.ts");
 run([BUN, "scripts/seed-db.ts"]);
 run([BUN, "scripts/scan-local.ts"]);
 run([BUN, "scripts/explain-local.ts"]);
 run([BUN, CLI, "compile", "--root", "."]);
-run([BUN, "scripts/run-pipeline.ts"]);
+run([BUN, "scripts/demo-pipeline.ts"]);
 run([BUN, "scripts/reconcile-local.ts"]);
 run([BUN, "scripts/generate-report.ts"]);
 
@@ -80,7 +82,9 @@ interface DemoTask {
   [key: string]: unknown;
 }
 interface DemoContext {
+  initiative: { change_tier: string; [key: string]: unknown };
   stage: { current: string; [key: string]: unknown };
+  spec_versions: Array<Record<string, unknown>>;
   tasks: DemoTask[];
   [key: string]: unknown;
 }
@@ -268,8 +272,8 @@ const db = new Database(path.join(PROJECT_ROOT, "data/warehouse.sqlite"));
 db.exec("DROP TABLE IF EXISTS mart_customer_orders_daily;");
 db.close();
 
-run([BUN, "scripts/run-pipeline.ts"]);
-run([BUN, "scripts/run-pipeline.ts"]);
+run([BUN, "scripts/demo-pipeline.ts"]);
+run([BUN, "scripts/demo-pipeline.ts"]);
 run([BUN, "scripts/reconcile-local.ts"]);
 
 const roDb = new Database(path.join(PROJECT_ROOT, "data/warehouse.sqlite"), { readonly: true });

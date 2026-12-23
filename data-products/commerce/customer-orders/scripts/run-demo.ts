@@ -4,11 +4,15 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { demoSalt, replaceFiles } from "./demo-common.ts";
 
 const PROJECT_ROOT = path.resolve(import.meta.dir, "..");
 const BUN = process.execPath;
+const SALT = demoSalt();
 
-// Detect if workspace is mid-walkthrough from `demo:blank` (no pipeline.ts / empty tasks)
+if (process.argv.includes("--fresh")) replaceFiles("scripts/clean-demo.ts");
+
+// Only the version that the demo brings has this file
 if (!fs.existsSync(path.join(PROJECT_ROOT, "src/pipeline.ts"))) {
   const ctxPath = path.join(PROJECT_ROOT, ".sdd/context.yaml");
   const stageMatch = fs.existsSync(ctxPath)
@@ -18,16 +22,8 @@ if (!fs.existsSync(path.join(PROJECT_ROOT, "src/pipeline.ts"))) {
   console.error(
     `[sdd-demo] Cannot run full end-to-end demo: 'src/pipeline.ts' does not exist yet (current stage: '${currentStage}').`,
   );
-  console.error("This workspace is in a blank or in-progress live-agent session.");
-  console.error("Choose one of:");
-  console.error("  1. Continue your live walkthrough: run /sdd-planner -> /sdd-code -> /sdd-review, then re-run 'bun run demo'.");
-  console.error("  2. Reset and run the pre-built v0.1.0 offline demo: 'bun run demo:fresh'.");
-  process.exit(1);
-}
-
-const SALT = process.env.CUSTOMER_EMAIL_SALT;
-if (!SALT) {
-  console.error("[sdd-demo] CUSTOMER_EMAIL_SALT is required (no fallback salt is permitted). Export it and re-run.");
+  console.error("This is the product as it is committed, or a live-agent session. The offline demo brings its own version (v0.1.0):");
+  console.error("  bun run demo:fresh");
   process.exit(1);
 }
 
@@ -54,8 +50,8 @@ for (const stage of ["explainer", "interviewer", "spec", "planner", "code"]) {
   step(`4b. Mechanical Gatekeeper (--stage ${stage})`, ["../../../src/cli.ts", "check", "--stage", stage, "--root", "."]);
 }
 step("5. Stage 4 Seam-Based Vertical-Slice TDD + Property-Based Invariant Tests", ["scripts/test-audited.ts"]);
-step("6a. Stage 6 Pipeline Run #1 (build mart_customer_orders_daily)", ["scripts/run-pipeline.ts"]);
-step("6b. Stage 6 Pipeline Run #2 (prove idempotent MERGE produces identical rows)", ["scripts/run-pipeline.ts"]);
+step("6a. Stage 6 Pipeline Run #1 (build mart_customer_orders_daily)", ["scripts/demo-pipeline.ts"]);
+step("6b. Stage 6 Pipeline Run #2 (prove idempotent MERGE produces identical rows)", ["scripts/demo-pipeline.ts"]);
 step("7. Stage 6 Runtime Data Reconciliation (/sdd-reconcile — 6 live checks)", ["scripts/reconcile-local.ts"]);
 step("7b. Mechanical Review & Anti-Slop Gatekeeper (--stage review)", ["../../../src/cli.ts", "check", "--stage", "review", "--root", "."]);
 step("7c. ODPS + ODCS Validation (/sdd-odps-verify)", ["../../../skills/packs/open-data-product/scripts/validate-odps.ts", "odps.yaml"]);

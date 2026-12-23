@@ -201,6 +201,8 @@ Zero MCPs or cloud services required (run directly from repo root):
 | **Local Offline (No LLM, `$0.00`)** | `bun run demo:fresh` → `bun run demo:change` | `bun run demo:factory` → `bun run demo:factory:changes` |
 | **Live Agent (Claude / Codex / Antigravity)** | `bun run demo:blank` + [LIVE-AGENT-WALKTHROUGH.md](data-products/commerce/customer-orders/LIVE-AGENT-WALKTHROUGH.md) | `bun run demo:blank && bun run stack -- --factory headless` → `bun run factory run -- --driver claude-cli\|codex-cli\|antigravity-cli` |
 
+Set `CUSTOMER_EMAIL_SALT` to any value first. The demos put their own version of the product in its folder and commit nothing; [how to get the committed one back](docs/guides/quickstart-demo.md#the-demos-replace-the-product-in-your-folder).
+
 Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun run report -- --dag` to generate the opt-in Execution DAG.
 
 ---

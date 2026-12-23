@@ -124,7 +124,7 @@ Open `reports/sdd-delivery-report.html` and `docs/SOLUTION-ARCHITECTURE.md` for 
 ## Reset Back to Pre-Built Baseline Anytime
 
 ```bash
-bun run clean
+bun run clean --force
 ```
 
-Restores the full `v0.1.0` baseline specs, code, and tests from `.demo-baseline/` and wipes all generated outputs.
+Restores the full `v0.1.0` baseline specs, code, and tests from `.demo-baseline/` and wipes all generated outputs. **It also deletes what your agent built.** Without `--force` it stops when that is not committed. To get the committed product back instead: `git restore . && git clean -fd .`

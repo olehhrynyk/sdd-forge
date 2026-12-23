@@ -28,9 +28,11 @@ import { approveGate, persistContext } from "../../../../src/factory/state-machi
 import type { FactoryTimelineEntry } from "../../../../src/factory/types.ts";
 import { loadProject } from "../../../../src/loader.ts";
 import type { FactoryDriverId } from "../../../../src/types.ts";
+import { demoSalt, inThisFolder } from "./demo-common.ts";
 
 const PROJECT_ROOT = path.resolve(import.meta.dir, "..");
 const BUN = process.execPath;
+demoSalt();
 
 function banner(title: string) {
   console.log(`\n======================================================================`);
@@ -72,7 +74,7 @@ if (!fs.existsSync(path.join(PROJECT_ROOT, "data/warehouse.sqlite"))) {
   runScript(["scripts/seed-db.ts"]);
   runScript(["scripts/scan-local.ts"]);
   runScript(["scripts/explain-local.ts"]);
-  runScript(["scripts/run-pipeline.ts"]);
+  runScript(["scripts/demo-pipeline.ts"]);
 }
 
 banner(`1. Take Current State & Plan 2 Parallel Changes (driver=${requestedDriver})`);
@@ -359,7 +361,7 @@ const mockHandler = async (brief: WorkerBrief) => {
   }
 
   if (brief.stage === "runtime_verify") {
-    runScript(["scripts/run-pipeline.ts"]);
+    runScript(["scripts/demo-pipeline.ts"]);
     runScript(["scripts/reconcile-local.ts"]);
     return { ok: true, durationMs: ms(), summary: "Mart rebuilt & 6/6 live Stage 6 reconciliation checks PASS" };
   }
@@ -373,13 +375,16 @@ let guard = 0;
 
 while (guard < 8) {
   guard++;
-  const res = await runFactory({
-    rootDir: PROJECT_ROOT,
-    driverId: requestedDriver,
-    mockHandler: requestedDriver === "mock" ? mockHandler : undefined,
-    enforceStageGatekeepers: true,
-    verifyOutputFilesOnDisk: true,
-  });
+  const res = await inThisFolder(() =>
+    runFactory({
+      rootDir: PROJECT_ROOT,
+      driverId: requestedDriver,
+      mockHandler: requestedDriver === "mock" ? mockHandler : undefined,
+      vcsProvider: "disabled",
+      enforceStageGatekeepers: true,
+      verifyOutputFilesOnDisk: true,
+    }),
+  );
 
   for (const e of res.timeline) {
     allTimeline.push({ ...e, step: allTimeline.length + 1 });

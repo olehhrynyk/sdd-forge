@@ -1,4 +1,5 @@
 import path from "node:path";
+import { RUNTIME_VALUE, readable, textsInCode } from "./strings-in-code.ts";
 
 export interface SqlCheckFinding {
   rule:
@@ -29,26 +30,45 @@ function stripSqlComments(sql: string): string {
     .replace(/--[^\r\n]*/g, " ");
 }
 
+const NAME = String.raw`(?:[\w$.]|"[^"]+"|\`[^\`]+\`)+`;
 /**
- * Extracts SQL snippets from either a standalone `.sql` file or template-literal SQL embedded in TS/JS/Py.
+ * A statement that changes tables or their data. The word after the name has to fit too, so that "DROP TABLE is not allowed"
+ * in a message is not taken for SQL.
  */
-function extractSqlBlocks(filePath: string, content: string): { isStandaloneSql: boolean; blocks: string[] } {
-  const ext = path.extname(filePath).toLowerCase();
-  if (ext === ".sql") {
-    return { isStandaloneSql: true, blocks: [content] };
-  }
+const WRITE_RE = new RegExp(
+  String.raw`^(?:WITH\b[\s\S]+?\)\s*)?(?:${[
+    String.raw`CREATE\s+(?:OR\s+REPLACE\s+)?(?:\w+\s+){0,2}?(?:TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?${NAME}\s*(?:\(|(?:AS|USING|LIKE|CLONE|PARTITIONED)\b|${RUNTIME_VALUE})`,
+    String.raw`(?:DROP|TRUNCATE)\s+TABLE\s+(?:IF\s+EXISTS\s+)?${NAME}(?:\s*,\s*${NAME})*(?:\s+(?:CASCADE|RESTRICT|PURGE))?\s*$`,
+    String.raw`(?:INSERT\s+(?:OR\s+\w+\s+)?(?:INTO|OVERWRITE)|REPLACE\s+INTO)\s+(?:TABLE\s+)?${NAME}\s*(?:\(|(?:VALUES|SELECT|DEFAULT|WITH|PARTITION|AS)\b|${RUNTIME_VALUE})`,
+    String.raw`MERGE\s+INTO\s+${NAME}\s[\s\S]*?\bUSING\b`,
+    String.raw`DELETE\s+FROM\s+${NAME}(?:\s+(?:AS\s+)?\w+)?\s*(?:$|(?:WHERE|USING)\b)`,
+  ].join("|")})`,
+  "i",
+);
+/** "Delete from basket" is a button. */
+const isSqlWrite = (statement: string) => WRITE_RE.test(statement) && !/^[A-Z][a-z]/.test(statement);
 
-  // Extract backtick template literals or triple-quoted strings that contain SQL keywords
-  const blocks: string[] = [];
-  const templateRe = /`([\s\S]*?)`/g;
-  for (const m of content.matchAll(templateRe)) {
-    const body = m[1];
-    if (/\b(?:CREATE\s+(?:OR\s+REPLACE\s+)?TABLE|CREATE\s+(?:OR\s+REPLACE\s+)?VIEW|INSERT\s+(?:OR\s+\w+\s+)?INTO|MERGE\s+INTO|DROP\s+TABLE|TRUNCATE\s+TABLE)\b/i.test(body)) {
-      blocks.push(body);
-    }
-  }
+/** Source code can be a text too, for example in a script that writes a test. The SQL in there belongs to that code. */
+const SQL_START_RE = /^(?:ALTER|BEGIN|COMMIT|CREATE|DECLARE|DELETE|DROP|EXPLAIN|GRANT|INSERT|MERGE|PRAGMA|REPLACE|SELECT|SET|START|TRUNCATE|UPDATE|USE|WITH)\b/i;
+const hasSqlWrite = (text: string) => {
+  const statements = splitStatements(text);
+  return SQL_START_RE.test(statements[0] ?? "") && statements.some(isSqlWrite);
+};
+
+/** `{table}` for `.format()`, `%s` and `%(table)s` stand for a value that is filled in later. */
+const withRuntimeValues = (text: string) => text.replace(/\{(\w*)\}|%\((\w+)\)s|%s\b/g, (_, braces?: string, percent?: string) => RUNTIME_VALUE + (braces ?? percent ?? ""));
+
+/** Each block is a file of SQL, or one text with SQL in a source file. */
+function extractSqlBlocks(filePath: string, content: string): { isStandaloneSql: boolean; blocks: string[] } {
+  if (path.extname(filePath).toLowerCase() === ".sql") return { isStandaloneSql: true, blocks: [content] };
+  const blocks = (textsInCode(filePath, content) ?? []).map(withRuntimeValues).filter(hasSqlWrite);
   return { isStandaloneSql: false, blocks };
 }
+
+const CREATE_TABLE_RE = new RegExp(String.raw`^\s*CREATE\s+(OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?TABLE\s+(IF\s+NOT\s+EXISTS\s+)?(${NAME})\s*\(([\s\S]*)\)`, "i");
+const DELETE_RE = new RegExp(String.raw`^DELETE\s+FROM\s+(${NAME})`, "i");
+const INSERT_RE = new RegExp(String.raw`^INSERT\s+INTO\s+(?:TABLE\s+)?(${NAME})`, "i");
+const plainName = (name = "") => name.replace(/["`]/g, "").toLowerCase();
 
 function splitStatements(sql: string): string[] {
   return stripSqlComments(sql)
@@ -85,6 +105,8 @@ export function checkSqlAndDataModel(
   const { isStandaloneSql, blocks } = extractSqlBlocks(relPath, content);
   const piiSet = new Set((options?.piiCandidates ?? []).map((c) => c.toLowerCase()));
   let statementsChecked = 0;
+  // Code runs the DELETE and the INSERT of one write as two texts, and not always in the order they are written down
+  const cleared = new Set(blocks.flatMap(splitStatements).flatMap((stmt) => plainName(DELETE_RE.exec(stmt)?.[1]) || []));
 
   for (const block of blocks) {
     const statements = splitStatements(block);
@@ -111,7 +133,8 @@ export function checkSqlAndDataModel(
         const isIdempotent =
           /\bON\s+CONFLICT\b/i.test(stmt) ||
           /\bON\s+DUPLICATE\s+KEY\b/i.test(stmt) ||
-          hasDeleteBefore;
+          hasDeleteBefore ||
+          cleared.has(plainName(INSERT_RE.exec(stmt)?.[1]));
         if (!isIdempotent) {
           findings.push({
             rule: "idempotent_write_required",
@@ -143,13 +166,11 @@ export function checkSqlAndDataModel(
       }
 
       // 5. CREATE TABLE DDL checks (idempotency + PRIMARY KEY + raw PII column check)
-      const createTableMatch = stmt.match(
-        /^\s*CREATE\s+(OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?TABLE\s+(IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_."`]+)\s*\(([\s\S]*)\)/i,
-      );
+      const createTableMatch = CREATE_TABLE_RE.exec(stmt);
       if (createTableMatch) {
         const hasOrReplace = Boolean(createTableMatch[1]);
         const hasIfNotExists = Boolean(createTableMatch[2]);
-        const tableName = createTableMatch[3].replaceAll('"', "").replaceAll("`", "");
+        const tableName = readable(createTableMatch[3].replaceAll('"', "").replaceAll("`", ""));
         const colsBody = createTableMatch[4];
 
         if (!hasOrReplace && !hasIfNotExists) {
@@ -161,7 +182,9 @@ export function checkSqlAndDataModel(
           });
         }
 
-        if (!/\bPRIMARY\s+KEY\b/i.test(colsBody) && !/\bUNIQUE\b/i.test(colsBody)) {
+        // Columns that are put in when the program runs can have the key, nobody can tell from here
+        const hasUnknownColumns = colsBody.split(",").some((c) => new RegExp(`^${RUNTIME_VALUE}\\w*$`).test(c.trim()));
+        if (!/\bPRIMARY\s+KEY\b/i.test(colsBody) && !/\bUNIQUE\b/i.test(colsBody) && !hasUnknownColumns) {
           const isMartOrDim = /(?:^|\.)(?:mart_|dim_|fct_|fact_|stg_)/i.test(tableName);
           findings.push({
             rule: "ddl_primary_key_required",

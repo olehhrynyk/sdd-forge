@@ -18,6 +18,7 @@ import { generateSolutionArchitectureDoc } from "../../../../src/architecture-do
 import { buildAllEmittedFiles, compileProject } from "../../../../src/compiler.ts";
 import { buildProjectCostReport } from "../../../../src/cost-tracker.ts";
 import { writeExecutionDag } from "../../../../src/dag-graph.ts";
+import { personalData } from "../../../../src/discovery.ts";
 import { runCodeGardenSweep, runDataProductFuzz } from "../../../../src/factory/operations.ts";
 import {
   buildFactoryRetro,
@@ -386,22 +387,22 @@ if (liveColumns.length > 0 && odcsColumns.length > 0) {
   );
 }
 
-const pipelinePath = path.join(PROJECT_ROOT, "src/pipeline.ts");
-if (fs.existsSync(pipelinePath)) {
-  const piiCandidates = (project.context.discovery?.entities ?? []).flatMap((e) =>
-    Array.isArray(e.pii_candidates) ? e.pii_candidates.map(String) : [],
-  );
-  const sqlRes = checkSqlAndDataModel("src/pipeline.ts", fs.readFileSync(pipelinePath, "utf8"), {
-    piiCandidates,
-  });
-  const sqlErrors = sqlRes.findings.filter((f) => f.severity === "error");
+// Every file, not one by name: a check that skips a renamed file looks the same as one that passed
+const sourceFiles = [...new Bun.Glob("src/**/*.{ts,sql}").scanSync({ cwd: PROJECT_ROOT })].sort();
+if (sourceFiles.length > 0) {
+  const piiCandidates = personalData(project.context).columns;
+  const results = sourceFiles.map((file) => checkSqlAndDataModel(file, fs.readFileSync(path.join(PROJECT_ROOT, file), "utf8"), { piiCandidates }));
+  const statements = results.reduce((sum, r) => sum + r.statementsChecked, 0);
+  const sqlErrors = results.flatMap((r) => r.findings).filter((f) => f.severity === "error");
   addCheck(
     "Live Schema Conformance",
     "sql_ddl_dml_data_model_hygiene",
-    sqlRes.ok,
-    sqlRes.ok
-      ? `${sqlRes.statementsChecked} SQL DDL/DML statement(s) verified (idempotent CREATE/UPSERT, PKs, zero SELECT *, zero raw PII)`
-      : sqlErrors.map((e) => `[${e.rule}] ${e.message}`).join("; "),
+    statements > 0 && sqlErrors.length === 0,
+    sqlErrors.length > 0
+      ? sqlErrors.map((e) => `${e.file} [${e.rule}] ${e.message}`).join("; ")
+      : statements > 0
+        ? `${statements} SQL statement(s) in ${sourceFiles.length} source file(s) checked, personal columns looked for: ${piiCandidates.join(", ") || "none known"}`
+        : `No SQL found in ${sourceFiles.length} source file(s), so nothing was checked`,
   );
 }
 
