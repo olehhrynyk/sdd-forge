@@ -55,6 +55,7 @@ import {
 } from "./concurrency.ts";
 import { commitsOf, noteRunError, noticeAftermath } from "./aftermath.ts";
 import { keepDecisions, keepOtherInitiatives } from "./decision-guard.ts";
+import { isSameRecord, readInside, statInside } from "./leftovers.ts";
 import { withoutLocalPaths } from "./local-paths.ts";
 import { shorterThanPreset, timeLimits } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
@@ -1195,10 +1196,32 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       if (!fs.existsSync(full)) return [file, "missing"];
       return [file, `${fs.realpathSync(full)} ${crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex")}`];
     }));
+  /**
+   * Records of which the index has another version than the last commit and the disk. The files say nothing about that one,
+   * and `git status` can be told to (`--assume-unchanged`), but it is what a commit would take.
+   */
+  const stagedApart = (files: string[]): string[] => {
+    if (!managed || files.length === 0) return [];
+    const entriesOf = (...args: string[]) => runCommand(["git", "--literal-pathspecs", ...args, "--", ...files], { cwd: rootDir }).stdout.toString().split("\0").filter(Boolean).map((entry) => {
+      const [info, file] = [entry.slice(0, entry.indexOf("\t")).split(" "), entry.slice(entry.indexOf("\t") + 1)];
+      return { file, mode: info[0], sha: info.find((part) => /^[0-9a-f]{40,64}$/.test(part))!, stage: info[2] };
+    });
+    const [index, head] = [entriesOf("ls-files", "--stage", "-z"), entriesOf("ls-tree", "-z", "HEAD")];
+    return files.filter((file) => {
+      const [staged, ...more] = index.filter((entry) => entry.file === file);
+      const committed = head.find((entry) => entry.file === file);
+      const onDisk = statInside(rootDir, file)?.isFile() ? readInside(rootDir, file) : null;
+      if (!staged) return committed !== undefined && onDisk !== null;
+      if (more.length > 0 || staged.stage !== "0") return true; // The sides of a conflict
+      if (staged.mode === committed?.mode && staged.sha === committed.sha) return false;
+      return !staged.mode.startsWith("100") || !isSameRecord(runCommand(["git", "cat-file", "blob", staged.sha], { cwd: rootDir }).stdout, onDisk);
+    });
+  };
   /** To be asked before the Factory writes or commits anything itself, or the change of somebody else goes along with that. */
   const assertRecords = (before: Map<string, string>) => {
     const now = readRecords([...before.keys()]);
-    const changed = [...before].filter(([file, content]) => now.get(file) !== content).map(([file]) => `'${file}'`);
+    const apart = new Set(stagedApart([...before.keys()]));
+    const changed = [...before].filter(([file, content]) => now.get(file) !== content || apart.has(file)).map(([file]) => `'${file}'`);
     if (changed.length === 0) return;
     throw new RunError("merge-refused", `The records ${changed.join(" and ")} in ${rootDir} were changed by somebody else while the group was built, and nobody has reviewed that, so they were not committed. Resume to go on without the change; it is kept as a patch.`);
   };

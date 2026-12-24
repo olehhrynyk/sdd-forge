@@ -99,7 +99,7 @@ export function seedDirectFixGroupInitiative(opts: SeedOptions): { initiativeId:
       persistContext(workDir, context, contextPath);
     }
     if (opts.checkpoint) opts.checkpoint("init", opts.title);
-    else commitCheckpoint(workDir, { stage: "init", message: opts.title });
+    else commitCheckpoint(workDir, { stage: "init", message: opts.title, initiativeId });
   }
   return { initiativeId, seeded, startingSha: git(workDir, "rev-parse", "HEAD") };
 }

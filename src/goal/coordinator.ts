@@ -2,11 +2,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { resolveWorktreesDir } from "../factory/concurrency.ts";
+import { assertNoConflicts, assertOnBranch, editedBytes, editedPatch, ignoredInTheWay, type LeftoverPatch, resetTo, samePatches, saveLeftovers } from "../factory/leftovers.ts";
 import { readLockfileHashes } from "../factory/lockfiles.ts";
 import { needsChange, RunError, type ProblemCode } from "../factory/problems.ts";
 import { ResourceGovernor } from "../factory/resource-governor.ts";
 import { matchesAllowedOutputPath } from "../factory/scope-guard.ts";
 import { persistContext } from "../factory/state-machine.ts";
+import { quarantineAndResetCoordinatorWorktree } from "../factory/user-changes.ts";
 import { prepareWorktree } from "../factory/worktree.ts";
 import type { MockWorkerHandler } from "../factory/drivers/index.ts";
 import type { WorkerDriver } from "../factory/types.ts";
@@ -15,7 +17,7 @@ import type { RoleFlag } from "../models.ts";
 import { runCommand } from "../run-command.ts";
 import { buildAllowlistedVerificationEnv, findToolCommand, runToolCapability } from "../tools-runner.ts";
 import type { FactoryDriverId, FactoryPresetId, LoadedProject } from "../types.ts";
-import { assertOnBranch, changesBetween, commitCheckpoint, recoverHead } from "./branch-head.ts";
+import { changesBetween, commitCheckpoint, recoverHead } from "./branch-head.ts";
 import {
   approveExecutionPlan,
   PLAN_GATE_ID,
@@ -45,31 +47,23 @@ import { type FactoryEngineRunResult, freezeCleanCandidate, runManagedFactoryEng
 import {
   advanceBranch,
   assertLaneInPlace,
-  assertNoConflicts,
   assertOwnedGoalWorktree,
   budgetBell,
   checkoutProblem,
   commitExists,
   decisiveHalt,
-  editedBytes,
-  editedPatch,
   haltOfError,
   headOf,
-  ignoredInTheWay,
   integrationState,
   isIn,
   type Lane,
   type LaneHalt,
-  type LeftoverPatch,
   laneOf,
-  leftoversAfterMerge,
   mergeGroup,
   newLane,
   openLane,
   projectDirIn,
   removeLane,
-  resetTo,
-  resetToLastCommit,
   runGit,
   snapshotCheckout,
   tipOf,
@@ -389,21 +383,18 @@ function reconcileIntegrations(
         `Nothing was changed. Keep what you need of it, put the branch back with 'git reset --hard ${intent.oldHeadSha.slice(0, 12)}' in ${wt.workDir}, and resume.`;
       return { unclear, quarantinedPatchPath };
     }
-    let left!: ReturnType<typeof leftoversAfterMerge>;
-    const inTheWay = refusalOf(() => void (left = leftoversAfterMerge(wt.worktreeDir, intent.oldHeadSha, tip)));
-    if (inTheWay) return { unclear: inTheWay, quarantinedPatchPath };
-    const { clean, patches, unseen } = left;
-    // All of them before anything is reset
-    for (const { kind, files, patch } of patches) {
-      const saved = store.writeQuarantinePatch(`integration-recovery-${kind}-${group.groupId}`, patch);
-      // What is only in the index can be what the crash left, so the others are the better one to name
-      if (kind !== "staged" || !quarantinedPatchPath) quarantinedPatchPath = saved;
-      onEvent?.(`[RECOVERY] Quarantined ${files.length} file(s) (${kind}) that were not as in the merge of group '${group.groupId}' -> ${saved}`);
-    }
-    if (!clean) {
-      assertOnBranch(wt.workDir, wt.branchName);
-      resetTo(wt.worktreeDir, tip, unseen, patches.length > 0);
-    }
+    const refused = refusalOf(() => {
+      const at = { tipSha: tip, branch: wt.branchName };
+      // All of them before anything is reset
+      const { clean, patches, unseen } = saveLeftovers(wt.worktreeDir, { ...at, oldSha: intent.oldHeadSha }, ({ kind, files, patch }) => {
+        const saved = store.writeQuarantinePatch(`integration-recovery-${kind}-${group.groupId}`, patch);
+        // What is only in the index can be what the crash left, so the others are the better one to name
+        if (kind !== "staged" || !quarantinedPatchPath) quarantinedPatchPath = saved;
+        onEvent?.(`[RECOVERY] Quarantined ${files.length} file(s) (${kind}) that were not as in the merge of group '${group.groupId}' -> ${saved}`);
+      });
+      if (!clean) resetTo(wt.worktreeDir, at, unseen, patches.length > 0);
+    });
+    if (refused) return { unclear: refused, quarantinedPatchPath };
     const completed = completeIntegration(rootDir, store, run.goalId, { ...group, groupHash: intent.groupHash ?? group.groupHash }, tip);
     onEvent?.(`[RECOVERY] Group '${group.groupId}' was already merged (${tip.slice(0, 8)}) when the run was interrupted. Finished it.`);
     const kept = refusalOf(() => removeLaneOf(rootDir, store, completed, (file) => (quarantinedPatchPath ??= file), onEvent));
@@ -464,7 +455,7 @@ function removeLaneOf(rootDir: string, store: GoalStore, group: GoalGroupRecord,
     const saved = store.writeQuarantinePatch(`lane-${kind}-${group.groupId}`, patch);
     onSaved(saved);
     onEvent?.(`[RECOVERY] Quarantined ${files.length} file(s) (${kind}) that were left in the folder of group '${group.groupId}' -> ${saved}`);
-  });
+  }, tip ?? undefined);
   store.upsertGroup({ ...group, worktreeDir: null, branchName: null });
 }
 
@@ -687,7 +678,7 @@ function installPlanCheckers(
   store.upsertRun({ ...run, worktreeDir: wt.worktreeDir, branchName: wt.branchName });
   const { unclear } = reconcileIntegrations(rootDir, store, run, wt);
   if (unclear) throw new RunError("merge-refused", `Not approved: ${unclear}`);
-  const clean = () => resetToLastCommit(wt.worktreeDir, (tag, content) => store.writeQuarantinePatch(tag, content), "plan-checkers");
+  const clean = () => quarantineAndResetCoordinatorWorktree(wt.worktreeDir, (tag, content) => store.writeQuarantinePatch(tag, content), "plan-checkers", wt.branchName);
   clean();
   const { candidateSha: before } = freezeCleanCandidate(wt.workDir);
   try {
@@ -876,13 +867,20 @@ const COMBINED_TESTS_TIMEOUT_MS = 10 * 60_000;
 /** Only exactly the files that the tests passed on count, and nothing that an earlier version said about them. */
 const isSettled = (owed: GoalPendingCombination | null, treeSha: string | null): boolean => !owed || (!owed.migratedNeedsCheck && owed.passedTreeSha !== null && owed.passedTreeSha === treeSha);
 
+/** Why "this project has no tests" cannot be believed in a checkout: a file that the commit has is not there. Null when all are. */
+function incompleteCheckout(testDir: string, commitSha: string, files: ReadonlyMap<string, string> = snapshotCheckout(testDir)): string | null {
+  const settings = [".sdd/tools.yaml", ".sdd/config.yaml"].filter((file) => !fs.existsSync(path.join(testDir, file)) && runGit(["cat-file", "-e", `${commitSha}:./${file}`], testDir).ok);
+  const missing = [...new Set([...settings, ...[...files].filter(([, state]) => state === "missing").map(([file]) => file)])];
+  return missing.length === 0 ? null : `The checkout for the tests does not have all files of ${commitSha.slice(0, 8)}, so nobody knows what they would say: ${missing.slice(0, 10).join(", ")}. Look for a sparse checkout or a git filter, and resume.`;
+}
+
 /**
- * Whether the project has tests to run at a commit. Asked of a checkout of that commit and never of a folder where somebody
+ * Whether the project has tests to run at a commit, or nobody can say. Asked of a checkout of that commit and never of a folder where somebody
  * works: there the file can be another one than is delivered, without git saying so (`--assume-unchanged`).
  */
-async function hasTestRunner(s: GoalSession, runId: string, commitSha: string, treeSha: string): Promise<boolean> {
+async function mayHaveTestRunner(s: GoalSession, runId: string, commitSha: string, treeSha: string): Promise<boolean> {
   if (s.withoutTestRunner.has(treeSha)) return false;
-  return withDetachedCheckout(s.rootDir, runId, COMBINED_TESTS, commitSha, async (testDir) => !findToolCommand(testDir, "test_runner").skippedReason);
+  return withDetachedCheckout(s.rootDir, runId, COMBINED_TESTS, commitSha, async (testDir) => incompleteCheckout(testDir, commitSha) !== null || !findToolCommand(testDir, "test_runner").skippedReason);
 }
 
 /**
@@ -896,6 +894,8 @@ const runCombinedTests = async (s: GoalSession, runId: string, commitSha: string
   return withDetachedCheckout(rootDir, runId, COMBINED_TESTS, commitSha, async (testDir) => {
     const pristine = snapshotCheckout(testDir); // Before anything of the project has run here
     const { command, skippedReason } = findToolCommand(testDir, "test_runner");
+    const incomplete = incompleteCheckout(testDir, commitSha, pristine);
+    if (incomplete) return { command, notReady: incomplete, tests: null, changed: null };
     const { env } = buildAllowlistedVerificationEnv();
     const changedBy = (what: string): string | null => {
       const problem = checkoutProblem(testDir, commitSha, treeSha, pristine);
@@ -1288,7 +1288,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     existing.verificationPlanSha === verificationPlanSha &&
     (existing.executionPlanSha ?? null) === executionPlanSha &&
     // An earlier version handed over without this test: it did not know that it was owed, or where to look for the test runner
-    (isSettled(pendingCombinationOf(existing), existing.candidateTreeSha) || !(await hasTestRunner(s, existing.runId, existing.candidateSha, existing.candidateTreeSha ?? "")))
+    (isSettled(pendingCombinationOf(existing), existing.candidateTreeSha) || !(await mayHaveTestRunner(s, existing.runId, existing.candidateSha, existing.candidateTreeSha ?? "")))
   ) {
     const latestBase = resolveBase(existing.baseBranch);
     if (checkCandidateAlreadyMerged({ rootDir, candidateSha: existing.candidateSha, baseRef: latestBase.baseSha })) return deliverOwnMerge(existing, latestBase.baseSha);
@@ -1438,10 +1438,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   run = withSavedCombination();
   recovery.quarantinedPatchPath = reconciled.quarantinedPatchPath;
   if (reconciled.unclear) return stop({ status: "WAITING_FOR_HUMAN", problemCode: "merge-refused", problemDetail: reconciled.unclear });
-  let quarantined: ReturnType<typeof resetToLastCommit>;
+  let quarantined: ReturnType<typeof quarantineAndResetCoordinatorWorktree>;
   try {
-    assertOnBranch(wt.workDir, wt.branchName);
-    quarantined = resetToLastCommit(wt.worktreeDir, (tag, content) => store.writeQuarantinePatch(tag, content), `resume-${run.runId}`);
+    quarantined = quarantineAndResetCoordinatorWorktree(wt.worktreeDir, (tag, content) => store.writeQuarantinePatch(tag, content), `resume-${run.runId}`, wt.branchName);
   } catch (err) {
     return stopRefused(err);
   }
@@ -2013,7 +2012,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       });
       governor.assertDiskHeadroom(rootDir);
       const laneDir = openLane(rootDir, lane, headSha);
-      const left = resetToLastCommit(lane.worktreeDir, (tag, content) => store.writeQuarantinePatch(tag, content), `resume-${run.runId}-${group.id}`);
+      const left = quarantineAndResetCoordinatorWorktree(lane.worktreeDir, (tag, content) => store.writeQuarantinePatch(tag, content), `resume-${run.runId}-${group.id}`, lane.branchName);
       if (left.hadDirtyFiles) {
         recovery.quarantinedPatchPath ??= left.quarantinePatchPath;
         opts.onEvent?.(`[RECOVERY] Quarantined ${left.dirtyFiles.length} dirty file(s) of group '${group.id}' -> ${left.quarantinePatchPath}`);
@@ -2144,17 +2143,20 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       const final = finalAt(merge.commitSha);
       // `git status` says nothing about files that git ignores, nor about changes that it does not see. `reset --hard` writes over both
       const touched = new Set(changesBetween(wt.worktreeDir, goalHead, merge.commitSha).keys());
-      let hidden: Array<LeftoverPatch | null>;
+      const lookForHidden = (): LeftoverPatch[] =>
+        [ignoredInTheWay(wt.worktreeDir, goalHead, merge.commitSha), editedPatch(wt.worktreeDir, goalHead, editedBytes(wt.worktreeDir, goalHead, touched))].filter((left) => left !== null);
       try {
-        hidden = [ignoredInTheWay(wt.worktreeDir, goalHead, merge.commitSha), editedPatch(wt.worktreeDir, goalHead, editedBytes(wt.worktreeDir, goalHead, touched))];
+        const hidden = lookForHidden();
+        for (const { kind, files, patch } of hidden) {
+          const saved = store.writeQuarantinePatch(`integration-${kind}-${group.id}`, patch);
+          recovery.quarantinedPatchPath ??= saved;
+          opts.onEvent?.(`[GOAL] Quarantined ${files.length} file(s) that git ${kind === "ignored" ? "ignores" : "takes for unchanged"} and that group '${group.id}' brings too: ${files.join(", ")} -> ${saved}`);
+        }
+        // Whoever was told about them can have used the folder
+        if (hidden.length > 0 && (runGit(["status", "--porcelain"], wt.workDir).stdout || !samePatches(hidden, lookForHidden()))) return refuse(`somebody changed files in ${wt.workDir} while what was there was being saved.`);
       } catch (err) {
         if (err instanceof RunError && err.problem === "merge-refused") return refuse(err.message);
         throw err;
-      }
-      for (const { kind, files, patch } of hidden.filter((left) => left !== null)) {
-        const saved = store.writeQuarantinePatch(`integration-${kind}-${group.id}`, patch);
-        recovery.quarantinedPatchPath ??= saved;
-        opts.onEvent?.(`[GOAL] Quarantined ${files.length} file(s) that git ${kind === "ignored" ? "ignores" : "takes for unchanged"} and that group '${group.id}' brings too: ${files.join(", ")} -> ${saved}`);
       }
       // Before the branch moves, so a crash in the middle is recognised and the group comes in once
       store.upsertGroup({
@@ -2392,7 +2394,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
             })),
         ];
         persistContext(wt.workDir, initProj.context, initProj.contextPath);
-        commitCheckpoint(wt.workDir, { stage: "repair_pending", message: `queue outcome repair #${ordinal}`, expectedBranch: wt.branchName });
+        commitCheckpoint(wt.workDir, { stage: "repair_pending", message: `queue outcome repair #${ordinal}`, expectedBranch: wt.branchName, initiativeId: run.initiativeId });
         run = store.upsertRun({ ...run, ...pending });
       }
       opts.onEvent?.(`[GOAL] ${run.problemDetail}`);
@@ -2428,7 +2430,7 @@ function seedInitiative({ workDir, branchName }: { workDir: string; branchName: 
   const { context, contextPath } = loadProject(workDir, { initiativeId: id });
   context.initiative.title = `${title} — ${text.slice(0, 140)}`;
   persistContext(workDir, context, contextPath);
-  commitCheckpoint(workDir, { stage: "init", message, expectedBranch: branchName });
+  commitCheckpoint(workDir, { stage: "init", message, expectedBranch: branchName, initiativeId: id });
 }
 
 export function getGoalStatus(rootDir: string, goalId: string): {

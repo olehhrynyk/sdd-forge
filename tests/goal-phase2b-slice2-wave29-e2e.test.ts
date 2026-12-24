@@ -364,7 +364,8 @@ describe("#1: the test runner is the one that is delivered, and nothing leaves b
   }, SLOW);
 
   test("worktree_setup is the one of the candidate too, and a project without tests is handed over as before", async () => {
-    unitsProject({ worktree_setup: "touch prepared.log" });
+    const marker = path.join(sandbox, "setup.log");
+    unitsProject({ worktree_setup: `touch prepared.log && pwd >> '${marker}'` });
     fs.appendFileSync(path.join(dir, ".git/info/exclude"), "\nprepared.log\n");
     await plannedGoal();
     const work = workers(async (brief, part) => {
@@ -374,6 +375,7 @@ describe("#1: the test runner is the one that is delivered, and nothing leaves b
     });
     expect((await run({ mockHandler: work.handler })).run.status).toBe("VERIFIED");
     expect(testRuns()).toHaveLength(1);
+    expect(fs.readFileSync(marker, "utf8")).toContain("__combined_tests__"); // Outside of that checkout, which is gone by now
   }, SLOW);
 
   test("without a test runner in the candidate nothing is owed that could be run", async () => {
@@ -813,7 +815,8 @@ describe("#5: a folder that was replaced by a symlink to somewhere else", () => 
     fs.symlinkSync(path.join(outside, "x.ts"), path.join(wt, "src/link.ts"));
     expect((await run({ mockHandler: workers().handler })).run.status).toBe("VERIFIED");
     untouched(outside);
-    expect(quarantined().map((file) => fs.readFileSync(file, "utf8")).join()).toContain(`Untracked symlink src/link.ts -> ${path.join(outside, "x.ts")}`);
+    const [untracked] = quarantined().filter((file) => file.includes("-untracked-"));
+    expect(bytesOf(untracked, saved().baseSha, "src/link.ts").toString()).toBe(path.join(outside, "x.ts"));
     expect(read("src/dir/x.ts", wt)).toBe("export const x = 1;\n");
   }, SLOW);
 });
