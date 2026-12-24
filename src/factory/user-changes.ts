@@ -4,6 +4,7 @@ import path from "node:path";
 import { listManagedPaths } from "../managed-files.ts";
 import { runCommand } from "../run-command.ts";
 import { atomicWriteFileSync, resolveRepoStateDir } from "./concurrency.ts";
+import { resetTo, saveLeftovers, statInside } from "./leftovers.ts";
 import { RunError } from "./problems.ts";
 import { matchesAllowedOutputPath } from "./scope-guard.ts";
 
@@ -147,7 +148,7 @@ export function holdBackUserFiles(rootDir: string, taskOutputPaths: string[] = [
   fs.rmSync(copiesDir, { recursive: true, force: true });
   for (const file of held) {
     const source = path.join(top, file);
-    const stat = fs.lstatSync(source, { throwIfNoEntry: false });
+    const stat = statInside(top, file); // Not through a folder that is a symlink now
     if (!stat?.isFile() || stat.size > MAX_COPY_BYTES) continue;
     fs.mkdirSync(path.dirname(path.join(copiesDir, file)), { recursive: true });
     fs.copyFileSync(source, path.join(copiesDir, file));
@@ -261,46 +262,27 @@ export function clearHeldUserFiles(rootDir: string): void {
 }
 
 /**
- * Quarantines any dirty files left in a coordinator-owned worktree after an interrupted effect
- * and resets the worktree cleanly to HEAD (E5).
+ * Saves what an interrupted run, or a person, left uncommitted in a worktree of the coordinator, and resets it to its last
+ * commit (E5). What is staged, on disk, new, and ignored but in the way are patches of their own, byte by byte. While there
+ * are conflicts, or the folder is not on `branch`, nothing is changed; that is looked at again after everything was saved.
  */
 export function quarantineAndResetCoordinatorWorktree(
   rootDir: string,
-  writePatch: (tag: string, content: string) => string,
+  writePatch: (tag: string, content: Buffer) => string,
   tag = "interrupted-effect",
+  branch?: string,
 ): { hadDirtyFiles: boolean; quarantinePatchPath?: string; dirtyFiles: string[] } {
   clearHeldUserFiles(rootDir);
-  const dirty = listDirty(rootDir).map((f) => f.path);
-  if (dirty.length === 0) return { hadDirtyFiles: false, dirtyFiles: [] };
-
-  const diffTracked = git(["diff", "HEAD"], rootDir).stdout;
-  const untracked = git(["ls-files", "--others", "--exclude-standard"], rootDir)
-    .stdout.split(/\r?\n/)
-    .filter(Boolean);
-  const patchSections = [
-    `# Quarantined dirty coordinator worktree (${tag}) at ${new Date().toISOString()}`,
-    `# Dirty paths: ${dirty.join(", ")}`,
-    diffTracked ? `\n${diffTracked}` : "",
-    ...untracked.map((rel) => {
-      try {
-        const full = path.join(rootDir, rel);
-        const stat = fs.lstatSync(full); // What a symlink leads to is not in this folder
-        if (stat.isSymbolicLink()) return `\n# Untracked symlink ${rel} -> ${fs.readlinkSync(full)}`;
-        if (stat.isFile() && stat.size <= 512 * 1024) {
-          return `\n--- /dev/null\n+++ b/${rel}\n${fs.readFileSync(full, "utf8")}`;
-        }
-      } catch {
-        // ignore unreadable untracked file
-      }
-      return `\n# Untracked binary/large file omitted: ${rel}`;
-    }),
-  ];
-  const quarantinePatchPath = writePatch(tag, patchSections.join("\n"));
-
-  const reset = git(["reset", "--hard", "HEAD"], rootDir);
-  if (!reset.ok) throw new RunError("environment", `Failed to reset coordinator worktree: ${reset.stderr}`);
-  const clean = git(["clean", "-fd"], rootDir);
-  if (!clean.ok) throw new RunError("environment", `Failed to clean coordinator worktree: ${clean.stderr}`);
-
-  return { hadDirtyFiles: true, quarantinePatchPath, dirtyFiles: dirty };
+  const [top, tipSha] = ["--show-toplevel", "HEAD"].map((what) => {
+    const res = git(["rev-parse", what], rootDir);
+    if (!res.ok) throw new RunError("environment", `Cannot look for uncommitted files in ${rootDir}: ${res.stderr}`);
+    return res.stdout.replace(/\n$/, "");
+  });
+  let quarantinePatchPath: string | undefined;
+  const { clean, patches, unseen } = saveLeftovers(top, { tipSha, oldSha: tipSha, branch }, ({ kind, patch }) => {
+    const saved = writePatch(`${tag}-${kind}`, patch);
+    if (kind !== "staged" || !quarantinePatchPath) quarantinePatchPath = saved; // The files on disk say more than the index
+  });
+  if (!clean) resetTo(top, { tipSha, branch }, unseen, true);
+  return { hadDirtyFiles: patches.length > 0, quarantinePatchPath, dirtyFiles: [...new Set(patches.flatMap((p) => p.files))] };
 }

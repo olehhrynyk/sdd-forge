@@ -357,7 +357,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
       if (PRE_IMPLEMENTATION_STAGES.has(stage) || PRE_IMPLEMENTATION_STAGES.has(current)) return;
       throw new RunError("merge-refused", `'${specOf(opts.initiativeId)}' in ${opts.workDir} was changed by somebody else after it was planned, and nobody has reviewed that, so it was not committed. Resume to go on without the change; it is kept as a patch.`);
     };
-    commitCheckpoint(opts.workDir, { stage, message, expectedBranch: opts.expectedBranch, beforeCommit: refuseOtherSpec });
+    commitCheckpoint(opts.workDir, { stage, message, expectedBranch: opts.expectedBranch, initiativeId: opts.initiativeId, beforeCommit: refuseOtherSpec });
   };
   const factoryRes = await runFactory({
     rootDir: opts.workDir,

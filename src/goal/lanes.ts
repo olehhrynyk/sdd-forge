@@ -1,18 +1,33 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { resolveRepoStateDir, resolveWorktreesDir, withFileLockSync } from "../factory/concurrency.ts";
+import {
+  assertNoConflicts,
+  assertOnBranch,
+  exactOutput,
+  type LeftoverPatch,
+  listed,
+  readInside,
+  repositoriesIn,
+  resetTo,
+  saveLeftovers,
+  some,
+  statInside,
+  WITHOUT_HOOKS,
+  withFreshIndex,
+} from "../factory/leftovers.ts";
 import { RunError, type ProblemCode } from "../factory/problems.ts";
 import { foldProtectedPath, isImmutableGovernancePath, matchesAllowedOutputPath } from "../factory/scope-guard.ts";
-import { quarantineAndResetCoordinatorWorktree } from "../factory/user-changes.ts";
 import { runCommand } from "../run-command.ts";
-import { assertOnBranch, changesBetween, isOwnRecord, WITHOUT_HOOKS } from "./branch-head.ts";
+import { changesBetween, isOwnRecord } from "./branch-head.ts";
 import { checkCandidateAlreadyMerged } from "./delivery.ts";
 import { installWorktreeLocalExcludes } from "./engines/direct-fix.ts";
 import { isDependencyFile } from "./plan.ts";
 import { resolveConfinedNoSymlink } from "./spec.ts";
 import type { GoalGroupRecord, GoalStatus } from "./types.ts";
+
+export { editedBytes, ignoredInTheWay, leftoversAfterMerge } from "../factory/leftovers.ts";
 
 /**
  * A lane is the folder and the branch of a group that is built next to others. This file has what lanes do with git and
@@ -113,8 +128,10 @@ const withWorktreeLock = <T>(rootDir: string, fn: () => T): T =>
 /** Opens the lane, and makes what is missing of it: the folder from the branch, and the branch from `startSha`. Returns the project's folder in it. */
 export function openLane(rootDir: string, { worktreeDir, branchName }: Lane, startSha: string): string {
   withWorktreeLock(rootDir, () => {
-    if (fs.existsSync(path.join(worktreeDir, ".git"))) return assertOwnedGoalWorktree(rootDir, worktreeDir, branchName);
-    fs.rmSync(worktreeDir, { recursive: true, force: true }); // Left by a `git worktree add` that was interrupted
+    if (isThere(worktreeDir)) {
+      assertLaneFolder(rootDir, worktreeDir);
+      return assertOwnedGoalWorktree(rootDir, worktreeDir, branchName);
+    }
     runGit(["worktree", "prune"], rootDir); // Git keeps a branch reserved for a folder that is gone
     const from = tipOf(rootDir, branchName) ? [worktreeDir, branchName] : ["-b", branchName, worktreeDir, startSha];
     const add = runGit(["worktree", "add", ...from], rootDir);
@@ -125,37 +142,91 @@ export function openLane(rootDir: string, { worktreeDir, branchName }: Lane, sta
   return workDir;
 }
 
-const isOpen = ({ worktreeDir }: Lane): boolean => fs.existsSync(path.join(worktreeDir, ".git"));
+/** An empty folder is what a `git worktree add` leaves that was interrupted. Git goes on with that one, and nothing is in it. */
+const isThere = (worktreeDir: string): boolean => {
+  const stat = fs.lstatSync(worktreeDir, { throwIfNoEntry: false });
+  return stat !== undefined && !(stat.isDirectory() && fs.readdirSync(worktreeDir).length === 0);
+};
 
-/** Throws unless a lane's folder, when it is there, is on the lane's own branch and in no unfinished merge. Before the lane is merged or removed. */
-export function assertLaneInPlace(rootDir: string, lane: Lane): void {
-  if (!isOpen(lane)) return;
-  assertOnBranch(lane.worktreeDir, lane.branchName);
-  assertOwnedGoalWorktree(rootDir, lane.worktreeDir, lane.branchName);
-  assertNoConflicts(lane.worktreeDir);
+/**
+ * Throws unless a folder is a worktree of this repository, by what both of them say: its `.git` file names the entry that
+ * the repository has about it, and that entry names the folder. Without that git cannot say what in it is in no commit.
+ */
+function assertLaneFolder(rootDir: string, worktreeDir: string): void {
+  const refuse = (why: string): never => {
+    throw new RunError("merge-refused", `${worktreeDir} is the folder of a group, but ${why}. So nobody can tell what in it is in no commit, and it was neither used nor removed. Keep what you need of it, remove it yourself, and resume.`);
+  };
+  const real = (file: string): string | null => {
+    try {
+      return fs.realpathSync(file);
+    } catch {
+      return null;
+    }
+  };
+  if (!fs.lstatSync(worktreeDir).isDirectory()) refuse("it is no folder any more");
+  const link = path.join(worktreeDir, ".git");
+  if (!fs.lstatSync(link, { throwIfNoEntry: false })?.isFile()) refuse("its '.git' file is gone");
+  const named = /^gitdir: (.+?)\r?\n?$/.exec(fs.readFileSync(link, "utf8"))?.[1];
+  const entry = named ? real(path.resolve(worktreeDir, named)) : null;
+  const common = runGit(["rev-parse", "--git-common-dir"], rootDir);
+  if (!common.ok) throw new RunError("environment", `git rev-parse failed in ${rootDir}: ${common.stderr}`);
+  if (!entry || path.dirname(entry) !== path.join(fs.realpathSync(path.resolve(rootDir, common.stdout)), "worktrees")) refuse("its '.git' file does not lead to this repository");
+  const back = path.join(entry!, "gitdir");
+  const folder = real(worktreeDir);
+  if (!fs.existsSync(back) || real(path.resolve(entry!, fs.readFileSync(back, "utf8").trim())) !== path.join(folder!, ".git")) refuse("this repository has another folder for it");
+  const inside = runGit(["rev-parse", "--is-inside-work-tree"], worktreeDir);
+  const top = runGit(["rev-parse", "--show-toplevel"], worktreeDir);
+  if (inside.stdout !== "true" || !top.ok || real(top.stdout) !== folder) refuse("git does not take it for a worktree");
+}
+
+/** Throws unless a lane's folder, when it is there, is one of this repository, on the lane's own branch and in no unfinished merge. Before the lane is merged or removed. */
+export function assertLaneInPlace(rootDir: string, { worktreeDir, branchName }: Lane): void {
+  if (!isThere(worktreeDir)) return;
+  assertLaneFolder(rootDir, worktreeDir);
+  assertOnBranch(worktreeDir, branchName);
+  assertOwnedGoalWorktree(rootDir, worktreeDir, branchName);
+  assertNoConflicts(worktreeDir);
+}
+
+/** A patch cannot keep a repository, and git says nothing about one in a folder that it ignores. */
+function assertNoOtherRepository(worktreeDir: string): void {
+  let found: string[];
+  try {
+    found = repositoriesIn(worktreeDir);
+  } catch (err) {
+    throw new RunError("merge-refused", `${worktreeDir} was not removed, because not all of it can be read: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (found.length > 0) throw new RunError("merge-refused", `${worktreeDir} was not removed, because there is another git repository in it: ${some(found)}. A patch cannot keep it. Move it away, and resume.`);
 }
 
 /**
  * Removes the folder and the branch. What is gone already is no error. `keep` gets what is in the folder and in no commit,
- * before anything is removed; without it such a folder is refused, as is one that somebody switched to another branch.
+ * before anything is removed; without it such a folder is refused, as is one that somebody switched to another branch, one
+ * that is not at `expectedTip`, and one that git does not know. Only git removes the folder, and only when nothing is in it
+ * that a commit does not have. What git ignores goes with it, but no other repository.
  */
-export function removeLane(rootDir: string, lane: Lane, keep?: (patch: LeftoverPatch) => void): void {
+export function removeLane(rootDir: string, lane: Lane, keep?: (patch: LeftoverPatch) => void, expectedTip?: string): void {
   const { worktreeDir, branchName } = lane;
   if (!branchName.startsWith(`${LANES}/`) || !worktreeDir.split(path.sep).includes(LANES)) {
     throw new RunError("environment", `Refused to remove '${worktreeDir}' and '${branchName}': they are not the folder and the branch of a group.`);
   }
   withWorktreeLock(rootDir, () => {
-    assertLaneInPlace(rootDir, lane);
-    if (isOpen(lane)) {
-      const tip = headOf(worktreeDir);
-      const repositories = listed(exactOutput(worktreeDir, ["ls-files", "--others", "--exclude-standard", "-z"])).filter((file) => file.endsWith("/"));
-      if (repositories.length > 0) throw new RunError("merge-refused", `${worktreeDir} was not removed, because there is another git repository in it: ${some(repositories)}. A patch cannot keep it. Move it away, and resume.`);
-      const { patches } = leftoversAfterMerge(worktreeDir, tip, tip);
-      if (patches.length > 0 && !keep) throw new RunError("merge-refused", `${worktreeDir} was not removed, because it has changes that are in no commit: ${some(patches.flatMap((p) => p.files))}.`);
-      for (const patch of patches) keep!(patch);
+    if (isThere(worktreeDir)) {
+      const assertRemovable = () => {
+        assertLaneInPlace(rootDir, lane);
+        assertNoOtherRepository(worktreeDir);
+      };
+      assertRemovable();
+      const at = { tipSha: expectedTip ?? headOf(worktreeDir), branch: branchName };
+      const { clean, unseen } = saveLeftovers(worktreeDir, { ...at, oldSha: at.tipSha }, (patch) => {
+        if (!keep) throw new RunError("merge-refused", `${worktreeDir} was not removed, because it has changes that are in no commit: ${some(patch.files)}.`);
+        keep(patch);
+      });
+      assertRemovable(); // Whoever was told about the patches can have used the folder
+      if (!clean) resetTo(worktreeDir, at, unseen, true);
+      const removed = runGit([...WITHOUT_HOOKS, "worktree", "remove", worktreeDir], rootDir); // Not `--force`: so git looks for changes once more
+      if (!removed.ok) throw new RunError("merge-refused", `${worktreeDir} was not removed, because git refused that: ${removed.stderr}`);
     }
-    runGit(["worktree", "remove", "--force", worktreeDir], rootDir);
-    fs.rmSync(worktreeDir, { recursive: true, force: true });
     runGit(["worktree", "prune"], rootDir);
     runGit(["branch", "-D", branchName], rootDir);
   });
@@ -195,8 +266,6 @@ function refusedChanges(changes: Map<string, string>, { initiativeId, outputPath
 
 export type GroupMerge = { ok: true; commitSha: string; treeSha: string } | { ok: false; detail: string; /** No merge by hand helps, because the group did what it may not. */ outOfScope?: boolean };
 
-const some = (items: string[]): string => `${items.slice(0, 10).join(", ")}${items.length > 10 ? `, and ${items.length - 10} more` : ""}`;
-
 /**
  * Makes the commit that brings a group into the goal's branch, and touches neither a branch nor a folder. Refused when
  * anything between the group's base and its head is out of its scope, whoever committed it; when git cannot merge it; and
@@ -234,6 +303,7 @@ export function advanceBranch(workDir: string, branchName: string, commitSha: st
   const moved = runGit(["update-ref", `refs/heads/${branchName}`, commitSha, oldSha], workDir);
   if (!moved.ok) return { ok: false, detail: moved.stderr };
   assertOnBranch(workDir, branchName); // Git may have run a hook
+  assertNoConflicts(workDir);
   git(workDir, "reset", "--hard", commitSha);
   return { ok: true, detail: "" };
 }
@@ -245,247 +315,12 @@ export function integrationState(workDir: string, tip: string, intent: { oldHead
   return parents === `${intent.oldHeadSha} ${intent.groupHeadSha}` && git(workDir, "rev-parse", `${tip}^{tree}`) === intent.expectedTreeSha ? "merged" : "unclear";
 }
 
-interface ExactOptions {
-  env?: Record<string, string | undefined>;
-  stdin?: Uint8Array;
-}
-/** The whole output of git. `git` above takes the white space at the end away, which a patch needs. */
-function exactOutput(cwd: string, args: string[], options: ExactOptions = {}): Buffer {
-  const proc = runCommand(["git", ...WITHOUT_HOOKS, ...args], { cwd, ...options });
-  if (proc.exitCode !== 0) throw new RunError("environment", `git ${args[0]} failed in ${cwd}: ${proc.stderr.toString().trim()}`);
-  return proc.stdout; // As it is, because a patch can have lines that are not UTF-8
-}
-
-/** Runs `work` with an index of its own, so the one of the folder stays as it is. A new index knows no file yet, so git reads all of them. */
-function withFreshIndex<T>(workDir: string, commit: string, work: (gitWithIndex: (args: string[], stdin?: Uint8Array) => Buffer) => T, moreEnv: Record<string, string> = {}): T {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-lane-index-"));
-  const env = { ...process.env, GIT_INDEX_FILE: path.join(dir, "index"), ...moreEnv };
-  try {
-    const run = (args: string[], stdin?: Uint8Array): Buffer => exactOutput(workDir, args, { env, stdin });
-    run(["read-tree", commit]);
-    return work(run);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-const listed = (zeroSeparated: string | Buffer): string[] => zeroSeparated.toString().split("\0").filter(Boolean);
-
-/** What was found in the goal's folder, as a patch that applies to the merge by itself. */
-export interface LeftoverPatch {
-  /** `ignored`: files that git ignores, at a path that the merge writes to. */
-  kind: "staged" | "worktree" | "untracked" | "ignored";
-  files: string[];
-  patch: Buffer;
-}
-
-const DIFF = ["diff", "--cached", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"];
-
-/** Both forms of `files` count from `worktreeDir`, which is the top of the worktree. Null when nothing differs. */
-function leftover(kind: LeftoverPatch["kind"], worktreeDir: string, tipSha: string, files: string[], patch: Buffer, note = ""): LeftoverPatch | null {
-  if (patch.length === 0) return null;
-  const header = `# ${kind} in ${worktreeDir} after ${tipSha}: ${files.map((file) => JSON.stringify(file)).join(", ")}${note}\n`;
-  return { kind, files, patch: Buffer.concat([Buffer.from(header), patch]) };
-}
-
-/** Null when it is not there. That is so too when a folder on the way is a symlink: what is behind it is not in the worktree. */
-function statInside(top: string, file: string): fs.Stats | null {
-  let at = top;
-  for (const folder of file.replace(/\/$/, "").split("/").slice(0, -1)) {
-    at = path.join(at, folder);
-    if (!fs.lstatSync(at, { throwIfNoEntry: false })?.isDirectory()) return null;
-  }
-  return fs.lstatSync(path.join(top, file.replace(/\/$/, "")), { throwIfNoEntry: false }) ?? null;
-}
-
-/** The very bytes of a file, or where a symlink leads to. Null for anything else, and for what is not there (see `statInside`). */
-function readInside(top: string, file: string): Buffer | null {
-  const stat = statInside(top, file);
-  if (stat?.isSymbolicLink()) return fs.readlinkSync(path.join(top, file), "buffer");
-  return stat?.isFile() ? fs.readFileSync(path.join(top, file)) : null;
-}
-
-/**
- * Files that git tracks in `treeSha` and that do not have the very bytes on disk that git writes for them. `git diff` does
- * not tell all of them: with `text eol=lf`, a file with other line ends is the same to it. `only`: no other file is read.
- */
-export function editedBytes(worktreeDir: string, treeSha: string, only?: ReadonlySet<string>): string[] {
-  const algorithm = treeSha.length === 64 ? "sha256" : "sha1";
-  const isBlob = (sha: string, bytes: Buffer) => crypto.createHash(algorithm).update(`blob ${bytes.length}\0`).update(bytes).digest("hex") === sha;
-  const differ = listed(exactOutput(worktreeDir, ["ls-tree", "-r", "-z", "--full-tree", treeSha])).flatMap((entry) => {
-    const tab = entry.indexOf("\t");
-    const [, type, sha] = entry.slice(0, tab).split(" ");
-    const file = entry.slice(tab + 1);
-    if (type !== "blob" || (only && !only.has(file))) return [];
-    const bytes = readInside(worktreeDir, file);
-    return bytes === null || isBlob(sha, bytes) ? [] : [file];
-  });
-  if (differ.length === 0) return [];
-  // Git may write something else than it has in the commit (`eol=crlf`, filters), so it writes these ones once more
-  const written = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-lane-files-"));
-  try {
-    withFreshIndex(worktreeDir, treeSha, (run) => run(["checkout-index", "-z", "--stdin", `--prefix=${written}/`], Buffer.from(`${differ.join("\0")}\0`)), { GIT_ATTR_SOURCE: treeSha }); // Not the .gitattributes on disk: that can be changed too
-    return differ.filter((file) => !readInside(written, file)?.equals(readInside(worktreeDir, file)!));
-  } finally {
-    fs.rmSync(written, { recursive: true, force: true });
-  }
-}
-
-/** These files as a patch that applies to `commitSha`, byte by byte as they are on disk. */
-export const editedPatch = (worktreeDir: string, commitSha: string, files: string[]): LeftoverPatch | null =>
-  leftover("worktree", worktreeDir, commitSha, files, patchFromDisk(worktreeDir, commitSha, files));
-
-/**
- * The git objects of files with the very bytes that are on disk. `git add` would convert them first (`.gitattributes`,
- * `core.autocrlf`, filters), and then nobody could get the line ends back that somebody had there.
- */
-function rawObjects(worktreeDir: string, files: string[]): Map<string, string> {
-  const hash = (args: string[], stdin?: Uint8Array): string[] => exactOutput(worktreeDir, ["hash-object", "-w", "--no-filters", ...args], { stdin }).toString().trim().split("\n");
-  const objects = new Map<string, string>();
-  const plain = files.filter((file) => !/^"|\n/.test(file) && statInside(worktreeDir, file)?.isFile());
-  if (plain.length > 0) {
-    const shas = hash(["--stdin-paths"], Buffer.from(`${plain.join("\n")}\n`));
-    if (shas.length !== plain.length) throw new RunError("environment", `git hash-object did not read all files in ${worktreeDir}.`);
-    plain.forEach((file, i) => objects.set(file, shas[i]));
-  }
-  for (const file of files.filter((f) => !objects.has(f))) {
-    const bytes = readInside(worktreeDir, file);
-    if (bytes) objects.set(file, hash(["--stdin"], bytes)[0]);
-  }
-  return objects;
-}
-
-/** From `tipSha` to what is on disk, for these files only and byte by byte. A file behind a symlink is gone, and nothing is read there. */
-function patchFromDisk(worktreeDir: string, tipSha: string, files: string[]): Buffer {
-  if (files.length === 0) return Buffer.alloc(0);
-  const objects = rawObjects(worktreeDir, files);
-  const entries = files.map((file) => {
-    const sha = objects.get(file);
-    const full = path.join(worktreeDir, file);
-    const stat = statInside(worktreeDir, file);
-    if (sha && stat) {
-      return `${stat.isSymbolicLink() ? "120000" : stat.mode & 0o100 ? "100755" : "100644"} ${sha}\t${file}\0`;
-    }
-    // Another repository in the folder. Its files stay on disk, because `git clean -fd` does not go in there
-    const nested = stat?.isDirectory() && fs.existsSync(path.join(full, ".git")) ? runGit(["rev-parse", "--verify", "HEAD"], full).stdout : "";
-    if (file.endsWith("/")) return nested ? `160000 ${nested}\t${file.slice(0, -1)}\0` : "";
-    return nested ? `160000 ${nested}\t${file}\0` : `0 ${"0".repeat(tipSha.length)}\t${file}\0`; // It is gone
-  });
-  return withFreshIndex(worktreeDir, tipSha, (run) => {
-    run(["update-index", "-z", "--index-info"], Buffer.from(entries.join("")));
-    return run([...DIFF, tipSha]);
-  });
-}
-
-/** Files with a merge conflict in the index. Each side of them is only there, so no reset may run over it. */
-export const unmergedFiles = (worktreeDir: string): string[] =>
-  [...new Set(listed(exactOutput(worktreeDir, ["ls-files", "--unmerged", "-z"])).map((entry) => entry.slice(entry.indexOf("\t") + 1)))];
-
-/** Before anything is saved, reset or removed in a folder, whatever the reason is. */
-export function assertNoConflicts(worktreeDir: string): void {
-  const files = unmergedFiles(worktreeDir);
-  if (files.length === 0) return;
-  throw new RunError(
-    "merge-refused",
-    `There are merge conflicts in ${worktreeDir}: ${some(files)}. Nothing was changed. Keep what you need of them, end the merge there ('git merge --abort', or 'git reset'), and resume.`,
-  );
-}
-
-/**
- * Saves what an interrupted run, or a person, left uncommitted in a folder of the coordinator, and resets the folder to its
- * last commit. Conflicts are refused before. What git ignores stays, but at the path of a file that git tracks the reset
- * would remove it, so then it is saved too.
- */
-export function resetToLastCommit(worktreeDir: string, writePatch: (tag: string, content: string | Buffer) => string, tag: string): ReturnType<typeof quarantineAndResetCoordinatorWorktree> {
-  assertNoConflicts(worktreeDir);
-  const isDirty = exactOutput(worktreeDir, ["status", "--porcelain"]).length > 0;
-  const ignored = isDirty ? ignoredInTheWay(worktreeDir, git(worktreeDir, "write-tree"), headOf(worktreeDir)) : null;
-  if (ignored) writePatch(`${tag}-ignored`, ignored.patch);
-  return quarantineAndResetCoordinatorWorktree(worktreeDir, writePatch, tag);
-}
-
-/**
- * Files that git ignores and that `git reset --hard <tipSha>` would write over or remove without a word, because the commit
- * has a file there, a folder of that name, or a file where theirs has a folder. `indexTree` says what git tracks now.
- */
-export function ignoredInTheWay(worktreeDir: string, indexTree: string, tipSha: string): LeftoverPatch | null {
-  const { ignored, repositories } = withFreshIndex(worktreeDir, indexTree, (run) => ({
-    ignored: listed(run(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])),
-    repositories: listed(run(["ls-files", "--others", "-z"])).filter((file) => file.endsWith("/")),
-  }));
-  const inTip = listed(exactOutput(worktreeDir, ["ls-tree", "-r", "-z", tipSha]));
-  // Git does not name a repository in the place of a file that it tracks. One that the commit has as such (160000) stays there
-  const blobs = inTip.filter((entry) => !entry.startsWith("160000 ")).map((entry) => entry.slice(entry.indexOf("\t") + 1));
-  repositories.push(...blobs.filter((file) => statInside(worktreeDir, file)?.isDirectory() && fs.existsSync(path.join(worktreeDir, file, ".git"))));
-  if (ignored.length === 0 && repositories.length === 0) return null;
-  const ignoresCase = runGit(["config", "--bool", "--get", "core.ignorecase"], worktreeDir).stdout === "true";
-  const same = (file: string): string => (ignoresCase ? foldProtectedPath(file) : file);
-  const foldersOf = (file: string): string[] => file.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join("/"));
-  const files = new Set(inTip.map((entry) => same(entry.slice(entry.indexOf("\t") + 1))));
-  const folders = new Set([...files].flatMap(foldersOf));
-  const submodules = new Set(inTip.filter((entry) => entry.startsWith("160000 ")).map((entry) => same(entry.slice(entry.indexOf("\t") + 1))));
-  const isInTheWay = (file: string): boolean => {
-    const name = same(file.replace(/\/$/, ""));
-    if (file.endsWith("/") && submodules.has(name)) return false;
-    return files.has(name) || folders.has(name) || foldersOf(name).some((folder) => files.has(folder));
-  };
-  const replaced = repositories.filter((dir) => isInTheWay(dir));
-  if (replaced.length > 0) {
-    throw new RunError("merge-refused", `There is another git repository in ${worktreeDir} where ${tipSha.slice(0, 8)} has files: ${some(replaced)}. A patch cannot keep it, so nothing was changed. Move it away, and resume.`);
-  }
-  const inTheWay = ignored.filter(isInTheWay);
-  return leftover("ignored", worktreeDir, tipSha, inTheWay, patchFromDisk(worktreeDir, tipSha, inTheWay));
-}
-
-/**
- * How a crash, and whoever worked there since, left the goal's folder after a merge moved its branch from `oldSha` to
- * `tipSha`. Only two states need nothing to be kept: index and files are both exactly the merge, or both exactly the commit
- * before it, because `reset --hard` had not run yet. In any other state everything that is not as in the merge is kept,
- * also when it looks like the commit before: somebody may have put a file back on purpose. What is staged, what is on disk,
- * what git does not track and what it ignores are patches of their own, because a file can have a different version in each.
- * An index with conflicts cannot be kept as a patch: ask `unmergedFiles` first. `unseen` are files of the patches that git
- * takes for unchanged, so `reset --hard` can leave them as they are.
- */
-export function leftoversAfterMerge(worktreeDir: string, oldSha: string, tipSha: string): { clean: boolean; patches: LeftoverPatch[]; unseen: string[] } {
-  const treeOf = (sha: string): string => git(worktreeDir, "rev-parse", "--verify", `${sha}^{tree}`);
-  const indexTree = git(worktreeDir, "write-tree"); // Fails while the index has conflicts
-  // With an index of its own: the one of the folder can be told to look away (`--assume-unchanged`), or know a file only by name (`git add -N`)
-  const { changed, untracked } = withFreshIndex(worktreeDir, indexTree, (run) => ({
-    changed: listed(run(["diff", "--name-only", "--no-renames", "-z"])),
-    untracked: listed(run(["ls-files", "--others", "--exclude-standard", "-z"])),
-  }));
-  const unseen = editedBytes(worktreeDir, indexTree).filter((file) => !changed.includes(file));
-  const onDisk = [...changed, ...unseen];
-  const isMerge = indexTree === treeOf(tipSha);
-  if (onDisk.length === 0 && untracked.length === 0 && isMerge) return { clean: true, patches: [], unseen };
-  const ignored = ignoredInTheWay(worktreeDir, indexTree, tipSha);
-  const isBefore = indexTree === treeOf(oldSha);
-  if (onDisk.length === 0 && untracked.length === 0 && isBefore) return { clean: false, patches: ignored ? [ignored] : [], unseen };
-
-  const staged = listed(git(worktreeDir, "diff", "--cached", "--name-only", "--no-renames", "-z", tipSha));
-  const note = isBefore ? "\n# The index was as before the merge, so this can be only what the crash left: it takes the merge back." : "";
-  return {
-    clean: false,
-    unseen,
-    patches: [
-      leftover("staged", worktreeDir, tipSha, staged, exactOutput(worktreeDir, [...DIFF, tipSha]), note),
-      leftover("worktree", worktreeDir, tipSha, onDisk, patchFromDisk(worktreeDir, tipSha, onDisk)),
-      leftover("untracked", worktreeDir, tipSha, untracked, patchFromDisk(worktreeDir, tipSha, untracked)),
-      ignored,
-    ].filter((patch) => patch !== null),
-  };
-}
-
-/** Makes the folder exactly `commitSha`. Everything that is in no commit has been saved before; `unseen` comes from `leftoversAfterMerge`. */
-export function resetTo(worktreeDir: string, commitSha: string, unseen: string[], removeUntracked: boolean): void {
-  for (const file of unseen) if (statInside(worktreeDir, file)) fs.rmSync(path.join(worktreeDir, file));
-  git(worktreeDir, "reset", "--hard", commitSha);
-  if (removeUntracked) git(worktreeDir, "clean", "-fd");
-}
-
 // --- A checkout for tests ---------------------------------------------------------------------------------------------
 
-/** A folder with exactly `commitSha` and no branch, for as long as `work` takes. One that a killed run left is replaced. Hooks of the project do not run when it is made. */
+/**
+ * A folder with exactly `commitSha` and no branch, for as long as `work` takes. One that a killed run left is replaced. Hooks
+ * of the project do not run when it is made, and it has all files, also when the person works with a sparse checkout.
+ */
 export async function withDetachedCheckout<T>(rootDir: string, runId: string, name: string, commitSha: string, work: (workDir: string) => Promise<T>): Promise<T> {
   const folder = path.join(resolveWorktreesDir(), LANES, runId, name);
   const remove = () => {
@@ -495,7 +330,7 @@ export async function withDetachedCheckout<T>(rootDir: string, runId: string, na
   };
   withWorktreeLock(rootDir, () => {
     remove();
-    const add = runGit([...WITHOUT_HOOKS, "worktree", "add", "--detach", folder, commitSha], rootDir);
+    const add = runGit([...WITHOUT_HOOKS, "-c", "core.sparseCheckout=false", "worktree", "add", "--detach", folder, commitSha], rootDir);
     if (!add.ok) throw new RunError("environment", `Failed to create the worktree '${folder}' for tests: ${add.stderr}`);
   });
   try {
