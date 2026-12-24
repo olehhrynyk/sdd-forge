@@ -363,7 +363,16 @@ function draftFromAnswer(text: string, { rootDir, baseSha, spec, specSha, delive
 
 // --- The Architect ------------------------------------------------------------------------------------------------
 
-const architectObjective = (fix: { max_files: number; max_lines: number }): string => `Plan how the goal in the Goal Contract is reached and how every expected outcome is proven. You plan only: change no file and run nothing. A person reads your plan, and the commands in it, before anything of it runs.
+const MODE_A_RULES = `
+Delivery ("mode_a_prs"): every group becomes a pull request of its own. So here the rule of one group does not hold:
+- Make one group for each part that can be reviewed, verified and merged by itself. A group is verified alone, on top of the groups it depends on, before its pull request opens.
+- Give every group at least one entry in "outcome_ids", and only outcomes that hold as soon as this group and those it depends on are in.
+- Put an outcome that needs several independent groups together into "executionPlan.whole_goal_outcome_ids". It is verified after all of them are merged.
+- "depends_on" decides the order of the pull requests. With "artifact" a group is stacked on the pull request of the group before it. With "approval" or "mutex", and when it needs the artifacts of several independent groups, it waits until those are merged. So prefer a chain or independent groups.
+- New shared checkers in ".sdd/checkers/" belong to a prerequisite group of their own: name them in its "output_paths", and let every group that uses them depend on it with reason "artifact". That group writes them; "checkers" below takes no path in ".sdd/".
+`;
+
+const architectObjective = (fix: { max_files: number; max_lines: number }, deliveryMode: GoalDeliveryMode): string => `Plan how the goal in the Goal Contract is reached and how every expected outcome is proven. You plan only: change no file and run nothing. A person reads your plan, and the commands in it, before anything of it runs.
 
 What you understood ("executionPlan"). The person reads this first, to catch a misunderstanding before they approve:
 - "intent_restatement": 1 to 3 sentences in your own words: which problem is solved, for whom, and what is different afterwards.
@@ -372,11 +381,11 @@ What you understood ("executionPlan"). The person reads this first, to catch a m
 Groups of work ("executionPlan.groups"):
 - Use ONE group. Its "id" has small letters, digits, "_" and "-" only. Split only when parts need different engines, or when one part has to be finished and checked before another can start; say why in the objective of the later group.
 - "engine": "direct-fix" for a small change whose files you can name (at most ${fix.max_files} files and ${fix.max_lines} lines; list them in "output_paths"), otherwise "sdd-full". There are no other engines.
-- "outcome_ids": which outcomes the group brings about. Every outcome of the contract must be in at least one group.
+- "outcome_ids": which outcomes the group brings about. Every outcome of the contract must be in at least one group, or in "executionPlan.whole_goal_outcome_ids": a list, without duplicates, of outcomes that only several groups together bring about.
 - "depends_on": [{"from": "<group id>", "reason": "artifact" | "approval" | "mutex", "ref": "<what exactly>"}]. No cycles.
 - "file_hints": files worth reading first. Optional per group: "max_files", "max_lines", "undo_tier" ("NO_UNDO", "CLEANUP_UNDO" or "ONE_CLICK_UNDO").
 - A new dependency or tool goes into "executionPlan.oss_proposals" with "package", "ecosystem" ("npm", "pip", "cargo" or "binary"), "version" (in quotes), "license", "rationale" and, if known, "publisher", "registry_url" and "integrity".
-
+${deliveryMode === "mode_a_prs" ? MODE_A_RULES : ""}
 Proof of the outcomes ("verificationBindings"), exactly one per outcome:
 - "verification_kind" is the one in the contract. Thresholds, assertions, fixtures and test counts may be stricter than in the contract, never weaker.
 - "argv" is one command as a list, run without a shell. An outcome of kind "human_signoff" has none.
@@ -546,7 +555,7 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
         workerPreamblePath: CONSTITUTION,
         pointers,
         inlineContext: refused ? [...context, refused] : context,
-        objective: architectObjective({ max_files: 8, max_lines: 300, ...project.config.governance.fix_limits }), // Same defaults as `sdd fix`
+        objective: architectObjective({ max_files: 8, max_lines: 300, ...project.config.governance.fix_limits }, opts.deliveryMode ?? "local_handoff"), // Same defaults as `sdd fix`
         timeoutMs: opts.timeoutMs ?? timeLimits(project.config.factory, { preset: opts.preset }).agentMs,
         accessMode: "readonly",
         mcpPolicy: project.config.factory?.mcp_policy,
