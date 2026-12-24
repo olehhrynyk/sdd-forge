@@ -84,6 +84,7 @@ export function formatDraftedPlan(goalId: string, drafts: Pick<ArchitectDrafts, 
     ...verificationPlan.bindings.flatMap((b) => [
       `  ${visible(b.outcome_id)} [${b.verification_kind}]: ${b.argv ? visible(JSON.stringify(b.argv)) : "a person decides"}`,
       ...(b.env_values && Object.keys(b.env_values).length > 0 ? [`    environment: ${visible(JSON.stringify(b.env_values))}`] : []),
+      ...(b.service_harness ? [`    next to this service: ${visible(JSON.stringify(b.service_harness))}`] : []),
       ...(b.pinned_checkers?.length ? [`    pinned: ${b.pinned_checkers.map((p) => `${visible(p.path)}${checkers.some((c) => c.path === p.path) ? " (new)" : ""}`).join(", ")}`] : []),
     ]),
     "",

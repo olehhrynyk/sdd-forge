@@ -1,6 +1,6 @@
 # Goal & Outcome-Driven Development — Implementation RFC (v4.1)
 
-> **Status:** Step 0 prerequisite fixes, **Phase 1**, and **Phase 2A** implemented & verified (`PRAGMA user_version = 4` SQLite store, draft-only Architect + serial DAG, `direct-fix` engine, frozen-candidate Mode B PR delivery + merge-only base-refresh, pure `baseSha` Context-Graph, and SQLite cross-group settled findings). Slices 1 to 3 of **Phase 2B** are implemented as well (`PRAGMA user_version = 7`): intent restatement and truth map, independent groups that are built at the same time (`--max-parallel`, default 1), and a pull request for each group (`--delivery mode_a_prs`). The rest of Phase 2B and Phases 3–4 remain planned below.
+> **Status:** Step 0 prerequisite fixes, **Phase 1**, and **Phase 2A** implemented & verified (`PRAGMA user_version = 4` SQLite store, draft-only Architect + serial DAG, `direct-fix` engine, frozen-candidate Mode B PR delivery + merge-only base-refresh, pure `baseSha` Context-Graph, and SQLite cross-group settled findings). Slices 1 to 3 of **Phase 2B** are implemented as well (database version 7): intent restatement and truth map, independent groups that are built at the same time (`--max-parallel`, default 1), and a pull request for each group (`--delivery mode_a_prs`). Of slice 4, the service harness works, and the modules for the observer, steering notes and merge conflicts are there but not used by the coordinator yet (`PRAGMA user_version = 8`). The rest of Phase 2B and Phases 3–4 remain planned below.
 
 ---
 
@@ -96,7 +96,7 @@ A proof for `OUT-*` on `candidateSha` is valid **if and only if ALL hold**:
 4. **Structured Reporter Output & Exact Test IDs:** Names exact test IDs/targets and parses a **structured reporter artifact** (JSON / JUnit / TAP file written outside stdout truncation).
 5. **Strict Pass Criteria:** Exit code `0` AND `executed >= min_tests_executed` (`>= 1`) AND `failed === 0` AND `skipped === 0` (for required IDs) AND all structured thresholds met. Unresolved flakes transition to **`INCONCLUSIVE`**, never `VERIFIED`.
 6. **Worker-Written Tests Are Supporting Evidence Only:** Worker-authored tests cannot serve as the sole proof of an `OUT-*` unless explicitly promoted and pinned by a human at Plan Gate.
-7. **Content-Addressed Tree-SHA Proof Cache:** Every passing deterministic proof is indexed in `state.sqlite` by `sha256({ outcomeId, treeSha, checkerBlobsSha, verificationPlanSha, allowlistedEnvDigest })`. Identical `treeSha` reuses the proof across stages and clean merges at `$0.00`; any 1-byte tree/checker/plan/runtime change forces a fresh run. Outcomes marked `cacheable_by_tree: false` or `--no-proof-cache` always execute fresh.
+7. **Content-Addressed Tree-SHA Proof Cache:** Every passing deterministic proof is indexed in `state.sqlite` by `sha256({ outcomeId, treeSha, checkerBlobsSha, verificationPlanSha, allowlistedEnvDigest })`. Identical `treeSha` reuses the proof across stages and clean merges at `$0.00`; any 1-byte tree/checker/plan/runtime change forces a fresh run. Outcomes marked `cacheable_by_tree: false` or `--no-proof-cache` always execute fresh, and so do those with a `service_harness` unless their binding says `cacheable_by_tree: true`.
 
 ---
 
@@ -183,7 +183,7 @@ A proof for `OUT-*` on `candidateSha` is valid **if and only if ALL hold**:
 ### Phases 2B → 4
 - **Phase 2B:** Slice 1 is implemented, kept by `tests/goal-phase2b-slice1.test.ts`, and so are slice 2 (groups at the same time), kept by `tests/goal-phase2b-slice2-*.test.ts`, and slice 3 (a pull request for each group), kept by `tests/goal-phase2b-slice3-*.test.ts`. The other items are planned.
   - **Architect Intent Restatement (implemented):** `plan.yaml` can have `intent_restatement` and `assumptions_and_unknowns`. The Architect is asked for both, and `sdd goal plan --architect` prints them first (`src/goal/plan-report.ts`), so a misunderstood goal is caught before `gate_plan`. They stay optional: plans without them are valid and keep their hash.
-  - **Product Truth Map (implemented for the Architect, builders and reviewers):** An optional, committed `.sdd/truth-map.md` says which screens, routes and data sources are authoritative and which source wins. The Architect gets its text from the base commit, at most 16 KB of it, and the path; every worker of a group gets the path in its `pointers`. A symlink stops the goal before an agent starts (`src/goal/truth-map.ts`). No agent can create, change or delete it, like `.sdd/constitution.md`. Still planned: Service Harness and QA/reconcile bindings.
+  - **Product Truth Map (implemented for the Architect, builders and reviewers):** An optional, committed `.sdd/truth-map.md` says which screens, routes and data sources are authoritative and which source wins. The Architect gets its text from the base commit, at most 16 KB of it, and the path; every worker of a group gets the path in its `pointers`. A symlink stops the goal before an agent starts (`src/goal/truth-map.ts`). No agent can create, change or delete it, like `.sdd/constitution.md`. A `qa_browser` or `data_reconcile` check, and every check with a `service_harness`, gets the path in the verified checkout as `SDD_TRUTH_MAP_PATH`. A symlink there stops the verification before anything runs.
   - **Lockfiles without a parser (implemented):** `sdd goal approve --gate gate_oss_adoption --allow-lockfile-hash bun.lock=<sha256>,app/uv.lock=<sha256>` lets in exactly the content a person reviewed. Paths count from the top of the repository. The refusal of an unapproved lockfile names its path and SHA-256. A hash does not extend `--allow-manifests`: when that is given, it has to name the lockfile too, or the approval is refused. The hashes are in `binding_json` of the approval (database version 5), and the newest approval replaces the ones before it. It is about lockfiles only: changes of `pyproject.toml`, `Cargo.toml`, `go.mod`, `Gemfile` and `Pipfile` are still refused.
   - **Groups at the same time (implemented):** Independent `direct-fix` groups can be built side by side, each in a lane: a folder and a branch of its own. The coordinator (`src/goal/coordinator.ts`) decides when, and `src/goal/lanes.ts` has what lanes do with git.
 
@@ -230,7 +230,32 @@ A proof for `OUT-*` on `candidateSha` is valid **if and only if ALL hold**:
     | Whole goal | Once every group is merged and git shows all of them in the tip of the base branch, that commit is saved (`post_merge_evidence_json`) together with the project's tests that are owed on it. All outcomes, those in `whole_goal_outcome_ids` too, and `test_runner` have to pass there. Sign-offs of groups do not count for it. After a failure the goal stays in `post_merge_verifying`, and no group is built again. It is verified again on the next run, on the new tip when the base branch went on. |
 
     Not covered: a pull request that conflicts with the base branch, although nothing it builds on was open, has to be put right by a person on the provider. New checkers of the Architect outside of `.sdd/` are pinned and used for every verification, but no pull request brings them into the project.
-  - **Group Observer, Specialists, Service Harness & Steering:** Group Observer (`fast_path | adaptive | every_step`), Specialist spawning, Service Harness for runtime/UI checks, Mid-Run Steering, automated `conflict_resolver`, closed read-only Code Nodes, and isolated `poc` engine.
+  - **Service Harness (implemented):** A binding can have a `service_harness`, for a check that needs a running service (`src/goal/service-harness.ts`, kept by `tests/goal-phase2b-slice4-modules.test.ts`). `sdd goal plan --architect` prints it with the check, because approving the plan runs it.
+
+    ```yaml
+    service_harness:
+      start_argv: [bun, src/server.ts]            # without a shell, in the verified checkout
+      readiness_url: "http://127.0.0.1:${PORT}/health"  # or readiness_tcp_port: true
+      port_env: PORT                              # default
+      ready_timeout_ms: 15000                     # default; 500 to 120000
+      env_values: { DATABASE_URL: "sqlite:test.db" }
+    ```
+
+    | Part | What holds |
+    |---|---|
+    | Port | A free one on `127.0.0.1` for every run. `${PORT}` stands for it in `start_argv`, `readiness_url` and `env_values` of the harness, and in `argv` and `env_values` of the binding. Service and check get it as `port_env` and `SDD_SERVICE_PORT`, and the check gets the `readiness_url` as `SDD_SERVICE_URL`. |
+    | Ready | A 2xx or 3xx from `readiness_url`, or a connection. Only `127.0.0.1` and `localhost` are allowed, redirects are not followed, and no proxy is used. |
+    | Not ready | A service that ends early or cannot be started makes the outcome `FAIL`, with the end of its log; one that is not ready in time makes it `INCONCLUSIVE`. The check does not run then (exit code 126), so the baseline probe calls it broken and not red. |
+    | End | The service has a process group of its own. It gets `SIGTERM`, and `SIGKILL` after 2 seconds, with everything it started, also after an error and after Ctrl-C. |
+    | Log | `logs/service-<goal>-<outcome>-<time>.log` in the goal's state folder, named in the proof. |
+  - **Group Observer, Steering and `conflict_resolver` (modules only):** The coordinator does not call them yet, so `policy.observer_mode` and `policy.auto_resolve_conflicts` are checked and have no effect.
+
+    | Part | What holds |
+    |---|---|
+    | `src/goal/observer.ts` | `evaluateGroupTrajectory()` says `continue`, `inject_hint` or `escalate_human`. `fast_path` (default) costs nothing until something fails twice or after a repair, `adaptive` starts with the first failure, `every_step` always asks. The same failure twice after a repair is escalated without a call; times, ids and ports in it do not count, other numbers do. It never changes or approves a plan. Every decision after that point is kept in `goal_observer_events`. |
+    | Steering notes | `goal_steering_notes`: notes of a person for one group or for the whole goal. Each is consumed once, also one for the whole goal. |
+    | `src/goal/conflict-resolver.ts` | `resolveMergeConflict()` lets an agent resolve one merge in a folder of its own, and an agent of another vendor review it. The result is a commit with both parents that no branch has yet. Refused are leftover markers, a conflict that nobody touched, and every change that is out of scope or that the conflict did not have. An agent is not even asked when the conflict is in a protected file, a manifest, a lockfile or outside the `output_paths`. |
+  - **Planned:** Specialist spawning, closed read-only Code Nodes, and isolated `poc` engine.
   - **Eval Fixture Hygiene (implemented):** `sdd evolve ab` warns when the task of a fixture tells the agent that it is being tested (`A/B test`, `benchmark`, `eval`, `score this`, `candidate skill`), in its events and as `fixtureLintWarnings` in the report. It is a warning only.
 - **Phase 3:**
   - **Root-Cause Fingerprinting & Escalation Dossier:** Typed `fingerprintRootCause()`, combined Escalation Dossier, and optional fix-level attribution (`preventableAt`) on settled findings & failures.

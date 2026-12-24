@@ -22,10 +22,12 @@ import type {
   GoalGroupRecord,
   GoalGroupStatus,
   GoalIntegrationIntent,
+  GoalObserverEventRecord,
   GoalPendingCombination,
   GoalRefreshIntent,
   GoalRunRecord,
   GoalStatus,
+  GoalSteeringNoteRecord,
   GroupMergeEvidence,
   GroupPublicationIntent,
   GroupRefreshIntent,
@@ -40,7 +42,7 @@ import type {
 } from "./types.ts";
 
 /** Kept in `PRAGMA user_version`. */
-export const GOAL_DB_VERSION = 7;
+export const GOAL_DB_VERSION = 8;
 /** The group of everything a goal without an execution plan does. */
 export const DEFAULT_GROUP_ID = "default";
 export const PLAN_GATE_ID = "gate_plan";
@@ -80,6 +82,7 @@ const VERSION_7_COLUMNS: Record<string, Record<string, string>> = {
   goal_runs: { delivery_manifest_json: "TEXT", post_merge_evidence_json: "TEXT" },
   approvals: { group_id: "TEXT" },
 };
+const VERSION_8_TABLES = ["goal_steering_notes", "goal_observer_events"];
 /** The columns of the delivery fields that `fields` names, with their values. */
 const deliveryColumnsIn = (fields: GoalGroupDeliveryFields): Array<{ column: string; value: string | number | null }> =>
   GROUP_DELIVERY_FIELDS.flatMap((field) => {
@@ -472,7 +475,8 @@ export class GoalStore {
       Object.entries(VERSION_7_COLUMNS).every(([table, columns]) => {
         const present = this.columnsOf(table);
         return Object.keys(columns).every((column) => present.has(column));
-      });
+      }) &&
+      VERSION_8_TABLES.every((table) => this.columnsOf(table).size > 0);
     if (hasAll && this.runsWithoutCombination().length === 0) return;
     this.db
       .transaction(() => {
@@ -487,6 +491,7 @@ export class GoalStore {
         if (from < 5) this.addColumns("plan_approvals", { binding_json: "TEXT" });
         this.upgradeToVersion6();
         this.upgradeToVersion7();
+        this.upgradeToVersion8();
         this.db.exec(`PRAGMA user_version = ${GOAL_DB_VERSION};`);
       })
       .immediate();
@@ -497,6 +502,38 @@ export class GoalStore {
     for (const [name, type] of Object.entries(columns)) {
       if (!present.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type};`);
     }
+  }
+
+  private upgradeToVersion8(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS goal_steering_notes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        goal_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        group_id TEXT,
+        actor TEXT NOT NULL,
+        note TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        consumed_at TEXT,
+        consumed_by_group TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_steering_run ON goal_steering_notes(run_id, consumed_at, group_id);
+      CREATE TABLE IF NOT EXISTS goal_observer_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        goal_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        plan_revision INTEGER NOT NULL,
+        group_id TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        action TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        hint TEXT,
+        suggested_plan_adjustment TEXT,
+        invoked_llm INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_observer_run ON goal_observer_events(run_id, plan_revision, group_id);
+    `);
   }
 
   private upgradeToVersion7(): void {
@@ -2188,7 +2225,7 @@ export class GoalStore {
     });
   }
 
-  private provisionalWhere(runId: string, filter: ProvisionalFindingFilter): { where: string; values: Array<string | number> } {
+  private runFilter(runId: string, filter: ProvisionalFindingFilter): { where: string; values: Array<string | number> } {
     const columns: Array<[column: string, value: string | number | undefined]> = [
       ["run_id", runId],
       ["plan_revision", filter.planRevision],
@@ -2201,7 +2238,7 @@ export class GoalStore {
 
   /** In the order in which they were recorded. */
   listProvisionalFindings(runId: string, filter: ProvisionalFindingFilter = {}): ProvisionalFindingRecord[] {
-    const { where, values } = this.provisionalWhere(runId, filter);
+    const { where, values } = this.runFilter(runId, filter);
     const rows = this.db.query(`SELECT * FROM provisional_findings WHERE ${where} ORDER BY rowid ASC`).all(...values) as Array<Record<string, unknown>>;
     return rows.map((row) => ({
       runId: String(row.run_id),
@@ -2217,7 +2254,7 @@ export class GoalStore {
   }
 
   clearProvisionalFindings(runId: string, filter: ProvisionalFindingFilter = {}): void {
-    const { where, values } = this.provisionalWhere(runId, filter);
+    const { where, values } = this.runFilter(runId, filter);
     this.db.query(`DELETE FROM provisional_findings WHERE ${where}`).run(...values);
   }
 
@@ -2312,6 +2349,99 @@ export class GoalStore {
       integratedSha: textOrNull(row.integrated_sha),
       createdAt: String(row.created_at),
     };
+  }
+
+  /** Without a `groupId` the note is for the whole goal. An empty one is refused: a note for one group would reach all. */
+  addSteeringNote(input: { goalId: string; runId: string; groupId?: string | null; actor: string; note: string; now?: () => Date }): GoalSteeringNoteRecord {
+    const text = (value: string, what: string): string => {
+      const trimmed = value.trim();
+      if (!trimmed) throw new RunError("settings", `The ${what} of a steering note must not be empty.`);
+      return trimmed;
+    };
+    const record = {
+      goalId: input.goalId,
+      runId: input.runId,
+      groupId: input.groupId === undefined || input.groupId === null ? null : text(input.groupId, "group"),
+      actor: text(input.actor, "actor"),
+      note: text(input.note, "text"),
+      createdAt: (input.now ?? this.now)().toISOString(),
+    };
+    const res = this.db
+      .query("INSERT INTO goal_steering_notes (goal_id, run_id, group_id, actor, note, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(record.goalId, record.runId, record.groupId, record.actor, record.note, record.createdAt);
+    return { id: Number(res.lastInsertRowid), ...record, consumedAt: null, consumedByGroup: null };
+  }
+
+  /** The oldest first. With `groupId` those for that group and for the whole goal, with null only the latter, and without it all. */
+  listSteeringNotes(runId: string, opts: { groupId?: string | null; onlyUnconsumed?: boolean } = {}): GoalSteeringNoteRecord[] {
+    const { groupId, onlyUnconsumed } = opts;
+    const rows = this.db
+      .query(`
+        SELECT * FROM goal_steering_notes
+        WHERE run_id = ? ${groupId === undefined ? "" : "AND (group_id = ? OR group_id IS NULL)"} ${onlyUnconsumed ? "AND consumed_at IS NULL" : ""}
+        ORDER BY id ASC
+      `)
+      .all(runId, ...(groupId === undefined ? [] : [groupId])) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: Number(row.id),
+      goalId: String(row.goal_id),
+      runId: String(row.run_id),
+      groupId: textOrNull(row.group_id),
+      actor: String(row.actor),
+      note: String(row.note),
+      createdAt: String(row.created_at),
+      consumedAt: textOrNull(row.consumed_at),
+      consumedByGroup: textOrNull(row.consumed_by_group),
+    }));
+  }
+
+  /** How many of these notes this call consumed. One that was consumed before keeps its time and its group. */
+  consumeSteeringNotes(runId: string, noteIds: number[], consumedByGroup: string, now: () => Date = this.now): number {
+    if (!consumedByGroup.trim()) throw new RunError("settings", "The group that consumes steering notes must not be empty.");
+    const consumedAt = now().toISOString();
+    return this.transaction(() =>
+      this.db
+        .query("UPDATE goal_steering_notes SET consumed_at = ?, consumed_by_group = ? WHERE run_id = ? AND consumed_at IS NULL AND id IN (SELECT value FROM json_each(?))")
+        .run(consumedAt, consumedByGroup, runId, JSON.stringify(noteIds)).changes,
+    );
+  }
+
+  recordObserverEvent(
+    input: Omit<GoalObserverEventRecord, "id" | "createdAt" | "hint" | "suggestedPlanAdjustment"> & { hint?: string | null; suggestedPlanAdjustment?: string | null; now?: () => Date },
+  ): GoalObserverEventRecord {
+    const { now = this.now, ...event } = input;
+    const record = { ...event, hint: event.hint ?? null, suggestedPlanAdjustment: event.suggestedPlanAdjustment ?? null, createdAt: now().toISOString() };
+    const res = this.db
+      .query(`
+        INSERT INTO goal_observer_events (
+          goal_id, run_id, plan_revision, group_id, mode, action, reason, hint, suggested_plan_adjustment, invoked_llm, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        record.goalId, record.runId, record.planRevision, record.groupId, record.mode, record.action, record.reason,
+        record.hint, record.suggestedPlanAdjustment, record.invokedLlm ? 1 : 0, record.createdAt,
+      );
+    return { id: Number(res.lastInsertRowid), ...record };
+  }
+
+  /** The oldest first. */
+  listObserverEvents(runId: string, opts: { planRevision?: number; groupId?: string } = {}): GoalObserverEventRecord[] {
+    const { where, values } = this.runFilter(runId, { planRevision: opts.planRevision, groupId: opts.groupId });
+    const rows = this.db.query(`SELECT * FROM goal_observer_events WHERE ${where} ORDER BY id ASC`).all(...values) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: Number(row.id),
+      goalId: String(row.goal_id),
+      runId: String(row.run_id),
+      planRevision: Number(row.plan_revision),
+      groupId: String(row.group_id),
+      mode: String(row.mode) as GoalObserverEventRecord["mode"],
+      action: String(row.action) as GoalObserverEventRecord["action"],
+      reason: String(row.reason),
+      hint: textOrNull(row.hint),
+      suggestedPlanAdjustment: textOrNull(row.suggested_plan_adjustment),
+      invokedLlm: Number(row.invoked_llm) === 1,
+      createdAt: String(row.created_at),
+    }));
   }
 
   transaction<T>(fn: () => T): T {

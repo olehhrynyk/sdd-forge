@@ -5,10 +5,12 @@ import { resolveWorktreesDir } from "../factory/concurrency.ts";
 import { WITHOUT_HOOKS } from "../factory/leftovers.ts";
 import { RunError } from "../factory/problems.ts";
 import { runCommand } from "../run-command.ts";
-import { buildAllowlistedVerificationEnv, runArgvAllowlisted } from "../tools-runner.ts";
+import { type AllowlistedArgvRunResult, buildAllowlistedVerificationEnv, runArgvAllowlisted } from "../tools-runner.ts";
 import { canonicalJson, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, sha256Text } from "./spec.ts";
 export { resolveConfinedNoSymlink };
+import { ServiceHarnessError, substitutePort, withServiceHarness } from "./service-harness.ts";
 import type { GoalStore } from "./store.ts";
+import { truthMapFile } from "./truth-map.ts";
 import type {
   GoalOutcomeIntent,
   GoalSpec,
@@ -121,9 +123,13 @@ export function computeAllowlistedEnvDigestWithCacheability(binding: Verificatio
   for (const key of Object.keys(env).sort()) {
     sortedEnvValues[key] = env[key];
   }
-  const binary = binding.argv?.[0] ?? "";
-  const resolvedBin = binary ? (Bun.which(binary, { PATH: env.PATH }) ?? binary) : "";
+  const resolve = (binary: string) => (binary ? (Bun.which(binary, { PATH: env.PATH }) ?? binary) : "");
+  const resolvedBin = resolve(binding.argv?.[0] ?? "");
   const resolvedBinDigest = computeExecutableIdentityDigest(resolvedBin);
+  // What the service is and which program runs it decide the verdict as much as the check itself
+  const harness = binding.service_harness;
+  const serviceBin = harness ? resolve(harness.start_argv[0] ?? "") : "";
+  const serviceBinDigest = computeExecutableIdentityDigest(serviceBin);
   const digest = sha256Text(
     canonicalJson({
       bunVersion: Bun.version,
@@ -133,9 +139,10 @@ export function computeAllowlistedEnvDigestWithCacheability(binding: Verificatio
       resolvedBin,
       resolvedBinDigest: resolvedBinDigest ?? `unhashed:${crypto.randomUUID()}`,
       env: sortedEnvValues,
+      ...(harness ? { serviceHarness: harness, serviceBin, serviceBinDigest: serviceBinDigest ?? `unhashed:${crypto.randomUUID()}` } : {}),
     }),
   );
-  return { digest, executableHashed: resolvedBinDigest !== null };
+  return { digest, executableHashed: resolvedBinDigest !== null && (!harness || serviceBinDigest !== null) };
 }
 
 /**
@@ -513,7 +520,8 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       !opts.noProofCache &&
       envDigestInfo.executableHashed &&
       intent.cacheable_by_tree !== false &&
-      binding.cacheable_by_tree !== false;
+      // A service has a port, a clock and a state of its own, so its proofs are reused only when the plan says so
+      (binding.service_harness ? binding.cacheable_by_tree === true : binding.cacheable_by_tree !== false);
 
     if (cacheable) {
       const cached = opts.store.getCachedProof(proofKey);
@@ -564,11 +572,41 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       }
 
       const argv = binding.argv ?? [];
-      const runRes = await runArgvAllowlisted(verifyCwd, argv, {
-        allowEnv: binding.allow_env,
-        envValues: binding.env_values,
-        timeoutMs: opts.timeoutMs,
-      });
+      const harness = binding.service_harness;
+      // After the checkers were restored, and before anything runs: it throws when the file leads somewhere else
+      const truthMap = harness || binding.verification_kind === "qa_browser" || binding.verification_kind === "data_reconcile" ? truthMapFile(verifyCwd) : null;
+      const runCheck = (checkArgv: string[], envValues: Record<string, string> = {}) =>
+        runArgvAllowlisted(verifyCwd, checkArgv, {
+          allowEnv: binding.allow_env,
+          envValues: { ...envValues, ...(truthMap ? { SDD_TRUTH_MAP_PATH: truthMap } : {}) },
+          timeoutMs: opts.timeoutMs,
+        });
+      const startedAt = performance.now();
+      let serviceLog: string | null = null;
+      let serviceError: ServiceHarnessError | null = null;
+      let runRes: AllowlistedArgvRunResult;
+      if (!harness) {
+        runRes = await runCheck(argv, binding.env_values);
+      } else {
+        const inName = (text: string) => text.replace(/[^a-z0-9._-]+/gi, "-");
+        serviceLog = path.join(opts.store.stateDir, "logs", `service-${inName(opts.spec.id)}-${inName(binding.outcome_id)}-${inName(now().toISOString())}.log`);
+        const { env } = buildAllowlistedVerificationEnv({ allowEnv: binding.allow_env });
+        try {
+          runRes = await withServiceHarness({ spec: harness, cwd: verifyCwd, env, logPath: serviceLog }, ({ port, readinessUrl }) =>
+            runCheck(argv.map((arg) => substitutePort(arg, port)), {
+              ...Object.fromEntries(Object.entries(binding.env_values ?? {}).map(([name, value]) => [name, substitutePort(value, port)])),
+              [harness.port_env ?? "PORT"]: String(port),
+              SDD_SERVICE_PORT: String(port),
+              ...(readinessUrl ? { SDD_SERVICE_URL: readinessUrl } : {}),
+            }),
+          );
+        } catch (err) {
+          if (!(err instanceof ServiceHarnessError)) throw err;
+          // A candidate whose service does not start is a finding about the candidate. 126: the check itself never ran
+          serviceError = err;
+          runRes = { ok: false, exitCode: 126, stdout: "", stderr: err.message, durationMs: Math.round(performance.now() - startedAt), timedOut: err.timedOut, missingBinary: false, envKeysUsed: [] };
+        }
+      }
 
       let report: ParsedStructuredReport | null = null;
       let reportError: string | null = null;
@@ -656,6 +694,9 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
         }
       }
 
+      // All the others only follow from it
+      if (serviceError) reasons.splice(0, reasons.length, serviceError.message);
+
       const verdict: OutcomeProofRecord["verdict"] =
         reasons.length === 0 ? "PASS" : runRes.timedOut || flakyDetected ? "INCONCLUSIVE" : "FAIL";
 
@@ -682,6 +723,7 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
           stderrTail: runRes.stderr.slice(-2000),
           reasons,
           flaky: testsFlaky,
+          ...(serviceLog ? { serviceLog } : {}),
         },
         verifiedAt: now().toISOString(),
       };

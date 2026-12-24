@@ -10,8 +10,8 @@ export const TRUTH_MAP = ".sdd/truth-map.md";
 /** More than this is not put into a prompt. The agent can read the rest in the file. */
 const MAX_INLINE_BYTES = 16 * 1024;
 
-/** Null when there is none. A symlink, or anything else that is no regular file, is an error and not "none". */
-function truthMapFile(baseDir: string): string | null {
+/** The absolute path. Null when there is none. A symlink, or anything else that is no regular file, is an error and not "none". */
+export function truthMapFile(baseDir: string): string | null {
   const file = resolveConfinedNoSymlink(baseDir, TRUTH_MAP, "truth map");
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return null;

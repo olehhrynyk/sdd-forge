@@ -34,6 +34,8 @@ export type VerificationKind =
   | "human_signoff";
 
 export type CrossVendorPolicy = "enforce" | "prefer" | "off";
+/** When the observer looks at a group: once something fails again (`fast_path`), after any failure, or every time it is asked. */
+export type ObserverMode = "fast_path" | "adaptive" | "every_step";
 
 export interface OutcomeMetricConstraint {
   metric: string;
@@ -70,6 +72,10 @@ export interface GoalPolicyConfig {
   max_wall_minutes?: number;
   /** How many independent `direct-fix` groups may be built at the same time. 1 when left out. Not `factory.max_parallel_workers`. */
   max_parallel_groups?: number;
+  /** `fast_path` when left out. */
+  observer_mode?: ObserverMode;
+  /** Lets an agent resolve merge conflicts, with a review of what it did. False when left out: a person does it. */
+  auto_resolve_conflicts?: boolean;
 }
 
 export interface GoalSpec {
@@ -91,6 +97,22 @@ export interface PinnedCheckerBlob {
   path: string;
   /** Git blob SHA pinned at plan approval (`git hash-object`). */
   blob_sha: string;
+}
+
+/** A program that has to run while a check does. It gets a free port of this computer, and `${PORT}` stands for it. */
+export interface ServiceHarnessSpec {
+  /** Run directly, without a shell, in the checkout that is verified. */
+  start_argv: string[];
+  /** On this computer only. The service is ready once this answers with 2xx or 3xx. The check gets it as `SDD_SERVICE_URL`. */
+  readiness_url?: string;
+  /** Without a `readiness_url`: the service is ready once it accepts a connection on its port. */
+  readiness_tcp_port?: boolean;
+  /** The variable the port is in, next to `SDD_SERVICE_PORT`. `PORT` when left out. */
+  port_env?: string;
+  /** 15000 when left out. */
+  ready_timeout_ms?: number;
+  /** For the service only. The check has `env_values` of its own. */
+  env_values?: Record<string, string>;
 }
 
 export interface VerificationBinding {
@@ -115,7 +137,9 @@ export interface VerificationBinding {
   fixture_constraints?: string[];
   min_tests_executed?: number;
   metric?: OutcomeMetricConstraint;
+  /** With a `service_harness` nothing is reused unless this is true. */
   cacheable_by_tree?: boolean;
+  service_harness?: ServiceHarnessSpec;
   /** True only if human explicitly approved this binding (required when semantic translation is non-mechanical). */
   human_approved?: boolean;
   approved_by?: string;
@@ -421,6 +445,48 @@ export interface ProvisionalFindingRecord {
   category: string | null;
   summary: string;
   fingerprint: string;
+  createdAt: string;
+}
+
+/** What a person tells the agents while a goal runs. */
+export interface GoalSteeringNoteRecord {
+  id: number;
+  goalId: string;
+  runId: string;
+  /** Null: it is for the whole goal. */
+  groupId: string | null;
+  actor: string;
+  note: string;
+  createdAt: string;
+  consumedAt: string | null;
+  /** The group that was told. A note is consumed once, also one for the whole goal. */
+  consumedByGroup: string | null;
+}
+
+export type ObserverAction = "continue" | "inject_hint" | "escalate_human";
+
+export interface ObserverDecision {
+  action: ObserverAction;
+  reason: string;
+  /** For the next worker. Always there with `inject_hint`. */
+  hint?: string;
+  /** For a person to read. It changes nothing: another plan needs `gate_plan` like any other. */
+  suggestedPlanAdjustment?: string;
+  invokedLlm: boolean;
+}
+
+export interface GoalObserverEventRecord {
+  id: number;
+  goalId: string;
+  runId: string;
+  planRevision: number;
+  groupId: string;
+  mode: ObserverMode;
+  action: ObserverAction;
+  reason: string;
+  hint: string | null;
+  suggestedPlanAdjustment: string | null;
+  invokedLlm: boolean;
   createdAt: string;
 }
 

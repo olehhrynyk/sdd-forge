@@ -8,8 +8,10 @@ import type {
   GoalOutcomeIntent,
   GoalSpec,
   LoadedGoalBundle,
+  ObserverMode,
   OutcomeMetricConstraint,
   PinnedCheckerBlob,
+  ServiceHarnessSpec,
   VerificationBinding,
   VerificationKind,
   VerificationPlan,
@@ -26,6 +28,10 @@ const VALID_VERIFICATION_KINDS = new Set<VerificationKind>([
 
 const VALID_METRIC_OPERATORS = new Set<OutcomeMetricConstraint["operator"]>(["<", "<=", ">", ">=", "=="]);
 const VALID_REPORTER_KINDS = new Set(["bun-junit", "junit-xml", "json-summary", "none"]);
+const VALID_OBSERVER_MODES = new Set<ObserverMode>(["fast_path", "adaptive", "every_step"]);
+/** The whole host and port, so that nothing like `http://localhost:80@example.com/` gets through. */
+const LOCAL_SERVICE_URL_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):(\$\{PORT\}|\d{1,5})(?:[/?#][^\s\\]*)?$/;
+const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;
 const SAFE_GOAL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 /** The highest `policy.max_parallel_groups` and `--max-parallel`. */
 export const MAX_PARALLEL_GROUPS = 32;
@@ -180,9 +186,15 @@ export function validateGoalSpec(raw: unknown): GoalSpec {
   }
 
   if (obj.policy && typeof obj.policy === "object" && !Array.isArray(obj.policy)) {
-    const { max_parallel_groups: parallel } = obj.policy as Record<string, unknown>;
+    const { max_parallel_groups: parallel, observer_mode: observerMode, auto_resolve_conflicts: autoResolve } = obj.policy as Record<string, unknown>;
     if (parallel !== undefined && !(typeof parallel === "number" && Number.isInteger(parallel) && parallel >= 1 && parallel <= MAX_PARALLEL_GROUPS)) {
       throw new RunError("settings", `goal.yaml '${id}' policy.max_parallel_groups must be a whole number from 1 to ${MAX_PARALLEL_GROUPS}, not ${JSON.stringify(parallel)}.`);
+    }
+    if (observerMode !== undefined && !VALID_OBSERVER_MODES.has(observerMode as ObserverMode)) {
+      throw new RunError("settings", `goal.yaml '${id}' policy.observer_mode must be ${[...VALID_OBSERVER_MODES].join(", ")}, not ${JSON.stringify(observerMode)}.`);
+    }
+    if (autoResolve !== undefined && typeof autoResolve !== "boolean") {
+      throw new RunError("settings", `goal.yaml '${id}' policy.auto_resolve_conflicts must be true or false, not ${JSON.stringify(autoResolve)}.`);
     }
   }
 
@@ -219,6 +231,41 @@ function metricWeakened(intent: OutcomeMetricConstraint, bound?: OutcomeMetricCo
     case "==":
       return bound.threshold !== intent.threshold;
   }
+}
+
+/** Nothing is corrected or left out silently: this is a command that approving the plan runs. */
+function validateServiceHarness(raw: unknown, outcomeId: string): ServiceHarnessSpec {
+  const refuse = (what: string): never => {
+    throw new RunError("settings", `Binding '${outcomeId}' service_harness${what}`);
+  };
+  const isText = (value: unknown): value is string => typeof value === "string" && !value.includes("\0");
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return refuse(" must be an object.");
+  const { start_argv: argv, readiness_url: url, readiness_tcp_port: tcp, port_env: portEnv, ready_timeout_ms: timeout, env_values: env } = raw as Record<string, unknown>;
+
+  if (!Array.isArray(argv) || argv.length === 0 || !argv.every((a): a is string => isText(a) && a.trim() !== "")) return refuse(".start_argv must be a list of texts, and none of them empty.");
+  if (url !== undefined) {
+    const port = typeof url === "string" ? LOCAL_SERVICE_URL_RE.exec(url)?.[1] : undefined;
+    if (!port || (port !== "${PORT}" && !(Number(port) >= 1 && Number(port) <= 65_535))) {
+      return refuse(`.readiness_url must start with http://127.0.0.1:\${PORT} or http://localhost:\${PORT} (or a port number), not ${JSON.stringify(url)}.`);
+    }
+  }
+  if (tcp !== undefined && typeof tcp !== "boolean") return refuse(".readiness_tcp_port must be true or false.");
+  if (url === undefined && tcp !== true) return refuse(" needs a readiness_url or 'readiness_tcp_port: true', or nobody knows when the service is ready.");
+  if (portEnv !== undefined && !(isText(portEnv) && ENV_NAME_RE.test(portEnv))) return refuse(`.port_env must be the name of an environment variable, not ${JSON.stringify(portEnv)}.`);
+  if (timeout !== undefined && !(typeof timeout === "number" && Number.isInteger(timeout) && timeout >= 500 && timeout <= 120_000)) {
+    return refuse(`.ready_timeout_ms must be a whole number from 500 to 120000, not ${JSON.stringify(timeout)}.`);
+  }
+  if (env !== undefined && (!env || typeof env !== "object" || Array.isArray(env) || !Object.entries(env).every(([name, value]) => ENV_NAME_RE.test(name) && isText(value)))) {
+    return refuse(".env_values must have texts by the name of their environment variable. Put numbers in quotes.");
+  }
+  return {
+    start_argv: argv,
+    ...(url !== undefined ? { readiness_url: url as string } : {}),
+    ...(tcp !== undefined ? { readiness_tcp_port: tcp } : {}),
+    ...(portEnv !== undefined ? { port_env: portEnv as string } : {}),
+    ...(timeout !== undefined ? { ready_timeout_ms: timeout as number } : {}),
+    ...(env !== undefined ? { env_values: { ...(env as Record<string, string>) } } : {}),
+  };
 }
 
 /**
@@ -335,6 +382,7 @@ export function validateVerificationPlan(raw: unknown, spec: GoalSpec, specSha: 
       ...(minTestsExecuted !== undefined ? { min_tests_executed: minTestsExecuted } : {}),
       ...(b.metric && typeof b.metric === "object" ? { metric: b.metric as OutcomeMetricConstraint } : {}),
       ...(typeof b.cacheable_by_tree === "boolean" ? { cacheable_by_tree: b.cacheable_by_tree } : {}),
+      ...(b.service_harness !== undefined ? { service_harness: validateServiceHarness(b.service_harness, outcomeId) } : {}),
       ...(typeof b.human_approved === "boolean" ? { human_approved: b.human_approved } : {}),
       ...(typeof b.approved_by === "string" ? { approved_by: b.approved_by } : {}),
       ...(typeof b.approved_at === "string" ? { approved_at: b.approved_at } : {}),

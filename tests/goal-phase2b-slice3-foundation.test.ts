@@ -116,15 +116,15 @@ describe("Version 7 of the goal's database", () => {
       db.exec("ALTER TABLE goal_runs DROP COLUMN delivery_manifest_json; ALTER TABLE goal_runs DROP COLUMN post_merge_evidence_json; ALTER TABLE approvals DROP COLUMN group_id; PRAGMA user_version = 6;");
     });
   };
-  const expectVersion7 = () => {
-    expect([GOAL_DB_VERSION, versionOf()]).toEqual([7, 7]);
+  const expectAllColumns = () => {
+    expect([GOAL_DB_VERSION, versionOf()]).toEqual([8, 8]);
     for (const name of DELIVERY_COLUMNS) expect(columnsOf("goal_groups").filter((c) => c === name)).toHaveLength(1);
     expect(columnsOf("goal_runs")).toEqual(expect.arrayContaining(["delivery_manifest_json", "post_merge_evidence_json"]));
     expect(columnsOf("approvals")).toContain("group_id");
-    expect(indexes()).toEqual(["idx_group_approvals", "idx_group_delivery"]);
+    expect(indexes()).toEqual(["idx_group_approvals", "idx_group_delivery", "idx_observer_run", "idx_steering_run"]);
   };
 
-  test("a new database has all of it", expectVersion7);
+  test("a new database has all of it", expectAllColumns);
 
   test("version 6 is upgraded with its rows, also when it is done twice, and approvals from before are about the whole goal", () => {
     store.upsertRun(run({ candidateSha: "cand" }));
@@ -134,7 +134,7 @@ describe("Version 7 of the goal's database", () => {
     downgrade();
     for (let time = 0; time < 2; time++) {
       open();
-      expectVersion7();
+      expectAllColumns();
       expect(store.getRun("g")).toMatchObject({ candidateSha: "cand", deliveryManifestJson: null, postMergeEvidenceJson: null });
       expect(store.listGroups(RUN)).toMatchObject([{ groupId: "a", status: "completed", repairsUsed: 1, ...NO_DELIVERY }]);
       expect(store.hasCurrentApproval(approval)).toMatchObject({ actor: "lead", groupId: null });
@@ -159,7 +159,7 @@ describe("Version 7 of the goal's database", () => {
     `));
     expect(versionOf()).toBe(0);
     open();
-    expectVersion7();
+    expectAllColumns();
     expect(store.getRun("g")).toMatchObject({ spentUsd: 2.5, deliveryMode: "local_handoff", deliveryPhase: "none", deliveryManifestJson: null });
   });
 
@@ -168,9 +168,9 @@ describe("Version 7 of the goal's database", () => {
     store.upsertGroup(group({ status: "completed", integratedSha: "m1" }));
     store.close();
     inDatabase((db) => db.exec("ALTER TABLE goal_groups DROP COLUMN delivery_problem_detail; ALTER TABLE goal_runs DROP COLUMN post_merge_evidence_json; ALTER TABLE settled_findings DROP COLUMN integrated_sha;"));
-    expect(versionOf()).toBe(7);
+    expect(versionOf()).toBe(8);
     open();
-    expectVersion7();
+    expectAllColumns();
     expect(columnsOf("settled_findings")).toContain("integrated_sha");
     expect(JSON.parse(store.getRun("g")!.pendingCombinationJson!)).toMatchObject({ groupIds: ["a"], migratedNeedsCheck: true });
   });

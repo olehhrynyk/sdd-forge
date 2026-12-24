@@ -146,8 +146,8 @@ describe("Version 3 of the goal's database", () => {
       store.recordApproval({ goalId: GOAL, runId: RUN, gateId: "gate_6_promote", actor: "lead", candidateSha: "cand", planRevision: 1, specSha: "spec", verificationPlanSha: "vplan" });
       downgradeTo(version);
       reopen();
-      expect(GOAL_DB_VERSION).toBe(7);
-      expect(inDatabase((db) => db.query("PRAGMA user_version").get())).toEqual({ user_version: 7 });
+      expect(GOAL_DB_VERSION).toBe(8);
+      expect(inDatabase((db) => db.query("PRAGMA user_version").get())).toEqual({ user_version: 8 });
       expect(store.getRun(GOAL)).toMatchObject({
         candidateSha: "cand", spentUsd: 2.5, repairsUsed: 1, explicitBudgetCapUsd: null, prRemote: null, refreshIntentJson: null, activeRepairJson: null, hasEverHadPlan: false, postMergeTreeSha: null,
       });

@@ -135,7 +135,7 @@ export const laneOf = ({ worktreeDir, branchName }: Pick<GoalGroupRecord, "workt
   worktreeDir && branchName ? { worktreeDir, branchName } : null;
 
 /** `git worktree add` and `remove` write the same files of the repository. Factory takes this lock for its tasks too. */
-const withWorktreeLock = <T>(rootDir: string, fn: () => T): T =>
+export const withWorktreeLock = <T>(rootDir: string, fn: () => T): T =>
   withFileLockSync(path.join(resolveRepoStateDir(rootDir), "locks", "git-worktree.lock"), fn, { owner: LANES });
 
 /** Opens the lane, and makes what is missing of it: the folder from the branch, and the branch from `startSha`. Returns the project's folder in it. */
