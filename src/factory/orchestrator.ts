@@ -1113,9 +1113,11 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
   const effectiveSandbox: SandboxConfig | undefined = options.sandbox ?? initialProject.config.factory?.sandbox;
   let workingStage: Stage | undefined;
+  /** Where the edits of `runManagedEdit` are made. */
+  const managedEditDirs = new Set<string>();
   /** The outermost layer, so a saved answer is looked up with the same pointers it was given for. */
   const wrapDriver = (raw: WorkerDriver): WorkerDriver => {
-    const inner = withReplay(raw);
+    const inner = managed ? withRecordGuard(withReplay(raw)) : withReplay(raw);
     const shared = managed?.contextPointers ?? [];
     if (shared.length === 0) return inner;
     return { id: inner.id, dispatch: (brief) => inner.dispatch({ ...brief, pointers: [...new Set([...brief.pointers, ...shared])] }) };
@@ -1183,6 +1185,44 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         }
       }
     },
+  });
+  /** The state and the spec of the initiative. */
+  const recordFiles = [...new Set([contextPath, `${path.posix.dirname(contextPath)}/spec.md`, ...(initialProject.context.artifacts?.spec_path ? [initialProject.context.artifacts.spec_path] : [])])];
+  /** Only under a coordinator: nobody else works in its folder. With the real path, because a symlink to the same bytes is a change too. */
+  const readRecords = (files = recordFiles): Map<string, string> =>
+    new Map((managed ? files : []).map((file) => {
+      const full = path.join(rootDir, file);
+      if (!fs.existsSync(full)) return [file, "missing"];
+      return [file, `${fs.realpathSync(full)} ${crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex")}`];
+    }));
+  /** To be asked before the Factory writes or commits anything itself, or the change of somebody else goes along with that. */
+  const assertRecords = (before: Map<string, string>) => {
+    const now = readRecords([...before.keys()]);
+    const changed = [...before].filter(([file, content]) => now.get(file) !== content).map(([file]) => `'${file}'`);
+    if (changed.length === 0) return;
+    throw new RunError("merge-refused", `The records ${changed.join(" and ")} in ${rootDir} were changed by somebody else while the group was built, and nobody has reviewed that, so they were not committed. Resume to go on without the change; it is kept as a patch.`);
+  };
+  /** Does something that takes a while and that has no reason to write `files`. `callerLooks`: at what is there when it is done. */
+  const withRecordsKept = async <T>(work: () => Promise<T>, files = recordFiles, callerLooks = false): Promise<T> => {
+    const before = readRecords(files);
+    try {
+      const result = await work();
+      if (!callerLooks) assertRecords(before);
+      return result;
+    } catch (err) {
+      if (err instanceof RunStopped) assertRecords(before); // The run ends in good order then, and may be committed
+      throw err;
+    }
+  };
+  /** The records that an agent may not change: all of them, unless it works in the coordinator's own folder to write them. */
+  const recordsToKeep = ({ cwd, accessMode }: WorkerBrief): string[] => {
+    if (path.resolve(cwd) !== rootDir || accessMode === "readonly" || accessMode === "verify") return recordFiles;
+    return workingStage && PRE_IMPLEMENTATION_STAGES.has(workingStage) ? [] : recordFiles.filter((file) => file !== contextPath);
+  };
+  const withRecordGuard = (inner: WorkerDriver): WorkerDriver => ({
+    id: inner.id,
+    // An edit in a folder of its own is paid for and has to be saved first, so `runManagedEdit` looks after that
+    dispatch: (brief) => withRecordsKept(() => inner.dispatch(brief), recordsToKeep(brief), managedEditDirs.has(brief.cwd) && brief.accessMode !== "readonly"),
   });
   /** What is shown is what runs: every tool is told its model, unless the setting says it should use its own. */
   const withChosenModel = (raw: WorkerDriver, limited: WorkerDriver): WorkerDriver => ({
@@ -2067,13 +2107,20 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     const effectivePendingKey = { taskId: edit.taskId, stage: edit.stage, baseSha: wt.baseSha };
     const issuePrefix = `PREMERGE:${edit.taskId}:`;
     const isOpen = (iss: Record<string, unknown>) => String(iss.id).startsWith(issuePrefix) && iss.status === "open";
-    const protectedPaths = [...(managed?.extraProtectedPaths ?? []), contextPath];
+    const protectedPaths = [...(managed?.extraProtectedPaths ?? []), ...recordFiles];
+    managedEditDirs.add(wt.workDir);
+    let records = readRecords();
+    /** After the Factory has written them itself. */
+    const ownWrite = (context: LoadedProject["context"]) => {
+      persistContext(rootDir, context, contextPath);
+      records = readRecords();
+    };
     /** What the reviewer had found in earlier attempts is settled by the edit that was merged. */
     const settleFindings = () => {
       const proj = loadProject(rootDir, loadOpts);
       const settled = (proj.context.issues ?? []).filter(isOpen);
       for (const iss of settled) iss.status = "fixed";
-      if (settled.length > 0) persistContext(rootDir, proj.context, contextPath);
+      if (settled.length > 0) ownWrite(proj.context);
       return settled;
     };
     let keep = false;
@@ -2122,7 +2169,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                       objective: `${where} ${SETTLE_COMPLETELY}\n${findings.map((f, i) => `${i + 1}. ${f}`).join("\n")}\n\nThe task was: ${brief.objective}`,
                     },
               );
-        if (!res.ok) return { res, wt };
+        if (!res.ok) {
+          assertRecords(records);
+          return { res, wt };
+        }
         keep = true;
 
         const reviewedTreeSha = captureWorktreeTreeSha(wt.workDir);
@@ -2134,6 +2184,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           reviewedTreeSha,
           res,
         });
+        assertRecords(records); // It is paid for and saved, so now it may be refused
         const changes = listWorktreeChangesFromBase(wt.workDir, wt.baseSha, reviewedTreeSha);
         const audit = auditWorktreeDiffScope(wt.workDir, outputPaths, {
           precomputedChanges: changes, extraProtectedPaths: protectedPaths, allowAuditLogs: !approvedPaths,
@@ -2167,7 +2218,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             ...(proj.context.issues ?? []),
             { id: `SCOPE-${edit.taskId}`, axis: "standards", severity: "blocking", description: reason, evidence: problems.map((p) => p.path).join(", "), status: "open" },
           ];
-          persistContext(rootDir, proj.context, contextPath);
+          ownWrite(proj.context);
           return { res, wt, halt: haltEdit(edit, scopeProblem(audit.violations), reason, res) };
         }
 
@@ -2228,12 +2279,14 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           }
         }
 
+        assertRecords(records);
         if (!refusal) {
           // With nothing uncommitted here, merging does not need the stash that all worktrees share
           checkpoint();
           managed?.beforeMerge?.(effectivePendingKey);
           const { merged, commitSha } = mergeTaskWorktree(rootDir, wt, { expectedTreeSha: reviewedTreeSha });
           managed?.afterMerge?.(effectivePendingKey);
+          assertRecords(records); // Hooks of the project ran
           keep = false;
           managed?.savePendingEdit?.(effectivePendingKey, null);
           settleFindings();
@@ -2273,7 +2326,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             status: "open",
           })),
         ];
-        persistContext(rootDir, proj.context, contextPath);
+        ownWrite(proj.context);
 
         const overBudget = checkRunBudget(`the repair of ${edit.taskId}`, proj);
         if (overBudget) return { res, wt, halt: overBudget };
@@ -4273,10 +4326,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
             // Slice B: $0.00 mechanical test_runner pre-gate before paid per-wave LLM review/re-review
             if (runsTestGate) {
-              const waveTestRes = await runToolCapability(rootDir, "test_runner", {
+              const waveTestRes = await withRecordsKept(() => runToolCapability(rootDir, "test_runner", {
                 stage: "implementation",
                 timeoutMs: Math.min(workerTimeoutMs, 180_000),
-              });
+              }));
               if (waveTestRes.ran) {
                 const ranAt = new Date().toISOString();
                 reloaded.context.checks = reloaded.context.checks ?? {};
@@ -4831,10 +4884,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     if (action.kind === "RUN_TWO_AXIS_REVIEW") {
       // IMP-005: Mechanical `.sdd/tools.yaml#capabilities.test_runner` pre-review gate ($0.00 LLM cost on broken merges/fixes)
       if (runsTestGate) {
-        const testGateRes = await runToolCapability(rootDir, "test_runner", {
+        const testGateRes = await withRecordsKept(() => runToolCapability(rootDir, "test_runner", {
           stage: "validation",
           timeoutMs: Math.min(workerTimeoutMs, 180_000),
-        });
+        }));
         if (testGateRes.ran) {
           const reloadedPre = loadProject(rootDir, loadOpts);
           reloadedPre.context.checks = reloadedPre.context.checks ?? {};
