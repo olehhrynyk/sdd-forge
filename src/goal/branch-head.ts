@@ -1,9 +1,6 @@
-import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import { RunError } from "../factory/problems.ts";
 import { runCommand } from "../run-command.ts";
-import { commitLocalCheckpoint } from "./engines/factory.ts";
 import { CHECKPOINT_TASK, type GoalStore } from "./store.ts";
 import type { PendingEditRecord } from "./types.ts";
 
@@ -44,6 +41,50 @@ export function assertOnBranch(workDir: string, expectedBranch: string): void {
   );
 }
 
+/** No program of the project runs when git writes or reads a folder this way: a hook can change files, or switch the branch. */
+export const WITHOUT_HOOKS = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
+
+/**
+ * Commits everything that is uncommitted in a folder to `expectedBranch`, or without one to the branch the folder is on.
+ * Null when there is nothing. `git commit` would commit to wherever HEAD is once the hooks of the project have run. Here no
+ * hook runs, and the branch is moved by its name, only from the commit that was looked at.
+ */
+export function commitCheckpoint(
+  workDir: string,
+  opts: {
+    stage: string;
+    message: string;
+    expectedBranch?: string;
+    /** Commits what is in the index, and not what is on disk. */
+    asStaged?: boolean;
+    /** Gets the tree that is about to be committed and the commit it goes on, and can refuse it. */
+    beforeCommit?: (treeSha: string, from: string) => void;
+  },
+): string | null {
+  const { stage, message } = opts;
+  const run = (...args: string[]) => git(workDir, ...WITHOUT_HOOKS, ...args);
+  const branch = opts.expectedBranch ?? branchOf(workDir);
+  if (branch) assertOnBranch(workDir, branch);
+  if (!run("status", "--porcelain")) return null;
+  const from = run("rev-parse", "--verify", branch ? `refs/heads/${branch}` : "HEAD");
+  try {
+    if (!opts.asStaged) run("add", "-A");
+    const treeSha = run("write-tree");
+    if (treeSha === treeOf(workDir, from)) return null;
+    opts.beforeCommit?.(treeSha, from);
+    const text = `goal(${stage}): ${message.replace(/[\r\n]+/g, " ").trim().slice(0, 120)}`;
+    const sha = run("-c", "user.name=SDD Goal Coordinator", "-c", "user.email=sdd-goal@local", "commit-tree", treeSha, "-p", from, "-m", text);
+    if (branch) assertOnBranch(workDir, branch); // Again: a filter of the project ran for `git add`
+    if (tryGit(workDir, ...WITHOUT_HOOKS, "update-ref", "-m", text, ...(branch ? [`refs/heads/${branch}`] : ["--no-deref", "HEAD"]), sha, from) === null) {
+      throw new RunError("merge-refused", `Branch '${branch ?? "HEAD"}' moved away from ${from.slice(0, 8)} while the checkpoint '${stage}' was made in ${workDir}, so nothing was committed. Resume to look at it again.`);
+    }
+    return sha;
+  } catch (err) {
+    tryGit(workDir, ...WITHOUT_HOOKS, "reset"); // The files stay as they are
+    throw err;
+  }
+}
+
 /** What the coordinator and Factory write about this one group. Everything else in `.sdd/` steers the runs or belongs to somebody else. */
 export const isOwnRecord = (file: string, initiativeId: string): boolean =>
   [
@@ -54,7 +95,7 @@ export const isOwnRecord = (file: string, initiativeId: string): boolean =>
   ].includes(file);
 
 /** Written once, when the group begins. After that nobody has a reason to change it, and workers and reviewers believe it. */
-const specOf = (initiativeId: string): string => `.sdd/initiatives/${initiativeId}/spec.md`;
+export const specOf = (initiativeId: string): string => `.sdd/initiatives/${initiativeId}/spec.md`;
 /** The checkpoint that begins a group. */
 const SEED_STAGE = "init";
 
@@ -146,8 +187,6 @@ export function recoverHead(opts: { store: GoalStore; key: GroupKey; workDir: st
 export class BranchHead {
   /** In a lane: the only commit the branch may be at. */
   private trustedSha: string | undefined;
-  /** The records of the group when a worker began: nothing of this program writes them until it is done. */
-  private recordsBefore: string | undefined;
 
   /** `expectedBranch` is the branch that `workDir` has to be on. A lane cannot do without it. */
   constructor(private readonly opts: { store: GoalStore; key: GroupKey; workDir: string; initiativeId: string; expectedBranch?: string; trustedSha?: string }) {
@@ -168,9 +207,8 @@ export class BranchHead {
     throw this.moved(live);
   }
 
-  private moved(live: string): RunError {
-    const { workDir, key } = this.opts;
-    const saved = this.trustedSha!;
+  private moved(live: string, saved = this.trustedSha!): RunError {
+    const { key } = this.opts;
     const branch = this.opts.expectedBranch;
     return new RunError(
       "merge-refused",
@@ -178,26 +216,12 @@ export class BranchHead {
     );
   }
 
-  private readRecords(): string {
-    const { workDir, initiativeId } = this.opts;
-    return JSON.stringify([specOf(initiativeId), `.sdd/initiatives/${initiativeId}/context.yaml`].map((file) => {
-      const full = path.join(workDir, file);
-      return fs.existsSync(full) ? crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex") : "missing";
-    }));
-  }
-
-  /** Right before a worker that may write starts. It has a folder of its own, so the records here have to stay as they are. */
-  beforeWorker(): void {
-    this.recordsBefore = this.readRecords();
-  }
-
   /** Commits the records of the group, and its `spec.md` only when the group begins. In a lane nothing else is committed: other files there came neither from an edit nor through a review. */
   checkpoint(stage: string, message: string): string | null {
-    const { store, key, workDir, initiativeId } = this.opts;
+    const { store, key, workDir, initiativeId, expectedBranch } = this.opts;
     const from = this.current();
-    let expectedTree = "";
-    const sha = commitLocalCheckpoint(workDir, stage, message, (treeSha) => {
-      this.assertBranch();
+    const beforeCommit = (treeSha: string, head: string) => {
+      if (head !== from) throw this.moved(head, from);
       const changes = changesBetween(workDir, from, treeSha);
       const spec = changes.get(specOf(initiativeId));
       if (spec && !(stage === SEED_STAGE && spec.startsWith(":000000 "))) throw this.recordsChanged();
@@ -207,16 +231,13 @@ export class BranchHead {
           throw new RunError("merge-refused", `Files in ${workDir} were changed outside of the reviewed edits of group '${key.groupId}', so they were not committed: ${others.slice(0, 10).join(", ")}. Resume to go on without them; they are kept as a patch.`);
         }
       }
-      expectedTree = treeSha;
       store.savePendingEdit({ ...key, taskId: CHECKPOINT_TASK, stage: "checkpoint", baseSha: from, workDir, branchName: "", reviewedTreeSha: treeSha, resultJson: "{}" });
-    });
+    };
+    const sha = commitCheckpoint(workDir, { stage, message, expectedBranch, beforeCommit });
     if (!sha) return null;
-    this.assertBranch(); // A commit hook can have changed it
-    if (this.trustedSha !== undefined) {
-      if (parentsOf(workDir, sha).join() !== from || treeOf(workDir, sha) !== expectedTree) throw this.moved(sha);
-      this.trustedSha = sha;
-    }
+    if (this.trustedSha !== undefined) this.trustedSha = sha;
     store.advanceGroupHead(key, from, sha);
+    this.current(); // Somebody can have switched the folder meanwhile. The commit is on the right branch, and saved
     return sha;
   }
 
@@ -256,9 +277,6 @@ export class BranchHead {
       store.savePendingEdit({ ...key, taskId: edit.taskId, stage: edit.stage, baseSha, ...folder, resultJson: JSON.stringify({ res, originalBase }) });
     });
     this.current();
-    const records = this.recordsBefore;
-    this.recordsBefore = undefined;
-    if (records !== undefined && records !== this.readRecords()) throw this.recordsChanged();
   }
 
   /** The edit is given up, or what it is about goes into the records now. */

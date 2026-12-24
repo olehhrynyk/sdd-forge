@@ -1,6 +1,7 @@
 import type { CoordinatorManagedOptions } from "../../factory/orchestrator.ts";
 import { runFactory } from "../../factory/orchestrator.ts";
 import { type ProblemCode, RunError } from "../../factory/problems.ts";
+import { PRE_IMPLEMENTATION_STAGES } from "../../factory/scope-guard.ts";
 import { ResourceGovernor } from "../../factory/resource-governor.ts";
 import { INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETTLE_COMPLETELY } from "../../factory/review-rules.ts";
 import { createDriver, type MockWorkerHandler } from "../../factory/drivers/index.ts";
@@ -13,7 +14,7 @@ import { createGoalMeteredDriver, type GoalLaneOptions, goalStepId, readonlyCall
 import { DEFAULT_GROUP_ID, type GoalStore } from "../store.ts";
 import type { GoalOutcomeIntent, GoalSpec, VerificationPlan } from "../types.ts";
 import { truthMapPointers } from "../truth-map.ts";
-import { assertOnBranch } from "../branch-head.ts";
+import { assertOnBranch, changesBetween, commitCheckpoint, specOf } from "../branch-head.ts";
 import { installWorktreeLocalExcludes } from "./direct-fix.ts";
 
 /** With `GoalLaneOptions`, for a group that is built next to others. */
@@ -83,42 +84,6 @@ function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; std
     stdout: new TextDecoder().decode(proc.stdout).trim(),
     stderr: new TextDecoder().decode(proc.stderr).trim(),
   };
-}
-
-/**
- * Commits any clean coordinator checkpoint inside the goal worktree (never pushes or merges PRs).
- * Fails loudly on git commit refusal (E3). `beforeCommit` gets the tree that is about to be committed, and can refuse it.
- */
-export function commitLocalCheckpoint(workDir: string, stage: string, message: string, beforeCommit?: (treeSha: string) => void): string | null {
-  const status = runGit(["status", "--porcelain"], workDir);
-  if (!status.ok) throw new RunError("environment", `git status failed in ${workDir}: ${status.stderr}`);
-  if (!status.stdout) return null;
-
-  const add = runGit(["add", "-A"], workDir);
-  if (!add.ok) throw new RunError("environment", `git add failed in ${workDir}: ${add.stderr}`);
-  const staged = runGit(["diff", "--cached", "--quiet"], workDir);
-  if (staged.ok) return null;
-  if (beforeCommit) {
-    const tree = runGit(["write-tree"], workDir);
-    try {
-      if (!tree.ok) throw new RunError("environment", `git write-tree failed in ${workDir}: ${tree.stderr}`);
-      beforeCommit(tree.stdout);
-    } catch (err) {
-      runGit(["reset"], workDir);
-      throw err;
-    }
-  }
-
-  const cleanMsg = message.replace(/[\r\n]+/g, " ").trim().slice(0, 120);
-  const commit = runGit(
-    ["-c", "user.name=SDD Goal Coordinator", "-c", "user.email=sdd-goal@local", "commit", "-m", `goal(${stage}): ${cleanMsg}`],
-    workDir,
-  );
-  if (!commit.ok) {
-    runGit(["reset"], workDir);
-    throw new RunError("check-failed", `Local checkpoint commit failed in stage '${stage}': ${commit.stderr || commit.stdout}`);
-  }
-  return runGit(["rev-parse", "HEAD"], workDir).stdout || null;
 }
 
 /**
@@ -384,6 +349,16 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
   const assertBranch = () => {
     if (opts.expectedBranch) assertOnBranch(opts.workDir, opts.expectedBranch);
   };
+  /** Once it is planned nobody has a reason to change `spec.md`, whenever that happens: workers and reviewers believe it. */
+  const checkpoint = (stage: string, message: string) => {
+    const refuseOtherSpec = (treeSha: string, from: string) => {
+      if (!changesBetween(opts.workDir, from, treeSha).has(specOf(opts.initiativeId))) return;
+      const { current } = loadProject(opts.workDir, { initiativeId: opts.initiativeId }).context.stage;
+      if (PRE_IMPLEMENTATION_STAGES.has(stage) || PRE_IMPLEMENTATION_STAGES.has(current)) return;
+      throw new RunError("merge-refused", `'${specOf(opts.initiativeId)}' in ${opts.workDir} was changed by somebody else after it was planned, and nobody has reviewed that, so it was not committed. Resume to go on without the change; it is kept as a patch.`);
+    };
+    commitCheckpoint(opts.workDir, { stage, message, expectedBranch: opts.expectedBranch, beforeCommit: refuseOtherSpec });
+  };
   const factoryRes = await runFactory({
     rootDir: opts.workDir,
     initiativeId: opts.initiativeId,
@@ -465,17 +440,14 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
       beforeEdit: assertBranch,
       beforeMerge: assertBranch,
       afterMerge: assertBranch,
-      onCheckpointCommit: (dir, stage, msg) => {
-        assertBranch();
-        commitLocalCheckpoint(dir, stage, msg);
-      },
+      onCheckpointCommit: (_dir, stage, msg) => checkpoint(stage, msg),
     },
   });
 
   const spentUsd = opts.store.totalCommittedSpendUsd(opts.goalRunId);
 
   if (factoryRes.status === "DONE") {
-    commitLocalCheckpoint(opts.workDir, "freeze", `freeze candidate for ${opts.spec.id}`);
+    checkpoint("freeze", `freeze candidate for ${opts.spec.id}`);
     const frozen = freezeCleanCandidate(opts.workDir);
     return {
       status: "READY_FOR_VERIFICATION",

@@ -284,7 +284,8 @@ export function quarantineAndResetCoordinatorWorktree(
     ...untracked.map((rel) => {
       try {
         const full = path.join(rootDir, rel);
-        const stat = fs.statSync(full);
+        const stat = fs.lstatSync(full); // What a symlink leads to is not in this folder
+        if (stat.isSymbolicLink()) return `\n# Untracked symlink ${rel} -> ${fs.readlinkSync(full)}`;
         if (stat.isFile() && stat.size <= 512 * 1024) {
           return `\n--- /dev/null\n+++ b/${rel}\n${fs.readFileSync(full, "utf8")}`;
         }

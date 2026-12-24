@@ -14,9 +14,9 @@ import { runCommand } from "../../run-command.ts";
 import type { FactoryDriverId } from "../../types.ts";
 import { createGoalMeteredDriver, goalStepId, readonlyCallDigest } from "../metered-driver.ts";
 import { truthMapPointers } from "../truth-map.ts";
-import { BranchHead } from "../branch-head.ts";
+import { BranchHead, commitCheckpoint, WITHOUT_HOOKS } from "../branch-head.ts";
 import type { GoalGroupSpec, GoalOutcomeIntent, GoalRunRecord } from "../types.ts";
-import { commitLocalCheckpoint, freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult, laneOptionsOf } from "./factory.ts";
+import { freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult, laneOptionsOf } from "./factory.ts";
 
 function git(cwd: string, ...args: string[]): string {
   const result = runCommand(["git", ...args], { cwd });
@@ -33,7 +33,7 @@ const RUN_LOGS = [".sdd/audit/factory-runs.tsv", ".sdd/spend.tsv", "factory-runs
  */
 export function restoreTrackedRunLogs(workDir: string, baseSha: string): void {
   const tracked = git(workDir, "ls-tree", "--name-only", baseSha, "--", ...RUN_LOGS).split("\n").filter(Boolean);
-  if (tracked.length > 0) git(workDir, "checkout", baseSha, "--", ...tracked);
+  if (tracked.length > 0) git(workDir, ...WITHOUT_HOOKS, "checkout", baseSha, "--", ...tracked);
 }
 
 export function installWorktreeLocalExcludes(workDir: string): void {
@@ -99,7 +99,7 @@ export function seedDirectFixGroupInitiative(opts: SeedOptions): { initiativeId:
       persistContext(workDir, context, contextPath);
     }
     if (opts.checkpoint) opts.checkpoint("init", opts.title);
-    else commitLocalCheckpoint(workDir, "init", opts.title);
+    else commitCheckpoint(workDir, { stage: "init", message: opts.title });
   }
   return { initiativeId, seeded, startingSha: git(workDir, "rev-parse", "HEAD") };
 }
@@ -151,7 +151,7 @@ function roleOptions(opts: DirectFixEngineOptions, project: ReturnType<typeof lo
 
 /** Factory supplies a driver that already has a meter. Replace it with the goal's
  * meter around the raw tool so each retry produces one ledger row and one effect. */
-function goalDrivers(opts: DirectFixEngineOptions, roles: ReturnType<typeof roleOptions>, project: string, limitUsd: number | null, beforeWorker: () => void) {
+function goalDrivers(opts: DirectFixEngineOptions, roles: ReturnType<typeof roleOptions>, project: string, limitUsd: number | null) {
   const { store, goalRunId: runId, planRevision, initiativeId, group: { id: groupId } } = opts;
   const drivers = new Map<FactoryDriverId, WorkerDriver>();
   const prepared = new Set([opts.workDir]);
@@ -168,7 +168,6 @@ function goalDrivers(opts: DirectFixEngineOptions, roles: ReturnType<typeof role
             installWorktreeLocalExcludes(brief.cwd);
             prepared.add(brief.cwd);
           }
-          if (brief.accessMode !== "readonly" && brief.accessMode !== "verify") beforeWorker();
           return (roles.roleDriverInstances[brief.role] ?? fallback).dispatch(brief);
         },
       },
@@ -279,7 +278,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     extraProtectedPaths: [...records, ...opts.plan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path))],
     settledFindingsContext: opts.settledFindingsContext,
     onSettledBlockingFindings: opts.onSettledBlockingFindings,
-    ...goalDrivers(opts, roles, project.config.project.id, limit, () => branch.beforeWorker()),
+    ...goalDrivers(opts, roles, project.config.project.id, limit),
     consumeRepair: () => {
       const max = spec.policy?.max_task_repairs ?? 2;
       const allowed = repairsUsed < max;

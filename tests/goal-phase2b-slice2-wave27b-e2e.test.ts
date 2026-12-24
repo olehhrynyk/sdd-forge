@@ -461,7 +461,7 @@ BranchHead.prototype.afterMerge = function (edit) { afterMerge.call(this, edit);
   const MOMENTS: Array<{ name: string; script?: string; env?: () => Record<string, string>; merged: boolean }> = [
     { name: "right after git merge, before the head was saved", env: () => deadlyGit(`*"merge --no-ff --no-edit"*`), merged: true },
     { name: "after the head was saved, before the records say that the task is done", script: RECORDED, merged: true },
-    { name: "right after a checkpoint was committed, before that was saved", env: () => deadlyGit(`*"commit -m goal(init)"*`), merged: false },
+    { name: "right after a checkpoint was committed, before that was saved", env: () => deadlyGit(`*"update-ref -m goal(init)"*`), merged: false },
   ];
   for (const maxParallelGroups of [2, 1]) {
     for (const { name, script = "", env, merged } of MOMENTS) {
