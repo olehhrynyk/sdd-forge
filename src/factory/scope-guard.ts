@@ -82,6 +82,19 @@ const IMMUTABLE_GOVERNANCE_PATHS = new Set([
 
 const IMMUTABLE_GOVERNANCE_PREFIXES = [".sdd/prs/", ".sdd/goals/", ".claude/"];
 
+/** Every file and folder that no agent may change, from the top of the project and without a slash at the end. */
+export const IMMUTABLE_GOVERNANCE_TARGETS: readonly string[] = [...IMMUTABLE_GOVERNANCE_PATHS, ...IMMUTABLE_GOVERNANCE_PREFIXES.map((prefix) => prefix.slice(0, -1))];
+
+/**
+ * A path in the one spelling that protected names are compared in. macOS and Windows take `.CLAUDE/settings.json` for
+ * `.claude/settings.json`, and macOS also other letters that Unicode says are the same: the long s, the Kelvin sign, the
+ * sharp s, and both forms of an accent.
+ */
+export function foldProtectedPath(p: string): string {
+  // Uppercasing first folds long s and expands sharp s. NFC also maps the Kelvin sign to K.
+  return p.normalize("NFC").toUpperCase().toLowerCase().replaceAll("ß", "ss").replaceAll("ς", "σ").normalize("NFC");
+}
+
 const IGNORED_WALK_DIRS = new Set([
   ".git",
   "node_modules",
@@ -144,14 +157,14 @@ const PRE_IMPL_ALLOWED_PREFIXES = [
 ];
 
 export function isImmutableGovernancePath(rel: string, extraProtectedPaths?: string[]): boolean {
-  const norm = normalizeScopePath(rel);
-  if (!norm) return false;
   // On macOS and Windows `.sdd/Truth-Map.md` is the same file. One that does not exist yet could be forged that way
-  if (IMMUTABLE_GOVERNANCE_PATHS.has(norm.toLowerCase())) return true;
+  const norm = foldProtectedPath(normalizeScopePath(rel));
+  if (!norm) return false;
+  if (IMMUTABLE_GOVERNANCE_PATHS.has(norm)) return true;
   if (IMMUTABLE_GOVERNANCE_PREFIXES.some((prefix) => norm === prefix.slice(0, -1) || norm.startsWith(prefix))) {
     return true;
   }
-  if (extraProtectedPaths && extraProtectedPaths.length > 0 && matchesAllowedOutputPath(norm, extraProtectedPaths)) {
+  if (extraProtectedPaths && extraProtectedPaths.length > 0 && matchesAllowedOutputPath(norm, extraProtectedPaths.map(foldProtectedPath))) {
     return true;
   }
   return false;

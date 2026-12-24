@@ -13,6 +13,7 @@ import { createGoalMeteredDriver, type GoalLaneOptions, goalStepId, readonlyCall
 import { DEFAULT_GROUP_ID, type GoalStore } from "../store.ts";
 import type { GoalOutcomeIntent, GoalSpec, VerificationPlan } from "../types.ts";
 import { truthMapPointers } from "../truth-map.ts";
+import { assertOnBranch } from "../branch-head.ts";
 import { installWorktreeLocalExcludes } from "./direct-fix.ts";
 
 /** With `GoalLaneOptions`, for a group that is built next to others. */
@@ -20,6 +21,8 @@ export interface FactoryEngineRunOptions extends GoalLaneOptions {
   /** Coordinator-owned goal worktree directory (where Factory executes). */
   workDir: string;
   goalRunId: string;
+  /** The branch that `workDir` has to be on whenever something is committed or merged there. Left out: it is not looked at. */
+  expectedBranch?: string;
   initiativeId: string;
   /** Group identifier inside the goal plan (defaults to "default" for single-group Phase 1 goals). */
   groupId?: string;
@@ -378,6 +381,9 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     return { allowed, used: repairsUsed, max: maxTaskRepairs };
   };
 
+  const assertBranch = () => {
+    if (opts.expectedBranch) assertOnBranch(opts.workDir, opts.expectedBranch);
+  };
   const factoryRes = await runFactory({
     rootDir: opts.workDir,
     initiativeId: opts.initiativeId,
@@ -456,7 +462,11 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
       decorateDriver,
       preMergeReview,
       consumeRepair,
+      beforeEdit: assertBranch,
+      beforeMerge: assertBranch,
+      afterMerge: assertBranch,
       onCheckpointCommit: (dir, stage, msg) => {
+        assertBranch();
         commitLocalCheckpoint(dir, stage, msg);
       },
     },

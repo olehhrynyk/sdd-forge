@@ -16,7 +16,7 @@ import type { RoleFlag } from "../models.ts";
 import { runCommand } from "../run-command.ts";
 import { buildAllowlistedVerificationEnv, findToolCommand, runToolCapability } from "../tools-runner.ts";
 import type { FactoryDriverId, FactoryPresetId, LoadedProject } from "../types.ts";
-import { recoverHead } from "./branch-head.ts";
+import { assertOnBranch, recoverHead } from "./branch-head.ts";
 import {
   approveExecutionPlan,
   PLAN_GATE_ID,
@@ -52,6 +52,7 @@ import {
   decisiveHalt,
   haltOfError,
   headOf,
+  ignoredInTheWay,
   integrationState,
   isIn,
   type Lane,
@@ -66,6 +67,7 @@ import {
   runGit,
   snapshotCheckout,
   tipOf,
+  unmergedFiles,
   withDetachedCheckout,
 } from "./lanes.ts";
 import { artifactEdgeKey, computeGroupHash, type EffectiveOutcomes, loadExecutionPlan, nextBatch, topologicalSortGroups } from "./plan.ts";
@@ -357,6 +359,14 @@ function reconcileIntegrations(
   for (const group of store.listGroups(run.runId)) {
     const intent = integrationIntentOf(group);
     if (!intent) continue;
+    // First of all: a reset would lose the sides of a conflict, and the index is the only place that has them
+    const unmerged = unmergedFiles(wt.worktreeDir);
+    if (unmerged.length > 0) {
+      const unclear =
+        `Bringing group '${group.groupId}' into '${wt.branchName}' was interrupted, and since then there are merge conflicts in ${wt.worktreeDir}: ${unmerged.slice(0, 10).join(", ")}. ` +
+        "Nothing was changed. Keep what you need of them, end the merge there ('git merge --abort', or 'git reset'), and resume.";
+      return { unclear, quarantinedPatchPath };
+    }
     const tip = tipOf(wt.workDir, wt.branchName) ?? "";
     const state = integrationState(wt.workDir, tip, intent);
     if (state === "not_merged") {
@@ -378,6 +388,7 @@ function reconcileIntegrations(
       onEvent?.(`[RECOVERY] Quarantined ${files.length} file(s) (${kind}) that were not as in the merge of group '${group.groupId}' -> ${saved}`);
     }
     if (!clean) {
+      assertOnBranch(wt.workDir, wt.branchName);
       const reset = runGit(["reset", "--hard", tip], wt.workDir);
       if (!reset.ok) throw new RunError("environment", `Cannot reset the goal worktree to the merge of group '${group.groupId}': ${reset.stderr}`);
       const cleaned = patches.length > 0 ? runGit(["clean", "-fd"], wt.worktreeDir) : reset;
@@ -663,6 +674,7 @@ function installPlanCheckers(
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.writeFileSync(dest, content, "utf8");
     }
+    assertOnBranch(wt.workDir, wt.branchName);
     commitLocalCheckpoint(wt.workDir, "plan_checkers", `add ${checkers.length} approved checker(s)`);
     for (const { relPath, content } of checkers) {
       const entry = runGit(["ls-tree", "HEAD", "--", relPath], wt.workDir);
@@ -675,6 +687,7 @@ function installPlanCheckers(
       }
     }
   } catch (err) {
+    assertOnBranch(wt.workDir, wt.branchName); // A commit hook can have changed it, and then these resets would hit that branch
     clean();
     runGit(["reset", "--hard", before], wt.worktreeDir); // Our own commit, when it is not what was approved
     throw err;
@@ -825,6 +838,30 @@ const isAboutCombination = (repair: GoalActiveRepair | null): boolean => Boolean
 const COMBINED_TESTS = "__combined_tests__";
 const COMBINED_TESTS_TIMEOUT_MS = 10 * 60_000;
 
+/**
+ * Runs the project's own tests on a commit, in a checkout of its own with none of this program's secrets. `changed` says why
+ * the result does not count: at the end the checkout has to be still exactly that commit. `notReady`: the setup failed.
+ */
+const runCombinedTests = ({ rootDir, opts }: Pick<GoalSession, "rootDir" | "opts">, runId: string, commitSha: string, treeSha: string) =>
+  withDetachedCheckout(rootDir, runId, COMBINED_TESTS, commitSha, async (testDir) => {
+    const pristine = snapshotCheckout(testDir); // Before anything of the project has run here
+    const { command, skippedReason } = findToolCommand(testDir, "test_runner");
+    const { env } = buildAllowlistedVerificationEnv();
+    const changedBy = (what: string): string | null => {
+      const problem = checkoutProblem(testDir, commitSha, treeSha, pristine);
+      return problem && `${what}: ${problem}`;
+    };
+    const nothing = { command, skippedReason, notReady: null, tests: null, changed: null };
+    if (skippedReason) return nothing;
+    const before = changedBy("a new checkout is not what was committed");
+    if (before) return { ...nothing, changed: before };
+    const setupProblem = await prepareWorktree(rootDir, testDir, opts.onEvent, { env });
+    const after = changedBy("worktree_setup changed the checkout");
+    if (after || setupProblem) return { ...nothing, changed: after, notReady: setupProblem };
+    const tests = await runToolCapability(testDir, "test_runner", { timeoutMs: COMBINED_TESTS_TIMEOUT_MS, env });
+    return { ...nothing, tests, changed: changedBy(`'${command}' changed the checkout`) };
+  });
+
 const statusAfter = (status: FactoryEngineRunResult["status"]): GoalStatus => (status === "BLOCKED" ? "WAITING_FOR_HUMAN" : status);
 
 /**
@@ -859,6 +896,41 @@ function loadReadyBundle(rootDir: string, goalId: string, missing: string): Read
   const { verificationPlan, verificationPlanSha } = bundle;
   if (!verificationPlan || !verificationPlanSha) throw new RunError("settings", missing);
   return { ...bundle, verificationPlan, verificationPlanSha };
+}
+
+type Halt = Required<Pick<GoalRunRecord, "status" | "problemCode" | "problemDetail">>;
+
+const NO_TEST_RUNNER = "[GOAL] No project test_runner configured; relying on declared outcomes after parallel batch integration.";
+
+/**
+ * A goal that is being delivered can still owe the test of its combination: an earlier version did not know that it is owed,
+ * and what is merged can be other files than the candidate. The test runs on the frozen commit and starts no agent. `halt`
+ * says why the goal must not go on; the caller keeps the phase, so nothing is ever built again.
+ */
+async function settleCombination(s: GoalSession, run: GoalRunRecord, commitSha: string): Promise<{ run: GoalRunRecord; halt?: Halt }> {
+  const owed = pendingCombinationOf(run);
+  if (!owed) return { run };
+  const tree = runGit(["rev-parse", "--verify", "--quiet", `${commitSha}^{tree}`], s.rootDir);
+  if (!tree.ok) return { run, halt: { status: "ENVIRONMENT_FAILURE", problemCode: "environment", problemDetail: `The combination of the groups cannot be tested: commit ${commitSha.slice(0, 8)} is not here.` } };
+  const treeSha = tree.stdout;
+  if (!owed.migratedNeedsCheck && owed.passedTreeSha === treeSha) return { run };
+
+  const on = `the combination of the groups ${owed.groupIds.map((id) => `'${id}'`).join(", ")} at ${commitSha.slice(0, 8)}`;
+  s.opts.onEvent?.(`[GOAL] Running the tests of ${on}.`);
+  const { command, skippedReason, notReady, tests, changed } = await runCombinedTests(s, run.runId, commitSha, treeSha);
+  if (skippedReason) {
+    s.opts.onEvent?.(NO_TEST_RUNNER);
+    return { run };
+  }
+  if (changed) return { run, halt: { status: "WAITING_FOR_HUMAN", problemCode: "check-failed", problemDetail: `The tests of ${on} do not count, because they did not run on exactly that commit. ${changed}.` } };
+  if (!tests || tests.missingBinary) {
+    return { run, halt: { status: "ENVIRONMENT_FAILURE", problemCode: "environment", problemDetail: notReady ?? `'${command}' (test_runner in .sdd/tools.yaml) was not found. ${tests?.outputTail ?? ""}`.trim() } };
+  }
+  if (!tests.ok) {
+    return { run, halt: { status: "WAITING_FOR_HUMAN", problemCode: "tests-failed", problemDetail: `'${command}' (test_runner in .sdd/tools.yaml) fails on ${on}, so the goal is not delivered. ${tests.outputTail.slice(-600)}`.trim() } };
+  }
+  const { migratedNeedsCheck: _settled, ...combination } = owed;
+  return { run: s.store.upsertRun({ ...run, pendingCombinationJson: pendingCombinationToJson({ ...combination, treeSha, passedTreeSha: treeSha, updatedAt: s.now().toISOString() }) }) };
 }
 
 /**
@@ -915,6 +987,12 @@ async function verifyAfterMerge(s: GoalSession, merged: GoalRunRecord, bundle: R
   // Whatever the verdict is: from now on the goal is judged by the merged tree and not by the candidate
   const postMergeTreeSha = verified.treeSha;
   if (verified.status === "VERIFIED") {
+    const combination = await settleCombination(s, run, mergedSha);
+    run = combination.run;
+    if (combination.halt) {
+      run = store.upsertRun({ ...run, deliveryPhase: "post_merge_verifying", postMergeTreeSha, ...combination.halt });
+      return resultOf(store, run, verified.proofs);
+    }
     run = store.upsertRun({ ...run, deliveryPhase: "delivered", status: "DELIVERED", postMergeTreeSha, problemCode: null, problemDetail: null });
     return resultOf(store, run, verified.proofs);
   }
@@ -1018,6 +1096,12 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
   run = store.upsertRun({ ...run, prProvider: destination.provider, prRemote: destination.remote, prRepo: destination.repository });
 
   const reopen = `To deliver again: sdd goal reopen ${run.goalId}`;
+  /** Before other people merge it. What was merged already is tested as it is there. */
+  const untestedCandidate = async (what: string): Promise<GoalCoordinatorResult | null> => {
+    const { run: tested, halt } = await settleCombination(s, run, run.candidateSha ?? "");
+    run = tested;
+    return halt ? stay(halt.status, halt.problemCode, `${what} ${halt.problemDetail} ${reopen}`) : null;
+  };
 
   // Interrupted after the phase was saved and before the pull request was
   if (!run.prId) {
@@ -1031,6 +1115,8 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
       refused = messageOf(err);
     }
     if (refused) return stay("WAITING_FOR_HUMAN", "merge-refused", `No PR was published. ${refused} ${reopen}`);
+    const halted = await untestedCandidate("No PR was published.");
+    if (halted) return halted;
     run = publishCandidate(s, run, bundle, destination);
     if (!run.prId) return resultOf(store, run, provenOutcomes(store, run));
   }
@@ -1055,8 +1141,11 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
     if (target) return verifyMerge(target); // Somebody merged the candidate without this pull request
   }
   switch (obs.state) {
-    case "open":
+    case "open": {
+      const halted = await untestedCandidate(`PR #${run.prId} (${run.prUrl ?? ""}) must not be merged.`);
+      if (halted) return halted;
       return stay("PR_OPEN", null, `PR #${run.prId} (${run.prUrl ?? ""}) is open and awaiting merge on head ${(run.prHeadSha ?? "").slice(0, 8)}.`);
+    }
     case "error":
       return stay("ENVIRONMENT_FAILURE", "environment", `Provider query failed for PR #${run.prId}: ${obs.detail ?? "unknown error"}`);
     case "head_mismatch":
@@ -1289,11 +1378,27 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   run = withSavedCombination();
   recovery.quarantinedPatchPath = reconciled.quarantinedPatchPath;
   if (reconciled.unclear) return stop({ status: "WAITING_FOR_HUMAN", problemCode: "merge-refused", problemDetail: reconciled.unclear });
+  assertOnBranch(wt.workDir, wt.branchName);
   const quarantined = quarantineAndResetCoordinatorWorktree(wt.worktreeDir, (tag, content) => store.writeQuarantinePatch(tag, content), `resume-${run.runId}`);
   if (quarantined.hadDirtyFiles) {
     recovery.quarantinedPatchPath ??= quarantined.quarantinePatchPath;
     opts.onEvent?.(`[RECOVERY] Quarantined ${quarantined.dirtyFiles.length} dirty file(s) from interrupted effect -> ${quarantined.quarantinePatchPath}`);
   }
+  /** Somebody switched the folder to another branch. That one can be at the same commit, so nothing else would notice it. */
+  const strayed = (): GoalCoordinatorResult | null => {
+    try {
+      assertOnBranch(wt.workDir, wt.branchName);
+      return null;
+    } catch (err) {
+      return stopRefused(err);
+    }
+  };
+  /** An engine throws this when the branch is not what it left: a person has to look. Everything else goes on as an error. */
+  const stopRefused = (err: unknown): GoalCoordinatorResult => {
+    if (!(err instanceof RunError) || err.problem !== "merge-refused") throw err;
+    // An engine writes the repairs of a goal without groups to the database by itself
+    return stop({ spentUsd: store.totalCommittedSpendUsd(run.runId), repairsUsed: store.getRun(goalId)!.repairsUsed, status: "WAITING_FOR_HUMAN", problemCode: err.problem, problemDetail: err.message });
+  };
   const refreshTarget = { workDir: wt.workDir, expectedBranch: wt.branchName, runCmd: opts.deliveryRunCmd };
 
   /**
@@ -1448,6 +1553,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   // ------------------------------------------------------------------------
   const engineOptions = () => ({
     workDir: wt.workDir,
+    expectedBranch: wt.branchName,
     goalRunId: run.runId,
     spec: bundle.spec,
     plan: verificationPlan,
@@ -1500,6 +1606,8 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     const broke = overBudget();
     if (broke) return broke;
     run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
+    const elsewhere = strayed();
+    if (elsewhere) return elsewhere;
     findSavedStep(groupId);
     const res = await runManagedDirectFixGroup({
       ...engineOptions(),
@@ -1511,7 +1619,8 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       approvedOutputPaths: repair.allowedOutputPaths,
       requireApprovedOutputPaths: true,
       dependencyGuard,
-    });
+    }).catch(stopRefused);
+    if ("run" in res) return res;
     run = { ...run, spentUsd: res.spentUsd };
     if (isFinished(res)) {
       const { candidateSha, candidateTreeSha } = res;
@@ -1598,14 +1707,13 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   let saidNoTestRunner = false;
   /**
    * The project's own tests on groups that came together in the goal's branch: each of them was only ever checked without
-   * the others. They run in a checkout of their own with none of this program's secrets, and count only when that is
-   * still exactly the candidate at the end. A repair changes the branch, so the caller has to look at it again.
+   * the others. A repair changes the branch, so the caller has to look at it again.
    */
   const testCombination = async (): Promise<GoalCoordinatorResult | null> => {
     const { candidateSha, candidateTreeSha } = freezeCleanCandidate(wt.workDir);
     const { command, skippedReason } = findToolCommand(wt.workDir, "test_runner");
     if (skippedReason) {
-      if (!saidNoTestRunner) opts.onEvent?.("[GOAL] No project test_runner configured; relying on declared outcomes after parallel batch integration.");
+      if (!saidNoTestRunner) opts.onEvent?.(NO_TEST_RUNNER);
       saidNoTestRunner = true;
       return null;
     }
@@ -1618,22 +1726,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
 
     const names = groupIds.map((id) => `'${id}'`).join(", ");
     opts.onEvent?.(`[GOAL] Running '${command}' on the combination of ${names}.`);
-    const { notReady, tests, changed } = await withDetachedCheckout(rootDir, run.runId, COMBINED_TESTS, candidateSha, async (testDir) => {
-      const pristine = snapshotCheckout(testDir); // Before anything of the project has run here
-      const { env } = buildAllowlistedVerificationEnv();
-      const changedBy = (what: string): string | null => {
-        const problem = checkoutProblem(testDir, candidateSha, candidateTreeSha, pristine);
-        return problem && `${what}: ${problem}`;
-      };
-      const nothing = { notReady: null, tests: null, changed: null };
-      const before = changedBy("a new checkout is not what was committed");
-      if (before) return { ...nothing, changed: before };
-      const setupProblem = await prepareWorktree(rootDir, testDir, opts.onEvent, { env });
-      const after = changedBy("worktree_setup changed the checkout");
-      if (after || setupProblem) return { ...nothing, changed: after, notReady: setupProblem };
-      const result = await runToolCapability(testDir, "test_runner", { timeoutMs: COMBINED_TESTS_TIMEOUT_MS, env });
-      return { ...nothing, tests: result, changed: changedBy(`'${command}' changed the checkout`) };
-    });
+    const { notReady, tests, changed } = await runCombinedTests(s, run.runId, candidateSha, candidateTreeSha);
     if (changed) {
       return stop({
         status: "WAITING_FOR_HUMAN",
@@ -1715,7 +1808,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         const kept = g.status !== "executed" || tipOf(wt.workDir, lane.branchName) !== null || (g.headSha !== null && commitExists(wt.workDir, g.headSha));
         return kept && (g.groupHash === liveHash || (isIn(wt.workDir, g.headSha, live) && goesOn(group, live, g)));
       };
-      const own = store.listGroups(run.runId, run.planRevision).find(isSame);
+      // Of a finished group whose commits the branch was taken back from nothing is left to go on with
+      const isObsolete = (g: GoalGroupRecord): boolean => g.status === "completed" && !isIn(wt.workDir, shaOf(g), live);
+      const own = store.listGroups(run.runId, run.planRevision).find((g) => isSame(g) && !isObsolete(g));
       const others = store.listGroups(run.runId).filter((g) => g.planRevision !== run.planRevision && g.status !== "completed" && isSame(g));
       // A plan that is back finds the row that its group left behind when it went on under another plan. The work is there
       const begun = (own && !isGivenAway(own) ? own : null) ?? others.findLast((g) => !isGivenAway(g)) ?? own ?? others.at(-1);
@@ -1790,9 +1885,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         dependencyGuard,
       };
 
-      let res: FactoryEngineRunResult;
+      let res: FactoryEngineRunResult | GoalCoordinatorResult;
       if (group.engine === "direct-fix") {
-        res = await runManagedDirectFixGroup({ ...shared, group, groupHash, explicitBaseSha: baseSha });
+        res = await runManagedDirectFixGroup({ ...shared, group, groupHash, explicitBaseSha: baseSha }).catch(stopRefused);
       } else {
         seedInitiative(wt.workDir, initiativeId, { title: group.title, text: group.objective, message: `seed group ${group.id} (${initiativeId})` });
         res = await runManagedFactoryEngine({
@@ -1803,8 +1898,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
           onRepairConsumed: (repairsUsed) => {
             current = store.upsertGroup({ ...current, repairsUsed });
           },
-        });
+        }).catch(stopRefused);
       }
+      if ("run" in res) return res;
       run = { ...run, spentUsd: res.spentUsd };
 
       if (!isFinished(res)) {
@@ -1894,6 +1990,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
             ...engineOptions(),
             ...findingsOf(group.id, initiativeId, baseSha),
             workDir: laneDir,
+            expectedBranch: lane.lane!.branchName,
             initiativeId,
             groupOutcomes: outcomesOf(group),
             approvedOutputPaths: group.output_paths,
@@ -1952,6 +2049,11 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         reason: `it is finished on '${lane?.branchName}', but was not merged into '${wt.branchName}': ${reason} Both branches are as they were.`,
       });
       if (!lane || !headSha || !baseSha) throw new RunError("environment", `The executed group '${group.id}' has no branch in the goal's database.`);
+      try {
+        assertOnBranch(wt.workDir, wt.branchName);
+      } catch (err) {
+        return refuse(messageOf(err));
+      }
       if (runGit(["status", "--porcelain"], wt.workDir).stdout) return refuse(`the goal worktree ${wt.workDir} has uncommitted changes.`);
       const goalHead = head();
       const tip = tipOf(wt.workDir, lane.branchName);
@@ -1982,6 +2084,13 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         return refuse("what the group builds on is not the same any more after the merge.");
       }
       const final = finalAt(merge.commitSha);
+      // `git status` says nothing about files that git ignores, and `reset --hard` writes over them
+      const ignored = ignoredInTheWay(wt.worktreeDir, goalHead, merge.commitSha);
+      if (ignored) {
+        const saved = store.writeQuarantinePatch(`integration-${ignored.kind}-${group.id}`, ignored.patch);
+        recovery.quarantinedPatchPath ??= saved;
+        opts.onEvent?.(`[GOAL] Quarantined ${ignored.files.length} file(s) that git ignores and that group '${group.id}' brings too: ${ignored.files.join(", ")} -> ${saved}`);
+      }
       // Before the branch moves, so a crash in the middle is recognised and the group comes in once
       store.upsertGroup({
         ...record,
@@ -2008,6 +2117,8 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
 
     const sorted = topologicalSortGroups(groups);
     for (;;) {
+      const elsewhere = strayed();
+      if (elsewhere) return elsewhere;
       const startHead = head();
       const refExistsAtBase = (ref: string) => refExistsInCommit(wt.workDir, startHead, ref);
       const starts = nextBatch(sorted, integrated, maxParallelGroups, { allGroups: groups, refExistsAtBase }).map((group) => adopt(startOf(group, startHead)));
@@ -2077,11 +2188,14 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   const runWithoutPlan = async (): Promise<GoalCoordinatorResult | null> => {
     const broke = overBudget();
     if (broke) return broke;
+    const elsewhere = strayed();
+    if (elsewhere) return elsewhere;
     seedInitiative(wt.workDir, run.initiativeId, { title: bundle.spec.title, text: bundle.spec.goal, message: `seed initiative ${run.initiativeId} for goal ${goalId}` });
     const wasRepairCycle = run.status === "REPAIR_PENDING";
     const repairsBefore = run.repairsUsed;
     run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
-    const res = await runManagedFactoryEngine({ ...engineOptions(), initiativeId: run.initiativeId, groupId: DEFAULT_GROUP_ID });
+    const res = await runManagedFactoryEngine({ ...engineOptions(), initiativeId: run.initiativeId, groupId: DEFAULT_GROUP_ID }).catch(stopRefused);
+    if ("run" in res) return res;
     run = {
       ...run,
       spentUsd: res.spentUsd,
@@ -2194,6 +2308,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         run = startRepair(allowed, `Fix failed independent goal outcome(s):\n${failures.map((f) => `- ${f}`).join("\n")}`, candidateSha);
       } else {
         // Legacy Phase 1 single-group path
+        assertOnBranch(wt.workDir, wt.branchName);
         const initProj = loadProject(wt.workDir, { initiativeId: run.initiativeId });
         initProj.context.stage.current = "validation";
         initProj.context.stage.status = "in_progress";

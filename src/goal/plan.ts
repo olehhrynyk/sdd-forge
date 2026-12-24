@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { atomicWriteFileSync } from "../factory/concurrency.ts";
 import { LOCKFILES } from "../factory/lockfiles.ts";
 import { RunError } from "../factory/problems.ts";
+import { foldProtectedPath, IMMUTABLE_GOVERNANCE_TARGETS } from "../factory/scope-guard.ts";
 import { canonicalJson, confinedGoalFile, normalizeSafeRepoRelPath, sha256Text } from "./spec.ts";
 import { DEFAULT_GROUP_ID } from "./store.ts";
 import type {
@@ -190,8 +191,7 @@ function comparablePattern(raw: string): string {
   const slashed = raw.trim().replaceAll("\\", "/");
   const parts = slashed.split("/").filter((part) => part !== "" && part !== ".");
   if (slashed.startsWith("/") || parts.includes("..")) return "";
-  // Uppercasing first folds long s and expands sharp s. NFC also maps the Kelvin sign to K.
-  return parts.join("/").normalize("NFC").toUpperCase().toLowerCase().replaceAll("ß", "ss").replaceAll("ς", "σ").normalize("NFC");
+  return foldProtectedPath(parts.join("/"));
 }
 
 /** The part before the first wildcard. */
@@ -228,16 +228,30 @@ export function isDependencyFile(file: string): boolean {
   return PROTECTED_NAMES.some((target) => wildcardSegmentMatches(name, target)) || (parts.includes("requirements") && name.endsWith(".txt"));
 }
 
+const GOVERNANCE_TARGETS = IMMUTABLE_GOVERNANCE_TARGETS.map((target) => target.split("/"));
+
+/** Can the pattern name a file that no agent may change, one in such a folder, or a folder that has one? */
+function mayNameGovernance(parts: string[]): boolean {
+  return GOVERNANCE_TARGETS.some((target) => {
+    for (const [i, name] of target.entries()) {
+      if (i >= parts.length || parts[i] === "**") return true;
+      if (!wildcardSegmentMatches(parts[i], name)) return false;
+    }
+    return true;
+  });
+}
+
 /**
  * True for an output path that can clash with any other: one that can be anywhere or that nobody can compare, the records
- * in `.sdd/`, and manifests and lockfiles, because installing packages changes more than the file that is named.
+ * in `.sdd/`, what no agent may change (`.claude/`, `.mcp.json`), and manifests and lockfiles, because installing packages
+ * changes more than the file that is named.
  */
 export function isParallelUnsafePattern(pattern: string): boolean {
   const p = comparablePattern(pattern);
   if (beforeWildcard(p) === "" || /[{}[\]!]/.test(p)) return true;
   const parts = p.split("/");
   // The scope guard lets ** consume slashes even in the middle of a segment.
-  if (parts.some((part) => part.includes("**") && part !== "**")) return true;
+  if (parts.some((part) => part.includes("**") && part !== "**") || mayNameGovernance(parts)) return true;
   const name = parts.pop()!;
   if (parts.some((part) => wildcardSegmentMatches(part, ".sdd"))) return true;
   if (parts.some((part) => wildcardSegmentMatches(part, "requirements")) && wildcardSegmentMatches(name, "*.txt")) return true;

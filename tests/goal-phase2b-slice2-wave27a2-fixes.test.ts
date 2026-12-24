@@ -101,11 +101,16 @@ describe("#1: groups that came together before a combined test could be owed", (
     expect(["delivered", "cancelled", "serial", "unmerged"].map((goalId) => owed(goalId))).toEqual([null, null, null, null]);
   });
 
-  test("a database that knew combinations already gets no obligation it did not have", () => {
+  test("a database that knew combinations already gets no obligation it did not have, unless nobody wrote down that there is none", () => {
     store.upsertRun(run());
-    store.upsertGroup(group({ status: "completed", integratedSha: "m1" }));
+    store.completeIntegratedGroup(group(), "m1");
     upgradeFrom("ALTER TABLE settled_findings DROP COLUMN integrated_sha;");
     expect(owed()).toBeNull();
+    store.close();
+    open();
+    expect(owed()).toBeNull();
+    upgradeFrom("UPDATE goal_runs SET pending_combination_json = NULL;"); // As a version that added the column and looked no further left it
+    expect(owed()).toMatchObject({ groupIds: ["a"], migratedNeedsCheck: true });
     const passed = { treeSha: "t", outputPaths: ["a.ts"], groupIds: ["a", "b"], passedTreeSha: "t", updatedAt: NOW };
     store.upsertRun(run({ pendingCombinationJson: pendingCombinationToJson(passed) }));
     upgradeFrom("ALTER TABLE settled_findings DROP COLUMN integrated_sha;");

@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { RunError } from "../factory/problems.ts";
 import { runCommand } from "../run-command.ts";
@@ -23,6 +25,25 @@ function git(cwd: string, ...args: string[]): string {
 const parentsOf = (cwd: string, sha: string): string[] => git(cwd, "show", "-s", "--format=%P", sha).split(" ").filter(Boolean);
 const treeOf = (cwd: string, sha: string): string => git(cwd, "rev-parse", "--verify", `${sha}^{tree}`);
 
+/** The branch a folder is on. Null when it is on none (a detached HEAD). */
+function branchOf(workDir: string): string | null {
+  const ref = tryGit(workDir, "symbolic-ref", "--quiet", "HEAD"); // Not `--short`: that is longer when a tag has the same name
+  return ref?.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : null;
+}
+
+/**
+ * Before anything is committed, merged or reset in a folder. Another branch can be at the very same commit, so looking at
+ * the commit is not enough: what comes next would go to that branch, and the right one would stay behind.
+ */
+export function assertOnBranch(workDir: string, expectedBranch: string): void {
+  const live = branchOf(workDir);
+  if (live === expectedBranch) return;
+  throw new RunError(
+    "merge-refused",
+    `${workDir} is on ${live ? `branch '${live}'` : "no branch (a detached HEAD)"} and not on '${expectedBranch}', where this work belongs. Nothing more was committed, merged or reset there. Put it back with 'git switch ${expectedBranch}', and resume.`,
+  );
+}
+
 /** What the coordinator and Factory write about this one group. Everything else in `.sdd/` steers the runs or belongs to somebody else. */
 export const isOwnRecord = (file: string, initiativeId: string): boolean =>
   [
@@ -31,6 +52,11 @@ export const isOwnRecord = (file: string, initiativeId: string): boolean =>
     `.sdd/audit/${initiativeId}.tsv`,
     ".sdd/audit/resolved-issues.jsonl",
   ].includes(file);
+
+/** Written once, when the group begins. After that nobody has a reason to change it, and workers and reviewers believe it. */
+const specOf = (initiativeId: string): string => `.sdd/initiatives/${initiativeId}/spec.md`;
+/** The checkpoint that begins a group. */
+const SEED_STAGE = "init";
 
 /** What differs between two trees, one text per file: `:<mode> <mode> <blob> <blob> <status>`. Paths count from the project, so other projects of the repository begin with `../`. */
 export function changesBetween(workDir: string, from: string, to: string): Map<string, string> {
@@ -120,14 +146,23 @@ export function recoverHead(opts: { store: GoalStore; key: GroupKey; workDir: st
 export class BranchHead {
   /** In a lane: the only commit the branch may be at. */
   private trustedSha: string | undefined;
+  /** The records of the group when a worker began: nothing of this program writes them until it is done. */
+  private recordsBefore: string | undefined;
 
-  constructor(private readonly opts: { store: GoalStore; key: GroupKey; workDir: string; initiativeId: string; trustedSha?: string }) {
+  /** `expectedBranch` is the branch that `workDir` has to be on. A lane cannot do without it. */
+  constructor(private readonly opts: { store: GoalStore; key: GroupKey; workDir: string; initiativeId: string; expectedBranch?: string; trustedSha?: string }) {
+    if (opts.trustedSha !== undefined && !opts.expectedBranch) throw new RunError("settings", `The lane of group '${opts.key.groupId}' was opened without the name of its branch.`);
     this.trustedSha = opts.trustedSha;
   }
 
-  /** The commit the branch is at. Throws when the branch is a lane and somebody else moved it. */
+  private assertBranch(): void {
+    if (this.opts.expectedBranch) assertOnBranch(this.opts.workDir, this.opts.expectedBranch);
+  }
+
+  /** The commit the branch is at. Throws when the folder is on another branch, and when the branch is a lane and somebody else moved it. */
   current(): string {
     const { workDir } = this.opts;
+    this.assertBranch();
     const live = git(workDir, "rev-parse", "--verify", "HEAD");
     if (this.trustedSha === undefined || live === this.trustedSha) return live;
     throw this.moved(live);
@@ -136,21 +171,38 @@ export class BranchHead {
   private moved(live: string): RunError {
     const { workDir, key } = this.opts;
     const saved = this.trustedSha!;
-    const branch = tryGit(workDir, "branch", "--show-current") || "HEAD";
+    const branch = this.opts.expectedBranch;
     return new RunError(
       "merge-refused",
       `Branch '${branch}' moved from ${saved.slice(0, 8)} to ${live.slice(0, 8)} while group '${key.groupId}' was built on it, and nobody has reviewed that. Neither the coordinator nor a reviewed edit did it, but a commit hook can have. Keep what you need of it, put the branch back with 'git update-ref refs/heads/${branch} ${saved}', and resume.`,
     );
   }
 
-  /** Commits the records of the group. In a lane nothing else is committed: other files there came neither from an edit nor through a review. */
+  private readRecords(): string {
+    const { workDir, initiativeId } = this.opts;
+    return JSON.stringify([specOf(initiativeId), `.sdd/initiatives/${initiativeId}/context.yaml`].map((file) => {
+      const full = path.join(workDir, file);
+      return fs.existsSync(full) ? crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex") : "missing";
+    }));
+  }
+
+  /** Right before a worker that may write starts. It has a folder of its own, so the records here have to stay as they are. */
+  beforeWorker(): void {
+    this.recordsBefore = this.readRecords();
+  }
+
+  /** Commits the records of the group, and its `spec.md` only when the group begins. In a lane nothing else is committed: other files there came neither from an edit nor through a review. */
   checkpoint(stage: string, message: string): string | null {
     const { store, key, workDir, initiativeId } = this.opts;
     const from = this.current();
     let expectedTree = "";
     const sha = commitLocalCheckpoint(workDir, stage, message, (treeSha) => {
+      this.assertBranch();
+      const changes = changesBetween(workDir, from, treeSha);
+      const spec = changes.get(specOf(initiativeId));
+      if (spec && !(stage === SEED_STAGE && spec.startsWith(":000000 "))) throw this.recordsChanged();
       if (this.trustedSha !== undefined) {
-        const others = [...changesBetween(workDir, from, treeSha)].filter(([file, change]) => !isOwnRecord(file, initiativeId) || !/^(?:100644|000000)$/.test(change.split(" ")[1])).map(([file]) => `'${file}'`);
+        const others = [...changes].filter(([file, change]) => !isOwnRecord(file, initiativeId) || !/^(?:100644|000000)$/.test(change.split(" ")[1])).map(([file]) => `'${file}'`);
         if (others.length > 0) {
           throw new RunError("merge-refused", `Files in ${workDir} were changed outside of the reviewed edits of group '${key.groupId}', so they were not committed: ${others.slice(0, 10).join(", ")}. Resume to go on without them; they are kept as a patch.`);
         }
@@ -159,12 +211,21 @@ export class BranchHead {
       store.savePendingEdit({ ...key, taskId: CHECKPOINT_TASK, stage: "checkpoint", baseSha: from, workDir, branchName: "", reviewedTreeSha: treeSha, resultJson: "{}" });
     });
     if (!sha) return null;
+    this.assertBranch(); // A commit hook can have changed it
     if (this.trustedSha !== undefined) {
       if (parentsOf(workDir, sha).join() !== from || treeOf(workDir, sha) !== expectedTree) throw this.moved(sha);
       this.trustedSha = sha;
     }
     store.advanceGroupHead(key, from, sha);
     return sha;
+  }
+
+  private recordsChanged(): RunError {
+    const { workDir, key, initiativeId } = this.opts;
+    return new RunError(
+      "merge-refused",
+      `The records of group '${key.groupId}' in ${path.join(workDir, ".sdd/initiatives", initiativeId)} were changed by somebody else while the group was built, and nobody has reviewed that, so they were not committed. Resume to go on without the change; it is kept as a patch.`,
+    );
   }
 
   private rowOf({ taskId, stage }: EditKey): PendingEditRecord | undefined {
@@ -184,16 +245,20 @@ export class BranchHead {
     return store.listPendingEdits(key).filter((row) => row.baseSha === live).map(noteOf).find((note) => note.mergedSha && !note.recorded)?.originalBase;
   }
 
-  /** Before anything else is checked: whatever stops the group now, the edit was paid for. */
+  /** Before anything else is checked: whatever stops the group now, the edit was paid for. So it waits at the right branch, wherever the folder is. */
   saveEdit(edit: EditKey, saved: Pick<PendingEditRecord, "workDir" | "branchName" | "reviewedTreeSha"> & { originalBase: string; res: unknown }): void {
-    const { store, key } = this.opts;
+    const { store, key, workDir, expectedBranch } = this.opts;
     const { originalBase, res, ...folder } = saved;
-    const before = this.rowOf(edit);
+    const baseSha = this.trustedSha ?? git(workDir, "rev-parse", "--verify", expectedBranch ? `refs/heads/${expectedBranch}` : "HEAD");
+    const earlier = this.rowOf(edit);
     store.transaction(() => {
-      if (before) store.clearPendingEdit(before);
-      store.savePendingEdit({ ...key, taskId: edit.taskId, stage: edit.stage, baseSha: this.trustedSha ?? this.current(), ...folder, resultJson: JSON.stringify({ res, originalBase }) });
+      if (earlier) store.clearPendingEdit(earlier);
+      store.savePendingEdit({ ...key, taskId: edit.taskId, stage: edit.stage, baseSha, ...folder, resultJson: JSON.stringify({ res, originalBase }) });
     });
     this.current();
+    const records = this.recordsBefore;
+    this.recordsBefore = undefined;
+    if (records !== undefined && records !== this.readRecords()) throw this.recordsChanged();
   }
 
   /** The edit is given up, or what it is about goes into the records now. */
@@ -214,6 +279,7 @@ export class BranchHead {
   /** In a lane the branch has to be exactly the merge of the edit now. If it is not, the edit goes on waiting at the commit before. */
   afterMerge(edit: EditKey): void {
     const { store, key, workDir } = this.opts;
+    this.assertBranch();
     const tip = git(workDir, "rev-parse", "--verify", "HEAD");
     const row = this.rowOf(edit);
     if (!row || !isReviewedMerge(workDir, tip, row, this.trustedSha)) {
