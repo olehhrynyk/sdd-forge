@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { resolveWorktreesDir } from "../factory/concurrency.ts";
-import { assertNoConflicts, assertOnBranch, editedBytes, editedPatch, ignoredInTheWay, type LeftoverPatch, resetTo, samePatches, saveLeftovers } from "../factory/leftovers.ts";
+import { assertNoConflicts, assertOnBranch, editedBytes, editedPatch, exactOutput, ignoredInTheWay, type LeftoverPatch, listed, readInside, resetTo, samePatches, saveLeftovers, some, statInside, WITHOUT_HOOKS } from "../factory/leftovers.ts";
 import { readLockfileHashes } from "../factory/lockfiles.ts";
 import { needsChange, RunError, type ProblemCode } from "../factory/problems.ts";
 import { ResourceGovernor } from "../factory/resource-governor.ts";
@@ -392,7 +392,7 @@ function reconcileIntegrations(
         if (kind !== "staged" || !quarantinedPatchPath) quarantinedPatchPath = saved;
         onEvent?.(`[RECOVERY] Quarantined ${files.length} file(s) (${kind}) that were not as in the merge of group '${group.groupId}' -> ${saved}`);
       });
-      if (!clean) resetTo(wt.worktreeDir, at, unseen, patches.length > 0);
+      if (!clean) resetTo(wt.worktreeDir, at, unseen, patches);
     });
     if (refused) return { unclear: refused, quarantinedPatchPath };
     const completed = completeIntegration(rootDir, store, run.goalId, { ...group, groupHash: intent.groupHash ?? group.groupHash }, tip);
@@ -655,9 +655,9 @@ export async function planGoalWithArchitect(opts: PlanGoalWithArchitectOptions):
 }
 
 /**
- * Commits the approved checkers to the goal's branch. Doing it again after a crash or a refused commit does no harm. It
- * returns only when each of them is in HEAD with exactly the approved content: `git add` leaves out ignored files without
- * a word, and a hook or a filter can change what is committed.
+ * Commits the approved checkers to the goal's branch, and nothing else. Doing it again after a crash or a refused commit does
+ * no harm. The hook of the project gets them staged, as in any commit, and may refuse them. When it, or a filter, stages
+ * something else than was approved, that is refused too, and the commit is made from the approved content all the same.
  */
 function installPlanCheckers(
   rootDir: string,
@@ -681,6 +681,19 @@ function installPlanCheckers(
   const clean = () => quarantineAndResetCoordinatorWorktree(wt.worktreeDir, (tag, content) => store.writeQuarantinePatch(tag, content), "plan-checkers", wt.branchName);
   clean();
   const { candidateSha: before } = freezeCleanCandidate(wt.workDir);
+  /** `git add` leaves out ignored files without a word, and a hook or a filter can change what is staged. */
+  const assertApproved = (tree: string) => {
+    for (const { relPath, content } of checkers) {
+      const entry = runGit(["ls-tree", tree, "--", relPath], wt.workDir);
+      const blob = runCommand(["git", "cat-file", "-p", `${tree}:./${relPath}`], { cwd: wt.workDir });
+      if (!entry.ok || !/^100(?:644|755) blob /.test(entry.stdout) || blob.exitCode !== 0) {
+        throw new RunError("check-failed", `Not approved: the checker '${relPath}' is missing from the commit on '${wt.branchName}'.`);
+      }
+      if (crypto.createHash("sha256").update(blob.stdout).digest("hex") !== sha256Text(content)) {
+        throw new RunError("check-failed", `Not approved: the checker '${relPath}' was committed with other content than was approved. A commit hook or a git filter changes it.`);
+      }
+    }
+  };
   try {
     for (const { relPath } of checkers) {
       const ignored = runCommand(["git", "check-ignore", "--quiet", "--", `./${relPath}`], { cwd: wt.workDir });
@@ -693,23 +706,17 @@ function installPlanCheckers(
       fs.writeFileSync(dest, content, "utf8");
     }
     // These are files of the project, so its hook may refuse them. It runs before, and not in, the commit: a hook can switch the branch
-    const staged = runGit(["add", "-A"], wt.workDir);
+    const staged = runGit([...WITHOUT_HOOKS, "--literal-pathspecs", "add", "--", ...checkers.map(({ relPath }) => `./${relPath}`)], wt.workDir);
     if (!staged.ok) throw new RunError("environment", `git add failed in ${wt.workDir}: ${staged.stderr}`);
     if (!runGit(["diff", "--cached", "--quiet"], wt.workDir).ok) {
       const hook = runGit(["hook", "run", "--ignore-missing", "pre-commit"], wt.workDir);
       if (!hook.ok) throw new RunError("check-failed", `Not approved: the commit of the checkers was refused: ${hook.stderr || hook.stdout}`);
-      commitCheckpoint(wt.workDir, { stage: "plan_checkers", message: `add ${checkers.length} approved checker(s)`, expectedBranch: wt.branchName, asStaged: true });
+      assertApproved(exactOutput(wt.workDir, ["write-tree"]).toString().trim());
+      commitCheckpoint(wt.workDir, {
+        stage: "plan_checkers", message: `add ${checkers.length} approved checker(s)`, expectedBranch: wt.branchName, exactly: checkers.map(({ relPath, content }) => ({ file: relPath, content })),
+      });
     }
-    for (const { relPath, content } of checkers) {
-      const entry = runGit(["ls-tree", "HEAD", "--", relPath], wt.workDir);
-      const blob = runCommand(["git", "cat-file", "-p", `HEAD:./${relPath}`], { cwd: wt.workDir });
-      if (!entry.ok || !/^100(?:644|755) blob /.test(entry.stdout) || blob.exitCode !== 0) {
-        throw new RunError("check-failed", `Not approved: the checker '${relPath}' is missing from the commit on '${wt.branchName}'.`);
-      }
-      if (crypto.createHash("sha256").update(blob.stdout).digest("hex") !== sha256Text(content)) {
-        throw new RunError("check-failed", `Not approved: the checker '${relPath}' was committed with other content than was approved. A commit hook or a git filter changes it.`);
-      }
-    }
+    assertApproved("HEAD");
   } catch (err) {
     assertOnBranch(wt.workDir, wt.branchName); // A commit hook can have changed it, and then these resets would hit that branch
     clean();
@@ -867,11 +874,34 @@ const COMBINED_TESTS_TIMEOUT_MS = 10 * 60_000;
 /** Only exactly the files that the tests passed on count, and nothing that an earlier version said about them. */
 const isSettled = (owed: GoalPendingCombination | null, treeSha: string | null): boolean => !owed || (!owed.migratedNeedsCheck && owed.passedTreeSha !== null && owed.passedTreeSha === treeSha);
 
-/** Why "this project has no tests" cannot be believed in a checkout: a file that the commit has is not there. Null when all are. */
+/** Why a file with settings in a checkout does not say what was committed. Null when it does, also when neither has it. */
+function settingsProblem(testDir: string, commitSha: string, file: string): string | null {
+  const [entry] = listed(exactOutput(testDir, ["ls-tree", "-z", commitSha, "--", `./${file}`]));
+  const stat = statInside(testDir, file);
+  if (!entry) return stat ? "is there, but not in the commit" : null;
+  if (!stat) return "is missing";
+  if (!/^100(?:644|755) blob /.test(entry)) return "is no ordinary file in the commit";
+  if (!stat.isFile()) return "is no ordinary file any more";
+  const sha256 = (bytes: Buffer) => crypto.createHash("sha256").update(bytes).digest("hex");
+  const bytes = readInside(testDir, file)!;
+  if (sha256(bytes) !== sha256(exactOutput(testDir, ["cat-file", "blob", `${commitSha}:./${file}`]))) return "does not have the bytes that were committed";
+  try {
+    const settings: unknown = Bun.YAML.parse(bytes.toString("utf8")) ?? {}; // An empty file is one without settings
+    return typeof settings === "object" && !Array.isArray(settings) ? null : "has no settings in it";
+  } catch (err) {
+    return `is no valid YAML (${messageOf(err)})`;
+  }
+}
+
+/** Why "this project has no tests" cannot be believed in a checkout: a file is missing there, or its settings are not the committed ones. */
 function incompleteCheckout(testDir: string, commitSha: string, files: ReadonlyMap<string, string> = snapshotCheckout(testDir)): string | null {
-  const settings = [".sdd/tools.yaml", ".sdd/config.yaml"].filter((file) => !fs.existsSync(path.join(testDir, file)) && runGit(["cat-file", "-e", `${commitSha}:./${file}`], testDir).ok);
-  const missing = [...new Set([...settings, ...[...files].filter(([, state]) => state === "missing").map(([file]) => file)])];
-  return missing.length === 0 ? null : `The checkout for the tests does not have all files of ${commitSha.slice(0, 8)}, so nobody knows what they would say: ${missing.slice(0, 10).join(", ")}. Look for a sparse checkout or a git filter, and resume.`;
+  const settings = [".sdd/tools.yaml", ".sdd/config.yaml"].flatMap((file) => {
+    const problem = settingsProblem(testDir, commitSha, file);
+    return problem ? [`'${file}' ${problem}`] : [];
+  });
+  const missing = [...files].filter(([, state]) => state === "missing").map(([file]) => `'${file}' is missing`);
+  const problems = [...new Set([...settings, ...missing])];
+  return problems.length === 0 ? null : `The checkout for the tests is not what was committed in ${commitSha.slice(0, 8)}, or cannot be read, so nobody knows what they would say: ${some(problems)}. Look for a sparse checkout, a git filter, or line ends that git converts (\`.sdd/*.yaml -text\` in .gitattributes turns that off), and resume.`;
 }
 
 /**
@@ -880,7 +910,10 @@ function incompleteCheckout(testDir: string, commitSha: string, files: ReadonlyM
  */
 async function mayHaveTestRunner(s: GoalSession, runId: string, commitSha: string, treeSha: string): Promise<boolean> {
   if (s.withoutTestRunner.has(treeSha)) return false;
-  return withDetachedCheckout(s.rootDir, runId, COMBINED_TESTS, commitSha, async (testDir) => incompleteCheckout(testDir, commitSha) !== null || !findToolCommand(testDir, "test_runner").skippedReason);
+  return withDetachedCheckout(s.rootDir, runId, COMBINED_TESTS, commitSha, async (testDir) => {
+    const { skippedReason } = findToolCommand(testDir, "test_runner"); // First: what it has read is looked at after that
+    return incompleteCheckout(testDir, commitSha) !== null || !skippedReason;
+  });
 }
 
 /**
@@ -914,6 +947,7 @@ const runCombinedTests = async (s: GoalSession, runId: string, commitSha: string
     const after = changedBy("worktree_setup changed the checkout");
     if (after || setupProblem) return { ...nothing, changed: after, notReady: setupProblem };
     const tests = await runToolCapability(testDir, "test_runner", { timeoutMs: COMBINED_TESTS_TIMEOUT_MS, env });
+    if (!tests.ran) return { ...nothing, notReady: `The tests did not run: ${tests.skippedReason}.` };
     return { ...nothing, tests, changed: changedBy(`'${command}' changed the checkout`) };
   });
 };
