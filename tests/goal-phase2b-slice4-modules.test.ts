@@ -11,7 +11,8 @@ import { allocateFreePort, ServiceHarnessError, substitutePort, withServiceHarne
 import { computeGoalSpecSha, computeVerificationPlanSha, pinCheckerBlobs, validateGoalSpec, validateVerificationPlan } from "../src/goal/spec.ts";
 import { GOAL_DB_VERSION, GoalStore, resolveGoalDbPath } from "../src/goal/store.ts";
 import type { GoalSpec, ServiceHarnessSpec, VerificationBinding, VerificationKind } from "../src/goal/types.ts";
-import { computeAllowlistedEnvDigest, verifyCandidateOutcomes } from "../src/goal/verification.ts";
+import { computeAllowlistedEnvDigest, parseJunitXmlReport, verifyCandidateOutcomes } from "../src/goal/verification.ts";
+import { isSandboxNetworkError } from "../src/factory/reliability.ts";
 import { runCommand } from "../src/run-command.ts";
 
 const RUN = "goal-g-run1";
@@ -315,8 +316,8 @@ describe("Verification next to a service", () => {
   /** Asks the service and writes a report about what it was given itself. */
   const CHECK = `
     const [port, out] = process.argv.slice(2);
-    const { PORT, SDD_SERVICE_PORT, SDD_SERVICE_URL, SDD_TRUTH_MAP_PATH, TARGET } = process.env;
-    const answered = (await fetch(SDD_SERVICE_URL)).ok && port === PORT && port === SDD_SERVICE_PORT && TARGET === "at " + port;
+    const { PORT, SDD_SERVICE_PORT, SDD_SERVICE_URL, SDD_SERVICE_READINESS_URL, SDD_TRUTH_MAP_PATH, TARGET } = process.env;
+    const answered = SDD_SERVICE_URL === "http://127.0.0.1:" + port && SDD_SERVICE_READINESS_URL === "http://127.0.0.1:" + port + "/health" && (await fetch(SDD_SERVICE_URL + "/health")).ok && port === PORT && port === SDD_SERVICE_PORT && TARGET === "at " + port;
     const map = SDD_TRUTH_MAP_PATH ? await Bun.file(SDD_TRUTH_MAP_PATH).text() : "";
     await Bun.write(out, JSON.stringify({ executed: 1, failed: answered && map === "# Truth\\n" ? 0 : 1 }));
   `;
@@ -324,7 +325,7 @@ describe("Verification next to a service", () => {
     const spec = specWith(kind);
     const plan = planWith(spec, {
       argv: ["bun", "check.ts", "${PORT}", "out.json"], env_values: { TARGET: "at ${PORT}" }, reporter: { kind: "json-summary", output_path: "out.json" }, pinned_checkers: pinCheckerBlobs(dir, ["check.ts"]),
-      service_harness: { start_argv: ["bun", "server.ts"], readiness_url: "http://127.0.0.1:${PORT}/" }, ...binding,
+      service_harness: { start_argv: ["bun", "server.ts"], readiness_url: "http://127.0.0.1:${PORT}/health" }, ...binding,
     });
     return verifyCandidateOutcomes({ rootDir: dir, store, spec, specSha: computeGoalSpecSha(spec), plan, verificationPlanSha: computeVerificationPlanSha(plan), planRevision: 1, candidateSha, runId: RUN, now });
   };
@@ -591,5 +592,21 @@ describe("Conflict resolver", () => {
     expect(result).toMatchObject({ ok: true });
     if (!result.ok) throw new Error("expected ok");
     expect(git(dir, "show", `${result.commitSha}:src/a.ts`)).toBe("line1\nline2\nline3\nline4\nline5-B-and-main");
+  });
+});
+
+describe("Live E2E Run regressions", () => {
+  test("parseJunitXmlReport unescapes XML entities in testcase names so test_ids match exactly", () => {
+    const xml = `<testsuites><testsuite tests="2" failures="0"><testcase name="reserveStock rejects qty &lt;= 0 &amp; keeps &apos;stock&apos;"/><testcase name="maps A -&gt; &quot;B&quot;"/></testsuite></testsuites>`;
+    const parsed = parseJunitXmlReport(xml);
+    expect(parsed.executedIds).toEqual([`reserveStock rejects qty <= 0 & keeps 'stock'`, `maps A -> "B"`]);
+    expect(parsed.passed).toBe(2);
+  });
+
+  test("isSandboxNetworkError catches loopback port and local TCP listener restrictions", () => {
+    expect(isSandboxNetworkError("Bun could not bind a loopback port in this environment")).toBe(true);
+    expect(isSandboxNetworkError("Bun could not open a loopback listener")).toBe(true);
+    expect(isSandboxNetworkError("A working local TCP listener is missing from the verification environment")).toBe(true);
+    expect(isSandboxNetworkError("AssertionError: expected 200 to equal 400")).toBe(false);
   });
 });

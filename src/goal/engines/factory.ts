@@ -307,6 +307,10 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     });
 
   // Pre-merge cross-vendor Code Reviewer routed through Factory's FULL wrapped pipeline (Finding #10)
+  const reviewerBoundaryNote = [
+    opts.approvedOutputPaths?.length ? `Allowed implementer output_paths: ${opts.approvedOutputPaths.join(", ")}. Do NOT ask the implementer to modify or create files outside these paths.` : "",
+    extraProtectedPaths.length > 0 ? `Immutable pinned verification files (NEVER ask the implementer to edit these): ${extraProtectedPaths.join(", ")}.` : "",
+  ].filter(Boolean).join("\n");
   const preMergeReview: NonNullable<CoordinatorManagedOptions["preMergeReview"]> = async (ctx) => {
     const diffRes = runGit(["diff", "--stat", ctx.baseSha, ctx.reviewedTreeSha], ctx.workDir);
     const reviewBrief: WorkerBrief = {
@@ -327,6 +331,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
         `Pre-merge cross-vendor code review for task ${ctx.taskId} (${ctx.stage}) on immutable tree ${ctx.reviewedTreeSha.slice(0, 12)}.`,
         `Changed files: ${ctx.changedFiles.join(", ") || "(none)"}.`,
         diffRes.stdout ? `Diff stat:\n${diffRes.stdout}` : "",
+        reviewerBoundaryNote,
         INPUTS_THAT_COUNT,
         RECORD_IS_KEPT_BY_FACTORY,
         SETTLE_COMPLETELY,
@@ -396,7 +401,12 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     onEvent: opts.onEvent,
     coordinatorManaged: {
       goalRunId: opts.goalRunId,
-      goalContext: buildGoalInlineContext(opts.spec, opts.groupOutcomes, opts.groupObjective, guidanceText(opts)),
+      goalContext: buildGoalInlineContext(
+        opts.spec,
+        opts.groupOutcomes,
+        opts.groupObjective,
+        [extraProtectedPaths.length > 0 ? `Immutable pinned verification files (DO NOT edit or modify): ${extraProtectedPaths.join(", ")}.` : "", guidanceText(opts) ?? ""].filter(Boolean).join("\n\n") || undefined,
+      ),
       contextPointers,
       extraProtectedPaths,
       ...(opts.approvedOutputPaths ? { approvedOutputPaths: opts.approvedOutputPaths } : {}),

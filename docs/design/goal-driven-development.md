@@ -243,7 +243,7 @@ A proof for `OUT-*` on `candidateSha` is valid **if and only if ALL hold**:
 
     | Part | What holds |
     |---|---|
-    | Port | A free one on `127.0.0.1` for every run. `${PORT}` stands for it in `start_argv`, `readiness_url` and `env_values` of the harness, and in `argv` and `env_values` of the binding. Service and check get it as `port_env` and `SDD_SERVICE_PORT`, and the check gets the `readiness_url` as `SDD_SERVICE_URL`. |
+    | Port | A free one on `127.0.0.1` for every run. `${PORT}` stands for it in `start_argv`, `readiness_url` and `env_values` of the harness, and in `argv` and `env_values` of the binding. Service and check get it as `port_env` and `SDD_SERVICE_PORT`, and the check gets the service origin as `SDD_SERVICE_URL` and `readiness_url` as `SDD_SERVICE_READINESS_URL`. |
     | Ready | A 2xx or 3xx from `readiness_url`, or a connection. Only `127.0.0.1` and `localhost` are allowed, redirects are not followed, and no proxy is used. |
     | Not ready | A service that ends early or cannot be started makes the outcome `FAIL`, with the end of its log; one that is not ready in time makes it `INCONCLUSIVE`. The check does not run then (exit code 126). For the baseline probe of `gate_plan` a service that ends or cannot be started is red, because nobody has built it yet. One that is not ready in time, or whose program is not installed, gives no verdict (broken baseline). |
     | End | The service has a process group of its own. It gets `SIGTERM`, and `SIGKILL` after 2 seconds, with everything it started, also after an error and after Ctrl-C. |

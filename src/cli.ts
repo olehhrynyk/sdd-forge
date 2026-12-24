@@ -891,7 +891,7 @@ async function main() {
         maxCostUsd: chosen.maxCostUsd,
       });
       console.log(`Initialized goal '${goalId}': ${path.relative(rootDir, created.specPath)}`);
-      console.log(`Next: bind verification checks with 'sdd goal plan --id ${goalId} --command "<argv>"'`);
+      console.log(`Next: draft a plan with 'sdd goal plan --id ${goalId} --architect' (or bind checks directly with '--command "<argv>"')`);
       return;
     }
 

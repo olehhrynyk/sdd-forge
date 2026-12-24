@@ -270,18 +270,26 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
   /** The tree of the edit that waited when this run began, or that this run has saved last. */
   let pendingTreeSha: string | undefined;
   const guidance = guidanceText(opts);
+  const pinnedCheckers = [...new Set(opts.plan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path)))];
+  const immutableNote = pinnedCheckers.length > 0
+    ? `Immutable pinned verification files (DO NOT edit or modify): ${pinnedCheckers.join(", ")}.`
+    : "";
+  const reviewerBoundaryNote = [
+    approvedOutputPaths?.length ? `Allowed implementer output_paths: ${approvedOutputPaths.join(", ")}. Do NOT ask the implementer to modify or create files outside these paths.` : "",
+    pinnedCheckers.length > 0 ? `Immutable pinned verification files (NEVER ask the implementer to edit these): ${pinnedCheckers.join(", ")}.` : "",
+  ].filter(Boolean).join("\n");
   const managed: CoordinatorManagedOptions = {
     goalRunId: runId,
     goalContext: {
       label: `Goal ${spec.id} / ${group.title}`,
-      content: [spec.goal, group.objective, JSON.stringify(groupOutcomes, null, 2), ...(spec.inputs ?? []), ...(guidance ? ["", guidance] : [])].join("\n"),
+      content: [spec.goal, group.objective, JSON.stringify(groupOutcomes, null, 2), ...(spec.inputs ?? []), ...(immutableNote ? ["", immutableNote] : []), ...(guidance ? ["", guidance] : [])].join("\n"),
     },
     contextPointers,
     approvedOutputPaths: approvedOutputPaths?.slice(),
     requireApprovedOutputPaths: opts.requireApprovedOutputPaths,
     dependencyGuard: opts.dependencyGuard ?? {},
     cumulativeDiffBudget: budget,
-    extraProtectedPaths: [...records, ...opts.plan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path))],
+    extraProtectedPaths: [...records, ...pinnedCheckers],
     settledFindingsContext: opts.settledFindingsContext,
     onSettledBlockingFindings: opts.onSettledBlockingFindings,
     ...goalDrivers(opts, roles, project.config.project.id, limit),
@@ -328,6 +336,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
         workerPreamblePath: ".sdd/constitution.md", pointers: [".sdd/constitution.md", project.contextPath],
         objective: [
           `Review the changes from ${ctx.baseSha} to ${ctx.reviewedTreeSha} in ${ctx.changedFiles.join(", ")}.`,
+          ...(reviewerBoundaryNote ? [reviewerBoundaryNote] : []),
           INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETTLE_COMPLETELY,
         ].join("\n\n"),
       });

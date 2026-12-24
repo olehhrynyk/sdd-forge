@@ -324,7 +324,7 @@ export function computeStageArtifactSha(
  */
 export function isSandboxNetworkError(errorText: string | undefined): boolean {
   const text = String(errorText ?? "");
-  return /network and socket restrictions|socket restrictions|network restrictions|Operation not permitted|EPERM\b|nodename nor servname|Temporary failure in name resolution|getaddrinfo failed|sandbox.*(?:network|socket|blocked)/i.test(
+  return /network and socket restrictions|socket restrictions|network restrictions|Operation not permitted|EPERM\b|nodename nor servname|Temporary failure in name resolution|getaddrinfo failed|sandbox.*(?:network|socket|blocked)|(?:could not|cannot|unable to|failed to)\s+(?:bind|open|listen|create|start)\b[^\n]*(?:port|loopback|localhost|127\.0\.0\.1|socket|listener)|(?:loopback|local\s+tcp)\s+(?:port|listener|socket)/i.test(
     text,
   );
 }

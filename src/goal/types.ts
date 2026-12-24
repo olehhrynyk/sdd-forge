@@ -103,7 +103,7 @@ export interface PinnedCheckerBlob {
 export interface ServiceHarnessSpec {
   /** Run directly, without a shell, in the checkout that is verified. */
   start_argv: string[];
-  /** On this computer only. The service is ready once this answers with 2xx or 3xx. The check gets it as `SDD_SERVICE_URL`. */
+  /** On this computer only. The service is ready once this answers with 2xx or 3xx. The check gets its origin as `SDD_SERVICE_URL` and full URL as `SDD_SERVICE_READINESS_URL`. */
   readiness_url?: string;
   /** Without a `readiness_url`: the service is ready once it accepts a connection on its port. */
   readiness_tcp_port?: boolean;

@@ -186,7 +186,11 @@ export function buildSparsePrompt(brief: WorkerBrief): string {
     }
   }
   if (brief.outputPaths && brief.outputPaths.length > 0) {
-    lines.push("", "Allowed output_paths:", ...brief.outputPaths.map((p) => `- ${p}`));
+    const header =
+      brief.accessMode === "readonly"
+        ? "Allowed implementer output_paths (do NOT ask the implementer to edit or create files outside these paths):"
+        : "Allowed output_paths (HARD SCOPE GUARD — ONLY edit or create files matching these paths; do NOT create new test files or edit any other file, or your edit will be rejected):";
+    lines.push("", header, ...brief.outputPaths.map((p) => `- ${p}`));
   }
   if (brief.preserveVerified && brief.preserveVerified.length > 0) {
     lines.push(

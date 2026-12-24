@@ -358,6 +358,10 @@ function draftFromAnswer(text: string, { rootDir, baseSha, spec, specSha, delive
     specSha,
     verificationPlanSha,
   );
+  const pinnedInScope = executionPlan.groups.flatMap((g) => (g.output_paths ?? []).filter((p) => pinned.has(p)).map((p) => `'${p}' in group '${g.id}'`));
+  if (pinnedInScope.length > 0) {
+    throw new RunError("settings", `Pinned checker files are immutable after gate_plan and must not be listed in group output_paths: ${pinnedInScope.join(", ")}.`);
+  }
   return { checkers, verificationPlan, verificationPlanSha, executionPlan, executionPlanSha: computeExecutionPlanSha(executionPlan) };
 }
 
@@ -372,15 +376,16 @@ Delivery ("mode_a_prs"): every group becomes a pull request of its own. So here 
 - New shared checkers in ".sdd/checkers/" belong to a prerequisite group of their own: name them in its "output_paths", and let every group that uses them depend on it with reason "artifact". That group writes them; "checkers" below takes no path in ".sdd/".
 `;
 
-const architectObjective = (fix: { max_files: number; max_lines: number }, deliveryMode: GoalDeliveryMode): string => `Plan how the goal in the Goal Contract is reached and how every expected outcome is proven. You plan only: change no file and run nothing. A person reads your plan, and the commands in it, before anything of it runs.
+const architectObjective = (fix: { max_files: number; max_lines: number }, deliveryMode: GoalDeliveryMode, maxParallelGroups = 1): string => `Plan how the goal in the Goal Contract is reached and how every expected outcome is proven. You plan only: change no file and run nothing. A person reads your plan, and the commands in it, before anything of it runs.
 
 What you understood ("executionPlan"). The person reads this first, to catch a misunderstanding before they approve:
 - "intent_restatement": 1 to 3 sentences in your own words: which problem is solved, for whom, and what is different afterwards.
 - "assumptions_and_unknowns": a list of short sentences: every assumption the plan depends on, and every open question that the user has not answered. Do not guess silently.
 
 Groups of work ("executionPlan.groups"):
-- Use ONE group. Its "id" has small letters, digits, "_" and "-" only. Split only when parts need different engines, or when one part has to be finished and checked before another can start; say why in the objective of the later group.
+- ${maxParallelGroups > 1 && deliveryMode !== "mode_a_prs" ? `policy.max_parallel_groups is ${maxParallelGroups}: when the goal naturally splits into independent parts with disjoint "output_paths", split them into parallel "direct-fix" groups (with any dependent wiring group after them via "depends_on"). Otherwise use ONE group.` : `Use ONE group. Split only when parts need different engines, or when one part has to be finished and checked before another can start; say why in the objective of the later group.`} Each group "id" has small letters, digits, "_" and "-" only.
 - "engine": "direct-fix" for a small change whose files you can name (at most ${fix.max_files} files and ${fix.max_lines} lines; list them in "output_paths"), otherwise "sdd-full". There are no other engines.
+- NEVER put any "pinned_checkers" path in a group's "output_paths": pinned checkers are immutable verification contracts installed at plan approval, and workers are forbidden from editing them. List only the production files (and any non-pinned test files) the worker should edit.
 - "outcome_ids": which outcomes the group brings about. Every outcome of the contract must be in at least one group, or in "executionPlan.whole_goal_outcome_ids": a list, without duplicates, of outcomes that only several groups together bring about.
 - "depends_on": [{"from": "<group id>", "reason": "artifact" | "approval" | "mutex", "ref": "<what exactly>"}]. No cycles.
 - "file_hints": files worth reading first. Optional per group: "max_files", "max_lines", "undo_tier" ("NO_UNDO", "CLEANUP_UNDO" or "ONE_CLICK_UNDO").
@@ -389,8 +394,9 @@ ${deliveryMode === "mode_a_prs" ? MODE_A_RULES : ""}
 Proof of the outcomes ("verificationBindings"), exactly one per outcome:
 - "verification_kind" is the one in the contract. Thresholds, assertions, fixtures and test counts may be stricter than in the contract, never weaker.
 - "argv" is one command as a list, run without a shell. An outcome of kind "human_signoff" has none.
+- When an outcome tests a live local HTTP/TCP server, attach "service_harness": {"start_argv": ["bun", "src/server.ts"], "readiness_url": "http://127.0.0.1:\${PORT}/health"} (or "readiness_tcp_port": true) instead of spawning the server on a hardcoded port inside the checker script. The harness allocates a free ephemeral port, waits for readiness, injects PORT, SDD_SERVICE_PORT, SDD_SERVICE_URL (base origin like http://127.0.0.1:<port>), SDD_SERVICE_READINESS_URL, and SDD_TRUTH_MAP_PATH (if .sdd/truth-map.md exists), and tears down the entire process group afterward. Use "\${PORT}" in "readiness_url" (never a fixed port number).
 - Kinds "test", "qa_browser", "metric" and "data_reconcile" need a "reporter" ({"kind": "bun-junit" | "junit-xml" | "json-summary", "output_path": "..."}) and "pinned_checkers": the paths of the files that decide the verdict. Name exact "test_ids" where you can.
-- Use a check that exists when it proves the outcome. Otherwise write one into "checkers" as {"path", "content"}, at a path that does not exist yet, and pin it. A manifest or lockfile, such as package.json, is never a checker.
+- Use a check that exists when it proves the outcome. Otherwise write one into "checkers" as {"path", "content"}, at a path that does not exist yet, and ALWAYS list that path in "pinned_checkers" on the binding that runs it (including for "command" bindings). A manifest or lockfile, such as package.json, is never a checker.
 - Every check is first run on the code as it is now. There it has to run and FAIL AN ASSERTION: one that passes proves nothing, and one that cannot start is refused. So import a module that does not exist yet inside the test, with "await import(...)", not at the top of the file.
 
 Leave out ids of the goal, hashes, the delivery mode and approvals; they are filled in for you.
@@ -555,7 +561,7 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
         workerPreamblePath: CONSTITUTION,
         pointers,
         inlineContext: refused ? [...context, refused] : context,
-        objective: architectObjective({ max_files: 8, max_lines: 300, ...project.config.governance.fix_limits }, opts.deliveryMode ?? "local_handoff"), // Same defaults as `sdd fix`
+        objective: architectObjective({ max_files: 8, max_lines: 300, ...project.config.governance.fix_limits }, opts.deliveryMode ?? "local_handoff", spec.policy?.max_parallel_groups ?? 1), // Same defaults as `sdd fix`
         timeoutMs: opts.timeoutMs ?? timeLimits(project.config.factory, { preset: opts.preset }).agentMs,
         accessMode: "readonly",
         mcpPolicy: project.config.factory?.mcp_policy,

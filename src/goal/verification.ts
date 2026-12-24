@@ -205,6 +205,22 @@ function parseXmlAttrNonNegInt(attrs: string, name: string): number | undefined 
   return n;
 }
 
+function unescapeXmlAttr(value: string): string {
+  return value.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);/g, (full, entity: string) => {
+    switch (entity) {
+      case "lt": return "<";
+      case "gt": return ">";
+      case "quot": return "\"";
+      case "apos": return "'";
+      case "amp": return "&";
+      default: {
+        const code = entity.startsWith("#x") ? Number.parseInt(entity.slice(2), 16) : Number.parseInt(entity.slice(1), 10);
+        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : full;
+      }
+    }
+  });
+}
+
 export function parseJunitXmlReport(xml: string): ParsedStructuredReport {
   // Strip XML comments so commented-out <testcase> tags never count as executed (Finding #4)
   const stripped = xml.replace(/<!--[\s\S]*?-->/g, "");
@@ -224,7 +240,8 @@ export function parseJunitXmlReport(xml: string): ParsedStructuredReport {
     const body = match[2] ?? "";
     const nameMatch = attrs.match(/\bname="([^"]+)"/);
     const classMatch = attrs.match(/\bclassname="([^"]+)"/);
-    const testId = nameMatch?.[1] ?? classMatch?.[1] ?? `case-${executedIds.length + 1}`;
+    const rawId = nameMatch?.[1] ?? classMatch?.[1];
+    const testId = rawId ? unescapeXmlAttr(rawId) : `case-${executedIds.length + 1}`;
     const isSkipped = /<skipped\b/i.test(body);
     const isFlakyTag = /<(?:flakyFailure|flakyError|rerunFailure|rerunError)\b/i.test(body);
     const isFailed = /<(?:failure|error)\b/i.test(body);
@@ -610,7 +627,8 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
               ...Object.fromEntries(Object.entries(binding.env_values ?? {}).map(([name, value]) => [name, substitutePort(value, port)])),
               [harness.port_env ?? "PORT"]: String(port),
               SDD_SERVICE_PORT: String(port),
-              ...(readinessUrl ? { SDD_SERVICE_URL: readinessUrl } : {}),
+              SDD_SERVICE_URL: readinessUrl ? new URL(readinessUrl).origin : `http://127.0.0.1:${port}`,
+              ...(readinessUrl ? { SDD_SERVICE_READINESS_URL: readinessUrl } : {}),
             }),
           );
         } catch (err) {

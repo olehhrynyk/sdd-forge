@@ -1040,9 +1040,37 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const dependencyGuard = managed?.dependencyGuard && structuredClone(managed.dependencyGuard);
   const groupFindings = managed?.settledFindingsContext?.slice() ?? [];
   const withGoal = (brief: WorkerBrief): WorkerBrief => {
+    const extraBlocks: Array<{ label: string; content: string }> = [];
     const goal = managed?.goalContext;
-    if (!goal || brief.inlineContext?.some((c) => c.label === goal.label && c.content === goal.content)) return brief;
-    return { ...brief, inlineContext: [...(brief.inlineContext ?? []), goal] };
+    if (goal && !brief.inlineContext?.some((c) => c.label === goal.label && c.content === goal.content)) {
+      extraBlocks.push(goal);
+    }
+    const effectivePaths = brief.outputPaths?.length ? brief.outputPaths : approvedPaths;
+    const pinnedPaths = (managed?.extraProtectedPaths ?? []).filter((p) => !p.startsWith(".sdd/initiatives/") && !p.startsWith(".sdd/audit/"));
+    if (managed && (effectivePaths?.length || pinnedPaths.length)) {
+      const label = "Scope & Immutability Contract";
+      if (!brief.inlineContext?.some((c) => c.label === label)) {
+        const rules = [
+          effectivePaths?.length
+            ? (brief.accessMode === "readonly"
+                ? `The implementer may ONLY modify files in output_paths (${effectivePaths.join(", ")}). Do NOT request edits or new test files outside these paths.`
+                : `ONLY edit or create files matching output_paths (${effectivePaths.join(", ")}). Do NOT create new test files or edit files outside these paths.`)
+            : "",
+          pinnedPaths.length
+            ? (brief.accessMode === "readonly"
+                ? `Immutable pinned verification files (NEVER ask the implementer to edit these): ${pinnedPaths.join(", ")}.`
+                : `Immutable pinned verification files (NEVER edit or modify these): ${pinnedPaths.join(", ")}.`)
+            : "",
+        ].filter(Boolean);
+        if (rules.length > 0) extraBlocks.push({ label, content: rules.join("\n") });
+      }
+    }
+    if (extraBlocks.length === 0 && effectivePaths === brief.outputPaths) return brief;
+    return {
+      ...brief,
+      ...(effectivePaths?.length ? { outputPaths: [...effectivePaths] } : {}),
+      ...(extraBlocks.length > 0 ? { inlineContext: [...(brief.inlineContext ?? []), ...extraBlocks] } : {}),
+    };
   };
   const initiativeId = options.initiativeId;
   const loadOpts = initiativeId ? { initiativeId } : undefined;
@@ -2189,7 +2217,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
                   : {
                       ...brief,
                       stage: (refusedTree && edit.repairStage) || brief.stage,
-                      objective: `${where} ${SETTLE_COMPLETELY}\n${findings.map((f, i) => `${i + 1}. ${f}`).join("\n")}\n\nThe task was: ${brief.objective}`,
+                      objective: `${where} ${SETTLE_COMPLETELY}${outputPaths.length > 0 ? ` ONLY modify files within outputPaths (${outputPaths.join(", ")}); do NOT create or modify any other file (including new test files outside outputPaths).` : ""}\n${findings.map((f, i) => `${i + 1}. ${f}`).join("\n")}\n\nThe task was: ${brief.objective}`,
                     },
               );
         if (!res.ok) {
@@ -4054,7 +4082,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               inlineContext,
               objective: `${
                 smallFix
-                  ? "Make this small fix: reproduce the problem with a failing test, make it pass with the smallest change, then run the whole test suite. Change nothing else: no refactoring, renaming or reformatting around it. If it cannot be done as a small change, stop and say why."
+                  ? (managed?.approvedOutputPaths?.length
+                      ? `Make this small fix strictly within the allowed output_paths (${managed.approvedOutputPaths.join(", ")}): make the smallest change that satisfies the goal outcomes, then run the existing test suite. Do NOT create or edit any file outside output_paths (including new test files or immutable pinned checkers). Change nothing else: no refactoring, renaming or reformatting around it. If it cannot be done within output_paths, stop and say why.`
+                      : "Make this small fix: reproduce the problem with a failing test, make it pass with the smallest change, then run the whole test suite. Change nothing else: no refactoring, renaming or reformatting around it. If it cannot be done as a small change, stop and say why.")
                   : `Implement vertical slice ${task.id} (${task.title}) at seam '${task.seam ?? "public"}' using upstream tdd + deslop.`
               }${commentPolicyPromptNote}${prSizePromptNote}${budgetWrapUpSuffix}`,
               timeoutMs: workerTimeoutMs,
