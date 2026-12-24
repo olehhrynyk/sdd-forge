@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { getProcessStartTime, isProcessAliveWithIdentity } from "../goal/store.ts";
 import { runCommand } from "../run-command.ts";
 import { RunError } from "./problems.ts";
 import { foldProtectedPath } from "./scope-guard.ts";
@@ -107,6 +108,14 @@ export function statInside(top: string, file: string): fs.Stats | null {
   return fs.lstatSync(path.join(top, file.replace(/\/$/, "")), { throwIfNoEntry: false }) ?? null;
 }
 
+/** The folders that a file is in, from the top down. */
+export const foldersOf = (file: string): string[] => file.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join("/"));
+
+/** The first folder on the way to a file that is something else, for example a symlink. What is written there would go somewhere else. Null when all of them are folders, or not there yet. */
+export function notAFolder(top: string, file: string): string | null {
+  return foldersOf(file).find((folder) => fs.lstatSync(path.join(top, folder), { throwIfNoEntry: false })?.isDirectory() === false) ?? null;
+}
+
 /** The very bytes of a file, or where a symlink leads to. Null for anything else, and for what is not there (see `statInside`). */
 export function readInside(top: string, file: string): Buffer | null {
   const stat = statInside(top, file);
@@ -199,12 +208,78 @@ export const unmergedFiles = (worktreeDir: string): string[] =>
 
 /** Before anything is saved, reset or removed in a folder, whatever the reason is. */
 export function assertNoConflicts(worktreeDir: string): void {
+  releaseDeadLock(indexOf(worktreeDir));
   const files = unmergedFiles(worktreeDir);
   if (files.length === 0) return;
   throw new RunError(
     "merge-refused",
     `There are merge conflicts in ${worktreeDir}: ${some(files)}. Nothing was changed. Keep what you need of them, end the merge there ('git merge --abort', or 'git reset'), and resume.`,
   );
+}
+
+const indexOf = (workDir: string): string => path.resolve(workDir, git(workDir, "rev-parse", "--git-path", "index"));
+/** Where the next index is prepared, and the lock that git takes for that. */
+const preparedAt = (index: string): string[] => [`${index}.sdd-next`, `${index}.sdd-next.lock`];
+const LOCK_MARK = "sdd-forge checkpoint";
+const LOCK_TRIES = 10;
+let ownStartTime: string | null | undefined;
+
+/** A checkpoint that was killed leaves its lock, and then git changes nothing in that folder any more. A lock of anybody else is never touched. */
+function releaseDeadLock(index: string): void {
+  const lock = `${index}.lock`;
+  const stat = fs.lstatSync(lock, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.size > 200) return; // A lock of git has a whole index in it, or nothing yet
+  const [, pid, startTime] = new RegExp(`^${LOCK_MARK} (\\d+) (.*)\n$`).exec(fs.readFileSync(lock, "utf8")) ?? [];
+  if (!pid || isProcessAliveWithIdentity(Number(pid), startTime || null)) return;
+  for (const file of [...preparedAt(index), lock]) fs.rmSync(file, { force: true });
+}
+
+export interface LockedIndex {
+  /** Puts these lines of `git update-index --index-info` into a copy. Nobody sees it before `install`. */
+  prepare: (entries: string[]) => void;
+  install: () => void;
+}
+
+/**
+ * Holds the lock that git itself takes for the index of a folder, so nobody can stage anything meanwhile. When somebody else
+ * has it, `work` does not even begin. When `work` fails before `install`, the index is as it was.
+ */
+export function withLockedIndex<T>(top: string, work: (index: LockedIndex) => T): T {
+  const index = indexOf(top);
+  const lock = `${index}.lock`;
+  const [next] = preparedAt(index);
+  ownStartTime ??= getProcessStartTime(process.pid);
+  for (let left = LOCK_TRIES; ; left--) {
+    try {
+      fs.writeFileSync(lock, `${LOCK_MARK} ${process.pid} ${ownStartTime ?? ""}\n`, { flag: "wx" });
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw new RunError("environment", `The index of ${top} cannot be written, so nothing was committed: ${err instanceof Error ? err.message : String(err)}`);
+      if (left === 0) throw new RunError("environment", `Another program is changing the index of ${top}, so nothing was committed. When none is running, remove '${lock}', and resume.`);
+      releaseDeadLock(index);
+      Bun.sleepSync(50); // Most programs have it for a moment only
+    }
+  }
+  try {
+    return work({
+      prepare: (entries) => {
+        if (entries.length === 0) return;
+        const stat = fs.lstatSync(index, { throwIfNoEntry: false });
+        if (stat) {
+          fs.copyFileSync(index, next);
+          // Git reads a file again that is as new as the index. With a newer index it would miss a change of the same second
+          const seconds = Math.floor(stat.mtimeMs / 1000);
+          fs.utimesSync(next, seconds, seconds);
+        }
+        exactOutput(top, ["update-index", "-z", "--index-info"], { env: { ...process.env, GIT_INDEX_FILE: next }, stdin: Buffer.from(entries.join("")) });
+      },
+      install: () => {
+        if (fs.existsSync(next)) fs.renameSync(next, index);
+      },
+    });
+  } finally {
+    for (const file of [...preparedAt(index), lock]) fs.rmSync(file, { force: true });
+  }
 }
 
 /**
@@ -223,7 +298,6 @@ export function ignoredInTheWay(worktreeDir: string, indexTree: string, tipSha: 
   if (ignored.length === 0 && repositories.length === 0) return null;
   const ignoresCase = tryGit(worktreeDir, "config", "--bool", "--get", "core.ignorecase") === "true";
   const same = (file: string): string => (ignoresCase ? foldProtectedPath(file) : file);
-  const foldersOf = (file: string): string[] => file.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join("/"));
   const files = new Set(inTip.map((entry) => same(entry.slice(entry.indexOf("\t") + 1))));
   const folders = new Set([...files].flatMap(foldersOf));
   const submodules = new Set(inTip.filter((entry) => entry.startsWith("160000 ")).map((entry) => same(entry.slice(entry.indexOf("\t") + 1))));
@@ -240,12 +314,52 @@ export function ignoredInTheWay(worktreeDir: string, indexTree: string, tipSha: 
   return leftover("ignored", worktreeDir, tipSha, inTheWay, patchFromDisk(worktreeDir, tipSha, inTheWay));
 }
 
+const isIgnoreFile = (file: string): boolean => path.posix.basename(file).toLowerCase() === ".gitignore";
+
+/**
+ * Files that git ignores, but only because of a `.gitignore` that is not in `tipSha` or is another one there. After a reset
+ * they are files like any other that nobody has saved. `changed` are the files that the reset, and what comes after it, puts back or removes.
+ */
+function ignoredOnlyNow(worktreeDir: string, indexTree: string, tipSha: string, changed: string[]): string[] {
+  const byReset = () => listed(exactOutput(worktreeDir, ["diff-tree", "-r", "--name-only", "--no-renames", "-z", indexTree, tipSha]));
+  if (!changed.some(isIgnoreFile) && !byReset().some(isIgnoreFile)) return [];
+  const ignored = withFreshIndex(worktreeDir, indexTree, (run) => listed(run(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]))).filter((file) => !file.endsWith("/"));
+  if (ignored.length === 0) return [];
+  // Git is asked in a folder that has nothing but the .gitignore files that will be there
+  const rules = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-lane-ignore-"));
+  const put = (file: string, bytes: Buffer) => {
+    fs.mkdirSync(path.dirname(path.join(rules, file)), { recursive: true });
+    fs.writeFileSync(path.join(rules, file), bytes);
+  };
+  try {
+    for (const entry of listed(exactOutput(worktreeDir, ["ls-tree", "-r", "-z", "--full-tree", tipSha]))) {
+      const file = entry.slice(entry.indexOf("\t") + 1);
+      if (entry.startsWith("100") && isIgnoreFile(file)) put(file, exactOutput(worktreeDir, ["cat-file", "blob", entry.split(/[ \t]/)[2]]));
+    }
+    // One that is ignored itself stays, for example the one that Python writes into a `.venv`. Unless what ignores it goes
+    const own = ignored.filter((file) => isIgnoreFile(file) && !fs.existsSync(path.join(rules, file)) && statInside(worktreeDir, file)?.isFile());
+    for (const file of own) put(file, readInside(worktreeDir, file)!);
+    const gitDir = git(worktreeDir, "rev-parse", "--absolute-git-dir");
+    for (;;) {
+      const asked = runCommand(["git", `--git-dir=${gitDir}`, "--work-tree=.", ...WITHOUT_HOOKS, "check-ignore", "--no-index", "-z", "--stdin"], { cwd: rules, stdin: Buffer.from(ignored.map((file) => `${file}\0`).join("")) });
+      if (asked.exitCode > 1) throw new RunError("environment", `git check-ignore failed for ${worktreeDir}: ${asked.stderr.toString().trim()}`);
+      const still = new Set(listed(asked.stdout));
+      const gone = own.filter((file) => !still.has(file) && fs.existsSync(path.join(rules, file)));
+      if (gone.length === 0) return ignored.filter((file) => !still.has(file));
+      for (const file of gone) fs.rmSync(path.join(rules, file));
+    }
+  } finally {
+    fs.rmSync(rules, { recursive: true, force: true });
+  }
+}
+
 /**
  * How a crash, and whoever worked there since, left the goal's folder after a merge moved its branch from `oldSha` to
  * `tipSha`. Only two states need nothing to be kept: index and files are both exactly the merge, or both exactly the commit
  * before it, because `reset --hard` had not run yet. In any other state everything that is not as in the merge is kept,
  * also when it looks like the commit before: somebody may have put a file back on purpose. What is staged, what is on disk,
  * what git does not track and what it ignores are patches of their own, because a file can have a different version in each.
+ * A file that is only ignored until the reset counts as one that git does not track.
  * An index with conflicts cannot be kept as a patch: ask `unmergedFiles` first. `unseen` are files of the patches that git
  * takes for unchanged, so `reset --hard` can leave them as they are.
  */
@@ -262,16 +376,17 @@ export function leftoversAfterMerge(worktreeDir: string, oldSha: string, tipSha:
   const isMerge = indexTree === treeOf(tipSha);
   if (onDisk.length === 0 && untracked.length === 0 && isMerge) return { clean: true, patches: [], unseen };
   const ignored = ignoredInTheWay(worktreeDir, indexTree, tipSha);
+  const inTheWay = new Set(ignored?.files);
   const isBefore = indexTree === treeOf(oldSha);
-  if (onDisk.length === 0 && untracked.length === 0 && isBefore) return { clean: false, patches: ignored ? [ignored] : [], unseen };
-
-  const staged = listed(exactOutput(worktreeDir, ["diff", "--cached", "--name-only", "--no-renames", "-z", tipSha]));
+  const isUntouched = onDisk.length === 0 && untracked.length === 0 && isBefore; // The index is only what the crash left
+  untracked.push(...ignoredOnlyNow(worktreeDir, indexTree, tipSha, [...onDisk, ...untracked]).filter((file) => !inTheWay.has(file)));
+  const staged = isUntouched ? [] : listed(exactOutput(worktreeDir, ["diff", "--cached", "--name-only", "--no-renames", "-z", tipSha]));
   const note = isBefore ? "\n# The index was as before the merge, so this can be only what the crash left: it takes the merge back." : "";
   return {
     clean: false,
     unseen,
     patches: [
-      leftover("staged", worktreeDir, tipSha, staged, exactOutput(worktreeDir, [...DIFF, tipSha]), note),
+      isUntouched ? null : leftover("staged", worktreeDir, tipSha, staged, exactOutput(worktreeDir, [...DIFF, tipSha]), note),
       leftover("worktree", worktreeDir, tipSha, onDisk, patchFromDisk(worktreeDir, tipSha, onDisk)),
       leftover("untracked", worktreeDir, tipSha, untracked, patchFromDisk(worktreeDir, tipSha, untracked)),
       ignored,
@@ -322,19 +437,45 @@ function lookAtAllFiles(worktreeDir: string): void {
   forget("--no-skip-worktree", told.filter(({ tag, file }) => /s/i.test(tag) && statInside(worktreeDir, file)).map(({ file }) => file));
 }
 
-/** Makes the folder exactly its last commit. Everything that is in no commit has been saved before; `unseen` comes from there. */
-export function resetTo(worktreeDir: string, at: FolderState, unseen: string[], removeUntracked: boolean): void {
+/**
+ * Makes the folder exactly its last commit. Everything that is in no commit has been saved before; `unseen` and `patches`
+ * come from there. A file that git does not track is only removed when one of the patches has it: `git clean` would also
+ * remove what came later, and what a `.gitignore` ignored that is another one after the reset.
+ */
+export function resetTo(worktreeDir: string, at: FolderState, unseen: string[], patches: LeftoverPatch[]): void {
   assertInPlace(worktreeDir, at); // Whatever was looked at before: nobody gets the sides of a conflict back after this
   lookAtAllFiles(worktreeDir);
   for (const file of unseen) if (statInside(worktreeDir, file)) fs.rmSync(path.join(worktreeDir, file));
   git(worktreeDir, "reset", "--hard", at.tipSha);
-  if (removeUntracked) git(worktreeDir, "clean", "-fd");
+  const saved = new Set(patches.filter(({ kind }) => kind === "untracked").flatMap(({ files }) => files));
+  if (saved.size === 0) return;
+  for (const file of listed(exactOutput(worktreeDir, ["ls-files", "--others", "-z"]))) {
+    if (!saved.has(file) || file.endsWith("/") || !statInside(worktreeDir, file)) continue; // With a slash it is another repository
+    fs.rmSync(path.join(worktreeDir, file));
+    removeEmptyFolders(worktreeDir, path.posix.dirname(file));
+  }
+}
+
+function removeEmptyFolders(top: string, folder: string): void {
+  for (let at = folder; at !== "." && fs.readdirSync(path.join(top, at)).length === 0; at = path.posix.dirname(at)) fs.rmdirSync(path.join(top, at));
+}
+
+/** Whether a folder is a repository without files (`git init --bare`). It has no `.git`, and can have any name. */
+function isBareRepository(dir: string): boolean {
+  const stat = (name: string) => fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false });
+  const isFolder = (name: string) => stat(name)?.isDirectory() || stat(name)?.isSymbolicLink(); // Git takes both
+  if (!isFolder("objects")) return false;
+  const head = stat("HEAD");
+  const names = head?.isSymbolicLink() ? /^refs\//.test(fs.readlinkSync(path.join(dir, "HEAD"))) : head?.isFile() && /^(?:ref:\s*\S|[0-9a-f]{40}(?:[0-9a-f]{24})?\s*$)/i.test(fs.readFileSync(path.join(dir, "HEAD"), "utf8"));
+  if (!names) return false;
+  return Boolean(isFolder("refs")) || Boolean(stat("config")?.isFile() && /^\s*bare\s*(?:=\s*(?:true|yes|on|1)\s*)?$/im.test(fs.readFileSync(path.join(dir, "config"), "utf8")));
 }
 
 /** Other git repositories in a folder, wherever they are: git does not name those in a folder that it ignores. Symlinks are not followed. */
 export function repositoriesIn(top: string): string[] {
   const found: string[] = [];
   const walk = (folder: string): void => {
+    if (isBareRepository(path.join(top, folder))) return void found.push(`${folder || "."}/`);
     for (const entry of fs.readdirSync(path.join(top, folder), { withFileTypes: true })) {
       if (entry.name.toLowerCase() === ".git") {
         if (folder) found.push(`${folder}/`);

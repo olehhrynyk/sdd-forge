@@ -1,6 +1,8 @@
+import fs from "node:fs";
 import path from "node:path";
-import { assertOnBranch, branchOf, exactOutput, isSameRecord, readInside, some, statInside, WITHOUT_HOOKS, withFreshIndex } from "../factory/leftovers.ts";
+import { assertOnBranch, branchOf, exactOutput, foldersOf, isSameRecord, listed, readInside, some, statInside, WITHOUT_HOOKS, withFreshIndex, withLockedIndex } from "../factory/leftovers.ts";
 import { RunError } from "../factory/problems.ts";
+import { foldProtectedPath } from "../factory/scope-guard.ts";
 import { runCommand } from "../run-command.ts";
 import { CHECKPOINT_TASK, type GoalStore } from "./store.ts";
 import type { PendingEditRecord } from "./types.ts";
@@ -36,16 +38,82 @@ const treeChanges = (cwd: string, from: string, to: string) => parseRaw(exactOut
 const stagedChanges = (cwd: string, from: string) => parseRaw(exactOutput(cwd, ["diff", "--cached", "--no-ext-diff", "--no-relative", ...RAW, from]).toString());
 
 /**
- * After the branch has moved from `from` to `treeSha`, the index of the folder gets the files that were committed, or git
- * would show them as changed back. What somebody has staged since stays as it is.
+ * What the index of the folder needs after the branch has moved by `changes`, or git would show them as changed back. Throws
+ * when it has something else than was committed: somebody staged that, or hid it there, and nobody has reviewed it.
  */
-function followInIndex(top: string, from: string, treeSha: string): void {
+function indexEntriesFor(top: string, from: string, changes: Map<string, string>): string[] {
   const staged = stagedChanges(top, from);
-  const entries = [...treeChanges(top, from, treeSha)].filter(([file]) => !staged.has(file)).map(([file, change]) => {
+  const others = new Set([...staged].filter(([file, change]) => changes.get(file) !== change).map(([file]) => file));
+  // Git replaces `x/y` without a word when `x` comes in, also one that it does not call staged (`git add -N`)
+  const added = new Set([...changes].filter(([, change]) => !change.endsWith("D")).map(([file]) => file));
+  const folders = new Set([...added].flatMap(foldersOf));
+  const isInTheWay = (file: string) => !changes.has(file) && (folders.has(file) || foldersOf(file).some((folder) => added.has(folder)));
+  for (const file of listed(exactOutput(top, ["ls-files", "-z"]))) if (isInTheWay(file)) others.add(file);
+  if (others.size > 0) {
+    throw new RunError("merge-refused", `Something else is staged in ${top} than is committed, and nobody has reviewed that: ${some([...others].map((file) => `'${file}'`))}. So nothing was committed, and it is still staged. Resume to go on without it; it is kept as a patch.`);
+  }
+  return [...changes].filter(([file]) => !staged.has(file)).map(([file, change]) => {
     const [, mode, , sha] = change.slice(1).split(" ");
     return `${mode === "000000" ? "0" : mode} ${sha}\t${file}\0`;
   });
-  if (entries.length > 0) exactOutput(top, ["update-index", "-z", "--index-info"], { stdin: Buffer.from(entries.join("")) });
+}
+
+/** Whether the folder has this very name. On macOS and Windows a file is also found by a name with other case. */
+function isNamedOnDisk(top: string, file: string): boolean {
+  return file.split("/").every((name, i, parts) => {
+    const folder = path.join(top, ...parts.slice(0, i));
+    return fs.lstatSync(folder, { throwIfNoEntry: false })?.isDirectory() && fs.readdirSync(folder).some((entry) => entry.normalize("NFC") === name.normalize("NFC"));
+  });
+}
+
+/** The tree of what is on disk. */
+function treeOnDisk(top: string, from: string): string {
+  return withFreshIndex(top, from, (withIndex) => {
+    withIndex(["add", "-A"]);
+    // Where `a` and `A` are the same file, git goes on with the name it knows. What is staged says the new one, and the folder has to agree
+    const staged = [...stagedChanges(top, from)];
+    const removed = new Map(staged.filter(([, change]) => change.endsWith("D")).map(([file]) => [foldProtectedPath(file), file]));
+    const renamed = staged.flatMap(([file, change]) => {
+      const old = change.endsWith("A") ? removed.get(foldProtectedPath(file)) : undefined;
+      return old && isNamedOnDisk(top, file) && !isNamedOnDisk(top, old) ? [{ file, old }] : [];
+    });
+    if (renamed.length > 0) {
+      const known = new Map(listed(withIndex(["ls-files", "--stage", "-z"])).map((entry) => [entry.slice(entry.indexOf("\t") + 1), entry.slice(0, entry.indexOf("\t"))]));
+      const entries = renamed.filter(({ file, old }) => known.has(old) && !known.has(file)).flatMap(({ file, old }) => {
+        const [mode, sha] = known.get(old)!.split(" ");
+        return [`0 ${"0".repeat(sha.length)}\t${old}\0`, `${mode} ${sha}\t${file}\0`];
+      });
+      withIndex(["update-index", "-z", "--index-info"], Buffer.from(entries.join("")));
+    }
+    return withIndex(["write-tree"]).toString().trim();
+  });
+}
+
+/** A file with the very bytes that a commit gets, whatever is on disk. The path counts from the project. */
+export interface ExactFile {
+  file: string;
+  content: string;
+}
+
+/** The tree of `from` with these files and no other change. No filter of the project gets them. */
+function treeWith(top: string, project: string, from: string, files: ExactFile[]): string {
+  const wanted = new Map(files.map(({ file, content }) => {
+    const name = path.posix.join(project, file);
+    const isExecutable = exactOutput(top, ["ls-tree", "-z", from, "--", name]).toString().startsWith("100755 ");
+    const blob = exactOutput(top, ["hash-object", "-w", "--no-filters", "--stdin"], { stdin: Buffer.from(content) }).toString().trim();
+    return [name, { entry: `${isExecutable ? "100755" : "100644"} ${blob}`, content }];
+  }));
+  const treeSha = withFreshIndex(top, from, (withIndex) => {
+    withIndex(["update-index", "-z", "--index-info"], Buffer.from([...wanted].map(([name, { entry }]) => `${entry}\t${name}\0`).join("")));
+    return withIndex(["write-tree"]).toString().trim();
+  });
+  const others = [...treeChanges(top, from, treeSha)].filter(([name, change]) => {
+    const [, mode, , blob] = change.split(" ");
+    return wanted.get(name)?.entry !== `${mode} ${blob}`;
+  });
+  const missing = [...wanted].filter(([name, { content }]) => !exactOutput(top, ["cat-file", "blob", `${treeSha}:${name}`]).equals(Buffer.from(content)));
+  if (others.length + missing.length === 0) return treeSha;
+  throw new RunError("check-failed", `The commit would have other changes than was approved, so nothing was committed: ${some([...others, ...missing].map(([name]) => `'${name}'`))}.`);
 }
 
 /**
@@ -53,9 +121,9 @@ function followInIndex(top: string, from: string, treeSha: string): void {
  * Null when there is nothing. `git commit` would commit to wherever HEAD is once the hooks of the project have run. Here no
  * hook runs, and the branch is moved by its name, only from the commit that was looked at.
  *
- * The tree is made from what is on disk, with an index of its own. What the index of the folder has is never committed, and
- * when that is something else it is refused and stays there: somebody staged it, or hid it there. So does everything else
- * when anything fails.
+ * The tree is made from what is on disk, or from `exactly`, with an index of its own. What the index of the folder has is
+ * never committed, and when that is something else it is refused and stays there: somebody staged it, or hid it there. The
+ * index is locked before the branch moves, and what it gets is ready then. So when anything fails, both are as they were.
  */
 export function commitCheckpoint(
   workDir: string,
@@ -65,8 +133,8 @@ export function commitCheckpoint(
     expectedBranch?: string;
     /** Its records are committed exactly as they are on disk, or not at all. */
     initiativeId?: string;
-    /** Commits what is in the index, and not what is on disk. */
-    asStaged?: boolean;
+    /** Commits these files and nothing else, and not what is on disk. */
+    exactly?: ExactFile[];
     /** Gets the tree that is about to be committed and the commit it goes on, and can refuse it. */
     beforeCommit?: (treeSha: string, from: string) => void;
   },
@@ -79,19 +147,9 @@ export function commitCheckpoint(
   const top = run("rev-parse", "--show-toplevel");
   // Before a filter of the project can run
   const records = (initiativeId ? [contextOf(initiativeId), specOf(initiativeId)] : []).map((file) => ({ file, onDisk: statInside(workDir, file)?.isFile() ? readInside(workDir, file) : null }));
-  const treeSha = opts.asStaged
-    ? run("write-tree")
-    : withFreshIndex(workDir, from, (withIndex) => {
-        withIndex(["add", "-A"]);
-        return withIndex(["write-tree"]).toString().trim();
-      });
-  if (!opts.asStaged) {
-    const changes = treeChanges(top, from, treeSha);
-    const others = [...stagedChanges(top, from)].filter(([file, change]) => changes.get(file) !== change).map(([file]) => `'${file}'`);
-    if (others.length > 0) {
-      throw new RunError("merge-refused", `Something else is staged in ${workDir} than is on disk, and nobody has reviewed that: ${some(others)}. So nothing was committed, and it is still staged. Resume to go on without it; it is kept as a patch.`);
-    }
-  }
+  const treeSha = opts.exactly ? treeWith(top, run("rev-parse", "--show-prefix"), from, opts.exactly) : treeOnDisk(top, from);
+  const changes = treeChanges(top, from, treeSha);
+  indexEntriesFor(top, from, changes);
   if (treeSha === treeOf(workDir, from)) return null;
   for (const { file, onDisk } of records) {
     const blob = runCommand(["git", "cat-file", "blob", `${treeSha}:./${file}`], { cwd: workDir });
@@ -102,11 +160,14 @@ export function commitCheckpoint(
   opts.beforeCommit?.(treeSha, from);
   const text = `goal(${stage}): ${message.replace(/[\r\n]+/g, " ").trim().slice(0, 120)}`;
   const sha = run("-c", "user.name=SDD Goal Coordinator", "-c", "user.email=sdd-goal@local", "commit-tree", treeSha, "-p", from, "-m", text);
-  if (branch) assertOnBranch(workDir, branch); // Again: a filter of the project ran for `git add`
-  if (tryGit(workDir, ...WITHOUT_HOOKS, "update-ref", "-m", text, ...(branch ? [`refs/heads/${branch}`] : ["--no-deref", "HEAD"]), sha, from) === null) {
-    throw new RunError("merge-refused", `Branch '${branch ?? "HEAD"}' moved away from ${from.slice(0, 8)} while the checkpoint '${stage}' was made in ${workDir}, so nothing was committed. Resume to look at it again.`);
-  }
-  if (!opts.asStaged) followInIndex(top, from, treeSha);
+  withLockedIndex(top, (index) => {
+    if (branch) assertOnBranch(workDir, branch); // Again: a filter of the project ran for `git add`
+    index.prepare(indexEntriesFor(top, from, changes)); // Again: from here on nobody else can stage anything
+    if (tryGit(workDir, ...WITHOUT_HOOKS, "update-ref", "-m", text, ...(branch ? [`refs/heads/${branch}`] : ["--no-deref", "HEAD"]), sha, from) === null) {
+      throw new RunError("merge-refused", `Branch '${branch ?? "HEAD"}' moved away from ${from.slice(0, 8)} while the checkpoint '${stage}' was made in ${workDir}, so nothing was committed. Resume to look at it again.`);
+    }
+    index.install();
+  });
   return sha;
 }
 

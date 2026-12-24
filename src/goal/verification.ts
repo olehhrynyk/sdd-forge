@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { resolveWorktreesDir } from "../factory/concurrency.ts";
+import { WITHOUT_HOOKS } from "../factory/leftovers.ts";
 import { RunError } from "../factory/problems.ts";
 import { runCommand } from "../run-command.ts";
 import { buildAllowlistedVerificationEnv, runArgvAllowlisted } from "../tools-runner.ts";
@@ -527,7 +528,8 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       resolveWorktreesDir(),
       `verify-${opts.spec.id}-${binding.outcome_id.replace(/[^a-z0-9._-]+/gi, "-")}-${crypto.randomBytes(4).toString("hex")}`,
     );
-    const add = runGit(["worktree", "add", "--detach", wtRoot, opts.candidateSha], opts.rootDir);
+    // As `withDetachedCheckout` does it: exactly the files of the commit, whatever hooks and sparse checkout the project has
+    const add = runGit([...WITHOUT_HOOKS, "-c", "core.sparseCheckout=false", "worktree", "add", "--detach", wtRoot, opts.candidateSha], opts.rootDir);
     if (!add.ok) {
       throw new RunError("environment", `Failed to create detached verification worktree at ${opts.candidateSha}: ${add.stderr}`);
     }

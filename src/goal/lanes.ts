@@ -218,12 +218,12 @@ export function removeLane(rootDir: string, lane: Lane, keep?: (patch: LeftoverP
       };
       assertRemovable();
       const at = { tipSha: expectedTip ?? headOf(worktreeDir), branch: branchName };
-      const { clean, unseen } = saveLeftovers(worktreeDir, { ...at, oldSha: at.tipSha }, (patch) => {
+      const { clean, patches, unseen } = saveLeftovers(worktreeDir, { ...at, oldSha: at.tipSha }, (patch) => {
         if (!keep) throw new RunError("merge-refused", `${worktreeDir} was not removed, because it has changes that are in no commit: ${some(patch.files)}.`);
         keep(patch);
       });
       assertRemovable(); // Whoever was told about the patches can have used the folder
-      if (!clean) resetTo(worktreeDir, at, unseen, true);
+      if (!clean) resetTo(worktreeDir, at, unseen, patches);
       const removed = runGit([...WITHOUT_HOOKS, "worktree", "remove", worktreeDir], rootDir); // Not `--force`: so git looks for changes once more
       if (!removed.ok) throw new RunError("merge-refused", `${worktreeDir} was not removed, because git refused that: ${removed.stderr}`);
     }

@@ -4,7 +4,7 @@ import path from "node:path";
 import { listManagedPaths } from "../managed-files.ts";
 import { runCommand } from "../run-command.ts";
 import { atomicWriteFileSync, resolveRepoStateDir } from "./concurrency.ts";
-import { resetTo, saveLeftovers, statInside } from "./leftovers.ts";
+import { notAFolder, resetTo, saveLeftovers, statInside } from "./leftovers.ts";
 import { RunError } from "./problems.ts";
 import { matchesAllowedOutputPath } from "./scope-guard.ts";
 
@@ -235,16 +235,25 @@ export function stashFactoryChanges(rootDir: string, message: string): boolean {
 
 /**
  * Undoes a worker's edit to a tracked file. A held file goes back to the person's uncommitted version;
- * anything else goes back to the last commit.
+ * anything else goes back to the last commit. False when it was not put back, also because that would write outside of the
+ * repository: a worker can have made a symlink of one of its folders.
  */
 export function revertWorkerEdit(rootDir: string, relPath: string): boolean {
   const checkout = resolveCheckout(rootDir);
   const repoPath = `${checkout?.prefix ?? ""}${relPath}`;
   if (checkout && readState(checkout.stateFile)?.files.includes(repoPath)) {
     const copy = path.join(checkout.copiesDir, repoPath);
-    if (!fs.existsSync(copy)) return false;
-    fs.mkdirSync(path.dirname(path.join(rootDir, relPath)), { recursive: true });
-    fs.copyFileSync(copy, path.join(rootDir, relPath));
+    const target = path.join(checkout.top, repoPath);
+    if (!fs.existsSync(copy) || notAFolder(checkout.top, repoPath) || statInside(checkout.top, repoPath)?.isDirectory()) return false;
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    // A new file that takes the place of the old one: that can be a link to a file elsewhere, which would get the content
+    const next = path.join(path.dirname(target), `.${crypto.randomBytes(6).toString("hex")}.sdd-restore`);
+    try {
+      fs.copyFileSync(copy, next);
+      fs.renameSync(next, target);
+    } finally {
+      fs.rmSync(next, { force: true });
+    }
     return true;
   }
   if (!git(["ls-files", "--error-unmatch", "--", relPath], rootDir).ok) return false;
@@ -283,6 +292,6 @@ export function quarantineAndResetCoordinatorWorktree(
     const saved = writePatch(`${tag}-${kind}`, patch);
     if (kind !== "staged" || !quarantinePatchPath) quarantinePatchPath = saved; // The files on disk say more than the index
   });
-  if (!clean) resetTo(top, { tipSha, branch }, unseen, true);
+  if (!clean) resetTo(top, { tipSha, branch }, unseen, patches);
   return { hadDirtyFiles: patches.length > 0, quarantinePatchPath, dirtyFiles: [...new Set(patches.flatMap((p) => p.files))] };
 }
