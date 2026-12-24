@@ -229,11 +229,13 @@ export function isParallelUnsafePattern(pattern: string): boolean {
   const p = comparablePattern(pattern);
   if (beforeWildcard(p) === "" || /[{}[\]!]/.test(p)) return true;
   const parts = p.split("/");
+  // The scope guard lets ** consume slashes even in the middle of a segment.
+  if (parts.some((part) => part.includes("**") && part !== "**")) return true;
   const name = parts.pop()!;
   if (parts.some((part) => wildcardSegmentMatches(part, ".sdd"))) return true;
   if (parts.some((part) => wildcardSegmentMatches(part, "requirements")) && wildcardSegmentMatches(name, "*.txt")) return true;
-  // A trailing directory scope (src/** or .github/*) is compared by its directory prefix.
-  if (name === "*" || name === "**") return false;
+  // Only a literal directory prefix bounds a whole-directory scope. Integration must check each actual file.
+  if (name === "*" || name === "**") return parts.some((part) => /[*?]/.test(part));
   return wildcardSegmentMatches(name, ".sdd") || PROTECTED_NAMES.some((target) => wildcardSegmentMatches(name, target));
 }
 
@@ -263,8 +265,8 @@ export function isGroupParallelEligible(group: GoalGroupSpec): boolean {
 }
 
 /**
- * What a group reads of the groups before it. Null when that is unknown. As in `computeArtifactDigestAtCommit`, a `ref` is a
- * path at the batch base or else a name for everything its group made.
+ * What a group reads of the groups before it. Null when that is unknown. An absent ref names the producer's
+ * outputs, but creating that path would switch the digest to the new file or directory.
  */
 function readPathsOf(group: GoalGroupSpec, allGroups: GoalGroupSpec[], refExistsAtBase?: (ref: string) => boolean): string[] | null {
   const reads: string[] = [];
@@ -274,7 +276,14 @@ function readPathsOf(group: GoalGroupSpec, allGroups: GoalGroupSpec[], refExists
     if (refExistsAtBase) {
       if (refExistsAtBase(ref)) reads.push(ref);
       else if (made.length === 0) return null;
-      else reads.push(...made);
+      else {
+        reads.push(...made);
+        try {
+          reads.push(normalizeSafeRepoRelPath(ref, "artifact"));
+        } catch {
+          // As in artifactObjectAt, an invalid path can only name the producer's outputs.
+        }
+      }
       continue;
     }
     // Callers without a base tree retain the plan-only estimate.
