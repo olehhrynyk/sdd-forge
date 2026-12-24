@@ -182,12 +182,22 @@ export interface CoordinatorManagedOptions {
     baseSha: string;
     reviewedTreeSha: string;
     res: WorkerResult;
+    /** An earlier run was killed right after it had merged the edit: this is the merge, and nothing is built or merged again. */
+    mergedSha?: string;
   } | null;
   /** Persists or clears a completed-but-unmerged edit worktree around pre-merge review and merge. */
   savePendingEdit?: (
     key: { taskId: string; stage: string; baseSha: string },
     record: { workDir: string; branchName: string; baseSha: string; reviewedTreeSha: string; res: WorkerResult } | null,
   ) => void;
+  /** Where an edit began that was merged by a run that was killed then. The change is measured from there, or it would look empty. */
+  mergedEditBase?: string;
+  /** Before an edit starts from the current commit. Throws when somebody else moved the branch. */
+  beforeEdit?: () => void;
+  /** The edit has passed its review and is about to be merged. Writes that down, and throws when somebody else moved the branch. */
+  beforeMerge?: (key: { taskId: string; stage: string; baseSha: string }) => void;
+  /** Right after the merge and before anything else. Throws when it is not exactly the reviewed edit; the edit is kept then. */
+  afterMerge?: (key: { taskId: string; stage: string; baseSha: string }) => void;
   /** Wraps the metered driver INSIDE backpressure so it sees every attempt and receives authoritative meter settlement (Finding #12). */
   decorateDriver?: (metered: WorkerDriver) => WorkerDriver;
   /** Mandatory pre-merge cross-vendor Code Reviewer invoked on every managed edit tree BEFORE mergeTaskWorktree (E1, E2). */
@@ -1601,7 +1611,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     for (const [gateId, { mode }] of Object.entries(resolveEffectiveGates(p.config, p.context, p.activePacks))) {
       if (p.context.gates[gateId]) p.context.gates[gateId].mode = mode;
     }
-    if (smallFix && p.context.tasks.every((t) => t.status !== "done")) p.context.initiative.base_commit = headCommit(rootDir);
+    if (smallFix && p.context.tasks.every((t) => t.status !== "done")) p.context.initiative.base_commit = managed?.mergedEditBase ?? headCommit(rootDir);
     if (JSON.stringify(p.context) !== before) persistContext(rootDir, p.context, contextPath);
   }
   const ownerRole = initialProject.activePacks.some((p) => p.id === "data-engineering" || p.id === "open-data-product")
@@ -2017,6 +2027,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     return grant && !grant.allowed ? `The goal has used up its repairs (${grant.used}/${grant.max}).` : null;
   };
 
+  /** Whether the folder of an unmerged edit still has exactly what the worker left there. */
+  const isIntact = (saved: { workDir: string; reviewedTreeSha: string }): boolean =>
+    fs.existsSync(saved.workDir) && captureWorktreeTreeSha(saved.workDir) === saved.reviewedTreeSha;
+
   /**
    * One code edit under a coordinator. It is made in a worktree of its own, checked and reviewed there, and only the tree
    * that passed is merged. What a reviewer refuses goes back to the worker in the same worktree, as long as repairs are
@@ -2024,24 +2038,24 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
    */
   const runManagedEdit = async (edit: ManagedEdit): Promise<{ res: WorkerResult; wt: TaskWorktree; commitSha?: string; halt?: FactoryRunResult }> => {
     checkpoint();
+    managed?.beforeEdit?.();
     const headProc = runCommand(["git", "rev-parse", "HEAD"], { cwd: rootDir });
     const currentHeadSha = headProc.exitCode === 0 ? new TextDecoder().decode(headProc.stdout).trim() : "";
     const pendingKey = currentHeadSha ? { taskId: edit.taskId, stage: edit.stage, baseSha: currentHeadSha } : null;
     const recoveredPending = pendingKey ? managed?.loadPendingEdit?.(pendingKey) ?? null : null;
-    const canReusePending =
-      recoveredPending !== null &&
-      fs.existsSync(recoveredPending.workDir) &&
-      captureWorktreeTreeSha(recoveredPending.workDir) === recoveredPending.reviewedTreeSha;
+    const alreadyMerged = recoveredPending?.mergedSha;
+    const canReusePending = recoveredPending !== null && (alreadyMerged !== undefined || isIntact(recoveredPending));
 
     // Reuse a durable completed-but-unmerged edit worktree after crash instead of redispatching a paid worker
     const wt: TaskWorktree = canReusePending
       ? (() => {
-          const topP = runCommand(["git", "rev-parse", "--show-toplevel"], { cwd: recoveredPending.workDir });
-          const treeP = runCommand(["git", "rev-parse", `${recoveredPending.baseSha}^{tree}`], { cwd: recoveredPending.workDir });
+          const cwd = fs.existsSync(recoveredPending.workDir) ? recoveredPending.workDir : rootDir; // Of a merged edit it can be gone
+          const topP = runCommand(["git", "rev-parse", "--show-toplevel"], { cwd });
+          const treeP = runCommand(["git", "rev-parse", `${recoveredPending.baseSha}^{tree}`], { cwd });
           return {
             taskId: edit.taskId,
             workDir: recoveredPending.workDir,
-            worktreeRoot: topP.exitCode === 0 ? new TextDecoder().decode(topP.stdout).trim() : recoveredPending.workDir,
+            worktreeRoot: topP.exitCode === 0 && cwd !== rootDir ? new TextDecoder().decode(topP.stdout).trim() : recoveredPending.workDir,
             branchName: recoveredPending.branchName,
             baseSha: recoveredPending.baseSha,
             baseTreeSha: treeP.exitCode === 0 ? new TextDecoder().decode(treeP.stdout).trim() : recoveredPending.baseSha,
@@ -2054,8 +2068,24 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     const issuePrefix = `PREMERGE:${edit.taskId}:`;
     const isOpen = (iss: Record<string, unknown>) => String(iss.id).startsWith(issuePrefix) && iss.status === "open";
     const protectedPaths = [...(managed?.extraProtectedPaths ?? []), contextPath];
+    /** What the reviewer had found in earlier attempts is settled by the edit that was merged. */
+    const settleFindings = () => {
+      const proj = loadProject(rootDir, loadOpts);
+      const settled = (proj.context.issues ?? []).filter(isOpen);
+      for (const iss of settled) iss.status = "fixed";
+      if (settled.length > 0) persistContext(rootDir, proj.context, contextPath);
+      return settled;
+    };
     let keep = false;
     try {
+      if (recoveredPending && alreadyMerged) {
+        options.onEvent?.(`[RECOVERY] The reviewed edit of ${edit.taskId} was already merged (${alreadyMerged.slice(0, 8)}) when the run was interrupted.`);
+        // The findings themselves were lost with the process. Their text is still in the issues
+        const findings = settleFindings().flatMap((iss) => reviewFindings(undefined, [String(iss.description)], String(iss.evidence ?? "").split(", ").filter(Boolean)));
+        if (findings.length > 0) managed?.onSettledBlockingFindings?.(findings);
+        managed?.savePendingEdit?.(effectivePendingKey, null);
+        return { res: recoveredPending.res, wt, commitSha: alreadyMerged };
+      }
       if (!canReusePending) {
         const setup = await prepareWorktree(rootDir, wt.workDir);
         if (setup) options.onEvent?.(`[ISOLATION] ${setup}`);
@@ -2201,13 +2231,12 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         if (!refusal) {
           // With nothing uncommitted here, merging does not need the stash that all worktrees share
           checkpoint();
+          managed?.beforeMerge?.(effectivePendingKey);
           const { merged, commitSha } = mergeTaskWorktree(rootDir, wt, { expectedTreeSha: reviewedTreeSha });
+          managed?.afterMerge?.(effectivePendingKey);
           keep = false;
           managed?.savePendingEdit?.(effectivePendingKey, null);
-          const proj = loadProject(rootDir, loadOpts);
-          const settled = (proj.context.issues ?? []).filter(isOpen);
-          for (const iss of settled) iss.status = "fixed";
-          if (settled.length > 0) persistContext(rootDir, proj.context, contextPath);
+          settleFindings();
           if (merged && resolved.size) managed?.onSettledBlockingFindings?.([...resolved.values()]);
           return { res, wt, commitSha };
         }
@@ -2269,10 +2298,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       const headSha = headProc.exitCode === 0 ? new TextDecoder().decode(headProc.stdout).trim() : "";
       if (headSha) {
         const saved = managed.loadPendingEdit({ taskId: edit.taskId, stage: edit.stage, baseSha: headSha });
-        hasReusablePending =
-          saved !== null &&
-          fs.existsSync(saved.workDir) &&
-          captureWorktreeTreeSha(saved.workDir) === saved.reviewedTreeSha;
+        hasReusablePending = saved !== null && (saved.mergedSha !== undefined || isIntact(saved));
       }
     }
     if (!hasReusablePending) {

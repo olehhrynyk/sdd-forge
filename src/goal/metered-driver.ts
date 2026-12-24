@@ -218,8 +218,8 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
           minUsd: stopsAtCap ? Math.min(priceUsd, maxCostUsd ?? 0) : priceUsd,
           // A cap below the expensive case does not make a tool cheaper that does not know caps
           wantUsd: stopsAtCap ? askUsd : Math.max(askUsd, priceUsd),
-          // The headroom that `SpendLimit` left in the whole limit is what the other lanes use, so each call needs its own
-          capShare: stopsAtCap && activeLanes > 1 ? LANE_CAP_SHARE : 1,
+          // The headroom that `SpendLimit` left in the whole limit is what other calls use, so next to them each call needs its own
+          capShare: stopsAtCap ? LANE_CAP_SHARE : 1,
         });
         if (reservation.kind === "granted") {
           granted = true;

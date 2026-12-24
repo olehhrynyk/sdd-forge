@@ -84,9 +84,9 @@ function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; std
 
 /**
  * Commits any clean coordinator checkpoint inside the goal worktree (never pushes or merges PRs).
- * Fails loudly on git commit refusal (E3).
+ * Fails loudly on git commit refusal (E3). `beforeCommit` gets the tree that is about to be committed, and can refuse it.
  */
-export function commitLocalCheckpoint(workDir: string, stage: string, message: string): string | null {
+export function commitLocalCheckpoint(workDir: string, stage: string, message: string, beforeCommit?: (treeSha: string) => void): string | null {
   const status = runGit(["status", "--porcelain"], workDir);
   if (!status.ok) throw new RunError("environment", `git status failed in ${workDir}: ${status.stderr}`);
   if (!status.stdout) return null;
@@ -95,6 +95,16 @@ export function commitLocalCheckpoint(workDir: string, stage: string, message: s
   if (!add.ok) throw new RunError("environment", `git add failed in ${workDir}: ${add.stderr}`);
   const staged = runGit(["diff", "--cached", "--quiet"], workDir);
   if (staged.ok) return null;
+  if (beforeCommit) {
+    const tree = runGit(["write-tree"], workDir);
+    try {
+      if (!tree.ok) throw new RunError("environment", `git write-tree failed in ${workDir}: ${tree.stderr}`);
+      beforeCommit(tree.stdout);
+    } catch (err) {
+      runGit(["reset"], workDir);
+      throw err;
+    }
+  }
 
   const cleanMsg = message.replace(/[\r\n]+/g, " ").trim().slice(0, 120);
   const commit = runGit(

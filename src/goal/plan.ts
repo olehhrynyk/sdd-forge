@@ -221,6 +221,13 @@ function wildcardSegmentMatches(segment: string, protectedName: string): boolean
   return matches[protectedName.length];
 }
 
+/** Whether this very file is a manifest or a lockfile, whatever `output_paths` let it through. */
+export function isDependencyFile(file: string): boolean {
+  const parts = comparablePattern(file).split("/");
+  const name = parts.pop()!;
+  return PROTECTED_NAMES.some((target) => wildcardSegmentMatches(name, target)) || (parts.includes("requirements") && name.endsWith(".txt"));
+}
+
 /**
  * True for an output path that can clash with any other: one that can be anywhere or that nobody can compare, the records
  * in `.sdd/`, and manifests and lockfiles, because installing packages changes more than the file that is named.

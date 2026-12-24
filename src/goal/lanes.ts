@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,8 +6,10 @@ import { resolveRepoStateDir, resolveWorktreesDir, withFileLockSync } from "../f
 import { RunError, type ProblemCode } from "../factory/problems.ts";
 import { isImmutableGovernancePath, matchesAllowedOutputPath } from "../factory/scope-guard.ts";
 import { runCommand } from "../run-command.ts";
+import { changesBetween, isOwnRecord } from "./branch-head.ts";
 import { checkCandidateAlreadyMerged } from "./delivery.ts";
 import { installWorktreeLocalExcludes } from "./engines/direct-fix.ts";
+import { isDependencyFile } from "./plan.ts";
 import { resolveConfinedNoSymlink } from "./spec.ts";
 import type { GoalGroupRecord, GoalStatus } from "./types.ts";
 
@@ -145,45 +148,24 @@ export interface LaneScope {
   protectedPaths: string[];
 }
 
-/** What Factory writes about this one group. Everything else in `.sdd/` steers the runs or belongs to somebody else. */
-const isOwnRecord = (file: string, initiativeId: string): boolean =>
-  [
-    `.sdd/initiatives/${initiativeId}/context.yaml`,
-    `.sdd/initiatives/${initiativeId}/spec.md`,
-    `.sdd/audit/${initiativeId}.tsv`,
-    ".sdd/audit/resolved-issues.jsonl",
-    ".sdd/audit/factory-runs.tsv",
-  ].includes(file);
-
-/** What differs between two trees, one text per file: `:<mode> <mode> <blob> <blob> <status>`. Paths count from the project, so other projects of the repository begin with `../`. */
-function changesBetween(workDir: string, from: string, to: string): Map<string, string> {
-  const project = git(workDir, "rev-parse", "--show-prefix");
-  const fields = git(workDir, "diff-tree", "-r", "--raw", "--no-renames", "--no-abbrev", "-z", from, to).split("\0");
-  const changes = new Map<string, string>();
-  for (let i = 0; i + 1 < fields.length; i += 2) {
-    const file = fields[i + 1];
-    changes.set(file.startsWith(project) ? file.slice(project.length) : path.posix.relative(project, file), fields[i]);
-  }
-  return changes;
-}
-
-/** Why a file must not come into the goal's branch, for each one of which that is so. */
+/**
+ * Why a file must not come into the goal's branch, for each one of which that is so. A wildcard of `output_paths` can also
+ * match a file that no group may change next to others, so the files themselves are looked at.
+ */
 function refusedChanges(changes: Map<string, string>, { initiativeId, outputPaths, protectedPaths }: LaneScope): string[] {
   return [...changes].flatMap(([file, change]) => {
-    const mode = change.split(" ")[1];
-    if (mode === "120000") return [`'${file}' is a symlink (mode 120000)`];
-    if (mode === "160000") return [`'${file}' is another repository (mode 160000)`];
+    const [before, after] = change.slice(1).split(" ");
+    const was = (mode: string) => (after === mode ? "is" : "was");
+    if ([before, after].includes("120000")) return [`'${file}' ${was("120000")} a symlink (mode 120000)`];
+    if ([before, after].includes("160000")) return [`'${file}' ${was("160000")} another repository (mode 160000)`];
     if (isImmutableGovernancePath(file, protectedPaths)) return [`'${file}' is protected`];
-    if (isOwnRecord(file, initiativeId) || (!file.startsWith("../") && matchesAllowedOutputPath(file, outputPaths))) return [];
+    if (isOwnRecord(file, initiativeId)) return [];
+    if (/(?:^|\/)\.sdd(?:\/|$)/i.test(file)) return [`'${file}' is in a folder of SDD records, and is not one of this group`];
+    if (isDependencyFile(file)) return [`'${file}' is a manifest or a lockfile, and only a group that names it in its output_paths, and so is built alone, may change it`];
+    if (!file.startsWith("../") && matchesAllowedOutputPath(file, outputPaths)) return [];
     return [`'${file}' is not in the output_paths of the group`];
   });
 }
-
-/** Whether a lane went from one commit to another only by checkpoints of the coordinator, which have nothing but the records of the group. */
-export const onlyCheckpointsBetween = (workDir: string, from: string, to: string, initiativeId: string): boolean =>
-  isIn(workDir, from, to) &&
-  git(workDir, "log", "--format=%ce", `${from}..${to}`).split("\n").every((committer) => committer === "sdd-goal@local") &&
-  [...changesBetween(workDir, from, to)].every(([file, change]) => isOwnRecord(file, initiativeId) && /^(?:100644|000000)$/.test(change.split(" ")[1]));
 
 // --- Into the goal's branch -------------------------------------------------------------------------------------------
 
@@ -235,18 +217,18 @@ export function integrationState(workDir: string, tip: string, intent: { oldHead
 }
 
 /** The whole output of git. `git` above takes the white space at the end away, which a patch needs. */
-function exactOutput(cwd: string, args: string[], env?: Record<string, string | undefined>): string {
+function exactOutput(cwd: string, args: string[], env?: Record<string, string | undefined>): Buffer {
   const proc = runCommand(["git", ...args], { cwd, env });
   if (proc.exitCode !== 0) throw new RunError("environment", `git ${args[0]} failed in ${cwd}: ${proc.stderr.toString().trim()}`);
-  return proc.stdout.toString();
+  return proc.stdout; // As it is, because a patch can have lines that are not UTF-8
 }
 
 /** Runs `work` with an index of its own, so the one of the folder stays as it is. A new index knows no file yet, so git reads all of them. */
-function withFreshIndex<T>(workDir: string, commit: string, work: (gitWithIndex: (...args: string[]) => string) => T): T {
+function withFreshIndex<T>(workDir: string, commit: string, work: (gitWithIndex: (...args: string[]) => Buffer) => T): T {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-lane-index-"));
   const env = { ...process.env, GIT_INDEX_FILE: path.join(dir, "index") };
   try {
-    const run = (...args: string[]): string => exactOutput(workDir, args, env);
+    const run = (...args: string[]): Buffer => exactOutput(workDir, args, env);
     run("read-tree", commit);
     return work(run);
   } finally {
@@ -254,32 +236,61 @@ function withFreshIndex<T>(workDir: string, commit: string, work: (gitWithIndex:
   }
 }
 
-const listed = (zeroSeparated: string): string[] => zeroSeparated.split("\0").filter(Boolean);
+const listed = (zeroSeparated: string | Buffer): string[] => zeroSeparated.toString().split("\0").filter(Boolean);
+
+/** What was found in the goal's folder after a merge that a crash interrupted, as a patch that applies to the merge by itself. */
+export interface LeftoverPatch {
+  kind: "staged" | "worktree" | "untracked";
+  files: string[];
+  patch: Buffer;
+}
 
 /**
- * What somebody changed in the goal's folder after a merge moved its branch from `oldSha` to `tipSha`. A crash can come
- * before or in the middle of `reset --hard`, so files that are still as in `oldSha` are no change, unless the index shows
- * that the reset was finished. Null when there is nothing to keep, or else a patch against `tipSha`.
+ * How a crash, and whoever worked there since, left the goal's folder after a merge moved its branch from `oldSha` to
+ * `tipSha`. Only two states need nothing to be kept: index and files are both exactly the merge, or both exactly the commit
+ * before it, because `reset --hard` had not run yet. In any other state everything that is not as in the merge is kept,
+ * also when it looks like the commit before: somebody may have put a file back on purpose. What is staged, what is on disk
+ * and what git does not track are patches of their own, because a file can have a different version in each.
  */
-export function editsSinceMerge(worktreeDir: string, oldSha: string, tipSha: string): { files: string[]; patch: string } | null {
-  const differsFrom = (sha: string): string[] =>
-    withFreshIndex(worktreeDir, sha, (run) => [...listed(run("diff", "--name-only", "--no-renames", "-z")), ...listed(run("ls-files", "--others", "--exclude-standard", "-z"))]);
-  const stagedSince = (sha: string): string[] => listed(git(worktreeDir, "diff", "--cached", "--name-only", "--no-renames", "-z", sha));
-  const both = (a: string[], b: string[]): string[] => a.filter((file) => b.includes(file));
+export function leftoversAfterMerge(worktreeDir: string, oldSha: string, tipSha: string): { clean: boolean; patches: LeftoverPatch[] } {
+  const treeOf = (sha: string): string => git(worktreeDir, "rev-parse", "--verify", `${sha}^{tree}`);
+  // Fails while the index has conflicts. Then nobody can say what is staged as a whole, so files are compared with the merge
+  const written = runGit(["write-tree"], worktreeDir);
+  const indexTree = written.ok ? written.stdout : null;
+  // With an index of its own: the one of the folder can be told to look away (`--assume-unchanged`), or know a file only by name (`git add -N`)
+  const { onDisk, untracked } = withFreshIndex(worktreeDir, indexTree ?? tipSha, (run) => ({
+    onDisk: listed(run("diff", "--name-only", "--no-renames", "-z")),
+    untracked: listed(run("ls-files", "--others", "--exclude-standard", "-z")),
+  }));
+  if (onDisk.length === 0 && untracked.length === 0) {
+    if (indexTree === treeOf(tipSha)) return { clean: true, patches: [] };
+    if (indexTree === treeOf(oldSha)) return { clean: false, patches: [] };
+  }
 
-  const stagedOnTip = stagedSince(tipSha);
-  const onDisk = stagedOnTip.length === 0 ? differsFrom(tipSha) : both(differsFrom(tipSha), differsFrom(oldSha));
-  const staged = stagedOnTip.length === 0 ? [] : both(stagedOnTip, stagedSince(oldSha));
-  const files = [...new Set([...onDisk, ...staged])].sort();
-  if (files.length === 0) return null;
-  const only = (names: string[]): string[] => ["--binary", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", tipSha, "--", ...names.map((f) => `:(top,literal)${f}`)];
-  const { tree, patch } = withFreshIndex(worktreeDir, tipSha, (run) => {
-    run("add", "-A", "--", ":/");
-    return { tree: run("write-tree").trim(), patch: onDisk.length === 0 ? "" : run("diff", "--cached", ...only(onDisk)) };
-  });
-  const stagedPatch = staged.length === 0 ? "" : `# Staged:\n${exactOutput(worktreeDir, ["diff", "--cached", ...only(staged)])}`;
-  const header = [`# Changed in ${worktreeDir} after ${tipSha}: ${files.join(", ")}`, `# The files as they were: git show ${tree}:<file>`];
-  return { files, patch: `${header.join("\n")}\n${patch}${stagedPatch}` };
+  const diff = ["diff", "--cached", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"];
+  /** From the merge to what is on disk, for these files only. */
+  const fromDisk = (files: string[]): Buffer =>
+    files.length === 0
+      ? Buffer.alloc(0)
+      : withFreshIndex(worktreeDir, tipSha, (run) => {
+          run("add", "-A", "--", ":/");
+          return run(...diff, tipSha, "--", ...files.map((file) => `:(top,literal)${file}`));
+        });
+  const patches: LeftoverPatch[] = [
+    { kind: "staged", files: listed(git(worktreeDir, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=u", "-z", tipSha)), patch: exactOutput(worktreeDir, [...diff, "--diff-filter=u", tipSha]) },
+    { kind: "worktree", files: onDisk, patch: fromDisk(onDisk) },
+    { kind: "untracked", files: untracked, patch: fromDisk(untracked) },
+  ];
+  const note = indexTree === treeOf(oldSha) ? "\n# The index was as before the merge, so this can be only what the crash left: it takes the merge back." : "";
+  return {
+    clean: false,
+    patches: patches
+      .filter(({ patch }) => patch.length > 0)
+      .map(({ kind, files, patch }) => {
+        const header = `# ${kind} in ${worktreeDir} after ${tipSha}: ${files.map((file) => JSON.stringify(file)).join(", ")}${kind === "staged" ? note : ""}\n`;
+        return { kind, files, patch: Buffer.concat([Buffer.from(header), patch]) };
+      }),
+  };
 }
 
 // --- A checkout for tests ---------------------------------------------------------------------------------------------
@@ -304,19 +315,38 @@ export async function withDetachedCheckout<T>(rootDir: string, runId: string, na
   }
 }
 
+/** Every file that git tracks in a checkout, with its kind, its permissions and the SHA-256 of what is on disk. */
+export function snapshotCheckout(workDir: string): Map<string, string> {
+  const top = git(workDir, "rev-parse", "--show-toplevel");
+  return new Map(listed(exactOutput(top, ["ls-files", "-z"])).map((file) => [file, describeFile(path.join(top, file))]));
+}
+
+function describeFile(file: string): string {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return "missing";
+  const mode = (stat.mode & 0o7777).toString(8);
+  const sha256 = (content: Uint8Array | string) => crypto.createHash("sha256").update(content).digest("hex");
+  if (stat.isSymbolicLink()) return `symlink ${sha256(fs.readlinkSync(file, "buffer"))}`;
+  return stat.isFile() ? `file ${mode} ${sha256(fs.readFileSync(file))}` : `other ${mode}`;
+}
+
 /**
  * Why a checkout is not exactly `commitSha` with `treeSha` any more. Null when it is. New files that git does not track are
  * no reason. The files are read again with a new index, because an index can be told to look away (`--assume-unchanged`).
+ * And they are compared byte by byte with `pristine`, what git had checked out: for git, a file is the same when only its
+ * line ends or another thing that `.gitattributes` converts are different, but not for a test.
  */
-export function checkoutProblem(workDir: string, commitSha: string, treeSha: string): string | null {
+export function checkoutProblem(workDir: string, commitSha: string, treeSha: string, pristine: ReadonlyMap<string, string>): string | null {
   const head = runGit(["rev-parse", "--verify", "HEAD"], workDir).stdout;
   if (head !== commitSha) return `HEAD is ${head.slice(0, 8) || "gone"} and not ${commitSha.slice(0, 8)}`;
   if (runGit(["rev-parse", "HEAD^{tree}"], workDir).stdout !== treeSha) return `HEAD does not have the tree ${treeSha.slice(0, 8)}`;
+  const top = git(workDir, "rev-parse", "--show-toplevel");
   const status = runGit(["status", "--porcelain", "--untracked-files=no"], workDir);
   const changed = [
     ...listed(git(workDir, "diff", "--name-only", "-z")),
     ...listed(git(workDir, "diff", "--cached", "--name-only", "-z")),
     ...withFreshIndex(workDir, commitSha, (run) => listed(run("diff", "--name-only", "-z"))),
+    ...[...pristine].filter(([file, before]) => describeFile(path.join(top, file)) !== before).map(([file]) => file),
   ];
   if (changed.length > 0) return `files that git tracks were changed: ${some([...new Set(changed)])}`;
   return status.ok && status.stdout === "" ? null : `git status is not clean: ${status.stdout || status.stderr}`;

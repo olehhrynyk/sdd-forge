@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { atomicWriteFileSync, resolveRepoStateDir } from "../factory/concurrency.ts";
+import { resolveRepoStateDir } from "../factory/concurrency.ts";
 import { RunError, type ProblemCode } from "../factory/problems.ts";
 import { runCommand } from "../run-command.ts";
 import { canonicalJson, sha256Text } from "./spec.ts";
@@ -36,6 +36,8 @@ export const GOAL_DB_VERSION = 6;
 /** The group of everything a goal without an execution plan does. */
 export const DEFAULT_GROUP_ID = "default";
 export const PLAN_GATE_ID = "gate_plan";
+/** In `pending_edits`, the checkpoint that the coordinator is about to commit on the branch of a group. No task has this id. */
+export const CHECKPOINT_TASK = "__checkpoint__";
 
 const textOrNull = (value: unknown): string | null => (value ? String(value) : null);
 const numberOrNull = (value: unknown): number | null => (value === null || value === undefined ? null : Number(value));
@@ -159,7 +161,10 @@ export interface EffectBudget {
   /** With less the call does not start. */
   minUsd: number;
   wantUsd: number;
-  /** The part of what is set aside that the tool is told it may use, for a tool that notices its limit only after it went over it (default: 1). */
+  /**
+   * The part of what is set aside that the tool is told it may use, for a tool that notices its limit only after it went
+   * over it (default: 1). It counts while several groups are being built or another call has money set aside.
+   */
   capShare?: number;
 }
 
@@ -845,7 +850,8 @@ export class GoalStore {
    * same dollar. A lane gets no more than its share while others are at work. When nobody else has money set aside, a call
    * that needs more than its share gets it all the same: otherwise it would wait for nothing. With `capShare` the tool is
    * told that part of what is set aside for this very call, however much that is, so that tools which all go a little over
-   * their cap still stay within the limit. Only the last cent of a run cannot be divided: it goes to one call as it is.
+   * their cap still stay within the limit: next to other groups, and next to a call that still runs after its group was the
+   * last but one. Only the last cent of a run cannot be divided: it goes to one call as it is.
    */
   reserveEffect(intent: EffectIntent, budget: EffectBudget): EffectReservation {
     const { limitUsd, minUsd, wantUsd } = budget;
@@ -875,7 +881,7 @@ export class GoalStore {
       const laneFree = Math.min(globalFree, Math.max(0, settledLeft / lanes - pending.lane));
       const alone = pendingUsd === 0;
 
-      const capShare = budget.capShare ?? 1;
+      const capShare = lanes > 1 || pendingUsd > 0 ? (budget.capShare ?? 1) : 1;
       // Tools count in cents, and 0 is no limit to them, so the least a tool can be told is a cent
       const leastCapUsd = Math.max(ceilToCents(minUsd), wantUsd > 0 ? 0.01 : 0);
       const askUsd = capShare < 1 ? Math.max(wantUsd, ceilToCents(leastCapUsd / capShare)) : wantUsd;
@@ -1180,7 +1186,10 @@ export class GoalStore {
         WHERE run_id = ? AND plan_revision = ? AND group_id = ? AND task_id = ? AND stage = ? AND base_sha = ?
       `)
       .get(key.runId, key.planRevision, key.groupId ?? DEFAULT_GROUP_ID, key.taskId, key.stage, key.baseSha) as Record<string, unknown> | null;
-    if (!row) return null;
+    return row ? this.mapPendingEdit(row) : null;
+  }
+
+  private mapPendingEdit(row: Record<string, unknown>): PendingEditRecord {
     return {
       runId: String(row.run_id),
       planRevision: Number(row.plan_revision),
@@ -1240,6 +1249,29 @@ export class GoalStore {
         WHERE run_id = ? AND plan_revision = ? AND group_id = ? AND task_id = ? AND stage = ? AND base_sha = ?
       `)
       .run(key.runId, key.planRevision, key.groupId ?? DEFAULT_GROUP_ID, key.taskId, key.stage, key.baseSha);
+  }
+
+  /** All edits of a group that are not known to be merged, and the checkpoint that is being made. In the order in which they were added. */
+  listPendingEdits(key: { runId: string; planRevision: number; groupId: string }): PendingEditRecord[] {
+    const rows = this.db
+      .query("SELECT * FROM pending_edits WHERE run_id = ? AND plan_revision = ? AND group_id = ? ORDER BY rowid ASC")
+      .all(key.runId, key.planRevision, key.groupId) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapPendingEdit(row));
+  }
+
+  /**
+   * The branch of a group went from `fromSha` to `toSha` by a commit of the coordinator. In one step the group has that
+   * head, its edits that wait at the old head wait at the new one, and no checkpoint is being made any more. Merged edits
+   * that the commit has in the records are forgotten.
+   */
+  advanceGroupHead(key: { runId: string; planRevision: number; groupId: string }, fromSha: string, toSha: string): void {
+    this.transaction(() => {
+      const group = this.getGroup(key.runId, key.planRevision, key.groupId);
+      if (group) this.upsertGroup({ ...group, headSha: toSha, treeSha: null }); // A repair gets its row only after its first checkpoint
+      const own = [key.runId, key.planRevision, key.groupId] as const;
+      this.db.query("DELETE FROM pending_edits WHERE run_id = ? AND plan_revision = ? AND group_id = ? AND (task_id = ? OR (base_sha = ? AND json_extract(result_json, '$.recorded')))").run(...own, CHECKPOINT_TASK, fromSha);
+      this.db.query("UPDATE OR REPLACE pending_edits SET base_sha = ? WHERE run_id = ? AND plan_revision = ? AND group_id = ? AND base_sha = ?").run(toSha, ...own, fromSha);
+    });
   }
 
   /**
@@ -1965,11 +1997,13 @@ export class GoalStore {
     return this.db.transaction(fn).immediate();
   }
 
-  writeQuarantinePatch(tag: string, patchContent: string): string {
+  writeQuarantinePatch(tag: string, patchContent: string | Uint8Array): string {
     const dir = path.join(this.stateDir, "quarantine");
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `${sanitizeSegment(tag)}-${Date.now()}.patch`);
-    atomicWriteFileSync(file, patchContent);
+    // As a whole or not at all. Bytes, because a patch can have lines that are not UTF-8
+    fs.writeFileSync(`${file}.tmp`, patchContent);
+    fs.renameSync(`${file}.tmp`, file);
     return file;
   }
 }

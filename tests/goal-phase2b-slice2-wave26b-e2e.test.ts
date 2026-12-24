@@ -376,11 +376,12 @@ describe("#2: what comes in from a lane", () => {
     }
   }, SLOW);
 
-  test("what an agent committed on the lane by itself is refused file by file, and both branches stay as they are", async () => {
+  test("what an agent committed on the lane by itself is refused before its reviewed edit is merged on top, and both branches stay as they are", async () => {
     await plannedGoal();
     const forged = [CONSTITUTION, ".sdd/truth-map.md", ".sdd/config.yaml", ".sdd/goals/g/plan.yaml", ".sdd/prs/PR-1.yaml", ".claude/settings.json", ".mcp.json", CHECKER, ".sdd/initiatives/another/context.yaml", "unrelated.txt"];
-    const work = workers((brief, part) => {
+    const work = workers(async (brief, part) => {
       if (part !== "b" || brief.role !== "implementer") return;
+      await until("a is executed", isExecuted("a")); // The refusal stops the others
       const { worktreeDir } = groupSaved("b")!;
       for (const file of forged) write(file, `${fs.existsSync(path.join(worktreeDir!, file)) ? read(file, worktreeDir!) : ""}# forged\n`, worktreeDir!);
       git(["add", "-f", ...forged], worktreeDir!);
@@ -388,12 +389,12 @@ describe("#2: what comes in from a lane", () => {
     });
     const res = await run({ mockHandler: work.handler });
     expect(res.run).toMatchObject({ status: "WAITING_FOR_HUMAN", problemCode: "merge-refused" });
-    for (const file of forged) expect(res.run.problemDetail).toContain(`'${file}' is ${file === "unrelated.txt" || file.includes("another") ? "not in the output_paths of the group" : "protected"}`);
-    expect(res.run.problemDetail).not.toContain("src/b.ts");
+    // File by file, what a merge into the goal's branch refuses is in goal-phase2b-slice2-wave27b-e2e.test.ts
+    expect(res.run.problemDetail).toContain("nobody has reviewed that");
     expect(merges()).toEqual(["a"]);
     const waiting = groupSaved("b")!;
-    expect(waiting).toMatchObject({ status: "executed", integrationIntentJson: null });
-    expect(git(["rev-parse", waiting.branchName!])).toBe(waiting.headSha!);
+    expect(waiting).toMatchObject({ status: "executing", integrationIntentJson: null });
+    expect(git(["show", "-s", "--format=%P %s", waiting.branchName!])).toBe(`${waiting.headSha} forged`);
     const tip = git(["rev-parse", goalBranch]);
     expect((await run()).run.problemCode).toBe("merge-refused");
     expect(git(["rev-parse", goalBranch])).toBe(tip);
@@ -535,6 +536,10 @@ describe("#5: SIGKILL while a group comes in, and somebody works in the goal's f
     expect(merges()).toEqual(["a", "b"]);
     return res.quarantinedPatchPath ? fs.readFileSync(res.quarantinedPatchPath, "utf8") : null;
   };
+  const patchFiles = () => {
+    const folder = path.join(inStore((s) => s.stateDir), "quarantine");
+    return fs.readdirSync(folder).sort().map((name) => path.join(folder, name));
+  };
   for (const { name, script, env } of [AFTER_RESET, BEFORE_RESET]) {
     test(`${name}: the edits are kept as a patch that git can apply`, async () => {
       await plannedGoal();
@@ -543,13 +548,15 @@ describe("#5: SIGKILL while a group comes in, and somebody works in the goal's f
       const edited = `${read("src/c.ts", wt)}// by a person\n\n`;
       write("src/c.ts", edited, wt);
       write("notes/new.md", "not tracked\n", wt);
-      const patch = await patchOf();
+      await patchOf();
+      const kept = patchFiles().filter((file) => !file.includes("-staged-"));
+      expect(kept.map((file) => path.basename(file).replace(/-\d+\.patch$/, ""))).toEqual(["integration-recovery-untracked-grp-a", "integration-recovery-worktree-grp-a"]);
+      const patch = kept.map((file) => fs.readFileSync(file, "utf8")).join("\n");
       expect(patch).toContain("+// by a person");
       expect(patch).not.toContain("src/a.ts"); // The crash left that one, nobody edited it
       expect(at("src/c.ts")).not.toContain("by a person");
       expect(git(["status", "--porcelain"], wt)).toBe("");
-      write("kept.patch", patch!, sandbox);
-      git(["apply", path.join(sandbox, "kept.patch")], wt);
+      for (const file of kept) git(["apply", file], wt);
       expect([read("src/c.ts", wt), read("notes/new.md", wt)]).toEqual([edited, "not tracked\n"]);
     }, SLOW);
   }

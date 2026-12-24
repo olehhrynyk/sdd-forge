@@ -14,7 +14,8 @@ import { runCommand } from "../../run-command.ts";
 import type { FactoryDriverId } from "../../types.ts";
 import { createGoalMeteredDriver, goalStepId, readonlyCallDigest } from "../metered-driver.ts";
 import { truthMapPointers } from "../truth-map.ts";
-import type { GoalGroupSpec, GoalOutcomeIntent, GoalRunRecord, PendingEditRecord } from "../types.ts";
+import { BranchHead } from "../branch-head.ts";
+import type { GoalGroupSpec, GoalOutcomeIntent, GoalRunRecord } from "../types.ts";
 import { commitLocalCheckpoint, freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult, laneOptionsOf } from "./factory.ts";
 
 function git(cwd: string, ...args: string[]): string {
@@ -77,6 +78,8 @@ interface SeedOptions {
   fileHints?: string[];
   approvedOutputPaths?: string[];
   groupOutcomes: GoalOutcomeIntent[];
+  /** Instead of a plain commit. */
+  checkpoint?: (stage: string, message: string) => unknown;
 }
 
 function requestText(objective: string, outcomes: GoalOutcomeIntent[]): string {
@@ -95,7 +98,8 @@ export function seedDirectFixGroupInitiative(opts: SeedOptions): { initiativeId:
       context.tasks[0].output_paths = [...approvedOutputPaths];
       persistContext(workDir, context, contextPath);
     }
-    commitLocalCheckpoint(workDir, "init", opts.title);
+    if (opts.checkpoint) opts.checkpoint("init", opts.title);
+    else commitLocalCheckpoint(workDir, "init", opts.title);
   }
   return { initiativeId, seeded, startingSha: git(workDir, "rev-parse", "HEAD") };
 }
@@ -108,6 +112,8 @@ export interface DirectFixEngineOptions extends FactoryEngineRunOptions {
   requireApprovedOutputPaths?: boolean;
   /** Original group or outcome-repair base, even if its initiative was already seeded. */
   explicitBaseSha?: string;
+  /** For a lane: the commit its branch is at. From there it may go on only by checkpoints and reviewed edits of this engine. */
+  trustedHeadSha?: string;
   dependencyGuard?: CoordinatorManagedOptions["dependencyGuard"];
   settledFindingsContext?: string[];
   onSettledBlockingFindings?: CoordinatorManagedOptions["onSettledBlockingFindings"];
@@ -203,10 +209,12 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
   const contextPointers = truthMapPointers(workDir); // Before anything is written: it throws when the file leads outside
   const approvedOutputPaths = opts.approvedOutputPaths ?? group.output_paths;
   const groupOutcomes = opts.groupOutcomes ?? spec.expected_outcomes.filter((o) => group.outcome_ids.includes(o.id));
-  const { startingSha } = seedDirectFixGroupInitiative({
+  const branch = new BranchHead({ store, key, workDir, initiativeId, trustedSha: opts.trustedHeadSha });
+  seedDirectFixGroupInitiative({
     workDir, initiativeId, title: group.title, objective: group.objective,
-    fileHints: group.file_hints, approvedOutputPaths, groupOutcomes,
+    fileHints: group.file_hints, approvedOutputPaths, groupOutcomes, checkpoint: (stage, message) => branch.checkpoint(stage, message),
   });
+  const startingSha = branch.current();
   const project = loadProject(workDir, { initiativeId });
   const roles = roleOptions(opts, project);
   const workerDriver = roles.roleDrivers.implementer;
@@ -224,10 +232,16 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
   const record = { ...key, groupHash, engine: group.engine, initiativeId, baseSha };
   const checkpoint = (dir: string, stage: string, message: string) => {
     restoreTrackedRunLogs(dir, baseSha);
-    return commitLocalCheckpoint(dir, stage, message);
+    return branch.checkpoint(stage, message);
+  };
+  const freeze = () => {
+    const known = branch.current(); // In a lane, what is frozen has to be what was reviewed
+    const frozen = freezeCleanCandidate(workDir);
+    if (frozen.candidateSha !== known) throw new RunError("merge-refused", `The branch of group '${group.id}' moved from ${known.slice(0, 8)} to ${frozen.candidateSha.slice(0, 8)} when it was finished. Resume to look at it again.`);
+    return frozen;
   };
   const saveProgress = () => store.upsertGroup({
-    ...record, repairsUsed, status: "executing", headSha: startingSha, treeSha: null,
+    ...record, repairsUsed, status: "executing", headSha: branch.current(), treeSha: null,
   });
   saveProgress();
   const approved = Boolean(store.hasCurrentApproval(groupOversizeApproval(run, groupHash, startingSha)));
@@ -246,7 +260,8 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     return { baseSha, maxFiles, maxLines };
   };
   let approvedEdit = approved && Boolean(project.context.initiative.needs_person);
-  let pending: Omit<PendingEditRecord, "updatedAt"> | undefined;
+  /** The tree of the edit that waited when this run began, or that this run has saved last. */
+  let pendingTreeSha: string | undefined;
   const managed: CoordinatorManagedOptions = {
     goalRunId: runId,
     goalContext: {
@@ -272,34 +287,31 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
       return { allowed, used: repairsUsed, max };
     },
     loadPendingEdit: (edit) => {
-      // Factory may have refreshed its context timestamps in a start
-      // checkpoint since the paused run. The goal HEAD on entry is still exact.
-      const saved = store.getPendingEdit({ ...key, ...edit })
-        ?? store.getPendingEdit({ ...key, ...edit, baseSha: startingSha });
-      if (!saved) return null;
-      const { res, originalBase } = JSON.parse(saved.resultJson) as { res: WorkerResult; originalBase: string };
-      pending = saved;
-      return { ...saved, baseSha: originalBase, res };
+      const saved = branch.waitingEdit(edit);
+      if (!saved?.originalBase) return null;
+      const { res } = JSON.parse(saved.resultJson) as { res: WorkerResult };
+      pendingTreeSha = saved.reviewedTreeSha;
+      return { ...saved, baseSha: saved.originalBase, res };
     },
     savePendingEdit: (edit, saved) => {
-      if (pending && pending.baseSha !== edit.baseSha) store.clearPendingEdit(pending);
       if (!saved) {
-        store.clearPendingEdit({ ...key, ...edit });
-        pending = undefined;
+        branch.clearEdit(edit);
+        pendingTreeSha = undefined;
         return;
       }
       // Approval may only release the preserved edit. A changed worktree or a
       // subsequent repair goes through the original cumulative limits again.
-      approvedEdit = approved && pending?.reviewedTreeSha === saved.reviewedTreeSha;
+      approvedEdit = approved && pendingTreeSha === saved.reviewedTreeSha;
       managed.cumulativeDiffBudget = approvedEdit
         ? { baseSha, maxFiles: Number.MAX_SAFE_INTEGER, maxLines: Number.MAX_SAFE_INTEGER }
         : editBudget(saved.reviewedTreeSha);
-      pending = {
-        ...key, ...edit, branchName: saved.branchName, workDir: saved.workDir, reviewedTreeSha: saved.reviewedTreeSha,
-        resultJson: JSON.stringify({ res: saved.res, originalBase: saved.baseSha }),
-      };
-      store.savePendingEdit(pending);
+      pendingTreeSha = saved.reviewedTreeSha;
+      branch.saveEdit(edit, { branchName: saved.branchName, workDir: saved.workDir, reviewedTreeSha: saved.reviewedTreeSha, res: saved.res, originalBase: saved.baseSha });
     },
+    mergedEditBase: branch.mergedEditBase(),
+    beforeEdit: () => void branch.current(),
+    beforeMerge: (edit) => branch.beforeMerge(edit),
+    afterMerge: (edit) => branch.afterMerge(edit),
     preMergeReview: async (ctx) => {
       const res = await ctx.dispatchReviewer({
         runId, taskId: ctx.taskId, role: "code_reviewer", stage: `pre_merge_review:${ctx.stage}`,
@@ -328,14 +340,9 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
   const needsPerson = loadProject(workDir, { initiativeId }).context.initiative.needs_person;
   const oversize = result.blockedReason?.startsWith("cumulativeDiffBudget exceeded");
   if (oversize || (needsPerson && !approvedEdit)) {
-    // The refusal adds an audit row. Keep the edit addressable at the clean
-    // checkpoint while retaining its original parent for review and merge.
-    const paused = checkpoint(workDir, "paused", "await group size approval");
-    if (paused && pending) {
-      store.savePendingEdit({ ...pending, baseSha: paused });
-      store.clearPendingEdit(pending);
-    }
-    const frozen = freezeCleanCandidate(workDir);
+    // The refusal adds an audit row. The edit waits at the clean checkpoint, with its original parent for review and merge.
+    checkpoint(workDir, "paused", "await group size approval");
+    const frozen = freeze();
     store.upsertGroup({ ...record, repairsUsed, status: "executing", headSha: frozen.candidateSha, treeSha: frozen.candidateTreeSha });
     return {
       status: "WAITING_FOR_HUMAN", problemCode: "out-of-scope", reason: result.blockedReason ?? needsPerson ?? undefined,
@@ -343,7 +350,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     };
   }
   if (result.status === "DONE") {
-    const frozen = freezeCleanCandidate(workDir);
+    const frozen = freeze();
     return { status: "READY_FOR_VERIFICATION", ...frozen, ...totals() };
   }
   const status = result.status === "PAUSED_AT_GATE" || result.status === "PAUSED_FOR_ANSWERS" ? "WAITING_FOR_HUMAN"
