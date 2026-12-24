@@ -1040,3 +1040,44 @@ test("the drafted plan names the outcomes of the whole goal", () => {
   expect(text(executionPlan)).toContain(`whole goal: ${WHOLE}`);
   expect(text({ ...executionPlan, whole_goal_outcome_ids: [] })).not.toContain("whole goal:");
 });
+
+test("P0 regression #1: final-merge barrier refuses when origin is redirected to a fork", async () => {
+  await opened();
+  server.squash("a");
+  server.squash("b");
+  const fork = path.join(sandbox, "fork.git");
+  git(["clone", "-q", "--bare", origin(), fork], sandbox);
+  git(["remote", "set-url", "origin", fork], dir);
+  const res = await run({
+    deliveryRunCmd: (argv, opts) => {
+      if (argv[0] === "git" && argv[1] === "remote" && argv[2] === "get-url") {
+        return { exitCode: 0, stdout: Buffer.from("https://github.com/other/fork.git\n"), stderr: Buffer.from("") };
+      }
+      return server.runCmd(argv, opts);
+    },
+  });
+  expect(res.run.status).toBe("WAITING_FOR_HUMAN");
+  expect(res.run.deliveryPhase).not.toBe("delivered");
+  expect(res.run.problemDetail).toContain("github.com/other/fork");
+  expect(res.run.problemDetail).toContain(origin());
+}, SLOW);
+
+test("P0 regression #2: stacked refresh quarantines ignored local files that incoming base starts tracking", async () => {
+  await stacked();
+  const bLane = groupSaved("b").deliveryWorktreeDir!;
+  // Ignore local-secret.txt in b's lane worktree via local git exclude, then write an ignored local file there
+  const bGitDir = git(["rev-parse", "--git-dir"], bLane);
+  const excludePath = path.join(path.isAbsolute(bGitDir) ? bGitDir : path.join(bLane, bGitDir), "info/exclude");
+  fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+  fs.appendFileSync(excludePath, "\nlocal-secret.txt\n");
+  write("local-secret.txt", "do-not-lose-this-value\n", bLane);
+
+  // Squash-merge a onto main AND track local-secret.txt on main so incoming base overwrites that ignored path
+  server.squash("a");
+  server.onBase("local-secret.txt", "tracked-on-main\n");
+
+  const res = await run();
+  expect(res.quarantinedPatchPath).toBeTruthy();
+  expect(fs.readFileSync(res.quarantinedPatchPath!, "utf8")).toContain("do-not-lose-this-value");
+  expect(groupSaved("b").deliveryPhase).toBe("retarget_pending");
+}, SLOW);

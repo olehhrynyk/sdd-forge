@@ -1,4 +1,4 @@
-import { some } from "../factory/leftovers.ts";
+import { editedBytes, editedPatch, ignoredInTheWay, type LeftoverPatch, samePatches, some } from "../factory/leftovers.ts";
 import { needsChange, RunError, type ProblemCode } from "../factory/problems.ts";
 import type { ResourceGovernor } from "../factory/resource-governor.ts";
 import { quarantineAndResetCoordinatorWorktree } from "../factory/user-changes.ts";
@@ -281,12 +281,15 @@ class ModeA {
       throw err instanceof RunError ? err : new RunError("environment", messageOf(err));
     }
   }
-  /** The tip of the base branch on the remote. Fetched once for each round. */
+  /** The tip of the base branch on the remote. Fetched once for each round, after verifying the remote still points to the frozen repository. */
   private baseSha(): string {
-    this.remoteBase ??= this.outside(() => {
-      const { remote } = destinationOf(this.run);
-      return resolveDeliveryBase(this.rootDir, this.run.baseBranch, "mode_a_prs", { remote, fetchRemote: this.host.opts.fetchRemote, runCmd: this.host.opts.deliveryRunCmd }).baseSha;
-    });
+    if (this.remoteBase === null) {
+      this.assertDestination();
+      this.remoteBase = this.outside(() => {
+        const { remote } = destinationOf(this.run);
+        return resolveDeliveryBase(this.rootDir, this.run.baseBranch, "mode_a_prs", { remote, fetchRemote: this.host.opts.fetchRemote, runCmd: this.host.opts.deliveryRunCmd }).baseSha;
+      });
+    }
     return this.remoteBase;
   }
   private server() {
@@ -737,6 +740,13 @@ class ModeA {
     const refused = this.outOfScope(g, now);
     if (refused.length > 0) return stay("DELTA_VIOLATION", `on '${run.baseBranch}' (${short(onto)}) it would have changes that the group may not make: ${some(refused)}. Nothing was merged.`);
 
+    const commit = runGit([
+      "-c", "user.name=SDD Goal Coordinator", "-c", "user.email=sdd-goal@local",
+      "commit-tree", treeSha, "-p", g.candidateSha!, "-p", onto, "-m", `goal(refresh): bring group ${g.groupId} onto ${run.baseBranch} (${short(onto)})`,
+    ], rootDir);
+    if (!commit.ok) throw new RunError("environment", `git commit-tree failed: ${commit.stderr}`);
+    const { workDir } = this.openLaneAt(g, g.candidateSha!);
+    this.quarantineBeforeAdvance(g, workDir, g.candidateSha!, commit.stdout, "refresh");
     // Before git is touched, so a crash after the merge is recognised and counted once
     const begun = this.update(g, {
       deliveryPhase: phase,
@@ -745,14 +755,11 @@ class ModeA {
         parentMergedSha: (g.stackParentGroupId && this.group(g.stackParentGroupId)?.mergedSha) || null, createdAt: this.host.now().toISOString(),
       }),
     });
-    const commit = runGit([
-      "-c", "user.name=SDD Goal Coordinator", "-c", "user.email=sdd-goal@local",
-      "commit-tree", treeSha, "-p", g.candidateSha!, "-p", onto, "-m", `goal(refresh): bring group ${g.groupId} onto ${run.baseBranch} (${short(onto)})`,
-    ], rootDir);
-    if (!commit.ok) throw new RunError("environment", `git commit-tree failed: ${commit.stderr}`);
-    const { workDir } = this.openLaneAt(begun, g.candidateSha!);
     const moved = advanceBranch(workDir, g.deliveryBranchName!, commit.stdout, g.candidateSha!);
-    if (!moved.ok) throw new RunError("merge-refused", `git did not move '${g.deliveryBranchName}': ${moved.detail}. Resume to try again.`);
+    if (!moved.ok) {
+      this.update(begun, { refreshIntentJson: null });
+      throw new RunError("merge-refused", `git did not move '${g.deliveryBranchName}': ${moved.detail}. Resume to try again.`);
+    }
     return this.finishRefresh(begun);
   }
 
@@ -931,9 +938,26 @@ class ModeA {
     return { workDir, headSha };
   }
 
+  /** Saves ignored or assume-unchanged files in `workDir` that `reset --hard` to `toSha` would otherwise overwrite. */
+  private quarantineBeforeAdvance(g: GoalGroupRecord, workDir: string, fromSha: string, toSha: string, tagPrefix: string): void {
+    const touched = new Set(changesBetween(workDir, fromSha, toSha).keys());
+    const lookForHidden = (): LeftoverPatch[] =>
+      [ignoredInTheWay(workDir, fromSha, toSha), editedPatch(workDir, fromSha, editedBytes(workDir, fromSha, touched))].filter((left) => left !== null);
+    const hidden = lookForHidden();
+    for (const { kind, files, patch } of hidden) {
+      const saved = this.store.writeQuarantinePatch(`${tagPrefix}-${kind}-${g.groupId}`, patch);
+      this.quarantinedPatchPath ??= saved;
+      this.event(`Quarantined ${files.length} file(s) that git ${kind === "ignored" ? "ignores" : "takes for unchanged"} and that '${tagPrefix}' for group '${g.groupId}' overwrites: ${files.join(", ")} -> ${saved}`);
+    }
+    if (hidden.length > 0 && (runGit(["status", "--porcelain"], workDir).stdout || !samePatches(hidden, lookForHidden()))) {
+      throw new RunError("merge-refused", `somebody changed files in ${workDir} while what was there was being saved.`);
+    }
+  }
+
   /** Takes the branch back to the candidate, from what a repair left there that gave up. */
   private rewind(g: GoalGroupRecord, tip: string): void {
     const { workDir } = this.openLaneAt(g, tip);
+    this.quarantineBeforeAdvance(g, workDir, tip, g.candidateSha!, "rewind");
     const moved = advanceBranch(workDir, g.deliveryBranchName!, g.candidateSha!, tip);
     if (!moved.ok) throw new RunError("merge-refused", `git did not move '${g.deliveryBranchName}': ${moved.detail}. Resume to try again.`);
   }
