@@ -119,12 +119,14 @@ function closestFlag(flag: string, candidates: string[]): string | undefined {
 }
 
 /** `local` is the short name of `local_handoff`, which plan.yaml uses. */
-const DELIVERY_MODES: Record<string, GoalDeliveryMode> = { local: "local_handoff", local_handoff: "local_handoff", mode_b_pr: "mode_b_pr" };
+const DELIVERY_MODES: Record<string, GoalDeliveryMode> = { local: "local_handoff", local_handoff: "local_handoff", mode_b_pr: "mode_b_pr", mode_a_prs: "mode_a_prs" };
 const PROVIDERS = ["github", "gitlab"] as const;
 
 export interface GoalFlagValues {
   deliveryMode?: GoalDeliveryMode;
   deliveryProvider?: (typeof PROVIDERS)[number];
+  /** The group that `approve` or `reopen` is about. Undefined: the whole goal. */
+  groupId?: string;
   maxBaseRefreshes?: number;
   maxParallelGroups?: number;
   maxCostUsd?: number;
@@ -165,8 +167,9 @@ function parseGoalFlags(flags: Record<string, string | boolean>): { values: Goal
   const maxCostUsd = read("max-cost-usd", "a number of US dollars, for example 5.0", usd);
   return {
     values: {
-      deliveryMode: read("delivery", "local | mode_b_pr", (raw) => (Object.hasOwn(DELIVERY_MODES, raw) ? DELIVERY_MODES[raw] : undefined)),
+      deliveryMode: read("delivery", "local | mode_b_pr | mode_a_prs", (raw) => (Object.hasOwn(DELIVERY_MODES, raw) ? DELIVERY_MODES[raw] : undefined)),
       deliveryProvider: read("provider", PROVIDERS.join(" | "), (raw) => PROVIDERS.find((p) => p === raw)),
+      groupId: read("group", "the id of a group in plan.yaml", (raw) => raw || undefined),
       maxBaseRefreshes: read("max-base-refreshes", "a whole number, 0 or more", (raw) => (/^\d{1,4}$/.test(raw) ? Number(raw) : undefined)),
       maxParallelGroups: read("max-parallel", `a whole number from 1 to ${MAX_PARALLEL_GROUPS}`, (raw) => (/^[1-9]\d?$/.test(raw) && Number(raw) <= MAX_PARALLEL_GROUPS ? Number(raw) : undefined)),
       maxCostUsd: maxCost ?? maxCostUsd,

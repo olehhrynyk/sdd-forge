@@ -13,8 +13,11 @@ import type {
   EffectStatus,
   GoalActiveRepair,
   GoalApprovalRecord,
+  GoalDeliveryManifest,
   GoalDeliveryMode,
   GoalDeliveryPhase,
+  GoalGroupDeliveryFields,
+  GoalGroupDeliveryPhase,
   GoalGroupEngine,
   GoalGroupRecord,
   GoalGroupStatus,
@@ -23,21 +26,66 @@ import type {
   GoalRefreshIntent,
   GoalRunRecord,
   GoalStatus,
+  GroupMergeEvidence,
+  GroupPublicationIntent,
+  GroupRefreshIntent,
+  GroupRetargetIntent,
   OutcomeProofRecord,
   OwnerLockHandle,
   PendingEditRecord,
   PlanApprovalRecord,
+  PostMergeEvidence,
   ProvisionalFindingRecord,
   SettledFindingRecord,
 } from "./types.ts";
 
 /** Kept in `PRAGMA user_version`. */
-export const GOAL_DB_VERSION = 6;
+export const GOAL_DB_VERSION = 7;
 /** The group of everything a goal without an execution plan does. */
 export const DEFAULT_GROUP_ID = "default";
 export const PLAN_GATE_ID = "gate_plan";
 /** In `pending_edits`, the checkpoint that the coordinator is about to commit on the branch of a group. No task has this id. */
 export const CHECKPOINT_TASK = "__checkpoint__";
+
+/** The columns of a group's delivery in Mode A, by field. Each is only written when a caller names its field. */
+const GROUP_DELIVERY_COLUMNS: Record<keyof GoalGroupDeliveryFields, { column: string; type: string }> = {
+  deliveryPhase: { column: "delivery_phase", type: "TEXT NOT NULL DEFAULT 'none'" },
+  deliveryAttempt: { column: "delivery_attempt", type: "INTEGER NOT NULL DEFAULT 0" },
+  deliveryBranchName: { column: "delivery_branch_name", type: "TEXT" },
+  deliveryWorktreeDir: { column: "delivery_worktree_dir", type: "TEXT" },
+  candidateSha: { column: "candidate_sha", type: "TEXT" },
+  candidateTreeSha: { column: "candidate_tree_sha", type: "TEXT" },
+  verifiedBaseSha: { column: "verified_base_sha", type: "TEXT" },
+  stackParentGroupId: { column: "stack_parent_group_id", type: "TEXT" },
+  stackParentHeadSha: { column: "stack_parent_head_sha", type: "TEXT" },
+  prId: { column: "pr_id", type: "TEXT" },
+  prUrl: { column: "pr_url", type: "TEXT" },
+  prHeadSha: { column: "pr_head_sha", type: "TEXT" },
+  prBaseBranch: { column: "pr_base_branch", type: "TEXT" },
+  prBaseSha: { column: "pr_base_sha", type: "TEXT" },
+  mergedSha: { column: "merged_sha", type: "TEXT" },
+  mergeEvidenceJson: { column: "merge_evidence_json", type: "TEXT" },
+  supersededPrIdsJson: { column: "superseded_pr_ids_json", type: "TEXT" },
+  publicationIntentJson: { column: "publication_intent_json", type: "TEXT" },
+  refreshIntentJson: { column: "refresh_intent_json", type: "TEXT" },
+  retargetIntentJson: { column: "retarget_intent_json", type: "TEXT" },
+  baseRefreshesUsed: { column: "base_refreshes_used", type: "INTEGER NOT NULL DEFAULT 0" },
+  deliveryProblemCode: { column: "delivery_problem_code", type: "TEXT" },
+  deliveryProblemDetail: { column: "delivery_problem_detail", type: "TEXT" },
+};
+const GROUP_DELIVERY_FIELDS = Object.keys(GROUP_DELIVERY_COLUMNS) as Array<keyof GoalGroupDeliveryFields>;
+const NO_DELIVERY: GoalGroupDeliveryFields = { ...Object.fromEntries(GROUP_DELIVERY_FIELDS.map((field) => [field, null])), deliveryPhase: "none", deliveryAttempt: 0, baseRefreshesUsed: 0 };
+const VERSION_7_COLUMNS: Record<string, Record<string, string>> = {
+  goal_groups: Object.fromEntries(Object.values(GROUP_DELIVERY_COLUMNS).map(({ column, type }) => [column, type])),
+  goal_runs: { delivery_manifest_json: "TEXT", post_merge_evidence_json: "TEXT" },
+  approvals: { group_id: "TEXT" },
+};
+/** The columns of the delivery fields that `fields` names, with their values. */
+const deliveryColumnsIn = (fields: GoalGroupDeliveryFields): Array<{ column: string; value: string | number | null }> =>
+  GROUP_DELIVERY_FIELDS.flatMap((field) => {
+    const value = fields[field];
+    return value === undefined ? [] : [{ column: GROUP_DELIVERY_COLUMNS[field].column, value }];
+  });
 
 const textOrNull = (value: unknown): string | null => (value ? String(value) : null);
 const numberOrNull = (value: unknown): number | null => (value === null || value === undefined ? null : Number(value));
@@ -77,6 +125,10 @@ function readIntent<T>(json: string | null | undefined, what: string, fields: { 
 }
 const isText = (value: unknown): boolean => typeof value === "string";
 const isTexts = (value: unknown): boolean => Array.isArray(value) && value.every(isText);
+const isTextOrNull = (value: unknown): boolean => value === null || isText(value);
+const isCount = (value: unknown): boolean => Number.isSafeInteger(value) && Number(value) >= 0;
+const isProvider = (value: unknown): boolean => value === "github" || value === "gitlab";
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 export const refreshIntentToJson = (intent: GoalRefreshIntent): string => canonicalJson(intent);
 export const refreshIntentOf = (run: Pick<GoalRunRecord, "refreshIntentJson">): GoalRefreshIntent | null =>
@@ -112,6 +164,113 @@ export function pendingCombinationOf(run: Pick<GoalRunRecord, "pendingCombinatio
     migratedNeedsCheck: (v) => v === undefined || typeof v === "boolean", updatedAt: isText,
   });
   return combination && combination.groupIds.length > 0 ? combination : null;
+}
+
+// --- Delivery in Mode A. As above, something unreadable is an error and not "there is nothing" ---
+
+export const deliveryManifestToJson = (manifest: GoalDeliveryManifest): string => canonicalJson(manifest);
+export const deliveryManifestOf = (run: Pick<GoalRunRecord, "deliveryManifestJson">): GoalDeliveryManifest | null =>
+  readIntent<GoalDeliveryManifest>(run.deliveryManifestJson, "delivery manifest", {
+    planRevision: isCount, specSha: isText, verificationPlanSha: isText, executionPlanSha: isText,
+    deliveryMode: (v) => v === "local_handoff" || v === "mode_b_pr" || v === "mode_a_prs",
+    provider: isProvider, repository: isText, remote: isText, baseBranch: isText, requiredGroupIds: isTexts, wholeGoalOutcomeIds: isTexts,
+    groups: (v) => Array.isArray(v) && v.every((g) => isRecord(g) && isText(g.id) && isText(g.groupHash) && isTexts(g.outcomeIds) &&
+      Array.isArray(g.dependsOn) && g.dependsOn.every((d) => isRecord(d) && isText(d.from) && isText(d.reason) && isText(d.ref))),
+    frozenAt: isText,
+  });
+
+export const postMergeEvidenceToJson = (evidence: PostMergeEvidence): string => canonicalJson(evidence);
+export const postMergeEvidenceOf = (run: Pick<GoalRunRecord, "postMergeEvidenceJson">): PostMergeEvidence | null =>
+  readIntent<PostMergeEvidence>(run.postMergeEvidenceJson, "evidence of the merged goal", {
+    mergedSha: isText, baseBranch: isText, remote: isText, groupMergeShas: (v) => isRecord(v) && Object.values(v).every(isText), verifiedAt: isText,
+  });
+
+export const groupMergeEvidenceToJson = (evidence: GroupMergeEvidence): string => canonicalJson(evidence);
+export const groupMergeEvidenceOf = (group: Pick<GoalGroupRecord, "mergeEvidenceJson">): GroupMergeEvidence | null =>
+  readIntent<GroupMergeEvidence>(group.mergeEvidenceJson, "evidence of a merged group", {
+    prId: isText, prUrl: isText, provider: isProvider, repository: isText, targetBranch: isText, sourceBranch: isText, headSha: isText,
+    mergeCommitSha: isTextOrNull, squashCommitSha: isTextOrNull, verifiedMergeSha: isText, observedAt: isText,
+  });
+
+export const groupPublicationIntentToJson = (intent: GroupPublicationIntent): string => canonicalJson(intent);
+export const groupPublicationIntentOf = (group: Pick<GoalGroupRecord, "publicationIntentJson">): GroupPublicationIntent | null =>
+  readIntent<GroupPublicationIntent>(group.publicationIntentJson, "started publication of a group", {
+    attempt: isCount, deliveryBranchName: isText, candidateSha: isText, candidateTreeSha: isText, verifiedBaseSha: isText, targetBranch: isText,
+    stackParentGroupId: isTextOrNull, stackParentHeadSha: isTextOrNull, draft: (v) => typeof v === "boolean", provider: isProvider,
+    repository: isText, remote: isText, approvalId: isText, createdAt: isText,
+  });
+
+/** Not `refreshIntentOf`, which reads the base refresh of the whole goal. */
+export const groupRefreshIntentToJson = (intent: GroupRefreshIntent): string => canonicalJson(intent);
+export const groupRefreshIntentOf = (group: Pick<GoalGroupRecord, "refreshIntentJson">): GroupRefreshIntent | null =>
+  readIntent<GroupRefreshIntent>(group.refreshIntentJson, "started base refresh of a group", {
+    attempt: isCount, oldCandidateSha: isText, oldVerifiedBaseSha: isText, newBaseSha: isText, expectedTreeSha: isText, parentMergedSha: isTextOrNull, createdAt: isText,
+  });
+
+export const groupRetargetIntentToJson = (intent: GroupRetargetIntent): string => canonicalJson(intent);
+export const groupRetargetIntentOf = (group: Pick<GoalGroupRecord, "retargetIntentJson">): GroupRetargetIntent | null =>
+  readIntent<GroupRetargetIntent>(group.retargetIntentJson, "started retargeting of a group", {
+    attempt: isCount, prId: isText, provider: isProvider, repository: isText, remote: isText, oldTargetBranch: isText, newTargetBranch: isText,
+    oldHeadSha: isText, newHeadSha: isText, newBaseSha: isText, parentMergedSha: isTextOrNull, approvalId: isText,
+    stage: (v) => v === "prepared" || v === "head_pushed" || v === "target_updated" || v === "confirmed", updatedAt: isText,
+  });
+
+export const supersededPrIdsToJson = (prIds: string[]): string => canonicalJson(prIds);
+/** The pull requests a group or a run gave up. None when nothing was written down. */
+export function supersededPrIdsOf(record: { supersededPrIdsJson?: string | null }): string[] {
+  const json = record.supersededPrIdsJson;
+  if (!json) return [];
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    // Reported below
+  }
+  if (Array.isArray(value) && value.every((id): id is string => typeof id === "string")) return value;
+  throw new RunError("environment", `The superseded pull requests in the goal's database cannot be read: ${json.slice(0, 200)}`);
+}
+
+/** All that an approval to publish one group is about. When any of it changes, the approval no longer counts. */
+export interface GroupPrApprovalBinding {
+  goalId: string;
+  runId: string;
+  groupId: string;
+  planRevision: number;
+  groupHash: string;
+  candidateSha: string;
+  specSha: string;
+  verificationPlanSha: string;
+  executionPlanSha: string;
+  verifiedBaseSha: string;
+  provider: "github" | "gitlab";
+  repository: string;
+  targetBranch: string;
+  remote: string;
+  deliveryBranchName: string;
+  deliveryAttempt: number;
+}
+
+/** The `bindingJson` for recording and for checking the approval of one group. Other fields that the caller's object has are left out. */
+export function buildGroupPrApprovalBinding(fields: GroupPrApprovalBinding): string {
+  const {
+    goalId, runId, groupId, planRevision, groupHash, candidateSha, specSha, verificationPlanSha, executionPlanSha,
+    verifiedBaseSha, provider, repository, targetBranch, remote, deliveryBranchName, deliveryAttempt,
+  } = fields;
+  const binding: GroupPrApprovalBinding = {
+    goalId, runId, groupId, planRevision, groupHash, candidateSha, specSha, verificationPlanSha, executionPlanSha,
+    verifiedBaseSha, provider, repository, targetBranch, remote, deliveryBranchName, deliveryAttempt,
+  };
+  // canonicalJson leaves out what is undefined, so an approval would silently be about less
+  const missing = Object.entries(binding).filter(([, value]) => value === undefined || value === null || value === "").map(([field]) => field);
+  if (missing.length > 0) throw new RunError("settings", `The approval of a group needs ${missing.join(", ")}.`);
+  return canonicalJson(binding);
+}
+
+/** Null for the whole goal. An empty id is refused: it would turn an approval of one group into one of everything. */
+function approvalGroup(groupId: string | null | undefined): string | null {
+  if (groupId === undefined || groupId === null) return null;
+  if (!groupId.trim()) throw new RunError("settings", "The group of an approval must not be empty.");
+  return groupId;
 }
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -309,7 +468,11 @@ export class GoalStore {
     // Version 6 got its last columns while it was still being developed, so the number alone does not say that they are there
     const hasAll =
       this.schemaVersion() === GOAL_DB_VERSION && this.columnsOf("goal_runs").has("pending_combination_json") &&
-      this.columnsOf("settled_findings").has("integrated_sha") && this.columnsOf("effects").has("provider_cap_usd");
+      this.columnsOf("settled_findings").has("integrated_sha") && this.columnsOf("effects").has("provider_cap_usd") &&
+      Object.entries(VERSION_7_COLUMNS).every(([table, columns]) => {
+        const present = this.columnsOf(table);
+        return Object.keys(columns).every((column) => present.has(column));
+      });
     if (hasAll && this.runsWithoutCombination().length === 0) return;
     this.db
       .transaction(() => {
@@ -323,6 +486,7 @@ export class GoalStore {
         if (from < 4) this.upgradeToVersion4();
         if (from < 5) this.addColumns("plan_approvals", { binding_json: "TEXT" });
         this.upgradeToVersion6();
+        this.upgradeToVersion7();
         this.db.exec(`PRAGMA user_version = ${GOAL_DB_VERSION};`);
       })
       .immediate();
@@ -333,6 +497,14 @@ export class GoalStore {
     for (const [name, type] of Object.entries(columns)) {
       if (!present.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type};`);
     }
+  }
+
+  private upgradeToVersion7(): void {
+    for (const [table, columns] of Object.entries(VERSION_7_COLUMNS)) this.addColumns(table, columns);
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_group_delivery ON goal_groups(run_id, plan_revision, delivery_phase);
+      CREATE INDEX IF NOT EXISTS idx_group_approvals ON approvals(run_id, plan_revision, group_id, gate_id, candidate_sha);
+    `);
   }
 
   private upgradeToVersion6(): void {
@@ -726,6 +898,8 @@ export class GoalStore {
       supersededPrIdsJson: textOrNull(row.superseded_pr_ids_json),
       maxParallelGroups: numberOrNull(row.max_parallel_groups),
       pendingCombinationJson: textOrNull(row.pending_combination_json),
+      deliveryManifestJson: textOrNull(row.delivery_manifest_json),
+      postMergeEvidenceJson: textOrNull(row.post_merge_evidence_json),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -733,7 +907,8 @@ export class GoalStore {
 
   /**
    * Fields that are optional and left out keep their value within the same run. `null` clears them. Only `hasEverHadPlan`
-   * cannot be cleared, not even by a new run: it is about the goal.
+   * cannot be cleared, not even by a new run: it is about the goal. A delivery manifest cannot be changed or cleared within
+   * its run, so a caller that writes back a run it read before the manifest was frozen does no harm.
    */
   upsertRun(input: GoalRunRecord): GoalRunRecord {
     const updatedAt = this.now().toISOString();
@@ -760,6 +935,8 @@ export class GoalStore {
       supersededPrIdsJson: keep("supersededPrIdsJson") ?? null,
       maxParallelGroups: keep("maxParallelGroups") ?? null,
       pendingCombinationJson: keep("pendingCombinationJson") ?? null,
+      deliveryManifestJson: kept?.deliveryManifestJson ?? input.deliveryManifestJson ?? null,
+      postMergeEvidenceJson: keep("postMergeEvidenceJson") ?? null,
     } satisfies GoalRunRecord;
     this.db
       .query(`
@@ -771,8 +948,9 @@ export class GoalStore {
           execution_plan_sha, delivery_mode, delivery_phase, pr_provider, pr_repo,
           pr_id, pr_url, pr_head_sha, merged_sha, explicit_budget_cap_usd, pr_remote,
           refresh_intent_json, active_repair_json, has_ever_had_plan, post_merge_tree_sha,
-          superseded_pr_ids_json, max_parallel_groups, pending_combination_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          superseded_pr_ids_json, max_parallel_groups, pending_combination_json,
+          delivery_manifest_json, post_merge_evidence_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(goal_id) DO UPDATE SET
           run_id = excluded.run_id,
           spec_sha = excluded.spec_sha,
@@ -811,6 +989,8 @@ export class GoalStore {
           superseded_pr_ids_json = excluded.superseded_pr_ids_json,
           max_parallel_groups = excluded.max_parallel_groups,
           pending_combination_json = excluded.pending_combination_json,
+          delivery_manifest_json = excluded.delivery_manifest_json,
+          post_merge_evidence_json = excluded.post_merge_evidence_json,
           updated_at = excluded.updated_at
       `)
       .run(
@@ -852,10 +1032,56 @@ export class GoalStore {
         run.supersededPrIdsJson,
         run.maxParallelGroups,
         run.pendingCombinationJson,
+        run.deliveryManifestJson,
+        run.postMergeEvidenceJson,
         run.createdAt,
         updatedAt,
       );
     return { ...run, updatedAt };
+  }
+
+  private goalOf(runId: string): string {
+    const goalId = this.runColumn(runId, "goal_id");
+    if (!goalId) throw new RunError("settings", `There is no run '${runId}' in the goal's database.`);
+    return goalId;
+  }
+
+  /**
+   * Writes down once what a run delivers and where to, and returns what is written down. Freezing the same again does no harm,
+   * for example after a crash; `frozenAt` says when and not what, so it is not compared. Anything else is refused: groups may
+   * be published already.
+   */
+  freezeDeliveryManifest(runId: string, manifest: GoalDeliveryManifest): GoalDeliveryManifest {
+    return this.transaction(() => {
+      const frozen = deliveryManifestOf(this.getRun(this.goalOf(runId))!);
+      if (frozen) {
+        const what = (m: GoalDeliveryManifest): string => deliveryManifestToJson({ ...m, frozenAt: "" });
+        if (what(frozen) === what(manifest)) return frozen;
+        throw new RunError("settings", `The delivery manifest of run '${runId}' was frozen at ${frozen.frozenAt} and cannot change any more: groups may be published already.`);
+      }
+      this.db
+        .query("UPDATE goal_runs SET delivery_manifest_json = ?, updated_at = ? WHERE run_id = ?")
+        .run(deliveryManifestToJson(manifest), this.now().toISOString(), runId);
+      return manifest;
+    });
+  }
+
+  /**
+   * All groups are merged and the whole goal is to be verified at `mergedSha`. That, the evidence and the combined test that
+   * is owed are saved in one step, so a crash never leaves a merged goal without the commit to verify.
+   */
+  recordPostMergeCheckpoint(runId: string, opts: { mergedSha: string; evidence: PostMergeEvidence; pendingCombinationJson: string | null }): void {
+    this.transaction(() => {
+      this.goalOf(runId);
+      this.db
+        .query(`
+          UPDATE goal_runs
+          SET merged_sha = ?, post_merge_evidence_json = ?, delivery_phase = 'post_merge_verifying',
+              status = 'POST_MERGE_VERIFYING', pending_combination_json = ?, updated_at = ?
+          WHERE run_id = ?
+        `)
+        .run(opts.mergedSha, postMergeEvidenceToJson(opts.evidence), opts.pendingCombinationJson, this.now().toISOString(), runId);
+    });
   }
 
   recordEffectIntent(input: EffectIntent & { reservedUsd?: number }): EffectRecord {
@@ -1410,6 +1636,8 @@ export class GoalStore {
     goalId: string;
     runId: string;
     gateId: string;
+    /** Left out or null: the approval is about the whole goal. */
+    groupId?: string | null;
     actor: string;
     candidateSha: string;
     planRevision: number;
@@ -1422,6 +1650,7 @@ export class GoalStore {
   }): GoalApprovalRecord {
     const record = {
       ...input,
+      groupId: approvalGroup(input.groupId),
       executionPlanSha: input.executionPlanSha ?? null,
       verifiedBaseSha: input.verifiedBaseSha ?? null,
       bindingJson: canonicalBinding(input.bindingJson),
@@ -1431,14 +1660,15 @@ export class GoalStore {
     const res = this.db
       .query(`
         INSERT INTO approvals (
-          goal_id, run_id, gate_id, actor, candidate_sha, plan_revision, spec_sha,
+          goal_id, run_id, gate_id, group_id, actor, candidate_sha, plan_revision, spec_sha,
           verification_plan_sha, execution_plan_sha, verified_base_sha, binding_json, notes, approved_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         record.goalId,
         record.runId,
         record.gateId,
+        record.groupId,
         record.actor,
         record.candidateSha,
         record.planRevision,
@@ -1456,12 +1686,14 @@ export class GoalStore {
   /**
    * The newest approval of exactly this candidate in this run. `executionPlanSha` and `verifiedBaseSha` have to match as well
    * when they are given; `null` matches only an approval that was recorded without one. A binding always has to match, also
-   * when only one side has it: who approved a pull request to one place did not approve it to every place.
+   * when only one side has it: who approved a pull request to one place did not approve it to every place. The same goes for
+   * the group: without `groupId` only an approval of the whole goal counts, and with it only one of that very group.
    */
   hasCurrentApproval(query: {
     goalId: string;
     runId: string;
     gateId: string;
+    groupId?: string | null;
     candidateSha: string;
     planRevision: number;
     specSha: string;
@@ -1473,6 +1705,7 @@ export class GoalStore {
     const bound: Array<[column: string, value: string | number | null | undefined]> = [
       ["goal_id", query.goalId],
       ["gate_id", query.gateId],
+      ["group_id", approvalGroup(query.groupId)], // Never left out: null matches only approvals without a group
       ["candidate_sha", query.candidateSha],
       ["plan_revision", query.planRevision],
       ["spec_sha", query.specSha],
@@ -1489,11 +1722,15 @@ export class GoalStore {
     return row ? this.mapApproval(row) : null;
   }
 
-  listApprovals(goalId: string): GoalApprovalRecord[] {
+  /** The history, to show it. With `groupId` only that of one group, or with null that of the whole goal. Ask `hasCurrentApproval` whether something is approved. */
+  listApprovals(goalId: string, filter: { groupId?: string | null } = {}): GoalApprovalRecord[] {
     const rows = this.db
       .query("SELECT * FROM approvals WHERE goal_id = ? ORDER BY id ASC")
       .all(goalId) as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapApproval(row));
+    const approvals = rows.map((row) => this.mapApproval(row));
+    if (filter.groupId === undefined) return approvals;
+    const groupId = approvalGroup(filter.groupId);
+    return approvals.filter((a) => a.groupId === groupId);
   }
 
   private mapApproval(row: Record<string, unknown>): GoalApprovalRecord {
@@ -1502,6 +1739,7 @@ export class GoalStore {
       goalId: String(row.goal_id),
       runId: String(row.run_id),
       gateId: String(row.gate_id),
+      groupId: textOrNull(row.group_id),
       actor: String(row.actor),
       candidateSha: String(row.candidate_sha),
       planRevision: Number(row.plan_revision),
@@ -1517,7 +1755,9 @@ export class GoalStore {
 
   /**
    * Fields that are optional and left out keep their value, `null` clears them. Artifact digests are kept only while the
-   * group's hash and head are the same: they are about the files at that commit.
+   * group's hash and head are the same: they are about the files at that commit. Columns of the delivery that the caller does
+   * not name are not written at all. But a whole record that was read earlier names them all, so change a delivery with
+   * `updateGroupDelivery`, and write back only a record that was just read.
    */
   upsertGroup(input: Omit<GoalGroupRecord, "updatedAt">): GoalGroupRecord {
     const stored = this.getGroup(input.runId, input.planRevision, input.groupId);
@@ -1532,13 +1772,14 @@ export class GoalStore {
       integrationIntentJson: keep("integrationIntentJson"),
     };
     const updatedAt = this.now().toISOString();
+    const delivery = deliveryColumnsIn(input);
     this.db
       .query(`
         INSERT INTO goal_groups (
           run_id, plan_revision, group_id, group_hash, engine, initiative_id,
           status, base_sha, head_sha, tree_sha, repairs_used, artifact_digests_json,
-          worktree_dir, branch_name, integrated_sha, integration_intent_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          worktree_dir, branch_name, integrated_sha, integration_intent_json, updated_at${delivery.map((d) => `, ${d.column}`).join("")}
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${", ?".repeat(delivery.length)})
         ON CONFLICT(run_id, plan_revision, group_id) DO UPDATE SET
           group_hash = excluded.group_hash,
           engine = excluded.engine,
@@ -1553,7 +1794,7 @@ export class GoalStore {
           branch_name = excluded.branch_name,
           integrated_sha = excluded.integrated_sha,
           integration_intent_json = excluded.integration_intent_json,
-          updated_at = excluded.updated_at
+          updated_at = excluded.updated_at${delivery.map((d) => `, ${d.column} = excluded.${d.column}`).join("")}
       `)
       .run(
         group.runId,
@@ -1573,8 +1814,34 @@ export class GoalStore {
         group.integratedSha,
         group.integrationIntentJson,
         updatedAt,
+        ...delivery.map((d) => d.value),
       );
-    return { ...group, updatedAt };
+    return this.getGroup(input.runId, input.planRevision, input.groupId)!;
+  }
+
+  /**
+   * Changes only the delivery fields that `patch` names, and only while the group still is as `expect` says; null there means
+   * that it has no candidate. False when it is not, or when there is no such group: then nothing was written.
+   */
+  updateGroupDelivery(
+    runId: string,
+    planRevision: number,
+    groupId: string,
+    patch: GoalGroupDeliveryFields,
+    expect: { deliveryPhase?: GoalGroupDeliveryPhase; deliveryAttempt?: number; candidateSha?: string | null } = {},
+  ): boolean {
+    return this.transaction(() => {
+      const group = this.getGroup(runId, planRevision, groupId);
+      if (!group) return false;
+      if (expect.deliveryPhase !== undefined && group.deliveryPhase !== expect.deliveryPhase) return false;
+      if (expect.deliveryAttempt !== undefined && group.deliveryAttempt !== expect.deliveryAttempt) return false;
+      if (expect.candidateSha !== undefined && group.candidateSha !== expect.candidateSha) return false;
+      const changes = [...deliveryColumnsIn(patch), { column: "updated_at", value: this.now().toISOString() }];
+      this.db
+        .query(`UPDATE goal_groups SET ${changes.map((c) => `${c.column} = ?`).join(", ")} WHERE run_id = ? AND plan_revision = ? AND group_id = ?`)
+        .run(...changes.map((c) => c.value), runId, planRevision, groupId);
+      return true;
+    });
   }
 
   /**
@@ -1598,6 +1865,8 @@ export class GoalStore {
       const keep = (field: "artifactDigestsJson" | "worktreeDir" | "branchName" | "integratedSha" | "integrationIntentJson", source = from) =>
         (group[field] !== undefined ? group[field] : source?.[field]) ?? null;
       const adopted = this.upsertGroup({
+        // Its pull request is still the same one. Without a row to take it from, what an earlier try left is cleared
+        ...(from ?? NO_DELIVERY),
         ...group,
         runId,
         planRevision: toRevision,
@@ -1706,6 +1975,29 @@ export class GoalStore {
       branchName: textOrNull(row.branch_name),
       integratedSha: textOrNull(row.integrated_sha),
       integrationIntentJson: textOrNull(row.integration_intent_json),
+      deliveryPhase: String(row.delivery_phase) as GoalGroupDeliveryPhase,
+      deliveryAttempt: Number(row.delivery_attempt),
+      deliveryBranchName: textOrNull(row.delivery_branch_name),
+      deliveryWorktreeDir: textOrNull(row.delivery_worktree_dir),
+      candidateSha: textOrNull(row.candidate_sha),
+      candidateTreeSha: textOrNull(row.candidate_tree_sha),
+      verifiedBaseSha: textOrNull(row.verified_base_sha),
+      stackParentGroupId: textOrNull(row.stack_parent_group_id),
+      stackParentHeadSha: textOrNull(row.stack_parent_head_sha),
+      prId: textOrNull(row.pr_id),
+      prUrl: textOrNull(row.pr_url),
+      prHeadSha: textOrNull(row.pr_head_sha),
+      prBaseBranch: textOrNull(row.pr_base_branch),
+      prBaseSha: textOrNull(row.pr_base_sha),
+      mergedSha: textOrNull(row.merged_sha),
+      mergeEvidenceJson: textOrNull(row.merge_evidence_json),
+      supersededPrIdsJson: textOrNull(row.superseded_pr_ids_json),
+      publicationIntentJson: textOrNull(row.publication_intent_json),
+      refreshIntentJson: textOrNull(row.refresh_intent_json),
+      retargetIntentJson: textOrNull(row.retarget_intent_json),
+      baseRefreshesUsed: Number(row.base_refreshes_used),
+      deliveryProblemCode: textOrNull(row.delivery_problem_code),
+      deliveryProblemDetail: textOrNull(row.delivery_problem_detail),
       updatedAt: String(row.updated_at),
     };
   }

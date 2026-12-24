@@ -139,10 +139,15 @@ export interface LoadedGoalBundle {
   verificationPlanSha: string | null;
 }
 
-/** `local_handoff` ends with a verified local branch; `mode_b_pr` publishes a pull request and observes its merge. */
-export type GoalDeliveryMode = "local_handoff" | "mode_b_pr";
+/**
+ * `local_handoff` ends with a verified local branch; `mode_b_pr` publishes one pull request and observes its merge;
+ * `mode_a_prs` publishes a pull request for each group, stacked where one group builds on another.
+ */
+export type GoalDeliveryMode = "local_handoff" | "mode_b_pr" | "mode_a_prs";
 /** How far delivery got. Kept apart from `GoalStatus`, so an error during delivery never sends a goal back to building. */
-export type GoalDeliveryPhase = "none" | "pr_open" | "merged" | "post_merge_verifying" | "delivered";
+export type GoalDeliveryPhase = "none" | "groups_active" | "pr_open" | "merged" | "post_merge_verifying" | "delivered";
+/** Mode A: how far the delivery of one group got. Kept apart from `GoalGroupStatus`, which is about building it. */
+export type GoalGroupDeliveryPhase = "none" | "verifying" | "verified_ready" | "publishing" | "pr_open" | "retarget_pending" | "merged";
 export type GoalGroupEngine = "sdd-full" | "direct-fix";
 /** `executed`: finished on a branch of its own, and not yet part of the goal's branch. */
 export type GoalGroupStatus = "pending" | "executing" | "executed" | "completed" | "failed";
@@ -189,10 +194,161 @@ export interface GoalExecutionPlan {
   /** What the plan takes for granted and what nobody has answered yet. */
   assumptions_and_unknowns?: string[];
   oss_proposals?: GoalOssProposal[];
+  /** Outcomes that no group brings about alone. They are verified on the whole goal, after all groups are in. */
+  whole_goal_outcome_ids?: string[];
   groups: GoalGroupSpec[];
 }
 
-export interface GoalGroupRecord {
+/** A pull request as the provider reports it, without a verdict: another target or head than expected is for the caller to judge. */
+export interface ObservedGroupPr {
+  id: string;
+  url: string;
+  state: "open" | "closed" | "merged";
+  repository: string;
+  /** Another one than `repository` for a pull request from a fork. */
+  sourceRepository: string;
+  sourceBranch: string;
+  headSha: string;
+  targetBranch: string;
+  targetSha: string | null;
+  mergeCommitSha: string | null;
+  squashCommitSha: string | null;
+  draft: boolean;
+}
+
+export interface GroupMergeEvidence {
+  prId: string;
+  prUrl: string;
+  provider: "github" | "gitlab";
+  repository: string;
+  targetBranch: string;
+  sourceBranch: string;
+  headSha: string;
+  mergeCommitSha: string | null;
+  squashCommitSha: string | null;
+  /** The commit that is known to be in the target branch. */
+  verifiedMergeSha: string;
+  observedAt: string;
+}
+
+/** Written before a group is pushed and its pull request is opened, so a crash in the middle does not open a second one. */
+export interface GroupPublicationIntent {
+  attempt: number;
+  deliveryBranchName: string;
+  candidateSha: string;
+  candidateTreeSha: string;
+  verifiedBaseSha: string;
+  targetBranch: string;
+  stackParentGroupId: string | null;
+  stackParentHeadSha: string | null;
+  draft: boolean;
+  provider: "github" | "gitlab";
+  repository: string;
+  remote: string;
+  approvalId: string;
+  createdAt: string;
+}
+
+/** Written before the candidate of a group is brought onto a new base, so a crash in the middle is counted once. */
+export interface GroupRefreshIntent {
+  attempt: number;
+  oldCandidateSha: string;
+  oldVerifiedBaseSha: string;
+  newBaseSha: string;
+  expectedTreeSha: string;
+  parentMergedSha: string | null;
+  createdAt: string;
+}
+
+/** Written before a published group gets a new head and a new target. `stage` says what the provider has been told already. */
+export interface GroupRetargetIntent {
+  attempt: number;
+  prId: string;
+  provider: "github" | "gitlab";
+  repository: string;
+  remote: string;
+  oldTargetBranch: string;
+  newTargetBranch: string;
+  oldHeadSha: string;
+  newHeadSha: string;
+  newBaseSha: string;
+  parentMergedSha: string | null;
+  approvalId: string;
+  stage: "prepared" | "head_pushed" | "target_updated" | "confirmed";
+  updatedAt: string;
+}
+
+/** What is delivered, and where to. Frozen before the first group is published. */
+export interface GoalDeliveryManifest {
+  planRevision: number;
+  specSha: string;
+  verificationPlanSha: string;
+  executionPlanSha: string;
+  deliveryMode: GoalDeliveryMode;
+  provider: "github" | "gitlab";
+  repository: string;
+  remote: string;
+  baseBranch: string;
+  requiredGroupIds: string[];
+  wholeGoalOutcomeIds: string[];
+  groups: Array<{ id: string; groupHash: string; outcomeIds: string[]; dependsOn: GoalGroupDependency[] }>;
+  frozenAt: string;
+}
+
+/** The commit of the base branch that has every group, for the verification of the whole goal. */
+export interface PostMergeEvidence {
+  mergedSha: string;
+  baseBranch: string;
+  remote: string;
+  /** By group id. */
+  groupMergeShas: Record<string, string>;
+  verifiedAt: string;
+}
+
+/** Where the pull request of a group goes, or what it waits for. */
+export type ModeAGroupTargetResolution =
+  | { status: "ready"; targetBranch: string; stackParentGroupId: string | null; stackParentHeadSha: string | null; draft: boolean }
+  | { status: "waiting"; reason: "diamond_wait" | "predecessor_unmerged" | "parent_unpublished" | "parent_not_ready"; waitingOnGroupIds: string[] };
+
+/** The commit a group is built on, or what it waits for. */
+export type ModeAGroupExecutionBaseResolution =
+  | { status: "ready"; baseSha: string; stackParentGroupId: string | null; stackParentHeadSha: string | null }
+  | { status: "waiting"; reason: "diamond_wait" | "predecessor_unmerged" | "parent_not_verified"; waitingOnGroupIds: string[] };
+
+/** Mode A: the delivery of one group. The fields ending in `Json` are read and written with the helpers in store.ts. */
+export interface GoalGroupDeliveryFields {
+  deliveryPhase?: GoalGroupDeliveryPhase;
+  deliveryAttempt?: number;
+  deliveryBranchName?: string | null;
+  deliveryWorktreeDir?: string | null;
+  candidateSha?: string | null;
+  candidateTreeSha?: string | null;
+  verifiedBaseSha?: string | null;
+  /** The group whose branch the pull request goes to. Null: it goes to the base branch. */
+  stackParentGroupId?: string | null;
+  stackParentHeadSha?: string | null;
+  prId?: string | null;
+  prUrl?: string | null;
+  prHeadSha?: string | null;
+  prBaseBranch?: string | null;
+  prBaseSha?: string | null;
+  mergedSha?: string | null;
+  /** A `GroupMergeEvidence`. */
+  mergeEvidenceJson?: string | null;
+  /** JSON list of the pull requests this group gave up for another one. */
+  supersededPrIdsJson?: string | null;
+  /** A `GroupPublicationIntent`. */
+  publicationIntentJson?: string | null;
+  /** A `GroupRefreshIntent`. */
+  refreshIntentJson?: string | null;
+  /** A `GroupRetargetIntent`. */
+  retargetIntentJson?: string | null;
+  baseRefreshesUsed?: number;
+  deliveryProblemCode?: string | null;
+  deliveryProblemDetail?: string | null;
+}
+
+export interface GoalGroupRecord extends GoalGroupDeliveryFields {
   runId: string;
   planRevision: number;
   groupId: string;
@@ -410,6 +566,10 @@ export interface GoalRunRecord {
   maxParallelGroups?: number | null;
   /** A `GoalPendingCombination`. Read and written with the helpers in store.ts. */
   pendingCombinationJson?: string | null;
+  /** A `GoalDeliveryManifest`. Once a run has one it keeps it: see `freezeDeliveryManifest` in store.ts. */
+  deliveryManifestJson?: string | null;
+  /** A `PostMergeEvidence`. Read and written with the helpers in store.ts. */
+  postMergeEvidenceJson?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -439,6 +599,8 @@ export interface GoalApprovalRecord {
   goalId: string;
   runId: string;
   gateId: string;
+  /** The one group it is about. Null: it is about the whole goal, and never about a single group. */
+  groupId?: string | null;
   actor: string;
   candidateSha: string;
   planRevision: number;

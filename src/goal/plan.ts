@@ -10,14 +10,17 @@ import type {
   GoalExecutionPlan,
   GoalGroupDependency,
   GoalGroupEngine,
+  GoalGroupRecord,
   GoalGroupSpec,
   GoalOssProposal,
   GoalOutcomeIntent,
   GoalSpec,
+  ModeAGroupExecutionBaseResolution,
+  ModeAGroupTargetResolution,
   VerificationBinding,
 } from "./types.ts";
 
-const DELIVERY_MODES: readonly GoalDeliveryMode[] = ["local_handoff", "mode_b_pr"];
+const DELIVERY_MODES: readonly GoalDeliveryMode[] = ["local_handoff", "mode_b_pr", "mode_a_prs"];
 const ENGINES: readonly GoalGroupEngine[] = ["sdd-full", "direct-fix"];
 const REASONS: ReadonlyArray<GoalGroupDependency["reason"]> = ["artifact", "approval", "mutex"];
 const ECOSYSTEMS: ReadonlyArray<GoalOssProposal["ecosystem"]> = ["npm", "pip", "cargo", "binary"];
@@ -122,6 +125,7 @@ export function validateExecutionPlan(raw: unknown, spec: GoalSpec, specSha: str
     const maxLines = positiveInteger(g.max_lines, `max_lines of ${what}`);
     const covered = [...new Set(list(g.outcome_ids, `outcome_ids of ${what}`).map((o) => text(o, `an entry of outcome_ids of ${what}`)))];
     for (const outcome of covered) if (!outcomeIds.has(outcome)) refuse(`${what} names outcome '${outcome}', which goal.yaml does not have.`);
+    if (deliveryMode === "mode_a_prs" && covered.length === 0) refuse(`${what} has no outcome_ids. With delivery_mode mode_a_prs every group has a pull request of its own, so each needs an outcome that proves it.`);
     const dependsOn = list(g.depends_on, `depends_on of ${what}`).map((rawDep): GoalGroupDependency => {
       const dep = record(rawDep, `an entry of depends_on of ${what}`);
       const from = text(dep.from, `depends_on.from of ${what}`);
@@ -145,7 +149,12 @@ export function validateExecutionPlan(raw: unknown, spec: GoalSpec, specSha: str
   });
 
   topologicalSortGroups(groups);
-  const covered = new Set(groups.flatMap((g) => g.outcome_ids));
+  const wholeGoal = list(obj.whole_goal_outcome_ids, "whole_goal_outcome_ids").map((o) => text(o, "an entry of whole_goal_outcome_ids"));
+  for (const [i, outcome] of wholeGoal.entries()) {
+    if (!outcomeIds.has(outcome)) refuse(`whole_goal_outcome_ids names outcome '${outcome}', which goal.yaml does not have.`);
+    if (wholeGoal.indexOf(outcome) !== i) refuse(`whole_goal_outcome_ids names outcome '${outcome}' twice.`);
+  }
+  const covered = new Set([...groups.flatMap((g) => g.outcome_ids), ...wholeGoal]);
   const missing = [...outcomeIds].filter((id) => !covered.has(id));
   if (missing.length > 0) refuse(`no group covers outcome ${missing.map((id) => `'${id}'`).join(", ")}.`);
 
@@ -162,6 +171,7 @@ export function validateExecutionPlan(raw: unknown, spec: GoalSpec, specSha: str
     ...(intent !== undefined ? { intent_restatement: intent } : {}),
     ...(assumptions.length > 0 ? { assumptions_and_unknowns: assumptions } : {}),
     ...(proposals.length > 0 ? { oss_proposals: proposals } : {}),
+    ...(wholeGoal.length > 0 ? { whole_goal_outcome_ids: wholeGoal } : {}),
     groups,
   };
 }
@@ -352,6 +362,87 @@ export function nextBatch(
     batch.push(next);
   }
   return batch;
+}
+
+/** What the Mode A resolvers need to know of a group. A `GoalGroupRecord` of the plan's revision has it. */
+export type ModeAGroupState = Pick<GoalGroupRecord, "groupId" | "deliveryPhase" | "deliveryBranchName" | "candidateSha" | "prHeadSha">;
+
+type StackResolution =
+  | { kind: "base" }
+  | { kind: "stacked"; parentId: string; parent: ModeAGroupState | undefined }
+  | { kind: "waiting"; reason: "diamond_wait" | "predecessor_unmerged"; waitingOnGroupIds: string[] };
+
+/**
+ * What a group stands on: the base branch when everything it depends on is merged, or else the one unmerged group whose
+ * branch has all the unmerged artifacts it needs. It waits when no single branch has them (a diamond), and for an unmerged
+ * mutex or approval, which no branch can stand in for. A group without a state counts as not started.
+ */
+function resolveStack(plan: Pick<GoalExecutionPlan, "groups">, groupId: string, groupStates: Iterable<ModeAGroupState>): StackResolution {
+  const specs = new Map(plan.groups.map((g) => [g.id, g]));
+  const states = new Map([...groupStates].map((s) => [s.groupId, s]));
+  const group = specs.get(groupId) ?? refuse(`there is no group '${groupId}'.`);
+  const unmerged = (group.depends_on ?? []).filter((d) => states.get(d.from)?.deliveryPhase !== "merged");
+  if (unmerged.length === 0) return { kind: "base" };
+  const idsOf = (deps: GoalGroupDependency[]): string[] => [...new Set(deps.map((d) => d.from))].sort();
+  const blocking = idsOf(unmerged.filter((d) => d.reason !== "artifact"));
+  if (blocking.length > 0) return { kind: "waiting", reason: "predecessor_unmerged", waitingOnGroupIds: blocking };
+
+  const ancestorsOf = (id: string, seen = new Set<string>()): Set<string> => {
+    for (const { from } of specs.get(id)?.depends_on ?? []) {
+      if (seen.has(from)) continue;
+      seen.add(from);
+      ancestorsOf(from, seen);
+    }
+    return seen;
+  };
+  const parents = idsOf(unmerged);
+  const ancestors = parents.map((id) => ancestorsOf(id));
+  // Those that no other one builds on. With exactly one, all the others are its ancestors
+  const deepest = parents.filter((id) => !ancestors.some((a) => a.has(id)));
+  if (deepest.length > 1) return { kind: "waiting", reason: "diamond_wait", waitingOnGroupIds: deepest };
+  return { kind: "stacked", parentId: deepest[0], parent: states.get(deepest[0]) };
+}
+
+/**
+ * The branch that the pull request of a group goes to. On top of an unmerged group it is a draft.
+ *
+ * It looks at the groups only. Whether the commit of the group before also has what other groups merged into the base
+ * since is a question for git.
+ */
+export function resolveModeAGroupTarget(
+  plan: Pick<GoalExecutionPlan, "groups">,
+  groupId: string,
+  groupStates: Iterable<ModeAGroupState>,
+  baseBranch: string,
+): ModeAGroupTargetResolution {
+  const stack = resolveStack(plan, groupId, groupStates);
+  if (stack.kind === "base") return { status: "ready", targetBranch: baseBranch, stackParentGroupId: null, stackParentHeadSha: null, draft: false };
+  if (stack.kind === "waiting") return { status: "waiting", reason: stack.reason, waitingOnGroupIds: stack.waitingOnGroupIds };
+  const { parentId, parent } = stack;
+  const headSha = parent?.prHeadSha || parent?.candidateSha;
+  if ((parent?.deliveryPhase === "pr_open" || parent?.deliveryPhase === "retarget_pending") && parent.deliveryBranchName && headSha) {
+    return { status: "ready", targetBranch: parent.deliveryBranchName, stackParentGroupId: parentId, stackParentHeadSha: headSha, draft: true };
+  }
+  return { status: "waiting", reason: "parent_unpublished", waitingOnGroupIds: [parentId] };
+}
+
+const VERIFIED_PHASES: ReadonlyArray<GoalGroupRecord["deliveryPhase"]> = ["verified_ready", "publishing", "pr_open", "retarget_pending", "merged"];
+
+/** The commit a group is built on: the base branch, or the verified candidate of the group it is stacked on. See `resolveModeAGroupTarget`. */
+export function resolveModeAGroupExecutionBase(
+  plan: Pick<GoalExecutionPlan, "groups">,
+  groupId: string,
+  groupStates: Iterable<ModeAGroupState>,
+  remoteBaseSha: string,
+): ModeAGroupExecutionBaseResolution {
+  const stack = resolveStack(plan, groupId, groupStates);
+  if (stack.kind === "base") return { status: "ready", baseSha: remoteBaseSha, stackParentGroupId: null, stackParentHeadSha: null };
+  if (stack.kind === "waiting") return { status: "waiting", reason: stack.reason, waitingOnGroupIds: stack.waitingOnGroupIds };
+  const { parentId, parent } = stack;
+  if (parent?.candidateSha && VERIFIED_PHASES.includes(parent.deliveryPhase)) {
+    return { status: "ready", baseSha: parent.candidateSha, stackParentGroupId: parentId, stackParentHeadSha: parent.candidateSha };
+  }
+  return { status: "waiting", reason: "parent_not_verified", waitingOnGroupIds: [parentId] };
 }
 
 export const computeExecutionPlanSha = (plan: GoalExecutionPlan): string => sha256Text(canonicalJson(plan));
