@@ -178,7 +178,7 @@ describe("The goal database", () => {
     inDatabase((db) => db.exec(PHASE_1_TABLES));
     openStore();
     expect(describeSchema()).toEqual(fresh);
-    expect(Object.keys(fresh)).toEqual(["approvals", "coordinator_lock", "effects", "goal_groups", "goal_runs", "pending_edits", "plan_approvals", "proofs", "provisional_findings", "settled_findings"]);
+    expect(Object.keys(fresh)).toEqual(["approvals", "coordinator_lock", "effects", "goal_groups", "goal_observer_events", "goal_runs", "goal_steering_notes", "pending_edits", "plan_approvals", "proofs", "provisional_findings", "settled_findings"]);
   });
 
   test("an upgrade that fails leaves the old database as it was", () => {

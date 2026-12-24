@@ -662,6 +662,12 @@ async function probeBinding(opts: BaselineProbeOptions, binding: VerificationBin
   }
   if (proof.verdict === "PASS") return { outcomeId, classification: "vacuous_already_green", detail: proof.summary };
 
+  const [service] = binding.service_harness?.start_argv ?? [];
+  if (proof.details.serviceFailed === true && proof.verdict === "FAIL" && service) {
+    // It ended or could not be started, which is what a service does that nobody has built yet. But no code brings a missing tool
+    const missingTool = !service.includes("/") && !Bun.which(service);
+    return { outcomeId, classification: missingTool ? "broken_baseline" : "red_as_expected", detail: proof.summary };
+  }
   const exitCode = Number(proof.details.exitCode);
   const metric = binding.metric ?? opts.spec.expected_outcomes.find((o) => o.id === outcomeId)?.metric;
   const missed = metric !== undefined && proof.metricValue !== null && !evaluateMetricConstraint(metric, proof.metricValue);

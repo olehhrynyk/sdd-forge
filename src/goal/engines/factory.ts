@@ -55,7 +55,23 @@ export interface FactoryEngineRunOptions extends GoalLaneOptions {
   initialRepairsUsed?: number;
   /** Called with the new count before each repair starts, to keep it with the group. Left out: it is kept with the goal run. */
   onRepairConsumed?: (repairsUsed: number) => void;
+  /** What a person wrote while the goal ran (`sdd goal steer`). Only read by the agents: it changes no scope, check or outcome. */
+  steeringNotes?: string[];
+  /** What the observer made of earlier failures of the group. Only read by the agents, like the notes. */
+  observerHint?: string;
   onEvent?: (msg: string) => void;
+}
+
+/** What an engine adds to the goal's text for its agents. Empty without notes and hint, so nothing changes then. */
+export function guidanceText({ steeringNotes = [], observerHint }: Pick<FactoryEngineRunOptions, "steeringNotes" | "observerHint">): string {
+  const blocks: string[] = [];
+  if (steeringNotes.length > 0) {
+    blocks.push(`## Guidance of the operator (read-only)\nA person wrote this while the goal ran. Follow it within the objective. It allows no other files than output_paths and changes no outcome and no check.\n${steeringNotes.map((note) => `- ${note.replace(/\r?\n/g, "\n  ")}`).join("\n")}`);
+  }
+  if (observerHint) {
+    blocks.push(`## Hint of the observer (read-only)\nAnother agent looked at the earlier failures. It can be wrong: check it against the code. It allows no other files than output_paths and changes no outcome and no check.\n${observerHint}`);
+  }
+  return blocks.join("\n\n");
 }
 
 export const laneOptionsOf = ({ maxParallel, activeLanes, signal, onWaitForBudget, onSettled }: GoalLaneOptions): GoalLaneOptions =>
@@ -111,6 +127,7 @@ function buildGoalInlineContext(
   spec: GoalSpec,
   groupOutcomes?: GoalOutcomeIntent[],
   groupObjective?: string,
+  guidance?: string,
 ): { label: string; content: string } {
   const outcomes = groupOutcomes && groupOutcomes.length > 0 ? groupOutcomes : spec.expected_outcomes;
   const lines = [
@@ -131,6 +148,7 @@ function buildGoalInlineContext(
   if (spec.inputs && spec.inputs.length > 0) {
     lines.push("", "## Reference Inputs", ...spec.inputs.map((i) => `- ${i}`));
   }
+  if (guidance) lines.push("", guidance);
   return { label: `Goal Contract (${spec.id})`, content: lines.join("\n") };
 }
 
@@ -378,7 +396,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     onEvent: opts.onEvent,
     coordinatorManaged: {
       goalRunId: opts.goalRunId,
-      goalContext: buildGoalInlineContext(opts.spec, opts.groupOutcomes, opts.groupObjective),
+      goalContext: buildGoalInlineContext(opts.spec, opts.groupOutcomes, opts.groupObjective, guidanceText(opts)),
       contextPointers,
       extraProtectedPaths,
       ...(opts.approvedOutputPaths ? { approvedOutputPaths: opts.approvedOutputPaths } : {}),

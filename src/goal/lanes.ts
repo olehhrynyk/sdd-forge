@@ -20,6 +20,7 @@ import {
 import { RunError, type ProblemCode } from "../factory/problems.ts";
 import { foldProtectedPath, isImmutableGovernancePath, matchesAllowedOutputPath } from "../factory/scope-guard.ts";
 import { runCommand } from "../run-command.ts";
+import { SpendLimitReached } from "../spend/limit.ts";
 import { changesBetween, isOwnRecord } from "./branch-head.ts";
 import { checkCandidateAlreadyMerged } from "./delivery.ts";
 import { installWorktreeLocalExcludes } from "./engines/direct-fix.ts";
@@ -283,7 +284,18 @@ export function refusedChanges(changes: Map<string, string>, scope: LaneScope): 
 
 // --- Into the goal's branch -------------------------------------------------------------------------------------------
 
-export type GroupMerge = { ok: true; commitSha: string; treeSha: string } | { ok: false; detail: string; /** No merge by hand helps, because the group did what it may not. */ outOfScope?: boolean };
+export type GroupMerge =
+  | { ok: true; commitSha: string; treeSha: string }
+  | {
+      ok: false;
+      detail: string;
+      /** No merge by hand helps, because the group did what it may not. */
+      outOfScope?: boolean;
+      /** Both sides changed the same lines. Everything else that stops a merge is no question of what the code should be. */
+      conflict?: boolean;
+    };
+/** The first line of `git merge-tree --write-tree`, which is there with a conflict too. Null when git failed otherwise. */
+export const mergedTreeIn = (stdout: string): string | null => /^(?:[a-f0-9]{40}|[a-f0-9]{64})(?=\r?\n|$)/.exec(stdout)?.[0] ?? null;
 
 /**
  * Makes the commit that brings a group into the goal's branch, and touches neither a branch nor a folder. Refused when
@@ -297,9 +309,9 @@ export function mergeGroup(opts: { workDir: string; goalHead: string; baseSha: s
   const refused = refusedChanges(wanted, scope);
   if (refused.length > 0) return { ok: false, outOfScope: true, detail: `its branch has changes that the group may not make: ${some(refused)}` };
   const merged = runGit(["merge-tree", "--write-tree", "-X", "no-renames", goalHead, groupHead], workDir);
-  const treeSha = merged.stdout.split(/\r?\n/, 1)[0];
-  if (!merged.ok || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(treeSha)) {
-    return { ok: false, detail: `merge conflict: ${[merged.stderr, merged.stdout.split(/\r?\n/).slice(1).join("\n").trim()].filter(Boolean).join("\n").slice(0, 1_500) || "git merge-tree returned no tree"}` };
+  const treeSha = mergedTreeIn(merged.stdout);
+  if (!merged.ok || !treeSha) {
+    return { ok: false, conflict: !merged.ok && treeSha !== null, detail: `merge conflict: ${[merged.stderr, merged.stdout.split(/\r?\n/).slice(1).join("\n").trim()].filter(Boolean).join("\n").slice(0, 1_500) || "git merge-tree returned no tree"}` };
   }
   const got = changesBetween(workDir, goalHead, treeSha);
   const refusedMerge = refusedChanges(got, scope);
@@ -420,6 +432,7 @@ const STATUS_OF_PROBLEM: Partial<Record<ProblemCode, GoalStatus>> = {
 
 export function haltOfError(groupId: string, err: unknown): LaneHalt {
   const reason = err instanceof Error ? err.message : String(err);
+  if (err instanceof SpendLimitReached) return { groupId, status: "BUDGET_EXCEEDED", problemCode: "budget", reason };
   if (!(err instanceof RunError)) return { groupId, status: "FAILED", problemCode: "sdd-crashed", reason };
   return { groupId, status: STATUS_OF_PROBLEM[err.problem] ?? "WAITING_FOR_HUMAN", problemCode: err.problem, reason };
 }

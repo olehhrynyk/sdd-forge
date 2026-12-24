@@ -93,9 +93,10 @@ import {
   planGoalWithArchitect,
   reopenGoalDelivery,
   runGoal,
+  steerGoal,
 } from "./goal/coordinator.ts";
 import { PLAN_GATE_ID } from "./goal/architect.ts";
-import { describeGroupDelivery, estimateGroups, formatDraftedPlan } from "./goal/plan-report.ts";
+import { describeGroupDelivery, describeOversight, estimateGroups, formatDraftedPlan } from "./goal/plan-report.ts";
 import { GoalStore } from "./goal/store.ts";
 import { initGoalScaffold, loadGoalSpecOnly, pinCheckerBlobs, saveVerificationPlan } from "./goal/spec.ts";
 import type { StructuredReporterKind } from "./goal/types.ts";
@@ -272,8 +273,9 @@ Usage:
   bun src/cli.ts goal plan --id <id> --architect [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--driver <id>] [--max-cost <usd>] [--json]
   bun src/cli.ts goal plan --id <id> --command "<argv>" [--pin <files>] [--test-ids <ids>] [--reporter-kind <kind>] [--reporter-out <file>]
   bun src/cli.ts goal approve --id <id> [--gate <gate_plan|gate_oss_adoption|gate_group_oversize|gate_6_promote|gate_open_pr|outcome:<id>>] [--actor <name>] [--group <id>] [--allow-manifests <files>] [--allow-lockfile-hash <path>=<sha256>,...] [--ack-baseline-pass] [--allow-pin-update] [--note "<why>"]
-  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--no-proof-cache] [--json]
+  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--observer-mode <fast_path|adaptive|every_step>] [--auto-resolve-conflicts] [--no-proof-cache] [--json]
   bun src/cli.ts goal reopen <id> [--group <id>] [--provider <github|gitlab>] [--remote <name>]
+  bun src/cli.ts goal steer <id> --note "<guidance>" [--group <groupId>] [--actor <name>] [--json]
   bun src/cli.ts goal status --id <id> [--json]
   bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
   bun src/cli.ts status [--initiative <id>] [--dag [path]] [--root <dir>]
@@ -863,8 +865,8 @@ async function main() {
 
   if (command === "goal") {
     const goalId = typeof flags.id === "string" ? flags.id.trim() : positionals[2]?.trim() ?? "";
-    if (!subcommand || !["init", "plan", "run", "resume", "status", "approve", "reopen"].includes(subcommand)) {
-      console.error("Usage: sdd goal <init|plan|run|resume|status|approve|reopen> --id <goal-id> [options]");
+    if (!subcommand || !["init", "plan", "run", "resume", "status", "approve", "reopen", "steer"].includes(subcommand)) {
+      console.error("Usage: sdd goal <init|plan|run|resume|status|approve|reopen|steer> --id <goal-id> [options]");
       process.exit(1);
     }
     if (!goalId) {
@@ -1025,6 +1027,7 @@ async function main() {
       for (const p of st.proofs) {
         console.log(`  outcome ${p.outcomeId}: ${p.verdict}${p.reusedFromCache ? " (cached tree)" : ""} — ${p.summary}`);
       }
+      for (const line of describeOversight(st)) console.log(line);
       return;
     }
 
@@ -1080,6 +1083,17 @@ async function main() {
       return;
     }
 
+    if (subcommand === "steer") {
+      if (typeof flags.note !== "string") {
+        console.error(`Missing guidance: sdd goal steer ${goalId} --note "<guidance>" [--group <groupId>]`);
+        process.exit(1);
+      }
+      const saved = steerGoal({ rootDir, goalId, note: flags.note, groupId: chosen.groupId, actor: typeof flags.actor === "string" ? flags.actor : undefined });
+      if (on.json) console.log(JSON.stringify(saved, null, 2));
+      else console.log(`Saved note #${saved.id} for ${saved.groupId ? `group '${saved.groupId}'` : "the whole goal"} of '${goalId}' by ${saved.actor}. The next agent that builds gets it: sdd goal resume ${goalId}`);
+      return;
+    }
+
     // run | resume
     const roleDrivers = readGoalRoleDrivers(flags);
     const res = await runGoal({
@@ -1094,6 +1108,8 @@ async function main() {
       remote,
       allowSameVendorReview: on["allow-same-vendor-review"],
       noProofCache: on["no-proof-cache"],
+      // Left out it says nothing, so goal.yaml decides
+      autoResolveConflicts: flags["auto-resolve-conflicts"] === undefined ? undefined : on["auto-resolve-conflicts"],
       onEvent: (msg) => (on.json ? console.error(msg) : console.log(msg)),
     });
 

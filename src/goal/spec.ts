@@ -28,7 +28,7 @@ const VALID_VERIFICATION_KINDS = new Set<VerificationKind>([
 
 const VALID_METRIC_OPERATORS = new Set<OutcomeMetricConstraint["operator"]>(["<", "<=", ">", ">=", "=="]);
 const VALID_REPORTER_KINDS = new Set(["bun-junit", "junit-xml", "json-summary", "none"]);
-const VALID_OBSERVER_MODES = new Set<ObserverMode>(["fast_path", "adaptive", "every_step"]);
+export const VALID_OBSERVER_MODES = new Set<ObserverMode>(["fast_path", "adaptive", "every_step"]);
 /** The whole host and port, so that nothing like `http://localhost:80@example.com/` gets through. */
 const LOCAL_SERVICE_URL_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):(\$\{PORT\}|\d{1,5})(?:[/?#][^\s\\]*)?$/;
 const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;

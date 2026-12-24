@@ -1,6 +1,6 @@
 import { readLockfileHashes } from "./factory/lockfiles.ts";
-import { MAX_PARALLEL_GROUPS } from "./goal/spec.ts";
-import type { GoalDeliveryMode } from "./goal/types.ts";
+import { MAX_PARALLEL_GROUPS, VALID_OBSERVER_MODES } from "./goal/spec.ts";
+import type { GoalDeliveryMode, ObserverMode } from "./goal/types.ts";
 
 /**
  * Rejects flags the CLI does not read, so a typo never silently falls back to a default.
@@ -17,7 +17,7 @@ interface CommandFlags {
  * Switches of `sdd goal`. Some lift a protection, so their value is read exactly: `--allow-pin-update=false` is off, and
  * anything but true or false is an error instead of on.
  */
-const GOAL_SWITCHES = ["json", "allow-same-vendor-review", "no-proof-cache", "architect", "ack-baseline-pass", "allow-pin-update"] as const;
+const GOAL_SWITCHES = ["json", "allow-same-vendor-review", "no-proof-cache", "architect", "ack-baseline-pass", "allow-pin-update", "auto-resolve-conflicts"] as const;
 export type GoalSwitch = (typeof GOAL_SWITCHES)[number];
 
 const COMMAND_FLAGS: Record<string, CommandFlags> = {
@@ -62,7 +62,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
       "id", "root", "title", "goal", "base", "driver", "implementer-driver", "reviewer-driver",
       "verifier-driver", "model", "effort", "preset", "max-cost", "max-cost-usd", "max-base-refreshes", "max-parallel",
       "gate", "actor", "note", "command", "pin", "reporter-kind", "reporter-out", "test-ids",
-      "delivery", "provider", "remote", "group", "allow-manifests", "allow-lockfile-hash",
+      "delivery", "provider", "remote", "group", "allow-manifests", "allow-lockfile-hash", "observer-mode",
     ],
     toggle: [...GOAL_SWITCHES],
   },
@@ -76,13 +76,13 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
 export const ALL_FLAGS = new Set<string>([
   "ablate", "ack-baseline-pass", "actor", "all", "all-pending", "all-skills", "allow-actions", "allow-guardrail-edit",
   "allow-lockfile-hash", "allow-manifests", "allow-pin-update", "allow-same-vendor-review", "allow-unknown",
-  "answerer-driver", "answers-json", "apply", "approve", "architect", "auto-approve", "autonomous", "base", "cache-dir",
+  "answerer-driver", "answers-json", "apply", "approve", "architect", "auto-approve", "auto-resolve-conflicts", "autonomous", "base", "cache-dir",
   "catalog", "check", "command", "context-graph", "continue", "contract", "control", "critique", "dag", "dag-out", "days", "db", "delivery", "domain", "done",
   "driver", "dry-run", "effort", "emit-constraints", "emit-plan", "engine", "export", "factory", "factory-runner", "file",
   "fixtures", "force", "from", "gate", "goal", "group", "hook", "id", "if-changed", "implementer-driver", "incidents",
   "init-template", "initiative", "initiatives", "install-hook", "json", "judge-driver", "live", "max-base-refreshes", "max-concurrent",
   "max-cost", "max-cost-usd", "max-parallel", "max-proposals", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
-  "name", "no-audit", "no-cache", "no-proof-cache", "no-run", "no-sessions", "note", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pin", "pinned",
+  "name", "no-audit", "no-cache", "no-proof-cache", "no-run", "no-sessions", "note", "observer-mode", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pin", "pinned",
   "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "quiet", "reason", "refresh",
   "remote", "replace-existing", "reporter-kind", "reporter-out", "requirements", "review-phases", "reviewer-driver", "root", "rung", "runtimes", "sandbox",
   "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "self-improve", "silence-timeout", "sizes",
@@ -125,11 +125,12 @@ const PROVIDERS = ["github", "gitlab"] as const;
 export interface GoalFlagValues {
   deliveryMode?: GoalDeliveryMode;
   deliveryProvider?: (typeof PROVIDERS)[number];
-  /** The group that `approve` or `reopen` is about. Undefined: the whole goal. */
+  /** The group that `approve`, `reopen` or `steer` is about. Undefined: the whole goal. */
   groupId?: string;
   maxBaseRefreshes?: number;
   maxParallelGroups?: number;
   maxCostUsd?: number;
+  observerMode?: ObserverMode;
   /** SHA-256 by the path of the lockfile. */
   allowLockfileHashes?: Record<string, string>;
 }
@@ -173,6 +174,7 @@ function parseGoalFlags(flags: Record<string, string | boolean>): { values: Goal
       maxBaseRefreshes: read("max-base-refreshes", "a whole number, 0 or more", (raw) => (/^\d{1,4}$/.test(raw) ? Number(raw) : undefined)),
       maxParallelGroups: read("max-parallel", `a whole number from 1 to ${MAX_PARALLEL_GROUPS}`, (raw) => (/^[1-9]\d?$/.test(raw) && Number(raw) <= MAX_PARALLEL_GROUPS ? Number(raw) : undefined)),
       maxCostUsd: maxCost ?? maxCostUsd,
+      observerMode: read("observer-mode", [...VALID_OBSERVER_MODES].join(" | "), (raw) => [...VALID_OBSERVER_MODES].find((mode) => mode === raw)),
       allowLockfileHashes,
     },
     problems,

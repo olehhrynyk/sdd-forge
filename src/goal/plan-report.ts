@@ -3,7 +3,7 @@ import type { ModelRunOptions, RoleFlag } from "../models.ts";
 import { type CostEstimate, estimateRemainingCost } from "../spend/estimate.ts";
 import type { FactoryDriverId, LoadedProject } from "../types.ts";
 import type { ArchitectDrafts } from "./architect.ts";
-import type { GoalGroupRecord, GoalGroupSpec, GoalSpec } from "./types.ts";
+import type { GoalGroupRecord, GoalGroupSpec, GoalObserverEventRecord, GoalSpec, GoalSteeringNoteRecord } from "./types.ts";
 
 /** What a person has to see before they approve `gate_plan`: from then on these commands run on their machine, and this is what it may cost. */
 
@@ -107,5 +107,13 @@ export function describeGroupDelivery(g: GoalGroupRecord): string[] {
     `  group ${g.groupId} [${g.engine}]: ${g.status}, delivery=${g.deliveryPhase ?? "none"}`,
     ...facts.map((fact) => `    ${fact}`),
     ...(g.deliveryProblemCode ? [`    problem ${g.deliveryProblemCode}: ${g.deliveryProblemDetail ?? ""}`] : []),
+  ];
+}
+
+/** For `sdd goal status`: what a person said while the goal ran, and what the observer decided. */
+export function describeOversight({ steeringNotes, observerEvents }: { steeringNotes: GoalSteeringNoteRecord[]; observerEvents: GoalObserverEventRecord[] }): string[] {
+  return [
+    ...steeringNotes.map((n) => `  note #${n.id} for ${n.groupId ? `group ${n.groupId}` : "the whole goal"} by ${oneLine(n.actor)}, ${n.consumedAt ? `given to ${n.consumedByGroup}` : "not given to an agent yet"}: ${oneLine(n.note)}`),
+    ...observerEvents.map((e) => `  observer on group ${e.groupId}: ${e.action} — ${oneLine(e.reason)}${e.hint ? ` Hint: ${oneLine(e.hint)}` : ""}${e.suggestedPlanAdjustment ? ` Suggested change of the plan (not made): ${oneLine(e.suggestedPlanAdjustment)}` : ""}`),
   ];
 }

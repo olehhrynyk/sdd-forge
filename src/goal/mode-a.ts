@@ -8,7 +8,8 @@ import type { GoalCoordinatorResult, RunGoalOptions } from "./coordinator.ts";
 import { discoverGroupPrsByBranch, observeGroupPr, openGroupPr, resolveDeliveryBase, resolveEffectiveRemoteIdentity, retargetGroupPr, type DeliveryRunCmd } from "./delivery.ts";
 import { type DirectFixEngineOptions, runManagedDirectFixGroup } from "./engines/direct-fix.ts";
 import { type FactoryEngineRunResult, runManagedFactoryEngine } from "./engines/factory.ts";
-import { advanceBranch, budgetBell, commitExists, decisiveHalt, haltOfError, isIn, type Lane, type LaneHalt, newDeliveryLane, openLane, refusedChanges, removeLaneFolder, runGit, tipOf } from "./lanes.ts";
+import { advanceBranch, budgetBell, commitExists, decisiveHalt, haltOfError, isIn, type Lane, type LaneHalt, mergedTreeIn, newDeliveryLane, openLane, refusedChanges, removeLaneFolder, runGit, tipOf } from "./lanes.ts";
+import { guidanceForRepair, observeBeforeRepair, observeFinished, type Oversight, resolveConflictWithAgents, resolvesConflicts, takeSteeringNotes } from "./oversight.ts";
 import { artifactEdgeKey, computeGroupHash, type EffectiveOutcomes, nextBatch, resolveModeAGroupExecutionBase, resolveModeAGroupTarget, topologicalSortGroups } from "./plan.ts";
 import {
   artifactDigestsToJson,
@@ -200,6 +201,17 @@ interface Job {
   headSha: string;
 }
 
+/** What a person and the observer have to say to the agents of a job. */
+type Guidance = Pick<DirectFixEngineOptions, "steeringNotes" | "observerHint">;
+
+/** The base branch cannot be merged into a group, and an agent may resolve that. It costs money, so it waits for its turn. */
+interface DueConflict {
+  /** The commit of the base branch. */
+  onto: string;
+  phase: GoalGroupDeliveryPhase;
+  detail: string;
+}
+
 class ModeA {
   private readonly rootDir: string;
   private readonly store: GoalStore;
@@ -209,6 +221,7 @@ class ModeA {
   private readonly stopped = new Map<string, Note>();
   /** Candidates that did not pass in this run, and why. The same check would say the same again. */
   private readonly judged = new Map<string, Note>();
+  private readonly conflicts = new Map<string, DueConflict>();
   /** Something that holds for every group stopped an engine: no money, no login, no disk. */
   private paidWorkIsOver = false;
   private inputs: ModeAInputs | null;
@@ -237,6 +250,13 @@ class ModeA {
   private group(id: string): GoalGroupRecord | undefined {
     const { runId, planRevision } = this.run;
     return this.store.getGroup(runId, planRevision, id) ?? undefined;
+  }
+  private get oversight(): Oversight {
+    const { opts, rootDir, store, governor } = this.host;
+    return { opts, rootDir, store, governor, spec: this.inputs!.spec };
+  }
+  private protectedPaths(): string[] {
+    return this.inputs!.verificationPlan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path));
   }
   private spec(id: string): GoalGroupSpec {
     return this.groups.find((g) => g.id === id)!;
@@ -343,6 +363,7 @@ class ModeA {
     this.lookAtFiles();
     for (const { id } of this.groups) {
       this.notes.delete(id);
+      this.conflicts.delete(id);
       try {
         await this.deliverGroup(id);
       } catch (err) {
@@ -502,7 +523,7 @@ class ModeA {
       initiativeId: g.initiativeId,
       repairInitiativeIds: this.repairsOf(g.groupId).map((r) => r.initiativeId),
       outputPaths: spec.output_paths ?? ["**"],
-      protectedPaths: this.inputs!.verificationPlan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path)),
+      protectedPaths: this.protectedPaths(),
       mayChangeNamedDependencyFiles: true,
     });
   }
@@ -728,25 +749,41 @@ class ModeA {
     // From the commit it was verified on, and not from where the branches parted: a squash merge has the same changes in another
     // commit, and what the base branch took back since has to stay taken back
     const probe = runGit(["merge-tree", "--write-tree", "-X", "no-renames", `--merge-base=${g.verifiedBaseSha}`, g.candidateSha!, onto], rootDir);
-    const treeSha = probe.stdout.split(/\r?\n/, 1)[0];
-    if (!probe.ok || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(treeSha)) {
+    const treeSha = mergedTreeIn(probe.stdout);
+    if (!probe.ok || !treeSha) {
       const said = [probe.stderr, probe.stdout.split(/\r?\n/).slice(1).join("\n").trim()].filter(Boolean).join("\n").slice(0, 1_000);
-      return stay("MERGE_CONFLICT", `'${run.baseBranch}' (${short(onto)}) cannot be merged into it: ${said || "git merge-tree returned no tree"}. Merge it into '${g.deliveryBranchName}' yourself, commit, and resume.`);
+      const detail = `'${run.baseBranch}' (${short(onto)}) cannot be merged into it: ${said || "git merge-tree returned no tree"}.`;
+      const mayResolve = treeSha !== null && resolvesConflicts(this.oversight) && g.repairsUsed < this.maxRepairs() && Boolean(this.spec(g.groupId).output_paths?.length);
+      if (mayResolve) this.conflicts.set(g.groupId, { onto, phase, detail });
+      return stay("MERGE_CONFLICT", `${detail} Merge it into '${g.deliveryBranchName}' yourself, commit, and resume.`);
     }
-    const reviewed = changesBetween(rootDir, g.verifiedBaseSha!, g.candidateSha!);
-    const now = changesBetween(rootDir, onto, treeSha);
-    const crept = [...now.keys()].filter((file) => !reviewed.has(file)).map((file) => `'${file}'`);
-    if (crept.length > 0) return stay("DELTA_VIOLATION", `on '${run.baseBranch}' (${short(onto)}) it would change files that were not in its reviewed changes: ${some(crept)}. Nothing was merged.`);
-    const refused = this.outOfScope(g, now);
-    if (refused.length > 0) return stay("DELTA_VIOLATION", `on '${run.baseBranch}' (${short(onto)}) it would have changes that the group may not make: ${some(refused)}. Nothing was merged.`);
+    const refused = this.deltaProblem(g, onto, treeSha);
+    if (refused) return stay("DELTA_VIOLATION", refused);
 
     const commit = runGit([
       "-c", "user.name=SDD Goal Coordinator", "-c", "user.email=sdd-goal@local",
       "commit-tree", treeSha, "-p", g.candidateSha!, "-p", onto, "-m", `goal(refresh): bring group ${g.groupId} onto ${run.baseBranch} (${short(onto)})`,
     ], rootDir);
     if (!commit.ok) throw new RunError("environment", `git commit-tree failed: ${commit.stderr}`);
+    return this.takeRefresh(g, onto, phase, { commitSha: commit.stdout, treeSha });
+  }
+
+  /** Why the group must not become what it would be on the base branch. Null when it would be what was reviewed. */
+  private deltaProblem(g: GoalGroupRecord, onto: string, treeSha: string): string | null {
+    const { rootDir } = this;
+    const on = `on '${this.run.baseBranch}' (${short(onto)}) it would`;
+    const reviewed = changesBetween(rootDir, g.verifiedBaseSha!, g.candidateSha!);
+    const now = changesBetween(rootDir, onto, treeSha);
+    const crept = [...now.keys()].filter((file) => !reviewed.has(file)).map((file) => `'${file}'`);
+    if (crept.length > 0) return `${on} change files that were not in its reviewed changes: ${some(crept)}. Nothing was merged.`;
+    const refused = this.outOfScope(g, now);
+    return refused.length > 0 ? `${on} have changes that the group may not make: ${some(refused)}. Nothing was merged.` : null;
+  }
+
+  /** Moves the branch of the group to its merge with the base branch, which nobody has yet. */
+  private takeRefresh(g: GoalGroupRecord, onto: string, phase: GoalGroupDeliveryPhase, { commitSha, treeSha }: { commitSha: string; treeSha: string }): boolean {
     const { workDir } = this.openLaneAt(g, g.candidateSha!);
-    this.quarantineBeforeAdvance(g, workDir, g.candidateSha!, commit.stdout, "refresh");
+    this.quarantineBeforeAdvance(g, workDir, g.candidateSha!, commitSha, "refresh");
     // Before git is touched, so a crash after the merge is recognised and counted once
     const begun = this.update(g, {
       deliveryPhase: phase,
@@ -755,12 +792,40 @@ class ModeA {
         parentMergedSha: (g.stackParentGroupId && this.group(g.stackParentGroupId)?.mergedSha) || null, createdAt: this.host.now().toISOString(),
       }),
     });
-    const moved = advanceBranch(workDir, g.deliveryBranchName!, commit.stdout, g.candidateSha!);
+    const moved = advanceBranch(workDir, g.deliveryBranchName!, commitSha, g.candidateSha!);
     if (!moved.ok) {
       this.update(begun, { refreshIntentJson: null });
       throw new RunError("merge-refused", `git did not move '${g.deliveryBranchName}': ${moved.detail}. Resume to try again.`);
     }
     return this.finishRefresh(begun);
+  }
+
+  /** Lets agents resolve what git could not merge in `refresh`. Then the group goes on as after any other refresh: it is verified and approved again. */
+  private async resolveRefresh(id: string): Promise<LaneHalt | null> {
+    const { onto, phase, detail } = this.conflicts.get(id)!;
+    const { baseBranch } = this.run;
+    const known = this.group(id)!;
+    const spec = this.spec(id);
+    const stopped = (why: Pick<LaneHalt, "status" | "problemCode" | "reason">): LaneHalt => ({
+      ...why, groupId: id, reason: `${detail} No agent resolved it: ${why.reason.replace(/\.$/, "")}. Merge it into '${known.deliveryBranchName}' yourself, commit, and resume.`,
+    });
+    const resolved = await resolveConflictWithAgents(this.oversight, {
+      groupId: id, initiativeId: known.initiativeId, tag: `refresh-${id}`, oursSha: known.candidateSha!, theirsSha: onto, outputPaths: spec.output_paths ?? [], protectedPaths: this.protectedPaths(),
+      commitMessage: `goal(refresh): bring group ${id} onto ${baseBranch} (${short(onto)}) with resolved conflicts`,
+      objective: `What others brought into '${baseBranch}' meanwhile. The branch it goes into has the work of one group: ${spec.objective}`,
+      useRepair: () => void this.store.upsertGroup({ ...buildFields(this.group(id)!), repairsUsed: known.repairsUsed + 1 }),
+    });
+    if (!resolved.ok) return stopped(resolved);
+    try {
+      const g = this.group(id)!;
+      const refused = this.deltaProblem(g, onto, resolved.treeSha);
+      if (refused) return stopped({ status: "WAITING_FOR_HUMAN", problemCode: "merge-refused", reason: refused });
+      this.takeRefresh(g, onto, phase, resolved); // When it did not get there, it says why with the group
+      return null;
+    } catch (err) {
+      if (!(err instanceof RunError)) throw err;
+      return haltOfError(id, err);
+    }
   }
 
   /** What became of a refresh, by where the branch is now. */
@@ -1046,10 +1111,11 @@ class ModeA {
       if ("waiting" in base) this.notes.set(group.id, { kind: "waiting", status: "WAITING_FOR_HUMAN", problemCode: null, text: base.waiting });
       return !("waiting" in base);
     });
-    if (!broken && ready.length === 0) return false;
+    const conflicted = free.map((g) => g.id).find((id) => this.conflicts.has(id));
+    if (!conflicted && !broken && ready.length === 0) return false;
     const over = this.overBudget();
     if (over) {
-      for (const id of new Set([...(broken ? [broken.groupId] : []), ...ready.map((g) => g.id)])) this.notes.set(id, over);
+      for (const id of new Set([...(conflicted ? [conflicted] : []), ...(broken ? [broken.groupId] : []), ...ready.map((g) => g.id)])) this.notes.set(id, over);
       return false;
     }
     if (!this.lookAtFiles()) return false;
@@ -1057,6 +1123,9 @@ class ModeA {
 
     const halts: LaneHalt[] = [];
     const jobs: Job[] = [];
+    /** Set when something else than building took this round, or stopped it. */
+    const only = conflicted ? await this.resolveRefresh(conflicted) : broken ? await this.observeRepair(broken) : null;
+    if (only) halts.push(only);
     const open = (id: string, work: () => Job) => {
       try {
         jobs.push(work());
@@ -1065,7 +1134,9 @@ class ModeA {
         halts.push(haltOfError(id, err));
       }
     };
-    if (broken) open(broken.groupId, () => this.beginRepair(broken));
+    if (conflicted || only) {
+      // Nothing is built in this round
+    } else if (broken) open(broken.groupId, () => this.beginRepair(broken));
     else {
       // Only the groups that are ready count, so one that waits for a merge does not hold up those behind it
       const others = new Set(this.groups.filter((g) => !ready.includes(g)).map((g) => g.id));
@@ -1073,7 +1144,14 @@ class ModeA {
       for (const group of nextBatch(ready, others, this.host.maxParallelGroups, { allGroups: this.groups, refExistsAtBase })) open(group.id, () => this.begin(group));
     }
     if (jobs.length > 1) this.event(`Building ${jobs.length} groups at the same time: ${named(jobs.map((j) => j.owner))}.`);
-    halts.push(...(await this.buildAll(jobs)));
+    const guidance = this.guidanceFor(jobs);
+    halts.push(...(await this.buildAll(jobs, guidance)));
+    const finished = jobs.filter((job) => job.row.groupId === job.owner && !halts.some((h) => h.groupId === job.owner));
+    const observed = await observeFinished(this.oversight, finished.map(({ owner, spec: group }) => {
+      const { candidateSha, repairsUsed } = this.group(owner)!;
+      return { group, sha: candidateSha!, repairsUsed, maxRepairs: this.maxRepairs() };
+    }));
+    if (observed) halts.push(observed);
     for (const halt of halts) {
       this.stopped.set(halt.groupId, { kind: "blocked", status: halt.status, problemCode: halt.problemCode, text: halt.reason });
       // What a person has to look at is about one group. Without money, a login or a disk no other one gets further either
@@ -1083,14 +1161,48 @@ class ModeA {
     return true;
   }
 
+  /**
+   * Whether the observer lets the repair that is due begin. When it does not, the repair is not counted, and the group waits
+   * for a person like one without repairs. A repair that has begun is not looked at again.
+   */
+  private async observeRepair(g: GoalGroupRecord): Promise<LaneHalt | null> {
+    if (this.group(repairIdOf(g.groupId, g.repairsUsed))) return null;
+    const ordinalOf = (r: GoalGroupRecord) => Number(/_(\d+)__$/.exec(r.groupId)![1]);
+    const repaired = this.repairsOf(g.groupId).filter((r) => r.planRevision === g.planRevision && r.baseSha).sort((a, b) => ordinalOf(a) - ordinalOf(b));
+    const halt = await observeBeforeRepair(this.oversight, {
+      groups: [this.spec(g.groupId)], candidates: [...repaired.map((r) => r.baseSha!), g.candidateSha!], repairsUsed: g.repairsUsed - 1, maxRepairs: this.maxRepairs(), branchName: g.deliveryBranchName!,
+    });
+    if (halt?.status === "WAITING_FOR_HUMAN") {
+      this.store.transaction(() => {
+        this.store.upsertGroup({ ...buildFields(g), repairsUsed: g.repairsUsed - 1 });
+        this.update(g, { deliveryProblemCode: OUTCOME_FAILED, deliveryProblemDetail: halt.reason });
+      });
+    }
+    return halt;
+  }
+
+  /** Looked up for all jobs before the first one starts, so that each of them gets a note for the whole goal. */
+  private guidanceFor(jobs: Job[]): Map<Job, Guidance> {
+    const readerOf = ({ row, owner }: Job) => ({ id: row.groupId, groupIds: [owner] });
+    const isRepair = ({ row, owner }: Job) => row.groupId !== owner;
+    const notes = takeSteeringNotes(this.store, this.run.runId, jobs.filter((job) => !isRepair(job)).map(readerOf));
+    return new Map(jobs.map((job) => {
+      if (!isRepair(job)) return [job, { steeringNotes: notes.get(job.row.groupId) }];
+      const { guidance, consume } = guidanceForRepair(this.oversight, readerOf(job));
+      consume();
+      return [job, guidance];
+    }));
+  }
+
   /** Returns when all have ended, with why some of them did not finish. */
-  private async buildAll(jobs: Job[]): Promise<LaneHalt[]> {
+  private async buildAll(jobs: Job[], guidance: Map<Job, Guidance>): Promise<LaneHalt[]> {
     const abort = new AbortController();
     const bell = budgetBell();
     let active = jobs.length;
     const settled = await Promise.allSettled(jobs.map(async (job) => {
       try {
         const halt = await this.build(job, {
+          ...guidance.get(job),
           maxParallel: jobs.length > 1 ? this.host.maxParallelGroups : undefined, activeLanes: () => active, signal: abort.signal, onWaitForBudget: bell.wait, onSettled: bell.ring,
         });
         if (halt && halt.status !== "WAITING_FOR_HUMAN") abort.abort();
@@ -1108,7 +1220,7 @@ class ModeA {
     return settled.flatMap((s) => (s.status === "fulfilled" && s.value ? [s.value] : []));
   }
 
-  private async build(job: Job, lane: Pick<DirectFixEngineOptions, "maxParallel" | "activeLanes" | "signal" | "onWaitForBudget" | "onSettled">): Promise<LaneHalt | null> {
+  private async build(job: Job, lane: Guidance & Pick<DirectFixEngineOptions, "maxParallel" | "activeLanes" | "signal" | "onWaitForBudget" | "onSettled">): Promise<LaneHalt | null> {
     const { row, spec, owner, workDir, branchName } = job;
     const { opts, store, governor, dependencyGuard } = this.host;
     const { spec: goal, verificationPlan } = this.inputs!;

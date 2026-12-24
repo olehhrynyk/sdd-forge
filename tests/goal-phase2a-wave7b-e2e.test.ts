@@ -480,7 +480,7 @@ describe("Finding 5: an approved checker is in the commit", () => {
 
 describe("Finding 6: switches that lift a protection", () => {
   test("only true, false or no value is read, and an empty value turns nothing on", () => {
-    expect(readGoalSwitches({ "allow-pin-update": true, "ack-baseline-pass": "true", architect: "false" })).toEqual({ "allow-pin-update": true, "ack-baseline-pass": true, architect: false, json: false, "no-proof-cache": false, "allow-same-vendor-review": false });
+    expect(readGoalSwitches({ "allow-pin-update": true, "ack-baseline-pass": "true", architect: "false" })).toEqual({ "allow-pin-update": true, "ack-baseline-pass": true, architect: false, json: false, "no-proof-cache": false, "allow-same-vendor-review": false, "auto-resolve-conflicts": false });
     for (const flag of ["allow-pin-update", "ack-baseline-pass", "architect", "no-proof-cache", "allow-same-vendor-review", "json"]) {
       for (const value of ["", "no", "0", "False", "TRUE", " true"]) {
         expect(findFlagProblems("goal", { [flag]: value })).toEqual([expect.stringContaining(`Invalid --${flag} '${value}'`)]);

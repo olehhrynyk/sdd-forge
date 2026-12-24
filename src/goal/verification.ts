@@ -724,6 +724,7 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
           reasons,
           flaky: testsFlaky,
           ...(serviceLog ? { serviceLog } : {}),
+          ...(serviceError ? { serviceFailed: true } : {}),
         },
         verifiedAt: now().toISOString(),
       };

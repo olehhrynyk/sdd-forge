@@ -16,7 +16,7 @@ import { createGoalMeteredDriver, goalStepId, readonlyCallDigest } from "../mete
 import { truthMapPointers } from "../truth-map.ts";
 import { BranchHead, commitCheckpoint, WITHOUT_HOOKS } from "../branch-head.ts";
 import type { GoalGroupSpec, GoalOutcomeIntent, GoalRunRecord } from "../types.ts";
-import { freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult, laneOptionsOf } from "./factory.ts";
+import { freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult, guidanceText, laneOptionsOf } from "./factory.ts";
 
 function git(cwd: string, ...args: string[]): string {
   const result = runCommand(["git", ...args], { cwd });
@@ -128,7 +128,12 @@ export function groupOversizeApproval(run: GoalRunRecord, groupHash: string, hea
   };
 }
 
-function roleOptions(opts: DirectFixEngineOptions, project: ReturnType<typeof loadProject>) {
+/** The tools, models and efforts of `roles`, from the command line, goal.yaml and the project. */
+export function roleOptions(
+  opts: Pick<DirectFixEngineOptions, "driverId" | "spec" | "roleDrivers" | "roleDriverInstances" | "preset" | "model" | "effort">,
+  project: ReturnType<typeof loadProject>,
+  wanted: string[] = ["implementer", "code_reviewer"],
+) {
   const driverId = opts.driverId ?? project.config.factory?.driver ?? "mock";
   const roleDrivers: Record<string, FactoryDriverId> = {};
   const roles = Object.entries(opts.spec.role_models ?? {});
@@ -137,7 +142,7 @@ function roleOptions(opts: DirectFixEngineOptions, project: ReturnType<typeof lo
   const roleDriverInstances = { ...opts.roleDriverInstances };
   if (roleDriverInstances.stage_reviewer) roleDriverInstances.code_reviewer ??= roleDriverInstances.stage_reviewer;
   if (roleDrivers.stage_reviewer) roleDrivers.code_reviewer ??= roleDrivers.stage_reviewer;
-  for (const role of ["implementer", "code_reviewer"]) {
+  for (const role of wanted) {
     roleDrivers[role] = roleDriverInstances[role]?.id ?? resolveRoleDriver(project, role, driverId, roleDrivers);
   }
   const flag = (key: "model" | "effort", cli?: RoleFlag): RoleFlag => ({
@@ -264,11 +269,12 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
   let approvedEdit = approved && Boolean(project.context.initiative.needs_person);
   /** The tree of the edit that waited when this run began, or that this run has saved last. */
   let pendingTreeSha: string | undefined;
+  const guidance = guidanceText(opts);
   const managed: CoordinatorManagedOptions = {
     goalRunId: runId,
     goalContext: {
       label: `Goal ${spec.id} / ${group.title}`,
-      content: [spec.goal, group.objective, JSON.stringify(groupOutcomes, null, 2), ...(spec.inputs ?? [])].join("\n"),
+      content: [spec.goal, group.objective, JSON.stringify(groupOutcomes, null, 2), ...(spec.inputs ?? []), ...(guidance ? ["", guidance] : [])].join("\n"),
     },
     contextPointers,
     approvedOutputPaths: approvedOutputPaths?.slice(),

@@ -16,7 +16,7 @@ export interface EvaluateGroupTrajectoryOptions {
   /** Outcomes that failed and work that a review sent back, the oldest first. */
   failureHistory: string[];
   /** Has to count what it spends (`createGoalMeteredDriver`). Without one no agent is asked. */
-  driver?: WorkerDriver;
+  driver?: Pick<WorkerDriver, "dispatch">;
   /** The tool's own model and effort when left out. */
   model?: string;
   modelChosen?: boolean;
