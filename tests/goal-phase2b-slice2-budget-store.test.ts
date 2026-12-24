@@ -96,7 +96,7 @@ const group = (over: Partial<GoalGroupRecord> = {}): Omit<GoalGroupRecord, "upda
 describe("Version 6 of the goal's database", () => {
   /** What each version added, so that a new file can be taken back to an old one. */
   const ADDED: Array<{ version: number; columns: Record<string, string[]>; tables: string[] }> = [
-    { version: 6, columns: { goal_groups: ["worktree_dir", "branch_name", "integrated_sha", "integration_intent_json"], goal_runs: ["max_parallel_groups", "pending_combination_json"] }, tables: [] },
+    { version: 6, columns: { goal_groups: ["worktree_dir", "branch_name", "integrated_sha", "integration_intent_json"], goal_runs: ["max_parallel_groups", "pending_combination_json"], settled_findings: ["integrated_sha"] }, tables: [] },
     { version: 5, columns: { plan_approvals: ["binding_json"] }, tables: [] },
     { version: 4, columns: { goal_runs: ["superseded_pr_ids_json"], goal_groups: ["artifact_digests_json"] }, tables: ["provisional_findings"] },
     {
@@ -402,7 +402,7 @@ describe("Two lanes share a budget", () => {
     const next = Promise.withResolvers<void>();
     const first = metered("a", tool("a"), { onSettled: () => (settled++, next.resolve()) }).dispatch(brief());
     await until("the first runs", () => started.length === 1);
-    expect(started[0].capUsd).toBe(9);
+    expect(started[0].capUsd).toBe(8.1); // Of the $9 that are set aside for it
     const second = metered("b", tool("b"), { onWaitForBudget: () => (waited++, next.promise) }).dispatch(brief());
     await until("the second waits", () => waited === 1);
     expect(governorRows("SELECT group_id FROM heavy_leases")).toEqual([{ group_id: "a" }]);

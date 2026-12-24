@@ -246,7 +246,7 @@ describe("#11: shares, cents and headroom", () => {
   });
 
   test("a share that is too small only after its headroom gives way to all that is left", () => {
-    expect(reserve("a", { minUsd: 4.8, capShare: 0.9 })).toMatchObject({ kind: "granted", usd: 9, capUsd: 9 });
+    expect(reserve("a", { minUsd: 4.8, capShare: 0.9 })).toMatchObject({ kind: "granted", usd: 9, capUsd: 8.1 });
     expect(reserve("b", { minUsd: 0.5, capShare: 0.9 })).toMatchObject({ kind: "granted", usd: 1, capUsd: 0.9 });
   });
 
