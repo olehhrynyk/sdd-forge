@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { resolveGlobalStateDir } from "./concurrency.ts";
 import { RunError } from "./problems.ts";
 import { runCommand } from "../run-command.ts";
@@ -82,7 +83,7 @@ const ADDED_LEASE_COLUMNS = {
   parent_lease_id: "TEXT", run_id: "TEXT", group_id: "TEXT", worker_pid: "INTEGER", worker_start_time: "TEXT", relinquished_at: "TEXT",
 };
 
-/** A row with a `parent_lease_id` takes no slot: it names one more worker that keeps the slot of its parent taken. */
+/** A row with a `parent_lease_id` takes no slot. Its owner or worker keeps the parent's slot taken. */
 interface LeaseRow {
   slot_name: string;
   lease_id: string;
@@ -547,11 +548,30 @@ export class ResourceGovernor {
   private inheritLease(db: Database, opts: HeavySlotRequest): ResourceLeaseHandle | null {
     const leaseId = process.env[INHERITED_LEASE_ENV];
     if (!leaseId) return null;
-    const family = this.readLeases(db).filter((row) => row.lease_id === leaseId || row.parent_lease_id === leaseId);
-    const parent = family.find((row) => row.lease_id === leaseId && row.parent_lease_id === null);
-    if (!parent || !this.heldLeaseIds(family).has(leaseId)) return null;
-
     const nestedId = `nested-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+    const ownStart = getProcessStartTime(process.pid);
+    // Probe processes outside the write lock. Recheck the family under the lock, ignoring heartbeats.
+    const family = db.query<LeaseRow, [string, string]>(`
+      SELECT slot_name, lease_id, host, pid, process_start_time, acquired_at, parent_lease_id, worker_pid, worker_start_time, relinquished_at
+      FROM heavy_leases WHERE lease_id = ? OR parent_lease_id = ? ORDER BY slot_name
+    `);
+    let parent: LeaseRow | undefined;
+    for (;;) {
+      const seen = family.all(leaseId, leaseId);
+      parent = seen.find((row) => row.lease_id === leaseId && row.parent_lease_id === null);
+      if (!parent || !this.heldLeaseIds(seen).has(leaseId)) return null;
+      const registered = inTransaction(db, () => {
+        if (!isDeepStrictEqual(seen, family.all(leaseId, leaseId))) return false;
+        const nowIso = this.nowFn().toISOString();
+        db.query(`
+          INSERT INTO heavy_leases (slot_name, lease_id, owner, host, pid, process_start_time, acquired_at, heartbeat_at, parent_lease_id, run_id, group_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(nestedId, nestedId, opts.owner, os.hostname(), process.pid, ownStart, nowIso, nowIso, leaseId, opts.runId ?? null, opts.groupId ?? null);
+        return true;
+      });
+      if (registered) break;
+    }
+
     let released = false;
     return {
       leaseId,
@@ -561,19 +581,12 @@ export class ResourceGovernor {
       inherited: true,
       attachWorker: (workerPid) => {
         if (released) return;
-        const workerStart = getProcessStartTime(workerPid);
-        const ownStart = getProcessStartTime(process.pid);
-        const nowIso = this.nowFn().toISOString();
-        inTransaction(db, () => {
-          const free = db.query("UPDATE heavy_leases SET worker_pid = ?, worker_start_time = ? WHERE lease_id = ? AND worker_pid IS NULL");
-          if (free.run(workerPid, workerStart, leaseId).changes > 0) return;
-          // The parent names the worker that this program runs in, and that one has to keep the slot taken as well
-          db.query(`
-            INSERT INTO heavy_leases (slot_name, lease_id, owner, host, pid, process_start_time, acquired_at, heartbeat_at, parent_lease_id, run_id, group_id, worker_pid, worker_start_time)
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?, lease_id, ?, ?, ?, ? FROM heavy_leases WHERE lease_id = ?
-            ON CONFLICT(slot_name) DO UPDATE SET worker_pid = excluded.worker_pid, worker_start_time = excluded.worker_start_time
-          `).run(nestedId, nestedId, opts.owner, os.hostname(), process.pid, ownStart, nowIso, nowIso, opts.runId ?? null, opts.groupId ?? null, workerPid, workerStart, leaseId);
-        });
+        const result = db.query(`
+          UPDATE heavy_leases SET worker_pid = ?, worker_start_time = ?
+          WHERE lease_id = ? AND parent_lease_id = ? AND relinquished_at IS NULL
+            AND EXISTS (SELECT 1 FROM heavy_leases WHERE lease_id = ? AND parent_lease_id IS NULL)
+        `).run(workerPid, getProcessStartTime(workerPid), nestedId, leaseId, leaseId);
+        if (result.changes === 0) throw new RunError("environment", "Cannot attach worker because the inherited heavy lease or its root is missing.");
       },
       release: () => {
         if (released) return;

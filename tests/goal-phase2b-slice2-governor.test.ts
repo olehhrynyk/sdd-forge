@@ -464,7 +464,7 @@ describe("A run inside another run", () => {
     const nested = await nest(stateDir, parent);
     expect(nested).toMatchObject({ leaseId: parent.leaseId, slotName: "heavy-slot-0", inherited: true, acquiredAt: parent.acquiredAt });
     expect(parent.inherited).toBe(false);
-    expect(slots(stateDir)).toEqual(["heavy-slot-0"]);
+    expect(slots(stateDir)).toEqual(["heavy-slot-0", expect.stringMatching(/^nested-/)]);
     nested.release();
     nested.release();
     expect(rows(stateDir, "SELECT lease_id FROM heavy_leases")).toEqual([{ lease_id: parent.leaseId }]);
@@ -484,12 +484,19 @@ describe("A run inside another run", () => {
     parent.release();
   }, 30_000);
 
-  test("names its worker on the lease, and next to the worker of the parent when that has one", async () => {
+  test("names its worker on its own row even before the parent attaches a worker", async () => {
     const stateDir = newStateDir();
     const parent = await governor(stateDir).acquireHeavySlot({ targetDir: stateDir, owner: "parent" });
     const early = await nest(stateDir, parent);
-    early.attachWorker!(process.pid);
-    expect(rows(stateDir, "SELECT worker_pid, worker_start_time FROM heavy_leases")).toEqual([{ worker_pid: process.pid, worker_start_time: getProcessStartTime(process.pid) }]);
+    const proc = Bun.spawn(["sleep", "60"], { detached: true, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    pids.push(proc.pid);
+    early.attachWorker!(proc.pid);
+    expect(rows(stateDir, "SELECT worker_pid, worker_start_time FROM heavy_leases ORDER BY slot_name")).toEqual([
+      { worker_pid: null, worker_start_time: null },
+      { worker_pid: proc.pid, worker_start_time: getProcessStartTime(proc.pid) },
+    ]);
+    proc.kill();
+    await proc.exited;
     early.release();
 
     const [worker, inner] = [1, 2].map(() => Bun.spawn(["sleep", "60"], { detached: true, stdin: "ignore", stdout: "ignore", stderr: "ignore" }));
