@@ -521,16 +521,16 @@ export function openGroupPr(
   return { id: prId, url: prUrl, headSha };
 }
 
-/** Sends a PR to another branch. Doing it again does no harm. */
-export function retargetGroupPr(workDir: string, opts: GroupPrOptions & { prId: string; newTargetBranch: string; markReady?: boolean }): void {
+/** Sends a PR to another branch, or without `newTargetBranch` only marks it as ready. Doing it again does no harm. */
+export function retargetGroupPr(workDir: string, opts: GroupPrOptions & { prId: string; newTargetBranch?: string; markReady?: boolean }): void {
   const { provider, prId, newTargetBranch, markReady } = opts;
   assertPrId(prId);
   assertGroupRemote(workDir, opts);
   const repo = repositoryArgs(provider, opts.repository);
   if (provider === "github") {
-    checked(workDir, ["gh", "pr", "edit", prId, "--base", newTargetBranch, ...repo], opts.runCmd);
+    if (newTargetBranch) checked(workDir, ["gh", "pr", "edit", prId, "--base", newTargetBranch, ...repo], opts.runCmd);
     if (markReady) checked(workDir, ["gh", "pr", "ready", prId, ...repo], opts.runCmd);
-  } else {
-    checked(workDir, ["glab", "mr", "update", prId, "--target-branch", newTargetBranch, ...(markReady ? ["--ready"] : []), ...repo, "--yes"], opts.runCmd);
+  } else if (newTargetBranch || markReady) {
+    checked(workDir, ["glab", "mr", "update", prId, ...(newTargetBranch ? ["--target-branch", newTargetBranch] : []), ...(markReady ? ["--ready"] : []), ...repo, "--yes"], opts.runCmd);
   }
 }

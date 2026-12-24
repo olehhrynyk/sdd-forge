@@ -95,7 +95,7 @@ import {
   runGoal,
 } from "./goal/coordinator.ts";
 import { PLAN_GATE_ID } from "./goal/architect.ts";
-import { estimateGroups, formatDraftedPlan } from "./goal/plan-report.ts";
+import { describeGroupDelivery, estimateGroups, formatDraftedPlan } from "./goal/plan-report.ts";
 import { GoalStore } from "./goal/store.ts";
 import { initGoalScaffold, loadGoalSpecOnly, pinCheckerBlobs, saveVerificationPlan } from "./goal/spec.ts";
 import type { StructuredReporterKind } from "./goal/types.ts";
@@ -269,11 +269,11 @@ Usage:
   bun src/cli.ts estimate [--model <m>] [--effort <e>] [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--json] [--root <dir>]
   bun src/cli.ts cost [--days <n>] [--no-sessions] [--json] | steps --sizes <small=3,large=1> [--model <m>] | now [--root <dir>]
   bun src/cli.ts goal init --id <id> [--title "<t>"] [--goal "<g>"] [--base <branch>] [--max-cost <usd>]
-  bun src/cli.ts goal plan --id <id> --architect [--delivery <local|mode_b_pr>] [--provider <github|gitlab>] [--remote <name>] [--driver <id>] [--max-cost <usd>] [--json]
+  bun src/cli.ts goal plan --id <id> --architect [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--driver <id>] [--max-cost <usd>] [--json]
   bun src/cli.ts goal plan --id <id> --command "<argv>" [--pin <files>] [--test-ids <ids>] [--reporter-kind <kind>] [--reporter-out <file>]
   bun src/cli.ts goal approve --id <id> [--gate <gate_plan|gate_oss_adoption|gate_group_oversize|gate_6_promote|gate_open_pr|outcome:<id>>] [--actor <name>] [--group <id>] [--allow-manifests <files>] [--allow-lockfile-hash <path>=<sha256>,...] [--ack-baseline-pass] [--allow-pin-update] [--note "<why>"]
-  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr>] [--provider <github|gitlab>] [--remote <name>] [--no-proof-cache] [--json]
-  bun src/cli.ts goal reopen <id> [--provider <github|gitlab>] [--remote <name>]
+  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--no-proof-cache] [--json]
+  bun src/cli.ts goal reopen <id> [--group <id>] [--provider <github|gitlab>] [--remote <name>]
   bun src/cli.ts goal status --id <id> [--json]
   bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
   bun src/cli.ts status [--initiative <id>] [--dag [path]] [--root <dir>]
@@ -1016,6 +1016,10 @@ async function main() {
       console.log(`  spend: $${st.run.spentUsd.toFixed(2)}${st.run.limitUsd !== null ? ` / $${st.run.limitUsd.toFixed(2)}` : ""} | repairs: ${st.run.repairsUsed}${st.maxParallelGroups > 1 ? ` | groups at once: up to ${st.maxParallelGroups}` : ""}`);
       if (st.run.problemDetail) console.log(`  note: ${st.run.problemDetail}`);
       for (const g of st.groups) {
+        if (st.run.deliveryMode === "mode_a_prs") {
+          for (const line of describeGroupDelivery(g)) console.log(line);
+          continue;
+        }
         console.log(`  group ${g.groupId} [${g.engine}]: ${g.status}${g.headSha ? ` @ ${g.headSha.slice(0, 8)}` : ""}${g.branchName ? ` on ${g.branchName}, not merged into the goal yet` : ""}`);
       }
       for (const p of st.proofs) {
@@ -1061,17 +1065,17 @@ async function main() {
         goalId,
         gateId,
         actor,
-        groupId: typeof flags.group === "string" ? flags.group.trim() : undefined,
+        groupId: chosen.groupId,
         notes: typeof flags.note === "string" ? flags.note : undefined,
         deliveryProvider: chosen.deliveryProvider,
         remote,
       });
-      console.log(`Recorded SQLite approval #${rec.id} for '${goalId}' gate=${rec.gateId} candidate=${rec.candidateSha.slice(0, 12)} by ${rec.actor}.`);
+      console.log(`Recorded SQLite approval #${rec.id} for '${goalId}' gate=${rec.gateId}${rec.groupId ? ` group=${rec.groupId}` : ""} candidate=${rec.candidateSha.slice(0, 12)} by ${rec.actor}.`);
       return;
     }
 
     if (subcommand === "reopen") {
-      const run = reopenGoalDelivery({ rootDir, goalId, deliveryProvider: chosen.deliveryProvider, remote });
+      const run = reopenGoalDelivery({ rootDir, goalId, groupId: chosen.groupId, deliveryProvider: chosen.deliveryProvider, remote });
       console.log(on.json ? JSON.stringify(run, null, 2) : `Goal '${goalId}' -> ${run.status}. ${run.problemDetail ?? ""}`.trim());
       return;
     }
@@ -1099,7 +1103,9 @@ async function main() {
       console.log(`Goal '${goalId}' -> ${res.run.status} (candidate=${res.run.candidateSha?.slice(0, 12) ?? "-"}, spend=$${res.run.spentUsd.toFixed(2)})`);
       if (res.run.problemDetail) console.log(`Detail: ${res.run.problemDetail}`);
     }
-    if (!["VERIFIED", "HANDED_OFF", "PR_OPEN", "DELIVERED"].includes(res.run.status)) process.exit(1);
+    // A goal with a PR for each group has no status for "waits for an approval": there is no problem then
+    const waitsForApproval = res.run.deliveryMode === "mode_a_prs" && res.run.status === "WAITING_FOR_HUMAN" && !res.run.problemCode;
+    if (!waitsForApproval && !["VERIFIED", "HANDED_OFF", "PR_OPEN", "DELIVERED"].includes(res.run.status)) process.exit(1);
     return;
   }
 

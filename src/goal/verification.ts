@@ -43,6 +43,10 @@ export interface VerifyCandidateOptions {
   candidateSha: string;
   /** Only sign-offs given in this run count. */
   runId: string;
+  /** Verifies only these outcomes. The proofs still belong to the whole verification plan. Left out: all of them. */
+  outcomeIds?: string[];
+  /** Only sign-offs of this group count, and without it only those of the whole goal. */
+  groupId?: string | null;
   /** Optional Phase 2A strict approval binding & post-merge human_signoff carryover. */
   executionPlanSha?: string | null;
   verifiedBaseSha?: string | null;
@@ -412,6 +416,12 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
   const treeSha = resolveTreeSha(opts.rootDir, opts.candidateSha);
   const intentById = new Map<string, GoalOutcomeIntent>(opts.spec.expected_outcomes.map((o) => [o.id, o]));
 
+  const { outcomeIds } = opts;
+  const unbound = outcomeIds?.filter((id) => !opts.plan.bindings.some((b) => b.outcome_id === id)) ?? [];
+  if (outcomeIds?.length === 0) throw new RunError("settings", "Nothing was verified: no outcome was named.");
+  if (unbound.length > 0) throw new RunError("settings", `Nothing was verified: verification_plan.yaml does not say how to prove ${unbound.join(", ")}.`);
+  const bindings = outcomeIds ? opts.plan.bindings.filter((b) => outcomeIds.includes(b.outcome_id)) : opts.plan.bindings;
+
   const proofs: OutcomeProofRecord[] = [];
   const failedOutcomes: string[] = [];
   const inconclusiveOutcomes: string[] = [];
@@ -425,7 +435,7 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
     allowlistedEnvDigest: string;
   }> = [];
 
-  for (const binding of opts.plan.bindings) {
+  for (const binding of bindings) {
     const intent = intentById.get(binding.outcome_id);
     if (!intent) {
       throw new RunError("settings", `Verification binding '${binding.outcome_id}' not found in goal.yaml.`);
@@ -446,6 +456,7 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
         goalId: opts.spec.id,
         runId: opts.runId,
         gateId: `outcome:${binding.outcome_id}`,
+        groupId: opts.groupId ?? null,
         planRevision: opts.planRevision,
         specSha: opts.specSha,
         verificationPlanSha: opts.verificationPlanSha,

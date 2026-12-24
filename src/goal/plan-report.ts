@@ -3,7 +3,7 @@ import type { ModelRunOptions, RoleFlag } from "../models.ts";
 import { type CostEstimate, estimateRemainingCost } from "../spend/estimate.ts";
 import type { FactoryDriverId, LoadedProject } from "../types.ts";
 import type { ArchitectDrafts } from "./architect.ts";
-import type { GoalGroupSpec, GoalSpec } from "./types.ts";
+import type { GoalGroupRecord, GoalGroupSpec, GoalSpec } from "./types.ts";
 
 /** What a person has to see before they approve `gate_plan`: from then on these commands run on their machine, and this is what it may cost. */
 
@@ -77,6 +77,7 @@ export function formatDraftedPlan(goalId: string, drafts: Pick<ArchitectDrafts, 
         ...(g.depends_on?.length ? [`    after: ${g.depends_on.map((d) => `${d.from} (${d.reason}: ${visible(d.ref)})`).join(", ")}`] : []),
       ];
     }),
+    ...(executionPlan.whole_goal_outcome_ids?.length ? [`  whole goal: ${executionPlan.whole_goal_outcome_ids.map(visible).join(", ")} (verified after all groups are in)`] : []),
     ...(executionPlan.groups.length > 1 ? [`  all groups: plan for ${usd(total)}`] : []),
     "",
     "Checks. Approving the plan runs these commands on this machine:",
@@ -89,4 +90,21 @@ export function formatDraftedPlan(goalId: string, drafts: Pick<ArchitectDrafts, 
     proposals.length > 0 ? "Proposed dependencies. They need an approval of their own (gate_oss_adoption):" : "Proposed dependencies: none",
     ...proposals.map((p) => `  ${visible(`${p.package}@${p.version}`)} [${p.ecosystem}, ${visible(p.license)}]: ${visible(p.rationale)}`),
   ].join("\n");
+}
+
+/** For `sdd goal status` of a goal with a pull request for each group: how far the group is, and where. */
+export function describeGroupDelivery(g: GoalGroupRecord): string[] {
+  const at = (sha: string | null | undefined) => (sha ? sha.slice(0, 8) : "-");
+  const facts = [
+    ...(g.candidateSha ? [`candidate ${at(g.candidateSha)}, ${g.deliveryPhase === "verifying" ? "not verified yet, on base" : "verified on base"} ${at(g.verifiedBaseSha)}`] : []),
+    ...(g.deliveryBranchName ? [`branch ${g.deliveryBranchName}`] : []),
+    ...(g.prId ? [`PR #${g.prId} to '${g.prBaseBranch}' ${g.prUrl ?? ""}`.trim()] : []),
+    ...(g.stackParentGroupId ? [`stacked on group ${g.stackParentGroupId}`] : []),
+    ...(g.mergedSha ? [`merged as ${at(g.mergedSha)}`] : []),
+  ];
+  return [
+    `  group ${g.groupId} [${g.engine}]: ${g.status}, delivery=${g.deliveryPhase ?? "none"}`,
+    ...facts.map((fact) => `    ${fact}`),
+    ...(g.deliveryProblemCode ? [`    problem ${g.deliveryProblemCode}: ${g.deliveryProblemDetail ?? ""}`] : []),
+  ];
 }

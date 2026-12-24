@@ -69,6 +69,7 @@ import {
   tipOf,
   withDetachedCheckout,
 } from "./lanes.ts";
+import { approveModeAGate, GROUP_PR_GATE_ID, type ModeAInputs, provenGroupOutcomes, reopenModeAGroup, runModeAGoal } from "./mode-a.ts";
 import { artifactEdgeKey, computeGroupHash, type EffectiveOutcomes, loadExecutionPlan, nextBatch, topologicalSortGroups } from "./plan.ts";
 import { canonicalJson, loadGoalBundle, loadGoalSpecOnly, MAX_PARALLEL_GROUPS, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, resolveGoalDir, sha256Text } from "./spec.ts";
 import {
@@ -104,7 +105,7 @@ import type {
 import { verifyCandidateOutcomes } from "./verification.ts";
 
 export const OSS_GATE_ID = "gate_oss_adoption";
-export const OPEN_PR_GATE_ID = "gate_open_pr";
+export const OPEN_PR_GATE_ID = GROUP_PR_GATE_ID;
 
 export interface RunGoalOptions {
   rootDir: string;
@@ -519,6 +520,7 @@ const describeDestination = (d: DeliveryDestination): string => `branch '${d.tar
 function refuseOtherDestination(run: GoalRunRecord | null, choice: DestinationChoice & { deliveryMode?: GoalDeliveryMode }): void {
   if (!run) return;
   const refuse = (flag: string, asked: string, saved: string): never => {
+    if (run.deliveryMode === "mode_a_prs") throw new RunError("settings", `${flag} '${asked}' conflicts with '${saved}', where the PRs of goal '${run.goalId}' go. All its groups go to the same place, so that cannot change any more.`);
     throw new RunError("settings", `${flag} '${asked}' conflicts with '${saved}', where goal '${run.goalId}' delivers. To choose another destination: sdd goal reopen ${run.goalId} ${flag} ${asked}`);
   };
   if (choice.deliveryProvider && run.prProvider && choice.deliveryProvider !== run.prProvider) refuse("--provider", choice.deliveryProvider, run.prProvider);
@@ -528,6 +530,8 @@ function refuseOtherDestination(run: GoalRunRecord | null, choice: DestinationCh
   }
 }
 
+/** Groups have pull requests of their own. Such a goal never takes the way of one pull request (`continueDelivery`). */
+const isModeA = (run: GoalRunRecord): boolean => run.deliveryMode === "mode_a_prs";
 const isDelivering = (run: GoalRunRecord): boolean => (run.deliveryPhase ?? "none") !== "none";
 
 /** What was saved for the run wins; then what was asked for; then the project's settings. */
@@ -621,7 +625,7 @@ export async function planGoalWithArchitect(opts: PlanGoalWithArchitectOptions):
       rootDir,
       existing?.baseBranch ?? base.spec.base_branch ?? project.config.factory?.vcs?.base_branch,
     );
-    const destination = deliveryMode === "mode_b_pr" ? resolveDestination(rootDir, existing, baseBranch, project.config.factory?.vcs?.provider, opts) : null;
+    const destination = deliveryMode !== "local_handoff" ? resolveDestination(rootDir, existing, baseBranch, project.config.factory?.vcs?.provider, opts) : null;
     const resolvedBase = resolveBaseForDelivery(rootDir, baseBranch, deliveryMode, {
       remote: destination?.remote,
       fetchRemote: opts.fetchRemote,
@@ -798,6 +802,7 @@ function resultOf(
 
 /** After the merge the proofs are about the merged tree, which is another one when the merge changed something. */
 function provenOutcomes(store: GoalStore, run: GoalRunRecord): OutcomeProofRecord[] {
+  if (isModeA(run) && !run.postMergeTreeSha) return provenGroupOutcomes(store, run);
   const treeSha = run.postMergeTreeSha ?? run.candidateTreeSha;
   return treeSha && run.verificationPlanSha ? store.listProofsForTree(treeSha, run.verificationPlanSha) : [];
 }
@@ -973,6 +978,7 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
     refuseOtherDestination(existing, opts);
     // A goal that is being delivered never gets to plan changes, quarantine, budget or an engine
     if (existing?.deliveryPhase === "delivered") return resultOf(store, existing, provenOutcomes(store, existing));
+    if (existing && isDelivering(existing) && isModeA(existing)) return await continueModeA(session, existing);
     if (existing && isDelivering(existing)) return await continueDelivery(session, existing);
     return await buildAndVerify(session, existing);
   } finally {
@@ -1245,6 +1251,49 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
   return verifyMerge(obs.mergeCommitSha);
 }
 
+// --- A pull request for each group (`mode-a.ts`) ----------------------------------------------------------------------
+
+/** The goal's files as they are now, when they are those that the run has. Otherwise why not. */
+function modeAInputs(rootDir: string, run: GoalRunRecord): { inputs: ModeAInputs; changed: null } | { inputs: null; changed: string } {
+  const changed = (what: string) => ({ inputs: null, changed: `goal.yaml, verification_plan.yaml or plan.yaml of goal '${run.goalId}' ${what}.` });
+  try {
+    const bundle = loadReadyBundle(rootDir, run.goalId, "verification_plan.yaml is missing");
+    const loaded = loadExecutionPlan(rootDir, bundle.spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha);
+    if (!loaded) return changed("changed: plan.yaml is gone");
+    if (bundle.specSha !== run.specSha || bundle.verificationPlanSha !== run.verificationPlanSha || loaded.executionPlanSha !== run.executionPlanSha) return changed("changed");
+    const { spec, specSha, verificationPlan, verificationPlanSha } = bundle;
+    return { inputs: { spec, specSha, verificationPlan, verificationPlanSha, plan: loaded.plan, executionPlanSha: loaded.executionPlanSha }, changed: null };
+  } catch (err) {
+    return changed(`changed, and cannot be read: ${messageOf(err).replace(/\.$/, "")}`);
+  }
+}
+
+/** Hands the goal over to `mode-a.ts`. `gate_plan` is approved, and interrupted paid calls are accounted for. */
+function runWithGroupPrs(s: GoalSession, run: GoalRunRecord, abandonedPaidEffects: number): Promise<GoalCoordinatorResult> {
+  const { opts, rootDir, store, governor, now } = s;
+  const { inputs } = modeAInputs(rootDir, run);
+  const { goalId, runId, planRevision, specSha, verificationPlanSha, executionPlanSha } = run;
+  const ossApproval = store.hasCurrentPlanApproval({ goalId, runId, gateId: OSS_GATE_ID, planRevision, specSha, verificationPlanSha, executionPlanSha: executionPlanSha ?? "" });
+  return runModeAGoal({
+    opts, rootDir, goalId, store, governor, now, inputs, abandonedPaidEffects, seedInitiative,
+    changedFiles: () => modeAInputs(rootDir, run).changed,
+    dependencyGuard: dependencyGuardFor(inputs?.plan.oss_proposals ?? [], ossApproval),
+    maxParallelGroups: inputs ? parallelGroupsOf(run, inputs.spec) : 1,
+    settleCombination: (current, commitSha) => settleCombination(s, current, commitSha),
+    artifactDigestAt: computeArtifactDigestAtCommit,
+    refExistsAt: refExistsInCommit,
+    resultOf: (current, proofs, recovery) => resultOf(store, current, proofs, recovery),
+  });
+}
+
+/** Once a group was published the plan is frozen. So there is no plan gate any more, and a plan that is changed all the same stops everything but looking at pull requests. */
+async function continueModeA(s: GoalSession, existing: GoalRunRecord): Promise<GoalCoordinatorResult> {
+  const { opts, store, rootDir } = s;
+  const { inputs } = modeAInputs(rootDir, existing);
+  const run = store.upsertRun({ ...existing, ...budgetOf(existing, inputs?.spec.policy?.max_cost_usd, opts.maxCostUsd), ...askedParallelGroups(opts.maxParallelGroups) });
+  return runWithGroupPrs(s, run, store.reconcileInterruptedPaidEffects(run.runId).length);
+}
+
 /** Everything before delivery: plan gate, groups, repairs, verification and the handoff itself. */
 async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Promise<GoalCoordinatorResult> {
   const { opts, now, rootDir, project, governor, store } = s;
@@ -1292,12 +1341,15 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   }
   const effectiveDeliveryMode: GoalDeliveryMode =
     loadedPlan?.plan.delivery_mode ?? opts.deliveryMode ?? existing?.deliveryMode ?? "local_handoff";
+  if (effectiveDeliveryMode === "mode_a_prs" && !loadedPlan) {
+    throw new RunError("settings", `Delivery mode 'mode_a_prs' opens a PR for each group, and goal '${goalId}' has no plan.yaml with groups. Plan it first: sdd goal plan --id ${goalId} --architect --delivery mode_a_prs.`);
+  }
   const baseBranchName = resolveDefaultBaseBranch(
     rootDir,
     existing?.baseBranch ?? bundle.spec.base_branch ?? project.config.factory?.vcs?.base_branch,
   );
   const { destination, noDestination } = ((): { destination: DeliveryDestination | null; noDestination?: unknown } => {
-    if (effectiveDeliveryMode !== "mode_b_pr") return { destination: null };
+    if (effectiveDeliveryMode === "local_handoff") return { destination: null };
     try {
       return { destination: resolveDestination(rootDir, existing, baseBranchName, project.config.factory?.vcs?.provider, opts) };
     } catch (err) {
@@ -1418,6 +1470,11 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       `Execution plan (${loadedPlan.executionPlanSha.slice(0, 12)}) requires human approval before execution. Run 'sdd goal approve --id ${goalId} --gate gate_plan --actor <name>'.`,
       recovery.abandonedPaidEffects,
     );
+  }
+
+  if (effectiveDeliveryMode === "mode_a_prs") {
+    if (noDestination) throw noDestination;
+    return runWithGroupPrs(s, run, recovery.abandonedPaidEffects);
   }
 
   let lastProofs: OutcomeProofRecord[] = [];
@@ -2623,6 +2680,14 @@ export function approveGoalGate(opts: {
       });
     }
 
+    if (loadedPlan && isModeA(run)) {
+      refuseOtherDestination(run, opts);
+      return approveModeAGate({ rootDir, store, run, plan: loadedPlan.plan, gateId: opts.gateId, actor: opts.actor, groupId: opts.groupId, notes: opts.notes, deliveryRunCmd: opts.deliveryRunCmd });
+    }
+    if (opts.groupId) {
+      throw new RunError("settings", `--group does not go with '${opts.gateId}' here: goal '${opts.goalId}' is delivered as a whole (${run.deliveryMode}). Leave it out.`);
+    }
+
     // Post-merge human_signoff outcome approval bound to persisted mergedSha!
     if (opts.gateId.startsWith("outcome:") && run.deliveryPhase === "post_merge_verifying" && run.mergedSha) {
       return store.recordApproval({
@@ -2701,11 +2766,13 @@ export function approveGoalGate(opts: {
  * The way out when a pull request cannot be delivered any more: closed, on another commit, or on another branch. The goal
  * goes back to before its delivery and keeps its verified candidate, so the next run checks it at no cost and publishes it
  * again. `deliveryProvider` and `remote` choose another destination, which needs a new `gate_open_pr`. Without an answer of
- * the provider nothing changes: a squash merge shows nowhere else, and the goal would be delivered twice.
+ * the provider nothing changes: a squash merge shows nowhere else, and the goal would be delivered twice. With a pull request
+ * for each group it is about the one that `groupId` names, and never about the others.
  */
 export function reopenGoalDelivery(opts: {
   rootDir: string;
   goalId: string;
+  groupId?: string;
   deliveryProvider?: "github" | "gitlab";
   remote?: string;
   fetchRemote?: boolean;
@@ -2720,6 +2787,11 @@ export function reopenGoalDelivery(opts: {
     const { spec } = loadGoalSpecOnly(rootDir, opts.goalId);
     const run = store.getRun(spec.id);
     if (!run) throw new RunError("settings", `Goal '${spec.id}' has not been run yet, so there is no delivery to reopen.`);
+    if (isModeA(run)) {
+      if (opts.deliveryProvider || opts.remote) throw new RunError("settings", `All groups of goal '${spec.id}' go to the same place, so --provider and --remote cannot change it for one of them.`);
+      return reopenModeAGroup({ rootDir, store, run, groupId: opts.groupId, deliveryRunCmd: opts.deliveryRunCmd });
+    }
+    if (opts.groupId) throw new RunError("settings", `--group is for goals with a PR for each group (mode_a_prs), and goal '${spec.id}' is delivered as a whole (${run.deliveryMode}). Leave it out.`);
     if (run.mergedSha || (isDelivering(run) && run.deliveryPhase !== "pr_open")) {
       throw new RunError("settings", `Goal '${spec.id}' is already merged (${run.deliveryPhase}), so its delivery cannot be reopened. Start a new goal for what is left.`);
     }

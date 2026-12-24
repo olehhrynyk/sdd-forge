@@ -107,15 +107,28 @@ export interface Lane {
 }
 
 const LANES = "goal-groups";
+const DELIVERIES = "goal-pr";
+const inName = (goalId: string): string => goalId.replace(/[^a-z0-9._-]+/gi, "-");
 
 /** Git cannot have `goal/<id>` and `goal/<id>/...` at the same time, so lanes have a prefix of their own. */
 export function newLane(goalId: string, runId: string, groupId: string, groupHash: string): Lane {
   const name = `${groupId}-${groupHash.slice(0, 6)}`;
   return {
-    branchName: `${LANES}/${goalId.replace(/[^a-z0-9._-]+/gi, "-")}/${name}`,
+    branchName: `${LANES}/${inName(goalId)}/${name}`,
     // The folder of worktrees is shared by all repositories of this computer, and two of them can have the same goal
     worktreeDir: path.join(resolveWorktreesDir(), LANES, runId, name),
   };
+}
+
+/** Mode A: the branch a group is built on and published from, and its folder. Each `sdd goal reopen` is another attempt, with a branch of its own. */
+export function newDeliveryLane(goalId: string, runId: string, groupId: string, groupHash: string, attempt = 0): Lane {
+  const name = `${groupId}-${groupHash.slice(0, 6)}${attempt > 0 ? `-a${attempt}` : ""}`;
+  return { branchName: `${DELIVERIES}/${inName(goalId)}/${name}`, worktreeDir: path.join(resolveWorktreesDir(), DELIVERIES, runId, name) };
+}
+
+/** Removes the folder of a lane and keeps its branch. Git refuses when something in it is in no commit, and then it stays. */
+export function removeLaneFolder(rootDir: string, worktreeDir: string): void {
+  withWorktreeLock(rootDir, () => void runGit([...WITHOUT_HOOKS, "worktree", "remove", worktreeDir], rootDir));
 }
 
 export const laneOf = ({ worktreeDir, branchName }: Pick<GoalGroupRecord, "worktreeDir" | "branchName">): Lane | null =>
@@ -237,26 +250,32 @@ export function removeLane(rootDir: string, lane: Lane, keep?: (patch: LeftoverP
 export interface LaneScope {
   /** Its records are the only files in `.sdd/` that a lane may change. */
   initiativeId: string;
+  /** Repairs of the group have initiatives of their own. */
+  repairInitiativeIds?: string[];
   /** Approved for the group. */
   outputPaths: string[];
+  /** The group is delivered by itself, so it may change a manifest or lockfile that its `outputPaths` name in full. */
+  mayChangeNamedDependencyFiles?: boolean;
   /** The pinned checkers. */
   protectedPaths: string[];
 }
 
 /**
- * Why a file must not come into the goal's branch, for each one of which that is so. A wildcard of `output_paths` can also
- * match a file that no group may change next to others, so the files themselves are looked at.
+ * Why a file must not come into the goal's branch, or into the pull request of the group, for each one of which that is so.
+ * A wildcard of `output_paths` can also match a file that no group may change next to others, so the files themselves are
+ * looked at.
  */
-function refusedChanges(changes: Map<string, string>, { initiativeId, outputPaths, protectedPaths }: LaneScope): string[] {
+export function refusedChanges(changes: Map<string, string>, scope: LaneScope): string[] {
+  const { initiativeId, repairInitiativeIds = [], outputPaths, protectedPaths, mayChangeNamedDependencyFiles } = scope;
   return [...changes].flatMap(([file, change]) => {
     const [before, after] = change.slice(1).split(" ");
     const was = (mode: string) => (after === mode ? "is" : "was");
     if ([before, after].includes("120000")) return [`'${file}' ${was("120000")} a symlink (mode 120000)`];
     if ([before, after].includes("160000")) return [`'${file}' ${was("160000")} another repository (mode 160000)`];
     if (isImmutableGovernancePath(file, protectedPaths)) return [`'${file}' is protected`];
-    if (isOwnRecord(file, initiativeId)) return [];
+    if ([initiativeId, ...repairInitiativeIds].some((id) => isOwnRecord(file, id))) return [];
     if (/(?:^|\/)\.sdd(?:\/|$)/.test(foldProtectedPath(file))) return [`'${file}' is in a folder of SDD records, and is not one of this group`];
-    if (isDependencyFile(file)) return [`'${file}' is a manifest or a lockfile, and only a group that names it in its output_paths, and so is built alone, may change it`];
+    if (isDependencyFile(file) && !(mayChangeNamedDependencyFiles && outputPaths.includes(file))) return [`'${file}' is a manifest or a lockfile, and only a group that names it in its output_paths, and so is built alone, may change it`];
     if (!file.startsWith("../") && matchesAllowedOutputPath(file, outputPaths)) return [];
     return [`'${file}' is not in the output_paths of the group`];
   });
