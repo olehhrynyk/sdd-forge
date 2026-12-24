@@ -247,6 +247,11 @@ export interface SettledFindingRecord {
   initiativeId: string;
   summary: string;
   filePath: string | null;
+  /**
+   * The build it was settled in: where its group is in the goal's branch, `integratedSha` or else `headSha` of the group.
+   * Null when the group was not completed, and in findings from before the database had this column.
+   */
+  integratedSha?: string | null;
   createdAt: string;
 }
 
@@ -350,6 +355,8 @@ export interface GoalPendingCombination {
   groupIds: string[];
   /** The same as `treeSha` once the combined test has passed on it. */
   passedTreeSha?: string | null;
+  /** Made by an upgrade of the database, for groups that came together before this was written down. `outputPaths` is empty then. */
+  migratedNeedsCheck?: boolean;
   updatedAt: string;
 }
 

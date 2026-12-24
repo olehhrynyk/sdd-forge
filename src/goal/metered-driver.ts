@@ -54,7 +54,7 @@ const LEASE_ENV = "SDD_HEAVY_LEASE_ID";
 const BUDGET_POLL_MS = 1_000;
 /** The tools that stop at `maxCostUsd`. For the others only what is set aside keeps the run within its limit. */
 const STOPS_AT_CAP = new Set(["claude-cli"]);
-/** They notice it only after the answer that took them there, so next to others a call is told less than its share. */
+/** They notice it only after the answer that took them there, so next to others a call is told less than is set aside for it. */
 const LANE_CAP_SHARE = 0.9;
 
 /** The calls that have money set aside in this program, and who waits for one of them to end. */
@@ -218,7 +218,7 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
           minUsd: stopsAtCap ? Math.min(priceUsd, maxCostUsd ?? 0) : priceUsd,
           // A cap below the expensive case does not make a tool cheaper that does not know caps
           wantUsd: stopsAtCap ? askUsd : Math.max(askUsd, priceUsd),
-          // `SpendLimit` left headroom in the whole limit. A share of it has none yet
+          // The headroom that `SpendLimit` left in the whole limit is what the other lanes use, so each call needs its own
           capShare: stopsAtCap && activeLanes > 1 ? LANE_CAP_SHARE : 1,
         });
         if (reservation.kind === "granted") {

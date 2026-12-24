@@ -41,6 +41,7 @@ const textOrNull = (value: unknown): string | null => (value ? String(value) : n
 const numberOrNull = (value: unknown): number | null => (value === null || value === undefined ? null : Number(value));
 const roundUsd = (usd: number): number => Math.round(usd * 10_000) / 10_000;
 const floorToCents = (usd: number): number => Math.floor(usd * 100 + 1e-6) / 100;
+const ceilToCents = (usd: number): number => Math.ceil(usd * 100 - 1e-6) / 100;
 /** How often another coordinator may get the owner lock in between before this one gives up. */
 const OWNER_LOCK_TRIES = 5;
 
@@ -102,7 +103,8 @@ export const activeRepairOf = (run: Pick<GoalRunRecord, "activeRepairJson">): Go
 export const pendingCombinationToJson = (combination: GoalPendingCombination): string => canonicalJson(combination);
 export const pendingCombinationOf = (run: Pick<GoalRunRecord, "pendingCombinationJson">): GoalPendingCombination | null =>
   readIntent<GoalPendingCombination>(run.pendingCombinationJson, "untested combination of groups", {
-    treeSha: isText, outputPaths: isTexts, groupIds: isTexts, passedTreeSha: (v) => v === undefined || v === null || isText(v), updatedAt: isText,
+    treeSha: isText, outputPaths: isTexts, groupIds: isTexts, passedTreeSha: (v) => v === undefined || v === null || isText(v),
+    migratedNeedsCheck: (v) => v === undefined || typeof v === "boolean", updatedAt: isText,
   });
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -157,7 +159,7 @@ export interface EffectBudget {
   /** With less the call does not start. */
   minUsd: number;
   wantUsd: number;
-  /** The part of its room that the tool is told it may use, for a tool that notices its limit only after it went over it (default: 1). */
+  /** The part of what is set aside that the tool is told it may use, for a tool that notices its limit only after it went over it (default: 1). */
   capShare?: number;
 }
 
@@ -292,8 +294,8 @@ export class GoalStore {
   /** Brings the database to `GOAL_DB_VERSION`, all of it or nothing. Databases from Phase 1 have the tables and version 0. */
   private migrate(): void {
     // Reading a goal that is up to date must not wait for the process that works on it.
-    // Version 6 got its last column while it was still being developed, so the number alone does not say that it is there
-    if (this.schemaVersion() === GOAL_DB_VERSION && this.columnsOf("goal_runs").has("pending_combination_json")) return;
+    // Version 6 got its last columns while it was still being developed, so the number alone does not say that they are there
+    if (this.schemaVersion() === GOAL_DB_VERSION && this.columnsOf("goal_runs").has("pending_combination_json") && this.columnsOf("settled_findings").has("integrated_sha")) return;
     this.db
       .transaction(() => {
         const from = this.schemaVersion(); // Another process may have done it while this one waited for the lock
@@ -319,8 +321,39 @@ export class GoalStore {
   }
 
   private upgradeToVersion6(): void {
+    const knewCombinations = this.columnsOf("goal_runs").has("pending_combination_json");
     this.addColumns("goal_groups", { worktree_dir: "TEXT", branch_name: "TEXT", integrated_sha: "TEXT", integration_intent_json: "TEXT" });
     this.addColumns("goal_runs", { max_parallel_groups: "INTEGER", pending_combination_json: "TEXT" });
+    this.addColumns("settled_findings", { integrated_sha: "TEXT" });
+    // Only then: later, a run without one is a run whose groups have seen each other
+    if (!knewCombinations) this.oweCombinedTests();
+  }
+
+  /**
+   * Groups could be merged next to each other before it was written down that their combination has to be tested. Nobody
+   * can tell any more whether that was done, so every goal that is still going on and has such groups owes the test.
+   */
+  private oweCombinedTests(): void {
+    const runs = this.db
+      .query(`
+        SELECT r.goal_id, r.candidate_tree_sha, json_group_array(DISTINCT g.group_id) AS group_ids
+        FROM goal_runs r JOIN goal_groups g ON g.run_id = r.run_id
+        WHERE g.status = 'completed' AND g.integrated_sha IS NOT NULL
+          AND r.pending_combination_json IS NULL AND r.status NOT IN ('DELIVERED', 'CANCELLED')
+        GROUP BY r.goal_id
+      `)
+      .all() as Array<{ goal_id: string; candidate_tree_sha: string | null; group_ids: string }>;
+    for (const run of runs) {
+      const owed = pendingCombinationToJson({
+        treeSha: run.candidate_tree_sha ?? "migrated",
+        outputPaths: [],
+        groupIds: (JSON.parse(run.group_ids) as string[]).sort(),
+        passedTreeSha: null,
+        migratedNeedsCheck: true,
+        updatedAt: this.now().toISOString(),
+      });
+      this.db.query("UPDATE goal_runs SET pending_combination_json = ? WHERE goal_id = ?").run(owed, run.goal_id);
+    }
   }
 
   private upgradeToVersion4(): void {
@@ -810,15 +843,16 @@ export class GoalStore {
   /**
    * Sets money aside for a call and writes the call down, both or neither, so calls that ask at the same time never get the
    * same dollar. A lane gets no more than its share while others are at work. When nobody else has money set aside, a call
-   * that needs more than its share gets it all the same: otherwise it would wait for nothing. `capShare` is taken from the
-   * share and not from the whole, so that tools which all go a little over their cap still stay within the limit.
+   * that needs more than its share gets it all the same: otherwise it would wait for nothing. With `capShare` the tool is
+   * told that part of what is set aside for this very call, however much that is, so that tools which all go a little over
+   * their cap still stay within the limit. Only the last cent of a run cannot be divided: it goes to one call as it is.
    */
   reserveEffect(intent: EffectIntent, budget: EffectBudget): EffectReservation {
     const { limitUsd, minUsd, wantUsd } = budget;
     return this.transaction((): EffectReservation => {
       const grant = (usd: number, capUsd: number): EffectReservation => {
         this.insertEffect({ ...intent, reservedUsd: usd });
-        return { kind: "granted", effectId: intent.effectId, usd, capUsd: Math.min(usd, capUsd) };
+        return { kind: "granted", effectId: intent.effectId, usd, capUsd };
       };
       if (limitUsd === null) return grant(wantUsd, wantUsd);
 
@@ -841,19 +875,22 @@ export class GoalStore {
       const laneFree = Math.min(globalFree, Math.max(0, settledLeft / lanes - pending.lane));
       const alone = pendingUsd === 0;
 
-      /** What the tool may be told when this much is free. Tools count in cents, and 0 is no limit to them. */
-      const capIn = (roomUsd: number): number => {
-        const usable = roomUsd * (budget.capShare ?? 1);
-        return wantUsd <= usable ? wantUsd : Math.min(wantUsd, Math.max(floorToCents(usable), roomUsd >= 0.01 ? 0.01 : 0));
+      const capShare = budget.capShare ?? 1;
+      // Tools count in cents, and 0 is no limit to them, so the least a tool can be told is a cent
+      const leastCapUsd = Math.max(ceilToCents(minUsd), wantUsd > 0 ? 0.01 : 0);
+      const askUsd = capShare < 1 ? Math.max(wantUsd, ceilToCents(leastCapUsd / capShare)) : wantUsd;
+      /** What is set aside when this much is free, and what the tool is told then. Rounded up it would go over the limit. */
+      const offerIn = (roomUsd: number): { usd: number; capUsd: number } => {
+        const usd = askUsd <= roomUsd ? askUsd : floorToCents(roomUsd);
+        return { usd, capUsd: capShare < 1 ? Math.min(wantUsd, floorToCents(usd * capShare)) : usd };
       };
-      const isEnough = (capUsd: number): boolean => capUsd >= minUsd && (capUsd > 0 || wantUsd === 0);
+      const inShare = offerIn(laneFree);
       // Asked of what is left after rounding and headroom: a share that is enough only before them would refuse money that is free
-      const fitsShare = isEnough(capIn(laneFree));
-      if (!alone && !fitsShare) return refused("wait");
-      const roomUsd = fitsShare ? laneFree : globalFree;
-      // Rounded up it would go over the limit
-      const usd = wantUsd <= roomUsd ? wantUsd : floorToCents(roomUsd);
-      return usd > 0 || wantUsd === 0 ? grant(usd, capIn(roomUsd)) : refused("exceeded");
+      if (inShare.capUsd >= minUsd && (inShare.capUsd > 0 || wantUsd === 0)) return grant(inShare.usd, inShare.capUsd);
+      if (!alone) return refused("wait");
+      const { usd, capUsd } = offerIn(globalFree);
+      if (usd === 0 && wantUsd > 0) return refused("exceeded");
+      return grant(usd, capUsd > 0 ? capUsd : Math.min(wantUsd, usd));
     });
   }
 
@@ -1742,8 +1779,8 @@ export class GoalStore {
   }
 
   /**
-   * All or none. A finding is the same when its run, group, initiative, file and text are, so it does no harm to record it
-   * when it is settled, again when the group is finished, and once more after a crash.
+   * All or none. A finding is the same when its run, group, initiative, build, file and text are, so it does no harm to
+   * record it again after a crash. A group that is built again in the same initiative has another `integratedSha`.
    */
   recordSettledFindings(findings: Array<Omit<SettledFindingRecord, "id" | "createdAt" | "filePath"> & { filePath?: string | null }>): void {
     const createdAt = this.now().toISOString();
@@ -1751,15 +1788,17 @@ export class GoalStore {
       .transaction(() => {
         for (const f of findings) {
           const filePath = f.filePath ?? null;
+          const integratedSha = f.integratedSha ?? null;
           this.db
             .query(`
-              INSERT INTO settled_findings (run_id, goal_id, group_id, initiative_id, summary, file_path, created_at)
-              SELECT ?, ?, ?, ?, ?, ?, ?
+              INSERT INTO settled_findings (run_id, goal_id, group_id, initiative_id, summary, file_path, integrated_sha, created_at)
+              SELECT ?, ?, ?, ?, ?, ?, ?, ?
               WHERE NOT EXISTS (
-                SELECT 1 FROM settled_findings WHERE run_id = ? AND group_id = ? AND initiative_id = ? AND summary = ? AND file_path IS ?
+                SELECT 1 FROM settled_findings
+                WHERE run_id = ? AND group_id = ? AND initiative_id = ? AND summary = ? AND file_path IS ? AND integrated_sha IS ?
               )
             `)
-            .run(f.runId, f.goalId, f.groupId, f.initiativeId, f.summary, filePath, createdAt, f.runId, f.groupId, f.initiativeId, f.summary, filePath);
+            .run(f.runId, f.goalId, f.groupId, f.initiativeId, f.summary, filePath, integratedSha, createdAt, f.runId, f.groupId, f.initiativeId, f.summary, filePath, integratedSha);
         }
       })
       .immediate();
@@ -1832,7 +1871,8 @@ export class GoalStore {
   /**
    * Marks a group as completed together with what was settled in it: a crash leaves both or neither. Its provisional
    * findings become settled ones. Without `opts` those are the ones of the group's own revision and initiative; what an
-   * earlier try under another revision or initiative left behind stays provisional.
+   * earlier try under another revision or initiative left behind stays provisional. All of them get the commit that this
+   * build has in the goal's branch, for `listSettledFindingsByBuildShas`.
    */
   completeGroupWithFindings(
     group: Omit<GoalGroupRecord, "updatedAt">,
@@ -1846,10 +1886,11 @@ export class GoalStore {
       const settled: SettledFindingInput[] = [...this.listProvisionalFindings(runId, own), ...findings];
       if (settled.length > 0) {
         const runGoalId = this.runColumn(runId, "goal_id");
+        const integratedSha = completed.integratedSha ?? completed.headSha;
         this.recordSettledFindings(
           settled.map(({ goalId = runGoalId, initiativeId = group.initiativeId, summary, filePath }) => {
             if (!goalId) throw new RunError("settings", `There is no run '${runId}' to record findings for.`);
-            return { runId, goalId, groupId, initiativeId, summary, filePath };
+            return { runId, goalId, groupId, initiativeId, summary, filePath, integratedSha };
           }),
         );
       }
@@ -1869,8 +1910,8 @@ export class GoalStore {
   }
 
   /**
-   * The same, of exactly these builds of groups. A group that is planned again gets a new initiative, and what its new
-   * build settled is not in the code of who started from the old one.
+   * The same, of these initiatives of groups. A group that is planned again gets a new one. A group that is only built
+   * again keeps it, so to know what is settled in some code, ask `listSettledFindingsByBuildShas`.
    */
   listSettledFindingsForInitiatives(runId: string, sources: Iterable<{ groupId: string; initiativeId: string }>): SettledFindingRecord[] {
     return this.settledFindings(
@@ -1880,12 +1921,26 @@ export class GoalStore {
     );
   }
 
-  /** In the order in which they were recorded. What several builds of a group settled in the same words is there once. */
+  /**
+   * What was settled in exactly these builds, whichever groups or repairs they are of: `integratedSha` of a completed group,
+   * or its `headSha` when it was built in the goal's own branch. What a build settled that the branch was taken back from is
+   * not in it, also when the same group was built again since. The same words about the same file are there once.
+   */
+  listSettledFindingsByBuildShas(runId: string, buildShas: Iterable<string>): SettledFindingRecord[] {
+    return this.settledFindingsOnce("file_path, summary", runId, "integrated_sha IN (SELECT value FROM json_each(?))", JSON.stringify([...buildShas]));
+  }
+
+  /** What several builds of a group settled in the same words is there once. */
   private settledFindings(runId: string, where = "TRUE", ...values: string[]): SettledFindingRecord[] {
+    return this.settledFindingsOnce("group_id, summary, file_path", runId, where, ...values);
+  }
+
+  /** In the order in which they were recorded, and of those that are the same in `columns` the first. */
+  private settledFindingsOnce(columns: string, runId: string, where: string, ...values: string[]): SettledFindingRecord[] {
     const rows = this.db
       .query(`
         SELECT * FROM settled_findings
-        WHERE id IN (SELECT MIN(id) FROM settled_findings WHERE run_id = ? AND ${where} GROUP BY group_id, summary, file_path)
+        WHERE id IN (SELECT MIN(id) FROM settled_findings WHERE run_id = ? AND ${where} GROUP BY ${columns})
         ORDER BY id ASC
       `)
       .all(runId, ...values) as Array<Record<string, unknown>>;
@@ -1901,6 +1956,7 @@ export class GoalStore {
       initiativeId: String(row.initiative_id),
       summary: String(row.summary),
       filePath: textOrNull(row.file_path),
+      integratedSha: textOrNull(row.integrated_sha),
       createdAt: String(row.created_at),
     };
   }
