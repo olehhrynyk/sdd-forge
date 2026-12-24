@@ -44,6 +44,8 @@ const numberOrNull = (value: unknown): number | null => (value === null || value
 const roundUsd = (usd: number): number => Math.round(usd * 10_000) / 10_000;
 const floorToCents = (usd: number): number => Math.floor(usd * 100 + 1e-6) / 100;
 const ceilToCents = (usd: number): number => Math.ceil(usd * 100 - 1e-6) / 100;
+/** What a tool that goes a little over its limit may be told of the money that is set aside, next to other calls. */
+export const LANE_CAP_SHARE = 0.9;
 /** How often another coordinator may get the owner lock in between before this one gives up. */
 const OWNER_LOCK_TRIES = 5;
 
@@ -103,11 +105,14 @@ export const activeRepairOf = (run: Pick<GoalRunRecord, "activeRepairJson">): Go
   });
 
 export const pendingCombinationToJson = (combination: GoalPendingCombination): string => canonicalJson(combination);
-export const pendingCombinationOf = (run: Pick<GoalRunRecord, "pendingCombinationJson">): GoalPendingCombination | null =>
-  readIntent<GoalPendingCombination>(run.pendingCombinationJson, "untested combination of groups", {
+/** Null when no test is owed: nothing was written down, or the mark that `completeIntegratedGroup` leaves, which has no groups. */
+export function pendingCombinationOf(run: Pick<GoalRunRecord, "pendingCombinationJson">): GoalPendingCombination | null {
+  const combination = readIntent<GoalPendingCombination>(run.pendingCombinationJson, "untested combination of groups", {
     treeSha: isText, outputPaths: isTexts, groupIds: isTexts, passedTreeSha: (v) => v === undefined || v === null || isText(v),
     migratedNeedsCheck: (v) => v === undefined || typeof v === "boolean", updatedAt: isText,
   });
+  return combination && combination.groupIds.length > 0 ? combination : null;
+}
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 /** `digests` has the SHA-256 of each artifact by its `ref`. */
@@ -166,6 +171,8 @@ export interface EffectBudget {
    * over it (default: 1). It counts while several groups are being built or another call has money set aside.
    */
   capShare?: number;
+  /** Other calls will start next to this one, although its group is the only one. Then `capShare` counts from the first of them on. */
+  sharesRun?: boolean;
 }
 
 /**
@@ -300,7 +307,10 @@ export class GoalStore {
   private migrate(): void {
     // Reading a goal that is up to date must not wait for the process that works on it.
     // Version 6 got its last columns while it was still being developed, so the number alone does not say that they are there
-    if (this.schemaVersion() === GOAL_DB_VERSION && this.columnsOf("goal_runs").has("pending_combination_json") && this.columnsOf("settled_findings").has("integrated_sha")) return;
+    const hasAll =
+      this.schemaVersion() === GOAL_DB_VERSION && this.columnsOf("goal_runs").has("pending_combination_json") &&
+      this.columnsOf("settled_findings").has("integrated_sha") && this.columnsOf("effects").has("provider_cap_usd");
+    if (hasAll && this.runsWithoutCombination().length === 0) return;
     this.db
       .transaction(() => {
         const from = this.schemaVersion(); // Another process may have done it while this one waited for the lock
@@ -326,20 +336,20 @@ export class GoalStore {
   }
 
   private upgradeToVersion6(): void {
-    const knewCombinations = this.columnsOf("goal_runs").has("pending_combination_json");
     this.addColumns("goal_groups", { worktree_dir: "TEXT", branch_name: "TEXT", integrated_sha: "TEXT", integration_intent_json: "TEXT" });
     this.addColumns("goal_runs", { max_parallel_groups: "INTEGER", pending_combination_json: "TEXT" });
     this.addColumns("settled_findings", { integrated_sha: "TEXT" });
-    // Only then: later, a run without one is a run whose groups have seen each other
-    if (!knewCombinations) this.oweCombinedTests();
+    this.addColumns("effects", { provider_cap_usd: "REAL" });
+    this.oweCombinedTests();
   }
 
   /**
-   * Groups could be merged next to each other before it was written down that their combination has to be tested. Nobody
-   * can tell any more whether that was done, so every goal that is still going on and has such groups owes the test.
+   * Goals that are still going on, with groups that were merged from lanes and without a word about their combination. This
+   * version never leaves that: `completeIntegratedGroup` writes at least a mark. So an earlier one merged them, also when
+   * the column is there already because yet another one has opened the database since.
    */
-  private oweCombinedTests(): void {
-    const runs = this.db
+  private runsWithoutCombination(): Array<{ goal_id: string; candidate_tree_sha: string | null; group_ids: string }> {
+    return this.db
       .query(`
         SELECT r.goal_id, r.candidate_tree_sha, json_group_array(DISTINCT g.group_id) AS group_ids
         FROM goal_runs r JOIN goal_groups g ON g.run_id = r.run_id
@@ -348,7 +358,14 @@ export class GoalStore {
         GROUP BY r.goal_id
       `)
       .all() as Array<{ goal_id: string; candidate_tree_sha: string | null; group_ids: string }>;
-    for (const run of runs) {
+  }
+
+  /**
+   * Groups could be merged next to each other before it was written down that their combination has to be tested. Nobody
+   * can tell any more whether that was done, so every such goal owes the test.
+   */
+  private oweCombinedTests(): void {
+    for (const run of this.runsWithoutCombination()) {
       const owed = pendingCombinationToJson({
         treeSha: run.candidate_tree_sha ?? "migrated",
         outputPaths: [],
@@ -851,13 +868,15 @@ export class GoalStore {
    * that needs more than its share gets it all the same: otherwise it would wait for nothing. With `capShare` the tool is
    * told that part of what is set aside for this very call, however much that is, so that tools which all go a little over
    * their cap still stay within the limit: next to other groups, and next to a call that still runs after its group was the
-   * last but one. Only the last cent of a run cannot be divided: it goes to one call as it is.
+   * last but one. Only the last cent of a run cannot be divided: it goes to one call as it is. A call that was alone when it
+   * started was told all that is set aside for it, so it can end above that: no other call starts until it is over.
    */
   reserveEffect(intent: EffectIntent, budget: EffectBudget): EffectReservation {
     const { limitUsd, minUsd, wantUsd } = budget;
     return this.transaction((): EffectReservation => {
+      const goesOver = (budget.capShare ?? 1) < 1;
       const grant = (usd: number, capUsd: number): EffectReservation => {
-        this.insertEffect({ ...intent, reservedUsd: usd });
+        this.insertEffect({ ...intent, reservedUsd: usd, providerCapUsd: goesOver ? capUsd : null });
         return { kind: "granted", effectId: intent.effectId, usd, capUsd };
       };
       if (limitUsd === null) return grant(wantUsd, wantUsd);
@@ -866,22 +885,24 @@ export class GoalStore {
       const pending = this.db
         .query(`
           SELECT COALESCE(SUM(reserved_usd), 0) AS total,
-                 COALESCE(SUM(CASE WHEN group_id = ? AND initiative_id IS ? THEN reserved_usd ELSE 0 END), 0) AS lane
+                 COALESCE(SUM(CASE WHEN group_id = ? AND initiative_id IS ? THEN reserved_usd ELSE 0 END), 0) AS lane,
+                 COALESCE(MAX(provider_cap_usd > reserved_usd * ? + 1e-9), 0) AS without_headroom
           FROM effects
           WHERE run_id = ? AND status = 'pending'
         `)
-        .get(intent.groupId, this.initiativeOf(intent), intent.runId) as { total: number; lane: number };
+        .get(intent.groupId, this.initiativeOf(intent), LANE_CAP_SHARE, intent.runId) as { total: number; lane: number; without_headroom: number };
       const pendingUsd = roundUsd(pending.total);
       const refused = (kind: "wait" | "exceeded"): EffectReservation => ({ kind, settledUsd, pendingUsd });
 
       const settledLeft = roundUsd(limitUsd - settledUsd);
       if (!(settledLeft > 0) || settledLeft < minUsd) return refused("exceeded");
+      if (pending.without_headroom) return refused("wait");
       const lanes = Number(budget.activeLanes) >= 1 ? Math.floor(Number(budget.activeLanes)) : 1;
       const globalFree = Math.max(0, roundUsd(settledLeft - pendingUsd));
       const laneFree = Math.min(globalFree, Math.max(0, settledLeft / lanes - pending.lane));
       const alone = pendingUsd === 0;
 
-      const capShare = lanes > 1 || pendingUsd > 0 ? (budget.capShare ?? 1) : 1;
+      const capShare = lanes > 1 || pendingUsd > 0 || budget.sharesRun ? (budget.capShare ?? 1) : 1;
       // Tools count in cents, and 0 is no limit to them, so the least a tool can be told is a cent
       const leastCapUsd = Math.max(ceilToCents(minUsd), wantUsd > 0 ? 0.01 : 0);
       const askUsd = capShare < 1 ? Math.max(wantUsd, ceilToCents(leastCapUsd / capShare)) : wantUsd;
@@ -904,7 +925,7 @@ export class GoalStore {
     return input.initiativeId ?? (input.groupId === DEFAULT_GROUP_ID ? this.runColumn(input.runId, "initiative_id") : null);
   }
 
-  private insertEffect(input: EffectIntent & { reservedUsd?: number }): EffectRecord {
+  private insertEffect(input: EffectIntent & { reservedUsd?: number; providerCapUsd?: number | null }): EffectRecord {
     const ts = this.now().toISOString();
     const rec: EffectRecord = {
       effectId: input.effectId,
@@ -920,6 +941,7 @@ export class GoalStore {
       pid: null,
       processStartTime: null,
       reservedUsd: input.reservedUsd ?? 0,
+      providerCapUsd: input.providerCapUsd ?? null,
       settledUsd: 0,
       metadata: input.metadata ?? {},
       createdAt: ts,
@@ -929,9 +951,9 @@ export class GoalStore {
       .query(`
         INSERT INTO effects (
           effect_id, run_id, plan_revision, group_id, initiative_id, step_id, attempt, input_digest,
-          effect_class, status, pid, process_start_time, reserved_usd, settled_usd,
+          effect_class, status, pid, process_start_time, reserved_usd, provider_cap_usd, settled_usd,
           metadata_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         rec.effectId,
@@ -947,6 +969,7 @@ export class GoalStore {
         rec.pid,
         rec.processStartTime,
         rec.reservedUsd,
+        rec.providerCapUsd ?? null,
         rec.settledUsd,
         JSON.stringify(rec.metadata),
         rec.createdAt,
@@ -1089,6 +1112,7 @@ export class GoalStore {
       pid: row.pid !== null && row.pid !== undefined ? Number(row.pid) : null,
       processStartTime: row.process_start_time ? String(row.process_start_time) : null,
       reservedUsd: Number(row.reserved_usd),
+      providerCapUsd: numberOrNull(row.provider_cap_usd),
       settledUsd: Number(row.settled_usd),
       metadata,
       createdAt: String(row.created_at),
@@ -1620,10 +1644,15 @@ export class GoalStore {
 
   /**
    * The group is part of the goal's branch since `integratedSha`. That, the end of its integration intent and its findings
-   * are saved together. See `completeGroupWithFindings`.
+   * are saved together. See `completeGroupWithFindings`. A run of which nothing is known about a combination gets a mark
+   * without groups: nothing is owed, and that was looked at (see `runsWithoutCombination`).
    */
   completeIntegratedGroup(group: Omit<GoalGroupRecord, "updatedAt">, integratedSha: string, opts: { planRevision?: number; initiativeId?: string } = {}): GoalGroupRecord {
-    return this.completeGroupWithFindings({ ...group, integratedSha, integrationIntentJson: null }, [], opts);
+    const nothingOwed = pendingCombinationToJson({ treeSha: "", outputPaths: [], groupIds: [], passedTreeSha: null, updatedAt: this.now().toISOString() });
+    return this.transaction(() => {
+      this.db.query("UPDATE goal_runs SET pending_combination_json = ? WHERE run_id = ? AND pending_combination_json IS NULL").run(nothingOwed, group.runId);
+      return this.completeGroupWithFindings({ ...group, integratedSha, integrationIntentJson: null }, [], opts);
+    });
   }
 
   getGroup(runId: string, planRevision: number, groupId: string): GoalGroupRecord | null {

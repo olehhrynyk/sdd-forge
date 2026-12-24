@@ -151,7 +151,7 @@ function roleOptions(opts: DirectFixEngineOptions, project: ReturnType<typeof lo
 
 /** Factory supplies a driver that already has a meter. Replace it with the goal's
  * meter around the raw tool so each retry produces one ledger row and one effect. */
-function goalDrivers(opts: DirectFixEngineOptions, roles: ReturnType<typeof roleOptions>, project: string, limitUsd: number | null) {
+function goalDrivers(opts: DirectFixEngineOptions, roles: ReturnType<typeof roleOptions>, project: string, limitUsd: number | null, beforeWorker: () => void) {
   const { store, goalRunId: runId, planRevision, initiativeId, group: { id: groupId } } = opts;
   const drivers = new Map<FactoryDriverId, WorkerDriver>();
   const prepared = new Set([opts.workDir]);
@@ -168,6 +168,7 @@ function goalDrivers(opts: DirectFixEngineOptions, roles: ReturnType<typeof role
             installWorktreeLocalExcludes(brief.cwd);
             prepared.add(brief.cwd);
           }
+          if (brief.accessMode !== "readonly" && brief.accessMode !== "verify") beforeWorker();
           return (roles.roleDriverInstances[brief.role] ?? fallback).dispatch(brief);
         },
       },
@@ -209,7 +210,8 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
   const contextPointers = truthMapPointers(workDir); // Before anything is written: it throws when the file leads outside
   const approvedOutputPaths = opts.approvedOutputPaths ?? group.output_paths;
   const groupOutcomes = opts.groupOutcomes ?? spec.expected_outcomes.filter((o) => group.outcome_ids.includes(o.id));
-  const branch = new BranchHead({ store, key, workDir, initiativeId, trustedSha: opts.trustedHeadSha });
+  const branch = new BranchHead({ store, key, workDir, initiativeId, expectedBranch: opts.expectedBranch, trustedSha: opts.trustedHeadSha });
+  branch.current(); // Before anything is written
   seedDirectFixGroupInitiative({
     workDir, initiativeId, title: group.title, objective: group.objective,
     fileHints: group.file_hints, approvedOutputPaths, groupOutcomes, checkpoint: (stage, message) => branch.checkpoint(stage, message),
@@ -231,6 +233,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
   const baseSha = previous?.baseSha ?? opts.explicitBaseSha ?? startingSha;
   const record = { ...key, groupHash, engine: group.engine, initiativeId, baseSha };
   const checkpoint = (dir: string, stage: string, message: string) => {
+    branch.current();
     restoreTrackedRunLogs(dir, baseSha);
     return branch.checkpoint(stage, message);
   };
@@ -276,7 +279,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     extraProtectedPaths: [...records, ...opts.plan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path))],
     settledFindingsContext: opts.settledFindingsContext,
     onSettledBlockingFindings: opts.onSettledBlockingFindings,
-    ...goalDrivers(opts, roles, project.config.project.id, limit),
+    ...goalDrivers(opts, roles, project.config.project.id, limit, () => branch.beforeWorker()),
     consumeRepair: () => {
       const max = spec.policy?.max_task_repairs ?? 2;
       const allowed = repairsUsed < max;

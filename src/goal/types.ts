@@ -286,6 +286,8 @@ export interface EffectRecord {
   pid: number | null;
   processStartTime: string | null;
   reservedUsd: number;
+  /** What a tool that can go a little over its limit was told. Null for the others, and when nobody recorded it. */
+  providerCapUsd?: number | null;
   settledUsd: number;
   metadata: Record<string, unknown>;
   createdAt: string;
