@@ -176,10 +176,10 @@ describe("Settings", () => {
     const check = (over: Record<string, unknown>) => planWith(spec, { service_harness: { start_argv: ["bun", "server.ts"], readiness_tcp_port: true, ...over } }).bindings[0].service_harness;
     const full = { start_argv: ["bun", "server.ts"], readiness_url: "http://127.0.0.1:${PORT}/health?x=1", readiness_tcp_port: true, port_env: "APP_PORT", ready_timeout_ms: 500, env_values: { MODE: "test" } };
     expect(check(full)).toEqual(full);
-    for (const url of ["http://localhost:${PORT}", "http://localhost:8080/"]) expect(check({ readiness_url: url })?.readiness_url).toBe(url);
+    expect(check({ readiness_url: "http://localhost:${PORT}" })?.readiness_url).toBe("http://localhost:${PORT}");
     for (const url of [
       "https://example.com/", "http://example.com:${PORT}/", "http://127.0.0.1:80@example.com/", "http://127.0.0.1:${PORT}@example.com/", "http://127.0.0.1:${PORT}.example.com/",
-      "http://localhost:99999/", "http://localhost:0/", "http://localhost/", "https://localhost:${PORT}/", "http://localhost:${PORT}/ x", 8080,
+      "http://localhost:8080/", "http://127.0.0.1:8080/health", "http://localhost:99999/", "http://localhost:0/", "http://localhost/", "https://localhost:${PORT}/", "http://localhost:${PORT}/ x", 8080,
     ]) expect(() => check({ readiness_url: url })).toThrow(/readiness_url/);
     for (const [over, message] of [
       [{ start_argv: [] }, /start_argv/], [{ start_argv: ["bun", " "] }, /start_argv/], [{ start_argv: ["bun", 1] }, /start_argv/], [{ start_argv: "bun x" }, /start_argv/],
@@ -196,6 +196,18 @@ describe("Settings", () => {
     expect(computeAllowlistedEnvDigest({ ...binding, service_harness: { readiness_tcp_port: true, start_argv: ["true"] } })).toBe(digest);
     expect(computeAllowlistedEnvDigest(binding)).not.toBe(digest);
     expect(computeAllowlistedEnvDigest({ ...binding, service_harness: { ...harness, port_env: "X" } })).not.toBe(digest);
+    // P0 #2: an allowlisted variable inherited by the service still changes the digest even when binding.env_values overrides it for the check
+    const prevFlag = process.env.SDD_TEST_SVC_FLAG;
+    try {
+      process.env.SDD_TEST_SVC_FLAG = "alpha";
+      const d1 = computeAllowlistedEnvDigest({ ...binding, allow_env: ["SDD_TEST_SVC_FLAG"], env_values: { SDD_TEST_SVC_FLAG: "masked" }, service_harness: harness });
+      process.env.SDD_TEST_SVC_FLAG = "beta";
+      const d2 = computeAllowlistedEnvDigest({ ...binding, allow_env: ["SDD_TEST_SVC_FLAG"], env_values: { SDD_TEST_SVC_FLAG: "masked" }, service_harness: harness });
+      expect(d1).not.toBe(d2);
+    } finally {
+      if (prevFlag === undefined) delete process.env.SDD_TEST_SVC_FLAG;
+      else process.env.SDD_TEST_SVC_FLAG = prevFlag;
+    }
     const plan = { schema_version: 1 as const, goal_id: "g", spec_sha: "s", bindings: [{ ...binding, service_harness: harness }] };
     const report = formatDraftedPlan("g", {
       executionPlan: { schema_version: 1, goal_id: "g", spec_sha: "s", verification_plan_sha: "v", delivery_mode: "local_handoff", groups: [] },
@@ -540,5 +552,44 @@ describe("Conflict resolver", () => {
     const issue = { id: "REV-1", axis: "standards", severity: "blocking", description: "It lost the 3", evidence: "src/a.ts:1", status: "open" } as const;
     expect(await resolve({ reviewerDriver: reviewer({ ok: false, summary: "no" }) })).toMatchObject({ code: "review_rejected" });
     expect(await resolve({ reviewerDriver: reviewer({ issues: [issue] }) })).toMatchObject({ code: "review_rejected", reason: expect.stringContaining("It lost the 3") });
+  });
+
+  test("P0 #4: explicit mergeBaseSha preserves base-branch reverts after a parent squash merge", async () => {
+    // M0 -> A1 (edits line1) -> B1 (edits line5); main gets squash of A1, then reverts line1 AND edits line5
+    const m0 = commit({ "src/a.ts": "line1\nline2\nline3\nline4\nline5\n" });
+    git(dir, "checkout", "-qb", "stack-p0");
+    const a1 = commit({ "src/a.ts": "line1-A\nline2\nline3\nline4\nline5\n" });
+    const b1 = commit({ "src/a.ts": "line1-A\nline2\nline3\nline4\nline5-B\n" });
+    git(dir, "checkout", "-q", "main");
+    git(dir, "reset", "--hard", m0);
+    commit({ "src/a.ts": "line1-A\nline2\nline3\nline4\nline5\n" }); // squash of A1
+    const m2 = commit({ "src/a.ts": "line1\nline2\nline3\nline4\nline5-main\n" }); // revert line1 + conflict line5
+    let sawDuringResolution = "";
+    const result = await resolveMergeConflict({
+      rootDir: dir,
+      worktreesBaseDir: bases,
+      runId: RUN,
+      tag: "p0-squash-revert",
+      oursSha: b1,
+      theirsSha: m2,
+      mergeBaseSha: a1,
+      commitMessage: "Merge main into stacked B",
+      allowedOutputPaths: ["src/**"],
+      protectedPaths: ["src/pinned.ts"],
+      initiativeId: "init-a",
+      objective: "Preserve main revert while resolving line5",
+      resolverDriver: agent((brief) => {
+        sawDuringResolution = fs.readFileSync(path.join(brief.cwd, "src/a.ts"), "utf8");
+        fs.writeFileSync(path.join(brief.cwd, "src/a.ts"), sawDuringResolution.replace(/<<<<<<<[\s\S]*>>>>>>>[^\n]*/, "line5-B-and-main"));
+        return { ok: true, summary: "resolved", durationMs: 1, issues: [] };
+      }),
+      reviewerDriver: reviewer(),
+      resolverVendor: "anthropic",
+      reviewerVendor: "openai",
+    });
+    expect(sawDuringResolution).toMatch(/^line1\n/); // NOT line1-A!
+    expect(result).toMatchObject({ ok: true });
+    if (!result.ok) throw new Error("expected ok");
+    expect(git(dir, "show", `${result.commitSha}:src/a.ts`)).toBe("line1\nline2\nline3\nline4\nline5-B-and-main");
   });
 });

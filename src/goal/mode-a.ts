@@ -810,7 +810,7 @@ class ModeA {
       ...why, groupId: id, reason: `${detail} No agent resolved it: ${why.reason.replace(/\.$/, "")}. Merge it into '${known.deliveryBranchName}' yourself, commit, and resume.`,
     });
     const resolved = await resolveConflictWithAgents(this.oversight, {
-      groupId: id, initiativeId: known.initiativeId, tag: `refresh-${id}`, oursSha: known.candidateSha!, theirsSha: onto, outputPaths: spec.output_paths ?? [], protectedPaths: this.protectedPaths(),
+      groupId: id, initiativeId: known.initiativeId, tag: `refresh-${id}`, oursSha: known.candidateSha!, theirsSha: onto, mergeBaseSha: known.verifiedBaseSha!, outputPaths: spec.output_paths ?? [], protectedPaths: this.protectedPaths(),
       commitMessage: `goal(refresh): bring group ${id} onto ${baseBranch} (${short(onto)}) with resolved conflicts`,
       objective: `What others brought into '${baseBranch}' meanwhile. The branch it goes into has the work of one group: ${spec.objective}`,
       useRepair: () => void this.store.upsertGroup({ ...buildFields(this.group(id)!), repairsUsed: known.repairsUsed + 1 }),

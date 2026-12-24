@@ -252,6 +252,7 @@ export async function resolveConflictWithAgents(o: Oversight, work: {
   tag: string;
   oursSha: string;
   theirsSha: string;
+  mergeBaseSha?: string;
   commitMessage: string;
   outputPaths: string[];
   protectedPaths: string[];
@@ -282,7 +283,12 @@ export async function resolveConflictWithAgents(o: Oversight, work: {
           return resolver.driver.dispatch(brief);
         },
       },
-      reviewerDriver: reviewer.driver, resolver: resolver.model, reviewer: reviewer.model, resolverVendor, reviewerVendor,
+      reviewerDriver: reviewer.driver,
+      // Pin the exact models checkCrossVendorReview verified so drivers like antigravity-cli cannot silently fall back to a same-vendor saved default
+      resolver: { ...resolver.model, modelChosen: true },
+      reviewer: { ...reviewer.model, modelChosen: true },
+      resolverVendor,
+      reviewerVendor,
       // Without a real agent there is no vendor to compare
       allowSameVendorReview: allowSameVendorReview || (resolverVendor === "mock" && reviewerVendor === "mock"),
       onEvent: (msg) => opts.onEvent?.(`[GOAL] ${msg}`),

@@ -123,13 +123,26 @@ export function computeAllowlistedEnvDigestWithCacheability(binding: Verificatio
   for (const key of Object.keys(env).sort()) {
     sortedEnvValues[key] = env[key];
   }
-  const resolve = (binary: string) => (binary ? (Bun.which(binary, { PATH: env.PATH }) ?? binary) : "");
-  const resolvedBin = resolve(binding.argv?.[0] ?? "");
+  const resolve = (binary: string, pathEnv?: string) => (binary ? (Bun.which(binary, { PATH: pathEnv }) ?? binary) : "");
+  const resolvedBin = resolve(binding.argv?.[0] ?? "", env.PATH);
   const resolvedBinDigest = computeExecutableIdentityDigest(resolvedBin);
-  // What the service is and which program runs it decide the verdict as much as the check itself
+  // What the service is, its effective allowlisted environment, and which program runs it decide the verdict as much as the check itself
   const harness = binding.service_harness;
-  const serviceBin = harness ? resolve(harness.start_argv[0] ?? "") : "";
-  const serviceBinDigest = computeExecutableIdentityDigest(serviceBin);
+  let serviceEnvSorted: Record<string, string> | undefined;
+  let serviceBin = "";
+  let serviceBinDigest: string | null = null;
+  if (harness) {
+    const baseServiceEnv = buildAllowlistedVerificationEnv({
+      allowEnv: binding.allow_env,
+      envValues: harness.env_values,
+    }).env;
+    serviceEnvSorted = {};
+    for (const key of Object.keys(baseServiceEnv).sort()) {
+      serviceEnvSorted[key] = baseServiceEnv[key];
+    }
+    serviceBin = resolve(harness.start_argv[0] ?? "", baseServiceEnv.PATH);
+    serviceBinDigest = computeExecutableIdentityDigest(serviceBin);
+  }
   const digest = sha256Text(
     canonicalJson({
       bunVersion: Bun.version,
@@ -139,7 +152,7 @@ export function computeAllowlistedEnvDigestWithCacheability(binding: Verificatio
       resolvedBin,
       resolvedBinDigest: resolvedBinDigest ?? `unhashed:${crypto.randomUUID()}`,
       env: sortedEnvValues,
-      ...(harness ? { serviceHarness: harness, serviceBin, serviceBinDigest: serviceBinDigest ?? `unhashed:${crypto.randomUUID()}` } : {}),
+      ...(harness ? { serviceHarness: harness, serviceEnv: serviceEnvSorted, serviceBin, serviceBinDigest: serviceBinDigest ?? `unhashed:${crypto.randomUUID()}` } : {}),
     }),
   );
   return { digest, executableHashed: resolvedBinDigest !== null && (!harness || serviceBinDigest !== null) };

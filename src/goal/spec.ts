@@ -245,8 +245,8 @@ function validateServiceHarness(raw: unknown, outcomeId: string): ServiceHarness
   if (!Array.isArray(argv) || argv.length === 0 || !argv.every((a): a is string => isText(a) && a.trim() !== "")) return refuse(".start_argv must be a list of texts, and none of them empty.");
   if (url !== undefined) {
     const port = typeof url === "string" ? LOCAL_SERVICE_URL_RE.exec(url)?.[1] : undefined;
-    if (!port || (port !== "${PORT}" && !(Number(port) >= 1 && Number(port) <= 65_535))) {
-      return refuse(`.readiness_url must start with http://127.0.0.1:\${PORT} or http://localhost:\${PORT} (or a port number), not ${JSON.stringify(url)}.`);
+    if (port !== "${PORT}") {
+      return refuse(`.readiness_url must start with http://127.0.0.1:\${PORT} or http://localhost:\${PORT}, not ${JSON.stringify(url)}.`);
     }
   }
   if (tcp !== undefined && typeof tcp !== "boolean") return refuse(".readiness_tcp_port must be true or false.");

@@ -6,6 +6,7 @@ import { RunError } from "../factory/problems.ts";
 import { INPUTS_THAT_COUNT } from "../factory/review-rules.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../factory/types.ts";
 import { OWN_EFFORT, TOOL_DEFAULT } from "../models.ts";
+import { runCommand } from "../run-command.ts";
 import { changesBetween, isOwnRecord } from "./branch-head.ts";
 import { installWorktreeLocalExcludes } from "./engines/direct-fix.ts";
 import { type LaneScope, projectDirIn, refusedChanges, runGit, withWorktreeLock } from "./lanes.ts";
@@ -29,6 +30,8 @@ export interface ResolveMergeConflictOptions {
   oursSha: string;
   /** Second parent being merged in (e.g. groupHead or new baseSha). */
   theirsSha: string;
+  /** Optional explicit 3-way merge base (e.g. verifiedBaseSha after a parent squash merge) so reverted parent changes are never resurrected. */
+  mergeBaseSha?: string;
   commitMessage: string;
   /** What may be changed. Paths count from the project. */
   allowedOutputPaths: string[];
@@ -128,14 +131,29 @@ async function resolveIn(
   const fromProject = (file: string): string => path.posix.relative(project, file);
 
   // --- The conflict ---
-  const merge = runGit([...PLAIN_MERGE, ...COORDINATOR, "merge", "--no-commit", "--no-ff", theirsSha], top);
-  if (merge.ok) return refuse("not_conflicted", `Git can merge ${theirsSha.slice(0, 8)} into ${oursSha.slice(0, 8)} by itself.`);
-  const conflicted = unmergedIn(top);
-  if (conflicted.length === 0) return refuse("git_error", `git merge failed without a conflict: ${merge.stderr || merge.stdout}`);
+  let conflicted: string[];
+  let mergedTree: string;
+  if (opts.mergeBaseSha) {
+    const probe = runCommand(["git", ...PLAIN_MERGE, "merge-tree", "--write-tree", "--name-only", "-z", "-X", "no-renames", `--merge-base=${opts.mergeBaseSha}`, oursSha, theirsSha], { cwd: top });
+    if (probe.exitCode === 0) return refuse("not_conflicted", `Git can merge ${theirsSha.slice(0, 8)} into ${oursSha.slice(0, 8)} by itself.`);
+    const parts = probe.stdout.toString("utf8").split("\0");
+    mergedTree = parts[0] ?? "";
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(mergedTree)) return refuse("git_error", `git merge-tree returned no tree: ${probe.stderr.toString("utf8").trim()}`);
+    const end = parts.indexOf("", 1);
+    conflicted = (end === -1 ? parts.slice(1) : parts.slice(1, end)).filter(Boolean);
+    if (conflicted.length === 0) return refuse("git_error", `git merge-tree failed without a conflict: ${probe.stderr.toString("utf8").trim()}`);
+    const checkedOut = runGit([...WITHOUT_HOOKS, "read-tree", "--reset", "-u", mergedTree], top);
+    if (!checkedOut.ok) return refuse("git_error", `git read-tree failed: ${checkedOut.stderr}`);
+  } else {
+    const merge = runGit([...PLAIN_MERGE, ...COORDINATOR, "merge", "--no-commit", "--no-ff", "-X", "no-renames", theirsSha], top);
+    if (merge.ok) return refuse("not_conflicted", `Git can merge ${theirsSha.slice(0, 8)} into ${oursSha.slice(0, 8)} by itself.`);
+    conflicted = unmergedIn(top);
+    if (conflicted.length === 0) return refuse("git_error", `git merge failed without a conflict: ${merge.stderr || merge.stdout}`);
+    // The same merge as a tree, with the markers in it. What differs from it afterwards is what the agent did
+    mergedTree = runGit([...PLAIN_MERGE, "merge-tree", "--write-tree", "-X", "no-renames", oursSha, theirsSha], top).stdout.split(/\r?\n/, 1)[0];
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(mergedTree)) return refuse("git_error", "git merge-tree returned no tree.");
+  }
   const resolvedFiles = conflicted.map(fromProject);
-  // The same merge as a tree, with the markers in it. What differs from it afterwards is what the agent did
-  const mergedTree = runGit([...PLAIN_MERGE, "merge-tree", "--write-tree", oursSha, theirsSha], top).stdout.split(/\r?\n/, 1)[0];
-  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(mergedTree)) return refuse("git_error", "git merge-tree returned no tree.");
 
   const scope: LaneScope = { initiativeId, outputPaths, protectedPaths };
   const between = changesBetween(workDir, oursSha, theirsSha);
@@ -172,7 +190,8 @@ async function resolveIn(
 
   // --- What it left ---
   // `git add -A` also settles a conflict that nobody looked at, for example a file that one side deleted
-  const untouched = unmergedIn(top).filter((file) => {
+  const pendingCheck = opts.mergeBaseSha ? conflicted : unmergedIn(top);
+  const untouched = pendingCheck.filter((file) => {
     const old = before.get(file) ?? null;
     const now = readInside(top, file);
     return old === null || now === null ? old === now : old.equals(now);

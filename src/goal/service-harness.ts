@@ -153,7 +153,7 @@ export async function withServiceHarness<T>(
     try {
       child = spawn(argv[0], argv.slice(1), { cwd, env, detached: true, stdio: ["ignore", logFd, logFd] });
       child.once("error", (err) => end(`could not be started: ${err.message}`));
-      child.once("exit", (code, signal) => end(`ended with ${signal ? `signal ${signal}` : `exit code ${code}`} before it was ready`));
+      child.once("exit", (code, signal) => end(`ended with ${signal ? `signal ${signal}` : `exit code ${code}`}`));
     } catch (err) {
       end(`could not be started: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -167,11 +167,16 @@ export async function withServiceHarness<T>(
       const signal = AbortSignal.any([whenEnded.signal, AbortSignal.timeout(Math.max(1, Math.min(PROBE_TIMEOUT_MS, Math.ceil(leftMs))))]);
       const ready = !ended && (await isReady(port, readinessUrl ? new URL(readinessUrl) : null, signal));
       // Looked at after the probe too: another program on that port can answer for a service that has ended
-      if (ended) throw new ServiceHarnessError(`${name} ${ended}.${logTail(logPath)}`, false);
+      if (ended) throw new ServiceHarnessError(`${name} ${ended} before it was ready.${logTail(logPath)}`, false);
       if (ready) break;
       await Bun.sleep(POLL_MS);
     }
-    return await fn({ port, readinessUrl, logPath });
+    const result = await fn({ port, readinessUrl, logPath });
+    if (ended || (child && (child.exitCode !== null || child.signalCode !== null))) {
+      const why = ended ?? (child?.signalCode ? `ended with signal ${child.signalCode}` : `ended with exit code ${child?.exitCode}`);
+      throw new ServiceHarnessError(`${name} ${why} while the check was running.${logTail(logPath)}`, false);
+    }
+    return result;
   } finally {
     const pid = child?.pid;
     if (pid && !groupIsGone) {
