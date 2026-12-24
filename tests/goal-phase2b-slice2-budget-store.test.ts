@@ -145,8 +145,8 @@ describe("Version 6 of the goal's database", () => {
 
       for (let time = 0; time < 2; time++) {
         store = new GoalStore(dir, "p", "g");
-        expect([GOAL_DB_VERSION, versionOf()]).toEqual([6, 6]);
-        expect(columnsOf("goal_groups").slice(-4)).toEqual(["worktree_dir", "branch_name", "integrated_sha", "integration_intent_json"]);
+        expect([GOAL_DB_VERSION, versionOf()]).toEqual([7, 7]);
+        expect(columnsOf("goal_groups")).toEqual(expect.arrayContaining(["worktree_dir", "branch_name", "integrated_sha", "integration_intent_json"]));
         expect(columnsOf("goal_runs").filter((c) => c === "max_parallel_groups")).toHaveLength(1);
         expect(store.getRun("g")).toMatchObject({ candidateSha: "cand", spentUsd: 2.5, maxParallelGroups: null });
         // Version 1 had no groups
