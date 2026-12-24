@@ -371,10 +371,12 @@ export function resolveGoalDbPath(rootDir: string, projectId: string, goalId: st
 export function getProcessStartTime(pid: number): string | null {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   if (process.platform === "win32") return null;
-  const proc = runCommand(["ps", "-o", "lstart=", "-p", String(pid)], { timeout: 2_000, env: { ...process.env, TZ: "UTC", LC_ALL: "C" } });
-  if (proc.exitCode !== 0) return null;
-  const out = new TextDecoder().decode(proc.stdout).trim();
-  return out || null;
+  try {
+    const proc = runCommand(["ps", "-o", "lstart=", "-p", String(pid)], { timeout: 2_000, env: { ...process.env, TZ: "UTC", LC_ALL: "C" } });
+    return (proc.exitCode === 0 && proc.stdout.toString().trim()) || null;
+  } catch {
+    return null; // Small Linux images have no `ps`
+  }
 }
 
 /** The same moment as versions before the UTC start times wrote it down, so that an upgrade does not take over what still runs. */

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { RunError } from "../factory/problems.ts";
+import type { ResourceGovernor } from "../factory/resource-governor.ts";
 import type { ServiceHarnessSpec } from "./types.ts";
 
 const HOST = "127.0.0.1";
@@ -113,10 +114,18 @@ function logTail(logPath: string): string {
  * process group of its own for that; only a process that leaves the group by itself (`setsid`) is not found again.
  */
 export async function withServiceHarness<T>(
-  opts: { spec: ServiceHarnessSpec; cwd: string; env: Record<string, string>; logPath: string },
+  opts: {
+    spec: ServiceHarnessSpec;
+    cwd: string;
+    env: Record<string, string>;
+    logPath: string;
+    /** Asked before the service starts, and throws when the disk is too full for it. */
+    governor?: Pick<ResourceGovernor, "assertDiskHeadroom">;
+  },
   fn: (ctx: { port: number; readinessUrl: string | null; logPath: string }) => Promise<T>,
 ): Promise<T> {
   const { spec, cwd, logPath } = opts;
+  opts.governor?.assertDiskHeadroom(cwd);
   const port = await allocateFreePort();
   const argv = spec.start_argv.map((arg) => substitutePort(arg, port));
   const readinessUrl = spec.readiness_url ? substitutePort(spec.readiness_url, port) : null;

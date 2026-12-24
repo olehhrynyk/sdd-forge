@@ -24,7 +24,7 @@ import { estimateRemainingCost, rememberEstimate } from "../spend/estimate.ts";
 import { chooseLimit, type CallKey, SpendLimit, SpendLimitReached } from "../spend/limit.ts";
 import { isPaidDriver, type MeterContext, type MeteredBrief, meterDriver } from "../spend/meter.ts";
 import { sliceSpecForTask, writeTaskSpecSlice } from "../spec-slicer.ts";
-import { findToolCommand, runToolCapability } from "../tools-runner.ts";
+import { type AffectedRun, findToolCommand, runToolCapability } from "../tools-runner.ts";
 import type {
   AutonomyRung,
   FactoryDriverId,
@@ -41,6 +41,7 @@ import {
   postBoardGist,
   setBoardActiveRunId,
 } from "./context-board.ts";
+import { HEAVY_LEASE_ENV, ResourceGovernor } from "./resource-governor.ts";
 import { runFactoryDoctor, type McpToolsLister, type ProbeCommandRunner } from "./harness-check.ts";
 import { LiveRunTracker } from "./live-state.ts";
 import { createDriver, type MockWorkerHandler } from "./drivers/index.ts";
@@ -112,6 +113,7 @@ import type { FactoryRunResult, FactoryTimelineEntry, TokenUsage, WorkerBrief, W
 import { createVcsAdapter, stampVerificationAttestation, type VcsAdapter } from "./vcs/index.ts";
 import {
   acquireInitiativeWorktree,
+  affectedSince,
   captureWorktreeTreeSha,
   cleanupTaskWorktree,
   createTaskWorktree,
@@ -122,6 +124,7 @@ import {
   prepareWorktree,
   projectOnBranch,
   releaseInitiativeWorktree,
+  rememberFiles,
   slugifyBranchPart,
   syncInitiativeStateToRoot,
   type InitiativeWorktree,
@@ -699,7 +702,15 @@ export interface RunFactoryOptions {
   runDoubtCritic?: boolean;
   /** Optional live progress callback invoked as each worker starts/finishes */
   onEvent?: (message: string) => void;
+  /**
+   * Shares this computer with other SDD runs. Left out: one of its own, which holds back agents only when they are real, so
+   * that a run with stand-ins does not depend on how busy the computer is.
+   */
+  governor?: ResourceGovernor;
 }
+
+/** Tests at once, at most, on a computer that has room for them. */
+const MAX_TEST_CONCURRENCY = 4;
 
 function sanitizeTsvCell(value: string, maxLen = 240): string {
   return value.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim().slice(0, maxLen);
@@ -1282,6 +1293,13 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       return limited.dispatch({ ...brief, modelChosen: brief.model !== TOOL_DEFAULT });
     },
   });
+  let ownGovernor: ResourceGovernor | undefined;
+  /** Made when it is first asked, because it writes to the folder that all runs share. */
+  const governorOf = (): ResourceGovernor => options.governor ?? (ownGovernor ??= new ResourceGovernor({ onWaiting: options.onEvent }));
+  const testConcurrency = () => governorOf().recommendedConcurrency(rootDir, MAX_TEST_CONCURRENCY);
+  /** Whether agents of this driver wait for room on the computer. Under a coordinator its own driver already sees to that. */
+  const isGoverned = (id: FactoryDriverId): boolean =>
+    !managed && !options.dryRun && (options.governor !== undefined || (id !== "mock" && !options.driver));
   const limitDriver = (unmetered: WorkerDriver): WorkerDriver => {
     const metered = meterDriver(unmetered, spendContext);
     const decorated = managed?.decorateDriver ? managed.decorateDriver(metered) : metered;
@@ -1300,7 +1318,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     const needSlot = typeof maxGlobalLlmWorkers === "number" && maxGlobalLlmWorkers > 0;
     const needBp = useBackpressure && (raw.id !== "mock" || Boolean(options.enableBackpressure));
     const needBriefEnrich = silenceTimeoutMs > 0 || Boolean(mcpPolicy) || contextBoardDigestEnabled || Boolean(liveTracker);
-    if (!needSlot && !needBp && !needBriefEnrich) return raw;
+    const governed = isGoverned(raw.id);
+    if (!needSlot && !needBp && !needBriefEnrich && !governed) return raw;
     return {
       id: raw.id,
       async dispatch(brief: WorkerBrief) {
@@ -1339,7 +1358,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               : {}),
           };
         }
-        const execOnce = async () => {
+        const runOnce = async (enrichedBrief: WorkerBrief) => {
           liveTracker?.registerWorker({
             workerKey,
             step: step || 1,
@@ -1373,6 +1392,22 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             liveTracker?.unregisterWorker(workerKey);
           }
         };
+        // Agents that only read are light. The slot is the outer one, so who waits for it keeps no agent of this tool from working
+        const execOnce = () =>
+          !governed || enrichedBrief.accessMode === "readonly"
+            ? runOnce(enrichedBrief)
+            : governorOf().withHeavySlot(
+                { targetDir: enrichedBrief.cwd, owner: workerKey, runId: enrichedBrief.runId, maxParallel },
+                (lease) =>
+                  runOnce({
+                    ...enrichedBrief,
+                    extraEnv: { ...enrichedBrief.extraEnv, [HEAVY_LEASE_ENV]: lease.leaseId },
+                    onSpawn: (pid) => {
+                      lease.attachWorker?.(pid);
+                      enrichedBrief.onSpawn?.(pid);
+                    },
+                  }),
+              );
         if (!needBp) return execOnce();
         return dispatchWithBackpressure(execOnce, enrichedBrief, {
           stateDir: resolveGlobalStateDir(),
@@ -1515,6 +1550,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const timeline: FactoryTimelineEntry[] = [];
   let fixCyclesUsed = 0;
   let stage5FixCyclesUsed = 0;
+  /** The files before the repairs of this stage that no test has looked at yet. Null without any. */
+  let beforeStage5Fix: ReturnType<typeof rememberFiles> = null;
   /** Not the same as "after the first cycle": failed tests cause a repair before any reviewer has looked. */
   let lastFixReview = null as FixReview | null;
   const phaseFixCyclesByStage: Record<string, number> = {};
@@ -3935,9 +3972,12 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       const { driver: implDriver, driverId: implDriverId } = getDriverForRole("implementer");
       const { model, effort } = roleModel(project, "implementer", implDriverId);
       const taskCall: CallKey = { role: "implementer", stage: "implementation", driver: implDriverId, model, effort };
-      const affordable = spendLimit.howManyFit(taskCall, maxParallel);
+      const wanted = Math.min(maxParallel, action.tasks.length);
+      const dynamicParallel = isGoverned(implDriverId) ? governorOf().recommendedConcurrency(rootDir, wanted) : wanted;
+      if (dynamicParallel < wanted) options.onEvent?.(`[RESOURCES] ${dynamicParallel} task(s) at a time instead of ${wanted}: this computer is short of processor time, memory or disk space.`);
+      const affordable = spendLimit.howManyFit(taskCall, dynamicParallel);
       if (affordable === 0) return stopForMoney(spendLimit.explain(`task ${action.tasks[0]?.id}`, [taskCall]));
-      if (affordable < Math.min(maxParallel, action.tasks.length)) options.onEvent?.(`[SPEND] ${affordable} task(s) at a time: more could go over the limit of $${maxCostUsd?.toFixed(2)}.`);
+      if (affordable < dynamicParallel) options.onEvent?.(`[SPEND] ${affordable} task(s) at a time: more could go over the limit of $${maxCostUsd?.toFixed(2)}.`);
       const batch = action.tasks.slice(0, affordable);
       // A worker writing to a file with someone's uncommitted edits would mix the two beyond separating
       const heldFiles = [...listHeldProjectFiles(rootDir), ...(landing ? listUncommittedUserFiles(landing) : [])];
@@ -4030,6 +4070,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           message: `starting wave ${action.waveIndex} tasks [${batch.map((t) => t.id).join(", ")}]`,
         });
       }
+      const beforeWave = runsTestGate && reviewEveryPhase ? rememberFiles(rootDir) : null;
       const worktrees: TaskWorktree[] = [];
       const unmerged = new Set<TaskWorktree>();
       try {
@@ -4382,6 +4423,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               const waveTestRes = await withRecordsKept(() => runToolCapability(rootDir, "test_runner", {
                 stage: "implementation",
                 timeoutMs: Math.min(workerTimeoutMs, 180_000),
+                affected: affectedSince(rootDir, beforeWave), // Only a quick look: all tests run before the final reviews
+                maxConcurrency: testConcurrency(),
               }));
               if (waveTestRes.ran) {
                 const ranAt = new Date().toISOString();
@@ -4937,10 +4980,16 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     if (action.kind === "RUN_TWO_AXIS_REVIEW") {
       // IMP-005: Mechanical `.sdd/tools.yaml#capabilities.test_runner` pre-review gate ($0.00 LLM cost on broken merges/fixes)
       if (runsTestGate) {
-        const testGateRes = await withRecordsKept(() => runToolCapability(rootDir, "test_runner", {
+        const runTests = (affected?: AffectedRun) => withRecordsKept(() => runToolCapability(rootDir, "test_runner", {
           stage: "validation",
           timeoutMs: Math.min(workerTimeoutMs, 180_000),
+          affected,
+          maxConcurrency: testConcurrency(),
         }));
+        // After a repair, first the tests it affects: a bad one shows in seconds. Only a pass of all tests opens the reviews
+        const quickRes = await runTests(affectedSince(rootDir, beforeStage5Fix));
+        const testGateRes = quickRes.narrowed && quickRes.ok ? await runTests() : quickRes;
+        beforeStage5Fix = null;
         if (testGateRes.ran) {
           const reloadedPre = loadProject(rootDir, loadOpts);
           reloadedPre.context.checks = reloadedPre.context.checks ?? {};
@@ -5678,6 +5727,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         preserveVerified: scope.preserveVerified.length > 0 ? scope.preserveVerified : undefined,
         rejectedApproaches: priorRejected.length > 0 ? priorRejected : undefined,
       };
+      if (runsTestGate) beforeStage5Fix ??= rememberFiles(rootDir);
       const fixEdit = managed && await runManagedRepair({
         taskId: "review-fix",
         stage: "fix_cycle",

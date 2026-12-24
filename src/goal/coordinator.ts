@@ -960,7 +960,7 @@ const runCombinedTests = async (s: GoalSession, runId: string, commitSha: string
     const setupProblem = await prepareWorktree(rootDir, testDir, opts.onEvent, { env });
     const after = changedBy("worktree_setup changed the checkout");
     if (after || setupProblem) return { ...nothing, changed: after, notReady: setupProblem };
-    const tests = await runToolCapability(testDir, "test_runner", { timeoutMs: COMBINED_TESTS_TIMEOUT_MS, env });
+    const tests = await runToolCapability(testDir, "test_runner", { timeoutMs: COMBINED_TESTS_TIMEOUT_MS, env, maxConcurrency: s.governor.recommendedConcurrency(testDir, 4) });
     if (!tests.ran) return { ...nothing, notReady: `The tests did not run: ${tests.skippedReason}.` };
     return { ...nothing, tests, changed: changedBy(`'${command}' changed the checkout`) };
   });
@@ -1087,6 +1087,7 @@ async function verifyAfterMerge(s: GoalSession, merged: GoalRunRecord, bundle: R
     priorVerifiedTreeSha: run.candidateTreeSha,
     noProofCache: opts.noProofCache,
     now: s.now,
+    governor: s.governor,
   });
   // Whatever the verdict is: from now on the goal is judged by the merged tree and not by the candidate
   const postMergeTreeSha = verified.treeSha;
@@ -2544,6 +2545,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       verifiedBaseSha: run.baseSha,
       noProofCache: opts.noProofCache,
       now,
+      governor,
     });
     lastProofs = verifyRes.proofs;
 

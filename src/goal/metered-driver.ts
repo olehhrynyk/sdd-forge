@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { notInstalled, RunError } from "../factory/problems.ts";
-import type { ResourceGovernor, ResourceLeaseHandle } from "../factory/resource-governor.ts";
+import { HEAVY_LEASE_ENV, type ResourceGovernor, type ResourceLeaseHandle } from "../factory/resource-governor.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../factory/types.ts";
 import { captureWorktreeTreeSha } from "../factory/worktree.ts";
 import { type LimitOrigin, SpendLimit, SpendLimitReached } from "../spend/limit.ts";
@@ -49,8 +49,6 @@ export interface GoalMeteredDriverOptions {
 /** What an engine hands on to the meter when it builds a group next to others. */
 export type GoalLaneOptions = Pick<GoalMeteredDriverOptions, "maxParallel" | "activeLanes" | "signal" | "onWaitForBudget" | "onSettled">;
 
-/** Set for a worker that has the heavy slot, so that an SDD run inside it does not wait for a slot of its own. */
-const LEASE_ENV = "SDD_HEAVY_LEASE_ID";
 const BUDGET_POLL_MS = 1_000;
 /**
  * The tools that stop at `maxCostUsd`. They notice it only after the answer that took them there, so next to others a call is
@@ -273,7 +271,7 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
         attemptId,
         maxCostUsd,
         onAttemptStart: undefined, // It was asked when the money was set aside
-        ...(lease ? { extraEnv: { ...brief.extraEnv, [LEASE_ENV]: lease.leaseId } } : {}),
+        ...(lease ? { extraEnv: { ...brief.extraEnv, [HEAVY_LEASE_ENV]: lease.leaseId } } : {}),
         onAttemptSettled: (attempt: SettledAttempt) => {
           costUsd = attempt.costUsd;
           brief.onAttemptSettled?.(attempt);

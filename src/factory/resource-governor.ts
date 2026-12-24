@@ -76,7 +76,7 @@ const DEFAULT_MIN_FREE_DISK_BYTES = 5 * 1024 * 1024 * 1024;
 const DEFAULT_MIN_AVAILABLE_MEM_BYTES = 1 * 1024 * 1024 * 1024;
 
 /** Set by an SDD run for the SDD runs that its worker starts, which then share its slot. */
-const INHERITED_LEASE_ENV = "SDD_HEAVY_LEASE_ID";
+export const HEAVY_LEASE_ENV = "SDD_HEAVY_LEASE_ID";
 
 /** Added to `heavy_leases` later. Versions without them keep working with the table, and with slot 0. */
 const ADDED_LEASE_COLUMNS = {
@@ -109,19 +109,28 @@ const slotNameAt = (index: number): string => `heavy-slot-${index}`;
 /** Takes the write lock before it reads, so that nobody changes what the decision is based on. */
 const inTransaction = <T>(db: Database, work: () => T): T => db.transaction(work).immediate();
 
+/** What a tool of macOS prints, or null. By its full path: `/usr/sbin` is often missing in the `PATH` of cron, CI or a wrapper. */
+function askMacOs(command: string[]): string | null {
+  try {
+    const { exitCode, stdout } = runCommand(command, { timeout: 1_500 });
+    return exitCode === 0 ? stdout.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
 function parseMacOsMemory(): { availableMemoryBytes: number | null; pressure: HostCapacitySnapshot["memoryPressure"] } {
   let pressure: HostCapacitySnapshot["memoryPressure"] = "unknown";
-  const levelProc = runCommand(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], { timeout: 1_500 });
-  if (levelProc.exitCode === 0) {
-    const code = Number(new TextDecoder().decode(levelProc.stdout).trim());
+  const level = askMacOs(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"]);
+  if (level !== null) {
+    const code = Number(level.trim());
     if (code === 1) pressure = "normal";
     else if (code === 2) pressure = "warn";
     else if (code >= 4) pressure = "critical";
   }
 
-  const vmProc = runCommand(["vm_stat"], { timeout: 1_500 });
-  if (vmProc.exitCode !== 0) return { availableMemoryBytes: null, pressure };
-  const text = new TextDecoder().decode(vmProc.stdout);
+  const text = askMacOs(["/usr/bin/vm_stat"]);
+  if (text === null) return { availableMemoryBytes: null, pressure };
   const pageMatch = text.match(/page size of (\d+) bytes/i);
   const pageSize = pageMatch ? Number(pageMatch[1]) : 16_384;
   const readPages = (label: string): number => {
@@ -248,6 +257,34 @@ export class ResourceGovernor {
     const snap = this.probeHostFn(targetDir);
     this.requireDiskFloor(snap);
     return snap;
+  }
+
+  /**
+   * How many of `requestedMax` things may run side by side in one program, such as workers or tests. Never throws and never
+   * waits: when the computer is busy, or cannot be looked at, the answer is 1.
+   */
+  recommendedConcurrency(targetDir: string, requestedMax: number): number {
+    if (!(requestedMax > 1)) return 1;
+    let snap: HostCapacitySnapshot;
+    try {
+      snap = this.probeHostFn(targetDir);
+    } catch {
+      return 1;
+    }
+    if (snap.memoryPressure !== "normal" || snap.loadAvg1m >= snap.cpuCores * 0.85) return 1;
+    const fits = (available: number | null, each: number): number => (available === null || each <= 0 ? requestedMax : available / each);
+    const room = Math.min(requestedMax, snap.cpuCores - snap.loadAvg1m, fits(snap.availableMemoryBytes, this.minAvailableMemoryBytes), fits(snap.freeDiskBytes, this.minFreeDiskBytes));
+    return Math.max(1, Math.floor(room) || 1);
+  }
+
+  /** Runs `fn` in a heavy slot, or in that of the SDD run around this one, and gives it back however `fn` ends. */
+  async withHeavySlot<T>(opts: HeavySlotRequest, fn: (lease: ResourceLeaseHandle) => Promise<T>): Promise<T> {
+    const lease = await this.acquireHeavySlot(opts);
+    try {
+      return await fn(lease);
+    } finally {
+      lease.release();
+    }
   }
 
   private requireDiskFloor(snap: HostCapacitySnapshot): void {
@@ -546,7 +583,7 @@ export class ResourceGovernor {
 
   /** The slot of the SDD run around this one, or null when there is none, or none that is still held. */
   private inheritLease(db: Database, opts: HeavySlotRequest): ResourceLeaseHandle | null {
-    const leaseId = process.env[INHERITED_LEASE_ENV];
+    const leaseId = process.env[HEAVY_LEASE_ENV];
     if (!leaseId) return null;
     const nestedId = `nested-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
     const ownStart = getProcessStartTime(process.pid);

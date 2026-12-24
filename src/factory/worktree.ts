@@ -13,7 +13,7 @@ import {
   withFileLockSync,
   type ConcurrencySlotHandle,
 } from "./concurrency.ts";
-import { runToolCapability } from "../tools-runner.ts";
+import { type AffectedRun, runToolCapability } from "../tools-runner.ts";
 import { RunError } from "./problems.ts";
 import type { DiffFileChange } from "./scope-guard.ts";
 import { listUncommittedFactoryFiles, stashFactoryChanges, unstageHeldFiles } from "./user-changes.ts";
@@ -242,6 +242,26 @@ export function listWorktreeChangesFromBase(
     });
   }
   return changes;
+}
+
+/** The files of a checkout at one moment, committed or not. Null when git cannot tell. */
+export function rememberFiles(rootDir: string): { commitSha: string; treeSha: string } | null {
+  try {
+    return { commitSha: checkedGit(["rev-parse", "--verify", "HEAD"], rootDir), treeSha: captureWorktreeTreeSha(rootDir) };
+  } catch {
+    return null;
+  }
+}
+
+/** What `runToolCapability` needs to test only what changed since then. Undefined when that cannot be told, so that everything is tested. */
+export function affectedSince(rootDir: string, before: ReturnType<typeof rememberFiles>): AffectedRun | undefined {
+  if (!before) return undefined;
+  try {
+    const changedFiles = listWorktreeChangesFromBase(rootDir, before.treeSha).map((change) => change.path).filter((file) => !isFactoryRecord(file));
+    return { changedFiles, baseSha: before.commitSha, noE2e: true };
+  } catch {
+    return undefined;
+  }
 }
 
 /** Integrate exactly the tree that passed the audit, regardless of the worker's commit history. */

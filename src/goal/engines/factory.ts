@@ -389,6 +389,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     roleDrivers: effectiveRoleDrivers,
     roleDriverInstances: Object.keys(effectiveRoleDriverInstances).length > 0 ? effectiveRoleDriverInstances : undefined,
     mockHandler: opts.mockHandler,
+    governor: opts.governor,
     preset: opts.preset,
     model: effectiveModelFlag,
     effort: effectiveEffortFlag,

@@ -448,6 +448,8 @@ export function computeDefectSignature(
       const ev = String(i.evidence ?? "").split(":")[0].trim().toLowerCase();
       const desc = String(i.description ?? "")
         .toLowerCase()
+        // Follows the load of the computer, so the same failure of a test command can come with another number
+        .replace(/ --(parallel|max-concurrency)=\d+/g, "")
         .replace(/[^a-z0-9]+/g, " ")
         .trim()
         .slice(0, 120);

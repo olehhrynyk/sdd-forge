@@ -20,6 +20,10 @@
             "items": { "type": "string" }
           },
           "command": { "type": "string" },
+          "affected_command": {
+            "type": "string",
+            "description": "test_runner: a quicker command for the checks between two steps of the work, for example `jest --findRelatedTests {files}`. {files} stands for the changed files and {base} for the commit to compare with. `command` still runs before the final reviews"
+          },
           "args": {
             "type": "array",
             "items": { "type": "string" }

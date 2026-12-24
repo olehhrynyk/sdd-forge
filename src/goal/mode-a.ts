@@ -427,7 +427,7 @@ class ModeA {
     const { opts, now } = this.host;
     const verified = await verifyCandidateOutcomes({
       rootDir: this.rootDir, store: this.store, spec, specSha, plan: verificationPlan, verificationPlanSha, executionPlanSha, planRevision: g.planRevision, runId: g.runId,
-      candidateSha: g.candidateSha!, verifiedBaseSha: g.verifiedBaseSha, groupId: g.groupId, outcomeIds: this.spec(g.groupId).outcome_ids, noProofCache: opts.noProofCache, now,
+      candidateSha: g.candidateSha!, verifiedBaseSha: g.verifiedBaseSha, groupId: g.groupId, outcomeIds: this.spec(g.groupId).outcome_ids, noProofCache: opts.noProofCache, now, governor: this.host.governor,
     });
     if (verified.status === "VERIFIED") {
       this.update(g, { deliveryPhase: g.prId ? "retarget_pending" : "verified_ready", deliveryProblemCode: null, deliveryProblemDetail: null });
@@ -1338,7 +1338,7 @@ class ModeA {
     const { spec, specSha, verificationPlan, verificationPlanSha, executionPlanSha } = this.inputs;
     const verified = await verifyCandidateOutcomes({
       rootDir, store: this.store, spec, specSha, plan: verificationPlan, verificationPlanSha, executionPlanSha, planRevision: run.planRevision, candidateSha: mergedSha, runId: run.runId, groupId: null,
-      noProofCache: this.host.opts.noProofCache, now: this.host.now,
+      noProofCache: this.host.opts.noProofCache, now: this.host.now, governor: this.host.governor,
     });
     const stay = (halt: Halt) => this.stop({ deliveryPhase: "post_merge_verifying", postMergeTreeSha: verified.treeSha, ...halt }, verified.proofs);
     const waiting = (problemCode: ProblemCode, problemDetail: string) => stay({ status: "WAITING_FOR_HUMAN", problemCode, problemDetail });

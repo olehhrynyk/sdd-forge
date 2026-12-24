@@ -4,6 +4,7 @@ import path from "node:path";
 import { resolveWorktreesDir } from "../factory/concurrency.ts";
 import { WITHOUT_HOOKS } from "../factory/leftovers.ts";
 import { RunError } from "../factory/problems.ts";
+import type { ResourceGovernor } from "../factory/resource-governor.ts";
 import { runCommand } from "../run-command.ts";
 import { type AllowlistedArgvRunResult, buildAllowlistedVerificationEnv, runArgvAllowlisted } from "../tools-runner.ts";
 import { canonicalJson, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, sha256Text } from "./spec.ts";
@@ -57,6 +58,8 @@ export interface VerifyCandidateOptions {
   noProofCache?: boolean;
   timeoutMs?: number;
   now?: () => Date;
+  /** Refuses a checkout when the disk is too full, and tells the checks how many tests may run at once (`SDD_TEST_CONCURRENCY`). */
+  governor?: ResourceGovernor;
 }
 
 export interface VerifyCandidateResult {
@@ -577,6 +580,7 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       resolveWorktreesDir(),
       `verify-${opts.spec.id}-${binding.outcome_id.replace(/[^a-z0-9._-]+/gi, "-")}-${crypto.randomBytes(4).toString("hex")}`,
     );
+    opts.governor?.assertDiskHeadroom(opts.rootDir);
     // As `withDetachedCheckout` does it: exactly the files of the commit, whatever hooks and sparse checkout the project has
     const add = runGit([...WITHOUT_HOOKS, "-c", "core.sparseCheckout=false", "worktree", "add", "--detach", wtRoot, opts.candidateSha], opts.rootDir);
     if (!add.ok) {
@@ -605,10 +609,14 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       const harness = binding.service_harness;
       // After the checkers were restored, and before anything runs: it throws when the file leads somewhere else
       const truthMap = harness || binding.verification_kind === "qa_browser" || binding.verification_kind === "data_reconcile" ? truthMapFile(verifyCwd) : null;
+      const planEnv = buildAllowlistedVerificationEnv({ allowEnv: binding.allow_env, envValues: binding.env_values }).env;
+      // Not in the proof key: it changes with the load of the computer, and only how fast the check is
+      const concurrencyEnv: Record<string, string> =
+        opts.governor && planEnv.SDD_TEST_CONCURRENCY === undefined ? { SDD_TEST_CONCURRENCY: String(opts.governor.recommendedConcurrency(opts.rootDir, 4)) } : {};
       const runCheck = (checkArgv: string[], envValues: Record<string, string> = {}) =>
         runArgvAllowlisted(verifyCwd, checkArgv, {
           allowEnv: binding.allow_env,
-          envValues: { ...envValues, ...(truthMap ? { SDD_TRUTH_MAP_PATH: truthMap } : {}) },
+          envValues: { ...concurrencyEnv, ...envValues, ...(truthMap ? { SDD_TRUTH_MAP_PATH: truthMap } : {}) },
           timeoutMs: opts.timeoutMs,
         });
       const startedAt = performance.now();
@@ -622,7 +630,7 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
         serviceLog = path.join(opts.store.stateDir, "logs", `service-${inName(opts.spec.id)}-${inName(binding.outcome_id)}-${inName(now().toISOString())}.log`);
         const { env } = buildAllowlistedVerificationEnv({ allowEnv: binding.allow_env });
         try {
-          runRes = await withServiceHarness({ spec: harness, cwd: verifyCwd, env, logPath: serviceLog }, ({ port, readinessUrl }) =>
+          runRes = await withServiceHarness({ spec: harness, cwd: verifyCwd, env, logPath: serviceLog, governor: opts.governor }, ({ port, readinessUrl }) =>
             runCheck(argv.map((arg) => substitutePort(arg, port)), {
               ...Object.fromEntries(Object.entries(binding.env_values ?? {}).map(([name, value]) => [name, substitutePort(value, port)])),
               [harness.port_env ?? "PORT"]: String(port),

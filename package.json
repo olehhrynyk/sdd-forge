@@ -49,7 +49,7 @@
     "report": "bun src/cli.ts report",
     "validate": "bun scripts/validate-sdd.mjs",
     "typecheck": "bun install --frozen-lockfile --silent && tsc -p .",
-    "test": "bun test --timeout 60000 --parallel",
+    "test": "bun test --timeout 60000 --parallel=4 --max-concurrency=4",
     "test:affected": "bun scripts/test-affected.ts",
     "test:fast": "bun scripts/test-affected.ts --no-e2e",
     "test:e2e": "bun e2e/run.ts",

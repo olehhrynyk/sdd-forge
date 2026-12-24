@@ -1,11 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
+import { selectAffectedTestsForRepo } from "./affected-tests.ts";
 
 export interface ToolsCapabilityEntry {
   kind: string;
   description?: string;
   stages?: string[];
   command?: string;
+  /**
+   * `test_runner`: a quicker command for the checks between two steps of the work. `{files}` stands for the changed files
+   * (one argument each, or with commas when it is part of an argument) and `{base}` for the commit to compare with.
+   */
+  affected_command?: string;
   read_only?: boolean;
   required?: boolean;
   /** Files and folders it writes that git ignores, and that `sdd pipeline` keeps on the run's branch all the same. */
@@ -17,11 +23,21 @@ export interface ToolsManifest {
   capabilities?: Record<string, ToolsCapabilityEntry>;
 }
 
+export interface AffectedRun {
+  /** Relative to the project. Without any, everything runs. */
+  changedFiles: string[];
+  baseSha?: string;
+  noE2e?: boolean;
+}
+
 export interface ToolCapabilityRunResult {
   ran: boolean;
   ok: boolean;
   exitCode: number;
+  /** What ran. For a part of the tests it says how many instead of naming them. */
   command: string;
+  /** Only what the changed files affect was checked, so a pass says nothing about the rest. */
+  narrowed?: boolean;
   durationMs: number;
   outputTail: string;
   missingBinary: boolean;
@@ -131,6 +147,83 @@ export function findToolCommand(rootDir: string, capabilityId: string, stage?: s
   return { command };
 }
 
+/** Flags of `bun test` whose value is the next argument. After any other flag, an argument without a dash is a test file. */
+const BUN_TEST_VALUE_FLAGS = new Set([
+  "--timeout", "--rerun-each", "--retry", "--seed", "--max-concurrency", "--parallel-delay", "-t", "--test-name-pattern", "--reporter", "--reporter-outfile", "--path-ignore-patterns", "--preload", "-r",
+]);
+/** With these, some of the tests mean something else than they do among all of them: another folder, another share, or too little coverage. */
+const BUN_TEST_WHOLE_FLAGS = /^--(cwd|coverage|shard|changed)(=|$)/;
+
+/** `bun test` without test files, which can be told to run only some. */
+function runsAllBunTests(rootDir: string, argv: string[]): boolean {
+  if (argv[0] !== "bun" || argv[1] !== "test") return false;
+  for (let i = 2; i < argv.length; i++) {
+    if (!argv[i].startsWith("-") || argv[i] === "--" || BUN_TEST_WHOLE_FLAGS.test(argv[i])) return false;
+    if (BUN_TEST_VALUE_FLAGS.has(argv[i])) i++;
+  }
+  const bunfig = path.join(rootDir, "bunfig.toml");
+  return !fs.existsSync(bunfig) || !/^\s*coverage/m.test(fs.readFileSync(bunfig, "utf8"));
+}
+
+/** `--max-concurrency` limits the tests inside a worker, and `--parallel` alone starts a worker for every core. */
+function limitBunTest(argv: string[], max: number): string[] {
+  const parallel = argv.some((arg) => /^--parallel(=|$)/.test(arg));
+  if (argv[0] !== "bun" || argv[1] !== "test" || !parallel || argv.includes("--")) return argv;
+  const limited = argv.map((arg) => (arg === "--parallel" ? `--parallel=${max}` : arg));
+  return limited.some((arg) => /^--max-concurrency(=|$)/.test(arg)) ? limited : [...limited, `--max-concurrency=${max}`];
+}
+
+interface Invocation {
+  argv: string[];
+  command: string;
+  narrowed?: boolean;
+}
+
+const plural = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? "" : "s"}`;
+
+/** The `affected_command` with its placeholders filled in, or null when something for them is missing. */
+function fillAffectedCommand(template: string, affected: AffectedRun): Invocation | null {
+  const { baseSha } = affected;
+  if (template.includes("{base}") && !baseSha) return null;
+  // A file name must not be taken for a flag
+  const files = affected.changedFiles.map((file) => (file.startsWith("-") ? `./${file}` : file));
+  const command = `${template.replaceAll("{base}", baseSha ?? "")} (${plural(files.length, "changed file")})`;
+  if (!hasUnquotedShellOperators(template)) {
+    const argv = parseCommandArgs(template).flatMap((arg) =>
+      arg === "{files}" ? files : [arg.replaceAll("{base}", () => baseSha ?? "").replaceAll("{files}", () => files.join(","))],
+    );
+    return { argv, command, narrowed: true };
+  }
+  // The shell gets the files as "$@" and the commit as "$0", so nothing in a file name is ever read as a command
+  if (process.platform === "win32") return template.includes("{files}") || template.includes("{base}") ? null : { argv: ["cmd", "/c", template], command, narrowed: true };
+  const script = template.replaceAll("{base}", () => '"$0"').replaceAll("{files}", () => '"$@"');
+  return { argv: ["sh", "-c", script, baseSha ?? "sh", ...files], command, narrowed: true };
+}
+
+/** What to start for a capability: all of it, or, when it can be told, only what the changed files affect. */
+function invocationOf(rootDir: string, capabilityId: string, command: string, opts: { affected?: AffectedRun; maxConcurrency?: number }): Invocation {
+  const limit = (argv: string[]): string[] => (opts.maxConcurrency === undefined ? argv : limitBunTest(argv, opts.maxConcurrency));
+  const { affected } = opts;
+  if (affected && affected.changedFiles.length > 0) {
+    const template = loadToolsManifest(rootDir)?.capabilities?.[capabilityId]?.affected_command?.trim();
+    const filled = template ? fillAffectedCommand(template, affected) : null;
+    if (filled) return { ...filled, argv: limit(filled.argv) };
+  }
+  if (hasUnquotedShellOperators(command)) return { argv: process.platform === "win32" ? ["cmd", "/c", command] : ["sh", "-c", command], command };
+
+  const configured = parseCommandArgs(command);
+  const argv = limit(configured);
+  const shown = argv === configured ? command : argv.join(" ");
+  if (affected && affected.changedFiles.length > 0 && runsAllBunTests(rootDir, configured)) {
+    const { tests, fallbackFull, totalTests } = selectAffectedTestsForRepo(rootDir, affected);
+    // No test at all can also mean that the way to it cannot be seen, so then everything runs
+    if (!fallbackFull && tests.length > 0 && tests.length < totalTests) {
+      return { argv: [...argv, ...tests], command: `${shown} (${tests.length} of ${plural(totalTests, "test file")}, affected by ${plural(affected.changedFiles.length, "changed file")})`, narrowed: true };
+    }
+  }
+  return { argv, command: shown };
+}
+
 /**
  * Executes a declared CLI/script capability from `.sdd/tools.yaml` (e.g. `test_runner`) with
  * proper quoted-argument parsing, bounded timeout termination, and ENOENT/exit-127 classification (IMP-005).
@@ -138,28 +231,35 @@ export function findToolCommand(rootDir: string, capabilityId: string, stage?: s
 export async function runToolCapability(
   rootDir: string,
   capabilityId: string,
-  opts?: { stage?: string; timeoutMs?: number; /** Left out: the environment of this program. */ env?: Record<string, string> },
+  opts?: {
+    stage?: string;
+    timeoutMs?: number;
+    /** Left out: the environment of this program. */
+    env?: Record<string, string>;
+    /** Runs only what these changes affect, when that can be told. `narrowed` in the result says whether it was. */
+    affected?: AffectedRun;
+    /** How many tests may run at once. The command gets it as `SDD_TEST_CONCURRENCY`, and `bun test --parallel` as flags. */
+    maxConcurrency?: number;
+  },
 ): Promise<ToolCapabilityRunResult> {
   const resolvedRoot = path.resolve(rootDir);
-  const { command, skippedReason } = findToolCommand(resolvedRoot, capabilityId, opts?.stage);
-  if (skippedReason) {
-    return { ran: false, ok: true, exitCode: 0, command, durationMs: 0, outputTail: "", missingBinary: false, timedOut: false, skippedReason };
+  const configured = findToolCommand(resolvedRoot, capabilityId, opts?.stage);
+  if (configured.skippedReason) {
+    return { ran: false, ok: true, exitCode: 0, command: configured.command, durationMs: 0, outputTail: "", missingBinary: false, timedOut: false, skippedReason: configured.skippedReason };
   }
 
   const timeoutMs = Math.max(500, opts?.timeoutMs ?? 180_000);
-  const needsShell = hasUnquotedShellOperators(command);
-  const argv = needsShell
-    ? process.platform === "win32"
-      ? ["cmd", "/c", command]
-      : ["sh", "-c", command]
-    : parseCommandArgs(command);
+  const maxConcurrency = Number(opts?.maxConcurrency) >= 1 ? Math.floor(Number(opts?.maxConcurrency)) : undefined;
+  const { argv, command, narrowed } = invocationOf(resolvedRoot, capabilityId, configured.command, { affected: opts?.affected, maxConcurrency });
+  const inheritedEnv = opts?.env ?? process.env; // explicit, so that a PATH changed at runtime (`sdd` itself) is honoured
+  const env = maxConcurrency === undefined ? inheritedEnv : { ...inheritedEnv, SDD_TEST_CONCURRENCY: String(maxConcurrency) };
 
   const start = performance.now();
   let proc: ReturnType<typeof Bun.spawn>;
   try {
     proc = Bun.spawn(argv, {
       cwd: resolvedRoot,
-      env: opts?.env ?? process.env, // explicit, so that a PATH changed at runtime (`sdd` itself) is honoured
+      env,
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -172,6 +272,7 @@ export async function runToolCapability(
       ok: false,
       exitCode: 127,
       command,
+      narrowed,
       durationMs: Math.round(performance.now() - start),
       outputTail: msg.slice(-1500),
       missingBinary: isMissing,
@@ -220,6 +321,7 @@ export async function runToolCapability(
       ok: !timedOut && effectiveExit === 0,
       exitCode: effectiveExit,
       command,
+      narrowed,
       durationMs: Math.round(performance.now() - start),
       outputTail: timedOut ? `Timed out after ${timeoutMs}ms\n${tail}`.trim() : tail,
       missingBinary: !timedOut && missingBinary,
