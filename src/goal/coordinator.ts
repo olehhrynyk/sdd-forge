@@ -16,6 +16,7 @@ import type { RoleFlag } from "../models.ts";
 import { runCommand } from "../run-command.ts";
 import { buildAllowlistedVerificationEnv, findToolCommand, runToolCapability } from "../tools-runner.ts";
 import type { FactoryDriverId, FactoryPresetId, LoadedProject } from "../types.ts";
+import { recoverHead } from "./branch-head.ts";
 import {
   approveExecutionPlan,
   PLAN_GATE_ID,
@@ -49,7 +50,6 @@ import {
   checkoutProblem,
   commitExists,
   decisiveHalt,
-  editsSinceMerge,
   haltOfError,
   headOf,
   integrationState,
@@ -57,13 +57,14 @@ import {
   type Lane,
   type LaneHalt,
   laneOf,
+  leftoversAfterMerge,
   mergeGroup,
   newLane,
-  onlyCheckpointsBetween,
   openLane,
   projectDirIn,
   removeLane,
   runGit,
+  snapshotCheckout,
   tipOf,
   withDetachedCheckout,
 } from "./lanes.ts";
@@ -368,16 +369,20 @@ function reconcileIntegrations(
         `Nothing was changed. Keep what you need of it, put the branch back with 'git reset --hard ${intent.oldHeadSha.slice(0, 12)}' in ${wt.workDir}, and resume.`;
       return { unclear, quarantinedPatchPath };
     }
-    const edits = editsSinceMerge(wt.worktreeDir, intent.oldHeadSha, tip);
-    if (edits) {
-      quarantinedPatchPath = store.writeQuarantinePatch(`after-merge-${group.groupId}`, edits.patch);
-      onEvent?.(`[RECOVERY] Quarantined ${edits.files.length} file(s) that were changed after group '${group.groupId}' was merged -> ${quarantinedPatchPath}`);
+    const { clean, patches } = leftoversAfterMerge(wt.worktreeDir, intent.oldHeadSha, tip);
+    // All of them before anything is reset
+    for (const { kind, files, patch } of patches) {
+      const saved = store.writeQuarantinePatch(`integration-recovery-${kind}-${group.groupId}`, patch);
+      // What is only in the index can be what the crash left, so the others are the better one to name
+      if (kind !== "staged" || !quarantinedPatchPath) quarantinedPatchPath = saved;
+      onEvent?.(`[RECOVERY] Quarantined ${files.length} file(s) (${kind}) that were not as in the merge of group '${group.groupId}' -> ${saved}`);
     }
-    const reset = runGit(["reset", "--hard", tip], wt.workDir);
-    if (!reset.ok) throw new RunError("environment", `Cannot reset the goal worktree to the merge of group '${group.groupId}': ${reset.stderr}`);
-    // The patch has the new files as well
-    const cleaned = edits ? runGit(["clean", "-fd"], wt.worktreeDir) : reset;
-    if (!cleaned.ok) throw new RunError("environment", `Cannot clean the goal worktree: ${cleaned.stderr}`);
+    if (!clean) {
+      const reset = runGit(["reset", "--hard", tip], wt.workDir);
+      if (!reset.ok) throw new RunError("environment", `Cannot reset the goal worktree to the merge of group '${group.groupId}': ${reset.stderr}`);
+      const cleaned = patches.length > 0 ? runGit(["clean", "-fd"], wt.worktreeDir) : reset;
+      if (!cleaned.ok) throw new RunError("environment", `Cannot clean the goal worktree: ${cleaned.stderr}`);
+    }
     completeIntegration(rootDir, store, run.goalId, { ...group, groupHash: intent.groupHash ?? group.groupHash }, tip);
     onEvent?.(`[RECOVERY] Group '${group.groupId}' was already merged (${tip.slice(0, 8)}) when the run was interrupted. Finished it.`);
   }
@@ -403,8 +408,19 @@ function completeIntegration(rootDir: string, store: GoalStore, goalId: string, 
     const run = store.getRun(goalId)!;
     if (unseen.length > 0) {
       const known = pendingCombinationOf(run);
-      const groupIds = [...new Set([...(known?.groupIds ?? []), group.groupId, ...unseen])].sort();
-      store.upsertRun({ ...run, pendingCombinationJson: pendingCombinationToJson({ treeSha, outputPaths: known?.outputPaths ?? [], groupIds, passedTreeSha: null, updatedAt: new Date().toISOString() }) });
+      // Groups that have passed together are not to blame when the next ones do not fit, so no repair may touch their files
+      const unsettled = known && !(known.passedTreeSha && known.passedTreeSha === known.treeSha) ? known : null;
+      store.upsertRun({
+        ...run,
+        pendingCombinationJson: pendingCombinationToJson({
+          treeSha,
+          outputPaths: [], // From the plan that is in force when the tests run
+          groupIds: [...new Set([...(unsettled?.groupIds ?? []), group.groupId, ...unseen])].sort(),
+          passedTreeSha: null,
+          ...(unsettled?.migratedNeedsCheck ? { migratedNeedsCheck: true } : {}),
+          updatedAt: new Date().toISOString(),
+        }),
+      });
     }
     return store.completeIntegratedGroup(group, integratedSha, { planRevision: group.planRevision, initiativeId: group.initiativeId });
   });
@@ -1126,6 +1142,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   if (
     existing?.status === "HANDED_OFF" &&
     existing.candidateSha &&
+    !pendingCombinationOf(existing)?.migratedNeedsCheck && // Handed over by a version that did not know that this test was owed
     existing.specSha === bundle.specSha &&
     existing.verificationPlanSha === verificationPlanSha &&
     (existing.executionPlanSha ?? null) === executionPlanSha
@@ -1279,7 +1296,10 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   }
   const refreshTarget = { workDir: wt.workDir, expectedBranch: wt.branchName, runCmd: opts.deliveryRunCmd };
 
-  /** The goal's branch contains the new base. What was merged for us counts as a refresh; what a person merged does not. */
+  /**
+   * The goal's branch contains the new base. What was merged for us counts as a refresh; what a person merged does not. Either
+   * can have changed an artifact that a group was built on, so a planned goal looks at its groups again before it verifies.
+   */
   const takeRefreshedHead = (head: { headSha: string; treeSha: string }, baseSha: string, counts: boolean): GoalRunRecord =>
     store.upsertRun({
       ...run,
@@ -1288,8 +1308,14 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       baseSha,
       // Without a candidate the groups are not finished, for example because the plan changed
       ...(run.candidateSha
-        ? // A person can have changed more than the base. With the old candidate the loop below sees that the branch moved
-          { ...(counts || !loadedPlan ? { candidateSha: head.headSha, candidateTreeSha: head.treeSha } : {}), verifiedBaseSha: null, status: "READY_FOR_VERIFICATION" as const, problemCode: null, problemDetail: null }
+        ? {
+            ...(loadedPlan
+              ? { candidateSha: null, candidateTreeSha: null, status: "PREFLIGHT" as const }
+              : { candidateSha: head.headSha, candidateTreeSha: head.treeSha, status: "READY_FOR_VERIFICATION" as const }),
+            verifiedBaseSha: null,
+            problemCode: null,
+            problemDetail: null,
+          }
         : {}),
     });
 
@@ -1443,18 +1469,13 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
 
   /**
    * What completed groups settled goes to the builders. What this one settles is saved at once, but stays provisional until
-   * `completeGroup`: when the group fails or is planned again, its findings are about code that nobody kept. A group in a
-   * lane is told only about builds that are part of `laneBase`: what others settled meanwhile, or a newer build of the same
-   * group, is about code it does not have.
+   * `completeGroup`: when the group fails or is planned again, its findings are about code that nobody kept. Every builder is
+   * told only about builds that are part of `builtOn`, the commit it goes on from. What others settled meanwhile, a newer
+   * build of the same group, or one that the branch was taken back from is about code it does not have.
    */
-  const findingsOf = (groupId: string, initiativeId: string, laneBase?: string) => {
-    const settled =
-      laneBase === undefined
-        ? store.listSettledFindingsForRun(run.runId)
-        : store.listSettledFindingsForInitiatives(
-            run.runId,
-            store.listGroups(run.runId).filter((g) => g.status === "completed" && isIn(wt.workDir, shaOf(g), laneBase)).map(({ groupId, initiativeId }) => ({ groupId, initiativeId })),
-          );
+  const findingsOf = (groupId: string, initiativeId: string, builtOn: string) => {
+    const builds = new Set(store.listGroups(run.runId).flatMap((g) => (g.status === "completed" ? (shaOf(g) ?? []) : [])));
+    const settled = store.listSettledFindingsByBuildShas(run.runId, [...builds].filter((sha) => isIn(wt.workDir, sha, builtOn)));
     const earlier = settled.map((f) => (f.filePath ? `[${f.filePath}] ${f.summary}` : f.summary));
     return {
       settledFindingsContext: earlier.length > 0 ? earlier : undefined,
@@ -1468,6 +1489,10 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   const isFinished = (res: FactoryEngineRunResult): res is FactoryEngineRunResult & { candidateSha: string; candidateTreeSha: string } =>
     res.status === "READY_FOR_VERIFICATION" && Boolean(res.candidateSha && res.candidateTreeSha);
 
+  /** In the goal's own folder people commit too, so this only finds an edit that a killed run had merged there and not written down. */
+  const findSavedStep = (groupId: string) =>
+    recoverHead({ store, key: { runId: run.runId, planRevision: run.planRevision, groupId }, workDir: wt.workDir, tip: headOf(wt.workDir) });
+
   /** Takes up the repair that is saved with the run. Until it ends, it stays the same one, whatever interrupts it. */
   const runRepair = async (repair: GoalActiveRepair): Promise<GoalCoordinatorResult | null> => {
     const { groupId, initiativeId, groupHash, baseSha } = repair;
@@ -1475,9 +1500,10 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     const broke = overBudget();
     if (broke) return broke;
     run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
+    findSavedStep(groupId);
     const res = await runManagedDirectFixGroup({
       ...engineOptions(),
-      ...findingsOf(groupId, initiativeId),
+      ...findingsOf(groupId, initiativeId, headOf(wt.workDir)),
       initiativeId,
       group: repairGroup(repair),
       groupHash,
@@ -1551,9 +1577,14 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   const planGroups = loadedPlan?.plan.groups ?? [];
   /** Saves for which files the test of the combination is owed, and on which of them it has passed. The scope is what the plan allows now. */
   const saveCombination = (treeSha: string, passedTreeSha: string | null): GoalPendingCombination => {
-    const { groupIds } = pendingCombinationOf(run)!;
-    const outputPaths = [...new Set(planGroups.filter((g) => groupIds.includes(g.id)).flatMap((g) => g.output_paths ?? []))].sort();
-    const combination = { treeSha, outputPaths, groupIds, passedTreeSha, updatedAt: now().toISOString() };
+    const { groupIds, migratedNeedsCheck } = pendingCombinationOf(run)!;
+    const named = planGroups.filter((g) => groupIds.includes(g.id));
+    // An upgraded database can name groups that the plan does not have any more. Then nobody knows whose files do not fit
+    const scope = named.length === 0 && migratedNeedsCheck ? planGroups : named;
+    const outputPaths = [...new Set(scope.flatMap((g) => g.output_paths ?? []))].sort();
+    const combination: GoalPendingCombination = {
+      treeSha, outputPaths, groupIds, passedTreeSha, ...(migratedNeedsCheck && !passedTreeSha ? { migratedNeedsCheck } : {}), updatedAt: now().toISOString(),
+    };
     run = store.upsertRun({ ...run, pendingCombinationJson: pendingCombinationToJson(combination) });
     return combination;
   };
@@ -1588,9 +1619,10 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     const names = groupIds.map((id) => `'${id}'`).join(", ");
     opts.onEvent?.(`[GOAL] Running '${command}' on the combination of ${names}.`);
     const { notReady, tests, changed } = await withDetachedCheckout(rootDir, run.runId, COMBINED_TESTS, candidateSha, async (testDir) => {
+      const pristine = snapshotCheckout(testDir); // Before anything of the project has run here
       const { env } = buildAllowlistedVerificationEnv();
       const changedBy = (what: string): string | null => {
-        const problem = checkoutProblem(testDir, candidateSha, candidateTreeSha);
+        const problem = checkoutProblem(testDir, candidateSha, candidateTreeSha, pristine);
         return problem && `${what}: ${problem}`;
       };
       const nothing = { notReady: null, tests: null, changed: null };
@@ -1663,6 +1695,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       status !== "completed" && baseSha !== null && headSha !== null && hashAt(group, baseSha) === groupHash &&
       canonicalJson(builtOn(group, headSha)) === canonicalJson(builtOn(group, live));
 
+    /** `withoutLane` was saved: the work went on elsewhere or was dropped, and only the number of repairs is left of it. */
+    const isGivenAway = (g: GoalGroupRecord): boolean => g.status !== "completed" && !laneOf(g) && g.baseSha === null && g.headSha === null;
+
     interface Start {
       group: GoalGroupSpec;
       groupHash: string;
@@ -1680,9 +1715,10 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         const kept = g.status !== "executed" || tipOf(wt.workDir, lane.branchName) !== null || (g.headSha !== null && commitExists(wt.workDir, g.headSha));
         return kept && (g.groupHash === liveHash || (isIn(wt.workDir, g.headSha, live) && goesOn(group, live, g)));
       };
-      const begun =
-        store.listGroups(run.runId, run.planRevision).find(isSame) ??
-        store.listGroups(run.runId).filter((g) => g.status !== "completed" && isSame(g)).at(-1);
+      const own = store.listGroups(run.runId, run.planRevision).find(isSame);
+      const others = store.listGroups(run.runId).filter((g) => g.planRevision !== run.planRevision && g.status !== "completed" && isSame(g));
+      // A plan that is back finds the row that its group left behind when it went on under another plan. The work is there
+      const begun = (own && !isGivenAway(own) ? own : null) ?? others.findLast((g) => !isGivenAway(g)) ?? own ?? others.at(-1);
       return { group, begun, groupHash: begun?.groupHash ?? liveHash, lane: begun && begun.status !== "completed" ? laneOf(begun) : null };
     };
     const keyOf = ({ group, groupHash }: Start) => ({ runId: run.runId, planRevision: run.planRevision, groupId: group.id, groupHash, engine: group.engine });
@@ -1736,12 +1772,18 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       const baseSha = begun?.baseSha ?? startHead;
       const previous = store.getGroup(run.runId, run.planRevision, group.id);
       if (previous) dropLane(previous); // It was for something else, or the group would go on in it
-      if (begun && begun.planRevision !== run.planRevision) store.migratePendingEditsForGroup(run.runId, begun.planRevision, run.planRevision, group.id, begun.initiativeId);
       const noLane = { worktreeDir: null, branchName: null, integratedSha: null, integrationIntentJson: null };
-      let current = store.upsertGroup({ ...keyOf(start), ...noLane, initiativeId, status: "executing", baseSha, headSha: startHead, treeSha: null, repairsUsed: begun?.repairsUsed ?? 0 });
+      let current = store.transaction(() => {
+        if (begun && begun.planRevision !== run.planRevision) {
+          store.migratePendingEditsForGroup(run.runId, begun.planRevision, run.planRevision, group.id, begun.initiativeId);
+          store.upsertGroup({ ...begun, ...withoutLane });
+        }
+        return store.upsertGroup({ ...keyOf(start), ...noLane, initiativeId, status: "executing", baseSha, headSha: startHead, treeSha: null, repairsUsed: begun?.repairsUsed ?? 0 });
+      });
+      findSavedStep(group.id);
       const shared = {
         ...engineOptions(),
-        ...findingsOf(group.id, initiativeId),
+        ...findingsOf(group.id, initiativeId, startHead),
         initiativeId,
         groupOutcomes: outcomesOf(group),
         approvedOutputPaths: group.output_paths,
@@ -1812,9 +1854,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       if (tip && !isIn(rootDir, baseSha, tip)) {
         throw new RunError("merge-refused", `Branch '${lane.branchName}' of group '${group.id}' does not contain ${baseSha.slice(0, 8)} any more, where the group began. Put it back with 'git update-ref refs/heads/${lane.branchName} ${begun?.headSha ?? baseSha}', and resume.`);
       }
-      const saved = known ? begun?.headSha : null;
-      // A killed run can have made a checkpoint after it saved the head. Anything else was put there by somebody, and nobody reviewed it
-      if (tip && saved && tip !== saved && !onlyCheckpointsBetween(wt.workDir, saved, tip, initiativeOf(start))) {
+      const saved = known ? (begun?.headSha ?? baseSha) : null;
+      // A killed run can have made one commit more than it saved. Anything else was put there by somebody, and nobody reviewed it
+      if (tip && saved && !recoverHead({ store, key: { runId: run.runId, planRevision: run.planRevision, groupId: group.id }, workDir: wt.workDir, tip, trustedSha: saved })) {
         throw new RunError("merge-refused", `Branch '${lane.branchName}' moved from ${saved.slice(0, 8)} to ${tip.slice(0, 8)} while the group was paused, and nobody has reviewed that. Keep what you need of it, put the branch back with 'git update-ref refs/heads/${lane.branchName} ${saved}', and resume.`);
       }
       const headSha = tip ?? (saved && commitExists(rootDir, saved) ? saved : baseSha);
@@ -1843,16 +1885,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       const runLane = async (lane: OpenLane): Promise<LaneHalt | null> => {
         const { group, groupHash, record, laneDir, baseSha } = lane;
         const { initiativeId } = record;
-        /** Saves how far the lane is, so that the next run knows its own commits from those of others. */
-        const saveHead = () => {
-          const latest = store.getGroup(run.runId, run.planRevision, group.id);
-          const live = headOf(laneDir);
-          if (latest?.status === "executing" && latest.headSha !== live) store.upsertGroup({ ...latest, headSha: live, treeSha: null });
-        };
-        const pause = (status: "executing" | "failed", known: Pick<FactoryEngineRunResult, "candidateSha" | "candidateTreeSha"> = {}) => {
-          const latest = store.getGroup(run.runId, run.planRevision, group.id) ?? record;
-          store.upsertGroup({ ...latest, status, headSha: known.candidateSha ?? headOf(laneDir), treeSha: known.candidateTreeSha ?? null });
-        };
+        /** Leaves the head that the engine has saved: where the branch is now can be the work of somebody else. */
+        const pause = (status: "executing" | "failed", treeSha: string | null = null) =>
+          store.upsertGroup({ ...(store.getGroup(run.runId, run.planRevision, group.id) ?? record), status, treeSha });
         try {
           if (batchAbort.signal.aborted) throw new RunError("run-interrupted", "Another group stopped before this one began.");
           const res = await runManagedDirectFixGroup({
@@ -1866,21 +1901,13 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
             group,
             groupHash,
             explicitBaseSha: baseSha,
+            trustedHeadSha: record.headSha!,
             maxParallel: maxParallelGroups,
-            activeLanes: () => {
-              saveHead(); // Asked right before each call, which can take long
-              return active;
-            },
+            activeLanes: () => active,
             signal: batchAbort.signal,
             onWaitForBudget: bell.wait,
-            onSettled: () => {
-              saveHead();
-              bell.ring();
-            },
-            onEvent: (msg) => {
-              saveHead();
-              opts.onEvent?.(`[${group.id}] ${msg}`);
-            },
+            onSettled: bell.ring,
+            onEvent: (msg) => opts.onEvent?.(`[${group.id}] ${msg}`),
           });
           if (isFinished(res)) {
             store.markGroupExecuted({ ...record, headSha: res.candidateSha, treeSha: res.candidateTreeSha, repairsUsed: res.repairsUsed, artifactDigestsJson: madeAt(group, res.candidateSha) });
@@ -1889,7 +1916,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
           }
           batchAbort.abort();
           const status = statusAfter(res.status);
-          pause(status === "WAITING_FOR_HUMAN" ? "executing" : "failed", res);
+          pause(status === "WAITING_FOR_HUMAN" ? "executing" : "failed", res.candidateTreeSha);
           return { groupId: group.id, status, problemCode: res.problemCode ?? ENGINE_PROBLEMS[res.status], reason: res.reason ?? `halted with ${res.status}.` };
         } catch (err) {
           batchAbort.abort();
