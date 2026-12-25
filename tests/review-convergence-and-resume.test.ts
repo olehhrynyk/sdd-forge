@@ -13,7 +13,7 @@ import type { WorkerBrief, WorkerDriver, WorkerResult } from "../src/factory/typ
 import { openNotes, startFix } from "../src/fix.ts";
 import { approveGoalPlan, runGoal } from "../src/goal/coordinator.ts";
 import { type DirectFixEngineOptions, runManagedDirectFixGroup } from "../src/goal/engines/direct-fix.ts";
-import { runManagedFactoryEngine } from "../src/goal/engines/factory.ts";
+import { injectedFor, runManagedFactoryEngine } from "../src/goal/engines/factory.ts";
 import { saveExecutionPlan } from "../src/goal/plan.ts";
 import { initGoalScaffold, loadGoalBundle, pinCheckerBlobs, saveVerificationPlan } from "../src/goal/spec.ts";
 import { GoalStore } from "../src/goal/store.ts";
@@ -89,6 +89,10 @@ describe("classifyReviewConvergence", () => {
     ["a regression in a changed file", issue("Rename this", "src/total.ts:3")],
     ["a regression that a changed file causes", issue("src/total.ts now returns text, which breaks this caller", "src/caller.ts:3")],
     ["a security hole", issue("SQL injection through the name", "src/db.ts:3")],
+    ["an unauthenticated destructive endpoint", issue("Unauthenticated callers can delete any account.", "src/accounts.ts:14")],
+    ["security evidence on an untouched file", issue("Rename guard check", "src/auth.ts:12 (unauthenticated delete)")],
+    ["an ambiguous behavioral finding on an untouched file", issue("Discount is applied twice on retry", "src/other.ts:8")],
+    ["a spec-axis nit on an untouched file", issue("Cleanup total rounding", "src/other.ts:4", { axis: "spec" })],
     ["a crash", issue("Crash on an empty list", "src/list.ts:3")],
     ["a requirement that is not met", issue("REQ-03 is not implemented", "src/list.ts:3")],
     ["a finding that refers to the spec", issue("Refund rounding does not follow the spec", ".sdd/initiatives/x/spec.md:12", { axis: "spec" })],
@@ -284,7 +288,13 @@ describe("a group of a goal", () => {
     let builds = 0;
     const agent = (by: string) => (brief: WorkerBrief): WorkerResult => {
       calls.push({ brief, by });
-      if (brief.role === "implementer") write(brief.cwd, "src/total.ts", `export const attempt = ${++builds};\n`);
+      if (brief.role === "implementer") {
+        write(
+          brief.cwd,
+          "src/total.ts",
+          `export const attempt = ${++builds};\nexport const total = (prices: number[]) => Math.round(prices.reduce((sum, p) => sum + p * 100, 0)) / 100;\n`,
+        );
+      }
       return { ok: true, summary: "pass", durationMs: 1, ...answer(brief, builds) };
     };
     const outcome = { id: "OUT-1", description: "Keeps half cents", verification_kind: "test" as const };
@@ -337,6 +347,81 @@ describe("a group of a goal", () => {
     expect(issues().map((i) => [i.id, i.severity, i.status])).toEqual([["PREMERGE:T-01:2.W1", "warning", "open"]]); // What was settled is in the archive
     expect(events).toContain("[TIE-BREAKER] Downgraded [R-1] to warning: It is only about style");
     expect(opts.store.listEffects("run1").map((e) => e.metadata.role)).toContain("tie_breaker"); // Counted like every call
+  });
+
+  test("injectedFor never returns an injected driver whose ID mismatches the selected vendor", () => {
+    const stub = (id: WorkerDriver["id"]): WorkerDriver => ({ id, dispatch: async () => ({ ok: true, summary: "", durationMs: 1 }) });
+    const codex = stub("codex-cli");
+    const claude = stub("claude-cli");
+    expect(injectedFor({ code_reviewer: codex, tie_breaker: codex }, "tie_breaker", "claude-cli")).toBeUndefined();
+    expect(injectedFor({ implementer: claude, code_reviewer: codex, tie_breaker: codex }, "tie_breaker", "claude-cli")).toBe(claude);
+    expect(injectedFor({ implementer: codex }, "implementer", "claude-cli")).toBeUndefined();
+    expect(injectedFor({ tie_breaker: codex }, "tie_breaker", "codex-cli")).toBe(codex);
+  });
+
+  scenario("live role overrides with default mock driver still enforce the mechanical test gate", async () => {
+    const { opts } = engine(
+      (brief) => {
+        if (brief.role === "implementer") write(brief.cwd, "src/total.ts", "export const broken = true;\n");
+        return undefined;
+      },
+      { policy: { max_task_repairs: 0 }, instances: { implementer: "claude-cli", code_reviewer: "codex-cli" } },
+    );
+    const res = await runManagedDirectFixGroup(opts);
+    expect(res.status).toBe("BLOCKED");
+  });
+
+  scenario("stage 5 forces an uncached full test run after a repair so glob-based regression tests cannot be skipped", async () => {
+    const dir = makeRepo();
+    write(
+      dir,
+      "tests/glob-guard.test.ts",
+      `import { expect, test } from "bun:test";
+import fs from "node:fs";
+import path from "node:path";
+test("no forbidden token in src/", () => {
+  const srcDir = path.join(import.meta.dir, "../src");
+  for (const file of fs.readdirSync(srcDir)) {
+    const text = fs.readFileSync(path.join(srcDir, file), "utf8");
+    expect(text).not.toContain("FORBIDDEN_SPAWN_SYNC");
+  }
+});
+`,
+    );
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "add glob guard");
+    const { id } = startFix(dir, { what: "Totals drop half a cent" });
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "fix");
+    // Seed a warm passing checkpoint before the repair introduces a violation in src/total.ts
+    const warm = await runToolCapability(dir, "test_runner", { resumeCheckpoint: true });
+    expect(warm.ok).toBe(true);
+    const managed: CoordinatorManagedOptions = {
+      goalRunId: "goal-glob-guard",
+      skipPostMergeStageReviews: true,
+      preMergeReview: async () => ({ ok: true, summary: "fine" }),
+      onCheckpointCommit: (cwd, stage) => void (git(cwd, "add", "-A"), git(cwd, "commit", "-q", "--allow-empty", "-m", stage)),
+    };
+    const result = await runFactory({
+      rootDir: dir,
+      initiativeId: id,
+      driverId: "mock",
+      autonomous: true,
+      runTestGate: true,
+      coordinatorManaged: managed,
+      mockHandler: (brief) => {
+        if (brief.stage === "implementation") {
+          // Fails tests/total.test.ts so Stage 5 enters fix_cycle
+          write(brief.cwd, "src/total.ts", "export const total = () => 0;\n");
+        } else {
+          // Fixes tests/total.test.ts, but violates tests/glob-guard.test.ts (which has no static import of src/total.ts)
+          write(brief.cwd, "src/total.ts", 'export const note = "FORBIDDEN_SPAWN_SYNC";\nexport const total = (prices: number[]) => prices.reduce((sum, p) => sum + p, 0);\n');
+        }
+        return { ok: true, summary: "done", durationMs: 1 };
+      },
+    });
+    expect(result.status).toBe("BLOCKED");
+    expect(result.timeline.filter((t) => t.action.startsWith("TEST_RUNNER_GATE")).every((t) => t.verdict === "FAIL")).toBe(true);
   });
 
   scenario("policy.review_tie_breaker: false leaves the last word to the reviewer", async () => {

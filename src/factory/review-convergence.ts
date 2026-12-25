@@ -42,7 +42,9 @@ export interface ReviewConvergenceResult {
 }
 
 /** Never settled by a rule or by another agent, only by a repair. */
-const SEVERE = /\b(sql injection|xss|rce|command injection|auth bypass|secret leak|credential|data loss|corruption|crash|unhandled exception|security vulnerabilit)/i;
+const SEVERE = /\b(sql injection|xss|rce|csrf|ssrf|command injection|path traversal|auth(?:entication|orization)?\s+bypass|unauthenticated|unauthorized|privilege escalation|access control|idor|arbitrary\s+(?:file|delete|read|write|code)|secret leak|credential|password|api\s*key|token leak|pii|data loss|corruption|crash|panic|deadlock|race condition|unhandled exception|security vulnerabilit|security\b)/i;
+/** Only clearly non-security style/hygiene/refactor nits may be auto-downgraded by the cycle-2+ moving-goalposts heuristic; ambiguous findings stay blocking (fail-closed). */
+const CLEAR_NON_SECURITY_NIT = /\b(rename|naming|style|stylistic|format(?:ting)?|indent(?:ation)?|whitespace|comment(?:s)?|docstring|jsdoc|refactor(?:ing)?|extract\s+(?:helper|function|method|constant)|simplify|readability|readable|clean\s*up|cleanup|nit(?:pick)?|pedantic|cosmetic|prefer(?:ence)?|redundant|unused|verbose|typo|magic number|documentation|docs?)\b/i;
 /** `REQ-03` of a spec or `OUT-1` of a goal. */
 const NAMES_REQUIREMENT = /\b(?:REQ|OUT)-\w/;
 const EDIT_DEMAND = /\b(?:add|write|create|extend|edit|modify|update|rewrite|include)\b[^.;]{0,60}(?:\b(?:tests?|specs?|cases?|coverage|assertions?|files?|docs?|documentation|readme|changelog)\b|\S+\.[a-z]\w{0,9}\b)/i;
@@ -50,7 +52,7 @@ const MISSING_TEST = /\b(?:missing|lacks?|no|needs?|without)\b[^.;]{0,40}\b(?:te
 /** Words that say nothing about what a finding is about. */
 const COMMON_WORDS = new Set("the and for are was not but has have with that this from into when then than its their there still does will would should could must may can any all one only also just".split(" "));
 
-export const isSevere = (issue: ReviewIssueCandidate): boolean => SEVERE.test(`${issue.axis ?? ""} ${issue.description}`);
+export const isSevere = (issue: ReviewIssueCandidate): boolean => SEVERE.test(`${issue.axis ?? ""} ${issue.description} ${issue.evidence ?? ""}`);
 
 /** False for a reviewer that was stopped or cannot be read. What it had found by then is not all there is, so nothing of it may be taken back. */
 export const cameToVerdict = (res: WorkerResult): boolean =>
@@ -113,6 +115,8 @@ export function classifyReviewConvergence(opts: ReviewConvergenceOptions): Revie
   };
   const isMovedGoalpost = (issue: ReviewIssue): boolean => {
     if (cycle < 2 || changed.length === 0 || isSevere(issue) || NAMES_REQUIREMENT.test(issue.description)) return false;
+    // Fail-closed: only auto-downgrade clearly non-security style/hygiene/refactor nits; ambiguous behavioral/security findings stay blocking
+    if (issue.axis === "spec" || !CLEAR_NON_SECURITY_NIT.test(issue.description)) return false;
     // A rule or a requirement is what the finding refers to, not where it is
     const isReference = (file: string) => file.startsWith(".sdd/") || protectedPaths.some((p) => p.startsWith(".sdd/") && sameFile(file, normalizeScopePath(p)));
     const cited = citedFiles(issue.evidence).filter((file) => !isReference(file));

@@ -82,7 +82,9 @@ export const laneOptionsOf = ({ maxParallel, activeLanes, signal, onWaitForBudge
 
 /** The tool that the caller brought along for a role. Whoever settles a dispute works with one that another role has. */
 export function injectedFor(instances: Record<string, WorkerDriver>, role: string, id: FactoryDriverId): WorkerDriver | undefined {
-  if (instances[role] || role !== "tie_breaker") return instances[role];
+  const own = instances[role];
+  if (own && own.id === id) return own;
+  if (role !== "tie_breaker") return undefined;
   return ["implementer", "verifier", "stage_reviewer"].map((r) => instances[r]).find((instance) => instance?.id === id);
 }
 

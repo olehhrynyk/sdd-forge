@@ -1491,8 +1491,13 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const enforceGates = options.enforceStageGatekeepers ?? true;
   const verifyDisk = options.verifyOutputFilesOnDisk ?? true;
   /** Tests run before every review, except in a demo and when the person switched the checks off. */
+  const hasLiveRoleDriver =
+    driverId !== "mock" ||
+    Object.values(options.roleDrivers ?? {}).some((d) => Boolean(d) && d !== "mock") ||
+    Object.values(options.roleDriverInstances ?? {}).some((inst) => Boolean(inst) && inst.id !== "mock") ||
+    Object.values(initialProject.config.factory?.role_drivers ?? {}).some((d) => Boolean(d) && d !== "mock");
   const runsTestGate =
-    !options.dryRun && verifyDisk && (options.runTestGate === true || (enforceGates && driverId !== "mock" && !options.driver));
+    !options.dryRun && verifyDisk && (options.runTestGate === true || (enforceGates && hasLiveRoleDriver && !options.driver));
   const maxSteps = clampFiniteInt(options.maxSteps, 60, 1, 200);
 
   const runId = managed?.goalRunId ?? options._runId ?? (initiativeId ? `factory-${initiativeId}-${Date.now()}` : `factory-${Date.now()}`);
@@ -5160,18 +5165,18 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       let testsPassed = !runsTestGate;
       if (runsTestGate) {
         const repaired = affectedSince(rootDir, beforeStage5Fix);
-        const runTests = (affected?: AffectedRun) => withRecordsKept(() => runToolCapability(rootDir, "test_runner", {
+        const runTests = (affected?: AffectedRun, allowCache = false) => withRecordsKept(() => runToolCapability(rootDir, "test_runner", {
           stage: "validation",
           timeoutMs: Math.min(workerTimeoutMs, 180_000),
           affected,
           maxConcurrency: testConcurrency(),
-          resumeCheckpoint: true,
-          // Only after a repair is it known that this run has seen the other tests pass
-          noCache: !repaired?.changedFiles.length,
+          resumeCheckpoint: allowCache,
+          noCache: !allowCache,
         }));
-        // After a repair, first the tests it affects: a bad one shows in seconds. Only a pass of all tests opens the reviews
-        const quickRes = await runTests(repaired);
-        const testGateRes = quickRes.narrowed && quickRes.ok ? await runTests() : quickRes;
+        // After a repair, first run affected tests with checkpoint for 2s fail-fast.
+        // Before accepting any repaired tree into reviews or gate 5, ALWAYS force an uncached full run so glob-based regression tests cannot be skipped!
+        const quickRes = repaired?.changedFiles.length ? await runTests(repaired, true) : null;
+        const testGateRes = quickRes && !quickRes.ok ? quickRes : await runTests(undefined, false);
         beforeStage5Fix = null;
         testsPassed = testGateRes.ran && testGateRes.ok;
         if (testGateRes.ran) {
