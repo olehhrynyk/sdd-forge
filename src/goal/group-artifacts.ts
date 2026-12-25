@@ -27,6 +27,15 @@ export function savedArtifactOf(store: GoalStore, row: GoalGroupRecord | null | 
   return readVerifiedGroupArtifact({ stateDir: store.stateDir, runId: row.runId, planRevision: row.planRevision, groupId: row.groupId, expectedSha256 });
 }
 
+/** The same, and also whether it was made from what the group would work with now: that tree, that definition and the environment as it is. */
+export function currentArtifactOf(store: GoalStore, group: GoalGroupSpec, row: GoalGroupRecord | null | undefined): VerifiedGroupArtifact {
+  const artifact = savedArtifactOf(store, row);
+  if (!artifact.ok || !row) return artifact;
+  const { baseTreeSha, inputIdentitySha } = artifact.meta;
+  if (baseTreeSha === row.treeSha && inputIdentitySha === artifactInputIdentity(group, row.groupHash, baseTreeSha)) return artifact;
+  return { ok: false, reason: "It was made from something else than the group would work with now." };
+}
+
 /** The same for who cannot go on without it. */
 export function requireArtifactOf(store: GoalStore, { runId, planRevision }: RunKey, groupId: string): Extract<VerifiedGroupArtifact, { ok: true }> {
   const artifact = savedArtifactOf(store, store.getGroup(runId, planRevision, groupId));

@@ -5,6 +5,7 @@ import path from "node:path";
 import { runFactory } from "../src/factory/orchestrator.ts";
 import { buildApprovalPackage } from "../src/factory/reliability.ts";
 import type { WorkerBrief } from "../src/factory/types.ts";
+import { FRAMEWORK_ROOT } from "../src/framework.ts";
 import { loadProject } from "../src/loader.ts";
 import { onboardProject } from "../src/onboard.ts";
 import { resolveSpecialistLenses } from "../src/specialist-lenses.ts";
@@ -179,6 +180,38 @@ describe("IMP-004: Path-Triggered Specialist Lenses", () => {
       expect(pkgMd).toContain("devops-infra");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a checklist is only pointed to when it is really inside the project or the framework", () => {
+    const sandbox = fs.realpathSync(makeTempDir("sdd-lenses-confined-"));
+    try {
+      const dir = path.join(sandbox, "project");
+      onboardProject(WORKSPACE_ROOT, { target: dir, name: "confined", packs: [], runtimes: ["claude-code"] });
+      const outside = path.join(sandbox, "outside");
+      fs.mkdirSync(outside);
+      fs.mkdirSync(path.join(dir, "docs"));
+      for (const file of [path.join(outside, "secret.md"), path.join(sandbox, "project-other.md"), path.join(dir, "docs/own.md")]) fs.writeFileSync(file, "x");
+      fs.symlinkSync(path.join(outside, "secret.md"), path.join(dir, "docs/leaf.md"));
+      fs.symlinkSync(outside, path.join(dir, "docs/folder"));
+      fs.symlinkSync("own.md", path.join(dir, "docs/alias.md"));
+      fs.symlinkSync("nowhere.md", path.join(dir, "docs/broken.md"));
+      const own = ["docs/own.md", "./docs/own.md", "docs/alias.md"];
+      const refused = [path.join(dir, "docs/own.md"), path.join(outside, "secret.md"), "C:\\secret.md", "../outside/secret.md", "../project-other.md", "docs/../../outside/secret.md", "..\\outside\\secret.md", "docs/leaf.md", "docs/folder/secret.md", "docs/broken.md", "docs/missing.md"];
+      const ofFramework = "skills/packs/devops-platform/checklists/devops-platform-gates.md";
+      const loaded = loadProject(dir);
+      const pointers = (usesInstalledFramework: boolean, rootDir = dir) => {
+        const project = { ...loaded, rootDir, usesInstalledFramework, config: { ...loaded.config, review_lenses: [{ id: "own", label: "Own", match_paths: [], invariants: ["r"], checklists: [...own, ...refused, ofFramework] }] } };
+        return resolveSpecialistLenses([], project, ["own"]).checklistPointers;
+      };
+      const copied = ".sdd/packs/devops-platform/checklists/devops-platform-gates.md";
+      expect(pointers(true)).toEqual(["docs/own.md", "docs/alias.md", copied]);
+      expect(pointers(false)).toEqual(["docs/own.md", "docs/alias.md", path.relative(dir, path.join(FRAMEWORK_ROOT, ofFramework))]);
+      // The project itself can be reached through a symlink
+      fs.symlinkSync(dir, path.join(sandbox, "link"));
+      expect(pointers(true, path.join(sandbox, "link"))).toEqual(["docs/own.md", "docs/alias.md", copied]);
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
     }
   });
 });

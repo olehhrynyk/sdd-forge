@@ -241,6 +241,20 @@ describe("The environment of a code-node", () => {
     expect(() => validateCodeNodeEnv()).not.toThrow();
   });
 
+  test("refuses names of connections and credentials, and names that change how a runtime starts", () => {
+    const secrets = [
+      "DATABASE_URL", "database_url", "REDIS_URL", "MONGO_URL", "MONGODB_URI", "POSTGRES_URL", "POSTGRESQL_URL", "MYSQL_URL", "AMQP_URL", "PGPASSWORD", "PGPASSFILE", "NETRC", "SSH_AUTH_SOCK", "DOCKER_CONFIG", "KUBECONFIG", "NPM_TOKEN",
+      "DB_PASS", "DB_USER", "SENTRY_DSN", "SMTP_PWD", "SLACK_WEBHOOK_URL", "TLS_CERT", "SIGNING_KEY", "STRIPE_KEY", "VAULT_CRED", "KAFKA_SESSION", "REDIS_CACHE_URL", "APP_DATABASE_URL_RO", "AZURE_CONNECTION_STRING", "DSN",
+    ];
+    const execution = [
+      "NODE_EXTRA_CA_CERTS", "BUN_INSTALL", "PYTHONHOME", "PYTHONUSERBASE", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH", "RUBYLIB", "GEM_HOME", "GEM_PATH", "PERL5LIB", "npm_config_registry", "YARN_RC", "PNPM_HOME", "GOPROXY", "GOENV", "GOPATH",
+      "RUSTC_WRAPPER", "CARGO_HOME", "CARGO_TARGET_DIR", "ZDOTDIR", "FPATH", "CDPATH", "TEMP", "TMP", "XDG_CONFIG_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_HOME",
+    ];
+    for (const name of secrets) for (const check of [() => validateCodeNodeEnv([name]), () => validateCodeNodeEnv([], { [name]: "x" })]) expect(check).toThrow(/may hold a secret/);
+    for (const name of execution) for (const check of [() => validateCodeNodeEnv([name]), () => validateCodeNodeEnv([], { [name]: "x" })]) expect(check).toThrow(RunError);
+    expect(() => validateCodeNodeEnv(["UPGRADE_URL", "BASE_URL", "DB_NAME", "TEMPLATE", "SCAN_MODE"], { KEYBOARD: "x" })).not.toThrow();
+  });
+
   test("the digest follows the values, not the order or unrelated variables", () => {
     const digest = (env: NodeJS.ProcessEnv, values?: Record<string, string>) => computeCodeNodeEnvDigest(["B", "A"], values, env);
     expect(digest({ A: "1", B: "2" })).toBe(computeCodeNodeEnvDigest(["A", "B"], {}, { A: "1", B: "2", C: "3" }));
@@ -334,6 +348,8 @@ describe("The engine code-node", () => {
     ["changes a file", "echo x >> src/a.ts"],
     ["adds a file", "echo x > new.txt"],
     ["changes a file that git ignores and tracks", "echo x >> ignored/tracked.txt"],
+    ["adds a file that git ignores", "echo x > ignored/new.txt"],
+    ["adds a folder that git ignores", "mkdir -p src/ignored/deep; echo x > src/ignored/deep/new.txt"],
     ["deletes a file", "rm src/a.ts"],
     ["commits", "echo x > new.txt; git add -A; git commit -qm x"],
     ["hides a file in the ignore rules", "mkdir -p .git/info; echo new.txt > .git/info/exclude; echo x > new.txt"],
@@ -343,6 +359,11 @@ describe("The engine code-node", () => {
   ])("fails a command that %s", async (_what, script) => {
     expect(await run(sh(script))).toMatchObject({ status: "BLOCKED", problemCode: "check-failed", reason: expect.stringContaining("read-only") });
     expect(fs.existsSync(path.join(store.stateDir, "artifacts"))).toBe(false);
+  });
+
+  test("git never tidies up the copy in the background, which would look like a change of the command", async () => {
+    const res = await run(sh("git config maintenance.auto; git config gc.auto"));
+    expect(fs.readFileSync(res.artifactPath!, "utf8")).toBe("false\n0\n");
   });
 
   test("temporary files are no change", async () => {

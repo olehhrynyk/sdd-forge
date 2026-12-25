@@ -253,10 +253,14 @@ function parseArchitectAnswer(text: string): ArchitectAnswer {
 const DEPENDENCY_FILE =
   /(?:^|\/)(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|bun\.lockb?|yarn\.lock|pnpm-lock\.yaml|pyproject\.toml|poetry\.lock|uv\.lock|pipfile(?:\.lock)?|setup\.py|requirements(?:-[^/]*)?\.txt|requirements\/(?:[^/]+\/)*[^/]+\.txt|cargo\.(?:toml|lock)|go\.(?:mod|sum)|gemfile(?:\.lock)?)$/i;
 
-/** The blob of a regular file in a commit, or null when there is no such file. */
+/**
+ * The blob of the regular file with exactly this path in a commit, or null when there is no such file. Without
+ * `--literal-pathspecs` git takes a path like `:(top)scan.ts` for another file, and a person would approve the wrong name.
+ */
 function blobAt(rootDir: string, commitSha: string, relPath: string): string | null {
-  const [, blobSha] = git(["ls-tree", "-z", commitSha, "--", relPath], rootDir).match(/^100(?:644|755) blob ([0-9a-f]+)\t/) ?? [];
-  return blobSha ?? null;
+  const listed = git(["--literal-pathspecs", "ls-tree", "-z", commitSha, "--", relPath], rootDir);
+  const [, blobSha, returnedPath] = /^100(?:644|755) blob ([0-9a-f]+)\t([^\0]*)\0$/.exec(listed) ?? [];
+  return blobSha && returnedPath === relPath ? blobSha : null;
 }
 
 function newCheckers(rootDir: string, baseSha: string, raw: unknown[]): DraftChecker[] {

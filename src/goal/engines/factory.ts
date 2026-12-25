@@ -15,7 +15,7 @@ import { createGoalMeteredDriver, type GoalLaneOptions, goalStepId, readonlyCall
 import { DEFAULT_GROUP_ID, type GoalStore } from "../store.ts";
 import type { GoalOutcomeIntent, GoalSpec, VerificationPlan } from "../types.ts";
 import { truthMapPointers } from "../truth-map.ts";
-import { assertOnBranch, changesBetween, commitCheckpoint, specOf } from "../branch-head.ts";
+import { assertOnBranch, changesBetween, commitCheckpoint, isMergeOfEdit, specOf } from "../branch-head.ts";
 import { resolveSpecialistLenses, type SpecialistLensResolution } from "../../specialist-lenses.ts";
 import { decodeObserverHint } from "./artifacts.ts";
 import { installWorktreeLocalExcludes } from "./direct-fix.ts";
@@ -61,6 +61,11 @@ export interface FactoryEngineRunOptions extends GoalLaneOptions {
   initialRepairsUsed?: number;
   /** Called with the new count before each repair starts, to keep it with the group. Left out: it is kept with the goal run. */
   onRepairConsumed?: (repairsUsed: number) => void;
+  /**
+   * `sdd-full` only: called for every commit that it surely made itself, a checkpoint or the merge of a reviewed edit, with
+   * the commit it goes on from. Whatever else is on the branch was put there by somebody.
+   */
+  onOwnCommit?: (from: string, to: string) => void;
   /** What a person wrote while the goal ran (`sdd goal steer`). Only read by the agents: it changes no scope, check or outcome. */
   steeringNotes?: string[];
   /** What the observer made of earlier failures of the group. Only read by the agents, like the notes. */
@@ -425,15 +430,27 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
   const assertBranch = () => {
     if (opts.expectedBranch) assertOnBranch(opts.workDir, opts.expectedBranch);
   };
+  /** Where the branch was right before the merge of an edit. */
+  let mergesInto: string | null = null;
+  const noteMerge = ({ taskId, stage, baseSha }: { taskId: string; stage: string; baseSha: string }) => {
+    const onto = mergesInto;
+    mergesInto = null;
+    const tip = runGit(["rev-parse", "HEAD"], opts.workDir).stdout;
+    const edit = opts.store.getPendingEdit({ runId: opts.goalRunId, planRevision: opts.planRevision, groupId, taskId, stage, baseSha });
+    if (onto && edit && tip !== onto && isMergeOfEdit(opts.workDir, tip, edit, onto)) opts.onOwnCommit?.(onto, tip);
+  };
   /** Once it is planned nobody has a reason to change `spec.md`, whenever that happens: workers and reviewers believe it. */
   const checkpoint = (stage: string, message: string) => {
+    let before = "";
     const refuseOtherSpec = (treeSha: string, from: string) => {
+      before = from;
       if (!changesBetween(opts.workDir, from, treeSha).has(specOf(opts.initiativeId))) return;
       const { current } = loadProject(opts.workDir, { initiativeId: opts.initiativeId }).context.stage;
       if (PRE_IMPLEMENTATION_STAGES.has(stage) || PRE_IMPLEMENTATION_STAGES.has(current)) return;
       throw new RunError("merge-refused", `'${specOf(opts.initiativeId)}' in ${opts.workDir} was changed by somebody else after it was planned, and nobody has reviewed that, so it was not committed. Resume to go on without the change; it is kept as a patch.`);
     };
-    commitCheckpoint(opts.workDir, { stage, message, expectedBranch: opts.expectedBranch, initiativeId: opts.initiativeId, beforeCommit: refuseOtherSpec });
+    const sha = commitCheckpoint(opts.workDir, { stage, message, expectedBranch: opts.expectedBranch, initiativeId: opts.initiativeId, beforeCommit: refuseOtherSpec });
+    if (sha) opts.onOwnCommit?.(before, sha);
   };
   const factoryRes = await runFactory({
     rootDir: opts.workDir,
@@ -522,8 +539,14 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
       allowSameVendorReview: allowSameVendor,
       consumeRepair,
       beforeEdit: assertBranch,
-      beforeMerge: assertBranch,
-      afterMerge: assertBranch,
+      beforeMerge: () => {
+        assertBranch();
+        mergesInto = runGit(["rev-parse", "HEAD"], opts.workDir).stdout;
+      },
+      afterMerge: (edit) => {
+        assertBranch();
+        noteMerge(edit);
+      },
       onCheckpointCommit: (_dir, stage, msg) => checkpoint(stage, msg),
     },
   });

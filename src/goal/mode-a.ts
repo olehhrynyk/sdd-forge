@@ -75,6 +75,13 @@ export interface ModeAInputs {
 
 type Halt = Pick<GoalRunRecord, "status" | "problemCode" | "problemDetail">;
 
+/** The commit a group is built on, and the group whose verified candidate that is. */
+interface ExecutionBase {
+  baseSha: string;
+  stackParentGroupId: string | null;
+  stackParentHeadSha: string | null;
+}
+
 /** What Mode A gets from the coordinator, which holds the owner lock and has checked `gate_plan`. */
 export interface ModeAHost {
   opts: RunGoalOptions;
@@ -419,7 +426,9 @@ class ModeA {
       const base = this.baseFor(group);
       if ("waiting" in base) return void this.notes.set(group.id, { kind: "waiting", status: "WAITING_FOR_HUMAN", problemCode: null, text: base.waiting });
       if (this.reuseEarlier(group, base.baseSha) || group.engine !== "code-node" || !this.lookAtFiles()) return;
-      this.haltGroups([await this.makeArtifact(group, base.baseSha)]);
+      const stale = this.staleInputOf(group);
+      if (stale) return void this.notes.set(group.id, { kind: "waiting", status: "WAITING_FOR_HUMAN", problemCode: null, text: stale.waiting });
+      this.haltGroups([await this.makeArtifact(group, base)]);
     } catch (err) {
       if (!(err instanceof RunError)) throw err;
       this.haltGroups([haltOfError(group.id, err)]);
@@ -428,25 +437,81 @@ class ModeA {
     if (stopped) this.notes.set(group.id, stopped);
   }
 
+  private readersOf(id: string): GoalGroupSpec[] {
+    return this.groups.filter((g) => (g.depends_on ?? []).some((d) => d.from === id && d.reason === "artifact"));
+  }
+  /** Whether something was begun with this artifact that is not simply made again. An artifact that was made from it counts once that is used itself, or is all there will be. */
+  private isUsed(id: string): boolean {
+    return this.readersOf(id).some((reader) => {
+      const row = this.group(reader.id);
+      if (!isArtifactOnlyEngine(reader.engine)) return Boolean(row?.deliveryBranchName || row?.status === "completed");
+      return row?.status === "completed" && (this.readersOf(reader.id).length === 0 || this.isUsed(reader.id));
+    });
+  }
+
+  /** Why an artifact that is there is not what its group would leave on the base as it is now. `waiting`: nobody can tell yet. Null: it is. */
+  private outdated(group: GoalGroupSpec, row: GoalGroupRecord): { again: string } | { waiting: string } | null {
+    const artifact = savedArtifactOf(this.store, row);
+    if (!artifact.ok) return { again: artifact.reason };
+    const { baseTreeSha, inputIdentitySha } = artifact.meta;
+    // Another value of an allowed variable can give another result
+    if (inputIdentitySha !== artifactInputIdentity(group, row.groupHash, baseTreeSha)) return { again: "Its environment has changed." };
+    const base = this.baseFor(group);
+    if ("waiting" in base) return base;
+    if (this.treeOf(base.baseSha) !== baseTreeSha) return { again: `It was made from other files than ${short(base.baseSha)} has.` };
+    return this.hashAt(group, base.baseSha) === row.groupHash ? null : { again: "What it builds on has changed." };
+  }
+
+  /**
+   * Asked right before a group is begun, so that it never gets an artifact of files that were replaced since: one that nothing
+   * was built on yet has to fit the base branch as it is now, or it is made again first. That can cost money, so an artifact
+   * that nobody is about to read is left alone. What is returned says why the group has to wait. Null: it can begin.
+   */
+  private staleInputOf(group: GoalGroupSpec): { waiting: string; again: boolean } | null {
+    const inputs = new Set<string>();
+    const add = ({ depends_on }: GoalGroupSpec): void => {
+      for (const { from, reason } of depends_on ?? []) {
+        if (reason !== "artifact" || inputs.has(from) || !isArtifactOnlyEngine(this.spec(from).engine)) continue;
+        inputs.add(from);
+        add(this.spec(from));
+      }
+    };
+    add(group);
+    for (const input of this.groups.filter((g) => inputs.has(g.id))) {
+      const row = this.group(input.id);
+      if (row?.status !== "completed" || this.isUsed(input.id)) continue;
+      const why = this.outdated(input, row);
+      if (!why) continue;
+      if ("waiting" in why) return { waiting: `it waits for the artifact of '${input.id}', and ${why.waiting}`, again: false };
+      this.event(`The artifact of group '${input.id}' has to be made again before '${group.id}' reads it. ${why.again}`);
+      this.store.upsertGroup({ ...buildFields(row), status: "failed" }); // Nothing may be built on it until it is there again
+      return { waiting: `it waits for '${input.id}', whose artifact has to be made again`, again: true };
+    }
+    return null;
+  }
+
   /**
    * Whether the artifact of a completed group has to be made for the groups that depend on it. Not once one of them was begun:
    * then its bytes are those that were used. A command can bring them back when they are gone; a spike would say something else.
    */
   private async lostArtifact(group: GoalGroupSpec, row: GoalGroupRecord): Promise<boolean> {
     const artifact = savedArtifactOf(this.store, row);
-    const isUsed = this.groups.some((g) => {
-      const reader = this.group(g.id);
-      return (g.depends_on ?? []).some((d) => d.from === group.id && d.reason === "artifact") && Boolean(reader?.deliveryBranchName || reader?.status === "completed");
-    });
-    // Another value of an allowed variable can give another result
-    if (artifact.ok && (isUsed || artifact.meta.inputIdentitySha === artifactInputIdentity(group, row.groupHash, artifact.meta.baseTreeSha))) return false;
-    this.event(`The artifact of group '${group.id}' has to be made again${artifact.ok ? ": its environment has changed" : `. ${artifact.reason}`}`);
-    if (!isUsed) return true;
+    if (!this.isUsed(group.id)) {
+      const isFree = group.engine === "code-node" && this.readersOf(group.id).length > 0;
+      // A spike is paid for, so whether the base moved is asked when somebody is about to read its report
+      const hasItsInputs = artifact.ok && artifact.meta.inputIdentitySha === artifactInputIdentity(group, row.groupHash, artifact.meta.baseTreeSha);
+      const why = isFree || !hasItsInputs ? this.outdated(group, row) : null;
+      if (!why || "waiting" in why) return false;
+      this.event(`The artifact of group '${group.id}' has to be made again. ${why.again}`);
+      return true;
+    }
+    if (artifact.ok) return false;
+    this.event(`The artifact of group '${group.id}' has to be made again. ${artifact.reason}`);
     const refuse = (why: string): never => {
       throw new RunError("check-failed", `Its artifact is not what the groups after it were built on, and ${why}. Put the file back, or plan the goal again.`);
     };
     if (group.engine !== "code-node") return refuse("a proof of concept that runs again reports something else");
-    const halt = await this.makeArtifact(group, row.baseSha!, row);
+    const halt = await this.makeArtifact(group, { baseSha: row.baseSha!, stackParentGroupId: null, stackParentHeadSha: null }, row);
     if (halt) return refuse(`it could not be made again: ${halt.reason.replace(/\.$/, "")}`);
     return false;
   }
@@ -471,18 +536,33 @@ class ModeA {
     });
   }
 
-  /** Runs the group on `baseSha`, in a copy that its engine throws away. Why it left nothing, or null. With `expected` it has to leave what that row says. */
-  private async makeArtifact(group: GoalGroupSpec, baseSha: string, expected?: GoalGroupRecord): Promise<LaneHalt | null> {
+  /** Why what is made on the verified commit of the group before it does not count: its branch, or the group, is somewhere else. Null: it is there. */
+  private parentMoved({ stackParentGroupId: id, stackParentHeadSha: headSha }: ExecutionBase): string | null {
+    if (!id) return null;
+    const { candidateSha, deliveryBranchName: branch } = this.group(id) ?? {};
+    const tip = branch ? tipOf(this.rootDir, branch) : null;
+    if (tip === headSha && candidateSha === headSha) return null;
+    return `the branch '${branch}' of group '${id}' is at ${short(tip) || "no commit"}, and ${short(headSha)} was verified. Put it back with 'git update-ref refs/heads/${branch} ${headSha}', and resume.`;
+  }
+
+  /** Runs the group on its base, in a copy that its engine throws away. Why it left nothing, or null. With `expected` it has to leave what that row says. */
+  private async makeArtifact(group: GoalGroupSpec, base: ExecutionBase, expected?: GoalGroupRecord): Promise<LaneHalt | null> {
     const run = this.run;
+    const { baseSha, stackParentGroupId } = base;
     const { runId, planRevision } = run;
     const { opts, store, governor } = this.host;
     const groupHash = expected?.groupHash ?? this.hashAt(group, baseSha);
     if (!groupHash) throw new RunError("environment", `What group '${group.id}' builds on is not in the goal's database.`);
+    const refused = (reason: string): LaneHalt => ({ groupId: group.id, status: "WAITING_FOR_HUMAN", problemCode: "merge-refused", reason });
+    const movedBefore = this.parentMoved(base); // Before anybody is paid
+    if (movedBefore) return refused(movedBefore);
+    // Nothing in the copy may move the branch it was made from. Often only the remote has the base branch
+    const expectedBranch = stackParentGroupId ? this.group(stackParentGroupId)!.deliveryBranchName! : tipOf(this.rootDir, run.baseBranch) ? run.baseBranch : undefined;
     const initiativeId = `goal-${run.goalId}-${group.id}-${groupHash.slice(0, 6)}`;
     const row = { runId, planRevision, groupId: group.id, groupHash, engine: group.engine, initiativeId, status: "executing" as const, baseSha, headSha: baseSha, treeSha: null, repairsUsed: 0 };
     if (!expected) store.upsertGroup({ ...row, artifactDigestsJson: null });
     const shared = {
-      workDir: this.rootDir, goalRunId: runId, planRevision, store, governor, group, groupHash, baseSha, onEvent: (msg: string) => opts.onEvent?.(`[${group.id}] ${msg}`),
+      workDir: this.rootDir, expectedBranch, goalRunId: runId, planRevision, store, governor, group, groupHash, baseSha, onEvent: (msg: string) => opts.onEvent?.(`[${group.id}] ${msg}`),
     };
     let res: ArtifactEngineRunResult;
     try {
@@ -503,6 +583,8 @@ class ModeA {
       if (!expected) store.upsertGroup({ ...row, status: status === "WAITING_FOR_HUMAN" ? "executing" : "failed" });
       return { groupId: group.id, status, problemCode: res.problemCode ?? ENGINE_PROBLEMS[res.status], reason: res.reason ?? `it halted with ${res.status}.` };
     }
+    const movedMeanwhile = this.parentMoved(base);
+    if (movedMeanwhile) return refused(movedMeanwhile);
     if (expected) {
       const again = savedArtifactOf(store, expected);
       return again.ok ? null : { groupId: group.id, status: "WAITING_FOR_HUMAN", problemCode: "check-failed", reason: again.reason };
@@ -513,12 +595,15 @@ class ModeA {
     return null;
   }
 
-  /** Why the whole goal cannot be verified: an artifact is not what was saved when its group was completed. */
-  private brokenArtifacts(): string[] {
-    return this.groups.filter((g) => isArtifactOnlyEngine(g.engine)).flatMap(({ id }) => {
+  /** Why the whole goal can be neither verified nor delivered: an artifact is not what was saved when its group was completed. Null: all are. */
+  private brokenArtifacts(): Halt | null {
+    const broken = this.groups.filter((g) => isArtifactOnlyEngine(g.engine)).flatMap(({ id }) => {
       const artifact = savedArtifactOf(this.store, this.group(id));
       return artifact.ok ? [] : [`'${id}' (${artifact.reason.replace(/\.$/, "")})`];
     });
+    if (broken.length === 0) return null;
+    const problemDetail = `Every group with a PR was merged, but the artifact of ${broken.join(", ")} is not what its group left, so nobody can tell what the goal was built on. Put the file back, and resume.`;
+    return { status: "WAITING_FOR_HUMAN", problemCode: "check-failed", problemDetail };
   }
 
   private async deliverGroup(id: string): Promise<void> {
@@ -1117,7 +1202,7 @@ class ModeA {
   }
 
   /** What a group would be built on now, or why it has to wait. */
-  private baseFor(group: GoalGroupSpec): { baseSha: string; stackParentGroupId: string | null; stackParentHeadSha: string | null } | { waiting: string } {
+  private baseFor(group: GoalGroupSpec): ExecutionBase | { waiting: string } {
     const { states } = this;
     const base = resolveModeAGroupExecutionBase({ groups: this.groups }, group.id, states.values(), this.baseSha());
     if (base.status === "waiting") return { waiting: `it waits for ${named(base.waitingOnGroupIds)} (${base.reason})` };
@@ -1252,14 +1337,18 @@ class ModeA {
     if (this.paidWorkIsOver || !this.inputs) return false;
     const free = this.groups.filter((g) => !this.stopped.has(g.id));
     const broken = free.map((g) => this.group(g.id)).find((g) => g?.deliveryProblemCode === OUTCOME_REPAIR);
+    let isAnyMadeAgain = false;
     const ready = free.filter((group) => {
       const g = this.group(group.id);
       if (g?.status === "completed") return false;
       if (g?.deliveryBranchName) return true;
       const base = this.baseFor(group);
-      if ("waiting" in base) this.notes.set(group.id, { kind: "waiting", status: "WAITING_FOR_HUMAN", problemCode: null, text: base.waiting });
-      return !("waiting" in base);
+      const stale = "waiting" in base ? { waiting: base.waiting, again: false } : this.staleInputOf(group);
+      if (stale) this.notes.set(group.id, { kind: "waiting", status: "WAITING_FOR_HUMAN", problemCode: null, text: stale.waiting });
+      isAnyMadeAgain ||= stale?.again ?? false;
+      return !stale;
     });
+    if (isAnyMadeAgain) return true; // First the next free round: a command can bring it back for nothing
     // A command costs nothing, so it is no reason to ask for money. It ran already when it could
     const paid = ready.filter((g) => g.engine !== "code-node");
     const conflicted = free.map((g) => g.id).find((id) => this.conflicts.has(id));
@@ -1323,7 +1412,7 @@ class ModeA {
     try {
       const base = this.baseFor(group);
       if ("waiting" in base) throw new RunError("merge-refused", base.waiting);
-      return await this.makeArtifact(group, base.baseSha);
+      return await this.makeArtifact(group, base);
     } catch (err) {
       if (!(err instanceof RunError)) throw err;
       return haltOfError(group.id, err);
@@ -1480,10 +1569,7 @@ class ModeA {
       return this.stop({ status: "WAITING_FOR_HUMAN", problemCode: "merge-refused", problemDetail });
     }
     const broken = this.brokenArtifacts();
-    if (broken.length > 0) {
-      const problemDetail = `Every group with a PR was merged, but the artifact of ${broken.join(", ")} is not what its group left, so nobody can tell what the goal was built on. Put the file back, and resume.`;
-      return this.stop({ status: "WAITING_FOR_HUMAN", problemCode: "check-failed", problemDetail });
-    }
+    if (broken) return this.stop(broken);
     this.saveCheckpoint(tip);
     return this.verifyWholeGoal();
   }
@@ -1506,6 +1592,9 @@ class ModeA {
   private async verifyWholeGoal(): Promise<GoalCoordinatorResult> {
     if (!this.inputs) return this.stop(this.summary());
     const { rootDir } = this;
+    // This can be days after the last group was merged: a person had to sign off
+    const broken = this.brokenArtifacts();
+    if (broken) return this.stop(broken);
     let run = this.run;
     if (run.mergedSha && !commitExists(rootDir, run.mergedSha)) this.baseSha(); // Fetches it
     // What failed there can only be put right by another commit on the base branch
@@ -1542,6 +1631,8 @@ class ModeA {
     if (tip !== mergedSha && (!isIn(rootDir, mergedSha, tip) || this.missingIn(tip).length > 0)) {
       return waiting("merge-refused", `The whole goal was verified on ${short(mergedSha)}, but '${run.baseBranch}' (${short(tip)}) does not have all of it any more. Bring it there again, and resume.`);
     }
+    const brokenMeanwhile = this.brokenArtifacts();
+    if (brokenMeanwhile) return stay(brokenMeanwhile);
     for (const g of this.store.listGroups(run.runId)) if (g.deliveryWorktreeDir) removeLaneFolder(rootDir, g.deliveryWorktreeDir);
     return this.stop({ deliveryPhase: "delivered", status: "DELIVERED", postMergeTreeSha: verified.treeSha, pendingCombinationJson: null, problemCode: null, problemDetail: null }, verified.proofs);
   }

@@ -15,9 +15,23 @@ import type { FactoryEngineRunOptions } from "./factory.ts";
 // --- The environment --------------------------------------------------------------------------------------------------
 
 const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;
-const SECRET_ENV_RE = /(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER|^AWS_|^GITHUB_|^GH_|^GITLAB_|^OPENAI_|^ANTHROPIC_|^GEMINI_|^GOOGLE_API)/i;
-/** These decide which program runs, what it loads before its own code, or which repository git works on. */
-const EXECUTION_ENV_RE = /^(?:PATH|LD_.*|DYLD_.*|NODE_OPTIONS|NODE_PATH|BUN_.*|PYTHONPATH|PYTHONSTARTUP|RUBYOPT|PERL5OPT|BASH_ENV|ENV|IFS|HOME|SHELL|TMPDIR|GIT_.*)$/i;
+/** What a name that ends in `_URL`, `_USER` and the like is about when its value gives access to something. */
+const SERVICE = "DATABASE|DB|REDIS|MONGO(?:DB)?|POSTGRES(?:QL)?|PG|MYSQL|MARIADB|AMQP|RABBITMQ|KAFKA|SMTP|MAIL|SENTRY|ELASTIC|CLICKHOUSE|SNOWFLAKE|DATADOG|STRIPE|TWILIO|SLACK|DISCORD|WEBHOOK|REGISTRY|NPM|YARN|PNPM|PYPI|CARGO|DOCKER|KUBE|SSH|TLS|SSL|CERT|KEY|DSN|CONNECTION_?STRING|NETRC|VAULT|KMS|SIGNING";
+const SECRET_ENV_RES = [
+  /SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER|^AWS_|^GITHUB_|^GH_|^GITLAB_|^OPENAI_|^ANTHROPIC_|^GEMINI_|^GOOGLE_API/i,
+  // With words in between, as in `REDIS_CACHE_URL`
+  new RegExp(`(?:${SERVICE})(?:_[A-Z0-9]+)*_(?:URL|URI|DSN|PASS|PWD|USER|CRED|KEY|CERT|AUTH|COOKIE|SESSION|TOKEN|SECRET)`, "i"),
+  /CONNECTION_?STRING|(?:^|_)DSN$/i,
+  /^(?:DATABASE_URL|REDIS_URL|MONGO_URL|MONGODB_URI|POSTGRES_URL|POSTGRESQL_URL|MYSQL_URL|AMQP_URL|PGPASSWORD|PGPASSFILE|NETRC|SSH_AUTH_SOCK|DOCKER_CONFIG|KUBECONFIG|NPM_TOKEN)$/i,
+];
+/** These decide which program runs, what it loads before its own code, where it finds its settings, or which repository git works on. */
+const EXECUTION_ENV_RE = new RegExp(`^(?:${[
+  "PATH|LD_.*|DYLD_.*|BASH_ENV|ENV|ZDOTDIR|FPATH|CDPATH|IFS|HOME|SHELL|TMPDIR|TEMP|TMP|XDG_.*",
+  "NODE_OPTIONS|NODE_PATH|NODE_EXTRA_CA_CERTS|BUN_.*|NPM_CONFIG_.*|YARN_.*|PNPM_.*",
+  "PYTHONPATH|PYTHONHOME|PYTHONSTARTUP|PYTHONUSERBASE|RUBYOPT|RUBYLIB|GEM_HOME|GEM_PATH|PERL5OPT|PERL5LIB",
+  "JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|CLASSPATH|GOPROXY|GOENV|GOPATH|RUSTC_WRAPPER|CARGO_HOME|CARGO_TARGET_DIR",
+  "SSL_CERT_FILE|SSL_CERT_DIR|CURL_HOME|GIT_.*",
+].join("|")})$`, "i");
 
 /** Throws for a variable that could hand a secret to the command or change what it runs. */
 export function validateCodeNodeEnv(allowEnv: string[] = [], envValues: Record<string, string> = {}): void {
@@ -26,7 +40,7 @@ export function validateCodeNodeEnv(allowEnv: string[] = [], envValues: Record<s
   };
   for (const name of [...allowEnv, ...Object.keys(envValues)]) {
     if (!ENV_NAME_RE.test(name)) refuse(`'${name}' is not a name for an environment variable.`);
-    if (SECRET_ENV_RE.test(name)) refuse(`The environment variable '${name}' may hold a secret, so a code-node cannot have it.`);
+    if (SECRET_ENV_RES.some((re) => re.test(name))) refuse(`The environment variable '${name}' may hold a secret, so a code-node cannot have it.`);
     if (EXECUTION_ENV_RE.test(name)) refuse(`The environment variable '${name}' changes what is executed, so a code-node cannot set it.`);
   }
   for (const [name, value] of Object.entries(envValues)) {
@@ -178,23 +192,27 @@ export async function withStandaloneScratch<T>(
     };
     const init = runCommand(["git", "init", "-q", "--template=", "-b", "scratch", top], { cwd: root, env: scratchGitEnv() });
     if (init.exitCode !== 0) throw new RunError("environment", `git init failed in the scratch copy: ${init.stderr.toString().trim()}`);
-    scratchGit(["config", "user.name", "sdd"]);
-    scratchGit(["config", "user.email", "sdd@local"]);
+    // Without `maintenance.auto`: git tidies up in the background after a commit, and that writes to `.git/info` as if the command had done it
+    for (const [key, value] of [["user.name", "sdd"], ["user.email", "sdd@local"], ["maintenance.auto", "false"], ["gc.auto", "0"]]) scratchGit(["config", key, value]);
     scratchGit(["add", "-A", "-f"]); // Also files that the project tracks although it ignores them
     scratchGit(["commit", "-q", "-m", "code-node-snapshot", "--allow-empty"]);
     const postRestoreHead = scratchGit(["rev-parse", "HEAD"]);
     const rules = gitRulesOf(gitDir);
+    /** Also what git ignores. With an index of our own: the one in the copy can say that a changed file is to be taken as unchanged. */
+    const statusNow = (): string => {
+      const index = { GIT_INDEX_FILE: path.join(root, "check.index") };
+      scratchGit(["read-tree", postRestoreHead], index);
+      return scratchGit(["status", "--porcelain", "--untracked-files=all", "--ignored=traditional"], index);
+    };
+    const statusBefore = statusNow();
 
     const mutation = (): string | null => {
       try {
         if (!fs.lstatSync(gitDir).isDirectory() || gitRulesOf(gitDir) !== rules) return "its git settings were changed";
         const head = scratchGit(["rev-parse", "HEAD"]);
         if (head !== postRestoreHead) return `HEAD moved from ${postRestoreHead.slice(0, 8)} to ${head.slice(0, 8)}`;
-        // An index of our own: the one in the copy can say that a changed file is to be taken as unchanged
-        const index = { GIT_INDEX_FILE: path.join(root, "check.index") };
-        scratchGit(["read-tree", postRestoreHead], index);
-        const status = scratchGit(["status", "--porcelain", "--untracked-files=all"], index);
-        return status ? `git status --porcelain:\n${status.slice(0, 500)}` : null;
+        const status = statusNow();
+        return status === statusBefore ? null : `git status --porcelain --ignored:\n${status.slice(0, 500)}`;
       } catch (err) {
         return `it cannot be checked any more: ${err instanceof Error ? err.message : String(err)}`;
       }

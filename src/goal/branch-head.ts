@@ -228,6 +228,10 @@ function isReviewedMerge(workDir: string, tip: string, row: Pick<PendingEditReco
   return reviewed.size === merged.size && [...reviewed].every(([file, change]) => merged.get(file) === change);
 }
 
+/** The same for an edit of `sdd-full`, of which only the reviewed tree is saved: `tip` merges that, made on `baseSha`, into `onto`. */
+export const isMergeOfEdit = (workDir: string, tip: string, edit: Pick<PendingEditRecord, "baseSha" | "reviewedTreeSha">, onto: string): boolean =>
+  isReviewedMerge(workDir, tip, { reviewedTreeSha: edit.reviewedTreeSha, resultJson: JSON.stringify({ originalBase: edit.baseSha }) }, onto);
+
 /** The edit is part of the branch since `tip`. In one step, so a crash leaves it waiting or merged. */
 function saveMerge(store: GoalStore, key: GroupKey, row: PendingEditRecord, from: string, tip: string, recorded: boolean): void {
   store.transaction(() => {

@@ -48,7 +48,7 @@ import {
 } from "./engines/direct-fix.ts";
 import { type FactoryEngineRunOptions, type FactoryEngineRunResult, freezeCleanCandidate, runManagedFactoryEngine } from "./engines/factory.ts";
 import { runManagedPocGroup } from "./engines/poc.ts";
-import { requireArtifactOf, reuseArtifact, savedArtifactOf, upstreamArtifactsOf } from "./group-artifacts.ts";
+import { currentArtifactOf, requireArtifactOf, reuseArtifact, savedArtifactOf, upstreamArtifactsOf } from "./group-artifacts.ts";
 import {
   advanceBranch,
   assertLaneInPlace,
@@ -1521,8 +1521,10 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     }, lastProofs.length > 0 ? lastProofs : provenOutcomes(store, run));
   };
 
-  // Without a worktree nothing can be finished yet, so there is no reason to make one
-  if (!run.worktreeDir) {
+  // Without a worktree nothing can be finished yet, so there is no reason to make one. A command that waits for nothing costs
+  // nothing: then the first group that has to pay asks for the money
+  const beginsForFree = loadedPlan?.plan.groups.some((g) => g.engine === "code-node" && !g.depends_on?.length) ?? false;
+  if (!run.worktreeDir && !beginsForFree) {
     const broke = overBudget();
     if (broke) return broke;
   }
@@ -1692,6 +1694,15 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         status: "VERIFIED",
         problemCode: null,
         problemDetail: `All ${proofs.length} outcome(s) verified on ${liveHeadSha.slice(0, 8)}. Run 'sdd goal approve --id ${goalId} --gate ${destination ? OPEN_PR_GATE_ID : "gate_6_promote"} --actor <name>' ${destination ? `to publish a PR to ${describeDestination(destination)}` : "to hand off"}.`,
+      }, proofs));
+    }
+    // Whoever gets the candidate also gets what it was built on, and verifying can take a while
+    const lost = lostArtifacts();
+    if (lost.length > 0) {
+      return finish(stop({
+        status: "WAITING_FOR_HUMAN",
+        problemCode: "check-failed",
+        problemDetail: `${liveHeadSha.slice(0, 8)} is verified, but was not handed over: the artifact of ${lost.join(", ")} is not what the goal was built on any more. Put it back, or resume to have it made again.`,
       }, proofs));
     }
     if (!destination) return finish(stop({ status: "HANDED_OFF", problemCode: null, problemDetail: null }, proofs));
@@ -1952,6 +1963,12 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   };
 
   const planGroups = loadedPlan?.plan.groups ?? [];
+  /** The groups whose artifact is gone, was changed, or was made from something else than they would work with now, and why. */
+  const lostArtifacts = (): string[] =>
+    planGroups.filter((g) => isArtifactOnlyEngine(g.engine)).flatMap((g) => {
+      const artifact = currentArtifactOf(store, g, store.getGroup(run.runId, run.planRevision, g.id));
+      return artifact.ok ? [] : [`'${g.id}' (${artifact.reason.replace(/\.$/, "")})`];
+    });
   /** Saves for which files the test of the combination is owed, and on which of them it has passed. The scope is what the plan allows now. */
   const saveCombination = (treeSha: string, passedTreeSha: string | null): GoalPendingCombination => {
     const { groupIds, migratedNeedsCheck } = pendingCombinationOf(run)!;
@@ -2111,13 +2128,14 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       return tree.stdout;
     };
     /**
-     * The files that a group without commits would look at now. In the order of the plan it runs before the groups behind it, so
-     * their commits are no reason to run it again: they would make it look out of date as soon as somebody uses it, and pay for
-     * a spike once more at every resume. Any commit that is not of them, of a person or of a new base, does count.
+     * The commit that a group without commits would look at now: where it was before, or `startHead`. In the order of the plan
+     * it runs before the groups behind it, so their commits are no reason to run it again: they would make it look out of date
+     * as soon as somebody uses it, and pay for a spike once more at every resume. Any commit that is not surely one of theirs,
+     * of a person or of a new base, does count.
      */
-    const inputTreeOf = (group: GoalGroupSpec, prior: GoalGroupRecord, startHead: string): string => {
+    const inputCommitOf = (group: GoalGroupSpec, prior: GoalGroupRecord, startHead: string): string => {
       const from = prior.baseSha;
-      if (!from || from === startHead || !isIn(wt.workDir, from, startHead)) return treeAt(startHead);
+      if (!from || from === startHead || !isIn(wt.workDir, from, startHead)) return startHead;
       const commitsIn = (a: string, b: string) => runGit(["rev-list", `${a}..${b}`], wt.workDir).stdout.split("\n").filter(Boolean);
       const behind = new Set(sorted.slice(sorted.findIndex((g) => g.id === group.id) + 1).map((g) => g.id));
       const isBehind = (g: GoalGroupRecord) => behind.has(g.groupId) || g.groupId.startsWith("__repair_");
@@ -2125,11 +2143,10 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       for (const g of store.listGroups(run.runId, run.planRevision)) if (isBehind(g) && g.status !== "completed" && !laneOf(g)) findSavedStep(g.groupId);
       const own = new Set(store.listGroups(run.runId).filter(isBehind).flatMap((g) => {
         if (!g.baseSha) return [];
-        // Only the end of `sdd-full` is saved. Of one that was killed before that, all that is there since is its own
-        const wasKilled = g.engine === "sdd-full" && g.status === "executing" && !laneOf(g) && g.headSha === g.baseSha;
-        return [...commitsIn(g.baseSha, wasKilled ? startHead : (g.headSha ?? g.baseSha)), ...(g.integratedSha ? [g.integratedSha] : [])];
+        // Of one that was killed, what is on the branch after the last commit that it saved can be from anybody
+        return [...commitsIn(g.baseSha, g.headSha ?? g.baseSha), ...(g.integratedSha ? [g.integratedSha] : [])];
       }));
-      return treeAt(commitsIn(from, startHead).every((sha) => own.has(sha)) ? from : startHead);
+      return commitsIn(from, startHead).every((sha) => own.has(sha)) ? from : startHead;
     };
 
     const reuse = ({ group, groupHash }: Start, key: ReturnType<typeof keyOf>, startHead: string): boolean => {
@@ -2137,7 +2154,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       const reusable = (group.depends_on ?? []).every((d) => d.reason !== "artifact" || reusedGroupIds.has(d.from));
       const prior = reusable ? store.findCompletedGroupByHash(run.runId, groupHash) : null;
       if (prior && isArtifactOnlyEngine(group.engine)) {
-        const kept = reuseArtifact(store, run, group, prior, inputTreeOf(group, prior, startHead));
+        const kept = reuseArtifact(store, run, group, prior, treeAt(inputCommitOf(group, prior, startHead)));
         if (!kept.ok) opts.onEvent?.(`[GOAL] The artifact of group '${group.id}' is made again: ${kept.reason}`);
         if (!kept.ok) return false;
       } else if (!prior?.headSha || !checkCandidateAlreadyMerged({ rootDir: wt.workDir, candidateSha: prior.headSha, baseRef: "HEAD" })) return false;
@@ -2154,20 +2171,23 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     };
 
     /**
-     * Runs a group that only leaves an artifact, on the commit the goal's branch is at. It has no branch, no records and no
-     * folder there: its engine works in a copy of its own, and what it left is in the goal's state folder.
+     * Runs a group that only leaves an artifact, on the commit the goal's branch is at. One that is made again after others
+     * went on from there looks at what it saw the first time, and not at what they made of it. It has no branch, no records
+     * and no folder there: its engine works in a copy of its own, and what it left is in the goal's state folder.
      */
     const makeArtifact = async (start: Start, startHead: string): Promise<GoalCoordinatorResult | null> => {
       const { group, groupHash, begun } = start;
       const previous = store.getGroup(run.runId, run.planRevision, group.id);
       if (previous) dropLane(previous); // The same id can have been a group with a lane in an earlier plan
+      const earlier = begun ?? store.findCompletedGroupByHash(run.runId, groupHash);
+      const baseSha = earlier ? inputCommitOf(group, earlier, startHead) : startHead;
       const initiativeId = initiativeOf(start);
       const row = store.upsertGroup({
         ...keyOf(start), worktreeDir: null, branchName: null, integratedSha: null, integrationIntentJson: null, artifactDigestsJson: null,
-        initiativeId, status: "executing", baseSha: startHead, headSha: startHead, treeSha: null, repairsUsed: 0,
+        initiativeId, status: "executing", baseSha, headSha: baseSha, treeSha: null, repairsUsed: 0,
       });
       if (begun && begun.planRevision !== run.planRevision && begun.status !== "completed") store.upsertGroup({ ...begun, ...withoutLane });
-      const shared = { ...engineOptions(), group, groupHash, baseSha: startHead };
+      const shared = { ...engineOptions(), group, groupHash, baseSha };
       const res = await (group.engine === "code-node"
         ? runManagedCodeNodeGroup(shared)
         : runManagedPocGroup({
@@ -2187,6 +2207,8 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       const made = Object.fromEntries(edges.filter((e) => e.from === group.id).map(({ from, ref }) => [artifactEdgeKey(from, ref), sha256]));
       completeGroup({ ...row, headSha: res.candidateSha, treeSha: res.candidateTreeSha, repairsUsed: 0, artifactDigestsJson: artifactDigestsToJson({ [SELF_ARTIFACT_KEY]: sha256, ...made }) });
       integrated.add(group.id);
+      // The very same document again, for example because its file was lost: what was built on it does not have to be paid for once more
+      if (previous?.status === "completed" && artifactDigestsOf(previous)?.[SELF_ARTIFACT_KEY] === sha256) reusedGroupIds.add(group.id);
       opts.onEvent?.(`[GOAL] Group '${group.id}' left its artifact (${sha256.slice(0, 8)}). It committed nothing.`);
       return null;
     };
@@ -2223,9 +2245,14 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       if (group.engine === "direct-fix") {
         res = await runManagedDirectFixGroup({ ...shared, group, groupHash, explicitBaseSha: baseSha }).catch(stopRefused);
       } else {
-        seedInitiative(wt, initiativeId, { title: group.title, text: group.objective, message: `seed group ${group.id} (${initiativeId})` });
+        // Its head goes on only from commit to commit of its own. After one of somebody else it stays, and what is there since counts as theirs
+        const onOwnCommit = (from: string, to: string): void => {
+          if (current.headSha === from) current = store.upsertGroup({ ...current, headSha: to });
+        };
+        seedInitiative(wt, initiativeId, { title: group.title, text: group.objective, message: `seed group ${group.id} (${initiativeId})` }, onOwnCommit);
         res = await runManagedFactoryEngine({
           ...shared,
+          onOwnCommit,
           groupId: group.id,
           groupObjective: group.objective,
           initialRepairsUsed: current.repairsUsed,
@@ -2242,7 +2269,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         store.upsertGroup({
           ...current,
           status: status === "WAITING_FOR_HUMAN" ? "executing" : "failed",
-          headSha: res.candidateSha ?? head(),
+          headSha: res.candidateSha ?? (group.engine === "sdd-full" ? current.headSha : head()),
           treeSha: res.candidateTreeSha ?? null,
           repairsUsed: res.repairsUsed,
         });
@@ -2614,14 +2641,15 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     }
     if (loadedPlan && repair && !isAboutCombination(repair)) {
       // Its result is the candidate
-    } else if (hasFinishedCandidate(run) && (!loadedPlan || liveBranch.headSha === run.candidateSha)) {
+    } else if (hasFinishedCandidate(run) && (!loadedPlan || (liveBranch.headSha === run.candidateSha && lostArtifacts().length === 0))) {
       if (liveBranch.headSha !== run.candidateSha) {
         run = store.upsertRun({ ...run, candidateSha: liveBranch.headSha, candidateTreeSha: liveBranch.treeSha, verifiedBaseSha: null });
       }
     } else {
       if (hasFinishedCandidate(run)) {
-        // Somebody changed the branch: what they changed can be an artifact that another group was built on
-        opts.onEvent?.(`[GOAL] '${wt.branchName}' moved from ${run.candidateSha!.slice(0, 8)} to ${liveBranch.headSha.slice(0, 8)}. Looking at the groups again.`);
+        // Somebody changed the branch, and what they changed can be an artifact that another group was built on; or an artifact without a commit is lost
+        const why = liveBranch.headSha !== run.candidateSha ? `'${wt.branchName}' moved from ${run.candidateSha!.slice(0, 8)} to ${liveBranch.headSha.slice(0, 8)}.` : `The artifact of ${lostArtifacts().join(", ")} is not what the goal was built on.`;
+        opts.onEvent?.(`[GOAL] ${why} Looking at the groups again.`);
         run = store.upsertRun({ ...run, candidateSha: null, candidateTreeSha: null, verifiedBaseSha: null });
       }
       const halted = loadedPlan ? await runGroups(loadedPlan.plan.groups).catch(stopRefused) : await runWithoutPlan();
@@ -2752,13 +2780,15 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   throw new RunError("repair-gave-up", `Goal '${goalId}' exhausted repair loop.`);
 }
 
-function seedInitiative({ workDir, branchName }: { workDir: string; branchName: string }, id: string, { title, text, message }: { title: string; text: string; message: string }): void {
+function seedInitiative({ workDir, branchName }: { workDir: string; branchName: string }, id: string, { title, text, message }: { title: string; text: string; message: string }, onOwnCommit?: (from: string, to: string) => void): void {
   if (fs.existsSync(path.join(workDir, ".sdd", "initiatives", id, "context.yaml"))) return;
   initInitiative(workDir, { id, title });
   const { context, contextPath } = loadProject(workDir, { initiativeId: id });
   context.initiative.title = `${title} — ${text.slice(0, 140)}`;
   persistContext(workDir, context, contextPath);
-  commitCheckpoint(workDir, { stage: "init", message, expectedBranch: branchName, initiativeId: id });
+  let before = "";
+  const sha = commitCheckpoint(workDir, { stage: "init", message, expectedBranch: branchName, initiativeId: id, beforeCommit: (_tree, from) => void (before = from) });
+  if (sha) onOwnCommit?.(before, sha);
 }
 
 export function getGoalStatus(rootDir: string, goalId: string): {

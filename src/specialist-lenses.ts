@@ -144,22 +144,34 @@ export function matchesLensGlob(filePath: string, glob: string): boolean {
   return globToRegExp(glob).test(normFile);
 }
 
+const isAbsolutePath = (file: string): boolean => path.posix.isAbsolute(file) || path.win32.isAbsolute(file);
+
+/** The folder without its symlinks, or null when there is none. */
+function realPathOf(file: string): string | null {
+  try {
+    return fs.realpathSync(file);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Where a reviewer finds a checklist, from the project's folder, or null. A project names checklists in its own files, so
+ * the path must not lead out of what the reviewer may read: neither by itself, nor through a symlink.
+ */
 function resolveExistingChecklistPointer(project: LoadedProject, candidatePath: string): string | null {
-  const { rootDir } = project;
-  if (project.usesInstalledFramework) {
-    // Only what was copied into the project: a reviewer cannot read files outside the repository
-    const local = path.normalize(toProjectResources(candidatePath)).replaceAll(path.sep, "/");
-    if (path.isAbsolute(local) || local === ".." || local.startsWith("../")) return null;
-    return fs.existsSync(path.join(rootDir, local)) ? local : null;
-  }
-  const direct = path.resolve(rootDir, candidatePath);
-  if (fs.existsSync(direct)) {
-    return path.relative(rootDir, direct).replaceAll(path.sep, "/");
-  }
-  // Also check framework root relative to this module (for monorepo data products)
-  const fwCandidate = path.resolve(FRAMEWORK_ROOT, candidatePath);
-  if (fs.existsSync(fwCandidate)) {
-    return path.relative(rootDir, fwCandidate).replaceAll(path.sep, "/");
+  const { rootDir, usesInstalledFramework } = project;
+  // With an installed framework only what was copied into the project: a reviewer cannot read files outside the repository
+  const asked = usesInstalledFramework ? toProjectResources(candidatePath) : candidatePath;
+  const local = path.posix.normalize(asked.replaceAll("\\", "/"));
+  if (isAbsolutePath(asked) || local === ".." || local.startsWith("../")) return null;
+
+  const roots = usesInstalledFramework ? [rootDir] : [rootDir, FRAMEWORK_ROOT]; // The second for data products in the framework's repository
+  const permitted = roots.map(realPathOf).filter((root) => root !== null);
+  for (const root of roots) {
+    const file = path.resolve(root, local);
+    const target = realPathOf(file);
+    if (target && permitted.some((real) => target === real || target.startsWith(real + path.sep))) return path.relative(rootDir, file).replaceAll(path.sep, "/");
   }
   return null;
 }
