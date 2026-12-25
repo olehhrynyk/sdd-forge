@@ -294,7 +294,33 @@ The checkpoint (`<git common dir>/sdd-test-checkpoint.json`) keeps a digest for 
     | How | `resolveMergeConflict()` works in a folder of its own. Another vendor has to review the result, whatever `cross_vendor_review` says; only `allow_same_vendor_review` lifts that. Refused are leftover markers, a conflict that nobody touched, and changes out of scope. Each try uses up one repair (`max_task_repairs`) as soon as an agent is asked. |
     | After that | The result is a merge commit with exactly both parents. The branch moves with the same saved intent and the same quarantine of hidden files as after a merge that git makes, everything is verified again, and `gate_open_pr` has to be approved again. |
     | When it fails | Both branches stay as they are. The goal waits as without agents, or ends in `BUDGET_EXCEEDED`, `PAUSED_VENDOR_LIMIT` or `ENVIRONMENT_FAILURE` when that was the reason. The same holds for an observer that cannot be asked before a repair. All these calls count against the limit of the goal. |
-  - **Planned:** Specialist spawning, closed read-only Code Nodes, and isolated `poc` engine.
+  - **Artifact groups (`code-node`, `poc`) and Specialist Lenses per group (implemented, Slice 5):** Two engines that never commit code, in `src/goal/engines/`. What the coordinator and Mode A share about them is in `src/goal/group-artifacts.ts`; `tests/goal-phase2b-slice5-engines.test.ts` and `tests/goal-phase2b-slice5-wiring.test.ts` keep it.
+
+    ```yaml
+    groups:
+      - id: scan
+        engine: code-node          # one read-only command, no agent, $0
+        code_node: { argv: [bun, scripts/scan.ts], pinned_files: [{ path: scripts/scan.ts, blob_sha: "<git blob>" }], allow_env: [SCAN_MODE], artifact_format: json }
+      - id: spike
+        engine: poc                # one agent tries something out, only its report is kept
+      - id: export
+        engine: direct-fix
+        specialist_lenses: [security-auth]
+        depends_on: [{ from: scan, reason: artifact, ref: calls }, { from: spike, reason: artifact, ref: report }]
+    ```
+
+    | Part | What holds |
+    |---|---|
+    | Where they run | In a repository of its own, copied from the base commit and deleted afterwards. No branch, folder, record or commit in the project. A `code-node` that changes a file of its copy fails. It gets only the variables of `allow_env` and `env_values`, never secrets. |
+    | Artifact | One JSON or Markdown document, 64 KB by default and 256 KB at most, in `artifacts/` of the goal's state folder. Its SHA-256 is in `artifact_digests_json` of the group under `__self__`. Whoever reads it compares the bytes with that. |
+    | Handoff | A group with `reason: artifact` on such a group gets the document as read-only evidence, never as instructions: its builder, its reviewers and its repairs. The digest is part of the hash of that group, so another document means that it is built again. |
+    | Used again | Only when the bytes, the tree of the base commit, the values of the allowed variables and the definition are the same, also under a later revision of the plan. Commits of groups that come later in the plan, and of repairs, do not count as another tree: in the order of the plan the artifact was made before them. Every other commit does. |
+    | `gate_plan` | The Architect names pinned scripts by path; a new one goes into `checkers` and is committed like a new check. Approving verifies that every pinned blob is in git and is the committed file or the drafted one, for a plan written by hand too. |
+    | Local handoff | A goal of only such groups is verified on its base commit and handed over. That the base branch contains this commit does not count as a merge. |
+    | Mode A | Such a group has no branch, no pull request and no `gate_open_pr`, and is finished once it is completed. It runs on the base branch or on the verified candidate of the group before it. The frozen manifest has it with its `engine`, but not in `requiredGroupIds`. Before the whole goal is verified, each of these artifacts has to be what was saved. A lost one that was used already is made again by a `code-node` when that gives the same bytes; for a `poc` a person has to put it back. |
+    | Money | A `code-node` also runs when the budget is used up. A `poc` counts against the limit of the goal. |
+    | Lenses | `specialist_lenses` attaches lenses of the project (built in, of a pack, or in `.sdd/config.yaml`) by id, next to those that `output_paths` and `file_hints` match. The builder gets their rules, the code reviewer gets the rules and the checklists. A plan with an unknown id is refused. |
+    | Lenses of the observer | With `inject_hint` it can attach lenses too; ids that the project does not have are dropped. They are kept with the hint in `goal_observer_events` and hold for every later build and repair of the group under this plan, also after a crash. |
   - **Eval Fixture Hygiene (implemented):** `sdd evolve ab` warns when the task of a fixture tells the agent that it is being tested (`A/B test`, `benchmark`, `eval`, `score this`, `candidate skill`), in its events and as `fixtureLintWarnings` in the report. It is a warning only.
 - **Phase 3:**
   - **Root-Cause Fingerprinting & Escalation Dossier:** Typed `fingerprintRootCause()`, combined Escalation Dossier, and optional fix-level attribution (`preventableAt`) on settled findings & failures.

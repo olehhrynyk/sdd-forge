@@ -1,5 +1,6 @@
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../factory/types.ts";
 import { OWN_EFFORT, TOOL_DEFAULT } from "../models.ts";
+import { encodeObserverHint } from "./engines/artifacts.ts";
 import type { GoalStore } from "./store.ts";
 import { truthMapPointers } from "./truth-map.ts";
 import type { GoalGroupSpec, ObserverAction, ObserverDecision, ObserverMode } from "./types.ts";
@@ -15,6 +16,8 @@ export interface EvaluateGroupTrajectoryOptions {
   maxRepairs: number;
   /** Outcomes that failed and work that a review sent back, the oldest first. */
   failureHistory: string[];
+  /** The lenses of the project. It can attach these to the next repair, and no others. */
+  availableSpecialistLenses?: Array<{ id: string; label: string }>;
   /** Has to count what it spends (`createGoalMeteredDriver`). Without one no agent is asked. */
   driver?: Pick<WorkerDriver, "dispatch">;
   /** The tool's own model and effort when left out. */
@@ -67,7 +70,7 @@ function isActive({ mode, failureHistory, repairsUsed }: EvaluateGroupTrajectory
 }
 
 /** Null when there is no usable decision in it. The last one counts, because an agent may think aloud before it answers. */
-function parseDecision(text: string): ObserverDecision | null {
+function parseDecision(text: string, lensIds: ReadonlySet<string>): ObserverDecision | null {
   const blocks = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map((m) => m[1]);
   const candidates = [text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1), ...blocks];
   for (const candidate of candidates.reverse()) {
@@ -85,13 +88,18 @@ function parseDecision(text: string): ObserverDecision | null {
     const hint = textOf("hint");
     const suggestedPlanAdjustment = textOf("suggestedPlanAdjustment");
     if (action === "inject_hint" && !hint) return null;
-    return { action: action as ObserverAction, reason, ...(hint ? { hint } : {}), ...(suggestedPlanAdjustment ? { suggestedPlanAdjustment } : {}), invokedLlm: true };
+    // Only those that the project has: an agent can make up a name
+    const attached = action === "inject_hint" && Array.isArray(rest.attachSpecialistLenses) ? rest.attachSpecialistLenses : [];
+    const attachSpecialistLenses = [...new Set(attached.filter((id): id is string => typeof id === "string").map((id) => id.trim()))].filter((id) => lensIds.has(id));
+    return {
+      action: action as ObserverAction, reason, ...(hint ? { hint } : {}), ...(suggestedPlanAdjustment ? { suggestedPlanAdjustment } : {}), ...(attachSpecialistLenses.length > 0 ? { attachSpecialistLenses } : {}), invokedLlm: true,
+    };
   }
   return null;
 }
 
 function briefFor(opts: EvaluateGroupTrajectoryOptions): WorkerBrief {
-  const { group, failureHistory, repairsUsed, maxRepairs } = opts;
+  const { group, failureHistory, repairsUsed, maxRepairs, availableSpecialistLenses: lenses = [] } = opts;
   const shown = failureHistory.slice(-SHOWN_FAILURES);
   const failures = shown.map((failure, i) => `### Failure ${failureHistory.length - shown.length + i + 1} of ${failureHistory.length}\n${clean(failure).slice(0, MAX_FAILURE_CHARS)}`);
   return {
@@ -115,14 +123,15 @@ function briefFor(opts: EvaluateGroupTrajectoryOptions): WorkerBrief {
       `Other agents build the group '${group.id}'. ${repairsUsed} of ${maxRepairs} repairs are used. Judge whether they are getting closer to its objective. You change nothing.`,
       `- "continue": the failures are different ones, or fewer.\n- "inject_hint": they miss something that you can name. "hint" tells the next one what to look at or to do differently, in at most five sentences, and stays within the group's objective and output_paths.\n- "escalate_human": another repair would be wasted, for example because the plan or a check is wrong, or something is missing that no agent can provide.`,
       `When the plan itself should change, say how in "suggestedPlanAdjustment". A person reads it; nothing is changed because of it.`,
-      'End with a single fenced ```json block: {"action": "continue" | "inject_hint" | "escalate_human", "reason": "one sentence", "hint": "...", "suggestedPlanAdjustment": "..."}. Leave out the last two when you have nothing to say there.',
+      ...(lenses.length > 0 ? [`With "inject_hint" you can also attach specialist lenses, whose rules the next builder and its reviewer then get, in "attachSpecialistLenses": a list of ids. Use it only when a failure is about such a subject. There are only these: ${lenses.map(({ id, label }) => `"${id}" (${label})`).join(", ")}.`] : []),
+      `End with a single fenced \`\`\`json block: {"action": "continue" | "inject_hint" | "escalate_human", "reason": "one sentence", "hint": "...", "suggestedPlanAdjustment": "..."${lenses.length > 0 ? ', "attachSpecialistLenses": ["..."]' : ""}}. Leave out ${lenses.length > 0 ? "the last three" : "the last two"} when you have nothing to say there.`,
     ].join("\n\n"),
   };
 }
 
-function decisionOf(result: WorkerResult): ObserverDecision {
+function decisionOf(result: WorkerResult, lensIds: ReadonlySet<string>): ObserverDecision {
   if (!result.ok) return { action: "continue", reason: `observer call failed: ${clean(result.error ?? result.summary).replace(/\s+/g, " ").slice(0, 300)}`, invokedLlm: true };
-  return parseDecision(result.rawOutput ?? result.summary) ?? { action: "continue", reason: "observer returned unparseable output", invokedLlm: true };
+  return parseDecision(result.rawOutput ?? result.summary, lensIds) ?? { action: "continue", reason: "observer returned unparseable output", invokedLlm: true };
 }
 
 /**
@@ -138,9 +147,9 @@ export async function evaluateGroupTrajectory(opts: EvaluateGroupTrajectoryOptio
   const decision: ObserverDecision = isStuck(opts)
     ? { action: "escalate_human", reason: "Repeated identical failure across repair attempts; pausing to prevent budget burn.", invokedLlm: false }
     : driver
-      ? decisionOf(await driver.dispatch(briefFor(opts)))
+      ? decisionOf(await driver.dispatch(briefFor(opts)), new Set(opts.availableSpecialistLenses?.map(({ id }) => id)))
       : { action: "continue", reason: `${mode}: no observer driver`, invokedLlm: false };
-  const { action, reason, hint, suggestedPlanAdjustment, invokedLlm } = decision;
-  store.recordObserverEvent({ goalId, runId, planRevision, groupId: group.id, mode, action, reason, hint, suggestedPlanAdjustment, invokedLlm, now });
+  const { action, reason, hint, suggestedPlanAdjustment, attachSpecialistLenses, invokedLlm } = decision;
+  store.recordObserverEvent({ goalId, runId, planRevision, groupId: group.id, mode, action, reason, hint: encodeObserverHint(hint, attachSpecialistLenses), suggestedPlanAdjustment, invokedLlm, now });
   return decision;
 }

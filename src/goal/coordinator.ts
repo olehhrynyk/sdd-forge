@@ -21,6 +21,7 @@ import { changesBetween, commitCheckpoint, recoverHead } from "./branch-head.ts"
 import {
   approveExecutionPlan,
   PLAN_GATE_ID,
+  planOptionsOf,
   readArchitectDrafts,
   runArchitectPlanner,
   type ArchitectResult,
@@ -37,13 +38,17 @@ import {
   resolveRemoteRepository,
   type DeliveryCommandRunner,
 } from "./delivery.ts";
+import { isArtifactOnlyEngine, SELF_ARTIFACT_KEY } from "./engines/artifacts.ts";
+import { runManagedCodeNodeGroup } from "./engines/code-node.ts";
 import {
   type DirectFixEngineOptions,
   groupOversizeApproval,
   installWorktreeLocalExcludes,
   runManagedDirectFixGroup,
 } from "./engines/direct-fix.ts";
-import { type FactoryEngineRunResult, freezeCleanCandidate, runManagedFactoryEngine } from "./engines/factory.ts";
+import { type FactoryEngineRunOptions, type FactoryEngineRunResult, freezeCleanCandidate, runManagedFactoryEngine } from "./engines/factory.ts";
+import { runManagedPocGroup } from "./engines/poc.ts";
+import { requireArtifactOf, reuseArtifact, savedArtifactOf, upstreamArtifactsOf } from "./group-artifacts.ts";
 import {
   advanceBranch,
   assertLaneInPlace,
@@ -70,7 +75,7 @@ import {
   tipOf,
   withDetachedCheckout,
 } from "./lanes.ts";
-import { guidanceForRepair, observeBeforeRepair, observeFinished, type Oversight, resolveConflictWithAgents, resolvesConflicts, takeSteeringNotes } from "./oversight.ts";
+import { guidanceForRepair, observeBeforeRepair, observeFinished, type Oversight, resolveConflictWithAgents, resolvesConflicts, specialistLensesFor, takeSteeringNotes } from "./oversight.ts";
 import { approveModeAGate, GROUP_PR_GATE_ID, type ModeAInputs, provenGroupOutcomes, reopenModeAGroup, runModeAGoal } from "./mode-a.ts";
 import { artifactEdgeKey, computeGroupHash, type EffectiveOutcomes, loadExecutionPlan, nextBatch, topologicalSortGroups } from "./plan.ts";
 import { canonicalJson, loadGoalBundle, loadGoalSpecOnly, MAX_PARALLEL_GROUPS, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, resolveGoalDir, sha256Text } from "./spec.ts";
@@ -427,7 +432,7 @@ function completeIntegration(rootDir: string, store: GoalStore, goalId: string, 
   // Asked of git and not of the plan: a group of an older plan, or one that comes later in this one, is in the branch as well
   const unseen = store
     .listGroups(group.runId)
-    .filter((g) => g.groupId !== group.groupId && g.status === "completed" && isIn(rootDir, shaOf(g), integratedSha) && !(group.baseSha && isIn(rootDir, shaOf(g), group.baseSha)))
+    .filter((g) => g.groupId !== group.groupId && g.status === "completed" && !isArtifactOnlyEngine(g.engine) && isIn(rootDir, shaOf(g), integratedSha) && !(group.baseSha && isIn(rootDir, shaOf(g), group.baseSha)))
     .map((g) => g.groupId);
   const treeSha = runGit(["rev-parse", "--verify", `${integratedSha}^{tree}`], rootDir).stdout;
   return store.transaction(() => {
@@ -845,6 +850,9 @@ const hasBeenPlanned = (store: GoalStore, run: GoalRunRecord): boolean =>
 
 const WITH_CANDIDATE: ReadonlySet<GoalStatus> = new Set(["READY_FOR_VERIFICATION", "VERIFYING", "VERIFIED", "INCONCLUSIVE", "HANDED_OFF"]);
 
+/** False for a goal of which no group changed code: its candidate is the base itself, and so is part of whatever the base branch becomes. */
+const hasOwnCommits = (run: Pick<GoalRunRecord, "baseSha">, candidateSha: string): boolean => candidateSha !== run.baseSha;
+
 /** There is a finished candidate, so what is left is to verify and to deliver it. That costs nothing. */
 const hasFinishedCandidate = (run: GoalRunRecord): boolean =>
   run.candidateSha !== null &&
@@ -1174,7 +1182,7 @@ function savedDestination(s: GoalSession, run: GoalRunRecord): DeliveryDestinati
 async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promise<GoalCoordinatorResult> {
   const { store, rootDir, opts } = s;
   const bundle = loadReadyBundle(rootDir, existing.goalId, `Goal '${existing.goalId}' verification_plan.yaml is missing during active delivery (${existing.deliveryPhase}).`);
-  const loadedPlan = loadExecutionPlan(rootDir, bundle.spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha);
+  const loadedPlan = loadExecutionPlan(rootDir, bundle.spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha, planOptionsOf(s.project));
   if (
     existing.specSha !== bundle.specSha ||
     existing.verificationPlanSha !== bundle.verificationPlanSha ||
@@ -1268,11 +1276,11 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
 // --- A pull request for each group (`mode-a.ts`) ----------------------------------------------------------------------
 
 /** The goal's files as they are now, when they are those that the run has. Otherwise why not. */
-function modeAInputs(rootDir: string, run: GoalRunRecord): { inputs: ModeAInputs; changed: null } | { inputs: null; changed: string } {
+function modeAInputs({ rootDir, project }: Pick<GoalSession, "rootDir" | "project">, run: GoalRunRecord): { inputs: ModeAInputs; changed: null } | { inputs: null; changed: string } {
   const changed = (what: string) => ({ inputs: null, changed: `goal.yaml, verification_plan.yaml or plan.yaml of goal '${run.goalId}' ${what}.` });
   try {
     const bundle = loadReadyBundle(rootDir, run.goalId, "verification_plan.yaml is missing");
-    const loaded = loadExecutionPlan(rootDir, bundle.spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha);
+    const loaded = loadExecutionPlan(rootDir, bundle.spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha, planOptionsOf(project));
     if (!loaded) return changed("changed: plan.yaml is gone");
     if (bundle.specSha !== run.specSha || bundle.verificationPlanSha !== run.verificationPlanSha || loaded.executionPlanSha !== run.executionPlanSha) return changed("changed");
     const { spec, specSha, verificationPlan, verificationPlanSha } = bundle;
@@ -1285,12 +1293,12 @@ function modeAInputs(rootDir: string, run: GoalRunRecord): { inputs: ModeAInputs
 /** Hands the goal over to `mode-a.ts`. `gate_plan` is approved, and interrupted paid calls are accounted for. */
 function runWithGroupPrs(s: GoalSession, run: GoalRunRecord, abandonedPaidEffects: number): Promise<GoalCoordinatorResult> {
   const { opts, rootDir, store, governor, now } = s;
-  const { inputs } = modeAInputs(rootDir, run);
+  const { inputs } = modeAInputs(s, run);
   const { goalId, runId, planRevision, specSha, verificationPlanSha, executionPlanSha } = run;
   const ossApproval = store.hasCurrentPlanApproval({ goalId, runId, gateId: OSS_GATE_ID, planRevision, specSha, verificationPlanSha, executionPlanSha: executionPlanSha ?? "" });
   return runModeAGoal({
     opts, rootDir, goalId, store, governor, now, inputs, abandonedPaidEffects, seedInitiative,
-    changedFiles: () => modeAInputs(rootDir, run).changed,
+    changedFiles: () => modeAInputs(s, run).changed,
     dependencyGuard: dependencyGuardFor(inputs?.plan.oss_proposals ?? [], ossApproval),
     maxParallelGroups: inputs ? parallelGroupsOf(run, inputs.spec) : 1,
     settleCombination: (current, commitSha) => settleCombination(s, current, commitSha),
@@ -1302,8 +1310,8 @@ function runWithGroupPrs(s: GoalSession, run: GoalRunRecord, abandonedPaidEffect
 
 /** Once a group was published the plan is frozen. So there is no plan gate any more, and a plan that is changed all the same stops everything but looking at pull requests. */
 async function continueModeA(s: GoalSession, existing: GoalRunRecord): Promise<GoalCoordinatorResult> {
-  const { opts, store, rootDir } = s;
-  const { inputs } = modeAInputs(rootDir, existing);
+  const { opts, store } = s;
+  const { inputs } = modeAInputs(s, existing);
   const run = store.upsertRun({ ...existing, ...budgetOf(existing, inputs?.spec.policy?.max_cost_usd, opts.maxCostUsd), ...askedParallelGroups(opts.maxParallelGroups) });
   return runWithGroupPrs(s, run, store.reconcileInterruptedPaidEffects(run.runId).length);
 }
@@ -1340,7 +1348,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     `Goal '${opts.goalId}' has no approved verification_plan.yaml at ${specOnly.verificationPlanPath}. Bind outcomes first ('sdd goal plan --id ${opts.goalId}').`,
   );
   const { verificationPlan, verificationPlanSha } = bundle;
-  const loadedPlan = loadExecutionPlan(rootDir, goalId, bundle.spec, bundle.specSha, verificationPlanSha);
+  const loadedPlan = loadExecutionPlan(rootDir, goalId, bundle.spec, bundle.specSha, verificationPlanSha, planOptionsOf(project));
   const executionPlanSha = loadedPlan?.executionPlanSha ?? null;
   if (!loadedPlan && existing && hasBeenPlanned(store, existing)) {
     return stopAtPlanGate(existing, "settings", `Goal '${goalId}' was planned, but its plan.yaml is gone. Put it back, or plan again ('sdd goal plan --id ${goalId} --architect'). Nothing runs without it.`);
@@ -1391,8 +1399,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     (isSettled(pendingCombinationOf(existing), existing.candidateTreeSha) || !(await mayHaveTestRunner(s, existing.runId, existing.candidateSha, existing.candidateTreeSha ?? "")))
   ) {
     const latestBase = resolveBase(existing.baseBranch);
-    if (checkCandidateAlreadyMerged({ rootDir, candidateSha: existing.candidateSha, baseRef: latestBase.baseSha })) return deliverOwnMerge(existing, latestBase.baseSha);
-    if (latestBase.baseSha === existing.baseSha) return resultOf(store, existing, provenOutcomes(store, existing));
+    const ownCommits = hasOwnCommits(existing, existing.candidateSha);
+    if (ownCommits && checkCandidateAlreadyMerged({ rootDir, candidateSha: existing.candidateSha, baseRef: latestBase.baseSha })) return deliverOwnMerge(existing, latestBase.baseSha);
+    if (!ownCommits || latestBase.baseSha === existing.baseSha) return resultOf(store, existing, provenOutcomes(store, existing));
   }
 
   // ------------------------------------------------------------------------
@@ -1636,7 +1645,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     if (noDestination) throw noDestination;
     // Reload goal.yaml + verification_plan.yaml + plan.yaml from disk right before handoff
     const fresh = loadGoalBundle(rootDir, goalId);
-    const freshPlan = fresh.verificationPlanSha ? loadExecutionPlan(rootDir, goalId, fresh.spec, fresh.specSha, fresh.verificationPlanSha) : null;
+    const freshPlan = fresh.verificationPlanSha ? loadExecutionPlan(rootDir, goalId, fresh.spec, fresh.specSha, fresh.verificationPlanSha, planOptionsOf(loadProject(rootDir))) : null;
     if (fresh.specSha !== bundle.specSha || fresh.verificationPlanSha !== verificationPlanSha || (freshPlan?.executionPlanSha ?? null) !== executionPlanSha) {
       // The next run compares the files with this one, and gives them a revision or finds their approval
       return finish(stop({
@@ -1671,7 +1680,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
 
     const latestBase = resolveBase(run.baseBranch);
     if (latestBase.baseSha !== run.baseSha) {
-      if (checkCandidateAlreadyMerged({ rootDir, candidateSha: liveHeadSha, baseRef: latestBase.baseSha })) {
+      if (hasOwnCommits(run, liveHeadSha) && checkCandidateAlreadyMerged({ rootDir, candidateSha: liveHeadSha, baseRef: latestBase.baseSha })) {
         return finish({ ...(await deliverOwnMerge(run, latestBase.baseSha)), ...recovery });
       }
       return refreshBase(latestBase, liveHeadSha, proofs);
@@ -1817,6 +1826,30 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   const findSavedStep = (groupId: string) =>
     recoverHead({ store, key: { runId: run.runId, planRevision: run.planRevision, groupId }, workDir: wt.workDir, tip: headOf(wt.workDir) });
 
+  /**
+   * What a group is given besides its own definition: the artifacts of groups that commit nothing, and the lenses of the plan
+   * and of the observer. Read from the database and the disk each time, so work that goes on after a crash gets the same.
+   */
+  const inputsOf = (group: GoalGroupSpec): Pick<FactoryEngineRunOptions, "upstreamArtifacts" | "attachedSpecialistLenses" | "groupFileHints"> => ({
+    upstreamArtifacts: upstreamArtifactsOf(store, run, group, planGroups),
+    attachedSpecialistLenses: [...new Set([...(group.specialist_lenses ?? []), ...specialistLensesFor(store, run, [group.id])])],
+    groupFileHints: group.file_hints,
+  });
+  /** The same for a repair of these groups. It goes on without an artifact that is gone: their work is done, and this is only to read. */
+  const inputsOfRepair = (groups: GoalGroupSpec[]): Pick<FactoryEngineRunOptions, "upstreamArtifacts" | "attachedSpecialistLenses" | "groupFileHints"> => {
+    const lost = (from: string): boolean => {
+      const producer = planGroups.find((g) => g.id === from);
+      return producer !== undefined && isArtifactOnlyEngine(producer.engine) && !savedArtifactOf(store, store.getGroup(run.runId, run.planRevision, from)).ok;
+    };
+    const edges = groups.flatMap((g) => g.depends_on ?? []).filter(({ from, reason }) => reason === "artifact" && !lost(from));
+    const all = groups.map((g) => inputsOf({ ...g, depends_on: [] }));
+    return {
+      upstreamArtifacts: groups.length > 0 ? upstreamArtifactsOf(store, run, { ...groups[0], depends_on: edges }, planGroups) : [],
+      attachedSpecialistLenses: [...new Set(all.flatMap((i) => i.attachedSpecialistLenses ?? []))],
+      groupFileHints: [...new Set(all.flatMap((i) => i.groupFileHints ?? []))],
+    };
+  };
+
   /** An agent worked while nobody looked at the goal's folder. Why it is not as it was at `headSha`, or null. */
   const usedMeanwhile = (headSha: string): string | null => {
     try {
@@ -1839,12 +1872,14 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     if (elsewhere) return elsewhere;
     findSavedStep(groupId);
     const isAbout = (g: GoalGroupSpec) => Boolean(g.output_paths?.length) && g.output_paths!.every((file) => repair.allowedOutputPaths.includes(file));
-    const { guidance, consume } = guidanceForRepair(oversight, { id: groupId, groupIds: repair.combinedGroupIds ?? planGroups.filter(isAbout).map((g) => g.id) });
+    const groupIds = repair.combinedGroupIds ?? planGroups.filter(isAbout).map((g) => g.id);
+    const { guidance, consume } = guidanceForRepair(oversight, { id: groupId, groupIds });
     consume();
     const res = await runManagedDirectFixGroup({
       ...engineOptions(),
       ...findingsOf(groupId, initiativeId, headOf(wt.workDir)),
       ...guidance,
+      ...inputsOfRepair(planGroups.filter((g) => groupIds.includes(g.id))),
       initiativeId,
       group: repairGroup(repair),
       groupHash,
@@ -1995,8 +2030,13 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     const head = () => headOf(wt.workDir);
 
     const edges = groups.flatMap((g) => (g.depends_on ?? []).filter((d) => d.reason === "artifact").map(({ from, ref }) => ({ from, ref, to: g.id })));
-    const digestsAt = (sha: string, of: typeof edges): Record<string, string> =>
-      Object.fromEntries(of.map(({ from, ref }) => [artifactEdgeKey(from, ref), computeArtifactDigestAtCommit(wt.workDir, sha, ref, groups.find((g) => g.id === from)?.output_paths)]));
+    /** Of a group that commits nothing it is the digest of its verified artifact, whatever the commit has. Throws when that is gone or was changed. */
+    const digestOf = (sha: string, from: string, ref: string): string => {
+      const producer = groups.find((g) => g.id === from);
+      if (producer && isArtifactOnlyEngine(producer.engine)) return requireArtifactOf(store, run, from).meta.sha256;
+      return computeArtifactDigestAtCommit(wt.workDir, sha, ref, producer?.output_paths);
+    };
+    const digestsAt = (sha: string, of: typeof edges): Record<string, string> => Object.fromEntries(of.map(({ from, ref }) => [artifactEdgeKey(from, ref), digestOf(sha, from, ref)]));
     const builtOn = (group: GoalGroupSpec, sha: string) => digestsAt(sha, edges.filter((e) => e.to === group.id));
     const madeAt = (group: GoalGroupSpec, sha: string) => artifactDigestsToJson(digestsAt(sha, edges.filter((e) => e.from === group.id)));
     /** Includes what is in the artifacts at `sha`: when a later commit changes one, what was built on it is not finished any more. */
@@ -2064,11 +2104,43 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       });
     };
 
+    const sorted = topologicalSortGroups(groups);
+    const treeAt = (sha: string): string => {
+      const tree = runGit(["rev-parse", "--verify", `${sha}^{tree}`], wt.workDir);
+      if (!tree.ok) throw new RunError("environment", `Cannot read the files of commit ${sha.slice(0, 8)}: ${tree.stderr}`);
+      return tree.stdout;
+    };
+    /**
+     * The files that a group without commits would look at now. In the order of the plan it runs before the groups behind it, so
+     * their commits are no reason to run it again: they would make it look out of date as soon as somebody uses it, and pay for
+     * a spike once more at every resume. Any commit that is not of them, of a person or of a new base, does count.
+     */
+    const inputTreeOf = (group: GoalGroupSpec, prior: GoalGroupRecord, startHead: string): string => {
+      const from = prior.baseSha;
+      if (!from || from === startHead || !isIn(wt.workDir, from, startHead)) return treeAt(startHead);
+      const commitsIn = (a: string, b: string) => runGit(["rev-list", `${a}..${b}`], wt.workDir).stdout.split("\n").filter(Boolean);
+      const behind = new Set(sorted.slice(sorted.findIndex((g) => g.id === group.id) + 1).map((g) => g.id));
+      const isBehind = (g: GoalGroupRecord) => behind.has(g.groupId) || g.groupId.startsWith("__repair_");
+      // A killed run can have made one commit more than it saved
+      for (const g of store.listGroups(run.runId, run.planRevision)) if (isBehind(g) && g.status !== "completed" && !laneOf(g)) findSavedStep(g.groupId);
+      const own = new Set(store.listGroups(run.runId).filter(isBehind).flatMap((g) => {
+        if (!g.baseSha) return [];
+        // Only the end of `sdd-full` is saved. Of one that was killed before that, all that is there since is its own
+        const wasKilled = g.engine === "sdd-full" && g.status === "executing" && !laneOf(g) && g.headSha === g.baseSha;
+        return [...commitsIn(g.baseSha, wasKilled ? startHead : (g.headSha ?? g.baseSha)), ...(g.integratedSha ? [g.integratedSha] : [])];
+      }));
+      return treeAt(commitsIn(from, startHead).every((sha) => own.has(sha)) ? from : startHead);
+    };
+
     const reuse = ({ group, groupHash }: Start, key: ReturnType<typeof keyOf>, startHead: string): boolean => {
       // Waiting for an approval or a mutex says when a group runs, not what it builds on
       const reusable = (group.depends_on ?? []).every((d) => d.reason !== "artifact" || reusedGroupIds.has(d.from));
       const prior = reusable ? store.findCompletedGroupByHash(run.runId, groupHash) : null;
-      if (!prior?.headSha || !checkCandidateAlreadyMerged({ rootDir: wt.workDir, candidateSha: prior.headSha, baseRef: "HEAD" })) return false;
+      if (prior && isArtifactOnlyEngine(group.engine)) {
+        const kept = reuseArtifact(store, run, group, prior, inputTreeOf(group, prior, startHead));
+        if (!kept.ok) opts.onEvent?.(`[GOAL] The artifact of group '${group.id}' is made again: ${kept.reason}`);
+        if (!kept.ok) return false;
+      } else if (!prior?.headSha || !checkCandidateAlreadyMerged({ rootDir: wt.workDir, candidateSha: prior.headSha, baseRef: "HEAD" })) return false;
       const replaced = store.getGroup(run.runId, run.planRevision, group.id);
       if (replaced && replaced.status !== "completed") dropLane(replaced);
       reusedGroupIds.add(group.id);
@@ -2077,13 +2149,52 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       const made = digestsAt(startHead, edges.filter((e) => e.from === group.id));
       const changed = Object.entries(artifactDigestsOf(prior) ?? {}).filter(([edge, digest]) => made[edge] !== undefined && made[edge] !== digest);
       if (changed.length > 0) opts.onEvent?.(`[GOAL] Changed since '${group.id}' was completed: ${changed.map(([edge]) => edge).join(", ")}. What was built on the older content is made again.`);
-      opts.onEvent?.(`[GOAL] Reused completed group '${group.id}' (${groupHash.slice(0, 8)}) already integrated in HEAD.`);
+      opts.onEvent?.(`[GOAL] Reused completed group '${group.id}' (${groupHash.slice(0, 8)})${isArtifactOnlyEngine(group.engine) ? ": its artifact is unchanged" : " already integrated in HEAD"}.`);
       return true;
+    };
+
+    /**
+     * Runs a group that only leaves an artifact, on the commit the goal's branch is at. It has no branch, no records and no
+     * folder there: its engine works in a copy of its own, and what it left is in the goal's state folder.
+     */
+    const makeArtifact = async (start: Start, startHead: string): Promise<GoalCoordinatorResult | null> => {
+      const { group, groupHash, begun } = start;
+      const previous = store.getGroup(run.runId, run.planRevision, group.id);
+      if (previous) dropLane(previous); // The same id can have been a group with a lane in an earlier plan
+      const initiativeId = initiativeOf(start);
+      const row = store.upsertGroup({
+        ...keyOf(start), worktreeDir: null, branchName: null, integratedSha: null, integrationIntentJson: null, artifactDigestsJson: null,
+        initiativeId, status: "executing", baseSha: startHead, headSha: startHead, treeSha: null, repairsUsed: 0,
+      });
+      if (begun && begun.planRevision !== run.planRevision && begun.status !== "completed") store.upsertGroup({ ...begun, ...withoutLane });
+      const shared = { ...engineOptions(), group, groupHash, baseSha: startHead };
+      const res = await (group.engine === "code-node"
+        ? runManagedCodeNodeGroup(shared)
+        : runManagedPocGroup({
+            ...shared, ...inputsOf(group), initiativeId, groupOutcomes: outcomesOf(group),
+            // Only an agent reads them, so they are not used up for a command
+            steeringNotes: takeSteeringNotes(store, run.runId, [{ id: group.id, groupIds: [group.id] }]).get(group.id),
+          })
+      ).catch(stopRefused);
+      if ("run" in res) return res;
+      run = { ...run, spentUsd: res.spentUsd };
+      const { artifactSha256: sha256 } = res;
+      if (!isFinished(res) || !sha256) {
+        const status = res.status === "READY_FOR_VERIFICATION" ? "ENVIRONMENT_FAILURE" : statusAfter(res.status);
+        store.upsertGroup({ ...row, status: status === "WAITING_FOR_HUMAN" ? "executing" : "failed" });
+        return stop({ status, problemCode: res.problemCode ?? ENGINE_PROBLEMS[res.status], problemDetail: res.reason ?? `Group '${group.id}' halted with ${res.status}.` });
+      }
+      const made = Object.fromEntries(edges.filter((e) => e.from === group.id).map(({ from, ref }) => [artifactEdgeKey(from, ref), sha256]));
+      completeGroup({ ...row, headSha: res.candidateSha, treeSha: res.candidateTreeSha, repairsUsed: 0, artifactDigestsJson: artifactDigestsToJson({ [SELF_ARTIFACT_KEY]: sha256, ...made }) });
+      integrated.add(group.id);
+      opts.onEvent?.(`[GOAL] Group '${group.id}' left its artifact (${sha256.slice(0, 8)}). It committed nothing.`);
+      return null;
     };
 
     /** Builds one group in the goal's own worktree. */
     const buildInPlace = async (start: Start, startHead: string): Promise<GoalCoordinatorResult | null> => {
       const { group, groupHash, begun } = start;
+      if (isArtifactOnlyEngine(group.engine)) return makeArtifact(start, startHead);
       const initiativeId = initiativeOf(start);
       const baseSha = begun?.baseSha ?? startHead;
       const previous = store.getGroup(run.runId, run.planRevision, group.id);
@@ -2104,6 +2215,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         groupOutcomes: outcomesOf(group),
         approvedOutputPaths: group.output_paths,
         dependencyGuard,
+        ...inputsOf(group),
         steeringNotes: takeSteeringNotes(store, run.runId, [{ id: group.id, groupIds: [group.id] }]).get(group.id),
       };
 
@@ -2224,6 +2336,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
             groupOutcomes: outcomesOf(group),
             approvedOutputPaths: group.output_paths,
             dependencyGuard,
+            ...inputsOf(group),
             steeringNotes: notes.get(group.id),
             group,
             groupHash,
@@ -2361,7 +2474,6 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       });
     };
 
-    const sorted = topologicalSortGroups(groups);
     for (;;) {
       const elsewhere = strayed();
       if (elsewhere) return elsewhere;
@@ -2388,7 +2500,8 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         if (refused) return stopFor([refused]);
         continue;
       }
-      const broke = overBudget();
+      // A command costs nothing, so it also runs when there is no money left
+      const broke = first.group.engine === "code-node" ? null : overBudget();
       if (broke) return broke;
 
       // What was begun in the goal's own worktree has its commits there, so it goes on there, and alone
@@ -2581,7 +2694,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
             problemDetail: `Failed outcome(s): ${verifyRes.failedOutcomes.join(", ")}. No repair was started. ${unscoped.map((id) => `Outcome '${id}' has no approved repair output_paths scope; edit plan.yaml to expand scope`).join(". ")}, approve it, and resume. Or fix it on '${wt.branchName}' yourself.`,
           });
         }
-        const halted = await stopBeforeRepair(loadedPlan.plan.groups.filter((g) => g.outcome_ids.some((id) => verifyRes.failedOutcomes.includes(id))), candidateSha);
+        const halted = await stopBeforeRepair(loadedPlan.plan.groups.filter((g) => !isArtifactOnlyEngine(g.engine) && g.outcome_ids.some((id) => verifyRes.failedOutcomes.includes(id))), candidateSha);
         if (halted) return halted;
         run = { ...run, ...pending };
         // Without the candidate's SHA: the text is part of the group's hash, and commits come and go
@@ -2702,7 +2815,7 @@ export function steerGoal(opts: { rootDir: string; goalId: string; note: string;
     if (run.status === "DELIVERED" || run.status === "CANCELLED") refuse(`it is ${run.status} already, so no agent would read the note.`);
     if (run.deliveryPhase === "post_merge_verifying" || run.deliveryPhase === "delivered") refuse("it is merged already, so no agent would read the note.");
     if (opts.groupId !== undefined) {
-      const groups = (verificationPlanSha ? loadExecutionPlan(rootDir, spec.id, spec, specSha, verificationPlanSha) : null)?.plan.groups.map((g) => g.id);
+      const groups = (verificationPlanSha ? loadExecutionPlan(rootDir, spec.id, spec, specSha, verificationPlanSha, planOptionsOf(project)) : null)?.plan.groups.map((g) => g.id);
       if (!groups) refuse("it has no approved plan.yaml, so it has no groups to name with --group. Leave it out.");
       else if (!groups.includes(opts.groupId)) refuse(`its plan has no group '${opts.groupId}'. It has ${groups.map((id) => `'${id}'`).join(", ")}.`);
     }
@@ -2748,7 +2861,7 @@ export function approveGoalOssAdoption(opts: {
     if (!bundle.verificationPlanSha) {
       throw new RunError("settings", `Goal '${opts.goalId}' has no approved verification_plan.yaml.`);
     }
-    const loadedPlan = loadExecutionPlan(rootDir, bundle.spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha);
+    const loadedPlan = loadExecutionPlan(rootDir, bundle.spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha, planOptionsOf(project));
     if (!loadedPlan) {
       throw new RunError("settings", `Goal '${opts.goalId}' has no plan.yaml to approve OSS proposals for.`);
     }
@@ -2814,7 +2927,7 @@ export function approveGoalGate(opts: {
       );
     }
     const loadedPlan = bundle.verificationPlanSha
-      ? loadExecutionPlan(rootDir, bundle.spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha)
+      ? loadExecutionPlan(rootDir, bundle.spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha, planOptionsOf(project))
       : null;
     const executionPlanSha = loadedPlan?.executionPlanSha ?? null;
 

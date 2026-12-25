@@ -6,10 +6,14 @@ import { runCommand } from "../run-command.ts";
 import { changesBetween, recoverHead } from "./branch-head.ts";
 import type { GoalCoordinatorResult, RunGoalOptions } from "./coordinator.ts";
 import { discoverGroupPrsByBranch, observeGroupPr, openGroupPr, resolveDeliveryBase, resolveEffectiveRemoteIdentity, retargetGroupPr, type DeliveryRunCmd } from "./delivery.ts";
+import { type ArtifactEngineRunResult, isArtifactOnlyEngine, SELF_ARTIFACT_KEY } from "./engines/artifacts.ts";
+import { runManagedCodeNodeGroup } from "./engines/code-node.ts";
 import { type DirectFixEngineOptions, runManagedDirectFixGroup } from "./engines/direct-fix.ts";
 import { type FactoryEngineRunResult, runManagedFactoryEngine } from "./engines/factory.ts";
+import { runManagedPocGroup } from "./engines/poc.ts";
+import { artifactInputIdentity, requireArtifactOf, reuseArtifact, savedArtifactOf, upstreamArtifactsOf } from "./group-artifacts.ts";
 import { advanceBranch, budgetBell, commitExists, decisiveHalt, haltOfError, isIn, type Lane, type LaneHalt, mergedTreeIn, newDeliveryLane, openLane, refusedChanges, removeLaneFolder, runGit, tipOf } from "./lanes.ts";
-import { guidanceForRepair, observeBeforeRepair, observeFinished, type Oversight, resolveConflictWithAgents, resolvesConflicts, takeSteeringNotes } from "./oversight.ts";
+import { guidanceForRepair, observeBeforeRepair, observeFinished, type Oversight, resolveConflictWithAgents, resolvesConflicts, specialistLensesFor, takeSteeringNotes } from "./oversight.ts";
 import { artifactEdgeKey, computeGroupHash, type EffectiveOutcomes, nextBatch, resolveModeAGroupExecutionBase, resolveModeAGroupTarget, topologicalSortGroups } from "./plan.ts";
 import {
   artifactDigestsToJson,
@@ -52,6 +56,9 @@ import { verifyCandidateOutcomes } from "./verification.ts";
  *
  * What costs nothing always comes first, so a goal without money still delivers what is finished. A group that has to wait
  * for a person never stops the others.
+ *
+ * A group that only leaves an artifact (`code-node`, `poc`) has no branch and no pull request. It is finished once it is
+ * completed, and what depends on it is given its artifact.
  */
 
 export const GROUP_PR_GATE_ID = "gate_open_pr";
@@ -122,7 +129,7 @@ const laneOfDelivery = (g: GoalGroupRecord): Lane | null => (g.deliveryBranchNam
 
 /** What the frozen manifest says of the groups, for when the plan itself cannot be believed any more. */
 const groupsOfManifest = (manifest: GoalDeliveryManifest): GoalGroupSpec[] =>
-  manifest.groups.map(({ id, outcomeIds, dependsOn }) => ({ id, title: id, engine: "direct-fix", objective: "", outcome_ids: outcomeIds, depends_on: dependsOn }));
+  manifest.groups.map(({ id, outcomeIds, dependsOn, engine = "direct-fix" }) => ({ id, title: id, engine, objective: "", outcome_ids: outcomeIds, depends_on: dependsOn }));
 
 /** Where the pull requests go. Once the first one is on its way that is frozen. */
 function destinationOf(run: GoalRunRecord): { provider: "github" | "gitlab"; remote: string; repository: string } {
@@ -148,6 +155,7 @@ function resolvePublication(rootDir: string, run: GoalRunRecord, groups: GoalGro
   const target = resolveModeAGroupTarget({ groups }, group.groupId, states.values(), run.baseBranch);
   if (target.status === "waiting") return waiting(`it waits for ${named(target.waitingOnGroupIds)} (${target.reason})`);
 
+  // Groups that only leave an artifact are never merged. Whether they are completed was looked at above
   const merged = (groups.find((g) => g.id === group.groupId)?.depends_on ?? []).map((d) => states.get(d.from)).filter((g) => g?.deliveryPhase === "merged");
   const { stackParentHeadSha: parentHead, stackParentGroupId: parentId } = target;
   if (parentId) {
@@ -202,7 +210,7 @@ interface Job {
 }
 
 /** What a person and the observer have to say to the agents of a job. */
-type Guidance = Pick<DirectFixEngineOptions, "steeringNotes" | "observerHint">;
+type Guidance = Pick<DirectFixEngineOptions, "steeringNotes" | "observerHint" | "attachedSpecialistLenses">;
 
 /** The base branch cannot be merged into a group, and an agent may resolve that. It costs money, so it waits for its turn. */
 interface DueConflict {
@@ -347,7 +355,8 @@ class ModeA {
       if (this.inputs) this.adoptEarlierGroups();
       for (;;) {
         await this.freeRound();
-        if (this.groups.every((g) => this.group(g.id)?.deliveryPhase === "merged") && !this.changed) return await this.finalMergeBarrier();
+        if (this.groups.every((g) => this.isDone(g)) && !this.changed) return await this.finalMergeBarrier();
+        if (this.inputs && this.adoptEarlierGroups()) continue; // What builds on an artifact is known again only once that is there
         if (!(await this.paidRound())) return this.stop(this.summary());
       }
     } catch (err) {
@@ -361,9 +370,14 @@ class ModeA {
   private async freeRound(): Promise<void> {
     this.remoteBase = null;
     this.lookAtFiles();
-    for (const { id } of this.groups) {
+    for (const group of this.groups) {
+      const { id } = group;
       this.notes.delete(id);
       this.conflicts.delete(id);
+      if (isArtifactOnlyEngine(group.engine)) {
+        await this.lookAtArtifact(group);
+        continue;
+      }
       try {
         await this.deliverGroup(id);
       } catch (err) {
@@ -381,6 +395,130 @@ class ModeA {
     this.changed ??= this.host.changedFiles();
     if (this.changed) this.inputs = null;
     return this.changed === null;
+  }
+
+  /** Merged, or completed for a group that has nothing to merge. */
+  private isDone(group: GoalGroupSpec): boolean {
+    const g = this.group(group.id);
+    return isArtifactOnlyEngine(group.engine) ? g?.status === "completed" : g?.deliveryPhase === "merged";
+  }
+
+  // --- Groups that only leave an artifact ----------------------------------------------------------------------------------
+
+  /** All of it that costs nothing: an artifact that was made before still counts, or a command makes it. A spike that has to run waits for its turn. */
+  private async lookAtArtifact(group: GoalGroupSpec): Promise<void> {
+    const halt = this.stopped.get(group.id);
+    if (halt) this.notes.set(group.id, halt);
+    if (halt || !this.inputs) return;
+    try {
+      const row = this.group(group.id);
+      if (row?.status === "completed") {
+        if (!(await this.lostArtifact(group, row))) return;
+        this.store.upsertGroup({ ...buildFields(row), status: "failed" }); // Nothing may be built on it until it is there again
+      }
+      const base = this.baseFor(group);
+      if ("waiting" in base) return void this.notes.set(group.id, { kind: "waiting", status: "WAITING_FOR_HUMAN", problemCode: null, text: base.waiting });
+      if (this.reuseEarlier(group, base.baseSha) || group.engine !== "code-node" || !this.lookAtFiles()) return;
+      this.haltGroups([await this.makeArtifact(group, base.baseSha)]);
+    } catch (err) {
+      if (!(err instanceof RunError)) throw err;
+      this.haltGroups([haltOfError(group.id, err)]);
+    }
+    const stopped = this.stopped.get(group.id);
+    if (stopped) this.notes.set(group.id, stopped);
+  }
+
+  /**
+   * Whether the artifact of a completed group has to be made for the groups that depend on it. Not once one of them was begun:
+   * then its bytes are those that were used. A command can bring them back when they are gone; a spike would say something else.
+   */
+  private async lostArtifact(group: GoalGroupSpec, row: GoalGroupRecord): Promise<boolean> {
+    const artifact = savedArtifactOf(this.store, row);
+    const isUsed = this.groups.some((g) => {
+      const reader = this.group(g.id);
+      return (g.depends_on ?? []).some((d) => d.from === group.id && d.reason === "artifact") && Boolean(reader?.deliveryBranchName || reader?.status === "completed");
+    });
+    // Another value of an allowed variable can give another result
+    if (artifact.ok && (isUsed || artifact.meta.inputIdentitySha === artifactInputIdentity(group, row.groupHash, artifact.meta.baseTreeSha))) return false;
+    this.event(`The artifact of group '${group.id}' has to be made again${artifact.ok ? ": its environment has changed" : `. ${artifact.reason}`}`);
+    if (!isUsed) return true;
+    const refuse = (why: string): never => {
+      throw new RunError("check-failed", `Its artifact is not what the groups after it were built on, and ${why}. Put the file back, or plan the goal again.`);
+    };
+    if (group.engine !== "code-node") return refuse("a proof of concept that runs again reports something else");
+    const halt = await this.makeArtifact(group, row.baseSha!, row);
+    if (halt) return refuse(`it could not be made again: ${halt.reason.replace(/\.$/, "")}`);
+    return false;
+  }
+
+  /** What was made under this plan or an earlier one, for the same files, environment and definition. */
+  private reuseEarlier(group: GoalGroupSpec, baseSha: string): boolean {
+    const run = this.run;
+    const groupHash = this.hashAt(group, baseSha);
+    const prior = groupHash ? this.store.findCompletedGroupByHash(run.runId, groupHash) : null;
+    if (!prior || !isArtifactOnlyEngine(prior.engine) || !reuseArtifact(this.store, run, group, prior, this.treeOf(baseSha)).ok) return false;
+    this.completeArtifact({ ...buildFields(prior), planRevision: run.planRevision }, baseSha, savedArtifactOf(this.store, prior));
+    this.event(`The artifact of group '${group.id}' is still what it would leave now.`);
+    return true;
+  }
+
+  private completeArtifact(row: ReturnType<typeof buildFields>, baseSha: string, artifact: ReturnType<typeof savedArtifactOf>): void {
+    if (!artifact.ok) throw new RunError("check-failed", artifact.reason);
+    const treeSha = this.treeOf(baseSha);
+    this.store.upsertGroup({
+      ...row, status: "completed", baseSha, headSha: baseSha, treeSha, repairsUsed: 0, artifactDigestsJson: artifactDigestsToJson({ [SELF_ARTIFACT_KEY]: artifact.meta.sha256 }),
+      deliveryPhase: "none", deliveryBranchName: null, deliveryWorktreeDir: null, candidateSha: baseSha, candidateTreeSha: treeSha, verifiedBaseSha: baseSha,
+    });
+  }
+
+  /** Runs the group on `baseSha`, in a copy that its engine throws away. Why it left nothing, or null. With `expected` it has to leave what that row says. */
+  private async makeArtifact(group: GoalGroupSpec, baseSha: string, expected?: GoalGroupRecord): Promise<LaneHalt | null> {
+    const run = this.run;
+    const { runId, planRevision } = run;
+    const { opts, store, governor } = this.host;
+    const groupHash = expected?.groupHash ?? this.hashAt(group, baseSha);
+    if (!groupHash) throw new RunError("environment", `What group '${group.id}' builds on is not in the goal's database.`);
+    const initiativeId = `goal-${run.goalId}-${group.id}-${groupHash.slice(0, 6)}`;
+    const row = { runId, planRevision, groupId: group.id, groupHash, engine: group.engine, initiativeId, status: "executing" as const, baseSha, headSha: baseSha, treeSha: null, repairsUsed: 0 };
+    if (!expected) store.upsertGroup({ ...row, artifactDigestsJson: null });
+    const shared = {
+      workDir: this.rootDir, goalRunId: runId, planRevision, store, governor, group, groupHash, baseSha, onEvent: (msg: string) => opts.onEvent?.(`[${group.id}] ${msg}`),
+    };
+    let res: ArtifactEngineRunResult;
+    try {
+      res = group.engine === "code-node"
+        ? await runManagedCodeNodeGroup(shared)
+        : await runManagedPocGroup({
+            ...shared, spec: this.inputs!.spec, initiativeId, groupOutcomes: this.outcomesOf(group), cumulativeLimitUsd: run.limitUsd ?? undefined,
+            driverId: opts.driverId, roleDrivers: opts.roleDrivers, roleDriverInstances: opts.roleDriverInstances, mockHandler: opts.mockHandler, preset: opts.preset, model: opts.model, effort: opts.effort, maxWallMs: opts.maxWallMs,
+            upstreamArtifacts: upstreamArtifactsOf(store, run, group, this.groups), attachedSpecialistLenses: specialistLensesFor(store, run, [group.id]),
+            steeringNotes: takeSteeringNotes(store, runId, [{ id: group.id, groupIds: [group.id] }]).get(group.id),
+          });
+    } catch (err) {
+      if (!(err instanceof RunError)) throw err;
+      return haltOfError(group.id, err);
+    }
+    if (res.status !== "READY_FOR_VERIFICATION" || !res.artifactSha256) {
+      const status: GoalStatus = res.status === "BLOCKED" || res.status === "READY_FOR_VERIFICATION" ? "WAITING_FOR_HUMAN" : res.status;
+      if (!expected) store.upsertGroup({ ...row, status: status === "WAITING_FOR_HUMAN" ? "executing" : "failed" });
+      return { groupId: group.id, status, problemCode: res.problemCode ?? ENGINE_PROBLEMS[res.status], reason: res.reason ?? `it halted with ${res.status}.` };
+    }
+    if (expected) {
+      const again = savedArtifactOf(store, expected);
+      return again.ok ? null : { groupId: group.id, status: "WAITING_FOR_HUMAN", problemCode: "check-failed", reason: again.reason };
+    }
+    const saved = store.upsertGroup({ ...row, status: "completed", artifactDigestsJson: artifactDigestsToJson({ [SELF_ARTIFACT_KEY]: res.artifactSha256 }) });
+    this.completeArtifact(row, baseSha, savedArtifactOf(store, saved));
+    this.event(`Group '${group.id}' left its artifact (${short(res.artifactSha256)}). It has no branch and no PR.`);
+    return null;
+  }
+
+  /** Why the whole goal cannot be verified: an artifact is not what was saved when its group was completed. */
+  private brokenArtifacts(): string[] {
+    return this.groups.filter((g) => isArtifactOnlyEngine(g.engine)).flatMap(({ id }) => {
+      const artifact = savedArtifactOf(this.store, this.group(id));
+      return artifact.ok ? [] : [`'${id}' (${artifact.reason.replace(/\.$/, "")})`];
+    });
   }
 
   private async deliverGroup(id: string): Promise<void> {
@@ -545,9 +683,9 @@ class ModeA {
     for (const group of this.groups) hashes[group.id] = computeGroupHash(group, hashes, this.effectiveOutcomes());
     return {
       planRevision: run.planRevision, specSha, verificationPlanSha, executionPlanSha, deliveryMode: "mode_a_prs", ...destinationOf(run), baseBranch: run.baseBranch,
-      requiredGroupIds: plan.groups.map((g) => g.id),
+      requiredGroupIds: plan.groups.filter((g) => !isArtifactOnlyEngine(g.engine)).map((g) => g.id), // Those that have a pull request
       wholeGoalOutcomeIds: plan.whole_goal_outcome_ids ?? [],
-      groups: plan.groups.map((g) => ({ id: g.id, groupHash: hashes[g.id], outcomeIds: g.outcome_ids, dependsOn: g.depends_on ?? [] })),
+      groups: plan.groups.map((g) => ({ id: g.id, groupHash: hashes[g.id], outcomeIds: g.outcome_ids, dependsOn: g.depends_on ?? [], engine: g.engine })),
       frozenAt: this.host.now().toISOString(),
     };
   }
@@ -709,8 +847,9 @@ class ModeA {
 
   // --- What a group was built on is merged ----------------------------------------------------------------------------------
 
+  /** Only those with a pull request. The others never bring anything into the base branch. */
   private predecessors(g: GoalGroupRecord): Array<GoalGroupRecord | undefined> {
-    return [...new Set((this.spec(g.groupId).depends_on ?? []).map((d) => d.from))].map((id) => this.group(id));
+    return [...new Set((this.spec(g.groupId).depends_on ?? []).map((d) => d.from))].filter((id) => !isArtifactOnlyEngine(this.spec(id).engine)).map((id) => this.group(id));
   }
   private mergedPredecessors(g: GoalGroupRecord): GoalGroupRecord[] {
     return this.predecessors(g).filter((p): p is GoalGroupRecord => p?.deliveryPhase === "merged");
@@ -931,27 +1070,35 @@ class ModeA {
     const { spec, verificationPlan } = this.inputs!;
     return Object.fromEntries(spec.expected_outcomes.map((intent) => [intent.id, { intent, binding: verificationPlan.bindings.find((b) => b.outcome_id === intent.id) }]));
   }
-  /** With what is in the artifacts it builds on. Null when a group it needs was not begun, so nobody can tell. */
+  private outcomesOf(group: GoalGroupSpec) {
+    return this.inputs!.spec.expected_outcomes.filter((o) => group.outcome_ids.includes(o.id));
+  }
+  /** With what is in the artifacts it builds on. Null when a group it needs was not begun, or has left nothing that can be trusted, so nobody can tell. */
   private hashAt(group: GoalGroupSpec, baseSha: string): string | null {
     const artifacts = (group.depends_on ?? []).filter((d) => d.reason === "artifact");
     const before = artifacts.map(({ from }) => [from, this.group(from)?.groupHash] as const);
     const known = before.filter((entry): entry is readonly [string, string] => entry[1] !== undefined);
     if (known.length < before.length) return null;
+    if (artifacts.some(({ from }) => isArtifactOnlyEngine(this.spec(from).engine) && !savedArtifactOf(this.store, this.group(from)).ok)) return null;
     return computeGroupHash(group, Object.fromEntries(known), this.effectiveOutcomes(), this.digestsAt(artifacts, baseSha));
   }
   private digestsAt(edges: Array<{ from: string; ref: string }>, sha: string): Record<string, string> {
-    return Object.fromEntries(edges.map(({ from, ref }) => [artifactEdgeKey(from, ref), this.host.artifactDigestAt(this.rootDir, sha, ref, this.spec(from).output_paths)]));
+    const digestOf = (from: string, ref: string) =>
+      isArtifactOnlyEngine(this.spec(from).engine) ? requireArtifactOf(this.store, this.run, from).meta.sha256 : this.host.artifactDigestAt(this.rootDir, sha, ref, this.spec(from).output_paths);
+    return Object.fromEntries(edges.map(({ from, ref }) => [artifactEdgeKey(from, ref), digestOf(from, ref)]));
   }
 
   /**
    * After another plan was approved, a group that is still the same goes on under it, with its branch, its edits and its
    * findings. It is verified again: what the checks are can be new. Before the first pull request only; then the plan is frozen.
+   * True: there was one.
    */
-  private adoptEarlierGroups(): void {
+  private adoptEarlierGroups(): boolean {
     const run = this.run;
-    if (run.deliveryManifestJson) return;
+    if (run.deliveryManifestJson) return false;
+    let adopted = false;
     for (const group of this.groups) {
-      if (this.group(group.id)?.deliveryBranchName) continue;
+      if (isArtifactOnlyEngine(group.engine) || this.group(group.id)?.deliveryBranchName) continue; // Artifacts are looked at when their group is ready
       const earlier = this.store.listGroups(run.runId).filter((g) => g.groupId === group.id && g.planRevision !== run.planRevision && g.deliveryBranchName && g.baseSha && commitExists(this.rootDir, g.baseSha));
       const same = earlier.findLast((g) => this.hashAt(group, g.baseSha!) === g.groupHash);
       if (!same) continue;
@@ -964,7 +1111,9 @@ class ModeA {
         this.store.upsertGroup({ ...buildFields(same), status: "failed" });
       });
       this.event(`Group '${groupId}' is the same as before the plan changed, and goes on.`);
+      adopted = true;
     }
+    return adopted;
   }
 
   /** What a group would be built on now, or why it has to wait. */
@@ -1111,11 +1260,13 @@ class ModeA {
       if ("waiting" in base) this.notes.set(group.id, { kind: "waiting", status: "WAITING_FOR_HUMAN", problemCode: null, text: base.waiting });
       return !("waiting" in base);
     });
+    // A command costs nothing, so it is no reason to ask for money. It ran already when it could
+    const paid = ready.filter((g) => g.engine !== "code-node");
     const conflicted = free.map((g) => g.id).find((id) => this.conflicts.has(id));
-    if (!conflicted && !broken && ready.length === 0) return false;
+    if (!conflicted && !broken && paid.length === 0) return false;
     const over = this.overBudget();
     if (over) {
-      for (const id of new Set([...(conflicted ? [conflicted] : []), ...(broken ? [broken.groupId] : []), ...ready.map((g) => g.id)])) this.notes.set(id, over);
+      for (const id of new Set([...(conflicted ? [conflicted] : []), ...(broken ? [broken.groupId] : []), ...paid.map((g) => g.id)])) this.notes.set(id, over);
       return false;
     }
     if (!this.lookAtFiles()) return false;
@@ -1124,7 +1275,13 @@ class ModeA {
     const halts: LaneHalt[] = [];
     const jobs: Job[] = [];
     /** Set when something else than building took this round, or stopped it. */
-    const only = conflicted ? await this.resolveRefresh(conflicted) : broken ? await this.observeRepair(broken) : null;
+    let only = conflicted ? await this.resolveRefresh(conflicted) : broken ? await this.observeRepair(broken) : null;
+    // Only the groups that are ready count, so one that waits for a merge does not hold up those behind it
+    const others = new Set(this.groups.filter((g) => !paid.includes(g)).map((g) => g.id));
+    const refExistsAtBase = (ref: string) => this.host.refExistsAt(this.rootDir, this.baseSha(), ref);
+    const batch = conflicted || broken ? [] : nextBatch(paid, others, this.host.maxParallelGroups, { allGroups: this.groups, refExistsAtBase });
+    const spike = batch.find((g) => g.engine === "poc"); // Alone: nothing is built next to it
+    if (spike) only = await this.runSpike(spike);
     if (only) halts.push(only);
     const open = (id: string, work: () => Job) => {
       try {
@@ -1134,14 +1291,11 @@ class ModeA {
         halts.push(haltOfError(id, err));
       }
     };
-    if (conflicted || only) {
+    if (conflicted || only || spike) {
       // Nothing is built in this round
     } else if (broken) open(broken.groupId, () => this.beginRepair(broken));
     else {
-      // Only the groups that are ready count, so one that waits for a merge does not hold up those behind it
-      const others = new Set(this.groups.filter((g) => !ready.includes(g)).map((g) => g.id));
-      const refExistsAtBase = (ref: string) => this.host.refExistsAt(this.rootDir, this.baseSha(), ref);
-      for (const group of nextBatch(ready, others, this.host.maxParallelGroups, { allGroups: this.groups, refExistsAtBase })) open(group.id, () => this.begin(group));
+      for (const group of batch) open(group.id, () => this.begin(group));
     }
     if (jobs.length > 1) this.event(`Building ${jobs.length} groups at the same time: ${named(jobs.map((j) => j.owner))}.`);
     const guidance = this.guidanceFor(jobs);
@@ -1152,13 +1306,28 @@ class ModeA {
       return { group, sha: candidateSha!, repairsUsed, maxRepairs: this.maxRepairs() };
     }));
     if (observed) halts.push(observed);
-    for (const halt of halts) {
+    this.haltGroups(halts);
+    this.saveRun({ spentUsd: this.store.totalCommittedSpendUsd(this.run.runId) });
+    return true;
+  }
+
+  private haltGroups(halts: Array<LaneHalt | null>): void {
+    for (const halt of halts.filter((h) => h !== null)) {
       this.stopped.set(halt.groupId, { kind: "blocked", status: halt.status, problemCode: halt.problemCode, text: halt.reason });
       // What a person has to look at is about one group. Without money, a login or a disk no other one gets further either
       if (halt.status !== "WAITING_FOR_HUMAN") this.paidWorkIsOver = true;
     }
-    this.saveRun({ spentUsd: this.store.totalCommittedSpendUsd(this.run.runId) });
-    return true;
+  }
+
+  private async runSpike(group: GoalGroupSpec): Promise<LaneHalt | null> {
+    try {
+      const base = this.baseFor(group);
+      if ("waiting" in base) throw new RunError("merge-refused", base.waiting);
+      return await this.makeArtifact(group, base.baseSha);
+    } catch (err) {
+      if (!(err instanceof RunError)) throw err;
+      return haltOfError(group.id, err);
+    }
   }
 
   /**
@@ -1187,7 +1356,7 @@ class ModeA {
     const isRepair = ({ row, owner }: Job) => row.groupId !== owner;
     const notes = takeSteeringNotes(this.store, this.run.runId, jobs.filter((job) => !isRepair(job)).map(readerOf));
     return new Map(jobs.map((job) => {
-      if (!isRepair(job)) return [job, { steeringNotes: notes.get(job.row.groupId) }];
+      if (!isRepair(job)) return [job, { steeringNotes: notes.get(job.row.groupId), attachedSpecialistLenses: specialistLensesFor(this.store, this.run, [job.owner]) }];
       const { guidance, consume } = guidanceForRepair(this.oversight, readerOf(job));
       consume();
       return [job, guidance];
@@ -1220,16 +1389,27 @@ class ModeA {
     return settled.flatMap((s) => (s.status === "fulfilled" && s.value ? [s.value] : []));
   }
 
+  /** A repair goes on without an artifact that is gone: the group was built, and this is only to read. */
+  private upstreamFor({ row, owner }: Job) {
+    const spec = this.spec(owner);
+    const isLost = (from: string) => isArtifactOnlyEngine(this.spec(from).engine) && !savedArtifactOf(this.store, this.group(from)).ok;
+    const depends_on = row.groupId === owner ? spec.depends_on : spec.depends_on?.filter((d) => !isLost(d.from));
+    return upstreamArtifactsOf(this.store, this.run, { ...spec, depends_on }, this.groups);
+  }
+
   private async build(job: Job, lane: Guidance & Pick<DirectFixEngineOptions, "maxParallel" | "activeLanes" | "signal" | "onWaitForBudget" | "onSettled">): Promise<LaneHalt | null> {
     const { row, spec, owner, workDir, branchName } = job;
     const { opts, store, governor, dependencyGuard } = this.host;
     const { spec: goal, verificationPlan } = this.inputs!;
     const { runId, planRevision, groupId, initiativeId } = row;
     const isRepair = groupId !== owner;
+    const planned = this.spec(owner); // The definition of a repair does not name lenses and what it builds on
     const saved = () => buildFields(store.getGroup(runId, planRevision, groupId)!);
     const common = {
-      ...lane, ...this.findingsFor(job), workDir, expectedBranch: branchName, goalRunId: runId, spec: goal, plan: verificationPlan, planRevision, store, governor, initiativeId, dependencyGuard,
-      groupOutcomes: goal.expected_outcomes.filter((o) => spec.outcome_ids.includes(o.id)), approvedOutputPaths: spec.output_paths, cumulativeLimitUsd: this.run.limitUsd ?? undefined,
+      ...lane, upstreamArtifacts: this.upstreamFor(job), groupFileHints: planned.file_hints,
+      attachedSpecialistLenses: [...new Set([...(planned.specialist_lenses ?? []), ...(lane.attachedSpecialistLenses ?? [])])],
+      ...this.findingsFor(job), workDir, expectedBranch: branchName, goalRunId: runId, spec: goal, plan: verificationPlan, planRevision, store, governor, initiativeId, dependencyGuard,
+      groupOutcomes: this.outcomesOf(spec), approvedOutputPaths: spec.output_paths, cumulativeLimitUsd: this.run.limitUsd ?? undefined,
       driverId: opts.driverId, roleDrivers: opts.roleDrivers, roleDriverInstances: opts.roleDriverInstances, mockHandler: opts.mockHandler, preset: opts.preset, model: opts.model, effort: opts.effort,
       maxWallMs: opts.maxWallMs, allowSameVendorReview: opts.allowSameVendorReview, reviewTieBreaker: opts.reviewTieBreaker, onEvent: (msg: string) => opts.onEvent?.(`[${owner}] ${msg}`),
     };
@@ -1283,7 +1463,7 @@ class ModeA {
     return this.required().filter((g) => !groupMergeEvidenceOf(g) || !isIn(this.rootDir, g.mergedSha, sha)).map((g) => g.groupId);
   }
   private required(): GoalGroupRecord[] {
-    const ids = deliveryManifestOf(this.run)?.requiredGroupIds ?? this.groups.map((g) => g.id);
+    const ids = deliveryManifestOf(this.run)?.requiredGroupIds ?? this.groups.filter((g) => !isArtifactOnlyEngine(g.engine)).map((g) => g.id);
     return ids.map((id) => {
       const g = this.group(id);
       if (!g) throw new RunError("environment", `Group '${id}' has to be delivered and is not in the goal's database.`);
@@ -1298,6 +1478,11 @@ class ModeA {
     if (missing.length > 0) {
       const problemDetail = `Every group was merged, but '${this.run.baseBranch}' (${short(tip)}) does not have the merge of ${named(missing)}. Somebody took it back. Bring it there again, and resume.`;
       return this.stop({ status: "WAITING_FOR_HUMAN", problemCode: "merge-refused", problemDetail });
+    }
+    const broken = this.brokenArtifacts();
+    if (broken.length > 0) {
+      const problemDetail = `Every group with a PR was merged, but the artifact of ${broken.join(", ")} is not what its group left, so nobody can tell what the goal was built on. Put the file back, and resume.`;
+      return this.stop({ status: "WAITING_FOR_HUMAN", problemCode: "check-failed", problemDetail });
     }
     this.saveCheckpoint(tip);
     return this.verifyWholeGoal();
@@ -1367,7 +1552,8 @@ class ModeA {
     const lines = this.groups.flatMap(({ id }) => {
       const g = this.group(id);
       const note = this.notes.get(id);
-      return [`Group '${id}': ${note?.text ?? (g?.deliveryPhase === "merged" ? "merged" : "it waits for its turn")}`];
+      const done = g?.deliveryPhase === "merged" ? "merged" : g?.status === "completed" && isArtifactOnlyEngine(g.engine) ? "its artifact is ready" : null;
+      return [`Group '${id}': ${note?.text ?? done ?? "it waits for its turn"}`];
     });
     const problemDetail = lines.map((line) => (line.endsWith(".") ? line : `${line}.`)).join(" ") || null;
     if (this.changed) {

@@ -11,9 +11,10 @@ import type { WorkerBrief, WorkerDriver, WorkerResult } from "../factory/types.t
 import { loadProject } from "../loader.ts";
 import { type GoalRole, resolveRoleDriver, resolveRoleModel, type RoleFlag } from "../models.ts";
 import { runCommand } from "../run-command.ts";
-import type { FactoryDriverId, FactoryPresetId } from "../types.ts";
+import { listAvailableSpecialistLenses } from "../specialist-lenses.ts";
+import type { FactoryDriverId, FactoryPresetId, LoadedProject } from "../types.ts";
 import { createGoalMeteredDriver } from "./metered-driver.ts";
-import { computeExecutionPlanSha, loadExecutionPlan, saveExecutionPlan, validateExecutionPlan } from "./plan.ts";
+import { computeExecutionPlanSha, type ExecutionPlanOptions, loadExecutionPlan, saveExecutionPlan, validateExecutionPlan } from "./plan.ts";
 import {
   computeVerificationPlanSha,
   loadGoalBundle,
@@ -44,6 +45,9 @@ export const ARCHITECT_GROUP_ID = "__architect__";
 export { PLAN_GATE_ID };
 /** Nothing is built yet. A run in any other status keeps it while a new plan is drafted. */
 const PLANNING_STATUSES: readonly GoalStatus[] = ["PREFLIGHT", "PLANNING", "PLAN_GATE"];
+
+/** For everybody who reads or writes a plan of this project: one that names a lens it does not have is refused. */
+export const planOptionsOf = (project: LoadedProject): ExecutionPlanOptions => ({ knownSpecialistLensIds: new Set(listAvailableSpecialistLenses(project).map(({ id }) => id)) });
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -287,6 +291,57 @@ function refuseDependencyPins(rootDir: string, baseSha: string, plan: Verificati
   if (changed) throw new RunError("settings", `The pinned dependency file '${changed.path}' is not the one of the base commit. A check cannot change dependencies; propose them in 'oss_proposals'.`);
 }
 
+/**
+ * The groups of an answer with the real blobs of what their code-nodes pin: files of the base commit, or new ones in
+ * `checkers`. A blob that the Architect names itself has to be that one. Whatever else is wrong with a group is for
+ * `validateExecutionPlan`, which also refuses manifests and everything in `.git/` and `.sdd/`.
+ */
+function resolveCodeNodePins(rootDir: string, baseSha: string, groups: unknown, checkers: DraftChecker[]): { groups: unknown; pinned: Set<string> } {
+  const pinned = new Set<string>();
+  if (!Array.isArray(groups)) return { groups, pinned };
+  const what = "code_node.pinned_files";
+  const pin = (raw: unknown): PinnedCheckerBlob => {
+    const entry = isRecord(raw) ? raw : { path: raw };
+    if (typeof entry.path !== "string") throw new RunError("settings", `Every entry of '${what}' needs a path.`);
+    const file = normalizeSafeRepoRelPath(entry.path, what);
+    const blobSha = checkers.find((c) => c.path === file)?.blob_sha ?? blobAt(rootDir, baseSha, file);
+    if (!blobSha) throw new RunError("settings", `The file '${file}' in '${what}' is neither a file of the base commit nor in 'checkers'.`);
+    const named = entry.blob_sha;
+    if (named !== undefined && named !== null && String(named).toLowerCase() !== blobSha) {
+      throw new RunError("settings", `The file '${file}' in '${what}' has the blob ${blobSha}, not '${String(named)}'. Name only its path.`);
+    }
+    pinned.add(file);
+    return { path: file, blob_sha: blobSha };
+  };
+  const resolved = groups.map((group: unknown) =>
+    isRecord(group) && isRecord(group.code_node) && Array.isArray(group.code_node.pinned_files)
+      ? { ...group, code_node: { ...group.code_node, pinned_files: group.code_node.pinned_files.map(pin) } }
+      : group,
+  );
+  return { groups: resolved, pinned };
+}
+
+/**
+ * Before a plan is approved: every file that a code-node pins has to be in git, and to be the one of a commit that the goal
+ * builds on or a new checker of the draft. Otherwise the person approves a command without knowing what it runs.
+ */
+function assertCodeNodePins(rootDir: string, run: GoalRunRecord, plan: GoalExecutionPlan, checkers: DraftChecker[] = []): void {
+  // The scripts of a plan that was approved before are only on the goal's branch
+  const branch = run.branchName && runCommand(["git", "rev-parse", "--verify", "--quiet", `refs/heads/${run.branchName}^{commit}`], { cwd: rootDir }).stdout.toString().trim();
+  const commits = [run.baseSha, ...(branch ? [branch] : [])];
+  for (const group of plan.groups) {
+    for (const { path: file, blob_sha: blobSha } of group.code_node?.pinned_files ?? []) {
+      const refuse = (why: string): never => {
+        throw new RunError("settings", `Not approved: the file '${file}' that group '${group.id}' pins ${why}.`);
+      };
+      const type = runCommand(["git", "cat-file", "-t", blobSha], { cwd: rootDir });
+      if (type.exitCode !== 0 || type.stdout.toString().trim() !== "blob") refuse(`is not in git (blob ${blobSha})`);
+      const isDrafted = checkers.some((c) => c.path === file && c.blob_sha === blobSha);
+      if (!isDrafted && !commits.some((sha) => blobAt(rootDir, sha, file) === blobSha)) refuse(`is another one than was committed (blob ${blobSha})`);
+    }
+  }
+}
+
 type PinnedBinding = { outcomeId: string; pins: PinnedCheckerBlob[]; testIds: string[]; raw: Record<string, unknown> };
 
 /** What a verification plan pins, by path. Not validated: it may belong to an older goal.yaml. */
@@ -329,9 +384,10 @@ interface PlanningBase {
   specSha: string;
   deliveryMode: GoalDeliveryMode;
   inForce: PinnedBinding[];
+  planOptions: ExecutionPlanOptions;
 }
 
-function draftFromAnswer(text: string, { rootDir, baseSha, spec, specSha, deliveryMode, inForce }: PlanningBase) {
+function draftFromAnswer(text: string, { rootDir, baseSha, spec, specSha, deliveryMode, inForce, planOptions }: PlanningBase) {
   const answer = parseArchitectAnswer(text);
   const checkers = newCheckers(rootDir, baseSha, answer.checkers);
   const pin = (rawPath: string): PinnedCheckerBlob => {
@@ -348,16 +404,19 @@ function draftFromAnswer(text: string, { rootDir, baseSha, spec, specSha, delive
   const verificationPlan = validateVerificationPlan({ schema_version: 1, goal_id: spec.id, spec_sha: specSha, bindings }, spec, specSha);
   refuseDependencyPins(rootDir, baseSha, verificationPlan);
   const pinned = new Set(verificationPlan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path)));
-  const loose = checkers.filter((c) => !pinned.has(c.path));
+  const nodes = resolveCodeNodePins(rootDir, baseSha, answer.executionPlan.groups, checkers);
+  const loose = checkers.filter((c) => !pinned.has(c.path) && !nodes.pinned.has(c.path));
   if (loose.length > 0) throw new RunError("settings", `No binding pins the new checker ${loose.map((c) => `'${c.path}'`).join(", ")}, so anyone could change it.`);
 
   const verificationPlanSha = computeVerificationPlanSha(verificationPlan);
   const executionPlan = validateExecutionPlan(
-    { ...answer.executionPlan, schema_version: 1, goal_id: spec.id, spec_sha: specSha, verification_plan_sha: verificationPlanSha, delivery_mode: deliveryMode },
+    { ...answer.executionPlan, groups: nodes.groups, schema_version: 1, goal_id: spec.id, spec_sha: specSha, verification_plan_sha: verificationPlanSha, delivery_mode: deliveryMode },
     spec,
     specSha,
     verificationPlanSha,
+    planOptions,
   );
+  for (const checker of checkers) pinned.add(checker.path); // Also those that only a code-node pins
   const pinnedInScope = executionPlan.groups.flatMap((g) => (g.output_paths ?? []).filter((p) => pinned.has(p)).map((p) => `'${p}' in group '${g.id}'`));
   if (pinnedInScope.length > 0) {
     throw new RunError("settings", `Pinned checker files are immutable after gate_plan and must not be listed in group output_paths: ${pinnedInScope.join(", ")}.`);
@@ -370,13 +429,14 @@ function draftFromAnswer(text: string, { rootDir, baseSha, spec, specSha, delive
 const MODE_A_RULES = `
 Delivery ("mode_a_prs"): every group becomes a pull request of its own. So here the rule of one group does not hold:
 - Make one group for each part that can be reviewed, verified and merged by itself. A group is verified alone, on top of the groups it depends on, before its pull request opens.
-- Give every group at least one entry in "outcome_ids", and only outcomes that hold as soon as this group and those it depends on are in.
+- Give every group that changes code at least one entry in "outcome_ids", and only outcomes that hold as soon as this group and those it depends on are in.
 - Put an outcome that needs several independent groups together into "executionPlan.whole_goal_outcome_ids". It is verified after all of them are merged.
 - "depends_on" decides the order of the pull requests. With "artifact" a group is stacked on the pull request of the group before it. With "approval" or "mutex", and when it needs the artifacts of several independent groups, it waits until those are merged. So prefer a chain or independent groups.
+- "code-node" and "poc" groups get no pull request and need no "outcome_ids". A group that depends on one waits until it is completed, and gets its artifact but no code. So when a group needs a "code-node" or "poc" that itself ran on the unmerged pull request of another group, and it needs the commits of that group too, list BOTH in "depends_on".
 - New shared checkers in ".sdd/checkers/" belong to a prerequisite group of their own: name them in its "output_paths", and let every group that uses them depend on it with reason "artifact". That group writes them; "checkers" below takes no path in ".sdd/".
 `;
 
-const architectObjective = (fix: { max_files: number; max_lines: number }, deliveryMode: GoalDeliveryMode, maxParallelGroups = 1): string => `Plan how the goal in the Goal Contract is reached and how every expected outcome is proven. You plan only: change no file and run nothing. A person reads your plan, and the commands in it, before anything of it runs.
+const architectObjective = (fix: { max_files: number; max_lines: number }, deliveryMode: GoalDeliveryMode, maxParallelGroups: number, lenses: Array<{ id: string; label: string }>): string => `Plan how the goal in the Goal Contract is reached and how every expected outcome is proven. You plan only: change no file and run nothing. A person reads your plan, and the commands in it, before anything of it runs.
 
 What you understood ("executionPlan"). The person reads this first, to catch a misunderstanding before they approve:
 - "intent_restatement": 1 to 3 sentences in your own words: which problem is solved, for whom, and what is different afterwards.
@@ -384,11 +444,14 @@ What you understood ("executionPlan"). The person reads this first, to catch a m
 
 Groups of work ("executionPlan.groups"):
 - ${maxParallelGroups > 1 && deliveryMode !== "mode_a_prs" ? `policy.max_parallel_groups is ${maxParallelGroups}: when the goal naturally splits into independent parts with disjoint "output_paths", split them into parallel "direct-fix" groups (with any dependent wiring group after them via "depends_on"). Otherwise use ONE group.` : `Use ONE group. Split only when parts need different engines, or when one part has to be finished and checked before another can start; say why in the objective of the later group.`} Each group "id" has small letters, digits, "_" and "-" only.
-- "engine": "direct-fix" for a small change whose files you can name (at most ${fix.max_files} files and ${fix.max_lines} lines; list them in "output_paths"), otherwise "sdd-full". There are no other engines.
+- "engine": "direct-fix" for a small change whose files you can name (at most ${fix.max_files} files and ${fix.max_lines} lines; list them in "output_paths"), otherwise "sdd-full". Two more engines never commit code and take no "output_paths". They leave one document, which a group gets as read-only evidence when it has {"from": "<their id>", "reason": "artifact"} in "depends_on":
+  - "code-node" runs one deterministic command that only reads, without any agent and at no cost, for facts that a script can extract or count. What it prints is the document. It needs "code_node": {"argv": ["bun", "scripts/scan.ts"], "pinned_files": ["scripts/scan.ts"], "allow_env": ["NAME"], "env_values": {"NAME": "value"}, "artifact_format": "json" | "markdown"}; only "argv" is required. The command runs without a shell in a throwaway copy of the code, must change no file there, and gets no secrets. Write a new script into "checkers" and list its path in "pinned_files".
+  - "poc" lets one agent find out in a disposable scratch copy whether something is feasible. Its code is never merged; only its report is kept. Use it only when the plan depends on an open question that reading the code cannot answer. Optional: "poc": {"artifact_format": "json" | "markdown", "report_path": "..."}.
 - NEVER put any "pinned_checkers" path in a group's "output_paths": pinned checkers are immutable verification contracts installed at plan approval, and workers are forbidden from editing them. List only the production files (and any non-pinned test files) the worker should edit.
 - "outcome_ids": which outcomes the group brings about. Every outcome of the contract must be in at least one group, or in "executionPlan.whole_goal_outcome_ids": a list, without duplicates, of outcomes that only several groups together bring about.
 - "depends_on": [{"from": "<group id>", "reason": "artifact" | "approval" | "mutex", "ref": "<what exactly>"}]. No cycles.
-- "file_hints": files worth reading first. Optional per group: "max_files", "max_lines", "undo_tier" ("NO_UNDO", "CLEANUP_UNDO" or "ONE_CLICK_UNDO").
+${lenses.length > 0 ? `- "specialist_lenses": optional, a list of ids. The group's builder and its reviewer get the rules of these lenses even when no path matches them. Use one only when the group is really about that subject. There are only these: ${lenses.map(({ id, label }) => `"${id}" (${label})`).join(", ")}.
+` : ""}- "file_hints": files worth reading first. Optional per group: "max_files", "max_lines", "undo_tier" ("NO_UNDO", "CLEANUP_UNDO" or "ONE_CLICK_UNDO").
 - A new dependency or tool goes into "executionPlan.oss_proposals" with "package", "ecosystem" ("npm", "pip", "cargo" or "binary"), "version" (in quotes), "license", "rationale" and, if known, "publisher", "registry_url" and "integrity".
 ${deliveryMode === "mode_a_prs" ? MODE_A_RULES : ""}
 Proof of the outcomes ("verificationBindings"), exactly one per outcome:
@@ -501,6 +564,8 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
   const { verificationPlanPath } = confinedGoalFiles(rootDir, opts.goalId); // Before anything of it is read
   const { spec, specSha } = loadGoalSpecOnly(rootDir, opts.goalId);
   const project = loadProject(rootDir);
+  const lenses = listAvailableSpecialistLenses(project);
+  const planOptions = planOptionsOf(project);
   const inForce = bindingsInForce(rootDir, verificationPlanPath);
   let run = ensurePlanningRun(opts, spec, specSha);
 
@@ -561,7 +626,7 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
         workerPreamblePath: CONSTITUTION,
         pointers,
         inlineContext: refused ? [...context, refused] : context,
-        objective: architectObjective({ max_files: 8, max_lines: 300, ...project.config.governance.fix_limits }, opts.deliveryMode ?? "local_handoff", spec.policy?.max_parallel_groups ?? 1), // Same defaults as `sdd fix`
+        objective: architectObjective({ max_files: 8, max_lines: 300, ...project.config.governance.fix_limits }, opts.deliveryMode ?? "local_handoff", spec.policy?.max_parallel_groups ?? 1, lenses), // Same defaults as `sdd fix`
         timeoutMs: opts.timeoutMs ?? timeLimits(project.config.factory, { preset: opts.preset }).agentMs,
         accessMode: "readonly",
         mcpPolicy: project.config.factory?.mcp_policy,
@@ -585,6 +650,7 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
           specSha,
           deliveryMode: opts.deliveryMode ?? "local_handoff",
           inForce,
+          planOptions,
         });
         const drafts = saveArchitectDrafts(store, {
           meta: { runId: run.runId, baseSha: run.baseSha, specSha, ...shas, contextGraphDigest: graph.digest, checkers: checkers.map(({ content: _content, ...pin }) => pin) },
@@ -800,7 +866,7 @@ function openGate(opts: ApprovePlanOptions) {
   if (run?.deliveryPhase && run.deliveryPhase !== "none") {
     throw new RunError("settings", `Goal '${spec.id}' is being delivered (${run.deliveryPhase}), so its plan cannot change.`);
   }
-  return { rootDir, actor, files, spec, specSha, run };
+  return { rootDir, actor, files, spec, specSha, run, planOptions: planOptionsOf(loadProject(rootDir)) };
 }
 
 function assertPinsKept(before: PinnedBinding[], verificationPlan: VerificationPlan): void {
@@ -831,7 +897,7 @@ async function probeForApproval(opts: ApprovePlanOptions, rootDir: string, { spe
  */
 function recordApprovedPlan(
   opts: ApprovePlanOptions,
-  { rootDir, actor }: { rootDir: string; actor: string },
+  { rootDir, actor, planOptions }: { rootDir: string; actor: string; planOptions: ExecutionPlanOptions },
   plan: CheckedPlan,
   planned: GoalRunRecord,
   baseline: BaselineProbeReport | null,
@@ -848,7 +914,7 @@ function recordApprovedPlan(
     // As the next run will read them
     confinedGoalFiles(rootDir, spec.id);
     const bundle = loadGoalBundle(rootDir, spec.id);
-    const loaded = loadExecutionPlan(rootDir, spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha ?? "");
+    const loaded = loadExecutionPlan(rootDir, spec.id, bundle.spec, bundle.specSha, bundle.verificationPlanSha ?? "", planOptions);
     if (bundle.specSha !== specSha || bundle.verificationPlanSha !== verificationPlanSha || loaded?.executionPlanSha !== executionPlanSha) {
       throw new RunError("settings", `The files in ${bundle.goalDir} changed during the approval. Approve again.`);
     }
@@ -893,7 +959,7 @@ function recordApprovedPlan(
 export async function promoteArchitectDrafts(opts: PromoteDraftsOptions): Promise<PromotedPlan> {
   const { store } = opts;
   const gate = openGate(opts);
-  const { rootDir, files, spec, specSha, run: planned } = gate;
+  const { rootDir, files, spec, specSha, run: planned, planOptions } = gate;
 
   const drafts = readArchitectDrafts(store);
   if (!drafts || !planned) throw new RunError("settings", `Goal '${spec.id}' has no drafted plan to approve. Plan it first.`);
@@ -902,10 +968,11 @@ export async function promoteArchitectDrafts(opts: PromoteDraftsOptions): Promis
   }
   const verificationPlan = validateVerificationPlan(drafts.verificationPlan, spec, specSha);
   const verificationPlanSha = computeVerificationPlanSha(verificationPlan);
-  const executionPlan = validateExecutionPlan(drafts.executionPlan, spec, specSha, verificationPlanSha);
+  const executionPlan = validateExecutionPlan(drafts.executionPlan, spec, specSha, verificationPlanSha, planOptions);
   const plan: CheckedPlan = { spec, specSha, verificationPlan, verificationPlanSha, executionPlan, executionPlanSha: computeExecutionPlanSha(executionPlan) };
 
   refuseDependencyPins(rootDir, planned.baseSha, verificationPlan);
+  assertCodeNodePins(rootDir, planned, executionPlan, drafts.checkers);
   if (!opts.allowPinUpdate) {
     // The file alone does not say what was approved: anyone can delete or change it
     const live = opts.requirePreserveExistingPins ? bindingsInForce(rootDir, files.verificationPlanPath) : [];
@@ -919,7 +986,7 @@ export async function promoteArchitectDrafts(opts: PromoteDraftsOptions): Promis
   const recorded = restoringOnError([files.verificationPlanPath, files.planPath], () =>
     recordApprovedPlan(opts, gate, plan, planned, baseline, () => {
       atomicWriteFileSync(files.verificationPlanPath, Bun.YAML.stringify(verificationPlan, null, 2));
-      saveExecutionPlan(rootDir, spec.id, executionPlan, spec, specSha, verificationPlanSha);
+      saveExecutionPlan(rootDir, spec.id, executionPlan, spec, specSha, verificationPlanSha, planOptions);
     }),
   );
   clearArchitectDrafts(store);
@@ -950,14 +1017,15 @@ function bindingsApproved({ store }: ApprovePlanOptions, rootDir: string, run: G
  */
 export async function approveManualExecutionPlan(opts: ApprovePlanOptions): Promise<PromotedPlan> {
   const gate = openGate(opts);
-  const { rootDir, files, spec, specSha, run: planned } = gate;
+  const { rootDir, files, spec, specSha, run: planned, planOptions } = gate;
   if (readArchitectDrafts(opts.store)) throw new RunError("settings", `Goal '${spec.id}' has a drafted plan. Approve or discard that one first.`);
   if (!planned) throw new RunError("settings", `Goal '${spec.id}' has no run yet, so nobody knows which code the plan is for. Run it first; it stops at this gate.`);
   const { verificationPlan, verificationPlanSha } = loadGoalBundle(rootDir, spec.id);
   if (!verificationPlan || !verificationPlanSha) throw new RunError("settings", `Goal '${spec.id}' has no verification_plan.yaml, so nothing says how its outcomes are proven.`);
-  const loaded = loadExecutionPlan(rootDir, spec.id, spec, specSha, verificationPlanSha);
+  const loaded = loadExecutionPlan(rootDir, spec.id, spec, specSha, verificationPlanSha, planOptions);
   if (!loaded) throw new RunError("settings", `Goal '${spec.id}' has neither a drafted plan nor a plan.yaml to approve.`);
   const plan: CheckedPlan = { spec, specSha, verificationPlan, verificationPlanSha, executionPlan: loaded.plan, executionPlanSha: loaded.executionPlanSha };
+  assertCodeNodePins(rootDir, planned, loaded.plan);
 
   if (!opts.allowPinUpdate) assertPinsKept(bindingsApproved(opts, rootDir, planned, verificationPlanSha, files.verificationPlanPath), verificationPlan);
   const baseline = await probeForApproval(opts, rootDir, plan, planned.baseSha);

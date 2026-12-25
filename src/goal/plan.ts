@@ -402,7 +402,9 @@ function readPathsOf(group: GoalGroupSpec, allGroups: GoalGroupSpec[], refExists
   const reads: string[] = [];
   for (const { from, reason, ref } of group.depends_on ?? []) {
     if (reason !== "artifact") continue;
-    const made = allGroups.find((g) => g.id === from)?.output_paths ?? [];
+    const producer = allGroups.find((g) => g.id === from);
+    if (producer && isArtifactOnlyEngine(producer.engine)) continue; // It is in the goal's state folder, where no group writes
+    const made = producer?.output_paths ?? [];
     if (refExistsAtBase) {
       if (refExistsAtBase(ref)) reads.push(ref);
       else if (made.length === 0) return null;

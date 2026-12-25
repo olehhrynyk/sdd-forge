@@ -153,8 +153,9 @@ describe("The execution plan", () => {
     ["the Architect's id", { groups: [group({ ...both, id: "__architect__" })] }, /is reserved/],
     ["an internal id", { groups: [group({ ...both, id: "__repair_1__" })] }, /is reserved/],
     ["an id that leaves its folder", { groups: [group({ ...both, id: "../x" })] }, /invalid group id/],
-    ["the engine code-node", { groups: [{ ...group(both), engine: "code-node" }] }, /engine of group 'main' 'code-node' is not supported\. Use sdd-full or direct-fix/],
-    ["the engine poc", { groups: [{ ...group(both), engine: "poc" }] }, /'poc' is not supported/],
+    ["the engine code-node with files that it may change", { groups: [{ ...group(both), engine: "code-node" }] }, /engine 'code-node' never commits code and must not specify output_paths/],
+    ["the engine poc with files that it may change", { groups: [{ ...group(both), engine: "poc" }] }, /engine 'poc' never commits code and must not specify output_paths/],
+    ["an engine that does not exist", { groups: [{ ...group(both), engine: "nope" }] }, /engine of group 'main' 'nope' is not supported\. Use sdd-full or direct-fix or code-node or poc/],
     ["an output path outside", { groups: [group({ ...both, output_paths: ["../x"] })] }, /illegal traversal/],
     ["an absolute hint", { groups: [group({ ...both, file_hints: ["/etc/passwd"] })] }, /must be repository-relative/],
     ["no files allowed", { groups: [group({ ...both, max_files: 0 })] }, /max_files .* positive whole number/],
@@ -327,7 +328,7 @@ describe("The Architect", () => {
     ["a pin of a file that is nowhere", answer({ checkers: [] }), /neither a file of the base commit nor in 'checkers'/],
     ["a pin of a folder", answer({ checkers: [], verificationBindings: [binding({ pinned_checkers: ["checkers"] })] }), /neither a file/],
     ["a weaker check", answer({ verificationBindings: [binding({ min_tests_executed: 0 })] }), /weakens min_tests_executed/],
-    ["an unsupported engine", answer({ executionPlan: { groups: [{ ...group(), engine: "poc" }] } }), /'poc' is not supported/],
+    ["an unsupported engine", answer({ executionPlan: { groups: [{ ...group(), engine: "nope" }] } }), /'nope' is not supported/],
   ];
   for (const [name, bad, why] of unusable) {
     test(`does not get through with ${name}`, async () => {

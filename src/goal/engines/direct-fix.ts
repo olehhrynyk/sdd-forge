@@ -17,7 +17,7 @@ import { createGoalMeteredDriver, goalStepId, readonlyCallDigest } from "../mete
 import { truthMapPointers } from "../truth-map.ts";
 import { BranchHead, commitCheckpoint, WITHOUT_HOOKS } from "../branch-head.ts";
 import type { GoalGroupSpec, GoalOutcomeIntent, GoalRunRecord } from "../types.ts";
-import { freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult, guidanceText, injectedFor, laneOptionsOf } from "./factory.ts";
+import { briefingFor, freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult, injectedFor, laneOptionsOf } from "./factory.ts";
 
 function git(cwd: string, ...args: string[]): string {
   const result = runCommand(["git", ...args], { cwd });
@@ -270,7 +270,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
   let approvedEdit = approved && Boolean(project.context.initiative.needs_person);
   /** The tree of the edit that waited when this run began, or that this run has saved last. */
   let pendingTreeSha: string | undefined;
-  const guidance = guidanceText(opts);
+  const briefing = briefingFor(opts, project, { outputPaths: approvedOutputPaths, fileHints: [...(group.file_hints ?? []), ...(opts.groupFileHints ?? [])], planned: group.specialist_lenses });
   const pinnedCheckers = [...new Set(opts.plan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path)))];
   const immutableNote = pinnedCheckers.length > 0
     ? `Immutable pinned verification files (DO NOT edit or modify): ${pinnedCheckers.join(", ")}.`
@@ -283,7 +283,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     goalRunId: runId,
     goalContext: {
       label: `Goal ${spec.id} / ${group.title}`,
-      content: [spec.goal, group.objective, JSON.stringify(groupOutcomes, null, 2), ...(spec.inputs ?? []), ...(immutableNote ? ["", immutableNote] : []), ...(guidance ? ["", guidance] : [])].join("\n"),
+      content: [spec.goal, group.objective, JSON.stringify(groupOutcomes, null, 2), ...(spec.inputs ?? []), ...(immutableNote ? ["", immutableNote] : []), ...(briefing.text ? ["", briefing.text] : [])].join("\n"),
     },
     contextPointers,
     approvedOutputPaths: approvedOutputPaths?.slice(),
@@ -334,10 +334,11 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
         runId, taskId: ctx.taskId, role: "code_reviewer", stage: `pre_merge_review:${ctx.stage}`,
         model: reviewer.model, effort: reviewer.effort, cwd: ctx.workDir, outputPaths: ctx.outputPaths,
         accessMode: "readonly", expectStructuredVerdict: true, timeoutMs: 300_000,
-        workerPreamblePath: ".sdd/constitution.md", pointers: [".sdd/constitution.md", project.contextPath],
+        workerPreamblePath: ".sdd/constitution.md", pointers: [...new Set([".sdd/constitution.md", project.contextPath, ...briefing.checklistsFrom(ctx.workDir)])],
         objective: [
           `Review the changes from ${ctx.baseSha} to ${ctx.reviewedTreeSha} in ${ctx.changedFiles.join(", ")}.`,
           ...(reviewerBoundaryNote ? [reviewerBoundaryNote] : []),
+          ...(briefing.reviewAddendum ? [briefing.reviewAddendum] : []),
           BLOCKER_CALIBRATION, INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETTLE_COMPLETELY,
         ].join("\n\n"),
       });

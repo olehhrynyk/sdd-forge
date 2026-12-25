@@ -6,8 +6,10 @@ import type { ResourceGovernor } from "../factory/resource-governor.ts";
 import type { WorkerDriver } from "../factory/types.ts";
 import { loadProject } from "../loader.ts";
 import { checkCrossVendorReview, resolveRoleModel } from "../models.ts";
+import { listAvailableSpecialistLenses } from "../specialist-lenses.ts";
 import { type ConflictAgentModel, resolveMergeConflict } from "./conflict-resolver.ts";
 import type { RunGoalOptions } from "./coordinator.ts";
+import { decodeObserverHint } from "./engines/artifacts.ts";
 import type { FactoryEngineRunOptions } from "./engines/factory.ts";
 import { roleOptions } from "./engines/direct-fix.ts";
 import { haltOfError, type LaneHalt, runGit, withDetachedCheckout } from "./lanes.ts";
@@ -104,16 +106,23 @@ export function takeSteeringNotes(store: GoalStore, runId: string, readers: Note
 function hintFor(store: GoalStore, { runId, planRevision }: GoalRunRecord, groupIds: string[]): string | undefined {
   const hints = groupIds.flatMap((groupId) => {
     const last = store.listObserverEvents(runId, { planRevision, groupId }).at(-1);
-    return last?.action === "inject_hint" && last.hint ? [groupIds.length > 1 ? `About group '${groupId}': ${last.hint}` : last.hint] : [];
+    const { hint } = decodeObserverHint(last?.action === "inject_hint" ? last.hint : null);
+    return hint ? [groupIds.length > 1 ? `About group '${groupId}': ${hint}` : hint] : [];
   });
   return hints.length > 0 ? hints.join("\n") : undefined;
 }
 
+/** Every lens that the observer has attached to these groups under this plan. Unlike a hint, a later look does not take one away. */
+export function specialistLensesFor(store: GoalStore, { runId, planRevision }: Pick<GoalRunRecord, "runId" | "planRevision">, groupIds: string[]): string[] {
+  const events = groupIds.flatMap((groupId) => store.listObserverEvents(runId, { planRevision, groupId }));
+  return [...new Set(events.flatMap(({ action, hint }) => (action === "inject_hint" ? decodeObserverHint(hint).lenses : [])))];
+}
+
 /** For the agents that repair the outcomes of these groups. `consume` is for the caller, once an agent has got it. */
-export function guidanceForRepair(o: Oversight, reader: NoteReader): { guidance: Pick<FactoryEngineRunOptions, "steeringNotes" | "observerHint">; consume: () => void } {
+export function guidanceForRepair(o: Oversight, reader: NoteReader): { guidance: Pick<FactoryEngineRunOptions, "steeringNotes" | "observerHint" | "attachedSpecialistLenses">; consume: () => void } {
   const run = runOf(o);
   const { texts, consume } = lookUpNotes(o.store, run.runId, [reader]);
-  return { guidance: { steeringNotes: texts.get(reader.id), observerHint: hintFor(o.store, run, reader.groupIds) }, consume };
+  return { guidance: { steeringNotes: texts.get(reader.id), observerHint: hintFor(o.store, run, reader.groupIds), attachedSpecialistLenses: specialistLensesFor(o.store, run, reader.groupIds) }, consume };
 }
 
 // --- The observer -----------------------------------------------------------------------------------------------------
@@ -154,6 +163,7 @@ function askObserver(o: Oversight, { group, sha, failures, repairsUsed, maxRepai
   const { runId, planRevision } = runOf(o);
   return evaluateGroupTrajectory({
     store, goalId: spec.id, runId, planRevision, group, mode: observerModeOf(o), repairsUsed, maxRepairs, failureHistory: failures, workDir: rootDir,
+    availableSpecialistLenses: listAvailableSpecialistLenses(loadProject(rootDir)),
     driver: {
       dispatch: (brief) => {
         const { driver, model } = agentFor(o, "observer", { groupId: group.id, initiativeId: `goal-${spec.id}-observer` });
@@ -165,9 +175,9 @@ function askObserver(o: Oversight, { group, sha, failures, repairsUsed, maxRepai
 
 /** Tells the person what the observer decided. The reason to stop, when it is one. */
 function actOn(o: Oversight, { group }: Look, decision: ObserverDecision, problemCode: LaneHalt["problemCode"], goOn: string): LaneHalt | null {
-  const { action, reason, hint, suggestedPlanAdjustment: adjustment, invokedLlm } = decision;
+  const { action, reason, hint, suggestedPlanAdjustment: adjustment, attachSpecialistLenses: lenses, invokedLlm } = decision;
   const say = (text: string) => o.opts.onEvent?.(`[GOAL] ${text}`);
-  if (action === "inject_hint") say(`The observer has a hint for the next repair of group '${group.id}': ${hint}`);
+  if (action === "inject_hint") say(`The observer has a hint for the next repair of group '${group.id}': ${hint}${lenses ? ` It attached the lenses ${lenses.join(", ")}.` : ""}`);
   else if (action === "continue" && invokedLlm) say(`The observer lets group '${group.id}' go on: ${reason}`);
   if (action !== "escalate_human") return null;
   say(`The observer stopped group '${group.id}': ${reason}`);
