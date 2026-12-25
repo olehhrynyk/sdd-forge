@@ -174,7 +174,8 @@ export type GoalDeliveryMode = "local_handoff" | "mode_b_pr" | "mode_a_prs";
 export type GoalDeliveryPhase = "none" | "groups_active" | "pr_open" | "merged" | "post_merge_verifying" | "delivered";
 /** Mode A: how far the delivery of one group got. Kept apart from `GoalGroupStatus`, which is about building it. */
 export type GoalGroupDeliveryPhase = "none" | "verifying" | "verified_ready" | "publishing" | "pr_open" | "retarget_pending" | "merged";
-export type GoalGroupEngine = "sdd-full" | "direct-fix";
+/** `code-node` runs a command and `poc` one agent, both in a throwaway copy. They leave an artifact and never commit code. */
+export type GoalGroupEngine = "sdd-full" | "direct-fix" | "code-node" | "poc";
 /** `executed`: finished on a branch of its own, and not yet part of the goal's branch. */
 export type GoalGroupStatus = "pending" | "executing" | "executed" | "completed" | "failed";
 
@@ -195,6 +196,33 @@ export interface GoalOssProposal {
   rationale: string;
 }
 
+/** A command that only reads. What it prints is the group's artifact. */
+export interface CodeNodeSpec {
+  /** Run directly, without a shell. */
+  argv: string[];
+  /** Restored from git before the command runs. */
+  pinned_files?: PinnedCheckerBlob[];
+  /** Variables that it gets from the caller's environment. None that may hold a secret or that changes what is executed. */
+  allow_env?: string[];
+  env_values?: Record<string, string>;
+  /** 60000 when left out, and 300000 at most. */
+  timeout_ms?: number;
+  /** `markdown` when left out. `json` has to be valid. */
+  artifact_format?: "json" | "markdown";
+  /** 65536 when left out, and 262144 at most. */
+  max_output_bytes?: number;
+}
+
+/** A spike of one agent. Its report is the group's artifact, and its code is thrown away. */
+export interface PocSpec {
+  /** `markdown` when left out. */
+  artifact_format?: "markdown" | "json";
+  /** 65536 when left out, and 262144 at most. */
+  max_output_bytes?: number;
+  /** Where the agent writes the report. `.sdd/poc-report.md` or `.sdd/poc-report.json` when left out. */
+  report_path?: string;
+}
+
 export interface GoalGroupSpec {
   id: string;
   title: string;
@@ -207,6 +235,12 @@ export interface GoalGroupSpec {
   depends_on?: GoalGroupDependency[];
   max_files?: number;
   max_lines?: number;
+  /** Always there with the engine `code-node`, and only then. */
+  code_node?: CodeNodeSpec;
+  /** Only with the engine `poc`. */
+  poc?: PocSpec;
+  /** Ids of lenses that its agents get in addition to those that its paths match. */
+  specialist_lenses?: string[];
 }
 
 export interface GoalExecutionPlan {
@@ -317,7 +351,8 @@ export interface GoalDeliveryManifest {
   baseBranch: string;
   requiredGroupIds: string[];
   wholeGoalOutcomeIds: string[];
-  groups: Array<{ id: string; groupHash: string; outcomeIds: string[]; dependsOn: GoalGroupDependency[] }>;
+  /** `engine` is left out in manifests from before there were engines that commit nothing. */
+  groups: Array<{ id: string; groupHash: string; outcomeIds: string[]; dependsOn: GoalGroupDependency[]; engine?: GoalGroupEngine }>;
   frozenAt: string;
 }
 
@@ -474,6 +509,8 @@ export interface ObserverDecision {
   hint?: string;
   /** For a person to read. It changes nothing: another plan needs `gate_plan` like any other. */
   suggestedPlanAdjustment?: string;
+  /** Ids of lenses for the next worker. In the database they are in the `hint` column: see `encodeObserverHint`. */
+  attachSpecialistLenses?: string[];
   invokedLlm: boolean;
 }
 

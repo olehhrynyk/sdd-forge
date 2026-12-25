@@ -3,9 +3,12 @@ import { atomicWriteFileSync } from "../factory/concurrency.ts";
 import { LOCKFILES } from "../factory/lockfiles.ts";
 import { RunError } from "../factory/problems.ts";
 import { foldProtectedPath, IMMUTABLE_GOVERNANCE_TARGETS } from "../factory/scope-guard.ts";
+import { isArtifactOnlyEngine, MAX_ARTIFACT_BYTES } from "./engines/artifacts.ts";
+import { hasPathSegment, MAX_CODE_NODE_TIMEOUT_MS, validateCodeNodeEnv } from "./engines/code-node.ts";
 import { canonicalJson, confinedGoalFile, normalizeSafeRepoRelPath, sha256Text } from "./spec.ts";
 import { DEFAULT_GROUP_ID } from "./store.ts";
 import type {
+  CodeNodeSpec,
   GoalDeliveryMode,
   GoalExecutionPlan,
   GoalGroupDependency,
@@ -17,16 +20,25 @@ import type {
   GoalSpec,
   ModeAGroupExecutionBaseResolution,
   ModeAGroupTargetResolution,
+  PinnedCheckerBlob,
+  PocSpec,
   VerificationBinding,
 } from "./types.ts";
 
 const DELIVERY_MODES: readonly GoalDeliveryMode[] = ["local_handoff", "mode_b_pr", "mode_a_prs"];
-const ENGINES: readonly GoalGroupEngine[] = ["sdd-full", "direct-fix"];
+const ENGINES: readonly GoalGroupEngine[] = ["sdd-full", "direct-fix", "code-node", "poc"];
+const ARTIFACT_FORMATS: ReadonlyArray<NonNullable<CodeNodeSpec["artifact_format"]>> = ["json", "markdown"];
 const REASONS: ReadonlyArray<GoalGroupDependency["reason"]> = ["artifact", "approval", "mutex"];
 const ECOSYSTEMS: ReadonlyArray<GoalOssProposal["ecosystem"]> = ["npm", "pip", "cargo", "binary"];
 const UNDO_TIERS: ReadonlyArray<NonNullable<GoalGroupSpec["undo_tier"]>> = ["NO_UNDO", "CLEANUP_UNDO", "ONE_CLICK_UNDO"];
 /** A group's id becomes part of folder, branch and initiative names. The loader takes no dots or capitals in an initiative. */
 const GROUP_ID_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const LENS_ID_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+
+export interface ExecutionPlanOptions {
+  /** The lenses of the project (`listAvailableSpecialistLenses`). With it, a plan that names another one is refused. */
+  knownSpecialistLensIds?: ReadonlySet<string>;
+}
 
 export interface LoadedExecutionPlan {
   planPath: string;
@@ -61,10 +73,13 @@ function list(value: unknown, what: string): unknown[] {
 
 const paths = (value: unknown, what: string): string[] => [...new Set(list(value, what).map((p) => normalizeSafeRepoRelPath(text(p, `an entry of ${what}`), what)))];
 
-function positiveInteger(value: unknown, what: string): number | undefined {
+function positiveInteger(value: unknown, what: string, max = Number.MAX_SAFE_INTEGER): number | undefined {
   if (value === undefined || value === null) return undefined;
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : refuse(`${what} must be a positive whole number.`);
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) return refuse(`${what} must be a positive whole number.`);
+  return value <= max ? value : refuse(`${what} must be at most ${max}, not ${value}.`);
 }
+
+const isGiven = (value: unknown): boolean => value !== undefined && value !== null;
 
 /** Two ids that differ only in case would share a folder on macOS and Windows. */
 const idKey = (id: string): string => id.trim().toLowerCase();
@@ -91,12 +106,89 @@ function validateGroupId(raw: unknown): string {
   return GROUP_ID_RE.test(id) ? id : refuse(`invalid group id '${id}'. Use small letters, digits, '_' or '-'.`);
 }
 
+function validatePinnedFiles(raw: unknown, what: string): PinnedCheckerBlob[] {
+  const pinned = list(raw, what).map((item): PinnedCheckerBlob => {
+    const entry = record(item, `an entry of ${what}`);
+    const file = normalizeSafeRepoRelPath(text(entry.path, `path of an entry of ${what}`), what);
+    if (hasPathSegment(file, [".git", ".sdd"])) return refuse(`${what} cannot have '${file}': nothing in .git/ or .sdd/ can be replaced.`);
+    if (isDependencyFile(file)) return refuse(`${what} cannot have the dependency file '${file}'.`);
+    const sha = text(entry.blob_sha, `blob_sha of '${file}' in ${what}`).toLowerCase();
+    return /^[0-9a-f]{40}$/.test(sha) ? { path: file, blob_sha: sha } : refuse(`blob_sha '${sha}' of '${file}' in ${what} is not a git blob SHA (40 hex digits).`);
+  });
+  const twice = pinned.find((p, i) => pinned.findIndex((q) => foldProtectedPath(q.path) === foldProtectedPath(p.path)) !== i);
+  return twice ? refuse(`${what} names '${twice.path}' twice.`) : pinned;
+}
+
+const artifactFormat = (raw: unknown, what: string) => (isGiven(raw) ? { artifact_format: oneOf(raw, ARTIFACT_FORMATS, `artifact_format of ${what}`) } : {});
+function maxOutputBytes(raw: unknown, what: string): { max_output_bytes?: number } {
+  const bytes = positiveInteger(raw, `max_output_bytes of ${what}`, MAX_ARTIFACT_BYTES);
+  return bytes === undefined ? {} : { max_output_bytes: bytes };
+}
+
+/** Approving the plan runs this command, so nothing in it is corrected silently. */
+function validateCodeNode(raw: unknown, group: string): CodeNodeSpec {
+  const what = `code_node of ${group}`;
+  const node = record(raw, what);
+  const argv = list(node.argv, `argv of ${what}`).map((arg): string => {
+    if (typeof arg !== "string") return refuse(`argv of ${what} must have only strings${typeof arg === "number" ? ` (put ${arg} in quotes)` : ""}.`);
+    return arg.includes("\0") ? refuse(`argv of ${what} has a null character.`) : arg;
+  });
+  if (!argv[0]?.trim()) refuse(`argv of ${what} must begin with the program to run.`);
+  const pinned = validatePinnedFiles(node.pinned_files, `pinned_files of ${what}`);
+  const allowEnv = [...new Set(list(node.allow_env, `allow_env of ${what}`).map((name) => text(name, `an entry of allow_env of ${what}`)))];
+  const envValues = isGiven(node.env_values) ? (record(node.env_values, `env_values of ${what}`) as Record<string, string>) : {};
+  try {
+    validateCodeNodeEnv(allowEnv, envValues);
+  } catch (err) {
+    refuse(`${what}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const timeoutMs = positiveInteger(node.timeout_ms, `timeout_ms of ${what}`, MAX_CODE_NODE_TIMEOUT_MS);
+  return {
+    argv,
+    ...(pinned.length > 0 ? { pinned_files: pinned } : {}),
+    ...(allowEnv.length > 0 ? { allow_env: allowEnv } : {}),
+    ...(Object.keys(envValues).length > 0 ? { env_values: { ...envValues } } : {}),
+    ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+    ...artifactFormat(node.artifact_format, what),
+    ...maxOutputBytes(node.max_output_bytes, what),
+  };
+}
+
+function validatePoc(raw: unknown, group: string): PocSpec {
+  const what = `poc of ${group}`;
+  const poc = record(raw, what);
+  const reportPath = isGiven(poc.report_path) ? normalizeSafeRepoRelPath(text(poc.report_path, `report_path of ${what}`), `report_path of ${what}`) : undefined;
+  if (reportPath && hasPathSegment(reportPath, [".git"])) refuse(`report_path of ${what} cannot be in .git/.`);
+  return { ...artifactFormat(poc.artifact_format, what), ...maxOutputBytes(poc.max_output_bytes, what), ...(reportPath ? { report_path: reportPath } : {}) };
+}
+
+function validateLenses(raw: unknown, group: string, known?: ReadonlySet<string>): string[] {
+  const what = `specialist_lenses of ${group}`;
+  const ids = list(raw, what).map((entry) => text(entry, `an entry of ${what}`));
+  for (const [i, id] of ids.entries()) {
+    if (!LENS_ID_RE.test(id)) refuse(`${what} has the invalid id '${id}'. Use small letters, digits, '_' or '-'.`);
+    if (ids.indexOf(id) !== i) refuse(`${what} names '${id}' twice.`);
+    if (known && !known.has(id)) refuse(`${what} names '${id}', which this project does not have. It has: ${[...known].sort().join(", ") || "none"}.`);
+  }
+  return ids;
+}
+
+/** What only some engines have. */
+function validateEngineFields(g: Record<string, unknown>, engine: GoalGroupEngine, outputPaths: string[], what: string): Pick<GoalGroupSpec, "code_node" | "poc"> {
+  if (isArtifactOnlyEngine(engine) && outputPaths.length > 0) refuse(`engine '${engine}' never commits code and must not specify output_paths (${what}).`);
+  if (engine !== "code-node" && isGiven(g.code_node)) refuse(`${what} has a code_node, but its engine is '${engine}' and not 'code-node'.`);
+  if (engine !== "poc" && isGiven(g.poc)) refuse(`${what} has a poc, but its engine is '${engine}' and not 'poc'.`);
+  if (engine === "code-node") return { code_node: isGiven(g.code_node) ? validateCodeNode(g.code_node, what) : refuse(`${what} has the engine 'code-node', so it needs a code_node.`) };
+  const poc = isGiven(g.poc) ? validatePoc(g.poc, what) : {};
+  return Object.keys(poc).length > 0 ? { poc } : {};
+}
+
 /**
  * Checks an execution plan and returns it with the known fields only. So nothing a model writes about approvals
  * (`human_approved`, `approved_by`, `approved_at`), wherever it puts it, gets into the hashed plan: approvals are rows in
  * the goal's database.
  */
-export function validateExecutionPlan(raw: unknown, spec: GoalSpec, specSha: string, verificationPlanSha: string): GoalExecutionPlan {
+export function validateExecutionPlan(raw: unknown, spec: GoalSpec, specSha: string, verificationPlanSha: string, opts: ExecutionPlanOptions = {}): GoalExecutionPlan {
   const obj = record(raw, "the plan");
   if (obj.schema_version !== 1) refuse(`schema_version must be 1, not '${String(obj.schema_version)}'.`);
   if (obj.goal_id !== spec.id) refuse(`goal_id '${String(obj.goal_id)}' does not match goal '${spec.id}'.`);
@@ -119,13 +211,16 @@ export function validateExecutionPlan(raw: unknown, spec: GoalSpec, specSha: str
   const groups = rawGroups.map((g): GoalGroupSpec => {
     const id = ids.get(idKey(String(g.id)))!;
     const what = `group '${id}'`;
+    const engine = oneOf(g.engine, ENGINES, `engine of ${what}`);
     const outputPaths = paths(g.output_paths, `output_paths of ${what}`);
     const fileHints = paths(g.file_hints, `file_hints of ${what}`);
     const maxFiles = positiveInteger(g.max_files, `max_files of ${what}`);
     const maxLines = positiveInteger(g.max_lines, `max_lines of ${what}`);
     const covered = [...new Set(list(g.outcome_ids, `outcome_ids of ${what}`).map((o) => text(o, `an entry of outcome_ids of ${what}`)))];
     for (const outcome of covered) if (!outcomeIds.has(outcome)) refuse(`${what} names outcome '${outcome}', which goal.yaml does not have.`);
-    if (deliveryMode === "mode_a_prs" && covered.length === 0) refuse(`${what} has no outcome_ids. With delivery_mode mode_a_prs every group has a pull request of its own, so each needs an outcome that proves it.`);
+    const engineFields = validateEngineFields(g, engine, outputPaths, what);
+    const lenses = validateLenses(g.specialist_lenses, what, opts.knownSpecialistLensIds);
+    if (deliveryMode === "mode_a_prs" && covered.length === 0 && !isArtifactOnlyEngine(engine)) refuse(`${what} has no outcome_ids. With delivery_mode mode_a_prs every group has a pull request of its own, so each needs an outcome that proves it.`);
     const dependsOn = list(g.depends_on, `depends_on of ${what}`).map((rawDep): GoalGroupDependency => {
       const dep = record(rawDep, `an entry of depends_on of ${what}`);
       const from = text(dep.from, `depends_on.from of ${what}`);
@@ -136,7 +231,7 @@ export function validateExecutionPlan(raw: unknown, spec: GoalSpec, specSha: str
     return {
       id,
       title: text(g.title, `title of ${what}`),
-      engine: oneOf(g.engine, ENGINES, `engine of ${what}`),
+      engine,
       objective: text(g.objective, `objective of ${what}`),
       ...(outputPaths.length > 0 ? { output_paths: outputPaths } : {}),
       ...(fileHints.length > 0 ? { file_hints: fileHints } : {}),
@@ -145,8 +240,13 @@ export function validateExecutionPlan(raw: unknown, spec: GoalSpec, specSha: str
       ...(dependsOn.length > 0 ? { depends_on: dependsOn } : {}),
       ...(maxFiles !== undefined ? { max_files: maxFiles } : {}),
       ...(maxLines !== undefined ? { max_lines: maxLines } : {}),
+      ...engineFields,
+      ...(lenses.length > 0 ? { specialist_lenses: lenses } : {}),
     };
   });
+  if (deliveryMode !== "local_handoff" && groups.every((g) => isArtifactOnlyEngine(g.engine))) {
+    refuse(`delivery_mode '${deliveryMode}' requires at least one code-producing group ('direct-fix' or 'sdd-full'); use 'local_handoff' for artifact-only goals.`);
+  }
 
   topologicalSortGroups(groups);
   const wholeGoal = list(obj.whole_goal_outcome_ids, "whole_goal_outcome_ids").map((o) => text(o, "an entry of whole_goal_outcome_ids"));
@@ -158,8 +258,7 @@ export function validateExecutionPlan(raw: unknown, spec: GoalSpec, specSha: str
   const missing = [...outcomeIds].filter((id) => !covered.has(id));
   if (missing.length > 0) refuse(`no group covers outcome ${missing.map((id) => `'${id}'`).join(", ")}.`);
 
-  const given = (value: unknown): boolean => value !== undefined && value !== null;
-  const intent = given(obj.intent_restatement) ? text(obj.intent_restatement, "intent_restatement") : undefined;
+  const intent = isGiven(obj.intent_restatement) ? text(obj.intent_restatement, "intent_restatement") : undefined;
   const assumptions = list(obj.assumptions_and_unknowns, "assumptions_and_unknowns").map((a) => text(a, "an entry of assumptions_and_unknowns"));
   const proposals = list(obj.oss_proposals, "oss_proposals").map(validateOssProposal);
   return {
@@ -365,7 +464,7 @@ export function nextBatch(
 }
 
 /** What the Mode A resolvers need to know of a group. A `GoalGroupRecord` of the plan's revision has it. */
-export type ModeAGroupState = Pick<GoalGroupRecord, "groupId" | "deliveryPhase" | "deliveryBranchName" | "candidateSha" | "prHeadSha">;
+export type ModeAGroupState = Pick<GoalGroupRecord, "groupId" | "deliveryPhase" | "deliveryBranchName" | "candidateSha" | "prHeadSha"> & { status?: GoalGroupRecord["status"] };
 
 type StackResolution =
   | { kind: "base" }
@@ -375,21 +474,24 @@ type StackResolution =
 /**
  * What a group stands on: the base branch when everything it depends on is merged, or else the one unmerged group whose
  * branch has all the unmerged artifacts it needs. It waits when no single branch has them (a diamond), and for an unmerged
- * mutex or approval, which no branch can stand in for. A group without a state counts as not started.
+ * mutex or approval, which no branch can stand in for. A group without a state counts as not started. One that only leaves
+ * an artifact never has a branch or a pull request, so nothing is stacked on it: what depends on it waits until it is completed.
  */
 function resolveStack(plan: Pick<GoalExecutionPlan, "groups">, groupId: string, groupStates: Iterable<ModeAGroupState>): StackResolution {
   const specs = new Map(plan.groups.map((g) => [g.id, g]));
   const states = new Map([...groupStates].map((s) => [s.groupId, s]));
   const group = specs.get(groupId) ?? refuse(`there is no group '${groupId}'.`);
-  const unmerged = (group.depends_on ?? []).filter((d) => states.get(d.from)?.deliveryPhase !== "merged");
+  const hasBranch = (id: string): boolean => !isArtifactOnlyEngine(specs.get(id)?.engine ?? "sdd-full");
+  const unmerged = (group.depends_on ?? []).filter((d) => (hasBranch(d.from) ? states.get(d.from)?.deliveryPhase !== "merged" : states.get(d.from)?.status !== "completed"));
   if (unmerged.length === 0) return { kind: "base" };
   const idsOf = (deps: GoalGroupDependency[]): string[] => [...new Set(deps.map((d) => d.from))].sort();
-  const blocking = idsOf(unmerged.filter((d) => d.reason !== "artifact"));
+  const blocking = idsOf(unmerged.filter((d) => d.reason !== "artifact" || !hasBranch(d.from)));
   if (blocking.length > 0) return { kind: "waiting", reason: "predecessor_unmerged", waitingOnGroupIds: blocking };
 
   const ancestorsOf = (id: string, seen = new Set<string>()): Set<string> => {
     for (const { from } of specs.get(id)?.depends_on ?? []) {
-      if (seen.has(from)) continue;
+      // What an artifact was made from is not in the branch of the group that reads the artifact
+      if (seen.has(from) || !hasBranch(from)) continue;
       seen.add(from);
       ancestorsOf(from, seen);
     }
@@ -453,6 +555,19 @@ export type EffectiveOutcomes = Record<string, { intent: GoalOutcomeIntent; bind
 /** How `computeGroupHash` finds the digest of an artifact. A group id has no ':', so two edges never share a key. */
 export const artifactEdgeKey = (from: string, ref: string): string => `${from}:${ref}`;
 
+/** What `validateExecutionPlan` let through, with lists in one order that are sets. Undefined fields are not hashed, so groups without them keep their hash. */
+function engineIdentity({ code_node: node, poc, specialist_lenses: lenses }: GoalGroupSpec) {
+  return {
+    code_node: node && {
+      ...node,
+      pinned_files: node.pinned_files?.toSorted((a, b) => (a.path < b.path ? -1 : 1)),
+      allow_env: node.allow_env?.toSorted(),
+    },
+    poc: poc && Object.keys(poc).length > 0 ? poc : undefined,
+    specialist_lenses: lenses?.length ? lenses.toSorted() : undefined,
+  };
+}
+
 /**
  * Digest of what a group is asked to do, of the artifacts it builds on and, with `effectiveOutcomes`, of what its outcomes
  * mean. `artifactDigests` says by `artifactEdgeKey` what is in those artifacts now: the group before can be the same while a
@@ -495,12 +610,13 @@ export function computeGroupHash(
       max_lines: group.max_lines,
       artifacts: [...new Set(artifacts)].sort(),
       outcomes,
+      ...engineIdentity(group),
     }),
   );
 }
 
 /** Null for a goal without an execution plan. */
-export function loadExecutionPlan(rootDir: string, goalId: string, spec: GoalSpec, specSha: string, verificationPlanSha: string): LoadedExecutionPlan | null {
+export function loadExecutionPlan(rootDir: string, goalId: string, spec: GoalSpec, specSha: string, verificationPlanSha: string, opts?: ExecutionPlanOptions): LoadedExecutionPlan | null {
   const planPath = confinedGoalFile(rootDir, goalId, "plan.yaml");
   if (!fs.existsSync(planPath)) return null;
   let raw: unknown;
@@ -509,7 +625,7 @@ export function loadExecutionPlan(rootDir: string, goalId: string, spec: GoalSpe
   } catch (err) {
     return refuse(`cannot be read: ${err instanceof Error ? err.message : String(err)}`);
   }
-  const plan = validateExecutionPlan(raw, spec, specSha, verificationPlanSha);
+  const plan = validateExecutionPlan(raw, spec, specSha, verificationPlanSha, opts);
   return { planPath, plan, executionPlanSha: computeExecutionPlanSha(plan) };
 }
 
@@ -520,9 +636,10 @@ export function saveExecutionPlan(
   spec: GoalSpec,
   specSha: string,
   verificationPlanSha: string,
+  opts?: ExecutionPlanOptions,
 ): LoadedExecutionPlan {
   const planPath = confinedGoalFile(rootDir, goalId, "plan.yaml");
-  const valid = validateExecutionPlan(plan, spec, specSha, verificationPlanSha);
+  const valid = validateExecutionPlan(plan, spec, specSha, verificationPlanSha, opts);
   atomicWriteFileSync(planPath, Bun.YAML.stringify(valid, null, 2));
   return { planPath, plan: valid, executionPlanSha: computeExecutionPlanSha(valid) };
 }

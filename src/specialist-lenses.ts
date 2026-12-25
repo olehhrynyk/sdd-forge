@@ -7,6 +7,7 @@ export interface ResolvedSpecialistLens {
   id: string;
   label: string;
   source: "builtin" | "pack" | "config";
+  /** Empty for a lens that is only there because it was asked for by its id. */
   matchedFiles: string[];
   invariants: string[];
   checklists: string[];
@@ -147,7 +148,8 @@ function resolveExistingChecklistPointer(project: LoadedProject, candidatePath: 
   const { rootDir } = project;
   if (project.usesInstalledFramework) {
     // Only what was copied into the project: a reviewer cannot read files outside the repository
-    const local = toProjectResources(candidatePath);
+    const local = path.normalize(toProjectResources(candidatePath)).replaceAll(path.sep, "/");
+    if (path.isAbsolute(local) || local === ".." || local.startsWith("../")) return null;
     return fs.existsSync(path.join(rootDir, local)) ? local : null;
   }
   const direct = path.resolve(rootDir, candidatePath);
@@ -162,39 +164,37 @@ function resolveExistingChecklistPointer(project: LoadedProject, candidatePath: 
   return null;
 }
 
+/** Every lens a project has. One in `.sdd/config.yaml` replaces that of a pack with the same id, and both replace a built-in one. */
+export function listAvailableSpecialistLenses(project: LoadedProject): Array<ReviewLensConfig & { source: "builtin" | "pack" | "config" }> {
+  const byId = new Map<string, ReviewLensConfig & { source: "builtin" | "pack" | "config" }>();
+  for (const def of BUILTIN_SPECIALIST_LENSES) byId.set(def.id, { ...def, source: "builtin" });
+  for (const pack of project.activePacks) {
+    for (const def of pack.stage_hooks?.validation?.review_lenses ?? []) byId.set(def.id, { ...def, source: "pack" });
+  }
+  for (const def of project.config.review_lenses ?? []) byId.set(def.id, { ...def, source: "config" });
+  return [...byId.values()];
+}
+
 /**
  * Deterministically resolves active path-triggered specialist lenses AND active Domain Pack validation
- * checklists from a list of task output paths or wave/diff changed files (IMP-004).
+ * checklists from a list of task output paths or wave/diff changed files (IMP-004). Lenses named in
+ * `explicitLensIds` are attached whether or not a path matches; ids that no lens has are ignored here,
+ * because `validateExecutionPlan` refuses them.
  */
 export function resolveSpecialistLenses(
   targetPaths: string[],
   project: LoadedProject,
+  explicitLensIds: string[] = [],
 ): SpecialistLensResolution {
   const normPaths = [...new Set(targetPaths.map((p) => p.replaceAll("\\", "/").replace(/^\.\//, "")).filter(Boolean))].sort();
-
-  // Collect candidate lens definitions: built-ins + active packs + .sdd/config.yaml overrides
-  const candidates: Array<{ def: ReviewLensConfig; source: "builtin" | "pack" | "config" }> = [];
-  const byId = new Map<string, { def: ReviewLensConfig; source: "builtin" | "pack" | "config" }>();
-
-  for (const def of BUILTIN_SPECIALIST_LENSES) {
-    byId.set(def.id, { def, source: "builtin" });
-  }
-  for (const pack of project.activePacks) {
-    for (const def of pack.stage_hooks?.validation?.review_lenses ?? []) {
-      byId.set(def.id, { def, source: "pack" });
-    }
-  }
-  for (const def of project.config.review_lenses ?? []) {
-    byId.set(def.id, { def, source: "config" });
-  }
-  for (const entry of byId.values()) candidates.push(entry);
+  const explicit = new Set(explicitLensIds);
 
   const matchedLenses: ResolvedSpecialistLens[] = [];
   const pointerSet = new Set<string>();
 
-  for (const { def, source } of candidates) {
+  for (const { source, ...def } of listAvailableSpecialistLenses(project)) {
     const matchedFiles = normPaths.filter((fp) => def.match_paths.some((g) => matchesLensGlob(fp, g)));
-    if (matchedFiles.length === 0) continue;
+    if (matchedFiles.length === 0 && !explicit.has(def.id)) continue;
 
     const resolvedChecklists: string[] = [];
     for (const c of def.checklists ?? []) {
@@ -229,9 +229,14 @@ export function resolveSpecialistLenses(
 
   let specSliceSection = "";
   if (matchedLenses.length > 0) {
-    const lines: string[] = ["## Matched Specialist Lenses (Path-Triggered)", ""];
+    const how = [
+      ...(matchedLenses.some((l) => l.matchedFiles.length > 0) ? ["Path-Triggered"] : []),
+      ...(matchedLenses.some((l) => l.matchedFiles.length === 0) ? ["Explicitly Attached"] : []),
+    ].join(" & ");
+    const lines: string[] = [`## Matched Specialist Lenses (${how})`, ""];
     for (const lens of matchedLenses) {
-      lines.push(`### ${lens.label} (\`${lens.id}\` — matched: ${lens.matchedFiles.slice(0, 4).map((f) => `\`${f}\``).join(", ")})`);
+      const why = lens.matchedFiles.length > 0 ? `matched: ${lens.matchedFiles.slice(0, 4).map((f) => `\`${f}\``).join(", ")}` : "explicitly attached";
+      lines.push(`### ${lens.label} (\`${lens.id}\` — ${why})`);
       for (const inv of lens.invariants) {
         lines.push(`- ${inv}`);
       }
@@ -245,7 +250,7 @@ export function resolveSpecialistLenses(
     const parts: string[] = [];
     if (matchedLenses.length > 0) {
       parts.push(
-        `Matched Specialist Lenses: ${matchedLenses.map((l) => `${l.id} (${l.matchedFiles.slice(0, 3).join(", ")})`).join("; ")}.`,
+        `Matched Specialist Lenses: ${matchedLenses.map((l) => `${l.id} (${l.matchedFiles.slice(0, 3).join(", ") || "explicitly attached"})`).join("; ")}.`,
       );
       const flatInvariants = matchedLenses.flatMap((l) => l.invariants.map((inv) => `[${l.id}] ${inv}`));
       parts.push(`Verify these specialist invariants: ${flatInvariants.join(" | ")}.`);

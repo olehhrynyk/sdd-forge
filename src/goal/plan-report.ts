@@ -1,15 +1,19 @@
 import { newContext } from "../loader.ts";
 import type { ModelRunOptions, RoleFlag } from "../models.ts";
 import { type CostEstimate, estimateRemainingCost } from "../spend/estimate.ts";
+import { isPaidDriver } from "../spend/meter.ts";
 import type { FactoryDriverId, LoadedProject } from "../types.ts";
 import type { ArchitectDrafts } from "./architect.ts";
+import { decodeObserverHint, isArtifactOnlyEngine } from "./engines/artifacts.ts";
+import { defaultReportPath, withPocRole } from "./engines/poc.ts";
 import type { GoalGroupRecord, GoalGroupSpec, GoalObserverEventRecord, GoalSpec, GoalSteeringNoteRecord } from "./types.ts";
 
 /** What a person has to see before they approve `gate_plan`: from then on these commands run on their machine, and this is what it may cost. */
 
 export interface GroupCostEstimate extends Pick<CostEstimate, "free" | "likelyUsd" | "planForUsd" | "highUsd" | "guessedPrices"> {
   groupId: string;
-  confidence: CostEstimate["basis"]["confidence"];
+  /** `high` when no agent takes part, so there is nothing to estimate. */
+  confidence: CostEstimate["basis"]["confidence"] | "high";
 }
 
 type EstimateGroupsOptions = Pick<ModelRunOptions, "preset" | "model" | "effort"> & { driverId?: FactoryDriverId; roleDrivers?: Record<string, FactoryDriverId> };
@@ -27,16 +31,35 @@ function withGoalRoles(spec: GoalSpec, options: EstimateGroupsOptions) {
   };
 }
 
+/** Of the estimate for a small fix, the part that is the one call of its implementer. The spread is that of the whole fix. */
+function onlyTheBuild(estimate: CostEstimate): Omit<GroupCostEstimate, "groupId"> {
+  const call = estimate.steps.find((step) => step.role === "implementer" && !step.repair);
+  const { confidence } = estimate.basis;
+  if (!call || !isPaidDriver(call.driver)) return { free: true, likelyUsd: 0, planForUsd: 0, highUsd: 0, guessedPrices: [], confidence };
+  const cents = (usd: number) => Math.round(usd * 10_000) / 10_000;
+  const times = (usd: number) => cents(call.usd * (estimate.likelyUsd > 0 ? Math.max(1, usd / estimate.likelyUsd) : 1));
+  return {
+    free: false, likelyUsd: call.usd, planForUsd: times(estimate.planForUsd), highUsd: times(estimate.highUsd),
+    guessedPrices: estimate.guessedPrices.filter((model) => model === call.model), confidence,
+  };
+}
+
 /** The same estimate as `sdd estimate` gives for an initiative, for the one that each group will be. */
 export function estimateGroups(project: LoadedProject, spec: GoalSpec, groups: GoalGroupSpec[], options: EstimateGroupsOptions = {}): GroupCostEstimate[] {
   const mainDriver = options.driverId ?? project.config.factory?.driver ?? "mock";
   return groups.map((group) => {
-    const small = group.engine === "direct-fix";
+    if (group.engine === "code-node") return { groupId: group.id, free: true, likelyUsd: 0, planForUsd: 0, highUsd: 0, guessedPrices: [], confidence: "high" };
+    const isPoc = group.engine === "poc";
+    const small = isPoc || group.engine === "direct-fix";
     const context = newContext(project.config, { id: `goal-${spec.id}-${group.id}`, title: group.title, ...(small ? { changeTier: "fix" as const } : {}), artifacts: {} });
     if (small) {
       context.stage = { ...context.stage, current: "implementation", status: "in_progress" };
       context.checks = {};
       context.tasks = [{ id: "T-01", title: group.title, slice_type: "vertical_slice", seam: "", status: "ready", blocked_by: [], output_paths: group.output_paths ?? [], acceptance_criteria: [], spec_refs: [] }];
+    }
+    if (isPoc) {
+      const poc = withPocRole({ ...project, context }, withGoalRoles(spec, options), mainDriver);
+      return { groupId: group.id, ...onlyTheBuild(estimateRemainingCost(poc.project, mainDriver, poc.roles)) };
     }
     const estimate = estimateRemainingCost({ ...project, context }, mainDriver, {
       ...withGoalRoles(spec, options),
@@ -54,6 +77,18 @@ const visible = (text: string): string => text.replace(/[\u0000-\u001f\u007f-\u0
 
 /** The same for prose, where a line break is nothing suspicious. It must not start a line that looks like one of ours. */
 const oneLine = (text: string): string => visible(text.replace(/\s*\n\s*/g, " "));
+
+/** What approving the plan starts for these engines, in full. */
+function describeEngine({ engine, code_node: node, poc, specialist_lenses: lenses }: GoalGroupSpec): string[] {
+  return [
+    ...(node ? [`    runs on this machine, in a throwaway copy: ${visible(JSON.stringify(node.argv))}${node.timeout_ms ? ` (at most ${node.timeout_ms} ms)` : ""}`] : []),
+    ...(node?.allow_env?.length ? [`    gets from your environment: ${node.allow_env.map(visible).join(", ")}`] : []),
+    ...(node?.env_values && Object.keys(node.env_values).length > 0 ? [`    environment: ${visible(JSON.stringify(node.env_values))}`] : []),
+    ...(node?.pinned_files?.length ? [`    pinned: ${node.pinned_files.map((p) => `${visible(p.path)}@${visible(p.blob_sha.slice(0, 8))}`).join(", ")}`] : []),
+    ...(engine === "poc" ? [`    proof of concept, its code is thrown away: ${poc?.artifact_format ?? "markdown"} report in ${visible(poc?.report_path ?? defaultReportPath(poc?.artifact_format ?? "markdown"))}`] : []),
+    ...(lenses?.length ? [`    specialist lenses: ${lenses.map(visible).join(", ")}`] : []),
+  ];
+}
 
 export function formatDraftedPlan(goalId: string, drafts: Pick<ArchitectDrafts, "executionPlan" | "verificationPlan" | "checkers" | "paths">, estimates: GroupCostEstimate[]): string {
   const { executionPlan, verificationPlan, checkers, paths } = drafts;
@@ -73,7 +108,8 @@ export function formatDraftedPlan(goalId: string, drafts: Pick<ArchitectDrafts, 
         `  group ${g.id} [${g.engine}]: ${visible(g.title)}`,
         `    estimated cost: ${cost}`,
         `    outcomes: ${g.outcome_ids.map(visible).join(", ") || "none"}`,
-        `    may change: ${g.output_paths?.map(visible).join(", ") ?? "not restricted by the plan"}`,
+        `    may change: ${isArtifactOnlyEngine(g.engine) ? "nothing, its result is a document" : (g.output_paths?.map(visible).join(", ") ?? "not restricted by the plan")}`,
+        ...describeEngine(g),
         ...(g.depends_on?.length ? [`    after: ${g.depends_on.map((d) => `${d.from} (${d.reason}: ${visible(d.ref)})`).join(", ")}`] : []),
       ];
     }),
@@ -114,6 +150,9 @@ export function describeGroupDelivery(g: GoalGroupRecord): string[] {
 export function describeOversight({ steeringNotes, observerEvents }: { steeringNotes: GoalSteeringNoteRecord[]; observerEvents: GoalObserverEventRecord[] }): string[] {
   return [
     ...steeringNotes.map((n) => `  note #${n.id} for ${n.groupId ? `group ${n.groupId}` : "the whole goal"} by ${oneLine(n.actor)}, ${n.consumedAt ? `given to ${n.consumedByGroup}` : "not given to an agent yet"}: ${oneLine(n.note)}`),
-    ...observerEvents.map((e) => `  observer on group ${e.groupId}: ${e.action} — ${oneLine(e.reason)}${e.hint ? ` Hint: ${oneLine(e.hint)}` : ""}${e.suggestedPlanAdjustment ? ` Suggested change of the plan (not made): ${oneLine(e.suggestedPlanAdjustment)}` : ""}`),
+    ...observerEvents.map((e) => {
+      const { hint, lenses } = decodeObserverHint(e.hint);
+      return `  observer on group ${e.groupId}: ${e.action} — ${oneLine(e.reason)}${hint ? ` Hint: ${oneLine(hint)}` : ""}${lenses.length > 0 ? ` Lenses: ${lenses.map(visible).join(", ")}` : ""}${e.suggestedPlanAdjustment ? ` Suggested change of the plan (not made): ${oneLine(e.suggestedPlanAdjustment)}` : ""}`;
+    }),
   ];
 }
