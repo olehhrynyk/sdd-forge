@@ -186,7 +186,7 @@ export function validateGoalSpec(raw: unknown): GoalSpec {
   }
 
   if (obj.policy && typeof obj.policy === "object" && !Array.isArray(obj.policy)) {
-    const { max_parallel_groups: parallel, observer_mode: observerMode, auto_resolve_conflicts: autoResolve } = obj.policy as Record<string, unknown>;
+    const { max_parallel_groups: parallel, observer_mode: observerMode, auto_resolve_conflicts: autoResolve, review_tie_breaker: tieBreaker } = obj.policy as Record<string, unknown>;
     if (parallel !== undefined && !(typeof parallel === "number" && Number.isInteger(parallel) && parallel >= 1 && parallel <= MAX_PARALLEL_GROUPS)) {
       throw new RunError("settings", `goal.yaml '${id}' policy.max_parallel_groups must be a whole number from 1 to ${MAX_PARALLEL_GROUPS}, not ${JSON.stringify(parallel)}.`);
     }
@@ -195,6 +195,9 @@ export function validateGoalSpec(raw: unknown): GoalSpec {
     }
     if (autoResolve !== undefined && typeof autoResolve !== "boolean") {
       throw new RunError("settings", `goal.yaml '${id}' policy.auto_resolve_conflicts must be true or false, not ${JSON.stringify(autoResolve)}.`);
+    }
+    if (tieBreaker !== undefined && typeof tieBreaker !== "boolean") {
+      throw new RunError("settings", `goal.yaml '${id}' policy.review_tie_breaker must be true or false, not ${JSON.stringify(tieBreaker)}.`);
     }
   }
 

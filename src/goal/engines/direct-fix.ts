@@ -4,7 +4,8 @@ import path from "node:path";
 import { createDriver } from "../../factory/drivers/index.ts";
 import { type CoordinatorManagedOptions, runFactory } from "../../factory/orchestrator.ts";
 import { RunError } from "../../factory/problems.ts";
-import { INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETTLE_COMPLETELY } from "../../factory/review-rules.ts";
+import { cameToVerdict } from "../../factory/review-convergence.ts";
+import { BLOCKER_CALIBRATION, INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETTLE_COMPLETELY } from "../../factory/review-rules.ts";
 import { persistContext } from "../../factory/state-machine.ts";
 import type { WorkerDriver, WorkerResult } from "../../factory/types.ts";
 import { FIX_LOCAL_FILES, startFix } from "../../fix.ts";
@@ -16,7 +17,7 @@ import { createGoalMeteredDriver, goalStepId, readonlyCallDigest } from "../mete
 import { truthMapPointers } from "../truth-map.ts";
 import { BranchHead, commitCheckpoint, WITHOUT_HOOKS } from "../branch-head.ts";
 import type { GoalGroupSpec, GoalOutcomeIntent, GoalRunRecord } from "../types.ts";
-import { freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult, guidanceText, laneOptionsOf } from "./factory.ts";
+import { freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult, guidanceText, injectedFor, laneOptionsOf } from "./factory.ts";
 
 function git(cwd: string, ...args: string[]): string {
   const result = runCommand(["git", ...args], { cwd });
@@ -173,7 +174,7 @@ function goalDrivers(opts: DirectFixEngineOptions, roles: ReturnType<typeof role
             installWorktreeLocalExcludes(brief.cwd);
             prepared.add(brief.cwd);
           }
-          return (roles.roleDriverInstances[brief.role] ?? fallback).dispatch(brief);
+          return (injectedFor(roles.roleDriverInstances, brief.role, id) ?? fallback).dispatch(brief);
         },
       },
       store, runId, planRevision, groupId, initiativeId, limitUsd, governor: opts.governor,
@@ -337,13 +338,15 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
         objective: [
           `Review the changes from ${ctx.baseSha} to ${ctx.reviewedTreeSha} in ${ctx.changedFiles.join(", ")}.`,
           ...(reviewerBoundaryNote ? [reviewerBoundaryNote] : []),
-          INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETTLE_COMPLETELY,
+          BLOCKER_CALIBRATION, INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETTLE_COMPLETELY,
         ].join("\n\n"),
       });
       const blockingFindings = (res.issues ?? []).filter((i) => i.severity === "blocking" && i.status === "open")
         .map((i) => `[${i.id}] ${i.description} (${i.evidence})`);
-      return { ok: res.ok && !blockingFindings.length, summary: res.error || res.summary, blockingFindings };
+      return { ok: res.ok && !blockingFindings.length, summary: res.error || res.summary, blockingFindings, issues: cameToVerdict(res) ? res.issues : undefined };
     },
+    skipPostMergeStageReviews: true,
+    allowSameVendorReview: opts.allowSameVendorReview ?? spec.policy?.allow_same_vendor_review,
     onCheckpointCommit: (dir, stage, message) => { checkpoint(dir, stage, message); },
   };
   const result = await runFactory({
@@ -351,6 +354,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     autonomous: true, vcsProvider: "disabled", initiativeWorktree: false, enforceDiffScope: true,
     maxCostUsd: remaining ?? undefined,
     maxWallMs: opts.maxWallMs ?? (spec.policy?.max_wall_minutes ? spec.policy.max_wall_minutes * 60_000 : undefined),
+    reviewTieBreaker: opts.reviewTieBreaker ?? spec.policy?.review_tie_breaker,
     onEvent: opts.onEvent, coordinatorManaged: managed,
   });
 

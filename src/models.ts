@@ -40,6 +40,7 @@ export const GOAL_ROLES = [
   "tester",
   "specialist",
   "conflict_resolver",
+  "tie_breaker",
 ] as const;
 
 export type GoalRole = (typeof GOAL_ROLES)[number];

@@ -19,6 +19,8 @@ interface CommandFlags {
  */
 const GOAL_SWITCHES = ["json", "allow-same-vendor-review", "no-proof-cache", "architect", "ack-baseline-pass", "allow-pin-update", "auto-resolve-conflicts"] as const;
 export type GoalSwitch = (typeof GOAL_SWITCHES)[number];
+/** On when it is left out, so its value is read exactly in every command that has it. */
+const TIE_BREAKER = "review-tie-breaker";
 
 const COMMAND_FLAGS: Record<string, CommandFlags> = {
   onboard: {
@@ -42,7 +44,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
       "vcs", "vcs-transport", "actor", "max-cost", "max-cost-usd", "max-tokens", "timeout", "silence-timeout", "sandbox",
       "sandbox-runtime",
     ],
-    toggle: ["no-run", "done", "approve", "yes", "auto-approve", "force", "preflight", "dag"],
+    toggle: ["no-run", "done", "approve", "yes", "auto-approve", "force", "preflight", "dag", TIE_BREAKER],
   },
   cost: {
     value: ["root", "days", "driver", "implementer-driver", "reviewer-driver", "answerer-driver", "verifier-driver", "model", "effort", "preset", "initiative", "sizes"],
@@ -64,7 +66,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
       "gate", "actor", "note", "command", "pin", "reporter-kind", "reporter-out", "test-ids",
       "delivery", "provider", "remote", "group", "allow-manifests", "allow-lockfile-hash", "observer-mode",
     ],
-    toggle: [...GOAL_SWITCHES],
+    toggle: [...GOAL_SWITCHES, TIE_BREAKER],
   },
   // `mapping`, `out` and `cut-off` are those of `reconcile compare`. src/reconcile/command.ts reads them.
   reconcile: { value: ["contract", "db", "initiative", "root", "mapping", "out", "cut-off"], toggle: ["schemas", "json", "no-audit"] },
@@ -84,7 +86,7 @@ export const ALL_FLAGS = new Set<string>([
   "max-cost", "max-cost-usd", "max-parallel", "max-proposals", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
   "name", "no-audit", "no-cache", "no-proof-cache", "no-run", "no-sessions", "note", "observer-mode", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pin", "pinned",
   "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "quiet", "reason", "refresh",
-  "remote", "replace-existing", "reporter-kind", "reporter-out", "requirements", "review-phases", "reviewer-driver", "root", "rung", "runtimes", "sandbox",
+  "remote", "replace-existing", "reporter-kind", "reporter-out", "requirements", "review-phases", TIE_BREAKER, "reviewer-driver", "root", "rung", "runtimes", "sandbox",
   "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "self-improve", "silence-timeout", "sizes",
   "skeptic-driver", "skill-scout", "skip-disk", "skip-gatekeepers", "source", "sources", "spec-engine",
   "spec-engines", "stage", "staged", "status", "stdin", "strict", "tags", "target", "task", "test-ids", "text", "timeout",
@@ -202,6 +204,16 @@ export function readGoalSwitches(flags: Record<string, string | boolean>): Recor
   return values;
 }
 
+const tieBreakerProblem = (raw: string | boolean | undefined): string[] =>
+  typeof raw === "string" && raw !== "true" && raw !== "false" ? [`Invalid --${TIE_BREAKER} '${raw}'. Expected: --${TIE_BREAKER}, --${TIE_BREAKER}=true or --${TIE_BREAKER}=false.`] : [];
+
+/** Undefined when it is left out: then goal.yaml or the project decides. */
+export function readTieBreakerFlag(flags: Record<string, string | boolean>): boolean | undefined {
+  const raw = flags[TIE_BREAKER];
+  if (tieBreakerProblem(raw).length > 0) throw new Error(tieBreakerProblem(raw)[0]);
+  return raw === undefined ? undefined : raw === true || raw === "true";
+}
+
 export function readGoalFlags(flags: Record<string, string | boolean>): GoalFlagValues {
   const { values, problems } = parseGoalFlags(flags);
   if (problems.length > 0) throw new Error(problems.join("\n"));
@@ -209,10 +221,10 @@ export function readGoalFlags(flags: Record<string, string | boolean>): GoalFlag
 }
 
 /**
- * What `--flag=` means, for example when a script puts in an empty variable: the flag without a value. Not for a switch of
- * `sdd goal`, where that would turn it on.
+ * What `--flag=` means, for example when a script puts in an empty variable: the flag without a value. Not for a switch whose
+ * value is read exactly, where that would turn it on.
  */
-export const readEmptyValue = (command: string, flag: string): string | true => (command === "goal" && GOAL_SWITCHES.some((name) => name === flag) ? "" : true);
+export const readEmptyValue = (command: string, flag: string): string | true => (flag === TIE_BREAKER || (command === "goal" && GOAL_SWITCHES.some((name) => name === flag)) ? "" : true);
 
 /** Returns one message per problem; empty when every flag is valid for `command`. */
 export function findFlagProblems(
@@ -233,6 +245,7 @@ export function findFlagProblems(
       problems.push(`Option '--${flag}' needs a value.`);
     }
   }
+  problems.push(...tieBreakerProblem(flags[TIE_BREAKER]));
   if (command !== "goal") return problems;
   // `--allow-pin-update "$EMPTY"` leaves the switch without the value that was meant for it
   if (positionals.includes("")) problems.push("An argument of 'goal' is empty.");

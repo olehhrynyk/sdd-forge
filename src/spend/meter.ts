@@ -31,7 +31,7 @@ export interface MeteredBrief extends WorkerBrief {
   onAttemptSettled?: (attempt: SettledAttempt) => void;
 }
 
-const REVIEWERS = new Set(["stage_reviewer", "code_reviewer", "reviewer_standards", "reviewer_spec", "adversarial_critic", "verifier", "evolve_skeptic"]);
+const REVIEWERS = new Set(["stage_reviewer", "code_reviewer", "reviewer_standards", "reviewer_spec", "adversarial_critic", "tie_breaker", "verifier", "evolve_skeptic"]);
 
 /** The loop a stage belongs to. A review and the repair it asks for name the same one. */
 export function loopOf(stage: string): string {

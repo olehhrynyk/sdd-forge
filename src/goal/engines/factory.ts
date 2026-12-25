@@ -3,7 +3,8 @@ import { runFactory } from "../../factory/orchestrator.ts";
 import { type ProblemCode, RunError } from "../../factory/problems.ts";
 import { PRE_IMPLEMENTATION_STAGES } from "../../factory/scope-guard.ts";
 import { ResourceGovernor } from "../../factory/resource-governor.ts";
-import { INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETTLE_COMPLETELY } from "../../factory/review-rules.ts";
+import { cameToVerdict } from "../../factory/review-convergence.ts";
+import { BLOCKER_CALIBRATION, INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETTLE_COMPLETELY } from "../../factory/review-rules.ts";
 import { createDriver, type MockWorkerHandler } from "../../factory/drivers/index.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../../factory/types.ts";
 import { loadProject } from "../../loader.ts";
@@ -43,6 +44,8 @@ export interface FactoryEngineRunOptions extends GoalLaneOptions {
   cumulativeLimitUsd?: number;
   maxWallMs?: number;
   allowSameVendorReview?: boolean;
+  /** `--review-tie-breaker`, for this run. Wins over `policy.review_tie_breaker`. */
+  reviewTieBreaker?: boolean;
   /** Phase 2A managed group extensions. */
   groupOutcomes?: GoalOutcomeIntent[];
   groupObjective?: string;
@@ -76,6 +79,12 @@ export function guidanceText({ steeringNotes = [], observerHint }: Pick<FactoryE
 
 export const laneOptionsOf = ({ maxParallel, activeLanes, signal, onWaitForBudget, onSettled }: GoalLaneOptions): GoalLaneOptions =>
   ({ maxParallel, activeLanes, signal, onWaitForBudget, onSettled });
+
+/** The tool that the caller brought along for a role. Whoever settles a dispute works with one that another role has. */
+export function injectedFor(instances: Record<string, WorkerDriver>, role: string, id: FactoryDriverId): WorkerDriver | undefined {
+  if (instances[role] || role !== "tie_breaker") return instances[role];
+  return ["implementer", "verifier", "stage_reviewer"].map((r) => instances[r]).find((instance) => instance?.id === id);
+}
 
 export interface FactoryEngineRunResult {
   status:
@@ -286,7 +295,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
   const toolFor = (id: FactoryDriverId, role: string): WorkerDriver => {
     // Without a critic of its own, Factory gives the critic's work to the stage reviewer's driver
     const asRoles = role === "adversarial_critic" ? [role, "stage_reviewer"] : [role];
-    const injected = asRoles.map((r) => effectiveRoleDriverInstances[r]).find((instance) => instance?.id === id);
+    const injected = asRoles.map((r) => injectedFor(effectiveRoleDriverInstances, r, id)).find((instance) => instance?.id === id);
     if (injected) return injected;
     if (!tools.has(id)) tools.set(id, createDriver(id, opts.mockHandler));
     return tools.get(id)!;
@@ -332,6 +341,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
         `Changed files: ${ctx.changedFiles.join(", ") || "(none)"}.`,
         diffRes.stdout ? `Diff stat:\n${diffRes.stdout}` : "",
         reviewerBoundaryNote,
+        BLOCKER_CALIBRATION,
         INPUTS_THAT_COUNT,
         RECORD_IS_KEPT_BY_FACTORY,
         SETTLE_COMPLETELY,
@@ -350,6 +360,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
           blocking.length > 0
             ? blocking.map((b) => `[${b.id}] ${b.description} (${b.evidence})`)
             : [res.error || res.summary || "Pre-merge review returned non-ok verdict."],
+        issues: cameToVerdict(res) ? res.issues : undefined,
       };
     }
     return { ok: true, summary: res.summary || "Pre-merge code review PASS." };
@@ -399,6 +410,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     vcsProvider: "disabled",
     initiativeWorktree: false,
     enforceDiffScope: true,
+    reviewTieBreaker: opts.reviewTieBreaker ?? opts.spec.policy?.review_tie_breaker,
     onEvent: opts.onEvent,
     coordinatorManaged: {
       goalRunId: opts.goalRunId,
@@ -465,6 +477,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
       },
       decorateDriver,
       preMergeReview,
+      allowSameVendorReview: allowSameVendor,
       consumeRepair,
       beforeEdit: assertBranch,
       beforeMerge: assertBranch,

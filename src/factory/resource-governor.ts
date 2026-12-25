@@ -137,8 +137,9 @@ function parseMacOsMemory(): { availableMemoryBytes: number | null; pressure: Ho
     const m = text.match(new RegExp(`${label}:\\s+(\\d+)`, "i"));
     return m ? Number(m[1]) : 0;
   };
-  // Conservative macOS estimate: Pages free + speculative (never naively adding all inactive/purgeable)
-  const freePages = readPages("Pages free") + readPages("Pages speculative");
+  // macOS keeps little memory free: it fills the rest with copies of files and takes that back at once when a program needs it.
+  // Whether it really is short of memory, the pressure level says
+  const freePages = ["Pages free", "Pages speculative", "Pages inactive", "Pages purgeable"].reduce((sum, label) => sum + readPages(label), 0);
   return {
     availableMemoryBytes: Number.isFinite(freePages * pageSize) ? freePages * pageSize : null,
     pressure,

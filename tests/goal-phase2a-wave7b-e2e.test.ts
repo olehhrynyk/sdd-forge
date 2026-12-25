@@ -180,6 +180,17 @@ function workers(values: { a?: number; b?: number } = { a: 20, b: 22 }, step: (b
   return { handler, calls, builders, builds: (file: string) => builders().filter((c) => c.outputPaths?.includes(file)).length };
 }
 
+/**
+ * Stops a direct-fix group right after its edit was merged: the static checks want a repair of the TODO, and who would make it
+ * is offline. For its reviews that is too late, because after the merge there are none.
+ */
+const stopsAfterMerge = (file: string, value: number) => (brief: WorkerBrief): WorkerResult | void => {
+  if (brief.role !== "implementer" || !brief.outputPaths?.includes(file)) return;
+  if (brief.stage === "fix_cycle") return offline;
+  write(file, `// TODO ${++written}\nexport const value = () => ${value};\n`, brief.cwd);
+  return pass;
+};
+
 function inStore<T>(work: (store: GoalStore) => T): T {
   const store = new GoalStore(dir, loadProject(dir).config.project.id, GOAL);
   try {
@@ -609,7 +620,7 @@ describe("Finding 8: what an unfinished group settled", () => {
 
   test("is told to nobody after the group was planned again; what the finished group settled is", async () => {
     await plannedGoal();
-    const failed = await run({ mockHandler: settles("Finding of the first try", (brief) => (brief.role === "reviewer_spec" ? offline : undefined)).handler });
+    const failed = await run({ mockHandler: settles("Finding of the first try", stopsAfterMerge("src/a.ts", 20)).handler });
     expect(failed.run.status).toBe("ENVIRONMENT_FAILURE");
     expect([settled(), provisional()]).toEqual([[], [[1, "grp-a", "Finding of the first try"]]]);
 
@@ -672,11 +683,9 @@ describe("Finding 9: what is in an artifact", () => {
   test("a group that changes the artifact itself is not out of date because of that, finished or paused", async () => {
     const setup = chain({ output_paths: ["src/b.ts", "schema.json"] });
     await plannedGoal(setup);
-    let inB = false;
     const paused = await run({
       mockHandler: build(true, (brief) => {
-        inB ||= brief.role === "implementer" && Boolean(brief.outputPaths?.includes("src/b.ts"));
-        if (inB && brief.role === "reviewer_spec") return offline;
+        return stopsAfterMerge("src/b.ts", 22)(brief);
       }).handler,
     });
     expect(paused.run.status).toBe("ENVIRONMENT_FAILURE");

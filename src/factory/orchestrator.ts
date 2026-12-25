@@ -13,10 +13,11 @@ import { evaluateStageGate, evaluateStaticReviewArtifacts, type GatekeeperStage,
 import { checkInputsHygiene } from "../inputs-hygiene.ts";
 import { computeInputsFingerprint } from "../inputs-manifest.ts";
 import { loadProject, resolveEffectiveGates, whyPersonMerges } from "../loader.ts";
-import { configuredRoleDriver, configuredRoleDrivers, findModelProblems, lookUpLatest, type RoleFlag, resolveRoleDriver, resolveRoleModel, TOOL_DEFAULT } from "../models.ts";
+import { checkCrossVendorReview, configuredRoleDriver, configuredRoleDrivers, findModelProblems, lookUpLatest, type RoleFlag, resolveRoleDriver, resolveRoleModel, TOOL_DEFAULT } from "../models.ts";
 import { captureFactoryFailureReplay } from "../qa-evidence.ts";
 import { runCommand } from "../run-command.ts";
 import type { SandboxConfig } from "../sandbox/runner.ts";
+import { TRUTH_MAP } from "../goal/truth-map.ts";
 import { runSkillScout } from "../skill-scout.ts";
 import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { markFinished } from "../spend/accuracy.ts";
@@ -31,6 +32,7 @@ import type {
   FactoryPresetId,
   LoadedProject,
   PullRequestRecord,
+  ReviewIssue,
   SddTask,
   SkillScoutHookStage,
   VcsProviderId,
@@ -108,7 +110,8 @@ import {
 import { clearHeldUserFiles, hasFactoryChanges, holdBackUserFiles, listHeldProjectFiles, listUncommittedUserFiles } from "./user-changes.ts";
 import { approveGate, DEFAULT_MAX_FIX_CYCLES, persistContext, planNextFactoryAction } from "./state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome } from "./trust-ledger.ts";
-import { INPUTS_THAT_COUNT, REPAIR_IT_ELSEWHERE, SETTLE_COMPLETELY } from "./review-rules.ts";
+import { cameToVerdict, classifyReviewConvergence, runReviewTieBreaker } from "./review-convergence.ts";
+import { BLOCKER_CALIBRATION, INPUTS_THAT_COUNT, REPAIR_IT_ELSEWHERE, SETTLE_COMPLETELY } from "./review-rules.ts";
 import type { FactoryRunResult, FactoryTimelineEntry, TokenUsage, WorkerBrief, WorkerDriver, WorkerResult } from "./types.ts";
 import { createVcsAdapter, stampVerificationAttestation, type VcsAdapter } from "./vcs/index.ts";
 import {
@@ -148,6 +151,11 @@ export interface ManagedPreMergeReviewResult {
   ok: boolean;
   summary: string;
   blockingFindings?: string[];
+  /**
+   * The findings themselves, when the reviewer came to a verdict. Then a repeat review that finds new things in untouched
+   * files, or asks for what is out of scope, does not stop the merge. Left out: all `blockingFindings` count.
+   */
+  issues?: ReviewIssue[];
 }
 
 /** For a caller that owns the worktree, the budget and the delivery: the Goal Coordinator. */
@@ -206,6 +214,13 @@ export interface CoordinatorManagedOptions {
   decorateDriver?: (metered: WorkerDriver) => WorkerDriver;
   /** Mandatory pre-merge cross-vendor Code Reviewer invoked on every managed edit tree BEFORE mergeTaskWorktree (E1, E2). */
   preMergeReview?: (ctx: ManagedPreMergeReviewContext) => Promise<ManagedPreMergeReviewResult>;
+  /**
+   * For a small fix that `preMergeReview` has passed: once the tests pass too, it is done. The final reviews and the runtime
+   * verification would look at the same change again, right before the caller proves its outcomes itself.
+   */
+  skipPostMergeStageReviews?: boolean;
+  /** The person allowed a reviewer of the same vendor. That also goes for who settles a dispute with it. */
+  allowSameVendorReview?: boolean;
   /** Persistent repair allowance callback (shared across code reviews, waves, Stage 5, verify). Called once per repair, right before it starts. */
   consumeRepair?: (ctx: { taskId: string; stage: string; reason: string }) => { allowed: boolean; used: number; max: number };
   /**
@@ -700,6 +715,8 @@ export interface RunFactoryOptions {
   runTestGate?: boolean;
   /** Enable/disable `governance.doubt_driven` adversarial_critic dispatch explicitly (defaults to config for live drivers) */
   runDoubtCritic?: boolean;
+  /** `--review-tie-breaker`. Wins over `factory.review_tie_breaker`; on when both are left out. */
+  reviewTieBreaker?: boolean;
   /** Optional live progress callback invoked as each worker starts/finishes */
   onEvent?: (message: string) => void;
   /**
@@ -1202,7 +1219,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         if (result.stoppedAtLimit && options._money) options._money.usedUp = spendLimit.explain("another try");
         return result;
       } catch (err) {
-        if (err instanceof SpendLimitReached) throw new RunStopped(stopForMoney(err.message));
+        // Without the tie-breaker the run can go on: then what the reviewer said counts
+        if (err instanceof SpendLimitReached && brief.role !== "tie_breaker") throw new RunStopped(stopForMoney(err.message));
         throw err;
       }
     },
@@ -2155,6 +2173,117 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     return grant && !grant.allowed ? `The goal has used up its repairs (${grant.used}/${grant.max}).` : null;
   };
 
+  /** What earlier reviews of the same work saw and said. */
+  interface ReviewedBefore {
+    cycle: number;
+    /** Reviews in a row that ended with something blocking. */
+    refusals: number;
+    blocking: ReviewIssue[];
+    treeSha?: string;
+  }
+  const seenBy = (before: ReviewedBefore | null, treeSha: string | undefined, blocking: ReviewIssue[]): ReviewedBefore => ({
+    cycle: (before?.cycle ?? 0) + 1,
+    refusals: blocking.length > 0 ? (before?.refusals ?? 0) + 1 : 0,
+    blocking: [...(before?.blocking ?? []), ...blocking],
+    treeSha,
+  });
+
+  interface SettledReview {
+    /** What still has to be repaired. */
+    blocking: ReviewIssue[];
+    /** What is only a warning now, for a person to see. */
+    notes: Array<ReviewIssue & { downgraded_because: string }>;
+  }
+  /** Without the notes that are about to be written again. */
+  const withoutRepeated = (issues: Array<Record<string, unknown>>, notes: SettledReview["notes"]) =>
+    issues.filter((i) => !(i.downgraded_because && notes.some((note) => note.description === i.description && note.evidence === i.evidence)));
+
+  const tieBreakerEnabled = options.reviewTieBreaker ?? initialProject.config.factory?.review_tie_breaker ?? true;
+  /** An agent of another vendor than all `reviewers`. Only from the tools that this project uses anyway: nobody else gets to see its code. */
+  const tieBreakerFor = (reviewers: string[]) => {
+    const resolved = (role: string) => {
+      const { driver, driverId: id } = getDriverForRole(role);
+      return { driver, id, ...roleModel(initialProject, role, id) };
+    };
+    const disputing = reviewers.map(resolved);
+    return ["tie_breaker", "implementer", "verifier", "stage_reviewer"].map(resolved).find((candidate) =>
+      disputing.every((reviewer) => checkCrossVendorReview({
+        workerDriver: candidate.id, workerModel: candidate.model, reviewerDriver: reviewer.id, reviewerModel: reviewer.model,
+        allowSameVendorReview: managed?.allowSameVendorReview,
+      }).ok));
+  };
+
+  /**
+   * Decides which findings of a review still stop the work, so that it does not go back and forth without end. First by rules,
+   * which cost nothing; after the second refusal in a row an agent of another vendor is asked about the rest, once.
+   */
+  const settleReview = async (review: {
+    issues: ReviewIssue[];
+    before: ReviewedBefore | null;
+    /** The roles that found them. */
+    reviewers: string[];
+    at: Stage;
+    label: string;
+    taskId?: string;
+    cwd: string;
+    /** Since the review before. */
+    changed: string[];
+    allowedOutputPaths?: string[];
+    protectedPaths: string[];
+    diff: () => string;
+  }): Promise<SettledReview> => {
+    const [cycle, refusals] = [(review.before?.cycle ?? 0) + 1, (review.before?.refusals ?? 0) + 1];
+    const notes: SettledReview["notes"] = [];
+    const log = (actor: string, verdict: string, message: string) => {
+      options.onEvent?.(message);
+      appendAudit(rootDir, initialProject.context.artifacts?.audit_trail_path, review.at, `factory:${actor}`, `sdd-factory:review-cycle-${cycle}`, verdict, message);
+    };
+    const converged = classifyReviewConvergence({
+      cycle, issues: review.issues, priorBlockingIssues: review.before?.blocking ?? [], changedSinceLastReview: review.changed,
+      allowedOutputPaths: review.allowedOutputPaths, protectedPaths: review.protectedPaths,
+    });
+    for (const { issue, reason } of converged.downgradedToWarning) {
+      notes.push({ ...issue, downgraded_because: reason });
+      log("review-convergence", "WARN", `[CONVERGENCE] Downgraded [${issue.id}] to warning (${review.label}): ${reason}. ${issue.description}`);
+    }
+    for (const print of converged.repeatedFingerprints) log("review-convergence", "INFO", `[CONVERGENCE] The reviewer repeats a finding in cycle ${cycle} (${review.label}): ${print}`);
+    if (!tieBreakerEnabled || refusals < 2 || converged.blocking.length === 0) return { blocking: converged.blocking, notes };
+
+    const judge = tieBreakerFor(review.reviewers);
+    const brief: Pick<WorkerBrief, "pointers" | "inlineContext"> = {
+      pointers: [".sdd/constitution.md", TRUTH_MAP, ...recordFiles].filter((file) => fs.existsSync(path.join(rootDir, file))),
+    };
+    const tie = await runReviewTieBreaker({
+      cycle: refusals, blocking: converged.blocking, driver: judge?.driver ?? null, diff: review.diff(), repeatedFingerprints: converged.repeatedFingerprints,
+      brief: withGoal({
+        runId, role: "tie_breaker", stage: `tie_breaker:${review.at}`, taskId: review.taskId, model: judge?.model ?? "", effort: judge?.effort ?? "", cwd: review.cwd,
+        workerPreamblePath: ".sdd/constitution.md", ...handOver(review.cwd, brief), objective: "", accessMode: "readonly", timeoutMs: Math.min(workerTimeoutMs, 300_000),
+      }),
+    });
+    for (const { issue, reason } of tie.downgraded) {
+      notes.push({ ...issue, downgraded_because: `tie-breaker: ${reason}` });
+      log("tie-breaker", "WARN", `[TIE-BREAKER] Downgraded [${issue.id}] to warning: ${reason}`);
+    }
+    if (tie.problem) log("tie-breaker", "SKIPPED", `[TIE-BREAKER] Everything keeps blocking (${review.label}): ${tie.problem}`);
+    if (tie.result && judge) {
+      const passed = tie.blocking.length === 0;
+      timeline.push({
+        timestamp: new Date().toISOString(),
+        step,
+        action: `TIE_BREAKER(${review.label})`,
+        role: "tie_breaker",
+        model: judge.model,
+        taskId: review.taskId,
+        verdict: passed ? "PASS" : "FAIL",
+        problem: passed ? undefined : { code: tie.result.ok ? "review-blocked" : agentProblem(tie.result), stage: review.at },
+        durationMs: tie.result.durationMs,
+        usage: tie.result.usage,
+        summary: tie.problem ?? `${tie.downgraded.length} finding(s) are nits, ${tie.blocking.length} still block.`,
+      });
+    }
+    return { blocking: tie.blocking, notes };
+  };
+
   /** Whether the folder of an unmerged edit still has exactly what the worker left there. */
   const isIntact = (saved: { workDir: string; reviewedTreeSha: string }): boolean =>
     fs.existsSync(saved.workDir) && captureWorktreeTreeSha(saved.workDir) === saved.reviewedTreeSha;
@@ -2194,7 +2323,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     if (!wt.isolated) throw new RunError("environment", `No worktree could be made for ${edit.taskId}.`);
     const effectivePendingKey = { taskId: edit.taskId, stage: edit.stage, baseSha: wt.baseSha };
     const issuePrefix = `PREMERGE:${edit.taskId}:`;
-    const isOpen = (iss: Record<string, unknown>) => String(iss.id).startsWith(issuePrefix) && iss.status === "open";
+    const isOpen = (iss: Record<string, unknown>) => String(iss.id).startsWith(issuePrefix) && iss.severity === "blocking" && iss.status === "open";
     const protectedPaths = [...(managed?.extraProtectedPaths ?? []), ...recordFiles];
     managedEditDirs.add(wt.workDir);
     let records = readRecords();
@@ -2239,6 +2368,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       // Left open by a run that ended there
       let findings = (loadProject(rootDir, loadOpts).context.issues ?? []).filter(isOpen).map((iss) => String(iss.description));
       let refusedTree: string | undefined;
+      let reviewed: ReviewedBefore | null = null;
 
       for (let repairs = 0; ; repairs++) {
         keep = false;
@@ -2338,17 +2468,38 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               return reviewerResult;
             },
           });
+          let blocking = review.blockingFindings ?? [];
+          let passed = review.ok && blocking.length === 0;
+          const found = (review.issues ?? []).filter((i) => i.severity === "blocking" && i.status === "open");
+          const settled: SettledReview | null = passed || found.length === 0 ? null : await settleReview({
+            issues: found, before: reviewed, reviewers: ["code_reviewer"], at: edit.at, label: `${edit.taskId}, ${edit.stage}`, taskId: edit.taskId, cwd: wt.workDir,
+            changed: reviewed?.treeSha ? listWorktreeChangesFromBase(wt.workDir, reviewed.treeSha, reviewedTreeSha).map((c) => c.path) : [],
+            allowedOutputPaths: outputPaths, protectedPaths,
+            diff: () => runCommand(["git", "diff", "--no-ext-diff", "--no-textconv", wt.baseSha, reviewedTreeSha], { cwd: wt.worktreeRoot }).stdout.toString(),
+          });
+          if (settled && settled.notes.length > 0) {
+            blocking = settled.blocking.map((i) => `[${i.id}] ${i.description} (${i.evidence})`);
+            passed = blocking.length === 0;
+            if (reviewerResult) reviewerResult = { ...reviewerResult, issues: settled.blocking };
+          }
+          if (passed || settled) reviewed = seenBy(reviewed, reviewedTreeSha, settled?.blocking ?? []); // Otherwise there was no verdict
           // The reviewer reads files, and what is merged is the tree. A process the worker left behind can make them differ
-          const reviewed = new Set(changes.map((c) => c.path));
-          const moved = listWorktreeChangesFromBase(wt.workDir, reviewedTreeSha).filter((c) => reviewed.has(c.path));
+          const reviewedFiles = new Set(changes.map((c) => c.path));
+          const moved = listWorktreeChangesFromBase(wt.workDir, reviewedTreeSha).filter((c) => reviewedFiles.has(c.path));
           if (moved.length > 0) {
             return { res, wt, halt: haltEdit(edit, "out-of-scope", `${edit.taskId} was not merged, because files changed during its review: ${moved.map((c) => c.path).join(", ")}`, res) };
           }
-          const blocking = review.blockingFindings ?? [];
-          if (!review.ok || blocking.length > 0) {
+          if (settled && settled.notes.length > 0) {
+            assertRecords(records);
+            const proj = loadProject(rootDir, loadOpts);
+            const notes = settled.notes.map((note, i) => ({ ...note, id: `${issuePrefix}${repairs + 1}.W${i + 1}` }));
+            proj.context.issues = [...withoutRepeated(proj.context.issues ?? [], notes), ...notes];
+            ownWrite(proj.context);
+          }
+          if (!passed) {
             refusal = { code: "review-blocked", findings: blocking.length > 0 ? blocking : [review.summary] };
             if (managed.onSettledBlockingFindings) {
-              for (const finding of reviewFindings(reviewerResult, blocking, [...reviewed])) {
+              for (const finding of reviewFindings(reviewerResult, blocking, [...reviewedFiles])) {
                 resolved.set(JSON.stringify(finding), finding);
               }
             }
@@ -2362,7 +2513,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               taskId: edit.taskId,
               verdict: "PASS",
               durationMs: Math.round(performance.now() - started),
-              summary: review.summary,
+              summary: settled ? `Passed without ${settled.notes.length} finding(s) that are only warnings now. ${review.summary}` : review.summary,
             });
           }
         }
@@ -2454,9 +2605,36 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   let prevStage5DefectSig: string | null = null;
   let prevStage5DiffSha: string | null = null;
   let lastStage5FixSummary = "";
+  let stage5Reviewed: ReviewedBefore | null = null;
   let verifyFixCyclesUsed = 0;
   let prevVerifyDefectSig: string | null = null;
   let prevVerifyDiffSha: string | null = null;
+
+  /**
+   * Ends a small fix whose every edit was reviewed before its merge, once its tests pass. False when something still needs
+   * the final reviews: an open finding, a gate that a person decides, or a change for which the project wants a critic.
+   */
+  const finishReviewedFix = (): boolean => {
+    const project = loadProject(rootDir, loadOpts);
+    const { context } = project;
+    const changedFiles = [...new Set(context.tasks.flatMap((t) => t.output_paths ?? []))];
+    const wantsCritic = (options.runDoubtCritic ?? (driverId !== "mock" && !options.driver)) && evaluateDoubtDrivenTriggers(rootDir, project, changedFiles).shouldTrigger;
+    const approves = effectiveAutonomous || rungInfo?.effective === "draft";
+    if (wantsCritic || !approves || context.gates.gate_5_review?.status === "rejected") return false;
+    if (!evaluateStageGate(project, "review", { verifyOutputFilesOnDisk: false }).ok) return false;
+
+    maybeArchiveResolvedIssues(project);
+    context.stage = { ...context.stage, current: "validation", status: "awaiting_gate" };
+    persistContext(rootDir, context, contextPath);
+    const why = `Every edit passed its review before the merge${runsTestGate ? ", and the tests pass" : ""}. The coordinator proves the outcomes next.`;
+    const approved = approveGate(rootDir, "gate_5_review", "factory:pre_merge_review", why, initiativeId);
+    approved.stage = { ...approved.stage, current: "runtime_verify", status: "awaiting_gate" };
+    persistContext(rootDir, approved, contextPath);
+    options.onEvent?.(`[REVIEW] ${why}`);
+    appendAudit(rootDir, context.artifacts?.audit_trail_path, "validation", "factory:pre_merge_review", "sdd-factory:gate_5_review", "PASS", why);
+    timeline.push({ timestamp: new Date().toISOString(), step, action: "REVIEWED_BEFORE_MERGE", role: "coordinator", model: "deterministic", verdict: "PASS", durationMs: 0, summary: why });
+    return true;
+  };
 
   while (step < maxSteps) {
     checkpoint();
@@ -4979,17 +5157,23 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     // --- Execute RUN_TWO_AXIS_REVIEW (Mechanical test_runner pre-gate + Parallel Standards || Spec Fidelity + Triggered adversarial_critic) ---
     if (action.kind === "RUN_TWO_AXIS_REVIEW") {
       // IMP-005: Mechanical `.sdd/tools.yaml#capabilities.test_runner` pre-review gate ($0.00 LLM cost on broken merges/fixes)
+      let testsPassed = !runsTestGate;
       if (runsTestGate) {
+        const repaired = affectedSince(rootDir, beforeStage5Fix);
         const runTests = (affected?: AffectedRun) => withRecordsKept(() => runToolCapability(rootDir, "test_runner", {
           stage: "validation",
           timeoutMs: Math.min(workerTimeoutMs, 180_000),
           affected,
           maxConcurrency: testConcurrency(),
+          resumeCheckpoint: true,
+          // Only after a repair is it known that this run has seen the other tests pass
+          noCache: !repaired?.changedFiles.length,
         }));
         // After a repair, first the tests it affects: a bad one shows in seconds. Only a pass of all tests opens the reviews
-        const quickRes = await runTests(affectedSince(rootDir, beforeStage5Fix));
+        const quickRes = await runTests(repaired);
         const testGateRes = quickRes.narrowed && quickRes.ok ? await runTests() : quickRes;
         beforeStage5Fix = null;
+        testsPassed = testGateRes.ran && testGateRes.ok;
         if (testGateRes.ran) {
           const reloadedPre = loadProject(rootDir, loadOpts);
           reloadedPre.context.checks = reloadedPre.context.checks ?? {};
@@ -5228,6 +5412,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         staticPreGatePassedDiffSha = computeWorkingTreeDiffSha(rootDir);
       }
 
+      if (smallFix && testsPassed && managed?.skipPostMergeStageReviews && managed.preMergeReview && !options.dryRun && finishReviewedFix()) continue;
+
       const { driver: stdDriver, driverId: stdDriverId } = getDriverForRole("reviewer_standards");
       const { driver: specDriver, driverId: specDriverId } = getDriverForRole("reviewer_spec");
       const [stdModel, specModel] = [
@@ -5269,7 +5455,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           workerPreamblePath: preamble,
           pointers: [".sdd/constitution.md", contextPath, ...stage5Lenses.checklistPointers],
           inlineContext: stdFixReview?.shown,
-          objective: `Axis A (Standards, cycle ${action.cycle}): audit implementation against constitution, Domain Pack checklists, SQL/data-model hygiene, and anti-slop rules.${stage5Lenses.reviewObjectiveAddendum} ${stdFixReview?.objective ?? cycleGuidance}${budgetWrapUpSuffix}`,
+          objective: `Axis A (Standards, cycle ${action.cycle}): audit implementation against constitution, Domain Pack checklists, SQL/data-model hygiene, and anti-slop rules.${stage5Lenses.reviewObjectiveAddendum} ${stdFixReview?.objective ?? cycleGuidance}\n\n${BLOCKER_CALIBRATION}${budgetWrapUpSuffix}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "readonly",
           expectStructuredVerdict: true,
@@ -5287,7 +5473,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             ...(project.context.artifacts?.spec_path ? [project.context.artifacts.spec_path] : []),
           ],
           inlineContext: specFixReview?.shown,
-          objective: `Axis B (Spec Fidelity, cycle ${action.cycle}): audit implementation strictly against spec REQ-* lines and confirmed decisions. ${specFixReview?.objective ?? cycleGuidance}${budgetWrapUpSuffix}`,
+          objective: `Axis B (Spec Fidelity, cycle ${action.cycle}): audit implementation strictly against spec REQ-* lines and confirmed decisions. ${specFixReview?.objective ?? cycleGuidance}\n\n${BLOCKER_CALIBRATION}${budgetWrapUpSuffix}`,
           timeoutMs: workerTimeoutMs,
           accessMode: "readonly",
           expectStructuredVerdict: true,
@@ -5312,9 +5498,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         ? reloaded.context.issues.filter((i) => i.status === "open" && i.severity !== "blocking" && (i.axis === "standards" || i.axis === "spec"))
         : [];
       const newIssues = [...(stdRes.issues ?? []), ...(specRes.issues ?? [])];
-      for (const iss of newIssues) {
-        reloaded.context.issues.push(iss);
-      }
+      reloaded.context.issues.push(...newIssues);
 
       // Accounting invariant: record both completed Stage 5 reviewers ONCE right after dispatch
       // so the follow-on adversarial_critic budget check and any early exit see accurate spend.
@@ -5381,6 +5565,29 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       }
 
       for (const note of earlierNotes) note.status = "fixed";
+
+      const found = [stdRes, specRes].filter(cameToVerdict).flatMap((res) => res.issues ?? []).filter((i) => i.severity === "blocking" && i.status === "open");
+      const stillBlocking = new Set<unknown>(newIssues.filter((i) => i.severity === "blocking"));
+      if (found.length > 0) {
+        const before = enforceDiffScope && stage5Reviewed ? captureWorkspaceMutationSnapshot(rootDir) : null;
+        const lastTree = stage5Reviewed?.treeSha;
+        const settled = await settleReview({
+          issues: found, before: stage5Reviewed, at: "validation", label: "final review", cwd: rootDir,
+          reviewers: [...(stdHasBlocking ? ["reviewer_standards"] : []), ...(specHasBlocking ? ["reviewer_spec"] : [])],
+          changed: affectedSince(rootDir, lastTree ? { commitSha: "", treeSha: lastTree } : null)?.changedFiles ?? [],
+          allowedOutputPaths: approvedPaths, protectedPaths: [...(managed?.extraProtectedPaths ?? []), ...recordFiles],
+          // The reviewers of a larger change read the files. What they dispute after a repair is mostly the repair
+          diff: () => reviewedDiff || (lastTree ? runCommand(["git", "diff", "--no-ext-diff", "--no-textconv", "--relative", lastTree, "--"], { cwd: rootDir }).stdout.toString() : ""),
+        });
+        const guard = enforceReadonlyOrVerifyGuard(`tie_breaker:cycle-${action.cycle}`, "tie_breaker", "readonly", before, reloaded, "validation");
+        if (guard) return guard;
+        const takenBack = new Set<unknown>(found.filter((i) => !settled.blocking.includes(i)));
+        for (const i of takenBack) stillBlocking.delete(i);
+        reloaded.context.issues = [...withoutRepeated(reloaded.context.issues.filter((i) => !takenBack.has(i)), settled.notes), ...settled.notes];
+        stage5Reviewed = seenBy(stage5Reviewed, rememberFiles(rootDir)?.treeSha, settled.blocking);
+      } else {
+        stage5Reviewed = seenBy(stage5Reviewed, rememberFiles(rootDir)?.treeSha, []);
+      }
 
       // IMP-003: Triggered Evidence-Only `adversarial_critic` (`governance.doubt_driven`)
       let criticHarnessFailureReason: string | null = null;
@@ -5599,8 +5806,9 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         `blocking_issues=${openBlocking.length}`,
       );
       if (activePr) {
-        const stdBlocking = (stdRes.issues ?? []).filter((i) => i.severity === "blocking");
-        const specBlocking = (specRes.issues ?? []).filter((i) => i.severity === "blocking");
+        // A reviewer without a verdict has ended the run above, so only findings can speak against the change here
+        const stdBlocking = (stdRes.issues ?? []).filter((i) => stillBlocking.has(i));
+        const specBlocking = (specRes.issues ?? []).filter((i) => stillBlocking.has(i));
         activePr = vcs.postComment({
           rootDir,
           pr: activePr,
@@ -5608,7 +5816,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             author: `reviewer_standards[${stdDriverId}]`,
             role: "reviewer_standards",
             stage: `validation:cycle-${action.cycle}`,
-            verdict: stdRes.ok && stdBlocking.length === 0 ? "PASS" : "FAIL",
+            verdict: stdBlocking.length === 0 ? "PASS" : "FAIL",
             body: stdRes.summary,
             issues: stdBlocking.map((b) => ({
               id: b.id,
@@ -5625,7 +5833,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             author: `reviewer_spec[${specDriverId}]`,
             role: "reviewer_spec",
             stage: `validation:cycle-${action.cycle}`,
-            verdict: specRes.ok && specBlocking.length === 0 ? "PASS" : "FAIL",
+            verdict: specBlocking.length === 0 ? "PASS" : "FAIL",
             body: specRes.summary,
             issues: specBlocking.map((b) => ({
               id: b.id,
@@ -5705,6 +5913,8 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           description: String(iss.description ?? ""),
         })),
       );
+      // Failed tests name themselves, not the code they test. In a small fix that code is all there is, so nothing is frozen
+      if (smallFix) scope.preserveVerified = [];
       const priorRejected = (project.context.rejected_approaches ?? [])
         .filter((r) => r.scope === "validation")
         .map(({ cycle, approach, rejection_reason }) => ({ cycle, approach, rejection_reason }));

@@ -198,6 +198,7 @@ In `.sdd/config.yaml`, `factory` enforces bounded retries across both implementa
 - `factory.max_fix_cycles` (default `2`): per-stage review fix cap.
 - `factory.verify_fix_cycles` (`0..5`, default `2`): bounded Stage 6 `runtime_verify` repair attempts for app/assertion defects (transient `environment` / `timeout` failures remain isolated as `ENVIRONMENT_FAILURE`). If the exact defect signature and working-tree diff SHA repeat unchanged, the factory immediately halts as `STALLED` rather than burning tokens.
 - `factory.max_total_fix_cycles` (`1..50`, default `8`): cumulative retry ceiling across all stages combined.
+- `factory.review_tie_breaker` (default `true`): when a reviewer refuses the same work twice in a row, an agent of another vendor that the project already uses says which findings are real defects. The others become warnings.
 - **Automatic Failure Replay:** Whenever a factory run terminates as `STALLED` or fix-exhausted `BLOCKED`, `runFactory()` automatically writes a self-gitignored redacted `repro.cast` + offline `replay.html` under `.sdd/audit/evidence/<runId>/` and returns its relative path in `result.failureReplayPath`.
 
 ---

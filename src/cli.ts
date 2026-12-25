@@ -128,7 +128,7 @@ import {
   setActiveProject,
   whyPersonMerges,
 } from "./loader.ts";
-import { findFlagProblems, readEmptyValue, readGoalFlags, readGoalSwitches, SWITCHES } from "./cli-flags.ts";
+import { findFlagProblems, readEmptyValue, readGoalFlags, readGoalSwitches, readTieBreakerFlag, SWITCHES } from "./cli-flags.ts";
 import { finishFix } from "./fix-finish.ts";
 import { listOpenFixes, openNotes, startFix } from "./fix.ts";
 import { configuredRoleDrivers, findModelProblems, lookUpLatest, type ModelRunOptions, parseRoleFlag } from "./models.ts";
@@ -248,12 +248,12 @@ Usage:
   bun src/cli.ts graph [build | summary | impact <node_id>] [--provider <codegraph|graphify|builtin>] [--root <dir>]
   bun src/cli.ts initiative list [--root <dir>]
   bun src/cli.ts initiative new --id <slug> --title "<title>" [--root <dir>]
-  bun src/cli.ts factory run [--initiative <id>] [--driver <mock|claude-cli|codex-cli|antigravity-cli|openhands>] [--preset <demo|prod>] [--model <m | role=m,...>] [--timeout <sec>] [--silence-timeout <sec>] [--preflight] [--max-cost <usd>] [--max-tokens <n>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dry-run] [--dag [path]] [--root <dir>]
+  bun src/cli.ts factory run [--initiative <id>] [--driver <mock|claude-cli|codex-cli|antigravity-cli|openhands>] [--preset <demo|prod>] [--model <m | role=m,...>] [--timeout <sec>] [--silence-timeout <sec>] [--preflight] [--max-cost <usd>] [--max-tokens <n>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--review-tie-breaker=<true|false>] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dry-run] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory doctor [--driver <id>] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--json] [--strict] [--root <dir>]
   bun src/cli.ts factory board [list | grep <q> | clear] [--scope <id>] [--all] [--root <dir>]
   bun src/cli.ts factory ui [--port <n>] [--export <file.html>] [--force] [--project <id>] [--initiative <id>] [--root <dir>]
   bun src/cli.ts factory answer [--initiative <id>] [--actor <name>] [--answers-json <file>] [--root <dir>]
-  bun src/cli.ts factory resume [--initiative <id>] [--approve <gate_id>] [--actor <name>] [--driver <id>] [--preset <demo|prod>] [--timeout <sec>] [--max-cost <usd>] [--max-tokens <n>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dag [path]] [--root <dir>]
+  bun src/cli.ts factory resume [--initiative <id>] [--approve <gate_id>] [--actor <name>] [--driver <id>] [--preset <demo|prod>] [--timeout <sec>] [--max-cost <usd>] [--max-tokens <n>] [--vcs <disabled|local-git|github|gitlab>] [--vcs-transport <cli|mcp>] [--autonomous] [--review-phases] [--review-tie-breaker=<true|false>] [--reviewer-driver <id>] [--implementer-driver <id>] [--verifier-driver <id>] [--qa-mode <direct|human|agent-then-human>] [--answerer-driver <id>] [--scout-skills] [--scout-hook <post_discovery|post_requirements|pre_implementation>] [--yes|-y] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory status [--initiative <id>] [--autonomous] [--review-phases] [--qa-mode <direct|human|agent-then-human>] [--dag [path]] [--root <dir>]
   bun src/cli.ts factory batch [--initiatives <a,b,c> | --all-pending] [--max-concurrent <n>] [--max-workers <n>] [--driver <id>] [--rung <r>] [--vcs <p>] [--root <dir>]
   bun src/cli.ts factory outcome --pr <PR-ID> --status <merged|reverted|escaped_defect|held> [--initiative <id>] [--undo-tier <NO_UNDO|CLEANUP_UNDO|ONE_CLICK_UNDO>] [--note "<why>"] [--root <dir>]
@@ -273,7 +273,7 @@ Usage:
   bun src/cli.ts goal plan --id <id> --architect [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--driver <id>] [--max-cost <usd>] [--json]
   bun src/cli.ts goal plan --id <id> --command "<argv>" [--pin <files>] [--test-ids <ids>] [--reporter-kind <kind>] [--reporter-out <file>]
   bun src/cli.ts goal approve --id <id> [--gate <gate_plan|gate_oss_adoption|gate_group_oversize|gate_6_promote|gate_open_pr|outcome:<id>>] [--actor <name>] [--group <id>] [--allow-manifests <files>] [--allow-lockfile-hash <path>=<sha256>,...] [--ack-baseline-pass] [--allow-pin-update] [--note "<why>"]
-  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--observer-mode <fast_path|adaptive|every_step>] [--auto-resolve-conflicts] [--no-proof-cache] [--json]
+  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--observer-mode <fast_path|adaptive|every_step>] [--auto-resolve-conflicts] [--review-tie-breaker=<true|false>] [--no-proof-cache] [--json]
   bun src/cli.ts goal reopen <id> [--group <id>] [--provider <github|gitlab>] [--remote <name>]
   bun src/cli.ts goal steer <id> --note "<guidance>" [--group <groupId>] [--actor <name>] [--json]
   bun src/cli.ts goal status --id <id> [--json]
@@ -598,6 +598,7 @@ async function runFactoryCommand(
         ? (flags["scout-hook"] as "post_discovery" | "post_requirements" | "pre_implementation")
         : undefined,
     selfImprove: Boolean(flags["self-improve"]) ? true : undefined,
+    reviewTieBreaker: readTieBreakerFlag(flags),
     workerTimeoutMs: timeoutSec ? Math.round(timeoutSec * 1000) : undefined,
     silenceTimeoutMs: silenceTimeoutSec !== undefined ? Math.round(silenceTimeoutSec * 1000) : undefined,
     preflightCheck: preflightFlag,
@@ -1110,6 +1111,7 @@ async function main() {
       noProofCache: on["no-proof-cache"],
       // Left out it says nothing, so goal.yaml decides
       autoResolveConflicts: flags["auto-resolve-conflicts"] === undefined ? undefined : on["auto-resolve-conflicts"],
+      reviewTieBreaker: readTieBreakerFlag(flags),
       onEvent: (msg) => (on.json ? console.error(msg) : console.log(msg)),
     });
 

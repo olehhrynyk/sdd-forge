@@ -1,6 +1,6 @@
 import type { SandboxConfig } from "../sandbox/runner.ts";
 import type { Problem, ProblemCode } from "./problems.ts";
-import type { AutonomyRung, FactoryDriverId, FactoryMcpPolicyConfig, PullRequestRecord, SddTask } from "../types.ts";
+import type { AutonomyRung, FactoryDriverId, FactoryMcpPolicyConfig, PullRequestRecord, ReviewIssue, SddTask } from "../types.ts";
 
 export interface OpenQuestionRef {
   id: string;
@@ -129,14 +129,7 @@ export interface WorkerResult {
   /** Milliseconds elapsed since last observed stdout/stderr/heartbeat activity before exit/kill (IMP-015) */
   lastActivityAgoMs?: number;
   /** Optional structured issues emitted by Stage 5 reviewers */
-  issues?: Array<{
-    id: string;
-    axis: "standards" | "spec" | "doubt" | "runtime";
-    severity: "blocking" | "warning" | "judgment";
-    description: string;
-    evidence: string;
-    status: "open" | "fixed" | "waived";
-  }>;
+  issues?: ReviewIssue[];
 }
 
 export interface WorkerDriver {

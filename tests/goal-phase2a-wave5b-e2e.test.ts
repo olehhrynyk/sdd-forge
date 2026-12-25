@@ -188,6 +188,17 @@ function workers(values: { a?: number; b?: number } = { a: 20, b: 22 }, step: (b
   return { handler, calls, builds: (file?: string) => calls.filter((c) => c.role === "implementer" && (!file || c.outputPaths?.includes(file))).length };
 }
 
+/**
+ * Stops a direct-fix group right after its edit was merged: the static checks want a repair of the TODO, and who would make it
+ * is offline. For its reviews that is too late, because after the merge there are none.
+ */
+const stopsAfterMerge = (file: string, value: number) => (brief: WorkerBrief): WorkerResult | void => {
+  if (brief.role !== "implementer" || !brief.outputPaths?.includes(file)) return;
+  if (brief.stage === "fix_cycle") return offline;
+  write(file, `// TODO ${++written}\nexport const value = () => ${value};\n`, brief.cwd);
+  return pass;
+};
+
 const run = (over: Partial<RunGoalOptions> = {}) => runGoal({ rootDir: dir, goalId: GOAL, mockHandler: noAgents, ...over });
 const approve = (gateId: string, over: Partial<Parameters<typeof approveGoalGate>[0]> = {}) => approveGoalGate({ rootDir: dir, goalId: GOAL, gateId, actor: "lead", ...over });
 function inStore<T>(work: (store: GoalStore) => T): T {
@@ -464,7 +475,7 @@ const deliveryRunCmd = undefined;`);
     let reviewed = 0;
     const res = await run({
       mockHandler: (brief) => {
-        if (brief.role === "verifier" && ++reviewed === 2) spend(10.02); // The last call of the last group
+        if (brief.role === "code_reviewer" && ++reviewed === 2) spend(10.02); // The last call of the last group
         return work.handler(brief);
       },
     });
@@ -820,8 +831,8 @@ describe("9. Groups", () => {
     const { baseSha } = await plannedGoal({ outcomes: [OUT_A], groups: [groupA({ max_lines: 6 })] });
     const first = await run({
       mockHandler: workers({}, (brief) => {
-        if (brief.role === "implementer") write("src/a.ts", "// 1\n// 2\n// 3\nexport const value = () => 20;\n", brief.cwd); // 5 lines
-        if (brief.role === "reviewer_spec") return offline;
+        if (brief.stage === "fix_cycle") return offline; // The static checks want the TODO repaired after the merge
+        if (brief.role === "implementer") write("src/a.ts", "// TODO\n// 2\n// 3\nexport const value = () => 20;\n", brief.cwd); // 5 lines
       }).handler,
     });
     expect(first.run.status).toBe("ENVIRONMENT_FAILURE");
@@ -829,7 +840,6 @@ describe("9. Groups", () => {
     const second = await run({
       mockHandler: workers({}, (brief) => {
         if (brief.role === "implementer") write("src/a.ts", "// 1\n// 2\n// 3\n// 4\n// 5\n// 6\nexport const value = () => 20;\n", brief.cwd); // 3 more
-        if (brief.role === "reviewer_spec") return blocking("Say more", "src/a.ts");
       }).handler,
     });
     expect(second.run).toMatchObject({ status: "WAITING_FOR_HUMAN", problemCode: "out-of-scope" });
@@ -838,12 +848,13 @@ describe("9. Groups", () => {
   }, SLOW);
 
   test("what a review settled is saved when it is settled, told to others when the group ends, and only once", async () => {
-    await plannedGoal();
+    await plannedGoal({ policy: { max_task_repairs: 3 } });
     let reviews = 0;
+    const stops = stopsAfterMerge("src/a.ts", 20);
     const settles = (brief: WorkerBrief): WorkerResult | void => {
       if (brief.role === "code_reviewer" && ++reviews === 1) return blocking("Return a constant", "src/a.ts");
     };
-    const paused = await run({ mockHandler: workers(undefined, (brief) => (brief.role === "reviewer_spec" ? offline : settles(brief))).handler });
+    const paused = await run({ mockHandler: workers(undefined, (brief) => stops(brief) ?? settles(brief)).handler });
     expect(paused.run.status).toBe("ENVIRONMENT_FAILURE");
     const findings = () => inStore((s) => s.listSettledFindingsForRun(paused.run.runId).map((f) => [f.groupId, f.summary]));
     expect(findings()).toEqual([]);

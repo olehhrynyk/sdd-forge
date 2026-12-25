@@ -214,6 +214,7 @@
         "max_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 10, "default": 2 },
         "verify_fix_cycles": { "type": "integer", "minimum": 0, "maximum": 5, "default": 2 },
         "max_total_fix_cycles": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 },
+        "review_tie_breaker": { "type": "boolean", "default": true, "description": "When a reviewer blocks the same work twice, an agent of another vendor says which findings are real defects. Only tools that the project already uses are asked." },
         "sandbox": {
           "type": "object",
           "description": "Opt-in container + egress-filtered sandbox wrapper for Factory workers and Playwright QA (default: host, zero Docker required).",

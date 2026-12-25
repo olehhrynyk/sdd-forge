@@ -371,6 +371,8 @@ export interface SddConfig {
     verify_fix_cycles?: number;
     /** Global cumulative fix-cycle circuit breaker across all stages & waves (default: 8) */
     max_total_fix_cycles?: number;
+    /** When a reviewer blocks the same work twice, an agent of another vendor says which findings are real (default: true) */
+    review_tie_breaker?: boolean;
     /** Opt-in container + egress-filtered worker sandbox (default: host; zero Docker required by default) */
     sandbox?: SandboxConfig;
     /** Run an independent stage_reviewer after discovery, requirements, specification, planning, and each implementation wave */
@@ -437,6 +439,16 @@ export interface SddConfig {
     pricing?: Record<string, { input: number; output: number; cache_read?: number }>;
   };
 }
+
+/** One finding of a reviewer. Not an interface, so that it also fits the untyped records of `context.issues`. */
+export type ReviewIssue = {
+  id: string;
+  axis: "standards" | "spec" | "doubt" | "runtime";
+  severity: "blocking" | "warning" | "judgment";
+  description: string;
+  evidence: string;
+  status: "open" | "fixed" | "waived";
+};
 
 export interface SddTask {
   id: string;

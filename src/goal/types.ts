@@ -76,6 +76,8 @@ export interface GoalPolicyConfig {
   observer_mode?: ObserverMode;
   /** Lets an agent resolve merge conflicts, with a review of what it did. False when left out: a person does it. */
   auto_resolve_conflicts?: boolean;
+  /** Whether an agent of another vendor is asked when a reviewer blocks the same work twice. Left out: the project decides, and it is on by default. */
+  review_tie_breaker?: boolean;
 }
 
 export interface GoalSpec {

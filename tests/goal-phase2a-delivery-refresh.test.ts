@@ -157,16 +157,13 @@ describe("direct fix", () => {
     expect(freezeCleanCandidate(repo).candidateSha).toBe(head);
   });
 
-  test("a post-review repair cannot widen the original paths after recordFixChange", async () => {
+  test("a repair after the merge cannot widen the original paths after recordFixChange", async () => {
     const allowed = [output, "tests/total.ts"];
     opts.group.output_paths = allowed;
     let builds = 0;
     answer = (brief) => {
-      if (brief.role === "implementer") write(brief.cwd, ++builds === 1 ? output : "src/other.ts", "oops\n");
-      if (brief.role === "reviewer_spec") return {
-        ok: false, failureKind: "defect", summary: "blocked",
-        issues: [{ id: "B1", axis: "spec", description: "Incorrect rounding", severity: "blocking", status: "open", evidence: output }],
-      };
+      // The static checks refuse the TODO after the merge
+      if (brief.role === "implementer") write(brief.cwd, ++builds === 1 ? output : "src/other.ts", "oops // TODO\n");
     };
     const result = await runManagedDirectFixGroup(opts);
     expect(result).toMatchObject({ status: "BLOCKED", problemCode: "out-of-scope" });

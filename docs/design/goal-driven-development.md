@@ -130,6 +130,22 @@ A proof for `OUT-*` on `candidateSha` is valid **if and only if ALL hold**:
 - Resolve exact executed model identity *after* aliases, `latest:`, presets, and env overrides; map to canonical model vendor (`anthropic | openai | google | meta | deepseek | qwen | mistral | ... | unknown`).
 - Default `policy.cross_vendor_review = "enforce"` with one explicit audited opt-out (`--allow-same-vendor-review`).
 
+### Reviews That Come to an End
+
+Every code reviewer gets the same bar for `blocking` (`BLOCKER_CALIBRATION` in `src/factory/review-rules.ts`): an unmet requirement, a crash on valid input, a security hole, lost data, or a change out of scope. The rest is a `warning`. What the truth map, `goal.yaml` or a pinned checker demands never blocks the implementer.
+
+`src/factory/review-convergence.ts` then looks at what still blocks, in the review before a merge and in the final reviews. What it takes back stays in `context.issues` as an open `warning` with `downgraded_because`, and is in the audit trail and the events (`[CONVERGENCE]`, `[TIE-BREAKER]`).
+
+| Rule | What holds |
+|---|---|
+| Moving goalposts | From the second review on, a new finding whose files nobody touched since the last one is a warning. It keeps blocking when it goes on about an earlier finding, names a changed file, `REQ-*` or `OUT-*`, or is about security, a crash or lost data. |
+| Impossible demand | A finding that is only about a pinned checker, or that asks for an edit of nothing but governance files or files outside `output_paths`, is a warning from the first review on. Citing the constitution or the spec as the rule that is broken is no such demand. |
+| Tie-breaker | After the second refusal in a row, one read-only call goes to an agent of another vendor than the reviewer. Only a clear `nit` with a reason becomes a warning. An answer that cannot be read, a failed call or no money left change nothing. Security, crashes and lost data are not asked about. |
+| Who that is | The role `tie_breaker` when it has a driver, otherwise the first of the run's main driver, implementer, verifier and stage reviewer with another vendor. Tools that the project does not use are never asked, because the call shows them its code. |
+| Setting | `policy.review_tie_breaker` in `goal.yaml`, `factory.review_tie_breaker` in `.sdd/config.yaml`, or `--review-tie-breaker=false` for one run of `goal`, `factory` or `fix`. On by default. |
+
+**One review for a `direct-fix` group.** Its edits have passed the cross-vendor review before the merge, and the coordinator proves the outcomes right after. So once `test_runner` and the static checks pass, the group is done (`skipPostMergeStageReviews`): `gate_5_review` is approved by `factory:pre_merge_review`, without the two final reviewers and the runtime verifier. Failed tests lead to a repair, which is reviewed before its merge too. The final reviews still run when no test command is set up, when `governance.doubt_driven` wants a critic for the change, or when a person has to decide gate 5. `sdd-full` and `sdd fix` keep all their reviews.
+
 ---
 
 ## 7. Resource Governor: One Heavy Slot, or Several in a Queue
@@ -138,7 +154,18 @@ A proof for `OUT-*` on `candidateSha` is valid **if and only if ALL hold**:
 - **In order:** Who finds no free slot gets a ticket in `heavy_waiters`, and the first in the queue is served first. Waiters whose program is gone are removed. A wait never times out into a cleanup, and ends when its `AbortSignal` does.
 - **More than one:** The first slot keeps the memory rule it always had. Each further one also needs normal memory pressure, a load below the number of cores, and free disk space for all lanes together.
 - **Who holds a slot:** The coordinator and the worker process are both written down with their start times (read in UTC). A slot is free again only when both are gone, the worker's process group included. The coordinator holds no slot of its own, so two goals cannot block each other. An SDD run inside a worker shares the slot of that worker (`SDD_HEAVY_LEASE_ID`).
-- Accurate zero-dependency telemetry: dynamic `vm_stat` page size + macOS memory pressure/swap trends; Linux `MemAvailable` + cgroup v2 ceilings; sampled CPU + `loadavg`; `5 GB` free-disk floor; process-group leader spawning (`onSpawn`) + `(pid, startTime, command)` identity checks.
+- Accurate zero-dependency telemetry: dynamic `vm_stat` page size + macOS memory pressure/swap trends; Linux `MemAvailable` + cgroup v2 ceilings; sampled CPU + `loadavg`; `5 GB` free-disk floor; process-group leader spawning (`onSpawn`) + `(pid, startTime, command)` identity checks. On macOS, inactive and purgeable pages count as available, since the system gives them back at once; whether memory is short, the pressure level says.
+- **Everywhere:** Standalone Factory runs take a slot for each agent that writes, and `recommendedConcurrency()` decides how many tasks and tests run at once. Goal uses the same governor for verification, services and the tests of combined groups.
+
+### Smart Testing
+
+| Command or setting | What runs |
+|---|---|
+| `affected_command` of `test_runner` in `.sdd/tools.yaml` | Your own quicker command for the checks between two steps, with `{files}` and `{base}`. For a plain `bun test` without it, the affected test files are found through relative imports (`src/affected-tests.ts`). |
+| `bun run test:affected` | The same selection for the changes of this checkout. What cannot be traced runs everything; documentation does not. |
+| `bun run test:resume` | All test files, but first those that failed last time, and none that passed with exactly the same files. While an old failure is still there, nothing else runs. `--no-cache` starts anew. |
+
+The checkpoint (`<git common dir>/sdd-test-checkpoint.json`) keeps a digest for each test file: of the file, of all it imports, and of everything that cannot be traced to single tests, such as `package.json`, data and the version of Bun. The test gate of Stage 5 uses it after a repair, when `test_runner` is a plain `bun test`; its first run is always complete. It does not see programs that the tested code starts, computed paths and the environment. So `POST_MERGE_VERIFYING`, the tests of combined groups and the proofs of outcomes never use it.
 
 ---
 

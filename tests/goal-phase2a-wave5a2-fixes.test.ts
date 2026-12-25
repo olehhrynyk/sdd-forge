@@ -259,13 +259,13 @@ describe("managed direct-fix scope and dependency deltas", () => {
     const settled: string[] = [];
     opts.onSettledBlockingFindings = (items) => settled.push(...items.map((item) => item.summary));
     answer = (b) => {
-      if (b.role === "implementer") write(b.cwd, "src/output.ts", `${++builds}\n`);
+      if (b.role === "implementer" && b.stage === "fix_cycle") return { ok: false, failureKind: "environment", error: "offline" };
+      if (b.role === "implementer") write(b.cwd, "src/output.ts", `// TODO ${++builds}\n`); // The static checks want that repaired after the merge
       if (b.role === "code_reviewer" && builds === 1) return {
         ok: false, failureKind: "defect", issues: [
           { id: "B1", axis: "spec", severity: "blocking", status: "open", description: "Missing check", evidence: "src/output.ts" },
         ],
       };
-      if (b.role === "reviewer_spec") return { ok: false, failureKind: "environment", error: "offline" };
     };
     const result = await runManagedDirectFixGroup(opts);
     expect(result.status).toBe("ENVIRONMENT_FAILURE");

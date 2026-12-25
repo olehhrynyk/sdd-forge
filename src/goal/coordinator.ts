@@ -132,6 +132,8 @@ export interface RunGoalOptions {
   observerMode?: ObserverMode;
   /** `--auto-resolve-conflicts`, for this run. Wins over `policy.auto_resolve_conflicts`. */
   autoResolveConflicts?: boolean;
+  /** `--review-tie-breaker`, for this run. Wins over `policy.review_tie_breaker`. */
+  reviewTieBreaker?: boolean;
   noProofCache?: boolean;
   /**
    * When true (default), requires explicit SQLite human approval on candidateSha to reach HANDED_OFF. False skips only that
@@ -1785,6 +1787,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     cumulativeLimitUsd: run.limitUsd ?? undefined,
     maxWallMs: opts.maxWallMs,
     allowSameVendorReview: opts.allowSameVendorReview,
+    reviewTieBreaker: opts.reviewTieBreaker,
     onEvent: opts.onEvent,
   });
 

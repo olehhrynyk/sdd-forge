@@ -1231,7 +1231,7 @@ class ModeA {
       ...lane, ...this.findingsFor(job), workDir, expectedBranch: branchName, goalRunId: runId, spec: goal, plan: verificationPlan, planRevision, store, governor, initiativeId, dependencyGuard,
       groupOutcomes: goal.expected_outcomes.filter((o) => spec.outcome_ids.includes(o.id)), approvedOutputPaths: spec.output_paths, cumulativeLimitUsd: this.run.limitUsd ?? undefined,
       driverId: opts.driverId, roleDrivers: opts.roleDrivers, roleDriverInstances: opts.roleDriverInstances, mockHandler: opts.mockHandler, preset: opts.preset, model: opts.model, effort: opts.effort,
-      maxWallMs: opts.maxWallMs, allowSameVendorReview: opts.allowSameVendorReview, onEvent: (msg: string) => opts.onEvent?.(`[${owner}] ${msg}`),
+      maxWallMs: opts.maxWallMs, allowSameVendorReview: opts.allowSameVendorReview, reviewTieBreaker: opts.reviewTieBreaker, onEvent: (msg: string) => opts.onEvent?.(`[${owner}] ${msg}`),
     };
     let res: FactoryEngineRunResult;
     try {

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { selectAffectedTestsForRepo } from "./affected-tests.ts";
+import { canResumeTests, listTestFiles, runBunTestsWithCheckpoint, selectAffectedTestsForRepo } from "./affected-tests.ts";
 
 export interface ToolsCapabilityEntry {
   kind: string;
@@ -177,6 +177,8 @@ interface Invocation {
   argv: string[];
   command: string;
   narrowed?: boolean;
+  /** `bun test` for these files, whose results can be remembered one by one. */
+  resumable?: { flags: string[]; testFiles: string[] };
 }
 
 const plural = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? "" : "s"}`;
@@ -201,7 +203,7 @@ function fillAffectedCommand(template: string, affected: AffectedRun): Invocatio
 }
 
 /** What to start for a capability: all of it, or, when it can be told, only what the changed files affect. */
-function invocationOf(rootDir: string, capabilityId: string, command: string, opts: { affected?: AffectedRun; maxConcurrency?: number }): Invocation {
+function invocationOf(rootDir: string, capabilityId: string, command: string, opts: { affected?: AffectedRun; maxConcurrency?: number; resumeCheckpoint?: boolean }): Invocation {
   const limit = (argv: string[]): string[] => (opts.maxConcurrency === undefined ? argv : limitBunTest(argv, opts.maxConcurrency));
   const { affected } = opts;
   if (affected && affected.changedFiles.length > 0) {
@@ -214,14 +216,20 @@ function invocationOf(rootDir: string, capabilityId: string, command: string, op
   const configured = parseCommandArgs(command);
   const argv = limit(configured);
   const shown = argv === configured ? command : argv.join(" ");
-  if (affected && affected.changedFiles.length > 0 && runsAllBunTests(rootDir, configured)) {
+  const runsAll = runsAllBunTests(rootDir, configured);
+  const resumable = (listFiles: () => string[]) => {
+    if (!opts.resumeCheckpoint || !runsAll || !canResumeTests(rootDir, argv.slice(2))) return undefined;
+    const testFiles = listFiles();
+    return testFiles.length > 0 ? { flags: argv.slice(2), testFiles } : undefined;
+  };
+  if (affected && affected.changedFiles.length > 0 && runsAll) {
     const { tests, fallbackFull, totalTests } = selectAffectedTestsForRepo(rootDir, affected);
     // No test at all can also mean that the way to it cannot be seen, so then everything runs
     if (!fallbackFull && tests.length > 0 && tests.length < totalTests) {
-      return { argv: [...argv, ...tests], command: `${shown} (${tests.length} of ${plural(totalTests, "test file")}, affected by ${plural(affected.changedFiles.length, "changed file")})`, narrowed: true };
+      return { argv: [...argv, ...tests], command: `${shown} (${tests.length} of ${plural(totalTests, "test file")}, affected by ${plural(affected.changedFiles.length, "changed file")})`, narrowed: true, resumable: resumable(() => tests) };
     }
   }
-  return { argv, command: shown };
+  return { argv, command: shown, resumable: resumable(() => listTestFiles(rootDir)) };
 }
 
 /**
@@ -240,6 +248,13 @@ export async function runToolCapability(
     affected?: AffectedRun;
     /** How many tests may run at once. The command gets it as `SDD_TEST_CONCURRENCY`, and `bun test --parallel` as flags. */
     maxConcurrency?: number;
+    /**
+     * For `bun test`, between two repairs: runs first what failed last time, and leaves out test files that passed with
+     * exactly the files they use now. Never for a last check, which has to run everything. Any other command runs as always.
+     */
+    resumeCheckpoint?: boolean;
+    /** With `resumeCheckpoint`: runs everything, and only remembers the results for the next time. */
+    noCache?: boolean;
   },
 ): Promise<ToolCapabilityRunResult> {
   const resolvedRoot = path.resolve(rootDir);
@@ -250,13 +265,22 @@ export async function runToolCapability(
 
   const timeoutMs = Math.max(500, opts?.timeoutMs ?? 180_000);
   const maxConcurrency = Number(opts?.maxConcurrency) >= 1 ? Math.floor(Number(opts?.maxConcurrency)) : undefined;
-  const { argv, command, narrowed } = invocationOf(resolvedRoot, capabilityId, configured.command, { affected: opts?.affected, maxConcurrency });
+  const { argv, command, narrowed, resumable } = invocationOf(resolvedRoot, capabilityId, configured.command, { affected: opts?.affected, maxConcurrency, resumeCheckpoint: opts?.resumeCheckpoint });
   const inheritedEnv = opts?.env ?? process.env; // explicit, so that a PATH changed at runtime (`sdd` itself) is honoured
   const env = maxConcurrency === undefined ? inheritedEnv : { ...inheritedEnv, SDD_TEST_CONCURRENCY: String(maxConcurrency) };
 
   const start = performance.now();
   let proc: ReturnType<typeof Bun.spawn>;
   try {
+    if (resumable) {
+      const run = await runBunTestsWithCheckpoint(resolvedRoot, resumable.testFiles, { extraArgs: resumable.flags, env: env as Record<string, string>, timeoutMs, noCache: opts?.noCache });
+      const left = run.skipped.length > 0 ? `${plural(run.skipped.length, "test file")} not run again: passed before with the same files.\n` : "";
+      const tail = run.output.trim().slice(-1500);
+      return {
+        ran: true, ok: run.ok, exitCode: run.exitCode, command, narrowed, durationMs: Math.round(performance.now() - start),
+        outputTail: `${run.timedOut ? `Timed out after ${timeoutMs}ms\n` : ""}${run.ok ? left : ""}${tail}`.trim(), missingBinary: false, timedOut: run.timedOut,
+      };
+    }
     proc = Bun.spawn(argv, {
       cwd: resolvedRoot,
       env,
