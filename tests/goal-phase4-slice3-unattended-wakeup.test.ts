@@ -26,7 +26,9 @@ import type { GoalDeliveryMode, GoalGroupSpec, GoalRunRecord } from "../src/goal
 import {
   DEFAULT_UNATTENDED_MAX_COST_24H_USD, DEFAULT_UNATTENDED_MAX_RUNS_24H, resolveUnattendedPolicy, type SpendRequest, UNATTENDED_DB_FILE, UnattendedGuard, UnattendedLedger, WINDOW_MS,
 } from "../src/goal/unattended-limits.ts";
-import { canonicalWebRepository, isSameRepository } from "../src/goal/wakeup-match.ts";
+import { buildWorkerSubprocessEnv } from "../src/factory/watchdog.ts";
+import { GlobalStopReached } from "../src/goal/stop-clock.ts";
+import { canonicalWebRepository, isSameRepository, awaitedPullRequest } from "../src/goal/wakeup-match.ts";
 import { loadProject } from "../src/loader.ts";
 import { runCommand } from "../src/run-command.ts";
 import { SpendLimitReached } from "../src/spend/limit.ts";
@@ -769,7 +771,11 @@ describe("An event", () => {
   test("names its repository as a goal has saved it", () => {
     expect(canonicalWebRepository("https://GitHub.com/Acme/Repo.git/")).toBe("github.com/acme/repo");
     const observed = "git.example:8443/group/repo";
-    expect(["git.example:8443/Group/repo", "git.example/group/repo", "git.example:22/group/repo", "group/repo", "/srv/git.example:8443/group/repo", "other.example/group/repo", null].map((one) => isSameRepository(one, observed))).toEqual([true, true, false, false, false, false, false]);
+    // Without a persisted PR URL proving port 8443, a portless saved repo does NOT match a different-port server (P0 #6)
+    expect(["git.example:8443/Group/repo", "git.example/group/repo", "git.example:22/group/repo", "group/repo", "/srv/git.example:8443/group/repo", "other.example/group/repo", null].map((one) => isSameRepository(one, observed))).toEqual([true, false, false, false, false, false, false]);
+    // With a persisted PR URL: exact authority+port is enforced!
+    expect(isSameRepository("git.example/group/repo", observed, "https://git.example:8443/group/repo/-/merge_requests/5", "gitlab")).toBe(true);
+    expect(isSameRepository("git.example/group/repo", observed, "https://git.example/group/repo/pull/77", "github")).toBe(false);
   });
 });
 
@@ -795,7 +801,8 @@ describe("sdd goal wake", () => {
     const woken = await handleGoalWakeEvent(wakeOptions({ maxCost24hUsd: 0 })); // It is free
     expect(woken).toMatchObject({ status: "handled", goals: [{ goalId: GOAL, groupId: null, outcome: "completed", status: "DELIVERED" }] });
     expect(runRows()).toEqual([{ goal_id: GOAL, run_id: saved().runId, status: "completed", source: "wake" }]);
-    expect(deliveries()).toEqual([{ delivery_key: "github:d-1", status: "completed" }]);
+    const keyOf = (payload: unknown) => `github:sha256:${crypto.createHash("sha256").update(bytes(payload)).digest("hex")}`;
+    expect(deliveries()).toEqual([{ delivery_key: keyOf(github(77)), status: "completed" }]);
     expect((await handleGoalWakeEvent(wakeOptions())).status).toBe("no_match"); // Nobody waits for it any more
     expect(runRows()).toHaveLength(1);
   }, SLOW);
@@ -803,9 +810,12 @@ describe("sdd goal wake", () => {
   test("the same event again does nothing when it was dealt with, and goes on when it could not be", async () => {
     const pr = await openedModeB();
     pr.state = "CLOSED";
-    const closed = () => handleGoalWakeEvent(wakeOptions({ rawBody: bytes(github(77, { merged: false })), deliveryId: "closed" }));
-    expect((await closed()).goals).toMatchObject([{ outcome: "completed", status: "WAITING_FOR_HUMAN" }]);
-    expect(outcomes(await closed())).toEqual(["duplicate"]);
+    const closedPayload = github(77, { merged: false });
+    const closed = (deliveryId = "closed") => handleGoalWakeEvent(wakeOptions({ rawBody: bytes(closedPayload), deliveryId }));
+    expect((await closed("closed-1")).goals).toMatchObject([{ outcome: "completed", status: "WAITING_FOR_HUMAN" }]);
+    // P0 #3: Replaying the identical signed bytes with a DIFFERENT unsigned deliveryId header is still a duplicate!
+    expect(outcomes(await closed("closed-1"))).toEqual(["duplicate"]);
+    expect(outcomes(await closed("closed-2"))).toEqual(["duplicate"]);
     expect(runRows()).toHaveLength(1);
 
     server.squash(pr);
@@ -824,7 +834,8 @@ describe("sdd goal wake", () => {
     pr.state = "OPEN"; // The provider sends the event before it says so itself
     expect((await handleGoalWakeEvent(wakeOptions())).goals).toMatchObject([{ outcome: "released", detail: expect.stringContaining("does not show yet") }]);
     pr.state = "MERGED";
-    expect(deliveries()).toEqual([{ delivery_key: "github:closed", status: "completed" }]);
+    const closedKey = `github:sha256:${crypto.createHash("sha256").update(bytes(closedPayload)).digest("hex")}`;
+    expect(deliveries()).toEqual([{ delivery_key: closedKey, status: "completed" }]);
     expect((await handleGoalWakeEvent(wakeOptions())).goals).toMatchObject([{ outcome: "completed", status: "DELIVERED" }]);
   }, SLOW);
 
@@ -981,7 +992,9 @@ describe("sdd goal watch", () => {
     gates.get("goal-4")!();
     await stopped;
     expect(seen).toEqual(["goal-1", "goal-2", "goal-3", "goal-4"]);
-    expect(deliveries().map((d) => [d.delivery_key, d.status])).toEqual([1, 2, 3, 4].map((i) => [`github:d-${i}`, "completed"]));
+    expect(deliveries().map((d) => [d.delivery_key, d.status])).toEqual(
+      [1, 2, 3, 4].map((i) => [`github:sha256:${crypto.createHash("sha256").update(bytes(github(i))).digest("hex")}`, "completed"]),
+    );
     await expect(send(github(5), "d-5")).rejects.toThrow();
   }, 30_000);
 
@@ -1054,4 +1067,163 @@ describe("The flags", () => {
     proc.kill("SIGTERM");
     expect(await proc.exited).toBe(0);
   }, 60_000);
+});
+
+describe("Astra High Slice 4.3 P0 closures", () => {
+  test("P0 #1: local settlement exceeding reservation blocks over-ceiling admission, and unreadable dead local DB fails closed", () => {
+    const projectId = loadProject(dir).config.project.id;
+    const goalStore = new GoalStore(dir, projectId, GOAL);
+    try {
+      const localId = "eff-overrun";
+      goalStore.recordEffectIntent({
+        effectId: localId, runId: "r-1", planRevision: 1, groupId: "default", initiativeId: "i", stepId: "s", attempt: 1, inputDigest: "d", effectClass: "paid_llm", reservedUsd: 2, metadata: {},
+      });
+      // Local DB settled $4 while global reservation was $2 (total ceiling = $5)
+      goalStore.settleEffect(localId, "completed", 4);
+      let livenessCalls = 0;
+      const guard = new UnattendedGuard({ maxRuns24h: 10, maxCost24hUsd: 5 }, {
+        isAlive: () => {
+          livenessCalls++;
+          return livenessCalls === 1; // Alive during run scan, dead by spend scan!
+        },
+      });
+      try {
+        const db = new Database(dbFile());
+        const nowMs = Date.now();
+        db.query("INSERT INTO unattended_runs VALUES ('res-1', ?, ?, 'r-1', ?, NULL, 'active', 999991, ?, 't0', 'run')").run(projectId, GOAL, nowMs, os.hostname());
+        db.query("INSERT INTO unattended_spend VALUES ('g-1', 'res-1', ?, ?, 'r-1', ?, ?, ?, 2, 0, 'pending', 999991, ?, 't0')").run(projectId, GOAL, localId, goalStore.dbPath, nowMs, os.hostname());
+        db.close();
+
+        // Must see $4 (not $2) and REFUSE $3 on a $5 ceiling!
+        const next = guard.reserveSpend({ reservationId: "res-2", projectId, goalId: GOAL, runId: "r-2", localEffectId: "eff-2", localDbPath: goalStore.dbPath, minUsd: 3, wantUsd: 3 });
+        expect(next.kind).toBe("exceeded");
+      } finally {
+        guard.close();
+      }
+
+      // Unreadable dead local DB must fail closed instead of underestimating at reserved_usd
+      const brokenDb = path.join(sandbox, "broken.sqlite");
+      fs.writeFileSync(brokenDb, "not a sqlite file");
+      const guard2 = new UnattendedGuard({ maxRuns24h: 10, maxCost24hUsd: 50 }, { isAlive: () => false });
+      try {
+        const db = new Database(dbFile());
+        db.query("INSERT INTO unattended_spend VALUES ('g-bad', 'res-bad', ?, ?, 'r-bad', 'e-bad', ?, ?, 1, 0, 'pending', 999992, ?, 't0')").run(projectId, GOAL, brokenDb, Date.now(), os.hostname());
+        db.close();
+        expect(() => guard2.reserveSpend({ reservationId: "res-3", projectId, goalId: GOAL, runId: "r-3", localEffectId: "e-3", localDbPath: goalStore.dbPath, minUsd: 1, wantUsd: 1 })).toThrow("Cannot reconcile dead process spend");
+      } finally {
+        guard2.close();
+      }
+    } finally {
+      goalStore.close();
+    }
+  });
+
+  test("P0 #2 & #8: STOP right after admission aborts before dispatch with $0 charge, and settlement failure poisons further admissions without stalling", async () => {
+    const projectId = loadProject(dir).config.project.id;
+    const goalStore = new GoalStore(dir, projectId, GOAL);
+    try {
+      let dispatched = 0;
+      let stopped = false;
+      const settledGlobal: Array<{ id: string; status: string; usd: number }> = [];
+      const driver = createGoalMeteredDriver({
+        driver: {
+          id: "claude-cli",
+          async dispatch() {
+            dispatched++;
+            return { ok: true, summary: "done", durationMs: 1, usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, costUsd: 1, source: "cli" } };
+          },
+        },
+        store: goalStore,
+        runId: "r-stop",
+        planRevision: 1,
+        initiativeId: "init-stop",
+        limitUsd: 10,
+        ledger: { rootDir: dir, project: projectId },
+        unattendedGuard: {
+          stopReason: () => (stopped ? "Global STOP active" : null),
+          reserveSpend: () => {
+            // Simulate STOP becoming active right as reservation completes
+            stopped = true;
+            return { kind: "granted", globalEffectId: "ge-1", capUsd: 5 };
+          },
+          settleSpend: (id, status, usd) => settledGlobal.push({ id, status, usd }),
+        },
+      });
+      await expect(
+        driver.dispatch({ runId: "r-stop", role: "implementer", stage: "implementation", model: "claude-opus-5-6", effort: "low", cwd: dir, workerPreamblePath: ".sdd/constitution.md", pointers: [], accessMode: "edit", objective: "x", timeoutMs: 5_000 }),
+      ).rejects.toThrow(GlobalStopReached);
+      expect(dispatched).toBe(0);
+      expect(settledGlobal).toEqual([{ id: "ge-1", status: "failed", usd: 0 }]);
+
+      // P0 #8: Settlement failure fails closed and poisons subsequent admissions
+      let call = 0;
+      const failingDriver = createGoalMeteredDriver({
+        driver: {
+          id: "claude-cli",
+          async dispatch() {
+            call++;
+            return { ok: true, summary: "paid", durationMs: 1, usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, costUsd: 1, source: "cli" } };
+          },
+        },
+        store: goalStore,
+        runId: "r-settle",
+        planRevision: 1,
+        initiativeId: "init-settle",
+        limitUsd: 10,
+        ledger: { rootDir: dir, project: projectId },
+        unattendedGuard: {
+          stopReason: () => null,
+          reserveSpend: () => ({ kind: "granted", globalEffectId: "ge-fail", capUsd: 5 }),
+          settleSpend: () => {
+            throw new Error("SQLITE_IOERR");
+          },
+        },
+      });
+      const brief = { runId: "r-settle", role: "implementer" as const, stage: "implementation", model: "claude-opus-5-6", effort: "low" as const, cwd: dir, workerPreamblePath: ".sdd/constitution.md", pointers: [], accessMode: "edit" as const, objective: "y", timeoutMs: 5_000 };
+      await expect(failingDriver.dispatch(brief)).rejects.toThrow("unattended spend settlement failed");
+      expect(call).toBe(1);
+      await expect(failingDriver.dispatch({ ...brief, objective: "z" })).rejects.toThrow("refusing further paid calls");
+      expect(call).toBe(1);
+    } finally {
+      goalStore.close();
+    }
+  });
+
+  test("P0 #4 & #5: webhook secret never reaches worker env, and wake --dry-run creates zero global shims or files", async () => {
+    const workerEnv = buildWorkerSubprocessEnv(undefined, [], { SDD_WEBHOOK_SECRET: SECRET, SDD_CUSTOM_TOKEN: "tok", SDD_MODE: "ok", ANTHROPIC_API_KEY: "keep" });
+    expect(workerEnv.SDD_WEBHOOK_SECRET).toBeUndefined();
+    expect(workerEnv.SDD_CUSTOM_TOKEN).toBeUndefined();
+    expect(workerEnv.SDD_MODE).toBe("ok");
+    expect(workerEnv.ANTHROPIC_API_KEY).toBe("keep");
+
+    // wake --dry-run with a brand-new SDD_GLOBAL_STATE_DIR creates nothing inside it
+    const freshState = path.join(sandbox, "fresh-dry-run-state");
+    waitingGoals(1);
+    const event = path.join(sandbox, "dry.json");
+    fs.writeFileSync(event, bytes(github(1)));
+    const proc = Bun.spawn([process.execPath, path.join(REPO_ROOT, "src/cli.ts"), "goal", "wake", "--event", event, "--dry-run", "--json", "--root", dir], {
+      cwd: dir,
+      env: { ...process.env, SDD_FACTORY_ROLE: "", SDD_GLOBAL_STATE_DIR: freshState },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(await proc.exited).toBe(0);
+    expect(fs.existsSync(freshState)).toBe(false);
+  }, 30_000);
+
+  test("P0 #7: released merge delivery resumes unfinished post_merge_verifying on redelivery instead of returning no_match", async () => {
+    const pr = await openedModeB();
+    server.squash(pr);
+    // Simulate a run that confirmed merge -> persisted `post_merge_verifying` -> then hit a transient fetch error
+    const store = new GoalStore(dir, loadProject(dir).config.project.id, GOAL);
+    const cur = store.getRun(GOAL)!;
+    store.upsertRun({ ...cur, deliveryPhase: "post_merge_verifying", status: "ENVIRONMENT_FAILURE", mergedSha: pr.mergeCommit!.oid, problemCode: "environment", problemDetail: "transient fetch failed" });
+    store.close();
+
+    // Closed event must NOT match post_merge_verifying, whereas merged event MUST match and finish DELIVERED!
+    expect((await handleGoalWakeEvent(wakeOptions({ rawBody: bytes(github(77, { merged: false })) }))).status).toBe("no_match");
+    const redelivered = await handleGoalWakeEvent(wakeOptions());
+    expect(redelivered).toMatchObject({ status: "handled", goals: [{ goalId: GOAL, groupId: null, outcome: "completed", status: "DELIVERED" }] });
+    expect(awaitedPullRequest(saved(), [], { provider: "github", repository: "github.com/acme/repo", prId: "77", state: "merged" })).toBeNull();
+  }, SLOW);
 });

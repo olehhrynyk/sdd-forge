@@ -235,10 +235,14 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
    * The slot first, then the money: a try that waits for its slot holds back no money, and one that waits for money holds
    * no slot that a running group needs. `asked` is the brief as the caller gave it.
    */
+  let sharedSettlementFailure: Error | null = null;
   const admit = async (limit: SpendLimit, nextIntent: () => EffectIntent, brief: MeteredBrief, asked: MeteredBrief): Promise<Admitted> => {
     const { role, stage } = brief;
     const shares = Math.max(1, brief.sharesLimitWith ?? 1);
     for (;;) {
+      if (sharedSettlementFailure) {
+        throw new RunError("environment", `Unattended spend settlement failed earlier; refusing further paid calls: ${sharedSettlementFailure.message}`);
+      }
       stopWhenAborted(role);
       const lease =
         governor && brief.accessMode !== "readonly"
@@ -299,12 +303,17 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
     }
   };
 
-  /** An error in here must not lose an answer that was paid for. What stays open is charged in full when the run ends. */
-  const settleShared = (shared: NonNullable<Admitted["shared"]>, end: { status: "completed" | "failed"; usd: number } | undefined): void => {
+  /** Settles shared unattended spend; if persistent failure occurs, poisons further admissions so the run fails closed instead of stalling. */
+  const settleShared = (shared: NonNullable<Admitted["shared"]>, end: { status: "completed" | "failed"; usd: number } | undefined): Error | null => {
+    if (!sharedGuard) return null;
     try {
-      sharedGuard?.settleSpend(shared.globalEffectId, end?.status ?? "failed", end?.usd ?? shared.capUsd);
-    } catch {
-      // The run settles it (`finalizeRun`), or whoever finds this program dead
+      sharedGuard.settleSpend(shared.globalEffectId, end?.status ?? "failed", end?.usd ?? shared.capUsd);
+      return null;
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      sharedSettlementFailure = error;
+      for (const wake of calls.waiting) wake();
+      return error;
     }
   };
 
@@ -328,11 +337,29 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
         metadata: { ...options.metadata, driver: driver.id, role: brief.role, model: brief.model },
       });
       const { lease, maxCostUsd, shared } = await admit(limit, nextIntent, brief, asked);
+      // Recheck global STOP immediately before dispatch so a microtask/concurrent STOP never dispatches a paid call
+      const stopNow = sharedGuard?.stopReason();
+      if (stopNow) {
+        try {
+          store.settleEffect(attemptId, "failed", 0, { error: stopNow, neverStarted: true });
+          if (shared) settleShared(shared, { status: "failed", usd: 0 });
+        } finally {
+          calls.running = Math.max(0, calls.running - 1);
+          try {
+            lease?.release();
+          } finally {
+            for (const wake of calls.waiting) wake();
+            options.onSettled?.();
+          }
+        }
+        throw new GlobalStopReached(stopNow);
+      }
       effectIds.push(attemptId);
 
       let costUsd: number | undefined;
       /** Unknown until the call is over in one of the ways below: then it is charged with all that was set aside. */
       let sharedEnd: { status: "completed" | "failed"; usd: number } | undefined;
+      let sharedSettled = false;
       const watched: MeteredBrief = {
         ...brief,
         effectId: brief.effectId ?? attemptId,
@@ -363,13 +390,20 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
           failureKind: result.failureKind,
           ...(brief.accessMode === "readonly" && result.ok ? { cachedResult: withoutUsage(result) } : {}),
         });
+        if (shared) {
+          sharedSettled = true;
+          const settleErr = settleShared(shared, sharedEnd);
+          if (settleErr) throw new RunError("environment", `Paid call settled locally, but unattended spend settlement failed: ${settleErr.message}`);
+        }
         return result;
       } catch (err) {
-        if (shared) sharedEnd ??= { status: "failed", usd: costUsd ?? (notInstalled(err, brief) ? 0 : shared.capUsd) };
-        // Free when its program is not installed
-        store.settleEffect(attemptId, "failed", costUsd ?? (notInstalled(err, brief) ? 0 : (store.getEffect(attemptId)?.reservedUsd ?? 0)), {
-          error: err instanceof Error ? err.message : String(err),
-        });
+        if (shared && !sharedSettled) sharedEnd ??= { status: "failed", usd: costUsd ?? (notInstalled(err, brief) ? 0 : shared.capUsd) };
+        if (!sharedSettled) {
+          // Free when its program is not installed
+          store.settleEffect(attemptId, "failed", costUsd ?? (notInstalled(err, brief) ? 0 : (store.getEffect(attemptId)?.reservedUsd ?? 0)), {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
         throw err;
       } finally {
         calls.running--;
@@ -377,7 +411,7 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
           lease?.release();
         } finally {
           // The goal's own database first, so a crash in between is settled with what that says
-          if (shared) settleShared(shared, sharedEnd);
+          if (shared && !sharedSettled) settleShared(shared, sharedEnd);
           for (const wake of calls.waiting) wake();
           options.onSettled?.();
         }

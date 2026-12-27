@@ -6,7 +6,7 @@ import path from "node:path";
 import { assertSafeGlobalStateFile, readSafeGlobalStateFile } from "../factory/concurrency.ts";
 import { RunError } from "../factory/problems.ts";
 import type { SddConfig } from "../types.ts";
-import { readSettledEffectUsd } from "./readonly-store.ts";
+import { readSettledEffectState } from "./readonly-store.ts";
 import { globalStopReason } from "./stop-clock.ts";
 import { getProcessStartTime, isProcessAliveWithIdentity } from "./store.ts";
 
@@ -204,11 +204,19 @@ interface Owner {
 type SpendRow = Owner & { global_effect_id: string; local_effect_id: string; local_db_path: string | null; reserved_usd: number };
 type DeliveryRow = Owner & { delivery_key: string; project_id: string; goal_id: string; received_at_ms: number };
 
-/** What dead programs left behind. Found out before the transaction, because `ps` can take seconds, and applied in it. */
+/** What dead programs or settled local effects left behind. Revalidated inside `BEGIN IMMEDIATE` before applying. */
 interface Leftovers {
+  /** Exact pending run IDs inspected on this host (for snapshot revalidation inside the transaction). */
+  seenRunIds: string[];
+  /** Exact pending spend IDs inspected on this host (for snapshot revalidation inside the transaction). */
+  seenSpendIds: string[];
   runs: Array<Owner & { reservation_id: string }>;
-  /** With the most that is known about what each call cost. */
-  spend: Array<{ global_effect_id: string; usd: number }>;
+  /** Dead-owner rows to mark abandoned with exact reconciled cost. */
+  abandonedSpend: Array<{ global_effect_id: string; usd: number }>;
+  /** Live-owner pending rows whose local goal DB already settled (counted at max(reserved_usd, settledUsd) without mutating reserved_usd). */
+  liveSettledSpend: Map<string, number>;
+  /** Dead-owner pending rows whose local goal DB exists on disk but is unreadable (fail closed on spend admission!). */
+  unreconciledDeadSpend: Array<{ global_effect_id: string; dbPath: string; error: string }>;
   deliveries: DeliveryRow[];
 }
 
@@ -220,9 +228,18 @@ export interface LedgerOptions {
 let ownStartTime: string | null | undefined;
 const thisProcess = (): Owner => ({ pid: process.pid, host: os.hostname(), process_start_time: (ownStartTime ??= getProcessStartTime(process.pid)) });
 
-/** The most that a call can have cost whose program is gone: never less than was set aside, and more when the goal knows of more. */
-const worstCostOf = (row: Pick<SpendRow, "local_db_path" | "local_effect_id" | "reserved_usd">): number =>
-  Math.max(row.reserved_usd, (row.local_db_path ? readSettledEffectUsd(row.local_db_path, row.local_effect_id) : null) ?? 0);
+/** Reconciles one pending spend row against its local goal DB, failing closed if a dead process's local DB is unreadable. */
+function inspectLocalSpend(row: Pick<SpendRow, "local_db_path" | "local_effect_id" | "reserved_usd">): { ok: true; usd: number; locallySettled: boolean } | { ok: false; error: string } {
+  if (!row.local_db_path) return { ok: true, usd: row.reserved_usd, locallySettled: false };
+  const lookup = readSettledEffectState(row.local_db_path, row.local_effect_id);
+  if (lookup.state === "unreadable") return { ok: false, error: lookup.error };
+  if (lookup.state === "found" && lookup.status !== null && lookup.status !== "pending") {
+    return { ok: true, usd: Math.max(row.reserved_usd, lookup.settledUsd ?? 0), locallySettled: true };
+  }
+  return { ok: true, usd: Math.max(row.reserved_usd, lookup.state === "found" ? (lookup.settledUsd ?? 0) : 0), locallySettled: false };
+}
+
+const sameIdSet = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((id, i) => id === b[i]);
 
 /**
  * Opens the database, and makes its tables when they are not there. Several programs can begin at the same moment, and
@@ -284,44 +301,80 @@ export class UnattendedLedger {
     this.db.close();
   }
 
-  /** One writer at a time, and the clock is read only once it is this one's turn. Both or neither: what dead programs left is settled, and `work` is done. */
-  protected admit<T>(work: (nowMs: number) => T): T {
-    const left = this.findLeftovers();
-    const settled = this.db.transaction(() => {
-      const nowMs = this.now();
-      this.settleLeftovers(left, nowMs);
-      return work(nowMs);
-    });
-    try {
-      return settled.immediate();
-    } catch (err) {
-      if ((err as { code?: unknown } | null)?.code !== "SQLITE_BUSY") throw err;
-      throw new RunError("busy", `The limits of unattended goals are in use by other runs: ${messageOf(err)}`);
+  /** One writer at a time, revalidating the inspected pending snapshot inside `BEGIN IMMEDIATE` so stale liveness/local-spend reads cannot admit spend above the ceiling. */
+  protected admit<T>(work: (nowMs: number, leftovers: Leftovers) => T): T {
+    const host = os.hostname();
+    const RETRY = Symbol("snapshot_changed");
+    for (let tries = 0; tries < 6; tries++) {
+      const left = this.findLeftovers();
+      const settled = this.db.transaction((): T | typeof RETRY => {
+        const nowMs = this.now();
+        const curRuns = (this.db.query("SELECT reservation_id FROM unattended_runs WHERE status = 'active' AND host = ? ORDER BY reservation_id").all(host) as Array<{ reservation_id: string }>).map((r) => r.reservation_id);
+        const curSpend = (this.db.query("SELECT global_effect_id FROM unattended_spend WHERE status = 'pending' AND host = ? ORDER BY global_effect_id").all(host) as Array<{ global_effect_id: string }>).map((r) => r.global_effect_id);
+        if (!sameIdSet(curRuns, left.seenRunIds) || !sameIdSet(curSpend, left.seenSpendIds)) return RETRY;
+        this.settleLeftovers(left, nowMs);
+        return work(nowMs, left);
+      });
+      try {
+        const out = settled.immediate();
+        if (out !== RETRY) return out;
+      } catch (err) {
+        if ((err as { code?: unknown } | null)?.code !== "SQLITE_BUSY") throw err;
+        throw new RunError("busy", `The limits of unattended goals are in use by other runs: ${messageOf(err)}`);
+      }
     }
+    throw new RunError("busy", "The limits of unattended goals kept changing while reconciling active reservations. Try again.");
   }
 
   private findLeftovers(): Leftovers {
     const host = os.hostname(); // Nothing can be found out about a program on another computer
-    const answers = new Map<string, boolean>();
-    const isGone = ({ pid, process_start_time: startTime }: Owner): boolean => {
-      const own = thisProcess();
+    const own = thisProcess();
+    // Check liveness FRESH per scan (never carry a stale `alive=true` from runs into spend!)
+    const isGoneFresh = ({ pid, process_start_time: startTime }: Owner): boolean => {
       if (pid === own.pid && startTime === own.process_start_time) return false;
-      const key = `${pid} ${startTime}`;
-      const alive = answers.get(key) ?? this.isAlive(pid, startTime);
-      answers.set(key, alive);
-      return !alive;
+      return !this.isAlive(pid, startTime);
     };
-    const runs = (this.db.query("SELECT reservation_id, pid, host, process_start_time FROM unattended_runs WHERE status = 'active' AND host = ?").all(host) as Leftovers["runs"]).filter(isGone);
-    const spend = (this.db.query("SELECT * FROM unattended_spend WHERE status = 'pending' AND host = ?").all(host) as SpendRow[]).filter(isGone);
-    // One from another computer cannot be asked about, so it only holds for as long as anything here does
-    const deliveries = (this.db.query("SELECT * FROM wakeup_deliveries WHERE status = 'pending'").all() as DeliveryRow[]).filter((row) => (row.host === host ? isGone(row) : row.received_at_ms <= this.now() - WINDOW_MS));
-    return { runs, spend: spend.map((row) => ({ global_effect_id: row.global_effect_id, usd: worstCostOf(row) })), deliveries };
+    const activeRuns = this.db.query("SELECT reservation_id, pid, host, process_start_time FROM unattended_runs WHERE status = 'active' AND host = ? ORDER BY reservation_id").all(host) as Leftovers["runs"];
+    const runs = activeRuns.filter(isGoneFresh);
+
+    const pendingSpend = this.db.query("SELECT * FROM unattended_spend WHERE status = 'pending' AND host = ? ORDER BY global_effect_id").all(host) as SpendRow[];
+    const abandonedSpend: Leftovers["abandonedSpend"] = [];
+    const liveSettledSpend = new Map<string, number>();
+    const unreconciledDeadSpend: Leftovers["unreconciledDeadSpend"] = [];
+    for (const row of pendingSpend) {
+      // Inspect local settlement for EVERY pending spend row (live OR dead) so a higher local settlement is reflected before granting new spend!
+      const local = inspectLocalSpend(row);
+      const gone = isGoneFresh(row);
+      if (gone) {
+        if (!local.ok) {
+          // Never permanently settle an unreadable dead effect at an underestimated reserved_usd
+          unreconciledDeadSpend.push({ global_effect_id: row.global_effect_id, dbPath: row.local_db_path ?? "", error: local.error });
+        } else {
+          abandonedSpend.push({ global_effect_id: row.global_effect_id, usd: local.usd });
+        }
+      } else if (local.ok && local.locallySettled) {
+        liveSettledSpend.set(row.global_effect_id, local.usd);
+      }
+    }
+
+    const deliveries = (this.db.query("SELECT * FROM wakeup_deliveries WHERE status = 'pending'").all() as DeliveryRow[]).filter((row) =>
+      row.host === host ? isGoneFresh(row) : row.received_at_ms <= this.now() - WINDOW_MS,
+    );
+    return {
+      seenRunIds: activeRuns.map((r) => r.reservation_id),
+      seenSpendIds: pendingSpend.map((r) => r.global_effect_id),
+      runs,
+      abandonedSpend,
+      liveSettledSpend,
+      unreconciledDeadSpend,
+      deliveries,
+    };
   }
 
-  private settleLeftovers({ runs, spend, deliveries }: Leftovers, nowMs: number): void {
+  private settleLeftovers({ runs, abandonedSpend, deliveries }: Leftovers, nowMs: number): void {
     // An abandoned run still counts in its window: it was begun
     for (const { reservation_id: id } of runs) this.db.query("UPDATE unattended_runs SET status = 'abandoned', ended_at_ms = ? WHERE reservation_id = ? AND status = 'active'").run(nowMs, id);
-    for (const { global_effect_id: id, usd } of spend) this.db.query("UPDATE unattended_spend SET status = 'abandoned', settled_usd = ? WHERE global_effect_id = ? AND status = 'pending'").run(usd, id);
+    for (const { global_effect_id: id, usd } of abandonedSpend) this.db.query("UPDATE unattended_spend SET status = 'abandoned', settled_usd = MAX(settled_usd, ?) WHERE global_effect_id = ? AND status = 'pending'").run(usd, id);
     for (const row of deliveries) {
       this.db
         .query("DELETE FROM wakeup_deliveries WHERE delivery_key = ? AND project_id = ? AND goal_id = ? AND status = 'pending' AND pid = ? AND host = ? AND process_start_time IS ?")
@@ -393,7 +446,10 @@ export class UnattendedGuard extends UnattendedLedger {
   private finalizeRun(reservationId: string, status: RunEnd, runId: string | null): void {
     // No call of a run outlives it. One that nobody could settle is charged like that of a dead program
     const open = this.db.query("SELECT * FROM unattended_spend WHERE reservation_id = ? AND status = 'pending'").all(reservationId) as SpendRow[];
-    for (const row of open) this.settleSpend(row.global_effect_id, "abandoned", worstCostOf(row));
+    for (const row of open) {
+      const local = inspectLocalSpend(row);
+      if (local.ok) this.settleSpend(row.global_effect_id, "abandoned", local.usd);
+    }
     this.db
       .query("UPDATE unattended_runs SET status = ?, ended_at_ms = ?, run_id = COALESCE(?, run_id) WHERE reservation_id = ? AND status = 'active'")
       .run(status, this.now(), runId, reservationId);
@@ -406,12 +462,25 @@ export class UnattendedGuard extends UnattendedLedger {
   reserveSpend(request: SpendRequest): SpendAdmission {
     const { reservationId, projectId, goalId, runId, localEffectId, localDbPath, minUsd, wantUsd } = request;
     const limitUsd = this.policy.maxCost24hUsd;
-    return this.admit((nowMs): SpendAdmission => {
+    return this.admit((nowMs, leftovers): SpendAdmission => {
       const stopped = globalStopReason();
       if (stopped) return { kind: "stop", reason: stopped };
-      const rows = this.db
-        .query("SELECT recorded_at_ms, status, host, CASE WHEN status = 'pending' THEN reserved_usd ELSE settled_usd END AS usd FROM unattended_spend WHERE recorded_at_ms > ? ORDER BY recorded_at_ms ASC")
-        .all(nowMs - WINDOW_MS) as Array<{ recorded_at_ms: number; status: string; host: string; usd: number }>;
+      if (leftovers.unreconciledDeadSpend.length > 0) {
+        const first = leftovers.unreconciledDeadSpend[0];
+        throw new RunError("environment", `Cannot reconcile dead process spend from '${first.dbPath}' (${first.error}), so new unattended spend is refused.`);
+      }
+      const rows = (
+        this.db
+          .query("SELECT global_effect_id, recorded_at_ms, status, host, CASE WHEN status = 'pending' THEN reserved_usd ELSE settled_usd END AS usd FROM unattended_spend WHERE recorded_at_ms > ? ORDER BY recorded_at_ms ASC")
+          .all(nowMs - WINDOW_MS) as Array<{ global_effect_id: string; recorded_at_ms: number; status: string; host: string; usd: number }>
+      ).map((row) => {
+        const liveFloor = row.status === "pending" ? leftovers.liveSettledSpend.get(row.global_effect_id) : undefined;
+        return {
+          ...row,
+          usd: liveFloor !== undefined ? Math.max(row.usd, liveFloor) : row.usd,
+          refundableUsd: row.status === "pending" ? (liveFloor !== undefined ? Math.max(0, round(row.usd - liveFloor)) : row.usd) : 0,
+        };
+      });
       const usedUsd = round(rows.reduce((sum, row) => sum + row.usd, 0));
       const leftUsd = round(limitUsd - usedUsd);
       if (minUsd > 0 && limitUsd > 0 && leftUsd >= minUsd) {
@@ -426,7 +495,7 @@ export class UnattendedGuard extends UnattendedLedger {
           .run(globalEffectId, reservationId, projectId, goalId, runId, localEffectId, localDbPath, nowMs, capUsd, pid, host, startTime);
         return { kind: "granted", globalEffectId, capUsd };
       }
-      const heldUsd = rows.reduce((sum, row) => sum + (row.status === "pending" && row.host === os.hostname() ? row.usd : 0), 0);
+      const heldUsd = rows.reduce((sum, row) => sum + (row.host === os.hostname() ? row.refundableUsd : 0), 0);
       if (minUsd > 0 && limitUsd > 0 && round(leftUsd + heldUsd) >= minUsd) return { kind: "wait", usedUsd, limitUsd };
       let freeUsd = leftUsd;
       const enoughAfter = rows.find((row) => round((freeUsd += row.usd)) >= minUsd);
@@ -434,17 +503,27 @@ export class UnattendedGuard extends UnattendedLedger {
     });
   }
 
-  /** What a call cost. Said again, it can only become more: a program that was taken for dead may have been charged already. */
+  /** What a call cost. Retries transient SQLite lock contention durably; throws on persistent failure so callers fail closed instead of stalling. */
   settleSpend(globalEffectId: string, status: SpendEnd, settledUsd: number): void {
     const known = Number.isFinite(settledUsd) && settledUsd >= 0;
-    this.db
-      .query(`
-        UPDATE unattended_spend
-        SET settled_usd = CASE WHEN ?1 = 0 THEN MAX(settled_usd, reserved_usd) WHEN status = 'pending' THEN ?2 ELSE MAX(settled_usd, ?2) END,
-            status = CASE WHEN status = 'pending' THEN ?3 ELSE status END
-        WHERE global_effect_id = ?4
-      `)
-      .run(known ? 1 : 0, known ? settledUsd : 0, status, globalEffectId);
+    const stmt = this.db.query(`
+      UPDATE unattended_spend
+      SET settled_usd = CASE WHEN ?1 = 0 THEN MAX(settled_usd, reserved_usd) WHEN status = 'pending' THEN ?2 ELSE MAX(settled_usd, ?2) END,
+          status = CASE WHEN status = 'pending' THEN ?3 ELSE status END
+      WHERE global_effect_id = ?4
+    `);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        stmt.run(known ? 1 : 0, known ? settledUsd : 0, status, globalEffectId);
+        return;
+      } catch (err) {
+        const code = String((err as { code?: unknown } | null)?.code ?? "");
+        if (!/^SQLITE_(?:BUSY|LOCKED)/.test(code) || attempt >= 5) {
+          throw new RunError("environment", `Failed to settle unattended spend '${globalEffectId}': ${messageOf(err)}`);
+        }
+        Bun.sleepSync(15 * (attempt + 1));
+      }
+    }
   }
 
   /** For the meter of one run. */

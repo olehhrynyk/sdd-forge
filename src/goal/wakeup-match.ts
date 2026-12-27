@@ -10,6 +10,8 @@ export interface PullRequestRef {
   /** `<host>/<path>` in small letters, as `canonicalWebRepository` gives it. */
   repository: string;
   prId: string;
+  /** Optional event state; `"merged"` also allows resuming unfinished `post_merge_verifying` for that exact PR. */
+  state?: "merged" | "closed";
 }
 
 /** What has to be still true when a goal is woken. Otherwise nothing happens. */
@@ -30,25 +32,66 @@ export function canonicalWebRepository(address: unknown): string {
   return `${url.host}/${parts.join("/")}`.toLowerCase();
 }
 
+/** Canonical `<host>/<path>` extracted from a persisted PR/MR web URL (retaining non-default ports!). */
+export function canonicalPrUrlRepository(prUrl: string | null | undefined, provider: "github" | "gitlab"): string | null {
+  if (!prUrl || !URL.canParse(prUrl)) return null;
+  const url = new URL(prUrl);
+  if ((url.protocol !== "https:" && url.protocol !== "http:") || !url.hostname || url.username || url.password) return null;
+  const rawPath = url.pathname.replace(/^\/+|\/+$/g, "");
+  const suffix = provider === "github" ? /\/pull\/\d+$/i : /\/-\/merge_requests\/\d+$/i;
+  if (!suffix.test(rawPath)) return null;
+  const repoPath = rawPath.replace(suffix, "");
+  const parts = repoPath.split("/");
+  if (parts.length < 2 || parts.some((part) => !/^[\w.~+-]+$/.test(part) || part === "." || part === "..")) return null;
+  return `${url.host}/${parts.join("/")}`.toLowerCase();
+}
+
 /**
- * Whether the repository that is saved with a goal is the one of an event. A saved one without a host, or a folder, is none
- * that an event can name. One that was saved from an SSH remote does not know the port of the website.
+ * Whether the repository saved with a goal matches an event's canonical web authority (including non-default ports).
+ * When a persisted PR URL is supplied, its exact web authority (with port) MUST match `observed`; SSH-style portless
+ * `saved` names are allowed ONLY when verified against the persisted PR URL's exact web authority.
  */
-export function isSameRepository(saved: string | null | undefined, observed: string): boolean {
+export function isSameRepository(
+  saved: string | null | undefined,
+  observed: string,
+  prUrl?: string | null,
+  provider?: "github" | "gitlab",
+): boolean {
   if (!saved || saved.startsWith("/") || saved.includes("\\") || saved.split("/").length < 3) return false;
   const known = saved.toLowerCase();
-  return known === observed || (!/^[^/]*:\d+\//.test(known) && known === observed.replace(/^([^/]*):\d+\//, "$1/"));
+  if (prUrl != null && provider !== undefined) {
+    const fromUrl = canonicalPrUrlRepository(prUrl, provider);
+    if (!fromUrl || fromUrl !== observed) return false;
+    return known === fromUrl || (!/^[^/]*:\d+\//.test(known) && known === fromUrl.replace(/^([^/]*):\d+\//, "$1/"));
+  }
+  return known === observed;
 }
 
 const AWAITED: ReadonlySet<GoalGroupDeliveryPhase | undefined> = new Set(["pr_open", "retarget_pending"]);
 
-/** The place in a goal where this pull request is waited for. Null: nowhere, whatever it was before. */
+/** The place in a goal where this pull request is waited for (or its unfinished post-merge verification after a merge). Null: nowhere. */
 export function awaitedPullRequest(run: GoalRunRecord | null, groups: GoalGroupRecord[], pr: PullRequestRef): { groupId: string | null } | null {
-  if (!run || run.prProvider !== pr.provider || !isSameRepository(run.prRepo, pr.repository)) return null;
-  if (run.deliveryMode !== "mode_a_prs") return run.deliveryPhase === "pr_open" && run.prId === pr.prId ? { groupId: null } : null;
-  if (run.deliveryPhase !== "groups_active") return null;
-  const group = groups.find((g) => g.runId === run.runId && g.planRevision === run.planRevision && g.prId === pr.prId && AWAITED.has(g.deliveryPhase));
-  return group ? { groupId: group.groupId } : null;
+  if (!run || run.prProvider !== pr.provider) return null;
+  if (run.deliveryMode !== "mode_a_prs") {
+    if (run.prId !== pr.prId) return null;
+    if (!isSameRepository(run.prRepo, pr.repository, run.prUrl, pr.provider)) return null;
+    if (run.deliveryPhase === "pr_open") return { groupId: null };
+    if (pr.state === "merged" && run.deliveryPhase === "post_merge_verifying") return { groupId: null };
+    return null;
+  }
+  if (run.deliveryPhase === "groups_active") {
+    const group = groups.find(
+      (g) => g.runId === run.runId && g.planRevision === run.planRevision && g.prId === pr.prId && AWAITED.has(g.deliveryPhase) && isSameRepository(run.prRepo, pr.repository, g.prUrl, pr.provider),
+    );
+    return group ? { groupId: group.groupId } : null;
+  }
+  if (pr.state === "merged" && run.deliveryPhase === "post_merge_verifying") {
+    const group = groups.find(
+      (g) => g.runId === run.runId && g.planRevision === run.planRevision && g.prId === pr.prId && g.deliveryPhase === "merged" && isSameRepository(run.prRepo, pr.repository, g.prUrl, pr.provider),
+    );
+    return group ? { groupId: group.groupId } : null;
+  }
+  return null;
 }
 
 /** Why a wakeup is about something that is over. Null: the goal still waits for exactly that pull request. */

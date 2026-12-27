@@ -858,8 +858,14 @@ async function runWakeupCommand(subcommand: "wake" | "watch", rootDir: string, f
     },
     onEvent: (msg: string) => (on.json ? console.error(msg) : console.log(msg)),
   };
+  const captureAndScrubSecret = (envName: string): string => {
+    const secret = readWebhookSecret(envName);
+    // Remove webhook secret from process.env immediately so spawned worker/tool subprocesses can never inherit it
+    delete process.env[envName];
+    return secret;
+  };
   if (subcommand === "watch") {
-    const server = startGoalWatchServer({ ...shared, secret: readWebhookSecret(chosen.secretEnv!), host: chosen.watchHost, port: chosen.watchPort });
+    const server = startGoalWatchServer({ ...shared, secret: captureAndScrubSecret(chosen.secretEnv!), host: chosen.watchHost, port: chosen.watchPort });
     shared.onEvent(`Waiting for merged and closed pull requests at ${server.url} (this computer only). Ctrl+C ends it.`);
     await new Promise<void>((resolve, reject) => {
       let isStopping = false;
@@ -885,7 +891,7 @@ async function runWakeupCommand(subcommand: "wake" | "watch", rootDir: string, f
     deliveryId: text("delivery-id"),
     signature: text("signature"),
     token: typeof flags.token === "string" ? flags.token : undefined,
-    secret: chosen.secretEnv === undefined ? undefined : readWebhookSecret(chosen.secretEnv),
+    secret: chosen.secretEnv === undefined ? undefined : captureAndScrubSecret(chosen.secretEnv),
     dryRun: on["dry-run"],
   });
   if (on.json) console.log(JSON.stringify(result, null, 2));
@@ -939,7 +945,8 @@ async function main() {
     return;
   }
   // These start no program that needs `sdd`, and commands that only read leave nothing in the global state folder
-  const onlyReads = (command === "goal" && ["scorecard", "digest", "mine", "dossier", "status"].includes(subcommand ?? "")) || (command === "factory" && subcommand === "ui" && !flags.control);
+  const isWakeDryRun = command === "goal" && subcommand === "wake" && (flags["dry-run"] === true || flags["dry-run"] === "true");
+  const onlyReads = isWakeDryRun || (command === "goal" && ["scorecard", "digest", "mine", "dossier", "status"].includes(subcommand ?? "")) || (command === "factory" && subcommand === "ui" && !flags.control);
   if (!onlyReads) putSddOnPath();
   const rawCwd = process.cwd();
   const rootFlag = typeof flags.root === "string" ? flags.root : undefined;

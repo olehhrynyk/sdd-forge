@@ -98,10 +98,11 @@ const SAFE_WORKER_EXACT_ENV_KEYS = new Set([
 ]);
 
 const SAFE_WORKER_ENV_PREFIXES = ["SDD_", "CLAUDE_", "CODEX_", "ANTIGRAVITY_", "OPENHANDS_"];
+const BLOCKED_PREFIX_SECRET_RE = /(?:^|_)(?:WEBHOOK|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY)(?:_|$)/i;
 
 /**
  * Builds an allowlisted worker subprocess environment so unrelated host secrets
- * (`AWS_SECRET_ACCESS_KEY`, `DATABASE_URL`, `STRIPE_SECRET_KEY`, `GH_TOKEN`, etc.)
+ * (`AWS_SECRET_ACCESS_KEY`, `DATABASE_URL`, `STRIPE_SECRET_KEY`, `GH_TOKEN`, `SDD_WEBHOOK_SECRET`, etc.)
  * are never inherited automatically by spawned agent CLI workers.
  */
 export function buildWorkerSubprocessEnv(
@@ -116,7 +117,7 @@ export function buildWorkerSubprocessEnv(
     if (
       SAFE_WORKER_EXACT_ENV_KEYS.has(k) ||
       allowedExtra.has(k) ||
-      SAFE_WORKER_ENV_PREFIXES.some((p) => k.startsWith(p))
+      (SAFE_WORKER_ENV_PREFIXES.some((p) => k.startsWith(p)) && !BLOCKED_PREFIX_SECRET_RE.test(k))
     ) {
       out[k] = v;
     }

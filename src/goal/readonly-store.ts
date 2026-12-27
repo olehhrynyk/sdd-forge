@@ -241,18 +241,31 @@ export function readGoalStoreSnapshot(rootDir: string, projectId: string, goalId
 }
 
 /** What a call was charged, by the goal's own database at `dbPath`. Null: that does not say. Makes no file next to it either. */
-export function readSettledEffectUsd(dbPath: string, effectId: string): number | null {
+export type SettledEffectLookup =
+  | { state: "not_found" }
+  | { state: "found"; status: string | null; settledUsd: number | null }
+  | { state: "unreadable"; error: string };
+
+/** Reads one effect's status and settled USD without creating sidecars, distinguishing missing files from unreadable DBs. */
+export function readSettledEffectState(dbPath: string, effectId: string): SettledEffectLookup {
+  if (!fs.existsSync(dbPath)) return { state: "not_found" };
   let cleanup: (() => void) | undefined;
   try {
     const opened = openSnapshotDatabase(dbPath);
     cleanup = opened.cleanup;
-    const row = opened.db.query("SELECT settled_usd FROM effects WHERE effect_id = ?").get(effectId) as { settled_usd: number } | null;
-    return row && Number.isFinite(row.settled_usd) ? row.settled_usd : null;
-  } catch {
-    return null; // It is gone, or cannot be read
+    const row = opened.db.query("SELECT status, settled_usd FROM effects WHERE effect_id = ?").get(effectId) as { status: string; settled_usd: number } | null;
+    if (!row) return { state: "found", status: null, settledUsd: null };
+    return { state: "found", status: String(row.status), settledUsd: Number.isFinite(row.settled_usd) ? row.settled_usd : null };
+  } catch (err) {
+    return { state: "unreadable", error: messageOf(err) };
   } finally {
     cleanup?.();
   }
+}
+
+export function readSettledEffectUsd(dbPath: string, effectId: string): number | null {
+  const res = readSettledEffectState(dbPath, effectId);
+  return res.state === "found" ? res.settledUsd : null;
 }
 
 /** The goals that have a `.sdd/goals/<id>/goal.yaml`, sorted. What is behind a symlink is left out: it can lead out of the project. */

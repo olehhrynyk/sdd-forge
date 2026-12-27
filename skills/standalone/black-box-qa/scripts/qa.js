@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: eec2f8d0faa6b44b5d4631817cc9983a320aba0ed99a404e889d6529821d649b
-// body-sha256: ee1169a67d63d1ef69be0694079eadfbe866f5ef1d95ca41b98c0d7304618bfe
+// source-sha256: e4e1536cd1525b77484cbbc9091ab585a61286cbdf542d18970e64acb1369d19
+// body-sha256: 33b73bfd61ffefb07907aeb160612b50f7e12ff2070d977505b6d4fc530e32dc
 // bun-version: 1.3.14
 // @bun
 
@@ -2413,6 +2413,11 @@ async function runSemanticQaSurface(ctx) {
 
 // src/framework.ts
 import path7 from "path";
+
+// src/factory/problems.ts
+var NEEDS_A_CHANGE = new Set(["tests-failed", "check-failed", "review-blocked", "verify-failed", "repair-gave-up", "stalled", "no-change", "out-of-scope", "outcome-failed"]);
+
+// src/framework.ts
 var FRAMEWORK_ROOT = path7.resolve(import.meta.dir, "..");
 var CLI_ENTRY = path7.join(FRAMEWORK_ROOT, "src/cli.ts");
 

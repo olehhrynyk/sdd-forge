@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { assertSafeGlobalStateFile } from "./factory/concurrency.ts";
 import { runCommand } from "./run-command.ts";
 
 /**
@@ -134,17 +135,18 @@ export function putSddOnPath(): void {
   if (process.platform === "win32") return;
   try {
     const key = crypto.createHash("sha256").update(`${process.execPath}\0${CLI_ENTRY}`).digest("hex").slice(0, 12);
-    const stateDir = process.env.SDD_GLOBAL_STATE_DIR?.trim() || path.join(os.homedir(), ".sdd", "runtime");
-    const binDir = path.join(stateDir, "bin", key);
-    const shim = path.join(binDir, "sdd");
+    // Reject symlinked global state directories/ancestors before creating the shim
+    const shim = assertSafeGlobalStateFile(path.join("bin", key, "sdd"), "sdd shim");
+    const binDir = path.dirname(shim);
     if (!fs.existsSync(shim)) {
       fs.mkdirSync(binDir, { recursive: true });
+      assertSafeGlobalStateFile(path.join("bin", key, "sdd"), "sdd shim");
       const staged = `${shim}.${process.pid}`;
       fs.writeFileSync(staged, `#!/bin/sh\nexec '${process.execPath}' '${CLI_ENTRY}' "$@"\n`, { mode: 0o755 });
       fs.renameSync(staged, shim);
     }
     process.env.PATH = `${binDir}${path.delimiter}${process.env.PATH ?? ""}`;
   } catch {
-    // Read-only home directory: a globally installed `sdd` still works
+    // Read-only or symlinked global state directory: a globally installed `sdd` still works
   }
 }

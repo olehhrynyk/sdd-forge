@@ -1089,7 +1089,8 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
   const now = opts.now ?? (() => new Date());
   const rootDir = path.resolve(opts.rootDir);
   const project = loadProject(rootDir);
-  const governor = opts.governor ?? new ResourceGovernor({ onWaiting: opts.onEvent });
+  // Validate unattended policy & global-state confinement BEFORE initializing ResourceGovernor (which can touch global state)
+  const policy = resolveUnattendedPolicy(opts, project.config.factory?.budgets);
   const store = new GoalStore(rootDir, project.config.project.id, opts.goalId, now);
   // Acquire coordinator ownership lock BEFORE loading any YAML or mutating state (Slice 1)
   const lock = store.acquireOwnerLock();
@@ -1106,7 +1107,6 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
     // A goal that is being delivered never gets to plan changes, quarantine, budget or an engine
     if (existing?.deliveryPhase === "delivered") return asItIs();
 
-    const policy = resolveUnattendedPolicy(opts, project.config.factory?.budgets);
     unattended = policy && beginUnattended(policy, { store, projectId: project.config.project.id, goalId: opts.goalId, runId: existing?.runId ?? null, source: opts.expectedWakeup ? "wake" : "run", now });
     if (unattended?.refusal) {
       const { kind, reason } = unattended.refusal;
@@ -1118,6 +1118,7 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
       };
       return { ...refused, run, unattendedRefusal: unattended.refusal };
     }
+    const governor = opts.governor ?? new ResourceGovernor({ onWaiting: opts.onEvent });
     const clock = stopClock({ stateDir: store.stateDir, goalId: opts.goalId, stopAt: opts.stopAt, now, globalStopFile: policy ? globalStopFile() : undefined });
     if (clock.stopTime) opts.onEvent?.(`[GOAL] From ${clock.stopTime.toLocaleString()} on no group and no repair begins (--stop-at ${opts.stopAt}).`);
     if (policy) opts.onEvent?.(`[GOAL] Unattended: all such goals together may begin ${policy.maxRuns24h} run(s) and spend $${policy.maxCost24hUsd.toFixed(2)} in 24 hours.`);

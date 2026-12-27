@@ -125,7 +125,8 @@ export interface WakeupMatch {
 }
 
 /** Reads the goals' databases as they are. `unreadable`: goals that may wait for it too, but nobody can tell. */
-export function findWakeupMatches(rootDir: string, projectId: string, { provider, repository, prId }: PullRequestRef): { matches: WakeupMatch[]; unreadable: string[] } {
+export function findWakeupMatches(rootDir: string, projectId: string, pr: PullRequestRef): { matches: WakeupMatch[]; unreadable: string[] } {
+  const { provider, repository, prId, state } = pr;
   const matches: WakeupMatch[] = [];
   const unreadable: string[] = [];
   for (const { goalId, read } of readProjectGoals(rootDir, projectId)) {
@@ -134,8 +135,8 @@ export function findWakeupMatches(rootDir: string, projectId: string, { provider
       continue;
     }
     const { run, groups } = read;
-    const awaited = awaitedPullRequest(run, groups, { provider, repository, prId });
-    if (run && awaited) matches.push({ goalId, expected: { runId: run.runId, planRevision: run.planRevision, groupId: awaited.groupId, provider, repository, prId } });
+    const awaited = awaitedPullRequest(run, groups, pr);
+    if (run && awaited) matches.push({ goalId, expected: { runId: run.runId, planRevision: run.planRevision, groupId: awaited.groupId, provider, repository, prId, ...(state ? { state } : {}) } });
   }
   return { matches, unreadable };
 }
@@ -235,7 +236,8 @@ function acceptWakeup(opts: GoalWakeOptions): { result: GoalWakeResult; claims: 
   if (opts.dryRun) return { result: { ...result, goals: matches.map((match) => ({ ...goalOf(match), outcome: "would_wake" })) }, claims: [] };
 
   const claims: Claim[] = [];
-  const deliveryKey = `${provider}:${event.deliveryId}`;
+  // Key strictly on the authenticated raw payload digest (never the unsigned X-GitHub-Delivery header!)
+  const deliveryKey = `${provider}:sha256:${crypto.createHash("sha256").update(rawBody).digest("hex")}`;
   withLedger((ledger) => {
     try {
       for (const match of matches) {
@@ -262,7 +264,10 @@ function whyAgain({ run, groups = [], unattendedRefusal, staleWakeup }: GoalCoor
   // Something outside was missing, or the operator stopped it
   if (["ENVIRONMENT_FAILURE", "UNKNOWN_EFFECT", "PAUSED"].includes(run.status)) return run.problemDetail ?? run.status;
   if (event.state !== "merged" || !awaitedPullRequest(run, groups, event)) return null;
-  const isSeenOpen = expected.groupId === null ? run.status === "PR_OPEN" : !groups.find((g) => g.groupId === expected.groupId && g.planRevision === run.planRevision)?.deliveryProblemCode;
+  const isSeenOpen =
+    expected.groupId === null
+      ? run.deliveryPhase === "pr_open" && run.status === "PR_OPEN"
+      : run.deliveryPhase === "groups_active" && !groups.find((g) => g.groupId === expected.groupId && g.planRevision === run.planRevision)?.deliveryProblemCode;
   return isSeenOpen ? `The provider does not show yet that PR #${event.prId} is merged.` : null;
 }
 
