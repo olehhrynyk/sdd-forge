@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import { locateRepoStateDir } from "../factory/concurrency.ts";
+import { locateGlobalStateDir, locateRepoStateDir } from "../factory/concurrency.ts";
 import { redactSensitiveText, resolveTargetProducts, UI_CAPS } from "../factory/ui-model.ts";
 import { loadProject } from "../loader.ts";
 import type { ToolRunStatus } from "../run-evidence.ts";
 import { discoverGoalIdsReadonly, type GoalStoreRead, type GoalStoreSnapshot, readGoalStoreSnapshot, resolveGoalDbPathReadonly } from "./readonly-store.ts";
 import { buildEscalationDossier, currentGroups, currentProofs } from "./root-cause.ts";
+import { buildScorecardOf, type GoalScorecardSummary, presentFrameworkRoot, readProjectGoals, summarizeScorecard } from "./scorecard.ts";
 import { loadGoalSpecOnly, resolveGoalDir } from "./spec.ts";
 import { sanitizeSegment } from "./store.ts";
 import type { EscalationDossier, FailureLayer, OutcomeProofRecord, PreventableAt, RootCauseCategory } from "./types.ts";
@@ -221,6 +222,26 @@ function newestGoals({ rootDir, projectId }: GoalUiProject): Array<{ goalId: str
     .map((goal) => ({ ...goal, at: changedAt(goal.dbPath) }))
     .sort((a, b) => b.at - a.at)
     .slice(0, UI_CAPS.maxGoalsPerProduct);
+}
+
+const SCORECARD_DAYS = 30;
+const SCORECARD_FRESH_MS = 600_000;
+let lastScorecard: { stamp: string; summary: GoalScorecardSummary } | undefined;
+
+/** The scorecard of all these projects together, in numbers. Made again when a database or the default models changed, and every ten minutes, because its window moves. */
+export function collectGoalScorecardReadonly(workspaceRoot: string, projects: GoalUiProject[], nowMs: number): GoalScorecardSummary {
+  const databases = projects.flatMap(({ rootDir, projectId }) => {
+    const goalIds = discoverGoalIdsReadonly(rootDir);
+    if (goalIds.length === 0) return [];
+    const folder = path.resolve(resolveGoalDbPathReadonly(rootDir, projectId, goalIds[0]), "../..");
+    return goalIds.map((goalId) => path.join(folder, sanitizeSegment(goalId), "state.sqlite"));
+  });
+  const files = [...databases.flatMap((dbPath) => [dbPath, `${dbPath}-wal`]), ...["latest-models.json", "model-ablation-baseline.json"].map((name) => path.join(locateGlobalStateDir(), name))];
+  const stamp = [path.resolve(workspaceRoot), Math.floor(nowMs / SCORECARD_FRESH_MS), ...files.map((file) => `${file}=${stampOf(file)}`)].join("|");
+  if (lastScorecard?.stamp === stamp) return lastScorecard.summary;
+  const summary = summarizeScorecard(buildScorecardOf(projects.flatMap((p) => readProjectGoals(p.rootDir, p.projectId)), { days: SCORECARD_DAYS, now: new Date(nowMs), frameworkRoot: presentFrameworkRoot(path.resolve(workspaceRoot)) }));
+  lastScorecard = { stamp, summary };
+  return summary;
 }
 
 /** The databases and receipts below these state folders by size and time, so that a change is noticed without reading them. */

@@ -111,6 +111,25 @@
       ]);
     }
 
+    /** Of all projects, also when one is selected: a goal belongs to one, but the models and the skills are the same for all. */
+    function scorecardStrip(s) {
+      return el("div", { className: "card" }, [
+        el("h2", { text: "Scorecard" }),
+        el("div", { className: "muted spend-note", text: "All goals of this workspace in the last " + (Number(s.days) || 0) + " days. More: sdd goal scorecard" }),
+        el("div", { className: "detail-grid" }, [
+          fact("Cost per delivered outcome", s.costPerDeliveredOutcomeUsd === null ? "–" : usd(s.costPerDeliveredOutcomeUsd)),
+          fact("Delivered runs / outcomes", (Number(s.deliveredRuns) || 0) + " / " + (Number(s.deliveredOutcomes) || 0)),
+          fact("Abandoned calls and repairs", usd(s.abandonedOrRetrySpendUsd)),
+          fact("Corrections per delivered run", s.humanInterventionsPerDeliveredRun === null ? "–" : (Number(s.humanInterventionsPerDeliveredRun) || 0).toFixed(2)),
+          fact("Clean deliveries in a row", (Number(s.cleanStreak) || 0) + (s.cleanStreak > 0 ? " (at most " + (Number(s.upperFailureBound95) * 100).toFixed(1) + "% fail, 95% sure)" : "")),
+          fact("Checkers without a finding", Number(s.lowRoiRolesCount) || 0),
+          fact("Skills to try without", Number(s.ablationSuggestionsCount) || 0),
+        ]),
+        s.legacyHistoryUnavailable ? el("div", { className: "muted", text: "Some goals were run before deliveries were written down. What they delivered is not counted." }) : null,
+      ]);
+    }
+
+    if (snap.goalScorecard && goals.length > 0) panel.appendChild(scorecardStrip(snap.goalScorecard));
     if (goals.length === 0) panel.appendChild(el("div", { className: "card" }, [el("h2", { text: "Goals" }), empty("No goal yet. “sdd goal init” makes one.")]));
     for (const goal of goals) panel.appendChild(goalCard(goal));
 

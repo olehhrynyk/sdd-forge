@@ -18,7 +18,7 @@ interface CommandFlags {
  * Switches of `sdd goal`. Some lift a protection, so their value is read exactly: `--allow-pin-update=false` is off, and
  * anything but true or false is an error instead of on.
  */
-const GOAL_SWITCHES = ["json", "allow-same-vendor-review", "no-proof-cache", "architect", "ack-baseline-pass", "allow-pin-update", "auto-resolve-conflicts"] as const;
+const GOAL_SWITCHES = ["json", "allow-same-vendor-review", "no-proof-cache", "architect", "ack-baseline-pass", "allow-pin-update", "auto-resolve-conflicts", "queue-ablations", "ablate-all", "write-inbox"] as const;
 export type GoalSwitch = (typeof GOAL_SWITCHES)[number];
 /** On when it is left out, so its value is read exactly in every command that has it. */
 const TIE_BREAKER = "review-tie-breaker";
@@ -66,6 +66,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
       "verifier-driver", "model", "effort", "preset", "max-cost", "max-cost-usd", "max-base-refreshes", "max-parallel",
       "gate", "actor", "note", "command", "pin", "reporter-kind", "reporter-out", "test-ids",
       "delivery", "provider", "remote", "group", "allow-manifests", "allow-lockfile-hash", "observer-mode", "record-evidence", "stop-at",
+      "days",
     ],
     toggle: [...GOAL_SWITCHES, TIE_BREAKER],
   },
@@ -77,7 +78,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
 
 /** Every flag read by `src/cli.ts` (kept complete by tests/cli-flags.test.ts). */
 export const ALL_FLAGS = new Set<string>([
-  "ablate", "ack-baseline-pass", "actor", "all", "all-pending", "all-skills", "allow-actions", "allow-guardrail-edit",
+  "ablate", "ablate-all", "ack-baseline-pass", "actor", "all", "all-pending", "all-skills", "allow-actions", "allow-guardrail-edit",
   "allow-lockfile-hash", "allow-manifests", "allow-pin-update", "allow-same-vendor-review", "allow-unknown",
   "answerer-driver", "answers-json", "apply", "approve", "architect", "auto-approve", "auto-resolve-conflicts", "autonomous", "base", "cache-dir",
   "catalog", "check", "command", "context-graph", "continue", "contract", "control", "critique", "dag", "dag-out", "days", "db", "delivery", "domain", "done",
@@ -86,13 +87,13 @@ export const ALL_FLAGS = new Set<string>([
   "init-template", "initiative", "initiatives", "install-hook", "json", "judge-driver", "live", "max-base-refreshes", "max-concurrent",
   "max-cost", "max-cost-usd", "max-parallel", "max-proposals", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
   "name", "no-audit", "no-cache", "no-proof-cache", "no-run", "no-sessions", "note", "observer-mode", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pin", "pinned",
-  "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "quiet", "reason", "record-evidence", "refresh",
+  "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "queue-ablations", "quiet", "reason", "record-evidence", "refresh",
   "remote", "replace-existing", "reporter-kind", "reporter-out", "requirements", "review-phases", TIE_BREAKER, "reviewer-driver", "root", "rung", "runtimes", "sandbox",
   "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "self-improve", "silence-timeout", "sizes",
   "skeptic-driver", "skill-scout", "skip-disk", "skip-gatekeepers", "source", "sources", "spec-engine",
   "spec-engines", "stage", "staged", "status", "stdin", "stop-at", "strict", "tags", "target", "task", "test-ids", "text", "timeout",
   "title", "ts", "type", "undo-tier", "update-baseline", "upgrade", "url", "use", "vcs", "vcs-transport",
-  "verifier-driver", "web", "yes",
+  "verifier-driver", "web", "write-inbox", "yes",
 ]);
 
 /** These never take a value, so the word after them is an argument: `sdd fix --no-run "Wrong total"`. */
@@ -123,6 +124,7 @@ function closestFlag(flag: string, candidates: string[]): string | undefined {
 
 /** `local` is the short name of `local_handoff`, which plan.yaml uses. */
 const DELIVERY_MODES: Record<string, GoalDeliveryMode> = { local: "local_handoff", local_handoff: "local_handoff", mode_b_pr: "mode_b_pr", mode_a_prs: "mode_a_prs" };
+const MAX_DAYS = 3_650;
 const PROVIDERS = ["github", "gitlab"] as const;
 
 export interface GoalFlagValues {
@@ -137,6 +139,8 @@ export interface GoalFlagValues {
   recordEvidence?: RecordEvidenceMode;
   /** HH:MM, by the clock of this computer. */
   stopAt?: string;
+  /** How far `scorecard`, `digest` and `mine` look back. */
+  days?: number;
   /** SHA-256 by the path of the lockfile. */
   allowLockfileHashes?: Record<string, string>;
 }
@@ -183,6 +187,7 @@ function parseGoalFlags(flags: Record<string, string | boolean>): { values: Goal
       observerMode: read("observer-mode", [...VALID_OBSERVER_MODES].join(" | "), (raw) => [...VALID_OBSERVER_MODES].find((mode) => mode === raw)),
       recordEvidence: read("record-evidence", RECORD_EVIDENCE_MODES.join(" | "), (raw) => RECORD_EVIDENCE_MODES.find((mode) => mode === raw)),
       stopAt: read("stop-at", "a time of the day as HH:MM, for example 07:00", (raw) => (isStopAt(raw) ? raw : undefined)),
+      days: read("days", `a whole number from 1 to ${MAX_DAYS}`, (raw) => (/^[1-9]\d{0,3}$/.test(raw) && Number(raw) <= MAX_DAYS ? Number(raw) : undefined)),
       allowLockfileHashes,
     },
     problems,

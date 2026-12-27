@@ -779,6 +779,14 @@ export interface FindingAttribution {
   rootCauseCategory?: RootCauseCategory | null;
 }
 
+/** `deliveryProblemCode` of a group in Mode A. The first three hold until its outcomes pass, the others are looked at again in every round. */
+export const GROUP_DELIVERY_PROBLEMS = [
+  "OUTCOME_REPAIR", "OUTCOME_FAILED", "OUTCOME_INCONCLUSIVE", "PR_CLOSED", "PR_MISSING", "PR_AMBIGUOUS", "PR_HEAD_DIVERGED", "PR_TARGET_MISMATCH",
+  "MERGED_INTO_WRONG_TARGET", "MERGE_NOT_ON_BASE", "PARENT_REOPENED", "RETARGET_UNCONFIRMED", "BASE_REFRESH_LIMIT", "MERGE_CONFLICT", "DELTA_VIOLATION",
+  "BRANCH_MOVED", "DELIVERY_ERROR",
+] as const;
+export type GroupDeliveryProblem = (typeof GROUP_DELIVERY_PROBLEMS)[number];
+
 export const GOAL_FRICTION_EVENT_KINDS = [
   "gate_plan_rejection", "pin_override", "plan_edit", "goal_reopen", "oversize_hit", "outcome_failure", "post_merge_failure",
 ] as const;

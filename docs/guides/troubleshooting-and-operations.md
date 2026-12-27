@@ -121,6 +121,8 @@ SDD Forge never sends anything. When you want to tell somebody how it works for 
 
 The **Goals tab** of `sdd factory ui` shows where every goal is and, when one has stopped, why and what to do next. Below are the latest runs of tests and tools, also those that were killed or ran out of time, with the path of the log. The logs are in `<git dir>/sdd-state/tool-logs/`.
 
+For all goals together: `sdd goal digest` says what waits for you, `sdd goal scorecard` what a delivered outcome costs and which checks and skills do not earn their keep, and `sdd goal mine` what people had to correct more than once. They only read and ask no agent.
+
 The **Problems tab** of `sdd factory ui` shows the same for the last 30 days, with a button to copy the summary. It also has what is only for you: "Show records" opens the short text of each problem and the run it belongs to.
 
 These records stay on the computer they were made on, in `.sdd/audit/incidents.jsonl`. Git ignores that file, and a page exported with `--export` leaves the texts out.

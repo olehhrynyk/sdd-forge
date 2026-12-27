@@ -87,12 +87,17 @@ export function resolveRepoStateDir(rootDir: string): string {
 }
 
 /**
- * Resolves the global cross-repo runtime state directory for shared LLM driver slot pools
- * and provider cooldown markers (`SDD_GLOBAL_STATE_DIR` or `~/.sdd/runtime`).
+ * The global cross-repo runtime state directory for shared LLM driver slot pools and provider cooldown markers
+ * (`SDD_GLOBAL_STATE_DIR` or `~/.sdd/runtime`). Only says where it is or would be, and makes nothing.
  */
-export function resolveGlobalStateDir(): string {
+export function locateGlobalStateDir(): string {
   const envOverride = process.env.SDD_GLOBAL_STATE_DIR?.trim();
-  const dir = envOverride ? path.resolve(envOverride) : path.join(os.homedir(), ".sdd", "runtime");
+  return envOverride ? path.resolve(envOverride) : path.join(os.homedir(), ".sdd", "runtime");
+}
+
+/** The same directory, which is there afterwards. */
+export function resolveGlobalStateDir(): string {
+  const dir = locateGlobalStateDir();
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }

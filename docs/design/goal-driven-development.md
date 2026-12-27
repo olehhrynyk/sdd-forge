@@ -1,6 +1,6 @@
 # Goal & Outcome-Driven Development — Implementation RFC (v4.1)
 
-> **Status:** Step 0 prerequisite fixes, **Phase 1**, and **Phase 2A** implemented & verified (`PRAGMA user_version = 4` SQLite store, draft-only Architect + serial DAG, `direct-fix` engine, frozen-candidate Mode B PR delivery + merge-only base-refresh, pure `baseSha` Context-Graph, and SQLite cross-group settled findings). Slices 1 to 4 of **Phase 2B** are implemented as well (`PRAGMA user_version = 8`): intent restatement and truth map, independent groups that are built at the same time (`--max-parallel`, default 1), a pull request for each group (`--delivery mode_a_prs`), and the service harness, group observer, `sdd goal steer` and bounded `conflict_resolver`. Slice 5 of Phase 2B (artifact groups, specialist lenses) and slices 1 and 2 of **Phase 3** (`PRAGMA user_version = 9`: root causes, `sdd goal dossier`, recordings of failed browser checks, `--stop-at`) are implemented too. The rest of Phase 3 and Phase 4 remain planned below.
+> **Status:** Step 0 prerequisite fixes, **Phase 1**, and **Phase 2A** implemented & verified (`PRAGMA user_version = 4` SQLite store, draft-only Architect + serial DAG, `direct-fix` engine, frozen-candidate Mode B PR delivery + merge-only base-refresh, pure `baseSha` Context-Graph, and SQLite cross-group settled findings). Slices 1 to 4 of **Phase 2B** are implemented as well (`PRAGMA user_version = 8`): intent restatement and truth map, independent groups that are built at the same time (`--max-parallel`, default 1), a pull request for each group (`--delivery mode_a_prs`), and the service harness, group observer, `sdd goal steer` and bounded `conflict_resolver`. Slice 5 of Phase 2B (artifact groups, specialist lenses) and all four slices of **Phase 3** (`PRAGMA user_version = 9`: root causes and `sdd goal dossier`; recordings of failed browser checks and `--stop-at`; receipts of test runs and goals in `sdd factory ui`; `sdd goal scorecard`, `digest` and `mine`) are implemented too. Phase 4 remains planned below.
 
 ---
 
@@ -322,7 +322,7 @@ The checkpoint (`<git common dir>/sdd-test-checkpoint.json`) keeps a digest for 
     | Lenses | `specialist_lenses` attaches lenses of the project (built in, of a pack, or in `.sdd/config.yaml`) by id, next to those that `output_paths` and `file_hints` match. The builder gets their rules, the code reviewer gets the rules and the checklists. A checklist counts only when its real path is inside the project or, for products in the framework's repository, the framework. A plan with an unknown id is refused. |
     | Lenses of the observer | With `inject_hint` it can attach lenses too; ids that the project does not have are dropped. They are kept with the hint in `goal_observer_events` and hold for every later build and repair of the group under this plan, also after a crash. |
   - **Eval Fixture Hygiene (implemented):** `sdd evolve ab` warns when the task of a fixture tells the agent that it is being tested (`A/B test`, `benchmark`, `eval`, `score this`, `candidate skill`), in its events and as `fixtureLintWarnings` in the report. It is a warning only.
-- **Phase 3:**
+- **Phase 3 (implemented):**
   - **Root-Cause Fingerprinting & Escalation Dossier (implemented, Slice 1):** In `src/goal/root-cause.ts` and `src/goal/readonly-store.ts`; `tests/goal-phase3-slice1-root-cause.test.ts` keeps it.
 
     | Part | What holds |
@@ -363,8 +363,28 @@ The checkpoint (`<git common dir>/sdd-test-checkpoint.json`) keeps a digest for 
     | Live changes | The server also compares size and time of the goals' databases and of the receipts, so a change shows up over the same authenticated stream as everything else. |
     | `--export` | Leaves out problem texts, summaries, commands, logs, addresses of pull requests and the dossier. Notes and recordings are only counted, there and in the live tab. |
     | `sdd goal dossier` | Has the runs of the goal, first those that did not pass, with their logs. |
-  - **Scorecard & ROI / Ablation Audits (`scorecard.ts`):** **Cost Per Delivered Outcome**, low-ROI checker/role/skill spend audit (flagging checks burning tokens without catching defects), and model-upgrade ablation suggestions (auto-queueing `sdd evolve ab --ablate` on oldest/heaviest skills whenever `src/latest-models.ts` / `sdd models` bumps a default model).
-  - **Goal-State Friction Miner (`state.sqlite` → `sdd evolve`):** Mine recurring human corrections across goals (manual `plan.yaml` edits, `gate_plan` rejections/pin overrides, `sdd goal reopen`, `gate_group_oversize`, post-merge failures, failed `provisional_findings`) gated by a **2-occurrence threshold**, a **3-part acceptance filter** (*matters in 6 months + changes next run + maps to an existing guard/skill*), strict **untrusted-data prompt-injection isolation**, and a **silent `$0` no-op** when empty.
+  - **Scorecard, Shift Digest & Friction Miner (implemented, Slice 4):** In `src/goal/scorecard.ts` and `src/goal/friction-miner.ts`; `tests/goal-phase3-slice4-scorecard-miner.test.ts` keeps it. All three read the databases of all goals of the project like `sdd goal dossier`: no agent, no lock, no upgrade, no folder or file.
+
+    | Command | What it does |
+    |---|---|
+    | `sdd goal scorecard [--days <n>] [--queue-ablations] [--ablate-all] [--json]` | What was delivered and what it cost, what was spent for nothing, and which skills to try without. 30 days when left out, 3650 at most. |
+    | `sdd goal digest [--days <n>] [--json]` | What a person who comes back has to look at: first what is stuck, with the layer of its main cause and the next command; then open pull requests, those with a problem and with the most repairs first; then what was delivered. The first two are as of now, `--days` (default 1) is for the third. |
+    | `sdd goal mine [--days <n>] [--write-inbox] [--json]` | Friction that came back, as proposals for `sdd evolve`. Writes nothing without `--write-inbox`, and says nothing when there is none. |
+
+    | Part | What holds |
+    |---|---|
+    | Cost per delivered outcome | All that the delivered runs had cost, divided by their proven outcomes, from `goal_delivery_history`. Without an outcome it is `null`. A run that was handed over and delivered later has two rows, and the later one has all of its cost, so it counts once; `deliveryRecords` is the number of rows. |
+    | `legacyHistoryUnavailable` | A database is older than version 9, or a finished run has no row. What such goals delivered is not guessed. |
+    | Spend for nothing | `abandonedOrRetrySpendUsd`: abandoned calls and all calls of repairs. `humanInterventionsPerDeliveredRun`: notes, reopened deliveries, overridden pins, groups that were too large, and plans changed by hand. |
+    | Upper bound of failures | After `n` clean deliveries in a row, below `3/n` with 95 % confidence. The count begins again after a repair, after a failure behind the merge, and after a default model got a newer version. It begins again when the recorded calls of two runs used different versions, too. |
+    | Checkers that found nothing | Reviewing roles with at least 3 paid calls and $0.50, whose calls have no finding. A call that does not say what it found gets the benefit of the findings in its group. Builders and planners are not judged. |
+    | Skills and repeated work | `SKILL.md` files above 12,000 bytes or 2,000 words. Spikes, or repairs with the same root cause, in at least 2 goals: a `code-node` may do that for nothing. |
+    | After a model upgrade | `readCurrentDefaultModels()` compares what the last lookup found with `model-ablation-baseline.json` in the global state folder. No program is started. After an upgrade, the 5 oldest and heaviest skills are suggested as `sdd evolve ab <skill-path> --ablate`; with `--ablate-all` also without one. Only `--queue-ablations` puts them into `improvements/inbox/`, each once, and records the models. |
+    | What counts as friction | `goal_friction_events`; plans that were approved again; the problem codes of halted runs and blocked groups; findings that were never settled. The same trouble on the same commit or plan is one occurrence, however often the goal was resumed. Fewer than 2 are dropped. |
+    | Three questions | It matters in 6 months (not a login, a limit or a timeout), there is one definite thing to do about it, and the guard, checker or skill for it is a file of the framework. The table `RULES` answers the last two. A proposal needs all three. |
+    | No text of a project in a proposal | It is made of words from fixed lists, numbers and the paths in `RULES`. A signal with any other word is dropped. Summaries, notes, problem details, paths and ids of goals are never copied. The secret scanner looks at it as well. |
+    | The same proposal again | Is not written while one with the same words waits in the inbox, also when the counts have changed. |
+    | The Goals tab of `sdd factory ui` | Begins with the scorecard of the last 30 days, in numbers only. |
 - **Phase 4:**
   - **Containment & External Resolvers:** `contained` (Docker/Podman isolation) & `RemoteNodeTarget`, operator-approved extensible Environment Resolvers (DBs, social networks, APIs, cloud/K8s), and optional event-driven webhook/event wakeup calling `sdd goal resume <id>` on PR merge/close (`$0` idle polling).
   - **Optional Approval TTL:** Configurable `expires_at` TTL on `gate_open_pr` and `NO_UNDO` approvals in `state.sqlite` so stale unexecuted approvals expire fail-closed.

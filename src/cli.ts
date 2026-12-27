@@ -98,6 +98,8 @@ import {
 import { PLAN_GATE_ID } from "./goal/architect.ts";
 import { describeGroupDelivery, describeOversight, estimateGroups, formatDraftedPlan } from "./goal/plan-report.ts";
 import { buildEscalationDossier, renderEscalationDossier, summarizeEscalation } from "./goal/root-cause.ts";
+import { mineGoalFriction, renderFrictionMining } from "./goal/friction-miner.ts";
+import { buildGoalScorecard, buildShiftDigest, presentFrameworkRoot, queueAblations, renderGoalScorecard, renderShiftDigest } from "./goal/scorecard.ts";
 import { GoalStore } from "./goal/store.ts";
 import { initGoalScaffold, loadGoalSpecOnly, pinCheckerBlobs, saveVerificationPlan } from "./goal/spec.ts";
 import type { StructuredReporterKind } from "./goal/types.ts";
@@ -279,6 +281,9 @@ Usage:
   bun src/cli.ts goal steer <id> --note "<guidance>" [--group <groupId>] [--actor <name>] [--json]
   bun src/cli.ts goal status --id <id> [--json]
   bun src/cli.ts goal dossier <id> [--json]
+  bun src/cli.ts goal scorecard [--days <n>] [--queue-ablations] [--ablate-all] [--json]
+  bun src/cli.ts goal digest [--days <n>] [--json]
+  bun src/cli.ts goal mine [--days <n>] [--write-inbox] [--json]
   bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
   bun src/cli.ts status [--initiative <id>] [--dag [path]] [--root <dir>]
   bun src/cli.ts docs [--out <path>] [--initiative <id>] [--root <dir>]
@@ -868,9 +873,41 @@ async function main() {
 
   if (command === "goal") {
     const goalId = typeof flags.id === "string" ? flags.id.trim() : positionals[2]?.trim() ?? "";
-    if (!subcommand || !["init", "plan", "run", "resume", "status", "dossier", "approve", "reopen", "steer"].includes(subcommand)) {
-      console.error("Usage: sdd goal <init|plan|run|resume|status|dossier|approve|reopen|steer> --id <goal-id> [options]");
+    if (!subcommand || !["init", "plan", "run", "resume", "status", "dossier", "approve", "reopen", "steer", "scorecard", "digest", "mine"].includes(subcommand)) {
+      console.error("Usage: sdd goal <init|plan|run|resume|status|dossier|approve|reopen|steer> --id <goal-id> [options]\n       sdd goal <scorecard|digest|mine> [--days <n>] [--json]");
       process.exit(1);
+    }
+    // About all goals of the project. A switch that the command does not have is an error: it would look as if it had done something
+    const belongsTo: Record<string, string[]> = { days: ["scorecard", "digest", "mine"], "queue-ablations": ["scorecard"], "ablate-all": ["scorecard"], "write-inbox": ["mine"] };
+    for (const [flag, commands] of Object.entries(belongsTo)) {
+      if (Object.hasOwn(flags, flag) && !commands.includes(subcommand)) throw new Error(`--${flag} is not for 'sdd goal ${subcommand}', only for: ${commands.map((name) => `sdd goal ${name}`).join(", ")}.`);
+    }
+    if (subcommand === "scorecard" || subcommand === "digest" || subcommand === "mine") {
+      if (goalId) throw new Error(`'sdd goal ${subcommand}' is about all goals of the project, so it takes no goal id ('${goalId}').`);
+      const { days = subcommand === "digest" ? 1 : 30 } = readGoalFlags(flags);
+      const switches = readGoalSwitches(flags);
+      const scope = { rootDir, projectId: loadProject(rootDir).config.project.id, days };
+      if (subcommand === "digest") {
+        const digest = buildShiftDigest(scope);
+        console.log(switches.json ? JSON.stringify(digest, null, 2) : renderShiftDigest(digest));
+        return;
+      }
+      if (subcommand === "mine") {
+        const mined = mineGoalFriction({ ...scope, writeInbox: switches["write-inbox"] });
+        const text = switches.json ? JSON.stringify(mined, null, 2) : renderFrictionMining(mined, switches["write-inbox"]);
+        if (text) console.log(text);
+        return;
+      }
+      const frameworkRoot = presentFrameworkRoot(rootDir);
+      const scorecard = buildGoalScorecard({ ...scope, frameworkRoot, forceAblation: switches["ablate-all"] });
+      if (switches["queue-ablations"] && !frameworkRoot) throw new Error("--queue-ablations needs the framework's own repository around the project, because the inbox is there. Nothing was written.");
+      const queue = switches["queue-ablations"] && frameworkRoot ? queueAblations(frameworkRoot, scorecard.ablation) : null;
+      if (switches.json) console.log(JSON.stringify(queue ? { ...scorecard, queue } : scorecard, null, 2));
+      else {
+        console.log(renderGoalScorecard(scorecard));
+        if (queue) console.log(`\nInbox: ${queue.queued.length} new, ${queue.alreadyThere} there already. The default models of today are recorded.`);
+      }
+      return;
     }
     if (!goalId) {
       console.error(`Missing goal id: pass --id <goal-id> for 'sdd goal ${subcommand}'.`);

@@ -6,7 +6,8 @@ import { type EvolveOutcome, readEvolveOutcomes } from "../spend/paid-run.ts";
 import { type SpendSummary, summarizeSpend } from "../spend/summary.ts";
 import { discoverProjects, listInitiatives, loadProject } from "../loader.ts";
 import { commandHint } from "../framework.ts";
-import { collectWorkspaceGoalsReadonly, type GoalUiProject, type UiGoalSummary } from "../goal/ui-view.ts";
+import type { GoalScorecardSummary } from "../goal/scorecard.ts";
+import { collectGoalScorecardReadonly, collectWorkspaceGoalsReadonly, type GoalUiProject, type UiGoalSummary } from "../goal/ui-view.ts";
 import { isRunOfProject, parseTestRunnerSummary, readRecentToolRunsReadonly, repoRelativeDir, type ToolRunReceipt } from "../run-evidence.ts";
 import { SECRET_PATTERNS } from "../secret-scanner.ts";
 import type { LoadedProject } from "../types.ts";
@@ -377,6 +378,8 @@ export interface FactoryUiSnapshot {
   problems: UiProblems[];
   /** The one that changed last comes first, and so it is with the runs. */
   goals: UiGoalSummary[];
+  /** Of all goals of the projects shown, in numbers. */
+  goalScorecard: GoalScorecardSummary;
   toolRuns: UiToolRunReceipt[];
 }
 
@@ -944,6 +947,7 @@ export function buildFactoryUiSnapshot(
   };
 
   const goals = collectWorkspaceGoalsReadonly(absRoot, { projects: goalProjects, initiativeFilter });
+  const goalScorecard = collectGoalScorecardReadonly(absRoot, goalProjects, opts?.nowMs ?? Date.now());
   const toolRuns = readToolRuns(absRoot, goalProjects, Boolean(projectFilter));
 
   const qaAndEvidence = collectWorkspaceQaAndEvidence(absRoot, opts?.projectFilter);
@@ -996,6 +1000,7 @@ export function buildFactoryUiSnapshot(
     spend,
     problems,
     goals: opts?.forOthers ? goals.map(goalForOthers) : goals,
+    goalScorecard,
     toolRuns: opts?.forOthers ? toolRuns.map(toolRunForOthers) : toolRuns,
   };
 

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { atomicWriteFileSync, resolveGlobalStateDir } from "./factory/concurrency.ts";
+import { atomicWriteFileSync, locateGlobalStateDir } from "./factory/concurrency.ts";
 import { buildWorkerSubprocessEnv } from "./factory/watchdog.ts";
 import type { FactoryDriverId } from "./types.ts";
 
@@ -213,7 +213,7 @@ export async function newestModel(driverId: FactoryDriverId, model: string, effo
 }
 
 const CACHE_HOURS = 24;
-const cacheFile = () => path.join(resolveGlobalStateDir(), "latest-models.json");
+const cacheFile = () => path.join(locateGlobalStateDir(), "latest-models.json");
 type Cache = Record<string, { model: string; at: number }>;
 
 function readCache(): Cache {
@@ -235,4 +235,25 @@ export async function newestModelToday(driverId: FactoryDriverId, model: string,
     atomicWriteFileSync(cacheFile(), JSON.stringify({ ...readCache(), [key]: { model: found.model, at: Date.now() } }, null, 2));
   }
   return found;
+}
+
+/** Whether `a` is a later version than `b`. False for different families and for names that say no version. */
+export function isNewerModel(a: string, b: string): boolean {
+  const [one, other] = [parseModelId(a), parseModelId(b)];
+  return one !== null && other !== null && one.family === other.family && compareVersions(one.version, other.version) > 0;
+}
+
+/**
+ * The newest model of every family as far as this computer knows without asking anyone: what the last lookup found, or what
+ * this version of SDD Forge knows when that is newer. Starts no program and makes no file.
+ */
+export function readCurrentDefaultModels(): Record<string, string> {
+  const models = { ...NEWEST_KNOWN };
+  for (const entry of Object.values(readCache() ?? {})) {
+    const model: unknown = entry?.model;
+    if (typeof model !== "string" || !isKnownModel(model)) continue;
+    const family = parseModelId(model)?.family;
+    if (family && isNewerModel(model, models[family])) models[family] = model;
+  }
+  return models;
 }

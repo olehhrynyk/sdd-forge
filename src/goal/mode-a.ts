@@ -45,6 +45,7 @@ import type {
   GoalRunRecord,
   GoalSpec,
   GoalStatus,
+  GroupDeliveryProblem,
   ObservedGroupPr,
   OutcomeProofRecord,
   VerificationPlan,
@@ -110,15 +111,10 @@ export interface ModeAHost {
   resultOf: (run: GoalRunRecord, proofs: OutcomeProofRecord[], recovery: Pick<GoalCoordinatorResult, "abandonedPaidEffects" | "quarantinedPatchPath">) => GoalCoordinatorResult;
 }
 
-/** `deliveryProblemCode` of a group. The first three hold until its outcomes pass, the others are looked at again in every round. */
 const OUTCOME_REPAIR = "OUTCOME_REPAIR";
 const OUTCOME_FAILED = "OUTCOME_FAILED";
 const OUTCOME_INCONCLUSIVE = "OUTCOME_INCONCLUSIVE";
 const isAboutOutcomes = (code: string | null | undefined): boolean => code === OUTCOME_REPAIR || code === OUTCOME_FAILED || code === OUTCOME_INCONCLUSIVE;
-type DeliveryProblem =
-  | typeof OUTCOME_REPAIR | typeof OUTCOME_FAILED | typeof OUTCOME_INCONCLUSIVE | "PR_CLOSED" | "PR_MISSING" | "PR_AMBIGUOUS" | "PR_HEAD_DIVERGED" | "PR_TARGET_MISMATCH"
-  | "MERGED_INTO_WRONG_TARGET" | "MERGE_NOT_ON_BASE" | "PARENT_REOPENED" | "RETARGET_UNCONFIRMED" | "BASE_REFRESH_LIMIT" | "MERGE_CONFLICT" | "DELTA_VIOLATION"
-  | "BRANCH_MOVED" | "DELIVERY_ERROR";
 
 const short = (sha: string | null | undefined): string => (sha ?? "").slice(0, 8);
 const named = (ids: string[]): string => ids.map((id) => `'${id}'`).join(", ");
@@ -304,7 +300,7 @@ class ModeA {
     this.host.opts.onEvent?.(`[MODE-A] ${text}`);
   }
 
-  private block(g: GoalGroupRecord, code: DeliveryProblem, detail: string, how: { status?: GoalStatus; problemCode?: ProblemCode; phase?: GoalGroupDeliveryPhase } = {}): void {
+  private block(g: GoalGroupRecord, code: GroupDeliveryProblem, detail: string, how: { status?: GoalStatus; problemCode?: ProblemCode; phase?: GoalGroupDeliveryPhase } = {}): void {
     // A repair that has begun needs its text to go on, so nothing about the PR is written over it
     const problem = isAboutOutcomes(g.deliveryProblemCode) && !isAboutOutcomes(code) ? {} : { deliveryProblemCode: code, deliveryProblemDetail: detail };
     this.update(g, { ...problem, ...(how.phase ? { deliveryPhase: how.phase } : {}) });
@@ -984,7 +980,7 @@ class ModeA {
     if (!this.needsRefresh(g)) return true;
     const onto = this.baseSha();
     const absent = this.mergedPredecessors(g).filter((p) => !isIn(rootDir, p.mergedSha, onto));
-    const stay = (code: DeliveryProblem, detail: string): false => {
+    const stay = (code: GroupDeliveryProblem, detail: string): false => {
       this.block(g, code, detail, { phase });
       return false;
     };
@@ -1137,7 +1133,7 @@ class ModeA {
     for (let tries = 0; ; tries++) {
       const pr = this.outside(() => observeGroupPr(this.rootDir, { ...this.server(), prId }));
       if (!pr || pr.state !== "open") return this.observe(g, pr ?? undefined);
-      const stop = (code: DeliveryProblem, detail: string, how = {}): false => {
+      const stop = (code: GroupDeliveryProblem, detail: string, how = {}): false => {
         this.block(g, code, `PR #${prId} (${g.prUrl}) was being sent to '${newTargetBranch}', and ${detail}`, how);
         return false;
       };
