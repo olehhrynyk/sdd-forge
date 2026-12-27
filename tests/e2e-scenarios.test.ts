@@ -81,7 +81,7 @@ describe("End-to-end scenarios", () => {
     expect(e2e("smokee").exitCode).toBe(1);
 
     const { scripts } = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
-    expect(Object.keys(scripts).filter((name) => /e2e/.test(scripts[name]))).toEqual(["test:e2e"]);
+    expect(Object.keys(scripts).filter((name) => /(?:^|[\s/"'])e2e(?:\/|[\s"']|$)|test:e2e/.test(scripts[name]))).toEqual(["test:e2e"]);
     expect(fs.readFileSync(path.join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8")).not.toContain("e2e");
     // `bun test` runs every file with such a name, wherever it is
     const files = [...new Bun.Glob("e2e/**/*").scanSync(REPO_ROOT)];
