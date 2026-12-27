@@ -6,6 +6,8 @@ import { type EvolveOutcome, readEvolveOutcomes } from "../spend/paid-run.ts";
 import { type SpendSummary, summarizeSpend } from "../spend/summary.ts";
 import { discoverProjects, listInitiatives, loadProject } from "../loader.ts";
 import { commandHint } from "../framework.ts";
+import { collectWorkspaceGoalsReadonly, type GoalUiProject, type UiGoalSummary } from "../goal/ui-view.ts";
+import { isRunOfProject, parseTestRunnerSummary, readRecentToolRunsReadonly, repoRelativeDir, type ToolRunReceipt } from "../run-evidence.ts";
 import { SECRET_PATTERNS } from "../secret-scanner.ts";
 import type { LoadedProject } from "../types.ts";
 import { resolveGlobalStateDir } from "./concurrency.ts";
@@ -38,6 +40,8 @@ export const UI_CAPS = {
   maxIssues: 30,
   maxQuestions: 20,
   maxRecordsPerProblem: 5,
+  maxGoalsPerProduct: 20,
+  maxToolRuns: 40,
   maxSummaryChars: 400,
   maxLabelChars: 140,
 } as const;
@@ -303,6 +307,12 @@ export interface UiProblems {
   records?: Partial<Record<ProblemCode, { total: number; latest: Array<{ at: string; runId: string; initiativeId: string; stage?: string; text: string }> }>>;
 }
 
+/** A run of tests or checks, from `tool-runs.jsonl`. */
+export interface UiToolRunReceipt extends Omit<ToolRunReceipt, "pid"> {
+  /** "" when it ran in no project of this workspace, like the tests of the framework. */
+  projectId: string;
+}
+
 export interface FactoryUiSnapshot {
   schemaVersion: "1.0.0";
   mode: "readonly" | "control";
@@ -365,6 +375,9 @@ export interface FactoryUiSnapshot {
   };
   spend: UiSpend;
   problems: UiProblems[];
+  /** The one that changed last comes first, and so it is with the runs. */
+  goals: UiGoalSummary[];
+  toolRuns: UiToolRunReceipt[];
 }
 
 function readTimelineFile(
@@ -498,7 +511,41 @@ function readGlobalSlotLeases(): UiSlotSummary[] {
   return out.slice(0, 64);
 }
 
-function resolveTargetProducts(workspaceRoot: string): Array<{ rootDir: string; relPath: string }> {
+/** The runs of all state folders of the workspace, each once: products of one repository share a folder. */
+function readToolRuns(workspaceRoot: string, projects: GoalUiProject[], onlyTheirs: boolean): UiToolRunReceipt[] {
+  const found = new Map<string, UiToolRunReceipt>();
+  for (const { rootDir, projectId } of [...projects, ...(onlyTheirs ? [] : [{ rootDir: workspaceRoot, projectId: "" }])]) {
+    const runs = readRecentToolRunsReadonly(rootDir, { limit: UI_CAPS.maxToolRuns * 5 });
+    if (runs.length === 0) continue;
+    const folder = repoRelativeDir(rootDir);
+    let kept = 0;
+    for (const { pid: _pid, ...run } of runs) {
+      if (kept >= UI_CAPS.maxToolRuns) break;
+      if (found.get(run.receiptId)?.projectId || (projectId && !isRunOfProject(run.cwd, folder))) continue;
+      kept++;
+      found.set(run.receiptId, {
+        ...run, projectId: redactSensitiveText(projectId, 80), kind: redactSensitiveText(run.kind, 80), command: redactSensitiveText(run.command, 240), cwd: redactSensitiveText(run.cwd, 160), goalId: run.goalId && redactSensitiveText(run.goalId, 100),
+        summary: redactSensitiveText(run.summary, 300), logPath: run.logPath && redactSensitiveText(run.logPath, 500), outputTail: redactSensitiveText(run.outputTail),
+      });
+    }
+  }
+  return [...found.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, UI_CAPS.maxToolRuns);
+}
+
+/** What of a goal may be given away: how far it is, but no text about what went wrong, and no address or file. */
+const goalForOthers = ({ unreadableReason: _reason, ...goal }: UiGoalSummary): UiGoalSummary => ({
+  ...goal,
+  problemDetail: null,
+  groups: goal.groups.map((g) => ({ ...g, prUrl: null, deliveryProblemDetail: null })),
+  outcomes: goal.outcomes.map((o) => ({ ...o, summary: "" })),
+  dossier: null,
+});
+/** Of the command only the name of a known test runner, because its arguments can name files and people. */
+const toolRunForOthers = (run: UiToolRunReceipt): UiToolRunReceipt => ({
+  ...run, command: parseTestRunnerSummary(run.command, "").recognizedRunner ? "test runner" : "", cwd: "", summary: "", logPath: null, outputTail: "",
+});
+
+export function resolveTargetProducts(workspaceRoot: string): Array<{ rootDir: string; relPath: string }> {
   const discovered = discoverProjects(workspaceRoot);
   if (discovered.length > 0) {
     return discovered.slice(0, UI_CAPS.maxProducts).map((d) => ({
@@ -547,7 +594,8 @@ function readProblems(rootDir: string, project: LoadedProject, days: number, now
 /**
  * Pure, allowlisted, bounded, redacted read model for `factory ui` and `--export` (IMP-019).
  * Never exposes `.env*`, `process.env`, arbitrary paths, raw worker output, or unbounded markdown.
- * `forOthers`: for a file that may be given away. It leaves out what a person's own sessions cost and the texts of problems.
+ * `forOthers`: for a file that may be given away. It leaves out what a person's own sessions cost, and the texts of problems,
+ * goals and test runs.
  */
 export function buildFactoryUiSnapshot(
   workspaceRoot: string,
@@ -571,6 +619,7 @@ export function buildFactoryUiSnapshot(
   const boardGists: UiBoardGistSummary[] = [];
   const governance: UiGovernanceItem[] = [];
   const problems: UiProblems[] = [];
+  const goalProjects: GoalUiProject[] = [];
 
   for (const prod of products) {
     let loaded;
@@ -583,6 +632,8 @@ export function buildFactoryUiSnapshot(
     if (projectFilter && projectId.toLowerCase() !== projectFilter && prod.relPath.toLowerCase() !== projectFilter) {
       continue;
     }
+
+    goalProjects.push({ ...prod, projectId: loaded.config.project.id });
 
     const { records, ...found } = readProblems(prod.rootDir, loaded, USUAL_DAYS, opts?.nowMs ?? Date.now());
     problems.push({
@@ -892,6 +943,9 @@ export function buildFactoryUiSnapshot(
       .map((e) => ({ ...e, title: redactSensitiveText(e.title, UI_CAPS.maxLabelChars), result: redactSensitiveText(e.result, 200) })),
   };
 
+  const goals = collectWorkspaceGoalsReadonly(absRoot, { projects: goalProjects, initiativeFilter });
+  const toolRuns = readToolRuns(absRoot, goalProjects, Boolean(projectFilter));
+
   const qaAndEvidence = collectWorkspaceQaAndEvidence(absRoot, opts?.projectFilter);
   const supervisedRuns = listSupervisedRuns(absRoot);
   const uiMode: "readonly" | "control" = opts?.controlEnabled ? "control" : "readonly";
@@ -941,6 +995,8 @@ export function buildFactoryUiSnapshot(
     },
     spend,
     problems,
+    goals: opts?.forOthers ? goals.map(goalForOthers) : goals,
+    toolRuns: opts?.forOthers ? toolRuns.map(toolRunForOthers) : toolRuns,
   };
 
   const hash = crypto.createHash("sha256").update(JSON.stringify(corePayload)).digest("hex").slice(0, 24);

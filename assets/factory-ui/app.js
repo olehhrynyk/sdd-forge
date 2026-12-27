@@ -132,6 +132,9 @@
       ...snap,
       spend,
       problems: (snap.problems || []).filter((p) => p.projectId === sel.projectId),
+      // Of the whole project: a goal has initiatives of its own
+      goals: (snap.goals || []).filter((g) => g.projectId === sel.projectId),
+      toolRuns: (snap.toolRuns || []).filter((r) => r.projectId === sel.projectId),
       overview: {
         ...snap.overview,
         products: inbox.length > 0 ? 1 : 0,
@@ -311,6 +314,7 @@
     document.getElementById("tab-workers-count").textContent = String(o.activeWorkers);
     document.getElementById("tab-replay-count").textContent = String(snap.timelines.length);
     document.getElementById("tab-spend-count").textContent = String(((snap.spend || {}).running || []).length);
+    document.getElementById("tab-goals-count").textContent = String((snap.goals || []).length);
     document.getElementById("tab-problems-count").textContent = String(new Set((snap.problems || []).flatMap((p) => (p.summary ? p.summary.problems.map((x) => x.code) : []))).size);
   }
 
@@ -1309,6 +1313,8 @@
     if (spendPanel && snap.spend && typeof mods.renderSpendPanel === "function") mods.renderSpendPanel(spendPanel, snap, helpers);
     const problemsPanel = document.getElementById("panel-problems");
     if (problemsPanel && typeof mods.renderProblemsPanel === "function") mods.renderProblemsPanel(problemsPanel, snap, helpers);
+    const goalsPanel = document.getElementById("panel-goals");
+    if (goalsPanel && typeof mods.renderGoalsPanel === "function") mods.renderGoalsPanel(goalsPanel, snap, { ...helpers, fmtMs });
   }
 
   function setupTabs() {

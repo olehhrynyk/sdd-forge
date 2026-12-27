@@ -1,4 +1,5 @@
 import type { ProblemCode } from "../factory/problems.ts";
+import type { ToolRunReceipt } from "../run-evidence.ts";
 
 export type GoalStatus =
   | "PREFLIGHT"
@@ -917,6 +918,8 @@ export interface EscalationDossier {
   /** The newest last. */
   observerDecisions: Array<{ groupId: string; action: ObserverAction; reason: string; hint: string | null; lenses: string[]; suggestedPlanAdjustment: string | null; createdAt: string }>;
   steeringNotes: Array<{ id: number; groupId: string | null; actor: string; note: string; consumedByGroup: string | null; createdAt: string }>;
+  /** Tests and checks that ran for it, from `tool-runs.jsonl`: first those that did not pass, and of these the newest. `logPath` has what they printed. */
+  toolRuns: Array<Pick<ToolRunReceipt, "receiptId" | "kind" | "command" | "status" | "exitCode" | "durationMs" | "summary" | "summaryMissing" | "logPath" | "startedAt">>;
   nextCommands: string[];
 }
 

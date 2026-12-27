@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { commandHint } from "../framework.ts";
-import { resolveRepoStateDir } from "./concurrency.ts";
+import { fingerprintGoalState, stateDirsOf } from "../goal/ui-view.ts";
+import { locateRepoStateDir } from "./concurrency.ts";
 import { resolveEvidenceArtifactById } from "./evidence-index.ts";
 import {
   buildInspectorPayload,
@@ -56,7 +57,7 @@ export interface RunningFactoryUiServer {
 
 const SESSION_COOKIE_NAME = "sdd_ui_session";
 const SAFE_FILTER_RE = /^[a-zA-Z0-9._/-]{1,120}$/;
-const ALLOWED_UI_MODULES = ["dag.js", "inspector.js", "qa-replay.js", "control.js", "spend.js", "problems.js"] as const;
+const ALLOWED_UI_MODULES = ["dag.js", "inspector.js", "qa-replay.js", "control.js", "spend.js", "problems.js", "goals.js"] as const;
 
 function resolveAssetsDir(): string {
   return path.resolve(import.meta.dir, "../../assets/factory-ui");
@@ -192,7 +193,8 @@ export function renderStaticFactoryUiHtml(snapshot: FactoryUiSnapshot): string {
   for (const mod of ALLOWED_UI_MODULES) {
     rendered = rendered.replace(`<script src="/modules/${mod}"></script>`, "");
   }
-  return rendered.replace('<script src="/app.js"></script>', inlinedScripts);
+  // As a function, because a text with "$&" in it would be read as a pattern
+  return rendered.replace('<script src="/app.js"></script>', () => inlinedScripts);
 }
 
 /**
@@ -273,7 +275,7 @@ export function createFactoryUiHandler(options: FactoryUiServerOptions): Factory
   let boundPort: number | undefined = options.boundPort;
   let bootstrapConsumed = false;
   let revision = 1;
-  let lastKnownHash = "";
+  let lastKnownState = "";
 
   const renderLiveIndexHtml = (injectControlToken: boolean): { html: string; inlineHash?: string } => {
     const raw = loadAsset("index.html").replace("<!-- SDD_CSP_META -->", "");
@@ -288,17 +290,23 @@ export function createFactoryUiHandler(options: FactoryUiServerOptions): Factory
     return { html: raw.replace("<!-- SDD_CONTROL_BOOTSTRAP -->", "") };
   };
 
-  const computeSnapshot = (projectFilter?: string, initiativeFilter?: string): FactoryUiSnapshot => {
+  // Where they are does not change while the server runs, and it takes a git command for each product
+  let stateDirs: string[] | undefined;
+  /** Of the snapshot, and of the files of goals and test runs, which can change without anything in the snapshot changing. */
+  const computeSnapshot = (projectFilter?: string, initiativeFilter?: string): { snap: FactoryUiSnapshot; state: string } => {
+    stateDirs ??= stateDirsOf(workspaceRoot);
+    const files = fingerprintGoalState(stateDirs); // First, so that a change while the snapshot is made is noticed next time
     const snap = buildFactoryUiSnapshot(workspaceRoot, {
       projectFilter: projectFilter ?? options.projectFilter,
       initiativeFilter: initiativeFilter ?? options.initiativeFilter,
       controlEnabled,
     });
-    if (lastKnownHash && snap.hash !== lastKnownHash) {
+    const state = `${snap.hash}\n${files}`;
+    if (lastKnownState && state !== lastKnownState) {
       revision++;
     }
-    lastKnownHash = snap.hash;
-    return snap;
+    lastKnownState = state;
+    return { snap, state };
   };
 
   const jsonResp = (status: number, body: unknown, extraHeaders?: Record<string, string>) =>
@@ -508,7 +516,7 @@ export function createFactoryUiHandler(options: FactoryUiServerOptions): Factory
       if (!pf.ok || !inf.ok) {
         return jsonResp(400, { error: "Invalid filter parameter" });
       }
-      const snapshot = computeSnapshot(pf.value, inf.value);
+      const { snap: snapshot } = computeSnapshot(pf.value, inf.value);
       return new Response(req.method === "HEAD" ? null : JSON.stringify(snapshot), {
         status: 200,
         headers: buildSecurityHeaders({
@@ -612,8 +620,8 @@ export function createFactoryUiHandler(options: FactoryUiServerOptions): Factory
 
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
-          const initial = computeSnapshot(pf.value, inf.value);
-          let clientHash = initial.hash;
+          const { snap: initial, state } = computeSnapshot(pf.value, inf.value);
+          let clientState = state;
           const sendEvent = (eventName: string, payload: unknown) => {
             if (closed) return;
             try {
@@ -625,14 +633,14 @@ export function createFactoryUiHandler(options: FactoryUiServerOptions): Factory
             }
           };
 
-          sendEvent("revision", { revision, hash: clientHash, generatedAt: initial.generatedAt });
+          sendEvent("revision", { revision, hash: initial.hash, generatedAt: initial.generatedAt });
 
           const checkForChange = () => {
             if (closed) return;
-            const next = computeSnapshot(pf.value, inf.value);
-            if (next.hash !== clientHash) {
-              clientHash = next.hash;
-              sendEvent("revision", { revision, hash: clientHash, generatedAt: next.generatedAt });
+            const { snap: next, state } = computeSnapshot(pf.value, inf.value);
+            if (state !== clientState) {
+              clientState = state;
+              sendEvent("revision", { revision, hash: next.hash, generatedAt: next.generatedAt });
             }
           };
 
@@ -643,15 +651,21 @@ export function createFactoryUiHandler(options: FactoryUiServerOptions): Factory
           };
 
           if (!options.disableFsWatch) {
-            const watchTargets = [
-              path.join(workspaceRoot, ".sdd/audit"),
-              path.join(workspaceRoot, "data-products"),
-              path.join(resolveRepoStateDir(workspaceRoot), "live"),
+            const watchTargets: Array<{ target: string; recursive?: boolean; only?: RegExp }> = [
+              { target: path.join(workspaceRoot, ".sdd/audit") },
+              { target: path.join(workspaceRoot, "data-products") },
+              { target: path.join(locateRepoStateDir(workspaceRoot), "live") },
+              ...(stateDirs ?? []).flatMap((dir) => [
+                { target: path.join(dir, "goals"), recursive: true, only: /state\.sqlite(-wal)?$/ },
+                { target: dir, only: /^(tool-runs\.jsonl|goals)$/ },
+              ]),
             ];
-            for (const target of watchTargets) {
-              if (!fs.existsSync(target)) continue;
+            for (const { target, recursive = false, only } of watchTargets) {
+              if (!fs.existsSync(target)) continue; // Nothing is made here. The polling notices it once it is there
               try {
-                const w = fs.watch(target, { persistent: false }, scheduleCheck);
+                const w = fs.watch(target, { persistent: false, recursive }, (_event, name) => {
+                  if (!only || !name || only.test(name)) scheduleCheck();
+                });
                 w.on("error", () => {
                   // Fall back silently to bounded polling
                 });

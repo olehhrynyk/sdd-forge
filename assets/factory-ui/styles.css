@@ -336,3 +336,19 @@ tr.clickable-row:hover { background: rgba(56, 189, 248, 0.08); }
 .problem-record { padding: 8px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
 .problem-text { max-height: 480px; overflow: auto; white-space: pre; }
 .problem-copy { margin: 8px 0; }
+
+/* Goals */
+.goal-link { color: var(--accent); }
+.goal-path { overflow-wrap: anywhere; }
+.goal-line { margin-top: 6px; overflow-wrap: anywhere; }
+.goal-outcomes { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.goal-dossier { margin-top: 12px; padding: 4px 14px 12px; border: 1px solid var(--border); border-left: 3px solid var(--red); border-radius: 6px; background: var(--surface-2); }
+.goal-cluster { padding: 8px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.goal-cluster:first-of-type { border-top: 0; }
+.goal-cluster .pill { margin-right: 6px; }
+.goal-spend { display: block; width: 100%; height: 7px; margin-top: 6px; appearance: none; border: 0; border-radius: 4px; background: var(--surface); overflow: hidden; }
+.goal-spend::-webkit-progress-bar { background: var(--surface); }
+.goal-spend::-webkit-progress-value { background: var(--accent); }
+.goal-spend::-moz-progress-bar { background: var(--accent); }
+.goal-spend-over::-webkit-progress-value { background: var(--red); }
+.goal-spend-over::-moz-progress-bar { background: var(--red); }

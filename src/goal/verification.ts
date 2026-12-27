@@ -655,6 +655,8 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
           allowEnv: binding.allow_env,
           envValues: { ...concurrencyEnv, ...envValues, ...(truthMap ? { SDD_TRUTH_MAP_PATH: truthMap } : {}) },
           timeoutMs,
+          rootDir: opts.rootDir,
+          goalId: opts.spec.id,
         });
       const inName = (text: string) => text.replace(/[^a-z0-9._-]+/gi, "-");
       const serviceLogFor = (suffix = "") => path.join(opts.store.stateDir, "logs", `service-${inName(opts.spec.id)}-${inName(binding.outcome_id)}-${inName(now().toISOString())}${suffix}.log`);

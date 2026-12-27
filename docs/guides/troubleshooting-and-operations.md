@@ -119,6 +119,8 @@ SDD Forge never sends anything. When you want to tell somebody how it works for 
 | Tools and models of the vendors | The name of a model of your own |
 | How many tables, columns and quality rules, and the version of the standard | What is in them |
 
+The **Goals tab** of `sdd factory ui` shows where every goal is and, when one has stopped, why and what to do next. Below are the latest runs of tests and tools, also those that were killed or ran out of time, with the path of the log. The logs are in `<git dir>/sdd-state/tool-logs/`.
+
 The **Problems tab** of `sdd factory ui` shows the same for the last 30 days, with a button to copy the summary. It also has what is only for you: "Show records" opens the short text of each problem and the run it belongs to.
 
 These records stay on the computer they were made on, in `.sdd/audit/incidents.jsonl`. Git ignores that file, and a page exported with `--export` leaves the texts out.
@@ -177,6 +179,7 @@ data-products/<domain>/<product>/
 |---|---|---|
 | **Factory stopped with `BUDGET_EXCEEDED`** | `bun src/cli.ts cost` *(what it was spent on)* | Nothing is lost. The message has the command to go on with a higher limit: `factory resume --max-cost <usd>`. Many repairs mean that the spec or the task is unclear: fix that first ([Costs and Limits](costs-and-limits.md)). |
 | **Factory stopped with `BLOCKED` or exhausted `max_fix_cycles`** | 1. `bun run factory inbox`<br>2. `tail -n 40 .sdd/prs/PR-1.md` *(full blocking findings with file:line evidence)*<br>3. `.sdd/context.yaml` (`issues:` & `rejected_approaches:`) | Fix the root cause (or update a cross-task shared file if a single task hit an `output_paths` boundary), run your tests, and resume `bun run factory run` — completed stages and tasks are preserved automatically. |
+| **The tests fail with `Test runner exited 0 with no test summary / 0 executed tests`** | `test_runner` in `.sdd/tools.yaml`, and the log that the message names | The test runner ended without an error, but it ran no test, or its output does not say so. Look for a filter that matches nothing, tests that are all skipped, or output that goes to a file. |
 | **A run warns `[TESTS] No tests will run before the reviews`, or autopilot waits for approval because a change is "not covered by an automatic test run"** | `test_runner` in `.sdd/tools.yaml` | Nothing failed, but nothing was checked either, so no autonomy rung merges the change by itself. Set `test_runner.command` (such as `bun test`), and keep `validation` in its `stages`. A change that already waits needs your approval once: its reviews are over. |
 | **Worker killed with `[silence_timeout]` vs `[wall_timeout]`** | `bun run factory retro` + `.sdd/audit/factory-timeline.json` (`timeoutKind`, `lastActivityAgoMs`) | For `[silence_timeout]`, run `bun run factory doctor` to check hung MCP servers or CLI auth (or raise/disable `silence_timeout_ms: 0` for quiet reasoning models). For `[wall_timeout]`, split oversized task slices or increase `per_worker_timeout_ms`. |
 | **Preflight failed with `ENVIRONMENT_FAILURE` at `$0.00`** | `bun run factory doctor` | Follow the printed `Fix:` remediation (install/upgrade CLI binary, fix broken `.mcp.json` server command, or fix `factory.mcp_policy.allowed_tools`). |

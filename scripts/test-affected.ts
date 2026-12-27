@@ -11,6 +11,7 @@
  */
 import path from "node:path";
 import { isSlowTest, listTestFiles, planResumableTestRun, runBunTestsWithCheckpoint, selectAffectedTestsForRepo } from "../src/affected-tests.ts";
+import { emptySummaryText } from "../src/run-evidence.ts";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const USAGE = "Usage: bun scripts/test-affected.ts [--base <ref>] [--no-e2e] [--list] [--changed <a,b,...>] [--all] [--resume] [--no-cache]";
@@ -100,7 +101,8 @@ async function main(): Promise<void> {
     for (const file of run.failed) console.log(`  - ${file}`);
     const left = tests.length - run.ran.length;
     if (left > 0) console.log(`${left} more were not run, because what failed last time still fails.`);
-    process.exit(run.exitCode);
+    if (run.summaryMissing) console.log(emptySummaryText(run.logPath));
+    process.exit(run.ok ? 0 : run.exitCode || 1);
   }
   const proc = Bun.spawnSync(["bun", "test", ...BUN_FLAGS, ...tests], {
     cwd: ROOT,

@@ -980,7 +980,7 @@ const runCombinedTests = async (s: GoalSession, runId: string, commitSha: string
     const setupProblem = await prepareWorktree(rootDir, testDir, opts.onEvent, { env });
     const after = changedBy("worktree_setup changed the checkout");
     if (after || setupProblem) return { ...nothing, changed: after, notReady: setupProblem };
-    const tests = await runToolCapability(testDir, "test_runner", { timeoutMs: COMBINED_TESTS_TIMEOUT_MS, env, maxConcurrency: s.governor.recommendedConcurrency(testDir, 4) });
+    const tests = await runToolCapability(testDir, "test_runner", { timeoutMs: COMBINED_TESTS_TIMEOUT_MS, env, goalId: opts.goalId, maxConcurrency: s.governor.recommendedConcurrency(testDir, 4) });
     if (!tests.ran) return { ...nothing, notReady: `The tests did not run: ${tests.skippedReason}.` };
     return { ...nothing, tests, changed: changedBy(`'${command}' changed the checkout`) };
   });

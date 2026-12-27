@@ -1,0 +1,241 @@
+import fs from "node:fs";
+import path from "node:path";
+import { locateRepoStateDir } from "../factory/concurrency.ts";
+import { redactSensitiveText, resolveTargetProducts, UI_CAPS } from "../factory/ui-model.ts";
+import { loadProject } from "../loader.ts";
+import type { ToolRunStatus } from "../run-evidence.ts";
+import { discoverGoalIdsReadonly, type GoalStoreRead, type GoalStoreSnapshot, readGoalStoreSnapshot, resolveGoalDbPathReadonly } from "./readonly-store.ts";
+import { buildEscalationDossier, currentGroups, currentProofs } from "./root-cause.ts";
+import { loadGoalSpecOnly, resolveGoalDir } from "./spec.ts";
+import { sanitizeSegment } from "./store.ts";
+import type { EscalationDossier, FailureLayer, OutcomeProofRecord, PreventableAt, RootCauseCategory } from "./types.ts";
+
+/**
+ * The goals of a workspace for `sdd factory ui`, from their databases as they are. Like the dossier it takes no lock, changes
+ * no database, and makes no folder and no file. A goal whose database cannot be read is shown with the reason, next to the others.
+ */
+
+export interface UiGoalGroup {
+  groupId: string;
+  engine: string;
+  initiativeId: string;
+  status: string;
+  deliveryPhase: string;
+  prId: string | null;
+  prUrl: string | null;
+  prBaseBranch: string | null;
+  repairsUsed: number;
+  deliveryProblemCode: string | null;
+  deliveryProblemDetail: string | null;
+}
+
+export interface UiGoalOutcome {
+  outcomeId: string;
+  verdict: OutcomeProofRecord["verdict"];
+  testsExecuted: number;
+  testsFailed: number;
+  summary: string;
+}
+
+export interface UiGoalDossier {
+  clusters: Array<{ category: RootCauseCategory; failureLayer: FailureLayer; preventableAt: PreventableAt; confidence: string; count: number; summary: string }>;
+  passedOutcomes: string[];
+  remainingOutcomes: string[];
+  unverifiedGaps: string[];
+  nextActions: string[];
+  /** The tests and checks that did not pass, and where to read what they printed. */
+  toolRuns: Array<{ kind: string; command: string; status: ToolRunStatus; summary: string; logPath: string | null }>;
+}
+
+export interface UiGoalSummary {
+  projectId: string;
+  projectRelPath: string;
+  goalId: string;
+  title: string;
+  /** That of the run, `NOT_STARTED` without one, or `UNREADABLE`. */
+  status: string;
+  halted: boolean;
+  initiativeId: string;
+  deliveryMode: string;
+  deliveryPhase: string;
+  planRevision: number;
+  baseBranch: string;
+  candidateSha: string | null;
+  spentUsd: number;
+  limitUsd: number | null;
+  repairsUsed: number;
+  problemCode: string | null;
+  problemDetail: string | null;
+  /** "" without a run. */
+  updatedAt: string;
+  groups: UiGoalGroup[];
+  /** Only proofs of the files as they are now. */
+  outcomes: UiGoalOutcome[];
+  pendingApprovalsCount: number;
+  steeringNotesCount: number;
+  observerEventsCount: number;
+  recordingsCount: number;
+  /** Null when the goal is not halted. */
+  dossier: UiGoalDossier | null;
+  unreadableReason?: string;
+}
+
+const GOAL_UI_CAPS = { maxGoals: 200, maxGroups: 40, maxOutcomes: 60, maxClusters: 5, maxListed: 20, maxDetailChars: 600 } as const;
+
+const { maxGroups, maxOutcomes, maxClusters, maxListed, maxDetailChars } = GOAL_UI_CAPS;
+const id = (text: string): string => redactSensitiveText(text, 100);
+const textOrNull = (text: string | null | undefined, maxLen: number = maxDetailChars): string | null => (text ? redactSensitiveText(text, maxLen) : null);
+
+function describeDossier({ rootCauses, passedOutcomes, remainingOutcomes, unverifiedGaps, nextCommands, toolRuns }: EscalationDossier): UiGoalDossier {
+  return {
+    clusters: rootCauses.slice(0, maxClusters).map((c) => ({ category: c.category, failureLayer: c.failureLayer, preventableAt: c.preventableAt, confidence: c.confidence, count: c.count, summary: redactSensitiveText(c.sampleSummary, 300) })),
+    passedOutcomes: passedOutcomes.slice(0, maxListed),
+    remainingOutcomes: remainingOutcomes.slice(0, maxListed),
+    unverifiedGaps: unverifiedGaps.slice(0, maxListed),
+    nextActions: nextCommands.slice(0, maxListed),
+    toolRuns: toolRuns.filter((r) => r.status !== "pass" && r.status !== "running").map(({ kind, command, status, summary, logPath }) => ({ kind, command, status, summary, logPath })),
+  };
+}
+
+type Identity = Pick<UiGoalSummary, "projectId" | "projectRelPath" | "goalId" | "title">;
+const withoutRun = (identity: Identity, status: "NOT_STARTED" | "UNREADABLE"): UiGoalSummary => ({
+  ...identity, status, halted: false, initiativeId: "", deliveryMode: "", deliveryPhase: "none", planRevision: 0, baseBranch: "", candidateSha: null, spentUsd: 0, limitUsd: null, repairsUsed: 0, problemCode: null, problemDetail: null,
+  updatedAt: "", groups: [], outcomes: [], pendingApprovalsCount: 0, steeringNotesCount: 0, observerEventsCount: 0, recordingsCount: 0, dossier: null,
+});
+
+function summarize(identity: Identity, snapshot: GoalStoreSnapshot, dossier: EscalationDossier): UiGoalSummary {
+  const { run } = snapshot;
+  if (!run || !dossier.run) return withoutRun(identity, "NOT_STARTED");
+  return {
+    ...identity,
+    status: run.status,
+    halted: dossier.run.halted,
+    initiativeId: id(run.initiativeId),
+    deliveryMode: dossier.run.deliveryMode,
+    deliveryPhase: dossier.run.deliveryPhase,
+    planRevision: run.planRevision,
+    baseBranch: id(run.baseBranch),
+    candidateSha: dossier.run.candidateSha?.slice(0, 8) ?? null,
+    spentUsd: dossier.run.spentUsd,
+    limitUsd: run.limitUsd,
+    repairsUsed: run.repairsUsed,
+    problemCode: run.problemCode,
+    problemDetail: textOrNull(run.problemDetail),
+    updatedAt: run.updatedAt,
+    groups: currentGroups(snapshot).slice(0, maxGroups).map((g) => ({
+      groupId: id(g.groupId), engine: g.engine, initiativeId: id(g.initiativeId), status: g.status, deliveryPhase: g.deliveryPhase ?? "none", prId: textOrNull(g.prId, 60), prUrl: textOrNull(g.prUrl, 300), prBaseBranch: textOrNull(g.prBaseBranch, 100), repairsUsed: g.repairsUsed,
+      deliveryProblemCode: textOrNull(g.deliveryProblemCode, 60), deliveryProblemDetail: textOrNull(g.deliveryProblemDetail),
+    })),
+    outcomes: currentProofs(snapshot).filter((p) => p.isCurrent).slice(0, maxOutcomes).map(({ proof }) => ({
+      outcomeId: id(proof.outcomeId), verdict: proof.verdict, testsExecuted: proof.testsExecuted, testsFailed: proof.testsFailed, summary: redactSensitiveText(proof.summary, 300),
+    })),
+    // The dossier knows what is approved already
+    pendingApprovalsCount: dossier.nextCommands.filter((command) => command.startsWith("sdd goal approve ")).length,
+    steeringNotesCount: snapshot.steeringNotes.length,
+    observerEventsCount: snapshot.observerEvents.length,
+    recordingsCount: snapshot.evidenceRecordings.filter((r) => r.status === "promoted").length,
+    dossier: dossier.run.halted ? describeDossier(dossier) : null,
+  };
+}
+
+const stampOf = (file: string): string => {
+  const st = fs.statSync(file, { throwIfNoEntry: false });
+  return st ? `${st.size}:${st.mtimeMs}:${st.ino}` : "-";
+};
+/** The dashboard asks every second or two, and most goals have ended long ago. By the path of the database. */
+const known = new Map<string, { stamp: string; summary: UiGoalSummary }>();
+const MAX_KNOWN = 1_000;
+
+function readGoal(project: { rootDir: string; relPath: string; projectId: string }, goalId: string, dbPath: string): UiGoalSummary {
+  const { rootDir, projectId } = project;
+  const folder = resolveGoalDir(rootDir, goalId);
+  const files = [dbPath, `${dbPath}-wal`, path.join(folder, "goal.yaml"), path.join(folder, "verification_plan.yaml"), path.join(locateToolRuns(dbPath), "tool-runs.jsonl")];
+  const stamp = [project.relPath, projectId, ...files.map(stampOf)].join("|");
+  const before = known.get(dbPath);
+  if (before?.stamp === stamp) return before.summary;
+
+  let title = goalId;
+  try {
+    title = loadGoalSpecOnly(rootDir, goalId).spec.title || goalId;
+  } catch {
+    // Its goal.yaml is being edited. The run does not need it any more
+  }
+  const identity: Identity = { projectId: id(projectId), projectRelPath: redactSensitiveText(project.relPath, 160), goalId: id(goalId), title: redactSensitiveText(title, 140) };
+  const unreadable = (reason: string): UiGoalSummary => ({ ...withoutRun(identity, "UNREADABLE"), unreadableReason: redactSensitiveText(reason, 300) });
+  try {
+    const snapshot: GoalStoreRead = readGoalStoreSnapshot(rootDir, projectId, goalId);
+    if (!snapshot.ok) return snapshot.reason === "not_found" ? withoutRun(identity, "NOT_STARTED") : unreadable(snapshot.error ?? "unknown error");
+    const dossier = buildEscalationDossier({ rootDir, projectId, goalId, snapshot });
+    const summary = summarize(identity, snapshot, dossier);
+    // What still runs can end without any file changing, when its program is killed
+    if (!dossier.toolRuns.some((r) => r.status === "running")) {
+      if (known.size >= MAX_KNOWN) known.clear();
+      known.set(dbPath, { stamp, summary });
+    }
+    return summary;
+  } catch (err) {
+    return unreadable(err instanceof Error ? err.message : String(err));
+  }
+}
+/** `<state folder>/goals/<project>/<goal>/state.sqlite` */
+const locateToolRuns = (dbPath: string): string => path.resolve(dbPath, "../../../..");
+
+export interface GoalUiProject {
+  rootDir: string;
+  relPath: string;
+  /** As it is in the configuration, because the state folder is named after it. */
+  projectId: string;
+}
+
+/** All projects of the workspace whose settings can be read. */
+function projectsOf(workspaceRoot: string): GoalUiProject[] {
+  return resolveTargetProducts(path.resolve(workspaceRoot)).flatMap((product) => {
+    try {
+      return [{ ...product, projectId: loadProject(product.rootDir).config.project.id }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** The goals of each project, the one that changed last first. `projects` is for a caller who has loaded them already. */
+export function collectWorkspaceGoalsReadonly(workspaceRoot: string, opts: { projects?: GoalUiProject[]; initiativeFilter?: string } = {}): UiGoalSummary[] {
+  const wanted = opts.initiativeFilter?.toLowerCase();
+  const all = (opts.projects ?? projectsOf(workspaceRoot)).flatMap((project) =>
+    newestGoals(project).flatMap(({ goalId, dbPath }) => {
+      const goal = readGoal(project, goalId, dbPath);
+      return !wanted || [goal, ...goal.groups].some((of) => of.initiativeId.toLowerCase() === wanted) ? [goal] : [];
+    }),
+  );
+  return all.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, GOAL_UI_CAPS.maxGoals);
+}
+
+function newestGoals({ rootDir, projectId }: GoalUiProject): Array<{ goalId: string; dbPath: string }> {
+  const changedAt = (dbPath: string) => Math.max(0, ...[dbPath, `${dbPath}-wal`].map((file) => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0));
+  const goalIds = discoverGoalIdsReadonly(rootDir);
+  if (goalIds.length === 0) return [];
+  // Asks git only once where the state folder is
+  const folder = path.resolve(resolveGoalDbPathReadonly(rootDir, projectId, goalIds[0]), "../..");
+  return goalIds
+    .map((goalId) => ({ goalId, dbPath: path.join(folder, sanitizeSegment(goalId), "state.sqlite") }))
+    .map((goal) => ({ ...goal, at: changedAt(goal.dbPath) }))
+    .sort((a, b) => b.at - a.at)
+    .slice(0, UI_CAPS.maxGoalsPerProduct);
+}
+
+/** The databases and receipts below these state folders by size and time, so that a change is noticed without reading them. */
+export function fingerprintGoalState(stateDirs: Iterable<string>): string {
+  const foldersIn = (dir: string): string[] => {
+    try {
+      return fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => path.join(dir, entry.name)).sort();
+    } catch {
+      return [];
+    }
+  };
+  return [...new Set(stateDirs)].flatMap((stateDir) => [
+    path.join(stateDir, "tool-runs.jsonl"),
+    ...foldersIn(path.join(stateDir, "goals")).flatMap(foldersIn).flatMap((goal) => [path.join(goal, "state.sqlite"), path.join(goal, "state.sqlite-wal")]),
+  ]).map((file) => `${file}=${stampOf(file)}`).join("\n");
+}
+
+export const stateDirsOf = (workspaceRoot: string): string[] => [...new Set([path.resolve(workspaceRoot), ...resolveTargetProducts(path.resolve(workspaceRoot)).map((p) => p.rootDir)].map(locateRepoStateDir))];

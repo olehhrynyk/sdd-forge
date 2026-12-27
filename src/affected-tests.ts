@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { atomicWriteFileSync, gitRevParse } from "./factory/concurrency.ts";
 import { runCommand } from "./run-command.ts";
+import { countsOf, parseTestRunnerSummary, runCaptured, startToolRun, type ToolRunCounts, type ToolRunEvidence } from "./run-evidence.ts";
 
 export interface AffectedTestSelection {
   /** Relative to the root, sorted. After a fallback: every test file. */
@@ -346,6 +347,13 @@ export interface CheckpointedTestRun {
   timedOut: boolean;
   /** The end of what was printed. */
   output: string;
+  /** Tests ran without an error, but there were none, or `bun test` does not say how many. Then `ok` is false. */
+  summaryMissing: boolean;
+  /** Of all that ran. Left out when nothing had to run. */
+  counts?: ToolRunCounts;
+  /** Of the receipt in `tool-runs.jsonl`. Null when nothing could be written. */
+  receiptId: string | null;
+  logPath: string | null;
 }
 
 interface CheckpointedTestOptions {
@@ -362,6 +370,8 @@ interface CheckpointedTestOptions {
   timeoutMs?: number;
   /** Gets what the tests print while they run. */
   onOutput?: (text: string) => void;
+  /** Of a run that was already written down. Left out: this one gets a receipt of its own. */
+  evidence?: ToolRunEvidence;
 }
 
 /**
@@ -375,7 +385,10 @@ export async function runBunTestsWithCheckpoint(rootDir: string, testFiles: stri
   if (!canResumeTests(root, flags)) throw new Error(`These tests cannot be resumed: bun test ${flags.join(" ")}`);
   const checkpointPath = opts.checkpointPath ?? resolveTestCheckpointPath(root);
   const plan = planResumableTestRun(root, testFiles, { checkpointPath, noCache: opts.noCache });
-  const result: CheckpointedTestRun = { ok: true, ran: [], skipped: plan.skippedPassed, failed: [], exitCode: 0, timedOut: false, output: "" };
+  const reportDir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-junit-"));
+  const evidence = opts.evidence ?? startToolRun(root, { kind: "bun_test_checkpoint", command: ["bun test", ...flags, `(${plan.toRun.length} of ${testFiles.length} test files)`].join(" ") });
+  const result: CheckpointedTestRun = { ok: true, ran: [], skipped: plan.skippedPassed, failed: [], exitCode: 0, timedOut: false, output: "", summaryMissing: false, receiptId: evidence.receiptId, logPath: evidence.logPath };
+  let hasSummaries = true;
   const deadline = opts.timeoutMs === undefined ? undefined : performance.now() + opts.timeoutMs;
 
   const save = (passed: string[], failed: string[], forget: string[]) => {
@@ -404,7 +417,6 @@ export async function runBunTestsWithCheckpoint(rootDir: string, testFiles: stri
     }
   };
 
-  const reportDir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-junit-"));
   try {
     for (const batch of [...inBatches(plan.failedFirst), ...inBatches(plan.toRun.slice(plan.failedFirst.length))]) {
       const isFirstTry = plan.failedFirst.includes(batch[0]);
@@ -412,7 +424,17 @@ export async function runBunTestsWithCheckpoint(rootDir: string, testFiles: stri
       const report = path.join(reportDir, `${result.ran.length}.xml`);
       // With ./ it is a file and not a pattern
       const argv = ["bun", "test", ...flags, "--reporter=junit", `--reporter-outfile=${report}`, ...batch.map((file) => `./${toPosix(file)}`)];
-      const run = await spawnTests(argv, { cwd: root, env: opts.env ?? process.env, timeoutMs: deadline === undefined ? undefined : Math.max(1, deadline - performance.now()), onOutput: opts.onOutput });
+      const run = await spawnTests(argv, {
+        cwd: root, env: opts.env ?? process.env, timeoutMs: deadline === undefined ? undefined : Math.max(1, deadline - performance.now()),
+        onOutput: (text, from) => {
+          evidence.write(text, from);
+          opts.onOutput?.(text);
+        },
+      });
+      const summary = parseTestRunnerSummary("bun test", run.output);
+      const counts = countsOf(summary);
+      if (counts) result.counts = addCounts(result.counts, counts);
+      if (!summary.hasSummary) hasSummaries = false;
       const reported = fs.existsSync(report) ? readJunit(fs.readFileSync(report, "utf8")) : new Map<string, boolean>();
       const isGood = run.exitCode === 0 && !run.timedOut;
       let failed = batch.filter((file) => reported.get(toPosix(file)) ?? !isGood);
@@ -420,7 +442,8 @@ export async function runBunTestsWithCheckpoint(rootDir: string, testFiles: stri
       // An error outside a test is in no report, so a file that looks good can have one
       const isTold = isGood || !/^\s*\d+ errors?$/m.test(Bun.stripANSI(run.output));
       const now = computeTestClosureDigests(root, batch).digests;
-      const passed = batch.filter((file) => isTold && !failed.includes(file) && reported.has(toPosix(file)) && now.get(file) === plan.digests.get(file)); // Nobody changed it meanwhile
+      const isCounted = (summary.executed ?? 0) > 0; // Otherwise a file without a test would be left out next time as one that passed
+      const passed = batch.filter((file) => isTold && isCounted && !failed.includes(file) && reported.has(toPosix(file)) && now.get(file) === plan.digests.get(file)); // Nobody changed it meanwhile
       save(passed, failed, opts.noCache && result.ran.length === 0 ? plan.toRun : []);
 
       result.ran.push(...batch);
@@ -429,6 +452,19 @@ export async function runBunTestsWithCheckpoint(rootDir: string, testFiles: stri
       if (!isGood) Object.assign(result, { ok: false, exitCode: run.timedOut ? 124 : run.exitCode, timedOut: run.timedOut });
       if (run.timedOut) break;
     }
+    // What passed before with the same files has been counted then
+    if (result.ok && result.ran.length > 0 && (!hasSummaries || (result.counts?.executed === 0 && result.skipped.length === 0))) Object.assign(result, { ok: false, summaryMissing: true });
+    const { counts, summaryMissing } = result;
+    evidence.finish({
+      status: result.timedOut ? "timeout" : summaryMissing ? "empty_summary" : result.ok ? "pass" : "fail", exitCode: result.exitCode, counts, summaryMissing,
+      summary: [
+        ...(result.timedOut ? [`Timed out after ${opts.timeoutMs}ms`] : []), ...(summaryMissing ? ["Exited 0 with no test summary / 0 executed tests"] : []), ...(counts ? [`${counts.passed} pass, ${counts.failed} fail, ${counts.skipped} skip`] : []),
+        ...(result.skipped.length > 0 ? [`${result.skipped.length} test file(s) not run again: passed before with the same files`] : []),
+      ].join(". "),
+    });
+  } catch (err) {
+    evidence.finish({ status: /ENOENT|not found/i.test(String(err)) ? "missing_binary" : "crashed", exitCode: null, summary: err instanceof Error ? err.message : String(err) });
+    throw err;
   } finally {
     fs.rmSync(reportDir, { recursive: true, force: true });
   }
@@ -437,28 +473,18 @@ export async function runBunTestsWithCheckpoint(rootDir: string, testFiles: stri
 
 const inBatches = (files: string[]): string[][] => Array.from({ length: Math.ceil(files.length / FILES_PER_RUN) }, (_, i) => files.slice(i * FILES_PER_RUN, (i + 1) * FILES_PER_RUN));
 
-async function spawnTests(argv: string[], opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs?: number; onOutput?: (text: string) => void }): Promise<{ exitCode: number; timedOut: boolean; output: string }> {
-  const proc = Bun.spawn(argv, { cwd: opts.cwd, env: opts.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+const addCounts = (a: ToolRunCounts | undefined, b: ToolRunCounts): ToolRunCounts =>
+  a ? { executed: a.executed + b.executed, passed: a.passed + b.passed, failed: a.failed + b.failed, skipped: a.skipped + b.skipped } : b;
+
+/** `output` has stdout and stderr in the order in which they were printed. */
+async function spawnTests(argv: string[], opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs?: number; onOutput: (text: string, from: "stdout" | "stderr") => void }): Promise<{ exitCode: number; timedOut: boolean; output: string }> {
   let output = "";
-  const read = async (stream: ReadableStream<Uint8Array>) => {
-    const decoder = new TextDecoder();
-    for await (const chunk of stream) {
-      const text = decoder.decode(chunk, { stream: true });
+  const { exitCode, timedOut } = await runCaptured(argv, {
+    ...opts,
+    onOutput: (text, from) => {
       output = `${output}${text}`.slice(-MAX_OUTPUT_CHARS);
-      opts.onOutput?.(text);
-    }
-  };
-  const drained = Promise.allSettled([read(proc.stdout), read(proc.stderr)]);
-  let timedOut = false;
-  const timers = opts.timeoutMs === undefined ? [] : [
-    setTimeout(() => {
-      timedOut = true;
-      proc.kill("SIGTERM");
-    }, opts.timeoutMs),
-    setTimeout(() => proc.kill("SIGKILL"), opts.timeoutMs + 150),
-  ];
-  const exitCode = await proc.exited;
-  for (const timer of timers) clearTimeout(timer);
-  await Promise.race([drained, Bun.sleep(timedOut ? 200 : 2000)]); // Something that the tests started can still hold the pipe
+      opts.onOutput(text, from);
+    },
+  });
   return { exitCode, timedOut, output };
 }

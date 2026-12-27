@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { canResumeTests, listTestFiles, runBunTestsWithCheckpoint, selectAffectedTestsForRepo } from "./affected-tests.ts";
+import { emptySummaryText, judgeRun, runCaptured, startToolRun, type ToolRunCounts } from "./run-evidence.ts";
 
 export interface ToolsCapabilityEntry {
   kind: string;
@@ -43,6 +44,13 @@ export interface ToolCapabilityRunResult {
   missingBinary: boolean;
   timedOut: boolean;
   skippedReason?: string;
+  /** Of the receipt in `tool-runs.jsonl`. Null when nothing could be written. */
+  receiptId?: string | null;
+  /** All that it printed, without secrets, up to a limit. */
+  logPath?: string | null;
+  /** `test_runner` only: a known runner ended well, but ran no test or does not say so. Then `ok` is false. */
+  summaryMissing?: boolean;
+  parsedCounts?: ToolRunCounts;
 }
 
 /**
@@ -255,6 +263,8 @@ export async function runToolCapability(
     resumeCheckpoint?: boolean;
     /** With `resumeCheckpoint`: runs everything, and only remembers the results for the next time. */
     noCache?: boolean;
+    /** Goes into the receipt. */
+    goalId?: string;
   },
 ): Promise<ToolCapabilityRunResult> {
   const resolvedRoot = path.resolve(rootDir);
@@ -270,92 +280,52 @@ export async function runToolCapability(
   const env = maxConcurrency === undefined ? inheritedEnv : { ...inheritedEnv, SDD_TEST_CONCURRENCY: String(maxConcurrency) };
 
   const start = performance.now();
-  let proc: ReturnType<typeof Bun.spawn>;
+  const evidence = startToolRun(resolvedRoot, { kind: capabilityId, command, goalId: opts?.goalId });
+  const kept = { receiptId: evidence.receiptId, logPath: evidence.logPath };
   try {
     if (resumable) {
-      const run = await runBunTestsWithCheckpoint(resolvedRoot, resumable.testFiles, { extraArgs: resumable.flags, env: env as Record<string, string>, timeoutMs, noCache: opts?.noCache });
+      const run = await runBunTestsWithCheckpoint(resolvedRoot, resumable.testFiles, { extraArgs: resumable.flags, env: env as Record<string, string>, timeoutMs, noCache: opts?.noCache, evidence });
       const left = run.skipped.length > 0 ? `${plural(run.skipped.length, "test file")} not run again: passed before with the same files.\n` : "";
       const tail = run.output.trim().slice(-1500);
       return {
         ran: true, ok: run.ok, exitCode: run.exitCode, command, narrowed, durationMs: Math.round(performance.now() - start),
-        outputTail: `${run.timedOut ? `Timed out after ${timeoutMs}ms\n` : ""}${run.ok ? left : ""}${tail}`.trim(), missingBinary: false, timedOut: run.timedOut,
+        outputTail: `${run.timedOut ? `Timed out after ${timeoutMs}ms\n` : ""}${run.summaryMissing ? `${emptySummaryText(kept.logPath)}\n` : ""}${run.ok ? left : ""}${tail}`.trim(), missingBinary: false, timedOut: run.timedOut,
+        ...kept, summaryMissing: run.summaryMissing, parsedCounts: run.counts,
       };
     }
-    proc = Bun.spawn(argv, {
-      cwd: resolvedRoot,
-      env,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    const run = await runCaptured(argv, { cwd: resolvedRoot, env, timeoutMs, onOutput: evidence.write });
+    const { outcome, isEmpty } = judgeRun(command, run, { isTest: capabilityId === "test_runner", timeoutMs });
+    evidence.finish(outcome);
+    const { exitCode, timedOut } = run;
+    const tail = `${run.stdout}\n${run.stderr}`.trim().slice(-1500);
+    const notice = timedOut ? `Timed out after ${timeoutMs}ms` : isEmpty ? emptySummaryText(kept.logPath) : "";
+    return {
+      ran: true,
+      ok: exitCode === 0 && !timedOut && !isEmpty,
+      exitCode,
+      command,
+      narrowed,
+      durationMs: Math.round(performance.now() - start),
+      outputTail: notice ? `${notice}\n${tail}`.trim() : tail,
+      missingBinary: !timedOut && (exitCode === 127 || COMMAND_NOT_FOUND.test(run.stderr)),
+      timedOut,
+      ...kept,
+      ...(capabilityId === "test_runner" ? { summaryMissing: isEmpty, parsedCounts: outcome.counts } : {}),
+    };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const isMissing = /ENOENT|not found|No such file|Executable not found/i.test(msg);
-    return {
-      ran: true,
-      ok: false,
-      exitCode: 127,
-      command,
-      narrowed,
-      durationMs: Math.round(performance.now() - start),
-      outputTail: msg.slice(-1500),
-      missingBinary: isMissing,
-      timedOut: false,
-    };
-  }
-
-  let timedOut = false;
-  let killEscalation: ReturnType<typeof setTimeout> | undefined;
-  const stdoutPromise = new Response(proc.stdout as ReadableStream).text().catch(() => "");
-  const stderrPromise = new Response(proc.stderr as ReadableStream).text().catch(() => "");
-
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      // already exited
-    }
-    killEscalation = setTimeout(() => {
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // already exited
-      }
-    }, 150);
-  }, timeoutMs);
-
-  try {
-    const exitCode = await proc.exited;
-    // Bound pipe reads briefly after process exit so orphaned grandchildren holding FDs cannot hang
-    const drainLimit = new Promise<string>((resolve) => setTimeout(() => resolve(""), timedOut ? 200 : 2000));
-    const [stdout, stderr] = await Promise.all([
-      Promise.race([stdoutPromise, drainLimit]),
-      Promise.race([stderrPromise, drainLimit]),
-    ]);
-    const combined = `${stdout}\n${stderr}`.trim();
-    const tail = combined.length > 1500 ? combined.slice(-1500) : combined;
-    const missingBinary =
-      exitCode === 127 ||
-      /command not found|not recognized as an internal or external command|ENOENT/i.test(stderr);
-    const effectiveExit = timedOut ? 124 : exitCode;
-
-    return {
-      ran: true,
-      ok: !timedOut && effectiveExit === 0,
-      exitCode: effectiveExit,
-      command,
-      narrowed,
-      durationMs: Math.round(performance.now() - start),
-      outputTail: timedOut ? `Timed out after ${timeoutMs}ms\n${tail}`.trim() : tail,
-      missingBinary: !timedOut && missingBinary,
-      timedOut,
-    };
+    const missingBinary = MISSING_BINARY.test(msg);
+    evidence.write(msg);
+    evidence.finish({ status: missingBinary ? "missing_binary" : "crashed", exitCode: 127, summary: msg });
+    return { ran: true, ok: false, exitCode: 127, command, narrowed, durationMs: Math.round(performance.now() - start), outputTail: msg.slice(-1500), missingBinary, timedOut: false, ...kept };
   } finally {
-    clearTimeout(timer);
-    if (killEscalation) clearTimeout(killEscalation);
+    evidence.finish({ status: "crashed", exitCode: null }); // Without effect when it has a result
   }
 }
+
+/** Of `Bun.spawn`, and of a shell. */
+const MISSING_BINARY = /ENOENT|not found|No such file|Executable not found/i;
+const COMMAND_NOT_FOUND = /command not found|not recognized as an internal or external command|ENOENT/i;
 
 export interface AllowlistedArgvRunResult {
   ok: boolean;
@@ -366,6 +336,8 @@ export interface AllowlistedArgvRunResult {
   timedOut: boolean;
   missingBinary: boolean;
   envKeysUsed: string[];
+  receiptId?: string | null;
+  logPath?: string | null;
 }
 
 const BASE_ALLOWLISTED_ENV_KEYS = ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ", "USER"];
@@ -394,7 +366,7 @@ export function buildAllowlistedVerificationEnv(opts?: {
 
 /**
  * Executes an explicit argv command directly (without a shell so piped exit codes can never mask failures)
- * using a strictly allowlisted environment and returning untruncated stdout/stderr.
+ * using a strictly allowlisted environment. Of stdout and stderr the beginning and the end come back, 64 KiB of each.
  */
 export async function runArgvAllowlisted(
   cwd: string,
@@ -404,6 +376,12 @@ export async function runArgvAllowlisted(
     envValues?: Record<string, string>;
     timeoutMs?: number;
     sourceEnv?: Record<string, string | undefined>;
+    /** The project whose state folder gets a receipt and the output. Without it nothing is kept. */
+    rootDir?: string;
+    /** With `rootDir`: false keeps nothing all the same. */
+    recordEvidence?: boolean;
+    /** Goes into the receipt. */
+    goalId?: string;
   },
 ): Promise<AllowlistedArgvRunResult> {
   const resolvedCwd = path.resolve(cwd);
@@ -422,74 +400,24 @@ export async function runArgvAllowlisted(
   const { env, keysUsed } = buildAllowlistedVerificationEnv(opts);
   const timeoutMs = Math.max(500, opts?.timeoutMs ?? 180_000);
   const start = performance.now();
-
-  let proc: ReturnType<typeof Bun.spawn>;
+  const command = argv.map((arg) => (/^[\w.:@%+=/,-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`)).join(" ");
+  const evidence = opts?.rootDir && opts.recordEvidence !== false ? startToolRun(opts.rootDir, { kind: "verification", command, cwd: resolvedCwd, goalId: opts.goalId }) : null;
+  const kept = evidence ? { receiptId: evidence.receiptId, logPath: evidence.logPath } : {};
   try {
-    proc = Bun.spawn(argv, {
-      cwd: resolvedCwd,
-      env,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    const run = await runCaptured(argv, { cwd: resolvedCwd, env, timeoutMs, killAfterMs: 300, onOutput: evidence?.write });
+    evidence?.finish(judgeRun(command, run, { isTest: false, timeoutMs }).outcome);
+    const { exitCode, timedOut, stdout, stderr } = run;
+    return {
+      ok: !timedOut && exitCode === 0, exitCode, stdout, stderr, durationMs: Math.round(performance.now() - start), timedOut,
+      missingBinary: !timedOut && (exitCode === 127 || COMMAND_NOT_FOUND.test(stderr)), envKeysUsed: keysUsed, ...kept,
+    };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      exitCode: 127,
-      stdout: "",
-      stderr: msg,
-      durationMs: Math.round(performance.now() - start),
-      timedOut: false,
-      missingBinary: /ENOENT|not found|No such file|Executable not found/i.test(msg),
-      envKeysUsed: keysUsed,
-    };
-  }
-
-  let timedOut = false;
-  let killEscalation: ReturnType<typeof setTimeout> | undefined;
-  const stdoutPromise = new Response(proc.stdout as ReadableStream).text().catch(() => "");
-  const stderrPromise = new Response(proc.stderr as ReadableStream).text().catch(() => "");
-
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-    killEscalation = setTimeout(() => {
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-    }, 300);
-  }, timeoutMs);
-
-  try {
-    const exitCode = await proc.exited;
-    const drainLimit = new Promise<string>((resolve) => setTimeout(() => resolve(""), timedOut ? 200 : 2000));
-    const [stdout, stderr] = await Promise.all([
-      Promise.race([stdoutPromise, drainLimit]),
-      Promise.race([stderrPromise, drainLimit]),
-    ]);
-    const effectiveExit = timedOut ? 124 : exitCode;
-    const missingBinary =
-      effectiveExit === 127 ||
-      /command not found|not recognized as an internal or external command|ENOENT/i.test(stderr);
-    return {
-      ok: !timedOut && effectiveExit === 0,
-      exitCode: effectiveExit,
-      stdout,
-      stderr,
-      durationMs: Math.round(performance.now() - start),
-      timedOut,
-      missingBinary: !timedOut && missingBinary,
-      envKeysUsed: keysUsed,
-    };
+    const missingBinary = MISSING_BINARY.test(msg);
+    evidence?.write(msg);
+    evidence?.finish({ status: missingBinary ? "missing_binary" : "crashed", exitCode: 127, summary: msg });
+    return { ok: false, exitCode: 127, stdout: "", stderr: msg, durationMs: Math.round(performance.now() - start), timedOut: false, missingBinary, envKeysUsed: keysUsed, ...kept };
   } finally {
-    clearTimeout(timer);
-    if (killEscalation) clearTimeout(killEscalation);
+    evidence?.finish({ status: "crashed", exitCode: null });
   }
 }

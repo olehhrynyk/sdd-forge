@@ -1,6 +1,7 @@
 import { redactSecrets, redactSensitiveText } from "../factory/ui-model.ts";
+import { isRunOfProject, readRecentToolRunsReadonly, repoRelativeDir } from "../run-evidence.ts";
 import { decodeObserverHint, SELF_ARTIFACT_KEY } from "./engines/artifacts.ts";
-import { readGoalStoreSnapshot, type GoalStoreSnapshot } from "./readonly-store.ts";
+import { type GoalStoreRead, type GoalStoreSnapshot, readGoalStoreSnapshot } from "./readonly-store.ts";
 import { loadGoalBundle, sha256Text } from "./spec.ts";
 import { artifactDigestsOf, type GoalStore, type SettledFindingInput } from "./store.ts";
 import type {
@@ -322,6 +323,7 @@ export const isHaltedGoal = (status: GoalStatus): boolean => HALTED.has(status);
 
 const SHOWN_DECISIONS = 5;
 const SHOWN_NOTES = 10;
+const SHOWN_TOOL_RUNS = 5;
 const MAX_DETAIL_CHARS = 1_200;
 /** They turn the direction of text around, so a command could look like another one. */
 const DIRECTION_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
@@ -330,12 +332,12 @@ const cleanOrNull = (text: string | null | undefined, maxLen?: number): string |
 const inShell = (word: string): string => (/^[\w.:@%+=/-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`);
 
 /** The groups as the plan in force has them, without the repairs of their outcomes. */
-const currentGroups = ({ run, groups }: GoalStoreSnapshot): GoalGroupRecord[] => groups.filter((g) => g.planRevision === run?.planRevision);
+export const currentGroups = ({ run, groups }: GoalStoreSnapshot): GoalGroupRecord[] => groups.filter((g) => g.planRevision === run?.planRevision);
 const isRepairRow = (g: GoalGroupRecord): boolean => /^__repair_.*__$/.test(g.groupId);
 const problemOf = (g: GoalGroupRecord): boolean => Boolean(g.deliveryProblemCode || g.deliveryProblemDetail) && g.deliveryPhase !== "merged";
 const isAboutSignoff = (run: GoalRunRecord): boolean => run.problemCode === "other" && /\bsign-off\b/i.test(run.problemDetail ?? "");
 
-interface CurrentProof {
+export interface CurrentProof {
   proof: OutcomeProofRecord;
   earlier: OutcomeProofRecord[];
   /** Whether it is about the files that are delivered. False: they have changed since, or there is no finished candidate. */
@@ -343,7 +345,7 @@ interface CurrentProof {
 }
 
 /** What every outcome says now, and what the same check said before. A proof of the files that are delivered comes before a newer one of others. */
-function currentProofs({ run, proofs, groups }: GoalStoreSnapshot): CurrentProof[] {
+export function currentProofs({ run, proofs, groups }: GoalStoreSnapshot): CurrentProof[] {
   const trees = new Set([run?.postMergeTreeSha ?? run?.candidateTreeSha, ...(run?.postMergeTreeSha ? [] : groups.filter((g) => g.planRevision === run?.planRevision).map((g) => g.candidateTreeSha))]);
   const ofPlan = proofs.filter((p) => p.verificationPlanSha === run?.verificationPlanSha).sort((a, b) => a.verifiedAt.localeCompare(b.verifiedAt));
   return [...new Set(ofPlan.map((p) => p.outcomeId))].sort().map((outcomeId) => {
@@ -483,13 +485,24 @@ function describeGroup(g: GoalGroupRecord): EscalationDossierGroup {
   };
 }
 
+/** The tests and checks of this run. One that nobody marked with a goal counts when it ran in this project while the goal did. */
+function toolRunsOf(rootDir: string, run: GoalRunRecord): EscalationDossier["toolRuns"] {
+  const project = repoRelativeDir(rootDir);
+  const runs = readRecentToolRunsReadonly(rootDir, { limit: 200 }).filter(
+    (r) => isRunOfProject(r.cwd, project) && r.startedAt >= run.createdAt && (r.goalId ? r.goalId === run.goalId : r.startedAt <= run.updatedAt),
+  );
+  const isGood = (r: (typeof runs)[number]) => r.status === "pass" || r.status === "running";
+  return [...runs.filter((r) => !isGood(r)), ...runs.filter(isGood)].slice(0, SHOWN_TOOL_RUNS).map((r) => ({
+    receiptId: r.receiptId, kind: clean(r.kind), command: clean(r.command), status: r.status, exitCode: r.exitCode, durationMs: r.durationMs, summary: clean(r.summary), summaryMissing: r.summaryMissing, logPath: cleanOrNull(r.logPath), startedAt: r.startedAt,
+  }));
+}
+
 /**
  * Why a goal stopped and what to do about it, from its database, and from its files only which outcomes it has. Reads and nothing else: no lock, no upgrade, no
  * folder, so it also works while the goal runs and in a checkout that nobody may write to.
  */
-export function buildEscalationDossier({ rootDir, projectId, goalId }: { rootDir: string; projectId: string; goalId: string }): EscalationDossier {
-  const snapshot = readGoalStoreSnapshot(rootDir, projectId, goalId);
-  const nothing = { goalId: clean(goalId), error: null, schemaVersion: null, run: null, rootCauses: [], passedOutcomes: [], remainingOutcomes: [], unverifiedGaps: [], priorAttempts: 0, groups: [], observerDecisions: [], steeringNotes: [], nextCommands: [] };
+export function buildEscalationDossier({ rootDir, projectId, goalId, snapshot = readGoalStoreSnapshot(rootDir, projectId, goalId) }: { rootDir: string; projectId: string; goalId: string; snapshot?: GoalStoreRead }): EscalationDossier {
+  const nothing = { goalId: clean(goalId), error: null, schemaVersion: null, run: null, rootCauses: [], passedOutcomes: [], remainingOutcomes: [], unverifiedGaps: [], priorAttempts: 0, groups: [], observerDecisions: [], steeringNotes: [], toolRuns: [], nextCommands: [] };
   if (!snapshot.ok) {
     return snapshot.reason === "not_found" ? { ...nothing, state: "not_started" } : { ...nothing, state: "unreadable", error: clean(snapshot.error ?? "unknown error") };
   }
@@ -523,6 +536,7 @@ export function buildEscalationDossier({ rootDir, projectId, goalId }: { rootDir
     steeringNotes: snapshot.steeringNotes.slice(-SHOWN_NOTES).map((n) => ({
       id: n.id, groupId: cleanOrNull(n.groupId), actor: clean(n.actor), note: clean(n.note), consumedByGroup: cleanOrNull(n.consumedByGroup), createdAt: n.createdAt,
     })),
+    toolRuns: toolRunsOf(rootDir, run),
     nextCommands: nextCommandsOf(snapshot).map((command) => clean(command)),
   };
 }
@@ -559,6 +573,7 @@ export function renderEscalationDossier(dossier: EscalationDossier): string {
     ...section("Groups", dossier.groups.flatMap(groupLine)),
     ...section("Observer", dossier.observerDecisions.map((d) => `${d.groupId}: ${d.action} — ${d.reason}${d.hint ? ` Hint: ${d.hint}` : ""}${d.lenses.length > 0 ? ` Lenses: ${d.lenses.join(", ")}` : ""}${d.suggestedPlanAdjustment ? ` Suggested change of the plan (not made): ${d.suggestedPlanAdjustment}` : ""}`)),
     ...section("Notes", dossier.steeringNotes.map((n) => `#${n.id} for ${n.groupId ? `group ${n.groupId}` : "the whole goal"} by ${n.actor}, ${n.consumedByGroup ? `given to ${n.consumedByGroup}` : "not given to an agent yet"}: ${n.note}`)),
+    ...section("Tests and checks", dossier.toolRuns.map((r) => `${r.status} ${r.kind}: ${r.command}${r.summary ? ` — ${r.summary}` : ""} | log: ${r.logPath ?? "none"}`)),
     ...section("Next", dossier.nextCommands),
   ].join("\n");
 }
@@ -574,6 +589,7 @@ export function summarizeEscalation(dossier: EscalationDossier): string[] {
     ...(rootCauses.length === 0 ? ["    nothing failed: it waits for a decision"] : []),
     ...rootCauses.slice(0, SHOWN_CAUSES).map((c, i) => `    ${i + 1}. ${describeCause({ ...c, sampleSummary: c.sampleSummary.length > 160 ? `${c.sampleSummary.slice(0, 159)}…` : c.sampleSummary })}`),
     ...(hidden > 0 ? [`    and ${hidden} more`] : []),
+    ...dossier.toolRuns.filter((r) => r.status === "timeout" || r.status === "crashed" || r.summaryMissing).slice(0, 1).map((r) => `    ${r.status}: ${r.command} | log: ${r.logPath ?? "none"}`),
     ...nextCommands.map((command) => `    next: ${command}`),
     `    more: sdd goal dossier ${goalId}`,
   ];
