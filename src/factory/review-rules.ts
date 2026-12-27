@@ -12,6 +12,7 @@ export const INPUTS_THAT_COUNT =
 export const BLOCKER_CALIBRATION = [
   "What may block: `blocking` is ONLY for (1) a requirement of the spec or an outcome of the goal that is not met; (2) a crash or an unhandled error on valid input; (3) a security hole, such as an injection, a way around authorization or a leaked secret; (4) data that is lost or corrupted; (5) a change outside the allowed scope or against the governance rules.",
   "Everything else is a `warning`, which does not stop the work: style, naming, ideas for refactoring, defensive checks for input that cannot occur, and more tests outside the output_paths.",
+  "Ask: what would someone relying on this change implement or test wrongly?",
   "The contract wins: what `.sdd/truth-map.md`, `goal.yaml` or a pinned checker demands is NEVER a blocking defect of the implementer. If you think the contract is wrong, say so in a `warning` for a person.",
 ].join("\n");
 

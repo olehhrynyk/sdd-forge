@@ -549,6 +549,43 @@ export function resolveModeAGroupExecutionBase(
   return { status: "waiting", reason: "parent_not_verified", waitingOnGroupIds: [parentId] };
 }
 
+/**
+ * Mode A: groups that read an artifact that was made from the unmerged code of a group they do not name. The group that made
+ * the artifact commits nothing, so its reader is built on the base branch, without that code. That can be what is wanted,
+ * so it is something to tell a person and the Architect, and no reason to refuse the plan.
+ */
+export function findModeATransitiveArtifactWarnings(plan: Pick<GoalExecutionPlan, "delivery_mode" | "groups">): string[] {
+  if (plan.delivery_mode !== "mode_a_prs") return [];
+  const specs = new Map(plan.groups.map((g) => [g.id, g]));
+  const commits = (id: string): boolean => specs.has(id) && !isArtifactOnlyEngine(specs.get(id)!.engine);
+  const depsOf = (id: string) => (specs.get(id)?.depends_on ?? []).filter((d) => specs.has(d.from));
+  /** The groups whose code a group has: those it names, and what these have. */
+  const codeOf = (id: string, seen = new Set<string>()): Set<string> => {
+    for (const { from } of depsOf(id)) {
+      if (!commits(from) || seen.has(from)) continue;
+      seen.add(from);
+      codeOf(from, seen);
+    }
+    return seen;
+  };
+  /** The groups on whose unmerged branch an artifact was made, also through artifacts that it was made from. After a mutex or an approval they are merged. */
+  const madeOn = (id: string, seen = new Set<string>()): string[] =>
+    depsOf(id).flatMap(({ from, reason }) => {
+      if (commits(from)) return reason === "artifact" ? [from] : [];
+      if (seen.has(from)) return [];
+      seen.add(from);
+      return madeOn(from, seen);
+    });
+  return plan.groups.filter((g) => commits(g.id)).flatMap((reader) => {
+    const known = codeOf(reader.id);
+    const producers = [...new Set(depsOf(reader.id).map((d) => d.from).filter((id) => !commits(id)))];
+    return producers.flatMap((producer) => {
+      const missing = [...new Set(madeOn(producer))].filter((id) => id !== reader.id && !known.has(id));
+      return missing.map((id) => `Group '${reader.id}' gets the artifact of '${producer}', which was made from the code of '${id}'. But '${producer}' commits no code, so '${reader.id}' is built without the code of '${id}' as long as that is not merged. If it needs that code, list '${id}' in its depends_on too.`);
+    });
+  });
+}
+
 export const computeExecutionPlanSha = (plan: GoalExecutionPlan): string => sha256Text(canonicalJson(plan));
 
 /** What an outcome means now: what the goal asks for and how it is proven. */

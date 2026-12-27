@@ -15,7 +15,7 @@ import { listAvailableSpecialistLenses } from "../specialist-lenses.ts";
 import type { FactoryDriverId, FactoryPresetId, LoadedProject } from "../types.ts";
 import { createGoalMeteredDriver } from "./metered-driver.ts";
 import { fingerprintRootCause } from "./root-cause.ts";
-import { computeExecutionPlanSha, type ExecutionPlanOptions, loadExecutionPlan, saveExecutionPlan, validateExecutionPlan } from "./plan.ts";
+import { computeExecutionPlanSha, type ExecutionPlanOptions, findModeATransitiveArtifactWarnings, loadExecutionPlan, saveExecutionPlan, validateExecutionPlan } from "./plan.ts";
 import {
   computeVerificationPlanSha,
   loadGoalBundle,
@@ -31,6 +31,7 @@ import type {
   GoalDeliveryMode,
   GoalExecutionPlan,
   GoalFrictionMetadata,
+  GoalGroupSpec,
   GoalOutcomeIntent,
   GoalRunRecord,
   GoalSpec,
@@ -393,6 +394,15 @@ interface PlanningBase {
   planOptions: ExecutionPlanOptions;
 }
 
+/** What is worth another look in an answer, also in one that was refused for something else. */
+function warningsAbout(text: string, deliveryMode: GoalDeliveryMode): string[] {
+  try {
+    return findModeATransitiveArtifactWarnings({ delivery_mode: deliveryMode, groups: parseArchitectAnswer(text).executionPlan.groups as GoalGroupSpec[] });
+  } catch {
+    return []; // It cannot be read, and that is what it was refused for
+  }
+}
+
 function draftFromAnswer(text: string, { rootDir, baseSha, spec, specSha, deliveryMode, inForce, planOptions }: PlanningBase) {
   const answer = parseArchitectAnswer(text);
   const checkers = newCheckers(rootDir, baseSha, answer.checkers);
@@ -658,6 +668,7 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
           inForce,
           planOptions,
         });
+        for (const warning of findModeATransitiveArtifactWarnings(executionPlan)) opts.onEvent?.(`[ARCHITECT] Look at this before you approve: ${warning}`);
         const drafts = saveArchitectDrafts(store, {
           meta: { runId: run.runId, baseSha: run.baseSha, specSha, ...shas, contextGraphDigest: graph.digest, checkers: checkers.map(({ content: _content, ...pin }) => pin) },
           executionPlan,
@@ -676,7 +687,8 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
         opts.onEvent?.(`[ARCHITECT] The plan cannot be used: ${err.message}`);
         if (paid >= maxAttempts) throw new RunError("agent-failed", `The Architect gave no usable plan. The last problem: ${err.message}`);
         // The number keeps two attempts with the same problem apart, or the second would get the answer of the first
-        refused = { label: `Your answer ${attempt} was refused. Correct it and answer in full again`, content: `Problem: ${err.message}\n\nYour answer was:\n${text}` };
+        const warnings = warningsAbout(text, opts.deliveryMode ?? "local_handoff").map((warning) => `\n- ${warning}`).join("");
+        refused = { label: `Your answer ${attempt} was refused. Correct it and answer in full again`, content: `Problem: ${err.message}${warnings && `\n\nThat is no reason to refuse it, but check it too:${warnings}`}\n\nYour answer was:\n${text}` };
       }
     }
   } finally {

@@ -85,6 +85,20 @@ export interface FactoryEngineRunOptions extends GoalLaneOptions {
   onEvent?: (msg: string) => void;
 }
 
+/**
+ * How much a group may change and how long it may take, for its agents: who knows the limits does not build more than is let
+ * through. Only the limits and not what is left of them, so that the text, and with it an answer that was paid for, stays the
+ * same when the group goes on.
+ */
+export function budgetText({ maxFiles, maxLines, maxWallMs }: { maxFiles?: number; maxLines?: number; maxWallMs?: number }): string {
+  const diff = [...(maxFiles !== undefined ? [`${maxFiles} file(s)`] : []), ...(maxLines !== undefined ? [`${maxLines} changed line(s)`] : [])].join(" and ");
+  const lines = [
+    ...(diff ? [`- Changes: at most ${diff}, all edits of this group together, repairs too. More than that is not merged and waits for a person.`] : []),
+    ...(maxWallMs !== undefined ? [`- Time: at most ${Math.max(1, Math.round(maxWallMs / 60_000))} minute(s) for this run of the group. What is not finished by then is stopped.`] : []),
+  ];
+  return lines.length > 0 ? `## Budget (fit the depth of your work to it)\n${lines.join("\n")}` : "";
+}
+
 /** What an engine adds to the goal's text for its agents. Empty without notes and hint, so nothing changes then. */
 export function guidanceText({ steeringNotes = [], observerHint }: Pick<FactoryEngineRunOptions, "steeringNotes" | "observerHint">): string {
   const blocks: string[] = [];

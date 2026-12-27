@@ -16,6 +16,7 @@ import { advanceBranch, budgetBell, commitExists, decisiveHalt, haltOfError, isI
 import { guidanceForRepair, observeBeforeRepair, observeFinished, type Oversight, resolveConflictWithAgents, resolvesConflicts, specialistLensesFor, takeSteeringNotes } from "./oversight.ts";
 import { artifactEdgeKey, computeGroupHash, type EffectiveOutcomes, nextBatch, resolveModeAGroupExecutionBase, resolveModeAGroupTarget, topologicalSortGroups } from "./plan.ts";
 import { recordOutcomeFriction } from "./root-cause.ts";
+import type { StopClock } from "./stop-clock.ts";
 import {
   artifactDigestsToJson,
   buildGroupPrApprovalBinding,
@@ -98,6 +99,8 @@ export interface ModeAHost {
   dependencyGuard?: DirectFixEngineOptions["dependencyGuard"];
   maxParallelGroups: number;
   abandonedPaidEffects: number;
+  /** Whether the operator wants that nothing new begins. */
+  clock: StopClock;
   settleCombination: (run: GoalRunRecord, commitSha: string) => Promise<{ run: GoalRunRecord; halt?: Halt }>;
   /** Keeps that the tests of the merged goal failed. */
   recordCombinationFriction: (run: GoalRunRecord, halt: Halt, mergedSha: string) => void;
@@ -242,6 +245,8 @@ class ModeA {
   private readonly conflicts = new Map<string, DueConflict>();
   /** Something that holds for every group stopped an engine: no money, no login, no disk. */
   private paidWorkIsOver = false;
+  /** Set when something could have begun and the operator has stopped it. */
+  private paused: string | null = null;
   private inputs: ModeAInputs | null;
   private changed: string | null;
   private remoteBase: string | null = null;
@@ -307,6 +312,15 @@ class ModeA {
   }
   private wait(g: GoalGroupRecord, kind: "approval" | "open" | "waiting", text: string): void {
     this.notes.set(g.groupId, { kind, status: "WAITING_FOR_HUMAN", problemCode: null, text });
+  }
+
+  /** Asked right before a group or a repair begins. Pull requests that are due are still opened and observed: they are finished work. */
+  private pauses(ids: string[]): boolean {
+    const why = this.host.clock.reason();
+    if (why === null) return false;
+    this.paused = why;
+    for (const id of ids) this.notes.set(id, { kind: "waiting", status: "PAUSED", problemCode: null, text: "it is next, and begins when the goal goes on" });
+    return true;
   }
 
   // --- Git and the provider --------------------------------------------------------------------------------------------
@@ -382,6 +396,7 @@ class ModeA {
   /** Nothing in here starts an agent. In the order of the plan, so what builds on a group finds it as it is now. */
   private async freeRound(): Promise<void> {
     this.remoteBase = null;
+    this.paused = null;
     this.lookAtFiles();
     for (const group of this.groups) {
       const { id } = group;
@@ -434,6 +449,7 @@ class ModeA {
       if (this.reuseEarlier(group, base.baseSha) || group.engine !== "code-node" || !this.lookAtFiles()) return;
       const stale = this.staleInputOf(group);
       if (stale) return void this.notes.set(group.id, { kind: "waiting", status: "WAITING_FOR_HUMAN", problemCode: null, text: stale.waiting });
+      if (this.pauses([group.id])) return;
       this.haltGroups([await this.makeArtifact(group, base)]);
     } catch (err) {
       if (!(err instanceof RunError)) throw err;
@@ -517,6 +533,7 @@ class ModeA {
       throw new RunError("check-failed", `Its artifact is not what the groups after it were built on, and ${why}. Put the file back, or plan the goal again.`);
     };
     if (group.engine !== "code-node") return refuse("a proof of concept that runs again reports something else");
+    if (this.pauses([group.id])) return false; // The next run finds it gone again
     const halt = await this.makeArtifact(group, { baseSha: row.baseSha!, stackParentGroupId: null, stackParentHeadSha: null }, row);
     if (halt) return refuse(`it could not be made again: ${halt.reason.replace(/\.$/, "")}`);
     return false;
@@ -657,6 +674,7 @@ class ModeA {
     const verified = await verifyCandidateOutcomes({
       rootDir: this.rootDir, store: this.store, spec, specSha, plan: verificationPlan, verificationPlanSha, executionPlanSha, planRevision: g.planRevision, runId: g.runId,
       candidateSha: g.candidateSha!, verifiedBaseSha: g.verifiedBaseSha, groupId: g.groupId, outcomeIds: this.spec(g.groupId).outcome_ids, noProofCache: opts.noProofCache, now, governor: this.host.governor,
+      recordEvidence: opts.recordEvidence, isEscalation: g.repairsUsed >= this.maxRepairs() || !this.spec(g.groupId).output_paths?.length, onEvent: opts.onEvent,
     });
     if (verified.status === "VERIFIED") {
       this.update(g, { deliveryPhase: g.prId ? "retarget_pending" : "verified_ready", deliveryProblemCode: null, deliveryProblemDetail: null });
@@ -1360,9 +1378,11 @@ class ModeA {
     const paid = ready.filter((g) => g.engine !== "code-node");
     const conflicted = free.map((g) => g.id).find((id) => this.conflicts.has(id));
     if (!conflicted && !broken && paid.length === 0) return false;
+    const next = [...new Set([...(conflicted ? [conflicted] : []), ...(broken ? [broken.groupId] : []), ...paid.map((g) => g.id)])];
+    if (this.pauses(next)) return false;
     const over = this.overBudget();
     if (over) {
-      for (const id of new Set([...(conflicted ? [conflicted] : []), ...(broken ? [broken.groupId] : []), ...paid.map((g) => g.id)])) this.notes.set(id, over);
+      for (const id of next) this.notes.set(id, over);
       return false;
     }
     if (!this.lookAtFiles()) return false;
@@ -1620,6 +1640,7 @@ class ModeA {
     const verified = await verifyCandidateOutcomes({
       rootDir, store: this.store, spec, specSha, plan: verificationPlan, verificationPlanSha, executionPlanSha, planRevision: run.planRevision, candidateSha: mergedSha, runId: run.runId, groupId: null,
       noProofCache: this.host.opts.noProofCache, now: this.host.now, governor: this.host.governor,
+      recordEvidence: this.host.opts.recordEvidence, isEscalation: true, onEvent: this.host.opts.onEvent, // No group is built any more, so a person has to look
     });
     const stay = (halt: Halt) => this.stop({ deliveryPhase: "post_merge_verifying", postMergeTreeSha: verified.treeSha, ...halt }, verified.proofs);
     const waiting = (problemCode: ProblemCode, problemDetail: string) => stay({ status: "WAITING_FOR_HUMAN", problemCode, problemDetail });
@@ -1669,6 +1690,7 @@ class ModeA {
         : `${this.changed} Run the goal again, to have the new plan approved.`;
       return { status: "WAITING_FOR_HUMAN", problemCode: "settings", problemDetail: [why, problemDetail].filter(Boolean).join(" ") };
     }
+    if (this.paused) return { status: "PAUSED", problemCode: null, problemDetail: [this.paused, problemDetail].filter(Boolean).join(" ") };
     const notes = [...this.notes].map(([groupId, note]) => ({ groupId, ...note }));
     const worst = decisiveHalt(notes.filter((n) => n.kind === "blocked").map((n) => ({ groupId: n.groupId, status: n.status, problemCode: n.problemCode ?? "other", reason: n.text })));
     if (worst) return { status: worst.status, problemCode: worst.problemCode, problemDetail };

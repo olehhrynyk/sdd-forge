@@ -232,12 +232,26 @@ function isReviewedMerge(workDir: string, tip: string, row: Pick<PendingEditReco
 export const isMergeOfEdit = (workDir: string, tip: string, edit: Pick<PendingEditRecord, "baseSha" | "reviewedTreeSha">, onto: string): boolean =>
   isReviewedMerge(workDir, tip, { reviewedTreeSha: edit.reviewedTreeSha, resultJson: JSON.stringify({ originalBase: edit.baseSha }) }, onto);
 
-/** The edit is part of the branch since `tip`. In one step, so a crash leaves it waiting or merged. */
-function saveMerge(store: GoalStore, key: GroupKey, row: PendingEditRecord, from: string, tip: string, recorded: boolean): void {
-  store.transaction(() => {
+/** The head goes on by commits of our own. False when the group has no row to keep them in yet. */
+function advanceByOwn(store: GoalStore, key: GroupKey, from: string, tip: string, own: string[]): boolean {
+  return store.transaction(() => {
     store.advanceGroupHead(key, from, tip);
+    return store.recordOwnCommits(key, own);
+  });
+}
+
+/**
+ * The edit is part of the branch since `tip`, which was found to be exactly its merge. In one step, so a crash leaves it
+ * waiting or merged. Returns the commits that it brought: the merge and the edit.
+ */
+function saveMerge(store: GoalStore, key: GroupKey, workDir: string, row: PendingEditRecord, tip: string, recorded: boolean): { own: string[]; kept: boolean } {
+  const [from, edit] = parentsOf(workDir, tip);
+  const own = [tip, edit];
+  return store.transaction(() => {
+    const kept = advanceByOwn(store, key, from, tip, own);
     store.clearPendingEdit(row);
     store.savePendingEdit({ ...withNote(row, { mergedSha: tip, recorded }), baseSha: tip });
+    return { own, kept };
   });
 }
 
@@ -255,10 +269,10 @@ export function recoverHead(opts: { store: GoalStore; key: GroupKey; workDir: st
     for (const row of store.listPendingEdits(key)) {
       if (row.taskId === CHECKPOINT_TASK) {
         if (parents.length !== 1 || !isNext(row.baseSha) || treeOf(workDir, tip) !== row.reviewedTreeSha) continue;
-        store.advanceGroupHead(key, row.baseSha, tip);
+        advanceByOwn(store, key, row.baseSha, tip, [tip]);
       } else {
         if (!noteOf(row).merging || !isReviewedMerge(workDir, tip, row, trustedSha)) continue;
-        saveMerge(store, key, row, parents[0], tip, false);
+        saveMerge(store, key, workDir, row, tip, false);
       }
       known = true;
       break;
@@ -274,11 +288,18 @@ export function recoverHead(opts: { store: GoalStore; key: GroupKey; workDir: st
 export class BranchHead {
   /** In a lane: the only commit the branch may be at. */
   private trustedSha: string | undefined;
+  /** Commits of our own from before the group had a row. See `keepOwnCommits`. */
+  private unkept: string[] = [];
 
   /** `expectedBranch` is the branch that `workDir` has to be on. A lane cannot do without it. */
   constructor(private readonly opts: { store: GoalStore; key: GroupKey; workDir: string; initiativeId: string; expectedBranch?: string; trustedSha?: string }) {
     if (opts.trustedSha !== undefined && !opts.expectedBranch) throw new RunError("settings", `The lane of group '${opts.key.groupId}' was opened without the name of its branch.`);
     this.trustedSha = opts.trustedSha;
+  }
+
+  /** To be called once the group has a row: a repair gets its row only after its first checkpoint. */
+  keepOwnCommits(): void {
+    if (this.unkept.length > 0 && this.opts.store.recordOwnCommits(this.opts.key, this.unkept)) this.unkept = [];
   }
 
   private assertBranch(): void {
@@ -323,7 +344,7 @@ export class BranchHead {
     const sha = commitCheckpoint(workDir, { stage, message, expectedBranch, initiativeId, beforeCommit });
     if (!sha) return null;
     if (this.trustedSha !== undefined) this.trustedSha = sha;
-    store.advanceGroupHead(key, from, sha);
+    if (!advanceByOwn(store, key, from, sha, [sha])) this.unkept.push(sha);
     this.current(); // Somebody can have switched the folder meanwhile. The commit is on the right branch, and saved
     return sha;
   }
@@ -391,7 +412,8 @@ export class BranchHead {
       if (this.trustedSha !== undefined) throw this.moved(tip);
       return;
     }
-    saveMerge(store, key, row, parentsOf(workDir, tip)[0], tip, true);
+    const { own, kept } = saveMerge(store, key, workDir, row, tip, true);
+    if (!kept) this.unkept.push(...own);
     if (this.trustedSha !== undefined) this.trustedSha = tip;
   }
 }

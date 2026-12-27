@@ -90,7 +90,7 @@ const VERSION_7_COLUMNS: Record<string, Record<string, string>> = {
   approvals: { group_id: "TEXT" },
 };
 const ATTRIBUTION_COLUMNS = { preventable_at: "TEXT", root_cause_fingerprint: "TEXT", root_cause_category: "TEXT" };
-const VERSION_9_COLUMNS: Record<string, Record<string, string>> = { settled_findings: ATTRIBUTION_COLUMNS, provisional_findings: ATTRIBUTION_COLUMNS };
+const VERSION_9_COLUMNS: Record<string, Record<string, string>> = { settled_findings: ATTRIBUTION_COLUMNS, provisional_findings: ATTRIBUTION_COLUMNS, goal_groups: { own_commits_json: "TEXT" } };
 const LATER_TABLES = ["goal_steering_notes", "goal_observer_events", "goal_friction_events", "evidence_recordings", "goal_delivery_history"];
 /** The columns of the delivery fields that `fields` names, with their values. */
 const deliveryColumnsIn = (fields: GoalGroupDeliveryFields): Array<{ column: string; value: string | number | null }> =>
@@ -304,6 +304,9 @@ export function artifactDigestsOf(group: Pick<GoalGroupRecord, "artifactDigestsJ
   return value as Record<string, string>;
 }
 
+/** The commits that were surely made for a `direct-fix` group. Of what cannot be read nothing is believed: then a commit counts as somebody else's. */
+export const ownCommitsOf = ({ ownCommitsJson }: Pick<GoalGroupRecord, "ownCommitsJson">): string[] => jsonOr<string[]>(ownCommitsJson ?? "[]", [], isTexts);
+
 /** A finding as an engine reports it. The store knows the goal and the initiative when they are left out. */
 export interface SettledFindingInput extends FindingAttribution {
   summary: string;
@@ -354,6 +357,24 @@ export interface EffectBudget {
 export type EffectReservation =
   | { kind: "granted"; effectId: string; usd: number; capUsd: number }
   | { kind: "wait" | "exceeded"; settledUsd: number; pendingUsd: number };
+
+export interface EvidenceReservationInput {
+  runId: string;
+  goalId: string;
+  groupId?: string | null;
+  clusterFingerprint: string;
+  mode: string;
+  pendingDir: string;
+  /** The most that this recording may have in the end. */
+  reserveBytes: number;
+  /** Of the run, with those that are under way. */
+  maxVideosPerRun: number;
+  maxTotalBytes: number;
+  /** This process when left out. */
+  pid?: number;
+  processStartTime?: string | null;
+}
+export type EvidenceReservation = { allowed: true; recordingId: string } | { allowed: false; reason: "already_captured" | "video_count_quota" | "bytes_quota" };
 
 /** Which provisional findings of a run. What is left out matches all. */
 export interface ProvisionalFindingFilter {
@@ -661,6 +682,7 @@ export function mapGroupRow(row: Record<string, unknown>): GoalGroupRecord {
     branchName: textOrNull(row.branch_name),
     integratedSha: textOrNull(row.integrated_sha),
     integrationIntentJson: textOrNull(row.integration_intent_json),
+    ownCommitsJson: textOrNull(row.own_commits_json),
     deliveryPhase: String(row.delivery_phase ?? "none") as GoalGroupDeliveryPhase,
     deliveryAttempt: Number(row.delivery_attempt ?? 0),
     deliveryBranchName: textOrNull(row.delivery_branch_name),
@@ -1886,6 +1908,17 @@ export class GoalStore {
     });
   }
 
+  /** Keeps which commits the engine of a group made itself. False when the group has no row yet: then nothing was written. */
+  recordOwnCommits(key: { runId: string; planRevision: number; groupId: string }, shas: string[]): boolean {
+    return this.transaction(() => {
+      const group = this.getGroup(key.runId, key.planRevision, key.groupId);
+      if (!group) return false;
+      const own = [...new Set([...ownCommitsOf(group), ...shas])];
+      this.db.query("UPDATE goal_groups SET own_commits_json = ? WHERE run_id = ? AND plan_revision = ? AND group_id = ?").run(JSON.stringify(own), key.runId, key.planRevision, key.groupId);
+      return true;
+    });
+  }
+
   /**
    * Finds a previously completed effect matching logical step + input digest so resume never replays
    * a completed paid call (Finding #13).
@@ -2780,6 +2813,73 @@ export class GoalStore {
       });
       return saved;
     });
+  }
+
+  /**
+   * Sets aside the room for one recording and writes down who makes it, both or neither. In one `BEGIN IMMEDIATE`, so groups
+   * and processes that ask at the same time get at most one recording for each run and cluster, and never more than the
+   * limits together. The unique index of the table says the same once more. Call it before the pending folder is made.
+   */
+  reserveEvidenceRecording(input: EvidenceReservationInput): EvidenceReservation {
+    const { runId, goalId, groupId = null, clusterFingerprint, mode, pendingDir, reserveBytes, maxVideosPerRun, maxTotalBytes, pid = process.pid } = input;
+    if (![reserveBytes, maxVideosPerRun, maxTotalBytes].every(isCount) || reserveBytes === 0) throw new RunError("settings", "The limits of recordings are whole numbers of 0 or more, and a recording needs some room.");
+    const processStartTime = input.processStartTime === undefined ? getProcessStartTime(pid) : input.processStartTime; // `ps` can take seconds, so not in the transaction
+    return this.transaction((): EvidenceReservation => {
+      const { taken, used, bytes } = this.db
+        .query(`
+          SELECT COALESCE(SUM(cluster_fingerprint = ?), 0) AS taken, COUNT(*) AS used,
+                 COALESCE(SUM(CASE WHEN status = 'promoted' THEN artifact_bytes ELSE reserved_bytes END), 0) AS bytes
+          FROM evidence_recordings
+          WHERE run_id = ? AND status IN ('recording', 'promoted')
+        `)
+        .get(clusterFingerprint, runId) as { taken: number; used: number; bytes: number };
+      if (taken > 0) return { allowed: false, reason: "already_captured" };
+      if (used >= maxVideosPerRun) return { allowed: false, reason: "video_count_quota" };
+      if (bytes + reserveBytes > maxTotalBytes) return { allowed: false, reason: "bytes_quota" };
+      const recordingId = crypto.randomUUID();
+      const at = this.now().toISOString();
+      this.db
+        .query(`
+          INSERT INTO evidence_recordings (
+            recording_id, run_id, goal_id, group_id, cluster_fingerprint, mode, status, pending_dir, reserved_bytes, artifact_bytes, pid, process_start_time, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'recording', ?, ?, 0, ?, ?, ?, ?)
+        `)
+        .run(recordingId, runId, goalId, groupId, clusterFingerprint, mode, pendingDir, reserveBytes, pid, processStartTime, at, at);
+      return { allowed: true, recordingId };
+    });
+  }
+
+  /** Before the finished file is moved to its place: which file that is. After a crash in between, `reconcileStaleRecordings` knows it by that. */
+  noteEvidenceArtifact(input: { recordingId: string; artifactPath: string; artifactBytes: number; sha256: string }): void {
+    this.settleRecording(input.recordingId, "artifact_path = ?, artifact_bytes = ?, sha256 = ?", [input.artifactPath, input.artifactBytes, input.sha256], input.artifactBytes);
+  }
+
+  /** The file is in its place. From now on its real size counts, and it stays the only recording of its cluster. */
+  promoteEvidenceRecording(input: { recordingId: string; artifactPath: string; artifactBytes: number; sha256: string }): void {
+    this.settleRecording(input.recordingId, "status = 'promoted', artifact_path = ?, artifact_bytes = ?, sha256 = ?, reserved_bytes = 0", [input.artifactPath, input.artifactBytes, input.sha256], input.artifactBytes);
+  }
+
+  private settleRecording(recordingId: string, change: string, values: Array<string | number>, artifactBytes: number): void {
+    if (!isCount(artifactBytes) || artifactBytes === 0) throw new RunError("environment", `Recording '${recordingId}' has no content.`);
+    const { changes } = this.db
+      .query(`UPDATE evidence_recordings SET ${change}, updated_at = ? WHERE recording_id = ? AND status = 'recording' AND reserved_bytes >= ?`)
+      .run(...values, this.now().toISOString(), recordingId, artifactBytes);
+    if (changes === 0) throw new RunError("environment", `Recording '${recordingId}' is not under way any more, or is larger than the room that was set aside for it.`);
+  }
+
+  /** Gives its room and its cluster back. One that is finished stays: false. */
+  failEvidenceRecording({ recordingId, status }: { recordingId: string; status: "failed" | "abandoned" }): boolean {
+    return this.db
+      .query("UPDATE evidence_recordings SET status = ?, reserved_bytes = 0, artifact_path = NULL, artifact_bytes = 0, sha256 = NULL, updated_at = ? WHERE recording_id = ? AND status = 'recording'")
+      .run(status, this.now().toISOString(), recordingId).changes > 0;
+  }
+
+  /** The oldest first. */
+  listEvidenceRecordings(filter: { runId?: string; status?: string } = {}): EvidenceRecordingRecord[] {
+    const rows = this.db
+      .query("SELECT * FROM evidence_recordings WHERE run_id = COALESCE(?, run_id) AND status = COALESCE(?, status) ORDER BY rowid ASC")
+      .all(filter.runId ?? null, filter.status ?? null) as Array<Record<string, unknown>>;
+    return rows.map(mapEvidenceRecordingRow);
   }
 
   transaction<T>(fn: () => T): T {

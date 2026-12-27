@@ -1,20 +1,22 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: ca9864df60076d428791f7a293bb4cd24b451e8d1dc009db0f5a17a5b29c78d2
-// body-sha256: d942bc549da9acb87512afe2a5e94c003053cfc1965b44a097bf743330189f94
+// source-sha256: 5cb42ef86f724002d966e6a469a3f0c486dc03b9ce55a533791fa9be577654f4
+// body-sha256: ee1169a67d63d1ef69be0694079eadfbe866f5ef1d95ca41b98c0d7304618bfe
 // bun-version: 1.3.14
 // @bun
 
 // src/qa-cli.ts
 import { Database as Database3 } from "bun:sqlite";
 import fs12 from "fs";
-import os3 from "os";
+import os4 from "os";
 import path13 from "path";
 
 // src/black-box-qa.ts
 import { Database as Database2 } from "bun:sqlite";
+import crypto7 from "crypto";
 import fs11 from "fs";
+import os3 from "os";
 import path12 from "path";
 
 // src/run-command.ts
@@ -4611,13 +4613,86 @@ function ensureSelfGitignoredEvidenceDir(reportRootAbs, opts) {
   if (!fs9.existsSync(gitignoreCheck.absPath) || fs9.readFileSync(gitignoreCheck.absPath, "utf8") !== desiredIgnore) {
     fs9.writeFileSync(gitignoreCheck.absPath, desiredIgnore, "utf8");
   }
-  if (opts?.cleanPending ?? true) {
+  if (opts?.cleanPending ?? false) {
     const pendingCheck = resolveConfinedRepoPath(evidenceRoot, ".pending", "evidence/.pending");
     if (pendingCheck.ok && fs9.existsSync(pendingCheck.absPath)) {
       fs9.rmSync(pendingCheck.absPath, { recursive: true, force: true });
     }
   }
   return evidenceRoot;
+}
+var PENDING = ".pending";
+var MAX_SEGMENT_CHARS = 100;
+function safePendingSegment(raw, label) {
+  if (!raw.trim())
+    throw new Error(`Invalid ${label}: it is empty.`);
+  const safe = raw.replace(/[^a-zA-Z0-9._-]/g, "-").replace(/^\.+/, "").slice(0, MAX_SEGMENT_CHARS);
+  return safe === raw ? safe : `${safe || "id"}-${sha256Buffer(Buffer.from(raw)).slice(0, 8)}`;
+}
+function scopedPendingDirPath(reportRootAbs, runId, scopeId) {
+  return path10.join(path10.resolve(reportRootAbs), "evidence", PENDING, safePendingSegment(runId, "run id"), safePendingSegment(scopeId, "scope id"));
+}
+function createScopedPendingDir(reportRootAbs, runId, scopeId) {
+  const evidenceRoot = ensureSelfGitignoredEvidenceDir(reportRootAbs, { cleanPending: false });
+  const dir = scopedPendingDirPath(reportRootAbs, runId, scopeId);
+  const assertConfined = () => {
+    const check = resolveConfinedRepoPath(evidenceRoot, path10.relative(evidenceRoot, dir), "evidence/.pending dir");
+    if (!check.ok)
+      throw new Error(check.error);
+  };
+  assertConfined();
+  for (let tries = 1;; tries++) {
+    try {
+      fs9.mkdirSync(dir, { recursive: true, mode: 448 });
+      break;
+    } catch (err) {
+      if (err.code !== "ENOENT" || tries >= 3)
+        throw err;
+    }
+  }
+  assertConfined();
+  return dir;
+}
+function isScopedPendingDir(evidenceRootAbs, dirAbs) {
+  const rel = path10.relative(path10.join(evidenceRootAbs, PENDING), path10.resolve(dirAbs));
+  const parts = rel.split(path10.sep);
+  if (parts.length !== 2 || path10.isAbsolute(rel) || parts.some((part) => !part || part.startsWith(".")))
+    return false;
+  return resolveConfinedRepoPath(path10.dirname(evidenceRootAbs), path10.relative(path10.dirname(evidenceRootAbs), path10.resolve(dirAbs)), "evidence/.pending dir").ok;
+}
+function removeScopedPendingDir(reportRootAbs, pendingDirAbs) {
+  const evidenceRoot = path10.join(path10.resolve(reportRootAbs), "evidence");
+  if (!fs9.existsSync(evidenceRoot))
+    return;
+  if (!isScopedPendingDir(evidenceRoot, pendingDirAbs)) {
+    throw new Error(`Refused to remove '${redactQaText(pendingDirAbs, 160)}': it is not the folder of one recording in ${PENDING}/<run>/<scope>.`);
+  }
+  fs9.rmSync(pendingDirAbs, { recursive: true, force: true });
+  try {
+    fs9.rmdirSync(path10.dirname(path10.resolve(pendingDirAbs)));
+  } catch {}
+}
+function cleanStalePendingDirs(evidenceRootAbs, isEntryLive) {
+  const evidenceRoot = path10.resolve(evidenceRootAbs);
+  const foldersIn = (dir) => {
+    try {
+      return fs9.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.isSymbolicLink()).map((e) => e.name).sort();
+    } catch {
+      return [];
+    }
+  };
+  const removed = [];
+  const pendingRoot = path10.join(evidenceRoot, PENDING);
+  for (const runId of foldersIn(pendingRoot)) {
+    for (const scopeId of foldersIn(path10.join(pendingRoot, runId))) {
+      const dir = path10.join(pendingRoot, runId, scopeId);
+      if (!isScopedPendingDir(evidenceRoot, dir) || isEntryLive(runId, scopeId))
+        continue;
+      removeScopedPendingDir(path10.dirname(evidenceRoot), dir);
+      removed.push(`${runId}/${scopeId}`);
+    }
+  }
+  return removed;
 }
 function measureDirBytes(dirAbs) {
   let total = 0;
@@ -6418,7 +6493,32 @@ async function createReadOnlyDataAdapter(targetRoot, dataCfg, probe, opts) {
     skipped: { surface: "data", adapter: String(engine), reason: `Unsupported data engine '${String(engine)}'.` }
   };
 }
+var QA_HOST_TAG = crypto7.createHash("sha256").update(os3.hostname()).digest("hex").slice(0, 8);
+var newPendingRunId = () => `qa-${QA_HOST_TAG}-${process.pid}-${crypto7.randomBytes(4).toString("hex")}`;
+function isPendingRunLive(runId) {
+  const [, host, pid] = /^qa-([0-9a-f]{8})-(\d+)-[0-9a-f]{8}$/.exec(runId) ?? [];
+  if (host !== QA_HOST_TAG)
+    return true;
+  try {
+    process.kill(Number(pid), 0);
+    return true;
+  } catch (err) {
+    return err.code !== "ESRCH";
+  }
+}
 async function runBlackBoxQa(options) {
+  const pending = { runId: newPendingRunId(), dirs: new Set };
+  try {
+    return await runQaSurfaces(options, pending);
+  } finally {
+    for (const dir of pending.dirs) {
+      try {
+        removeScopedPendingDir(pending.reportRootAbs, dir);
+      } catch {}
+    }
+  }
+}
+async function runQaSurfaces(options, pending) {
   const absRoot = path12.resolve(options.targetRoot);
   const probe = options.binaryProbe ?? defaultBinaryProbe(absRoot);
   const detected = detectQaEnvironment(absRoot, probe);
@@ -6515,7 +6615,8 @@ async function runBlackBoxQa(options) {
     }
     resolvedReportRootAbs = preCheck.absPath;
     if (recordEvidence) {
-      ensureSelfGitignoredEvidenceDir(resolvedReportRootAbs);
+      pending.reportRootAbs = resolvedReportRootAbs;
+      cleanStalePendingDirs(ensureSelfGitignoredEvidenceDir(resolvedReportRootAbs), isPendingRunLive);
     }
   }
   const requirements = fileCfg.requirements && fileCfg.requirements.length > 0 ? fileCfg.requirements : detected.detectedFiles.requirements;
@@ -6819,7 +6920,8 @@ async function runBlackBoxQa(options) {
             let cmd = [pwBin, "test", specConfined.absPath, "--reporter=line"];
             let runPendingDir;
             if (recordEvidence && resolvedReportRootAbs) {
-              runPendingDir = path12.join(resolvedReportRootAbs, "evidence", ".pending", `pw-run-${pwRunIdx}`);
+              runPendingDir = createScopedPendingDir(resolvedReportRootAbs, pending.runId, `pw-run-${pwRunIdx}`);
+              pending.dirs.add(runPendingDir);
               cmd = preparePlaywrightRecordingInvocation(pwBin, specConfined.absPath, runPendingDir, {
                 recordTrace,
                 recordVideo
@@ -7183,7 +7285,7 @@ async function runBlackBoxQa(options) {
   });
   if (recordEvidence && resolvedReportRootAbs) {
     const quota = createEvidenceQuotaState();
-    const runTag = `run-${Date.now()}`;
+    const runTag = `run-${Date.now()}-${pending.runId.slice(-8)}`;
     const verifiedFindings = report.findings.filter((f) => f.status === "verified");
     if (verifiedFindings.length > 0) {
       const evidenceRoot = ensureSelfGitignoredEvidenceDir(resolvedReportRootAbs, { cleanPending: false });
@@ -7198,12 +7300,6 @@ async function runBlackBoxQa(options) {
         }
       }
       pruneEvidenceDirectory(evidenceRoot);
-    } else if (playwrightPendingDirAbs && fs11.existsSync(playwrightPendingDirAbs)) {
-      fs11.rmSync(playwrightPendingDirAbs, { recursive: true, force: true });
-    }
-    const pendingRoot = path12.join(resolvedReportRootAbs, "evidence", ".pending");
-    if (fs11.existsSync(pendingRoot)) {
-      fs11.rmSync(pendingRoot, { recursive: true, force: true });
     }
   }
   let jsonPath;
@@ -7347,7 +7443,7 @@ async function runQaCli(argv, opts = {}) {
     return 0;
   }
   if (qaAction === "self-test") {
-    const tmpDir = fs12.mkdtempSync(path13.join(os3.tmpdir(), "black-box-qa-selftest-"));
+    const tmpDir = fs12.mkdtempSync(path13.join(os4.tmpdir(), "black-box-qa-selftest-"));
     let srv = null;
     const checks = [];
     const record = (name, ok, detail) => checks.push({ name, ok, detail });

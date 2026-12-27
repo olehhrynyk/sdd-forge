@@ -1,11 +1,12 @@
 import { redactSecrets, redactSensitiveText } from "../factory/ui-model.ts";
 import { decodeObserverHint, SELF_ARTIFACT_KEY } from "./engines/artifacts.ts";
 import { readGoalStoreSnapshot, type GoalStoreSnapshot } from "./readonly-store.ts";
-import { sha256Text } from "./spec.ts";
+import { loadGoalBundle, sha256Text } from "./spec.ts";
 import { artifactDigestsOf, type GoalStore, type SettledFindingInput } from "./store.ts";
 import type {
   EscalationDossier,
   EscalationDossierGroup,
+  FailureLayer,
   GoalFrictionMetadata,
   GoalGroupRecord,
   GoalRunRecord,
@@ -15,6 +16,7 @@ import type {
   RootCauseCategory,
   RootCauseCluster,
   RootCauseFingerprint,
+  VerificationKind,
 } from "./types.ts";
 
 // --- What a failure is about ------------------------------------------------------------------------------------------
@@ -208,6 +210,27 @@ function preventableAtOf(input: RootCauseInput, { category }: Diagnosis): Preven
   return code === "review-blocked" ? "skill" : BY_CATEGORY[category];
 }
 
+/** Which part of the machinery a code is about. The others say that the work was checked, unless the text is about the computer. */
+const LAYER_OF_CODE: Partial<Record<string, FailureLayer>> = {
+  ...Object.fromEntries(["environment", "vendor-limit", "budget", "busy", "agent-timeout", "agent-failed", "sdd-crashed"].map((code) => [code, "harness"])),
+  ...Object.fromEntries(["repair-gave-up", "stalled", "no-change", "review-blocked"].map((code) => [code, "loop"])),
+  ...Object.fromEntries(["input-drift", "plan", "tasks-collided", "oss-unapproved", "settings", "oversize", "out-of-scope", "BASE_REFRESH_LIMIT", "MERGE_CONFLICT", "DELTA_VIOLATION"].map((code) => [code, "graph"])),
+  ...Object.fromEntries(["merge-refused", "local-changes", "decision-restored", "run-interrupted", "unknown-effect"].map((code) => [code, "state"])),
+};
+/** As the coordinator says it of an artifact or a checkpoint that is not what was saved. */
+const IS_LOST_STATE = /\b(?:artifact|checkpoint)s?\b[^\n]{0,200}\b(?:not what|cannot be used|made again|missing|gone|stale)\b/i;
+
+function failureLayerOf(input: RootCauseInput, { category }: Diagnosis): FailureLayer {
+  const code = input.problemCode ?? "";
+  const known = LAYER_OF_CODE[code];
+  if (known) return known;
+  const text = [input.summary, input.detail].filter(Boolean).join("\n").slice(0, MAX_TEXT_CHARS);
+  if (IS_OVERSIZE.test(text)) return "graph";
+  // The report of a check is an artifact too, so only where the coordinator itself speaks
+  if (isDeliveryCode(code) || (code === "check-failed" && IS_LOST_STATE.test(text))) return "state";
+  return category === "environment" ? "harness" : "verification";
+}
+
 /** The same cause gives the same fingerprint, in every run and on every computer. No secret is part of it. */
 export function fingerprintRootCause(input: RootCauseInput): RootCauseFingerprint {
   const found = diagnose(input);
@@ -218,6 +241,7 @@ export function fingerprintRootCause(input: RootCauseInput): RootCauseFingerprin
     normalizedSignature,
     confidence: found.exact && normalizedSignature ? "exact" : "suspected_related",
     preventableAt: preventableAtOf(input, found),
+    failureLayer: failureLayerOf(input, found),
   };
 }
 
@@ -272,12 +296,12 @@ export interface RootCauseItem {
 export function clusterRootCauses(items: RootCauseItem[]): RootCauseCluster[] {
   const clusters = new Map<string, RootCauseCluster & { subjects: Set<string> }>();
   for (const { source, summary, rootCause, subjects = [] } of items) {
-    const { fingerprint, category, preventableAt, confidence, normalizedSignature } = rootCause;
+    const { fingerprint, category, preventableAt, failureLayer, confidence, normalizedSignature } = rootCause;
     const isExact = confidence === "exact";
     // Two failures that say nothing have nothing in common
     const id = isExact ? fingerprint : `suspected-${fingerprint}${normalizedSignature ? "" : `-${clusters.size + 1}`}`;
     const known = clusters.get(id);
-    const cluster = known ?? { id, fingerprint, category, preventableAt, confidence, count: 0, sources: [], sampleSummary: summary, relatedClusterIds: [], subjects: new Set<string>() };
+    const cluster = known ?? { id, fingerprint, category, preventableAt, failureLayer, confidence, count: 0, sources: [], sampleSummary: summary, relatedClusterIds: [], subjects: new Set<string>() };
     cluster.count++;
     if (!cluster.sources.includes(source)) cluster.sources.push(source);
     for (const subject of subjects) cluster.subjects.add(subject);
@@ -311,15 +335,53 @@ const isRepairRow = (g: GoalGroupRecord): boolean => /^__repair_.*__$/.test(g.gr
 const problemOf = (g: GoalGroupRecord): boolean => Boolean(g.deliveryProblemCode || g.deliveryProblemDetail) && g.deliveryPhase !== "merged";
 const isAboutSignoff = (run: GoalRunRecord): boolean => run.problemCode === "other" && /\bsign-off\b/i.test(run.problemDetail ?? "");
 
+interface CurrentProof {
+  proof: OutcomeProofRecord;
+  earlier: OutcomeProofRecord[];
+  /** Whether it is about the files that are delivered. False: they have changed since, or there is no finished candidate. */
+  isCurrent: boolean;
+}
+
 /** What every outcome says now, and what the same check said before. A proof of the files that are delivered comes before a newer one of others. */
-function currentProofs({ run, proofs, groups }: GoalStoreSnapshot): Array<{ proof: OutcomeProofRecord; earlier: OutcomeProofRecord[] }> {
+function currentProofs({ run, proofs, groups }: GoalStoreSnapshot): CurrentProof[] {
   const trees = new Set([run?.postMergeTreeSha ?? run?.candidateTreeSha, ...(run?.postMergeTreeSha ? [] : groups.filter((g) => g.planRevision === run?.planRevision).map((g) => g.candidateTreeSha))]);
   const ofPlan = proofs.filter((p) => p.verificationPlanSha === run?.verificationPlanSha).sort((a, b) => a.verifiedAt.localeCompare(b.verifiedAt));
   return [...new Set(ofPlan.map((p) => p.outcomeId))].sort().map((outcomeId) => {
     const all = ofPlan.filter((p) => p.outcomeId === outcomeId);
     const proof = all.findLast((p) => trees.has(p.treeSha)) ?? all.at(-1)!;
-    return { proof, earlier: all.filter((p) => p !== proof && p.verdict !== "PASS") };
+    return { proof, earlier: all.filter((p) => p !== proof && p.verdict !== "PASS"), isCurrent: trees.has(proof.treeSha) };
   });
+}
+
+/** The outcomes that the run has to prove, and how: as they were approved, or else as the goal's files have them. Empty when neither says it. */
+function plannedOutcomes({ run, planApprovals }: GoalStoreSnapshot, rootDir: string): Array<{ id: string; kind: VerificationKind | null }> {
+  const sha = run?.verificationPlanSha;
+  if (!run || !sha) return [];
+  try {
+    const approved = planApprovals.findLast((a) => a.verificationPlanSha === sha && a.verificationPlanJson)?.verificationPlanJson;
+    const files = approved ? null : loadGoalBundle(rootDir, run.goalId);
+    const plan = approved ? (JSON.parse(approved) as { bindings: Array<{ outcome_id: string; verification_kind: VerificationKind }> }) : files?.verificationPlanSha === sha ? files.verificationPlan : null;
+    return (plan?.bindings ?? []).map((b) => ({ id: String(b.outcome_id), kind: b.verification_kind }));
+  } catch {
+    return []; // What was checked is left to go by
+  }
+}
+
+/** What is proven, what is not, and what nobody has looked at: that is neither passed nor failed. */
+function describeOutcomes(snapshot: GoalStoreSnapshot, rootDir: string): Pick<EscalationDossier, "passedOutcomes" | "remainingOutcomes" | "unverifiedGaps"> {
+  const planned = new Map(plannedOutcomes(snapshot, rootDir).map(({ id, kind }) => [id, kind]));
+  const proofs = new Map(currentProofs(snapshot).map((p) => [p.proof.outcomeId, p]));
+  const ids = [...new Set([...planned.keys(), ...proofs.keys()])].sort();
+  const isPassed = (id: string): boolean => proofs.get(id)?.isCurrent === true && proofs.get(id)?.proof.verdict === "PASS";
+  const gapOf = (id: string): string[] => {
+    const { proof, isCurrent } = proofs.get(id) ?? {};
+    if (planned.get(id) === "human_signoff") return [`${id}: human_signoff, a person has to look at it`];
+    if (!proof) return [`${id}: NOT_RUN`];
+    if (!isCurrent) return [`${id}: NOT_RUN on the files as they are now (${proof.verdict} at ${proof.candidateSha.slice(0, 8)} before)`];
+    return proof.verdict === "INCONCLUSIVE" ? [`${id}: INCONCLUSIVE`] : [];
+  };
+  const remaining = ids.filter((id) => !isPassed(id));
+  return { passedOutcomes: ids.filter(isPassed).map((id) => clean(id)), remainingOutcomes: remaining.map((id) => clean(id)), unverifiedGaps: remaining.flatMap(gapOf).map((gap) => clean(gap)) };
 }
 
 function failuresOf(snapshot: GoalStoreSnapshot): RootCauseItem[] {
@@ -370,6 +432,7 @@ function nextCommandsOf(snapshot: GoalStoreSnapshot): string[] {
   const steer = (groupId?: string) => `sdd goal steer ${id} --note "<guidance>"${groupId ? ` --group ${inShell(groupId)}` : ""}`;
   const isMerged = run.deliveryPhase === "post_merge_verifying" || run.deliveryPhase === "delivered";
   if (run.status === "PLAN_GATE") return [approve("gate_plan"), resume];
+  if (run.status === "PAUSED") return [resume]; // The operator stopped it. Why is in `problemDetail`
   if (run.status === "VERIFIED") return [approve(run.deliveryMode === "mode_b_pr" ? "gate_open_pr" : "gate_6_promote"), resume];
   if (!isHaltedGoal(run.status)) return [];
   if (run.status === "BUDGET_EXCEEDED") return [`${resume} --max-cost <usd>`];
@@ -421,12 +484,12 @@ function describeGroup(g: GoalGroupRecord): EscalationDossierGroup {
 }
 
 /**
- * Why a goal stopped and what to do about it, from its database alone. Reads and nothing else: no lock, no upgrade, no
+ * Why a goal stopped and what to do about it, from its database, and from its files only which outcomes it has. Reads and nothing else: no lock, no upgrade, no
  * folder, so it also works while the goal runs and in a checkout that nobody may write to.
  */
 export function buildEscalationDossier({ rootDir, projectId, goalId }: { rootDir: string; projectId: string; goalId: string }): EscalationDossier {
   const snapshot = readGoalStoreSnapshot(rootDir, projectId, goalId);
-  const nothing = { goalId: clean(goalId), error: null, schemaVersion: null, run: null, rootCauses: [], groups: [], observerDecisions: [], steeringNotes: [], nextCommands: [] };
+  const nothing = { goalId: clean(goalId), error: null, schemaVersion: null, run: null, rootCauses: [], passedOutcomes: [], remainingOutcomes: [], unverifiedGaps: [], priorAttempts: 0, groups: [], observerDecisions: [], steeringNotes: [], nextCommands: [] };
   if (!snapshot.ok) {
     return snapshot.reason === "not_found" ? { ...nothing, state: "not_started" } : { ...nothing, state: "unreadable", error: clean(snapshot.error ?? "unknown error") };
   }
@@ -445,6 +508,8 @@ export function buildEscalationDossier({ rootDir, projectId, goalId }: { rootDir
       problemCode: run.problemCode, problemDetail: cleanOrNull(run.problemDetail, MAX_DETAIL_CHARS), updatedAt: run.updatedAt,
     },
     rootCauses: clusterRootCauses(failuresOf(snapshot)).map((c) => ({ ...c, sources: c.sources.map((source) => clean(source)), sampleSummary: clean(c.sampleSummary) })),
+    ...describeOutcomes(snapshot, rootDir),
+    priorAttempts: run.repairsUsed + currentGroups(snapshot).reduce((sum, g) => sum + g.repairsUsed, 0),
     groups: currentGroups(snapshot).map(describeGroup),
     observerDecisions: snapshot.observerEvents.slice(-SHOWN_DECISIONS).map((e) => {
       const { hint, lenses } = decodeObserverHint(e.hint);
@@ -463,7 +528,7 @@ export function buildEscalationDossier({ rootDir, projectId, goalId }: { rootDir
 }
 
 const describeCause = (c: RootCauseCluster): string =>
-  `[${c.category}] ${c.count}x, ${c.confidence === "exact" ? "certain" : "suspected"}, preventable at: ${c.preventableAt} — ${c.sampleSummary}`;
+  `[${c.category}] ${c.count}x, ${c.confidence === "exact" ? "certain" : "suspected"}, preventable at: ${c.preventableAt}, layer: ${c.failureLayer} — ${c.sampleSummary}`;
 
 /** For `sdd goal dossier`. */
 export function renderEscalationDossier(dossier: EscalationDossier): string {
@@ -485,6 +550,12 @@ export function renderEscalationDossier(dossier: EscalationDossier): string {
       `${i + 1}. ${describeCause(c)}`,
       `   in: ${c.sources.join(", ")}${c.relatedClusterIds.length > 0 ? ` | may be related to: ${c.relatedClusterIds.map((id) => `#${dossier.rootCauses.findIndex((other) => other.id === id) + 1}`).join(", ")}` : ""} | ${c.fingerprint}`,
     ])),
+    ...section("Outcomes", [
+      ...(dossier.passedOutcomes.length > 0 ? [`passed: ${dossier.passedOutcomes.join(", ")}`] : []),
+      ...(dossier.remainingOutcomes.length > 0 ? [`remaining: ${dossier.remainingOutcomes.join(", ")}`] : []),
+      ...(dossier.unverifiedGaps.length > 0 ? ["not verified, so neither passed nor failed:", ...dossier.unverifiedGaps.map((gap) => `  ${gap}`)] : []),
+      `prior attempts: ${dossier.priorAttempts} repair(s)`,
+    ]),
     ...section("Groups", dossier.groups.flatMap(groupLine)),
     ...section("Observer", dossier.observerDecisions.map((d) => `${d.groupId}: ${d.action} — ${d.reason}${d.hint ? ` Hint: ${d.hint}` : ""}${d.lenses.length > 0 ? ` Lenses: ${d.lenses.join(", ")}` : ""}${d.suggestedPlanAdjustment ? ` Suggested change of the plan (not made): ${d.suggestedPlanAdjustment}` : ""}`)),
     ...section("Notes", dossier.steeringNotes.map((n) => `#${n.id} for ${n.groupId ? `group ${n.groupId}` : "the whole goal"} by ${n.actor}, ${n.consumedByGroup ? `given to ${n.consumedByGroup}` : "not given to an agent yet"}: ${n.note}`)),

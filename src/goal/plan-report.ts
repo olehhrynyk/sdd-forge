@@ -6,6 +6,7 @@ import type { FactoryDriverId, LoadedProject } from "../types.ts";
 import type { ArchitectDrafts } from "./architect.ts";
 import { decodeObserverHint, isArtifactOnlyEngine } from "./engines/artifacts.ts";
 import { defaultReportPath, withPocRole } from "./engines/poc.ts";
+import { findModeATransitiveArtifactWarnings } from "./plan.ts";
 import type { GoalGroupRecord, GoalGroupSpec, GoalObserverEventRecord, GoalSpec, GoalSteeringNoteRecord } from "./types.ts";
 
 /** What a person has to see before they approve `gate_plan`: from then on these commands run on their machine, and this is what it may cost. */
@@ -94,6 +95,7 @@ export function formatDraftedPlan(goalId: string, drafts: Pick<ArchitectDrafts, 
   const { executionPlan, verificationPlan, checkers, paths } = drafts;
   const proposals = executionPlan.oss_proposals ?? [];
   const { intent_restatement: intent, assumptions_and_unknowns: assumptions = [] } = executionPlan;
+  const warnings = findModeATransitiveArtifactWarnings(executionPlan);
   const total = estimates.reduce((sum, e) => sum + e.planForUsd, 0);
   return [
     `Drafted plan for '${goalId}' (${executionPlan.groups.length} group(s), delivery=${executionPlan.delivery_mode}): ${paths.draftsDir}`,
@@ -115,6 +117,7 @@ export function formatDraftedPlan(goalId: string, drafts: Pick<ArchitectDrafts, 
     }),
     ...(executionPlan.whole_goal_outcome_ids?.length ? [`  whole goal: ${executionPlan.whole_goal_outcome_ids.map(visible).join(", ")} (verified after all groups are in)`] : []),
     ...(executionPlan.groups.length > 1 ? [`  all groups: plan for ${usd(total)}`] : []),
+    ...(warnings.length > 0 ? ["", "Warnings:", ...warnings.map((w) => `  - ${oneLine(w)}`)] : []),
     "",
     "Checks. Approving the plan runs these commands on this machine:",
     ...verificationPlan.bindings.flatMap((b) => [

@@ -1,5 +1,7 @@
 import { Database } from "bun:sqlite";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { buildMinimalSubprocessEnv, callMcpToolSync, type McpServerSpec } from "./mcp-client.ts";
 import { type CommandResult, runCommand } from "./run-command.ts";
@@ -15,12 +17,15 @@ import { ApiSpec, MAX_OPENAPI_BYTES } from "./qa-openapi.ts";
 import { QaCheckLog, type QaHttpError, type QaHttpResponse, type QaLogin, type QaRequest, type QaRequestOptions } from "./qa-probe.ts";
 import { runUiChecks, type QaUiPageCheck } from "./qa-ui.ts";
 import {
+  cleanStalePendingDirs,
   createEvidenceQuotaState,
+  createScopedPendingDir,
   ensureSelfGitignoredEvidenceDir,
   EVIDENCE_PRIVACY_DISCLAIMER,
   preparePlaywrightRecordingInvocation,
   promotePlaywrightArtifacts,
   pruneEvidenceDirectory,
+  removeScopedPendingDir,
   writeVerifiedQaFindingReplay,
 } from "./qa-evidence.ts";
 import {
@@ -1180,7 +1185,44 @@ async function createReadOnlyDataAdapter(
  * Works cleanly in any repository (no `.sdd/` required) and emits schema-validated,
  * redacted, 2/2 repro-verified `qa-findings.json` + `qa-findings.md`.
  */
+/** The staging folders of one run. Other runs can use the same report folder at the same time. */
+interface QaPendingScope {
+  runId: string;
+  reportRootAbs?: string;
+  dirs: Set<string>;
+}
+
+const QA_HOST_TAG = crypto.createHash("sha256").update(os.hostname()).digest("hex").slice(0, 8);
+const newPendingRunId = (): string => `qa-${QA_HOST_TAG}-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+
+/** False only for a run of this computer whose process is gone. The report folder can be shared, also with a container. */
+function isPendingRunLive(runId: string): boolean {
+  const [, host, pid] = /^qa-([0-9a-f]{8})-(\d+)-[0-9a-f]{8}$/.exec(runId) ?? [];
+  if (host !== QA_HOST_TAG) return true;
+  try {
+    process.kill(Number(pid), 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
 export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult> {
+  const pending: QaPendingScope = { runId: newPendingRunId(), dirs: new Set() };
+  try {
+    return await runQaSurfaces(options, pending);
+  } finally {
+    for (const dir of pending.dirs) {
+      try {
+        removeScopedPendingDir(pending.reportRootAbs!, dir);
+      } catch {
+        // What the run found counts all the same, and the next run removes what is left
+      }
+    }
+  }
+}
+
+async function runQaSurfaces(options: QaRunOptions, pending: QaPendingScope): Promise<QaRunResult> {
   const absRoot = path.resolve(options.targetRoot);
   const probe = options.binaryProbe ?? defaultBinaryProbe(absRoot);
   const detected = detectQaEnvironment(absRoot, probe);
@@ -1300,7 +1342,8 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
     }
     resolvedReportRootAbs = preCheck.absPath;
     if (recordEvidence) {
-      ensureSelfGitignoredEvidenceDir(resolvedReportRootAbs);
+      pending.reportRootAbs = resolvedReportRootAbs;
+      cleanStalePendingDirs(ensureSelfGitignoredEvidenceDir(resolvedReportRootAbs), isPendingRunLive);
     }
   }
   const requirements =
@@ -1622,7 +1665,8 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
             let cmd = [pwBin, "test", specConfined.absPath, "--reporter=line"];
             let runPendingDir: string | undefined;
             if (recordEvidence && resolvedReportRootAbs) {
-              runPendingDir = path.join(resolvedReportRootAbs, "evidence", ".pending", `pw-run-${pwRunIdx}`);
+              runPendingDir = createScopedPendingDir(resolvedReportRootAbs, pending.runId, `pw-run-${pwRunIdx}`);
+              pending.dirs.add(runPendingDir);
               cmd = preparePlaywrightRecordingInvocation(pwBin, specConfined.absPath, runPendingDir, {
                 recordTrace,
                 recordVideo,
@@ -2035,7 +2079,7 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
   // Retain-on-failure evidence promotion for `verified` (2/2) findings ONLY when operator enabled recording
   if (recordEvidence && resolvedReportRootAbs) {
     const quota = createEvidenceQuotaState();
-    const runTag = `run-${Date.now()}`;
+    const runTag = `run-${Date.now()}-${pending.runId.slice(-8)}`; // Two runs can end in the same millisecond
     const verifiedFindings = report.findings.filter((f) => f.status === "verified");
     if (verifiedFindings.length > 0) {
       const evidenceRoot = ensureSelfGitignoredEvidenceDir(resolvedReportRootAbs, { cleanPending: false });
@@ -2050,12 +2094,6 @@ export async function runBlackBoxQa(options: QaRunOptions): Promise<QaRunResult>
         }
       }
       pruneEvidenceDirectory(evidenceRoot);
-    } else if (playwrightPendingDirAbs && fs.existsSync(playwrightPendingDirAbs)) {
-      fs.rmSync(playwrightPendingDirAbs, { recursive: true, force: true });
-    }
-    const pendingRoot = path.join(resolvedReportRootAbs, "evidence", ".pending");
-    if (fs.existsSync(pendingRoot)) {
-      fs.rmSync(pendingRoot, { recursive: true, force: true });
     }
   }
 

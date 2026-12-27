@@ -431,6 +431,11 @@ export interface GoalGroupRecord extends GoalGroupDeliveryFields {
   integratedSha?: string | null;
   /** A `GoalIntegrationIntent`. Read and written with the helpers in store.ts. */
   integrationIntentJson?: string | null;
+  /**
+   * JSON list of the commits that `direct-fix` surely made for this group: checkpoints, reviewed edits and their merges. Only
+   * `recordOwnCommits` in store.ts writes it. What else is between `baseSha` and `headSha` was put there by somebody.
+   */
+  ownCommitsJson?: string | null;
   updatedAt: string;
 }
 
@@ -731,6 +736,14 @@ export type PreventableAt = (typeof PREVENTABLE_AT)[number];
 /** `exact`: a diagnostic says what is wrong, so the same one is the same cause. `suspected_related`: the text could be about anything. */
 export type RootCauseConfidence = "exact" | "suspected_related";
 
+/**
+ * Which part of the machinery a failure is about. `harness`: tools, logins, the sandbox, money. `loop`: repairs or reviews that
+ * get nowhere. `graph`: the plan and its groups. `state`: a branch, a checkpoint or an artifact is not what was saved.
+ * `verification`: the work was checked, and did not pass.
+ */
+export const FAILURE_LAYERS = ["harness", "loop", "graph", "state", "verification"] as const;
+export type FailureLayer = (typeof FAILURE_LAYERS)[number];
+
 export interface RootCauseFingerprint {
   /** 16 hexadecimal digits, from the category and the signature. */
   fingerprint: string;
@@ -739,6 +752,7 @@ export interface RootCauseFingerprint {
   normalizedSignature: string;
   confidence: RootCauseConfidence;
   preventableAt: PreventableAt;
+  failureLayer: FailureLayer;
 }
 
 export interface RootCauseCluster {
@@ -747,6 +761,7 @@ export interface RootCauseCluster {
   fingerprint: string;
   category: RootCauseCategory;
   preventableAt: PreventableAt;
+  failureLayer: FailureLayer;
   confidence: RootCauseConfidence;
   count: number;
   /** What failed with it, each once. */
@@ -820,7 +835,14 @@ export interface GoalDeliveryHistoryRecord {
   recordedAt: string;
 }
 
-/** A video of a failure. The table is there; nothing writes to it yet. */
+export const RECORD_EVIDENCE_MODES = ["off", "on_ui_failure", "on_escalation"] as const;
+/**
+ * When a browser check that failed is run once more to record it: never, after every failure, or only when the failure goes to
+ * a person. Only the operator decides that (`--record-evidence`), never goal.yaml or verification_plan.yaml.
+ */
+export type RecordEvidenceMode = (typeof RECORD_EVIDENCE_MODES)[number];
+
+/** A recording of a failure. See `evidence-quota.ts`. */
 export interface EvidenceRecordingRecord {
   recordingId: string;
   runId: string;
@@ -828,9 +850,10 @@ export interface EvidenceRecordingRecord {
   groupId: string | null;
   clusterFingerprint: string;
   mode: string;
-  /** `recording` and `promoted` ones are the only one of their run and cluster. */
+  /** `recording`, `promoted`, `failed` or `abandoned`. One that is `recording` or `promoted` is the only such one of its run and cluster. */
   status: string;
   pendingDir: string | null;
+  /** While it is `recording`: where the finished file is about to be moved to. */
   artifactPath: string | null;
   reservedBytes: number;
   artifactBytes: number;
@@ -882,6 +905,14 @@ export interface EscalationDossier {
   } | null;
   /** Certain ones first, then the most frequent. */
   rootCauses: RootCauseCluster[];
+  /** Proven on the files as they are now. */
+  passedOutcomes: string[];
+  /** All the others. */
+  remainingOutcomes: string[];
+  /** Of these, the ones that no check has a verdict on, and why: `OUT-A: NOT_RUN`. Nobody may take them for passed or for failed. */
+  unverifiedGaps: string[];
+  /** Repairs that were used up before it stopped, of the goal and of its groups. */
+  priorAttempts: number;
   groups: EscalationDossierGroup[];
   /** The newest last. */
   observerDecisions: Array<{ groupId: string; action: ObserverAction; reason: string; hint: string | null; lenses: string[]; suggestedPlanAdjustment: string | null; createdAt: string }>;

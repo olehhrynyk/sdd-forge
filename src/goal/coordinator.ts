@@ -80,6 +80,7 @@ import { guidanceForRepair, observeBeforeRepair, observeFinished, type Oversight
 import { approveModeAGate, GROUP_PR_GATE_ID, type ModeAInputs, provenGroupOutcomes, reopenModeAGroup, runModeAGoal } from "./mode-a.ts";
 import { artifactEdgeKey, computeGroupHash, type EffectiveOutcomes, loadExecutionPlan, nextBatch, topologicalSortGroups } from "./plan.ts";
 import { fingerprintRootCause, recordOutcomeFriction } from "./root-cause.ts";
+import { type StopClock, stopClock } from "./stop-clock.ts";
 import { canonicalJson, loadGoalBundle, loadGoalSpecOnly, MAX_PARALLEL_GROUPS, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, resolveGoalDir, sha256Text } from "./spec.ts";
 import {
   activeRepairOf,
@@ -90,6 +91,7 @@ import {
   GoalStore,
   integrationIntentOf,
   integrationIntentToJson,
+  ownCommitsOf,
   pendingCombinationOf,
   pendingCombinationToJson,
   refreshIntentOf,
@@ -112,6 +114,7 @@ import type {
   ObserverMode,
   OutcomeProofRecord,
   PlanApprovalRecord,
+  RecordEvidenceMode,
   VerificationPlan,
 } from "./types.ts";
 import { verifyCandidateOutcomes } from "./verification.ts";
@@ -141,6 +144,10 @@ export interface RunGoalOptions {
   autoResolveConflicts?: boolean;
   /** `--review-tie-breaker`, for this run. Wins over `policy.review_tie_breaker`. */
   reviewTieBreaker?: boolean;
+  /** `--record-evidence`, for this run. Off when left out. The goal's files cannot turn it on. */
+  recordEvidence?: RecordEvidenceMode;
+  /** `--stop-at HH:MM`, for this run: from then on no group and no repair begins, and the goal is `PAUSED`. So does a file `STOP` in the goal's state folder. */
+  stopAt?: string;
   noProofCache?: boolean;
   /**
    * When true (default), requires explicit SQLite human approval on candidateSha to reach HANDED_OFF. False skips only that
@@ -800,6 +807,7 @@ interface GoalSession {
   store: GoalStore;
   /** Trees of which the committed `.sdd/tools.yaml` has no `test_runner`. */
   withoutTestRunner: Set<string>;
+  clock: StopClock;
 }
 
 function resultOf(
@@ -994,7 +1002,9 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
   // Acquire coordinator ownership lock BEFORE loading any YAML or mutating state (Slice 1)
   const lock = store.acquireOwnerLock();
   try {
-    const session: GoalSession = { opts, now, rootDir, project, governor, store, withoutTestRunner: new Set() };
+    const clock = stopClock({ stateDir: store.stateDir, goalId: opts.goalId, stopAt: opts.stopAt, now });
+    if (clock.stopTime) opts.onEvent?.(`[GOAL] From ${clock.stopTime.toLocaleString()} on no group and no repair begins (--stop-at ${opts.stopAt}).`);
+    const session: GoalSession = { opts, now, rootDir, project, governor, store, withoutTestRunner: new Set(), clock };
     const existing = store.getRun(opts.goalId);
     refuseOtherDestination(existing, opts);
     // A goal that is being delivered never gets to plan changes, quarantine, budget or an engine
@@ -1111,6 +1121,9 @@ async function verifyAfterMerge(s: GoalSession, merged: GoalRunRecord, bundle: R
     noProofCache: opts.noProofCache,
     now: s.now,
     governor: s.governor,
+    recordEvidence: opts.recordEvidence,
+    isEscalation: true, // Nothing is built after a merge, so a person has to look
+    onEvent: opts.onEvent,
   });
   // Whatever the verdict is: from now on the goal is judged by the merged tree and not by the candidate
   const postMergeTreeSha = verified.treeSha;
@@ -1316,7 +1329,7 @@ function runWithGroupPrs(s: GoalSession, run: GoalRunRecord, abandonedPaidEffect
   const { goalId, runId, planRevision, specSha, verificationPlanSha, executionPlanSha } = run;
   const ossApproval = store.hasCurrentPlanApproval({ goalId, runId, gateId: OSS_GATE_ID, planRevision, specSha, verificationPlanSha, executionPlanSha: executionPlanSha ?? "" });
   return runModeAGoal({
-    opts, rootDir, goalId, store, governor, now, inputs, abandonedPaidEffects, seedInitiative,
+    opts, rootDir, goalId, store, governor, now, inputs, abandonedPaidEffects, seedInitiative, clock: s.clock,
     changedFiles: () => modeAInputs(s, run).changed,
     dependencyGuard: dependencyGuardFor(inputs?.plan.oss_proposals ?? [], ossApproval),
     maxParallelGroups: inputs ? parallelGroupsOf(run, inputs.spec) : 1,
@@ -1543,6 +1556,12 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       problemCode: "budget",
       problemDetail: `Committed spend ($${spentUsd.toFixed(2)}, including ${recovery.abandonedPaidEffects} abandoned interrupted call(s)) reached limit $${run.limitUsd.toFixed(2)}. To allow more: --max-cost <usd>.`,
     }, lastProofs.length > 0 ? lastProofs : provenOutcomes(store, run));
+  };
+
+  /** Asked right before a group or a repair begins. What is finished is verified and delivered all the same. */
+  const pausedByOperator = (fields: Partial<GoalRunRecord> = {}, about = ""): GoalCoordinatorResult | null => {
+    const why = s.clock.reason();
+    return why === null ? null : stop({ spentUsd: store.totalCommittedSpendUsd(run.runId), status: "PAUSED", problemCode: null, problemDetail: `${why}${about && ` ${about}`}`, ...fields });
   };
 
   // Without a worktree nothing can be finished yet, so there is no reason to make one. A command that waits for nothing costs
@@ -1781,6 +1800,8 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       // Without output_paths nobody has approved which files an agent may touch
       const outputPaths = [...new Set(planGroups.flatMap((g) => g.output_paths ?? []))].sort();
       if (!resolvesConflicts(oversight) || outputPaths.length === 0 || run.repairsUsed >= maxTaskRepairs) return conflicted(probe.detail);
+      const paused = pausedByOperator({ refreshIntentJson: null }, `${from} Agents have to resolve a conflict with it.`);
+      if (paused) return finish(paused);
       const resolved = await resolveConflictWithAgents(oversight, {
         groupId: "__refresh__", initiativeId: run.initiativeId, tag: `refresh-${run.repairsUsed + 1}`, oursSha: liveHeadSha, theirsSha: latestBase.baseSha, outputPaths, protectedPaths,
         commitMessage: `goal(refresh): merge base ${latestBase.baseSha.slice(0, 8)} with resolved conflicts`,
@@ -1903,8 +1924,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   const runRepair = async (repair: GoalActiveRepair): Promise<GoalCoordinatorResult | null> => {
     const { groupId, initiativeId, groupHash, baseSha } = repair;
     const goesOn = isAboutCombination(repair);
-    const broke = overBudget();
-    if (broke) return broke;
+    // The repair is saved with the run already, so the next run takes up the same one
+    const halted = pausedByOperator({}, `Repair ${repair.repairOrdinal} is next.`) ?? overBudget();
+    if (halted) return halted;
     run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
     const elsewhere = strayed();
     if (elsewhere) return elsewhere;
@@ -2169,9 +2191,13 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       // A killed run can have made one commit more than it saved
       for (const g of store.listGroups(run.runId, run.planRevision)) if (isBehind(g) && g.status !== "completed" && !laneOf(g)) findSavedStep(g.groupId);
       const own = new Set(store.listGroups(run.runId).filter(isBehind).flatMap((g) => {
+        const merge = g.integratedSha ? [g.integratedSha] : [];
+        // People commit to this folder too, also while a group is built or paused in it. So of the commits up to the head of a
+        // `direct-fix` only those count that were written down when it made them, also when its row went on under another plan
+        if (g.engine === "direct-fix") return [...ownCommitsOf(g), ...merge];
         if (!g.baseSha) return [];
-        // Of one that was killed, what is on the branch after the last commit that it saved can be from anybody
-        return [...commitsIn(g.baseSha, g.headSha ?? g.baseSha), ...(g.integratedSha ? [g.integratedSha] : [])];
+        // The head of an `sdd-full` goes on only by its own commits. What comes after the last one can be from anybody
+        return [...commitsIn(g.baseSha, g.headSha ?? g.baseSha), ...merge];
       }));
       return commitsIn(from, startHead).every((sha) => own.has(sha)) ? from : startHead;
     };
@@ -2479,6 +2505,8 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       const message = `goal(${goalId}): integrate group ${group.id}`;
       let merge = mergeGroup({ workDir: wt.workDir, goalHead, baseSha, groupHead: headSha, message, scope });
       if (!merge.ok && merge.conflict && resolvesConflicts(oversight) && record.repairsUsed < maxTaskRepairs) {
+        const paused = s.clock.reason();
+        if (paused) return { groupId: group.id, status: "PAUSED", problemCode: "run-interrupted", reason: `${paused} It is finished on '${lane.branchName}', and agents have to resolve a conflict when it is merged.` };
         const resolved = await resolveConflictWithAgents(oversight, {
           ...scope, groupId: group.id, tag: `integrate-${group.id}`, oursSha: goalHead, theirsSha: headSha, commitMessage: message, objective: group.objective,
           useRepair: () => {
@@ -2523,7 +2551,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       const others = halts.filter((h) => h.groupId !== groupId && h.problemCode !== "run-interrupted");
       return stop({
         status,
-        problemCode,
+        problemCode: status === "PAUSED" ? null : problemCode,
         problemDetail: `Group '${groupId}': ${reason}${others.map((h) => ` Group '${h.groupId}' stopped too (${h.status}): ${h.reason}`).join("")}`,
       });
     };
@@ -2554,6 +2582,8 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         if (refused) return stopFor([refused]);
         continue;
       }
+      const paused = pausedByOperator({}, `Next: ${starts.map((start) => `group '${start.group.id}'`).join(", ")}.`);
+      if (paused) return paused;
       // A command costs nothing, so it also runs when there is no money left
       const broke = first.group.engine === "code-node" ? null : overBudget();
       if (broke) return broke;
@@ -2614,12 +2644,13 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
 
   /** Legacy Phase 1 single-group path (no plan.yaml). Null: it is finished. */
   const runWithoutPlan = async (): Promise<GoalCoordinatorResult | null> => {
-    const broke = overBudget();
-    if (broke) return broke;
+    // The repair that is due is only known by the status, so a pause says it with its code
+    const wasRepairCycle = run.status === "REPAIR_PENDING" || (run.status === "PAUSED" && run.problemCode === "outcome-failed");
+    const halted = pausedByOperator(wasRepairCycle ? { problemCode: "outcome-failed" } : {}, wasRepairCycle ? "A repair of failed outcomes is next." : "") ?? overBudget();
+    if (halted) return halted;
     const elsewhere = strayed();
     if (elsewhere) return elsewhere;
     seedInitiative(wt, run.initiativeId, { title: bundle.spec.title, text: bundle.spec.goal, message: `seed initiative ${run.initiativeId} for goal ${goalId}` });
-    const wasRepairCycle = run.status === "REPAIR_PENDING";
     const repairsBefore = run.repairsUsed;
     run = store.upsertRun({ ...run, status: "EXECUTING", problemCode: null, problemDetail: null });
     const { guidance, consume } = guidanceForRepair(oversight, { id: DEFAULT_GROUP_ID, groupIds: [DEFAULT_GROUP_ID] });
@@ -2717,6 +2748,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       noProofCache: opts.noProofCache,
       now,
       governor,
+      recordEvidence: opts.recordEvidence,
+      isEscalation: (outcomeId) => run.repairsUsed >= maxTaskRepairs || (loadedPlan !== null && repairOutputPaths(loadedPlan.plan.groups, [outcomeId]).length === 0),
+      onEvent: opts.onEvent,
     });
     lastProofs = verifyRes.proofs;
 
@@ -2732,6 +2766,8 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     if (verifyRes.status === "FAILED" && run.repairsUsed < maxTaskRepairs) {
       const failures = verifyRes.proofs.filter((p) => p.verdict === "FAIL").map((p) => `${p.outcomeId}: ${p.summary}`);
       const ordinal = run.repairsUsed + 1;
+      /** Before anybody is asked about the repair and before it is counted. The next run verifies the same candidate again and gets here once more. */
+      const pauseBeforeRepair = () => pausedByOperator({}, `Repair ${ordinal}/${maxTaskRepairs} is next: ${failures.join("; ")}`);
       const pending = {
         candidateSha: null,
         candidateTreeSha: null,
@@ -2750,14 +2786,14 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
             problemDetail: `Failed outcome(s): ${verifyRes.failedOutcomes.join(", ")}. No repair was started. ${unscoped.map((id) => `Outcome '${id}' has no approved repair output_paths scope; edit plan.yaml to expand scope`).join(". ")}, approve it, and resume. Or fix it on '${wt.branchName}' yourself.`,
           });
         }
-        const halted = await stopBeforeRepair(loadedPlan.plan.groups.filter((g) => !isArtifactOnlyEngine(g.engine) && g.outcome_ids.some((id) => verifyRes.failedOutcomes.includes(id))), candidateSha);
+        const halted = pauseBeforeRepair() ?? await stopBeforeRepair(loadedPlan.plan.groups.filter((g) => !isArtifactOnlyEngine(g.engine) && g.outcome_ids.some((id) => verifyRes.failedOutcomes.includes(id))), candidateSha);
         if (halted) return halted;
         run = { ...run, ...pending };
         // Without the candidate's SHA: the text is part of the group's hash, and commits come and go
         run = startRepair(allowed, `Fix failed independent goal outcome(s):\n${failures.map((f) => `- ${f}`).join("\n")}`, candidateSha);
       } else {
         // Legacy Phase 1 single-group path
-        const halted = await stopBeforeRepair([wholeGoal], candidateSha);
+        const halted = pauseBeforeRepair() ?? await stopBeforeRepair([wholeGoal], candidateSha);
         if (halted) return halted;
         assertOnBranch(wt.workDir, wt.branchName);
         const initProj = loadProject(wt.workDir, { initiativeId: run.initiativeId });

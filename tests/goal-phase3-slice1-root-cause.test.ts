@@ -554,7 +554,9 @@ describe("The escalation dossier", () => {
     expect(made.rootCauses[0]).toMatchObject({ category: "assertion", confidence: "exact", count: 2, preventableAt: "spec", sources: ["outcome OUT-A at aaaaaaaa", "outcome OUT-A at bbbbbbbb"] });
     expect(made.rootCauses.slice(1).map((c) => [c.sources[0], c.confidence])).toEqual([["review of group b", "suspected_related"], [`run ${RUN}`, "suspected_related"]]);
     expect(made.rootCauses.find((c) => c.sources[0].startsWith("run"))!.relatedClusterIds).toContain(made.rootCauses[0].id);
-    expect(JSON.stringify(made)).not.toMatch(/TS1005|OUT-B/);
+    expect(JSON.stringify(made)).not.toContain("TS1005");
+    expect(JSON.stringify(made.rootCauses)).not.toContain("OUT-B");
+    expect(made).toMatchObject({ passedOutcomes: ["OUT-B"], remainingOutcomes: ["OUT-A"], unverifiedGaps: [], priorAttempts: 2 });
     expect(made.observerDecisions).toMatchObject([{ action: "inject_hint", hint: "Read the outcome", lenses: ["security-auth"] }, { reason: "Damaged", hint: null, lenses: [] }]);
     expect(made.groups.map((g) => [g.groupId, g.status])).toEqual([["a", "completed"], ["b", "failed"]]);
     expect(made.nextCommands).toEqual([`sdd goal steer ${GOAL} --note "<guidance>"`, `sdd goal resume ${GOAL}`]);

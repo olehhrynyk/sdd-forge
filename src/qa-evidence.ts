@@ -71,8 +71,10 @@ function safeJsonForInlineScript(obj: unknown): string {
 
 /**
  * Ensures `<reportRootAbs>/evidence/` exists (refusing symlinks), writes `<reportRootAbs>/evidence/.gitignore`
- * containing `*\n` so `git add -A` never stages failure recordings (without touching the target repo's root `.gitignore`),
- * and clears stale `.pending/` crash leftovers.
+ * containing `*\n` so `git add -A` never stages failure recordings (without touching the target repo's root `.gitignore`).
+ *
+ * Other runs can be recording into `.pending/` right now, so it is left alone. `cleanPending: true` empties all of it, and is
+ * only for a caller that owns the whole report folder. Everybody else has a scoped folder (`createScopedPendingDir`).
  */
 export function ensureSelfGitignoredEvidenceDir(
   reportRootAbs: string,
@@ -95,8 +97,7 @@ export function ensureSelfGitignoredEvidenceDir(
     fs.writeFileSync(gitignoreCheck.absPath, desiredIgnore, "utf8");
   }
 
-  // Clean stale crashed `.pending` runs from prior aborted executions (only on startup init, not mid-promotion)
-  if (opts?.cleanPending ?? true) {
+  if (opts?.cleanPending ?? false) {
     const pendingCheck = resolveConfinedRepoPath(evidenceRoot, ".pending", "evidence/.pending");
     if (pendingCheck.ok && fs.existsSync(pendingCheck.absPath)) {
       fs.rmSync(pendingCheck.absPath, { recursive: true, force: true });
@@ -104,6 +105,99 @@ export function ensureSelfGitignoredEvidenceDir(
   }
 
   return evidenceRoot;
+}
+
+const PENDING = ".pending";
+const MAX_SEGMENT_CHARS = 100;
+
+/**
+ * An id as the name of one folder. What had to be changed for that gets a hash of the original, so that `a/b` and `a-b`,
+ * which are two owners, never share a folder. The name never begins with a dot, so it cannot lead out either.
+ */
+function safePendingSegment(raw: string, label: string): string {
+  if (!raw.trim()) throw new Error(`Invalid ${label}: it is empty.`);
+  const safe = raw.replace(/[^a-zA-Z0-9._-]/g, "-").replace(/^\.+/, "").slice(0, MAX_SEGMENT_CHARS);
+  return safe === raw ? safe : `${safe || "id"}-${sha256Buffer(Buffer.from(raw)).slice(0, 8)}`;
+}
+
+/** Where `createScopedPendingDir` makes the folder, without making it: whoever writes down who owns it does that first. */
+export function scopedPendingDirPath(reportRootAbs: string, runId: string, scopeId: string): string {
+  return path.join(path.resolve(reportRootAbs), "evidence", PENDING, safePendingSegment(runId, "run id"), safePendingSegment(scopeId, "scope id"));
+}
+
+/**
+ * Makes `<reportRootAbs>/evidence/.pending/<runId>/<scopeId>/`, the staging folder of one recording. It touches nothing that
+ * another recording has. Throws when a symlink is on the way there.
+ */
+export function createScopedPendingDir(reportRootAbs: string, runId: string, scopeId: string): string {
+  const evidenceRoot = ensureSelfGitignoredEvidenceDir(reportRootAbs, { cleanPending: false });
+  const dir = scopedPendingDirPath(reportRootAbs, runId, scopeId);
+  const assertConfined = (): void => {
+    const check = resolveConfinedRepoPath(evidenceRoot, path.relative(evidenceRoot, dir), "evidence/.pending dir");
+    if (!check.ok) throw new Error(check.error);
+  };
+  assertConfined();
+  for (let tries = 1; ; tries++) {
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      break;
+    } catch (err) {
+      // Somebody who was the last one in the folder of this run has just removed it
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT" || tries >= 3) throw err;
+    }
+  }
+  assertConfined();
+  return dir;
+}
+
+/** Only `.pending/<runId>/<scopeId>` itself: never something above it, inside it, or behind a symlink. */
+function isScopedPendingDir(evidenceRootAbs: string, dirAbs: string): boolean {
+  const rel = path.relative(path.join(evidenceRootAbs, PENDING), path.resolve(dirAbs));
+  const parts = rel.split(path.sep);
+  if (parts.length !== 2 || path.isAbsolute(rel) || parts.some((part) => !part || part.startsWith("."))) return false;
+  return resolveConfinedRepoPath(path.dirname(evidenceRootAbs), path.relative(path.dirname(evidenceRootAbs), path.resolve(dirAbs)), "evidence/.pending dir").ok;
+}
+
+/** Removes the folder of one recording, and the folder of its run when nothing else is in it. Never `.pending/` itself. Nothing to do when it is gone. */
+export function removeScopedPendingDir(reportRootAbs: string, pendingDirAbs: string): void {
+  const evidenceRoot = path.join(path.resolve(reportRootAbs), "evidence");
+  if (!fs.existsSync(evidenceRoot)) return;
+  if (!isScopedPendingDir(evidenceRoot, pendingDirAbs)) {
+    throw new Error(`Refused to remove '${redactQaText(pendingDirAbs, 160)}': it is not the folder of one recording in ${PENDING}/<run>/<scope>.`);
+  }
+  fs.rmSync(pendingDirAbs, { recursive: true, force: true });
+  try {
+    fs.rmdirSync(path.dirname(path.resolve(pendingDirAbs)));
+  } catch {
+    // Other recordings of the run are in it, or it is gone
+  }
+}
+
+/**
+ * Removes what crashed recordings left in `.pending/<runId>/<scopeId>`. `isEntryLive` gets the names of the folders and has
+ * to say yes whenever it cannot tell: only what is surely dead goes. It is asked after the folder was seen, so whoever writes
+ * down a recording before making its folder is never taken for dead. Returns what was removed, as `<runId>/<scopeId>`.
+ */
+export function cleanStalePendingDirs(evidenceRootAbs: string, isEntryLive: (runId: string, scopeId: string) => boolean): string[] {
+  const evidenceRoot = path.resolve(evidenceRootAbs);
+  const foldersIn = (dir: string): string[] => {
+    try {
+      return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.isSymbolicLink()).map((e) => e.name).sort();
+    } catch {
+      return [];
+    }
+  };
+  const removed: string[] = [];
+  const pendingRoot = path.join(evidenceRoot, PENDING);
+  for (const runId of foldersIn(pendingRoot)) {
+    for (const scopeId of foldersIn(path.join(pendingRoot, runId))) {
+      const dir = path.join(pendingRoot, runId, scopeId);
+      if (!isScopedPendingDir(evidenceRoot, dir) || isEntryLive(runId, scopeId)) continue;
+      removeScopedPendingDir(path.dirname(evidenceRoot), dir);
+      removed.push(`${runId}/${scopeId}`);
+    }
+  }
+  return removed;
 }
 
 function measureDirBytes(dirAbs: string): number {

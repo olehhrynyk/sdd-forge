@@ -1,6 +1,7 @@
 import { readLockfileHashes } from "./factory/lockfiles.ts";
 import { MAX_PARALLEL_GROUPS, VALID_OBSERVER_MODES } from "./goal/spec.ts";
-import type { GoalDeliveryMode, ObserverMode } from "./goal/types.ts";
+import { isStopAt } from "./goal/stop-clock.ts";
+import { type GoalDeliveryMode, type ObserverMode, RECORD_EVIDENCE_MODES, type RecordEvidenceMode } from "./goal/types.ts";
 
 /**
  * Rejects flags the CLI does not read, so a typo never silently falls back to a default.
@@ -64,7 +65,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
       "id", "root", "title", "goal", "base", "driver", "implementer-driver", "reviewer-driver",
       "verifier-driver", "model", "effort", "preset", "max-cost", "max-cost-usd", "max-base-refreshes", "max-parallel",
       "gate", "actor", "note", "command", "pin", "reporter-kind", "reporter-out", "test-ids",
-      "delivery", "provider", "remote", "group", "allow-manifests", "allow-lockfile-hash", "observer-mode",
+      "delivery", "provider", "remote", "group", "allow-manifests", "allow-lockfile-hash", "observer-mode", "record-evidence", "stop-at",
     ],
     toggle: [...GOAL_SWITCHES, TIE_BREAKER],
   },
@@ -85,11 +86,11 @@ export const ALL_FLAGS = new Set<string>([
   "init-template", "initiative", "initiatives", "install-hook", "json", "judge-driver", "live", "max-base-refreshes", "max-concurrent",
   "max-cost", "max-cost-usd", "max-parallel", "max-proposals", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
   "name", "no-audit", "no-cache", "no-proof-cache", "no-run", "no-sessions", "note", "observer-mode", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pin", "pinned",
-  "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "quiet", "reason", "refresh",
+  "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "quiet", "reason", "record-evidence", "refresh",
   "remote", "replace-existing", "reporter-kind", "reporter-out", "requirements", "review-phases", TIE_BREAKER, "reviewer-driver", "root", "rung", "runtimes", "sandbox",
   "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "self-improve", "silence-timeout", "sizes",
   "skeptic-driver", "skill-scout", "skip-disk", "skip-gatekeepers", "source", "sources", "spec-engine",
-  "spec-engines", "stage", "staged", "status", "stdin", "strict", "tags", "target", "task", "test-ids", "text", "timeout",
+  "spec-engines", "stage", "staged", "status", "stdin", "stop-at", "strict", "tags", "target", "task", "test-ids", "text", "timeout",
   "title", "ts", "type", "undo-tier", "update-baseline", "upgrade", "url", "use", "vcs", "vcs-transport",
   "verifier-driver", "web", "yes",
 ]);
@@ -133,6 +134,9 @@ export interface GoalFlagValues {
   maxParallelGroups?: number;
   maxCostUsd?: number;
   observerMode?: ObserverMode;
+  recordEvidence?: RecordEvidenceMode;
+  /** HH:MM, by the clock of this computer. */
+  stopAt?: string;
   /** SHA-256 by the path of the lockfile. */
   allowLockfileHashes?: Record<string, string>;
 }
@@ -177,6 +181,8 @@ function parseGoalFlags(flags: Record<string, string | boolean>): { values: Goal
       maxParallelGroups: read("max-parallel", `a whole number from 1 to ${MAX_PARALLEL_GROUPS}`, (raw) => (/^[1-9]\d?$/.test(raw) && Number(raw) <= MAX_PARALLEL_GROUPS ? Number(raw) : undefined)),
       maxCostUsd: maxCost ?? maxCostUsd,
       observerMode: read("observer-mode", [...VALID_OBSERVER_MODES].join(" | "), (raw) => [...VALID_OBSERVER_MODES].find((mode) => mode === raw)),
+      recordEvidence: read("record-evidence", RECORD_EVIDENCE_MODES.join(" | "), (raw) => RECORD_EVIDENCE_MODES.find((mode) => mode === raw)),
+      stopAt: read("stop-at", "a time of the day as HH:MM, for example 07:00", (raw) => (isStopAt(raw) ? raw : undefined)),
       allowLockfileHashes,
     },
     problems,

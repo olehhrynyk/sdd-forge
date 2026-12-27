@@ -99,11 +99,13 @@ describe("Cross-Platform Failure Video/Replay Recording & Factory Retry Hardenin
     const evidenceDir = ensureSelfGitignoredEvidenceDir(reportRoot);
     expect(fs.readFileSync(path.join(evidenceDir, ".gitignore"), "utf8")).toContain("*");
 
-    // Stale `.pending` leftovers are cleaned automatically on re-init
+    // What is in `.pending` can be a recording of another run, so only a caller that owns the whole folder empties it
     const stalePending = path.join(evidenceDir, ".pending", "crashed-run");
     fs.mkdirSync(stalePending, { recursive: true });
     fs.writeFileSync(path.join(stalePending, "leftover.webm"), "junk", "utf8");
     ensureSelfGitignoredEvidenceDir(reportRoot);
+    expect(fs.existsSync(stalePending)).toBe(true);
+    ensureSelfGitignoredEvidenceDir(reportRoot, { cleanPending: true });
     expect(fs.existsSync(stalePending)).toBe(false);
 
     // Write sample evidence + normal file, then `git add -A`

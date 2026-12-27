@@ -19,7 +19,7 @@ import { sha256Text } from "../spec.ts";
 import { truthMapPointers } from "../truth-map.ts";
 import { BranchHead, commitCheckpoint, WITHOUT_HOOKS } from "../branch-head.ts";
 import type { GoalGroupSpec, GoalOutcomeIntent, GoalRunRecord } from "../types.ts";
-import { attributed, briefingFor, freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult, injectedFor, laneOptionsOf } from "./factory.ts";
+import { attributed, briefingFor, budgetText, freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult, injectedFor, laneOptionsOf } from "./factory.ts";
 
 function git(cwd: string, ...args: string[]): string {
   const result = runCommand(["git", ...args], { cwd });
@@ -248,9 +248,10 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     if (frozen.candidateSha !== known) throw new RunError("merge-refused", `The branch of group '${group.id}' moved from ${known.slice(0, 8)} to ${frozen.candidateSha.slice(0, 8)} when it was finished. Resume to look at it again.`);
     return frozen;
   };
-  const saveProgress = () => store.upsertGroup({
-    ...record, repairsUsed, status: "executing", headSha: branch.current(), treeSha: null,
-  });
+  const saveProgress = () => {
+    store.upsertGroup({ ...record, repairsUsed, status: "executing", headSha: branch.current(), treeSha: null });
+    branch.keepOwnCommits();
+  };
   saveProgress();
   const approved = Boolean(store.hasCurrentApproval(groupOversizeApproval(run, groupHash, startingSha)));
   const budget = { baseSha, maxFiles: group.max_files ?? 8, maxLines: group.max_lines ?? 300 };
@@ -271,6 +272,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
   /** The tree of the edit that waited when this run began, or that this run has saved last. */
   let pendingTreeSha: string | undefined;
   const briefing = briefingFor(opts, project, { outputPaths: approvedOutputPaths, fileHints: [...(group.file_hints ?? []), ...(opts.groupFileHints ?? [])], planned: group.specialist_lenses });
+  const maxWallMs = opts.maxWallMs ?? (spec.policy?.max_wall_minutes ? spec.policy.max_wall_minutes * 60_000 : undefined);
   const pinnedCheckers = [...new Set(opts.plan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path)))];
   const immutableNote = pinnedCheckers.length > 0
     ? `Immutable pinned verification files (DO NOT edit or modify): ${pinnedCheckers.join(", ")}.`
@@ -283,7 +285,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     goalRunId: runId,
     goalContext: {
       label: `Goal ${spec.id} / ${group.title}`,
-      content: [spec.goal, group.objective, JSON.stringify(groupOutcomes, null, 2), ...(spec.inputs ?? []), ...(immutableNote ? ["", immutableNote] : []), ...(briefing.text ? ["", briefing.text] : [])].join("\n"),
+      content: [spec.goal, group.objective, JSON.stringify(groupOutcomes, null, 2), ...(spec.inputs ?? []), ...(immutableNote ? ["", immutableNote] : []), "", budgetText({ ...budget, maxWallMs }), ...(briefing.text ? ["", briefing.text] : [])].join("\n"),
     },
     contextPointers,
     approvedOutputPaths: approvedOutputPaths?.slice(),
@@ -354,7 +356,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     rootDir: workDir, initiativeId, ...roles, mockHandler: opts.mockHandler,
     autonomous: true, vcsProvider: "disabled", initiativeWorktree: false, enforceDiffScope: true,
     maxCostUsd: remaining ?? undefined,
-    maxWallMs: opts.maxWallMs ?? (spec.policy?.max_wall_minutes ? spec.policy.max_wall_minutes * 60_000 : undefined),
+    maxWallMs,
     reviewTieBreaker: opts.reviewTieBreaker ?? spec.policy?.review_tie_breaker,
     onEvent: opts.onEvent, coordinatorManaged: managed,
   });

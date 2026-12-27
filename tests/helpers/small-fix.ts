@@ -41,6 +41,9 @@ export function makeRepo(): string {
   write(dir, "package.json", JSON.stringify({ name: "shop", scripts: { test: "bun test" } }));
   write(dir, "bun.lock", "");
   git(dir, "init", "-q", "-b", "trunk");
+  // Or git packs the repository in the background while a test clones it
+  git(dir, "config", "gc.auto", "0");
+  git(dir, "config", "maintenance.auto", "false");
   git(dir, "add", "-A");
   git(dir, "commit", "-qm", "init");
   onboardProject(REPO_ROOT, { target: dir, packs: [], factory: { driver: "claude-cli", reviewer_driver: "claude-cli" } });

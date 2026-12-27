@@ -7,6 +7,8 @@ import { RunError } from "../factory/problems.ts";
 import type { ResourceGovernor } from "../factory/resource-governor.ts";
 import { runCommand } from "../run-command.ts";
 import { type AllowlistedArgvRunResult, buildAllowlistedVerificationEnv, runArgvAllowlisted } from "../tools-runner.ts";
+import { type CapturedEvidence, captureFailureEvidence } from "./evidence-capture.ts";
+import { rootCauseOfProof } from "./root-cause.ts";
 import { canonicalJson, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, sha256Text } from "./spec.ts";
 export { resolveConfinedNoSymlink };
 import { ServiceHarnessError, substitutePort, withServiceHarness } from "./service-harness.ts";
@@ -18,6 +20,7 @@ import type {
   OutcomeMetricConstraint,
   OutcomeProofRecord,
   PinnedCheckerBlob,
+  RecordEvidenceMode,
   VerificationBinding,
   VerificationPlan,
 } from "./types.ts";
@@ -60,6 +63,14 @@ export interface VerifyCandidateOptions {
   now?: () => Date;
   /** Refuses a checkout when the disk is too full, and tells the checks how many tests may run at once (`SDD_TEST_CONCURRENCY`). */
   governor?: ResourceGovernor;
+  /**
+   * `--record-evidence`: whether a browser check that failed is run once more to record it. Off when left out. Only what the
+   * operator said on the command line may get here, never something of the goal's files.
+   */
+  recordEvidence?: RecordEvidenceMode;
+  /** Whether a failure goes to a person now, because no repair may start. By outcome where that differs. For `on_escalation`. */
+  isEscalation?: boolean | ((outcomeId: string) => boolean);
+  onEvent?: (msg: string) => void;
 }
 
 export interface VerifyCandidateResult {
@@ -613,12 +624,27 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       // Not in the proof key: it changes with the load of the computer, and only how fast the check is
       const concurrencyEnv: Record<string, string> =
         opts.governor && planEnv.SDD_TEST_CONCURRENCY === undefined ? { SDD_TEST_CONCURRENCY: String(opts.governor.recommendedConcurrency(opts.rootDir, 4)) } : {};
-      const runCheck = (checkArgv: string[], envValues: Record<string, string> = {}) =>
+      const runCheck = (checkArgv: string[], envValues: Record<string, string> = {}, timeoutMs = opts.timeoutMs) =>
         runArgvAllowlisted(verifyCwd, checkArgv, {
           allowEnv: binding.allow_env,
           envValues: { ...concurrencyEnv, ...envValues, ...(truthMap ? { SDD_TRUTH_MAP_PATH: truthMap } : {}) },
-          timeoutMs: opts.timeoutMs,
+          timeoutMs,
         });
+      const inName = (text: string) => text.replace(/[^a-z0-9._-]+/gi, "-");
+      const serviceLogFor = (suffix = "") => path.join(opts.store.stateDir, "logs", `service-${inName(opts.spec.id)}-${inName(binding.outcome_id)}-${inName(now().toISOString())}${suffix}.log`);
+      /** Runs a command next to a service of its own. */
+      const runWithService = (service: NonNullable<typeof harness>, logPath: string, checkArgv: string[], timeoutMs?: number) => {
+        const { env } = buildAllowlistedVerificationEnv({ allowEnv: binding.allow_env });
+        return withServiceHarness({ spec: service, cwd: verifyCwd, env, logPath, governor: opts.governor }, ({ port, readinessUrl }) =>
+          runCheck(checkArgv.map((arg) => substitutePort(arg, port)), {
+            ...Object.fromEntries(Object.entries(binding.env_values ?? {}).map(([name, value]) => [name, substitutePort(value, port)])),
+            [service.port_env ?? "PORT"]: String(port),
+            SDD_SERVICE_PORT: String(port),
+            SDD_SERVICE_URL: readinessUrl ? new URL(readinessUrl).origin : `http://127.0.0.1:${port}`,
+            ...(readinessUrl ? { SDD_SERVICE_READINESS_URL: readinessUrl } : {}),
+          }, timeoutMs),
+        );
+      };
       const startedAt = performance.now();
       let serviceLog: string | null = null;
       let serviceError: ServiceHarnessError | null = null;
@@ -626,19 +652,9 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       if (!harness) {
         runRes = await runCheck(argv, binding.env_values);
       } else {
-        const inName = (text: string) => text.replace(/[^a-z0-9._-]+/gi, "-");
-        serviceLog = path.join(opts.store.stateDir, "logs", `service-${inName(opts.spec.id)}-${inName(binding.outcome_id)}-${inName(now().toISOString())}.log`);
-        const { env } = buildAllowlistedVerificationEnv({ allowEnv: binding.allow_env });
+        serviceLog = serviceLogFor();
         try {
-          runRes = await withServiceHarness({ spec: harness, cwd: verifyCwd, env, logPath: serviceLog, governor: opts.governor }, ({ port, readinessUrl }) =>
-            runCheck(argv.map((arg) => substitutePort(arg, port)), {
-              ...Object.fromEntries(Object.entries(binding.env_values ?? {}).map(([name, value]) => [name, substitutePort(value, port)])),
-              [harness.port_env ?? "PORT"]: String(port),
-              SDD_SERVICE_PORT: String(port),
-              SDD_SERVICE_URL: readinessUrl ? new URL(readinessUrl).origin : `http://127.0.0.1:${port}`,
-              ...(readinessUrl ? { SDD_SERVICE_READINESS_URL: readinessUrl } : {}),
-            }),
-          );
+          runRes = await runWithService(harness, serviceLog, argv);
         } catch (err) {
           if (!(err instanceof ServiceHarnessError)) throw err;
           // A candidate whose service does not start is a finding about the candidate. 126: the check itself never ran
@@ -769,6 +785,23 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       };
 
       opts.store.saveProof(proof);
+      // The verdict is saved and stands. What follows only adds to the details where the failure can be seen
+      const mode = opts.recordEvidence ?? "off";
+      const { isEscalation = false } = opts;
+      const isWanted = mode === "on_ui_failure" || (mode === "on_escalation" && (typeof isEscalation === "function" ? isEscalation(binding.outcome_id) : isEscalation));
+      if (mode !== "off" && isWanted && verdict === "FAIL" && binding.verification_kind === "qa_browser" && !serviceError && !runRes.missingBinary) {
+        const evidence: CapturedEvidence = await captureFailureEvidence({
+          store: opts.store, runId: opts.runId, goalId: opts.spec.id, groupId: opts.groupId ?? null, mode, binding, clusterFingerprint: rootCauseOfProof(proof).fingerprint, cwd: verifyCwd, timeoutMs: opts.timeoutMs,
+          run: (checkArgv, timeoutMs) => (harness ? runWithService(harness, serviceLogFor("-recording"), checkArgv, timeoutMs) : runCheck(checkArgv, binding.env_values, timeoutMs)),
+        });
+        proof.details = { ...proof.details, evidence };
+        opts.store.saveProof(proof);
+        opts.onEvent?.(
+          evidence.captured
+            ? `[EVIDENCE] The failure of outcome '${binding.outcome_id}' was recorded: ${evidence.artifactPath}. ${evidence.disclaimer}`
+            : `[EVIDENCE] The failure of outcome '${binding.outcome_id}' was not recorded (${evidence.reason}).`,
+        );
+      }
       proofs.push(proof);
       if (verdict === "FAIL") failedOutcomes.push(binding.outcome_id);
       if (verdict === "INCONCLUSIVE") inconclusiveOutcomes.push(binding.outcome_id);
