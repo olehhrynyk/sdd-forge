@@ -5,6 +5,7 @@ import path from "node:path";
 import { acquireConcurrencySlot, resolveRepoStateDir, resolveWorktreesDir, withFileLockSync } from "./factory/concurrency.ts";
 import { GIT_AUTHOR_FLAGS } from "./factory/vcs/index.ts";
 import { folderOfBranch } from "./factory/worktree.ts";
+import { resolveConfinedNoSymlink } from "./goal/spec.ts";
 import { runCommand } from "./run-command.ts";
 import { scanStagedSecrets } from "./secret-scanner.ts";
 
@@ -340,11 +341,26 @@ export function startAttempt(
     git(["branch", "-D", name], root);
     throw err;
   }
-  if (opts.proposal && !fs.existsSync(path.join(worktree.dir, opts.proposal.filePath))) {
-    const file = path.join(worktree.dir, opts.proposal.filePath);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, opts.proposal.content);
-    worktree.commit(`docs(evolve): add ${path.basename(file, ".md")}`);
+  if (opts.proposal) {
+    const file = resolveConfinedNoSymlink(worktree.dir, opts.proposal.filePath, "proposal");
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      resolveConfinedNoSymlink(worktree.dir, opts.proposal.filePath, "proposal");
+      const tmp = path.join(path.dirname(file), `.proposal-${process.pid}-${crypto.randomBytes(6).toString("hex")}.tmp`);
+      const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+      try {
+        fs.writeFileSync(fd, opts.proposal.content, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      try {
+        fs.renameSync(tmp, file);
+      } catch (err) {
+        fs.rmSync(tmp, { force: true });
+        throw err;
+      }
+      worktree.commit(`docs(evolve): add ${path.basename(file, ".md")}`);
+    }
   }
   return {
     ...asAttempt(worktree, name, mustGit(["rev-parse", "HEAD"], worktree.dir)),

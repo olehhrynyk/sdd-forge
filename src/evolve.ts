@@ -58,6 +58,7 @@ import { buildFactoryRetro, type FactoryRetroReport } from "./factory/reliabilit
 import type { FactoryRunResult, FactoryTimelineEntry, TokenUsage, WorkerBrief, WorkerDriver, WorkerResult } from "./factory/types.ts";
 import { createVcsAdapter, type VcsAdapter } from "./factory/vcs/index.ts";
 import { loadProject } from "./loader.ts";
+import { resolveConfinedNoSymlink } from "./goal/spec.ts";
 import { runCommand } from "./run-command.ts";
 import { type CallKey, SpendLimitReached } from "./spend/limit.ts";
 import { PaidRun, recordEvolveOutcome } from "./spend/paid-run.ts";
@@ -1639,22 +1640,46 @@ function refuseBaseWithAttempts(root: string, branch: string, baseSha: string): 
   if (attempt) throw new Error(`Your checkout already has the work of '${attempt}', so the checks would not see it. Switch to a commit without it, or run apply without --continue.`);
 }
 
+function writeFileConfinedAtomic(root: string, relPath: string, content: string, label: string): void {
+  const target = resolveConfinedNoSymlink(root, relPath, label);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  resolveConfinedNoSymlink(root, relPath, label);
+  const tmp = path.join(path.dirname(target), `.sdd-write-${process.pid}-${crypto.randomBytes(6).toString("hex")}.tmp`);
+  const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    if (fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error(`Refused symlink at '${relPath}' (${label}).`);
+    }
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
 /**
  * The proposal as nobody who implements it has touched it. The files of a new attempt come from committed, accepted work.
- * One that continues starts with what an implementer left, so the proposal is put back there.
+ * One that continues starts with what an implementer left, so the proposal is put back there without ever following symlinks.
  */
 function approvedProposal(attempt: Attempt, { summary, content }: { summary: ImprovementSpecSummary; content: string }, baseSha: string, onEvent?: (msg: string) => void): string {
-  const file = path.join(attempt.dir, summary.filePath);
+  const parentRel = path.posix.dirname(summary.filePath);
+  if (parentRel && parentRel !== ".") resolveConfinedNoSymlink(attempt.dir, parentRel, "proposal directory");
   if (attempt.earlierReason === undefined) {
+    const file = resolveConfinedNoSymlink(attempt.dir, summary.filePath, "proposal");
     const text = fs.readFileSync(file, "utf8");
     if (!summary.branch && text.trim() !== content.trim()) onEvent?.(`[EVOLVE] Your uncommitted changes of ${summary.filePath} are not included.`);
     return text;
   }
   const committed = summary.branch ? null : git(["show", `${baseSha}:./${summary.filePath}`], attempt.dir);
   const text = committed?.ok ? `${committed.stdout}\n` : content;
-  fs.rmSync(file, { force: true }); // It may be a symlink by now
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, text);
+  const rawFile = path.join(attempt.dir, summary.filePath);
+  if (fs.lstatSync(rawFile, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(rawFile);
+  writeFileConfinedAtomic(attempt.dir, summary.filePath, text, "proposal");
   return text;
 }
 
@@ -1693,13 +1718,36 @@ async function implementIdea(
       res = await implementAndCheck(attempt, { summary, content: approved }, branch, baseSha, opts);
       if (!res.ok) return { ...res, attemptBranch: setAside([res.summary, res.error].filter(Boolean).join("\n\n")) };
       // On this branch the idea is done; for everyone else it is once the branch is merged
-      const adopted = path.join(attempt.dir, "improvements/adopted", path.basename(summary.filePath));
-      const proposed = path.join(attempt.dir, summary.filePath);
-      if (fs.existsSync(proposed)) {
+      const adoptedRel = path.posix.join("improvements/adopted", path.posix.basename(summary.filePath));
+      const proposed = resolveConfinedNoSymlink(attempt.dir, summary.filePath, "proposal");
+      const proposedStat = fs.lstatSync(proposed, { throwIfNoEntry: false });
+      if (proposedStat?.isFile()) {
         const text = withApprovedHeader(fs.readFileSync(proposed, "utf8"), approved, "adopted");
-        fs.mkdirSync(path.dirname(adopted), { recursive: true });
+        writeFileConfinedAtomic(attempt.dir, adoptedRel, text, "adopted proposal");
         fs.rmSync(proposed);
-        fs.writeFileSync(adopted, text);
+      } else {
+        // Still reject a symlink sitting at the destination even if the proposal was already moved
+        resolveConfinedNoSymlink(attempt.dir, adoptedRel, "adopted proposal");
+      }
+      // Revalidate the FINAL staged tree AFTER adoption before committing so nothing can slip in during adoption
+      const ladder = parseSpecFixLadderContract(approved);
+      const baselineEvalCount = withTempDir((tmp) => countEvalCases(checkoutCommit(attempt.dir, baseSha, ["evals"], tmp)));
+      git(["add", "-A", "--intent-to-add"], attempt.dir);
+      const postAdoptGuard = checkAntiGuardrailWeakening(attempt.dir, baseSha, { allowGuardrailEdit: opts.allowGuardrailEdit, baselineEvalCount });
+      const postAdoptLadder = checkFixLadderDiff(attempt.dir, baseSha, ladder, {
+        approvedSpec: { filePath: adoptedRel, content: withApprovedHeader(approved, approved, "adopted") },
+      });
+      const postViolations = [...postAdoptGuard.violations, ...postAdoptLadder.violations];
+      if (postViolations.length > 0) {
+        const reason = postViolations.join("; ");
+        return {
+          ...res,
+          ok: false,
+          guardrailCheck: { ok: false, violations: postViolations },
+          summary: "Blocked by the guardrail and fix ladder checks after adoption",
+          error: reason,
+          attemptBranch: setAside(reason),
+        };
       }
       res.commitSha = attempt.commit(`feat(evolve): implement ${summary.id} (${summary.slug})`) ?? undefined;
       attempt.accept();
@@ -1903,31 +1951,51 @@ ${attempt.earlierReason ? `- An earlier attempt is already in this folder. Conti
   }
 
   opts.onEvent?.(`[EVOLVE] Running cross-vendor review of ${summary.id} via ${revDriver.id}...`);
-  const diff = git(["diff", baseSha, "--", ".", ":(exclude)improvements"], cwd).stdout;
+  // Exclude only proposal/audit/inbox buckets so edits to `improvements/worker.md` are ALWAYS visible to the reviewer!
+  const reviewExcludes = [
+    ":(exclude)improvements/proposals",
+    ":(exclude)improvements/adopted",
+    ":(exclude)improvements/rejected",
+    ":(exclude)improvements/arena-runs",
+    ":(exclude)improvements/inbox",
+  ];
+  const diff = git(["diff", baseSha, "--", ".", ...reviewExcludes], cwd).stdout;
+  // Supply the TRUSTED base-commit worker preamble (never the implementer's mutable `improvements/worker.md`!)
+  const baseWorkerProc = runCommand(["git", "show", `${baseSha}:./${EVOLVE_WORKER_GUIDE}`], { cwd });
+  const basePreambleDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sdd-evolve-rev-preamble-")));
+  const basePreamblePath = path.join(basePreambleDir, "worker.md");
+  const baseWorkerText = baseWorkerProc.exitCode === 0 ? baseWorkerProc.stdout.toString("utf8") : "";
+  fs.writeFileSync(basePreamblePath, baseWorkerText, { encoding: "utf8", mode: 0o444 });
   building.enter("review");
-  const revRes = await building.agent(revDriver).dispatch({
-    runId,
-    role: "stage_reviewer",
-    stage: `evolve_review:${summary.id}`,
-    model: models.get(revDriver.id)!.model,
-    modelChosen: true,
-    effort: models.get(revDriver.id)!.effort,
-    cwd,
-    workerPreamblePath: EVOLVE_WORKER_GUIDE,
-    pointers: [summary.filePath],
-    // A read-only Claude has no shell to ask Git with
-    inlineContext: [
-      { label: "Changed files", content: git(["diff", "--stat=160", baseSha, "--", ".", ":(exclude)improvements"], cwd).stdout },
-      {
-        label: diff.length > MAX_REVIEW_DIFF_CHARS ? "Diff (cut off; read the changed files for the rest)" : "Diff",
-        content: diff.slice(0, MAX_REVIEW_DIFF_CHARS),
-      },
-    ],
-    accessMode: "readonly",
-    expectStructuredVerdict: true,
-    timeoutMs,
-    objective: `Review the implementation of ${summary.id} (${summary.title}). Verify spec fidelity, zero external deps, test coverage, and zero guardrail weakening.`,
-  }).catch(orStopped);
+  let revRes: WorkerResult;
+  try {
+    revRes = await building.agent(revDriver).dispatch({
+      runId,
+      role: "stage_reviewer",
+      stage: `evolve_review:${summary.id}`,
+      model: models.get(revDriver.id)!.model,
+      modelChosen: true,
+      effort: models.get(revDriver.id)!.effort,
+      cwd,
+      workerPreamblePath: basePreamblePath,
+      pointers: [summary.filePath],
+      // A read-only Claude has no shell to ask Git with
+      inlineContext: [
+        ...(baseWorkerText ? [{ label: "Trusted base worker preamble (improvements/worker.md at base)", content: baseWorkerText }] : []),
+        { label: "Changed files", content: git(["diff", "--stat=160", baseSha, "--", ".", ...reviewExcludes], cwd).stdout },
+        {
+          label: diff.length > MAX_REVIEW_DIFF_CHARS ? "Diff (cut off; read the changed files for the rest)" : "Diff",
+          content: diff.slice(0, MAX_REVIEW_DIFF_CHARS),
+        },
+      ],
+      accessMode: "readonly",
+      expectStructuredVerdict: true,
+      timeoutMs,
+      objective: `Review the implementation of ${summary.id} (${summary.title}). Verify spec fidelity, zero external deps, test coverage, and zero guardrail weakening.`,
+    }).catch(orStopped);
+  } finally {
+    fs.rmSync(basePreambleDir, { recursive: true, force: true });
+  }
   const blockingRevIssues = (revRes.issues ?? []).filter((i) => i.severity === "blocking");
   if (!revRes.ok || blockingRevIssues.length > 0) {
     return result({

@@ -3,15 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import type { CompileAnswer, CompileJob } from "./evolve-mirrors.ts";
 
-const ROOT_GUARD_SCRIPT = "scripts/build-root-guard.ts";
-
-/** Compiles into `baseDir`, never into the worktree. */
+/** Compiles from the isolated `candidateDir` into `baseDir`, never touching the live worktree. */
 async function answerJob(compilerDir: string, jobFile: string): Promise<void> {
-  const { root, baseDir, projects, out } = JSON.parse(fs.readFileSync(jobFile, "utf8")) as CompileJob;
+  const { candidateDir, baseDir, projects, guardScript, out } = JSON.parse(fs.readFileSync(jobFile, "utf8")) as CompileJob;
   const { compileProject } = (await import(path.join(compilerDir, "compiler.ts"))) as typeof import("./compiler.ts");
   const problems: string[] = [];
   for (const rel of projects) {
-    const rootDir = path.join(root, rel);
+    const rootDir = path.join(candidateDir, rel);
     const planAgainstDir = path.join(baseDir, rel);
     try {
       const { drifted } = compileProject({ rootDir, checkOnly: true });
@@ -22,10 +20,10 @@ async function answerJob(compilerDir: string, jobFile: string): Promise<void> {
       problems.push(`${rel} cannot be compiled: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  const guardScript = path.join(root, ROOT_GUARD_SCRIPT);
-  const rootGuard = fs.existsSync(guardScript)
-    ? ((await import(guardScript)) as { rootGuardFiles: () => Record<string, string> }).rootGuardFiles()
-    : {};
+  const rootGuard =
+    guardScript && fs.existsSync(guardScript)
+      ? ((await import(guardScript)) as { rootGuardFiles: () => Record<string, string> }).rootGuardFiles()
+      : {};
   fs.writeFileSync(out, JSON.stringify({ problems, rootGuard } satisfies CompileAnswer));
 }
 

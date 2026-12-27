@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { checkProtectedInvariantTouch, pitchPathUnion } from "./evolve-critique.ts";
-import { checkCompiledArtifactsConformant, placeInRepo, readGit } from "./evolve-mirrors.ts";
+import { baseCompiledManifestPaths, checkCompiledArtifactsConformant, placeInRepo, readGit, TRUSTED_ROOT_GUARD_PATHS } from "./evolve-mirrors.ts";
 import { resolveConfinedNoSymlink } from "./goal/spec.ts";
 
 /**
@@ -33,6 +33,8 @@ export interface FixLadderContract {
   /** By level number: `{ "1": "...", "2": "..." }`. */
   whyHigherLevelsCannotWork: Record<string, string>;
   skillDeletionTargets: SkillDeletionTarget[];
+  /** Removal-only contract (`zero_additions: true`): no prompt addition is permitted regardless of level or deletion credit. */
+  zeroAdditions?: boolean;
 }
 
 export const fixLadderLevel = (level: FixLadderLevel) => FIX_LADDER_LEVELS[level - 1];
@@ -58,38 +60,51 @@ export type EvolutionPathKind =
 
 const GENERATED_FOLDER = String.raw`\.(?:claude|agents|agent|kiro|codex)\/`;
 const PRODUCT_GENERATED = new RegExp(
-  String.raw`^data-products\/(?:.+\/)?(?:${GENERATED_FOLDER}|\.(?:cursor|windsurf|gemini|specify|claude-plugin|codex-plugin)\/|\.github\/copilot-instructions\.md$|(?:claude|agents|gemini)\.md$)`,
+  String.raw`^data-products\/(?:.+\/)?(?:${GENERATED_FOLDER}|\.(?:cursor|windsurf|gemini|specify|claude-plugin|codex-plugin)\/|\.github\/copilot-instructions\.md$|\.mcp\.json$|openspec\/|specs\/|\.sdd\/(?:\.compile-manifest\.json$|references\/)|(?:claude|agents|gemini)\.md$)`,
 );
+const ROOT_INSTRUCTION_RE = /^(?:agents|claude|gemini)\.md$/;
+const CONSTITUTION_RE = /^(?:.+\/)?constitution\.md$/;
+const SKILL_PROMPT_RE = /^skills\/.+\.md$/;
+const TEMPLATE_PROMPT_RE = /^(?:adapters\/(?:runtimes|spec-engines)\/[^/]+\.ya?ml|improvements\/worker\.md|(?:agents|claude|gemini)\.md)$/;
 
-/** The first one that fits. In lower case, because on a Mac `Skills/` is the same folder as `skills/`. */
+/** Forbidden/generated precedence first, then constitution/prompt. In lower case, because on macOS `Skills/` is `skills/`. */
 const PATH_KINDS: ReadonlyArray<[RegExp, EvolutionPathKind]> = [
+  [/^skills\/upstream(?:\/|$)/, "upstream_locked"],
   [new RegExp(`^${GENERATED_FOLDER}`), "compiled_mirror"],
   [PRODUCT_GENERATED, "compiled_mirror"],
-  [/^(?:.+\/)?constitution\.md$/, "constitution"],
-  [/^data-products\/(?:.+\/)?skills\//, "product_skill_forbidden"],
-  [/^skills\/upstream(?:\/|$)/, "upstream_locked"],
-  [/^skills\/.+\.md$/, "skill_prompt"],
-  [/^adapters\/(?:runtimes|spec-engines)\/[^/]+\.ya?ml$/, "template_prompt"],
-  [/^improvements\/worker\.md$/, "template_prompt"],
+  [/^data-products\/(?:.+\/)?(?:\.sdd\/)?skills(?:\/|$)/, "product_skill_forbidden"],
+  [CONSTITUTION_RE, "constitution"],
+  [SKILL_PROMPT_RE, "skill_prompt"],
+  [TEMPLATE_PROMPT_RE, "template_prompt"],
 ];
 
 function safeRelPath(raw: string): string | null {
-  if (raw.includes("\0")) return null;
+  if (/[\x00-\x1f\x7f]/.test(raw)) return null;
   const slashes = raw.trim().replaceAll("\\", "/");
   if (/^(?:\/|~|[a-z]:)/i.test(slashes)) return null;
   const parts = slashes.split("/").filter((part) => part !== "" && part !== ".");
   return parts.length === 0 || parts.includes("..") ? null : parts.join("/");
 }
 
-export function classifyEvolutionPath(raw: string): EvolutionPathKind {
+export function classifyEvolutionPath(raw: string, baseManifestPaths?: ReadonlySet<string>): EvolutionPathKind {
   const rel = safeRelPath(raw)?.toLowerCase();
-  return rel === undefined ? "invalid" : (PATH_KINDS.find(([pattern]) => pattern.test(rel))?.[1] ?? "other");
+  if (rel === undefined) return "invalid";
+  if (/^skills\/upstream(?:\/|$)/.test(rel)) return "upstream_locked";
+  if (baseManifestPaths?.has(rel) || TRUSTED_ROOT_GUARD_PATHS.has(rel)) return "compiled_mirror";
+  return PATH_KINDS.find(([pattern]) => pattern.test(rel))?.[1] ?? "other";
 }
 
-const isPrompt = (kind: EvolutionPathKind) => kind === "skill_prompt" || kind === "template_prompt";
+/** True when a path is ALSO a canonical prompt/skill file (even if it overlaps `constitution`, e.g. `skills/core/constitution.md`). */
+function isPromptPath(raw: string, kind: EvolutionPathKind): boolean {
+  if (kind === "skill_prompt" || kind === "template_prompt") return true;
+  if (kind !== "constitution") return false;
+  const rel = safeRelPath(raw)?.toLowerCase();
+  return rel !== undefined && (SKILL_PROMPT_RE.test(rel) || TEMPLATE_PROMPT_RE.test(rel) || ROOT_INSTRUCTION_RE.test(rel));
+}
 
-/** A pitch may also name a line (`x.md:12`), a folder or a pattern (`skills/core/**`). Those count as what is in them. */
+/** A pitch may also name a line (`x.md:12`), a folder or a pattern (`skills/core/**`). Control characters are always invalid. */
 function classifyPitchPath(raw: string): EvolutionPathKind {
+  if (/[\x00-\x1f\x7f]/.test(raw)) return "invalid";
   const cleaned = raw.replaceAll("`", "").trim().replace(/\s.*$/s, "").replace(/(?:#L?|:)\d[\d:,-]*$/, "");
   const kind = classifyEvolutionPath(cleaned);
   const last = path.posix.basename(cleaned);
@@ -126,9 +141,19 @@ export function promptBodyLines(content: string, isYaml = false): string[] {
   });
 }
 
+const INVISIBLE_CHARS_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u00AD]/g;
 const flat = (text: string) => text.replace(/\s+/g, " ").trim();
+/** Normalized visible text: removes HTML comments and invisible zero-width/format characters so trivial obfuscation cannot spoof deletion. */
+const visibleFlat = (text: string) =>
+  text
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, "")
+    .replace(INVISIBLE_CHARS_RE, "")
+    .replaceAll("\0", "")
+    .replace(/\s+/g, " ")
+    .trim();
 const count = (text: string, part: string): number => (part === "" ? 0 : text.split(part).length - 1);
 const inBody = (content: string, target: string): number => count(flat(promptBodyLines(content).join("\n")), flat(target));
+const inVisibleBody = (content: string, target: string): number => count(visibleFlat(promptBodyLines(content).join("\n")), visibleFlat(target));
 
 // --- What a proposal promises -----------------------------------------------------------------------------------------
 
@@ -219,9 +244,13 @@ export function evaluateFixLadderContract(pitch: FixLadderPitch, opts: { framewo
     if (why) reasons.push(`Fix ladder: '${file}' ${why}`);
   }
 
-  // Only a promise. Whether it holds is seen in the diff
-  const onlyRemoves = pitch.change_kind === "deprecate" && pitch.zero_additions === true;
-  const addsToPrompt = !onlyRemoves && paths.some(({ kind }) => isPrompt(kind));
+  if (pitch.zero_additions !== undefined && typeof pitch.zero_additions !== "boolean") {
+    reasons.push("Fix ladder: zero_additions has to be true or false");
+  }
+  // Persisted and enforced in the diff check too (`zeroAdditions`)
+  const zeroAdditions = pitch.zero_additions === true;
+  const onlyRemoves = pitch.change_kind === "deprecate" && zeroAdditions;
+  const addsToPrompt = !onlyRemoves && paths.some(({ file, kind }) => isPromptPath(file, kind));
   const inferredMinLevel: FixLadderLevel = paths.some(({ kind }) => kind === "constitution") ? 5 : addsToPrompt ? 4 : 1;
 
   const fixLevel = toFixLadderLevel(pitch.fix_level);
@@ -249,7 +278,12 @@ export function evaluateFixLadderContract(pitch: FixLadderPitch, opts: { framewo
   }
 
   const ok = reasons.length === 0 && fixLevel !== null;
-  return { ok, reasons, inferredMinLevel, ...(ok ? { contract: { fixLevel, whyHigherLevelsCannotWork: why, skillDeletionTargets } } : {}) };
+  return {
+    ok,
+    reasons,
+    inferredMinLevel,
+    ...(ok ? { contract: { fixLevel, whyHigherLevelsCannotWork: why, skillDeletionTargets, ...(zeroAdditions ? { zeroAdditions: true } : {}) } } : {}),
+  };
 }
 
 // --- The contract in a proposal ---------------------------------------------------------------------------------------
@@ -260,7 +294,7 @@ export type SpecFixLadderResult =
   | { kind: "legacy" }
   | { kind: "invalid"; reasons: string[] };
 
-const LADDER_KEYS = ["fix_level", "why_higher_levels_cannot_work", "skill_deletion_targets"];
+const LADDER_KEYS = ["fix_level", "why_higher_levels_cannot_work", "skill_deletion_targets", "zero_additions"];
 const plainKey = (key: string) => key.toLowerCase().replace(/[^a-z]/g, "");
 const HEADER = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
 export const LADDER_HEADING = "### Fix Ladder & Zero-Sum Skill Contract";
@@ -268,6 +302,25 @@ export const LADDER_HEADING = "### Fix Ladder & Zero-Sum Skill Contract";
 export function parseSpecFixLadderContract(rawContent: string): SpecFixLadderResult {
   const header = HEADER.exec(rawContent)?.[1];
   if (header === undefined) return { kind: "invalid", reasons: ["The proposal has no YAML header"] };
+  // Enforce canonical unquoted top-level YAML keys before parsing so escaped/quoted duplicates (`"fix\u005flevel"`) or anchors cannot override a key
+  const topKeys: string[] = [];
+  const topKeySet = new Set<string>();
+  const rawReasons: string[] = [];
+  for (const line of header.split(/\r?\n/)) {
+    if (!line.trim() || /^[ \t]/.test(line) || line.startsWith("#")) continue;
+    const match = /^([a-z][a-z0-9_]*)[ \t]*:/.exec(line);
+    if (!match) {
+      rawReasons.push(`The header of the proposal has a non-canonical or quoted top-level key: ${JSON.stringify(line.slice(0, 60))}`);
+      continue;
+    }
+    const key = match[1];
+    if (topKeySet.has(key)) rawReasons.push(`The header of the proposal has '${key}' twice`);
+    topKeySet.add(key);
+    topKeys.push(key);
+  }
+  if (/^[ \t]*<<[ \t]*:/m.test(header) || /(?:^|[ \t])[&*][a-zA-Z0-9_-]+/m.test(header)) {
+    rawReasons.push("The header of the proposal uses YAML anchors, aliases or merge keys");
+  }
   let fields: unknown;
   try {
     fields = Bun.YAML.parse(header);
@@ -276,15 +329,17 @@ export function parseSpecFixLadderContract(rawContent: string): SpecFixLadderRes
   }
   if (!isRecord(fields)) return { kind: "invalid", reasons: ["The YAML header of the proposal has no fields"] };
 
-  // `fixLevel`, or the same key twice, is a contract that went wrong and not an old proposal
-  const written = [...header.matchAll(/^["']?([\w-]+)["']?[ \t]*:/gm)].map(([, key]) => key);
-  const reasons = LADDER_KEYS.flatMap((key) => {
-    const alike = [...new Set([...written, ...Object.keys(fields)])].filter((k) => k !== key && plainKey(k) === plainKey(key));
-    return [
-      ...alike.map((k) => `The header of the proposal has '${k}' instead of '${key}'`),
-      ...(written.filter((k) => k === key).length > 1 ? [`The header of the proposal has '${key}' twice`] : []),
-    ];
-  });
+  // Any parsed key that did not appear as a canonical unquoted top-level line (e.g. flow mapping or escaped key) is rejected
+  for (const parsedKey of Object.keys(fields)) {
+    if (!topKeySet.has(parsedKey)) rawReasons.push(`The header of the proposal has an ambiguous key '${parsedKey}'`);
+  }
+  const reasons = [
+    ...rawReasons,
+    ...LADDER_KEYS.flatMap((key) => {
+      const alike = [...new Set([...topKeys, ...Object.keys(fields)])].filter((k) => k !== key && plainKey(k) === plainKey(key));
+      return alike.map((k) => `The header of the proposal has '${k}' instead of '${key}'`);
+    }),
+  ];
   if (reasons.length > 0) return { kind: "invalid", reasons };
   if (!LADDER_KEYS.some((key) => key in fields)) return { kind: "legacy" };
   const check = evaluateFixLadderContract(fields);
@@ -326,7 +381,7 @@ interface Change {
 }
 
 /** Everything a commit would have, compared with `base`. */
-function changesSince(root: string, base: string): Change[] {
+function changesSince(root: string, base: string, baseManifestPaths: ReadonlySet<string>): Change[] {
   const { top, prefix } = placeInRepo(root);
   readGit(["add", "-A", "--intent-to-add"], top); // Otherwise new files are missing below
   const raw = readGit(["diff", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-ext-diff", "--ignore-submodules=none", base, "--"], top).toString();
@@ -339,16 +394,16 @@ function changesSince(root: string, base: string): Change[] {
     if (full.includes("�")) throw new Error("a changed file has a name that is not UTF-8");
     const file = full.startsWith(prefix) ? full.slice(prefix.length) : `../${full}`;
     const mode = (value: string) => (value === "000000" ? "" : value);
-    changes.push({ file, kind: full.startsWith(prefix) ? classifyEvolutionPath(file) : "other", oldMode: mode(meta[1]), newMode: mode(meta[2]) });
+    changes.push({ file, kind: full.startsWith(prefix) ? classifyEvolutionPath(file, baseManifestPaths) : "other", oldMode: mode(meta[1]), newMode: mode(meta[2]) });
   }
   return changes;
 }
 
 /** Prompts that Git was told not to look at. They would not be committed, and yet the generated files would have them. */
 function hiddenPrompts(root: string): string[] {
-  const names = (args: string[]) => readGit(["ls-files", "-z", ...args, "--", "skills", "adapters", "improvements/worker.md"], root).toString().split("\0").filter(Boolean);
+  const names = (args: string[]) => readGit(["ls-files", "-z", ...args, "--", "skills", "adapters", "improvements/worker.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md"], root).toString().split("\0").filter(Boolean);
   const flagged = names(["-v"]).filter((line) => /^[a-zS] /.test(line)).map((line) => line.slice(2));
-  return [...flagged, ...names(["--others", "--ignored", "--exclude-standard"])].filter((file) => isPrompt(classifyEvolutionPath(file)));
+  return [...flagged, ...names(["--others", "--ignored", "--exclude-standard"])].filter((file) => isPromptPath(file, classifyEvolutionPath(file)));
 }
 
 interface PromptChange {
@@ -404,16 +459,25 @@ function checkBudget(prompts: PromptChange[], targets: SkillDeletionTarget[], ba
   if (addedWords > deletedWords) violations.push(`Zero-sum skill budget: ${addedWords} word(s) added to prompts, only ${deletedWords} taken out`);
   for (const { path: file, target } of targets) {
     const wanted = flat(target);
+    const wantedVisible = visibleFlat(target);
     const shown = JSON.stringify(wanted.slice(0, 80));
     const change = prompts.find((p) => p.file === file);
     const before = change?.before ?? baseText(file);
-    if (inBody(before, target) === 0) {
+    if (inBody(before, target) === 0 || inVisibleBody(before, target) === 0) {
       violations.push(`The text to delete was never in '${file}': ${shown}`);
       continue;
     }
-    const gone = change !== undefined && inBody(change.after, target) < inBody(before, target) && count(flat(change.after), wanted) < count(flat(before), wanted);
+    const gone =
+      change !== undefined &&
+      inBody(change.after, target) < inBody(before, target) &&
+      count(flat(change.after), wanted) < count(flat(before), wanted) &&
+      inVisibleBody(change.after, target) < inVisibleBody(before, target) &&
+      count(visibleFlat(change.after), wantedVisible) < count(visibleFlat(before), wantedVisible);
     if (!gone) violations.push(`The text that the proposal promised to delete is still in '${file}': ${shown}`);
-    else if (prompts.reduce((sum, p) => sum + count(flat(p.after), wanted) - count(flat(p.before), wanted), 0) >= 0) {
+    else if (
+      prompts.reduce((sum, p) => sum + count(flat(p.after), wanted) - count(flat(p.before), wanted), 0) >= 0 ||
+      prompts.reduce((sum, p) => sum + count(visibleFlat(p.after), wantedVisible) - count(visibleFlat(p.before), wantedVisible), 0) >= 0
+    ) {
       violations.push(`The text that the proposal promised to delete from '${file}' was only moved to another prompt: ${shown}`);
     }
   }
@@ -430,7 +494,10 @@ function proposalProblem(root: string, { filePath, content }: { filePath: string
 const isBinary = (file: string): boolean => fs.readFileSync(file).includes(0);
 
 /** Whether the generated files may differ after this change. */
-const affectsGenerated = ({ file, kind }: Change): boolean => kind === "compiled_mirror" || kind === "constitution" || /^(?:skills|adapters|src\/adapters)\/|^src\/compiler\.ts$/i.test(file);
+const affectsGenerated = ({ file, kind }: Change): boolean =>
+  kind === "compiled_mirror" || kind === "constitution" || /^(?:skills|adapters|src\/adapters)\/|^src\/compiler\.ts$|^scripts\/build-root-guard\.ts$/i.test(file);
+
+const modifiesCompiler = ({ file }: Change): boolean => /^(?:src\/adapters\/|src\/compiler\.ts$|scripts\/build-root-guard\.ts$)/i.test(file);
 
 /**
  * Compares the worktree with `baseSha`, the commit that the idea is built on. That must not be the last attempt, whose
@@ -445,7 +512,8 @@ export function checkFixLadderDiff(worktreeRoot: string, baseSha: string, contra
     const root = fs.realpathSync(worktreeRoot);
     if (!baseSha || baseSha.startsWith("-")) throw new Error(`'${baseSha}' is not a commit`);
     const base = readGit(["rev-parse", "--verify", `${baseSha}^{commit}`], root).toString().trim();
-    const changes = changesSince(root, base);
+    const baseManifestPaths = baseCompiledManifestPaths(root, base);
+    const changes = changesSince(root, base, baseManifestPaths);
     if (opts.approvedSpec) {
       const problem = proposalProblem(root, opts.approvedSpec);
       if (problem) violations.push(problem);
@@ -469,15 +537,27 @@ export function checkFixLadderDiff(worktreeRoot: string, baseSha: string, contra
         continue;
       }
       if (kind === "constitution" && level < 5) violations.push(`${ceiling}, so it must not touch '${file}'`);
-      if (isPrompt(kind)) prompts.push(measurePrompt(root, base, change));
+      if (isPromptPath(file, kind)) prompts.push(measurePrompt(root, base, change));
     }
 
     const grown = prompts.filter((p) => p.addedLines > 0 || p.addedWords > 0);
-    if (level < 4) violations.push(...grown.map((p) => `${ceiling}, so it must not add text to '${p.file}' (${p.addedLines} line(s))`));
-    else if (!legacy) violations.push(...checkBudget(prompts, contractResult.contract.skillDeletionTargets, (file) => readBase(root, base, file) ?? ""));
+    if (!legacy && contractResult.contract.zeroAdditions) {
+      violations.push(...grown.map((p) => `The proposal declared zero_additions: true, so it must not add text to '${p.file}' (${p.addedLines} line(s))`));
+    } else if (level < 4) {
+      violations.push(...grown.map((p) => `${ceiling}, so it must not add text to '${p.file}' (${p.addedLines} line(s))`));
+    } else if (!legacy) {
+      violations.push(...checkBudget(prompts, contractResult.contract.skillDeletionTargets, (file) => readBase(root, base, file) ?? ""));
+    }
 
     if (changes.some(affectsGenerated)) {
-      violations.push(...checkCompiledArtifactsConformant(root, base, changes.filter((c) => c.kind === "compiled_mirror").map((c) => c.file)));
+      violations.push(
+        ...checkCompiledArtifactsConformant(
+          root,
+          base,
+          changes.filter((c) => c.kind === "compiled_mirror").map((c) => c.file),
+          { compilerChanged: changes.some(modifiesCompiler) },
+        ),
+      );
     }
   } catch (err) {
     violations.push(`The fix ladder could not be checked: ${messageOf(err)}`);
