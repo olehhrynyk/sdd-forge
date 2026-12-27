@@ -207,6 +207,7 @@ function inStore<T>(work: (store: GoalStore) => T): T {
   }
 }
 const saved = () => inStore((s) => s.getRun(GOAL)!);
+const friction = () => inStore((s) => s.listFrictionEvents()).map((e) => [e.eventKind, e.groupId, e.problemCode]);
 const groupSaved = (part: Part) => inStore((s) => s.getGroup(s.getRun(GOAL)!.runId, s.getRun(GOAL)!.planRevision, part)!);
 const phases = () => Object.fromEntries(inStore((s) => s.listGroups(s.getRun(GOAL)!.runId, s.getRun(GOAL)!.planRevision)).filter((g) => !g.groupId.startsWith("__")).map((g) => [g.groupId, g.deliveryPhase]));
 const change = (part: Part, patch: GoalGroupDeliveryFields) => inStore((s) => s.updateGroupDelivery(s.getRun(GOAL)!.runId, s.getRun(GOAL)!.planRevision, part, patch));
@@ -401,6 +402,10 @@ describe("1: independent pull requests", () => {
       expect(server.commands.flat()).not.toContain("--force");
       expect(git(["worktree", "list", "--porcelain"])).not.toContain("goal-pr");
       expect((await run()).run.status).toBe("DELIVERED");
+      const history = inStore((store) => store.listDeliveryHistory(GOAL));
+      expect(history).toHaveLength(1); // Looking at it again adds nothing
+      expect(history[0]).toMatchObject({ runId: done.run.runId, finalStatus: "DELIVERED", deliveryMode: "mode_a_prs", candidateSha: mergedA, deliveredOutcomes: ["OUT-A", "OUT-B", WHOLE], deliveredOutcomeCount: 3, repairsUsed: 0, totalSpentUsd: done.run.spentUsd });
+      expect(friction()).toEqual([]);
     }, SLOW);
   }
 });
@@ -673,9 +678,12 @@ test("a group that fails its outcomes is repaired in its scope, and the others a
   expect(phases()).toEqual({ a: "verifying", b: "verified_ready" });
   // One repair, which left the file as it was, and then a person has to help
   expect(groupSaved("a")).toMatchObject({ repairsUsed: 1, deliveryProblemCode: "OUTCOME_FAILED" });
+  const failed = friction();
+  expect(new Set(failed.map((f) => f.join()))).toEqual(new Set(["outcome_failure,a,outcome-failed"]));
   approve("b");
   expect((await run()).run.status).toBe("WAITING_FOR_HUMAN");
   expect(phases()).toEqual({ a: "verifying", b: "pr_open" });
+  expect(friction()).toEqual(failed); // The same commit again
 
   write("src/a.ts", "export const value = () => 20;\n", groupSaved("a").deliveryWorktreeDir!);
   const tip = commitAll("by a person", groupSaved("a").deliveryWorktreeDir!);
@@ -700,6 +708,7 @@ test("a group that is too large waits with its paid edit, and one that was built
     GoalStore.prototype.completeGroupWithFindings = complete;
   }
   expect(large.built).toEqual(["a", "b"]);
+  expect(friction()).toEqual([["oversize_hit", "a", "out-of-scope"]]);
   approve("a", { gateId: "gate_group_oversize" });
   const rest = workers();
   await run({ mockHandler: rest.mockHandler });
@@ -751,6 +760,7 @@ describe("5: sdd goal reopen --group", () => {
     const [a, b, c] = [groupSaved("a"), groupSaved("b"), groupSaved("c")];
 
     reopen("b");
+    expect(friction()).toEqual([["goal_reopen", "b", "PR_CLOSED"]]);
     const again = groupSaved("b");
     expect(again).toMatchObject({ deliveryPhase: "verified_ready", deliveryAttempt: 1, deliveryBranchName: `${b.deliveryBranchName}-a1`, candidateSha: b.candidateSha, prId: null, prUrl: null, deliveryProblemCode: null });
     expect(supersededPrIdsOf(again)).toEqual([String(old.number)]);
@@ -834,6 +844,7 @@ describe("7: the check of the whole goal fails", () => {
       expect(failed.run.problemDetail).toContain("they do not fit");
       expect(pendingCombinationOf(failed.run)).toMatchObject({ groupIds: ["a", "b"], treeSha: git(["rev-parse", `${m}^{tree}`]) });
     }
+    expect(friction()).toEqual([["post_merge_failure", null, "tests-failed"]]);
     const fixed = server.onBase("together.md", "now they do\n");
     expect((await run()).run).toMatchObject({ status: "DELIVERED", mergedSha: fixed });
   }, SLOW);
@@ -845,6 +856,9 @@ describe("7: the check of the whole goal fails", () => {
     const m = server.onBase("src/a.ts", "export const value = () => 1;\n");
     for (let time = 0; time < 2; time++) expect((await run()).run).toMatchObject({ status: "WAITING_FOR_HUMAN", problemCode: "outcome-failed", deliveryPhase: "post_merge_verifying", mergedSha: m });
     expect(phases()).toEqual({ a: "merged", b: "merged" });
+    // OUT-A and the whole goal, once each
+    expect(friction()).toEqual([["post_merge_failure", null, "outcome-failed"], ["post_merge_failure", null, "outcome-failed"]]);
+    expect(inStore((store) => store.listDeliveryHistory())).toEqual([]);
   }, SLOW);
 
   test("a merge that somebody took back from the base branch blocks the delivery", async () => {

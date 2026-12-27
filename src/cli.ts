@@ -97,6 +97,7 @@ import {
 } from "./goal/coordinator.ts";
 import { PLAN_GATE_ID } from "./goal/architect.ts";
 import { describeGroupDelivery, describeOversight, estimateGroups, formatDraftedPlan } from "./goal/plan-report.ts";
+import { buildEscalationDossier, renderEscalationDossier, summarizeEscalation } from "./goal/root-cause.ts";
 import { GoalStore } from "./goal/store.ts";
 import { initGoalScaffold, loadGoalSpecOnly, pinCheckerBlobs, saveVerificationPlan } from "./goal/spec.ts";
 import type { StructuredReporterKind } from "./goal/types.ts";
@@ -277,6 +278,7 @@ Usage:
   bun src/cli.ts goal reopen <id> [--group <id>] [--provider <github|gitlab>] [--remote <name>]
   bun src/cli.ts goal steer <id> --note "<guidance>" [--group <groupId>] [--actor <name>] [--json]
   bun src/cli.ts goal status --id <id> [--json]
+  bun src/cli.ts goal dossier <id> [--json]
   bun src/cli.ts sync [--initiative <id>] [--engine <id>] [--root <dir>]
   bun src/cli.ts status [--initiative <id>] [--dag [path]] [--root <dir>]
   bun src/cli.ts docs [--out <path>] [--initiative <id>] [--root <dir>]
@@ -866,8 +868,8 @@ async function main() {
 
   if (command === "goal") {
     const goalId = typeof flags.id === "string" ? flags.id.trim() : positionals[2]?.trim() ?? "";
-    if (!subcommand || !["init", "plan", "run", "resume", "status", "approve", "reopen", "steer"].includes(subcommand)) {
-      console.error("Usage: sdd goal <init|plan|run|resume|status|approve|reopen|steer> --id <goal-id> [options]");
+    if (!subcommand || !["init", "plan", "run", "resume", "status", "dossier", "approve", "reopen", "steer"].includes(subcommand)) {
+      console.error("Usage: sdd goal <init|plan|run|resume|status|dossier|approve|reopen|steer> --id <goal-id> [options]");
       process.exit(1);
     }
     if (!goalId) {
@@ -1029,6 +1031,16 @@ async function main() {
         console.log(`  outcome ${p.outcomeId}: ${p.verdict}${p.reusedFromCache ? " (cached tree)" : ""} — ${p.summary}`);
       }
       for (const line of describeOversight(st)) console.log(line);
+      for (const line of summarizeEscalation(buildEscalationDossier({ rootDir, projectId: loadProject(rootDir).config.project.id, goalId }))) console.log(line);
+      return;
+    }
+
+    // Reads and nothing else: no lock, no upgrade of the database, no folder. So it also works while the goal runs
+    if (subcommand === "dossier") {
+      assertGoalExists(rootDir, goalId);
+      const dossier = buildEscalationDossier({ rootDir, projectId: loadProject(rootDir).config.project.id, goalId });
+      console.log(on.json ? JSON.stringify(dossier, null, 2) : renderEscalationDossier(dossier));
+      if (dossier.state === "unreadable") process.exit(1);
       return;
     }
 

@@ -23,6 +23,7 @@ import {
   PLAN_GATE_ID,
   planOptionsOf,
   readArchitectDrafts,
+  recordPlanEdit,
   runArchitectPlanner,
   type ArchitectResult,
   type PromotedPlan,
@@ -46,7 +47,7 @@ import {
   installWorktreeLocalExcludes,
   runManagedDirectFixGroup,
 } from "./engines/direct-fix.ts";
-import { type FactoryEngineRunOptions, type FactoryEngineRunResult, freezeCleanCandidate, runManagedFactoryEngine } from "./engines/factory.ts";
+import { type FactoryEngineRunOptions, type FactoryEngineRunResult, freezeCleanCandidate, runManagedFactoryEngine, type SettledEngineFinding } from "./engines/factory.ts";
 import { runManagedPocGroup } from "./engines/poc.ts";
 import { currentArtifactOf, requireArtifactOf, reuseArtifact, savedArtifactOf, upstreamArtifactsOf } from "./group-artifacts.ts";
 import {
@@ -78,6 +79,7 @@ import {
 import { guidanceForRepair, observeBeforeRepair, observeFinished, type Oversight, resolveConflictWithAgents, resolvesConflicts, specialistLensesFor, takeSteeringNotes } from "./oversight.ts";
 import { approveModeAGate, GROUP_PR_GATE_ID, type ModeAInputs, provenGroupOutcomes, reopenModeAGroup, runModeAGoal } from "./mode-a.ts";
 import { artifactEdgeKey, computeGroupHash, type EffectiveOutcomes, loadExecutionPlan, nextBatch, topologicalSortGroups } from "./plan.ts";
+import { fingerprintRootCause, recordOutcomeFriction } from "./root-cause.ts";
 import { canonicalJson, loadGoalBundle, loadGoalSpecOnly, MAX_PARALLEL_GROUPS, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, resolveGoalDir, sha256Text } from "./spec.ts";
 import {
   activeRepairOf,
@@ -1047,6 +1049,17 @@ async function settleCombination(s: GoalSession, run: GoalRunRecord, commitSha: 
   return { run: s.store.upsertRun({ ...run, pendingCombinationJson: pendingCombinationToJson({ ...combination, treeSha, passedTreeSha: treeSha, updatedAt: s.now().toISOString() }) }) };
 }
 
+/** Tests that fail on what was merged. A computer without the tool, or a checkout that was changed, says nothing about the goal. */
+export function recordCombinationFriction(store: GoalStore, run: GoalRunRecord, halt: Pick<GoalRunRecord, "problemCode" | "problemDetail">, mergedSha: string): void {
+  if (halt.problemCode !== "tests-failed") return;
+  const cause = fingerprintRootCause({ summary: halt.problemDetail ?? "", problemCode: halt.problemCode });
+  store.recordFrictionEvent({
+    goalId: run.goalId, runId: run.runId, eventKind: "post_merge_failure", problemCode: halt.problemCode,
+    rootCauseFingerprint: cause.fingerprint, rootCauseCategory: cause.category, preventableAt: cause.preventableAt,
+    metadata: { reason: "combined_tests", planRevision: run.planRevision, deliveryMode: run.deliveryMode ?? "local_handoff", subjectSha: mergedSha },
+  });
+}
+
 /**
  * Verifies the commit that contains the merged candidate. The caller has saved it with the phase `post_merge_verifying`,
  * so whatever the verdict is, the goal stays in delivery and is never built again.
@@ -1105,23 +1118,29 @@ async function verifyAfterMerge(s: GoalSession, merged: GoalRunRecord, bundle: R
     const combination = await settleCombination(s, run, mergedSha);
     run = combination.run;
     if (combination.halt) {
-      run = store.upsertRun({ ...run, deliveryPhase: "post_merge_verifying", postMergeTreeSha, ...combination.halt });
+      run = store.transaction(() => {
+        recordCombinationFriction(store, run, combination.halt!, mergedSha);
+        return store.upsertRun({ ...run, deliveryPhase: "post_merge_verifying", postMergeTreeSha, ...combination.halt });
+      });
       return resultOf(store, run, verified.proofs);
     }
-    run = store.upsertRun({ ...run, deliveryPhase: "delivered", status: "DELIVERED", postMergeTreeSha, problemCode: null, problemDetail: null });
+    run = store.finishRun({ ...run, deliveryPhase: "delivered", status: "DELIVERED", postMergeTreeSha, problemCode: null, problemDetail: null }, verified.proofs);
     return resultOf(store, run, verified.proofs);
   }
   const waiting = verified.status === "WAITING_FOR_HUMAN";
   const inconclusive = verified.status === "INCONCLUSIVE";
-  run = store.upsertRun({
-    ...run,
-    deliveryPhase: "post_merge_verifying",
-    postMergeTreeSha,
-    status: inconclusive ? "INCONCLUSIVE" : "WAITING_FOR_HUMAN",
-    problemCode: inconclusive ? "outcome-inconclusive" : waiting ? "other" : "outcome-failed",
-    problemDetail: waiting
-      ? `Post-merge human sign-off required on merged commit ${mergedSha.slice(0, 8)} for: ${verified.awaitingApprovalOutcomes.join(", ")}.`
-      : `Post-merge verification ${verified.status} on ${mergedSha.slice(0, 8)}: ${[...verified.failedOutcomes, ...verified.inconclusiveOutcomes].join(", ")}.`,
+  run = store.transaction(() => {
+    recordOutcomeFriction(store, run, "post_merge_failure", verified.proofs, { subjectSha: mergedSha });
+    return store.upsertRun({
+      ...run,
+      deliveryPhase: "post_merge_verifying",
+      postMergeTreeSha,
+      status: inconclusive ? "INCONCLUSIVE" : "WAITING_FOR_HUMAN",
+      problemCode: inconclusive ? "outcome-inconclusive" : waiting ? "other" : "outcome-failed",
+      problemDetail: waiting
+        ? `Post-merge human sign-off required on merged commit ${mergedSha.slice(0, 8)} for: ${verified.awaitingApprovalOutcomes.join(", ")}.`
+        : `Post-merge verification ${verified.status} on ${mergedSha.slice(0, 8)}: ${[...verified.failedOutcomes, ...verified.inconclusiveOutcomes].join(", ")}.`,
+    });
   });
   return resultOf(store, run, verified.proofs);
 }
@@ -1302,6 +1321,7 @@ function runWithGroupPrs(s: GoalSession, run: GoalRunRecord, abandonedPaidEffect
     dependencyGuard: dependencyGuardFor(inputs?.plan.oss_proposals ?? [], ossApproval),
     maxParallelGroups: inputs ? parallelGroupsOf(run, inputs.spec) : 1,
     settleCombination: (current, commitSha) => settleCombination(s, current, commitSha),
+    recordCombinationFriction: (current, halt, mergedSha) => recordCombinationFriction(store, current, halt, mergedSha),
     artifactDigestAt: computeArtifactDigestAtCommit,
     refExistsAt: refExistsInCommit,
     resultOf: (current, proofs, recovery) => resultOf(store, current, proofs, recovery),
@@ -1442,7 +1462,11 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         : {}),
     };
     // A repair goes with the plan it was started for, also when that plan comes back later
-    run = store.upsertRun({ ...next, activeRepairJson: repairOfPlan(next) ? next.activeRepairJson : null });
+    run = store.transaction(() => {
+      // Approving a draft of the Architect saves its hashes with the run, so whatever differs here was changed by hand
+      if (planChanged) recordPlanEdit(store, existing!, next, approvedBefore ? "restored" : "edited");
+      return store.upsertRun({ ...next, activeRepairJson: repairOfPlan(next) ? next.activeRepairJson : null });
+    });
   } else {
     const base = resolveBase(baseBranchName);
     run = store.upsertRun({
@@ -1705,7 +1729,10 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         problemDetail: `${liveHeadSha.slice(0, 8)} is verified, but was not handed over: the artifact of ${lost.join(", ")} is not what the goal was built on any more. Put it back, or resume to have it made again.`,
       }, proofs));
     }
-    if (!destination) return finish(stop({ status: "HANDED_OFF", problemCode: null, problemDetail: null }, proofs));
+    if (!destination) {
+      run = store.finishRun({ ...run, status: "HANDED_OFF", problemCode: null, problemDetail: null }, proofs);
+      return finish(resultOf(store, run, proofs, recovery));
+    }
 
     // Persist publication intent BEFORE pushing/creating PR so crash recovery reconciles without duplicate PRs!
     run = store.upsertRun({ ...run, deliveryPhase: "pr_open", prId: null, prUrl: null, prHeadSha: liveHeadSha });
@@ -1823,7 +1850,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     const earlier = settled.map((f) => (f.filePath ? `[${f.filePath}] ${f.summary}` : f.summary));
     return {
       settledFindingsContext: earlier.length > 0 ? earlier : undefined,
-      onSettledBlockingFindings: (items: Array<{ summary: string; filePath?: string }>) =>
+      onSettledBlockingFindings: (items: SettledEngineFinding[]) =>
         store.appendProvisionalFindings(run.runId, run.planRevision, groupId, initiativeId, items),
     };
   };
@@ -2701,6 +2728,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
 
     // It is not verified, whatever an earlier check of the same commit said
     run = { ...run, candidateSha, candidateTreeSha: verifyRes.treeSha, verifiedBaseSha: null };
+    recordOutcomeFriction(store, run, "outcome_failure", verifyRes.proofs, { subjectSha: candidateSha });
     if (verifyRes.status === "FAILED" && run.repairsUsed < maxTaskRepairs) {
       const failures = verifyRes.proofs.filter((p) => p.verdict === "FAIL").map((p) => `${p.outcomeId}: ${p.summary}`);
       const ordinal = run.repairsUsed + 1;
@@ -3147,21 +3175,24 @@ export function reopenGoalDelivery(opts: {
     const superseded = [...new Set([...supersededPrIdsOf(run), ...(run.prId ? [run.prId] : [])])].sort();
     // Numbers of another repository say nothing about the ones there
     const elsewhereNow = destination !== null && (destination.repository !== run.prRepo || destination.provider !== run.prProvider);
-    return store.upsertRun({
-      ...run,
-      supersededPrIdsJson: elsewhereNow || superseded.length === 0 ? null : canonicalJson(superseded),
-      ...(isDelivering(run)
-        ? {
-            status: "PREFLIGHT" as const,
-            deliveryPhase: "none" as const,
-            prId: null,
-            prUrl: null,
-            prHeadSha: null,
-            problemCode: null,
-            problemDetail: `Delivery reopened${run.prId ? ` (before: PR #${run.prId} ${run.prUrl ?? ""})` : ""}.${stillOpen ? ` PR #${run.prId} is still open: close it, or the provider refuses a new one for this branch.` : ""} Resume the goal to verify it and deliver it again.`,
-          }
-        : {}),
-      ...(destination ? { prProvider: destination.provider, prRemote: destination.remote, prRepo: destination.repository } : {}),
+    return store.transaction(() => {
+      store.recordFrictionEvent({ goalId: run.goalId, runId: run.runId, eventKind: "goal_reopen", problemCode: run.problemCode, preventableAt: "guard", metadata: { planRevision: run.planRevision, deliveryMode: run.deliveryMode ?? "local_handoff" } });
+      return store.upsertRun({
+        ...run,
+        supersededPrIdsJson: elsewhereNow || superseded.length === 0 ? null : canonicalJson(superseded),
+        ...(isDelivering(run)
+          ? {
+              status: "PREFLIGHT" as const,
+              deliveryPhase: "none" as const,
+              prId: null,
+              prUrl: null,
+              prHeadSha: null,
+              problemCode: null,
+              problemDetail: `Delivery reopened${run.prId ? ` (before: PR #${run.prId} ${run.prUrl ?? ""})` : ""}.${stillOpen ? ` PR #${run.prId} is still open: close it, or the provider refuses a new one for this branch.` : ""} Resume the goal to verify it and deliver it again.`,
+            }
+          : {}),
+        ...(destination ? { prProvider: destination.provider, prRemote: destination.remote, prRepo: destination.repository } : {}),
+      });
     });
   } finally {
     lock.release();

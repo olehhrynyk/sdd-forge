@@ -9,12 +9,13 @@ import { discoverGroupPrsByBranch, observeGroupPr, openGroupPr, resolveDeliveryB
 import { type ArtifactEngineRunResult, isArtifactOnlyEngine, SELF_ARTIFACT_KEY } from "./engines/artifacts.ts";
 import { runManagedCodeNodeGroup } from "./engines/code-node.ts";
 import { type DirectFixEngineOptions, runManagedDirectFixGroup } from "./engines/direct-fix.ts";
-import { type FactoryEngineRunResult, runManagedFactoryEngine } from "./engines/factory.ts";
+import { type FactoryEngineRunResult, runManagedFactoryEngine, type SettledEngineFinding } from "./engines/factory.ts";
 import { runManagedPocGroup } from "./engines/poc.ts";
 import { artifactInputIdentity, requireArtifactOf, reuseArtifact, savedArtifactOf, upstreamArtifactsOf } from "./group-artifacts.ts";
 import { advanceBranch, budgetBell, commitExists, decisiveHalt, haltOfError, isIn, type Lane, type LaneHalt, mergedTreeIn, newDeliveryLane, openLane, refusedChanges, removeLaneFolder, runGit, tipOf } from "./lanes.ts";
 import { guidanceForRepair, observeBeforeRepair, observeFinished, type Oversight, resolveConflictWithAgents, resolvesConflicts, specialistLensesFor, takeSteeringNotes } from "./oversight.ts";
 import { artifactEdgeKey, computeGroupHash, type EffectiveOutcomes, nextBatch, resolveModeAGroupExecutionBase, resolveModeAGroupTarget, topologicalSortGroups } from "./plan.ts";
+import { recordOutcomeFriction } from "./root-cause.ts";
 import {
   artifactDigestsToJson,
   buildGroupPrApprovalBinding,
@@ -98,6 +99,8 @@ export interface ModeAHost {
   maxParallelGroups: number;
   abandonedPaidEffects: number;
   settleCombination: (run: GoalRunRecord, commitSha: string) => Promise<{ run: GoalRunRecord; halt?: Halt }>;
+  /** Keeps that the tests of the merged goal failed. */
+  recordCombinationFriction: (run: GoalRunRecord, halt: Halt, mergedSha: string) => void;
   seedInitiative: (lane: { workDir: string; branchName: string }, id: string, what: { title: string; text: string; message: string }) => void;
   artifactDigestAt: (workDir: string, commitSha: string, ref: string, outputPaths?: string[]) => string;
   refExistsAt: (workDir: string, commitSha: string, ref: string) => boolean;
@@ -287,7 +290,10 @@ class ModeA {
   }
   private stop(fields: Partial<GoalRunRecord>, proofs?: OutcomeProofRecord[]): GoalCoordinatorResult {
     const run = this.saveRun({ ...fields, spentUsd: this.store.totalCommittedSpendUsd(this.run.runId) });
-    return this.host.resultOf(run, proofs ?? provenGroupOutcomes(this.store, run), { abandonedPaidEffects: this.host.abandonedPaidEffects, quarantinedPatchPath: this.quarantinedPatchPath });
+    return this.result(run, proofs ?? provenGroupOutcomes(this.store, run));
+  }
+  private result(run: GoalRunRecord, proofs: OutcomeProofRecord[]): GoalCoordinatorResult {
+    return this.host.resultOf(run, proofs, { abandonedPaidEffects: this.host.abandonedPaidEffects, quarantinedPatchPath: this.quarantinedPatchPath });
   }
   private event(text: string): void {
     this.host.opts.onEvent?.(`[MODE-A] ${text}`);
@@ -657,6 +663,7 @@ class ModeA {
       this.event(`Group '${g.groupId}' is verified at ${short(g.candidateSha)}.`);
       return true;
     }
+    recordOutcomeFriction(this.store, this.run, "outcome_failure", verified.proofs, { groupId: g.groupId, subjectSha: g.candidateSha! });
     if (verified.status !== "FAILED" || !this.repairIsDue(g, verified.proofs)) this.explainVerdict(g, verified);
     this.judged.set(key, this.notes.get(g.groupId) ?? { kind: "waiting", status: "WAITING_FOR_HUMAN", problemCode: null, text: "its outcomes failed, and a repair is due" });
     return false;
@@ -1321,7 +1328,7 @@ class ModeA {
     const settled = this.store.listSettledFindingsByBuildShas(runId, builds.map((b) => b.headSha!)).map((f) => (f.filePath ? `[${f.filePath}] ${f.summary}` : f.summary));
     return {
       settledFindingsContext: settled.length > 0 ? settled : undefined,
-      onSettledBlockingFindings: (items: Array<{ summary: string; filePath?: string }>) => this.store.appendProvisionalFindings(runId, planRevision, groupId, initiativeId, items),
+      onSettledBlockingFindings: (items: SettledEngineFinding[]) => this.store.appendProvisionalFindings(runId, planRevision, groupId, initiativeId, items),
     };
   }
 
@@ -1620,11 +1627,15 @@ class ModeA {
       return waiting("other", `Every group is merged. The whole goal needs a sign-off of its own on ${short(mergedSha)}: ${verified.awaitingApprovalOutcomes.map((o) => `'sdd goal approve --id ${run.goalId} --gate outcome:${o} --actor <name>'`).join(", ")}.`);
     }
     if (verified.status !== "VERIFIED") {
+      recordOutcomeFriction(this.store, run, "post_merge_failure", verified.proofs, { subjectSha: mergedSha });
       const why = failuresIn(verified.proofs).join("; ");
       return waiting(verified.status === "INCONCLUSIVE" ? "outcome-inconclusive" : "outcome-failed", `Every group is merged, but the whole goal is ${verified.status} on ${short(mergedSha)} of '${run.baseBranch}'. ${why} Fix it on '${run.baseBranch}', and resume.`);
     }
     const combination = await this.host.settleCombination(run, mergedSha);
-    if (combination.halt) return stay(combination.halt);
+    if (combination.halt) {
+      this.host.recordCombinationFriction(run, combination.halt, mergedSha);
+      return stay(combination.halt);
+    }
 
     this.remoteBase = null;
     const tip = this.baseSha();
@@ -1634,7 +1645,11 @@ class ModeA {
     const brokenMeanwhile = this.brokenArtifacts();
     if (brokenMeanwhile) return stay(brokenMeanwhile);
     for (const g of this.store.listGroups(run.runId)) if (g.deliveryWorktreeDir) removeLaneFolder(rootDir, g.deliveryWorktreeDir);
-    return this.stop({ deliveryPhase: "delivered", status: "DELIVERED", postMergeTreeSha: verified.treeSha, pendingCombinationJson: null, problemCode: null, problemDetail: null }, verified.proofs);
+    const { runId } = run;
+    const delivered = this.store.finishRun({
+      ...this.run, deliveryPhase: "delivered", status: "DELIVERED", postMergeTreeSha: verified.treeSha, pendingCombinationJson: null, problemCode: null, problemDetail: null, spentUsd: this.store.totalCommittedSpendUsd(runId),
+    }, verified.proofs);
+    return this.result(delivered, verified.proofs);
   }
 
   // --- What the run ends with ---------------------------------------------------------------------------------------------------
@@ -1780,6 +1795,9 @@ export function reopenModeAGroup(opts: { rootDir: string; store: GoalStore; run:
         deliveryProblemCode: "PARENT_REOPENED", deliveryProblemDetail: `PR #${child.prId} goes to '${group.deliveryBranchName}', which group '${groupId}' gave up. It waits until that group is merged.`,
       });
     }
+    store.recordFrictionEvent({
+      goalId: run.goalId, runId: run.runId, groupId, eventKind: "goal_reopen", problemCode: group.deliveryProblemCode, preventableAt: "guard", metadata: { planRevision: run.planRevision, deliveryMode: "mode_a_prs", deliveryAttempt },
+    });
     return store.upsertRun({
       ...store.getRun(run.goalId)!,
       status: "WAITING_FOR_HUMAN",

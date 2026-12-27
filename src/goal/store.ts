@@ -3,19 +3,26 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { resolveRepoStateDir } from "../factory/concurrency.ts";
-import { RunError, type ProblemCode } from "../factory/problems.ts";
+import { locateRepoStateDir } from "../factory/concurrency.ts";
+import { isProblemCode, RunError, type ProblemCode } from "../factory/problems.ts";
 import { runCommand } from "../run-command.ts";
 import { canonicalJson, sha256Text } from "./spec.ts";
+import { GOAL_FRICTION_EVENT_KINDS, GOAL_FRICTION_METADATA, PREVENTABLE_AT, ROOT_CAUSE_CATEGORIES } from "./types.ts";
 import type {
   EffectClass,
   EffectRecord,
   EffectStatus,
+  EvidenceRecordingRecord,
+  FindingAttribution,
   GoalActiveRepair,
   GoalApprovalRecord,
+  GoalDeliveryHistoryRecord,
   GoalDeliveryManifest,
   GoalDeliveryMode,
   GoalDeliveryPhase,
+  GoalFrictionEventKind,
+  GoalFrictionEventRecord,
+  GoalFrictionMetadata,
   GoalGroupDeliveryFields,
   GoalGroupDeliveryPhase,
   GoalGroupEngine,
@@ -42,7 +49,7 @@ import type {
 } from "./types.ts";
 
 /** Kept in `PRAGMA user_version`. */
-export const GOAL_DB_VERSION = 8;
+export const GOAL_DB_VERSION = 9;
 /** The group of everything a goal without an execution plan does. */
 export const DEFAULT_GROUP_ID = "default";
 export const PLAN_GATE_ID = "gate_plan";
@@ -82,7 +89,9 @@ const VERSION_7_COLUMNS: Record<string, Record<string, string>> = {
   goal_runs: { delivery_manifest_json: "TEXT", post_merge_evidence_json: "TEXT" },
   approvals: { group_id: "TEXT" },
 };
-const VERSION_8_TABLES = ["goal_steering_notes", "goal_observer_events"];
+const ATTRIBUTION_COLUMNS = { preventable_at: "TEXT", root_cause_fingerprint: "TEXT", root_cause_category: "TEXT" };
+const VERSION_9_COLUMNS: Record<string, Record<string, string>> = { settled_findings: ATTRIBUTION_COLUMNS, provisional_findings: ATTRIBUTION_COLUMNS };
+const LATER_TABLES = ["goal_steering_notes", "goal_observer_events", "goal_friction_events", "evidence_recordings", "goal_delivery_history"];
 /** The columns of the delivery fields that `fields` names, with their values. */
 const deliveryColumnsIn = (fields: GoalGroupDeliveryFields): Array<{ column: string; value: string | number | null }> =>
   GROUP_DELIVERY_FIELDS.flatMap((field) => {
@@ -296,7 +305,7 @@ export function artifactDigestsOf(group: Pick<GoalGroupRecord, "artifactDigestsJ
 }
 
 /** A finding as an engine reports it. The store knows the goal and the initiative when they are left out. */
-export interface SettledFindingInput {
+export interface SettledFindingInput extends FindingAttribution {
   summary: string;
   filePath?: string | null;
   goalId?: string;
@@ -357,8 +366,12 @@ function sanitizeSegment(raw: string): string {
   return raw.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "default";
 }
 
+/** Where the state of a goal is or would be. Makes nothing. */
+export const locateGoalStateDir = (rootDir: string, projectId: string, goalId: string): string =>
+  path.join(locateRepoStateDir(rootDir), "goals", sanitizeSegment(projectId), sanitizeSegment(goalId));
+
 export function resolveGoalStateDir(rootDir: string, projectId: string, goalId: string): string {
-  const dir = path.join(resolveRepoStateDir(rootDir), "goals", sanitizeSegment(projectId), sanitizeSegment(goalId));
+  const dir = locateGoalStateDir(rootDir, projectId, goalId);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -433,6 +446,328 @@ interface OwnerLockPayload {
   heartbeatAt: string;
 }
 
+// --- From a row to a record. Also of a database of an earlier version, which lacks later columns (`readonly-store.ts`) ---
+
+/** Only what this version knows. */
+const oneOf = <T extends string>(known: readonly T[], value: unknown): T | null => known.find((word) => word === value) ?? null;
+const attributionOf = (row: Record<string, unknown>): Required<FindingAttribution> => ({
+  preventableAt: oneOf(PREVENTABLE_AT, row.preventable_at),
+  rootCauseFingerprint: textOrNull(row.root_cause_fingerprint),
+  rootCauseCategory: oneOf(ROOT_CAUSE_CATEGORIES, row.root_cause_category),
+});
+function jsonOr<T>(json: unknown, otherwise: T, isValid: (value: unknown) => boolean): T {
+  try {
+    const value: unknown = JSON.parse(String(json));
+    return isValid(value) ? (value as T) : otherwise;
+  } catch {
+    return otherwise;
+  }
+}
+
+export function mapFrictionEventRow(row: Record<string, unknown>): GoalFrictionEventRecord {
+  return {
+    id: Number(row.id),
+    runId: String(row.run_id),
+    goalId: String(row.goal_id),
+    groupId: textOrNull(row.group_id),
+    eventKind: String(row.event_kind) as GoalFrictionEventKind,
+    problemCode: textOrNull(row.problem_code),
+    ...attributionOf(row),
+    metadata: jsonOr<GoalFrictionMetadata>(row.metadata_json, {}, isRecord),
+    createdAt: String(row.created_at),
+  };
+}
+
+export function mapDeliveryHistoryRow(row: Record<string, unknown>): GoalDeliveryHistoryRecord {
+  return {
+    id: Number(row.id),
+    runId: String(row.run_id),
+    goalId: String(row.goal_id),
+    planRevision: Number(row.plan_revision),
+    deliveryMode: String(row.delivery_mode) as GoalDeliveryMode,
+    finalStatus: String(row.final_status) as GoalDeliveryHistoryRecord["finalStatus"],
+    candidateSha: textOrNull(row.candidate_sha),
+    verifiedBaseSha: textOrNull(row.verified_base_sha),
+    verificationPlanSha: textOrNull(row.verification_plan_sha),
+    deliveredOutcomes: jsonOr<string[]>(row.delivered_outcomes_json, [], isTexts),
+    deliveredOutcomeCount: Number(row.delivered_outcome_count),
+    totalSpentUsd: Number(row.total_spent_usd),
+    engineSpend: jsonOr<Record<string, number>>(row.engine_spend_json, {}, isRecord),
+    repairsUsed: Number(row.repairs_used),
+    recordedAt: String(row.recorded_at),
+  };
+}
+
+export function mapEvidenceRecordingRow(row: Record<string, unknown>): EvidenceRecordingRecord {
+  return {
+    recordingId: String(row.recording_id),
+    runId: String(row.run_id),
+    goalId: String(row.goal_id),
+    groupId: textOrNull(row.group_id),
+    clusterFingerprint: String(row.cluster_fingerprint),
+    mode: String(row.mode),
+    status: String(row.status),
+    pendingDir: textOrNull(row.pending_dir),
+    artifactPath: textOrNull(row.artifact_path),
+    reservedBytes: Number(row.reserved_bytes),
+    artifactBytes: Number(row.artifact_bytes),
+    sha256: textOrNull(row.sha256),
+    pid: numberOrNull(row.pid),
+    processStartTime: textOrNull(row.process_start_time),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function mapRunRow(row: Record<string, unknown>): GoalRunRecord {
+  return {
+    goalId: String(row.goal_id),
+    runId: String(row.run_id),
+    specSha: String(row.spec_sha),
+    verificationPlanSha: row.verification_plan_sha ? String(row.verification_plan_sha) : null,
+    planRevision: Number(row.plan_revision),
+    baseBranch: String(row.base_branch),
+    baseSha: String(row.base_sha),
+    candidateSha: row.candidate_sha ? String(row.candidate_sha) : null,
+    candidateTreeSha: row.candidate_tree_sha ? String(row.candidate_tree_sha) : null,
+    verifiedBaseSha: row.verified_base_sha ? String(row.verified_base_sha) : null,
+    initiativeId: String(row.initiative_id),
+    worktreeDir: row.worktree_dir ? String(row.worktree_dir) : null,
+    branchName: row.branch_name ? String(row.branch_name) : null,
+    status: String(row.status) as GoalStatus,
+    repairsUsed: Number(row.repairs_used),
+    baseRefreshesUsed: Number(row.base_refreshes_used),
+    spentUsd: Number(row.spent_usd),
+    limitUsd: row.limit_usd !== null && row.limit_usd !== undefined ? Number(row.limit_usd) : null,
+    problemCode: row.problem_code ? (String(row.problem_code) as ProblemCode) : null,
+    problemDetail: row.problem_detail ? String(row.problem_detail) : null,
+    executionPlanSha: textOrNull(row.execution_plan_sha),
+    deliveryMode: String(row.delivery_mode ?? "local_handoff") as GoalDeliveryMode,
+    deliveryPhase: String(row.delivery_phase ?? "none") as GoalDeliveryPhase,
+    prProvider: textOrNull(row.pr_provider),
+    prRepo: textOrNull(row.pr_repo),
+    prId: textOrNull(row.pr_id),
+    prUrl: textOrNull(row.pr_url),
+    prHeadSha: textOrNull(row.pr_head_sha),
+    mergedSha: textOrNull(row.merged_sha),
+    explicitBudgetCapUsd: numberOrNull(row.explicit_budget_cap_usd),
+    prRemote: textOrNull(row.pr_remote),
+    refreshIntentJson: textOrNull(row.refresh_intent_json),
+    activeRepairJson: textOrNull(row.active_repair_json),
+    hasEverHadPlan: Number(row.has_ever_had_plan) === 1,
+    postMergeTreeSha: textOrNull(row.post_merge_tree_sha),
+    supersededPrIdsJson: textOrNull(row.superseded_pr_ids_json),
+    maxParallelGroups: numberOrNull(row.max_parallel_groups),
+    pendingCombinationJson: textOrNull(row.pending_combination_json),
+    deliveryManifestJson: textOrNull(row.delivery_manifest_json),
+    postMergeEvidenceJson: textOrNull(row.post_merge_evidence_json),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function mapEffectRow(row: Record<string, unknown>): EffectRecord {
+  let metadata: Record<string, unknown> = {};
+  try {
+    metadata = JSON.parse(String(row.metadata_json ?? "{}")) as Record<string, unknown>;
+  } catch {
+    metadata = {};
+  }
+  return {
+    effectId: String(row.effect_id),
+    runId: String(row.run_id),
+    planRevision: Number(row.plan_revision),
+    groupId: String(row.group_id),
+    initiativeId: textOrNull(row.initiative_id),
+    stepId: String(row.step_id),
+    attempt: Number(row.attempt),
+    inputDigest: String(row.input_digest),
+    effectClass: String(row.effect_class) as EffectClass,
+    status: String(row.status) as EffectStatus,
+    pid: row.pid !== null && row.pid !== undefined ? Number(row.pid) : null,
+    processStartTime: row.process_start_time ? String(row.process_start_time) : null,
+    reservedUsd: Number(row.reserved_usd),
+    providerCapUsd: numberOrNull(row.provider_cap_usd),
+    settledUsd: Number(row.settled_usd),
+    metadata,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function mapProofRow(row: Record<string, unknown>): OutcomeProofRecord {
+  let details: Record<string, unknown> = {};
+  try {
+    details = JSON.parse(String(row.details_json ?? "{}")) as Record<string, unknown>;
+  } catch {
+    details = {};
+  }
+  return {
+    proofKey: String(row.proof_key),
+    outcomeId: String(row.outcome_id),
+    candidateSha: String(row.candidate_sha),
+    treeSha: String(row.tree_sha),
+    checkerBlobsSha: String(row.checker_blobs_sha),
+    verificationPlanSha: String(row.verification_plan_sha),
+    allowlistedEnvDigest: String(row.allowlisted_env_digest),
+    verdict: String(row.verdict) as OutcomeProofRecord["verdict"],
+    testsExecuted: Number(row.tests_executed),
+    testsPassed: Number(row.tests_passed),
+    testsFailed: Number(row.tests_failed),
+    testsSkipped: Number(row.tests_skipped),
+    metricValue: row.metric_value !== null && row.metric_value !== undefined ? Number(row.metric_value) : null,
+    reusedFromCache: Number(row.reused_from_cache) === 1,
+    summary: String(row.summary),
+    details,
+    verifiedAt: String(row.verified_at),
+  };
+}
+
+export function mapApprovalRow(row: Record<string, unknown>): GoalApprovalRecord {
+  return {
+    id: Number(row.id),
+    goalId: String(row.goal_id),
+    runId: String(row.run_id),
+    gateId: String(row.gate_id),
+    groupId: textOrNull(row.group_id),
+    actor: String(row.actor),
+    candidateSha: String(row.candidate_sha),
+    planRevision: Number(row.plan_revision),
+    specSha: String(row.spec_sha),
+    verificationPlanSha: textOrNull(row.verification_plan_sha),
+    executionPlanSha: textOrNull(row.execution_plan_sha),
+    verifiedBaseSha: textOrNull(row.verified_base_sha),
+    bindingJson: textOrNull(row.binding_json),
+    notes: textOrNull(row.notes),
+    approvedAt: String(row.approved_at),
+  };
+}
+
+export function mapGroupRow(row: Record<string, unknown>): GoalGroupRecord {
+  return {
+    runId: String(row.run_id),
+    planRevision: Number(row.plan_revision),
+    groupId: String(row.group_id),
+    groupHash: String(row.group_hash),
+    engine: String(row.engine) as GoalGroupEngine,
+    initiativeId: String(row.initiative_id),
+    status: String(row.status) as GoalGroupStatus,
+    baseSha: textOrNull(row.base_sha),
+    headSha: textOrNull(row.head_sha),
+    treeSha: textOrNull(row.tree_sha),
+    repairsUsed: Number(row.repairs_used),
+    artifactDigestsJson: textOrNull(row.artifact_digests_json),
+    worktreeDir: textOrNull(row.worktree_dir),
+    branchName: textOrNull(row.branch_name),
+    integratedSha: textOrNull(row.integrated_sha),
+    integrationIntentJson: textOrNull(row.integration_intent_json),
+    deliveryPhase: String(row.delivery_phase ?? "none") as GoalGroupDeliveryPhase,
+    deliveryAttempt: Number(row.delivery_attempt ?? 0),
+    deliveryBranchName: textOrNull(row.delivery_branch_name),
+    deliveryWorktreeDir: textOrNull(row.delivery_worktree_dir),
+    candidateSha: textOrNull(row.candidate_sha),
+    candidateTreeSha: textOrNull(row.candidate_tree_sha),
+    verifiedBaseSha: textOrNull(row.verified_base_sha),
+    stackParentGroupId: textOrNull(row.stack_parent_group_id),
+    stackParentHeadSha: textOrNull(row.stack_parent_head_sha),
+    prId: textOrNull(row.pr_id),
+    prUrl: textOrNull(row.pr_url),
+    prHeadSha: textOrNull(row.pr_head_sha),
+    prBaseBranch: textOrNull(row.pr_base_branch),
+    prBaseSha: textOrNull(row.pr_base_sha),
+    mergedSha: textOrNull(row.merged_sha),
+    mergeEvidenceJson: textOrNull(row.merge_evidence_json),
+    supersededPrIdsJson: textOrNull(row.superseded_pr_ids_json),
+    publicationIntentJson: textOrNull(row.publication_intent_json),
+    refreshIntentJson: textOrNull(row.refresh_intent_json),
+    retargetIntentJson: textOrNull(row.retarget_intent_json),
+    baseRefreshesUsed: Number(row.base_refreshes_used ?? 0),
+    deliveryProblemCode: textOrNull(row.delivery_problem_code),
+    deliveryProblemDetail: textOrNull(row.delivery_problem_detail),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function mapPlanApprovalRow(row: Record<string, unknown>): PlanApprovalRecord {
+  return {
+    id: Number(row.id),
+    goalId: String(row.goal_id),
+    runId: String(row.run_id),
+    gateId: String(row.gate_id),
+    planRevision: Number(row.plan_revision),
+    specSha: String(row.spec_sha),
+    verificationPlanSha: textOrNull(row.verification_plan_sha),
+    executionPlanSha: String(row.execution_plan_sha),
+    baseSha: textOrNull(row.base_sha),
+    verificationPlanJson: textOrNull(row.verification_plan_json),
+    bindingJson: textOrNull(row.binding_json),
+    actor: String(row.actor),
+    notes: textOrNull(row.notes),
+    approvedAt: String(row.approved_at),
+  };
+}
+
+export function mapSettledFindingRow(row: Record<string, unknown>): SettledFindingRecord {
+  return {
+    id: Number(row.id),
+    runId: String(row.run_id),
+    goalId: String(row.goal_id),
+    groupId: String(row.group_id),
+    initiativeId: String(row.initiative_id),
+    summary: String(row.summary),
+    filePath: textOrNull(row.file_path),
+    integratedSha: textOrNull(row.integrated_sha),
+    ...attributionOf(row),
+    createdAt: String(row.created_at),
+  };
+}
+
+export function mapProvisionalFindingRow(row: Record<string, unknown>): ProvisionalFindingRecord {
+  return {
+    runId: String(row.run_id),
+    planRevision: Number(row.plan_revision),
+    groupId: String(row.group_id),
+    initiativeId: String(row.initiative_id),
+    filePath: textOrNull(row.file_path),
+    category: textOrNull(row.category),
+    summary: String(row.summary),
+    fingerprint: String(row.fingerprint),
+    ...attributionOf(row),
+    createdAt: String(row.created_at),
+  };
+}
+
+export function mapSteeringNoteRow(row: Record<string, unknown>): GoalSteeringNoteRecord {
+  return {
+    id: Number(row.id),
+    goalId: String(row.goal_id),
+    runId: String(row.run_id),
+    groupId: textOrNull(row.group_id),
+    actor: String(row.actor),
+    note: String(row.note),
+    createdAt: String(row.created_at),
+    consumedAt: textOrNull(row.consumed_at),
+    consumedByGroup: textOrNull(row.consumed_by_group),
+  };
+}
+
+export function mapObserverEventRow(row: Record<string, unknown>): GoalObserverEventRecord {
+  return {
+    id: Number(row.id),
+    goalId: String(row.goal_id),
+    runId: String(row.run_id),
+    planRevision: Number(row.plan_revision),
+    groupId: String(row.group_id),
+    mode: String(row.mode) as GoalObserverEventRecord["mode"],
+    action: String(row.action) as GoalObserverEventRecord["action"],
+    reason: String(row.reason),
+    hint: textOrNull(row.hint),
+    suggestedPlanAdjustment: textOrNull(row.suggested_plan_adjustment),
+    invokedLlm: Number(row.invoked_llm) === 1,
+    createdAt: String(row.created_at),
+  };
+}
+
 export class GoalStore {
   private readonly db: Database;
   readonly dbPath: string;
@@ -474,11 +809,11 @@ export class GoalStore {
     const hasAll =
       this.schemaVersion() === GOAL_DB_VERSION && this.columnsOf("goal_runs").has("pending_combination_json") &&
       this.columnsOf("settled_findings").has("integrated_sha") && this.columnsOf("effects").has("provider_cap_usd") &&
-      Object.entries(VERSION_7_COLUMNS).every(([table, columns]) => {
+      [...Object.entries(VERSION_7_COLUMNS), ...Object.entries(VERSION_9_COLUMNS)].every(([table, columns]) => {
         const present = this.columnsOf(table);
         return Object.keys(columns).every((column) => present.has(column));
       }) &&
-      VERSION_8_TABLES.every((table) => this.columnsOf(table).size > 0);
+      LATER_TABLES.every((table) => this.columnsOf(table).size > 0);
     if (hasAll && this.runsWithoutCombination().length === 0) return;
     this.db
       .transaction(() => {
@@ -494,6 +829,7 @@ export class GoalStore {
         this.upgradeToVersion6();
         this.upgradeToVersion7();
         this.upgradeToVersion8();
+        this.upgradeToVersion9();
         this.db.exec(`PRAGMA user_version = ${GOAL_DB_VERSION};`);
       })
       .immediate();
@@ -504,6 +840,66 @@ export class GoalStore {
     for (const [name, type] of Object.entries(columns)) {
       if (!present.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type};`);
     }
+  }
+
+  private upgradeToVersion9(): void {
+    for (const [table, columns] of Object.entries(VERSION_9_COLUMNS)) this.addColumns(table, columns);
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS goal_friction_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        goal_id TEXT NOT NULL,
+        group_id TEXT,
+        event_kind TEXT NOT NULL,
+        problem_code TEXT,
+        root_cause_fingerprint TEXT,
+        root_cause_category TEXT,
+        preventable_at TEXT,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_friction_goal_kind ON goal_friction_events(goal_id, event_kind, created_at);
+      CREATE TABLE IF NOT EXISTS evidence_recordings (
+        recording_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        goal_id TEXT NOT NULL,
+        group_id TEXT,
+        cluster_fingerprint TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        status TEXT NOT NULL,
+        pending_dir TEXT,
+        artifact_path TEXT,
+        reserved_bytes INTEGER NOT NULL DEFAULT 0,
+        artifact_bytes INTEGER NOT NULL DEFAULT 0,
+        sha256 TEXT,
+        pid INTEGER,
+        process_start_time TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_evidence_active_cluster
+        ON evidence_recordings(run_id, cluster_fingerprint)
+        WHERE status IN ('recording', 'promoted');
+      CREATE TABLE IF NOT EXISTS goal_delivery_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        goal_id TEXT NOT NULL,
+        plan_revision INTEGER NOT NULL,
+        delivery_mode TEXT NOT NULL,
+        final_status TEXT NOT NULL,
+        candidate_sha TEXT,
+        verified_base_sha TEXT,
+        verification_plan_sha TEXT,
+        delivered_outcomes_json TEXT NOT NULL DEFAULT '[]',
+        delivered_outcome_count INTEGER NOT NULL DEFAULT 0,
+        total_spent_usd REAL NOT NULL DEFAULT 0,
+        engine_spend_json TEXT NOT NULL DEFAULT '{}',
+        repairs_used INTEGER NOT NULL DEFAULT 0,
+        recorded_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_delivery_history_run_status
+        ON goal_delivery_history(run_id, final_status, COALESCE(candidate_sha, ''));
+    `);
   }
 
   private upgradeToVersion8(): void {
@@ -897,51 +1293,7 @@ export class GoalStore {
     const row = this.db
       .query("SELECT * FROM goal_runs WHERE goal_id = ?")
       .get(goalId) as Record<string, unknown> | null;
-    if (!row) return null;
-    return {
-      goalId: String(row.goal_id),
-      runId: String(row.run_id),
-      specSha: String(row.spec_sha),
-      verificationPlanSha: row.verification_plan_sha ? String(row.verification_plan_sha) : null,
-      planRevision: Number(row.plan_revision),
-      baseBranch: String(row.base_branch),
-      baseSha: String(row.base_sha),
-      candidateSha: row.candidate_sha ? String(row.candidate_sha) : null,
-      candidateTreeSha: row.candidate_tree_sha ? String(row.candidate_tree_sha) : null,
-      verifiedBaseSha: row.verified_base_sha ? String(row.verified_base_sha) : null,
-      initiativeId: String(row.initiative_id),
-      worktreeDir: row.worktree_dir ? String(row.worktree_dir) : null,
-      branchName: row.branch_name ? String(row.branch_name) : null,
-      status: String(row.status) as GoalStatus,
-      repairsUsed: Number(row.repairs_used),
-      baseRefreshesUsed: Number(row.base_refreshes_used),
-      spentUsd: Number(row.spent_usd),
-      limitUsd: row.limit_usd !== null && row.limit_usd !== undefined ? Number(row.limit_usd) : null,
-      problemCode: row.problem_code ? (String(row.problem_code) as ProblemCode) : null,
-      problemDetail: row.problem_detail ? String(row.problem_detail) : null,
-      executionPlanSha: textOrNull(row.execution_plan_sha),
-      deliveryMode: String(row.delivery_mode) as GoalDeliveryMode,
-      deliveryPhase: String(row.delivery_phase) as GoalDeliveryPhase,
-      prProvider: textOrNull(row.pr_provider),
-      prRepo: textOrNull(row.pr_repo),
-      prId: textOrNull(row.pr_id),
-      prUrl: textOrNull(row.pr_url),
-      prHeadSha: textOrNull(row.pr_head_sha),
-      mergedSha: textOrNull(row.merged_sha),
-      explicitBudgetCapUsd: numberOrNull(row.explicit_budget_cap_usd),
-      prRemote: textOrNull(row.pr_remote),
-      refreshIntentJson: textOrNull(row.refresh_intent_json),
-      activeRepairJson: textOrNull(row.active_repair_json),
-      hasEverHadPlan: Number(row.has_ever_had_plan) === 1,
-      postMergeTreeSha: textOrNull(row.post_merge_tree_sha),
-      supersededPrIdsJson: textOrNull(row.superseded_pr_ids_json),
-      maxParallelGroups: numberOrNull(row.max_parallel_groups),
-      pendingCombinationJson: textOrNull(row.pending_combination_json),
-      deliveryManifestJson: textOrNull(row.delivery_manifest_json),
-      postMergeEvidenceJson: textOrNull(row.post_merge_evidence_json),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-    };
+    return row ? mapRunRow(row) : null;
   }
 
   /**
@@ -1276,7 +1628,7 @@ export class GoalStore {
     const row = this.db
       .query("SELECT * FROM effects WHERE effect_id = ?")
       .get(effectId) as Record<string, unknown> | null;
-    return row ? this.mapEffect(row) : null;
+    return row ? mapEffectRow(row) : null;
   }
 
   listPendingEffects(runId?: string): EffectRecord[] {
@@ -1285,7 +1637,7 @@ export class GoalStore {
         ? this.db.query("SELECT * FROM effects WHERE status = 'pending' AND run_id = ? ORDER BY created_at ASC").all(runId)
         : this.db.query("SELECT * FROM effects WHERE status = 'pending' ORDER BY created_at ASC").all()
     ) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapEffect(r));
+    return rows.map((r) => mapEffectRow(r));
   }
 
   listEffects(runId?: string): EffectRecord[] {
@@ -1294,7 +1646,7 @@ export class GoalStore {
         ? this.db.query("SELECT * FROM effects WHERE run_id = ? ORDER BY created_at ASC").all(runId)
         : this.db.query("SELECT * FROM effects ORDER BY created_at ASC").all()
     ) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapEffect(r));
+    return rows.map((r) => mapEffectRow(r));
   }
 
   /**
@@ -1356,35 +1708,6 @@ export class GoalStore {
     return roundUsd(limitUsd - others.total);
   }
 
-  private mapEffect(row: Record<string, unknown>): EffectRecord {
-    let metadata: Record<string, unknown> = {};
-    try {
-      metadata = JSON.parse(String(row.metadata_json ?? "{}")) as Record<string, unknown>;
-    } catch {
-      metadata = {};
-    }
-    return {
-      effectId: String(row.effect_id),
-      runId: String(row.run_id),
-      planRevision: Number(row.plan_revision),
-      groupId: String(row.group_id),
-      initiativeId: textOrNull(row.initiative_id),
-      stepId: String(row.step_id),
-      attempt: Number(row.attempt),
-      inputDigest: String(row.input_digest),
-      effectClass: String(row.effect_class) as EffectClass,
-      status: String(row.status) as EffectStatus,
-      pid: row.pid !== null && row.pid !== undefined ? Number(row.pid) : null,
-      processStartTime: row.process_start_time ? String(row.process_start_time) : null,
-      reservedUsd: Number(row.reserved_usd),
-      providerCapUsd: numberOrNull(row.provider_cap_usd),
-      settledUsd: Number(row.settled_usd),
-      metadata,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-    };
-  }
-
   /**
    * Reconciles pending unqueryable paid LLM effects after a crash (E6):
    * terminates any still-living process group, charges the full worst-case reservation,
@@ -1420,7 +1743,7 @@ export class GoalStore {
       .query("SELECT * FROM effects WHERE run_id = ? AND status = 'unknown' ORDER BY created_at ASC")
       .all(runId) as Record<string, unknown>[];
     if (unresolved.length > 0) {
-      const first = this.mapEffect(unresolved[0]);
+      const first = mapEffectRow(unresolved[0]);
       if (first.pid && isAlive(first.pid, first.processStartTime)) {
         killPid(first.pid);
       }
@@ -1582,14 +1905,14 @@ export class GoalStore {
         LIMIT 1
       `)
       .get(runId, planRevision, groupId, stepId, inputDigest) as Record<string, unknown> | null;
-    return row ? this.mapEffect(row) : null;
+    return row ? mapEffectRow(row) : null;
   }
 
   getCachedProof(proofKey: string): OutcomeProofRecord | null {
     const row = this.db
       .query("SELECT * FROM proofs WHERE proof_key = ?")
       .get(proofKey) as Record<string, unknown> | null;
-    return row ? this.mapProof(row) : null;
+    return row ? mapProofRow(row) : null;
   }
 
   saveProof(proof: OutcomeProofRecord): OutcomeProofRecord {
@@ -1640,35 +1963,7 @@ export class GoalStore {
     const rows = this.db
       .query("SELECT * FROM proofs WHERE tree_sha = ? AND verification_plan_sha = ? ORDER BY outcome_id ASC")
       .all(treeSha, verificationPlanSha) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapProof(r));
-  }
-
-  private mapProof(row: Record<string, unknown>): OutcomeProofRecord {
-    let details: Record<string, unknown> = {};
-    try {
-      details = JSON.parse(String(row.details_json ?? "{}")) as Record<string, unknown>;
-    } catch {
-      details = {};
-    }
-    return {
-      proofKey: String(row.proof_key),
-      outcomeId: String(row.outcome_id),
-      candidateSha: String(row.candidate_sha),
-      treeSha: String(row.tree_sha),
-      checkerBlobsSha: String(row.checker_blobs_sha),
-      verificationPlanSha: String(row.verification_plan_sha),
-      allowlistedEnvDigest: String(row.allowlisted_env_digest),
-      verdict: String(row.verdict) as OutcomeProofRecord["verdict"],
-      testsExecuted: Number(row.tests_executed),
-      testsPassed: Number(row.tests_passed),
-      testsFailed: Number(row.tests_failed),
-      testsSkipped: Number(row.tests_skipped),
-      metricValue: row.metric_value !== null && row.metric_value !== undefined ? Number(row.metric_value) : null,
-      reusedFromCache: Number(row.reused_from_cache) === 1,
-      summary: String(row.summary),
-      details,
-      verifiedAt: String(row.verified_at),
-    };
+    return rows.map((r) => mapProofRow(r));
   }
 
   recordApproval(input: {
@@ -1758,7 +2053,7 @@ export class GoalStore {
     const row = this.db
       .query(`SELECT * FROM approvals WHERE ${given.map((g) => `${g.column} IS ?`).join(" AND ")} ORDER BY id DESC LIMIT 1`)
       .get(...given.map((g) => g.value)) as Record<string, unknown> | null;
-    return row ? this.mapApproval(row) : null;
+    return row ? mapApprovalRow(row) : null;
   }
 
   /** The history, to show it. With `groupId` only that of one group, or with null that of the whole goal. Ask `hasCurrentApproval` whether something is approved. */
@@ -1766,30 +2061,10 @@ export class GoalStore {
     const rows = this.db
       .query("SELECT * FROM approvals WHERE goal_id = ? ORDER BY id ASC")
       .all(goalId) as Array<Record<string, unknown>>;
-    const approvals = rows.map((row) => this.mapApproval(row));
+    const approvals = rows.map((row) => mapApprovalRow(row));
     if (filter.groupId === undefined) return approvals;
     const groupId = approvalGroup(filter.groupId);
     return approvals.filter((a) => a.groupId === groupId);
-  }
-
-  private mapApproval(row: Record<string, unknown>): GoalApprovalRecord {
-    return {
-      id: Number(row.id),
-      goalId: String(row.goal_id),
-      runId: String(row.run_id),
-      gateId: String(row.gate_id),
-      groupId: textOrNull(row.group_id),
-      actor: String(row.actor),
-      candidateSha: String(row.candidate_sha),
-      planRevision: Number(row.plan_revision),
-      specSha: String(row.spec_sha),
-      verificationPlanSha: textOrNull(row.verification_plan_sha),
-      executionPlanSha: textOrNull(row.execution_plan_sha),
-      verifiedBaseSha: textOrNull(row.verified_base_sha),
-      bindingJson: textOrNull(row.binding_json),
-      notes: textOrNull(row.notes),
-      approvedAt: String(row.approved_at),
-    };
   }
 
   /**
@@ -1967,7 +2242,7 @@ export class GoalStore {
     const row = this.db
       .query("SELECT * FROM goal_groups WHERE run_id = ? AND plan_revision = ? AND group_id = ?")
       .get(runId, planRevision, groupId) as Record<string, unknown> | null;
-    return row ? this.mapGroup(row) : null;
+    return row ? mapGroupRow(row) : null;
   }
 
   /** In the order in which they were added. Without a revision: those of all revisions. */
@@ -1977,7 +2252,7 @@ export class GoalStore {
         ? this.db.query("SELECT * FROM goal_groups WHERE run_id = ? ORDER BY plan_revision ASC, rowid ASC").all(runId)
         : this.db.query("SELECT * FROM goal_groups WHERE run_id = ? AND plan_revision = ? ORDER BY rowid ASC").all(runId, planRevision)
     ) as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapGroup(row));
+    return rows.map((row) => mapGroupRow(row));
   }
 
   /**
@@ -1993,52 +2268,7 @@ export class GoalStore {
         LIMIT 1
       `)
       .get(runId, groupHash) as Record<string, unknown> | null;
-    return row ? this.mapGroup(row) : null;
-  }
-
-  private mapGroup(row: Record<string, unknown>): GoalGroupRecord {
-    return {
-      runId: String(row.run_id),
-      planRevision: Number(row.plan_revision),
-      groupId: String(row.group_id),
-      groupHash: String(row.group_hash),
-      engine: String(row.engine) as GoalGroupEngine,
-      initiativeId: String(row.initiative_id),
-      status: String(row.status) as GoalGroupStatus,
-      baseSha: textOrNull(row.base_sha),
-      headSha: textOrNull(row.head_sha),
-      treeSha: textOrNull(row.tree_sha),
-      repairsUsed: Number(row.repairs_used),
-      artifactDigestsJson: textOrNull(row.artifact_digests_json),
-      worktreeDir: textOrNull(row.worktree_dir),
-      branchName: textOrNull(row.branch_name),
-      integratedSha: textOrNull(row.integrated_sha),
-      integrationIntentJson: textOrNull(row.integration_intent_json),
-      deliveryPhase: String(row.delivery_phase) as GoalGroupDeliveryPhase,
-      deliveryAttempt: Number(row.delivery_attempt),
-      deliveryBranchName: textOrNull(row.delivery_branch_name),
-      deliveryWorktreeDir: textOrNull(row.delivery_worktree_dir),
-      candidateSha: textOrNull(row.candidate_sha),
-      candidateTreeSha: textOrNull(row.candidate_tree_sha),
-      verifiedBaseSha: textOrNull(row.verified_base_sha),
-      stackParentGroupId: textOrNull(row.stack_parent_group_id),
-      stackParentHeadSha: textOrNull(row.stack_parent_head_sha),
-      prId: textOrNull(row.pr_id),
-      prUrl: textOrNull(row.pr_url),
-      prHeadSha: textOrNull(row.pr_head_sha),
-      prBaseBranch: textOrNull(row.pr_base_branch),
-      prBaseSha: textOrNull(row.pr_base_sha),
-      mergedSha: textOrNull(row.merged_sha),
-      mergeEvidenceJson: textOrNull(row.merge_evidence_json),
-      supersededPrIdsJson: textOrNull(row.superseded_pr_ids_json),
-      publicationIntentJson: textOrNull(row.publication_intent_json),
-      refreshIntentJson: textOrNull(row.refresh_intent_json),
-      retargetIntentJson: textOrNull(row.retarget_intent_json),
-      baseRefreshesUsed: Number(row.base_refreshes_used),
-      deliveryProblemCode: textOrNull(row.delivery_problem_code),
-      deliveryProblemDetail: textOrNull(row.delivery_problem_detail),
-      updatedAt: String(row.updated_at),
-    };
+    return row ? mapGroupRow(row) : null;
   }
 
   /** Without a `baseSha` it is the one the run has now. */
@@ -2097,7 +2327,7 @@ export class GoalStore {
         query.verificationPlanSha,
         query.executionPlanSha,
       ) as Record<string, unknown> | null;
-    return row ? this.mapPlanApproval(row) : null;
+    return row ? mapPlanApprovalRow(row) : null;
   }
 
   /**
@@ -2116,7 +2346,7 @@ export class GoalStore {
         LIMIT 1
       `)
       .get(runId, PLAN_GATE_ID, query.goalSpecSha, query.verificationPlanSha, query.executionPlanSha, query.baseSha) as Record<string, unknown> | null;
-    return row ? this.mapPlanApproval(row) : null;
+    return row ? mapPlanApprovalRow(row) : null;
   }
 
   /**
@@ -2141,33 +2371,14 @@ export class GoalStore {
     const row = this.db
       .query("SELECT * FROM plan_approvals WHERE run_id = ? AND gate_id = ? ORDER BY id DESC LIMIT 1")
       .get(runId, PLAN_GATE_ID) as Record<string, unknown> | null;
-    return row ? this.mapPlanApproval(row) : null;
+    return row ? mapPlanApprovalRow(row) : null;
   }
 
   listPlanApprovals(goalId: string): PlanApprovalRecord[] {
     const rows = this.db
       .query("SELECT * FROM plan_approvals WHERE goal_id = ? ORDER BY id ASC")
       .all(goalId) as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapPlanApproval(row));
-  }
-
-  private mapPlanApproval(row: Record<string, unknown>): PlanApprovalRecord {
-    return {
-      id: Number(row.id),
-      goalId: String(row.goal_id),
-      runId: String(row.run_id),
-      gateId: String(row.gate_id),
-      planRevision: Number(row.plan_revision),
-      specSha: String(row.spec_sha),
-      verificationPlanSha: textOrNull(row.verification_plan_sha),
-      executionPlanSha: String(row.execution_plan_sha),
-      baseSha: textOrNull(row.base_sha),
-      verificationPlanJson: textOrNull(row.verification_plan_json),
-      bindingJson: textOrNull(row.binding_json),
-      actor: String(row.actor),
-      notes: textOrNull(row.notes),
-      approvedAt: String(row.approved_at),
-    };
+    return rows.map((row) => mapPlanApprovalRow(row));
   }
 
   /**
@@ -2183,14 +2394,19 @@ export class GoalStore {
           const integratedSha = f.integratedSha ?? null;
           this.db
             .query(`
-              INSERT INTO settled_findings (run_id, goal_id, group_id, initiative_id, summary, file_path, integrated_sha, created_at)
-              SELECT ?, ?, ?, ?, ?, ?, ?, ?
+              INSERT INTO settled_findings (
+                run_id, goal_id, group_id, initiative_id, summary, file_path, integrated_sha, preventable_at, root_cause_fingerprint, root_cause_category, created_at
+              )
+              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
               WHERE NOT EXISTS (
                 SELECT 1 FROM settled_findings
                 WHERE run_id = ? AND group_id = ? AND initiative_id = ? AND summary = ? AND file_path IS ? AND integrated_sha IS ?
               )
             `)
-            .run(f.runId, f.goalId, f.groupId, f.initiativeId, f.summary, filePath, integratedSha, createdAt, f.runId, f.groupId, f.initiativeId, f.summary, filePath, integratedSha);
+            .run(
+              f.runId, f.goalId, f.groupId, f.initiativeId, f.summary, filePath, integratedSha, f.preventableAt ?? null, f.rootCauseFingerprint ?? null, f.rootCauseCategory ?? null, createdAt,
+              f.runId, f.groupId, f.initiativeId, f.summary, filePath, integratedSha,
+            );
         }
       })
       .immediate();
@@ -2205,7 +2421,9 @@ export class GoalStore {
       .query("SELECT initiative_id FROM goal_groups WHERE run_id = ? AND group_id = ? ORDER BY plan_revision DESC LIMIT 1")
       .get(runId, groupId) as { initiative_id: string } | null;
     const initiativeId = group?.initiative_id ?? this.runColumn(runId, "initiative_id")!;
-    this.recordSettledFindings(findings.map((f) => ({ runId, groupId, goalId: f.goalId ?? goalId, initiativeId: f.initiativeId ?? initiativeId, summary: f.summary, filePath: f.filePath })));
+    this.recordSettledFindings(findings.map(({ goalId: ofGoal, initiativeId: ofInitiative, summary, filePath, preventableAt, rootCauseFingerprint, rootCauseCategory }) => (
+      { runId, groupId, goalId: ofGoal ?? goalId, initiativeId: ofInitiative ?? initiativeId, summary, filePath, preventableAt, rootCauseFingerprint, rootCauseCategory }
+    )));
   }
 
   /** Records findings while their group is still being worked on: a pause does not lose them, and no other group sees them. */
@@ -2214,15 +2432,18 @@ export class GoalStore {
     if (!this.runColumn(runId, "goal_id")) throw new RunError("settings", `There is no run '${runId}' to record findings for.`);
     const createdAt = this.now().toISOString();
     this.transaction(() => {
-      for (const { summary, filePath = null, category = null } of findings) {
+      for (const { summary, filePath = null, category = null, preventableAt = null, rootCauseFingerprint = null, rootCauseCategory = null } of findings) {
         this.db
           .query(`
             INSERT INTO provisional_findings (
-              run_id, plan_revision, group_id, initiative_id, file_path, category, summary, fingerprint, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+              run_id, plan_revision, group_id, initiative_id, file_path, category, summary, fingerprint, preventable_at, root_cause_fingerprint, root_cause_category, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(run_id, plan_revision, group_id, initiative_id, fingerprint) DO NOTHING
           `)
-          .run(runId, planRevision, groupId, initiativeId, filePath, category, summary, sha256Text(canonicalJson({ filePath, category, summary })), createdAt);
+          .run(
+            runId, planRevision, groupId, initiativeId, filePath, category, summary, sha256Text(canonicalJson({ filePath, category, summary })),
+            preventableAt, rootCauseFingerprint, rootCauseCategory, createdAt,
+          );
       }
     });
   }
@@ -2242,17 +2463,7 @@ export class GoalStore {
   listProvisionalFindings(runId: string, filter: ProvisionalFindingFilter = {}): ProvisionalFindingRecord[] {
     const { where, values } = this.runFilter(runId, filter);
     const rows = this.db.query(`SELECT * FROM provisional_findings WHERE ${where} ORDER BY rowid ASC`).all(...values) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      runId: String(row.run_id),
-      planRevision: Number(row.plan_revision),
-      groupId: String(row.group_id),
-      initiativeId: String(row.initiative_id),
-      filePath: textOrNull(row.file_path),
-      category: textOrNull(row.category),
-      summary: String(row.summary),
-      fingerprint: String(row.fingerprint),
-      createdAt: String(row.created_at),
-    }));
+    return rows.map(mapProvisionalFindingRow);
   }
 
   clearProvisionalFindings(runId: string, filter: ProvisionalFindingFilter = {}): void {
@@ -2280,9 +2491,9 @@ export class GoalStore {
         const runGoalId = this.runColumn(runId, "goal_id");
         const integratedSha = completed.integratedSha ?? completed.headSha;
         this.recordSettledFindings(
-          settled.map(({ goalId = runGoalId, initiativeId = group.initiativeId, summary, filePath }) => {
+          settled.map(({ goalId = runGoalId, initiativeId = group.initiativeId, summary, filePath, preventableAt, rootCauseFingerprint, rootCauseCategory }) => {
             if (!goalId) throw new RunError("settings", `There is no run '${runId}' to record findings for.`);
-            return { runId, goalId, groupId, initiativeId, summary, filePath, integratedSha };
+            return { runId, goalId, groupId, initiativeId, summary, filePath, integratedSha, preventableAt, rootCauseFingerprint, rootCauseCategory };
           }),
         );
       }
@@ -2336,21 +2547,7 @@ export class GoalStore {
         ORDER BY id ASC
       `)
       .all(runId, ...values) as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapSettledFinding(row));
-  }
-
-  private mapSettledFinding(row: Record<string, unknown>): SettledFindingRecord {
-    return {
-      id: Number(row.id),
-      runId: String(row.run_id),
-      goalId: String(row.goal_id),
-      groupId: String(row.group_id),
-      initiativeId: String(row.initiative_id),
-      summary: String(row.summary),
-      filePath: textOrNull(row.file_path),
-      integratedSha: textOrNull(row.integrated_sha),
-      createdAt: String(row.created_at),
-    };
+    return rows.map((row) => mapSettledFindingRow(row));
   }
 
   /** Without a `groupId` the note is for the whole goal. An empty one is refused: a note for one group would reach all. */
@@ -2384,17 +2581,7 @@ export class GoalStore {
         ORDER BY id ASC
       `)
       .all(runId, ...(groupId === undefined ? [] : [groupId])) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      id: Number(row.id),
-      goalId: String(row.goal_id),
-      runId: String(row.run_id),
-      groupId: textOrNull(row.group_id),
-      actor: String(row.actor),
-      note: String(row.note),
-      createdAt: String(row.created_at),
-      consumedAt: textOrNull(row.consumed_at),
-      consumedByGroup: textOrNull(row.consumed_by_group),
-    }));
+    return rows.map(mapSteeringNoteRow);
   }
 
   /** How many of these notes this call consumed. One that was consumed before keeps its time and its group. */
@@ -2430,20 +2617,132 @@ export class GoalStore {
   listObserverEvents(runId: string, opts: { planRevision?: number; groupId?: string } = {}): GoalObserverEventRecord[] {
     const { where, values } = this.runFilter(runId, { planRevision: opts.planRevision, groupId: opts.groupId });
     const rows = this.db.query(`SELECT * FROM goal_observer_events WHERE ${where} ORDER BY id ASC`).all(...values) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      id: Number(row.id),
-      goalId: String(row.goal_id),
-      runId: String(row.run_id),
-      planRevision: Number(row.plan_revision),
-      groupId: String(row.group_id),
-      mode: String(row.mode) as GoalObserverEventRecord["mode"],
-      action: String(row.action) as GoalObserverEventRecord["action"],
-      reason: String(row.reason),
-      hint: textOrNull(row.hint),
-      suggestedPlanAdjustment: textOrNull(row.suggested_plan_adjustment),
-      invokedLlm: Number(row.invoked_llm) === 1,
-      createdAt: String(row.created_at),
-    }));
+    return rows.map(mapObserverEventRow);
+  }
+
+  /**
+   * Keeps what a person had to correct or what failed. Only what `GOAL_FRICTION_METADATA` names is taken, so no text of a
+   * project gets into it. With a `subjectSha` the same event is kept once: looking at the same commit again is no new trouble.
+   */
+  recordFrictionEvent(input: {
+    runId: string;
+    goalId: string;
+    groupId?: string | null;
+    eventKind: GoalFrictionEventKind;
+    problemCode?: string | null;
+    metadata?: GoalFrictionMetadata;
+  } & FindingAttribution): GoalFrictionEventRecord {
+    const refuse = (what: string): never => {
+      throw new RunError("settings", `A friction event cannot be kept: ${what}.`);
+    };
+    const { runId, goalId, groupId = null, eventKind, problemCode = null, preventableAt = null, rootCauseFingerprint = null, rootCauseCategory = null } = input;
+    if (!GOAL_FRICTION_EVENT_KINDS.includes(eventKind)) refuse(`its kind is none of ${GOAL_FRICTION_EVENT_KINDS.join(", ")}`);
+    // The codes of a group's delivery (`PR_CLOSED`) are no `ProblemCode`
+    if (problemCode !== null && !isProblemCode(problemCode) && !/^[A-Z][A-Z_]{1,39}$/.test(problemCode)) refuse("its problem code is unknown");
+    if (preventableAt !== null && !PREVENTABLE_AT.includes(preventableAt)) refuse("nobody knows where it could be prevented");
+    if (rootCauseCategory !== null && !ROOT_CAUSE_CATEGORIES.includes(rootCauseCategory)) refuse("its category is unknown");
+    if (rootCauseFingerprint !== null && !/^[0-9a-f]{16}$/.test(rootCauseFingerprint)) refuse("its fingerprint is not one");
+    const metadata = Object.fromEntries(Object.entries(input.metadata ?? {}).filter(([, value]) => value !== undefined)) as GoalFrictionMetadata;
+    for (const [name, value] of Object.entries(metadata)) {
+      const allowed = Object.hasOwn(GOAL_FRICTION_METADATA, name) ? GOAL_FRICTION_METADATA[name as keyof typeof GOAL_FRICTION_METADATA] : refuse("its metadata has an unknown field");
+      const isValid =
+        allowed === "flag" ? typeof value === "boolean"
+        : allowed === "count" ? isCount(value)
+        : allowed === "sha" ? typeof value === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value)
+        : (allowed as readonly unknown[]).includes(value);
+      if (!isValid) refuse(`'${name}' of its metadata has a value that is not allowed`);
+    }
+    const metadataJson = canonicalJson(metadata);
+    return this.transaction(() => {
+      if (metadata.subjectSha) {
+        const known = this.db
+          .query(`
+            SELECT * FROM goal_friction_events
+            WHERE run_id = ? AND goal_id = ? AND group_id IS ? AND event_kind = ? AND problem_code IS ? AND root_cause_fingerprint IS ? AND metadata_json = ?
+          `)
+          .get(runId, goalId, groupId, eventKind, problemCode, rootCauseFingerprint, metadataJson) as Record<string, unknown> | null;
+        if (known) return mapFrictionEventRow(known);
+      }
+      const row = this.db
+        .query(`
+          INSERT INTO goal_friction_events (
+            run_id, goal_id, group_id, event_kind, problem_code, root_cause_fingerprint, root_cause_category, preventable_at, metadata_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          RETURNING *
+        `)
+        .get(runId, goalId, groupId, eventKind, problemCode, rootCauseFingerprint, rootCauseCategory, preventableAt, metadataJson, this.now().toISOString()) as Record<string, unknown>;
+      return mapFrictionEventRow(row);
+    });
+  }
+
+  /** The oldest first, of all runs of the goal. */
+  listFrictionEvents(opts: { goalId?: string; runId?: string; eventKind?: GoalFrictionEventKind } = {}): GoalFrictionEventRecord[] {
+    const rows = this.db
+      .query("SELECT * FROM goal_friction_events WHERE goal_id = COALESCE(?, goal_id) AND run_id = COALESCE(?, run_id) AND event_kind = COALESCE(?, event_kind) ORDER BY id ASC")
+      .all(opts.goalId ?? null, opts.runId ?? null, opts.eventKind ?? null) as Array<Record<string, unknown>>;
+    return rows.map(mapFrictionEventRow);
+  }
+
+  /** What was spent on each engine: that of the group a call was made for. Together it is what `totalCommittedSpendUsd` says. */
+  spendByEngine(runId: string): Record<string, number> {
+    const rows = this.db
+      .query(`
+        SELECT COALESCE(
+                 (SELECT g.engine FROM goal_groups g WHERE g.run_id = e.run_id AND g.group_id = e.group_id AND g.plan_revision = e.plan_revision),
+                 (SELECT g.engine FROM goal_groups g WHERE g.run_id = e.run_id AND g.group_id = e.group_id ORDER BY g.plan_revision DESC LIMIT 1),
+                 CASE e.group_id WHEN '${DEFAULT_GROUP_ID}' THEN 'sdd-full' WHEN '__architect__' THEN 'architect' ELSE 'other' END
+               ) AS engine,
+               SUM(CASE WHEN e.status = 'pending' THEN e.reserved_usd ELSE e.settled_usd END) AS usd
+        FROM effects e
+        WHERE e.run_id = ?
+        GROUP BY 1
+        HAVING usd > 0
+        ORDER BY 1
+      `)
+      .all(runId) as Array<{ engine: string; usd: number }>;
+    return Object.fromEntries(rows.map(({ engine, usd }) => [engine, roundUsd(usd)]));
+  }
+
+  /** Once for each run, final status and candidate; what is there already stays as it is. True: this call wrote it. */
+  recordDeliveryHistory(input: Omit<GoalDeliveryHistoryRecord, "id" | "recordedAt" | "deliveredOutcomeCount">): boolean {
+    const deliveredOutcomes = [...new Set(input.deliveredOutcomes)].sort();
+    return this.db
+      .query(`
+        INSERT INTO goal_delivery_history (
+          run_id, goal_id, plan_revision, delivery_mode, final_status, candidate_sha, verified_base_sha, verification_plan_sha,
+          delivered_outcomes_json, delivered_outcome_count, total_spent_usd, engine_spend_json, repairs_used, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT DO NOTHING
+      `)
+      .run(
+        input.runId, input.goalId, input.planRevision, input.deliveryMode, input.finalStatus, input.candidateSha, input.verifiedBaseSha, input.verificationPlanSha,
+        JSON.stringify(deliveredOutcomes), deliveredOutcomes.length, input.totalSpentUsd, canonicalJson(input.engineSpend), input.repairsUsed, this.now().toISOString(),
+      ).changes > 0;
+  }
+
+  /** The oldest first. */
+  listDeliveryHistory(goalId?: string): GoalDeliveryHistoryRecord[] {
+    const rows = this.db.query("SELECT * FROM goal_delivery_history WHERE goal_id = COALESCE(?, goal_id) ORDER BY id ASC").all(goalId ?? null) as Array<Record<string, unknown>>;
+    return rows.map(mapDeliveryHistoryRow);
+  }
+
+  /** Saves a run as handed over or delivered together with what it had cost and proven: a crash leaves both or neither. */
+  finishRun(run: GoalRunRecord & { status: GoalDeliveryHistoryRecord["finalStatus"] }, proofs: OutcomeProofRecord[]): GoalRunRecord {
+    return this.transaction(() => {
+      const saved = this.upsertRun(run);
+      const { goalId, runId, planRevision } = saved;
+      const deliveryMode = saved.deliveryMode ?? "local_handoff";
+      this.recordDeliveryHistory({
+        goalId, runId, planRevision, deliveryMode, finalStatus: run.status,
+        // With a pull request for each group there is no candidate of the whole goal, only the commit that has all of them
+        candidateSha: saved.candidateSha ?? saved.mergedSha ?? null, verifiedBaseSha: saved.verifiedBaseSha, verificationPlanSha: saved.verificationPlanSha,
+        deliveredOutcomes: proofs.filter((p) => p.verdict === "PASS").map((p) => p.outcomeId),
+        totalSpentUsd: this.totalCommittedSpendUsd(runId), engineSpend: this.spendByEngine(runId),
+        // There the repairs are counted with the groups
+        repairsUsed: saved.repairsUsed + (deliveryMode === "mode_a_prs" ? this.listGroups(runId, planRevision).reduce((sum, g) => sum + g.repairsUsed, 0) : 0),
+      });
+      return saved;
+    });
   }
 
   transaction<T>(fn: () => T): T {

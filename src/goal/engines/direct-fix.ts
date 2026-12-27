@@ -14,10 +14,12 @@ import { checkCrossVendorReview, resolveRoleDriver, resolveRoleModel, type RoleF
 import { runCommand } from "../../run-command.ts";
 import type { FactoryDriverId } from "../../types.ts";
 import { createGoalMeteredDriver, goalStepId, readonlyCallDigest } from "../metered-driver.ts";
+import { fingerprintRootCause } from "../root-cause.ts";
+import { sha256Text } from "../spec.ts";
 import { truthMapPointers } from "../truth-map.ts";
 import { BranchHead, commitCheckpoint, WITHOUT_HOOKS } from "../branch-head.ts";
 import type { GoalGroupSpec, GoalOutcomeIntent, GoalRunRecord } from "../types.ts";
-import { briefingFor, freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult, injectedFor, laneOptionsOf } from "./factory.ts";
+import { attributed, briefingFor, freezeCleanCandidate, type FactoryEngineRunOptions, type FactoryEngineRunResult, injectedFor, laneOptionsOf } from "./factory.ts";
 
 function git(cwd: string, ...args: string[]): string {
   const result = runCommand(["git", ...args], { cwd });
@@ -116,8 +118,6 @@ export interface DirectFixEngineOptions extends FactoryEngineRunOptions {
   /** For a lane: the commit its branch is at. From there it may go on only by checkpoints and reviewed edits of this engine. */
   trustedHeadSha?: string;
   dependencyGuard?: CoordinatorManagedOptions["dependencyGuard"];
-  settledFindingsContext?: string[];
-  onSettledBlockingFindings?: CoordinatorManagedOptions["onSettledBlockingFindings"];
 }
 
 /** For this gate the execution plan being approved is just the group, including its artifact inputs. */
@@ -292,7 +292,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     cumulativeDiffBudget: budget,
     extraProtectedPaths: [...records, ...pinnedCheckers],
     settledFindingsContext: opts.settledFindingsContext,
-    onSettledBlockingFindings: opts.onSettledBlockingFindings,
+    onSettledBlockingFindings: attributed(opts.onSettledBlockingFindings),
     ...goalDrivers(opts, roles, project.config.project.id, limit),
     consumeRepair: () => {
       const max = spec.policy?.max_task_repairs ?? 2;
@@ -365,7 +365,15 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     // The refusal adds an audit row. The edit waits at the clean checkpoint, with its original parent for review and merge.
     checkpoint(workDir, "paused", "await group size approval");
     const frozen = freeze();
-    store.upsertGroup({ ...record, repairsUsed, status: "executing", headSha: frozen.candidateSha, treeSha: frozen.candidateTreeSha });
+    store.transaction(() => {
+      store.upsertGroup({ ...record, repairsUsed, status: "executing", headSha: frozen.candidateSha, treeSha: frozen.candidateTreeSha });
+      // Here, because every way to build a group goes through here. It is about the edit that waits, or else about the group, so a resume counts nothing twice
+      const cause = fingerprintRootCause({ summary: result.blockedReason, problemCode: "oversize" });
+      store.recordFrictionEvent({
+        goalId: spec.id, runId, groupId: group.id, eventKind: "oversize_hit", problemCode: "out-of-scope",
+        rootCauseFingerprint: cause.fingerprint, rootCauseCategory: cause.category, preventableAt: cause.preventableAt, metadata: { planRevision, subjectSha: pendingTreeSha ?? sha256Text(groupHash) },
+      });
+    });
     return {
       status: "WAITING_FOR_HUMAN", problemCode: "out-of-scope", reason: result.blockedReason ?? needsPerson ?? undefined,
       ...frozen, ...totals(),

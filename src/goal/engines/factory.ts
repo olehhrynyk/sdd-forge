@@ -13,13 +13,19 @@ import { runCommand } from "../../run-command.ts";
 import type { FactoryDriverId, FactoryPresetId, LoadedProject } from "../../types.ts";
 import { createGoalMeteredDriver, type GoalLaneOptions, goalStepId, readonlyCallDigest } from "../metered-driver.ts";
 import { DEFAULT_GROUP_ID, type GoalStore } from "../store.ts";
-import type { GoalOutcomeIntent, GoalSpec, VerificationPlan } from "../types.ts";
+import type { FindingAttribution, GoalOutcomeIntent, GoalSpec, VerificationPlan } from "../types.ts";
 import { truthMapPointers } from "../truth-map.ts";
 import { assertOnBranch, changesBetween, commitCheckpoint, isMergeOfEdit, specOf } from "../branch-head.ts";
 import { resolveSpecialistLenses, type SpecialistLensResolution } from "../../specialist-lenses.ts";
+import { withRootCauses } from "../root-cause.ts";
 import { decodeObserverHint } from "./artifacts.ts";
 import { installWorktreeLocalExcludes } from "./direct-fix.ts";
 import type { UpstreamArtifact } from "./poc.ts";
+
+export type SettledEngineFinding = { summary: string; filePath?: string } & FindingAttribution;
+/** What Factory reports, with how each finding could have been prevented. */
+export const attributed = (report: FactoryEngineRunOptions["onSettledBlockingFindings"]): CoordinatorManagedOptions["onSettledBlockingFindings"] =>
+  report && ((findings) => report(withRootCauses<SettledEngineFinding>(findings)));
 
 /** With `GoalLaneOptions`, for a group that is built next to others. */
 export interface FactoryEngineRunOptions extends GoalLaneOptions {
@@ -55,8 +61,8 @@ export interface FactoryEngineRunOptions extends GoalLaneOptions {
   approvedOutputPaths?: string[];
   dependencyGuard?: CoordinatorManagedOptions["dependencyGuard"];
   settledFindingsContext?: string[];
-  /** Called as soon as the edit that settles them is merged, not only when the group is finished. */
-  onSettledBlockingFindings?: CoordinatorManagedOptions["onSettledBlockingFindings"];
+  /** Called as soon as the edit that settles them is merged, not only when the group is finished. Each with its root cause. */
+  onSettledBlockingFindings?: (findings: SettledEngineFinding[]) => void;
   /** Repairs this group has used up in earlier runs. Left out: those of the whole goal run. */
   initialRepairsUsed?: number;
   /** Called with the new count before each repair starts, to keep it with the group. Left out: it is kept with the goal run. */
@@ -484,7 +490,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
       ...(opts.approvedOutputPaths ? { approvedOutputPaths: opts.approvedOutputPaths } : {}),
       ...(opts.dependencyGuard ? { dependencyGuard: opts.dependencyGuard } : {}),
       ...(opts.settledFindingsContext ? { settledFindingsContext: opts.settledFindingsContext } : {}),
-      ...(opts.onSettledBlockingFindings ? { onSettledBlockingFindings: opts.onSettledBlockingFindings } : {}),
+      ...(opts.onSettledBlockingFindings ? { onSettledBlockingFindings: attributed(opts.onSettledBlockingFindings) } : {}),
       replayReadonly,
       loadPendingEdit: (key) => {
         const rec = opts.store.getPendingEdit({

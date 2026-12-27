@@ -14,6 +14,7 @@ import { runCommand } from "../run-command.ts";
 import { listAvailableSpecialistLenses } from "../specialist-lenses.ts";
 import type { FactoryDriverId, FactoryPresetId, LoadedProject } from "../types.ts";
 import { createGoalMeteredDriver } from "./metered-driver.ts";
+import { fingerprintRootCause } from "./root-cause.ts";
 import { computeExecutionPlanSha, type ExecutionPlanOptions, loadExecutionPlan, saveExecutionPlan, validateExecutionPlan } from "./plan.ts";
 import {
   computeVerificationPlanSha,
@@ -29,6 +30,7 @@ import { readTruthMapInline, TRUTH_MAP, truthMapPointers } from "./truth-map.ts"
 import type {
   GoalDeliveryMode,
   GoalExecutionPlan,
+  GoalFrictionMetadata,
   GoalOutcomeIntent,
   GoalRunRecord,
   GoalSpec,
@@ -873,12 +875,53 @@ function openGate(opts: ApprovePlanOptions) {
   return { rootDir, actor, files, spec, specSha, run, planOptions: planOptionsOf(loadProject(rootDir)) };
 }
 
+/** Keeps that a person changed the files of a plan by hand: `after` is what they made of `before`. */
+export function recordPlanEdit(store: GoalStore, before: GoalRunRecord, after: Pick<GoalRunRecord, "specSha" | "verificationPlanSha" | "executionPlanSha" | "planRevision">, planChange: GoalFrictionMetadata["planChange"]): void {
+  if (before.verificationPlanSha === null && !before.executionPlanSha) return; // The first plan is no correction
+  const differs = (field: "specSha" | "verificationPlanSha" | "executionPlanSha") => (before[field] ?? null) !== (after[field] ?? null);
+  store.recordFrictionEvent({
+    goalId: before.goalId, runId: before.runId, eventKind: "plan_edit", problemCode: before.problemCode, preventableAt: "plan",
+    metadata: { planChange, planRevision: after.planRevision, specChanged: differs("specSha"), verificationPlanChanged: differs("verificationPlanSha"), executionPlanChanged: differs("executionPlanSha") },
+  });
+}
+
+/** `gate_plan` refused a plan, or a person let one through that it would have refused. */
+function recordGateFriction(store: GoalStore, run: GoalRunRecord, plan: CheckedPlan, eventKind: "gate_plan_rejection" | "pin_override", reason: GoalFrictionMetadata["reason"], detail: string, outcomeCount?: number): void {
+  const isAboutPins = reason === "pin_changed" || reason === "pin_update_allowed";
+  const cause = fingerprintRootCause({ summary: detail, problemCode: isAboutPins ? "pin" : null });
+  store.recordFrictionEvent({
+    goalId: run.goalId, runId: run.runId, eventKind, problemCode: reason === "baseline_broken" ? "outcome-inconclusive" : "settings",
+    // A check that proves nothing, or a pin that moved, is a matter of the checker, whatever its output says
+    rootCauseFingerprint: cause.fingerprint, rootCauseCategory: cause.category, preventableAt: "checker",
+    metadata: { reason, outcomeCount, subjectSha: plan.executionPlanSha },
+  });
+}
+
+/** What a person let through. It is kept with the approval, and not when that fails. */
+type Override = { reason: "baseline_acknowledged" | "pin_update_allowed"; detail: string; outcomeCount?: number };
+
+/** Refuses a plan that drops or changes a pin. When a person allowed that, it says what they allowed, or null when there was nothing. */
+function checkPins(opts: ApprovePlanOptions, run: GoalRunRecord, plan: CheckedPlan, before: () => PinnedBinding[]): Override | null {
+  try {
+    assertPinsKept(before(), plan.verificationPlan);
+    return null;
+  } catch (err) {
+    // Also when nobody can tell what was pinned before
+    if (opts.allowPinUpdate) return { reason: "pin_update_allowed", detail: messageOf(err) };
+    if (!(err instanceof RunError)) throw err;
+    recordGateFriction(opts.store, run, plan, "gate_plan_rejection", "pin_changed", err.message);
+    throw err;
+  }
+}
+
 function assertPinsKept(before: PinnedBinding[], verificationPlan: VerificationPlan): void {
   const changed = [...new Set(changedPins(before, verificationPlan))];
   if (changed.length > 0) throw new RunError("settings", `The plan drops or changes what is pinned now: ${changed.join("; ")}. Allow the update explicitly (--allow-pin-update) if you want it.`);
 }
 
-async function probeForApproval(opts: ApprovePlanOptions, rootDir: string, { spec, specSha, verificationPlan }: CheckedPlan, baseSha: string): Promise<BaselineProbeReport | null> {
+async function probeForApproval(opts: ApprovePlanOptions, rootDir: string, plan: CheckedPlan, run: GoalRunRecord): Promise<BaselineProbeReport | null> {
+  const { spec, specSha, verificationPlan } = plan;
+  const { baseSha } = run;
   if (opts.skipBaselineProbe) {
     const automated = verificationPlan.bindings.filter((b) => b.verification_kind !== "human_signoff").map((b) => b.outcome_id);
     if (automated.length > 0) throw new RunError("settings", `The baseline probe can be skipped only when people judge every outcome, but ${automated.join(", ")} has a command.`);
@@ -887,9 +930,11 @@ async function probeForApproval(opts: ApprovePlanOptions, rootDir: string, { spe
   const baseline = await probeDraftBaselineOnBase({ rootDir, spec, specSha, verificationPlan, baseSha, ackBaselinePass: opts.ackBaselinePass, timeoutMs: opts.timeoutMs });
   const explain = (classification: BaselineClass) => baseline.results.filter((r) => r.classification === classification).map((r) => `${r.outcomeId}: ${r.detail}`).join("; ");
   if (baseline.brokenOutcomes.length > 0) {
+    recordGateFriction(opts.store, run, plan, "gate_plan_rejection", "baseline_broken", explain("broken_baseline"), baseline.brokenOutcomes.length);
     throw new RunError("outcome-inconclusive", `Not approved: checks that give no verdict on the code as it is now (broken baseline). ${explain("broken_baseline")}`);
   }
   if (!baseline.ok) {
+    recordGateFriction(opts.store, run, plan, "gate_plan_rejection", "baseline_vacuous", explain("vacuous_already_green"), baseline.vacuousOutcomes.length);
     throw new RunError("settings", `Not approved: checks that already pass before the work, so they prove nothing. ${explain("vacuous_already_green")}. Acknowledge this explicitly (--ack-baseline-pass) if it is what you want.`);
   }
   return baseline;
@@ -905,7 +950,9 @@ function recordApprovedPlan(
   plan: CheckedPlan,
   planned: GoalRunRecord,
   baseline: BaselineProbeReport | null,
-  writeFiles: () => void = () => {},
+  pins: Override | null,
+  /** Left out: a person wrote the plan, and it is in its place already. */
+  writeFiles?: () => void,
 ): { run: GoalRunRecord; approval: PlanApprovalRecord } {
   const { store } = opts;
   const { spec, specSha, verificationPlanSha, executionPlanSha } = plan;
@@ -914,7 +961,7 @@ function recordApprovedPlan(
   return store.transaction(() => {
     const current = store.getRun(spec.id);
     if (current?.runId !== planned.runId || current.baseSha !== planned.baseSha) throw new RunError("settings", `The run of goal '${spec.id}' changed during the approval. Approve again.`);
-    writeFiles();
+    writeFiles?.();
     // As the next run will read them
     confinedGoalFiles(rootDir, spec.id);
     const bundle = loadGoalBundle(rootDir, spec.id);
@@ -937,6 +984,10 @@ function recordApprovedPlan(
       // A repair that was started for the plan before must not go on with what that plan allowed
       ...(changed || PLANNING_STATUSES.includes(current.status) ? { status: "PREFLIGHT" as const, activeRepairJson: null, problemCode: null, problemDetail: null } : {}),
     });
+    if (!writeFiles && changed) recordPlanEdit(store, current, run, "edited");
+    const vacuous = baseline?.vacuousOutcomes ?? [];
+    const overrides: Override[] = [...(pins ? [pins] : []), ...(vacuous.length > 0 ? [{ reason: "baseline_acknowledged" as const, detail: "checks that already pass before the work", outcomeCount: vacuous.length }] : [])];
+    for (const { reason, detail, outcomeCount } of overrides) recordGateFriction(store, run, plan, "pin_override", reason, detail, outcomeCount);
     const approval = store.recordPlanApproval({
       goalId: spec.id,
       runId: run.runId,
@@ -977,18 +1028,18 @@ export async function promoteArchitectDrafts(opts: PromoteDraftsOptions): Promis
 
   refuseDependencyPins(rootDir, planned.baseSha, verificationPlan);
   assertCodeNodePins(rootDir, planned, executionPlan, drafts.checkers);
-  if (!opts.allowPinUpdate) {
+  const pins = checkPins(opts, planned, plan, () => {
     // The file alone does not say what was approved: anyone can delete or change it
     const live = opts.requirePreserveExistingPins ? bindingsInForce(rootDir, files.verificationPlanPath) : [];
-    assertPinsKept([...live, ...bindingsApproved(opts, rootDir, planned, verificationPlanSha, files.verificationPlanPath)], verificationPlan);
-  }
-  const baseline = await probeForApproval(opts, rootDir, plan, planned.baseSha);
+    return [...live, ...bindingsApproved(opts, rootDir, planned, verificationPlanSha, files.verificationPlanPath)];
+  });
+  const baseline = await probeForApproval(opts, rootDir, plan, planned);
 
   if (drafts.checkers.length > 0) await opts.installCheckers?.(drafts.checkers.map(({ path: relPath, content }) => ({ relPath, content })));
 
   confinedGoalFiles(rootDir, spec.id); // The commands of the plan have run since it was checked
   const recorded = restoringOnError([files.verificationPlanPath, files.planPath], () =>
-    recordApprovedPlan(opts, gate, plan, planned, baseline, () => {
+    recordApprovedPlan(opts, gate, plan, planned, baseline, pins, () => {
       atomicWriteFileSync(files.verificationPlanPath, Bun.YAML.stringify(verificationPlan, null, 2));
       saveExecutionPlan(rootDir, spec.id, executionPlan, spec, specSha, verificationPlanSha, planOptions);
     }),
@@ -1031,9 +1082,9 @@ export async function approveManualExecutionPlan(opts: ApprovePlanOptions): Prom
   const plan: CheckedPlan = { spec, specSha, verificationPlan, verificationPlanSha, executionPlan: loaded.plan, executionPlanSha: loaded.executionPlanSha };
   assertCodeNodePins(rootDir, planned, loaded.plan);
 
-  if (!opts.allowPinUpdate) assertPinsKept(bindingsApproved(opts, rootDir, planned, verificationPlanSha, files.verificationPlanPath), verificationPlan);
-  const baseline = await probeForApproval(opts, rootDir, plan, planned.baseSha);
-  return { ...recordApprovedPlan(opts, gate, plan, planned, baseline), executionPlan: loaded.plan, verificationPlan, checkers: [], baseline };
+  const pins = checkPins(opts, planned, plan, () => bindingsApproved(opts, rootDir, planned, verificationPlanSha, files.verificationPlanPath));
+  const baseline = await probeForApproval(opts, rootDir, plan, planned);
+  return { ...recordApprovedPlan(opts, gate, plan, planned, baseline, pins), executionPlan: loaded.plan, verificationPlan, checkers: [], baseline };
 }
 
 /** `gate_plan` for whatever waits there: the Architect's draft, or without one the plan.yaml of a person. */

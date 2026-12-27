@@ -82,7 +82,7 @@ function agent(handler: (brief: WorkerBrief) => WorkerResult): WorkerDriver & { 
 
 // --- The database ---------------------------------------------------------------------------------------------------
 
-describe("Version 8 of the goal's database", () => {
+describe("Version 9 of the goal's database", () => {
   const inDatabase = <T>(work: (db: Database) => T): T => {
     const db = new Database(resolveGoalDbPath(dir, "p", "g"));
     try {
@@ -93,35 +93,35 @@ describe("Version 8 of the goal's database", () => {
   };
   const names = (type: "table" | "index") => inDatabase((db) => (db.query("SELECT name FROM sqlite_master WHERE type = ?").all(type) as Array<{ name: string }>).map((t) => t.name));
   const versionOf = () => inDatabase((db) => (db.query("PRAGMA user_version").get() as { user_version: number }).user_version);
-  const expectVersion8 = () => {
-    expect([GOAL_DB_VERSION, versionOf()]).toEqual([8, 8]);
+  const expectUpgraded = () => {
+    expect([GOAL_DB_VERSION, versionOf()]).toEqual([9, 9]);
     expect(names("table")).toEqual(expect.arrayContaining(["goal_steering_notes", "goal_observer_events"]));
     expect(names("index")).toEqual(expect.arrayContaining(["idx_steering_run", "idx_observer_run"]));
   };
   const note = (over: { groupId?: string | null; note?: string; actor?: string } = {}) => store.addSteeringNote({ goalId: "g", runId: RUN, actor: "lead", note: "Use the old API", ...over });
 
   test("version 0 and version 7 are upgraded, also when it is done twice, and keep their rows", () => {
-    expectVersion8();
+    expectUpgraded();
     note();
     store.close();
     // Interrupted before the version was written: the tables and their rows are there already
     inDatabase((db) => db.exec("PRAGMA user_version = 7;"));
     open();
-    expectVersion8();
+    expectUpgraded();
     expect(store.listSteeringNotes(RUN)).toHaveLength(1);
 
-    for (const version of [7, 8]) {
+    for (const version of [7, 8, 9]) {
       store.close();
       inDatabase((db) => db.exec(`DROP TABLE goal_steering_notes; DROP TABLE goal_observer_events; PRAGMA user_version = ${version};`));
-      open(); // With 8 the number alone is not believed
-      expectVersion8();
+      open(); // With 9 the number alone is not believed
+      expectUpgraded();
     }
 
     store.close();
     fs.rmSync(path.dirname(store.dbPath), { recursive: true });
     inDatabase((db) => db.exec("PRAGMA user_version = 0;"));
     open();
-    expectVersion8();
+    expectUpgraded();
   });
 
   test("a note reaches its group, one for the whole goal reaches every group, and each is consumed once", () => {

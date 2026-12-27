@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: c36b64feee96c59f6709a4b0d5171e34b00a64e76bd6d7f640f0c1909d4de39f
-// body-sha256: 9a79004171fdf8ae5673458db96629a267a97467901183ce428f9da5e3036ce8
+// source-sha256: ed12b0731ec02fa7f2f1f9da2a8a9410a1b5ef8263782377b240a2a01726a69b
+// body-sha256: fdf25e606b4ffa759f0e85317a7329a1df8e29a26b441e3b24f14d384453059a
 // bun-version: 1.3.14
 // @bun
 
@@ -298,21 +298,17 @@ function gitRevParse(option, cwd) {
   const proc = runCommand(["git", "rev-parse", option], { cwd });
   return proc.exitCode === 0 ? proc.stdout.toString().trim() : "";
 }
-function resolveRepoStateDir(rootDir) {
+function locateRepoStateDir(rootDir) {
   const envOverride = process.env.SDD_STATE_DIR?.trim();
-  if (envOverride) {
-    fs3.mkdirSync(envOverride, { recursive: true });
+  if (envOverride)
     return path2.resolve(envOverride);
-  }
   const common = gitRevParse("--git-common-dir", rootDir);
-  if (common) {
-    const stateDir = path2.join(path2.resolve(rootDir, common), "sdd-state");
-    fs3.mkdirSync(stateDir, { recursive: true });
-    return stateDir;
-  }
-  const fallback = path2.join(path2.resolve(rootDir), ".sdd/.runtime");
-  fs3.mkdirSync(fallback, { recursive: true });
-  return fallback;
+  return common ? path2.join(path2.resolve(rootDir, common), "sdd-state") : path2.join(path2.resolve(rootDir), ".sdd/.runtime");
+}
+function resolveRepoStateDir(rootDir) {
+  const dir = locateRepoStateDir(rootDir);
+  fs3.mkdirSync(dir, { recursive: true });
+  return dir;
 }
 function atomicWriteFileSync(filePath, content) {
   const dir = path2.dirname(filePath);

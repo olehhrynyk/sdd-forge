@@ -68,25 +68,22 @@ export function gitRevParse(option: "--show-toplevel" | "--git-common-dir", cwd:
 }
 
 /**
- * Resolves the repo-shared runtime state directory under `<git-common-dir>/sdd-state`
- * so all linked git worktrees of the same repository share locks, PR sequences, and cooldowns
- * without dirtying tracked working trees. Falls back to `<rootDir>/.sdd/.runtime` for non-git dirs.
+ * The repo-shared runtime state directory under `<git-common-dir>/sdd-state`, so all linked git worktrees of the same
+ * repository share locks, PR sequences, and cooldowns without dirtying tracked working trees. Falls back to
+ * `<rootDir>/.sdd/.runtime` for non-git dirs. Only says where it is or would be, and makes nothing.
  */
-export function resolveRepoStateDir(rootDir: string): string {
+export function locateRepoStateDir(rootDir: string): string {
   const envOverride = process.env.SDD_STATE_DIR?.trim();
-  if (envOverride) {
-    fs.mkdirSync(envOverride, { recursive: true });
-    return path.resolve(envOverride);
-  }
+  if (envOverride) return path.resolve(envOverride);
   const common = gitRevParse("--git-common-dir", rootDir);
-  if (common) {
-    const stateDir = path.join(path.resolve(rootDir, common), "sdd-state");
-    fs.mkdirSync(stateDir, { recursive: true });
-    return stateDir;
-  }
-  const fallback = path.join(path.resolve(rootDir), ".sdd/.runtime");
-  fs.mkdirSync(fallback, { recursive: true });
-  return fallback;
+  return common ? path.join(path.resolve(rootDir, common), "sdd-state") : path.join(path.resolve(rootDir), ".sdd/.runtime");
+}
+
+/** The same directory, which is there afterwards. */
+export function resolveRepoStateDir(rootDir: string): string {
+  const dir = locateRepoStateDir(rootDir);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
 }
 
 /**

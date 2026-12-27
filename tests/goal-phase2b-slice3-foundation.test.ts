@@ -117,11 +117,11 @@ describe("Version 7 of the goal's database", () => {
     });
   };
   const expectAllColumns = () => {
-    expect([GOAL_DB_VERSION, versionOf()]).toEqual([8, 8]);
+    expect([GOAL_DB_VERSION, versionOf()]).toEqual([9, 9]);
     for (const name of DELIVERY_COLUMNS) expect(columnsOf("goal_groups").filter((c) => c === name)).toHaveLength(1);
     expect(columnsOf("goal_runs")).toEqual(expect.arrayContaining(["delivery_manifest_json", "post_merge_evidence_json"]));
     expect(columnsOf("approvals")).toContain("group_id");
-    expect(indexes()).toEqual(["idx_group_approvals", "idx_group_delivery", "idx_observer_run", "idx_steering_run"]);
+    expect(indexes()).toEqual(["idx_delivery_history_run_status", "idx_evidence_active_cluster", "idx_friction_goal_kind", "idx_group_approvals", "idx_group_delivery", "idx_observer_run", "idx_steering_run"]);
   };
 
   test("a new database has all of it", expectAllColumns);
@@ -168,7 +168,7 @@ describe("Version 7 of the goal's database", () => {
     store.upsertGroup(group({ status: "completed", integratedSha: "m1" }));
     store.close();
     inDatabase((db) => db.exec("ALTER TABLE goal_groups DROP COLUMN delivery_problem_detail; ALTER TABLE goal_runs DROP COLUMN post_merge_evidence_json; ALTER TABLE settled_findings DROP COLUMN integrated_sha;"));
-    expect(versionOf()).toBe(8);
+    expect(versionOf()).toBe(9);
     open();
     expectAllColumns();
     expect(columnsOf("settled_findings")).toContain("integrated_sha");

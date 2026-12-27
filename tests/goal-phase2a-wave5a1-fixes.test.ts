@@ -146,8 +146,8 @@ describe("Version 3 of the goal's database", () => {
       store.recordApproval({ goalId: GOAL, runId: RUN, gateId: "gate_6_promote", actor: "lead", candidateSha: "cand", planRevision: 1, specSha: "spec", verificationPlanSha: "vplan" });
       downgradeTo(version);
       reopen();
-      expect(GOAL_DB_VERSION).toBe(8);
-      expect(inDatabase((db) => db.query("PRAGMA user_version").get())).toEqual({ user_version: 8 });
+      expect(GOAL_DB_VERSION).toBe(9);
+      expect(inDatabase((db) => db.query("PRAGMA user_version").get())).toEqual({ user_version: 9 });
       expect(store.getRun(GOAL)).toMatchObject({
         candidateSha: "cand", spentUsd: 2.5, repairsUsed: 1, explicitBudgetCapUsd: null, prRemote: null, refreshIntentJson: null, activeRepairJson: null, hasEverHadPlan: false, postMergeTreeSha: null,
       });
@@ -729,7 +729,7 @@ describe("sdd-full", () => {
     });
     expect(result).toMatchObject({ status: "READY_FOR_VERIFICATION", repairsUsed: 1 });
     expect(store.getRun(GOAL)?.repairsUsed).toBe(1); // Without a callback it is kept with the run, as before
-    expect(seen[0].findings).toEqual([{ summary: "Return a constant, not T-01", filePath: "src/feature.ts" }]);
+    expect(seen[0].findings).toEqual([{ summary: "Return a constant, not T-01", filePath: "src/feature.ts", preventableAt: "skill", rootCauseCategory: "runtime", rootCauseFingerprint: expect.stringMatching(/^[0-9a-f]{16}$/) }]);
     expect(calls.length).toBeGreaterThan(seen[0].later); // Stage 5 still had work to do
     expect(store.listSettledFindingsForRun(RUN)).toMatchObject([{ groupId: "main", summary: "Return a constant, not T-01" }]);
   }, 60_000);

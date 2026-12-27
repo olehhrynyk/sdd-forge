@@ -456,7 +456,7 @@ export interface PlanApprovalRecord {
 }
 
 /** A blocking review finding that was settled in a completed group. */
-export interface SettledFindingRecord {
+export interface SettledFindingRecord extends FindingAttribution {
   id: number;
   runId: string;
   goalId: string;
@@ -473,7 +473,7 @@ export interface SettledFindingRecord {
 }
 
 /** A finding of a group that is not finished. Nobody is told about it until its group is completed. */
-export interface ProvisionalFindingRecord {
+export interface ProvisionalFindingRecord extends FindingAttribution {
   runId: string;
   planRevision: number;
   groupId: string;
@@ -717,6 +717,176 @@ export interface GoalApprovalRecord {
   bindingJson?: string | null;
   notes: string | null;
   approvedAt: string;
+}
+
+// --- Root causes and what a goal had to be helped with ----------------------------------------------------------------
+
+export const ROOT_CAUSE_CATEGORIES = ["http", "compiler", "runtime", "environment", "assertion"] as const;
+export type RootCauseCategory = (typeof ROOT_CAUSE_CATEGORIES)[number];
+
+/** Where a failure would have been noticed first, so what to improve there. */
+export const PREVENTABLE_AT = ["plan", "spec", "guard", "checker", "skill", "runtime"] as const;
+export type PreventableAt = (typeof PREVENTABLE_AT)[number];
+
+/** `exact`: a diagnostic says what is wrong, so the same one is the same cause. `suspected_related`: the text could be about anything. */
+export type RootCauseConfidence = "exact" | "suspected_related";
+
+export interface RootCauseFingerprint {
+  /** 16 hexadecimal digits, from the category and the signature. */
+  fingerprint: string;
+  category: RootCauseCategory;
+  /** What the failure says without what differs from run to run, and without secrets. */
+  normalizedSignature: string;
+  confidence: RootCauseConfidence;
+  preventableAt: PreventableAt;
+}
+
+export interface RootCauseCluster {
+  /** Different for every cluster of a list. */
+  id: string;
+  fingerprint: string;
+  category: RootCauseCategory;
+  preventableAt: PreventableAt;
+  confidence: RootCauseConfidence;
+  count: number;
+  /** What failed with it, each once. */
+  sources: string[];
+  sampleSummary: string;
+  /** Clusters that may have the same cause. Only a guess, so they are not merged. */
+  relatedClusterIds: string[];
+}
+
+/** The part of a finding that says how it could have been prevented. Null in findings from before version 9 of the database. */
+export interface FindingAttribution {
+  preventableAt?: PreventableAt | null;
+  rootCauseFingerprint?: string | null;
+  rootCauseCategory?: RootCauseCategory | null;
+}
+
+export const GOAL_FRICTION_EVENT_KINDS = [
+  "gate_plan_rejection", "pin_override", "plan_edit", "goal_reopen", "oversize_hit", "outcome_failure", "post_merge_failure",
+] as const;
+/** What a person had to correct, or what failed although the plan was approved. */
+export type GoalFrictionEventKind = (typeof GOAL_FRICTION_EVENT_KINDS)[number];
+
+/** All that may be kept with a friction event: numbers, switches, one of these words, or the hash of what it is about. Never text of somebody. */
+export const GOAL_FRICTION_METADATA = {
+  reason: ["baseline_broken", "baseline_vacuous", "pin_changed", "baseline_acknowledged", "pin_update_allowed", "outcomes", "combined_tests"],
+  deliveryMode: ["local_handoff", "mode_b_pr", "mode_a_prs"],
+  verdict: ["FAIL", "INCONCLUSIVE"],
+  planChange: ["edited", "restored"],
+  specChanged: "flag",
+  verificationPlanChanged: "flag",
+  executionPlanChanged: "flag",
+  planRevision: "count",
+  deliveryAttempt: "count",
+  outcomeCount: "count",
+  /** The commit, tree or plan that it is about. The same event about the same one is written down once, however often somebody resumes. */
+  subjectSha: "sha",
+} as const satisfies Record<string, readonly string[] | "flag" | "count" | "sha">;
+export type GoalFrictionMetadata = {
+  [K in keyof typeof GOAL_FRICTION_METADATA]?: (typeof GOAL_FRICTION_METADATA)[K] extends readonly (infer Word)[] ? Word : { flag: boolean; count: number; sha: string }[Extract<(typeof GOAL_FRICTION_METADATA)[K], string>];
+};
+
+export interface GoalFrictionEventRecord extends FindingAttribution {
+  id: number;
+  runId: string;
+  goalId: string;
+  groupId: string | null;
+  eventKind: GoalFrictionEventKind;
+  problemCode: string | null;
+  metadata: GoalFrictionMetadata;
+  createdAt: string;
+}
+
+/** What a run had cost and proven when it was handed over or delivered. Never changed afterwards. */
+export interface GoalDeliveryHistoryRecord {
+  id: number;
+  runId: string;
+  goalId: string;
+  planRevision: number;
+  deliveryMode: GoalDeliveryMode;
+  finalStatus: "HANDED_OFF" | "DELIVERED";
+  candidateSha: string | null;
+  verifiedBaseSha: string | null;
+  verificationPlanSha: string | null;
+  /** Ids of the outcomes that were proven. */
+  deliveredOutcomes: string[];
+  deliveredOutcomeCount: number;
+  totalSpentUsd: number;
+  /** By engine. `architect` is planning, and `other` what no group was charged for. */
+  engineSpend: Record<string, number>;
+  repairsUsed: number;
+  recordedAt: string;
+}
+
+/** A video of a failure. The table is there; nothing writes to it yet. */
+export interface EvidenceRecordingRecord {
+  recordingId: string;
+  runId: string;
+  goalId: string;
+  groupId: string | null;
+  clusterFingerprint: string;
+  mode: string;
+  /** `recording` and `promoted` ones are the only one of their run and cluster. */
+  status: string;
+  pendingDir: string | null;
+  artifactPath: string | null;
+  reservedBytes: number;
+  artifactBytes: number;
+  sha256: string | null;
+  pid: number | null;
+  processStartTime: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EscalationDossierGroup {
+  groupId: string;
+  engine: GoalGroupEngine;
+  status: GoalGroupStatus;
+  deliveryPhase: GoalGroupDeliveryPhase;
+  candidateSha: string | null;
+  branchName: string | null;
+  prId: string | null;
+  prUrl: string | null;
+  /** SHA-256 of what a group without commits left. */
+  artifactSha256: string | null;
+  repairsUsed: number;
+  problemCode: string | null;
+  problemDetail: string | null;
+}
+
+/** All that a person needs to decide how a halted goal goes on. Without secrets, and read without changing anything. */
+export interface EscalationDossier {
+  goalId: string;
+  /** `not_started`: there is no run. `unreadable`: `error` says why the database cannot be read. */
+  state: "ok" | "not_started" | "unreadable";
+  error: string | null;
+  schemaVersion: number | null;
+  run: {
+    runId: string;
+    status: GoalStatus;
+    halted: boolean;
+    planRevision: number;
+    deliveryMode: GoalDeliveryMode;
+    deliveryPhase: GoalDeliveryPhase;
+    spentUsd: number;
+    limitUsd: number | null;
+    repairsUsed: number;
+    candidateSha: string | null;
+    prUrl: string | null;
+    problemCode: ProblemCode | null;
+    problemDetail: string | null;
+    updatedAt: string;
+  } | null;
+  /** Certain ones first, then the most frequent. */
+  rootCauses: RootCauseCluster[];
+  groups: EscalationDossierGroup[];
+  /** The newest last. */
+  observerDecisions: Array<{ groupId: string; action: ObserverAction; reason: string; hint: string | null; lenses: string[]; suggestedPlanAdjustment: string | null; createdAt: string }>;
+  steeringNotes: Array<{ id: number; groupId: string | null; actor: string; note: string; consumedByGroup: string | null; createdAt: string }>;
+  nextCommands: string[];
 }
 
 export interface OwnerLockHandle {

@@ -32,7 +32,7 @@ export const VALID_OBSERVER_MODES = new Set<ObserverMode>(["fast_path", "adaptiv
 /** The whole host and port, so that nothing like `http://localhost:80@example.com/` gets through. */
 const LOCAL_SERVICE_URL_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):(\$\{PORT\}|\d{1,5})(?:[/?#][^\s\\]*)?$/;
 const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;
-const SAFE_GOAL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const SAFE_GOAL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 /** The highest `policy.max_parallel_groups` and `--max-parallel`. */
 export const MAX_PARALLEL_GROUPS = 32;
 
