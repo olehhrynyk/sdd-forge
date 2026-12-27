@@ -19,7 +19,7 @@ const res = await runEvolutionScout({
   offline: true,
   sourcesPath: "none.yaml",
   advocateDriver: answer("mock", {
-    candidates: [{ title: `Idea ${name}`, slug: `idea-${name}`, scope: "framework", layer: "Loop", problem: "p", evidence: "e", design: "d", scores }],
+    candidates: [{ title: `Idea ${name}`, slug: `idea-${name}`, scope: "framework", layer: "Loop", problem: "p", evidence: "e", design: "d", fix_level: 1, scores }],
   }),
   skepticDriver: answer("mock", { reviews: [{ candidate_slug: `idea-${name}`, veto: false, critique: "ok", scores }] }),
   onEvent: (msg) => events.push(msg),

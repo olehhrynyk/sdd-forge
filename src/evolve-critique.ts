@@ -125,6 +125,12 @@ export function normalizeRelPath(raw: string): string {
     .replace(/\/$/, "");
 }
 
+/** Everything a pitch says it touches. Neither list may hide what is only in the other one. */
+export function pitchPathUnion(pitch: { target_paths?: unknown; files_to_touch?: unknown }): string[] {
+  const listed = [pitch.target_paths, pitch.files_to_touch].flatMap((list): unknown[] => (Array.isArray(list) ? list : []));
+  return [...new Set(listed.filter((p) => typeof p === "string").map(normalizeRelPath).filter(Boolean))];
+}
+
 export function isSubtractiveChangeKind(kind: string | undefined): kind is SubtractiveChangeKind {
   return kind === "simplify" || kind === "replace" || kind === "deprecate";
 }
@@ -410,7 +416,7 @@ export function evaluateSubtractivePitchContract(pitch: {
   problem?: string;
 }): SubtractiveContractCheck {
   const reasons: string[] = [];
-  const targetPaths = (pitch.target_paths && pitch.target_paths.length > 0 ? pitch.target_paths : pitch.files_to_touch) ?? [];
+  const targetPaths = pitchPathUnion(pitch);
   const protectedTouch = checkProtectedInvariantTouch(targetPaths);
 
   if (!isSubtractiveChangeKind(pitch.change_kind)) {

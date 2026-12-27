@@ -37,7 +37,7 @@ const branches = (dir: string) => git(["for-each-ref", "--format=%(refname:short
 const worktrees = (dir: string) => git(["worktree", "list"], dir).stdout.split("\n").length;
 
 const scores = { real_impact: 5, novelty_vs_codebase: 5, simplicity_fit: 5, pillar_alignment: 5, evidence_strength: 5 };
-const pitch = (slug: string) => ({ title: slug, slug, scope: "framework", layer: "Loop", problem: "p", evidence: "e", design: `design of ${slug}`, scores });
+const pitch = (slug: string) => ({ title: slug, slug, scope: "framework", layer: "Loop", problem: "p", evidence: "e", design: `design of ${slug}`, fix_level: 1, scores });
 const says = (out: unknown, onBrief?: (brief: WorkerBrief) => unknown): WorkerDriver => ({
   id: "mock",
   async dispatch(brief) {

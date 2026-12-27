@@ -9,11 +9,28 @@ import {
   evaluateSubtractivePitchContract,
   formatCritiqueDossierMarkdown,
   isSubtractiveChangeKind,
+  pitchPathUnion,
   resolveVerificationProfileCommand,
   type EvolutionChangeKind,
   type VerificationProfileId,
 } from "./evolve-critique.ts";
 import { sumTokenUsages } from "./cost-tracker.ts";
+import {
+  checkFixLadderDiff,
+  describeFixLadder,
+  evaluateFixLadderContract,
+  fixLadderLevel,
+  type FixLadderContract,
+  type FixLadderLevel,
+  type FixLadderLevelId,
+  LADDER_HEADING,
+  missingDeletionTargets,
+  parseSpecFixLadderContract,
+  type SkillDeletionTarget,
+  toFixLadderLevel,
+  withApprovedHeader,
+} from "./evolve-ladder.ts";
+import { checkoutCommit, withTempDir } from "./evolve-mirrors.ts";
 import {
   type Attempt,
   type BranchFile,
@@ -73,6 +90,14 @@ export interface ArenaCandidatePitch {
   rollback_path?: string;
   /** Fixed built-in verification profile ID ("full" | "evolve" | "evals" | "compiler") */
   verification_profile?: VerificationProfileId;
+  /** How hard the fix is, from 1 (remove or constrain) to 5 (constitution). Required: `evaluateFixLadderContract` */
+  fix_level?: FixLadderLevel | FixLadderLevelId;
+  /** Why each harder level cannot work, by level number or id */
+  why_higher_levels_cannot_work?: Record<string, string>;
+  /** What goes out of the skills when a prompt gets new text */
+  skill_deletion_targets?: SkillDeletionTarget[];
+  /** With `change_kind: "deprecate"`: no prompt gets new text */
+  zero_additions?: boolean;
   scope: "framework" | "product_bug";
   layer: "Harness" | "Loop" | "Graph";
   problem: string;
@@ -89,7 +114,7 @@ export interface ArenaCandidatePitch {
 export interface ArenaSkepticReview {
   candidate_slug: string;
   veto: boolean;
-  veto_reason?: "already_implemented" | "product_specific_bug" | "excessive_complexity" | "violates_pillars" | "low_evidence";
+  veto_reason?: "already_implemented" | "product_specific_bug" | "excessive_complexity" | "violates_pillars" | "low_evidence" | "ladder_violation";
   critique: string;
   scores: ArenaRubricScores;
 }
@@ -133,6 +158,7 @@ export interface ImprovementSpecSummary {
   verificationProfile?: VerificationProfileId;
   targetPaths?: string[];
   touchesProtectedInvariants?: boolean;
+  fixLevel?: FixLadderLevel;
   adoptedAt?: string;
   mergeSha?: string;
   sourceFingerprints?: string[];
@@ -278,7 +304,7 @@ function clampScore(val: unknown): number {
 export function scoreArenaCandidate(
   pitch: ArenaCandidatePitch,
   skeptic: ArenaSkepticReview,
-  opts?: { minScore?: number; requireFrameworkScope?: boolean; critiqueMode?: boolean },
+  opts?: { minScore?: number; requireFrameworkScope?: boolean; critiqueMode?: boolean; frameworkRoot?: string },
 ): ScoredArenaCandidate {
   const minScore = opts?.minScore ?? 19;
   const requireFrameworkScope = opts?.requireFrameworkScope ?? true;
@@ -309,6 +335,7 @@ export function scoreArenaCandidate(
       rejectReasons.push(...subCheck.reasons);
     }
   }
+  rejectReasons.push(...evaluateFixLadderContract(pitch, { frameworkRoot: opts?.frameworkRoot }).reasons);
   if (requireFrameworkScope && pitch.scope === "product_bug") {
     rejectReasons.push("Classified as one-off Data Product bug (not a systemic framework improvement)");
   }
@@ -375,6 +402,7 @@ function summarizeSpec(filePath: string, bucket: SpecBucket, raw: string): Impro
         : rawTargetPaths
           ? checkProtectedInvariantTouch(rawTargetPaths).touchesProtected
           : undefined,
+    fixLevel: toFixLadderLevel(fm.fix_level) ?? undefined,
     adoptedAt: fm.adopted_at ? String(fm.adopted_at) : undefined,
     mergeSha: fm.merge_sha ? String(fm.merge_sha) : undefined,
     sourceFingerprints: Array.isArray(fm.source_fingerprints) ? fm.source_fingerprints.map(String) : undefined,
@@ -1040,6 +1068,27 @@ export function extractJsonPayload<T>(raw: string): T | null {
   return best ? best.value : null;
 }
 
+/** Text of an agent as one YAML value, so that it cannot add lines, and with them keys, to a header. */
+function yamlText(value: unknown): string {
+  return JSON.stringify(typeof value === "string" ? value : String(value ?? "")).replace(/[\u007f-\u009f\u2028\u2029\ufeff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+/** Without quotes where YAML reads the same text either way. */
+const yamlWord = (value: string): string => (/^[a-z][\w-]*$/i.test(value) && !/^(?:true|false|null|yes|no|on|off|y|n)$/i.test(value) ? value : yamlText(value));
+const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
+
+function renderFixLadderSection({ fixLevel, whyHigherLevelsCannotWork, skillDeletionTargets }: FixLadderContract): string {
+  const { id, label } = fixLadderLevel(fixLevel);
+  const why = Object.entries(whyHigherLevelsCannotWork).map(([level, text]) => `- **Why not level ${level}:** ${oneLine(text)}`);
+  const targets = skillDeletionTargets.map((t) => `- **Goes out of** \`${t.path}\`: ${JSON.stringify(t.target)}`);
+  return [
+    LADDER_HEADING,
+    `- **Level:** ${fixLevel} of 5, ${label} (\`${id}\`)`,
+    ...why,
+    ...targets,
+    fixLevel < 4 ? "- No text may be added to a skill or a prompt template." : "- No more lines and no more words may come into skills and prompt templates than go out.",
+  ].join("\n");
+}
+
 function writeImprovementSpecFile(
   frameworkRoot: string,
   id: string,
@@ -1056,24 +1105,31 @@ function writeImprovementSpecFile(
 
   const b = scored.blendedScores;
   const changeKind: EvolutionChangeKind = scored.pitch.change_kind ?? "add";
-  const targetPaths =
-    scored.pitch.target_paths && scored.pitch.target_paths.length > 0
-      ? scored.pitch.target_paths
-      : (scored.pitch.files_to_touch ?? []);
+  const targetPaths = pitchPathUnion(scored.pitch);
   const protectedTouch = checkProtectedInvariantTouch(targetPaths);
-  const extraFrontmatterLines: string[] = [`change_kind: ${changeKind}`];
+  const ladder = evaluateFixLadderContract(scored.pitch);
+  if (!ladder.contract) throw new Error(`${id} has no valid fix ladder contract: ${ladder.reasons.join("; ")}`);
+  const { fixLevel, whyHigherLevelsCannotWork, skillDeletionTargets } = ladder.contract;
+  const yamlList = (items: string[]) => `[${items.map(yamlText).join(", ")}]`;
+  const extraFrontmatterLines: string[] = [`change_kind: ${yamlWord(changeKind)}`];
   if (scored.pitch.supersedes) {
-    extraFrontmatterLines.push(`supersedes: ${JSON.stringify(scored.pitch.supersedes)}`);
+    extraFrontmatterLines.push(`supersedes: ${yamlText(scored.pitch.supersedes)}`);
   }
   if (scored.pitch.verification_profile) {
-    extraFrontmatterLines.push(`verification_profile: ${scored.pitch.verification_profile}`);
+    extraFrontmatterLines.push(`verification_profile: ${yamlWord(String(scored.pitch.verification_profile))}`);
   }
+  extraFrontmatterLines.push(`target_paths: ${yamlList(targetPaths)}`);
   if (isSubtractiveChangeKind(changeKind)) {
-    extraFrontmatterLines.push(`target_paths: ${JSON.stringify(targetPaths)}`);
     extraFrontmatterLines.push(`touches_protected_invariants: ${protectedTouch.touchesProtected}`);
   }
+  extraFrontmatterLines.push(
+    `fix_level: ${fixLevel}`,
+    `why_higher_levels_cannot_work: {${Object.entries(whyHigherLevelsCannotWork).map(([level, text]) => `${yamlText(level)}: ${yamlText(text)}`).join(", ")}}`,
+    `skill_deletion_targets: [${skillDeletionTargets.map((t) => `{"path": ${yamlText(t.path)}, "target": ${yamlText(t.target)}}`).join(", ")}]`,
+  );
+  if (scored.pitch.zero_additions === true) extraFrontmatterLines.push("zero_additions: true");
   if (extra?.sourceFingerprints && extra.sourceFingerprints.length > 0) {
-    extraFrontmatterLines.push(`source_fingerprints: ${JSON.stringify(extra.sourceFingerprints)}`);
+    extraFrontmatterLines.push(`source_fingerprints: ${yamlList(extra.sourceFingerprints)}`);
   }
 
   const subtractiveSection = isSubtractiveChangeKind(changeKind)
@@ -1081,21 +1137,21 @@ function writeImprovementSpecFile(
     : "";
 
   const content = `---
-id: ${id}
-slug: ${slug}
-title: ${JSON.stringify(scored.pitch.title)}
+id: ${yamlWord(id)}
+slug: ${yamlWord(slug)}
+title: ${yamlText(scored.pitch.title)}
 origin: ${flow}
-layer: ${scored.pitch.layer}
+layer: ${yamlWord(String(scored.pitch.layer))}
 status: proposed
 ${extraFrontmatterLines.join("\n")}
 arena_score: ${scored.totalScore}
 max_score: 25
-advocate_driver: ${advocateDriver}
-skeptic_driver: ${skepticDriver}
-created_at: ${JSON.stringify(new Date().toISOString())}
+advocate_driver: ${yamlWord(advocateDriver)}
+skeptic_driver: ${yamlWord(skepticDriver)}
+created_at: ${yamlText(new Date().toISOString())}
 ---
 
-# ${id}: ${scored.pitch.title}
+# ${id}: ${oneLine(scored.pitch.title)}
 
 > **Standalone Downloadable SDD Forge Improvement Spec** — apply selectively with \`bun run evolve apply ${id}\` or reject with \`bun run evolve reject ${id} -- --reason "..."\`.
 
@@ -1125,6 +1181,8 @@ ${(scored.pitch.sources ?? []).map((s) => `- ${s}`).join("\n") || "- Internal ru
 ## 3. Architecture & Design
 ${scored.pitch.design}
 ${subtractiveSection}
+${renderFixLadderSection(ladder.contract)}
+
 ### Target Files & Seams
 ${targetPaths.map((f) => `- \`${f}\``).join("\n") || "- TBD during implementation"}
 
@@ -1162,6 +1220,14 @@ export async function pickModels(
   );
   return picked;
 }
+
+const LADDER_JSON_FIELDS = `"fix_level": 1|2|3|4|5, "why_higher_levels_cannot_work": { "1": "..." }, "skill_deletion_targets": [ { "path", "target" } ], "zero_additions"?: true`;
+const ADVOCATE_LADDER_RULES = `- Fix ladder: prefer what code enforces over text that an agent may forget. Use the lowest number that works:
+${describeFixLadder()}
+  Set fix_level to it. For every lower number, say in why_higher_levels_cannot_work, by number, concretely why it cannot work; "n/a" is refused.
+  Every path in target_paths and files_to_touch counts: text in a skill or a prompt template is level 4 at least, a constitution is level 5.
+- Zero-sum skill budget: what adds text to a skill or a prompt template (always at level 4) names in skill_deletion_targets what goes out: the path of a file under skills/ (not skills/upstream/) and the exact text as it is there now, not from its header or a comment. No more lines and no more words may come in than go out. Only change_kind "deprecate" with "zero_additions": true may leave it empty.
+- Never target skills/upstream/, skills of data products, or generated files such as .claude/ and .agents/.`;
 
 /**
  * Runs the 3-Role Adversarial AI Arena (Advocate -> Cross-Vendor Skeptic -> Deterministic Rubric Judge).
@@ -1272,7 +1338,8 @@ STRICT RULES:
 - NEVER duplicate \`upstream sync\` or \`factory garden\` (Data Product hygiene).
 - Maintain zero external npm dependencies in framework core and preserve all hard safety invariants (secret scanning, PII hygiene, scope walls, test integrity, trust/NO_UNDO controls, eval coverage).
 - Choose verification_profile strictly from ["full", "evolve", "evals", "compiler"] (no arbitrary shell commands).
-- Return ONLY a fenced \`\`\`json\`\`\` block with {"candidates": [ { "title", "slug", "change_kind": "simplify"|"replace"|"deprecate", "supersedes"?, "target_paths": [], "expected_reduction", "preserved_invariants": [], "rollback_path", "verification_profile": "full"|"evolve"|"evals"|"compiler", "scope": "framework", "layer", "problem", "evidence", "sources": [], "design", "files_to_touch": [], "acceptance_criteria": [], "test_plan": [], "doc_updates": [], "scores": { "real_impact": 0-5, "novelty_vs_codebase": 0-5, "simplicity_fit": 0-5, "pillar_alignment": 0-5, "evidence_strength": 0-5 } } ]}.
+${ADVOCATE_LADDER_RULES}
+- Return ONLY a fenced \`\`\`json\`\`\` block with {"candidates": [ { "title", "slug", "change_kind": "simplify"|"replace"|"deprecate", "supersedes"?, "target_paths": [], "expected_reduction", "preserved_invariants": [], "rollback_path", "verification_profile": "full"|"evolve"|"evals"|"compiler", ${LADDER_JSON_FIELDS}, "scope": "framework", "layer", "problem", "evidence", "sources": [], "design", "files_to_touch": [], "acceptance_criteria": [], "test_plan": [], "doc_updates": [], "scores": { "real_impact": 0-5, "novelty_vs_codebase": 0-5, "simplicity_fit": 0-5, "pillar_alignment": 0-5, "evidence_strength": 0-5 } } ]}.
 
 ${inventory}
 
@@ -1283,7 +1350,8 @@ STRICT RULES:
 - Never re-propose capabilities already listed in the Codebase Inventory or adopted/active/rejected lists.
 - Maintain zero external npm dependencies in framework core.
 - For post-run flow, set scope="product_bug" for one-off Data Product bugs and scope="framework" ONLY for systemic Harness/Loop/Graph framework improvements.
-- Return ONLY a fenced \`\`\`json\`\`\` block with {"candidates": [ { "title", "slug", "scope", "layer", "problem", "evidence", "sources": [], "design", "files_to_touch": [], "acceptance_criteria": [], "test_plan": [], "doc_updates": [], "scores": { "real_impact": 0-5, "novelty_vs_codebase": 0-5, "simplicity_fit": 0-5, "pillar_alignment": 0-5, "evidence_strength": 0-5 } } ]}.
+${ADVOCATE_LADDER_RULES}
+- Return ONLY a fenced \`\`\`json\`\`\` block with {"candidates": [ { "title", "slug", ${LADDER_JSON_FIELDS}, "scope", "layer", "problem", "evidence", "sources": [], "design", "files_to_touch": [], "acceptance_criteria": [], "test_plan": [], "doc_updates": [], "scores": { "real_impact": 0-5, "novelty_vs_codebase": 0-5, "simplicity_fit": 0-5, "pillar_alignment": 0-5, "evidence_strength": 0-5 } } ]}.
 
 ${inventory}
 
@@ -1351,7 +1419,10 @@ Veto (veto=true) any candidate that:
 1. Duplicates an existing feature or adopted/rejected spec${opts.critique ? " (unless explicitly superseding it with superior evidence), or merely duplicates `upstream sync` / `factory garden`" : ""} (veto_reason="already_implemented"),
 2. Is a one-off Data Product bug rather than a systemic framework gap (veto_reason="product_specific_bug"),
 3. Adds disproportionate complexity, weakens safety invariants (secrets, PII, scope walls, NO_UNDO, evals), or adds external npm deps (veto_reason="excessive_complexity" | "violates_pillars"),
-4. Lacks concrete evidence, relies on file age alone, or omits preserved_invariants/rollback_path in critique mode (veto_reason="low_evidence").
+4. Lacks concrete evidence, relies on file age alone, or omits preserved_invariants/rollback_path in critique mode (veto_reason="low_evidence"),
+5. Sits lower on the fix ladder than it has to (veto_reason="ladder_violation"): a harder level would work, why_higher_levels_cannot_work does not hold, or skill_deletion_targets names text that agents still need.
+The fix ladder, hardest first:
+${describeFixLadder()}
 Return ONLY a fenced \`\`\`json\`\`\` block: {"reviews": [ { "candidate_slug", "veto": boolean, "veto_reason"?, "critique", "scores": { "real_impact": 0-5, "novelty_vs_codebase": 0-5, "simplicity_fit": 0-5, "pillar_alignment": 0-5, "evidence_strength": 0-5 } } ]}.
 
 ${inventory}
@@ -1408,6 +1479,7 @@ ${JSON.stringify(candidates, null, 2)}
       minScore,
       requireFrameworkScope: true,
       critiqueMode: Boolean(opts.critique),
+      frameworkRoot: opts.frameworkRoot,
     });
   });
 
@@ -1556,6 +1628,36 @@ export async function applyImprovementSpec(opts: ApplyOptions): Promise<ApplySpe
   return withIdeaLock(fwRoot, summary.id, () => implementIdea(fwRoot, spec, opts));
 }
 
+/**
+ * The checks compare with the commit in the checkout. When that already has an earlier attempt that did not pass, they
+ * would not see what the attempt changed.
+ */
+function refuseBaseWithAttempts(root: string, branch: string, baseSha: string): void {
+  const merged = git(["for-each-ref", "--format=%(refname:short)", `--merged=${baseSha}`, `refs/heads/${branch}-attempt-*`], root);
+  if (!merged.ok) throw new Error(`Git: ${merged.stderr}`);
+  const [attempt] = merged.stdout.split("\n").filter(Boolean);
+  if (attempt) throw new Error(`Your checkout already has the work of '${attempt}', so the checks would not see it. Switch to a commit without it, or run apply without --continue.`);
+}
+
+/**
+ * The proposal as nobody who implements it has touched it. The files of a new attempt come from committed, accepted work.
+ * One that continues starts with what an implementer left, so the proposal is put back there.
+ */
+function approvedProposal(attempt: Attempt, { summary, content }: { summary: ImprovementSpecSummary; content: string }, baseSha: string, onEvent?: (msg: string) => void): string {
+  const file = path.join(attempt.dir, summary.filePath);
+  if (attempt.earlierReason === undefined) {
+    const text = fs.readFileSync(file, "utf8");
+    if (!summary.branch && text.trim() !== content.trim()) onEvent?.(`[EVOLVE] Your uncommitted changes of ${summary.filePath} are not included.`);
+    return text;
+  }
+  const committed = summary.branch ? null : git(["show", `${baseSha}:./${summary.filePath}`], attempt.dir);
+  const text = committed?.ok ? `${committed.stdout}\n` : content;
+  fs.rmSync(file, { force: true }); // It may be a symlink by now
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+  return text;
+}
+
 async function implementIdea(
   fwRoot: string,
   { summary, content }: { summary: ImprovementSpecSummary; content: string },
@@ -1564,6 +1666,7 @@ async function implementIdea(
   const branch = ideaBranch(summary.id, slugify(summary.slug)); // Not summary.branch: an idea built on this one has its proposal too
   const baseSha = git(["rev-parse", "HEAD"], fwRoot).stdout;
   const baseBranch = git(["branch", "--show-current"], fwRoot).stdout || "main";
+  if (opts.continueLast) refuseBaseWithAttempts(fwRoot, branch, baseSha);
   const attempt = startAttempt(fwRoot, branch, baseSha, {
     continueLast: opts.continueLast,
     proposal: { filePath: summary.filePath, content },
@@ -1586,13 +1689,14 @@ async function implementIdea(
   try {
     let res: ApplySpecResult;
     try {
-      res = await implementAndCheck(attempt, { summary, content }, branch, baseSha, opts);
+      const approved = approvedProposal(attempt, { summary, content }, baseSha, opts.onEvent);
+      res = await implementAndCheck(attempt, { summary, content: approved }, branch, baseSha, opts);
       if (!res.ok) return { ...res, attemptBranch: setAside([res.summary, res.error].filter(Boolean).join("\n\n")) };
       // On this branch the idea is done; for everyone else it is once the branch is merged
       const adopted = path.join(attempt.dir, "improvements/adopted", path.basename(summary.filePath));
       const proposed = path.join(attempt.dir, summary.filePath);
       if (fs.existsSync(proposed)) {
-        const text = fs.readFileSync(proposed, "utf8").replace(/^status:\s*.*$/m, "status: adopted");
+        const text = withApprovedHeader(fs.readFileSync(proposed, "utf8"), approved, "adopted");
         fs.mkdirSync(path.dirname(adopted), { recursive: true });
         fs.rmSync(proposed);
         fs.writeFileSync(adopted, text);
@@ -1652,9 +1756,27 @@ async function implementIdea(
   }
 }
 
+/** What the implementer is told about the ladder. */
+function ladderRules(contract: FixLadderContract | null): string {
+  const compile = "- After a change to skills/ or adapters/, run `bun src/cli.ts compile --root <product>` for every folder data-products/<domain>/<name>. Never edit generated files such as .claude/ or .agents/ by hand.";
+  const fixed = "- Do not change the header or the fix ladder section of the proposal.";
+  if (!contract || contract.fixLevel < 4) {
+    const level = contract ? `This is approved for level ${contract.fixLevel} of 5 (${fixLadderLevel(contract.fixLevel).id})` : "This proposal has no fix ladder contract";
+    return [`- ${level}: do not add text to skills/**/*.md, adapters/runtimes/, adapters/spec-engines/ or improvements/worker.md, and do not touch a constitution.`, compile, fixed].join("\n");
+  }
+  return [
+    `- This is approved for level ${contract.fixLevel} of 5 (${fixLadderLevel(contract.fixLevel).id}).${contract.fixLevel < 5 ? " Do not touch a constitution." : ""}`,
+    "- Zero-sum skill budget: skills and prompt templates may not get more lines or more words than you take out of them. Headers, comments and separators earn nothing.",
+    ...contract.skillDeletionTargets.map((t) => `- If you add text to one, delete this from ${t.path}: ${JSON.stringify(t.target)}`),
+    compile,
+    fixed,
+  ].join("\n");
+}
+
 /** Implementer, guardrail check, review and verification inside the attempt's folder. Commits nothing. */
 async function implementAndCheck(
   attempt: Attempt,
+  /** `content` is the approved proposal, which the implementer cannot change. */
   { summary, content }: { summary: ImprovementSpecSummary; content: string },
   branch: string,
   baseSha: string,
@@ -1679,6 +1801,11 @@ async function implementAndCheck(
     };
   };
   const cwd = attempt.dir;
+  const ladder = parseSpecFixLadderContract(content);
+  const ladderProblems = ladder.kind === "invalid" ? ladder.reasons : ladder.kind === "contract" ? missingDeletionTargets(cwd, baseSha, ladder.contract) : [];
+  if (ladderProblems.length > 0) {
+    return result({ guardrailCheck: { ok: false, violations: ladderProblems }, summary: `Refused ${summary.id}: its fix ladder contract is not valid`, error: ladderProblems.join("; ") });
+  }
   const implDriver = opts.driver ?? createDriver(opts.driverId ?? "mock");
   const revDriver = opts.skepticDriver ?? createDriver(opts.skepticDriverId ?? implDriver.id);
   const settings = opts.settings ?? loadEvolveSettings(path.resolve(opts.frameworkRoot));
@@ -1717,7 +1844,14 @@ async function implementAndCheck(
     const proc = runCommand(verifyCmd, { cwd, env });
     return { ok: proc.exitCode === 0, output: `${proc.stdout}\n${proc.stderr}`.trim().slice(-1500) };
   };
-  const baselineEvalCount = countEvalCases(cwd);
+  // Of the base commit: an attempt that is continued may have lost some already
+  const baselineEvalCount = withTempDir((tmp) => countEvalCases(checkoutCommit(cwd, baseSha, ["evals"], tmp)));
+  const checkEdits = (): GuardrailCheckResult => {
+    git(["add", "-A", "--intent-to-add"], cwd); // New files show up in the diffs
+    const guardrails = checkAntiGuardrailWeakening(cwd, baseSha, { allowGuardrailEdit: opts.allowGuardrailEdit, baselineEvalCount });
+    const onLadder = checkFixLadderDiff(cwd, baseSha, ladder, { approvedSpec: { filePath: summary.filePath, content } });
+    return { ok: guardrails.ok && onLadder.ok, violations: [...guardrails.violations, ...onLadder.violations] };
+  };
 
   // IMP-014: For subtractive specs (simplify/replace/deprecate), verify untouched baseline BEFORE editing
   if (isSubtractiveChangeKind(summary.changeKind) && !attempt.earlierReason) {
@@ -1753,6 +1887,7 @@ Rules:
 - Do not commit, switch branches or push. Leave your changes uncommitted.
 - Zero external npm dependencies in framework core.
 - Do NOT delete or weaken existing tests, evals, secret scanner rules, or .sdd/constitution.md.
+${ladderRules(ladder.kind === "contract" ? ladder.contract : null)}
 ${attempt.earlierReason ? `- An earlier attempt is already in this folder. Continue from it. It did not pass because:\n${attempt.earlierReason}\n` : ""}- Full Spec:\n\n${content}`,
   }).catch(orStopped);
   if (!implRes.ok) {
@@ -1762,13 +1897,9 @@ ${attempt.earlierReason ? `- An earlier attempt is already in this folder. Conti
     return result({ summary: `The implementer changed nothing for ${summary.id}`, error: implRes.summary });
   }
 
-  git(["add", "-A", "--intent-to-add"], cwd); // New files show up in the diffs below
-  const guardrailCheck = checkAntiGuardrailWeakening(cwd, baseSha, {
-    allowGuardrailEdit: opts.allowGuardrailEdit,
-    baselineEvalCount,
-  });
+  const guardrailCheck = checkEdits();
   if (!guardrailCheck.ok) {
-    return result({ guardrailCheck, summary: `Blocked by Anti-Guardrail-Weakening check`, error: guardrailCheck.violations.join("; ") });
+    return result({ guardrailCheck, summary: "Blocked by the guardrail and fix ladder checks", error: guardrailCheck.violations.join("; ") });
   }
 
   opts.onEvent?.(`[EVOLVE] Running cross-vendor review of ${summary.id} via ${revDriver.id}...`);
@@ -1812,7 +1943,12 @@ ${attempt.earlierReason ? `- An earlier attempt is already in this folder. Conti
   if (!verification.ok) {
     return result({ guardrailCheck, reviewerPassed: true, summary: `Verification gate failed for ${summary.id}`, error: verification.output });
   }
-  return result({ ok: true, guardrailCheck, reviewerPassed: true, verificationPassed: true });
+  // Reviewer and verification ran programs in this folder, and what is in it now is what gets committed
+  const finalCheck = checkEdits();
+  if (!finalCheck.ok) {
+    return result({ guardrailCheck: finalCheck, reviewerPassed: true, verificationPassed: true, summary: "Blocked by the guardrail and fix ladder checks after the verification", error: finalCheck.violations.join("; ") });
+  }
+  return result({ ok: true, guardrailCheck: finalCheck, reviewerPassed: true, verificationPassed: true });
 }
 
 type ArenaResult = Awaited<ReturnType<typeof runAdversarialArena>>;
@@ -2026,11 +2162,7 @@ async function scoutUnclaimed(
   if (opts.applyTop && winners.length > 0) {
     const top = winners[0];
     const topWinnerPitch = arena.winners[0]?.pitch;
-    const topTargetPaths =
-      topWinnerPitch?.target_paths && topWinnerPitch.target_paths.length > 0
-        ? topWinnerPitch.target_paths
-        : (topWinnerPitch?.files_to_touch ?? []);
-    const protectedCheck = checkProtectedInvariantTouch(topTargetPaths);
+    const protectedCheck = checkProtectedInvariantTouch(pitchPathUnion(topWinnerPitch ?? {}));
     if ((opts.critique || isSubtractiveChangeKind(topWinnerPitch?.change_kind)) && protectedCheck.touchesProtected) {
       const refusalMsg = `Refused automatic scout --apply for subtractive spec ${top.id}: touches protected safety invariant(s) [${protectedCheck.matchedCategories.join(", ")}] on [${protectedCheck.matchedPaths.join(", ")}]. Review ${top.specPath} and run \`bun run evolve apply ${top.id}\` explicitly.`;
       opts.onEvent?.(`[EVOLVE] ${refusalMsg}`);

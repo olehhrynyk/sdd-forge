@@ -9,13 +9,40 @@ SDD Forge includes an opt-in, evidence-gated **Self-Improvement & Adversarial AI
 Every improvement candidate — whether scouted from external sources or mined from a troubled Factory run — passes through three independent roles:
 
 1. **Role 1 — Advocate Panel (1 or more drivers in parallel):** Inspects SDD Forge's live Codebase Inventory (`src/`, `adopted/`, `rejected/`) plus curated sources / `improvements/inbox/`, and pitches concrete, zero-dependency framework proposals.
-2. **Role 2 — Cross-Vendor Skeptic (different vendor recommended):** Ruthlessly challenges every pitch against the live codebase. Can **hard-veto** any pitch that duplicates existing features (`already_implemented`), is a one-off product bug (`product_specific_bug`), adds excessive complexity/deps (`excessive_complexity` / `violates_pillars`), or lacks concrete evidence (`low_evidence`).
+2. **Role 2 — Cross-Vendor Skeptic (different vendor recommended):** Ruthlessly challenges every pitch against the live codebase. Can **hard-veto** any pitch that duplicates existing features (`already_implemented`), is a one-off product bug (`product_specific_bug`), adds excessive complexity/deps (`excessive_complexity` / `violates_pillars`), lacks concrete evidence (`low_evidence`), or is softer than it has to be (`ladder_violation`, see [the fix ladder](#the-fix-ladder)).
 3. **Role 3 — Deterministic Rubric Judge (`0–25` points):**
    - Weighted **40% Advocate / 60% Skeptic** across 5 axes (`real_impact`, `novelty_vs_codebase`, `simplicity_fit`, `pillar_alignment`, `evidence_strength`).
    - Must clear **>= 19 / 25**, **novelty >= 3**, **pillar alignment >= 3**, and **no Skeptic veto**.
    - Each winner becomes a Markdown spec, `improvements/proposals/IMP-<id>-<slug>.md`, on its own Git branch. The full transcript and the scores are next to it in `improvements/arena-runs/`.
 
 ---
+
+### The fix ladder
+
+A rule that code enforces beats a sentence that an agent may forget. So every pitch says on which level it is, and for each harder one why that cannot work:
+
+| `fix_level` | What the change is |
+|---|---|
+| 1 `remove_or_constrain` | Remove a step, or tighten a schema or a setting |
+| 2 `hard_guard` | A guard, invariant or gate in `src/` |
+| 3 `automated_checker` | A checker, a test or an offline eval |
+| 4 `skill_line` | Text in a skill or a prompt template |
+| 5 `constitution` | A rule in a constitution |
+
+Whoever adds text to a skill or a prompt template takes at least as many lines and words out, and names them beforehand in `skill_deletion_targets`. `evolve apply` compares the finished change with this promise before the review and again right before the commit. It also refuses generated files (`.claude/`, `.agents/`, `CLAUDE.md` of a product) that are not exactly what `compile` writes.
+
+**A proposal from before the ladder** may still change code, tests and settings. For text in a skill, add `fix_level`, `why_higher_levels_cannot_work` and `skill_deletion_targets` to its header and commit that first:
+
+```yaml
+fix_level: 4
+why_higher_levels_cannot_work:
+  "1": "The step is needed, and no schema describes the order of thinking."
+  "2": "A guard sees files, not what the agent has read."
+  "3": "A checker would need the transcript, which it does not get."
+skill_deletion_targets:
+  - path: skills/core/sdd-code/SKILL.md
+    target: "The exact sentence that goes out."
+```
 
 ### Every run has its own branch
 

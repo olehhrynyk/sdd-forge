@@ -168,7 +168,7 @@ Every candidate is scored `0–5` across 5 axes by both Advocate and Skeptic, th
 | **Alignment with 7 Pillars** | `0–5` (min `3`) | Deterministic-first, PII/governance-safe, cross-runtime portable |
 | **Evidence Strength** | `0–5` | Backed by observed run telemetry or proven production systems, not hype |
 
-**Hard Pass Criteria:** Total `>= 19/25`, `novelty >= 3`, `pillar_alignment >= 3`, `scope === "framework"` (one-off Data Product bugs are filtered out), and `skeptic.veto === false`.
+**Hard Pass Criteria:** Total `>= 19/25`, `novelty >= 3`, `pillar_alignment >= 3`, `scope === "framework"` (one-off Data Product bugs are filtered out), `skeptic.veto === false`, and a valid fix ladder contract (`evaluateFixLadderContract` in `src/evolve-ladder.ts`).
 
 ---
 
@@ -176,4 +176,5 @@ Every candidate is scored `0–5` across 5 axes by both Advocate and Skeptic, th
 1. **Human Merge Only:** Self-improvements always run in an isolated worktree on their own branch (`sdd/evolve-imp-*`) and stop at a **pull request**—never auto-merged to `main`.
 2. **Hard Anti-Recursion Guard (`SDD_SELF_IMPROVE_DEPTH=1`):** Flow 2 can never recursively trigger another self-improvement run on itself.
 3. **Anti-Guardrail-Weakening Guard (`checkAntiGuardrailWeakening`):** Mechanically blocks any self-edit that deletes existing `tests/*.test.ts` files, removes `evals/` cases, or weakens `src/secret-scanner.ts` / `.sdd/constitution.md`.
-4. **`$0.00` Healthy-Run Exit:** Clean Factory runs skip Flow 2 with zero LLM calls.
+4. **Fix Ladder & Zero-Sum Skill Budget (`checkFixLadderDiff`):** Blocks a self-edit that is softer than its approved `fix_level`, adds more text to skills and prompt templates than it takes out, or changes generated files by hand. Runs before the review and again right before the commit. See [the fix ladder](../docs/guides/self-improvement-arena.md#the-fix-ladder).
+5. **`$0.00` Healthy-Run Exit:** Clean Factory runs skip Flow 2 with zero LLM calls.

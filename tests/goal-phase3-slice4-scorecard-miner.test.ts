@@ -465,6 +465,26 @@ describe("Friction that came back", () => {
     expect(targets.filter((target) => !fs.existsSync(path.join(REPO_ROOT, target)))).toEqual([]);
   });
 
+  test("a proposal says its level on the fix ladder, and a skill line what it costs", () => {
+    for (const goalId of ["a", "b"]) {
+      friction(goalId, EDIT);
+      inStore(goalId, daysAgo(1), (store) => {
+        store.upsertRun(runRecord(goalId, { status: "WAITING_FOR_HUMAN", problemCode: "tests-failed" }));
+        store.appendProvisionalFindings(runIdOf(goalId), 1, "g1", "i", [{ summary: "s", filePath: "f", category: "c", rootCauseCategory: "runtime", preventableAt: "checker" }]);
+      });
+    }
+    friction("a", { eventKind: "oversize_hit", preventableAt: "plan" });
+    friction("b", { eventKind: "oversize_hit", preventableAt: "plan" });
+    const { candidates, written } = mine({ writeInbox: true });
+    expect(Object.fromEntries(candidates.map((c) => [c.eventKind, c.fixLevel]))).toEqual({ oversize_hit: 1, plan_edit: 2, review_finding: 3, run_halted: 4 });
+    const texts = written.map((file) => fs.readFileSync(path.join(fw, file), "utf8"));
+    for (const [level, id] of [[1, "remove_or_constrain"], [2, "hard_guard"], [3, "automated_checker"], [4, "skill_line"]]) {
+      const [text, ...others] = texts.filter((t) => t.includes(`- Fix ladder: level ${level} of 5, ${id}.`));
+      expect(others).toEqual([]);
+      expect({ level, why: text.includes("every harder level"), zeroSum: text.includes("skill_deletion_targets") }).toEqual({ level, why: level !== 1, zeroSum: level === 4 });
+    }
+  });
+
   test("no text and no secret of a database gets into a proposal", () => {
     const evil = `${INJECTION} ${CREDENTIAL}`;
     for (const goalId of ["evil-one", "evil-two"]) {

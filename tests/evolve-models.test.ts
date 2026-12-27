@@ -161,7 +161,7 @@ describe("evolve: the chosen model reaches the agents", () => {
     const root = makeRoot(`models:\n  codex-cli: { model: "gpt-6.2-sol", effort: "medium" }\ntimeout_minutes: 20\n`);
     const seen: WorkerBrief[] = [];
     const scores = { real_impact: 5, novelty_vs_codebase: 5, simplicity_fit: 5, pillar_alignment: 5, evidence_strength: 5 };
-    const pitch = { title: "T", slug: "t", scope: "framework", layer: "Loop", problem: "p", evidence: "e", design: "d", scores };
+    const pitch = { title: "T", slug: "t", scope: "framework", layer: "Loop", problem: "p", evidence: "e", design: "d", fix_level: 1, scores };
     const res = await runAdversarialArena({
       frameworkRoot: root,
       flow: "external-scout",

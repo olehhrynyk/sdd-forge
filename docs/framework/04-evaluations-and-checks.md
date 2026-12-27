@@ -149,6 +149,7 @@ bun run test:e2e smoke    # one fix: half-fix rejected, repaired, approved, merg
 | **Every Push / Pull Request (`.github/workflows/ci.yml`)** | `bun run check:all` (`upstream:check` + `validate` + `compile:check` + `155` tests + `96` 5-tier evals), `bun run evals:report` (artifact upload), `bun run factory fuzz`, `bun run factory garden`, `gitleaks/gitleaks-action@v3` | `$0.00` |
 | **Release Cut / Morning Ops** | `bun run factory inbox`, `bun run factory fuzz`, `bun run reconcile`, `bun run report`, `bun run factory retro -- --emit-constraints` | `$0.00` |
 | **Subtractive Evolution (`evolve scout --critique` / `apply`, IMP-014)** | Deterministic critique dossier (`src/evolve-critique.ts`), protected safety invariant guard (refuses auto-apply on protected paths), **before & after** fixed verification profile (`full` \| `evolve` \| `evals` \| `compiler`), and anti-eval-shrinkage check | `$0.00` (guards) + Arena |
+| **Every `evolve apply`** | Anti-guardrail-weakening check and [fix ladder](../guides/self-improvement-arena.md#the-fix-ladder) (`src/evolve-ladder.ts`): approved level, zero-sum skill budget, generated files compiled once more. Before the review and again before the commit | `$0.00` |
 | **After a Large Change or Before a Release** | `bun run test:e2e all` ([e2e/](../../e2e/README.md)) | Your Claude and Codex plans |
 | **On-Demand Model Benchmark (`workflow_dispatch`)** | `bun run evals:live` (`evals/promptfoo.yaml`) — run manually when evaluating a new model, prompt update, or skill revision | Live API |
 

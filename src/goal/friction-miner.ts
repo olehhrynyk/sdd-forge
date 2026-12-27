@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { addInboxItem, listInboxItems } from "../evolve-inbox.ts";
+import { type FixLadderLevel, fixLadderLevel } from "../evolve-ladder.ts";
 import { isProblemCode, type ProblemCode } from "../factory/problems.ts";
 import { scanContentForSecrets } from "../secret-scanner.ts";
 import type { GoalStoreSnapshot } from "./readonly-store.ts";
@@ -46,6 +47,7 @@ export interface FrictionCandidate extends FrictionPattern {
   affectedRuns: number;
   action: FrictionAction;
   mappedTarget: string;
+  fixLevel: Rule["fixLevel"];
   title: string;
   body: string;
 }
@@ -129,34 +131,36 @@ interface Rule {
   categories?: readonly FrictionPattern["rootCauseCategory"][];
   action: FrictionAction;
   target: string;
+  /** Where on the fix ladder of `sdd evolve` this is. Never 5: no count of failures is a reason to change a constitution. */
+  fixLevel: Exclude<FixLadderLevel, 5>;
 }
 const FAILURES = ["outcome_failure", "post_merge_failure", "review_finding"] as const;
 const SKILL_FOR_CODE = "skills/core/sdd-code/SKILL.md";
 
 /** The first one that fits. What fits none is dropped. */
 const RULES: readonly Rule[] = [
-  { kinds: ["gate_plan_rejection"], action: "check-plan-earlier", target: "src/goal/architect.ts" },
-  { kinds: ["pin_override"], action: "check-pins-earlier", target: "src/goal/architect.ts" },
-  { kinds: ["plan_edit", "plan_reapproved"], action: "check-plan-earlier", target: "src/goal/plan.ts" },
-  { kinds: ["oversize_hit"], action: "size-groups-in-plan", target: "src/goal/plan.ts" },
-  { kinds: ["goal_reopen"], codes: [...GROUP_DELIVERY_PROBLEMS], action: "guard-delivery", target: "src/goal/mode-a.ts" },
-  { kinds: ["goal_reopen"], action: "guard-delivery", target: "src/goal/delivery.ts" },
-  { kinds: ["group_blocked"], codes: ["MERGE_CONFLICT"], action: "guard-delivery", target: "src/goal/conflict-resolver.ts" },
-  { kinds: ["group_blocked"], codes: ["OUTCOME_REPAIR", "OUTCOME_FAILED", "OUTCOME_INCONCLUSIVE"], action: "tighten-verification", target: "src/goal/verification.ts" },
-  { kinds: ["group_blocked"], action: "guard-delivery", target: "src/goal/mode-a.ts" },
-  { kinds: ["run_halted"], codes: ["out-of-scope"], action: "guard-scope", target: "src/factory/scope-guard.ts" },
-  { kinds: ["run_halted"], codes: ["decision-restored"], action: "guard-scope", target: "src/factory/decision-guard.ts" },
-  { kinds: ["run_halted"], codes: ["tasks-collided", "input-drift"], action: "check-plan-earlier", target: "src/goal/plan.ts" },
-  { kinds: ["run_halted"], codes: ["oss-unapproved"], action: "check-dependencies-earlier", target: "src/goal/architect.ts" },
-  { kinds: ["run_halted"], codes: ["merge-refused"], action: "guard-delivery", target: "src/goal/delivery.ts" },
-  { kinds: ["run_halted"], codes: ["repair-gave-up", "review-blocked", "stalled"], action: "tighten-review-rules", target: "src/factory/review-rules.ts" },
-  { kinds: ["run_halted"], codes: ["no-change", "tests-failed"], action: "extend-skill", target: SKILL_FOR_CODE },
-  { kinds: ["run_halted"], codes: ["check-failed", "verify-failed", "outcome-failed", "outcome-inconclusive"], action: "tighten-verification", target: "src/goal/verification.ts" },
-  { kinds: FAILURES, preventableAt: ["plan"], action: "check-plan-earlier", target: "src/goal/plan.ts" },
-  { kinds: FAILURES, preventableAt: ["spec"], action: "extend-skill", target: "skills/core/sdd-spec/SKILL.md" },
-  { kinds: FAILURES, preventableAt: ["checker"], action: "tighten-verification", target: "src/goal/verification.ts" },
-  { kinds: ["outcome_failure", "post_merge_failure"], categories: ["http"], action: "check-service-start", target: "src/goal/service-harness.ts" },
-  { kinds: FAILURES, preventableAt: ["guard", "skill", "runtime"], action: "extend-skill", target: SKILL_FOR_CODE },
+  { kinds: ["gate_plan_rejection"], action: "check-plan-earlier", target: "src/goal/architect.ts", fixLevel: 2 },
+  { kinds: ["pin_override"], action: "check-pins-earlier", target: "src/goal/architect.ts", fixLevel: 2 },
+  { kinds: ["plan_edit", "plan_reapproved"], action: "check-plan-earlier", target: "src/goal/plan.ts", fixLevel: 2 },
+  { kinds: ["oversize_hit"], action: "size-groups-in-plan", target: "src/goal/plan.ts", fixLevel: 1 },
+  { kinds: ["goal_reopen"], codes: [...GROUP_DELIVERY_PROBLEMS], action: "guard-delivery", target: "src/goal/mode-a.ts", fixLevel: 2 },
+  { kinds: ["goal_reopen"], action: "guard-delivery", target: "src/goal/delivery.ts", fixLevel: 2 },
+  { kinds: ["group_blocked"], codes: ["MERGE_CONFLICT"], action: "guard-delivery", target: "src/goal/conflict-resolver.ts", fixLevel: 2 },
+  { kinds: ["group_blocked"], codes: ["OUTCOME_REPAIR", "OUTCOME_FAILED", "OUTCOME_INCONCLUSIVE"], action: "tighten-verification", target: "src/goal/verification.ts", fixLevel: 3 },
+  { kinds: ["group_blocked"], action: "guard-delivery", target: "src/goal/mode-a.ts", fixLevel: 2 },
+  { kinds: ["run_halted"], codes: ["out-of-scope"], action: "guard-scope", target: "src/factory/scope-guard.ts", fixLevel: 2 },
+  { kinds: ["run_halted"], codes: ["decision-restored"], action: "guard-scope", target: "src/factory/decision-guard.ts", fixLevel: 2 },
+  { kinds: ["run_halted"], codes: ["tasks-collided", "input-drift"], action: "check-plan-earlier", target: "src/goal/plan.ts", fixLevel: 2 },
+  { kinds: ["run_halted"], codes: ["oss-unapproved"], action: "check-dependencies-earlier", target: "src/goal/architect.ts", fixLevel: 1 },
+  { kinds: ["run_halted"], codes: ["merge-refused"], action: "guard-delivery", target: "src/goal/delivery.ts", fixLevel: 2 },
+  { kinds: ["run_halted"], codes: ["repair-gave-up", "review-blocked", "stalled"], action: "tighten-review-rules", target: "src/factory/review-rules.ts", fixLevel: 3 },
+  { kinds: ["run_halted"], codes: ["no-change", "tests-failed"], action: "extend-skill", target: SKILL_FOR_CODE, fixLevel: 4 },
+  { kinds: ["run_halted"], codes: ["check-failed", "verify-failed", "outcome-failed", "outcome-inconclusive"], action: "tighten-verification", target: "src/goal/verification.ts", fixLevel: 3 },
+  { kinds: FAILURES, preventableAt: ["plan"], action: "check-plan-earlier", target: "src/goal/plan.ts", fixLevel: 2 },
+  { kinds: FAILURES, preventableAt: ["spec"], action: "extend-skill", target: "skills/core/sdd-spec/SKILL.md", fixLevel: 4 },
+  { kinds: FAILURES, preventableAt: ["checker"], action: "tighten-verification", target: "src/goal/verification.ts", fixLevel: 3 },
+  { kinds: ["outcome_failure", "post_merge_failure"], categories: ["http"], action: "check-service-start", target: "src/goal/service-harness.ts", fixLevel: 2 },
+  { kinds: FAILURES, preventableAt: ["guard", "skill", "runtime"], action: "extend-skill", target: SKILL_FOR_CODE, fixLevel: 4 },
 ];
 
 const fits = <T>(allowed: readonly T[] | undefined, value: T): boolean => allowed === undefined || allowed.includes(value);
@@ -194,7 +198,15 @@ export function checkAcceptance(pattern: FrictionPattern, frameworkRoot: string)
 const MIN_OCCURRENCES = 2;
 const TAG = "friction-miner";
 
-function describe(p: FrictionPattern, counts: Pick<FrictionCandidate, "occurrences" | "affectedGoals" | "affectedRuns">, action: FrictionAction, target: string): Pick<FrictionCandidate, "title" | "body"> {
+function ladderNote(level: Rule["fixLevel"]): string[] {
+  const { id } = fixLadderLevel(level);
+  return [
+    `- Fix ladder: level ${level} of 5, ${id}.${level > 1 ? " Say of every harder level why it cannot work, or use it." : ""}`,
+    ...(level === 4 ? ["- Zero-sum: name the text that goes out of a skill in skill_deletion_targets. No more lines and no more words may come in than go out."] : []),
+  ];
+}
+
+function describe(p: FrictionPattern, counts: Pick<FrictionCandidate, "occurrences" | "affectedGoals" | "affectedRuns">, { action, target, fixLevel }: Rule): Pick<FrictionCandidate, "title" | "body"> {
   return {
     title: `Recurring friction in goals: ${p.eventKind}, ${p.problemCode}, ${p.rootCauseCategory}, ${p.preventableAt}`,
     body: [
@@ -207,6 +219,7 @@ function describe(p: FrictionPattern, counts: Pick<FrictionCandidate, "occurrenc
       `- Occurrences: ${counts.occurrences}, in ${counts.affectedRuns} run(s) of ${counts.affectedGoals} goal(s)`,
       `- Where to change something: \`${target}\``,
       `- What: ${ACTIONS[action]}`,
+      ...ladderNote(fixLevel),
     ].join("\n"),
   };
 }
@@ -240,10 +253,11 @@ export function mineGoalFriction(opts: MineOptions): FrictionMiningResult {
     if (occurrences < MIN_OCCURRENCES) return [];
     const { eventKind, problemCode, rootCauseCategory, preventableAt } = same[0];
     const pattern = { eventKind, problemCode, rootCauseCategory, preventableAt };
-    const { mattersIn6Months, changesNextRun, mappedTarget, action } = checkAcceptance(pattern, frameworkRoot);
-    if (!mattersIn6Months || !changesNextRun || !mappedTarget || !action) return [];
+    const { mattersIn6Months, mappedTarget } = checkAcceptance(pattern, frameworkRoot);
+    const rule = ruleFor(pattern);
+    if (!mattersIn6Months || !mappedTarget || !rule) return [];
     const counts = { occurrences, affectedGoals: new Set(same.map((s) => s.goal)).size, affectedRuns: new Set(same.map((s) => s.run)).size };
-    return [{ ...pattern, ...counts, action, mappedTarget, ...describe(pattern, counts, action, mappedTarget) }];
+    return [{ ...pattern, ...counts, action: rule.action, mappedTarget, fixLevel: rule.fixLevel, ...describe(pattern, counts, rule) }];
   });
   if (candidates.length === 0) return nothing;
   candidates.sort((a, b) => b.occurrences - a.occurrences || a.title.localeCompare(b.title));
@@ -265,7 +279,7 @@ export function renderFrictionMining({ candidates, written, silentNoOp }: Fricti
   if (silentNoOp) return "";
   return [
     `Recurring friction in goals (${candidates.length}):`,
-    ...candidates.flatMap((c) => [`  ${c.occurrences}x ${c.eventKind}, ${c.problemCode}, ${c.rootCauseCategory}, preventable at: ${c.preventableAt}`, `    ${c.mappedTarget}: ${ACTIONS[c.action]}`]),
+    ...candidates.flatMap((c) => [`  ${c.occurrences}x ${c.eventKind}, ${c.problemCode}, ${c.rootCauseCategory}, preventable at: ${c.preventableAt}`, `    ${c.mappedTarget}: ${ACTIONS[c.action]} (fix ladder: level ${c.fixLevel})`]),
     ...(writeInbox ? [`Written to the inbox: ${written.length}. Already there: ${candidates.length - written.length}.`, ...written.map((file) => `  ${file}`)] : ["Nothing was written. To put them into improvements/inbox/: sdd goal mine --write-inbox"]),
   ].join("\n");
 }

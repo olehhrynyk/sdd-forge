@@ -72,6 +72,7 @@ describe("IMP-008, IMP-009 & IMP-010: External Search, Inbox Capture & Structure
                   evidence: "Verified",
                   sources: ["https://example.com"],
                   design: "Small change",
+                  fix_level: 1,
                   files_to_touch: ["src/evolve.ts"],
                   acceptance_criteria: ["Pass"],
                   test_plan: ["Test"],

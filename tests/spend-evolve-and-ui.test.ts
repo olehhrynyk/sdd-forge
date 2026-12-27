@@ -43,7 +43,7 @@ function makeRepo(): string {
 }
 
 const scores = { real_impact: 5, novelty_vs_codebase: 5, simplicity_fit: 5, pillar_alignment: 5, evidence_strength: 5 };
-const pitches = { candidates: [{ title: "Better meter", slug: "better-meter", scope: "framework", layer: "Loop", problem: "p", evidence: "e", design: "d", scores }] };
+const pitches = { candidates: [{ title: "Better meter", slug: "better-meter", scope: "framework", layer: "Loop", problem: "p", evidence: "e", design: "d", fix_level: 1, scores }] };
 const reviews = (veto = false) => ({ reviews: [{ candidate_slug: "better-meter", veto, critique: "because", scores }] });
 
 const costing = (id: FactoryDriverId, usd: number, out: unknown, onBrief?: (brief: WorkerBrief) => unknown): WorkerDriver => ({

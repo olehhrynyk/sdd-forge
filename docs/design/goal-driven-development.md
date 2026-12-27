@@ -401,6 +401,27 @@ The checkpoint (`<git common dir>/sdd-test-checkpoint.json`) keeps a digest for 
     | What was done in time | Stays: a PR that is open is observed and verified after its merge, and a goal that was handed over stays `HANDED_OFF`. |
     | After a crash | A PR that was opened and only not saved is found and taken. When there is none, none is opened. A PR that was half on its way to another target waits where it is, and a new approval finishes it. |
     | Version 10 of the database | One column, `approvals.expires_at`. An earlier version of sdd would not see it and take an approval that is over for a good one, so it refuses the database instead. |
-  - **Order of what is left:** (2) the fix ladder of `sdd evolve`; (3) limits for goals that nobody watches: money and number of runs of all goals in the last 24 hours, and a wakeup by an event; (4) `contained`; (5) Environment Resolvers and `RemoteNodeTarget`. The last two let agents reach more than this computer, so they come after the limits.
+  - **Fix Ladder of `sdd evolve` (implemented, Slice 2):** In `src/evolve-ladder.ts` and `src/evolve-mirrors.ts`; `tests/evolve-fix-ladder.test.ts` keeps it.
+
+    | Level | What the change is |
+    |---|---|
+    | 1 `remove_or_constrain` | A step is removed, or a schema or a setting gets tighter. |
+    | 2 `hard_guard` | A deterministic guard, invariant or gate in `src/`. |
+    | 3 `automated_checker` | A checker, a test or an offline eval. |
+    | 4 `skill_line` | Text in `skills/**/*.md`, or in a template that becomes a prompt: `adapters/runtimes/`, `adapters/spec-engines/`, `improvements/worker.md`. |
+    | 5 `constitution` | A rule in a `constitution.md`. |
+
+    | Part | What holds |
+    |---|---|
+    | The contract of a pitch | `fix_level`; in `why_higher_levels_cannot_work` a reason for every harder level; in `skill_deletion_targets` the text that goes out of a skill when a prompt gets new text, word for word as it is there now. The judge of the arena refuses a pitch without them, and the Skeptic vetoes one that is softer than it has to be (`ladder_violation`). |
+    | Paths | `target_paths` and `files_to_touch` count together, for the protected paths as well. Text of a prompt is level 4 at least, a constitution is level 5. `skills/upstream/`, skills of data products and generated files are no targets. |
+    | What only removes | `change_kind: deprecate` with `zero_additions: true` may take text out of a skill on any level and names nothing in return. When the diff adds a line all the same, it is refused. |
+    | The contract in a proposal | In its header. One that is broken is refused before an agent is asked. A proposal from before the ladder may do what levels 1 to 3 may. |
+    | What the implementer did | `checkFixLadderDiff()` compares with the commit in your checkout, before the review and once more after the verification, right before the commit. With `--continue` it sees all attempts together. A Git error, a symlink or binary content is a refusal. `--allow-guardrail-edit` does not switch it off. |
+    | Zero-sum | Over all prompts together, no more lines and no more words may come in than go out. Headers, comments, empty lines and separators earn nothing. The text that was named has to be gone, not hidden in a comment or moved to another prompt. |
+    | Generated files | When a skill, a template, `src/adapters/` or a generated file changed, every data product is compiled once more from the generated files of the base commit, by the compiler of the change, and has to come out the same. So text by hand around our block in `CLAUDE.md` and additional files are found, too, which `compile --check` does not see. Independent of the `verification_profile`. |
+    | The approved proposal | Its header and the section about the ladder cannot be changed by the implementer. The adopted spec gets the approved header. |
+    | `sdd goal mine` | Every rule has its level, and the proposals say it. |
+  - **Order of what is left:** (3) limits for goals that nobody watches: money and number of runs of all goals in the last 24 hours, and a wakeup by an event; (4) `contained`; (5) Environment Resolvers and `RemoteNodeTarget`. The last two let agents reach more than this computer, so they come after the limits.
   - **Containment & External Resolvers:** `contained` (Docker/Podman isolation) & `RemoteNodeTarget`, operator-approved extensible Environment Resolvers (DBs, social networks, APIs, cloud/K8s), and optional event-driven webhook/event wakeup calling `sdd goal resume <id>` on PR merge/close (`$0` idle polling).
-  - **Hard-Over-Soft Continuous Learning (`PostRunProposalBundle` & `sdd evolve`):** Enforce a **5-level fix ladder** — *(1) remove step / schema constraint → (2) hard deterministic guard/gate → (3) automated checker/eval → (4) single skill line → (5) `.sdd/constitution.md`* — requiring justification for why the level above cannot work plus an explicit **zero-sum deletion target** whenever adding skill lines; ROI-gated Brain FTS/PoC cache and redacted `sdd evolve` feedback loop.
+  - **Hard-Over-Soft Continuous Learning (`PostRunProposalBundle` & `sdd evolve`):** The ladder itself is Slice 2 above. The idea: a **5-level fix ladder** — *(1) remove step / schema constraint → (2) hard deterministic guard/gate → (3) automated checker/eval → (4) single skill line → (5) `.sdd/constitution.md`* — requiring justification for why the level above cannot work plus an explicit **zero-sum deletion target** whenever adding skill lines; ROI-gated Brain FTS/PoC cache and redacted `sdd evolve` feedback loop.
