@@ -63,10 +63,17 @@ export function reconcileStaleRecordings(opts: {
     if (row.pid !== null && isProcessAlive(row.pid, row.processStartTime)) continue;
     const { recordingId } = row;
     const artifact = finishedArtifact(evidenceRoot, row);
-    if (artifact) store.promoteEvidenceRecording({ recordingId, ...artifact });
-    removePending(row.pendingDir); // Before its room is free again, so an interruption here is found once more
-    if (artifact) done.promoted.push(recordingId);
-    else if (store.failEvidenceRecording({ recordingId, status: "abandoned" })) done.abandoned.push(recordingId);
+    // Win transactional ownership FIRST (`status = 'recording'` -> `'promoted'`/`'abandoned'`) before touching `row.pendingDir`
+    // so a second concurrent reconciler can never delete a replacement recording's files!
+    if (artifact) {
+      if (store.tryPromoteEvidenceRecording({ recordingId, ...artifact })) {
+        removePending(row.pendingDir);
+        done.promoted.push(recordingId);
+      }
+    } else if (store.failEvidenceRecording({ recordingId, status: "abandoned" })) {
+      removePending(row.pendingDir);
+      done.abandoned.push(recordingId);
+    }
   }
   // A folder is only made after its row, so one without a row under way belongs to nobody any more
   const pendingRoot = path.join(evidenceRoot, ".pending");

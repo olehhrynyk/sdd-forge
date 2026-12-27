@@ -7,7 +7,7 @@ import { RunError } from "../factory/problems.ts";
 import type { ResourceGovernor } from "../factory/resource-governor.ts";
 import { runCommand } from "../run-command.ts";
 import { type AllowlistedArgvRunResult, buildAllowlistedVerificationEnv, runArgvAllowlisted } from "../tools-runner.ts";
-import { type CapturedEvidence, captureFailureEvidence } from "./evidence-capture.ts";
+import { type CapturedEvidence, captureFailureEvidence, findPlanRecordingFlag } from "./evidence-capture.ts";
 import { rootCauseOfProof } from "./root-cause.ts";
 import { canonicalJson, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, sha256Text } from "./spec.ts";
 export { resolveConfinedNoSymlink };
@@ -617,6 +617,32 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       }
 
       const argv = binding.argv ?? [];
+      const forbiddenRecordFlag = findPlanRecordingFlag(argv);
+      if (forbiddenRecordFlag) {
+        const proof: OutcomeProofRecord = {
+          proofKey,
+          outcomeId: binding.outcome_id,
+          candidateSha: opts.candidateSha,
+          treeSha,
+          checkerBlobsSha,
+          verificationPlanSha: opts.verificationPlanSha,
+          allowlistedEnvDigest,
+          verdict: "FAIL",
+          testsExecuted: 0,
+          testsPassed: 0,
+          testsFailed: 0,
+          testsSkipped: 0,
+          metricValue: null,
+          reusedFromCache: false,
+          summary: `Verification binding '${binding.outcome_id}' cannot self-authorize recording flag '${forbiddenRecordFlag}'. Remove it from verification_plan.yaml and use the operator flag --record-evidence instead.`,
+          details: { forbiddenRecordFlag, reasons: [`Forbidden plan-supplied recording flag '${forbiddenRecordFlag}'`] },
+          verifiedAt: now().toISOString(),
+        };
+        opts.store.saveProof(proof);
+        proofs.push(proof);
+        failedOutcomes.push(binding.outcome_id);
+        continue;
+      }
       const harness = binding.service_harness;
       // After the checkers were restored, and before anything runs: it throws when the file leads somewhere else
       const truthMap = harness || binding.verification_kind === "qa_browser" || binding.verification_kind === "data_reconcile" ? truthMapFile(verifyCwd) : null;

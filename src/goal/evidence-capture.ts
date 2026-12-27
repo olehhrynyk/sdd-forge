@@ -2,8 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createScopedPendingDir, ensureSelfGitignoredEvidenceDir, EVIDENCE_PRIVACY_DISCLAIMER, removeScopedPendingDir, scopedPendingDirPath } from "../qa-evidence.ts";
+import { parseStrictBooleanFlag } from "../qa-cli.ts";
 import { resolveConfinedRepoPath } from "../qa-findings.ts";
-import type { AllowlistedArgvRunResult } from "../tools-runner.ts";
+import { type AllowlistedArgvRunResult } from "../tools-runner.ts";
 import { MAX_RUN_EVIDENCE_BYTES, MAX_VIDEO_BYTES, MAX_VIDEOS_PER_RUN, reconcileStaleRecordings, sha256Of } from "./evidence-quota.ts";
 import { substitutePort } from "./service-harness.ts";
 import type { GoalStore } from "./store.ts";
@@ -32,18 +33,55 @@ function inside(folder: string, relPath: string, what: string): string {
 }
 
 const nameOf = (word: string | undefined): string => (word ?? "").split(/[\\/]/).at(-1)!.replace(/\.(?:exe|cmd)$/i, "");
-/** Programs that only start another one, and the words between the two. */
+/** Programs that only start another one (excluding package-script launchers like `bun run` / `yarn run`), and the words between the two. */
 const LAUNCHERS: Record<string, RegExp> = {
   npx: /^(?:--no-install|--yes|-y|--)$/,
   bunx: /^(?:--bun|--)$/,
-  bun: /^(?:x|run|--bun)$/,
+  bun: /^(?:x|--bun)$/,
   npm: /^(?:exec|--)$/,
   pnpm: /^(?:exec|dlx|--)$/,
-  yarn: /^(?:run|exec)$/,
+  yarn: /^(?:exec)$/,
   node: /^$/,
 };
 
-/** Null for every command that is not surely one of the tools that can record. A script with `playwright` in its arguments is not one. */
+const isBareName = (program: string, name: string): boolean => !program.includes("/") && nameOf(program) === name;
+
+/**
+ * Rejects plan-supplied recording flags (`--record-video`, `--record-trace`, Playwright `--trace` != `off`) so
+ * `verification_plan.yaml` cannot self-authorize video/trace capture in Pass 1 or baseline probes.
+ */
+export function findPlanRecordingFlag(argv: string[]): string | null {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") break;
+    const eq = arg.indexOf("=");
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    if (flag === "--record-video" || flag === "--record-trace") {
+      if (eq !== -1) {
+        const parsed = parseStrictBooleanFlag(flag.slice(2), arg.slice(eq + 1));
+        if (!parsed.ok || parsed.value) return arg;
+      } else {
+        const next = argv[i + 1];
+        if (next && /^(?:true|false|1|0|yes|no)$/i.test(next.trim())) {
+          const parsed = parseStrictBooleanFlag(flag.slice(2), next);
+          if (!parsed.ok || parsed.value) return `${arg} ${next}`;
+          i++;
+        } else {
+          return arg;
+        }
+      }
+      continue;
+    }
+    if (flag === "--trace") {
+      const val = eq !== -1 ? arg.slice(eq + 1) : argv[i + 1];
+      if (!val || val.trim().toLowerCase() !== "off") return eq !== -1 ? arg : `${arg}${val ? ` ${val}` : ""}`;
+      if (eq === -1) i++;
+    }
+  }
+  return null;
+}
+
+/** Null for every command that is not surely one of the trusted tools that can record. Rejects project-controlled scripts and package-script launchers. */
 export function recordableCheck(argv: string[]): RecordableCheck | null {
   let at = 0;
   const launcher = nameOf(argv[0]);
@@ -51,10 +89,16 @@ export function recordableCheck(argv: string[]): RecordableCheck | null {
   if (between) for (at = 1; at < argv.length && between.test(argv[at]); ) at++;
   const program = (argv[at] ?? "").replaceAll("\\", "/");
   const found = (runner: EvidenceRunner, words: number): RecordableCheck => ({ runner, command: argv.slice(0, at + words), args: argv.slice(at + words) });
-  if ((nameOf(program) === "playwright" || /(?:^|\/)node_modules\/(?:@playwright\/test|playwright)\/cli\.js$/.test(program)) && argv[at + 1] === "test") return found("playwright", 2);
-  const isQa = nameOf(program) === "black-box-qa" || /(?:^|\/)black-box-qa\/scripts\/qa\.[jt]s$/.test(program) || /(?:^|\/)src\/qa-cli\.ts$/.test(program);
+  const isPlaywright =
+    isBareName(program, "playwright") ||
+    /(?:^|\/)node_modules\/(?:\.bin\/playwright(?:\.(?:cmd|exe))?|(?:@playwright\/test|playwright)\/cli\.js)$/.test(program);
+  if (isPlaywright && argv[at + 1] === "test") return found("playwright", 2);
+  const isQa =
+    isBareName(program, "black-box-qa") ||
+    /(?:^|\/)(?:node_modules\/\.bin\/black-box-qa(?:\.(?:cmd|exe))?|skills\/standalone\/black-box-qa\/scripts\/qa\.[jt]s|src\/qa-cli\.ts)$/.test(program);
   if (isQa && argv[at + 1] === "run") return found("black-box-qa", 2);
-  if ((nameOf(program) === "sdd" || /(?:^|\/)src\/cli\.ts$/.test(program)) && argv[at + 1] === "qa" && argv[at + 2] === "run") return found("black-box-qa", 3);
+  const isSdd = isBareName(program, "sdd") || /(?:^|\/)(?:node_modules\/\.bin\/sdd(?:\.(?:cmd|exe))?|src\/cli\.ts)$/.test(program);
+  if (isSdd && argv[at + 1] === "qa" && argv[at + 2] === "run") return found("black-box-qa", 3);
   return null;
 }
 
@@ -69,16 +113,45 @@ const hostsIn = (text: string): Array<string | null> =>
     }
   });
 
+/** Checks every occurrence of a QA boolean flag using QA's own strict parser. Returns true if any occurrence enables it or fails to parse. */
+function hasBooleanFlagEnabledOrInvalid(args: string[], flagName: string): boolean {
+  const full = `--${flagName}`;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") break;
+    if (arg === full) {
+      const next = args[i + 1];
+      if (next && /^(?:true|false|1|0|yes|no)$/i.test(next.trim())) {
+        const parsed = parseStrictBooleanFlag(flagName, next);
+        if (!parsed.ok || parsed.value) return true;
+        i++;
+      } else {
+        return true;
+      }
+    } else if (arg.startsWith(`${full}=`)) {
+      const parsed = parseStrictBooleanFlag(flagName, arg.slice(full.length + 1));
+      if (!parsed.ok || parsed.value) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Whether a check is about something that runs on this computer and is gone afterwards: the plan starts it (`service_harness`),
- * or it names a loopback address. An address of any other computer, in the command or in what it gets from the environment,
- * says no: the picture could have data of real people.
+ * or it names a loopback address. Validates the effective trimmed subprocess environment and QA's boolean flag syntax.
  */
 export function isDisposableTarget(binding: Pick<VerificationBinding, "argv" | "env_values" | "allow_env" | "service_harness">, env: Record<string, string | undefined> = process.env): boolean {
   const { argv = [], env_values: values = {}, allow_env: allowed = [], service_harness: harness } = binding;
-  const hosts = [...argv, ...Object.values(values), ...allowed.map((name) => env[name] ?? "")].flatMap(hostsIn);
+  // Mirror `buildAllowlistedVerificationEnv` trimming so `allow_env: [" BASE_URL "]` cannot hide a remote URL
+  const trimmedAllowedValues = allowed.map((raw) => {
+    const key = raw.trim();
+    return key ? (env[key] ?? "") : "";
+  });
+  const hosts = [...argv, ...Object.values(values), ...trimmedAllowedValues].flatMap(hostsIn);
   if (hosts.some((host) => host === null || !isLoopback(host))) return false;
-  if (/^(?:staging|production)$/i.test(flagValue(argv, "--env") ?? "") || argv.some((arg) => /^--allow-non-local(?:$|=(?:true|1|yes)$)/i.test(arg))) return false;
+  const envFlag = (flagValue(argv, "--env") ?? "").trim().toLowerCase();
+  if (envFlag === "staging" || envFlag === "production") return false;
+  if (hasBooleanFlagEnabledOrInvalid(argv, "allow-non-local")) return false;
   return harness !== undefined || hosts.length > 0;
 }
 
@@ -128,18 +201,37 @@ function writeRecordingConfig(cwd: string, asked: string | undefined, outputDir:
   return file;
 }
 
-/** The command that records, and the folder where it leaves that. */
-function recordingRun({ runner, command, args }: RecordableCheck, cwd: string, pendingDir: string): { argv: string[]; outputDir: string } {
+/** The command that records, and the folder where it leaves that (plus confinement root for post-run revalidation). */
+function recordingRun(
+  { runner, command, args }: RecordableCheck,
+  cwd: string,
+  pendingDir: string,
+): { argv: string[]; outputDir: string; confineBase: string; confineRel: string } {
   if (runner === "playwright") {
     const outputDir = path.join(pendingDir, "out"); // Playwright empties it first
     const config = writeRecordingConfig(cwd, flagValue(args, "--config", "-c"), outputDir);
-    return { argv: [...command, `--config=${config}`, `--output=${outputDir}`, "--retries=0", ...withoutFlags(args, "--config", "-c", "--output", "--retries", "--trace")], outputDir };
+    return {
+      argv: [...command, `--config=${config}`, `--output=${outputDir}`, "--retries=0", ...withoutFlags(args, "--config", "-c", "--output", "--retries", "--trace")],
+      outputDir,
+      confineBase: pendingDir,
+      confineRel: "out",
+    };
+  }
+  // Never synthesize `--env=local` when Pass 1 omitted it or set a non-disposable env (which could newly authorize `--allow-mutations` or override staging/prod config!)
+  const explicitEnv = flagValue(args, "--env")?.trim().toLowerCase();
+  if (explicitEnv !== "local" && explicitEnv !== "disposable") {
+    throw new Error("black-box-qa recording requires explicit '--env local' or '--env disposable' in the binding (will not synthesize environment authorization)");
   }
   // It writes only inside of the project that it checks, which is in the throwaway checkout
   const root = inside(cwd, flagValue(args, "--root") ?? ".", "qa --root");
   const out = `.sdd-evidence-${crypto.randomBytes(4).toString("hex")}`;
-  const own = withoutFlags(args, "--out", "--env").filter((arg) => !/^--record-(?:video|trace)(?:=|$)/.test(arg));
-  return { argv: [...command, ...own, "--record-video=true", `--env=${flagValue(args, "--env") ?? "local"}`, `--out=${out}`], outputDir: path.join(root, out, "evidence") };
+  const own = withoutFlags(args, "--out").filter((arg) => !/^--record-(?:video|trace)(?:=|$)/.test(arg));
+  return {
+    argv: [...command, ...own, "--record-video=true", `--out=${out}`],
+    outputDir: path.join(root, out, "evidence"),
+    confineBase: root,
+    confineRel: path.join(out, "evidence"),
+  };
 }
 
 interface Found {
@@ -148,22 +240,30 @@ interface Found {
 }
 const MAX_FOUND_ENTRIES = 5_000;
 
-/** The first video that fits, or else the first replay (text only, and redacted) of the QA runner. Links are not followed. */
-function findRecording(outputDir: string, runner: EvidenceRunner, maxBytes: number): Found | null {
+/** The first video that fits, or else the first replay (text only, and redacted) of the QA runner. Symlinks are refused at every level. */
+function findRecording(confineBase: string, confineRel: string, runner: EvidenceRunner, maxBytes: number): Found | null {
+  const outputDir = inside(confineBase, confineRel, "recording outputDir");
+  const rootStat = fs.lstatSync(outputDir, { throwIfNoEntry: false });
+  if (!rootStat) return null;
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`Refusing non-directory or symlink recording output root: ${outputDir}`);
+  }
   const files: string[] = [];
   const folders = [outputDir];
   for (let seen = 0; folders.length > 0 && seen < MAX_FOUND_ENTRIES; ) {
     const folder = folders.shift()!;
-    const entries = fs.existsSync(folder) ? fs.readdirSync(folder, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1)) : [];
+    const entries = fs.readdirSync(folder, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1));
     for (const entry of entries) {
       seen++;
-      if (entry.isDirectory()) folders.push(path.join(folder, entry.name));
-      else if (entry.isFile()) files.push(path.join(folder, entry.name));
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(folder, entry.name);
+      if (entry.isDirectory()) folders.push(full);
+      else if (entry.isFile()) files.push(full);
     }
   }
   const fits = (file: string): boolean => {
-    const { size } = fs.lstatSync(file);
-    return size > 0 && size <= maxBytes;
+    const stat = fs.lstatSync(file);
+    return !stat.isSymbolicLink() && stat.isFile() && stat.size > 0 && stat.size <= maxBytes;
   };
   const video = files.find((file) => file.endsWith(".webm") && fits(file));
   if (video) return { file: video, kind: "video" };
@@ -227,18 +327,22 @@ export async function captureFailureEvidence(opts: CaptureOptions): Promise<Capt
     const evidenceRoot = ensureSelfGitignoredEvidenceDir(reportRoot);
     reconcileStaleRecordings({ store, evidenceRootAbs: evidenceRoot, isProcessAlive: opts.isProcessAlive });
     const maxBytes = opts.limits?.maxVideoBytes ?? MAX_VIDEO_BYTES;
-    const planned = scopedPendingDirPath(reportRoot, runId, clusterFingerprint);
+    // Reservation-specific staging scope so concurrent reconcilers / retries can NEVER collide on a shared pending directory!
+    const plannedId = crypto.randomUUID();
+    const scopeId = `${clusterFingerprint}-${plannedId.slice(0, 8)}`;
+    const planned = scopedPendingDirPath(reportRoot, runId, scopeId);
     const reserved = store.reserveEvidenceRecording({
+      recordingId: plannedId,
       runId, goalId: opts.goalId, groupId: opts.groupId, clusterFingerprint, mode: opts.mode, pendingDir: planned, reserveBytes: maxBytes,
       maxVideosPerRun: opts.limits?.maxVideosPerRun ?? MAX_VIDEOS_PER_RUN, maxTotalBytes: opts.limits?.maxTotalBytes ?? MAX_RUN_EVIDENCE_BYTES,
     });
     if (!reserved.allowed) return refused(reserved.reason);
     recordingId = reserved.recordingId;
-    pendingDir = createScopedPendingDir(reportRoot, runId, clusterFingerprint);
+    pendingDir = createScopedPendingDir(reportRoot, runId, scopeId);
 
-    const { argv, outputDir } = recordingRun(check, opts.cwd, pendingDir);
+    const { argv, confineBase, confineRel } = recordingRun(check, opts.cwd, pendingDir);
     const result = await opts.run(argv, Math.min(opts.timeoutMs ?? CAPTURE_TIMEOUT_MS, CAPTURE_TIMEOUT_MS));
-    const found = findRecording(outputDir, check.runner, maxBytes);
+    const found = findRecording(confineBase, confineRel, check.runner, maxBytes);
     if (!found) return refused(result.ok ? "passed_when_recorded" : "nothing_recorded");
 
     const bytes = fs.readFileSync(found.file);
@@ -248,7 +352,12 @@ export async function captureFailureEvidence(opts: CaptureOptions): Promise<Capt
     fs.writeFileSync(finished, bytes, { flag: "wx", mode: 0o600 });
     const folder = inside(evidenceRoot, path.basename(path.dirname(pendingDir)), "evidence run folder");
     fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(path.join(folder, "PRIVACY.txt"), `${EVIDENCE_PRIVACY_DISCLAIMER}\n`);
+    const privacyPath = inside(evidenceRoot, path.join(path.basename(folder), "PRIVACY.txt"), "evidence privacy notice");
+    const privacyStat = fs.lstatSync(privacyPath, { throwIfNoEntry: false });
+    if (privacyStat?.isSymbolicLink()) throw new Error(`Refusing symlink at ${privacyPath}`);
+    const privacyTmp = path.join(pendingDir, "PRIVACY.txt");
+    fs.writeFileSync(privacyTmp, `${EVIDENCE_PRIVACY_DISCLAIMER}\n`, { flag: "wx", mode: 0o600 });
+    fs.renameSync(privacyTmp, privacyPath);
     const name = `${clusterFingerprint}-${recordingId.slice(0, 8)}${found.kind === "video" ? ".webm" : ".html"}`;
     const artifactPath = inside(evidenceRoot, path.join(path.basename(folder), name), "evidence file");
     const artifact = { recordingId, artifactPath, artifactBytes: bytes.length, sha256 };

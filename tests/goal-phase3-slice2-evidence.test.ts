@@ -7,7 +7,7 @@ import { findFlagProblems, readGoalFlags } from "../src/cli-flags.ts";
 import { type HostCapacitySnapshot, ResourceGovernor } from "../src/factory/resource-governor.ts";
 import type { WorkerBrief, WorkerResult } from "../src/factory/types.ts";
 import { approveGoalPlan, runGoal, type RunGoalOptions } from "../src/goal/coordinator.ts";
-import { isDisposableTarget, recordableCheck } from "../src/goal/evidence-capture.ts";
+import { captureFailureEvidence, findPlanRecordingFlag, isDisposableTarget, recordableCheck } from "../src/goal/evidence-capture.ts";
 import { reconcileStaleRecordings, sha256Of } from "../src/goal/evidence-quota.ts";
 import { findModeATransitiveArtifactWarnings, saveExecutionPlan } from "../src/goal/plan.ts";
 import { formatDraftedPlan } from "../src/goal/plan-report.ts";
@@ -29,7 +29,7 @@ const RUN = "goal-g-1";
 const NOW = "2026-12-01T00:00:00.000Z";
 const SLOW = 120_000;
 const CLUSTER = "a".repeat(16);
-const RUNNER = "tools/playwright";
+const RUNNER = "node_modules/@playwright/test/cli.js";
 /** `src/a.ts` has to return 20. Writes a line for each time it ran, and a "video" when it is told where to. */
 const PLAYWRIGHT = `import fs from "node:fs";
 const args = process.argv.slice(2);
@@ -355,6 +355,22 @@ console.log(JSON.stringify(store.reserveEvidenceRecording({ runId: "${RUN}", goa
     expect(reconcileStaleRecordings({ store, evidenceRootAbs: evidenceRoot(store), isProcessAlive: () => false }).abandoned).toEqual([recordingId]);
     expect(fs.existsSync(mine)).toBe(true);
   }));
+
+  test("concurrent reconcilers claim DB ownership before deleting so a retry's live directory is never wiped", () => withStore((store) => {
+    const root = evidenceRoot(store);
+    const sharedDir = createScopedPendingDir(store.stateDir, RUN, "shared-cluster");
+    fs.writeFileSync(path.join(sharedDir, "live.webm"), "retry-bytes");
+    const staleId = idOf(store, { pid: 999_002, pendingDir: sharedDir });
+    // Simulate reconciler A abandoning staleId AND a retry reusing/holding sharedDir before reconciler B finishes its loop
+    const staleRow = store.listEvidenceRecordings({ status: "recording" })[0]!;
+    expect(store.failEvidenceRecording({ recordingId: staleId, status: "abandoned" })).toBe(true);
+    const retryId = idOf(store, { pid: process.pid, pendingDir: sharedDir });
+    // If reconciler B still held staleRow and called failEvidenceRecording first, it loses ownership and leaves sharedDir untouched!
+    expect(store.failEvidenceRecording({ recordingId: staleRow.recordingId, status: "abandoned" })).toBe(false);
+    expect(reconcileStaleRecordings({ store, evidenceRootAbs: root, isProcessAlive: (pid) => pid === process.pid })).toEqual({ promoted: [], abandoned: [] });
+    expect(fs.readFileSync(path.join(sharedDir, "live.webm"), "utf8")).toBe("retry-bytes");
+    expect(store.listEvidenceRecordings({ status: "recording" })).toMatchObject([{ recordingId: retryId }]);
+  }));
 });
 
 // --- What can be recorded ---------------------------------------------------------------------------------------------
@@ -366,7 +382,11 @@ describe("What can be recorded", () => {
       expect([line, runnerOf(line)]).toEqual([line, "playwright"]);
     }
     for (const line of ["black-box-qa run --ui-url x", "bun skills/standalone/black-box-qa/scripts/qa.js run", "sdd qa run", "bun src/cli.ts qa run --root ."]) expect([line, runnerOf(line)]).toEqual([line, "black-box-qa"]);
-    for (const line of ["bun check.ts playwright test", "bash -c playwright", "playwright codegen", "bun test playwright", "my-playwright test", "node -e playwright test", "constructor playwright test", "black-box-qa detect", "sdd goal run", "qa run"]) {
+    for (const line of [
+      "bun check.ts playwright test", "bash -c playwright", "playwright codegen", "bun test playwright", "my-playwright test", "node -e playwright test",
+      "constructor playwright test", "black-box-qa detect", "sdd goal run", "qa run",
+      "./scripts/playwright test", "scripts/black-box-qa run", "./scripts/sdd qa run", "bun run playwright test", "yarn run playwright test",
+    ]) {
       expect([line, runnerOf(line)]).toEqual([line, null]);
     }
     expect(recordableCheck([])).toBeNull();
@@ -382,10 +402,14 @@ describe("What can be recorded", () => {
     expect(isLocal({})).toBe(false); // Nobody knows
     const others: Array<Partial<VerificationBinding>> = [
       { env_values: { BASE_URL: "https://staging.example.com" } }, { env_values: { A: "http://127.0.0.1:1", B: "https://example.com" } }, { env_values: { BASE_URL: "http://localhost@example.com/" } },
-      { env_values: { BASE_URL: "http://localhost.example.com" } }, { argv: ["qa", "run", "--ui-url", "http://127.0.0.1:1", "--env", "staging"] }, { argv: ["qa", "run", "--ui-url", "http://127.0.0.1:1", "--allow-non-local"] },
+      { env_values: { BASE_URL: "http://localhost.example.com" } }, { argv: ["qa", "run", "--ui-url", "http://127.0.0.1:1", "--env", "staging"] },
+      { argv: ["qa", "run", "--ui-url", "http://127.0.0.1:1", "--allow-non-local"] },
+      { argv: ["qa", "run", "--ui-url", "http://127.0.0.1:1", "--allow-non-local= true"] },
+      { argv: ["qa", "run", "--ui-url", "http://127.0.0.1:1", "--allow-non-local", "yes"] },
     ];
     for (const other of others) expect([other, isLocal(other), isLocal({ ...other, service_harness: harness })]).toEqual([other, false, false]);
     expect(isLocal({ service_harness: harness, allow_env: ["BASE_URL"] }, { BASE_URL: "https://example.com" })).toBe(false);
+    expect(isLocal({ service_harness: harness, allow_env: [" BASE_URL "] }, { BASE_URL: "https://staging.example.com" })).toBe(false);
   });
 });
 
@@ -486,6 +510,56 @@ describe("The second pass that records", () => {
     expect(rows).toMatchObject([{ status: "promoted", mode: "on_escalation" }]);
     expect(fs.readdirSync(path.join(stateDir, "logs")).filter((f) => f.startsWith("service-")).length).toBe(2);
   }, SLOW);
+
+  test("Pass 1 rejects plan-supplied --record-video before executing, even with --record-evidence off", async () => {
+    const { status, proofs } = await verify([binding({ argv: [process.execPath, RUNNER, "test", "--record-video", "--env", "local"] })], { recordEvidence: "off" });
+    expect(status).toBe("FAILED");
+    expect(proofs[0].summary).toContain("cannot self-authorize recording flag");
+    expect(linesOf(pwLog())).toEqual([]);
+  }, SLOW);
+
+  test("rejects plan-supplied recording flags, refuses synthesizing --env=local for black-box-qa, and blocks symlink output roots", async () => {
+    expect(findPlanRecordingFlag(["black-box-qa", "run", "--record-video", "--env", "local"])).toBe("--record-video");
+    expect(findPlanRecordingFlag(["black-box-qa", "run", "--record-trace= true"])).toBe("--record-trace= true");
+    expect(findPlanRecordingFlag(["playwright", "test", "--trace=retain-on-failure"])).toBe("--trace=retain-on-failure");
+    expect(findPlanRecordingFlag(["playwright", "test", "--trace=off", "--record-video=false"])).toBeNull();
+
+    // P0 #3: black-box-qa without explicit --env local|disposable must NOT synthesize --env=local (which could enable --allow-mutations!)
+    await withStore(async (store) => {
+      let ran = false;
+      const res = await captureFailureEvidence({
+        store, runId: RUN, goalId: GOAL, groupId: null, mode: "on_ui_failure",
+        binding: { outcome_id: "OUT-A", verification_kind: "qa_browser", argv: ["black-box-qa", "run", "--ui-url", "http://127.0.0.1:9", "--allow-mutations"] },
+        clusterFingerprint: "deadbeef12345678", cwd: dir,
+        run: async () => {
+          ran = true;
+          return { ok: false, exitCode: 1, stdout: "", stderr: "", durationMs: 1, timedOut: false, missingBinary: false, envKeysUsed: [] };
+        },
+      });
+      expect(ran).toBe(false);
+      expect(res).toMatchObject({ captured: false, reason: expect.stringContaining("--env local") });
+    });
+
+    // P0 #5: replacing recording outputDir with a symlink during execution is rejected
+    await withStore(async (store) => {
+      const outside = path.join(sandbox, "outside-secret");
+      fs.mkdirSync(outside, { recursive: true });
+      fs.writeFileSync(path.join(outside, "leak.webm"), "secret video");
+      const res = await captureFailureEvidence({
+        store, runId: RUN, goalId: GOAL, groupId: null, mode: "on_ui_failure",
+        binding: { outcome_id: "OUT-A", verification_kind: "qa_browser", argv: ["playwright", "test"], env_values: { BASE_URL: "http://127.0.0.1:9" } },
+        clusterFingerprint: "cafebabe12345678", cwd: dir,
+        run: async (argv) => {
+          const outArg = argv.find((a) => a.startsWith("--output="))!;
+          const outDir = outArg.slice("--output=".length);
+          fs.rmSync(outDir, { recursive: true, force: true });
+          fs.symlinkSync(outside, outDir);
+          return { ok: false, exitCode: 1, stdout: "", stderr: "", durationMs: 1, timedOut: false, missingBinary: false, envKeysUsed: [] };
+        },
+      });
+      expect(res).toMatchObject({ captured: false, reason: expect.stringContaining("capture_failed") });
+    });
+  });
 
   test("a recording that breaks is a note in the details, and its room is free again", async () => {
     // Its settings are outside of the checkout

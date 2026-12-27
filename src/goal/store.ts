@@ -2820,7 +2820,7 @@ export class GoalStore {
    * and processes that ask at the same time get at most one recording for each run and cluster, and never more than the
    * limits together. The unique index of the table says the same once more. Call it before the pending folder is made.
    */
-  reserveEvidenceRecording(input: EvidenceReservationInput): EvidenceReservation {
+  reserveEvidenceRecording(input: EvidenceReservationInput & { recordingId?: string }): EvidenceReservation {
     const { runId, goalId, groupId = null, clusterFingerprint, mode, pendingDir, reserveBytes, maxVideosPerRun, maxTotalBytes, pid = process.pid } = input;
     if (![reserveBytes, maxVideosPerRun, maxTotalBytes].every(isCount) || reserveBytes === 0) throw new RunError("settings", "The limits of recordings are whole numbers of 0 or more, and a recording needs some room.");
     const processStartTime = input.processStartTime === undefined ? getProcessStartTime(pid) : input.processStartTime; // `ps` can take seconds, so not in the transaction
@@ -2836,7 +2836,7 @@ export class GoalStore {
       if (taken > 0) return { allowed: false, reason: "already_captured" };
       if (used >= maxVideosPerRun) return { allowed: false, reason: "video_count_quota" };
       if (bytes + reserveBytes > maxTotalBytes) return { allowed: false, reason: "bytes_quota" };
-      const recordingId = crypto.randomUUID();
+      const recordingId = input.recordingId ?? crypto.randomUUID();
       const at = this.now().toISOString();
       this.db
         .query(`
@@ -2857,6 +2857,19 @@ export class GoalStore {
   /** The file is in its place. From now on its real size counts, and it stays the only recording of its cluster. */
   promoteEvidenceRecording(input: { recordingId: string; artifactPath: string; artifactBytes: number; sha256: string }): void {
     this.settleRecording(input.recordingId, "status = 'promoted', artifact_path = ?, artifact_bytes = ?, sha256 = ?, reserved_bytes = 0", [input.artifactPath, input.artifactBytes, input.sha256], input.artifactBytes);
+  }
+
+  /** Reconciler variant: promotes atomically only if still in `recording`, returning false if another reconciler already settled it. */
+  tryPromoteEvidenceRecording(input: { recordingId: string; artifactPath: string; artifactBytes: number; sha256: string }): boolean {
+    if (!isCount(input.artifactBytes) || input.artifactBytes === 0) return false;
+    return this.transaction(() => {
+      const { changes } = this.db
+        .query(
+          "UPDATE evidence_recordings SET status = 'promoted', artifact_path = ?, artifact_bytes = ?, sha256 = ?, reserved_bytes = 0, updated_at = ? WHERE recording_id = ? AND status = 'recording' AND reserved_bytes >= ?",
+        )
+        .run(input.artifactPath, input.artifactBytes, input.sha256, this.now().toISOString(), input.recordingId, input.artifactBytes);
+      return changes > 0;
+    });
   }
 
   private settleRecording(recordingId: string, change: string, values: Array<string | number>, artifactBytes: number): void {
