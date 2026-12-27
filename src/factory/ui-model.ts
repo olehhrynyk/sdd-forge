@@ -11,7 +11,7 @@ import { collectGoalScorecardReadonly, collectWorkspaceGoalsReadonly, type GoalU
 import { isRunOfProject, parseTestRunnerSummary, readRecentToolRunsReadonly, repoRelativeDir, type ToolRunReceipt } from "../run-evidence.ts";
 import { SECRET_PATTERNS } from "../secret-scanner.ts";
 import type { LoadedProject } from "../types.ts";
-import { resolveGlobalStateDir } from "./concurrency.ts";
+import { locateGlobalStateDir } from "./concurrency.ts";
 import { listBoardEntries } from "./context-board.ts";
 import {
   collectWorkspaceQaAndEvidence,
@@ -480,7 +480,7 @@ function readRunHistoryTsv(projectRoot: string, projectId: string): UiRunHistory
 }
 
 function readGlobalSlotLeases(): UiSlotSummary[] {
-  const slotsRoot = path.join(resolveGlobalStateDir(), "slots");
+  const slotsRoot = path.join(locateGlobalStateDir(), "slots");
   if (!fs.existsSync(slotsRoot)) return [];
   const out: UiSlotSummary[] = [];
   try {

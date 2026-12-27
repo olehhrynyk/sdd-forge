@@ -82,7 +82,7 @@ import { guidanceForRepair, observeBeforeRepair, observeFinished, type Oversight
 import { approveModeAGate, GROUP_PR_GATE_ID, type ModeAInputs, provenGroupOutcomes, reopenModeAGroup, runModeAGoal } from "./mode-a.ts";
 import { artifactEdgeKey, computeGroupHash, type EffectiveOutcomes, loadExecutionPlan, nextBatch, topologicalSortGroups } from "./plan.ts";
 import { fingerprintRootCause, recordOutcomeFriction } from "./root-cause.ts";
-import { type StopClock, stopClock } from "./stop-clock.ts";
+import { globalStopFile, GlobalStopReached, globalStopReason, type StopClock, stopClock } from "./stop-clock.ts";
 import { canonicalJson, loadGoalBundle, loadGoalSpecOnly, MAX_PARALLEL_GROUPS, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, resolveGoalDir, sha256Text } from "./spec.ts";
 import {
   type ApprovalQuery,
@@ -121,14 +121,17 @@ import type {
   RecordEvidenceMode,
   VerificationPlan,
 } from "./types.ts";
+import { type GoalUnattendedSpendGuard, resolveUnattendedPolicy, type RunEnd, type RunSource, UnattendedGuard, type UnattendedOptions, type UnattendedPolicy, type UnattendedRefusal } from "./unattended-limits.ts";
 import { verifyCandidateOutcomes } from "./verification.ts";
+import { type GoalWakeupExpectation, staleWakeupReason } from "./wakeup-match.ts";
 
 export const OSS_GATE_ID = "gate_oss_adoption";
 export const OPEN_PR_GATE_ID = GROUP_PR_GATE_ID;
 /** Hands the candidate over on this computer. */
 export const LOCAL_HANDOFF_GATE_ID = "gate_6_promote";
 
-export interface RunGoalOptions {
+/** With one of `unattended`, `maxRuns24h` and `maxCost24hUsd` the limits of goals that nobody watches hold (`unattended-limits.ts`). */
+export interface RunGoalOptions extends UnattendedOptions {
   rootDir: string;
   goalId: string;
   driverId?: FactoryDriverId;
@@ -155,6 +158,8 @@ export interface RunGoalOptions {
   /** `--stop-at HH:MM`, for this run: from then on no group and no repair begins, and the goal is `PAUSED`. So does a file `STOP` in the goal's state folder. */
   stopAt?: string;
   noProofCache?: boolean;
+  /** For a run that an event started: when the goal does not wait for exactly this pull request any more, nothing happens and nothing is counted. */
+  expectedWakeup?: GoalWakeupExpectation;
   /**
    * When true (default), requires explicit SQLite human approval on candidateSha to reach HANDED_OFF. False skips only that
    * local sign-off: a pull request always needs `gate_open_pr`.
@@ -171,7 +176,7 @@ export interface RunGoalOptions {
   onEvent?: (msg: string) => void;
 }
 
-export interface PlanGoalWithArchitectOptions {
+export interface PlanGoalWithArchitectOptions extends UnattendedOptions {
   rootDir: string;
   goalId: string;
   driverId?: FactoryDriverId;
@@ -199,6 +204,10 @@ export interface GoalCoordinatorResult {
   groups?: GoalGroupRecord[];
   abandonedPaidEffects: number;
   quarantinedPatchPath?: string;
+  /** The limits of unattended goals did not let the run begin. `run` says so too, but nothing of that was saved. */
+  unattendedRefusal?: UnattendedRefusal;
+  /** Why the event that started the run is about something that is over. Nothing was done. */
+  staleWakeup?: string;
 }
 
 /**
@@ -638,6 +647,58 @@ function targetWithCandidate(rootDir: string, run: GoalRunRecord, repository: st
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+// --- Goals that nobody watches ----------------------------------------------------------------------------------------
+
+/** A run that counts in the last 24 hours, or that may not begin. */
+interface UnattendedRun {
+  refusal: UnattendedRefusal | null;
+  spendGuard?: GoalUnattendedSpendGuard;
+  /** Has to be called however the run ends. */
+  end: (status: RunEnd) => void;
+}
+
+/** Counts a run before anything of the goal is changed. The caller holds the owner lock, so it is the only one of this goal. */
+function beginUnattended(policy: UnattendedPolicy, run: { store: GoalStore; projectId: string; goalId: string; runId: string | null; source: RunSource; now: () => Date }): UnattendedRun {
+  const { store, projectId, goalId, runId, source, now } = run;
+  const stopped = globalStopReason(); // First, so that a stopped computer does not even get the database
+  if (stopped) return { refusal: { kind: "stop", reason: stopped }, end: () => {} };
+  const guard = new UnattendedGuard(policy, { now: () => now().getTime() });
+  try {
+    const admission = guard.reserveRun({ projectId, goalId, runId, source });
+    if (!admission.ok) {
+      const { kind, reason, nextWindowAt } = admission;
+      guard.close();
+      return { refusal: { kind, reason, nextWindowAt }, end: () => {} };
+    }
+    return {
+      refusal: null,
+      spendGuard: guard.spendGuardFor({ reservationId: admission.reservationId, projectId, goalId, localDbPath: store.dbPath }),
+      end: (status) => {
+        try {
+          admission.finalize(status, store.getRun(goalId)?.runId);
+        } catch {
+          // It is in the window already, and whoever finds this program gone settles the rest
+        } finally {
+          guard.close();
+        }
+      },
+    };
+  } catch (err) {
+    guard.close();
+    throw err;
+  }
+}
+
+/** A run that did not begin, for a goal that never had one. Nothing of it is saved. */
+function unstartedRun(rootDir: string, goalId: string, now: () => Date): GoalRunRecord {
+  const { spec, specSha } = loadGoalSpecOnly(rootDir, goalId);
+  const at = now().toISOString();
+  return {
+    goalId: spec.id, runId: "", specSha, verificationPlanSha: null, planRevision: 1, baseBranch: spec.base_branch ?? "", baseSha: "", candidateSha: null, candidateTreeSha: null, verifiedBaseSha: null,
+    deliveryPhase: "none", initiativeId: `goal-${spec.id}`, worktreeDir: null, branchName: null, status: "PREFLIGHT", repairsUsed: 0, baseRefreshesUsed: 0, spentUsd: 0, limitUsd: null, problemCode: null, problemDetail: null, createdAt: at, updatedAt: at,
+  };
+}
+
 // --- Planning -------------------------------------------------------------------------------------------------------
 
 /**
@@ -650,6 +711,8 @@ export async function planGoalWithArchitect(opts: PlanGoalWithArchitectOptions):
   const project = loadProject(rootDir);
   const store = new GoalStore(rootDir, project.config.project.id, opts.goalId, now);
   const lock = store.acquireOwnerLock();
+  let unattended: UnattendedRun | null = null;
+  let ended: RunEnd = "failed";
   try {
     const base = loadGoalSpecOnly(rootDir, opts.goalId);
     const existing = store.getRun(base.spec.id);
@@ -660,6 +723,12 @@ export async function planGoalWithArchitect(opts: PlanGoalWithArchitectOptions):
       );
     }
     refuseOtherDestination(existing, opts);
+    const policy = resolveUnattendedPolicy(opts, project.config.factory?.budgets);
+    unattended = policy && beginUnattended(policy, { store, projectId: project.config.project.id, goalId: base.spec.id, runId: existing?.runId ?? null, source: "plan", now });
+    if (unattended?.refusal) {
+      const { kind, reason } = unattended.refusal;
+      throw kind === "stop" ? new GlobalStopReached(`${reason} Nothing was planned.`) : new RunError("budget", `${reason} Nothing was planned.`);
+    }
     if (existing) {
       store.reconcileInterruptedPaidEffects(existing.runId);
     }
@@ -690,12 +759,15 @@ export async function planGoalWithArchitect(opts: PlanGoalWithArchitectOptions):
       effort: opts.effort,
       maxCostUsd: opts.maxCostUsd,
       now,
+      unattendedGuard: unattended?.spendGuard,
       onEvent: opts.onEvent,
     });
+    ended = "completed";
     if (!destination) return planned;
     // The base came from this remote, so the pull request has to go there too
     return { ...planned, run: store.upsertRun({ ...planned.run, prProvider: destination.provider, prRemote: destination.remote, prRepo: destination.repository }) };
   } finally {
+    unattended?.end(ended);
     lock.release();
     store.close();
   }
@@ -826,6 +898,8 @@ interface GoalSession {
   /** Trees of which the committed `.sdd/tools.yaml` has no `test_runner`. */
   withoutTestRunner: Set<string>;
   clock: StopClock;
+  /** For a goal that nobody watches: every paid call has to ask it, too. */
+  unattendedGuard?: GoalUnattendedSpendGuard;
 }
 
 function resultOf(
@@ -1019,18 +1093,47 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
   const store = new GoalStore(rootDir, project.config.project.id, opts.goalId, now);
   // Acquire coordinator ownership lock BEFORE loading any YAML or mutating state (Slice 1)
   const lock = store.acquireOwnerLock();
+  let unattended: UnattendedRun | null = null;
+  let ended: RunEnd = "failed";
   try {
-    const clock = stopClock({ stateDir: store.stateDir, goalId: opts.goalId, stopAt: opts.stopAt, now });
-    if (clock.stopTime) opts.onEvent?.(`[GOAL] From ${clock.stopTime.toLocaleString()} on no group and no repair begins (--stop-at ${opts.stopAt}).`);
-    const session: GoalSession = { opts, now, rootDir, project, governor, store, withoutTestRunner: new Set(), clock };
     const existing = store.getRun(opts.goalId);
+    const asItIs = (): GoalCoordinatorResult => (existing ? resultOf(store, existing, provenOutcomes(store, existing)) : resultOf(store, unstartedRun(rootDir, opts.goalId, now), []));
+    if (opts.expectedWakeup) {
+      const staleWakeup = staleWakeupReason(existing, existing ? store.listGroups(existing.runId, existing.planRevision) : [], opts.expectedWakeup);
+      if (staleWakeup) return { ...asItIs(), staleWakeup };
+    }
     refuseOtherDestination(existing, opts);
     // A goal that is being delivered never gets to plan changes, quarantine, budget or an engine
-    if (existing?.deliveryPhase === "delivered") return resultOf(store, existing, provenOutcomes(store, existing));
-    if (existing && isDelivering(existing) && isModeA(existing)) return await continueModeA(session, existing);
-    if (existing && isDelivering(existing)) return await continueDelivery(session, existing);
-    return await buildAndVerify(session, existing);
+    if (existing?.deliveryPhase === "delivered") return asItIs();
+
+    const policy = resolveUnattendedPolicy(opts, project.config.factory?.budgets);
+    unattended = policy && beginUnattended(policy, { store, projectId: project.config.project.id, goalId: opts.goalId, runId: existing?.runId ?? null, source: opts.expectedWakeup ? "wake" : "run", now });
+    if (unattended?.refusal) {
+      const { kind, reason } = unattended.refusal;
+      const refused = asItIs();
+      // Not saved: the status of a run says where it goes on, and this one did not even begin
+      const run: GoalRunRecord = {
+        ...refused.run, ...(isDelivering(refused.run) ? {} : { status: "PAUSED" as const }), problemCode: kind === "stop" ? "run-interrupted" : "budget",
+        problemDetail: `${reason} Nothing was changed. Go on ${kind === "stop" ? "once the file is gone" : "then"} with: sdd goal resume ${opts.goalId}`,
+      };
+      return { ...refused, run, unattendedRefusal: unattended.refusal };
+    }
+    const clock = stopClock({ stateDir: store.stateDir, goalId: opts.goalId, stopAt: opts.stopAt, now, globalStopFile: policy ? globalStopFile() : undefined });
+    if (clock.stopTime) opts.onEvent?.(`[GOAL] From ${clock.stopTime.toLocaleString()} on no group and no repair begins (--stop-at ${opts.stopAt}).`);
+    if (policy) opts.onEvent?.(`[GOAL] Unattended: all such goals together may begin ${policy.maxRuns24h} run(s) and spend $${policy.maxCost24hUsd.toFixed(2)} in 24 hours.`);
+    const session: GoalSession = { opts, now, rootDir, project, governor, store, withoutTestRunner: new Set(), clock, unattendedGuard: unattended?.spendGuard };
+    const goOn = existing && isDelivering(existing) ? (isModeA(existing) ? continueModeA(session, existing) : continueDelivery(session, existing)) : buildAndVerify(session, existing);
+    const result = await goOn.catch((err: unknown) => {
+      const run = store.getRun(opts.goalId);
+      if (!(err instanceof GlobalStopReached) || !run) throw err;
+      // As a pause before a group: whatever was finished is saved, and the phase of the delivery stays
+      const problemDetail = `${err.message} Remove the file and go on with: sdd goal resume ${opts.goalId}`;
+      return resultOf(store, store.upsertRun({ ...run, status: "PAUSED", problemCode: null, problemDetail, spentUsd: store.totalCommittedSpendUsd(run.runId) }), provenOutcomes(store, run));
+    });
+    ended = "completed";
+    return result;
   } finally {
+    unattended?.end(ended);
     lock.release();
     store.close();
   }
@@ -1464,7 +1567,7 @@ function runWithGroupPrs(s: GoalSession, run: GoalRunRecord, abandonedPaidEffect
   const { goalId, runId, planRevision, specSha, verificationPlanSha, executionPlanSha } = run;
   const ossApproval = store.hasCurrentPlanApproval({ goalId, runId, gateId: OSS_GATE_ID, planRevision, specSha, verificationPlanSha, executionPlanSha: executionPlanSha ?? "" });
   return runModeAGoal({
-    opts, rootDir, goalId, store, governor, now, inputs, abandonedPaidEffects, seedInitiative, clock: s.clock,
+    opts, rootDir, goalId, store, governor, now, inputs, abandonedPaidEffects, seedInitiative, clock: s.clock, unattendedGuard: s.unattendedGuard,
     changedFiles: () => modeAInputs(s, run).changed,
     dependencyGuard: dependencyGuardFor(inputs?.plan.oss_proposals ?? [], ossApproval),
     maxParallelGroups: inputs ? parallelGroupsOf(run, inputs.spec) : 1,
@@ -1790,7 +1893,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     bundle.spec.expected_outcomes.map((intent) => [intent.id, { intent, binding: verificationPlan.bindings.find((b) => b.outcome_id === intent.id) }]),
   );
 
-  const oversight: Oversight = { opts, rootDir, store, governor, spec: bundle.spec };
+  const oversight: Oversight = { opts, rootDir, store, governor, spec: bundle.spec, unattendedGuard: s.unattendedGuard };
   const protectedPaths = verificationPlan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path));
 
   /**
@@ -1997,6 +2100,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     maxWallMs: opts.maxWallMs,
     allowSameVendorReview: opts.allowSameVendorReview,
     reviewTieBreaker: opts.reviewTieBreaker,
+    unattendedGuard: s.unattendedGuard,
     onEvent: opts.onEvent,
   });
 

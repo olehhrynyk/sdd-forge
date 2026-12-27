@@ -272,6 +272,8 @@
             "per_worker_timeout_ms": { "type": "integer", "minimum": 1000 },
             "silence_timeout_ms": { "type": "integer", "minimum": 0, "default": 0 },
             "max_cost_usd": { "type": "number", "minimum": 0.001 },
+            "unattended_max_runs_24h": { "type": "integer", "minimum": 1, "maximum": 10000 },
+            "unattended_max_cost_24h_usd": { "type": "number", "minimum": 0, "maximum": 100000 },
             "max_tokens": { "type": "integer", "minimum": 100 },
             "enforce_tier_token_budget": { "type": "boolean", "default": false },
             "warn_at_pct": { "type": "number", "minimum": 1, "maximum": 99, "default": 80 }

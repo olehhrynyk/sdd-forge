@@ -6,9 +6,11 @@ import { HEAVY_LEASE_ENV, type ResourceGovernor, type ResourceLeaseHandle } from
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../factory/types.ts";
 import { captureWorktreeTreeSha } from "../factory/worktree.ts";
 import { type LimitOrigin, SpendLimit, SpendLimitReached } from "../spend/limit.ts";
-import { type MeterContext, meterDriver, type MeteredBrief, type SettledAttempt } from "../spend/meter.ts";
+import { isPaidDriver, type MeterContext, meterDriver, type MeteredBrief, type SettledAttempt } from "../spend/meter.ts";
 import { canonicalJson, sha256Text } from "./spec.ts";
+import { GlobalStopReached } from "./stop-clock.ts";
 import { DEFAULT_GROUP_ID, type EffectIntent, type GoalStore, LANE_CAP_SHARE } from "./store.ts";
+import { describeWindowEnd, type GoalUnattendedSpendGuard, type SpendAdmission } from "./unattended-limits.ts";
 
 export interface GoalMeteredDriverOptions {
   /** The tool itself, without a meter or a limit. */
@@ -44,10 +46,12 @@ export interface GoalMeteredDriverOptions {
   onWaitForBudget?: (signal?: AbortSignal) => Promise<void>;
   /** Called each time a call is over and what it cost is known. */
   onSettled?: () => void;
+  /** For a goal that nobody watches: every paid call also has to fit into what all such goals may spend in 24 hours. */
+  unattendedGuard?: GoalUnattendedSpendGuard;
 }
 
 /** What an engine hands on to the meter when it builds a group next to others. */
-export type GoalLaneOptions = Pick<GoalMeteredDriverOptions, "maxParallel" | "activeLanes" | "signal" | "onWaitForBudget" | "onSettled">;
+export type GoalLaneOptions = Pick<GoalMeteredDriverOptions, "maxParallel" | "activeLanes" | "signal" | "onWaitForBudget" | "onSettled" | "unattendedGuard">;
 
 const BUDGET_POLL_MS = 1_000;
 /**
@@ -55,6 +59,14 @@ const BUDGET_POLL_MS = 1_000;
  * told less than is set aside for it (`LANE_CAP_SHARE`). For other tools only what is set aside keeps the run within its limit.
  */
 const STOPS_AT_CAP = new Set(["claude-cli"]);
+/** The least that can be set aside for a paid call, and that a tool can be told: they count in cents, and 0 is no limit to them. */
+const CENT = 0.01;
+/**
+ * What an unattended call may use when its goal has no limit and its tool would stop at one: far more than such calls cost,
+ * so that it only ends one that got out of hand, but not all that is left, or no other goal could start a call meanwhile.
+ */
+const uncappedShare = (expensiveUsd: number): number => Math.max(5, 4 * expensiveUsd);
+const toCents = (usd: number): number => Math.max(CENT, Math.floor(usd * 100 + 1e-6) / 100);
 
 /** The calls that have money set aside in this program, and who waits for one of them to end. */
 interface CallsOfStore {
@@ -120,16 +132,19 @@ const least = (...limits: Array<number | undefined>): number | undefined => {
 };
 
 /**
- * A driver whose calls all count against the limit of a goal run. From the outside in: a readonly call that was already
+ * A driver whose calls all count against the limit of a goal run, and with `unattendedGuard` also against that of all goals
+ * that nobody watches. From the outside in: a readonly call that was already
  * answered is replayed; the limit lets a call start or throws `SpendLimitReached`; retries, if any; every try first gets
  * its heavy slot and then its money, which writes it to the goal's database, so a crash can neither hide it nor charge for
  * a try that was only waiting; the meter says what it cost. A limit that the caller put into the brief stays in force too.
  */
 export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): WorkerDriver {
-  const { driver, store, runId, planRevision, initiativeId, limitUsd, governor, signal } = options;
+  const { driver, store, runId, planRevision, initiativeId, limitUsd, governor, signal, unattendedGuard } = options;
   const groupId = options.groupId ?? DEFAULT_GROUP_ID;
   const work: MeterContext = { source: "factory", ...options.ledger, initiative: initiativeId };
   const metered = meterDriver(driver, work);
+  /** Only what costs money is counted there. The operator's stop is for every call. */
+  const sharedGuard = isPaidDriver(driver.id) ? unattendedGuard : undefined;
   const calls = callsOf(store);
 
   /**
@@ -162,14 +177,18 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
   const stopWhenAborted = (role: string): void => {
     if (signal?.aborted) throw new RunError("run-interrupted", `The goal was stopped before the next call (${role}). It cost nothing.`);
   };
+  const stopWhenOperatorSays = (role: string): void => {
+    const stopped = unattendedGuard?.stopReason();
+    if (stopped) throw new GlobalStopReached(`${stopped} Stopped before the next call (${role}). What was finished is saved.`);
+  };
 
-  /** Ends when a running call may have given money back, or when the goal is stopped. */
-  const waitForBudget = async (): Promise<void> => {
+  /** Ends when a running call may have given money back, or when the goal is stopped. `ofOthers`: the call can be one of another program, which wakes nobody here. */
+  const waitForBudget = async (ofOthers: boolean): Promise<void> => {
     let wake = () => {};
     const woken = new Promise<void>((resolve) => (wake = resolve));
     signal?.addEventListener("abort", wake, { once: true });
     calls.waiting.add(wake);
-    const poll = options.onWaitForBudget ? undefined : setTimeout(wake, BUDGET_POLL_MS);
+    const poll = options.onWaitForBudget && !ofOthers ? undefined : setTimeout(wake, BUDGET_POLL_MS);
     try {
       await (options.onWaitForBudget ? Promise.race([options.onWaitForBudget(signal), woken]) : woken);
       // An answer that is always ready must not keep the running calls from ending
@@ -184,7 +203,33 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
   interface Admitted {
     lease?: ResourceLeaseHandle;
     maxCostUsd?: number;
+    /** What all unattended goals together have set aside for it. */
+    shared?: Extract<SpendAdmission, { kind: "granted" }>;
   }
+
+  /**
+   * Also sets the money aside in what all unattended goals share, after the goal's own limit let the call through. Null: it
+   * has to wait for calls that run now. Whenever it does not start, nothing stays set aside for it.
+   */
+  const admitShared = (guard: GoalUnattendedSpendGuard, effectId: string, role: string, minUsd: number, wantUsd: number): NonNullable<Admitted["shared"]> | null => {
+    let answer: SpendAdmission;
+    try {
+      answer = guard.reserveSpend({ runId, localEffectId: effectId, minUsd, wantUsd });
+    } catch (err) {
+      store.dropUnstartedEffect(effectId);
+      throw err;
+    }
+    if (answer.kind === "granted") return answer;
+    if (answer.kind === "wait") {
+      store.dropUnstartedEffect(effectId); // Its next try is written down again, with the same id
+      return null;
+    }
+    const refusal = answer.kind === "stop"
+      ? new GlobalStopReached(`${answer.reason} Stopped before the next call (${role}). What was finished is saved.`)
+      : new SpendLimitReached(`All unattended goals together have used $${answer.usedUsd.toFixed(2)} of the $${answer.limitUsd.toFixed(2)} they may spend in 24 hours, and what is left is not enough for the next call (${role}).${describeWindowEnd(answer.nextWindowAt)} Stopped before it. Nothing is lost.`);
+    store.settleEffect(effectId, "failed", 0, { error: refusal.message, neverStarted: true });
+    throw refusal;
+  };
 
   /**
    * The slot first, then the money: a try that waits for its slot holds back no money, and one that waits for money holds
@@ -200,17 +245,20 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
           ? await governor.acquireHeavySlot({ targetDir: brief.cwd, owner: `${initiativeId}:${role}:${brief.taskId ?? stage}`, runId, groupId, maxParallel: options.maxParallel, signal })
           : undefined;
       let granted = false;
+      let ofOthers = false;
       try {
         stopWhenAborted(role);
+        stopWhenOperatorSays(role);
         // Up to the return nothing else runs, so calls side by side see each other's reservation
         const askedUsd = asked.onAttemptStart ? asked.onAttemptStart() : asked.maxCostUsd;
         const maxCostUsd = least(brief.onAttemptStart?.(), askedUsd);
-        const priceUsd = limitUsd === null ? 0 : limit.expensive({ role, stage, driver: driver.id, model: brief.model, effort: brief.effort });
+        const priceUsd = limitUsd === null && !sharedGuard ? 0 : limit.expensive({ role, stage, driver: driver.id, model: brief.model, effort: brief.effort });
         // The limit does not see what other calls have set aside, so what this one leaves for the ones after it is worked out here
         const shareUsd = limitUsd === null || shares === 1 ? undefined : Math.max(Math.floor(((limitUsd - store.totalCommittedSpendUsd(runId)) / shares) * 100) / 100, Math.ceil(priceUsd * 100) / 100);
         const activeLanes = options.activeLanes?.() ?? 1;
         const stopsAtCap = STOPS_AT_CAP.has(driver.id);
-        const askUsd = maxCostUsd === undefined ? 0 : least(maxCostUsd, shareUsd)!;
+        // Without a limit of the goal nothing would be set aside for an unattended call, and a crash would hide what it cost
+        const askUsd = maxCostUsd === undefined ? (sharedGuard ? Math.max(priceUsd, CENT) : 0) : least(maxCostUsd, shareUsd)!;
         const reservation = store.reserveEffect(nextIntent(), {
           limitUsd,
           activeLanes,
@@ -222,13 +270,22 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
           sharesRun: shares > 1, // Or the others would have to wait until the first one is over
         });
         if (reservation.kind === "granted") {
-          granted = true;
-          calls.running++;
-          return { lease, maxCostUsd: maxCostUsd === undefined ? undefined : Math.min(maxCostUsd, reservation.capUsd) };
+          const ownCapUsd = maxCostUsd === undefined ? undefined : Math.min(maxCostUsd, reservation.capUsd);
+          const leastUsd = Math.max(priceUsd, CENT);
+          // As much as the goal has set aside: a tool goes a little over what it is told
+          const wantUsd = ownCapUsd !== undefined ? reservation.usd : stopsAtCap ? uncappedShare(priceUsd) : leastUsd;
+          const shared = sharedGuard && admitShared(sharedGuard, reservation.effectId, role, leastUsd, wantUsd);
+          if (shared !== null) {
+            granted = true;
+            calls.running++;
+            return { lease, shared, maxCostUsd: shared ? toCents(least(ownCapUsd, shared.capUsd)!) : ownCapUsd };
+          }
+          ofOthers = true;
+        } else {
+          // Without anyone who could give money back, waiting would never end
+          const canWait = calls.running > 0 || activeLanes > 1 || options.onWaitForBudget !== undefined;
+          if (reservation.kind === "exceeded" || !canWait) throw stop(role);
         }
-        // Without anyone who could give money back, waiting would never end
-        const canWait = calls.running > 0 || activeLanes > 1 || options.onWaitForBudget !== undefined;
-        if (reservation.kind === "exceeded" || !canWait) throw stop(role);
       } catch (err) {
         if (!granted && err instanceof SpendLimitReached) {
           const { effectId } = store.recordEffectIntent(nextIntent());
@@ -238,7 +295,16 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
       } finally {
         if (!granted) lease?.release();
       }
-      await waitForBudget();
+      await waitForBudget(ofOthers);
+    }
+  };
+
+  /** An error in here must not lose an answer that was paid for. What stays open is charged in full when the run ends. */
+  const settleShared = (shared: NonNullable<Admitted["shared"]>, end: { status: "completed" | "failed"; usd: number } | undefined): void => {
+    try {
+      sharedGuard?.settleSpend(shared.globalEffectId, end?.status ?? "failed", end?.usd ?? shared.capUsd);
+    } catch {
+      // The run settles it (`finalizeRun`), or whoever finds this program dead
     }
   };
 
@@ -261,10 +327,12 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
         effectClass: "paid_llm",
         metadata: { ...options.metadata, driver: driver.id, role: brief.role, model: brief.model },
       });
-      const { lease, maxCostUsd } = await admit(limit, nextIntent, brief, asked);
+      const { lease, maxCostUsd, shared } = await admit(limit, nextIntent, brief, asked);
       effectIds.push(attemptId);
 
       let costUsd: number | undefined;
+      /** Unknown until the call is over in one of the ways below: then it is charged with all that was set aside. */
+      let sharedEnd: { status: "completed" | "failed"; usd: number } | undefined;
       const watched: MeteredBrief = {
         ...brief,
         effectId: brief.effectId ?? attemptId,
@@ -287,6 +355,9 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
       };
       try {
         const result = await metered.dispatch(watched);
+        const knownUsd = costUsd ?? result.usage?.costUsd;
+        // A tool that worked and does not say what it used was not free. One that could not be reached was
+        if (shared) sharedEnd = { status: result.ok ? "completed" : "failed", usd: knownUsd ?? (result.failureKind === "environment" ? 0 : shared.capUsd) };
         store.settleEffect(attemptId, result.ok ? "completed" : "failed", costUsd ?? result.usage?.costUsd ?? 0, {
           durationMs: result.durationMs,
           failureKind: result.failureKind,
@@ -294,6 +365,7 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
         });
         return result;
       } catch (err) {
+        if (shared) sharedEnd ??= { status: "failed", usd: costUsd ?? (notInstalled(err, brief) ? 0 : shared.capUsd) };
         // Free when its program is not installed
         store.settleEffect(attemptId, "failed", costUsd ?? (notInstalled(err, brief) ? 0 : (store.getEffect(attemptId)?.reservedUsd ?? 0)), {
           error: err instanceof Error ? err.message : String(err),
@@ -304,6 +376,8 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
         try {
           lease?.release();
         } finally {
+          // The goal's own database first, so a crash in between is settled with what that says
+          if (shared) settleShared(shared, sharedEnd);
           for (const wake of calls.waiting) wake();
           options.onSettled?.();
         }

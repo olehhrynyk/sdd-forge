@@ -102,6 +102,7 @@ import { describeApprovalEnds, describeGroupDelivery, describeOversight, estimat
 import { buildEscalationDossier, renderEscalationDossier, summarizeEscalation } from "./goal/root-cause.ts";
 import { mineGoalFriction, renderFrictionMining } from "./goal/friction-miner.ts";
 import { buildGoalScorecard, buildShiftDigest, presentFrameworkRoot, queueAblations, renderGoalScorecard, renderShiftDigest } from "./goal/scorecard.ts";
+import { handleGoalWakeEvent, MAX_WAKEUP_BODY_BYTES, readBounded, startGoalWatchServer } from "./goal/event-wakeup.ts";
 import { GoalStore } from "./goal/store.ts";
 import { initGoalScaffold, loadGoalSpecOnly, pinCheckerBlobs, resolveConfinedNoSymlink, saveVerificationPlan } from "./goal/spec.ts";
 import type { StructuredReporterKind } from "./goal/types.ts";
@@ -133,7 +134,7 @@ import {
   setActiveProject,
   whyPersonMerges,
 } from "./loader.ts";
-import { findFlagProblems, readEmptyValue, readGoalFlags, readGoalSwitches, readTieBreakerFlag, SWITCHES } from "./cli-flags.ts";
+import { findFlagProblems, readEmptyValue, readGoalFlags, readGoalSwitches, readTieBreakerFlag, readWebhookSecret, SWITCHES } from "./cli-flags.ts";
 import { finishFix } from "./fix-finish.ts";
 import { listOpenFixes, openNotes, startFix } from "./fix.ts";
 import { configuredRoleDrivers, findModelProblems, lookUpLatest, type ModelRunOptions, parseRoleFlag } from "./models.ts";
@@ -187,7 +188,7 @@ function parseArgs(argv: string[]) {
     } else if (arg.startsWith("--")) {
       const key = arg.slice(2);
       const next = argv[i + 1];
-      if (next && !SWITCHES.has(key) && (!next.startsWith("-") || /^-\d+(?:\.\d+)?$/.test(next))) {
+      if (next && !SWITCHES.has(key) && (next === "-" || !next.startsWith("-") || /^-\d+(?:\.\d+)?$/.test(next))) {
         flags[key] = next;
         i++;
       } else {
@@ -275,10 +276,12 @@ Usage:
   bun src/cli.ts estimate [--model <m>] [--effort <e>] [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--json] [--root <dir>]
   bun src/cli.ts cost [--days <n>] [--no-sessions] [--json] | steps --sizes <small=3,large=1> [--model <m>] | now [--root <dir>]
   bun src/cli.ts goal init --id <id> [--title "<t>"] [--goal "<g>"] [--base <branch>] [--max-cost <usd>]
-  bun src/cli.ts goal plan --id <id> --architect [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--driver <id>] [--max-cost <usd>] [--json]
+  bun src/cli.ts goal plan --id <id> --architect [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--driver <id>] [--max-cost <usd>] [--unattended] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--json]
   bun src/cli.ts goal plan --id <id> --command "<argv>" [--pin <files>] [--test-ids <ids>] [--reporter-kind <kind>] [--reporter-out <file>]
   bun src/cli.ts goal approve --id <id> [--gate <gate_plan|gate_oss_adoption|gate_group_oversize|gate_6_promote|gate_open_pr|outcome:<id>>] [--actor <name>] [--group <id>] [--allow-manifests <files>] [--allow-lockfile-hash <path>=<sha256>,...] [--ack-baseline-pass] [--allow-pin-update] [--expires-in <hours>] [--note "<why>"]
-  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--observer-mode <fast_path|adaptive|every_step>] [--auto-resolve-conflicts] [--review-tie-breaker=<true|false>] [--record-evidence <off|on_ui_failure|on_escalation>] [--stop-at <HH:MM>] [--no-proof-cache] [--json]
+  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--observer-mode <fast_path|adaptive|every_step>] [--auto-resolve-conflicts] [--review-tie-breaker=<true|false>] [--record-evidence <off|on_ui_failure|on_escalation>] [--stop-at <HH:MM>] [--no-proof-cache] [--unattended] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--json]
+  bun src/cli.ts goal wake --event <file|-> [--provider <github|gitlab>] [--secret-env <NAME> (--signature <X-Hub-Signature-256> | --token <X-Gitlab-Token>)] [--event-type <type>] [--delivery-id <id>] [--dry-run] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--driver <id>] [--json]
+  bun src/cli.ts goal watch --secret-env <NAME> [--provider <github|gitlab>] [--host <127.0.0.1|::1>] [--port <n>] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--driver <id>]
   bun src/cli.ts goal reopen <id> [--group <id>] [--provider <github|gitlab>] [--remote <name>]
   bun src/cli.ts goal steer <id> --note "<guidance>" [--group <groupId>] [--actor <name>] [--json]
   bun src/cli.ts goal status --id <id> [--json]
@@ -835,6 +838,65 @@ function currentInitiative(rootDir: string): string | undefined {
   return id && fs.existsSync(path.join(rootDir, `.sdd/initiatives/${id}/context.yaml`)) ? id : undefined;
 }
 
+/** `sdd goal wake` deals with one event, `sdd goal watch` with those that a webhook sends. */
+async function runWakeupCommand(subcommand: "wake" | "watch", rootDir: string, flags: Record<string, string | boolean>): Promise<void> {
+  const chosen = readGoalFlags(flags);
+  const on = readGoalSwitches(flags);
+  const text = (flag: string): string | undefined => (typeof flags[flag] === "string" ? flags[flag].trim() : undefined);
+  const roleDrivers = readGoalRoleDrivers(flags);
+  const shared = {
+    rootDir,
+    provider: chosen.deliveryProvider,
+    maxRuns24h: chosen.maxRuns24h,
+    maxCost24hUsd: chosen.maxCost24hUsd,
+    runOptions: {
+      driverId: text("driver") as FactoryDriverId | undefined,
+      roleDrivers: Object.keys(roleDrivers).length > 0 ? roleDrivers : undefined,
+      preset: text("preset") as FactoryPresetId | undefined,
+      model: typeof flags.model === "string" ? parseRoleFlag("--model", flags.model) : undefined,
+      effort: typeof flags.effort === "string" ? parseRoleFlag("--effort", flags.effort) : undefined,
+    },
+    onEvent: (msg: string) => (on.json ? console.error(msg) : console.log(msg)),
+  };
+  if (subcommand === "watch") {
+    const server = startGoalWatchServer({ ...shared, secret: readWebhookSecret(chosen.secretEnv!), host: chosen.watchHost, port: chosen.watchPort });
+    shared.onEvent(`Waiting for merged and closed pull requests at ${server.url} (this computer only). Ctrl+C ends it.`);
+    await new Promise<void>((resolve, reject) => {
+      let isStopping = false;
+      const shutdown = () => {
+        if (isStopping) process.exit(130); // Asked twice: whatever still runs is settled by the next run
+        isStopping = true;
+        shared.onEvent("Stopping. The goal that runs now goes on to its end; press Ctrl+C again to leave at once.");
+        server.stop().then(resolve, reject);
+      };
+      process.on("SIGINT", shutdown);
+      process.on("SIGTERM", shutdown);
+    });
+    return;
+  }
+
+  const source = text("event")!;
+  const rawBody = await readBounded(source === "-" ? Bun.stdin.stream() : Bun.file(source).stream());
+  if (!rawBody) throw new Error(`The event is larger than ${MAX_WAKEUP_BODY_BYTES} bytes.`);
+  const result = await handleGoalWakeEvent({
+    ...shared,
+    rawBody,
+    eventType: text("event-type"),
+    deliveryId: text("delivery-id"),
+    signature: text("signature"),
+    token: typeof flags.token === "string" ? flags.token : undefined,
+    secret: chosen.secretEnv === undefined ? undefined : readWebhookSecret(chosen.secretEnv),
+    dryRun: on["dry-run"],
+  });
+  if (on.json) console.log(JSON.stringify(result, null, 2));
+  else {
+    for (const goalId of result.unreadableGoals) console.error(`The database of goal '${goalId}' cannot be read, so nobody knows whether it waits for this event.`);
+    if (result.goals.length === 0) console.log(`Nothing to wake: ${result.reason ?? "no goal waits for this event"}`);
+    for (const goal of result.goals) console.log(`Goal '${goal.goalId}'${goal.groupId ? ` (group ${goal.groupId})` : ""} -> ${goal.outcome}${goal.status ? ` [${goal.status}]` : ""}${goal.detail ? `: ${goal.detail}` : ""}`);
+  }
+  if (result.goals.some((goal) => goal.outcome === "released")) process.exit(1); // Whoever sent it has to send it again
+}
+
 function readProjectIdReadonly(rootDir: string): string {
   const cfgPath = resolveConfinedNoSymlink(rootDir, ".sdd/config.yaml", "project config");
   const fd = fs.openSync(cfgPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
@@ -876,8 +938,9 @@ async function main() {
     console.log(runObserve(positionals.slice(1), { cwd: process.cwd(), path: typeof flags.path === "string" ? flags.path : undefined }));
     return;
   }
-  const isReadonlyGoalSubcommand = command === "goal" && (subcommand === "scorecard" || subcommand === "digest" || subcommand === "mine" || subcommand === "dossier");
-  if (!isReadonlyGoalSubcommand) putSddOnPath();
+  // These start no program that needs `sdd`, and commands that only read leave nothing in the global state folder
+  const onlyReads = (command === "goal" && ["scorecard", "digest", "mine", "dossier", "status"].includes(subcommand ?? "")) || (command === "factory" && subcommand === "ui" && !flags.control);
+  if (!onlyReads) putSddOnPath();
   const rawCwd = process.cwd();
   const rootFlag = typeof flags.root === "string" ? flags.root : undefined;
   const resolvedProject = resolveActiveProjectRoot({ rootFlag, cwd: rawCwd });
@@ -892,8 +955,8 @@ async function main() {
 
   if (command === "goal") {
     const goalId = typeof flags.id === "string" ? flags.id.trim() : positionals[2]?.trim() ?? "";
-    if (!subcommand || !["init", "plan", "run", "resume", "status", "dossier", "approve", "reopen", "steer", "scorecard", "digest", "mine"].includes(subcommand)) {
-      console.error("Usage: sdd goal <init|plan|run|resume|status|dossier|approve|reopen|steer> --id <goal-id> [options]\n       sdd goal <scorecard|digest|mine> [--days <n>] [--json]");
+    if (!subcommand || !["init", "plan", "run", "resume", "status", "dossier", "approve", "reopen", "steer", "scorecard", "digest", "mine", "wake", "watch"].includes(subcommand)) {
+      console.error("Usage: sdd goal <init|plan|run|resume|status|dossier|approve|reopen|steer> --id <goal-id> [options]\n       sdd goal <scorecard|digest|mine> [--days <n>] [--json]\n       sdd goal wake --event <file|-> | sdd goal watch --secret-env <NAME>");
       process.exit(1);
     }
     // About all goals of the project. A switch that the command does not have is an error: it would look as if it had done something
@@ -926,6 +989,10 @@ async function main() {
         console.log(renderGoalScorecard(scorecard));
         if (queue) console.log(`\nInbox: ${queue.queued.length} new, ${queue.alreadyThere} there already. The default models of today are recorded.`);
       }
+      return;
+    }
+    if (subcommand === "wake" || subcommand === "watch") {
+      await runWakeupCommand(subcommand, rootDir, flags);
       return;
     }
     if (!goalId) {
@@ -972,6 +1039,9 @@ async function main() {
           driverId,
           ...models,
           maxCostUsd: chosen.maxCostUsd,
+          unattended: on.unattended,
+          maxRuns24h: chosen.maxRuns24h,
+          maxCost24hUsd: chosen.maxCost24hUsd,
           deliveryMode: chosen.deliveryMode,
           deliveryProvider: chosen.deliveryProvider,
           remote,
@@ -1183,6 +1253,7 @@ async function main() {
       remote,
       allowSameVendorReview: on["allow-same-vendor-review"],
       noProofCache: on["no-proof-cache"],
+      unattended: on.unattended,
       // Left out it says nothing, so goal.yaml decides
       autoResolveConflicts: flags["auto-resolve-conflicts"] === undefined ? undefined : on["auto-resolve-conflicts"],
       reviewTieBreaker: readTieBreakerFlag(flags),
@@ -1197,7 +1268,7 @@ async function main() {
     }
     // A goal with a PR for each group has no status for "waits for an approval": there is no problem then
     const waitsForApproval = res.run.deliveryMode === "mode_a_prs" && res.run.status === "WAITING_FOR_HUMAN" && !res.run.problemCode;
-    if (!waitsForApproval && !["VERIFIED", "HANDED_OFF", "PR_OPEN", "DELIVERED"].includes(res.run.status)) process.exit(1);
+    if (res.unattendedRefusal || (!waitsForApproval && !["VERIFIED", "HANDED_OFF", "PR_OPEN", "DELIVERED"].includes(res.run.status))) process.exit(1);
     return;
   }
 

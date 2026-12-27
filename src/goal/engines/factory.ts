@@ -140,8 +140,8 @@ export function briefingFor(opts: FactoryEngineRunOptions, project: LoadedProjec
   };
 }
 
-export const laneOptionsOf = ({ maxParallel, activeLanes, signal, onWaitForBudget, onSettled }: GoalLaneOptions): GoalLaneOptions =>
-  ({ maxParallel, activeLanes, signal, onWaitForBudget, onSettled });
+export const laneOptionsOf = ({ maxParallel, activeLanes, signal, onWaitForBudget, onSettled, unattendedGuard }: GoalLaneOptions): GoalLaneOptions =>
+  ({ maxParallel, activeLanes, signal, onWaitForBudget, onSettled, unattendedGuard });
 
 /** The tool that the caller brought along for a role. Whoever settles a dispute works with one that another role has. */
 export function injectedFor(instances: Record<string, WorkerDriver>, role: string, id: FactoryDriverId): WorkerDriver | undefined {

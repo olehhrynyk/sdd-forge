@@ -102,6 +102,58 @@ export function resolveGlobalStateDir(): string {
   return dir;
 }
 
+/** `/tmp`, `/var` and `/etc` of macOS, which the system itself makes as links to `/private`. */
+const isSystemAlias = (dir: string): boolean => {
+  if (process.platform !== "darwin" || path.dirname(dir) !== "/") return false;
+  const name = dir.slice(1);
+  return (name === "tmp" || name === "var" || name === "etc") && fs.readlinkSync(dir) === `private/${name}`;
+};
+
+/**
+ * The global state directory, for what decides about money or is trusted without a question. Refuses it when it, or a folder
+ * above it, is a symlink: whoever made that could choose what is read there. `what` names the thing in the error.
+ */
+export function assertSafeGlobalStateDir(what: string): string {
+  const dir = locateGlobalStateDir();
+  const ancestors: string[] = [];
+  for (let cur = dir; ; cur = path.dirname(cur)) {
+    ancestors.push(cur);
+    if (path.dirname(cur) === cur) break;
+  }
+  for (const ancestor of ancestors.reverse()) {
+    const st = fs.lstatSync(ancestor, { throwIfNoEntry: false });
+    if (!st) break;
+    if (st.isSymbolicLink()) {
+      if (isSystemAlias(ancestor)) continue;
+      throw new RunError("check-failed", `Refused symlinked ancestor '${ancestor}' for ${what}.`);
+    }
+    if (!st.isDirectory()) throw new RunError("check-failed", `Expected directory at '${ancestor}' for ${what}.`);
+  }
+  return dir;
+}
+
+/** A file in that directory, which has to be an ordinary one when it is there. Makes nothing. */
+export function assertSafeGlobalStateFile(name: string, what: string): string {
+  const file = path.join(assertSafeGlobalStateDir(what), name);
+  const target = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (target?.isSymbolicLink()) throw new RunError("check-failed", `Refused symlinked ${what} '${file}'.`);
+  if (target && !target.isFile()) throw new RunError("check-failed", `Expected regular file for ${what} '${file}'.`);
+  return file;
+}
+
+/** What such a file says, without following a link that somebody puts there meanwhile. Null: there is none. */
+export function readSafeGlobalStateFile(name: string, what: string): string | null {
+  const file = assertSafeGlobalStateFile(name, what);
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return null;
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new RunError("check-failed", `Expected regular file for ${what} '${file}'.`);
+    return fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Where worktrees live that may have to outlast a night, because they wait for a person or hold paid work.
  * Not the system's temporary folder: macOS and Linux delete old files there.

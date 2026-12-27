@@ -2,6 +2,8 @@ import { readLockfileHashes } from "./factory/lockfiles.ts";
 import { isApprovalTtl, MAX_APPROVAL_TTL_HOURS, MAX_PARALLEL_GROUPS, VALID_OBSERVER_MODES } from "./goal/spec.ts";
 import { isStopAt } from "./goal/stop-clock.ts";
 import { type GoalDeliveryMode, type ObserverMode, RECORD_EVIDENCE_MODES, type RecordEvidenceMode } from "./goal/types.ts";
+import { isUnattendedMaxCost, isUnattendedMaxRuns, MAX_UNATTENDED_COST_24H_USD, MAX_UNATTENDED_RUNS_24H } from "./goal/unattended-limits.ts";
+import { WATCH_HOSTS, type WatchHost } from "./goal/wakeup-match.ts";
 
 /**
  * Rejects flags the CLI does not read, so a typo never silently falls back to a default.
@@ -18,7 +20,7 @@ interface CommandFlags {
  * Switches of `sdd goal`. Some lift a protection, so their value is read exactly: `--allow-pin-update=false` is off, and
  * anything but true or false is an error instead of on.
  */
-const GOAL_SWITCHES = ["json", "allow-same-vendor-review", "no-proof-cache", "architect", "ack-baseline-pass", "allow-pin-update", "auto-resolve-conflicts", "queue-ablations", "ablate-all", "write-inbox"] as const;
+const GOAL_SWITCHES = ["json", "allow-same-vendor-review", "no-proof-cache", "architect", "ack-baseline-pass", "allow-pin-update", "auto-resolve-conflicts", "queue-ablations", "ablate-all", "write-inbox", "unattended", "dry-run"] as const;
 export type GoalSwitch = (typeof GOAL_SWITCHES)[number];
 /** On when it is left out, so its value is read exactly in every command that has it. */
 const TIE_BREAKER = "review-tie-breaker";
@@ -66,7 +68,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
       "verifier-driver", "model", "effort", "preset", "max-cost", "max-cost-usd", "max-base-refreshes", "max-parallel",
       "gate", "actor", "note", "command", "pin", "reporter-kind", "reporter-out", "test-ids",
       "delivery", "provider", "remote", "group", "allow-manifests", "allow-lockfile-hash", "observer-mode", "record-evidence", "stop-at",
-      "days", "expires-in",
+      "days", "expires-in", "max-runs-24h", "max-cost-24h", "event", "secret-env", "signature", "token", "delivery-id", "event-type", "host", "port",
     ],
     toggle: [...GOAL_SWITCHES, TIE_BREAKER],
   },
@@ -81,18 +83,18 @@ export const ALL_FLAGS = new Set<string>([
   "ablate", "ablate-all", "ack-baseline-pass", "actor", "all", "all-pending", "all-skills", "allow-actions", "allow-guardrail-edit",
   "allow-lockfile-hash", "allow-manifests", "allow-pin-update", "allow-same-vendor-review", "allow-unknown",
   "answerer-driver", "answers-json", "apply", "approve", "architect", "auto-approve", "auto-resolve-conflicts", "autonomous", "base", "cache-dir",
-  "catalog", "check", "command", "context-graph", "continue", "contract", "control", "critique", "dag", "dag-out", "days", "db", "delivery", "domain", "done",
-  "driver", "dry-run", "effort", "emit-constraints", "emit-plan", "engine", "expires-in", "export", "factory", "factory-runner", "file",
-  "fixtures", "force", "from", "gate", "goal", "group", "hook", "id", "if-changed", "implementer-driver", "incidents",
+  "catalog", "check", "command", "context-graph", "continue", "contract", "control", "critique", "dag", "dag-out", "days", "db", "delivery", "delivery-id", "domain", "done",
+  "driver", "dry-run", "effort", "emit-constraints", "emit-plan", "engine", "event", "event-type", "expires-in", "export", "factory", "factory-runner", "file",
+  "fixtures", "force", "from", "gate", "goal", "group", "hook", "host", "id", "if-changed", "implementer-driver", "incidents",
   "init-template", "initiative", "initiatives", "install-hook", "json", "judge-driver", "live", "max-base-refreshes", "max-concurrent",
-  "max-cost", "max-cost-usd", "max-parallel", "max-proposals", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
+  "max-cost", "max-cost-24h", "max-cost-usd", "max-parallel", "max-proposals", "max-runs-24h", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
   "name", "no-audit", "no-cache", "no-proof-cache", "no-run", "no-sessions", "note", "observer-mode", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pin", "pinned",
   "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "queue-ablations", "quiet", "reason", "record-evidence", "refresh",
   "remote", "replace-existing", "reporter-kind", "reporter-out", "requirements", "review-phases", TIE_BREAKER, "reviewer-driver", "root", "rung", "runtimes", "sandbox",
-  "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "self-improve", "silence-timeout", "sizes",
+  "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "secret-env", "self-improve", "signature", "silence-timeout", "sizes",
   "skeptic-driver", "skill-scout", "skip-disk", "skip-gatekeepers", "source", "sources", "spec-engine",
   "spec-engines", "stage", "staged", "status", "stdin", "stop-at", "strict", "tags", "target", "task", "test-ids", "text", "timeout",
-  "title", "ts", "type", "undo-tier", "update-baseline", "upgrade", "url", "use", "vcs", "vcs-transport",
+  "title", "token", "ts", "type", "unattended", "undo-tier", "update-baseline", "upgrade", "url", "use", "vcs", "vcs-transport",
   "verifier-driver", "web", "write-inbox", "yes",
 ]);
 
@@ -145,6 +147,14 @@ export interface GoalFlagValues {
   expiresInHours?: number;
   /** SHA-256 by the path of the lockfile. */
   allowLockfileHashes?: Record<string, string>;
+  /** What all unattended goals together may do in 24 hours. Can only lower what the computer and the project allow. */
+  maxRuns24h?: number;
+  maxCost24hUsd?: number;
+  /** The variable that has the secret of the webhook, never the secret itself. */
+  secretEnv?: string;
+  /** Where `watch` listens. */
+  watchHost?: WatchHost;
+  watchPort?: number;
 }
 
 /** `<path>=<sha256>`, separated by commas. */
@@ -176,6 +186,9 @@ function parseGoalFlags(flags: Record<string, string | boolean>): { values: Goal
   } catch (err) {
     problems.push(`Invalid --allow-lockfile-hash '${hashes}'. ${err instanceof Error ? err.message : String(err)}`);
   }
+  const secretEnv = flags["secret-env"];
+  // Without what was given: it may be the secret itself
+  if (typeof secretEnv === "string" && !ENV_NAME_RE.test(secretEnv)) problems.push("Invalid --secret-env. Expected: the name of the environment variable that has the secret of the webhook, for example SDD_WEBHOOK_SECRET.");
   const maxCost = read("max-cost", "a number of US dollars, for example 5.0", usd);
   const maxCostUsd = read("max-cost-usd", "a number of US dollars, for example 5.0", usd);
   return {
@@ -192,9 +205,62 @@ function parseGoalFlags(flags: Record<string, string | boolean>): { values: Goal
       days: read("days", `a whole number from 1 to ${MAX_DAYS}`, (raw) => (/^[1-9]\d{0,3}$/.test(raw) && Number(raw) <= MAX_DAYS ? Number(raw) : undefined)),
       expiresInHours: read("expires-in", `a whole number of hours from 1 to ${MAX_APPROVAL_TTL_HOURS}, for example 24`, (raw) => (/^\d+$/.test(raw) && isApprovalTtl(Number(raw)) ? Number(raw) : undefined)),
       allowLockfileHashes,
+      maxRuns24h: read("max-runs-24h", `a whole number from 1 to ${MAX_UNATTENDED_RUNS_24H}`, (raw) => (/^\d+$/.test(raw) && isUnattendedMaxRuns(Number(raw)) ? Number(raw) : undefined)),
+      maxCost24hUsd: read("max-cost-24h", `a number of US dollars from 0 to ${MAX_UNATTENDED_COST_24H_USD}, for example 25`, (raw) => {
+        const amount = usd(raw);
+        return isUnattendedMaxCost(amount) ? amount : undefined;
+      }),
+      secretEnv: typeof secretEnv === "string" ? secretEnv : undefined,
+      watchHost: read("host", `${WATCH_HOSTS.join(" or ")}, because it listens on this computer only`, (raw) => WATCH_HOSTS.find((host) => host === raw)),
+      watchPort: read("port", "a whole number from 0 to 65535", (raw) => (/^\d{1,5}$/.test(raw) && Number(raw) <= 65_535 ? Number(raw) : undefined)),
     },
     problems,
   };
+}
+
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** The secret of the webhook. An empty one would let everybody in, so it is as wrong as none. */
+export function readWebhookSecret(name: string, env: Record<string, string | undefined> = process.env): string {
+  const secret = env[name];
+  if (!secret?.trim()) throw new Error(`The environment variable '${name}' of --secret-env is ${secret === undefined ? "not set" : "empty"}. It has to have the secret of the webhook.`);
+  return secret;
+}
+
+const RUNS_AGENTS = ["driver", "implementer-driver", "reviewer-driver", "verifier-driver", "model", "effort", "preset"];
+const LIMITS_24H = ["unattended", "max-runs-24h", "max-cost-24h"];
+const EVENT_COMMANDS: Record<string, string[]> = {
+  wake: [...RUNS_AGENTS, ...LIMITS_24H, "root", "json", "provider", "event", "event-type", "delivery-id", "signature", "token", "secret-env", "dry-run"],
+  watch: [...RUNS_AGENTS, ...LIMITS_24H, "root", "json", "provider", "secret-env", "host", "port"],
+};
+/** Flags that only some commands of `sdd goal` have. In any other they would look as if they had done something. */
+const ONLY_FOR: Record<string, string[]> = {
+  ...Object.fromEntries(LIMITS_24H.map((flag) => [flag, ["plan", "run", "resume", "wake", "watch"]])),
+  ...Object.fromEntries(["event", "event-type", "delivery-id", "signature", "token", "dry-run"].map((flag) => [flag, ["wake"]])),
+  "secret-env": ["wake", "watch"],
+  host: ["watch"],
+  port: ["watch"],
+};
+
+/** What does not go together in one command of `sdd goal`. */
+function combinationProblems(subcommand: string, flags: Record<string, string | boolean>, positionals: string[]): string[] {
+  const has = (flag: string) => Object.hasOwn(flags, flag);
+  const problems = Object.entries(ONLY_FOR)
+    .filter(([flag, commands]) => has(flag) && !commands.includes(subcommand))
+    .map(([flag, commands]) => `--${flag} is not for 'sdd goal ${subcommand}', only for: ${commands.map((name) => `sdd goal ${name}`).join(", ")}.`);
+  if (subcommand === "plan" && !has("architect") && LIMITS_24H.some(has)) problems.push("The limits of unattended goals are for 'sdd goal plan --architect': without it no agent runs.");
+  const allowed = Object.hasOwn(EVENT_COMMANDS, subcommand) ? EVENT_COMMANDS[subcommand] : null;
+  if (!allowed) return problems;
+  problems.push(...Object.keys(flags).filter((flag) => !allowed.includes(flag) && !GLOBAL_FLAGS.includes(flag) && !Object.hasOwn(ONLY_FOR, flag)).map((flag) => `--${flag} is not for 'sdd goal ${subcommand}'.`));
+  if (positionals.length > 2) problems.push(`'sdd goal ${subcommand}' finds the goals that wait for the pull request itself, so it takes no goal id ('${positionals[2]}').`);
+  if (flags.unattended === "false") problems.push(`'sdd goal ${subcommand}' is always unattended.`);
+  if (subcommand === "watch") return has("secret-env") ? problems : [...problems, "'sdd goal watch' needs --secret-env <NAME>, the environment variable with the secret of the webhook."];
+  if (!has("event")) problems.push("'sdd goal wake' needs --event <file>, or --event - to read the event from the standard input.");
+  if (has("signature") && has("token")) problems.push("--signature is of GitHub and --token of GitLab, so an event has only one of them.");
+  if ((has("signature") && flags.provider === "gitlab") || (has("token") && flags.provider === "github")) problems.push("--signature is of GitHub and --token of GitLab, which is not the --provider.");
+  if ((has("signature") || has("token")) && !has("secret-env")) problems.push("--signature and --token are compared with a secret, so they need --secret-env <NAME>. Without it nothing would be checked.");
+  if (has("secret-env") && !has("signature") && !has("token")) problems.push("--secret-env needs what came with the event: --signature <X-Hub-Signature-256> of GitHub, or --token <X-Gitlab-Token> of GitLab.");
+  return problems;
 }
 
 function parseGoalSwitches(flags: Record<string, string | boolean>): { values: Record<GoalSwitch, boolean>; problems: string[] } {
@@ -263,5 +329,7 @@ export function findFlagProblems(
   if (command !== "goal") return problems;
   // `--allow-pin-update "$EMPTY"` leaves the switch without the value that was meant for it
   if (positionals.includes("")) problems.push("An argument of 'goal' is empty.");
+  const [, subcommand] = positionals;
+  if (subcommand && !GLOBAL_FLAGS.some((flag) => flags[flag])) problems.push(...combinationProblems(subcommand, flags, positionals));
   return [...problems, ...parseGoalFlags(flags).problems, ...parseGoalSwitches(flags).problems];
 }

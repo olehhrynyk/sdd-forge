@@ -26,6 +26,7 @@ import { checkCandidateAlreadyMerged } from "./delivery.ts";
 import { installWorktreeLocalExcludes } from "./engines/direct-fix.ts";
 import { isDependencyFile } from "./plan.ts";
 import { resolveConfinedNoSymlink } from "./spec.ts";
+import { GlobalStopReached } from "./stop-clock.ts";
 import type { GoalGroupRecord, GoalStatus } from "./types.ts";
 
 export { editedBytes, ignoredInTheWay, leftoversAfterMerge } from "../factory/leftovers.ts";
@@ -419,7 +420,7 @@ export interface LaneHalt {
 }
 
 /** The first of these that any lane ended with is what the goal ends with, whichever lane was faster. */
-const HALT_ORDER: GoalStatus[] = ["UNKNOWN_EFFECT", "ENVIRONMENT_FAILURE", "BUDGET_EXCEEDED", "PAUSED_VENDOR_LIMIT", "WAITING_FOR_HUMAN", "FAILED"];
+const HALT_ORDER: GoalStatus[] = ["UNKNOWN_EFFECT", "ENVIRONMENT_FAILURE", "BUDGET_EXCEEDED", "PAUSED_VENDOR_LIMIT", "WAITING_FOR_HUMAN", "PAUSED", "FAILED"];
 
 const STATUS_OF_PROBLEM: Partial<Record<ProblemCode, GoalStatus>> = {
   "unknown-effect": "UNKNOWN_EFFECT",
@@ -433,6 +434,7 @@ const STATUS_OF_PROBLEM: Partial<Record<ProblemCode, GoalStatus>> = {
 export function haltOfError(groupId: string, err: unknown): LaneHalt {
   const reason = err instanceof Error ? err.message : String(err);
   if (err instanceof SpendLimitReached) return { groupId, status: "BUDGET_EXCEEDED", problemCode: "budget", reason };
+  if (err instanceof GlobalStopReached) return { groupId, status: "PAUSED", problemCode: err.problem, reason };
   if (!(err instanceof RunError)) return { groupId, status: "FAILED", problemCode: "sdd-crashed", reason };
   return { groupId, status: STATUS_OF_PROBLEM[err.problem] ?? "WAITING_FOR_HUMAN", problemCode: err.problem, reason };
 }

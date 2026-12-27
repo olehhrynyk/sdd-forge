@@ -17,6 +17,7 @@ import { createGoalMeteredDriver } from "./metered-driver.ts";
 import { evaluateGroupTrajectory } from "./observer.ts";
 import type { GoalStore } from "./store.ts";
 import type { GoalGroupSpec, GoalRunRecord, GoalSpec, GoalSteeringNoteRecord, ObserverDecision, ObserverMode, OutcomeProofRecord } from "./types.ts";
+import type { GoalUnattendedSpendGuard } from "./unattended-limits.ts";
 
 /**
  * What a goal without a pull request for each group (`coordinator.ts`) and one with them (`mode-a.ts`) share: the notes of a
@@ -29,6 +30,8 @@ export interface Oversight {
   store: GoalStore;
   governor: ResourceGovernor;
   spec: GoalSpec;
+  /** For a goal that nobody watches. */
+  unattendedGuard?: GoalUnattendedSpendGuard;
 }
 
 const runOf = ({ store, spec }: Oversight): GoalRunRecord => store.getRun(spec.id)!;
@@ -60,7 +63,7 @@ function agentFor(o: Oversight, role: string, work: { groupId: string; initiativ
         }
       },
     },
-    store, runId, planRevision, limitUsd, governor, ...work, ledger: { rootDir, project: project.config.project.id },
+    store, runId, planRevision, limitUsd, governor, unattendedGuard: o.unattendedGuard, ...work, ledger: { rootDir, project: project.config.project.id },
   });
   return { driver, model: { model, modelChosen: chosen, effort } };
 }

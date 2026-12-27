@@ -1719,6 +1719,11 @@ export class GoalStore {
     return { ...existing, status, settledUsd, metadata: mergedMeta, updatedAt: ts };
   }
 
+  /** Takes back what was set aside for a call that did not start, because it has to wait for something else. Leaves every other effect alone. */
+  dropUnstartedEffect(effectId: string): void {
+    this.db.query("DELETE FROM effects WHERE effect_id = ? AND status = 'pending' AND pid IS NULL").run(effectId);
+  }
+
   getEffect(effectId: string): EffectRecord | null {
     const row = this.db
       .query("SELECT * FROM effects WHERE effect_id = ?")

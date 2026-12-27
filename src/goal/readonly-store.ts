@@ -240,6 +240,21 @@ export function readGoalStoreSnapshot(rootDir: string, projectId: string, goalId
   }
 }
 
+/** What a call was charged, by the goal's own database at `dbPath`. Null: that does not say. Makes no file next to it either. */
+export function readSettledEffectUsd(dbPath: string, effectId: string): number | null {
+  let cleanup: (() => void) | undefined;
+  try {
+    const opened = openSnapshotDatabase(dbPath);
+    cleanup = opened.cleanup;
+    const row = opened.db.query("SELECT settled_usd FROM effects WHERE effect_id = ?").get(effectId) as { settled_usd: number } | null;
+    return row && Number.isFinite(row.settled_usd) ? row.settled_usd : null;
+  } catch {
+    return null; // It is gone, or cannot be read
+  } finally {
+    cleanup?.();
+  }
+}
+
 /** The goals that have a `.sdd/goals/<id>/goal.yaml`, sorted. What is behind a symlink is left out: it can lead out of the project. */
 export function discoverGoalIdsReadonly(rootDir: string): string[] {
   let entries: fs.Dirent[];

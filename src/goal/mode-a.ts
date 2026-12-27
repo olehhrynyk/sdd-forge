@@ -51,6 +51,7 @@ import type {
   OutcomeProofRecord,
   VerificationPlan,
 } from "./types.ts";
+import type { GoalUnattendedSpendGuard } from "./unattended-limits.ts";
 import { verifyCandidateOutcomes } from "./verification.ts";
 
 /**
@@ -101,6 +102,8 @@ export interface ModeAHost {
   dependencyGuard?: DirectFixEngineOptions["dependencyGuard"];
   maxParallelGroups: number;
   abandonedPaidEffects: number;
+  /** For a goal that nobody watches. */
+  unattendedGuard?: GoalUnattendedSpendGuard;
   /** Whether the operator wants that nothing new begins. */
   clock: StopClock;
   settleCombination: (run: GoalRunRecord, commitSha: string) => Promise<{ run: GoalRunRecord; halt?: Halt }>;
@@ -272,8 +275,8 @@ class ModeA {
     return this.store.getGroup(runId, planRevision, id) ?? undefined;
   }
   private get oversight(): Oversight {
-    const { opts, rootDir, store, governor } = this.host;
-    return { opts, rootDir, store, governor, spec: this.inputs!.spec };
+    const { opts, rootDir, store, governor, unattendedGuard } = this.host;
+    return { opts, rootDir, store, governor, unattendedGuard, spec: this.inputs!.spec };
   }
   private protectedPaths(): string[] {
     return this.inputs!.verificationPlan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path));
@@ -589,7 +592,7 @@ class ModeA {
       res = group.engine === "code-node"
         ? await runManagedCodeNodeGroup(shared)
         : await runManagedPocGroup({
-            ...shared, spec: this.inputs!.spec, initiativeId, groupOutcomes: this.outcomesOf(group), cumulativeLimitUsd: run.limitUsd ?? undefined,
+            ...shared, unattendedGuard: this.host.unattendedGuard, spec: this.inputs!.spec, initiativeId, groupOutcomes: this.outcomesOf(group), cumulativeLimitUsd: run.limitUsd ?? undefined,
             driverId: opts.driverId, roleDrivers: opts.roleDrivers, roleDriverInstances: opts.roleDriverInstances, mockHandler: opts.mockHandler, preset: opts.preset, model: opts.model, effort: opts.effort, maxWallMs: opts.maxWallMs,
             upstreamArtifacts: upstreamArtifactsOf(store, run, group, this.groups), attachedSpecialistLenses: specialistLensesFor(store, run, [group.id]),
             steeringNotes: takeSteeringNotes(store, runId, [{ id: group.id, groupIds: [group.id] }]).get(group.id),
@@ -1573,7 +1576,7 @@ class ModeA {
     const planned = this.spec(owner); // The definition of a repair does not name lenses and what it builds on
     const saved = () => buildFields(store.getGroup(runId, planRevision, groupId)!);
     const common = {
-      ...lane, upstreamArtifacts: this.upstreamFor(job), groupFileHints: planned.file_hints,
+      ...lane, unattendedGuard: this.host.unattendedGuard, upstreamArtifacts: this.upstreamFor(job), groupFileHints: planned.file_hints,
       attachedSpecialistLenses: [...new Set([...(planned.specialist_lenses ?? []), ...(lane.attachedSpecialistLenses ?? [])])],
       ...this.findingsFor(job), workDir, expectedBranch: branchName, goalRunId: runId, spec: goal, plan: verificationPlan, planRevision, store, governor, initiativeId, dependencyGuard,
       groupOutcomes: this.outcomesOf(spec), approvedOutputPaths: spec.output_paths, cumulativeLimitUsd: this.run.limitUsd ?? undefined,
@@ -1744,6 +1747,7 @@ class ModeA {
     if (this.paused) return { status: "PAUSED", problemCode: null, problemDetail: [this.paused, problemDetail].filter(Boolean).join(" ") };
     const notes = [...this.notes].map(([groupId, note]) => ({ groupId, ...note }));
     const worst = decisiveHalt(notes.filter((n) => n.kind === "blocked").map((n) => ({ groupId: n.groupId, status: n.status, problemCode: n.problemCode ?? "other", reason: n.text })));
+    if (worst?.status === "PAUSED") return { status: worst.status, problemCode: null, problemDetail: [worst.reason, problemDetail].join(" ") };
     if (worst) return { status: worst.status, problemCode: worst.problemCode, problemDetail };
     const isWaiting = notes.some((n) => n.kind === "approval") || !notes.some((n) => n.kind === "open");
     return { status: isWaiting ? "WAITING_FOR_HUMAN" : "PR_OPEN", problemCode: null, problemDetail };

@@ -414,6 +414,10 @@ export interface SddConfig {
       silence_timeout_ms?: number;
       /** The most an initiative may cost, all its runs together. Without it, what the first estimate suggests. */
       max_cost_usd?: number;
+      /** How many goal runs that nobody watches may begin in any 24 hours on this computer, all goals together (1 to 10000). */
+      unattended_max_runs_24h?: number;
+      /** The most that such runs may cost in any 24 hours, all goals together (0 to 100000 US dollars). */
+      unattended_max_cost_24h_usd?: number;
       /** Optional cumulative token ceiling across the Factory run (IMP-012) */
       max_tokens?: number;
       /** When true and max_tokens is unset, enforce governance.token_budget for the active change_tier (IMP-012) */

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { findFrameworkRoot } from "../evolve.ts";
 import { addInboxItem } from "../evolve-inbox.ts";
-import { atomicWriteFileSync, locateGlobalStateDir } from "../factory/concurrency.ts";
+import { assertSafeGlobalStateFile, atomicWriteFileSync, readSafeGlobalStateFile } from "../factory/concurrency.ts";
 import { RunError } from "../factory/problems.ts";
 import { redactSensitiveText } from "../factory/ui-model.ts";
 import { isKnownModel, isNewerModel, parseModelId, readCurrentDefaultModels } from "../latest-models.ts";
@@ -69,53 +69,17 @@ interface ModelBaseline {
   lastBump: { at: string; models: Record<string, string> } | null;
 }
 
-const NO_FOLLOW = fs.constants.O_NOFOLLOW ?? 0;
-const isSystemAlias = (dir: string): boolean => {
-  if (process.platform !== "darwin" || path.dirname(dir) !== "/") return false;
-  const name = dir.slice(1);
-  return (name === "tmp" || name === "var" || name === "etc") && fs.readlinkSync(dir) === `private/${name}`;
-};
-
+const BASELINE_FILE = "model-ablation-baseline.json";
 /** Rejects symlinked ancestors and targets before reading or writing `model-ablation-baseline.json`. */
-function assertSafeBaselinePath(): string {
-  const dir = locateGlobalStateDir();
-  const file = path.join(dir, "model-ablation-baseline.json");
-  const ancestors: string[] = [];
-  for (let cur = dir; ; cur = path.dirname(cur)) {
-    ancestors.push(cur);
-    if (path.dirname(cur) === cur) break;
-  }
-  for (const ancestor of ancestors.reverse()) {
-    const st = fs.lstatSync(ancestor, { throwIfNoEntry: false });
-    if (!st) break;
-    if (st.isSymbolicLink()) {
-      if (isSystemAlias(ancestor)) continue;
-      throw new RunError("check-failed", `Refused symlinked ancestor '${ancestor}' for model baseline.`);
-    }
-    if (!st.isDirectory()) throw new RunError("check-failed", `Expected directory at '${ancestor}' for model baseline.`);
-  }
-  const target = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (target) {
-    if (target.isSymbolicLink()) throw new RunError("check-failed", `Refused symlinked model baseline '${file}'.`);
-    if (!target.isFile()) throw new RunError("check-failed", `Expected regular file for model baseline '${file}'.`);
-  }
-  return file;
-}
+const assertSafeBaselinePath = (): string => assertSafeGlobalStateFile(BASELINE_FILE, "model baseline");
 
 const knownModels = (value: unknown): Record<string, string> =>
   Object.fromEntries(Object.entries((value ?? {}) as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === "string" && isKnownModel(entry[1]) && parseModelId(entry[1])?.family === entry[0]));
 
 function readBaseline(): ModelBaseline | null {
   try {
-    const file = assertSafeBaselinePath();
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW);
-    let raw: string;
-    try {
-      if (!fs.fstatSync(fd).isFile()) return null;
-      raw = fs.readFileSync(fd, "utf8");
-    } finally {
-      fs.closeSync(fd);
-    }
+    const raw = readSafeGlobalStateFile(BASELINE_FILE, "model baseline");
+    if (raw === null) return null;
     const { recordedAt, models, lastBump } = JSON.parse(raw) as Partial<ModelBaseline>;
     const known = knownModels(models);
     if (Object.keys(known).length === 0) return null;

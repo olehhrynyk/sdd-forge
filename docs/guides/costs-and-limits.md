@@ -53,6 +53,18 @@ A person is also asked after **two repairs that did not settle it** (`factory.ma
 
 `factory.budgets.max_tokens` is a limit in tokens. Dollars are the better unit: a token read from the cache costs a small part of one that is written. `governance.token_budget` is for information. Its usual values are below what a single agent call uses, so do not switch on `enforce_tier_token_budget` with them.
 
+### Goals that nobody watches
+
+`--max-cost` is about one goal. When goals run by themselves, for example from a cron job or a webhook, add `--unattended`. Then all of them together may begin 10 runs and spend $25 in any 24 hours:
+
+```bash
+sdd goal resume my-goal --unattended                      # 10 runs and $25 in 24 hours, all goals together
+sdd goal resume my-goal --unattended --max-cost-24h 8     # less for this run
+touch ~/.sdd/runtime/STOP                                 # stops all of them before their next call
+```
+
+Other limits for this computer are in `~/.sdd/runtime/unattended.yaml` (`max_runs_24h`, `max_cost_24h_usd`), and for a project in `factory.budgets` of `.sdd/config.yaml` (`unattended_max_runs_24h`, `unattended_max_cost_24h_usd`). The lowest one counts, so a flag cannot raise them. `sdd goal watch` and `sdd goal wake` resume a goal when its pull request is merged, always with these limits. All of it: [design note](../design/goal-driven-development.md).
+
 ## What it has cost
 
 `sdd cost` shows the last 30 days (`--days <n>`, `--json`): by source, first attempts against repairs, the most expensive work, and whether past estimates were right.

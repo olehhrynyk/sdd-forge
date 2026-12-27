@@ -41,6 +41,7 @@ import type {
   VerificationBinding,
   VerificationPlan,
 } from "./types.ts";
+import type { GoalUnattendedSpendGuard } from "./unattended-limits.ts";
 import { evaluateMetricConstraint, verifyCandidateOutcomes } from "./verification.ts";
 
 const ARCHITECT: GoalRole = "architect";
@@ -508,6 +509,8 @@ export interface RunArchitectOptions {
   maxAttempts?: number;
   withRetries?: (attempt: WorkerDriver) => WorkerDriver;
   now?: () => Date;
+  /** For planning that nobody watches. */
+  unattendedGuard?: GoalUnattendedSpendGuard;
   onEvent?: (msg: string) => void;
 }
 
@@ -607,6 +610,7 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
     limitUsd: run.limitUsd,
     ledger: { rootDir, project: project.config.project.id },
     withRetries: opts.withRetries,
+    unattendedGuard: opts.unattendedGuard,
     metadata: { contextGraphDigest: graph.digest },
   });
 
