@@ -590,4 +590,54 @@ describe("Goals and runs in the dashboard", () => {
     for (const bad of ["javascript:alert(1)", "http://github.com/a", "https://a:b@github.com/a", "local"]) expect(linksFor(bad)).toEqual([]);
     expect(textIn(draw({}))).toContain("No goal yet.");
   });
+
+  test("Slice 3.3 P0 closures: symlinked git sdd-state, oversized unfinished secret lines, quoted password argv, versioned runners, Vitest skipped-only, and per-file skipped checkpoints", async () => {
+    // P0 #1: symlinked Git sdd-state directory must be rejected (zero writes outside repo)
+    const outside = path.join(sandbox, "outside-state");
+    fs.mkdirSync(outside, { recursive: true });
+    fs.rmSync(stateDir(), { recursive: true, force: true });
+    fs.symlinkSync(outside, stateDir());
+    const rejected = startToolRun(dir, { kind: "test_runner", command: "bun test" });
+    expect(rejected.receiptId).toBeNull();
+    expect(fs.readdirSync(outside)).toEqual([]);
+    fs.rmSync(stateDir(), { force: true });
+
+    // P0 #2: oversized unfinished password= line interleaved with stderr never leaks secret value
+    const ev = startToolRun(dir, { kind: "test_runner", command: "bun test" });
+    ev.write(`password=${"x".repeat(70_000)}`, "stdout");
+    ev.write("intervening stderr line\n", "stderr");
+    ev.write("S3cr3tTailValue\nnormal line\n", "stdout");
+    ev.finish({ status: "pass", exitCode: 0, summary: "done" });
+    const logContent = fs.readFileSync(ev.logPath!, "utf8");
+    expect(logContent).not.toContain("S3cr3tTailValue");
+    expect(logContent).toContain("[oversized line truncated]");
+    expect(logContent).toContain("normal line");
+
+    // P0 #3: quoted argv `--password=correct horse battery staple` is fully redacted before quoting
+    const res = await runArgvAllowlisted(dir, [process.execPath, "-e", "process.exit(0)", "--password=correct horse battery staple"], { rootDir: dir });
+    expect(res.ok).toBe(true);
+    const receipts = readRecentToolRunsReadonly(dir, { limit: 5 });
+    const latest = receipts.find((r) => r.receiptId === res.receiptId)!;
+    expect(latest.command).not.toContain("correct");
+    expect(latest.command).not.toContain("horse battery staple");
+    expect(latest.command).toContain("[REDACTED:secret-field]");
+
+    // P0 #4 & #5: version-qualified npx/bunx runners & Vitest skipped-only output fail closed as empty_summary
+    expect(parseTestRunnerSummary("npx jest@29 --passWithNoTests", "No tests found")).toMatchObject({ recognizedRunner: true, hasSummary: false });
+    expect(parseTestRunnerSummary("bunx vitest@latest run --passWithNoTests", "Test Files  1 skipped (1)\n")).toMatchObject({ recognizedRunner: true, hasSummary: false });
+
+    // P0 #6: entirely skipped test file alongside a passing file is NEVER checkpointed as passed
+    const suiteDir = path.join(sandbox, "skip-suite");
+    fs.mkdirSync(suiteDir, { recursive: true });
+    fs.writeFileSync(path.join(suiteDir, "package.json"), "{}");
+    fs.writeFileSync(path.join(suiteDir, "a.test.ts"), 'import { test } from "bun:test"; test("ok", () => {});\n');
+    fs.writeFileSync(path.join(suiteDir, "b.test.ts"), 'import { test } from "bun:test"; test.skip("sk", () => {});\n');
+    const cp = path.join(sandbox, "skip-cp.json");
+    const first = await runBunTestsWithCheckpoint(suiteDir, ["a.test.ts", "b.test.ts"], { checkpointPath: cp });
+    expect(first.ok).toBe(true);
+    const second = await runBunTestsWithCheckpoint(suiteDir, ["b.test.ts"], { checkpointPath: cp });
+    expect(second.ran).toEqual(["b.test.ts"]);
+    expect(second.ok).toBe(false);
+    expect(second.summaryMissing).toBe(true);
+  });
 });

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { canResumeTests, listTestFiles, runBunTestsWithCheckpoint, selectAffectedTestsForRepo } from "./affected-tests.ts";
+import { redactSecrets } from "./factory/ui-model.ts";
 import { emptySummaryText, judgeRun, runCaptured, startToolRun, type ToolRunCounts } from "./run-evidence.ts";
 
 export interface ToolsCapabilityEntry {
@@ -400,7 +401,25 @@ export async function runArgvAllowlisted(
   const { env, keysUsed } = buildAllowlistedVerificationEnv(opts);
   const timeoutMs = Math.max(500, opts?.timeoutMs ?? 180_000);
   const start = performance.now();
-  const command = argv.map((arg) => (/^[\w.:@%+=/,-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`)).join(" ");
+  // Redact sensitive argv values BEFORE shell-quoting so spaces inside `--password=correct horse battery staple` never escape redaction!
+  const SENSITIVE_ARG_FLAG = /^--?[\w-]*(?:token(?!s\b|iz)|secret|passw(?:or)?d|passwd|passphrase|pwd|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth|cookie)[\w-]*$/i;
+  const SENSITIVE_ARG_EQ = /^(--?[\w-]*(?:token(?!s\b|iz)|secret|passw(?:or)?d|passwd|passphrase|pwd|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth|cookie)[\w-]*=)(.+)$/i;
+  let redactNext = false;
+  const command = argv
+    .map((raw) => {
+      let safe = raw;
+      if (redactNext) {
+        redactNext = false;
+        safe = "[REDACTED:secret-field]";
+      } else if (SENSITIVE_ARG_EQ.test(raw)) {
+        safe = raw.replace(SENSITIVE_ARG_EQ, "$1[REDACTED:secret-field]");
+      } else {
+        if (SENSITIVE_ARG_FLAG.test(raw)) redactNext = true;
+        safe = redactSecrets(raw);
+      }
+      return /^[\w.:@%+=/,-]+$/.test(safe) ? safe : `'${safe.replaceAll("'", `'\\''`)}'`;
+    })
+    .join(" ");
   const evidence = opts?.rootDir && opts.recordEvidence !== false ? startToolRun(opts.rootDir, { kind: "verification", command, cwd: resolvedCwd, goalId: opts.goalId }) : null;
   const kept = evidence ? { receiptId: evidence.receiptId, logPath: evidence.logPath } : {};
   try {

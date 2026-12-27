@@ -324,16 +324,26 @@ export function canResumeTests(rootDir: string, flags: string[]): boolean {
   return !fs.existsSync(bunfig) || !/^\s*(coverage|root|pathIgnorePatterns)/m.test(fs.readFileSync(bunfig, "utf8"));
 }
 
-/** The files in a JUnit report of Bun, and whether anything in them failed. */
-function readJunit(xml: string): Map<string, boolean> {
-  const failedIn = new Map<string, boolean>();
+/** The files in a JUnit report of Bun, whether anything in them failed, and how many tests actually executed (excluding skipped). */
+function readJunit(xml: string): Map<string, { failed: boolean; executed: number }> {
+  const perFile = new Map<string, { failed: boolean; executed: number }>();
   const unescape = (text: string) => text.replace(/&(amp|lt|gt|quot|apos);/g, (_, name: string) => ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" })[name] ?? "");
   for (const [, attributes] of xml.matchAll(/<testsuite ([^>]*)>/g)) {
     const attribute = (name: string) => new RegExp(`(?:^|\\s)${name}="([^"]*)"`).exec(attributes)?.[1];
     const file = toPosix(unescape(attribute("file") ?? attribute("name") ?? ""));
-    failedIn.set(file, (failedIn.get(file) ?? false) || attribute("failures") !== "0");
+    const tests = Number(attribute("tests") ?? 0);
+    const skipped = Number(attribute("skipped") ?? 0);
+    const failures = Number(attribute("failures") ?? 0);
+    const errors = Number(attribute("errors") ?? 0);
+    const executed = Math.max(0, (Number.isFinite(tests) ? tests : 0) - (Number.isFinite(skipped) ? skipped : 0));
+    const failed = (Number.isFinite(failures) ? failures > 0 : attribute("failures") !== "0") || (Number.isFinite(errors) && errors > 0);
+    const prev = perFile.get(file);
+    perFile.set(file, {
+      failed: (prev?.failed ?? false) || failed,
+      executed: Math.max(prev?.executed ?? 0, executed),
+    });
   }
-  return failedIn;
+  return perFile;
 }
 
 export interface CheckpointedTestRun {
@@ -435,15 +445,18 @@ export async function runBunTestsWithCheckpoint(rootDir: string, testFiles: stri
       const counts = countsOf(summary);
       if (counts) result.counts = addCounts(result.counts, counts);
       if (!summary.hasSummary) hasSummaries = false;
-      const reported = fs.existsSync(report) ? readJunit(fs.readFileSync(report, "utf8")) : new Map<string, boolean>();
+      const reported = fs.existsSync(report) ? readJunit(fs.readFileSync(report, "utf8")) : new Map<string, { failed: boolean; executed: number }>();
       const isGood = run.exitCode === 0 && !run.timedOut;
-      let failed = batch.filter((file) => reported.get(toPosix(file)) ?? !isGood);
+      let failed = batch.filter((file) => reported.get(toPosix(file))?.failed ?? !isGood);
       if (!isGood && failed.length === 0) failed = batch; // It says that something failed, but not what
       // An error outside a test is in no report, so a file that looks good can have one
       const isTold = isGood || !/^\s*\d+ errors?$/m.test(Bun.stripANSI(run.output));
       const now = computeTestClosureDigests(root, batch).digests;
-      const isCounted = (summary.executed ?? 0) > 0; // Otherwise a file without a test would be left out next time as one that passed
-      const passed = batch.filter((file) => isTold && isCounted && !failed.includes(file) && reported.has(toPosix(file)) && now.get(file) === plan.digests.get(file)); // Nobody changed it meanwhile
+      // Require positive per-file JUnit execution counts so an entirely skipped file next to a passing file is NEVER checkpointed as passed!
+      const passed = batch.filter((file) => {
+        const entry = reported.get(toPosix(file));
+        return isTold && !failed.includes(file) && entry !== undefined && entry.executed > 0 && now.get(file) === plan.digests.get(file);
+      });
       save(passed, failed, opts.noCache && result.ran.length === 0 ? plan.toRun : []);
 
       result.ran.push(...batch);

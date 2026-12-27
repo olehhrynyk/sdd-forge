@@ -238,9 +238,11 @@ function withoutOptions(words: string[]): string[] {
   return words.slice(at);
 }
 
+const stripPackageVersion = (word: string): string => word.replace(/^(@[^/@]+\/)?([^@]+)@.+$/, "$1$2");
+
 function runnersOf(words: string[]): Runner[] {
   const [first = "", ...rest] = withoutOptions(words);
-  const name = programOf(first);
+  const name = stripPackageVersion(programOf(first));
   const [verb = "", ...others] = withoutOptions(rest);
   if (/^(ba|da|z)?sh$/.test(name)) {
     const script = rest.findIndex((word) => /^-[a-z]*c$/.test(word));
@@ -251,7 +253,7 @@ function runnersOf(words: string[]): Runner[] {
   if (name === "cargo" && (verb === "test" || (verb.startsWith("+") && others[0] === "test"))) return ["cargo"];
   if (name === "pytest" || name === "py.test") return ["pytest"];
   if (/^((python|pypy)[\d.]*|coverage)$/.test(name)) return rest.some((word, i) => word === "-m" && rest[i + 1] === "pytest") ? ["pytest"] : [];
-  const js = [name, ...(/^(node|yarn|pnpm)$/.test(name) ? [programOf(verb)] : [])].find((word) => word === "jest" || word === "vitest");
+  const js = [name, ...(/^(node|yarn|pnpm)$/.test(name) ? [stripPackageVersion(programOf(verb))] : [])].find((word) => word === "jest" || word === "vitest");
   if (js) return [js as Runner];
   if (!Object.hasOwn(WRAPPERS, name)) return [];
   const wrapped = WRAPPERS[name];
@@ -290,9 +292,9 @@ const SUMMARIES: Record<Runner, (output: string) => RunnerSummary> = {
   },
   vitest: (output) => {
     const line = lastMatch(output, /^[ \t]*Tests[ \t]+(.*\d+ (?:passed|failed|skipped|todo).*)$/gm);
-    const files = lastMatch(output, /^[ \t]*Test Files[ \t]+.*\d+ (?:passed|failed|skipped).*$/gm);
     if (!line && /^[ \t]*Tests[ \t]+no tests/m.test(output)) return summaryOf(0, 0, 0, "Tests no tests");
-    if (!line) return files ? { ...NO_SUMMARY, hasSummary: true, summaryLine: files[0].trim() } : NO_SUMMARY;
+    // Require an explicit `Tests` count line before accepting Vitest success (never pass `Test Files 1 skipped (1)` with 0 executed tests!)
+    if (!line) return NO_SUMMARY;
     const count = (what: string) => total(line[1].matchAll(new RegExp(`(\\d+) ${what}\\b`, "g")));
     return summaryOf(count("passed"), count("failed"), count("skipped") + count("todo"), line[0]);
   },
@@ -359,10 +361,11 @@ export const emptySummaryText = (logPath: string | null): string => `Test runner
 
 const stateFolderOf = (rootDir: string): string | null => {
   const dir = locateRepoStateDir(rootDir);
-  // Without git it is among the files of the project, which could lead it somewhere else
+  // Reject symlinked state directory for BOTH git-backed (`<git>/sdd-state`) and non-git (`.sdd/.runtime`) paths!
+  if (isSymlink(dir)) return null;
   const inProject = path.join(path.resolve(rootDir), ".sdd");
-  const own = dir === path.join(inProject, ".runtime") ? [inProject, dir] : [];
-  return own.some(isSymlink) ? null : dir;
+  if (dir === path.join(inProject, ".runtime") && isSymlink(inProject)) return null;
+  return dir;
 };
 const isSymlink = (file: string): boolean => fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
 const isPlainFile = (file: string): boolean => fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() ?? false;
@@ -532,11 +535,13 @@ export interface ToolRunEvidence {
   finish: (outcome: ToolRunOutcome) => void;
 }
 
-/** The log of one run. It is written anew as a whole each time, because only a whole text can be freed of its secrets. */
+/** The log of one run. Each stream is redacted independently by complete lines so interleaved stderr or oversized unfinished lines can never split a secret from its label. */
 class RunLog {
   private readonly text = new BoundedText(Math.floor(TOOL_RUN_CAPS.logBytes * 0.75));
-  /** The unfinished line of each, so that the two do not tear a line apart. */
+  /** The unfinished line of each stream, kept apart so the two never tear a line apart. */
   private readonly pending = { stdout: "", stderr: "" };
+  /** True while discarding the rest of an oversized (>64 KiB) unfinished line up to its next newline delimiter. */
+  private readonly droppingOversized = { stdout: false, stderr: false };
   private timer: ReturnType<typeof setTimeout> | undefined;
   private nextFlushAt = 0;
   private readonly fd: number;
@@ -545,12 +550,33 @@ class RunLog {
     this.fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | NO_FOLLOW, 0o600);
   }
 
-  write(text: string, from: "stdout" | "stderr"): void {
+  write(chunk: string, from: "stdout" | "stderr"): void {
+    let text = chunk;
+    if (this.droppingOversized[from]) {
+      const nl = text.search(/[\r\n]/);
+      if (nl === -1) return; // Still inside oversized line — discard safely
+      this.droppingOversized[from] = false;
+      text = text.slice(nl + 1);
+      if (!text) return;
+    }
     const all = this.pending[from] + text;
-    const end = all.length > 64 * 1024 ? all.length : Math.max(all.lastIndexOf("\n"), all.lastIndexOf("\r")) + 1;
-    this.pending[from] = all.slice(end);
-    if (end === 0) return;
-    this.text.append(all.slice(0, end));
+    const lastBreak = Math.max(all.lastIndexOf("\n"), all.lastIndexOf("\r"));
+    let appended = false;
+    if (lastBreak >= 0) {
+      this.text.append(redactSecrets(all.slice(0, lastBreak + 1)));
+      this.pending[from] = all.slice(lastBreak + 1);
+      appended = true;
+    } else {
+      this.pending[from] = all;
+    }
+    if (this.pending[from].length > 64 * 1024) {
+      // Never flush an unfinished >64 KiB line that could separate a `password=` label from its secret value
+      this.pending[from] = "";
+      this.droppingOversized[from] = true;
+      this.text.append("[oversized line truncated]\n");
+      appended = true;
+    }
+    if (!appended) return;
     const wait = this.nextFlushAt - Date.now();
     if (wait <= 0) this.flush();
     else if (!this.timer) {
@@ -588,7 +614,10 @@ class RunLog {
 
   /** Gives back the end of what is in the log. */
   close(): string {
-    const { stdout, stderr } = this.pending;
+    const stdout = this.pending.stdout ? redactSecrets(this.pending.stdout) : "";
+    const stderr = this.pending.stderr ? redactSecrets(this.pending.stderr) : "";
+    this.pending.stdout = "";
+    this.pending.stderr = "";
     this.text.append(stdout && stderr ? `${stdout}\n${stderr}` : stdout + stderr);
     try {
       return this.flush().trim().slice(-TOOL_RUN_CAPS.outputTailChars);
