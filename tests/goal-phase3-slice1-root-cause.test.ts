@@ -115,9 +115,9 @@ describe("redactSensitiveText", () => {
   const PEM = `-----BEGIN ${KEY}-----\nMIIB${SECRET}\nabc=\n-----END ${KEY}-----`;
   test.each([
     `Authorization: Bearer ${SECRET}`, `curl -H "authorization: Bearer ${SECRET}" https://x/y`, `{"Authorization":"Bearer ${SECRET}"}`, `{\\"authorization\\":\\"Bearer ${SECRET}\\"}`,
-    `Proxy-Authorization: Basic ${SECRET}=`, `Authorization: Digest username="u", response="${SECRET}"`, `Authorization: ${SECRET}`, `sent Bearer ${SECRET} to it`, `sent Basic ${SECRET}== to it`,
+    `Proxy-Authorization: Basic ${SECRET}=`, `Authorization: Digest username="u", response="${SECRET}"`, `Authorization: Signature keyId="k",signature="${SECRET}"`, `{"Authorization":"Signature keyId=\\"k\\",signature=\\"${SECRET}\\"","ok":1}`, `Authorization: ${SECRET}`, `sent Bearer ${SECRET} to it`, `sent Basic ${SECRET}== to it`,
     `GET /a?token=${SECRET}&page=2`, `/a?x=1&api_key=${SECRET}`, `password=${SECRET}`, `password="a b ${SECRET}"`, `secret: '${SECRET}'`, `{"client_secret": "${SECRET}"}`, `AWS_SECRET_ACCESS_KEY=${SECRET}/a+b`,
-    `X-Api-Key: ${SECRET}`, `https://bob:${SECRET}@host/x`, `login --password ${SECRET}`, `Cookie: sid=${SECRET}`, `token=\u001b[31m${SECRET}`, PEM, PEM.slice(0, 50), PEM.slice(30),
+    `X-Api-Key: ${SECRET}`, `https://bob:${SECRET}@host/x`, `https://o'brien:${SECRET}@localhost/file`, `https://user:${"x".repeat(520)}${SECRET}@localhost/file`, `login --password ${SECRET}`, `Cookie: sid=${SECRET}`, `Cookie: sid="${SECRET}"`, `Cookie: a=1; sid="x\\"${SECRET}"`, `token=\u001b[31m${SECRET}`, PEM, PEM.slice(0, 50), PEM.slice(30),
   ])("takes the secret out of %j", (text) => {
     const redacted = redactSensitiveText(`before ${text}`, 2_000);
     expect(redacted).not.toContain(SECRET);
@@ -332,6 +332,31 @@ describe("Version 9 of the goal's database", () => {
     expect(read().settledFindings).toHaveLength(4);
   });
 
+  test("re-reporting or promoting a duplicate finding backfills missing attribution instead of dropping it", () => {
+    const attribution = { preventableAt: "guard", rootCauseFingerprint: "fedcba9876543210", rootCauseCategory: "environment" } as const;
+    inStore((store) => {
+      store.upsertRun(runRecord());
+      store.upsertGroup(groupRecord("a"));
+      // 1. Provisional conflict backfills attribution
+      store.appendProvisionalFindings(RUN, 1, "a", "init-a", [{ summary: "Scope breach", filePath: "src/a.ts" }]);
+      store.appendProvisionalFindings(RUN, 1, "a", "init-a", [{ summary: "Scope breach", filePath: "src/a.ts", ...attribution }]);
+      expect(store.listProvisionalFindings(RUN)).toMatchObject([{ summary: "Scope breach", filePath: "src/a.ts", ...attribution }]);
+      // 2. Promotion merges attribution when an unattributed provisional row precedes an attributed duplicate
+      store.appendProvisionalFindings(RUN, 1, "a", "init-a", [{ summary: "Late attr", filePath: "src/b.ts" }]);
+      store.completeGroupWithFindings({ ...groupRecord("a"), status: "completed" }, [
+        { summary: "Late attr", filePath: "src/b.ts", preventableAt: "spec", rootCauseFingerprint: "1122334455667788", rootCauseCategory: "assertion" },
+      ]);
+      expect(store.listSettledFindingsForRun(RUN)).toMatchObject([
+        { summary: "Scope breach", filePath: "src/a.ts", ...attribution },
+        { summary: "Late attr", filePath: "src/b.ts", preventableAt: "spec", rootCauseFingerprint: "1122334455667788", rootCauseCategory: "assertion" },
+      ]);
+      // 3. Re-recording a settled finding also backfills missing attribution
+      store.appendSettledFindings(RUN, "a", [{ summary: "Direct settled", filePath: "src/c.ts" }]);
+      store.appendSettledFindings(RUN, "a", [{ summary: "Direct settled", filePath: "src/c.ts", ...attribution }]);
+      expect(store.listSettledFindingsForRun(RUN).find((f) => f.summary === "Direct settled")).toMatchObject(attribution);
+    });
+  });
+
   test("a friction event takes only words it knows, and the same trouble with the same commit is one event", () => {
     inStore((store) => {
       const event = { goalId: GOAL, runId: RUN, eventKind: "outcome_failure", problemCode: "outcome-failed" } as const;
@@ -452,6 +477,21 @@ describe("The read-only reader", () => {
     fs.writeFileSync(`${file}-wal`, "x");
     expect(readGoalStoreSnapshot(dir, projectId(), GOAL)).toMatchObject({ ok: false, reason: "unreadable", error: expect.stringContaining("'-shm' file is gone") });
     expect(filesIn(path.dirname(file))).toEqual(["state.sqlite", "state.sqlite-wal"]);
+  });
+
+  test("reads an active WAL database inside a read-only directory without creating or touching sidecars", () => {
+    inStore((store) => {
+      store.upsertRun(runRecord({ status: "EXECUTING" }));
+      const file = resolveGoalDbPathReadonly(dir, projectId(), GOAL);
+      const beforeFiles = filesIn(path.dirname(file));
+      fs.chmodSync(path.dirname(file), 0o555);
+      try {
+        expect(read().run?.status).toBe("EXECUTING");
+      } finally {
+        fs.chmodSync(path.dirname(file), 0o755);
+      }
+      expect(filesIn(path.dirname(file))).toEqual(beforeFiles);
+    });
   });
 
   test("something else than a database, and one of a newer version, are results and no errors", () => {

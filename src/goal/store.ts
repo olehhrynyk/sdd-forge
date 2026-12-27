@@ -2392,7 +2392,10 @@ export class GoalStore {
         for (const f of findings) {
           const filePath = f.filePath ?? null;
           const integratedSha = f.integratedSha ?? null;
-          this.db
+          const preventableAt = f.preventableAt ?? null;
+          const rootCauseFingerprint = f.rootCauseFingerprint ?? null;
+          const rootCauseCategory = f.rootCauseCategory ?? null;
+          const res = this.db
             .query(`
               INSERT INTO settled_findings (
                 run_id, goal_id, group_id, initiative_id, summary, file_path, integrated_sha, preventable_at, root_cause_fingerprint, root_cause_category, created_at
@@ -2404,9 +2407,21 @@ export class GoalStore {
               )
             `)
             .run(
-              f.runId, f.goalId, f.groupId, f.initiativeId, f.summary, filePath, integratedSha, f.preventableAt ?? null, f.rootCauseFingerprint ?? null, f.rootCauseCategory ?? null, createdAt,
+              f.runId, f.goalId, f.groupId, f.initiativeId, f.summary, filePath, integratedSha, preventableAt, rootCauseFingerprint, rootCauseCategory, createdAt,
               f.runId, f.groupId, f.initiativeId, f.summary, filePath, integratedSha,
             );
+          if (res.changes === 0 && (preventableAt !== null || rootCauseFingerprint !== null || rootCauseCategory !== null)) {
+            this.db
+              .query(`
+                UPDATE settled_findings
+                SET
+                  preventable_at = COALESCE(preventable_at, ?),
+                  root_cause_fingerprint = COALESCE(root_cause_fingerprint, ?),
+                  root_cause_category = COALESCE(root_cause_category, ?)
+                WHERE run_id = ? AND group_id = ? AND initiative_id = ? AND summary = ? AND file_path IS ? AND integrated_sha IS ?
+              `)
+              .run(preventableAt, rootCauseFingerprint, rootCauseCategory, f.runId, f.groupId, f.initiativeId, f.summary, filePath, integratedSha);
+          }
         }
       })
       .immediate();
@@ -2438,7 +2453,10 @@ export class GoalStore {
             INSERT INTO provisional_findings (
               run_id, plan_revision, group_id, initiative_id, file_path, category, summary, fingerprint, preventable_at, root_cause_fingerprint, root_cause_category, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(run_id, plan_revision, group_id, initiative_id, fingerprint) DO NOTHING
+            ON CONFLICT(run_id, plan_revision, group_id, initiative_id, fingerprint) DO UPDATE SET
+              preventable_at = COALESCE(provisional_findings.preventable_at, excluded.preventable_at),
+              root_cause_fingerprint = COALESCE(provisional_findings.root_cause_fingerprint, excluded.root_cause_fingerprint),
+              root_cause_category = COALESCE(provisional_findings.root_cause_category, excluded.root_cause_category)
           `)
           .run(
             runId, planRevision, groupId, initiativeId, filePath, category, summary, sha256Text(canonicalJson({ filePath, category, summary })),
@@ -2486,7 +2504,26 @@ export class GoalStore {
     const own = { groupId, planRevision: opts.planRevision ?? group.planRevision, initiativeId: opts.initiativeId ?? group.initiativeId };
     return this.transaction(() => {
       const completed = this.upsertGroup({ ...group, status: "completed" });
-      const settled: SettledFindingInput[] = [...this.listProvisionalFindings(runId, own), ...findings];
+      const rawSettled: SettledFindingInput[] = [...this.listProvisionalFindings(runId, own), ...findings];
+      // Merge duplicate (filePath, summary) entries before promotion so an earlier unattributed row never suppresses a later attributed duplicate
+      const mergedByKey = new Map<string, SettledFindingInput>();
+      for (const item of rawSettled) {
+        const dedupeKey = canonicalJson({ filePath: item.filePath ?? null, summary: item.summary });
+        const prev = mergedByKey.get(dedupeKey);
+        if (!prev) {
+          mergedByKey.set(dedupeKey, { ...item });
+        } else {
+          mergedByKey.set(dedupeKey, {
+            ...prev,
+            goalId: prev.goalId ?? item.goalId,
+            initiativeId: prev.initiativeId ?? item.initiativeId,
+            preventableAt: prev.preventableAt ?? item.preventableAt,
+            rootCauseFingerprint: prev.rootCauseFingerprint ?? item.rootCauseFingerprint,
+            rootCauseCategory: prev.rootCauseCategory ?? item.rootCauseCategory,
+          });
+        }
+      }
+      const settled = [...mergedByKey.values()];
       if (settled.length > 0) {
         const runGoalId = this.runColumn(runId, "goal_id");
         const integratedSha = completed.integratedSha ?? completed.headSha;

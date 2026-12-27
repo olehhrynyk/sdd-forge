@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { resolveConfinedNoSymlink, SAFE_GOAL_ID_RE } from "./spec.ts";
 import {
@@ -65,35 +66,116 @@ export interface GoalStoreSnapshot {
 export type GoalStoreRead = GoalStoreSnapshot | { ok: false; reason: "not_found" | "unreadable"; error?: string };
 
 const BUSY_TIMEOUT_MS = 1_000;
-const READ_TRIES = 3;
+const READ_TRIES = 5;
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 /** Where `resolveGoalDbPath` has the database, without making the folders on the way there. */
 export const resolveGoalDbPathReadonly = (rootDir: string, projectId: string, goalId: string): string => path.join(locateGoalStateDir(rootDir, projectId, goalId), "state.sqlite");
 
-const sizeOf = (file: string): number | null => fs.statSync(file, { throwIfNoEntry: false })?.size ?? null;
+interface FileStamp {
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  ino: number;
+}
+
+const stampOf = (file: string): FileStamp | null => {
+  const st = fs.statSync(file, { throwIfNoEntry: false });
+  return st ? { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino } : null;
+};
+
+const sameStamp = (a: FileStamp | null, b: FileStamp | null): boolean =>
+  a === b || (a !== null && b !== null && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.ino === b.ino);
 
 /**
- * The bytes of a database in WAL mode that nobody has open, and null when it has to be opened. SQLite cannot open such a
- * file read-only without making a `-wal` and a `-shm` next to it, or refuses it. Everything is in the file itself then, so a
- * copy in memory is complete, provided that nobody began to write while it was read.
+ * Opens a consistent snapshot of `dbPath` WITHOUT EVER allowing SQLite to create `-wal` or `-shm` sidecars next to the
+ * live file (closing the TOCTOU race where the last writer unlinks sidecars right before `open`).
+ * - Rollback-journal DBs (header byte 18 !== 2) open directly `{ readonly: true }` (SQLite never creates sidecars for them).
+ * - WAL-mode DBs with no WAL frames are deserialized directly in memory (header bytes 18/19 flipped to 1).
+ * - WAL-mode DBs with active WAL frames are copied atomically (verified by before/after stat stamps + `PRAGMA quick_check`)
+ *   into a private temp dir and opened there, never touching the live goal state directory.
  */
-function readClosedWalDatabase(dbPath: string): Buffer | null {
+function openSnapshotDatabase(dbPath: string): { db: Database; cleanup: () => void } {
+  const walPath = `${dbPath}-wal`;
+  const shmPath = `${dbPath}-shm`;
   for (let tries = 0; tries < READ_TRIES; tries++) {
-    const wal = sizeOf(`${dbPath}-wal`);
-    if (wal !== null && sizeOf(`${dbPath}-shm`) !== null) return null;
-    const before = fs.statSync(dbPath);
-    const bytes = fs.readFileSync(dbPath);
-    if (bytes.length < 100 || bytes[18] !== 2) return null; // Not in WAL mode: then opening it makes nothing
-    if (wal) throw new Error("it has changes in its '-wal' file, but the '-shm' file is gone. The next 'sdd goal resume' repairs that");
-    const after = fs.statSync(dbPath);
-    if (sizeOf(`${dbPath}-wal`) !== wal || after.size !== before.size || after.mtimeMs !== before.mtimeMs) continue; // Somebody opened it meanwhile
-    // The two bytes say WAL, which a database in memory cannot have
-    bytes[18] = 1;
-    bytes[19] = 1;
-    return bytes;
+    const dbBefore = stampOf(dbPath);
+    if (!dbBefore) throw new Error("database disappeared");
+    const walBefore = stampOf(walPath);
+    const shmBefore = stampOf(shmPath);
+    let dbBytes: Buffer;
+    let walBytes: Buffer | null = null;
+    try {
+      dbBytes = fs.readFileSync(dbPath);
+      if (walBefore && walBefore.size > 0) {
+        if (!shmBefore) {
+          throw new Error("it has changes in its '-wal' file, but the '-shm' file is gone. The next 'sdd goal resume' repairs that");
+        }
+        walBytes = fs.readFileSync(walPath);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT" && tries + 1 < READ_TRIES) continue;
+      throw err;
+    }
+
+    // Non-WAL database (or too small/corrupt to be WAL): open read-only directly; SQLite creates no sidecars.
+    if (dbBytes.length < 100 || dbBytes[18] !== 2) {
+      const db = new Database(dbPath, { readonly: true });
+      return { db, cleanup: () => db.close() };
+    }
+
+    const dbAfter = stampOf(dbPath);
+    const walAfter = stampOf(walPath);
+    if (!sameStamp(dbBefore, dbAfter) || !sameStamp(walBefore, walAfter)) {
+      continue; // Concurrent commit/checkpoint/close — retry cleanly
+    }
+
+    if (!walBytes || walBytes.length === 0) {
+      // Cleanly checkpointed WAL DB: flip journal mode bytes to rollback in memory and deserialize directly.
+      dbBytes[18] = 1;
+      dbBytes[19] = 1;
+      const db = Database.deserialize(dbBytes, { readonly: true });
+      return { db, cleanup: () => db.close() };
+    }
+
+    // Active WAL DB with live frames: replay safely inside a private temp dir (zero writes in live goal state dir!).
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sdd-goal-ro-"));
+    const tmpDbPath = path.join(tmpDir, "state.sqlite");
+    let db: Database | undefined;
+    try {
+      fs.writeFileSync(tmpDbPath, dbBytes);
+      fs.writeFileSync(`${tmpDbPath}-wal`, walBytes);
+      db = new Database(tmpDbPath);
+      const check = db.query("PRAGMA quick_check(1)").get() as { quick_check?: string } | null;
+      if (check?.quick_check !== "ok") {
+        db.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        if (tries + 1 < READ_TRIES) continue;
+        throw new Error(`snapshot integrity check failed: ${check?.quick_check ?? "unknown"}`);
+      }
+      const opened = db;
+      return {
+        db: opened,
+        cleanup: () => {
+          try {
+            opened.close();
+          } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+          }
+        },
+      };
+    } catch (err) {
+      try {
+        db?.close();
+      } catch {
+        // ignore close error
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      if (tries + 1 < READ_TRIES) continue;
+      throw err;
+    }
   }
-  return null;
+  throw new Error("could not capture a stable read-only snapshot of state.sqlite while a writer was active");
 }
 
 type Row = Record<string, unknown>;
@@ -137,12 +219,13 @@ function readSnapshot(db: Database, goalId: string): GoalStoreSnapshot {
 
 /** All of a goal's database as it was at one moment, also while a run writes to it. Whatever goes wrong is a result and no error. */
 export function readGoalStoreSnapshot(rootDir: string, projectId: string, goalId: string): GoalStoreRead {
-  let db: Database | undefined;
+  let cleanup: (() => void) | undefined;
   try {
     const dbPath = resolveGoalDbPathReadonly(rootDir, projectId, goalId);
     if (!fs.existsSync(dbPath)) return { ok: false, reason: "not_found" };
-    const closed = readClosedWalDatabase(dbPath);
-    db = closed ? Database.deserialize(closed, { readonly: true }) : new Database(dbPath, { readonly: true });
+    const opened = openSnapshotDatabase(dbPath);
+    cleanup = opened.cleanup;
+    const { db } = opened;
     db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`);
     db.exec("BEGIN DEFERRED;"); // Every query below sees the same state
     try {
@@ -153,7 +236,7 @@ export function readGoalStoreSnapshot(rootDir: string, projectId: string, goalId
   } catch (err) {
     return { ok: false, reason: "unreadable", error: messageOf(err) };
   } finally {
-    db?.close();
+    cleanup?.();
   }
 }
 

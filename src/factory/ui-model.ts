@@ -50,10 +50,12 @@ const ANSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
 /** Without an end, because the output was cut off, it goes on to the end of the text. */
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|$)/g;
 const PEM_END_RE = /-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/;
-const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]{0,20}:\/\/)(?!\[REDACTED)[^\s/@"'<>]{1,500}@/gi;
-/** After a usual scheme one word, and otherwise all of the line: other schemes have several values, also in quotes. */
-const AUTH_HEADER_RE = /\b((?:proxy-)?authorization\\?["'`]?\s{0,8}(?:[:=]|%3A)\s{0,8}\\?["'`]?)(?!\[REDACTED)(?:(bearer|basic|token|apikey)(?:\s+|%20|\+)[^\s"'`,;\\]+|(digest|negotiate|ntlm|aws4-hmac-sha256)\b[^\r\n]*|[^\r\n"'`\\]+)/gi;
-const COOKIE_RE = /\b((?:set-)?cookie\\?["'`]?\s*[:=]\s*\\?["'`]?)(?!\[REDACTED)[^\r\n"'`\\]+/gi;
+const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]{0,20}:\/\/)(?!\[REDACTED)[^\s/@"<>]+@/gi;
+/** Complete header values (including quoted/escaped params and any auth scheme); in JSON/quoted objects stop at the matching quote. */
+const AUTH_HEADER_RE =
+  /\b((?:proxy-)?authorization(?:\\?["'`])?\s{0,8}(?:[:=]|%3A)\s{0,8})(?:(\\")((?:\\\\|\\[^"]|[^\\"\r\n])*)(\\")|(["'`])((?:\\[\s\S]|(?!\5)[^\\\r\n])*)\5|(?!\[REDACTED)(?:(bearer|basic|token|apikey)(?:\s+|%20|\+)[^\s"'`,;\\]+|[^\r\n]+))/gi;
+const COOKIE_RE =
+  /\b((?:set-)?cookie(?:\\?["'`])?\s{0,8}[:=]\s{0,8})(?:(\\")((?:\\\\|\\[^"]|[^\\"\r\n])*)(\\")|(["'`])((?:\\[\s\S]|(?!\5)[^\\\r\n])*)\5|(?!\[REDACTED)[^\r\n]+)/gi;
 /** Without the name of its header. The words are those of a sentence about it: "Bearer token is missing". */
 const BEARER_RE = /\b(bearer)(\s+|%20)(?!\[REDACTED|(?:tokens?|auth|authentication|authorization|header|scheme|credentials?|is|was|or|and|not|missing|required|realm)\b)[a-z0-9._~+/=-]{4,}/gi;
 const BASIC_RE = /\b(basic)(\s+|%20)([a-z0-9+/_-]{6,}={0,2})/gi;
@@ -92,8 +94,22 @@ export function redactSecrets(input: string): string {
   }
   return text
     .replace(URL_USERINFO_RE, "$1[REDACTED:url-credentials]@")
-    .replace(AUTH_HEADER_RE, (_all, name: string, oneWord?: string, manyWords?: string) => `${name}${oneWord || manyWords ? `${oneWord ?? manyWords} ` : ""}[REDACTED:auth-token]`)
-    .replace(COOKIE_RE, "$1[REDACTED:cookie]")
+    .replace(
+      AUTH_HEADER_RE,
+      (all, name: string, escQ?: string, escVal?: string, _escEnd?: string, q?: string, qVal?: string, oneWord?: string) => {
+        if (escQ !== undefined) return escVal?.startsWith("[REDACTED") ? all : `${name}${escQ}[REDACTED:auth-token]${escQ}`;
+        if (q !== undefined) return qVal?.startsWith("[REDACTED") ? all : `${name}${q}[REDACTED:auth-token]${q}`;
+        return `${name}${oneWord ? `${oneWord} ` : ""}[REDACTED:auth-token]`;
+      },
+    )
+    .replace(
+      COOKIE_RE,
+      (all, name: string, escQ?: string, escVal?: string, _escEnd?: string, q?: string, qVal?: string) => {
+        if (escQ !== undefined) return escVal?.startsWith("[REDACTED") ? all : `${name}${escQ}[REDACTED:cookie]${escQ}`;
+        if (q !== undefined) return qVal?.startsWith("[REDACTED") ? all : `${name}${q}[REDACTED:cookie]${q}`;
+        return `${name}[REDACTED:cookie]`;
+      },
+    )
     .replace(BEARER_RE, "$1$2[REDACTED:auth-token]")
     // "Basic validation" is a word, and base64 has digits, signs or capitals in the middle
     .replace(BASIC_RE, (all, name: string, space: string, value: string) => (/[0-9+/=]|[a-z][A-Z]/.test(value) ? `${name}${space}[REDACTED:auth-token]` : all))
