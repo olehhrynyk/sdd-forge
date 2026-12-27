@@ -91,8 +91,8 @@ const runRecord = (goalId: string, over: Partial<GoalRunRecord> = {}): GoalRunRe
 const addGroup = (store: GoalStore, goalId: string, groupId: string, over: Partial<GoalGroupRecord> = {}) =>
   store.upsertGroup({ runId: runIdOf(goalId), planRevision: 1, groupId, groupHash: groupId, engine: "direct-fix", initiativeId: "i", status: "completed", baseSha: sha("0"), headSha: sha("1"), treeSha: null, repairsUsed: 0, ...over });
 let effects = 0;
-const addEffect = (store: GoalStore, goalId: string, groupId: string, usd: number, { status = "completed", reservedUsd = usd, ...metadata }: { status?: EffectStatus; reservedUsd?: number; [name: string]: unknown } = {}) => {
-  const { effectId } = store.recordEffectIntent({ effectId: `e${effects++}`, runId: runIdOf(goalId), planRevision: 1, groupId, stepId: "s", attempt: 1, inputDigest: "d", effectClass: "paid_llm", reservedUsd, metadata });
+const addEffect = (store: GoalStore, goalId: string, groupId: string, usd: number, { status = "completed", reservedUsd = usd, stepId = "s", ...metadata }: { status?: EffectStatus; reservedUsd?: number; stepId?: string; [name: string]: unknown } = {}) => {
+  const { effectId } = store.recordEffectIntent({ effectId: `e${effects++}`, runId: runIdOf(goalId), planRevision: 1, groupId, stepId, attempt: 1, inputDigest: "d", effectClass: "paid_llm", reservedUsd, metadata });
   if (status !== "pending") store.settleEffect(effectId, status, usd);
 };
 const history = (goalId: string, over: Partial<GoalDeliveryHistoryRecord> = {}): Omit<GoalDeliveryHistoryRecord, "id" | "recordedAt" | "deliveredOutcomeCount"> => ({
@@ -553,6 +553,78 @@ describe("sdd goal scorecard, digest and mine", () => {
     expect(sdd("digest", "--write-inbox")).toMatchObject({ code: 1, err: expect.stringContaining("--write-inbox is not for 'sdd goal digest'") });
     expect(sdd("mine", "some-goal")).toMatchObject({ code: 1, err: expect.stringContaining("takes no goal id") });
   }, 60_000);
+
+  test("read-only goal commands create no global shim/dirs and never follow symlinked SKILL.md", () => {
+    const freshHome = path.join(sandbox, "fresh-home");
+    const freshState = path.join(sandbox, "fresh-global-state");
+    fs.mkdirSync(freshHome, { recursive: true });
+    // Symlink SKILL.md to a directory so loadProject() would fail if called, proving readonly commands read only .sdd/config.yaml
+    const outsideDir = path.join(sandbox, "outside-dir");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.mkdirSync(path.join(dir, "skills/sneaky"), { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(dir, "skills/sneaky/SKILL.md"));
+    initGoalScaffold(dir, { id: "g1", title: "G1", goal: "G1", outcomes: [{ id: "OUT-A", description: "d", verification_kind: "command" }] });
+
+    const runFresh = (...args: string[]) => {
+      const proc = runCommand([process.execPath, path.join(REPO_ROOT, "src/cli.ts"), "goal", ...args, "--root", dir], {
+        cwd: dir,
+        env: { ...process.env, HOME: freshHome, SDD_GLOBAL_STATE_DIR: freshState, NO_COLOR: "1" },
+      });
+      return { code: proc.exitCode, out: proc.stdout.toString(), err: proc.stderr.toString() };
+    };
+
+    expect(runFresh("scorecard", "--json").code).toBe(0);
+    expect(runFresh("digest", "--json").code).toBe(0);
+    expect(runFresh("mine", "--json").code).toBe(0);
+    expect(runFresh("dossier", "--id", "g1", "--json").code).toBe(0);
+    expect(filesIn(freshHome).filter((f) => f !== "Library" && !f.startsWith("Library/"))).toEqual([]);
+    expect(fs.existsSync(path.join(freshHome, ".local"))).toBe(false);
+    expect(fs.existsSync(path.join(freshHome, ".sdd"))).toBe(false);
+    expect(fs.existsSync(freshState)).toBe(false);
+  }, 60_000);
+
+  test("model baseline rejects symlinked targets and symlinked global state directories on read and write", () => {
+    const outside = path.join(sandbox, "outside-baseline");
+    fs.mkdirSync(outside, { recursive: true });
+    const realFile = path.join(outside, "stolen.json");
+    const payload = JSON.stringify({ recordedAt: daysAgo(60).toISOString(), models: { ...readCurrentDefaultModels(), opus: "claude-opus-5" }, lastBump: null });
+    fs.writeFileSync(realFile, payload);
+
+    // 1. Symlinked baseline file inside a real global state dir
+    fs.mkdirSync(process.env.SDD_GLOBAL_STATE_DIR!, { recursive: true });
+    fs.symlinkSync(realFile, globalFile("model-ablation-baseline.json"));
+    expect(scorecard().ablation.baseline).toBe("missing");
+    expect(() => recordModelBaseline(NOW)).toThrow(/symlink/i);
+    expect(fs.readFileSync(realFile, "utf8")).toBe(payload);
+
+    // 2. Symlinked global state directory and symlinked ancestor directory
+    const linkDir = path.join(sandbox, "linked-state");
+    fs.symlinkSync(outside, linkDir);
+    process.env.SDD_GLOBAL_STATE_DIR = linkDir;
+    expect(() => recordModelBaseline(NOW)).toThrow(/symlink/i);
+    expect(fs.existsSync(path.join(outside, "model-ablation-baseline.json"))).toBe(false);
+
+    process.env.SDD_GLOBAL_STATE_DIR = path.join(linkDir, "nested");
+    expect(() => recordModelBaseline(NOW)).toThrow(/symlink/i);
+    expect(fs.existsSync(path.join(outside, "nested"))).toBe(false);
+  });
+
+  test("in-group repair stages count in abandonedOrRetrySpendUsd without double-counting", () => {
+    inStore("repairs", daysAgo(1), (store) => {
+      store.upsertRun(runRecord("repairs", { status: "DELIVERED" }));
+      addGroup(store, "repairs", "fix");
+      addEffect(store, "repairs", "fix", 2.0, { stepId: "implementation:TASK-1" });
+      addEffect(store, "repairs", "fix", 1.0, { stepId: "implementation:fix_cycle" });
+      addEffect(store, "repairs", "fix", 0.4, { stepId: "wave_fix:w1:TASK-1" });
+      addEffect(store, "repairs", "fix", 0.3, { stepId: "phase_fix:architecture:architect" });
+      addEffect(store, "repairs", "fix", 0.5, { stepId: "fix_cycle:TASK-1" });
+      addEffect(store, "repairs", "fix", 0.2, { stepId: "verify_fix:implementer" });
+      addEffect(store, "repairs", "fix", 0.1, { stepId: "pre_merge_review:fix_cycle:TASK-1" });
+      addEffect(store, "repairs", "fix", 0.6, { status: "abandoned", stepId: "fix_cycle:TASK-2" });
+      store.recordDeliveryHistory(history("repairs", { totalSpentUsd: 5.1 }));
+    });
+    expect(scorecard({ frameworkRoot: null }).abandonedOrRetrySpendUsd).toBe(2.1);
+  });
 });
 
 describe("The scorecard in the dashboard", () => {

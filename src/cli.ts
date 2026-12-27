@@ -101,7 +101,7 @@ import { buildEscalationDossier, renderEscalationDossier, summarizeEscalation } 
 import { mineGoalFriction, renderFrictionMining } from "./goal/friction-miner.ts";
 import { buildGoalScorecard, buildShiftDigest, presentFrameworkRoot, queueAblations, renderGoalScorecard, renderShiftDigest } from "./goal/scorecard.ts";
 import { GoalStore } from "./goal/store.ts";
-import { initGoalScaffold, loadGoalSpecOnly, pinCheckerBlobs, saveVerificationPlan } from "./goal/spec.ts";
+import { initGoalScaffold, loadGoalSpecOnly, pinCheckerBlobs, resolveConfinedNoSymlink, saveVerificationPlan } from "./goal/spec.ts";
 import type { StructuredReporterKind } from "./goal/types.ts";
 import { parseCommandArgs } from "./tools-runner.ts";
 import { buildFactoryRetro, emitPostmortemConstraints, skipUnchangedRun } from "./factory/reliability.ts";
@@ -833,6 +833,22 @@ function currentInitiative(rootDir: string): string | undefined {
   return id && fs.existsSync(path.join(rootDir, `.sdd/initiatives/${id}/context.yaml`)) ? id : undefined;
 }
 
+function readProjectIdReadonly(rootDir: string): string {
+  const cfgPath = resolveConfinedNoSymlink(rootDir, ".sdd/config.yaml", "project config");
+  const fd = fs.openSync(cfgPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  let raw: string;
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error("Project config '.sdd/config.yaml' is not a regular file.");
+    raw = fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+  const parsed = Bun.YAML.parse(raw) as { project?: { id?: unknown } } | null;
+  const id = typeof parsed?.project?.id === "string" ? parsed.project.id.trim() : "";
+  if (!id) throw new Error("Missing project.id in '.sdd/config.yaml'.");
+  return id;
+}
+
 async function main() {
   const { command, subcommand, positionals, flags } = parseArgs(process.argv.slice(2));
   const flagProblems = findFlagProblems(command, flags, positionals);
@@ -858,7 +874,8 @@ async function main() {
     console.log(runObserve(positionals.slice(1), { cwd: process.cwd(), path: typeof flags.path === "string" ? flags.path : undefined }));
     return;
   }
-  putSddOnPath();
+  const isReadonlyGoalSubcommand = command === "goal" && (subcommand === "scorecard" || subcommand === "digest" || subcommand === "mine" || subcommand === "dossier");
+  if (!isReadonlyGoalSubcommand) putSddOnPath();
   const rawCwd = process.cwd();
   const rootFlag = typeof flags.root === "string" ? flags.root : undefined;
   const resolvedProject = resolveActiveProjectRoot({ rootFlag, cwd: rawCwd });
@@ -886,7 +903,7 @@ async function main() {
       if (goalId) throw new Error(`'sdd goal ${subcommand}' is about all goals of the project, so it takes no goal id ('${goalId}').`);
       const { days = subcommand === "digest" ? 1 : 30 } = readGoalFlags(flags);
       const switches = readGoalSwitches(flags);
-      const scope = { rootDir, projectId: loadProject(rootDir).config.project.id, days };
+      const scope = { rootDir, projectId: readProjectIdReadonly(rootDir), days };
       if (subcommand === "digest") {
         const digest = buildShiftDigest(scope);
         console.log(switches.json ? JSON.stringify(digest, null, 2) : renderShiftDigest(digest));
@@ -1068,14 +1085,14 @@ async function main() {
         console.log(`  outcome ${p.outcomeId}: ${p.verdict}${p.reusedFromCache ? " (cached tree)" : ""} — ${p.summary}`);
       }
       for (const line of describeOversight(st)) console.log(line);
-      for (const line of summarizeEscalation(buildEscalationDossier({ rootDir, projectId: loadProject(rootDir).config.project.id, goalId }))) console.log(line);
+      for (const line of summarizeEscalation(buildEscalationDossier({ rootDir, projectId: readProjectIdReadonly(rootDir), goalId }))) console.log(line);
       return;
     }
 
     // Reads and nothing else: no lock, no upgrade of the database, no folder. So it also works while the goal runs
     if (subcommand === "dossier") {
       assertGoalExists(rootDir, goalId);
-      const dossier = buildEscalationDossier({ rootDir, projectId: loadProject(rootDir).config.project.id, goalId });
+      const dossier = buildEscalationDossier({ rootDir, projectId: readProjectIdReadonly(rootDir), goalId });
       console.log(on.json ? JSON.stringify(dossier, null, 2) : renderEscalationDossier(dossier));
       if (dossier.state === "unreadable") process.exit(1);
       return;

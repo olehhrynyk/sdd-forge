@@ -3,6 +3,7 @@ import path from "node:path";
 import { findFrameworkRoot } from "../evolve.ts";
 import { addInboxItem } from "../evolve-inbox.ts";
 import { atomicWriteFileSync, locateGlobalStateDir } from "../factory/concurrency.ts";
+import { RunError } from "../factory/problems.ts";
 import { redactSensitiveText } from "../factory/ui-model.ts";
 import { isKnownModel, isNewerModel, parseModelId, readCurrentDefaultModels } from "../latest-models.ts";
 import { runCommand } from "../run-command.ts";
@@ -68,18 +69,59 @@ interface ModelBaseline {
   lastBump: { at: string; models: Record<string, string> } | null;
 }
 
-const baselineFile = (): string => path.join(locateGlobalStateDir(), "model-ablation-baseline.json");
+const NO_FOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+const isSystemAlias = (dir: string): boolean => {
+  if (process.platform !== "darwin" || path.dirname(dir) !== "/") return false;
+  const name = dir.slice(1);
+  return (name === "tmp" || name === "var" || name === "etc") && fs.readlinkSync(dir) === `private/${name}`;
+};
+
+/** Rejects symlinked ancestors and targets before reading or writing `model-ablation-baseline.json`. */
+function assertSafeBaselinePath(): string {
+  const dir = locateGlobalStateDir();
+  const file = path.join(dir, "model-ablation-baseline.json");
+  const ancestors: string[] = [];
+  for (let cur = dir; ; cur = path.dirname(cur)) {
+    ancestors.push(cur);
+    if (path.dirname(cur) === cur) break;
+  }
+  for (const ancestor of ancestors.reverse()) {
+    const st = fs.lstatSync(ancestor, { throwIfNoEntry: false });
+    if (!st) break;
+    if (st.isSymbolicLink()) {
+      if (isSystemAlias(ancestor)) continue;
+      throw new RunError("check-failed", `Refused symlinked ancestor '${ancestor}' for model baseline.`);
+    }
+    if (!st.isDirectory()) throw new RunError("check-failed", `Expected directory at '${ancestor}' for model baseline.`);
+  }
+  const target = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (target) {
+    if (target.isSymbolicLink()) throw new RunError("check-failed", `Refused symlinked model baseline '${file}'.`);
+    if (!target.isFile()) throw new RunError("check-failed", `Expected regular file for model baseline '${file}'.`);
+  }
+  return file;
+}
+
 const knownModels = (value: unknown): Record<string, string> =>
   Object.fromEntries(Object.entries((value ?? {}) as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === "string" && isKnownModel(entry[1]) && parseModelId(entry[1])?.family === entry[0]));
 
 function readBaseline(): ModelBaseline | null {
   try {
-    const { recordedAt, models, lastBump } = JSON.parse(fs.readFileSync(baselineFile(), "utf8")) as Partial<ModelBaseline>;
+    const file = assertSafeBaselinePath();
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW);
+    let raw: string;
+    try {
+      if (!fs.fstatSync(fd).isFile()) return null;
+      raw = fs.readFileSync(fd, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    const { recordedAt, models, lastBump } = JSON.parse(raw) as Partial<ModelBaseline>;
     const known = knownModels(models);
     if (Object.keys(known).length === 0) return null;
     return { recordedAt: String(recordedAt), models: known, lastBump: lastBump && Number.isFinite(Date.parse(lastBump.at)) ? { at: new Date(lastBump.at).toISOString(), models: knownModels(lastBump.models) } : null };
   } catch {
-    return null; // Nobody recorded one, or it is damaged: then nobody can say what changed
+    return null; // Nobody recorded one, or it is damaged or symlinked: then nobody can say what changed
   }
 }
 
@@ -91,6 +133,7 @@ const bumpsSince = (baseline: ModelBaseline | null, models: Record<string, strin
 
 /** Remembers the default models of today, so that the next upgrade is noticed. */
 export function recordModelBaseline(now: Date = new Date(), models: Record<string, string> = readCurrentDefaultModels()): void {
+  const file = assertSafeBaselinePath();
   const before = readBaseline();
   const bumps = bumpsSince(before, models);
   const recordedAt = now.toISOString();
@@ -100,8 +143,9 @@ export function recordModelBaseline(now: Date = new Date(), models: Record<strin
     models: { ...models, ...before?.models, ...Object.fromEntries(bumps.map(({ family, to }) => [family, to])) },
     lastBump: bumps.length > 0 ? { at: recordedAt, models: Object.fromEntries(bumps.map(({ family, to }) => [family, to])) } : (before?.lastBump ?? null),
   };
-  fs.mkdirSync(path.dirname(baselineFile()), { recursive: true });
-  atomicWriteFileSync(baselineFile(), `${JSON.stringify(baseline, null, 2)}\n`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  assertSafeBaselinePath();
+  atomicWriteFileSync(file, `${JSON.stringify(baseline, null, 2)}\n`);
 }
 
 // --- Deliveries -------------------------------------------------------------------------------------------------------
@@ -109,6 +153,7 @@ export function recordModelBaseline(now: Date = new Date(), models: Record<strin
 const ENGINES = ["sdd-full", "direct-fix", "code-node", "poc"] as const satisfies readonly GoalGroupEngine[];
 const engineIn = (name: string): GoalGroupEngine | undefined => ENGINES.find((engine) => engine === name);
 const isRepairGroup = (groupId: string): boolean => groupId.startsWith("__repair_");
+const isRepairStep = (stepId: string): boolean => /^(?:pre_merge_review:)?(?:wave_fix|phase_fix|fix_cycle|verify_fix)(?::|$)/i.test(stepId);
 const INTERVENTIONS: ReadonlySet<GoalFrictionEventKind> = new Set(["goal_reopen", "pin_override", "oversize_hit", "plan_edit"]);
 
 /** What a call cost, or what is set aside for it as long as nobody knows. An abandoned one counts in full. */
@@ -412,7 +457,7 @@ export function buildScorecardOf(facts: GoalFacts[], { days, now = new Date(), f
     const { run, effects } = read;
     for (const e of effects.filter((effect) => isIn(effect.updatedAt))) {
       spend(engineOf(read, e), costOf(e));
-      if (e.status === "abandoned" || isRepairGroup(e.groupId)) retryUsd += costOf(e);
+      if (e.status === "abandoned" || isRepairGroup(e.groupId) || isRepairStep(e.stepId)) retryUsd += costOf(e);
     }
     // Nobody wrote down its calls
     if (run && effects.length === 0 && !runs.some((r) => r.goal.read === read && r.runId === run.runId) && isIn(run.updatedAt)) spend(undefined, run.spentUsd);
