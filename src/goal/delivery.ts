@@ -319,7 +319,7 @@ interface Publication {
 }
 
 /** The open PR of this branch, if any. A closed or merged one is history. An empty list is distinct from a failed lookup. */
-function existingPr(opts: PublicationOptions & { expectedRepo: string }): Publication | null {
+function existingPr(opts: Omit<PublicationOptions, "title" | "body"> & { expectedRepo: string }): Publication | null {
   const { branchName, baseBranch, provider, candidateSha } = opts;
   const github = provider === "github";
   const cmd = github
@@ -341,6 +341,13 @@ function existingPr(opts: PublicationOptions & { expectedRepo: string }): Public
     return { prRepo: opts.expectedRepo, prId, prUrl, prHeadSha: candidateSha, reusedExisting: true };
   }
   return null;
+}
+
+/** The open PR of this candidate that an interrupted run left, if any. Asks the provider and changes nothing. */
+export function findFrozenCandidatePr(opts: Omit<PublicationOptions, "title" | "body"> & { expectedRepo: string }): Publication | null {
+  const actual = resolveEffectiveRemoteIdentity(opts.workDir, opts.remote ?? "origin", opts.runCmd);
+  if (actual !== opts.expectedRepo) throw new Error(`PR remote repository changed: expected '${opts.expectedRepo}', got '${actual}'.`);
+  return existingPr(opts);
 }
 
 export function publishFrozenCandidatePr(opts: PublicationOptions): Publication {

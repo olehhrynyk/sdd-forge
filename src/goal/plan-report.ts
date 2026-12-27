@@ -7,7 +7,8 @@ import type { ArchitectDrafts } from "./architect.ts";
 import { decodeObserverHint, isArtifactOnlyEngine } from "./engines/artifacts.ts";
 import { defaultReportPath, withPocRole } from "./engines/poc.ts";
 import { findModeATransitiveArtifactWarnings } from "./plan.ts";
-import type { GoalGroupRecord, GoalGroupSpec, GoalObserverEventRecord, GoalSpec, GoalSteeringNoteRecord } from "./types.ts";
+import { hasExpired } from "./store.ts";
+import type { GoalApprovalRecord, GoalGroupRecord, GoalGroupSpec, GoalObserverEventRecord, GoalSpec, GoalSteeringNoteRecord } from "./types.ts";
 
 /** What a person has to see before they approve `gate_plan`: from then on these commands run on their machine, and this is what it may cost. */
 
@@ -150,6 +151,14 @@ export function describeGroupDelivery(g: GoalGroupRecord): string[] {
 }
 
 /** For `sdd goal status`: what a person said while the goal ran, and what the observer decided. */
+/** Until when the approvals of `sdd goal status` count, for those that have an end: the newest of each gate and group. */
+export function describeApprovalEnds(approvals: GoalApprovalRecord[], now = new Date()): string[] {
+  const newest = new Map(approvals.map((a) => [JSON.stringify([a.gateId, a.groupId ?? null]), a]));
+  return [...newest.values()].flatMap((a) =>
+    a.expiresAt ? [`  approval ${a.gateId}${a.groupId ? ` of group ${a.groupId}` : ""} by ${oneLine(a.actor)} (${a.candidateSha.slice(0, 8)}): ${hasExpired(a, now) ? "counted" : "counts"} until ${a.expiresAt}`] : [],
+  );
+}
+
 export function describeOversight({ steeringNotes, observerEvents }: { steeringNotes: GoalSteeringNoteRecord[]; observerEvents: GoalObserverEventRecord[] }): string[] {
   return [
     ...steeringNotes.map((n) => `  note #${n.id} for ${n.groupId ? `group ${n.groupId}` : "the whole goal"} by ${oneLine(n.actor)}, ${n.consumedAt ? `given to ${n.consumedByGroup}` : "not given to an agent yet"}: ${oneLine(n.note)}`),

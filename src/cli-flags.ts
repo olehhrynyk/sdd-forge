@@ -1,5 +1,5 @@
 import { readLockfileHashes } from "./factory/lockfiles.ts";
-import { MAX_PARALLEL_GROUPS, VALID_OBSERVER_MODES } from "./goal/spec.ts";
+import { isApprovalTtl, MAX_APPROVAL_TTL_HOURS, MAX_PARALLEL_GROUPS, VALID_OBSERVER_MODES } from "./goal/spec.ts";
 import { isStopAt } from "./goal/stop-clock.ts";
 import { type GoalDeliveryMode, type ObserverMode, RECORD_EVIDENCE_MODES, type RecordEvidenceMode } from "./goal/types.ts";
 
@@ -66,7 +66,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
       "verifier-driver", "model", "effort", "preset", "max-cost", "max-cost-usd", "max-base-refreshes", "max-parallel",
       "gate", "actor", "note", "command", "pin", "reporter-kind", "reporter-out", "test-ids",
       "delivery", "provider", "remote", "group", "allow-manifests", "allow-lockfile-hash", "observer-mode", "record-evidence", "stop-at",
-      "days",
+      "days", "expires-in",
     ],
     toggle: [...GOAL_SWITCHES, TIE_BREAKER],
   },
@@ -82,7 +82,7 @@ export const ALL_FLAGS = new Set<string>([
   "allow-lockfile-hash", "allow-manifests", "allow-pin-update", "allow-same-vendor-review", "allow-unknown",
   "answerer-driver", "answers-json", "apply", "approve", "architect", "auto-approve", "auto-resolve-conflicts", "autonomous", "base", "cache-dir",
   "catalog", "check", "command", "context-graph", "continue", "contract", "control", "critique", "dag", "dag-out", "days", "db", "delivery", "domain", "done",
-  "driver", "dry-run", "effort", "emit-constraints", "emit-plan", "engine", "export", "factory", "factory-runner", "file",
+  "driver", "dry-run", "effort", "emit-constraints", "emit-plan", "engine", "expires-in", "export", "factory", "factory-runner", "file",
   "fixtures", "force", "from", "gate", "goal", "group", "hook", "id", "if-changed", "implementer-driver", "incidents",
   "init-template", "initiative", "initiatives", "install-hook", "json", "judge-driver", "live", "max-base-refreshes", "max-concurrent",
   "max-cost", "max-cost-usd", "max-parallel", "max-proposals", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
@@ -141,6 +141,8 @@ export interface GoalFlagValues {
   stopAt?: string;
   /** How far `scorecard`, `digest` and `mine` look back. */
   days?: number;
+  /** For how many hours an approval counts. */
+  expiresInHours?: number;
   /** SHA-256 by the path of the lockfile. */
   allowLockfileHashes?: Record<string, string>;
 }
@@ -188,6 +190,7 @@ function parseGoalFlags(flags: Record<string, string | boolean>): { values: Goal
       recordEvidence: read("record-evidence", RECORD_EVIDENCE_MODES.join(" | "), (raw) => RECORD_EVIDENCE_MODES.find((mode) => mode === raw)),
       stopAt: read("stop-at", "a time of the day as HH:MM, for example 07:00", (raw) => (isStopAt(raw) ? raw : undefined)),
       days: read("days", `a whole number from 1 to ${MAX_DAYS}`, (raw) => (/^[1-9]\d{0,3}$/.test(raw) && Number(raw) <= MAX_DAYS ? Number(raw) : undefined)),
+      expiresInHours: read("expires-in", `a whole number of hours from 1 to ${MAX_APPROVAL_TTL_HOURS}, for example 24`, (raw) => (/^\d+$/.test(raw) && isApprovalTtl(Number(raw)) ? Number(raw) : undefined)),
       allowLockfileHashes,
     },
     problems,

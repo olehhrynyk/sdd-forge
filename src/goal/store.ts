@@ -6,7 +6,7 @@ import path from "node:path";
 import { locateRepoStateDir } from "../factory/concurrency.ts";
 import { isProblemCode, RunError, type ProblemCode } from "../factory/problems.ts";
 import { runCommand } from "../run-command.ts";
-import { canonicalJson, sha256Text } from "./spec.ts";
+import { canonicalJson, isApprovalTtl, MAX_APPROVAL_TTL_HOURS, sha256Text } from "./spec.ts";
 import { GOAL_FRICTION_EVENT_KINDS, GOAL_FRICTION_METADATA, PREVENTABLE_AT, ROOT_CAUSE_CATEGORIES } from "./types.ts";
 import type {
   EffectClass,
@@ -48,8 +48,8 @@ import type {
   SettledFindingRecord,
 } from "./types.ts";
 
-/** Kept in `PRAGMA user_version`. */
-export const GOAL_DB_VERSION = 9;
+/** Kept in `PRAGMA user_version`. Version 10 is one column, but a program that does not know it would take an approval that has ended for a good one. */
+export const GOAL_DB_VERSION = 10;
 /** The group of everything a goal without an execution plan does. */
 export const DEFAULT_GROUP_ID = "default";
 export const PLAN_GATE_ID = "gate_plan";
@@ -91,6 +91,7 @@ const VERSION_7_COLUMNS: Record<string, Record<string, string>> = {
 };
 const ATTRIBUTION_COLUMNS = { preventable_at: "TEXT", root_cause_fingerprint: "TEXT", root_cause_category: "TEXT" };
 const VERSION_9_COLUMNS: Record<string, Record<string, string>> = { settled_findings: ATTRIBUTION_COLUMNS, provisional_findings: ATTRIBUTION_COLUMNS, goal_groups: { own_commits_json: "TEXT" } };
+const VERSION_10_COLUMNS: Record<string, Record<string, string>> = { approvals: { expires_at: "TEXT" } };
 const LATER_TABLES = ["goal_steering_notes", "goal_observer_events", "goal_friction_events", "evidence_recordings", "goal_delivery_history"];
 /** The columns of the delivery fields that `fields` names, with their values. */
 const deliveryColumnsIn = (fields: GoalGroupDeliveryFields): Array<{ column: string; value: string | number | null }> =>
@@ -276,6 +277,28 @@ export function buildGroupPrApprovalBinding(fields: GroupPrApprovalBinding): str
   const missing = Object.entries(binding).filter(([, value]) => value === undefined || value === null || value === "").map(([field]) => field);
   if (missing.length > 0) throw new RunError("settings", `The approval of a group needs ${missing.join(", ")}.`);
   return canonicalJson(binding);
+}
+
+/** Whether an approval has ended. A time that cannot be read counts as over. */
+export const hasExpired = ({ expiresAt }: Pick<GoalApprovalRecord, "expiresAt">, now: Date): boolean =>
+  expiresAt !== null && expiresAt !== undefined && !(now.getTime() < Date.parse(expiresAt));
+
+/** For the person who is asked to approve again. */
+export const describeExpired = (a: GoalApprovalRecord): string => `The approval by ${a.actor} of ${a.approvedAt} counted until ${a.expiresAt}.`;
+
+/** What identifies an approval. `hasCurrentApproval` says what each field means. */
+export interface ApprovalQuery {
+  goalId: string;
+  runId: string;
+  gateId: string;
+  groupId?: string | null;
+  candidateSha: string;
+  planRevision: number;
+  specSha: string;
+  verificationPlanSha: string | null;
+  executionPlanSha?: string | null;
+  verifiedBaseSha?: string | null;
+  bindingJson?: string | null;
 }
 
 /** Null for the whole goal. An empty id is refused: it would turn an approval of one group into one of everything. */
@@ -661,6 +684,7 @@ export function mapApprovalRow(row: Record<string, unknown>): GoalApprovalRecord
     bindingJson: textOrNull(row.binding_json),
     notes: textOrNull(row.notes),
     approvedAt: String(row.approved_at),
+    expiresAt: textOrNull(row.expires_at),
   };
 }
 
@@ -831,7 +855,7 @@ export class GoalStore {
     const hasAll =
       this.schemaVersion() === GOAL_DB_VERSION && this.columnsOf("goal_runs").has("pending_combination_json") &&
       this.columnsOf("settled_findings").has("integrated_sha") && this.columnsOf("effects").has("provider_cap_usd") &&
-      [...Object.entries(VERSION_7_COLUMNS), ...Object.entries(VERSION_9_COLUMNS)].every(([table, columns]) => {
+      [VERSION_7_COLUMNS, VERSION_9_COLUMNS, VERSION_10_COLUMNS].flatMap((columns) => Object.entries(columns)).every(([table, columns]) => {
         const present = this.columnsOf(table);
         return Object.keys(columns).every((column) => present.has(column));
       }) &&
@@ -852,6 +876,7 @@ export class GoalStore {
         this.upgradeToVersion7();
         this.upgradeToVersion8();
         this.upgradeToVersion9();
+        for (const [table, columns] of Object.entries(VERSION_10_COLUMNS)) this.addColumns(table, columns);
         this.db.exec(`PRAGMA user_version = ${GOAL_DB_VERSION};`);
       })
       .immediate();
@@ -2014,22 +2039,28 @@ export class GoalStore {
     verifiedBaseSha?: string | null;
     bindingJson?: string | null;
     notes?: string;
+    /** Left out: it has no end. */
+    ttlHours?: number;
   }): GoalApprovalRecord {
+    const { ttlHours, ...given } = input;
+    if (ttlHours !== undefined && !isApprovalTtl(ttlHours)) throw new RunError("settings", `An approval counts for a whole number of hours from 1 to ${MAX_APPROVAL_TTL_HOURS}, not ${JSON.stringify(ttlHours)}.`);
+    const now = this.now();
     const record = {
-      ...input,
+      ...given,
       groupId: approvalGroup(input.groupId),
       executionPlanSha: input.executionPlanSha ?? null,
       verifiedBaseSha: input.verifiedBaseSha ?? null,
       bindingJson: canonicalBinding(input.bindingJson),
       notes: input.notes ?? null,
-      approvedAt: this.now().toISOString(),
+      approvedAt: now.toISOString(),
+      expiresAt: ttlHours === undefined ? null : new Date(now.getTime() + ttlHours * 3_600_000).toISOString(),
     };
     const res = this.db
       .query(`
         INSERT INTO approvals (
           goal_id, run_id, gate_id, group_id, actor, candidate_sha, plan_revision, spec_sha,
-          verification_plan_sha, execution_plan_sha, verified_base_sha, binding_json, notes, approved_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          verification_plan_sha, execution_plan_sha, verified_base_sha, binding_json, notes, approved_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         record.goalId,
@@ -2046,6 +2077,7 @@ export class GoalStore {
         record.bindingJson,
         record.notes,
         record.approvedAt,
+        record.expiresAt,
       );
     return { id: Number(res.lastInsertRowid), ...record };
   }
@@ -2054,21 +2086,21 @@ export class GoalStore {
    * The newest approval of exactly this candidate in this run. `executionPlanSha` and `verifiedBaseSha` have to match as well
    * when they are given; `null` matches only an approval that was recorded without one. A binding always has to match, also
    * when only one side has it: who approved a pull request to one place did not approve it to every place. The same goes for
-   * the group: without `groupId` only an approval of the whole goal counts, and with it only one of that very group.
+   * the group: without `groupId` only an approval of the whole goal counts, and with it only one of that very group. One
+   * that has ended does not count, and no older one takes its place: the newest is what the person said last.
    */
-  hasCurrentApproval(query: {
-    goalId: string;
-    runId: string;
-    gateId: string;
-    groupId?: string | null;
-    candidateSha: string;
-    planRevision: number;
-    specSha: string;
-    verificationPlanSha: string | null;
-    executionPlanSha?: string | null;
-    verifiedBaseSha?: string | null;
-    bindingJson?: string | null;
-  }): GoalApprovalRecord | null {
+  hasCurrentApproval(query: ApprovalQuery): GoalApprovalRecord | null {
+    const approval = this.newestApproval(query);
+    return approval && !hasExpired(approval, this.now()) ? approval : null;
+  }
+
+  /** The approval that `hasCurrentApproval` would give if it had not ended. Null: it still counts, or there never was one. */
+  expiredApproval(query: ApprovalQuery): GoalApprovalRecord | null {
+    const approval = this.newestApproval(query);
+    return approval && hasExpired(approval, this.now()) ? approval : null;
+  }
+
+  private newestApproval(query: ApprovalQuery): GoalApprovalRecord | null {
     const bound: Array<[column: string, value: string | number | null | undefined]> = [
       ["goal_id", query.goalId],
       ["gate_id", query.gateId],

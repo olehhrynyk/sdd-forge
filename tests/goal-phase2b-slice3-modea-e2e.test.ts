@@ -934,6 +934,41 @@ describe("8: a program that is killed", () => {
     expect(groupSaved("b")).toMatchObject({ deliveryPhase: "pr_open", retargetIntentJson: null, prBaseBranch: "main" });
   }, SLOW);
 
+  test("an approval that has ended opens nothing, and what it had begun waits for another one", async () => {
+    const later = (hours: number) => ({ now: () => new Date(Date.now() + hours * 3_600_000) });
+    await plannedGoal({ groups: STACK, policy: { approval_ttl_hours: 24 } });
+    await run({ mockHandler: workers().mockHandler });
+    const { expiresAt } = approve("a");
+    const late = await run(later(25));
+    expect(late.run).toMatchObject({ status: "WAITING_FOR_HUMAN", problemCode: null });
+    expect(late.run.problemDetail).toContain(`counted until ${expiresAt}. To go on, run 'sdd goal approve --id g --gate gate_open_pr --group a`);
+    await crashAfter((patch) => Boolean(patch.publicationIntentJson), () => run());
+    await run(later(25));
+    expect(groupSaved("a")).toMatchObject({ deliveryPhase: "verified_ready", publicationIntentJson: null, prId: null });
+    expect([server.count("create"), server.count("push")]).toEqual([0, 0]);
+
+    // Opened in time, and only not saved
+    await crashAfter((patch) => patch.deliveryPhase === "pr_open", () => run());
+    approve("b");
+    await run();
+    expect(phases()).toEqual({ a: "pr_open", b: "pr_open" });
+    server.squash("a");
+    await run();
+    approve("b", { expiresInHours: 1 });
+    await crashAfter((patch) => patch.retargetIntentJson?.includes('"stage":"head_pushed"') ?? false, () => run());
+    const pushes = server.count("push");
+    const waiting = await run(later(2));
+    expect(waiting.run).toMatchObject({ status: "WAITING_FOR_HUMAN", problemCode: null });
+    expect(waiting.run.problemDetail).toContain("to finish sending PR #78");
+    // The head that is there already is still known as its own
+    expect(groupSaved("b")).toMatchObject({ deliveryPhase: "retarget_pending", deliveryProblemCode: null, retargetIntentJson: expect.stringContaining("head_pushed") });
+    expect([server.of("b").baseRefName === "main", server.count("edit"), server.count("push")]).toEqual([false, 0, pushes]);
+    approve("b");
+    expect((await run(later(2))).run.status).toBe("PR_OPEN");
+    expect(server.of("b")).toMatchObject({ baseRefName: "main", isDraft: false, headRefOid: groupSaved("b").candidateSha! });
+    expect(server.count("push")).toBe(pushes);
+  }, SLOW);
+
   test("while a group is brought onto the base branch counts that once", async () => {
     await stacked();
     server.squash("a");

@@ -79,6 +79,11 @@ export interface GoalPolicyConfig {
   auto_resolve_conflicts?: boolean;
   /** Whether an agent of another vendor is asked when a reviewer blocks the same work twice. Left out: the project decides, and it is on by default. */
   review_tie_breaker?: boolean;
+  /**
+   * For how many hours an approval counts that lets a candidate leave (`gate_open_pr`, `gate_6_promote`). When nothing was
+   * done with it by then, somebody has to approve again. Left out: it counts for as long as the candidate is the same.
+   */
+  approval_ttl_hours?: number;
 }
 
 export interface GoalSpec {
@@ -723,6 +728,8 @@ export interface GoalApprovalRecord {
   bindingJson?: string | null;
   notes: string | null;
   approvedAt: string;
+  /** From then on it does not count any more. Null: it has no end. */
+  expiresAt?: string | null;
 }
 
 // --- Root causes and what a goal had to be helped with ----------------------------------------------------------------

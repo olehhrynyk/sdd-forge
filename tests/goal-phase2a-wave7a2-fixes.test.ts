@@ -149,7 +149,7 @@ describe("Version 4 of the goal's database", () => {
 
       for (let time = 0; time < 2; time++) {
         openStore();
-        expect([GOAL_DB_VERSION, versionOf()]).toEqual([9, 9]);
+        expect([GOAL_DB_VERSION, versionOf()]).toEqual([10, 10]);
         expect(columnsOf("provisional_findings")).toEqual(["run_id", "plan_revision", "group_id", "initiative_id", "file_path", "category", "summary", "fingerprint", "created_at", "preventable_at", "root_cause_fingerprint", "root_cause_category"]);
         expect(columnsOf("goal_groups")).toContain("artifact_digests_json");
         expect(store.getRun(GOAL)).toMatchObject({ candidateSha: "cand", spentUsd: 2.5, supersededPrIdsJson: null });

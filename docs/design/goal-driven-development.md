@@ -1,6 +1,6 @@
 # Goal & Outcome-Driven Development — Implementation RFC (v4.1)
 
-> **Status:** Step 0 prerequisite fixes, **Phase 1**, and **Phase 2A** implemented & verified (`PRAGMA user_version = 4` SQLite store, draft-only Architect + serial DAG, `direct-fix` engine, frozen-candidate Mode B PR delivery + merge-only base-refresh, pure `baseSha` Context-Graph, and SQLite cross-group settled findings). Slices 1 to 4 of **Phase 2B** are implemented as well (`PRAGMA user_version = 8`): intent restatement and truth map, independent groups that are built at the same time (`--max-parallel`, default 1), a pull request for each group (`--delivery mode_a_prs`), and the service harness, group observer, `sdd goal steer` and bounded `conflict_resolver`. Slice 5 of Phase 2B (artifact groups, specialist lenses) and all four slices of **Phase 3** (`PRAGMA user_version = 9`: root causes and `sdd goal dossier`; recordings of failed browser checks and `--stop-at`; receipts of test runs and goals in `sdd factory ui`; `sdd goal scorecard`, `digest` and `mine`) are implemented too. Phase 4 remains planned below.
+> **Status:** Step 0 prerequisite fixes, **Phase 1**, and **Phase 2A** implemented & verified (`PRAGMA user_version = 4` SQLite store, draft-only Architect + serial DAG, `direct-fix` engine, frozen-candidate Mode B PR delivery + merge-only base-refresh, pure `baseSha` Context-Graph, and SQLite cross-group settled findings). Slices 1 to 4 of **Phase 2B** are implemented as well (`PRAGMA user_version = 8`): intent restatement and truth map, independent groups that are built at the same time (`--max-parallel`, default 1), a pull request for each group (`--delivery mode_a_prs`), and the service harness, group observer, `sdd goal steer` and bounded `conflict_resolver`. Slice 5 of Phase 2B (artifact groups, specialist lenses) and all four slices of **Phase 3** (`PRAGMA user_version = 9`: root causes and `sdd goal dossier`; recordings of failed browser checks and `--stop-at`; receipts of test runs and goals in `sdd factory ui`; `sdd goal scorecard`, `digest` and `mine`) are implemented too. Of **Phase 4** (`PRAGMA user_version = 10`), slice 1 is implemented: approvals that end. The rest is planned below.
 
 ---
 
@@ -386,6 +386,21 @@ The checkpoint (`<git common dir>/sdd-test-checkpoint.json`) keeps a digest for 
     | The same proposal again | Is not written while one with the same words waits in the inbox, also when the counts have changed. |
     | The Goals tab of `sdd factory ui` | Begins with the scorecard of the last 30 days, in numbers only. |
 - **Phase 4:**
+  - **Approvals That End (implemented, Slice 1):** `tests/goal-phase4-slice1-approval-ttl.test.ts` keeps it, with the tests of both ways to deliver (`goal-phase2a-wave7b-e2e`, `goal-phase2b-slice3-modea-e2e`).
+
+    | Setting | What it does |
+    |---|---|
+    | `policy.approval_ttl_hours` in `goal.yaml` | For how many hours an approval counts, 1 to 8760. Left out: for as long as the candidate is the same, as before. |
+    | `sdd goal approve --expires-in <hours>` | The same for one approval. May be less than `goal.yaml` says, never more. |
+
+    | Part | What holds |
+    |---|---|
+    | Which approvals | Those that let a candidate leave: `gate_open_pr` and `gate_6_promote`, whatever the `undo_tier` of the groups is, so a `NO_UNDO` change is always among them. A plan, a dependency, a group that is too large and the sign-off of an outcome let nothing leave, so their approvals have no end. |
+    | The end | `expires_at` is saved with the approval. At that moment it is over, and so is one whose time cannot be read. The newest approval counts, so an older one without an end does not come back. |
+    | When it is over | The goal keeps its verified candidate and asks again, with the time at which the approval ended. No agent runs. `sdd goal status` shows until when an approval counts, and the dossier names the command. |
+    | What was done in time | Stays: a PR that is open is observed and verified after its merge, and a goal that was handed over stays `HANDED_OFF`. |
+    | After a crash | A PR that was opened and only not saved is found and taken. When there is none, none is opened. A PR that was half on its way to another target waits where it is, and a new approval finishes it. |
+    | Version 10 of the database | One column, `approvals.expires_at`. An earlier version of sdd would not see it and take an approval that is over for a good one, so it refuses the database instead. |
+  - **Order of what is left:** (2) the fix ladder of `sdd evolve`; (3) limits for goals that nobody watches: money and number of runs of all goals in the last 24 hours, and a wakeup by an event; (4) `contained`; (5) Environment Resolvers and `RemoteNodeTarget`. The last two let agents reach more than this computer, so they come after the limits.
   - **Containment & External Resolvers:** `contained` (Docker/Podman isolation) & `RemoteNodeTarget`, operator-approved extensible Environment Resolvers (DBs, social networks, APIs, cloud/K8s), and optional event-driven webhook/event wakeup calling `sdd goal resume <id>` on PR merge/close (`$0` idle polling).
-  - **Optional Approval TTL:** Configurable `expires_at` TTL on `gate_open_pr` and `NO_UNDO` approvals in `state.sqlite` so stale unexecuted approvals expire fail-closed.
   - **Hard-Over-Soft Continuous Learning (`PostRunProposalBundle` & `sdd evolve`):** Enforce a **5-level fix ladder** — *(1) remove step / schema constraint → (2) hard deterministic guard/gate → (3) automated checker/eval → (4) single skill line → (5) `.sdd/constitution.md`* — requiring justification for why the level above cannot work plus an explicit **zero-sum deletion target** whenever adding skill lines; ROI-gated Brain FTS/PoC cache and redacted `sdd evolve` feedback loop.

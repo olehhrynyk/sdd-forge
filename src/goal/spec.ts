@@ -35,6 +35,9 @@ const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;
 export const SAFE_GOAL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 /** The highest `policy.max_parallel_groups` and `--max-parallel`. */
 export const MAX_PARALLEL_GROUPS = 32;
+/** The highest `policy.approval_ttl_hours` and `--expires-in`: a year. */
+export const MAX_APPROVAL_TTL_HOURS = 8_760;
+export const isApprovalTtl = (hours: unknown): hours is number => typeof hours === "number" && Number.isInteger(hours) && hours >= 1 && hours <= MAX_APPROVAL_TTL_HOURS;
 
 export function sha256Text(text: string): string {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
@@ -186,7 +189,7 @@ export function validateGoalSpec(raw: unknown): GoalSpec {
   }
 
   if (obj.policy && typeof obj.policy === "object" && !Array.isArray(obj.policy)) {
-    const { max_parallel_groups: parallel, observer_mode: observerMode, auto_resolve_conflicts: autoResolve, review_tie_breaker: tieBreaker } = obj.policy as Record<string, unknown>;
+    const { max_parallel_groups: parallel, observer_mode: observerMode, auto_resolve_conflicts: autoResolve, review_tie_breaker: tieBreaker, approval_ttl_hours: approvalTtl } = obj.policy as Record<string, unknown>;
     if (parallel !== undefined && !(typeof parallel === "number" && Number.isInteger(parallel) && parallel >= 1 && parallel <= MAX_PARALLEL_GROUPS)) {
       throw new RunError("settings", `goal.yaml '${id}' policy.max_parallel_groups must be a whole number from 1 to ${MAX_PARALLEL_GROUPS}, not ${JSON.stringify(parallel)}.`);
     }
@@ -198,6 +201,9 @@ export function validateGoalSpec(raw: unknown): GoalSpec {
     }
     if (tieBreaker !== undefined && typeof tieBreaker !== "boolean") {
       throw new RunError("settings", `goal.yaml '${id}' policy.review_tie_breaker must be true or false, not ${JSON.stringify(tieBreaker)}.`);
+    }
+    if (approvalTtl !== undefined && !isApprovalTtl(approvalTtl)) {
+      throw new RunError("settings", `goal.yaml '${id}' policy.approval_ttl_hours must be a whole number from 1 to ${MAX_APPROVAL_TTL_HOURS}, not ${JSON.stringify(approvalTtl)}.`);
     }
   }
 

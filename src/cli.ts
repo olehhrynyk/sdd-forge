@@ -89,6 +89,8 @@ import {
   approveGoalPlan,
   assertGoalExists,
   getGoalStatus,
+  LOCAL_HANDOFF_GATE_ID,
+  OPEN_PR_GATE_ID,
   OSS_GATE_ID,
   planGoalWithArchitect,
   reopenGoalDelivery,
@@ -96,7 +98,7 @@ import {
   steerGoal,
 } from "./goal/coordinator.ts";
 import { PLAN_GATE_ID } from "./goal/architect.ts";
-import { describeGroupDelivery, describeOversight, estimateGroups, formatDraftedPlan } from "./goal/plan-report.ts";
+import { describeApprovalEnds, describeGroupDelivery, describeOversight, estimateGroups, formatDraftedPlan } from "./goal/plan-report.ts";
 import { buildEscalationDossier, renderEscalationDossier, summarizeEscalation } from "./goal/root-cause.ts";
 import { mineGoalFriction, renderFrictionMining } from "./goal/friction-miner.ts";
 import { buildGoalScorecard, buildShiftDigest, presentFrameworkRoot, queueAblations, renderGoalScorecard, renderShiftDigest } from "./goal/scorecard.ts";
@@ -275,7 +277,7 @@ Usage:
   bun src/cli.ts goal init --id <id> [--title "<t>"] [--goal "<g>"] [--base <branch>] [--max-cost <usd>]
   bun src/cli.ts goal plan --id <id> --architect [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--driver <id>] [--max-cost <usd>] [--json]
   bun src/cli.ts goal plan --id <id> --command "<argv>" [--pin <files>] [--test-ids <ids>] [--reporter-kind <kind>] [--reporter-out <file>]
-  bun src/cli.ts goal approve --id <id> [--gate <gate_plan|gate_oss_adoption|gate_group_oversize|gate_6_promote|gate_open_pr|outcome:<id>>] [--actor <name>] [--group <id>] [--allow-manifests <files>] [--allow-lockfile-hash <path>=<sha256>,...] [--ack-baseline-pass] [--allow-pin-update] [--note "<why>"]
+  bun src/cli.ts goal approve --id <id> [--gate <gate_plan|gate_oss_adoption|gate_group_oversize|gate_6_promote|gate_open_pr|outcome:<id>>] [--actor <name>] [--group <id>] [--allow-manifests <files>] [--allow-lockfile-hash <path>=<sha256>,...] [--ack-baseline-pass] [--allow-pin-update] [--expires-in <hours>] [--note "<why>"]
   bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--observer-mode <fast_path|adaptive|every_step>] [--auto-resolve-conflicts] [--review-tie-breaker=<true|false>] [--record-evidence <off|on_ui_failure|on_escalation>] [--stop-at <HH:MM>] [--no-proof-cache] [--json]
   bun src/cli.ts goal reopen <id> [--group <id>] [--provider <github|gitlab>] [--remote <name>]
   bun src/cli.ts goal steer <id> --note "<guidance>" [--group <groupId>] [--actor <name>] [--json]
@@ -935,6 +937,9 @@ async function main() {
     if (chosen.allowLockfileHashes && !(subcommand === "approve" && flags.gate === OSS_GATE_ID)) {
       throw new Error(`--allow-lockfile-hash is part of an approval: sdd goal approve --id ${goalId} --gate ${OSS_GATE_ID} --allow-lockfile-hash <path>=<sha256>`);
     }
+    if (chosen.expiresInHours !== undefined && !(subcommand === "approve" && flags.gate !== PLAN_GATE_ID && flags.gate !== OSS_GATE_ID)) {
+      throw new Error(`--expires-in is part of an approval that lets a candidate leave: sdd goal approve --id ${goalId} --gate <${OPEN_PR_GATE_ID}|${LOCAL_HANDOFF_GATE_ID}> --expires-in <hours>`);
+    }
     const remote = typeof flags.remote === "string" ? flags.remote.trim() : undefined;
 
     if (subcommand === "init") {
@@ -1084,6 +1089,7 @@ async function main() {
       for (const p of st.proofs) {
         console.log(`  outcome ${p.outcomeId}: ${p.verdict}${p.reusedFromCache ? " (cached tree)" : ""} — ${p.summary}`);
       }
+      for (const line of describeApprovalEnds(st.approvals)) console.log(line);
       for (const line of describeOversight(st)) console.log(line);
       for (const line of summarizeEscalation(buildEscalationDossier({ rootDir, projectId: readProjectIdReadonly(rootDir), goalId }))) console.log(line);
       return;
@@ -1137,10 +1143,11 @@ async function main() {
         actor,
         groupId: chosen.groupId,
         notes: typeof flags.note === "string" ? flags.note : undefined,
+        expiresInHours: chosen.expiresInHours,
         deliveryProvider: chosen.deliveryProvider,
         remote,
       });
-      console.log(`Recorded SQLite approval #${rec.id} for '${goalId}' gate=${rec.gateId}${rec.groupId ? ` group=${rec.groupId}` : ""} candidate=${rec.candidateSha.slice(0, 12)} by ${rec.actor}.`);
+      console.log(`Recorded SQLite approval #${rec.id} for '${goalId}' gate=${rec.gateId}${rec.groupId ? ` group=${rec.groupId}` : ""} candidate=${rec.candidateSha.slice(0, 12)} by ${rec.actor}${rec.expiresAt ? `, counts until ${rec.expiresAt}` : ""}.`);
       return;
     }
 

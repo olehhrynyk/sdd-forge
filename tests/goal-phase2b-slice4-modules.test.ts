@@ -94,7 +94,7 @@ describe("Version 9 of the goal's database", () => {
   const names = (type: "table" | "index") => inDatabase((db) => (db.query("SELECT name FROM sqlite_master WHERE type = ?").all(type) as Array<{ name: string }>).map((t) => t.name));
   const versionOf = () => inDatabase((db) => (db.query("PRAGMA user_version").get() as { user_version: number }).user_version);
   const expectUpgraded = () => {
-    expect([GOAL_DB_VERSION, versionOf()]).toEqual([9, 9]);
+    expect([GOAL_DB_VERSION, versionOf()]).toEqual([10, 10]);
     expect(names("table")).toEqual(expect.arrayContaining(["goal_steering_notes", "goal_observer_events"]));
     expect(names("index")).toEqual(expect.arrayContaining(["idx_steering_run", "idx_observer_run"]));
   };

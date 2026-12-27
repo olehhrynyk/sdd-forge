@@ -342,6 +342,79 @@ describe("Finding 2: no option skips gate_open_pr", () => {
   }, SLOW);
 });
 
+describe("Phase 4: an approval that has ended", () => {
+  const HOUR = 3_600_000;
+  const later = (hours: number) => ({ now: () => new Date(Date.now() + hours * HOUR) });
+
+  test("publishes nothing, says so, and a new one does; what is published stays so", async () => {
+    const { server, deliver } = await toDeliver();
+    const forADay = (over = {}) => approve(OPEN_PR_GATE_ID, { deliveryRunCmd: server.runCmd, expiresInHours: 24, ...over });
+    const approval = forADay();
+    expect(Date.parse(approval.expiresAt!) - Date.parse(approval.approvedAt)).toBe(24 * HOUR);
+    const late = await deliver(later(25));
+    expect(late.run).toMatchObject({ status: "VERIFIED", deliveryPhase: "none", prId: null });
+    expect(late.run.problemDetail).toContain(`The approval by lead of ${approval.approvedAt} counted until ${approval.expiresAt}. Run 'sdd goal approve --id g --gate gate_open_pr`);
+    expect(server.left()).toEqual([]);
+    expect(cli(["status", "--id", GOAL]).out).toContain(`counts until ${approval.expiresAt}`);
+
+    forADay({ expiresInHours: 48 });
+    expect((await deliver(later(25))).run).toMatchObject({ status: "PR_OPEN", prId: "77" });
+    expect((await deliver(later(500))).run).toMatchObject({ status: "PR_OPEN", prId: "77" });
+    server.squash(server.prs[0]);
+    expect((await deliver(later(500))).run.status).toBe("DELIVERED");
+  }, SLOW);
+
+  test("after a crash a PR that was opened in time is taken, one that was not is not opened, and without an answer nothing is claimed", async () => {
+    const { server, deliver, reopen } = await toDeliver();
+    approve(OPEN_PR_GATE_ID, { deliveryRunCmd: server.runCmd, expiresInHours: 1 });
+    // As a process leaves it that ends right before it pushes
+    change({ deliveryPhase: "pr_open", prHeadSha: saved().candidateSha });
+    server.down = true;
+    const silent = await deliver(later(2));
+    expect(silent.run).toMatchObject({ status: "ENVIRONMENT_FAILURE", deliveryPhase: "pr_open", prId: null });
+    expect(silent.run.problemDetail).toContain("Cannot tell whether a PR was opened before that");
+    server.down = false;
+    const refused = await deliver(later(2));
+    expect(refused.run).toMatchObject({ status: "WAITING_FOR_HUMAN", problemCode: "merge-refused", deliveryPhase: "pr_open", prId: null });
+    expect(refused.run.problemDetail).toContain("No PR was published. The approval by lead");
+    expect(server.left()).toEqual([]);
+
+    // It was opened, and only the number was not saved
+    expect((await deliver()).run).toMatchObject({ status: "PR_OPEN", prId: "77" });
+    const left = server.left().length;
+    change({ prId: null, prUrl: null });
+    expect((await deliver(later(2))).run).toMatchObject({ status: "PR_OPEN", prId: "77" });
+    expect(server.left()).toHaveLength(left);
+
+    // The same candidate again after a reopen: the old approval had its time
+    server.prs[0].state = "CLOSED";
+    expect((await deliver(later(2))).run.status).toBe("WAITING_FOR_HUMAN");
+    reopen();
+    expect((await deliver(later(2))).run).toMatchObject({ status: "VERIFIED", prId: null });
+  }, SLOW);
+
+  test("goal.yaml sets the time for a local handoff too; a person may ask for less, not for more, and only at these gates", async () => {
+    writeGoal();
+    const raw = Bun.YAML.parse(fs.readFileSync(goalFile("goal.yaml"), "utf8")) as { policy?: object };
+    fs.writeFileSync(goalFile("goal.yaml"), Bun.YAML.stringify({ ...raw, policy: { ...raw.policy, approval_ttl_hours: 12 } }, null, 2));
+    writePlans();
+    commitAll("goal");
+    expect((await run()).run.status).toBe("PLAN_GATE");
+    await approvePlan();
+    // Longer ago than the approval of the plan counts for anything: it has no end
+    expect((await run({ mockHandler: workers().handler, ...later(100) })).run.status).toBe("VERIFIED");
+    expect(() => approve("gate_6_promote", { expiresInHours: 13 })).toThrow("longer than the 12 hours that policy.approval_ttl_hours");
+    expect(() => approve("outcome:OUT-A", { expiresInHours: 1 })).toThrow("--expires-in is for approvals that let a candidate leave");
+    expect(cli(["approve", "--id", GOAL, "--gate", "gate_plan", "--expires-in", "2"])).toMatchObject({ code: 1, err: expect.stringContaining("--expires-in is part of an approval that lets a candidate leave") });
+    expect(cli(["approve", "--id", GOAL, "--actor", "lead", "--expires-in", "2"])).toMatchObject({ code: 0, out: expect.stringContaining("counts until 2") });
+    expect((await run(later(3))).run.status).toBe("VERIFIED");
+    const { approvedAt, expiresAt } = approve("gate_6_promote");
+    expect(Date.parse(expiresAt!) - Date.parse(approvedAt)).toBe(12 * HOUR);
+    expect((await run(later(11))).run.status).toBe("HANDED_OFF");
+    expect((await run(later(500))).run.status).toBe("HANDED_OFF");
+  }, SLOW);
+});
+
 describe("Finding 3: dependency files", () => {
   const zod: GoalOssProposal = { package: "zod", ecosystem: "npm", version: "3.23.0", license: "MIT", rationale: "Validation" };
   const locked = (name: string, version: string, host = "registry.npmjs.org") => ({ version, resolved: `https://${host}/${name}/-/${name}-${version}.tgz`, integrity: `sha512-${name}` });

@@ -21,6 +21,7 @@ import {
   artifactDigestsToJson,
   buildGroupPrApprovalBinding,
   deliveryManifestOf,
+  describeExpired,
   type GoalStore,
   groupMergeEvidenceOf,
   groupMergeEvidenceToJson,
@@ -777,8 +778,12 @@ class ModeA {
   private approved(g: GoalGroupRecord, bindingJson: string): GoalApprovalRecord | null {
     return this.store.hasCurrentApproval(approvalOf(this.run, g, GROUP_PR_GATE_ID, bindingJson));
   }
-  private askForApproval(g: GoalGroupRecord, what: string): void {
-    this.wait(g, "approval", `run 'sdd goal approve --id ${this.host.goalId} --gate ${GROUP_PR_GATE_ID} --group ${g.groupId} --actor <name>' ${what}`);
+  private expired(g: GoalGroupRecord, bindingJson: string): GoalApprovalRecord | null {
+    return this.store.expiredApproval(approvalOf(this.run, g, GROUP_PR_GATE_ID, bindingJson));
+  }
+  private askForApproval(g: GoalGroupRecord, bindingJson: string, what: string): void {
+    const expired = this.expired(g, bindingJson);
+    this.wait(g, "approval", `${expired ? `${describeExpired(expired)} To go on, ` : ""}run 'sdd goal approve --id ${this.host.goalId} --gate ${GROUP_PR_GATE_ID} --group ${g.groupId} --actor <name>' ${what}`);
   }
 
   /** The manifest, with a hash for every group that depends on the plan alone: most groups are not built yet. */
@@ -805,7 +810,7 @@ class ModeA {
       return this.block(g, "MERGE_NOT_ON_BASE", `it was built on ${short(g.verifiedBaseSha)}, which is not in '${run.baseBranch}' (${short(this.baseSha())}), so it was not published.`);
     }
     const approval = this.approved(g, at.bindingJson);
-    if (!approval) return this.askForApproval(g, `to open a ${at.draft ? "draft " : ""}PR of ${short(g.candidateSha)} to '${at.targetBranch}'`);
+    if (!approval) return this.askForApproval(g, at.bindingJson, `to open a ${at.draft ? "draft " : ""}PR of ${short(g.candidateSha)} to '${at.targetBranch}'`);
     if (!this.lookAtFiles()) return;
     this.assertDestination();
 
@@ -1102,7 +1107,7 @@ class ModeA {
     const at = resolvePublication(this.rootDir, run, this.groups, this.states, g);
     if (at.status === "waiting") return this.wait(g, "waiting", at.detail);
     const approval = this.approved(g, at.bindingJson);
-    if (!approval) return this.askForApproval(g, `to send PR #${g.prId} at ${short(g.candidateSha)} to '${at.targetBranch}'`);
+    if (!approval) return this.askForApproval(g, at.bindingJson, `to send PR #${g.prId} at ${short(g.candidateSha)} to '${at.targetBranch}'`);
     if (!this.lookAtFiles()) return;
     this.assertDestination();
     const { provider, repository, remote } = destinationOf(run);
@@ -1142,7 +1147,13 @@ class ModeA {
       if (pr.headSha === newHeadSha && pr.targetBranch === newTargetBranch && !pr.draft) break;
       if (tries === 0) {
         const at = resolvePublication(this.rootDir, this.run, this.groups, this.states, g);
-        if (at.status === "waiting" || at.targetBranch !== newTargetBranch || newHeadSha !== g.candidateSha || !this.approved(g, at.bindingJson)) {
+        const isSame = at.status === "ready" && at.targetBranch === newTargetBranch && newHeadSha === g.candidateSha;
+        if (isSame && this.expired(g, at.bindingJson)) {
+          // The intent stays: without it, the head that was pushed already would look like somebody else's
+          this.askForApproval(g, at.bindingJson, `to finish sending PR #${prId} at ${short(newHeadSha)} to '${newTargetBranch}'`);
+          return false;
+        }
+        if (!isSame || !this.approved(g, at.bindingJson)) {
           this.update(g, { retargetIntentJson: null });
           return true; // Asked for again
         }
@@ -1722,9 +1733,9 @@ function requireGroup(store: GoalStore, run: GoalRunRecord, groups: Array<{ id: 
 
 /** `gate_open_pr` and `outcome:<id>` of a goal with a pull request for each group. The caller holds the owner lock and has compared the goal's files with the run. */
 export function approveModeAGate(opts: {
-  rootDir: string; store: GoalStore; run: GoalRunRecord; plan: GoalExecutionPlan; gateId: string; actor: string; groupId?: string; notes?: string; deliveryRunCmd?: DeliveryRunCmd;
+  rootDir: string; store: GoalStore; run: GoalRunRecord; plan: GoalExecutionPlan; gateId: string; actor: string; groupId?: string; notes?: string; ttlHours?: number; deliveryRunCmd?: DeliveryRunCmd;
 }): GoalApprovalRecord {
-  const { rootDir, store, run, plan, gateId, actor, groupId, notes } = opts;
+  const { rootDir, store, run, plan, gateId, actor, groupId, notes, ttlHours } = opts;
   if (gateId.startsWith("outcome:")) {
     const outcomeId = gateId.slice("outcome:".length);
     if (!groupId) {
@@ -1755,7 +1766,7 @@ export function approveModeAGate(opts: {
     throw new RunError("environment", messageOf(err));
   }
   if (now !== repository) throw new RunError("settings", `Remote '${remote}' is '${now}' now, but the PRs of this goal go to '${repository}'.`);
-  return store.recordApproval({ ...approvalOf(run, group, gateId, at.bindingJson), actor, notes });
+  return store.recordApproval({ ...approvalOf(run, group, gateId, at.bindingJson), actor, notes, ttlHours });
 }
 
 /**

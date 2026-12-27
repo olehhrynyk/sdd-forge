@@ -31,6 +31,7 @@ import {
 import {
   attemptMergeOnlyBaseRefresh,
   checkCandidateAlreadyMerged,
+  findFrozenCandidatePr,
   observePublishedPr,
   probeRefreshMergeTree,
   publishFrozenCandidatePr,
@@ -83,11 +84,13 @@ import { fingerprintRootCause, recordOutcomeFriction } from "./root-cause.ts";
 import { type StopClock, stopClock } from "./stop-clock.ts";
 import { canonicalJson, loadGoalBundle, loadGoalSpecOnly, MAX_PARALLEL_GROUPS, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, resolveGoalDir, sha256Text } from "./spec.ts";
 import {
+  type ApprovalQuery,
   activeRepairOf,
   activeRepairToJson,
   artifactDigestsOf,
   artifactDigestsToJson,
   DEFAULT_GROUP_ID,
+  describeExpired,
   GoalStore,
   integrationIntentOf,
   integrationIntentToJson,
@@ -121,6 +124,8 @@ import { verifyCandidateOutcomes } from "./verification.ts";
 
 export const OSS_GATE_ID = "gate_oss_adoption";
 export const OPEN_PR_GATE_ID = GROUP_PR_GATE_ID;
+/** Hands the candidate over on this computer. */
+export const LOCAL_HANDOFF_GATE_ID = "gate_6_promote";
 
 export interface RunGoalOptions {
   rootDir: string;
@@ -577,19 +582,30 @@ function resolveDestination(
 }
 
 /** The approval that lets this candidate leave. For a pull request it also has to be about this destination. */
-const handoffApproval = (store: GoalStore, run: GoalRunRecord, candidateSha: string, destination: DeliveryDestination | null): GoalApprovalRecord | null =>
-  store.hasCurrentApproval({
-    goalId: run.goalId,
-    runId: run.runId,
-    gateId: destination ? OPEN_PR_GATE_ID : "gate_6_promote",
-    candidateSha,
-    planRevision: run.planRevision,
-    specSha: run.specSha,
-    verificationPlanSha: run.verificationPlanSha,
-    executionPlanSha: run.executionPlanSha ?? null,
-    verifiedBaseSha: run.baseSha,
-    ...(destination ? { bindingJson: destinationBinding(destination) } : {}),
-  });
+const handoffApprovalOf = (run: GoalRunRecord, candidateSha: string, destination: DeliveryDestination | null): ApprovalQuery => ({
+  goalId: run.goalId,
+  runId: run.runId,
+  gateId: destination ? OPEN_PR_GATE_ID : LOCAL_HANDOFF_GATE_ID,
+  candidateSha,
+  planRevision: run.planRevision,
+  specSha: run.specSha,
+  verificationPlanSha: run.verificationPlanSha,
+  executionPlanSha: run.executionPlanSha ?? null,
+  verifiedBaseSha: run.baseSha,
+  ...(destination ? { bindingJson: destinationBinding(destination) } : {}),
+});
+
+/** For how long a new approval counts: what goal.yaml says, or less when the person asks for that. */
+function approvalTtlOf(gateId: string, policyHours: number | undefined, askedHours: number | undefined): number | undefined {
+  if (gateId !== OPEN_PR_GATE_ID && gateId !== LOCAL_HANDOFF_GATE_ID) {
+    if (askedHours !== undefined) throw new RunError("settings", `--expires-in is for approvals that let a candidate leave (${OPEN_PR_GATE_ID}, ${LOCAL_HANDOFF_GATE_ID}), not for '${gateId}'.`);
+    return undefined;
+  }
+  if (askedHours !== undefined && policyHours !== undefined && askedHours > policyHours) {
+    throw new RunError("settings", `--expires-in ${askedHours} is longer than the ${policyHours} hours that policy.approval_ttl_hours of goal.yaml allows.`);
+  }
+  return askedHours ?? policyHours;
+}
 
 /** Pull requests this run gave up. Something unreadable is an error: one of them could be taken for the new one. */
 function supersededPrIdsOf(run: Pick<GoalRunRecord, "supersededPrIdsJson">): string[] {
@@ -1203,6 +1219,16 @@ function publishCandidate(s: GoalSession, run: GoalRunRecord, bundle: ReadyBundl
   }
 }
 
+/** The pull request that a run opened before it was interrupted, and did not get to save. */
+const findInterruptedPr = ({ rootDir, opts }: GoalSession, run: GoalRunRecord, destination: DeliveryDestination) =>
+  run.candidateSha && run.branchName
+    ? findFrozenCandidatePr({
+        workDir: run.worktreeDir && fs.existsSync(run.worktreeDir) ? run.worktreeDir : rootDir,
+        branchName: run.branchName, candidateSha: run.candidateSha, baseBranch: run.baseBranch, provider: destination.provider, remote: destination.remote,
+        expectedRepo: destination.repository, supersededPrIds: supersededPrIdsOf(run), runCmd: opts.deliveryRunCmd,
+      })
+    : null;
+
 /** Where the pull request of this run is. Runs from before version 3 did not save the repository and the remote. */
 function savedDestination(s: GoalSession, run: GoalRunRecord): DeliveryDestination {
   const configured = s.project.config.factory?.vcs?.provider;
@@ -1254,12 +1280,25 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
   if (!run.prId) {
     // As strict as the first time: the remote can be another one by now, and the phase alone does not prove an approval
     let refused: string | null = null;
+    let expired: GoalApprovalRecord | null = null;
     try {
       const { repository } = resolveDestination(rootDir, run, run.baseBranch, destination.provider, opts);
       if (repository !== destination.repository) refused = `Remote '${destination.remote}' is '${repository}' now, but the PR was to go to '${destination.repository}'.`;
-      else if (!handoffApproval(store, run, run.candidateSha ?? "", destination)) refused = `Nobody approved (${OPEN_PR_GATE_ID}) a PR to ${describeDestination(destination)}.`;
+      else {
+        const approval = handoffApprovalOf(run, run.candidateSha ?? "", destination);
+        expired = store.expiredApproval(approval);
+        if (!expired && !store.hasCurrentApproval(approval)) refused = `Nobody approved (${OPEN_PR_GATE_ID}) a PR to ${describeDestination(destination)}.`;
+      }
     } catch (err) {
       refused = messageOf(err);
+    }
+    if (!refused && expired) {
+      // What was opened while it counted is taken as it is. Only nothing new leaves
+      try {
+        if (!findInterruptedPr(s, run, destination)) refused = describeExpired(expired);
+      } catch (err) {
+        return stay("ENVIRONMENT_FAILURE", "environment", `${describeExpired(expired)} Cannot tell whether a PR was opened before that: ${messageOf(err)} Resume when the provider answers.`);
+      }
     }
     if (refused) return stay("WAITING_FOR_HUMAN", "merge-refused", `No PR was published. ${refused} ${reopen}`);
     const halted = await untestedCandidate("No PR was published.");
@@ -1732,11 +1771,13 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     }
 
     // A pull request leaves this computer, so no option skips its approval (`gate_open_pr`, separate from `gate_6_promote`)
-    if ((destination || requireHumanHandoff) && !handoffApproval(store, run, liveHeadSha, destination)) {
+    const approval = handoffApprovalOf(run, liveHeadSha, destination);
+    if ((destination || requireHumanHandoff) && !store.hasCurrentApproval(approval)) {
+      const expired = store.expiredApproval(approval);
       return finish(stop({
         status: "VERIFIED",
         problemCode: null,
-        problemDetail: `All ${proofs.length} outcome(s) verified on ${liveHeadSha.slice(0, 8)}. Run 'sdd goal approve --id ${goalId} --gate ${destination ? OPEN_PR_GATE_ID : "gate_6_promote"} --actor <name>' ${destination ? `to publish a PR to ${describeDestination(destination)}` : "to hand off"}.`,
+        problemDetail: `All ${proofs.length} outcome(s) verified on ${liveHeadSha.slice(0, 8)}. ${expired ? `${describeExpired(expired)} ` : ""}Run 'sdd goal approve --id ${goalId} --gate ${approval.gateId} --actor <name>' ${destination ? `to publish a PR to ${describeDestination(destination)}` : "to hand off"}.`,
       }, proofs));
     }
     // Whoever gets the candidate also gets what it was built on, and verifying can take a while
@@ -3001,6 +3042,8 @@ export function approveGoalGate(opts: {
   actor: string;
   groupId?: string;
   notes?: string;
+  /** For the gates that let a candidate leave. May be less than `policy.approval_ttl_hours`, never more. */
+  expiresInHours?: number;
   /** For `gate_open_pr`: must be where the goal delivers. The approval holds only for that place. */
   deliveryProvider?: "github" | "gitlab";
   remote?: string;
@@ -3036,6 +3079,8 @@ export function approveGoalGate(opts: {
       );
     }
 
+    const ttlHours = approvalTtlOf(opts.gateId, bundle.spec.policy?.approval_ttl_hours, opts.expiresInHours);
+
     // Group oversize escape hatch (`gate_group_oversize`)
     if (opts.gateId === "gate_group_oversize") {
       if (!opts.groupId) {
@@ -3054,7 +3099,7 @@ export function approveGoalGate(opts: {
 
     if (loadedPlan && isModeA(run)) {
       refuseOtherDestination(run, opts);
-      return approveModeAGate({ rootDir, store, run, plan: loadedPlan.plan, gateId: opts.gateId, actor: opts.actor, groupId: opts.groupId, notes: opts.notes, deliveryRunCmd: opts.deliveryRunCmd });
+      return approveModeAGate({ rootDir, store, run, plan: loadedPlan.plan, gateId: opts.gateId, actor: opts.actor, groupId: opts.groupId, notes: opts.notes, ttlHours, deliveryRunCmd: opts.deliveryRunCmd });
     }
     if (opts.groupId) {
       throw new RunError("settings", `--group does not go with '${opts.gateId}' here: goal '${opts.goalId}' is delivered as a whole (${run.deliveryMode}). Leave it out.`);
@@ -3076,7 +3121,7 @@ export function approveGoalGate(opts: {
       });
     }
 
-    if ((opts.gateId === "gate_6_promote" || opts.gateId === OPEN_PR_GATE_ID) && run.status !== "VERIFIED") {
+    if ((opts.gateId === LOCAL_HANDOFF_GATE_ID || opts.gateId === OPEN_PR_GATE_ID) && run.status !== "VERIFIED") {
       throw new RunError(
         "settings",
         `Cannot approve promotion gate '${opts.gateId}' while goal status is '${run.status}' (must be 'VERIFIED' with all outcomes passing).`,
@@ -3105,7 +3150,7 @@ export function approveGoalGate(opts: {
     let bindingJson: string | undefined;
     if (opts.gateId === OPEN_PR_GATE_ID) {
       if (run.deliveryMode !== "mode_b_pr") {
-        throw new RunError("settings", `Goal '${opts.goalId}' is handed over locally and opens no PR. Approve 'gate_6_promote' instead.`);
+        throw new RunError("settings", `Goal '${opts.goalId}' is handed over locally and opens no PR. Approve '${LOCAL_HANDOFF_GATE_ID}' instead.`);
       }
       refuseOtherDestination(run, opts);
       const destination = resolveDestination(rootDir, run, run.baseBranch, project.config.factory?.vcs?.provider, opts);
@@ -3127,6 +3172,7 @@ export function approveGoalGate(opts: {
       executionPlanSha,
       verifiedBaseSha: run.verifiedBaseSha ?? run.baseSha,
       notes: opts.notes,
+      ttlHours,
     });
   } finally {
     lock.release();

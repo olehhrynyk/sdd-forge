@@ -243,6 +243,7 @@ describe("clusterRootCauses", () => {
 
 /** What each version added, so that a new database can be made an old one. */
 const ADDED: Array<[version: number, table: string, columns?: string[]]> = [
+  [10, "approvals", ["expires_at"]],
   [9, "goal_friction_events"], [9, "evidence_recordings"], [9, "goal_delivery_history"],
   [9, "settled_findings", ["preventable_at", "root_cause_fingerprint", "root_cause_category"]], [9, "provisional_findings", ["preventable_at", "root_cause_fingerprint", "root_cause_category"]],
   [8, "goal_steering_notes"], [8, "goal_observer_events"],
@@ -265,7 +266,7 @@ function makeOld(version: number): void {
   });
 }
 
-describe("Version 9 of the goal's database", () => {
+describe("Versions 9 and 10 of the goal's database", () => {
   const TABLES = ["goal_friction_events", "evidence_recordings", "goal_delivery_history"];
   const seed = () => inStore((store) => {
     store.upsertRun(runRecord({ problemCode: "outcome-failed", problemDetail: "Failed outcome(s): OUT-A." }));
@@ -276,7 +277,7 @@ describe("Version 9 of the goal's database", () => {
   });
   const versionOf = () => inDatabase((db) => (db.query("PRAGMA user_version").get() as { user_version: number }).user_version);
 
-  for (let version = 0; version <= 8; version++) {
+  for (let version = 0; version <= 9; version++) {
     test(`version ${version} can be read as it is, is upgraded with its rows, and a second time nothing changes`, () => {
       seed();
       makeOld(version);
@@ -284,7 +285,7 @@ describe("Version 9 of the goal's database", () => {
       const files = filesIn(folder);
       const old = read();
       expect(old).toMatchObject({ schemaVersion: version, run: { runId: RUN, status: "EXECUTING", problemCode: "outcome-failed", deliveryMode: "local_handoff", deliveryPhase: "none" }, frictionEvents: [], deliveryHistory: [], evidenceRecordings: [], steeringNotes: [] });
-      expect(old.approvals).toHaveLength(1);
+      expect(old.approvals).toMatchObject([{ actor: "lead", expiresAt: null }]);
       expect(old.groups.map((g) => [g.groupId, g.deliveryPhase, g.deliveryAttempt])).toEqual(version < 2 ? [] : [["a", "none", 0]]);
       expect(old.settledFindings.map((f) => [f.summary, f.preventableAt])).toEqual(version < 2 ? [] : [["Close the file", null]]);
       expect(old.provisionalFindings).toHaveLength(version < 4 ? 0 : 1);
@@ -297,7 +298,7 @@ describe("Version 9 of the goal's database", () => {
           expect(store.listSettledFindingsForRun(RUN)).toHaveLength(version < 2 ? 0 : 1);
           expect(store.listProvisionalFindings(RUN)).toHaveLength(version < 4 ? 0 : 1);
         });
-        expect([GOAL_DB_VERSION, versionOf()]).toEqual([9, 9]);
+        expect([GOAL_DB_VERSION, versionOf()]).toEqual([10, 10]);
       }
       const { tables, columns } = inDatabase((db) => ({
         tables: (db.query("SELECT name FROM sqlite_master").all() as Array<{ name: string }>).map((t) => t.name),
@@ -311,7 +312,7 @@ describe("Version 9 of the goal's database", () => {
   test("the number alone is not believed", () => {
     seed();
     makeOld(8);
-    inDatabase((db) => db.exec("PRAGMA user_version = 9;"));
+    inDatabase((db) => db.exec(`PRAGMA user_version = ${GOAL_DB_VERSION};`));
     inStore((store) => expect([store.listFrictionEvents(), store.listDeliveryHistory(), store.listProvisionalFindings(RUN)[0].preventableAt]).toEqual([[], [], null]));
   });
 
@@ -549,7 +550,7 @@ describe("The escalation dossier", () => {
   test("puts together what failed, what others said and what to do next, without a secret", () => {
     halted();
     const made = dossier();
-    expect(made).toMatchObject({ state: "ok", schemaVersion: 9, run: { status: "WAITING_FOR_HUMAN", halted: true, repairsUsed: 2, limitUsd: 10, problemCode: "repair-gave-up" } });
+    expect(made).toMatchObject({ state: "ok", schemaVersion: 10, run: { status: "WAITING_FOR_HUMAN", halted: true, repairsUsed: 2, limitUsd: 10, problemCode: "repair-gave-up" } });
     // The same mismatch in two candidates. What was put right since, and an outcome that passes now, are not in it
     expect(made.rootCauses[0]).toMatchObject({ category: "assertion", confidence: "exact", count: 2, preventableAt: "spec", sources: ["outcome OUT-A at aaaaaaaa", "outcome OUT-A at bbbbbbbb"] });
     expect(made.rootCauses.slice(1).map((c) => [c.sources[0], c.confidence])).toEqual([["review of group b", "suspected_related"], [`run ${RUN}`, "suspected_related"]]);

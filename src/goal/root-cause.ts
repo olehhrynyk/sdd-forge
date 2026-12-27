@@ -3,7 +3,7 @@ import { isRunOfProject, readRecentToolRunsReadonly, repoRelativeDir } from "../
 import { decodeObserverHint, SELF_ARTIFACT_KEY } from "./engines/artifacts.ts";
 import { type GoalStoreRead, type GoalStoreSnapshot, readGoalStoreSnapshot } from "./readonly-store.ts";
 import { loadGoalBundle, sha256Text } from "./spec.ts";
-import { artifactDigestsOf, type GoalStore, type SettledFindingInput } from "./store.ts";
+import { artifactDigestsOf, type GoalStore, hasExpired, type SettledFindingInput } from "./store.ts";
 import type {
   EscalationDossier,
   EscalationDossierGroup,
@@ -424,7 +424,7 @@ function failuresOf(snapshot: GoalStoreSnapshot): RootCauseItem[] {
 }
 
 /** What a person can do now, the most likely first. Never one that would be refused as far as the database says. */
-function nextCommandsOf(snapshot: GoalStoreSnapshot): string[] {
+function nextCommandsOf(snapshot: GoalStoreSnapshot, now: Date): string[] {
   const { run, approvals } = snapshot;
   if (!run) return [];
   const id = inShell(run.goalId);
@@ -448,8 +448,8 @@ function nextCommandsOf(snapshot: GoalStoreSnapshot): string[] {
       if (g.deliveryProblemCode && ["PR_CLOSED", "PR_MISSING", "PR_AMBIGUOUS", "PR_HEAD_DIVERGED", "PR_TARGET_MISMATCH", "MERGED_INTO_WRONG_TARGET"].includes(g.deliveryProblemCode)) {
         commands.push(`sdd goal reopen ${id} --group ${inShell(g.groupId)}`);
       } else if (!g.deliveryProblemCode && (g.deliveryPhase === "verified_ready" || g.deliveryPhase === "retarget_pending")) {
-        const isApproved = approvals.some((a) => a.gateId === "gate_open_pr" && a.groupId === g.groupId && a.candidateSha === g.candidateSha && a.planRevision === g.planRevision && a.verifiedBaseSha === g.verifiedBaseSha);
-        if (!isApproved || g.deliveryPhase === "retarget_pending") commands.push(approve("gate_open_pr", g.groupId));
+        const approval = approvals.findLast((a) => a.gateId === "gate_open_pr" && a.groupId === g.groupId && a.candidateSha === g.candidateSha && a.planRevision === g.planRevision && a.verifiedBaseSha === g.verifiedBaseSha);
+        if (!approval || hasExpired(approval, now) || g.deliveryPhase === "retarget_pending") commands.push(approve("gate_open_pr", g.groupId));
       } else if (g.deliveryProblemCode?.startsWith("OUTCOME_") && !isMerged) commands.push(steer(g.groupId));
     }
     // As the goal asks for it, with the id of the outcome
@@ -501,7 +501,7 @@ function toolRunsOf(rootDir: string, run: GoalRunRecord): EscalationDossier["too
  * Why a goal stopped and what to do about it, from its database, and from its files only which outcomes it has. Reads and nothing else: no lock, no upgrade, no
  * folder, so it also works while the goal runs and in a checkout that nobody may write to.
  */
-export function buildEscalationDossier({ rootDir, projectId, goalId, snapshot = readGoalStoreSnapshot(rootDir, projectId, goalId) }: { rootDir: string; projectId: string; goalId: string; snapshot?: GoalStoreRead }): EscalationDossier {
+export function buildEscalationDossier({ rootDir, projectId, goalId, snapshot = readGoalStoreSnapshot(rootDir, projectId, goalId), now = new Date() }: { rootDir: string; projectId: string; goalId: string; snapshot?: GoalStoreRead; now?: Date }): EscalationDossier {
   const nothing = { goalId: clean(goalId), error: null, schemaVersion: null, run: null, rootCauses: [], passedOutcomes: [], remainingOutcomes: [], unverifiedGaps: [], priorAttempts: 0, groups: [], observerDecisions: [], steeringNotes: [], toolRuns: [], nextCommands: [] };
   if (!snapshot.ok) {
     return snapshot.reason === "not_found" ? { ...nothing, state: "not_started" } : { ...nothing, state: "unreadable", error: clean(snapshot.error ?? "unknown error") };
@@ -537,7 +537,7 @@ export function buildEscalationDossier({ rootDir, projectId, goalId, snapshot = 
       id: n.id, groupId: cleanOrNull(n.groupId), actor: clean(n.actor), note: clean(n.note), consumedByGroup: cleanOrNull(n.consumedByGroup), createdAt: n.createdAt,
     })),
     toolRuns: toolRunsOf(rootDir, run),
-    nextCommands: nextCommandsOf(snapshot).map((command) => clean(command)),
+    nextCommands: nextCommandsOf(snapshot, now).map((command) => clean(command)),
   };
 }
 
