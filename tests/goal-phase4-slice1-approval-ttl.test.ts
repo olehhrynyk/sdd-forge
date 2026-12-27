@@ -9,7 +9,8 @@ import { buildEscalationDossier } from "../src/goal/root-cause.ts";
 import { initGoalScaffold, loadGoalSpecOnly, MAX_APPROVAL_TTL_HOURS } from "../src/goal/spec.ts";
 import { type ApprovalQuery, GoalStore, hasExpired } from "../src/goal/store.ts";
 import { loadProject } from "../src/loader.ts";
-import { createTempStarterRepo } from "./helpers/fixture.ts";
+import { runCommand } from "../src/run-command.ts";
+import { createTempStarterRepo, REPO_ROOT } from "./helpers/fixture.ts";
 
 /** How long an approval counts. What the coordinator does with one that has ended is in the tests of the two ways to deliver. */
 
@@ -76,21 +77,39 @@ describe("The store", () => {
   });
 
   test("a time that cannot be read is over, and a wrong number of hours is refused", () => {
-    expect([null, undefined, "", "soon", "2026-12-01T08:00:00.001Z"].map((expiresAt) => hasExpired({ expiresAt }, now()))).toEqual([false, false, true, true, false]);
+    expect([null, undefined, "", "soon", "-9999", "2027-02-30T00:00:00.000Z", "2026-12-01T08:00:00+00:00", "2026-12-01T08:00:00.001Z"].map((expiresAt) => hasExpired({ expiresAt }, now()))).toEqual([false, false, true, true, true, true, true, false]);
     inStore((store) => {
       for (const ttlHours of [0, -1, 1.5, Number.NaN, MAX_APPROVAL_TTL_HOURS + 1]) expect(() => store.recordApproval({ ...about, actor: "lead", ttlHours })).toThrow("whole number of hours");
       expect(store.listApprovals(GOAL)).toEqual([]);
       store.recordApproval({ ...about, actor: "lead", ttlHours: 1 });
-      const db = new Database(store.dbPath);
-      db.exec("UPDATE approvals SET expires_at = 'soon'");
-      db.close();
-      expect(store.hasCurrentApproval(about)).toBeNull();
+      for (const malformed of ["", "soon", "-9999", "2027-02-30T00:00:00.000Z"]) {
+        const db = new Database(store.dbPath);
+        db.query("UPDATE approvals SET expires_at = ?").run(malformed);
+        db.close();
+        expect(store.listApprovals(GOAL)[0].expiresAt).toBe(malformed);
+        expect(store.hasCurrentApproval(about)).toBeNull();
+        expect(store.expiredApproval(about)).not.toBeNull();
+      }
+    });
+  });
+
+  test("migrated v9 approvals without expires_at still obey policy.approval_ttl_hours ceiling", () => {
+    inStore((store) => {
+      // Simulate a migrated v9 row with expires_at = NULL while goal.yaml has policy.approval_ttl_hours = 1
+      const saved = store.recordApproval({ ...about, actor: "lead" });
+      expect(saved.expiresAt).toBeNull();
+      const queryWithPolicy: ApprovalQuery = { ...about, maxTtlHours: 1 };
+      clock = START + HOUR - 1;
+      expect(store.hasCurrentApproval(queryWithPolicy)?.id).toBe(saved.id);
+      clock = START + 48 * HOUR;
+      expect(store.hasCurrentApproval(queryWithPolicy)).toBeNull();
+      expect(store.expiredApproval(queryWithPolicy)?.id).toBe(saved.id);
     });
   });
 });
 
 describe("What a person sets and sees", () => {
-  test("policy.approval_ttl_hours is a whole number of hours", () => {
+  test("policy.approval_ttl_hours is a whole number of hours, and malformed policy is rejected", () => {
     initGoalScaffold(dir, { id: GOAL, title: "t", goal: "g", outcomes: [{ id: "OUT-A", description: "d", verification_kind: "human_signoff" }] });
     const file = path.join(dir, ".sdd/goals", GOAL, "goal.yaml");
     const raw = Bun.YAML.parse(fs.readFileSync(file, "utf8")) as { policy?: object };
@@ -100,6 +119,22 @@ describe("What a person sets and sees", () => {
     };
     expect([1, MAX_APPROVAL_TTL_HOURS].map(policyOf)).toEqual([1, MAX_APPROVAL_TTL_HOURS]);
     for (const wrong of [0, 1.5, "24", null, true, MAX_APPROVAL_TTL_HOURS + 1]) expect(() => policyOf(wrong)).toThrow("policy.approval_ttl_hours must be a whole number from 1 to 8760");
+    for (const badPolicy of [[{ approval_ttl_hours: 1 }], null, "24", 123, true]) {
+      fs.writeFileSync(file, Bun.YAML.stringify({ ...raw, policy: badPolicy }, null, 2));
+      expect(() => loadGoalSpecOnly(dir, GOAL)).toThrow("policy must be a YAML mapping");
+    }
+  });
+
+  test("CLI rejects --expires-in on whitespace-padded unsupported gates before dispatch", () => {
+    initGoalScaffold(dir, { id: GOAL, title: "t", goal: "g", outcomes: [{ id: "OUT-A", description: "d", verification_kind: "human_signoff" }] });
+    for (const gate of [" gate_plan ", " gate_oss_adoption ", " outcome:OUT-A ", " gate_group_oversize "]) {
+      const proc = runCommand([process.execPath, path.join(REPO_ROOT, "src/cli.ts"), "goal", "approve", "--id", GOAL, "--gate", gate, "--expires-in", "1", "--root", dir], {
+        cwd: dir,
+        env: { ...process.env, NO_COLOR: "1" },
+      });
+      expect(proc.exitCode).toBe(1);
+      expect(proc.stderr.toString()).toContain("--expires-in is part of an approval that lets a candidate leave");
+    }
   });
 
   test("--expires-in is read exactly", () => {

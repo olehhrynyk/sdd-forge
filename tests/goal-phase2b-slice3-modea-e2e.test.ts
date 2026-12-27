@@ -969,6 +969,53 @@ describe("8: a program that is killed", () => {
     expect(server.count("push")).toBe(pushes);
   }, SLOW);
 
+  test("P0 #2: Mode A revalidates approval right before PR create, edit, and mark-ready when expiry intervenes mid-flight", async () => {
+    await plannedGoal({ groups: STACK, policy: { approval_ttl_hours: 24 } });
+    await run({ mockHandler: workers().mockHandler });
+
+    // 1. Approval expires during `git push` in finishPublication -> `gh pr create` must NOT run, partial intent stays
+    approve("a", { expiresInHours: 1 });
+    let offsetMs = 0;
+    const clock = () => new Date(Date.now() + offsetMs);
+    const expireAfterPush: typeof server.runCmd = (argv, opts) => {
+      const res = server.runCmd(argv, opts);
+      if (argv[0] === "git" && argv[1] === "push") offsetMs = 2 * 3_600_000;
+      return res;
+    };
+    const pausedPub = await run({ deliveryRunCmd: expireAfterPush, now: clock });
+    expect(pausedPub.run).toMatchObject({ status: "WAITING_FOR_HUMAN", problemCode: null });
+    expect(groupSaved("a")).toMatchObject({ deliveryPhase: "publishing", prId: null, publicationIntentJson: expect.any(String) });
+    expect(server.count("create")).toBe(0);
+
+    // Re-approve and finish opening PR #77 for a, plus open stacked PR #78 for b
+    offsetMs = 0;
+    approve("a");
+    await run();
+    approve("b");
+    await run();
+    expect(phases()).toEqual({ a: "pr_open", b: "pr_open" });
+
+    // 2. Merge a, approve b retarget, expire clock right after `gh pr edit` -> `gh pr ready` must NOT run
+    server.squash("a");
+    await run();
+    approve("b", { expiresInHours: 1 });
+    const expireAfterEdit: typeof server.runCmd = (argv, opts) => {
+      const res = server.runCmd(argv, opts);
+      if (argv[0] === "gh" && argv[1] === "pr" && argv[2] === "edit") offsetMs = 2 * 3_600_000;
+      return res;
+    };
+    const pausedRetarget = await run({ deliveryRunCmd: expireAfterEdit, now: clock });
+    expect(pausedRetarget.run).toMatchObject({ status: "WAITING_FOR_HUMAN", problemCode: null });
+    expect(groupSaved("b")).toMatchObject({ deliveryPhase: "retarget_pending", retargetIntentJson: expect.stringContaining("head_pushed") });
+    expect(server.of("b")).toMatchObject({ baseRefName: "main", isDraft: true });
+
+    // Fresh approval finishes marking PR #78 ready
+    offsetMs = 0;
+    approve("b");
+    expect((await run()).run.status).toBe("PR_OPEN");
+    expect(server.of("b")).toMatchObject({ baseRefName: "main", isDraft: false });
+  }, SLOW);
+
   test("while a group is brought onto the base branch counts that once", async () => {
     await stacked();
     server.squash("a");

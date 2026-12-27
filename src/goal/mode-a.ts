@@ -775,15 +775,18 @@ class ModeA {
 
   // --- A pull request is opened ------------------------------------------------------------------------------------------
 
+  private policyTtlHours(): number | undefined {
+    return this.inputs?.spec.policy?.approval_ttl_hours;
+  }
   private approved(g: GoalGroupRecord, bindingJson: string): GoalApprovalRecord | null {
-    return this.store.hasCurrentApproval(approvalOf(this.run, g, GROUP_PR_GATE_ID, bindingJson));
+    return this.store.hasCurrentApproval({ ...approvalOf(this.run, g, GROUP_PR_GATE_ID, bindingJson), maxTtlHours: this.policyTtlHours() });
   }
   private expired(g: GoalGroupRecord, bindingJson: string): GoalApprovalRecord | null {
-    return this.store.expiredApproval(approvalOf(this.run, g, GROUP_PR_GATE_ID, bindingJson));
+    return this.store.expiredApproval({ ...approvalOf(this.run, g, GROUP_PR_GATE_ID, bindingJson), maxTtlHours: this.policyTtlHours() });
   }
   private askForApproval(g: GoalGroupRecord, bindingJson: string, what: string): void {
     const expired = this.expired(g, bindingJson);
-    this.wait(g, "approval", `${expired ? `${describeExpired(expired)} To go on, ` : ""}run 'sdd goal approve --id ${this.host.goalId} --gate ${GROUP_PR_GATE_ID} --group ${g.groupId} --actor <name>' ${what}`);
+    this.wait(g, "approval", `${expired ? `${describeExpired(expired, this.policyTtlHours())} To go on, ` : ""}run 'sdd goal approve --id ${this.host.goalId} --gate ${GROUP_PR_GATE_ID} --group ${g.groupId} --actor <name>' ${what}`);
   }
 
   /** The manifest, with a hash for every group that depends on the plan alone: most groups are not built yet. */
@@ -856,11 +859,22 @@ class ModeA {
         return false;
       }
       const at = resolvePublication(this.rootDir, this.run, this.groups, this.states, g);
-      if (at.status === "waiting" || at.targetBranch !== targetBranch || candidateSha !== g.candidateSha || !this.approved(g, at.bindingJson)) {
+      const isSame = at.status === "ready" && at.targetBranch === targetBranch && candidateSha === g.candidateSha;
+      if (!isSame || !this.approved(g, at.bindingJson)) {
+        if (isSame && this.expired(g, at.bindingJson) && this.remoteTip(sourceBranch) === candidateSha) {
+          // Head was already pushed; preserve the publication intent and ask for a fresh approval before opening the PR
+          this.askForApproval(g, at.bindingJson, `to finish opening PR for group '${g.groupId}' to '${targetBranch}'`);
+          return false;
+        }
         this.update(g, { deliveryPhase: "verified_ready", publicationIntentJson: null }); // What was approved is not what would be opened now
         return true;
       }
       this.push(sourceBranch, candidateSha);
+      // Revalidate live approval immediately before opening the PR in case it expired during push
+      if (!this.approved(g, at.bindingJson)) {
+        this.askForApproval(g, at.bindingJson, `to finish opening PR for group '${g.groupId}' to '${targetBranch}'`);
+        return false;
+      }
       pr = this.outside(() => openGroupPr(this.rootDir, { ...this.server(), remote: intent.remote, sourceBranch, targetBranch, draft: at.draft, ...this.textOfPr(g, at.stackParentGroupId) }));
       this.event(`Opened ${at.draft ? "draft " : ""}PR #${pr.id} of group '${g.groupId}' to '${targetBranch}': ${pr.url}`);
     }
@@ -1145,31 +1159,61 @@ class ModeA {
       if (pr.headSha !== oldHeadSha && pr.headSha !== newHeadSha) return stop("PR_HEAD_DIVERGED", `is at ${short(pr.headSha)} now: neither ${short(oldHeadSha)} nor ${short(newHeadSha)}. Put its branch back, and resume.`);
       if (pr.targetBranch !== oldTargetBranch && pr.targetBranch !== newTargetBranch) return stop("PR_TARGET_MISMATCH", `goes to '${pr.targetBranch}' now. Send it to '${newTargetBranch}', and resume.`);
       if (pr.headSha === newHeadSha && pr.targetBranch === newTargetBranch && !pr.draft) break;
-      if (tries === 0) {
+      if (tries > 3) {
+        return stop("RETARGET_UNCONFIRMED", "the provider does not show that yet. Resume to look again.", { status: "ENVIRONMENT_FAILURE", problemCode: "environment" });
+      }
+      if (tries > 1) {
+        await Bun.sleep(1_000); // Providers need a moment after a push
+      }
+      const checkRetargetApproval = (): { status: "ok"; bindingJson: string } | { status: "expired" } | { status: "changed" } => {
         const at = resolvePublication(this.rootDir, this.run, this.groups, this.states, g);
         const isSame = at.status === "ready" && at.targetBranch === newTargetBranch && newHeadSha === g.candidateSha;
         if (isSame && this.expired(g, at.bindingJson)) {
           // The intent stays: without it, the head that was pushed already would look like somebody else's
           this.askForApproval(g, at.bindingJson, `to finish sending PR #${prId} at ${short(newHeadSha)} to '${newTargetBranch}'`);
-          return false;
+          return { status: "expired" };
         }
         if (!isSame || !this.approved(g, at.bindingJson)) {
           this.update(g, { retargetIntentJson: null });
-          return true; // Asked for again
+          return { status: "changed" }; // Asked for again
         }
-      } else if (tries > 3) {
-        return stop("RETARGET_UNCONFIRMED", "the provider does not show that yet. Resume to look again.", { status: "ENVIRONMENT_FAILURE", problemCode: "environment" });
-      } else if (tries > 1) {
-        await Bun.sleep(1_000); // Providers need a moment after a push
-      }
+        return { status: "ok", bindingJson: at.bindingJson };
+      };
+      const beforePush = checkRetargetApproval();
+      if (beforePush.status === "expired") return false;
+      if (beforePush.status === "changed") return true;
       const pushed = this.remoteTip(branch);
       if (pushed !== newHeadSha) {
         if (pushed !== oldHeadSha) return stop("PR_HEAD_DIVERGED", `its branch '${branch}' is at ${short(pushed) || "nothing"} on the remote. Put it back, and resume.`);
+        // Re-check immediately before pushing after remoteTip lookup
+        const rightBeforePush = checkRetargetApproval();
+        if (rightBeforePush.status === "expired") return false;
+        if (rightBeforePush.status === "changed") return true;
         this.push(branch, newHeadSha);
       }
       if (intent.stage === "prepared") reach("head_pushed");
       if (pr.targetBranch !== newTargetBranch || pr.draft) {
-        this.outside(() => retargetGroupPr(this.rootDir, { ...this.server(), remote: intent.remote, prId, newTargetBranch: pr.targetBranch === newTargetBranch ? undefined : newTargetBranch, markReady: pr.draft }));
+        class RetargetApprovalLost extends Error {
+          constructor(readonly outcome: "expired" | "changed") {
+            super(outcome);
+          }
+        }
+        try {
+          retargetGroupPr(this.rootDir, {
+            ...this.server(),
+            remote: intent.remote,
+            prId,
+            newTargetBranch: pr.targetBranch === newTargetBranch ? undefined : newTargetBranch,
+            markReady: pr.draft,
+            beforeMutate: () => {
+              const live = checkRetargetApproval();
+              if (live.status !== "ok") throw new RetargetApprovalLost(live.status);
+            },
+          });
+        } catch (err) {
+          if (err instanceof RetargetApprovalLost) return err.outcome === "changed";
+          throw err instanceof RunError ? err : new RunError("environment", messageOf(err));
+        }
       }
       reach("target_updated");
     }

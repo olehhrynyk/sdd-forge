@@ -188,7 +188,10 @@ export function validateGoalSpec(raw: unknown): GoalSpec {
     });
   }
 
-  if (obj.policy && typeof obj.policy === "object" && !Array.isArray(obj.policy)) {
+  if (obj.policy !== undefined) {
+    if (!obj.policy || typeof obj.policy !== "object" || Array.isArray(obj.policy)) {
+      throw new RunError("settings", `goal.yaml '${id}' policy must be a YAML mapping, not ${Array.isArray(obj.policy) ? "a list" : JSON.stringify(obj.policy)}.`);
+    }
     const { max_parallel_groups: parallel, observer_mode: observerMode, auto_resolve_conflicts: autoResolve, review_tie_breaker: tieBreaker, approval_ttl_hours: approvalTtl } = obj.policy as Record<string, unknown>;
     if (parallel !== undefined && !(typeof parallel === "number" && Number.isInteger(parallel) && parallel >= 1 && parallel <= MAX_PARALLEL_GROUPS)) {
       throw new RunError("settings", `goal.yaml '${id}' policy.max_parallel_groups must be a whole number from 1 to ${MAX_PARALLEL_GROUPS}, not ${JSON.stringify(parallel)}.`);

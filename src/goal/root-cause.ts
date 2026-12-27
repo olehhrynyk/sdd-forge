@@ -447,7 +447,7 @@ function nextCommandsOf(snapshot: GoalStoreSnapshot, now: Date): string[] {
       if (g.deliveryPhase === "merged") continue;
       if (g.deliveryProblemCode && ["PR_CLOSED", "PR_MISSING", "PR_AMBIGUOUS", "PR_HEAD_DIVERGED", "PR_TARGET_MISMATCH", "MERGED_INTO_WRONG_TARGET"].includes(g.deliveryProblemCode)) {
         commands.push(`sdd goal reopen ${id} --group ${inShell(g.groupId)}`);
-      } else if (!g.deliveryProblemCode && (g.deliveryPhase === "verified_ready" || g.deliveryPhase === "retarget_pending")) {
+      } else if (!g.deliveryProblemCode && (g.deliveryPhase === "verified_ready" || g.deliveryPhase === "publishing" || g.deliveryPhase === "retarget_pending")) {
         const approval = approvals.findLast((a) => a.gateId === "gate_open_pr" && a.groupId === g.groupId && a.candidateSha === g.candidateSha && a.planRevision === g.planRevision && a.verifiedBaseSha === g.verifiedBaseSha);
         if (!approval || hasExpired(approval, now) || g.deliveryPhase === "retarget_pending") commands.push(approve("gate_open_pr", g.groupId));
       } else if (g.deliveryProblemCode?.startsWith("OUTCOME_") && !isMerged) commands.push(steer(g.groupId));

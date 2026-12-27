@@ -308,6 +308,8 @@ interface PublicationOptions extends ProviderOptions {
   body: string;
   /** Pull requests this delivery gave up, for example with `sdd goal reopen`. Never reused, whatever their state. */
   supersededPrIds?: string[];
+  /** Invoked immediately before each outbound mutation (push, PR creation) so callers can re-verify live approval expiry. */
+  beforeMutate?: (action: "push" | "create_pr") => void;
 }
 
 interface Publication {
@@ -316,6 +318,14 @@ interface Publication {
   prUrl: string;
   prHeadSha: string;
   reusedExisting: boolean;
+}
+
+export interface MergedCandidatePr {
+  prRepo: string;
+  prId: string;
+  prUrl: string;
+  prHeadSha: string;
+  mergeCommitSha: string | null;
 }
 
 /** The open PR of this branch, if any. A closed or merged one is history. An empty list is distinct from a failed lookup. */
@@ -350,6 +360,33 @@ export function findFrozenCandidatePr(opts: Omit<PublicationOptions, "title" | "
   return existingPr(opts);
 }
 
+/** A merged PR of this exact frozen candidate left by an interrupted run whose PR number was never saved. */
+export function findFrozenCandidateMergedPr(opts: Omit<PublicationOptions, "title" | "body"> & { expectedRepo: string }): MergedCandidatePr | null {
+  const actual = resolveEffectiveRemoteIdentity(opts.workDir, opts.remote ?? "origin", opts.runCmd);
+  if (actual !== opts.expectedRepo) throw new Error(`PR remote repository changed: expected '${opts.expectedRepo}', got '${actual}'.`);
+  const { branchName, baseBranch, provider, candidateSha } = opts;
+  const github = provider === "github";
+  const cmd = github
+    ? ["gh", "pr", "list", "--head", branchName, "--base", baseBranch, "--state", "merged",
+        "--json", "number,url,state,headRefOid,baseRefName,mergeCommit,isCrossRepository"]
+    : ["glab", "mr", "list", "--source-branch", branchName, "--target-branch", baseBranch, "--merged", "--output", "json"];
+  cmd.push(...repositoryArgs(opts.provider, opts.expectedRepo));
+  const rows: unknown = JSON.parse(checked(opts.workDir, cmd, opts.runCmd));
+  if (!Array.isArray(rows)) throw new Error("Expected a PR list from the provider.");
+  for (const row of rows) {
+    const data = object(row);
+    if (data.isCrossRepository || (data.source_project_id && data.source_project_id !== data.target_project_id)) continue;
+    const prId = String((github ? data.number : data.iid) ?? "");
+    if (field(data.state)?.toLowerCase() !== "merged" || opts.supersededPrIds?.includes(prId)) continue;
+    const observed = parsePr(data, opts, candidateSha);
+    if (observed.state !== "merged") continue;
+    const prUrl = field(github ? data.url : data.web_url);
+    if (!/^\d+$/.test(prId) || !prUrl) throw new Error("Provider omitted the PR number or URL.");
+    return { prRepo: opts.expectedRepo, prId, prUrl, prHeadSha: candidateSha, mergeCommitSha: observed.mergeCommitSha };
+  }
+  return null;
+}
+
 export function publishFrozenCandidatePr(opts: PublicationOptions): Publication {
   const { workDir, branchName, candidateSha, provider, baseBranch, title, body, remote = "origin", runCmd } = opts;
   const before = cleanHead(workDir, branchName, runCmd);
@@ -374,8 +411,10 @@ export function publishFrozenCandidatePr(opts: PublicationOptions): Publication 
     const remoteHead = run("git", "ls-remote", "--heads", remote, ref).split(/\s+/)[0];
     if (remoteHead !== candidateSha) {
       approvedRepository(prRepo); // Again: the provider calls above leave time to change the remote
+      opts.beforeMutate?.("push");
       run("git", "push", remote, `${candidateSha}:${ref}`);
     }
+    opts.beforeMutate?.("create_pr");
     const { prId, prUrl } = createPr({ provider, repository: prRepo, sourceBranch: branchName, targetBranch: baseBranch, title, body, draft: false }, run);
     const observed = observePublishedPr({ ...destination, prId, expectedHeadSha: candidateSha });
     if (observed.state !== "open" && observed.state !== "merged") {
@@ -529,15 +568,25 @@ export function openGroupPr(
 }
 
 /** Sends a PR to another branch, or without `newTargetBranch` only marks it as ready. Doing it again does no harm. */
-export function retargetGroupPr(workDir: string, opts: GroupPrOptions & { prId: string; newTargetBranch?: string; markReady?: boolean }): void {
+export function retargetGroupPr(
+  workDir: string,
+  opts: GroupPrOptions & { prId: string; newTargetBranch?: string; markReady?: boolean; beforeMutate?: (action: "edit" | "ready") => void },
+): void {
   const { provider, prId, newTargetBranch, markReady } = opts;
   assertPrId(prId);
   assertGroupRemote(workDir, opts);
   const repo = repositoryArgs(provider, opts.repository);
   if (provider === "github") {
-    if (newTargetBranch) checked(workDir, ["gh", "pr", "edit", prId, "--base", newTargetBranch, ...repo], opts.runCmd);
-    if (markReady) checked(workDir, ["gh", "pr", "ready", prId, ...repo], opts.runCmd);
+    if (newTargetBranch) {
+      opts.beforeMutate?.("edit");
+      checked(workDir, ["gh", "pr", "edit", prId, "--base", newTargetBranch, ...repo], opts.runCmd);
+    }
+    if (markReady) {
+      opts.beforeMutate?.("ready");
+      checked(workDir, ["gh", "pr", "ready", prId, ...repo], opts.runCmd);
+    }
   } else if (newTargetBranch || markReady) {
+    opts.beforeMutate?.(newTargetBranch ? "edit" : "ready");
     checked(workDir, ["glab", "mr", "update", prId, ...(newTargetBranch ? ["--target-branch", newTargetBranch] : []), ...(markReady ? ["--ready"] : []), ...repo, "--yes"], opts.runCmd);
   }
 }

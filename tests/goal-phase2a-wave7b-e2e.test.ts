@@ -413,6 +413,55 @@ describe("Phase 4: an approval that has ended", () => {
     expect((await run(later(11))).run.status).toBe("HANDED_OFF");
     expect((await run(later(500))).run.status).toBe("HANDED_OFF");
   }, SLOW);
+
+  test("P0 #1 & #4: expired Mode B recovery persists discovered PR directly (never creates #78) and reconciles merged unsaved PR without deadlocking", async () => {
+    const { server, deliver } = await toDeliver();
+    approve(OPEN_PR_GATE_ID, { deliveryRunCmd: server.runCmd, expiresInHours: 1 });
+    // Publish PR #77 cleanly, then simulate crash before prId was saved
+    expect((await deliver()).run).toMatchObject({ status: "PR_OPEN", prId: "77" });
+    change({ prId: null, prUrl: null });
+
+    // P0 #1: First `pr list` returns PR #77, second `pr list` would return `[]`; must persist #77 and NEVER call `pr create`
+    let listCalls = 0;
+    const createsBefore = server.left().filter((c) => c[2] === "create").length;
+    const flakyRunCmd: typeof server.runCmd = (argv, opts) => {
+      if (argv[0] === "gh" && argv[1] === "pr" && argv[2] === "list") {
+        listCalls++;
+        if (listCalls > 1) return { exitCode: 0, stdout: Buffer.from("[]"), stderr: Buffer.alloc(0) };
+      }
+      return server.runCmd(argv, opts);
+    };
+    const recovered = await deliver({ deliveryRunCmd: flakyRunCmd, ...later(2) });
+    expect(recovered.run).toMatchObject({ status: "PR_OPEN", prId: "77" });
+    expect(server.left().filter((c) => c[2] === "create").length).toBe(createsBefore);
+
+    // P0 #4: Simulate crash before saving prId, merge PR preserving candidate ancestry, then resume AFTER expiry
+    const pr = server.prs[0];
+    const clone = path.join(sandbox, "clone-merge-ancestry");
+    git(["clone", "-q", origin(), clone], sandbox);
+    git(["merge", "-q", "--no-ff", "-m", "merge candidate", pr.headRefOid], clone);
+    git(["push", "-q", "origin", "HEAD:main"], clone);
+    pr.state = "MERGED";
+    change({ prId: null, prUrl: null, deliveryPhase: "pr_open", status: "PR_OPEN" });
+    const delivered = await deliver(later(2));
+    expect(delivered.run.status).toBe("DELIVERED");
+  }, SLOW);
+
+  test("P0 #2: Mode B revalidates approval right before push and PR creation when expiry intervenes mid-flight", async () => {
+    const { server, deliver } = await toDeliver();
+    let offsetMs = 0;
+    const now = () => new Date(Date.now() + offsetMs);
+    approve(OPEN_PR_GATE_ID, { deliveryRunCmd: server.runCmd, expiresInHours: 1 });
+    // Advance clock past expiry right after `git push` succeeds, immediately before `gh pr create`
+    const expiringRunCmd: typeof server.runCmd = (argv, opts) => {
+      const res = server.runCmd(argv, opts);
+      if (argv[0] === "git" && argv[1] === "push") offsetMs = 2 * HOUR;
+      return res;
+    };
+    const blocked = await deliver({ deliveryRunCmd: expiringRunCmd, now });
+    expect(blocked.run).toMatchObject({ status: "WAITING_FOR_HUMAN", problemCode: "merge-refused", deliveryPhase: "pr_open", prId: null });
+    expect(server.left().filter((c) => c[2] === "create")).toHaveLength(0);
+  }, SLOW);
 });
 
 describe("Finding 3: dependency files", () => {

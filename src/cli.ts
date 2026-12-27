@@ -934,10 +934,11 @@ async function main() {
     }
     const chosen = readGoalFlags(flags);
     const on = readGoalSwitches(flags);
-    if (chosen.allowLockfileHashes && !(subcommand === "approve" && flags.gate === OSS_GATE_ID)) {
+    const approveGateId = subcommand === "approve" ? ((typeof flags.gate === "string" ? flags.gate.trim() : "") || LOCAL_HANDOFF_GATE_ID) : undefined;
+    if (chosen.allowLockfileHashes && !(subcommand === "approve" && approveGateId === OSS_GATE_ID)) {
       throw new Error(`--allow-lockfile-hash is part of an approval: sdd goal approve --id ${goalId} --gate ${OSS_GATE_ID} --allow-lockfile-hash <path>=<sha256>`);
     }
-    if (chosen.expiresInHours !== undefined && !(subcommand === "approve" && flags.gate !== PLAN_GATE_ID && flags.gate !== OSS_GATE_ID)) {
+    if (chosen.expiresInHours !== undefined && !(subcommand === "approve" && (approveGateId === OPEN_PR_GATE_ID || approveGateId === LOCAL_HANDOFF_GATE_ID))) {
       throw new Error(`--expires-in is part of an approval that lets a candidate leave: sdd goal approve --id ${goalId} --gate <${OPEN_PR_GATE_ID}|${LOCAL_HANDOFF_GATE_ID}> --expires-in <hours>`);
     }
     const remote = typeof flags.remote === "string" ? flags.remote.trim() : undefined;
@@ -1105,7 +1106,7 @@ async function main() {
     }
 
     if (subcommand === "approve") {
-      const gateId = typeof flags.gate === "string" ? flags.gate.trim() : "gate_6_promote";
+      const gateId = approveGateId!;
       const actor = typeof flags.actor === "string" && flags.actor.trim() ? flags.actor.trim() : (process.env.USER ?? "human");
       if (gateId === PLAN_GATE_ID) {
         const promoted = await approveGoalPlan({

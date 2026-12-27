@@ -279,12 +279,58 @@ export function buildGroupPrApprovalBinding(fields: GroupPrApprovalBinding): str
   return canonicalJson(binding);
 }
 
-/** Whether an approval has ended. A time that cannot be read counts as over. */
-export const hasExpired = ({ expiresAt }: Pick<GoalApprovalRecord, "expiresAt">, now: Date): boolean =>
-  expiresAt !== null && expiresAt !== undefined && !(now.getTime() < Date.parse(expiresAt));
+const CANONICAL_UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+/** Parses ONLY canonical UTC ISO-8601 timestamps that round-trip identically. Anything else (empty, negative year, impossible calendar date) is NaN. */
+function parseStrictUtcIso(value: string | null | undefined): number {
+  if (typeof value !== "string" || !CANONICAL_UTC_ISO_RE.test(value)) return Number.NaN;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return Number.NaN;
+  try {
+    return new Date(ms).toISOString() === value ? ms : Number.NaN;
+  } catch {
+    return Number.NaN;
+  }
+}
+
+/** Effective expiry epoch ms (`null` when unlimited, `NaN` when malformed). Enforces both persisted `expiresAt` and optional `policy.approval_ttl_hours` ceiling against `approvedAt`. */
+export function effectiveExpiryMs(
+  a: Pick<GoalApprovalRecord, "expiresAt"> & Partial<Pick<GoalApprovalRecord, "approvedAt">>,
+  maxTtlHours?: number,
+): number | null {
+  let limit: number | null = null;
+  if (a.expiresAt !== null && a.expiresAt !== undefined) {
+    const parsed = parseStrictUtcIso(a.expiresAt);
+    if (!Number.isFinite(parsed)) return Number.NaN;
+    limit = parsed;
+  }
+  if (maxTtlHours !== undefined) {
+    if (!isApprovalTtl(maxTtlHours)) return Number.NaN;
+    const approvedMs = parseStrictUtcIso(a.approvedAt);
+    if (!Number.isFinite(approvedMs)) return Number.NaN;
+    const ceiling = approvedMs + maxTtlHours * 3_600_000;
+    limit = limit === null ? ceiling : Math.min(limit, ceiling);
+  }
+  return limit;
+}
+
+/** Whether an approval has ended. Any malformed non-null timestamp or policy ceiling violation counts as over. */
+export const hasExpired = (
+  a: Pick<GoalApprovalRecord, "expiresAt"> & Partial<Pick<GoalApprovalRecord, "approvedAt">>,
+  now: Date,
+  maxTtlHours?: number,
+): boolean => {
+  const limit = effectiveExpiryMs(a, maxTtlHours);
+  if (limit === null) return false;
+  return !Number.isFinite(limit) || !(now.getTime() < limit);
+};
 
 /** For the person who is asked to approve again. */
-export const describeExpired = (a: GoalApprovalRecord): string => `The approval by ${a.actor} of ${a.approvedAt} counted until ${a.expiresAt}.`;
+export const describeExpired = (a: GoalApprovalRecord, maxTtlHours?: number): string => {
+  const limit = effectiveExpiryMs(a, maxTtlHours);
+  const until = limit !== null && Number.isFinite(limit) ? new Date(limit).toISOString() : (a.expiresAt ?? "an unreadable expiry");
+  return `The approval by ${a.actor} of ${a.approvedAt} counted until ${until}.`;
+};
 
 /** What identifies an approval. `hasCurrentApproval` says what each field means. */
 export interface ApprovalQuery {
@@ -299,6 +345,8 @@ export interface ApprovalQuery {
   executionPlanSha?: string | null;
   verifiedBaseSha?: string | null;
   bindingJson?: string | null;
+  /** Optional `policy.approval_ttl_hours` ceiling enforced against `approvedAt` (also for migrated v9 rows with `expiresAt = null`). */
+  maxTtlHours?: number;
 }
 
 /** Null for the whole goal. An empty id is refused: it would turn an approval of one group into one of everything. */
@@ -684,7 +732,7 @@ export function mapApprovalRow(row: Record<string, unknown>): GoalApprovalRecord
     bindingJson: textOrNull(row.binding_json),
     notes: textOrNull(row.notes),
     approvedAt: String(row.approved_at),
-    expiresAt: textOrNull(row.expires_at),
+    expiresAt: row.expires_at === null || row.expires_at === undefined ? null : String(row.expires_at),
   };
 }
 
@@ -2091,13 +2139,13 @@ export class GoalStore {
    */
   hasCurrentApproval(query: ApprovalQuery): GoalApprovalRecord | null {
     const approval = this.newestApproval(query);
-    return approval && !hasExpired(approval, this.now()) ? approval : null;
+    return approval && !hasExpired(approval, this.now(), query.maxTtlHours) ? approval : null;
   }
 
   /** The approval that `hasCurrentApproval` would give if it had not ended. Null: it still counts, or there never was one. */
   expiredApproval(query: ApprovalQuery): GoalApprovalRecord | null {
     const approval = this.newestApproval(query);
-    return approval && hasExpired(approval, this.now()) ? approval : null;
+    return approval && hasExpired(approval, this.now(), query.maxTtlHours) ? approval : null;
   }
 
   private newestApproval(query: ApprovalQuery): GoalApprovalRecord | null {

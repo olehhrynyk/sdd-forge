@@ -31,6 +31,7 @@ import {
 import {
   attemptMergeOnlyBaseRefresh,
   checkCandidateAlreadyMerged,
+  findFrozenCandidateMergedPr,
   findFrozenCandidatePr,
   observePublishedPr,
   probeRefreshMergeTree,
@@ -582,7 +583,7 @@ function resolveDestination(
 }
 
 /** The approval that lets this candidate leave. For a pull request it also has to be about this destination. */
-const handoffApprovalOf = (run: GoalRunRecord, candidateSha: string, destination: DeliveryDestination | null): ApprovalQuery => ({
+const handoffApprovalOf = (run: GoalRunRecord, candidateSha: string, destination: DeliveryDestination | null, policyTtlHours?: number): ApprovalQuery => ({
   goalId: run.goalId,
   runId: run.runId,
   gateId: destination ? OPEN_PR_GATE_ID : LOCAL_HANDOFF_GATE_ID,
@@ -593,6 +594,7 @@ const handoffApprovalOf = (run: GoalRunRecord, candidateSha: string, destination
   executionPlanSha: run.executionPlanSha ?? null,
   verifiedBaseSha: run.baseSha,
   ...(destination ? { bindingJson: destinationBinding(destination) } : {}),
+  ...(policyTtlHours !== undefined ? { maxTtlHours: policyTtlHours } : {}),
 });
 
 /** For how long a new approval counts: what goal.yaml says, or less when the person asks for that. */
@@ -1174,12 +1176,29 @@ async function verifyAfterMerge(s: GoalSession, merged: GoalRunRecord, bundle: R
   return resultOf(store, run, verified.proofs);
 }
 
+class ApprovalExpiredDuringMutation extends Error {
+  constructor(
+    readonly expired: GoalApprovalRecord | null,
+    readonly action: "push" | "create_pr",
+  ) {
+    super("approval expired before outbound mutation");
+  }
+}
+
 /** Pushes the frozen candidate and opens its pull request. The caller has saved the phase `pr_open`, so a crash in here is reconciled. */
-function publishCandidate(s: GoalSession, run: GoalRunRecord, bundle: ReadyBundle, destination: DeliveryDestination): GoalRunRecord {
+function publishCandidate(
+  s: GoalSession,
+  run: GoalRunRecord,
+  bundle: ReadyBundle,
+  destination: DeliveryDestination,
+  publishOpts: { initialHandoff?: boolean } = {},
+): GoalRunRecord {
   const { store, opts } = s;
   if (!run.candidateSha || !run.branchName || !run.worktreeDir) {
     throw new RunError("environment", `Cannot publish the PR of '${run.goalId}': missing candidate/branch metadata.`);
   }
+  const policyTtl = bundle.spec.policy?.approval_ttl_hours;
+  const approval = handoffApprovalOf(run, run.candidateSha, destination, policyTtl);
   const outcomes = provenOutcomes(store, run).map((p) => `${p.outcomeId}=${p.verdict}`);
   try {
     const pub = publishFrozenCandidatePr({
@@ -1196,6 +1215,11 @@ function publishCandidate(s: GoalSession, run: GoalRunRecord, bundle: ReadyBundl
       expectedProvider: destination.provider,
       supersededPrIds: supersededPrIdsOf(run),
       runCmd: opts.deliveryRunCmd,
+      beforeMutate: (action) => {
+        if (!store.hasCurrentApproval(approval)) {
+          throw new ApprovalExpiredDuringMutation(store.expiredApproval(approval), action);
+        }
+      },
     });
     return store.upsertRun({
       ...run,
@@ -1209,6 +1233,32 @@ function publishCandidate(s: GoalSession, run: GoalRunRecord, bundle: ReadyBundl
       problemDetail: `Published PR #${pub.prId} (${pub.prUrl}) for frozen candidate ${pub.prHeadSha.slice(0, 8)}.`,
     });
   } catch (err) {
+    if (err instanceof ApprovalExpiredDuringMutation) {
+      const reason = err.expired
+        ? describeExpired(err.expired, policyTtl)
+        : `Nobody approved (${OPEN_PR_GATE_ID}) a PR to ${describeDestination(destination)}.`;
+      if (err.action === "push" && publishOpts.initialHandoff) {
+        // Nothing left the machine yet, so the verified candidate stays ready for a fresh approval
+        return store.upsertRun({
+          ...run,
+          deliveryPhase: "none",
+          prId: null,
+          prUrl: null,
+          prHeadSha: null,
+          status: "VERIFIED",
+          problemCode: null,
+          problemDetail: `All ${outcomes.length} outcome(s) verified on ${run.candidateSha.slice(0, 8)}. ${reason} Run 'sdd goal approve --id ${run.goalId} --gate ${OPEN_PR_GATE_ID} --actor <name>' to publish a PR to ${describeDestination(destination)}.`,
+        });
+      }
+      // Branch may already be pushed or we are recovering a prior intent; keep `pr_open` so crash recovery reconciles cleanly
+      return store.upsertRun({
+        ...run,
+        deliveryPhase: "pr_open",
+        status: "WAITING_FOR_HUMAN",
+        problemCode: "merge-refused",
+        problemDetail: `No PR was published. ${reason} To deliver again: sdd goal reopen ${run.goalId}`,
+      });
+    }
     return store.upsertRun({
       ...run,
       deliveryPhase: "pr_open",
@@ -1223,6 +1273,16 @@ function publishCandidate(s: GoalSession, run: GoalRunRecord, bundle: ReadyBundl
 const findInterruptedPr = ({ rootDir, opts }: GoalSession, run: GoalRunRecord, destination: DeliveryDestination) =>
   run.candidateSha && run.branchName
     ? findFrozenCandidatePr({
+        workDir: run.worktreeDir && fs.existsSync(run.worktreeDir) ? run.worktreeDir : rootDir,
+        branchName: run.branchName, candidateSha: run.candidateSha, baseBranch: run.baseBranch, provider: destination.provider, remote: destination.remote,
+        expectedRepo: destination.repository, supersededPrIds: supersededPrIdsOf(run), runCmd: opts.deliveryRunCmd,
+      })
+    : null;
+
+/** A merged pull request of this exact frozen candidate whose number an interrupted run did not get to save. */
+const findInterruptedMergedPr = ({ rootDir, opts }: GoalSession, run: GoalRunRecord, destination: DeliveryDestination) =>
+  run.candidateSha && run.branchName
+    ? findFrozenCandidateMergedPr({
         workDir: run.worktreeDir && fs.existsSync(run.worktreeDir) ? run.worktreeDir : rootDir,
         branchName: run.branchName, candidateSha: run.candidateSha, baseBranch: run.baseBranch, provider: destination.provider, remote: destination.remote,
         expectedRepo: destination.repository, supersededPrIds: supersededPrIdsOf(run), runCmd: opts.deliveryRunCmd,
@@ -1269,6 +1329,11 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
   run = store.upsertRun({ ...run, prProvider: destination.provider, prRemote: destination.remote, prRepo: destination.repository });
 
   const reopen = `To deliver again: sdd goal reopen ${run.goalId}`;
+  const policyTtl = bundle.spec.policy?.approval_ttl_hours;
+  const verifyMerge = (mergedSha: string | null) => {
+    run = store.upsertRun({ ...run, mergedSha, deliveryPhase: "post_merge_verifying", status: "POST_MERGE_VERIFYING", problemCode: null, problemDetail: null });
+    return verifyAfterMerge(s, run, bundle);
+  };
   /** Before other people merge it. What was merged already is tested as it is there. */
   const untestedCandidate = async (what: string): Promise<GoalCoordinatorResult | null> => {
     const { run: tested, halt } = await settleCombination(s, run, run.candidateSha ?? "");
@@ -1281,11 +1346,15 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
     // As strict as the first time: the remote can be another one by now, and the phase alone does not prove an approval
     let refused: string | null = null;
     let expired: GoalApprovalRecord | null = null;
+    let approval: ApprovalQuery | null = null;
     try {
       const { repository } = resolveDestination(rootDir, run, run.baseBranch, destination.provider, opts);
       if (repository !== destination.repository) refused = `Remote '${destination.remote}' is '${repository}' now, but the PR was to go to '${destination.repository}'.`;
       else {
-        const approval = handoffApprovalOf(run, run.candidateSha ?? "", destination);
+        // If the candidate already landed on the target branch before resume, reconcile directly into post-merge verification
+        const mergedTarget = targetWithCandidate(rootDir, run, destination.repository, opts);
+        if (mergedTarget) return verifyMerge(mergedTarget);
+        approval = handoffApprovalOf(run, run.candidateSha ?? "", destination, policyTtl);
         expired = store.expiredApproval(approval);
         if (!expired && !store.hasCurrentApproval(approval)) refused = `Nobody approved (${OPEN_PR_GATE_ID}) a PR to ${describeDestination(destination)}.`;
       }
@@ -1293,18 +1362,49 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
       refused = messageOf(err);
     }
     if (!refused && expired) {
-      // What was opened while it counted is taken as it is. Only nothing new leaves
+      // What was opened or merged while it counted is persisted directly; NEVER fall through to publishing a new PR
       try {
-        if (!findInterruptedPr(s, run, destination)) refused = describeExpired(expired);
+        const found = findInterruptedPr(s, run, destination);
+        if (found) {
+          run = store.upsertRun({
+            ...run,
+            prRepo: found.prRepo,
+            prId: found.prId,
+            prUrl: found.prUrl,
+            prHeadSha: found.prHeadSha,
+            deliveryPhase: "pr_open",
+            status: "PR_OPEN",
+            problemCode: null,
+            problemDetail: `Recovered PR #${found.prId} (${found.prUrl}) for frozen candidate ${found.prHeadSha.slice(0, 8)}.`,
+          });
+        } else {
+          const merged = findInterruptedMergedPr(s, run, destination);
+          if (merged) {
+            run = store.upsertRun({ ...run, prRepo: merged.prRepo, prId: merged.prId, prUrl: merged.prUrl, prHeadSha: merged.prHeadSha });
+            return verifyMerge(merged.mergeCommitSha);
+          }
+          refused = describeExpired(expired, policyTtl);
+        }
       } catch (err) {
-        return stay("ENVIRONMENT_FAILURE", "environment", `${describeExpired(expired)} Cannot tell whether a PR was opened before that: ${messageOf(err)} Resume when the provider answers.`);
+        return stay("ENVIRONMENT_FAILURE", "environment", `${describeExpired(expired, policyTtl)} Cannot tell whether a PR was opened before that: ${messageOf(err)} Resume when the provider answers.`);
       }
     }
     if (refused) return stay("WAITING_FOR_HUMAN", "merge-refused", `No PR was published. ${refused} ${reopen}`);
-    const halted = await untestedCandidate("No PR was published.");
-    if (halted) return halted;
-    run = publishCandidate(s, run, bundle, destination);
-    if (!run.prId) return resultOf(store, run, provenOutcomes(store, run));
+    if (!run.prId) {
+      const halted = await untestedCandidate("No PR was published.");
+      if (halted) return halted;
+      // Re-check live approval right after combination tests (which can take time) before calling publishCandidate
+      if (approval && !store.hasCurrentApproval(approval)) {
+        const nowExpired = store.expiredApproval(approval);
+        return stay(
+          "WAITING_FOR_HUMAN",
+          "merge-refused",
+          `No PR was published. ${nowExpired ? describeExpired(nowExpired, policyTtl) : `Nobody approved (${OPEN_PR_GATE_ID}) a PR to ${describeDestination(destination)}.`} ${reopen}`,
+        );
+      }
+      run = publishCandidate(s, run, bundle, destination);
+      if (!run.prId) return resultOf(store, run, provenOutcomes(store, run));
+    }
   }
 
   const obs = observePublishedPr({
@@ -1318,10 +1418,6 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
     remote: destination.remote,
     runCmd: opts.deliveryRunCmd,
   });
-  const verifyMerge = (mergedSha: string | null) => {
-    run = store.upsertRun({ ...run, mergedSha, deliveryPhase: "post_merge_verifying", status: "POST_MERGE_VERIFYING", problemCode: null, problemDetail: null });
-    return verifyAfterMerge(s, run, bundle);
-  };
   if (obs.state === "closed" || obs.state === "head_mismatch" || obs.state === "target_mismatch") {
     const target = targetWithCandidate(rootDir, run, destination.repository, opts);
     if (target) return verifyMerge(target); // Somebody merged the candidate without this pull request
@@ -1771,15 +1867,17 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     }
 
     // A pull request leaves this computer, so no option skips its approval (`gate_open_pr`, separate from `gate_6_promote`)
-    const approval = handoffApprovalOf(run, liveHeadSha, destination);
-    if ((destination || requireHumanHandoff) && !store.hasCurrentApproval(approval)) {
+    const policyTtl = bundle.spec.policy?.approval_ttl_hours;
+    const approval = handoffApprovalOf(run, liveHeadSha, destination, policyTtl);
+    const awaitingApproval = (): Handoff => {
       const expired = store.expiredApproval(approval);
       return finish(stop({
         status: "VERIFIED",
         problemCode: null,
-        problemDetail: `All ${proofs.length} outcome(s) verified on ${liveHeadSha.slice(0, 8)}. ${expired ? `${describeExpired(expired)} ` : ""}Run 'sdd goal approve --id ${goalId} --gate ${approval.gateId} --actor <name>' ${destination ? `to publish a PR to ${describeDestination(destination)}` : "to hand off"}.`,
+        problemDetail: `All ${proofs.length} outcome(s) verified on ${liveHeadSha.slice(0, 8)}. ${expired ? `${describeExpired(expired, policyTtl)} ` : ""}Run 'sdd goal approve --id ${goalId} --gate ${approval.gateId} --actor <name>' ${destination ? `to publish a PR to ${describeDestination(destination)}` : "to hand off"}.`,
       }, proofs));
-    }
+    };
+    if ((destination || requireHumanHandoff) && !store.hasCurrentApproval(approval)) return awaitingApproval();
     // Whoever gets the candidate also gets what it was built on, and verifying can take a while
     const lost = lostArtifacts();
     if (lost.length > 0) {
@@ -1789,6 +1887,8 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
         problemDetail: `${liveHeadSha.slice(0, 8)} is verified, but was not handed over: the artifact of ${lost.join(", ")} is not what the goal was built on any more. Put it back, or resume to have it made again.`,
       }, proofs));
     }
+    // Re-validate immediately before local handoff or outbound publication intent
+    if ((destination || requireHumanHandoff) && !store.hasCurrentApproval(approval)) return awaitingApproval();
     if (!destination) {
       run = store.finishRun({ ...run, status: "HANDED_OFF", problemCode: null, problemDetail: null }, proofs);
       return finish(resultOf(store, run, proofs, recovery));
@@ -1796,7 +1896,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
 
     // Persist publication intent BEFORE pushing/creating PR so crash recovery reconciles without duplicate PRs!
     run = store.upsertRun({ ...run, deliveryPhase: "pr_open", prId: null, prUrl: null, prHeadSha: liveHeadSha });
-    run = publishCandidate(s, run, bundle, destination);
+    run = publishCandidate(s, run, bundle, destination, { initialHandoff: true });
     return finish(resultOf(store, run, proofs, recovery));
   };
 
