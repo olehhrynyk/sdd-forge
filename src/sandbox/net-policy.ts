@@ -296,3 +296,26 @@ export async function resolveAndValidateEgressTarget(
     isLoopbackQa: false,
   };
 }
+
+const PRIVATE_ADDRESS = /^Blocked (?:RFC1918 private|CGNAT shared|unique-local private)/;
+
+/**
+ * The same for a target that the operator of this computer allows to be a private one (`allow_private_ips` of a resolver):
+ * RFC1918, CGNAT, unique-local and loopback addresses count then. Those of cloud metadata, link-local, multicast and
+ * unspecified ones never do. The name is resolved once, and `dialIp` is what has to be connected to.
+ */
+export async function resolvePrivateEgressTarget(rawHost: string, port: number, lookupAll?: SandboxNetworkPolicy["lookupAll"]): Promise<ValidatedEgressTarget | DeniedEgressTarget> {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  let found: Array<{ address: string }>;
+  try {
+    found = net.isIP(host) !== 0 ? [{ address: host }] : lookupAll ? await lookupAll(host) : await dns.lookup(host, { all: true, verbatim: true });
+  } catch (err) {
+    return { ok: false, reason: `DNS resolution failed for '${host}': ${err instanceof Error ? err.message : String(err)}` };
+  }
+  if (found.length === 0) return { ok: false, reason: `DNS returned no addresses for '${host}'` };
+  for (const { address } of found) {
+    const blocked = classifyBlockedEgressIp(address, { allowLoopback: true });
+    if (blocked && !PRIVATE_ADDRESS.test(blocked)) return { ok: false, reason: `${blocked} (resolved from '${host}')` };
+  }
+  return { ok: true, hostname: host, dialIp: found[0].address, port, isLoopbackQa: false };
+}

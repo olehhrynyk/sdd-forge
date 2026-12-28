@@ -4,7 +4,9 @@ import { listMcpToolsSync, type McpServerSpec } from "../mcp-client.ts";
 import { configuredRoleDrivers } from "../models.ts";
 import { runCommand } from "../run-command.ts";
 import { assertContainedDriver, type ContainedExecutionContext, type ContainedPolicy, type ContainmentRequest, resolveContainedPolicy } from "../sandbox/contained.ts";
-import { containerUserArgs, DEFAULT_WORKER_IMAGE, defaultSyncProbe, isImageId, missingImageText, type NetworkEnforcement, probeSandboxCapabilities, type SandboxCapabilitiesReport, SANDBOX_REQUIRED_BUDGET_MS, type SyncProbeRunner } from "../sandbox/runner.ts";
+import { containerUserArgs, DEFAULT_WORKER_IMAGE, defaultSyncProbe, isImageId, missingImageText, type NetworkEnforcement, probeSandboxCapabilities, programProbeArgs, type SandboxCapabilitiesReport, SANDBOX_REQUIRED_BUDGET_MS, type SyncProbeRunner } from "../sandbox/runner.ts";
+import { probeRemoteNode } from "../sandbox/remote-node.ts";
+import type { RemoteProbeAnswer } from "../sandbox/remote-protocol.ts";
 import { DIGEST_RE } from "../sandbox/settings.ts";
 import type { FactoryDriverId, FactoryMcpPolicyConfig, LoadedProject } from "../types.ts";
 
@@ -55,6 +57,8 @@ export interface FactoryDoctorReport {
     image: string;
     /** How the network of each kind of container is confined. `proxy-env-only` is a setting that a program may ignore. */
     networkEnforcement: { commands: NetworkEnforcement; agents: NetworkEnforcement | "refused" };
+    /** The computer whose engine that is, when it is not this one. */
+    remote?: { name: string; host: string; port: number; knownHostsFingerprint: string; allowModelCredentials: boolean };
   };
   warnings: string[];
   failures: string[];
@@ -504,14 +508,13 @@ export function runFactoryDoctor(
   let policy: ContainedPolicy | undefined = opts?.contained?.policy;
   if (opts?.contained === undefined) {
     try {
-      policy = resolveContainedPolicy({ project: factoryCfg?.sandbox, cli: opts?.containment });
+      policy = resolveContainedPolicy({ rootDir, project: factoryCfg?.sandbox, cli: opts?.containment });
     } catch (err) {
       failures.push(`[sandbox:settings] ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   const isContained = policy?.tier === "contained";
   const sandboxProbe = opts?.sandboxProbe ?? opts?.contained?.probeRunner;
-  const cap = isContained ? probeSandboxCapabilities({ preferredEngine: policy!.engine, runtime: policy!.runtime, image: policy!.image, probeRunner: sandboxProbe }) : undefined;
   const driverSet = new Set<FactoryDriverId>();
 
   const primary = opts?.driverOverrides?.[0] ?? factoryCfg?.driver ?? "mock";
@@ -526,10 +529,26 @@ export function runFactoryDoctor(
     driverSet.add(factoryCfg.verifier_fallback_driver);
   }
 
+  // On another computer everything is asked at once, and nothing of it here
+  const node = isContained ? policy!.remote : undefined;
+  let there: RemoteProbeAnswer | undefined;
+  if (node) {
+    const programs = [...driverSet].flatMap((d) => (d === "mock" || d === "in-session" || !isConfinable(d) ? [] : [DRIVER_CAPABILITY_SPEC[d].defaultBin]));
+    const isDigestMissing = policy!.requireImageDigest && !DIGEST_RE.test(policy!.image);
+    try {
+      there = probeRemoteNode(node, { runtime: policy!.runtime, image: policy!.image, playwrightImage: policy!.playwrightImage, programs: isDigestMissing ? [] : programs });
+      if (there.userProblem) failures.push(`[remote:${node.name}] ${there.userProblem}`);
+      if (!there.hasGit) warnings.push(`[remote:${node.name}] There is no git, so no agent can work there.`);
+    } catch (err) {
+      failures.push(`[remote:${node.name}] ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  const cap = !isContained ? undefined : node ? (there?.capabilities ?? NOT_THERE) : probeSandboxCapabilities({ preferredEngine: policy!.engine, runtime: policy!.runtime, image: policy!.image, probeRunner: sandboxProbe });
+
   const drivers: DriverPreflightCheck[] = [];
   for (const d of driverSet) {
     if (isContained) {
-      drivers.push(checkContainedDriver(d, policy!, cap!, sandboxProbe));
+      drivers.push(checkContainedDriver(d, policy!, cap!, sandboxProbe, there));
       continue;
     }
     drivers.push(
@@ -565,11 +584,11 @@ export function runFactoryDoctor(
   if (cap && policy) {
     const { engine, runtime, image, requireImageDigest, requireStrictNetwork, network } = policy;
     const needsNetwork = network.mode !== "none";
-    sandbox = { ...cap, runtime, image, networkEnforcement: { commands: "none", agents: !needsNetwork ? "none" : requireStrictNetwork ? "refused" : "proxy-env-only" } };
+    sandbox = { ...cap, runtime, image, ...(node ? { remote: { name: node.name, host: node.host, port: node.port, knownHostsFingerprint: node.knownHostsFingerprint, allowModelCredentials: node.allowModelCredentials } } : {}), networkEnforcement: { commands: "none", agents: !needsNetwork ? "none" : requireStrictNetwork ? "refused" : "proxy-env-only" } };
     if (!cap.available) {
       failures.push(`[sandbox:${engine ?? "docker|podman"}] Configured container sandbox '${engine ?? "docker or podman"}' is unavailable (${cap.warnings.join("; ") || "engine not running"}).`);
     } else {
-      if (!cap.imageId) failures.push(`[sandbox:image] ${missingImageText(cap.engine, image)}`);
+      if (!cap.imageId) failures.push(`[sandbox:image] ${node ? `The sandbox image '${image}' is not on the remote node '${node.name}', and sdd never pulls one by itself.` : missingImageText(cap.engine, image)}`);
       if (image === DEFAULT_WORKER_IMAGE) warnings.push(`[sandbox:image] '${image}' is the default image. It has bun and git, and an agent's tool only when it was built with AGENT_PACKAGES.`);
     }
     if (requireImageDigest && !DIGEST_RE.test(image)) failures.push(`[sandbox:image] require_image_digest is set, and '${image}' is not named with its digest (name@sha256:<64 hexadecimal digits>).`);
@@ -591,8 +610,19 @@ export function runFactoryDoctor(
   };
 }
 
+/** The report when the other computer did not answer at all. */
+const NOT_THERE: SandboxCapabilitiesReport = { platform: "linux", engine: "none", available: false, runscAvailable: false, runscNote: "not known", warnings: [] };
+function isConfinable(driver: FactoryDriverId): boolean {
+  try {
+    assertContainedDriver(driver);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Whether the image has the program of a driver. Enforces mandatory digest, runtime, and hardened flags before any container launch. */
-function checkContainedDriver(driver: FactoryDriverId, policy: ContainedPolicy, cap: SandboxCapabilitiesReport, probe: SyncProbeRunner | undefined): DriverPreflightCheck {
+function checkContainedDriver(driver: FactoryDriverId, policy: ContainedPolicy, cap: SandboxCapabilitiesReport, probe: SyncProbeRunner | undefined, there?: RemoteProbeAnswer): DriverPreflightCheck {
   const said = (status: PreflightStatus, binary: string, message: string, remediation?: string): DriverPreflightCheck => ({ driver, status, binary, missingFlags: [], cached: false, message, remediation });
   try {
     assertContainedDriver(driver);
@@ -610,25 +640,24 @@ function checkContainedDriver(driver: FactoryDriverId, policy: ContainedPolicy, 
   if (policy.runtime === "runsc" && !cap.runscAvailable) {
     return said("FAIL", defaultBin, `Refusing to launch probe container: configured runtime 'runsc' is unavailable (${cap.runscNote}).`, "Install gVisor (runsc) on Linux or configure runtime 'runc'.");
   }
-  let userArgs: string[];
-  try {
-    userArgs = containerUserArgs({ engine: cap.engine, platform: cap.platform, rootless: cap.rootless === true });
-  } catch (err) {
-    return said("FAIL", defaultBin, err instanceof Error ? err.message : String(err));
+  const { remote } = policy;
+  if (remote && !remote.allowModelCredentials) {
+    return said("FAIL", defaultBin, `Its key is not sent to the remote node '${remote.name}': allow_model_credentials is not set for it in remotes.yaml.`, "Set allow_model_credentials: true there only when you trust that computer with the key. Tests, checks and code nodes run there without it.");
   }
-  const command = [
-    cap.engine, "run", "--rm", "--init", "--pull=never", "--network=none", "--ipc=private",
-    "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only",
-    "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
-    "--pids-limit", String(Math.max(32, Math.min(2048, policy.pidsLimit ?? 512))),
-    "--memory", policy.memory ?? "4g",
-    "--cpus", policy.cpus ?? "2",
-    ...userArgs,
-    ...(policy.runtime === "runsc" ? ["--runtime=runsc"] : []),
-    "-e", "HOME=/tmp",
-    cap.imageId, defaultBin, "--version",
-  ];
-  const seen = (probe ?? defaultSyncProbe)(command, SANDBOX_REQUIRED_BUDGET_MS);
+  let seen: { ok: boolean; stdout: string; stderr: string };
+  if (remote) {
+    const { ok = false, said: text = "" } = there?.programs[defaultBin] ?? {};
+    seen = { ok, stdout: text, stderr: text };
+  } else {
+    let userArgs: string[];
+    try {
+      userArgs = containerUserArgs({ engine: cap.engine, platform: cap.platform, rootless: cap.rootless === true });
+    } catch (err) {
+      return said("FAIL", defaultBin, err instanceof Error ? err.message : String(err));
+    }
+    const { memory, cpus, pidsLimit } = policy;
+    seen = (probe ?? defaultSyncProbe)(programProbeArgs({ engine: cap.engine, runtime: policy.runtime, imageId: cap.imageId, userArgs, program: defaultBin, memory, cpus, pidsLimit }), SANDBOX_REQUIRED_BUDGET_MS);
+  }
   return seen.ok
     ? { ...said("PASS", defaultBin, `The image has '${defaultBin}'.`), version: extractVersionString(seen.stdout) }
     : said("FAIL", defaultBin, `The image does not have a working '${defaultBin}' (${seen.stderr.trim().slice(0, 200) || "it ended with an error"}).`, "Build an image that has it: --build-arg AGENT_PACKAGES=\"<npm packages>\" with assets/sandbox/Dockerfile.worker.");
@@ -660,10 +689,15 @@ export function formatFactoryDoctorReport(report: FactoryDoctorReport): string {
   }
   if (report.sandbox) {
     lines.push("", "Sandbox:");
+    const { remote } = report.sandbox;
+    if (remote) {
+      lines.push(`  [${report.sandbox.available ? "PASS" : "FAIL"}] remote node '${remote.name}' at ${remote.host}:${remote.port} (known_hosts ${remote.knownHostsFingerprint.slice(0, 12)}). Everything below is there`);
+      lines.push(`  [INFO] Keys of models: ${remote.allowModelCredentials ? "are sent there (allow_model_credentials)" : "are not sent there, so no agent can run"}`);
+    }
     lines.push(
       `  [${report.sandbox.available ? "PASS" : "FAIL"}] engine=${report.sandbox.engine} (${report.sandbox.version ?? "unavailable"}, platform=${report.sandbox.platform}, rootless=${String(report.sandbox.rootless ?? false)})`,
     );
-    lines.push(`  [${report.sandbox.imageId ? "PASS" : "FAIL"}] image=${report.sandbox.image} (${report.sandbox.imageId ?? "not on this computer; it is never pulled"})`);
+    lines.push(`  [${report.sandbox.imageId ? "PASS" : "FAIL"}] image=${report.sandbox.image} (${report.sandbox.imageId ?? `not ${remote ? "there" : "on this computer"}; it is never pulled`})`);
     lines.push(`  [INFO] gVisor (runsc): ${report.sandbox.runscNote}`);
     const { commands, agents } = report.sandbox.networkEnforcement;
     lines.push(`  [INFO] Network of commands, tests and checks: ${commands} (the kernel gives them none)`);

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { runExactly } from "../run-command.ts";
 
 /**
  * What this program itself may still start on this computer while a run is `contained`. The code of the project runs in
@@ -35,14 +36,10 @@ const OPTIONS_WITH_VALUE = new Set(["-c", "-C", "--git-dir", "--work-tree", "--n
  * and diff textconv/command entries, returning `-c` overrides that neutralize every single one of them.
  */
 function dynamicExternalDriverOverrides(cwd?: string, gitPrefixArgs: readonly string[] = []): string[] {
-  const proc = Bun.spawnSync(["git", ...gitPrefixArgs, ...SAFE_GIT_CONFIG_FLAGS, "config", "--list", "--null"], {
-    cwd,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "ignore",
-  });
+  // Not through a pipe: an answer that is lost there would leave every filter on
+  const proc = runExactly(["git", ...gitPrefixArgs, ...SAFE_GIT_CONFIG_FLAGS, "config", "--list", "--null"], { cwd, stdin: "ignore" });
   if (proc.exitCode !== 0) return [];
-  const raw = new TextDecoder().decode(proc.stdout);
+  const raw = proc.stdout.toString("utf8");
   const filters = new Set<string>();
   const merges = new Set<string>();
   const diffs = new Set<string>();

@@ -40,7 +40,7 @@ export async function finishFix(rootDir: string, options: FinishFixOptions, cwd 
 function containmentOfFix(root: string, cli: ContainmentRequest | undefined): ContainedExecutionContext | null {
   const [fix] = listOpenFixes(root);
   if (!fix) return null; // Nothing will run
-  return preflightContainedPlan(resolveContainedPolicy({ project: loadProject(root, { initiativeId: fix.id }).config.factory?.sandbox, cli }), { rootDir: root, labels: { run: fix.id } });
+  return preflightContainedPlan(resolveContainedPolicy({ rootDir: root, project: loadProject(root, { initiativeId: fix.id }).config.factory?.sandbox, cli }), { rootDir: root, labels: { run: fix.id } });
 }
 
 async function finishFixIn(rootDir: string, options: FinishFixOptions, cwd: string): Promise<FinishedFix> {

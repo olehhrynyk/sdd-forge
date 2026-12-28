@@ -4,8 +4,12 @@ import path from "node:path";
 import { atomicWriteFileSync } from "../factory/concurrency.ts";
 import { RunError } from "../factory/problems.ts";
 import { runCommand } from "../run-command.ts";
+import { isMapping } from "../sandbox/operator-registry.ts";
+import { REMOTE_NODE_NAME_RE } from "../sandbox/settings.ts";
+import { RESOLVER_ID_RE, urlPathProblem } from "./resolver-registry.ts";
 import type {
   GoalOutcomeIntent,
+  GoalResolverRequest,
   GoalSpec,
   LoadedGoalBundle,
   ObserverMode,
@@ -192,7 +196,7 @@ export function validateGoalSpec(raw: unknown): GoalSpec {
     if (!obj.policy || typeof obj.policy !== "object" || Array.isArray(obj.policy)) {
       throw new RunError("settings", `goal.yaml '${id}' policy must be a YAML mapping, not ${Array.isArray(obj.policy) ? "a list" : JSON.stringify(obj.policy)}.`);
     }
-    const { max_parallel_groups: parallel, observer_mode: observerMode, auto_resolve_conflicts: autoResolve, review_tie_breaker: tieBreaker, approval_ttl_hours: approvalTtl, isolation } = obj.policy as Record<string, unknown>;
+    const { max_parallel_groups: parallel, observer_mode: observerMode, auto_resolve_conflicts: autoResolve, review_tie_breaker: tieBreaker, approval_ttl_hours: approvalTtl, isolation, remote_node: remoteNode } = obj.policy as Record<string, unknown>;
     if (parallel !== undefined && !(typeof parallel === "number" && Number.isInteger(parallel) && parallel >= 1 && parallel <= MAX_PARALLEL_GROUPS)) {
       throw new RunError("settings", `goal.yaml '${id}' policy.max_parallel_groups must be a whole number from 1 to ${MAX_PARALLEL_GROUPS}, not ${JSON.stringify(parallel)}.`);
     }
@@ -211,7 +215,15 @@ export function validateGoalSpec(raw: unknown): GoalSpec {
     if (isolation !== undefined && isolation !== "host" && isolation !== "contained") {
       throw new RunError("settings", `goal.yaml '${id}' policy.isolation must be host or contained, not ${JSON.stringify(isolation)}.`);
     }
+    if (remoteNode !== undefined && !(typeof remoteNode === "string" && REMOTE_NODE_NAME_RE.test(remoteNode))) {
+      throw new RunError("settings", `goal.yaml '${id}' policy.remote_node must be the name of an entry in remotes.yaml of the computer (small letters, digits, '_' or '-'), not ${JSON.stringify(remoteNode)}.`);
+    }
+    if (remoteNode !== undefined && isolation === "host") {
+      throw new RunError("settings", `goal.yaml '${id}' policy.remote_node runs everything in containers of another computer, and policy.isolation host contradicts that.`);
+    }
   }
+
+  const resolvers = obj.resolvers === undefined ? undefined : validateResolvers(obj.resolvers, id);
 
   return {
     schema_version: 1,
@@ -227,7 +239,49 @@ export function validateGoalSpec(raw: unknown): GoalSpec {
       ? { role_models: obj.role_models as GoalSpec["role_models"] }
       : {}),
     ...(typeof obj.base_branch === "string" && obj.base_branch.trim() ? { base_branch: obj.base_branch.trim() } : {}),
+    ...(resolvers ? { resolvers } : {}),
   };
+}
+
+const RESOLVER_FIELDS = ["id", "ref", "tool", "path", "query", "required"];
+const MAX_RESOLVERS = 32;
+const MAX_QUERY_BYTES = 16_384;
+/** What `resolver_refs` of a group calls it. */
+export const resolverRefOf = ({ id, ref }: Pick<GoalResolverRequest, "id" | "ref">): string => ref ?? id;
+
+/** A question goes to a system outside of this computer, with credentials of its operator. So nothing in it is corrected or left out. */
+function validateResolvers(raw: unknown, goalId: string): GoalResolverRequest[] {
+  const refuse = (what: string): never => {
+    throw new RunError("settings", `goal.yaml '${goalId}' ${what}`);
+  };
+  if (!Array.isArray(raw) || raw.length === 0) return refuse("resolvers must be a list with at least one entry. Leave it out when nobody is asked.");
+  if (raw.length > MAX_RESOLVERS) refuse(`has ${raw.length} resolvers, more than the ${MAX_RESOLVERS} that are allowed.`);
+  const seen = new Set<string>();
+  return raw.map((item: unknown, i): GoalResolverRequest => {
+    const what = `resolvers[${i}]`;
+    if (!isMapping(item)) return refuse(`${what} must be a mapping with an id.`);
+    const other = Object.keys(item).find((key) => !RESOLVER_FIELDS.includes(key));
+    if (other !== undefined) refuse(`${what} has the unknown setting '${other}'. There are ${RESOLVER_FIELDS.join(", ")}. Programs, addresses and credentials are only in resolvers.yaml of the computer.`);
+    const { id, ref, tool, path: urlPath, query, required } = item;
+    const isId = (value: unknown): value is string => typeof value === "string" && RESOLVER_ID_RE.test(value);
+    if (!isId(id)) return refuse(`${what}.id must be the id of a resolver (small letters, digits, '_' or '-'), not ${JSON.stringify(id)}.`);
+    if (ref !== undefined && !isId(ref)) return refuse(`${what}.ref must have small letters, digits, '_' or '-', not ${JSON.stringify(ref)}.`);
+    if (tool !== undefined && !(typeof tool === "string" && /^[^\s\0-\x1f\x7f]{1,200}$/.test(tool))) return refuse(`${what}.tool must be the name of a tool, not ${JSON.stringify(tool)}.`);
+    if (urlPath !== undefined) {
+      const problem = typeof urlPath === "string" ? urlPathProblem(urlPath) : "must be a text";
+      if (problem) refuse(`${what}.path ${JSON.stringify(urlPath)} ${problem}.`);
+    }
+    if (query !== undefined && !isMapping(query) && !(typeof query === "string" && !query.includes("\0"))) return refuse(`${what}.query must be a text or a mapping, not ${JSON.stringify(query)}.`);
+    if (query !== undefined && Buffer.byteLength(JSON.stringify(query), "utf8") > MAX_QUERY_BYTES) refuse(`${what}.query is larger than ${MAX_QUERY_BYTES} bytes.`);
+    if (required !== undefined && typeof required !== "boolean") return refuse(`${what}.required must be true or false, not ${JSON.stringify(required)}.`);
+    const name = ref ?? id;
+    if (seen.has(name)) refuse(`${what} is called '${name}', as another one is. Give it a ref of its own.`);
+    seen.add(name);
+    return {
+      id, ...(ref !== undefined ? { ref } : {}), ...(tool !== undefined ? { tool } : {}), ...(urlPath !== undefined ? { path: urlPath as string } : {}),
+      ...(query !== undefined ? { query: query as string | Record<string, unknown> } : {}), ...(required !== undefined ? { required } : {}),
+    };
+  });
 }
 
 function metricWeakened(intent: OutcomeMetricConstraint, bound?: OutcomeMetricConstraint): boolean {

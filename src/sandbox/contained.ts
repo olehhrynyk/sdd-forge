@@ -6,9 +6,11 @@ import { readHostSandboxPolicy } from "../goal/unattended-limits.ts";
 import { ServiceHarnessError, substitutePort } from "../goal/service-harness.ts";
 import { canonicalJson, sha256Text } from "../goal/spec.ts";
 import type { ServiceHarnessSpec, VerificationKind } from "../goal/types.ts";
+import { isProcessAliveWithIdentity } from "../process-identity.ts";
 import { BoundedText, type CapturedRun, TOOL_RUN_CAPS } from "../run-evidence.ts";
 import type { FactoryDriverId } from "../types.ts";
-import { validateContainedEnv, validateHostEnvAllowlist } from "./credentials.ts";
+import { refuseResolverEnv, validateContainedEnv, validateHostEnvAllowlist } from "./credentials.ts";
+import { loadRemoteNode, probeRemoteNode, reapRemoteContainers, type RemoteIdentity, remoteIdentityOf, type RemoteChild, type RemoteNodeTarget, startRemoteRun } from "./remote-node.ts";
 import {
   containerUserArgs, ContainerNotRemovedError, type ContainerSandboxOptions, DEFAULT_PLAYWRIGHT_IMAGE, DEFAULT_WORKER_IMAGE, engineCouldNotStart, forceRemoveSandboxContainer, isImageId, missingImageText, type NetworkEnforcement,
   prepareContainerSandboxInvocation, probeSandboxCapabilities, proxyListenHost, reapOrphanedSandboxContainers, removeLeftSecrets, type SandboxConfig, type SandboxEngineMode,
@@ -29,12 +31,14 @@ type Engine = "docker" | "podman";
 
 // --- Who asked for what -------------------------------------------------------------------------------------------------------
 
-/** `--isolation`, `--sandbox`, `--sandbox-runtime` and `--sandbox-image`. */
+/** `--isolation`, `--sandbox`, `--sandbox-runtime`, `--sandbox-image` and `--remote-node`. */
 export interface ContainmentRequest {
   isolation?: IsolationTier;
   sandbox?: SandboxEngineMode;
   sandboxRuntime?: SandboxRuntimeMode;
   sandboxImage?: string;
+  /** The name of an entry in `remotes.yaml` of this computer. */
+  remoteNode?: string;
 }
 
 export interface ContainmentSources {
@@ -44,7 +48,11 @@ export interface ContainmentSources {
   project?: SandboxConfig;
   /** `policy.isolation` of `goal.yaml`. */
   goal?: IsolationTier;
+  /** `policy.remote_node` of `goal.yaml`. */
+  goalRemoteNode?: string;
   cli?: ContainmentRequest;
+  /** The project, so that no settings of the operator are read from inside of it. */
+  rootDir?: string;
 }
 
 export interface ContainedPolicy {
@@ -66,15 +74,17 @@ export interface ContainedPolicy {
   memory?: string;
   cpus?: string;
   pidsLimit?: number;
+  /** The computer whose engine runs all containers. Left out: this one. */
+  remote?: RemoteNodeTarget;
 }
 
 /**
  * The strictest of all that was asked for. The computer comes first, then the project, the goal and the command line. Each one
  * may tighten what the ones before it said. Who tries to loosen it gets an error instead of the stricter setting, because
- * they expect something that does not happen.
+ * they expect something that does not happen. Whoever names a remote node asks for containers, too: there is nothing else there.
  */
 export function resolveContainedPolicy(sources: ContainmentSources): ContainedPolicy {
-  const { project = {}, goal, cli = {} } = sources;
+  const { project = {}, goal, goalRemoteNode, cli = {} } = sources;
   const host = sources.host ?? readHostSandboxPolicy();
   const wrong = (message: string): never => {
     throw new RunError("settings", message);
@@ -83,9 +93,11 @@ export function resolveContainedPolicy(sources: ContainmentSources): ContainedPo
   const problem = sandboxSettingProblem(project as Record<string, unknown>);
   if (problem) wrong(`factory.sandbox in .sdd/config.yaml: ${problem}.`);
   if (Object.hasOwn(project, "allow_host_env")) wrong("factory.sandbox in .sdd/config.yaml cannot set allow_host_env; only this computer's unattended.yaml may authorize host environment inheritance.");
+  if (Object.hasOwn(project, "remote_node")) wrong("factory.sandbox in .sdd/config.yaml cannot set remote_node. A goal can name one (policy.remote_node), and so can the command line and unattended.yaml of this computer.");
   if (cli.sandboxImage !== undefined && !IMAGE_RE.test(cli.sandboxImage)) wrong(`--sandbox-image '${cli.sandboxImage}' is not the name of an image.`);
   if (cli.isolation === "host" && cli.sandbox !== undefined && cli.sandbox !== "host") wrong(`--isolation host and --sandbox ${cli.sandbox} contradict each other.`);
   if (cli.isolation === "contained" && cli.sandbox === "host") wrong("--isolation contained and --sandbox host contradict each other.");
+  if (cli.remoteNode !== undefined && (cli.isolation === "host" || cli.sandbox === "host")) wrong(`--remote-node ${cli.remoteNode} runs everything in containers of another computer, and ${cli.isolation === "host" ? "--isolation" : "--sandbox"} host contradicts that.`);
 
   const HOST = "unattended.yaml of this computer";
   const PROJECT = "factory.sandbox in .sdd/config.yaml";
@@ -107,27 +119,34 @@ export function resolveContainedPolicy(sources: ContainmentSources): ContainedPo
   const same = (strict: string, next: string) => strict === next;
   const sameImage = (strict: string, next: string) => next === strict || (next.startsWith(`${strict}@`) && DIGEST_RE.test(next));
 
+  const viaRemote = (name: string | undefined): IsolationTier | undefined => (name === undefined ? undefined : "contained");
   const tier = settle<IsolationTier>("the isolation", [
-    [HOST, host.requireContained ? "contained" : undefined], [PROJECT, tierOf(project.mode)], ["policy.isolation in goal.yaml", goal], [CLI, cli.isolation ?? tierOf(cli.sandbox)],
+    [HOST, host.requireContained ? "contained" : viaRemote(host.sandbox?.remote_node)], [PROJECT, tierOf(project.mode)], ["policy.isolation in goal.yaml", goal ?? viaRemote(goalRemoteNode)], [CLI, cli.isolation ?? tierOf(cli.sandbox) ?? viaRemote(cli.remoteNode)],
   ], required<IsolationTier>("contained")) ?? "host";
   if (tier === "host" && (cli.sandboxRuntime !== undefined || cli.sandboxImage !== undefined)) {
     wrong("--sandbox-runtime and --sandbox-image are for containers, and this run would have none. Add --isolation contained, or --sandbox <docker|podman>.");
   }
-  const engine = settle<Engine>("the engine", [[HOST, host.sandbox?.engine], [PROJECT, engineOf(project.mode)], [CLI, engineOf(cli.sandbox)]], same as (a: Engine, b: Engine) => boolean);
-  const runtime = settle<SandboxRuntimeMode>("the runtime", [[HOST, host.sandbox?.runtime], [PROJECT, project.runtime], [CLI, cli.sandboxRuntime]], required<SandboxRuntimeMode>("runsc")) ?? "runc";
-  const image = settle<string>("the image", [[HOST, host.sandbox?.image], [PROJECT, project.image], [CLI, cli.sandboxImage]], sameImage) ?? DEFAULT_WORKER_IMAGE;
-  const playwrightImage = settle<string>("the image for browser checks", [[HOST, host.sandbox?.playwright_image], [PROJECT, project.playwright_image]], sameImage);
-  const flag = (name: "require_image_digest" | "require_strict_network") => settle<boolean>(name, [[HOST, host.sandbox?.[name]], [PROJECT, project[name]]], required(true)) ?? false;
+  // Another one is not stricter, it is another computer. So whoever comes later can only repeat it
+  const remoteName = settle<string>("the remote node", [[HOST, host.sandbox?.remote_node], ["policy.remote_node in goal.yaml", goalRemoteNode], [CLI, cli.remoteNode]], same);
+  const remote = remoteName === undefined ? undefined : loadRemoteNode(remoteName, sources.rootDir ?? null);
+  const REMOTE = `remote node '${remoteName}' in remotes.yaml of this computer`;
+  const engine = settle<Engine>("the engine", [[HOST, host.sandbox?.engine], [REMOTE, remote?.engine], [PROJECT, engineOf(project.mode)], [CLI, engineOf(cli.sandbox)]], same as (a: Engine, b: Engine) => boolean);
+  const runtime = settle<SandboxRuntimeMode>("the runtime", [[HOST, host.sandbox?.runtime], [REMOTE, remote?.runtime === "runsc" ? "runsc" : undefined], [PROJECT, project.runtime], [CLI, cli.sandboxRuntime]], required<SandboxRuntimeMode>("runsc")) ?? "runc";
+  const image = settle<string>("the image", [[HOST, host.sandbox?.image], [REMOTE, remote?.image], [PROJECT, project.image], [CLI, cli.sandboxImage]], sameImage) ?? DEFAULT_WORKER_IMAGE;
+  const playwrightImage = settle<string>("the image for browser checks", [[HOST, host.sandbox?.playwright_image], [REMOTE, remote?.playwrightImage], [PROJECT, project.playwright_image]], sameImage);
+  const flag = (name: "require_image_digest" | "require_strict_network") => settle<boolean>(name, [[HOST, host.sandbox?.[name]], [REMOTE, name === "require_image_digest" && remote?.requireImageDigest ? true : undefined], [PROJECT, project[name]]], required(true)) ?? false;
   const limit = <N extends "memory" | "cpus" | "pids_limit">(name: N) =>
     settle<NonNullable<SandboxConfig[N]>>(name, [[HOST, host.sandbox?.[name] as SandboxConfig[N]], [PROJECT, project[name]]].filter(([, value]) => value !== undefined) as Array<[string, NonNullable<SandboxConfig[N]>]>, (strict, next) => amountOf(name, next) <= amountOf(name, strict));
   const allowHostEnv = (host.sandbox?.allow_host_env ?? []).map((n) => n.trim()).filter(Boolean);
   validateContainedEnv(allowHostEnv, {}, "sandbox.allow_host_env in unattended.yaml");
+  refuseResolverEnv(allowHostEnv, "sandbox.allow_host_env in unattended.yaml");
   const policy: ContainedPolicy = {
     tier, engine, runtime, image,
     playwrightImage: playwrightImage ?? DEFAULT_PLAYWRIGHT_IMAGE, playwrightImageIsNamed: playwrightImage !== undefined,
     requireImageDigest: flag("require_image_digest"), requireStrictNetwork: flag("require_strict_network"),
     network: { mode: project.network?.mode ?? "egress-proxy", allowDomains: project.network?.allow_domains ?? [] },
     passEnv: project.pass_env ?? [], allowHostEnv, memory: limit("memory"), cpus: limit("cpus"), pidsLimit: limit("pids_limit"),
+    ...(remote ? { remote } : {}),
   };
   if (tier === "contained") {
     if (project.network?.allow_loopback_ports?.length) {
@@ -158,7 +177,9 @@ export interface ResolvedContainedPlan {
   policy: ContainedPolicy;
   /** What the network of an agent is. Everything else has `none`. */
   agentNetworkEnforcement: NetworkEnforcement;
-  /** Digest of the tier, the engine, the runtime and the image. What was proven under another one has to be proven again. */
+  /** The computer whose engine that is. Null: this one. */
+  remote: RemoteNodeTarget | null;
+  /** Digest of the tier, the engine, the runtime, the image and the computer. What was proven under another one has to be proven again. */
   identity: string;
 }
 
@@ -175,10 +196,12 @@ export interface ContainedExecutionContext extends ResolvedContainedPlan {
 export const HOST_IDENTITY = "host";
 
 /** What two runs must have in common, so that one may believe what the other has proven. */
-export function computeIsolationIdentity(of: { tier: "host" } | { tier: "contained"; engine: string; runtime: string; inspectedImageId: string }): string {
+export function computeIsolationIdentity(of: { tier: "host" } | ({ tier: "contained"; engine: string; runtime: string; inspectedImageId: string } & Partial<RemoteIdentity>)): string {
   if (of.tier === "host") return HOST_IDENTITY;
-  return sha256Text(canonicalJson({ tier: of.tier, engine: of.engine, runtime: of.runtime, imageId: of.inspectedImageId }));
+  const { tier, engine, runtime, inspectedImageId: imageId, remoteNodeId, remoteHost, remotePort, knownHostsFingerprint } = of;
+  return sha256Text(canonicalJson({ tier, engine, runtime, imageId, remoteNodeId, remoteHost, remotePort, knownHostsFingerprint }));
 }
+const whereOf = (remote: RemoteNodeTarget | null | undefined): Partial<RemoteIdentity> => (remote ? remoteIdentityOf(remote) : {});
 
 export type ContainerImage = "worker" | "playwright";
 /** A browser check needs the browsers, and everything else the tools of the project. */
@@ -189,7 +212,7 @@ export function isolationIdentityOf(contained: ResolvedContainedPlan | null | un
   if (image === "worker") return contained.identity;
   const { engine, runtime, inspectedPlaywrightImageId } = contained;
   if (!inspectedPlaywrightImageId) throw new SandboxUnavailableError(contained.playwrightProblem ?? missingImageText(engine, contained.playwrightImage));
-  return computeIsolationIdentity({ tier: "contained", engine, runtime, inspectedImageId: inspectedPlaywrightImageId });
+  return computeIsolationIdentity({ tier: "contained", engine, runtime, inspectedImageId: inspectedPlaywrightImageId, ...whereOf(contained.remote) });
 }
 
 /** These start their agent somewhere that this program does not confine, or have none of their own. */
@@ -243,6 +266,7 @@ export function preflightContainedPlan(policy: ContainedPolicy, opts: PreflightO
   const workerProblem = undigested(policy.image);
   if (workerProblem) unavailable(workerProblem);
 
+  if (policy.remote) return preflightRemotePlan(policy, policy.remote, opts, unavailable, undigested);
   const { runtime, image } = policy;
   const cap = probeSandboxCapabilities({ preferredEngine: policy.engine, runtime, image, platform, probeRunner });
   const { engine } = cap;
@@ -274,7 +298,7 @@ export function preflightContainedPlan(policy: ContainedPolicy, opts: PreflightO
   return {
     tier: "contained", engine, runtime, image, inspectedImageId: imageId,
     playwrightImage: policy.playwrightImage, inspectedPlaywrightImageId: "id" in browser ? browser.id : null, ...("problem" in browser ? { playwrightProblem: browser.problem } : {}),
-    platform, rootless, policy,
+    platform, rootless, policy, remote: null,
     proxyHost: needsNetwork && !policy.requireStrictNetwork ? proxyListenHost(engine, platform, probeRunner) : null,
     agentNetworkEnforcement: needsNetwork ? "proxy-env-only" : "none",
     identity: computeIsolationIdentity({ tier: "contained", engine, runtime, inspectedImageId: imageId }),
@@ -283,9 +307,51 @@ export function preflightContainedPlan(policy: ContainedPolicy, opts: PreflightO
   };
 }
 
+/** The same for containers on another computer. Nothing of this one is asked about its engine. */
+function preflightRemotePlan(policy: ContainedPolicy, node: RemoteNodeTarget, opts: PreflightOptions, unavailable: (message: string) => never, undigested: (image: string) => string | null): ContainedExecutionContext {
+  const { runtime, image, playwrightImage } = policy;
+  const needsNetwork = policy.network.mode !== "none";
+  const agents = (opts.drivers ?? []).filter((driver) => USES_NETWORK.includes(driver));
+  if (needsNetwork && policy.requireStrictNetwork && agents.length > 0) unavailable("require_strict_network is set, and the agents need a network to reach their model. The egress filter is only a setting that a program in the container may ignore (proxy-env-only), so it does not count as strict.");
+  if (agents.length > 0 && !node.allowModelCredentials) {
+    unavailable(`${agents.join(", ")} would need the key of its model on the remote node '${node.name}', and allow_model_credentials is not set for it in remotes.yaml. Whoever has that computer could read the key. Set it only when you trust that computer with it.`);
+  }
+  const { capabilities: cap, playwrightImageId, hasGit, userProblem } = probeRemoteNode(node, { runtime, image, playwrightImage });
+  const where = `on the remote node '${node.name}'`;
+  if (!cap.available) unavailable(`${node.engine} is not available ${where} (${cap.warnings.join(" ") || "not installed"}). Nothing runs here instead.`);
+  if (runtime === "runsc" && !cap.runscAvailable) unavailable(`The runtime 'runsc' (gVisor) was asked for and is not available ${where} (${cap.runscNote}).`);
+  if (!cap.imageId || !isImageId(cap.imageId)) return unavailable(`The sandbox image '${image}' is not ${where}, and sdd never pulls one by itself.`);
+  if (userProblem) unavailable(`No container can be started ${where}: ${userProblem}`);
+  if (agents.length > 0 && !hasGit) unavailable(`Agents need git ${where}, to see what has changed. Install it there.`);
+
+  // Its own ones are looked after there. The copies and secrets here are those of this computer
+  reapRemoteContainers(node, opts.isAlive ?? isProcessAliveWithIdentity);
+  removeLeftSecrets();
+  removeLeftStages();
+
+  const browserProblem = undigested(playwrightImage) ?? (playwrightImageId && isImageId(playwrightImageId) ? null : `The image '${playwrightImage}' is not ${where}, and sdd never pulls one by itself.`);
+  if (browserProblem && (policy.playwrightImageIsNamed || opts.needsPlaywright)) unavailable(browserProblem);
+  const { engine } = node;
+  return {
+    tier: "contained", engine, runtime, image, inspectedImageId: cap.imageId, playwrightImage, inspectedPlaywrightImageId: browserProblem ? null : playwrightImageId, ...(browserProblem ? { playwrightProblem: browserProblem } : {}),
+    platform: cap.platform, rootless: cap.rootless === true, policy, remote: node, proxyHost: null, agentNetworkEnforcement: needsNetwork ? "proxy-env-only" : "none",
+    identity: computeIsolationIdentity({ tier: "contained", engine, runtime, inspectedImageId: cap.imageId, ...whereOf(node) }), auditLogPath: auditLogPathFor(opts.rootDir), ...(opts.labels ? { labels: opts.labels } : {}),
+  };
+}
+
+/**
+ * How well the work of a run is held back, said no better than it is. `brokered`: it is in containers without any network, and
+ * whatever it learns from outside this program has asked for it, with credentials that no container gets. Agents with a
+ * network are never that: their egress filter is only a setting (`proxy-env-only`).
+ */
+export function enforcementTierOf(contained: Pick<ResolvedContainedPlan, "agentNetworkEnforcement"> | null, asksResolvers = false): "host-unrestricted" | "contained" | "brokered" {
+  if (!contained) return "host-unrestricted";
+  return asksResolvers && contained.agentNetworkEnforcement === "none" ? "brokered" : "contained";
+}
+
 /** One line for a person who starts a run. */
-export const describeContained = ({ engine, runtime, image, inspectedImageId, agentNetworkEnforcement }: ResolvedContainedPlan): string =>
-  `Contained: ${engine}/${runtime}, image ${image} (${inspectedImageId.slice(7, 19)}). Commands have no network (none). ${agentNetworkEnforcement === "none" ? "Agents have none either." : "Agents use an egress filter that a program may ignore (proxy-env-only)."}`;
+export const describeContained = ({ engine, runtime, image, inspectedImageId, agentNetworkEnforcement, remote }: ResolvedContainedPlan): string =>
+  `Contained: ${remote ? `on the remote node '${remote.name}' (${remote.host}:${remote.port}), ` : ""}${engine}/${runtime}, image ${image} (${inspectedImageId.slice(7, 19)}). Commands have no network (none). ${agentNetworkEnforcement === "none" ? "Agents have none either." : "Agents use an egress filter that a program may ignore (proxy-env-only)."}`;
 
 /** For a driver, and for everything that still looks at the settings of the project. */
 export const sandboxConfigOf = ({ engine, runtime, image, policy }: ResolvedContainedPlan): SandboxConfig => ({
@@ -297,6 +363,8 @@ export const sandboxConfigOf = ({ engine, runtime, image, policy }: ResolvedCont
 /** What every container of a run has in common. */
 export function containerDefaults(contained: ContainedExecutionContext, image: ContainerImage = "worker"): Pick<ContainerSandboxOptions, "engine" | "runtime" | "image" | "imageId" | "platform" | "rootless" | "uid" | "gid" | "labels" | "memory" | "cpus" | "pidsLimit" | "requireStrictNetwork" | "probeRunner"> {
   isolationIdentityOf(contained, image); // Throws when the image for browser checks is missing
+  // Whoever comes here is about to start a container with the engine of this computer
+  if (contained.remote) throw new SandboxUnavailableError(`This run belongs on the remote node '${contained.remote.name}', so no container is started on this computer.`);
   const { engine, runtime, platform, rootless, uid, gid, labels, policy, probeRunner } = contained;
   return {
     engine, runtime, platform, rootless, uid, gid, labels, probeRunner, memory: policy.memory, cpus: policy.cpus, pidsLimit: policy.pidsLimit, requireStrictNetwork: policy.requireStrictNetwork,
@@ -345,14 +413,15 @@ export function pathMapper(mounts: Array<{ hostPath: string; containerPath: stri
 const KILL_CLIENT_MS = 2_000;
 const DRAIN_MS = 2_000;
 interface EngineRun extends Pick<ContainedCommand, "timeoutMs" | "signal" | "maxStdoutBytes" | "onOutput" | "onSpawn"> {
-  args: string[];
+  /** The engine's own program, or the connection to another computer where it is started. */
+  args: string[] | RemoteChild;
   /** Ends whatever still runs in the container. False: nobody knows whether it did. */
   end: () => Promise<boolean>;
 }
 
 /** Runs a program of the engine to its end, and says whether the container has surely ended, too. */
 async function runEngine({ args, end, ...o }: EngineRun): Promise<ContainedRun & { isOver: boolean }> {
-  const proc = Bun.spawn(args, { env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const proc = Array.isArray(args) ? Bun.spawn(args, { env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" }) : args;
   o.onSpawn?.(proc.pid);
   let ending: "timeout" | "abort" | "too-long" | null = null;
   let ended: Promise<boolean> | null = null;
@@ -396,7 +465,7 @@ async function runEngine({ args, end, ...o }: EngineRun): Promise<ContainedRun &
     await Promise.race([drained, Bun.sleep(DRAIN_MS)]);
     for (const reader of readers) reader.cancel().catch(() => {});
     // From 125 on it can be the engine that failed and not the command, and then the container may still run
-    const isOver = await (ended ?? (exitCode >= 125 || proc.signalCode ? end() : true));
+    const isOver = await (ended ?? (exitCode >= 125 || ("signalCode" in proc && proc.signalCode) ? end() : true));
     const why = ending as "timeout" | "abort" | "too-long" | null;
     return {
       exitCode: why === "timeout" ? 124 : exitCode, signalCode: null, timedOut: why === "timeout", aborted: why === "abort", tooLong: why === "too-long", isOver,
@@ -429,12 +498,14 @@ function prepareCommand(contained: ContainedExecutionContext, command: Omit<Cont
   const rel = path.relative(fs.realpathSync(mountDir), fs.realpathSync(cwd));
   if (rel.startsWith("..") || path.isAbsolute(rel)) throw new RunError("environment", `${cwd} is not in ${mountDir}.`);
   const containerCwd = path.posix.join("/work", rel.split(path.sep).join("/"));
+  const commandArgs = command.argv.map(map);
+  const extraEnv = { ...OWN_ENV, ...mapped(command.ownEnv), ...mapped(env?.values) };
   const start = () =>
     prepareContainerSandboxInvocation({
       ...containerDefaults(contained, image), provider: "generic", networkMode: "none", hasOwnGit: true, detach,
-      workDir: mountDir, workDirReadOnly: command.readOnly, containerCwd, extraMounts, commandArgs: command.argv.map(map), extraEnv: { ...OWN_ENV, ...mapped(command.ownEnv), ...mapped(env?.values) },
+      workDir: mountDir, workDirReadOnly: command.readOnly, containerCwd, extraMounts, commandArgs, extraEnv,
     });
-  return { start, map, mapped, containerCwd };
+  return { start, map, mapped, containerCwd, commandArgs, extraEnv };
 }
 
 /**
@@ -442,6 +513,7 @@ function prepareCommand(contained: ContainedExecutionContext, command: Omit<Cont
  * `ContainerNotRemovedError` when nobody can tell: then `mountDir` must be neither read nor deleted.
  */
 export async function runContainedCommand(contained: ContainedExecutionContext, command: ContainedCommand): Promise<ContainedRun> {
+  if (contained.remote) return runRemoteCommand(contained, contained.remote, command);
   const inv = await prepareCommand(contained, command).start();
   try {
     const { isOver, ...run } = await runEngine({ ...command, args: inv.args, end: () => forceRemoveSandboxContainer(inv.engine, inv.containerName) });
@@ -453,7 +525,43 @@ export async function runContainedCommand(contained: ContainedExecutionContext, 
   }
 }
 
+/** The same on another computer. What the command left there comes back into `mountDir` once the container is surely gone, and only when it has ended by itself. */
+async function runRemoteCommand(contained: ContainedExecutionContext, node: RemoteNodeTarget, command: ContainedCommand): Promise<ContainedRun> {
+  const { image = "worker", readOnly = false, extraMounts = [], mountDir, timeoutMs } = command;
+  isolationIdentityOf(contained, image); // Throws when the image for browser checks is missing
+  const { commandArgs, extraEnv, containerCwd } = prepareCommand(contained, command);
+  const { policy, runtime, labels } = contained;
+  const remote = startRemoteRun(node, {
+    imageId: image === "worker" ? contained.inspectedImageId : contained.inspectedPlaywrightImageId!, runtime, mountDir, readOnly, extraMounts, argv: commandArgs, cwd: containerCwd,
+    // As in a container of this computer: whatever else the image says, these two are folders that a command can write to
+    env: { HOME: "/tmp", TMPDIR: "/tmp", ...extraEnv }, network: "none", allowDomains: [], memory: policy.memory, cpus: policy.cpus, pidsLimit: policy.pidsLimit, timeoutMs, labels,
+  });
+  const { isOver, ...run } = await runEngine({
+    ...command, args: remote.child, timeoutMs: timeoutMs + node.connectTimeoutSec * 1_000 + REMOTE_TRANSFER_MS,
+    end: () => {
+      remote.child.kill("SIGTERM"); // Ends it when it still runs, and changes nothing when it does not
+      return remote.confirmGone();
+    },
+  });
+  if (!isOver || !(await remote.confirmGone())) {
+    throw new ContainerNotRemovedError(`The container '${remote.containerName}' on the remote node '${node.name}' could not be removed, so it may still run there. Nothing of it was used, and ${mountDir} was kept. Look at it there ('${node.engine} ps -a'), remove it ('${node.engine} rm -f ${remote.containerName}'), and go on.`);
+  }
+  const wasStopped = run.timedOut || run.aborted || run.tooLong;
+  const problem = remote.problem();
+  if (!wasStopped && problem) throw new SandboxUnavailableError(problem);
+  if (engineFailed(run)) throw new SandboxUnavailableError(`${node.engine} on the remote node '${node.name}' could not start the container: ${run.stderr.trim().slice(0, 500)}`);
+  if (remote.endedBecause() === "timeout") return { ...run, exitCode: 124, timedOut: true };
+  if (!wasStopped) remote.takeOver();
+  return run;
+}
+/** The time of a command begins when its container does. This is for the way there and back. */
+const REMOTE_TRANSFER_MS = 5 * 60_000;
+
 // --- A service and the check of it ------------------------------------------------------------------------------------------------
+
+/** A service and its check need one container that is there for several commands. A remote node has one for each, and nothing is started here instead. */
+export const noServiceOn = (node: RemoteNodeTarget, where: string): string =>
+  `${where} has a service_harness, which cannot run on the remote node '${node.name}', and is not started on this computer instead. Start the service in the command of the check, or run the goal without the remote node.`;
 
 /** Nobody else is in the network of the container, so the port is always free. */
 export const CONTAINED_SERVICE_PORT = 18_080;
@@ -490,6 +598,7 @@ export async function withContainedServiceHarness<T>(
   opts: Pick<ContainedCommand, "mountDir" | "cwd" | "image" | "extraMounts"> & { spec: ServiceHarnessSpec; logPath: string; where: string; ownEnv?: Record<string, string>; env?: Record<string, string> },
   fn: (service: ContainedService) => Promise<T>,
 ): Promise<T> {
+  if (contained.remote) throw new SandboxUnavailableError(noServiceOn(contained.remote, opts.where));
   const { spec, logPath, where, mountDir, cwd, image, extraMounts } = opts;
   const port = CONTAINED_SERVICE_PORT;
   const withPort = (values: Record<string, string> = {}) => Object.fromEntries(Object.entries(values).map(([name, value]) => [name, substitutePort(value, port)]));

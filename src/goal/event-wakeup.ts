@@ -159,7 +159,7 @@ interface WakeContext extends LimitOptions {
 /** Limits that cannot be read, and containers that contradict what this computer or the project requires, are an error. A goal may require more. */
 function checkSettings(context: WakeContext): void {
   resolveUnattendedPolicy({ ...context, unattended: true });
-  resolveContainedPolicy({ project: loadProject(path.resolve(context.rootDir)).config.factory?.sandbox, cli: context.runOptions });
+  resolveContainedPolicy({ rootDir: path.resolve(context.rootDir), project: loadProject(path.resolve(context.rootDir)).config.factory?.sandbox, cli: context.runOptions });
 }
 
 export interface GoalWakeOptions extends WakeContext {

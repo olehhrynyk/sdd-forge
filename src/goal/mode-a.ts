@@ -11,6 +11,7 @@ import { runManagedCodeNodeGroup } from "./engines/code-node.ts";
 import { type DirectFixEngineOptions, runManagedDirectFixGroup } from "./engines/direct-fix.ts";
 import { type FactoryEngineRunResult, runManagedFactoryEngine, type SettledEngineFinding } from "./engines/factory.ts";
 import { runManagedPocGroup } from "./engines/poc.ts";
+import { type ResolverSnapshots, snapshotDigestsOf, snapshotsFor } from "./resolvers.ts";
 import { artifactInputIdentity, requireArtifactOf, reuseArtifact, savedArtifactOf, upstreamArtifactsOf } from "./group-artifacts.ts";
 import { advanceBranch, budgetBell, commitExists, decisiveHalt, haltOfError, isIn, type Lane, type LaneHalt, mergedTreeIn, newDeliveryLane, openLane, refusedChanges, removeLaneFolder, runGit, tipOf } from "./lanes.ts";
 import { guidanceForRepair, observeBeforeRepair, observeFinished, type Oversight, resolveConflictWithAgents, resolvesConflicts, specialistLensesFor, takeSteeringNotes } from "./oversight.ts";
@@ -107,6 +108,8 @@ export interface ModeAHost {
   unattendedGuard?: GoalUnattendedSpendGuard;
   /** Where everything of the project runs. Null: on this computer. */
   contained: ContainedExecutionContext | null;
+  /** What external resolvers answered in this run. Empty when nobody was asked. */
+  resolverSnapshots: ResolverSnapshots;
   /** Whether the operator wants that nothing new begins. */
   clock: StopClock;
   settleCombination: (run: GoalRunRecord, commitSha: string) => Promise<{ run: GoalRunRecord; halt?: Halt }>;
@@ -599,7 +602,7 @@ class ModeA {
         : await runManagedPocGroup({
             ...shared, unattendedGuard: this.host.unattendedGuard, spec: this.inputs!.spec, initiativeId, groupOutcomes: this.outcomesOf(group), cumulativeLimitUsd: run.limitUsd ?? undefined,
             driverId: opts.driverId, roleDrivers: opts.roleDrivers, roleDriverInstances: opts.roleDriverInstances, mockHandler: opts.mockHandler, preset: opts.preset, model: opts.model, effort: opts.effort, maxWallMs: opts.maxWallMs,
-            upstreamArtifacts: upstreamArtifactsOf(store, run, group, this.groups), attachedSpecialistLenses: specialistLensesFor(store, run, [group.id]),
+            upstreamArtifacts: upstreamArtifactsOf(store, run, group, this.groups), resolverSnapshots: snapshotsFor([group], this.host.resolverSnapshots), attachedSpecialistLenses: specialistLensesFor(store, run, [group.id]),
             steeringNotes: takeSteeringNotes(store, runId, [{ id: group.id, groupIds: [group.id] }]).get(group.id),
           });
     } catch (err) {
@@ -1260,7 +1263,7 @@ class ModeA {
     const known = before.filter((entry): entry is readonly [string, string] => entry[1] !== undefined);
     if (known.length < before.length) return null;
     if (artifacts.some(({ from }) => isArtifactOnlyEngine(this.spec(from).engine) && !savedArtifactOf(this.store, this.group(from)).ok)) return null;
-    return computeGroupHash(group, Object.fromEntries(known), this.effectiveOutcomes(), this.digestsAt(artifacts, baseSha));
+    return computeGroupHash(group, Object.fromEntries(known), this.effectiveOutcomes(), this.digestsAt(artifacts, baseSha), snapshotDigestsOf(this.host.resolverSnapshots));
   }
   private digestsAt(edges: Array<{ from: string; ref: string }>, sha: string): Record<string, string> {
     const digestOf = (from: string, ref: string) =>
@@ -1592,7 +1595,7 @@ class ModeA {
     const planned = this.spec(owner); // The definition of a repair does not name lenses and what it builds on
     const saved = () => buildFields(store.getGroup(runId, planRevision, groupId)!);
     const common = {
-      ...lane, contained: this.host.contained, unattendedGuard: this.host.unattendedGuard, upstreamArtifacts: this.upstreamFor(job), groupFileHints: planned.file_hints,
+      ...lane, contained: this.host.contained, unattendedGuard: this.host.unattendedGuard, upstreamArtifacts: this.upstreamFor(job), resolverSnapshots: snapshotsFor([planned], this.host.resolverSnapshots), groupFileHints: planned.file_hints,
       attachedSpecialistLenses: [...new Set([...(planned.specialist_lenses ?? []), ...(lane.attachedSpecialistLenses ?? [])])],
       ...this.findingsFor(job), workDir, expectedBranch: branchName, goalRunId: runId, spec: goal, plan: verificationPlan, planRevision, store, governor, initiativeId, dependencyGuard,
       groupOutcomes: this.outcomesOf(spec), approvedOutputPaths: spec.output_paths, cumulativeLimitUsd: this.run.limitUsd ?? undefined,

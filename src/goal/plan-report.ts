@@ -7,6 +7,7 @@ import type { ArchitectDrafts } from "./architect.ts";
 import { decodeObserverHint, isArtifactOnlyEngine } from "./engines/artifacts.ts";
 import { defaultReportPath, withPocRole } from "./engines/poc.ts";
 import { findModeATransitiveArtifactWarnings } from "./plan.ts";
+import type { ResolverDescription } from "./resolvers.ts";
 import { hasExpired } from "./store.ts";
 import type { GoalApprovalRecord, GoalGroupRecord, GoalGroupSpec, GoalObserverEventRecord, GoalSpec, GoalSteeringNoteRecord } from "./types.ts";
 
@@ -92,7 +93,24 @@ function describeEngine({ engine, code_node: node, poc, specialist_lenses: lense
   ];
 }
 
-export function formatDraftedPlan(goalId: string, drafts: Pick<ArchitectDrafts, "executionPlan" | "verificationPlan" | "checkers" | "paths">, estimates: GroupCostEstimate[]): string {
+/** Whom this computer asks outside of the project, with whose rights, and exactly what. */
+export function formatResolvers(resolvers: ResolverDescription[]): string[] {
+  return resolvers.flatMap((r) => [
+    `  ${r.ref} -> resolver '${r.id}' [${r.kind ?? "unknown"}, read_only${r.version ? `, version ${visible(r.version)}` : ""}]: ${r.groups.length > 0 ? `for ${r.groups.join(", ")}` : "no group uses it, so it is not asked"}${r.required ? "" : " (not required)"}`,
+    `    asks: ${visible(r.target) || "nobody"}`,
+    `    query: ${r.query === null ? "none" : visible(JSON.stringify(r.query))}`,
+    `    tenant: ${r.tenant ? visible(r.tenant) : "none"}, scope: ${r.authScope ? visible(r.authScope) : "none"}, credentials from: ${r.authEnv.join(", ") || "none"}`,
+    ...(r.problem ? [`    PROBLEM: ${oneLine(r.problem)}`] : []),
+  ]);
+}
+
+export function formatDraftedPlan(
+  goalId: string,
+  drafts: Pick<ArchitectDrafts, "executionPlan" | "verificationPlan" | "checkers" | "paths">,
+  estimates: GroupCostEstimate[],
+  /** Of the goal (`describeResolvers`). */
+  resolvers: ResolverDescription[] = [],
+): string {
   const { executionPlan, verificationPlan, checkers, paths } = drafts;
   const proposals = executionPlan.oss_proposals ?? [];
   const { intent_restatement: intent, assumptions_and_unknowns: assumptions = [] } = executionPlan;
@@ -113,6 +131,7 @@ export function formatDraftedPlan(goalId: string, drafts: Pick<ArchitectDrafts, 
         `    outcomes: ${g.outcome_ids.map(visible).join(", ") || "none"}`,
         `    may change: ${isArtifactOnlyEngine(g.engine) ? "nothing, its result is a document" : (g.output_paths?.map(visible).join(", ") ?? "not restricted by the plan")}`,
         ...describeEngine(g),
+        ...(g.resolver_refs?.length ? [`    gets answers of external resolvers: ${g.resolver_refs.join(", ")}`] : []),
         ...(g.depends_on?.length ? [`    after: ${g.depends_on.map((d) => `${d.from} (${d.reason}: ${visible(d.ref)})`).join(", ")}`] : []),
       ];
     }),
@@ -127,6 +146,7 @@ export function formatDraftedPlan(goalId: string, drafts: Pick<ArchitectDrafts, 
       ...(b.service_harness ? [`    next to this service: ${visible(JSON.stringify(b.service_harness))}`] : []),
       ...(b.pinned_checkers?.length ? [`    pinned: ${b.pinned_checkers.map((p) => `${visible(p.path)}${checkers.some((c) => c.path === p.path) ? " (new)" : ""}`).join(", ")}`] : []),
     ]),
+    ...(resolvers.length > 0 ? ["", "External resolvers. Approving the plan lets this computer ask them, with the credentials of its operator. Their answers are evidence and prove nothing:", ...formatResolvers(resolvers)] : []),
     "",
     proposals.length > 0 ? "Proposed dependencies. They need an approval of their own (gate_oss_adoption):" : "Proposed dependencies: none",
     ...proposals.map((p) => `  ${visible(`${p.package}@${p.version}`)} [${p.ecosystem}, ${visible(p.license)}]: ${visible(p.rationale)}`),

@@ -138,11 +138,14 @@ export function putSddOnPath(): void {
     // Reject symlinked global state directories/ancestors before creating the shim
     const shim = assertSafeGlobalStateFile(path.join("bin", key, "sdd"), "sdd shim");
     const binDir = path.dirname(shim);
-    if (!fs.existsSync(shim)) {
+    // Without the flag Bun reads the `.env` of the folder it is started in, and that could move the operator's own settings
+    const script = `#!/bin/sh\nexec '${process.execPath}' --no-env-file '${CLI_ENTRY}' "$@"\n`;
+    // One of an earlier version does not have it
+    if (!fs.existsSync(shim) || fs.readFileSync(shim, "utf8") !== script) {
       fs.mkdirSync(binDir, { recursive: true });
       assertSafeGlobalStateFile(path.join("bin", key, "sdd"), "sdd shim");
       const staged = `${shim}.${process.pid}`;
-      fs.writeFileSync(staged, `#!/bin/sh\nexec '${process.execPath}' '${CLI_ENTRY}' "$@"\n`, { mode: 0o755 });
+      fs.writeFileSync(staged, script, { mode: 0o755 });
       fs.renameSync(staged, shim);
     }
     process.env.PATH = `${binDir}${path.delimiter}${process.env.PATH ?? ""}`;

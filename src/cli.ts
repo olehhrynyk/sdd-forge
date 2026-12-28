@@ -98,7 +98,9 @@ import {
   steerGoal,
 } from "./goal/coordinator.ts";
 import { PLAN_GATE_ID } from "./goal/architect.ts";
-import { describeApprovalEnds, describeGroupDelivery, describeOversight, estimateGroups, formatDraftedPlan } from "./goal/plan-report.ts";
+import { describeApprovalEnds, describeGroupDelivery, describeOversight, estimateGroups, formatDraftedPlan, formatResolvers } from "./goal/plan-report.ts";
+import { listResolvers, renderResolverAnswers, renderResolvers, resolveForOperator } from "./goal/resolver-commands.ts";
+import { describeResolvers } from "./goal/resolvers.ts";
 import { buildEscalationDossier, renderEscalationDossier, summarizeEscalation } from "./goal/root-cause.ts";
 import { mineGoalFriction, renderFrictionMining } from "./goal/friction-miner.ts";
 import { buildGoalScorecard, buildShiftDigest, presentFrameworkRoot, queueAblations, renderGoalScorecard, renderShiftDigest } from "./goal/scorecard.ts";
@@ -274,19 +276,21 @@ Usage:
   bun src/cli.ts observe [scan [--path <file or folder>] | show <id> [--path <file or folder>] | label <id> <new|known|false> | stats]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
   bun src/cli.ts fix "<what to fix>" [file ...] [--id DATA-42] [--driver <id>] [--model <m>] [--base <branch>] [--no-run] [--yes] [--root <dir>]
-  bun src/cli.ts fix [--id <id> | --approve <id> | --done [file ...]] [--root <dir>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>]
+  bun src/cli.ts fix [--id <id> | --approve <id> | --done [file ...]] [--root <dir>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--remote-node <name>]
   bun src/cli.ts models [--model <m>] [--effort <e>] [--preset <demo|prod>] [--driver <id>] [--refresh] [--json] [--root <dir>]
   bun src/cli.ts estimate [--model <m>] [--effort <e>] [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--json] [--root <dir>]
   bun src/cli.ts cost [--days <n>] [--no-sessions] [--json] | steps --sizes <small=3,large=1> [--model <m>] | now [--root <dir>]
   bun src/cli.ts goal init --id <id> [--title "<t>"] [--goal "<g>"] [--base <branch>] [--max-cost <usd>]
-  bun src/cli.ts goal plan --id <id> --architect [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--driver <id>] [--max-cost <usd>] [--unattended] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--json]
+  bun src/cli.ts goal plan --id <id> --architect [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--driver <id>] [--max-cost <usd>] [--unattended] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--remote-node <name>] [--json]
   bun src/cli.ts goal plan --id <id> --command "<argv>" [--pin <files>] [--test-ids <ids>] [--reporter-kind <kind>] [--reporter-out <file>]
   bun src/cli.ts goal approve --id <id> [--gate <gate_plan|gate_oss_adoption|gate_group_oversize|gate_6_promote|gate_open_pr|outcome:<id>>] [--actor <name>] [--group <id>] [--allow-manifests <files>] [--allow-lockfile-hash <path>=<sha256>,...] [--ack-baseline-pass] [--allow-pin-update] [--expires-in <hours>] [--note "<why>"]
-  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--observer-mode <fast_path|adaptive|every_step>] [--auto-resolve-conflicts] [--review-tie-breaker=<true|false>] [--record-evidence <off|on_ui_failure|on_escalation>] [--stop-at <HH:MM>] [--no-proof-cache] [--unattended] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--json]
-  bun src/cli.ts goal wake --event <file|-> [--provider <github|gitlab>] [--secret-env <NAME> (--signature <X-Hub-Signature-256> | --token <X-Gitlab-Token>)] [--event-type <type>] [--delivery-id <id>] [--dry-run] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--driver <id>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--json]
-  bun src/cli.ts goal watch --secret-env <NAME> [--provider <github|gitlab>] [--host <127.0.0.1|::1>] [--port <n>] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--driver <id>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>]
+  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--observer-mode <fast_path|adaptive|every_step>] [--auto-resolve-conflicts] [--review-tie-breaker=<true|false>] [--record-evidence <off|on_ui_failure|on_escalation>] [--stop-at <HH:MM>] [--no-proof-cache] [--unattended] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--remote-node <name>] [--json]
+  bun src/cli.ts goal wake --event <file|-> [--provider <github|gitlab>] [--secret-env <NAME> (--signature <X-Hub-Signature-256> | --token <X-Gitlab-Token>)] [--event-type <type>] [--delivery-id <id>] [--dry-run] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--driver <id>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--remote-node <name>] [--json]
+  bun src/cli.ts goal watch --secret-env <NAME> [--provider <github|gitlab>] [--host <127.0.0.1|::1>] [--port <n>] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--driver <id>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--remote-node <name>]
   bun src/cli.ts goal reopen <id> [--group <id>] [--provider <github|gitlab>] [--remote <name>]
   bun src/cli.ts goal steer <id> --note "<guidance>" [--group <groupId>] [--actor <name>] [--json]
+  bun src/cli.ts goal resolvers [list] [--json]
+  bun src/cli.ts goal resolve --id <id> [--resolver <id>] [--dry-run] [--json]
   bun src/cli.ts goal status --id <id> [--json]
   bun src/cli.ts goal dossier <id> [--json]
   bun src/cli.ts goal scorecard [--days <n>] [--queue-ablations] [--ablate-all] [--json]
@@ -547,7 +551,7 @@ async function runFactoryCommand(
   }
 
   const containment = readContainmentFlags(flags);
-  const containedPolicy = resolveContainedPolicy({ project: project.config.factory?.sandbox, cli: containment });
+  const containedPolicy = resolveContainedPolicy({ rootDir, project: project.config.factory?.sandbox, cli: containment });
   const isContained = containedPolicy.tier === "contained";
 
   if (approveGateId) {
@@ -940,8 +944,8 @@ async function main() {
     return;
   }
   // These start no program that needs `sdd`, and commands that only read leave nothing in the global state folder
-  const isWakeDryRun = command === "goal" && subcommand === "wake" && (flags["dry-run"] === true || flags["dry-run"] === "true");
-  const onlyReads = isWakeDryRun || (command === "goal" && ["scorecard", "digest", "mine", "dossier", "status"].includes(subcommand ?? "")) || (command === "factory" && subcommand === "ui" && !flags.control);
+  const isDryRun = command === "goal" && (subcommand === "wake" || subcommand === "resolve") && (flags["dry-run"] === true || flags["dry-run"] === "true");
+  const onlyReads = isDryRun || (command === "goal" && ["scorecard", "digest", "mine", "dossier", "status", "resolvers"].includes(subcommand ?? "")) || (command === "factory" && subcommand === "ui" && !flags.control);
   if (!onlyReads) putSddOnPath();
   const rawCwd = process.cwd();
   const rootFlag = typeof flags.root === "string" ? flags.root : undefined;
@@ -957,8 +961,8 @@ async function main() {
 
   if (command === "goal") {
     const goalId = typeof flags.id === "string" ? flags.id.trim() : positionals[2]?.trim() ?? "";
-    if (!subcommand || !["init", "plan", "run", "resume", "status", "dossier", "approve", "reopen", "steer", "scorecard", "digest", "mine", "wake", "watch"].includes(subcommand)) {
-      console.error("Usage: sdd goal <init|plan|run|resume|status|dossier|approve|reopen|steer> --id <goal-id> [options]\n       sdd goal <scorecard|digest|mine> [--days <n>] [--json]\n       sdd goal wake --event <file|-> | sdd goal watch --secret-env <NAME>");
+    if (!subcommand || !["init", "plan", "run", "resume", "status", "dossier", "approve", "reopen", "steer", "scorecard", "digest", "mine", "wake", "watch", "resolvers", "resolve"].includes(subcommand)) {
+      console.error("Usage: sdd goal <init|plan|run|resume|status|dossier|approve|reopen|steer> --id <goal-id> [options]\n       sdd goal <scorecard|digest|mine> [--days <n>] [--json]\n       sdd goal wake --event <file|-> | sdd goal watch --secret-env <NAME>\n       sdd goal resolvers [--json] | sdd goal resolve --id <goal-id> [--resolver <id>] [--dry-run] [--json]");
       process.exit(1);
     }
     // About all goals of the project. A switch that the command does not have is an error: it would look as if it had done something
@@ -993,6 +997,12 @@ async function main() {
       }
       return;
     }
+    if (subcommand === "resolvers") {
+      const listed = listResolvers(rootDir);
+      console.log(readGoalSwitches(flags).json ? JSON.stringify(listed, null, 2) : renderResolvers(listed));
+      if (listed.resolvers.some((resolver) => resolver.problem)) process.exit(1);
+      return;
+    }
     if (subcommand === "wake" || subcommand === "watch") {
       await runWakeupCommand(subcommand, rootDir, flags);
       return;
@@ -1003,6 +1013,12 @@ async function main() {
     }
     const chosen = readGoalFlags(flags);
     const on = readGoalSwitches(flags);
+    if (subcommand === "resolve") {
+      const answers = await resolveForOperator({ rootDir, goalId, resolver: typeof flags.resolver === "string" ? flags.resolver.trim() : undefined, dryRun: on["dry-run"] });
+      console.log(on.json ? JSON.stringify(answers, null, 2) : renderResolverAnswers(answers, on["dry-run"]));
+      if (answers.some((answer) => answer.error !== null)) process.exit(1);
+      return;
+    }
     const approveGateId = subcommand === "approve" ? ((typeof flags.gate === "string" ? flags.gate.trim() : "") || LOCAL_HANDOFF_GATE_ID) : undefined;
     if (chosen.allowLockfileHashes && !(subcommand === "approve" && approveGateId === OSS_GATE_ID)) {
       throw new Error(`--allow-lockfile-hash is part of an approval: sdd goal approve --id ${goalId} --gate ${OSS_GATE_ID} --allow-lockfile-hash <path>=<sha256>`);
@@ -1058,7 +1074,7 @@ async function main() {
         if (on.json) {
           console.log(JSON.stringify({ ...planned, estimates }, null, 2));
         } else {
-          console.log(formatDraftedPlan(goalId, planned.drafts, estimates));
+          console.log(formatDraftedPlan(goalId, planned.drafts, estimates, describeResolvers(loadGoalSpecOnly(rootDir, goalId).spec, planned.drafts.executionPlan.groups, rootDir)));
           console.log(`\nNext: inspect drafts and approve with 'sdd goal approve --id ${goalId} --gate ${PLAN_GATE_ID} --actor <name>'`);
         }
         return;
@@ -1192,6 +1208,8 @@ async function main() {
           ...readContainmentFlags(flags),
         });
         console.log(`Approved plan (${promoted.approval.executionPlanSha.slice(0, 12)}) for '${goalId}' rev=${promoted.run.planRevision} by ${promoted.approval.actor}.`);
+        const resolvers = describeResolvers(loadGoalSpecOnly(rootDir, goalId).spec, promoted.executionPlan.groups, rootDir);
+        if (resolvers.length > 0) console.log(["This computer may ask these external resolvers for it now:", ...formatResolvers(resolvers)].join("\n"));
         return;
       }
       if (gateId === OSS_GATE_ID) {

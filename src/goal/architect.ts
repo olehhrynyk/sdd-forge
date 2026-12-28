@@ -24,7 +24,9 @@ import {
   resolveConfinedNoSymlink,
   resolveGoalDir,
   validateVerificationPlan,
+  resolverRefOf,
 } from "./spec.ts";
+import { resolverBindingJson } from "./resolvers.ts";
 import { GoalStore, PLAN_GATE_ID } from "./store.ts";
 import { readTruthMapInline, TRUTH_MAP, truthMapPointers } from "./truth-map.ts";
 import type {
@@ -454,7 +456,7 @@ Delivery ("mode_a_prs"): every group becomes a pull request of its own. So here 
 - New shared checkers in ".sdd/checkers/" belong to a prerequisite group of their own: name them in its "output_paths", and let every group that uses them depend on it with reason "artifact". That group writes them; "checkers" below takes no path in ".sdd/".
 `;
 
-const architectObjective = (fix: { max_files: number; max_lines: number }, deliveryMode: GoalDeliveryMode, maxParallelGroups: number, lenses: Array<{ id: string; label: string }>): string => `Plan how the goal in the Goal Contract is reached and how every expected outcome is proven. You plan only: change no file and run nothing. A person reads your plan, and the commands in it, before anything of it runs.
+const architectObjective = (fix: { max_files: number; max_lines: number }, deliveryMode: GoalDeliveryMode, maxParallelGroups: number, lenses: Array<{ id: string; label: string }>, resolverRefs: string[] = []): string => `Plan how the goal in the Goal Contract is reached and how every expected outcome is proven. You plan only: change no file and run nothing. A person reads your plan, and the commands in it, before anything of it runs.
 
 What you understood ("executionPlan"). The person reads this first, to catch a misunderstanding before they approve:
 - "intent_restatement": 1 to 3 sentences in your own words: which problem is solved, for whom, and what is different afterwards.
@@ -469,6 +471,7 @@ Groups of work ("executionPlan.groups"):
 - "outcome_ids": which outcomes the group brings about. Every outcome of the contract must be in at least one group, or in "executionPlan.whole_goal_outcome_ids": a list, without duplicates, of outcomes that only several groups together bring about.
 - "depends_on": [{"from": "<group id>", "reason": "artifact" | "approval" | "mutex", "ref": "<what exactly>"}]. No cycles.
 ${lenses.length > 0 ? `- "specialist_lenses": optional, a list of ids. The group's builder and its reviewer get the rules of these lenses even when no path matches them. Use one only when the group is really about that subject. There are only these: ${lenses.map(({ id, label }) => `"${id}" (${label})`).join(", ")}.
+` : ""}${resolverRefs.length > 0 ? `- "resolver_refs": optional, a list of names from "resolvers" of the Goal Contract: ${resolverRefs.map((ref) => `"${ref}"`).join(", ")}. The agents of the group get what these external systems answer, as read-only evidence. Name one in every group that needs it, or nobody asks it. Not for "code-node". You do not get the answers yourself.
 ` : ""}- "file_hints": files worth reading first. Optional per group: "max_files", "max_lines", "undo_tier" ("NO_UNDO", "CLEANUP_UNDO" or "ONE_CLICK_UNDO").
 - A new dependency or tool goes into "executionPlan.oss_proposals" with "package", "ecosystem" ("npm", "pip", "cargo" or "binary"), "version" (in quotes), "license", "rationale" and, if known, "publisher", "registry_url" and "integrity".
 ${deliveryMode === "mode_a_prs" ? MODE_A_RULES : ""}
@@ -649,7 +652,7 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
         workerPreamblePath: CONSTITUTION,
         pointers,
         inlineContext: refused ? [...context, refused] : context,
-        objective: architectObjective({ max_files: 8, max_lines: 300, ...project.config.governance.fix_limits }, opts.deliveryMode ?? "local_handoff", spec.policy?.max_parallel_groups ?? 1, lenses), // Same defaults as `sdd fix`
+        objective: architectObjective({ max_files: 8, max_lines: 300, ...project.config.governance.fix_limits }, opts.deliveryMode ?? "local_handoff", spec.policy?.max_parallel_groups ?? 1, lenses, (spec.resolvers ?? []).map(resolverRefOf)), // Same defaults as `sdd fix`
         timeoutMs: opts.timeoutMs ?? timeLimits(project.config.factory, { preset: opts.preset }).agentMs,
         accessMode: "readonly",
         mcpPolicy: project.config.factory?.mcp_policy,
@@ -898,7 +901,8 @@ function openGate(opts: ApprovePlanOptions) {
   if (run?.deliveryPhase && run.deliveryPhase !== "none") {
     throw new RunError("settings", `Goal '${spec.id}' is being delivered (${run.deliveryPhase}), so its plan cannot change.`);
   }
-  return { rootDir, actor, files, spec, specSha, run, planOptions: planOptionsOf(loadProject(rootDir)) };
+  // Before any check runs: a question that this computer cannot ask is no plan to approve
+  return { rootDir, actor, files, spec, specSha, run, planOptions: planOptionsOf(loadProject(rootDir)), resolverBinding: resolverBindingJson(spec, rootDir) };
 }
 
 /** Keeps that a person changed the files of a plan by hand: `after` is what they made of `before`. */
@@ -972,7 +976,7 @@ async function probeForApproval(opts: ApprovePlanOptions, rootDir: string, plan:
  */
 function recordApprovedPlan(
   opts: ApprovePlanOptions,
-  { rootDir, actor, planOptions }: { rootDir: string; actor: string; planOptions: ExecutionPlanOptions },
+  { rootDir, actor, planOptions, resolverBinding }: { rootDir: string; actor: string; planOptions: ExecutionPlanOptions; resolverBinding: string | null },
   plan: CheckedPlan,
   planned: GoalRunRecord,
   baseline: BaselineProbeReport | null,
@@ -1024,6 +1028,7 @@ function recordApprovedPlan(
       executionPlanSha,
       baseSha: run.baseSha,
       verificationPlanJson: JSON.stringify(plan.verificationPlan),
+      bindingJson: resolverBinding,
       actor,
       notes,
     });

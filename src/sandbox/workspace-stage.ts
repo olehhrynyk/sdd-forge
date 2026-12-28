@@ -62,7 +62,7 @@ export function readRegularFileBounded(filePath: string, maxBytes: number): Buff
 }
 
 /** The digest of an ordinary file, which is also written to `copyTo` when that is given. */
-function digestOf(file: string, copyTo?: string): { sha256: string; mode: number; size: number } {
+export function digestOf(file: string, copyTo?: string): { sha256: string; mode: number; size: number } {
   const { fd, stat } = openRegular(file);
   let out: number | undefined;
   try {
@@ -88,7 +88,7 @@ export type ManifestEntry = { kind: "file"; mode: number; sha256: string } | { k
 /** By the path from the top of the folder, with `/`. */
 export type WorkspaceManifest = Map<string, ManifestEntry>;
 
-const isGitName = (name: string): boolean => foldProtectedPath(name) === ".git";
+export const isGitName = (name: string): boolean => foldProtectedPath(name) === ".git";
 
 const SAFE_ENV_TEMPLATE_RE = /^\.env\.(?:example|sample|template|schema)$/i;
 const LOCAL_SECRET_FILE_RE = /^(?:\.env(?:\..+)?|\.npmrc|\.netrc|\.pypirc|\.dockercfg|\.htpasswd|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|credentials(?:\.[^/]+)?\.json|.*service[-_]?account.*\.json|.*\.(?:pem|key|p12|pfx|jks))$/i;
@@ -105,8 +105,8 @@ export function isLocalSecretPath(relPath: string): boolean {
   return false;
 }
 
-/** Discovers git-ignored paths in `hostDir` (excluding `.sdd/initiatives/` needed by managed tasks) plus tracked paths. */
-function inspectRepoVisibility(hostDir: string): { isRepo: boolean; ignored: Set<string>; tracked: Set<string> } {
+/** Discovers git-ignored paths in `hostDir` (excluding `.sdd/initiatives/` needed by managed tasks) plus tracked paths. `isComplete`: git has answered both questions. */
+export function inspectRepoVisibility(hostDir: string): { isRepo: boolean; isComplete: boolean; ignored: Set<string>; tracked: Set<string> } {
   const ignored = new Set<string>();
   const tracked = new Set<string>();
   const runGitRaw = (args: string[]): string | null => {
@@ -114,7 +114,7 @@ function inspectRepoVisibility(hostDir: string): { isRepo: boolean; ignored: Set
     return res.exitCode === 0 ? res.stdout.toString("utf8") : null;
   };
   const trackedOut = runGitRaw(["ls-files", "-z"]);
-  if (trackedOut === null) return { isRepo: false, ignored, tracked };
+  if (trackedOut === null) return { isRepo: false, isComplete: false, ignored, tracked };
   for (const p of trackedOut.split("\0")) if (p) tracked.add(p.replace(/\/+$/, ""));
   const ignoredOut = runGitRaw(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]);
   if (ignoredOut !== null) {
@@ -126,10 +126,10 @@ function inspectRepoVisibility(hostDir: string): { isRepo: boolean; ignored: Set
       ignored.add(p);
     }
   }
-  return { isRepo: true, ignored, tracked };
+  return { isRepo: true, isComplete: ignoredOut !== null, ignored, tracked };
 }
 
-function isExcludedPath(rel: string, ignored: ReadonlySet<string>, tracked: ReadonlySet<string>): boolean {
+export function isExcludedPath(rel: string, ignored: ReadonlySet<string>, tracked: ReadonlySet<string>): boolean {
   if (ignored.has(rel)) return true;
   const parts = rel.split("/");
   for (let i = 1; i < parts.length; i++) {
@@ -140,9 +140,9 @@ function isExcludedPath(rel: string, ignored: ReadonlySet<string>, tracked: Read
   return false;
 }
 
-type Found = { rel: string; abs: string; kind: "file" | "dir" | "symlink" | "special"; name: string };
+export type Found = { rel: string; abs: string; kind: "file" | "dir" | "symlink" | "special"; name: string };
 /** Everything in a folder, a folder before what is in it. `into` says which folders to look at. */
-function* walk(top: string, into: (dir: Found) => boolean, rel = "", count = { entries: 0 }): Generator<Found> {
+export function* walk(top: string, into: (dir: Found) => boolean, rel = "", count = { entries: 0 }): Generator<Found> {
   for (const name of fs.readdirSync(path.join(top, rel)).sort()) {
     if (++count.entries > STAGE_LIMITS.entries) refuse(`${top} has more than ${STAGE_LIMITS.entries} files and folders.`);
     const abs = path.join(top, rel, name);
@@ -235,7 +235,7 @@ function copyTree(from: string, to: string, excluded: (rel: string) => boolean):
 }
 
 /** Without the settings of the person (signing, hooks, filters) and without variables that name another repository. */
-function ownGitEnv(extra: Record<string, string> = {}): Record<string, string | undefined> {
+export function ownGitEnv(extra: Record<string, string> = {}): Record<string, string | undefined> {
   const own = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("GIT_")));
   const who = { GIT_AUTHOR_NAME: "sdd", GIT_AUTHOR_EMAIL: "sdd@local", GIT_COMMITTER_NAME: "sdd", GIT_COMMITTER_EMAIL: "sdd@local" };
   return { ...own, ...who, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_NO_REPLACE_OBJECTS: "1", ...extra };
@@ -389,7 +389,8 @@ function entryAt(top: string, rel: string): ManifestEntry | null {
   return { kind: "file", mode, sha256 };
 }
 
-function syncTree(work: string, hostDir: string, before: WorkspaceManifest, isExcluded: (rel: string) => boolean): SyncedFiles {
+/** Also for what came back from another computer: `work` is a new folder then, with what was in the archive (`remote-node.ts`). */
+export function syncTree(work: string, hostDir: string, before: WorkspaceManifest, isExcluded: (rel: string) => boolean): SyncedFiles {
   const seen: WorkspaceManifest = new Map();
   const changed: string[] = [];
   let changedBytes = 0;

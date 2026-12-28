@@ -4,8 +4,9 @@ import path from "node:path";
 import { ClaudeOutput, normalizeUsage, parseCliUsageFromJson, parseCodexEvents } from "../../cost-tracker.ts";
 import { assertContainedDriver, type ContainedExecutionContext, containerDefaults, pathMapper, preflightContainedPlan, resolveContainedPolicy } from "../../sandbox/contained.ts";
 import { ContainerNotRemovedError, engineCouldNotStart, forceRemoveSandboxContainer, prepareContainerSandboxInvocation, SandboxUnavailableError } from "../../sandbox/runner.ts";
-import type { SandboxProviderKind } from "../../sandbox/credentials.ts";
-import { readRegularFileBounded, stageContainerWorkspace } from "../../sandbox/workspace-stage.ts";
+import { prepareSandboxCredentials, type SandboxProviderKind, validateHostEnvAllowlist } from "../../sandbox/credentials.ts";
+import { type RemoteNodeTarget, startRemoteRun } from "../../sandbox/remote-node.ts";
+import { readRegularFileBounded, type StagedWorkspace, stageContainerWorkspace } from "../../sandbox/workspace-stage.ts";
 import type { FactoryDriverId } from "../../types.ts";
 import { AGENT_ROLE_ENV, INITIATIVE_ENV } from "../decision-guard.ts";
 import { parseModelId } from "../../latest-models.ts";
@@ -300,7 +301,7 @@ function containmentOf(brief: WorkerBrief, driver: FactoryDriverId): ContainedEx
   const isWanted = brief.contained !== undefined || brief.sandbox?.mode === "docker" || brief.sandbox?.mode === "podman";
   if (!isWanted) return null;
   assertContainedDriver(driver);
-  return brief.contained ?? preflightContainedPlan(resolveContainedPolicy({ project: brief.sandbox }), { rootDir: brief.cwd, drivers: [driver] });
+  return brief.contained ?? preflightContainedPlan(resolveContainedPolicy({ project: brief.sandbox, rootDir: brief.cwd }), { rootDir: brief.cwd, drivers: [driver] });
 }
 
 /** `SDD_CLAUDE_BIN` and the like can be a path of this computer, which means nothing in an image. There the tool has its own name. */
@@ -319,27 +320,15 @@ async function runInContainer(
 ): Promise<AgentRun> {
   const stage = stageContainerWorkspace({ workDir: options.cwd, readOnly: isReadOnly, baseSha });
   try {
-    const { network, passEnv, allowHostEnv } = contained.policy;
     const inside = pathMapper([{ hostPath: options.cwd, containerPath: "/work" }]);
-    const inv = await prepareContainerSandboxInvocation({
-      ...containerDefaults(contained), provider, workDir: stage.workDir, workDirReadOnly: isReadOnly, hasOwnGit: true,
-      extraMounts: [{ hostPath: stage.outDir, containerPath: CONTAINER_OUT }],
-      commandArgs: args.map(inside),
-      networkMode: network.mode, allowDomains: network.allowDomains, passEnv, hostAllowEnv: allowHostEnv, proxyListenHost: contained.proxyHost ?? undefined, auditLogPath: contained.auditLogPath,
-      extraEnv: Object.fromEntries(Object.entries(options.env ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined && [AGENT_ROLE_ENV, INITIATIVE_ENV, "SDD_TASK_PATHS"].includes(entry[0]))),
-    });
-    let removal: Promise<boolean> | undefined;
-    const remove = () => (removal ??= forceRemoveSandboxContainer(inv.engine, inv.containerName));
+    const own = Object.fromEntries(Object.entries(options.env ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined && [AGENT_ROLE_ENV, INITIATIVE_ENV, "SDD_TASK_PATHS"].includes(entry[0])));
+    const place = { extraMounts: [{ hostPath: stage.outDir, containerPath: CONTAINER_OUT }], commandArgs: args.map(inside), env: own };
+    const started = contained.remote ? startAgentRemotely(contained, contained.remote, stage, options, place, { provider, isReadOnly }) : await startAgentHere(contained, stage, options, place, { provider, isReadOnly });
     try {
-      // The engine's own program gets all of our environment, as the ones that look for the container and remove it do. Without
-      // DOCKER_HOST or DOCKER_CONTEXT they would ask another engine, and take "no such container" for an answer
-      const run: AgentRun = await runWatchedSubprocess(inv.args, { ...options, minimalEnv: false, onTerminate: () => void remove() });
-      // From 125 on it can be the engine's own program that failed, and on timeout the container may still be running
-      if (run.timedOut || run.exitCode >= 125) remove();
-      if (removal && !(await removal)) {
-        throw new ContainerNotRemovedError(`The container '${inv.containerName}' of ${options.label} could not be removed, so it may still run. Nothing of its work was taken over; its copy is in ${stage.root}. Remove the container ('${inv.engine} rm -f ${inv.containerName}'), and go on.`);
-      }
-      if (engineCouldNotStart(run.exitCode, run.stderr)) throw new SandboxUnavailableError(`${inv.engine} could not start the container of ${options.label}: ${run.stderr.slice(0, 500)}`);
+      const run: AgentRun = await started.run();
+      if (!(await started.isGone(run))) throw new ContainerNotRemovedError(`${started.notRemoved} Nothing of its work was taken over; its copy is in ${stage.root}. Remove the container ('${started.removal}'), and go on.`);
+      started.bringBack(run);
+      if (engineCouldNotStart(run.exitCode, run.stderr)) throw new SandboxUnavailableError(`${contained.engine} could not start the container of ${options.label}: ${run.stderr.slice(0, 500)}`);
       if (!run.timedOut && answerFile && fs.lstatSync(path.join(stage.outDir, answerFile), { throwIfNoEntry: false })) {
         try {
           run.answer = readRegularFileBounded(path.join(stage.outDir, answerFile), MAX_ANSWER_BYTES).toString("utf8").trim();
@@ -357,7 +346,7 @@ async function runInContainer(
       }
       return run.refused && !run.timedOut ? { ...run, exitCode: run.exitCode || 1 } : run;
     } finally {
-      await inv.cleanup();
+      await started.cleanup();
     }
   } catch (err) {
     if (err instanceof ContainerNotRemovedError) stage.quarantine(err.message);
@@ -365,6 +354,84 @@ async function runInContainer(
   } finally {
     stage.cleanup();
   }
+}
+
+/** An agent in a container, wherever that is. */
+interface StartedAgent {
+  run: () => Promise<AgentRun>;
+  /** Whether the container is surely gone. Only then anything of it is read. */
+  isGone: (run: AgentRun) => Promise<boolean>;
+  /** Puts what it left into the copy, when it worked on another one. */
+  bringBack: (run: AgentRun) => void;
+  notRemoved: string;
+  /** How a person removes the container. */
+  removal: string;
+  cleanup: () => Promise<void>;
+}
+interface AgentPlace {
+  extraMounts: Array<{ hostPath: string; containerPath: string }>;
+  commandArgs: string[];
+  env: Record<string, string>;
+}
+type AgentKind = { provider: SandboxProviderKind; isReadOnly: boolean };
+
+async function startAgentHere(contained: ContainedExecutionContext, stage: StagedWorkspace, options: AgentProcess, { env, ...place }: AgentPlace, { provider, isReadOnly }: AgentKind): Promise<StartedAgent> {
+  const { network, passEnv, allowHostEnv } = contained.policy;
+  const inv = await prepareContainerSandboxInvocation({
+    ...containerDefaults(contained), ...place, provider, workDir: stage.workDir, workDirReadOnly: isReadOnly, hasOwnGit: true, extraEnv: env,
+    networkMode: network.mode, allowDomains: network.allowDomains, passEnv, hostAllowEnv: allowHostEnv, proxyListenHost: contained.proxyHost ?? undefined, auditLogPath: contained.auditLogPath,
+  });
+  let removal: Promise<boolean> | undefined;
+  const remove = () => (removal ??= forceRemoveSandboxContainer(inv.engine, inv.containerName));
+  return {
+    // The engine's own program gets all of our environment, as the ones that look for the container and remove it do. Without
+    // DOCKER_HOST or DOCKER_CONTEXT they would ask another engine, and take "no such container" for an answer
+    run: () => runWatchedSubprocess(inv.args, { ...options, minimalEnv: false, onTerminate: () => void remove() }),
+    // From 125 on it can be the engine's own program that failed, and on timeout the container may still be running
+    isGone: async (run) => (run.timedOut || run.exitCode >= 125 ? remove() : (removal ?? true)),
+    bringBack: () => {},
+    notRemoved: `The container '${inv.containerName}' of ${options.label} could not be removed, so it may still run.`, removal: `${inv.engine} rm -f ${inv.containerName}`, cleanup: inv.cleanup,
+  };
+}
+
+/**
+ * The same on another computer. Its engine and its egress filter are there. The key of the model only goes there when the
+ * operator has allowed that for this node.
+ */
+function startAgentRemotely(contained: ContainedExecutionContext, node: RemoteNodeTarget, stage: StagedWorkspace, options: AgentProcess, { env, ...place }: AgentPlace, { provider, isReadOnly }: AgentKind): StartedAgent {
+  const { network, passEnv, allowHostEnv, requireStrictNetwork, memory, cpus, pidsLimit } = contained.policy;
+  if (requireStrictNetwork && network.mode !== "none") throw new SandboxUnavailableError("require_strict_network is set, and this step needs a network. The egress filter does not count as strict.");
+  validateHostEnvAllowlist(passEnv, allowHostEnv, "factory.sandbox.pass_env");
+  const credentials = prepareSandboxCredentials(provider, { passEnv });
+  const keys = Object.keys(credentials.env).filter((name) => !passEnv.includes(name));
+  if (!node.allowModelCredentials && keys.length > 0) {
+    credentials.cleanup();
+    throw new SandboxUnavailableError(`${keys.join(", ")} is not sent to the remote node '${node.name}': allow_model_credentials is not set for it in remotes.yaml. Whoever has that computer could read it.`);
+  }
+  const remote = startRemoteRun(node, {
+    imageId: contained.inspectedImageId, runtime: contained.runtime, mountDir: stage.workDir, readOnly: isReadOnly, extraMounts: place.extraMounts, argv: place.commandArgs, cwd: "/work",
+    env: { HOME: "/tmp", TMPDIR: "/tmp", ...credentials.env, ...env }, network: network.mode, allowDomains: network.allowDomains, memory, cpus, pidsLimit, timeoutMs: options.timeoutMs, labels: contained.labels, auditLogPath: contained.auditLogPath,
+  });
+  return {
+    run: async () => {
+      const run = await runWatchedSubprocess([], { ...options, child: remote.child });
+      // The clock there can have been faster than the one here
+      return remote.endedBecause() === "timeout" && !run.timedOut ? { ...run, exitCode: 124, timedOut: true, timeoutKind: "wall" } : run;
+    },
+    isGone: () => remote.confirmGone(),
+    bringBack: (run) => {
+      if (run.timedOut) return;
+      const problem = remote.problem();
+      if (problem) throw new SandboxUnavailableError(problem);
+      try {
+        remote.takeOver();
+      } catch (err) {
+        run.refused = `[CONTAINER] The work of the agent was not taken over: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    },
+    notRemoved: `The container '${remote.containerName}' of ${options.label} on the remote node '${node.name}' could not be removed, so it may still run there.`, removal: `on ${node.host}: ${node.engine} rm -f ${remote.containerName}`,
+    cleanup: async () => credentials.cleanup(),
+  };
 }
 
 /** For the prompt of an agent in a container. */

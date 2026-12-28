@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: b26350db8350abef207fbdec1515f48a94002c200d12b331d3482846824591a8
-// body-sha256: de094dd91f7ccd4abcb0a41951bddf38c527d68a65f0c03105f267e4d080a363
+// source-sha256: b240186ca756a02f05d148f3c9f6f7bef84ae8a7c94e15b0c54cc97b0cf2b2a2
+// body-sha256: 3131bb55e1c76d286730ec0050af1861eada5564e313b8e5d36a3c02aa171ff0
 // bun-version: 1.3.14
 // @bun
 
@@ -289,15 +289,10 @@ var DIFF_VERBS = new Set(["diff", "diff-tree", "diff-index", "log", "show"]);
 var TEXTCONV_ONLY_VERBS = new Set(["grep", "blame"]);
 var OPTIONS_WITH_VALUE = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
 function dynamicExternalDriverOverrides(cwd, gitPrefixArgs = []) {
-  const proc = Bun.spawnSync(["git", ...gitPrefixArgs, ...SAFE_GIT_CONFIG_FLAGS, "config", "--list", "--null"], {
-    cwd,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "ignore"
-  });
+  const proc = runExactly(["git", ...gitPrefixArgs, ...SAFE_GIT_CONFIG_FLAGS, "config", "--list", "--null"], { cwd, stdin: "ignore" });
   if (proc.exitCode !== 0)
     return [];
-  const raw = new TextDecoder().decode(proc.stdout);
+  const raw = proc.stdout.toString("utf8");
   const filters = new Set;
   const merges = new Set;
   const diffs = new Set;
@@ -352,7 +347,9 @@ function withSafeGitFlags(args, cwd) {
 
 // src/run-command.ts
 function runCommand(asked, options = {}) {
-  const command = asked[0] === "git" && isContainedRun() ? ["git", ...withSafeGitFlags(asked.slice(1), options.cwd)] : asked;
+  return runExactly(asked[0] === "git" && isContainedRun() ? ["git", ...withSafeGitFlags(asked.slice(1), options.cwd)] : asked, options);
+}
+function runExactly(command, options = {}) {
   const stdout = openOutputFile();
   const stderr = openOutputFile();
   try {

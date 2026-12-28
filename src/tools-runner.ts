@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { canResumeTests, listTestFiles, runBunTestsWithCheckpoint, selectAffectedTestsForRepo } from "./affected-tests.ts";
-import { redactSecrets } from "./factory/ui-model.ts";
+import { redactSecrets } from "./redact.ts";
 import { type CapturedRun, emptySummaryText, judgeRun, runCaptured, startToolRun, type ToolRunCounts } from "./run-evidence.ts";
 import { type ContainedExecutionContext, type ContainedService, type ContainerImage, runContainedCommand } from "./sandbox/contained.ts";
 import { validateContainedEnv, validateHostEnvAllowlist } from "./sandbox/credentials.ts";

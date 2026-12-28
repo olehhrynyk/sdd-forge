@@ -5,7 +5,7 @@ import { type GoalDeliveryMode, type ObserverMode, RECORD_EVIDENCE_MODES, type R
 import { isUnattendedMaxCost, isUnattendedMaxRuns, MAX_UNATTENDED_COST_24H_USD, MAX_UNATTENDED_RUNS_24H } from "./goal/unattended-limits.ts";
 import { WATCH_HOSTS, type WatchHost } from "./goal/wakeup-match.ts";
 import type { ContainmentRequest } from "./sandbox/contained.ts";
-import { IMAGE_RE } from "./sandbox/settings.ts";
+import { IMAGE_RE, REMOTE_NODE_NAME_RE } from "./sandbox/settings.ts";
 
 /**
  * Rejects flags the CLI does not read, so a typo never silently falls back to a default.
@@ -28,7 +28,7 @@ export type GoalSwitch = (typeof GOAL_SWITCHES)[number];
 const TIE_BREAKER = "review-tie-breaker";
 
 /** Where the commands of the project run. They only make stricter what the computer, the project and the goal require. */
-const CONTAINMENT = ["isolation", "sandbox", "sandbox-runtime", "sandbox-image"];
+const CONTAINMENT = ["isolation", "sandbox", "sandbox-runtime", "sandbox-image", "remote-node"];
 
 const COMMAND_FLAGS: Record<string, CommandFlags> = {
   onboard: {
@@ -73,7 +73,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
       "verifier-driver", "model", "effort", "preset", "max-cost", "max-cost-usd", "max-base-refreshes", "max-parallel",
       "gate", "actor", "note", "command", "pin", "reporter-kind", "reporter-out", "test-ids",
       "delivery", "provider", "remote", "group", "allow-manifests", "allow-lockfile-hash", "observer-mode", "record-evidence", "stop-at",
-      "days", "expires-in", "max-runs-24h", "max-cost-24h", "event", "secret-env", "signature", "token", "delivery-id", "event-type", "host", "port", ...CONTAINMENT,
+      "days", "expires-in", "max-runs-24h", "max-cost-24h", "event", "secret-env", "signature", "token", "delivery-id", "event-type", "host", "port", "resolver", ...CONTAINMENT,
     ],
     toggle: [...GOAL_SWITCHES, TIE_BREAKER],
   },
@@ -95,7 +95,7 @@ export const ALL_FLAGS = new Set<string>([
   "max-cost", "max-cost-24h", "max-cost-usd", "max-parallel", "max-proposals", "max-runs-24h", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
   "name", "no-audit", "no-cache", "no-proof-cache", "no-run", "no-sessions", "note", "observer-mode", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pin", "pinned",
   "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "queue-ablations", "quiet", "reason", "record-evidence", "refresh",
-  "remote", "replace-existing", "reporter-kind", "reporter-out", "requirements", "review-phases", TIE_BREAKER, "reviewer-driver", "root", "rung", "runtimes", "sandbox",
+  "remote", "remote-node", "replace-existing", "reporter-kind", "reporter-out", "requirements", "resolver", "review-phases", TIE_BREAKER, "reviewer-driver", "root", "rung", "runtimes", "sandbox",
   "sandbox-image", "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "secret-env", "self-improve", "signature", "silence-timeout", "sizes",
   "skeptic-driver", "skill-scout", "skip-disk", "skip-gatekeepers", "source", "sources", "spec-engine",
   "spec-engines", "stage", "staged", "status", "stdin", "stop-at", "strict", "tags", "target", "task", "test-ids", "text", "timeout",
@@ -134,7 +134,7 @@ const DELIVERY_MODES: Record<string, GoalDeliveryMode> = { local: "local_handoff
 const MAX_DAYS = 3_650;
 const PROVIDERS = ["github", "gitlab"] as const;
 
-/** What `--isolation`, `--sandbox`, `--sandbox-runtime` and `--sandbox-image` ask for. A mistyped one must not mean "no container". */
+/** What `--isolation`, `--sandbox`, `--sandbox-runtime`, `--sandbox-image` and `--remote-node` ask for. A mistyped one must not mean "no container". */
 function parseContainment(flags: Record<string, string | boolean>): { values: ContainmentRequest; problems: string[] } {
   const problems: string[] = [];
   const oneOf = <T extends string>(flag: string, values: readonly T[]): T | undefined => {
@@ -154,7 +154,12 @@ function parseContainment(flags: Record<string, string | boolean>): { values: Co
   else if (sandboxImage !== undefined && !IMAGE_RE.test(sandboxImage)) problems.push(`Invalid --sandbox-image '${String(image)}'. Expected: the name of an image, for example sdd-forge-worker@sha256:<64 hexadecimal digits>.`);
   if (isolation === "host" && sandbox !== undefined && sandbox !== "host") problems.push(`--isolation host and --sandbox ${sandbox} contradict each other.`);
   if (isolation === "contained" && sandbox === "host") problems.push("--isolation contained and --sandbox host contradict each other.");
-  const values = Object.entries({ isolation, sandbox, sandboxRuntime, sandboxImage }).filter(([, value]) => value !== undefined);
+  const node = flags["remote-node"];
+  const remoteNode = typeof node === "string" ? node.trim() : undefined;
+  if (node !== undefined && remoteNode === undefined) problems.push("Option '--remote-node' needs a value.");
+  else if (remoteNode !== undefined && !REMOTE_NODE_NAME_RE.test(remoteNode)) problems.push(`Invalid --remote-node '${String(node)}'. Expected: the name of an entry in remotes.yaml of this computer, and no address.`);
+  if (remoteNode !== undefined && (isolation === "host" || sandbox === "host")) problems.push(`--remote-node and ${isolation === "host" ? "--isolation" : "--sandbox"} host contradict each other.`);
+  const values = Object.entries({ isolation, sandbox, sandboxRuntime, sandboxImage, remoteNode }).filter(([, value]) => value !== undefined);
   return { values: Object.fromEntries(values) as ContainmentRequest, problems };
 }
 
@@ -276,7 +281,9 @@ const EVENT_COMMANDS: Record<string, string[]> = {
 const ONLY_FOR: Record<string, string[]> = {
   ...Object.fromEntries(LIMITS_24H.map((flag) => [flag, ["plan", "run", "resume", "wake", "watch"]])),
   ...Object.fromEntries(CONTAINMENT.map((flag) => [flag, ["plan", "approve", "run", "resume", "wake", "watch"]])),
-  ...Object.fromEntries(["event", "event-type", "delivery-id", "signature", "token", "dry-run"].map((flag) => [flag, ["wake"]])),
+  ...Object.fromEntries(["event", "event-type", "delivery-id", "signature", "token"].map((flag) => [flag, ["wake"]])),
+  "dry-run": ["wake", "resolve"],
+  resolver: ["resolve"],
   "secret-env": ["wake", "watch"],
   host: ["watch"],
   port: ["watch"],
@@ -291,6 +298,9 @@ function combinationProblems(subcommand: string, flags: Record<string, string | 
   if (subcommand === "plan" && !has("architect") && LIMITS_24H.some(has)) problems.push("The limits of unattended goals are for 'sdd goal plan --architect': without it no agent runs.");
   if (subcommand === "plan" && !has("architect") && CONTAINMENT.some(has)) problems.push("--isolation and --sandbox are for 'sdd goal plan --architect': without it nothing runs.");
   if (subcommand === "approve" && flags.gate !== "gate_plan" && CONTAINMENT.some(has)) problems.push("--isolation and --sandbox are for 'sdd goal approve --gate gate_plan', which tries out the checks of the plan. No other gate runs anything.");
+  const resolverFlags = subcommand === "resolvers" ? ["root", "json"] : subcommand === "resolve" ? ["root", "json", "id", "resolver", "dry-run"] : null;
+  if (resolverFlags) problems.push(...Object.keys(flags).filter((flag) => !resolverFlags.includes(flag) && !GLOBAL_FLAGS.includes(flag) && !Object.hasOwn(ONLY_FOR, flag)).map((flag) => `--${flag} is not for 'sdd goal ${subcommand}'.`));
+  if (subcommand === "resolvers" && (positionals.length > 3 || (positionals.length === 3 && positionals[2] !== "list"))) problems.push(`'sdd goal resolvers' shows the resolvers of this computer and takes nothing but 'list' ('${positionals.at(-1)}').`);
   const allowed = Object.hasOwn(EVENT_COMMANDS, subcommand) ? EVENT_COMMANDS[subcommand] : null;
   if (!allowed) return problems;
   problems.push(...Object.keys(flags).filter((flag) => !allowed.includes(flag) && !GLOBAL_FLAGS.includes(flag) && !Object.hasOwn(ONLY_FOR, flag)).map((flag) => `--${flag} is not for 'sdd goal ${subcommand}'.`));

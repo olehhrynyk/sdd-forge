@@ -39,8 +39,21 @@ export interface WatchedSubprocessOptions {
   activityCallbackIntervalMs?: number;
   /** Optional callback invoked immediately after spawn with child PID. */
   onSpawn?: (pid: number) => void;
+  /**
+   * Watches this instead of starting `args`: a command on another computer (`remote-node.ts`). It has no process group here, so
+   * only its own `kill` is used.
+   */
+  child?: WatchedChild;
   /** Optional cleanup hook invoked on timeout/termination (e.g., `docker rm -f <cid>`). */
   onTerminate?: () => void;
+}
+
+export interface WatchedChild {
+  pid: number;
+  stdout: ReadableStream<Uint8Array>;
+  stderr: ReadableStream<Uint8Array>;
+  exited: Promise<number>;
+  kill: (signal?: string) => void;
 }
 
 const SAFE_WORKER_EXACT_ENV_KEYS = new Set([
@@ -301,7 +314,7 @@ export async function runWatchedSubprocess(
     }
   };
 
-  const proc = Bun.spawn(args, {
+  const proc = options.child ?? Bun.spawn(args, {
     cwd: options.cwd,
     env: childEnv,
     stdin: "ignore",
@@ -323,7 +336,7 @@ export async function runWatchedSubprocess(
   let terminated = false;
 
   const signalProcessTree = (sig: "SIGTERM" | "SIGKILL") => {
-    if (process.platform !== "win32" && typeof proc.pid === "number" && proc.pid > 1) {
+    if (!options.child && process.platform !== "win32" && typeof proc.pid === "number" && proc.pid > 1) {
       try {
         process.kill(-proc.pid, sig);
       } catch {

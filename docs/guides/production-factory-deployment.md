@@ -336,6 +336,92 @@ What to know before you switch it on:
 
 What exactly holds is in the [design](../design/goal-driven-development.md), Phase 4, Slice 4.
 
+### Containers on Another Computer (`remotes.yaml`)
+
+The containers of a run can be on another Linux computer that you reach with ssh. It needs Docker or Podman, the images, git for agents, and the helper, which is one file:
+
+```bash
+bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target=bun-linux-x64 \
+  assets/sandbox/sdd-remote-helper.ts --outfile sdd-remote-helper
+scp sdd-remote-helper ci@build.example.com:/tmp/ && ssh ci@build.example.com sudo install -m 755 /tmp/sdd-remote-helper /usr/local/bin/
+ssh-keyscan build.example.com > ~/.sdd/known_hosts      # compare it with the key on that computer itself
+```
+
+Then name it in `~/.sdd/runtime/remotes.yaml`:
+
+```yaml
+remotes:
+  build:
+    transport: ssh
+    host: build.example.com
+    user: ci                                   # not root, and in the group of the engine
+    identity_file: /home/me/.ssh/sdd_build     # readable by you alone
+    known_hosts_file: /home/me/.sdd/known_hosts
+    remote_helper: /usr/local/bin/sdd-remote-helper
+    remote_stage_root: /var/tmp/sdd-remote     # a folder for sdd alone
+    engine: docker
+    image: registry.example.com/sdd-worker@sha256:<64 hexadecimal digits>
+    # allow_model_credentials: true            # sends the keys of your models there, so that agents can run there
+    # max_transfer_bytes: 67108864             # of the files, in each direction
+```
+
+```bash
+sdd factory doctor --remote-node build          # connection, engine, image, and the agents' tools in it
+sdd goal run --id <id> --remote-node build      # also: sdd goal resume|plan|approve|wake|watch, sdd fix, sdd factory run
+```
+
+A goal can ask for it with `policy.remote_node: build`, and `sandbox.remote_node: build` in `unattended.yaml` requires it for everything. What to know:
+
+- **Without `allow_model_credentials` no agent runs there**, and nothing of the run is done on your computer instead. Set it only for a computer that you trust with the keys.
+- **Files that can hold secrets, and all that git ignores, stay here**, also when git tracks them. A test that needs a `.pem` or a `.env` has to make one itself.
+- **What `worktree_setup` installs into ignored folders** (`node_modules`) is not there for the next command. Put it into the image.
+- **Checks with a `service_harness` cannot run there.** Update the helper together with sdd: they refuse each other when they do not speak the same protocol.
+
+### External Resolvers (`resolvers.yaml`)
+
+Agents can be given what an issue tracker, a database or an API says, without the credentials for it. You say in `~/.sdd/runtime/resolvers.yaml` who may be asked:
+
+```yaml
+require_resolver_digest: true                   # every program below needs its SHA-256
+resolvers:
+  jira:
+    kind: http                                  # or mcp, or cli
+    version: "1"
+    access: read_only                           # nothing else exists
+    base_url: https://acme.example.com/rest
+    allowed_methods: [GET]
+    allowed_paths: [/rest/api/issue]
+    auth_env: [JIRA_READ_TOKEN]                 # the name of a variable, never the value
+    auth_header: { name: Authorization, env: JIRA_READ_TOKEN, prefix: "Bearer " }
+    tenant: acme
+    auth_scope: read:issues
+  warehouse:
+    kind: cli                                   # gets the question as JSON on its input
+    version: "3"
+    access: read_only
+    executable: /usr/local/bin/ask-warehouse    # outside of every repository, no symlink
+    executable_sha256: <64 hexadecimal digits>
+    auth_env: [WAREHOUSE_READ_PASSWORD]
+```
+
+`goal.yaml` asks, and a group of `plan.yaml` gets the answer:
+
+```yaml
+resolvers:                                      # goal.yaml
+  - { id: jira, ref: ticket, path: /api/issue/ABC-1 }
+# plan.yaml, in a group:   resolver_refs: [ticket]
+```
+
+```bash
+sdd goal resolvers                              # what this computer has, and whether the credentials are set
+sdd goal resolve --id <id> --dry-run            # who would be asked what; without --dry-run it asks
+```
+
+- **Approving the plan (`gate_plan`) lets it be asked.** When the question or the entry changes, the plan has to be approved again.
+- **Use credentials that can only read.** sdd sends nothing but `GET` and `HEAD`, and calls only the tools that you name, but what a tool or a program does is up to it.
+- **The answer is evidence for agents.** It never proves an outcome. Anybody who can write a ticket can write into it, so the agents are told not to follow it.
+- **`max_response_bytes`, `timeout_ms`, `allow_private_ips`, `allow_insecure_http` and `max_redirects`** are in the [design](../design/goal-driven-development.md), Phase 4, Slice 5.
+
 ---
 
 ## 5. CI/CD & Human Gate Templates

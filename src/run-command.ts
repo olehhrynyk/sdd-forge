@@ -28,7 +28,11 @@ export interface CommandOptions {
  * a program here.
  */
 export function runCommand(asked: string[], options: CommandOptions = {}): CommandResult {
-  const command = asked[0] === "git" && isContainedRun() ? ["git", ...withSafeGitFlags(asked.slice(1), options.cwd)] : asked;
+  return runExactly(asked[0] === "git" && isContainedRun() ? ["git", ...withSafeGitFlags(asked.slice(1), options.cwd)] : asked, options);
+}
+
+/** The same without those settings, for `host-guard.ts`, which asks git what they have to be. */
+export function runExactly(command: string[], options: CommandOptions = {}): CommandResult {
   const stdout = openOutputFile();
   const stderr = openOutputFile();
   try {

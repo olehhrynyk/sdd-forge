@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { atomicWriteFileSync, locateRepoStateDir, withFileLockSync } from "./factory/concurrency.ts";
 import { RunError } from "./factory/problems.ts";
-import { redactSecrets } from "./factory/ui-model.ts";
+import { redactSecrets } from "./redact.ts";
 import { runCommand } from "./run-command.ts";
 
 /**

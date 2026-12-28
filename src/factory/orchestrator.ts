@@ -16,7 +16,7 @@ import { loadProject, resolveEffectiveGates, whyPersonMerges } from "../loader.t
 import { checkCrossVendorReview, configuredRoleDriver, configuredRoleDrivers, findModelProblems, lookUpLatest, type RoleFlag, resolveRoleDriver, resolveRoleModel, TOOL_DEFAULT } from "../models.ts";
 import { captureFactoryFailureReplay } from "../qa-evidence.ts";
 import { runCommand } from "../run-command.ts";
-import { assertContainedDriver, type ContainedExecutionContext, type ContainmentRequest, ContainerNotRemovedError, describeContained, preflightContainedPlan, resolveContainedPolicy, sandboxConfigOf, SandboxUnavailableError } from "../sandbox/contained.ts";
+import { assertContainedDriver, type ContainedExecutionContext, type ContainmentRequest, ContainerNotRemovedError, describeContained, enforcementTierOf, preflightContainedPlan, resolveContainedPolicy, sandboxConfigOf, SandboxUnavailableError } from "../sandbox/contained.ts";
 import { inContainedRun } from "../sandbox/host-guard.ts";
 import type { SandboxConfig } from "../sandbox/runner.ts";
 import { TRUTH_MAP } from "../goal/truth-map.ts";
@@ -824,7 +824,7 @@ function containmentOfRun(options: RunFactoryOptions, callerRoot: string): Conta
   }
   const { sandbox } = options;
   const { factory } = project.config;
-  const policy = resolveContainedPolicy({ project: factory?.sandbox, cli: options.containment ?? (sandbox && { sandbox: sandbox.mode, sandboxRuntime: sandbox.runtime, sandboxImage: sandbox.image }) });
+  const policy = resolveContainedPolicy({ rootDir: callerRoot, project: factory?.sandbox, cli: options.containment ?? (sandbox && { sandbox: sandbox.mode, sandboxRuntime: sandbox.runtime, sandboxImage: sandbox.image }) });
   if (policy.tier === "host") return null;
   const provider = options.vcsProvider ?? factory?.vcs?.provider ?? "disabled";
   if (!options.coordinatorManaged && !options.vcsAdapter && provider !== "disabled" && (options.vcsTransport ?? factory?.vcs?.transport) === "mcp") {
@@ -1375,7 +1375,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   });
   let ownGovernor: ResourceGovernor | undefined;
   /** Made when it is first asked, because it writes to the folder that all runs share. */
-  const governorOf = (): ResourceGovernor => options.governor ?? (ownGovernor ??= new ResourceGovernor({ onWaiting: options.onEvent, enforcementTier: contained ? "contained" : undefined }));
+  const governorOf = (): ResourceGovernor => options.governor ?? (ownGovernor ??= new ResourceGovernor({ onWaiting: options.onEvent, enforcementTier: enforcementTierOf(contained) }));
   const testConcurrency = () => governorOf().recommendedConcurrency(rootDir, MAX_TEST_CONCURRENCY);
   /** Whether agents of this driver wait for room on the computer. Under a coordinator its own driver already sees to that. */
   const isGoverned = (id: FactoryDriverId): boolean =>

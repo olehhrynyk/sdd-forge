@@ -86,6 +86,26 @@ export interface GoalPolicyConfig {
   approval_ttl_hours?: number;
   /** `contained`: everything of this goal runs in containers. `host` says nothing when the computer or the project requires them: then it is an error. */
   isolation?: "host" | "contained";
+  /** The name of a computer in `remotes.yaml` of this one. Everything of this goal runs in containers there. Never an address. */
+  remote_node?: string;
+}
+
+/**
+ * A question for a system outside of the project. What answers it, where that is and with which credentials is only in
+ * `resolvers.yaml` of the computer (`resolver-registry.ts`). Approving the plan lets it be asked.
+ */
+export interface GoalResolverRequest {
+  /** Of an entry in `resolvers.yaml`. */
+  id: string;
+  /** The name that `resolver_refs` of a group uses. `id` when left out; needed when a goal asks the same resolver twice. */
+  ref?: string;
+  /** Of an `mcp` resolver: one of its `allowed_tools`. */
+  tool?: string;
+  /** Of an `http` resolver: below its `base_url`, and one of its `allowed_paths`. */
+  path?: string;
+  query?: string | Record<string, unknown>;
+  /** True when left out: without an answer no group begins. */
+  required?: boolean;
 }
 
 export interface GoalSpec {
@@ -98,6 +118,8 @@ export interface GoalSpec {
   policy?: GoalPolicyConfig;
   role_models?: Record<string, GoalRoleModelOverride>;
   base_branch?: string;
+  /** Needs a `plan.yaml`: nobody is asked before its approval. */
+  resolvers?: GoalResolverRequest[];
 }
 
 export type StructuredReporterKind = "bun-junit" | "junit-xml" | "json-summary" | "none";
@@ -249,6 +271,8 @@ export interface GoalGroupSpec {
   poc?: PocSpec;
   /** Ids of lenses that its agents get in addition to those that its paths match. */
   specialist_lenses?: string[];
+  /** Which `resolvers` of goal.yaml its agents get the answers of, by `ref` or `id`. Not with the engine `code-node`. */
+  resolver_refs?: string[];
 }
 
 export interface GoalExecutionPlan {

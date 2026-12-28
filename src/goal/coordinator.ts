@@ -15,7 +15,7 @@ import type { WorkerDriver } from "../factory/types.ts";
 import { initInitiative, loadProject } from "../loader.ts";
 import { configuredRoleDrivers, type RoleFlag } from "../models.ts";
 import { runCommand } from "../run-command.ts";
-import { type ContainedExecutionContext, type ContainmentRequest, ContainerNotRemovedError, describeContained, imageForKind, isolationIdentityOf, HOST_IDENTITY, preflightContainedPlan, resolveContainedPolicy, sandboxConfigOf, SandboxUnavailableError } from "../sandbox/contained.ts";
+import { type ContainedExecutionContext, type ContainmentRequest, ContainerNotRemovedError, describeContained, enforcementTierOf, imageForKind, isolationIdentityOf, HOST_IDENTITY, noServiceOn, preflightContainedPlan, resolveContainedPolicy, sandboxConfigOf, SandboxUnavailableError } from "../sandbox/contained.ts";
 import { inContainedRun } from "../sandbox/host-guard.ts";
 import { captureManifest, changedSince } from "../sandbox/workspace-stage.ts";
 import { buildAllowlistedVerificationEnv, findToolCommand, runToolCapability, type ToolCapabilityRunResult } from "../tools-runner.ts";
@@ -84,6 +84,7 @@ import {
 import { guidanceForRepair, observeBeforeRepair, observeFinished, type Oversight, resolveConflictWithAgents, resolvesConflicts, specialistLensesFor, takeSteeringNotes } from "./oversight.ts";
 import { approveModeAGate, GROUP_PR_GATE_ID, type ModeAInputs, provenGroupOutcomes, reopenModeAGroup, runModeAGoal } from "./mode-a.ts";
 import { artifactEdgeKey, computeGroupHash, type EffectiveOutcomes, loadExecutionPlan, nextBatch, topologicalSortGroups } from "./plan.ts";
+import { resolveGoalSnapshots, resolverApprovalProblem, type ResolverSnapshots, snapshotDigestsOf, snapshotsFor } from "./resolvers.ts";
 import { fingerprintRootCause, recordOutcomeFriction } from "./root-cause.ts";
 import { globalStopFile, GlobalStopReached, globalStopReason, type StopClock, stopClock } from "./stop-clock.ts";
 import { canonicalJson, loadGoalBundle, loadGoalSpecOnly, MAX_PARALLEL_GROUPS, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, resolveGoalDir, sha256Text } from "./spec.ts";
@@ -151,20 +152,34 @@ function containmentOfGoal(rootDir: string, goalId: string, project: LoadedProje
   if (opts.contained !== undefined) return opts.contained;
   let spec: GoalSpec | undefined;
   let needsPlaywright = false;
+  let withService: string | undefined;
   try {
     ({ spec } = loadGoalSpecOnly(rootDir, goalId));
-    needsPlaywright = loadGoalBundle(rootDir, goalId).verificationPlan?.bindings.some((b) => imageForKind(b.verification_kind) === "playwright") ?? false;
+    const bindings = loadGoalBundle(rootDir, goalId).verificationPlan?.bindings ?? [];
+    needsPlaywright = bindings.some((b) => imageForKind(b.verification_kind) === "playwright");
+    withService = bindings.find((b) => b.service_harness)?.outcome_id;
   } catch {
     // Whoever needs these files says what is wrong with them, before anything runs
   }
-  const policy = resolveContainedPolicy({ project: project.config.factory?.sandbox, goal: spec?.policy?.isolation, cli: opts });
+  const policy = resolveContainedPolicy({ rootDir, project: project.config.factory?.sandbox, goal: spec?.policy?.isolation, goalRemoteNode: spec?.policy?.remote_node, cli: opts });
   if (policy.tier === "host") return null;
+  // Before an agent is paid, and not only when its work is to be verified
+  if (policy.remote && withService !== undefined) throw new SandboxUnavailableError(noServiceOn(policy.remote, `The check of outcome '${withService}'`));
   const main = opts.driverId ?? project.config.factory?.driver ?? "mock";
   const byRole: Record<string, FactoryDriverId | undefined> = {
     ...(main === "mock" ? {} : configuredRoleDrivers(project.config)), ...Object.fromEntries(Object.entries(spec?.role_models ?? {}).map(([role, { driver }]) => [role, driver as FactoryDriverId | undefined])), ...opts.roleDrivers,
   };
   const drivers = !runsAgents || opts.driver ? [] : [main, ...Object.entries(byRole).flatMap(([role, id]) => (id && !opts.roleDriverInstances?.[role] ? [id] : []))];
   return preflightContainedPlan(policy, { rootDir, drivers: [...new Set(drivers)], needsPlaywright, labels: { goal: goalId } });
+}
+
+/** Whether goal.yaml names external resolvers. What is wrong with the file is said by whoever needs more of it. */
+function asksResolvers(rootDir: string, goalId: string): boolean {
+  try {
+    return Boolean(loadGoalSpecOnly(rootDir, goalId).spec.resolvers?.length);
+  } catch {
+    return false;
+  }
 }
 
 /** With one of `unattended`, `maxRuns24h` and `maxCost24hUsd` the limits of goals that nobody watches hold (`unattended-limits.ts`). */
@@ -919,7 +934,7 @@ export async function approveGoalPlan(opts: GoalContainment & {
       requirePreserveExistingPins: opts.requirePreserveExistingPins ?? true,
       allowPinUpdate: opts.allowPinUpdate,
       timeoutMs: opts.timeoutMs,
-      installCheckers: (checkers) => installPlanCheckers(rootDir, store, opts.goalId, opts.governor ?? new ResourceGovernor({ enforcementTier: contained ? "contained" : undefined }), checkers),
+      installCheckers: (checkers) => installPlanCheckers(rootDir, store, opts.goalId, opts.governor ?? new ResourceGovernor({ enforcementTier: enforcementTierOf(contained) }), checkers),
     }));
   } finally {
     lock.release();
@@ -1218,7 +1233,7 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
       return { ...refused, run, unattendedRefusal: unattended.refusal };
     }
     if (contained) opts.onEvent?.(`[CONTAINED] ${describeContained(contained)}`);
-    const governor = opts.governor ?? new ResourceGovernor({ onWaiting: opts.onEvent, enforcementTier: contained ? "contained" : undefined });
+    const governor = opts.governor ?? new ResourceGovernor({ onWaiting: opts.onEvent, enforcementTier: enforcementTierOf(contained, asksResolvers(rootDir, opts.goalId)) });
     const clock = stopClock({ stateDir: store.stateDir, goalId: opts.goalId, stopAt: opts.stopAt, now, globalStopFile: policy ? globalStopFile() : undefined });
     if (clock.stopTime) opts.onEvent?.(`[GOAL] From ${clock.stopTime.toLocaleString()} on no group and no repair begins (--stop-at ${opts.stopAt}).`);
     if (policy) opts.onEvent?.(`[GOAL] Unattended: all such goals together may begin ${policy.maxRuns24h} run(s) and spend $${policy.maxCost24hUsd.toFixed(2)} in 24 hours.`);
@@ -1668,7 +1683,7 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
 // --- A pull request for each group (`mode-a.ts`) ----------------------------------------------------------------------
 
 /** The goal's files as they are now, when they are those that the run has. Otherwise why not. */
-function modeAInputs({ rootDir, project }: Pick<GoalSession, "rootDir" | "project">, run: GoalRunRecord): { inputs: ModeAInputs; changed: null } | { inputs: null; changed: string } {
+function modeAInputs({ rootDir, project, store }: Pick<GoalSession, "rootDir" | "project" | "store">, run: GoalRunRecord): { inputs: ModeAInputs; changed: null } | { inputs: null; changed: string } {
   const changed = (what: string) => ({ inputs: null, changed: `goal.yaml, verification_plan.yaml or plan.yaml of goal '${run.goalId}' ${what}.` });
   try {
     const bundle = loadReadyBundle(rootDir, run.goalId, "verification_plan.yaml is missing");
@@ -1676,21 +1691,45 @@ function modeAInputs({ rootDir, project }: Pick<GoalSession, "rootDir" | "projec
     if (!loaded) return changed("changed: plan.yaml is gone");
     if (bundle.specSha !== run.specSha || bundle.verificationPlanSha !== run.verificationPlanSha || loaded.executionPlanSha !== run.executionPlanSha) return changed("changed");
     const { spec, specSha, verificationPlan, verificationPlanSha } = bundle;
+    // Also while its pull requests are open: nobody is asked something, or with rights, that no person has approved
+    const resolverProblem = spec.resolvers?.length ? resolverApprovalProblem(spec, currentPlanApproval(store, run, PLAN_GATE_ID), rootDir) : null;
+    if (resolverProblem) return { inputs: null, changed: resolverProblem };
     return { inputs: { spec, specSha, verificationPlan, verificationPlanSha, plan: loaded.plan, executionPlanSha: loaded.executionPlanSha }, changed: null };
   } catch (err) {
     return changed(`changed, and cannot be read: ${messageOf(err).replace(/\.$/, "")}`);
   }
 }
 
+/** The approval of the plan that the run has now, for one of the gates of a plan. */
+const currentPlanApproval = (store: GoalStore, { goalId, runId, planRevision, specSha, verificationPlanSha, executionPlanSha }: GoalRunRecord, gateId: string): PlanApprovalRecord | null =>
+  store.hasCurrentPlanApproval({ goalId, runId, gateId, planRevision, specSha, verificationPlanSha, executionPlanSha: executionPlanSha ?? "" });
+
+/** What the resolvers of the plan say, asked now or earlier in this run. The caller has checked that the plan is approved with them. */
+const snapshotsOf = (s: GoalSession, run: GoalRunRecord, spec: GoalSpec, groups: GoalGroupSpec[]): Promise<ResolverSnapshots> =>
+  resolveGoalSnapshots(spec, groups, { rootDir: s.rootDir, stateDir: s.store.stateDir, runId: run.runId, onEvent: s.opts.onEvent });
+
 /** Hands the goal over to `mode-a.ts`. `gate_plan` is approved, and interrupted paid calls are accounted for. */
-function runWithGroupPrs(s: GoalSession, run: GoalRunRecord, abandonedPaidEffects: number): Promise<GoalCoordinatorResult> {
+async function runWithGroupPrs(s: GoalSession, run: GoalRunRecord, abandonedPaidEffects: number): Promise<GoalCoordinatorResult> {
   const { opts, rootDir, store, governor, now } = s;
-  const { inputs } = modeAInputs(s, run);
-  const { goalId, runId, planRevision, specSha, verificationPlanSha, executionPlanSha } = run;
-  const ossApproval = store.hasCurrentPlanApproval({ goalId, runId, gateId: OSS_GATE_ID, planRevision, specSha, verificationPlanSha, executionPlanSha: executionPlanSha ?? "" });
+  let { inputs } = modeAInputs(s, run);
+  const { goalId } = run;
+  let resolverSnapshots: ResolverSnapshots = new Map();
+  /** A resolver that has to answer does not. Nothing is built then, and pull requests are still observed. */
+  let unanswered: string | null = null;
+  if (inputs) {
+    try {
+      resolverSnapshots = await snapshotsOf(s, run, inputs.spec, inputs.plan.groups);
+    } catch (err) {
+      if (!(err instanceof RunError)) throw err;
+      if (!isDelivering(run)) return stoppedByResolver(s, run, err, abandonedPaidEffects);
+      unanswered = err.message;
+      inputs = null;
+    }
+  }
+  const ossApproval = currentPlanApproval(store, run, OSS_GATE_ID);
   return runModeAGoal({
-    opts, rootDir, goalId, store, governor, now, inputs, abandonedPaidEffects, seedInitiative, clock: s.clock, unattendedGuard: s.unattendedGuard, contained: s.contained,
-    changedFiles: () => modeAInputs(s, run).changed,
+    opts, rootDir, goalId, store, governor, now, inputs, abandonedPaidEffects, seedInitiative, clock: s.clock, unattendedGuard: s.unattendedGuard, contained: s.contained, resolverSnapshots,
+    changedFiles: () => unanswered ?? modeAInputs(s, run).changed,
     dependencyGuard: dependencyGuardFor(inputs?.plan.oss_proposals ?? [], ossApproval),
     maxParallelGroups: inputs ? parallelGroupsOf(run, inputs.spec) : 1,
     settleCombination: (current, commitSha) => settleCombination(s, current, commitSha),
@@ -1700,6 +1739,10 @@ function runWithGroupPrs(s: GoalSession, run: GoalRunRecord, abandonedPaidEffect
     resultOf: (current, proofs, recovery) => resultOf(store, current, proofs, recovery),
   });
 }
+
+/** Before a group begins or anybody is paid. The next run asks again. */
+const stoppedByResolver = ({ store }: GoalSession, run: GoalRunRecord, err: RunError, abandonedPaidEffects: number): GoalCoordinatorResult =>
+  resultOf(store, store.upsertRun({ ...run, status: err.problem === "check-failed" ? "WAITING_FOR_HUMAN" : "ENVIRONMENT_FAILURE", problemCode: err.problem, problemDetail: `${err.message} It is required, so nothing was built.` }), provenOutcomes(store, run), { abandonedPaidEffects });
 
 /** Once a group was published the plan is frozen. So there is no plan gate any more, and a plan that is changed all the same stops everything but looking at pull requests. */
 async function continueModeA(s: GoalSession, existing: GoalRunRecord): Promise<GoalCoordinatorResult> {
@@ -1756,6 +1799,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   }
   const effectiveDeliveryMode: GoalDeliveryMode =
     loadedPlan?.plan.delivery_mode ?? opts.deliveryMode ?? existing?.deliveryMode ?? "local_handoff";
+  if (bundle.spec.resolvers?.length && !loadedPlan) {
+    throw new RunError("settings", `Goal '${goalId}' asks external resolvers, and only a person can allow that: by approving a plan.yaml. Plan it first: sdd goal plan --id ${goalId} --architect. Nobody was asked.`);
+  }
   if (effectiveDeliveryMode === "mode_a_prs" && !loadedPlan) {
     throw new RunError("settings", `Delivery mode 'mode_a_prs' opens a PR for each group, and goal '${goalId}' has no plan.yaml with groups. Plan it first: sdd goal plan --id ${goalId} --architect --delivery mode_a_prs.`);
   }
@@ -1894,10 +1940,24 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     );
   }
 
+  const resolverProblem = loadedPlan && resolverApprovalProblem(bundle.spec, planApproval(PLAN_GATE_ID), rootDir);
+  if (resolverProblem) {
+    return stopAtPlanGate(run, null, `${resolverProblem} Nobody was asked. See what they would be asked with 'sdd goal resolve --id ${goalId} --dry-run', and approve it with 'sdd goal approve --id ${goalId} --gate gate_plan --actor <name>'.`, recovery.abandonedPaidEffects);
+  }
+
   if (effectiveDeliveryMode === "mode_a_prs") {
     if (noDestination) throw noDestination;
     return runWithGroupPrs(s, run, recovery.abandonedPaidEffects);
   }
+
+  let resolverSnapshots: ResolverSnapshots;
+  try {
+    resolverSnapshots = await snapshotsOf(s, run, bundle.spec, loadedPlan?.plan.groups ?? []);
+  } catch (err) {
+    if (!(err instanceof RunError)) throw err;
+    return stoppedByResolver(s, run, err, recovery.abandonedPaidEffects);
+  }
+  const snapshotDigests = snapshotDigestsOf(resolverSnapshots);
 
   let lastProofs: OutcomeProofRecord[] = [];
   const stop = (fields: Partial<GoalRunRecord>, proofs = lastProofs): GoalCoordinatorResult => {
@@ -2259,13 +2319,14 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
    * What a group is given besides its own definition: the artifacts of groups that commit nothing, and the lenses of the plan
    * and of the observer. Read from the database and the disk each time, so work that goes on after a crash gets the same.
    */
-  const inputsOf = (group: GoalGroupSpec): Pick<FactoryEngineRunOptions, "upstreamArtifacts" | "attachedSpecialistLenses" | "groupFileHints"> => ({
+  const inputsOf = (group: GoalGroupSpec): Pick<FactoryEngineRunOptions, "upstreamArtifacts" | "resolverSnapshots" | "attachedSpecialistLenses" | "groupFileHints"> => ({
+    resolverSnapshots: snapshotsFor([group], resolverSnapshots),
     upstreamArtifacts: upstreamArtifactsOf(store, run, group, planGroups),
     attachedSpecialistLenses: [...new Set([...(group.specialist_lenses ?? []), ...specialistLensesFor(store, run, [group.id])])],
     groupFileHints: group.file_hints,
   });
   /** The same for a repair of these groups. It goes on without an artifact that is gone: their work is done, and this is only to read. */
-  const inputsOfRepair = (groups: GoalGroupSpec[]): Pick<FactoryEngineRunOptions, "upstreamArtifacts" | "attachedSpecialistLenses" | "groupFileHints"> => {
+  const inputsOfRepair = (groups: GoalGroupSpec[]): Pick<FactoryEngineRunOptions, "upstreamArtifacts" | "resolverSnapshots" | "attachedSpecialistLenses" | "groupFileHints"> => {
     const lost = (from: string): boolean => {
       const producer = planGroups.find((g) => g.id === from);
       return producer !== undefined && isArtifactOnlyEngine(producer.engine) && !savedArtifactOf(store, store.getGroup(run.runId, run.planRevision, from)).ok;
@@ -2273,6 +2334,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     const edges = groups.flatMap((g) => g.depends_on ?? []).filter(({ from, reason }) => reason === "artifact" && !lost(from));
     const all = groups.map((g) => inputsOf({ ...g, depends_on: [] }));
     return {
+      resolverSnapshots: snapshotsFor(groups, resolverSnapshots),
       upstreamArtifacts: groups.length > 0 ? upstreamArtifactsOf(store, run, { ...groups[0], depends_on: edges }, planGroups) : [],
       attachedSpecialistLenses: [...new Set(all.flatMap((i) => i.attachedSpecialistLenses ?? []))],
       groupFileHints: [...new Set(all.flatMap((i) => i.groupFileHints ?? []))],
@@ -2476,7 +2538,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     const builtOn = (group: GoalGroupSpec, sha: string) => digestsAt(sha, edges.filter((e) => e.to === group.id));
     const madeAt = (group: GoalGroupSpec, sha: string) => artifactDigestsToJson(digestsAt(sha, edges.filter((e) => e.from === group.id)));
     /** Includes what is in the artifacts at `sha`: when a later commit changes one, what was built on it is not finished any more. */
-    const hashAt = (group: GoalGroupSpec, sha: string) => computeGroupHash(group, depHashes, effectiveOutcomes, builtOn(group, sha));
+    const hashAt = (group: GoalGroupSpec, sha: string) => computeGroupHash(group, depHashes, effectiveOutcomes, builtOn(group, sha), snapshotDigests);
     /**
      * The same work that was paused, although it already changed an artifact it builds on. Its own commits are no reason to
      * begin again; what somebody else changed since the pause is.

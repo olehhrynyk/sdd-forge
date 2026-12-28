@@ -2,10 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { RunError } from "../factory/problems.ts";
+import { reservedResolverEnv } from "../goal/resolver-registry.ts";
 
 // --- Variables that nobody may pass on ----------------------------------------------------------------------------------
 
-const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;
+export const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;
 /** What a name that ends in `_URL`, `_USER` and the like is about when its value gives access to something. */
 const SERVICE = "DATABASE|DB|REDIS|MONGO(?:DB)?|POSTGRES(?:QL)?|PG|MYSQL|MARIADB|AMQP|RABBITMQ|KAFKA|SMTP|MAIL|SENTRY|ELASTIC|CLICKHOUSE|SNOWFLAKE|DATADOG|STRIPE|TWILIO|SLACK|DISCORD|WEBHOOK|REGISTRY|NPM|YARN|PNPM|PYPI|CARGO|DOCKER|KUBE|SSH|TLS|SSL|CERT|KEY|DSN|CONNECTION_?STRING|NETRC|VAULT|KMS|SIGNING";
 const SECRET_ENV_RES = [
@@ -32,6 +33,21 @@ const EXECUTION_ENV_RE = new RegExp(`^(?:${[
 ].join("|")})$`, "i");
 /** For a container also: which engine a program talks to, and the way around our proxy. */
 const CONTAINER_ENV_RE = /^(?:DOCKER_.*|PODMAN_.*|CONTAINERS?_.*|(?:HTTPS?|FTP|ALL|NO)_PROXY)$/i;
+
+/** Whether a variable decides what runs, where, or through which engine or proxy, so that it can never be one with a credential. */
+export const isExecutionEnv = (name: string): boolean => EXECUTION_ENV_RE.test(name) || CONTAINER_ENV_RE.test(name);
+
+/**
+ * The credentials of resolvers stay with this program, which asks the resolvers itself. Whoever wants to have one of them in a
+ * container is refused: a project, a goal, the settings of an agent, and `allow_host_env` of this computer, too.
+ */
+export function refuseResolverEnv(names: Iterable<string>, where: string): void {
+  const asked = [...names];
+  if (asked.length === 0) return;
+  const reserved = reservedResolverEnv();
+  const taken = asked.find((name) => reserved.has(name));
+  if (taken !== undefined) throw new RunError("settings", `${where}: '${taken}' holds the credentials of a resolver of this computer (auth_env in resolvers.yaml), so no container gets it.`);
+}
 
 /** Why a variable must not be given to a command of the project. Null: it may have it. */
 export function forbiddenEnvReason(name: string, inContainer = false): "name" | "secret" | "execution" | null {
@@ -66,6 +82,7 @@ export function validateHostEnvAllowlist(
   where: string,
 ): void {
   validateContainedEnv(requestedNames, {}, where);
+  refuseResolverEnv(requestedNames, where);
   const allowed = new Set([...SAFE_HOST_INHERITABLE_ENV, ...(hostAllowed ?? []).map((n) => n.trim()).filter(Boolean)]);
   for (const name of requestedNames) {
     if (!allowed.has(name)) {
@@ -130,6 +147,7 @@ export function prepareSandboxCredentials(
     ...(opts?.passEnv ?? []).map((k) => k.trim()).filter(Boolean),
   ]);
 
+  refuseResolverEnv(allowedNames, `The container of '${provider}'`);
   for (const key of allowedNames) {
     const val = sourceEnv[key];
     if (typeof val === "string" && val.length > 0) {

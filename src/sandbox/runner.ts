@@ -270,10 +270,19 @@ export async function forceRemoveSandboxContainer(
 export const SANDBOX_LABEL = "sdd.managed=true";
 let ownStartTime: string | null | undefined;
 
+/** The program that has to look after a container. */
+export interface ContainerOwner {
+  pid: number;
+  startTime: string;
+  host: string;
+}
+export const thisProgram = (): ContainerOwner => ({ pid: process.pid, startTime: (ownStartTime ??= getProcessStartTime(process.pid)) ?? "", host: os.hostname() });
+
 /** So that a later run knows whether the program that started a container is gone. A process number means nothing on another host. */
-function ownerLabels(extra: { goal?: string; run?: string } = {}): string[] {
+function ownerLabels(extra: { goal?: string; run?: string } = {}, owner = thisProgram(), name?: string): string[] {
   const labels = [
-    SANDBOX_LABEL, `sdd.owner-pid=${process.pid}`, `sdd.owner-start=${(ownStartTime ??= getProcessStartTime(process.pid)) ?? ""}`, `sdd.owner-host=${os.hostname()}`,
+    SANDBOX_LABEL, `sdd.owner-pid=${owner.pid}`, `sdd.owner-start=${owner.startTime}`, `sdd.owner-host=${owner.host}`,
+    ...(name ? [`sdd.name=${name}`] : []),
     ...(extra.goal ? [`sdd.goal=${extra.goal}`] : []), ...(extra.run ? [`sdd.run=${extra.run}`] : []),
   ];
   return labels.flatMap((label) => ["--label", label]);
@@ -412,6 +421,8 @@ export interface ContainerSandboxOptions {
   cpus?: string;
   pidsLimit?: number;
   labels?: { goal?: string; run?: string };
+  /** For a container that is started on behalf of a program on another computer. Left out: this program, and a name that is made up. */
+  onBehalfOf?: { owner: ContainerOwner; containerName: string };
   /** Returns at once and keeps the container until it is removed, also after its end. */
   detach?: boolean;
   platform?: NodeJS.Platform;
@@ -464,7 +475,7 @@ export async function prepareContainerSandboxInvocation(opts: ContainerSandboxOp
   if (opts.hostAllowEnv !== undefined) validateHostEnvAllowlist(opts.passEnv ?? [], opts.hostAllowEnv, "factory.sandbox.pass_env");
   else validateContainedEnv(opts.passEnv ?? [], {}, "factory.sandbox.pass_env");
 
-  const containerName = `sdd-sbx-${provider}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+  const containerName = opts.onBehalfOf?.containerName ?? newContainerName(provider);
   const undo: Array<() => void | Promise<void>> = [];
   const cleanup = async () => {
     for (const step of undo.splice(0).reverse()) await step();
@@ -500,7 +511,7 @@ export async function prepareContainerSandboxInvocation(opts: ContainerSandboxOp
       "--init",
       "--pull=never",
       "--name", containerName,
-      ...ownerLabels(opts.labels),
+      ...ownerLabels(opts.labels, opts.onBehalfOf?.owner, opts.onBehalfOf?.containerName),
       "--cap-drop=ALL",
       "--security-opt=no-new-privileges",
       "--read-only",
@@ -548,6 +559,24 @@ export async function prepareContainerSandboxInvocation(opts: ContainerSandboxOp
     await cleanup();
     throw err;
   }
+}
+
+export const newContainerName = (provider: SandboxProviderKind): string => `sdd-sbx-${provider}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+
+/** Asks a program of an image for its version, in a container with nothing in it. */
+export function programProbeArgs(of: { engine: "docker" | "podman"; runtime: SandboxRuntimeMode; imageId: string; userArgs: string[]; program: string; memory?: string; cpus?: string; pidsLimit?: number }): string[] {
+  return [
+    of.engine, ...(of.runtime === "runsc" && of.engine === "podman" ? ["--runtime=runsc"] : []), "run", "--rm", "--init", "--pull=never", "--network=none", "--ipc=private",
+    "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only",
+    "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+    "--pids-limit", String(Math.max(32, Math.min(2048, of.pidsLimit ?? 512))),
+    "--memory", of.memory ?? "4g",
+    "--cpus", of.cpus ?? "2",
+    ...of.userArgs,
+    ...(of.runtime === "runsc" && of.engine === "docker" ? ["--runtime=runsc"] : []),
+    "-e", "HOME=/tmp",
+    of.imageId, of.program, "--version",
+  ];
 }
 
 /** The engine could not start the container at all. A command can end with 125 too, but it does not say this. */

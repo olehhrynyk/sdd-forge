@@ -5,7 +5,7 @@ import { RunError } from "../factory/problems.ts";
 import { foldProtectedPath, IMMUTABLE_GOVERNANCE_TARGETS } from "../factory/scope-guard.ts";
 import { isArtifactOnlyEngine, MAX_ARTIFACT_BYTES } from "./engines/artifacts.ts";
 import { hasPathSegment, MAX_CODE_NODE_TIMEOUT_MS, validateCodeNodeEnv } from "./engines/code-node.ts";
-import { canonicalJson, confinedGoalFile, normalizeSafeRepoRelPath, sha256Text } from "./spec.ts";
+import { canonicalJson, confinedGoalFile, normalizeSafeRepoRelPath, resolverRefOf, sha256Text } from "./spec.ts";
 import { DEFAULT_GROUP_ID } from "./store.ts";
 import type {
   CodeNodeSpec,
@@ -173,6 +173,19 @@ function validateLenses(raw: unknown, group: string, known?: ReadonlySet<string>
   return ids;
 }
 
+/** The answers that the agents of a group get. Whoever is not asked for in goal.yaml, which a person wrote, is not asked. */
+function validateResolverRefs(raw: unknown, group: string, engine: GoalGroupEngine, spec: GoalSpec): string[] {
+  const what = `resolver_refs of ${group}`;
+  const refs = list(raw, what).map((entry) => text(entry, `an entry of ${what}`));
+  const known = (spec.resolvers ?? []).map(resolverRefOf);
+  for (const [i, ref] of refs.entries()) {
+    if (refs.indexOf(ref) !== i) refuse(`${what} names '${ref}' twice.`);
+    if (!known.includes(ref)) refuse(`${what} names '${ref}', which is not in resolvers of goal.yaml. There: ${known.join(", ") || "none"}.`);
+  }
+  if (refs.length > 0 && engine === "code-node") refuse(`${group} has the engine 'code-node'. Its command gets no answers of resolvers, so it must not have resolver_refs.`);
+  return refs;
+}
+
 /** What only some engines have. */
 function validateEngineFields(g: Record<string, unknown>, engine: GoalGroupEngine, outputPaths: string[], what: string): Pick<GoalGroupSpec, "code_node" | "poc"> {
   if (isArtifactOnlyEngine(engine) && outputPaths.length > 0) refuse(`engine '${engine}' never commits code and must not specify output_paths (${what}).`);
@@ -220,6 +233,7 @@ export function validateExecutionPlan(raw: unknown, spec: GoalSpec, specSha: str
     for (const outcome of covered) if (!outcomeIds.has(outcome)) refuse(`${what} names outcome '${outcome}', which goal.yaml does not have.`);
     const engineFields = validateEngineFields(g, engine, outputPaths, what);
     const lenses = validateLenses(g.specialist_lenses, what, opts.knownSpecialistLensIds);
+    const resolverRefs = validateResolverRefs(g.resolver_refs, what, engine, spec);
     if (deliveryMode === "mode_a_prs" && covered.length === 0 && !isArtifactOnlyEngine(engine)) refuse(`${what} has no outcome_ids. With delivery_mode mode_a_prs every group has a pull request of its own, so each needs an outcome that proves it.`);
     const dependsOn = list(g.depends_on, `depends_on of ${what}`).map((rawDep): GoalGroupDependency => {
       const dep = record(rawDep, `an entry of depends_on of ${what}`);
@@ -242,6 +256,7 @@ export function validateExecutionPlan(raw: unknown, spec: GoalSpec, specSha: str
       ...(maxLines !== undefined ? { max_lines: maxLines } : {}),
       ...engineFields,
       ...(lenses.length > 0 ? { specialist_lenses: lenses } : {}),
+      ...(resolverRefs.length > 0 ? { resolver_refs: resolverRefs } : {}),
     };
   });
   if (deliveryMode !== "local_handoff" && groups.every((g) => isArtifactOnlyEngine(g.engine))) {
@@ -610,7 +625,8 @@ function engineIdentity({ code_node: node, poc, specialist_lenses: lenses }: Goa
 /**
  * Digest of what a group is asked to do, of the artifacts it builds on and, with `effectiveOutcomes`, of what its outcomes
  * mean. `artifactDigests` says by `artifactEdgeKey` what is in those artifacts now: the group before can be the same while a
- * later commit changed its file. An artifact without a digest is hashed as before. `depHashes` has the hashes of the groups before it, so work them out in topological order. Waiting for an approval
+ * later commit changed its file. An artifact without a digest is hashed as before. `snapshotDigests` says by `resolver_refs`
+ * what the resolvers have answered, so a group is not finished any more when that has changed. `depHashes` has the hashes of the groups before it, so work them out in topological order. Waiting for an approval
  * or a mutex says when a group runs, not what it does.
  */
 export function computeGroupHash(
@@ -618,6 +634,7 @@ export function computeGroupHash(
   depHashes: Record<string, string>,
   effectiveOutcomes?: EffectiveOutcomes,
   artifactDigests: Record<string, string> = {},
+  snapshotDigests: Record<string, string> = {},
 ): string {
   const artifacts = (group.depends_on ?? [])
     .filter((d) => d.reason === "artifact")
@@ -649,6 +666,7 @@ export function computeGroupHash(
       max_lines: group.max_lines,
       artifacts: [...new Set(artifacts)].sort(),
       outcomes,
+      resolver_snapshots: group.resolver_refs?.length ? group.resolver_refs.toSorted().map((ref) => ({ ref, digest: Object.hasOwn(snapshotDigests, ref) ? snapshotDigests[ref] : undefined })) : undefined,
       ...engineIdentity(group),
     }),
   );
