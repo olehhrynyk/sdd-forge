@@ -39,7 +39,8 @@ import { assertOperatorFile, assertSafeOperatorRegistryFile } from "../src/sandb
 import { exportWorkspace, fingerprintKnownHosts, loadRemoteNode, reapRemoteContainers, type RemoteExport, type RemoteNodeTarget, sshArgv, takeOverArchive } from "../src/sandbox/remote-node.ts";
 import { FrameReader, parseRemoteRequest } from "../src/sandbox/remote-protocol.ts";
 import { readTar, type TarEntry, writeTar } from "../src/sandbox/tar.ts";
-import { captureManifest } from "../src/sandbox/workspace-stage.ts";
+import { captureManifest, stageContainerWorkspace } from "../src/sandbox/workspace-stage.ts";
+import { declaredEnv } from "../src/tools-runner.ts";
 import { type FakeEngine, installFakeEngine, OTHER_IMAGE_ID, PLAYWRIGHT_IMAGE_ID, WORKER_IMAGE_ID } from "./helpers/fake-engine.ts";
 import { type FakeSsh, installFakeSsh } from "./helpers/fake-ssh.ts";
 import { createTempStarterRepo } from "./helpers/fixture.ts";
@@ -1483,4 +1484,181 @@ describe("A goal on a remote node", () => {
     expect(said).not.toContain(SECRET);
     expect(engine.runs().every((call) => !("JIRA_LOGIN" in call.env))).toBe(true);
   }, SLOW);
+});
+
+// --- Astra High Slice 4.5 P0 closures -------------------------------------------------------------------------------------------------------------
+
+describe("Astra High Slice 4.5 P0 closures", () => {
+  test("P0 #1: uppercase .ENV and .env redirecting SDD_GLOBAL_STATE_DIR are rejected before reading unattended.yaml", () => {
+    write(".ENV", `SDD_GLOBAL_STATE_DIR=${path.join(sandbox, "fake-state")}\n`);
+    expect(() => resolveContainedPolicy({ rootDir: dir })).toThrow("SDD_GLOBAL_STATE_DIR");
+    fs.rmSync(path.join(dir, ".ENV"), { force: true });
+    write(".env", `SDD_GLOBAL_STATE_DIR=${path.join(sandbox, "fake-state")}\n`);
+    expect(() => resolveContainedPolicy({ rootDir: dir })).toThrow("SDD_GLOBAL_STATE_DIR");
+  });
+
+  test("P0 #2: aliased resolver credential values (e.g. FORCE_COLOR=${RESOLVER_CRED}) are blocked from entering containers", () => {
+    const resolverSecret = "res-secret-value-987654321";
+    process.env.JIRA_LOGIN = resolverSecret;
+    resolversFile({ jira: cliEntry({ auth_env: ["JIRA_LOGIN"], executable: program("jira", "console.log('ok')") }) });
+    expect(() =>
+      declaredEnv({ allowEnv: ["FORCE_COLOR"], sourceEnv: { JIRA_LOGIN: resolverSecret, FORCE_COLOR: resolverSecret } }, "test"),
+    ).toThrow("reserved resolver credential");
+    expect(() =>
+      prepareSandboxCredentials("claude", {
+        passEnv: ["FORCE_COLOR"],
+        sourceEnv: { JIRA_LOGIN: resolverSecret, FORCE_COLOR: `prefix-${resolverSecret}-suffix` },
+      }),
+    ).toThrow("reserved resolver credential");
+  });
+
+  test("P0 #3: refreshed resolver snapshot invalidates stale candidate before publication in both Mode B and Mode A", async () => {
+    const answerFile = path.join(sandbox, "resolver-answer.txt");
+    fs.writeFileSync(answerFile, "v1\n");
+    const prog = program("cfg", `const fs = require("node:fs"); console.log(fs.readFileSync(${JSON.stringify(answerFile)}, "utf8").trim());`);
+    resolversFile({ cfg: cliEntry({ executable: prog }) });
+
+    // Mode B: verify on v1, refresh snapshot to v2, approve old candidate, resume -> must rebuild instead of publishing stale candidate!
+    let buildCalls = 0;
+    const modeBDriver = {
+      id: "mock" as const,
+      async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
+        if (brief.role === "implementer") {
+          buildCalls++;
+          write("src/a.ts", `export const value = () => ${buildCalls === 1 ? 20 : 20};\n// build=${buildCalls}\n`, brief.cwd);
+        }
+        return { ok: true, summary: "LGTM\n- No blocking issues found.", durationMs: 1 };
+      },
+    };
+    scaffold("mode_b_pr", [groupOf("a", { resolver_refs: ["cfg"] })], { resolvers: [{ id: "cfg" }] });
+    await runGoal({ rootDir: dir, goalId: GOAL, driverId: "mock", governor: governor(), deliveryMode: "mode_b_pr", deliveryProvider: "github", deliveryRunCmd: provider });
+    await approvePlan();
+    const first = await runGoal({
+      rootDir: dir, goalId: GOAL, driverId: "mock", roleDriverInstances: { implementer: modeBDriver, code_reviewer: modeBDriver }, allowSameVendorReview: true,
+      governor: governor(), deliveryMode: "mode_b_pr", deliveryProvider: "github", deliveryRunCmd: provider,
+    });
+    expect(first.run.status).toBe("VERIFIED");
+    const firstCandidate = first.run.candidateSha!;
+    expect(buildCalls).toBe(1);
+
+    // Refresh snapshot to v2 and approve publication on the OLD candidate
+    fs.writeFileSync(answerFile, "v2\n");
+    await resolveForOperator({ rootDir: dir, goalId: GOAL });
+    approveGoalGate({ rootDir: dir, goalId: GOAL, gateId: OPEN_PR_GATE_ID, actor: "human", deliveryProvider: "github", deliveryRunCmd: provider });
+    const afterRefresh = await runGoal({
+      rootDir: dir, goalId: GOAL, driverId: "mock", roleDriverInstances: { implementer: modeBDriver, code_reviewer: modeBDriver }, allowSameVendorReview: true,
+      governor: governor(), deliveryMode: "mode_b_pr", deliveryProvider: "github", deliveryRunCmd: provider,
+    });
+    // Must have rebuilt on v2 (new candidateSha) and NOT published the stale v1 PR!
+    expect(buildCalls).toBe(2);
+    expect(afterRefresh.run.candidateSha).not.toBe(firstCandidate);
+    expect(afterRefresh.run.deliveryPhase).toBe("none");
+    expect(afterRefresh.run.status).toBe("VERIFIED");
+  }, SLOW);
+
+  test("P0 #3b: Mode A invalidates stale group before PR publication after resolver snapshot refresh", async () => {
+    const answerFile = path.join(sandbox, "resolver-answer-mode-a.txt");
+    fs.writeFileSync(answerFile, "v1\n");
+    const prog = program("cfg-a", `const fs = require("node:fs"); console.log(fs.readFileSync(${JSON.stringify(answerFile)}, "utf8").trim());`);
+    resolversFile({ "cfg-a": cliEntry({ executable: prog }) });
+
+    let modeABuilds = 0;
+    const modeADriver = {
+      id: "mock" as const,
+      async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
+        if (brief.role === "implementer") {
+          modeABuilds++;
+          write("src/a.ts", `export const value = () => 20;\n// modeA=${modeABuilds}\n`, brief.cwd);
+        }
+        return { ok: true, summary: "LGTM\n- No blocking issues found.", durationMs: 1 };
+      },
+    };
+    scaffold("mode_a_prs", [groupOf("a", { resolver_refs: ["cfg-a"] })], { resolvers: [{ id: "cfg-a" }] });
+    await runGoal({ rootDir: dir, goalId: GOAL, driverId: "mock", governor: governor(), deliveryMode: "mode_a_prs", deliveryProvider: "github", deliveryRunCmd: provider });
+    await approvePlan();
+    const firstA = await runGoal({
+      rootDir: dir, goalId: GOAL, driverId: "mock", roleDriverInstances: { implementer: modeADriver, code_reviewer: modeADriver }, allowSameVendorReview: true,
+      governor: governor(), deliveryMode: "mode_a_prs", deliveryProvider: "github", deliveryRunCmd: provider,
+    });
+    const oldGroupA = firstA.groups!.find((g) => g.groupId === "a")!;
+    expect(oldGroupA.deliveryPhase).toBe("verified_ready");
+    expect(modeABuilds).toBe(1);
+
+    // Refresh resolver to v2 and approve old group PR -> resume MUST rebuild before publishing!
+    fs.writeFileSync(answerFile, "v2\n");
+    await resolveForOperator({ rootDir: dir, goalId: GOAL });
+    approveGoalGate({ rootDir: dir, goalId: GOAL, gateId: OPEN_PR_GATE_ID, groupId: "a", actor: "human", deliveryProvider: "github", deliveryRunCmd: provider });
+    const afterA = await runGoal({
+      rootDir: dir, goalId: GOAL, driverId: "mock", roleDriverInstances: { implementer: modeADriver, code_reviewer: modeADriver }, allowSameVendorReview: true,
+      governor: governor(), deliveryMode: "mode_a_prs", deliveryProvider: "github", deliveryRunCmd: provider,
+    });
+    const newGroupA = afterA.groups!.find((g) => g.groupId === "a")!;
+    expect(modeABuilds).toBe(2);
+    expect(newGroupA.groupHash).not.toBe(oldGroupA.groupHash);
+    expect(newGroupA.prId).toBeNull();
+    expect(newGroupA.deliveryPhase).toBe("verified_ready");
+  }, SLOW);
+
+  test("P0 #4: remote staging fails closed on corrupt source git index instead of copying .git/info/exclude secrets", () => {
+    const excludePath = path.join(dir, ".git", "info", "exclude");
+    fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+    fs.appendFileSync(excludePath, "\nprivate-local.txt\n");
+    write("private-local.txt", "do-not-export\n");
+    // Corrupt .git/index so git ls-files fails
+    const indexPath = path.join(dir, ".git", "index");
+    const backup = fs.readFileSync(indexPath);
+    fs.writeFileSync(indexPath, "CORRUPT_INDEX_BYTES");
+    try {
+      expect(() => stageContainerWorkspace({ workDir: dir, requireCompleteGit: true })).toThrow("Git cannot say which files");
+    } finally {
+      fs.writeFileSync(indexPath, backup);
+    }
+  });
+
+  test("P0 #5: sdd factory batch --remote-node missing fails closed instead of silently running locally", async () => {
+    const proc = Bun.spawn([process.execPath, "--no-env-file", path.join(REPO_ROOT, "src/cli.ts"), "factory", "batch", "--remote-node", "missing", "--root", dir], {
+      cwd: dir,
+      env: { ...process.env, SDD_FACTORY_ROLE: "", SDD_GLOBAL_STATE_DIR: state },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(code).not.toBe(0);
+    expect(`${out}\n${err}`).toMatch(/missing|remotes\.yaml|No initiatives/i);
+  });
+
+  test("P0 #6: sdd factory doctor stops immediately on remote policy failure without probing local host drivers", () => {
+    let localProbes = 0;
+    const proj = loadProject(dir);
+    proj.config.factory = { ...(proj.config.factory ?? {}), driver: "claude-cli" };
+    const report = runFactoryDoctor(dir, proj, {
+      containment: { remoteNode: "missing" },
+      probeRunner: () => {
+        localProbes++;
+        return { ok: true, exitCode: 0, stdout: "claude 2.0.0", stderr: "" };
+      },
+    });
+    expect(report.ok).toBe(false);
+    expect(localProbes).toBe(0);
+    expect(report.drivers).toEqual([]);
+    expect(report.failures[0]).toContain("[sandbox:settings]");
+  });
+
+  test("P0 #7: long (1,001-char) resolver credential is scrubbed BEFORE truncation in CLI, MCP, and HTTP errors", async () => {
+    const longSecret = `LONGSECRET_${"x".repeat(984)}_END99`; // 1,001 chars
+    expect(longSecret.length).toBe(1001);
+    const cliFail = program("cli-fail", "process.stderr.write(process.env.LONG_CRED); process.exit(1);");
+    resolversFile({ "cli-fail": cliEntry({ auth_env: ["LONG_CRED"], executable: cliFail }) });
+    const entry = readResolverRegistry(dir).get("cli-fail")!;
+    let errMsg = "";
+    try {
+      await askResolver({ id: "cli-fail" }, entry, { rootDir: dir, env: { LONG_CRED: longSecret } });
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(errMsg).toContain("[REDACTED:credential]");
+    expect(errMsg).not.toContain("LONGSECRET_");
+    expect(errMsg).not.toContain("xxxxxxxx");
+    expect(errMsg).not.toContain("_END99");
+  });
 });

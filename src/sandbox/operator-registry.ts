@@ -60,12 +60,21 @@ function assertOwned(file: string, stat: fs.Stats, what: string, opts: { rootMay
 }
 
 /** Bun reads `.env` files of the folder it is started in before any code runs. One of them must not say where the operator's files are. */
-function assertNotRedirected(rootDir: string | null | undefined, what: string): void {
+export function assertNotRedirected(rootDir: string | null | undefined, what: string): void {
   const chosen = process.env.SDD_GLOBAL_STATE_DIR?.trim();
   if (!chosen) return;
-  for (const dir of new Set([process.cwd(), ...(rootDir ? [path.resolve(rootDir)] : [])])) {
-    // Of every mode: which one Bun has read depends on NODE_ENV, and a bundler writes that into the code when it is built
-    const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => /^\.env(?:\.|$)/.test(name) && !/\.(?:example|sample|template|schema)$/.test(name)) : [];
+  const dirs = new Set<string>();
+  const addWithAncestors = (start: string) => {
+    const abs = path.resolve(start);
+    dirs.add(abs);
+    const repo = enclosingRepository(abs);
+    if (repo) dirs.add(path.resolve(repo));
+  };
+  addWithAncestors(process.cwd());
+  if (rootDir) addWithAncestors(rootDir);
+  for (const dir of dirs) {
+    // Case-insensitive match catches `.ENV` on case-insensitive macOS/Windows filesystems as well as `.env.*`
+    const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => /^\.env(?:\.|$)/i.test(name) && !/\.(?:example|sample|template|schema)$/i.test(name)) : [];
     for (const name of names) {
       let text: string;
       try {
@@ -73,7 +82,7 @@ function assertNotRedirected(rootDir: string | null | undefined, what: string): 
       } catch {
         continue;
       }
-      if (/^\s*(?:export\s+)?SDD_GLOBAL_STATE_DIR\s*[=:]/m.test(text)) refuse(`${what}: '${path.join(dir, name)}' sets SDD_GLOBAL_STATE_DIR. A file of a project must not say where the settings of this computer are. Take it out, or set it in your shell.`);
+      if (/^\s*(?:export\s+)?SDD_GLOBAL_STATE_DIR\s*[=:]/im.test(text)) refuse(`${what}: '${path.join(dir, name)}' sets SDD_GLOBAL_STATE_DIR. A file of a project must not say where the settings of this computer are. Take it out, or set it in your shell.`);
     }
   }
 }

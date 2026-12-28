@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { assertSafeGlobalStateFile, readSafeGlobalStateFile } from "../factory/concurrency.ts";
 import { RunError } from "../factory/problems.ts";
+import { assertNotRedirected } from "../sandbox/operator-registry.ts";
 import { HOST_SANDBOX_KEYS, type HostSandboxPolicy, sandboxSettingProblem } from "../sandbox/settings.ts";
 import type { SddConfig } from "../types.ts";
 import { readSettledEffectState } from "./readonly-store.ts";
@@ -61,7 +62,8 @@ function capsFrom(source: string, runs: { name: string; value: unknown }, usd: {
 }
 
 /** All of `unattended.yaml`. A file that cannot be read exactly is an error: guessing what it meant could lift a limit. */
-function readHostSettings(): { caps: Caps; sandbox: HostSandboxPolicy } {
+function readHostSettings(rootDir?: string | null): { caps: Caps; sandbox: HostSandboxPolicy } {
+  assertNotRedirected(rootDir, "limits and sandbox policy of this computer");
   const raw = readSafeGlobalStateFile(UNATTENDED_CONFIG_FILE, "limits of unattended goals");
   if (raw === null) return { caps: {}, sandbox: {} };
   const where = `${UNATTENDED_CONFIG_FILE} in the global state folder`;
@@ -94,7 +96,7 @@ function readHostSettings(): { caps: Caps; sandbox: HostSandboxPolicy } {
 }
 
 /** What this computer requires of containers. It holds for every goal, fix and Factory run on it, watched or not. */
-export const readHostSandboxPolicy = (): HostSandboxPolicy => readHostSettings().sandbox;
+export const readHostSandboxPolicy = (rootDir?: string | null): HostSandboxPolicy => readHostSettings(rootDir).sandbox;
 
 /**
  * The limits of a run that nobody watches, or null for one that somebody does. The lowest of all that was set counts, so a

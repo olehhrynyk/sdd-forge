@@ -228,7 +228,7 @@ async function askProgram(request: GoalResolverRequest, entry: ProgramResolver, 
       });
       const { structuredContent } = (result.raw ?? {}) as { structuredContent?: unknown };
       const text = result.text || (structuredContent === undefined ? "" : JSON.stringify(structuredContent, null, 2));
-      if (result.isError) throw new Error(`the tool '${request.tool}' failed: ${text.slice(0, 1_000)}`);
+      if (result.isError) throw new Error(`the tool '${request.tool}' failed: ${scrubSecretValues(sanitizeArtifactText(text), Object.values(credentials)).slice(0, 1_000)}`);
       return text;
     }
     // On stdin, and never in the arguments: those everybody on this computer can see, and a program may take one for an option
@@ -236,7 +236,10 @@ async function askProgram(request: GoalResolverRequest, entry: ProgramResolver, 
     const run = await runBoundedProcess([entry.executable, ...entry.args], { cwd, env, stdin, timeoutMs, maxBytes });
     if (run.ended === "overflow") throw new Error(`it wrote more than the ${maxBytes} bytes that are allowed, so it was ended`);
     if (run.ended === "timeout") throw new Error(`it did not end within ${timeoutMs} ms, so it was ended`);
-    if (run.exitCode !== 0) throw new Error(`it ended with exit code ${run.exitCode}: ${(run.stderr.length > 0 ? run.stderr : run.stdout).toString("utf8").slice(-1_000)}`);
+    if (run.exitCode !== 0) {
+      const fullDiag = scrubSecretValues(sanitizeArtifactText((run.stderr.length > 0 ? run.stderr : run.stdout).toString("utf8")), Object.values(credentials));
+      throw new Error(`it ended with exit code ${run.exitCode}: ${fullDiag.slice(-1_000)}`);
+    }
     return textOf(run.stdout);
   });
 }
@@ -286,7 +289,10 @@ async function askServer(request: GoalResolverRequest, entry: HttpResolver, cred
       url = next;
       continue;
     }
-    if (answer.status < 200 || answer.status > 299) throw new Error(`the server answered ${answer.status}: ${answer.body.toString("utf8").slice(0, 500)}`);
+    if (answer.status < 200 || answer.status > 299) {
+      const scrubbedBody = scrubSecretValues(sanitizeArtifactText(answer.body.toString("utf8")), Object.values(credentials));
+      throw new Error(`the server answered ${answer.status}: ${scrubbedBody.slice(0, 500)}`);
+    }
     const encoding = answer.headers["content-encoding"];
     if (encoding && encoding.toLowerCase() !== "identity") throw new Error(`the answer is compressed (${encoding.slice(0, 40)}), although that was not asked for`);
     if (method === "HEAD") {

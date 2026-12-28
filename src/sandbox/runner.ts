@@ -5,7 +5,7 @@ import path from "node:path";
 import { RunError } from "../factory/problems.ts";
 import { getProcessStartTime, isProcessAliveWithIdentity } from "../process-identity.ts";
 import { runCommand } from "../run-command.ts";
-import { assertEnvLine, prepareSandboxCredentials, type SandboxProviderKind, validateContainedEnv, validateHostEnvAllowlist } from "./credentials.ts";
+import { assertEnvLine, prepareSandboxCredentials, refuseResolverEnvValues, type SandboxProviderKind, validateContainedEnv, validateHostEnvAllowlist } from "./credentials.ts";
 import { PROXY_USER, startEgressProxy, type RunningEgressProxy } from "./egress-proxy.ts";
 import { DEFAULT_LLM_ALLOW_DOMAINS, type SandboxNetworkPolicy } from "./net-policy.ts";
 
@@ -485,6 +485,7 @@ export async function prepareContainerSandboxInvocation(opts: ContainerSandboxOp
     undo.push(creds.cleanup);
     let proxy: RunningEgressProxy | undefined;
     const env: Record<string, string> = { HOME: "/tmp", TMPDIR: "/tmp", ...creds.env, ...opts.extraEnv };
+    refuseResolverEnvValues(env, "container environment");
 
     if (networkMode === "egress-proxy") {
       const policy: SandboxNetworkPolicy = {

@@ -260,7 +260,8 @@ async function runMcpSessionBounded(spec: McpServerSpec, method: "tools/list" | 
   if (answer?.error) return fail(`MCP ${method} error (${answer.error.code}): ${answer.error.message}`);
   if (answer) return answer;
   if (run.ended === "timeout") return fail(`MCP server '${spec.command}' did not answer ${method} within ${timeoutMs} ms, so it was ended.`);
-  const said = (run.stderr.toString("utf8") || run.stdout.toString("utf8")).slice(-MAX_ERROR_TAIL);
+  const fullDiag = scrubSecretValues(run.stderr.toString("utf8") || run.stdout.toString("utf8"), secrets);
+  const said = fullDiag.slice(-MAX_ERROR_TAIL);
   return fail(`MCP server '${spec.command}' returned no JSON-RPC response for ${method} (exit=${run.exitCode}): ${said}`);
 }
 

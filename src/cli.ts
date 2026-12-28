@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --no-env-file
 import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -1782,6 +1782,9 @@ async function main() {
 
     if (subcommand === "batch") {
       const project = loadProject(rootDir);
+      const batchContainment = readContainmentFlags(flags);
+      // Validate containment / remote-node policy upfront so bad flags never silently fall back or exit 0
+      resolveContainedPolicy({ rootDir, project: project.config.factory?.sandbox, cli: batchContainment });
       const rawInits = typeof flags.initiatives === "string" ? flags.initiatives.split(",").map(normalizeInitiativeId).filter(Boolean) : [];
       const initTargets =
         rawInits.length > 0
@@ -1816,6 +1819,7 @@ async function main() {
         vcsProvider: vcsProviderFlag,
         autonomous: Boolean(flags.autonomous),
         reviewEveryPhase: Boolean(flags["review-phases"]),
+        containment: batchContainment,
         maxConcurrentInitiatives: maxConcurrent,
         maxGlobalLlmWorkers: maxWorkers,
         dryRun: Boolean(flags["dry-run"]),

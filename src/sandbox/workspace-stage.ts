@@ -8,6 +8,7 @@ import { foldProtectedPath } from "../factory/scope-guard.ts";
 import { isProcessAliveWithIdentity } from "../process-identity.ts";
 import { runCommand } from "../run-command.ts";
 import { SAFE_GIT_CONFIG_FLAGS } from "./host-guard.ts";
+import { enclosingRepository } from "./operator-registry.ts";
 
 /**
  * A copy of a folder for a container to work in, and the careful way back. A checkout itself is never mounted: its `.git` leads
@@ -322,7 +323,7 @@ export interface StagedWorkspace {
 }
 
 /** `readOnly`: for a reviewer, whose copy also knows the files as they are now as a git tree. */
-export function stageContainerWorkspace(opts: { workDir: string; readOnly?: boolean; baseSha?: string }): StagedWorkspace {
+export function stageContainerWorkspace(opts: { workDir: string; readOnly?: boolean; baseSha?: string; requireCompleteGit?: boolean }): StagedWorkspace {
   const hostDir = fs.realpathSync(path.resolve(opts.workDir));
   const root = path.join(fs.realpathSync(resolveWorktreesDir()), `${STAGE_PREFIX}${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
   if (root.startsWith(`${hostDir}${path.sep}`)) throw new RunError("settings", `The folder for worktrees is inside of ${hostDir}, so a copy of it would contain itself. Set SDD_GLOBAL_STATE_DIR to another place.`);
@@ -335,8 +336,11 @@ export function stageContainerWorkspace(opts: { workDir: string; readOnly?: bool
   try {
     for (const dir of [root, outDir]) fs.mkdirSync(dir, { mode: 0o700 });
     fs.mkdirSync(work, { mode: 0o755 });
-    const { ignored, tracked } = inspectRepoVisibility(hostDir);
-    const isExcluded = (rel: string) => isExcludedPath(rel, ignored, tracked);
+    const { isComplete, ignored, tracked } = inspectRepoVisibility(hostDir);
+    if (opts.requireCompleteGit && !isComplete && enclosingRepository(hostDir)) {
+      throw new RunError("environment", `Git cannot say which files of ${hostDir} it tracks and ignores, so nobody knows which of them may be sent to another computer. Nothing was sent.`);
+    }
+    const isExcluded = (rel: string) => (opts.requireCompleteGit && isLocalSecretPath(rel)) || isExcludedPath(rel, ignored, tracked);
     const manifest = copyTree(hostDir, work, isExcluded);
     const baseSha = initOwnGit(hostDir, work, root, opts.baseSha ?? "HEAD", opts.readOnly === true);
     return {

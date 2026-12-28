@@ -2450,6 +2450,39 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       const artifact = currentArtifactOf(store, g, store.getGroup(run.runId, run.planRevision, g.id), s.contained);
       return artifact.ok ? [] : [`'${g.id}' (${artifact.reason.replace(/\.$/, "")})`];
     });
+  /** Groups whose persisted hash no longer matches the current resolver snapshots (or upstream hashes depending on them). */
+  const staleResolverGroups = (): string[] => {
+    if (planGroups.length === 0 || Object.keys(snapshotDigests).length === 0) return [];
+    const edges = planGroups.flatMap((g) => (g.depends_on ?? []).filter((d) => d.reason === "artifact").map(({ from, ref }) => ({ from, ref, to: g.id })));
+    const depHashes: Record<string, string> = {};
+    const stale: string[] = [];
+    for (const group of planGroups) {
+      const row = store.getGroup(run.runId, run.planRevision, group.id);
+      if (!row || row.status !== "completed" || !row.baseSha) {
+        stale.push(group.id);
+        depHashes[group.id] = row?.groupHash ?? "";
+        continue;
+      }
+      const builtOn: Record<string, string> = {};
+      for (const { from, ref } of edges.filter((e) => e.to === group.id)) {
+        const producer = planGroups.find((g) => g.id === from);
+        if (producer && isArtifactOnlyEngine(producer.engine)) {
+          const art = savedArtifactOf(store, store.getGroup(run.runId, run.planRevision, from));
+          if (!art.ok) {
+            stale.push(group.id);
+            break;
+          }
+          builtOn[artifactEdgeKey(from, ref)] = art.meta.sha256;
+        } else {
+          builtOn[artifactEdgeKey(from, ref)] = computeArtifactDigestAtCommit(wt.workDir, row.baseSha, ref, producer?.output_paths);
+        }
+      }
+      const expectedHash = computeGroupHash(group, depHashes, effectiveOutcomes, builtOn, snapshotDigests);
+      depHashes[group.id] = expectedHash;
+      if (expectedHash !== row.groupHash) stale.push(group.id);
+    }
+    return [...new Set(stale)];
+  };
   /** Saves for which files the test of the combination is owed, and on which of them it has passed. The scope is what the plan allows now. */
   const saveCombination = (treeSha: string, passedTreeSha: string | null): GoalPendingCombination => {
     const { groupIds, migratedNeedsCheck } = pendingCombinationOf(run)!;
@@ -3131,15 +3164,24 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     }
     if (loadedPlan && repair && !isAboutCombination(repair)) {
       // Its result is the candidate
-    } else if (hasFinishedCandidate(run) && (!loadedPlan || (liveBranch.headSha === run.candidateSha && lostArtifacts().length === 0))) {
+    } else if (hasFinishedCandidate(run) && (!loadedPlan || (liveBranch.headSha === run.candidateSha && lostArtifacts().length === 0 && staleResolverGroups().length === 0))) {
       if (liveBranch.headSha !== run.candidateSha) {
         run = store.upsertRun({ ...run, candidateSha: liveBranch.headSha, candidateTreeSha: liveBranch.treeSha, verifiedBaseSha: null });
       }
     } else {
       if (hasFinishedCandidate(run)) {
-        // Somebody changed the branch, and what they changed can be an artifact that another group was built on; or an artifact without a commit is lost
-        const why = liveBranch.headSha !== run.candidateSha ? `'${wt.branchName}' moved from ${run.candidateSha!.slice(0, 8)} to ${liveBranch.headSha.slice(0, 8)}.` : `The artifact of ${lostArtifacts().join(", ")} is not what the goal was built on.`;
+        // Somebody changed the branch, an artifact is lost, or a resolver snapshot was refreshed since the candidate was built
+        const stale = staleResolverGroups();
+        const why = liveBranch.headSha !== run.candidateSha
+          ? `'${wt.branchName}' moved from ${run.candidateSha!.slice(0, 8)} to ${liveBranch.headSha.slice(0, 8)}.`
+          : stale.length > 0
+            ? `The resolver snapshot for ${stale.map((id) => `'${id}'`).join(", ")} changed.`
+            : `The artifact of ${lostArtifacts().join(", ")} is not what the goal was built on.`;
         opts.onEvent?.(`[GOAL] ${why} Looking at the groups again.`);
+        for (const id of stale) {
+          const row = store.getGroup(run.runId, run.planRevision, id);
+          if (row && row.status === "completed") store.upsertGroup({ ...row, status: "failed" });
+        }
         run = store.upsertRun({ ...run, candidateSha: null, candidateTreeSha: null, verifiedBaseSha: null });
       }
       const halted = loadedPlan ? await runGroups(loadedPlan.plan.groups).catch(stopRefused) : await runWithoutPlan();

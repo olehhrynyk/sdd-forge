@@ -4,7 +4,7 @@ import { canResumeTests, listTestFiles, runBunTestsWithCheckpoint, selectAffecte
 import { redactSecrets } from "./redact.ts";
 import { type CapturedRun, emptySummaryText, judgeRun, runCaptured, startToolRun, type ToolRunCounts } from "./run-evidence.ts";
 import { type ContainedExecutionContext, type ContainedService, type ContainerImage, runContainedCommand } from "./sandbox/contained.ts";
-import { validateContainedEnv, validateHostEnvAllowlist } from "./sandbox/credentials.ts";
+import { refuseResolverEnvValues, validateContainedEnv, validateHostEnvAllowlist } from "./sandbox/credentials.ts";
 import { ContainerNotRemovedError, SandboxUnavailableError } from "./sandbox/runner.ts";
 import { readRegularFileBounded, stageContainerWorkspace } from "./sandbox/workspace-stage.ts";
 
@@ -367,7 +367,7 @@ async function runOnCopy(
 ): Promise<CapturedRun> {
   const { scratchTop, takesOver, ...command } = o;
   if (scratchTop) return runContainedCommand(contained, { ...command, argv, mountDir: scratchTop, cwd: projectDir });
-  const stage = stageContainerWorkspace({ workDir: projectDir });
+  const stage = stageContainerWorkspace({ workDir: projectDir, requireCompleteGit: Boolean(contained.remote) });
   try {
     const run = await runContainedCommand(contained, { ...command, argv, mountDir: stage.workDir });
     if (takesOver && run.exitCode === 0 && !run.timedOut) stage.syncBack();
@@ -444,7 +444,9 @@ export function declaredEnv(
   validateHostEnvAllowlist(names, opts.hostAllowEnv, where);
   validateContainedEnv([], opts.envValues ?? {}, where);
   const source = opts.sourceEnv ?? process.env;
-  return { ...Object.fromEntries(names.flatMap((name) => (source[name] === undefined ? [] : [[name, source[name]]]))), ...opts.envValues };
+  const resolved = { ...Object.fromEntries(names.flatMap((name) => (source[name] === undefined ? [] : [[name, source[name]]]))), ...opts.envValues };
+  refuseResolverEnvValues(resolved, where, source);
+  return resolved;
 }
 
 /**

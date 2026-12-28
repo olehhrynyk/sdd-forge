@@ -85,7 +85,7 @@ export interface ContainedPolicy {
  */
 export function resolveContainedPolicy(sources: ContainmentSources): ContainedPolicy {
   const { project = {}, goal, goalRemoteNode, cli = {} } = sources;
-  const host = sources.host ?? readHostSandboxPolicy();
+  const host = sources.host ?? readHostSandboxPolicy(sources.rootDir);
   const wrong = (message: string): never => {
     throw new RunError("settings", message);
   };

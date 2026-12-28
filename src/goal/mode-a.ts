@@ -655,6 +655,25 @@ class ModeA {
     g = this.group(id)!;
     if (g.deliveryProblemCode !== OUTCOME_REPAIR && this.needsRefresh(g) && !this.refresh(g)) return;
     g = this.group(id)!;
+    // Before publishing a PR, verify the group's persisted hash still matches current resolver snapshots & upstream inputs!
+    if (!g.prId && (g.deliveryPhase === "verified_ready" || g.deliveryPhase === "verifying") && g.baseSha) {
+      const currentHash = this.hashAt(this.spec(id), g.baseSha);
+      if (currentHash !== null && currentHash !== g.groupHash) {
+        this.event(`Group '${id}' was built on an older resolver snapshot or input; rebuilding before delivery.`);
+        this.store.upsertGroup({ ...buildFields(g), status: "failed" });
+        this.store.updateGroupDelivery(g.runId, g.planRevision, g.groupId, {
+          deliveryPhase: "none",
+          deliveryBranchName: null,
+          deliveryWorktreeDir: null,
+          candidateSha: null,
+          candidateTreeSha: null,
+          verifiedBaseSha: null,
+          deliveryProblemCode: null,
+          deliveryProblemDetail: null,
+        });
+        return;
+      }
+    }
     if ((g.deliveryPhase === "verified_ready" || g.deliveryPhase === "retarget_pending") && !this.isProvenHere(g)) {
       this.event(`Group '${id}' was verified somewhere else than the goal runs now, so it is verified again.`);
       g = this.update(g, { deliveryPhase: "verifying" });

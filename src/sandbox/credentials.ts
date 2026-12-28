@@ -49,6 +49,35 @@ export function refuseResolverEnv(names: Iterable<string>, where: string): void 
   if (taken !== undefined) throw new RunError("settings", `${where}: '${taken}' holds the credentials of a resolver of this computer (auth_env in resolvers.yaml), so no container gets it.`);
 }
 
+/**
+ * Also rejects any container environment VALUE that equals or contains a reserved resolver credential's host value
+ * (e.g. if project `.env` expanded `FORCE_COLOR=${RESOLVER_TOKEN}` or aliased a credential into another variable name).
+ */
+export function refuseResolverEnvValues(
+  env: Readonly<Record<string, string>>,
+  where: string,
+  sourceEnv: Record<string, string | undefined> = process.env,
+): void {
+  const entries = Object.entries(env);
+  if (entries.length === 0) return;
+  const reserved = reservedResolverEnv();
+  if (reserved.size === 0) return;
+  const secretValues: string[] = [];
+  for (const secretName of reserved) {
+    const val = sourceEnv[secretName];
+    if (typeof val === "string" && val.length > 0) secretValues.push(val);
+  }
+  if (secretValues.length === 0) return;
+  for (const [key, val] of entries) {
+    if (!val) continue;
+    for (const secret of secretValues) {
+      if (val === secret || (secret.length >= 6 && val.includes(secret))) {
+        throw new RunError("settings", `${where}: the value of '${key}' contains a reserved resolver credential (auth_env in resolvers.yaml), so no container gets it.`);
+      }
+    }
+  }
+}
+
 /** Why a variable must not be given to a command of the project. Null: it may have it. */
 export function forbiddenEnvReason(name: string, inContainer = false): "name" | "secret" | "execution" | null {
   if (!ENV_NAME_RE.test(name)) return "name";
@@ -154,6 +183,7 @@ export function prepareSandboxCredentials(
       env[key] = val;
     }
   }
+  refuseResolverEnvValues(env, "container credentials", sourceEnv);
 
   // Optional single-file auth copy for Codex (never mounts full ~/.codex directory or Keychain)
   if (provider === "codex" && opts?.allowFileAuth && !env.OPENAI_API_KEY) {

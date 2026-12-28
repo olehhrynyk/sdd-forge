@@ -318,7 +318,7 @@ async function runInContainer(
   options: AgentProcess,
   { provider, isReadOnly, baseSha, answerFile }: { provider: SandboxProviderKind; isReadOnly: boolean; baseSha?: string; answerFile?: string },
 ): Promise<AgentRun> {
-  const stage = stageContainerWorkspace({ workDir: options.cwd, readOnly: isReadOnly, baseSha });
+  const stage = stageContainerWorkspace({ workDir: options.cwd, readOnly: isReadOnly, baseSha, requireCompleteGit: Boolean(contained.remote) });
   try {
     const inside = pathMapper([{ hostPath: options.cwd, containerPath: "/work" }]);
     const own = Object.fromEntries(Object.entries(options.env ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined && [AGENT_ROLE_ENV, INITIATIVE_ENV, "SDD_TASK_PATHS"].includes(entry[0])));

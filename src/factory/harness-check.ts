@@ -511,6 +511,17 @@ export function runFactoryDoctor(
       policy = resolveContainedPolicy({ rootDir, project: factoryCfg?.sandbox, cli: opts?.containment });
     } catch (err) {
       failures.push(`[sandbox:settings] ${err instanceof Error ? err.message : String(err)}`);
+      // Fail closed immediately: never execute local host driver or MCP probes after containment/remote policy resolution fails!
+      return {
+        ok: false,
+        strictOk: false,
+        durationMs: Math.round(performance.now() - start),
+        drivers: [],
+        mcpServers: [],
+        warnings,
+        failures,
+        notices,
+      };
     }
   }
   const isContained = policy?.tier === "contained";

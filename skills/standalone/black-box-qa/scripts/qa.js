@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: a33f5a2bf32137997bc304ce03a11b65e47dd39487ff373b2fa781381980a5ce
-// body-sha256: 48ed65885656f4e2ccf6f3be017c03733966fdb3013e3a01e2c217c400e21458
+// source-sha256: 4ecfde2a32e54add4ddb040f0b58026ee3a681be6646f04cbb5266aff722d611
+// body-sha256: a046874eb7b1aaba489212346934054a94789a7991817c3ecf57632e1267af95
 // bun-version: 1.3.14
 // @bun
 
@@ -477,8 +477,19 @@ function assertNotRedirected(rootDir, what) {
   const chosen = process.env.SDD_GLOBAL_STATE_DIR?.trim();
   if (!chosen)
     return;
-  for (const dir of new Set([process.cwd(), ...rootDir ? [path3.resolve(rootDir)] : []])) {
-    const names = fs5.existsSync(dir) ? fs5.readdirSync(dir).filter((name) => /^\.env(?:\.|$)/.test(name) && !/\.(?:example|sample|template|schema)$/.test(name)) : [];
+  const dirs = new Set;
+  const addWithAncestors = (start) => {
+    const abs = path3.resolve(start);
+    dirs.add(abs);
+    const repo = enclosingRepository(abs);
+    if (repo)
+      dirs.add(path3.resolve(repo));
+  };
+  addWithAncestors(process.cwd());
+  if (rootDir)
+    addWithAncestors(rootDir);
+  for (const dir of dirs) {
+    const names = fs5.existsSync(dir) ? fs5.readdirSync(dir).filter((name) => /^\.env(?:\.|$)/i.test(name) && !/\.(?:example|sample|template|schema)$/i.test(name)) : [];
     for (const name of names) {
       let text;
       try {
@@ -486,7 +497,7 @@ function assertNotRedirected(rootDir, what) {
       } catch {
         continue;
       }
-      if (/^\s*(?:export\s+)?SDD_GLOBAL_STATE_DIR\s*[=:]/m.test(text))
+      if (/^\s*(?:export\s+)?SDD_GLOBAL_STATE_DIR\s*[=:]/im.test(text))
         refuse(`${what}: '${path3.join(dir, name)}' sets SDD_GLOBAL_STATE_DIR. A file of a project must not say where the settings of this computer are. Take it out, or set it in your shell.`);
     }
   }
@@ -793,6 +804,31 @@ function refuseResolverEnv(names, where) {
   if (taken !== undefined)
     throw new RunError("settings", `${where}: '${taken}' holds the credentials of a resolver of this computer (auth_env in resolvers.yaml), so no container gets it.`);
 }
+function refuseResolverEnvValues(env, where, sourceEnv = process.env) {
+  const entries = Object.entries(env);
+  if (entries.length === 0)
+    return;
+  const reserved = reservedResolverEnv();
+  if (reserved.size === 0)
+    return;
+  const secretValues = [];
+  for (const secretName of reserved) {
+    const val = sourceEnv[secretName];
+    if (typeof val === "string" && val.length > 0)
+      secretValues.push(val);
+  }
+  if (secretValues.length === 0)
+    return;
+  for (const [key, val] of entries) {
+    if (!val)
+      continue;
+    for (const secret of secretValues) {
+      if (val === secret || secret.length >= 6 && val.includes(secret)) {
+        throw new RunError("settings", `${where}: the value of '${key}' contains a reserved resolver credential (auth_env in resolvers.yaml), so no container gets it.`);
+      }
+    }
+  }
+}
 function forbiddenEnvReason(name, inContainer = false) {
   if (!ENV_NAME_RE.test(name))
     return "name";
@@ -854,6 +890,7 @@ function prepareSandboxCredentials(provider, opts) {
       env[key] = val;
     }
   }
+  refuseResolverEnvValues(env, "container credentials", sourceEnv);
   if (provider === "codex" && opts?.allowFileAuth && !env.OPENAI_API_KEY) {
     const hostAuth = path5.join(sourceEnv.CODEX_HOME || path5.join(os3.homedir(), ".codex"), "auth.json");
     if (fs7.existsSync(hostAuth)) {
@@ -1637,6 +1674,7 @@ async function prepareContainerSandboxInvocation(opts) {
     undo.push(creds.cleanup);
     let proxy;
     const env = { HOME: "/tmp", TMPDIR: "/tmp", ...creds.env, ...opts.extraEnv };
+    refuseResolverEnvValues(env, "container environment");
     if (networkMode === "egress-proxy") {
       const policy = {
         allowDomains: opts.allowDomains && opts.allowDomains.length > 0 ? opts.allowDomains : provider === "playwright" ? [] : [...DEFAULT_LLM_ALLOW_DOMAINS],
