@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { mcpServerCommand } from "./framework.ts";
+import { isContainedRun } from "./sandbox/host-guard.ts";
 import { runCommand } from "./run-command.ts";
 import { RUNTIME_VALUE, textsInCode } from "./strings-in-code.ts";
 import type { ContextGraphConfig, ContextGraphProviderId } from "./types.ts";
@@ -477,6 +478,8 @@ export function refreshContextGraph(
   fallbackUsed: boolean;
   summary?: BuiltinContextGraph["summary"];
   detail: string;
+  /** In a contained run no other program looks at the project on this computer, whoever named it. */
+  skippedWhenContained?: boolean;
 } {
   if (!config || config.provider === "none") {
     return { ran: false, configured: "none", effective: "none", fallbackUsed: false, detail: "Context graph disabled." };
@@ -500,6 +503,11 @@ export function refreshContextGraph(
         ? `Built fallback Data Product graph (${graph.summary.files} files, ${graph.summary.tables} tables, ${graph.summary.edges} edges) — ${resolved.fallbackReason}`
         : `Built Data Product graph (${graph.summary.files} files, ${graph.summary.tables} tables, ${graph.summary.edges} edges).`,
     };
+  }
+
+  if (isContainedRun()) {
+    const detail = `The context graph was not refreshed: '${resolved.effective}' is a program that would run on this computer, and this run is contained. Refresh it yourself, or set context_graph.provider to builtin.`;
+    return { ran: false, configured: config.provider, effective: resolved.effective, fallbackUsed: false, detail, skippedWhenContained: true };
   }
 
   // Run external indexer (codegraph or graphify)

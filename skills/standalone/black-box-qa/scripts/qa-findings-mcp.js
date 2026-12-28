@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 5e70f21d92cf94e710584c1eee695d8d8834330b09413d2c49a50d6557234c6f
-// body-sha256: 41f5ba58faa02e398bbbe6df62f63d8574230e7c813987a690f88bf44bfbcb8a
+// source-sha256: caaab521dcca8caa792ea5ec607e3c377a81216618da83a68dda559709256ff7
+// body-sha256: 1c5d18c05966e8ce8e20ad37687020aa66dcd3eb5e75ba65e04dd96f86cb7e20
 // bun-version: 1.3.14
 // @bun
 
@@ -58,6 +58,23 @@ var FORBIDDEN_CREDENTIAL_KEYS = new Set([
   "connection_string",
   "private_key"
 ]);
+
+// src/sandbox/host-guard.ts
+import { AsyncLocalStorage } from "async_hooks";
+var scope = new AsyncLocalStorage;
+var SAFE_GIT_CONFIG_FLAGS = [
+  "core.hooksPath=/dev/null",
+  "core.fsmonitor=false",
+  "core.sshCommand=false",
+  "protocol.ext.allow=never",
+  "filter.lfs.smudge=",
+  "filter.lfs.clean=",
+  "filter.lfs.process=",
+  "filter.lfs.required=false"
+].flatMap((setting) => ["-c", setting]);
+var NETWORK_VERBS = new Set(["fetch", "push", "pull", "clone", "ls-remote", "remote"]);
+var DIFF_VERBS = new Set(["diff", "diff-tree", "diff-index", "log", "show"]);
+var OPTIONS_WITH_VALUE = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
 
 // src/secret-patterns.ts
 var SECRET_PATTERNS = [

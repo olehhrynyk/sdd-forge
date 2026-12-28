@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { assertSafeGlobalStateFile, readSafeGlobalStateFile } from "../factory/concurrency.ts";
 import { RunError } from "../factory/problems.ts";
+import { HOST_SANDBOX_KEYS, type HostSandboxPolicy, sandboxSettingProblem } from "../sandbox/settings.ts";
 import type { SddConfig } from "../types.ts";
 import { readSettledEffectState } from "./readonly-store.ts";
 import { globalStopReason } from "./stop-clock.ts";
@@ -59,22 +60,41 @@ function capsFrom(source: string, runs: { name: string; value: unknown }, usd: {
   return { runs: runs.value, usd: usd.value };
 }
 
-/** The limits of this computer. A file that cannot be read exactly is an error: guessing what it meant could lift a limit. */
-function hostCaps(): Caps {
+/** All of `unattended.yaml`. A file that cannot be read exactly is an error: guessing what it meant could lift a limit. */
+function readHostSettings(): { caps: Caps; sandbox: HostSandboxPolicy } {
   const raw = readSafeGlobalStateFile(UNATTENDED_CONFIG_FILE, "limits of unattended goals");
-  if (raw === null) return {};
+  if (raw === null) return { caps: {}, sandbox: {} };
+  const where = `${UNATTENDED_CONFIG_FILE} in the global state folder`;
+  const wrong = (message: string): never => {
+    throw new RunError("settings", `${where} ${message}`);
+  };
   let settings: unknown;
   try {
     settings = Bun.YAML.parse(raw);
   } catch (err) {
-    throw new RunError("settings", `${UNATTENDED_CONFIG_FILE} in the global state folder is no valid YAML: ${messageOf(err)}`);
+    wrong(`is no valid YAML: ${messageOf(err)}`);
   }
-  if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new RunError("settings", `${UNATTENDED_CONFIG_FILE} in the global state folder must be a YAML mapping with max_runs_24h or max_cost_24h_usd.`);
-  const { max_runs_24h: runs, max_cost_24h_usd: usd, ...others } = settings as Record<string, unknown>;
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) return wrong("must be a YAML mapping with max_runs_24h, max_cost_24h_usd, require_contained or sandbox.");
+  const { max_runs_24h: runs, max_cost_24h_usd: usd, require_contained: requireContained, sandbox, ...others } = settings as Record<string, unknown>;
   const [unknown] = Object.keys(others);
-  if (unknown !== undefined) throw new RunError("settings", `${UNATTENDED_CONFIG_FILE} in the global state folder has an unknown setting '${unknown}'. There are max_runs_24h and max_cost_24h_usd.`);
-  return capsFrom(`in ${UNATTENDED_CONFIG_FILE} of the global state folder`, { name: "max_runs_24h", value: runs }, { name: "max_cost_24h_usd", value: usd });
+  if (unknown !== undefined) wrong(`has an unknown setting '${unknown}'. There are max_runs_24h, max_cost_24h_usd, require_contained and sandbox.`);
+  if (requireContained !== undefined && typeof requireContained !== "boolean") wrong(`: require_contained must be true or false, not ${JSON.stringify(requireContained)}.`);
+  if (sandbox !== undefined) {
+    if (!sandbox || typeof sandbox !== "object" || Array.isArray(sandbox)) return wrong(": sandbox must be a mapping.");
+    const other = Object.keys(sandbox).find((name) => !HOST_SANDBOX_KEYS.includes(name));
+    if (other !== undefined) wrong(`has an unknown setting 'sandbox.${other}'. There are ${HOST_SANDBOX_KEYS.join(", ")}.`);
+    const empty = Object.entries(sandbox).find(([, value]) => value === null || value === undefined);
+    const problem = empty ? `${empty[0]} has no value` : sandboxSettingProblem(sandbox as Record<string, unknown>);
+    if (problem) wrong(`: sandbox.${problem}.`);
+  }
+  return {
+    caps: capsFrom(`in ${UNATTENDED_CONFIG_FILE} of the global state folder`, { name: "max_runs_24h", value: runs }, { name: "max_cost_24h_usd", value: usd }),
+    sandbox: { ...(requireContained === undefined ? {} : { requireContained: requireContained as boolean }), ...(sandbox ? { sandbox: sandbox as HostSandboxPolicy["sandbox"] } : {}) },
+  };
 }
+
+/** What this computer requires of containers. It holds for every goal, fix and Factory run on it, watched or not. */
+export const readHostSandboxPolicy = (): HostSandboxPolicy => readHostSettings().sandbox;
 
 /**
  * The limits of a run that nobody watches, or null for one that somebody does. The lowest of all that was set counts, so a
@@ -85,7 +105,7 @@ export function resolveUnattendedPolicy(asked: UnattendedOptions, budgets?: NonN
   const sources: Caps[] = [
     capsFrom("of this run", { name: "--max-runs-24h", value: asked.maxRuns24h }, { name: "--max-cost-24h", value: asked.maxCost24hUsd }),
     capsFrom("in factory.budgets of .sdd/config.yaml", { name: "unattended_max_runs_24h", value: budgets?.unattended_max_runs_24h }, { name: "unattended_max_cost_24h_usd", value: budgets?.unattended_max_cost_24h_usd }),
-    hostCaps(),
+    readHostSettings().caps,
   ];
   const lowest = (values: Array<number | undefined>, otherwise: number): number => {
     const known = values.filter((value) => value !== undefined);

@@ -33,6 +33,8 @@ export interface GroupArtifactMeta {
   groupHash: string;
   /** Digest of everything the artifact was made from. */
   inputIdentitySha: string;
+  /** Of the container that made it. Left out: it was made on this computer. */
+  isolationIdentity?: string;
   createdAt: string;
 }
 
@@ -100,6 +102,7 @@ export function saveGroupArtifact(opts: {
   baseTreeSha: string;
   groupHash: string;
   inputIdentitySha: string;
+  isolationIdentity?: string;
   maxOutputBytes?: number;
 }): SavedGroupArtifact {
   const { stateDir, content: raw, maxOutputBytes, ...facts } = opts;

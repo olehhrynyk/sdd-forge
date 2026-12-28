@@ -51,8 +51,9 @@ import type {
   OutcomeProofRecord,
   VerificationPlan,
 } from "./types.ts";
+import { type ContainedExecutionContext, HOST_IDENTITY, isolationIdentityOf } from "../sandbox/contained.ts";
 import type { GoalUnattendedSpendGuard } from "./unattended-limits.ts";
-import { verifyCandidateOutcomes } from "./verification.ts";
+import { provenWhereItRunsNow, verifyCandidateOutcomes } from "./verification.ts";
 
 /**
  * Mode A: a pull request for each group. Every group is built on a branch of its own, verified by itself, published after a
@@ -104,6 +105,8 @@ export interface ModeAHost {
   abandonedPaidEffects: number;
   /** For a goal that nobody watches. */
   unattendedGuard?: GoalUnattendedSpendGuard;
+  /** Where everything of the project runs. Null: on this computer. */
+  contained: ContainedExecutionContext | null;
   /** Whether the operator wants that nothing new begins. */
   clock: StopClock;
   settleCombination: (run: GoalRunRecord, commitSha: string) => Promise<{ run: GoalRunRecord; halt?: Halt }>;
@@ -275,8 +278,8 @@ class ModeA {
     return this.store.getGroup(runId, planRevision, id) ?? undefined;
   }
   private get oversight(): Oversight {
-    const { opts, rootDir, store, governor, unattendedGuard } = this.host;
-    return { opts, rootDir, store, governor, unattendedGuard, spec: this.inputs!.spec };
+    const { opts, rootDir, store, governor, unattendedGuard, contained } = this.host;
+    return { opts, rootDir, store, governor, unattendedGuard, contained, spec: this.inputs!.spec };
   }
   private protectedPaths(): string[] {
     return this.inputs!.verificationPlan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path));
@@ -477,7 +480,7 @@ class ModeA {
     if (!artifact.ok) return { again: artifact.reason };
     const { baseTreeSha, inputIdentitySha } = artifact.meta;
     // Another value of an allowed variable can give another result
-    if (inputIdentitySha !== artifactInputIdentity(group, row.groupHash, baseTreeSha)) return { again: "Its environment has changed." };
+    if (inputIdentitySha !== artifactInputIdentity(group, row.groupHash, baseTreeSha, this.host.contained)) return { again: "Its environment has changed." };
     const base = this.baseFor(group);
     if ("waiting" in base) return base;
     if (this.treeOf(base.baseSha) !== baseTreeSha) return { again: `It was made from other files than ${short(base.baseSha)} has.` };
@@ -521,14 +524,16 @@ class ModeA {
     if (!this.isUsed(group.id)) {
       const isFree = group.engine === "code-node" && this.readersOf(group.id).length > 0;
       // A spike is paid for, so whether the base moved is asked when somebody is about to read its report
-      const hasItsInputs = artifact.ok && artifact.meta.inputIdentitySha === artifactInputIdentity(group, row.groupHash, artifact.meta.baseTreeSha);
+      const hasItsInputs = artifact.ok && artifact.meta.inputIdentitySha === artifactInputIdentity(group, row.groupHash, artifact.meta.baseTreeSha, this.host.contained);
       const why = isFree || !hasItsInputs ? this.outdated(group, row) : null;
       if (!why || "waiting" in why) return false;
       this.event(`The artifact of group '${group.id}' has to be made again. ${why.again}`);
       return true;
     }
-    if (artifact.ok) return false;
-    this.event(`The artifact of group '${group.id}' has to be made again. ${artifact.reason}`);
+    // What a command said on this computer, or in another image, counts once it says the same where the goal runs now
+    const isFromElsewhere = artifact.ok && group.engine === "code-node" && (artifact.meta.isolationIdentity ?? HOST_IDENTITY) !== isolationIdentityOf(this.host.contained);
+    if (artifact.ok && !isFromElsewhere) return false;
+    this.event(`The artifact of group '${group.id}' has to be made again. ${artifact.ok ? "It was made somewhere else than the goal runs now." : artifact.reason}`);
     const refuse = (why: string): never => {
       throw new RunError("check-failed", `Its artifact is not what the groups after it were built on, and ${why}. Put the file back, or plan the goal again.`);
     };
@@ -544,7 +549,7 @@ class ModeA {
     const run = this.run;
     const groupHash = this.hashAt(group, baseSha);
     const prior = groupHash ? this.store.findCompletedGroupByHash(run.runId, groupHash) : null;
-    if (!prior || !isArtifactOnlyEngine(prior.engine) || !reuseArtifact(this.store, run, group, prior, this.treeOf(baseSha)).ok) return false;
+    if (!prior || !isArtifactOnlyEngine(prior.engine) || !reuseArtifact(this.store, run, group, prior, this.treeOf(baseSha), this.host.contained).ok) return false;
     this.completeArtifact({ ...buildFields(prior), planRevision: run.planRevision }, baseSha, savedArtifactOf(this.store, prior));
     this.event(`The artifact of group '${group.id}' is still what it would leave now.`);
     return true;
@@ -585,7 +590,7 @@ class ModeA {
     const row = { runId, planRevision, groupId: group.id, groupHash, engine: group.engine, initiativeId, status: "executing" as const, baseSha, headSha: baseSha, treeSha: null, repairsUsed: 0 };
     if (!expected) store.upsertGroup({ ...row, artifactDigestsJson: null });
     const shared = {
-      workDir: this.rootDir, expectedBranch, goalRunId: runId, planRevision, store, governor, group, groupHash, baseSha, onEvent: (msg: string) => opts.onEvent?.(`[${group.id}] ${msg}`),
+      contained: this.host.contained, workDir: this.rootDir, expectedBranch, goalRunId: runId, planRevision, store, governor, group, groupHash, baseSha, onEvent: (msg: string) => opts.onEvent?.(`[${group.id}] ${msg}`),
     };
     let res: ArtifactEngineRunResult;
     try {
@@ -647,10 +652,20 @@ class ModeA {
     g = this.group(id)!;
     if (g.deliveryProblemCode !== OUTCOME_REPAIR && this.needsRefresh(g) && !this.refresh(g)) return;
     g = this.group(id)!;
+    if ((g.deliveryPhase === "verified_ready" || g.deliveryPhase === "retarget_pending") && !this.isProvenHere(g)) {
+      this.event(`Group '${id}' was verified somewhere else than the goal runs now, so it is verified again.`);
+      g = this.update(g, { deliveryPhase: "verifying" });
+    }
     if (g.deliveryPhase === "verifying" && !(await this.verify(g))) return;
     g = this.group(id)!;
     if (g.deliveryPhase === "verified_ready") this.publish(g);
     else if (g.deliveryPhase === "retarget_pending") await this.retarget(g);
+  }
+
+  /** Whether the proofs of its candidate are from where the checks would run now. */
+  private isProvenHere(g: GoalGroupRecord): boolean {
+    const proofs = g.candidateTreeSha ? this.store.listProofsForTree(g.candidateTreeSha, this.inputs!.verificationPlanSha) : [];
+    return provenWhereItRunsNow(proofs, this.inputs!.verificationPlan, this.host.contained, this.spec(g.groupId).outcome_ids);
   }
 
   // --- Verification of one group ------------------------------------------------------------------------------------------
@@ -674,7 +689,7 @@ class ModeA {
     const verified = await verifyCandidateOutcomes({
       rootDir: this.rootDir, store: this.store, spec, specSha, plan: verificationPlan, verificationPlanSha, executionPlanSha, planRevision: g.planRevision, runId: g.runId,
       candidateSha: g.candidateSha!, verifiedBaseSha: g.verifiedBaseSha, groupId: g.groupId, outcomeIds: this.spec(g.groupId).outcome_ids, noProofCache: opts.noProofCache, now, governor: this.host.governor,
-      recordEvidence: opts.recordEvidence, isEscalation: g.repairsUsed >= this.maxRepairs() || !this.spec(g.groupId).output_paths?.length, onEvent: opts.onEvent,
+      recordEvidence: opts.recordEvidence, isEscalation: g.repairsUsed >= this.maxRepairs() || !this.spec(g.groupId).output_paths?.length, contained: this.host.contained, onEvent: opts.onEvent,
     });
     if (verified.status === "VERIFIED") {
       this.update(g, { deliveryPhase: g.prId ? "retarget_pending" : "verified_ready", deliveryProblemCode: null, deliveryProblemDetail: null });
@@ -863,8 +878,9 @@ class ModeA {
       }
       const at = resolvePublication(this.rootDir, this.run, this.groups, this.states, g);
       const isSame = at.status === "ready" && at.targetBranch === targetBranch && candidateSha === g.candidateSha;
-      if (!isSame || !this.approved(g, at.bindingJson)) {
-        if (isSame && this.expired(g, at.bindingJson) && this.remoteTip(sourceBranch) === candidateSha) {
+      const isProven = this.isProvenHere(g);
+      if (!isSame || !isProven || !this.approved(g, at.bindingJson)) {
+        if (isSame && isProven && this.expired(g, at.bindingJson) && this.remoteTip(sourceBranch) === candidateSha) {
           // Head was already pushed; preserve the publication intent and ask for a fresh approval before opening the PR
           this.askForApproval(g, at.bindingJson, `to finish opening PR for group '${g.groupId}' to '${targetBranch}'`);
           return false;
@@ -1576,7 +1592,7 @@ class ModeA {
     const planned = this.spec(owner); // The definition of a repair does not name lenses and what it builds on
     const saved = () => buildFields(store.getGroup(runId, planRevision, groupId)!);
     const common = {
-      ...lane, unattendedGuard: this.host.unattendedGuard, upstreamArtifacts: this.upstreamFor(job), groupFileHints: planned.file_hints,
+      ...lane, contained: this.host.contained, unattendedGuard: this.host.unattendedGuard, upstreamArtifacts: this.upstreamFor(job), groupFileHints: planned.file_hints,
       attachedSpecialistLenses: [...new Set([...(planned.specialist_lenses ?? []), ...(lane.attachedSpecialistLenses ?? [])])],
       ...this.findingsFor(job), workDir, expectedBranch: branchName, goalRunId: runId, spec: goal, plan: verificationPlan, planRevision, store, governor, initiativeId, dependencyGuard,
       groupOutcomes: this.outcomesOf(spec), approvedOutputPaths: spec.output_paths, cumulativeLimitUsd: this.run.limitUsd ?? undefined,
@@ -1694,7 +1710,7 @@ class ModeA {
     const verified = await verifyCandidateOutcomes({
       rootDir, store: this.store, spec, specSha, plan: verificationPlan, verificationPlanSha, executionPlanSha, planRevision: run.planRevision, candidateSha: mergedSha, runId: run.runId, groupId: null,
       noProofCache: this.host.opts.noProofCache, now: this.host.now, governor: this.host.governor,
-      recordEvidence: this.host.opts.recordEvidence, isEscalation: true, onEvent: this.host.opts.onEvent, // No group is built any more, so a person has to look
+      recordEvidence: this.host.opts.recordEvidence, isEscalation: true, contained: this.host.contained, onEvent: this.host.opts.onEvent, // No group is built any more, so a person has to look
     });
     const stay = (halt: Halt) => this.stop({ deliveryPhase: "post_merge_verifying", postMergeTreeSha: verified.treeSha, ...halt }, verified.proofs);
     const waiting = (problemCode: ProblemCode, problemDetail: string) => stay({ status: "WAITING_FOR_HUMAN", problemCode, problemDetail });

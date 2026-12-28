@@ -58,6 +58,8 @@ export interface ResourceGovernorOptions {
   minFreeDiskBytes?: number;
   /** Minimum free/available RAM floor when availableMemoryBytes is known (default: 1 GiB). */
   minAvailableMemoryBytes?: number;
+  /** Where the work of this run happens. `host-unrestricted` when left out. */
+  enforcementTier?: EnforcementTier;
   /** Poll interval in ms while queued waiting for the host heavy slot. */
   pollIntervalMs?: number;
   /** Injectable host probe for deterministic tests. */
@@ -221,6 +223,7 @@ export function probeHostCapacity(targetDir: string, enforcementTier: Enforcemen
  * worktrees, and verifies process identity before reclaiming stale leases.
  */
 export class ResourceGovernor {
+  readonly enforcementTier: EnforcementTier;
   private readonly dbPath: string;
   private readonly minFreeDiskBytes: number;
   private readonly minAvailableMemoryBytes: number;
@@ -239,7 +242,8 @@ export class ResourceGovernor {
     this.minFreeDiskBytes = opts.minFreeDiskBytes ?? DEFAULT_MIN_FREE_DISK_BYTES;
     this.minAvailableMemoryBytes = opts.minAvailableMemoryBytes ?? DEFAULT_MIN_AVAILABLE_MEM_BYTES;
     this.pollIntervalMs = Math.max(20, opts.pollIntervalMs ?? 250);
-    this.probeHostFn = opts.probeHost ?? ((dir) => probeHostCapacity(dir, "host-unrestricted"));
+    this.enforcementTier = opts.enforcementTier ?? "host-unrestricted";
+    this.probeHostFn = opts.probeHost ?? ((dir) => probeHostCapacity(dir, this.enforcementTier));
     this.isAliveFn = opts.isAlive ?? isProcessAliveWithIdentity;
     this.isGroupAliveFn = opts.isGroupAlive ?? isProcessGroupAlive;
     this.sleepFn = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { openOutputFile, readOutputFile } from "./output-file.ts";
+import { isContainedRun, withSafeGitFlags } from "./sandbox/host-guard.ts";
 
 export interface CommandResult {
   exitCode: number;
@@ -23,9 +24,11 @@ export interface CommandOptions {
  * Runs a command and waits for it, for when the output matters. Use it instead of `Bun.spawnSync` with a pipe: on a busy
  * machine Bun 1.3.14 now and then returns an empty output with exit code 0 (about 1 of 3,500 calls, `node:child_process`
  * as well), and an empty `git diff` or linter report reads as "nothing there". Through a file nothing was lost, and
- * neither was with the asynchronous `Bun.spawn`.
+ * neither was with the asynchronous `Bun.spawn`. In a contained run git gets settings that let no file of the project start
+ * a program here.
  */
-export function runCommand(command: string[], options: CommandOptions = {}): CommandResult {
+export function runCommand(asked: string[], options: CommandOptions = {}): CommandResult {
+  const command = asked[0] === "git" && isContainedRun() ? ["git", ...withSafeGitFlags(asked.slice(1))] : asked;
   const stdout = openOutputFile();
   const stderr = openOutputFile();
   try {

@@ -1,3 +1,4 @@
+import type { ContainedExecutionContext } from "../sandbox/contained.ts";
 import type { SandboxConfig } from "../sandbox/runner.ts";
 import type { Problem, ProblemCode } from "./problems.ts";
 import type { AutonomyRung, FactoryDriverId, FactoryMcpPolicyConfig, PullRequestRecord, ReviewIssue, SddTask } from "../types.ts";
@@ -65,6 +66,10 @@ export interface WorkerBrief {
   settledFindings?: string[];
   /** Opt-in container + egress-filtered worker sandbox configuration (default: host) */
   sandbox?: SandboxConfig;
+  /** What was found out about the containers of this run. A driver has to run its tool in one then, or refuse. */
+  contained?: ContainedExecutionContext;
+  /** What the work began from, for `git diff` in a container. The last commit when left out. */
+  baseSha?: string;
   /** The most this call may cost. Tools that can stop themselves are told. */
   maxCostUsd?: number;
   /** Calls started side by side that still have to share what is left of the limit, this one included. */

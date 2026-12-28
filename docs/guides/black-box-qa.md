@@ -190,8 +190,8 @@ bun run qa run -- --root /path/to/repo --config qa-target.yaml --env local --all
 bun run qa run -- --root /path/to/repo --config qa-target.yaml --env local --allow-external-runners --sandbox docker --sandbox-runtime runsc
 ```
 
-- **Fail-closed:** If `--sandbox` or `--sandbox-runtime=runsc` is requested and unavailable (e.g., `runsc` on macOS Docker Desktop), execution fails explicitly rather than silently falling back to the host.
-- **DNS-rebinding-safe egress filter:** Host-side zero-dep Bun proxy resolves each allowlisted domain once, blocks cloud metadata (`169.254.0.0/16`, `fd00:ec2::254`), RFC1918 private networks, CGNAT, and unauthorized loopback ports, dials the exact validated IP, and logs every decision to `.sdd/audit/egress.jsonl`.
+- **Fail-closed:** If `--sandbox` or `--sandbox-runtime=runsc` is requested and unavailable (e.g., `runsc` on macOS Docker Desktop), execution fails explicitly rather than silently falling back to the host. The image is never pulled by itself: get it first (`docker pull mcr.microsoft.com/playwright:v1.52.0-noble`).
+- **DNS-rebinding-safe egress filter:** Host-side zero-dep Bun proxy resolves each allowlisted domain once, blocks cloud metadata (`169.254.0.0/16`, `fd00:ec2::254`), RFC1918 private networks, CGNAT, and unauthorized loopback ports, dials the exact validated IP, and logs every decision to `egress.jsonl` next to the report. It lets only the usual ports of a host through (443, 80 for plain HTTP) and the port of the target. The browser is told to use it; it is a filter and no wall (`proxy-env-only`).
 
 ### SDD Factory Bounded Retry Loops & Automatic `STALLED` Replay
 In `.sdd/config.yaml`, `factory` enforces bounded retries across both implementation review fixes and Stage 6 `runtime_verify` repairs:

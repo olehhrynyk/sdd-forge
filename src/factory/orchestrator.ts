@@ -16,6 +16,8 @@ import { loadProject, resolveEffectiveGates, whyPersonMerges } from "../loader.t
 import { checkCrossVendorReview, configuredRoleDriver, configuredRoleDrivers, findModelProblems, lookUpLatest, type RoleFlag, resolveRoleDriver, resolveRoleModel, TOOL_DEFAULT } from "../models.ts";
 import { captureFactoryFailureReplay } from "../qa-evidence.ts";
 import { runCommand } from "../run-command.ts";
+import { assertContainedDriver, type ContainedExecutionContext, type ContainmentRequest, ContainerNotRemovedError, describeContained, preflightContainedPlan, resolveContainedPolicy, sandboxConfigOf, SandboxUnavailableError } from "../sandbox/contained.ts";
+import { inContainedRun } from "../sandbox/host-guard.ts";
 import type { SandboxConfig } from "../sandbox/runner.ts";
 import { TRUTH_MAP } from "../goal/truth-map.ts";
 import { runSkillScout } from "../skill-scout.ts";
@@ -709,8 +711,12 @@ export interface RunFactoryOptions {
   skillScoutHook?: SkillScoutHookStage;
   /** Opt-in: trigger post-run self-improvement Arena if friction threshold is crossed (clean runs skip at $0.00) */
   selfImprove?: boolean;
-  /** Opt-in container + egress-filtered worker sandbox override (`--sandbox=docker|podman`) */
+  /** The same as `containment`, for callers that have the settings of a project: `mode`, `runtime` and `image` count. */
   sandbox?: SandboxConfig;
+  /** `--isolation`, `--sandbox`, `--sandbox-runtime`, `--sandbox-image`. They can only make stricter what the computer and the project require. */
+  containment?: ContainmentRequest;
+  /** What a coordinator has found out about the containers of this run already. Null: it runs on this computer. Left out: it is found out here. */
+  contained?: ContainedExecutionContext | null;
   /** Execute `.sdd/tools.yaml#capabilities.test_runner` pre-review gate even under mock driver (always on for live drivers) */
   runTestGate?: boolean;
   /** Enable/disable `governance.doubt_driven` adversarial_critic dispatch explicitly (defaults to config for live drivers) */
@@ -806,7 +812,59 @@ export function clampFiniteInt(value: unknown, fallback: number, min: number, ma
   return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
+/** Where a run works, found out before anything else of it begins. */
+function containmentOfRun(options: RunFactoryOptions, callerRoot: string): ContainedExecutionContext | null {
+  if (options.contained !== undefined) return options.contained;
+  if (options.dryRun) return null; // It starts nothing
+  let project: LoadedProject;
+  try {
+    project = loadProject(callerRoot, options.initiativeId ? { initiativeId: options.initiativeId } : undefined);
+  } catch {
+    return null; // The run says itself what is wrong with the project, and starts nothing before that
+  }
+  const { sandbox } = options;
+  const { factory } = project.config;
+  const policy = resolveContainedPolicy({ project: factory?.sandbox, cli: options.containment ?? (sandbox && { sandbox: sandbox.mode, sandboxRuntime: sandbox.runtime, sandboxImage: sandbox.image }) });
+  if (policy.tier === "host") return null;
+  const provider = options.vcsProvider ?? factory?.vcs?.provider ?? "disabled";
+  if (!options.coordinatorManaged && !options.vcsAdapter && provider !== "disabled" && (options.vcsTransport ?? factory?.vcs?.transport) === "mcp") {
+    throw new RunError("settings", "factory.vcs.transport is 'mcp', which starts a program of the project on this computer. A contained run does not do that. Set it to 'cli'.");
+  }
+  const main = options.driverId ?? factory?.driver ?? "mock";
+  const byRole = { ...(main === "mock" ? {} : configuredRoleDrivers(project.config)), ...options.roleDrivers };
+  const drivers = [
+    ...(options.driver ? [] : [main]), ...Object.entries(byRole).flatMap(([role, id]) => (options.roleDriverInstances?.[role] ? [] : [id])),
+    ...(factory?.verifier_fallback_driver ? [factory.verifier_fallback_driver] : []),
+  ];
+  return preflightContainedPlan(policy, { rootDir: callerRoot, drivers: [...new Set(drivers)], labels: { run: project.context.initiative.id } });
+}
+
 export async function runFactory(options: RunFactoryOptions): Promise<FactoryRunResult> {
+  let contained: ContainedExecutionContext | null;
+  const refused = (err: RunError): FactoryRunResult => {
+    options.onEvent?.(`[CONTAINED] ${err.message}`);
+    return {
+      runId: options.coordinatorManaged?.goalRunId ?? `factory-${Date.now()}`, status: err.problem === "environment" ? "ENVIRONMENT_FAILURE" : "BLOCKED", problem: { code: err.problem }, driver: options.driverId ?? options.driver?.id ?? "mock",
+      blockedReason: err.message, fixCyclesUsed: 0, stepsExecuted: 0, timeline: [],
+    };
+  };
+  try {
+    contained = containmentOfRun(options, path.resolve(options.rootDir));
+  } catch (err) {
+    if (!(err instanceof RunError)) throw err;
+    return refused(err);
+  }
+  if (contained && options.contained === undefined) options.onEvent?.(`[CONTAINED] ${describeContained(contained)}`);
+  try {
+    return await inContainedRun(contained !== null, () => runFactoryIn({ ...options, contained }));
+  } catch (err) {
+    // A coordinator says itself what that means for its goal
+    if (options.coordinatorManaged || !(err instanceof SandboxUnavailableError || err instanceof ContainerNotRemovedError)) throw err;
+    return refused(err);
+  }
+}
+
+async function runFactoryIn(options: RunFactoryOptions): Promise<FactoryRunResult> {
   const callerRoot = path.resolve(options.rootDir);
   const managed = options.coordinatorManaged;
   const loadOpts = options.initiativeId ? { initiativeId: options.initiativeId } : undefined;
@@ -907,7 +965,7 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
         const { requirements, settings } = initWt.uncommitted ?? { requirements: [], settings: [] };
         if (requirements.length > 0) options.onEvent?.(`[VCS] Using your uncommitted ${requirements.join(", ")}. It becomes part of this change.`);
         if (settings.length > 0) options.onEvent?.(`[VCS] Your uncommitted ${settings.join(", ")} applies to this run. Committing it is up to you.`);
-        if (initWt.isNew) setupProblem = await prepareWorktree(callerRoot, initWt.workDir, options.onEvent);
+        if (initWt.isNew) setupProblem = await prepareWorktree(callerRoot, initWt.workDir, options.onEvent, { contained: options.contained });
       }
     }
 
@@ -1016,7 +1074,9 @@ export async function runFactory(options: RunFactoryOptions): Promise<FactoryRun
         const rootDir = path.resolve(options.rootDir);
         const postProj = loadProject(rootDir, options.initiativeId ? { initiativeId: options.initiativeId } : undefined);
         const siEnabled = options.selfImprove ?? Boolean(postProj.config.factory?.self_improve?.enabled);
-        if (siEnabled) {
+        if (siEnabled && options.contained) {
+          options.onEvent?.("[SELF-IMPROVE] Skipped: its agents work on this computer, and this run is contained. Start it yourself: sdd evolve from-run");
+        } else if (siEnabled) {
           const siRes = await runPostRunSelfImprove({
             projectRoot: rootDir,
             initiativeId: options.initiativeId,
@@ -1168,7 +1228,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     }
   };
 
-  const effectiveSandbox: SandboxConfig | undefined = options.sandbox ?? initialProject.config.factory?.sandbox;
+  const contained = options.contained ?? null;
+  const effectiveSandbox = contained ? sandboxConfigOf(contained) : undefined;
+  /** For every agent, whoever asks for it and however its driver came here. The outermost layer, so that a saved answer is looked up with it as well. */
+  const withContainment = (brief: WorkerBrief): WorkerBrief => (contained ? { ...brief, sandbox: effectiveSandbox, contained } : brief);
   let workingStage: Stage | undefined;
   /** Where the edits of `runManagedEdit` are made. */
   const managedEditDirs = new Set<string>();
@@ -1176,8 +1239,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const wrapDriver = (raw: WorkerDriver): WorkerDriver => {
     const inner = managed ? withRecordGuard(withReplay(raw)) : withReplay(raw);
     const shared = managed?.contextPointers ?? [];
-    if (shared.length === 0) return inner;
-    return { id: inner.id, dispatch: (brief) => inner.dispatch({ ...brief, pointers: [...new Set([...brief.pointers, ...shared])] }) };
+    return { id: inner.id, dispatch: (brief) => inner.dispatch(withContainment(shared.length === 0 ? brief : { ...brief, pointers: [...new Set([...brief.pointers, ...shared])] })) };
   };
   const withReplay = (raw: WorkerDriver): WorkerDriver => {
     const full = withinSpendLimit(withChosenModel(raw, withDecisionsKept(limitDriver(raw))));
@@ -1232,7 +1294,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       // In the person's own checkout another run may be writing them
       const putOthersBack = path.resolve(brief.cwd) === callerRootDir ? () => [] : keepOtherInitiatives(brief.cwd, contextPath);
       try {
-        return withoutLocalPaths(await inner.dispatch(brief), [brief.cwd, callerRootDir]);
+        return withoutLocalPaths(await inner.dispatch(brief), [brief.cwd, callerRootDir, ...(contained ? ["/work"] : [])]);
       } finally {
         const changed = [...putBack(), ...putOthersBack()];
         if (changed.length > 0) {
@@ -1313,7 +1375,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   });
   let ownGovernor: ResourceGovernor | undefined;
   /** Made when it is first asked, because it writes to the folder that all runs share. */
-  const governorOf = (): ResourceGovernor => options.governor ?? (ownGovernor ??= new ResourceGovernor({ onWaiting: options.onEvent }));
+  const governorOf = (): ResourceGovernor => options.governor ?? (ownGovernor ??= new ResourceGovernor({ onWaiting: options.onEvent, enforcementTier: contained ? "contained" : undefined }));
   const testConcurrency = () => governorOf().recommendedConcurrency(rootDir, MAX_TEST_CONCURRENCY);
   /** Whether agents of this driver wait for room on the computer. Under a coordinator its own driver already sees to that. */
   const isGoverned = (id: FactoryDriverId): boolean =>
@@ -1360,7 +1422,6 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             ...brief,
             ...(silenceTimeoutMs > 0 && brief.silenceTimeoutMs === undefined ? { silenceTimeoutMs } : {}),
             ...(mcpPolicy && !brief.mcpPolicy ? { mcpPolicy } : {}),
-            ...(effectiveSandbox && !brief.sandbox ? { sandbox: effectiveSandbox } : {}),
             ...(boardDigest ? { boardDigest } : {}),
             ...(liveTracker
               ? {
@@ -1451,6 +1512,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     resolveRoleModel(p, role, drvId, { preset: options.preset, model: options.model, effort: options.effort });
   const getDriverById = (targetId: FactoryDriverId): WorkerDriver => {
     if (!driverCache.has(targetId)) {
+      if (contained) assertContainedDriver(targetId);
       driverCache.set(targetId, createDriver(targetId, options.mockHandler));
     }
     if (!wrappedCache.has(targetId)) {
@@ -1529,6 +1591,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       driverOverrides: overrideDrivers,
       probeRunner: options.preflightProbeRunner,
       mcpLister: options.preflightMcpLister,
+      contained,
     });
     for (const w of doctor.warnings) {
       options.onEvent?.(`[PREFLIGHT] WARN ${w}`);
@@ -1780,11 +1843,15 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   };
 
   const graphCfg = initialProject.config.context_graph;
+  let graphNoticeGiven = false;
   const maybeRefreshGraph = (trigger: string) => {
     if (options.dryRun || !graphCfg || graphCfg.provider === "none" || graphCfg.auto_refresh === false) return;
     const g = refreshContextGraph(rootDir, graphCfg);
     if (g.ran) {
       options.onEvent?.(`[GRAPH] Refreshed (${g.effective}) after ${trigger}: ${g.detail}`);
+    } else if (g.skippedWhenContained && !graphNoticeGiven) {
+      graphNoticeGiven = true;
+      options.onEvent?.(`[GRAPH] WARN ${g.detail}`);
     }
   };
   // The overview of the requirements has to describe the ones this run starts from
@@ -2356,7 +2423,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         return { res: recoveredPending.res, wt, commitSha: alreadyMerged };
       }
       if (!canReusePending) {
-        const setup = await prepareWorktree(rootDir, wt.workDir);
+        const setup = await prepareWorktree(rootDir, wt.workDir, undefined, { contained });
         if (setup) options.onEvent?.(`[ISOLATION] ${setup}`);
       }
       const outputPaths = approvedPaths ?? edit.outputPaths;
@@ -4261,7 +4328,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         // All workers start from the same checkout. A filesystem baseline lets the existing guard
         // scan committed content for secrets, protected files and test deletions even after HEAD moves.
         const waveBefore = enforceDiffScope && !managed ? captureWorkspaceMutationSnapshot(worktrees[0].workDir) : undefined;
-        const prepared = await Promise.allSettled(worktrees.map((w) => w.isolated ? prepareWorktree(rootDir, w.workDir) : null));
+        const prepared = await Promise.allSettled(worktrees.map((w) => w.isolated ? prepareWorktree(rootDir, w.workDir, undefined, { contained }) : null));
         for (const setup of prepared) {
           if (setup.status === "rejected") throw setup.reason;
           if (setup.value) options.onEvent?.(`[ISOLATION] ${setup.value}`);
@@ -4605,6 +4672,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
             if (runsTestGate) {
               const waveTestRes = await withRecordsKept(() => runToolCapability(rootDir, "test_runner", {
                 stage: "implementation",
+                contained,
                 timeoutMs: Math.min(workerTimeoutMs, 180_000),
                 affected: affectedSince(rootDir, beforeWave), // Only a quick look: all tests run before the final reviews
                 maxConcurrency: testConcurrency(),
@@ -5167,6 +5235,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         const repaired = affectedSince(rootDir, beforeStage5Fix);
         const runTests = (affected?: AffectedRun, allowCache = false) => withRecordsKept(() => runToolCapability(rootDir, "test_runner", {
           stage: "validation",
+          contained,
           timeoutMs: Math.min(workerTimeoutMs, 180_000),
           affected,
           maxConcurrency: testConcurrency(),

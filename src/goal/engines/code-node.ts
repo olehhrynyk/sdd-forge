@@ -7,6 +7,10 @@ import { exactOutput, WITHOUT_HOOKS } from "../../factory/leftovers.ts";
 import { notInstalled, RunError } from "../../factory/problems.ts";
 import { foldProtectedPath } from "../../factory/scope-guard.ts";
 import { runCommand } from "../../run-command.ts";
+import { type ContainedExecutionContext, HOST_IDENTITY, isolationIdentityOf, runContainedCommand } from "../../sandbox/contained.ts";
+import { forbiddenEnvReason, validateContainedEnv } from "../../sandbox/credentials.ts";
+import { ContainerNotRemovedError } from "../../sandbox/runner.ts";
+import { removeTree } from "../../sandbox/workspace-stage.ts";
 import { canonicalJson, resolveConfinedNoSymlink, sha256Text } from "../spec.ts";
 import type { GoalGroupSpec, PinnedCheckerBlob } from "../types.ts";
 import { type ArtifactEngineRunResult, artifactByteLimit, saveGroupArtifact } from "./artifacts.ts";
@@ -14,34 +18,16 @@ import type { FactoryEngineRunOptions } from "./factory.ts";
 
 // --- The environment --------------------------------------------------------------------------------------------------
 
-const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;
-/** What a name that ends in `_URL`, `_USER` and the like is about when its value gives access to something. */
-const SERVICE = "DATABASE|DB|REDIS|MONGO(?:DB)?|POSTGRES(?:QL)?|PG|MYSQL|MARIADB|AMQP|RABBITMQ|KAFKA|SMTP|MAIL|SENTRY|ELASTIC|CLICKHOUSE|SNOWFLAKE|DATADOG|STRIPE|TWILIO|SLACK|DISCORD|WEBHOOK|REGISTRY|NPM|YARN|PNPM|PYPI|CARGO|DOCKER|KUBE|SSH|TLS|SSL|CERT|KEY|DSN|CONNECTION_?STRING|NETRC|VAULT|KMS|SIGNING";
-const SECRET_ENV_RES = [
-  /SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER|^AWS_|^GITHUB_|^GH_|^GITLAB_|^OPENAI_|^ANTHROPIC_|^GEMINI_|^GOOGLE_API/i,
-  // With words in between, as in `REDIS_CACHE_URL`
-  new RegExp(`(?:${SERVICE})(?:_[A-Z0-9]+)*_(?:URL|URI|DSN|PASS|PWD|USER|CRED|KEY|CERT|AUTH|COOKIE|SESSION|TOKEN|SECRET)`, "i"),
-  /CONNECTION_?STRING|(?:^|_)DSN$/i,
-  /^(?:DATABASE_URL|REDIS_URL|MONGO_URL|MONGODB_URI|POSTGRES_URL|POSTGRESQL_URL|MYSQL_URL|AMQP_URL|PGPASSWORD|PGPASSFILE|NETRC|SSH_AUTH_SOCK|DOCKER_CONFIG|KUBECONFIG|NPM_TOKEN)$/i,
-];
-/** These decide which program runs, what it loads before its own code, where it finds its settings, or which repository git works on. */
-const EXECUTION_ENV_RE = new RegExp(`^(?:${[
-  "PATH|LD_.*|DYLD_.*|BASH_ENV|ENV|ZDOTDIR|FPATH|CDPATH|IFS|HOME|SHELL|TMPDIR|TEMP|TMP|XDG_.*",
-  "NODE_OPTIONS|NODE_PATH|NODE_EXTRA_CA_CERTS|BUN_.*|NPM_CONFIG_.*|YARN_.*|PNPM_.*",
-  "PYTHONPATH|PYTHONHOME|PYTHONSTARTUP|PYTHONUSERBASE|RUBYOPT|RUBYLIB|GEM_HOME|GEM_PATH|PERL5OPT|PERL5LIB",
-  "JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|CLASSPATH|GOPROXY|GOENV|GOPATH|RUSTC_WRAPPER|CARGO_HOME|CARGO_TARGET_DIR",
-  "SSL_CERT_FILE|SSL_CERT_DIR|CURL_HOME|GIT_.*",
-].join("|")})$`, "i");
-
 /** Throws for a variable that could hand a secret to the command or change what it runs. */
 export function validateCodeNodeEnv(allowEnv: string[] = [], envValues: Record<string, string> = {}): void {
   const refuse = (message: string): never => {
     throw new RunError("settings", message);
   };
   for (const name of [...allowEnv, ...Object.keys(envValues)]) {
-    if (!ENV_NAME_RE.test(name)) refuse(`'${name}' is not a name for an environment variable.`);
-    if (SECRET_ENV_RES.some((re) => re.test(name))) refuse(`The environment variable '${name}' may hold a secret, so a code-node cannot have it.`);
-    if (EXECUTION_ENV_RE.test(name)) refuse(`The environment variable '${name}' changes what is executed, so a code-node cannot set it.`);
+    const reason = forbiddenEnvReason(name);
+    if (reason === "name") refuse(`'${name}' is not a name for an environment variable.`);
+    if (reason === "secret") refuse(`The environment variable '${name}' may hold a secret, so a code-node cannot have it.`);
+    if (reason === "execution") refuse(`The environment variable '${name}' changes what is executed, so a code-node cannot set it.`);
   }
   for (const [name, value] of Object.entries(envValues)) {
     if (typeof value !== "string" || value.includes("\0")) refuse(`The value of the environment variable '${name}' must be a text.`);
@@ -60,8 +46,12 @@ const digestOfEnv = (resolved: Record<string, string | null>): string => sha256T
 export const computeCodeNodeEnvDigest = (allowEnv?: string[], envValues?: Record<string, string>, env?: NodeJS.ProcessEnv): string =>
   digestOfEnv(resolveCodeNodeEnv(allowEnv, envValues, env));
 
-/** Digest of everything a code-node works with. An artifact with another one must not be used again. */
-export const codeNodeInputIdentity = (baseTreeSha: string, envDigest: string, groupHash: string): string => sha256Text(baseTreeSha + envDigest + groupHash);
+/**
+ * Digest of everything a code-node works with. An artifact with another one must not be used again. In a container the image is
+ * a part of it. Without one it stays what it was before there were containers, so older artifacts still count.
+ */
+export const codeNodeInputIdentity = (baseTreeSha: string, envDigest: string, groupHash: string, isolationIdentity: string = HOST_IDENTITY): string =>
+  sha256Text(baseTreeSha + envDigest + groupHash + (isolationIdentity === HOST_IDENTITY ? "" : isolationIdentity));
 
 /** Whether a part of the path has one of these names, in any spelling that a file system takes for the same. */
 export const hasPathSegment = (relPath: string, names: string[]): boolean => foldProtectedPath(relPath).split("/").some((part) => names.includes(part));
@@ -103,7 +93,7 @@ export interface StandaloneScratch {
   baseTreeSha: string;
   /** The commit of the copy with the restored files. */
   postRestoreHead: string;
-  /** What changed in the copy since then, or null. */
+  /** What changed in the copy since then, or null. It asks git in the copy, so not after a container could write there. */
   mutation: () => string | null;
 }
 
@@ -143,19 +133,10 @@ function gitRulesOf(gitDir: string): string {
   return canonicalJson(files.map((name) => [name, fs.statSync(path.join(gitDir, name), { throwIfNoEntry: false })?.isFile() ? fs.readFileSync(path.join(gitDir, name), "base64") : null]));
 }
 
-function removeScratch(root: string): void {
-  try {
-    fs.rmSync(root, { recursive: true, force: true });
-  } catch {
-    // Some tools make their folders read-only, and then nothing in them can be deleted
-    runCommand(["chmod", "-R", "u+rwX", root]);
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-}
-
 /**
  * Runs `work` in a throwaway copy of `baseSha`. Not a worktree: that shares branches, settings and stash with the parent
- * repository. The copy is a repository of its own that does not know the parent, and it is deleted however `work` ends.
+ * repository. The copy is a repository of its own that does not know the parent, and it is deleted however `work` ends. Only
+ * when a container may still write to it, it stays.
  */
 export async function withStandaloneScratch<T>(
   opts: { workDir: string; baseSha: string; label: string; pinnedFiles?: PinnedCheckerBlob[] },
@@ -165,6 +146,7 @@ export async function withStandaloneScratch<T>(
   const root = path.join(fs.realpathSync(resolveWorktreesDir()), `${opts.label.replace(/[^a-z0-9_-]+/gi, "-").slice(0, 80)}-${crypto.randomBytes(4).toString("hex")}`);
   const top = path.join(root, "checkout");
   const tmpDir = path.join(root, "tmp");
+  let isInUse = false;
   try {
     for (const dir of [top, tmpDir]) fs.mkdirSync(dir, { recursive: true });
     const baseSha = parentGit(workDir, "rev-parse", "--verify", `${opts.baseSha}^{commit}`);
@@ -218,8 +200,11 @@ export async function withStandaloneScratch<T>(
       }
     };
     return await work({ top, cwd, tmpDir, baseSha, baseTreeSha, postRestoreHead, mutation });
+  } catch (err) {
+    isInUse = err instanceof ContainerNotRemovedError;
+    throw err;
   } finally {
-    removeScratch(root);
+    if (!isInUse) removeTree(root);
   }
 }
 
@@ -332,6 +317,8 @@ export interface CodeNodeEngineOptions extends Pick<FactoryEngineRunOptions, "wo
   groupHash: string;
   /** The commit that the command looks at. */
   baseSha: string;
+  /** Runs the command in a container without a network, where the copy is read-only. */
+  contained?: ContainedExecutionContext | null;
 }
 
 /**
@@ -343,7 +330,11 @@ export async function runManagedCodeNodeGroup(opts: CodeNodeEngineOptions): Prom
   const { group, groupHash, store, goalRunId: runId, planRevision, workDir } = opts;
   const node = group.code_node;
   if (group.engine !== "code-node" || !node) throw new RunError("settings", `Group '${group.id}' has no 'code_node' to run.`);
+  const { contained } = opts;
   const resolvedEnv = resolveCodeNodeEnv(node.allow_env, node.env_values);
+  const setEnv = Object.fromEntries(Object.entries(resolvedEnv).filter((entry): entry is [string, string] => entry[1] !== null));
+  const envName = `Code node '${group.id}'`;
+  if (contained) validateContainedEnv(Object.keys(resolvedEnv), setEnv, envName);
   const totals = () => ({ repairsUsed: 0, spentUsd: store.totalCommittedSpendUsd(runId) });
   const blocked = (reason: string, problemCode: ArtifactEngineRunResult["problemCode"] = "check-failed"): ArtifactEngineRunResult =>
     ({ status: "BLOCKED", problemCode, reason: `Code node '${group.id}': ${reason}`, ...totals() });
@@ -365,14 +356,21 @@ export async function runManagedCodeNodeGroup(opts: CodeNodeEngineOptions): Prom
         PYTHONDONTWRITEBYTECODE: "1",
         NO_COLOR: "1",
         CI: "1",
-        ...Object.fromEntries(Object.entries(resolvedEnv).filter((entry): entry is [string, string] => entry[1] !== null)),
+        ...setEnv,
       };
       const timeoutMs = Math.min(node.timeout_ms ?? DEFAULT_TIMEOUT_MS, MAX_CODE_NODE_TIMEOUT_MS);
       const maxBytes = artifactByteLimit(node.max_output_bytes);
       opts.onEvent?.(`Running code node '${group.id}': ${JSON.stringify(node.argv)}`);
       const run = await opts.governor.withHeavySlot(
         { targetDir: workDir, owner: `code-node:${group.id}`, runId, groupId: group.id, maxParallel: opts.maxParallel, signal: opts.signal },
-        (lease) => runGroup(node.argv, { cwd: scratch.cwd, env, timeoutMs, maxBytes, signal: opts.signal, onSpawn: (pid) => lease.attachWorker?.(pid) }),
+        async (lease): Promise<CommandRun> => {
+          const limits = { timeoutMs, signal: opts.signal, onSpawn: (pid: number) => lease.attachWorker?.(pid) };
+          if (!contained) return runGroup(node.argv, { cwd: scratch.cwd, env, maxBytes, ...limits });
+          const ran = await runContainedCommand(contained, {
+            argv: node.argv, mountDir: scratch.top, cwd: scratch.cwd, readOnly: true, env: { values: setEnv, where: envName }, ownEnv: { PYTHONDONTWRITEBYTECODE: "1" }, maxStdoutBytes: maxBytes, ...limits,
+          });
+          return { ...ran, stderrTail: ran.stderr.trim().slice(-STDERR_TAIL_BYTES), incomplete: false };
+        },
       );
       if (run.aborted) stopWhenAborted();
 
@@ -387,11 +385,11 @@ export async function runManagedCodeNodeGroup(opts: CodeNodeEngineOptions): Prom
       if (run.exitCode !== 0) return blocked(`the command ended with exit code ${run.exitCode}.${said}`);
       if (run.incomplete) return blocked("something that the command started kept its output open, so the output may not be complete.");
 
-      const inputIdentitySha = codeNodeInputIdentity(scratch.baseTreeSha, digestOfEnv(resolvedEnv), groupHash);
+      const inputIdentitySha = codeNodeInputIdentity(scratch.baseTreeSha, digestOfEnv(resolvedEnv), groupHash, isolationIdentityOf(contained));
       const { baseSha, baseTreeSha } = scratch;
       const saved = saveGroupArtifact({
         stateDir: store.stateDir, runId, planRevision, groupId: group.id, engine: group.engine, format: node.artifact_format ?? "markdown",
-        content: run.stdout, baseSha, baseTreeSha, groupHash, inputIdentitySha, maxOutputBytes: node.max_output_bytes,
+        content: run.stdout, baseSha, baseTreeSha, groupHash, inputIdentitySha, maxOutputBytes: node.max_output_bytes, ...(contained ? { isolationIdentity: contained.identity } : {}),
       });
       return {
         status: "READY_FOR_VERIFICATION", candidateSha: baseSha, candidateTreeSha: baseTreeSha,

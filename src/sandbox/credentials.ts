@@ -1,6 +1,58 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { RunError } from "../factory/problems.ts";
+
+// --- Variables that nobody may pass on ----------------------------------------------------------------------------------
+
+const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;
+/** What a name that ends in `_URL`, `_USER` and the like is about when its value gives access to something. */
+const SERVICE = "DATABASE|DB|REDIS|MONGO(?:DB)?|POSTGRES(?:QL)?|PG|MYSQL|MARIADB|AMQP|RABBITMQ|KAFKA|SMTP|MAIL|SENTRY|ELASTIC|CLICKHOUSE|SNOWFLAKE|DATADOG|STRIPE|TWILIO|SLACK|DISCORD|WEBHOOK|REGISTRY|NPM|YARN|PNPM|PYPI|CARGO|DOCKER|KUBE|SSH|TLS|SSL|CERT|KEY|DSN|CONNECTION_?STRING|NETRC|VAULT|KMS|SIGNING";
+const SECRET_ENV_RES = [
+  /SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER|^AWS_|^GITHUB_|^GH_|^GITLAB_|^OPENAI_|^ANTHROPIC_|^GEMINI_|^GOOGLE_API/i,
+  // With words in between, as in `REDIS_CACHE_URL`
+  new RegExp(`(?:${SERVICE})(?:_[A-Z0-9]+)*_(?:URL|URI|DSN|PASS|PWD|USER|CRED|KEY|CERT|AUTH|COOKIE|SESSION|TOKEN|SECRET)`, "i"),
+  /CONNECTION_?STRING|(?:^|_)DSN$/i,
+  /^(?:DATABASE_URL|REDIS_URL|MONGO_URL|MONGODB_URI|POSTGRES_URL|POSTGRESQL_URL|MYSQL_URL|AMQP_URL|PGPASSWORD|PGPASSFILE|NETRC|SSH_AUTH_SOCK|DOCKER_CONFIG|KUBECONFIG|NPM_TOKEN)$/i,
+];
+/** These decide which program runs, what it loads before its own code, where it finds its settings, or which repository git works on. */
+const EXECUTION_ENV_RE = new RegExp(`^(?:${[
+  "PATH|LD_.*|DYLD_.*|BASH_ENV|ENV|ZDOTDIR|FPATH|CDPATH|IFS|HOME|SHELL|TMPDIR|TEMP|TMP|XDG_.*",
+  "NODE_OPTIONS|NODE_PATH|NODE_EXTRA_CA_CERTS|BUN_.*|NPM_CONFIG_.*|YARN_.*|PNPM_.*",
+  "PYTHONPATH|PYTHONHOME|PYTHONSTARTUP|PYTHONUSERBASE|RUBYOPT|RUBYLIB|GEM_HOME|GEM_PATH|PERL5OPT|PERL5LIB",
+  "JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|CLASSPATH|GOPROXY|GOENV|GOPATH|RUSTC_WRAPPER|CARGO_HOME|CARGO_TARGET_DIR",
+  "SSL_CERT_FILE|SSL_CERT_DIR|CURL_HOME|GIT_.*",
+].join("|")})$`, "i");
+/** For a container also: which engine a program talks to, and the way around our proxy. */
+const CONTAINER_ENV_RE = /^(?:DOCKER_.*|PODMAN_.*|CONTAINERS?_.*|(?:HTTPS?|FTP|ALL|NO)_PROXY)$/i;
+
+/** Why a variable must not be given to a command of the project. Null: it may have it. */
+export function forbiddenEnvReason(name: string, inContainer = false): "name" | "secret" | "execution" | null {
+  if (!ENV_NAME_RE.test(name)) return "name";
+  if (SECRET_ENV_RES.some((re) => re.test(name))) return "secret";
+  return EXECUTION_ENV_RE.test(name) || (inContainer && CONTAINER_ENV_RE.test(name)) ? "execution" : null;
+}
+
+/**
+ * For everything that the project's files want to have in a container: `pass_env`, `allow_env`, `env_values`. Throws for a name
+ * that may hold a secret or change what is executed, and for a value that cannot be a line of an `--env-file`.
+ */
+export function validateContainedEnv(names: readonly string[], values: Readonly<Record<string, string>>, where: string): void {
+  for (const name of [...names, ...Object.keys(values)]) {
+    const reason = forbiddenEnvReason(name, true);
+    if (reason === "name") throw new RunError("settings", `${where}: '${name}' is not a name for an environment variable.`);
+    if (reason === "secret") throw new RunError("settings", `${where}: the environment variable '${name}' may hold a secret, so no container gets it from the project's settings.`);
+    if (reason === "execution") throw new RunError("settings", `${where}: the environment variable '${name}' changes what is executed or how the container is confined, so it cannot be set.`);
+  }
+  for (const [name, value] of Object.entries(values)) assertEnvLine(name, value, where);
+}
+
+/** An `--env-file` has one variable on a line and no way to quote. */
+export function assertEnvLine(name: string, value: string, where: string): void {
+  if (typeof value !== "string" || /[\0\r\n]/.test(value)) throw new RunError("settings", `${where}: the value of the environment variable '${name}' must be a text of one line.`);
+}
+
+// --- What an agent needs to reach its model -------------------------------------------------------------------------------
 
 export type SandboxProviderKind = "playwright" | "claude" | "codex" | "antigravity" | "generic";
 

@@ -10,6 +10,7 @@ import type { WorkerBrief, WorkerDriver, WorkerResult } from "../../factory/type
 import { loadProject } from "../../loader.ts";
 import { checkCrossVendorReview, resolveRoleDriver, resolveRoleModel, type RoleFlag } from "../../models.ts";
 import { runCommand } from "../../run-command.ts";
+import type { ContainedExecutionContext } from "../../sandbox/contained.ts";
 import type { FactoryDriverId, FactoryPresetId, LoadedProject } from "../../types.ts";
 import { createGoalMeteredDriver, type GoalLaneOptions, goalStepId, readonlyCallDigest } from "../metered-driver.ts";
 import { DEFAULT_GROUP_ID, type GoalStore } from "../store.ts";
@@ -82,6 +83,8 @@ export interface FactoryEngineRunOptions extends GoalLaneOptions {
   attachedSpecialistLenses?: string[];
   /** The group's `file_hints`. With its output paths they say which other lenses count. */
   groupFileHints?: string[];
+  /** Where everything of the group runs. Null: on this computer. Left out: Factory finds it out itself. */
+  contained?: ContainedExecutionContext | null;
   onEvent?: (msg: string) => void;
 }
 
@@ -395,6 +398,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
       model: reviewerModel.model,
       effort: reviewerModel.effort,
       cwd: ctx.workDir,
+      baseSha: ctx.baseSha,
       workerPreamblePath: ".sdd/constitution.md",
       taskId: ctx.taskId,
       outputPaths: ctx.outputPaths,
@@ -479,6 +483,7 @@ export async function runManagedFactoryEngine(opts: FactoryEngineRunOptions): Pr
     roleDrivers: effectiveRoleDrivers,
     roleDriverInstances: Object.keys(effectiveRoleDriverInstances).length > 0 ? effectiveRoleDriverInstances : undefined,
     mockHandler: opts.mockHandler,
+    contained: opts.contained,
     governor: opts.governor,
     preset: opts.preset,
     model: effectiveModelFlag,

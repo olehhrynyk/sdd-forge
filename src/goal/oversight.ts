@@ -6,6 +6,7 @@ import type { ResourceGovernor } from "../factory/resource-governor.ts";
 import type { WorkerDriver } from "../factory/types.ts";
 import { loadProject } from "../loader.ts";
 import { checkCrossVendorReview, resolveRoleModel } from "../models.ts";
+import { type ContainedExecutionContext, sandboxConfigOf } from "../sandbox/contained.ts";
 import { listAvailableSpecialistLenses } from "../specialist-lenses.ts";
 import { type ConflictAgentModel, resolveMergeConflict } from "./conflict-resolver.ts";
 import type { RunGoalOptions } from "./coordinator.ts";
@@ -32,6 +33,8 @@ export interface Oversight {
   spec: GoalSpec;
   /** For a goal that nobody watches. */
   unattendedGuard?: GoalUnattendedSpendGuard;
+  /** Where the agents run. Null: on this computer. */
+  contained: ContainedExecutionContext | null;
 }
 
 const runOf = ({ store, spec }: Oversight): GoalRunRecord => store.getRun(spec.id)!;
@@ -49,14 +52,15 @@ function agentFor(o: Oversight, role: string, work: { groupId: string; initiativ
   const tool = roles.roleDriverInstances[role] ?? createDriver(id, opts.mockHandler);
   const { model, chosen, effort } = resolveRoleModel(project, role, id, roles);
   const { runId, planRevision, limitUsd } = runOf(o);
-  const { sandbox, mcp_policy: mcpPolicy } = project.config.factory ?? {};
+  const { mcp_policy: mcpPolicy } = project.config.factory ?? {};
+  const { contained } = o;
   const driver = createGoalMeteredDriver({
     driver: {
       id,
       dispatch: async (brief) => {
         try {
           // As Factory does it for its own workers
-          return await tool.dispatch({ ...brief, ...(sandbox ? { sandbox } : {}), ...(mcpPolicy ? { mcpPolicy } : {}) });
+          return await tool.dispatch({ ...brief, ...(mcpPolicy ? { mcpPolicy } : {}) });
         } catch (err) {
           const missing = notInstalled(err, brief);
           throw missing ? new RunError("environment", missing.summary) : err;
@@ -65,7 +69,9 @@ function agentFor(o: Oversight, role: string, work: { groupId: string; initiativ
     },
     store, runId, planRevision, limitUsd, governor, unattendedGuard: o.unattendedGuard, ...work, ledger: { rootDir, project: project.config.project.id },
   });
-  return { driver, model: { model, modelChosen: chosen, effort } };
+  // Around the meter, so that a saved answer is looked up with it
+  const placed: WorkerDriver = contained ? { id, dispatch: (brief) => driver.dispatch({ ...brief, contained, sandbox: sandboxConfigOf(contained) }) } : driver;
+  return { driver: placed, model: { model, modelChosen: chosen, effort } };
 }
 
 // --- Notes of a person ------------------------------------------------------------------------------------------------

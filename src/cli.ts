@@ -134,7 +134,7 @@ import {
   setActiveProject,
   whyPersonMerges,
 } from "./loader.ts";
-import { findFlagProblems, readEmptyValue, readGoalFlags, readGoalSwitches, readTieBreakerFlag, readWebhookSecret, SWITCHES } from "./cli-flags.ts";
+import { findFlagProblems, readContainmentFlags, readEmptyValue, readGoalFlags, readGoalSwitches, readTieBreakerFlag, readWebhookSecret, SWITCHES } from "./cli-flags.ts";
 import { finishFix } from "./fix-finish.ts";
 import { listOpenFixes, openNotes, startFix } from "./fix.ts";
 import { configuredRoleDrivers, findModelProblems, lookUpLatest, type ModelRunOptions, parseRoleFlag } from "./models.ts";
@@ -271,17 +271,17 @@ Usage:
   bun src/cli.ts observe [scan [--path <file or folder>] | show <id> [--path <file or folder>] | label <id> <new|known|false> | stats]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
   bun src/cli.ts fix "<what to fix>" [file ...] [--id DATA-42] [--driver <id>] [--model <m>] [--base <branch>] [--no-run] [--yes] [--root <dir>]
-  bun src/cli.ts fix [--id <id> | --approve <id> | --done [file ...]] [--root <dir>]
+  bun src/cli.ts fix [--id <id> | --approve <id> | --done [file ...]] [--root <dir>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>]
   bun src/cli.ts models [--model <m>] [--effort <e>] [--preset <demo|prod>] [--driver <id>] [--refresh] [--json] [--root <dir>]
   bun src/cli.ts estimate [--model <m>] [--effort <e>] [--driver <claude-cli|codex-cli|antigravity-cli|openhands|mock>] [--preset <demo|prod>] [--initiative <id>] [--json] [--root <dir>]
   bun src/cli.ts cost [--days <n>] [--no-sessions] [--json] | steps --sizes <small=3,large=1> [--model <m>] | now [--root <dir>]
   bun src/cli.ts goal init --id <id> [--title "<t>"] [--goal "<g>"] [--base <branch>] [--max-cost <usd>]
-  bun src/cli.ts goal plan --id <id> --architect [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--driver <id>] [--max-cost <usd>] [--unattended] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--json]
+  bun src/cli.ts goal plan --id <id> --architect [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--driver <id>] [--max-cost <usd>] [--unattended] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--json]
   bun src/cli.ts goal plan --id <id> --command "<argv>" [--pin <files>] [--test-ids <ids>] [--reporter-kind <kind>] [--reporter-out <file>]
   bun src/cli.ts goal approve --id <id> [--gate <gate_plan|gate_oss_adoption|gate_group_oversize|gate_6_promote|gate_open_pr|outcome:<id>>] [--actor <name>] [--group <id>] [--allow-manifests <files>] [--allow-lockfile-hash <path>=<sha256>,...] [--ack-baseline-pass] [--allow-pin-update] [--expires-in <hours>] [--note "<why>"]
-  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--observer-mode <fast_path|adaptive|every_step>] [--auto-resolve-conflicts] [--review-tie-breaker=<true|false>] [--record-evidence <off|on_ui_failure|on_escalation>] [--stop-at <HH:MM>] [--no-proof-cache] [--unattended] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--json]
-  bun src/cli.ts goal wake --event <file|-> [--provider <github|gitlab>] [--secret-env <NAME> (--signature <X-Hub-Signature-256> | --token <X-Gitlab-Token>)] [--event-type <type>] [--delivery-id <id>] [--dry-run] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--driver <id>] [--json]
-  bun src/cli.ts goal watch --secret-env <NAME> [--provider <github|gitlab>] [--host <127.0.0.1|::1>] [--port <n>] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--driver <id>]
+  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--observer-mode <fast_path|adaptive|every_step>] [--auto-resolve-conflicts] [--review-tie-breaker=<true|false>] [--record-evidence <off|on_ui_failure|on_escalation>] [--stop-at <HH:MM>] [--no-proof-cache] [--unattended] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--json]
+  bun src/cli.ts goal wake --event <file|-> [--provider <github|gitlab>] [--secret-env <NAME> (--signature <X-Hub-Signature-256> | --token <X-Gitlab-Token>)] [--event-type <type>] [--delivery-id <id>] [--dry-run] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--driver <id>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--json]
+  bun src/cli.ts goal watch --secret-env <NAME> [--provider <github|gitlab>] [--host <127.0.0.1|::1>] [--port <n>] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--driver <id>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>]
   bun src/cli.ts goal reopen <id> [--group <id>] [--provider <github|gitlab>] [--remote <name>]
   bun src/cli.ts goal steer <id> --note "<guidance>" [--group <groupId>] [--actor <name>] [--json]
   bun src/cli.ts goal status --id <id> [--json]
@@ -568,25 +568,6 @@ async function runFactoryCommand(
     }
   }
 
-  const rawSandboxFlag = typeof flags.sandbox === "string" ? flags.sandbox.trim().toLowerCase() : undefined;
-  if (rawSandboxFlag && rawSandboxFlag !== "host" && rawSandboxFlag !== "docker" && rawSandboxFlag !== "podman") {
-    console.error(`Invalid --sandbox '${rawSandboxFlag}' (expected host|docker|podman).`);
-    process.exit(1);
-  }
-  const rawSandboxRuntime =
-    typeof flags["sandbox-runtime"] === "string" ? flags["sandbox-runtime"].trim().toLowerCase() : undefined;
-  if (rawSandboxRuntime && rawSandboxRuntime !== "runc" && rawSandboxRuntime !== "runsc") {
-    console.error(`Invalid --sandbox-runtime '${rawSandboxRuntime}' (expected runc|runsc).`);
-    process.exit(1);
-  }
-  const sandboxOverride =
-    rawSandboxFlag || rawSandboxRuntime
-      ? {
-          mode: (rawSandboxFlag as "host" | "docker" | "podman") ?? "host",
-          ...(rawSandboxRuntime ? { runtime: rawSandboxRuntime as "runc" | "runsc" } : {}),
-        }
-      : undefined;
-
   const res = await runFactory({
     rootDir,
     initiativeId,
@@ -603,7 +584,7 @@ async function runFactoryCommand(
     baseBranch: typeof flags.base === "string" ? flags.base : undefined,
     autonomyRung: rungFlag,
     ifChanged: ifChangedFlag,
-    ...(sandboxOverride ? { sandbox: sandboxOverride } : {}),
+    containment: readContainmentFlags(flags),
     scoutSkills: Boolean(flags["scout-skills"]) ? true : undefined,
     skillScoutHook:
       typeof flags["scout-hook"] === "string"
@@ -706,7 +687,7 @@ async function runFixCommand(rootDir: string, cwd: string, args: string[], flags
   const open = listOpenFixes(rootDir);
 
   if (flags.done) {
-    const res = await finishFix(rootDir, { id: idFlag, files: args.length > 0 ? args : undefined, actor }, cwd);
+    const res = await finishFix(rootDir, { id: idFlag, files: args.length > 0 ? args : undefined, actor, containment: readContainmentFlags(flags) }, cwd);
     console.log(`${res.id}: ${res.title}`);
     if (res.files.length > 0) console.log(`  Changed: ${res.files.join(", ")}`);
     for (const note of res.notes) console.log(`  ${note}`);
@@ -855,6 +836,7 @@ async function runWakeupCommand(subcommand: "wake" | "watch", rootDir: string, f
       preset: text("preset") as FactoryPresetId | undefined,
       model: typeof flags.model === "string" ? parseRoleFlag("--model", flags.model) : undefined,
       effort: typeof flags.effort === "string" ? parseRoleFlag("--effort", flags.effort) : undefined,
+      ...readContainmentFlags(flags),
     },
     onEvent: (msg: string) => (on.json ? console.error(msg) : console.log(msg)),
   };
@@ -1049,6 +1031,7 @@ async function main() {
           unattended: on.unattended,
           maxRuns24h: chosen.maxRuns24h,
           maxCost24hUsd: chosen.maxCost24hUsd,
+          ...readContainmentFlags(flags),
           deliveryMode: chosen.deliveryMode,
           deliveryProvider: chosen.deliveryProvider,
           remote,
@@ -1165,7 +1148,7 @@ async function main() {
         console.log(`  group ${g.groupId} [${g.engine}]: ${g.status}${g.headSha ? ` @ ${g.headSha.slice(0, 8)}` : ""}${g.branchName ? ` on ${g.branchName}, not merged into the goal yet` : ""}`);
       }
       for (const p of st.proofs) {
-        console.log(`  outcome ${p.outcomeId}: ${p.verdict}${p.reusedFromCache ? " (cached tree)" : ""} — ${p.summary}`);
+        console.log(`  outcome ${p.outcomeId}: ${p.verdict}${p.reusedFromCache ? " (cached tree)" : ""}${p.details.isolationIdentity ? ` (in a container, network: ${String(p.details.networkEnforcement)})` : ""} — ${p.summary}`);
       }
       for (const line of describeApprovalEnds(st.approvals)) console.log(line);
       for (const line of describeOversight(st)) console.log(line);
@@ -1193,6 +1176,7 @@ async function main() {
           notes: typeof flags.note === "string" ? flags.note : undefined,
           ackBaselinePass: on["ack-baseline-pass"],
           allowPinUpdate: on["allow-pin-update"],
+          ...readContainmentFlags(flags),
         });
         console.log(`Approved plan (${promoted.approval.executionPlanSha.slice(0, 12)}) for '${goalId}' rev=${promoted.run.planRevision} by ${promoted.approval.actor}.`);
         return;
@@ -1859,7 +1843,7 @@ async function main() {
         typeof flags["verifier-driver"] === "string" ? (flags["verifier-driver"] as FactoryDriverId) : undefined,
         typeof flags["answerer-driver"] === "string" ? (flags["answerer-driver"] as FactoryDriverId) : undefined,
       ];
-      const report = runFactoryDoctor(rootDir, project, { driverOverrides });
+      const report = runFactoryDoctor(rootDir, project, { driverOverrides, containment: readContainmentFlags(flags) });
       if (flags.json) {
         console.log(JSON.stringify(report, null, 2));
       } else {

@@ -9,6 +9,8 @@ import { FRAMEWORK_ROOT } from "../../framework.ts";
 import { loadProject } from "../../loader.ts";
 import { resolveRoleModel, type RoleFlag } from "../../models.ts";
 import { resolveSpecialistLenses } from "../../specialist-lenses.ts";
+import { sandboxConfigOf } from "../../sandbox/contained.ts";
+import { readRegularFileBounded } from "../../sandbox/workspace-stage.ts";
 import { SpendLimitReached } from "../../spend/limit.ts";
 import type { FactoryDriverId, LoadedProject } from "../../types.ts";
 import { createGoalMeteredDriver } from "../metered-driver.ts";
@@ -128,7 +130,7 @@ function readReport(cwd: string, reportPath: string, format: ArtifactFormat, max
   }
   if (!stat.isFile()) throw new RunError("check-failed", `The report '${reportPath}' is not a regular file.`);
   if (stat.size > maxBytes) throw new RunError("check-failed", `The report '${reportPath}' has ${stat.size} bytes, more than the ${maxBytes} that are allowed.`);
-  return fs.readFileSync(file, "utf8");
+  return readRegularFileBounded(file, maxBytes).toString("utf8");
 }
 
 const USED_UP_RE = /insufficient_quota|quota exceeded|usage limit|hit your (?:\S+ )?limit|credit balance is too low/i;
@@ -212,7 +214,7 @@ export async function runManagedPocGroup(opts: PocEngineOptions): Promise<Artifa
         runId, taskId: group.id, role: "implementer", stage: "poc", cwd,
         model: model.model, modelChosen: model.chosen, effort: model.effort,
         accessMode: "edit" as const, timeoutMs,
-        mcpPolicy: project.config.factory?.mcp_policy, sandbox: project.config.factory?.sandbox,
+        mcpPolicy: project.config.factory?.mcp_policy, ...(opts.contained ? { contained: opts.contained, sandbox: sandboxConfigOf(opts.contained) } : opts.contained === null ? {} : { sandbox: project.config.factory?.sandbox }),
         workerPreamblePath: ".sdd/constitution.md",
         pointers: [...new Set([".sdd/constitution.md", ...pointers, ...checklists])],
         inlineContext: [

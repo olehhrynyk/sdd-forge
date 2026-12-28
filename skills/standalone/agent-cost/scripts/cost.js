@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: d3de85b0d825a94c85d497baac0d6a97d0f9a8d8def450ee07fe1fa8a39f27c5
-// body-sha256: fdf25e606b4ffa759f0e85317a7329a1df8e29a26b441e3b24f14d384453059a
+// source-sha256: 7fc6461f065669b2128b2b84ac3331f266e0ee766bf6bb2ce07e3953b2af54bb
+// body-sha256: 39f32a3b4ded2887bb3252a75fe52432976f9915b13ddd716908066f59112841
 // bun-version: 1.3.14
 // @bun
 
@@ -270,8 +270,35 @@ function readOutputFile(fd) {
   return output.subarray(0, at);
 }
 
+// src/sandbox/host-guard.ts
+import { AsyncLocalStorage as AsyncLocalStorage2 } from "async_hooks";
+var scope = new AsyncLocalStorage2;
+var isContainedRun = () => scope.getStore() === true;
+var SAFE_GIT_CONFIG_FLAGS = [
+  "core.hooksPath=/dev/null",
+  "core.fsmonitor=false",
+  "core.sshCommand=false",
+  "protocol.ext.allow=never",
+  "filter.lfs.smudge=",
+  "filter.lfs.clean=",
+  "filter.lfs.process=",
+  "filter.lfs.required=false"
+].flatMap((setting) => ["-c", setting]);
+var NETWORK_VERBS = new Set(["fetch", "push", "pull", "clone", "ls-remote", "remote"]);
+var DIFF_VERBS = new Set(["diff", "diff-tree", "diff-index", "log", "show"]);
+var OPTIONS_WITH_VALUE = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
+function withSafeGitFlags(args) {
+  let at = 0;
+  while (at < args.length && args[at].startsWith("-"))
+    at += OPTIONS_WITH_VALUE.has(args[at]) ? 2 : 1;
+  const verb = args[at];
+  const flags = NETWORK_VERBS.has(verb) ? SAFE_GIT_CONFIG_FLAGS.flatMap((flag, i) => i % 2 === 0 && SAFE_GIT_CONFIG_FLAGS[i + 1] !== "core.sshCommand=false" ? [flag, SAFE_GIT_CONFIG_FLAGS[i + 1]] : []) : SAFE_GIT_CONFIG_FLAGS;
+  return [...args.slice(0, at), ...flags, ...args.slice(at, at + 1), ...DIFF_VERBS.has(verb) ? ["--no-ext-diff"] : [], ...args.slice(at + 1)];
+}
+
 // src/run-command.ts
-function runCommand(command, options = {}) {
+function runCommand(asked, options = {}) {
+  const command = asked[0] === "git" && isContainedRun() ? ["git", ...withSafeGitFlags(asked.slice(1))] : asked;
   const stdout = openOutputFile();
   const stderr = openOutputFile();
   try {

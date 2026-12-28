@@ -73,6 +73,8 @@ beforeAll(() => {
   write(CHECKER, CHECK);
   tools({});
   git(["init", "-q", "-b", "main"]);
+  // Or git packs the repository in the background while a test clones it
+  for (const key of ["gc.auto", "maintenance.auto"]) git(["config", key, key === "gc.auto" ? "0" : "false"]);
   commitAll("init");
 });
 afterAll(() => fs.rmSync(template, { recursive: true, force: true }));

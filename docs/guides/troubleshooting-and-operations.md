@@ -188,6 +188,7 @@ data-products/<domain>/<product>/
 | **Need chronological proof of what ran and when** | `tail -n 30 .sdd/audit/<initiative>.tsv` and `.sdd/audit/factory-timeline.json` | Every worker dispatch, phase review, fix cycle, gate approval, reconciliation checksum, and PR merge is logged with timestamps, actors, verdicts, and redacted details. |
 | **An implementer missed a requirement or built the wrong thing** | Inspect `.sdd/audit/slices/<runId>-T-XX.md` and the task's `spec_refs` / `output_paths` in `.sdd/context.yaml` | Confirm the task maps all required `REQ-*` IDs in `spec_refs` and declares every file it needs in `output_paths`; re-run `bun run compile` before resuming. |
 | **A previously approved gate or review suddenly went `STALE` / re-prompted** | Check `invalidated_reason` under `.sdd/context.yaml#gates` or `#phase_reviews` | Expected safety behavior: an upstream artifact (or `inputs/` file SHA-256) changed after approval. Review the updated artifact and re-approve or let `--rung draft` re-verify. |
+| **"The container ... could not be removed"** in a contained run | `docker ps -a --filter label=sdd.managed=true` | Its copy was kept and nothing of it was used. Remove the container with `docker rm -f <name>` and resume; then delete the folder that the message names |
 | **Stage 6 live verifier failed on outbound HTTP or `localhost` socket inside Codex** | Inspect `factory-timeline.json` (`failureKind` / `runtime_verify:sandbox_fallback`) | SDD Forge automatically detects Seatbelt/sandbox network & socket errors and retries once with `factory.verifier_fallback_driver`. Pin `factory.verifier_fallback_driver: "claude-cli"` in `.sdd/config.yaml` or pass `--verifier-driver claude-cli`. |
 | **Token spend looks high or scheduled runs keep failing** | `bun run factory retro` + `.sdd/audit/factory-runs.tsv` | Inspect `re-read/cache share %`, top expensive steps (`[SLICE]` / `[SCRIPT]` tags), Harness vs. Graph failure attribution, and ensure scheduled jobs pass `--if-changed`. |
 | **`compile:check` failed in CI** | `bun run compile -- --check` | Someone hand-edited a generated projection (`.claude/`, `.agents/`, `openspec/`, etc.) or forgot to recompile after editing `.sdd/`. Run `bun run compile` and commit the synced output. |
@@ -212,9 +213,10 @@ bun run ui
 bun run ui -- --control --open
 bun run ui -- --export ./reports/factory-replay.html
 
-# 3b. Opt-in container + egress-filtered worker sandbox (zero Docker required by default)
-docker build -f assets/sandbox/Dockerfile.worker -t sdd-forge-worker:local .
-bun run factory run -- --sandbox docker            # or --sandbox podman; add --sandbox-runtime runsc on Linux with gVisor
+# 3b. Opt-in: agents, tests and checks in containers, or not at all (zero Docker required by default)
+docker build -f assets/sandbox/Dockerfile.worker -t sdd-forge-worker:local --build-arg AGENT_PACKAGES="@anthropic-ai/claude-code" .
+bun run factory doctor -- --isolation contained    # is the engine there, the image, and the agent's tool in it?
+bun run factory run -- --isolation contained       # or --sandbox docker|podman; add --sandbox-runtime runsc on Linux with gVisor
 
 # 4. Detailed state machine, active in-flight workers & next deterministic action for the active product
 bun run factory status

@@ -3,7 +3,9 @@ import path from "node:path";
 import { listMcpToolsSync, type McpServerSpec } from "../mcp-client.ts";
 import { configuredRoleDrivers } from "../models.ts";
 import { runCommand } from "../run-command.ts";
-import { probeSandboxCapabilities, type SandboxCapabilitiesReport, type SyncProbeRunner } from "../sandbox/runner.ts";
+import { assertContainedDriver, type ContainedExecutionContext, type ContainedPolicy, type ContainmentRequest, resolveContainedPolicy } from "../sandbox/contained.ts";
+import { DEFAULT_WORKER_IMAGE, defaultSyncProbe, missingImageText, type NetworkEnforcement, probeSandboxCapabilities, type SandboxCapabilitiesReport, SANDBOX_REQUIRED_BUDGET_MS, type SyncProbeRunner } from "../sandbox/runner.ts";
+import { DIGEST_RE } from "../sandbox/settings.ts";
 import type { FactoryDriverId, FactoryMcpPolicyConfig, LoadedProject } from "../types.ts";
 
 export type PreflightStatus = "PASS" | "WARN" | "FAIL";
@@ -48,9 +50,16 @@ export interface FactoryDoctorReport {
   durationMs: number;
   drivers: DriverPreflightCheck[];
   mcpServers: McpServerPreflightCheck[];
-  sandbox?: SandboxCapabilitiesReport;
+  sandbox?: SandboxCapabilitiesReport & {
+    runtime: string;
+    image: string;
+    /** How the network of each kind of container is confined. `proxy-env-only` is a setting that a program may ignore. */
+    networkEnforcement: { commands: NetworkEnforcement; agents: NetworkEnforcement | "refused" };
+  };
   warnings: string[];
   failures: string[];
+  /** What was left out on purpose. */
+  notices: string[];
 }
 
 export interface ResolvedMcpTools {
@@ -58,6 +67,9 @@ export interface ResolvedMcpTools {
   deniedTools: string[];
   warnings: string[];
 }
+
+/** The servers in `.mcp.json` are programs of the project, and an agent's tool would start them next to itself. */
+export const NO_MCP_WHEN_CONTAINED = "The MCP servers of the project are not started in a contained run, so agents have none of their tools.";
 
 const DEFAULT_READONLY_SERVER_RE = /readonly|sqlite|read_only|metadata|catalog|codegraph|graphify|context_graph/i;
 
@@ -188,10 +200,12 @@ export function resolveAllowedMcpTools(
   cwd: string,
   accessMode: "edit" | "verify" | "readonly",
   policy?: FactoryMcpPolicyConfig,
+  opts: { contained?: boolean } = {},
 ): ResolvedMcpTools {
   const allowedTools: string[] = [];
   const deniedTools: string[] = [];
   const warnings: string[] = [];
+  if (opts.contained) return { allowedTools, deniedTools, warnings: [NO_MCP_WHEN_CONTAINED] };
 
   const mcpPath = path.join(cwd, ".mcp.json");
   if (!fs.existsSync(mcpPath)) {
@@ -476,10 +490,28 @@ export function runFactoryDoctor(
     sandboxProbe?: SyncProbeRunner;
     noCache?: boolean;
     env?: Record<string, string | undefined>;
+    /** Of the run that asks. Left out: what this computer and the project require is looked up. */
+    contained?: ContainedExecutionContext | null;
+    /** `--isolation` and `--sandbox...` of the command line. */
+    containment?: ContainmentRequest;
   },
 ): FactoryDoctorReport {
   const start = performance.now();
   const factoryCfg = project.config.factory;
+  const warnings: string[] = [];
+  const failures: string[] = [];
+  const notices: string[] = [];
+  let policy: ContainedPolicy | undefined = opts?.contained?.policy;
+  if (opts?.contained === undefined) {
+    try {
+      policy = resolveContainedPolicy({ project: factoryCfg?.sandbox, cli: opts?.containment });
+    } catch (err) {
+      failures.push(`[sandbox:settings] ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  const isContained = policy?.tier === "contained";
+  const sandboxProbe = opts?.sandboxProbe ?? opts?.contained?.probeRunner;
+  const cap = isContained ? probeSandboxCapabilities({ preferredEngine: policy!.engine, runtime: policy!.runtime, image: policy!.image, probeRunner: sandboxProbe }) : undefined;
   const driverSet = new Set<FactoryDriverId>();
 
   const primary = opts?.driverOverrides?.[0] ?? factoryCfg?.driver ?? "mock";
@@ -496,6 +528,10 @@ export function runFactoryDoctor(
 
   const drivers: DriverPreflightCheck[] = [];
   for (const d of driverSet) {
+    if (isContained) {
+      drivers.push(checkContainedDriver(d, cap!, sandboxProbe));
+      continue;
+    }
     drivers.push(
       checkDriverHarness(d, {
         cwd: rootDir,
@@ -507,23 +543,16 @@ export function runFactoryDoctor(
     );
   }
 
-  const mcpServers = checkMcpServersPreflight(rootDir, factoryCfg?.mcp_policy, {
-    timeoutMs: opts?.mcpTimeoutMs,
-    mcpLister: opts?.mcpLister,
-  });
+  // Also when nobody can tell what was asked for: these are programs of the project
+  const startsNothing = isContained || (policy === undefined && opts?.contained === undefined);
+  const mcpServers = startsNothing
+    ? []
+    : checkMcpServersPreflight(rootDir, factoryCfg?.mcp_policy, {
+        timeoutMs: opts?.mcpTimeoutMs,
+        mcpLister: opts?.mcpLister,
+      });
+  if (startsNothing && fs.existsSync(path.join(rootDir, ".mcp.json"))) notices.push(NO_MCP_WHEN_CONTAINED);
 
-  const sandboxCfg = factoryCfg?.sandbox;
-  const sandbox =
-    sandboxCfg?.mode && sandboxCfg.mode !== "host"
-      ? probeSandboxCapabilities({
-          preferredEngine: sandboxCfg.mode,
-          image: sandboxCfg.image,
-          probeRunner: opts?.sandboxProbe,
-        })
-      : undefined;
-
-  const warnings: string[] = [];
-  const failures: string[] = [];
   for (const d of drivers) {
     if (d.status === "WARN") warnings.push(`[driver:${d.driver}] ${d.message}`);
     if (d.status === "FAIL") failures.push(`[driver:${d.driver}] ${d.message}`);
@@ -532,18 +561,21 @@ export function runFactoryDoctor(
     if (m.status === "WARN") warnings.push(`[mcp:${m.server}] ${m.message}`);
     if (m.status === "FAIL") failures.push(`[mcp:${m.server}] ${m.message}`);
   }
-  if (sandbox && sandboxCfg?.mode && sandboxCfg.mode !== "host") {
-    if (!sandbox.available) {
-      failures.push(
-        `[sandbox:${sandboxCfg.mode}] Configured container sandbox '${sandboxCfg.mode}' is unavailable (${sandbox.warnings.join("; ") || "engine not running"}).`,
-      );
+  let sandbox: FactoryDoctorReport["sandbox"];
+  if (cap && policy) {
+    const { engine, runtime, image, requireImageDigest, requireStrictNetwork, network } = policy;
+    const needsNetwork = network.mode !== "none";
+    sandbox = { ...cap, runtime, image, networkEnforcement: { commands: "none", agents: !needsNetwork ? "none" : requireStrictNetwork ? "refused" : "proxy-env-only" } };
+    if (!cap.available) {
+      failures.push(`[sandbox:${engine ?? "docker|podman"}] Configured container sandbox '${engine ?? "docker or podman"}' is unavailable (${cap.warnings.join("; ") || "engine not running"}).`);
+    } else {
+      if (!cap.imageId) failures.push(`[sandbox:image] ${missingImageText(cap.engine, image)}`);
+      if (image === DEFAULT_WORKER_IMAGE) warnings.push(`[sandbox:image] '${image}' is the default image. It has bun and git, and an agent's tool only when it was built with AGENT_PACKAGES.`);
     }
-    if (sandboxCfg.runtime === "runsc" && !sandbox.runscAvailable) {
-      failures.push(`[sandbox:runsc] Configured gVisor runtime 'runsc' is unavailable (${sandbox.runscNote}).`);
-    }
-    for (const sw of sandbox.warnings) {
-      warnings.push(`[sandbox] ${sw}`);
-    }
+    if (requireImageDigest && !DIGEST_RE.test(image)) failures.push(`[sandbox:image] require_image_digest is set, and '${image}' is not named with its digest (name@sha256:<64 hexadecimal digits>).`);
+    if (runtime === "runsc" && !cap.runscAvailable) failures.push(`[sandbox:runsc] Configured gVisor runtime 'runsc' is unavailable (${cap.runscNote}).`);
+    if (needsNetwork && requireStrictNetwork && drivers.some((d) => d.driver !== "mock")) failures.push("[sandbox:network] require_strict_network is set, and agents need a network. The egress filter is only proxy-env-only, so no agent can start.");
+    for (const sw of cap.warnings) warnings.push(`[sandbox] ${sw}`);
   }
 
   return {
@@ -555,7 +587,26 @@ export function runFactoryDoctor(
     ...(sandbox ? { sandbox } : {}),
     warnings,
     failures,
+    notices,
   };
+}
+
+/** Whether the image has the program of a driver. What this computer has does not matter then. */
+function checkContainedDriver(driver: FactoryDriverId, cap: SandboxCapabilitiesReport, probe: SyncProbeRunner | undefined): DriverPreflightCheck {
+  const said = (status: PreflightStatus, binary: string, message: string, remediation?: string): DriverPreflightCheck => ({ driver, status, binary, missingFlags: [], cached: false, message, remediation });
+  try {
+    assertContainedDriver(driver);
+  } catch (err) {
+    return said("FAIL", driver, err instanceof Error ? err.message : String(err), "Choose another driver, or run without containers.");
+  }
+  if (driver === "mock" || driver === "in-session") return said("PASS", driver, `${driver} driver requires no external CLI binary.`);
+  const { defaultBin } = DRIVER_CAPABILITY_SPEC[driver];
+  if (!cap.imageId || cap.engine === "none") return said("FAIL", defaultBin, `Whether the image has '${defaultBin}' cannot be told: there is no engine or no image.`);
+  const command = [cap.engine, "run", "--rm", "--pull=never", "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only", "--tmpfs", "/tmp", "-e", "HOME=/tmp", "--user", "10001:10001", cap.imageId, defaultBin, "--version"];
+  const seen = (probe ?? defaultSyncProbe)(command, SANDBOX_REQUIRED_BUDGET_MS);
+  return seen.ok
+    ? { ...said("PASS", defaultBin, `The image has '${defaultBin}'.`), version: extractVersionString(seen.stdout) }
+    : said("FAIL", defaultBin, `The image does not have a working '${defaultBin}' (${seen.stderr.trim().slice(0, 200) || "it ended with an error"}).`, "Build an image that has it: --build-arg AGENT_PACKAGES=\"<npm packages>\" with assets/sandbox/Dockerfile.worker.");
 }
 
 export function formatFactoryDoctorReport(report: FactoryDoctorReport): string {
@@ -573,7 +624,7 @@ export function formatFactoryDoctorReport(report: FactoryDoctorReport): string {
   }
   lines.push("", "MCP Servers (.mcp.json):");
   if (report.mcpServers.length === 0) {
-    lines.push("  (none configured)");
+    lines.push(report.notices.includes(NO_MCP_WHEN_CONTAINED) ? `  (not started: ${NO_MCP_WHEN_CONTAINED})` : "  (none configured)");
   } else {
     for (const m of report.mcpServers) {
       lines.push(`  [${m.status}] ${m.server} — ${m.message}`);
@@ -587,7 +638,11 @@ export function formatFactoryDoctorReport(report: FactoryDoctorReport): string {
     lines.push(
       `  [${report.sandbox.available ? "PASS" : "FAIL"}] engine=${report.sandbox.engine} (${report.sandbox.version ?? "unavailable"}, platform=${report.sandbox.platform}, rootless=${String(report.sandbox.rootless ?? false)})`,
     );
+    lines.push(`  [${report.sandbox.imageId ? "PASS" : "FAIL"}] image=${report.sandbox.image} (${report.sandbox.imageId ?? "not on this computer; it is never pulled"})`);
     lines.push(`  [INFO] gVisor (runsc): ${report.sandbox.runscNote}`);
+    const { commands, agents } = report.sandbox.networkEnforcement;
+    lines.push(`  [INFO] Network of commands, tests and checks: ${commands} (the kernel gives them none)`);
+    lines.push(`  [INFO] Network of agents: ${agents}${agents === "proxy-env-only" ? " (they are told to use the egress filter; a program that does not can reach whatever the engine's network reaches)" : agents === "refused" ? " (require_strict_network is set, so none can start)" : ""}`);
   }
   return lines.join("\n");
 }

@@ -4,6 +4,8 @@ import { isStopAt } from "./goal/stop-clock.ts";
 import { type GoalDeliveryMode, type ObserverMode, RECORD_EVIDENCE_MODES, type RecordEvidenceMode } from "./goal/types.ts";
 import { isUnattendedMaxCost, isUnattendedMaxRuns, MAX_UNATTENDED_COST_24H_USD, MAX_UNATTENDED_RUNS_24H } from "./goal/unattended-limits.ts";
 import { WATCH_HOSTS, type WatchHost } from "./goal/wakeup-match.ts";
+import type { ContainmentRequest } from "./sandbox/contained.ts";
+import { IMAGE_RE } from "./sandbox/settings.ts";
 
 /**
  * Rejects flags the CLI does not read, so a typo never silently falls back to a default.
@@ -25,6 +27,9 @@ export type GoalSwitch = (typeof GOAL_SWITCHES)[number];
 /** On when it is left out, so its value is read exactly in every command that has it. */
 const TIE_BREAKER = "review-tie-breaker";
 
+/** Where the commands of the project run. They only make stricter what the computer, the project and the goal require. */
+const CONTAINMENT = ["isolation", "sandbox", "sandbox-runtime", "sandbox-image"];
+
 const COMMAND_FLAGS: Record<string, CommandFlags> = {
   onboard: {
     value: [
@@ -44,8 +49,8 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
   fix: {
     value: [
       "id", "root", "driver", "implementer-driver", "reviewer-driver", "verifier-driver", "model", "effort", "preset", "rung", "base",
-      "vcs", "vcs-transport", "actor", "max-cost", "max-cost-usd", "max-tokens", "timeout", "silence-timeout", "sandbox",
-      "sandbox-runtime",
+      "vcs", "vcs-transport", "actor", "max-cost", "max-cost-usd", "max-tokens", "timeout", "silence-timeout",
+      ...CONTAINMENT,
     ],
     toggle: ["no-run", "done", "approve", "yes", "auto-approve", "force", "preflight", "dag", TIE_BREAKER],
   },
@@ -68,7 +73,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
       "verifier-driver", "model", "effort", "preset", "max-cost", "max-cost-usd", "max-base-refreshes", "max-parallel",
       "gate", "actor", "note", "command", "pin", "reporter-kind", "reporter-out", "test-ids",
       "delivery", "provider", "remote", "group", "allow-manifests", "allow-lockfile-hash", "observer-mode", "record-evidence", "stop-at",
-      "days", "expires-in", "max-runs-24h", "max-cost-24h", "event", "secret-env", "signature", "token", "delivery-id", "event-type", "host", "port",
+      "days", "expires-in", "max-runs-24h", "max-cost-24h", "event", "secret-env", "signature", "token", "delivery-id", "event-type", "host", "port", ...CONTAINMENT,
     ],
     toggle: [...GOAL_SWITCHES, TIE_BREAKER],
   },
@@ -86,12 +91,12 @@ export const ALL_FLAGS = new Set<string>([
   "catalog", "check", "command", "context-graph", "continue", "contract", "control", "critique", "dag", "dag-out", "days", "db", "delivery", "delivery-id", "domain", "done",
   "driver", "dry-run", "effort", "emit-constraints", "emit-plan", "engine", "event", "event-type", "expires-in", "export", "factory", "factory-runner", "file",
   "fixtures", "force", "from", "gate", "goal", "group", "hook", "host", "id", "if-changed", "implementer-driver", "incidents",
-  "init-template", "initiative", "initiatives", "install-hook", "json", "judge-driver", "live", "max-base-refreshes", "max-concurrent",
+  "init-template", "initiative", "initiatives", "install-hook", "isolation", "json", "judge-driver", "live", "max-base-refreshes", "max-concurrent",
   "max-cost", "max-cost-24h", "max-cost-usd", "max-parallel", "max-proposals", "max-runs-24h", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
   "name", "no-audit", "no-cache", "no-proof-cache", "no-run", "no-sessions", "note", "observer-mode", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pin", "pinned",
   "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "queue-ablations", "quiet", "reason", "record-evidence", "refresh",
   "remote", "replace-existing", "reporter-kind", "reporter-out", "requirements", "review-phases", TIE_BREAKER, "reviewer-driver", "root", "rung", "runtimes", "sandbox",
-  "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "secret-env", "self-improve", "signature", "silence-timeout", "sizes",
+  "sandbox-image", "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "secret-env", "self-improve", "signature", "silence-timeout", "sizes",
   "skeptic-driver", "skill-scout", "skip-disk", "skip-gatekeepers", "source", "sources", "spec-engine",
   "spec-engines", "stage", "staged", "status", "stdin", "stop-at", "strict", "tags", "target", "task", "test-ids", "text", "timeout",
   "title", "token", "ts", "type", "unattended", "undo-tier", "update-baseline", "upgrade", "url", "use", "vcs", "vcs-transport",
@@ -129,7 +134,37 @@ const DELIVERY_MODES: Record<string, GoalDeliveryMode> = { local: "local_handoff
 const MAX_DAYS = 3_650;
 const PROVIDERS = ["github", "gitlab"] as const;
 
-export interface GoalFlagValues {
+/** What `--isolation`, `--sandbox`, `--sandbox-runtime` and `--sandbox-image` ask for. A mistyped one must not mean "no container". */
+function parseContainment(flags: Record<string, string | boolean>): { values: ContainmentRequest; problems: string[] } {
+  const problems: string[] = [];
+  const oneOf = <T extends string>(flag: string, values: readonly T[]): T | undefined => {
+    const raw = flags[flag];
+    if (raw === undefined) return undefined;
+    const value = typeof raw === "string" ? values.find((v) => v === raw.trim().toLowerCase()) : undefined;
+    if (value === undefined && typeof raw === "string") problems.push(`Invalid --${flag} '${raw}'. Expected: ${values.join(" | ")}.`);
+    else if (value === undefined) problems.push(`Option '--${flag}' needs a value.`);
+    return value;
+  };
+  const isolation = oneOf("isolation", ["host", "contained"]);
+  const sandbox = oneOf("sandbox", ["host", "docker", "podman"]);
+  const sandboxRuntime = oneOf("sandbox-runtime", ["runc", "runsc"]);
+  const image = flags["sandbox-image"];
+  const sandboxImage = typeof image === "string" ? image.trim() : undefined;
+  if (image !== undefined && sandboxImage === undefined) problems.push("Option '--sandbox-image' needs a value.");
+  else if (sandboxImage !== undefined && !IMAGE_RE.test(sandboxImage)) problems.push(`Invalid --sandbox-image '${String(image)}'. Expected: the name of an image, for example sdd-forge-worker@sha256:<64 hexadecimal digits>.`);
+  if (isolation === "host" && sandbox !== undefined && sandbox !== "host") problems.push(`--isolation host and --sandbox ${sandbox} contradict each other.`);
+  if (isolation === "contained" && sandbox === "host") problems.push("--isolation contained and --sandbox host contradict each other.");
+  const values = Object.entries({ isolation, sandbox, sandboxRuntime, sandboxImage }).filter(([, value]) => value !== undefined);
+  return { values: Object.fromEntries(values) as ContainmentRequest, problems };
+}
+
+export function readContainmentFlags(flags: Record<string, string | boolean>): ContainmentRequest {
+  const { values, problems } = parseContainment(flags);
+  if (problems.length > 0) throw new Error(problems.join("\n"));
+  return values;
+}
+
+export interface GoalFlagValues extends ContainmentRequest {
   deliveryMode?: GoalDeliveryMode;
   deliveryProvider?: (typeof PROVIDERS)[number];
   /** The group that `approve`, `reopen` or `steer` is about. Undefined: the whole goal. */
@@ -191,8 +226,12 @@ function parseGoalFlags(flags: Record<string, string | boolean>): { values: Goal
   if (typeof secretEnv === "string" && !ENV_NAME_RE.test(secretEnv)) problems.push("Invalid --secret-env. Expected: the name of the environment variable that has the secret of the webhook, for example SDD_WEBHOOK_SECRET.");
   const maxCost = read("max-cost", "a number of US dollars, for example 5.0", usd);
   const maxCostUsd = read("max-cost-usd", "a number of US dollars, for example 5.0", usd);
+  const containment = parseContainment(flags);
+  // Without a value it is reported already
+  problems.push(...containment.problems.filter((problem) => !problem.endsWith("needs a value.")));
   return {
     values: {
+      ...containment.values,
       deliveryMode: read("delivery", "local | mode_b_pr | mode_a_prs", (raw) => (Object.hasOwn(DELIVERY_MODES, raw) ? DELIVERY_MODES[raw] : undefined)),
       deliveryProvider: read("provider", PROVIDERS.join(" | "), (raw) => PROVIDERS.find((p) => p === raw)),
       groupId: read("group", "the id of a group in plan.yaml", (raw) => raw || undefined),
@@ -230,12 +269,13 @@ export function readWebhookSecret(name: string, env: Record<string, string | und
 const RUNS_AGENTS = ["driver", "implementer-driver", "reviewer-driver", "verifier-driver", "model", "effort", "preset"];
 const LIMITS_24H = ["unattended", "max-runs-24h", "max-cost-24h"];
 const EVENT_COMMANDS: Record<string, string[]> = {
-  wake: [...RUNS_AGENTS, ...LIMITS_24H, "root", "json", "provider", "event", "event-type", "delivery-id", "signature", "token", "secret-env", "dry-run"],
-  watch: [...RUNS_AGENTS, ...LIMITS_24H, "root", "json", "provider", "secret-env", "host", "port"],
+  wake: [...RUNS_AGENTS, ...LIMITS_24H, ...CONTAINMENT, "root", "json", "provider", "event", "event-type", "delivery-id", "signature", "token", "secret-env", "dry-run"],
+  watch: [...RUNS_AGENTS, ...LIMITS_24H, ...CONTAINMENT, "root", "json", "provider", "secret-env", "host", "port"],
 };
 /** Flags that only some commands of `sdd goal` have. In any other they would look as if they had done something. */
 const ONLY_FOR: Record<string, string[]> = {
   ...Object.fromEntries(LIMITS_24H.map((flag) => [flag, ["plan", "run", "resume", "wake", "watch"]])),
+  ...Object.fromEntries(CONTAINMENT.map((flag) => [flag, ["plan", "approve", "run", "resume", "wake", "watch"]])),
   ...Object.fromEntries(["event", "event-type", "delivery-id", "signature", "token", "dry-run"].map((flag) => [flag, ["wake"]])),
   "secret-env": ["wake", "watch"],
   host: ["watch"],
@@ -249,6 +289,8 @@ function combinationProblems(subcommand: string, flags: Record<string, string | 
     .filter(([flag, commands]) => has(flag) && !commands.includes(subcommand))
     .map(([flag, commands]) => `--${flag} is not for 'sdd goal ${subcommand}', only for: ${commands.map((name) => `sdd goal ${name}`).join(", ")}.`);
   if (subcommand === "plan" && !has("architect") && LIMITS_24H.some(has)) problems.push("The limits of unattended goals are for 'sdd goal plan --architect': without it no agent runs.");
+  if (subcommand === "plan" && !has("architect") && CONTAINMENT.some(has)) problems.push("--isolation and --sandbox are for 'sdd goal plan --architect': without it nothing runs.");
+  if (subcommand === "approve" && flags.gate !== "gate_plan" && CONTAINMENT.some(has)) problems.push("--isolation and --sandbox are for 'sdd goal approve --gate gate_plan', which tries out the checks of the plan. No other gate runs anything.");
   const allowed = Object.hasOwn(EVENT_COMMANDS, subcommand) ? EVENT_COMMANDS[subcommand] : null;
   if (!allowed) return problems;
   problems.push(...Object.keys(flags).filter((flag) => !allowed.includes(flag) && !GLOBAL_FLAGS.includes(flag) && !Object.hasOwn(ONLY_FOR, flag)).map((flag) => `--${flag} is not for 'sdd goal ${subcommand}'.`));
@@ -326,6 +368,7 @@ export function findFlagProblems(
     }
   }
   problems.push(...tieBreakerProblem(flags[TIE_BREAKER]));
+  if (command === "fix" || command === "factory") problems.push(...parseContainment(flags).problems.filter((problem) => !problems.includes(problem)));
   if (command !== "goal") return problems;
   // `--allow-pin-update "$EMPTY"` leaves the switch without the value that was meant for it
   if (positionals.includes("")) problems.push("An argument of 'goal' is empty.");

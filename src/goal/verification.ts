@@ -6,7 +6,10 @@ import { WITHOUT_HOOKS } from "../factory/leftovers.ts";
 import { RunError } from "../factory/problems.ts";
 import type { ResourceGovernor } from "../factory/resource-governor.ts";
 import { runCommand } from "../run-command.ts";
-import { type AllowlistedArgvRunResult, buildAllowlistedVerificationEnv, runArgvAllowlisted } from "../tools-runner.ts";
+import { type ContainedExecutionContext, type ContainedService, type ContainerImage, HOST_IDENTITY, imageForKind, isolationIdentityOf, withContainedServiceHarness } from "../sandbox/contained.ts";
+import { readRegularFileBounded } from "../sandbox/workspace-stage.ts";
+import { type AllowlistedArgvRunResult, buildAllowlistedVerificationEnv, type ContainedTarget, declaredEnv, runArgvAllowlisted } from "../tools-runner.ts";
+import { withStandaloneScratch } from "./engines/code-node.ts";
 import { type CapturedEvidence, captureFailureEvidence, findPlanRecordingFlag } from "./evidence-capture.ts";
 import { rootCauseOfProof } from "./root-cause.ts";
 import { canonicalJson, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, sha256Text } from "./spec.ts";
@@ -71,6 +74,11 @@ export interface VerifyCandidateOptions {
   /** Whether a failure goes to a person now, because no repair may start. By outcome where that differs. For `on_escalation`. */
   isEscalation?: boolean | ((outcomeId: string) => boolean);
   onEvent?: (msg: string) => void;
+  /**
+   * Runs every check in a container without a network, on a copy that knows nothing of the repository, and never here. A proof
+   * from this computer, or from another image, is not reused then.
+   */
+  contained?: ContainedExecutionContext | null;
 }
 
 export interface VerifyCandidateResult {
@@ -125,10 +133,20 @@ function computeExecutableIdentityDigest(resolvedBin: string): string | null {
   }
 }
 
-export function computeAllowlistedEnvDigestWithCacheability(binding: VerificationBinding): {
+export function computeAllowlistedEnvDigestWithCacheability(binding: VerificationBinding, contained?: ContainedExecutionContext | null): {
   digest: string;
   executableHashed: boolean;
 } {
+  if (contained) {
+    // The image has every program that can run, and it never changes under its id. Nothing of this computer takes part
+    const harness = binding.service_harness;
+    const envOf = (envValues?: Record<string, string>) => declaredEnv({ allowEnv: binding.allow_env, envValues }, `Binding '${binding.outcome_id}'`);
+    const digest = sha256Text(canonicalJson({
+      isolationIdentity: isolationIdentityOf(contained, imageForKind(binding.verification_kind)),
+      argv: binding.argv ?? [], env: envOf(binding.env_values), ...(harness ? { serviceHarness: harness, serviceEnv: envOf(harness.env_values) } : {}),
+    }));
+    return { digest, executableHashed: true };
+  }
   const { env } = buildAllowlistedVerificationEnv({
     allowEnv: binding.allow_env,
     envValues: binding.env_values,
@@ -176,8 +194,21 @@ export function computeAllowlistedEnvDigestWithCacheability(binding: Verificatio
  * Hashes actual resolved allowlisted env VALUES (not just keys!) plus content-addressed runtime & binary identity,
  * so changing any allowlisted feature flag or replacing the runtime binary invalidates the Tree-SHA proof cache.
  */
-export function computeAllowlistedEnvDigest(binding: VerificationBinding): string {
-  return computeAllowlistedEnvDigestWithCacheability(binding).digest;
+export function computeAllowlistedEnvDigest(binding: VerificationBinding, contained?: ContainedExecutionContext | null): string {
+  return computeAllowlistedEnvDigestWithCacheability(binding, contained).digest;
+}
+
+/**
+ * Whether these proofs were all made where the checks would run now: on this computer, or in a container of the same engine,
+ * runtime and image. A sign-off of a person counts everywhere. On this computer an outcome without any proof says nothing.
+ */
+export function provenWhereItRunsNow(proofs: OutcomeProofRecord[], plan: VerificationPlan, contained: ContainedExecutionContext | null | undefined, outcomeIds?: string[]): boolean {
+  const wanted = plan.bindings.filter((b) => b.verification_kind !== "human_signoff" && (!outcomeIds || outcomeIds.includes(b.outcome_id)));
+  return wanted.every((binding) => {
+    const identity = isolationIdentityOf(contained, imageForKind(binding.verification_kind));
+    const own = proofs.filter((p) => p.outcomeId === binding.outcome_id);
+    return (own.length === 0 && !contained) || own.some((p) => p.verdict === "PASS" && (p.details.isolationIdentity ?? HOST_IDENTITY) === identity);
+  });
 }
 
 export function computeProofKey(input: {
@@ -454,6 +485,11 @@ function restorePinnedCheckers(rootDir: string, verifyWorktree: string, pinned: 
   }
 }
 
+/** Far more than any report of a test runner. */
+const MAX_REPORT_BYTES = 32 * 1024 * 1024;
+/** Where a container leaves recordings. */
+const RECORDINGS_IN_CONTAINER = "/run/sdd-out";
+
 /**
  * Independent Outcome Verification Engine (E7 + Content-Addressed Tree-SHA Proof Cache).
  *
@@ -492,7 +528,7 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       throw new RunError("settings", `Verification binding '${binding.outcome_id}' not found in goal.yaml.`);
     }
     const checkerBlobsSha = computeCheckerBlobsSha(binding.pinned_checkers);
-    const envDigestInfo = computeAllowlistedEnvDigestWithCacheability(binding);
+    const envDigestInfo = computeAllowlistedEnvDigestWithCacheability(binding, opts.contained);
     const allowlistedEnvDigest = envDigestInfo.digest;
     const proofKey = computeProofKey({
       outcomeId: binding.outcome_id,
@@ -584,13 +620,276 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       ? path.relative(fs.realpathSync(topRes.stdout), fs.realpathSync(opts.rootDir))
       : "";
 
-  // Fresh isolated detached worktree PER outcome binding (zero cross-outcome contamination!)
-  for (const item of pendingBindings) {
+  /** Runs the check of one outcome in a checkout of its own. `box`: the checkout is a copy for a container, and nothing of the project runs here. */
+  const verifyIn = async (item: (typeof pendingBindings)[number], verifyCwd: string, box: { context: ContainedExecutionContext; mountDir: string; image: ContainerImage } | null): Promise<void> => {
     const { intent, binding, proofKey, checkerBlobsSha, allowlistedEnvDigest } = item;
-    const wtRoot = path.join(
-      resolveWorktreesDir(),
-      `verify-${opts.spec.id}-${binding.outcome_id.replace(/[^a-z0-9._-]+/gi, "-")}-${crypto.randomBytes(4).toString("hex")}`,
-    );
+    // Remove any pre-existing/committed reporter artifact BEFORE running so a silent command cannot consume stale files
+    let confinedReportPath: string | null = null;
+    if (binding.reporter && binding.reporter.kind !== "none") {
+      confinedReportPath = resolveConfinedNoSymlink(verifyCwd, binding.reporter.output_path, "reporter.output_path");
+      fs.rmSync(confinedReportPath, { force: true });
+      fs.mkdirSync(path.dirname(confinedReportPath), { recursive: true });
+    }
+
+    const argv = binding.argv ?? [];
+    const forbiddenRecordFlag = findPlanRecordingFlag(argv);
+    if (forbiddenRecordFlag) {
+      const proof: OutcomeProofRecord = {
+        proofKey,
+        outcomeId: binding.outcome_id,
+        candidateSha: opts.candidateSha,
+        treeSha,
+        checkerBlobsSha,
+        verificationPlanSha: opts.verificationPlanSha,
+        allowlistedEnvDigest,
+        verdict: "FAIL",
+        testsExecuted: 0,
+        testsPassed: 0,
+        testsFailed: 0,
+        testsSkipped: 0,
+        metricValue: null,
+        reusedFromCache: false,
+        summary: `Verification binding '${binding.outcome_id}' cannot self-authorize recording flag '${forbiddenRecordFlag}'. Remove it from verification_plan.yaml and use the operator flag --record-evidence instead.`,
+        details: { forbiddenRecordFlag, reasons: [`Forbidden plan-supplied recording flag '${forbiddenRecordFlag}'`] },
+        verifiedAt: now().toISOString(),
+      };
+      opts.store.saveProof(proof);
+      proofs.push(proof);
+      failedOutcomes.push(binding.outcome_id);
+      return;
+    }
+    const harness = binding.service_harness;
+    // After the checkers were restored, and before anything runs: it throws when the file leads somewhere else
+    const truthMap = harness || binding.verification_kind === "qa_browser" || binding.verification_kind === "data_reconcile" ? truthMapFile(verifyCwd) : null;
+    const planEnv = buildAllowlistedVerificationEnv({ allowEnv: binding.allow_env, envValues: binding.env_values }).env;
+    // Not in the proof key: it changes with the load of the computer, and only how fast the check is
+    const concurrencyEnv: Record<string, string> =
+      opts.governor && planEnv.SDD_TEST_CONCURRENCY === undefined ? { SDD_TEST_CONCURRENCY: String(opts.governor.recommendedConcurrency(opts.rootDir, 4)) } : {};
+    const where = `Binding '${binding.outcome_id}'`;
+    type Box = NonNullable<typeof box>;
+    /** `own` is what this program adds to what the plan wants. */
+    const runCheck = (cwd: string, at: (Box & Pick<ContainedTarget, "extraMounts">) | null, checkArgv: string[], envValues: Record<string, string> = {}, own: Record<string, string> = {}, timeoutMs = opts.timeoutMs, service?: ContainedService) => {
+      const ownEnv = { ...own, ...(truthMap ? { SDD_TRUTH_MAP_PATH: path.join(cwd, path.relative(verifyCwd, truthMap)) } : {}) };
+      return runArgvAllowlisted(cwd, checkArgv, {
+        allowEnv: binding.allow_env,
+        envValues: at ? envValues : { ...concurrencyEnv, ...envValues, ...ownEnv },
+        timeoutMs,
+        rootDir: opts.rootDir,
+        goalId: opts.spec.id,
+        contained: at && { ...at, where, service, ownEnv: { ...concurrencyEnv, ...ownEnv } },
+      });
+    };
+    const inName = (text: string) => text.replace(/[^a-z0-9._-]+/gi, "-");
+    const serviceLogFor = (suffix = "") => path.join(opts.store.stateDir, "logs", `service-${inName(opts.spec.id)}-${inName(binding.outcome_id)}-${inName(now().toISOString())}${suffix}.log`);
+    /** Runs a command next to a service of its own. */
+    const runWithService = (cwd: string, at: Parameters<typeof runCheck>[1], service: NonNullable<typeof harness>, logPath: string, checkArgv: string[], timeoutMs?: number) => {
+      const check = ({ port, readinessUrl }: { port: number; readinessUrl: string | null }, inside?: ContainedService) =>
+        runCheck(cwd, at, checkArgv.map((arg) => substitutePort(arg, port)), Object.fromEntries(Object.entries(binding.env_values ?? {}).map(([name, value]) => [name, substitutePort(value, port)])), {
+          [service.port_env ?? "PORT"]: String(port),
+          SDD_SERVICE_PORT: String(port),
+          SDD_SERVICE_URL: readinessUrl ? new URL(readinessUrl).origin : `http://127.0.0.1:${port}`,
+          ...(readinessUrl ? { SDD_SERVICE_READINESS_URL: readinessUrl } : {}),
+        }, timeoutMs, inside);
+      if (at) {
+        const env = declaredEnv({ allowEnv: binding.allow_env }, where);
+        return withContainedServiceHarness(at.context, { spec: service, mountDir: at.mountDir, cwd, image: at.image, extraMounts: at.extraMounts, env, logPath, where }, (running) => check(running, running));
+      }
+      const { env } = buildAllowlistedVerificationEnv({ allowEnv: binding.allow_env });
+      return withServiceHarness({ spec: service, cwd, env, logPath, governor: opts.governor }, check);
+    };
+    const startedAt = performance.now();
+    let serviceLog: string | null = null;
+    let serviceError: ServiceHarnessError | null = null;
+    let runRes: AllowlistedArgvRunResult;
+    if (!harness) {
+      runRes = await runCheck(verifyCwd, box, argv, binding.env_values);
+    } else {
+      serviceLog = serviceLogFor();
+      try {
+        runRes = await runWithService(verifyCwd, box, harness, serviceLog, argv);
+      } catch (err) {
+        if (!(err instanceof ServiceHarnessError)) throw err;
+        // A candidate whose service does not start is a finding about the candidate. 126: the check itself never ran
+        serviceError = err;
+        runRes = { ok: false, exitCode: 126, stdout: "", stderr: err.message, durationMs: Math.round(performance.now() - startedAt), timedOut: err.timedOut, missingBinary: false, envKeysUsed: [] };
+      }
+    }
+
+    let report: ParsedStructuredReport | null = null;
+    let reportError: string | null = null;
+    if (binding.reporter && binding.reporter.kind !== "none" && confinedReportPath) {
+      // Re-check symlink safety after execution before reading. A container can also have replaced the project's folder itself
+      const from = box ? box.mountDir : verifyCwd;
+      let checkedPath = "";
+      try {
+        checkedPath = resolveConfinedNoSymlink(from, path.join(path.relative(from, verifyCwd), binding.reporter.output_path), "reporter.output_path");
+      } catch (err) {
+        if (!box) throw err;
+        reportError = err instanceof Error ? err.message : String(err);
+      }
+      if (reportError) {
+        // Said already
+      } else if (!fs.existsSync(checkedPath)) {
+        reportError = `Structured reporter artifact missing at '${binding.reporter.output_path}'.`;
+      } else {
+        try {
+          const raw = box ? readRegularFileBounded(checkedPath, MAX_REPORT_BYTES).toString("utf8") : fs.readFileSync(checkedPath, "utf8");
+          report =
+            binding.reporter.kind === "json-summary"
+              ? parseJsonSummaryReport(raw)
+              : parseJunitXmlReport(raw);
+        } catch (err) {
+          reportError = `Failed to parse ${binding.reporter.kind} report: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+    }
+
+    const minTests =
+      binding.min_tests_executed ??
+      intent.min_tests_executed ??
+      (binding.verification_kind === "test" ||
+      binding.verification_kind === "qa_browser" ||
+      binding.verification_kind === "metric" ||
+      binding.verification_kind === "data_reconcile"
+        ? 1
+        : 0);
+
+    const testsExecuted = report ? report.executed : binding.verification_kind === "command" && runRes.ok ? 1 : 0;
+    const testsPassed = report ? report.passed : binding.verification_kind === "command" && runRes.ok ? 1 : 0;
+    const testsFailed = report ? report.failed : runRes.ok ? 0 : 1;
+    const testsSkipped = report ? report.skipped : 0;
+    const testsFlaky = report ? report.flaky : 0;
+
+    const reasons: string[] = [];
+    let flakyDetected = testsFlaky > 0;
+    if (runRes.timedOut) reasons.push("Verification command timed out.");
+    if (runRes.missingBinary) reasons.push(`Verification binary not found (${argv[0] ?? ""}).`);
+    if (!runRes.ok) reasons.push(`Command exited with code ${runRes.exitCode}.`);
+    if (reportError) reasons.push(reportError);
+    if (minTests > 0 && testsExecuted < minTests) {
+      reasons.push(`Executed ${testsExecuted} test(s), below required minimum ${minTests}.`);
+    }
+    if (testsFailed > 0) reasons.push(`${testsFailed} test(s) failed.`);
+    if (testsSkipped > 0) reasons.push(`${testsSkipped} required test(s) were skipped.`);
+    if (testsFlaky > 0) reasons.push(`${testsFlaky} flaky test(s) detected (${report?.flakyIds.join(", ") || "flaky"}).`);
+
+    // Exact test ID matching (never substring matching!)
+    if (binding.test_ids && binding.test_ids.length > 0) {
+      if (!report) {
+        reasons.push("Exact test_ids required but no structured reporter was configured.");
+      } else {
+        const executedSet = new Set(report.executedIds);
+        const failedSet = new Set(report.failedIds);
+        const skippedSet = new Set(report.skippedIds);
+        const flakySet = new Set(report.flakyIds);
+        for (const reqId of binding.test_ids) {
+          if (!executedSet.has(reqId)) reasons.push(`Required test ID '${reqId}' did not execute (exact match required).`);
+          if (failedSet.has(reqId)) reasons.push(`Required test ID '${reqId}' failed.`);
+          if (skippedSet.has(reqId)) reasons.push(`Required test ID '${reqId}' was skipped.`);
+          if (flakySet.has(reqId)) {
+            flakyDetected = true;
+            reasons.push(`Required test ID '${reqId}' was flaky.`);
+          }
+        }
+      }
+    }
+
+    let metricValue: number | null = null;
+    const metricRule = binding.metric ?? intent.metric;
+    if (metricRule) {
+      const val = report?.metrics[metricRule.metric];
+      if (val === undefined) {
+        reasons.push(`Required metric '${metricRule.metric}' missing from structured report.`);
+      } else {
+        metricValue = val;
+        if (!evaluateMetricConstraint(metricRule, val)) {
+          reasons.push(
+            `Metric '${metricRule.metric}'=${val}${metricRule.unit ? ` ${metricRule.unit}` : ""} failed constraint ${metricRule.operator} ${metricRule.threshold}.`,
+          );
+        }
+      }
+    }
+
+    // All the others only follow from it
+    if (serviceError) reasons.splice(0, reasons.length, serviceError.message);
+
+    const verdict: OutcomeProofRecord["verdict"] =
+      reasons.length === 0 ? "PASS" : runRes.timedOut || flakyDetected ? "INCONCLUSIVE" : "FAIL";
+
+    const proof: OutcomeProofRecord = {
+      proofKey,
+      outcomeId: binding.outcome_id,
+      candidateSha: opts.candidateSha,
+      treeSha,
+      checkerBlobsSha,
+      verificationPlanSha: opts.verificationPlanSha,
+      allowlistedEnvDigest,
+      verdict,
+      testsExecuted,
+      testsPassed,
+      testsFailed,
+      testsSkipped,
+      metricValue,
+      reusedFromCache: false,
+      summary: verdict === "PASS" ? `PASS (${testsPassed}/${testsExecuted} executed)` : reasons.join(" "),
+      details: {
+        exitCode: runRes.exitCode,
+        durationMs: runRes.durationMs,
+        stdoutTail: runRes.stdout.slice(-2000),
+        stderrTail: runRes.stderr.slice(-2000),
+        reasons,
+        flaky: testsFlaky,
+        ...(box ? { isolationIdentity: isolationIdentityOf(box.context, box.image), networkEnforcement: "none" } : {}),
+        ...(serviceLog ? { serviceLog } : {}),
+        ...(serviceError ? { serviceFailed: true } : {}),
+      },
+      verifiedAt: now().toISOString(),
+    };
+
+    opts.store.saveProof(proof);
+    // The verdict is saved and stands. What follows only adds to the details where the failure can be seen
+    const mode = opts.recordEvidence ?? "off";
+    const { isEscalation = false } = opts;
+    const isWanted = mode === "on_ui_failure" || (mode === "on_escalation" && (typeof isEscalation === "function" ? isEscalation(binding.outcome_id) : isEscalation));
+    if (mode !== "off" && isWanted && verdict === "FAIL" && binding.verification_kind === "qa_browser" && !serviceError && !runRes.missingBinary) {
+      const record = (cwd: string, at: Box | null): Promise<CapturedEvidence> =>
+        captureFailureEvidence({
+          store: opts.store, runId: opts.runId, goalId: opts.spec.id, groupId: opts.groupId ?? null, mode, binding, clusterFingerprint: rootCauseOfProof(proof).fingerprint, cwd, timeoutMs: opts.timeoutMs,
+          ...(at ? { recordingsSeenAs: RECORDINGS_IN_CONTAINER } : {}),
+          run: (checkArgv, timeoutMs, pendingDir) => {
+            const place = at && { ...at, extraMounts: [{ hostPath: pendingDir, containerPath: RECORDINGS_IN_CONTAINER }] };
+            return harness ? runWithService(cwd, place, harness, serviceLogFor("-recording"), checkArgv, timeoutMs) : runCheck(cwd, place, checkArgv, binding.env_values, {}, timeoutMs);
+          },
+        });
+      // Another copy for a container: in the first one the check could have left anything, and files are written to it now
+      const evidence = box
+        ? await withStandaloneScratch({ workDir: opts.rootDir, baseSha: opts.candidateSha, label: `record-${opts.spec.id}`, pinnedFiles: binding.pinned_checkers }, (scratch) => record(scratch.cwd, { ...box, mountDir: scratch.top }))
+        : await record(verifyCwd, null);
+      proof.details = { ...proof.details, evidence };
+      opts.store.saveProof(proof);
+      opts.onEvent?.(
+        evidence.captured
+          ? `[EVIDENCE] The failure of outcome '${binding.outcome_id}' was recorded: ${evidence.artifactPath}. ${evidence.disclaimer}`
+          : `[EVIDENCE] The failure of outcome '${binding.outcome_id}' was not recorded (${evidence.reason}).`,
+      );
+    }
+    proofs.push(proof);
+    if (verdict === "FAIL") failedOutcomes.push(binding.outcome_id);
+    if (verdict === "INCONCLUSIVE") inconclusiveOutcomes.push(binding.outcome_id);
+  };
+
+  // Fresh isolated checkout PER outcome binding (zero cross-outcome contamination!)
+  for (const item of pendingBindings) {
+    const { binding } = item;
+    const { contained } = opts;
+    const label = `verify-${opts.spec.id}-${binding.outcome_id.replace(/[^a-z0-9._-]+/gi, "-")}`;
+    if (contained) {
+      opts.governor?.assertDiskHeadroom(opts.rootDir);
+      await withStandaloneScratch({ workDir: opts.rootDir, baseSha: opts.candidateSha, label, pinnedFiles: binding.pinned_checkers }, (scratch) =>
+        verifyIn(item, scratch.cwd, { context: contained, mountDir: scratch.top, image: imageForKind(binding.verification_kind) }));
+      continue;
+    }
+    const wtRoot = path.join(resolveWorktreesDir(), `${label}-${crypto.randomBytes(4).toString("hex")}`);
     opts.governor?.assertDiskHeadroom(opts.rootDir);
     // As `withDetachedCheckout` does it: exactly the files of the commit, whatever hooks and sparse checkout the project has
     const add = runGit([...WITHOUT_HOOKS, "-c", "core.sparseCheckout=false", "worktree", "add", "--detach", wtRoot, opts.candidateSha], opts.rootDir);
@@ -607,232 +906,7 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
       if (binding.pinned_checkers && binding.pinned_checkers.length > 0) {
         restorePinnedCheckers(opts.rootDir, verifyCwd, binding.pinned_checkers);
       }
-
-      // Remove any pre-existing/committed reporter artifact BEFORE running so a silent command cannot consume stale files
-      let confinedReportPath: string | null = null;
-      if (binding.reporter && binding.reporter.kind !== "none") {
-        confinedReportPath = resolveConfinedNoSymlink(verifyCwd, binding.reporter.output_path, "reporter.output_path");
-        fs.rmSync(confinedReportPath, { force: true });
-        fs.mkdirSync(path.dirname(confinedReportPath), { recursive: true });
-      }
-
-      const argv = binding.argv ?? [];
-      const forbiddenRecordFlag = findPlanRecordingFlag(argv);
-      if (forbiddenRecordFlag) {
-        const proof: OutcomeProofRecord = {
-          proofKey,
-          outcomeId: binding.outcome_id,
-          candidateSha: opts.candidateSha,
-          treeSha,
-          checkerBlobsSha,
-          verificationPlanSha: opts.verificationPlanSha,
-          allowlistedEnvDigest,
-          verdict: "FAIL",
-          testsExecuted: 0,
-          testsPassed: 0,
-          testsFailed: 0,
-          testsSkipped: 0,
-          metricValue: null,
-          reusedFromCache: false,
-          summary: `Verification binding '${binding.outcome_id}' cannot self-authorize recording flag '${forbiddenRecordFlag}'. Remove it from verification_plan.yaml and use the operator flag --record-evidence instead.`,
-          details: { forbiddenRecordFlag, reasons: [`Forbidden plan-supplied recording flag '${forbiddenRecordFlag}'`] },
-          verifiedAt: now().toISOString(),
-        };
-        opts.store.saveProof(proof);
-        proofs.push(proof);
-        failedOutcomes.push(binding.outcome_id);
-        continue;
-      }
-      const harness = binding.service_harness;
-      // After the checkers were restored, and before anything runs: it throws when the file leads somewhere else
-      const truthMap = harness || binding.verification_kind === "qa_browser" || binding.verification_kind === "data_reconcile" ? truthMapFile(verifyCwd) : null;
-      const planEnv = buildAllowlistedVerificationEnv({ allowEnv: binding.allow_env, envValues: binding.env_values }).env;
-      // Not in the proof key: it changes with the load of the computer, and only how fast the check is
-      const concurrencyEnv: Record<string, string> =
-        opts.governor && planEnv.SDD_TEST_CONCURRENCY === undefined ? { SDD_TEST_CONCURRENCY: String(opts.governor.recommendedConcurrency(opts.rootDir, 4)) } : {};
-      const runCheck = (checkArgv: string[], envValues: Record<string, string> = {}, timeoutMs = opts.timeoutMs) =>
-        runArgvAllowlisted(verifyCwd, checkArgv, {
-          allowEnv: binding.allow_env,
-          envValues: { ...concurrencyEnv, ...envValues, ...(truthMap ? { SDD_TRUTH_MAP_PATH: truthMap } : {}) },
-          timeoutMs,
-          rootDir: opts.rootDir,
-          goalId: opts.spec.id,
-        });
-      const inName = (text: string) => text.replace(/[^a-z0-9._-]+/gi, "-");
-      const serviceLogFor = (suffix = "") => path.join(opts.store.stateDir, "logs", `service-${inName(opts.spec.id)}-${inName(binding.outcome_id)}-${inName(now().toISOString())}${suffix}.log`);
-      /** Runs a command next to a service of its own. */
-      const runWithService = (service: NonNullable<typeof harness>, logPath: string, checkArgv: string[], timeoutMs?: number) => {
-        const { env } = buildAllowlistedVerificationEnv({ allowEnv: binding.allow_env });
-        return withServiceHarness({ spec: service, cwd: verifyCwd, env, logPath, governor: opts.governor }, ({ port, readinessUrl }) =>
-          runCheck(checkArgv.map((arg) => substitutePort(arg, port)), {
-            ...Object.fromEntries(Object.entries(binding.env_values ?? {}).map(([name, value]) => [name, substitutePort(value, port)])),
-            [service.port_env ?? "PORT"]: String(port),
-            SDD_SERVICE_PORT: String(port),
-            SDD_SERVICE_URL: readinessUrl ? new URL(readinessUrl).origin : `http://127.0.0.1:${port}`,
-            ...(readinessUrl ? { SDD_SERVICE_READINESS_URL: readinessUrl } : {}),
-          }, timeoutMs),
-        );
-      };
-      const startedAt = performance.now();
-      let serviceLog: string | null = null;
-      let serviceError: ServiceHarnessError | null = null;
-      let runRes: AllowlistedArgvRunResult;
-      if (!harness) {
-        runRes = await runCheck(argv, binding.env_values);
-      } else {
-        serviceLog = serviceLogFor();
-        try {
-          runRes = await runWithService(harness, serviceLog, argv);
-        } catch (err) {
-          if (!(err instanceof ServiceHarnessError)) throw err;
-          // A candidate whose service does not start is a finding about the candidate. 126: the check itself never ran
-          serviceError = err;
-          runRes = { ok: false, exitCode: 126, stdout: "", stderr: err.message, durationMs: Math.round(performance.now() - startedAt), timedOut: err.timedOut, missingBinary: false, envKeysUsed: [] };
-        }
-      }
-
-      let report: ParsedStructuredReport | null = null;
-      let reportError: string | null = null;
-      if (binding.reporter && binding.reporter.kind !== "none" && confinedReportPath) {
-        // Re-check symlink safety after execution before reading
-        const checkedPath = resolveConfinedNoSymlink(verifyCwd, binding.reporter.output_path, "reporter.output_path");
-        if (!fs.existsSync(checkedPath)) {
-          reportError = `Structured reporter artifact missing at '${binding.reporter.output_path}'.`;
-        } else {
-          try {
-            const raw = fs.readFileSync(checkedPath, "utf8");
-            report =
-              binding.reporter.kind === "json-summary"
-                ? parseJsonSummaryReport(raw)
-                : parseJunitXmlReport(raw);
-          } catch (err) {
-            reportError = `Failed to parse ${binding.reporter.kind} report: ${err instanceof Error ? err.message : String(err)}`;
-          }
-        }
-      }
-
-      const minTests =
-        binding.min_tests_executed ??
-        intent.min_tests_executed ??
-        (binding.verification_kind === "test" ||
-        binding.verification_kind === "qa_browser" ||
-        binding.verification_kind === "metric" ||
-        binding.verification_kind === "data_reconcile"
-          ? 1
-          : 0);
-
-      const testsExecuted = report ? report.executed : binding.verification_kind === "command" && runRes.ok ? 1 : 0;
-      const testsPassed = report ? report.passed : binding.verification_kind === "command" && runRes.ok ? 1 : 0;
-      const testsFailed = report ? report.failed : runRes.ok ? 0 : 1;
-      const testsSkipped = report ? report.skipped : 0;
-      const testsFlaky = report ? report.flaky : 0;
-
-      const reasons: string[] = [];
-      let flakyDetected = testsFlaky > 0;
-      if (runRes.timedOut) reasons.push("Verification command timed out.");
-      if (runRes.missingBinary) reasons.push(`Verification binary not found (${argv[0] ?? ""}).`);
-      if (!runRes.ok) reasons.push(`Command exited with code ${runRes.exitCode}.`);
-      if (reportError) reasons.push(reportError);
-      if (minTests > 0 && testsExecuted < minTests) {
-        reasons.push(`Executed ${testsExecuted} test(s), below required minimum ${minTests}.`);
-      }
-      if (testsFailed > 0) reasons.push(`${testsFailed} test(s) failed.`);
-      if (testsSkipped > 0) reasons.push(`${testsSkipped} required test(s) were skipped.`);
-      if (testsFlaky > 0) reasons.push(`${testsFlaky} flaky test(s) detected (${report?.flakyIds.join(", ") || "flaky"}).`);
-
-      // Exact test ID matching (never substring matching!)
-      if (binding.test_ids && binding.test_ids.length > 0) {
-        if (!report) {
-          reasons.push("Exact test_ids required but no structured reporter was configured.");
-        } else {
-          const executedSet = new Set(report.executedIds);
-          const failedSet = new Set(report.failedIds);
-          const skippedSet = new Set(report.skippedIds);
-          const flakySet = new Set(report.flakyIds);
-          for (const reqId of binding.test_ids) {
-            if (!executedSet.has(reqId)) reasons.push(`Required test ID '${reqId}' did not execute (exact match required).`);
-            if (failedSet.has(reqId)) reasons.push(`Required test ID '${reqId}' failed.`);
-            if (skippedSet.has(reqId)) reasons.push(`Required test ID '${reqId}' was skipped.`);
-            if (flakySet.has(reqId)) {
-              flakyDetected = true;
-              reasons.push(`Required test ID '${reqId}' was flaky.`);
-            }
-          }
-        }
-      }
-
-      let metricValue: number | null = null;
-      const metricRule = binding.metric ?? intent.metric;
-      if (metricRule) {
-        const val = report?.metrics[metricRule.metric];
-        if (val === undefined) {
-          reasons.push(`Required metric '${metricRule.metric}' missing from structured report.`);
-        } else {
-          metricValue = val;
-          if (!evaluateMetricConstraint(metricRule, val)) {
-            reasons.push(
-              `Metric '${metricRule.metric}'=${val}${metricRule.unit ? ` ${metricRule.unit}` : ""} failed constraint ${metricRule.operator} ${metricRule.threshold}.`,
-            );
-          }
-        }
-      }
-
-      // All the others only follow from it
-      if (serviceError) reasons.splice(0, reasons.length, serviceError.message);
-
-      const verdict: OutcomeProofRecord["verdict"] =
-        reasons.length === 0 ? "PASS" : runRes.timedOut || flakyDetected ? "INCONCLUSIVE" : "FAIL";
-
-      const proof: OutcomeProofRecord = {
-        proofKey,
-        outcomeId: binding.outcome_id,
-        candidateSha: opts.candidateSha,
-        treeSha,
-        checkerBlobsSha,
-        verificationPlanSha: opts.verificationPlanSha,
-        allowlistedEnvDigest,
-        verdict,
-        testsExecuted,
-        testsPassed,
-        testsFailed,
-        testsSkipped,
-        metricValue,
-        reusedFromCache: false,
-        summary: verdict === "PASS" ? `PASS (${testsPassed}/${testsExecuted} executed)` : reasons.join(" "),
-        details: {
-          exitCode: runRes.exitCode,
-          durationMs: runRes.durationMs,
-          stdoutTail: runRes.stdout.slice(-2000),
-          stderrTail: runRes.stderr.slice(-2000),
-          reasons,
-          flaky: testsFlaky,
-          ...(serviceLog ? { serviceLog } : {}),
-          ...(serviceError ? { serviceFailed: true } : {}),
-        },
-        verifiedAt: now().toISOString(),
-      };
-
-      opts.store.saveProof(proof);
-      // The verdict is saved and stands. What follows only adds to the details where the failure can be seen
-      const mode = opts.recordEvidence ?? "off";
-      const { isEscalation = false } = opts;
-      const isWanted = mode === "on_ui_failure" || (mode === "on_escalation" && (typeof isEscalation === "function" ? isEscalation(binding.outcome_id) : isEscalation));
-      if (mode !== "off" && isWanted && verdict === "FAIL" && binding.verification_kind === "qa_browser" && !serviceError && !runRes.missingBinary) {
-        const evidence: CapturedEvidence = await captureFailureEvidence({
-          store: opts.store, runId: opts.runId, goalId: opts.spec.id, groupId: opts.groupId ?? null, mode, binding, clusterFingerprint: rootCauseOfProof(proof).fingerprint, cwd: verifyCwd, timeoutMs: opts.timeoutMs,
-          run: (checkArgv, timeoutMs) => (harness ? runWithService(harness, serviceLogFor("-recording"), checkArgv, timeoutMs) : runCheck(checkArgv, binding.env_values, timeoutMs)),
-        });
-        proof.details = { ...proof.details, evidence };
-        opts.store.saveProof(proof);
-        opts.onEvent?.(
-          evidence.captured
-            ? `[EVIDENCE] The failure of outcome '${binding.outcome_id}' was recorded: ${evidence.artifactPath}. ${evidence.disclaimer}`
-            : `[EVIDENCE] The failure of outcome '${binding.outcome_id}' was not recorded (${evidence.reason}).`,
-        );
-      }
-      proofs.push(proof);
-      if (verdict === "FAIL") failedOutcomes.push(binding.outcome_id);
-      if (verdict === "INCONCLUSIVE") inconclusiveOutcomes.push(binding.outcome_id);
+      await verifyIn(item, verifyCwd, null);
     } finally {
       runGit(["worktree", "remove", "--force", wtRoot], opts.rootDir);
       if (fs.existsSync(wtRoot)) fs.rmSync(wtRoot, { recursive: true, force: true });

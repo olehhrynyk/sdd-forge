@@ -13,6 +13,7 @@ import {
   withFileLockSync,
   type ConcurrencySlotHandle,
 } from "./concurrency.ts";
+import type { ContainedExecutionContext } from "../sandbox/contained.ts";
 import { type AffectedRun, runToolCapability } from "../tools-runner.ts";
 import { RunError } from "./problems.ts";
 import type { DiffFileChange } from "./scope-guard.ts";
@@ -131,9 +132,14 @@ export function isRecordedOn(rootDir: string, file: string, branch: string): boo
     .some((recorded) => recorded && (version ? recorded === version : /^0+$/.test(recorded)));
 }
 
-/** A new folder has only what git has. Installs the rest, and returns what went wrong. Without `env` it gets the environment of this program. */
-export async function prepareWorktree(rootDir: string, workDir: string, onEvent?: (msg: string) => void, opts: { env?: Record<string, string> } = {}): Promise<string | null> {
-  const setup = await runToolCapability(workDir, "worktree_setup", { timeoutMs: 10 * 60_000, env: opts.env });
+/**
+ * A new folder has only what git has. Installs the rest, and returns what went wrong. Without `env` it gets the environment of
+ * this program. `contained`: in a container, which has no network, and never here.
+ */
+export async function prepareWorktree(
+  rootDir: string, workDir: string, onEvent?: (msg: string) => void, opts: { env?: Record<string, string>; contained?: ContainedExecutionContext | null; scratchTop?: string } = {},
+): Promise<string | null> {
+  const setup = await runToolCapability(workDir, "worktree_setup", { timeoutMs: 10 * 60_000, ...opts, ...(opts.scratchTop ? { stateRootDir: rootDir } : {}) });
   if (setup.ran) {
     if (!setup.ok) return `'${setup.command}' (worktree_setup in .sdd/tools.yaml) failed in the new folder: ${setup.outputTail}`;
     onEvent?.(`[ISOLATION] Ran '${setup.command}' in the new folder.`);

@@ -373,7 +373,7 @@ export interface SddConfig {
     max_total_fix_cycles?: number;
     /** When a reviewer blocks the same work twice, an agent of another vendor says which findings are real (default: true) */
     review_tie_breaker?: boolean;
-    /** Opt-in container + egress-filtered worker sandbox (default: host; zero Docker required by default) */
+    /** `mode: docker | podman` runs agents, tests and commands of the project in containers, and never on this computer (default: host; zero Docker required by default) */
     sandbox?: SandboxConfig;
     /** Run an independent stage_reviewer after discovery, requirements, specification, planning, and each implementation wave */
     review_every_phase?: boolean;

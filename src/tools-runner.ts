@@ -2,7 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { canResumeTests, listTestFiles, runBunTestsWithCheckpoint, selectAffectedTestsForRepo } from "./affected-tests.ts";
 import { redactSecrets } from "./factory/ui-model.ts";
-import { emptySummaryText, judgeRun, runCaptured, startToolRun, type ToolRunCounts } from "./run-evidence.ts";
+import { type CapturedRun, emptySummaryText, judgeRun, runCaptured, startToolRun, type ToolRunCounts } from "./run-evidence.ts";
+import { type ContainedExecutionContext, type ContainedService, type ContainerImage, runContainedCommand } from "./sandbox/contained.ts";
+import { validateContainedEnv } from "./sandbox/credentials.ts";
+import { ContainerNotRemovedError, SandboxUnavailableError } from "./sandbox/runner.ts";
+import { stageContainerWorkspace } from "./sandbox/workspace-stage.ts";
 
 export interface ToolsCapabilityEntry {
   kind: string;
@@ -266,9 +270,20 @@ export async function runToolCapability(
     noCache?: boolean;
     /** Goes into the receipt. */
     goalId?: string;
+    /**
+     * Runs it in a container without a network, on a copy of `rootDir`, and never here. What `worktree_setup` and the other
+     * commands made is taken over from the copy; what tests left is not. No result is remembered (`resumeCheckpoint`), because
+     * it would be one of another place. The command gets none of `env`.
+     */
+    contained?: ContainedExecutionContext | null;
+    /** With `contained`: `rootDir` is in this folder, which is thrown away, so the container gets it as it is. */
+    scratchTop?: string;
+    /** The project whose state folder gets the receipt, when `rootDir` is only a copy of it. */
+    stateRootDir?: string;
   },
 ): Promise<ToolCapabilityRunResult> {
   const resolvedRoot = path.resolve(rootDir);
+  const contained = opts?.contained;
   const configured = findToolCommand(resolvedRoot, capabilityId, opts?.stage);
   if (configured.skippedReason) {
     return { ran: false, ok: true, exitCode: 0, command: configured.command, durationMs: 0, outputTail: "", missingBinary: false, timedOut: false, skippedReason: configured.skippedReason };
@@ -276,12 +291,12 @@ export async function runToolCapability(
 
   const timeoutMs = Math.max(500, opts?.timeoutMs ?? 180_000);
   const maxConcurrency = Number(opts?.maxConcurrency) >= 1 ? Math.floor(Number(opts?.maxConcurrency)) : undefined;
-  const { argv, command, narrowed, resumable } = invocationOf(resolvedRoot, capabilityId, configured.command, { affected: opts?.affected, maxConcurrency, resumeCheckpoint: opts?.resumeCheckpoint });
+  const { argv, command, narrowed, resumable } = invocationOf(resolvedRoot, capabilityId, configured.command, { affected: opts?.affected, maxConcurrency, resumeCheckpoint: opts?.resumeCheckpoint && !contained });
   const inheritedEnv = opts?.env ?? process.env; // explicit, so that a PATH changed at runtime (`sdd` itself) is honoured
   const env = maxConcurrency === undefined ? inheritedEnv : { ...inheritedEnv, SDD_TEST_CONCURRENCY: String(maxConcurrency) };
 
   const start = performance.now();
-  const evidence = startToolRun(resolvedRoot, { kind: capabilityId, command, goalId: opts?.goalId });
+  const evidence = startToolRun(opts?.stateRootDir ?? resolvedRoot, { kind: capabilityId, command, goalId: opts?.goalId });
   const kept = { receiptId: evidence.receiptId, logPath: evidence.logPath };
   try {
     if (resumable) {
@@ -294,7 +309,12 @@ export async function runToolCapability(
         ...kept, summaryMissing: run.summaryMissing, parsedCounts: run.counts,
       };
     }
-    const run = await runCaptured(argv, { cwd: resolvedRoot, env, timeoutMs, onOutput: evidence.write });
+    const run = contained
+      ? await runOnCopy(contained, resolvedRoot, argv, {
+          timeoutMs, onOutput: evidence.write, scratchTop: opts?.scratchTop, takesOver: capabilityId !== "test_runner",
+          ownEnv: maxConcurrency === undefined ? {} : { SDD_TEST_CONCURRENCY: String(maxConcurrency) },
+        })
+      : await runCaptured(argv, { cwd: resolvedRoot, env, timeoutMs, onOutput: evidence.write });
     const { outcome, isEmpty } = judgeRun(command, run, { isTest: capabilityId === "test_runner", timeoutMs });
     evidence.finish(outcome);
     const { exitCode, timedOut } = run;
@@ -315,12 +335,41 @@ export async function runToolCapability(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (isAboutContainer(err)) {
+      evidence.finish({ status: "crashed", exitCode: null, summary: msg });
+      throw err;
+    }
     const missingBinary = MISSING_BINARY.test(msg);
     evidence.write(msg);
     evidence.finish({ status: missingBinary ? "missing_binary" : "crashed", exitCode: 127, summary: msg });
     return { ran: true, ok: false, exitCode: 127, command, narrowed, durationMs: Math.round(performance.now() - start), outputTail: msg.slice(-1500), missingBinary, timedOut: false, ...kept };
   } finally {
     evidence.finish({ status: "crashed", exitCode: null }); // Without effect when it has a result
+  }
+}
+
+/** Says nothing about the command, so it is no result of it: the engine or the image is not there, or a container did not end. */
+const isAboutContainer = (err: unknown): boolean => err instanceof SandboxUnavailableError || err instanceof ContainerNotRemovedError;
+
+/** Runs a command of `.sdd/tools.yaml` in a container, on a copy of the project. */
+async function runOnCopy(
+  contained: ContainedExecutionContext,
+  projectDir: string,
+  argv: string[],
+  o: { timeoutMs: number; onOutput: (text: string, from: "stdout" | "stderr") => void; ownEnv: Record<string, string>; scratchTop?: string; takesOver: boolean },
+): Promise<CapturedRun> {
+  const { scratchTop, takesOver, ...command } = o;
+  if (scratchTop) return runContainedCommand(contained, { ...command, argv, mountDir: scratchTop, cwd: projectDir });
+  const stage = stageContainerWorkspace({ workDir: projectDir });
+  try {
+    const run = await runContainedCommand(contained, { ...command, argv, mountDir: stage.workDir });
+    if (takesOver && run.exitCode === 0 && !run.timedOut) stage.syncBack();
+    return run;
+  } catch (err) {
+    if (err instanceof ContainerNotRemovedError) stage.quarantine(err.message);
+    throw err;
+  } finally {
+    stage.cleanup();
   }
 }
 
@@ -365,6 +414,28 @@ export function buildAllowlistedVerificationEnv(opts?: {
   return { env, keysUsed: Object.keys(env).sort() };
 }
 
+/** Where `runArgvAllowlisted` runs a command instead of on this computer. */
+export interface ContainedTarget {
+  context: ContainedExecutionContext;
+  /** Has `cwd` in it, and is thrown away afterwards. */
+  mountDir: string;
+  image?: ContainerImage;
+  extraMounts?: Array<{ hostPath: string; containerPath: string; readOnly?: boolean }>;
+  /** Next to this service, in its container. */
+  service?: ContainedService;
+  /** What this program adds. `allowEnv` and `envValues` are what the project wants, and are looked at strictly. */
+  ownEnv?: Record<string, string>;
+  where: string;
+}
+
+/** What a project's plan asks for, without `PATH` and the like of this computer, which mean nothing in a container. */
+export function declaredEnv(opts: { allowEnv?: string[]; envValues?: Record<string, string>; sourceEnv?: Record<string, string | undefined> }, where: string): Record<string, string> {
+  const names = (opts.allowEnv ?? []).map((name) => name.trim()).filter(Boolean);
+  validateContainedEnv(names, opts.envValues ?? {}, where);
+  const source = opts.sourceEnv ?? process.env;
+  return { ...Object.fromEntries(names.flatMap((name) => (source[name] === undefined ? [] : [[name, source[name]]]))), ...opts.envValues };
+}
+
 /**
  * Executes an explicit argv command directly (without a shell so piped exit codes can never mask failures)
  * using a strictly allowlisted environment. Of stdout and stderr the beginning and the end come back, 64 KiB of each.
@@ -383,6 +454,8 @@ export async function runArgvAllowlisted(
     recordEvidence?: boolean;
     /** Goes into the receipt. */
     goalId?: string;
+    /** Runs it in a container without a network, and never here. */
+    contained?: ContainedTarget | null;
   },
 ): Promise<AllowlistedArgvRunResult> {
   const resolvedCwd = path.resolve(cwd);
@@ -398,7 +471,10 @@ export async function runArgvAllowlisted(
       envKeysUsed: [],
     };
   }
-  const { env, keysUsed } = buildAllowlistedVerificationEnv(opts);
+  const target = opts?.contained;
+  const { env, keysUsed } = target
+    ? ((env: Record<string, string>) => ({ env, keysUsed: Object.keys(env).sort() }))(declaredEnv(opts ?? {}, target.where))
+    : buildAllowlistedVerificationEnv(opts);
   const timeoutMs = Math.max(500, opts?.timeoutMs ?? 180_000);
   const start = performance.now();
   // Redact sensitive argv values BEFORE shell-quoting so spaces inside `--password=correct horse battery staple` never escape redaction!
@@ -423,7 +499,12 @@ export async function runArgvAllowlisted(
   const evidence = opts?.rootDir && opts.recordEvidence !== false ? startToolRun(opts.rootDir, { kind: "verification", command, cwd: resolvedCwd, goalId: opts.goalId }) : null;
   const kept = evidence ? { receiptId: evidence.receiptId, logPath: evidence.logPath } : {};
   try {
-    const run = await runCaptured(argv, { cwd: resolvedCwd, env, timeoutMs, killAfterMs: 300, onOutput: evidence?.write });
+    const inContainer = target && { argv, env: { values: env, where: target.where }, ownEnv: target.ownEnv, timeoutMs, onOutput: evidence?.write };
+    const run = !inContainer
+      ? await runCaptured(argv, { cwd: resolvedCwd, env, timeoutMs, killAfterMs: 300, onOutput: evidence?.write })
+      : target.service
+        ? await target.service.run(inContainer)
+        : await runContainedCommand(target.context, { ...inContainer, mountDir: target.mountDir, cwd: resolvedCwd, image: target.image, extraMounts: target.extraMounts });
     evidence?.finish(judgeRun(command, run, { isTest: false, timeoutMs }).outcome);
     const { exitCode, timedOut, stdout, stderr } = run;
     return {
@@ -432,6 +513,10 @@ export async function runArgvAllowlisted(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (isAboutContainer(err)) {
+      evidence?.finish({ status: "crashed", exitCode: null, summary: msg });
+      throw err;
+    }
     const missingBinary = MISSING_BINARY.test(msg);
     evidence?.write(msg);
     evidence?.finish({ status: missingBinary ? "missing_binary" : "crashed", exitCode: 127, summary: msg });

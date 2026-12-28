@@ -2,12 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ClaudeOutput, normalizeUsage, parseCliUsageFromJson, parseCodexEvents } from "../../cost-tracker.ts";
-import {
-  forceRemoveSandboxContainer,
-  prepareContainerSandboxInvocation,
-  type SandboxConfig,
-} from "../../sandbox/runner.ts";
+import { assertContainedDriver, type ContainedExecutionContext, containerDefaults, pathMapper, preflightContainedPlan, resolveContainedPolicy } from "../../sandbox/contained.ts";
+import { ContainerNotRemovedError, engineCouldNotStart, forceRemoveSandboxContainer, prepareContainerSandboxInvocation, SandboxUnavailableError } from "../../sandbox/runner.ts";
 import type { SandboxProviderKind } from "../../sandbox/credentials.ts";
+import { readRegularFileBounded, stageContainerWorkspace } from "../../sandbox/workspace-stage.ts";
 import type { FactoryDriverId } from "../../types.ts";
 import { AGENT_ROLE_ENV, INITIATIVE_ENV } from "../decision-guard.ts";
 import { parseModelId } from "../../latest-models.ts";
@@ -16,7 +14,7 @@ import { resolveAllowedMcpTools } from "../harness-check.ts";
 import { classifyWorkerFailure } from "../reliability.ts";
 import { RECORD_IS_KEPT_BY_FACTORY } from "../review-rules.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../types.ts";
-import { formatWatchdogTimeoutError, runWatchedSubprocess } from "../watchdog.ts";
+import { formatWatchdogTimeoutError, runWatchedSubprocess, type WatchedSubprocessResult } from "../watchdog.ts";
 
 export type StructuredReviewIssue = NonNullable<WorkerResult["issues"]>[number];
 
@@ -273,58 +271,110 @@ function agentEnv(brief: WorkerBrief): Record<string, string> {
   };
 }
 
-async function runSubprocessAsync(
+interface AgentProcess {
+  cwd: string;
+  timeoutMs: number;
+  label: string;
+  env?: Record<string, string | undefined>;
+  silenceTimeoutMs?: number;
+  killGraceMs?: number;
+  onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void;
+  onSpawn?: (pid: number) => void;
+  onStdoutLine?: (line: string) => void;
+}
+interface AgentRun extends WatchedSubprocessResult {
+  /** What it wrote to `CONTAINER_OUT/<answerFile>`. */
+  answer?: string;
+  /** It ended well, but left something that is not taken over from a container. Then nothing of its work counts. */
+  refused?: string;
+}
+
+const CONTAINER_OUT = "/run/sdd-out";
+const MAX_ANSWER_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Where the agent of a brief runs: in a container that was looked at before, or in one that only the settings ask for, which is
+ * looked at now. Null: on this computer.
+ */
+function containmentOf(brief: WorkerBrief, driver: FactoryDriverId): ContainedExecutionContext | null {
+  const isWanted = brief.contained !== undefined || brief.sandbox?.mode === "docker" || brief.sandbox?.mode === "podman";
+  if (!isWanted) return null;
+  assertContainedDriver(driver);
+  return brief.contained ?? preflightContainedPlan(resolveContainedPolicy({ project: brief.sandbox }), { rootDir: brief.cwd, drivers: [driver] });
+}
+
+/** `SDD_CLAUDE_BIN` and the like can be a path of this computer, which means nothing in an image. There the tool has its own name. */
+const programIn = (contained: ContainedExecutionContext | null, configured: string | undefined, name: string): string =>
+  configured?.trim() && !(contained && configured.includes("/")) ? configured.trim() : name;
+
+/**
+ * Runs an agent in a container, on a copy of its folder. What it changed is taken over once the container is surely gone. A
+ * reviewer gets the copy read-only, and nothing comes back from it.
+ */
+async function runInContainer(
+  contained: ContainedExecutionContext,
   args: string[],
-  options: {
-    cwd: string;
-    timeoutMs: number;
-    label: string;
-    env?: Record<string, string | undefined>;
-    silenceTimeoutMs?: number;
-    killGraceMs?: number;
-    onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void;
-    onSpawn?: (pid: number) => void;
-    onStdoutLine?: (line: string) => void;
-    sandbox?: SandboxConfig;
-    provider?: SandboxProviderKind;
-    workDirReadOnly?: boolean;
-  },
-) {
-  const sbx = options.sandbox;
-  if (sbx?.mode === "docker" || sbx?.mode === "podman") {
+  options: AgentProcess,
+  { provider, isReadOnly, baseSha, answerFile }: { provider: SandboxProviderKind; isReadOnly: boolean; baseSha?: string; answerFile?: string },
+): Promise<AgentRun> {
+  const stage = stageContainerWorkspace({ workDir: options.cwd, readOnly: isReadOnly, baseSha });
+  try {
+    const { network, passEnv } = contained.policy;
+    const inside = pathMapper([{ hostPath: options.cwd, containerPath: "/work" }]);
     const inv = await prepareContainerSandboxInvocation({
-      engine: sbx.mode,
-      runtime: sbx.runtime,
-      provider: options.provider ?? "generic",
-      image: sbx.image,
-      workDir: options.cwd,
-      workDirReadOnly: options.workDirReadOnly,
-      commandArgs: args,
-      networkMode: sbx.network?.mode,
-      allowDomains: sbx.network?.allow_domains,
-      allowLoopbackPorts: sbx.network?.allow_loopback_ports,
-      passEnv: sbx.pass_env,
+      ...containerDefaults(contained), provider, workDir: stage.workDir, workDirReadOnly: isReadOnly, hasOwnGit: true,
+      extraMounts: [{ hostPath: stage.outDir, containerPath: CONTAINER_OUT }],
+      commandArgs: args.map(inside),
+      networkMode: network.mode, allowDomains: network.allowDomains, passEnv, proxyListenHost: contained.proxyHost ?? undefined, auditLogPath: contained.auditLogPath,
       extraEnv: Object.fromEntries(Object.entries(options.env ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined && [AGENT_ROLE_ENV, INITIATIVE_ENV, "SDD_TASK_PATHS"].includes(entry[0]))),
-      auditLogPath: path.join(options.cwd, ".sdd/audit/egress.jsonl"),
-      memory: sbx.memory,
-      cpus: sbx.cpus,
-      pidsLimit: sbx.pids_limit,
     });
     let removal: Promise<boolean> | undefined;
+    const remove = () => (removal ??= forceRemoveSandboxContainer(inv.engine, inv.containerName));
     try {
-      return await runWatchedSubprocess(inv.args, {
-        ...options,
-        onTerminate: () => {
-          removal = forceRemoveSandboxContainer(inv.engine, inv.containerName);
-        },
-      });
+      // The engine's own program gets all of our environment, as the ones that look for the container and remove it do. Without
+      // DOCKER_HOST or DOCKER_CONTEXT they would ask another engine, and take "no such container" for an answer
+      const run: AgentRun = await runWatchedSubprocess(inv.args, { ...options, minimalEnv: false, onTerminate: () => void remove() });
+      // From 125 on it can be the engine's own program that failed, and then the container may still run
+      if (run.exitCode >= 125) remove();
+      if (removal && !(await removal)) {
+        throw new ContainerNotRemovedError(`The container '${inv.containerName}' of ${options.label} could not be removed, so it may still run. Nothing of its work was taken over; its copy is in ${stage.root}. Remove the container ('${inv.engine} rm -f ${inv.containerName}'), and go on.`);
+      }
+      if (engineCouldNotStart(run.exitCode, run.stderr)) throw new SandboxUnavailableError(`${inv.engine} could not start the container of ${options.label}: ${run.stderr.slice(0, 500)}`);
+      if (answerFile && fs.lstatSync(path.join(stage.outDir, answerFile), { throwIfNoEntry: false })) {
+        try {
+          run.answer = readRegularFileBounded(path.join(stage.outDir, answerFile), MAX_ANSWER_BYTES).toString("utf8").trim();
+        } catch (err) {
+          run.refused = `[CONTAINER] The answer of the agent was not read: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+      if (!isReadOnly && !run.refused) {
+        try {
+          stage.syncBack();
+        } catch (err) {
+          run.refused = `[CONTAINER] The work of the agent was not taken over: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+      return run.refused && !run.timedOut ? { ...run, exitCode: run.exitCode || 1 } : run;
     } finally {
-      // The container has the worktree mounted, so it must be gone before a retry reuses that worktree.
-      await removal;
       await inv.cleanup();
     }
+  } catch (err) {
+    if (err instanceof ContainerNotRemovedError) stage.quarantine(err.message);
+    throw err;
+  } finally {
+    stage.cleanup();
   }
-  return runWatchedSubprocess(args, options);
+}
+
+/** For the prompt of an agent in a container. */
+function aboutContainer(contained: ContainedExecutionContext, isReadOnly: boolean): string {
+  return [
+    "",
+    "Where you are: in a container, on a copy of the project in /work. Paths are from there.",
+    `- Its git history has one commit, what the work began from: 'git diff HEAD' and 'git status' show everything that changed since. 'git log' has nothing older.${isReadOnly ? " All of it is read-only." : ""}`,
+    ...(isReadOnly ? [] : ["- Files that you add, change or delete are taken over when you are done. Commits, new symlinks and special files are not: with one of the last two, nothing is."]),
+    `- ${contained.policy.network.mode === "none" ? "There is no network." : "Only the API of your model can be reached."} Nothing can be installed; use what is there.`,
+  ].join("\n");
 }
 
 /**
@@ -351,8 +401,9 @@ export class ClaudeCliDriver implements WorkerDriver {
   id: FactoryDriverId = "claude-cli";
 
   async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
-    const prompt = buildSparsePrompt(brief);
+    const contained = containmentOf(brief, this.id);
     const mode = brief.accessMode ?? "edit";
+    const prompt = buildSparsePrompt(brief) + (contained ? aboutContainer(contained, mode === "readonly") : "");
     const baseTools =
       mode === "readonly"
         ? ["Read", "Glob", "Grep"]
@@ -366,13 +417,13 @@ export class ClaudeCliDriver implements WorkerDriver {
     const builtInTools = baseTools.join(",");
 
     // Unified cross-driver MCP tool policy resolution (IMP-017; backward-compatible when mcpPolicy omitted)
-    const resolvedMcp = resolveAllowedMcpTools(brief.cwd, mode, brief.mcpPolicy);
+    const resolvedMcp = resolveAllowedMcpTools(brief.cwd, mode, brief.mcpPolicy, { contained: contained !== null });
     for (const toolName of resolvedMcp.allowedTools) {
       if (!baseTools.includes(toolName)) baseTools.push(toolName);
     }
     const allowedTools = baseTools.join(",");
 
-    const claudeBin = process.env.SDD_CLAUDE_BIN?.trim() || "claude";
+    const claudeBin = programIn(contained, process.env.SDD_CLAUDE_BIN, "claude");
     const args = [
       claudeBin,
       "-p",
@@ -399,7 +450,7 @@ export class ClaudeCliDriver implements WorkerDriver {
     if (brief.maxCostUsd) args.push("--max-budget-usd", brief.maxCostUsd.toFixed(2));
 
     const output = new ClaudeOutput(brief.model);
-    const res = await runSubprocessAsync(args, {
+    const agent: AgentProcess = {
       cwd: brief.cwd,
       timeoutMs: brief.timeoutMs,
       silenceTimeoutMs: brief.silenceTimeoutMs,
@@ -410,11 +461,11 @@ export class ClaudeCliDriver implements WorkerDriver {
         if (output.push(line) && output.usage) brief.onUsage?.(output.usage);
       },
       label: `${brief.role}/${brief.model} (${brief.stage})`,
-      sandbox: brief.sandbox,
-      provider: "claude",
       env: agentEnv(brief),
-      workDirReadOnly: mode === "readonly",
-    });
+    };
+    const res: AgentRun = contained
+      ? await runInContainer(contained, args, agent, { provider: "claude", isReadOnly: mode === "readonly", baseSha: brief.baseSha })
+      : await runWatchedSubprocess(args, agent);
     const plainOutput = output.isJson ? "" : res.stdout;
     const summaryText = output.text ?? plainOutput;
     const defaultAxis: StructuredReviewIssue["axis"] =
@@ -422,7 +473,9 @@ export class ClaudeCliDriver implements WorkerDriver {
     const baseError =
       output.stoppedAtLimit
         ? `Stopped at its limit of $${brief.maxCostUsd?.toFixed(2)}`
-        : res.exitCode === 0
+        : res.refused
+          ? res.refused
+          : res.exitCode === 0
           ? undefined
           : res.timedOut
             ? formatWatchdogTimeoutError("claude-cli", res, brief.timeoutMs, brief.silenceTimeoutMs)
@@ -479,17 +532,20 @@ export class CodexCliDriver implements WorkerDriver {
   id: FactoryDriverId = "codex-cli";
 
   async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
-    const prompt = buildSparsePrompt(brief);
+    const contained = containmentOf(brief, this.id);
     const mode = brief.accessMode ?? "edit";
-    const sandboxArgs =
-      mode === "readonly"
+    const prompt = buildSparsePrompt(brief) + (contained ? aboutContainer(contained, mode === "readonly") : "");
+    const sandboxArgs = contained
+      ? ["-s", "danger-full-access"] // The container is the sandbox. Codex cannot make one of its own in there, and a reviewer has a read-only copy
+      : mode === "readonly"
         ? ["-s", "read-only"]
         : mode === "verify"
           ? ["-s", "workspace-write"]
           : ["--approve-for-me"];
 
-    const codexBin = process.env.SDD_CODEX_BIN?.trim() || "codex";
-    const lastMsgFile = path.join(os.tmpdir(), `sdd-codex-last-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
+    const codexBin = programIn(contained, process.env.SDD_CODEX_BIN, "codex");
+    const answerFile = "last-msg.txt";
+    const lastMsgFile = contained ? `${CONTAINER_OUT}/${answerFile}` : path.join(os.tmpdir(), `sdd-codex-last-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
     const args = [
       codexBin,
       ...(brief.allowWebSearch ? ["--search"] : []),
@@ -516,29 +572,32 @@ export class CodexCliDriver implements WorkerDriver {
     args.push(prompt);
 
     let lastMessage = "";
-    let res: Awaited<ReturnType<typeof runSubprocessAsync>>;
-    try {
-      res = await runSubprocessAsync(args, {
-        cwd: brief.cwd,
-        timeoutMs: brief.timeoutMs,
-        silenceTimeoutMs: brief.silenceTimeoutMs,
-        killGraceMs: brief.killGraceMs,
-        onActivity: brief.onActivity,
+    let res: AgentRun;
+    const agent: AgentProcess = {
+      cwd: brief.cwd,
+      timeoutMs: brief.timeoutMs,
+      silenceTimeoutMs: brief.silenceTimeoutMs,
+      killGraceMs: brief.killGraceMs,
+      onActivity: brief.onActivity,
       onSpawn: brief.onSpawn,
-        label: `${brief.role}/${explicitModel || "codex-default"} (${brief.stage})`,
-        sandbox: brief.sandbox,
-        provider: "codex",
-        env: agentEnv(brief),
-        workDirReadOnly: mode === "readonly",
-      });
-      if (fs.existsSync(lastMsgFile)) {
-        lastMessage = fs.readFileSync(lastMsgFile, "utf8").trim();
-      }
-    } finally {
+      label: `${brief.role}/${explicitModel || "codex-default"} (${brief.stage})`,
+      env: agentEnv(brief),
+    };
+    if (contained) {
+      res = await runInContainer(contained, args, agent, { provider: "codex", isReadOnly: mode === "readonly", baseSha: brief.baseSha, answerFile });
+      lastMessage = res.answer ?? "";
+    } else {
       try {
-        if (fs.existsSync(lastMsgFile)) fs.unlinkSync(lastMsgFile);
-      } catch {
-        // Ignore cleanup errors
+        res = await runWatchedSubprocess(args, agent);
+        if (fs.existsSync(lastMsgFile)) {
+          lastMessage = fs.readFileSync(lastMsgFile, "utf8").trim();
+        }
+      } finally {
+        try {
+          if (fs.existsSync(lastMsgFile)) fs.unlinkSync(lastMsgFile);
+        } catch {
+          // Ignore cleanup errors
+        }
       }
     }
 
@@ -546,8 +605,9 @@ export class CodexCliDriver implements WorkerDriver {
     const summaryText = lastMessage || parsed.text || parsed.error || res.stdout;
     const defaultAxis: StructuredReviewIssue["axis"] =
       brief.role === "reviewer_spec" ? "spec" : brief.role === "verifier" ? "runtime" : "standards";
-    const baseError =
-      res.exitCode === 0
+    const baseError = res.refused
+      ? res.refused
+      : res.exitCode === 0
         ? undefined
         : res.timedOut
           ? formatWatchdogTimeoutError("codex-cli", res, brief.timeoutMs, brief.silenceTimeoutMs)
@@ -683,6 +743,7 @@ export class OpenHandsDriver implements WorkerDriver {
   id: FactoryDriverId = "openhands";
 
   async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
+    containmentOf(brief, this.id); // Refuses: neither the server nor the CLI is confined by us
     const prompt = buildSparsePrompt(brief);
     const mode = brief.accessMode ?? "edit";
     const envModel = process.env.SDD_OPENHANDS_MODEL?.trim() || process.env.LLM_MODEL?.trim();
@@ -868,7 +929,7 @@ export class OpenHandsDriver implements WorkerDriver {
     }
     args.push("-t", prompt);
 
-    const res = await runSubprocessAsync(args, {
+    const res = await runWatchedSubprocess(args, {
       cwd: brief.cwd,
       timeoutMs: brief.timeoutMs,
       silenceTimeoutMs: brief.silenceTimeoutMs,
@@ -957,12 +1018,13 @@ export class AntigravityCliDriver implements WorkerDriver {
   id: FactoryDriverId = "antigravity-cli";
 
   async dispatch(brief: WorkerBrief): Promise<WorkerResult> {
-    const prompt = buildSparsePrompt(brief);
+    const contained = containmentOf(brief, this.id);
     const mode = brief.accessMode ?? "edit";
+    const prompt = buildSparsePrompt(brief) + (contained ? aboutContainer(contained, mode === "readonly") : "");
     // Without a model, agy uses the one saved in its own settings
     const explicitModel = brief.modelChosen ? antigravityModel(brief.model, brief.effort) : process.env.SDD_ANTIGRAVITY_MODEL?.trim();
     const resolvedModel = explicitModel || brief.model;
-    const rawBin = process.env.SDD_ANTIGRAVITY_BIN?.trim() || "agy";
+    const rawBin = programIn(contained, process.env.SDD_ANTIGRAVITY_BIN, "agy");
     const binTokens = rawBin.split(/\s+/).filter(Boolean);
     const timeoutSecs = Math.max(10, Math.ceil(brief.timeoutMs / 1000));
 
@@ -997,7 +1059,7 @@ export class AntigravityCliDriver implements WorkerDriver {
       prompt,
     ];
 
-    const res = await runSubprocessAsync(args, {
+    const agent: AgentProcess = {
       cwd: brief.cwd,
       timeoutMs: brief.timeoutMs,
       silenceTimeoutMs: brief.silenceTimeoutMs,
@@ -1005,9 +1067,6 @@ export class AntigravityCliDriver implements WorkerDriver {
       onActivity: brief.onActivity,
       onSpawn: brief.onSpawn,
       label: `${brief.role}/${resolvedModel} [agy] (${brief.stage})`,
-      sandbox: brief.sandbox,
-      provider: "antigravity",
-      workDirReadOnly: mode === "readonly",
       env: {
         ...agentEnv(brief),
         SDD_ACCESS_MODE: mode,
@@ -1015,14 +1074,18 @@ export class AntigravityCliDriver implements WorkerDriver {
         SDD_ROLE: brief.role,
         SDD_STAGE: brief.stage,
       },
-    });
+    };
+    const res: AgentRun = contained
+      ? await runInContainer(contained, args, agent, { provider: "antigravity", isReadOnly: mode === "readonly", baseSha: brief.baseSha })
+      : await runWatchedSubprocess(args, agent);
 
     const parsed = parseCliUsageFromJson(res.stdout, resolvedModel);
     const summaryText = parsed.text || res.stdout;
     const defaultAxis: StructuredReviewIssue["axis"] =
       brief.role === "reviewer_spec" ? "spec" : brief.role === "verifier" ? "runtime" : "standards";
-    const baseError =
-      res.exitCode === 0
+    const baseError = res.refused
+      ? res.refused
+      : res.exitCode === 0
         ? undefined
         : res.timedOut
           ? formatWatchdogTimeoutError("antigravity-cli", res, brief.timeoutMs, brief.silenceTimeoutMs)

@@ -4,6 +4,8 @@ import path from "node:path";
 import { createScopedPendingDir, ensureSelfGitignoredEvidenceDir, EVIDENCE_PRIVACY_DISCLAIMER, removeScopedPendingDir, scopedPendingDirPath } from "../qa-evidence.ts";
 import { parseStrictBooleanFlag } from "../qa-cli.ts";
 import { resolveConfinedRepoPath } from "../qa-findings.ts";
+import { ContainerNotRemovedError } from "../sandbox/runner.ts";
+import { readRegularFileBounded } from "../sandbox/workspace-stage.ts";
 import { type AllowlistedArgvRunResult } from "../tools-runner.ts";
 import { MAX_RUN_EVIDENCE_BYTES, MAX_VIDEO_BYTES, MAX_VIDEOS_PER_RUN, reconcileStaleRecordings, sha256Of } from "./evidence-quota.ts";
 import { substitutePort } from "./service-harness.ts";
@@ -178,7 +180,7 @@ const CONFIG_NAMES = ["ts", "js", "mts", "mjs", "cts", "cjs"].map((ext) => `play
  * The project's own settings with recording switched on. It lies next to them, in the throwaway checkout, because Playwright
  * reads every path in them from the folder of the file.
  */
-function writeRecordingConfig(cwd: string, asked: string | undefined, outputDir: string): string {
+function writeRecordingConfig(cwd: string, asked: string | undefined, outputDir: string, seenAs?: string): string {
   const at = inside(cwd, asked ?? ".", "playwright --config");
   const isFolder = fs.statSync(at).isDirectory();
   const folder = isFolder ? at : path.dirname(at);
@@ -193,7 +195,7 @@ function writeRecordingConfig(cwd: string, asked: string | undefined, outputDir:
     "const own = first.default ?? first;",
     // Without a trace: it has the headers of every request in it
     'const recorded = (part) => ({ ...part, retries: 0, use: { ...part.use, video: "retain-on-failure", trace: "off" } });',
-    `const settings = { ...recorded(own), outputDir: ${JSON.stringify(outputDir)} };`,
+    `const settings = { ...recorded(own), outputDir: ${JSON.stringify(seenAs ?? outputDir)} };`,
     "if (own.projects) settings.projects = own.projects.map(({ outputDir, ...project }) => recorded(project));",
     isCommonJs ? "module.exports = settings;" : "export default settings;",
   ].join("\n");
@@ -206,10 +208,11 @@ function recordingRun(
   { runner, command, args }: RecordableCheck,
   cwd: string,
   pendingDir: string,
+  recordingsSeenAs?: string,
 ): { argv: string[]; outputDir: string; confineBase: string; confineRel: string } {
   if (runner === "playwright") {
     const outputDir = path.join(pendingDir, "out"); // Playwright empties it first
-    const config = writeRecordingConfig(cwd, flagValue(args, "--config", "-c"), outputDir);
+    const config = writeRecordingConfig(cwd, flagValue(args, "--config", "-c"), outputDir, recordingsSeenAs && path.posix.join(recordingsSeenAs, "out"));
     return {
       argv: [...command, `--config=${config}`, `--output=${outputDir}`, "--retries=0", ...withoutFlags(args, "--config", "-c", "--output", "--retries", "--trace")],
       outputDir,
@@ -300,8 +303,10 @@ export interface CaptureOptions {
   clusterFingerprint: string;
   /** The checkout where the check has failed. It is thrown away afterwards. */
   cwd: string;
-  /** Runs a command as the check itself was run, with its service and its environment. */
-  run: (argv: string[], timeoutMs: number) => Promise<AllowlistedArgvRunResult>;
+  /** Runs a command as the check itself was run, with its service and its environment. It may write to `pendingDir`. */
+  run: (argv: string[], timeoutMs: number, pendingDir: string) => Promise<AllowlistedArgvRunResult>;
+  /** What `pendingDir` is called where the command runs, when that is a container. */
+  recordingsSeenAs?: string;
   timeoutMs?: number;
   limits?: { maxVideosPerRun?: number; maxTotalBytes?: number; maxVideoBytes?: number };
   isProcessAlive?: (pid: number, processStartTime: string | null) => boolean;
@@ -340,12 +345,12 @@ export async function captureFailureEvidence(opts: CaptureOptions): Promise<Capt
     recordingId = reserved.recordingId;
     pendingDir = createScopedPendingDir(reportRoot, runId, scopeId);
 
-    const { argv, confineBase, confineRel } = recordingRun(check, opts.cwd, pendingDir);
-    const result = await opts.run(argv, Math.min(opts.timeoutMs ?? CAPTURE_TIMEOUT_MS, CAPTURE_TIMEOUT_MS));
+    const { argv, confineBase, confineRel } = recordingRun(check, opts.cwd, pendingDir, opts.recordingsSeenAs);
+    const result = await opts.run(argv, Math.min(opts.timeoutMs ?? CAPTURE_TIMEOUT_MS, CAPTURE_TIMEOUT_MS), pendingDir);
     const found = findRecording(confineBase, confineRel, check.runner, maxBytes);
     if (!found) return refused(result.ok ? "passed_when_recorded" : "nothing_recorded");
 
-    const bytes = fs.readFileSync(found.file);
+    const bytes = readRegularFileBounded(found.file, maxBytes);
     const sha256 = sha256Of(bytes);
     // A file of our own, so that nobody has another name for it, and in one step to where it stays
     const finished = path.join(pendingDir, "finished");
@@ -370,6 +375,10 @@ export async function captureFailureEvidence(opts: CaptureOptions): Promise<Capt
     };
   } catch (err) {
     if (movedTo) fs.rmSync(movedTo, { force: true }); // Nothing in the database would say what it is
+    if (err instanceof ContainerNotRemovedError) {
+      pendingDir = null; // The container may still write to it
+      throw err;
+    }
     return refused(`capture_failed: ${messageOf(err).slice(0, 300)}`);
   } finally {
     try {

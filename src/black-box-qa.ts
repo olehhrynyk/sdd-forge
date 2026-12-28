@@ -1717,7 +1717,8 @@ async function runQaSurfaces(options: QaRunOptions, pending: QaPendingScope): Pr
                   ? [{ hostPath: runPendingDir, containerPath: "/tmp/pw-out", readOnly: false }]
                   : [],
                 allowLoopbackPorts: isLoopbackHostname(uiBaseCheck.url.hostname) ? [targetPort] : [],
-                allowDomains: options.allowNonLocal ? allowHosts : [],
+                // The filter lets only the usual ports of a host through, unless one is named
+                allowDomains: options.allowNonLocal ? [...allowHosts, ...(isLoopbackHostname(uiBaseCheck.url.hostname) ? [] : [`${uiBaseCheck.url.hostname}:${targetPort}`])] : [],
                 commandArgs: containerCmd,
                 extraEnv: { ...qaBaseEnv, QA_BASE_URL: containerBaseUrl },
                 auditLogPath: resolvedReportRootAbs ? path.join(resolvedReportRootAbs, "egress.jsonl") : undefined,
@@ -1725,7 +1726,7 @@ async function runQaSurfaces(options: QaRunOptions, pending: QaPendingScope): Pr
               try {
                 proc = runCommand(sbx.args, {
                   cwd: absRoot,
-                  env: buildMinimalSubprocessEnv(),
+                  env: process.env, // The same engine that is asked to remove the container (DOCKER_HOST, DOCKER_CONTEXT). The container gets none of it
                   timeout: Math.min(60_000, budgets.maxDurationMs),
                 });
                 if (proc.exitCode !== 0 && proc.signalCode) {

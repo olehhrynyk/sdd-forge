@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { runCommand } from "./run-command.ts";
+import { isContainedRun } from "./sandbox/host-guard.ts";
 import type { QualityCheckDomainConfig, RuleSeverity } from "./types.ts";
 
 export type EtlRuleId =
@@ -293,7 +294,8 @@ export function runEtlCheck(
   }
 
   // 2. External OSS analyzers when available on PATH and prefer_external_tools !== false
-  const preferExternal = opts?.builtinOnly ? false : opts?.config?.prefer_external_tools !== false;
+  // In a contained run none of them runs here: their settings are in the project and can name programs, for example `.sqlfluff`
+  const preferExternal = opts?.builtinOnly || isContainedRun() ? false : opts?.config?.prefer_external_tools !== false;
   if (preferExternal && files.length > 0) {
     const pyFiles = files.filter((f) => f.endsWith(".py"));
     if (pyFiles.length > 0 && commandExists("ruff")) {

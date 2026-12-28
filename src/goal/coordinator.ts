@@ -13,9 +13,12 @@ import { prepareWorktree } from "../factory/worktree.ts";
 import type { MockWorkerHandler } from "../factory/drivers/index.ts";
 import type { WorkerDriver } from "../factory/types.ts";
 import { initInitiative, loadProject } from "../loader.ts";
-import type { RoleFlag } from "../models.ts";
+import { configuredRoleDrivers, type RoleFlag } from "../models.ts";
 import { runCommand } from "../run-command.ts";
-import { buildAllowlistedVerificationEnv, findToolCommand, runToolCapability } from "../tools-runner.ts";
+import { type ContainedExecutionContext, type ContainmentRequest, ContainerNotRemovedError, describeContained, imageForKind, isolationIdentityOf, HOST_IDENTITY, preflightContainedPlan, resolveContainedPolicy, sandboxConfigOf, SandboxUnavailableError } from "../sandbox/contained.ts";
+import { inContainedRun } from "../sandbox/host-guard.ts";
+import { captureManifest, changedSince } from "../sandbox/workspace-stage.ts";
+import { buildAllowlistedVerificationEnv, findToolCommand, runToolCapability, type ToolCapabilityRunResult } from "../tools-runner.ts";
 import type { FactoryDriverId, FactoryPresetId, LoadedProject } from "../types.ts";
 import { changesBetween, commitCheckpoint, recoverHead } from "./branch-head.ts";
 import {
@@ -42,7 +45,7 @@ import {
   type DeliveryCommandRunner,
 } from "./delivery.ts";
 import { isArtifactOnlyEngine, SELF_ARTIFACT_KEY } from "./engines/artifacts.ts";
-import { runManagedCodeNodeGroup } from "./engines/code-node.ts";
+import { runManagedCodeNodeGroup, withStandaloneScratch } from "./engines/code-node.ts";
 import {
   type DirectFixEngineOptions,
   groupOversizeApproval,
@@ -122,7 +125,7 @@ import type {
   VerificationPlan,
 } from "./types.ts";
 import { type GoalUnattendedSpendGuard, resolveUnattendedPolicy, type RunEnd, type RunSource, UnattendedGuard, type UnattendedOptions, type UnattendedPolicy, type UnattendedRefusal } from "./unattended-limits.ts";
-import { verifyCandidateOutcomes } from "./verification.ts";
+import { provenWhereItRunsNow, verifyCandidateOutcomes } from "./verification.ts";
 import { type GoalWakeupExpectation, staleWakeupReason } from "./wakeup-match.ts";
 
 export const OSS_GATE_ID = "gate_oss_adoption";
@@ -130,8 +133,42 @@ export const OPEN_PR_GATE_ID = GROUP_PR_GATE_ID;
 /** Hands the candidate over on this computer. */
 export const LOCAL_HANDOFF_GATE_ID = "gate_6_promote";
 
+interface GoalContainment extends ContainmentRequest {
+  /** Left out: what the computer, the project, goal.yaml and the command line ask for is looked up. Null: on this computer. */
+  contained?: ContainedExecutionContext | null;
+  driverId?: FactoryDriverId;
+  /** The driver itself, or those of some roles. Nobody has to look for their programs. */
+  driver?: WorkerDriver;
+  roleDrivers?: Record<string, FactoryDriverId>;
+  roleDriverInstances?: Record<string, WorkerDriver>;
+}
+
+/**
+ * Where a goal runs, found out before anything is counted, paid for or started. Throws `SandboxUnavailableError` when
+ * containers were asked for and something for them is missing.
+ */
+function containmentOfGoal(rootDir: string, goalId: string, project: LoadedProject, opts: GoalContainment, runsAgents = true): ContainedExecutionContext | null {
+  if (opts.contained !== undefined) return opts.contained;
+  let spec: GoalSpec | undefined;
+  let needsPlaywright = false;
+  try {
+    ({ spec } = loadGoalSpecOnly(rootDir, goalId));
+    needsPlaywright = loadGoalBundle(rootDir, goalId).verificationPlan?.bindings.some((b) => imageForKind(b.verification_kind) === "playwright") ?? false;
+  } catch {
+    // Whoever needs these files says what is wrong with them, before anything runs
+  }
+  const policy = resolveContainedPolicy({ project: project.config.factory?.sandbox, goal: spec?.policy?.isolation, cli: opts });
+  if (policy.tier === "host") return null;
+  const main = opts.driverId ?? project.config.factory?.driver ?? "mock";
+  const byRole: Record<string, FactoryDriverId | undefined> = {
+    ...(main === "mock" ? {} : configuredRoleDrivers(project.config)), ...Object.fromEntries(Object.entries(spec?.role_models ?? {}).map(([role, { driver }]) => [role, driver as FactoryDriverId | undefined])), ...opts.roleDrivers,
+  };
+  const drivers = !runsAgents || opts.driver ? [] : [main, ...Object.entries(byRole).flatMap(([role, id]) => (id && !opts.roleDriverInstances?.[role] ? [id] : []))];
+  return preflightContainedPlan(policy, { rootDir, drivers: [...new Set(drivers)], needsPlaywright, labels: { goal: goalId } });
+}
+
 /** With one of `unattended`, `maxRuns24h` and `maxCost24hUsd` the limits of goals that nobody watches hold (`unattended-limits.ts`). */
-export interface RunGoalOptions extends UnattendedOptions {
+export interface RunGoalOptions extends UnattendedOptions, ContainmentRequest, Pick<GoalContainment, "contained"> {
   rootDir: string;
   goalId: string;
   driverId?: FactoryDriverId;
@@ -176,7 +213,7 @@ export interface RunGoalOptions extends UnattendedOptions {
   onEvent?: (msg: string) => void;
 }
 
-export interface PlanGoalWithArchitectOptions extends UnattendedOptions {
+export interface PlanGoalWithArchitectOptions extends UnattendedOptions, ContainmentRequest, Pick<GoalContainment, "contained"> {
   rootDir: string;
   goalId: string;
   driverId?: FactoryDriverId;
@@ -724,6 +761,8 @@ export async function planGoalWithArchitect(opts: PlanGoalWithArchitectOptions):
     }
     refuseOtherDestination(existing, opts);
     const policy = resolveUnattendedPolicy(opts, project.config.factory?.budgets);
+    const contained = containmentOfGoal(rootDir, base.spec.id, project, opts); // Before the run is counted
+    if (contained) opts.onEvent?.(`[CONTAINED] ${describeContained(contained)}`);
     unattended = policy && beginUnattended(policy, { store, projectId: project.config.project.id, goalId: base.spec.id, runId: existing?.runId ?? null, source: "plan", now });
     if (unattended?.refusal) {
       const { kind, reason } = unattended.refusal;
@@ -743,7 +782,8 @@ export async function planGoalWithArchitect(opts: PlanGoalWithArchitectOptions):
       fetchRemote: opts.fetchRemote,
       runCmd: opts.deliveryRunCmd,
     });
-    const planned = await runArchitectPlanner({
+    const planned = await inContainedRun(contained !== null, () => runArchitectPlanner({
+      contained,
       rootDir,
       goalId: base.spec.id,
       store,
@@ -761,7 +801,7 @@ export async function planGoalWithArchitect(opts: PlanGoalWithArchitectOptions):
       now,
       unattendedGuard: unattended?.spendGuard,
       onEvent: opts.onEvent,
-    });
+    }));
     ended = "completed";
     if (!destination) return planned;
     // The base came from this remote, so the pull request has to go there too
@@ -848,7 +888,7 @@ function installPlanCheckers(
  * Approves (`gate_plan`) the Architect's draft or, without one, the plan.yaml that a person wrote or edited. Its checks are
  * probed on `baseSha` and its new checkers are committed to the goal branch first, so a refused commit approves nothing.
  */
-export async function approveGoalPlan(opts: {
+export async function approveGoalPlan(opts: GoalContainment & {
   rootDir: string;
   goalId: string;
   actor: string;
@@ -865,7 +905,10 @@ export async function approveGoalPlan(opts: {
   const store = new GoalStore(rootDir, project.config.project.id, opts.goalId);
   const lock = store.acquireOwnerLock();
   try {
-    return await approveExecutionPlan({
+    // The checks were written by an agent, and this is the first time that they run
+    const contained = opts.skipBaselineProbe && opts.contained === undefined ? null : containmentOfGoal(rootDir, opts.goalId, project, opts, false);
+    return await inContainedRun(contained !== null, () => approveExecutionPlan({
+      contained,
       rootDir,
       goalId: opts.goalId,
       store,
@@ -876,8 +919,8 @@ export async function approveGoalPlan(opts: {
       requirePreserveExistingPins: opts.requirePreserveExistingPins ?? true,
       allowPinUpdate: opts.allowPinUpdate,
       timeoutMs: opts.timeoutMs,
-      installCheckers: (checkers) => installPlanCheckers(rootDir, store, opts.goalId, opts.governor ?? new ResourceGovernor(), checkers),
-    });
+      installCheckers: (checkers) => installPlanCheckers(rootDir, store, opts.goalId, opts.governor ?? new ResourceGovernor({ enforcementTier: contained ? "contained" : undefined }), checkers),
+    }));
   } finally {
     lock.release();
     store.close();
@@ -900,6 +943,8 @@ interface GoalSession {
   clock: StopClock;
   /** For a goal that nobody watches: every paid call has to ask it, too. */
   unattendedGuard?: GoalUnattendedSpendGuard;
+  /** Where everything of the project runs. Null: on this computer. */
+  contained: ContainedExecutionContext | null;
 }
 
 function resultOf(
@@ -997,12 +1042,15 @@ const isAboutCombination = (repair: GoalActiveRepair | null): boolean => Boolean
 const COMBINED_TESTS = "__combined_tests__";
 const COMBINED_TESTS_TIMEOUT_MS = 10 * 60_000;
 
-/** Only exactly the files that the tests passed on count, and nothing that an earlier version said about them. */
-const isSettled = (owed: GoalPendingCombination | null, treeSha: string | null): boolean => !owed || (!owed.migratedNeedsCheck && owed.passedTreeSha !== null && owed.passedTreeSha === treeSha);
+/** Only exactly the files that the tests passed on count, where they would run now, and nothing that an earlier version said about them. */
+const isSettled = (owed: GoalPendingCombination | null, treeSha: string | null, contained: ContainedExecutionContext | null): boolean =>
+  !owed || (!owed.migratedNeedsCheck && owed.passedTreeSha !== null && owed.passedTreeSha === treeSha && (owed.passedIsolationIdentity ?? HOST_IDENTITY) === isolationIdentityOf(contained));
+/** For the record of a test that has passed. On this computer there is nothing to say, as before there were containers. */
+const passedWhere = (contained: ContainedExecutionContext | null): Pick<GoalPendingCombination, "passedIsolationIdentity"> => (contained ? { passedIsolationIdentity: contained.identity } : {});
 
 /** Why a file with settings in a checkout does not say what was committed. Null when it does, also when neither has it. */
-function settingsProblem(testDir: string, commitSha: string, file: string): string | null {
-  const [entry] = listed(exactOutput(testDir, ["ls-tree", "-z", commitSha, "--", `./${file}`]));
+function settingsProblem(testDir: string, commitSha: string, file: string, repoDir: string): string | null {
+  const [entry] = listed(exactOutput(repoDir, ["ls-tree", "-z", commitSha, "--", `./${file}`]));
   const stat = statInside(testDir, file);
   if (!entry) return stat ? "is there, but not in the commit" : null;
   if (!stat) return "is missing";
@@ -1010,7 +1058,7 @@ function settingsProblem(testDir: string, commitSha: string, file: string): stri
   if (!stat.isFile()) return "is no ordinary file any more";
   const sha256 = (bytes: Buffer) => crypto.createHash("sha256").update(bytes).digest("hex");
   const bytes = readInside(testDir, file)!;
-  if (sha256(bytes) !== sha256(exactOutput(testDir, ["cat-file", "blob", `${commitSha}:./${file}`]))) return "does not have the bytes that were committed";
+  if (sha256(bytes) !== sha256(exactOutput(repoDir, ["cat-file", "blob", `${commitSha}:./${file}`]))) return "does not have the bytes that were committed";
   try {
     const settings: unknown = Bun.YAML.parse(bytes.toString("utf8")) ?? {}; // An empty file is one without settings
     return typeof settings === "object" && !Array.isArray(settings) ? null : "has no settings in it";
@@ -1019,10 +1067,13 @@ function settingsProblem(testDir: string, commitSha: string, file: string): stri
   }
 }
 
-/** Why "this project has no tests" cannot be believed in a checkout: a file is missing there, or its settings are not the committed ones. */
-function incompleteCheckout(testDir: string, commitSha: string, files: ReadonlyMap<string, string> = snapshotCheckout(testDir)): string | null {
+/**
+ * Why "this project has no tests" cannot be believed in a checkout: a file is missing there, or its settings are not the committed
+ * ones. `repoDir` has the commit, when the checkout is a copy that does not know it.
+ */
+function incompleteCheckout(testDir: string, commitSha: string, files: ReadonlyMap<string, string> = snapshotCheckout(testDir), repoDir = testDir): string | null {
   const settings = [".sdd/tools.yaml", ".sdd/config.yaml"].flatMap((file) => {
-    const problem = settingsProblem(testDir, commitSha, file);
+    const problem = settingsProblem(testDir, commitSha, file, repoDir);
     return problem ? [`'${file}' ${problem}`] : [];
   });
   const missing = [...files].filter(([, state]) => state === "missing").map(([file]) => `'${file}' is missing`);
@@ -1047,9 +1098,12 @@ async function mayHaveTestRunner(s: GoalSession, runId: string, commitSha: strin
  * how the checkout is set up, is read there too. Null when the project has none. `changed` says why the result does not
  * count: at the end the checkout has to be still exactly that commit. `notReady`: the setup failed.
  */
-const runCombinedTests = async (s: GoalSession, runId: string, commitSha: string, treeSha: string, onStart?: (command: string) => void) => {
-  const { rootDir, opts } = s;
+const runCombinedTests = async (
+  s: GoalSession, runId: string, commitSha: string, treeSha: string, onStart?: (command: string) => void,
+): Promise<{ command: string; notReady: string | null; tests: ToolCapabilityRunResult | null; changed: string | null } | null> => {
+  const { rootDir, opts, contained } = s;
   if (s.withoutTestRunner.has(treeSha)) return null;
+  if (contained) return runCombinedTestsContained(s, contained, runId, commitSha, treeSha, onStart);
   return withDetachedCheckout(rootDir, runId, COMBINED_TESTS, commitSha, async (testDir) => {
     const pristine = snapshotCheckout(testDir); // Before anything of the project has run here
     const { command, skippedReason } = findToolCommand(testDir, "test_runner");
@@ -1073,6 +1127,40 @@ const runCombinedTests = async (s: GoalSession, runId: string, commitSha: string
     const after = changedBy("worktree_setup changed the checkout");
     if (after || setupProblem) return { ...nothing, changed: after, notReady: setupProblem };
     const tests = await runToolCapability(testDir, "test_runner", { timeoutMs: COMBINED_TESTS_TIMEOUT_MS, env, goalId: opts.goalId, maxConcurrency: s.governor.recommendedConcurrency(testDir, 4) });
+    if (!tests.ran) return { ...nothing, notReady: `The tests did not run: ${tests.skippedReason}.` };
+    return { ...nothing, tests, changed: changedBy(`'${command}' changed the checkout`) };
+  });
+};
+
+/**
+ * The same in containers without a network, on a copy that does not know the repository. What it was before is kept here: git
+ * in the copy cannot be asked afterwards, because the tests could write to it.
+ */
+const runCombinedTestsContained = (s: GoalSession, contained: ContainedExecutionContext, runId: string, commitSha: string, treeSha: string, onStart?: (command: string) => void): ReturnType<typeof runCombinedTests> => {
+  const { rootDir, opts } = s;
+  s.governor.assertDiskHeadroom(rootDir);
+  return withStandaloneScratch({ workDir: rootDir, baseSha: commitSha, label: `combined-${runId}` }, async ({ top, cwd }) => {
+    const pristine = captureManifest(top); // Before anything of the project has run here
+    const { command, skippedReason } = findToolCommand(cwd, "test_runner");
+    const nothing = { command, notReady: null, tests: null, changed: null };
+    const incomplete = incompleteCheckout(cwd, commitSha, new Map(), rootDir);
+    if (incomplete) return { ...nothing, notReady: incomplete };
+    const changedBy = (what: string): string | null => {
+      const changed = changedSince(pristine, top);
+      return changed.length > 0 ? `${what}: files of the commit were changed: ${some(changed)}` : null;
+    };
+    if (skippedReason) {
+      if (s.withoutTestRunner.size === 0) opts.onEvent?.(NO_TEST_RUNNER);
+      s.withoutTestRunner.add(treeSha);
+      return null;
+    }
+    onStart?.(command);
+    const setupProblem = await prepareWorktree(rootDir, cwd, opts.onEvent, { contained, scratchTop: top });
+    const after = changedBy("worktree_setup changed the checkout");
+    if (after || setupProblem) return { ...nothing, changed: after, notReady: setupProblem };
+    const tests = await runToolCapability(cwd, "test_runner", {
+      timeoutMs: COMBINED_TESTS_TIMEOUT_MS, goalId: opts.goalId, maxConcurrency: s.governor.recommendedConcurrency(rootDir, 4), contained, scratchTop: top, stateRootDir: rootDir,
+    });
     if (!tests.ran) return { ...nothing, notReady: `The tests did not run: ${tests.skippedReason}.` };
     return { ...nothing, tests, changed: changedBy(`'${command}' changed the checkout`) };
   });
@@ -1107,6 +1195,17 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
     // A goal that is being delivered never gets to plan changes, quarantine, budget or an engine
     if (existing?.deliveryPhase === "delivered") return asItIs();
 
+    // Before the run is counted: one that cannot begin must not use up a place
+    let contained: ContainedExecutionContext | null;
+    try {
+      contained = containmentOfGoal(rootDir, opts.goalId, project, opts);
+    } catch (err) {
+      if (!(err instanceof SandboxUnavailableError)) throw err;
+      const { status, problemCode, reason } = haltOfError(opts.goalId, err);
+      const refused = asItIs();
+      // Not saved either, as below: where the run goes on is still the same
+      return { ...refused, run: { ...refused.run, status, problemCode, problemDetail: `${reason} Nothing was changed.` } };
+    }
     unattended = policy && beginUnattended(policy, { store, projectId: project.config.project.id, goalId: opts.goalId, runId: existing?.runId ?? null, source: opts.expectedWakeup ? "wake" : "run", now });
     if (unattended?.refusal) {
       const { kind, reason } = unattended.refusal;
@@ -1118,14 +1217,20 @@ export async function runGoal(opts: RunGoalOptions): Promise<GoalCoordinatorResu
       };
       return { ...refused, run, unattendedRefusal: unattended.refusal };
     }
-    const governor = opts.governor ?? new ResourceGovernor({ onWaiting: opts.onEvent });
+    if (contained) opts.onEvent?.(`[CONTAINED] ${describeContained(contained)}`);
+    const governor = opts.governor ?? new ResourceGovernor({ onWaiting: opts.onEvent, enforcementTier: contained ? "contained" : undefined });
     const clock = stopClock({ stateDir: store.stateDir, goalId: opts.goalId, stopAt: opts.stopAt, now, globalStopFile: policy ? globalStopFile() : undefined });
     if (clock.stopTime) opts.onEvent?.(`[GOAL] From ${clock.stopTime.toLocaleString()} on no group and no repair begins (--stop-at ${opts.stopAt}).`);
     if (policy) opts.onEvent?.(`[GOAL] Unattended: all such goals together may begin ${policy.maxRuns24h} run(s) and spend $${policy.maxCost24hUsd.toFixed(2)} in 24 hours.`);
-    const session: GoalSession = { opts, now, rootDir, project, governor, store, withoutTestRunner: new Set(), clock, unattendedGuard: unattended?.spendGuard };
-    const goOn = existing && isDelivering(existing) ? (isModeA(existing) ? continueModeA(session, existing) : continueDelivery(session, existing)) : buildAndVerify(session, existing);
+    const session: GoalSession = { opts, now, rootDir, project, governor, store, withoutTestRunner: new Set(), clock, unattendedGuard: unattended?.spendGuard, contained };
+    const goOn = inContainedRun(contained !== null, () =>
+      existing && isDelivering(existing) ? (isModeA(existing) ? continueModeA(session, existing) : continueDelivery(session, existing)) : buildAndVerify(session, existing));
     const result = await goOn.catch((err: unknown) => {
       const run = store.getRun(opts.goalId);
+      if (run && (err instanceof SandboxUnavailableError || err instanceof ContainerNotRemovedError)) {
+        const { status, problemCode, reason } = haltOfError(opts.goalId, err);
+        return resultOf(store, store.upsertRun({ ...run, status, problemCode, problemDetail: reason, spentUsd: store.totalCommittedSpendUsd(run.runId) }), provenOutcomes(store, run));
+      }
       if (!(err instanceof GlobalStopReached) || !run) throw err;
       // As a pause before a group: whatever was finished is saved, and the phase of the delivery stays
       const problemDetail = `${err.message} Remove the file and go on with: sdd goal resume ${opts.goalId}`;
@@ -1164,7 +1269,7 @@ async function settleCombination(s: GoalSession, run: GoalRunRecord, commitSha: 
   const tree = runGit(["rev-parse", "--verify", "--quiet", `${commitSha}^{tree}`], s.rootDir);
   if (!tree.ok) return { run, halt: { status: "ENVIRONMENT_FAILURE", problemCode: "environment", problemDetail: `The combination of the groups cannot be tested: commit ${commitSha.slice(0, 8)} is not here.` } };
   const treeSha = tree.stdout;
-  if (isSettled(owed, treeSha)) return { run };
+  if (isSettled(owed, treeSha, s.contained)) return { run };
 
   const on = `the combination of the groups ${owed.groupIds.map((id) => `'${id}'`).join(", ")} at ${commitSha.slice(0, 8)}`;
   const tested = await runCombinedTests(s, run.runId, commitSha, treeSha, () => s.opts.onEvent?.(`[GOAL] Running the tests of ${on}.`));
@@ -1177,8 +1282,8 @@ async function settleCombination(s: GoalSession, run: GoalRunRecord, commitSha: 
   if (!tests.ok) {
     return { run, halt: { status: "WAITING_FOR_HUMAN", problemCode: "tests-failed", problemDetail: `'${command}' (test_runner in .sdd/tools.yaml) fails on ${on}, so the goal is not delivered. ${tests.outputTail.slice(-600)}`.trim() } };
   }
-  const { migratedNeedsCheck: _settled, ...combination } = owed;
-  return { run: s.store.upsertRun({ ...run, pendingCombinationJson: pendingCombinationToJson({ ...combination, treeSha, passedTreeSha: treeSha, updatedAt: s.now().toISOString() }) }) };
+  const { migratedNeedsCheck: _settled, passedIsolationIdentity: _earlier, ...combination } = owed;
+  return { run: s.store.upsertRun({ ...run, pendingCombinationJson: pendingCombinationToJson({ ...combination, treeSha, passedTreeSha: treeSha, ...passedWhere(s.contained), updatedAt: s.now().toISOString() }) }) };
 }
 
 /** Tests that fail on what was merged. A computer without the tool, or a checkout that was changed, says nothing about the goal. */
@@ -1245,6 +1350,7 @@ async function verifyAfterMerge(s: GoalSession, merged: GoalRunRecord, bundle: R
     governor: s.governor,
     recordEvidence: opts.recordEvidence,
     isEscalation: true, // Nothing is built after a merge, so a person has to look
+    contained: s.contained,
     onEvent: opts.onEvent,
   });
   // Whatever the verdict is: from now on the goal is judged by the merged tree and not by the candidate
@@ -1445,6 +1551,21 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
     return halt ? stay(halt.status, halt.problemCode, `${what} ${halt.problemDetail} ${reopen}`) : null;
   };
 
+  /** What was verified on this computer, or in another image, is verified again where the goal runs now, before it leaves. */
+  const unprovenHere = async (): Promise<GoalCoordinatorResult | null> => {
+    const candidateSha = run.candidateSha ?? "";
+    if (provenWhereItRunsNow(provenOutcomes(store, run), bundle.verificationPlan, s.contained)) return null;
+    opts.onEvent?.(`[GOAL] ${candidateSha.slice(0, 8)} was verified somewhere else than the goal runs now, so it is verified again before it is published.`);
+    const verified = await verifyCandidateOutcomes({
+      rootDir, store, spec: bundle.spec, specSha: bundle.specSha, plan: bundle.verificationPlan, verificationPlanSha: bundle.verificationPlanSha, planRevision: run.planRevision, candidateSha, runId: run.runId,
+      executionPlanSha: run.executionPlanSha ?? null, verifiedBaseSha: run.verifiedBaseSha, noProofCache: opts.noProofCache, now: s.now, governor: s.governor, recordEvidence: opts.recordEvidence, isEscalation: true,
+      contained: s.contained, onEvent: opts.onEvent,
+    });
+    if (verified.status === "VERIFIED") return null;
+    const why = verified.proofs.filter((p) => p.verdict !== "PASS").map((p) => `${p.outcomeId}: ${p.summary}`).join("; ");
+    return stay("WAITING_FOR_HUMAN", verified.status === "INCONCLUSIVE" ? "outcome-inconclusive" : "outcome-failed", `No PR was published. The candidate is ${verified.status} where the goal runs now. ${why} ${reopen}`);
+  };
+
   // Interrupted after the phase was saved and before the pull request was
   if (!run.prId) {
     // As strict as the first time: the remote can be another one by now, and the phase alone does not prove an approval
@@ -1495,7 +1616,7 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
     }
     if (refused) return stay("WAITING_FOR_HUMAN", "merge-refused", `No PR was published. ${refused} ${reopen}`);
     if (!run.prId) {
-      const halted = await untestedCandidate("No PR was published.");
+      const halted = await untestedCandidate("No PR was published.") ?? await unprovenHere();
       if (halted) return halted;
       // Re-check live approval right after combination tests (which can take time) before calling publishCandidate
       if (approval && !store.hasCurrentApproval(approval)) {
@@ -1568,7 +1689,7 @@ function runWithGroupPrs(s: GoalSession, run: GoalRunRecord, abandonedPaidEffect
   const { goalId, runId, planRevision, specSha, verificationPlanSha, executionPlanSha } = run;
   const ossApproval = store.hasCurrentPlanApproval({ goalId, runId, gateId: OSS_GATE_ID, planRevision, specSha, verificationPlanSha, executionPlanSha: executionPlanSha ?? "" });
   return runModeAGoal({
-    opts, rootDir, goalId, store, governor, now, inputs, abandonedPaidEffects, seedInitiative, clock: s.clock, unattendedGuard: s.unattendedGuard,
+    opts, rootDir, goalId, store, governor, now, inputs, abandonedPaidEffects, seedInitiative, clock: s.clock, unattendedGuard: s.unattendedGuard, contained: s.contained,
     changedFiles: () => modeAInputs(s, run).changed,
     dependencyGuard: dependencyGuardFor(inputs?.plan.oss_proposals ?? [], ossApproval),
     maxParallelGroups: inputs ? parallelGroupsOf(run, inputs.spec) : 1,
@@ -1668,7 +1789,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     existing.verificationPlanSha === verificationPlanSha &&
     (existing.executionPlanSha ?? null) === executionPlanSha &&
     // An earlier version handed over without this test: it did not know that it was owed, or where to look for the test runner
-    (isSettled(pendingCombinationOf(existing), existing.candidateTreeSha) || !(await mayHaveTestRunner(s, existing.runId, existing.candidateSha, existing.candidateTreeSha ?? "")))
+    // Handed over before, and proven on this computer or in another image: then it is proven again
+    provenWhereItRunsNow(provenOutcomes(store, existing), verificationPlan, s.contained) &&
+    (isSettled(pendingCombinationOf(existing), existing.candidateTreeSha, s.contained) || !(await mayHaveTestRunner(s, existing.runId, existing.candidateSha, existing.candidateTreeSha ?? "")))
   ) {
     const latestBase = resolveBase(existing.baseBranch);
     const ownCommits = hasOwnCommits(existing, existing.candidateSha);
@@ -1894,7 +2017,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     bundle.spec.expected_outcomes.map((intent) => [intent.id, { intent, binding: verificationPlan.bindings.find((b) => b.outcome_id === intent.id) }]),
   );
 
-  const oversight: Oversight = { opts, rootDir, store, governor, spec: bundle.spec, unattendedGuard: s.unattendedGuard };
+  const oversight: Oversight = { opts, rootDir, store, governor, spec: bundle.spec, unattendedGuard: s.unattendedGuard, contained: s.contained };
   const protectedPaths = verificationPlan.bindings.flatMap((b) => (b.pinned_checkers ?? []).map((p) => p.path));
 
   /**
@@ -2102,6 +2225,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     allowSameVendorReview: opts.allowSameVendorReview,
     reviewTieBreaker: opts.reviewTieBreaker,
     unattendedGuard: s.unattendedGuard,
+    contained: s.contained,
     onEvent: opts.onEvent,
   });
 
@@ -2261,7 +2385,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
   /** The groups whose artifact is gone, was changed, or was made from something else than they would work with now, and why. */
   const lostArtifacts = (): string[] =>
     planGroups.filter((g) => isArtifactOnlyEngine(g.engine)).flatMap((g) => {
-      const artifact = currentArtifactOf(store, g, store.getGroup(run.runId, run.planRevision, g.id));
+      const artifact = currentArtifactOf(store, g, store.getGroup(run.runId, run.planRevision, g.id), s.contained);
       return artifact.ok ? [] : [`'${g.id}' (${artifact.reason.replace(/\.$/, "")})`];
     });
   /** Saves for which files the test of the combination is owed, and on which of them it has passed. The scope is what the plan allows now. */
@@ -2272,7 +2396,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     const scope = named.length === 0 && migratedNeedsCheck ? planGroups : named;
     const outputPaths = [...new Set(scope.flatMap((g) => g.output_paths ?? []))].sort();
     const combination: GoalPendingCombination = {
-      treeSha, outputPaths, groupIds, passedTreeSha, ...(migratedNeedsCheck && !passedTreeSha ? { migratedNeedsCheck } : {}), updatedAt: now().toISOString(),
+      treeSha, outputPaths, groupIds, passedTreeSha, ...(passedTreeSha ? passedWhere(s.contained) : {}), ...(migratedNeedsCheck && !passedTreeSha ? { migratedNeedsCheck } : {}), updatedAt: now().toISOString(),
     };
     run = store.upsertRun({ ...run, pendingCombinationJson: pendingCombinationToJson(combination) });
     return combination;
@@ -2284,7 +2408,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
    */
   const testCombination = async (): Promise<GoalCoordinatorResult | null> => {
     const { candidateSha, candidateTreeSha } = freezeCleanCandidate(wt.workDir);
-    const inputDigest = sha256Text(canonicalJson({ treeSha: candidateTreeSha })); // The command is in the tree
+    const inputDigest = sha256Text(canonicalJson({ treeSha: candidateTreeSha, ...passedWhere(s.contained) })); // The command is in the tree
     if (store.findCompletedEffect(run.runId, run.planRevision, COMBINED_TESTS, inputDigest, COMBINED_TESTS)) {
       saveCombination(candidateTreeSha, candidateTreeSha);
       return null;
@@ -2453,7 +2577,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       const reusable = (group.depends_on ?? []).every((d) => d.reason !== "artifact" || reusedGroupIds.has(d.from));
       const prior = reusable ? store.findCompletedGroupByHash(run.runId, groupHash) : null;
       if (prior && isArtifactOnlyEngine(group.engine)) {
-        const kept = reuseArtifact(store, run, group, prior, treeAt(inputCommitOf(group, prior, startHead)));
+        const kept = reuseArtifact(store, run, group, prior, treeAt(inputCommitOf(group, prior, startHead)), s.contained);
         if (!kept.ok) opts.onEvent?.(`[GOAL] The artifact of group '${group.id}' is made again: ${kept.reason}`);
         if (!kept.ok) return false;
       } else if (!prior?.headSha || !checkCandidateAlreadyMerged({ rootDir: wt.workDir, candidateSha: prior.headSha, baseRef: "HEAD" })) return false;
@@ -2971,7 +3095,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       );
     }
 
-    if (!isSettled(pendingCombinationOf(run), candidateTreeSha)) {
+    if (!isSettled(pendingCombinationOf(run), candidateTreeSha, s.contained)) {
       const halted = await testCombination();
       if (halted) return halted;
       if (headOf(wt.workDir) !== candidateSha) continue; // It was repaired
@@ -2996,6 +3120,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       governor,
       recordEvidence: opts.recordEvidence,
       isEscalation: (outcomeId) => run.repairsUsed >= maxTaskRepairs || (loadedPlan !== null && repairOutputPaths(loadedPlan.plan.groups, [outcomeId]).length === 0),
+      contained: s.contained,
       onEvent: opts.onEvent,
     });
     lastProofs = verifyRes.proofs;

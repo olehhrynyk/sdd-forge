@@ -41,6 +41,7 @@ import type {
   VerificationBinding,
   VerificationPlan,
 } from "./types.ts";
+import { type ContainedExecutionContext, ContainerNotRemovedError, sandboxConfigOf, SandboxUnavailableError } from "../sandbox/contained.ts";
 import type { GoalUnattendedSpendGuard } from "./unattended-limits.ts";
 import { evaluateMetricConstraint, verifyCandidateOutcomes } from "./verification.ts";
 
@@ -511,6 +512,8 @@ export interface RunArchitectOptions {
   now?: () => Date;
   /** For planning that nobody watches. */
   unattendedGuard?: GoalUnattendedSpendGuard;
+  /** Where the Architect runs. Null: on this computer. */
+  contained?: ContainedExecutionContext | null;
   onEvent?: (msg: string) => void;
 }
 
@@ -650,7 +653,7 @@ export async function runArchitectPlanner(opts: RunArchitectOptions): Promise<Ar
         timeoutMs: opts.timeoutMs ?? timeLimits(project.config.factory, { preset: opts.preset }).agentMs,
         accessMode: "readonly",
         mcpPolicy: project.config.factory?.mcp_policy,
-        sandbox: project.config.factory?.sandbox,
+        ...(opts.contained ? { contained: opts.contained, sandbox: sandboxConfigOf(opts.contained) } : opts.contained === null ? {} : { sandbox: project.config.factory?.sandbox }),
       };
       const callsBefore = store.listEffects(run.runId).length;
       const result = await metered.dispatch(brief).catch((err: unknown): WorkerResult => {
@@ -727,6 +730,8 @@ export interface BaselineProbeOptions {
   baseSha: string;
   ackBaselinePass?: boolean;
   timeoutMs?: number;
+  /** Where the checks run. An agent wrote them. Null and left out: on this computer. */
+  contained?: ContainedExecutionContext | null;
 }
 
 /** Not a verdict of the checker: it could not be started (126, 127) or was killed by a signal (128 + its number). */
@@ -749,9 +754,12 @@ async function probeBinding(opts: BaselineProbeOptions, binding: VerificationBin
       candidateSha: opts.baseSha,
       noProofCache: true,
       timeoutMs: opts.timeoutMs,
+      contained: opts.contained,
     });
     proof = verified.proofs[0];
   } catch (err) {
+    // Says nothing about the check
+    if (err instanceof SandboxUnavailableError || err instanceof ContainerNotRemovedError) throw err;
     return { outcomeId, classification: "broken_baseline", detail: messageOf(err) };
   }
   if (proof.verdict === "PASS") return { outcomeId, classification: "vacuous_already_green", detail: proof.summary };
@@ -759,7 +767,7 @@ async function probeBinding(opts: BaselineProbeOptions, binding: VerificationBin
   const [service] = binding.service_harness?.start_argv ?? [];
   if (proof.details.serviceFailed === true && proof.verdict === "FAIL" && service) {
     // It ended or could not be started, which is what a service does that nobody has built yet. But no code brings a missing tool
-    const missingTool = !service.includes("/") && !Bun.which(service);
+    const missingTool = !service.includes("/") && (opts.contained ? /executable file not found|\b(?:126|127)\b/.test(proof.summary) : !Bun.which(service));
     return { outcomeId, classification: missingTool ? "broken_baseline" : "red_as_expected", detail: proof.summary };
   }
   const exitCode = Number(proof.details.exitCode);
@@ -821,6 +829,8 @@ export interface ApprovePlanOptions {
   /** The person wants those changes. */
   allowPinUpdate?: boolean;
   timeoutMs?: number;
+  /** Where the checks of the plan are tried out. Null and left out: on this computer. */
+  contained?: ContainedExecutionContext | null;
 }
 
 export interface PromoteDraftsOptions extends ApprovePlanOptions {
@@ -943,7 +953,7 @@ async function probeForApproval(opts: ApprovePlanOptions, rootDir: string, plan:
     if (automated.length > 0) throw new RunError("settings", `The baseline probe can be skipped only when people judge every outcome, but ${automated.join(", ")} has a command.`);
     return null;
   }
-  const baseline = await probeDraftBaselineOnBase({ rootDir, spec, specSha, verificationPlan, baseSha, ackBaselinePass: opts.ackBaselinePass, timeoutMs: opts.timeoutMs });
+  const baseline = await probeDraftBaselineOnBase({ rootDir, spec, specSha, verificationPlan, baseSha, ackBaselinePass: opts.ackBaselinePass, timeoutMs: opts.timeoutMs, contained: opts.contained });
   const explain = (classification: BaselineClass) => baseline.results.filter((r) => r.classification === classification).map((r) => `${r.outcomeId}: ${r.detail}`).join("; ");
   if (baseline.brokenOutcomes.length > 0) {
     recordGateFriction(opts.store, run, plan, "gate_plan_rejection", "baseline_broken", explain("broken_baseline"), baseline.brokenOutcomes.length);

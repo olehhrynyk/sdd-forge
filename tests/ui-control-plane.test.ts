@@ -63,7 +63,7 @@ describe("Phase 1 & 2: Worker Env Allowlist, CAS Gates & Interactive Control Pla
 
     // Live subprocess also drops non-allowlisted ambient vars by default
     const prev = process.env.SDD_TEST_UNRELATED_SECRET;
-    process.env.SDD_TEST_UNRELATED_SECRET = "dropped"; // starts with SDD_ -> kept; test a non-SDD one too
+    process.env.SDD_TEST_UNRELATED_SECRET = "must-not-leak"; // Also one of our own names, when it says that it is a secret
     const prevNonSdd = process.env.RANDOM_HOST_SECRET_XYZ;
     process.env.RANDOM_HOST_SECRET_XYZ = "must-not-leak";
     try {
@@ -72,7 +72,7 @@ describe("Phase 1 & 2: Worker Env Allowlist, CAS Gates & Interactive Control Pla
         { cwd: process.cwd(), timeoutMs: 4_000, label: "env-check", progressIntervalMs: 0 },
       );
       expect(res.exitCode).toBe(0);
-      expect(res.stdout).toBe("sdd=dropped|rand=");
+      expect(res.stdout).toBe("sdd=|rand=");
     } finally {
       if (prev === undefined) delete process.env.SDD_TEST_UNRELATED_SECRET;
       else process.env.SDD_TEST_UNRELATED_SECRET = prev;

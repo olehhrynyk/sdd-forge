@@ -217,7 +217,7 @@
         "review_tie_breaker": { "type": "boolean", "default": true, "description": "When a reviewer blocks the same work twice, an agent of another vendor says which findings are real defects. Only tools that the project already uses are asked." },
         "sandbox": {
           "type": "object",
-          "description": "Opt-in container + egress-filtered sandbox wrapper for Factory workers and Playwright QA (default: host, zero Docker required).",
+          "description": "Opt-in containers for everything a Factory, fix or goal run starts: agents, tests, setup and checks (default: host, zero Docker required). With docker or podman nothing falls back to this computer.",
           "properties": {
             "mode": { "type": "string", "enum": ["host", "docker", "podman"], "default": "host" },
             "runtime": { "type": "string", "enum": ["runc", "runsc"], "default": "runc" },
@@ -234,7 +234,9 @@
             "pass_env": { "type": "array", "items": { "type": "string" } },
             "memory": { "type": "string" },
             "cpus": { "type": "string" },
-            "pids_limit": { "type": "integer", "minimum": 32, "maximum": 2048 }
+            "pids_limit": { "type": "integer", "minimum": 32, "maximum": 2048 },
+            "require_image_digest": { "type": "boolean", "default": false, "description": "Refuse images that are not named with their digest (name@sha256:...)." },
+            "require_strict_network": { "type": "boolean", "default": false, "description": "Refuse every step that needs a network. The egress filter is a setting that a program may ignore, so agents cannot run then." }
           }
         },
         "verifier_fallback_driver": { "type": "string", "enum": ["mock", "claude-cli", "codex-cli", "antigravity-cli", "openhands", "in-session"] },

@@ -4,6 +4,7 @@
  */
 
 import { runCommand } from "./run-command.ts";
+import { isContainedRun } from "./sandbox/host-guard.ts";
 
 export interface McpServerSpec {
   command: string;
@@ -121,6 +122,7 @@ function runMcpSessionSync(
   method: "tools/list" | "tools/call",
   params: Record<string, unknown>,
 ): JsonRpcResponse {
+  if (isContainedRun()) throw new Error(`The MCP server '${spec.command}' was not started: it is a program of the project, this run is contained, and nothing of the project runs on this computer then.`);
   const initReq = JSON.stringify({
     jsonrpc: "2.0",
     id: 1,

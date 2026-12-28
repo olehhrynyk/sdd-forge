@@ -334,7 +334,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     preMergeReview: async (ctx) => {
       const res = await ctx.dispatchReviewer({
         runId, taskId: ctx.taskId, role: "code_reviewer", stage: `pre_merge_review:${ctx.stage}`,
-        model: reviewer.model, effort: reviewer.effort, cwd: ctx.workDir, outputPaths: ctx.outputPaths,
+        model: reviewer.model, effort: reviewer.effort, cwd: ctx.workDir, baseSha: ctx.baseSha, outputPaths: ctx.outputPaths,
         accessMode: "readonly", expectStructuredVerdict: true, timeoutMs: 300_000,
         workerPreamblePath: ".sdd/constitution.md", pointers: [...new Set([".sdd/constitution.md", project.contextPath, ...briefing.checklistsFrom(ctx.workDir)])],
         objective: [
@@ -353,7 +353,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     onCheckpointCommit: (dir, stage, message) => { checkpoint(dir, stage, message); },
   };
   const result = await runFactory({
-    rootDir: workDir, initiativeId, ...roles, mockHandler: opts.mockHandler,
+    rootDir: workDir, initiativeId, ...roles, mockHandler: opts.mockHandler, contained: opts.contained,
     autonomous: true, vcsProvider: "disabled", initiativeWorktree: false, enforceDiffScope: true,
     maxCostUsd: remaining ?? undefined,
     maxWallMs,

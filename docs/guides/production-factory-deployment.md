@@ -303,6 +303,39 @@ For environments without public GitHub egress from CI runners:
 - Inject PII hashing salts (`SDD_PII_SALT`) exclusively at runtime from Vault / KMS / Secrets Manager — never commit salts into `.sdd/` or SQL files.
 - Keep `.claude/hooks/sdd-pre-tool-use.sh` and `gitleaks` active so any accidental credential write is mechanically blocked (`exit 2`).
 
+### Everything in Containers (`contained`)
+
+By default agents, tests and checks run as the person who starts them (`host`). With `contained` all of them run in containers of Docker or Podman, and a run that cannot do that ends instead of going on without:
+
+```bash
+docker build -f assets/sandbox/Dockerfile.worker -t sdd-forge-worker:local \
+  --build-arg AGENT_PACKAGES="@anthropic-ai/claude-code @openai/codex" .   # with the tools of your agents
+sdd factory doctor --isolation contained        # engine, image, tools in the image, and how each network is confined
+sdd goal run --id <id> --isolation contained    # also: sdd goal resume|plan|wake|watch, sdd fix, sdd factory run
+```
+
+For a computer that runs goals nobody watches, require it for everything, in `~/.sdd/runtime/unattended.yaml`. No project, goal or flag can take it back:
+
+```yaml
+require_contained: true
+sandbox:
+  engine: docker
+  image: registry.example.com/sdd-worker@sha256:<64 hexadecimal digits>
+  require_image_digest: true
+  memory: 4g
+  cpus: "2"
+```
+
+What to know before you switch it on:
+
+- **The image has to have everything.** Tests, `worktree_setup` and checks have no network, and nothing is ever pulled or installed. Browser checks use `playwright_image`.
+- **The network of agents is filtered, not cut.** They are told to use an egress filter on this computer. A program that ignores `HTTPS_PROXY` gets around it, so put a firewall on the engine's network when that matters. `require_strict_network: true` refuses agents with a network altogether.
+- **Keys:** agents need an API key in the environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`). A login in a keychain or browser does not reach a container.
+- **Git LFS files are pointers, and commit hooks do not run** in a contained run.
+- **On Linux** use Docker with its system service, or rootless Podman. Agents reach the egress filter over Docker's `bridge` network, so a firewall on this computer has to let that through.
+
+What exactly holds is in the [design](../design/goal-driven-development.md), Phase 4, Slice 4.
+
 ---
 
 ## 5. CI/CD & Human Gate Templates

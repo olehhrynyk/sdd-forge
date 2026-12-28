@@ -237,13 +237,10 @@ test("codes and stages are safe to say aloud", () => {
 });
 
 describe("The version", () => {
-  /** The files `frameworkBuild` needs, as an installed copy. */
+  /** An installed copy: the code without its repository. */
   function install(files: Record<string, string> = {}): string {
     const dir = tempDir();
-    for (const file of ["package.json", "src/framework.ts", "src/run-command.ts", "src/output-file.ts"]) {
-      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
-      fs.copyFileSync(path.join(REPO_ROOT, file), path.join(dir, file));
-    }
+    for (const what of ["package.json", "src"]) fs.cpSync(path.join(REPO_ROOT, what), path.join(dir, what), { recursive: true });
     for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, file), text);
     return dir;
   }

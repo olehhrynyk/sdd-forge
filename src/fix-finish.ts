@@ -5,6 +5,8 @@ import { persistContext } from "./factory/state-machine.ts";
 import { listOpenFixes, measureFix, recordFixChange, toProjectPath } from "./fix.ts";
 import { evaluateStaticReviewArtifacts } from "./gatekeeper.ts";
 import { loadProject, normalizeInitiativeId } from "./loader.ts";
+import { type ContainedExecutionContext, type ContainmentRequest, preflightContainedPlan, resolveContainedPolicy } from "./sandbox/contained.ts";
+import { inContainedRun } from "./sandbox/host-guard.ts";
 import { runToolCapability } from "./tools-runner.ts";
 
 export interface FinishedFix {
@@ -16,12 +18,32 @@ export interface FinishedFix {
   notes: string[];
 }
 
-/** Checks a fix made by hand and closes its record. Reviewing the commit stays with the team. */
-export async function finishFix(
-  rootDir: string,
-  options: { id?: string; files?: string[]; actor: string },
-  cwd = rootDir,
-): Promise<FinishedFix> {
+export interface FinishFixOptions {
+  id?: string;
+  files?: string[];
+  actor: string;
+  /** `--isolation`, `--sandbox`, `--sandbox-runtime`, `--sandbox-image`. */
+  containment?: ContainmentRequest;
+  /** Left out: what the computer, the project and `containment` ask for is looked up. Null: on this computer. */
+  contained?: ContainedExecutionContext | null;
+}
+
+/**
+ * Checks a fix made by hand and closes its record. Reviewing the commit stays with the team. When the computer, the project or
+ * the command line wants containers, its tests run in one or not at all.
+ */
+export async function finishFix(rootDir: string, options: FinishFixOptions, cwd = rootDir): Promise<FinishedFix> {
+  const contained = options.contained !== undefined ? options.contained : containmentOfFix(path.resolve(rootDir), options.containment);
+  return inContainedRun(contained !== null, () => finishFixIn(rootDir, { ...options, contained }, cwd));
+}
+
+function containmentOfFix(root: string, cli: ContainmentRequest | undefined): ContainedExecutionContext | null {
+  const [fix] = listOpenFixes(root);
+  if (!fix) return null; // Nothing will run
+  return preflightContainedPlan(resolveContainedPolicy({ project: loadProject(root, { initiativeId: fix.id }).config.factory?.sandbox, cli }), { rootDir: root, labels: { run: fix.id } });
+}
+
+async function finishFixIn(rootDir: string, options: FinishFixOptions, cwd: string): Promise<FinishedFix> {
   const root = path.resolve(rootDir);
   const open = listOpenFixes(root);
   const wanted = options.id ? normalizeInitiativeId(options.id) : undefined;
@@ -46,11 +68,11 @@ export async function finishFix(
   delete context.initiative.needs_person;
   if (!result.files.some(isTestPath)) result.notes.push("No test was added or changed. Add one, or say in the commit why none was possible.");
 
-  const tests = await runToolCapability(root, "test_runner", { stage: "validation" });
+  const tests = await runToolCapability(root, "test_runner", { stage: "validation", contained: options.contained });
   if (!tests.ran) result.notes.push(`Tests were not run: ${tests.skippedReason}.`);
   else if (tests.missingBinary) result.problems.push(`The test command '${tests.command}' (.sdd/tools.yaml) is not installed.`);
   else if (!tests.ok) result.problems.push(`'${tests.command}' failed:\n${tests.outputTail.slice(-1500)}`);
-  else result.notes.push(`'${tests.command}' passed.`);
+  else result.notes.push(`'${tests.command}' passed${options.contained ? " in a container without a network" : ""}.`);
 
   const checks = evaluateStaticReviewArtifacts(project);
   result.problems.push(...checks.failures);

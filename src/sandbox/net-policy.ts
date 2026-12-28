@@ -2,7 +2,7 @@ import dns from "node:dns/promises";
 import net from "node:net";
 
 export interface SandboxNetworkPolicy {
-  /** Allowlisted domain names (exact match or `.suffix` subdomain match). */
+  /** Allowlisted domain names (exact match or `.suffix` subdomain match). With `:<port>` also for a port that is not the usual one. */
   allowDomains: string[];
   /** Explicit host loopback ports allowed for local Black-Box QA targets (e.g. `[3000, 8000]`). */
   allowLoopbackPorts?: number[];
@@ -90,13 +90,23 @@ export function classifyBlockedEgressIp(rawIp: string, opts?: { allowLoopback?: 
   return null;
 }
 
+/** `example.com:8443` is a domain with a port. An IPv6 address has more than one colon, and is no such thing. */
+function readRule(raw: string): { domain: string; port: number | null } {
+  const [, domain, port] = /^([^:]+):(\d{1,5})$/.exec(raw.trim()) ?? [];
+  return { domain: (domain ?? raw).trim().toLowerCase().replace(/\.$/, ""), port: port ? Number(port) : null };
+}
+
+/** Whether a host may be reached on a port: on `usualPort`, or on the one that its rule names. */
+export const isEgressPortAllowed = (hostname: string, port: number, allowDomains: readonly string[], usualPort: number): boolean =>
+  port === usualPort || allowDomains.some((rule) => readRule(rule).port === port && isDomainAllowed(hostname, [rule]));
+
 export function isDomainAllowed(hostname: string, allowDomains: readonly string[]): boolean {
   const host = hostname.trim().toLowerCase().replace(/\.$/, "");
   if (!host || host.includes("/") || host.includes("\\") || host.includes("@") || host.includes(" ")) {
     return false;
   }
   for (const rawRule of allowDomains) {
-    const rule = rawRule.trim().toLowerCase().replace(/\.$/, "");
+    const { domain: rule } = readRule(rawRule);
     if (!rule) continue;
     if (rule.startsWith("*.")) {
       const suffix = rule.slice(1); // `.example.com`

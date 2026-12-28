@@ -116,6 +116,8 @@ export function readonlyCallDigest(brief: WorkerBrief, driverId: string): string
       preserveVerified: brief.preserveVerified ?? [],
       rejectedApproaches: brief.rejectedApproaches ?? [],
       settledFindings: brief.settledFindings ?? [],
+      // An answer that was given on this computer does not count in a container, and neither does one of another image
+      ...(brief.contained ? { isolationIdentity: brief.contained.identity } : {}),
     }),
   );
 }

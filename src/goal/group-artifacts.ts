@@ -1,4 +1,5 @@
 import { RunError } from "../factory/problems.ts";
+import { type ContainedExecutionContext, isolationIdentityOf } from "../sandbox/contained.ts";
 import { isArtifactOnlyEngine, readVerifiedGroupArtifact, SELF_ARTIFACT_KEY, transferGroupArtifact, type VerifiedGroupArtifact } from "./engines/artifacts.ts";
 import { codeNodeInputIdentity, computeCodeNodeEnvDigest } from "./engines/code-node.ts";
 import { pocInputIdentity, type UpstreamArtifact } from "./engines/poc.ts";
@@ -13,10 +14,13 @@ import type { GoalGroupRecord, GoalGroupSpec, GoalRunRecord } from "./types.ts";
 
 type RunKey = Pick<GoalRunRecord, "runId" | "planRevision">;
 
+/** Where the commands of a goal run now. Null and left out: on this computer. */
+export type WhereItRuns = ContainedExecutionContext | null | undefined;
+
 /** Digest of what the group would work with now, on a commit with this tree. */
-export const artifactInputIdentity = (group: GoalGroupSpec, groupHash: string, baseTreeSha: string): string =>
+export const artifactInputIdentity = (group: GoalGroupSpec, groupHash: string, baseTreeSha: string, contained: WhereItRuns): string =>
   group.engine === "code-node"
-    ? codeNodeInputIdentity(baseTreeSha, computeCodeNodeEnvDigest(group.code_node?.allow_env, group.code_node?.env_values), groupHash)
+    ? codeNodeInputIdentity(baseTreeSha, computeCodeNodeEnvDigest(group.code_node?.allow_env, group.code_node?.env_values), groupHash, isolationIdentityOf(contained))
     : pocInputIdentity(baseTreeSha, groupHash);
 
 /** The artifact of a group that is completed under the plan of `row`, read anew each time. */
@@ -28,11 +32,11 @@ export function savedArtifactOf(store: GoalStore, row: GoalGroupRecord | null | 
 }
 
 /** The same, and also whether it was made from what the group would work with now: that tree, that definition and the environment as it is. */
-export function currentArtifactOf(store: GoalStore, group: GoalGroupSpec, row: GoalGroupRecord | null | undefined): VerifiedGroupArtifact {
+export function currentArtifactOf(store: GoalStore, group: GoalGroupSpec, row: GoalGroupRecord | null | undefined, contained: WhereItRuns): VerifiedGroupArtifact {
   const artifact = savedArtifactOf(store, row);
   if (!artifact.ok || !row) return artifact;
   const { baseTreeSha, inputIdentitySha } = artifact.meta;
-  if (baseTreeSha === row.treeSha && inputIdentitySha === artifactInputIdentity(group, row.groupHash, baseTreeSha)) return artifact;
+  if (baseTreeSha === row.treeSha && inputIdentitySha === artifactInputIdentity(group, row.groupHash, baseTreeSha, contained)) return artifact;
   return { ok: false, reason: "It was made from something else than the group would work with now." };
 }
 
@@ -57,11 +61,11 @@ export function upstreamArtifactsOf(store: GoalStore, run: RunKey, group: GoalGr
  * Whether what `prior` left is what the group would leave now: the same bytes, made from the same tree, the same values of
  * the environment and the same definition. An artifact of an earlier revision of the plan is taken along to the one of `run`.
  */
-export function reuseArtifact(store: GoalStore, run: RunKey, group: GoalGroupSpec, prior: GoalGroupRecord, baseTreeSha: string): { ok: true } | { ok: false; reason: string } {
+export function reuseArtifact(store: GoalStore, run: RunKey, group: GoalGroupSpec, prior: GoalGroupRecord, baseTreeSha: string, contained: WhereItRuns): { ok: true } | { ok: false; reason: string } {
   const expectedSha256 = artifactDigestsOf(prior)?.[SELF_ARTIFACT_KEY];
   if (!expectedSha256) return { ok: false, reason: "The goal's database does not say what it was." };
   const expected = {
-    stateDir: store.stateDir, runId: run.runId, groupId: group.id, expectedSha256, expectedBaseTreeSha: baseTreeSha, expectedInputIdentitySha: artifactInputIdentity(group, prior.groupHash, baseTreeSha),
+    stateDir: store.stateDir, runId: run.runId, groupId: group.id, expectedSha256, expectedBaseTreeSha: baseTreeSha, expectedInputIdentitySha: artifactInputIdentity(group, prior.groupHash, baseTreeSha, contained),
   };
   return prior.planRevision === run.planRevision
     ? readVerifiedGroupArtifact({ ...expected, planRevision: run.planRevision })

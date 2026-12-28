@@ -84,6 +84,8 @@ export interface GoalPolicyConfig {
    * done with it by then, somebody has to approve again. Left out: it counts for as long as the candidate is the same.
    */
   approval_ttl_hours?: number;
+  /** `contained`: everything of this goal runs in containers. `host` says nothing when the computer or the project requires them: then it is an error. */
+  isolation?: "host" | "contained";
 }
 
 export interface GoalSpec {
@@ -629,6 +631,8 @@ export interface GoalPendingCombination {
   groupIds: string[];
   /** The same as `treeSha` once the combined test has passed on it. */
   passedTreeSha?: string | null;
+  /** Where it has passed: the digest of the container. Left out: on this computer. */
+  passedIsolationIdentity?: string;
   /** Made by an upgrade of the database, for groups that came together before this was written down. `outputPaths` is empty then. */
   migratedNeedsCheck?: boolean;
   updatedAt: string;

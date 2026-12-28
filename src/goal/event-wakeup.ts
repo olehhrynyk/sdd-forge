@@ -3,6 +3,7 @@ import path from "node:path";
 import { loadProject } from "../loader.ts";
 import { type GoalCoordinatorResult, runGoal, type RunGoalOptions } from "./coordinator.ts";
 import { readProjectGoals } from "./scorecard.ts";
+import { resolveContainedPolicy } from "../sandbox/contained.ts";
 import { resolveUnattendedPolicy, UnattendedLedger, type UnattendedOptions } from "./unattended-limits.ts";
 import { awaitedPullRequest, canonicalWebRepository, type GoalWakeupExpectation, type PullRequestRef, WATCH_HOSTS, type WatchHost } from "./wakeup-match.ts";
 
@@ -155,6 +156,12 @@ interface WakeContext extends LimitOptions {
   resume?: (opts: RunGoalOptions) => Promise<GoalCoordinatorResult>;
 }
 
+/** Limits that cannot be read, and containers that contradict what this computer or the project requires, are an error. A goal may require more. */
+function checkSettings(context: WakeContext): void {
+  resolveUnattendedPolicy({ ...context, unattended: true });
+  resolveContainedPolicy({ project: loadProject(path.resolve(context.rootDir)).config.factory?.sandbox, cli: context.runOptions });
+}
+
 export interface GoalWakeOptions extends WakeContext {
   /** As they came in: a signature is about the bytes. */
   rawBody: Uint8Array;
@@ -293,7 +300,7 @@ async function dispatchClaim(context: WakeContext, claim: Claim): Promise<WokenG
 
 /** `sdd goal wake`: one event, until every goal that waits for it went as far as it gets. Throws `WakeupRefused` for one that is no valid event. */
 export async function handleGoalWakeEvent(opts: GoalWakeOptions): Promise<GoalWakeResult> {
-  if (!opts.dryRun) resolveUnattendedPolicy({ ...opts, unattended: true }); // Limits that cannot be read are an error before anything is claimed
+  if (!opts.dryRun) checkSettings(opts); // Before anything is claimed
   const { result, claims } = acceptWakeup(opts);
   for (const claim of claims) result.goals.push(await dispatchClaim(opts, claim));
   return result;
@@ -334,7 +341,7 @@ export function startGoalWatchServer(opts: GoalWatchOptions): GoalWatchServer {
   const { secret, host = WATCH_HOSTS[0], port = DEFAULT_WATCH_PORT, maxPending = MAX_PENDING_WAKEUPS, onEvent } = opts;
   if (!WATCH_HOSTS.includes(host)) throw new Error(`sdd goal watch listens on this computer only: ${WATCH_HOSTS.join(" or ")}, not '${String(host)}'.`);
   if (!secret.trim()) throw new Error("sdd goal watch needs the secret of the webhook. It is empty.");
-  resolveUnattendedPolicy({ ...opts, unattended: true }); // So that a mistake in the limits is seen now and not at the first event
+  checkSettings(opts); // So that a mistake is seen now and not at the first event
 
   const queue: Claim[][] = [];
   let running: Promise<void> | null = null;

@@ -338,12 +338,12 @@ describe("Phase 3: Opt-In Container + Egress-Filtered Sandbox Wrapper", () => {
     expect(sandbox.warnings[0]).toContain("'docker' did not respond");
   }, 60_000);
 
-  /** Puts a fake `docker` first on PATH for `fn`; `rmBody` is the shell body of `docker rm`. */
+  /** Puts a fake `docker` first on PATH for `fn`; `rmBody` is the shell body of `docker rm`. Its image is there, or nothing would start. */
   async function withFakeDocker(rmBody: string, fn: () => Promise<void>): Promise<void> {
     const bin = makeTempDir("sdd-fake-docker-");
     fs.writeFileSync(
       path.join(bin, "docker"),
-      `#!/bin/sh\ncase "$1" in\n--version) echo "Docker version 27.0.0" ;;\ninfo) echo "seccomp|runc" ;;\nrun) exec /bin/sleep 30 ;;\nrm) ${rmBody} ;;\nesac\n`,
+      `#!/bin/sh\ncase "$1" in\n--version) echo "Docker version 27.0.0" ;;\ninfo) echo "seccomp|runc" ;;\nimage) echo "sha256:${"a".repeat(64)}" ;;\nrun) exec /bin/sleep 30 ;;\nrm) ${rmBody} ;;\nesac\n`,
       { mode: 0o755 },
     );
     const prevPath = process.env.PATH;
