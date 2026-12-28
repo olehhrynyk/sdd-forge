@@ -122,6 +122,8 @@
           "mode": { "type": "string", "enum": ["human", "auto", "disabled"] },
           "status": { "type": "string", "enum": ["pending", "approved", "changes_requested", "auto_passed", "skipped"] },
           "escalated_by": { "type": ["string", "null"] },
+          "head_sha": { "type": ["string", "null"], "description": "gate_6_promote: the commit that was approved" },
+          "change_sha": { "type": ["string", "null"], "description": "gate_6_promote: fingerprint of the change that was approved, without the Factory's own records" },
           "approvers": {
             "type": "array",
             "items": {

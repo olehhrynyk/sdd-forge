@@ -9,6 +9,7 @@ import { BLOCKER_CALIBRATION, INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETT
 import { persistContext } from "../../factory/state-machine.ts";
 import type { WorkerDriver, WorkerResult } from "../../factory/types.ts";
 import { FIX_LOCAL_FILES, startFix } from "../../fix.ts";
+import { evaluateProtectedChangePolicy } from "../../guardrails.ts";
 import { loadProject, resolveContextRelPath } from "../../loader.ts";
 import { checkCrossVendorReview, resolveRoleDriver, resolveRoleModel, type RoleFlag } from "../../models.ts";
 import { runCommand } from "../../run-command.ts";
@@ -120,7 +121,10 @@ export interface DirectFixEngineOptions extends FactoryEngineRunOptions {
   dependencyGuard?: CoordinatorManagedOptions["dependencyGuard"];
 }
 
-/** For this gate the execution plan being approved is just the group, including its artifact inputs. */
+/**
+ * A person lets a group go on that got larger than a small fix, or that changes what only a person may let through.
+ * For this gate the execution plan being approved is just the group, including its artifact inputs.
+ */
 export function groupOversizeApproval(run: GoalRunRecord, groupHash: string, headSha: string) {
   return {
     goalId: run.goalId, runId: run.runId, gateId: "gate_group_oversize", candidateSha: headSha,
@@ -268,7 +272,9 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     }
     return { baseSha, maxFiles, maxLines };
   };
-  let approvedEdit = approved && Boolean(project.context.initiative.needs_person);
+  /** Asked of Git, because the state of the fix is a file in the folder where the agents work. */
+  const protectedChange = () => evaluateProtectedChangePolicy(workDir, { baseRef: baseSha });
+  let approvedEdit = approved && (Boolean(project.context.initiative.needs_person) || protectedChange().protected);
   /** The tree of the edit that waited when this run began, or that this run has saved last. */
   let pendingTreeSha: string | undefined;
   const briefing = briefingFor(opts, project, { outputPaths: approvedOutputPaths, fileHints: [...(group.file_hints ?? []), ...(opts.groupFileHints ?? [])], planned: group.specialist_lenses });
@@ -363,7 +369,8 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
 
   const needsPerson = loadProject(workDir, { initiativeId }).context.initiative.needs_person;
   const oversize = result.blockedReason?.startsWith("cumulativeDiffBudget exceeded");
-  if (oversize || (needsPerson && !approvedEdit)) {
+  const policy = protectedChange();
+  if (oversize || ((needsPerson || policy.protected) && !approvedEdit)) {
     // The refusal adds an audit row. The edit waits at the clean checkpoint, with its original parent for review and merge.
     checkpoint(workDir, "paused", "await group size approval");
     const frozen = freeze();
@@ -377,7 +384,7 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
       });
     });
     return {
-      status: "WAITING_FOR_HUMAN", problemCode: "out-of-scope", reason: result.blockedReason ?? needsPerson ?? undefined,
+      status: "WAITING_FOR_HUMAN", problemCode: "out-of-scope", reason: result.blockedReason ?? needsPerson ?? policy.reasons.join("; and "),
       ...frozen, ...totals(),
     };
   }

@@ -11,7 +11,7 @@ created_at: "2026-12-23T08:00:00Z"
 
 # IMP-4e8f84f: Learn from private projects
 
-> **A plan from a discussion with the repository owner, not from the arena.** Each step is a change of its own that a person merges. Built so far: steps 1 and 2.
+> **A plan from a discussion with the repository owner, not from the arena.** Each step is a change of its own that a person merges. Built so far: steps 1 to 4. It stays a proposal until the first fixes on this repository (section 7, "After five to ten fixes") have shown that it works.
 
 ## 1. Goal
 
@@ -38,7 +38,7 @@ Most teams use SDD Forge on projects they cannot show to anyone. So:
 | Proof before working alone | `min_clean_merges_for_autonomy` | The default is 0, so no proof is needed |
 | Dashboard | Got the five most frequent failures of each initiative | Never showed them (`topHotspots` was not used in `assets/factory-ui`) |
 | Version | `sdd version` prints `0.1.0` | It never changes, so nobody can say which version a problem happened in |
-| This repository | Work is done in sessions by hand, or with `evolve apply` | The Factory is not set up here, so we do not use what we ask others to use |
+| This repository | Before step 4: work is done in sessions by hand, or with `evolve apply` | The Factory is not set up here, so we do not use what we ask others to use |
 
 Both record files stay on the computer they were made on (Git ignores them). That is right and stays so.
 
@@ -132,6 +132,12 @@ Contracts:
 
 A page in `docs/guides/` says what is recorded, where it is and what the summary contains, so that a team can ask its company before it starts.
 
+**As built** ([Privacy and Problem Summaries](../../docs/guides/privacy-and-problem-summaries.md)):
+
+- **Not committed, also when forced:** the secret scan, the commit hook (without Bun as well) and the worktrees of `evolve` refuse a file of the folder. `evolve inbox add --private` writes there, and a public item cannot be made from it.
+- **The models do not get the note, only its problem.** `src/private-notes.ts` takes out the header, private sections, names, addresses, links, paths and credentials before anything is sent. A note that it cannot cut up safely is not used.
+- **Nothing public repeats it.** An idea with a name from a note, or with six words in a row or 36 characters of it, is rejected as `private_note_leak`, in whatever field it is, and the log is cleaned before it is written. The program knows only the names that the header of the note declares, so the problem has to be written in our own words all the same.
+
 ## 7. Step 4: the Factory on this repository
 
 This is where we see every detail, and it is our first serious project that is no data product.
@@ -144,8 +150,13 @@ This is where we see every detail, and it is our first serious project that is n
 - **First jobs, each with `sdd fix`:**
   - `evolve apply --continue` loses the reviewer's reason when the agent changed nothing in that round.
   - `evolve ab --live` starts agents without an objective and pointers, so it cannot work.
+  The first one is done together with this step, by hand.
 - **After five to ten fixes** we look at our own Problems view: which codes, where a person had to step in, cost and time compared with doing it in a session.
-- **To settle on the way:** the full test suite takes one and a half to two minutes and gets slow when several sessions test at once. A repair round should run only the related tests, and `check:all` once at the end.
+- **As built** ([how to use it](../../docs/guides/developer-customization.md#72-working-on-sdd-forge-with-sdd-forge)):
+  - **Rule 1** is checked before anything is spent (`src/self-run.ts`): the program that runs is the shared checkout, on `main`, without uncommitted changes to the framework, and `--base` cannot name another branch. The commands that check a change are read from there, not from the change.
+  - **Rule 2** holds at every way into the base branch: the plan of a run, the merge, `sdd fix`, groups of a goal, `sdd pr merge` and the MCP server. An approval names a person and counts only for exactly the change that was approved. The list is read from the commit that a change starts from, so a change cannot switch it off.
+  - **Rule 3** is the setup itself: `autonomy_rung: draft` and `auto_merge_on_approve: false`.
+- **Settled:** after a repair the affected tests run first, and before a person is asked everything runs once, without anything remembered. The full test suite takes one and a half to two minutes and gets slow when several sessions test at once.
 
 ## 8. Order
 
@@ -161,17 +172,17 @@ This is where we see every detail, and it is our first serious project that is n
 
 ## 9. Acceptance criteria
 
-- [ ] Every value of `FactoryRunResult.status` that is no success, and every failed step in the timeline, leads to exactly one code. A new status without a code fails a test.
-- [ ] The Factory derives no code from a message text.
-- [ ] A planted password, e-mail address, file name, table name, project name, path, command and environment variable appear nowhere in the summary, wherever in the configuration, the contracts or the records they are.
-- [ ] A setting that is new in the schema as free text is not shown without any change to the code.
-- [ ] `git revert` of a recorded merge is counted once, also when several commands look for it, and the trust record has it as `reverted`.
-- [ ] An interrupted run and a crash are recorded once. Wrong use of a command is not, and neither is a run that a person cancelled in the dashboard.
-- [ ] Recording never changes the result of a run and never makes one fail.
-- [ ] Old records without a code are still read and count as `other`.
-- [ ] Notes about a team cannot be committed: `git add improvements/inbox` leaves the private folder out, and a proposal made from such a note does not quote it.
-- [ ] Nothing in this plan opens a connection.
-- [ ] On this repository a fix that touches `src/factory/decision-guard.ts` waits for a person on every rung.
+- [x] Every value of `FactoryRunResult.status` that is no success, and every failed step in the timeline, leads to exactly one code. A new status without a code fails a test.
+- [ ] The Factory derives no code from a message text. *One guess is left, see section 4: whether an agent's program failed because of a login or a limit.*
+- [x] A planted password, e-mail address, file name, table name, project name, path, command and environment variable appear nowhere in the summary, wherever in the configuration, the contracts or the records they are.
+- [x] A setting that is new in the schema as free text is not shown without any change to the code.
+- [x] `git revert` of a recorded merge is counted once, also when several commands look for it, and the trust record has it as `reverted`.
+- [x] An interrupted run and a crash are recorded once. Wrong use of a command is not, and neither is a run that a person cancelled in the dashboard.
+- [x] Recording never changes the result of a run and never makes one fail.
+- [x] Old records without a code are still read and count as `other`.
+- [x] Notes about a team cannot be committed: `git add improvements/inbox` leaves the private folder out, and a proposal made from such a note does not quote it.
+- [x] Nothing in this plan opens a connection.
+- [x] On this repository a fix that touches `src/factory/decision-guard.ts` waits for a person on every rung.
 - [ ] `bun run check:all` passes.
 
 ## 10. Not part of this plan

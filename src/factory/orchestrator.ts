@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { generateSolutionArchitectureDoc, syncAdrsFromContext } from "../architecture-docs.ts";
 import { buildCommentPolicyPromptNote, runCommentPolicyCheck } from "../comment-check.ts";
 import { compileProject } from "../compiler.ts";
+import { type ProtectedChangePolicy } from "../guardrails.ts";
 import { refreshContextGraph } from "../context-graph.ts";
 import { sumTokenUsages, withProjectPricing } from "../cost-tracker.ts";
 import { runPostRunSelfImprove } from "../evolve.ts";
@@ -27,6 +28,8 @@ import { estimateRemainingCost, rememberEstimate } from "../spend/estimate.ts";
 import { chooseLimit, type CallKey, SpendLimit, SpendLimitReached } from "../spend/limit.ts";
 import { isPaidDriver, type MeterContext, type MeteredBrief, meterDriver } from "../spend/meter.ts";
 import { sliceSpecForTask, writeTaskSpecSlice } from "../spec-slicer.ts";
+import { FRAMEWORK_ROOT } from "../framework.ts";
+import { isFrameworkSelfRun, trustedTools, whySelfRunIsRefused } from "../self-run.ts";
 import { type AffectedRun, findToolCommand, runToolCapability } from "../tools-runner.ts";
 import type {
   AutonomyRung,
@@ -65,6 +68,7 @@ import { withoutLocalPaths } from "./local-paths.ts";
 import { shorterThanPreset, timeLimits } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
 import { LOCKFILES } from "./lockfiles.ts";
+import { baseOf, policyOfFolder } from "./merge-policy.ts";
 import { noteIncident, recordIncident, recordRunProblems, sanitizeIncidentSample } from "./incidents.ts";
 import { agentProblem, knownStage, notInstalled, type ProblemCode, RunError, scopeProblem, type Stage, stageOf } from "./problems.ts";
 import {
@@ -637,6 +641,8 @@ export interface RunFactoryOptions {
   vcsTransport?: VcsTransport;
   /** Optional injected VCS adapter instance */
   vcsAdapter?: VcsAdapter;
+  /** Where the framework that runs this is. For tests; it is where this file is. */
+  frameworkRoot?: string;
   mockHandler?: MockWorkerHandler;
   dryRun?: boolean;
   /** Verify deterministic stage gatekeepers after each worker (default: true) */
@@ -875,6 +881,15 @@ async function runFactoryIn(options: RunFactoryOptions): Promise<FactoryRunResul
     preProj = null;
   }
 
+  const refusal = whySelfRunIsRefused(callerRoot, { baseBranch: options.baseBranch, frameworkRoot: options.frameworkRoot });
+  if (refusal) {
+    options.onEvent?.(`[SELF-RUN] ${refusal}`);
+    return {
+      runId: managed?.goalRunId ?? `factory-${Date.now()}`, status: "BLOCKED", problem: { code: "settings", stage: knownStage(preProj?.context.stage.current) },
+      driver: options.driverId ?? preProj?.config.factory?.driver ?? "mock", blockedReason: refusal, fixCyclesUsed: 0, stepsExecuted: 0, timeline: [],
+    };
+  }
+
   const concCfg = preProj?.config.factory?.concurrency;
   const maxConcurrentInitiatives =
     options.maxConcurrentInitiatives ?? concCfg?.max_concurrent_initiatives;
@@ -1108,6 +1123,9 @@ async function runFactoryIn(options: RunFactoryOptions): Promise<FactoryRunResul
   }
   return result;
 }
+
+/** The whole check of the framework takes minutes, and much longer while other sessions test too. */
+const FULL_CHECK_TIMEOUT_MS = 30 * 60_000;
 
 const AUTHOR_OF_STAGE: Record<string, string> = { discovery: "explainer", requirements: "interviewer", specification: "spec_author", planning: "planner" };
 
@@ -1624,7 +1642,16 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       : rungInfo?.effective === "investigate" || rungInfo?.effective === "draft"
         ? false
         : autonomous;
-  const noTests = runsTestGate ? findToolCommand(rootDir, "test_runner", "validation").skippedReason : undefined;
+  let activePr: PullRequestRecord | null = null;
+  const selfRunRoot = isFrameworkSelfRun(rootDir, options.frameworkRoot) ? path.resolve(options.frameworkRoot ?? FRAMEWORK_ROOT) : undefined;
+  /** What decides whether the change is good. Looked up every time, because an agent can change the file between two checks. */
+  const toolsForChecks = () => trustedTools(rootDir, { baseRef: baseOf(rootDir, loadProject(rootDir, loadOpts), activePr?.base_branch ?? options.baseBranch), callerRootDir, selfRunRoot });
+  const runTestCommand = (capabilityId: string, opts: NonNullable<Parameters<typeof runToolCapability>[2]>) => {
+    const trusted = toolsForChecks();
+    if (trusted) options.onEvent?.(`[TESTS] '${capabilityId}' comes from ${trusted.from}.`);
+    return runToolCapability(rootDir, capabilityId, { ...opts, ...(trusted ? { manifest: trusted.manifest } : {}) });
+  };
+  const noTests = runsTestGate ? findToolCommand(rootDir, "test_runner", "validation", selfRunRoot ? toolsForChecks()?.manifest : undefined).skippedReason : undefined;
   if (noTests && !["runtime_verify", "done"].includes(initialProject.context.stage.current)) {
     options.onEvent?.(`[TESTS] No tests will run before the reviews: ${noTests}. Until that is fixed, a person has to approve the merge.`);
   }
@@ -1722,7 +1749,6 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     ...(managed || rungInfo?.effective === "investigate" ? { provider: "disabled" as VcsProviderId } : {}),
   };
   const vcs: VcsAdapter = (managed ? undefined : options.vcsAdapter) ?? createVcsAdapter(vcsConfig);
-  let activePr: PullRequestRecord | null = null;
   /** The project where the change will be merged, when this run works elsewhere. Git will not merge over someone's changes there. */
   const landing = rootDir !== callerRootDir && vcs.id === "local-git" ? projectOnBranch(rootDir, vcsConfig.base_branch ?? "main") : undefined;
 
@@ -1835,7 +1861,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const updateFixRecord = (p: LoadedProject) => {
     const change = smallFix && !options.dryRun ? measureFix(rootDir, p.context) : null;
     if (!change) return null;
-    recordFixChange(p, change);
+    recordFixChange(p, change, { callerRootDir, localSettings: options._localSettings });
     for (const task of p.context.tasks) {
       if (task.status === "done") task.spec_slice_sha = computeTaskSpecSliceSha(p, task);
     }
@@ -2708,6 +2734,72 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     return true;
   };
 
+  /**
+   * On the framework itself, everything is checked once more before a person is asked or the run is done: repairs after the last
+   * tests are in it, nothing is remembered from earlier, and the commands come from the shared checkout. Null when
+   * exactly this change has passed.
+   */
+  const checkEverything = async (project: LoadedProject, policy: ProtectedChangePolicy): Promise<FactoryRunResult | "repair" | null> => {
+    const passed = project.context.checks?.final_verification;
+    if (passed?.status === "pass" && passed.artifact_sha && passed.artifact_sha === policy.changeSha) return null;
+    const { manifest } = toolsForChecks() ?? { manifest: null };
+    const commands = ["test_runner", ...(manifest?.capabilities?.full_check ? ["full_check"] : [])];
+    const startedAt = Date.now();
+    options.onEvent?.(`[SELF-RUN] Checking everything once more, with ${commands.join(" and ")} of the shared checkout...`);
+    let failure: string | null = null;
+    let isEnvironment = false;
+    for (const command of commands) {
+      const res = await withRecordsKept(() => runTestCommand(command, { stage: "validation", contained, timeoutMs: FULL_CHECK_TIMEOUT_MS, maxConcurrency: testConcurrency(), noCache: true }));
+      if (res.ran && res.ok) continue;
+      isEnvironment = !res.ran || res.missingBinary;
+      failure = res.ran ? `'${res.command}' failed (exit ${res.exitCode}): ${res.outputTail.slice(-600)}` : `'${command}' did not run: ${res.skippedReason ?? "no reason given"}`;
+      break;
+    }
+    if (!failure && protectedChangeOf(loadProject(rootDir, loadOpts)).changeSha !== policy.changeSha) failure = "The check itself changed files that Git does not ignore, so what passed is not what would be merged.";
+    const checked = loadProject(rootDir, loadOpts);
+    checked.context.checks = {
+      ...checked.context.checks,
+      final_verification: { status: failure ? "fail" : "pass", ran_at: new Date().toISOString(), command: commands.join(" && "), failures: failure ? [failure] : [], artifact_sha: policy.changeSha },
+    };
+    const summary = failure ?? `Everything passed for exactly this change (${commands.join(", ")})`;
+    timeline.push({
+      timestamp: new Date().toISOString(),
+      step,
+      action: "FULL_CHECK",
+      role: "gatekeeper:test_runner",
+      model: "deterministic",
+      verdict: failure ? "FAIL" : "PASS",
+      problem: failure ? { code: isEnvironment ? "environment" : "tests-failed", stage: "runtime_verify" } : undefined,
+      durationMs: Date.now() - startedAt,
+      summary: summary.slice(0, 300),
+    });
+    if (failure && !isEnvironment) {
+      // A repair like any other, with the tests and the reviews after it
+      checked.context.stage = { ...checked.context.stage, current: "validation", status: "in_progress" };
+      checked.context.issues = [...(checked.context.issues ?? []), { id: `GATE-FULL-${stage5FixCyclesUsed + 1}`, axis: "standards", severity: "blocking", description: "The full check before the approval failed", evidence: failure.slice(-500), status: "open" }];
+    }
+    persistContext(rootDir, checked.context, contextPath);
+    appendAudit(rootDir, checked.context.artifacts?.audit_trail_path, "runtime_verify", "gatekeeper:full_check", commands.join(" && "), failure ? "FAIL" : "PASS", summary);
+    if (!failure) return null;
+    options.onEvent?.(`[SELF-RUN] ${failure}`);
+    if (!isEnvironment) return "repair";
+    saveFactoryTimeline(rootDir, runId, timeline, initiativeId);
+    return {
+      runId,
+      status: "ENVIRONMENT_FAILURE",
+      problem: { code: "environment", stage: "runtime_verify" },
+      driver: driverId,
+      blockedReason: `The full check of the framework has to pass before a person is asked, and it could not run. ${failure}`,
+      fixCyclesUsed,
+      stepsExecuted: step,
+      totalUsage: sumTokenUsages(timeline.map((t) => t.usage)),
+      pullRequest: activePr ?? undefined,
+      timeline,
+    };
+  };
+  const protectedChangeOf = (project: LoadedProject): ProtectedChangePolicy =>
+    policyOfFolder(rootDir, project, { baseBranch: activePr?.base_branch ?? options.baseBranch, callerRootDir, localSettings: options._localSettings });
+
   while (step < maxSteps) {
     checkpoint();
     // Cooperative pause checkpoint requested from Control Plane UI (`POST /api/runs/pause`)
@@ -2736,10 +2828,14 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       const budgetHalt = checkRunBudget(`step ${step + 1}`, project);
       if (budgetHalt) return budgetHalt;
     }
+    // Of the change as it is now, whatever the state says about it: an agent can write there
+    let policy = null as ProtectedChangePolicy | null;
+    const protectedChange = () => (options.dryRun ? null : (policy ??= protectedChangeOf(project)));
     let action = planNextFactoryAction(project, stage5FixCyclesUsed, maxFixCycles, {
       reviewEveryPhase,
       qaMode: effectiveQaMode,
       autonomous: effectiveAutonomous,
+      protectedChange,
     });
 
     // Autonomy Rung "investigate": read-only discovery & requirements only — stop cleanly before specification/coding/PRs
@@ -2778,9 +2874,17 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       };
     }
 
+    const isAtPromotion = action.kind === "DONE" || (action.kind === "PAUSE_FOR_GATE" && action.gateId === "gate_6_promote" && project.context.gates?.gate_6_promote?.status !== "rejected");
+    if (selfRunRoot && isAtPromotion && !options.dryRun && (activePr as PullRequestRecord | null)?.status !== "merged" && project.context.pull_request?.status !== "merged") {
+      const unfinished = await checkEverything(project, protectedChange()!);
+      if (unfinished === "repair") continue;
+      if (unfinished) return unfinished;
+      project.context = loadProject(rootDir, loadOpts).context;
+    }
+
     // Promotion comes after the coordinator has proven the outcomes: no approval, no pull request and no merge here
     if (managed && (action.kind === "DONE" || (action.kind === "PAUSE_FOR_GATE" && action.gateId === "gate_6_promote"))) {
-      const forPerson = whyPersonMerges(project.context);
+      const forPerson = [...new Set([...whyPersonMerges(project.context), ...(protectedChange()?.reasons ?? [])])];
       timeline.push({
         timestamp: new Date().toISOString(),
         step,
@@ -3072,7 +3176,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     if (action.kind === "PAUSE_FOR_GATE") {
       // Explicit human rejection ALWAYS takes precedence over autonomous/draft auto-approval
       const rejectedByHuman = action.escalatedBy.includes("gate_rejected_by_human");
-      const needsPerson = action.gateId === "gate_6_promote" && whyPersonMerges(project.context).length > 0;
+      const needsPerson = action.gateId === "gate_6_promote" && (whyPersonMerges(project.context).length > 0 || Boolean(protectedChange()?.protected));
       const canAutoApproveGate =
         !rejectedByHuman &&
         !needsPerson &&
@@ -3138,6 +3242,13 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         summary: `Awaiting human approval for ${action.gateId}${action.escalatedBy.length > 0 ? ` [${action.escalatedBy.join(", ")}]` : ""}`,
       });
       let approvalPackagePath: string | undefined;
+      const outdated = action.gateId === "gate_6_promote" ? project.context.gates.gate_6_promote : undefined;
+      if (outdated && (outdated.status === "approved" || outdated.status === "skipped")) {
+        // It does not count for this change. Left there, nobody could approve again
+        const why = action.escalatedBy.at(-1) ?? "it is for another change";
+        project.context.gates.gate_6_promote = { ...outdated, status: "pending", approvers: [], head_sha: null, change_sha: null, invalidated_reason: `Earlier approval does not count: ${why}` };
+        options.onEvent?.(`[GATE] The earlier approval of ${action.gateId} does not count: ${why}.`);
+      }
       if (!options.dryRun) {
         const pkg = buildApprovalPackage(rootDir, project, {
           gateId: action.gateId,
@@ -4670,7 +4781,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
 
             // Slice B: $0.00 mechanical test_runner pre-gate before paid per-wave LLM review/re-review
             if (runsTestGate) {
-              const waveTestRes = await withRecordsKept(() => runToolCapability(rootDir, "test_runner", {
+              const waveTestRes = await withRecordsKept(() => runTestCommand("test_runner", {
                 stage: "implementation",
                 contained,
                 timeoutMs: Math.min(workerTimeoutMs, 180_000),
@@ -5233,10 +5344,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
       let testsPassed = !runsTestGate;
       if (runsTestGate) {
         const repaired = affectedSince(rootDir, beforeStage5Fix);
-        const runTests = (affected?: AffectedRun, allowCache = false) => withRecordsKept(() => runToolCapability(rootDir, "test_runner", {
+        const runTests = (affected?: AffectedRun, allowCache = false) => withRecordsKept(() => runTestCommand("test_runner", {
           stage: "validation",
           contained,
-          timeoutMs: Math.min(workerTimeoutMs, 180_000),
+          timeoutMs: selfRunRoot ? FULL_CHECK_TIMEOUT_MS : Math.min(workerTimeoutMs, 180_000),
           affected,
           maxConcurrency: testConcurrency(),
           resumeCheckpoint: allowCache,

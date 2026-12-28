@@ -1,0 +1,20 @@
+version: "0.1.0"
+skill_roots:
+  - "skills/core"
+stages:
+  prep:
+    primary: "sdd-scan"
+  discovery:
+    primary: "sdd-explainer"
+  requirements:
+    primary: "sdd-interviewer"
+  specification:
+    primary: "sdd-spec"
+  planning:
+    primary: "sdd-planner"
+  implementation:
+    primary: "sdd-code"
+  validation:
+    primary: "sdd-review"
+  runtime_verify:
+    primary: "sdd-verify"

@@ -67,6 +67,26 @@ governance:
     max_lines: 300
 ```
 
+## When only a person may let it through
+
+Some files decide whether a change is good. List them, and a change to one of them waits for a person on every rung, also on `full-autopilot`, with `--autonomous` and in the profile `fast`:
+
+```yaml
+# .sdd/config.yaml
+factory:
+  needs_person_paths:
+    - "src/billing/**"        # * stays in a folder, ** goes through all of them
+    - "infra/"                # a folder with everything in it
+    - ".sdd/constitution.md"
+```
+
+- **Always, without a list:** a change that deletes a test or an eval, takes a rule out of a constitution, or makes a guard of SDD Forge weaker.
+- **A change cannot switch it off.** The list of the commit it started from counts, and changing the list is such a change itself.
+- **The approval is for exactly this change.** When something is added afterwards, `sdd` asks again. An approval that was skipped or that the Factory gave itself does not count.
+- **There is no way around it in `sdd`:** `sdd pr merge` and the MCP server for pull requests ask for the same approval. Git itself does not, so protect the branch on your server as well.
+
+The tests come from outside of the change too. When it has another `test_runner` in `.sdd/tools.yaml` than the commit it started from, that commit's command runs.
+
 If the wanted behaviour is still open, or a data contract or a public interface changes, use `/sdd-start` or `sdd factory run` instead.
 
 ## What is kept

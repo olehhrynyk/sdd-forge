@@ -141,15 +141,22 @@ export function loadToolsManifest(rootDir: string): ToolsManifest | null {
   const full = path.join(path.resolve(rootDir), ".sdd/tools.yaml");
   if (!fs.lstatSync(full, { throwIfNoEntry: false })?.isFile()) return null;
   try {
-    return (Bun.YAML.parse(readRegularFileBounded(full, 256 * 1024).toString("utf8")) as ToolsManifest) ?? null;
+    return parseToolsManifest(readRegularFileBounded(full, 256 * 1024).toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
+export function parseToolsManifest(yaml: string): ToolsManifest | null {
+  try {
+    return (Bun.YAML.parse(yaml) as ToolsManifest) ?? null;
   } catch {
     return null;
   }
 }
 
 /** The command of a capability in `.sdd/tools.yaml`, or why it does not run in this stage. */
-export function findToolCommand(rootDir: string, capabilityId: string, stage?: string): { command: string; skippedReason?: string } {
-  const manifest = loadToolsManifest(rootDir);
+export function findToolCommand(rootDir: string, capabilityId: string, stage?: string, manifest = loadToolsManifest(rootDir)): { command: string; skippedReason?: string } {
   if (!manifest) return { command: "", skippedReason: ".sdd/tools.yaml is missing or cannot be read" };
   const cap = manifest.capabilities?.[capabilityId];
   if (!cap) return { command: "", skippedReason: `'${capabilityId}' is missing in .sdd/tools.yaml` };
@@ -223,11 +230,11 @@ function fillAffectedCommand(template: string, affected: AffectedRun): Invocatio
 }
 
 /** What to start for a capability: all of it, or, when it can be told, only what the changed files affect. */
-function invocationOf(rootDir: string, capabilityId: string, command: string, opts: { affected?: AffectedRun; maxConcurrency?: number; resumeCheckpoint?: boolean }): Invocation {
+function invocationOf(rootDir: string, capabilityId: string, command: string, opts: { affected?: AffectedRun; maxConcurrency?: number; resumeCheckpoint?: boolean; manifest: ToolsManifest | null }): Invocation {
   const limit = (argv: string[]): string[] => (opts.maxConcurrency === undefined ? argv : limitBunTest(argv, opts.maxConcurrency));
   const { affected } = opts;
   if (affected && affected.changedFiles.length > 0) {
-    const template = loadToolsManifest(rootDir)?.capabilities?.[capabilityId]?.affected_command?.trim();
+    const template = opts.manifest?.capabilities?.[capabilityId]?.affected_command?.trim();
     const filled = template ? fillAffectedCommand(template, affected) : null;
     if (filled) return { ...filled, argv: limit(filled.argv) };
   }
@@ -285,20 +292,23 @@ export async function runToolCapability(
     contained?: ContainedExecutionContext | null;
     /** With `contained`: `rootDir` is in this folder, which is thrown away, so the container gets it as it is. */
     scratchTop?: string;
+    /** Instead of the `.sdd/tools.yaml` in `rootDir`, when a change must not choose the command that checks it. */
+    manifest?: ToolsManifest | null;
     /** The project whose state folder gets the receipt, when `rootDir` is only a copy of it. */
     stateRootDir?: string;
   },
 ): Promise<ToolCapabilityRunResult> {
   const resolvedRoot = path.resolve(rootDir);
   const contained = opts?.contained;
-  const configured = findToolCommand(resolvedRoot, capabilityId, opts?.stage);
+  const manifest = opts?.manifest === undefined ? loadToolsManifest(resolvedRoot) : opts.manifest;
+  const configured = findToolCommand(resolvedRoot, capabilityId, opts?.stage, manifest);
   if (configured.skippedReason) {
     return { ran: false, ok: true, exitCode: 0, command: configured.command, durationMs: 0, outputTail: "", missingBinary: false, timedOut: false, skippedReason: configured.skippedReason };
   }
 
   const timeoutMs = Math.max(500, opts?.timeoutMs ?? 180_000);
   const maxConcurrency = Number(opts?.maxConcurrency) >= 1 ? Math.floor(Number(opts?.maxConcurrency)) : undefined;
-  const { argv, command, narrowed, resumable } = invocationOf(resolvedRoot, capabilityId, configured.command, { affected: opts?.affected, maxConcurrency, resumeCheckpoint: opts?.resumeCheckpoint && !contained });
+  const { argv, command, narrowed, resumable } = invocationOf(resolvedRoot, capabilityId, configured.command, { affected: opts?.affected, maxConcurrency, resumeCheckpoint: opts?.resumeCheckpoint && !contained, manifest });
   const inheritedEnv = opts?.env ?? process.env; // explicit, so that a PATH changed at runtime (`sdd` itself) is honoured
   const env = maxConcurrency === undefined ? inheritedEnv : { ...inheritedEnv, SDD_TEST_CONCURRENCY: String(maxConcurrency) };
 

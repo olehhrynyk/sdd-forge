@@ -57,6 +57,7 @@ flowchart TD
 | [`evolve.yaml`](./evolve.yaml) | Model, effort and time limit for each driver. Uses the newest Opus, Astra and Neon by default; check with `bun run evolve models`. |
 | [`worker.md`](./worker.md) | Rules for every agent that evolve starts. |
 | [`inbox/`](./inbox/) | Drop X thread notes, article links, or Markdown excerpts here to include them in the next `evolve scout` run. |
+| `inbox/private/` | Notes about teams that use SDD Forge. Git ignores it. `evolve scout` uses only the problem in them and never quotes them; see [Privacy and Problem Summaries](../docs/guides/privacy-and-problem-summaries.md). |
 | [`proposals/`](./proposals/) | **Winning specs (`IMP-<id>-<slug>.md`)** ready for review. Each is on its own branch until you merge it; `bun run evolve list` finds them all. |
 | [`adopted/`](./adopted/) | Implemented & merged specs (automatically read into the Codebase Inventory so the Arena never re-proposes shipped work). |
 | [`rejected/`](./rejected/) | Specs rejected by you with rationale (`rejected_reason`), so future Arena runs skip them. |

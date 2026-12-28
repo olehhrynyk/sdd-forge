@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { PRIVATE_INBOX_PATHSPECS, PRIVATE_INBOX_REFUSAL } from "./private-inbox.ts";
 import { runCommand } from "./run-command.ts";
 import { ALLOW_MAIN_ENV, protectedBranches } from "./shared-checkout.ts";
 
@@ -25,6 +26,19 @@ if [ -z "\${${ALLOW_MAIN_ENV}:-}" ] && git rev-parse -q --verify HEAD >/dev/null
       echo "[sdd] To commit here anyway: ${ALLOW_MAIN_ENV}=1 git commit ..." >&2
       exit 1 ;;
   esac
+fi
+
+`;
+
+/** Works without `bun`, and nothing switches it off. Taking such a file out of the repository again is allowed. */
+const PRIVATE_NOTES_CHECK = `# Notes about a team stay on this computer
+if ! PRIVATE_NOTES="$(git diff --cached --name-only --no-renames --diff-filter=d -- ${PRIVATE_INBOX_PATHSPECS.map((spec) => `'${spec}'`).join(" ")})"; then
+  echo "[sdd] Not committed: git could not say which files are staged." >&2
+  exit 1
+fi
+if [ -n "$PRIVATE_NOTES" ]; then
+  echo "[sdd] Not committed. ${PRIVATE_INBOX_REFUSAL}" >&2
+  exit 1
 fi
 
 `;
@@ -63,7 +77,7 @@ export function installGitPreCommitHook(rootDir: string): { installed: boolean; 
 ${marker}
 set -euo pipefail
 
-${protects.length > 0 ? renderBranchCheck(protects) : ""}# 1. Primary OSS scanner: gitleaks (if installed)
+${PRIVATE_NOTES_CHECK}${protects.length > 0 ? renderBranchCheck(protects) : ""}# 1. Primary OSS scanner: gitleaks (if installed)
 if command -v gitleaks >/dev/null 2>&1; then
   gitleaks protect --staged --redact --no-banner
 fi

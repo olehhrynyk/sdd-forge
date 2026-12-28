@@ -41,10 +41,12 @@ export function keepDecisions(stateFile: string): () => string[] {
       restored.push(id);
     }
     // The Factory runs the tests itself. "They passed" from an agent would also mean that nobody has to approve the merge
-    if (!same(before.checks?.test_runner, after.checks?.test_runner)) {
-      after.checks = { ...after.checks, test_runner: before.checks?.test_runner };
-      if (!before.checks?.test_runner) delete after.checks.test_runner;
-      restored.push("checks.test_runner");
+    for (const check of ["test_runner", "final_verification"]) {
+      if (same(before.checks?.[check], after.checks?.[check])) continue;
+      after.checks = { ...after.checks };
+      if (before.checks?.[check]) after.checks[check] = before.checks[check];
+      else delete after.checks[check];
+      restored.push(`checks.${check}`);
     }
     if (before.initiative.change_tier === "fix" || after.initiative.change_tier === "fix") {
       for (const field of FIX_FIELDS) {
@@ -52,6 +54,11 @@ export function keepDecisions(stateFile: string): () => string[] {
         Object.assign(after.initiative, { [field]: before.initiative[field] });
         restored.push(field);
       }
+    }
+    // In every other initiative an agent may ask for a person too, but not take that back
+    else if (before.initiative.needs_person && !same(before.initiative.needs_person, after.initiative.needs_person)) {
+      after.initiative.needs_person = before.initiative.needs_person;
+      restored.push("needs_person");
     }
     if (restored.length > 0) atomicWriteFileSync(stateFile, Bun.YAML.stringify(after, null, 2));
     return restored;

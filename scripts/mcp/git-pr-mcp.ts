@@ -14,6 +14,7 @@
  * and `factory.vcs.mcp_tool_map` to point at GitHub/GitLab MCP without changing framework code.
  */
 import path from "node:path";
+import { AGENT_ROLE_ENV } from "../../src/factory/decision-guard.ts";
 import {
   LocalGitVcsAdapter,
   listPullRequests,
@@ -117,6 +118,10 @@ function handleToolCall(name: string, args: Record<string, unknown>): { isError?
   const vcsCfg = (args.vcs_config ?? {}) as Partial<VcsConfig>;
   const adapter = new LocalGitVcsAdapter({ ...vcsCfg, provider: "local-git" });
   const prsDir = vcsCfg.prs_dir ?? ".sdd/prs";
+  // Whoever is started by the Factory has this. It can neither approve its own work nor merge it
+  if (process.env[AGENT_ROLE_ENV] && (name === "vcs_record_pr_approval" || name === "vcs_merge_pr")) {
+    return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: `'${name}' is not available to agents of the Factory: a person approves and merges.` }) }] };
+  }
 
   try {
     if (name === "vcs_ensure_change_pr") {

@@ -182,6 +182,11 @@
           "default": "local"
         },
         "autonomy_rung": { "type": "string", "enum": ["investigate", "draft", "autopilot", "full-autopilot"] },
+        "needs_person_paths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Files, folders and globs (`*` within a folder, `**` across folders), from the folder of the project. A change to one of them is merged only after a person approved exactly this change, on every rung. The list of the commit that a change starts from counts, so a change cannot switch it off"
+        },
         "autonomous": { "type": "boolean", "default": false },
         "review_every_phase": { "type": "boolean", "default": false },
         "qa_mode": { "type": "string", "enum": ["direct", "human", "agent-then-human"], "default": "direct" },

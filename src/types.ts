@@ -142,7 +142,7 @@ export interface PullRequestRecord {
   updated_at: string;
   merged_at?: string | null;
   merge_commit?: string | null;
-  approvals: Array<{ gate_id: string; actor: string; approved_at: string; notes?: string; action_id?: string }>;
+  approvals: Array<{ gate_id: string; actor: string; approved_at: string; notes?: string; action_id?: string; head_sha?: string; change_sha?: string }>;
   comments: PullRequestComment[];
   /** Idempotency ledger of external VCS actions already committed for this PR */
   completed_action_ids?: string[];
@@ -383,6 +383,8 @@ export interface SddConfig {
     autonomous?: boolean;
     /** Autonomy rung priced by cost-to-undo: investigate (read-only) | draft (all reversible work, park before promote/merge) | autopilot (auto-merge dev only, steps down to draft on prod/PII) | full-autopilot */
     autonomy_rung?: AutonomyRung;
+    /** Files, folders and globs (`*`, `**`). A change to one of them waits for a person at Gate 6 on every rung. Read from the commit a change starts from, so a change cannot switch it off */
+    needs_person_paths?: string[];
     /** Optional per-role driver overrides (e.g. { stage_reviewer: "codex-cli", answerer: "codex-cli", implementer: "claude-cli", verifier: "codex-cli" }) */
     role_drivers?: Record<string, FactoryDriverId>;
     /** Optional fallback driver for Stage 6 runtime_verify when primary verifier hits sandbox network/socket restrictions */
@@ -478,6 +480,9 @@ export interface SddGate {
   escalated_by?: string | null;
   /** SHA-256 / git HEAD hash of the artifact at the moment this gate was approved */
   artifact_sha?: string | null;
+  /** Only `gate_6_promote`: the commit and the change that was approved. An approval of another change does not count where one is needed */
+  head_sha?: string | null;
+  change_sha?: string | null;
   /** Populated automatically when startup reconciliation detects the artifact drifted after approval */
   invalidated_reason?: string | null;
   approvers?: Array<{

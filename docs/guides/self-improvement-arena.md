@@ -111,6 +111,8 @@ bun run evolve inbox list
 bun run evolve -- inbox archive 7f3a9c2
 ```
 
+**What a team told you goes into the private folder:** `inbox add --private`. It stays on your computer, the models get only its problem without names, and an idea that repeats it is rejected as `private_note_leak`. See [Privacy and Problem Summaries](privacy-and-problem-summaries.md#for-maintainers-from-a-summary-to-a-fix).
+
 ### Step B — Curate Ongoing Sources (`improvements/sources.yaml`)
 
 Add GitHub repos, GitHub Release Atom feeds (e.g., `anthropics/claude-code`, `openai/codex`), or RSS feeds to [improvements/sources.yaml](../../improvements/sources.yaml). SDD Forge caches responses with ETag/TTL under `.sdd/cache/evolve-feeds/` and wraps all external text in untrusted-data boundaries.
@@ -187,7 +189,8 @@ bun run evolve show 20261222-2139-9f3a
 bun run evolve -- apply IMP-7f3a9c2 --driver claude-cli --skeptic-driver codex-cli
 bun run evolve -- apply IMP-7f3a9c2 --vcs github        # on GitHub instead of only locally
 
-# Something did not pass: the work is kept. Go on from there, or run apply without --continue to start over
+# Something did not pass: the work and the reason are kept, also when the agent changed nothing this time.
+# Go on from there, or run apply without --continue to start over
 bun run evolve -- apply IMP-7f3a9c2 --continue
 
 # Turn it down. Later runs are told why, once you commit the file

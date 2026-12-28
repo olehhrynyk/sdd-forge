@@ -22,13 +22,19 @@ afterEach(() => {
 });
 
 describe("Workspace Active-Project & Domain-Organized Data Products", () => {
-  test("discovers domain-organized data-products/commerce/customer-orders in framework-only root", () => {
+  test("discovers the framework itself at the root next to data-products/commerce/customer-orders, and neither changes the active project", () => {
     const found = discoverProjects(REPO_ROOT);
     const match = found.find((p) => p.relPath === "data-products/commerce/customer-orders");
     expect(match).toBeDefined();
     expect(match?.domain).toBe("commerce");
     expect(match?.id).toBe("customer-orders-local");
-    expect(found.some((p) => p.relPath === ".")).toBe(false);
+    expect(found.find((p) => p.relPath === ".")).toMatchObject({ id: "sdd-forge", active: false });
+
+    // Without --root everything goes on as before: .sdd/workspace.yaml wins over the config next to it
+    const active = resolveActiveProjectRoot({ cwd: REPO_ROOT, envRoot: "" });
+    expect(active.source).toBe("workspace");
+    expect(path.relative(REPO_ROOT, active.rootDir)).toStartWith("data-products/");
+    expect(resolveActiveProjectRoot({ cwd: REPO_ROOT, envRoot: "", rootFlag: "." })).toMatchObject({ rootDir: REPO_ROOT, source: "flag" });
   });
 
   test("resolves in strict priority order: --root > SDD_ROOT > .sdd/workspace.yaml > cwd", () => {

@@ -63,7 +63,7 @@ async function finishFixIn(rootDir: string, options: FinishFixOptions, cwd: stri
     result.problems.push(named ? "None of the named files changed since this fix was opened." : "Nothing changed since this fix was opened.");
     return result;
   }
-  recordFixChange(project, change);
+  recordFixChange(project, change, { onlyFiles: named });
   if (context.initiative.needs_person) result.notes.push(`This is ${context.initiative.needs_person}. Ask for a careful review.`);
   delete context.initiative.needs_person;
   if (!result.files.some(isTestPath)) result.notes.push("No test was added or changed. Add one, or say in the commit why none was possible.");

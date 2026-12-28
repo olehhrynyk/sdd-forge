@@ -1,0 +1,99 @@
+# Changes to the framework are small fixes or initiatives of their own, in .sdd/initiatives/<id>/. This one stays empty
+schema_version: 0.1.0
+initiative: 
+  id: sdd-forge
+  title: SDD Forge
+  change_tier: initial
+  active_module: sdd-forge
+  capability_map_path: null
+stage: 
+  current: discovery
+  status: not_started
+  updated_at: 2026-12-28T12:00:00.000Z
+artifacts: 
+  scan_results: 
+    []
+  spec_path: null
+  design_path: null
+  tasks_path: null
+  audit_trail_path: .sdd/audit/sdd-forge.tsv
+discovery: 
+  entities: 
+    []
+  seams: 
+    []
+  risks: 
+    []
+  open_questions: 
+    []
+decisions: 
+  []
+spec_versions: 
+  []
+gates: 
+  gate_0_capability_map: 
+    mode: human
+    status: skipped
+    escalated_by: null
+    approvers: 
+      []
+  gate_2_requirements: 
+    mode: human
+    status: pending
+    escalated_by: null
+    approvers: 
+      []
+  gate_3_spec: 
+    mode: human
+    status: pending
+    escalated_by: null
+    approvers: 
+      []
+  gate_4_plan: 
+    mode: human
+    status: pending
+    escalated_by: null
+    approvers: 
+      []
+  gate_5_review: 
+    mode: human
+    status: pending
+    escalated_by: null
+    approvers: 
+      []
+  gate_6_promote: 
+    mode: human
+    status: pending
+    escalated_by: null
+    approvers: 
+      []
+checks: 
+  explainer: 
+    status: not_run
+    ran_at: null
+    failures: 
+      []
+  interviewer: 
+    status: not_run
+    ran_at: null
+    failures: 
+      []
+  spec: 
+    status: not_run
+    ran_at: null
+    failures: 
+      []
+  planner: 
+    status: not_run
+    ran_at: null
+    failures: 
+      []
+  code: 
+    status: not_run
+    ran_at: null
+    failures: 
+      []
+tasks: 
+  []
+issues: 
+  []

@@ -134,6 +134,8 @@ governance:
 
 Domain Pack escalations (e.g., `pii_candidates > 0` → force human Data Steward sign-off at Gate 2) automatically upgrade `auto` gates to `human` whenever risk conditions trigger.
 
+Files that decide about others, such as rules, checks and money, can always wait for a person: `factory.needs_person_paths`, see [Small Fixes](small-fixes.md#when-only-a-person-may-let-it-through).
+
 ### 3.3 Mix & Match Worker Drivers and Orchestrators
 
 Run any combination of official CLI drivers (`claude-cli`, `codex-cli`, `antigravity-cli`, `openhands`, `mock`) via CLI flags or `.sdd/config.yaml`:
@@ -464,6 +466,25 @@ bun run evolve show IMP-7f3a9c2
 bun run evolve apply -- IMP-7f3a9c2 --driver claude-cli --skeptic-driver codex-cli
 bun run evolve reject -- IMP-7f3a9c2 --reason "Already solved by deterministic hook"
 ```
+
+---
+
+### 7.2 Working on SDD Forge with SDD Forge
+
+The framework is a project of its own Factory. Its settings are in `.sdd/` at the root of this repository. Always name it, because without `--root .` a command works on the active data product:
+
+```bash
+bun src/cli.ts fix "evolve ab --live starts agents without an objective" --root .
+bun src/cli.ts fix --approve <id> --root .     # approves exactly this change, and does not merge it
+bun src/cli.ts pr merge PR-7 --root .
+bun src/cli.ts factory problems --root .
+```
+
+1. **It starts from the shared checkout, on `main`, without changes to the framework.** Otherwise the changed version would build and judge itself. From a worktree, on another branch, with uncommitted changes in `src/`, `skills/`, `adapters/`, `schemas/` or `scripts/`, or with `--base` for another branch, it refuses before anything is spent.
+2. **The commands that check a change come from the shared checkout,** whatever the change does to `.sdd/tools.yaml`. After a repair, the affected tests run first. Before a person is asked, everything runs once more, without anything remembered: `test_runner` and then `full_check`. What fails there is repaired like any other finding.
+3. **Nothing merges by itself.** The rung is `draft`, `auto_merge_on_approve` is off, and approvals, guards, secret scanning, schemas and evals are in `needs_person_paths`.
+
+`compile --root .` writes nothing: `AGENTS.md` and `CLAUDE.md` at the root are written by hand, and the write guard there comes from `bun run guard`.
 
 ---
 

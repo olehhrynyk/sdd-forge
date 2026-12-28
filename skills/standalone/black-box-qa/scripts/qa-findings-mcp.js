@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 2ab276f4cfcdaef45f1d2423981f0f1d2612a0cd81a78ae97d1466ead8838b52
-// body-sha256: 7417701ae4673b7b48af93de353648a9daf8dca4915cae1ceaaaf3b8b922985e
+// source-sha256: 4c6bb57334a9adeb9e1f0b74e6c8bcc19e12e8f186173286e7bd54f32259406b
+// body-sha256: 2ff173fc011ed0b4d9a2075562c63ff52744b01600398a70f7d04c9845c1bcc9
 // bun-version: 1.3.14
 // @bun
 
@@ -58,6 +58,12 @@ var FORBIDDEN_CREDENTIAL_KEYS = new Set([
   "connection_string",
   "private_key"
 ]);
+
+// src/private-inbox.ts
+var INBOX = "improvements/inbox";
+var PRIVATE_INBOX = `${INBOX}/private`;
+var PRIVATE_INBOX_PATHSPECS = [`:(top,icase)${PRIVATE_INBOX}`, `:(top,icase,glob)**/${PRIVATE_INBOX}/**`];
+var PRIVATE_INBOX_REFUSAL = `A note in ${PRIVATE_INBOX}/ stays on this computer and is never committed. Take it out again: git restore --staged ${PRIVATE_INBOX}`;
 
 // src/sandbox/host-guard.ts
 import { AsyncLocalStorage } from "async_hooks";

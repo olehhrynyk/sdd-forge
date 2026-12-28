@@ -1,6 +1,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { resolveConfinedNoSymlink } from "./goal/spec.ts";
+import { INBOX, isPrivateInboxPath, PRIVATE_INBOX } from "./private-inbox.ts";
+import { detectPrivateNoteLeaks, rememberPrivateNote } from "./private-notes.ts";
 import { scanContentForSecrets } from "./secret-scanner.ts";
 
 export interface InboxItemSummary {
@@ -14,6 +17,8 @@ export interface InboxItemSummary {
   contentSha256?: string;
   tags: string[];
   capturedAt?: string;
+  /** In `improvements/inbox/private/`, which Git ignores. */
+  isPrivate?: boolean;
 }
 
 export interface AddInboxItemOptions {
@@ -23,6 +28,8 @@ export interface AddInboxItemOptions {
   filePath?: string;
   stdinText?: string;
   tags?: string[];
+  /** For a note about a team: it stays on this computer, and `evolve` never quotes it. */
+  private?: boolean;
 }
 
 export interface AddInboxItemResult {
@@ -108,8 +115,27 @@ function parseFrontmatter(raw: string): Record<string, unknown> {
   }
 }
 
+/** The text of a file in the inbox. Throws for a symlink: it could bring a private note, or any other file, among the public ones. */
+export function readInboxFile(fullPath: string): string {
+  const fd = fs.openSync(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error(`Not a regular file: ${fullPath}`);
+    return fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** The files of one folder of the inbox, by name, without symlinks. Throws when the folder is one itself, or is in one. */
+export function listInboxFolder(frameworkRoot: string, folder: string): string[] {
+  if (!fs.existsSync(frameworkRoot)) return [];
+  const dir = resolveConfinedNoSymlink(frameworkRoot, folder, "inbox");
+  if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return [];
+  return fs.readdirSync(dir, { withFileTypes: true }).filter((ent) => ent.isFile() && !ent.name.startsWith(".")).map((ent) => ent.name).sort((a, b) => a.localeCompare(b));
+}
+
 function readInboxFileSummary(frameworkRoot: string, fullPath: string, inArchiveDir: boolean): InboxItemSummary {
-  const raw = fs.readFileSync(fullPath, "utf8");
+  const raw = readInboxFile(fullPath);
   const fm = parseFrontmatter(raw);
   const filename = path.basename(fullPath);
   const idMatch = filename.match(/^(\d{3}|[0-9a-f]{7})-/);
@@ -125,10 +151,12 @@ function readInboxFileSummary(frameworkRoot: string, fullPath: string, inArchive
   const title = String(fm.title ?? headingMatch?.[1] ?? filename.replace(/\.md$/i, ""));
   const tags = Array.isArray(fm.tags) ? fm.tags.map(String) : [];
 
+  const relPath = path.relative(fs.realpathSync(frameworkRoot), fs.realpathSync(fullPath)).replaceAll(path.sep, "/");
   return {
     id,
     filename,
-    relPath: path.relative(frameworkRoot, fullPath).replaceAll(path.sep, "/"),
+    relPath,
+    isPrivate: isPrivateInboxPath(relPath),
     status,
     title,
     sourceUrl: typeof fm.source_url === "string" ? fm.source_url : undefined,
@@ -140,40 +168,33 @@ function readInboxFileSummary(frameworkRoot: string, fullPath: string, inArchive
 }
 
 /**
- * Lists pending (and optionally archived) items in `improvements/inbox/`.
+ * Lists pending (and optionally archived) items in `improvements/inbox/` and its private folder.
  */
 export function listInboxItems(
   frameworkRoot: string,
   opts?: { includeArchived?: boolean },
 ): InboxItemSummary[] {
-  const inboxDir = path.join(frameworkRoot, "improvements/inbox");
-  const out: InboxItemSummary[] = [];
+  const read = (folder: string, isArchive: boolean) =>
+    listInboxFolder(frameworkRoot, folder)
+      .filter((name) => name.endsWith(".md"))
+      .map((name) => readInboxFileSummary(frameworkRoot, path.join(frameworkRoot, folder, name), isArchive));
+  const folders = [INBOX, PRIVATE_INBOX];
+  return [
+    ...folders.flatMap((folder) => read(folder, false)).filter((item) => item.status === "pending" || opts?.includeArchived),
+    ...(opts?.includeArchived ? folders.flatMap((folder) => read(`${folder}/archive`, true)) : []),
+  ];
+}
 
-  if (fs.existsSync(inboxDir)) {
-    for (const ent of fs.readdirSync(inboxDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!ent.isFile() || !ent.name.endsWith(".md") || ent.name.startsWith(".")) continue;
-      const summary = readInboxFileSummary(frameworkRoot, path.join(inboxDir, ent.name), false);
-      if (summary.status === "pending" || opts?.includeArchived) {
-        out.push(summary);
-      }
-    }
-  }
-
-  if (opts?.includeArchived) {
-    const archiveDir = path.join(inboxDir, "archive");
-    if (fs.existsSync(archiveDir)) {
-      for (const ent of fs.readdirSync(archiveDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-        if (!ent.isFile() || !ent.name.endsWith(".md") || ent.name.startsWith(".")) continue;
-        out.push(readInboxFileSummary(frameworkRoot, path.join(archiveDir, ent.name), true));
-      }
-    }
-  }
-
-  return out;
+/** Whether a file is a private note of this checkout or of another one, whatever way leads to it. */
+function isPrivateSource(frameworkRoot: string, file: string): boolean {
+  const real = fs.realpathSync.native(file);
+  const folder = path.join(frameworkRoot, PRIVATE_INBOX);
+  const inFolder = fs.existsSync(folder) && real.startsWith(fs.realpathSync.native(folder) + path.sep);
+  return inFolder || isPrivateInboxPath(real) || isPrivateInboxPath(path.resolve(file));
 }
 
 /**
- * Adds a structured, secret-scanned, deduplicated note/thread to `improvements/inbox/` (IMP-009).
+ * Adds a structured, secret-scanned, deduplicated note/thread to `improvements/inbox/` (IMP-009), or to its private folder.
  */
 export function addInboxItem(frameworkRoot: string, opts: AddInboxItemOptions): AddInboxItemResult {
   const title = opts.title?.trim();
@@ -197,6 +218,9 @@ export function addInboxItem(frameworkRoot: string, opts: AddInboxItemOptions): 
     const fullSrc = path.resolve(frameworkRoot, opts.filePath);
     if (!fs.existsSync(fullSrc)) {
       throw new Error(`Inbox source file not found: ${fullSrc}`);
+    }
+    if (!opts.private && isPrivateSource(frameworkRoot, fullSrc)) {
+      throw new Error(`Refused: that file is in ${PRIVATE_INBOX}/, and this would make it public. Describe the problem in your own words, or add --private.`);
     }
     body = fs.readFileSync(fullSrc, "utf8");
   } else if (opts.stdinText !== undefined) {
@@ -226,7 +250,14 @@ export function addInboxItem(frameworkRoot: string, opts: AddInboxItemOptions): 
 
   // Deduplicate across both pending inbox/ and inbox/archive/
   const existing = listInboxItems(frameworkRoot, { includeArchived: true });
-  for (const item of existing) {
+  if (!opts.private) {
+    const notes = existing.filter((item) => item.isPrivate).map((item) => rememberPrivateNote(item.filename, readInboxFile(path.join(frameworkRoot, item.relPath))));
+    if (detectPrivateNoteLeaks(`${title}\n${body}`, notes, ["folder", "quote"]).length > 0) {
+      throw new Error("Refused: this repeats a private note, and it would become public. Describe the problem in your own words, or add --private.");
+    }
+  }
+  // That there is a private note about the same link says nothing against a public one
+  for (const item of existing.filter((other) => opts.private || !other.isPrivate)) {
     if (canonicalUrl && item.canonicalUrl && item.canonicalUrl === canonicalUrl) {
       return { created: false, item, duplicateOf: item };
     }
@@ -235,12 +266,13 @@ export function addInboxItem(frameworkRoot: string, opts: AddInboxItemOptions): 
     }
   }
 
-  const inboxDir = path.join(frameworkRoot, "improvements/inbox");
+  const folder = opts.private ? PRIVATE_INBOX : INBOX;
+  const inboxDir = resolveConfinedNoSymlink(frameworkRoot, folder, "inbox");
   fs.mkdirSync(inboxDir, { recursive: true });
 
   // From the content, so two branches never give different briefs the same id, and the same brief gets the same one
   const id = contentSha.slice(0, 7);
-  const fullDest = path.join(inboxDir, `${id}-${slugifyTitle(title)}.md`);
+  const fullDest = resolveConfinedNoSymlink(frameworkRoot, `${folder}/${id}-${slugifyTitle(title)}.md`, "inbox");
   const tags = (opts.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean);
   const text = [
     "---",
@@ -273,7 +305,7 @@ export function addInboxItem(frameworkRoot: string, opts: AddInboxItemOptions): 
 }
 
 /**
- * Archives a pending inbox item by moving it into `improvements/inbox/archive/`
+ * Archives a pending inbox item by moving it into `improvements/inbox/archive/`, a private one into the archive of the private folder
  * (automatically excluding it from future `gatherExternalEvidence()` runs).
  */
 export function archiveInboxItem(frameworkRoot: string, idOrSlug: string): InboxItemSummary {
@@ -289,11 +321,17 @@ export function archiveInboxItem(frameworkRoot: string, idOrSlug: string): Inbox
     throw new Error(`Pending inbox item '${idOrSlug}' not found in improvements/inbox/.`);
   }
 
-  const srcFull = path.join(frameworkRoot, matched.relPath);
-  const archiveDir = path.join(frameworkRoot, "improvements/inbox/archive");
-  fs.mkdirSync(archiveDir, { recursive: true });
-  const destFull = path.join(archiveDir, matched.filename);
-  fs.renameSync(srcFull, destFull);
-
-  return readInboxFileSummary(frameworkRoot, destFull, true);
+  return moveToArchive(frameworkRoot, matched.filename, Boolean(matched.isPrivate));
 }
+
+function moveToArchive(frameworkRoot: string, fileName: string, isPrivate: boolean): InboxItemSummary {
+  const folder = isPrivate ? PRIVATE_INBOX : INBOX;
+  const source = resolveConfinedNoSymlink(frameworkRoot, `${folder}/${fileName}`, "inbox");
+  const target = resolveConfinedNoSymlink(frameworkRoot, `${folder}/archive/${fileName}`, "inbox archive");
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.renameSync(source, target);
+  return readInboxFileSummary(frameworkRoot, target, true);
+}
+
+/** Puts a private note that has been used away. Never on a branch: there it would be public. */
+export const archivePrivateNote = (frameworkRoot: string, fileName: string): InboxItemSummary => moveToArchive(frameworkRoot, fileName, true);

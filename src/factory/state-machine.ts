@@ -2,10 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { syncAdrsFromContext } from "../architecture-docs.ts";
 import { evaluateStageGate, stageCheckRecord } from "../gatekeeper.ts";
-import { computeTaskWaves, loadProject, resolveContextRelPath, resolveEffectiveGates } from "../loader.ts";
+import { isAutonomousActor, type ProtectedChangePolicy, whyApprovalDoesNotCount } from "../guardrails.ts";
+import { computeTaskWaves, loadProject, resolveContextRelPath, resolveEffectiveGates, whyPersonMerges } from "../loader.ts";
 import type { LoadedProject, SddContext } from "../types.ts";
 import { atomicWriteFileSync } from "./concurrency.ts";
 import { recordIncident } from "./incidents.ts";
+import { approvedChange, policyOfInitiative } from "./merge-policy.ts";
 import { computeStageArtifactSha } from "./reliability.ts";
 import { knownStage } from "./problems.ts";
 import type { FactoryAction } from "./types.ts";
@@ -84,6 +86,23 @@ function gateNeedsHumanPause(
 }
 
 /**
+ * Gate 6 for what only a person can let through: no profile, setting or rung passes it, and neither does an approval that was
+ * skipped, given by the Factory itself, or, for a change to protected files, given for another change.
+ */
+function promotionPause(project: LoadedProject, policy: ProtectedChangePolicy | null): ReturnType<typeof gateNeedsHumanPause> {
+  const usual = gateNeedsHumanPause(project, "gate_6_promote");
+  const gate = project.context.gates?.gate_6_promote;
+  if (gate?.status === "rejected") return usual;
+  const isOwnApproval = gate?.status === "skipped" || (gate?.approvers ?? []).some((a) => a.status === "approved" && isAutonomousActor(a.actor));
+  const why = policy?.protected
+    ? whyApprovalDoesNotCount(gate, policy)
+    : whyPersonMerges(project.context).length > 0 && isOwnApproval ? "its approval was skipped or given by the Factory itself" : null;
+  const reasons = policy?.protected ? policy.reasons.filter((reason) => !usual.escalatedBy.some((known) => known.includes(reason))) : [];
+  if (why === null) return policy?.protected ? { ...usual, pause: false } : usual;
+  return { pause: true, escalatedBy: [...usual.escalatedBy, ...reasons, ...(gate && gate.status !== "pending" ? [why] : [])], requiredApprovers: usual.requiredApprovers };
+}
+
+/**
  * Repairs of the same work before a person is asked. When two did not settle it, a third rarely does, and repairs with their
  * repeat reviews are where most of the money goes.
  */
@@ -101,6 +120,8 @@ export function planNextFactoryAction(
     reviewEveryPhase?: boolean;
     qaMode?: "direct" | "human" | "agent-then-human";
     autonomous?: boolean;
+    /** Looks at the change that would be merged. Asked only when nothing but the merge is left. */
+    protectedChange?: () => ProtectedChangePolicy | null;
   },
 ): FactoryAction {
   const ctx = project.context;
@@ -111,8 +132,15 @@ export function planNextFactoryAction(
   const rawQaMode = overrides?.qaMode ?? project.config.factory?.qa_mode ?? "direct";
   const qaMode = autonomous && rawQaMode === "human" ? "agent-then-human" : rawQaMode;
 
+  const promotion = (isMerged = false): FactoryAction => {
+    const g6 = isMerged ? null : promotionPause(project, overrides?.protectedChange?.() ?? null);
+    return g6?.pause
+      ? { kind: "PAUSE_FOR_GATE", gateId: "gate_6_promote", stage: "runtime_verify", escalatedBy: g6.escalatedBy, requiredApprovers: g6.requiredApprovers }
+      : { kind: "DONE" };
+  };
   if (stage === "done" || ctx.stage.status === "completed") {
-    return { kind: "DONE" };
+    // Finished is what an agent could write there too. As long as it is not merged, a protected change still waits for a person
+    return overrides?.protectedChange?.()?.protected ? promotion(ctx.pull_request?.status === "merged") : { kind: "DONE" };
   }
 
   /** A stage starts over without a passed check. While its review is being settled, a repair that broke the check goes back there. */
@@ -324,17 +352,7 @@ export function planNextFactoryAction(
     if (ctx.stage.status !== "awaiting_gate" && ctx.stage.status !== "approved") {
       return { kind: "RUN_STAGE", stage: "runtime_verify", role: "verifier" };
     }
-    const g6 = gateNeedsHumanPause(project, "gate_6_promote");
-    if (g6.pause) {
-      return {
-        kind: "PAUSE_FOR_GATE",
-        gateId: "gate_6_promote",
-        stage: "runtime_verify",
-        escalatedBy: g6.escalatedBy,
-        requiredApprovers: g6.requiredApprovers,
-      };
-    }
-    return { kind: "DONE" };
+    return promotion();
   }
 
   return { kind: "BLOCKED", stage, problem: "other", reason: `Unknown SDD stage '${stage}'` };
@@ -371,6 +389,16 @@ export function approveGate(
   if (!ctx.gates[gateId]) {
     ctx.gates[gateId] = { mode: "human", status: "pending", escalated_by: null, approvers: [] };
   }
+  if (gateId === "gate_6_promote") {
+    const change = approvedChange(policyOfInitiative(rootDir, project));
+    // What others signed was another change
+    if (ctx.gates[gateId].change_sha && ctx.gates[gateId].change_sha !== change.change_sha) {
+      ctx.gates[gateId].approvers = ctx.gates[gateId].approvers?.map(({ role }) => ({ role, status: "pending" }));
+    }
+    Object.assign(ctx.gates[gateId], change);
+  }
+  /** The person who approves now takes the place of the Factory, but not of another person. */
+  const signerOf = (before: string | null | undefined): string => (before && (isAutonomousActor(actor) || !isAutonomousActor(before)) ? before : actor);
 
   if (options?.role) {
     const role = options.role.trim();
@@ -391,7 +419,7 @@ export function approveGate(
     if (ctx.gates[gateId].approvers && ctx.gates[gateId].approvers!.length > 0) {
       for (const a of ctx.gates[gateId].approvers!) {
         a.status = "approved";
-        a.actor = a.actor ?? actor;
+        a.actor = signerOf(a.actor);
         a.signed_at = a.signed_at ?? now;
         a.notes = a.notes ?? notes;
       }

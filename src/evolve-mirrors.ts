@@ -128,6 +128,8 @@ function copyCandidateSnapshot(root: string, dest: string): void {
 }
 
 const holds = (rel: string, file: string) => rel === "." || file.startsWith(`${rel}/`);
+/** A project at the top holds every file, but a file belongs to the innermost one: `data-products/x/CLAUDE.md` is not of the framework. */
+const ownerOf = (projects: string[], file: string) => projects.filter((rel) => holds(rel, file)).sort((a, b) => Number(b !== ".") * b.length - Number(a !== ".") * a.length)[0];
 const readIfThere = (file: string): Buffer | null => (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() ? fs.readFileSync(file) : null);
 const sameFile = (a: Buffer | null, b: Buffer | null) => (a === null || b === null ? a === b : a.equals(b));
 
@@ -143,9 +145,10 @@ export function checkCompiledArtifactsConformant(
     copyCandidateSnapshot(root, candidateDir);
     const found = discoverProjects(candidateDir).map((p) => p.relPath);
     const baseDir = checkoutCommit(root, baseSha, found, tmp);
-    // One that was never compiled has nothing to be compared with, unless somebody put such a file there
+    // One that was never compiled has nothing to be compared with, unless somebody put such a file there. The framework itself
+    // is a project too, but `compile` writes nothing at its top: the files there are ours, or those of the root guard
     const projects = found.filter(
-      (rel) => [candidateDir, baseDir].some((dir) => fs.existsSync(path.join(dir, rel, COMPILE_MANIFEST))) || changedMirrors.some((file) => holds(rel, file)),
+      (rel) => [candidateDir, baseDir].some((dir) => fs.existsSync(path.join(dir, rel, COMPILE_MANIFEST))) || (rel !== "." && changedMirrors.some((file) => ownerOf(found, file) === rel)),
     );
     const hasOwnCompiler = fs.existsSync(path.join(candidateDir, "src/compiler.ts"));
     const useCandidateCompiler = Boolean(opts.compilerChanged && hasOwnCompiler);
@@ -205,7 +208,7 @@ export function checkCompiledArtifactsConformant(
       validRootGuard[file] = content;
     }
 
-    const inProject = (file: string) => projects.some((rel) => holds(rel, file));
+    const inProject = (file: string) => projects.includes(ownerOf(found, file));
     for (const file of changedMirrors) {
       if (file in validRootGuard) continue;
       if (!inProject(file)) problems.push(`Generated file that no compile writes: ${file}`);

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { checkInputFileBlob } from "./inputs-hygiene.ts";
+import { isPrivateInboxPath, PRIVATE_INBOX, PRIVATE_INBOX_REFUSAL } from "./private-inbox.ts";
 import { runCommand } from "./run-command.ts";
 import { SECRET_PATTERNS } from "./secret-patterns.ts";
 
@@ -152,10 +153,17 @@ function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; std
  */
 export function scanStagedSecrets(rootDir: string): SecretScanResult {
   const findings: SecretFinding[] = [];
-  const stagedFilesRes = runGit(["diff", "--cached", "--name-only", "--diff-filter=ACMR"], rootDir);
-  const stagedFiles = stagedFilesRes.ok && stagedFilesRes.stdout
-    ? stagedFilesRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
-    : [];
+  const cannotLook = (what: string, stderr: string): SecretFinding => ({
+    rule: "git-failed",
+    file: "(staged diff)",
+    message: `${what}, so nobody knows whether something secret is in it: ${stderr.split(/\r?\n/)[0].slice(0, 200) || "git ended without a message"}`,
+  });
+  // With NUL between the names, because Git puts quotes around unusual ones. A rename counts as a new file, or ACM would leave it out
+  const listed = runCommand(["git", "diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=ACMT"], { cwd: rootDir });
+  if (listed.exitCode !== 0) {
+    return { ok: false, engine: "builtin", findings: [cannotLook("Git could not list the staged files", listed.stderr.toString().trim())], filesScanned: 0 };
+  }
+  const stagedFiles = listed.stdout.toString("utf8").split("\0").filter(Boolean);
 
   if (stagedFiles.length === 0) {
     return {
@@ -164,6 +172,11 @@ export function scanStagedSecrets(rootDir: string): SecretScanResult {
       findings: [],
       filesScanned: 0,
     };
+  }
+
+  // 0. Notes about a team, also when they were staged with `git add -f`
+  if (stagedFiles.some(isPrivateInboxPath)) {
+    findings.push({ rule: "private-inbox", file: `${PRIVATE_INBOX}/`, message: PRIVATE_INBOX_REFUSAL });
   }
 
   // 1. Always enforce forbidden secret file guard (.env*, *.pem, *.key, id_rsa)
@@ -205,11 +218,13 @@ export function scanStagedSecrets(rootDir: string): SecretScanResult {
 
   // 3. Built-in defense-in-depth scan on added lines in staged diff (never leaks raw values)
   const diffRes = runGit(["diff", "--cached", "-U0", "--no-color"], rootDir);
-  if (diffRes.ok && diffRes.stdout) {
+  if (!diffRes.ok) findings.push(cannotLook("Git could not show the staged changes", diffRes.stderr));
+  else if (diffRes.stdout) {
     let currentFile = "(staged diff)";
     for (const line of diffRes.stdout.split(/\r?\n/)) {
       if (line.startsWith("+++ b/")) {
-        currentFile = line.slice(6).trim();
+        const file = line.slice(6).trim();
+        currentFile = isPrivateInboxPath(file) ? `${PRIVATE_INBOX}/` : file;
         continue;
       }
       if (!line.startsWith("+") || line.startsWith("+++")) continue;

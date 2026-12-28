@@ -1,0 +1,28 @@
+# For a run on the framework itself these commands are read from the shared checkout, never from the change that they check.
+# They name the programs directly, because a script in package.json could be part of that change.
+version: "0.1.0"
+
+capabilities:
+  worktree_setup:
+    kind: "cli"
+    description: "Install the devDependencies of the type check"
+    stages: ["implementation"]
+    command: "bun install --frozen-lockfile"
+
+  # After a repair only the affected test files run first. Before the reviews and before a person is asked, all of them do
+  test_runner:
+    kind: "cli"
+    description: "All tests of the framework"
+    stages: ["implementation", "validation"]
+    command: "bun test --timeout 60000 --parallel=4 --max-concurrency=4"
+    read_only: false
+    required: true
+
+  # The rest of `bun run check:all`. Runs once, after the tests, before a person is asked to approve
+  full_check:
+    kind: "cli"
+    description: "Upstream pins, schemas and skills, generated files, write guard, QA bundle, types and evals"
+    stages: ["validation"]
+    command: "bun --no-env-file src/cli.ts upstream check && bun scripts/validate-sdd.mjs && bun --no-env-file src/cli.ts compile --check && bun scripts/build-root-guard.ts --check && bun scripts/build-standalone-qa.ts --check && bun node_modules/.bin/tsc -p . && bun evals/run-evals.ts"
+    read_only: true
+    required: true

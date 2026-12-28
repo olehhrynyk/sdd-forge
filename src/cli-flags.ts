@@ -94,7 +94,7 @@ export const ALL_FLAGS = new Set<string>([
   "init-template", "initiative", "initiatives", "install-hook", "isolation", "json", "judge-driver", "live", "max-base-refreshes", "max-concurrent",
   "max-cost", "max-cost-24h", "max-cost-usd", "max-parallel", "max-proposals", "max-runs-24h", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
   "name", "no-audit", "no-cache", "no-proof-cache", "no-run", "no-sessions", "note", "observer-mode", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pin", "pinned",
-  "port", "pr", "preflight", "preset", "profile", "project", "propose-deprecate", "provider", "qa-mode", "queue-ablations", "quiet", "reason", "record-evidence", "refresh",
+  "port", "pr", "preflight", "preset", "private", "profile", "project", "propose-deprecate", "provider", "qa-mode", "queue-ablations", "quiet", "reason", "record-evidence", "refresh",
   "remote", "remote-node", "replace-existing", "reporter-kind", "reporter-out", "requirements", "resolver", "review-phases", TIE_BREAKER, "reviewer-driver", "root", "rung", "runtimes", "sandbox",
   "sandbox-image", "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "secret-env", "self-improve", "signature", "silence-timeout", "sizes",
   "skeptic-driver", "skill-scout", "skip-disk", "skip-gatekeepers", "source", "sources", "spec-engine",
@@ -104,7 +104,7 @@ export const ALL_FLAGS = new Set<string>([
 ]);
 
 /** These never take a value, so the word after them is an argument: `sdd fix --no-run "Wrong total"`. */
-export const SWITCHES = new Set(["no-run", "done", "yes", "dry-run", "continue"]);
+export const SWITCHES = new Set(["no-run", "done", "yes", "dry-run", "continue", "private"]);
 
 const GLOBAL_FLAGS = ["help", "h", "version"];
 /** These parse and validate their own arguments. */

@@ -112,6 +112,8 @@ import { parseCommandArgs } from "./tools-runner.ts";
 import { buildFactoryRetro, emitPostmortemConstraints, skipUnchangedRun } from "./factory/reliability.ts";
 import { INITIATIVE_ENV, refuseAgent } from "./factory/decision-guard.ts";
 import { renderProblemSummary, summarizeProblems } from "./factory/problem-summary.ts";
+import { whyNotMerge } from "./factory/merge-policy.ts";
+import { whySelfRunIsRefused } from "./self-run.ts";
 import { approveGate, DEFAULT_MAX_FIX_CYCLES, persistContext, planNextFactoryAction, recordHumanAnswers } from "./factory/state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome, type TrustOutcomeKind } from "./factory/trust-ledger.ts";
 import {
@@ -131,6 +133,7 @@ import {
   loadProject,
   readYamlFile,
   resolveActiveProjectRoot,
+  resolveContextRelPath,
   resolveEffectiveGates,
   scaffoldDataProduct,
   setActiveProject,
@@ -433,6 +436,14 @@ function printFixReady(rootDir: string, fixName: string, res: Awaited<ReturnType
   if (onServer) console.log("If someone merges it on the server instead, run the same command afterwards: it closes the fix and updates your checkout.");
 }
 
+/** Before anything is written, asked or paid. `runFactory` looks too, for whoever starts it another way. */
+function refuseUnsafeSelfRun(rootDir: string, flags: Record<string, string | boolean>): void {
+  const refusal = whySelfRunIsRefused(rootDir, { baseBranch: typeof flags.base === "string" ? flags.base : undefined });
+  if (!refusal) return;
+  console.error(refusal);
+  process.exit(1);
+}
+
 interface FactoryCommand {
   initiativeId?: string;
   /** Record this approval first, then continue the run. */
@@ -451,6 +462,7 @@ async function runFactoryCommand(
   { initiativeId, approveGateId, defaultRung, fixName, onDecline }: FactoryCommand,
 ): Promise<void> {
   const { qaModeFlag, reviewPhasesFlag, autonomousFlag } = readLoopFlags(flags);
+  refuseUnsafeSelfRun(rootDir, flags);
   const project = loadProject(rootDir, { initiativeId });
   const stack = resolveSelectedStack(project);
   if (stack.factory === "none" && !flags.force) {
@@ -670,6 +682,9 @@ async function runFactoryCommand(
     }
     process.exit(1);
   }
+  if (res.status === "DONE" && res.pullRequest && res.pullRequest.status !== "merged" && project.config.factory?.vcs?.auto_merge_on_approve === false) {
+    console.log(commandHint(`\nFinished, and not merged (factory.vcs.auto_merge_on_approve is off). Merge it: bun src/cli.ts pr merge ${res.pullRequest.id}${typeof flags.root === "string" ? ` --root ${flags.root}` : ""} --actor "<your-name>"`));
+  }
   maybeEmitDag(rootDir, initiativeId, flags);
   return;
 }
@@ -718,7 +733,10 @@ async function runFixCommand(rootDir: string, cwd: string, args: string[], flags
   let fixId = idFlag && normalizeInitiativeId(idFlag);
   let undoRecord: (() => void) | undefined;
   if (what) {
-    if (!flags["no-run"]) requireOwnBranch(rootDir, flags);
+    if (!flags["no-run"]) {
+      refuseUnsafeSelfRun(rootDir, flags);
+      requireOwnBranch(rootDir, flags);
+    }
     const created = startFix(rootDir, { what, files, id: idFlag }, cwd);
     fixId = created.id;
     console.log(`Opened ${created.id}: ${created.title}`);
@@ -1781,6 +1799,7 @@ async function main() {
     }
 
     if (subcommand === "batch") {
+      refuseUnsafeSelfRun(rootDir, flags);
       const project = loadProject(rootDir);
       const batchContainment = readContainmentFlags(flags);
       // Validate containment / remote-node policy upfront so bad flags never silently fall back or exit 0
@@ -2071,6 +2090,12 @@ async function main() {
       }
       const actor = typeof flags.actor === "string" ? flags.actor : "human-approver";
       const vcs = createVcsAdapter(vcsCfg.provider === "disabled" ? { ...vcsCfg, provider: "local-git" } : vcsCfg);
+      const refused = pr.status === "merged" ? null : whyNotMerge(rootDir, pr);
+      if (refused) {
+        const initiative = fs.existsSync(path.join(rootDir, resolveContextRelPath(pr.initiative_id))) ? ` --initiative ${pr.initiative_id}` : "";
+        console.error(commandHint(`${refused}\nLook at it: git diff ${pr.base_branch}...${pr.branch}\nApprove it: bun src/cli.ts factory resume${initiative} --approve gate_6_promote --actor "<your-name>"`));
+        process.exit(1);
+      }
       const { partiallyStaged } = holdBackUserFiles(rootDir);
       if (partiallyStaged.length > 0) {
         console.error(`Partly staged changes would be lost by the merge commit: ${partiallyStaged.join(", ")}. Commit or stash them first.`);
@@ -2390,8 +2415,8 @@ async function main() {
         for (const it of items) {
           const urlPart = it.canonicalUrl ? ` | ${it.canonicalUrl}` : "";
           const tagPart = it.tags.length > 0 ? ` [${it.tags.join(",")}]` : "";
-          console.log(`  - ${it.id} [${it.status}] ${it.title}${tagPart}${urlPart} (${it.relPath})`);
-          if (it.status === "pending" && answered.has(it.filename)) console.log(`      Runs skip it: ${answered.get(it.filename)}.`);
+          console.log(`  - ${it.id} [${it.status}]${it.isPrivate ? " [private]" : ""} ${it.title}${tagPart}${urlPart} (${it.relPath})`);
+          if (it.status === "pending" && !it.isPrivate && answered.has(it.filename)) console.log(`      Runs skip it: ${answered.get(it.filename)}.`);
         }
         return;
       }
@@ -2409,7 +2434,7 @@ async function main() {
         if (flags.stdin) {
           stdinText = await new Response(Bun.stdin.stream()).text();
         }
-        const res = addInboxItem(fwRoot, { title, url, text, filePath, stdinText, tags });
+        const res = addInboxItem(fwRoot, { title, url, text, filePath, stdinText, tags, private: Boolean(flags.private) });
         if (!res.created && res.duplicateOf) {
           console.log(
             `Duplicate inbox item skipped (matches ${res.duplicateOf.relPath} [${res.duplicateOf.status}]).`,
@@ -2417,6 +2442,7 @@ async function main() {
           return;
         }
         console.log(`Captured inbox item ${res.item.id}: ${res.item.relPath}`);
+        if (res.item.isPrivate) console.log("  Private       : stays on this computer. Git ignores it, and `evolve` uses only its problem and never quotes it.");
         if (res.item.canonicalUrl) console.log(`  Canonical URL : ${res.item.canonicalUrl}`);
         if (res.warning) console.warn(`  Note          : ${res.warning}`);
         return;
@@ -2433,7 +2459,7 @@ async function main() {
         return;
       }
 
-      console.error(commandHint("Usage: bun src/cli.ts evolve inbox [list [--all] | add --title \"...\" [--url <url>] [--text <t> | --file <f> | --stdin] [--tags a,b] | archive <id|slug>]"));
+      console.error(commandHint("Usage: bun src/cli.ts evolve inbox [list [--all] | add --title \"...\" [--url <url>] [--text <t> | --file <f> | --stdin] [--tags a,b] [--private] | archive <id|slug>]"));
       process.exit(1);
     }
 

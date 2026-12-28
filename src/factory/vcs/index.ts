@@ -14,9 +14,10 @@ import type {
   VerificationAttestation,
 } from "../../types.ts";
 import { atomicWriteFileSync, resolveRepoStateDir, withFileLockSync } from "../concurrency.ts";
+import { approvedChangeOfPr, whyNotMerge } from "../merge-policy.ts";
 import { RunError } from "../problems.ts";
 import { hasFactoryChanges, stageFactoryChanges, setStagedFilesAside, unstageHeldFiles } from "../user-changes.ts";
-import { folderOfBranch, isFactoryRecord, isRecordedOn, projectOnBranch, REQUIREMENT_PATHS, slugifyBranchPart } from "../worktree.ts";
+import { currentBranch, folderOfBranch, isFactoryRecord, isRecordedOn, projectOnBranch, REQUIREMENT_PATHS, slugifyBranchPart } from "../worktree.ts";
 
 export interface VcsAdapter {
   id: VcsProviderId;
@@ -232,6 +233,12 @@ export function buildProviderMergeCommand(
   // glab waits for the pipeline unless told otherwise
   const strategy = config?.merge_strategy === "squash" ? ["--squash"] : config?.merge_strategy === "ff-only" ? ["--rebase"] : [];
   return ["glab", "mr", "merge", branch, ...strategy, `--auto-merge=${useProviderQueue}`, "--yes"];
+}
+
+/** Throws when a person has to approve this change and has not. Every adapter asks before it merges, whoever calls it. */
+function assertMayMerge(rootDir: string, pr: PullRequestRecord): void {
+  const problem = whyNotMerge(rootDir, pr);
+  if (problem) throw new RunError("merge-refused", problem);
 }
 
 function ensureGitRepoReady(rootDir: string, config: VcsConfig): { isGit: boolean; baseBranch: string } {
@@ -540,6 +547,7 @@ export class LocalGitVcsAdapter implements VcsAdapter {
       approved_at: now,
       notes: opts.notes,
       ...(opts.actionId ? { action_id: opts.actionId } : {}),
+      ...(opts.gateId === "gate_6_promote" ? approvedChangeOfPr(opts.rootDir, pr) : {}),
     });
     if (opts.gateId === "gate_6_promote" && pr.status === "open") {
       pr.status = "approved";
@@ -577,10 +585,12 @@ export class LocalGitVcsAdapter implements VcsAdapter {
     if (!attCheck.ok) {
       throw new Error(attCheck.reason ?? `Verification attestation failed for ${pr.id}`);
     }
+    assertMayMerge(opts.rootDir, pr);
 
     if (isGit) {
-      // Ensure any final PR ledger metadata on the change branch is committed before merging
-      this.commitStage({ rootDir: opts.rootDir, pr, stage: "finalize", message: `finalize ${pr.id} before merge` });
+      // Ensure any final PR ledger metadata on the change branch is committed before merging. Only there: a person who merges from
+      // their own checkout has copies of it on the base branch, and committing those would conflict with the branch
+      if (currentBranch(opts.rootDir) === pr.branch && this.commitStage({ rootDir: opts.rootDir, pr, stage: "finalize", message: `finalize ${pr.id} before merge` })) assertMayMerge(opts.rootDir, pr);
       unstageHeldFiles(opts.rootDir);
     }
 
@@ -890,6 +900,7 @@ abstract class ServerVcsAdapter extends LocalGitVcsAdapter {
     let request = this.find(rootDir, pr.branch);
     // Someone may have merged it on the server already
     if (request?.state !== "merged") {
+      assertMayMerge(rootDir, pr);
       const previous = pr.status;
       const putBack = () => {
         pr.status = previous;
@@ -901,10 +912,11 @@ abstract class ServerVcsAdapter extends LocalGitVcsAdapter {
       pr.merged_at = new Date().toISOString();
       persistPullRequest(rootDir, pr, this.config);
       super.commitStage({ rootDir, pr, stage: "finalize", message: `finalize ${pr.id}` });
-      const problem = this.publish(rootDir, pr);
+      // Again, because that was a commit too
+      const problem = whyNotMerge(rootDir, pr) ?? this.publish(rootDir, pr);
       if (problem) {
         putBack();
-        throw new Error(problem);
+        throw new RunError("merge-refused", problem);
       }
       const command = buildProviderMergeCommand(this.id as "github" | "gitlab", pr.branch, this.config);
       let merge = runCmd(command, rootDir);
@@ -1110,6 +1122,8 @@ export class McpVcsAdapter implements VcsAdapter {
   }
 
   mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string; actionId?: string }): PullRequestRecord {
+    // Here, because the server on the other side can be anybody's
+    assertMayMerge(opts.rootDir, readPullRequest(opts.rootDir, opts.pr.id, this.config.prs_dir) ?? opts.pr);
     const res = callMcpToolSync(this.getServerSpec(opts.rootDir), this.toolName("merge_pr"), {
       root_dir: opts.rootDir,
       pr_id: opts.pr.id,

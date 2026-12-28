@@ -6,6 +6,7 @@ import { acquireConcurrencySlot, resolveRepoStateDir, resolveWorktreesDir, withF
 import { GIT_AUTHOR_FLAGS } from "./factory/vcs/index.ts";
 import { folderOfBranch } from "./factory/worktree.ts";
 import { resolveConfinedNoSymlink } from "./goal/spec.ts";
+import { isPrivateInboxPath, PRIVATE_INBOX_REFUSAL } from "./private-inbox.ts";
 import { runCommand } from "./run-command.ts";
 import { scanStagedSecrets } from "./secret-scanner.ts";
 
@@ -156,6 +157,9 @@ export function answeredBriefs(root: string): Map<string, string> {
   ]);
 }
 
+/** How `claimBriefs` calls a brief in the private folder, where a file can have the name of a public one. */
+export const PRIVATE_BRIEF = "private/";
+
 /** One run per brief, so nobody pays twice for the same question. `skipped` says which briefs to leave alone, and why. */
 export async function claimBriefs(root: string, fileNames: string[]): Promise<Lock & { skipped: Map<string, string> }> {
   const skipped = new Map<string, string>();
@@ -181,7 +185,7 @@ export interface EvolveWorktree {
   /** The framework root inside the worktree. */
   dir: string;
   startBranch: (name: string, at: string) => void;
-  /** Commits everything. Null when there is nothing to commit. Throws when a secret is found. */
+  /** Commits everything. Null when there is nothing to commit. Throws when a secret or a private note is found. */
   commit: (message: string) => string | null;
   remove: () => void;
 }
@@ -193,6 +197,8 @@ function asWorktree(root: string, folder: string): EvolveWorktree {
     commit: (message) => {
       mustGit(["add", "-A"], folder);
       if (git(["diff", "--cached", "--quiet"], folder).ok) return null;
+      const staged = mustGit(["diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=d"], folder).split("\0");
+      if (staged.some(isPrivateInboxPath)) throw new Error(`Not committed. ${PRIVATE_INBOX_REFUSAL}`);
       const scan = scanStagedSecrets(folder);
       if (!scan.ok) throw new Error(`Not committed, it contains secrets: ${scan.findings.map((f) => `${f.file} (${f.rule})`).join(", ")}`);
       mustGit([...GIT_AUTHOR_FLAGS, "commit", "-q", "-m", message], folder);
@@ -258,7 +264,10 @@ export interface Attempt extends EvolveWorktree {
   hasWork: () => boolean;
   /** Everything passed: the idea's branch gets the work. */
   accept: () => void;
-  /** Keeps the work on the attempt's own branch. Returns its name, or null when nothing was changed. */
+  /**
+   * Keeps the work and the reason on the attempt's own branch. Returns its name, or null when there is no work at all: nothing
+   * was changed, and it does not continue an earlier attempt.
+   */
   setAside: (reason: string) => string | null;
 }
 
@@ -283,7 +292,7 @@ export function startAttempt(
       .filter(({ n }) => n > 0)
       .sort((a, b) => a.n - b.n);
 
-  const asAttempt = (worktree: EvolveWorktree, name: string, start: string): Attempt => ({
+  const asAttempt = (worktree: EvolveWorktree, name: string, start: string, continues = false): Attempt => ({
     ...worktree,
     hasWork: () =>
       git(["status", "--porcelain"], worktree.dir).stdout !== "" || mustGit(["rev-parse", "HEAD"], worktree.dir) !== start,
@@ -293,13 +302,13 @@ export function startAttempt(
       git(["branch", "-D", name], worktree.dir);
     },
     setAside: (reason) => {
-      const committed = worktree.commit(`wip(evolve): did not pass\n\n${reason}`);
-      // The agent may have committed everything itself; the reason still belongs to the work
-      if (!committed && mustGit(["rev-parse", "HEAD"], worktree.dir) !== start) {
-        mustGit([...GIT_AUTHOR_FLAGS, "commit", "-q", "--allow-empty", "-m", `wip(evolve): did not pass\n\n${reason}`], worktree.dir);
+      const message = `wip(evolve): did not pass\n\n${reason}`;
+      if (worktree.commit(message)) return name;
+      // Nothing left to commit, but there is work the reason belongs to: the agent committed it itself, or an earlier attempt did
+      if (continues || mustGit(["rev-parse", "HEAD"], worktree.dir) !== start) {
+        mustGit([...GIT_AUTHOR_FLAGS, "commit", "-q", "--allow-empty", "-m", message], worktree.dir);
         return name;
       }
-      if (committed) return name;
       mustGit(["checkout", "-q", "--detach"], worktree.dir);
       git(["branch", "-D", name], worktree.dir);
       return null;
@@ -363,7 +372,7 @@ export function startAttempt(
     }
   }
   return {
-    ...asAttempt(worktree, name, mustGit(["rev-parse", "HEAD"], worktree.dir)),
+    ...asAttempt(worktree, name, mustGit(["rev-parse", "HEAD"], worktree.dir), from !== branch),
     ...(from === branch ? {} : { earlierReason: git(["log", "-1", "--format=%b", from], root).stdout }),
   };
 }

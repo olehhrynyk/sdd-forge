@@ -31,6 +31,21 @@ node_modules/
 .sdd/graph/
 **/.sdd/graph/
 
+# Notes about teams that use SDD Forge. This repository is public, and they are not
+improvements/inbox/private/
+
+# Local records of the Factory's runs on this repository itself (`--root .`), as in the .sdd/.gitignore of other projects.
+# Only at the root: the data products share some of theirs as examples
+/.sdd/backup/
+/.sdd/audit/factory-timeline*.json
+/.sdd/audit/factory-runs.tsv
+/.sdd/audit/incidents.jsonl
+/.sdd/audit/last-run-fingerprint*.txt
+/.sdd/audit/trust-outcomes.jsonl
+/.sdd/audit/runs/
+/.sdd/audit/live/
+/.sdd/audit/approval-packages/
+
 # Temporary SQLite journal/WAL files
 *.sqlite-journal
 *.sqlite-wal

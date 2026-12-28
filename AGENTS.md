@@ -20,7 +20,7 @@ Skip this section when your folder already is a worktree (`git rev-parse --git-d
 
 3. **Do not mix** framework and product changes on one branch. The files that `compile` writes into the products belong to the framework change that caused them.
 4. **Subagents** that only read share your folder. Subagents that write at the same time each need their own (`isolation: "worktree"`). Merge their branches into yours.
-5. **Name the product** with `--root`. Do not run `project use`: the active product is a file everyone shares.
+5. **Name the product** with `--root`. Do not run `project use`: the active product is a file everyone shares. The framework itself is `--root .`.
 6. **Commit on your branch** when the work is done and checked. This is the person's standing request to commit, so do not wait to be asked. Then stop: the person decides what is merged into `main`. Never switch branches, stash or reset in the shared checkout.
 
 A write guard refuses edits in the shared checkout, and a commit hook refuses commits on `main`. Do not work around them; `SDD_ALLOW_MAIN` is for the person.

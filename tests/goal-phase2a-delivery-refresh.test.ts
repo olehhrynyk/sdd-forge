@@ -222,6 +222,22 @@ describe("direct fix", () => {
     expect(calls.filter((b) => b.role === "implementer")).toHaveLength(1);
   }, 60_000);
 
+  test("a change to files that always need a person waits, and goes on only for the commit that was approved", async () => {
+    const config = fs.readFileSync(path.join(repo, ".sdd/config.yaml"), "utf8");
+    commit(".sdd/config.yaml", config.replace(/^factory:$/m, `factory:\n  needs_person_paths: ["${output}"]`));
+    answer = (b) => {
+      if (b.role === "implementer") write(b.cwd, output, "one\n");
+    };
+    const held = await runManagedDirectFixGroup(opts);
+    expect(held).toMatchObject({ status: "WAITING_FOR_HUMAN", problemCode: "out-of-scope" });
+    expect(held.reason).toContain(`files that always need a person: ${output}`);
+    const binding = groupOversizeApproval(store.getRun("totals")!, opts.groupHash, held.candidateSha!);
+    store.recordApproval({ ...binding, actor: "human", candidateSha: "other" });
+    expect((await runManagedDirectFixGroup(opts)).status).toBe("WAITING_FOR_HUMAN");
+    store.recordApproval({ ...binding, actor: "human", candidateSha: freezeCleanCandidate(repo).candidateSha });
+    expect((await runManagedDirectFixGroup(opts)).status).toBe("READY_FOR_VERIFICATION");
+  }, 60_000);
+
   for (const kind of ["files", "lines"]) {
     test(`oversize ${kind} waits before merge, then resumes the paid edit with a matching SQLite approval`, async () => {
       const files = kind === "files" ? Array.from({ length: 9 }, (_, i) => `src/file-${i}.ts`) : [output];

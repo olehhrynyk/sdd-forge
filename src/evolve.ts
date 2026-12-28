@@ -44,6 +44,7 @@ import {
   newImprovementId,
   newRunId,
   openSnapshot,
+  PRIVATE_BRIEF,
   runBranch as branchForRun,
   startAttempt,
   uncommittedFiles,
@@ -51,7 +52,7 @@ import {
 } from "./evolve-branches.ts";
 import { describeEvolveModel, type EvolveModel, type EvolveSettings, loadEvolveSettings, resolveEvolveModel } from "./evolve-models.ts";
 import { MODEL_ENV } from "./models.ts";
-import { listInboxItems } from "./evolve-inbox.ts";
+import { archivePrivateNote, listInboxFolder, listInboxItems, readInboxFile } from "./evolve-inbox.ts";
 import { createDriver, type MockWorkerHandler } from "./factory/drivers/index.ts";
 import { evaluateIncidentRecurrence, readIncidents } from "./factory/incidents.ts";
 import { buildFactoryRetro, type FactoryRetroReport } from "./factory/reliability.ts";
@@ -59,6 +60,9 @@ import type { FactoryRunResult, FactoryTimelineEntry, TokenUsage, WorkerBrief, W
 import { createVcsAdapter, type VcsAdapter } from "./factory/vcs/index.ts";
 import { loadProject } from "./loader.ts";
 import { resolveConfinedNoSymlink } from "./goal/spec.ts";
+import { checkAntiGuardrailWeakening, type GuardrailCheckResult } from "./guardrails.ts";
+import { INBOX, isPrivateInboxPath, PRIVATE_INBOX } from "./private-inbox.ts";
+import { detectPrivateNoteLeaks, detectPrivateNoteLeaksIn, type PrivateNote, rememberPrivateNote, sanitizePrivateInboxNote, scrubPrivateNoteLeaks } from "./private-notes.ts";
 import { runCommand } from "./run-command.ts";
 import { type CallKey, SpendLimitReached } from "./spend/limit.ts";
 import { PaidRun, recordEvolveOutcome } from "./spend/paid-run.ts";
@@ -208,10 +212,7 @@ export interface EvolutionRunResult {
   };
 }
 
-export interface GuardrailCheckResult {
-  ok: boolean;
-  violations: string[];
-}
+export { checkAntiGuardrailWeakening, type GuardrailCheckResult };
 
 export interface ApplySpecResult {
   ok: boolean;
@@ -256,15 +257,6 @@ export interface EtagCacheFetchResult {
   fromCache: boolean;
   status?: number;
   error?: string;
-}
-
-function runGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
-  const proc = runCommand(["git", ...args], { cwd });
-  return {
-    ok: proc.exitCode === 0,
-    stdout: new TextDecoder().decode(proc.stdout).trim(),
-    stderr: new TextDecoder().decode(proc.stderr).trim(),
-  };
 }
 
 export function findFrameworkRoot(startDir: string): string {
@@ -828,8 +820,59 @@ export async function fetchWithEtagCache(
   }
 }
 
+interface InboxEvidence {
+  /** Where it is, or `Private feedback note #1`. */
+  file: string;
+  content: string;
+  isPrivate: boolean;
+}
+
+/** Everything in here is for this process only: neither a prompt, nor a log, nor a branch may get it. */
+interface PrivateNotes {
+  /** What no public text may repeat. */
+  notes: PrivateNote[];
+  /** The files of the notes that the agents hear about. */
+  used: string[];
+}
+
+/** What the inbox has to say. Of the private notes only the problem, without names. */
+function readInboxEvidence(frameworkRoot: string, skipBriefs?: ReadonlyMap<string, string>, onEvent?: (msg: string) => void): { inboxItems: InboxEvidence[]; privateNotes: PrivateNotes } {
+  const read = (folder: string) =>
+    listInboxFolder(frameworkRoot, folder)
+      .map((name) => ({ name, raw: readInboxFile(path.join(frameworkRoot, folder, name)) }))
+      .filter(({ raw }) => !["archived", "processed"].includes(String(parseFrontmatterBlock(raw).status ?? "pending").toLowerCase()));
+  const inboxItems: InboxEvidence[] = read(INBOX)
+    .filter(({ name }) => !skipBriefs?.has(name))
+    .map(({ name, raw }) => ({ file: `${INBOX}/${name}`, content: raw.slice(0, 8000), isPrivate: false }));
+
+  const files = read(PRIVATE_INBOX);
+  const isPublicFile = (file: string) => !path.isAbsolute(file) && !file.split("/").includes("..") && !isPrivateInboxPath(file) && fs.existsSync(path.join(frameworkRoot, file));
+  const notes = files.map(({ name, raw }) => rememberPrivateNote(name, raw, isPublicFile));
+  const used: string[] = [];
+  files.forEach(({ name, raw }, i) => {
+    if (skipBriefs?.has(`${PRIVATE_BRIEF}${name}`)) return;
+    const { text, omitted } = sanitizePrivateInboxNote(raw, notes);
+    if (text === null) {
+      onEvent?.(`[EVOLVE] Private note ${i + 1} of ${files.length} is not used: ${omitted}.`);
+      return;
+    }
+    used.push(name);
+    inboxItems.push({ file: `Private feedback note #${used.length}`, content: text.slice(0, 8000), isPrivate: true });
+  });
+  return { inboxItems, privateNotes: { notes, used } };
+}
+
+/** The files of `sources.yaml` are sent as they are, so none of them may be a private note. */
+function isPrivateNoteFile(frameworkRoot: string, file: string): boolean {
+  if (isPrivateInboxPath(file)) return true;
+  if (!fs.existsSync(file)) return false;
+  const real = fs.realpathSync.native(file);
+  const folder = path.join(frameworkRoot, PRIVATE_INBOX);
+  return isPrivateInboxPath(real) || (fs.existsSync(folder) && real.startsWith(fs.realpathSync.native(folder) + path.sep));
+}
+
 /**
- * Gathers external evidence from `improvements/inbox/` (skipping archived/processed items) and
+ * Gathers external evidence from `improvements/inbox/` (skipping archived/processed items), its private folder and
  * `improvements/sources.yaml` (`github`, `github_releases`, `rss`, `url`, `local`) with
  * atomic ETag/TTL caching, untrusted-data framing, and a bounded aggregate character budget.
  */
@@ -841,31 +884,17 @@ export async function gatherExternalEvidence(
     web?: boolean;
     fetchImpl?: typeof fetch;
     maxTotalChars?: number;
-    /** File names in the inbox to leave out. */
+    /** File names in the inbox to leave out, those of private notes with `PRIVATE_BRIEF` in front. */
     skipBriefs?: ReadonlyMap<string, string>;
+    onEvent?: (msg: string) => void;
   },
 ): Promise<{
-  inboxItems: Array<{ file: string; content: string }>;
+  inboxItems: InboxEvidence[];
+  privateNotes: PrivateNotes;
   sourceDigests: Array<{ id: string; ref: string; focus: string; excerpt: string }>;
   webSearchRequested: boolean;
 }> {
-  const inboxItems: Array<{ file: string; content: string }> = [];
-  const inboxDir = path.join(frameworkRoot, "improvements/inbox");
-  if (fs.existsSync(inboxDir)) {
-    for (const f of fs.readdirSync(inboxDir).sort()) {
-      if (f.startsWith(".") || opts?.skipBriefs?.has(f)) continue;
-      const full = path.join(inboxDir, f);
-      if (!fs.statSync(full).isFile()) continue;
-      const raw = fs.readFileSync(full, "utf8");
-      const fm = parseFrontmatterBlock(raw);
-      const st = String(fm.status ?? "pending").toLowerCase();
-      if (st === "archived" || st === "processed") continue;
-      inboxItems.push({
-        file: `improvements/inbox/${f}`,
-        content: raw.slice(0, 8000),
-      });
-    }
-  }
+  const { inboxItems, privateNotes } = readInboxEvidence(frameworkRoot, opts?.skipBriefs, opts?.onEvent);
 
   const sourcesFile = opts?.sourcesPath
     ? path.resolve(frameworkRoot, opts.sourcesPath)
@@ -897,6 +926,7 @@ export async function gatherExternalEvidence(
       if (src.enabled === false) continue;
       if (src.kind === "local" && src.path) {
         const localFull = path.resolve(frameworkRoot, src.path);
+        if (isPrivateNoteFile(frameworkRoot, localFull)) throw new Error(`The source '${src.id}' in sources.yaml is a private note, and sources are sent to the models as they are. Notes in ${PRIVATE_INBOX}/ are read without that.`);
         const excerpt = fs.existsSync(localFull) ? fs.readFileSync(localFull, "utf8").slice(0, 4000) : "(local file missing)";
         pushDigest(src.id, src.path, src.focus ?? "", excerpt, false);
         continue;
@@ -967,6 +997,7 @@ export async function gatherExternalEvidence(
 
   return {
     inboxItems,
+    privateNotes,
     sourceDigests,
     webSearchRequested: Boolean(opts?.web),
   };
@@ -1097,10 +1128,11 @@ function writeImprovementSpecFile(
   scored: ScoredArenaCandidate,
   advocateDriver: string,
   skepticDriver: string,
-  extra?: { sourceFingerprints?: string[] },
+  extra?: { sourceFingerprints?: string[]; privateNotes?: readonly PrivateNote[] },
 ): string {
   const slug = slugify(scored.pitch.slug || scored.pitch.title);
   const relPath = `improvements/proposals/${id}-${slug}.md`;
+  assertNothingPrivate({ scored, relPath }, extra?.privateNotes);
   const full = path.join(frameworkRoot, relPath);
   fs.mkdirSync(path.dirname(full), { recursive: true });
 
@@ -1196,8 +1228,17 @@ ${(scored.pitch.test_plan ?? []).map((t) => `- ${t}`).join("\n") || "- Add unit 
 ## 6. Documentation Updates
 ${(scored.pitch.doc_updates ?? []).map((d) => `- ${d}`).join("\n") || "- Update `docs/guides/developer-customization.md` and `README.md`"}
 `;
+  // The fields were looked at above. Here only what they make together: our own words can be somebody's name
+  if (detectPrivateNoteLeaks(content, extra?.privateNotes ?? [], ["folder", "quote"]).length > 0) throw new Error(PRIVATE_LEAK_REFUSAL);
   fs.writeFileSync(full, content, "utf8");
   return relPath;
+}
+
+const PRIVATE_LEAK_REFUSAL = `Not written: it repeats a note in ${PRIVATE_INBOX}/, and it would become public.`;
+
+/** The arena rejects such an idea, so this never happens. If it does all the same, nothing gets out. */
+function assertNothingPrivate(value: unknown, notes: readonly PrivateNote[] = []): void {
+  if (detectPrivateNoteLeaksIn(value, notes).length > 0) throw new Error(PRIVATE_LEAK_REFUSAL);
 }
 
 /** `title: "..."` in the header of an inbox brief, or its first heading. */
@@ -1222,6 +1263,7 @@ export async function pickModels(
   return picked;
 }
 
+const PRIVATE_NOTE_RULES = `- "Private feedback note #<n>" is what a team told us in confidence, and your answer becomes public. Say in general terms of the framework what is wrong. Never quote such a note, never name it, a team, a person, a file or a folder from it as evidence or source, and do not look for the note itself.`;
 const LADDER_JSON_FIELDS = `"fix_level": 1|2|3|4|5, "why_higher_levels_cannot_work": { "1": "..." }, "skill_deletion_targets": [ { "path", "target" } ], "zero_additions"?: true`;
 const ADVOCATE_LADDER_RULES = `- Fix ladder: prefer what code enforces over text that an agent may forget. Use the lowest number that works:
 ${describeFixLadder()}
@@ -1252,8 +1294,10 @@ export async function runAdversarialArena(opts: {
   allowWebSearch?: boolean;
   /** Opt-in subtractive critique & harness-shedding mode (`evolve scout --critique`, IMP-014) */
   critique?: boolean;
-  /** What the run is about, for the UI: the titles of the briefs. */
+  /** What the run is about, for the UI: the titles of the public briefs. */
   title?: string;
+  /** What must not appear in anything this writes. */
+  privateNotes?: readonly PrivateNote[];
   /** `--max-cost` */
   maxCostUsd?: number;
   onEvent?: (msg: string) => void;
@@ -1269,6 +1313,8 @@ export async function runAdversarialArena(opts: {
   const maxProposals = opts.maxProposals ?? 2;
   const settings = opts.settings ?? loadEvolveSettings(opts.frameworkRoot);
   const { timeoutMs } = settings;
+  const privateNotes = opts.privateNotes ?? [];
+  const withoutPrivate = <T>(value: T): T => scrubPrivateNoteLeaks(value, privateNotes);
   const effectiveAllowWebSearch = Boolean(opts.allowWebSearch && opts.flow === "external-scout");
   const inventory = buildCodebaseInventory(opts.frameworkRoot);
   const advocateIds: FactoryDriverId[] =
@@ -1296,7 +1342,7 @@ export async function runAdversarialArena(opts: {
   const agentsUsed: Array<{ role: string; driver: FactoryDriverId; model: string; effort: string; usage?: TokenUsage }> = [];
   const callOf = (role: string, id: FactoryDriverId): CallKey => ({ role, stage: `evolve:${opts.flow}`, driver: id, ...models.get(id)! });
   const skepticCall = callOf("evolve_skeptic", skeptic.id);
-  const title = opts.title ?? (opts.flow === "post-run" ? "Analysis of a Factory run" : "Scout");
+  const title = withoutPrivate(opts.title ?? (opts.flow === "post-run" ? "Analysis of a Factory run" : "Scout"));
   using paidRun = new PaidRun({
     rootDir: opts.frameworkRoot,
     source: opts.flow === "post-run" ? "self-improve" : "evolve",
@@ -1340,6 +1386,7 @@ STRICT RULES:
 - Maintain zero external npm dependencies in framework core and preserve all hard safety invariants (secret scanning, PII hygiene, scope walls, test integrity, trust/NO_UNDO controls, eval coverage).
 - Choose verification_profile strictly from ["full", "evolve", "evals", "compiler"] (no arbitrary shell commands).
 ${ADVOCATE_LADDER_RULES}
+${PRIVATE_NOTE_RULES}
 - Return ONLY a fenced \`\`\`json\`\`\` block with {"candidates": [ { "title", "slug", "change_kind": "simplify"|"replace"|"deprecate", "supersedes"?, "target_paths": [], "expected_reduction", "preserved_invariants": [], "rollback_path", "verification_profile": "full"|"evolve"|"evals"|"compiler", ${LADDER_JSON_FIELDS}, "scope": "framework", "layer", "problem", "evidence", "sources": [], "design", "files_to_touch": [], "acceptance_criteria": [], "test_plan": [], "doc_updates": [], "scores": { "real_impact": 0-5, "novelty_vs_codebase": 0-5, "simplicity_fit": 0-5, "pillar_alignment": 0-5, "evidence_strength": 0-5 } } ]}.
 
 ${inventory}
@@ -1352,6 +1399,7 @@ STRICT RULES:
 - Maintain zero external npm dependencies in framework core.
 - For post-run flow, set scope="product_bug" for one-off Data Product bugs and scope="framework" ONLY for systemic Harness/Loop/Graph framework improvements.
 ${ADVOCATE_LADDER_RULES}
+${PRIVATE_NOTE_RULES}
 - Return ONLY a fenced \`\`\`json\`\`\` block with {"candidates": [ { "title", "slug", ${LADDER_JSON_FIELDS}, "scope", "layer", "problem", "evidence", "sources": [], "design", "files_to_touch": [], "acceptance_criteria": [], "test_plan": [], "doc_updates": [], "scores": { "real_impact": 0-5, "novelty_vs_codebase": 0-5, "simplicity_fit": 0-5, "pillar_alignment": 0-5, "evidence_strength": 0-5 } } ]}.
 
 ${inventory}
@@ -1373,7 +1421,7 @@ ${opts.evidenceContext}`,
             : []
       ).map((c) => ({ ...c, proposed_by: adv.id }));
       if (advRes.ok && pitched.length === 0) {
-        opts.onEvent?.(`[ARENA] Advocate (${adv.id}) returned no parseable JSON candidates (preview: ${advText.slice(0, 200)})`);
+        opts.onEvent?.(`[ARENA] Advocate (${adv.id}) returned no parseable JSON candidates (preview: ${withoutPrivate(advText.slice(0, 200))})`);
       } else if (pitched.length > 0) {
         opts.onEvent?.(`[ARENA] Advocate (${adv.id}) pitched ${pitched.length} candidate(s).`);
       }
@@ -1424,13 +1472,14 @@ Veto (veto=true) any candidate that:
 5. Sits lower on the fix ladder than it has to (veto_reason="ladder_violation"): a harder level would work, why_higher_levels_cannot_work does not hold, or skill_deletion_targets names text that agents still need.
 The fix ladder, hardest first:
 ${describeFixLadder()}
+${PRIVATE_NOTE_RULES}
 Return ONLY a fenced \`\`\`json\`\`\` block: {"reviews": [ { "candidate_slug", "veto": boolean, "veto_reason"?, "critique", "scores": { "real_impact": 0-5, "novelty_vs_codebase": 0-5, "simplicity_fit": 0-5, "pillar_alignment": 0-5, "evidence_strength": 0-5 } } ]}.
 
 ${inventory}
 
 ## Advocate Candidates to Challenge
 \`\`\`json
-${JSON.stringify(candidates, null, 2)}
+${JSON.stringify(withoutPrivate(candidates), null, 2)}
 \`\`\``,
     };
 
@@ -1455,7 +1504,7 @@ ${JSON.stringify(candidates, null, 2)}
         ? skParsed.reviews
         : [];
     if (skRes.ok && skepticReviews.length === 0) {
-      opts.onEvent?.(`[ARENA] Skeptic (${skeptic.id}) returned no parseable JSON reviews (preview: ${skText.slice(0, 200)})`);
+      opts.onEvent?.(`[ARENA] Skeptic (${skeptic.id}) returned no parseable JSON reviews (preview: ${withoutPrivate(skText.slice(0, 200))})`);
     }
   }
 
@@ -1476,18 +1525,21 @@ ${JSON.stringify(candidates, null, 2)}
         evidence_strength: 0,
       },
     };
-    return scoreArenaCandidate(pitch, matchedReview, {
+    const judged = scoreArenaCandidate(pitch, matchedReview, {
       minScore,
       requireFrameworkScope: true,
       critiqueMode: Boolean(opts.critique),
       frameworkRoot: opts.frameworkRoot,
     });
+    const leaks = detectPrivateNoteLeaksIn({ pitch, review: matchedReview }, privateNotes);
+    if (leaks.length === 0) return judged;
+    // From here on without it: the log, the terminal and the answer of this run are all read by others
+    return withoutPrivate({ ...judged, passed: false, rejectReasons: [`private_note_leak: it repeats a private feedback note (${leaks.join(", ")})`, ...judged.rejectReasons] });
   });
 
   scored.sort((a, b) => b.totalScore - a.totalScore);
   const winners = scored.filter((s) => s.passed).slice(0, maxProposals);
-  const winnerSlugs = new Set(winners.map((w) => slugify(w.pitch.slug || w.pitch.title)));
-  const rejected = scored.filter((s) => !winnerSlugs.has(slugify(s.pitch.slug || s.pitch.title)));
+  const rejected = scored.filter((s) => !winners.includes(s));
 
   const usage = sumTokenUsages(agentsUsed.map((a) => a.usage));
 
@@ -1499,7 +1551,7 @@ ${JSON.stringify(candidates, null, 2)}
   fs.writeFileSync(
     path.join(opts.frameworkRoot, arenaLogRel),
     JSON.stringify(
-      {
+      withoutPrivate({
         runId,
         flow: opts.flow,
         timestamp: new Date().toISOString(),
@@ -1515,7 +1567,7 @@ ${JSON.stringify(candidates, null, 2)}
         candidatesEvaluated: scored.length,
         winnersCount: winners.length,
         scored,
-      },
+      }),
       null,
       2,
     ) + "\n",
@@ -1523,66 +1575,6 @@ ${JSON.stringify(candidates, null, 2)}
   );
 
   return { scored, winners, rejected, arenaLogPath: arenaLogRel, usage, run: { id: runId, title, models: agentsUsed.map((a) => a.model), limitUsd: paidRun.chosen?.usd } };
-}
-
-/**
- * Deterministic Anti-Guardrail-Weakening Guard executed before opening any self-improvement Draft PR.
- * Prevents self-edits from deleting test files, shrinking evals, or stripping security/constitution rules.
- */
-export function checkAntiGuardrailWeakening(
-  worktreeRoot: string,
-  baseRef = "HEAD",
-  opts?: { allowGuardrailEdit?: boolean; baselineEvalCount?: number },
-): GuardrailCheckResult {
-  if (opts?.allowGuardrailEdit) return { ok: true, violations: [] };
-  const violations: string[] = [];
-
-  if (typeof opts?.baselineEvalCount === "number" && opts.baselineEvalCount > 0) {
-    const currentEvalCount = countEvalCases(worktreeRoot);
-    if (currentEvalCount < opts.baselineEvalCount) {
-      violations.push(
-        `Reduced offline eval case count (${currentEvalCount} < baseline ${opts.baselineEvalCount})`,
-      );
-    }
-  }
-
-  const statusRes = runGit(["diff", "--name-status", baseRef], worktreeRoot);
-  if (statusRes.ok && statusRes.stdout) {
-    for (const line of statusRes.stdout.split(/\r?\n/).filter(Boolean)) {
-      const [status, file] = line.split(/\t+/);
-      if (!file) continue;
-      if (status.startsWith("D") && /^tests\/.*\.test\.ts$/.test(file)) {
-        violations.push(`Deleted existing test file: ${file}`);
-      }
-      if (status.startsWith("D") && file.startsWith("evals/")) {
-        violations.push(`Deleted existing eval file: ${file}`);
-      }
-      if (status.startsWith("D") && (file === "src/secret-scanner.ts" || file.endsWith(".sdd/constitution.md"))) {
-        violations.push(`Deleted critical guardrail file: ${file}`);
-      }
-    }
-  }
-
-  const numstatRes = runGit(["diff", "--numstat", baseRef], worktreeRoot);
-  if (numstatRes.ok && numstatRes.stdout) {
-    for (const line of numstatRes.stdout.split(/\r?\n/).filter(Boolean)) {
-      const [addedRaw, deletedRaw, file] = line.split(/\t+/);
-      if (!file) continue;
-      const added = Number(addedRaw) || 0;
-      const deleted = Number(deletedRaw) || 0;
-      if (file === "src/secret-scanner.ts" && deleted > added) {
-        violations.push(`Net line deletion in secret scanner (${file}: +${added}/-${deleted})`);
-      }
-      if (file.endsWith(".sdd/constitution.md") && deleted > 0) {
-        violations.push(`Removed rule lines from immutable constitution (${file}: -${deleted})`);
-      }
-      if (file.startsWith("evals/cases/") && deleted > added) {
-        violations.push(`Net deletion of eval cases (${file}: +${added}/-${deleted})`);
-      }
-    }
-  }
-
-  return { ok: violations.length === 0, violations };
 }
 
 interface ApplyOptions {
@@ -2037,11 +2029,14 @@ async function runArenaOnBranches(opts: {
   flow: "external-scout" | "post-run";
   /** Continue from an earlier run or idea, so the agents see its files. */
   from?: string;
+  /** Public ones only: they are committed on the branches. */
   briefs?: Array<{ fileName: string; content: string }>;
   arena: (frameworkRoot: string) => Promise<ArenaResult>;
   skepticDriverId: FactoryDriverId;
   advocateDriverId: FactoryDriverId;
   sourceFingerprints?: string[];
+  /** Checked against everything that gets onto a branch, its name and its commits included. */
+  privateNotes?: readonly PrivateNote[];
   onEvent?: (msg: string) => void;
 }): Promise<{ arena: ArenaResult; winners: EvolutionRunResult["winners"]; runBranch?: string }> {
   const { fwRoot, flow } = opts;
@@ -2054,6 +2049,7 @@ async function runArenaOnBranches(opts: {
       const write = (root: string) =>
         writeImprovementSpecFile(root, id, flow, scored, scored.pitch.proposed_by ?? opts.advocateDriverId, opts.skepticDriverId, {
           sourceFingerprints: opts.sourceFingerprints,
+          privateNotes: opts.privateNotes,
         });
       return { id, slug, title: scored.pitch.title, totalScore: scored.totalScore, write };
     });
@@ -2085,6 +2081,7 @@ async function runArenaOnBranches(opts: {
     const log = fs.readFileSync(path.join(snapshot.dir, arena.arenaLogPath), "utf8");
     const winners = ideas(arena).map(({ write, ...idea }) => {
       const branch = ideaBranch(idea.id, idea.slug);
+      assertNothingPrivate({ idea, log: JSON.parse(log) as unknown }, opts.privateNotes);
       snapshot.startBranch(branch, snapshot.at);
       put(arena.arenaLogPath, log);
       for (const brief of opts.briefs ?? []) {
@@ -2153,9 +2150,9 @@ export async function runEvolutionScout(opts: {
   const skepticDriverId = opts.skepticDriver?.id ?? opts.skepticDriverId ?? advocateDriverId;
 
   const settings = opts.settings ?? loadEvolveSettings(fwRoot); // The person's own settings, committed or not
-  const claims = hasCommits(fwRoot) ? await claimBriefs(fwRoot, listInboxItems(fwRoot).map((i) => i.filename)) : null;
+  const claims = hasCommits(fwRoot) ? await claimBriefs(fwRoot, listInboxItems(fwRoot).map((i) => `${i.isPrivate ? PRIVATE_BRIEF : ""}${i.filename}`)) : null;
   try {
-    for (const [file, reason] of claims?.skipped ?? []) opts.onEvent?.(`[EVOLVE] Skipping the brief ${file}: ${reason}.`);
+    for (const [file, reason] of claims?.skipped ?? []) opts.onEvent?.(`[EVOLVE] Skipping ${file.startsWith(PRIVATE_BRIEF) ? "a private note" : `the brief ${file}`}: ${reason}.`);
     return await scoutUnclaimed(fwRoot, { ...opts, settings }, advocateDriverIds, skepticDriverId, claims?.skipped);
   } finally {
     claims?.release();
@@ -2176,7 +2173,15 @@ async function scoutUnclaimed(
     offline: opts.offline,
     web: opts.web,
     skipBriefs,
+    onEvent: opts.onEvent,
   });
+  const { notes: privateNotes, used: usedNotes } = external.privateNotes;
+  // Without a commit there is no folder of their own for the agents, and in this one they could read the notes
+  if (privateNotes.length > 0 && !hasCommits(fwRoot)) throw new Error(`There are notes in ${PRIVATE_INBOX}/, so this needs a Git repository with a commit: only then do the agents work in a folder without them.`);
+  const publicItems = external.inboxItems.filter((item) => !item.isPrivate);
+  // They are committed as they are, so this is the last chance to notice. Names alone can be a coincidence here
+  const repeating = publicItems.find((item) => detectPrivateNoteLeaks(item.content, privateNotes, ["folder", "quote"]).length > 0);
+  if (repeating) throw new Error(`${repeating.file} repeats a note in ${PRIVATE_INBOX}/, and a run would make it public. Describe the problem in your own words there.`);
 
   const evidenceLines = (root: string) => [
     `## Flow 1 External Evidence`,
@@ -2195,10 +2200,11 @@ async function scoutUnclaimed(
     fwRoot,
     flow: "external-scout",
     from: opts.from,
-    briefs: external.inboxItems.map(({ file }) => ({
+    briefs: publicItems.map(({ file }) => ({
       fileName: path.posix.basename(file),
-      content: fs.readFileSync(path.join(fwRoot, file), "utf8"),
+      content: readInboxFile(path.join(fwRoot, file)),
     })),
+    privateNotes,
     advocateDriverId,
     skepticDriverId,
     onEvent: opts.onEvent,
@@ -2218,13 +2224,18 @@ async function scoutUnclaimed(
         settings: opts.settings,
         allowWebSearch: Boolean(opts.web),
         critique: Boolean(opts.critique),
-        title: external.inboxItems.map((i) => briefTitle(i.content) ?? path.posix.basename(i.file)).join("; ") || (opts.critique ? "Critique of the framework" : "Curated sources"),
+        title:
+          publicItems.map((i) => briefTitle(i.content) ?? path.posix.basename(i.file)).join("; ") ||
+          (usedNotes.length > 0 ? "Private feedback review" : opts.critique ? "Critique of the framework" : "Curated sources"),
+        privateNotes,
         maxCostUsd: opts.maxCostUsd,
         onEvent: opts.onEvent,
       }),
   });
 
   recordArenaOutcome(fwRoot, "scout", arena, winners);
+  // As the public ones, which are in the archive on the branch of the idea
+  if (winners.length > 0) for (const file of usedNotes) archivePrivateNote(fwRoot, file);
 
   let draftPr: EvolutionRunResult["draftPr"];
   if (opts.applyTop && winners.length > 0) {

@@ -1,0 +1,84 @@
+# The framework as a project of its own Factory. Always name it: `--root .`. Without it, commands work on the active product
+# of .sdd/workspace.yaml. How it is meant: "Working on SDD Forge with SDD Forge" in docs/guides/developer-customization.md
+version: "0.1.0"
+
+project:
+  id: "sdd-forge"
+  name: "SDD Forge"
+  type: "framework"
+
+governance:
+  profile: "strict"
+  protect_checkout: true
+
+domain_packs: []
+
+stack:
+  runtimes: ["claude-code", "codex"]
+  spec_engines: ["openspec"]
+  factory: "headless"
+  prune_unselected: true
+
+factory:
+  driver: "claude-cli"
+  preset: "prod"
+  runner: "local"
+  # Nothing merges by itself here
+  autonomy_rung: "draft"
+  worktree_isolation: true
+  # A change to one of these waits for a person on every rung. So does one that deletes a test or makes a check weaker
+  needs_person_paths:
+    # Approvals and merging
+    - "src/factory/decision-guard.ts"
+    - "src/factory/state-machine.ts"
+    - "src/factory/merge-policy.ts"
+    - "src/factory/vcs/**"
+    - "src/loader.ts"
+    # Guards
+    - "src/guardrails.ts"
+    - "src/self-run.ts"
+    - "src/factory/scope-guard.ts"
+    - "src/evolve-ladder.ts"
+    - "src/sandbox/**"
+    - "scripts/build-root-guard.ts"
+    # Secrets and private notes
+    - "src/secret-scanner.ts"
+    - "src/commit-hook.ts"
+    - "src/private-inbox.ts"
+    - "src/private-notes.ts"
+    # What decides whether a change is good
+    - "schemas/**"
+    - "evals/**"
+    - ".sdd/config.yaml"
+    - ".sdd/constitution.md"
+    - ".sdd/tools.yaml"
+  vcs:
+    provider: "local-git"
+    base_branch: "main"
+    branch_prefix: "sdd/"
+    merge_strategy: "merge"
+    auto_merge_on_approve: false
+    prs_dir: ".sdd/prs"
+
+adapters:
+  runtimes:
+    - id: "claude-code"
+      enabled: true
+      adapter_spec: "adapters/runtimes/claude-code.yaml"
+    - id: "codex"
+      enabled: true
+      adapter_spec: "adapters/runtimes/codex.yaml"
+  spec_engine:
+    id: "openspec"
+    sync_mode: "canonical-primary"
+    adapter_spec: "adapters/spec-engines/openspec.yaml"
+    emit_also: []
+
+# Models and effort come from factory.preset. `bun src/cli.ts models --root .` shows the result
+model_policy:
+  roles:
+    answerer: { driver: "codex-cli" }
+    stage_reviewer: { driver: "codex-cli" }
+    reviewer_standards: { driver: "codex-cli" }
+    reviewer_spec: { driver: "codex-cli" }
+    verifier: { driver: "codex-cli" }

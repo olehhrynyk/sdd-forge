@@ -63,19 +63,18 @@ function checkYamlKeys(relPath, requiredKeys) {
   return text;
 }
 
-// 1. Canonical .sdd/ files — resolve active project via .sdd/workspace.yaml (or root fallback)
-let PROJECT_ROOT = ROOT;
+// 1. Canonical .sdd/ files: of the framework itself at the root, and of the active project in .sdd/workspace.yaml
+const projectRoots = [];
+if (fs.existsSync(path.join(ROOT, ".sdd/config.yaml"))) projectRoots.push(ROOT);
 const wsFile = path.join(ROOT, ".sdd/workspace.yaml");
-if (!fs.existsSync(path.join(ROOT, ".sdd/config.yaml")) && fs.existsSync(wsFile)) {
-  const wsRaw = fs.readFileSync(wsFile, "utf8");
-  const m = wsRaw.match(/^active_project:\s*"?([^"\r\n]+)"?/m);
-  if (m && m[1]) {
-    PROJECT_ROOT = path.resolve(ROOT, m[1].trim());
-  }
+if (fs.existsSync(wsFile)) {
+  const m = fs.readFileSync(wsFile, "utf8").match(/^active_project:\s*"?([^"\r\n]+)"?/m);
+  if (m && m[1]) projectRoots.push(path.resolve(ROOT, m[1].trim()));
 }
+if (projectRoots.length === 0) projectRoots.push(ROOT);
 
-function checkProjectExists(relPath, label = relPath) {
-  const full = path.resolve(PROJECT_ROOT, relPath);
+function checkProjectExists(projectRoot, relPath, label = relPath) {
+  const full = path.resolve(projectRoot, relPath);
   if (!fs.existsSync(full)) {
     errors.push(`Missing required file: ${label} (${path.relative(ROOT, full)})`);
     return false;
@@ -83,9 +82,9 @@ function checkProjectExists(relPath, label = relPath) {
   return true;
 }
 
-function checkProjectYamlKeys(relPath, requiredKeys) {
-  if (!checkProjectExists(relPath)) return;
-  const full = path.resolve(PROJECT_ROOT, relPath);
+function checkProjectYamlKeys(projectRoot, relPath, requiredKeys) {
+  if (!checkProjectExists(projectRoot, relPath)) return;
+  const full = path.resolve(projectRoot, relPath);
   const text = fs.readFileSync(full, "utf8");
   for (const key of requiredKeys) {
     const re = new RegExp(`^${key}:`, "m");
@@ -104,31 +103,33 @@ const requiredSddFiles = [
   ".sdd/constitution.md",
   ".sdd/glossary.md",
 ];
-for (const f of requiredSddFiles) checkProjectExists(f);
-
-const configText = checkProjectYamlKeys(".sdd/config.yaml", [
-  "version",
-  "project",
-  "governance",
-  "domain_packs",
-  "adapters",
-  "model_policy",
-]);
-checkProjectYamlKeys(".sdd/context.yaml", [
-  "schema_version",
-  "initiative",
-  "stage",
-  "decisions",
-  "gates",
-  "checks",
-  "tasks",
-]);
-const skillsRegistryText = checkProjectYamlKeys(".sdd/skills.yaml", [
-  "version",
-  "skill_roots",
-  "stages",
-]);
-checkProjectYamlKeys(".sdd/tools.yaml", ["version", "capabilities"]);
+const projects = [...new Set(projectRoots)].map((projectRoot) => {
+  for (const f of requiredSddFiles) checkProjectExists(projectRoot, f);
+  const configText = checkProjectYamlKeys(projectRoot, ".sdd/config.yaml", [
+    "version",
+    "project",
+    "governance",
+    "domain_packs",
+    "adapters",
+    "model_policy",
+  ]);
+  checkProjectYamlKeys(projectRoot, ".sdd/context.yaml", [
+    "schema_version",
+    "initiative",
+    "stage",
+    "decisions",
+    "gates",
+    "checks",
+    "tasks",
+  ]);
+  const skillsRegistryText = checkProjectYamlKeys(projectRoot, ".sdd/skills.yaml", [
+    "version",
+    "skill_roots",
+    "stages",
+  ]);
+  checkProjectYamlKeys(projectRoot, ".sdd/tools.yaml", ["version", "capabilities"]);
+  return { projectRoot, configText, skillsRegistryText };
+});
 
 // 2. JSON Schemas
 const schemaFiles = walkFiles(path.join(ROOT, "schemas"), (_, name) => name.endsWith(".json") && name !== "SOURCES.json");
@@ -227,23 +228,25 @@ for (const file of packManifests) {
   ]);
 }
 
-// 5. Cross-file reference validation from active project's .sdd/config.yaml and .sdd/skills.yaml
-if (configText) {
-  const pathRefs = [...configText.matchAll(/(?:path|adapter_spec):\s*"([^"]+)"/g)].map((m) => m[1]);
-  for (const ref of pathRefs) {
-    checkProjectExists(ref, `.sdd/config.yaml reference '${ref}'`);
+// 5. Cross-file reference validation from each project's .sdd/config.yaml and .sdd/skills.yaml
+for (const { projectRoot, configText, skillsRegistryText } of projects) {
+  if (configText) {
+    const pathRefs = [...configText.matchAll(/(?:path|adapter_spec):\s*"([^"]+)"/g)].map((m) => m[1]);
+    for (const ref of pathRefs) {
+      checkProjectExists(projectRoot, ref, `.sdd/config.yaml reference '${ref}'`);
+    }
   }
-}
 
-if (skillsRegistryText) {
-  const checklistRefs = [...skillsRegistryText.matchAll(/- "([^"]*skills\/[^"]+\.md)"/g)].map((m) => m[1]);
-  for (const ref of checklistRefs) {
-    checkProjectExists(ref, `.sdd/skills.yaml checklist '${ref}'`);
-  }
-  const primaryRefs = [...skillsRegistryText.matchAll(/primary:\s*"([^"]+)"/g)].map((m) => m[1]);
-  for (const skillName of primaryRefs) {
-    if (!discoveredSkills.has(skillName)) {
-      errors.push(`.sdd/skills.yaml references unknown primary skill '${skillName}'`);
+  if (skillsRegistryText) {
+    const checklistRefs = [...skillsRegistryText.matchAll(/- "([^"]*skills\/[^"]+\.md)"/g)].map((m) => m[1]);
+    for (const ref of checklistRefs) {
+      checkProjectExists(projectRoot, ref, `.sdd/skills.yaml checklist '${ref}'`);
+    }
+    const primaryRefs = [...skillsRegistryText.matchAll(/primary:\s*"([^"]+)"/g)].map((m) => m[1]);
+    for (const skillName of primaryRefs) {
+      if (!discoveredSkills.has(skillName)) {
+        errors.push(`${path.relative(ROOT, path.join(projectRoot, ".sdd/skills.yaml"))} references unknown primary skill '${skillName}'`);
+      }
     }
   }
 }

@@ -125,7 +125,7 @@ For all goals together: `sdd goal digest` says what waits for you, `sdd goal sco
 
 The **Problems tab** of `sdd factory ui` shows the same for the last 30 days, with a button to copy the summary. It also has what is only for you: "Show records" opens the short text of each problem and the run it belongs to.
 
-These records stay on the computer they were made on, in `.sdd/audit/incidents.jsonl`. Git ignores that file, and a page exported with `--export` leaves the texts out.
+These records stay on the computer they were made on, in `.sdd/audit/incidents.jsonl`. Git ignores that file, and a page exported with `--export` leaves the texts out. [Privacy and Problem Summaries](privacy-and-problem-summaries.md) has everything that is recorded, for when your company wants to know.
 
 ---
 

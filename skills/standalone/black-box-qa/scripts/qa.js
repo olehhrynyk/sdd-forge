@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 4ecfde2a32e54add4ddb040f0b58026ee3a681be6646f04cbb5266aff722d611
-// body-sha256: a046874eb7b1aaba489212346934054a94789a7991817c3ecf57632e1267af95
+// source-sha256: 565434f55b559a22f93f9a05084c89dbc58d067dacdd681a9934a4643d815533
+// body-sha256: 73c0b6b755844dcc39bb6a572a0c2e963a6e17cde26f7fa1602c2cfaaa4a3187
 // bun-version: 1.3.14
 // @bun
 
@@ -1809,6 +1809,12 @@ var FORBIDDEN_CREDENTIAL_KEYS = new Set([
   "connection_string",
   "private_key"
 ]);
+
+// src/private-inbox.ts
+var INBOX = "improvements/inbox";
+var PRIVATE_INBOX = `${INBOX}/private`;
+var PRIVATE_INBOX_PATHSPECS = [`:(top,icase)${PRIVATE_INBOX}`, `:(top,icase,glob)**/${PRIVATE_INBOX}/**`];
+var PRIVATE_INBOX_REFUSAL = `A note in ${PRIVATE_INBOX}/ stays on this computer and is never committed. Take it out again: git restore --staged ${PRIVATE_INBOX}`;
 
 // src/secret-scanner.ts
 function isForbiddenSecretFile(relPath) {

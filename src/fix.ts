@@ -3,7 +3,8 @@ import path from "node:path";
 import { commandHint } from "./framework.ts";
 import { INPUTS_THAT_COUNT } from "./factory/review-rules.ts";
 import { isExcludedFromDiffBudget } from "./factory/scope-guard.ts";
-import { listHeldProjectFiles } from "./factory/user-changes.ts";
+import { listHeldProjectFiles, listHeldUserFiles } from "./factory/user-changes.ts";
+import { evaluateProtectedChangePolicy } from "./guardrails.ts";
 import { listInitiatives, newContext, normalizeInitiativeId, readYamlFile, resolveContextRelPath, titleWithTicket } from "./loader.ts";
 import { listGeneratedPaths } from "./managed-files.ts";
 import { detectBaseBranch } from "./repo-detect.ts";
@@ -276,11 +277,21 @@ function oversizeReason(config: SddConfig, change: FixChange): string | null {
   return `larger than a small fix: ${files} file(s), ${change.lines} line(s) (governance.fix_limits: ${limits.max_files} files, ${limits.max_lines} lines)`;
 }
 
-/** Updates the record to what was really changed. A fix that grew past the limits then needs a person to merge it. */
-export function recordFixChange(project: LoadedProject, change: FixChange): void {
-  const { context, config } = project;
+/**
+ * Updates the record to what was really changed. A fix that grew past the limits, or that touches what only a person may
+ * change, then needs a person to merge it. `onlyFiles`: the files that belong to it, when somebody named them.
+ */
+export function recordFixChange(project: LoadedProject, change: FixChange, options: { onlyFiles?: string[]; callerRootDir?: string; localSettings?: string[] } = {}): void {
+  const { context, config, rootDir } = project;
   for (const task of context.tasks) task.output_paths = change.files;
-  const reason = oversizeReason(config, change);
-  if (reason) context.initiative.needs_person = reason;
+  const policy = evaluateProtectedChangePolicy(rootDir, {
+    baseRef: context.initiative.base_commit ?? undefined,
+    callerRootDir: options.callerRootDir,
+    exclude: listHeldUserFiles(rootDir),
+    excludeInProject: options.localSettings,
+    onlyFiles: options.onlyFiles,
+  });
+  const reasons = [oversizeReason(config, change), ...policy.reasons].filter((reason) => reason !== null);
+  if (reasons.length > 0) context.initiative.needs_person = reasons.join("; and ");
   else delete context.initiative.needs_person;
 }

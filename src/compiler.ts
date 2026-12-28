@@ -629,6 +629,9 @@ const DRIFT_REASON: Partial<Record<FileAction["kind"], CompileDrift["reason"]>> 
   delete: "obsolete",
 };
 
+/** `project.type` of the framework's own repository. */
+const FRAMEWORK_TYPE = "framework";
+
 export function compileProject(options: {
   rootDir: string;
   checkOnly?: boolean;
@@ -646,7 +649,9 @@ export function compileProject(options: {
   const checkOnly = Boolean(options.checkOnly);
   const project = loadProject(options.rootDir, { initiativeId: options.initiativeId });
   const stack = resolveSelectedStack(project, options.stackOverride);
-  const emittedFiles = buildAllEmittedFiles(project, options.stackOverride);
+  // The instructions at the top of our own repository are written by hand, and the write guard there by `bun run guard`
+  const isFrameworkItself = project.config.project.type === FRAMEWORK_TYPE;
+  const emittedFiles = isFrameworkItself ? [] : buildAllEmittedFiles(project, options.stackOverride);
   const targetDir = path.resolve(options.planAgainstDir ?? project.rootDir);
 
   const previous = readPreviousManifest(targetDir);
@@ -695,7 +700,8 @@ export function compileProject(options: {
   result.created = pathsOf("create");
   result.updated = pathsOf("update");
   result.pruned = pathsOf("strip", "delete");
-  if (options.dryRun) return result;
+  if (isFrameworkItself) result.notices.push("Nothing to compile: the instructions of the framework itself are written by hand, and its write guard comes from `bun run guard`.");
+  if (options.dryRun || isFrameworkItself) return result;
 
   const journal = options.journal ?? new FileJournal(targetDir);
   try {
