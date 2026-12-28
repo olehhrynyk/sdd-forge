@@ -2,8 +2,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { FRAMEWORK_ROOT } from "../framework.ts";
 import { TRUTH_MAP, truthMapPointers } from "../goal/truth-map.ts";
 import { runCommand } from "../run-command.ts";
+import { isFrameworkSelfRun, trustedTools } from "../self-run.ts";
 import type { SddConfig } from "../types.ts";
 import {
   acquireConcurrencySlot,
@@ -14,7 +16,7 @@ import {
   type ConcurrencySlotHandle,
 } from "./concurrency.ts";
 import type { ContainedExecutionContext } from "../sandbox/contained.ts";
-import { type AffectedRun, runToolCapability } from "../tools-runner.ts";
+import { type AffectedRun, runToolCapability, type ToolsManifest } from "../tools-runner.ts";
 import { RunError } from "./problems.ts";
 import type { DiffFileChange } from "./scope-guard.ts";
 import { listUncommittedFactoryFiles, stashFactoryChanges, unstageHeldFiles } from "./user-changes.ts";
@@ -137,9 +139,29 @@ export function isRecordedOn(rootDir: string, file: string, branch: string): boo
  * this program. `contained`: in a container, which has no network, and never here.
  */
 export async function prepareWorktree(
-  rootDir: string, workDir: string, onEvent?: (msg: string) => void, opts: { env?: Record<string, string>; contained?: ContainedExecutionContext | null; scratchTop?: string } = {},
+  rootDir: string,
+  workDir: string,
+  onEvent?: (msg: string) => void,
+  opts: {
+    env?: Record<string, string>;
+    contained?: ContainedExecutionContext | null;
+    scratchTop?: string;
+    baseRef?: string;
+    selfRunRoot?: string;
+    manifest?: ToolsManifest | null;
+  } = {},
 ): Promise<string | null> {
-  const setup = await runToolCapability(workDir, "worktree_setup", { timeoutMs: 10 * 60_000, ...opts, ...(opts.scratchTop ? { stateRootDir: rootDir } : {}) });
+  const selfRunRoot = opts.selfRunRoot ?? (isFrameworkSelfRun(rootDir) ? FRAMEWORK_ROOT : undefined);
+  const pinned = opts.manifest === undefined
+    ? trustedTools(workDir, { baseRef: opts.baseRef ?? "main", callerRootDir: rootDir, selfRunRoot })
+    : undefined;
+  const effectiveManifest = opts.manifest !== undefined ? opts.manifest : pinned?.manifest;
+  const setup = await runToolCapability(workDir, "worktree_setup", {
+    timeoutMs: 10 * 60_000,
+    ...opts,
+    ...(opts.scratchTop ? { stateRootDir: rootDir } : {}),
+    ...(effectiveManifest !== undefined ? { manifest: effectiveManifest } : {}),
+  });
   if (setup.ran) {
     if (!setup.ok) return `'${setup.command}' (worktree_setup in .sdd/tools.yaml) failed in the new folder: ${setup.outputTail}`;
     onEvent?.(`[ISOLATION] Ran '${setup.command}' in the new folder.`);

@@ -15,6 +15,7 @@ import { evaluateTrustCalibration } from "./trust-ledger.ts";
 import { needsChange } from "./problems.ts";
 import type { FactoryRunResult, FactoryTimelineEntry } from "./types.ts";
 import { commandHint } from "../framework.ts";
+import { policyOfInitiative } from "./merge-policy.ts";
 import { listHeldUserFiles } from "./user-changes.ts";
 import { initiativeBranch, isFactoryRecord, projectOnBranch, SETTING_PATHS } from "./worktree.ts";
 
@@ -313,7 +314,13 @@ export function computeStageArtifactSha(
     return sha256Short(parts);
   }
 
-  // Code / Validation / Gate 5 / Runtime Verify / Gate 6 -> bind to code + contracts tree
+  // Gate 6 promotion binds directly to the candidate branch/folder change fingerprint (never just caller checkout files)
+  if (norm === "gate_6_promote") {
+    const { changeSha } = policyOfInitiative(rootDir, project);
+    if (changeSha) return changeSha.slice(0, 16);
+  }
+
+  // Code / Validation / Gate 5 / Runtime Verify / Gate 6 fallback -> bind to code + contracts tree
   const codeHash = collectFilesHash(rootDir, ["src", "tests", "scripts"]);
   return codeHash;
 }

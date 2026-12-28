@@ -824,6 +824,8 @@ interface InboxEvidence {
   /** Where it is, or `Private feedback note #1`. */
   file: string;
   content: string;
+  /** Complete file buffer for public items so validation and branch commits operate on the exact same content. */
+  fullContent?: string;
   isPrivate: boolean;
 }
 
@@ -843,7 +845,7 @@ function readInboxEvidence(frameworkRoot: string, skipBriefs?: ReadonlyMap<strin
       .filter(({ raw }) => !["archived", "processed"].includes(String(parseFrontmatterBlock(raw).status ?? "pending").toLowerCase()));
   const inboxItems: InboxEvidence[] = read(INBOX)
     .filter(({ name }) => !skipBriefs?.has(name))
-    .map(({ name, raw }) => ({ file: `${INBOX}/${name}`, content: raw.slice(0, 8000), isPrivate: false }));
+    .map(({ name, raw }) => ({ file: `${INBOX}/${name}`, content: raw.slice(0, 8000), fullContent: raw, isPrivate: false }));
 
   const files = read(PRIVATE_INBOX);
   const isPublicFile = (file: string) => !path.isAbsolute(file) && !file.split("/").includes("..") && !isPrivateInboxPath(file) && fs.existsSync(path.join(frameworkRoot, file));
@@ -2179,8 +2181,8 @@ async function scoutUnclaimed(
   // Without a commit there is no folder of their own for the agents, and in this one they could read the notes
   if (privateNotes.length > 0 && !hasCommits(fwRoot)) throw new Error(`There are notes in ${PRIVATE_INBOX}/, so this needs a Git repository with a commit: only then do the agents work in a folder without them.`);
   const publicItems = external.inboxItems.filter((item) => !item.isPrivate);
-  // They are committed as they are, so this is the last chance to notice. Names alone can be a coincidence here
-  const repeating = publicItems.find((item) => detectPrivateNoteLeaks(item.content, privateNotes, ["folder", "quote"]).length > 0);
+  // They are committed as they are, so validate the complete buffer (never a truncated slice) and commit that exact buffer
+  const repeating = publicItems.find((item) => detectPrivateNoteLeaks(item.fullContent ?? item.content, privateNotes, ["folder", "quote"]).length > 0);
   if (repeating) throw new Error(`${repeating.file} repeats a note in ${PRIVATE_INBOX}/, and a run would make it public. Describe the problem in your own words there.`);
 
   const evidenceLines = (root: string) => [
@@ -2200,9 +2202,9 @@ async function scoutUnclaimed(
     fwRoot,
     flow: "external-scout",
     from: opts.from,
-    briefs: publicItems.map(({ file }) => ({
-      fileName: path.posix.basename(file),
-      content: readInboxFile(path.join(fwRoot, file)),
+    briefs: publicItems.map((item) => ({
+      fileName: path.posix.basename(item.file),
+      content: item.fullContent ?? item.content,
     })),
     privateNotes,
     advocateDriverId,

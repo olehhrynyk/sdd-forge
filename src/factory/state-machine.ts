@@ -376,7 +376,9 @@ export function approveGate(
   const project = loadProject(rootDir, { initiativeId });
   const ctx = project.context;
   const now = new Date().toISOString();
-  const currentSha = computeStageArtifactSha(rootDir, project, gateId);
+  // Compute gate_6_promote candidate policy ONCE so the checked expectedArtifactSha and recorded change_sha bind to the exact same candidate state
+  const gate6Policy = gateId === "gate_6_promote" ? policyOfInitiative(rootDir, project) : null;
+  const currentSha = gate6Policy?.changeSha ? gate6Policy.changeSha.slice(0, 16) : computeStageArtifactSha(rootDir, project, gateId);
 
   if (options?.expectedArtifactSha && options.expectedArtifactSha.trim() !== currentSha) {
     throw new GateDecisionError(
@@ -389,8 +391,8 @@ export function approveGate(
   if (!ctx.gates[gateId]) {
     ctx.gates[gateId] = { mode: "human", status: "pending", escalated_by: null, approvers: [] };
   }
-  if (gateId === "gate_6_promote") {
-    const change = approvedChange(policyOfInitiative(rootDir, project));
+  if (gate6Policy) {
+    const change = approvedChange(gate6Policy);
     // What others signed was another change
     if (ctx.gates[gateId].change_sha && ctx.gates[gateId].change_sha !== change.change_sha) {
       ctx.gates[gateId].approvers = ctx.gates[gateId].approvers?.map(({ role }) => ({ role, status: "pending" }));

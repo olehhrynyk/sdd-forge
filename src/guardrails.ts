@@ -348,14 +348,22 @@ function evaluate(rootDir: string, opts: ProtectedChangeOptions): ProtectedChang
 /** What the Factory signs with when it approves something itself. */
 export const isAutonomousActor = (actor: string | null | undefined): boolean => /^(?:autonomous|factory|sdd-factory|orchestrator)(?:$|[\s:_-])/i.test((actor ?? "").trim());
 
+/** Whether `actor` is a non-empty human identifier (not missing, null/undefined, or an autonomous actor). */
+export function isValidHumanActor(actor: unknown): actor is string {
+  if (typeof actor !== "string") return false;
+  const trimmed = actor.trim();
+  if (!trimmed || /^(?:undefined|null)$/i.test(trimmed)) return false;
+  return !isAutonomousActor(trimmed);
+}
+
 /** Null when a person approved exactly the change that `policy` is about. */
 export function whyApprovalDoesNotCount(gate: SddGate | undefined, policy: Pick<ProtectedChangePolicy, "changeSha" | "headSha">): string | null {
   if (!gate || gate.status === "pending") return "nobody has approved it yet";
   if (gate.status === "skipped") return "its approval was skipped, and that is not possible for such a change";
   if (gate.status !== "approved") return `its approval is '${gate.status}'`;
   const approvers = gate.approvers ?? [];
-  if (approvers.length === 0 || approvers.some((a) => a.status !== "approved" || !a.actor?.trim())) return "its approval names no person";
-  if (approvers.some((a) => isAutonomousActor(a.actor))) return "it was approved by the Factory itself and not by a person";
+  if (approvers.length === 0 || approvers.some((a) => a.status !== "approved" || !a.actor?.trim() || /^(?:undefined|null)$/i.test(a.actor.trim()))) return "its approval names no person";
+  if (approvers.some((a) => !isValidHumanActor(a.actor))) return "it was approved by the Factory itself and not by a person";
   if (!gate.change_sha || !policy.changeSha) return "its approval does not say which change it is for";
   if (gate.change_sha !== policy.changeSha) return `the change is another one now than when it was approved (then ${gate.head_sha?.slice(0, 8) ?? "?"}, now ${policy.headSha?.slice(0, 8) ?? "?"})`;
   return null;

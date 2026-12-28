@@ -178,14 +178,57 @@ function readNote(raw: string): ReadNote {
     const header = /^\s*---[ \t]*\n([\s\S]*?)(?:^|\n)---[ \t]*(?:\n|$)/.exec(text);
     if (!header) return { names: namesOfHeader(text), sections: null, problem: "its header has no end" };
     names.push(...namesOfHeader(header[1]));
+    if (header[1].trim() && !asObject(header[1])) return { names, sections: null, problem: "its header could not be parsed" };
     text = text.slice(header[0].length);
   }
-  // A file that was added with `--file` brings its own header along
-  text = text.replace(/^---[ \t]*\n([\s\S]*?)\n---[ \t]*$/gm, (all, yaml: string) => {
-    if (!asObject(yaml)) return all;
-    names.push(...namesOfHeader(yaml));
-    return "";
-  });
+  // A file that was added with `--file` can bring its own header along; fail closed if it is malformed or unterminated
+  const YAML_KEY_LINE = /^[ \t]*["']?[\w-]+["']?[ \t]*:/;
+  const YAML_HEAD_LINE = /^[ \t]*(?:#.*|["']?[\w-]+["']?[ \t]*:)/;
+  const bodyLines = text.split("\n");
+  const strippedLines: string[] = [];
+  let embedFence = "";
+  for (let i = 0; i < bodyLines.length; i++) {
+    const line = bodyLines[i];
+    const mark = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (mark && (embedFence ? mark[1].startsWith(embedFence) && !mark[2].trim() : true)) {
+      embedFence = embedFence ? "" : mark[1];
+      strippedLines.push(line);
+      continue;
+    }
+    if (!embedFence && /^[ \t]*---[ \t]*$/.test(line)) {
+      const next = bodyLines[i + 1];
+      if (next !== undefined && YAML_HEAD_LINE.test(next)) {
+        let close = -1;
+        for (let j = i + 1; j < bodyLines.length; j++) {
+          if (/^[ \t]*---[ \t]*$/.test(bodyLines[j])) {
+            close = j;
+            break;
+          }
+        }
+        if (close === -1) {
+          const rest = bodyLines.slice(i + 1).join("\n");
+          if (YAML_KEY_LINE.test(next) || bodyLines.slice(i + 1).some((l) => YAML_KEY_LINE.test(l))) {
+            names.push(...namesOfHeader(rest));
+            return { names, sections: null, problem: "an embedded header has no end" };
+          }
+        } else {
+          const yaml = bodyLines.slice(i + 1, close).join("\n");
+          const parsed = asObject(yaml);
+          if (parsed) {
+            names.push(...namesOfHeader(yaml));
+            i = close;
+            continue;
+          }
+          if (bodyLines.slice(i + 1, close).some((l) => YAML_KEY_LINE.test(l))) {
+            names.push(...namesOfHeader(yaml));
+            return { names, sections: null, problem: "an embedded header could not be parsed" };
+          }
+        }
+      }
+    }
+    strippedLines.push(line);
+  }
+  text = strippedLines.join("\n");
   text = text.replace(/<!--[\s\S]*?(?:-->|$)/g, "");
   text = text.replace(DECLARATION_RE, (_all, key: string, value: string) => {
     names.push(...cleanNames(namesIn(value), REDACT_KEYS.has(key.toLowerCase())));
@@ -287,9 +330,10 @@ const LOG_KEYS = new Set([
   "totalTokens", "usage", "verification_profile", "veto", "veto_reason", "webSearchEnabled", "why_higher_levels_cannot_work", "winnersCount", "zero_additions",
 ]);
 
-/** All texts of a value, also the names of fields that an agent made up. */
+/** All texts and scalar numbers of a value, also the names of fields that an agent made up. */
 export function textsOf(value: unknown): string[] {
   if (typeof value === "string") return [value];
+  if (typeof value === "number" || typeof value === "bigint") return [String(value)];
   if (!value || typeof value !== "object") return [];
   return Object.entries(value).flatMap(([key, inner]) => [...(Array.isArray(value) || LOG_KEYS.has(key) ? [] : [key]), ...textsOf(inner)]);
 }
@@ -300,22 +344,24 @@ export function detectPrivateNoteLeaksIn(value: unknown, notes: readonly Private
   return [...new Set([...texts.flatMap((text) => detectPrivateNoteLeaks(text, notes)), ...detectPrivateNoteLeaks(texts.join("\n"), notes, ["quote"])])];
 }
 
-const blank = (value: unknown): unknown => {
+const blank = (value: unknown, notes: readonly PrivateNote[]): unknown => {
   if (typeof value === "string") return REMOVED;
-  if (Array.isArray(value)) return value.map(blank);
+  if (typeof value === "number" || typeof value === "bigint") return detectPrivateNoteLeaks(String(value), notes, ALL_LEAKS).length > 0 ? REMOVED : value;
+  if (Array.isArray(value)) return value.map((item) => blank(item, notes));
   if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value).filter(([key]) => LOG_KEYS.has(key)).map(([key, inner]) => [key, blank(inner)]));
+  return Object.fromEntries(Object.entries(value).filter(([key]) => LOG_KEYS.has(key)).map(([key, inner]) => [key, blank(inner, notes)]));
 };
 
 /** The same value without anything of the notes. */
 export function scrubPrivateNoteLeaks<T>(value: T, notes: readonly PrivateNote[]): T {
   const scrub = (inner: unknown): unknown => {
     if (typeof inner === "string") return scrubText(inner, notes, ALL_LEAKS, REMOVED);
+    if (typeof inner === "number" || typeof inner === "bigint") return detectPrivateNoteLeaks(String(inner), notes, ALL_LEAKS).length > 0 ? REMOVED : inner;
     if (!inner || typeof inner !== "object") return inner;
     const clean = Array.isArray(inner)
       ? inner.map(scrub)
       : Object.fromEntries(Object.entries(inner).map(([key, field]) => [LOG_KEYS.has(key) ? key : scrubText(key, notes, ALL_LEAKS, REMOVED), scrub(field)]));
-    return detectPrivateNoteLeaks(textsOf(clean).join("\n"), notes, ["quote"]).length > 0 ? blank(clean) : clean;
+    return detectPrivateNoteLeaks(textsOf(clean).join("\n"), notes, ["quote"]).length > 0 ? blank(clean, notes) : clean;
   };
   return notes.length === 0 ? value : (scrub(value) as T);
 }

@@ -9,7 +9,7 @@ import { BLOCKER_CALIBRATION, INPUTS_THAT_COUNT, RECORD_IS_KEPT_BY_FACTORY, SETT
 import { persistContext } from "../../factory/state-machine.ts";
 import type { WorkerDriver, WorkerResult } from "../../factory/types.ts";
 import { FIX_LOCAL_FILES, startFix } from "../../fix.ts";
-import { evaluateProtectedChangePolicy } from "../../guardrails.ts";
+import { evaluateProtectedChangePolicy, isValidHumanActor } from "../../guardrails.ts";
 import { loadProject, resolveContextRelPath } from "../../loader.ts";
 import { checkCrossVendorReview, resolveRoleDriver, resolveRoleModel, type RoleFlag } from "../../models.ts";
 import { runCommand } from "../../run-command.ts";
@@ -257,7 +257,8 @@ export async function runManagedDirectFixGroup(opts: DirectFixEngineOptions): Pr
     branch.keepOwnCommits();
   };
   saveProgress();
-  const approved = Boolean(store.hasCurrentApproval(groupOversizeApproval(run, groupHash, startingSha)));
+  const currentApproval = store.hasCurrentApproval(groupOversizeApproval(run, groupHash, startingSha));
+  const approved = Boolean(currentApproval && isValidHumanActor(currentApproval.actor));
   const budget = { baseSha, maxFiles: group.max_files ?? 8, maxLines: group.max_lines ?? 300 };
   const records = [project.contextPath, `.sdd/initiatives/${initiativeId}/spec.md`, `.sdd/audit/${initiativeId}.tsv`];
   // Factory compares the whole tree, including its own stage timestamps and

@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { evaluateProtectedChangePolicy, isAutonomousActor, type ProtectedChangePolicy, whyApprovalDoesNotCount } from "../guardrails.ts";
+import { evaluateProtectedChangePolicy, isValidHumanActor, type ProtectedChangePolicy, readFileAt, whyApprovalDoesNotCount } from "../guardrails.ts";
 import { readYamlFile } from "../loader.ts";
 import { runCommand } from "../run-command.ts";
+import { isFrameworkSelfRun } from "../self-run.ts";
 import type { LoadedProject, PullRequestRecord, SddContext } from "../types.ts";
 import { listHeldUserFiles } from "./user-changes.ts";
 import { folderOfBranch, initiativeBranch, projectOnBranch } from "./worktree.ts";
@@ -39,9 +40,9 @@ export function policyOfFolder(rootDir: string, project: Pick<LoadedProject, "co
   });
 }
 
-/** Looks at a branch as it would be merged. */
-const policyOfBranch = (rootDir: string, branch: string, baseBranch: string): ProtectedChangePolicy =>
-  evaluateProtectedChangePolicy(rootDir, { baseRef: baseBranch, candidate: `refs/heads/${branch}`, callerRootDir: rootDir });
+/** Looks at a branch (or pinned commit SHA) as it would be merged. */
+const policyOfBranch = (rootDir: string, branch: string, baseBranch: string, candidateRef?: string): ProtectedChangePolicy =>
+  evaluateProtectedChangePolicy(rootDir, { baseRef: baseBranch, candidate: candidateRef ?? `refs/heads/${branch}`, callerRootDir: rootDir });
 
 /**
  * The change that somebody approves at Gate 6. A person approves in their own checkout, while the change is on a branch of its
@@ -66,32 +67,70 @@ export function approvedChangeOfPr(rootDir: string, pr: PullRequestRecord): { he
   return headSha && changeSha ? { head_sha: headSha, change_sha: changeSha } : {};
 }
 
-/** The state of the initiative of a pull request, here and in the folder where it is being worked on. */
-function contextsOf(rootDir: string, pr: PullRequestRecord): SddContext[] {
+/** The state of the initiative of a pull request, here, in its worktree, and committed on the candidate ref. */
+function contextsOf(rootDir: string, pr: PullRequestRecord, candidateRef?: string): SddContext[] {
   const folders = [rootDir, projectOnBranch(rootDir, pr.branch)].filter((dir) => dir !== undefined);
-  const found = folders.flatMap((dir) => [`.sdd/initiatives/${pr.initiative_id}/context.yaml`, ".sdd/context.yaml"].map((file) => path.join(dir, file)));
-  return found
+  const relPaths = [`.sdd/initiatives/${pr.initiative_id}/context.yaml`, ".sdd/context.yaml"];
+  const found = folders.flatMap((dir) => relPaths.map((file) => path.join(dir, file)));
+  const fromDisk = found
     .filter((file) => fs.existsSync(file))
     .map((file) => readYamlFile<SddContext>(file))
     .filter((context) => context?.initiative?.id === pr.initiative_id);
+  const fromCommit: SddContext[] = [];
+  if (candidateRef) {
+    for (const rel of relPaths) {
+      const raw = readFileAt(rootDir, candidateRef, rel);
+      if (!raw) continue;
+      const parsed = Bun.YAML.parse(raw) as SddContext | null;
+      if (parsed?.initiative?.id === pr.initiative_id) fromCommit.push(parsed);
+    }
+  }
+  return [...fromDisk, ...fromCommit];
 }
 
 /**
- * Why this pull request must not be merged, or null. For a change to protected files, a person has to have approved Gate 6 for
- * exactly what is on the branch now.
+ * Why this pull request must not be merged, or null.
+ * - On the framework repository itself, requires a passing `final_verification` check matching the exact candidate change.
+ * - For any change to protected files (or weakening guardrails), requires a fresh human Gate 6 approval matching the exact candidate.
  */
-export function whyNotMerge(rootDir: string, pr: PullRequestRecord): string | null {
+export function whyNotMerge(
+  rootDir: string,
+  pr: PullRequestRecord,
+  opts: { candidateRef?: string; frameworkRoot?: string } = {},
+): string | null {
   const isGit = runCommand(["git", "rev-parse", "--is-inside-work-tree"], { cwd: rootDir }).exitCode === 0;
-  const policy = isGit ? policyOfBranch(rootDir, pr.branch, pr.base_branch) : evaluateProtectedChangePolicy(rootDir);
-  if (!policy.protected) return null;
-  let gates: SddContext["gates"][string][];
+  const candidateRef = opts.candidateRef ?? (isGit ? `refs/heads/${pr.branch}` : undefined);
+  const policy = isGit ? policyOfBranch(rootDir, pr.branch, pr.base_branch, candidateRef) : evaluateProtectedChangePolicy(rootDir);
+  const selfRun = isFrameworkSelfRun(rootDir, opts.frameworkRoot);
+
+  if (!policy.protected && !selfRun) return null;
+
+  let contexts: SddContext[];
   try {
-    gates = contextsOf(rootDir, pr).flatMap((context) => (context.gates?.gate_6_promote ? [context.gates.gate_6_promote] : []));
+    contexts = contextsOf(rootDir, pr, candidateRef);
   } catch (err) {
-    return `${pr.id} was not merged: the state of '${pr.initiative_id}' cannot be read, so nobody knows whether a person approved it (${err instanceof Error ? err.message : String(err)}).`;
+    return `${pr.id} was not merged: the state of '${pr.initiative_id}' cannot be read, so required merge checks could not be verified (${err instanceof Error ? err.message : String(err)}).`;
   }
+
+  if (selfRun) {
+    const verified = Boolean(
+      policy.changeSha &&
+        contexts.some(
+          (context) =>
+            context.checks?.final_verification?.status === "pass" &&
+            context.checks.final_verification.artifact_sha === policy.changeSha,
+        ),
+    );
+    if (!verified) {
+      return `${pr.id} was not merged: a passing final full check (checks.final_verification) matching exactly what is on '${pr.branch}' now is required before merging into SDD Forge.`;
+    }
+  }
+
+  if (!policy.protected) return null;
+
+  const gates = contexts.flatMap((context) => (context.gates?.gate_6_promote ? [context.gates.gate_6_promote] : []));
   const onRequest = (pr.approvals ?? [])
-    .filter((a) => a.gate_id === "gate_6_promote" && !isAutonomousActor(a.actor))
+    .filter((a) => a.gate_id === "gate_6_promote" && isValidHumanActor(a.actor))
     .map((a) => ({ mode: "human" as const, status: "approved", head_sha: a.head_sha, change_sha: a.change_sha, approvers: [{ role: "approver", actor: a.actor, status: "approved" }] }));
   const isRejected = gates.some((gate) => gate.status === "rejected");
   const problems = [...gates, ...onRequest].map((gate) => whyApprovalDoesNotCount(gate, policy));

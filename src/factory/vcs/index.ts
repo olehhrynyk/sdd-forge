@@ -217,6 +217,7 @@ export function buildProviderMergeCommand(
   provider: "github" | "gitlab",
   branch: string,
   config?: VcsConfig,
+  matchHeadSha?: string,
 ): string[] {
   const useProviderQueue = config?.merge_queue?.mode === "provider-native";
   if (provider === "github") {
@@ -226,18 +227,20 @@ export function buildProviderMergeCommand(
         : config?.merge_strategy === "ff-only"
           ? "--rebase"
           : "--merge";
+    const matchFlags = matchHeadSha ? ["--match-head-commit", matchHeadSha] : [];
     return useProviderQueue
-      ? ["gh", "pr", "merge", branch, stratFlag, "--auto"]
-      : ["gh", "pr", "merge", branch, stratFlag];
+      ? ["gh", "pr", "merge", branch, stratFlag, "--auto", ...matchFlags]
+      : ["gh", "pr", "merge", branch, stratFlag, ...matchFlags];
   }
   // glab waits for the pipeline unless told otherwise
   const strategy = config?.merge_strategy === "squash" ? ["--squash"] : config?.merge_strategy === "ff-only" ? ["--rebase"] : [];
-  return ["glab", "mr", "merge", branch, ...strategy, `--auto-merge=${useProviderQueue}`, "--yes"];
+  const shaFlags = matchHeadSha ? ["--sha", matchHeadSha] : [];
+  return ["glab", "mr", "merge", branch, ...strategy, ...shaFlags, `--auto-merge=${useProviderQueue}`, "--yes"];
 }
 
 /** Throws when a person has to approve this change and has not. Every adapter asks before it merges, whoever calls it. */
-function assertMayMerge(rootDir: string, pr: PullRequestRecord): void {
-  const problem = whyNotMerge(rootDir, pr);
+function assertMayMerge(rootDir: string, pr: PullRequestRecord, opts?: { candidateRef?: string; frameworkRoot?: string }): void {
+  const problem = whyNotMerge(rootDir, pr, opts);
   if (problem) throw new RunError("merge-refused", problem);
 }
 
@@ -587,10 +590,17 @@ export class LocalGitVcsAdapter implements VcsAdapter {
     }
     assertMayMerge(opts.rootDir, pr);
 
+    let expectedHeadSha: string | null = null;
     if (isGit) {
+      const preHead = runGit(["rev-parse", "--verify", `refs/heads/${pr.branch}^{commit}`], opts.rootDir);
+      expectedHeadSha = preHead.ok && preHead.stdout ? preHead.stdout : null;
       // Ensure any final PR ledger metadata on the change branch is committed before merging. Only there: a person who merges from
       // their own checkout has copies of it on the base branch, and committing those would conflict with the branch
-      if (currentBranch(opts.rootDir) === pr.branch && this.commitStage({ rootDir: opts.rootDir, pr, stage: "finalize", message: `finalize ${pr.id} before merge` })) assertMayMerge(opts.rootDir, pr);
+      if (currentBranch(opts.rootDir) === pr.branch && this.commitStage({ rootDir: opts.rootDir, pr, stage: "finalize", message: `finalize ${pr.id} before merge` })) {
+        const postHead = runGit(["rev-parse", "--verify", `refs/heads/${pr.branch}^{commit}`], opts.rootDir);
+        expectedHeadSha = postHead.ok && postHead.stdout ? postHead.stdout : expectedHeadSha;
+        assertMayMerge(opts.rootDir, pr, { candidateRef: expectedHeadSha ?? undefined });
+      }
       unstageHeldFiles(opts.rootDir);
     }
 
@@ -617,12 +627,26 @@ export class LocalGitVcsAdapter implements VcsAdapter {
 
           // Git names the top of that checkout; the project can be a folder below it
           const project = projectOnBranch(opts.rootDir, pr.base_branch) ?? mergeCwd;
+          // Resolve and pin the candidate commit INSIDE the merge lock, then verify no concurrent move occurred and revalidate merge policy
+          const commitRes = runGit(["rev-parse", "--verify", `refs/heads/${pr.branch}^{commit}`], mergeCwd);
+          if (!commitRes.ok || !commitRes.stdout) {
+            throw new Error(`Failed to resolve candidate commit for '${pr.branch}': ${commitRes.stderr}`);
+          }
+          const targetCommit = commitRes.stdout;
+          if (expectedHeadSha && targetCommit !== expectedHeadSha) {
+            throw new RunError(
+              "merge-refused",
+              `PR ${pr.id} branch '${pr.branch}' moved concurrently before acquiring the merge lock (verified ${expectedHeadSha.slice(0, 8)}, now ${targetCommit.slice(0, 8)}).`,
+            );
+          }
+          assertMayMerge(opts.rootDir, pr, { candidateRef: targetCommit });
+
           if (mergeCwd !== opts.rootDir) stageAgain = setStagedFilesAside(mergeCwd);
-          putBack = removeRecordCopies(project, pr.branch);
+          putBack = removeRecordCopies(project, targetCommit);
 
           const strategy = this.config.merge_strategy ?? "merge";
           if (strategy === "squash") {
-            const sq = runGit(["merge", "--squash", pr.branch], mergeCwd);
+            const sq = runGit(["merge", "--squash", targetCommit], mergeCwd);
             if (!sq.ok) {
               runGit(["merge", "--abort"], mergeCwd);
               throw new Error(`Squash merge conflict for ${pr.id} (${pr.branch} -> ${pr.base_branch}): ${sq.stderr}`);
@@ -636,7 +660,7 @@ export class LocalGitVcsAdapter implements VcsAdapter {
               if (!cm.ok) throw new Error(`Squash commit failed for ${pr.id}: ${cm.stderr}`);
             }
           } else if (strategy === "ff-only") {
-            const ff = runGit(["merge", "--ff-only", pr.branch], mergeCwd);
+            const ff = runGit(["merge", "--ff-only", targetCommit], mergeCwd);
             if (!ff.ok) throw new Error(`Fast-forward merge failed for ${pr.id}: ${ff.stderr}`);
           } else {
             const mg = runGit(
@@ -646,7 +670,7 @@ export class LocalGitVcsAdapter implements VcsAdapter {
                 "--no-ff",
                 "-m",
                 `Merge ${pr.id}: ${pr.title} (${pr.branch} -> ${pr.base_branch})`,
-                pr.branch,
+                targetCommit,
               ],
               mergeCwd,
             );
@@ -912,13 +936,16 @@ abstract class ServerVcsAdapter extends LocalGitVcsAdapter {
       pr.merged_at = new Date().toISOString();
       persistPullRequest(rootDir, pr, this.config);
       super.commitStage({ rootDir, pr, stage: "finalize", message: `finalize ${pr.id}` });
+      // Pin the exact head commit verified locally and pass it to the provider merge command so concurrent pushes cannot slip in
+      const headRes = runGit(["rev-parse", "--verify", `refs/heads/${pr.branch}^{commit}`], rootDir);
+      const verifiedHeadSha = headRes.ok && headRes.stdout ? headRes.stdout : undefined;
       // Again, because that was a commit too
-      const problem = whyNotMerge(rootDir, pr) ?? this.publish(rootDir, pr);
+      const problem = whyNotMerge(rootDir, pr, { candidateRef: verifiedHeadSha }) ?? this.publish(rootDir, pr);
       if (problem) {
         putBack();
         throw new RunError("merge-refused", problem);
       }
-      const command = buildProviderMergeCommand(this.id as "github" | "gitlab", pr.branch, this.config);
+      const command = buildProviderMergeCommand(this.id as "github" | "gitlab", pr.branch, this.config, verifiedHeadSha);
       let merge = runCmd(command, rootDir);
       // Right after a push the server is still working out whether the branch can be merged
       for (let i = 0; i < 5 && !merge.ok && /try (the merge )?again|was modified|not mergeable: unknown|being checked/i.test(merge.stderr); i++) {

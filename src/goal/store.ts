@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { locateRepoStateDir } from "../factory/concurrency.ts";
 import { isProblemCode, RunError, type ProblemCode } from "../factory/problems.ts";
+import { isValidHumanActor } from "../guardrails.ts";
 import { getProcessStartTime, isProcessAliveWithIdentity, isProcessGroupAlive } from "../process-identity.ts";
 import { canonicalJson, isApprovalTtl, MAX_APPROVAL_TTL_HOURS, sha256Text } from "./spec.ts";
 import { GOAL_FRICTION_EVENT_KINDS, GOAL_FRICTION_METADATA, PREVENTABLE_AT, ROOT_CAUSE_CATEGORIES } from "./types.ts";
@@ -2041,6 +2042,9 @@ export class GoalStore {
     ttlHours?: number;
   }): GoalApprovalRecord {
     const { ttlHours, ...given } = input;
+    if (!isValidHumanActor(given.actor)) {
+      throw new RunError("settings", "An approval must name a human actor (not blank, null/undefined, or an autonomous actor).");
+    }
     if (ttlHours !== undefined && !isApprovalTtl(ttlHours)) throw new RunError("settings", `An approval counts for a whole number of hours from 1 to ${MAX_APPROVAL_TTL_HOURS}, not ${JSON.stringify(ttlHours)}.`);
     const now = this.now();
     const record = {
@@ -2089,7 +2093,7 @@ export class GoalStore {
    */
   hasCurrentApproval(query: ApprovalQuery): GoalApprovalRecord | null {
     const approval = this.newestApproval(query);
-    return approval && !hasExpired(approval, this.now(), query.maxTtlHours) ? approval : null;
+    return approval && isValidHumanActor(approval.actor) && !hasExpired(approval, this.now(), query.maxTtlHours) ? approval : null;
   }
 
   /** The approval that `hasCurrentApproval` would give if it had not ended. Null: it still counts, or there never was one. */

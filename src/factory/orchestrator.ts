@@ -980,7 +980,13 @@ async function runFactoryIn(options: RunFactoryOptions): Promise<FactoryRunResul
         const { requirements, settings } = initWt.uncommitted ?? { requirements: [], settings: [] };
         if (requirements.length > 0) options.onEvent?.(`[VCS] Using your uncommitted ${requirements.join(", ")}. It becomes part of this change.`);
         if (settings.length > 0) options.onEvent?.(`[VCS] Your uncommitted ${settings.join(", ")} applies to this run. Committing it is up to you.`);
-        if (initWt.isNew) setupProblem = await prepareWorktree(callerRoot, initWt.workDir, options.onEvent, { contained: options.contained });
+        if (initWt.isNew) {
+          setupProblem = await prepareWorktree(callerRoot, initWt.workDir, options.onEvent, {
+            contained: options.contained,
+            baseRef: initWt.baseBranch,
+            selfRunRoot: isFrameworkSelfRun(callerRoot, options.frameworkRoot) ? path.resolve(options.frameworkRoot ?? FRAMEWORK_ROOT) : undefined,
+          });
+        }
       }
     }
 
@@ -2449,7 +2455,11 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         return { res: recoveredPending.res, wt, commitSha: alreadyMerged };
       }
       if (!canReusePending) {
-        const setup = await prepareWorktree(rootDir, wt.workDir, undefined, { contained });
+        const setup = await prepareWorktree(rootDir, wt.workDir, undefined, {
+          contained,
+          baseRef: baseOf(rootDir, loadProject(rootDir, loadOpts), activePr?.base_branch ?? options.baseBranch),
+          selfRunRoot,
+        });
         if (setup) options.onEvent?.(`[ISOLATION] ${setup}`);
       }
       const outputPaths = approvedPaths ?? edit.outputPaths;
@@ -4439,7 +4449,10 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         // All workers start from the same checkout. A filesystem baseline lets the existing guard
         // scan committed content for secrets, protected files and test deletions even after HEAD moves.
         const waveBefore = enforceDiffScope && !managed ? captureWorkspaceMutationSnapshot(worktrees[0].workDir) : undefined;
-        const prepared = await Promise.allSettled(worktrees.map((w) => w.isolated ? prepareWorktree(rootDir, w.workDir, undefined, { contained }) : null));
+        const waveBaseRef = baseOf(rootDir, loadProject(rootDir, loadOpts), activePr?.base_branch ?? options.baseBranch);
+        const prepared = await Promise.allSettled(
+          worktrees.map((w) => (w.isolated ? prepareWorktree(rootDir, w.workDir, undefined, { contained, baseRef: waveBaseRef, selfRunRoot }) : null)),
+        );
         for (const setup of prepared) {
           if (setup.status === "rejected") throw setup.reason;
           if (setup.value) options.onEvent?.(`[ISOLATION] ${setup.value}`);

@@ -45,6 +45,8 @@ improvements/inbox/private/
 /.sdd/audit/runs/
 /.sdd/audit/live/
 /.sdd/audit/approval-packages/
+/.sdd/audit/approval-package-*.md
+/.sdd/audit/resolved-issues.jsonl
 
 # Temporary SQLite journal/WAL files
 *.sqlite-journal

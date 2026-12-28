@@ -15,6 +15,7 @@
  */
 import path from "node:path";
 import { AGENT_ROLE_ENV } from "../../src/factory/decision-guard.ts";
+import { isValidHumanActor } from "../../src/guardrails.ts";
 import {
   LocalGitVcsAdapter,
   listPullRequests,
@@ -164,6 +165,12 @@ function handleToolCall(name: string, args: Record<string, unknown>): { isError?
     }
 
     if (name === "vcs_record_pr_approval") {
+      if (typeof args.gate_id !== "string" || !args.gate_id.trim()) {
+        return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: "Refused PR approval: gate_id must be a non-empty string." }) }] };
+      }
+      if (!isValidHumanActor(args.actor)) {
+        return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: "Refused PR approval: actor must be a non-empty human identifier (not missing, null, undefined, or autonomous)." }) }] };
+      }
       const pr = readPullRequest(rootDir, String(args.pr_id), prsDir);
       if (!pr) {
         return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: `PR '${args.pr_id}' not found` }) }] };
@@ -171,8 +178,8 @@ function handleToolCall(name: string, args: Record<string, unknown>): { isError?
       const updated = adapter.recordApproval({
         rootDir,
         pr,
-        gateId: String(args.gate_id),
-        actor: String(args.actor),
+        gateId: args.gate_id.trim(),
+        actor: args.actor.trim(),
         notes: typeof args.notes === "string" ? args.notes : undefined,
         actionId: typeof args.action_id === "string" ? args.action_id : undefined,
       });
@@ -180,6 +187,9 @@ function handleToolCall(name: string, args: Record<string, unknown>): { isError?
     }
 
     if (name === "vcs_merge_pr") {
+      if (!isValidHumanActor(args.actor)) {
+        return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: "Refused PR merge: actor must be a non-empty human identifier (not missing, null, undefined, or autonomous)." }) }] };
+      }
       const pr = readPullRequest(rootDir, String(args.pr_id), prsDir);
       if (!pr) {
         return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: `PR '${args.pr_id}' not found` }) }] };
@@ -187,7 +197,7 @@ function handleToolCall(name: string, args: Record<string, unknown>): { isError?
       const merged = adapter.mergePr({
         rootDir,
         pr,
-        actor: String(args.actor),
+        actor: args.actor.trim(),
         notes: typeof args.notes === "string" ? args.notes : undefined,
         actionId: typeof args.action_id === "string" ? args.action_id : undefined,
       });

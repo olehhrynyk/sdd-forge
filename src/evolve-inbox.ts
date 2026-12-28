@@ -185,12 +185,71 @@ export function listInboxItems(
   ];
 }
 
-/** Whether a file is a private note of this checkout or of another one, whatever way leads to it. */
-function isPrivateSource(frameworkRoot: string, file: string): boolean {
-  const real = fs.realpathSync.native(file);
-  const folder = path.join(frameworkRoot, PRIVATE_INBOX);
-  const inFolder = fs.existsSync(folder) && real.startsWith(fs.realpathSync.native(folder) + path.sep);
-  return inFolder || isPrivateInboxPath(real) || isPrivateInboxPath(path.resolve(file));
+/** System-level macOS root aliases that appear in os.tmpdir() paths and are not user symlinks. */
+const SYSTEM_ROOT_ALIASES = new Set(["/var", "/tmp", "/etc"]);
+
+/** Reads a `--file` source without following symlinks and refuses private sources when adding a public item. */
+function readValidatedInboxSource(frameworkRoot: string, rawPath: string, allowPrivate: boolean): string {
+  const abs = path.resolve(frameworkRoot, rawPath);
+  const st = fs.lstatSync(abs, { throwIfNoEntry: false });
+  if (!st) throw new Error(`Inbox source file not found: ${abs}`);
+
+  const isTargetPrivate = (candidate: string): boolean => {
+    const privDir = path.join(frameworkRoot, PRIVATE_INBOX);
+    const inPriv = fs.existsSync(privDir) && candidate.startsWith(fs.realpathSync.native(privDir) + path.sep);
+    return inPriv || isPrivateInboxPath(candidate) || isPrivateInboxPath(abs);
+  };
+
+  if (st.isSymbolicLink()) {
+    let realTarget: string | null = null;
+    try {
+      realTarget = fs.realpathSync.native(abs);
+    } catch {
+      realTarget = null;
+    }
+    if (!allowPrivate && realTarget && isTargetPrivate(realTarget)) {
+      throw new Error(`Refused symlink inbox source: that file is in ${PRIVATE_INBOX}/, and this would make it public. Describe the problem in your own words, or add --private.`);
+    }
+    throw new Error(`Refused symlink inbox source file: ${abs}`);
+  }
+
+  // Reject any symlink directory component along the path (ignoring macOS /var, /tmp, /etc system aliases)
+  const parsed = path.parse(abs);
+  const segments = abs.slice(parsed.root.length).split(path.sep).filter(Boolean);
+  let cur = parsed.root;
+  for (let i = 0; i < segments.length; i++) {
+    cur = path.join(cur, segments[i]);
+    if (i < segments.length - 1 && process.platform === "darwin" && SYSTEM_ROOT_ALIASES.has(cur)) continue;
+    const segStat = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (segStat?.isSymbolicLink()) {
+      let realTarget: string | null = null;
+      try {
+        realTarget = fs.realpathSync.native(abs);
+      } catch {
+        realTarget = null;
+      }
+      if (!allowPrivate && realTarget && isTargetPrivate(realTarget)) {
+        throw new Error(`Refused symlink inbox source: that file is in ${PRIVATE_INBOX}/, and this would make it public. Describe the problem in your own words, or add --private.`);
+      }
+      throw new Error(`Refused symlink path component in inbox source: ${cur}`);
+    }
+  }
+
+  const realParent = fs.realpathSync.native(path.dirname(abs));
+  const canonicalTarget = path.join(realParent, path.basename(abs));
+  if (!allowPrivate && isTargetPrivate(canonicalTarget)) {
+    throw new Error(`Refused: that file is in ${PRIVATE_INBOX}/, and this would make it public. Describe the problem in your own words, or add --private.`);
+  }
+
+  // Open the validated canonical path with O_NOFOLLOW so a concurrent swap to a symlink cannot slip through
+  const fd = fs.openSync(canonicalTarget, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile()) throw new Error(`Inbox source is not a regular file: ${abs}`);
+    return fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**
@@ -215,14 +274,7 @@ export function addInboxItem(frameworkRoot: string, opts: AddInboxItemOptions): 
   if (opts.text !== undefined) {
     body = opts.text;
   } else if (opts.filePath !== undefined) {
-    const fullSrc = path.resolve(frameworkRoot, opts.filePath);
-    if (!fs.existsSync(fullSrc)) {
-      throw new Error(`Inbox source file not found: ${fullSrc}`);
-    }
-    if (!opts.private && isPrivateSource(frameworkRoot, fullSrc)) {
-      throw new Error(`Refused: that file is in ${PRIVATE_INBOX}/, and this would make it public. Describe the problem in your own words, or add --private.`);
-    }
-    body = fs.readFileSync(fullSrc, "utf8");
+    body = readValidatedInboxSource(frameworkRoot, opts.filePath, Boolean(opts.private));
   } else if (opts.stdinText !== undefined) {
     body = opts.stdinText;
   }

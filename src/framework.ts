@@ -74,7 +74,7 @@ let scriptCommands: Map<string, string> | undefined;
 function cliScripts(): Map<string, string> {
   scriptCommands ??= new Map(
     Object.entries(readPackageJson().scripts ?? {}).flatMap(([name, command]) => {
-      const m = /^bun src\/cli\.ts (.+)$/.exec(command);
+      const m = /^bun (?:--no-env-file )?src\/cli\.ts (.+)$/.exec(command);
       return m ? [[name, m[1]] as const] : [];
     }),
   );

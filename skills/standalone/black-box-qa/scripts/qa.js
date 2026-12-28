@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 565434f55b559a22f93f9a05084c89dbc58d067dacdd681a9934a4643d815533
+// source-sha256: c482e7e9adf2c3ebe64ae3dc96363966af284a0eb2e043ccb0bf51945d3391d8
 // body-sha256: 73c0b6b755844dcc39bb6a572a0c2e963a6e17cde26f7fa1602c2cfaaa4a3187
 // bun-version: 1.3.14
 // @bun
