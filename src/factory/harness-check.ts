@@ -4,7 +4,7 @@ import { listMcpToolsSync, type McpServerSpec } from "../mcp-client.ts";
 import { configuredRoleDrivers } from "../models.ts";
 import { runCommand } from "../run-command.ts";
 import { assertContainedDriver, type ContainedExecutionContext, type ContainedPolicy, type ContainmentRequest, resolveContainedPolicy } from "../sandbox/contained.ts";
-import { DEFAULT_WORKER_IMAGE, defaultSyncProbe, missingImageText, type NetworkEnforcement, probeSandboxCapabilities, type SandboxCapabilitiesReport, SANDBOX_REQUIRED_BUDGET_MS, type SyncProbeRunner } from "../sandbox/runner.ts";
+import { containerUserArgs, DEFAULT_WORKER_IMAGE, defaultSyncProbe, isImageId, missingImageText, type NetworkEnforcement, probeSandboxCapabilities, type SandboxCapabilitiesReport, SANDBOX_REQUIRED_BUDGET_MS, type SyncProbeRunner } from "../sandbox/runner.ts";
 import { DIGEST_RE } from "../sandbox/settings.ts";
 import type { FactoryDriverId, FactoryMcpPolicyConfig, LoadedProject } from "../types.ts";
 
@@ -529,7 +529,7 @@ export function runFactoryDoctor(
   const drivers: DriverPreflightCheck[] = [];
   for (const d of driverSet) {
     if (isContained) {
-      drivers.push(checkContainedDriver(d, cap!, sandboxProbe));
+      drivers.push(checkContainedDriver(d, policy!, cap!, sandboxProbe));
       continue;
     }
     drivers.push(
@@ -591,8 +591,8 @@ export function runFactoryDoctor(
   };
 }
 
-/** Whether the image has the program of a driver. What this computer has does not matter then. */
-function checkContainedDriver(driver: FactoryDriverId, cap: SandboxCapabilitiesReport, probe: SyncProbeRunner | undefined): DriverPreflightCheck {
+/** Whether the image has the program of a driver. Enforces mandatory digest, runtime, and hardened flags before any container launch. */
+function checkContainedDriver(driver: FactoryDriverId, policy: ContainedPolicy, cap: SandboxCapabilitiesReport, probe: SyncProbeRunner | undefined): DriverPreflightCheck {
   const said = (status: PreflightStatus, binary: string, message: string, remediation?: string): DriverPreflightCheck => ({ driver, status, binary, missingFlags: [], cached: false, message, remediation });
   try {
     assertContainedDriver(driver);
@@ -601,8 +601,33 @@ function checkContainedDriver(driver: FactoryDriverId, cap: SandboxCapabilitiesR
   }
   if (driver === "mock" || driver === "in-session") return said("PASS", driver, `${driver} driver requires no external CLI binary.`);
   const { defaultBin } = DRIVER_CAPABILITY_SPEC[driver];
-  if (!cap.imageId || cap.engine === "none") return said("FAIL", defaultBin, `Whether the image has '${defaultBin}' cannot be told: there is no engine or no image.`);
-  const command = [cap.engine, "run", "--rm", "--pull=never", "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only", "--tmpfs", "/tmp", "-e", "HOME=/tmp", "--user", "10001:10001", cap.imageId, defaultBin, "--version"];
+  if (!cap.available || cap.engine === "none" || !cap.imageId || !isImageId(cap.imageId)) {
+    return said("FAIL", defaultBin, `Whether the image has '${defaultBin}' cannot be told: there is no engine or no image.`);
+  }
+  if (policy.requireImageDigest && !DIGEST_RE.test(policy.image)) {
+    return said("FAIL", defaultBin, `Refusing to launch probe container: require_image_digest is set and '${policy.image}' is not digest-pinned.`, "Pin the image with '@sha256:<64-hex>'.");
+  }
+  if (policy.runtime === "runsc" && !cap.runscAvailable) {
+    return said("FAIL", defaultBin, `Refusing to launch probe container: configured runtime 'runsc' is unavailable (${cap.runscNote}).`, "Install gVisor (runsc) on Linux or configure runtime 'runc'.");
+  }
+  let userArgs: string[];
+  try {
+    userArgs = containerUserArgs({ engine: cap.engine, platform: cap.platform, rootless: cap.rootless === true });
+  } catch (err) {
+    return said("FAIL", defaultBin, err instanceof Error ? err.message : String(err));
+  }
+  const command = [
+    cap.engine, "run", "--rm", "--init", "--pull=never", "--network=none", "--ipc=private",
+    "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only",
+    "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+    "--pids-limit", String(Math.max(32, Math.min(2048, policy.pidsLimit ?? 512))),
+    "--memory", policy.memory ?? "4g",
+    "--cpus", policy.cpus ?? "2",
+    ...userArgs,
+    ...(policy.runtime === "runsc" ? ["--runtime=runsc"] : []),
+    "-e", "HOME=/tmp",
+    cap.imageId, defaultBin, "--version",
+  ];
   const seen = (probe ?? defaultSyncProbe)(command, SANDBOX_REQUIRED_BUDGET_MS);
   return seen.ok
     ? { ...said("PASS", defaultBin, `The image has '${defaultBin}'.`), version: extractVersionString(seen.stdout) }

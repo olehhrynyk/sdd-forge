@@ -28,7 +28,7 @@ export interface CommandOptions {
  * a program here.
  */
 export function runCommand(asked: string[], options: CommandOptions = {}): CommandResult {
-  const command = asked[0] === "git" && isContainedRun() ? ["git", ...withSafeGitFlags(asked.slice(1))] : asked;
+  const command = asked[0] === "git" && isContainedRun() ? ["git", ...withSafeGitFlags(asked.slice(1), options.cwd)] : asked;
   const stdout = openOutputFile();
   const stderr = openOutputFile();
   try {

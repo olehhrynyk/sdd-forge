@@ -140,7 +140,8 @@ export function computeAllowlistedEnvDigestWithCacheability(binding: Verificatio
   if (contained) {
     // The image has every program that can run, and it never changes under its id. Nothing of this computer takes part
     const harness = binding.service_harness;
-    const envOf = (envValues?: Record<string, string>) => declaredEnv({ allowEnv: binding.allow_env, envValues }, `Binding '${binding.outcome_id}'`);
+    const envOf = (envValues?: Record<string, string>) =>
+      declaredEnv({ allowEnv: binding.allow_env, envValues, hostAllowEnv: contained.policy.allowHostEnv }, `Binding '${binding.outcome_id}'`);
     const digest = sha256Text(canonicalJson({
       isolationIdentity: isolationIdentityOf(contained, imageForKind(binding.verification_kind)),
       argv: binding.argv ?? [], env: envOf(binding.env_values), ...(harness ? { serviceHarness: harness, serviceEnv: envOf(harness.env_values) } : {}),
@@ -691,7 +692,7 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
           ...(readinessUrl ? { SDD_SERVICE_READINESS_URL: readinessUrl } : {}),
         }, timeoutMs, inside);
       if (at) {
-        const env = declaredEnv({ allowEnv: binding.allow_env }, where);
+        const env = declaredEnv({ allowEnv: binding.allow_env, hostAllowEnv: at.context.policy.allowHostEnv }, where);
         return withContainedServiceHarness(at.context, { spec: service, mountDir: at.mountDir, cwd, image: at.image, extraMounts: at.extraMounts, env, logPath, where }, (running) => check(running, running));
       }
       const { env } = buildAllowlistedVerificationEnv({ allowEnv: binding.allow_env });

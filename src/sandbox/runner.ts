@@ -5,7 +5,7 @@ import path from "node:path";
 import { RunError } from "../factory/problems.ts";
 import { getProcessStartTime, isProcessAliveWithIdentity } from "../process-identity.ts";
 import { runCommand } from "../run-command.ts";
-import { assertEnvLine, prepareSandboxCredentials, type SandboxProviderKind, validateContainedEnv } from "./credentials.ts";
+import { assertEnvLine, prepareSandboxCredentials, type SandboxProviderKind, validateContainedEnv, validateHostEnvAllowlist } from "./credentials.ts";
 import { PROXY_USER, startEgressProxy, type RunningEgressProxy } from "./egress-proxy.ts";
 import { DEFAULT_LLM_ALLOW_DOMAINS, type SandboxNetworkPolicy } from "./net-policy.ts";
 
@@ -254,9 +254,10 @@ export async function forceRemoveSandboxContainer(
   const removal = await askEngine([engine, "rm", "-f", containerName], timeoutMs);
   if (removal && !removal.timedOut && (removal.exitCode === 0 || NO_SUCH_CONTAINER.test(removal.stderr))) return true;
   if (removal && !removal.timedOut) {
-    // `--rm` can have been faster, which some versions report as an error of another kind
+    // `--rm` can have been faster, which some versions report as an error of another kind.
+    // Require an EXPLICIT missing-container error; empty/ambiguous failures must return false so the stage is quarantined.
     const left = await askEngine([engine, "container", "inspect", "--format", "{{.Id}}", containerName], timeoutMs);
-    const isGone = left !== null && !left.timedOut && left.stdout.trim() === "" && (left.exitCode === 0 || left.stderr.trim() === "" || NO_SUCH_CONTAINER.test(left.stderr));
+    const isGone = left !== null && !left.timedOut && left.exitCode !== 0 && left.stdout.trim() === "" && NO_SUCH_CONTAINER.test(left.stderr);
     if (isGone) return true;
   }
   const why = removal?.timedOut ? `did not finish within ${timeoutMs}ms` : `failed (${removal?.stderr.trim().slice(0, 200) || "the engine cannot be started"})`;
@@ -402,6 +403,8 @@ export interface ContainerSandboxOptions {
   /** Ports of this computer. Only what a person said on the command line may get here, never something of the project's files. */
   allowLoopbackPorts?: number[];
   passEnv?: string[];
+  /** When set, enforces that every name in `passEnv` is explicitly permitted by this host-controlled allowlist. */
+  hostAllowEnv?: readonly string[];
   extraEnv?: Record<string, string>;
   auditLogPath?: string;
   requireStrictNetwork?: boolean;
@@ -458,7 +461,8 @@ export async function prepareContainerSandboxInvocation(opts: ContainerSandboxOp
     throw new SandboxUnavailableError("require_strict_network is set, and this step needs a network. The egress filter is only a setting that programs in the container may ignore (HTTPS_PROXY), so it does not count as strict. Set network.mode to none, or take require_strict_network away.");
   }
   const user = containerUserArgs({ engine, platform, rootless, uid: opts.uid, gid: opts.gid });
-  validateContainedEnv(opts.passEnv ?? [], {}, "factory.sandbox.pass_env");
+  if (opts.hostAllowEnv !== undefined) validateHostEnvAllowlist(opts.passEnv ?? [], opts.hostAllowEnv, "factory.sandbox.pass_env");
+  else validateContainedEnv(opts.passEnv ?? [], {}, "factory.sandbox.pass_env");
 
   const containerName = `sdd-sbx-${provider}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
   const undo: Array<() => void | Promise<void>> = [];

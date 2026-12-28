@@ -8,7 +8,7 @@ import { canonicalJson, sha256Text } from "../goal/spec.ts";
 import type { ServiceHarnessSpec, VerificationKind } from "../goal/types.ts";
 import { BoundedText, type CapturedRun, TOOL_RUN_CAPS } from "../run-evidence.ts";
 import type { FactoryDriverId } from "../types.ts";
-import { validateContainedEnv } from "./credentials.ts";
+import { validateContainedEnv, validateHostEnvAllowlist } from "./credentials.ts";
 import {
   containerUserArgs, ContainerNotRemovedError, type ContainerSandboxOptions, DEFAULT_PLAYWRIGHT_IMAGE, DEFAULT_WORKER_IMAGE, engineCouldNotStart, forceRemoveSandboxContainer, isImageId, missingImageText, type NetworkEnforcement,
   prepareContainerSandboxInvocation, probeSandboxCapabilities, proxyListenHost, reapOrphanedSandboxContainers, removeLeftSecrets, type SandboxConfig, type SandboxEngineMode,
@@ -61,6 +61,8 @@ export interface ContainedPolicy {
   /** For agents. Nothing else has a network at all. */
   network: { mode: "none" | "egress-proxy"; allowDomains: string[] };
   passEnv: string[];
+  /** Host-controlled allowlist from `unattended.yaml` (`sandbox.allow_host_env`) governing which host env vars project configs may inherit. */
+  allowHostEnv: string[];
   memory?: string;
   cpus?: string;
   pidsLimit?: number;
@@ -80,6 +82,7 @@ export function resolveContainedPolicy(sources: ContainmentSources): ContainedPo
   if (typeof project !== "object" || project === null || Array.isArray(project)) wrong("factory.sandbox in .sdd/config.yaml must be a mapping.");
   const problem = sandboxSettingProblem(project as Record<string, unknown>);
   if (problem) wrong(`factory.sandbox in .sdd/config.yaml: ${problem}.`);
+  if (Object.hasOwn(project, "allow_host_env")) wrong("factory.sandbox in .sdd/config.yaml cannot set allow_host_env; only this computer's unattended.yaml may authorize host environment inheritance.");
   if (cli.sandboxImage !== undefined && !IMAGE_RE.test(cli.sandboxImage)) wrong(`--sandbox-image '${cli.sandboxImage}' is not the name of an image.`);
   if (cli.isolation === "host" && cli.sandbox !== undefined && cli.sandbox !== "host") wrong(`--isolation host and --sandbox ${cli.sandbox} contradict each other.`);
   if (cli.isolation === "contained" && cli.sandbox === "host") wrong("--isolation contained and --sandbox host contradict each other.");
@@ -117,18 +120,20 @@ export function resolveContainedPolicy(sources: ContainmentSources): ContainedPo
   const flag = (name: "require_image_digest" | "require_strict_network") => settle<boolean>(name, [[HOST, host.sandbox?.[name]], [PROJECT, project[name]]], required(true)) ?? false;
   const limit = <N extends "memory" | "cpus" | "pids_limit">(name: N) =>
     settle<NonNullable<SandboxConfig[N]>>(name, [[HOST, host.sandbox?.[name] as SandboxConfig[N]], [PROJECT, project[name]]].filter(([, value]) => value !== undefined) as Array<[string, NonNullable<SandboxConfig[N]>]>, (strict, next) => amountOf(name, next) <= amountOf(name, strict));
+  const allowHostEnv = (host.sandbox?.allow_host_env ?? []).map((n) => n.trim()).filter(Boolean);
+  validateContainedEnv(allowHostEnv, {}, "sandbox.allow_host_env in unattended.yaml");
   const policy: ContainedPolicy = {
     tier, engine, runtime, image,
     playwrightImage: playwrightImage ?? DEFAULT_PLAYWRIGHT_IMAGE, playwrightImageIsNamed: playwrightImage !== undefined,
     requireImageDigest: flag("require_image_digest"), requireStrictNetwork: flag("require_strict_network"),
     network: { mode: project.network?.mode ?? "egress-proxy", allowDomains: project.network?.allow_domains ?? [] },
-    passEnv: project.pass_env ?? [], memory: limit("memory"), cpus: limit("cpus"), pidsLimit: limit("pids_limit"),
+    passEnv: project.pass_env ?? [], allowHostEnv, memory: limit("memory"), cpus: limit("cpus"), pidsLimit: limit("pids_limit"),
   };
   if (tier === "contained") {
     if (project.network?.allow_loopback_ports?.length) {
       wrong("factory.sandbox.network.allow_loopback_ports opens services of this computer to a container, and a file of the project must not do that in a contained run. Take it out: a check starts its service with 'service_harness', in its own container.");
     }
-    validateContainedEnv(policy.passEnv, {}, "factory.sandbox.pass_env");
+    validateHostEnvAllowlist(policy.passEnv, policy.allowHostEnv, "factory.sandbox.pass_env");
   }
   return policy;
 }

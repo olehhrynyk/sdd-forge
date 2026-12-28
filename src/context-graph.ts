@@ -485,6 +485,23 @@ export function refreshContextGraph(
     return { ran: false, configured: "none", effective: "none", fallbackUsed: false, detail: "Context graph disabled." };
   }
 
+  // Check containment BEFORE provider discovery so external probes (e.g. `python3 -c "import graphify"`) NEVER run on host!
+  if (isContainedRun()) {
+    if (config.provider === "builtin") {
+      const graph = buildBuiltinDataProductGraph(rootDir);
+      return {
+        ran: true,
+        configured: config.provider,
+        effective: "builtin",
+        fallbackUsed: false,
+        summary: graph.summary,
+        detail: `Built Data Product graph (${graph.summary.files} files, ${graph.summary.tables} tables, ${graph.summary.edges} edges) in contained mode without external probes.`,
+      };
+    }
+    const detail = `The context graph was not refreshed: '${config.provider}' is a program that would run on this computer, and this run is contained. Refresh it yourself, or set context_graph.provider to builtin.`;
+    return { ran: false, configured: config.provider, effective: config.provider, fallbackUsed: false, detail, skippedWhenContained: true };
+  }
+
   const resolved = resolveEffectiveGraphProvider(rootDir, config);
   if (!resolved) {
     return { ran: false, configured: config.provider, effective: "none", fallbackUsed: false, detail: "Context graph disabled." };
@@ -503,11 +520,6 @@ export function refreshContextGraph(
         ? `Built fallback Data Product graph (${graph.summary.files} files, ${graph.summary.tables} tables, ${graph.summary.edges} edges) — ${resolved.fallbackReason}`
         : `Built Data Product graph (${graph.summary.files} files, ${graph.summary.tables} tables, ${graph.summary.edges} edges).`,
     };
-  }
-
-  if (isContainedRun()) {
-    const detail = `The context graph was not refreshed: '${resolved.effective}' is a program that would run on this computer, and this run is contained. Refresh it yourself, or set context_graph.provider to builtin.`;
-    return { ran: false, configured: config.provider, effective: resolved.effective, fallbackUsed: false, detail, skippedWhenContained: true };
   }
 
   // Run external indexer (codegraph or graphify)

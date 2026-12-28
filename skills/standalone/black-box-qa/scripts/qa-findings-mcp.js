@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: caaab521dcca8caa792ea5ec607e3c377a81216618da83a68dda559709256ff7
-// body-sha256: 1c5d18c05966e8ce8e20ad37687020aa66dcd3eb5e75ba65e04dd96f86cb7e20
+// source-sha256: 59aa50f96f38dfba16d17985d5c4682d280552edc6ec6fccf8a95b402076562b
+// body-sha256: 7417701ae4673b7b48af93de353648a9daf8dca4915cae1ceaaaf3b8b922985e
 // bun-version: 1.3.14
 // @bun
 
@@ -74,6 +74,7 @@ var SAFE_GIT_CONFIG_FLAGS = [
 ].flatMap((setting) => ["-c", setting]);
 var NETWORK_VERBS = new Set(["fetch", "push", "pull", "clone", "ls-remote", "remote"]);
 var DIFF_VERBS = new Set(["diff", "diff-tree", "diff-index", "log", "show"]);
+var TEXTCONV_ONLY_VERBS = new Set(["grep", "blame"]);
 var OPTIONS_WITH_VALUE = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
 
 // src/secret-patterns.ts

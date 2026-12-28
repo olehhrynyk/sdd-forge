@@ -21,7 +21,7 @@ export type WhereItRuns = ContainedExecutionContext | null | undefined;
 export const artifactInputIdentity = (group: GoalGroupSpec, groupHash: string, baseTreeSha: string, contained: WhereItRuns): string =>
   group.engine === "code-node"
     ? codeNodeInputIdentity(baseTreeSha, computeCodeNodeEnvDigest(group.code_node?.allow_env, group.code_node?.env_values), groupHash, isolationIdentityOf(contained))
-    : pocInputIdentity(baseTreeSha, groupHash);
+    : pocInputIdentity(baseTreeSha, groupHash, isolationIdentityOf(contained));
 
 /** The artifact of a group that is completed under the plan of `row`, read anew each time. */
 export function savedArtifactOf(store: GoalStore, row: GoalGroupRecord | null | undefined): VerifiedGroupArtifact {

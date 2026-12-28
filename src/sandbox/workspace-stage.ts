@@ -90,6 +90,56 @@ export type WorkspaceManifest = Map<string, ManifestEntry>;
 
 const isGitName = (name: string): boolean => foldProtectedPath(name) === ".git";
 
+const SAFE_ENV_TEMPLATE_RE = /^\.env\.(?:example|sample|template|schema)$/i;
+const LOCAL_SECRET_FILE_RE = /^(?:\.env(?:\..+)?|\.npmrc|\.netrc|\.pypirc|\.dockercfg|\.htpasswd|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|credentials(?:\.[^/]+)?\.json|.*service[-_]?account.*\.json|.*\.(?:pem|key|p12|pfx|jks))$/i;
+const LOCAL_SECRET_DIR_NAMES = new Set([".aws", ".ssh", ".gnupg", ".kube", ".docker"]);
+
+/** True for local credential/secret files that must NEVER enter a container unless explicitly tracked (non-.env). */
+export function isLocalSecretPath(relPath: string): boolean {
+  const parts = foldProtectedPath(relPath).split("/").filter(Boolean);
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    if (LOCAL_SECRET_DIR_NAMES.has(part)) return true;
+    if (i === parts.length - 1 && LOCAL_SECRET_FILE_RE.test(part) && !SAFE_ENV_TEMPLATE_RE.test(part)) return true;
+  }
+  return false;
+}
+
+/** Discovers git-ignored paths in `hostDir` (excluding `.sdd/initiatives/` needed by managed tasks) plus tracked paths. */
+function inspectRepoVisibility(hostDir: string): { isRepo: boolean; ignored: Set<string>; tracked: Set<string> } {
+  const ignored = new Set<string>();
+  const tracked = new Set<string>();
+  const runGitRaw = (args: string[]): string | null => {
+    const res = runCommand(["git", ...SAFE_GIT_CONFIG_FLAGS, ...args], { cwd: hostDir });
+    return res.exitCode === 0 ? res.stdout.toString("utf8") : null;
+  };
+  const trackedOut = runGitRaw(["ls-files", "-z"]);
+  if (trackedOut === null) return { isRepo: false, ignored, tracked };
+  for (const p of trackedOut.split("\0")) if (p) tracked.add(p.replace(/\/+$/, ""));
+  const ignoredOut = runGitRaw(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]);
+  if (ignoredOut !== null) {
+    for (const raw of ignoredOut.split("\0")) {
+      const p = raw.replace(/\/+$/, "");
+      if (!p) continue;
+      // `.sdd/initiatives/<id>/...` is locally excluded for managed direct-fix worktrees and required by agents
+      if (p === ".sdd/initiatives" || p.startsWith(".sdd/initiatives/")) continue;
+      ignored.add(p);
+    }
+  }
+  return { isRepo: true, ignored, tracked };
+}
+
+function isExcludedPath(rel: string, ignored: ReadonlySet<string>, tracked: ReadonlySet<string>): boolean {
+  if (ignored.has(rel)) return true;
+  const parts = rel.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    if (ignored.has(parts.slice(0, i).join("/"))) return true;
+  }
+  // Never copy untracked local secret files (e.g. `.env`, `.npmrc`, `*.key`) into a container even if missing from `.gitignore`
+  if (!tracked.has(rel) && isLocalSecretPath(rel)) return true;
+  return false;
+}
+
 type Found = { rel: string; abs: string; kind: "file" | "dir" | "symlink" | "special"; name: string };
 /** Everything in a folder, a folder before what is in it. `into` says which folders to look at. */
 function* walk(top: string, into: (dir: Found) => boolean, rel = "", count = { entries: 0 }): Generator<Found> {
@@ -125,10 +175,26 @@ const isSame = (a: ManifestEntry | undefined, b: ManifestEntry | undefined): boo
   a !== undefined && b !== undefined && a.kind === b.kind &&
   (a.kind === "file" ? a.sha256 === (b as typeof a).sha256 && a.mode === (b as typeof a).mode : a.kind === "symlink" ? a.target === (b as typeof a).target : true);
 
-/** What of a folder is not as it was. Files that are new do not count: whoever has written them only added something. */
+/**
+ * What of a folder is not as it was. Ordinary new files do not count (e.g. test caches),
+ * EXCEPT newly created special files (FIFOs, sockets, devices) or newly created/changed symlinks,
+ * which are ALWAYS reported so post-setup host reads can never deadlock or follow symlinks.
+ */
 export function changedSince(before: WorkspaceManifest, top: string): string[] {
   const now = captureManifest(top);
-  return [...before].filter(([rel, entry]) => !isSame(entry, now.get(rel))).map(([rel]) => rel);
+  const violations = new Set<string>(
+    [...before].filter(([rel, entry]) => !isSame(entry, now.get(rel))).map(([rel]) => rel),
+  );
+  for (const found of walk(top, isOutsideGit)) {
+    if (!isOutsideGit(found)) continue;
+    if (found.kind === "special") {
+      violations.add(found.rel);
+    } else if (found.kind === "symlink") {
+      const entry: ManifestEntry = { kind: "symlink", target: fs.readlinkSync(found.abs) };
+      if (!isSame(before.get(found.rel), entry)) violations.add(found.rel);
+    }
+  }
+  return [...violations];
 }
 
 // --- The copy ---------------------------------------------------------------------------------------------------------------
@@ -143,10 +209,11 @@ export function removeTree(root: string): void {
   }
 }
 
-function copyTree(from: string, to: string): WorkspaceManifest {
+function copyTree(from: string, to: string, excluded: (rel: string) => boolean): WorkspaceManifest {
   const manifest: WorkspaceManifest = new Map();
-  for (const found of walk(from, isOutsideGit)) {
-    if (!isOutsideGit(found)) continue;
+  const enter = (found: Found): boolean => isOutsideGit(found) && !excluded(found.rel);
+  for (const found of walk(from, enter)) {
+    if (!isOutsideGit(found) || excluded(found.rel)) continue;
     const dest = path.join(to, found.rel);
     if (found.kind === "dir") {
       fs.mkdirSync(dest, { mode: 0o755 });
@@ -268,13 +335,15 @@ export function stageContainerWorkspace(opts: { workDir: string; readOnly?: bool
   try {
     for (const dir of [root, outDir]) fs.mkdirSync(dir, { mode: 0o700 });
     fs.mkdirSync(work, { mode: 0o755 });
-    const manifest = copyTree(hostDir, work);
+    const { ignored, tracked } = inspectRepoVisibility(hostDir);
+    const isExcluded = (rel: string) => isExcludedPath(rel, ignored, tracked);
+    const manifest = copyTree(hostDir, work, isExcluded);
     const baseSha = initOwnGit(hostDir, work, root, opts.baseSha ?? "HEAD", opts.readOnly === true);
     return {
       root, workDir: work, outDir, manifest, baseSha, cleanup,
       syncBack: () => {
         if (isKept || opts.readOnly) throw new RunError("environment", `Nothing is taken over from ${root}: it is ${isKept ? "in quarantine" : "read-only"}.`);
-        return syncTree(work, hostDir, manifest);
+        return syncTree(work, hostDir, manifest, isExcluded);
       },
       quarantine: (why) => {
         isKept = true;
@@ -320,7 +389,7 @@ function entryAt(top: string, rel: string): ManifestEntry | null {
   return { kind: "file", mode, sha256 };
 }
 
-function syncTree(work: string, hostDir: string, before: WorkspaceManifest): SyncedFiles {
+function syncTree(work: string, hostDir: string, before: WorkspaceManifest, isExcluded: (rel: string) => boolean): SyncedFiles {
   const seen: WorkspaceManifest = new Map();
   const changed: string[] = [];
   let changedBytes = 0;
@@ -330,6 +399,7 @@ function syncTree(work: string, hostDir: string, before: WorkspaceManifest): Syn
     if (rel === ".git") continue;
     const old = before.get(rel);
     if (isGitName(found.name) || (!old && /[\r\n\\]/.test(rel))) refuse(`The container made '${rel}', a name that is not taken over.`);
+    if (!old && (isExcluded(rel) || isLocalSecretPath(rel))) refuse(`The container wrote '${rel}', which is an excluded local secret or ignored path and is not taken over.`);
     if (kind === "special") refuse(`The container made '${rel}', which is neither a file nor a folder.`);
     if (kind === "symlink") {
       const now: ManifestEntry = { kind, target: fs.readlinkSync(abs) };

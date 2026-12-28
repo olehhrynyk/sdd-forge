@@ -3,6 +3,7 @@ import path from "node:path";
 import { callMcpToolSync, type McpServerSpec } from "../../mcp-client.ts";
 import { installGitPreCommitHook } from "../../commit-hook.ts";
 import { runCommand } from "../../run-command.ts";
+import { isContainedRun } from "../../sandbox/host-guard.ts";
 import { scanStagedSecrets } from "../../secret-scanner.ts";
 import { ALLOW_MAIN_ENV } from "../../shared-checkout.ts";
 import type {
@@ -1130,6 +1131,9 @@ export function createVcsAdapter(config?: Partial<VcsConfig>): VcsAdapter {
     return new DisabledVcsAdapter(config);
   }
   if (config?.transport === "mcp") {
+    if (isContainedRun()) {
+      throw new RunError("settings", "VCS transport 'mcp' starts a project-configured MCP server on this computer, which is refused in contained mode. Use --vcs-transport cli or disable VCS.");
+    }
     return new McpVcsAdapter(config);
   }
   switch (provider) {

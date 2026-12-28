@@ -9,7 +9,7 @@ import { FRAMEWORK_ROOT } from "../../framework.ts";
 import { loadProject } from "../../loader.ts";
 import { resolveRoleModel, type RoleFlag } from "../../models.ts";
 import { resolveSpecialistLenses } from "../../specialist-lenses.ts";
-import { sandboxConfigOf } from "../../sandbox/contained.ts";
+import { HOST_IDENTITY, isolationIdentityOf, sandboxConfigOf } from "../../sandbox/contained.ts";
 import { readRegularFileBounded } from "../../sandbox/workspace-stage.ts";
 import { SpendLimitReached } from "../../spend/limit.ts";
 import type { FactoryDriverId, LoadedProject } from "../../types.ts";
@@ -39,8 +39,9 @@ export interface PocEngineOptions extends Omit<FactoryEngineRunOptions, "plan"> 
   attachedSpecialistLenses?: string[];
 }
 
-/** Digest of everything a spike works with: what it reads of other groups is in the hash of the group. */
-export const pocInputIdentity = (baseTreeSha: string, groupHash: string): string => sha256Text(baseTreeSha + groupHash);
+/** Digest of everything a spike works with: what it reads of other groups is in the hash of the group, plus containment identity. */
+export const pocInputIdentity = (baseTreeSha: string, groupHash: string, isolationIdentity: string = HOST_IDENTITY): string =>
+  isolationIdentity === HOST_IDENTITY ? sha256Text(baseTreeSha + groupHash) : sha256Text(baseTreeSha + groupHash + isolationIdentity);
 
 export const defaultReportPath = (format: ArtifactFormat): string => (format === "json" ? ".sdd/poc-report.json" : ".sdd/poc-report.md");
 
@@ -239,10 +240,11 @@ export async function runManagedPocGroup(opts: PocEngineOptions): Promise<Artifa
       if (!result.ok) return { ...haltOfResult(result), ...totals() };
       const content = readReport(cwd, reportPath, format, maxBytes, result);
       if (!content.trim()) return { status: "BLOCKED", problemCode: "agent-failed", reason: `The proof of concept '${group.id}' left no report.`, ...totals() };
-      const inputIdentitySha = pocInputIdentity(baseTreeSha, groupHash);
+      const isolationIdentity = isolationIdentityOf(opts.contained);
+      const inputIdentitySha = pocInputIdentity(baseTreeSha, groupHash, isolationIdentity);
       const saved = saveGroupArtifact({
         stateDir: store.stateDir, runId, planRevision, groupId: group.id, engine: group.engine, format, content,
-        baseSha, baseTreeSha, groupHash, inputIdentitySha, maxOutputBytes: maxBytes,
+        baseSha, baseTreeSha, groupHash, inputIdentitySha, ...(isolationIdentity === HOST_IDENTITY ? {} : { isolationIdentity }), maxOutputBytes: maxBytes,
       });
       return {
         status: "READY_FOR_VERIFICATION", candidateSha: baseSha, candidateTreeSha: baseTreeSha,

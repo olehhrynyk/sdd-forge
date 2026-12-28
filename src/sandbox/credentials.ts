@@ -10,11 +10,18 @@ const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;
 const SERVICE = "DATABASE|DB|REDIS|MONGO(?:DB)?|POSTGRES(?:QL)?|PG|MYSQL|MARIADB|AMQP|RABBITMQ|KAFKA|SMTP|MAIL|SENTRY|ELASTIC|CLICKHOUSE|SNOWFLAKE|DATADOG|STRIPE|TWILIO|SLACK|DISCORD|WEBHOOK|REGISTRY|NPM|YARN|PNPM|PYPI|CARGO|DOCKER|KUBE|SSH|TLS|SSL|CERT|KEY|DSN|CONNECTION_?STRING|NETRC|VAULT|KMS|SIGNING";
 const SECRET_ENV_RES = [
   /SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER|^AWS_|^GITHUB_|^GH_|^GITLAB_|^OPENAI_|^ANTHROPIC_|^GEMINI_|^GOOGLE_API/i,
+  // Broad cloud/CI/key patterns that must never be forwarded from the host into containers
+  /(?:^|_)(?:KEY|JWT|OIDC|PRIVATE|CERT|PEM|SA_KEY|STORAGE_KEY|SIGNING|MASTER_KEY|ENCRYPTION)(?:_|$)/i,
+  /^(?:AZURE_|GCP_|GOOGLE_|CI_|BITBUCKET_|BUILDKITE_|CIRCLE_|TRAVIS_|VERCEL_|NETLIFY_|CLOUDFLARE_|DIGITALOCEAN_|FLY_|HEROKU_|RAILWAY_|RENDER_|SUPABASE_|FIREBASE_|STRIPE_|TWILIO_|SENDGRID_|DATADOG_|SENTRY_|VAULT_|TF_VAR_|PULUMI_|KUBE|NPM_|PIP_|CARGO_|GEM_|PYPI_|HF_|HUGGINGFACE_|REPLICATE_|COHERE_|MISTRAL_|GROQ_|DEEPSEEK_|OPENROUTER_)/i,
   // With words in between, as in `REDIS_CACHE_URL`
   new RegExp(`(?:${SERVICE})(?:_[A-Z0-9]+)*_(?:URL|URI|DSN|PASS|PWD|USER|CRED|KEY|CERT|AUTH|COOKIE|SESSION|TOKEN|SECRET)`, "i"),
   /CONNECTION_?STRING|(?:^|_)DSN$/i,
   /^(?:DATABASE_URL|REDIS_URL|MONGO_URL|MONGODB_URI|POSTGRES_URL|POSTGRESQL_URL|MYSQL_URL|AMQP_URL|PGPASSWORD|PGPASSFILE|NETRC|SSH_AUTH_SOCK|DOCKER_CONFIG|KUBECONFIG|NPM_TOKEN)$/i,
 ];
+/** Non-secret locale/color/CI flags safe to inherit from the host without explicit host allowlisting. */
+export const SAFE_HOST_INHERITABLE_ENV: ReadonlySet<string> = new Set([
+  "LANG", "LC_ALL", "TZ", "NO_COLOR", "FORCE_COLOR", "TERM", "CI",
+]);
 /** These decide which program runs, what it loads before its own code, where it finds its settings, or which repository git works on. */
 const EXECUTION_ENV_RE = new RegExp(`^(?:${[
   "PATH|LD_.*|DYLD_.*|BASH_ENV|ENV|ZDOTDIR|FPATH|CDPATH|IFS|HOME|SHELL|TMPDIR|TEMP|TMP|XDG_.*",
@@ -45,6 +52,29 @@ export function validateContainedEnv(names: readonly string[], values: Readonly<
     if (reason === "execution") throw new RunError("settings", `${where}: the environment variable '${name}' changes what is executed or how the container is confined, so it cannot be set.`);
   }
   for (const [name, value] of Object.entries(values)) assertEnvLine(name, value, where);
+}
+
+/**
+ * Enforces a host-controlled allowlist for ANY environment variable inherited from the host's `process.env`
+ * into a contained run (`pass_env`, verification `allow_env`, `code_node.allow_env`).
+ * Blocklists alone cannot enumerate every cloud/CI credential name, so non-default variables MUST be
+ * explicitly authorized by this computer's `unattended.yaml` (`sandbox.allow_host_env`) AND pass secret checks.
+ */
+export function validateHostEnvAllowlist(
+  requestedNames: readonly string[],
+  hostAllowed: readonly string[] | undefined,
+  where: string,
+): void {
+  validateContainedEnv(requestedNames, {}, where);
+  const allowed = new Set([...SAFE_HOST_INHERITABLE_ENV, ...(hostAllowed ?? []).map((n) => n.trim()).filter(Boolean)]);
+  for (const name of requestedNames) {
+    if (!allowed.has(name)) {
+      throw new RunError(
+        "settings",
+        `${where}: inheriting host environment variable '${name}' is refused in contained mode unless this computer's unattended.yaml explicitly allows it in sandbox.allow_host_env.`,
+      );
+    }
+  }
 }
 
 /** An `--env-file` has one variable on a line and no way to quote. */

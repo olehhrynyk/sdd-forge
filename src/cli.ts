@@ -152,6 +152,9 @@ import {
 import { holdBackUserFiles } from "./factory/user-changes.ts";
 import { BACKUP_DIR } from "./managed-files.ts";
 import { runObserve } from "./observe.ts";
+import { RunError } from "./factory/problems.ts";
+import { resolveContainedPolicy } from "./sandbox/contained.ts";
+import { inContainedRun } from "./sandbox/host-guard.ts";
 import { sliceSpecForTask } from "./spec-slicer.ts";
 import type {
   AutonomyRung,
@@ -543,29 +546,39 @@ async function runFactoryCommand(
     process.exit(1);
   }
 
+  const containment = readContainmentFlags(flags);
+  const containedPolicy = resolveContainedPolicy({ project: project.config.factory?.sandbox, cli: containment });
+  const isContained = containedPolicy.tier === "contained";
+
   if (approveGateId) {
-    const actor = typeof flags.actor === "string" ? flags.actor : "human-approver";
-    const updatedCtx = approveGate(rootDir, approveGateId, actor, "Approved via sdd factory resume", initiativeId);
-    console.log(`Approved gate '${approveGateId}' as '${actor}'${initiativeId ? ` (initiative=${initiativeId})` : ""}.`);
-    // Mirror gate approval onto the active Pull Request if VCS is enabled
+    // Resolve VCS config and reject host-executed MCP transport BEFORE recording gate approval in contained mode
     const vcsCfg = {
       ...(project.config.factory?.vcs ?? { provider: "disabled" as VcsProviderId }),
       ...(vcsProviderFlag ? { provider: vcsProviderFlag } : {}),
       ...(vcsTransportFlag ? { transport: vcsTransportFlag } : {}),
     };
-    if (vcsCfg.provider !== "disabled" && updatedCtx.pull_request?.id) {
-      const vcs = createVcsAdapter(vcsCfg);
-      const existingPr = readPullRequest(rootDir, updatedCtx.pull_request.id, vcsCfg.prs_dir);
-      if (existingPr) {
-        vcs.recordApproval({
-          rootDir,
-          pr: existingPr,
-          gateId: approveGateId,
-          actor,
-          notes: "Approved via sdd factory resume",
-        });
-      }
+    if (isContained && vcsCfg.provider !== "disabled" && vcsCfg.transport === "mcp") {
+      throw new RunError("settings", "VCS transport 'mcp' starts a project-configured MCP server on this computer, which is refused in contained mode. Use --vcs-transport cli or disable VCS.");
     }
+    inContainedRun(isContained, () => {
+      const actor = typeof flags.actor === "string" ? flags.actor : "human-approver";
+      const updatedCtx = approveGate(rootDir, approveGateId, actor, "Approved via sdd factory resume", initiativeId);
+      console.log(`Approved gate '${approveGateId}' as '${actor}'${initiativeId ? ` (initiative=${initiativeId})` : ""}.`);
+      // Mirror gate approval onto the active Pull Request if VCS is enabled
+      if (vcsCfg.provider !== "disabled" && updatedCtx.pull_request?.id) {
+        const vcs = createVcsAdapter(vcsCfg);
+        const existingPr = readPullRequest(rootDir, updatedCtx.pull_request.id, vcsCfg.prs_dir);
+        if (existingPr) {
+          vcs.recordApproval({
+            rootDir,
+            pr: existingPr,
+            gateId: approveGateId,
+            actor,
+            notes: "Approved via sdd factory resume",
+          });
+        }
+      }
+    });
   }
 
   const res = await runFactory({
@@ -584,7 +597,7 @@ async function runFactoryCommand(
     baseBranch: typeof flags.base === "string" ? flags.base : undefined,
     autonomyRung: rungFlag,
     ifChanged: ifChangedFlag,
-    containment: readContainmentFlags(flags),
+    containment,
     scoutSkills: Boolean(flags["scout-skills"]) ? true : undefined,
     skillScoutHook:
       typeof flags["scout-hook"] === "string"

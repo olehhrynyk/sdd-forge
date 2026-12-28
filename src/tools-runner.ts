@@ -4,9 +4,9 @@ import { canResumeTests, listTestFiles, runBunTestsWithCheckpoint, selectAffecte
 import { redactSecrets } from "./factory/ui-model.ts";
 import { type CapturedRun, emptySummaryText, judgeRun, runCaptured, startToolRun, type ToolRunCounts } from "./run-evidence.ts";
 import { type ContainedExecutionContext, type ContainedService, type ContainerImage, runContainedCommand } from "./sandbox/contained.ts";
-import { validateContainedEnv } from "./sandbox/credentials.ts";
+import { validateContainedEnv, validateHostEnvAllowlist } from "./sandbox/credentials.ts";
 import { ContainerNotRemovedError, SandboxUnavailableError } from "./sandbox/runner.ts";
-import { stageContainerWorkspace } from "./sandbox/workspace-stage.ts";
+import { readRegularFileBounded, stageContainerWorkspace } from "./sandbox/workspace-stage.ts";
 
 export interface ToolsCapabilityEntry {
   kind: string;
@@ -139,9 +139,9 @@ function hasUnquotedShellOperators(command: string): boolean {
 
 export function loadToolsManifest(rootDir: string): ToolsManifest | null {
   const full = path.join(path.resolve(rootDir), ".sdd/tools.yaml");
-  if (!fs.existsSync(full)) return null;
+  if (!fs.lstatSync(full, { throwIfNoEntry: false })?.isFile()) return null;
   try {
-    return (Bun.YAML.parse(fs.readFileSync(full, "utf8")) as ToolsManifest) ?? null;
+    return (Bun.YAML.parse(readRegularFileBounded(full, 256 * 1024).toString("utf8")) as ToolsManifest) ?? null;
   } catch {
     return null;
   }
@@ -175,7 +175,14 @@ function runsAllBunTests(rootDir: string, argv: string[]): boolean {
     if (BUN_TEST_VALUE_FLAGS.has(argv[i])) i++;
   }
   const bunfig = path.join(rootDir, "bunfig.toml");
-  return !fs.existsSync(bunfig) || !/^\s*coverage/m.test(fs.readFileSync(bunfig, "utf8"));
+  const bunfigStat = fs.lstatSync(bunfig, { throwIfNoEntry: false });
+  if (!bunfigStat) return true;
+  if (!bunfigStat.isFile()) return false;
+  try {
+    return !/^\s*coverage/m.test(readRegularFileBounded(bunfig, 256 * 1024).toString("utf8"));
+  } catch {
+    return false;
+  }
 }
 
 /** `--max-concurrency` limits the tests inside a worker, and `--parallel` alone starts a worker for every core. */
@@ -429,9 +436,13 @@ export interface ContainedTarget {
 }
 
 /** What a project's plan asks for, without `PATH` and the like of this computer, which mean nothing in a container. */
-export function declaredEnv(opts: { allowEnv?: string[]; envValues?: Record<string, string>; sourceEnv?: Record<string, string | undefined> }, where: string): Record<string, string> {
+export function declaredEnv(
+  opts: { allowEnv?: string[]; envValues?: Record<string, string>; sourceEnv?: Record<string, string | undefined>; hostAllowEnv?: readonly string[] },
+  where: string,
+): Record<string, string> {
   const names = (opts.allowEnv ?? []).map((name) => name.trim()).filter(Boolean);
-  validateContainedEnv(names, opts.envValues ?? {}, where);
+  validateHostEnvAllowlist(names, opts.hostAllowEnv, where);
+  validateContainedEnv([], opts.envValues ?? {}, where);
   const source = opts.sourceEnv ?? process.env;
   return { ...Object.fromEntries(names.flatMap((name) => (source[name] === undefined ? [] : [[name, source[name]]]))), ...opts.envValues };
 }
@@ -473,7 +484,7 @@ export async function runArgvAllowlisted(
   }
   const target = opts?.contained;
   const { env, keysUsed } = target
-    ? ((env: Record<string, string>) => ({ env, keysUsed: Object.keys(env).sort() }))(declaredEnv(opts ?? {}, target.where))
+    ? ((env: Record<string, string>) => ({ env, keysUsed: Object.keys(env).sort() }))(declaredEnv({ ...(opts ?? {}), hostAllowEnv: target.context.policy.allowHostEnv }, target.where))
     : buildAllowlistedVerificationEnv(opts);
   const timeoutMs = Math.max(500, opts?.timeoutMs ?? 180_000);
   const start = performance.now();

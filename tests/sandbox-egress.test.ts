@@ -411,9 +411,13 @@ describe("Phase 3: Opt-In Container + Egress-Filtered Sandbox Wrapper", () => {
       expect(performance.now() - t0).toBeLessThan(3_000);
       expect(written.join("")).toContain("'docker rm -f sdd-sbx-test-1' did not finish within 400ms; the container may still be running");
     });
-    await withFakeDocker("exit 1", async () => {
-      // Already gone (`run --rm` won the race) is a normal outcome, not a warning.
+    await withFakeDocker("echo 'Error response from daemon: No such container: sdd-sbx-test-2' >&2; exit 1", async () => {
+      // Explicit missing-container response (`run --rm` won the race) is confirmed gone.
       expect(await forceRemoveSandboxContainer("docker", "sdd-sbx-test-2")).toBe(true);
+    });
+    await withFakeDocker("exit 1", async () => {
+      // Ambiguous failure (empty stderr on rm -f and inspect) MUST return false so the stage is quarantined.
+      expect(await forceRemoveSandboxContainer("docker", "sdd-sbx-test-3")).toBe(false);
     });
   }, 60_000);
 });

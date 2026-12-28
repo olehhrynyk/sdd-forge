@@ -8,7 +8,7 @@ import { notInstalled, RunError } from "../../factory/problems.ts";
 import { foldProtectedPath } from "../../factory/scope-guard.ts";
 import { runCommand } from "../../run-command.ts";
 import { type ContainedExecutionContext, HOST_IDENTITY, isolationIdentityOf, runContainedCommand } from "../../sandbox/contained.ts";
-import { forbiddenEnvReason, validateContainedEnv } from "../../sandbox/credentials.ts";
+import { forbiddenEnvReason, validateContainedEnv, validateHostEnvAllowlist } from "../../sandbox/credentials.ts";
 import { ContainerNotRemovedError } from "../../sandbox/runner.ts";
 import { removeTree } from "../../sandbox/workspace-stage.ts";
 import { canonicalJson, resolveConfinedNoSymlink, sha256Text } from "../spec.ts";
@@ -334,7 +334,10 @@ export async function runManagedCodeNodeGroup(opts: CodeNodeEngineOptions): Prom
   const resolvedEnv = resolveCodeNodeEnv(node.allow_env, node.env_values);
   const setEnv = Object.fromEntries(Object.entries(resolvedEnv).filter((entry): entry is [string, string] => entry[1] !== null));
   const envName = `Code node '${group.id}'`;
-  if (contained) validateContainedEnv(Object.keys(resolvedEnv), setEnv, envName);
+  if (contained) {
+    validateHostEnvAllowlist(node.allow_env ?? [], contained.policy.allowHostEnv, envName);
+    validateContainedEnv([], node.env_values ?? {}, envName);
+  }
   const totals = () => ({ repairsUsed: 0, spentUsd: store.totalCommittedSpendUsd(runId) });
   const blocked = (reason: string, problemCode: ArtifactEngineRunResult["problemCode"] = "check-failed"): ArtifactEngineRunResult =>
     ({ status: "BLOCKED", problemCode, reason: `Code node '${group.id}': ${reason}`, ...totals() });

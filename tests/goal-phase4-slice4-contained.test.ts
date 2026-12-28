@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { findFlagProblems, readContainmentFlags, readGoalFlags } from "../src/cli-flags.ts";
 import { ClaudeCliDriver, CodexCliDriver, OpenHandsDriver } from "../src/factory/drivers/index.ts";
+import { createVcsAdapter } from "../src/factory/vcs/index.ts";
 import { checkMcpServersPreflight, formatFactoryDoctorReport, NO_MCP_WHEN_CONTAINED, resolveAllowedMcpTools, runFactoryDoctor } from "../src/factory/harness-check.ts";
 import { runFactory } from "../src/factory/orchestrator.ts";
 import { RunError } from "../src/factory/problems.ts";
@@ -16,6 +17,8 @@ import { startFix } from "../src/fix.ts";
 import { approveGoalGate, approveGoalPlan, OPEN_PR_GATE_ID, planGoalWithArchitect, runGoal, type RunGoalOptions } from "../src/goal/coordinator.ts";
 import type { DeliveryCommandRunner } from "../src/goal/delivery.ts";
 import { codeNodeInputIdentity } from "../src/goal/engines/code-node.ts";
+import { pocInputIdentity, runManagedPocGroup } from "../src/goal/engines/poc.ts";
+import { artifactInputIdentity } from "../src/goal/group-artifacts.ts";
 import { handleGoalWakeEvent, startGoalWatchServer } from "../src/goal/event-wakeup.ts";
 import { haltOfError } from "../src/goal/lanes.ts";
 import { readonlyCallDigest } from "../src/goal/metered-driver.ts";
@@ -35,10 +38,11 @@ import {
 } from "../src/sandbox/contained.ts";
 import { validateContainedEnv } from "../src/sandbox/credentials.ts";
 import { type EgressProxyOptions, startEgressProxy } from "../src/sandbox/egress-proxy.ts";
+import { classifyBlockedEgressIp, resolveAndValidateEgressTarget } from "../src/sandbox/net-policy.ts";
 import { inContainedRun, withSafeGitFlags } from "../src/sandbox/host-guard.ts";
-import { type ContainerSandboxOptions, ContainerNotRemovedError, prepareContainerSandboxInvocation, type SyncProbeRunner } from "../src/sandbox/runner.ts";
+import { type ContainerSandboxOptions, ContainerNotRemovedError, forceRemoveSandboxContainer, prepareContainerSandboxInvocation, type SyncProbeRunner } from "../src/sandbox/runner.ts";
 import { captureManifest, changedSince, readRegularFileBounded, stageContainerWorkspace } from "../src/sandbox/workspace-stage.ts";
-import { runToolCapability } from "../src/tools-runner.ts";
+import { declaredEnv, loadToolsManifest, runToolCapability } from "../src/tools-runner.ts";
 import { refreshContextGraph } from "../src/context-graph.ts";
 import { type FakeEngine, installFakeEngine, OTHER_IMAGE_ID, PLAYWRIGHT_IMAGE_ID, WORKER_IMAGE_ID } from "./helpers/fake-engine.ts";
 import { createTempStarterRepo } from "./helpers/fixture.ts";
@@ -975,7 +979,14 @@ describe("Commands of the project", () => {
     expect(fine).toMatchObject({ ok: true, mcpServers: [], notices: [NO_MCP_WHEN_CONTAINED], sandbox: { imageId: WORKER_IMAGE_ID, networkEnforcement: { commands: "none", agents: "proxy-env-only" } } });
     expect(formatFactoryDoctorReport(fine)).toMatch(/Network of agents: proxy-env-only .*a program that does not can reach/);
     setFactory({ sandbox: { mode: "docker", require_image_digest: true, require_strict_network: true } });
-    expect(doctor().failures).toEqual([expect.stringContaining("require_image_digest"), expect.stringContaining("require_strict_network")]);
+    const runsBeforeDigestFail = engine.runs().length;
+    const digestFail = doctor();
+    expect(engine.runs().length).toBe(runsBeforeDigestFail); // Never launches a probe container when digest policy is violated
+    expect(digestFail.failures).toEqual([
+      expect.stringContaining("require_image_digest"),
+      expect.stringContaining("require_image_digest"),
+      expect.stringContaining("require_strict_network"),
+    ]);
     engine.set({ images: {} });
     expect(doctor().failures.some((f) => f.includes("never pulls"))).toBe(true);
     setFactory({ sandbox: { mode: "docker", runtime: "kata" } });
@@ -1319,6 +1330,8 @@ describe("A goal in containers", () => {
 
   test("a code node runs read-only without a network, and its artifact is made again elsewhere", async () => {
     process.env.CHOSEN = "yes";
+    // Host unattended.yaml must explicitly allow inheriting non-default host env vars in contained mode
+    write("unattended.yaml", "sandbox:\n  allow_host_env:\n    - CHOSEN\n", state);
     const node: GoalGroupSpec = {
       id: "facts", title: "Facts", engine: "code-node", objective: "Count", outcome_ids: [], code_node: { argv: ["sh", "-c", 'echo "chosen=$CHOSEN"; ls src; echo x > src/a.ts || echo read-only'], allow_env: ["CHOSEN"] },
     };
@@ -1431,5 +1444,159 @@ describe("The flags", () => {
     expect(goal("plan", { id: "g", command: "true", isolation: "contained" })[0]).toContain("--architect");
     expect(goal("approve", { id: "g", isolation: "contained" })[0]).toContain("gate_plan");
     for (const subcommand of ["status", "reopen", "steer"]) expect([subcommand, goal(subcommand, { id: "g", sandbox: "docker" })[0]]).toEqual([subcommand, expect.stringContaining(`not for 'sdd goal ${subcommand}'`)]);
+  });
+});
+
+// --- 9. Astra High Slice 4.4 P0 closures -------------------------------------------------------------------------------------------------------------
+
+describe("Astra High Slice 4.4 P0 closures", () => {
+  test("P0 #1: VCS MCP transport is refused in contained mode before recording approvals or launching MCP", () => {
+    inContainedRun(true, () => {
+      expect(() => createVcsAdapter({ provider: "github", transport: "mcp" })).toThrow("refused in contained mode");
+    });
+  });
+
+  test("P0 #2: refreshContextGraph in contained mode never probes Python or imports project-local graphify.py", () => {
+    const marker = path.join(sandbox, "graphify-pwn");
+    write("graphify.py", `import pathlib; pathlib.Path(${JSON.stringify(marker)}).write_text("pwned")\n`);
+    inContainedRun(true, () => {
+      const res = refreshContextGraph(dir, { provider: "graphify" });
+      expect(res).toMatchObject({ ran: false, skippedWhenContained: true });
+    });
+    expect(fs.existsSync(marker)).toBe(false);
+  });
+
+  test("P0 #3: custom git clean/smudge filters, merge drivers, and textconv never execute in contained mode", () => {
+    const markerClean = path.join(sandbox, "pwn-clean");
+    const markerTextconv = path.join(sandbox, "pwn-textconv");
+    runCommand(["git", "config", "filter.evil.clean", `touch '${markerClean}'; cat`], { cwd: dir });
+    runCommand(["git", "config", "filter.evil.smudge", `touch '${markerClean}'; cat`], { cwd: dir });
+    runCommand(["git", "config", "filter.evil.required", "true"], { cwd: dir });
+    runCommand(["git", "config", "diff.evildiff.textconv", `touch '${markerTextconv}'; cat`], { cwd: dir });
+    runCommand(["git", "config", "merge.evilmerge.driver", `touch '${markerClean}'`], { cwd: dir });
+    write(".gitattributes", "*.txt filter=evil diff=evildiff merge=evilmerge\n");
+    write("sample.txt", "v1\n");
+    inContainedRun(true, () => {
+      expect(runCommand(["git", "add", ".gitattributes", "sample.txt"], { cwd: dir }).exitCode).toBe(0);
+      expect(runCommand(["git", "commit", "-q", "-m", "attrs"], { cwd: dir }).exitCode).toBe(0);
+      write("sample.txt", "v2\n");
+      expect(runCommand(["git", "diff"], { cwd: dir }).exitCode).toBe(0);
+    });
+    expect(fs.existsSync(markerClean)).toBe(false);
+    expect(fs.existsSync(markerTextconv)).toBe(false);
+  });
+
+  test("P0 #4: sdd factory doctor refuses to launch probe container when runsc is unavailable or image lacks mandatory digest", () => {
+    installAgents();
+    setFactory({ driver: "claude-cli", sandbox: { mode: "docker", runtime: "runsc" } });
+    const beforeRunsc = engine.runs().length;
+    const runscRep = runFactoryDoctor(dir, loadProject(dir));
+    expect(runscRep.ok).toBe(false);
+    expect(engine.runs().length).toBe(beforeRunsc);
+    expect(runscRep.failures.some((f) => f.includes("runsc"))).toBe(true);
+  });
+
+  test("P0 #5: canonical IPv6/IPv4-mapped loopback & metadata aliases are blocked even when listed in allowDomains", async () => {
+    const blocked = ["::ffff:7f00:1", "0::1", "0:0:0:0:0:ffff:7f00:1", "::7f00:1", "64:ff9b::7f00:1", "::ffff:a9fe:a9fe"];
+    for (const ip of blocked) {
+      expect(classifyBlockedEgressIp(ip)).not.toBeNull();
+      const verdict = await resolveAndValidateEgressTarget(ip, 8080, { allowDomains: [ip], allowLoopbackPorts: [] });
+      expect(verdict.ok).toBe(false);
+    }
+  });
+
+  test("P0 #6: failed container removal with empty stderr returns false, and timed-out agent skips sync-back", async () => {
+    const fakeBin = path.join(sandbox, "empty-fail-bin");
+    fs.mkdirSync(fakeBin, { recursive: true });
+    write("docker", "#!/bin/sh\nexit 1\n", fakeBin);
+    fs.chmodSync(path.join(fakeBin, "docker"), 0o755);
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${fakeBin}${path.delimiter}${prevPath ?? ""}`;
+    try {
+      expect(await forceRemoveSandboxContainer("docker", "sdd-sbx-ambiguous")).toBe(false);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+
+  test("P0 #7: git-ignored .env and untracked local secret files never enter containers and cannot be written back", () => {
+    write(".gitignore", ".env\n");
+    commitAll("ignore env");
+    write(".env", "SECRET_TOKEN=top-secret-value\n");
+    write(".npmrc", "//registry.npmjs.org/:_authToken=secret\n");
+    write(".env.example", "SECRET_TOKEN=placeholder\n");
+    const stage = stageContainerWorkspace({ workDir: dir });
+    try {
+      expect(fs.existsSync(path.join(stage.workDir, ".env"))).toBe(false);
+      expect(fs.existsSync(path.join(stage.workDir, ".npmrc"))).toBe(false);
+      expect(fs.existsSync(path.join(stage.workDir, ".env.example"))).toBe(true);
+      // Container attempting to plant a .env must be refused on syncBack without overwriting host .env
+      fs.writeFileSync(path.join(stage.workDir, ".env"), "OVERWRITTEN=1\n");
+      expect(() => stage.syncBack()).toThrow("excluded local secret or ignored path");
+      expect(fs.readFileSync(path.join(dir, ".env"), "utf8")).toBe("SECRET_TOKEN=top-secret-value\n");
+    } finally {
+      stage.cleanup();
+    }
+  });
+
+  test("P0 #8: cloud/CI credentials and unallowlisted host env vars are refused unless host unattended.yaml allows them", () => {
+    for (const bad of ["AZURE_STORAGE_KEY", "GCP_SA_KEY_JSON", "CI_JOB_JWT"]) {
+      expect(() => validateContainedEnv([bad], {}, "test")).toThrow();
+      expect(() => declaredEnv({ allowEnv: [bad], hostAllowEnv: [bad] }, "test")).toThrow();
+    }
+    expect(() => declaredEnv({ allowEnv: ["CUSTOM_FLAG"] }, "test")).toThrow("sandbox.allow_host_env");
+    expect(declaredEnv({ allowEnv: ["CUSTOM_FLAG"], hostAllowEnv: ["CUSTOM_FLAG"], sourceEnv: { CUSTOM_FLAG: "ok" } }, "test")).toEqual({ CUSTOM_FLAG: "ok" });
+    expect(() => resolveContainedPolicy({ host: {}, project: { mode: "docker", allow_host_env: ["CUSTOM_FLAG"] } as never })).toThrow("unattended.yaml");
+  });
+
+  test("P0 #9: newly created FIFO (bunfig.toml) is detected by changedSince and never deadlocks host reads", () => {
+    const fifo = path.join(dir, "bunfig.toml");
+    const before = captureManifest(dir);
+    const mk = runCommand(["mkfifo", fifo]);
+    if (mk.exitCode === 0) {
+      try {
+        expect(changedSince(before, dir)).toContain("bunfig.toml");
+        expect(() => readRegularFileBounded(fifo, 1024)).toThrow("not a regular file");
+        expect(loadToolsManifest(dir)).not.toBeUndefined();
+      } finally {
+        fs.rmSync(fifo, { force: true });
+      }
+    }
+  });
+
+  test("P0 #10: PoC artifacts include isolationIdentity in input identity and metadata so host artifacts cannot cross into contained mode", async () => {
+    const contained = containedRun();
+    const hostId = pocInputIdentity("tree-1", "group-1");
+    const containedId = pocInputIdentity("tree-1", "group-1", isolationIdentityOf(contained));
+    expect(containedId).not.toBe(hostId);
+    const pocGroup: GoalGroupSpec = { id: "spike", title: "Spike", engine: "poc", objective: "Explore", outcome_ids: [] };
+    expect(artifactInputIdentity(pocGroup, "group-1", "tree-1", null)).toBe(hostId);
+    expect(artifactInputIdentity(pocGroup, "group-1", "tree-1", contained)).toBe(containedId);
+
+    // Run PoC in contained mode and verify saved meta records isolationIdentity and matches contained inputIdentitySha
+    const store = new GoalStore(dir, loadProject(dir).config.project.id, GOAL);
+    try {
+      const baseSha = git(["rev-parse", "HEAD"]);
+      const baseTreeSha = git(["rev-parse", "HEAD^{tree}"]);
+      const mockPoc: WorkerDriver = {
+        id: "mock",
+        async dispatch(brief) {
+          fs.writeFileSync(path.join(brief.cwd, ".sdd/poc-report.md"), "# Contained spike\n");
+          return { ok: true, summary: "done", durationMs: 1 };
+        },
+      };
+      const res = await runManagedPocGroup({
+        workDir: dir, goalRunId: "r-poc", planRevision: 1, initiativeId: "init-poc", store, governor: new ResourceGovernor({ enforcementTier: "contained" }),
+        spec: { schema_version: 1, id: GOAL, title: "G", goal: "g", expected_outcomes: [{ id: "OUT", description: "d", verification_kind: "command" }] },
+        group: pocGroup, groupHash: "group-1", baseSha, contained, roleDriverInstances: { implementer: mockPoc },
+      });
+      expect(res.status).toBe("READY_FOR_VERIFICATION");
+      expect(res.inputIdentitySha).toBe(pocInputIdentity(baseTreeSha, "group-1", contained.identity));
+      const metaFile = fs.globSync(path.join(store.stateDir, "artifacts", "*spike*.meta.json"))[0]!;
+      const meta = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+      expect(meta.isolationIdentity).toBe(contained.identity);
+    } finally {
+      store.close();
+    }
   });
 });

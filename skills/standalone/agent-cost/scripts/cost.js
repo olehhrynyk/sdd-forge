@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 7fc6461f065669b2128b2b84ac3331f266e0ee766bf6bb2ce07e3953b2af54bb
-// body-sha256: 39f32a3b4ded2887bb3252a75fe52432976f9915b13ddd716908066f59112841
+// source-sha256: b26350db8350abef207fbdec1515f48a94002c200d12b331d3482846824591a8
+// body-sha256: de094dd91f7ccd4abcb0a41951bddf38c527d68a65f0c03105f267e4d080a363
 // bun-version: 1.3.14
 // @bun
 
@@ -286,19 +286,73 @@ var SAFE_GIT_CONFIG_FLAGS = [
 ].flatMap((setting) => ["-c", setting]);
 var NETWORK_VERBS = new Set(["fetch", "push", "pull", "clone", "ls-remote", "remote"]);
 var DIFF_VERBS = new Set(["diff", "diff-tree", "diff-index", "log", "show"]);
+var TEXTCONV_ONLY_VERBS = new Set(["grep", "blame"]);
 var OPTIONS_WITH_VALUE = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
-function withSafeGitFlags(args) {
+function dynamicExternalDriverOverrides(cwd, gitPrefixArgs = []) {
+  const proc = Bun.spawnSync(["git", ...gitPrefixArgs, ...SAFE_GIT_CONFIG_FLAGS, "config", "--list", "--null"], {
+    cwd,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "ignore"
+  });
+  if (proc.exitCode !== 0)
+    return [];
+  const raw = new TextDecoder().decode(proc.stdout);
+  const filters = new Set;
+  const merges = new Set;
+  const diffs = new Set;
+  for (const entry of raw.split("\x00")) {
+    const nl = entry.indexOf(`
+`);
+    const key = (nl === -1 ? entry : entry.slice(0, nl)).toLowerCase();
+    const fMatch = /^filter\.(.+)\.(?:clean|smudge|process|required)$/.exec(key);
+    if (fMatch && fMatch[1] !== "lfs")
+      filters.add(fMatch[1]);
+    const mMatch = /^merge\.(.+)\.driver$/.exec(key);
+    if (mMatch)
+      merges.add(mMatch[1]);
+    const dMatch = /^diff\.(.+)\.(?:textconv|command)$/.exec(key);
+    if (dMatch)
+      diffs.add(dMatch[1]);
+  }
+  const overrides = [];
+  for (const name of filters) {
+    overrides.push("-c", `filter.${name}.clean=`, "-c", `filter.${name}.smudge=`, "-c", `filter.${name}.process=`, "-c", `filter.${name}.required=false`);
+  }
+  for (const name of merges) {
+    overrides.push("-c", `merge.${name}.driver=false`);
+  }
+  for (const name of diffs) {
+    overrides.push("-c", `diff.${name}.textconv=`, "-c", `diff.${name}.command=`);
+  }
+  return overrides;
+}
+function withSafeGitFlags(args, cwd) {
   let at = 0;
-  while (at < args.length && args[at].startsWith("-"))
-    at += OPTIONS_WITH_VALUE.has(args[at]) ? 2 : 1;
+  const gitPrefixArgs = [];
+  while (at < args.length && args[at].startsWith("-")) {
+    if (OPTIONS_WITH_VALUE.has(args[at])) {
+      if (["-C", "--git-dir", "--work-tree"].includes(args[at]) && at + 1 < args.length) {
+        gitPrefixArgs.push(args[at], args[at + 1]);
+      }
+      at += 2;
+    } else {
+      if (args[at].startsWith("--git-dir=") || args[at].startsWith("--work-tree=")) {
+        gitPrefixArgs.push(args[at]);
+      }
+      at += 1;
+    }
+  }
   const verb = args[at];
-  const flags = NETWORK_VERBS.has(verb) ? SAFE_GIT_CONFIG_FLAGS.flatMap((flag, i) => i % 2 === 0 && SAFE_GIT_CONFIG_FLAGS[i + 1] !== "core.sshCommand=false" ? [flag, SAFE_GIT_CONFIG_FLAGS[i + 1]] : []) : SAFE_GIT_CONFIG_FLAGS;
-  return [...args.slice(0, at), ...flags, ...args.slice(at, at + 1), ...DIFF_VERBS.has(verb) ? ["--no-ext-diff"] : [], ...args.slice(at + 1)];
+  const baseFlags = NETWORK_VERBS.has(verb) ? SAFE_GIT_CONFIG_FLAGS.flatMap((flag, i) => i % 2 === 0 && SAFE_GIT_CONFIG_FLAGS[i + 1] !== "core.sshCommand=false" ? [flag, SAFE_GIT_CONFIG_FLAGS[i + 1]] : []) : SAFE_GIT_CONFIG_FLAGS;
+  const dynamicFlags = verb && verb !== "config" && verb !== "init" ? dynamicExternalDriverOverrides(cwd, gitPrefixArgs) : [];
+  const verbFlags = DIFF_VERBS.has(verb) ? ["--no-ext-diff", "--no-textconv"] : TEXTCONV_ONLY_VERBS.has(verb) ? ["--no-textconv"] : [];
+  return [...args.slice(0, at), ...baseFlags, ...dynamicFlags, ...args.slice(at, at + 1), ...verbFlags, ...args.slice(at + 1)];
 }
 
 // src/run-command.ts
 function runCommand(asked, options = {}) {
-  const command = asked[0] === "git" && isContainedRun() ? ["git", ...withSafeGitFlags(asked.slice(1))] : asked;
+  const command = asked[0] === "git" && isContainedRun() ? ["git", ...withSafeGitFlags(asked.slice(1), options.cwd)] : asked;
   const stdout = openOutputFile();
   const stderr = openOutputFile();
   try {

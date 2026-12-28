@@ -530,14 +530,14 @@ class ModeA {
       this.event(`The artifact of group '${group.id}' has to be made again. ${why.again}`);
       return true;
     }
-    // What a command said on this computer, or in another image, counts once it says the same where the goal runs now
-    const isFromElsewhere = artifact.ok && group.engine === "code-node" && (artifact.meta.isolationIdentity ?? HOST_IDENTITY) !== isolationIdentityOf(this.host.contained);
+    // What a command or spike produced on this computer, or in another image, must not cross isolation boundaries
+    const isFromElsewhere = artifact.ok && (artifact.meta.isolationIdentity ?? HOST_IDENTITY) !== isolationIdentityOf(this.host.contained);
     if (artifact.ok && !isFromElsewhere) return false;
     this.event(`The artifact of group '${group.id}' has to be made again. ${artifact.ok ? "It was made somewhere else than the goal runs now." : artifact.reason}`);
     const refuse = (why: string): never => {
       throw new RunError("check-failed", `Its artifact is not what the groups after it were built on, and ${why}. Put the file back, or plan the goal again.`);
     };
-    if (group.engine !== "code-node") return refuse("a proof of concept that runs again reports something else");
+    if (group.engine !== "code-node") return refuse("a proof of concept made in another isolation boundary cannot be reused once downstream groups depend on it");
     if (this.pauses([group.id])) return false; // The next run finds it gone again
     const halt = await this.makeArtifact(group, { baseSha: row.baseSha!, stackParentGroupId: null, stackParentHeadSha: null }, row);
     if (halt) return refuse(`it could not be made again: ${halt.reason.replace(/\.$/, "")}`);

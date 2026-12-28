@@ -319,13 +319,13 @@ async function runInContainer(
 ): Promise<AgentRun> {
   const stage = stageContainerWorkspace({ workDir: options.cwd, readOnly: isReadOnly, baseSha });
   try {
-    const { network, passEnv } = contained.policy;
+    const { network, passEnv, allowHostEnv } = contained.policy;
     const inside = pathMapper([{ hostPath: options.cwd, containerPath: "/work" }]);
     const inv = await prepareContainerSandboxInvocation({
       ...containerDefaults(contained), provider, workDir: stage.workDir, workDirReadOnly: isReadOnly, hasOwnGit: true,
       extraMounts: [{ hostPath: stage.outDir, containerPath: CONTAINER_OUT }],
       commandArgs: args.map(inside),
-      networkMode: network.mode, allowDomains: network.allowDomains, passEnv, proxyListenHost: contained.proxyHost ?? undefined, auditLogPath: contained.auditLogPath,
+      networkMode: network.mode, allowDomains: network.allowDomains, passEnv, hostAllowEnv: allowHostEnv, proxyListenHost: contained.proxyHost ?? undefined, auditLogPath: contained.auditLogPath,
       extraEnv: Object.fromEntries(Object.entries(options.env ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined && [AGENT_ROLE_ENV, INITIATIVE_ENV, "SDD_TASK_PATHS"].includes(entry[0]))),
     });
     let removal: Promise<boolean> | undefined;
@@ -334,20 +334,21 @@ async function runInContainer(
       // The engine's own program gets all of our environment, as the ones that look for the container and remove it do. Without
       // DOCKER_HOST or DOCKER_CONTEXT they would ask another engine, and take "no such container" for an answer
       const run: AgentRun = await runWatchedSubprocess(inv.args, { ...options, minimalEnv: false, onTerminate: () => void remove() });
-      // From 125 on it can be the engine's own program that failed, and then the container may still run
-      if (run.exitCode >= 125) remove();
+      // From 125 on it can be the engine's own program that failed, and on timeout the container may still be running
+      if (run.timedOut || run.exitCode >= 125) remove();
       if (removal && !(await removal)) {
         throw new ContainerNotRemovedError(`The container '${inv.containerName}' of ${options.label} could not be removed, so it may still run. Nothing of its work was taken over; its copy is in ${stage.root}. Remove the container ('${inv.engine} rm -f ${inv.containerName}'), and go on.`);
       }
       if (engineCouldNotStart(run.exitCode, run.stderr)) throw new SandboxUnavailableError(`${inv.engine} could not start the container of ${options.label}: ${run.stderr.slice(0, 500)}`);
-      if (answerFile && fs.lstatSync(path.join(stage.outDir, answerFile), { throwIfNoEntry: false })) {
+      if (!run.timedOut && answerFile && fs.lstatSync(path.join(stage.outDir, answerFile), { throwIfNoEntry: false })) {
         try {
           run.answer = readRegularFileBounded(path.join(stage.outDir, answerFile), MAX_ANSWER_BYTES).toString("utf8").trim();
         } catch (err) {
           run.refused = `[CONTAINER] The answer of the agent was not read: ${err instanceof Error ? err.message : String(err)}`;
         }
       }
-      if (!isReadOnly && !run.refused) {
+      // Never sync partial or interrupted edits after a timeout
+      if (!isReadOnly && !run.timedOut && !run.refused) {
         try {
           stage.syncBack();
         } catch (err) {

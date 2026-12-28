@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: f54271e1db4fde1309ca7e95fa7481337717ff69f8abfa0c12c2e23980a027a9
-// body-sha256: 1b8ea122c799a63d7bcdcf6def9bd699e54a44dc520846356e9a5884424d2d04
+// source-sha256: 7df44aec6c4ed80b4cf4dc1dc0f616be77bb43857cf6b6228398839c444162fa
+// body-sha256: baf8db19d984393c7852296f997e97d9ccc957263dfc397af1d6a78563e91ebd
 // bun-version: 1.3.14
 // @bun
 
@@ -62,19 +62,73 @@ var SAFE_GIT_CONFIG_FLAGS = [
 ].flatMap((setting) => ["-c", setting]);
 var NETWORK_VERBS = new Set(["fetch", "push", "pull", "clone", "ls-remote", "remote"]);
 var DIFF_VERBS = new Set(["diff", "diff-tree", "diff-index", "log", "show"]);
+var TEXTCONV_ONLY_VERBS = new Set(["grep", "blame"]);
 var OPTIONS_WITH_VALUE = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
-function withSafeGitFlags(args) {
+function dynamicExternalDriverOverrides(cwd, gitPrefixArgs = []) {
+  const proc = Bun.spawnSync(["git", ...gitPrefixArgs, ...SAFE_GIT_CONFIG_FLAGS, "config", "--list", "--null"], {
+    cwd,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "ignore"
+  });
+  if (proc.exitCode !== 0)
+    return [];
+  const raw = new TextDecoder().decode(proc.stdout);
+  const filters = new Set;
+  const merges = new Set;
+  const diffs = new Set;
+  for (const entry of raw.split("\x00")) {
+    const nl = entry.indexOf(`
+`);
+    const key = (nl === -1 ? entry : entry.slice(0, nl)).toLowerCase();
+    const fMatch = /^filter\.(.+)\.(?:clean|smudge|process|required)$/.exec(key);
+    if (fMatch && fMatch[1] !== "lfs")
+      filters.add(fMatch[1]);
+    const mMatch = /^merge\.(.+)\.driver$/.exec(key);
+    if (mMatch)
+      merges.add(mMatch[1]);
+    const dMatch = /^diff\.(.+)\.(?:textconv|command)$/.exec(key);
+    if (dMatch)
+      diffs.add(dMatch[1]);
+  }
+  const overrides = [];
+  for (const name of filters) {
+    overrides.push("-c", `filter.${name}.clean=`, "-c", `filter.${name}.smudge=`, "-c", `filter.${name}.process=`, "-c", `filter.${name}.required=false`);
+  }
+  for (const name of merges) {
+    overrides.push("-c", `merge.${name}.driver=false`);
+  }
+  for (const name of diffs) {
+    overrides.push("-c", `diff.${name}.textconv=`, "-c", `diff.${name}.command=`);
+  }
+  return overrides;
+}
+function withSafeGitFlags(args, cwd) {
   let at = 0;
-  while (at < args.length && args[at].startsWith("-"))
-    at += OPTIONS_WITH_VALUE.has(args[at]) ? 2 : 1;
+  const gitPrefixArgs = [];
+  while (at < args.length && args[at].startsWith("-")) {
+    if (OPTIONS_WITH_VALUE.has(args[at])) {
+      if (["-C", "--git-dir", "--work-tree"].includes(args[at]) && at + 1 < args.length) {
+        gitPrefixArgs.push(args[at], args[at + 1]);
+      }
+      at += 2;
+    } else {
+      if (args[at].startsWith("--git-dir=") || args[at].startsWith("--work-tree=")) {
+        gitPrefixArgs.push(args[at]);
+      }
+      at += 1;
+    }
+  }
   const verb = args[at];
-  const flags = NETWORK_VERBS.has(verb) ? SAFE_GIT_CONFIG_FLAGS.flatMap((flag, i) => i % 2 === 0 && SAFE_GIT_CONFIG_FLAGS[i + 1] !== "core.sshCommand=false" ? [flag, SAFE_GIT_CONFIG_FLAGS[i + 1]] : []) : SAFE_GIT_CONFIG_FLAGS;
-  return [...args.slice(0, at), ...flags, ...args.slice(at, at + 1), ...DIFF_VERBS.has(verb) ? ["--no-ext-diff"] : [], ...args.slice(at + 1)];
+  const baseFlags = NETWORK_VERBS.has(verb) ? SAFE_GIT_CONFIG_FLAGS.flatMap((flag, i) => i % 2 === 0 && SAFE_GIT_CONFIG_FLAGS[i + 1] !== "core.sshCommand=false" ? [flag, SAFE_GIT_CONFIG_FLAGS[i + 1]] : []) : SAFE_GIT_CONFIG_FLAGS;
+  const dynamicFlags = verb && verb !== "config" && verb !== "init" ? dynamicExternalDriverOverrides(cwd, gitPrefixArgs) : [];
+  const verbFlags = DIFF_VERBS.has(verb) ? ["--no-ext-diff", "--no-textconv"] : TEXTCONV_ONLY_VERBS.has(verb) ? ["--no-textconv"] : [];
+  return [...args.slice(0, at), ...baseFlags, ...dynamicFlags, ...args.slice(at, at + 1), ...verbFlags, ...args.slice(at + 1)];
 }
 
 // src/run-command.ts
 function runCommand(asked, options = {}) {
-  const command = asked[0] === "git" && isContainedRun() ? ["git", ...withSafeGitFlags(asked.slice(1))] : asked;
+  const command = asked[0] === "git" && isContainedRun() ? ["git", ...withSafeGitFlags(asked.slice(1), options.cwd)] : asked;
   const stdout = openOutputFile();
   const stderr = openOutputFile();
   try {
@@ -265,10 +319,21 @@ var ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;
 var SERVICE = "DATABASE|DB|REDIS|MONGO(?:DB)?|POSTGRES(?:QL)?|PG|MYSQL|MARIADB|AMQP|RABBITMQ|KAFKA|SMTP|MAIL|SENTRY|ELASTIC|CLICKHOUSE|SNOWFLAKE|DATADOG|STRIPE|TWILIO|SLACK|DISCORD|WEBHOOK|REGISTRY|NPM|YARN|PNPM|PYPI|CARGO|DOCKER|KUBE|SSH|TLS|SSL|CERT|KEY|DSN|CONNECTION_?STRING|NETRC|VAULT|KMS|SIGNING";
 var SECRET_ENV_RES = [
   /SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER|^AWS_|^GITHUB_|^GH_|^GITLAB_|^OPENAI_|^ANTHROPIC_|^GEMINI_|^GOOGLE_API/i,
+  /(?:^|_)(?:KEY|JWT|OIDC|PRIVATE|CERT|PEM|SA_KEY|STORAGE_KEY|SIGNING|MASTER_KEY|ENCRYPTION)(?:_|$)/i,
+  /^(?:AZURE_|GCP_|GOOGLE_|CI_|BITBUCKET_|BUILDKITE_|CIRCLE_|TRAVIS_|VERCEL_|NETLIFY_|CLOUDFLARE_|DIGITALOCEAN_|FLY_|HEROKU_|RAILWAY_|RENDER_|SUPABASE_|FIREBASE_|STRIPE_|TWILIO_|SENDGRID_|DATADOG_|SENTRY_|VAULT_|TF_VAR_|PULUMI_|KUBE|NPM_|PIP_|CARGO_|GEM_|PYPI_|HF_|HUGGINGFACE_|REPLICATE_|COHERE_|MISTRAL_|GROQ_|DEEPSEEK_|OPENROUTER_)/i,
   new RegExp(`(?:${SERVICE})(?:_[A-Z0-9]+)*_(?:URL|URI|DSN|PASS|PWD|USER|CRED|KEY|CERT|AUTH|COOKIE|SESSION|TOKEN|SECRET)`, "i"),
   /CONNECTION_?STRING|(?:^|_)DSN$/i,
   /^(?:DATABASE_URL|REDIS_URL|MONGO_URL|MONGODB_URI|POSTGRES_URL|POSTGRESQL_URL|MYSQL_URL|AMQP_URL|PGPASSWORD|PGPASSFILE|NETRC|SSH_AUTH_SOCK|DOCKER_CONFIG|KUBECONFIG|NPM_TOKEN)$/i
 ];
+var SAFE_HOST_INHERITABLE_ENV = new Set([
+  "LANG",
+  "LC_ALL",
+  "TZ",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "TERM",
+  "CI"
+]);
 var EXECUTION_ENV_RE = new RegExp(`^(?:${[
   "PATH|LD_.*|DYLD_.*|BASH_ENV|ENV|ZDOTDIR|FPATH|CDPATH|IFS|HOME|SHELL|TMPDIR|TEMP|TMP|XDG_.*",
   "NODE_OPTIONS|NODE_PATH|NODE_EXTRA_CA_CERTS|BUN_.*|NPM_CONFIG_.*|YARN_.*|PNPM_.*",
@@ -296,6 +361,15 @@ function validateContainedEnv(names, values, where) {
   }
   for (const [name, value] of Object.entries(values))
     assertEnvLine(name, value, where);
+}
+function validateHostEnvAllowlist(requestedNames, hostAllowed, where) {
+  validateContainedEnv(requestedNames, {}, where);
+  const allowed = new Set([...SAFE_HOST_INHERITABLE_ENV, ...(hostAllowed ?? []).map((n) => n.trim()).filter(Boolean)]);
+  for (const name of requestedNames) {
+    if (!allowed.has(name)) {
+      throw new RunError("settings", `${where}: inheriting host environment variable '${name}' is refused in contained mode unless this computer's unattended.yaml explicitly allows it in sandbox.allow_host_env.`);
+    }
+  }
 }
 function assertEnvLine(name, value, where) {
   if (typeof value !== "string" || /[\0\r\n]/.test(value))
@@ -384,65 +458,151 @@ function parseIpv4Octets(ip) {
   const parts = ip.split(".");
   if (parts.length !== 4)
     return null;
-  const nums = parts.map((p) => Number(p));
+  const nums = parts.map((p) => /^\d+$/.test(p) ? Number(p) : Number.NaN);
   if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255))
     return null;
   return [nums[0], nums[1], nums[2], nums[3]];
 }
-function normalizeIpv4Mapped(rawIp) {
-  const lower = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (lower.startsWith("::ffff:")) {
-    const tail = lower.slice("::ffff:".length);
-    if (net.isIP(tail) === 4)
-      return tail;
+function parseIpv6Bytes(rawIp) {
+  const stripped = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
+  if (net.isIP(stripped) !== 6)
+    return null;
+  const doubleColon = stripped.indexOf("::");
+  if (doubleColon !== -1 && stripped.indexOf("::", doubleColon + 2) !== -1)
+    return null;
+  const parseGroups = (segment) => {
+    if (!segment)
+      return [];
+    const tokens = segment.split(":");
+    const words2 = [];
+    for (let i = 0;i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1)
+          return null;
+        const oct = parseIpv4Octets(tok);
+        if (!oct)
+          return null;
+        words2.push(oct[0] << 8 | oct[1], oct[2] << 8 | oct[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok))
+          return null;
+        words2.push(Number.parseInt(tok, 16));
+      }
+    }
+    return words2;
+  };
+  let words;
+  if (doubleColon === -1) {
+    const parsed = parseGroups(stripped);
+    if (!parsed || parsed.length !== 8)
+      return null;
+    words = parsed;
+  } else {
+    const left = parseGroups(stripped.slice(0, doubleColon));
+    const right = parseGroups(stripped.slice(doubleColon + 2));
+    if (!left || !right || left.length + right.length >= 8)
+      return null;
+    const fill = new Array(8 - left.length - right.length).fill(0);
+    words = [...left, ...fill, ...right];
   }
-  return lower;
+  const out = new Uint8Array(16);
+  for (let i = 0;i < 8; i++) {
+    out[i * 2] = words[i] >> 8 & 255;
+    out[i * 2 + 1] = words[i] & 255;
+  }
+  return out;
+}
+function classifyIpv4Octets(oct, displayIp, opts) {
+  const [a, b] = oct;
+  if (a === 169 && b === 254)
+    return `Blocked cloud metadata / link-local IPv4 (${displayIp})`;
+  if (a === 127) {
+    return opts?.allowLoopback ? null : `Blocked loopback IPv4 (${displayIp})`;
+  }
+  if (a === 0)
+    return `Blocked unspecified IPv4 (${displayIp})`;
+  if (a === 10)
+    return `Blocked RFC1918 private IPv4 (${displayIp})`;
+  if (a === 172 && b >= 16 && b <= 31)
+    return `Blocked RFC1918 private IPv4 (${displayIp})`;
+  if (a === 192 && b === 168)
+    return `Blocked RFC1918 private IPv4 (${displayIp})`;
+  if (a === 100 && b >= 64 && b <= 127)
+    return `Blocked CGNAT shared IPv4 (${displayIp})`;
+  if (a >= 224)
+    return `Blocked multicast/reserved IPv4 (${displayIp})`;
+  return null;
+}
+function isCanonicalLoopbackIp(rawIp) {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
+  const ver = net.isIP(ip);
+  if (ver === 4) {
+    const oct = parseIpv4Octets(ip);
+    return oct !== null && oct[0] === 127;
+  }
+  if (ver === 6) {
+    const bytes = parseIpv6Bytes(ip);
+    if (!bytes)
+      return false;
+    const zeroFirst10 = bytes.subarray(0, 10).every((b) => b === 0);
+    if (zeroFirst10 && bytes[10] === 0 && bytes[11] === 0 && bytes[12] === 0 && bytes[13] === 0 && bytes[14] === 0 && bytes[15] === 1)
+      return true;
+    if (zeroFirst10 && (bytes[10] === 255 && bytes[11] === 255 || bytes[10] === 0 && bytes[11] === 0) && bytes[12] === 127)
+      return true;
+  }
+  return false;
 }
 function classifyBlockedEgressIp(rawIp, opts) {
-  const ip = normalizeIpv4Mapped(rawIp);
-  const ipVer = net.isIP(ip);
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const stripped = ip.split("%")[0];
+  const ipVer = net.isIP(stripped);
   if (ipVer === 0)
     return `Unparseable IP '${rawIp}'`;
   if (ipVer === 4) {
-    const oct = parseIpv4Octets(ip);
+    const oct = parseIpv4Octets(stripped);
     if (!oct)
       return `Invalid IPv4 '${ip}'`;
-    const [a, b] = oct;
-    if (a === 169 && b === 254)
-      return `Blocked cloud metadata / link-local IPv4 (${ip})`;
-    if (a === 127) {
-      return opts?.allowLoopback ? null : `Blocked loopback IPv4 (${ip})`;
-    }
-    if (a === 0)
-      return `Blocked unspecified IPv4 (${ip})`;
-    if (a === 10)
-      return `Blocked RFC1918 private IPv4 (${ip})`;
-    if (a === 172 && b >= 16 && b <= 31)
-      return `Blocked RFC1918 private IPv4 (${ip})`;
-    if (a === 192 && b === 168)
-      return `Blocked RFC1918 private IPv4 (${ip})`;
-    if (a === 100 && b >= 64 && b <= 127)
-      return `Blocked CGNAT shared IPv4 (${ip})`;
-    if (a >= 224)
-      return `Blocked multicast/reserved IPv4 (${ip})`;
-    return null;
+    return classifyIpv4Octets(oct, stripped, opts);
   }
-  const stripped = ip.split("%")[0];
-  if (stripped === "::1" || stripped === "0:0:0:0:0:0:0:1") {
-    return opts?.allowLoopback ? null : `Blocked loopback IPv6 (${ip})`;
-  }
-  if (stripped === "::" || stripped === "0:0:0:0:0:0:0:0") {
+  const bytes = parseIpv6Bytes(stripped);
+  if (!bytes)
+    return `Invalid IPv6 '${rawIp}'`;
+  const zeroFirst10 = bytes.subarray(0, 10).every((b) => b === 0);
+  if (bytes.every((b) => b === 0)) {
     return `Blocked unspecified IPv6 (${ip})`;
   }
-  if (stripped === "fd00:ec2::254") {
+  if (zeroFirst10 && bytes[10] === 0 && bytes[11] === 0 && bytes[12] === 0 && bytes[13] === 0 && bytes[14] === 0 && bytes[15] === 1) {
+    return opts?.allowLoopback ? null : `Blocked loopback IPv6 (${ip})`;
+  }
+  if (zeroFirst10 && bytes[10] === 255 && bytes[11] === 255) {
+    const embedded = [bytes[12], bytes[13], bytes[14], bytes[15]];
+    return classifyIpv4Octets(embedded, `${embedded.join(".")} via ${ip}`, opts);
+  }
+  if (zeroFirst10 && bytes[10] === 0 && bytes[11] === 0) {
+    const embedded = [bytes[12], bytes[13], bytes[14], bytes[15]];
+    return classifyIpv4Octets(embedded, `${embedded.join(".")} via ${ip}`, opts) ?? `Blocked deprecated IPv4-compatible IPv6 (${ip})`;
+  }
+  if (bytes[0] === 0 && bytes[1] === 100 && bytes[2] === 255 && bytes[3] === 155) {
+    const embedded = [bytes[12], bytes[13], bytes[14], bytes[15]];
+    const blocked = classifyIpv4Octets(embedded, `${embedded.join(".")} via NAT64 ${ip}`, opts);
+    if (blocked)
+      return blocked;
+  }
+  if (bytes[0] === 32 && bytes[1] === 2) {
+    const embedded = [bytes[2], bytes[3], bytes[4], bytes[5]];
+    const blocked = classifyIpv4Octets(embedded, `${embedded.join(".")} via 6to4 ${ip}`, opts);
+    if (blocked)
+      return blocked;
+  }
+  if (bytes[0] === 253 && bytes[1] === 0 && bytes[2] === 14 && bytes[3] === 194 && bytes.subarray(4, 14).every((b) => b === 0) && bytes[14] === 2 && bytes[15] === 84) {
     return `Blocked AWS IPv6 metadata endpoint (${ip})`;
   }
-  const firstHextet = stripped.split(":")[0] ?? "";
-  if (/^fe[89ab]/i.test(firstHextet))
+  if (bytes[0] === 254 && (bytes[1] & 192) === 128)
     return `Blocked link-local IPv6 (${ip})`;
-  if (/^f[cd]/i.test(firstHextet))
+  if ((bytes[0] & 254) === 252)
     return `Blocked unique-local private IPv6 (${ip})`;
-  if (/^ff/i.test(firstHextet))
+  if (bytes[0] === 255)
     return `Blocked multicast IPv6 (${ip})`;
   return null;
 }
@@ -481,7 +641,8 @@ async function resolveAndValidateEgressTarget(rawHost, port, policy) {
   if (!host)
     return { ok: false, reason: "Empty target hostname" };
   const allowedLoopbackPorts = new Set((policy.allowLoopbackPorts ?? []).filter((p) => Number.isInteger(p) && p > 0));
-  const isLoopbackAlias = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "host.docker.internal" || host === "host.containers.internal";
+  const hostNoZone = host.split("%")[0];
+  const isLoopbackAlias = hostNoZone === "localhost" || hostNoZone === "host.docker.internal" || hostNoZone === "host.containers.internal" || isCanonicalLoopbackIp(hostNoZone);
   if (isLoopbackAlias) {
     if (allowedLoopbackPorts.has(port)) {
       return { ok: true, hostname: host, dialIp: "127.0.0.1", port, isLoopbackQa: true };
@@ -491,14 +652,14 @@ async function resolveAndValidateEgressTarget(rawHost, port, policy) {
       reason: `Loopback target ${host}:${port} is not in allowLoopbackPorts [${[...allowedLoopbackPorts].join(", ")}]`
     };
   }
-  if (net.isIP(host) !== 0) {
+  if (net.isIP(hostNoZone) !== 0) {
     const ipBlock = classifyBlockedEgressIp(host, { allowLoopback: false });
     if (ipBlock)
       return { ok: false, reason: ipBlock };
     if (!isDomainAllowed(host, policy.allowDomains)) {
       return { ok: false, reason: `Raw IP target '${host}' is not in allowDomains` };
     }
-    return { ok: true, hostname: host, dialIp: host, port, isLoopbackQa: false };
+    return { ok: true, hostname: host, dialIp: hostNoZone, port, isLoopbackQa: false };
   }
   if (!isDomainAllowed(host, policy.allowDomains)) {
     return { ok: false, reason: `Domain '${host}' is not in allowDomains` };
@@ -902,7 +1063,7 @@ async function forceRemoveSandboxContainer(engine, containerName, timeoutMs = SA
     return true;
   if (removal && !removal.timedOut) {
     const left = await askEngine([engine, "container", "inspect", "--format", "{{.Id}}", containerName], timeoutMs);
-    const isGone = left !== null && !left.timedOut && left.stdout.trim() === "" && (left.exitCode === 0 || left.stderr.trim() === "" || NO_SUCH_CONTAINER.test(left.stderr));
+    const isGone = left !== null && !left.timedOut && left.exitCode !== 0 && left.stdout.trim() === "" && NO_SUCH_CONTAINER.test(left.stderr);
     if (isGone)
       return true;
   }
@@ -1006,7 +1167,10 @@ async function prepareContainerSandboxInvocation(opts) {
     throw new SandboxUnavailableError("require_strict_network is set, and this step needs a network. The egress filter is only a setting that programs in the container may ignore (HTTPS_PROXY), so it does not count as strict. Set network.mode to none, or take require_strict_network away.");
   }
   const user = containerUserArgs({ engine, platform, rootless, uid: opts.uid, gid: opts.gid });
-  validateContainedEnv(opts.passEnv ?? [], {}, "factory.sandbox.pass_env");
+  if (opts.hostAllowEnv !== undefined)
+    validateHostEnvAllowlist(opts.passEnv ?? [], opts.hostAllowEnv, "factory.sandbox.pass_env");
+  else
+    validateContainedEnv(opts.passEnv ?? [], {}, "factory.sandbox.pass_env");
   const containerName = `sdd-sbx-${provider}-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`;
   const undo = [];
   const cleanup = async () => {
