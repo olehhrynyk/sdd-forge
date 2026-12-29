@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "The record of runs of a data reconciliation",
+  "description": "One line of runs.jsonl. A loader, or a person with `reconcile record-load`, adds a line for each load, and every comparison adds one for each group. Lines are only added, never changed. Moments have a time zone, and milliseconds at most.",
+  "anyOf": [{ "$ref": "#/$defs/load" }, { "$ref": "#/$defs/compare" }, { "$ref": "#/$defs/approve" }, { "$ref": "#/$defs/rehearsal" }],
+  "$defs": {
+    "Text": { "type": "string", "minLength": 1, "maxLength": 1000 },
+    "Run": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$", "description": "Names the run. The load and the comparison of one run can have the same name." },
+    "Group": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+    "Sha": { "type": "string", "minLength": 1, "maxLength": 100 },
+    "Moment": { "type": "string", "minLength": 1, "maxLength": 40 },
+    "Count": { "type": "integer", "minimum": 0 },
+    "State": { "enum": ["matched", "outdated", "different", "not-compared"] },
+    "load": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run", "kind", "mode", "group", "table", "started", "finished", "mapping"],
+      "properties": {
+        "run": { "$ref": "#/$defs/Run" },
+        "kind": { "const": "load" },
+        "mode": { "enum": ["full", "delta"] },
+        "group": { "$ref": "#/$defs/Group" },
+        "table": { "$ref": "#/$defs/Text", "description": "The table of the source, as in the mapping." },
+        "target": { "$ref": "#/$defs/Text", "description": "Needed when one table of the source becomes several tables of the target." },
+        "slices": { "type": "array", "items": { "type": "string" }, "description": "Years, months or days whose data was replaced. Without it, the load was about the whole table." },
+        "cut_off": { "$ref": "#/$defs/Moment", "description": "The moment the source was read as of. Tables of one group need the same one." },
+        "started": { "$ref": "#/$defs/Moment" },
+        "finished": { "$ref": "#/$defs/Moment" },
+        "mapping": { "$ref": "#/$defs/Sha" }
+      }
+    },
+    "compare": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run", "kind", "group", "started", "finished", "mapping", "state", "group_checks_state", "tables", "differences"],
+      "properties": {
+        "run": { "$ref": "#/$defs/Run" },
+        "kind": { "const": "compare" },
+        "group": { "$ref": "#/$defs/Group" },
+        "cut_off": { "$ref": "#/$defs/Moment" },
+        "started": { "$ref": "#/$defs/Moment", "description": "Before the first row was read. What was loaded later is not in the result." },
+        "finished": { "$ref": "#/$defs/Moment" },
+        "mapping": { "$ref": "#/$defs/Sha" },
+        "state": { "$ref": "#/$defs/State" },
+        "group_checks_state": { "$ref": "#/$defs/State", "description": "The relationships and figures of the group." },
+        "group_sha": { "$ref": "#/$defs/Sha", "description": "Which relationships and figures they were." },
+        "differences": { "$ref": "#/$defs/Count" },
+        "tables": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from", "to", "table_sha", "depth", "state"],
+            "properties": {
+              "from": { "$ref": "#/$defs/Text" },
+              "to": { "$ref": "#/$defs/Text" },
+              "table_sha": { "$ref": "#/$defs/Sha" },
+              "source_columns": { "type": "array", "items": { "$ref": "#/$defs/Text" } },
+              "source_schema_sha": { "$ref": "#/$defs/Sha" },
+              "new_columns": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/Text" }, "description": "Columns the source got since the last accepted comparison. They stopped the table." },
+              "depth": { "enum": ["structure", "totals", "rows"] },
+              "state": { "$ref": "#/$defs/State" },
+              "check_ms": { "$ref": "#/$defs/Count", "description": "How long this table took." },
+              "expected_hits": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["id", "rule_sha", "rows", "of"],
+                  "properties": {
+                    "id": { "$ref": "#/$defs/Text" },
+                    "rule_sha": { "$ref": "#/$defs/Sha" },
+                    "rows": { "$ref": "#/$defs/Count" },
+                    "of": { "$ref": "#/$defs/Count" },
+                    "approved_by": { "$ref": "#/$defs/Text" },
+                    "exceeded": { "const": true, "description": "More rows than at_most allows. The approval is open again." }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "approve": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run", "kind", "group", "from", "to", "table_sha", "approved_by", "because", "approved_at"],
+      "description": "A person renews an approval, for exactly one version of the table and its rule. Without a rule, it is about the whole mapping of the table.",
+      "properties": {
+        "run": { "$ref": "#/$defs/Run" },
+        "kind": { "const": "approve" },
+        "group": { "$ref": "#/$defs/Group" },
+        "from": { "$ref": "#/$defs/Text" },
+        "to": { "$ref": "#/$defs/Text" },
+        "table_sha": { "$ref": "#/$defs/Sha" },
+        "rule_id": { "$ref": "#/$defs/Text" },
+        "rule_sha": { "$ref": "#/$defs/Sha" },
+        "approved_by": { "$ref": "#/$defs/Text" },
+        "because": { "$ref": "#/$defs/Text" },
+        "approved_at": { "$ref": "#/$defs/Moment" }
+      }
+    },
+    "rehearsal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run", "kind", "started", "finished", "freeze_duration_ms", "groups"],
+      "properties": {
+        "run": { "$ref": "#/$defs/Run" },
+        "kind": { "const": "rehearsal" },
+        "started": { "$ref": "#/$defs/Moment" },
+        "finished": { "$ref": "#/$defs/Moment" },
+        "freeze_duration_ms": { "type": "integer", "minimum": 1, "description": "How long the source stood still: the last load, the final check and the switch." },
+        "groups": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/Group" } },
+        "notes": { "$ref": "#/$defs/Text" }
+      }
+    }
+  }
+}

@@ -77,8 +77,16 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
     ],
     toggle: [...GOAL_SWITCHES, TIE_BREAKER],
   },
-  // `mapping`, `out` and `cut-off` are those of `reconcile compare`. src/reconcile/command.ts reads them.
-  reconcile: { value: ["contract", "db", "initiative", "root", "mapping", "out", "cut-off"], toggle: ["schemas", "json", "no-audit"] },
+  // Everything from `mapping` on is for `reconcile compare` and the commands next to it. src/reconcile/command.ts says which command has which.
+  reconcile: {
+    value: [
+      "contract", "db", "initiative", "root", "mapping", "out", "cut-off", "run", "ledger", "started", "finished", "mode", "group", "table", "target",
+      "slices", "freeze-ms", "notes", "rule", "by", "because", "inventory", "lineage", "deps", "sf-lineage", "get-lineage", "dbt", "odcs", "manual",
+      "impact", "loader-config", "freeze-window", "rollback-plan",
+    ],
+    // `--schemas` alone is for the contract, and `inventory-sql --schemas A,B` names schemas.
+    toggle: ["schemas", "json", "no-audit", "rehearsal"],
+  },
   // Those of `odps compare`. src/data-product/command.ts reads them.
   odps: { value: ["since", "contracts", "exclude", "sarif"], toggle: ["strict", "json"] },
 };
@@ -101,10 +109,13 @@ export const ALL_FLAGS = new Set<string>([
   "spec-engines", "stage", "staged", "status", "stdin", "stop-at", "strict", "tags", "target", "task", "test-ids", "text", "timeout",
   "title", "token", "ts", "type", "unattended", "undo-tier", "update-baseline", "upgrade", "url", "use", "vcs", "vcs-transport",
   "verifier-driver", "web", "write-inbox", "yes",
+  // Of `reconcile`
+  "run", "ledger", "started", "finished", "mode", "table", "slices", "freeze-ms", "notes", "rule", "by", "because", "inventory", "lineage",
+  "deps", "sf-lineage", "get-lineage", "dbt", "odcs", "manual", "impact", "loader-config", "freeze-window", "rollback-plan", "rehearsal", "mapping", "cut-off",
 ]);
 
 /** These never take a value, so the word after them is an argument: `sdd fix --no-run "Wrong total"`. */
-export const SWITCHES = new Set(["no-run", "done", "yes", "dry-run", "continue", "private"]);
+export const SWITCHES = new Set(["no-run", "done", "yes", "dry-run", "continue", "private", "rehearsal"]);
 
 const GLOBAL_FLAGS = ["help", "h", "version"];
 /** These parse and validate their own arguments. */

@@ -1,0 +1,394 @@
+/**
+ * What the source has, and what happened to each object of it. The list comes from the dictionary of the
+ * database, never from a table, and nothing here prints a value of the data.
+ */
+import { Database } from "bun:sqlite";
+import { readColumns } from "./csv.ts";
+import { checkPlainFile, InputError } from "./files.ts";
+import type { Lineage } from "./lineage.ts";
+import type { ManualKind, Mapping } from "./mapping.ts";
+import { nameKey, printable, showName, type Engine } from "./names.ts";
+import { worst, type State } from "./report.ts";
+import { quoteText } from "./sql.ts";
+import type { RunStatus } from "./status.ts";
+
+export type ObjectKind = "table" | "view" | "materialized_view" | Exclude<ManualKind, "report" | "dynamic_sql">;
+export const isTableLike = (kind: string | undefined): boolean => kind === "table" || kind === "view" || kind === "materialized_view";
+
+export interface InventoryObject {
+  /** With its schema, where the database has schemas. */
+  name: string[];
+  kind: ObjectKind;
+  columns: Array<{ name: string; type: string; nullable: boolean }>;
+  primaryKey?: string[];
+  uniqueKeys: string[][];
+  foreignKeys: Array<{ columns: string[]; parent: string[]; parentColumns: string[] }>;
+  /** Its code builds SQL while it runs, so the dictionary does not know what it reads. */
+  dynamicSql: boolean;
+  /** Such as "grants, row policy" for rights. Never code. */
+  detail?: string;
+}
+
+export interface Inventory {
+  engine: Engine;
+  schemas: string[];
+  objects: InventoryObject[];
+  /** `to` reads or uses `from`. */
+  dependencies: Array<{ from: string[]; fromKind?: string; link?: string; to: string[]; toKind?: string }>;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Oracle: a query for its dictionary, and the reader of the result
+
+const FIELDS = ["ITEM", "OWNER", "OBJECT_NAME", "KIND", "PART", "POS", "DETAIL", "REF_OWNER", "REF_NAME", "REF_PART", "REF_KIND"] as const;
+type Field = (typeof FIELDS)[number];
+const END = "end";
+
+/** The schemas in the last line, so that a list of other schemas is not taken for this one. */
+export const schemaToken = (schemas: string[]): string => [...schemas].sort().map(encodeURIComponent).join(",");
+
+/** `EXECUTE` and `IMMEDIATE` can stand on two lines, and the dictionary has the code line by line. */
+const DYNAMIC_ORACLE = "(^|[^A-Z0-9_$#])(EXECUTE[[:space:]]+IMMEDIATE|EXECUTE[[:space:]]*$|DBMS_SQL)([^A-Z0-9_$#]|$)";
+const DYNAMIC = /(?:^|[^A-Z0-9_$#])(?:EXECUTE\s+IMMEDIATE|DBMS_SQL)(?:[^A-Z0-9_$#]|$)/i;
+/** Parts of tables and indexes, and kinds that have a dictionary view of their own below. */
+const NOT_LISTED = ["INDEX", "INDEX PARTITION", "INDEX SUBPARTITION", "TABLE PARTITION", "TABLE SUBPARTITION", "LOB", "LOB PARTITION", "LOB SUBPARTITION", "JOB", "DATABASE LINK"];
+/** Objects of Oracle itself. */
+const SYSTEM_OWNERS = ["SYS", "SYSTEM", "PUBLIC"];
+
+export function writeInventorySql(schemas: string[]): string {
+  if (schemas.length === 0) throw new InputError("The list needs at least one schema: 'source.schemas' in the mapping, or --schemas.");
+  const list = (texts: string[]) => texts.map(quoteText).join(", ");
+  const owners = list([...schemas].sort());
+  const select = (item: string, values: Partial<Record<Field, string>>, rest: string, distinct = false) =>
+    `SELECT ${distinct ? "DISTINCT " : ""}${FIELDS.map((f) => `${f === "ITEM" ? quoteText(item) : (values[f] ?? "''")} AS ${f}`).join(",\n  ")}\n ${rest}`;
+  const parts = [
+    select("object", { OWNER: "OWNER", OBJECT_NAME: "OBJECT_NAME", KIND: "OBJECT_TYPE" }, `FROM ALL_OBJECTS WHERE OWNER IN (${owners}) AND OBJECT_TYPE NOT IN (${list(NOT_LISTED)})`, true),
+    select("column", { OWNER: "OWNER", OBJECT_NAME: "TABLE_NAME", KIND: "DATA_TYPE", PART: "COLUMN_NAME", POS: "TO_CHAR(COLUMN_ID)", DETAIL: "NULLABLE" }, `FROM ALL_TAB_COLUMNS WHERE OWNER IN (${owners})`),
+    // A key that is switched off may have duplicates. A foreign key still says what belongs together.
+    select(
+      "key",
+      { OWNER: "C.OWNER", OBJECT_NAME: "C.TABLE_NAME", KIND: "C.CONSTRAINT_TYPE", PART: "K.COLUMN_NAME", POS: "TO_CHAR(K.POSITION)", DETAIL: "C.CONSTRAINT_NAME", REF_OWNER: "P.OWNER", REF_NAME: "P.TABLE_NAME", REF_PART: "P.COLUMN_NAME" },
+      `FROM ALL_CONSTRAINTS C
+ JOIN ALL_CONS_COLUMNS K ON K.OWNER = C.OWNER AND K.CONSTRAINT_NAME = C.CONSTRAINT_NAME AND K.TABLE_NAME = C.TABLE_NAME
+ LEFT JOIN ALL_CONS_COLUMNS P ON P.OWNER = C.R_OWNER AND P.CONSTRAINT_NAME = C.R_CONSTRAINT_NAME AND P.POSITION = K.POSITION
+ WHERE C.OWNER IN (${owners}) AND (C.CONSTRAINT_TYPE = 'R' OR (C.CONSTRAINT_TYPE IN ('P', 'U') AND C.STATUS = 'ENABLED'))`,
+    ),
+    select(
+      "dependency",
+      { OWNER: "OWNER", OBJECT_NAME: "NAME", KIND: "TYPE", REF_OWNER: "REFERENCED_OWNER", REF_NAME: "REFERENCED_NAME", REF_PART: "REFERENCED_LINK_NAME", REF_KIND: "REFERENCED_TYPE" },
+      `FROM ALL_DEPENDENCIES WHERE (OWNER IN (${owners}) OR REFERENCED_OWNER IN (${owners})) AND REFERENCED_OWNER NOT IN (${list(SYSTEM_OWNERS)})`,
+    ),
+    // Only that such code is there. The code itself stays where it is.
+    select("dynamic", { OWNER: "OWNER", OBJECT_NAME: "NAME", KIND: "TYPE" }, `FROM ALL_SOURCE WHERE OWNER IN (${owners}) AND REGEXP_LIKE(TEXT, ${quoteText(DYNAMIC_ORACLE)}, 'i')`, true),
+    select("link", { OWNER: "OWNER", OBJECT_NAME: "DB_LINK", KIND: "'DATABASE LINK'" }, `FROM ALL_DB_LINKS WHERE OWNER IN (${list([...new Set([...schemas, "PUBLIC"])].sort())})`),
+    select("job", { OWNER: "OWNER", OBJECT_NAME: "JOB_NAME", KIND: "'JOB'" }, `FROM ALL_SCHEDULER_JOBS WHERE OWNER IN (${owners})`),
+    select("right", { OWNER: "TABLE_SCHEMA", OBJECT_NAME: "TABLE_NAME", KIND: "'GRANT'" }, `FROM ALL_TAB_PRIVS WHERE TABLE_SCHEMA IN (${owners})`, true),
+    select("right", { OWNER: "OBJECT_OWNER", OBJECT_NAME: "OBJECT_NAME", KIND: "'POLICY'" }, `FROM ALL_POLICIES WHERE OBJECT_OWNER IN (${owners})`, true),
+    select(END, { DETAIL: quoteText(schemaToken(schemas)) }, "FROM DUAL"),
+  ];
+  return `-- All objects of ${printable(schemas.join(", "))}, for 'reconcile inventory'.
+-- It only reads the dictionary of Oracle, never a table and never the code of a procedure.
+-- It shows what this user may see. Run it as a user who may see everything in these schemas.
+-- Save the whole result as CSV with its header. The last line has to be '${END}'.
+SELECT ${FIELDS.join(", ")} FROM (
+${parts.join("\nUNION ALL\n")}
+) INVENTORY
+ORDER BY CASE WHEN ITEM = '${END}' THEN 1 ELSE 0 END, ITEM, OWNER, OBJECT_NAME, KIND, DETAIL, TO_NUMBER(NVL(POS, '0')), PART;
+`;
+}
+
+const ORACLE_KINDS: Record<string, ObjectKind> = {
+  TABLE: "table", VIEW: "view", "MATERIALIZED VIEW": "materialized_view", PROCEDURE: "procedure", FUNCTION: "function", PACKAGE: "package", "PACKAGE BODY": "package",
+  TRIGGER: "trigger", SEQUENCE: "sequence", SYNONYM: "synonym", JOB: "job", "DATABASE LINK": "db_link",
+};
+export const oracleKind = (type: string): ObjectKind => ORACLE_KINDS[type.trim().toUpperCase()] ?? "other";
+
+const ITEMS = ["object", "column", "key", "dependency", "dynamic", "link", "job", "right"];
+
+/** The rows of a JSON export, as a list or inside the usual wrappers of the clients. */
+function rowsOfJson(content: string, what: string): string[][] {
+  let value: unknown;
+  try {
+    value = JSON.parse(content);
+  } catch {
+    throw new InputError(`${what} is not JSON.`);
+  }
+  const inside = (v: unknown, key: string) => (typeof v === "object" && v !== null && key in v ? (v as Record<string, unknown>)[key] : undefined);
+  const first = inside(value, "results");
+  const rows = Array.isArray(value) ? value : (inside(value, "rows") ?? inside(Array.isArray(first) ? first[0] : undefined, "items"));
+  if (!Array.isArray(rows)) throw new InputError(`${what} has no list of rows.`);
+  return rows.map((row: unknown, i) => {
+    if (typeof row !== "object" || row === null || Array.isArray(row)) throw new InputError(`${what}: row ${i + 1} is not an object.`);
+    const cells = new Map(Object.entries(row).map(([k, v]) => [k.toUpperCase(), v === null || v === undefined ? "" : String(v)]));
+    if (!cells.has("ITEM")) throw new InputError(`${what}: row ${i + 1} has no ITEM.`);
+    return FIELDS.map((f) => cells.get(f) ?? "");
+  });
+}
+
+/** Reads the result of `writeInventorySql`. A list that is not complete would look as if nothing were missing. */
+export function parseInventory(content: string, what: string, expectedSchemas?: string[]): Inventory {
+  let rows: string[][];
+  const malformed = (row: number): never => {
+    throw new InputError(`${what} has a line that does not come from our query: number ${row} after the header.`);
+  };
+  if (/^﻿?\s*[[{]/.test(content)) rows = rowsOfJson(content, what);
+  else {
+    const csv = readColumns(content, FIELDS);
+    if (!csv) throw new InputError(`${what} has no header with ${FIELDS.join(", ")}. Save the result of 'reconcile inventory-sql' as CSV with its header.`);
+    if (!csv.closed) throw new InputError(`${what} is not complete: it ends inside a value.`);
+    const last = csv.rows.findIndex((r) => r[0]!.trim() === END);
+    const uneven = csv.uneven.find((n) => last === -1 || n <= last + 1);
+    if (uneven !== undefined) malformed(uneven);
+    rows = csv.rows;
+  }
+  const read = rows.map((r) => Object.fromEntries(FIELDS.map((f, i) => [f, f === "PART" || f === "OBJECT_NAME" ? r[i]! : r[i]!.trim()])) as Record<Field, string>);
+  const end = read.findIndex((r) => r.ITEM === END);
+  if (end === -1) throw new InputError(`${what} is not complete: the last line is missing. Many clients show only the first lines, so export all of them.`);
+  // A client can print how many rows there were. Another list behind the first one is something else.
+  if (read.slice(end + 1).some((r) => r.ITEM === END || ITEMS.includes(r.ITEM))) throw new InputError(`${what} has lines after its last line. Is it the result of one query?`);
+  const token = read[end]!.DETAIL;
+  if (token === "") malformed(end + 1);
+  let schemas: string[] = [];
+  try {
+    schemas = token.split(",").map(decodeURIComponent);
+  } catch {
+    malformed(end + 1);
+  }
+  if (expectedSchemas && schemaToken(expectedSchemas) !== schemaToken(schemas)) throw new InputError(`${what} is the list of other schemas (${schemas.join(", ")}), not of ${expectedSchemas.join(", ")}. Write the query again and run it.`);
+
+  const objects = new Map<string, InventoryObject>();
+  const keyOf = (name: string[], kind: ObjectKind) => JSON.stringify([name, kind]);
+  const add = (name: string[], kind: ObjectKind): InventoryObject => {
+    const known = objects.get(keyOf(name, kind));
+    if (known) return known;
+    const object: InventoryObject = { name, kind, columns: [], uniqueKeys: [], foreignKeys: [], dynamicSql: false };
+    objects.set(keyOf(name, kind), object);
+    return object;
+  };
+  const list = read.slice(0, end);
+  for (const [i, r] of list.entries()) {
+    if (!ITEMS.includes(r.ITEM) || r.OWNER === "" || r.OBJECT_NAME === "") malformed(i + 1);
+    if (!["dependency", "link"].includes(r.ITEM) && !schemas.includes(r.OWNER)) malformed(i + 1);
+    const name = [r.OWNER, r.OBJECT_NAME];
+    if (r.ITEM === "object" || r.ITEM === "job" || r.ITEM === "link") add(name, oracleKind(r.KIND));
+    else if (r.ITEM === "dynamic") add(name, oracleKind(r.KIND)).dynamicSql = true;
+    else if (r.ITEM === "right") {
+      const right = add(name, "right");
+      right.detail = [...new Set([...(right.detail?.split(", ") ?? []), r.KIND === "POLICY" ? "row policy" : "grants"])].sort().join(", ");
+    }
+  }
+  // Oracle lists the table behind a materialized view under the same name.
+  for (const { name, kind } of [...objects.values()]) if (kind === "materialized_view") objects.delete(keyOf(name, "table"));
+  const tableOf = (r: Record<Field, string>) => (["table", "materialized_view", "view"] as const).map((k) => objects.get(keyOf([r.OWNER, r.OBJECT_NAME], k))).find((o) => o);
+
+  const position = (r: Record<Field, string>) => Number(r.POS || 0);
+  const keys = new Map<string, Array<Record<Field, string>>>();
+  for (const [i, r] of list.entries()) {
+    if (r.ITEM === "column") {
+      if (r.PART === "") malformed(i + 1);
+      tableOf(r)?.columns.push({ name: r.PART, type: r.KIND, nullable: r.DETAIL !== "N" });
+    }
+    if (r.ITEM === "key") {
+      if (!["P", "U", "R"].includes(r.KIND) || r.PART === "") malformed(i + 1);
+      const id = JSON.stringify([r.OWNER, r.OBJECT_NAME, r.DETAIL]);
+      keys.set(id, [...(keys.get(id) ?? []), r]);
+    }
+  }
+  for (const rows of keys.values()) {
+    const sorted = [...rows].sort((a, b) => position(a) - position(b));
+    const [table, first] = [tableOf(sorted[0]!), sorted[0]!];
+    if (!table) continue;
+    const columns = sorted.map((r) => r.PART);
+    if (first.KIND === "P") table.primaryKey = columns;
+    else if (first.KIND === "U") table.uniqueKeys.push(columns);
+    // Without the rights for the parent, its name is empty.
+    else if (first.REF_NAME !== "") table.foreignKeys.push({ columns, parent: [first.REF_OWNER, first.REF_NAME], parentColumns: sorted.map((r) => r.REF_PART) });
+  }
+  const dependencies = list
+    .filter((r) => r.ITEM === "dependency")
+    .map((r) => ({ from: [r.REF_OWNER, r.REF_NAME].filter((p) => p !== ""), fromKind: r.REF_KIND, ...(r.REF_PART ? { link: r.REF_PART } : {}), to: [r.OWNER, r.OBJECT_NAME], toKind: r.KIND }))
+    .filter((d) => d.from.length > 0);
+  return { engine: "oracle", schemas, objects: [...objects.values()], dependencies };
+}
+
+// ---------------------------------------------------------------------------------------------------
+// SQLite
+
+export function readSqliteInventory(file: string): Inventory {
+  if (!checkPlainFile(file)) throw new InputError(`The source '${file}' does not exist.`);
+  const db = new Database(file, { readonly: true });
+  try {
+    const rows = <T>(sql: string, name: string) => db.query(sql).all(name) as T[];
+    const listed = db.query("SELECT type, name, tbl_name AS owner, sql FROM sqlite_master WHERE type IN ('table', 'view', 'trigger') AND name NOT LIKE 'sqlite~_%' ESCAPE '~' ORDER BY name, type").all() as Array<{ type: "table" | "view" | "trigger"; name: string; owner: string; sql: string | null }>;
+    const dependencies: Inventory["dependencies"] = [];
+    const primaryKeyOf = (table: string) =>
+      rows<{ name: string; pk: number }>("SELECT name, pk FROM pragma_table_info(?)", table)
+        .filter((c) => c.pk > 0)
+        .sort((a, b) => a.pk - b.pk)
+        .map((c) => c.name);
+    const objects = listed.map(({ type, name, owner, sql }): InventoryObject => {
+      const object: InventoryObject = { name: [name], kind: type, columns: [], uniqueKeys: [], foreignKeys: [], dynamicSql: type !== "table" && DYNAMIC.test(sql ?? "") };
+      if (type === "trigger") {
+        dependencies.push({ from: [owner], to: [name], toKind: "trigger" });
+        return object;
+      }
+      try {
+        object.columns = rows<{ name: string; type: string; notnull: number; pk: number }>('SELECT name, type, "notnull", pk FROM pragma_table_info(?)', name).map((c) => ({ name: c.name, type: c.type, nullable: c.notnull === 0 && c.pk === 0 }));
+      } catch {
+        // A view on a table that is gone. It is still an object of the source.
+        return object;
+      }
+      if (type === "view") return object;
+      const primary = primaryKeyOf(name);
+      if (primary.length > 0) object.primaryKey = primary;
+      for (const index of rows<{ name: string; unique: number; origin: string; partial: number }>('SELECT name, "unique", origin, partial FROM pragma_index_list(?) ORDER BY name', name)) {
+        if (index.unique !== 1 || index.partial === 1 || index.origin === "pk") continue;
+        const columns = rows<{ name: string | null }>("SELECT name FROM pragma_index_info(?) ORDER BY seqno", index.name).map((c) => c.name);
+        // An index on an expression has no name for it.
+        if (columns.every((c) => c !== null)) object.uniqueKeys.push(columns);
+      }
+      const foreign = new Map<number, Array<{ table: string; from: string; to: string | null }>>();
+      for (const f of rows<{ id: number; table: string; from: string; to: string | null }>('SELECT id, "table", "from", "to" FROM pragma_foreign_key_list(?) ORDER BY id, seq', name)) foreign.set(f.id, [...(foreign.get(f.id) ?? []), f]);
+      for (const parts of foreign.values()) {
+        const parent = parts[0]!.table;
+        // Without a column, the primary key of the parent is meant.
+        object.foreignKeys.push({ columns: parts.map((p) => p.from), parent: [parent], parentColumns: parts.map((p, i) => p.to ?? primaryKeyOf(parent)[i] ?? "") });
+      }
+      return object;
+    });
+    return { engine: "sqlite", schemas: [], objects, dependencies };
+  } finally {
+    db.close();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Coverage
+
+export type CoverageState = State | "out-of-scope";
+
+export interface CoveredObject {
+  object: string;
+  kind: string;
+  state: CoverageState;
+  because: string;
+  /** A person says that it is right. We have not tested it. */
+  handChecked?: true;
+  approvedBy?: string;
+  /** The latest comparison. */
+  run?: string;
+  comparedAt?: string;
+}
+
+export interface Coverage {
+  state: State;
+  objects: CoveredObject[];
+  notes: string[];
+}
+
+/** The same object, whether its schema was written or not. */
+export function objectKey(name: string[], engine: Engine, schemas: string[]): string {
+  if (engine === "sqlite") return nameKey(name.slice(-1), engine);
+  return nameKey(name.length === 1 && schemas.length === 1 ? [schemas[0]!, ...name] : name, engine);
+}
+
+const UNANSWERED = "It uses dynamic SQL, so its lineage is unknown until a person answers what it reads and writes.";
+
+/** Objects that reach dynamic SQL through what they use, with the name of the one that has it. */
+function dynamicThrough(inventory: Inventory, isAnswered: (key: string) => boolean): Map<string, string> {
+  const key = (name: string[]) => objectKey(name, inventory.engine, inventory.schemas);
+  const users = new Map<string, string[]>();
+  for (const { from, to, link } of inventory.dependencies) if (!link) users.set(key(from), [...(users.get(key(from)) ?? []), key(to)]);
+  const through = new Map<string, string>();
+  for (const object of inventory.objects) {
+    if (!object.dynamicSql || isAnswered(key(object.name))) continue;
+    const label = showName(object.name, inventory.engine);
+    const open = [...(users.get(key(object.name)) ?? [])];
+    while (open.length > 0) {
+      const next = open.pop()!;
+      if (through.has(next) || next === key(object.name)) continue;
+      through.set(next, label);
+      // What a person has answered is known, and so is what uses only that.
+      if (!isAnswered(next)) open.push(...(users.get(next) ?? []));
+    }
+  }
+  return through;
+}
+
+export interface CoverageOptions {
+  /** What the record of runs says about the tables of the mapping. */
+  runs?: RunStatus;
+  /** Adds consumers that the database does not know, such as reports. */
+  lineage?: Pick<Lineage, "unlistedObjects">;
+  /** Objects that belong to the target, when both are in one file. */
+  ignore?: string[][];
+}
+
+export function evaluateInventory(mapping: Mapping, inventory: Inventory, options: CoverageOptions = {}): Coverage {
+  const { engine, schemas } = inventory;
+  const key = (name: string[]) => objectKey(name, engine, schemas);
+  const label = (name: string[]) => showName(name, engine);
+  const objects: CoveredObject[] = [];
+  const notes: string[] = [];
+  const tables = mapping.groups.flatMap((g) => g.tables);
+  const ignored = new Set((options.ignore ?? []).map(key));
+  const seen = new Set<string>();
+  const usedChecks = new Set<Mapping["manualChecks"][number]>();
+  const checksOf = (name: string) => mapping.manualChecks.filter((m) => key(m.name) === name);
+  const isAnswered = (name: string) => checksOf(name).some((m) => m.approvedBy) || mapping.outOfScope.some((o) => o.approvedBy && key(o.name) === name);
+  const through = dynamicThrough(inventory, isAnswered);
+
+  const byHand = (check: Mapping["manualChecks"][number]): Pick<CoveredObject, "state" | "because" | "handChecked" | "approvedBy"> =>
+    check.approvedBy
+      ? { state: "matched", because: `Checked by hand, and not tested here: ${check.because}`, handChecked: true, approvedBy: check.approvedBy }
+      : { state: "not-compared", because: `Checked by hand (${check.because}), but nobody approved that.` };
+
+  for (const object of [...inventory.objects].sort((a, b) => (label(a.name) < label(b.name) ? -1 : label(a.name) > label(b.name) ? 1 : a.kind < b.kind ? -1 : 1))) {
+    const own = key(object.name);
+    if (ignored.has(own) && !tables.some((t) => key(t.from) === own)) continue;
+    const via = through.get(own);
+    const isDynamic = object.dynamicSql || via !== undefined;
+    const unanswered = via === undefined || object.dynamicSql ? UNANSWERED : `It uses ${via}, which has dynamic SQL, so its lineage is unknown until a person answers what that reads and writes.`;
+    const check = checksOf(own).filter((m) => m.kind === undefined || m.kind === object.kind || (m.kind === "dynamic_sql" && isDynamic)).sort((a, b) => Number(!!b.approvedBy) - Number(!!a.approvedBy))[0];
+    if (check) usedChecks.add(check);
+    const mapped = isTableLike(object.kind) ? tables.filter((t) => key(t.from) === own) : [];
+    const left = mapping.outOfScope.find((o) => key(o.name) === own);
+    if (mapped.length > 0 || left) seen.add(own);
+    const add = (rest: Omit<CoveredObject, "object" | "kind">) => objects.push({ object: label(object.name), kind: object.kind, ...rest });
+
+    if (mapped.length > 0) {
+      const groups = mapped.flatMap((t) => options.runs?.groups.find((g) => g.name === t.group) ?? []);
+      const status = mapped.map((t) => groups.find((g) => g.name === t.group)?.tables.find((s) => s.table === t.label && s.to === t.toLabel));
+      const open = isDynamic && !check?.approvedBy ? [unanswered] : [];
+      const because = [...open, ...status.flatMap((s) => (s ? s.because : ["No comparison of it is recorded."])), ...groups.flatMap((g) => g.because)];
+      const last = status.find((s) => s?.run);
+      add({
+        // A broken relationship is a difference of its tables too.
+        state: worst([...status.map((s): State => s?.state ?? "not-compared"), ...groups.map((g) => g.own), ...(open.length > 0 ? (["not-compared"] as const) : [])]),
+        because: because.length > 0 ? [...new Set(because)].join(" ") : "Compared, and nothing was loaded or changed since.",
+        ...(last?.run ? { run: last.run, comparedAt: last.comparedAt } : {}),
+      });
+    } else if (left && !check) add(left.approvedBy ? { state: "out-of-scope", because: left.because, approvedBy: left.approvedBy } : { state: "not-compared", because: "It is out of scope, but nobody approved that." });
+    else if (isDynamic) add(check ? byHand(check) : { state: "not-compared", because: unanswered });
+    else if (isTableLike(object.kind)) add({ state: "not-compared", because: check ? "It has rows, so a check by hand does not count. Put it in a group, or leave it out with an approval." : "The mapping does not mention it." });
+    else add(check ? byHand(check) : { state: "not-compared", because: `Listed for a check by hand or a parallel run${object.detail ? ` (${object.detail})` : ""}. Nobody has recorded one in 'manual_checks'.` });
+  }
+
+  for (const t of tables) {
+    if (seen.has(key(t.from))) continue;
+    seen.add(key(t.from));
+    objects.push({ object: t.label, kind: "table", state: "not-compared", because: "The mapping names it, and the list of the source does not have it. Is its schema missing, or a right to see it?" });
+  }
+  for (const o of mapping.outOfScope) if (!seen.has(key(o.name))) notes.push(`${o.label} is out of scope, but the source does not have it.`);
+  for (const check of mapping.manualChecks) {
+    if (usedChecks.has(check)) continue;
+    // The database does not know reports and applications. A procedure it does not know is a mistake in the mapping.
+    if (check.kind === undefined || check.kind === "report" || check.kind === "other") objects.push({ object: check.label, kind: check.kind ?? "other", ...byHand(check) });
+    else notes.push(`${check.label} (${check.kind}) is in 'manual_checks', but the source does not have it.`);
+  }
+  const listed = new Set(inventory.objects.map((o) => key(o.name)));
+  for (const { name, parts, kind } of options.lineage?.unlistedObjects ?? []) {
+    if (!listed.has(key(parts))) objects.push({ object: name, kind: kind ?? "other", state: "not-compared", because: "The lineage names it, and the mapping does not say what happens to it." });
+  }
+  return { state: worst(objects.flatMap((o) => (o.state === "out-of-scope" ? [] : [o.state]))), objects, notes };
+}

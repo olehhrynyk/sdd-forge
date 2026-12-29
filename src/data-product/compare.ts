@@ -133,6 +133,16 @@ function compareAllowedValues(before: unknown[] | undefined, after: unknown[] | 
   ];
 }
 
+/** Naming the sources for the first time says more about the same data. Other sources can mean other data. */
+function compareSourceObjects(before: unknown, after: unknown, what: string, path: Path): Change[] {
+  const read = (value: unknown) => [...new Set(Array.isArray(value) ? value.map(String) : [])].sort();
+  const [old, now] = [read(before), read(after)];
+  if (sameValue(old, now)) return [];
+  if (old.length === 0) return [{ kind: "detail", message: `${what} now says what it is calculated from: ${now.join(", ")}.`, path }];
+  if (now.length === 0) return [{ kind: "unclear", message: `${what} no longer says what it is calculated from. Before: ${old.join(", ")}.`, path }];
+  return [{ kind: "unclear", message: `${what} is calculated from other objects: ${now.join(", ")}, before ${old.join(", ")}. Its values can mean something else.`, path }];
+}
+
 const typeText = (value: unknown) => asText(value)?.toUpperCase().replace(/\s+/g, "");
 const enumValues = (raw: Obj) => (Array.isArray(raw.enum) ? entriesOf(raw.enum).map((e) => e.raw.value) : undefined);
 
@@ -169,6 +179,7 @@ function compareColumn(old: Column, now: Column, before: Column[], after: Column
   ] as const) {
     if (!same(a[field], b[field])) add("unclear", `${what} ${meaning}.`, field);
   }
+  changes.push(...compareSourceObjects(a.transformSourceObjects, b.transformSourceObjects, what, "transformSourceObjects" in b ? [...now.path, "transformSourceObjects"] : now.path));
   if (a.classification === undefined && b.classification !== undefined) add("compatible", `${what} is now classified as ${show(b.classification)}.`, "classification");
   else if (!same(a.classification, b.classification)) add("unclear", `${what}: classification changed from ${show(a.classification)} to ${show(b.classification)}. That can change who may read it.`, "classification");
   if (a.deprecated !== true && b.deprecated === true) add("compatible", `${what} is now deprecated.`, "deprecated");
@@ -176,7 +187,7 @@ function compareColumn(old: Column, now: Column, before: Column[], after: Column
   changes.push(...compareRules(a, b, what, now.path), ...compareRelationships(a, b, what, now.path));
 
   const handled = [
-    "name", "physicalName", "logicalType", "physicalType", "required", "unique", "primaryKey", "enum", "logicalTypeOptions", "transformLogic",
+    "name", "physicalName", "logicalType", "physicalType", "required", "unique", "primaryKey", "enum", "logicalTypeOptions", "transformSourceObjects", "transformLogic",
     "semanticType", "classification", "deprecated", "description", "quality", "relationships", "properties", "items", "map",
   ];
   const other = changedKeys(omit(a, handled), omit(b, handled));

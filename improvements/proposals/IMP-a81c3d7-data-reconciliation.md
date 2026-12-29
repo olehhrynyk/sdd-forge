@@ -11,7 +11,7 @@ created_at: "2026-12-23T10:15:00Z"
 
 # IMP-a81c3d7: Data reconciliation
 
-> **A plan from a discussion with the repository owner, not from the arena.** Step 1 is built: [the guide](../../docs/guides/data-reconciliation.md) says what works today. Each step is a change of its own that a person merges.
+> **A plan from a discussion with the repository owner, not from the arena.** Steps 1, 2 and 3 are built: [the guide](../../docs/guides/data-reconciliation.md) says what works today. Step 0 has not been done, so nothing here has run on a real Oracle or Snowflake. Each step is a change of its own that a person merges.
 
 ## 1. Goal
 
@@ -126,9 +126,9 @@ An SQL file that a person or a DBA runs with their own client lists every object
 
 ```yaml
 version: "1.0.0"
-source: {engine: oracle, schemas: [SALES]}      # schemas: step 2
+source: {engine: oracle, schemas: [SALES]}
 target: {engine: snowflake, database: ANALYTICS}
-max_parallel_reads: 8                # Step 3. For the loader and the comparison together
+max_parallel_reads: 8                # For the loader and the comparison together
 groups:                              # Tables that belong together: one cut-off, one result
   - name: orders
     tables:
@@ -136,7 +136,7 @@ groups:                              # Tables that belong together: one cut-off,
         to: MART.ORDERS
         key: [ORDER_ID]
         depth: rows                  # structure | totals | rows
-        load: {mode: delta, changed_by: UPDATED_AT, full_check: 7d}    # Step 3
+        load: {mode: delta, changed_by: UPDATED_AT, full_check: 7d}
         slices: {by: ORDER_DATE, size: month}
         totals: [{by: STATUS, sum: [AMOUNT]}]
         only_rows:
@@ -159,6 +159,7 @@ groups:                              # Tables that belong together: one cut-off,
         to: MART.CUSTOMERS
         key: [CUSTOMER_ID]
         load: {mode: full}
+        final_check: {depth: totals, because: "Forty minutes", approved_by: "data owner"}   # Only for the final switch
     relations:
       - {child: SALES.ORDERS.CUSTOMER_ID, parent: SALES.CUSTOMERS.CUSTOMER_ID}
     figures:
@@ -169,6 +170,11 @@ groups:                              # Tables that belong together: one cut-off,
 out_of_scope:
   - object: SALES.TMP_IMPORT
     because: "Emptied every night"
+    approved_by: "data owner"
+manual_checks:                       # What has no rows to compare
+  - object: SALES.CLOSE_MONTH
+    kind: procedure
+    because: "Parallel run in March"
     approved_by: "data owner"
 ```
 
@@ -224,6 +230,8 @@ The loader, or a person, adds one line for each load. Every comparison adds one 
 - **An approval can open again:** when more rows differ than `at_most` allows, or the rule or the mapping of the table has changed.
 - **Structure is compared first in every run.** When the source got a new column, the table stops there.
 - Without a line for a load, nobody can say what became outdated. Then the state is `not-compared`, not `matched`.
+- A comparison counts only when it started after the load had ended, and the latest one counts, also when an older one was better.
+- An approval that opened again is closed by a line of its own (`kind: approve`), for exactly one version of the rule and the table. The name in the mapping is not enough.
 
 ### The final switch
 
@@ -269,8 +277,8 @@ Steps 3 to 6 repeat for every load. Exit codes as in black-box QA: `0` everythin
 |---|---|
 | 0. **Try Snowflake's validator and loader** on a small Oracle database with known errors: the four of section 2, one for each line of section 3, and the repeated loads of section 8. Note what the result files look like and what it costs | An Oracle test database and a Snowflake test account |
 | 1. **Built.** The core in `src/reconcile/`: mapping, states, groups of differences, report, writing our SQL and comparing the two results. A small row comparison for SQLite, which replaces `reconcileSourceToTarget` and lets the tests run without any account | - |
-| 2. Inventory, lineage and plan: the SQL file for Oracle, `ALL_DEPENDENCIES`, the lineage export and dbt. `transformSourceObjects` in our contract templates | 1 |
-| 3. Repeated loads: the record, `outdated`, groups, approvals that open again, warnings about the loader, the plan for the switch | 1, 2 |
+| 2. **Built.** Inventory, lineage and plan: the SQL file for Oracle, `ALL_DEPENDENCIES`, the lineage export and dbt. `transformSourceObjects` in our contract templates | 1 |
+| 3. **Built.** Repeated loads: the record, `outdated`, groups, approvals that open again, warnings about the loader, the plan for the switch | 1, 2 |
 | 4. Oracle to Snowflake: write the configuration, read the result, add what was left out | 0, 1 |
 | 5. The standalone skill, with the build and check that `black-box-qa` has, and `/sdd-reconcile` on the same program | 1 to 4 |
 | 6. reladiff, then other pairs | 4 |

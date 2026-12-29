@@ -12,6 +12,7 @@ import { formatPath } from "../data-product/check.ts";
 import { SchemaValidator, type Path } from "../data-product/json-schema.ts";
 import { parseYaml, YamlError } from "../data-product/yaml.ts";
 import { canBeApproved } from "./changes.ts";
+import { readDuration } from "./moments.ts";
 import { nameKey, parseName, type Engine } from "./names.ts";
 
 export const MAPPING_FILE = "reconcile.yaml";
@@ -28,6 +29,10 @@ export interface Side {
   engine: Engine;
   /** Absolute. Only SQLite. */
   path?: string;
+  /** Only Snowflake: the database of names that have only a schema and a table. */
+  database?: string;
+  /** Only the source: the schemas whose objects all have to be accounted for. */
+  schemas?: string[];
 }
 
 export interface Approval {
@@ -43,9 +48,34 @@ export interface Expected extends Approval {
   /** A number of rows, or a share of all rows from 0 to 1. */
   atMost?: { rows: number } | { share: number };
   atMostText?: string;
+  /** Changes with everything in the rule, so an approval belongs to one version of it. */
+  sha: string;
+}
+
+export interface Load {
+  mode: "full" | "delta";
+  /** A column of the source. The comparison never uses it to choose rows. */
+  changedBy?: string;
+  fullCheckMs?: number;
+  fullCheckText?: string;
+}
+
+export const MANUAL_KINDS = ["procedure", "function", "package", "trigger", "job", "db_link", "sequence", "synonym", "right", "report", "dynamic_sql", "other"] as const;
+export type ManualKind = (typeof MANUAL_KINDS)[number];
+
+export interface ManualCheck extends Approval {
+  label: string;
+  name: string[];
+  kind?: ManualKind;
 }
 
 export interface TableMapping {
+  /** With both keys, the identity of the table: one source can become several targets. */
+  group: string;
+  sourceKey: string;
+  targetKey: string;
+  /** Changes with everything that decides how this table is compared. */
+  sha: string;
   /** The name of the source as the person wrote it. Reports use it. */
   label: string;
   toLabel: string;
@@ -58,6 +88,9 @@ export interface TableMapping {
   totals: Array<{ by: string; size?: SliceSize; sum: string[]; tolerance: number }>;
   onlyRows?: Approval & { source?: string; target?: string };
   expected: Expected[];
+  load?: Load;
+  /** What the final switch may do with less depth. No other run uses it. */
+  finalCheck?: Approval & { depth: Exclude<Depth, "rows"> };
   /** Columns of the source that are left out on purpose. */
   skipped: Array<Approval & { column: string }>;
   /** Columns of the source that have another name in the target. */
@@ -79,6 +112,8 @@ export interface Figure {
 
 export interface Group {
   name: string;
+  /** Changes with the relationships and the figures. */
+  sha: string;
   tables: TableMapping[];
   relations: Relation[];
   figures: Figure[];
@@ -91,6 +126,8 @@ export interface Mapping {
   target: Side;
   groups: Group[];
   outOfScope: Array<Approval & { label: string; name: string[] }>;
+  manualChecks: ManualCheck[];
+  maxParallelReads?: number;
 }
 
 const validate = new SchemaValidator(mappingSchema as never, "a mapping");
@@ -104,12 +141,15 @@ interface RawTable {
   columns?: Record<string, string>;
   only_rows?: { source?: string; target?: string; because: string; approved_by?: string };
   slices?: { by: string; size: SliceSize };
+  load?: { mode: Load["mode"]; changed_by?: string; full_check?: string };
+  final_check?: { depth: Exclude<Depth, "rows">; because: string; approved_by?: string };
   totals?: Array<{ by: string; size?: SliceSize; sum?: string[]; tolerance?: number }>;
   expected?: Array<{ id: string; column: string; pairs?: Expected["pairs"]; change?: string; at_most?: number | string; because: string; approved_by?: string }>;
 }
 interface RawMapping {
-  source: { engine: Engine; path?: string; database?: string };
-  target: { engine: Engine; path?: string; database?: string };
+  source: { engine: Engine; path?: string; database?: string; schemas?: string[] };
+  target: { engine: Engine; path?: string; database?: string; schemas?: string[] };
+  max_parallel_reads?: number;
   groups: Array<{
     name: string;
     tables: RawTable[];
@@ -117,6 +157,7 @@ interface RawMapping {
     figures?: Array<{ name: string; source_sql: string; target_sql: string; tolerance?: number }>;
   }>;
   out_of_scope?: Array<{ object: string; because: string; approved_by?: string }>;
+  manual_checks?: Array<{ object: string; kind?: ManualKind; because: string; approved_by?: string }>;
 }
 
 /** Our queries put this SQL into brackets. What closes them, or starts another statement, would quietly change what is compared. */
@@ -139,6 +180,56 @@ export const usedColumns = (t: TableMapping): string[] => [
   ...t.totals.flatMap((x) => [x.by, ...x.sum]),
   ...t.expected.map((e) => e.column),
 ];
+
+/** Every column of the source that the mapping names, except those it leaves out. */
+export const namedColumns = (t: TableMapping): string[] => [...usedColumns(t), ...(t.load?.changedBy ? [t.load.changedBy] : []), ...t.renamed.map((r) => r.from)];
+
+/** The same content gives the same text, whatever the order of the fields. */
+function stable(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
+  if (typeof value !== "object" || value === null) return JSON.stringify(value) ?? "null";
+  const fields = Object.entries(value).filter(([, v]) => v !== undefined).sort(([a], [b]) => (a < b ? -1 : 1));
+  return `{${fields.map(([k, v]) => `${JSON.stringify(k)}:${stable(v)}`).join(",")}}`;
+}
+/** 16 hexadecimal digits of a SHA-256. */
+export const shaOf = (value: unknown): string => crypto.createHash("sha256").update(stable(value)).digest("hex").slice(0, 16);
+
+const inOrder = <T>(items: T[]): T[] => [...items].sort((a, b) => (stable(a) < stable(b) ? -1 : 1));
+
+/** Runs when it is known which columns are left out. The order of the lines in the file does not matter, except in the key. */
+function fingerprint(table: TableMapping, { source: { engine: source, path: sourceFile }, target: { engine: target, path: targetFile } }: Pick<RawMapping, "source" | "target">): void {
+  const from = (c: string) => nameKey([c], source);
+  for (const e of table.expected) {
+    e.sha = shaOf({ id: e.id, column: from(e.column), pairs: e.pairs && inOrder(e.pairs), change: e.change, atMost: e.atMost, because: e.because, approvedBy: e.approvedBy });
+  }
+  table.sha = shaOf({
+    from: table.sourceKey,
+    to: table.targetKey,
+    // Another file has other data, also when its tables have the same names.
+    files: [sourceFile, targetFile],
+    key: table.key.map((k) => [from(k.column), k.type]),
+    depth: table.depth,
+    because: table.because,
+    columns: inOrder(table.renamed.map((r) => [from(r.from), nameKey([r.to], target)])),
+    onlyRows: table.onlyRows,
+    slices: table.slices && [from(table.slices.by), table.slices.size],
+    totals: inOrder(table.totals.map((t) => ({ by: from(t.by), size: t.size, sum: t.sum.map(from).sort(), tolerance: t.tolerance }))),
+    load: table.load && { mode: table.load.mode, changedBy: table.load.changedBy && from(table.load.changedBy), fullCheckMs: table.load.fullCheckMs },
+    skipped: inOrder(table.skipped.map((s) => ({ column: from(s.column), because: s.because, approvedBy: s.approvedBy }))),
+    expected: table.expected.map((e) => e.sha).sort(),
+  });
+}
+
+/** The tables that a name of the source, and if given one of the target, means. Throws when it is not a name. */
+export function findTables(mapping: Mapping, table: string, target?: string): TableMapping[] {
+  const keyOf = (which: "source" | "target", text: string) => {
+    const { engine, database } = mapping[which];
+    const parts = parseName(text, engine);
+    return nameKey(database && parts.length === 2 ? [database, ...parts] : parts, engine);
+  };
+  const [from, to] = [keyOf("source", table), target === undefined ? undefined : keyOf("target", target)];
+  return mapping.groups.flatMap((g) => g.tables).filter((t) => t.sourceKey === from && (to === undefined || t.targetKey === to));
+}
 
 /** The name a column of the source has in the target. */
 export function targetColumn(table: TableMapping, column: string, source: Engine): string {
@@ -191,11 +282,20 @@ export function readMapping(file: string): Mapping {
   };
 
   const side = (which: "source" | "target"): Side => {
-    const { engine, path: dbPath, database } = raw[which];
+    const { engine, path: dbPath, database, schemas } = raw[which];
     if (engine === "sqlite" && !dbPath) fail([which], "sqlite needs the path of the file.");
     if (engine !== "sqlite" && dbPath) fail([which, "path"], "Only sqlite has a path.");
     if (engine !== "snowflake" && database) fail([which, "database"], "Only snowflake has a database.");
-    return { engine, ...(dbPath ? { path: path.resolve(folder, dbPath) } : {}) };
+    if (schemas && which === "target") fail([which, "schemas"], "Only the source has schemas: they say which objects have to be accounted for.");
+    if (schemas && engine === "sqlite") fail([which, "schemas"], "sqlite has no schemas. All tables and views of the file count.");
+    const names = schemas?.map((s, i) => {
+      const parts = name(s, engine, [which, "schemas", i]);
+      return parts.length === 1 ? parts[0]! : fail([which, "schemas", i], `'${s}' has to be the name of one schema.`);
+    });
+    if (names) once(names, (n) => nameKey([n], engine), (i) => [which, "schemas", i], (n) => `${n} is there twice.`);
+    const parts = database === undefined ? undefined : name(database, engine, [which, "database"]);
+    if (parts && parts.length !== 1) fail([which, "database"], `'${database}' has to be the name of one database.`);
+    return { engine, ...(dbPath ? { path: path.resolve(folder, dbPath) } : {}), ...(parts ? { database: parts[0]! } : {}), ...(names ? { schemas: names } : {}) };
   };
   const source = side("source");
   const target = side("target");
@@ -204,8 +304,8 @@ export function readMapping(file: string): Mapping {
   }
   /** With the database in front, so that one table always has one name. */
   const complete = (which: "source" | "target", parts: string[]): string[] => {
-    const { engine, database } = raw[which];
-    return database && parts.length === 2 ? [...name(database, engine, [which, "database"]), ...parts] : parts;
+    const { database } = which === "source" ? source : target;
+    return database && parts.length === 2 ? [database, ...parts] : parts;
   };
   const tableName = (which: "source" | "target", text: string, at: Path): string[] => {
     const { engine } = raw[which];
@@ -215,13 +315,30 @@ export function readMapping(file: string): Mapping {
   const sourceKey = (parts: string[]) => nameKey(parts, source.engine);
   const targetKey = (parts: string[]) => nameKey(parts, target.engine);
 
-  const readTable = (t: RawTable, at: Path): TableMapping => {
+  const readLoad = (load: NonNullable<RawTable["load"]>, at: Path): Load => {
+    if (load.mode === "full") {
+      const extra = load.changed_by !== undefined ? "changed_by" : load.full_check !== undefined ? "full_check" : undefined;
+      if (extra) fail([...at, extra], `'${extra}' is only for the mode 'delta'. A full load brings every row, and its check looks at every row.`);
+      return { mode: "full" };
+    }
+    if (load.changed_by === undefined) return fail(at, "A delta load needs 'changed_by', the column that says when a row changed.");
+    const ms = load.full_check === undefined ? undefined : readDuration(load.full_check, "hdw");
+    if (load.full_check !== undefined && ms === undefined) fail([...at, "full_check"], `'${load.full_check}' is too long.`);
+    return { mode: "delta", changedBy: column(load.changed_by, source.engine, [...at, "changed_by"]), fullCheckMs: ms, fullCheckText: load.full_check };
+  };
+
+  const readTable = (t: RawTable, group: string, at: Path): TableMapping => {
     const col = (text: string, ...rest: Path) => column(text, source.engine, [...at, ...rest]);
+    const [from, to] = [tableName("source", t.from, [...at, "from"]), tableName("target", t.to, [...at, "to"])];
     const table: TableMapping = {
+      group,
+      sourceKey: sourceKey(from),
+      targetKey: targetKey(to),
+      sha: "",
       label: t.from,
       toLabel: t.to,
-      from: tableName("source", t.from, [...at, "from"]),
-      to: tableName("target", t.to, [...at, "to"]),
+      from,
+      to,
       key: (t.key ?? []).map((k, i) => (typeof k === "string" ? { column: col(k, "key", i), type: "text" } : { column: col(k.column, "key", i), type: k.type })),
       depth: t.depth ?? "rows",
       because: t.because,
@@ -235,6 +352,8 @@ export function readMapping(file: string): Mapping {
       onlyRows: t.only_rows && { source: t.only_rows.source, target: t.only_rows.target, because: t.only_rows.because, approvedBy: t.only_rows.approved_by },
       renamed: Object.entries(t.columns ?? {}).map(([from, to]) => ({ from: col(from, "columns", from), to: column(to, target.engine, [...at, "columns", from]) })),
       skipped: [],
+      load: t.load && readLoad(t.load, [...at, "load"]),
+      finalCheck: t.final_check && { depth: t.final_check.depth, because: t.final_check.because, approvedBy: t.final_check.approved_by },
       expected: (t.expected ?? []).map((e, i) => {
         const here: Path = [...at, "expected", i];
         if (e.change !== undefined && !canBeApproved(e.change)) {
@@ -251,6 +370,7 @@ export function readMapping(file: string): Mapping {
           atMostText: e.at_most === undefined ? undefined : typeof e.at_most === "string" ? e.at_most : `${e.at_most} rows`,
           because: e.because,
           approvedBy: e.approved_by,
+          sha: "",
         };
       }),
     };
@@ -260,6 +380,9 @@ export function readMapping(file: string): Mapping {
     }
     if (table.depth !== "rows" && !table.because) fail([...at, "depth"], "Comparing less than the rows needs a reason in 'because'.");
     if (table.depth !== "rows" && table.expected.length > 0) fail([...at, "expected"], "Expected differences are counted by row, so they need the depth 'rows'.");
+    if (table.load?.mode === "delta" && table.key.length === 0) fail([...at, "load"], "A delta load needs a key: without it, a changed row cannot replace the old one.");
+    if (table.load?.fullCheckMs && table.depth !== "rows") fail([...at, "load", "full_check"], "A full check compares the rows, so it needs the depth 'rows'.");
+    if (table.finalCheck && (table.depth === "structure" || table.depth === table.finalCheck.depth)) fail([...at, "final_check"], `The depth is '${table.depth}' already, so the final check cannot do less.`);
     if (table.key.length === 0 && table.expected.some((e) => e.change)) fail([...at, "expected"], "A kind of change can only be seen with a key: without it, nobody knows which rows belong together.");
     once(table.key, (k) => sourceKey([k.column]), (i) => [...at, "key", i], (k) => `${k.column} is in the key twice.`);
     once(table.renamed, (r) => sourceKey([r.from]), () => [...at, "columns"], (r) => `${r.from} is there twice.`);
@@ -297,15 +420,16 @@ export function readMapping(file: string): Mapping {
 
   const groups = raw.groups.map((g, gi): Group => {
     const at: Path = ["groups", gi];
-    const tables = g.tables.map((t, i) => readTable(t, [...at, "tables", i]));
+    const tables = g.tables.map((t, i) => readTable(t, g.name, [...at, "tables", i]));
     const end = (text: string, where: Path) => {
       const parts = name(text, source.engine, where);
       const owner = sourceKey(complete("source", parts.slice(0, -1)));
       const table = tables.find((t) => sourceKey(t.from) === owner);
       return table ? { table, column: parts.at(-1)! } : fail(where, `'${text}' has to be a column of a table in this group, such as ${tables[0]!.label}.ID.`);
     };
-    return {
+    const group: Group = {
       name: g.name,
+      sha: "",
       tables,
       relations: (g.relations ?? []).map((r, i) => ({
         label: `${r.child} in ${r.parent}`,
@@ -319,6 +443,9 @@ export function readMapping(file: string): Mapping {
         tolerance: f.tolerance ?? 0,
       })),
     };
+    const place = (e: Relation["child"]) => [e.table.sourceKey, e.table.targetKey, nameKey([e.column], source.engine)];
+    group.sha = shaOf({ relations: inOrder(group.relations.map((r) => [place(r.child), place(r.parent)])), figures: inOrder(group.figures) });
+    return group;
   });
   once(groups, (g) => g.name, (i) => ["groups", i, "name"], (g) => `There are two groups called '${g.name}'.`);
   const all = groups.flatMap((g, gi) => g.tables.map((table, i) => ({ table, at: ["groups", gi, "tables", i] as Path })));
@@ -339,8 +466,20 @@ export function readMapping(file: string): Mapping {
   once(outOfScope, (o) => sourceKey(o.name), () => ["out_of_scope"], (o) => `${o.label} is there twice.`);
   for (const { table, at } of all) {
     const skipped = new Set(table.skipped.map((s) => sourceKey([s.column])));
-    const used = [...usedColumns(table), ...table.renamed.map((r) => r.from)].find((c) => skipped.has(sourceKey([c])));
+    const used = namedColumns(table).find((c) => skipped.has(sourceKey([c])));
     if (used) fail(at, `${used} is out of scope, and used here.`);
+    fingerprint(table, raw);
   }
-  return { sha: hash.digest("hex").slice(0, 16), source, target, groups, outOfScope };
+
+  const manualChecks = (raw.manual_checks ?? []).map((m, i): ManualCheck => {
+    const at: Path = ["manual_checks", i, "object"];
+    const parts = name(m.object, source.engine, at);
+    const object = sourceKey(complete("source", parts));
+    // A trigger can have the name of its table, so an entry that says its kind is not about the table.
+    if (!m.kind && all.some((t) => t.table.sourceKey === object)) fail(at, `${m.object} is also in a group. Say in 'kind' what is checked by hand.`);
+    if (!m.kind && outOfScope.some((o) => sourceKey(complete("source", o.name)) === object)) fail(at, `${m.object} is also out of scope.`);
+    return { label: m.object, name: parts, kind: m.kind, because: m.because, approvedBy: m.approved_by };
+  });
+  once(manualChecks, (m) => `${sourceKey(m.name)} ${m.kind ?? ""}`, (i) => ["manual_checks", i], (m) => `${m.label} is there twice.`);
+  return { sha: hash.digest("hex").slice(0, 16), source, target, groups, outOfScope, manualChecks, ...(raw.max_parallel_reads ? { maxParallelReads: raw.max_parallel_reads } : {}) };
 }

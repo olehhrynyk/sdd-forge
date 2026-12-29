@@ -9,6 +9,7 @@
     "version": { "enum": ["1.0.0"] },
     "source": { "$ref": "#/$defs/Side" },
     "target": { "$ref": "#/$defs/Side" },
+    "max_parallel_reads": { "type": "integer", "minimum": 1, "description": "How many reads the source can take at once, for the loader and the comparison together. It is a limit for the plan: nobody can enforce it on another loader." },
     "groups": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/Group" } },
     "out_of_scope": {
       "type": "array",
@@ -20,6 +21,24 @@
         "properties": {
           "object": { "$ref": "#/$defs/Name", "description": "A table or view of the source, or a column of a mapped table: ORDERS.NOTE." },
           "because": { "$ref": "#/$defs/Text" },
+          "approved_by": { "$ref": "#/$defs/Text" }
+        }
+      }
+    },
+    "manual_checks": {
+      "type": "array",
+      "description": "Objects without rows to compare, which a person checks by hand or with a parallel run. They count only with approved_by.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["object", "because"],
+        "properties": {
+          "object": { "$ref": "#/$defs/Name", "description": "A procedure, a job, a report: SALES.CLOSE_MONTH, or \"Monthly revenue\" in double quotes." },
+          "kind": {
+            "enum": ["procedure", "function", "package", "trigger", "job", "db_link", "sequence", "synonym", "right", "report", "dynamic_sql", "other"],
+            "description": "Needed when a mapped table has the same name. dynamic_sql: a person has answered what the code of this object reads and writes."
+          },
+          "because": { "$ref": "#/$defs/Text", "description": "What was checked, and how." },
           "approved_by": { "$ref": "#/$defs/Text" }
         }
       }
@@ -39,7 +58,8 @@
       "properties": {
         "engine": { "enum": ["sqlite", "oracle", "snowflake"] },
         "path": { "$ref": "#/$defs/Text", "description": "Only for sqlite: the file, from the folder of the mapping." },
-        "database": { "$ref": "#/$defs/Name", "description": "Only for snowflake: put in front of names that have only a schema and a table." }
+        "database": { "$ref": "#/$defs/Name", "description": "Only for snowflake: put in front of names that have only a schema and a table." },
+        "schemas": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/Name" }, "description": "Only for the source, and not for sqlite: the schemas whose objects all have to be accounted for." }
       }
     },
     "Group": {
@@ -126,6 +146,28 @@
           "properties": {
             "source": { "$ref": "#/$defs/Text" },
             "target": { "$ref": "#/$defs/Text" },
+            "because": { "$ref": "#/$defs/Text" },
+            "approved_by": { "$ref": "#/$defs/Text" }
+          }
+        },
+        "load": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "description": "How the table is loaded again and again. The comparison never uses changed_by to choose rows.",
+          "properties": {
+            "mode": { "enum": ["full", "delta"], "description": "delta needs a key and changed_by." },
+            "changed_by": { "$ref": "#/$defs/Name", "description": "Only for delta: the column of the source that says when a row changed." },
+            "full_check": { "type": "string", "pattern": "^[1-9]\\d*[hdw]$", "description": "Only for delta: how old the last comparison of all rows may be, such as 7d. A missed update shows neither in the counts nor in the keys." }
+          }
+        },
+        "final_check": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["depth", "because"],
+          "description": "Only for the final switch, when the time is too short for all rows. Every other run keeps its depth.",
+          "properties": {
+            "depth": { "enum": ["totals", "structure"] },
             "because": { "$ref": "#/$defs/Text" },
             "approved_by": { "$ref": "#/$defs/Text" }
           }

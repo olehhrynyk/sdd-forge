@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 72ca87821c7291ac4e3db4a2b5a11cf2f4d440a680b6cf489d4147d18f849da2
-// body-sha256: 823352c15551d8feb31415811a74c666b02357d6cab1d6e8251b96832bf70725
+// source-sha256: 9b2a18313b21653b52cd34a1b372beaea3bfaea0d31e3d6fb4f689e3157ed031
+// body-sha256: 3a969e068386096b317699cf0eb7a4c4a329080067af665da6a227b740a0afc0
 // bun-version: 1.3.14
 // src/data-product/command.ts
 import fs5 from "node:fs";
@@ -13363,6 +13363,17 @@ function compareAllowedValues(before, after, what, path2) {
     ...removed.length > 0 ? [{ kind: "compatible", message: `${what} can no longer be ${removed.join(", ")}.`, path: path2 }] : []
   ];
 }
+function compareSourceObjects(before, after, what, path2) {
+  const read = (value) => [...new Set(Array.isArray(value) ? value.map(String) : [])].sort();
+  const [old, now] = [read(before), read(after)];
+  if (sameValue(old, now))
+    return [];
+  if (old.length === 0)
+    return [{ kind: "detail", message: `${what} now says what it is calculated from: ${now.join(", ")}.`, path: path2 }];
+  if (now.length === 0)
+    return [{ kind: "unclear", message: `${what} no longer says what it is calculated from. Before: ${old.join(", ")}.`, path: path2 }];
+  return [{ kind: "unclear", message: `${what} is calculated from other objects: ${now.join(", ")}, before ${old.join(", ")}. Its values can mean something else.`, path: path2 }];
+}
 var typeText = (value) => asText(value)?.toUpperCase().replace(/\s+/g, "");
 var enumValues = (raw) => Array.isArray(raw.enum) ? entriesOf(raw.enum).map((e) => e.raw.value) : undefined;
 function compareColumn(old, now, before, after, table) {
@@ -13406,6 +13417,7 @@ function compareColumn(old, now, before, after, table) {
     if (!same(a[field], b[field]))
       add("unclear", `${what} ${meaning}.`, field);
   }
+  changes.push(...compareSourceObjects(a.transformSourceObjects, b.transformSourceObjects, what, "transformSourceObjects" in b ? [...now.path, "transformSourceObjects"] : now.path));
   if (a.classification === undefined && b.classification !== undefined)
     add("compatible", `${what} is now classified as ${show2(b.classification)}.`, "classification");
   else if (!same(a.classification, b.classification))
@@ -13425,6 +13437,7 @@ function compareColumn(old, now, before, after, table) {
     "primaryKey",
     "enum",
     "logicalTypeOptions",
+    "transformSourceObjects",
     "transformLogic",
     "semanticType",
     "classification",

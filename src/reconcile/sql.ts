@@ -7,6 +7,7 @@
  */
 import { checksOf, dateLength, NO_VALUE, sideOf, type Check } from "./checks.ts";
 import type { Group, KeyType, Mapping, SliceSize } from "./mapping.ts";
+import { readMoment } from "./moments.ts";
 import { printable, quoteName, type Engine } from "./names.ts";
 
 type Server = Exclude<Engine, "sqlite">;
@@ -43,7 +44,7 @@ const DIALECTS: Record<Server, Dialect> = {
   },
 };
 
-const quoteText = (text: string) => `'${text.replaceAll("'", "''")}'`;
+export const quoteText = (text: string) => `'${text.replaceAll("'", "''")}'`;
 
 /** The text that is hashed for a key. NULL and the border between two columns stay visible. */
 const keyText = (parts: string[]) => parts.map((p) => `CASE WHEN ${p} IS NULL THEN 'N' ELSE 'V' || ${p} END`).join("\n    || CHR(31) || ");
@@ -96,7 +97,27 @@ function select(check: Check, which: "source" | "target", mapping: Mapping, sql:
 
 export const END = "end";
 
-export function writeSql(mapping: Mapping, group: Group, which: "source" | "target"): string {
+/** Which run a query belongs to, and which moment it shows. Without both, its result only says its mapping. */
+export interface Tracking {
+  /** As in the record of runs: letters, digits and `. _ : -`. */
+  run?: string;
+  cutOff?: string;
+}
+const NOTHING = "-";
+export const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
+/** No part has a slash, and no separator of a CSV file is in it. */
+const writeTracking = (sha: string, group: string, side: string, { run, cutOff }: Tracking): string => (run || cutOff ? [sha, group, side, run ?? NOTHING, cutOff ?? NOTHING].join("/") : sha);
+
+export function readTracking(text: string): Tracking & { sha: string; tracked: boolean; group?: string; side?: string } {
+  const [sha = "", group, side, run, cutOff, ...rest] = text.split("/");
+  if (group === undefined) return { sha, tracked: false };
+  const given = (part: string | undefined) => (part === undefined || part === NOTHING ? undefined : part);
+  const ours = rest.length === 0 && cutOff !== undefined && (run === NOTHING || RUN_ID.test(run!)) && (cutOff === NOTHING || readMoment(cutOff) !== undefined);
+  // What we did not write belongs to no mapping.
+  return { sha: ours ? sha : "", tracked: true, group, side, run: given(run), cutOff: given(cutOff) };
+}
+
+export function writeSql(mapping: Mapping, group: Group, which: "source" | "target", tracking: Tracking = {}): string {
   const engine = mapping[which].engine as Server;
   const sql = DIALECTS[engine];
   const checks = checksOf(group);
@@ -104,10 +125,10 @@ export function writeSql(mapping: Mapping, group: Group, which: "source" | "targ
   return `-- ${group.name}: the ${which} (${engine}), for the mapping ${mapping.sha}.
 -- It only reads. Save the whole result as CSV with its header, as ${group.name}.${which}.csv.
 -- The last line has to be '${END}'. Without it, the client has cut the result off.
-SELECT CHECK_ID, PART, RESULT FROM (
+${tracking.run ? `-- Run ${printable(tracking.run)}.\n` : ""}${tracking.cutOff ? `-- Read the database as of ${printable(tracking.cutOff)}: with a query as of that moment, a copy that stands still, or while nothing is written.\n` : ""}SELECT CHECK_ID, PART, RESULT FROM (
 ${checks.map((c) => `-- ${c.kind}: ${printable(what(c))}\n${select(c, which, mapping, sql)}`).join("\nUNION ALL\n")}
 UNION ALL
-SELECT '${END}' AS CHECK_ID, '' AS PART, '${mapping.sha}' AS RESULT${sql.noTable}
+SELECT '${END}' AS CHECK_ID, '' AS PART, ${quoteText(writeTracking(mapping.sha, group.name, which, tracking))} AS RESULT${sql.noTable}
 ) MEASURED
 ORDER BY CASE WHEN CHECK_ID = '${END}' THEN 1 ELSE 0 END, CHECK_ID, PART;
 `;

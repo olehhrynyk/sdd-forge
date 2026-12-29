@@ -5,8 +5,9 @@
 import type { Sample } from "./rows.ts";
 import { printable } from "./names.ts";
 
-/** `outdated` follows with the record of runs. */
-export type State = "matched" | "different" | "not-compared";
+/** `outdated`: it matched, and was loaded again or its mapping changed since. */
+export type State = "matched" | "outdated" | "different" | "not-compared";
+export const STATES: State[] = ["different", "not-compared", "outdated", "matched"];
 
 export interface CheckLine {
   check: string;
@@ -63,15 +64,16 @@ export interface Details {
   differences: Record<string, Sample[]>;
 }
 
-export const EXIT_CODE: Record<State, number> = { matched: 0, different: 1, "not-compared": 2 };
+export const EXIT_CODE: Record<State, number> = { matched: 0, different: 1, "not-compared": 2, outdated: 2 };
 
-export const worst = (states: State[]): State => (states.includes("different") ? "different" : states.includes("not-compared") ? "not-compared" : "matched");
+export const worst = (states: State[]): State => STATES.find((s) => states.includes(s)) ?? "matched";
 
 export const count = (n: number, what: string): string => `${n.toLocaleString("en-US")} ${what}${n === 1 ? "" : "s"}`;
 
-const TITLE: Record<State, string> = {
+export const TITLE: Record<State, string> = {
   matched: "MATCHED: everything was compared, and nothing is different without an approval.",
   different: "DIFFERENT: there are differences without a decision.",
+  outdated: "OUTDATED: everything matched once, but data was loaded or the mapping changed since, or an approval is open again.",
   "not-compared": "NOT COMPLETE: no difference without a decision was found, but not everything was compared.",
 };
 

@@ -80,6 +80,7 @@ schema:
         physicalType: CHAR(64)
         required: false
         classification: internal
+        transformSourceObjects: [raw.customers] # what it is calculated from. Lineage reads this
         transformLogic: SHA256(LOWER(TRIM(raw.customers.customer_email)) || :salt)
         description: Salted hash of the email. The email and phone number themselves are not in the table.
       - name: gross_revenue_cents
@@ -93,6 +94,7 @@ schema:
         physicalType: BIGINT
         required: true
         classification: internal
+        transformSourceObjects: [raw.orders]
         transformLogic: COALESCE(raw.orders.discount_cents, 0)
         description: Discount in cents. A missing discount is 0.
       - name: net_revenue_cents
@@ -101,6 +103,7 @@ schema:
         required: true
         classification: internal
         criticalDataElement: true
+        transformSourceObjects: [raw.orders]
         transformLogic: GREATEST(gross_revenue_cents - discount_cents, 0)
         description: Order amount after discount, in cents. Never negative.
 

@@ -1,15 +1,36 @@
 /** Compares the groups of a mapping and judges what came out: with two SQLite files, or with the results of our queries. */
 import { explainChange } from "./changes.ts";
-import { checksOf, compareCheck, NO_VALUE, sideOf, type Check, type Measured, type PartDifference } from "./checks.ts";
-import { targetColumn, usedColumns, type Group, type Mapping, type TableMapping } from "./mapping.ts";
-import { nameKey } from "./names.ts";
+import { checksOf, compareCheck, publicSlice, sideOf, type Check, type Measured, type PartDifference } from "./checks.ts";
+import { namedColumns, shaOf, targetColumn, usedColumns, type Expected, type Group, type Mapping, type SliceSize, type TableMapping } from "./mapping.ts";
+import { nameKey, plainKey } from "./names.ts";
 import { count, worst, type CheckLine, type Details, type Difference, type ExpectedReport, type Report, type State, type TableReport } from "./report.ts";
 import { compareRows, MAX_SAMPLES, type RowResult, type Sample } from "./rows.ts";
 import { SqliteFile, type SqliteColumn } from "./sqlite.ts";
 
+/** What the record of runs keeps about a table, besides its state. */
+export interface TableFacts {
+  /** All columns of the source, as `plainKey` writes them. */
+  columns?: string[];
+  schemaSha?: string;
+  /** Columns that are new since the last accepted comparison. They stopped the table. */
+  newColumns?: string[];
+  /** How often each expected difference occurred. Missing when the rows were not compared. */
+  hits?: Array<{ expected: Expected; rows: number; of: number; exceeded: boolean }>;
+  ms: number;
+}
+
 export interface Outcome {
   report: Report;
   details: Details;
+  facts: Map<TableMapping, TableFacts>;
+}
+
+/** What earlier runs say about a table. */
+export interface Baseline {
+  /** The columns of the source that somebody has accepted. */
+  columns?: string[];
+  /** Approvals that count only after a person renews them. */
+  openApprovals: Array<{ rule: string; because: string }>;
 }
 
 export interface RunOptions {
@@ -17,6 +38,8 @@ export interface RunOptions {
   mappingFile: string;
   cutOff?: string;
   now?: Date;
+  /** From the record of runs. Without it, this run is the first one. */
+  baselines?: Map<TableMapping, Baseline>;
 }
 
 const VALIDATOR = "Snowflake's validator compares this. Reading its result is not built yet.";
@@ -28,6 +51,7 @@ class Findings {
   readonly notCompared: Report["notCompared"] = [];
   readonly expected: ExpectedReport[] = [];
   readonly notes: string[] = [];
+  readonly facts = new Map<TableMapping, TableFacts>();
   private readonly groups: Report["groups"] = [];
 
   constructor(private readonly mapping: Mapping) {}
@@ -36,6 +60,12 @@ class Findings {
     const id = `D${this.differences.length + 1}`;
     this.differences.push({ id, ...d });
     if (samples.length > 0) this.samples[id] = samples;
+  }
+
+  factsOf(table: TableMapping): TableFacts {
+    const facts = this.facts.get(table) ?? { ms: 0 };
+    this.facts.set(table, facts);
+    return facts;
   }
 
   addGroup(group: Group, lines: Map<TableMapping, CheckLine[]>, checks: CheckLine[]): void {
@@ -80,15 +110,17 @@ class Findings {
         mapping: mapping.sha,
         differences: this.samples,
       },
+      facts: this.facts,
     };
   }
 }
 
-/** Slices are dates, so they can be named. Other groups are values of the data. */
-function namePlaces(parts: string[], total: number, areDates: boolean): string {
+/** Slices are dates, so they can be named, and `size` says how they look. Other groups are values of the data. */
+function namePlaces(parts: string[], total: number, size: SliceSize | undefined, areSlices = size !== undefined): string {
   if (total === 1 && parts[0] === "") return "";
-  const shown = areDates ? `: ${parts.slice(0, 5).join(", ")}${parts.length > 5 ? ", ..." : ""}` : "";
-  return `in ${parts.length} of ${total} ${areDates ? "slices" : "groups"}${shown}`;
+  const names = [...new Set(parts.map((p) => publicSlice(p, size)))];
+  const shown = areSlices ? `: ${names.slice(0, 5).join(", ")}${names.length > 5 ? ", ..." : ""}` : "";
+  return `in ${parts.length} of ${total} ${areSlices ? "slices" : "groups"}${shown}`;
 }
 
 const sentence = (text: string): string => `${text[0]!.toUpperCase()}${text.slice(1)}.`;
@@ -129,7 +161,7 @@ function judgeChecks(group: Group, checks: Check[], source: Measured, target: Me
     }
     if (check.kind === "counts") {
       const areRows = (d: PartDifference) => d.measure === undefined || d.measure === "rows";
-      const places = (some: PartDifference[]) => namePlaces([...new Set(some.map((d) => d.part))], parts, true);
+      const places = (some: PartDifference[]) => namePlaces([...new Set(some.map((d) => d.part))], parts, check.table.slices?.size, true);
       const inRows = differences.filter(areRows);
       const onlyKeys = differences.filter((d) => !inRows.some((r) => r.part === d.part));
       const texts = [
@@ -142,7 +174,7 @@ function judgeChecks(group: Group, checks: Check[], source: Measured, target: Me
       continue;
     }
     const places = [...new Set(differences.map((d) => d.part))];
-    const what = check.kind === "figure" ? `the figure differs in ${places.length} of ${parts} parts` : `other totals ${namePlaces(places, parts, check.total.size !== undefined)}`;
+    const what = check.kind === "figure" ? `the figure differs in ${places.length} of ${parts} parts` : `other totals ${namePlaces(places, parts, check.total.size)}`;
     findings.difference(
       { group: group.name, object: check.kind === "figure" ? check.figure.name : check.table.label, ...(check.kind === "totals" ? { column: check.total.by } : {}), kind: check.kind === "figure" ? "figure" : "group-total", what },
       samplesOf(differences),
@@ -187,6 +219,26 @@ export function compareSqlite(mapping: Mapping, options: RunOptions): Outcome {
       add({ check: "structure", state: "not-compared", detail: `The source has no ${table.label}. The mapping is wrong, or the file is.` });
       return undefined;
     }
+    const facts = findings.factsOf(table);
+    facts.columns = from.map((c) => plainKey(c.name, engine));
+    facts.schemaSha = shaOf(from.map((c) => [plainKey(c.name, engine), c.type.toUpperCase()]));
+    const known = options.baselines?.get(table)?.columns;
+    if (known) {
+      const inMapping = new Set([...namedColumns(table), ...table.skipped.map((s) => s.column)].map((c) => plainKey(c, engine)));
+      const added = from.filter((_, i) => !known.includes(facts.columns![i]!) && !inMapping.has(facts.columns![i]!)).map((c) => c.name);
+      const gone = known.filter((c) => !facts.columns!.includes(c));
+      if (gone.length > 0) findings.notes.push(`${table.label} no longer has ${count(gone.length, "column")} that the last accepted comparison had: ${gone.join(", ")}.`);
+      if (added.length > 0) {
+        facts.newColumns = added.map((c) => plainKey(c, engine));
+        for (const column of added) findings.difference({ group: group.name, object: table.label, column, kind: "column-added", what: "the source got this column after the last accepted comparison" });
+        add({
+          check: "structure",
+          state: "different",
+          detail: `The source has ${count(added.length, "new column")}: ${added.join(", ")}. Nothing else of this table was compared, because nobody has decided what the mapping does with it. Name it in 'columns' or 'out_of_scope', or accept the mapping as it is with 'reconcile approve --group ${group.name} --table ${table.label}'.`,
+        });
+        return undefined;
+      }
+    }
     if (!to) {
       findings.difference({ group: group.name, object: table.label, kind: "table-missing", what: `the target has no ${table.toLabel}` });
       add({ check: "structure", state: "different", detail: `The target has no ${table.toLabel}.` });
@@ -194,7 +246,7 @@ export function compareSqlite(mapping: Mapping, options: RunOptions): Outcome {
     }
     const needed = usedColumns(table);
     // SQLite reads an unknown name in quotes as a text, so a typo has to be found before any query.
-    const unknown = [...new Set([...needed, ...table.renamed.map((r) => r.from), ...table.skipped.map((s) => s.column)])].filter((c) => !from.some((f) => same(f.name, c)));
+    const unknown = [...new Set([...namedColumns(table), ...table.skipped.map((s) => s.column)])].filter((c) => !from.some((f) => same(f.name, c)));
     if (unknown.length > 0) {
       add({ check: "structure", state: "not-compared", detail: `The mapping names columns that ${table.label} does not have: ${unknown.join(", ")}.` });
       return undefined;
@@ -263,7 +315,11 @@ export function compareSqlite(mapping: Mapping, options: RunOptions): Outcome {
       const usable = new Set<TableMapping>();
       for (const table of group.tables) {
         const add = (line: CheckLine) => lines.get(table)!.push(line);
+        const start = performance.now();
+        const facts = findings.factsOf(table);
+        for (const { rule, because } of options.baselines?.get(table)?.openApprovals ?? []) add({ check: `approval of '${rule}'`, state: "outdated", detail: because });
         const open = openTable(group, table, add);
+        facts.ms = performance.now() - start;
         if (!open) continue;
         usable.add(table);
         if (table.depth === "structure") continue;
@@ -272,6 +328,7 @@ export function compareSqlite(mapping: Mapping, options: RunOptions): Outcome {
         } catch (err) {
           add({ check: table.depth === "rows" ? ROWS : "totals of the columns", state: "not-compared", detail: `SQLite refused it: ${(err as Error).message}` });
         }
+        facts.ms = performance.now() - start;
       }
       const checks = checksOf(group).filter((c) => c.kind === "relation" || c.kind === "figure" || (usable.has(c.table) && c.table.depth !== "structure"));
       const failed = new Map<string, string>();
@@ -280,9 +337,10 @@ export function compareSqlite(mapping: Mapping, options: RunOptions): Outcome {
         for (const check of checks) {
           const closed = check.kind === "relation" ? [check.relation.child.table, check.relation.parent.table].find((t) => !usable.has(t)) : undefined;
           if (closed) {
-            failed.set(check.id, `${closed.label} could not be opened on both sides.`);
+            failed.set(check.id, `${closed.label} was not compared, or not on both sides.`);
             continue;
           }
+          const start = performance.now();
           try {
             if (check.kind === "relation") {
               for (const { table, column } of [check.relation.child, check.relation.parent]) {
@@ -294,6 +352,7 @@ export function compareSqlite(mapping: Mapping, options: RunOptions): Outcome {
           } catch (err) {
             failed.set(check.id, `The query failed in the ${which}: ${(err as Error).message}`);
           }
+          if ("table" in check) findings.factsOf(check.table).ms += performance.now() - start;
         }
         return measured;
       };
@@ -324,12 +383,15 @@ function reportRows(group: Group, table: TableMapping, result: RowResult, findin
   add("key-twice-in-target", result.twiceInTarget.rows, `${count(result.twiceInTarget.rows, "key")} with more than one row in the target`, result.twiceInTarget.samples);
   for (const { column, kind, rows, samples } of result.changed) add(kind, rows, `${count(rows, "row")}: ${explainChange(kind)}`, samples, column);
 
+  const hits = (findings.factsOf(table).hits ??= []);
   for (const e of table.expected) {
     const rows = result.expected.get(e.id) ?? 0;
+    const exceeded = e.approvedBy !== undefined && e.atMost !== undefined && rows > ("rows" in e.atMost ? e.atMost.rows : e.atMost.share * result.source);
+    hits.push({ expected: e, rows, of: result.source, exceeded });
     findings.expected.push({ table: table.label, id: e.id, rows, of: result.source, atMost: e.atMostText, because: e.because, approvedBy: e.approvedBy });
     if (rows === 0) findings.notes.push(`${table.label}: the expected difference '${e.id}' did not occur. The mapping is wrong, or the source has no such value any more.`);
     else if (!e.approvedBy) add("not-approved", rows, `${count(rows, "row")} changed as in '${e.id}', and nobody approved that`, [], e.column);
-    else if (e.atMost && rows > ("rows" in e.atMost ? e.atMost.rows : e.atMost.share * result.source)) add("more-than-approved", rows, `${count(rows, "row")} changed as in '${e.id}', and at most ${e.atMostText} were approved`, [], e.column);
+    else if (exceeded) add("more-than-approved", rows, `${count(rows, "row")} changed as in '${e.id}', and at most ${e.atMostText} were approved`, [], e.column);
   }
 }
 
@@ -343,6 +405,6 @@ export function compareResults(mapping: Mapping, results: Map<string, { source: 
     const { source, target } = results.get(group.name)!;
     findings.addGroup(group, lines, judgeChecks(group, checksOf(group), source, target, mapping, findings, lines, new Map()));
   }
-  findings.notCompared.push({ object: "All other objects of the source", because: "Nobody has listed them. The list of all objects is not built yet." });
+  findings.notCompared.push({ object: "All other objects of the source", because: "This compares only what the mapping names. 'reconcile inventory' lists the others." });
   return findings.finish(options);
 }

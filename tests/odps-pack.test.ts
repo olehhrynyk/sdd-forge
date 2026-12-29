@@ -45,10 +45,16 @@ describe("Open Data Product pack: validation", () => {
     expect(validateOdcsFile(path.join(TEMPLATES, "contract.odcs.yaml")).ok).toBe(true);
   });
 
+  test("the contract says what its columns are calculated from, in every version of the standard that we check", () => {
+    expect(CONTRACT.match(/transformSourceObjects:/g)).toHaveLength(CONTRACT.match(/transformLogic:/g)!.length);
+    expect(validate({ contract: [["apiVersion: v3.1.0", "apiVersion: v3.2.0"]] })).toMatchObject({ ok: true, errors: [] });
+    expect(validate({ contract: [["apiVersion: v3.1.0", "apiVersion: v3.2.0"], ["transformSourceObjects: [raw.customers]", "transformSourceObjects: raw.customers"]] }).ok).toBe(false);
+  });
+
   test.each<[string, Parameters<typeof validate>[0], string]>([
     ["a contract that is not there", { contract: null }, "No contract has the id 'odcs-customer-orders-daily-001'"],
     ["a contract with another id", { contract: [["id: odcs-customer-orders-daily-001", "id: odcs-other"]] }, "No contract has the id"],
-    ["an error in the linked contract", { contract: [["logicalType: integer", "logicalType: bigint"]] }, "contracts/odcs/c.odcs.yaml:86 schema[0].properties[4].logicalType"],
+    ["an error in the linked contract", { contract: [["logicalType: integer", "logicalType: bigint"]] }, "contracts/odcs/c.odcs.yaml:87 schema[0].properties[4].logicalType"],
     ["an unknown field", { product: [["tags:", "labels:"]] }, "'labels' is not a field of the standard here"],
     ["a port without a contract", { product: [["    contractId: odcs-customer-orders-daily-001\n", ""]] }, "Port 'warehouse' has no contractId."],
     ["no owner", { product: [["      role: owner\n", ""], ["  name: Commerce Data Platform\n", ""]] }, "has no owner. Name a person with the role owner"],

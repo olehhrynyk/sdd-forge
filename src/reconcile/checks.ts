@@ -4,6 +4,7 @@
  * results are compared.
  */
 import { targetColumn, type Figure, type Group, type Mapping, type PlainValue, type Relation, type SliceSize, type TableMapping } from "./mapping.ts";
+import { isCalendarSlice } from "./moments.ts";
 import { nameKey, type Engine } from "./names.ts";
 import { add, readDecimal, sameNumber, writeDecimal } from "./numbers.ts";
 
@@ -19,6 +20,13 @@ export type Measured = Map<string, Map<string, Record<string, string>>>;
 
 /** How a missing value is named as a part. */
 export const NO_VALUE = "(none)";
+
+/** Stands for a part that should be a slice of the calendar and is not one. */
+export const INVALID_SLICE = "[invalid-slice]";
+
+/** Whether a report may print this name of a slice. Text in a date column would come through as a part of itself. */
+export const isSlice = (part: string, size?: SliceSize): boolean => part === "" || part === NO_VALUE || isCalendarSlice(part, size);
+export const publicSlice = (part: string, size?: SliceSize): string => (isSlice(part, size) ? part : INVALID_SLICE);
 
 /** The ids depend on the order in the mapping. A result says with which mapping it was made. */
 export function checksOf(group: Group): Check[] {
