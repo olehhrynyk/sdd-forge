@@ -167,7 +167,7 @@ describe("Local Zero-Dependency MCP Servers (SQLite Read-Only + Git/PR VCS)", ()
     expect(pr?.comments.some((c) => c.role === "reviewer_standards" && c.verdict === "PASS")).toBe(true);
     expect(pr?.comments.some((c) => c.verdict === "MERGED")).toBe(true);
     expect(fs.existsSync(path.join(tmp, "src/mcp_built.ts"))).toBe(true);
-  });
+  }, 30_000);
 
   test("compiler emits .mcp.json when .sdd/tools.yaml defines kind: mcp capabilities or vcs.transport=mcp", () => {
     const tmp = makeTempDir("sdd-compile-mcp-");

@@ -161,7 +161,7 @@ test("GitLab gets the same steps in its own commands", () => {
   // Answers like glab: no merge request at first, open after `create`, merged after `merge`
   fs.writeFileSync(
     path.join(bin, "glab"),
-    `#!/bin/sh\necho "$1 $2 $3 $4 $5 $6" >> '${log}'\ncase "$2" in\n view) [ -f '${bin}/state' ] || exit 1; printf '{"web_url":"https://gitlab.invalid/shop/-/merge_requests/1","state":"%s","merge_commit_sha":"abcdef1234"}' "$(cat '${bin}/state')";;\n create) printf opened > '${bin}/state'; echo "https://gitlab.invalid/shop/-/merge_requests/1";;\n merge) printf merged > '${bin}/state';;\nesac\n`,
+    `#!/bin/sh\necho "$*" >> '${log}'\ncase "$2" in\n view) [ -f '${bin}/state' ] || exit 1; printf '{"web_url":"https://gitlab.invalid/shop/-/merge_requests/1","state":"%s","merge_commit_sha":"abcdef1234"}' "$(cat '${bin}/state')";;\n create) printf opened > '${bin}/state'; echo "https://gitlab.invalid/shop/-/merge_requests/1";;\n merge) printf merged > '${bin}/state';;\nesac\n`,
     { mode: 0o755 },
   );
   const vcs = new GitLabCliVcsAdapter({ base_branch: "trunk", merge_strategy: "squash" });
@@ -174,5 +174,5 @@ test("GitLab gets the same steps in its own commands", () => {
   expect(vcs.mergePr({ rootDir: dir, pr, actor: "Ann" })).toMatchObject({ status: "merged", merge_commit: "abcdef1" });
   const commands = fs.readFileSync(log, "utf8");
   expect(commands).toContain("mr create --source-branch sdd/x --target-branch trunk");
-  expect(commands).toContain("mr merge sdd/x --squash --auto-merge=false --yes");
+  expect(commands).toMatch(/mr merge sdd\/x --squash --sha [0-9a-f]{40} --auto-merge=false --yes/);
 }, 60_000);

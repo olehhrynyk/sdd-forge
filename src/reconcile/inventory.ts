@@ -368,9 +368,14 @@ export function evaluateInventory(mapping: Mapping, inventory: Inventory, option
         because: because.length > 0 ? [...new Set(because)].join(" ") : "Compared, and nothing was loaded or changed since.",
         ...(last?.run ? { run: last.run, comparedAt: last.comparedAt } : {}),
       });
-    } else if (left && !check) add(left.approvedBy ? { state: "out-of-scope", because: left.because, approvedBy: left.approvedBy } : { state: "not-compared", because: "It is out of scope, but nobody approved that." });
-    else if (isDynamic) add(check ? byHand(check) : { state: "not-compared", because: unanswered });
-    else if (isTableLike(object.kind)) add({ state: "not-compared", because: check ? "It has rows, so a check by hand does not count. Put it in a group, or leave it out with an approval." : "The mapping does not mention it." });
+    } else if (left && (!check || isTableLike(object.kind))) add(left.approvedBy ? { state: "out-of-scope", because: left.because, approvedBy: left.approvedBy } : { state: "not-compared", because: "It is out of scope, but nobody approved that." });
+    else if (isTableLike(object.kind)) {
+      const reasons = [
+        check ? "It has rows, so a check by hand does not count. Put it in a group, or leave it out with an approval." : "The mapping does not mention it.",
+        ...(isDynamic && !check?.approvedBy ? [unanswered] : []),
+      ];
+      add({ state: "not-compared", because: reasons.join(" ") });
+    } else if (isDynamic) add(check ? byHand(check) : { state: "not-compared", because: unanswered });
     else add(check ? byHand(check) : { state: "not-compared", because: `Listed for a check by hand or a parallel run${object.detail ? ` (${object.detail})` : ""}. Nobody has recorded one in 'manual_checks'.` });
   }
 

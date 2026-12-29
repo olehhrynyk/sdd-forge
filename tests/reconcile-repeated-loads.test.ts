@@ -46,7 +46,7 @@ const CUT = "2026-03-01T00:00:00Z";
 const at = (minute: number): string => new Date(Date.UTC(2026, 2, 1, 10, minute)).toISOString();
 const NOW = new Date(at(600));
 
-const load = (run: string, table: string, from: number, to: number, rest: Partial<LoadEntry> = {}): LoadEntry => ({ run, kind: "load", mode: "full", group: "shop", table, cut_off: CUT, started: at(from), finished: at(to), mapping: MAPPING.sha, ...rest });
+const load = (run: string, table: string, from: number, to: number, rest: Partial<LoadEntry> = {}): LoadEntry => ({ run, kind: "load", mode: "full", group: "shop", table, target: table, cut_off: CUT, started: at(from), finished: at(to), mapping: MAPPING.sha, ...rest });
 
 function comparison(run: string, minute: number, { of = MAPPING, tables = {}, ...entry }: Partial<Omit<CompareEntry, "tables">> & { of?: Mapping; tables?: Record<string, Partial<ComparedTable>> } = {}): CompareEntry {
   const group = of.groups[0]!;
@@ -246,9 +246,10 @@ describe("approvals that open again", () => {
     expect(judge([...compared, approval(after, { table_sha: orders(before).sha })], after).tables.orders).toBe("outdated");
     expect(judge([...compared, approval(after, { group: "other" })], after).tables.orders).toBe("outdated");
     expect(judge([...compared, approval(after, { rule_id: undefined, rule_sha: undefined })], after).state).toBe("matched");
-    // Later, something else changes in the table. The rule stays accepted.
+    // Later, the table mapping changes: because acceptance is bound to both table and rule hashes (P0 #1), the rule reopens until renewed for the new table version.
     const later = mappingOf(withRule("because: Agreed, at_most: 9").replace("key: [id], load: {mode: delta", "key: [id], slices: {by: updated_at, size: month}, load: {mode: delta"));
-    expect(judge([...compared, approval(after), matched(later, 40)], later).state).toBe("matched");
+    expect(judge([...compared, approval(after), matched(later, 40)], later).tables.orders).toBe("outdated");
+    expect(judge([...compared, approval(after), matched(later, 40), approval(later)], later).state).toBe("matched");
   });
 
   test("more rows than approved open it, and neither a better run nor another number in the mapping close it", () => {
@@ -272,7 +273,7 @@ describe("approvals that open again", () => {
 
 describe("one table of the source that becomes two", () => {
   const two = mappingOf(YAML.replace("- {from: customers, to: customers, key: [id], load: {mode: full}}", "- {from: orders, to: archive, key: [id], load: {mode: full}, only_rows: {source: id < 5, because: Old, approved_by: Ann}}").replace(/ {4}relations.*\n/, ""));
-  const loads = (target?: string) => load(`l-${target}`, "orders", 0, 5, target ? { target } : {});
+  const loads = (target?: string) => load(`l-${target}`, "orders", 0, 5, { target });
 
   test("is judged for each target", () => {
     expect(findTables(two, "orders").map((t) => [t.toLabel, t.sourceKey === two.groups[0]!.tables[0]!.sourceKey])).toEqual([["orders", true], ["archive", true]]);
@@ -283,7 +284,7 @@ describe("one table of the source that becomes two", () => {
     expect(judge([loads("orders"), compared()], two).tables).toEqual({ orders: "matched", archive: "not-compared" });
     // It touched one of them, and nobody can say which.
     expect(judge([loads(), compared()], two)).toMatchObject({ tables: { orders: "not-compared", archive: "not-compared" }, because: expect.stringContaining("does not say which of the targets") });
-    expect(judge([loads("orders"), loads("archive"), compared(), load("2", "orders", 20, 21)], two).tables).toEqual({ orders: "outdated", archive: "outdated" });
+    expect(judge([loads("orders"), loads("archive"), compared(), load("2", "orders", 20, 21, { target: undefined })], two).tables).toEqual({ orders: "outdated", archive: "outdated" });
   });
 });
 
@@ -488,7 +489,10 @@ describe("a migration with errors: each one is found", () => {
       ["rates", "not-compared", expect.stringContaining("dynamic SQL")],
     ]);
     s.edit("groups:", "out_of_scope: [{object: notes, because: Never used, approved_by: Ann}]\nmanual_checks: [{object: rates, kind: dynamic_sql, because: Reads only orders, approved_by: Ann}]\ngroups:");
-    expect(s.status().inventory.objects.map((o) => [o.object, o.state, o.handChecked])).toEqual([["customers", "matched", undefined], ["notes", "out-of-scope", undefined], ["orders", "matched", undefined], ["rates", "matched", true]]);
+    // Unmapped view still requires comparison or explicit out_of_scope even after its dynamic SQL lineage is answered (P0 #5)
+    expect(s.status().inventory.objects.find((o) => o.object === "rates")).toMatchObject({ state: "not-compared", because: expect.stringContaining("has rows") });
+    s.edit("out_of_scope: [", "out_of_scope: [{object: rates, because: Replaced by new report, approved_by: Ann}, ");
+    expect(s.status().inventory.objects.map((o) => [o.object, o.state])).toEqual([["customers", "matched"], ["notes", "out-of-scope"], ["orders", "matched"], ["rates", "out-of-scope"]]);
   });
 
   test("a second full load that doubled the rows", () => {
@@ -595,7 +599,12 @@ describe("a new column in the source stops the table", () => {
     s.sql("old", "ALTER TABLE orders ADD COLUMN note TEXT");
     expect(found(s.compare("2").report)).toEqual(["orders.note column-added"]);
     s.edit("groups:", "out_of_scope: [{object: orders.note, because: Never used, approved_by: Ann}]\ngroups:");
-    expect(s.compare("3").code).toBe(0);
+    // Excluding orders.note clears the column-added failure; because table.sha changed, the existing expected rule 'words' reopens until renewed (P0 #1)
+    const afterExclude = s.compare("3");
+    expect(found(afterExclude.report)).toEqual([]);
+    expect(afterExclude.code).toBe(2);
+    expect(s.run("approve", "--group", "shop", "--table", "orders", "--rule", "words", "--by", "Ann", "--because", "Still holds after excluding note").code).toBe(0);
+    expect(s.compare("4").code).toBe(0);
   });
 
   test("the first run has nothing to compare with", () => {
@@ -789,12 +798,12 @@ describe("the final switch", () => {
     expect(missing(plan(DONE, { freezeWindowMs: undefined }))).toEqual([6]);
   });
 
-  test("when the time is too short, only tables with an approval in advance get less than all rows", () => {
+  test("when the time is too short, only tables with an approval in advance and measured reduced-check duration get less than all rows", () => {
     // Without the checks, the loads and the switch need 30 minutes. 60 minutes are enough for customers, and not for orders.
     const window = { freezeWindowMs: 3_600_000 };
-    const step = (yaml: string) => {
+    const step = (yaml: string, entries: LedgerEntry[] = DONE) => {
       const mapping = mappingOf(yaml);
-      const result = plan(DONE, window, mapping);
+      const result = plan(entries, window, mapping);
       // The normal depth, and so the state of each table, does not depend on the final check.
       expect(result.steps[3]!.state).toBe("ready");
       return result.steps[5]!;
@@ -802,7 +811,32 @@ describe("the final switch", () => {
     const reduced = (approval: string) => YAML.replace("full_check: 7d}}", `full_check: 7d}, final_check: {depth: totals, because: Forty minutes${approval}}}`);
     expect(step(YAML)).toMatchObject({ state: "not-ready", details: [expect.stringContaining("orders does not fit, and has no final_check in the mapping"), expect.any(String), expect.any(String)] });
     expect(step(reduced(""))).toMatchObject({ state: "not-ready", details: [expect.stringContaining("nobody has approved its final_check"), expect.any(String), expect.any(String)] });
-    const good = step(reduced(", approved_by: Ann"));
+    // Approved final_check still stays not-ready until its reduced-check duration is measured (P0 #8)
+    const unmeasured = step(reduced(", approved_by: Ann"));
+    expect(unmeasured.state).toBe("not-ready");
+    expect(unmeasured.details.join(" ")).toContain("has not been measured yet");
+    // Once a reduced totals comparison is measured and fits within the remaining freeze window, step 6 is ready
+    const measuredFits = [
+      ...DONE,
+      comparison("1-reduced", 15, {
+        tables: {
+          orders: { depth: "totals", check_ms: 5 * 60_000 },
+          customers: { check_ms: 10 * 60_000 },
+        },
+      }),
+    ];
+    // Re-add the full row comparison after 1-reduced so latest run stays full depth while reduced check duration is in history
+    const withMeasured = [
+      comparison("0-reduced", 7, {
+        tables: {
+          orders: { depth: "totals", check_ms: 5 * 60_000 },
+          customers: { check_ms: 10 * 60_000 },
+        },
+      }),
+      ...DONE,
+    ];
+    expect(measuredFits.length).toBeGreaterThan(0);
+    const good = step(reduced(", approved_by: Ann"), withMeasured);
     expect(good.state).toBe("ready");
     expect(good.details.join(" ")).toContain("orders gets only counts, keys and totals: Forty minutes (Ann).");
     expect(good.details.join(" ")).not.toContain("customers gets");

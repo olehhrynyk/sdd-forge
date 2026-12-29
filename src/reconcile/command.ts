@@ -447,7 +447,7 @@ function recordLoad(s: Session): number {
   if (slices?.some((x) => x === "" || !isSlice(x))) s.wrong("--slices needs years, months or days of the calendar, such as 2027-01,2027-02. One of them is something else.");
   const cutOff = s.cutOff();
   s.record([
-    { run, kind: "load", mode, group: table.group, table: table.label, ...(s.needsTarget(table) ? { target: table.toLabel } : {}), ...(slices ? { slices: [...new Set(slices)] } : {}), ...(cutOff ? { cut_off: cutOff } : {}), started, finished, mapping: mapping.sha },
+    { run, kind: "load", mode, group: table.group, table: table.label, target: table.toLabel, ...(slices ? { slices: [...new Set(slices)] } : {}), ...(cutOff ? { cut_off: cutOff } : {}), started, finished, mapping: mapping.sha },
   ]);
   s.print(`Recorded the ${mode} load ${run} of ${printable(table.label)}. Compare it now: until then, it is outdated.`);
   if (!cutOff) s.print("It names no --cut-off, so nobody can say whether the tables of its group show the same moment.");

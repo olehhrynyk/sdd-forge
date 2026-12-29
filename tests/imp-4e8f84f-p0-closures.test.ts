@@ -203,10 +203,18 @@ describe("IMP-4e8f84f Steps 3-4 Astra High P0 closures", () => {
   test("P0 #7: git-pr MCP server rejects missing, null, blank, 'undefined', 'null', and autonomous actors", () => {
     const dir = createTempStarterRepo();
     tempDirs.push(dir);
+    const cfgPath = path.join(dir, ".sdd/config.yaml");
+    const cfg = fs.readFileSync(cfgPath, "utf8");
+    fs.writeFileSync(cfgPath, `${cfg}\nfactory:\n  needs_person_paths:\n    - src/protected.ts\n`, "utf8");
+    write(dir, "src/protected.ts", "export const guard = 1;\n");
     initGit(dir, "main");
     const vcs = new LocalGitVcsAdapter({ provider: "local-git", base_branch: "main", branch_prefix: "sdd/", prs_dir: ".sdd/prs" });
     const proj = loadProject(dir);
     const pr = vcs.ensureChangePr({ rootDir: dir, initiativeId: proj.context.initiative.id, title: "MCP PR" })!;
+    write(dir, "src/protected.ts", "export const guard = 2;\n");
+    git(dir, "add", "src/protected.ts");
+    git(dir, "commit", "-q", "-m", "edit protected");
+    git(dir, "checkout", "-q", "main");
 
     const callMcp = (tool: string, args: Record<string, unknown>) => {
       const req = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: args } }) + "\n";

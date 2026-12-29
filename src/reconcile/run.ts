@@ -150,7 +150,12 @@ function judgeChecks(group: Group, checks: Check[], source: Measured, target: Me
       continue;
     }
     if (check.kind === "relation") {
-      const [before, after] = [source, target].map((m) => Number(m.get(check.id)?.get("")?.broken ?? 0)) as [number, number];
+      const [rawBefore, rawAfter] = [source.get(check.id)?.get("")?.broken, target.get(check.id)?.get("")?.broken];
+      if (rawBefore === undefined || rawAfter === undefined || !/^\d+$/.test(rawBefore.trim()) || !/^\d+$/.test(rawAfter.trim())) {
+        add({ check: title, state: "not-compared", detail: "The relationship measurement is missing or malformed on one side." });
+        continue;
+      }
+      const [before, after] = [Number(rawBefore), Number(rawAfter)];
       if (after > before) findings.difference({ group: group.name, object: check.relation.label, kind: "relation", what: `${count(after - before, "row")} lost the row they belong to`, rows: after - before });
       add({ check: title, state: after > before ? "different" : "matched", detail: before === 0 && after === 0 ? "Every row has the row it belongs to." : `Rows without the row they belong to: ${before.toLocaleString("en-US")} in the source, ${after.toLocaleString("en-US")} in the target.` });
       continue;
@@ -192,6 +197,18 @@ function familyOf({ type }: SqliteColumn): string | undefined {
   if (/INT|REAL|FLOA|DOUB|NUM|DEC|BOOL/.test(t)) return "number";
   if (/CHAR|CLOB|TEXT/.test(t)) return "text";
   return /BLOB|BINARY/.test(t) ? "bytes" : undefined;
+}
+
+/** Maps SQLite exceptions to fixed safe diagnostic categories so raw row/cell data can never leak into public reports. */
+function describeSqliteFailure(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/no such (?:table|column)/i.test(msg)) return "the query named a table or column that does not exist";
+  if (/no such function/i.test(msg)) return "the query used a SQL function that SQLite does not support";
+  if (/ambiguous column/i.test(msg)) return "the query has an ambiguous column name";
+  if (/syntax error|incomplete input|unrecognized token/i.test(msg)) return "the query has a SQL syntax error";
+  if (/malformed json|bad json|json path|\bjson\b/i.test(msg)) return "a row value failed JSON evaluation (details omitted to avoid exposing row data)";
+  if (/database is locked|sqlite_busy/i.test(msg)) return "the database was busy";
+  return "the database query failed (raw error omitted to avoid exposing row data)";
 }
 
 interface OpenTable {
@@ -326,7 +343,7 @@ export function compareSqlite(mapping: Mapping, options: RunOptions): Outcome {
         try {
           add(table.depth === "rows" ? compareAllRows(group, table, open) : compareTotals(group, table, open));
         } catch (err) {
-          add({ check: table.depth === "rows" ? ROWS : "totals of the columns", state: "not-compared", detail: `SQLite refused it: ${(err as Error).message}` });
+          add({ check: table.depth === "rows" ? ROWS : "totals of the columns", state: "not-compared", detail: `SQLite refused it: ${describeSqliteFailure(err)}.` });
         }
         facts.ms = performance.now() - start;
       }
@@ -350,7 +367,7 @@ export function compareSqlite(mapping: Mapping, options: RunOptions): Outcome {
             }
             measured.set(check.id, file.measure(check));
           } catch (err) {
-            failed.set(check.id, `The query failed in the ${which}: ${(err as Error).message}`);
+            failed.set(check.id, `The query failed in the ${which}: ${describeSqliteFailure(err)}.`);
           }
           if ("table" in check) findings.factsOf(check.table).ms += performance.now() - start;
         }

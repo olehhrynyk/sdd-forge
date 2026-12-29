@@ -42,6 +42,9 @@ export function readResult(content: string, mapping: Mapping, group: Group, what
     const [id, part, result] = row as [string, string, string];
     if (id.trim() === END) {
       checkOrigin(result.trim(), mapping, group, what, expected);
+      if (i !== csv.rows.length - 1) {
+        throw new ResultError(`${what} has extra rows after '${END}' (line ${i + 2}). Save one result per file.`);
+      }
       return measured;
     }
     const parts = measured.get(id.trim());

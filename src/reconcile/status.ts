@@ -86,9 +86,9 @@ const comparedAs = (entry: CompareEntry, table: TableMapping, mapping: Mapping):
 /** Follows one table through the record: which columns and which versions of its rules somebody has accepted. */
 function readBaseline(table: TableMapping, entries: LedgerEntry[], mapping: Mapping): Baseline {
   const approvals: Array<{ index: number; entry: ApproveEntry }> = [];
-  /** The accepted version of each rule. Undefined until the table matched once: until then, the mapping alone decides. */
-  let accepted: Map<string, string> | undefined;
-  /** Where more rows differed than were approved, by the id of the rule. */
+  /** The accepted (tableSha, ruleSha) of each rule. Undefined until the table matched once: until then, the mapping alone decides. */
+  let accepted: Map<string, { tableSha: string; ruleSha: string }> | undefined;
+  /** Where more rows differed than were approved, by the id of the rule. Persists until explicitly renewed after the overflow. */
   const overflow = new Map<string, number>();
   let columns: string[] | undefined;
   let newColumns: string[] = [];
@@ -96,6 +96,8 @@ function readBaseline(table: TableMapping, entries: LedgerEntry[], mapping: Mapp
 
   const isApproved = (tableSha: string, rule: string, ruleSha: string, after: number) =>
     approvals.some(({ index, entry }) => index > after && entry.table_sha === tableSha && (entry.rule_id === undefined || (entry.rule_id === rule && entry.rule_sha === ruleSha)));
+  const isWholeTableApproved = (tableSha: string, after: number) =>
+    approvals.some(({ index, entry }) => index > after && entry.table_sha === tableSha && entry.rule_id === undefined);
   /** Rules that were exceeded and are gone. The same rule under another name is not a new approval. */
   const replacedRules = (now: string[]) => [...overflow.keys()].filter((id) => !now.includes(id));
   const accept = (compared: ComparedTable) => {
@@ -103,17 +105,24 @@ function readBaseline(table: TableMapping, entries: LedgerEntry[], mapping: Mapp
     const hits = compared.expected_hits ?? [];
     const next = new Map(accepted);
     const replaced = replacedRules(hits.map((h) => h.id));
-    let all = true;
     for (const { id, rule_sha } of hits) {
-      const known = overflow.has(id) ? false : accepted === undefined ? replaced.length === 0 : accepted.get(id) === rule_sha;
+      const prev = accepted?.get(id);
+      const known = overflow.has(id)
+        ? false
+        : accepted === undefined
+          ? replaced.length === 0
+          : prev !== undefined && prev.ruleSha === rule_sha && prev.tableSha === compared.table_sha;
       if (!known && !isApproved(compared.table_sha, id, rule_sha, overflow.get(id) ?? -1)) {
-        all = false;
         continue;
       }
-      next.set(id, rule_sha);
+      next.set(id, { tableSha: compared.table_sha, ruleSha: rule_sha });
       overflow.delete(id);
     }
-    if (all) for (const id of replaced) overflow.delete(id);
+    // Only an explicit whole-table approval after the overflow can clear a removed rule's overflow history.
+    for (const id of replaced) {
+      const exceededAt = overflow.get(id)!;
+      if (isWholeTableApproved(compared.table_sha, exceededAt)) overflow.delete(id);
+    }
     accepted = next;
   };
 
@@ -139,10 +148,14 @@ function readBaseline(table: TableMapping, entries: LedgerEntry[], mapping: Mapp
     const renew = `A person has to renew it: 'reconcile approve --group ${table.group} --table ${table.label} --rule ${rule.id}'.`;
     const exceeded = overflow.get(rule.id);
     if (exceeded !== undefined) return isApproved(table.sha, rule.id, rule.sha, exceeded) ? [] : [{ rule: rule.id, because: `It is open again, because more rows differed than were approved, in the run ${entries[exceeded]!.run}. ${renew}` }];
-    const isNew = accepted ? accepted.get(rule.id) !== rule.sha : replacedRules(table.expected.map((e) => e.id)).length > 0;
+    const prev = accepted?.get(rule.id);
+    const isNew = accepted
+      ? prev === undefined || prev.ruleSha !== rule.sha || prev.tableSha !== table.sha
+      : replacedRules(table.expected.map((e) => e.id)).length > 0;
     if (!isNew || isApproved(table.sha, rule.id, rule.sha, -1)) return [];
     if (!accepted) return [{ rule: rule.id, because: `It replaces a rule that covered more rows than were approved. ${renew}` }];
-    return [{ rule: rule.id, because: `It is open again, because the rule ${accepted.has(rule.id) ? "changed" : "was added"} after the table matched. ${renew}` }];
+    const whatChanged = !prev ? "was added" : prev.ruleSha !== rule.sha ? "changed" : "depends on a table mapping that changed";
+    return [{ rule: rule.id, because: `It is open again, because the rule ${whatChanged} after the table matched. ${renew}` }];
   });
   return { ...(columns ? { columns } : {}), openApprovals };
 }
@@ -167,10 +180,11 @@ function readHistories(mapping: Mapping, entries: LedgerEntry[]): { histories: M
     const own = meant.filter((t) => t.group === entry.group);
     for (const table of own.length > 0 ? own : meant) {
       const history = histories.get(table)!;
-      // It counts as a load in any case. Whether it was the load of this table is another question.
+      // It counts as a load in any case. Whether it was the load of THIS target is verified by target identity (or same mapping for legacy entries).
       history.loads.push(entry);
-      if (own.length === 1) history.recorded = true;
-      if (own.length > 1) history.unclear.push(entry.run);
+      const targetVerified = entry.target !== undefined || entry.mapping === mapping.sha;
+      if (own.length === 1 && targetVerified) history.recorded = true;
+      if (own.length > 1 || (own.length === 1 && !targetVerified)) history.unclear.push(entry.run);
     }
   }
   return { histories, notes: [...unknown].sort().map((name) => `The record has loads of ${name}, which the mapping does not name.`) };
@@ -252,7 +266,34 @@ function judgeTable(table: TableMapping, history: History, now: number): TableSt
   };
 }
 
-/** All tables of a group have to show one moment, in their last loads and in their last comparisons. */
+/**
+ * Loads whose data still contributes to the table's current state:
+ * - Always includes every load belonging to the latest load's run (so conflicting cut-offs within one run are caught).
+ * - Includes any earlier sliced load whose slices were not completely covered by a later unsliced full load or later loads of the same/enclosing slices.
+ * - Earlier unsliced loads from prior runs are superseded once a later run loads/advances the table.
+ */
+function contributingLoads(loads: LoadEntry[]): LoadEntry[] {
+  const lastLoad = latest(loads, (l) => at(l.finished));
+  if (!lastLoad) return [];
+  const ordered = loads.map((load, idx) => ({ load, idx, finished: at(load.finished) }));
+  return ordered
+    .filter(({ load, idx, finished }) => {
+      if (load.run === lastLoad.run) return true;
+      const ownSlices = slicesOf(load);
+      // Earlier unsliced loads from a previous run are superseded by the later run's load/delta.
+      if (ownSlices.length === 1 && ownSlices[0] === ALL) return false;
+      const later = ordered.filter((other) => other.finished > finished || (other.finished === finished && other.idx > idx));
+      if (later.length === 0) return true;
+      return !ownSlices.every((slice) =>
+        later.some(({ load: newer }) =>
+          slicesOf(newer).some((newerSlice) => (newerSlice === ALL ? newer.mode === "full" : isIn(slice, newerSlice))),
+        ),
+      );
+    })
+    .map((x) => x.load);
+}
+
+/** All tables of a group have to show one moment, across all contributing unsuperseded loads and their last comparisons. */
 function cutOffProblem(group: Group, histories: Map<TableMapping, History>): string | undefined {
   const cutOffs = new Map<number, string>();
   for (const table of group.tables) {
@@ -261,8 +302,8 @@ function cutOffProblem(group: Group, histories: Map<TableMapping, History>): str
     const comparison = latest(compared, (c) => at(c.entry.started))?.entry;
     // One older than the load is outdated anyway, and its moment has to be another one.
     const isLater = comparison !== undefined && (!lastLoad || at(comparison.started) > at(lastLoad.finished));
-    // One run can load a table in several pieces.
-    for (const entry of [...loads.filter((l) => l.run === lastLoad?.run), ...(isLater ? [comparison] : [])]) {
+    const activeLoads = contributingLoads(loads);
+    for (const entry of [...activeLoads, ...(isLater ? [comparison] : [])]) {
       if (entry.cut_off === undefined) return `The ${entry.kind === "load" ? "load" : "comparison"} ${entry.run} of ${table.label} names no cut-off, so nobody can say whether the tables of the group show the same moment.`;
       cutOffs.set(at(entry.cut_off), entry.cut_off);
     }

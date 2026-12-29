@@ -15,7 +15,7 @@
  */
 import path from "node:path";
 import { AGENT_ROLE_ENV } from "../../src/factory/decision-guard.ts";
-import { isValidHumanActor } from "../../src/guardrails.ts";
+import { evaluateProtectedChangePolicy, isAutonomousActor, isValidHumanActor } from "../../src/guardrails.ts";
 import {
   LocalGitVcsAdapter,
   listPullRequests,
@@ -168,18 +168,26 @@ function handleToolCall(name: string, args: Record<string, unknown>): { isError?
       if (typeof args.gate_id !== "string" || !args.gate_id.trim()) {
         return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: "Refused PR approval: gate_id must be a non-empty string." }) }] };
       }
-      if (!isValidHumanActor(args.actor)) {
-        return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: "Refused PR approval: actor must be a non-empty human identifier (not missing, null, undefined, or autonomous)." }) }] };
+      const rawActor = typeof args.actor === "string" ? args.actor.trim() : "";
+      if (!rawActor || /^(?:undefined|null)$/i.test(rawActor)) {
+        return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: "Refused PR approval: actor must be a non-empty human identifier (not missing, null, or undefined)." }) }] };
       }
       const pr = readPullRequest(rootDir, String(args.pr_id), prsDir);
       if (!pr) {
         return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: `PR '${args.pr_id}' not found` }) }] };
       }
+      const gateId = args.gate_id.trim();
+      if (gateId === "gate_6_promote" && !isValidHumanActor(rawActor)) {
+        const policy = evaluateProtectedChangePolicy(rootDir, { baseRef: pr.base_branch, candidate: `refs/heads/${pr.branch}`, callerRootDir: rootDir });
+        if (policy.protected) {
+          return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: "Refused PR approval: actor must be a non-empty human identifier (not autonomous) for protected changes." }) }] };
+        }
+      }
       const updated = adapter.recordApproval({
         rootDir,
         pr,
-        gateId: args.gate_id.trim(),
-        actor: args.actor.trim(),
+        gateId,
+        actor: rawActor,
         notes: typeof args.notes === "string" ? args.notes : undefined,
         actionId: typeof args.action_id === "string" ? args.action_id : undefined,
       });
@@ -187,17 +195,24 @@ function handleToolCall(name: string, args: Record<string, unknown>): { isError?
     }
 
     if (name === "vcs_merge_pr") {
-      if (!isValidHumanActor(args.actor)) {
-        return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: "Refused PR merge: actor must be a non-empty human identifier (not missing, null, undefined, or autonomous)." }) }] };
+      const rawActor = typeof args.actor === "string" ? args.actor.trim() : "";
+      if (!rawActor || /^(?:undefined|null)$/i.test(rawActor)) {
+        return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: "Refused PR merge: actor must be a non-empty human identifier (not missing, null, or undefined)." }) }] };
       }
       const pr = readPullRequest(rootDir, String(args.pr_id), prsDir);
       if (!pr) {
         return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: `PR '${args.pr_id}' not found` }) }] };
       }
+      if (isAutonomousActor(rawActor)) {
+        const policy = evaluateProtectedChangePolicy(rootDir, { baseRef: pr.base_branch, candidate: `refs/heads/${pr.branch}`, callerRootDir: rootDir });
+        if (policy.protected) {
+          return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: "Refused PR merge: actor must be a non-empty human identifier (not autonomous) for protected changes." }) }] };
+        }
+      }
       const merged = adapter.mergePr({
         rootDir,
         pr,
-        actor: args.actor.trim(),
+        actor: rawActor,
         notes: typeof args.notes === "string" ? args.notes : undefined,
         actionId: typeof args.action_id === "string" ? args.action_id : undefined,
       });

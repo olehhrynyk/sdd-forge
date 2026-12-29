@@ -48,26 +48,65 @@ export function evaluateSwitchover(mapping: Mapping, entries: LedgerEntry[], opt
   const steps: SwitchoverStep[] = [];
   const add = (title: string, missing: string[], done: string[], state: "ready" | "person" = "ready") =>
     steps.push({ step: steps.length + 1, title, state: missing.length > 0 ? "not-ready" : state, details: [...missing, ...done] });
-  const matchedAfter = (table: TableMapping, moment: number) => histories.get(table)!.compared.some((c) => c.table.state === "matched" && at(c.entry.started) > moment);
+  const matchedAfter = (table: TableMapping, moment: number, opts: { requireFullRows?: boolean; before?: number } = {}) =>
+    histories.get(table)!.compared.some(
+      (c) =>
+        c.table.state === "matched" &&
+        (!opts.requireFullRows || c.table.depth === "rows") &&
+        at(c.entry.started) > moment &&
+        (opts.before === undefined || at(c.entry.started) <= opts.before),
+    );
 
-  // 1. Every table once completely, and checked. A swarm can bring the parts of a full load.
+  // 1. Every table once completely (unsliced full load), and checked completely at depth "rows".
   const fullMissing: string[] = [];
   for (const table of tables) {
-    const full = histories.get(table)!.loads.filter((l) => l.mode === "full").map((l) => at(l.finished));
-    if (full.length === 0) fullMissing.push(`${table.label}: the record has no full load.`);
-    else if (!matchedAfter(table, Math.min(...full))) fullMissing.push(`${table.label}: no comparison after its full load matched.`);
+    const fullLoads = histories.get(table)!.loads.filter((l) => l.mode === "full");
+    const completeFull = fullLoads.filter((l) => !l.slices || l.slices.length === 0);
+    if (completeFull.length === 0) {
+      fullMissing.push(
+        fullLoads.length > 0
+          ? `${table.label}: only sliced full loads were recorded, not a complete full load of the whole table.`
+          : `${table.label}: the record has no full load.`,
+      );
+    } else {
+      const lastCompleteFull = Math.max(...completeFull.map((l) => at(l.finished)));
+      if (!matchedAfter(table, lastCompleteFull, { requireFullRows: true })) {
+        fullMissing.push(`${table.label}: no complete row comparison after its full load matched.`);
+      }
+    }
   }
   add("Load everything completely, and check it completely", fullMissing, fullMissing.length === 0 ? [`${count(tables.length, "table")} loaded completely and matched afterwards.`] : []);
 
-  // 2. The delta loads.
+  // 2. The delta loads: each delta load cycle (grouped by run) must have its own qualifying comparison before the next delta cycle starts.
   const deltas = tables.filter((t) => t.load?.mode === "delta");
   const deltaMissing: string[] = [];
   for (const table of deltas) {
-    const delta = histories.get(table)!.loads.filter((l) => l.mode === "delta").map((l) => at(l.finished));
-    if (delta.length === 0) deltaMissing.push(`${table.label}: the record has no delta load.`);
-    else if (!matchedAfter(table, Math.max(...delta))) deltaMissing.push(`${table.label}: no comparison after its last delta load matched.`);
+    const deltaLoads = histories.get(table)!.loads.filter((l) => l.mode === "delta");
+    if (deltaLoads.length === 0) {
+      deltaMissing.push(`${table.label}: the record has no delta load.`);
+      continue;
+    }
+    const byRun = new Map<string, { run: string; started: number; finished: number }>();
+    for (const l of deltaLoads) {
+      const cur = byRun.get(l.run);
+      const s = at(l.started);
+      const f = at(l.finished);
+      if (!cur) byRun.set(l.run, { run: l.run, started: s, finished: f });
+      else {
+        cur.started = Math.min(cur.started, s);
+        cur.finished = Math.max(cur.finished, f);
+      }
+    }
+    const cycles = [...byRun.values()].sort((a, b) => a.started - b.started || a.finished - b.finished);
+    const unchecked = cycles.filter((cycle, i) => {
+      const nextCycleStart = cycles[i + 1]?.started;
+      return !matchedAfter(table, cycle.finished, { before: nextCycleStart });
+    });
+    if (unchecked.length > 0) {
+      deltaMissing.push(`${table.label}: delta load cycle ${unchecked.map((c) => c.run).join(", ")} had no qualifying matched comparison.`);
+    }
   }
-  add("Load the changes, and check each load", deltaMissing, deltas.length === 0 ? ["No table is loaded by its changes."] : deltaMissing.length === 0 ? [`${count(deltas.length, "table")} matched after the last delta load.`] : []);
+  add("Load the changes, and check each load", deltaMissing, deltas.length === 0 ? ["No table is loaded by its changes."] : deltaMissing.length === 0 ? [`${count(deltas.length, "table")} matched after every delta load cycle.`] : []);
 
   // 3. The rehearsal.
   const rehearsals = entries.filter((e): e is RehearsalEntry => e.kind === "rehearsal").sort((a, b) => at(a.finished) - at(b.finished));
@@ -153,14 +192,39 @@ function finalCheck(mapping: Mapping, histories: ReturnType<typeof loadsOf>, reh
 
   // Those with an approval give way first. Of the others, as many as possible keep the full check.
   const reducible = (p: (typeof pieces)[number]) => p.tables.every((t) => t.finalCheck?.approvedBy);
+  let fullKeptMs = 0;
   let left = window - fixed;
   const without: TableMapping[] = [];
   for (const piece of [...pieces].sort((a, b) => Number(reducible(a)) - Number(reducible(b)) || a.ms - b.ms)) {
-    if (piece.ms <= left) left -= piece.ms;
-    else without.push(...piece.tables);
+    if (piece.ms <= left) {
+      left -= piece.ms;
+      fullKeptMs += piece.ms;
+    } else without.push(...piece.tables);
   }
   const intro = `The switch needs ${showDuration(needed)}, and the source may stand still for ${showDuration(window)}, so not every table can be compared to its full depth.`;
   const open = without.filter((t) => !t.finalCheck?.approvedBy).map((t) => `${t.label} does not fit, and ${t.finalCheck ? "nobody has approved its final_check" : "has no final_check in the mapping"}. Say before the switch which depth is enough, and who accepts it.`);
-  const accepted = without.flatMap((t) => (t.finalCheck?.approvedBy ? [`${t.label} gets only ${t.finalCheck.depth === "totals" ? "counts, keys and totals" : "its structure"}: ${t.finalCheck.because} (${t.finalCheck.approvedBy}).`] : []));
-  return [title, open, [intro, ...accepted, ...(accepted.length > 0 ? ["How long the smaller checks take was not measured. Rehearse them."] : []), ...measured]];
+  const approvedReduced = without.filter((t) => t.finalCheck?.approvedBy);
+  let reducedMs = 0;
+  const unmeasuredReduced: string[] = [];
+  const accepted: string[] = [];
+  for (const t of approvedReduced) {
+    const depth = t.finalCheck!.depth;
+    const measuredRun = histories
+      .get(t)!
+      .compared.filter((c) => c.table.depth === depth && c.table.check_ms !== undefined && c.table.state !== "not-compared")
+      .sort((a, b) => at(a.entry.started) - at(b.entry.started))
+      .at(-1);
+    accepted.push(`${t.label} gets only ${depth === "totals" ? "counts, keys and totals" : "its structure"}: ${t.finalCheck!.because} (${t.finalCheck!.approvedBy}).`);
+    if (!measuredRun) {
+      unmeasuredReduced.push(`${t.label}: the duration of its approved ${depth} final_check has not been measured yet. Measure a '${depth}' comparison before relying on it to fit the freeze window.`);
+    } else {
+      reducedMs += measuredRun.table.check_ms!;
+    }
+  }
+  const totalWithReduced = fixed + fullKeptMs + reducedMs;
+  const stillTooLong =
+    open.length === 0 && unmeasuredReduced.length === 0 && totalWithReduced > window
+      ? [`Even with the approved reduced checks (${showDuration(reducedMs)}), the switch needs ${showDuration(totalWithReduced)}, which exceeds the ${showDuration(window)} freeze window.`]
+      : [];
+  return [title, [...open, ...unmeasuredReduced, ...stillTooLong], [intro, ...accepted, ...measured]];
 }

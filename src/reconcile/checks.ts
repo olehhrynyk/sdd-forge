@@ -90,10 +90,19 @@ const same = (a: string, b: string, tolerance: number): boolean => {
   return x && y ? sameNumber(x, y, tolerance) : a.trim() === b.trim();
 };
 
-/** Undefined when one side has no result for the check. */
+/** Undefined when one side has no result (or missing required scalar measurement) for the check. */
 export function compareCheck(check: Check, source: Measured, target: Measured, engine: Engine): { parts: number; differences: PartDifference[] } | undefined {
   let [before, after] = [source.get(check.id), target.get(check.id)];
   if (!before || !after) return undefined;
+  if (check.kind === "relation") {
+    const [bVal, aVal] = [before.get("")?.broken, after.get("")?.broken];
+    if (bVal === undefined || aVal === undefined || !/^\d+$/.test(bVal.trim()) || !/^\d+$/.test(aVal.trim())) return undefined;
+  } else if (check.kind === "left-out") {
+    const bRows = before.get("")?.rows;
+    if (bRows === undefined || !/^\d+$/.test(bRows.trim())) return undefined;
+  } else if (check.kind === "counts" && !check.table.slices) {
+    if (before.get("")?.rows === undefined || after.get("")?.rows === undefined) return undefined;
+  }
   if (check.kind === "totals") before = rename(before, check.table, check.total.by, engine);
   const tolerance = check.kind === "totals" ? check.total.tolerance : check.kind === "figure" ? check.figure.tolerance : 0;
   const parts = [...new Set([...before.keys(), ...after.keys()])].sort();
