@@ -8,6 +8,7 @@
  *   - `scripts/mcp/qa-findings-mcp.ts` -> `black-box-qa/scripts/qa-findings-mcp.js`
  *   - `src/data-product/cli.ts` -> `data-product/scripts/data-product.mjs`, which runs on Node as well as Bun
  *   - `src/spend/standalone-cli.ts` -> `agent-cost/scripts/cost.js`
+ *   - `src/reconcile/standalone-cli.ts` -> `data-reconcile/scripts/reconcile.js`
  *
  * Conformance checks enforced on every build and `--check`:
  *   - Zero external npm imports (only built-in `node:*` specifiers, and `bun:*` in scripts for Bun)
@@ -48,11 +49,15 @@ export const STANDALONE_DATA_PRODUCT_COPIES = [
     to: `templates/${file}`,
   })),
 ];
+export const STANDALONE_DATA_RECONCILE_DIR = "skills/standalone/data-reconcile";
+export const STANDALONE_DATA_RECONCILE_ENTRIES: StandaloneBundleEntry[] = [{ source: "src/reconcile/standalone-cli.ts", outName: "reconcile.js", target: "bun" }];
+export const STANDALONE_DATA_RECONCILE_COPIES = ["schemas/reconcile.schema.json", "schemas/reconcile-runs.schema.json"].map((file) => ({ from: file, to: file }));
 /** Every skill that works outside of SDD Forge. */
 export const STANDALONE_BUNDLES: Array<{ dir: string; entries: StandaloneBundleEntry[]; copies?: Array<{ from: string; to: string }> }> = [
   { dir: STANDALONE_QA_BUNDLE_DIR, entries: STANDALONE_QA_ENTRIES },
   { dir: STANDALONE_DATA_PRODUCT_DIR, entries: STANDALONE_DATA_PRODUCT_ENTRIES, copies: STANDALONE_DATA_PRODUCT_COPIES },
   { dir: "skills/standalone/agent-cost", entries: [{ source: "src/spend/standalone-cli.ts", outName: "cost.js", target: "bun" }] },
+  { dir: STANDALONE_DATA_RECONCILE_DIR, entries: STANDALONE_DATA_RECONCILE_ENTRIES, copies: STANDALONE_DATA_RECONCILE_COPIES },
 ];
 
 export interface BundleConformanceResult {

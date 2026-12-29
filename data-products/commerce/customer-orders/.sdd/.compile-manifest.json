@@ -167,7 +167,7 @@
     ".agents/skills/sdd-interviewer/SKILL.md": "35ce191ac4932e6c",
     ".agents/skills/sdd-planner/SKILL.md": "1cc5fe20732d7496",
     ".agents/skills/sdd-qa/SKILL.md": "4f6c9701793f094b",
-    ".agents/skills/sdd-reconcile/SKILL.md": "a34cc49203ab70fe",
+    ".agents/skills/sdd-reconcile/SKILL.md": "9d3db7e5fc0a32e6",
     ".agents/skills/sdd-review/SKILL.md": "6989859a97f386ce",
     ".agents/skills/sdd-scan/SKILL.md": "6d4823af30f8c6bb",
     ".agents/skills/sdd-spec/SKILL.md": "3c267c16a7dd851b",
@@ -199,7 +199,7 @@
     ".claude/commands/sdd-verify.md": "6ce5dc310cc01b1d",
     ".claude/hooks/sdd-cache-post.sh": "2534e12f5e192313",
     ".claude/hooks/sdd-cache-pre.sh": "aa0e03b1e4aca821",
-    ".claude/hooks/sdd-pre-tool-use.sh": "8178b8da53b8605a",
+    ".claude/hooks/sdd-pre-tool-use.sh": "d70b0eeee63a2658",
     ".claude/hooks/sdd-session-start.sh": "126783072b435943",
     ".claude/skills/code-review/agents/openai.yaml": "8229ca854e11dc8e",
     ".claude/skills/code-review/SKILL.md": "115ee08bff86e79a",
@@ -227,7 +227,7 @@
     ".claude/skills/sdd-interviewer/SKILL.md": "4326757cce2062d3",
     ".claude/skills/sdd-planner/SKILL.md": "4c128a8cbd956e86",
     ".claude/skills/sdd-qa/SKILL.md": "625cabcfd004aa67",
-    ".claude/skills/sdd-reconcile/SKILL.md": "b106c08ea64a73fc",
+    ".claude/skills/sdd-reconcile/SKILL.md": "a9e7df35a7a12c4b",
     ".claude/skills/sdd-review/SKILL.md": "0e4572c7d7844776",
     ".claude/skills/sdd-scan/SKILL.md": "43d6b5fb8ba74cfa",
     ".claude/skills/sdd-spec/SKILL.md": "9a6009dd42609b4d",
@@ -243,7 +243,7 @@
     ".claude/skills/tdd/tests.md": "859f9e592c188fda",
     ".claude/worker.md": "81cf76258910ddf6",
     ".codex-plugin/plugin.json": "fa835c183fc15f9d",
-    ".codex/hooks/sdd-pre-tool-use.sh": "10dac53947c6f454",
+    ".codex/hooks/sdd-pre-tool-use.sh": "2ec217dea7f98a27",
     ".kiro/specs/customer-orders-local/design.md": "804a9e97cfe982d1",
     ".kiro/specs/customer-orders-local/requirements.md": "5b0abec428fd6dc8",
     ".kiro/specs/customer-orders-local/tasks.md": "af98176b9ddf1efa",
@@ -291,6 +291,15 @@
               {
                 "type": "command",
                 "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/sdd-cache-pre.sh\""
+              }
+            ]
+          },
+          {
+            "matcher": "Read|Grep|Glob|Bash|NotebookRead",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/sdd-pre-tool-use.sh\""
               }
             ]
           }

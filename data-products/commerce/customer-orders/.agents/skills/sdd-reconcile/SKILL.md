@@ -30,6 +30,20 @@ Run every check via read-only `tool:db_inspector` and record exact queries + obs
 5. **SLA Conformance**: Verify run duration and data freshness meet confirmed SLA thresholds.
 6. **Volume Anomaly Detection**: Compare output row/byte counts against historical rolling baseline (flag deviations beyond configured threshold).
 
+## With a `reconcile.yaml`
+
+Only when `reconcile.yaml` is in the root of the project. Without it, skip this section: the six checks above are everything.
+
+The mapping says which tables of a source and a target belong together. A program compares them, and you explain its report. This comes on top of the six checks.
+
+1. **Compare.** SQLite: `bun src/cli.ts reconcile compare`, with `--run <id> --cut-off <time>` when loads are recorded. Oracle and Snowflake: a person or CI runs the queries of `bun src/cli.ts reconcile sql`, and then `bun src/cli.ts reconcile results` compares what came back.
+2. **Ask what still holds:** `bun src/cli.ts reconcile status`. A load after the last comparison makes it outdated.
+3. **Explain each group of differences** from `.reconcile/report.md` or `.reconcile/report.json`: its likely cause, and whether you propose `bug` or `expected`. A person decides. Never write `approved_by` or run `reconcile approve`.
+4. **Never open, search or copy** `.reconcile/details.json`, `.reconcile/*.csv` or `reports/data-validation/`. They have values of the data. The guard hook refuses it. The names, counts and kinds in the report are enough to find a cause. When they are not, say so in your result.
+5. **Read the exit code.** `0`: everything matched. `1`: there are differences without a decision. `2`: something was not compared or is outdated. `1` and `2` are no reason to stop or to change the mapping: they go to the Gate 6 approval for production as open points, and a person decides there. For Oracle and Snowflake it is always `1` or `2` today, because structure and rows cannot be compared yet.
+
+The Factory compares again by itself before it promotes or merges, so nothing you write into the state changes that result.
+
 ## Common Rationalizations
 
 | Rationalization | Rebuttal |
@@ -41,3 +55,4 @@ Run every check via read-only `tool:db_inspector` and record exact queries + obs
 - [ ] All 6 reconciliation checks executed with concrete metrics logged to `.sdd/audit/`.
 - [ ] Any failed check recorded as a `blocking` `runtime` issue in `.sdd/context.yaml#issues`.
 - [ ] Zero unresolved `blocking` issues before handing off to Gate 6 promotion.
+- [ ] With a `reconcile.yaml`: every open point of the report is explained, and no value of the data was opened.

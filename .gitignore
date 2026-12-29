@@ -31,6 +31,10 @@ node_modules/
 .sdd/graph/
 **/.sdd/graph/
 
+# Values of data that `sdd reconcile` and Snowflake's validator compared
+.reconcile/
+reports/data-validation/
+
 # Notes about teams that use SDD Forge. This repository is public, and they are not
 improvements/inbox/private/
 

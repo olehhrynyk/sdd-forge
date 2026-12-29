@@ -549,6 +549,36 @@ assertEval(
     }
   }
 
+  // 5.6c Standalone data-reconcile skill: complete, without SDD Forge, and the same names of files everywhere
+  {
+    const dir = path.join(ROOT, "skills/standalone/data-reconcile");
+    const required = ["SKILL.md", "README.md", "LICENSE", "evals/evals.json", "templates/reconcile.yaml", "schemas/reconcile.schema.json", "schemas/reconcile-runs.schema.json", "scripts/reconcile.js"];
+    const missing = required.filter((f) => !fs.existsSync(path.join(dir, f)));
+    const read = (f: string) => (missing.includes(f) ? "" : fs.readFileSync(path.join(dir, f), "utf8"));
+    const skill = read("SKILL.md");
+    assertEval(
+      "Tier5/data-reconcile-skill-structure",
+      missing.length === 0 && /^name: data-reconcile$/m.test(skill) && /^description: \S/m.test(skill) && skill.includes("## Exit Criteria") && skill.includes("## Common Rationalizations") && skill.split("\n").length <= 250,
+      `missing=[${missing.join(",")}], or SKILL.md lacks a part or is too long`,
+    );
+    const brokenLinks = ["SKILL.md", "README.md"].flatMap((f) => [...read(f).matchAll(/\[[^\]]+\]\(([^)#]+)\)/g)].map((m) => m[1]).filter((href) => !href.startsWith("http") && !fs.existsSync(path.join(dir, href))));
+    assertEval("Tier5/data-reconcile-links", brokenLinks.length === 0, `brokenLinks=[${brokenLinks.join(",")}]`);
+    // Below its first comment lines, which say how the script is built
+    const script = read("scripts/reconcile.js").replace(/^(?:#!.*\n|\/\/.*\n)+/, "");
+    const coupled = [["SKILL.md", skill], ["templates/reconcile.yaml", read("templates/reconcile.yaml")], ["evals/evals.json", read("evals/evals.json")], ["scripts/reconcile.js", script]].filter(([, text]) => /\bbun run |src\/cli\.ts|\.sdd\/|\bsdd /i.test(text)).map(([f]) => f);
+    assertEval("Tier5/data-reconcile-no-sdd-coupling", coupled.length === 0, `refers to SDD Forge: ${coupled.join(", ")}`);
+    const privacy = [".reconcile/details.json", ".reconcile/*.csv", "reports/data-validation/", "--allow-values", ".reconcile/report.md", ".reconcile/report.json"].filter((text) => !skill.includes(text));
+    assertEval("Tier5/data-reconcile-privacy-rules", privacy.length === 0 && !/summary\.json/.test(`${skill}${read("README.md")}`), `SKILL.md does not mention: ${privacy.join(", ")}`);
+    let portable = false;
+    try {
+      const parsed = JSON.parse(read("evals/evals.json")) as { skill_name?: string; version?: string; evals?: Array<{ id?: string; prompt?: string; expected_output?: string; expectations?: string[] }> };
+      portable = parsed.skill_name === "data-reconcile" && Boolean(parsed.version) && (parsed.evals?.length ?? 0) >= 4 && parsed.evals!.every((e) => Boolean(e.id && e.prompt && e.expected_output) && (e.expectations?.length ?? 0) >= 2);
+    } catch {
+      portable = false;
+    }
+    assertEval("Tier5/data-reconcile-portable-evals-json", portable, "skills/standalone/data-reconcile/evals/evals.json is missing or malformed");
+  }
+
   // 5.7 Standalone black-box-qa Skill Integrity, Link Validity, Portable Evals & Guardrail Precision/Recall
   {
     const qaSkillDir = path.join(ROOT, "skills/standalone/black-box-qa");

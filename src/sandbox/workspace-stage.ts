@@ -6,6 +6,7 @@ import { resolveWorktreesDir } from "../factory/concurrency.ts";
 import { RunError } from "../factory/problems.ts";
 import { foldProtectedPath } from "../factory/scope-guard.ts";
 import { isProcessAliveWithIdentity } from "../process-identity.ts";
+import { isPrivateReconcilePath } from "../reconcile/privacy.ts";
 import { runCommand } from "../run-command.ts";
 import { SAFE_GIT_CONFIG_FLAGS } from "./host-guard.ts";
 import { enclosingRepository } from "./operator-registry.ts";
@@ -131,6 +132,8 @@ export function inspectRepoVisibility(hostDir: string): { isRepo: boolean; isCom
 }
 
 export function isExcludedPath(rel: string, ignored: ReadonlySet<string>, tracked: ReadonlySet<string>): boolean {
+  // Values of reconciled data are for people, whether or not a `.gitignore` says so, and also when somebody has committed them
+  if (isPrivateReconcilePath(rel)) return true;
   if (ignored.has(rel)) return true;
   const parts = rel.split("/");
   for (let i = 1; i < parts.length; i++) {
@@ -402,6 +405,8 @@ export function syncTree(work: string, hostDir: string, before: WorkspaceManifes
   for (const found of walk(work, ({ rel }) => rel !== ".git")) {
     const { rel, abs, kind } = found;
     if (rel === ".git") continue;
+    // A comparison in the container makes these too. They end with it
+    if (isPrivateReconcilePath(rel)) continue;
     const old = before.get(rel);
     if (isGitName(found.name) || (!old && /[\r\n\\]/.test(rel))) refuse(`The container made '${rel}', a name that is not taken over.`);
     if (!old && (isExcluded(rel) || isLocalSecretPath(rel))) refuse(`The container wrote '${rel}', which is an excluded local secret or ignored path and is not taken over.`);

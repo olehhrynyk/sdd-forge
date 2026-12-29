@@ -1,4 +1,6 @@
+import fs from "node:fs";
 import { editedBytes, editedPatch, ignoredInTheWay, type LeftoverPatch, samePatches, some } from "../factory/leftovers.ts";
+import { reconciliationOfCandidate } from "../factory/merge-policy.ts";
 import { needsChange, RunError, type ProblemCode } from "../factory/problems.ts";
 import type { ResourceGovernor } from "../factory/resource-governor.ts";
 import { quarantineAndResetCoordinatorWorktree } from "../factory/user-changes.ts";
@@ -13,7 +15,7 @@ import { type FactoryEngineRunResult, runManagedFactoryEngine, type SettledEngin
 import { runManagedPocGroup } from "./engines/poc.ts";
 import { type ResolverSnapshots, snapshotDigestsOf, snapshotsFor } from "./resolvers.ts";
 import { artifactInputIdentity, requireArtifactOf, reuseArtifact, savedArtifactOf, upstreamArtifactsOf } from "./group-artifacts.ts";
-import { advanceBranch, budgetBell, commitExists, decisiveHalt, haltOfError, isIn, type Lane, type LaneHalt, mergedTreeIn, newDeliveryLane, openLane, refusedChanges, removeLaneFolder, runGit, tipOf } from "./lanes.ts";
+import { advanceBranch, budgetBell, commitExists, decisiveHalt, haltOfError, isIn, type Lane, type LaneHalt, mergedTreeIn, newDeliveryLane, openLane, projectDirIn, refusedChanges, removeLaneFolder, runGit, tipOf } from "./lanes.ts";
 import { guidanceForRepair, observeBeforeRepair, observeFinished, type Oversight, resolveConflictWithAgents, resolvesConflicts, specialistLensesFor, takeSteeringNotes } from "./oversight.ts";
 import { artifactEdgeKey, computeGroupHash, type EffectiveOutcomes, nextBatch, resolveModeAGroupExecutionBase, resolveModeAGroupTarget, topologicalSortGroups } from "./plan.ts";
 import { recordOutcomeFriction } from "./root-cause.ts";
@@ -159,7 +161,7 @@ function destinationOf(run: GoalRunRecord): { provider: "github" | "gitlab"; rem
 }
 
 type Publication =
-  | { status: "ready"; targetBranch: string; stackParentGroupId: string | null; stackParentHeadSha: string | null; draft: boolean; bindingJson: string }
+  | { status: "ready"; targetBranch: string; stackParentGroupId: string | null; stackParentHeadSha: string | null; draft: boolean; bindingJson: string; /** In words that go on a sentence. Empty when the data matches. */ openData: string }
   | { status: "waiting"; detail: string };
 
 /**
@@ -187,12 +189,16 @@ function resolvePublication(rootDir: string, run: GoalRunRecord, groups: GoalGro
     return waiting(`what it is built on was merged, so it has to be brought onto '${run.baseBranch}' and verified there first. Resume the goal`);
   }
   const { provider, repository, remote } = destinationOf(run);
+  const { deliveryWorktreeDir: folder } = group;
+  const data = reconciliationOfCandidate(rootDir, { candidateRef: candidateSha, ...(folder && fs.existsSync(folder) ? { folder: projectDirIn(rootDir, folder) } : { branch: deliveryBranchName }) });
   return {
     ...target,
+    openData: data && data.exitCode !== 0 ? `. The data reconciliation is open (${data.summary}): ${data.openPoints.join("; ")}` : "",
     bindingJson: buildGroupPrApprovalBinding({
       goalId: run.goalId, runId: run.runId, groupId: group.groupId, planRevision: run.planRevision, groupHash: group.groupHash, candidateSha, specSha: run.specSha,
       verificationPlanSha: run.verificationPlanSha ?? "", executionPlanSha: run.executionPlanSha ?? "", verifiedBaseSha, provider, repository, targetBranch: target.targetBranch, remote,
       deliveryBranchName, deliveryAttempt: group.deliveryAttempt ?? 0,
+      ...(data ? { dataReconcile: data.evidenceSha } : {}),
     }),
   };
 }
@@ -853,7 +859,7 @@ class ModeA {
       return this.block(g, "MERGE_NOT_ON_BASE", `it was built on ${short(g.verifiedBaseSha)}, which is not in '${run.baseBranch}' (${short(this.baseSha())}), so it was not published.`);
     }
     const approval = this.approved(g, at.bindingJson);
-    if (!approval) return this.askForApproval(g, at.bindingJson, `to open a ${at.draft ? "draft " : ""}PR of ${short(g.candidateSha)} to '${at.targetBranch}'`);
+    if (!approval) return this.askForApproval(g, at.bindingJson, `to open a ${at.draft ? "draft " : ""}PR of ${short(g.candidateSha)} to '${at.targetBranch}'${at.openData}`);
     if (!this.lookAtFiles()) return;
     this.assertDestination();
 

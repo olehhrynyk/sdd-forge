@@ -5,13 +5,13 @@
  * or approve a difference that nobody meant.
  */
 import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import mappingSchema from "../../schemas/reconcile.schema.json";
 import { formatPath } from "../data-product/check.ts";
 import { SchemaValidator, type Path } from "../data-product/json-schema.ts";
 import { parseYaml, YamlError } from "../data-product/yaml.ts";
 import { canBeApproved } from "./changes.ts";
+import { LinkError, readInputFile } from "./files.ts";
 import { readDuration } from "./moments.ts";
 import { nameKey, parseName, type Engine } from "./names.ts";
 
@@ -237,14 +237,15 @@ export function targetColumn(table: TableMapping, column: string, source: Engine
   return table.renamed.find((r) => nameKey([r.from], source) === key)?.to ?? column;
 }
 
-export function readMapping(file: string): Mapping {
+/** `workspace`: from there on down, no folder on the way to the mapping may be a link. */
+export function readMapping(file: string, workspace?: string): Mapping {
   const shown = path.basename(file);
   const folder = path.dirname(path.resolve(file));
   let content: string;
   try {
-    content = fs.readFileSync(file, "utf8");
-  } catch {
-    throw new MappingError(`The mapping '${file}' cannot be read.`);
+    content = readInputFile(file, workspace);
+  } catch (err) {
+    throw new MappingError(err instanceof LinkError ? err.message : `The mapping '${file}' cannot be read.`);
   }
   let yaml: ReturnType<typeof parseYaml>;
   try {
@@ -407,9 +408,9 @@ export function readMapping(file: string): Mapping {
   const readSql = (file: string, at: Path): string => {
     let sql: string;
     try {
-      sql = fs.readFileSync(path.resolve(folder, file), "utf8");
-    } catch {
-      return fail(at, `The file '${file}' cannot be read.`);
+      sql = readInputFile(path.resolve(folder, file), workspace);
+    } catch (err) {
+      return fail(at, `The file '${file}' cannot be read${err instanceof LinkError ? ", because it is a link, or is in a folder that is one" : ""}.`);
     }
     hash.update("\0").update(sql);
     const query = sql.replace(/;(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*$/, "").trim();

@@ -8,6 +8,8 @@
 | Is that everything? | `inventory-sql`, `inventory`, `lineage`, `plan` (sections 5 to 7) |
 | Is it still true? | `record-load`, `approve`, `status`, `switchover` (sections 8 to 10) |
 
+It works [in the Factory](#11-in-the-factory), and as [a skill for any other repository](#13-in-a-repository-without-sdd-forge). [Section 12](#12-private-data) says who sees the values of the data.
+
 (`sdd reconcile` without one of these words is something else: it checks one database against its data contract.)
 
 | Databases | Today |
@@ -104,7 +106,9 @@ bun run reconcile results
 `.reconcile/` has three files. Git ignores the folder.
 
 - **`report.md`** and **`report.json`** have names, counts and kinds of differences, but no values of the data. An agent can read them: "`orders.created_at`: 999 rows: moved by +1 h `[moved+1h]`".
-- **`details.json`** has the keys and values, at most 100 for each difference. It is for people. Do not pass it on, and let no agent read it unless the owner of the data agrees.
+- **`details.json`** has the keys and values, at most 100 for each difference. It is for people, and only your user can read the file. Do not pass it on. `bun run reconcile details --group orders --allow-values` shows the part of one group, for when the owner of the data agrees that an agent sees it.
+
+A folder or file that is a link is refused, for results and for inputs. Otherwise the values could end up in a file that Git has.
 
 Slices are printed only when they are years, months or days of the calendar. Text in a date column shows as `[invalid-slice]`. Names of tables and columns, months and years, and what somebody wrote into `because` are in the report. When these are confidential, so is the report.
 
@@ -250,3 +254,59 @@ It goes through seven steps and says what is missing: the full load, the changes
 - **How long the source stands still** comes from the rehearsal. Without one, the plan does not guess.
 - **When the time is too short** to compare all rows, a table can get less, but only when somebody accepted that before: `final_check: {depth: totals, because: Forty minutes, approved_by: Data owner}`. Every other run still compares its rows.
 - **For 15 minutes or less**, it recommends continuous replication.
+
+---
+
+## 11. In the Factory
+
+Nothing changes for a product without a `reconcile.yaml`. With one in the root of the project:
+
+- **Stage 6:** `/sdd-reconcile` of the pack `data-engineering` runs these commands on top of its six checks, and explains the differences from the report. It approves nothing.
+- **Gate 6:** the Factory then compares by itself, whatever an agent wrote about it. It does so every time before it finishes, asks for an approval or merges, also for a small fix, a run that goes on, and a goal.
+
+| Result | What happens |
+|---|---|
+| `0` | The gate is as strict as your profile says |
+| `1` or `2` | A person has to approve Gate 6, in every profile and on every autonomy rung. The approval package lists each open point |
+
+- **SQLite:** the databases are compared now, and the record of runs has to agree. When it says that a load came later, had no cut-off, or that an approval is open again, the result is `2`, although the databases match.
+- **Oracle and Snowflake:** the record of runs decides, and it is always `1` or `2`, because structure and rows cannot be compared yet.
+- **The record** is `.reconcile/runs.jsonl` in the folder of the change. A new worktree has none, and then the one in your checkout counts. The Factory only reads it. Add loads and comparisons yourself.
+- **An approval is for exactly this change and these open points.** After another commit, load or comparison, or when the data changes, it does not count any more.
+- **`sdd pr merge` and every other merge** by SDD Forge look again. A branch that is checked out nowhere is judged by what is committed, so a database that Git does not have is an open point there.
+- **Deleting `reconcile.yaml`** needs a person, like weakening any other check.
+
+```bash
+bun src/cli.ts factory resume --approve gate_6_promote --actor "Ann"
+```
+
+## 12. Private Data
+
+| File | What is in it | Who reads it |
+|---|---|---|
+| `report.md`, `report.json`, `runs.jsonl`, `lineage.json` | Names, counts, kinds of differences | People and agents |
+| `details.json` | Keys and values of rows | People |
+| `*.csv` in `.reconcile/` | Results of the queries, with business figures | People |
+| `reports/data-validation/` | Results of Snowflake's validator | People |
+
+What keeps agents away from the last three, besides the instructions in the skills:
+
+- **The guard hook** refuses tools that read, search, or run a command on them, also through a link or a pattern, and also without Bun. In Claude Code it is on for `Read`, `Grep`, `Glob` and `Bash`, in Antigravity for `read_file` and `run_command`. A command that only mentions such a file is refused too.
+- **Codex** starts the guard only for edits, because everybody would have to approve another entry again. To have it for shell commands, add an entry with the matcher `Bash` and the same command to `.codex/hooks.json`.
+- **Commits, worktrees and containers** of the Factory leave these files out, whatever `.gitignore` says.
+- **The comparison of the Factory** writes its values to `~/.sdd/runtime/reconcile-values/`, outside of every folder an agent works in. The state, the audit trail and the approval package have names, counts and states only.
+- **`details --allow-values`** is not available to agents that the Factory started.
+
+This is a second wall, not a safe. An agent that writes a program can still read whatever your user can. Data that must never get there belongs on another computer.
+
+## 13. In a Repository Without SDD Forge
+
+[`skills/standalone/data-reconcile`](../../skills/standalone/data-reconcile/README.md) has the same program as one script, with the instructions for the agent. It needs Bun and nothing else:
+
+```bash
+cp -R skills/standalone/data-reconcile /path/to/your-repo/.claude/skills/data-reconcile   # Claude Code
+cp -R skills/standalone/data-reconcile /path/to/your-repo/.agents/skills/data-reconcile   # Codex
+bun .claude/skills/data-reconcile/scripts/reconcile.js compare
+```
+
+There is no guard hook there. The skill tells the agent what it must not open, and the settings of the agent can enforce it.

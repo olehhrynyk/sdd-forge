@@ -314,6 +314,7 @@ Usage:
   bun src/cli.ts reconcile record-load --rehearsal --run <id> --freeze-ms <n> --started <time> [--finished <time>] [--group <a,b>] [--notes <text>]
   bun src/cli.ts reconcile approve --group <name> --table <name> [--target <name>] [--rule <id>] --by <name> --because <text>
   bun src/cli.ts reconcile <status | switchover> [--inventory <file>] [--lineage <file>] [--ledger <file>] [--freeze-window <4h>] [--rollback-plan <text|file>] [--json]
+  bun src/cli.ts reconcile details --group <name> --allow-values [--mapping <reconcile.yaml>] [--out <dir>] [--json]
   bun src/cli.ts pipeline ["<command>"] [--from <branch|commit>] [--root <dir>]
   bun src/cli.ts slice --task <task_id> [--initiative <id>] [--root <dir>]
   bun src/cli.ts upstream sync [--upgrade] [--all-skills] [--source <id>] [--cache-dir <dir>]

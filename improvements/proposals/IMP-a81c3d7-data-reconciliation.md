@@ -11,7 +11,7 @@ created_at: "2026-12-23T10:15:00Z"
 
 # IMP-a81c3d7: Data reconciliation
 
-> **A plan from a discussion with the repository owner, not from the arena.** Steps 1, 2 and 3 are built: [the guide](../../docs/guides/data-reconciliation.md) says what works today. Step 0 has not been done, so nothing here has run on a real Oracle or Snowflake. Each step is a change of its own that a person merges.
+> **A plan from a discussion with the repository owner, not from the arena.** Steps 1, 2, 3 and 5 are built: [the guide](../../docs/guides/data-reconciliation.md) says what works today. Steps 0 and 4 wait for test accounts, so nothing here has run on a real Oracle or Snowflake. Each step is a change of its own that a person merges.
 
 ## 1. Goal
 
@@ -279,8 +279,8 @@ Steps 3 to 6 repeat for every load. Exit codes as in black-box QA: `0` everythin
 | 1. **Built.** The core in `src/reconcile/`: mapping, states, groups of differences, report, writing our SQL and comparing the two results. A small row comparison for SQLite, which replaces `reconcileSourceToTarget` and lets the tests run without any account | - |
 | 2. **Built.** Inventory, lineage and plan: the SQL file for Oracle, `ALL_DEPENDENCIES`, the lineage export and dbt. `transformSourceObjects` in our contract templates | 1 |
 | 3. **Built.** Repeated loads: the record, `outdated`, groups, approvals that open again, warnings about the loader, the plan for the switch | 1, 2 |
-| 4. Oracle to Snowflake: write the configuration, read the result, add what was left out | 0, 1 |
-| 5. The standalone skill, with the build and check that `black-box-qa` has, and `/sdd-reconcile` on the same program | 1 to 4 |
+| 4. Oracle to Snowflake: write the configuration, read the result, add what was left out. **Pending:** needs an Oracle and a Snowflake test account | 0, 1 |
+| 5. **Built.** The standalone skill, with the build and check that `black-box-qa` has, and `/sdd-reconcile` on the same program. Before step 4, so tables of Oracle and Snowflake stay `not-compared`, and always go to a person at Gate 6 | 1 to 3. The rest of Oracle and Snowflake comes with 4 |
 | 6. reladiff, then other pairs | 4 |
 
 A test migration like `evals/qa-shop` shows for each known error whether it is found. It also contains:

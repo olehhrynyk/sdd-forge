@@ -7,8 +7,9 @@ import { computeTaskWaves, loadProject, resolveContextRelPath, resolveEffectiveG
 import type { LoadedProject, SddContext } from "../types.ts";
 import { atomicWriteFileSync } from "./concurrency.ts";
 import { recordIncident } from "./incidents.ts";
-import { approvedChange, policyOfInitiative } from "./merge-policy.ts";
-import { computeStageArtifactSha } from "./reliability.ts";
+import { approvedChange, policyOfInitiative, reconciliationOfInitiative, whyDataApprovalDoesNotCount } from "./merge-policy.ts";
+import { type FactoryReconcileResult, reconcileCheckOf } from "./reconcile-gate.ts";
+import { computeStageArtifactSha, gate6ArtifactSha } from "./reliability.ts";
 import { knownStage } from "./problems.ts";
 import type { FactoryAction } from "./types.ts";
 
@@ -54,6 +55,8 @@ export interface GateDecisionOptions {
   strictKnownGate?: boolean;
   /** Optional single approver role to sign (leaves other required approver roles untouched). */
   role?: string;
+  /** Where the person started the run, when `rootDir` is a worktree of the Factory. */
+  callerRootDir?: string;
 }
 
 function gateNeedsHumanPause(
@@ -87,9 +90,10 @@ function gateNeedsHumanPause(
 
 /**
  * Gate 6 for what only a person can let through: no profile, setting or rung passes it, and neither does an approval that was
- * skipped, given by the Factory itself, or, for a change to protected files, given for another change.
+ * skipped, given by the Factory itself, or, for a change to protected files, given for another change. With a data
+ * reconciliation, every approval is also about its result.
  */
-function promotionPause(project: LoadedProject, policy: ProtectedChangePolicy | null): ReturnType<typeof gateNeedsHumanPause> {
+function promotionPause(project: LoadedProject, policy: ProtectedChangePolicy | null, reconciliation: FactoryReconcileResult | null): ReturnType<typeof gateNeedsHumanPause> {
   const usual = gateNeedsHumanPause(project, "gate_6_promote");
   const gate = project.context.gates?.gate_6_promote;
   if (gate?.status === "rejected") return usual;
@@ -97,9 +101,29 @@ function promotionPause(project: LoadedProject, policy: ProtectedChangePolicy | 
   const why = policy?.protected
     ? whyApprovalDoesNotCount(gate, policy)
     : whyPersonMerges(project.context).length > 0 && isOwnApproval ? "its approval was skipped or given by the Factory itself" : null;
+  const whyData = reconciliation && whyDataNeedsPerson(project, policy, reconciliation);
+  if (whyData && why === null) {
+    const reasons = policy?.protected ? policy.reasons : [];
+    return { pause: true, escalatedBy: [...new Set([...usual.escalatedBy, ...reasons, ...(gate && gate.status !== "pending" ? [whyData] : [])])], requiredApprovers: usual.requiredApprovers };
+  }
   const reasons = policy?.protected ? policy.reasons.filter((reason) => !usual.escalatedBy.some((known) => known.includes(reason))) : [];
   if (why === null) return policy?.protected ? { ...usual, pause: false } : usual;
   return { pause: true, escalatedBy: [...usual.escalatedBy, ...reasons, ...(gate && gate.status !== "pending" ? [why] : [])], requiredApprovers: usual.requiredApprovers };
+}
+
+/**
+ * Why nobody has let this result of the reconciliation through yet, or null. When the data matches, the Factory may approve
+ * where the profile allows that, and any approval still has to be about the data as it is now.
+ */
+function whyDataNeedsPerson(project: LoadedProject, policy: ProtectedChangePolicy | null, result: FactoryReconcileResult): string | null {
+  const gate = project.context.gates?.gate_6_promote;
+  const isStamped = gate?.status === "approved" && Boolean(gate.artifact_sha);
+  if (result.exitCode === 0 && !isStamped) return null;
+  // A run leaves out settings of the person that are not committed. Whoever approves in their own checkout may not know about these
+  const changes = [policy?.changeSha, policyOfInitiative(project.rootDir, project).changeSha].filter((sha) => sha !== undefined);
+  const now = changes.map((sha) => gate6ArtifactSha(project.rootDir, sha, result));
+  if (result.exitCode !== 0) return whyDataApprovalDoesNotCount(gate, now);
+  return now.includes(gate!.artifact_sha!) ? null : "the change or its data is another one now than when it was approved";
 }
 
 /**
@@ -122,6 +146,8 @@ export function planNextFactoryAction(
     autonomous?: boolean;
     /** Looks at the change that would be merged. Asked only when nothing but the merge is left. */
     protectedChange?: () => ProtectedChangePolicy | null;
+    /** What the data reconciliation says now. Asked at the same time. Left out: it is looked at here. */
+    reconciliation?: () => FactoryReconcileResult | null;
   },
 ): FactoryAction {
   const ctx = project.context;
@@ -132,15 +158,21 @@ export function planNextFactoryAction(
   const rawQaMode = overrides?.qaMode ?? project.config.factory?.qa_mode ?? "direct";
   const qaMode = autonomous && rawQaMode === "human" ? "agent-then-human" : rawQaMode;
 
+  const reconciliation = overrides?.reconciliation ?? (() => reconciliationOfInitiative(project.rootDir, project));
   const promotion = (isMerged = false): FactoryAction => {
-    const g6 = isMerged ? null : promotionPause(project, overrides?.protectedChange?.() ?? null);
+    const data = isMerged ? null : reconciliation();
+    // Judged by what the data says now, whatever is written in the state
+    const judged = data ? { ...project, context: { ...ctx, checks: { ...ctx.checks, data_reconcile: reconcileCheckOf(data) } } } : project;
+    const g6 = isMerged ? null : promotionPause(judged, overrides?.protectedChange?.() ?? null, data);
     return g6?.pause
       ? { kind: "PAUSE_FOR_GATE", gateId: "gate_6_promote", stage: "runtime_verify", escalatedBy: g6.escalatedBy, requiredApprovers: g6.requiredApprovers }
       : { kind: "DONE" };
   };
   if (stage === "done" || ctx.stage.status === "completed") {
-    // Finished is what an agent could write there too. As long as it is not merged, a protected change still waits for a person
-    return overrides?.protectedChange?.()?.protected ? promotion(ctx.pull_request?.status === "merged") : { kind: "DONE" };
+    // Finished is what an agent could write there too. As long as it is not merged, a protected change still waits for a person,
+    // and so does one whose data does not match
+    if (ctx.pull_request?.status === "merged") return { kind: "DONE" };
+    return overrides?.protectedChange?.()?.protected || reconciliation() ? promotion() : { kind: "DONE" };
   }
 
   /** A stage starts over without a passed check. While its review is being settled, a repair that broke the check goes back there. */
@@ -378,7 +410,9 @@ export function approveGate(
   const now = new Date().toISOString();
   // Compute gate_6_promote candidate policy ONCE so the checked expectedArtifactSha and recorded change_sha bind to the exact same candidate state
   const gate6Policy = gateId === "gate_6_promote" ? policyOfInitiative(rootDir, project) : null;
-  const currentSha = gate6Policy?.changeSha ? gate6Policy.changeSha.slice(0, 16) : computeStageArtifactSha(rootDir, project, gateId);
+  const currentSha = gate6Policy
+    ? gate6ArtifactSha(rootDir, gate6Policy.changeSha, reconciliationOfInitiative(rootDir, project, options?.callerRootDir))
+    : computeStageArtifactSha(rootDir, project, gateId);
 
   if (options?.expectedArtifactSha && options.expectedArtifactSha.trim() !== currentSha) {
     throw new GateDecisionError(
@@ -462,7 +496,7 @@ export function rejectGate(
   const project = loadProject(rootDir, { initiativeId });
   const ctx = project.context;
   const now = new Date().toISOString();
-  const currentSha = computeStageArtifactSha(rootDir, project, gateId);
+  const currentSha = computeStageArtifactSha(rootDir, project, gateId, undefined, { callerRootDir: options?.callerRootDir });
 
   if (options?.expectedArtifactSha && options.expectedArtifactSha.trim() !== currentSha) {
     throw new GateDecisionError(

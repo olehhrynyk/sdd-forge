@@ -40,8 +40,8 @@ export function keepDecisions(stateFile: string): () => string[] {
       else delete after.gates[id];
       restored.push(id);
     }
-    // The Factory runs the tests itself. "They passed" from an agent would also mean that nobody has to approve the merge
-    for (const check of ["test_runner", "final_verification"]) {
+    // The Factory runs the tests and compares the data itself. "They passed" from an agent would also mean that nobody has to approve the merge
+    for (const check of ["test_runner", "final_verification", "data_reconcile"]) {
       if (same(before.checks?.[check], after.checks?.[check])) continue;
       after.checks = { ...after.checks };
       if (before.checks?.[check]) after.checks[check] = before.checks[check];
@@ -88,7 +88,7 @@ export function refuseAgent(command: string, subcommand: string | undefined, env
     command === "fix" ||
     (command === "factory" && ["run", "resume", "batch", "answer"].includes(subcommand ?? "")) ||
     (command === "goal" && ["init", "plan", "run", "resume", "approve", "reopen", "learn", "respond", "steer", "wake", "watch", "resolve"].includes(subcommand ?? "")) ||
-    (command === "reconcile" && subcommand === "approve") ||
+    (command === "reconcile" && ["approve", "details"].includes(subcommand ?? "")) ||
     (command === "pr" && subcommand === "merge");
   if (!role || !decides) return null;
   return `Not available to you: the Factory started you as its ${role}. It keeps the record, runs the tests and reviews, and asks a person to approve. Finish your part and report what you did.`;

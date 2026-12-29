@@ -92,11 +92,12 @@ class Findings {
     for (const t of mapping.groups.flatMap((g) => g.tables)) for (const s of t.skipped) leaveOut(`${t.label}.${s.column}`, s.because, s.approvedBy);
     if (!options.cutOff) this.notes.push("No cut-off was named. When data was written while it was compared or loaded, differences can come from that.");
     const state = worst([...this.groups.map((g) => g.state), ...(this.differences.length > 0 ? (["different"] as const) : []), ...(this.notCompared.length > 0 ? (["not-compared"] as const) : [])]);
+    const comparedAt = (options.now ?? new Date()).toISOString();
     return {
       report: {
         state,
         mapping: { file: options.mappingFile, sha: mapping.sha },
-        comparedAt: (options.now ?? new Date()).toISOString(),
+        comparedAt,
         ...(options.cutOff ? { cutOff: options.cutOff } : {}),
         groups: this.groups,
         differences: this.differences,
@@ -108,6 +109,8 @@ class Findings {
       details: {
         about: `Values of the data, at most ${MAX_SAMPLES} for each difference. Do not commit this file or pass it on, and let no agent read it unless its owner agrees.`,
         mapping: mapping.sha,
+        comparedAt,
+        groups: Object.fromEntries(mapping.groups.map((g) => [g.name, this.differences.filter((d) => d.group === g.name).map((d) => d.id)])),
         differences: this.samples,
       },
       facts: this.facts,

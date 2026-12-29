@@ -15,6 +15,7 @@ import type {
 } from "../../types.ts";
 import { atomicWriteFileSync, resolveRepoStateDir, withFileLockSync } from "../concurrency.ts";
 import { approvedChangeOfPr, whyNotMerge } from "../merge-policy.ts";
+import { hasReconcileMapping } from "../reconcile-gate.ts";
 import { RunError } from "../problems.ts";
 import { hasFactoryChanges, stageFactoryChanges, setStagedFilesAside, unstageHeldFiles } from "../user-changes.ts";
 import { currentBranch, folderOfBranch, isFactoryRecord, isRecordedOn, projectOnBranch, REQUIREMENT_PATHS, slugifyBranchPart } from "../worktree.ts";
@@ -38,7 +39,7 @@ export interface VcsAdapter {
     notes?: string;
     actionId?: string;
   }): PullRequestRecord;
-  mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string; actionId?: string }): PullRequestRecord;
+  mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string; actionId?: string; callerRootDir?: string }): PullRequestRecord;
 }
 
 export const GIT_AUTHOR_FLAGS = ["-c", "user.name=SDD Factory", "-c", "user.email=sdd-factory@local"];
@@ -239,7 +240,7 @@ export function buildProviderMergeCommand(
 }
 
 /** Throws when a person has to approve this change and has not. Every adapter asks before it merges, whoever calls it. */
-function assertMayMerge(rootDir: string, pr: PullRequestRecord, opts?: { candidateRef?: string; frameworkRoot?: string }): void {
+function assertMayMerge(rootDir: string, pr: PullRequestRecord, opts?: { candidateRef?: string; frameworkRoot?: string; callerRootDir?: string }): void {
   const problem = whyNotMerge(rootDir, pr, opts);
   if (problem) throw new RunError("merge-refused", problem);
 }
@@ -569,7 +570,7 @@ export class LocalGitVcsAdapter implements VcsAdapter {
     return pr;
   }
 
-  mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string; actionId?: string }): PullRequestRecord {
+  mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string; actionId?: string; callerRootDir?: string }): PullRequestRecord {
     const pr = readPullRequest(opts.rootDir, opts.pr.id, this.config.prs_dir) ?? opts.pr;
     if (pr.status === "merged") return pr;
     if (opts.actionId && (pr.completed_action_ids ?? []).includes(opts.actionId)) return pr;
@@ -588,7 +589,8 @@ export class LocalGitVcsAdapter implements VcsAdapter {
     if (!attCheck.ok) {
       throw new Error(attCheck.reason ?? `Verification attestation failed for ${pr.id}`);
     }
-    assertMayMerge(opts.rootDir, pr);
+    const { callerRootDir } = opts;
+    assertMayMerge(opts.rootDir, pr, { callerRootDir });
 
     let expectedHeadSha: string | null = null;
     if (isGit) {
@@ -599,7 +601,7 @@ export class LocalGitVcsAdapter implements VcsAdapter {
       if (currentBranch(opts.rootDir) === pr.branch && this.commitStage({ rootDir: opts.rootDir, pr, stage: "finalize", message: `finalize ${pr.id} before merge` })) {
         const postHead = runGit(["rev-parse", "--verify", `refs/heads/${pr.branch}^{commit}`], opts.rootDir);
         expectedHeadSha = postHead.ok && postHead.stdout ? postHead.stdout : expectedHeadSha;
-        assertMayMerge(opts.rootDir, pr, { candidateRef: expectedHeadSha ?? undefined });
+        assertMayMerge(opts.rootDir, pr, { candidateRef: expectedHeadSha ?? undefined, callerRootDir });
       }
       unstageHeldFiles(opts.rootDir);
     }
@@ -612,6 +614,21 @@ export class LocalGitVcsAdapter implements VcsAdapter {
       const merge = () => withFileLockSync(
         mergeLock,
         () => {
+          // Resolve and pin the candidate commit INSIDE the merge lock, then verify no concurrent move occurred and revalidate merge policy.
+          // Before the base branch is checked out, because the data of the change can be in this very folder
+          const commitRes = runGit(["rev-parse", "--verify", `refs/heads/${pr.branch}^{commit}`], opts.rootDir);
+          if (!commitRes.ok || !commitRes.stdout) {
+            throw new Error(`Failed to resolve candidate commit for '${pr.branch}': ${commitRes.stderr}`);
+          }
+          const targetCommit = commitRes.stdout;
+          if (expectedHeadSha && targetCommit !== expectedHeadSha) {
+            throw new RunError(
+              "merge-refused",
+              `PR ${pr.id} branch '${pr.branch}' moved concurrently before acquiring the merge lock (verified ${expectedHeadSha.slice(0, 8)}, now ${targetCommit.slice(0, 8)}).`,
+            );
+          }
+          assertMayMerge(opts.rootDir, pr, { candidateRef: targetCommit, callerRootDir });
+
           let mergeCwd = opts.rootDir;
           const coBase = runGit(["checkout", pr.base_branch], mergeCwd);
           if (!coBase.ok) {
@@ -627,20 +644,6 @@ export class LocalGitVcsAdapter implements VcsAdapter {
 
           // Git names the top of that checkout; the project can be a folder below it
           const project = projectOnBranch(opts.rootDir, pr.base_branch) ?? mergeCwd;
-          // Resolve and pin the candidate commit INSIDE the merge lock, then verify no concurrent move occurred and revalidate merge policy
-          const commitRes = runGit(["rev-parse", "--verify", `refs/heads/${pr.branch}^{commit}`], mergeCwd);
-          if (!commitRes.ok || !commitRes.stdout) {
-            throw new Error(`Failed to resolve candidate commit for '${pr.branch}': ${commitRes.stderr}`);
-          }
-          const targetCommit = commitRes.stdout;
-          if (expectedHeadSha && targetCommit !== expectedHeadSha) {
-            throw new RunError(
-              "merge-refused",
-              `PR ${pr.id} branch '${pr.branch}' moved concurrently before acquiring the merge lock (verified ${expectedHeadSha.slice(0, 8)}, now ${targetCommit.slice(0, 8)}).`,
-            );
-          }
-          assertMayMerge(opts.rootDir, pr, { candidateRef: targetCommit });
-
           if (mergeCwd !== opts.rootDir) stageAgain = setStagedFilesAside(mergeCwd);
           putBack = removeRecordCopies(project, targetCommit);
 
@@ -911,7 +914,7 @@ abstract class ServerVcsAdapter extends LocalGitVcsAdapter {
     return pr;
   }
 
-  override mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string; actionId?: string }): PullRequestRecord {
+  override mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string; actionId?: string; callerRootDir?: string }): PullRequestRecord {
     const { rootDir } = opts;
     const pr = readPullRequest(rootDir, opts.pr.id, this.config.prs_dir) ?? opts.pr;
     if (pr.status === "merged") return pr;
@@ -924,7 +927,8 @@ abstract class ServerVcsAdapter extends LocalGitVcsAdapter {
     let request = this.find(rootDir, pr.branch);
     // Someone may have merged it on the server already
     if (request?.state !== "merged") {
-      assertMayMerge(rootDir, pr);
+      const { callerRootDir } = opts;
+      assertMayMerge(rootDir, pr, { callerRootDir });
       const previous = pr.status;
       const putBack = () => {
         pr.status = previous;
@@ -940,7 +944,7 @@ abstract class ServerVcsAdapter extends LocalGitVcsAdapter {
       const headRes = runGit(["rev-parse", "--verify", `refs/heads/${pr.branch}^{commit}`], rootDir);
       const verifiedHeadSha = headRes.ok && headRes.stdout ? headRes.stdout : undefined;
       // Again, because that was a commit too
-      const problem = whyNotMerge(rootDir, pr, { candidateRef: verifiedHeadSha }) ?? this.publish(rootDir, pr);
+      const problem = whyNotMerge(rootDir, pr, { candidateRef: verifiedHeadSha, callerRootDir }) ?? this.publish(rootDir, pr);
       if (problem) {
         putBack();
         throw new RunError("merge-refused", problem);
@@ -1148,9 +1152,9 @@ export class McpVcsAdapter implements VcsAdapter {
     return res.json as PullRequestRecord;
   }
 
-  mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string; actionId?: string }): PullRequestRecord {
+  mergePr(opts: { rootDir: string; pr: PullRequestRecord; actor: string; notes?: string; actionId?: string; callerRootDir?: string }): PullRequestRecord {
     // Here, because the server on the other side can be anybody's
-    assertMayMerge(opts.rootDir, readPullRequest(opts.rootDir, opts.pr.id, this.config.prs_dir) ?? opts.pr);
+    assertMayMerge(opts.rootDir, readPullRequest(opts.rootDir, opts.pr.id, this.config.prs_dir) ?? opts.pr, { callerRootDir: opts.callerRootDir });
     const res = callMcpToolSync(this.getServerSpec(opts.rootDir), this.toolName("merge_pr"), {
       root_dir: opts.rootDir,
       pr_id: opts.pr.id,
@@ -1158,6 +1162,8 @@ export class McpVcsAdapter implements VcsAdapter {
       notes: opts.notes,
       action_id: opts.actionId,
       vcs_config: this.config,
+      // Only our own server knows it: that is where the record of runs of the data reconciliation is
+      ...(opts.callerRootDir && opts.callerRootDir !== opts.rootDir && hasReconcileMapping(opts.rootDir) ? { caller_root_dir: opts.callerRootDir } : {}),
     });
     if (res.isError || !res.json) {
       throw new RunError("environment", `MCP VCS merge_pr failed: ${res.text}`);

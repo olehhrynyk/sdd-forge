@@ -54,6 +54,15 @@
             "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/sdd-cache-pre.sh\""
           }
         ]
+      },
+      {
+        "matcher": "Read|Grep|Glob|Bash|NotebookRead",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/sdd-pre-tool-use.sh\""
+          }
+        ]
       }
     ],
     "PostToolUse": [

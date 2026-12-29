@@ -38,6 +38,7 @@ import type {
   LoadedProject,
   PullRequestRecord,
   ReviewIssue,
+  SddContext,
   SddTask,
   SkillScoutHookStage,
   VcsProviderId,
@@ -68,7 +69,8 @@ import { withoutLocalPaths } from "./local-paths.ts";
 import { shorterThanPreset, timeLimits } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
 import { LOCKFILES } from "./lockfiles.ts";
-import { baseOf, policyOfFolder } from "./merge-policy.ts";
+import { baseOf, policyOfFolder, reconciliationOfInitiative } from "./merge-policy.ts";
+import { type FactoryReconcileResult, reconcileCheckOf } from "./reconcile-gate.ts";
 import { noteIncident, recordIncident, recordRunProblems, sanitizeIncidentSample } from "./incidents.ts";
 import { agentProblem, knownStage, notInstalled, type ProblemCode, RunError, scopeProblem, type Stage, stageOf } from "./problems.ts";
 import {
@@ -1893,7 +1895,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   // Recovery-as-reconciliation on startup: clean orphaned worktrees, verify branch/PR, invalidate drifted approvals/reviews/tasks
   const recProj = options.dryRun ? null : loadProject(rootDir, loadOpts);
   const reconciliation = recProj
-    ? reconcileFactoryStateOnStartup(rootDir, recProj)
+    ? reconcileFactoryStateOnStartup(rootDir, recProj, { callerRootDir })
     : {
         orphanedWorktreesCleaned: 0,
         invalidatedGates: [],
@@ -2810,6 +2812,38 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   const protectedChangeOf = (project: LoadedProject): ProtectedChangePolicy =>
     policyOfFolder(rootDir, project, { baseBranch: activePr?.base_branch ?? options.baseBranch, callerRootDir, localSettings: options._localSettings });
 
+  /**
+   * Writes down what the data reconciliation says at the promotion: in the state, for the gate and its approval package, and in
+   * the audit trail. False when it was there already. Names, counts and states only.
+   */
+  const recordReconciliation = (project: LoadedProject, result: FactoryReconcileResult | null): boolean => {
+    const { context } = project;
+    const before = context.checks?.data_reconcile;
+    if (!result && !before) return false;
+    // It was there when somebody looked before, so nobody has compared the data of this change
+    const check = result ? reconcileCheckOf(result) : { ...before!, status: "fail", ran_at: new Date().toISOString(), result: "error: reconcile.yaml is gone", failures: ["reconcile.yaml was there before and is gone"], artifact_sha: null };
+    const says = ({ status, result: text, failures, artifact_sha }: SddContext["checks"][string]) => JSON.stringify([status, text, failures, artifact_sha]);
+    if (before && says(before) === says(check)) return false;
+    context.checks = { ...context.checks, data_reconcile: check };
+    persistContext(rootDir, context, contextPath);
+    const passed = check.status === "pass";
+    const summary = `${check.result}${passed ? "" : `. Open: ${check.failures!.join("; ")}`}`;
+    options.onEvent?.(`[RECONCILE-DATA] ${summary}`);
+    appendAudit(rootDir, context.artifacts?.audit_trail_path, "runtime_verify", "factory:data-reconcile", "sdd-factory:data-reconcile", passed ? "PASS" : "FAIL", summary);
+    timeline.push({
+      timestamp: new Date().toISOString(),
+      step,
+      action: "DATA_RECONCILE",
+      role: "gatekeeper:data_reconcile",
+      model: "deterministic",
+      verdict: passed ? "PASS" : "FAIL",
+      problem: passed ? undefined : { code: "check-failed", stage: "runtime_verify" },
+      durationMs: 0,
+      summary: summary.slice(0, 300),
+    });
+    return true;
+  };
+
   while (step < maxSteps) {
     checkpoint();
     // Cooperative pause checkpoint requested from Control Plane UI (`POST /api/runs/pause`)
@@ -2841,12 +2875,23 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     // Of the change as it is now, whatever the state says about it: an agent can write there
     let policy = null as ProtectedChangePolicy | null;
     const protectedChange = () => (options.dryRun ? null : (policy ??= protectedChangeOf(project)));
-    let action = planNextFactoryAction(project, stage5FixCyclesUsed, maxFixCycles, {
-      reviewEveryPhase,
-      qaMode: effectiveQaMode,
-      autonomous: effectiveAutonomous,
-      protectedChange,
-    });
+    let data: FactoryReconcileResult | null | undefined;
+    const reconciliation = () => (data === undefined ? (data = reconciliationOfInitiative(rootDir, project, callerRootDir)) : data);
+    const nextAction = () =>
+      planNextFactoryAction(project, stage5FixCyclesUsed, maxFixCycles, {
+        reviewEveryPhase,
+        qaMode: effectiveQaMode,
+        autonomous: effectiveAutonomous,
+        protectedChange,
+        reconciliation,
+      });
+    let action = nextAction();
+    // Every way to a promotion comes past here: stage 6, a repair that was reviewed before, a run that goes on, and a coordinator
+    const isPromotion = action.kind === "DONE" || (action.kind === "PAUSE_FOR_GATE" && action.gateId === "gate_6_promote");
+    if (isPromotion && !options.dryRun && project.context.pull_request?.status !== "merged" && recordReconciliation(project, reconciliation())) {
+      policy = null; // It may be about files that were just written
+      action = nextAction();
+    }
 
     // Autonomy Rung "investigate": read-only discovery & requirements only — stop cleanly before specification/coding/PRs
     if (
@@ -3082,6 +3127,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               actor: mergeActor,
               notes: "Merged after all SDD gates, reviews, and Stage 6 verification passed",
               actionId: makeActionId(["vcs-merge", project.context.initiative.id, activePr.id]),
+              callerRootDir,
             });
           } catch (mergeErr) {
             const msg = mergeErr instanceof Error ? mergeErr.message : String(mergeErr);
@@ -3200,6 +3246,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           "autonomous:factory",
           `Auto-approved in zero-human autonomous mode after mechanical gatekeepers & reviews passed`,
           initiativeId,
+          { callerRootDir },
         );
         if (activePr) {
           activePr = vcs.recordApproval({
@@ -3212,7 +3259,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
               "vcs-approve",
               project.context.initiative.id,
               action.gateId,
-              computeStageArtifactSha(rootDir, project, action.gateId),
+              computeStageArtifactSha(rootDir, project, action.gateId, undefined, { callerRootDir }),
             ]),
           });
           syncPrPointer(activePr);
@@ -3266,6 +3313,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
           escalatedBy: action.escalatedBy,
           requiredApprovers: action.requiredApprovers,
           initiativeId,
+          callerRootDir,
         });
         approvalPackagePath = pkg.relativePath;
         options.onEvent?.(`[APPROVAL-PKG] ${pkg.cliSummary}`);

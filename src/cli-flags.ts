@@ -85,7 +85,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
       "impact", "loader-config", "freeze-window", "rollback-plan",
     ],
     // `--schemas` alone is for the contract, and `inventory-sql --schemas A,B` names schemas.
-    toggle: ["schemas", "json", "no-audit", "rehearsal"],
+    toggle: ["schemas", "json", "no-audit", "rehearsal", "allow-values"],
   },
   // Those of `odps compare`. src/data-product/command.ts reads them.
   odps: { value: ["since", "contracts", "exclude", "sarif"], toggle: ["strict", "json"] },
@@ -111,11 +111,11 @@ export const ALL_FLAGS = new Set<string>([
   "verifier-driver", "web", "write-inbox", "yes",
   // Of `reconcile`
   "run", "ledger", "started", "finished", "mode", "table", "slices", "freeze-ms", "notes", "rule", "by", "because", "inventory", "lineage",
-  "deps", "sf-lineage", "get-lineage", "dbt", "odcs", "manual", "impact", "loader-config", "freeze-window", "rollback-plan", "rehearsal", "mapping", "cut-off",
+  "deps", "sf-lineage", "get-lineage", "dbt", "odcs", "manual", "impact", "loader-config", "freeze-window", "rollback-plan", "rehearsal", "allow-values", "mapping", "cut-off",
 ]);
 
 /** These never take a value, so the word after them is an argument: `sdd fix --no-run "Wrong total"`. */
-export const SWITCHES = new Set(["no-run", "done", "yes", "dry-run", "continue", "private", "rehearsal"]);
+export const SWITCHES = new Set(["no-run", "done", "yes", "dry-run", "continue", "private", "rehearsal", "allow-values"]);
 
 const GLOBAL_FLAGS = ["help", "h", "version"];
 /** These parse and validate their own arguments. */

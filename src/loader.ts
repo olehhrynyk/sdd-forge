@@ -1008,6 +1008,12 @@ export function whyPersonMerges({ initiative, checks }: SddContext): string[] {
   const reasons = initiative.needs_person ? [initiative.needs_person] : [];
   // Only the Factory records this, when it wanted to run them. No error is no proof
   if (checks?.test_runner?.status === "not_run") reasons.push(`not covered by an automatic test run: ${checks.test_runner.failures?.[0] ?? "no reason recorded"}`);
+  // Recorded by the Factory when the product has a `reconcile.yaml`. Names, counts and states, never a value of the data
+  const data = checks?.data_reconcile;
+  if (data && data.status !== "pass") {
+    const points = data.failures ?? [];
+    reasons.push(`a change whose data does not match, or was not compared: ${points.slice(0, 5).join("; ") || "no reason recorded"}${points.length > 5 ? `; and ${points.length - 5} more` : ""}`);
+  }
   return reasons;
 }
 

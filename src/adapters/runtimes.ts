@@ -3,6 +3,7 @@ import { resolveEffectiveGraphProvider } from "../context-graph.ts";
 import { toInstalledText } from "../framework.ts";
 import { collectInputsInventory } from "../inputs-manifest.ts";
 import { FACTORY_ROLES, resolveRoleModel } from "../models.ts";
+import { PRIVATE_DATA_GUARD, PRIVATE_DATA_PRECHECK } from "../reconcile/privacy.ts";
 import { renderOwnFolderRules, SHARED_CHECKOUT_GUARD } from "../shared-checkout.ts";
 import type { EmittedFile, FactoryDriverId, LoadedProject, RuntimeAdapterSpec, RuntimeId } from "../types.ts";
 
@@ -17,11 +18,17 @@ function renderContextGraphRule(project: LoadedProject): string {
 
 // A session may `cd` into a subfolder, and a hook that cannot be found lets the write through
 export const claudeHook = (script: string) => `bash "$CLAUDE_PROJECT_DIR/${script}"`;
+export const CLAUDE_EDIT_TOOLS = "Write|Edit|MultiEdit";
+/** The guard also stops whoever reads values of reconciled data. An entry of its own, so that both stay easy to find. */
+export const CLAUDE_READ_TOOLS = "Read|Grep|Glob|Bash|NotebookRead";
 /** Worktrees start from what is checked out. By default Claude Code takes the server's version, which can be older. */
 export const CLAUDE_WORKTREES = { worktree: { baseRef: "head" } };
 
 export const CODEX_GUARD_PATH = ".codex/hooks/sdd-pre-tool-use.sh";
-/** Codex can be started in any subfolder. Everyone approves this exact text once, so changing it asks them again. */
+/**
+ * Codex can be started in any subfolder. Everyone approves this exact text once, so changing it asks them again. That is why it
+ * still names only `apply_patch`: the script also judges a shell command, for a team that adds `Bash` in its own entry.
+ */
 export function codexHooksConfig(): string {
   const findGuard = `d=$PWD; until [ -f "$d/${CODEX_GUARD_PATH}" ] || [ "$d" = / ]; do d=$(dirname "$d"); done; [ ! -f "$d/${CODEX_GUARD_PATH}" ] || exec bash "$d/${CODEX_GUARD_PATH}"`;
   const guard = { type: "command", command: `sh -c '${findGuard}'`, timeout: 15, statusMessage: "SDD write guard" };
@@ -115,6 +122,7 @@ export function renderPreToolUseHook(runtime: Pick<RuntimeAdapterSpec, "id">, pr
 #  1. Gate 3 (spec) & Gate 4 (plan) approval before Stage 4 writes
 #  2. Scope enforcement: Stage 4 writes stay inside active task output_paths
 #  3. Zero raw secrets or unmasked PII written to scan-results/
+#  4. Values of reconciled data (.reconcile/details.json, .reconcile/*.csv, reports/data-validation/) stay with people
 set -euo pipefail
 
 # Touch ephemeral activity heartbeat when supervised by SDD Factory watchdog (zero overhead when unset)
@@ -131,11 +139,14 @@ fi
 export SDD_SESSION_DIR="$PWD"
 cd "$(dirname "\${BASH_SOURCE[0]}")/../.."
 
-# Delegate JSON/YAML parsing cleanly to bun (falls back silently if bun unavailable)
+${PRIVATE_DATA_PRECHECK}
+# Delegate JSON/YAML parsing cleanly to bun. Without it, only the values of reconciled data are still guarded
 if ! command -v bun >/dev/null 2>&1; then
+  if mentions_private_data; then refuse_private_data; fi
   exit 0
 fi
 
+GUARD_EXIT=0
 SDD_PAYLOAD="$PAYLOAD" bun -e '
 import fs from "node:fs";
 import path from "node:path";
@@ -161,10 +172,12 @@ const edits =
     : /^(Write|Edit|MultiEdit|NotebookEdit|write_file|edit_file)$/i.test(toolName) && editedFile
       ? [{ file: editedFile, content: String(input.content || input.new_string || input.Content || input.Replacement || "") }]
       : [];
-if (edits.length === 0) process.exit(0);
 
 const root = fs.realpathSync(process.cwd());
 const sessionDir = String(payload.cwd || process.env.SDD_SESSION_DIR || root);
+${PRIVATE_DATA_GUARD}
+if (edits.length === 0) process.exit(0);
+
 const toProjectPath = (file) => {
   const full = path.resolve(sessionDir, file);
   // The file and its folder may not exist yet, and either side may be reached through a symlink (/tmp on macOS)
@@ -266,7 +279,10 @@ for (const edit of edits) {
   }
 }
 process.exit(0);
-'
+' || GUARD_EXIT=$?
+# A guard that broke has judged nothing
+if [ "$GUARD_EXIT" -ne 0 ] && [ "$GUARD_EXIT" -ne 2 ] && mentions_private_data; then refuse_private_data; fi
+exit "$GUARD_EXIT"
 `;
 }
 
@@ -538,7 +554,11 @@ fi
 
     const preToolHooks: Array<Record<string, unknown>> = [
       {
-        matcher: "Write|Edit|MultiEdit",
+        matcher: CLAUDE_EDIT_TOOLS,
+        hooks: [{ type: "command", command: claudeHook(preToolHookPath) }],
+      },
+      {
+        matcher: CLAUDE_READ_TOOLS,
         hooks: [{ type: "command", command: claudeHook(preToolHookPath) }],
       },
     ];
@@ -683,6 +703,16 @@ fi
                 PreToolUse: [
                   {
                     matcher: "write_file|edit_file",
+                    hooks: [
+                      {
+                        type: "command",
+                        command: `bash ${preToolHookPath}`,
+                        timeout: 15,
+                      },
+                    ],
+                  },
+                  {
+                    matcher: "read_file|view_file|grep_search|find_by_name|run_command",
                     hooks: [
                       {
                         type: "command",

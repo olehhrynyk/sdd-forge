@@ -41,7 +41,7 @@ export function planRemainingWork(original: LoadedProject, options: PlanOptions 
   let asked = (ctx.decisions ?? []).length > 0;
 
   for (let guard = 0; guard < 500; guard++) {
-    const action = planNextFactoryAction(project, 0, Number.MAX_SAFE_INTEGER, { reviewEveryPhase, qaMode });
+    const action = planNextFactoryAction(project, 0, Number.MAX_SAFE_INTEGER, { reviewEveryPhase, qaMode, reconciliation: () => null }); // It pretends that every approval counts
     switch (action.kind) {
       case "PAUSE_FOR_GATE":
         ctx.gates[action.gateId] = { ...ctx.gates[action.gateId], status: "approved" } as never;

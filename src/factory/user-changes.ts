@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { listManagedPaths } from "../managed-files.ts";
+import { PRIVATE_RECONCILE_GLOBS } from "../reconcile/privacy.ts";
 import { runCommand } from "../run-command.ts";
 import { atomicWriteFileSync, resolveRepoStateDir } from "./concurrency.ts";
 import { notAFolder, resetTo, saveLeftovers, statInside } from "./leftovers.ts";
@@ -204,17 +205,19 @@ export function setStagedFilesAside(checkout: string): () => void {
   return () => void git(["add", "-A", ...PATHSPEC_STDIN], checkout, staged.map((f) => `:(top,literal)${f}`).join("\0"));
 }
 
-/** Stages every change except held and left-out files. Returns false when there is nothing for the Factory to commit. */
+/** Stages every change except held and left-out files, and values of reconciled data. Returns false when there is nothing for the Factory to commit. */
 export function stageFactoryChanges(rootDir: string): boolean {
   const held = listHeldUserFiles(rootDir);
   const checkout = resolveCheckout(rootDir);
   const leaveOut = (checkout && readState(checkout.stateFile)?.leaveOut) ?? [];
-  if (held.length === 0 && leaveOut.length === 0) return git(["add", "-A"], rootDir).ok;
+  const leaveOutPrivate = () => git(["reset", "-q", "--", ...PRIVATE_RECONCILE_GLOBS], rootDir).ok;
+  if (held.length === 0 && leaveOut.length === 0) return git(["add", "-A"], rootDir).ok && leaveOutPrivate();
   unstageHeldFiles(rootDir, held);
   const add = git(["add", "-A", ...PATHSPEC_STDIN], rootDir, excluding(held));
   if (!add.ok) throw new RunError("environment", `Could not stage changes without your uncommitted files: ${add.stderr}`);
   // Not part of the exclusions above: git refuses to exclude something that .gitignore already covers
   if (leaveOut.length > 0) git(["reset", "-q", ...PATHSPEC_STDIN], rootDir, leaveOut.map((g) => `:(top,glob)${g}`).join("\0"));
+  if (!leaveOutPrivate()) throw new RunError("environment", "Could not keep values of reconciled data out of the commit.");
   return !git(["diff", "--cached", "--quiet"], rootDir).ok;
 }
 

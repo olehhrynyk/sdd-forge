@@ -4,7 +4,9 @@ import path from "node:path";
 import { resolveWorktreesDir } from "../factory/concurrency.ts";
 import { assertNoConflicts, assertOnBranch, editedBytes, editedPatch, exactOutput, ignoredInTheWay, type LeftoverPatch, listed, readInside, resetTo, samePatches, saveLeftovers, some, statInside, WITHOUT_HOOKS } from "../factory/leftovers.ts";
 import { readLockfileHashes } from "../factory/lockfiles.ts";
+import { reconciliationOfCandidate } from "../factory/merge-policy.ts";
 import { needsChange, RunError, type ProblemCode } from "../factory/problems.ts";
+import type { FactoryReconcileResult } from "../factory/reconcile-gate.ts";
 import { ResourceGovernor } from "../factory/resource-governor.ts";
 import { matchesAllowedOutputPath } from "../factory/scope-guard.ts";
 import { persistContext } from "../factory/state-machine.ts";
@@ -606,6 +608,18 @@ interface DestinationChoice {
 
 /** What `gate_open_pr` approves besides the candidate. Another repository, branch, remote or provider needs another approval. */
 const destinationBinding = ({ provider, repository, targetBranch, remote }: DeliveryDestination): string => canonicalJson({ provider, repository, targetBranch, remote });
+/** The binding of an approval that lets a candidate leave: where it goes, and what is known about its data. */
+const handoffBinding = (destination: DeliveryDestination | null, data: FactoryReconcileResult | null): string | undefined => {
+  if (!data) return destination ? destinationBinding(destination) : undefined;
+  return canonicalJson({ ...(destination ? (JSON.parse(destinationBinding(destination)) as object) : {}), dataReconcile: data.evidenceSha });
+};
+/** Null for a project without a `reconcile.yaml`. Looked at in the folder of the goal, where its code ran. */
+const reconciliationOfGoal = (rootDir: string, run: Pick<GoalRunRecord, "worktreeDir" | "candidateSha">, candidateSha = run.candidateSha): FactoryReconcileResult | null =>
+  reconciliationOfCandidate(rootDir, {
+    ...(run.worktreeDir && fs.existsSync(run.worktreeDir) ? { folder: projectDirIn(rootDir, run.worktreeDir) } : {}),
+    ...(candidateSha ? { candidateRef: candidateSha } : {}),
+  });
+const describeOpenData = (data: FactoryReconcileResult | null): string => (data && data.exitCode !== 0 ? ` The data reconciliation is open (${data.summary}): ${data.openPoints.join("; ")}.` : "");
 const describeDestination = (d: DeliveryDestination): string => `branch '${d.targetBranch}' of '${d.repository}' (${d.provider}, remote '${d.remote}')`;
 
 /** A goal keeps the destination it has: a different `--provider` or `--remote` on a resume would act on another repository. */
@@ -644,7 +658,7 @@ function resolveDestination(
 }
 
 /** The approval that lets this candidate leave. For a pull request it also has to be about this destination. */
-const handoffApprovalOf = (run: GoalRunRecord, candidateSha: string, destination: DeliveryDestination | null, policyTtlHours?: number): ApprovalQuery => ({
+const handoffApprovalOf = (run: GoalRunRecord, candidateSha: string, destination: DeliveryDestination | null, data: FactoryReconcileResult | null, policyTtlHours?: number): ApprovalQuery => ({
   goalId: run.goalId,
   runId: run.runId,
   gateId: destination ? OPEN_PR_GATE_ID : LOCAL_HANDOFF_GATE_ID,
@@ -654,7 +668,7 @@ const handoffApprovalOf = (run: GoalRunRecord, candidateSha: string, destination
   verificationPlanSha: run.verificationPlanSha,
   executionPlanSha: run.executionPlanSha ?? null,
   verifiedBaseSha: run.baseSha,
-  ...(destination ? { bindingJson: destinationBinding(destination) } : {}),
+  ...(destination || data ? { bindingJson: handoffBinding(destination, data) } : {}),
   ...(policyTtlHours !== undefined ? { maxTtlHours: policyTtlHours } : {}),
 });
 
@@ -1423,7 +1437,7 @@ function publishCandidate(
     throw new RunError("environment", `Cannot publish the PR of '${run.goalId}': missing candidate/branch metadata.`);
   }
   const policyTtl = bundle.spec.policy?.approval_ttl_hours;
-  const approval = handoffApprovalOf(run, run.candidateSha, destination, policyTtl);
+  const approval = handoffApprovalOf(run, run.candidateSha, destination, reconciliationOfGoal(s.rootDir, run), policyTtl);
   const outcomes = provenOutcomes(store, run).map((p) => `${p.outcomeId}=${p.verdict}`);
   try {
     const pub = publishFrozenCandidatePr({
@@ -1594,7 +1608,7 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
         // If the candidate already landed on the target branch before resume, reconcile directly into post-merge verification
         const mergedTarget = targetWithCandidate(rootDir, run, destination.repository, opts);
         if (mergedTarget) return verifyMerge(mergedTarget);
-        approval = handoffApprovalOf(run, run.candidateSha ?? "", destination, policyTtl);
+        approval = handoffApprovalOf(run, run.candidateSha ?? "", destination, reconciliationOfGoal(rootDir, run), policyTtl);
         expired = store.expiredApproval(approval);
         if (!expired && !store.hasCurrentApproval(approval)) refused = `Nobody approved (${OPEN_PR_GATE_ID}) a PR to ${describeDestination(destination)}.`;
       }
@@ -2155,16 +2169,19 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
 
     // A pull request leaves this computer, so no option skips its approval (`gate_open_pr`, separate from `gate_6_promote`)
     const policyTtl = bundle.spec.policy?.approval_ttl_hours;
-    const approval = handoffApprovalOf(run, liveHeadSha, destination, policyTtl);
+    let data = reconciliationOfGoal(rootDir, run, liveHeadSha);
+    let approval = handoffApprovalOf(run, liveHeadSha, destination, data, policyTtl);
+    // No option skips a person when the data does not match, or nobody can tell
+    const needsPerson = () => Boolean(destination) || requireHumanHandoff || (data !== null && data.exitCode !== 0);
     const awaitingApproval = (): Handoff => {
       const expired = store.expiredApproval(approval);
       return finish(stop({
         status: "VERIFIED",
         problemCode: null,
-        problemDetail: `All ${proofs.length} outcome(s) verified on ${liveHeadSha.slice(0, 8)}. ${expired ? `${describeExpired(expired, policyTtl)} ` : ""}Run 'sdd goal approve --id ${goalId} --gate ${approval.gateId} --actor <name>' ${destination ? `to publish a PR to ${describeDestination(destination)}` : "to hand off"}.`,
+        problemDetail: `All ${proofs.length} outcome(s) verified on ${liveHeadSha.slice(0, 8)}.${describeOpenData(data)} ${expired ? `${describeExpired(expired, policyTtl)} ` : ""}Run 'sdd goal approve --id ${goalId} --gate ${approval.gateId} --actor <name>' ${destination ? `to publish a PR to ${describeDestination(destination)}` : "to hand off"}.`,
       }, proofs));
     };
-    if ((destination || requireHumanHandoff) && !store.hasCurrentApproval(approval)) return awaitingApproval();
+    if (needsPerson() && !store.hasCurrentApproval(approval)) return awaitingApproval();
     // Whoever gets the candidate also gets what it was built on, and verifying can take a while
     const lost = lostArtifacts();
     if (lost.length > 0) {
@@ -2175,7 +2192,9 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
       }, proofs));
     }
     // Re-validate immediately before local handoff or outbound publication intent
-    if ((destination || requireHumanHandoff) && !store.hasCurrentApproval(approval)) return awaitingApproval();
+    data = reconciliationOfGoal(rootDir, run, liveHeadSha);
+    approval = handoffApprovalOf(run, liveHeadSha, destination, data, policyTtl);
+    if (needsPerson() && !store.hasCurrentApproval(approval)) return awaitingApproval();
     if (!destination) {
       run = store.finishRun({ ...run, status: "HANDED_OFF", problemCode: null, problemDetail: null }, proofs);
       return finish(resultOf(store, run, proofs, recovery));
@@ -3581,7 +3600,9 @@ export function approveGoalGate(opts: {
         `Cannot approve '${opts.gateId}': goal branch HEAD (${live.headSha.slice(0, 8)}) moved past verified candidateSha (${run.candidateSha.slice(0, 8)}). Re-verify first.`,
       );
     }
-    let bindingJson: string | undefined;
+    const isHandoff = opts.gateId === OPEN_PR_GATE_ID || opts.gateId === LOCAL_HANDOFF_GATE_ID;
+    const data = isHandoff ? reconciliationOfGoal(rootDir, run) : null;
+    let bindingJson: string | undefined = isHandoff ? handoffBinding(null, data) : undefined;
     if (opts.gateId === OPEN_PR_GATE_ID) {
       if (run.deliveryMode !== "mode_b_pr") {
         throw new RunError("settings", `Goal '${opts.goalId}' is handed over locally and opens no PR. Approve '${LOCAL_HANDOFF_GATE_ID}' instead.`);
@@ -3591,7 +3612,7 @@ export function approveGoalGate(opts: {
       if (run.prRepo && run.prRepo !== destination.repository) {
         throw new RunError("settings", `Remote '${destination.remote}' pointed to '${run.prRepo}' when the goal was verified, and now to '${destination.repository}'. Run the goal again first.`);
       }
-      bindingJson = destinationBinding(destination);
+      bindingJson = handoffBinding(destination, data);
     }
     return store.recordApproval({
       goalId: bundle.spec.id,

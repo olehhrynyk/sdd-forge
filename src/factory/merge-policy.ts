@@ -4,9 +4,11 @@ import { evaluateProtectedChangePolicy, isValidHumanActor, type ProtectedChangeP
 import { readYamlFile } from "../loader.ts";
 import { runCommand } from "../run-command.ts";
 import { isFrameworkSelfRun } from "../self-run.ts";
-import type { LoadedProject, PullRequestRecord, SddContext } from "../types.ts";
+import { MAPPING_FILE } from "../reconcile/mapping.ts";
+import type { LoadedProject, PullRequestRecord, SddContext, SddGate } from "../types.ts";
+import { bindReconciliation, evaluateFactoryReconciliation, evaluateReconciliationAt, type FactoryReconcileResult, hasReconcileMapping, mappingShaAt } from "./reconcile-gate.ts";
 import { listHeldUserFiles } from "./user-changes.ts";
-import { folderOfBranch, initiativeBranch, projectOnBranch } from "./worktree.ts";
+import { currentBranch, folderOfBranch, initiativeBranch, projectOnBranch } from "./worktree.ts";
 
 /** Which change an approval is for, and whether a change may be merged (`src/guardrails.ts`). Every way to merge asks here. */
 
@@ -56,6 +58,73 @@ export function policyOfInitiative(rootDir: string, project: LoadedProject): Pro
   return policyOfFolder(folder ?? rootDir, project, { callerRootDir: rootDir });
 }
 
+// --- Whether the data still matches ----------------------------------------------------------------------------------------------
+
+export interface ReconciliationCandidate {
+  /** The project in the folder with the change. Left out: where `branch` is checked out, or `rootDir` without a branch. */
+  folder?: string;
+  branch?: string;
+  /** The commit that will be merged. Left out: what `branch` is at. */
+  candidateRef?: string;
+  /** Where the person started the run, and keeps the record of runs. */
+  callerRootDir?: string;
+}
+
+const folderWith = (rootDir: string, branch: string): string | undefined => (currentBranch(rootDir) === branch ? rootDir : projectOnBranch(rootDir, branch));
+
+/**
+ * What the reconciliation says about a change. Null when neither the change nor the person's checkout has a `reconcile.yaml`.
+ * It is looked at where the change is checked out, because the data that its code made is there. A change that only lost the
+ * file, or began before there was one, is judged by the one of the person.
+ */
+export function reconciliationOfCandidate(rootDir: string, about: ReconciliationCandidate = {}): FactoryReconcileResult | null {
+  const caller = about.callerRootDir ?? rootDir;
+  const branch = about.branch && branchExists(rootDir, about.branch) ? about.branch : undefined;
+  const folder = about.folder ?? (branch ? folderWith(rootDir, branch) : rootDir);
+  if (folder && hasReconcileMapping(folder)) return evaluateFactoryReconciliation(folder, { callerRootDir: caller });
+  const ref = about.candidateRef ?? (branch && `refs/heads/${branch}`);
+  const committed = ref && refExists(rootDir, ref) ? evaluateReconciliationAt(rootDir, ref, caller) : null;
+  return committed ?? evaluateFactoryReconciliation(caller) ?? evaluateFactoryReconciliation(rootDir, { callerRootDir: caller });
+}
+
+/** The same for an initiative, whose change is on a branch of its own, mostly in another folder. */
+export function reconciliationOfInitiative(rootDir: string, project: Pick<LoadedProject, "config" | "context">, callerRootDir?: string): FactoryReconcileResult | null {
+  const pr = project.context.pull_request;
+  const own = initiativeBranch(project.config, project.context.initiative.id);
+  const branch = pr?.branch && branchExists(rootDir, pr.branch) ? pr.branch : branchExists(rootDir, own) && folderOfBranch(rootDir, own) ? own : undefined;
+  return reconciliationOfCandidate(rootDir, { branch, callerRootDir });
+}
+
+/** Null when a person approved exactly this change with exactly these open points. `artifactShas`: what stands for both now. */
+export function whyDataApprovalDoesNotCount(gate: SddGate | undefined, artifactShas: readonly string[]): string | null {
+  if (!gate || gate.status === "pending") return "nobody has approved it yet";
+  if (gate.status !== "approved") return `its approval is '${gate.status}'`;
+  const approvers = gate.approvers ?? [];
+  if (approvers.length === 0 || approvers.some((a) => a.status !== "approved" || !isValidHumanActor(a.actor))) return "no person approved it";
+  if (!gate.artifact_sha) return "its approval does not say what it is for";
+  return artifactShas.includes(gate.artifact_sha) ? null : "the change or its data is another one now than when it was approved";
+}
+
+/** Why the data stops this merge, or null. */
+function whyDataStopsMerge(rootDir: string, pr: PullRequestRecord, changeSha: string | null, candidateRef: string | undefined, callerRootDir: string | undefined): string | null {
+  const result = reconciliationOfCandidate(rootDir, { branch: pr.branch, candidateRef, callerRootDir });
+  if (!result) return null;
+  const folder = branchExists(rootDir, pr.branch) ? folderWith(rootDir, pr.branch) : undefined;
+  // A mapping that cannot be read in either place is an open point like any other
+  const committed = candidateRef && folder && hasReconcileMapping(folder) ? mappingShaAt(rootDir, candidateRef) : undefined;
+  if (committed !== undefined && committed !== result.mappingSha && !(committed === null && result.state === "error")) {
+    return `${pr.id} was not merged: ${MAPPING_FILE} in the folder of '${pr.branch}' is not the one that would be merged. Commit it there, or put it back.`;
+  }
+  if (result.exitCode === 0) return null;
+  const now = bindReconciliation(changeSha?.slice(0, 16) ?? "", result);
+  const gates = contextsOf(rootDir, pr, candidateRef).flatMap((context) => (context.gates?.gate_6_promote ? [context.gates.gate_6_promote] : []));
+  const problems = gates.map((gate) => whyDataApprovalDoesNotCount(gate, changeSha ? [now] : []));
+  const isRejected = gates.some((gate) => gate.status === "rejected");
+  if (!isRejected && problems.includes(null)) return null;
+  const why = isRejected ? "a person rejected it" : (problems[Math.max(0, gates.findIndex((gate) => gate.status !== "pending"))] ?? "nobody has approved it yet");
+  return `${pr.id} was not merged. The data reconciliation is open (${result.summary}): ${result.openPoints.join("; ")}. A person has to approve gate_6_promote for exactly this change and these points, and ${why}.`;
+}
+
 /** For the record of an approval: what exactly was approved. */
 export function approvedChange(policy: ProtectedChangePolicy): { head_sha: string | null; change_sha: string | null } {
   return { head_sha: policy.headSha, change_sha: policy.changeSha };
@@ -91,18 +160,25 @@ function contextsOf(rootDir: string, pr: PullRequestRecord, candidateRef?: strin
 /**
  * Why this pull request must not be merged, or null.
  * - On the framework repository itself, requires a passing `final_verification` check matching the exact candidate change.
+ * - For a product with a `reconcile.yaml`, requires that its data matches now, or that a person approved exactly the open points.
  * - For any change to protected files (or weakening guardrails), requires a fresh human Gate 6 approval matching the exact candidate.
  */
 export function whyNotMerge(
   rootDir: string,
   pr: PullRequestRecord,
-  opts: { candidateRef?: string; frameworkRoot?: string } = {},
+  opts: { candidateRef?: string; frameworkRoot?: string; callerRootDir?: string } = {},
 ): string | null {
   const isGit = runCommand(["git", "rev-parse", "--is-inside-work-tree"], { cwd: rootDir }).exitCode === 0;
   const candidateRef = opts.candidateRef ?? (isGit ? `refs/heads/${pr.branch}` : undefined);
   const policy = isGit ? policyOfBranch(rootDir, pr.branch, pr.base_branch, candidateRef) : evaluateProtectedChangePolicy(rootDir);
   const selfRun = isFrameworkSelfRun(rootDir, opts.frameworkRoot);
 
+  try {
+    const open = whyDataStopsMerge(rootDir, pr, policy.changeSha, candidateRef, opts.callerRootDir);
+    if (open) return open;
+  } catch (err) {
+    return `${pr.id} was not merged: nobody can tell whether its data matches (${err instanceof Error ? err.message.split("\n")[0] : String(err)}).`;
+  }
   if (!policy.protected && !selfRun) return null;
 
   let contexts: SddContext[];

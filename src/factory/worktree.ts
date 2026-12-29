@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { FRAMEWORK_ROOT } from "../framework.ts";
 import { TRUTH_MAP, truthMapPointers } from "../goal/truth-map.ts";
+import { isPrivateReconcilePath, PRIVATE_RECONCILE_GLOBS } from "../reconcile/privacy.ts";
 import { runCommand } from "../run-command.ts";
 import { isFrameworkSelfRun, trustedTools } from "../self-run.ts";
 import type { SddConfig } from "../types.ts";
@@ -66,7 +67,7 @@ function bringUncommitted(rootDir: string, workDir: string, paths: string[], bra
   const list = (args: string[]) => runGit([...args, "-z", "--", ...paths.map((p) => `:(literal)${p}`)], rootDir).stdout.split("\0").filter(Boolean);
   // What an earlier start of this run took along may have been changed there since
   const files = [...new Set([...list(["diff", "--name-only", "--relative", "HEAD"]), ...list(["ls-files", "--others", "--exclude-standard"])])]
-    .filter((file) => !isRecordedOn(rootDir, file, branch));
+    .filter((file) => !isPrivateReconcilePath(file) && !isRecordedOn(rootDir, file, branch));
   for (const file of files) {
     const target = path.join(workDir, file);
     if (!fs.existsSync(path.join(rootDir, file))) fs.rmSync(target, { force: true });
@@ -244,6 +245,7 @@ export function captureWorktreeTreeSha(workDir: string): string {
     const env = { ...process.env, GIT_INDEX_FILE: path.join(dir, "index") };
     checkedGit(["read-tree", "HEAD"], workDir, env);
     checkedGit(["add", "-A"], workDir, env);
+    checkedGit(["reset", "-q", "--", ...PRIVATE_RECONCILE_GLOBS], workDir, env); // Reviewers read this tree, and it gets merged
     return checkedGit(["write-tree"], workDir, env);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

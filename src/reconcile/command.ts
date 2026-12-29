@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isSlice, type Measured } from "./checks.ts";
-import { InputError, readInputFile } from "./files.ts";
+import { checkPlainFile, ensureSafeOutputDir, InputError, readInputFile, readPlainFile, writeSafeOutputFile } from "./files.ts";
 import { evaluateInventory, parseInventory, readSqliteInventory, writeInventorySql, type Coverage, type Inventory } from "./inventory.ts";
 import { appendLedger, compareEntries, LEDGER_FILE, LedgerError, readLedger, type LedgerEntry } from "./ledger.ts";
 import { buildLineage, LINEAGE_FILE, mergeInputs, readContractLineage, readDbtManifest, readDependencies, readGetLineage, readLineage, readManualLineage, readMigrationAgent, writeLineage, type Lineage, type LineageInput } from "./lineage.ts";
@@ -10,7 +10,7 @@ import { findTables, MAPPING_FILE, MappingError, readMapping, type Mapping, type
 import { MOMENT_HELP, readDuration, readMoment } from "./moments.ts";
 import { parseName, printable } from "./names.ts";
 import { buildReconcilePlan, readLoaderConfig, validateLoaderConfig } from "./plan.ts";
-import { count, EXIT_CODE, renderReport, worst } from "./report.ts";
+import { count, type Details, EXIT_CODE, renderReport, worst } from "./report.ts";
 import { readResult, ResultError } from "./results.ts";
 import { compareResults, compareSqlite, type Outcome } from "./run.ts";
 import { RUN_ID, writeSql, type Tracking } from "./sql.ts";
@@ -18,8 +18,11 @@ import { evaluateRuns, readBaselines, type RunStatus } from "./status.ts";
 import { evaluateSwitchover } from "./switchover.ts";
 import { renderCoverage, renderLineage, renderStatus, renderSwitchover, title, type Impact } from "./views.ts";
 
-const FOLDER = ".reconcile";
+export const RECONCILE_FOLDER = ".reconcile";
 const SIDES = ["source", "target"] as const;
+export const DETAILS_FILE = "details.json";
+/** What `compare` and `results` write. Only the last one has values of the data. */
+const REPORTS = ["report.json", "report.md", DETAILS_FILE];
 export const INVENTORY_SQL_FILE = "inventory.oracle.sql";
 export const DRAFT_FILE = "reconcile.draft.yaml";
 
@@ -42,9 +45,12 @@ Is it still true?
   reconcile status         what still matches after all loads
   reconcile switchover     what is missing for the final switch
 
+What do the rows look like?
+  reconcile details        show the values behind the differences of one group. Only when a person allows it
+
 Everywhere
   --mapping <file>         default: ${MAPPING_FILE}
-  --out <folder>           default: ${FOLDER}, next to the mapping
+  --out <folder>           default: ${RECONCILE_FOLDER}, next to the mapping
   --json                   print the result as JSON
 Runs
   --run <id>               the name of the run. compare and results add it to the record
@@ -64,6 +70,9 @@ lineage                    each of these can be there several times
   --sf-lineage <file>      of Snowflake's migration agent   --odcs <file>    a data contract
   --get-lineage <file>     GET_LINEAGE of Snowflake         --manual <file>  what a person knows
   --impact <table>         what shows wrong data when this table does
+details
+  --group <name>           one group, never all of them
+  --allow-values           a person has agreed that the values of this group are shown
 plan
   --db <file> [--target <file>]   two SQLite files, when there is no mapping yet
   --loader-config <file>   warn about settings that would damage the target
@@ -71,14 +80,14 @@ switchover
   --freeze-window <time>   how long the source may stand still: 30m, 4h
   --rollback-plan <text or file>
 
-The report has names and counts, never values. Those are in details.json, which is not for agents.
+The report has names and counts, never values. Those are in details.json, which is not for agents:\n'details' shows one group of it, when a person allows that.
 Exit code: 0 matched, 1 differences without a decision, 2 something was not compared or is outdated, or a wrong command.`;
 
 class UsageError extends Error {}
 
 const VALUES = ["mapping", "out", "cut-off", "run", "ledger", "started", "finished", "mode", "group", "table", "target", "slices", "freeze-ms", "notes", "rule", "by", "because", "inventory", "lineage", "impact", "db", "loader-config", "freeze-window", "rollback-plan", "schemas"] as const;
 const LISTS = ["deps", "sf-lineage", "get-lineage", "dbt", "odcs", "manual"] as const;
-const SWITCHES = ["json", "rehearsal"] as const;
+const SWITCHES = ["json", "rehearsal", "allow-values"] as const;
 type Value = (typeof VALUES)[number];
 type List = (typeof LISTS)[number];
 type Switch = (typeof SWITCHES)[number];
@@ -98,6 +107,7 @@ const COMMANDS = {
   approve: ["run", "ledger", "group", "table", "target", "rule", "by", "because"],
   status: ["inventory", "lineage", "ledger"],
   switchover: ["inventory", "lineage", "ledger", "freeze-window", "rollback-plan"],
+  details: ["group", "allow-values"],
 } as const satisfies Record<string, readonly Flag[]>;
 type Command = keyof typeof COMMANDS;
 
@@ -152,12 +162,12 @@ class Session {
     readonly cwd: string,
   ) {
     this.file = path.resolve(cwd, options.values.mapping ?? MAPPING_FILE);
-    this.out = options.values.out ? path.resolve(cwd, options.values.out) : path.join(path.dirname(this.file), FOLDER);
+    this.out = options.values.out ? path.resolve(cwd, options.values.out) : path.join(path.dirname(this.file), RECONCILE_FOLDER);
     this.json = options.switches.has("json");
   }
 
   get mapping(): Mapping {
-    return (this.known ??= readMapping(this.file));
+    return (this.known ??= readMapping(this.file, this.cwd));
   }
   get isSqlite(): boolean {
     return this.mapping.source.engine === "sqlite";
@@ -178,20 +188,21 @@ class Session {
     return text !== undefined && readMoment(text) === undefined ? this.wrong(`--cut-off needs ${MOMENT_HELP}.`) : text;
   }
   input(file: string): { content: string; what: string } {
-    return { content: readInputFile(path.resolve(this.cwd, file)), what: path.basename(file) };
+    return { content: readInputFile(path.resolve(this.cwd, file), this.cwd), what: path.basename(file) };
   }
 
   shown(file: string): string {
     return printable(path.relative(this.cwd, path.resolve(this.out, file)) || ".");
   }
-  prepareFolder(): void {
-    fs.mkdirSync(this.out, { recursive: true });
+  /** `names`: what will be written there. Looked at first, so that a link stops the command before it has done anything. */
+  prepareFolder(names: string[] = []): void {
+    ensureSafeOutputDir(this.out, [".gitignore", ...names], { workspace: this.cwd });
     // Results are data, so Git leaves the folder alone.
-    if (!fs.existsSync(path.join(this.out, ".gitignore"))) fs.writeFileSync(path.join(this.out, ".gitignore"), "*\n");
+    if (!checkPlainFile(path.join(this.out, ".gitignore"), this.cwd)) writeSafeOutputFile(this.out, ".gitignore", "*\n", { workspace: this.cwd });
   }
   write(name: string, content: string): void {
-    this.prepareFolder();
-    fs.writeFileSync(path.join(this.out, name), content);
+    this.prepareFolder([name]);
+    writeSafeOutputFile(this.out, name, content, { workspace: this.cwd, ...(name === DETAILS_FILE ? { mode: 0o600 } : {}) });
   }
 
   get ledgerFile(): string {
@@ -204,12 +215,12 @@ class Session {
   }
   /** Undefined when nobody has started a record. One that was named has to be there. */
   readRecord(): LedgerEntry[] | undefined {
-    if (this.hasRecord) return readLedger(this.ledgerFile);
+    if (this.hasRecord) return readLedger(this.ledgerFile, this.cwd);
     return this.value("ledger") ? this.wrong(`The record of runs '${this.value("ledger")}' does not exist.`) : undefined;
   }
   record(entries: LedgerEntry[]): void {
     if (!this.value("ledger")) this.prepareFolder();
-    appendLedger(this.ledgerFile, entries);
+    appendLedger(this.ledgerFile, entries, this.cwd);
   }
   newRun(): string {
     return this.value("run") ?? `${this.command}-${this.now.toISOString().replace(/[-:.]/g, "")}`;
@@ -259,11 +270,12 @@ class Session {
   }
 }
 
-function readResults(mapping: Mapping, folder: string, tracking: Tracking): Map<string, { source: Measured; target: Measured }> {
+function readResults({ mapping, out: folder, cwd }: Session, tracking: Tracking): Map<string, { source: Measured; target: Measured }> {
   const read = (group: Mapping["groups"][number], side: (typeof SIDES)[number]) => {
     const file = path.join(folder, `${group.name}.${side}.csv`);
-    if (!fs.existsSync(file)) throw new ResultError(`'${file}' does not exist. Run the query in ${group.name}.${side}.sql, and save its result there.`);
-    return readResult(fs.readFileSync(file, "utf8"), mapping, group, path.basename(file), { side, ...tracking });
+    const content = readPlainFile(file, cwd);
+    if (content === undefined) throw new ResultError(`'${file}' does not exist. Run the query in ${group.name}.${side}.sql, and save its result there.`);
+    return readResult(content, mapping, group, path.basename(file), { side, ...tracking });
   };
   return new Map(mapping.groups.map((g) => [g.name, { source: read(g, "source"), target: read(g, "target") }]));
 }
@@ -271,6 +283,7 @@ function readResults(mapping: Mapping, folder: string, tracking: Tracking): Map<
 function sql(s: Session): number {
   const { mapping } = s;
   const tracking = { run: s.value("run"), cutOff: s.cutOff() };
+  s.prepareFolder(mapping.groups.flatMap((g) => SIDES.map((side) => `${g.name}.${side}.sql`)));
   for (const group of mapping.groups) for (const side of SIDES) s.write(`${group.name}.${side}.sql`, writeSql(mapping, group, side, tracking));
   s.print(`Wrote ${mapping.groups.length * 2} queries to ${s.shown("")}:`);
   for (const group of mapping.groups) for (const side of SIDES) s.print(`  ${group.name}.${side}.sql   run it in ${mapping[side].engine}, and save the result as ${group.name}.${side}.csv next to it`);
@@ -283,15 +296,17 @@ function startOfQueries(s: Session): string {
   const given = s.value("started");
   if (given) return given;
   const files = s.mapping.groups.flatMap((g) => SIDES.map((side) => path.join(s.out, `${g.name}.${side}.sql`)));
-  if (!files.every((f) => fs.existsSync(f))) s.wrong("The record needs the moment when the first query was started. Say it with --started.");
-  return new Date(Math.min(...files.map((f) => Math.floor(fs.statSync(f).mtimeMs)))).toISOString();
+  const written = files.map((f) => checkPlainFile(f, s.cwd)?.mtimeMs);
+  if (written.includes(undefined)) s.wrong("The record needs the moment when the first query was started. Say it with --started.");
+  return new Date(Math.min(...written.map((ms) => Math.floor(ms!)))).toISOString();
 }
 
 function compare(s: Session): number {
   const { mapping, command } = s;
+  s.prepareFolder(REPORTS);
   // Whoever has started a record wants every comparison in it. A worse one that is missing would leave an older result standing.
   const isRecorded = s.value("run") !== undefined || s.value("ledger") !== undefined || s.hasRecord;
-  const entries = isRecorded ? readLedger(s.ledgerFile) : [];
+  const entries = isRecorded ? readLedger(s.ledgerFile, s.cwd) : [];
   const run = { run: s.newRun(), cutOff: isRecorded ? s.cutOff() : s.value("cut-off") };
   const options = { mappingFile: path.relative(s.cwd, s.file), cutOff: run.cutOff, ...(isRecorded ? { baselines: readBaselines(mapping, entries) } : {}) };
   let outcome: Outcome;
@@ -299,7 +314,7 @@ function compare(s: Session): number {
   if (command === "compare") outcome = compareSqlite(mapping, options);
   else {
     const tracking = { run: s.value("run"), cutOff: s.value("cut-off") === undefined ? undefined : s.cutOff() };
-    outcome = compareResults(mapping, readResults(mapping, s.out, tracking), options);
+    outcome = compareResults(mapping, readResults(s, tracking), options);
     if (isRecorded) started = startOfQueries(s);
   }
   if (isRecorded) s.record(compareEntries(mapping, outcome, { ...run, started, finished: new Date().toISOString() }));
@@ -307,12 +322,12 @@ function compare(s: Session): number {
   const text = renderReport(report);
   s.write("report.json", `${JSON.stringify(report, null, 2)}\n`);
   s.write("report.md", text);
-  s.write("details.json", `${JSON.stringify(details, null, 2)}\n`);
+  s.write(DETAILS_FILE, `${JSON.stringify(details, null, 2)}\n`);
   if (s.json) s.print(JSON.stringify(report, null, 2));
   else {
     s.print(text);
     s.print(`Report: ${s.shown("report.md")}`);
-    if (Object.keys(details.differences).length > 0) s.print(`Values of the differences: ${s.shown("details.json")}. This file has data in it.`);
+    if (Object.keys(details.differences).length > 0) s.print(`Values of the differences: ${s.shown(DETAILS_FILE)}. This file has data in it.`);
     if (isRecorded) s.print(`Recorded as the run ${run.run}. 'reconcile status' says what holds after all loads.`);
   }
   return EXIT_CODE[report.state];
@@ -504,10 +519,42 @@ function switchover(s: Session): number {
   return result.ready ? 0 : result.state === "different" ? 1 : 2;
 }
 
-const RUN: Record<Command, (s: Session) => number> = { compare, sql, results: compare, "inventory-sql": inventorySql, inventory, lineage, plan, "record-load": recordLoad, approve, status, switchover };
+/**
+ * The values behind the differences of one group. It never says what else is in the file: who allows one group has not
+ * allowed the others. The groups are those that the comparison wrote, whatever the mapping says by now.
+ */
+function details(s: Session): number {
+  const group = s.required("group");
+  if (!s.options.switches.has("allow-values")) s.wrong("'reconcile details' shows values of the data. Ask the person who is responsible for them. When they agree, for this one group, add --allow-values.");
+  const file = path.join(s.out, DETAILS_FILE);
+  const content = readPlainFile(file, s.cwd) ?? s.wrong(`There is no ${s.shown(DETAILS_FILE)}. Compare first.`);
+  const all = readDetails(content);
+  const ids = Object.hasOwn(all.groups, group) ? all.groups[group]! : s.wrong("The last comparison has no such group. Name exactly one.");
+  const differences = Object.fromEntries(ids.flatMap((id) => (Object.hasOwn(all.differences, id) ? [[id, all.differences[id]]] : [])));
+  const shown = { group, mapping: all.mapping, comparedAt: all.comparedAt, differences };
+  // Already without control characters, except those that JSON leaves alone
+  const text = JSON.stringify(shown, null, 2).split("\n").map(printable).join("\n");
+  if (!s.json) s.print(`Values of the group ${printable(group)}, as a person allowed. Do not save them, and do not pass them on.`);
+  s.print(text);
+  return 0;
+}
+
+function readDetails(content: string): Details {
+  let value: unknown;
+  try {
+    value = JSON.parse(content);
+  } catch {
+    // The same message as for a file that is something else
+  }
+  const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
+  if (isObject(value) && isObject(value.differences) && isObject(value.groups) && Object.values(value.groups).every((ids) => Array.isArray(ids) && ids.every((id) => typeof id === "string"))) return value as unknown as Details;
+  throw new InputError(`${DETAILS_FILE} does not say which difference belongs to which group. Compare again.`);
+}
+
+const RUN: Record<Command, (s: Session) => number> = { compare, sql, results: compare, "inventory-sql": inventorySql, inventory, lineage, plan, "record-load": recordLoad, approve, status, switchover, details };
 
 export function runReconcileCli(args: string[], print: (line: string) => void, cwd = process.cwd()): number {
-  // `bun run reconcile compare -- --json` keeps the two dashes.
+  // Whoever starts this through a script of a package can leave the two dashes in.
   const [name, ...rest] = args.filter((a) => a !== "--");
   if (!name || name === "help" || name === "--help" || rest.includes("--help")) {
     print(USAGE);

@@ -95,6 +95,7 @@ const TOOLS = [
         pr_id: { type: "string" },
         actor: { type: "string" },
         notes: { type: "string" },
+        caller_root_dir: { type: "string", description: "The checkout of the person, when root_dir is a worktree. Its record of data loads is read." },
         vcs_config: { type: "object" },
       },
     },
@@ -210,6 +211,7 @@ function handleToolCall(name: string, args: Record<string, unknown>): { isError?
         }
       }
       const merged = adapter.mergePr({
+        ...(typeof args.caller_root_dir === "string" && args.caller_root_dir.trim() ? { callerRootDir: path.resolve(args.caller_root_dir) } : {}),
         rootDir,
         pr,
         actor: rawActor,

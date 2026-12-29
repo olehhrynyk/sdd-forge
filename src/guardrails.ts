@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { countEvalCases } from "./evolve-critique.ts";
+import { PRIVATE_RECONCILE_GLOBS } from "./reconcile/privacy.ts";
 import { runCommand } from "./run-command.ts";
 import type { SddGate } from "./types.ts";
 
@@ -20,20 +21,24 @@ import type { SddGate } from "./types.ts";
 
 const CONFIG = ".sdd/config.yaml";
 const CONSTITUTION_RE = /(?:^|\/)\.sdd\/constitution\.md$/;
+/** Without it, nobody compares the data any more before a merge. */
+const RECONCILE_MAPPING_RE = /(?:^|\/)reconcile\.yaml$/;
 const TEST_FILE_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]+\.py$|_(?:test|spec)\.(?:py|go|rb|exs|dart)$|Tests?\.(?:java|kt|cs|swift|php|scala)$/;
 const SECRET_SCANNER = "src/secret-scanner.ts";
 const CRITICAL_FILES = new Set([SECRET_SCANNER, "src/factory/decision-guard.ts", "src/factory/scope-guard.ts", "src/guardrails.ts", "scripts/build-root-guard.ts"]);
 const EMPTY_SHA_RE = /^0+$/;
 
 /** Git with untouched output. Throws when it fails. */
-function readGit(args: string[], cwd: string, over: { env?: Record<string, string>; stdin?: string } = {}): string {
+const readGit = (...args: Parameters<typeof readGitBytes>): string => readGitBytes(...args).toString("utf8");
+
+function readGitBytes(args: string[], cwd: string, over: { env?: Record<string, string>; stdin?: string } = {}): Buffer {
   const proc = runCommand(["git", ...args], {
     cwd,
     ...(over.env ? { env: { ...process.env, ...over.env } } : {}),
     ...(over.stdin === undefined ? {} : { stdin: Buffer.from(over.stdin) }),
   });
   if (proc.exitCode !== 0) throw new Error(`git ${args[0]} failed: ${proc.stderr.toString().trim().split("\n")[0] || `exit code ${proc.exitCode}`}`);
-  return proc.stdout.toString("utf8");
+  return Buffer.from(proc.stdout);
 }
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -82,6 +87,7 @@ function findWeakenedChecks(changes: ChangedFile[]): string[] {
     if (isGone && TEST_FILE_RE.test(file)) found.push(`Deleted existing test file: ${file}`);
     if (isGone && names.some((name) => name.startsWith("evals/"))) found.push(`Deleted existing eval file: ${file}`);
     if (isGone && (names.some((name) => CRITICAL_FILES.has(name)) || CONSTITUTION_RE.test(file))) found.push(`Deleted critical guardrail file: ${file}`);
+    if (isGone && RECONCILE_MAPPING_RE.test(file)) found.push(`Deleted the mapping of the data reconciliation: ${file}`);
     if (isGone) return found;
     if (names.includes(SECRET_SCANNER) && deleted > added) found.push(`Net line deletion in secret scanner (${file}: +${added}/-${deleted})`);
     if (CONSTITUTION_RE.test(file) && deleted > 0) found.push(`Removed rule lines from immutable constitution (${file}: -${deleted})`);
@@ -242,10 +248,12 @@ function readPatterns(yaml: string | null, where: string): string[] {
 const readFileIfThere = (file: string): string | null => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null);
 
 /** A file of a commit or tree, or null when it has none. */
-export function readFileAt(rootDir: string, treeish: string, rel: string): string | null {
+export const readFileAt = (rootDir: string, treeish: string, rel: string): string | null => readBytesAt(rootDir, treeish, rel)?.toString("utf8") ?? null;
+
+export function readBytesAt(rootDir: string, treeish: string, rel: string): Buffer | null {
   const file = `${readGit(["rev-parse", "--show-prefix"], rootDir).trim()}${rel}`;
   if (!readGit(["ls-tree", "-z", "--full-tree", treeish, "--", file], rootDir)) return null;
-  return readGit(["cat-file", "blob", `${treeish}:${file}`], rootDir);
+  return readGitBytes(["cat-file", "blob", `${treeish}:${file}`], rootDir);
 }
 
 /** Everything on disk as a tree, without touching the index of the folder. */
@@ -256,6 +264,7 @@ function treeOfFolder(rootDir: string, exclude: readonly string[]): string {
     readGit(["read-tree", "HEAD"], rootDir, { env });
     const paths = [":/", ...exclude.map((file) => `:(top,exclude,literal)${file}`)].join("\0");
     readGit(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], rootDir, { env, stdin: paths });
+    readGit(["reset", "-q", "--", ...PRIVATE_RECONCILE_GLOBS], rootDir, { env }); // Never committed, so no part of the change
     return readGit(["write-tree"], rootDir, { env }).trim();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

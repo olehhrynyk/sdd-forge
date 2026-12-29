@@ -46,7 +46,7 @@ Every agent harness has different conventions for skill discovery, slash command
 | **Skill Discovery** | `.claude/skills/<name>/SKILL.md` | `.agents/skills/<name>/SKILL.md` | `.agent/skills/<name>/SKILL.md` | `.agents/skills/<name>/SKILL.md`, shared with Codex |
 | **Starting a Stage** | `/sdd-*` (`.claude/commands/`) | `$sdd-*` | `/sdd-*` | `/sdd-*`, or "follow `.agents/skills/<name>/SKILL.md`" |
 | **Subagent Dispatch** | `Agent` tool (`subagent_type`, `model`, `effort`) | `spawn_agent` (`model`, `reasoning_effort`) | `invoke_subagent` | The tool's own, or one after another |
-| **Write Guard** | `.claude/settings.json` (`PreToolUse`) | `.codex/hooks.json` (`PreToolUse` on `apply_patch`), after a one-time approval in `/hooks` | `.agent/hooks.json` | None |
+| **Write Guard**, and for values of reconciled data also for reading | `.claude/settings.json` (`PreToolUse`) | `.codex/hooks.json` (`PreToolUse` on `apply_patch`), after a one-time approval in `/hooks` | `.agent/hooks.json` | None |
 | **MCP Servers** | `.mcp.json` | Codex settings | `.agent/plugins/sdd/mcp_config.json` | `.cursor/mcp.json`, `.gemini/settings.json`, `.kiro/settings/mcp.json`; Copilot reads `.mcp.json`; OpenCode and Zed by hand |
 | **Tool-Mapping Sheet** | Not needed | `references/codex-tools.md` | `references/antigravity-tools.md` | None |
 | **Factory Driver** | `claude-cli` | `codex-cli` | `antigravity-cli` | None |

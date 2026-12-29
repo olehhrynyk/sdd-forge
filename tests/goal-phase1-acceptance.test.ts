@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,6 +9,7 @@ import { approveGoalGate, getGoalStatus, runGoal } from "../src/goal/coordinator
 import { initGoalScaffold, pinCheckerBlobs, saveVerificationPlan } from "../src/goal/spec.ts";
 import { GoalStore } from "../src/goal/store.ts";
 import { initInitiative, loadProject } from "../src/loader.ts";
+import { runReconcileCli } from "../src/reconcile/command.ts";
 import { createTempStarterRepo } from "./helpers/fixture.ts";
 
 const tempDirs: string[] = [];
@@ -186,6 +188,41 @@ describe("Goal Phase 1 End-to-End Acceptance Suite", () => {
       const status = getGoalStatus(dir, "happy-42");
       expect(status.run?.status).toBe("HANDED_OFF");
       expect(status.approvals).toHaveLength(1);
+    } finally {
+      if (prevGlobal === undefined) delete process.env.SDD_GLOBAL_STATE_DIR;
+      else process.env.SDD_GLOBAL_STATE_DIR = prevGlobal;
+    }
+  }, 45_000);
+
+  test("1b. With a reconcile.yaml, no option skips the approval of data that does not match, and it is about exactly that result", async () => {
+    const { dir, globalState } = setupGoalProduct("open-data");
+    const prevGlobal = process.env.SDD_GLOBAL_STATE_DIR;
+    process.env.SDD_GLOBAL_STATE_DIR = globalState;
+    const goal = { rootDir: dir, goalId: "open-data" };
+    try {
+      for (const [file, name] of [["old.sqlite", "ann-secret"], ["new.sqlite", "bob-secret"]]) {
+        const db = new Database(path.join(dir, file));
+        db.exec(`CREATE TABLE orders (id INTEGER, name TEXT); INSERT INTO orders VALUES (1, '${name}')`);
+        db.close();
+      }
+      fs.writeFileSync(path.join(dir, "reconcile.yaml"), 'version: "1.0.0"\nsource: {engine: sqlite, path: old.sqlite}\ntarget: {engine: sqlite, path: new.sqlite}\ngroups: [{name: orders, tables: [{from: orders, to: orders, key: [id]}]}]\n');
+      runGit(["add", "-A"], dir);
+      runGit(["commit", "-m", "data"], dir);
+      const mockHandler = (brief: WorkerBrief): WorkerResult => {
+        if (brief.role === "implementer") fs.writeFileSync(path.join(brief.cwd, "src/feature.ts"), "export const answer = () => 42;\n", "utf8");
+        return { ok: true, summary: "PASS", durationMs: 2, issues: [] };
+      };
+      const run = async () => (await runGoal({ ...goal, driverId: "mock", mockHandler, requireHumanHandoff: false })).run;
+      const first = await run();
+      expect(first.problemDetail ?? "").not.toContain("secret");
+      expect(first).toMatchObject({ status: "VERIFIED", problemDetail: expect.stringContaining("The data reconciliation is open (different: 1 table in 1 group, 1 open point, no record of runs): orders.name: 1 row") });
+
+      approveGoalGate({ ...goal, gateId: "gate_6_promote", actor: "oleh-lead" });
+      // Somebody records a load, so what was approved is not what is known now
+      expect(runReconcileCli(["record-load", "--run", "1", "--mode", "full", "--group", "orders", "--table", "orders", "--started", "2026-03-01T10:00:00Z"], () => {}, dir)).toBe(0);
+      expect(await run()).toMatchObject({ status: "VERIFIED", problemDetail: expect.stringContaining("in the record of runs") });
+      approveGoalGate({ ...goal, gateId: "gate_6_promote", actor: "oleh-lead" });
+      expect((await run()).status).toBe("HANDED_OFF");
     } finally {
       if (prevGlobal === undefined) delete process.env.SDD_GLOBAL_STATE_DIR;
       else process.env.SDD_GLOBAL_STATE_DIR = prevGlobal;

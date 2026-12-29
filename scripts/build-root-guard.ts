@@ -9,14 +9,14 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { CLAUDE_WORKTREES, claudeHook, CODEX_GUARD_PATH, codexHooksConfig, renderPreToolUseHook } from "../src/adapters/runtimes.ts";
+import { CLAUDE_EDIT_TOOLS, CLAUDE_READ_TOOLS, CLAUDE_WORKTREES, claudeHook, CODEX_GUARD_PATH, codexHooksConfig, renderPreToolUseHook } from "../src/adapters/runtimes.ts";
 
 const CLAUDE_GUARD_PATH = ".claude/hooks/sdd-pre-tool-use.sh";
 
 export function rootGuardFiles(): Record<string, string> {
-  const edits = { matcher: "Write|Edit|MultiEdit", hooks: [{ type: "command", command: claudeHook(CLAUDE_GUARD_PATH) }] };
+  const guarded = (matcher: string) => ({ matcher, hooks: [{ type: "command", command: claudeHook(CLAUDE_GUARD_PATH) }] });
   return {
-    ".claude/settings.json": `${JSON.stringify({ hooks: { PreToolUse: [edits] }, ...CLAUDE_WORKTREES }, null, 2)}\n`,
+    ".claude/settings.json": `${JSON.stringify({ hooks: { PreToolUse: [guarded(CLAUDE_EDIT_TOOLS), guarded(CLAUDE_READ_TOOLS)] }, ...CLAUDE_WORKTREES }, null, 2)}\n`,
     [CLAUDE_GUARD_PATH]: renderPreToolUseHook({ id: "claude-code" }, true),
     ".codex/hooks.json": codexHooksConfig(),
     [CODEX_GUARD_PATH]: renderPreToolUseHook({ id: "codex" }, true),

@@ -1,0 +1,45 @@
+# What belongs together in the source and the target. Write it and have it approved before you compare, so that nobody
+# explains a difference away afterwards. All fields: ../schemas/reconcile.schema.json. An unknown field stops the run.
+version: "1.0.0"
+
+# Paths count from this file. For databases on a server, without a path:
+#   source: {engine: oracle, schemas: [SALES]}
+#   target: {engine: snowflake, database: ANALYTICS}
+source: {engine: sqlite, path: old.sqlite}
+target: {engine: sqlite, path: new.sqlite}
+
+groups:
+  # Tables that belong together: loaded as of one moment, and they pass or fail together
+  - name: orders
+    tables:
+      - from: orders
+        to: orders
+        key: [id]                  # Names of the source, here and below. Has to be unique
+        # columns: {id: order_id}  # Only columns that have another name in the target
+        # slices: {by: order_date, size: month}     # Shows where rows are missing
+        # totals:
+        #   - {by: status, sum: [amount]}
+        # load: {mode: delta, changed_by: updated_at, full_check: 7d}
+        # only_rows:               # Rows that stay behind on purpose
+        #   source: order_date >= '2020-01-01'
+        #   because: Older orders stay in the archive
+        #   approved_by: <name>    # Nothing counts without a name, and only a person writes it
+        # expected:                # Differences that are meant to be there
+        #   - id: status-words
+        #     column: status
+        #     pairs: [{from: "Y", to: "YES"}]
+        #     at_most: 60%         # Of the rows. More than this opens the question again
+        #     because: The new system uses whole words
+        #     approved_by: <name>
+      - from: customers
+        to: customers
+        key: [id]
+    relations:                     # Orders that lost their customer on the way
+      - {child: orders.customer_id, parent: customers.id}
+    # figures:                     # Numbers that people know. Each file has one query with the columns PART and RESULT
+    #   - {name: revenue, source_sql: revenue.source.sql, target_sql: revenue.target.sql, tolerance: 0}
+
+# out_of_scope:                    # Whatever is neither above nor here is reported as not compared
+#   - {object: tmp_import, because: Emptied every night, approved_by: <name>}
+# manual_checks:                   # What has no rows to compare
+#   - {object: CLOSE_MONTH, kind: procedure, because: Parallel run in March, approved_by: <name>}

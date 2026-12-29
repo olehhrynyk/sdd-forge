@@ -262,6 +262,8 @@ export interface GroupPrApprovalBinding {
   remote: string;
   deliveryBranchName: string;
   deliveryAttempt: number;
+  /** What the data reconciliation says, for a project with a `reconcile.yaml`. */
+  dataReconcile?: string;
 }
 
 /** The `bindingJson` for recording and for checking the approval of one group. Other fields that the caller's object has are left out. */
@@ -277,7 +279,7 @@ export function buildGroupPrApprovalBinding(fields: GroupPrApprovalBinding): str
   // canonicalJson leaves out what is undefined, so an approval would silently be about less
   const missing = Object.entries(binding).filter(([, value]) => value === undefined || value === null || value === "").map(([field]) => field);
   if (missing.length > 0) throw new RunError("settings", `The approval of a group needs ${missing.join(", ")}.`);
-  return canonicalJson(binding);
+  return canonicalJson(fields.dataReconcile ? { ...binding, dataReconcile: fields.dataReconcile } : binding);
 }
 
 const CANONICAL_UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;

@@ -61,6 +61,9 @@ export interface Report {
 export interface Details {
   about: string;
   mapping: string;
+  comparedAt: string;
+  /** The ids of the differences of each group, also of those without any. */
+  groups: Record<string, string[]>;
   differences: Record<string, Sample[]>;
 }
 

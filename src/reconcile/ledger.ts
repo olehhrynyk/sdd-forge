@@ -9,7 +9,7 @@ import runsSchema from "../../schemas/reconcile-runs.schema.json";
 import { formatPath } from "../data-product/check.ts";
 import { SchemaValidator } from "../data-product/json-schema.ts";
 import { isSlice } from "./checks.ts";
-import { checkPlainFile, InputError } from "./files.ts";
+import { checkPlainFile, InputError, readPlainFile } from "./files.ts";
 import type { Depth, Mapping } from "./mapping.ts";
 import { MOMENT_HELP, readMoment } from "./moments.ts";
 import { worst, type State } from "./report.ts";
@@ -117,13 +117,18 @@ function problemOf(value: unknown): string | undefined {
 }
 
 /** Without a file, there are no entries. */
-export function readLedger(file: string): LedgerEntry[] {
-  if (!checkPlainFile(file)) return [];
-  const lines = fs.readFileSync(file, "utf8").split("\n");
+export function readLedger(file: string, workspace?: string): LedgerEntry[] {
+  const content = readPlainFile(file, workspace);
+  return content === undefined ? [] : parseLedger(content, path.basename(file));
+}
+
+/** `what` names the record in messages. */
+export function parseLedger(content: string, what: string): LedgerEntry[] {
+  const lines = content.split("\n");
   if (lines.at(-1) === "") lines.pop();
   return lines.map((line, i): LedgerEntry => {
     const fail = (problem: string): never => {
-      throw new LedgerError(`${path.basename(file)}:${i + 1}: ${problem} Nothing is judged with a record that cannot be read.`);
+      throw new LedgerError(`${what}:${i + 1}: ${problem} Nothing is judged with a record that cannot be read.`);
     };
     let value: unknown;
     try {
@@ -137,13 +142,13 @@ export function readLedger(file: string): LedgerEntry[] {
 }
 
 /** Adds lines to a record that can be read. Never changes one that is there. */
-export function appendLedger(file: string, entries: LedgerEntry[]): void {
+export function appendLedger(file: string, entries: LedgerEntry[], workspace?: string): void {
   for (const entry of entries) {
     const problem = problemOf(entry);
     if (problem) throw new LedgerError(`This cannot be recorded: ${problem}`);
   }
-  readLedger(file);
-  const stats = checkPlainFile(file);
+  readLedger(file, workspace);
+  const stats = checkPlainFile(file, workspace);
   let handle: number;
   try {
     handle = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o644);

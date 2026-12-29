@@ -3,6 +3,7 @@ import path from "node:path";
 import { getModelPricing, sumTokenUsages } from "../cost-tracker.ts";
 import { computeInputsFingerprint, diffInputsFiles } from "../inputs-manifest.ts";
 import { runCommand } from "../run-command.ts";
+import { MAPPING_FILE } from "../reconcile/mapping.ts";
 import { resolveSpecialistLenses } from "../specialist-lenses.ts";
 import { sliceSpecForTask } from "../spec-slicer.ts";
 import { isLive } from "../data-product/product.ts";
@@ -15,7 +16,8 @@ import { evaluateTrustCalibration } from "./trust-ledger.ts";
 import { needsChange } from "./problems.ts";
 import type { FactoryRunResult, FactoryTimelineEntry } from "./types.ts";
 import { commandHint } from "../framework.ts";
-import { policyOfInitiative } from "./merge-policy.ts";
+import { policyOfInitiative, reconciliationOfInitiative } from "./merge-policy.ts";
+import { bindReconciliation, hasReconcileMapping } from "./reconcile-gate.ts";
 import { listHeldUserFiles } from "./user-changes.ts";
 import { initiativeBranch, isFactoryRecord, projectOnBranch, SETTING_PATHS } from "./worktree.ts";
 
@@ -236,6 +238,12 @@ function collectFilesHash(rootDir: string, relPaths: string[]): string {
   return sha256Short(parts);
 }
 
+const hashOfCode = (rootDir: string): string => collectFilesHash(rootDir, ["src", "tests", "scripts"]);
+
+/** What stands for a promotion. Without Git there is no change to name, so the code stands for it. */
+export const gate6ArtifactSha = (rootDir: string, changeSha: string | null, reconciliation: Parameters<typeof bindReconciliation>[1]): string =>
+  bindReconciliation(changeSha ? changeSha.slice(0, 16) : hashOfCode(rootDir), reconciliation);
+
 /**
  * Computes a deterministic 16-char SHA-256 fingerprint of the authoritative artifact(s)
  * bound to a given SDD stage or gate so post-approval edits automatically invalidate stale verdicts
@@ -246,6 +254,7 @@ export function computeStageArtifactSha(
   project: LoadedProject,
   stageOrGate: string,
   reviewedFiles?: string[],
+  opts: { callerRootDir?: string } = {},
 ): string {
   const norm = stageOrGate.toLowerCase();
 
@@ -314,15 +323,15 @@ export function computeStageArtifactSha(
     return sha256Short(parts);
   }
 
-  // Gate 6 promotion binds directly to the candidate branch/folder change fingerprint (never just caller checkout files)
+  // Gate 6 promotion binds directly to the candidate branch/folder change fingerprint (never just caller checkout files),
+  // and to what the data reconciliation says when the product has one
   if (norm === "gate_6_promote") {
     const { changeSha } = policyOfInitiative(rootDir, project);
-    if (changeSha) return changeSha.slice(0, 16);
+    return gate6ArtifactSha(rootDir, changeSha, reconciliationOfInitiative(rootDir, project, opts.callerRootDir));
   }
 
-  // Code / Validation / Gate 5 / Runtime Verify / Gate 6 fallback -> bind to code + contracts tree
-  const codeHash = collectFilesHash(rootDir, ["src", "tests", "scripts"]);
-  return codeHash;
+  // Code / Validation / Gate 5 / Runtime Verify -> bind to code + contracts tree
+  return hashOfCode(rootDir);
 }
 
 /**
@@ -536,6 +545,7 @@ export function extractTargetAndPreservedScope(
 export function reconcileFactoryStateOnStartup(
   rootDir: string,
   project: LoadedProject,
+  opts: { callerRootDir?: string } = {},
 ): StartupReconciliationReport {
   const report: StartupReconciliationReport = {
     orphanedWorktreesCleaned: 0,
@@ -584,11 +594,15 @@ export function reconcileFactoryStateOnStartup(
   }
 
   // 3. Verify artifact-hash-bound approvals on gates (only when artifact_sha was stamped!)
-  const verifiableGates = ["gate_1_discovery", "gate_2_requirements", "gate_3_spec", "gate_4_plan", "gate_5_review"];
+  //    Gate 6 only for a product with a `reconcile.yaml`: its data can change after the approval while no file does. For others,
+  //    `whyApprovalDoesNotCount` compares the change itself before the merge
+  const isMerged = project.context.pull_request?.status === "merged";
+  const reconciliation = isMerged || !project.context.gates?.gate_6_promote?.artifact_sha ? null : reconciliationOfInitiative(rootDir, project, opts.callerRootDir);
+  const verifiableGates = ["gate_1_discovery", "gate_2_requirements", "gate_3_spec", "gate_4_plan", "gate_5_review", ...(reconciliation ? ["gate_6_promote"] : [])];
   for (const gateId of verifiableGates) {
     const gate = project.context.gates?.[gateId];
     if (!gate || gate.status !== "approved" || !gate.artifact_sha) continue;
-    const currentSha = computeStageArtifactSha(rootDir, project, gateId);
+    const currentSha = computeStageArtifactSha(rootDir, project, gateId, undefined, opts);
     if (currentSha !== gate.artifact_sha) {
       gate.status = "pending";
       gate.invalidated_reason = `Artifact drifted after approval (approved=${gate.artifact_sha}, current=${currentSha})`;
@@ -766,10 +780,11 @@ export function buildApprovalPackage(
     escalatedBy: string[];
     requiredApprovers: string[];
     initiativeId?: string;
+    callerRootDir?: string;
   },
 ): ApprovalEvidencePackage {
   const initId = opts.initiativeId ?? project.context.initiative.id;
-  const artifactSha = computeStageArtifactSha(rootDir, project, opts.gateId);
+  const artifactSha = computeStageArtifactSha(rootDir, project, opts.gateId, undefined, { callerRootDir: opts.callerRootDir });
   const safeGate = opts.gateId.replace(/[^a-zA-Z0-9_-]+/g, "-");
   const suffix = opts.initiativeId ? `-${opts.initiativeId}` : "";
   const relativePath = `.sdd/audit/approval-package-${safeGate}${suffix}.md`;
@@ -798,6 +813,8 @@ export function buildApprovalPackage(
       artifacts.push("docs/SOLUTION-ARCHITECTURE.md");
     }
   }
+  const promotes = opts.gateId === "gate_6_promote";
+  if (promotes && hasReconcileMapping(rootDir)) artifacts.unshift(MAPPING_FILE);
   const uniqueArtifacts = [...new Set(artifacts)].slice(0, 12);
 
   // Box 2: Traceable sources, input provenance, decisions & ADRs
@@ -826,7 +843,7 @@ export function buildApprovalPackage(
     if (!v || v.status === "not_run") continue;
     const failCount = v.failures?.length ?? 0;
     checksAndVerdicts.push(
-      `Gatekeeper \`${k}\`: **${v.status.toUpperCase()}**${failCount > 0 ? ` (${failCount} failure(s))` : ""}`,
+      `Gatekeeper \`${k}\`: **${v.status.toUpperCase()}**${failCount > 0 ? ` (${failCount} failure(s))` : ""}${k === "data_reconcile" && v.result ? `, ${v.result}` : ""}`,
     );
   }
   for (const [phase, rev] of Object.entries(project.context.phase_reviews ?? {})) {
@@ -856,6 +873,8 @@ export function buildApprovalPackage(
   if (opts.escalatedBy.length > 0) {
     caveats.push(`Gate escalated by: ${opts.escalatedBy.join(", ")}`);
   }
+  // Every one of them, because this is what a person approves. Names, counts and states, never a value
+  if (promotes) for (const point of project.context.checks?.data_reconcile?.failures ?? []) caveats.push(`Data Reconciliation: ${point}`);
   const openQs = (project.context.discovery?.open_questions ?? []).filter((q) => q.status === "open");
   for (const q of openQs) {
     caveats.push(`Open Question ${q.id}: ${q.question}`);
