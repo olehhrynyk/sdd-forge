@@ -27,17 +27,68 @@ is_private_data() {
   text="$(printf '%s' "$1" | tr -d "\"'\\\\" | tr '[:upper:]' '[:lower:]' | sed -e 's#//*#/#g' -e 's#/\(\./\)*#/#g')" || text="$1"
   [[ "$text" == *.reconcile/*details.json* || "$text" == *.reconcile/*.csv* || "$text" == *reports/data-validation* ]] || [[ "$text" == *.reconcile* && "$text" == *details.json* ]]
 }
+is_private_file_content() {
+  local f="$1"
+  [ -f "$f" ] || return 1
+  local head
+  head="$(head -c 512 "$f" 2>/dev/null || true)"
+  printf '%s' "$head" | grep -qE '"about"[[:space:]]*:[[:space:]]*"Values of the data, at most' && return 0
+  if printf '%s' "$head" | grep -qiE '^[[:space:]]*"?CHECK_ID"?[[:space:]]*,[[:space:]]*"?PART"?[[:space:]]*,[[:space:]]*"?RESULT"?'; then
+    tail -c 1024 "$f" 2>/dev/null | grep -qiE '(^|[[:cntrl:]])[[:space:]]*"?end"?[[:space:]]*,' && return 0
+  fi
+  return 1
+}
+is_safe_reconcile_token() {
+  local tok
+  tok="$(printf '%s' "$1" | tr -d "\"'\\\\" | tr '[:upper:]' '[:lower:]' | sed -e 's#//*#/#g' -e 's#/\(\./\)*#/#g')" || tok="$1"
+  [[ "$tok" == *'*'* || "$tok" == *'?'* || "$tok" == *'['* || "$tok" == *'{'* ]] && return 1
+  [[ "$tok" == *.reconcile/report.md || "$tok" == *.reconcile/report.json || "$tok" == *.reconcile/runs.jsonl || "$tok" == *.reconcile/lineage.json || "$tok" == *.reconcile/reconcile.draft.yaml || "$tok" == *.reconcile/inventory.oracle.sql || "$tok" == *.reconcile/*.source.sql || "$tok" == *.reconcile/*.target.sql ]]
+}
+is_safe_reconcile_command() {
+  local cmd
+  cmd="$(printf '%s' "$1" | tr -d "\"'\\\\" | tr '[:upper:]' '[:lower:]')" || return 1
+  [[ "$cmd" == *'*'* || "$cmd" == *'?'* || "$cmd" == *'['* || "$cmd" == *'{'* ]] && return 1
+  [[ "$cmd" == *';'* || "$cmd" == *'|'* || "$cmd" == *'&'* || "$cmd" == *'$('* || "$cmd" == *"$(printf '\140')"* ]] && return 1
+  if printf '%s' "$cmd" | grep -qE '^[[:space:]]*ls([[:space:]]|$)'; then return 0; fi
+  if printf '%s' "$cmd" | grep -qE '^[[:space:]]*(bun[[:space:]]+[^[:space:]]*reconcile(\.js|\.ts)?|sdd[[:space:]]+reconcile)[[:space:]]'; then
+    [[ "$cmd" != *details* ]] && return 0
+  fi
+  return 1
+}
 mentions_private_data() {
   if is_private_data "$PAYLOAD"; then return 0; fi
-  local cwd word dir file target
+  local cwd word dir file target lowered_tool cmd_text
   cwd="$(printf '%s' "$PAYLOAD" | sed -n 's/.*"cwd"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)" || cwd=""
+  lowered_tool="$(printf '%s' "$PAYLOAD" | sed -n 's/.*"tool_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 | tr '[:upper:]' '[:lower:]')" || lowered_tool=""
+  cmd_text="$(printf '%s' "$PAYLOAD" | sed -n 's/.*"command"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p; s/.*"CommandLine"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)" || cmd_text=""
+  if [ -n "$cmd_text" ] && is_safe_reconcile_command "$cmd_text"; then return 1; fi
   [ -n "$( { printf '%s\n' "$PAYLOAD" | tr '"\134\047' '\n'; printf '%s\n' "$PAYLOAD" | tr '"\134\047;|&<>()=,{}[] \t' '\n'; } | sort -u | while IFS= read -r word; do
     [ -n "$word" ] || continue
+    local low
+    low="$(printf '%s' "$word" | tr -d "\"'\\\\" | tr '[:upper:]' '[:lower:]' | sed -e 's#//*#/#g' -e 's#/\(\./\)*#/#g')" || low="$word"
+    if [[ "$low" == *.reconcile* ]]; then
+      if [[ "$low" == *.reconcile*'*'* || "$low" == *.reconcile*'?'* || "$low" == *.reconcile*'['* || "$low" == *.reconcile*'{'* ]]; then
+        if [[ "$lowered_tool" != *write* && "$lowered_tool" != *edit* && "$lowered_tool" != "apply_patch" ]]; then echo found; break; fi
+      fi
+      if [[ "$word" != *[[:space:]]* ]] && ! is_safe_reconcile_token "$low"; then
+        if [[ "$low" == *.reconcile || "$low" == *.reconcile/ || "$low" == *.reconcile/* ]]; then
+          if [[ "$lowered_tool" != *write* && "$lowered_tool" != *edit* && "$lowered_tool" != "apply_patch" ]]; then echo found; break; fi
+        fi
+      fi
+    fi
     for dir in "$SDD_SESSION_DIR" "$cwd"; do
       if [[ "$word" == /* ]]; then file="$word"; else file="$dir/$word"; fi
       [ -e "$file" ] || continue
       target="$(realpath "$file" 2>/dev/null || readlink -f "$file" 2>/dev/null || true)"
       if [ -n "$target" ] && is_private_data "$target"; then echo found; break 2; fi
+      if [ -n "$target" ] && is_private_file_content "$target"; then echo found; break 2; fi
+      if [ -n "$target" ] && [ -d "$target" ]; then
+        local tlow
+        tlow="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')"
+        if [[ "$tlow" == */.reconcile || "$tlow" == */.reconcile/* || "$tlow" == */reports/data-validation || "$tlow" == */reports/data-validation/* ]]; then
+          if [[ "$lowered_tool" != *write* && "$lowered_tool" != *edit* && "$lowered_tool" != "apply_patch" ]]; then echo found; break 2; fi
+        fi
+      fi
     done
   done || true)" ]
 }
@@ -91,15 +142,23 @@ const realOf = (p) => {
   while (!fs.existsSync(known) && path.dirname(known) !== known) known = path.dirname(known);
   try { return path.join(fs.realpathSync(known), path.relative(known, p)); } catch { return p; }
 };
-// With --out, the file with the values can be anywhere. It says so itself at its start
+// With --out, the file with the values or SQL export CSV can be anywhere. They say so themselves
 const saysItHasValues = (p) => {
-  if (!statOf(p)?.isFile()) return false;
+  const st = statOf(p);
+  if (!st?.isFile()) return false;
   let handle;
   try {
     handle = fs.openSync(p, "r");
-    const start = Buffer.alloc(200);
-    fs.readSync(handle, start);
-    return start.toString().includes("\"about\": \"Values of the data, at most");
+    const headLen = Math.min(st.size, 512);
+    const headBuf = Buffer.alloc(headLen);
+    if (headLen > 0) fs.readSync(handle, headBuf, 0, headLen, 0);
+    const head = headBuf.toString("utf8");
+    if (/"about"\s*:\s*"Values of the data, at most/.test(head)) return true;
+    if (!/^\s*"?CHECK_ID"?\s*,\s*"?PART"?\s*,\s*"?RESULT"?(?:\r?\n|$)/i.test(head)) return false;
+    const tailLen = Math.min(st.size, 1024);
+    const tailBuf = Buffer.alloc(tailLen);
+    if (tailLen > 0) fs.readSync(handle, tailBuf, 0, tailLen, Math.max(0, st.size - tailLen));
+    return /(?:^|\r?\n)\s*"?end"?\s*,\s*"?[^"\r\n]*"?\s*,/i.test(tailBuf.toString("utf8"));
   } catch {
     return false;
   } finally {
@@ -119,7 +178,7 @@ const privateFilesIn = (top) => {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (depth < 5 && entry.name !== ".git" && entry.name !== "node_modules") queue.push({ dir: full, depth: depth + 1 });
-      } else if (privatePath.test(foldPath(full))) found.push(full);
+      } else if (privatePath.test(foldPath(full)) || (/\.(?:json|csv)$/i.test(entry.name) && saysItHasValues(full))) found.push(full);
     }
   }
   return found;

@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { readBytesAt } from "../guardrails.ts";
 import { DETAILS_FILE, RECONCILE_FOLDER } from "../reconcile/command.ts";
-import { ensureSafeOutputDir, InputError, LinkError, readPlainFile, writeSafeOutputFile } from "../reconcile/files.ts";
+import { checkPlainFile, ensureSafeOutputDir, InputError, LinkError, readPlainFile, writeSafeOutputFile } from "../reconcile/files.ts";
 import { LEDGER_FILE, type LedgerEntry, LedgerError, parseLedger } from "../reconcile/ledger.ts";
 import { MAPPING_FILE, type Mapping, MappingError, readMapping } from "../reconcile/mapping.ts";
 import { printable } from "../reconcile/names.ts";
@@ -20,6 +20,7 @@ import { compareSqlite, type Outcome } from "../reconcile/run.ts";
 import { evaluateRuns, readBaselines, type RunStatus } from "../reconcile/status.ts";
 import type { SddContext } from "../types.ts";
 import { locateGlobalStateDir } from "./concurrency.ts";
+import { mainCheckoutOf } from "./worktree.ts";
 
 export interface FactoryReconcileResult {
   /** 0: everything matched. 1: there are differences without a decision. 2: something was not compared, is outdated, or went wrong. */
@@ -97,9 +98,18 @@ interface Recorded {
   entries: LedgerEntry[];
 }
 
-/** The record next to the mapping, or else the one of the person: a new worktree has none, because Git ignores it. */
+/** The record next to the mapping, or else the one of the person (or Git's primary checkout): a worktree has none, because Git ignores it. */
 function readRecord(rootDir: string, callerRootDir: string | undefined): Recorded | undefined {
-  const folders = [rootDir, ...(callerRootDir && path.resolve(callerRootDir) !== path.resolve(rootDir) ? [callerRootDir] : [])];
+  const seen = new Set<string>();
+  const folders: string[] = [];
+  for (const candidate of [rootDir, callerRootDir, mainCheckoutOf(rootDir)]) {
+    if (!candidate) continue;
+    let resolved = path.resolve(candidate);
+    try { resolved = fs.realpathSync(resolved); } catch {}
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    folders.push(candidate);
+  }
   for (const folder of folders) {
     const content = readPlainFile(path.join(folder, RECONCILE_FOLDER, LEDGER_FILE), folder);
     if (content !== undefined) return { sha: sha(content), entries: parseLedger(content, LEDGER_FILE) };
@@ -109,28 +119,36 @@ function readRecord(rootDir: string, callerRootDir: string | undefined): Recorde
 
 // --- The comparison ---------------------------------------------------------------------------------------------------
 
-/** The gate is asked several times for one promotion, and a comparison can take a minute. Only for files that have not changed since. */
-const compared = new Map<string, Outcome["report"]>();
+interface ComparedSummary {
+  report: Outcome["report"];
+  discrepancyDigest: string;
+}
 
-function fingerprintOf(file: string): string {
+/** The gate is asked several times for one promotion, and a comparison can take a minute. Only for files that have not changed since. */
+const compared = new Map<string, ComparedSummary>();
+
+function fingerprintOf(file: string, workspace: string): string {
+  checkPlainFile(file, workspace);
+  for (const suffix of ["-wal", "-journal", "-shm"]) checkPlainFile(`${file}${suffix}`, workspace);
   return ["", "-wal", "-journal"]
     .map((suffix) => {
-      const s = fs.statSync(`${file}${suffix}`, { throwIfNoEntry: false, bigint: true });
+      const s = fs.lstatSync(`${file}${suffix}`, { throwIfNoEntry: false, bigint: true });
       return s ? [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":") : "-";
     })
     .join("|");
 }
 
-function compareNow(rootDir: string, mapping: Mapping, record: Recorded | undefined, opts: ReconcileGateOptions): Outcome["report"] {
-  const key = [path.resolve(rootDir), mapping.sha, record?.sha ?? "-", fingerprintOf(mapping.source.path!), fingerprintOf(mapping.target.path!)].join("\n");
+function compareNow(rootDir: string, mapping: Mapping, record: Recorded | undefined, opts: ReconcileGateOptions): ComparedSummary {
+  const key = [path.resolve(rootDir), mapping.sha, record?.sha ?? "-", fingerprintOf(mapping.source.path!, rootDir), fingerprintOf(mapping.target.path!, rootDir)].join("\n");
   const known = compared.get(key);
   if (known) return known;
   // With the record, so that an approval that is open again counts here as well
-  const { report, details } = compareSqlite(mapping, { mappingFile: MAPPING_FILE, ...(record ? { baselines: readBaselines(mapping, record.entries) } : {}) });
+  const { report, details, discrepancyDigest } = compareSqlite(mapping, { mappingFile: MAPPING_FILE, workspace: rootDir, ...(record ? { baselines: readBaselines(mapping, record.entries) } : {}) });
   keepDetails(rootDir, `${JSON.stringify(details, null, 2)}\n`, opts);
+  const summary: ComparedSummary = { report, discrepancyDigest };
   if (compared.size >= 16) compared.delete(compared.keys().next().value!);
-  compared.set(key, report);
-  return report;
+  compared.set(key, summary);
+  return summary;
 }
 
 const realOf = (folder: string): string => {
@@ -170,7 +188,8 @@ function keepDetails(rootDir: string, content: string, opts: ReconcileGateOption
  * The worse of both counts. A comparison alone does not know about a load without a cut-off or a check that is overdue, and the
  * record alone does not know what is in the databases now.
  */
-function resultOf(mapping: Mapping, report: Outcome["report"] | undefined, runs: RunStatus | undefined, ledgerSha: string | null): FactoryReconcileResult {
+function resultOf(mapping: Mapping, comparedNow: ComparedSummary | undefined, runs: RunStatus | undefined, ledgerSha: string | null): FactoryReconcileResult {
+  const report = comparedNow?.report;
   const points: string[] = [];
   const states: State[] = [];
   if (report) {
@@ -207,6 +226,8 @@ function resultOf(mapping: Mapping, report: Outcome["report"] | undefined, runs:
       exitCode,
       state,
       ledger: ledgerSha,
+      // Stable one-way digest of every compared discrepancy (keys & values), so different discrepancies with identical counts never share an approval
+      discrepancyDigest: comparedNow?.discrepancyDigest ?? null,
       // No moments: the same data gives the same result tomorrow
       compared: report && {
         groups: report.groups.map((g) => [g.name, g.state, g.checks.map((c) => [c.check, c.state]), g.tables.map((t) => [t.table, t.to, t.state, t.checks.map((c) => [c.check, c.state])])]),
@@ -278,6 +299,40 @@ export const mappingShaAt = (rootDir: string, ref: string): string | null =>
       return null;
     }
   });
+
+/**
+ * Verifies that every tracked reconciliation input (the mapping, tracked SQLite databases, and tracked figure SQL files)
+ * in `folder` matches the exact bytes committed at `candidateRef`. Returns the first drifted project-relative path, or null.
+ */
+export function driftedTrackedReconcileInput(rootDir: string, folder: string, candidateRef: string): string | null {
+  const committedMapping = readBytesAt(rootDir, candidateRef, MAPPING_FILE);
+  if (committedMapping === null) return null;
+  const diskMappingPath = path.join(folder, MAPPING_FILE);
+  try {
+    if (!checkPlainFile(diskMappingPath, folder)) return MAPPING_FILE;
+    if (!fs.readFileSync(diskMappingPath).equals(committedMapping)) return MAPPING_FILE;
+  } catch {
+    return MAPPING_FILE;
+  }
+  for (const rel of filesOfMapping(committedMapping.toString("utf8"))) {
+    const committedBytes = readBytesAt(rootDir, candidateRef, rel);
+    if (committedBytes === null) continue;
+    const diskPath = path.join(folder, rel);
+    try {
+      if (!checkPlainFile(diskPath, folder)) return rel;
+      if (!fs.readFileSync(diskPath).equals(committedBytes)) return rel;
+      // Uncommitted SQLite WAL/journal sidecars alter what live SQLite reads compared to the committed database file
+      for (const suffix of ["-wal", "-journal"]) {
+        const sidecar = `${diskPath}${suffix}`;
+        const st = fs.lstatSync(sidecar, { throwIfNoEntry: false });
+        if (st && (st.isSymbolicLink() || st.size > 0)) return `${rel}${suffix}`;
+      }
+    } catch {
+      return rel;
+    }
+  }
+  return null;
+}
 
 // --- For the state of an initiative and its approval ------------------------------------------------------------------
 

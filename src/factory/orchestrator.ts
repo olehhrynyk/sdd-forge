@@ -69,7 +69,7 @@ import { withoutLocalPaths } from "./local-paths.ts";
 import { shorterThanPreset, timeLimits } from "./presets.ts";
 import { clearPauseFlag, isPauseRequested } from "./run-supervisor.ts";
 import { LOCKFILES } from "./lockfiles.ts";
-import { baseOf, policyOfFolder, reconciliationOfInitiative } from "./merge-policy.ts";
+import { baseOf, isPrIndependentlyMerged, policyOfFolder, reconciliationOfInitiative } from "./merge-policy.ts";
 import { type FactoryReconcileResult, reconcileCheckOf } from "./reconcile-gate.ts";
 import { noteIncident, recordIncident, recordRunProblems, sanitizeIncidentSample } from "./incidents.ts";
 import { agentProblem, knownStage, notInstalled, type ProblemCode, RunError, scopeProblem, type Stage, stageOf } from "./problems.ts";
@@ -2877,6 +2877,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     const protectedChange = () => (options.dryRun ? null : (policy ??= protectedChangeOf(project)));
     let data: FactoryReconcileResult | null | undefined;
     const reconciliation = () => (data === undefined ? (data = reconciliationOfInitiative(rootDir, project, callerRootDir)) : data);
+    const isMerged = () => isPrIndependentlyMerged(rootDir, (activePr as PullRequestRecord | null) ?? project.context.pull_request);
     const nextAction = () =>
       planNextFactoryAction(project, stage5FixCyclesUsed, maxFixCycles, {
         reviewEveryPhase,
@@ -2884,11 +2885,12 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
         autonomous: effectiveAutonomous,
         protectedChange,
         reconciliation,
+        isMerged,
       });
     let action = nextAction();
     // Every way to a promotion comes past here: stage 6, a repair that was reviewed before, a run that goes on, and a coordinator
     const isPromotion = action.kind === "DONE" || (action.kind === "PAUSE_FOR_GATE" && action.gateId === "gate_6_promote");
-    if (isPromotion && !options.dryRun && project.context.pull_request?.status !== "merged" && recordReconciliation(project, reconciliation())) {
+    if (isPromotion && !options.dryRun && !isMerged() && recordReconciliation(project, reconciliation())) {
       policy = null; // It may be about files that were just written
       action = nextAction();
     }
@@ -2930,7 +2932,7 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
     }
 
     const isAtPromotion = action.kind === "DONE" || (action.kind === "PAUSE_FOR_GATE" && action.gateId === "gate_6_promote" && project.context.gates?.gate_6_promote?.status !== "rejected");
-    if (selfRunRoot && isAtPromotion && !options.dryRun && (activePr as PullRequestRecord | null)?.status !== "merged" && project.context.pull_request?.status !== "merged") {
+    if (selfRunRoot && isAtPromotion && !options.dryRun && !isMerged()) {
       const unfinished = await checkEverything(project, protectedChange()!);
       if (unfinished === "repair") continue;
       if (unfinished) return unfinished;

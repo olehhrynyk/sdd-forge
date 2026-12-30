@@ -112,7 +112,7 @@ import { parseCommandArgs } from "./tools-runner.ts";
 import { buildFactoryRetro, emitPostmortemConstraints, skipUnchangedRun } from "./factory/reliability.ts";
 import { INITIATIVE_ENV, refuseAgent } from "./factory/decision-guard.ts";
 import { renderProblemSummary, summarizeProblems } from "./factory/problem-summary.ts";
-import { whyNotMerge } from "./factory/merge-policy.ts";
+import { isPrIndependentlyMerged, whyNotMerge } from "./factory/merge-policy.ts";
 import { whySelfRunIsRefused } from "./self-run.ts";
 import { approveGate, DEFAULT_MAX_FIX_CYCLES, persistContext, planNextFactoryAction, recordHumanAnswers } from "./factory/state-machine.ts";
 import { evaluateTrustCalibration, recordTrustOutcome, type TrustOutcomeKind } from "./factory/trust-ledger.ts";
@@ -2098,7 +2098,7 @@ async function main() {
       }
       const actor = typeof flags.actor === "string" ? flags.actor : "human-approver";
       const vcs = createVcsAdapter(vcsCfg.provider === "disabled" ? { ...vcsCfg, provider: "local-git" } : vcsCfg);
-      const refused = pr.status === "merged" ? null : whyNotMerge(rootDir, pr);
+      const refused = isPrIndependentlyMerged(rootDir, pr) ? null : whyNotMerge(rootDir, pr);
       if (refused) {
         const initiative = fs.existsSync(path.join(rootDir, resolveContextRelPath(pr.initiative_id))) ? ` --initiative ${pr.initiative_id}` : "";
         console.error(commandHint(`${refused}\nLook at it: git diff ${pr.base_branch}...${pr.branch}\nApprove it: bun src/cli.ts factory resume${initiative} --approve gate_6_promote --actor "<your-name>"`));

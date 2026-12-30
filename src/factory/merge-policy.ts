@@ -6,9 +6,9 @@ import { runCommand } from "../run-command.ts";
 import { isFrameworkSelfRun } from "../self-run.ts";
 import { MAPPING_FILE } from "../reconcile/mapping.ts";
 import type { LoadedProject, PullRequestRecord, SddContext, SddGate } from "../types.ts";
-import { bindReconciliation, evaluateFactoryReconciliation, evaluateReconciliationAt, type FactoryReconcileResult, hasReconcileMapping, mappingShaAt } from "./reconcile-gate.ts";
+import { bindReconciliation, driftedTrackedReconcileInput, evaluateFactoryReconciliation, evaluateReconciliationAt, type FactoryReconcileResult, hasReconcileMapping, mappingShaAt } from "./reconcile-gate.ts";
 import { listHeldUserFiles } from "./user-changes.ts";
-import { currentBranch, folderOfBranch, initiativeBranch, projectOnBranch } from "./worktree.ts";
+import { currentBranch, folderOfBranch, initiativeBranch, mainCheckoutOf, projectOnBranch } from "./worktree.ts";
 
 /** Which change an approval is for, and whether a change may be merged (`src/guardrails.ts`). Every way to merge asks here. */
 
@@ -73,12 +73,29 @@ export interface ReconciliationCandidate {
 const folderWith = (rootDir: string, branch: string): string | undefined => (currentBranch(rootDir) === branch ? rootDir : projectOnBranch(rootDir, branch));
 
 /**
+ * Independently verifies in Git whether a recorded pull request has actually been merged into its base branch,
+ * so a mutable `context.yaml` `pull_request.status: merged` field can never bypass promotion checks.
+ */
+export function isPrIndependentlyMerged(
+  rootDir: string,
+  pr: Pick<PullRequestRecord, "status" | "base_branch" | "merge_commit"> | undefined,
+): boolean {
+  if (!pr || pr.status !== "merged" || !pr.merge_commit || !pr.base_branch) return false;
+  if (!refExists(rootDir, pr.merge_commit)) return false;
+  for (const baseRef of [`refs/heads/${pr.base_branch}`, `refs/remotes/origin/${pr.base_branch}`]) {
+    if (!refExists(rootDir, baseRef)) continue;
+    if (runCommand(["git", "merge-base", "--is-ancestor", pr.merge_commit, baseRef], { cwd: rootDir }).exitCode === 0) return true;
+  }
+  return false;
+}
+
+/**
  * What the reconciliation says about a change. Null when neither the change nor the person's checkout has a `reconcile.yaml`.
  * It is looked at where the change is checked out, because the data that its code made is there. A change that only lost the
  * file, or began before there was one, is judged by the one of the person.
  */
 export function reconciliationOfCandidate(rootDir: string, about: ReconciliationCandidate = {}): FactoryReconcileResult | null {
-  const caller = about.callerRootDir ?? rootDir;
+  const caller = about.callerRootDir ?? mainCheckoutOf(rootDir) ?? rootDir;
   const branch = about.branch && branchExists(rootDir, about.branch) ? about.branch : undefined;
   const folder = about.folder ?? (branch ? folderWith(rootDir, branch) : rootDir);
   if (folder && hasReconcileMapping(folder)) return evaluateFactoryReconciliation(folder, { callerRootDir: caller });
@@ -107,13 +124,21 @@ export function whyDataApprovalDoesNotCount(gate: SddGate | undefined, artifactS
 
 /** Why the data stops this merge, or null. */
 function whyDataStopsMerge(rootDir: string, pr: PullRequestRecord, changeSha: string | null, candidateRef: string | undefined, callerRootDir: string | undefined): string | null {
-  const result = reconciliationOfCandidate(rootDir, { branch: pr.branch, candidateRef, callerRootDir });
+  const effectiveCaller = callerRootDir ?? mainCheckoutOf(rootDir) ?? rootDir;
+  const result = reconciliationOfCandidate(rootDir, { branch: pr.branch, candidateRef, callerRootDir: effectiveCaller });
   if (!result) return null;
   const folder = branchExists(rootDir, pr.branch) ? folderWith(rootDir, pr.branch) : undefined;
-  // A mapping that cannot be read in either place is an open point like any other
-  const committed = candidateRef && folder && hasReconcileMapping(folder) ? mappingShaAt(rootDir, candidateRef) : undefined;
-  if (committed !== undefined && committed !== result.mappingSha && !(committed === null && result.state === "error")) {
-    return `${pr.id} was not merged: ${MAPPING_FILE} in the folder of '${pr.branch}' is not the one that would be merged. Commit it there, or put it back.`;
+  // Verify not only reconcile.yaml, but every tracked database & query input against the pinned candidate commit
+  if (candidateRef && folder && hasReconcileMapping(folder)) {
+    const drifted = driftedTrackedReconcileInput(rootDir, folder, candidateRef);
+    if (drifted) {
+      return `${pr.id} was not merged: '${drifted}' in the folder of '${pr.branch}' is not the one that would be merged. Commit it there, or put it back.`;
+    }
+    // A mapping that cannot be read in either place is an open point like any other
+    const committed = mappingShaAt(rootDir, candidateRef);
+    if (committed !== result.mappingSha && !(committed === null && result.state === "error")) {
+      return `${pr.id} was not merged: ${MAPPING_FILE} in the folder of '${pr.branch}' is not the one that would be merged. Commit it there, or put it back.`;
+    }
   }
   if (result.exitCode === 0) return null;
   const now = bindReconciliation(changeSha?.slice(0, 16) ?? "", result);

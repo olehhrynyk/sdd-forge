@@ -119,6 +119,27 @@ interface Options {
 
 const find = <T extends string>(list: readonly T[], text: string): T | undefined => list.find((x) => x === text);
 
+/** Whether an existing `.gitignore` inside `--out` ignores both `details.json` and `*.csv` without un-ignoring them. */
+function gitignoreExcludesPrivate(content: string): boolean {
+  let ignoresDetails = false;
+  let ignoresCsv = false;
+  for (const raw of content.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const negated = line.startsWith("!");
+    const pat = (negated ? line.slice(1) : line).replace(/^\//, "").toLowerCase();
+    if (pat === "*" || pat === "**" || pat === "**/*") {
+      ignoresDetails = !negated;
+      ignoresCsv = !negated;
+    } else if (pat === "details.json" || pat === "*details.json*" || pat === "*.json" || pat === "**/details.json") {
+      ignoresDetails = !negated;
+    } else if (pat === "*.csv" || pat === "*.csv*" || pat === "**/*.csv") {
+      ignoresCsv = !negated;
+    }
+  }
+  return ignoresDetails && ignoresCsv;
+}
+
 function readOptions(command: Command, args: string[]): Options {
   const options: Options = { values: {}, lists: {}, switches: new Set() };
   const allowed = new Set<string>([...EVERYWHERE, ...COMMANDS[command]]);
@@ -198,7 +219,13 @@ class Session {
   prepareFolder(names: string[] = []): void {
     ensureSafeOutputDir(this.out, [".gitignore", ...names], { workspace: this.cwd });
     // Results are data, so Git leaves the folder alone.
-    if (!checkPlainFile(path.join(this.out, ".gitignore"), this.cwd)) writeSafeOutputFile(this.out, ".gitignore", "*\n", { workspace: this.cwd });
+    const ignoreFile = path.join(this.out, ".gitignore");
+    const existing = readPlainFile(ignoreFile, this.cwd);
+    if (existing === undefined) {
+      writeSafeOutputFile(this.out, ".gitignore", "*\n", { workspace: this.cwd });
+    } else if (names.some((name) => name === DETAILS_FILE || name.endsWith(".sql")) && !gitignoreExcludesPrivate(existing)) {
+      throw new InputError(`'${ignoreFile}' does not ignore ${DETAILS_FILE} and *.csv. Remove it, add those rules, or choose an empty --out folder.`);
+    }
   }
   write(name: string, content: string): void {
     this.prepareFolder([name]);
@@ -229,7 +256,7 @@ class Session {
   /** What the source has. Undefined when only a DBA can say it, and has not yet. */
   inventory(): Inventory | undefined {
     const file = this.value("inventory");
-    if (this.isSqlite) return file ? this.wrong("--inventory is for Oracle. A SQLite file is read directly.") : readSqliteInventory(this.mapping.source.path!);
+    if (this.isSqlite) return file ? this.wrong("--inventory is for Oracle. A SQLite file is read directly.") : readSqliteInventory(this.mapping.source.path!, this.cwd);
     if (!file) return undefined;
     const { content, what } = this.input(file);
     return parseInventory(content, what, this.mapping.source.schemas);
@@ -308,7 +335,7 @@ function compare(s: Session): number {
   const isRecorded = s.value("run") !== undefined || s.value("ledger") !== undefined || s.hasRecord;
   const entries = isRecorded ? readLedger(s.ledgerFile, s.cwd) : [];
   const run = { run: s.newRun(), cutOff: isRecorded ? s.cutOff() : s.value("cut-off") };
-  const options = { mappingFile: path.relative(s.cwd, s.file), cutOff: run.cutOff, ...(isRecorded ? { baselines: readBaselines(mapping, entries) } : {}) };
+  const options = { mappingFile: path.relative(s.cwd, s.file), cutOff: run.cutOff, workspace: s.cwd, ...(isRecorded ? { baselines: readBaselines(mapping, entries) } : {}) };
   let outcome: Outcome;
   let started = s.now.toISOString();
   if (command === "compare") outcome = compareSqlite(mapping, options);

@@ -41,6 +41,8 @@ export interface RowResult {
   changed: ChangedCells[];
   /** For each expected difference the number of rows where it occurred. */
   expected: Map<string, number>;
+  /** Order-independent SHA-256 of every compared discrepancy (keys and values), never shown to agents. */
+  digest: string;
 }
 
 /** Enough to find the cause. The report has the full number. */
@@ -73,6 +75,15 @@ export function compareRows(source: () => Iterable<Row>, target: () => Iterable<
     });
   };
 
+  const digestItems: string[] = [];
+  const hashItem = (value: unknown) => {
+    digestItems.push(crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex"));
+  };
+  const finalizeDigest = () => {
+    digestItems.sort();
+    result.digest = crypto.createHash("sha256").update(digestItems.join("\n")).digest("hex");
+    return result;
+  };
   const result: RowResult = {
     source: 0,
     target: 0,
@@ -82,6 +93,7 @@ export function compareRows(source: () => Iterable<Row>, target: () => Iterable<
     twiceInTarget: { rows: 0, samples: [] },
     changed: [],
     expected: occurred,
+    digest: "",
   };
   const note = (into: { rows: number; samples: Sample[] }, rows: number, sample: () => Sample) => {
     into.rows += rows;
@@ -100,11 +112,17 @@ export function compareRows(source: () => Iterable<Row>, target: () => Iterable<
       const hash = hashOf(row);
       balance.set(hash, (balance.get(hash) ?? 0) - 1);
     }
-    for (const n of balance.values()) {
-      if (n > 0) result.missing.rows += n;
-      if (n < 0) result.extra.rows -= n;
+    for (const [hash, n] of balance.entries()) {
+      if (n > 0) {
+        result.missing.rows += n;
+        hashItem(["keyless-missing", hash, n]);
+      }
+      if (n < 0) {
+        result.extra.rows -= n;
+        hashItem(["keyless-extra", hash, -n]);
+      }
     }
-    return result;
+    return finalizeDigest();
   }
 
   const read = (rows: Iterable<Row>, which: "source" | "target") => {
@@ -117,7 +135,10 @@ export function compareRows(source: () => Iterable<Row>, target: () => Iterable<
       if (hashes.has(key)) twice.add(key);
       else hashes.set(key, hashOf(row));
     }
-    for (const key of twice) note(which === "source" ? result.twiceInSource : result.twiceInTarget, 1, () => ({ key: JSON.parse(key) }));
+    for (const key of twice) {
+      hashItem([`twice-${which}`, key]);
+      note(which === "source" ? result.twiceInSource : result.twiceInTarget, 1, () => ({ key: JSON.parse(key) }));
+    }
     return { hashes, twice };
   };
   const before = read(source(), "source");
@@ -125,11 +146,18 @@ export function compareRows(source: () => Iterable<Row>, target: () => Iterable<
   const changed = new Map<string, Row | undefined>();
   for (const [key, hash] of before.hashes) {
     const other = after.hashes.get(key);
-    if (other === undefined) note(result.missing, 1, () => ({ key: JSON.parse(key) }));
-    else if (other !== hash && !before.twice.has(key) && !after.twice.has(key)) changed.set(key, undefined);
+    if (other === undefined) {
+      hashItem(["missing", key]);
+      note(result.missing, 1, () => ({ key: JSON.parse(key) }));
+    } else if (other !== hash && !before.twice.has(key) && !after.twice.has(key)) changed.set(key, undefined);
   }
-  for (const key of after.hashes.keys()) if (!before.hashes.has(key)) note(result.extra, 1, () => ({ key: JSON.parse(key) }));
-  if (changed.size === 0) return result;
+  for (const key of after.hashes.keys()) {
+    if (!before.hashes.has(key)) {
+      hashItem(["extra", key]);
+      note(result.extra, 1, () => ({ key: JSON.parse(key) }));
+    }
+  }
+  if (changed.size === 0) return finalizeDigest();
 
   for (const raw of source()) {
     const row = translate(raw);
@@ -151,6 +179,7 @@ export function compareRows(source: () => Iterable<Row>, target: () => Iterable<
         count(approval.expected.id);
         continue;
       }
+      hashItem(["cell", spec.columns[i]!, key, canonical(old[i]!), canonical(value)]);
       if (!cells.has(i)) cells.set(i, new Map());
       const group = cells.get(i)!.get(kinds.join(" ")) ?? { kinds, rows: 0, samples: [] };
       cells.get(i)!.set(kinds.join(" "), group);
@@ -170,5 +199,5 @@ export function compareRows(source: () => Iterable<Row>, target: () => Iterable<
     }
     result.changed.push(...[...byKind.values()].sort((a, b) => b.rows - a.rows));
   }
-  return result;
+  return finalizeDigest();
 }

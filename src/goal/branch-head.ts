@@ -3,6 +3,7 @@ import path from "node:path";
 import { assertOnBranch, branchOf, exactOutput, foldersOf, isSameRecord, listed, readInside, some, statInside, WITHOUT_HOOKS, withFreshIndex, withLockedIndex } from "../factory/leftovers.ts";
 import { RunError } from "../factory/problems.ts";
 import { foldProtectedPath } from "../factory/scope-guard.ts";
+import { isPrivateReconcileFile, isPrivateReconcilePath } from "../reconcile/privacy.ts";
 import { runCommand } from "../run-command.ts";
 import { CHECKPOINT_TASK, type GoalStore } from "./store.ts";
 import type { PendingEditRecord } from "./types.ts";
@@ -66,10 +67,15 @@ function isNamedOnDisk(top: string, file: string): boolean {
   });
 }
 
-/** The tree of what is on disk. */
+/** The tree of what is on disk, excluding private reconciliation outputs regardless of `.gitignore`. */
 function treeOnDisk(top: string, from: string): string {
   return withFreshIndex(top, from, (withIndex) => {
     withIndex(["add", "-A"]);
+    // Exclude private reconciliation outputs (including custom --out details/CSV files) even without .gitignore
+    const privatePaths = listed(withIndex(["ls-files", "-z"])).filter((file) => isPrivateReconcileFile(file, path.join(top, file)));
+    if (privatePaths.length > 0) {
+      withIndex(["rm", "--cached", "--ignore-unmatch", "-q", "--", ...privatePaths]);
+    }
     // Where `a` and `A` are the same file, git goes on with the name it knows. What is staged says the new one, and the folder has to agree
     const staged = [...stagedChanges(top, from)];
     const removed = new Map(staged.filter(([, change]) => change.endsWith("D")).map(([file]) => [foldProtectedPath(file), file]));
@@ -85,7 +91,12 @@ function treeOnDisk(top: string, from: string): string {
       });
       withIndex(["update-index", "-z", "--index-info"], Buffer.from(entries.join("")));
     }
-    return withIndex(["write-tree"]).toString().trim();
+    const tree = withIndex(["write-tree"]).toString().trim();
+    const leaked = listed(exactOutput(top, ["ls-tree", "-r", "--name-only", "-z", tree])).filter((file) => isPrivateReconcilePath(file));
+    if (leaked.length > 0) {
+      throw new RunError("merge-refused", `Refusing checkpoint commit containing private reconciliation file(s): ${leaked.slice(0, 5).join(", ")}.`);
+    }
+    return tree;
   });
 }
 

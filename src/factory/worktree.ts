@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { FRAMEWORK_ROOT } from "../framework.ts";
 import { TRUTH_MAP, truthMapPointers } from "../goal/truth-map.ts";
-import { isPrivateReconcilePath, PRIVATE_RECONCILE_GLOBS } from "../reconcile/privacy.ts";
+import { findTrackedPrivateReconcilePaths, isPrivateReconcileFile, PRIVATE_RECONCILE_GLOBS } from "../reconcile/privacy.ts";
 import { runCommand } from "../run-command.ts";
 import { isFrameworkSelfRun, trustedTools } from "../self-run.ts";
 import type { SddConfig } from "../types.ts";
@@ -67,7 +67,7 @@ function bringUncommitted(rootDir: string, workDir: string, paths: string[], bra
   const list = (args: string[]) => runGit([...args, "-z", "--", ...paths.map((p) => `:(literal)${p}`)], rootDir).stdout.split("\0").filter(Boolean);
   // What an earlier start of this run took along may have been changed there since
   const files = [...new Set([...list(["diff", "--name-only", "--relative", "HEAD"]), ...list(["ls-files", "--others", "--exclude-standard"])])]
-    .filter((file) => !isPrivateReconcilePath(file) && !isRecordedOn(rootDir, file, branch));
+    .filter((file) => !isPrivateReconcileFile(file, path.join(rootDir, file)) && !isRecordedOn(rootDir, file, branch));
   for (const file of files) {
     const target = path.join(workDir, file);
     if (!fs.existsSync(path.join(rootDir, file))) fs.rmSync(target, { force: true });
@@ -121,6 +121,23 @@ export function projectOnBranch(rootDir: string, branch: string): string | undef
   const folder = folderOfBranch(rootDir, branch);
   const project = folder && path.join(folder, runGit(["rev-parse", "--show-prefix"], rootDir).stdout);
   return project && fs.existsSync(project) && fs.realpathSync(project) !== fs.realpathSync(rootDir) ? project : undefined;
+}
+
+/** This project in Git's main/primary working tree when `rootDir` is a linked worktree, or undefined. */
+export function mainCheckoutOf(rootDir: string): string | undefined {
+  const list = runGit(["worktree", "list", "--porcelain"], rootDir);
+  if (!list.ok) return undefined;
+  const first = list.stdout.split(/\r?\n\r?\n/)[0] ?? "";
+  const primaryRoot = /^worktree (.+)$/m.exec(first)?.[1];
+  if (!primaryRoot) return undefined;
+  const prefix = runGit(["rev-parse", "--show-prefix"], rootDir).stdout;
+  const project = path.join(primaryRoot, prefix);
+  if (!fs.existsSync(project)) return undefined;
+  try {
+    return fs.realpathSync(project) !== fs.realpathSync(rootDir) ? project : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export const currentBranch = (rootDir: string): string => runGit(["branch", "--show-current"], rootDir).stdout;
@@ -212,6 +229,10 @@ export function createTaskWorktree(
   const slug = `${runId}-${taskId}`.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
   const branchName = `sdd-factory/${slug}`;
   const baseSha = checkedGit(["rev-parse", "--verify", "HEAD"], rootDir);
+  const trackedPrivate = findTrackedPrivateReconcilePaths(rootDir, baseSha);
+  if (trackedPrivate.length > 0) {
+    throw new RunError("local-changes", `Refusing to create agent worktree from commit ${baseSha.slice(0, 10)}: tracked private reconciliation file(s) present (${trackedPrivate.slice(0, 5).join(", ")}). Remove them from Git first.`);
+  }
   const baseTreeSha = checkedGit(["rev-parse", `${baseSha}^{tree}`], rootDir);
   const worktreeRoot = fs.mkdtempSync(path.join(resolveWorktreesDir(), `sdd-wt-${slug}-`));
   const gitLock = path.join(resolveRepoStateDir(rootDir), "locks", "git-worktree.lock");
@@ -246,6 +267,12 @@ export function captureWorktreeTreeSha(workDir: string): string {
     checkedGit(["read-tree", "HEAD"], workDir, env);
     checkedGit(["add", "-A"], workDir, env);
     checkedGit(["reset", "-q", "--", ...PRIVATE_RECONCILE_GLOBS], workDir, env); // Reviewers read this tree, and it gets merged
+    const top = checkedGit(["rev-parse", "--show-toplevel"], workDir);
+    const staged = checkedGit(["ls-files", "-z"], top, env).split("\0").filter(Boolean);
+    const privateFiles = staged.filter((rel) => isPrivateReconcileFile(rel, path.join(top, rel)));
+    if (privateFiles.length > 0) {
+      checkedGit(["rm", "--cached", "--ignore-unmatch", "-q", "--", ...privateFiles], top, env);
+    }
     return checkedGit(["write-tree"], workDir, env);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -498,6 +525,11 @@ export async function acquireInitiativeWorktree(opts: {
             fs.rmSync(worktreeRoot, { recursive: true, force: true });
           }
           const branchExists = runGit(["rev-parse", "--verify", `refs/heads/${branchName}`], opts.rootDir).ok;
+          const targetRef = branchExists ? `refs/heads/${branchName}` : baseBranch;
+          const trackedPrivate = findTrackedPrivateReconcilePaths(opts.rootDir, targetRef);
+          if (trackedPrivate.length > 0) {
+            throw new RunError("local-changes", `Refusing to create initiative worktree from '${targetRef}': tracked private reconciliation file(s) present (${trackedPrivate.slice(0, 5).join(", ")}). Remove them from Git first.`);
+          }
           const addArgs = branchExists
             ? ["worktree", "add", worktreeRoot, branchName]
             : ["worktree", "add", "-b", branchName, worktreeRoot, baseBranch];

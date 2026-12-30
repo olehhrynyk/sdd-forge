@@ -7,7 +7,7 @@ import { computeTaskWaves, loadProject, resolveContextRelPath, resolveEffectiveG
 import type { LoadedProject, SddContext } from "../types.ts";
 import { atomicWriteFileSync } from "./concurrency.ts";
 import { recordIncident } from "./incidents.ts";
-import { approvedChange, policyOfInitiative, reconciliationOfInitiative, whyDataApprovalDoesNotCount } from "./merge-policy.ts";
+import { approvedChange, isPrIndependentlyMerged, policyOfInitiative, reconciliationOfInitiative, whyDataApprovalDoesNotCount } from "./merge-policy.ts";
 import { type FactoryReconcileResult, reconcileCheckOf } from "./reconcile-gate.ts";
 import { computeStageArtifactSha, gate6ArtifactSha } from "./reliability.ts";
 import { knownStage } from "./problems.ts";
@@ -148,6 +148,8 @@ export function planNextFactoryAction(
     protectedChange?: () => ProtectedChangePolicy | null;
     /** What the data reconciliation says now. Asked at the same time. Left out: it is looked at here. */
     reconciliation?: () => FactoryReconcileResult | null;
+    /** Independently verified VCS merge state (never trusts context.pull_request.status alone). */
+    isMerged?: () => boolean;
   },
 ): FactoryAction {
   const ctx = project.context;
@@ -159,19 +161,20 @@ export function planNextFactoryAction(
   const qaMode = autonomous && rawQaMode === "human" ? "agent-then-human" : rawQaMode;
 
   const reconciliation = overrides?.reconciliation ?? (() => reconciliationOfInitiative(project.rootDir, project));
-  const promotion = (isMerged = false): FactoryAction => {
-    const data = isMerged ? null : reconciliation();
+  const isMerged = overrides?.isMerged ?? (() => isPrIndependentlyMerged(project.rootDir, ctx.pull_request));
+  const promotion = (alreadyMerged = false): FactoryAction => {
+    const data = alreadyMerged ? null : reconciliation();
     // Judged by what the data says now, whatever is written in the state
     const judged = data ? { ...project, context: { ...ctx, checks: { ...ctx.checks, data_reconcile: reconcileCheckOf(data) } } } : project;
-    const g6 = isMerged ? null : promotionPause(judged, overrides?.protectedChange?.() ?? null, data);
+    const g6 = alreadyMerged ? null : promotionPause(judged, overrides?.protectedChange?.() ?? null, data);
     return g6?.pause
       ? { kind: "PAUSE_FOR_GATE", gateId: "gate_6_promote", stage: "runtime_verify", escalatedBy: g6.escalatedBy, requiredApprovers: g6.requiredApprovers }
       : { kind: "DONE" };
   };
   if (stage === "done" || ctx.stage.status === "completed") {
-    // Finished is what an agent could write there too. As long as it is not merged, a protected change still waits for a person,
-    // and so does one whose data does not match
-    if (ctx.pull_request?.status === "merged") return { kind: "DONE" };
+    // Finished is what an agent could write there too. As long as VCS has not independently confirmed a merge,
+    // a protected change still waits for a person, and so does one whose data does not match
+    if (isMerged()) return { kind: "DONE" };
     return overrides?.protectedChange?.()?.protected || reconciliation() ? promotion() : { kind: "DONE" };
   }
 
@@ -410,8 +413,15 @@ export function approveGate(
   const now = new Date().toISOString();
   // Compute gate_6_promote candidate policy ONCE so the checked expectedArtifactSha and recorded change_sha bind to the exact same candidate state
   const gate6Policy = gateId === "gate_6_promote" ? policyOfInitiative(rootDir, project) : null;
+  const gate6Data = gate6Policy ? reconciliationOfInitiative(rootDir, project, options?.callerRootDir) : null;
+  if (gateId === "gate_6_promote" && isAutonomousActor(actor) && (gate6Policy?.protected || (gate6Data && gate6Data.exitCode !== 0))) {
+    throw new GateDecisionError(
+      "INVALID_REASON",
+      `Autonomous actor '${actor}' cannot approve gate_6_promote while human sign-off is required (${gate6Data && gate6Data.exitCode !== 0 ? `data reconciliation ${gate6Data.summary}` : "protected change"}).`,
+    );
+  }
   const currentSha = gate6Policy
-    ? gate6ArtifactSha(rootDir, gate6Policy.changeSha, reconciliationOfInitiative(rootDir, project, options?.callerRootDir))
+    ? gate6ArtifactSha(rootDir, gate6Policy.changeSha, gate6Data)
     : computeStageArtifactSha(rootDir, project, gateId);
 
   if (options?.expectedArtifactSha && options.expectedArtifactSha.trim() !== currentSha) {
@@ -425,13 +435,18 @@ export function approveGate(
   if (!ctx.gates[gateId]) {
     ctx.gates[gateId] = { mode: "human", status: "pending", escalated_by: null, approvers: [] };
   }
+  const previousArtifactSha = ctx.gates[gateId].artifact_sha;
+  let boundTargetChanged = Boolean(previousArtifactSha && previousArtifactSha !== currentSha);
   if (gate6Policy) {
     const change = approvedChange(gate6Policy);
-    // What others signed was another change
     if (ctx.gates[gateId].change_sha && ctx.gates[gateId].change_sha !== change.change_sha) {
-      ctx.gates[gateId].approvers = ctx.gates[gateId].approvers?.map(({ role }) => ({ role, status: "pending" }));
+      boundTargetChanged = true;
     }
     Object.assign(ctx.gates[gateId], change);
+  }
+  // Reset prior signatures whenever the bound artifact or change drifted (e.g. new reconciliation discrepancies)
+  if (boundTargetChanged && ctx.gates[gateId].approvers) {
+    ctx.gates[gateId].approvers = ctx.gates[gateId].approvers.map(({ role }) => ({ role, status: "pending" }));
   }
   /** The person who approves now takes the place of the Factory, but not of another person. */
   const signerOf = (before: string | null | undefined): string => (before && (isAutonomousActor(actor) || !isAutonomousActor(before)) ? before : actor);

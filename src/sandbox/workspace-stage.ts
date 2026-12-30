@@ -6,7 +6,7 @@ import { resolveWorktreesDir } from "../factory/concurrency.ts";
 import { RunError } from "../factory/problems.ts";
 import { foldProtectedPath } from "../factory/scope-guard.ts";
 import { isProcessAliveWithIdentity } from "../process-identity.ts";
-import { isPrivateReconcilePath } from "../reconcile/privacy.ts";
+import { findTrackedPrivateReconcilePaths, isPrivateReconcileFile, isPrivateReconcilePath } from "../reconcile/privacy.ts";
 import { runCommand } from "../run-command.ts";
 import { SAFE_GIT_CONFIG_FLAGS } from "./host-guard.ts";
 import { enclosingRepository } from "./operator-registry.ts";
@@ -131,9 +131,9 @@ export function inspectRepoVisibility(hostDir: string): { isRepo: boolean; isCom
   return { isRepo: true, isComplete: ignoredOut !== null, ignored, tracked };
 }
 
-export function isExcludedPath(rel: string, ignored: ReadonlySet<string>, tracked: ReadonlySet<string>): boolean {
-  // Values of reconciled data are for people, whether or not a `.gitignore` says so, and also when somebody has committed them
-  if (isPrivateReconcilePath(rel)) return true;
+export function isExcludedPath(rel: string, ignored: ReadonlySet<string>, tracked: ReadonlySet<string>, fullPath?: string): boolean {
+  // Values of reconciled data are for people, whether or not a `.gitignore` says so, and also when somebody has committed them or used --out
+  if (isPrivateReconcileFile(rel, fullPath)) return true;
   if (ignored.has(rel)) return true;
   const parts = rel.split("/");
   for (let i = 1; i < parts.length; i++) {
@@ -213,11 +213,11 @@ export function removeTree(root: string): void {
   }
 }
 
-function copyTree(from: string, to: string, excluded: (rel: string) => boolean): WorkspaceManifest {
+function copyTree(from: string, to: string, excluded: (rel: string, abs?: string) => boolean): WorkspaceManifest {
   const manifest: WorkspaceManifest = new Map();
-  const enter = (found: Found): boolean => isOutsideGit(found) && !excluded(found.rel);
+  const enter = (found: Found): boolean => isOutsideGit(found) && !excluded(found.rel, found.abs);
   for (const found of walk(from, enter)) {
-    if (!isOutsideGit(found) || excluded(found.rel)) continue;
+    if (!isOutsideGit(found) || excluded(found.rel, found.abs)) continue;
     const dest = path.join(to, found.rel);
     if (found.kind === "dir") {
       fs.mkdirSync(dest, { mode: 0o755 });
@@ -270,6 +270,9 @@ function initOwnGit(hostDir: string, work: string, root: string, baseRef: string
     if (!baseSha || prefix === undefined) return null;
     const tree = host(["rev-parse", "--verify", "--quiet", `${baseSha}:${prefix}`])?.trim();
     if (!tree) return null; // The folder is newer than the commit
+    // Never pack host Git objects into the container if the committed tree contains tracked private reconciliation files
+    const trackedPrivate = findTrackedPrivateReconcilePaths(hostDir, baseSha).filter((p) => !prefix || p === prefix || p.startsWith(`${prefix}/`));
+    if (trackedPrivate.length > 0) return null;
     const listed = prefix
       ? [tree, ...(host(["ls-tree", "--full-tree", "-r", "-t", tree]) ?? "").split("\n").flatMap((line) => (/^\d+ (?:blob|tree) ([0-9a-f]+)\t/.exec(line) ?? []).slice(1))]
       : (host(["rev-list", "--objects", "--no-walk", baseSha]) ?? "").split("\n").map((line) => line.split(" ")[0]).filter(Boolean);
@@ -343,7 +346,7 @@ export function stageContainerWorkspace(opts: { workDir: string; readOnly?: bool
     if (opts.requireCompleteGit && !isComplete && enclosingRepository(hostDir)) {
       throw new RunError("environment", `Git cannot say which files of ${hostDir} it tracks and ignores, so nobody knows which of them may be sent to another computer. Nothing was sent.`);
     }
-    const isExcluded = (rel: string) => (opts.requireCompleteGit && isLocalSecretPath(rel)) || isExcludedPath(rel, ignored, tracked);
+    const isExcluded = (rel: string, abs?: string) => (opts.requireCompleteGit && isLocalSecretPath(rel)) || isExcludedPath(rel, ignored, tracked, abs);
     const manifest = copyTree(hostDir, work, isExcluded);
     const baseSha = initOwnGit(hostDir, work, root, opts.baseSha ?? "HEAD", opts.readOnly === true);
     return {
@@ -397,7 +400,7 @@ function entryAt(top: string, rel: string): ManifestEntry | null {
 }
 
 /** Also for what came back from another computer: `work` is a new folder then, with what was in the archive (`remote-node.ts`). */
-export function syncTree(work: string, hostDir: string, before: WorkspaceManifest, isExcluded: (rel: string) => boolean): SyncedFiles {
+export function syncTree(work: string, hostDir: string, before: WorkspaceManifest, isExcluded: (rel: string, abs?: string) => boolean): SyncedFiles {
   const seen: WorkspaceManifest = new Map();
   const changed: string[] = [];
   let changedBytes = 0;
@@ -406,10 +409,10 @@ export function syncTree(work: string, hostDir: string, before: WorkspaceManifes
     const { rel, abs, kind } = found;
     if (rel === ".git") continue;
     // A comparison in the container makes these too. They end with it
-    if (isPrivateReconcilePath(rel)) continue;
+    if (isPrivateReconcileFile(rel, abs)) continue;
     const old = before.get(rel);
     if (isGitName(found.name) || (!old && /[\r\n\\]/.test(rel))) refuse(`The container made '${rel}', a name that is not taken over.`);
-    if (!old && (isExcluded(rel) || isLocalSecretPath(rel))) refuse(`The container wrote '${rel}', which is an excluded local secret or ignored path and is not taken over.`);
+    if (!old && (isExcluded(rel, abs) || isLocalSecretPath(rel))) refuse(`The container wrote '${rel}', which is an excluded local secret or ignored path and is not taken over.`);
     if (kind === "special") refuse(`The container made '${rel}', which is neither a file nor a folder.`);
     if (kind === "symlink") {
       const now: ManifestEntry = { kind, target: fs.readlinkSync(abs) };

@@ -214,8 +214,9 @@ export function parseInventory(content: string, what: string, expectedSchemas?: 
 // ---------------------------------------------------------------------------------------------------
 // SQLite
 
-export function readSqliteInventory(file: string): Inventory {
-  if (!checkPlainFile(file)) throw new InputError(`The source '${file}' does not exist.`);
+export function readSqliteInventory(file: string, workspace?: string): Inventory {
+  if (!checkPlainFile(file, workspace)) throw new InputError(`The source '${file}' does not exist.`);
+  for (const suffix of ["-wal", "-journal", "-shm"]) checkPlainFile(`${file}${suffix}`, workspace);
   const db = new Database(file, { readonly: true });
   try {
     const rows = <T>(sql: string, name: string) => db.query(sql).all(name) as T[];

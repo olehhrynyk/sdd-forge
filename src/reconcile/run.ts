@@ -1,4 +1,5 @@
 /** Compares the groups of a mapping and judges what came out: with two SQLite files, or with the results of our queries. */
+import crypto from "node:crypto";
 import { explainChange } from "./changes.ts";
 import { checksOf, compareCheck, publicSlice, sideOf, type Check, type Measured, type PartDifference } from "./checks.ts";
 import { namedColumns, shaOf, targetColumn, usedColumns, type Expected, type Group, type Mapping, type SliceSize, type TableMapping } from "./mapping.ts";
@@ -23,6 +24,8 @@ export interface Outcome {
   report: Report;
   details: Details;
   facts: Map<TableMapping, TableFacts>;
+  /** Stable SHA-256 of every compared discrepancy (including keys & values), never published. */
+  discrepancyDigest: string;
 }
 
 /** What earlier runs say about a table. */
@@ -40,6 +43,8 @@ export interface RunOptions {
   now?: Date;
   /** From the record of runs. Without it, this run is the first one. */
   baselines?: Map<TableMapping, Baseline>;
+  /** Workspace root used for SQLite symlink validation. */
+  workspace?: string;
 }
 
 const VALIDATOR = "Snowflake's validator compares this. Reading its result is not built yet.";
@@ -53,13 +58,19 @@ class Findings {
   readonly notes: string[] = [];
   readonly facts = new Map<TableMapping, TableFacts>();
   private readonly groups: Report["groups"] = [];
+  private readonly rawDigests: string[] = [];
 
   constructor(private readonly mapping: Mapping) {}
+
+  noteDigest(tag: string, value: unknown): void {
+    this.rawDigests.push(crypto.createHash("sha256").update(JSON.stringify([tag, value])).digest("hex"));
+  }
 
   difference(d: Omit<Difference, "id">, samples: Sample[] = []): void {
     const id = `D${this.differences.length + 1}`;
     this.differences.push({ id, ...d });
     if (samples.length > 0) this.samples[id] = samples;
+    this.noteDigest("diff", [d.group, d.object, d.column ?? "", d.kind, d.rows ?? "", d.what, samples]);
   }
 
   factsOf(table: TableMapping): TableFacts {
@@ -114,6 +125,7 @@ class Findings {
         differences: this.samples,
       },
       facts: this.facts,
+      discrepancyDigest: crypto.createHash("sha256").update([...this.rawDigests].sort().join("\n")).digest("hex"),
     };
   }
 }
@@ -178,11 +190,13 @@ function judgeChecks(group: Group, checks: Check[], source: Measured, target: Me
       ];
       add({ check: title, state: "different", detail: sentence(texts.map((t) => t.what).join(", and ")) });
       // When the rows were compared, they are already there one by one.
+      findings.noteDigest("check-counts", [group.name, check.table.label, differences]);
       if (!lines.get(check.table)!.some((l) => l.check === ROWS && l.state !== "not-compared")) for (const { kind, what, some } of texts) findings.difference({ group: group.name, object: check.table.label, kind, what }, samplesOf(some));
       continue;
     }
     const places = [...new Set(differences.map((d) => d.part))];
     const what = check.kind === "figure" ? `the figure differs in ${places.length} of ${parts} parts` : `other totals ${namePlaces(places, parts, check.total.size)}`;
+    findings.noteDigest(`check-${check.kind}`, [group.name, check.kind === "figure" ? check.figure.name : check.table.label, differences]);
     findings.difference(
       { group: group.name, object: check.kind === "figure" ? check.figure.name : check.table.label, ...(check.kind === "totals" ? { column: check.total.by } : {}), kind: check.kind === "figure" ? "figure" : "group-total", what },
       samplesOf(differences),
@@ -223,10 +237,10 @@ export function compareSqlite(mapping: Mapping, options: RunOptions): Outcome {
   const findings = new Findings(mapping);
   const engine = mapping.source.engine;
   const same = (a: string, b: string) => nameKey([a], engine) === nameKey([b], engine);
-  const source = new SqliteFile(mapping.source.path!, "source", mapping);
+  const source = new SqliteFile(mapping.source.path!, "source", mapping, options.workspace);
   let target: SqliteFile;
   try {
-    target = new SqliteFile(mapping.target.path!, "target", mapping);
+    target = new SqliteFile(mapping.target.path!, "target", mapping, options.workspace);
   } catch (err) {
     source.close();
     throw err;
@@ -393,6 +407,7 @@ export function compareSqlite(mapping: Mapping, options: RunOptions): Outcome {
 }
 
 function reportRows(group: Group, table: TableMapping, result: RowResult, findings: Findings): void {
+  findings.noteDigest("rows", [group.name, table.label, table.toLabel, result.digest]);
   const add = (kind: string, rows: number, what: string, samples: Sample[], column?: string) => {
     if (rows > 0) findings.difference({ group: group.name, object: table.label, ...(column ? { column } : {}), kind, what, rows }, samples);
   };

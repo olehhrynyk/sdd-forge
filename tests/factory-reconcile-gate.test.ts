@@ -419,10 +419,11 @@ describe("a run of the Factory", () => {
       expect(() => new LocalGitVcsAdapter({ base_branch: "trunk" }).mergePr({ rootDir: dir, pr: result.pullRequest!, actor: "Ann" })).toThrow("The data reconciliation is open");
       expect(isMerged(dir)).toBe(false);
 
-      // Approved, and then the data changes
+      // Approved, and then the data changes on the branch
       approveGate(dir, "gate_6_promote", "Ann", "ok", id);
       expect(whyNotMerge(dir, result.pullRequest!)).toBeNull();
       sql(worktreeOf(dir), "new.sqlite", "DELETE FROM orders WHERE id = 3");
+      commitAll(worktreeOf(dir), "more data drift");
       expect(whyNotMerge(dir, result.pullRequest!)).toContain("another one now than when it was approved");
       const again = (await run(dir, id, breakData, options)).result;
       expect(again.status).toBe("PAUSED_AT_GATE");

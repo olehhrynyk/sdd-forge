@@ -193,7 +193,7 @@
     "openspec/project.md"
   ],
   "hashes": {
-    ".agent/hooks/sdd-pre-tool-use.sh": "c8db0e3a8f771ff7",
+    ".agent/hooks/sdd-pre-tool-use.sh": "806feebd7a50f6ad",
     ".agent/hooks/sdd-session-start.sh": "78db7cf2a72494ea",
     ".agent/plugins/sdd/mcp_config.json": "1ce21b16f32408b5",
     ".agent/plugins/sdd/plugin.json": "cf7f27b48cf5483d",
@@ -309,7 +309,7 @@
     ".claude/commands/sdd-verify.md": "6ce5dc310cc01b1d",
     ".claude/hooks/sdd-cache-post.sh": "2534e12f5e192313",
     ".claude/hooks/sdd-cache-pre.sh": "aa0e03b1e4aca821",
-    ".claude/hooks/sdd-pre-tool-use.sh": "d70b0eeee63a2658",
+    ".claude/hooks/sdd-pre-tool-use.sh": "caca3d19de0d7770",
     ".claude/hooks/sdd-session-start.sh": "b225d83ac447dc2a",
     ".claude/skills/code-review/agents/openai.yaml": "8229ca854e11dc8e",
     ".claude/skills/code-review/SKILL.md": "115ee08bff86e79a",
@@ -357,7 +357,7 @@
     ".claude/skills/tdd/tests.md": "859f9e592c188fda",
     ".claude/worker.md": "81cf76258910ddf6",
     ".codex-plugin/plugin.json": "fa648e5124c8bcd5",
-    ".codex/hooks/sdd-pre-tool-use.sh": "2ec217dea7f98a27",
+    ".codex/hooks/sdd-pre-tool-use.sh": "2b35a8cc9823a651",
     ".sdd/inputs-manifest.md": "261c64161ee390ca",
     "AGENTS.md": "39702ea43db78bd4",
     "CLAUDE.md": "6addb5bb2eee37bd",

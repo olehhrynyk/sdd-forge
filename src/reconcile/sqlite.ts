@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import type { Value } from "./changes.ts";
 import { dateLength, NO_VALUE, sideOf, type Check, type SideOfTable } from "./checks.ts";
+import { checkPlainFile } from "./files.ts";
 import type { KeyType, Mapping } from "./mapping.ts";
 import { quoteName } from "./names.ts";
 import type { Row } from "./rows.ts";
@@ -31,8 +32,10 @@ export class SqliteFile {
   private readonly db: Database;
   readonly realPath: string;
 
-  constructor(file: string, private readonly which: "source" | "target", private readonly mapping: Mapping) {
-    if (!fs.existsSync(file)) throw new Error(`The ${which} '${file}' does not exist.`);
+  constructor(file: string, private readonly which: "source" | "target", private readonly mapping: Mapping, workspace?: string) {
+    const stats = checkPlainFile(file, workspace);
+    if (!stats) throw new Error(`The ${which} '${file}' does not exist.`);
+    for (const suffix of ["-wal", "-journal", "-shm"]) checkPlainFile(`${file}${suffix}`, workspace);
     this.realPath = fs.realpathSync(file);
     // Without `safeIntegers`, large ids would be rounded and look the same.
     this.db = new Database(file, { readonly: true, safeIntegers: true });

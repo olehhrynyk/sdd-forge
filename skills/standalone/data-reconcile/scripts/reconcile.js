@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 70d7112559b5885861c1584c62dad1c803a24ac1fa9e2b8099f385e4b1435342
-// body-sha256: 1b049975c21c9e2886637ee9af4d69403fff847e8e6bf292326ae9e8d12b4a9c
+// source-sha256: 812d8856191ed568f0b988159e9a49d8f3a3b2ac9e279047f97226a0d8d9aa49
+// body-sha256: c2ec0e8e8dbaa9512612d9fcf09c9ba08c665d3568b350f9633ed0a6f0aacc6f
 // bun-version: 1.3.14
 // @bun
 
@@ -2552,9 +2552,11 @@ function parseInventory(content, what, expectedSchemas) {
   const dependencies = list.filter((r) => r.ITEM === "dependency").map((r) => ({ from: [r.REF_OWNER, r.REF_NAME].filter((p) => p !== ""), fromKind: r.REF_KIND, ...r.REF_PART ? { link: r.REF_PART } : {}, to: [r.OWNER, r.OBJECT_NAME], toKind: r.KIND })).filter((d) => d.from.length > 0);
   return { engine: "oracle", schemas, objects: [...objects.values()], dependencies };
 }
-function readSqliteInventory(file) {
-  if (!checkPlainFile(file))
+function readSqliteInventory(file, workspace) {
+  if (!checkPlainFile(file, workspace))
     throw new InputError(`The source '${file}' does not exist.`);
+  for (const suffix of ["-wal", "-journal", "-shm"])
+    checkPlainFile(`${file}${suffix}`, workspace);
   const db = new Database(file, { readonly: true });
   try {
     const rows = (sql, name) => db.query(sql).all(name);
@@ -3746,6 +3748,9 @@ function readResult(content, mapping, group, what, expected) {
   throw new ResultError(`${what} is not complete: the last line is missing. Many clients show only the first lines, so export all of them.`);
 }
 
+// src/reconcile/run.ts
+import crypto5 from "crypto";
+
 // src/reconcile/rows.ts
 import crypto3 from "crypto";
 var MAX_SAMPLES = 100;
@@ -3774,6 +3779,16 @@ function compareRows(source, target, spec) {
       return pair ? pair.to : value;
     });
   };
+  const digestItems = [];
+  const hashItem = (value) => {
+    digestItems.push(crypto3.createHash("sha256").update(JSON.stringify(value)).digest("hex"));
+  };
+  const finalizeDigest = () => {
+    digestItems.sort();
+    result.digest = crypto3.createHash("sha256").update(digestItems.join(`
+`)).digest("hex");
+    return result;
+  };
   const result = {
     source: 0,
     target: 0,
@@ -3782,7 +3797,8 @@ function compareRows(source, target, spec) {
     twiceInSource: { rows: 0, samples: [] },
     twiceInTarget: { rows: 0, samples: [] },
     changed: [],
-    expected: occurred
+    expected: occurred,
+    digest: ""
   };
   const note = (into, rows, sample) => {
     into.rows += rows;
@@ -3801,13 +3817,17 @@ function compareRows(source, target, spec) {
       const hash = hashOf(row);
       balance.set(hash, (balance.get(hash) ?? 0) - 1);
     }
-    for (const n of balance.values()) {
-      if (n > 0)
+    for (const [hash, n] of balance.entries()) {
+      if (n > 0) {
         result.missing.rows += n;
-      if (n < 0)
+        hashItem(["keyless-missing", hash, n]);
+      }
+      if (n < 0) {
         result.extra.rows -= n;
+        hashItem(["keyless-extra", hash, -n]);
+      }
     }
-    return result;
+    return finalizeDigest();
   }
   const read = (rows, which) => {
     const hashes = new Map;
@@ -3821,8 +3841,10 @@ function compareRows(source, target, spec) {
       else
         hashes.set(key, hashOf(row));
     }
-    for (const key of twice)
+    for (const key of twice) {
+      hashItem([`twice-${which}`, key]);
       note(which === "source" ? result.twiceInSource : result.twiceInTarget, 1, () => ({ key: JSON.parse(key) }));
+    }
     return { hashes, twice };
   };
   const before = read(source(), "source");
@@ -3830,16 +3852,20 @@ function compareRows(source, target, spec) {
   const changed = new Map;
   for (const [key, hash] of before.hashes) {
     const other = after.hashes.get(key);
-    if (other === undefined)
+    if (other === undefined) {
+      hashItem(["missing", key]);
       note(result.missing, 1, () => ({ key: JSON.parse(key) }));
-    else if (other !== hash && !before.twice.has(key) && !after.twice.has(key))
+    } else if (other !== hash && !before.twice.has(key) && !after.twice.has(key))
       changed.set(key, undefined);
   }
-  for (const key of after.hashes.keys())
-    if (!before.hashes.has(key))
+  for (const key of after.hashes.keys()) {
+    if (!before.hashes.has(key)) {
+      hashItem(["extra", key]);
       note(result.extra, 1, () => ({ key: JSON.parse(key) }));
+    }
+  }
   if (changed.size === 0)
-    return result;
+    return finalizeDigest();
   for (const raw of source()) {
     const row = translate(raw);
     const key = keyOf2(row, spec.key);
@@ -3862,6 +3888,7 @@ function compareRows(source, target, spec) {
         count2(approval.expected.id);
         continue;
       }
+      hashItem(["cell", spec.columns[i], key, canonical(old[i]), canonical(value)]);
       if (!cells.has(i))
         cells.set(i, new Map);
       const group = cells.get(i).get(kinds.join(" ")) ?? { kinds, rows: 0, samples: [] };
@@ -3883,7 +3910,7 @@ function compareRows(source, target, spec) {
     }
     result.changed.push(...[...byKind.values()].sort((a, b) => b.rows - a.rows));
   }
-  return result;
+  return finalizeDigest();
 }
 
 // src/reconcile/sqlite.ts
@@ -3905,11 +3932,14 @@ class SqliteFile {
   mapping;
   db;
   realPath;
-  constructor(file, which, mapping) {
+  constructor(file, which, mapping, workspace) {
     this.which = which;
     this.mapping = mapping;
-    if (!fs3.existsSync(file))
+    const stats = checkPlainFile(file, workspace);
+    if (!stats)
       throw new Error(`The ${which} '${file}' does not exist.`);
+    for (const suffix of ["-wal", "-journal", "-shm"])
+      checkPlainFile(`${file}${suffix}`, workspace);
     this.realPath = fs3.realpathSync(file);
     this.db = new Database2(file, { readonly: true, safeIntegers: true });
     this.db.exec("PRAGMA query_only = ON");
@@ -4009,14 +4039,19 @@ class Findings {
   notes = [];
   facts = new Map;
   groups = [];
+  rawDigests = [];
   constructor(mapping) {
     this.mapping = mapping;
+  }
+  noteDigest(tag, value) {
+    this.rawDigests.push(crypto5.createHash("sha256").update(JSON.stringify([tag, value])).digest("hex"));
   }
   difference(d, samples = []) {
     const id = `D${this.differences.length + 1}`;
     this.differences.push({ id, ...d });
     if (samples.length > 0)
       this.samples[id] = samples;
+    this.noteDigest("diff", [d.group, d.object, d.column ?? "", d.kind, d.rows ?? "", d.what, samples]);
   }
   factsOf(table) {
     const facts = this.facts.get(table) ?? { ms: 0 };
@@ -4078,7 +4113,9 @@ class Findings {
         groups: Object.fromEntries(mapping.groups.map((g) => [g.name, this.differences.filter((d) => d.group === g.name).map((d) => d.id)])),
         differences: this.samples
       },
-      facts: this.facts
+      facts: this.facts,
+      discrepancyDigest: crypto5.createHash("sha256").update([...this.rawDigests].sort().join(`
+`)).digest("hex")
     };
   }
 }
@@ -4137,6 +4174,7 @@ function judgeChecks(group, checks, source, target, mapping, findings, lines, fa
         ...onlyKeys.length > 0 ? [{ kind: "keys", what: `the same number of rows, but other keys ${places2(onlyKeys)}`.trim(), some: onlyKeys }] : []
       ];
       add2({ check: title, state: "different", detail: sentence(texts.map((t) => t.what).join(", and ")) });
+      findings.noteDigest("check-counts", [group.name, check.table.label, differences]);
       if (!lines.get(check.table).some((l) => l.check === ROWS && l.state !== "not-compared"))
         for (const { kind, what: what2, some } of texts)
           findings.difference({ group: group.name, object: check.table.label, kind, what: what2 }, samplesOf(some));
@@ -4144,6 +4182,7 @@ function judgeChecks(group, checks, source, target, mapping, findings, lines, fa
     }
     const places = [...new Set(differences.map((d) => d.part))];
     const what = check.kind === "figure" ? `the figure differs in ${places.length} of ${parts} parts` : `other totals ${namePlaces(places, parts, check.total.size)}`;
+    findings.noteDigest(`check-${check.kind}`, [group.name, check.kind === "figure" ? check.figure.name : check.table.label, differences]);
     findings.difference({ group: group.name, object: check.kind === "figure" ? check.figure.name : check.table.label, ...check.kind === "totals" ? { column: check.total.by } : {}, kind: check.kind === "figure" ? "figure" : "group-total", what }, samplesOf(differences));
     add2({ check: title, state: "different", detail: sentence(what) });
   }
@@ -4178,10 +4217,10 @@ function compareSqlite(mapping, options) {
   const findings = new Findings(mapping);
   const engine = mapping.source.engine;
   const same2 = (a, b) => nameKey([a], engine) === nameKey([b], engine);
-  const source = new SqliteFile(mapping.source.path, "source", mapping);
+  const source = new SqliteFile(mapping.source.path, "source", mapping, options.workspace);
   let target;
   try {
-    target = new SqliteFile(mapping.target.path, "target", mapping);
+    target = new SqliteFile(mapping.target.path, "target", mapping, options.workspace);
   } catch (err) {
     source.close();
     throw err;
@@ -4348,6 +4387,7 @@ function compareSqlite(mapping, options) {
   }
 }
 function reportRows(group, table, result, findings) {
+  findings.noteDigest("rows", [group.name, table.label, table.toLabel, result.digest]);
   const add2 = (kind, rows, what, samples, column) => {
     if (rows > 0)
       findings.difference({ group: group.name, object: table.label, ...column ? { column } : {}, kind, what, rows }, samples);
@@ -4933,6 +4973,26 @@ var COMMANDS = {
   details: ["group", "allow-values"]
 };
 var find = (list, text2) => list.find((x) => x === text2);
+function gitignoreExcludesPrivate(content) {
+  let ignoresDetails = false;
+  let ignoresCsv = false;
+  for (const raw of content.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#"))
+      continue;
+    const negated = line.startsWith("!");
+    const pat = (negated ? line.slice(1) : line).replace(/^\//, "").toLowerCase();
+    if (pat === "*" || pat === "**" || pat === "**/*") {
+      ignoresDetails = !negated;
+      ignoresCsv = !negated;
+    } else if (pat === "details.json" || pat === "*details.json*" || pat === "*.json" || pat === "**/details.json") {
+      ignoresDetails = !negated;
+    } else if (pat === "*.csv" || pat === "*.csv*" || pat === "**/*.csv") {
+      ignoresCsv = !negated;
+    }
+  }
+  return ignoresDetails && ignoresCsv;
+}
 function readOptions(command, args) {
   const options = { values: {}, lists: {}, switches: new Set };
   const allowed = new Set([...EVERYWHERE, ...COMMANDS[command]]);
@@ -5017,9 +5077,14 @@ class Session {
   }
   prepareFolder(names = []) {
     ensureSafeOutputDir(this.out, [".gitignore", ...names], { workspace: this.cwd });
-    if (!checkPlainFile(path4.join(this.out, ".gitignore"), this.cwd))
+    const ignoreFile = path4.join(this.out, ".gitignore");
+    const existing = readPlainFile(ignoreFile, this.cwd);
+    if (existing === undefined) {
       writeSafeOutputFile(this.out, ".gitignore", `*
 `, { workspace: this.cwd });
+    } else if (names.some((name) => name === DETAILS_FILE || name.endsWith(".sql")) && !gitignoreExcludesPrivate(existing)) {
+      throw new InputError(`'${ignoreFile}' does not ignore ${DETAILS_FILE} and *.csv. Remove it, add those rules, or choose an empty --out folder.`);
+    }
   }
   write(name, content) {
     this.prepareFolder([name]);
@@ -5048,7 +5113,7 @@ class Session {
   inventory() {
     const file = this.value("inventory");
     if (this.isSqlite)
-      return file ? this.wrong("--inventory is for Oracle. A SQLite file is read directly.") : readSqliteInventory(this.mapping.source.path);
+      return file ? this.wrong("--inventory is for Oracle. A SQLite file is read directly.") : readSqliteInventory(this.mapping.source.path, this.cwd);
     if (!file)
       return;
     const { content, what } = this.input(file);
@@ -5129,7 +5194,7 @@ function compare(s) {
   const isRecorded = s.value("run") !== undefined || s.value("ledger") !== undefined || s.hasRecord;
   const entries = isRecorded ? readLedger(s.ledgerFile, s.cwd) : [];
   const run = { run: s.newRun(), cutOff: isRecorded ? s.cutOff() : s.value("cut-off") };
-  const options = { mappingFile: path4.relative(s.cwd, s.file), cutOff: run.cutOff, ...isRecorded ? { baselines: readBaselines(mapping, entries) } : {} };
+  const options = { mappingFile: path4.relative(s.cwd, s.file), cutOff: run.cutOff, workspace: s.cwd, ...isRecorded ? { baselines: readBaselines(mapping, entries) } : {} };
   let outcome;
   let started = s.now.toISOString();
   if (command === "compare")
