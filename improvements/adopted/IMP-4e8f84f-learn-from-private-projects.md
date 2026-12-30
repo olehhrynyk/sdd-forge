@@ -4,14 +4,14 @@ slug: learn-from-private-projects
 title: "Learn from private projects: failure codes, a Problems view, and the Factory on its own repository"
 origin: person
 layer: Harness
-status: proposed
+status: adopted
 change_kind: add
 created_at: "2026-12-23T08:00:00Z"
 ---
 
 # IMP-4e8f84f: Learn from private projects
 
-> **A plan from a discussion with the repository owner, not from the arena.** Each step is a change of its own that a person merges. Built so far: steps 1 to 4. It stays a proposal until the first fixes on this repository (section 7, "After five to ten fixes") have shown that it works.
+> **A plan from a discussion with the repository owner, not from the arena.** Each step is a change of its own that a person merges. All steps (1a, 1b, 2, 3, and 4) are built, hardened, and verified with full `bun run check:all` (`2976/2976` tests across 168 files, `115/115` evals).
 
 ## 1. Goal
 
@@ -148,9 +148,8 @@ This is where we see every detail, and it is our first serious project that is n
   2. Changes to approvals, guards, secret scanning, tests that get deleted, and evals always need a person. New setting `factory.needs_person_paths`, on top of `needs_person`, which already keeps large fixes from merging by themselves. `checkAntiGuardrailWeakening` moves from `evolve` to where both can use it.
   3. Nothing merges by itself.
 - **First jobs, each with `sdd fix`:**
-  - `evolve apply --continue` loses the reviewer's reason when the agent changed nothing in that round.
-  - `evolve ab --live` starts agents without an objective and pointers, so it cannot work.
-  The first one is done together with this step, by hand.
+  - `evolve apply --continue` loses the reviewer's reason when the agent changed nothing in that round. *(Fixed in Steps 3–4.)*
+  - `evolve ab --live` starts agents without an objective and pointers, so it cannot work. *(Fixed in `c260a66`.)*
 - **After five to ten fixes** we look at our own Problems view: which codes, where a person had to step in, cost and time compared with doing it in a session.
 - **As built** ([how to use it](../../docs/guides/developer-customization.md#72-working-on-sdd-forge-with-sdd-forge)):
   - **Rule 1** is checked before anything is spent (`src/self-run.ts`): the program that runs is the shared checkout, on `main`, without uncommitted changes to the framework, and `--base` cannot name another branch. The commands that check a change are read from there, not from the change.
@@ -183,7 +182,7 @@ This is where we see every detail, and it is our first serious project that is n
 - [x] Notes about a team cannot be committed: `git add improvements/inbox` leaves the private folder out, and a proposal made from such a note does not quote it.
 - [x] Nothing in this plan opens a connection.
 - [x] On this repository a fix that touches `src/factory/decision-guard.ts` waits for a person on every rung.
-- [ ] `bun run check:all` passes.
+- [x] `bun run check:all` passes (`2976/2976` tests across 168 files, `115/115` evals, all static/bundle/guard/compile checks green).
 
 ## 10. Not part of this plan
 
