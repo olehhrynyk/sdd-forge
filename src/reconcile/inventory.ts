@@ -7,7 +7,7 @@ import { readColumns } from "./csv.ts";
 import { checkPlainFile, InputError } from "./files.ts";
 import type { Lineage } from "./lineage.ts";
 import type { ManualKind, Mapping } from "./mapping.ts";
-import { nameKey, printable, showName, type Engine } from "./names.ts";
+import { nameKey, printable, SERVER_ENGINES, showName, type Engine, type ServerEngine } from "./names.ts";
 import { worst, type State } from "./report.ts";
 import { quoteText } from "./sql.ts";
 import type { RunStatus } from "./status.ts";
@@ -31,6 +31,8 @@ export interface InventoryObject {
 
 export interface Inventory {
   engine: Engine;
+  /** Where the list was made, for databases that have schemas of the same name in several of them. */
+  database?: string;
   schemas: string[];
   objects: InventoryObject[];
   /** `to` reads or uses `from`. */
@@ -38,7 +40,7 @@ export interface Inventory {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Oracle: a query for its dictionary, and the reader of the result
+// Databases on a server: a query for the dictionary, and the reader of the result
 
 const FIELDS = ["ITEM", "OWNER", "OBJECT_NAME", "KIND", "PART", "POS", "DETAIL", "REF_OWNER", "REF_NAME", "REF_PART", "REF_KIND"] as const;
 type Field = (typeof FIELDS)[number];
@@ -55,8 +57,184 @@ const NOT_LISTED = ["INDEX", "INDEX PARTITION", "INDEX SUBPARTITION", "TABLE PAR
 /** Objects of Oracle itself. */
 const SYSTEM_OWNERS = ["SYS", "SYSTEM", "PUBLIC"];
 
-export function writeInventorySql(schemas: string[]): string {
+/** One row of the list, from a query of the dictionary. What is not given stays empty. */
+type Item = { item: string; values: Partial<Record<Field, string>>; from: string; distinct?: true };
+interface Dictionary {
+  items: Item[];
+  /** The place in a key or a table, as a number to sort by. */
+  position: string;
+  /** What the dictionary of this database does not say. A person has to add it. */
+  notes: string[];
+}
+
+const DYNAMIC_POSTGRES = "(^|[^a-z0-9_$])execute([^a-z0-9_$]|$)";
+const DYNAMIC_MYSQL = "(^|[^a-z0-9_$])prepare([^a-z0-9_$]|$)";
+
+function postgresDictionary(owners: string): Dictionary {
+  const text = (e: string) => `CAST(${e} AS text)`;
+  const kindOf = (c: string) => `CASE ${c}.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END`;
+  const inSchemas = (n: string) => `${n}.nspname IN (${owners})`;
+  // The parts of a partitioned table belong to it, as in Oracle.
+  const tables = "pg_catalog.pg_class C JOIN pg_catalog.pg_namespace N ON N.oid = C.relnamespace";
+  const withRows = "C.relkind IN ('r', 'p', 'f', 'v', 'm') AND NOT C.relispartition";
+  const notOfExtension = (oid: string, catalog: string) => `NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend E WHERE E.classid = 'pg_catalog.${catalog}'::regclass AND E.objid = ${oid} AND E.deptype = 'e')`;
+  return {
+    position: "CAST(COALESCE(NULLIF(POS, ''), '0') AS integer)",
+    notes: ["PostgreSQL does not know which tables a function reads, or which jobs run outside of it. Add that with 'reconcile lineage --manual'.", "Objects of extensions are not listed."],
+    items: [
+      { item: "object", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("C.relname"), KIND: kindOf("C") }, from: `${tables} WHERE ${inSchemas("N")} AND C.relkind IN ('r', 'p', 'f', 'v', 'm', 'S') AND NOT C.relispartition AND ${notOfExtension("C.oid", "pg_class")}` },
+      { item: "object", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("P.proname"), KIND: "CASE P.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END" }, from: `pg_catalog.pg_proc P JOIN pg_catalog.pg_namespace N ON N.oid = P.pronamespace WHERE ${inSchemas("N")} AND ${notOfExtension("P.oid", "pg_proc")}`, distinct: true },
+      { item: "object", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("T.tgname"), KIND: "'TRIGGER'" }, from: `pg_catalog.pg_trigger T JOIN pg_catalog.pg_class C ON C.oid = T.tgrelid JOIN pg_catalog.pg_namespace N ON N.oid = C.relnamespace WHERE ${inSchemas("N")} AND NOT T.tgisinternal`, distinct: true },
+      { item: "column", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("C.relname"), KIND: "pg_catalog.format_type(A.atttypid, A.atttypmod)", PART: text("A.attname"), POS: text("A.attnum"), DETAIL: "CASE WHEN A.attnotnull THEN 'N' ELSE 'Y' END" }, from: `${tables} JOIN pg_catalog.pg_attribute A ON A.attrelid = C.oid WHERE ${inSchemas("N")} AND ${withRows} AND A.attnum > 0 AND NOT A.attisdropped` },
+      {
+        item: "key",
+        values: { OWNER: text("N.nspname"), OBJECT_NAME: text("C.relname"), KIND: "CASE K.contype WHEN 'p' THEN 'P' WHEN 'u' THEN 'U' ELSE 'R' END", PART: text("A.attname"), POS: text("X.pos"), DETAIL: text("K.conname"), REF_OWNER: `COALESCE(${text("RN.nspname")}, '')`, REF_NAME: `COALESCE(${text("RC.relname")}, '')`, REF_PART: `COALESCE(${text("RA.attname")}, '')` },
+        from: `${tables} JOIN pg_catalog.pg_constraint K ON K.conrelid = C.oid AND K.contype IN ('p', 'u', 'f')
+ CROSS JOIN LATERAL unnest(K.conkey) WITH ORDINALITY AS X(attnum, pos)
+ JOIN pg_catalog.pg_attribute A ON A.attrelid = C.oid AND A.attnum = X.attnum
+ LEFT JOIN pg_catalog.pg_class RC ON RC.oid = K.confrelid
+ LEFT JOIN pg_catalog.pg_namespace RN ON RN.oid = RC.relnamespace
+ LEFT JOIN pg_catalog.pg_attribute RA ON RA.attrelid = K.confrelid AND RA.attnum = K.confkey[X.pos]
+ WHERE ${inSchemas("N")} AND NOT C.relispartition`,
+      },
+      {
+        item: "dependency",
+        values: { OWNER: text("N.nspname"), OBJECT_NAME: text("C.relname"), KIND: kindOf("C"), REF_OWNER: text("RN.nspname"), REF_NAME: text("RC.relname"), REF_KIND: kindOf("RC") },
+        from: `${tables} JOIN pg_catalog.pg_rewrite R ON R.ev_class = C.oid
+ JOIN pg_catalog.pg_depend D ON D.classid = 'pg_catalog.pg_rewrite'::regclass AND D.objid = R.oid AND D.refclassid = 'pg_catalog.pg_class'::regclass AND D.refobjid <> C.oid
+ JOIN pg_catalog.pg_class RC ON RC.oid = D.refobjid
+ JOIN pg_catalog.pg_namespace RN ON RN.oid = RC.relnamespace
+ WHERE (${inSchemas("N")} OR ${inSchemas("RN")}) AND RN.nspname NOT IN ('pg_catalog', 'information_schema')`,
+        distinct: true,
+      },
+      {
+        item: "dependency",
+        values: { OWNER: text("N.nspname"), OBJECT_NAME: text("C.relname"), KIND: kindOf("C"), REF_OWNER: text("RN.nspname"), REF_NAME: text("RP.proname"), REF_KIND: "'FUNCTION'" },
+        from: `${tables} JOIN pg_catalog.pg_rewrite R ON R.ev_class = C.oid
+ JOIN pg_catalog.pg_depend D ON D.classid = 'pg_catalog.pg_rewrite'::regclass AND D.objid = R.oid AND D.refclassid = 'pg_catalog.pg_proc'::regclass
+ JOIN pg_catalog.pg_proc RP ON RP.oid = D.refobjid
+ JOIN pg_catalog.pg_namespace RN ON RN.oid = RP.pronamespace
+ WHERE (${inSchemas("N")} OR ${inSchemas("RN")}) AND RN.nspname NOT IN ('pg_catalog', 'information_schema')`,
+        distinct: true,
+      },
+      { item: "dependency", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("T.tgname"), KIND: "'TRIGGER'", REF_OWNER: text("N.nspname"), REF_NAME: text("C.relname"), REF_KIND: kindOf("C") }, from: `${tables} JOIN pg_catalog.pg_trigger T ON T.tgrelid = C.oid WHERE ${inSchemas("N")} AND NOT T.tgisinternal`, distinct: true },
+      // Only that such code is there. The code itself stays where it is.
+      { item: "dynamic", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("P.proname"), KIND: "CASE P.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END" }, from: `pg_catalog.pg_proc P JOIN pg_catalog.pg_namespace N ON N.oid = P.pronamespace WHERE ${inSchemas("N")} AND P.prosrc ~* ${quoteText(DYNAMIC_POSTGRES)} AND ${notOfExtension("P.oid", "pg_proc")}`, distinct: true },
+      { item: "link", values: { OWNER: "'PUBLIC'", OBJECT_NAME: text("S.srvname"), KIND: "'DATABASE LINK'" }, from: "pg_catalog.pg_foreign_server S" },
+      { item: "right", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("C.relname"), KIND: "'GRANT'" }, from: `${tables} WHERE ${inSchemas("N")} AND ${withRows} AND C.relacl IS NOT NULL` },
+      { item: "right", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("C.relname"), KIND: "'POLICY'" }, from: `${tables} JOIN pg_catalog.pg_policy Y ON Y.polrelid = C.oid WHERE ${inSchemas("N")}`, distinct: true },
+    ],
+  };
+}
+
+function mysqlDictionary(owners: string): Dictionary {
+  // The views of the dictionary have several collations, which MySQL refuses to put together.
+  const text = (e: string) => `CONVERT(${e} USING utf8mb4) COLLATE utf8mb4_0900_bin`;
+  const from = (table: string, alias: string, schema = "TABLE_SCHEMA") => `information_schema.${table} ${alias} WHERE ${alias}.${schema} IN (${owners})`;
+  const kind = (type: string) => text(`CASE ${type} WHEN 'BASE TABLE' THEN 'TABLE' ELSE 'VIEW' END`);
+  return {
+    position: "CAST(COALESCE(NULLIF(POS, ''), '0') AS UNSIGNED)",
+    notes: ["It needs MySQL 8.0.17 or newer.", "MySQL does not know which tables a procedure or a function reads. Add that with 'reconcile lineage --manual'."],
+    items: [
+      { item: "object", values: { OWNER: text("T.TABLE_SCHEMA"), OBJECT_NAME: text("T.TABLE_NAME"), KIND: kind("T.TABLE_TYPE") }, from: from("TABLES", "T") },
+      { item: "object", values: { OWNER: text("R.ROUTINE_SCHEMA"), OBJECT_NAME: text("R.ROUTINE_NAME"), KIND: text("R.ROUTINE_TYPE") }, from: from("ROUTINES", "R", "ROUTINE_SCHEMA") },
+      { item: "object", values: { OWNER: text("G.TRIGGER_SCHEMA"), OBJECT_NAME: text("G.TRIGGER_NAME"), KIND: "'TRIGGER'" }, from: from("TRIGGERS", "G", "TRIGGER_SCHEMA") },
+      { item: "job", values: { OWNER: text("E.EVENT_SCHEMA"), OBJECT_NAME: text("E.EVENT_NAME"), KIND: "'JOB'" }, from: from("EVENTS", "E", "EVENT_SCHEMA") },
+      { item: "column", values: { OWNER: text("C.TABLE_SCHEMA"), OBJECT_NAME: text("C.TABLE_NAME"), KIND: text("C.COLUMN_TYPE"), PART: text("C.COLUMN_NAME"), POS: text("C.ORDINAL_POSITION"), DETAIL: text("CASE C.IS_NULLABLE WHEN 'NO' THEN 'N' ELSE 'Y' END") }, from: from("COLUMNS", "C") },
+      {
+        item: "key",
+        // Every table can have a constraint called PRIMARY, so the name of the table belongs to it.
+        values: { OWNER: text("K.TABLE_SCHEMA"), OBJECT_NAME: text("K.TABLE_NAME"), KIND: text("CASE S.CONSTRAINT_TYPE WHEN 'PRIMARY KEY' THEN 'P' WHEN 'UNIQUE' THEN 'U' ELSE 'R' END"), PART: text("K.COLUMN_NAME"), POS: text("K.ORDINAL_POSITION"), DETAIL: text("K.CONSTRAINT_NAME"), REF_OWNER: text("COALESCE(K.REFERENCED_TABLE_SCHEMA, '')"), REF_NAME: text("COALESCE(K.REFERENCED_TABLE_NAME, '')"), REF_PART: text("COALESCE(K.REFERENCED_COLUMN_NAME, '')") },
+        from: `information_schema.KEY_COLUMN_USAGE K
+ JOIN information_schema.TABLE_CONSTRAINTS S ON S.CONSTRAINT_SCHEMA = K.CONSTRAINT_SCHEMA AND S.CONSTRAINT_NAME = K.CONSTRAINT_NAME AND S.TABLE_SCHEMA = K.TABLE_SCHEMA AND S.TABLE_NAME = K.TABLE_NAME
+ WHERE K.TABLE_SCHEMA IN (${owners}) AND S.CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')`,
+      },
+      {
+        item: "dependency",
+        values: { OWNER: text("U.VIEW_SCHEMA"), OBJECT_NAME: text("U.VIEW_NAME"), KIND: "'VIEW'", REF_OWNER: text("U.TABLE_SCHEMA"), REF_NAME: text("U.TABLE_NAME"), REF_KIND: text("CASE T.TABLE_TYPE WHEN 'BASE TABLE' THEN 'TABLE' WHEN 'VIEW' THEN 'VIEW' ELSE '' END") },
+        from: `information_schema.VIEW_TABLE_USAGE U
+ LEFT JOIN information_schema.TABLES T ON T.TABLE_SCHEMA = U.TABLE_SCHEMA AND T.TABLE_NAME = U.TABLE_NAME
+ WHERE U.VIEW_SCHEMA IN (${owners}) OR U.TABLE_SCHEMA IN (${owners})`,
+      },
+      { item: "dependency", values: { OWNER: text("F.TABLE_SCHEMA"), OBJECT_NAME: text("F.TABLE_NAME"), KIND: "'VIEW'", REF_OWNER: text("F.SPECIFIC_SCHEMA"), REF_NAME: text("F.SPECIFIC_NAME"), REF_KIND: "'FUNCTION'" }, from: from("VIEW_ROUTINE_USAGE", "F") },
+      { item: "dependency", values: { OWNER: text("G.TRIGGER_SCHEMA"), OBJECT_NAME: text("G.TRIGGER_NAME"), KIND: "'TRIGGER'", REF_OWNER: text("G.EVENT_OBJECT_SCHEMA"), REF_NAME: text("G.EVENT_OBJECT_TABLE"), REF_KIND: "'TABLE'" }, from: from("TRIGGERS", "G", "TRIGGER_SCHEMA") },
+      // Only that such code is there. The code itself stays where it is.
+      { item: "dynamic", values: { OWNER: text("R.ROUTINE_SCHEMA"), OBJECT_NAME: text("R.ROUTINE_NAME"), KIND: text("R.ROUTINE_TYPE") }, from: `${from("ROUTINES", "R", "ROUTINE_SCHEMA")} AND REGEXP_LIKE(R.ROUTINE_DEFINITION, ${quoteText(DYNAMIC_MYSQL)}, 'i')` },
+      { item: "right", values: { OWNER: text("P.TABLE_SCHEMA"), OBJECT_NAME: text("P.TABLE_NAME"), KIND: "'GRANT'" }, from: from("TABLE_PRIVILEGES", "P"), distinct: true },
+    ],
+  };
+}
+
+function duckdbDictionary(owners: string): Dictionary {
+  const inSchemas = "database_name = CURRENT_DATABASE() AND schema_name IN";
+  const key = (type: string, kind: string, extra: Partial<Record<Field, string>> = {}): Item => ({
+    item: "key",
+    values: { OWNER: "K.schema_name", OBJECT_NAME: "K.table_name", KIND: `'${kind}'`, PART: "K.constraint_column_names[K.pos]", POS: "CAST(K.pos AS VARCHAR)", DETAIL: "CAST(K.constraint_index AS VARCHAR)", ...extra },
+    from: `(SELECT *, UNNEST(GENERATE_SERIES(1, LEN(constraint_column_names))) AS pos FROM duckdb_constraints() WHERE ${inSchemas} (${owners}) AND constraint_type = '${type}') K`,
+  });
+  return {
+    position: "CAST(COALESCE(NULLIF(POS, ''), '0') AS INTEGER)",
+    notes: ["It needs DuckDB 1.2 or newer.", "DuckDB does not know which tables a view or a macro reads. Add that with 'reconcile lineage --manual'."],
+    items: [
+      { item: "object", values: { OWNER: "schema_name", OBJECT_NAME: "table_name", KIND: "'TABLE'" }, from: `duckdb_tables() WHERE ${inSchemas} (${owners}) AND NOT internal` },
+      { item: "object", values: { OWNER: "schema_name", OBJECT_NAME: "view_name", KIND: "'VIEW'" }, from: `duckdb_views() WHERE ${inSchemas} (${owners}) AND NOT internal` },
+      { item: "object", values: { OWNER: "schema_name", OBJECT_NAME: "sequence_name", KIND: "'SEQUENCE'" }, from: `duckdb_sequences() WHERE ${inSchemas} (${owners})` },
+      { item: "object", values: { OWNER: "schema_name", OBJECT_NAME: "function_name", KIND: "'FUNCTION'" }, from: `duckdb_functions() WHERE ${inSchemas} (${owners}) AND NOT internal`, distinct: true },
+      { item: "column", values: { OWNER: "schema_name", OBJECT_NAME: "table_name", KIND: "data_type", PART: "column_name", POS: "CAST(column_index AS VARCHAR)", DETAIL: "CASE WHEN is_nullable THEN 'Y' ELSE 'N' END" }, from: `duckdb_columns() WHERE ${inSchemas} (${owners}) AND NOT internal` },
+      key("PRIMARY KEY", "P"),
+      key("UNIQUE", "U"),
+      key("FOREIGN KEY", "R", { REF_OWNER: "K.schema_name", REF_NAME: "COALESCE(K.referenced_table, '')", REF_PART: "COALESCE(K.referenced_column_names[K.pos], '')" }),
+    ],
+  };
+}
+
+function snowflakeDictionary(owners: string): Dictionary {
+  const from = (view: string, alias: string, schema: string) => `INFORMATION_SCHEMA.${view} ${alias} WHERE ${alias}.${schema} IN (${owners})`;
+  return {
+    position: "TO_NUMBER(COALESCE(NULLIF(POS, ''), '0'))",
+    notes: [
+      "It reads INFORMATION_SCHEMA of the current database. Run USE DATABASE first.",
+      "Snowflake shows the columns of a key, who reads what, and tasks only elsewhere. Write the keys into the mapping, and add the rest with 'reconcile lineage'.",
+    ],
+    items: [
+      { item: "object", values: { OWNER: "T.TABLE_SCHEMA", OBJECT_NAME: "T.TABLE_NAME", KIND: "CASE T.TABLE_TYPE WHEN 'VIEW' THEN 'VIEW' WHEN 'MATERIALIZED VIEW' THEN 'MATERIALIZED VIEW' ELSE 'TABLE' END" }, from: from("TABLES", "T", "TABLE_SCHEMA") },
+      { item: "object", values: { OWNER: "P.PROCEDURE_SCHEMA", OBJECT_NAME: "P.PROCEDURE_NAME", KIND: "'PROCEDURE'" }, from: from("PROCEDURES", "P", "PROCEDURE_SCHEMA"), distinct: true },
+      { item: "object", values: { OWNER: "F.FUNCTION_SCHEMA", OBJECT_NAME: "F.FUNCTION_NAME", KIND: "'FUNCTION'" }, from: from("FUNCTIONS", "F", "FUNCTION_SCHEMA"), distinct: true },
+      { item: "object", values: { OWNER: "S.SEQUENCE_SCHEMA", OBJECT_NAME: "S.SEQUENCE_NAME", KIND: "'SEQUENCE'" }, from: from("SEQUENCES", "S", "SEQUENCE_SCHEMA") },
+      { item: "column", values: { OWNER: "C.TABLE_SCHEMA", OBJECT_NAME: "C.TABLE_NAME", KIND: "C.DATA_TYPE", PART: "C.COLUMN_NAME", POS: "TO_VARCHAR(C.ORDINAL_POSITION)", DETAIL: "CASE C.IS_NULLABLE WHEN 'NO' THEN 'N' ELSE 'Y' END" }, from: from("COLUMNS", "C", "TABLE_SCHEMA") },
+      // Only that such code is there. The code itself stays where it is.
+      { item: "dynamic", values: { OWNER: "P.PROCEDURE_SCHEMA", OBJECT_NAME: "P.PROCEDURE_NAME", KIND: "'PROCEDURE'" }, from: `${from("PROCEDURES", "P", "PROCEDURE_SCHEMA")} AND (P.PROCEDURE_LANGUAGE <> 'SQL' OR REGEXP_INSTR(P.PROCEDURE_DEFINITION, 'EXECUTE\\\\s+IMMEDIATE', 1, 1, 0, 'i') > 0)`, distinct: true },
+      { item: "right", values: { OWNER: "G.OBJECT_SCHEMA", OBJECT_NAME: "G.OBJECT_NAME", KIND: "'GRANT'" }, from: `${from("OBJECT_PRIVILEGES", "G", "OBJECT_SCHEMA")} AND G.OBJECT_TYPE IN ('TABLE', 'VIEW') AND G.PRIVILEGE_TYPE <> 'OWNERSHIP'`, distinct: true },
+    ],
+  };
+}
+
+const DATABASE_NAMES: Record<ServerEngine, string> = { oracle: "Oracle", postgres: "PostgreSQL", mysql: "MySQL", duckdb: "DuckDB", snowflake: "Snowflake" };
+
+/** Names go in as text, so that none can become SQL. In MySQL, a backslash in a text would mean something else. */
+const nameText = (name: string, engine: ServerEngine): string => (engine === "mysql" && name.includes("\\") ? `CONVERT(X'${Buffer.from(name, "utf8").toString("hex")}' USING utf8mb4)` : quoteText(name));
+
+export function writeInventorySql(schemas: string[], engine: ServerEngine = "oracle"): string {
   if (schemas.length === 0) throw new InputError("The list needs at least one schema: 'source.schemas' in the mapping, or --schemas.");
+  if (engine === "oracle") return writeOracleInventorySql(schemas);
+  const owners = [...schemas].sort().map((s) => nameText(s, engine)).join(", ");
+  const { items, position, notes } = { postgres: postgresDictionary, mysql: mysqlDictionary, duckdb: duckdbDictionary, snowflake: snowflakeDictionary }[engine](owners);
+  const select = ({ item, values, from, distinct }: Omit<Item, "from"> & { from?: string }) =>
+    `SELECT ${distinct ? "DISTINCT " : ""}${FIELDS.map((f) => `${f === "ITEM" ? quoteText(item) : (values[f] ?? "''")} AS ${f}`).join(",\n  ")}${from ? `\n FROM ${from}` : ""}`;
+  // The last line says which database and which schemas this is about.
+  const end = { item: END, values: { DETAIL: quoteText(`${engine}:${schemaToken(schemas)}`), ...(engine === "mysql" ? {} : { REF_OWNER: "CURRENT_DATABASE()" }) } };
+  return `-- All objects of ${printable(schemas.join(", "))}, for 'reconcile inventory'.
+-- It only reads the dictionary of ${DATABASE_NAMES[engine]}, never a table and never the code of a procedure.
+-- It shows what this user may see. Run it as a user who may see everything in these schemas.
+${notes.map((n) => `-- ${n}\n`).join("")}-- Save the whole result as CSV with its header. The last line has to be '${END}'.
+SELECT ${FIELDS.join(", ")} FROM (
+${[...items, end].map(select).join("\nUNION ALL\n")}
+) INVENTORY
+ORDER BY CASE WHEN ITEM = '${END}' THEN 1 ELSE 0 END, ITEM, OWNER, OBJECT_NAME, KIND, DETAIL, ${position}, PART;
+`;
+}
+
+function writeOracleInventorySql(schemas: string[]): string {
   const list = (texts: string[]) => texts.map(quoteText).join(", ");
   const owners = list([...schemas].sort());
   const select = (item: string, values: Partial<Record<Field, string>>, rest: string, distinct = false) =>
@@ -125,8 +303,17 @@ function rowsOfJson(content: string, what: string): string[][] {
   });
 }
 
-/** Reads the result of `writeInventorySql`. A list that is not complete would look as if nothing were missing. */
-export function parseInventory(content: string, what: string, expectedSchemas?: string[]): Inventory {
+/** `postgres:public` or, from Oracle, only `SALES`. A colon in the name of a schema is written as `%3A`. */
+function readToken(token: string): { engine: ServerEngine; schemas: string } {
+  const engine = SERVER_ENGINES.find((e) => token.startsWith(`${e}:`));
+  return engine ? { engine, schemas: token.slice(engine.length + 1) } : { engine: "oracle", schemas: token };
+}
+
+/**
+ * Reads the result of `writeInventorySql`. A list that is not complete would look as if nothing were missing, and one of another
+ * database would say something about the wrong objects. `any` is for when there is no mapping yet.
+ */
+export function parseInventory(content: string, what: string, expectedSchemas?: string[], expectedEngine: Engine | "any" = "oracle", expectedDatabase?: string): Inventory {
   let rows: string[][];
   const malformed = (row: number): never => {
     throw new InputError(`${what} has a line that does not come from our query: number ${row} after the header.`);
@@ -146,8 +333,11 @@ export function parseInventory(content: string, what: string, expectedSchemas?: 
   if (end === -1) throw new InputError(`${what} is not complete: the last line is missing. Many clients show only the first lines, so export all of them.`);
   // A client can print how many rows there were. Another list behind the first one is something else.
   if (read.slice(end + 1).some((r) => r.ITEM === END || ITEMS.includes(r.ITEM))) throw new InputError(`${what} has lines after its last line. Is it the result of one query?`);
-  const token = read[end]!.DETAIL;
+  const { engine, schemas: token } = readToken(read[end]!.DETAIL);
   if (token === "") malformed(end + 1);
+  if (expectedEngine !== "any" && engine !== expectedEngine) throw new InputError(`${what} is a list of ${DATABASE_NAMES[engine]}, and the source is ${expectedEngine === "sqlite" ? "SQLite" : DATABASE_NAMES[expectedEngine]}. Write the query again and run it.`);
+  const database = read[end]!.REF_OWNER;
+  if (database && expectedDatabase !== undefined && nameKey([database], engine) !== nameKey([expectedDatabase], engine)) throw new InputError(`${what} is a list of the database ${database}, not of ${expectedDatabase}. Run the query there.`);
   let schemas: string[] = [];
   try {
     schemas = token.split(",").map(decodeURIComponent);
@@ -208,7 +398,7 @@ export function parseInventory(content: string, what: string, expectedSchemas?: 
     .filter((r) => r.ITEM === "dependency")
     .map((r) => ({ from: [r.REF_OWNER, r.REF_NAME].filter((p) => p !== ""), fromKind: r.REF_KIND, ...(r.REF_PART ? { link: r.REF_PART } : {}), to: [r.OWNER, r.OBJECT_NAME], toKind: r.KIND }))
     .filter((d) => d.from.length > 0);
-  return { engine: "oracle", schemas, objects: [...objects.values()], dependencies };
+  return { engine, ...(database ? { database } : {}), schemas, objects: [...objects.values()], dependencies };
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -287,9 +477,10 @@ export interface Coverage {
   notes: string[];
 }
 
-/** The same object, whether its schema was written or not. */
-export function objectKey(name: string[], engine: Engine, schemas: string[]): string {
+/** The same object, whether its schema or its database was written or not. A list is always about one database. */
+export function objectKey(name: string[], engine: Engine, schemas: string[], database?: string): string {
   if (engine === "sqlite") return nameKey(name.slice(-1), engine);
+  if (name.length === 3 && database !== undefined && nameKey([name[0]!], engine) === nameKey([database], engine)) return nameKey(name.slice(1), engine);
   return nameKey(name.length === 1 && schemas.length === 1 ? [schemas[0]!, ...name] : name, engine);
 }
 
@@ -297,7 +488,7 @@ const UNANSWERED = "It uses dynamic SQL, so its lineage is unknown until a perso
 
 /** Objects that reach dynamic SQL through what they use, with the name of the one that has it. */
 function dynamicThrough(inventory: Inventory, isAnswered: (key: string) => boolean): Map<string, string> {
-  const key = (name: string[]) => objectKey(name, inventory.engine, inventory.schemas);
+  const key = (name: string[]) => objectKey(name, inventory.engine, inventory.schemas, inventory.database);
   const users = new Map<string, string[]>();
   for (const { from, to, link } of inventory.dependencies) if (!link) users.set(key(from), [...(users.get(key(from)) ?? []), key(to)]);
   const through = new Map<string, string>();
@@ -327,7 +518,8 @@ export interface CoverageOptions {
 
 export function evaluateInventory(mapping: Mapping, inventory: Inventory, options: CoverageOptions = {}): Coverage {
   const { engine, schemas } = inventory;
-  const key = (name: string[]) => objectKey(name, engine, schemas);
+  const database = inventory.database ?? mapping.source.database;
+  const key = (name: string[]) => objectKey(name, engine, schemas, database);
   const label = (name: string[]) => showName(name, engine);
   const objects: CoveredObject[] = [];
   const notes: string[] = [];
@@ -337,7 +529,7 @@ export function evaluateInventory(mapping: Mapping, inventory: Inventory, option
   const usedChecks = new Set<Mapping["manualChecks"][number]>();
   const checksOf = (name: string) => mapping.manualChecks.filter((m) => key(m.name) === name);
   const isAnswered = (name: string) => checksOf(name).some((m) => m.approvedBy) || mapping.outOfScope.some((o) => o.approvedBy && key(o.name) === name);
-  const through = dynamicThrough(inventory, isAnswered);
+  const through = dynamicThrough({ ...inventory, ...(database === undefined ? {} : { database }) }, isAnswered);
 
   const byHand = (check: Mapping["manualChecks"][number]): Pick<CoveredObject, "state" | "because" | "handChecked" | "approvedBy"> =>
     check.approvedBy

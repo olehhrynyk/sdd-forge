@@ -4,7 +4,7 @@
 
 | Question | Commands |
 |---|---|
-| Does it match? | `compare`, or `sql` and `results` (sections 1 to 4) |
+| Does it match? | `compare`, or `sql`, `reladiff` and `results` (sections 1 to 4) |
 | Is that everything? | `inventory-sql`, `inventory`, `lineage`, `plan` (sections 5 to 7) |
 | Is it still true? | `record-load`, `approve`, `status`, `switchover` (sections 8 to 10) |
 
@@ -15,7 +15,9 @@ It works [in the Factory](#11-in-the-factory), and as [a skill for any other rep
 | Databases | Today |
 |---|---|
 | SQLite with SQLite | Everything, down to the cell |
-| Oracle, Snowflake | Counts, keys, totals, relationships and figures, through queries you run yourself. Structure and rows are reported as not compared, until the result of Snowflake's validator can be read. So a table of these databases is never `matched` yet, and a final switch never ready. **The queries have not run on a real Oracle or Snowflake yet**, only through a parser for both languages |
+| Oracle, Snowflake, PostgreSQL, MySQL and DuckDB, each with each | Counts, keys, totals, relationships and figures, through queries you run yourself. Structure and rows down to the cell, through [reladiff](https://reladiff.readthedocs.io/en/latest/), which you run too. The Factory cannot look into these databases itself, so there they always need a person |
+
+**What was tried:** queries, list of objects and reladiff ran on a real PostgreSQL 16 and DuckDB 2.0, also one against the other. For Oracle, Snowflake and MySQL, the queries only went through a parser. Try them on a small table first.
 
 ---
 
@@ -25,7 +27,7 @@ It works [in the Factory](#11-in-the-factory), and as [a skill for any other rep
 
 ```yaml
 version: "1.0.0"
-source: {engine: sqlite, path: old.sqlite}      # oracle and snowflake have no path
+source: {engine: sqlite, path: old.sqlite}      # Only sqlite has a path
 target: {engine: sqlite, path: new.sqlite}
 groups:                                         # Tables that belong together pass or fail together
   - name: orders
@@ -78,7 +80,21 @@ bun run reconcile compare --mapping reconcile.yaml --cut-off 2027-01-31T10:00:00
 
 It compares a hash of each row, and then the cells where the hash differs. It keeps the keys in memory: a million rows on each side took 8 seconds and 2.5 GB, and a minute when every row was different.
 
-## 3. Oracle and Snowflake
+## 3. Databases on a Server
+
+`engine` is `oracle`, `snowflake`, `postgres`, `mysql` or `duckdb`, and every pair is possible:
+
+```yaml
+source: {engine: oracle, schemas: [SALES]}
+target: {engine: postgres, database: shop}      # database: snowflake, postgres and duckdb
+```
+
+- **Names are read as the database reads them.** Without quotes, `Orders` is `ORDERS` in Oracle and Snowflake, and `orders` in PostgreSQL. In MySQL, the names of databases and tables stay as you write them, because some servers tell `Orders` and `orders` apart. Its columns do not.
+- **A column without an entry in `columns`** is looked for under the same name without quotes: `ORDER_ID` of Oracle is `order_id` in PostgreSQL.
+- **Another database on either side is another mapping.** Approvals and results of the old pair do not count for it.
+- **Empty texts:** Oracle takes `''` for `NULL`, so with Oracle on one side, the keys and totals take them for the same. Everywhere else, one that became the other is a difference.
+
+### Counts, keys and totals: our queries
 
 ```bash
 bun run reconcile sql          # writes orders.source.sql and orders.target.sql to .reconcile/
@@ -89,9 +105,30 @@ bun run reconcile results
 - **Any client works** that saves the whole result as CSV with its header, such as SQL Developer, SQLcl (`SET SQLFORMAT csv`, and `SET DEFINE OFF` when a condition has a `&`) or Snowsight. We need no password. Use an account that can only read.
 - **One file is one statement**, so the database reads all tables of the group as of the same moment. The two databases still read at different times. Run them while nothing is written or loaded.
 - **A result that was cut off** by the client, or belongs to an older mapping, is refused.
+- **Every check says that it ran.** One that is missing in the file, or has a number that is missing or is none, is `not-compared`, also when both sides look the same.
 - **For repeated runs, name the run:** `reconcile sql --run 14 --cut-off 2027-01-31T10:00:00Z`, and the same for `results`. The queries carry both in their last line, so a file that is left over from run 13, or from the other side or another group, is refused.
 - **Keys** are compared as text. Numbers with decimals are not suitable. For `CHAR`, `DATE` and `TIMESTAMP`, name the type: `key: [{column: LINE_CODE, type: char}]`.
 - **Sums of `FLOAT` columns** depend on the order of the rows in their last digits. Give them a `tolerance`.
+- **MySQL** has to be 8.0.17 or newer.
+
+### Structure and rows: reladiff
+
+```bash
+bun run reconcile reladiff --run 14 --cut-off 2027-01-31T10:00:00Z     # writes the plan and a script to .reconcile/reladiff/
+pip install 'reladiff[postgresql,duckdb]==0.6.0'                       # with the drivers of your databases
+export RECONCILE_SOURCE_DSN='postgresql://reader:...@host/shop'        # Only from the environment, never as an argument
+export RECONCILE_TARGET_DSN='duckdb://x@/data/shop.duckdb'
+python3 .reconcile/reladiff/reladiff_runner.py                         # A person or CI
+bun run reconcile results --reladiff .reconcile/reladiff --run 14 --cut-off 2027-01-31T10:00:00Z
+```
+
+- **We never see the login.** The script is the same for everybody, takes it from the environment, and leaves it out of every message.
+- **It only reads**, one query at a time. In PostgreSQL, MySQL and Oracle that is one transaction that cannot write and shows one moment, and a DuckDB file is opened for reading. Snowflake has nothing like that. Use accounts that can only read everywhere.
+- **It checks what reladiff does not say:** rows and keys on both sides, keys that are there twice or are empty, and values that had to become others and did not. When both sides are equally wrong, reladiff finds nothing.
+- **A match has to prove something.** reladiff writes values as text before it compares them, and some of them get lost there. Such a column is `not-compared`: `FLOAT`, `JSON`, `BLOB` and types it does not know, a time zone on one side only, more decimals or digits of a second than it compares, and texts with `<null>` or `|` where that could hide a change. The script looks at the values, so a `NUMBER` without a size that has whole numbers only is fine.
+- **Not for every table:** it needs a key of whole numbers, UUIDs, or texts of letters, digits, spaces, `-` and `_` (not in MySQL), and the same `only_rows` on both sides. The report names the others.
+- **Nothing half-finished counts.** When something fails, there is no result. A result that was changed, or is about another mapping, run or cut-off, is refused as a whole. This finds mistakes. It is no proof against somebody who writes all files anew, so [Gate 6](#11-in-the-factory) still asks a person.
+- **With or without the queries:** `results --reladiff` also reads the results of the queries when they are there. Relationships, totals and figures come only from them.
 
 ---
 
@@ -119,11 +156,13 @@ For every difference, there are two ways: it is a bug and gets repaired, or it i
 ## 5. Is That Everything?
 
 ```bash
-bun run reconcile inventory-sql                          # Oracle: writes .reconcile/inventory.oracle.sql
+bun run reconcile inventory-sql                          # Writes .reconcile/inventory.<engine>.sql. Without a mapping: --engine postgres --schemas public
 bun run reconcile inventory --inventory objects.csv      # SQLite: without --inventory, it reads the file itself
 ```
 
-The query reads the dictionary of Oracle only, never a table. It says that a procedure builds SQL while it runs, and never shows its code. Name the schemas in the mapping, and run it as a user who may see everything in them.
+The query reads the dictionary of the database only, never a table. It says that a procedure builds SQL while it runs, and never shows its code. Name the schemas in the mapping, and run it as a user who may see everything in them. The result says of which database and which schemas it is, and one of others is refused.
+
+What the dictionaries do not know, a person has to add with [`lineage --manual`](#6-lineage): which tables a function reads (PostgreSQL, MySQL), what a view reads (DuckDB), and in Snowflake also the columns of the keys. The first lines of each query say it.
 
 Every object of the source then has one state:
 
@@ -270,7 +309,7 @@ Nothing changes for a product without a `reconcile.yaml`. With one in the root o
 | `1` or `2` | A person has to approve Gate 6, in every profile and on every autonomy rung. The approval package lists each open point |
 
 - **SQLite:** the databases are compared now, and the record of runs has to agree. When it says that a load came later, had no cut-off, or that an approval is open again, the result is `2`, although the databases match.
-- **Oracle and Snowflake:** the record of runs decides, and it is always `1` or `2`, because structure and rows cannot be compared yet.
+- **Every other database:** the record of runs decides, and it is always `1` or `2`. The Factory has no login to look itself. The record and the files of reladiff are in a folder where agents can write, so they can make the result worse and never better: a person confirms it, also when `results` said `matched`.
 - **The record** is `.reconcile/runs.jsonl` in the folder of the change. A new worktree has none, and then the one in your checkout counts. The Factory only reads it. Add loads and comparisons yourself.
 - **An approval is for exactly this change and these open points.** After another commit, load or comparison, or when the data changes, it does not count any more.
 - **`sdd pr merge` and every other merge** by SDD Forge look again. A branch that is checked out nowhere is judged by what is committed, so a database that Git does not have is an open point there.
@@ -287,9 +326,11 @@ bun src/cli.ts factory resume --approve gate_6_promote --actor "Ann"
 | `report.md`, `report.json`, `runs.jsonl`, `lineage.json` | Names, counts, kinds of differences | People and agents |
 | `details.json` | Keys and values of rows | People |
 | `*.csv` in `.reconcile/` | Results of the queries, with business figures | People |
+| `reladiff.plan.json`, `reladiff_runner.py` and `*.manifest.json` in `.reconcile/reladiff/` | The plan, the script, and names, types and counts. No login | People and agents |
+| `.reconcile/reladiff/private/` | The rows that differ, and messages of errors | People |
 | `reports/data-validation/` | Results of Snowflake's validator | People |
 
-What keeps agents away from the last three, besides the instructions in the skills:
+What keeps agents away from the files that are only for people, besides the instructions in the skills:
 
 - **The guard hook** refuses tools that read, search, or run a command on them, also through a link or a pattern, and also without Bun. In Claude Code it is on for `Read`, `Grep`, `Glob` and `Bash`, in Antigravity for `read_file` and `run_command`. A command that only mentions such a file is refused too.
 - **Codex** starts the guard only for edits, because everybody would have to approve another entry again. To have it for shell commands, add an entry with the matcher `Bash` and the same command to `.codex/hooks.json`.

@@ -28,14 +28,14 @@ It answers three questions:
 | Databases | What is compared |
 |---|---|
 | SQLite with SQLite | Everything, down to the cell |
-| Oracle, Snowflake | Counts, keys, totals, relationships and business figures, through queries that a person or CI runs. Structure and rows stay `not-compared`, so such a table is never `matched` |
+| Oracle, Snowflake, PostgreSQL, MySQL, DuckDB, each with each | Counts, keys, totals, relationships and business figures, through queries that a person or CI runs. Structure and rows down to the cell, through a script for [reladiff](https://reladiff.readthedocs.io/en/latest/) that they run too. Without it, both stay `not-compared` |
 
 ## Process
 
 Check for Bun first: `bun --version`. Without version 1.3 or newer, say so and stop. `<skill-dir>` is the folder of this file. `--help` lists all options.
 
 1. **Inventory: what is there?**
-   - Oracle: `bun <skill-dir>/scripts/reconcile.js inventory-sql --schemas SALES`. A person runs the query, which reads the dictionary only, and saves the result as `objects.csv`, not in `.reconcile/`.
+   - A database on a server: `bun <skill-dir>/scripts/reconcile.js inventory-sql --engine postgres --schemas public`. A person runs the query, which reads the dictionary only, and saves the result as `objects.csv`, not in `.reconcile/`.
    - `bun <skill-dir>/scripts/reconcile.js inventory --inventory objects.csv`. SQLite is read directly, without `--inventory`.
    - `bun <skill-dir>/scripts/reconcile.js lineage --deps deps.csv --dbt target/manifest.json` shows who reads what, and the holes.
 2. **Plan: write the mapping before anybody compares.**
@@ -46,7 +46,7 @@ Check for Bun first: `bun --version`. Without version 1.3 or newer, say so and s
    `bun <skill-dir>/scripts/reconcile.js record-load --run 14 --mode full --group orders --table orders --cut-off 2027-01-31T10:00:00Z --started 2027-01-31T10:05:00Z`
 4. **Compare**, with the cut-off of the load:
    - SQLite: `bun <skill-dir>/scripts/reconcile.js compare --run 14 --cut-off 2027-01-31T10:00:00Z`
-   - Oracle and Snowflake: `sql --run 14 --cut-off <time>` writes two queries for each group. A person or CI runs them and saves the results next to them. Then `results --run 14 --cut-off <time>`.
+   - Databases on a server: `sql --run 14 --cut-off <time>` writes two queries for each group, and `reladiff --run 14 --cut-off <time>` a plan and a script that compares the rows. A person or CI runs both, with a login that you never ask for or see. Then `results --reladiff .reconcile/reladiff --run 14 --cut-off <time>`.
 5. **Read the result:** the exit code, then `.reconcile/report.md`. After more than one load, `bun <skill-dir>/scripts/reconcile.js status` says what still holds.
 6. **Explain each group of differences** from the report: "all in `created_at`, all by one hour" points to a time zone. Propose `bug` or `expected`, with the reason. **A person decides.** An expected difference goes into the mapping with their name.
 
@@ -72,7 +72,8 @@ An approval is about one version of a rule. When the rule changes, or more rows 
 |---|---|
 | `.reconcile/report.md` | `.reconcile/details.json` (keys and values of rows) |
 | `.reconcile/report.json` | `.reconcile/*.csv` (results of the queries) |
-| `.reconcile/runs.jsonl` | `reports/data-validation/` (results of Snowflake's validator) |
+| `.reconcile/runs.jsonl` | `.reconcile/reladiff/private/` (rows that differ) |
+| `.reconcile/reladiff/reladiff.plan.json` | `reports/data-validation/` (results of Snowflake's validator) |
 | `.reconcile/lineage.json` | The tables themselves, to "have a quick look" |
 
 - **One exception:** a person who is responsible for the data says in this conversation that you may see the values of **one named group**. Then run `bun <skill-dir>/scripts/reconcile.js details --group <name> --allow-values`. It shows that group only. Do not save the output, and ask again for the next group.
@@ -88,6 +89,7 @@ An approval is about one version of a rule. When the rule changes, or more rows 
 | "Exit code 2 has no differences, so it is fine." | Nobody looked at a part of it, or it was loaded again since. Name that part. |
 | "This difference is obviously intended, I add `approved_by`." | Your name there would hide an error from the people who answer for the data. Propose it, and let them sign. |
 | "It matched yesterday." | A load has ended since. Until the next comparison, it is `outdated`. |
+| "I have the login, so I run the comparison myself." | A person or CI runs it. A login never goes into a command, a file or this conversation. |
 | "Without a cut-off it is simpler." | While data is written, both sides show different moments, and differences come from that alone. |
 
 ## Exit Criteria

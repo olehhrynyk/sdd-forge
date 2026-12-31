@@ -4,7 +4,7 @@
 #  1. Gate 3 (spec) & Gate 4 (plan) approval before Stage 4 writes
 #  2. Scope enforcement: Stage 4 writes stay inside active task output_paths
 #  3. Zero raw secrets or unmasked PII written to scan-results/
-#  4. Values of reconciled data (.reconcile/details.json, .reconcile/*.csv, reports/data-validation/) stay with people
+#  4. Values of reconciled data (.reconcile/details.json, .reconcile/*.csv, .reconcile/reladiff/private/, reports/data-validation/) stay with people
 set -euo pipefail
 
 # Touch ephemeral activity heartbeat when supervised by SDD Factory watchdog (zero overhead when unset)
@@ -25,7 +25,17 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 is_private_data() {
   local text
   text="$(printf '%s' "$1" | tr -d "\"'\\\\" | tr '[:upper:]' '[:lower:]' | sed -e 's#//*#/#g' -e 's#/\(\./\)*#/#g')" || text="$1"
-  [[ "$text" == *.reconcile/*details.json* || "$text" == *.reconcile/*.csv* || "$text" == *reports/data-validation* ]] || [[ "$text" == *.reconcile* && "$text" == *details.json* ]]
+  [[ "$text" == *.reconcile/*details.json* || "$text" == *.reconcile/*.csv* || "$text" == *.diff.jsonl* || "$text" == *.reconcile/reladiff/private* || "$text" == *reports/data-validation* ]] || [[ "$text" == *.reconcile* && "$text" == *details.json* ]]
+}
+# One path in lower case. The name of reladiff has "diff" in it, and only three of its files have no values
+is_private_reladiff() {
+  [[ "$1" == *.reconcile/* ]] || return 1
+  local base="${1##*/}"
+  [[ "$base" == .*.tmp ]] && return 0
+  [[ "$1" == *.reconcile/reladiff/* ]] || return 1
+  [[ "$1/" == *.reconcile/reladiff/private/* || "$1/" == *.reconcile/reladiff/*/private/* || "$base" == *.jsonl* ]] && return 0
+  [[ "$base" == "reladiff.plan.json" || "$base" == "reladiff.complete.json" || "$base" == "reladiff_runner.py" ]] && return 1
+  [[ "$base" == *diff* ]]
 }
 is_private_file_content() {
   local f="$1"
@@ -33,6 +43,7 @@ is_private_file_content() {
   local head
   head="$(head -c 512 "$f" 2>/dev/null || true)"
   printf '%s' "$head" | grep -qE '"about"[[:space:]]*:[[:space:]]*"Values of the data, at most' && return 0
+  printf '%s\n' "$head" | head -n 1 | grep -qE '^[[:space:]]*(\["2?[-+]"[[:space:]]*,|\{[[:space:]]*"side"[[:space:]]*:[[:space:]]*"[-+]")' && return 0
   if printf '%s' "$head" | grep -qiE '^[[:space:]]*"?CHECK_ID"?[[:space:]]*,[[:space:]]*"?PART"?[[:space:]]*,[[:space:]]*"?RESULT"?'; then
     tail -c 1024 "$f" 2>/dev/null | grep -qiE '(^|[[:cntrl:]])[[:space:]]*"?end"?[[:space:]]*,' && return 0
   fi
@@ -42,7 +53,7 @@ is_safe_reconcile_token() {
   local tok
   tok="$(printf '%s' "$1" | tr -d "\"'\\\\" | tr '[:upper:]' '[:lower:]' | sed -e 's#//*#/#g' -e 's#/\(\./\)*#/#g')" || tok="$1"
   [[ "$tok" == *'*'* || "$tok" == *'?'* || "$tok" == *'['* || "$tok" == *'{'* ]] && return 1
-  [[ "$tok" == *.reconcile/report.md || "$tok" == *.reconcile/report.json || "$tok" == *.reconcile/runs.jsonl || "$tok" == *.reconcile/lineage.json || "$tok" == *.reconcile/reconcile.draft.yaml || "$tok" == *.reconcile/inventory.oracle.sql || "$tok" == *.reconcile/*.source.sql || "$tok" == *.reconcile/*.target.sql ]]
+  [[ "$tok" == *.reconcile/report.md || "$tok" == *.reconcile/report.json || "$tok" == *.reconcile/runs.jsonl || "$tok" == *.reconcile/lineage.json || "$tok" == *.reconcile/reconcile.draft.yaml || "$tok" == *.reconcile/inventory.oracle.sql || "$tok" == *.reconcile/inventory.snowflake.sql || "$tok" == *.reconcile/inventory.postgres.sql || "$tok" == *.reconcile/inventory.mysql.sql || "$tok" == *.reconcile/inventory.duckdb.sql || "$tok" == *.reconcile/reladiff/reladiff.plan.json || "$tok" == *.reconcile/reladiff/reladiff_runner.py || "$tok" == *.reconcile/*.source.sql || "$tok" == *.reconcile/*.target.sql ]]
 }
 is_safe_reconcile_command() {
   local cmd
@@ -66,6 +77,7 @@ mentions_private_data() {
     [ -n "$word" ] || continue
     local low
     low="$(printf '%s' "$word" | tr -d "\"'\\\\" | tr '[:upper:]' '[:lower:]' | sed -e 's#//*#/#g' -e 's#/\(\./\)*#/#g')" || low="$word"
+    if is_private_reladiff "$low"; then echo found; break; fi
     if [[ "$low" == *.reconcile* ]]; then
       if [[ "$low" == *.reconcile*'*'* || "$low" == *.reconcile*'?'* || "$low" == *.reconcile*'['* || "$low" == *.reconcile*'{'* ]]; then
         if [[ "$lowered_tool" != *write* && "$lowered_tool" != *edit* && "$lowered_tool" != "apply_patch" ]]; then echo found; break; fi
@@ -81,6 +93,7 @@ mentions_private_data() {
       [ -e "$file" ] || continue
       target="$(realpath "$file" 2>/dev/null || readlink -f "$file" 2>/dev/null || true)"
       if [ -n "$target" ] && is_private_data "$target"; then echo found; break 2; fi
+      if [[ "$target" == *.[rR][eE][cC][oO][nN][cC][iI][lL][eE]/* ]] && is_private_reladiff "$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')"; then echo found; break 2; fi
       if [ -n "$target" ] && is_private_file_content "$target"; then echo found; break 2; fi
       if [ -n "$target" ] && [ -d "$target" ]; then
         local tlow
@@ -134,7 +147,8 @@ const root = fs.realpathSync(process.cwd());
 const sessionDir = String(payload.cwd || process.env.SDD_SESSION_DIR || root);
 
 // Guard 5: values of reconciled data are for people. Whoever reads, searches or copies them is stopped, also through a link.
-const privatePath = new RegExp("(?:^|\\/)(?:\\.reconcile\\/(?:.*\\/)?(?:[^\\/]*details\\.json[^\\/]*|[^\\/]*\\.csv[^\\/]*)|reports\\/data-validation(?:\\/.*)?)$");
+const privatePath = new RegExp("(?:^|\\/)(?:\\.reconcile\\/(?:(?:.*\\/)?(?:[^\\/]*details\\.json[^\\/]*|[^\\/]*\\.csv[^\\/]*|\\.[^\\/]*\\.tmp)|reladiff\\/(?:.*\\/)?(?:private(?:\\/.*)?|[^\\/]*\\.jsonl[^\\/]*|(?!reladiff(?:\\.plan\\.json|\\.complete\\.json|_runner\\.py)$)[^\\/]*diff[^\\/]*))|[^\\/]*\\.diff\\.jsonl[^\\/]*|reports\\/data-validation(?:\\/.*)?)$");
+const diffLine = new RegExp("^\\s*(?:\\[\"2?[-+]\"\\s*,|\\{\\s*\"side\"\\s*:\\s*\"[-+]\")");
 const foldPath = (p) => p.normalize("NFC").replace(/\/+/g, "/").replace(/\/(?:\.\/)+/g, "/").replace(/(.)\/$/, "$1").toLowerCase();
 const statOf = (p) => { try { return fs.statSync(p); } catch { return null; } };
 const realOf = (p) => {
@@ -153,7 +167,7 @@ const saysItHasValues = (p) => {
     const headBuf = Buffer.alloc(headLen);
     if (headLen > 0) fs.readSync(handle, headBuf, 0, headLen, 0);
     const head = headBuf.toString("utf8");
-    if (/"about"\s*:\s*"Values of the data, at most/.test(head)) return true;
+    if (/"about"\s*:\s*"Values of the data, at most/.test(head) || diffLine.test(head)) return true;
     if (!/^\s*"?CHECK_ID"?\s*,\s*"?PART"?\s*,\s*"?RESULT"?(?:\r?\n|$)/i.test(head)) return false;
     const tailLen = Math.min(st.size, 1024);
     const tailBuf = Buffer.alloc(tailLen);
@@ -178,7 +192,7 @@ const privateFilesIn = (top) => {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (depth < 5 && entry.name !== ".git" && entry.name !== "node_modules") queue.push({ dir: full, depth: depth + 1 });
-      } else if (privatePath.test(foldPath(full)) || (/\.(?:json|csv)$/i.test(entry.name) && saysItHasValues(full))) found.push(full);
+      } else if (privatePath.test(foldPath(full)) || (/\.(?:json|jsonl|csv)$/i.test(entry.name) && saysItHasValues(full))) found.push(full);
     }
   }
   return found;
@@ -205,7 +219,7 @@ const inPrivateFiles = (tool) => {
   const top = folders[0] || sessionDir;
   for (const text of named(/path|file|dir|folder/)) if (isPrivate(path.resolve(sessionDir, text))) return true;
   // Only shows names, so it is enough that it does not look for these
-  if (isGlob) return named(/pattern|glob/).some((glob) => /\.reconcile\/.*(?:details\.json|\.csv)|reports\/data-validation/.test(foldPath(path.join(top, glob))));
+  if (isGlob) return named(/pattern|glob/).some((glob) => /\.reconcile\/.*(?:details\.json|\.csv)|\.reconcile\/reladiff\/.*(?:private|\.jsonl)|\.diff\.jsonl|reports\/data-validation/.test(foldPath(path.join(top, glob))));
   if (!isSearch) return false;
   const files = privateFilesIn(top);
   if (files.length === 0) return false;
@@ -218,7 +232,7 @@ const inPrivateFiles = (tool) => {
 const inShellCommand = (command) => {
   const plain = command.replace(/\\\r?\n/g, "").replace(/["\x27\x60\\]/g, "");
   const text = foldPath(plain);
-  if (/\.reconcile\/[^\s;|&<>()]*(?:details\.json|\.csv)|reports\/data-validation(?![\w-])/.test(text)) return true;
+  if (/\.reconcile\/[^\s;|&<>()]*(?:details\.json|\.csv)|\.reconcile\/reladiff\/(?:[^\s;|&<>()]*\/)?private(?![\w-])|\.diff\.jsonl|reports\/data-validation(?![\w-])/.test(text)) return true;
   if (text.includes(".reconcile") && text.includes("details.json")) return true;
   // Names with spaces, which the words below cut in pieces
   const whole = [...command.matchAll(/"([^"]+)"|\x27([^\x27]+)\x27|((?:[^\s\\]|\\.)*\\ (?:[^\s\\]|\\.)*)/g)].map((m) => m[1] || m[2] || m[3].replace(/\\(.)/g, "$1"));

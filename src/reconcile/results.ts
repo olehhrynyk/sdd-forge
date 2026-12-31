@@ -3,7 +3,7 @@ import { checksOf, type Measured } from "./checks.ts";
 import { readColumns } from "./csv.ts";
 import type { Group, Mapping } from "./mapping.ts";
 import { readMoment } from "./moments.ts";
-import { END, readTracking, type Tracking } from "./sql.ts";
+import { DONE, DONE_RESULT, END, readTracking, type Tracking } from "./sql.ts";
 
 export class ResultError extends Error {}
 
@@ -32,12 +32,16 @@ function checkOrigin(text: string, mapping: Mapping, group: Group, what: string,
   if (moment(origin.cutOff) !== moment(expected?.cutOff)) refuse(origin.cutOff ? `was read as of ${origin.cutOff}${expected?.cutOff ? `, not as of ${expected.cutOff}` : `. Say so with --cut-off ${origin.cutOff}`}.` : `names no cut-off, and not ${expected?.cutOff}.`);
 }
 
-/** `what` names the file in messages. */
+/**
+ * `what` names the file in messages. A check is in the result only when the file shows that it ran: with its own line for that, or
+ * in a file of older queries, which have none, with at least one measurement. Whoever compares takes a missing one for not compared.
+ */
 export function readResult(content: string, mapping: Mapping, group: Group, what: string, expected?: ExpectedResult): Measured {
   const csv = readColumns(content, COLUMNS);
   if (!csv) throw new ResultError(`${what} has no header with ${COLUMNS.join(", ")}. Save the result as CSV with its header.`);
 
   const measured: Measured = new Map(checksOf(group).map((c) => [c.id, new Map()]));
+  const done = new Set<string>();
   for (const [i, row] of csv.rows.entries()) {
     const [id, part, result] = row as [string, string, string];
     if (id.trim() === END) {
@@ -45,11 +49,18 @@ export function readResult(content: string, mapping: Mapping, group: Group, what
       if (i !== csv.rows.length - 1) {
         throw new ResultError(`${what} has extra rows after '${END}' (line ${i + 2}). Save one result per file.`);
       }
+      for (const [check, parts] of measured) if (done.size > 0 ? !done.has(check) : parts.size === 0) measured.delete(check);
       return measured;
     }
     const parts = measured.get(id.trim());
     const numbers = result.split(";").map((pair) => /^\s*(\w+)=(.*)$/.exec(pair));
     if (!parts || numbers.some((n) => !n)) throw new ResultError(`${what} has a line that does not come from our query: number ${i + 1} after the header.`);
+    // A group of the data can have the same name, and then it has numbers.
+    if (part.trim() === DONE && result.trim() === DONE_RESULT) {
+      if (done.has(id.trim())) throw new ResultError(`${what} has a line twice. Is it the result of one run?`);
+      done.add(id.trim());
+      continue;
+    }
     if (parts.has(part)) throw new ResultError(`${what} has a line twice. Is it the result of one run?`);
     parts.set(part, Object.fromEntries(numbers.map((n) => [n![1]!, n![2]!.trim()])));
   }

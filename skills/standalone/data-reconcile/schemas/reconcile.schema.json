@@ -49,16 +49,16 @@
     "Name": {
       "type": "string",
       "minLength": 1,
-      "description": "As in SQL: SALES.ORDERS, or \"Orders\" in double quotes when upper and lower case count."
+      "description": "As in SQL: SALES.ORDERS, or \"Orders\" in double quotes when upper and lower case count. In mysql, the names of databases and tables are always taken as they are written."
     },
     "Side": {
       "type": "object",
       "additionalProperties": false,
       "required": ["engine"],
       "properties": {
-        "engine": { "enum": ["sqlite", "oracle", "snowflake"] },
+        "engine": { "enum": ["sqlite", "oracle", "snowflake", "postgres", "mysql", "duckdb"] },
         "path": { "$ref": "#/$defs/Text", "description": "Only for sqlite: the file, from the folder of the mapping." },
-        "database": { "$ref": "#/$defs/Name", "description": "Only for snowflake: put in front of names that have only a schema and a table." },
+        "database": { "$ref": "#/$defs/Name", "description": "Only for snowflake, postgres and duckdb: put in front of names that have only a schema and a table." },
         "schemas": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/Name" }, "description": "Only for the source, and not for sqlite: the schemas whose objects all have to be accounted for." }
       }
     },

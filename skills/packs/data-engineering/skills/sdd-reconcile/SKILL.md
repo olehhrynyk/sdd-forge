@@ -34,11 +34,11 @@ Only when `reconcile.yaml` is in the root of the project. Without it, skip this 
 
 The mapping says which tables of a source and a target belong together. A program compares them, and you explain its report. This comes on top of the six checks.
 
-1. **Compare.** SQLite: `bun src/cli.ts reconcile compare`, with `--run <id> --cut-off <time>` when loads are recorded. Oracle and Snowflake: a person or CI runs the queries of `bun src/cli.ts reconcile sql`, and then `bun src/cli.ts reconcile results` compares what came back.
+1. **Compare.** SQLite: `bun src/cli.ts reconcile compare`, with `--run <id> --cut-off <time>` when loads are recorded. Oracle, Snowflake, PostgreSQL, MySQL and DuckDB: a person or CI runs the queries of `bun src/cli.ts reconcile sql` and the script of `bun src/cli.ts reconcile reladiff`, with a login that you never see. Then `bun src/cli.ts reconcile results --reladiff .reconcile/reladiff` compares what came back.
 2. **Ask what still holds:** `bun src/cli.ts reconcile status`. A load after the last comparison makes it outdated.
 3. **Explain each group of differences** from `.reconcile/report.md` or `.reconcile/report.json`: its likely cause, and whether you propose `bug` or `expected`. A person decides. Never write `approved_by` or run `reconcile approve`.
 4. **Never open, search or copy** `.reconcile/details.json`, `.reconcile/*.csv` or `reports/data-validation/`. They have values of the data. The guard hook refuses it. The names, counts and kinds in the report are enough to find a cause. When they are not, say so in your result.
-5. **Read the exit code.** `0`: everything matched. `1`: there are differences without a decision. `2`: something was not compared or is outdated. `1` and `2` are no reason to stop or to change the mapping: they go to the Gate 6 approval for production as open points, and a person decides there. For Oracle and Snowflake it is always `1` or `2` today, because structure and rows cannot be compared yet.
+5. **Read the exit code.** `0`: everything matched. `1`: there are differences without a decision. `2`: something was not compared or is outdated. `1` and `2` are no reason to stop or to change the mapping: they go to the Gate 6 approval for production as open points, and a person decides there. Except for SQLite, Gate 6 is always `1` or `2`, also when `results` found that everything matches: the Factory cannot look into these databases itself.
 
 The Factory compares again by itself before it promotes or merges, so nothing you write into the state changes that result.
 

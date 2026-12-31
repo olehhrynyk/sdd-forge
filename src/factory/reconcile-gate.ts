@@ -198,9 +198,10 @@ function resultOf(mapping: Mapping, comparedNow: ComparedSummary | undefined, ru
     for (const { object } of report.notCompared) points.push(`${object}: not-compared`);
     for (const t of report.groups.flatMap((g) => g.tables)) if (t.checks.some((c) => c.state === "outdated")) points.push(`${t.table}: an approval is open again`);
   } else {
-    // Structure and rows need the result of a validator that nobody reads yet. Whatever the record says, this is not everything
+    // The Factory cannot look into these databases. The record, and every file of reladiff, could have been written by the agent
+    // whose work is judged here, so they can make the result worse and never better.
     states.push("not-compared");
-    points.push(`${mapping.source.engine} to ${mapping.target.engine}: structure and rows are not-compared, because no result of a validator can be read yet`);
+    points.push(`${mapping.source.engine} to ${mapping.target.engine}: structure and rows are not-compared by the Factory itself. It has no access to these databases, so a person has to confirm the result of 'reconcile results'`);
     if (!runs) points.push("There is no record of runs, so no comparison is known");
   }
   if (runs) {

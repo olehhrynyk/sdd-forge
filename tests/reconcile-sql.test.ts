@@ -236,13 +236,13 @@ describe("names and numbers", () => {
     const file = new SqliteFile(mapping.source.path!, "source", mapping);
     const measured = file.measure(checksOf(mapping.groups[0]!)[0]!);
     file.close();
-    // The first 12 digits of the MD5 of V1, the unit separator, N, and of V2, the unit separator, Vx.
-    const keys = ["V1\u001fN", "V2\u001fVx"].map((t) => BigInt(`0x${crypto.createHash("md5").update(t).digest("hex").slice(0, 12)}`));
+    // The first 12 digits of the MD5. The number in front of each value is its length.
+    const keys = ["V1:1|N", "V1:2|V1:x"].map((t) => BigInt(`0x${crypto.createHash("md5").update(t).digest("hex").slice(0, 12)}`));
     expect(measured).toEqual(new Map([["", { rows: "2", keys: String(keys[0]! + keys[1]!) }]]));
 
     const sql = writeSql(readMapping(path.join(folder(), "reconcile.yaml")), readMapping(path.join(folder(), "reconcile.yaml")).groups[0]!, "source");
-    expect(sql).toContain(`CASE WHEN TO_CHAR("ID") IS NULL THEN 'N' ELSE 'V' || TO_CHAR("ID") END`);
-    expect(sql).toContain("|| CHR(31) ||");
+    expect(sql).toContain(`CASE WHEN TO_CHAR("ID") IS NULL THEN 'N' ELSE 'V' || TO_CHAR(LENGTH(TO_CHAR("ID"))) || ':' || TO_CHAR("ID") END`);
+    expect(sql).not.toContain("CHR(31)");
     expect(sql).toContain("1, 12), 'XXXXXXXXXXXX')");
   });
 });

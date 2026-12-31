@@ -122,7 +122,7 @@ export function renderPreToolUseHook(runtime: Pick<RuntimeAdapterSpec, "id">, pr
 #  1. Gate 3 (spec) & Gate 4 (plan) approval before Stage 4 writes
 #  2. Scope enforcement: Stage 4 writes stay inside active task output_paths
 #  3. Zero raw secrets or unmasked PII written to scan-results/
-#  4. Values of reconciled data (.reconcile/details.json, .reconcile/*.csv, reports/data-validation/) stay with people
+#  4. Values of reconciled data (.reconcile/details.json, .reconcile/*.csv, .reconcile/reladiff/private/, reports/data-validation/) stay with people
 set -euo pipefail
 
 # Touch ephemeral activity heartbeat when supervised by SDD Factory watchdog (zero overhead when unset)

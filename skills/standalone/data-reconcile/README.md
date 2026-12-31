@@ -23,13 +23,17 @@ cp .reconcile/reconcile.draft.yaml reconcile.yaml                   # read it, c
 bun scripts/reconcile.js compare
 ```
 
-Oracle and Snowflake, through queries you run with your own client. The script needs no password:
+Oracle, Snowflake, PostgreSQL, MySQL and DuckDB, each with each. You run the queries with your own client, and the rows with [reladiff](https://reladiff.readthedocs.io/en/latest/). Our script needs no password:
 
 ```bash
-bun scripts/reconcile.js inventory-sql --schemas SALES              # what does the source have?
+bun scripts/reconcile.js inventory-sql --engine oracle --schemas SALES   # what does the source have?
 bun scripts/reconcile.js plan --inventory objects.csv
 bun scripts/reconcile.js sql                                        # writes two queries for each group to .reconcile/
-bun scripts/reconcile.js results                                    # compares what they returned
+bun scripts/reconcile.js reladiff                                   # writes a plan and a script that compares the rows
+pip install 'reladiff==0.6.0'                                       # and the driver of each database
+export RECONCILE_SOURCE_DSN=... RECONCILE_TARGET_DSN=...            # accounts that can only read, never as an argument
+python3 .reconcile/reladiff/reladiff_runner.py
+bun scripts/reconcile.js results --reladiff .reconcile/reladiff     # compares what both returned
 ```
 
 After more than one load:
@@ -53,15 +57,17 @@ bun scripts/reconcile.js status
 
 - `.reconcile/report.md` and `report.json` have names, counts and kinds of differences, never a value. The agent reads these.
 - `.reconcile/details.json` has the keys and values, at most 100 for each difference. Only your user can read the file. The skill tells the agent not to open it.
+- `.reconcile/reladiff/private/` has the rows that reladiff found, also only for your user. The script leaves logins and values out of its messages.
 - `details --group orders --allow-values` shows the values of one group, when you allow that.
 - The script only reads the databases, writes into one folder that Git ignores, and never through a link. It sends nothing anywhere.
 
-The skill gives instructions. It cannot stop an agent that ignores them. If your data must stay out of reach, deny your agent access to `.reconcile/details.json`, `.reconcile/*.csv` and `reports/data-validation/` in its settings, or compare on another computer.
+The skill gives instructions. It cannot stop an agent that ignores them. If your data must stay out of reach, deny your agent access to `.reconcile/details.json`, `.reconcile/*.csv`, `.reconcile/reladiff/private/` and `reports/data-validation/` in its settings, or compare on another computer.
 
 ## What it does not do yet
 
-- **Structure and rows of Oracle and Snowflake** are reported as `not-compared`. [Snowflake's validator](https://docs.snowflake.com/en/migrations/aim-for-datawarehouses/data-migration-validation/data-validation) compares them, and its result cannot be read here yet. So these tables are never `matched`.
-- **The queries have not run on a real Oracle or Snowflake yet**, only through a parser for both languages. Try them on a small table first.
+- **Without reladiff**, structure and rows of databases on a server are reported as `not-compared`. The result of [Snowflake's validator](https://docs.snowflake.com/en/migrations/aim-for-datawarehouses/data-migration-validation/data-validation), which compares them too, cannot be read here yet.
+- **reladiff cannot compare everything.** `FLOAT`, `JSON`, `BLOB`, and values that it would lose are `not-compared`, and so are tables without a key. The report says which.
+- **Only PostgreSQL and DuckDB were tried for real.** For Oracle, Snowflake and MySQL (8.0.17 or newer), the queries only went through a parser. Try them on a small table first.
 - It loads, converts and repairs nothing.
 
 ## Change it

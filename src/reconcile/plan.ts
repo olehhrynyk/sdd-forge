@@ -49,8 +49,9 @@ const isDate = (type: string, engine: Engine) => (engine === "sqlite" ? /DATE|TI
 /** How both databases write the value for the checksum of the keys. */
 function keyType(type: string, engine: Engine): KeyType {
   if (engine === "sqlite") return "text";
-  if (/^N?CHAR\b/i.test(type)) return "char";
-  // DATE has a time of day in Oracle.
+  if (/^(?:N?CHAR\b|character\((?!.*varying))/i.test(type)) return "char";
+  // DATE has a time of day in Oracle, and nowhere else.
+  if (/^DATE$/i.test(type) && engine !== "oracle") return "date";
   return /^(?:DATE|TIMESTAMP)/i.test(type) ? "timestamp" : "text";
 }
 
@@ -74,7 +75,7 @@ function keyOf(object: InventoryObject): string[] | undefined {
 
 export function buildReconcilePlan(inventory: Inventory, lineage: Lineage, options: PlanOptions): ReconcilePlan {
   const { engine, schemas } = inventory;
-  const key = (name: string[]) => objectKey(name, engine, schemas);
+  const key = (name: string[]) => objectKey(name, engine, schemas, inventory.database);
   const show = (name: string[]) => showName(name, engine);
   const questions: string[] = [];
   const objects = new Map(inventory.objects.filter((o) => isTableLike(o.kind)).map((o) => [show(o.name), o]));
@@ -138,7 +139,7 @@ export function buildReconcilePlan(inventory: Inventory, lineage: Lineage, optio
     "# A draft. Read every line, and change what is wrong: the names in the target, keys, slices, and full or delta.",
     "# Nothing is approved in it. An exception counts only when a person adds 'approved_by'.",
     'version: "1.0.0"',
-    `source: ${flow({ engine, path: options.sourcePath, schemas: schemas.length > 0 ? schemas.map((s) => show([s])) : undefined })}`,
+    `source: ${flow({ engine, path: options.sourcePath, database: inventory.database === undefined ? undefined : show([inventory.database]), schemas: schemas.length > 0 ? schemas.map((s) => show([s])) : undefined })}`,
     `target: ${flow({ engine: target.engine, path: target.path, database: target.database })}`,
     `max_parallel_reads: ${options.maxParallelReads ?? DEFAULT_PARALLEL_READS}   # For the loader and the comparison together. Ask who runs the source`,
     "groups:",

@@ -1,14 +1,14 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 812d8856191ed568f0b988159e9a49d8f3a3b2ac9e279047f97226a0d8d9aa49
-// body-sha256: c2ec0e8e8dbaa9512612d9fcf09c9ba08c665d3568b350f9633ed0a6f0aacc6f
+// source-sha256: 1a386c83b8fae60773aa1f56ad169819afa24eab2edb9712bee1f33b0acd6cd1
+// body-sha256: 70c91f1a7741348cc05f39910dcabc83f2e00d8c5100fbcaced1a09f0a469be3
 // bun-version: 1.3.14
 // @bun
 
 // src/reconcile/command.ts
 import fs4 from "fs";
-import path4 from "path";
+import path5 from "path";
 
 // src/reconcile/mapping.ts
 import crypto2 from "crypto";
@@ -65,16 +65,16 @@ var reconcile_schema_default = {
     Name: {
       type: "string",
       minLength: 1,
-      description: 'As in SQL: SALES.ORDERS, or "Orders" in double quotes when upper and lower case count.'
+      description: 'As in SQL: SALES.ORDERS, or "Orders" in double quotes when upper and lower case count. In mysql, the names of databases and tables are always taken as they are written.'
     },
     Side: {
       type: "object",
       additionalProperties: false,
       required: ["engine"],
       properties: {
-        engine: { enum: ["sqlite", "oracle", "snowflake"] },
+        engine: { enum: ["sqlite", "oracle", "snowflake", "postgres", "mysql", "duckdb"] },
         path: { $ref: "#/$defs/Text", description: "Only for sqlite: the file, from the folder of the mapping." },
-        database: { $ref: "#/$defs/Name", description: "Only for snowflake: put in front of names that have only a schema and a table." },
+        database: { $ref: "#/$defs/Name", description: "Only for snowflake, postgres and duckdb: put in front of names that have only a schema and a table." },
         schemas: { type: "array", minItems: 1, items: { $ref: "#/$defs/Name" }, description: "Only for the source, and not for sqlite: the schemas whose objects all have to be accounted for." }
       }
     },
@@ -1580,6 +1580,15 @@ function textKinds(a, b) {
     kinds.push("characters-lost");
   return [...kinds, "text"];
 }
+function kindsOfCellChange(a, b, isNumber) {
+  if (!isNumber)
+    return kindsOfChange(a, b);
+  const [x, y] = [a, b].map((text) => text === null ? undefined : readDecimal(text));
+  if (a !== null && b !== null)
+    return x && y ? numberKinds(x, y) : ["value"];
+  const size = (d) => d === undefined ? null : d.digits === 0n ? 0n : 1n;
+  return kindsOfChange(size(x), size(y));
+}
 function kindsOfChange(a, b) {
   const zero = (v) => isNumeric(v) && Number(v) === 0;
   if (a === null)
@@ -1734,15 +1743,24 @@ function showDuration(ms) {
 }
 
 // src/reconcile/names.ts
+var SERVER_ENGINES = ["oracle", "snowflake", "postgres", "mysql", "duckdb"];
 var PART = /^(?:"((?:[^"\p{Cc}]|"")+)"|([\p{L}_][\p{L}\p{N}_$#]*))/u;
+var BACKTICKS = /^`((?:[^`\p{Cc}]|``)+)`/u;
+function fold(name, engine) {
+  if (engine === "oracle" || engine === "snowflake")
+    return name.toUpperCase();
+  return engine === "postgres" ? name.replace(/[A-Z]+/g, (letters) => letters.toLowerCase()) : name;
+}
+var carryName = (name, from, to) => from !== to && PLAIN[from].test(name) ? fold(name, to) : name;
 function parseName(text, engine) {
   const parts = [];
   let rest = text.trim();
   while (true) {
-    const match = PART.exec(rest);
+    const ticks = engine === "mysql" ? BACKTICKS.exec(rest) : null;
+    const match = ticks ?? PART.exec(rest);
     if (!match)
       throw new Error(`'${text}' is not a name. Put a name with spaces or other signs in double quotes.`);
-    parts.push(match[1]?.replaceAll('""', '"') ?? (engine === "sqlite" ? match[2] : match[2].toUpperCase()));
+    parts.push(ticks ? ticks[1].replaceAll("``", "`") : match[1]?.replaceAll('""', '"') ?? fold(match[2], engine));
     rest = rest.slice(match[0].length);
     if (rest === "")
       return parts;
@@ -1751,10 +1769,15 @@ function parseName(text, engine) {
     rest = rest.slice(1);
   }
 }
-var quoteName = (parts) => parts.map((p) => `"${p.replaceAll('"', '""')}"`).join(".");
-var nameKey = (parts, engine) => JSON.stringify(engine === "sqlite" ? parts.map((p) => p.toLowerCase()) : parts);
-var plainKey = (name, engine) => engine === "sqlite" ? name.toLowerCase() : name;
-var showName = (parts, engine) => parts.map((p) => (engine === "sqlite" ? /^[\p{L}_][\p{L}\p{N}_$#]*$/u : /^[A-Z_][A-Z0-9_$#]*$/).test(p) ? p : quoteName([p])).join(".");
+var quoteName = (parts, engine) => {
+  const sign = engine === "mysql" ? "`" : '"';
+  return parts.map((p) => `${sign}${p.replaceAll(sign, sign + sign)}${sign}`).join(".");
+};
+var nameKey = (parts, engine) => JSON.stringify(engine === "sqlite" || engine === "duckdb" ? parts.map((p) => p.toLowerCase()) : parts);
+var plainKey = (name, engine) => engine === "sqlite" || engine === "duckdb" || engine === "mysql" ? name.toLowerCase() : name;
+var ANY_CASE = /^[\p{L}_][\p{L}\p{N}_$#]*$/u;
+var PLAIN = { sqlite: ANY_CASE, duckdb: ANY_CASE, mysql: ANY_CASE, oracle: /^[A-Z_][A-Z0-9_$#]*$/, snowflake: /^[A-Z_][A-Z0-9_$#]*$/, postgres: /^[a-z_][a-z0-9_$#]*$/ };
+var showName = (parts, engine) => parts.map((p) => PLAIN[engine].test(p) ? p : quoteName([p], engine)).join(".");
 var printable = (text) => text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, "?");
 
 // src/reconcile/mapping.ts
@@ -1762,11 +1785,16 @@ var MAPPING_FILE = "reconcile.yaml";
 
 class MappingError extends Error {
 }
+var HAS_DATABASE = new Set(["snowflake", "postgres", "duckdb"]);
 var validate = new SchemaValidator(reconcile_schema_default, "a mapping");
-function problemInSql(sql) {
-  const code = sql.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|\/\*[\s\S]*?\*\//g, " ");
-  if (/['"]|\/\*/.test(code))
+var QUOTED = /'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|\/\*[\s\S]*?\*\//g;
+var QUOTED_MYSQL = /'(?:[^'\\]|''|\\[\s\S])*'|"(?:[^"\\]|""|\\[\s\S])*"|`(?:[^`]|``)*`|--[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\//g;
+function problemInSql(sql, engine) {
+  const code = sql.replace(engine === "mysql" ? QUOTED_MYSQL : QUOTED, " ");
+  if (/['"]|\/\*|\*\//.test(code) || engine === "mysql" && code.includes("`"))
     return "a quote or a comment is not closed.";
+  if ((engine === "postgres" || engine === "duckdb") && /\$\w*\$/.test(code))
+    return "it has a text between dollar signs. Put it in single quotes.";
   if (code.includes(";"))
     return "it has more than one statement.";
   let open = 0;
@@ -1795,19 +1823,22 @@ function stable(value) {
 }
 var shaOf = (value) => crypto2.createHash("sha256").update(stable(value)).digest("hex").slice(0, 16);
 var inOrder = (items) => [...items].sort((a, b) => stable(a) < stable(b) ? -1 : 1);
-function fingerprint(table, { source: { engine: source, path: sourceFile }, target: { engine: target, path: targetFile } }) {
-  const from = (c) => nameKey([c], source);
+var placeOf = ({ engine, database }) => ({ engine, database: database && nameKey([database], engine) });
+function fingerprint(table, source, target, files) {
+  const from = (c) => plainKey(c, source.engine);
   for (const e of table.expected) {
     e.sha = shaOf({ id: e.id, column: from(e.column), pairs: e.pairs && inOrder(e.pairs), change: e.change, atMost: e.atMost, because: e.because, approvedBy: e.approvedBy });
   }
   table.sha = shaOf({
     from: table.sourceKey,
     to: table.targetKey,
-    files: [sourceFile, targetFile],
+    files,
+    source: placeOf(source),
+    target: placeOf(target),
     key: table.key.map((k) => [from(k.column), k.type]),
     depth: table.depth,
     because: table.because,
-    columns: inOrder(table.renamed.map((r) => [from(r.from), nameKey([r.to], target)])),
+    columns: inOrder(table.renamed.map((r) => [from(r.from), plainKey(r.to, target.engine)])),
     onlyRows: table.onlyRows,
     slices: table.slices && [from(table.slices.by), table.slices.size],
     totals: inOrder(table.totals.map((t) => ({ by: from(t.by), size: t.size, sum: t.sum.map(from).sort(), tolerance: t.tolerance }))),
@@ -1825,9 +1856,9 @@ function findTables(mapping, table, target) {
   const [from, to] = [keyOf("source", table), target === undefined ? undefined : keyOf("target", target)];
   return mapping.groups.flatMap((g) => g.tables).filter((t) => t.sourceKey === from && (to === undefined || t.targetKey === to));
 }
-function targetColumn(table, column, source) {
-  const key = nameKey([column], source);
-  return table.renamed.find((r) => nameKey([r.from], source) === key)?.to ?? column;
+function targetColumn(table, column, source, target = source) {
+  const key = plainKey(column, source);
+  return table.renamed.find((r) => plainKey(r.from, source) === key)?.to ?? carryName(column, source, target);
 }
 function readMapping(file, workspace) {
   const shown = path2.basename(file);
@@ -1879,8 +1910,8 @@ function readMapping(file, workspace) {
       fail([which], "sqlite needs the path of the file.");
     if (engine !== "sqlite" && dbPath)
       fail([which, "path"], "Only sqlite has a path.");
-    if (engine !== "snowflake" && database)
-      fail([which, "database"], "Only snowflake has a database.");
+    if (!HAS_DATABASE.has(engine) && database)
+      fail([which, "database"], `${engine} has no database in front of its schemas. Only ${[...HAS_DATABASE].join(", ")} have one.`);
     if (schemas && which === "target")
       fail([which, "schemas"], "Only the source has schemas: they say which objects have to be accounted for.");
     if (schemas && engine === "sqlite")
@@ -1898,6 +1929,7 @@ function readMapping(file, workspace) {
   };
   const source = side("source");
   const target = side("target");
+  hash.update("\x00").update(stable([placeOf(source), placeOf(target)]));
   if (source.engine === "sqlite" !== (target.engine === "sqlite")) {
     fail(["target", "engine"], "SQLite can only be compared with SQLite.");
   }
@@ -1908,10 +1940,11 @@ function readMapping(file, workspace) {
   const tableName = (which, text, at2) => {
     const { engine } = raw[which];
     const parts = name(text, engine, at2);
-    return parts.length > (engine === "snowflake" ? 3 : 2) ? fail(at2, `'${text}' has too many parts for a table in ${engine}.`) : complete(which, parts);
+    return parts.length > (HAS_DATABASE.has(engine) ? 3 : 2) ? fail(at2, `'${text}' has too many parts for a table in ${engine}.`) : complete(which, parts);
   };
   const sourceKey = (parts) => nameKey(parts, source.engine);
   const targetKey = (parts) => nameKey(parts, target.engine);
+  const sourceColumn = (name2) => plainKey(name2, source.engine);
   const readLoad = (load, at2) => {
     if (load.mode === "full") {
       const extra = load.changed_by !== undefined ? "changed_by" : load.full_check !== undefined ? "full_check" : undefined;
@@ -1975,7 +2008,7 @@ function readMapping(file, workspace) {
       })
     };
     for (const which of ["source", "target"]) {
-      const problem = t.only_rows?.[which] && problemInSql(t.only_rows[which]);
+      const problem = t.only_rows?.[which] && problemInSql(t.only_rows[which], raw[which].engine);
       if (problem)
         fail([...at2, "only_rows", which], `This condition cannot be used: ${problem}`);
     }
@@ -1991,18 +2024,18 @@ function readMapping(file, workspace) {
       fail([...at2, "final_check"], `The depth is '${table.depth}' already, so the final check cannot do less.`);
     if (table.key.length === 0 && table.expected.some((e) => e.change))
       fail([...at2, "expected"], "A kind of change can only be seen with a key: without it, nobody knows which rows belong together.");
-    once(table.key, (k) => sourceKey([k.column]), (i) => [...at2, "key", i], (k) => `${k.column} is in the key twice.`);
-    once(table.renamed, (r) => sourceKey([r.from]), () => [...at2, "columns"], (r) => `${r.from} is there twice.`);
-    once(table.renamed, (r) => targetKey([r.to]), () => [...at2, "columns"], (r) => `Two columns become ${r.to}.`);
+    once(table.key, (k) => sourceColumn(k.column), (i) => [...at2, "key", i], (k) => `${k.column} is in the key twice.`);
+    once(table.renamed, (r) => sourceColumn(r.from), () => [...at2, "columns"], (r) => `${r.from} is there twice.`);
+    once(table.renamed, (r) => plainKey(r.to, target.engine), () => [...at2, "columns"], (r) => `Two columns become ${r.to}.`);
     once(table.expected, (e) => e.id, (i) => [...at2, "expected", i, "id"], (e) => `'${e.id}' is there twice.`);
-    const pairs = table.expected.flatMap((e, i) => (e.pairs ?? []).map((p, j) => ({ key: JSON.stringify([sourceKey([e.column]), typeof p.from, p.from]), at: [...at2, "expected", i, "pairs", j], from: p.from })));
+    const pairs = table.expected.flatMap((e, i) => (e.pairs ?? []).map((p, j) => ({ key: JSON.stringify([sourceColumn(e.column), typeof p.from, p.from]), at: [...at2, "expected", i, "pairs", j], from: p.from })));
     once(pairs, (p) => p.key, (i) => pairs[i].at, (p) => `There are two pairs for ${JSON.stringify(p.from)} in this column.`);
     const changes = table.expected.filter((e) => e.change);
-    once(changes, (e) => `${sourceKey([e.column])} ${e.change}`, () => [...at2, "expected"], (e) => `[${e.change}] is there twice for ${e.column}.`);
+    once(changes, (e) => `${sourceColumn(e.column)} ${e.change}`, () => [...at2, "expected"], (e) => `[${e.change}] is there twice for ${e.column}.`);
     const grouped = [...table.key.map((k) => k.column), ...table.slices ? [table.slices.by] : [], ...table.totals.flatMap((x) => x.size ? [x.by] : [])];
     const summed = table.totals.flatMap((x) => x.sum);
     for (const [i, e] of table.expected.entries()) {
-      const isIn = (columns) => columns.some((c) => sourceKey([c]) === sourceKey([e.column]));
+      const isIn = (columns) => columns.some((c) => sourceColumn(c) === sourceColumn(e.column));
       if (isIn(grouped))
         fail([...at2, "expected", i], `${e.column} is expected to change, so it cannot be in 'key', in 'slices', or be the date in 'totals'. Use another column there.`);
       if (e.pairs && isIn(summed))
@@ -2010,7 +2043,7 @@ function readMapping(file, workspace) {
     }
     return table;
   };
-  const readSql = (file2, at2) => {
+  const readSql = (file2, engine, at2) => {
     let sql;
     try {
       sql = readInputFile(path2.resolve(folder, file2), workspace);
@@ -2021,7 +2054,7 @@ function readMapping(file, workspace) {
     const query = sql.replace(/;(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*$/, "").trim();
     if (!/^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*(?:select|with)\b/i.test(query))
       fail(at2, `'${file2}' has to be one query that starts with SELECT or WITH.`);
-    const problem = problemInSql(query);
+    const problem = problemInSql(query, engine);
     return problem ? fail(at2, `'${file2}' cannot be used: ${problem}`) : query;
   };
   const groups = raw.groups.map((g, gi) => {
@@ -2044,12 +2077,12 @@ function readMapping(file, workspace) {
       })),
       figures: (g.figures ?? []).map((f, i) => ({
         name: f.name,
-        sourceSql: readSql(f.source_sql, [...at2, "figures", i, "source_sql"]),
-        targetSql: readSql(f.target_sql, [...at2, "figures", i, "target_sql"]),
+        sourceSql: readSql(f.source_sql, source.engine, [...at2, "figures", i, "source_sql"]),
+        targetSql: readSql(f.target_sql, target.engine, [...at2, "figures", i, "target_sql"]),
         tolerance: f.tolerance ?? 0
       }))
     };
-    const place = (e) => [e.table.sourceKey, e.table.targetKey, nameKey([e.column], source.engine)];
+    const place = (e) => [e.table.sourceKey, e.table.targetKey, sourceColumn(e.column)];
     group.sha = shaOf({ relations: inOrder(group.relations.map((r) => [place(r.child), place(r.parent)])), figures: inOrder(group.figures) });
     return group;
   });
@@ -2073,11 +2106,11 @@ function readMapping(file, workspace) {
   }
   once(outOfScope, (o) => sourceKey(o.name), () => ["out_of_scope"], (o) => `${o.label} is there twice.`);
   for (const { table, at: at2 } of all) {
-    const skipped = new Set(table.skipped.map((s) => sourceKey([s.column])));
-    const used = namedColumns(table).find((c) => skipped.has(sourceKey([c])));
+    const skipped = new Set(table.skipped.map((s) => sourceColumn(s.column)));
+    const used = namedColumns(table).find((c) => skipped.has(sourceColumn(c)));
     if (used)
       fail(at2, `${used} is out of scope, and used here.`);
-    fingerprint(table, raw);
+    fingerprint(table, source, target, [raw.source.path, raw.target.path]);
   }
   const manualChecks = (raw.manual_checks ?? []).map((m, i) => {
     const at2 = ["manual_checks", i, "object"];
@@ -2110,12 +2143,12 @@ function checksOf(group) {
   ];
   return checks.map((check, i) => ({ ...check, id: `c${i + 1}` }));
 }
-var sideOf = (table, which, mapping) => which === "source" ? { name: table.from, column: (c) => c, onlyRows: table.onlyRows?.source } : { name: table.to, column: (c) => targetColumn(table, c, mapping.source.engine), onlyRows: table.onlyRows?.target };
+var sideOf = (table, which, mapping) => which === "source" ? { name: table.from, column: (c) => c, onlyRows: table.onlyRows?.source } : { name: table.to, column: (c) => targetColumn(table, c, mapping.source.engine, mapping.target.engine), onlyRows: table.onlyRows?.target };
 var DATE_LENGTH = { year: 4, month: 7, day: 10 };
 var dateLength = (size) => DATE_LENGTH[size];
 var partOf = (value) => value === null ? NO_VALUE : typeof value === "boolean" ? String(Number(value)) : String(value);
 function rename(parts, table, column, engine) {
-  const pairs = table.expected.filter((e) => nameKey([e.column], engine) === nameKey([column], engine)).flatMap((e) => e.pairs ?? []);
+  const pairs = table.expected.filter((e) => plainKey(e.column, engine) === plainKey(column, engine)).flatMap((e) => e.pairs ?? []);
   if (pairs.length === 0)
     return parts;
   const names = new Map(pairs.map((p) => [partOf(p.from), partOf(p.to)]));
@@ -2135,22 +2168,30 @@ var same = (a, b, tolerance) => {
   const [x, y] = [readDecimal(a), readDecimal(b)];
   return x && y ? sameNumber(x, y, tolerance) : a.trim() === b.trim();
 };
+var isCount = (text) => text !== undefined && /^\d+$/.test(text.trim());
+var isAmount = (text) => text !== undefined && (text.trim() === "" || readDecimal(text) !== undefined);
+function isMeasured(check, parts) {
+  const isWhole = check.kind === "relation" || check.kind === "left-out" || check.kind === "counts" && !check.table.slices;
+  if (isWhole && !parts.has(""))
+    return false;
+  return [...parts.values()].every((numbers) => {
+    if (check.kind === "relation")
+      return isCount(numbers.broken);
+    if (check.kind === "figure")
+      return isAmount(numbers.value);
+    if (!isCount(numbers.rows))
+      return false;
+    if (check.kind === "counts")
+      return check.table.key.length === 0 || isCount(numbers.keys) || BigInt(numbers.rows) === 0n && isAmount(numbers.keys ?? "");
+    return check.kind !== "totals" || check.total.sum.every((_, i) => isAmount(numbers[`sum${i + 1}`]));
+  });
+}
 function compareCheck(check, source, target, engine) {
   let [before, after] = [source.get(check.id), target.get(check.id)];
   if (!before || !after)
     return;
-  if (check.kind === "relation") {
-    const [bVal, aVal] = [before.get("")?.broken, after.get("")?.broken];
-    if (bVal === undefined || aVal === undefined || !/^\d+$/.test(bVal.trim()) || !/^\d+$/.test(aVal.trim()))
-      return;
-  } else if (check.kind === "left-out") {
-    const bRows = before.get("")?.rows;
-    if (bRows === undefined || !/^\d+$/.test(bRows.trim()))
-      return;
-  } else if (check.kind === "counts" && !check.table.slices) {
-    if (before.get("")?.rows === undefined || after.get("")?.rows === undefined)
-      return;
-  }
+  if (!isMeasured(check, before) || !isMeasured(check, after))
+    return;
   if (check.kind === "totals")
     before = rename(before, check.table, check.total.by, engine);
   const tolerance = check.kind === "totals" ? check.total.tolerance : check.kind === "figure" ? check.figure.tolerance : 0;
@@ -2167,6 +2208,8 @@ function compareCheck(check, source, target, engine) {
         differences.push({ part, measure, source: a[measure], target: b[measure] });
     }
   }
+  if (check.kind === "figure" && differences.length === 0 && [...before.values()].some((a) => a.value.trim() === ""))
+    return;
   return { parts: parts.length, differences };
 }
 
@@ -2277,31 +2320,83 @@ function renderReport(report) {
 }
 
 // src/reconcile/sql.ts
-var DATE_FORMATS = { date: "YYYY-MM-DD", timestamp: "YYYY-MM-DD HH24:MI:SS" };
-var HEX = "XXXXXXXXXXXX";
+var DIGITS = 12;
+var HEX = "X".repeat(DIGITS);
+var bars = (parts, between = " ") => parts.join(`${between}|| `);
+var ISO = { date: "YYYY-MM-DD", timestamp: "YYYY-MM-DD HH24:MI:SS" };
+var isoSlice = (size) => "YYYY-MM-DD".slice(0, dateLength(size));
+var PERCENT_SLICES = { year: "%Y", month: "%Y-%m", day: "%Y-%m-%d" };
+var textWith = (formats, format, plain) => (c, type) => type === "char" ? `RTRIM(${plain(c)})` : formats[type] ? format(c, formats[type]) : plain(c);
+var exact = (text) => `CONVERT(${text} USING utf8mb4) COLLATE utf8mb4_0900_bin`;
 var DIALECTS = {
   oracle: {
-    text: (c, type) => type === "char" ? `RTRIM(${c})` : DATE_FORMATS[type] ? `TO_CHAR(${c}, '${DATE_FORMATS[type]}')` : `TO_CHAR(${c})`,
+    text: (c, type) => type === "char" ? `RTRIM(${c})` : ISO[type] ? `TO_CHAR(${c}, '${ISO[type]}')` : `TO_CHAR(${c})`,
+    slice: (c, size) => `TO_CHAR(${c}, '${isoSlice(size)}')`,
     number: (e) => `TO_CHAR(${e}, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''')`,
-    checksum: (t) => `SUM(TO_NUMBER(SUBSTR(RAWTOHEX(STANDARD_HASH(CONVERT(${t}, 'AL32UTF8'), 'MD5')), 1, ${HEX.length}), '${HEX}'))`,
+    concat: bars,
+    length: (t) => `TO_CHAR(LENGTH(${t}))`,
+    checksum: (t) => `SUM(TO_NUMBER(SUBSTR(RAWTOHEX(STANDARD_HASH(CONVERT(${t}, 'AL32UTF8'), 'MD5')), 1, ${DIGITS}), '${HEX}'))`,
     noTable: " FROM DUAL"
   },
   snowflake: {
-    text: (c, type) => `NULLIF(${type === "char" ? `RTRIM(${c})` : DATE_FORMATS[type] ? `TO_VARCHAR(${c}, '${DATE_FORMATS[type]}')` : `TO_VARCHAR(${c})`}, '')`,
+    text: (c, type) => type === "char" ? `RTRIM(${c})` : ISO[type] ? `TO_VARCHAR(${c}, '${ISO[type]}')` : `TO_VARCHAR(${c})`,
+    slice: (c, size) => `TO_CHAR(${c}, '${isoSlice(size)}')`,
     number: (e) => `COALESCE(TO_VARCHAR(${e}), '')`,
-    checksum: (t) => `SUM(TO_NUMBER(UPPER(SUBSTR(MD5(${t}), 1, ${HEX.length})), '${HEX}'))`,
+    concat: bars,
+    length: (t) => `TO_VARCHAR(LENGTH(${t}))`,
+    checksum: (t) => `SUM(TO_NUMBER(UPPER(SUBSTR(MD5(${t}), 1, ${DIGITS})), '${HEX}'))`,
+    noTable: ""
+  },
+  postgres: {
+    text: textWith(ISO, (c, format) => `TO_CHAR(${c}, '${format}')`, (c) => `CAST(${c} AS text)`),
+    slice: (c, size) => `TO_CHAR(${c}, '${isoSlice(size)}')`,
+    number: (e) => `COALESCE(CAST(${e} AS text), '')`,
+    concat: bars,
+    length: (t) => `CAST(LENGTH(${t}) AS text)`,
+    checksum: (t) => `SUM(('x' || SUBSTR(MD5(CONVERT_TO(${t}, 'UTF8')), 1, ${DIGITS}))::bit(${DIGITS * 4})::bigint)`,
+    noTable: ""
+  },
+  mysql: {
+    text: (c, type) => exact(textWith({ date: "%Y-%m-%d", timestamp: "%Y-%m-%d %H:%i:%s" }, (x, format) => `DATE_FORMAT(${x}, '${format}')`, (x) => x)(c, type)),
+    slice: (c, size) => exact(`DATE_FORMAT(${c}, '${PERCENT_SLICES[size]}')`),
+    number: (e) => `COALESCE(CAST(${e} AS CHAR), '')`,
+    concat: (parts, between = " ") => `CONCAT(${parts.join(`,${between}`)})`,
+    length: (t) => `CAST(CHAR_LENGTH(${t}) AS CHAR)`,
+    checksum: (t) => `SUM(CAST(CONV(SUBSTRING(MD5(CONVERT(${t} USING utf8mb4)), 1, ${DIGITS}), 16, 10) AS DECIMAL(38, 0)))`,
+    noTable: ""
+  },
+  duckdb: {
+    text: textWith({ date: "%Y-%m-%d", timestamp: "%Y-%m-%d %H:%M:%S" }, (c, format) => `STRFTIME(CAST(${c} AS TIMESTAMP), '${format}')`, (c) => `CAST(${c} AS VARCHAR)`),
+    slice: (c, size) => `STRFTIME(CAST(${c} AS TIMESTAMP), '${PERCENT_SLICES[size]}')`,
+    number: (e) => `COALESCE(CAST(${e} AS VARCHAR), '')`,
+    concat: bars,
+    length: (t) => `CAST(LENGTH(${t}) AS VARCHAR)`,
+    checksum: (t) => `SUM(CAST(('0x' || SUBSTR(MD5(${t}), 1, ${DIGITS})) AS UBIGINT))`,
     noTable: ""
   }
 };
 var quoteText = (text) => `'${text.replaceAll("'", "''")}'`;
-var keyText = (parts) => parts.map((p) => `CASE WHEN ${p} IS NULL THEN 'N' ELSE 'V' || ${p} END`).join(`
-    || CHR(31) || `);
+var keyText = (columns, sql) => {
+  const parts = columns.map((c) => `CASE WHEN ${c} IS NULL THEN 'N' ELSE ${sql.concat(["'V'", sql.length(c), "':'", c])} END`);
+  return parts.length === 1 ? parts[0] : sql.concat(parts.flatMap((p, i) => i > 0 ? ["'|'", p] : [p]), `
+    `);
+};
 var where = (only) => only ? ` WHERE (
 ${only.replace(/\n\s*\n/g, `
 `).trim()}
 )` : "";
 var brokenRows = (child, parent) => ` FROM ${child.table} C${where(child.only) || " WHERE 1 = 1"} AND C.${child.column} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${parent.table} P${where(parent.only) || " WHERE 1 = 1"} AND P.${parent.column} = C.${child.column})`;
-function select(check, which, mapping, sql) {
+var DONE = "__done__";
+var DONE_RESULT = "ok=1";
+function select(check, which, mapping) {
+  const engine = mapping[which].engine;
+  const sql = DIALECTS[engine];
+  const isWithOracle = mapping.source.engine === "oracle" || mapping.target.engine === "oracle";
+  const text = (column2, type) => isWithOracle && engine !== "oracle" ? `NULLIF(${sql.text(column2, type)}, '')` : sql.text(column2, type);
+  const name = (parts) => quoteName(parts, engine);
+  const measure = (label, expression) => sql.concat([`'${label}='`, sql.number(expression)]);
+  const together = (measures) => measures.length === 1 ? measures[0] : sql.concat(measures, `
+  `);
   const row = (part, result, rest) => `SELECT ${quoteText(check.id)} AS CHECK_ID,
   ${part} AS PART,
   ${result} AS RESULT
@@ -2309,36 +2404,33 @@ function select(check, which, mapping, sql) {
   if (check.kind === "figure") {
     const query = (which === "source" ? check.figure.sourceSql : check.figure.targetSql).replace(/\n\s*\n/g, `
 `);
-    return row(sql.text("PART", "text"), `'value=' || ${sql.number("RESULT")}`, ` FROM (
+    return row(text("PART", "text"), measure("value", "RESULT"), ` FROM (
 ${query}
 ) FIGURE`);
   }
   if (check.kind === "relation") {
     const { child, parent } = check.relation;
     const [c, p] = [sideOf(child.table, which, mapping), sideOf(parent.table, which, mapping)];
-    const [childColumn, parentColumn] = [quoteName([c.column(child.column)]), quoteName([p.column(parent.column)])];
-    return row("''", `'broken=' || ${sql.number("COUNT(*)")}`, brokenRows({ table: quoteName(c.name), column: childColumn, only: c.onlyRows }, { table: quoteName(p.name), column: parentColumn, only: p.onlyRows }));
+    return row("''", measure("broken", "COUNT(*)"), brokenRows({ table: name(c.name), column: name([c.column(child.column)]), only: c.onlyRows }, { table: name(p.name), column: name([p.column(parent.column)]), only: p.onlyRows }));
   }
   const side = sideOf(check.table, which, mapping);
-  const column = (c) => quoteName([side.column(c)]);
-  const all = ` FROM ${quoteName(side.name)}`;
+  const column = (c) => name([side.column(c)]);
+  const all = ` FROM ${name(side.name)}`;
   const from = `${all}${where(side.onlyRows)}`;
-  const slice = (by2, size) => `TO_CHAR(${column(by2)}, '${"YYYY-MM-DD".slice(0, dateLength(size))}')`;
-  const rows = `'rows=' || ${sql.number("COUNT(*)")}`;
+  const rows = measure("rows", "COUNT(*)");
   if (check.kind === "left-out")
     return row("''", rows, all);
+  const each = (by, measures) => {
+    const part = `COALESCE(${by}, '${NO_VALUE}')`;
+    return row(part, together(measures), `${from} GROUP BY ${engine === "mysql" ? part : by}`);
+  };
   if (check.kind === "counts") {
     const { key, slices } = check.table;
-    const keys = key.length > 0 ? `
-  || ';keys=' || ${sql.number(sql.checksum(keyText(key.map((k) => sql.text(column(k.column), k.type)))))}` : "";
-    const by2 = slices && slice(slices.by, slices.size);
-    return row(by2 ? `COALESCE(${by2}, '${NO_VALUE}')` : "''", `${rows}${keys}`, `${from}${by2 ? ` GROUP BY ${by2}` : ""}`);
+    const measures = [rows, ...key.length > 0 ? [measure(";keys", sql.checksum(keyText(key.map((k) => text(column(k.column), k.type)), sql)))] : []];
+    return slices ? each(sql.slice(column(slices.by), slices.size), measures) : row("''", together(measures), from);
   }
   const { total } = check;
-  const by = total.size ? slice(total.by, total.size) : sql.text(column(total.by), "text");
-  const sums = total.sum.map((s, i) => `
-  || ';sum${i + 1}=' || ${sql.number(`SUM(${column(s)})`)}`).join("");
-  return row(`COALESCE(${by}, '${NO_VALUE}')`, `${rows}${sums}`, `${from} GROUP BY ${by}`);
+  return each(total.size ? sql.slice(column(total.by), total.size) : text(column(total.by), "text"), [rows, ...total.sum.map((s, i) => measure(`;sum${i + 1}`, `SUM(${column(s)})`))]);
 }
 var END = "end";
 var NOTHING = "-";
@@ -2354,21 +2446,24 @@ function readTracking(text) {
 }
 function writeSql(mapping, group, which, tracking = {}) {
   const engine = mapping[which].engine;
-  const sql = DIALECTS[engine];
+  const { noTable } = DIALECTS[engine];
   const checks = checksOf(group);
   const what = (c) => c.kind === "relation" ? c.relation.label : c.kind === "figure" ? c.figure.name : c.table.label;
   return `-- ${group.name}: the ${which} (${engine}), for the mapping ${mapping.sha}.
 -- It only reads. Save the whole result as CSV with its header, as ${group.name}.${which}.csv.
 -- The last line has to be '${END}'. Without it, the client has cut the result off.
-${tracking.run ? `-- Run ${printable(tracking.run)}.
+${engine === "mysql" ? `-- It needs MySQL 8.0.17 or newer.
+` : ""}${tracking.run ? `-- Run ${printable(tracking.run)}.
 ` : ""}${tracking.cutOff ? `-- Read the database as of ${printable(tracking.cutOff)}: with a query as of that moment, a copy that stands still, or while nothing is written.
 ` : ""}SELECT CHECK_ID, PART, RESULT FROM (
 ${checks.map((c) => `-- ${c.kind}: ${printable(what(c))}
-${select(c, which, mapping, sql)}`).join(`
+${select(c, which, mapping)}
+UNION ALL
+SELECT ${quoteText(c.id)} AS CHECK_ID, '${DONE}' AS PART, '${DONE_RESULT}' AS RESULT${noTable}`).join(`
 UNION ALL
 `)}
 UNION ALL
-SELECT '${END}' AS CHECK_ID, '' AS PART, ${quoteText(writeTracking(mapping.sha, group.name, which, tracking))} AS RESULT${sql.noTable}
+SELECT '${END}' AS CHECK_ID, '' AS PART, ${quoteText(writeTracking(mapping.sha, group.name, which, tracking))} AS RESULT${noTable}
 ) MEASURED
 ORDER BY CASE WHEN CHECK_ID = '${END}' THEN 1 ELSE 0 END, CHECK_ID, PART;
 `;
@@ -2383,9 +2478,164 @@ var DYNAMIC_ORACLE = "(^|[^A-Z0-9_$#])(EXECUTE[[:space:]]+IMMEDIATE|EXECUTE[[:sp
 var DYNAMIC = /(?:^|[^A-Z0-9_$#])(?:EXECUTE\s+IMMEDIATE|DBMS_SQL)(?:[^A-Z0-9_$#]|$)/i;
 var NOT_LISTED = ["INDEX", "INDEX PARTITION", "INDEX SUBPARTITION", "TABLE PARTITION", "TABLE SUBPARTITION", "LOB", "LOB PARTITION", "LOB SUBPARTITION", "JOB", "DATABASE LINK"];
 var SYSTEM_OWNERS = ["SYS", "SYSTEM", "PUBLIC"];
-function writeInventorySql(schemas) {
+var DYNAMIC_POSTGRES = "(^|[^a-z0-9_$])execute([^a-z0-9_$]|$)";
+var DYNAMIC_MYSQL = "(^|[^a-z0-9_$])prepare([^a-z0-9_$]|$)";
+function postgresDictionary(owners) {
+  const text = (e) => `CAST(${e} AS text)`;
+  const kindOf = (c) => `CASE ${c}.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END`;
+  const inSchemas = (n) => `${n}.nspname IN (${owners})`;
+  const tables = "pg_catalog.pg_class C JOIN pg_catalog.pg_namespace N ON N.oid = C.relnamespace";
+  const withRows = "C.relkind IN ('r', 'p', 'f', 'v', 'm') AND NOT C.relispartition";
+  const notOfExtension = (oid, catalog) => `NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend E WHERE E.classid = 'pg_catalog.${catalog}'::regclass AND E.objid = ${oid} AND E.deptype = 'e')`;
+  return {
+    position: "CAST(COALESCE(NULLIF(POS, ''), '0') AS integer)",
+    notes: ["PostgreSQL does not know which tables a function reads, or which jobs run outside of it. Add that with 'reconcile lineage --manual'.", "Objects of extensions are not listed."],
+    items: [
+      { item: "object", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("C.relname"), KIND: kindOf("C") }, from: `${tables} WHERE ${inSchemas("N")} AND C.relkind IN ('r', 'p', 'f', 'v', 'm', 'S') AND NOT C.relispartition AND ${notOfExtension("C.oid", "pg_class")}` },
+      { item: "object", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("P.proname"), KIND: "CASE P.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END" }, from: `pg_catalog.pg_proc P JOIN pg_catalog.pg_namespace N ON N.oid = P.pronamespace WHERE ${inSchemas("N")} AND ${notOfExtension("P.oid", "pg_proc")}`, distinct: true },
+      { item: "object", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("T.tgname"), KIND: "'TRIGGER'" }, from: `pg_catalog.pg_trigger T JOIN pg_catalog.pg_class C ON C.oid = T.tgrelid JOIN pg_catalog.pg_namespace N ON N.oid = C.relnamespace WHERE ${inSchemas("N")} AND NOT T.tgisinternal`, distinct: true },
+      { item: "column", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("C.relname"), KIND: "pg_catalog.format_type(A.atttypid, A.atttypmod)", PART: text("A.attname"), POS: text("A.attnum"), DETAIL: "CASE WHEN A.attnotnull THEN 'N' ELSE 'Y' END" }, from: `${tables} JOIN pg_catalog.pg_attribute A ON A.attrelid = C.oid WHERE ${inSchemas("N")} AND ${withRows} AND A.attnum > 0 AND NOT A.attisdropped` },
+      {
+        item: "key",
+        values: { OWNER: text("N.nspname"), OBJECT_NAME: text("C.relname"), KIND: "CASE K.contype WHEN 'p' THEN 'P' WHEN 'u' THEN 'U' ELSE 'R' END", PART: text("A.attname"), POS: text("X.pos"), DETAIL: text("K.conname"), REF_OWNER: `COALESCE(${text("RN.nspname")}, '')`, REF_NAME: `COALESCE(${text("RC.relname")}, '')`, REF_PART: `COALESCE(${text("RA.attname")}, '')` },
+        from: `${tables} JOIN pg_catalog.pg_constraint K ON K.conrelid = C.oid AND K.contype IN ('p', 'u', 'f')
+ CROSS JOIN LATERAL unnest(K.conkey) WITH ORDINALITY AS X(attnum, pos)
+ JOIN pg_catalog.pg_attribute A ON A.attrelid = C.oid AND A.attnum = X.attnum
+ LEFT JOIN pg_catalog.pg_class RC ON RC.oid = K.confrelid
+ LEFT JOIN pg_catalog.pg_namespace RN ON RN.oid = RC.relnamespace
+ LEFT JOIN pg_catalog.pg_attribute RA ON RA.attrelid = K.confrelid AND RA.attnum = K.confkey[X.pos]
+ WHERE ${inSchemas("N")} AND NOT C.relispartition`
+      },
+      {
+        item: "dependency",
+        values: { OWNER: text("N.nspname"), OBJECT_NAME: text("C.relname"), KIND: kindOf("C"), REF_OWNER: text("RN.nspname"), REF_NAME: text("RC.relname"), REF_KIND: kindOf("RC") },
+        from: `${tables} JOIN pg_catalog.pg_rewrite R ON R.ev_class = C.oid
+ JOIN pg_catalog.pg_depend D ON D.classid = 'pg_catalog.pg_rewrite'::regclass AND D.objid = R.oid AND D.refclassid = 'pg_catalog.pg_class'::regclass AND D.refobjid <> C.oid
+ JOIN pg_catalog.pg_class RC ON RC.oid = D.refobjid
+ JOIN pg_catalog.pg_namespace RN ON RN.oid = RC.relnamespace
+ WHERE (${inSchemas("N")} OR ${inSchemas("RN")}) AND RN.nspname NOT IN ('pg_catalog', 'information_schema')`,
+        distinct: true
+      },
+      {
+        item: "dependency",
+        values: { OWNER: text("N.nspname"), OBJECT_NAME: text("C.relname"), KIND: kindOf("C"), REF_OWNER: text("RN.nspname"), REF_NAME: text("RP.proname"), REF_KIND: "'FUNCTION'" },
+        from: `${tables} JOIN pg_catalog.pg_rewrite R ON R.ev_class = C.oid
+ JOIN pg_catalog.pg_depend D ON D.classid = 'pg_catalog.pg_rewrite'::regclass AND D.objid = R.oid AND D.refclassid = 'pg_catalog.pg_proc'::regclass
+ JOIN pg_catalog.pg_proc RP ON RP.oid = D.refobjid
+ JOIN pg_catalog.pg_namespace RN ON RN.oid = RP.pronamespace
+ WHERE (${inSchemas("N")} OR ${inSchemas("RN")}) AND RN.nspname NOT IN ('pg_catalog', 'information_schema')`,
+        distinct: true
+      },
+      { item: "dependency", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("T.tgname"), KIND: "'TRIGGER'", REF_OWNER: text("N.nspname"), REF_NAME: text("C.relname"), REF_KIND: kindOf("C") }, from: `${tables} JOIN pg_catalog.pg_trigger T ON T.tgrelid = C.oid WHERE ${inSchemas("N")} AND NOT T.tgisinternal`, distinct: true },
+      { item: "dynamic", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("P.proname"), KIND: "CASE P.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END" }, from: `pg_catalog.pg_proc P JOIN pg_catalog.pg_namespace N ON N.oid = P.pronamespace WHERE ${inSchemas("N")} AND P.prosrc ~* ${quoteText(DYNAMIC_POSTGRES)} AND ${notOfExtension("P.oid", "pg_proc")}`, distinct: true },
+      { item: "link", values: { OWNER: "'PUBLIC'", OBJECT_NAME: text("S.srvname"), KIND: "'DATABASE LINK'" }, from: "pg_catalog.pg_foreign_server S" },
+      { item: "right", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("C.relname"), KIND: "'GRANT'" }, from: `${tables} WHERE ${inSchemas("N")} AND ${withRows} AND C.relacl IS NOT NULL` },
+      { item: "right", values: { OWNER: text("N.nspname"), OBJECT_NAME: text("C.relname"), KIND: "'POLICY'" }, from: `${tables} JOIN pg_catalog.pg_policy Y ON Y.polrelid = C.oid WHERE ${inSchemas("N")}`, distinct: true }
+    ]
+  };
+}
+function mysqlDictionary(owners) {
+  const text = (e) => `CONVERT(${e} USING utf8mb4) COLLATE utf8mb4_0900_bin`;
+  const from = (table, alias, schema = "TABLE_SCHEMA") => `information_schema.${table} ${alias} WHERE ${alias}.${schema} IN (${owners})`;
+  const kind = (type) => text(`CASE ${type} WHEN 'BASE TABLE' THEN 'TABLE' ELSE 'VIEW' END`);
+  return {
+    position: "CAST(COALESCE(NULLIF(POS, ''), '0') AS UNSIGNED)",
+    notes: ["It needs MySQL 8.0.17 or newer.", "MySQL does not know which tables a procedure or a function reads. Add that with 'reconcile lineage --manual'."],
+    items: [
+      { item: "object", values: { OWNER: text("T.TABLE_SCHEMA"), OBJECT_NAME: text("T.TABLE_NAME"), KIND: kind("T.TABLE_TYPE") }, from: from("TABLES", "T") },
+      { item: "object", values: { OWNER: text("R.ROUTINE_SCHEMA"), OBJECT_NAME: text("R.ROUTINE_NAME"), KIND: text("R.ROUTINE_TYPE") }, from: from("ROUTINES", "R", "ROUTINE_SCHEMA") },
+      { item: "object", values: { OWNER: text("G.TRIGGER_SCHEMA"), OBJECT_NAME: text("G.TRIGGER_NAME"), KIND: "'TRIGGER'" }, from: from("TRIGGERS", "G", "TRIGGER_SCHEMA") },
+      { item: "job", values: { OWNER: text("E.EVENT_SCHEMA"), OBJECT_NAME: text("E.EVENT_NAME"), KIND: "'JOB'" }, from: from("EVENTS", "E", "EVENT_SCHEMA") },
+      { item: "column", values: { OWNER: text("C.TABLE_SCHEMA"), OBJECT_NAME: text("C.TABLE_NAME"), KIND: text("C.COLUMN_TYPE"), PART: text("C.COLUMN_NAME"), POS: text("C.ORDINAL_POSITION"), DETAIL: text("CASE C.IS_NULLABLE WHEN 'NO' THEN 'N' ELSE 'Y' END") }, from: from("COLUMNS", "C") },
+      {
+        item: "key",
+        values: { OWNER: text("K.TABLE_SCHEMA"), OBJECT_NAME: text("K.TABLE_NAME"), KIND: text("CASE S.CONSTRAINT_TYPE WHEN 'PRIMARY KEY' THEN 'P' WHEN 'UNIQUE' THEN 'U' ELSE 'R' END"), PART: text("K.COLUMN_NAME"), POS: text("K.ORDINAL_POSITION"), DETAIL: text("K.CONSTRAINT_NAME"), REF_OWNER: text("COALESCE(K.REFERENCED_TABLE_SCHEMA, '')"), REF_NAME: text("COALESCE(K.REFERENCED_TABLE_NAME, '')"), REF_PART: text("COALESCE(K.REFERENCED_COLUMN_NAME, '')") },
+        from: `information_schema.KEY_COLUMN_USAGE K
+ JOIN information_schema.TABLE_CONSTRAINTS S ON S.CONSTRAINT_SCHEMA = K.CONSTRAINT_SCHEMA AND S.CONSTRAINT_NAME = K.CONSTRAINT_NAME AND S.TABLE_SCHEMA = K.TABLE_SCHEMA AND S.TABLE_NAME = K.TABLE_NAME
+ WHERE K.TABLE_SCHEMA IN (${owners}) AND S.CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')`
+      },
+      {
+        item: "dependency",
+        values: { OWNER: text("U.VIEW_SCHEMA"), OBJECT_NAME: text("U.VIEW_NAME"), KIND: "'VIEW'", REF_OWNER: text("U.TABLE_SCHEMA"), REF_NAME: text("U.TABLE_NAME"), REF_KIND: text("CASE T.TABLE_TYPE WHEN 'BASE TABLE' THEN 'TABLE' WHEN 'VIEW' THEN 'VIEW' ELSE '' END") },
+        from: `information_schema.VIEW_TABLE_USAGE U
+ LEFT JOIN information_schema.TABLES T ON T.TABLE_SCHEMA = U.TABLE_SCHEMA AND T.TABLE_NAME = U.TABLE_NAME
+ WHERE U.VIEW_SCHEMA IN (${owners}) OR U.TABLE_SCHEMA IN (${owners})`
+      },
+      { item: "dependency", values: { OWNER: text("F.TABLE_SCHEMA"), OBJECT_NAME: text("F.TABLE_NAME"), KIND: "'VIEW'", REF_OWNER: text("F.SPECIFIC_SCHEMA"), REF_NAME: text("F.SPECIFIC_NAME"), REF_KIND: "'FUNCTION'" }, from: from("VIEW_ROUTINE_USAGE", "F") },
+      { item: "dependency", values: { OWNER: text("G.TRIGGER_SCHEMA"), OBJECT_NAME: text("G.TRIGGER_NAME"), KIND: "'TRIGGER'", REF_OWNER: text("G.EVENT_OBJECT_SCHEMA"), REF_NAME: text("G.EVENT_OBJECT_TABLE"), REF_KIND: "'TABLE'" }, from: from("TRIGGERS", "G", "TRIGGER_SCHEMA") },
+      { item: "dynamic", values: { OWNER: text("R.ROUTINE_SCHEMA"), OBJECT_NAME: text("R.ROUTINE_NAME"), KIND: text("R.ROUTINE_TYPE") }, from: `${from("ROUTINES", "R", "ROUTINE_SCHEMA")} AND REGEXP_LIKE(R.ROUTINE_DEFINITION, ${quoteText(DYNAMIC_MYSQL)}, 'i')` },
+      { item: "right", values: { OWNER: text("P.TABLE_SCHEMA"), OBJECT_NAME: text("P.TABLE_NAME"), KIND: "'GRANT'" }, from: from("TABLE_PRIVILEGES", "P"), distinct: true }
+    ]
+  };
+}
+function duckdbDictionary(owners) {
+  const inSchemas = "database_name = CURRENT_DATABASE() AND schema_name IN";
+  const key = (type, kind, extra = {}) => ({
+    item: "key",
+    values: { OWNER: "K.schema_name", OBJECT_NAME: "K.table_name", KIND: `'${kind}'`, PART: "K.constraint_column_names[K.pos]", POS: "CAST(K.pos AS VARCHAR)", DETAIL: "CAST(K.constraint_index AS VARCHAR)", ...extra },
+    from: `(SELECT *, UNNEST(GENERATE_SERIES(1, LEN(constraint_column_names))) AS pos FROM duckdb_constraints() WHERE ${inSchemas} (${owners}) AND constraint_type = '${type}') K`
+  });
+  return {
+    position: "CAST(COALESCE(NULLIF(POS, ''), '0') AS INTEGER)",
+    notes: ["It needs DuckDB 1.2 or newer.", "DuckDB does not know which tables a view or a macro reads. Add that with 'reconcile lineage --manual'."],
+    items: [
+      { item: "object", values: { OWNER: "schema_name", OBJECT_NAME: "table_name", KIND: "'TABLE'" }, from: `duckdb_tables() WHERE ${inSchemas} (${owners}) AND NOT internal` },
+      { item: "object", values: { OWNER: "schema_name", OBJECT_NAME: "view_name", KIND: "'VIEW'" }, from: `duckdb_views() WHERE ${inSchemas} (${owners}) AND NOT internal` },
+      { item: "object", values: { OWNER: "schema_name", OBJECT_NAME: "sequence_name", KIND: "'SEQUENCE'" }, from: `duckdb_sequences() WHERE ${inSchemas} (${owners})` },
+      { item: "object", values: { OWNER: "schema_name", OBJECT_NAME: "function_name", KIND: "'FUNCTION'" }, from: `duckdb_functions() WHERE ${inSchemas} (${owners}) AND NOT internal`, distinct: true },
+      { item: "column", values: { OWNER: "schema_name", OBJECT_NAME: "table_name", KIND: "data_type", PART: "column_name", POS: "CAST(column_index AS VARCHAR)", DETAIL: "CASE WHEN is_nullable THEN 'Y' ELSE 'N' END" }, from: `duckdb_columns() WHERE ${inSchemas} (${owners}) AND NOT internal` },
+      key("PRIMARY KEY", "P"),
+      key("UNIQUE", "U"),
+      key("FOREIGN KEY", "R", { REF_OWNER: "K.schema_name", REF_NAME: "COALESCE(K.referenced_table, '')", REF_PART: "COALESCE(K.referenced_column_names[K.pos], '')" })
+    ]
+  };
+}
+function snowflakeDictionary(owners) {
+  const from = (view, alias, schema) => `INFORMATION_SCHEMA.${view} ${alias} WHERE ${alias}.${schema} IN (${owners})`;
+  return {
+    position: "TO_NUMBER(COALESCE(NULLIF(POS, ''), '0'))",
+    notes: [
+      "It reads INFORMATION_SCHEMA of the current database. Run USE DATABASE first.",
+      "Snowflake shows the columns of a key, who reads what, and tasks only elsewhere. Write the keys into the mapping, and add the rest with 'reconcile lineage'."
+    ],
+    items: [
+      { item: "object", values: { OWNER: "T.TABLE_SCHEMA", OBJECT_NAME: "T.TABLE_NAME", KIND: "CASE T.TABLE_TYPE WHEN 'VIEW' THEN 'VIEW' WHEN 'MATERIALIZED VIEW' THEN 'MATERIALIZED VIEW' ELSE 'TABLE' END" }, from: from("TABLES", "T", "TABLE_SCHEMA") },
+      { item: "object", values: { OWNER: "P.PROCEDURE_SCHEMA", OBJECT_NAME: "P.PROCEDURE_NAME", KIND: "'PROCEDURE'" }, from: from("PROCEDURES", "P", "PROCEDURE_SCHEMA"), distinct: true },
+      { item: "object", values: { OWNER: "F.FUNCTION_SCHEMA", OBJECT_NAME: "F.FUNCTION_NAME", KIND: "'FUNCTION'" }, from: from("FUNCTIONS", "F", "FUNCTION_SCHEMA"), distinct: true },
+      { item: "object", values: { OWNER: "S.SEQUENCE_SCHEMA", OBJECT_NAME: "S.SEQUENCE_NAME", KIND: "'SEQUENCE'" }, from: from("SEQUENCES", "S", "SEQUENCE_SCHEMA") },
+      { item: "column", values: { OWNER: "C.TABLE_SCHEMA", OBJECT_NAME: "C.TABLE_NAME", KIND: "C.DATA_TYPE", PART: "C.COLUMN_NAME", POS: "TO_VARCHAR(C.ORDINAL_POSITION)", DETAIL: "CASE C.IS_NULLABLE WHEN 'NO' THEN 'N' ELSE 'Y' END" }, from: from("COLUMNS", "C", "TABLE_SCHEMA") },
+      { item: "dynamic", values: { OWNER: "P.PROCEDURE_SCHEMA", OBJECT_NAME: "P.PROCEDURE_NAME", KIND: "'PROCEDURE'" }, from: `${from("PROCEDURES", "P", "PROCEDURE_SCHEMA")} AND (P.PROCEDURE_LANGUAGE <> 'SQL' OR REGEXP_INSTR(P.PROCEDURE_DEFINITION, 'EXECUTE\\\\s+IMMEDIATE', 1, 1, 0, 'i') > 0)`, distinct: true },
+      { item: "right", values: { OWNER: "G.OBJECT_SCHEMA", OBJECT_NAME: "G.OBJECT_NAME", KIND: "'GRANT'" }, from: `${from("OBJECT_PRIVILEGES", "G", "OBJECT_SCHEMA")} AND G.OBJECT_TYPE IN ('TABLE', 'VIEW') AND G.PRIVILEGE_TYPE <> 'OWNERSHIP'`, distinct: true }
+    ]
+  };
+}
+var DATABASE_NAMES = { oracle: "Oracle", postgres: "PostgreSQL", mysql: "MySQL", duckdb: "DuckDB", snowflake: "Snowflake" };
+var nameText = (name, engine) => engine === "mysql" && name.includes("\\") ? `CONVERT(X'${Buffer.from(name, "utf8").toString("hex")}' USING utf8mb4)` : quoteText(name);
+function writeInventorySql(schemas, engine = "oracle") {
   if (schemas.length === 0)
     throw new InputError("The list needs at least one schema: 'source.schemas' in the mapping, or --schemas.");
+  if (engine === "oracle")
+    return writeOracleInventorySql(schemas);
+  const owners = [...schemas].sort().map((s) => nameText(s, engine)).join(", ");
+  const { items, position, notes } = { postgres: postgresDictionary, mysql: mysqlDictionary, duckdb: duckdbDictionary, snowflake: snowflakeDictionary }[engine](owners);
+  const select2 = ({ item, values, from, distinct }) => `SELECT ${distinct ? "DISTINCT " : ""}${FIELDS.map((f) => `${f === "ITEM" ? quoteText(item) : values[f] ?? "''"} AS ${f}`).join(`,
+  `)}${from ? `
+ FROM ${from}` : ""}`;
+  const end = { item: END2, values: { DETAIL: quoteText(`${engine}:${schemaToken(schemas)}`), ...engine === "mysql" ? {} : { REF_OWNER: "CURRENT_DATABASE()" } } };
+  return `-- All objects of ${printable(schemas.join(", "))}, for 'reconcile inventory'.
+-- It only reads the dictionary of ${DATABASE_NAMES[engine]}, never a table and never the code of a procedure.
+-- It shows what this user may see. Run it as a user who may see everything in these schemas.
+${notes.map((n) => `-- ${n}
+`).join("")}-- Save the whole result as CSV with its header. The last line has to be '${END2}'.
+SELECT ${FIELDS.join(", ")} FROM (
+${[...items, end].map(select2).join(`
+UNION ALL
+`)}
+) INVENTORY
+ORDER BY CASE WHEN ITEM = '${END2}' THEN 1 ELSE 0 END, ITEM, OWNER, OBJECT_NAME, KIND, DETAIL, ${position}, PART;
+`;
+}
+function writeOracleInventorySql(schemas) {
   const list = (texts) => texts.map(quoteText).join(", ");
   const owners = list([...schemas].sort());
   const select2 = (item, values, rest, distinct = false) => `SELECT ${distinct ? "DISTINCT " : ""}${FIELDS.map((f) => `${f === "ITEM" ? quoteText(item) : values[f] ?? "''"} AS ${f}`).join(`,
@@ -2455,7 +2705,11 @@ function rowsOfJson(content, what) {
     return FIELDS.map((f) => cells.get(f) ?? "");
   });
 }
-function parseInventory(content, what, expectedSchemas) {
+function readToken(token) {
+  const engine = SERVER_ENGINES.find((e) => token.startsWith(`${e}:`));
+  return engine ? { engine, schemas: token.slice(engine.length + 1) } : { engine: "oracle", schemas: token };
+}
+function parseInventory(content, what, expectedSchemas, expectedEngine = "oracle", expectedDatabase) {
   let rows;
   const malformed = (row) => {
     throw new InputError(`${what} has a line that does not come from our query: number ${row} after the header.`);
@@ -2480,9 +2734,14 @@ function parseInventory(content, what, expectedSchemas) {
     throw new InputError(`${what} is not complete: the last line is missing. Many clients show only the first lines, so export all of them.`);
   if (read.slice(end + 1).some((r) => r.ITEM === END2 || ITEMS.includes(r.ITEM)))
     throw new InputError(`${what} has lines after its last line. Is it the result of one query?`);
-  const token = read[end].DETAIL;
+  const { engine, schemas: token } = readToken(read[end].DETAIL);
   if (token === "")
     malformed(end + 1);
+  if (expectedEngine !== "any" && engine !== expectedEngine)
+    throw new InputError(`${what} is a list of ${DATABASE_NAMES[engine]}, and the source is ${expectedEngine === "sqlite" ? "SQLite" : DATABASE_NAMES[expectedEngine]}. Write the query again and run it.`);
+  const database = read[end].REF_OWNER;
+  if (database && expectedDatabase !== undefined && nameKey([database], engine) !== nameKey([expectedDatabase], engine))
+    throw new InputError(`${what} is a list of the database ${database}, not of ${expectedDatabase}. Run the query there.`);
   let schemas = [];
   try {
     schemas = token.split(",").map(decodeURIComponent);
@@ -2550,7 +2809,7 @@ function parseInventory(content, what, expectedSchemas) {
       table.foreignKeys.push({ columns, parent: [first.REF_OWNER, first.REF_NAME], parentColumns: sorted.map((r) => r.REF_PART) });
   }
   const dependencies = list.filter((r) => r.ITEM === "dependency").map((r) => ({ from: [r.REF_OWNER, r.REF_NAME].filter((p) => p !== ""), fromKind: r.REF_KIND, ...r.REF_PART ? { link: r.REF_PART } : {}, to: [r.OWNER, r.OBJECT_NAME], toKind: r.KIND })).filter((d) => d.from.length > 0);
-  return { engine: "oracle", schemas, objects: [...objects.values()], dependencies };
+  return { engine, ...database ? { database } : {}, schemas, objects: [...objects.values()], dependencies };
 }
 function readSqliteInventory(file, workspace) {
   if (!checkPlainFile(file, workspace))
@@ -2600,14 +2859,16 @@ function readSqliteInventory(file, workspace) {
     db.close();
   }
 }
-function objectKey(name, engine, schemas) {
+function objectKey(name, engine, schemas, database) {
   if (engine === "sqlite")
     return nameKey(name.slice(-1), engine);
+  if (name.length === 3 && database !== undefined && nameKey([name[0]], engine) === nameKey([database], engine))
+    return nameKey(name.slice(1), engine);
   return nameKey(name.length === 1 && schemas.length === 1 ? [schemas[0], ...name] : name, engine);
 }
 var UNANSWERED = "It uses dynamic SQL, so its lineage is unknown until a person answers what it reads and writes.";
 function dynamicThrough(inventory, isAnswered) {
-  const key = (name) => objectKey(name, inventory.engine, inventory.schemas);
+  const key = (name) => objectKey(name, inventory.engine, inventory.schemas, inventory.database);
   const users = new Map;
   for (const { from, to, link } of inventory.dependencies)
     if (!link)
@@ -2631,7 +2892,8 @@ function dynamicThrough(inventory, isAnswered) {
 }
 function evaluateInventory(mapping, inventory, options = {}) {
   const { engine, schemas } = inventory;
-  const key = (name) => objectKey(name, engine, schemas);
+  const database = inventory.database ?? mapping.source.database;
+  const key = (name) => objectKey(name, engine, schemas, database);
   const label = (name) => showName(name, engine);
   const objects = [];
   const notes = [];
@@ -2641,7 +2903,7 @@ function evaluateInventory(mapping, inventory, options = {}) {
   const usedChecks = new Set;
   const checksOf2 = (name) => mapping.manualChecks.filter((m) => key(m.name) === name);
   const isAnswered = (name) => checksOf2(name).some((m) => m.approvedBy) || mapping.outOfScope.some((o) => o.approvedBy && key(o.name) === name);
-  const through = dynamicThrough(inventory, isAnswered);
+  const through = dynamicThrough({ ...inventory, ...database === undefined ? {} : { database } }, isAnswered);
   const byHand = (check) => check.approvedBy ? { state: "matched", because: `Checked by hand, and not tested here: ${check.because}`, handChecked: true, approvedBy: check.approvedBy } : { state: "not-compared", because: `Checked by hand (${check.because}), but nobody approved that.` };
   for (const object of [...inventory.objects].sort((a, b) => label(a.name) < label(b.name) ? -1 : label(a.name) > label(b.name) ? 1 : a.kind < b.kind ? -1 : 1)) {
     const own = key(object.name);
@@ -2985,9 +3247,9 @@ var ORACLE_ITSELF = new Set(["SYS", "SYSTEM", "PUBLIC", "XDB", "MDSYS", "CTXSYS"
 function lineageOfInventory({ engine, dependencies, objects }) {
   const input = emptyLineage();
   const show2 = (parts) => showName(parts, engine);
-  const kindOf = (type) => type === undefined || type === "" ? undefined : engine === "oracle" ? oracleKind(type) : type;
+  const kindOf = (type) => type === undefined || type === "" ? undefined : engine === "sqlite" ? type : oracleKind(type);
   for (const { from, fromKind, link, to, toKind } of dependencies) {
-    const name = link ? quoteName([`${from.join(".")}@${link}`]) : show2(from);
+    const name = link ? quoteName([`${from.join(".")}@${link}`], engine) : show2(from);
     input.nodes.push({ name, side: link ? "external" : "source", kind: link ? "db_link" : kindOf(fromKind) }, { name: show2(to), side: "source", kind: kindOf(toKind) });
     input.edges.push({ from: name, to: show2(to), kind: "object", provenance: "database" });
     if (/^NON-EXISTENT$/i.test(fromKind ?? ""))
@@ -2996,9 +3258,9 @@ function lineageOfInventory({ engine, dependencies, objects }) {
   input.dynamic.push(...objects.filter((o) => o.dynamicSql).map((o) => show2(o.name)));
   return input;
 }
-function readDependencies(content, what, schemas) {
+function readDependencies(content, what, schemas, engine = "oracle") {
   if (/\bREF_NAME\b/i.test(content.slice(0, 5000)))
-    return lineageOfInventory(parseInventory(content, what, schemas));
+    return lineageOfInventory(parseInventory(content, what, schemas, engine));
   const columns = ["OWNER", "NAME", "TYPE", "REFERENCED_OWNER", "REFERENCED_NAME", "REFERENCED_TYPE"];
   const csv = readRecords(content, columns.map((c) => [c]));
   if (!csv?.closed)
@@ -3345,7 +3607,8 @@ function buildLineage(inputs, { engine, mapping, inventory }) {
   const schemas = inventory?.schemas ?? mapping?.source.schemas ?? [];
   const holes = [...all.holes];
   const names = new Map;
-  const keyOf = (parts) => objectKey(parts, engine, schemas);
+  const database = inventory?.database ?? mapping?.source.database;
+  const keyOf = (parts) => objectKey(parts, engine, schemas, database);
   const know = (parts) => {
     const key = keyOf(parts);
     if (!names.has(key))
@@ -3522,8 +3785,10 @@ var isDate2 = (type, engine) => engine === "sqlite" ? /DATE|TIME|TEXT|CHAR/i.tes
 function keyType(type, engine) {
   if (engine === "sqlite")
     return "text";
-  if (/^N?CHAR\b/i.test(type))
+  if (/^(?:N?CHAR\b|character\((?!.*varying))/i.test(type))
     return "char";
+  if (/^DATE$/i.test(type) && engine !== "oracle")
+    return "date";
   return /^(?:DATE|TIMESTAMP)/i.test(type) ? "timestamp" : "text";
 }
 var isPlain = (text) => /^[A-Za-z_][A-Za-z0-9_.$ -]*$/.test(text) && !/\s$|\s#|^(?:true|false|null|yes|no|on|off|y|n)$/i.test(text);
@@ -3542,7 +3807,7 @@ function keyOf(object) {
 }
 function buildReconcilePlan(inventory, lineage, options) {
   const { engine, schemas } = inventory;
-  const key = (name) => objectKey(name, engine, schemas);
+  const key = (name) => objectKey(name, engine, schemas, inventory.database);
   const show2 = (name) => showName(name, engine);
   const questions = [];
   const objects = new Map(inventory.objects.filter((o) => isTableLike(o.kind)).map((o) => [show2(o.name), o]));
@@ -3614,7 +3879,7 @@ function buildReconcilePlan(inventory, lineage, options) {
     "# A draft. Read every line, and change what is wrong: the names in the target, keys, slices, and full or delta.",
     "# Nothing is approved in it. An exception counts only when a person adds 'approved_by'.",
     'version: "1.0.0"',
-    `source: ${flow({ engine, path: options.sourcePath, schemas: schemas.length > 0 ? schemas.map((s) => show2([s])) : undefined })}`,
+    `source: ${flow({ engine, path: options.sourcePath, database: inventory.database === undefined ? undefined : show2([inventory.database]), schemas: schemas.length > 0 ? schemas.map((s) => show2([s])) : undefined })}`,
     `target: ${flow({ engine: target.engine, path: target.path, database: target.database })}`,
     `max_parallel_reads: ${options.maxParallelReads ?? DEFAULT_PARALLEL_READS}   # For the loader and the comparison together. Ask who runs the source`,
     "groups:",
@@ -3697,6 +3962,713 @@ function validateLoaderConfig(loaderConfig, mapping) {
   return findings;
 }
 
+// src/reconcile/reladiff.ts
+import crypto4 from "crypto";
+import path4 from "path";
+
+// src/reconcile/reladiff_runner.py
+var reladiff_runner_default = `#!/usr/bin/env python3
+"""Compares the rows of two databases with reladiff, as reladiff.plan.json next to this file says.
+
+    pip install 'reladiff==0.6.0'          # and the driver of each database, such as reladiff[postgresql]
+    export RECONCILE_SOURCE_DSN=...        # Only from the environment, never as an argument
+    export RECONCILE_TARGET_DSN=...        # Use accounts that can only read
+    python3 reladiff_runner.py
+
+It only reads. Values of the data go to the folder private/, which only your user can open. What it prints, and what
+the *.manifest.json files have in them, are names and counts. Only when everything went well does it write
+reladiff.complete.json, and 'reconcile results --reladiff <this folder>' reads nothing without that file.
+
+This file is always the same, and nothing of a mapping or a login is written into it. It needs macOS or Linux.
+"""
+import contextlib
+import datetime
+import decimal
+import hashlib
+import json
+import logging
+import os
+import re
+import stat
+import sys
+import traceback
+import urllib.parse
+
+FORMAT = "1.0.0"
+RELADIFF = "0.6.0"
+HERE = os.path.dirname(os.path.abspath(__file__))
+PLAN, COMPLETE, PRIVATE, ERROR = "reladiff.plan.json", "reladiff.complete.json", "private", "last-error.txt"
+SOURCE_DSN, TARGET_DSN = "RECONCILE_SOURCE_DSN", "RECONCILE_TARGET_DSN"
+SCHEMES = {"oracle": "oracle", "snowflake": "snowflake", "postgres": "postgresql", "mysql": "mysql", "duckdb": "duckdb"}
+#: What reladiff writes for NULL when it calculates the hash of a row, and between two columns.
+NULL_TEXT, SEPARATOR = "<null>", "|"
+MOST_DIGITS = 38
+
+
+class Stop(Exception):
+    """Nothing can be compared. The message is ours, and has no value and no login in it."""
+
+
+class NotCompared(Exception):
+    """The rows of one table cannot be compared. The code is one that 'reconcile results' knows."""
+
+
+# --- Files ------------------------------------------------------------------------------------------------------------
+
+
+class Folder:
+    """Everything goes through an open folder, so that nobody can put a link in its place in between."""
+
+    def __init__(self, path, private=False):
+        if private:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(path, 0o700)
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            raise Stop("The folder '%s' is a link, or no folder. Remove it." % os.path.basename(path))
+        self.fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        if os.fstat(self.fd).st_uid != os.getuid():
+            raise Stop("The folder '%s' belongs to somebody else." % os.path.basename(path))
+        if private:
+            os.fchmod(self.fd, 0o700)
+
+    def check(self, name):
+        with contextlib.suppress(FileNotFoundError):
+            if not stat.S_ISREG(os.lstat(name, dir_fd=self.fd).st_mode):
+                raise Stop("'%s' is a link, or no file, so nothing is written there. Remove it." % name)
+
+    def remove(self, name):
+        self.check(name)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=self.fd)
+
+    def read(self, name):
+        try:
+            handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self.fd)
+        except OSError:
+            raise Stop("'%s' is missing, or is a link. Write it again with 'reconcile reladiff'." % name) from None
+        with os.fdopen(handle, "rb") as file:
+            return file.read()
+
+    @contextlib.contextmanager
+    def replace(self, name):
+        """A new file, which takes the place of the old one only when nothing went wrong."""
+        self.check(name)
+        fresh = ".%s.%s.tmp" % (name, os.urandom(6).hex())
+        handle = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self.fd)
+        try:
+            with os.fdopen(handle, "wb") as file:
+                os.fchmod(file.fileno(), 0o600)
+                yield file
+                file.flush()
+                os.fsync(file.fileno())
+            self.check(name)
+            os.replace(fresh, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(fresh, dir_fd=self.fd)
+            raise
+
+    def write_json(self, name, value):
+        content = (json.dumps(value, indent=2, sort_keys=True) + "\\n").encode("ascii")
+        with self.replace(name) as file:
+            file.write(content)
+        return hashlib.sha256(content).hexdigest()
+
+
+# --- Logins -----------------------------------------------------------------------------------------------------------
+
+SECRETS = []
+
+
+def read_dsn(variable, engine):
+    dsn = os.environ.pop(variable, "").strip()
+    if not dsn:
+        raise Stop("Set %s, such as %s://user:password@host/database." % (variable, SCHEMES[engine]))
+    remember_secrets(dsn)
+    scheme, sign, rest = dsn.partition("://")
+    if scheme == "postgres":
+        scheme = "postgresql"
+    if not sign or scheme != SCHEMES[engine]:
+        raise Stop("%s has to start with %s://, because the mapping says %s." % (variable, SCHEMES[engine], engine))
+    return scheme + sign + rest
+
+
+def remember_secrets(dsn):
+    found = {dsn, dsn.partition("://")[2]}
+    with contextlib.suppress(ValueError):
+        parts = urllib.parse.urlsplit(dsn)
+        found.update([parts.netloc, parts.password or "", parts.username or "", parts.hostname or ""])
+        found.update(value for _, value in urllib.parse.parse_qsl(parts.query))
+    found.update([urllib.parse.unquote(text) for text in found])
+    # The longest first, so that a part of one never stays behind.
+    SECRETS.extend(text for text in found if len(text) > 2)
+    SECRETS.sort(key=len, reverse=True)
+
+
+def scrub(text):
+    for secret in SECRETS:
+        text = text.replace(secret, "***")
+    return text
+
+
+# --- Databases --------------------------------------------------------------------------------------------------------
+
+#: What makes everything read as of one moment, and refuses to write. Snowflake has nothing like it, so there the account has to do that.
+READ_ONLY = {
+    "postgres": "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    "mysql": "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    "oracle": "SET TRANSACTION READ ONLY",
+}
+CURRENT_DATABASE = {"postgres": "SELECT CURRENT_DATABASE()", "duckdb": "SELECT CURRENT_DATABASE()", "snowflake": "SELECT CURRENT_DATABASE()"}
+#: Where upper and lower case name the same column.
+ANY_CASE = ("mysql", "duckdb")
+PLAIN_NAME = {"oracle": r"[A-Z_][A-Z0-9_$#]*", "snowflake": r"[A-Z_][A-Z0-9_$#]*", "postgres": r"[a-z_][a-z0-9_$#]*", "mysql": r"[^\\W\\d][\\w$#]*", "duckdb": r"[^\\W\\d][\\w$#]*"}
+
+
+def carry_name(name, source, target):
+    """The name a column has in the other database when nobody gave it another one: ORDER_ID of Oracle is order_id in PostgreSQL."""
+    if not re.fullmatch(PLAIN_NAME[source], name):
+        return name
+    if target in ("oracle", "snowflake"):
+        return name.upper()
+    return re.sub("[A-Z]+", lambda m: m.group().lower(), name) if target == "postgres" else name
+
+
+class Side:
+    """One database, with one connection."""
+
+    def __init__(self, reladiff, engine, dsn):
+        self.engine = engine
+        if engine == "duckdb":
+            open_duckdb_read_only()
+        self.db = reladiff.connect(dsn, thread_count=1, shared=False)
+        if engine in READ_ONLY:
+            self.db.query(READ_ONLY[engine])
+
+    def query(self, sql):
+        return [tuple(row) for row in self.db.query(sql, list)]
+
+    def numbers(self, sql):
+        """One row of counts. A sum of nothing is NULL."""
+        rows = self.query(sql)
+        if len(rows) != 1:
+            raise RuntimeError("one row was expected")
+        return [int(value or 0) for value in rows[0]]
+
+    def name(self, *parts):
+        sign = "\`" if self.engine == "mysql" else '"'
+        if any(c in part for part in parts for c in "\`\\"'\\\\\\0"):
+            raise NotCompared("name")
+        return ".".join(sign + part + sign for part in parts)
+
+    def fold(self, column):
+        return column.lower() if self.engine in ANY_CASE else column
+
+    def text(self, value):
+        if self.engine == "mysql":
+            return "CONVERT(X'%s' USING utf8mb4)" % value.encode("utf-8").hex()
+        value = value.replace("'", "''")
+        return "'%s'" % (value.replace("\\\\", "\\\\\\\\") if self.engine == "snowflake" else value)
+
+    def find(self, path):
+        """The table under the name that the dictionary has for it, and its columns. None when there is no such table."""
+        path = tuple(path)
+        if len(path) == 3 and self.engine in CURRENT_DATABASE:
+            current = self.query(CURRENT_DATABASE[self.engine])[0][0]
+            if current == path[0] or (self.engine == "duckdb" and str(current).lower() == path[0].lower()):
+                path = path[1:]
+        self.name(*path)
+        if self.engine == "duckdb":
+            schema = path[-2] if len(path) > 1 else "main"
+            found = self.query("SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = %s AND LOWER(table_schema) = LOWER(%s) AND LOWER(table_name) = LOWER(%s)" % (self.text(path[0]) if len(path) == 3 else "CURRENT_DATABASE()", self.text(schema), self.text(path[-1])))
+            if len(found) == 1:
+                path = path[:-2] + found[0]
+        rows = self.query(self.db.select_table_schema(path))
+        columns = [Column(self.engine, *row) for row in rows]
+        return path, (columns or None)
+
+
+def open_duckdb_read_only():
+    """reladiff opens the file for writing, and makes a new one when the name is wrong."""
+    import duckdb
+
+    if not getattr(duckdb.connect, "is_read_only", False):
+        connect = duckdb.connect
+
+        def read_only(database, *args, **options):
+            return connect(database, *args, **{**options, "read_only": True})
+
+        read_only.is_read_only = True
+        duckdb.connect = read_only
+
+
+# --- Types ------------------------------------------------------------------------------------------------------------
+
+INTEGER, DECIMAL, FLOAT, BOOLEAN, TEXT, UUID, TIME = "integer", "decimal", "float", "boolean", "text", "uuid", "time"
+#: The types that reladiff knows how to write in the same way in every database. It passes any other one on as it is.
+TYPES = {
+    "postgres": {
+        "smallint": INTEGER, "integer": INTEGER, "bigint": INTEGER, "numeric": DECIMAL, "decimal": DECIMAL, "real": FLOAT, "double precision": FLOAT, "boolean": BOOLEAN,
+        "character": TEXT, "character varying": TEXT, "varchar": TEXT, "text": TEXT, "uuid": UUID, "timestamp without time zone": TIME, "timestamp": TIME, "timestamp with time zone": TIME, "date": TIME,
+    },
+    "mysql": {
+        "tinyint": INTEGER, "smallint": INTEGER, "mediumint": INTEGER, "int": INTEGER, "bigint": INTEGER, "decimal": DECIMAL, "float": FLOAT, "double": FLOAT, "boolean": BOOLEAN,
+        "char": TEXT, "varchar": TEXT, "tinytext": TEXT, "text": TEXT, "mediumtext": TEXT, "longtext": TEXT, "datetime": TIME, "timestamp": TIME, "date": TIME,
+    },
+    "oracle": {
+        "number": DECIMAL, "float": FLOAT, "char": TEXT, "nchar": TEXT, "varchar2": TEXT, "nvarchar2": TEXT, "date": TIME,
+        "timestamp": TIME, "timestamp with time zone": TIME, "timestamp with local time zone": TIME,
+    },
+    "snowflake": {"number": DECIMAL, "float": FLOAT, "text": TEXT, "boolean": BOOLEAN, "timestamp_ntz": TIME, "timestamp_ltz": TIME, "timestamp_tz": TIME, "date": TIME},
+    "duckdb": {
+        "integer": INTEGER, "bigint": INTEGER, "decimal": DECIMAL, "float": FLOAT, "double": FLOAT, "boolean": BOOLEAN, "varchar": TEXT, "uuid": UUID,
+        "timestamp": TIME, "timestamp with time zone": TIME,
+    },
+}
+#: Types that a database writes exactly, as long as the same one is on both sides.
+WRITTEN_EXACTLY = {"duckdb": ("date", "tinyint", "smallint", "hugeint", "utinyint", "usmallint", "uinteger", "ubigint")}
+
+
+def whole(value):
+    return None if value is None else int(value)
+
+
+class Column:
+    def __init__(self, engine, name, kind, time_digits=None, precision=None, scale=None):
+        self.engine, self.name, self.type = engine, name, str(kind)
+        # NUMBER, TIMESTAMP(6) WITH TIME ZONE and DECIMAL(10,2) with and without their sizes
+        self.base = re.sub(r"\\s+", " ", re.sub(r"\\([^)]*\\)", "", self.type)).strip().lower()
+        sizes = [int(n) for n in re.findall(r"\\d+", (re.findall(r"\\(([\\d, ]+)\\)", self.type) or [""])[0])]
+        self.family = TYPES[engine].get(self.base)
+        self.precision, self.scale = (sizes + [0])[:2] if engine == "duckdb" and sizes else (whole(precision), whole(scale))
+        self.has_zone = "with" in self.base.split() and "without" not in self.base or self.base in ("timestamp_tz", "timestamp_ltz")
+        # \`claimed\` is how many digits of a second reladiff asks for, and \`real\` how many there can be.
+        self.claimed = whole(time_digits)
+        if engine == "oracle" and self.base.startswith("timestamp"):
+            self.claimed = sizes[0] if sizes else 6
+        self.claimed = 6 if self.claimed is None else self.claimed
+        self.real = 0 if self.base == "date" else self.claimed
+
+
+def describe(columns):
+    return None if columns is None else [{"name": c.name, "type": c.type} for c in columns]
+
+
+def finer_than(side, column, digits):
+    """A condition for the moments that have more digits of a second than this."""
+    name = side.name(column.name)
+    if side.engine == "oracle":
+        return "MOD(TO_NUMBER(TO_CHAR(%s, 'FF9')), %d) <> 0" % (name, 10 ** (9 - digits))
+    if side.engine == "snowflake":
+        return "MOD(DATE_PART(NANOSECOND, %s), %d) <> 0" % (name, 10 ** (9 - digits))
+    if side.engine == "mysql":
+        return "MOD(MICROSECOND(%s), %d) <> 0" % (name, 10 ** (6 - digits))
+    return "MOD(CAST(EXTRACT(MICROSECONDS FROM %s) AS BIGINT), %d) <> 0" % (name, 10 ** (6 - digits))
+
+
+class Pair:
+    """A column on both sides, and what reladiff would not see in it."""
+
+    def __init__(self, source, a, target, b):
+        self.source, self.target = a, b
+        #: Whether reladiff compares it at all, how its values are read, and why a match in it would prove nothing.
+        self.projected, self.family, self.lossy = True, None, None
+        #: (code, side, condition): rows for which the condition holds could differ without being seen.
+        self.checks = []
+        sides = ((source, a), (target, b))
+        numbers = (INTEGER, DECIMAL, BOOLEAN)
+        if a.family is None or b.family is None:
+            exact = source.engine == target.engine and a.type == b.type and a.base in WRITTEN_EXACTLY.get(source.engine, ())
+            self.family = "exact"
+            if not exact:
+                self.leave_out("type")
+        elif FLOAT in (a.family, b.family) and a.family in numbers + (FLOAT,) and b.family in numbers + (FLOAT,):
+            self.leave_out("float")
+        elif a.family in numbers and b.family in numbers:
+            self.family = "number"
+            # reladiff writes both with the smaller number of decimals, and takes a scale it does not know for 0.
+            self.digits = min(x.scale or 0 if x.family == DECIMAL else 0 for x in (a, b))
+            for side, x in sides:
+                if x.family != DECIMAL:
+                    continue
+                name = side.name(x.name)
+                conditions = []
+                if x.scale is None or x.scale > self.digits or x.precision is None:
+                    conditions.append("%s <> ROUND(%s, %d)" % (name, name, self.digits))
+                if x.precision is None or x.precision > MOST_DIGITS:
+                    conditions.append("ABS(%s) >= 1%s" % (name, "0" * (MOST_DIGITS - self.digits)))
+                if conditions:
+                    self.checks.append(("digits", side, " OR ".join(conditions)))
+        elif a.family == b.family == TIME:
+            self.family = "time"
+            digits = min(a.claimed, b.claimed, 6)
+            if a.has_zone != b.has_zone:
+                self.leave_out("zone")
+                return
+            for side, x in sides:
+                if x.real > digits:
+                    self.checks.append(("digits", side, finer_than(side, x, digits)))
+        elif a.family == b.family == UUID:
+            self.family = "uuid"
+        elif a.family == b.family == TEXT:
+            self.family = "text"
+            for side, x in sides:
+                self.checks.extend((code, side, condition) for code, condition in unseen_texts(side, x))
+        else:
+            self.leave_out("type")
+
+    def leave_out(self, reason):
+        self.projected, self.lossy, self.checks = False, reason, []
+
+
+def unseen_texts(side, column):
+    """In the hash of a row, reladiff writes NULL as a text, and puts a sign between the columns that a text can have too."""
+    name = side.name(column.name)
+    yield "null-text", "%s = %s" % (name, side.text(NULL_TEXT))
+    yield "separator", "%s LIKE '%%%s%%'" % (name, SEPARATOR)
+    if side.engine == "oracle":
+        yield "length", "LENGTHB(%s) > 1024" % name
+        if column.base.startswith("n"):
+            yield "characters", "TO_NCHAR(TO_CHAR(%s)) <> %s" % (name, name)
+    if side.engine == "mysql":
+        # reladiff reads with 3 bytes for each character, and MySQL makes a question mark of the others.
+        yield "characters", "HEX(CONVERT(%s USING utf8mb4)) REGEXP '^(..)*F[0-4]'" % name
+
+
+# --- One table --------------------------------------------------------------------------------------------------------
+
+
+class Table:
+    def __init__(self, plan, source, target):
+        self.plan, self.source, self.target = plan, source, target
+        self.where = plan["onlyRows"]
+        self.pairs, self.lossy = [], {}
+        self.source_path, self.source_columns = source.find(plan["fromPath"])
+        self.target_path, self.target_columns = target.find(plan["toPath"])
+
+    def match_columns(self):
+        """Pairs every column of the source with the one in the target, the key first. This is the order of the cells in every line."""
+        plan, source, target = self.plan, self.source, self.target
+        if self.source_columns is None or self.target_columns is None:
+            raise NotCompared("no-table")
+        before = {source.fold(c.name): c for c in self.source_columns}
+        after = {target.fold(c.name): c for c in self.target_columns}
+        renamed = {source.fold(r["from"]): r["to"] for r in plan["columnRenames"]}
+        skipped = {source.fold(c) for c in plan["skippedColumns"]}
+        keys = [source.fold(k["column"]) for k in plan["keys"]]
+        needed = keys + [source.fold(e["column"]) for e in plan["expected"]]
+        if any(c not in before for c in needed + list(renamed) + list(skipped)):
+            raise NotCompared("unknown-column")
+        taken = set()
+        for column in keys + [c for c in before if c not in keys and c not in skipped]:
+            wanted = target.fold(renamed.get(column) or carry_name(before[column].name, source.engine, target.engine))
+            if wanted not in after:
+                if column in needed:
+                    raise NotCompared("missing-column")
+                continue
+            if wanted in taken:
+                raise NotCompared("same-target")
+            taken.add(wanted)
+            try:
+                pair = Pair(source, before[column], target, after[wanted])
+            except NotCompared:
+                if column in needed:
+                    raise
+                self.lossy[before[column].name] = "name"
+                continue
+            self.pairs.append(pair)
+
+    def check_losses(self):
+        """Looks for values that reladiff would not see. Only when there are none, a match of the column counts."""
+        found = {}
+        for side in (self.source, self.target):
+            checks = [(pair, code, condition) for pair in self.pairs for code, of, condition in pair.checks if of is side]
+            for start in range(0, len(checks), 50):
+                part = checks[start : start + 50]
+                sums = ", ".join("SUM(CASE WHEN %s THEN 1 ELSE 0 END)" % condition for _, _, condition in part)
+                for (pair, code, _), rows in zip(part, side.numbers("SELECT %s FROM %s" % (sums, self.rows_of(side)))):
+                    if rows > 0:
+                        found.setdefault(code, set()).add(pair)
+        # A value moves over the border between two columns only when both can have the sign in it.
+        if len(found.get("separator", ())) < 2:
+            found.pop("separator", None)
+        for code, pairs in found.items():
+            for pair in pairs:
+                pair.lossy = pair.lossy or code
+        self.lossy.update((pair.source.name, pair.lossy) for pair in self.pairs if pair.lossy)
+
+    def rows_of(self, side, more=None):
+        path = self.source_path if side is self.source else self.target_path
+        # On lines of their own, because a condition can end with a comment.
+        conditions = (["(\\n%s\\n)" % self.where] if self.where else []) + ([more] if more else [])
+        return side.name(*path) + (" WHERE " + " AND ".join(conditions) if conditions else "")
+
+    def key_names(self, side):
+        return [side.name((p.source if side is self.source else p.target).name) for p in self.keys]
+
+    def check_keys(self):
+        self.keys = self.pairs[: len(self.plan["keys"])]
+        for pair in self.keys:
+            is_number = pair.family == "number" and pair.digits == 0 and BOOLEAN not in (pair.source.family, pair.target.family)
+            is_text = pair.family == "text" and "mysql" not in (self.source.engine, self.target.engine)
+            if pair.lossy or not pair.projected or not (is_number or is_text or pair.family == "uuid"):
+                raise NotCompared("key-type")
+        for side in (self.source, self.target):
+            for pair, name in zip(self.keys, self.key_names(side)):
+                if pair.family != "text":
+                    continue
+                others = {
+                    "postgres": "%s !~ '^[0-9A-Za-z_ -]+$'",
+                    "duckdb": "NOT REGEXP_FULL_MATCH(%s, '[0-9A-Za-z_ -]+')",
+                    "snowflake": "NOT RLIKE(%s, '[0-9A-Za-z_ -]+')",
+                    "oracle": "NOT REGEXP_LIKE(%s, '^[0-9A-Za-z_ -]+$')",
+                }[side.engine] % name
+                if side.numbers("SELECT COUNT(*) FROM " + self.rows_of(side, others))[0] > 0:
+                    raise NotCompared("key-text")
+
+    def count(self, side):
+        """Rows, rows without a complete key, and the keys that more than one row has. reladiff says nothing about the last two."""
+        names = self.key_names(side)
+        empty = " OR ".join("%s IS NULL" % n for n in names)
+        rows, nulls = side.numbers("SELECT COUNT(*), SUM(CASE WHEN %s THEN 1 ELSE 0 END) FROM %s" % (empty, self.rows_of(side)))
+        there = " AND ".join("%s IS NOT NULL" % n for n in names)
+        twice = side.query("SELECT %s, COUNT(*) FROM %s GROUP BY %s HAVING COUNT(*) > 1" % (", ".join(names), self.rows_of(side, there), ", ".join(names)))
+        return rows, nulls, twice
+
+    def segment(self, reladiff, side):
+        columns = [p.source.name if side is self.source else p.target.name for p in self.pairs if p.projected]
+        keys = columns[: len(self.keys)]
+        path = self.source_path if side is self.source else self.target_path
+        segment = reladiff.connect_to_table(side.db, path, key_columns=tuple(keys), extra_columns=tuple(columns[len(keys) :]), where="\\n%s\\n" % self.where if self.where else None)
+        # \`refine\` guesses from a few rows that a text is a UUID, and then ignores spaces around it.
+        segment = segment.with_schema(refine=False, allow_empty_table=True)
+        if any(p.family == "text" for p in self.keys):
+            from sqeleton.abcs.database_types import String_VaryingAlphanum
+
+            for name, pair in zip(keys, self.keys):
+                if pair.family == "text":
+                    segment._schema[name] = String_VaryingAlphanum()
+        return segment
+
+    def compare(self, reladiff, folder):
+        """Writes a line for each row that is only on one side, and for each key that is there twice."""
+        checked = [(i, e, p) for e in self.plan["expected"] if e.get("pairs") for i, p in enumerate(self.pairs) if self.source.fold(p.source.name) == self.source.fold(e["column"]) and p.projected]
+        at = {id(p): i for i, p in enumerate([p for p in self.pairs if p.projected])}
+        if any(p.family not in ("number", "text") for _, _, p in checked):
+            raise NotCompared("pair-type")
+        (source_rows, source_nulls, source_twice), (target_rows, target_nulls, target_twice) = self.count(self.source), self.count(self.target)
+        there = " AND ".join("%s IS NOT NULL" % n for n in self.key_names(self.source))
+        pairs = []
+        for _, rule, pair in checked:
+            for number, change in enumerate(rule["pairs"]):
+                condition = equals(self.source, pair, change["from"])
+                all_rows = self.source.numbers("SELECT COUNT(*) FROM " + self.rows_of(self.source, condition))[0]
+                with_key = self.source.numbers("SELECT COUNT(*) FROM " + self.rows_of(self.source, "%s AND %s" % (condition, there)))[0]
+                pairs.append({"id": rule["id"], "pair": number, "sourceRows": all_rows, "comparableRows": with_key, "changed": 0, "at": at[id(pair)], "family": pair.family, "from": change["from"]})
+
+        a, b = self.segment(reladiff, self.source), self.segment(reladiff, self.target)
+        width = len([p for p in self.pairs if p.projected])
+        # The databases order texts in different ways, so a table with a text as its key is read in one piece.
+        options = {"bisection_threshold": float("inf")} if any(p.family == "text" for p in self.keys) else {}
+        only = {"-": 0, "+": 0}
+        name = self.plan["slug"] + ".diff.jsonl"
+        digest, lines = hashlib.sha256(), 0
+        with folder.replace(name) as file:
+
+            def write(value):
+                nonlocal lines
+                line = (json.dumps(value) + "\\n").encode("ascii")
+                digest.update(line)
+                file.write(line)
+                lines += 1
+
+            for sign, twice in (("2-", source_twice), ("2+", target_twice)):
+                for row in twice:
+                    write([sign, [cell_of(v) for v in row[:-1]], int(row[-1])])
+            with reladiff.diff_tables(a, b, algorithm=reladiff.Algorithm.HASHDIFF, allow_empty_tables=True, skip_sort_results=True, max_threadpool_size=1, **options) as diff:
+                counts = collect_counts(diff.info_tree)
+                for sign, row in diff:
+                    cells = [cell_of(v) for v in row]
+                    if sign not in only or len(cells) != width:
+                        raise RuntimeError("reladiff wrote a line of another form")
+                    only[sign] += 1
+                    if sign == "-":
+                        for p in pairs:
+                            p["changed"] += is_value(cells[p["at"]], p["family"], p["from"])
+                    write([sign, cells])
+            looked_at = {side: sum(c.get(side, 0) for c in counts) for side in (1, 2)}
+            # A row that it did not look at would count as equal.
+            if (looked_at[1], looked_at[2]) != (source_rows - source_nulls, target_rows - target_nulls):
+                raise NotCompared("not-every-row")
+            if only["-"] - only["+"] != looked_at[1] - looked_at[2] or any(p["changed"] > p["comparableRows"] for p in pairs):
+                raise RuntimeError("the numbers of rows do not fit together")
+        return {
+            "stats": {
+                "sourceRows": source_rows, "targetRows": target_rows, "sourceDuplicateKeys": len(source_twice), "targetDuplicateKeys": len(target_twice),
+                "sourceNullKeys": source_nulls, "targetNullKeys": target_nulls, "onlyInSource": only["-"], "onlyInTarget": only["+"],
+            },
+            # Rows that still have the old value. When a whole row is the same on both sides, reladiff does not mention it.
+            "pairChecks": [{"id": p["id"], "pair": p["pair"], "sourceRows": p["sourceRows"], "comparableRows": p["comparableRows"], "unchangedRows": p["comparableRows"] - p["changed"]} for p in pairs],
+            "diffFile": "%s/%s" % (PRIVATE, name), "diffSha256": digest.hexdigest(), "diffLines": lines,
+        }
+
+
+def collect_counts(tree):
+    """
+    How many rows reladiff looked at. Where the keys of both sides do not begin and end with the same one, it compares several parts,
+    and each writes its number over the one before. This keeps all of them.
+    """
+    counts = []
+
+    class Counted(type(tree.info)):
+        @property
+        def rowcounts(self):
+            return counts[-1] if counts else {}
+
+        @rowcounts.setter
+        def rowcounts(self, value):
+            counts.append(value)
+
+    # Nothing was compared yet: that starts with the first line that is read.
+    object.__setattr__(tree, "info", Counted(tree.info.tables))
+    return counts
+
+
+def cell_of(value):
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8")
+    if isinstance(value, decimal.Decimal):
+        return format(value, "f")
+    return str(value)
+
+
+def equals(side, pair, value):
+    """The rows whose cell is this value of the mapping. A text is never a number, and a number never a text."""
+    name = side.name(pair.source.name)
+    if value is None:
+        return "%s IS NULL" % name
+    if pair.family == "number" and not isinstance(value, str):
+        column = "CAST(%s AS INTEGER)" % name if pair.source.family == BOOLEAN else name
+        return "%s = %s" % (column, format(decimal.Decimal(int(value) if isinstance(value, bool) else value), "f"))
+    if pair.family == "text" and isinstance(value, str):
+        if side.engine == "mysql":
+            return "HEX(CONVERT(%s USING utf8mb4)) = '%s'" % (name, value.encode("utf-8").hex().upper())
+        kind = {"oracle": "VARCHAR(1024)", "snowflake": "STRING"}.get(side.engine, "VARCHAR")
+        return "CAST(%s AS %s) = %s" % (name, kind, side.text(value))
+    return "1 = 0"
+
+
+def is_value(cell, family, value):
+    if value is None or cell is None:
+        return cell is None and value is None
+    if family == "number":
+        return not isinstance(value, str) and decimal.Decimal(cell) == decimal.Decimal(int(value) if isinstance(value, bool) else value)
+    return isinstance(value, str) and cell == value
+
+
+# --- The run ----------------------------------------------------------------------------------------------------------
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def compare_table(reladiff, plan, table, source, target, folder, private):
+    started = now()
+    result = {"notCompared": None, "stats": None, "pairChecks": [], "diffFile": None, "diffSha256": None, "diffLines": 0}
+    data = Table(table, source, target)
+    try:
+        data.match_columns()
+        data.check_losses()
+        data.check_keys()
+        result.update(data.compare(reladiff, private))
+    except NotCompared as reason:
+        result["notCompared"] = str(reason)
+    manifest = {
+        "completed": True, "version": FORMAT, "mappingSha": plan["mappingSha"], "tableSha": table["tableSha"], "group": table["group"], "from": table["from"], "to": table["to"],
+        "sourceEngine": plan["sourceEngine"], "targetEngine": plan["targetEngine"], "run": plan["run"], "cutOff": plan["cutOff"], "started": started, "finished": now(),
+        "columnsOrder": [{"source": p.source.name, "target": p.target.name, "family": p.family} for p in data.pairs if p.projected],
+        "sourceSchema": describe(data.source_columns), "targetSchema": describe(data.target_columns),
+        "lossyColumns": [{"column": c, "because": code} for c, code in sorted(data.lossy.items())], **result,
+    }
+    stats = result["stats"]
+    say = "not compared (%s)" % result["notCompared"] if stats is None else "%d rows and %d rows, %d lines of differences" % (stats["sourceRows"], stats["targetRows"], result["diffLines"])
+    print(scrub("%s -> %s: %s" % (table["from"], table["to"], say)))
+    return {"slug": table["slug"], "manifestSha256": folder.write_json(table["slug"] + ".manifest.json", manifest)}
+
+
+def run(folder, private):
+    if len(sys.argv) > 1:
+        raise Stop("It takes no arguments. The logins come from %s and %s." % (SOURCE_DSN, TARGET_DSN))
+    plan = json.loads(folder.read(PLAN).decode("utf-8"), parse_float=decimal.Decimal)
+    if plan.get("version") != FORMAT:
+        raise Stop("The plan has another version than this script. Write both again with 'reconcile reladiff'.")
+    # What an older run left behind must never look like the result of this one.
+    folder.remove(COMPLETE)
+    for table in plan["tables"]:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", table["slug"]):
+            raise Stop("The plan has a name that is no name of a file.")
+        folder.remove(table["slug"] + ".manifest.json")
+        private.remove(table["slug"] + ".diff.jsonl")
+    private.remove(ERROR)
+    logins = [read_dsn(SOURCE_DSN, plan["sourceEngine"]), read_dsn(TARGET_DSN, plan["targetEngine"])]
+
+    # This folder is for results. A program must not be loaded from it.
+    sys.path[:] = [p for p in sys.path if os.path.abspath(p or os.curdir) != HERE]
+    try:
+        import reladiff
+    except ImportError:
+        raise Stop("reladiff is not installed: pip install 'reladiff==%s'" % RELADIFF) from None
+    if getattr(reladiff, "__version__", None) != RELADIFF:
+        raise Stop("This script needs reladiff %s: pip install 'reladiff==%s'" % (RELADIFF, RELADIFF))
+
+    started = now()
+    sides = []
+    try:
+        for engine, login in zip((plan["sourceEngine"], plan["targetEngine"]), logins):
+            sides.append(Side(reladiff, engine, login))
+        done = [compare_table(reladiff, plan, table, sides[0], sides[1], folder, private) for table in plan["tables"] if table["eligible"]]
+    finally:
+        for side in sides:
+            with contextlib.suppress(Exception):
+                side.db.close()
+    folder.write_json(COMPLETE, {
+        "completed": True, "version": FORMAT, "reladiff": RELADIFF, "mappingSha": plan["mappingSha"], "sourceEngine": plan["sourceEngine"], "targetEngine": plan["targetEngine"],
+        "run": plan["run"], "cutOff": plan["cutOff"], "started": started, "finished": now(), "tables": done,
+    })
+    print("Done. Now: reconcile results --reladiff <this folder>%s%s" % (" --run " + plan["run"] if plan["run"] else "", " --cut-off " + plan["cutOff"] if plan["cutOff"] else ""))
+
+
+def main():
+    # Messages of the libraries can have logins and values in them.
+    logging.disable(logging.CRITICAL)
+    os.umask(0o077)
+    private = None
+    try:
+        folder = Folder(HERE)
+        private = Folder(os.path.join(HERE, PRIVATE), private=True)
+        run(folder, private)
+        return 0
+    except Stop as problem:
+        print(scrub("reladiff_runner: %s" % problem), file=sys.stderr)
+    except BaseException as problem:
+        print("reladiff_runner: it failed (%s), and nothing counts as compared. What happened is in %s/%s, which can have values of the data in it." % (type(problem).__name__, PRIVATE, ERROR), file=sys.stderr)
+        if private is not None:
+            with contextlib.suppress(Exception), private.replace(ERROR) as file:
+                file.write(scrub(traceback.format_exc()).encode("utf-8", "backslashreplace"))
+    return 1
+
+
+if __name__ == "__main__":
+    code = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # A thread of a library that still waits for a database must not keep a failed run alive.
+    os._exit(code)
+`;
+
 // src/reconcile/results.ts
 class ResultError extends Error {
 }
@@ -3728,6 +4700,7 @@ function readResult(content, mapping, group, what, expected) {
   if (!csv)
     throw new ResultError(`${what} has no header with ${COLUMNS.join(", ")}. Save the result as CSV with its header.`);
   const measured = new Map(checksOf(group).map((c) => [c.id, new Map]));
+  const done = new Set;
   for (const [i, row] of csv.rows.entries()) {
     const [id, part, result] = row;
     if (id.trim() === END) {
@@ -3735,12 +4708,21 @@ function readResult(content, mapping, group, what, expected) {
       if (i !== csv.rows.length - 1) {
         throw new ResultError(`${what} has extra rows after '${END}' (line ${i + 2}). Save one result per file.`);
       }
+      for (const [check, parts2] of measured)
+        if (done.size > 0 ? !done.has(check) : parts2.size === 0)
+          measured.delete(check);
       return measured;
     }
     const parts = measured.get(id.trim());
     const numbers = result.split(";").map((pair) => /^\s*(\w+)=(.*)$/.exec(pair));
     if (!parts || numbers.some((n) => !n))
       throw new ResultError(`${what} has a line that does not come from our query: number ${i + 1} after the header.`);
+    if (part.trim() === DONE && result.trim() === DONE_RESULT) {
+      if (done.has(id.trim()))
+        throw new ResultError(`${what} has a line twice. Is it the result of one run?`);
+      done.add(id.trim());
+      continue;
+    }
     if (parts.has(part))
       throw new ResultError(`${what} has a line twice. Is it the result of one run?`);
     parts.set(part, Object.fromEntries(numbers.map((n) => [n[1], n[2].trim()])));
@@ -3748,12 +4730,49 @@ function readResult(content, mapping, group, what, expected) {
   throw new ResultError(`${what} is not complete: the last line is missing. Many clients show only the first lines, so export all of them.`);
 }
 
-// src/reconcile/run.ts
-import crypto5 from "crypto";
-
 // src/reconcile/rows.ts
 import crypto3 from "crypto";
 var MAX_SAMPLES = 100;
+
+class Digest {
+  items = [];
+  add(value) {
+    this.items.push(crypto3.createHash("sha256").update(JSON.stringify(value)).digest("hex"));
+  }
+  finish() {
+    return crypto3.createHash("sha256").update(this.items.sort().join(`
+`)).digest("hex");
+  }
+}
+
+class CellGroups {
+  cells = new Map;
+  add(at2, kinds, rows, sample) {
+    if (!this.cells.has(at2))
+      this.cells.set(at2, new Map);
+    const group = this.cells.get(at2).get(kinds.join(" ")) ?? { kinds, rows: 0, samples: [] };
+    this.cells.get(at2).set(kinds.join(" "), group);
+    group.rows += rows;
+    if (group.samples.length < MAX_SAMPLES)
+      group.samples.push(sample());
+  }
+  finish(columns) {
+    return [...this.cells].sort(([a], [b]) => a - b).flatMap(([i, groups]) => {
+      const fits = new Map;
+      for (const { kinds, rows } of groups.values())
+        for (const kind of kinds)
+          if (canBeApproved(kind))
+            fits.set(kind, (fits.get(kind) ?? 0) + rows);
+      const byKind = new Map;
+      for (const { kinds, rows, samples } of groups.values()) {
+        const kind = kinds.reduce((best, k) => (fits.get(k) ?? 0) > (fits.get(best) ?? 0) ? k : best, kinds[0]);
+        const known = byKind.get(kind) ?? { column: columns[i], kind, rows: 0, samples: [] };
+        byKind.set(kind, { ...known, rows: known.rows + rows, samples: [...known.samples, ...samples].slice(0, MAX_SAMPLES) });
+      }
+      return [...byKind.values()].sort((a, b) => b.rows - a.rows);
+    });
+  }
+}
 var toValue = (v) => typeof v === "boolean" ? BigInt(v) : typeof v === "number" && Number.isInteger(v) ? BigInt(v) : v;
 var show2 = (v) => v === null ? null : v instanceof Uint8Array ? `0x${Buffer.from(v).toString("hex")}` : String(v);
 var keyOf2 = (row, key) => JSON.stringify(key.map((i) => row[i] === null ? null : canonical(row[i]).slice(1)));
@@ -3779,14 +4798,10 @@ function compareRows(source, target, spec) {
       return pair ? pair.to : value;
     });
   };
-  const digestItems = [];
-  const hashItem = (value) => {
-    digestItems.push(crypto3.createHash("sha256").update(JSON.stringify(value)).digest("hex"));
-  };
+  const digest = new Digest;
+  const hashItem = (value) => digest.add(value);
   const finalizeDigest = () => {
-    digestItems.sort();
-    result.digest = crypto3.createHash("sha256").update(digestItems.join(`
-`)).digest("hex");
+    result.digest = digest.finish();
     return result;
   };
   const result = {
@@ -3873,7 +4888,7 @@ function compareRows(source, target, spec) {
       changed.set(key, row);
   }
   const approved = spec.expected.filter(({ expected }) => expected.change);
-  const cells = new Map;
+  const cells = new CellGroups;
   for (const row of target()) {
     const key = keyOf2(row, spec.key);
     const old = changed.get(key);
@@ -3889,42 +4904,371 @@ function compareRows(source, target, spec) {
         continue;
       }
       hashItem(["cell", spec.columns[i], key, canonical(old[i]), canonical(value)]);
-      if (!cells.has(i))
-        cells.set(i, new Map);
-      const group = cells.get(i).get(kinds.join(" ")) ?? { kinds, rows: 0, samples: [] };
-      cells.get(i).set(kinds.join(" "), group);
-      note(group, 1, () => ({ key: JSON.parse(key), source: show2(old[i]), target: show2(value) }));
+      cells.add(i, kinds, 1, () => ({ key: JSON.parse(key), source: show2(old[i]), target: show2(value) }));
     }
   }
-  for (const [i, groups] of [...cells].sort(([a], [b]) => a - b)) {
-    const fits = new Map;
-    for (const { kinds, rows } of groups.values())
-      for (const kind of kinds)
-        if (canBeApproved(kind))
-          fits.set(kind, (fits.get(kind) ?? 0) + rows);
-    const byKind = new Map;
-    for (const { kinds, rows, samples } of groups.values()) {
-      const kind = kinds.reduce((best, k) => (fits.get(k) ?? 0) > (fits.get(best) ?? 0) ? k : best, kinds[0]);
-      const known = byKind.get(kind) ?? { column: spec.columns[i], kind, rows: 0, samples: [] };
-      byKind.set(kind, { ...known, rows: known.rows + rows, samples: [...known.samples, ...samples].slice(0, MAX_SAMPLES) });
-    }
-    result.changed.push(...[...byKind.values()].sort((a, b) => b.rows - a.rows));
-  }
+  result.changed = cells.finish(spec.columns);
   return finalizeDigest();
 }
 
+// src/reconcile/reladiff.ts
+var RELADIFF_FOLDER = "reladiff";
+var RELADIFF_PLAN_FILE = "reladiff.plan.json";
+var RELADIFF_RUNNER_FILE = "reladiff_runner.py";
+var RELADIFF_COMPLETE_FILE = "reladiff.complete.json";
+var RELADIFF_PRIVATE_FOLDER = "private";
+var RELADIFF_RUNNER = reladiff_runner_default;
+var FORMAT = "1.0.0";
+var RELADIFF_VERSION = "0.6.0";
+var slugOf = (table, index) => `t${index + 1}-${table.to.at(-1).toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").slice(0, 40).replace(/^-+|-+$/g, "")}`.replace(/-$/, "");
+var hasQuote = (name) => /["'`\\]/.test(name);
+function whyNotEligible(table) {
+  if (table.key.length === 0)
+    return "It has no key, so nobody can say which rows belong together.";
+  if (table.depth === "structure")
+    return "The mapping compares only its structure.";
+  if (table.onlyRows && table.onlyRows.source?.trim() !== table.onlyRows.target?.trim())
+    return "'only_rows' does not have the same condition on both sides, so both would not show the same rows.";
+  if ([...table.from, ...table.to].some(hasQuote))
+    return "Its name has a quote or a backslash in it, which reladiff cannot write.";
+  return null;
+}
+function buildReladiffPlan(mapping, tracking = {}) {
+  return {
+    version: FORMAT,
+    mappingSha: mapping.sha,
+    run: tracking.run ?? null,
+    cutOff: tracking.cutOff ?? null,
+    sourceEngine: mapping.source.engine,
+    targetEngine: mapping.target.engine,
+    maxParallelReads: mapping.maxParallelReads ?? null,
+    tables: mapping.groups.flatMap((g) => g.tables).map((table, i) => {
+      const ineligibleReason = whyNotEligible(table);
+      return {
+        slug: slugOf(table, i),
+        group: table.group,
+        from: table.label,
+        to: table.toLabel,
+        fromPath: table.from,
+        toPath: table.to,
+        tableSha: table.sha,
+        depth: table.depth,
+        keys: table.key.map((k) => ({ column: k.column, type: k.type })),
+        columnRenames: table.renamed.map((r) => ({ from: r.from, to: r.to })),
+        skippedColumns: table.skipped.map((s) => s.column),
+        onlyRows: ineligibleReason === null && table.onlyRows?.source?.trim() || null,
+        expected: table.expected.map((e) => ({ id: e.id, column: e.column, pairs: e.pairs ?? null, change: e.change ?? null, atMost: e.atMost ?? null })),
+        eligible: ineligibleReason === null,
+        ineligibleReason
+      };
+    })
+  };
+}
+var text = { type: "string", minLength: 1, maxLength: 1000 };
+var sha256 = { type: "string", pattern: "^[0-9a-f]{64}$" };
+var rows = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
+var orNull = (type) => ({ type: [type, "null"] });
+var object = (properties) => ({ type: "object", additionalProperties: false, required: Object.keys(properties), properties });
+var list = (items) => ({ type: "array", items });
+var ORIGIN = { completed: { const: true }, version: { const: FORMAT }, mappingSha: text, sourceEngine: text, targetEngine: text, run: orNull("string"), cutOff: orNull("string"), started: text, finished: text };
+var NOT_COMPARED = {
+  "no-table": "The table is missing on one side.",
+  "unknown-column": "The mapping names a column that the source does not have.",
+  "missing-column": "This needs a column that the target does not have.",
+  "same-target": "Two columns of the source would become the same column of the target. Give each its own name in 'columns'.",
+  name: "The name of a column it needs has a quote or a backslash in it, which reladiff cannot write.",
+  "key-type": "reladiff cannot use the type of the key. It takes whole numbers and UUIDs, and texts everywhere but in MySQL.",
+  "key-text": "The key has texts with other signs than letters from A to Z, digits, spaces, '-' and '_', which reladiff cannot sort.",
+  "pair-type": "'pairs' are only for texts and numbers here.",
+  "not-every-row": "reladiff did not look at every row. For texts as keys, the databases sort in different ways. Or rows were written in between."
+};
+var LOSSY = {
+  type: "reladiff does not know its type, or cannot compare the types of both sides.",
+  float: "Its numbers are not exact, and each database writes them in another way. Compare its sum in 'totals', with a tolerance.",
+  zone: "Only one side has a time zone.",
+  digits: "It has more digits than reladiff compares.",
+  "null-text": "It has the text '<null>', which reladiff cannot tell from NULL.",
+  separator: "It has a '|' in its texts, and so has another column. reladiff would not see a part that moved from one to the other.",
+  length: "It has texts of more than 1024 bytes, and reladiff cuts them off in Oracle.",
+  characters: "It has characters that reladiff loses when it reads them.",
+  name: "Its name has a quote or a backslash in it, which reladiff cannot write."
+};
+var STATS = { sourceRows: rows, targetRows: rows, sourceDuplicateKeys: rows, targetDuplicateKeys: rows, sourceNullKeys: rows, targetNullKeys: rows, onlyInSource: rows, onlyInTarget: rows };
+var COLUMNS2 = { type: ["array", "null"], items: object({ name: text, type: { type: "string", maxLength: 200 } }) };
+var COMPLETE_SCHEMA = new SchemaValidator(object({ ...ORIGIN, reladiff: { const: RELADIFF_VERSION }, tables: list(object({ slug: text, manifestSha256: sha256 })) }), "the result");
+var MANIFEST_SCHEMA = new SchemaValidator(object({
+  ...ORIGIN,
+  tableSha: text,
+  group: text,
+  from: text,
+  to: text,
+  columnsOrder: list(object({ source: text, target: text, family: { enum: ["number", "text", "time", "uuid", "exact"] } })),
+  sourceSchema: COLUMNS2,
+  targetSchema: COLUMNS2,
+  lossyColumns: list(object({ column: text, because: { enum: Object.keys(LOSSY) } })),
+  notCompared: { enum: [null, ...Object.keys(NOT_COMPARED)] },
+  stats: { anyOf: [{ type: "null" }, object(STATS)] },
+  pairChecks: list(object({ id: text, pair: rows, sourceRows: rows, comparableRows: rows, unchangedRows: rows })),
+  diffFile: orNull("string"),
+  diffSha256: { anyOf: [{ type: "null" }, sha256] },
+  diffLines: rows
+}), "a manifest");
+var hashOf2 = (content) => crypto4.createHash("sha256").update(content).digest("hex");
+function readReladiffResult(folder, mapping, tracking, workspace) {
+  const read = (...names) => {
+    const content = readPlainFile(path4.join(folder, ...names), workspace);
+    return content ?? refuse2(names.join("/"), names[0] === RELADIFF_COMPLETE_FILE ? `is not there, so the comparison has not finished without an error. Run ${RELADIFF_RUNNER_FILE} again.` : "is missing.");
+  };
+  const parse = (name, content, schema) => {
+    let value;
+    try {
+      value = JSON.parse(content);
+    } catch {
+      return refuse2(name, "is not JSON.");
+    }
+    const issue = schema.validate(value)[0];
+    if (issue)
+      refuse2(name, `is not a finished result of ${RELADIFF_RUNNER_FILE}${issue.path.length > 0 ? `: look at ${formatPath(issue.path)}` : ""}.`);
+    const origin = value;
+    checkOrigin2(origin, name, mapping, tracking);
+    return origin;
+  };
+  const complete = parse(RELADIFF_COMPLETE_FILE, read(RELADIFF_COMPLETE_FILE), COMPLETE_SCHEMA);
+  const plan = buildReladiffPlan(mapping, tracking);
+  const tables = new Map;
+  const missing = new Map;
+  const listed = new Map(complete.tables.map((t) => [t.slug, t.manifestSha256]));
+  const expected = plan.tables.filter((t) => t.eligible).map((t) => t.slug);
+  if (listed.size !== complete.tables.length || [...listed.keys()].some((slug2) => !expected.includes(slug2)))
+    refuse2(RELADIFF_COMPLETE_FILE, "names a table that the plan does not have.");
+  for (const [i, table] of mapping.groups.flatMap((g) => g.tables).entries()) {
+    const { slug: slug2, eligible, ineligibleReason } = plan.tables[i];
+    if (!eligible || !listed.has(slug2)) {
+      missing.set(table, ineligibleReason ?? "It is not in the result of reladiff.");
+      continue;
+    }
+    const name = `${slug2}.manifest.json`;
+    const content = read(name);
+    if (hashOf2(content) !== listed.get(slug2))
+      refuse2(name, `is not the one that ${RELADIFF_COMPLETE_FILE} is about. Somebody changed it, or it is from another run.`);
+    const manifest = parse(name, content, MANIFEST_SCHEMA);
+    if (manifest.tableSha !== table.sha || manifest.group !== table.group || manifest.from !== table.label || manifest.to !== table.toLabel)
+      refuse2(name, "is about another table, or another version of its mapping.");
+    const problem = problemWithColumns(manifest, table, mapping);
+    if (problem)
+      refuse2(name, problem);
+    const result = {
+      ...manifest.sourceSchema ? { sourceColumns: manifest.sourceSchema } : {},
+      ...manifest.targetSchema ? { targetColumns: manifest.targetSchema } : {},
+      lossy: manifest.lossyColumns.map((l) => ({ column: l.column, because: LOSSY[l.because] })),
+      ms: readMoment(manifest.finished) - readMoment(manifest.started)
+    };
+    if (manifest.notCompared !== null) {
+      if (manifest.stats || manifest.diffFile !== null)
+        refuse2(name, "says that the rows were not compared, and has a result of them.");
+      result.because = NOT_COMPARED[manifest.notCompared];
+    } else {
+      const file = `${RELADIFF_PRIVATE_FOLDER}/${slug2}.diff.jsonl`;
+      if (!manifest.stats || manifest.diffFile !== file)
+        refuse2(name, "does not say where its lines are.");
+      const lines = read(RELADIFF_PRIVATE_FOLDER, `${slug2}.diff.jsonl`);
+      if (hashOf2(lines) !== manifest.diffSha256)
+        refuse2(file, `is not the one that ${name} is about. Somebody changed it.`);
+      result.rows = judgeLines(lines, manifest, table, mapping, { lines: file, manifest: name });
+    }
+    tables.set(table, result);
+  }
+  return { started: complete.started, tables, missing };
+}
+function refuse2(name, problem) {
+  throw new ResultError(`${name} ${problem}`);
+}
+function checkOrigin2(origin, name, mapping, tracking) {
+  const again = "Write the plan again with 'reconcile reladiff', and run it.";
+  if (origin.mappingSha !== mapping.sha)
+    refuse2(name, `was made with another version of the mapping. ${again}`);
+  if (origin.sourceEngine !== mapping.source.engine || origin.targetEngine !== mapping.target.engine)
+    refuse2(name, `is about other databases than the mapping. ${again}`);
+  if (origin.run !== (tracking.run ?? null))
+    refuse2(name, `belongs to another run than ${tracking.run ?? "this one, which has no name"}. Say the same --run for both. ${again}`);
+  const moment = (cutOff) => cutOff ? readMoment(cutOff) : undefined;
+  if (origin.cutOff === null !== (tracking.cutOff === undefined) || moment(origin.cutOff) !== moment(tracking.cutOff))
+    refuse2(name, `was read as of another moment than ${tracking.cutOff ?? "one that nobody named"}. Say the same --cut-off for both. ${again}`);
+  const [started, finished] = [readMoment(origin.started), readMoment(origin.finished)];
+  if (started === undefined || finished === undefined || finished < started)
+    refuse2(name, "does not say when it was made.");
+}
+function problemWithColumns({ columnsOrder, sourceSchema, targetSchema, lossyColumns, notCompared }, table, mapping) {
+  const [source, target] = [mapping.source.engine, mapping.target.engine];
+  const before = new Set((sourceSchema ?? []).map((c) => plainKey(c.name, source)));
+  const after = new Set((targetSchema ?? []).map((c) => plainKey(c.name, target)));
+  const order = columnsOrder.map((c) => plainKey(c.source, source));
+  const lossy = new Set(lossyColumns.map((c) => plainKey(c.column, source)));
+  const skipped = new Set(table.skipped.map((s) => plainKey(s.column, source)));
+  const wanted = (column) => plainKey(targetColumn(table, column, source, target), target);
+  if (new Set(order).size !== order.length || new Set(columnsOrder.map((c) => plainKey(c.target, target))).size !== order.length)
+    return "has a column twice.";
+  if (columnsOrder.some((c, i) => !before.has(order[i]) || !after.has(plainKey(c.target, target)) || skipped.has(order[i]) || wanted(c.source) !== plainKey(c.target, target)))
+    return "compares columns that do not belong together.";
+  if ([...lossy].some((c) => !before.has(c)))
+    return "names a column that the source does not have.";
+  if (notCompared !== null)
+    return;
+  if (table.key.some((k, i) => order[i] !== plainKey(k.column, source) || lossy.has(order[i])))
+    return "does not have the key of the mapping.";
+  const forgotten = (sourceSchema ?? []).filter((c) => after.has(wanted(c.name))).map((c) => plainKey(c.name, source)).filter((c) => !order.includes(c) && !lossy.has(c) && !skipped.has(c));
+  return forgotten.length > 0 ? `does not say what happened to ${forgotten.length} columns that both sides have.` : undefined;
+}
+var textOf2 = (value) => value === null ? null : typeof value === "boolean" ? String(Number(value)) : String(value);
+function sameCell(a, b, isNumber) {
+  if (a === null || b === null || !isNumber)
+    return a === b;
+  const [x, y] = [readDecimal(a), readDecimal(b)];
+  return x && y ? sameNumber(x, y) : a === b;
+}
+var isCell = (value) => value === null || typeof value === "string";
+var isCells = (value, length) => Array.isArray(value) && value.length === length && value.every(isCell);
+function judgeLines(content, manifest, table, mapping, names) {
+  const stats = manifest.stats;
+  const engine = mapping.source.engine;
+  const columns = manifest.columnsOrder;
+  const width = table.key.length;
+  const isNumber = columns.map((c) => c.family === "number");
+  const keyOf3 = (cells2) => JSON.stringify(cells2.slice(0, width).map((c, i) => {
+    const number = c !== null && isNumber[i] ? readDecimal(c) : undefined;
+    return number ? writeDecimal(number) : c;
+  }));
+  const found = { "-": new Map, "+": new Map };
+  const count2 = { "-": 0, "+": 0 };
+  const twice = { "-": new Set, "+": new Set };
+  const again = { "-": new Set, "+": new Set };
+  const digest = new Digest;
+  const rules = table.expected.flatMap((e) => {
+    const at2 = columns.findIndex((c) => plainKey(c.source, engine) === plainKey(e.column, engine));
+    return at2 === -1 ? [] : [{ at: at2, expected: e }];
+  });
+  const pairs = rules.flatMap(({ at: at2, expected }) => (expected.pairs ?? []).map((p, pair) => {
+    const fits2 = p.from === null || typeof p.from === "string" !== isNumber[at2];
+    return { at: at2, id: expected.id, pair, from: textOf2(p.from), to: textOf2(p.to), changed: 0, is: (cell) => fits2 && sameCell(cell, textOf2(p.from), isNumber[at2]) };
+  }));
+  const occurred = new Map(rules.map(({ expected }) => [expected.id, 0]));
+  const occur = (id, times) => occurred.set(id, occurred.get(id) + times);
+  const lines = content.split(`
+`);
+  if (lines.pop() !== "" || lines.length !== manifest.diffLines)
+    refuse2(names.lines, "does not have as many lines as it should have.");
+  for (const [i, line] of lines.entries()) {
+    const wrong = () => refuse2(names.lines, `has a line that does not come from ${RELADIFF_RUNNER_FILE}: number ${i + 1}.`);
+    let value;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      wrong();
+    }
+    if (!Array.isArray(value))
+      return wrong();
+    const [sign, cells2, times] = value;
+    if ((sign === "2-" || sign === "2+") && value.length === 3 && isCells(cells2, width) && Number.isSafeInteger(times) && times > 1) {
+      const side = sign === "2-" ? "-" : "+";
+      const key2 = keyOf3(cells2);
+      if (twice[side].has(key2))
+        wrong();
+      twice[side].add(key2);
+      digest.add([sign, key2, times]);
+      continue;
+    }
+    if (sign !== "-" && sign !== "+" || value.length !== 2 || !isCells(cells2, columns.length) || cells2.slice(0, width).includes(null))
+      return wrong();
+    const key = keyOf3(cells2);
+    count2[sign]++;
+    if (found[sign].has(key))
+      again[sign].add(key);
+    else
+      found[sign].set(key, cells2);
+    if (sign === "-") {
+      for (const p of pairs)
+        if (p.is(cells2[p.at]))
+          p.changed++;
+    }
+    digest.add([sign, cells2]);
+  }
+  const fits = count2["-"] === stats.onlyInSource && count2["+"] === stats.onlyInTarget && twice["-"].size === stats.sourceDuplicateKeys && twice["+"].size === stats.targetDuplicateKeys && stats.sourceNullKeys <= stats.sourceRows && stats.targetNullKeys <= stats.targetRows && count2["-"] - count2["+"] === stats.sourceRows - stats.sourceNullKeys - (stats.targetRows - stats.targetNullKeys) && ["-", "+"].every((side) => [...again[side]].every((key) => twice[side].has(key)));
+  if (!fits)
+    refuse2(names.lines, "does not fit to the numbers of rows in its manifest.");
+  const samplesOf = (keys) => [...keys].slice(0, MAX_SAMPLES).map((key) => ({ key: JSON.parse(key) }));
+  const isTwice = (key) => twice["-"].has(key) || twice["+"].has(key);
+  const missing = [...found["-"].keys()].filter((key) => !found["+"].has(key) && !isTwice(key));
+  const extra = [...found["+"].keys()].filter((key) => !found["-"].has(key) && !isTwice(key));
+  const cells = new CellGroups;
+  const differ = (at2, old, value, times, key) => {
+    const kinds = kindsOfCellChange(old, value, isNumber[at2]);
+    const approval = rules.find((r) => r.at === at2 && r.expected.change !== undefined && kinds.includes(r.expected.change));
+    if (approval)
+      occur(approval.expected.id, times);
+    else
+      cells.add(at2, kinds, times, () => ({ ...key === undefined ? {} : { key: JSON.parse(key) }, source: old, target: value }));
+  };
+  const checks = new Map(manifest.pairChecks.map((c) => [`${c.pair} ${c.id}`, c]));
+  if (checks.size !== pairs.length || manifest.pairChecks.length !== pairs.length)
+    refuse2(names.manifest, "does not have a check for each of the 'pairs' in the mapping.");
+  for (const p of pairs) {
+    const check = checks.get(`${p.pair} ${p.id}`);
+    if (!check || check.comparableRows > check.sourceRows || check.sourceRows > stats.sourceRows || check.unchangedRows !== check.comparableRows - p.changed)
+      return refuse2(names.lines, "does not fit to the checks of the 'pairs' in its manifest.");
+    occur(p.id, check.sourceRows);
+    if (check.unchangedRows === 0 || sameCell(p.from, p.to, isNumber[p.at]))
+      continue;
+    digest.add(["unchanged", p.id, p.pair, check.unchangedRows]);
+    differ(p.at, p.to, p.from, check.unchangedRows);
+  }
+  for (const [key, before] of found["-"]) {
+    const after = found["+"].get(key);
+    if (!after || isTwice(key))
+      continue;
+    for (const [at2, value] of after.entries()) {
+      const pair = pairs.find((p) => p.at === at2 && p.is(before[at2]));
+      const old = pair ? pair.to : before[at2];
+      if (at2 >= width && !sameCell(old, value, isNumber[at2]))
+        differ(at2, old, value, 1, key);
+    }
+  }
+  digest.add(["without-key", stats.sourceNullKeys, stats.targetNullKeys]);
+  return {
+    source: stats.sourceRows,
+    target: stats.targetRows,
+    missing: { rows: missing.length, samples: samplesOf(missing) },
+    extra: { rows: extra.length, samples: samplesOf(extra) },
+    twiceInSource: { rows: twice["-"].size, samples: samplesOf(twice["-"]) },
+    twiceInTarget: { rows: twice["+"].size, samples: samplesOf(twice["+"]) },
+    withoutKey: { source: stats.sourceNullKeys, target: stats.targetNullKeys },
+    changed: cells.finish(columns.map((c) => c.source)),
+    expected: occurred,
+    digest: digest.finish()
+  };
+}
+var reladiffHelp = (folder, { run, cutOff }) => [
+  `  pip install 'reladiff==${RELADIFF_VERSION}'          # and the driver of each database`,
+  "  export RECONCILE_SOURCE_DSN=...             # never as an argument. Use accounts that can only read",
+  "  export RECONCILE_TARGET_DSN=...",
+  `  python3 ${folder}/${RELADIFF_RUNNER_FILE}`,
+  `Then run 'reconcile results --reladiff ${folder}${run ? ` --run ${run}` : ""}${cutOff ? ` --cut-off ${cutOff}` : ""}'.`
+];
+
+// src/reconcile/run.ts
+import crypto6 from "crypto";
+
 // src/reconcile/sqlite.ts
 import { Database as Database2 } from "bun:sqlite";
-import crypto4 from "crypto";
+import crypto5 from "crypto";
 import fs3 from "fs";
 var writeNumber = (v) => v === null ? "" : typeof v === "number" ? String(Number(v.toPrecision(12))) : String(v);
 var asKeyText = (value, type) => {
   if (value === null)
     return null;
-  const text = value instanceof Uint8Array ? Buffer.from(value).toString("hex") : typeof value === "number" && Number.isInteger(value) ? String(BigInt(value)) : String(value);
+  const text2 = value instanceof Uint8Array ? Buffer.from(value).toString("hex") : typeof value === "number" && Number.isInteger(value) ? String(BigInt(value)) : String(value);
   if (type === "char")
-    return text.replace(/ +$/, "");
-  return type === "date" ? text.slice(0, 10) : type === "timestamp" ? text.slice(0, 19).replace("T", " ") : text;
+    return text2.replace(/ +$/, "");
+  return type === "date" ? text2.slice(0, 10) : type === "timestamp" ? text2.slice(0, 19).replace("T", " ") : text2;
 };
 
 class SqliteFile {
@@ -3957,8 +5301,8 @@ class SqliteFile {
     return columns.length > 0 ? columns.filter((c) => c.hidden !== 1n).map((c) => ({ name: c.name, type: c.type })) : undefined;
   }
   *rows(side, columns) {
-    const list = columns.map((c, i) => `${quoteName([c])} AS c${i}`).join(", ");
-    for (const row of this.db.query(`SELECT ${list} FROM ${quoteName(side.name)}${where(side.onlyRows)}`).iterate())
+    const list2 = columns.map((c, i) => `${quoteName([c])} AS c${i}`).join(", ");
+    for (const row of this.db.query(`SELECT ${list2} FROM ${quoteName(side.name)}${where(side.onlyRows)}`).iterate())
       yield Object.values(row);
   }
   columnTotals(side, columns) {
@@ -4012,15 +5356,15 @@ ${this.which === "source" ? check.figure.sourceSql : check.figure.targetSql}
     if (!table.slices)
       parts.set("", { rows: 0n, keys: 0n });
     const columns = [...table.key.map((k) => k.column), ...table.slices ? [table.slices.by] : []].map(side.column);
-    const rows = columns.length > 0 ? this.rows(side, columns) : this.db.query(`SELECT 1 AS a FROM ${quoteName(side.name)}${where(side.onlyRows)}`).iterate();
-    for (const raw of rows) {
+    const rows2 = columns.length > 0 ? this.rows(side, columns) : this.db.query(`SELECT 1 AS a FROM ${quoteName(side.name)}${where(side.onlyRows)}`).iterate();
+    for (const raw of rows2) {
       const row = columns.length > 0 ? raw : [];
       const slice = table.slices ? asKeyText(row.at(-1), "text")?.slice(0, dateLength(table.slices.size)) ?? NO_VALUE : "";
-      const text = table.key.map((k, i) => asKeyText(row[i], k.type)).map((t) => t === null ? "N" : `V${t}`).join("\x1F");
+      const text2 = table.key.map((k, i) => asKeyText(row[i], k.type)).map((t) => t === null ? "N" : `V${[...t].length}:${t}`).join("|");
       const sum2 = parts.get(slice) ?? { rows: 0n, keys: 0n };
       sum2.rows++;
       if (table.key.length > 0)
-        sum2.keys += BigInt(`0x${crypto4.createHash("md5").update(text).digest("hex").slice(0, 12)}`);
+        sum2.keys += BigInt(`0x${crypto5.createHash("md5").update(text2).digest("hex").slice(0, 12)}`);
       parts.set(slice, sum2);
     }
     return new Map([...parts].map(([part, { rows: n, keys }]) => [part, { rows: String(n), ...table.key.length > 0 ? { keys: String(keys) } : {} }]));
@@ -4044,7 +5388,7 @@ class Findings {
     this.mapping = mapping;
   }
   noteDigest(tag, value) {
-    this.rawDigests.push(crypto5.createHash("sha256").update(JSON.stringify([tag, value])).digest("hex"));
+    this.rawDigests.push(crypto6.createHash("sha256").update(JSON.stringify([tag, value])).digest("hex"));
   }
   difference(d, samples = []) {
     const id = `D${this.differences.length + 1}`;
@@ -4077,9 +5421,9 @@ class Findings {
   finish(options) {
     const { mapping } = this;
     const outOfScope = [];
-    const leaveOut = (object, because, approvedBy) => {
+    const leaveOut = (object2, because, approvedBy) => {
       if (approvedBy)
-        outOfScope.push({ object, because, approvedBy });
+        outOfScope.push({ object: object2, because, approvedBy });
     };
     for (const o of mapping.outOfScope) {
       leaveOut(o.label, o.because, o.approvedBy);
@@ -4114,7 +5458,7 @@ class Findings {
         differences: this.samples
       },
       facts: this.facts,
-      discrepancyDigest: crypto5.createHash("sha256").update([...this.rawDigests].sort().join(`
+      discrepancyDigest: crypto6.createHash("sha256").update([...this.rawDigests].sort().join(`
 `)).digest("hex")
     };
   }
@@ -4126,7 +5470,7 @@ function namePlaces(parts, total, size, areSlices = size !== undefined) {
   const shown = areSlices ? `: ${names.slice(0, 5).join(", ")}${names.length > 5 ? ", ..." : ""}` : "";
   return `in ${parts.length} of ${total} ${areSlices ? "slices" : "groups"}${shown}`;
 }
-var sentence = (text) => `${text[0].toUpperCase()}${text.slice(1)}.`;
+var sentence = (text2) => `${text2[0].toUpperCase()}${text2.slice(1)}.`;
 var samplesOf = (differences) => differences.slice(0, MAX_SAMPLES).map((d) => ({ key: [d.part, ...d.measure ? [d.measure] : []], source: d.source ?? null, target: d.target ?? null }));
 function judgeChecks(group, checks, source, target, mapping, findings, lines, failed) {
   const own = [];
@@ -4136,7 +5480,7 @@ function judgeChecks(group, checks, source, target, mapping, findings, lines, fa
     const title = check.kind === "counts" ? check.table.key.length > 0 ? "rows and keys counted" : "rows counted" : check.kind === "left-out" ? "rows left out" : check.kind === "totals" ? `totals by ${check.total.by}` : check.kind === "relation" ? `relation ${check.relation.label}` : `figure ${check.figure.name}`;
     const result = compareCheck(check, source, target, mapping.source.engine);
     if (!result) {
-      add2({ check: title, state: "not-compared", detail: failed.get(check.id) ?? "There is no result for it." });
+      add2({ check: title, state: "not-compared", detail: failed.get(check.id) ?? "There is no result for it, or not all of its numbers." });
       continue;
     }
     const { parts, differences } = result;
@@ -4189,14 +5533,24 @@ function judgeChecks(group, checks, source, target, mapping, findings, lines, fa
   return own;
 }
 var ROWS = "rows";
-function familyOf({ type }) {
+var serverFamily = ({ type }) => {
+  const t = type.toLowerCase();
+  if (/^(?:(?:tiny|small|medium|big|huge|u|utiny|usmall|ubig|uhuge)?int(?:eger)?\d?\b|number|numeric|decimal|float|double|real|bool)/.test(t))
+    return "number";
+  if (/^(?:n?char|n?varchar|character|(?:tiny|medium|long)?text|n?clob|string)/.test(t))
+    return "text";
+  if (/^(?:date|timestamp)/.test(t))
+    return "time";
+  return /^(?:(?:tiny|medium|long)?blob|bytea|(?:var)?binary|(?:long )?raw)/.test(t) ? "bytes" : undefined;
+};
+var sqliteFamily = ({ type }) => {
   const t = type.toUpperCase();
   if (/INT|REAL|FLOA|DOUB|NUM|DEC|BOOL/.test(t))
     return "number";
   if (/CHAR|CLOB|TEXT/.test(t))
     return "text";
   return /BLOB|BINARY/.test(t) ? "bytes" : undefined;
-}
+};
 function describeSqliteFailure(err) {
   const msg = err instanceof Error ? err.message : String(err);
   if (/no such (?:table|column)/i.test(msg))
@@ -4213,10 +5567,80 @@ function describeSqliteFailure(err) {
     return "the database was busy";
   return "the database query failed (raw error omitted to avoid exposing row data)";
 }
+function openTable(findings, mapping, options, { group, table, from, to, familyOf }, add2) {
+  const [engine, targetEngine] = [mapping.source.engine, mapping.target.engine];
+  const same2 = (a, b) => plainKey(a, engine) === plainKey(b, engine);
+  if (!from) {
+    add2({ check: "structure", state: "not-compared", detail: `The source has no ${table.label}. The mapping is wrong, or ${engine === "sqlite" ? "the file is" : "this user may not see it"}.` });
+    return;
+  }
+  const facts = findings.factsOf(table);
+  facts.columns = from.map((c) => plainKey(c.name, engine));
+  facts.schemaSha = shaOf(from.map((c) => [plainKey(c.name, engine), c.type.toUpperCase()]));
+  const known = options.baselines?.get(table)?.columns;
+  if (known) {
+    const inMapping = new Set([...namedColumns(table), ...table.skipped.map((s) => s.column)].map((c) => plainKey(c, engine)));
+    const added = from.filter((_, i) => !known.includes(facts.columns[i]) && !inMapping.has(facts.columns[i])).map((c) => c.name);
+    const gone = known.filter((c) => !facts.columns.includes(c));
+    if (gone.length > 0)
+      findings.notes.push(`${table.label} no longer has ${count(gone.length, "column")} that the last accepted comparison had: ${gone.join(", ")}.`);
+    if (added.length > 0) {
+      facts.newColumns = added.map((c) => plainKey(c, engine));
+      for (const column of added)
+        findings.difference({ group: group.name, object: table.label, column, kind: "column-added", what: "the source got this column after the last accepted comparison" });
+      add2({
+        check: "structure",
+        state: "different",
+        detail: `The source has ${count(added.length, "new column")}: ${added.join(", ")}. Nothing else of this table was compared, because nobody has decided what the mapping does with it. Name it in 'columns' or 'out_of_scope', or accept the mapping as it is with 'reconcile approve --group ${group.name} --table ${table.label}'.`
+      });
+      return;
+    }
+  }
+  if (!to) {
+    findings.difference({ group: group.name, object: table.label, kind: "table-missing", what: `the target has no ${table.toLabel}` });
+    add2({ check: "structure", state: "different", detail: `The target has no ${table.toLabel}.` });
+    return;
+  }
+  const needed = usedColumns(table);
+  const unknown = [...new Set([...namedColumns(table), ...table.skipped.map((s) => s.column)])].filter((c) => !from.some((f) => same2(f.name, c)));
+  if (unknown.length > 0) {
+    add2({ check: "structure", state: "not-compared", detail: `The mapping names columns that ${table.label} does not have: ${unknown.join(", ")}.` });
+    return;
+  }
+  const columns = [];
+  const problems = [];
+  for (const column of from) {
+    if (table.skipped.some((s) => same2(s.column, column.name)))
+      continue;
+    const wanted = targetColumn(table, column.name, engine, targetEngine);
+    const other = to.find((c) => plainKey(c.name, targetEngine) === plainKey(wanted, targetEngine));
+    if (!other) {
+      problems.push(`${column.name} is missing`);
+      findings.difference({ group: group.name, object: table.label, column: column.name, kind: "column-missing", what: `the target has no column ${wanted}` });
+      continue;
+    }
+    columns.push({ source: column.name, target: other.name });
+    const [a, b] = [familyOf(column), familyOf(other)];
+    if (a && b && a !== b) {
+      problems.push(`${column.name} has another type`);
+      findings.difference({ group: group.name, object: table.label, column: column.name, kind: "column-type", what: `${column.type} became ${other.type}` });
+    }
+  }
+  const extra = to.filter((c) => !columns.some((x) => x.target === c.name)).map((c) => c.name);
+  if (extra.length > 0)
+    findings.notes.push(`${table.toLabel} has columns that do not come from the source: ${extra.join(", ")}.`);
+  add2({ check: "structure", state: problems.length > 0 ? "different" : "matched", detail: problems.length > 0 ? `${problems.join(", ")}.` : `${count(columns.length, "column")} compared.` });
+  const lost = needed.filter((c) => !columns.some((x) => same2(x.source, c)));
+  if (lost.length > 0 && table.depth !== "structure") {
+    add2({ check: table.depth === "rows" ? ROWS : "totals", state: "not-compared", detail: `This needs columns that the target does not have: ${[...new Set(lost)].join(", ")}.` });
+    return;
+  }
+  return { columns };
+}
 function compareSqlite(mapping, options) {
   const findings = new Findings(mapping);
   const engine = mapping.source.engine;
-  const same2 = (a, b) => nameKey([a], engine) === nameKey([b], engine);
+  const same2 = (a, b) => plainKey(a, engine) === plainKey(b, engine);
   const source = new SqliteFile(mapping.source.path, "source", mapping, options.workspace);
   let target;
   try {
@@ -4225,75 +5649,6 @@ function compareSqlite(mapping, options) {
     source.close();
     throw err;
   }
-  const openTable = (group, table, add2) => {
-    const [from, to] = [source.columns(table.from), target.columns(table.to)];
-    if (!from) {
-      add2({ check: "structure", state: "not-compared", detail: `The source has no ${table.label}. The mapping is wrong, or the file is.` });
-      return;
-    }
-    const facts = findings.factsOf(table);
-    facts.columns = from.map((c) => plainKey(c.name, engine));
-    facts.schemaSha = shaOf(from.map((c) => [plainKey(c.name, engine), c.type.toUpperCase()]));
-    const known = options.baselines?.get(table)?.columns;
-    if (known) {
-      const inMapping = new Set([...namedColumns(table), ...table.skipped.map((s) => s.column)].map((c) => plainKey(c, engine)));
-      const added = from.filter((_, i) => !known.includes(facts.columns[i]) && !inMapping.has(facts.columns[i])).map((c) => c.name);
-      const gone = known.filter((c) => !facts.columns.includes(c));
-      if (gone.length > 0)
-        findings.notes.push(`${table.label} no longer has ${count(gone.length, "column")} that the last accepted comparison had: ${gone.join(", ")}.`);
-      if (added.length > 0) {
-        facts.newColumns = added.map((c) => plainKey(c, engine));
-        for (const column of added)
-          findings.difference({ group: group.name, object: table.label, column, kind: "column-added", what: "the source got this column after the last accepted comparison" });
-        add2({
-          check: "structure",
-          state: "different",
-          detail: `The source has ${count(added.length, "new column")}: ${added.join(", ")}. Nothing else of this table was compared, because nobody has decided what the mapping does with it. Name it in 'columns' or 'out_of_scope', or accept the mapping as it is with 'reconcile approve --group ${group.name} --table ${table.label}'.`
-        });
-        return;
-      }
-    }
-    if (!to) {
-      findings.difference({ group: group.name, object: table.label, kind: "table-missing", what: `the target has no ${table.toLabel}` });
-      add2({ check: "structure", state: "different", detail: `The target has no ${table.toLabel}.` });
-      return;
-    }
-    const needed = usedColumns(table);
-    const unknown = [...new Set([...namedColumns(table), ...table.skipped.map((s) => s.column)])].filter((c) => !from.some((f) => same2(f.name, c)));
-    if (unknown.length > 0) {
-      add2({ check: "structure", state: "not-compared", detail: `The mapping names columns that ${table.label} does not have: ${unknown.join(", ")}.` });
-      return;
-    }
-    const columns = [];
-    const problems = [];
-    for (const column of from) {
-      if (table.skipped.some((s) => same2(s.column, column.name)))
-        continue;
-      const wanted = targetColumn(table, column.name, engine);
-      const other = to.find((c) => same2(c.name, wanted));
-      if (!other) {
-        problems.push(`${column.name} is missing`);
-        findings.difference({ group: group.name, object: table.label, column: column.name, kind: "column-missing", what: `the target has no column ${wanted}` });
-        continue;
-      }
-      columns.push({ source: column.name, target: other.name });
-      const [a, b] = [familyOf(column), familyOf(other)];
-      if (a && b && a !== b) {
-        problems.push(`${column.name} has another type`);
-        findings.difference({ group: group.name, object: table.label, column: column.name, kind: "column-type", what: `${column.type} became ${other.type}` });
-      }
-    }
-    const extra = to.filter((c) => !columns.some((x) => x.target === c.name)).map((c) => c.name);
-    if (extra.length > 0)
-      findings.notes.push(`${table.toLabel} has columns that do not come from the source: ${extra.join(", ")}.`);
-    add2({ check: "structure", state: problems.length > 0 ? "different" : "matched", detail: problems.length > 0 ? `${problems.join(", ")}.` : `${count(columns.length, "column")} compared.` });
-    const lost = needed.filter((c) => !columns.some((x) => same2(x.source, c)));
-    if (lost.length > 0 && table.depth !== "structure") {
-      add2({ check: table.depth === "rows" ? ROWS : "totals", state: "not-compared", detail: `This needs columns that the target does not have: ${[...new Set(lost)].join(", ")}.` });
-      return;
-    }
-    return { columns };
-  };
   const compareAllRows = (group, table, { columns }) => {
     const at2 = (name) => columns.findIndex((c) => same2(c.source, name));
     const result = compareRows(() => source.rows(sideOf(table, "source", mapping), columns.map((c) => c.source)), () => target.rows(sideOf(table, "target", mapping), columns.map((c) => c.target)), { columns: columns.map((c) => c.source), key: table.key.map((k) => at2(k.column)), expected: table.expected.map((expected) => ({ at: at2(expected.column), expected })) });
@@ -4325,7 +5680,7 @@ function compareSqlite(mapping, options) {
         const facts = findings.factsOf(table);
         for (const { rule, because } of options.baselines?.get(table)?.openApprovals ?? [])
           add2({ check: `approval of '${rule}'`, state: "outdated", detail: because });
-        const open = openTable(group, table, add2);
+        const open = openTable(findings, mapping, options, { group, table, from: source.columns(table.from), to: target.columns(table.to), familyOf: sqliteFamily }, add2);
         facts.ms = performance.now() - start;
         if (!open)
           continue;
@@ -4388,37 +5743,76 @@ function compareSqlite(mapping, options) {
 }
 function reportRows(group, table, result, findings) {
   findings.noteDigest("rows", [group.name, table.label, table.toLabel, result.digest]);
-  const add2 = (kind, rows, what, samples, column) => {
-    if (rows > 0)
-      findings.difference({ group: group.name, object: table.label, ...column ? { column } : {}, kind, what, rows }, samples);
+  const add2 = (kind, rows2, what, samples, column) => {
+    if (rows2 > 0)
+      findings.difference({ group: group.name, object: table.label, ...column ? { column } : {}, kind, what, rows: rows2 }, samples);
   };
   const noKey = table.key.length === 0 ? ", or changed. Without a key, nobody can tell" : "";
   add2("rows-missing", result.missing.rows, `${count(result.missing.rows, "row")} missing in the target${noKey}`, result.missing.samples);
+  for (const [side, rows2] of Object.entries(result.withoutKey ?? {}))
+    add2("null-key", rows2, `${count(rows2, "row")} in the ${side} whose key has an empty part. Nobody can say which row belongs to them, so they are not compared`, []);
   add2("rows-extra", result.extra.rows, `${count(result.extra.rows, "row")} only in the target${noKey}`, result.extra.samples);
   add2("key-twice-in-source", result.twiceInSource.rows, `${count(result.twiceInSource.rows, "key")} with more than one row in the source. The key of the mapping is not unique`, result.twiceInSource.samples);
   add2("key-twice-in-target", result.twiceInTarget.rows, `${count(result.twiceInTarget.rows, "key")} with more than one row in the target`, result.twiceInTarget.samples);
-  for (const { column, kind, rows, samples } of result.changed)
-    add2(kind, rows, `${count(rows, "row")}: ${explainChange(kind)}`, samples, column);
+  for (const { column, kind, rows: rows2, samples } of result.changed)
+    add2(kind, rows2, `${count(rows2, "row")}: ${explainChange(kind)}`, samples, column);
   const hits = findings.factsOf(table).hits ??= [];
   for (const e of table.expected) {
-    const rows = result.expected.get(e.id) ?? 0;
-    const exceeded = e.approvedBy !== undefined && e.atMost !== undefined && rows > ("rows" in e.atMost ? e.atMost.rows : e.atMost.share * result.source);
-    hits.push({ expected: e, rows, of: result.source, exceeded });
-    findings.expected.push({ table: table.label, id: e.id, rows, of: result.source, atMost: e.atMostText, because: e.because, approvedBy: e.approvedBy });
-    if (rows === 0)
+    const rows2 = result.expected.get(e.id);
+    if (rows2 === undefined) {
+      findings.notes.push(`${table.label}: nobody checked the expected difference '${e.id}', because its column was not compared.`);
+      continue;
+    }
+    const exceeded = e.approvedBy !== undefined && e.atMost !== undefined && rows2 > ("rows" in e.atMost ? e.atMost.rows : e.atMost.share * result.source);
+    hits.push({ expected: e, rows: rows2, of: result.source, exceeded });
+    findings.expected.push({ table: table.label, id: e.id, rows: rows2, of: result.source, atMost: e.atMostText, because: e.because, approvedBy: e.approvedBy });
+    if (rows2 === 0)
       findings.notes.push(`${table.label}: the expected difference '${e.id}' did not occur. The mapping is wrong, or the source has no such value any more.`);
     else if (!e.approvedBy)
-      add2("not-approved", rows, `${count(rows, "row")} changed as in '${e.id}', and nobody approved that`, [], e.column);
+      add2("not-approved", rows2, `${count(rows2, "row")} changed as in '${e.id}', and nobody approved that`, [], e.column);
     else if (exceeded)
-      add2("more-than-approved", rows, `${count(rows, "row")} changed as in '${e.id}', and at most ${e.atMostText} were approved`, [], e.column);
+      add2("more-than-approved", rows2, `${count(rows2, "row")} changed as in '${e.id}', and at most ${e.atMostText} were approved`, [], e.column);
   }
 }
-function compareResults(mapping, results, options) {
+var NO_QUERIES = "Nobody ran the queries of 'reconcile sql' for it.";
+function reportReladiff(group, table, reladiff, mapping, options, findings) {
+  const lines = [];
+  const add2 = (line) => lines.push(line);
+  for (const { rule, because } of options.baselines?.get(table)?.openApprovals ?? [])
+    add2({ check: `approval of '${rule}'`, state: "outdated", detail: because });
+  const result = reladiff.tables.get(table);
+  if (!result) {
+    for (const check of table.depth === "structure" ? ["structure"] : ["structure", ROWS])
+      add2({ check, state: "not-compared", detail: reladiff.missing.get(table) ?? VALIDATOR });
+    return lines;
+  }
+  findings.factsOf(table).ms = result.ms;
+  const open = openTable(findings, mapping, options, { group, table, from: result.sourceColumns, to: result.targetColumns, familyOf: serverFamily }, add2);
+  if (!open)
+    return lines;
+  for (const { column, because } of result.lossy)
+    add2({ check: `column ${column}`, state: "not-compared", detail: because });
+  if (!result.rows) {
+    if (!lines.some((l) => l.check === ROWS))
+      add2({ check: ROWS, state: "not-compared", detail: result.because ?? VALIDATOR });
+    return lines;
+  }
+  const before = findings.differences.length;
+  reportRows(group, table, result.rows, findings);
+  add2({ check: ROWS, state: findings.differences.length > before ? "different" : "matched", detail: `${count(result.rows.source, "row")} in the source, ${result.rows.target.toLocaleString("en-US")} in the target, compared with reladiff.` });
+  return lines;
+}
+function compareResults(mapping, results, options, reladiff) {
   const findings = new Findings(mapping);
   for (const group of mapping.groups) {
-    const lines = new Map(group.tables.map((t) => [t, [{ check: "structure", state: "not-compared", detail: VALIDATOR }, ...t.depth === "structure" ? [] : [{ check: t.depth === "rows" ? ROWS : "totals of the columns", state: "not-compared", detail: VALIDATOR }]]]));
-    const { source, target } = results.get(group.name);
-    findings.addGroup(group, lines, judgeChecks(group, checksOf(group), source, target, mapping, findings, lines, new Map));
+    const lines = new Map(group.tables.map((t) => [
+      t,
+      reladiff ? reportReladiff(group, t, reladiff, mapping, options, findings) : [{ check: "structure", state: "not-compared", detail: VALIDATOR }, ...t.depth === "structure" ? [] : [{ check: t.depth === "rows" ? ROWS : "totals of the columns", state: "not-compared", detail: VALIDATOR }]]
+    ]));
+    const measured = results.get(group.name);
+    const checks = checksOf(group).filter((c) => measured !== undefined || c.kind !== "counts" || !reladiff?.tables.get(c.table)?.rows);
+    const { source, target } = measured ?? { source: new Map, target: new Map };
+    findings.addGroup(group, lines, judgeChecks(group, checks, source, target, mapping, findings, lines, new Map(measured ? [] : checks.map((c) => [c.id, NO_QUERIES]))));
   }
   findings.notCompared.push({ object: "All other objects of the source", because: "This compares only what the mapping names. 'reconcile inventory' lists the others." });
   return findings.finish(options);
@@ -4650,7 +6044,7 @@ function cutOffProblem(group, histories) {
       cutOffs.set(at2(entry.cut_off), entry.cut_off);
     }
   }
-  return cutOffs.size > 1 ? `Its tables were loaded or compared as of different moments: ${[...cutOffs].sort(([a], [b]) => a - b).map(([, text]) => text).join(", ")}.` : undefined;
+  return cutOffs.size > 1 ? `Its tables were loaded or compared as of different moments: ${[...cutOffs].sort(([a], [b]) => a - b).map(([, text2]) => text2).join(", ")}.` : undefined;
 }
 function evaluateRuns(mapping, entries, now) {
   const { histories, notes } = readHistories(mapping, entries);
@@ -4831,11 +6225,11 @@ function finalCheck(mapping, histories, rehearsal, window) {
 }
 
 // src/reconcile/views.ts
-var text = (lines) => lines.map(printable).join(`
+var text2 = (lines) => lines.map(printable).join(`
 `);
 var section = (title, items) => items.length > 0 ? ["", `## ${title}`, "", ...items] : [];
 function renderStatus(status, impact = new Map) {
-  return text([
+  return text2([
     ...status.groups.flatMap((g) => [
       `- Group ${g.name}: ${g.state}`,
       ...g.because.map((b) => `    - ${b}`),
@@ -4853,7 +6247,7 @@ function renderCoverage(coverage) {
   const of = (state) => coverage.objects.filter((o) => o.state === state);
   const line = (o) => `- ${o.object} (${o.kind}): ${o.because}${o.approvedBy ? ` (${o.approvedBy})` : ""}`;
   const byHand = of("matched").filter((o) => o.handChecked);
-  return text([
+  return text2([
     `${count(coverage.objects.length, "object")} of the source: ${ORDER.map((s) => `${of(s).length} ${s}`).join(", ")}.`,
     ...section("Different", of("different").map(line)),
     ...section("Not compared", of("not-compared").map(line)),
@@ -4866,7 +6260,7 @@ function renderCoverage(coverage) {
 }
 function renderLineage(lineage) {
   const from = ["database", "tool", "ai", "person"].map((p) => `${lineage.edges.filter((e) => e.provenance === p).length} ${p}`).join(", ");
-  return text([
+  return text2([
     `${count(lineage.edges.length, "edge")}, by where they come from: ${from}.`,
     ...section("Holes", lineage.holes.map((h) => `- ${h.object}: ${h.because}`)),
     ...section("Not in the mapping", lineage.unlistedObjects.map((o) => `- ${o.name}${o.kind ? ` (${o.kind})` : ""}`)),
@@ -4877,7 +6271,7 @@ function renderLineage(lineage) {
   ]);
 }
 var MARK = { ready: "ready", "not-ready": "NOT READY", person: "for a person" };
-var renderSwitchover = (plan) => text([
+var renderSwitchover = (plan) => text2([
   "# The final switch",
   "",
   plan.ready ? "Nothing is missing. A person can decide." : `Not ready: ${plan.steps.filter((s) => s.state === "not-ready").map((s) => `step ${s.step}`).join(", ")}.`,
@@ -4892,17 +6286,18 @@ var RECONCILE_FOLDER = ".reconcile";
 var SIDES = ["source", "target"];
 var DETAILS_FILE = "details.json";
 var REPORTS = ["report.json", "report.md", DETAILS_FILE];
-var INVENTORY_SQL_FILE = "inventory.oracle.sql";
+var inventorySqlFile = (engine) => `inventory.${engine}.sql`;
 var DRAFT_FILE = "reconcile.draft.yaml";
 var USAGE = `Compares a source with a target, as ${MAPPING_FILE} says. It never loads or changes data.
 
 Compare
   reconcile compare        compare two SQLite files, down to the cell
-  reconcile sql            write the queries for Oracle and Snowflake, two files for each group
-  reconcile results        compare the results of these queries
+  reconcile sql            write the queries for two databases on a server, two files for each group
+  reconcile reladiff       write the plan and the script that compare their rows with reladiff
+  reconcile results        compare the results of these queries, and with --reladiff <folder> of that script
 
 Is that everything?
-  reconcile inventory-sql  write the query that lists all objects of an Oracle schema (--schemas A,B)
+  reconcile inventory-sql  write the query that lists all objects of a schema (--schemas A,B)
   reconcile inventory      say for each object of the source what happened to it
   reconcile lineage        collect who reads what, and show the holes
   reconcile plan           draft a mapping, and check the settings of the loader
@@ -4931,7 +6326,11 @@ record-load
 approve
   --group <name> --table <source> [--target <target>] [--rule <id>] --by <name> --because <text>
 inventory, status, switchover, plan
-  --inventory <file>       the result of the query for Oracle. SQLite is read directly
+  --inventory <file>       the result of that query. SQLite is read directly
+inventory-sql
+  --engine <name>          ${SERVER_ENGINES.join(", ")}. Default: as the mapping says, or oracle
+results
+  --reladiff <folder>      where reladiff_runner.py wrote its results: ${RECONCILE_FOLDER}/${RELADIFF_FOLDER}
   --lineage <file>         ${LINEAGE_FILE}, which 'reconcile lineage' writes
 lineage                    each of these can be there several times
   --deps <file>            ALL_DEPENDENCIES of Oracle       --dbt <file>     manifest.json of dbt
@@ -4954,15 +6353,16 @@ Exit code: 0 matched, 1 differences without a decision, 2 something was not comp
 
 class UsageError extends Error {
 }
-var VALUES = ["mapping", "out", "cut-off", "run", "ledger", "started", "finished", "mode", "group", "table", "target", "slices", "freeze-ms", "notes", "rule", "by", "because", "inventory", "lineage", "impact", "db", "loader-config", "freeze-window", "rollback-plan", "schemas"];
+var VALUES = ["mapping", "out", "cut-off", "run", "ledger", "started", "finished", "mode", "group", "table", "target", "slices", "freeze-ms", "notes", "rule", "by", "because", "inventory", "lineage", "impact", "db", "loader-config", "freeze-window", "rollback-plan", "schemas", "engine", "reladiff"];
 var LISTS = ["deps", "sf-lineage", "get-lineage", "dbt", "odcs", "manual"];
 var SWITCHES = ["json", "rehearsal", "allow-values"];
 var EVERYWHERE = ["mapping", "out", "json"];
 var COMMANDS = {
   compare: ["cut-off", "run", "ledger"],
   sql: ["cut-off", "run"],
-  results: ["cut-off", "run", "ledger", "started"],
-  "inventory-sql": ["schemas"],
+  reladiff: ["cut-off", "run"],
+  results: ["cut-off", "run", "ledger", "started", "reladiff"],
+  "inventory-sql": ["schemas", "engine"],
   inventory: ["inventory", "lineage", "ledger"],
   lineage: [...LISTS, "inventory", "impact"],
   plan: ["inventory", "lineage", "db", "target", "loader-config", "schemas"],
@@ -4972,7 +6372,7 @@ var COMMANDS = {
   switchover: ["inventory", "lineage", "ledger", "freeze-window", "rollback-plan"],
   details: ["group", "allow-values"]
 };
-var find = (list, text2) => list.find((x) => x === text2);
+var find = (list2, text3) => list2.find((x) => x === text3);
 function gitignoreExcludesPrivate(content) {
   let ignoresDetails = false;
   let ignoresCsv = false;
@@ -5000,8 +6400,8 @@ function readOptions(command, args) {
   while (rest.length > 0) {
     const [arg, inline] = rest.shift().split(/=(.*)/s);
     const flag = arg.startsWith("--") ? arg.slice(2) : "";
-    const [value, list, isSwitch] = [find(VALUES, flag), find(LISTS, flag), find(SWITCHES, flag)];
-    if (!value && !list && !isSwitch)
+    const [value, list2, isSwitch] = [find(VALUES, flag), find(LISTS, flag), find(SWITCHES, flag)];
+    if (!value && !list2 && !isSwitch)
       throw new UsageError(`Unknown option '${arg}'.`);
     if (!allowed.has(flag))
       throw new UsageError(`${arg} is not for 'reconcile ${command}'.`);
@@ -5011,13 +6411,13 @@ function readOptions(command, args) {
       options.switches.add(isSwitch);
       continue;
     }
-    const text2 = inline ?? rest.shift();
-    if (!text2 || text2.startsWith("--"))
+    const text3 = inline ?? rest.shift();
+    if (!text3 || text3.startsWith("--"))
       throw new UsageError(`${arg} needs a value.`);
-    if (list)
-      (options.lists[list] ??= []).push(text2);
+    if (list2)
+      (options.lists[list2] ??= []).push(text3);
     else
-      options.values[value] = text2;
+      options.values[value] = text3;
   }
   const { run, started, finished } = options.values;
   const cutOff = options.values["cut-off"];
@@ -5046,8 +6446,8 @@ class Session {
     this.options = options;
     this.print = print;
     this.cwd = cwd;
-    this.file = path4.resolve(cwd, options.values.mapping ?? MAPPING_FILE);
-    this.out = options.values.out ? path4.resolve(cwd, options.values.out) : path4.join(path4.dirname(this.file), RECONCILE_FOLDER);
+    this.file = path5.resolve(cwd, options.values.mapping ?? MAPPING_FILE);
+    this.out = options.values.out ? path5.resolve(cwd, options.values.out) : path5.join(path5.dirname(this.file), RECONCILE_FOLDER);
     this.json = options.switches.has("json");
   }
   get mapping() {
@@ -5066,18 +6466,18 @@ class Session {
     throw new UsageError(message);
   }
   cutOff() {
-    const text2 = this.value("cut-off");
-    return text2 !== undefined && readMoment(text2) === undefined ? this.wrong(`--cut-off needs ${MOMENT_HELP}.`) : text2;
+    const text3 = this.value("cut-off");
+    return text3 !== undefined && readMoment(text3) === undefined ? this.wrong(`--cut-off needs ${MOMENT_HELP}.`) : text3;
   }
   input(file) {
-    return { content: readInputFile(path4.resolve(this.cwd, file), this.cwd), what: path4.basename(file) };
+    return { content: readInputFile(path5.resolve(this.cwd, file), this.cwd), what: path5.basename(file) };
   }
   shown(file) {
-    return printable(path4.relative(this.cwd, path4.resolve(this.out, file)) || ".");
+    return printable(path5.relative(this.cwd, path5.resolve(this.out, file)) || ".");
   }
   prepareFolder(names = []) {
     ensureSafeOutputDir(this.out, [".gitignore", ...names], { workspace: this.cwd });
-    const ignoreFile = path4.join(this.out, ".gitignore");
+    const ignoreFile = path5.join(this.out, ".gitignore");
     const existing = readPlainFile(ignoreFile, this.cwd);
     if (existing === undefined) {
       writeSafeOutputFile(this.out, ".gitignore", `*
@@ -5092,7 +6492,7 @@ class Session {
   }
   get ledgerFile() {
     const named = this.value("ledger");
-    return named ? path4.resolve(this.cwd, named) : path4.join(this.out, LEDGER_FILE);
+    return named ? path5.resolve(this.cwd, named) : path5.join(this.out, LEDGER_FILE);
   }
   get hasRecord() {
     return fs4.lstatSync(this.ledgerFile, { throwIfNoEntry: false }) !== undefined;
@@ -5113,11 +6513,11 @@ class Session {
   inventory() {
     const file = this.value("inventory");
     if (this.isSqlite)
-      return file ? this.wrong("--inventory is for Oracle. A SQLite file is read directly.") : readSqliteInventory(this.mapping.source.path, this.cwd);
+      return file ? this.wrong("--inventory is for databases on a server. A SQLite file is read directly.") : readSqliteInventory(this.mapping.source.path, this.cwd);
     if (!file)
       return;
     const { content, what } = this.input(file);
-    return parseInventory(content, what, this.mapping.source.schemas);
+    return parseInventory(content, what, this.mapping.source.schemas, this.mapping.source.engine, this.mapping.source.database);
   }
   lineageInputs() {
     const file = this.value("lineage");
@@ -5154,15 +6554,16 @@ class Session {
     return this.mapping.groups.flatMap((g) => g.tables).filter((t) => t.sourceKey === table.sourceKey).length > 1;
   }
 }
-function readResults({ mapping, out: folder, cwd }, tracking) {
+function readResults({ mapping, out: folder, cwd }, tracking, isPartial = false) {
   const read = (group, side) => {
-    const file = path4.join(folder, `${group.name}.${side}.csv`);
+    const file = path5.join(folder, `${group.name}.${side}.csv`);
     const content = readPlainFile(file, cwd);
     if (content === undefined)
       throw new ResultError(`'${file}' does not exist. Run the query in ${group.name}.${side}.sql, and save its result there.`);
-    return readResult(content, mapping, group, path4.basename(file), { side, ...tracking });
+    return readResult(content, mapping, group, path5.basename(file), { side, ...tracking });
   };
-  return new Map(mapping.groups.map((g) => [g.name, { source: read(g, "source"), target: read(g, "target") }]));
+  const wasRun = (group) => SIDES.some((side) => fs4.lstatSync(path5.join(folder, `${group.name}.${side}.csv`), { throwIfNoEntry: false }) !== undefined);
+  return new Map(mapping.groups.filter((g) => !isPartial || wasRun(g)).map((g) => [g.name, { source: read(g, "source"), target: read(g, "target") }]));
 }
 function sql(s) {
   const { mapping } = s;
@@ -5178,15 +6579,46 @@ function sql(s) {
   s.print(`Then run 'reconcile results${tracking.run ? ` --run ${tracking.run}` : ""}${tracking.cutOff ? ` --cut-off ${tracking.cutOff}` : ""}'.`);
   return 0;
 }
-function startOfQueries(s) {
+function reladiff(s) {
+  const tracking = { run: s.value("run"), cutOff: s.cutOff() };
+  const plan = buildReladiffPlan(s.mapping, tracking);
+  s.prepareFolder([DETAILS_FILE]);
+  const folder = path5.join(s.out, RELADIFF_FOLDER);
+  ensureSafeOutputDir(folder, [".gitignore", RELADIFF_PLAN_FILE, RELADIFF_RUNNER_FILE], { workspace: s.cwd });
+  const ignored = readPlainFile(path5.join(folder, ".gitignore"), s.cwd);
+  if (ignored === undefined)
+    writeSafeOutputFile(folder, ".gitignore", `*
+`, { workspace: s.cwd });
+  else if (!/^\s*\*\s*$/.test(ignored))
+    throw new InputError(`'${path5.join(folder, ".gitignore")}' does not ignore everything in its folder. Remove it, or choose an empty --out folder.`);
+  writeSafeOutputFile(folder, RELADIFF_PLAN_FILE, `${JSON.stringify(plan, null, 2)}
+`, { workspace: s.cwd });
+  writeSafeOutputFile(folder, RELADIFF_RUNNER_FILE, RELADIFF_RUNNER, { workspace: s.cwd });
+  const open = plan.tables.filter((t) => !t.eligible);
+  if (s.json)
+    s.print(JSON.stringify(plan, null, 2));
+  else {
+    s.print(`Wrote ${s.shown(path5.join(RELADIFF_FOLDER, RELADIFF_PLAN_FILE))} and ${RELADIFF_RUNNER_FILE}, for ${plan.tables.length - open.length} of ${count(plan.tables.length, "table")}. A person or CI runs it:`);
+    s.print(reladiffHelp(s.shown(RELADIFF_FOLDER), tracking).join(`
+`));
+    if (open.length > 0)
+      s.print(["Not with reladiff:", ...open.map((t) => printable(`- ${t.from}: ${t.ineligibleReason}`))].join(`
+`));
+  }
+  return 0;
+}
+function startOfQueries(s, ran, reladiffResult) {
   const given = s.value("started");
   if (given)
     return given;
-  const files = s.mapping.groups.flatMap((g) => SIDES.map((side) => path4.join(s.out, `${g.name}.${side}.sql`)));
+  const groups = [...ran];
+  if (reladiffResult && groups.length === 0)
+    return reladiffResult.started;
+  const files = groups.flatMap((g) => SIDES.map((side) => path5.join(s.out, `${g}.${side}.sql`)));
   const written = files.map((f) => checkPlainFile(f, s.cwd)?.mtimeMs);
   if (written.includes(undefined))
     s.wrong("The record needs the moment when the first query was started. Say it with --started.");
-  return new Date(Math.min(...written.map((ms) => Math.floor(ms)))).toISOString();
+  return new Date(Math.min(...written.map((ms) => Math.floor(ms)), ...reladiffResult ? [readMoment(reladiffResult.started)] : [])).toISOString();
 }
 function compare(s) {
   const { mapping, command } = s;
@@ -5194,30 +6626,33 @@ function compare(s) {
   const isRecorded = s.value("run") !== undefined || s.value("ledger") !== undefined || s.hasRecord;
   const entries = isRecorded ? readLedger(s.ledgerFile, s.cwd) : [];
   const run = { run: s.newRun(), cutOff: isRecorded ? s.cutOff() : s.value("cut-off") };
-  const options = { mappingFile: path4.relative(s.cwd, s.file), cutOff: run.cutOff, workspace: s.cwd, ...isRecorded ? { baselines: readBaselines(mapping, entries) } : {} };
+  const options = { mappingFile: path5.relative(s.cwd, s.file), cutOff: run.cutOff, workspace: s.cwd, ...isRecorded ? { baselines: readBaselines(mapping, entries) } : {} };
   let outcome;
   let started = s.now.toISOString();
   if (command === "compare")
     outcome = compareSqlite(mapping, options);
   else {
     const tracking = { run: s.value("run"), cutOff: s.value("cut-off") === undefined ? undefined : s.cutOff() };
-    outcome = compareResults(mapping, readResults(s, tracking), options);
+    const folder = s.value("reladiff");
+    const rows2 = folder === undefined ? undefined : readReladiffResult(path5.resolve(s.cwd, folder), mapping, tracking, s.cwd);
+    const measured = readResults(s, tracking, rows2 !== undefined);
+    outcome = compareResults(mapping, measured, options, rows2);
     if (isRecorded)
-      started = startOfQueries(s);
+      started = startOfQueries(s, measured.keys(), rows2);
   }
   if (isRecorded)
     s.record(compareEntries(mapping, outcome, { ...run, started, finished: new Date().toISOString() }));
   const { report, details } = outcome;
-  const text2 = renderReport(report);
+  const text3 = renderReport(report);
   s.write("report.json", `${JSON.stringify(report, null, 2)}
 `);
-  s.write("report.md", text2);
+  s.write("report.md", text3);
   s.write(DETAILS_FILE, `${JSON.stringify(details, null, 2)}
 `);
   if (s.json)
     s.print(JSON.stringify(report, null, 2));
   else {
-    s.print(text2);
+    s.print(text3);
     s.print(`Report: ${s.shown("report.md")}`);
     if (Object.keys(details.differences).length > 0)
       s.print(`Values of the differences: ${s.shown(DETAILS_FILE)}. This file has data in it.`);
@@ -5226,27 +6661,34 @@ function compare(s) {
   }
   return EXIT_CODE[report.state];
 }
-var readSchemas = (s, text2) => text2.split(",").map((name) => {
+var readSchemas = (s, text3, engine) => text3.split(",").map((name) => {
   try {
-    const parts = parseName(name, "oracle");
+    const parts = parseName(name, engine);
     if (parts.length === 1)
       return parts[0];
   } catch {}
   return s.wrong("--schemas needs names of schemas with commas between them, such as SALES,HR.");
 });
 function inventorySql(s) {
-  const given = s.value("schemas");
-  if (!given && s.mapping.source.engine !== "oracle")
-    s.wrong("'inventory-sql' is for Oracle. 'reconcile inventory' reads a SQLite file directly.");
-  const schemas = given ? readSchemas(s, given) : s.mapping.source.schemas ?? s.wrong("Which schemas? Write them into 'source.schemas' of the mapping, or say --schemas SALES,HR.");
-  s.write(INVENTORY_SQL_FILE, writeInventorySql(schemas));
-  s.print(`Wrote ${s.shown(INVENTORY_SQL_FILE)}. It reads the dictionary only. Run it in Oracle, save the result as CSV, and then run 'reconcile inventory --inventory <file>'.`);
+  const [given, named] = [s.value("schemas"), s.value("engine")];
+  if (named !== undefined && !find(SERVER_ENGINES, named))
+    s.wrong(`--engine has to be one of ${SERVER_ENGINES.join(", ")}.`);
+  const known = given === undefined || fs4.existsSync(s.file) ? s.mapping.source : undefined;
+  if (named !== undefined && known && known.engine !== "sqlite" && known.engine !== named)
+    s.wrong(`The source of the mapping is ${known.engine}, not ${named}.`);
+  const engine = named !== undefined ? find(SERVER_ENGINES, named) : given && known?.engine === "sqlite" ? "oracle" : known?.engine ?? "oracle";
+  if (engine === "sqlite")
+    return s.wrong("'inventory-sql' is for databases on a server. 'reconcile inventory' reads a SQLite file directly.");
+  const schemas = given ? readSchemas(s, given, engine) : known?.schemas ?? s.wrong("Which schemas? Write them into 'source.schemas' of the mapping, or say --schemas SALES,HR.");
+  const file = inventorySqlFile(engine);
+  s.write(file, writeInventorySql(schemas, engine));
+  s.print(`Wrote ${s.shown(file)}. It reads the dictionary only. Run it in ${engine}, save the result as CSV, and then run 'reconcile inventory --inventory <file>'.`);
   return 0;
 }
 function inventory(s) {
-  const list = s.inventory() ?? s.wrong("Which objects does the source have? Run the query of 'reconcile inventory-sql', and give its result with --inventory.");
+  const list2 = s.inventory() ?? s.wrong("Which objects does the source have? Run the query of 'reconcile inventory-sql', and give its result with --inventory.");
   const entries = s.readRecord();
-  const coverage = s.coverage(list, entries && evaluateRuns(s.mapping, entries, s.now), s.lineage(list));
+  const coverage = s.coverage(list2, entries && evaluateRuns(s.mapping, entries, s.now), s.lineage(list2));
   s.print(s.json ? JSON.stringify(coverage, null, 2) : `${title(coverage.state)}
 
 ${renderCoverage(coverage)}`);
@@ -5255,7 +6697,7 @@ ${renderCoverage(coverage)}`);
 function lineage(s) {
   const { engine, schemas } = s.mapping.source;
   const readers = {
-    deps: (c, w) => readDependencies(c, w, schemas),
+    deps: (c, w) => readDependencies(c, w, schemas, engine === "sqlite" ? undefined : engine),
     "sf-lineage": (c, w) => readMigrationAgent(c, w, engine),
     "get-lineage": readGetLineage,
     dbt: readDbtManifest,
@@ -5266,11 +6708,11 @@ function lineage(s) {
     const { content, what } = s.input(file);
     return readers[flag](content, what);
   }));
-  const list = s.inventory();
-  if (inputs.length === 0 && !list)
+  const list2 = s.inventory();
+  if (inputs.length === 0 && !list2)
     s.wrong("'reconcile lineage' needs at least one source, such as --deps or --dbt.");
   const input = mergeInputs(inputs);
-  const all = buildLineage([input], { engine, mapping: s.mapping, inventory: list });
+  const all = buildLineage([input], { engine, mapping: s.mapping, inventory: list2 });
   const { downstreamImpact, ...facts } = all;
   const table = s.value("impact");
   const impact = table === undefined ? undefined : downstreamImpact(table) ?? s.wrong(`The lineage does not know '${table}'.`);
@@ -5293,31 +6735,35 @@ function plan(s) {
   const result = {};
   if (db || listFile || !loader) {
     if (db && listFile)
-      s.wrong("--db is for SQLite and --inventory for Oracle, so only one of them can be there.");
+      s.wrong("--db is for SQLite and --inventory for databases on a server, so only one of them can be there.");
     if (!db && !listFile && !(hasMapping && s.isSqlite))
       s.wrong("'reconcile plan' needs the objects of the source: --inventory with the result of 'reconcile inventory-sql', or --db with a SQLite file.");
-    let list;
+    let list2;
     if (listFile) {
       const { content, what } = s.input(listFile);
       const schemas = s.value("schemas");
-      list = parseInventory(content, what, schemas ? readSchemas(s, schemas) : hasMapping ? s.mapping.source.schemas : undefined);
+      const engine = hasMapping ? s.mapping.source.engine : "any";
+      list2 = parseInventory(content, what, undefined, engine, hasMapping ? s.mapping.source.database : undefined);
+      const expected = schemas ? readSchemas(s, schemas, list2.engine) : hasMapping ? s.mapping.source.schemas : undefined;
+      if (expected)
+        list2 = parseInventory(content, what, expected, engine);
     } else
-      list = readSqliteInventory(db ? path4.resolve(s.cwd, db) : s.mapping.source.path);
-    const folder = path4.dirname(s.file);
-    const isSqlite = list.engine === "sqlite";
+      list2 = readSqliteInventory(db ? path5.resolve(s.cwd, db) : s.mapping.source.path);
+    const folder = path5.dirname(s.file);
+    const isSqlite = list2.engine === "sqlite";
     const targetFile = s.value("target");
     if (targetFile && !isSqlite)
       s.wrong("--target is for SQLite.");
-    const relative = (file) => path4.relative(folder, file) || file;
-    const draft = buildReconcilePlan(list, buildLineage(s.lineageInputs(), { engine: list.engine, inventory: list }), {
-      sourcePath: isSqlite ? relative(db ? path4.resolve(s.cwd, db) : s.mapping.source.path) : undefined,
-      target: isSqlite ? { engine: "sqlite", path: relative(targetFile ? path4.resolve(s.cwd, targetFile) : !db && hasMapping ? s.mapping.target.path : path4.join(folder, "target.sqlite")) } : { engine: "snowflake", database: hasMapping ? s.mapping.target.database : undefined },
+    const relative = (file) => path5.relative(folder, file) || file;
+    const draft = buildReconcilePlan(list2, buildLineage(s.lineageInputs(), { engine: list2.engine, inventory: list2 }), {
+      sourcePath: isSqlite ? relative(db ? path5.resolve(s.cwd, db) : s.mapping.source.path) : undefined,
+      target: isSqlite ? { engine: "sqlite", path: relative(targetFile ? path5.resolve(s.cwd, targetFile) : !db && hasMapping ? s.mapping.target.path : path5.join(folder, "target.sqlite")) } : hasMapping ? { engine: s.mapping.target.engine, database: s.mapping.target.database } : { engine: "snowflake" },
       maxParallelReads: hasMapping ? s.mapping.maxParallelReads : undefined
     });
     s.write(DRAFT_FILE, draft.yaml);
     result.plan = draft;
     if (!s.json) {
-      s.print(`Wrote the draft ${s.shown(DRAFT_FILE)}: ${count(draft.groups.length, "group")}, ${count(draft.groups.reduce((n, g) => n + g.tables.length, 0), "table or view").replace("table or views", "tables and views")}. Read it, correct it, and save it as ${printable(path4.relative(s.cwd, s.file) || MAPPING_FILE)}.`);
+      s.print(`Wrote the draft ${s.shown(DRAFT_FILE)}: ${count(draft.groups.length, "group")}, ${count(draft.groups.reduce((n, g) => n + g.tables.length, 0), "table or view").replace("table or views", "tables and views")}. Read it, correct it, and save it as ${printable(path5.relative(s.cwd, s.file) || MAPPING_FILE)}.`);
       if (draft.questions.length > 0)
         s.print(["", "Only a person can answer these:", ...draft.questions.map((q) => `- ${printable(q)}`)].join(`
 `));
@@ -5393,14 +6839,14 @@ function approve(s) {
 function status(s) {
   const { mapping } = s;
   const runs = evaluateRuns(mapping, s.readRecord() ?? [], s.now);
-  const list = s.inventory();
-  const all = s.lineage(list);
-  const coverage = list && s.coverage(list, runs, all);
+  const list2 = s.inventory();
+  const all = s.lineage(list2);
+  const coverage = list2 && s.coverage(list2, runs, all);
   const state = worst([runs.state, coverage?.state ?? "not-compared"]);
   const impact = new Map(s.value("lineage") ? runs.groups.flatMap((g) => g.tables).map((t) => [t.table, (all.downstreamImpact(t.table) ?? []).map((o) => o.name)]) : []);
   const others = "Nobody has listed the other objects of the source. Give the list with --inventory.";
   if (s.json) {
-    s.print(JSON.stringify({ state, mapping: { file: path4.relative(s.cwd, s.file), sha: mapping.sha }, evaluatedAt: s.now.toISOString(), groups: runs.groups, inventory: coverage ?? null, holes: all.holes, impact: Object.fromEntries(impact), notes: [...runs.notes, ...list ? [] : [others]] }, null, 2));
+    s.print(JSON.stringify({ state, mapping: { file: path5.relative(s.cwd, s.file), sha: mapping.sha }, evaluatedAt: s.now.toISOString(), groups: runs.groups, inventory: coverage ?? null, holes: all.holes, impact: Object.fromEntries(impact), notes: [...runs.notes, ...list2 ? [] : [others]] }, null, 2));
   } else {
     s.print(`# Status
 
@@ -5425,7 +6871,7 @@ function switchover(s) {
   const freezeWindowMs = window === undefined ? undefined : readDuration(window) ?? s.wrong("--freeze-window needs a time such as 30m, 4h or 2d.");
   let rollbackPlan = rollback;
   if (rollback !== undefined) {
-    const file = path4.resolve(s.cwd, rollback);
+    const file = path5.resolve(s.cwd, rollback);
     const isFile = !/[\r\n]/.test(rollback) && rollback.length < 1000 && fs4.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
     if (isFile)
       rollbackPlan = s.input(rollback).content.trim() === "" ? s.wrong(`'${rollback}' is empty.`) : `as ${rollback} says`;
@@ -5434,9 +6880,9 @@ function switchover(s) {
   }
   const entries = s.readRecord() ?? [];
   const runs = evaluateRuns(s.mapping, entries, s.now);
-  const list = s.inventory();
-  const all = s.lineage(list);
-  const result = evaluateSwitchover(s.mapping, entries, { now: s.now, freezeWindowMs, rollbackPlan, runs, inventory: list && s.coverage(list, runs, all), ...s.value("lineage") || list ? { lineage: all } : {} });
+  const list2 = s.inventory();
+  const all = s.lineage(list2);
+  const result = evaluateSwitchover(s.mapping, entries, { now: s.now, freezeWindowMs, rollbackPlan, runs, inventory: list2 && s.coverage(list2, runs, all), ...s.value("lineage") || list2 ? { lineage: all } : {} });
   s.print(s.json ? JSON.stringify(result, null, 2) : renderSwitchover(result));
   return result.ready ? 0 : result.state === "different" ? 1 : 2;
 }
@@ -5444,18 +6890,18 @@ function details(s) {
   const group = s.required("group");
   if (!s.options.switches.has("allow-values"))
     s.wrong("'reconcile details' shows values of the data. Ask the person who is responsible for them. When they agree, for this one group, add --allow-values.");
-  const file = path4.join(s.out, DETAILS_FILE);
+  const file = path5.join(s.out, DETAILS_FILE);
   const content = readPlainFile(file, s.cwd) ?? s.wrong(`There is no ${s.shown(DETAILS_FILE)}. Compare first.`);
   const all = readDetails(content);
   const ids = Object.hasOwn(all.groups, group) ? all.groups[group] : s.wrong("The last comparison has no such group. Name exactly one.");
   const differences = Object.fromEntries(ids.flatMap((id) => Object.hasOwn(all.differences, id) ? [[id, all.differences[id]]] : []));
   const shown = { group, mapping: all.mapping, comparedAt: all.comparedAt, differences };
-  const text2 = JSON.stringify(shown, null, 2).split(`
+  const text3 = JSON.stringify(shown, null, 2).split(`
 `).map(printable).join(`
 `);
   if (!s.json)
     s.print(`Values of the group ${printable(group)}, as a person allowed. Do not save them, and do not pass them on.`);
-  s.print(text2);
+  s.print(text3);
   return 0;
 }
 function readDetails(content) {
@@ -5468,7 +6914,7 @@ function readDetails(content) {
     return value;
   throw new InputError(`${DETAILS_FILE} does not say which difference belongs to which group. Compare again.`);
 }
-var RUN = { compare, sql, results: compare, "inventory-sql": inventorySql, inventory, lineage, plan, "record-load": recordLoad, approve, status, switchover, details };
+var RUN = { compare, sql, reladiff, results: compare, "inventory-sql": inventorySql, inventory, lineage, plan, "record-load": recordLoad, approve, status, switchover, details };
 function runReconcileCli(args, print, cwd = process.cwd()) {
   const [name, ...rest] = args.filter((a) => a !== "--");
   if (!name || name === "help" || name === "--help" || rest.includes("--help")) {
@@ -5481,9 +6927,9 @@ function runReconcileCli(args, print, cwd = process.cwd()) {
       throw new UsageError(`Unknown command '${name}'.`);
     const session = new Session(command, readOptions(command, rest), print, cwd);
     if (command === "compare" && !session.isSqlite)
-      throw new UsageError("'compare' reads SQLite files. For Oracle and Snowflake, use 'sql' and then 'results'.");
-    if ((command === "sql" || command === "results") && session.isSqlite)
-      throw new UsageError(`'${command}' is for Oracle and Snowflake. For SQLite, use 'compare'.`);
+      throw new UsageError("'compare' reads SQLite files. For databases on a server, use 'sql' and 'reladiff', and then 'results'.");
+    if ((command === "sql" || command === "reladiff" || command === "results") && session.isSqlite)
+      throw new UsageError(`'${command}' is for databases on a server. For SQLite, use 'compare'.`);
     return RUN[command](session);
   } catch (err) {
     const kind = err instanceof UsageError ? "Usage" : err instanceof MappingError ? "Mapping" : err instanceof ResultError ? "Result" : err instanceof LedgerError ? "Record" : err instanceof InputError ? "Input" : "Error";

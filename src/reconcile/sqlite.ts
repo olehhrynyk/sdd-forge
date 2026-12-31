@@ -117,7 +117,7 @@ export class SqliteFile {
     for (const raw of rows) {
       const row = columns.length > 0 ? (raw as Row) : [];
       const slice = table.slices ? (asKeyText(row.at(-1)!, "text")?.slice(0, dateLength(table.slices.size)) ?? NO_VALUE) : "";
-      const text = table.key.map((k, i) => asKeyText(row[i]!, k.type)).map((t) => (t === null ? "N" : `V${t}`)).join("\u001f");
+      const text = table.key.map((k, i) => asKeyText(row[i]!, k.type)).map((t) => (t === null ? "N" : `V${[...t].length}:${t}`)).join("|");
       const sum = parts.get(slice) ?? { rows: 0n, keys: 0n };
       sum.rows++;
       if (table.key.length > 0) sum.keys += BigInt(`0x${crypto.createHash("md5").update(text).digest("hex").slice(0, 12)}`);

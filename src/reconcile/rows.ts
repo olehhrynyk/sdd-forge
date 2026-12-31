@@ -41,12 +41,53 @@ export interface RowResult {
   changed: ChangedCells[];
   /** For each expected difference the number of rows where it occurred. */
   expected: Map<string, number>;
+  /** Rows whose key is not complete, where they cannot be compared because of that. */
+  withoutKey?: { source: number; target: number };
   /** Order-independent SHA-256 of every compared discrepancy (keys and values), never shown to agents. */
   digest: string;
 }
 
 /** Enough to find the cause. The report has the full number. */
 export const MAX_SAMPLES = 100;
+
+/** A SHA-256 that stands for all discrepancies, whatever their order. */
+export class Digest {
+  private readonly items: string[] = [];
+  add(value: unknown): void {
+    this.items.push(crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex"));
+  }
+  finish(): string {
+    return crypto.createHash("sha256").update(this.items.sort().join("\n")).digest("hex");
+  }
+}
+
+/** The cells that differ, for each column together with others that could have the same causes. */
+export class CellGroups {
+  private readonly cells = new Map<number, Map<string, { kinds: string[]; rows: number; samples: Sample[] }>>();
+
+  add(at: number, kinds: string[], rows: number, sample: () => Sample): void {
+    if (!this.cells.has(at)) this.cells.set(at, new Map());
+    const group = this.cells.get(at)!.get(kinds.join(" ")) ?? { kinds, rows: 0, samples: [] };
+    this.cells.get(at)!.set(kinds.join(" "), group);
+    group.rows += rows;
+    if (group.samples.length < MAX_SAMPLES) group.samples.push(sample());
+  }
+
+  finish(columns: string[]): ChangedCells[] {
+    return [...this.cells].sort(([a], [b]) => a - b).flatMap(([i, groups]) => {
+      const fits = new Map<string, number>();
+      for (const { kinds, rows } of groups.values()) for (const kind of kinds) if (canBeApproved(kind)) fits.set(kind, (fits.get(kind) ?? 0) + rows);
+      const byKind = new Map<string, ChangedCells>();
+      for (const { kinds, rows, samples } of groups.values()) {
+        // Of all kinds that fit, the one that explains most rows of the column.
+        const kind = kinds.reduce((best, k) => ((fits.get(k) ?? 0) > (fits.get(best) ?? 0) ? k : best), kinds[0]!);
+        const known = byKind.get(kind) ?? { column: columns[i]!, kind, rows: 0, samples: [] };
+        byKind.set(kind, { ...known, rows: known.rows + rows, samples: [...known.samples, ...samples].slice(0, MAX_SAMPLES) });
+      }
+      return [...byKind.values()].sort((a, b) => b.rows - a.rows);
+    });
+  }
+}
 
 const toValue = (v: PlainValue): Value => (typeof v === "boolean" ? BigInt(v) : typeof v === "number" && Number.isInteger(v) ? BigInt(v) : v);
 export const show = (v: Value): string | null => (v === null ? null : v instanceof Uint8Array ? `0x${Buffer.from(v).toString("hex")}` : String(v));
@@ -75,13 +116,10 @@ export function compareRows(source: () => Iterable<Row>, target: () => Iterable<
     });
   };
 
-  const digestItems: string[] = [];
-  const hashItem = (value: unknown) => {
-    digestItems.push(crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex"));
-  };
+  const digest = new Digest();
+  const hashItem = (value: unknown) => digest.add(value);
   const finalizeDigest = () => {
-    digestItems.sort();
-    result.digest = crypto.createHash("sha256").update(digestItems.join("\n")).digest("hex");
+    result.digest = digest.finish();
     return result;
   };
   const result: RowResult = {
@@ -165,8 +203,7 @@ export function compareRows(source: () => Iterable<Row>, target: () => Iterable<
     if (changed.has(key)) changed.set(key, row);
   }
   const approved = spec.expected.filter(({ expected }) => expected.change);
-  /** For each column the cells, together with others that could have the same causes. */
-  const cells = new Map<number, Map<string, { kinds: string[]; rows: number; samples: Sample[] }>>();
+  const cells = new CellGroups();
   for (const row of target()) {
     const key = keyOf(row, spec.key);
     const old = changed.get(key);
@@ -180,24 +217,10 @@ export function compareRows(source: () => Iterable<Row>, target: () => Iterable<
         continue;
       }
       hashItem(["cell", spec.columns[i]!, key, canonical(old[i]!), canonical(value)]);
-      if (!cells.has(i)) cells.set(i, new Map());
-      const group = cells.get(i)!.get(kinds.join(" ")) ?? { kinds, rows: 0, samples: [] };
-      cells.get(i)!.set(kinds.join(" "), group);
-      note(group, 1, () => ({ key: JSON.parse(key), source: show(old[i]!), target: show(value) }));
+      cells.add(i, kinds, 1, () => ({ key: JSON.parse(key), source: show(old[i]!), target: show(value) }));
     }
   }
 
-  for (const [i, groups] of [...cells].sort(([a], [b]) => a - b)) {
-    const fits = new Map<string, number>();
-    for (const { kinds, rows } of groups.values()) for (const kind of kinds) if (canBeApproved(kind)) fits.set(kind, (fits.get(kind) ?? 0) + rows);
-    const byKind = new Map<string, ChangedCells>();
-    for (const { kinds, rows, samples } of groups.values()) {
-      // Of all kinds that fit, the one that explains most rows of the column.
-      const kind = kinds.reduce((best, k) => ((fits.get(k) ?? 0) > (fits.get(best) ?? 0) ? k : best), kinds[0]!);
-      const known = byKind.get(kind) ?? { column: spec.columns[i]!, kind, rows: 0, samples: [] };
-      byKind.set(kind, { ...known, rows: known.rows + rows, samples: [...known.samples, ...samples].slice(0, MAX_SAMPLES) });
-    }
-    result.changed.push(...[...byKind.values()].sort((a, b) => b.rows - a.rows));
-  }
+  result.changed = cells.finish(spec.columns);
   return finalizeDigest();
 }

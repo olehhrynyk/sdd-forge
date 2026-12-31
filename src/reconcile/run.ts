@@ -4,9 +4,10 @@ import { explainChange } from "./changes.ts";
 import { checksOf, compareCheck, publicSlice, sideOf, type Check, type Measured, type PartDifference } from "./checks.ts";
 import { namedColumns, shaOf, targetColumn, usedColumns, type Expected, type Group, type Mapping, type SliceSize, type TableMapping } from "./mapping.ts";
 import { nameKey, plainKey } from "./names.ts";
+import type { ReladiffColumn, ReladiffResult } from "./reladiff.ts";
 import { count, worst, type CheckLine, type Details, type Difference, type ExpectedReport, type Report, type State, type TableReport } from "./report.ts";
 import { compareRows, MAX_SAMPLES, type RowResult, type Sample } from "./rows.ts";
-import { SqliteFile, type SqliteColumn } from "./sqlite.ts";
+import { SqliteFile } from "./sqlite.ts";
 
 /** What the record of runs keeps about a table, besides its state. */
 export interface TableFacts {
@@ -152,7 +153,7 @@ function judgeChecks(group: Group, checks: Check[], source: Measured, target: Me
       check.kind === "counts" ? (check.table.key.length > 0 ? "rows and keys counted" : "rows counted") : check.kind === "left-out" ? "rows left out" : check.kind === "totals" ? `totals by ${check.total.by}` : check.kind === "relation" ? `relation ${check.relation.label}` : `figure ${check.figure.name}`;
     const result = compareCheck(check, source, target, mapping.source.engine);
     if (!result) {
-      add({ check: title, state: "not-compared", detail: failed.get(check.id) ?? "There is no result for it." });
+      add({ check: title, state: "not-compared", detail: failed.get(check.id) ?? "There is no result for it, or not all of its numbers." });
       continue;
     }
     const { parts, differences } = result;
@@ -208,13 +209,25 @@ function judgeChecks(group: Group, checks: Check[], source: Measured, target: Me
 
 const ROWS = "rows";
 
+/** What a type is for, or undefined when nobody can say. */
+type FamilyOf = (column: ReladiffColumn) => string | undefined;
+
+/** The types of databases on a server. Unlike in SQLite, a name says exactly what it is. */
+const serverFamily: FamilyOf = ({ type }) => {
+  const t = type.toLowerCase();
+  if (/^(?:(?:tiny|small|medium|big|huge|u|utiny|usmall|ubig|uhuge)?int(?:eger)?\d?\b|number|numeric|decimal|float|double|real|bool)/.test(t)) return "number";
+  if (/^(?:n?char|n?varchar|character|(?:tiny|medium|long)?text|n?clob|string)/.test(t)) return "text";
+  if (/^(?:date|timestamp)/.test(t)) return "time";
+  return /^(?:(?:tiny|medium|long)?blob|bytea|(?:var)?binary|(?:long )?raw)/.test(t) ? "bytes" : undefined;
+};
+
 /** Undefined when SQLite would take the type for anything. */
-function familyOf({ type }: SqliteColumn): string | undefined {
+const sqliteFamily: FamilyOf = ({ type }) => {
   const t = type.toUpperCase();
   if (/INT|REAL|FLOA|DOUB|NUM|DEC|BOOL/.test(t)) return "number";
   if (/CHAR|CLOB|TEXT/.test(t)) return "text";
   return /BLOB|BINARY/.test(t) ? "bytes" : undefined;
-}
+};
 
 /** Maps SQLite exceptions to fixed safe diagnostic categories so raw row/cell data can never leak into public reports. */
 function describeSqliteFailure(err: unknown): string {
@@ -233,10 +246,88 @@ interface OpenTable {
   columns: Array<{ source: string; target: string }>;
 }
 
+interface Structure {
+  group: Group;
+  table: TableMapping;
+  /** Undefined when there is no such table. */
+  from?: ReladiffColumn[];
+  to?: ReladiffColumn[];
+  familyOf: FamilyOf;
+}
+
+/** Compares the structure. Undefined when nothing more can be compared. */
+function openTable(findings: Findings, mapping: Mapping, options: RunOptions, { group, table, from, to, familyOf }: Structure, add: (line: CheckLine) => void): OpenTable | undefined {
+  const [engine, targetEngine] = [mapping.source.engine, mapping.target.engine];
+  const same = (a: string, b: string) => plainKey(a, engine) === plainKey(b, engine);
+  if (!from) {
+    add({ check: "structure", state: "not-compared", detail: `The source has no ${table.label}. The mapping is wrong, or ${engine === "sqlite" ? "the file is" : "this user may not see it"}.` });
+    return undefined;
+  }
+  const facts = findings.factsOf(table);
+  facts.columns = from.map((c) => plainKey(c.name, engine));
+  facts.schemaSha = shaOf(from.map((c) => [plainKey(c.name, engine), c.type.toUpperCase()]));
+  const known = options.baselines?.get(table)?.columns;
+  if (known) {
+    const inMapping = new Set([...namedColumns(table), ...table.skipped.map((s) => s.column)].map((c) => plainKey(c, engine)));
+    const added = from.filter((_, i) => !known.includes(facts.columns![i]!) && !inMapping.has(facts.columns![i]!)).map((c) => c.name);
+    const gone = known.filter((c) => !facts.columns!.includes(c));
+    if (gone.length > 0) findings.notes.push(`${table.label} no longer has ${count(gone.length, "column")} that the last accepted comparison had: ${gone.join(", ")}.`);
+    if (added.length > 0) {
+      facts.newColumns = added.map((c) => plainKey(c, engine));
+      for (const column of added) findings.difference({ group: group.name, object: table.label, column, kind: "column-added", what: "the source got this column after the last accepted comparison" });
+      add({
+        check: "structure",
+        state: "different",
+        detail: `The source has ${count(added.length, "new column")}: ${added.join(", ")}. Nothing else of this table was compared, because nobody has decided what the mapping does with it. Name it in 'columns' or 'out_of_scope', or accept the mapping as it is with 'reconcile approve --group ${group.name} --table ${table.label}'.`,
+      });
+      return undefined;
+    }
+  }
+  if (!to) {
+    findings.difference({ group: group.name, object: table.label, kind: "table-missing", what: `the target has no ${table.toLabel}` });
+    add({ check: "structure", state: "different", detail: `The target has no ${table.toLabel}.` });
+    return undefined;
+  }
+  const needed = usedColumns(table);
+  // SQLite reads an unknown name in quotes as a text, so a typo has to be found before any query.
+  const unknown = [...new Set([...namedColumns(table), ...table.skipped.map((s) => s.column)])].filter((c) => !from.some((f) => same(f.name, c)));
+  if (unknown.length > 0) {
+    add({ check: "structure", state: "not-compared", detail: `The mapping names columns that ${table.label} does not have: ${unknown.join(", ")}.` });
+    return undefined;
+  }
+  const columns: OpenTable["columns"] = [];
+  const problems: string[] = [];
+  for (const column of from) {
+    if (table.skipped.some((s) => same(s.column, column.name))) continue;
+    const wanted = targetColumn(table, column.name, engine, targetEngine);
+    const other = to.find((c) => plainKey(c.name, targetEngine) === plainKey(wanted, targetEngine));
+    if (!other) {
+      problems.push(`${column.name} is missing`);
+      findings.difference({ group: group.name, object: table.label, column: column.name, kind: "column-missing", what: `the target has no column ${wanted}` });
+      continue;
+    }
+    columns.push({ source: column.name, target: other.name });
+    const [a, b] = [familyOf(column), familyOf(other)];
+    if (a && b && a !== b) {
+      problems.push(`${column.name} has another type`);
+      findings.difference({ group: group.name, object: table.label, column: column.name, kind: "column-type", what: `${column.type} became ${other.type}` });
+    }
+  }
+  const extra = to.filter((c) => !columns.some((x) => x.target === c.name)).map((c) => c.name);
+  if (extra.length > 0) findings.notes.push(`${table.toLabel} has columns that do not come from the source: ${extra.join(", ")}.`);
+  add({ check: "structure", state: problems.length > 0 ? "different" : "matched", detail: problems.length > 0 ? `${problems.join(", ")}.` : `${count(columns.length, "column")} compared.` });
+  const lost = needed.filter((c) => !columns.some((x) => same(x.source, c)));
+  if (lost.length > 0 && table.depth !== "structure") {
+    add({ check: table.depth === "rows" ? ROWS : "totals", state: "not-compared", detail: `This needs columns that the target does not have: ${[...new Set(lost)].join(", ")}.` });
+    return undefined;
+  }
+  return { columns };
+}
+
 export function compareSqlite(mapping: Mapping, options: RunOptions): Outcome {
   const findings = new Findings(mapping);
   const engine = mapping.source.engine;
-  const same = (a: string, b: string) => nameKey([a], engine) === nameKey([b], engine);
+  const same = (a: string, b: string) => plainKey(a, engine) === plainKey(b, engine);
   const source = new SqliteFile(mapping.source.path!, "source", mapping, options.workspace);
   let target: SqliteFile;
   try {
@@ -245,74 +336,6 @@ export function compareSqlite(mapping: Mapping, options: RunOptions): Outcome {
     source.close();
     throw err;
   }
-
-  /** Compares the structure. Undefined when nothing more can be compared. */
-  const openTable = (group: Group, table: TableMapping, add: (line: CheckLine) => void): OpenTable | undefined => {
-    const [from, to] = [source.columns(table.from), target.columns(table.to)];
-    if (!from) {
-      add({ check: "structure", state: "not-compared", detail: `The source has no ${table.label}. The mapping is wrong, or the file is.` });
-      return undefined;
-    }
-    const facts = findings.factsOf(table);
-    facts.columns = from.map((c) => plainKey(c.name, engine));
-    facts.schemaSha = shaOf(from.map((c) => [plainKey(c.name, engine), c.type.toUpperCase()]));
-    const known = options.baselines?.get(table)?.columns;
-    if (known) {
-      const inMapping = new Set([...namedColumns(table), ...table.skipped.map((s) => s.column)].map((c) => plainKey(c, engine)));
-      const added = from.filter((_, i) => !known.includes(facts.columns![i]!) && !inMapping.has(facts.columns![i]!)).map((c) => c.name);
-      const gone = known.filter((c) => !facts.columns!.includes(c));
-      if (gone.length > 0) findings.notes.push(`${table.label} no longer has ${count(gone.length, "column")} that the last accepted comparison had: ${gone.join(", ")}.`);
-      if (added.length > 0) {
-        facts.newColumns = added.map((c) => plainKey(c, engine));
-        for (const column of added) findings.difference({ group: group.name, object: table.label, column, kind: "column-added", what: "the source got this column after the last accepted comparison" });
-        add({
-          check: "structure",
-          state: "different",
-          detail: `The source has ${count(added.length, "new column")}: ${added.join(", ")}. Nothing else of this table was compared, because nobody has decided what the mapping does with it. Name it in 'columns' or 'out_of_scope', or accept the mapping as it is with 'reconcile approve --group ${group.name} --table ${table.label}'.`,
-        });
-        return undefined;
-      }
-    }
-    if (!to) {
-      findings.difference({ group: group.name, object: table.label, kind: "table-missing", what: `the target has no ${table.toLabel}` });
-      add({ check: "structure", state: "different", detail: `The target has no ${table.toLabel}.` });
-      return undefined;
-    }
-    const needed = usedColumns(table);
-    // SQLite reads an unknown name in quotes as a text, so a typo has to be found before any query.
-    const unknown = [...new Set([...namedColumns(table), ...table.skipped.map((s) => s.column)])].filter((c) => !from.some((f) => same(f.name, c)));
-    if (unknown.length > 0) {
-      add({ check: "structure", state: "not-compared", detail: `The mapping names columns that ${table.label} does not have: ${unknown.join(", ")}.` });
-      return undefined;
-    }
-    const columns: OpenTable["columns"] = [];
-    const problems: string[] = [];
-    for (const column of from) {
-      if (table.skipped.some((s) => same(s.column, column.name))) continue;
-      const wanted = targetColumn(table, column.name, engine);
-      const other = to.find((c) => same(c.name, wanted));
-      if (!other) {
-        problems.push(`${column.name} is missing`);
-        findings.difference({ group: group.name, object: table.label, column: column.name, kind: "column-missing", what: `the target has no column ${wanted}` });
-        continue;
-      }
-      columns.push({ source: column.name, target: other.name });
-      const [a, b] = [familyOf(column), familyOf(other)];
-      if (a && b && a !== b) {
-        problems.push(`${column.name} has another type`);
-        findings.difference({ group: group.name, object: table.label, column: column.name, kind: "column-type", what: `${column.type} became ${other.type}` });
-      }
-    }
-    const extra = to.filter((c) => !columns.some((x) => x.target === c.name)).map((c) => c.name);
-    if (extra.length > 0) findings.notes.push(`${table.toLabel} has columns that do not come from the source: ${extra.join(", ")}.`);
-    add({ check: "structure", state: problems.length > 0 ? "different" : "matched", detail: problems.length > 0 ? `${problems.join(", ")}.` : `${count(columns.length, "column")} compared.` });
-    const lost = needed.filter((c) => !columns.some((x) => same(x.source, c)));
-    if (lost.length > 0 && table.depth !== "structure") {
-      add({ check: table.depth === "rows" ? ROWS : "totals", state: "not-compared", detail: `This needs columns that the target does not have: ${[...new Set(lost)].join(", ")}.` });
-      return undefined;
-    }
-    return { columns };
-  };
 
   const compareAllRows = (group: Group, table: TableMapping, { columns }: OpenTable): CheckLine => {
     const at = (name: string) => columns.findIndex((c) => same(c.source, name));
@@ -352,7 +375,7 @@ export function compareSqlite(mapping: Mapping, options: RunOptions): Outcome {
         const start = performance.now();
         const facts = findings.factsOf(table);
         for (const { rule, because } of options.baselines?.get(table)?.openApprovals ?? []) add({ check: `approval of '${rule}'`, state: "outdated", detail: because });
-        const open = openTable(group, table, add);
+        const open = openTable(findings, mapping, options, { group, table, from: source.columns(table.from), to: target.columns(table.to), familyOf: sqliteFamily }, add);
         facts.ms = performance.now() - start;
         if (!open) continue;
         usable.add(table);
@@ -413,6 +436,7 @@ function reportRows(group: Group, table: TableMapping, result: RowResult, findin
   };
   const noKey = table.key.length === 0 ? ", or changed. Without a key, nobody can tell" : "";
   add("rows-missing", result.missing.rows, `${count(result.missing.rows, "row")} missing in the target${noKey}`, result.missing.samples);
+  for (const [side, rows] of Object.entries(result.withoutKey ?? {})) add("null-key", rows, `${count(rows, "row")} in the ${side} whose key has an empty part. Nobody can say which row belongs to them, so they are not compared`, []);
   add("rows-extra", result.extra.rows, `${count(result.extra.rows, "row")} only in the target${noKey}`, result.extra.samples);
   add("key-twice-in-source", result.twiceInSource.rows, `${count(result.twiceInSource.rows, "key")} with more than one row in the source. The key of the mapping is not unique`, result.twiceInSource.samples);
   add("key-twice-in-target", result.twiceInTarget.rows, `${count(result.twiceInTarget.rows, "key")} with more than one row in the target`, result.twiceInTarget.samples);
@@ -420,7 +444,11 @@ function reportRows(group: Group, table: TableMapping, result: RowResult, findin
 
   const hits = (findings.factsOf(table).hits ??= []);
   for (const e of table.expected) {
-    const rows = result.expected.get(e.id) ?? 0;
+    const rows = result.expected.get(e.id);
+    if (rows === undefined) {
+      findings.notes.push(`${table.label}: nobody checked the expected difference '${e.id}', because its column was not compared.`);
+      continue;
+    }
     const exceeded = e.approvedBy !== undefined && e.atMost !== undefined && rows > ("rows" in e.atMost ? e.atMost.rows : e.atMost.share * result.source);
     hits.push({ expected: e, rows, of: result.source, exceeded });
     findings.expected.push({ table: table.label, id: e.id, rows, of: result.source, atMost: e.atMostText, because: e.because, approvedBy: e.approvedBy });
@@ -430,15 +458,52 @@ function reportRows(group: Group, table: TableMapping, result: RowResult, findin
   }
 }
 
-/** With what the queries of `sql.ts` returned. Rows and structure stay open until the result of the validator can be read. */
-export function compareResults(mapping: Mapping, results: Map<string, { source: Measured; target: Measured }>, options: RunOptions): Outcome {
+const NO_QUERIES = "Nobody ran the queries of 'reconcile sql' for it.";
+
+/** What reladiff found about one table, as `compareSqlite` says it. */
+function reportReladiff(group: Group, table: TableMapping, reladiff: ReladiffResult, mapping: Mapping, options: RunOptions, findings: Findings): CheckLine[] {
+  const lines: CheckLine[] = [];
+  const add = (line: CheckLine) => lines.push(line);
+  for (const { rule, because } of options.baselines?.get(table)?.openApprovals ?? []) add({ check: `approval of '${rule}'`, state: "outdated", detail: because });
+  const result = reladiff.tables.get(table);
+  if (!result) {
+    for (const check of table.depth === "structure" ? ["structure"] : ["structure", ROWS]) add({ check, state: "not-compared", detail: reladiff.missing.get(table) ?? VALIDATOR });
+    return lines;
+  }
+  findings.factsOf(table).ms = result.ms;
+  const open = openTable(findings, mapping, options, { group, table, from: result.sourceColumns, to: result.targetColumns, familyOf: serverFamily }, add);
+  if (!open) return lines;
+  for (const { column, because } of result.lossy) add({ check: `column ${column}`, state: "not-compared", detail: because });
+  if (!result.rows) {
+    if (!lines.some((l) => l.check === ROWS)) add({ check: ROWS, state: "not-compared", detail: result.because ?? VALIDATOR });
+    return lines;
+  }
+  const before = findings.differences.length;
+  reportRows(group, table, result.rows, findings);
+  add({ check: ROWS, state: findings.differences.length > before ? "different" : "matched", detail: `${count(result.rows.source, "row")} in the source, ${result.rows.target.toLocaleString("en-US")} in the target, compared with reladiff.` });
+  return lines;
+}
+
+/**
+ * With what the queries of `sql.ts` returned, and with what reladiff found. Without that, rows and structure stay open. A group
+ * has no `results` when only reladiff ran for it.
+ */
+export function compareResults(mapping: Mapping, results: Map<string, { source: Measured; target: Measured }>, options: RunOptions, reladiff?: ReladiffResult): Outcome {
   const findings = new Findings(mapping);
   for (const group of mapping.groups) {
     const lines = new Map<TableMapping, CheckLine[]>(
-      group.tables.map((t) => [t, [{ check: "structure", state: "not-compared", detail: VALIDATOR }, ...(t.depth === "structure" ? [] : [{ check: t.depth === "rows" ? ROWS : "totals of the columns", state: "not-compared" as const, detail: VALIDATOR }])]]),
+      group.tables.map((t) => [
+        t,
+        reladiff
+          ? reportReladiff(group, t, reladiff, mapping, options, findings)
+          : [{ check: "structure", state: "not-compared", detail: VALIDATOR }, ...(t.depth === "structure" ? [] : [{ check: t.depth === "rows" ? ROWS : "totals of the columns", state: "not-compared" as const, detail: VALIDATOR }])],
+      ]),
     );
-    const { source, target } = results.get(group.name)!;
-    findings.addGroup(group, lines, judgeChecks(group, checksOf(group), source, target, mapping, findings, lines, new Map()));
+    const measured = results.get(group.name);
+    // Who compared every row has counted them.
+    const checks = checksOf(group).filter((c) => measured !== undefined || c.kind !== "counts" || !reladiff?.tables.get(c.table)?.rows);
+    const { source, target } = measured ?? { source: new Map(), target: new Map() };
+    findings.addGroup(group, lines, judgeChecks(group, checks, source, target, mapping, findings, lines, new Map(measured ? [] : checks.map((c) => [c.id, NO_QUERIES]))));
   }
   findings.notCompared.push({ object: "All other objects of the source", because: "This compares only what the mapping names. 'reconcile inventory' lists the others." });
   return findings.finish(options);

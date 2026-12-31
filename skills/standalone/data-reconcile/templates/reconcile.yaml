@@ -5,6 +5,7 @@ version: "1.0.0"
 # Paths count from this file. For databases on a server, without a path:
 #   source: {engine: oracle, schemas: [SALES]}
 #   target: {engine: snowflake, database: ANALYTICS}
+# Or postgres, mysql and duckdb, each with each.
 source: {engine: sqlite, path: old.sqlite}
 target: {engine: sqlite, path: new.sqlite}
 

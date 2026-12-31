@@ -8,9 +8,10 @@ import { appendLedger, compareEntries, LEDGER_FILE, LedgerError, readLedger, typ
 import { buildLineage, LINEAGE_FILE, mergeInputs, readContractLineage, readDbtManifest, readDependencies, readGetLineage, readLineage, readManualLineage, readMigrationAgent, writeLineage, type Lineage, type LineageInput } from "./lineage.ts";
 import { findTables, MAPPING_FILE, MappingError, readMapping, type Mapping, type TableMapping } from "./mapping.ts";
 import { MOMENT_HELP, readDuration, readMoment } from "./moments.ts";
-import { parseName, printable } from "./names.ts";
+import { type Engine, parseName, printable, SERVER_ENGINES, type ServerEngine } from "./names.ts";
 import { buildReconcilePlan, readLoaderConfig, validateLoaderConfig } from "./plan.ts";
 import { count, type Details, EXIT_CODE, renderReport, worst } from "./report.ts";
+import { buildReladiffPlan, readReladiffResult, RELADIFF_FOLDER, RELADIFF_PLAN_FILE, RELADIFF_RUNNER, RELADIFF_RUNNER_FILE, reladiffHelp, type ReladiffResult } from "./reladiff.ts";
 import { readResult, ResultError } from "./results.ts";
 import { compareResults, compareSqlite, type Outcome } from "./run.ts";
 import { RUN_ID, writeSql, type Tracking } from "./sql.ts";
@@ -23,18 +24,19 @@ const SIDES = ["source", "target"] as const;
 export const DETAILS_FILE = "details.json";
 /** What `compare` and `results` write. Only the last one has values of the data. */
 const REPORTS = ["report.json", "report.md", DETAILS_FILE];
-export const INVENTORY_SQL_FILE = "inventory.oracle.sql";
+export const inventorySqlFile = (engine: ServerEngine): string => `inventory.${engine}.sql`;
 export const DRAFT_FILE = "reconcile.draft.yaml";
 
 const USAGE = `Compares a source with a target, as ${MAPPING_FILE} says. It never loads or changes data.
 
 Compare
   reconcile compare        compare two SQLite files, down to the cell
-  reconcile sql            write the queries for Oracle and Snowflake, two files for each group
-  reconcile results        compare the results of these queries
+  reconcile sql            write the queries for two databases on a server, two files for each group
+  reconcile reladiff       write the plan and the script that compare their rows with reladiff
+  reconcile results        compare the results of these queries, and with --reladiff <folder> of that script
 
 Is that everything?
-  reconcile inventory-sql  write the query that lists all objects of an Oracle schema (--schemas A,B)
+  reconcile inventory-sql  write the query that lists all objects of a schema (--schemas A,B)
   reconcile inventory      say for each object of the source what happened to it
   reconcile lineage        collect who reads what, and show the holes
   reconcile plan           draft a mapping, and check the settings of the loader
@@ -63,7 +65,11 @@ record-load
 approve
   --group <name> --table <source> [--target <target>] [--rule <id>] --by <name> --because <text>
 inventory, status, switchover, plan
-  --inventory <file>       the result of the query for Oracle. SQLite is read directly
+  --inventory <file>       the result of that query. SQLite is read directly
+inventory-sql
+  --engine <name>          ${SERVER_ENGINES.join(", ")}. Default: as the mapping says, or oracle
+results
+  --reladiff <folder>      where reladiff_runner.py wrote its results: ${RECONCILE_FOLDER}/${RELADIFF_FOLDER}
   --lineage <file>         ${LINEAGE_FILE}, which 'reconcile lineage' writes
 lineage                    each of these can be there several times
   --deps <file>            ALL_DEPENDENCIES of Oracle       --dbt <file>     manifest.json of dbt
@@ -85,7 +91,7 @@ Exit code: 0 matched, 1 differences without a decision, 2 something was not comp
 
 class UsageError extends Error {}
 
-const VALUES = ["mapping", "out", "cut-off", "run", "ledger", "started", "finished", "mode", "group", "table", "target", "slices", "freeze-ms", "notes", "rule", "by", "because", "inventory", "lineage", "impact", "db", "loader-config", "freeze-window", "rollback-plan", "schemas"] as const;
+const VALUES = ["mapping", "out", "cut-off", "run", "ledger", "started", "finished", "mode", "group", "table", "target", "slices", "freeze-ms", "notes", "rule", "by", "because", "inventory", "lineage", "impact", "db", "loader-config", "freeze-window", "rollback-plan", "schemas", "engine", "reladiff"] as const;
 const LISTS = ["deps", "sf-lineage", "get-lineage", "dbt", "odcs", "manual"] as const;
 const SWITCHES = ["json", "rehearsal", "allow-values"] as const;
 type Value = (typeof VALUES)[number];
@@ -98,8 +104,9 @@ const EVERYWHERE: Flag[] = ["mapping", "out", "json"];
 const COMMANDS = {
   compare: ["cut-off", "run", "ledger"],
   sql: ["cut-off", "run"],
-  results: ["cut-off", "run", "ledger", "started"],
-  "inventory-sql": ["schemas"],
+  reladiff: ["cut-off", "run"],
+  results: ["cut-off", "run", "ledger", "started", "reladiff"],
+  "inventory-sql": ["schemas", "engine"],
   inventory: ["inventory", "lineage", "ledger"],
   lineage: [...LISTS, "inventory", "impact"],
   plan: ["inventory", "lineage", "db", "target", "loader-config", "schemas"],
@@ -256,10 +263,10 @@ class Session {
   /** What the source has. Undefined when only a DBA can say it, and has not yet. */
   inventory(): Inventory | undefined {
     const file = this.value("inventory");
-    if (this.isSqlite) return file ? this.wrong("--inventory is for Oracle. A SQLite file is read directly.") : readSqliteInventory(this.mapping.source.path!, this.cwd);
+    if (this.isSqlite) return file ? this.wrong("--inventory is for databases on a server. A SQLite file is read directly.") : readSqliteInventory(this.mapping.source.path!, this.cwd);
     if (!file) return undefined;
     const { content, what } = this.input(file);
-    return parseInventory(content, what, this.mapping.source.schemas);
+    return parseInventory(content, what, this.mapping.source.schemas, this.mapping.source.engine, this.mapping.source.database);
   }
   lineageInputs(): LineageInput[] {
     const file = this.value("lineage");
@@ -297,14 +304,16 @@ class Session {
   }
 }
 
-function readResults({ mapping, out: folder, cwd }: Session, tracking: Tracking): Map<string, { source: Measured; target: Measured }> {
+/** With `isPartial`, a group whose queries nobody ran is left out. One that has only one of both results is a mistake all the same. */
+function readResults({ mapping, out: folder, cwd }: Session, tracking: Tracking, isPartial = false): Map<string, { source: Measured; target: Measured }> {
   const read = (group: Mapping["groups"][number], side: (typeof SIDES)[number]) => {
     const file = path.join(folder, `${group.name}.${side}.csv`);
     const content = readPlainFile(file, cwd);
     if (content === undefined) throw new ResultError(`'${file}' does not exist. Run the query in ${group.name}.${side}.sql, and save its result there.`);
     return readResult(content, mapping, group, path.basename(file), { side, ...tracking });
   };
-  return new Map(mapping.groups.map((g) => [g.name, { source: read(g, "source"), target: read(g, "target") }]));
+  const wasRun = (group: Mapping["groups"][number]) => SIDES.some((side) => fs.lstatSync(path.join(folder, `${group.name}.${side}.csv`), { throwIfNoEntry: false }) !== undefined);
+  return new Map(mapping.groups.filter((g) => !isPartial || wasRun(g)).map((g) => [g.name, { source: read(g, "source"), target: read(g, "target") }]));
 }
 
 function sql(s: Session): number {
@@ -318,14 +327,40 @@ function sql(s: Session): number {
   return 0;
 }
 
+/** The plan and the script for reladiff, in a folder of their own that Git ignores whatever stands around it. */
+function reladiff(s: Session): number {
+  const tracking = { run: s.value("run"), cutOff: s.cutOff() };
+  const plan = buildReladiffPlan(s.mapping, tracking);
+  // What the script writes there has values in it, so the folder has to be as safe as the one for details.json.
+  s.prepareFolder([DETAILS_FILE]);
+  const folder = path.join(s.out, RELADIFF_FOLDER);
+  ensureSafeOutputDir(folder, [".gitignore", RELADIFF_PLAN_FILE, RELADIFF_RUNNER_FILE], { workspace: s.cwd });
+  const ignored = readPlainFile(path.join(folder, ".gitignore"), s.cwd);
+  if (ignored === undefined) writeSafeOutputFile(folder, ".gitignore", "*\n", { workspace: s.cwd });
+  else if (!/^\s*\*\s*$/.test(ignored)) throw new InputError(`'${path.join(folder, ".gitignore")}' does not ignore everything in its folder. Remove it, or choose an empty --out folder.`);
+  writeSafeOutputFile(folder, RELADIFF_PLAN_FILE, `${JSON.stringify(plan, null, 2)}\n`, { workspace: s.cwd });
+  writeSafeOutputFile(folder, RELADIFF_RUNNER_FILE, RELADIFF_RUNNER, { workspace: s.cwd });
+  const open = plan.tables.filter((t) => !t.eligible);
+  if (s.json) s.print(JSON.stringify(plan, null, 2));
+  else {
+    s.print(`Wrote ${s.shown(path.join(RELADIFF_FOLDER, RELADIFF_PLAN_FILE))} and ${RELADIFF_RUNNER_FILE}, for ${plan.tables.length - open.length} of ${count(plan.tables.length, "table")}. A person or CI runs it:`);
+    s.print(reladiffHelp(s.shown(RELADIFF_FOLDER), tracking).join("\n"));
+    if (open.length > 0) s.print(["Not with reladiff:", ...open.map((t) => printable(`- ${t.from}: ${t.ineligibleReason}`))].join("\n"));
+  }
+  return 0;
+}
+
 /** The queries cannot have started before they were written. The moment of reading the results would be too late. */
-function startOfQueries(s: Session): string {
+function startOfQueries(s: Session, ran: Iterable<string>, reladiffResult?: ReladiffResult): string {
   const given = s.value("started");
   if (given) return given;
-  const files = s.mapping.groups.flatMap((g) => SIDES.map((side) => path.join(s.out, `${g.name}.${side}.sql`)));
+  const groups = [...ran];
+  // The script says itself when it started.
+  if (reladiffResult && groups.length === 0) return reladiffResult.started;
+  const files = groups.flatMap((g) => SIDES.map((side) => path.join(s.out, `${g}.${side}.sql`)));
   const written = files.map((f) => checkPlainFile(f, s.cwd)?.mtimeMs);
   if (written.includes(undefined)) s.wrong("The record needs the moment when the first query was started. Say it with --started.");
-  return new Date(Math.min(...written.map((ms) => Math.floor(ms!)))).toISOString();
+  return new Date(Math.min(...written.map((ms) => Math.floor(ms!)), ...(reladiffResult ? [readMoment(reladiffResult.started)!] : []))).toISOString();
 }
 
 function compare(s: Session): number {
@@ -341,8 +376,11 @@ function compare(s: Session): number {
   if (command === "compare") outcome = compareSqlite(mapping, options);
   else {
     const tracking = { run: s.value("run"), cutOff: s.value("cut-off") === undefined ? undefined : s.cutOff() };
-    outcome = compareResults(mapping, readResults(s, tracking), options);
-    if (isRecorded) started = startOfQueries(s);
+    const folder = s.value("reladiff");
+    const rows = folder === undefined ? undefined : readReladiffResult(path.resolve(s.cwd, folder), mapping, tracking, s.cwd);
+    const measured = readResults(s, tracking, rows !== undefined);
+    outcome = compareResults(mapping, measured, options, rows);
+    if (isRecorded) started = startOfQueries(s, measured.keys(), rows);
   }
   if (isRecorded) s.record(compareEntries(mapping, outcome, { ...run, started, finished: new Date().toISOString() }));
   const { report, details } = outcome;
@@ -360,10 +398,10 @@ function compare(s: Session): number {
   return EXIT_CODE[report.state];
 }
 
-const readSchemas = (s: Session, text: string): string[] =>
+const readSchemas = (s: Session, text: string, engine: Engine): string[] =>
   text.split(",").map((name) => {
     try {
-      const parts = parseName(name, "oracle");
+      const parts = parseName(name, engine);
       if (parts.length === 1) return parts[0]!;
     } catch {
       // The same message as for a name with two parts.
@@ -372,11 +410,17 @@ const readSchemas = (s: Session, text: string): string[] =>
   });
 
 function inventorySql(s: Session): number {
-  const given = s.value("schemas");
-  if (!given && s.mapping.source.engine !== "oracle") s.wrong("'inventory-sql' is for Oracle. 'reconcile inventory' reads a SQLite file directly.");
-  const schemas = given ? readSchemas(s, given) : (s.mapping.source.schemas ?? s.wrong("Which schemas? Write them into 'source.schemas' of the mapping, or say --schemas SALES,HR."));
-  s.write(INVENTORY_SQL_FILE, writeInventorySql(schemas));
-  s.print(`Wrote ${s.shown(INVENTORY_SQL_FILE)}. It reads the dictionary only. Run it in Oracle, save the result as CSV, and then run 'reconcile inventory --inventory <file>'.`);
+  const [given, named] = [s.value("schemas"), s.value("engine")];
+  if (named !== undefined && !find(SERVER_ENGINES, named)) s.wrong(`--engine has to be one of ${SERVER_ENGINES.join(", ")}.`);
+  // With --schemas, it works before there is a mapping.
+  const known = given === undefined || fs.existsSync(s.file) ? s.mapping.source : undefined;
+  if (named !== undefined && known && known.engine !== "sqlite" && known.engine !== named) s.wrong(`The source of the mapping is ${known.engine}, not ${named}.`);
+  const engine = named !== undefined ? find(SERVER_ENGINES, named)! : given && known?.engine === "sqlite" ? "oracle" : (known?.engine ?? "oracle");
+  if (engine === "sqlite") return s.wrong("'inventory-sql' is for databases on a server. 'reconcile inventory' reads a SQLite file directly.");
+  const schemas = given ? readSchemas(s, given, engine) : (known?.schemas ?? s.wrong("Which schemas? Write them into 'source.schemas' of the mapping, or say --schemas SALES,HR."));
+  const file = inventorySqlFile(engine);
+  s.write(file, writeInventorySql(schemas, engine));
+  s.print(`Wrote ${s.shown(file)}. It reads the dictionary only. Run it in ${engine}, save the result as CSV, and then run 'reconcile inventory --inventory <file>'.`);
   return 0;
 }
 
@@ -391,7 +435,7 @@ function inventory(s: Session): number {
 function lineage(s: Session): number {
   const { engine, schemas } = s.mapping.source;
   const readers: Record<List, (content: string, what: string) => LineageInput> = {
-    deps: (c, w) => readDependencies(c, w, schemas),
+    deps: (c, w) => readDependencies(c, w, schemas, engine === "sqlite" ? undefined : engine),
     "sf-lineage": (c, w) => readMigrationAgent(c, w, engine),
     "get-lineage": readGetLineage,
     dbt: readDbtManifest,
@@ -427,13 +471,17 @@ function plan(s: Session): number {
   let code = 0;
   const result: Record<string, unknown> = {};
   if (db || listFile || !loader) {
-    if (db && listFile) s.wrong("--db is for SQLite and --inventory for Oracle, so only one of them can be there.");
+    if (db && listFile) s.wrong("--db is for SQLite and --inventory for databases on a server, so only one of them can be there.");
     if (!db && !listFile && !(hasMapping && s.isSqlite)) s.wrong("'reconcile plan' needs the objects of the source: --inventory with the result of 'reconcile inventory-sql', or --db with a SQLite file.");
     let list: Inventory;
     if (listFile) {
       const { content, what } = s.input(listFile);
       const schemas = s.value("schemas");
-      list = parseInventory(content, what, schemas ? readSchemas(s, schemas) : hasMapping ? s.mapping.source.schemas : undefined);
+      const engine = hasMapping ? s.mapping.source.engine : "any";
+      list = parseInventory(content, what, undefined, engine, hasMapping ? s.mapping.source.database : undefined);
+      // Which names the schemas have, only the list says when there is no mapping yet.
+      const expected = schemas ? readSchemas(s, schemas, list.engine) : hasMapping ? s.mapping.source.schemas : undefined;
+      if (expected) list = parseInventory(content, what, expected, engine);
     } else list = readSqliteInventory(db ? path.resolve(s.cwd, db) : s.mapping.source.path!);
     const folder = path.dirname(s.file);
     const isSqlite = list.engine === "sqlite";
@@ -442,7 +490,9 @@ function plan(s: Session): number {
     const relative = (file: string) => path.relative(folder, file) || file;
     const draft = buildReconcilePlan(list, buildLineage(s.lineageInputs(), { engine: list.engine, inventory: list }), {
       sourcePath: isSqlite ? relative(db ? path.resolve(s.cwd, db) : s.mapping.source.path!) : undefined,
-      target: isSqlite ? { engine: "sqlite", path: relative(targetFile ? path.resolve(s.cwd, targetFile) : !db && hasMapping ? s.mapping.target.path! : path.join(folder, "target.sqlite")) } : { engine: "snowflake", database: hasMapping ? s.mapping.target.database : undefined },
+      target: isSqlite ? { engine: "sqlite", path: relative(targetFile ? path.resolve(s.cwd, targetFile) : !db && hasMapping ? s.mapping.target.path! : path.join(folder, "target.sqlite")) } : hasMapping
+          ? { engine: s.mapping.target.engine, database: s.mapping.target.database }
+          : { engine: "snowflake" },
       maxParallelReads: hasMapping ? s.mapping.maxParallelReads : undefined,
     });
     s.write(DRAFT_FILE, draft.yaml);
@@ -578,7 +628,7 @@ function readDetails(content: string): Details {
   throw new InputError(`${DETAILS_FILE} does not say which difference belongs to which group. Compare again.`);
 }
 
-const RUN: Record<Command, (s: Session) => number> = { compare, sql, results: compare, "inventory-sql": inventorySql, inventory, lineage, plan, "record-load": recordLoad, approve, status, switchover, details };
+const RUN: Record<Command, (s: Session) => number> = { compare, sql, reladiff, results: compare, "inventory-sql": inventorySql, inventory, lineage, plan, "record-load": recordLoad, approve, status, switchover, details };
 
 export function runReconcileCli(args: string[], print: (line: string) => void, cwd = process.cwd()): number {
   // Whoever starts this through a script of a package can leave the two dashes in.
@@ -591,8 +641,8 @@ export function runReconcileCli(args: string[], print: (line: string) => void, c
     const command = find(Object.keys(COMMANDS) as Command[], name);
     if (!command) throw new UsageError(`Unknown command '${name}'.`);
     const session = new Session(command, readOptions(command, rest), print, cwd);
-    if (command === "compare" && !session.isSqlite) throw new UsageError("'compare' reads SQLite files. For Oracle and Snowflake, use 'sql' and then 'results'.");
-    if ((command === "sql" || command === "results") && session.isSqlite) throw new UsageError(`'${command}' is for Oracle and Snowflake. For SQLite, use 'compare'.`);
+    if (command === "compare" && !session.isSqlite) throw new UsageError("'compare' reads SQLite files. For databases on a server, use 'sql' and 'reladiff', and then 'results'.");
+    if ((command === "sql" || command === "reladiff" || command === "results") && session.isSqlite) throw new UsageError(`'${command}' is for databases on a server. For SQLite, use 'compare'.`);
     return RUN[command](session);
   } catch (err) {
     const kind = err instanceof UsageError ? "Usage" : err instanceof MappingError ? "Mapping" : err instanceof ResultError ? "Result" : err instanceof LedgerError ? "Record" : err instanceof InputError ? "Input" : "Error";

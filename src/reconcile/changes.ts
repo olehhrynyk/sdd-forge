@@ -122,6 +122,15 @@ function textKinds(a: string, b: string): string[] {
   return [...kinds, "text"];
 }
 
+/** The same for cells that came as text, such as from reladiff. Only the type of the column says whether `1.50` is a number. */
+export function kindsOfCellChange(a: string | null, b: string | null, isNumber: boolean): string[] {
+  if (!isNumber) return kindsOfChange(a, b);
+  const [x, y] = [a, b].map((text) => (text === null ? undefined : readDecimal(text)));
+  if (a !== null && b !== null) return x && y ? numberKinds(x, y) : ["value"];
+  const size = (d: Decimal | undefined): Value => (d === undefined ? null : d.digits === 0n ? 0n : 1n);
+  return kindsOfChange(size(x), size(y));
+}
+
 /**
  * Every kind that fits, the most telling one first. 01:00 that became 00:00 lost its time, or was moved by an
  * hour. Only the other rows of the column can tell.

@@ -13,7 +13,7 @@ import { parseYaml, YamlError } from "../data-product/yaml.ts";
 import { canBeApproved } from "./changes.ts";
 import { LinkError, readInputFile } from "./files.ts";
 import { readDuration } from "./moments.ts";
-import { nameKey, parseName, type Engine } from "./names.ts";
+import { carryName, nameKey, parseName, plainKey, type Engine } from "./names.ts";
 
 export const MAPPING_FILE = "reconcile.yaml";
 
@@ -29,7 +29,7 @@ export interface Side {
   engine: Engine;
   /** Absolute. Only SQLite. */
   path?: string;
-  /** Only Snowflake: the database of names that have only a schema and a table. */
+  /** Only Snowflake, PostgreSQL and DuckDB: the database of names that have only a schema and a table. */
   database?: string;
   /** Only the source: the schemas whose objects all have to be accounted for. */
   schemas?: string[];
@@ -130,6 +130,9 @@ export interface Mapping {
   maxParallelReads?: number;
 }
 
+/** Where a table can have three parts: database, schema and table. */
+const HAS_DATABASE: ReadonlySet<Engine> = new Set<Engine>(["snowflake", "postgres", "duckdb"]);
+
 const validate = new SchemaValidator(mappingSchema as never, "a mapping");
 
 interface RawTable {
@@ -160,10 +163,15 @@ interface RawMapping {
   manual_checks?: Array<{ object: string; kind?: ManualKind; because: string; approved_by?: string }>;
 }
 
+const QUOTED = /'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|\/\*[\s\S]*?\*\//g;
+/** MySQL also knows names in backticks, comments after `#`, and a backslash in front of a quote. */
+const QUOTED_MYSQL = /'(?:[^'\\]|''|\\[\s\S])*'|"(?:[^"\\]|""|\\[\s\S])*"|`(?:[^`]|``)*`|--[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\//g;
+
 /** Our queries put this SQL into brackets. What closes them, or starts another statement, would quietly change what is compared. */
-function problemInSql(sql: string): string | undefined {
-  const code = sql.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|\/\*[\s\S]*?\*\//g, " ");
-  if (/['"]|\/\*/.test(code)) return "a quote or a comment is not closed.";
+function problemInSql(sql: string, engine: Engine): string | undefined {
+  const code = sql.replace(engine === "mysql" ? QUOTED_MYSQL : QUOTED, " ");
+  if (/['"]|\/\*|\*\//.test(code) || (engine === "mysql" && code.includes("`"))) return "a quote or a comment is not closed.";
+  if ((engine === "postgres" || engine === "duckdb") && /\$\w*\$/.test(code)) return "it has a text between dollar signs. Put it in single quotes.";
   if (code.includes(";")) return "it has more than one statement.";
   let open = 0;
   for (const c of code) {
@@ -196,9 +204,12 @@ export const shaOf = (value: unknown): string => crypto.createHash("sha256").upd
 
 const inOrder = <T>(items: T[]): T[] => [...items].sort((a, b) => (stable(a) < stable(b) ? -1 : 1));
 
+/** Which database a side is. Approvals and results of one pair of databases say nothing about another pair. */
+const placeOf = ({ engine, database }: Side) => ({ engine, database: database && nameKey([database], engine) });
+
 /** Runs when it is known which columns are left out. The order of the lines in the file does not matter, except in the key. */
-function fingerprint(table: TableMapping, { source: { engine: source, path: sourceFile }, target: { engine: target, path: targetFile } }: Pick<RawMapping, "source" | "target">): void {
-  const from = (c: string) => nameKey([c], source);
+function fingerprint(table: TableMapping, source: Side, target: Side, files: Array<string | undefined>): void {
+  const from = (c: string) => plainKey(c, source.engine);
   for (const e of table.expected) {
     e.sha = shaOf({ id: e.id, column: from(e.column), pairs: e.pairs && inOrder(e.pairs), change: e.change, atMost: e.atMost, because: e.because, approvedBy: e.approvedBy });
   }
@@ -206,11 +217,13 @@ function fingerprint(table: TableMapping, { source: { engine: source, path: sour
     from: table.sourceKey,
     to: table.targetKey,
     // Another file has other data, also when its tables have the same names.
-    files: [sourceFile, targetFile],
+    files,
+    source: placeOf(source),
+    target: placeOf(target),
     key: table.key.map((k) => [from(k.column), k.type]),
     depth: table.depth,
     because: table.because,
-    columns: inOrder(table.renamed.map((r) => [from(r.from), nameKey([r.to], target)])),
+    columns: inOrder(table.renamed.map((r) => [from(r.from), plainKey(r.to, target.engine)])),
     onlyRows: table.onlyRows,
     slices: table.slices && [from(table.slices.by), table.slices.size],
     totals: inOrder(table.totals.map((t) => ({ by: from(t.by), size: t.size, sum: t.sum.map(from).sort(), tolerance: t.tolerance }))),
@@ -232,9 +245,9 @@ export function findTables(mapping: Mapping, table: string, target?: string): Ta
 }
 
 /** The name a column of the source has in the target. */
-export function targetColumn(table: TableMapping, column: string, source: Engine): string {
-  const key = nameKey([column], source);
-  return table.renamed.find((r) => nameKey([r.from], source) === key)?.to ?? column;
+export function targetColumn(table: TableMapping, column: string, source: Engine, target: Engine = source): string {
+  const key = plainKey(column, source);
+  return table.renamed.find((r) => plainKey(r.from, source) === key)?.to ?? carryName(column, source, target);
 }
 
 /** `workspace`: from there on down, no folder on the way to the mapping may be a link. */
@@ -286,7 +299,7 @@ export function readMapping(file: string, workspace?: string): Mapping {
     const { engine, path: dbPath, database, schemas } = raw[which];
     if (engine === "sqlite" && !dbPath) fail([which], "sqlite needs the path of the file.");
     if (engine !== "sqlite" && dbPath) fail([which, "path"], "Only sqlite has a path.");
-    if (engine !== "snowflake" && database) fail([which, "database"], "Only snowflake has a database.");
+    if (!HAS_DATABASE.has(engine) && database) fail([which, "database"], `${engine} has no database in front of its schemas. Only ${[...HAS_DATABASE].join(", ")} have one.`);
     if (schemas && which === "target") fail([which, "schemas"], "Only the source has schemas: they say which objects have to be accounted for.");
     if (schemas && engine === "sqlite") fail([which, "schemas"], "sqlite has no schemas. All tables and views of the file count.");
     const names = schemas?.map((s, i) => {
@@ -300,6 +313,7 @@ export function readMapping(file: string, workspace?: string): Mapping {
   };
   const source = side("source");
   const target = side("target");
+  hash.update("\0").update(stable([placeOf(source), placeOf(target)]));
   if ((source.engine === "sqlite") !== (target.engine === "sqlite")) {
     fail(["target", "engine"], "SQLite can only be compared with SQLite.");
   }
@@ -311,10 +325,11 @@ export function readMapping(file: string, workspace?: string): Mapping {
   const tableName = (which: "source" | "target", text: string, at: Path): string[] => {
     const { engine } = raw[which];
     const parts = name(text, engine, at);
-    return parts.length > (engine === "snowflake" ? 3 : 2) ? fail(at, `'${text}' has too many parts for a table in ${engine}.`) : complete(which, parts);
+    return parts.length > (HAS_DATABASE.has(engine) ? 3 : 2) ? fail(at, `'${text}' has too many parts for a table in ${engine}.`) : complete(which, parts);
   };
   const sourceKey = (parts: string[]) => nameKey(parts, source.engine);
   const targetKey = (parts: string[]) => nameKey(parts, target.engine);
+  const sourceColumn = (name: string) => plainKey(name, source.engine);
 
   const readLoad = (load: NonNullable<RawTable["load"]>, at: Path): Load => {
     if (load.mode === "full") {
@@ -376,7 +391,7 @@ export function readMapping(file: string, workspace?: string): Mapping {
       }),
     };
     for (const which of ["source", "target"] as const) {
-      const problem = t.only_rows?.[which] && problemInSql(t.only_rows[which]);
+      const problem = t.only_rows?.[which] && problemInSql(t.only_rows[which], raw[which].engine);
       if (problem) fail([...at, "only_rows", which], `This condition cannot be used: ${problem}`);
     }
     if (table.depth !== "rows" && !table.because) fail([...at, "depth"], "Comparing less than the rows needs a reason in 'because'.");
@@ -385,27 +400,27 @@ export function readMapping(file: string, workspace?: string): Mapping {
     if (table.load?.fullCheckMs && table.depth !== "rows") fail([...at, "load", "full_check"], "A full check compares the rows, so it needs the depth 'rows'.");
     if (table.finalCheck && (table.depth === "structure" || table.depth === table.finalCheck.depth)) fail([...at, "final_check"], `The depth is '${table.depth}' already, so the final check cannot do less.`);
     if (table.key.length === 0 && table.expected.some((e) => e.change)) fail([...at, "expected"], "A kind of change can only be seen with a key: without it, nobody knows which rows belong together.");
-    once(table.key, (k) => sourceKey([k.column]), (i) => [...at, "key", i], (k) => `${k.column} is in the key twice.`);
-    once(table.renamed, (r) => sourceKey([r.from]), () => [...at, "columns"], (r) => `${r.from} is there twice.`);
-    once(table.renamed, (r) => targetKey([r.to]), () => [...at, "columns"], (r) => `Two columns become ${r.to}.`);
+    once(table.key, (k) => sourceColumn(k.column), (i) => [...at, "key", i], (k) => `${k.column} is in the key twice.`);
+    once(table.renamed, (r) => sourceColumn(r.from), () => [...at, "columns"], (r) => `${r.from} is there twice.`);
+    once(table.renamed, (r) => plainKey(r.to, target.engine), () => [...at, "columns"], (r) => `Two columns become ${r.to}.`);
     once(table.expected, (e) => e.id, (i) => [...at, "expected", i, "id"], (e) => `'${e.id}' is there twice.`);
-    const pairs = table.expected.flatMap((e, i) => (e.pairs ?? []).map((p, j) => ({ key: JSON.stringify([sourceKey([e.column]), typeof p.from, p.from]), at: [...at, "expected", i, "pairs", j] as Path, from: p.from })));
+    const pairs = table.expected.flatMap((e, i) => (e.pairs ?? []).map((p, j) => ({ key: JSON.stringify([sourceColumn(e.column), typeof p.from, p.from]), at: [...at, "expected", i, "pairs", j] as Path, from: p.from })));
     once(pairs, (p) => p.key, (i) => pairs[i]!.at, (p) => `There are two pairs for ${JSON.stringify(p.from)} in this column.`);
     const changes = table.expected.filter((e) => e.change);
-    once(changes, (e) => `${sourceKey([e.column])} ${e.change}`, () => [...at, "expected"], (e) => `[${e.change}] is there twice for ${e.column}.`);
+    once(changes, (e) => `${sourceColumn(e.column)} ${e.change}`, () => [...at, "expected"], (e) => `[${e.change}] is there twice for ${e.column}.`);
 
     // Keys, slices and sums are calculated in the databases, which do not know what is expected. They would differ by design.
     const grouped = [...table.key.map((k) => k.column), ...(table.slices ? [table.slices.by] : []), ...table.totals.flatMap((x) => (x.size ? [x.by] : []))];
     const summed = table.totals.flatMap((x) => x.sum);
     for (const [i, e] of table.expected.entries()) {
-      const isIn = (columns: string[]) => columns.some((c) => sourceKey([c]) === sourceKey([e.column]));
+      const isIn = (columns: string[]) => columns.some((c) => sourceColumn(c) === sourceColumn(e.column));
       if (isIn(grouped)) fail([...at, "expected", i], `${e.column} is expected to change, so it cannot be in 'key', in 'slices', or be the date in 'totals'. Use another column there.`);
       if (e.pairs && isIn(summed)) fail([...at, "expected", i], `${e.column} has pairs, so its sums cannot be compared.`);
     }
     return table;
   };
 
-  const readSql = (file: string, at: Path): string => {
+  const readSql = (file: string, engine: Engine, at: Path): string => {
     let sql: string;
     try {
       sql = readInputFile(path.resolve(folder, file), workspace);
@@ -415,7 +430,7 @@ export function readMapping(file: string, workspace?: string): Mapping {
     hash.update("\0").update(sql);
     const query = sql.replace(/;(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*$/, "").trim();
     if (!/^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*(?:select|with)\b/i.test(query)) fail(at, `'${file}' has to be one query that starts with SELECT or WITH.`);
-    const problem = problemInSql(query);
+    const problem = problemInSql(query, engine);
     return problem ? fail(at, `'${file}' cannot be used: ${problem}`) : query;
   };
 
@@ -439,12 +454,12 @@ export function readMapping(file: string, workspace?: string): Mapping {
       })),
       figures: (g.figures ?? []).map((f, i) => ({
         name: f.name,
-        sourceSql: readSql(f.source_sql, [...at, "figures", i, "source_sql"]),
-        targetSql: readSql(f.target_sql, [...at, "figures", i, "target_sql"]),
+        sourceSql: readSql(f.source_sql, source.engine, [...at, "figures", i, "source_sql"]),
+        targetSql: readSql(f.target_sql, target.engine, [...at, "figures", i, "target_sql"]),
         tolerance: f.tolerance ?? 0,
       })),
     };
-    const place = (e: Relation["child"]) => [e.table.sourceKey, e.table.targetKey, nameKey([e.column], source.engine)];
+    const place = (e: Relation["child"]) => [e.table.sourceKey, e.table.targetKey, sourceColumn(e.column)];
     group.sha = shaOf({ relations: inOrder(group.relations.map((r) => [place(r.child), place(r.parent)])), figures: inOrder(group.figures) });
     return group;
   });
@@ -466,10 +481,10 @@ export function readMapping(file: string, workspace?: string): Mapping {
   }
   once(outOfScope, (o) => sourceKey(o.name), () => ["out_of_scope"], (o) => `${o.label} is there twice.`);
   for (const { table, at } of all) {
-    const skipped = new Set(table.skipped.map((s) => sourceKey([s.column])));
-    const used = namedColumns(table).find((c) => skipped.has(sourceKey([c])));
+    const skipped = new Set(table.skipped.map((s) => sourceColumn(s.column)));
+    const used = namedColumns(table).find((c) => skipped.has(sourceColumn(c)));
     if (used) fail(at, `${used} is out of scope, and used here.`);
-    fingerprint(table, raw);
+    fingerprint(table, source, target, [raw.source.path, raw.target.path]);
   }
 
   const manualChecks = (raw.manual_checks ?? []).map((m, i): ManualCheck => {

@@ -82,7 +82,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
     value: [
       "contract", "db", "initiative", "root", "mapping", "out", "cut-off", "run", "ledger", "started", "finished", "mode", "group", "table", "target",
       "slices", "freeze-ms", "notes", "rule", "by", "because", "inventory", "lineage", "deps", "sf-lineage", "get-lineage", "dbt", "odcs", "manual",
-      "impact", "loader-config", "freeze-window", "rollback-plan",
+      "impact", "loader-config", "freeze-window", "rollback-plan", "engine", "reladiff",
     ],
     // `--schemas` alone is for the contract, and `inventory-sql --schemas A,B` names schemas.
     toggle: ["schemas", "json", "no-audit", "rehearsal", "allow-values"],
@@ -111,7 +111,7 @@ export const ALL_FLAGS = new Set<string>([
   "verifier-driver", "web", "write-inbox", "yes",
   // Of `reconcile`
   "run", "ledger", "started", "finished", "mode", "table", "slices", "freeze-ms", "notes", "rule", "by", "because", "inventory", "lineage",
-  "deps", "sf-lineage", "get-lineage", "dbt", "odcs", "manual", "impact", "loader-config", "freeze-window", "rollback-plan", "rehearsal", "allow-values", "mapping", "cut-off",
+  "deps", "sf-lineage", "get-lineage", "dbt", "odcs", "manual", "impact", "loader-config", "freeze-window", "rollback-plan", "rehearsal", "allow-values", "mapping", "cut-off", "reladiff",
 ]);
 
 /** These never take a value, so the word after them is an argument: `sdd fix --no-run "Wrong total"`. */

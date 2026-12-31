@@ -108,10 +108,10 @@ const ORACLE_ITSELF = new Set(["SYS", "SYSTEM", "PUBLIC", "XDB", "MDSYS", "CTXSY
 export function lineageOfInventory({ engine, dependencies, objects }: Inventory): LineageInput {
   const input = emptyLineage();
   const show = (parts: string[]) => showName(parts, engine);
-  const kindOf = (type: string | undefined) => (type === undefined || type === "" ? undefined : engine === "oracle" ? oracleKind(type) : type);
+  const kindOf = (type: string | undefined) => (type === undefined || type === "" ? undefined : engine === "sqlite" ? type : oracleKind(type));
   for (const { from, fromKind, link, to, toKind } of dependencies) {
     // An object behind a link belongs to a database that nobody has looked at.
-    const name = link ? quoteName([`${from.join(".")}@${link}`]) : show(from);
+    const name = link ? quoteName([`${from.join(".")}@${link}`], engine) : show(from);
     input.nodes.push({ name, side: link ? "external" : "source", kind: link ? "db_link" : kindOf(fromKind) }, { name: show(to), side: "source", kind: kindOf(toKind) });
     input.edges.push({ from: name, to: show(to), kind: "object", provenance: "database" });
     if (/^NON-EXISTENT$/i.test(fromKind ?? "")) input.holes.push({ object: show(to), because: `It uses ${name}, which does not exist.` });
@@ -121,8 +121,8 @@ export function lineageOfInventory({ engine, dependencies, objects }: Inventory)
 }
 
 /** The view ALL_DEPENDENCIES as a client saved it, or the result of `reconcile inventory-sql`, which has it too. */
-export function readDependencies(content: string, what: string, schemas?: string[]): LineageInput {
-  if (/\bREF_NAME\b/i.test(content.slice(0, 5000))) return lineageOfInventory(parseInventory(content, what, schemas));
+export function readDependencies(content: string, what: string, schemas?: string[], engine: Engine = "oracle"): LineageInput {
+  if (/\bREF_NAME\b/i.test(content.slice(0, 5000))) return lineageOfInventory(parseInventory(content, what, schemas, engine));
   const columns = ["OWNER", "NAME", "TYPE", "REFERENCED_OWNER", "REFERENCED_NAME", "REFERENCED_TYPE"];
   const csv = readRecords(content, columns.map((c) => [c]));
   if (!csv?.closed) checkCsv(csv, what, columns.join(", "));
@@ -481,7 +481,8 @@ export function buildLineage(inputs: LineageInput[], { engine, mapping, inventor
   const schemas = inventory?.schemas ?? mapping?.source.schemas ?? [];
   const holes: LineageHole[] = [...all.holes];
   const names = new Map<string, string[]>();
-  const keyOf = (parts: string[]) => objectKey(parts, engine, schemas);
+  const database = inventory?.database ?? mapping?.source.database;
+  const keyOf = (parts: string[]) => objectKey(parts, engine, schemas, database);
   const know = (parts: string[]): string => {
     const key = keyOf(parts);
     if (!names.has(key)) names.set(key, engine !== "sqlite" && parts.length === 1 && schemas.length === 1 && key !== nameKey(parts, engine) ? [schemas[0]!, ...parts] : parts);
