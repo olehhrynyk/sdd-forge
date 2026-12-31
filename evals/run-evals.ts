@@ -579,6 +579,30 @@ assertEval(
     assertEval("Tier5/data-reconcile-portable-evals-json", portable, "skills/standalone/data-reconcile/evals/evals.json is missing or malformed");
   }
 
+  // 5.6d Standalone agent-observe skill: complete, without SDD Forge, and the switch and the labels stay with the person
+  {
+    const dir = path.join(ROOT, "skills/standalone/agent-observe");
+    const required = ["SKILL.md", "README.md", "LICENSE", "evals/evals.json", "scripts/observe.js"];
+    const missing = required.filter((f) => !fs.existsSync(path.join(dir, f)));
+    const read = (f: string) => (missing.includes(f) ? "" : fs.readFileSync(path.join(dir, f), "utf8"));
+    const skill = read("SKILL.md");
+    assertEval(
+      "Tier5/agent-observe-skill-structure",
+      missing.length === 0 && /^name: agent-observe$/m.test(skill) && /^description: \S/m.test(skill) && skill.includes("## Exit Criteria") && skill.includes("## Common Rationalizations") && !/\bbun run |src\/cli\.ts|\.sdd\/|\bsdd observe/.test(skill),
+      `missing=[${missing.join(",")}], or SKILL.md lacks a part or refers to SDD Forge`,
+    );
+    const rules = ["Labels are for the person", "only when the person asks for it", "Do not copy its text"].filter((text) => !skill.includes(text));
+    assertEval("Tier5/agent-observe-person-decides", rules.length === 0, `SKILL.md does not say: ${rules.join(", ")}`);
+    let portable = false;
+    try {
+      const parsed = JSON.parse(read("evals/evals.json")) as { skill_name?: string; evals?: Array<{ id?: string; prompt?: string; expected_output?: string; expectations?: string[] }> };
+      portable = parsed.skill_name === "agent-observe" && (parsed.evals?.length ?? 0) >= 4 && parsed.evals!.every((e) => Boolean(e.id && e.prompt && e.expected_output) && (e.expectations?.length ?? 0) >= 2);
+    } catch {
+      portable = false;
+    }
+    assertEval("Tier5/agent-observe-portable-evals-json", portable, "skills/standalone/agent-observe/evals/evals.json is missing or malformed");
+  }
+
   // 5.7 Standalone black-box-qa Skill Integrity, Link Validity, Portable Evals & Guardrail Precision/Recall
   {
     const qaSkillDir = path.join(ROOT, "skills/standalone/black-box-qa");

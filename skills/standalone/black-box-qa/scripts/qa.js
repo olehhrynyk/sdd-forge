@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: d9c7b9715026bc9e2cc9905f711b4da087b26d251ed762a3ad702927ce8ce35c
-// body-sha256: 73c0b6b755844dcc39bb6a572a0c2e963a6e17cde26f7fa1602c2cfaaa4a3187
+// source-sha256: 95e72718c3f404d73d992462bc0c8b1fce76d3eeebb2daa3c8b7e07a105777dd
+// body-sha256: 8ceeb2534eae580b13576544bc7b537a477a56b031e22cbea7764f77dada2f8c
 // bun-version: 1.3.14
 // @bun
 
@@ -403,6 +403,10 @@ var isSystemAlias = (dir) => {
 };
 function assertSafeGlobalStateDir(what) {
   const dir = locateGlobalStateDir();
+  assertNoSymlinkOnPath(dir, what);
+  return dir;
+}
+function assertNoSymlinkOnPath(dir, what) {
   const ancestors = [];
   for (let cur = dir;; cur = path2.dirname(cur)) {
     ancestors.push(cur);
@@ -421,7 +425,6 @@ function assertSafeGlobalStateDir(what) {
     if (!st.isDirectory())
       throw new RunError("check-failed", `Expected directory at '${ancestor}' for ${what}.`);
   }
-  return dir;
 }
 function assertSafeGlobalStateFile(name, what) {
   const file = path2.join(assertSafeGlobalStateDir(what), name);
@@ -432,6 +435,7 @@ function assertSafeGlobalStateFile(name, what) {
     throw new RunError("check-failed", `Expected regular file for ${what} '${file}'.`);
   return file;
 }
+var MAX_LOCK_BYTES = 64 * 1024;
 
 // src/sandbox/operator-registry.ts
 import fs5 from "fs";

@@ -51,10 +51,12 @@ hooks:
     - "SessionStart"
     - "PreToolUse"
     - "PostToolUse"
+    - "Stop"
   generated_scripts:
     session_start: ".claude/hooks/sdd-session-start.sh"
     pre_tool_use: ".claude/hooks/sdd-pre-tool-use.sh"
     post_tool_use: ".claude/hooks/sdd-post-tool-use.sh"
+    stop: ".claude/hooks/sdd-stop-observe.sh"
 
 degradation:
   nested_subagents: "unsupported" # Main orchestrator spawns parallel reviewers; subagents never recurse

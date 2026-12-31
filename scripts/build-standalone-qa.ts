@@ -9,6 +9,7 @@
  *   - `src/data-product/cli.ts` -> `data-product/scripts/data-product.mjs`, which runs on Node as well as Bun
  *   - `src/spend/standalone-cli.ts` -> `agent-cost/scripts/cost.js`
  *   - `src/reconcile/standalone-cli.ts` -> `data-reconcile/scripts/reconcile.js`
+ *   - `src/observe-standalone-cli.ts` -> `agent-observe/scripts/observe.js`
  *
  * Conformance checks enforced on every build and `--check`:
  *   - Zero external npm imports (only built-in `node:*` specifiers, and `bun:*` in scripts for Bun)
@@ -49,6 +50,8 @@ export const STANDALONE_DATA_PRODUCT_COPIES = [
     to: `templates/${file}`,
   })),
 ];
+export const STANDALONE_AGENT_OBSERVE_DIR = "skills/standalone/agent-observe";
+export const STANDALONE_AGENT_OBSERVE_ENTRIES: StandaloneBundleEntry[] = [{ source: "src/observe-standalone-cli.ts", outName: "observe.js", target: "bun" }];
 export const STANDALONE_DATA_RECONCILE_DIR = "skills/standalone/data-reconcile";
 export const STANDALONE_DATA_RECONCILE_ENTRIES: StandaloneBundleEntry[] = [{ source: "src/reconcile/standalone-cli.ts", outName: "reconcile.js", target: "bun" }];
 export const STANDALONE_DATA_RECONCILE_COPIES = ["schemas/reconcile.schema.json", "schemas/reconcile-runs.schema.json"].map((file) => ({ from: file, to: file }));
@@ -58,6 +61,7 @@ export const STANDALONE_BUNDLES: Array<{ dir: string; entries: StandaloneBundleE
   { dir: STANDALONE_DATA_PRODUCT_DIR, entries: STANDALONE_DATA_PRODUCT_ENTRIES, copies: STANDALONE_DATA_PRODUCT_COPIES },
   { dir: "skills/standalone/agent-cost", entries: [{ source: "src/spend/standalone-cli.ts", outName: "cost.js", target: "bun" }] },
   { dir: STANDALONE_DATA_RECONCILE_DIR, entries: STANDALONE_DATA_RECONCILE_ENTRIES, copies: STANDALONE_DATA_RECONCILE_COPIES },
+  { dir: STANDALONE_AGENT_OBSERVE_DIR, entries: STANDALONE_AGENT_OBSERVE_ENTRIES },
 ];
 
 export interface BundleConformanceResult {
@@ -173,8 +177,8 @@ function auditGeneratedBundleText(text: string, { outName, target }: StandaloneB
   if (target === "node" && /(?<![\w.$'"`])Bun\s*\./.test(bodyWithoutHeader)) {
     errors.push(`${outName}: uses the Bun API, but must run on Node`);
   }
-  if (/\bbun run (?:qa|reconcile)\b/.test(bodyWithoutHeader)) {
-    errors.push(`${outName}: SDD-Forge-only CLI hint ('bun run qa' / 'bun run reconcile') leaked into standalone bundle`);
+  if (/\bbun run (?:qa|reconcile|observe)\b/.test(bodyWithoutHeader)) {
+    errors.push(`${outName}: SDD-Forge-only CLI hint ('bun run qa' / 'bun run reconcile' / 'bun run observe') leaked into standalone bundle`);
   }
 
   return errors;

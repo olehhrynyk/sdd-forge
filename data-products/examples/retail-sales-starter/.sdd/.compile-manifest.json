@@ -132,6 +132,7 @@
     ".claude/hooks/sdd-cache-pre.sh",
     ".claude/hooks/sdd-pre-tool-use.sh",
     ".claude/hooks/sdd-session-start.sh",
+    ".claude/hooks/sdd-stop-observe.sh",
     ".claude/settings.json",
     ".claude/skills/code-review/agents/openai.yaml",
     ".claude/skills/code-review/SKILL.md",
@@ -311,6 +312,7 @@
     ".claude/hooks/sdd-cache-pre.sh": "aa0e03b1e4aca821",
     ".claude/hooks/sdd-pre-tool-use.sh": "723c4dbeea7505ab",
     ".claude/hooks/sdd-session-start.sh": "b225d83ac447dc2a",
+    ".claude/hooks/sdd-stop-observe.sh": "0d5aacc9ad2caf37",
     ".claude/skills/code-review/agents/openai.yaml": "8229ca854e11dc8e",
     ".claude/skills/code-review/SKILL.md": "115ee08bff86e79a",
     ".claude/skills/codebase-design/agents/openai.yaml": "edebc9e4fcfe1021",
@@ -418,6 +420,17 @@
               {
                 "type": "command",
                 "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/sdd-cache-post.sh\""
+              }
+            ]
+          }
+        ],
+        "Stop": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/sdd-stop-observe.sh\"",
+                "timeout": 30
               }
             ]
           }

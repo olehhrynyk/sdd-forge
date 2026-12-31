@@ -7,6 +7,7 @@ import { ContainerNotRemovedError, engineCouldNotStart, forceRemoveSandboxContai
 import { prepareSandboxCredentials, type SandboxProviderKind, validateHostEnvAllowlist } from "../../sandbox/credentials.ts";
 import { type RemoteNodeTarget, startRemoteRun } from "../../sandbox/remote-node.ts";
 import { readRegularFileBounded, type StagedWorkspace, stageContainerWorkspace } from "../../sandbox/workspace-stage.ts";
+import { withFactoryObserver } from "../../observe-factory.ts";
 import type { FactoryDriverId } from "../../types.ts";
 import { AGENT_ROLE_ENV, INITIATIVE_ENV } from "../decision-guard.ts";
 import { parseModelId } from "../../latest-models.ts";
@@ -15,7 +16,7 @@ import { resolveAllowedMcpTools } from "../harness-check.ts";
 import { classifyWorkerFailure } from "../reliability.ts";
 import { RECORD_IS_KEPT_BY_FACTORY } from "../review-rules.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../types.ts";
-import { formatWatchdogTimeoutError, runWatchedSubprocess, type WatchedSubprocessResult } from "../watchdog.ts";
+import { formatWatchdogTimeoutError, runWatchedSubprocess, type StdoutSink, type WatchedSubprocessResult } from "../watchdog.ts";
 
 export type StructuredReviewIssue = NonNullable<WorkerResult["issues"]>[number];
 
@@ -282,6 +283,7 @@ interface AgentProcess {
   onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void;
   onSpawn?: (pid: number) => void;
   onStdoutLine?: (line: string) => void;
+  stdoutSink?: StdoutSink;
 }
 interface AgentRun extends WatchedSubprocessResult {
   /** What it wrote to `CONTAINER_OUT/<answerFile>`. */
@@ -528,6 +530,7 @@ export class ClaudeCliDriver implements WorkerDriver {
       onStdoutLine: (line) => {
         if (output.push(line) && output.usage) brief.onUsage?.(output.usage);
       },
+      stdoutSink: brief.stdoutSink,
       label: `${brief.role}/${brief.model} (${brief.stage})`,
       env: agentEnv(brief),
     };
@@ -648,6 +651,7 @@ export class CodexCliDriver implements WorkerDriver {
       killGraceMs: brief.killGraceMs,
       onActivity: brief.onActivity,
       onSpawn: brief.onSpawn,
+      stdoutSink: brief.stdoutSink,
       label: `${brief.role}/${explicitModel || "codex-default"} (${brief.stage})`,
       env: agentEnv(brief),
     };
@@ -1229,13 +1233,13 @@ export class MockWorkerDriver implements WorkerDriver {
 export function createDriver(driverId: FactoryDriverId, mockHandler?: MockWorkerHandler): WorkerDriver {
   switch (driverId) {
     case "claude-cli":
-      return new ClaudeCliDriver();
+      return withFactoryObserver(new ClaudeCliDriver());
     case "codex-cli":
-      return new CodexCliDriver();
+      return withFactoryObserver(new CodexCliDriver());
     case "antigravity-cli":
-      return new AntigravityCliDriver();
+      return withFactoryObserver(new AntigravityCliDriver());
     case "openhands":
-      return new OpenHandsDriver();
+      return withFactoryObserver(new OpenHandsDriver());
     case "mock":
     case "in-session":
       return new MockWorkerDriver(mockHandler);

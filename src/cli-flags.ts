@@ -66,7 +66,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
     value: ["root", "runtimes", "spec-engines", "factory", "factory-runner", "context-graph", "packs"],
     toggle: ["all", "replace-existing"],
   },
-  observe: { value: ["path"], toggle: [] },
+  observe: { value: ["path", "source"], toggle: [] },
   goal: {
     value: [
       "id", "root", "title", "goal", "base", "driver", "implementer-driver", "reviewer-driver",

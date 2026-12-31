@@ -47,6 +47,7 @@ Every agent harness has different conventions for skill discovery, slash command
 | **Starting a Stage** | `/sdd-*` (`.claude/commands/`) | `$sdd-*` | `/sdd-*` | `/sdd-*`, or "follow `.agents/skills/<name>/SKILL.md`" |
 | **Subagent Dispatch** | `Agent` tool (`subagent_type`, `model`, `effort`) | `spawn_agent` (`model`, `reasoning_effort`) | `invoke_subagent` | The tool's own, or one after another |
 | **Write Guard**, and for values of reconciled data also for reading | `.claude/settings.json` (`PreToolUse`) | `.codex/hooks.json` (`PreToolUse` on `apply_patch`), after a one-time approval in `/hooks` | `.agent/hooks.json` | None |
+| **Live Observer**, [off by default](../guides/self-improvement-arena.md#watching-while-agents-work) | `.claude/settings.json` (`Stop`) | None in sessions; Factory workers are observed | None in sessions; Factory workers are counted | None |
 | **MCP Servers** | `.mcp.json` | Codex settings | `.agent/plugins/sdd/mcp_config.json` | `.cursor/mcp.json`, `.gemini/settings.json`, `.kiro/settings/mcp.json`; Copilot reads `.mcp.json`; OpenCode and Zed by hand |
 | **Tool-Mapping Sheet** | Not needed | `references/codex-tools.md` | `references/antigravity-tools.md` | None |
 | **Factory Driver** | `claude-cli` | `codex-cli` | `antigravity-cli` | None |

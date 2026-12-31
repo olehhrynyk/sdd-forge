@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 0c74a7eca42f8fdce328c38ec9441d3279a7d569584953751036443c6a4eb88a
-// body-sha256: 3131bb55e1c76d286730ec0050af1861eada5564e313b8e5d36a3c02aa171ff0
+// source-sha256: 30aae44336b21aac0b5de59ce1eb28ab405f1ed6acb7233f10edaeab120e07ed
+// body-sha256: 8c2cc921329cfc41c32a321ee50ae85eaad63f7ee3030dfd5b3400ee1b17e18b
 // bun-version: 1.3.14
 // @bun
 
@@ -404,6 +404,7 @@ function atomicWriteFileSync(filePath, content) {
     throw err;
   }
 }
+var MAX_LOCK_BYTES = 64 * 1024;
 
 // src/spend/ledger.ts
 import path3 from "path";

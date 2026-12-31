@@ -2,22 +2,23 @@
 /**
  * The write guard for sessions opened at the root of this repository, where people and agents extend the framework.
  * `sdd compile` only writes into projects, and the root is none. The guard is the one every product with
- * `governance.protect_checkout` gets.
+ * `governance.protect_checkout` gets. With it comes the hook of the live observer, which is off until a person turns it on.
  *
  *   bun run guard          writes it
  *   bun run guard:check    fails when it is out of date
  */
 import fs from "node:fs";
 import path from "node:path";
-import { CLAUDE_EDIT_TOOLS, CLAUDE_READ_TOOLS, CLAUDE_WORKTREES, claudeHook, CODEX_GUARD_PATH, codexHooksConfig, renderPreToolUseHook } from "../src/adapters/runtimes.ts";
+import { CLAUDE_EDIT_TOOLS, CLAUDE_READ_TOOLS, CLAUDE_STOP_PATH, CLAUDE_WORKTREES, claudeHook, claudeStopHooks, CODEX_GUARD_PATH, codexHooksConfig, renderPreToolUseHook, renderStopObserveHook } from "../src/adapters/runtimes.ts";
 
 const CLAUDE_GUARD_PATH = ".claude/hooks/sdd-pre-tool-use.sh";
 
 export function rootGuardFiles(): Record<string, string> {
   const guarded = (matcher: string) => ({ matcher, hooks: [{ type: "command", command: claudeHook(CLAUDE_GUARD_PATH) }] });
   return {
-    ".claude/settings.json": `${JSON.stringify({ hooks: { PreToolUse: [guarded(CLAUDE_EDIT_TOOLS), guarded(CLAUDE_READ_TOOLS)] }, ...CLAUDE_WORKTREES }, null, 2)}\n`,
+    ".claude/settings.json": `${JSON.stringify({ hooks: { PreToolUse: [guarded(CLAUDE_EDIT_TOOLS), guarded(CLAUDE_READ_TOOLS)], Stop: claudeStopHooks(CLAUDE_STOP_PATH) }, ...CLAUDE_WORKTREES }, null, 2)}\n`,
     [CLAUDE_GUARD_PATH]: renderPreToolUseHook({ id: "claude-code" }, true),
+    [CLAUDE_STOP_PATH]: renderStopObserveHook("bun --no-env-file src/cli.ts"),
     ".codex/hooks.json": codexHooksConfig(),
     [CODEX_GUARD_PATH]: renderPreToolUseHook({ id: "codex" }, true),
   };

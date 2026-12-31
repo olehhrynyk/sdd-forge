@@ -15,6 +15,7 @@ import { checkInputsHygiene } from "../inputs-hygiene.ts";
 import { computeInputsFingerprint } from "../inputs-manifest.ts";
 import { loadProject, resolveEffectiveGates, whyPersonMerges } from "../loader.ts";
 import { checkCrossVendorReview, configuredRoleDriver, configuredRoleDrivers, findModelProblems, lookUpLatest, type RoleFlag, resolveRoleDriver, resolveRoleModel, TOOL_DEFAULT } from "../models.ts";
+import { withFactoryObserver } from "../observe-factory.ts";
 import { captureFactoryFailureReplay } from "../qa-evidence.ts";
 import { runCommand } from "../run-command.ts";
 import { assertContainedDriver, type ContainedExecutionContext, type ContainmentRequest, ContainerNotRemovedError, describeContained, enforcementTierOf, preflightContainedPlan, resolveContainedPolicy, sandboxConfigOf, SandboxUnavailableError } from "../sandbox/contained.ts";
@@ -1262,10 +1263,11 @@ async function runFactoryCore(options: RunFactoryOptions): Promise<FactoryRunRes
   /** Where the edits of `runManagedEdit` are made. */
   const managedEditDirs = new Set<string>();
   /** The outermost layer, so a saved answer is looked up with the same pointers it was given for. */
-  const wrapDriver = (raw: WorkerDriver): WorkerDriver => {
+  const wrapDriver = (given: WorkerDriver): WorkerDriver => {
+    const raw = withFactoryObserver(given); // Also one that somebody else made
     const inner = managed ? withRecordGuard(withReplay(raw)) : withReplay(raw);
     const shared = managed?.contextPointers ?? [];
-    return { id: inner.id, dispatch: (brief) => inner.dispatch(withContainment(shared.length === 0 ? brief : { ...brief, pointers: [...new Set([...brief.pointers, ...shared])] })) };
+    return { id: inner.id, dispatch: (brief) => inner.dispatch(withContainment({ ...brief, observeRepoRoot: brief.observeRepoRoot ?? callerRootDir, ...(shared.length === 0 ? {} : { pointers: [...new Set([...brief.pointers, ...shared])] }) })) };
   };
   const withReplay = (raw: WorkerDriver): WorkerDriver => {
     const full = withinSpendLimit(withChosenModel(raw, withDecisionsKept(limitDriver(raw))));

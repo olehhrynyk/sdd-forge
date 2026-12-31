@@ -115,6 +115,12 @@ const isSystemAlias = (dir: string): boolean => {
  */
 export function assertSafeGlobalStateDir(what: string): string {
   const dir = locateGlobalStateDir();
+  assertNoSymlinkOnPath(dir, what);
+  return dir;
+}
+
+/** Throws when `dir`, or a folder above it, is a symlink or no folder. What is not there yet is fine. */
+export function assertNoSymlinkOnPath(dir: string, what: string): void {
   const ancestors: string[] = [];
   for (let cur = dir; ; cur = path.dirname(cur)) {
     ancestors.push(cur);
@@ -129,7 +135,6 @@ export function assertSafeGlobalStateDir(what: string): string {
     }
     if (!st.isDirectory()) throw new RunError("check-failed", `Expected directory at '${ancestor}' for ${what}.`);
   }
-  return dir;
 }
 
 /** A file in that directory, which has to be an ordinary one when it is there. Makes nothing. */
@@ -149,6 +154,33 @@ export function readSafeGlobalStateFile(name: string, what: string): string | nu
   try {
     if (!fs.fstatSync(fd).isFile()) throw new RunError("check-failed", `Expected regular file for ${what} '${file}'.`);
     return fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * The bytes of an ordinary file, or null when there is none. Throws for a symlink, a folder, a named pipe (which would hold a
+ * plain read up for ever) and for more than `maxBytes`. The errors name no path.
+ */
+export function readPlainFile(file: string, maxBytes: number): Buffer | null {
+  const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
+  let fd: number;
+  try {
+    fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    throw err;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new RunError("check-failed", "Expected a regular file.");
+    if (stat.size > maxBytes) throw new RunError("check-failed", `The file has more than ${maxBytes} bytes.`);
+    // Not more than it had when it was opened: somebody may be adding to it
+    const content = Buffer.alloc(stat.size);
+    let length = 0;
+    for (let read = -1; read !== 0 && length < content.length; length += read) read = fs.readSync(fd, content, length, content.length - length, null);
+    return content.subarray(0, length);
   } finally {
     fs.closeSync(fd);
   }
@@ -200,10 +232,11 @@ function isSameHostPidDead(host: string, pid: number): boolean {
   }
 }
 
+const MAX_LOCK_BYTES = 64 * 1024;
+
 function readLockPayload(lockPath: string): FileLockPayload | null {
   try {
-    const raw = fs.readFileSync(lockPath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<FileLockPayload>;
+    const parsed = JSON.parse(readPlainFile(lockPath, MAX_LOCK_BYTES)?.toString("utf8") ?? "") as Partial<FileLockPayload>;
     if (typeof parsed.heartbeat_at === "number" && typeof parsed.ttl_ms === "number") {
       return {
         host: String(parsed.host ?? ""),

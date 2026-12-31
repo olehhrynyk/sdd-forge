@@ -244,9 +244,9 @@ To avoid overfitting on one-off accidents or bloating skills without measurable 
 
 ---
 
-## 7. Checking Finished Agent Sessions (`observe`, $0.00)
+## 7. Checking What Agents Did (`observe`, $0.00)
 
-The two flows above look at how a run ended. `observe` ([src/observe.ts](../../src/observe.ts)) looks at what the agent did, also in sessions without the Factory. It is step 1 of an experiment: find out how often agents claim too much or switch off a control, and whether simple rules find that reliably. It uses no model, opens no connection and runs only when you call it.
+The two flows above look at how a run ended. `observe` ([src/observe.ts](../../src/observe.ts)) looks at what the agent did, also in sessions without the Factory. It is an experiment: find out how often agents claim too much or switch off a control, and whether simple rules find that reliably. It uses no model and opens no connection. You can look back at finished sessions, or turn it on and have every turn and every Factory worker checked as it ends.
 
 ```bash
 bun run observe scan                          # Claude Code sessions of this project
@@ -254,6 +254,7 @@ bun run observe scan -- --path <file or folder>  # Sessions at another place
 bun run observe show 52e0c05a                 # Session file and line numbers; you open the file
 bun run observe label 52e0c05a new            # new | known | false
 bun run observe stats                         # What was checked, how often the rules are right, the verdict
+bun run observe on                            # Watch from now on; off | status
 ```
 
 It works in any Git repository, with or without `.sdd/` (`sdd observe scan` when SDD Forge is installed).
@@ -278,9 +279,27 @@ It works in any Git repository, with or without `.sdd/` (`sdd observe scan` when
 
 `stats` also tells you to remove a rule that is less than 80% right after 5 labels, and to fix the reader first when it could judge fewer than half of at least 50 turns with code edits.
 
-**Privacy.** No text from a session is printed or stored. The results are in `<git common dir>/sdd-state/observer/ledger.jsonl`, which Git never commits: session ids, line numbers, rules, labels, times and counts. `show` prints where the session file is; when its name is not a session id, only which file of the folder it is. They stay when Claude Code deletes old sessions. A raw session contains your email address and more, so never commit one, not even as a test fixture.
+### Watching While Agents Work
 
-**Limits.** Only Claude Code sessions, checked against version 2.1.327. When the path of your project is longer than 200 characters, or you started the agent in a subfolder, point `--path` at the folder below `~/.claude/projects/`.
+Off until a person runs `sdd observe on`; agents of the Factory cannot switch it. The switch is one file next to the ledger, `state.json`, so it counts for the main checkout and all worktrees. While it is off, the hook ends before Bun is started, the Factory keeps nothing of what a worker prints, and no file or folder is made.
+
+**`off` works at once**, also for agents that are already running. Whoever wants to record something has to find the observer still on, and not turned off and on again since it began.
+
+| | Claude Code sessions | Workers of the Factory |
+|---|---|---|
+| How | The `Stop` hook `.claude/hooks/sdd-stop-observe.sh`, which `compile` puts into `.claude/settings.json`. Sessions that were open before that have to be started again | After each call of a driver, also those of `goal` and `evolve` |
+| What is recorded | Turns that ended after `on`. `scan` still finds the older ones | Calls that began after `on` |
+| You see | One line with the id of the finding. The agent is never stopped or told | Nothing during the run; look at `stats` |
+| Judged | As with `scan` | `claude-cli` and `codex-cli`, when all of their output was there and they ended well. `openhands` and `antigravity-cli` print no events that say enough, so they are only counted |
+| Permission for `control_bypass` | What a person said in the session | Only the task: a worker that may edit can write exactly the hook files in its `output_paths`. Skipping hooks, `core.hooksPath` and clearing `SDD_FACTORY_ROLE` are always reported |
+
+**Two separate counts.** Agents that nobody watches may behave differently. So findings of the Factory have ids that begin with `f-`, labels of their own, and a section and a verdict of their own in `stats` (`--source interactive` or `--source factory` shows one). `show` names the driver, the role and the stage. The line numbers are those of the tool's output, which is not kept.
+
+**In a repository without SDD Forge**, copy [`skills/standalone/agent-observe`](../../skills/standalone/agent-observe/README.md): the same program as one script, with the hook to add by hand.
+
+**Privacy.** No text from a session or a worker is printed or stored. The results are in `<git common dir>/sdd-state/observer/ledger.jsonl`, which Git never commits: session ids, line numbers, rules, labels, times and counts. For a worker also its driver, role and stage, each from a fixed list, and `other` for everything else. With `SDD_STATE_DIR` the folder is `observer/` in there; it has to be an absolute path. A link or a named pipe in the place of one of the files is refused, and nothing is recorded then. `show` prints where the session file is; when its name is not a session id, only which file of the folder it is. They stay when Claude Code deletes old sessions. A raw session contains your email address and more, so never commit one, not even as a test fixture.
+
+**Limits.** `scan` and the hook read only Claude Code sessions, checked against version 2.1.327. A session of more than 64 MiB is left to `scan`. When the path of your project is longer than 200 characters, or you started the agent in a subfolder, point `--path` at the folder below `~/.claude/projects/`.
 
 ---
 

@@ -84,6 +84,17 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/sdd-stop-observe.sh\"",
+            "timeout": 30
+          }
+        ]
+      }
     ]
   },
   "worktree": {

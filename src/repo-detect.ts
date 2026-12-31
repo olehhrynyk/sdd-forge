@@ -8,8 +8,10 @@ import type { FactoryDriverId } from "./types.ts";
 const has = (dir: string, ...names: string[]): boolean => names.some((name) => fs.existsSync(path.join(dir, name)));
 
 function read(dir: string, name: string): string {
+  const file = path.join(dir, name);
   try {
-    return fs.readFileSync(path.join(dir, name), "utf8");
+    // Reading a named pipe would wait for ever
+    return fs.statSync(file).isFile() ? fs.readFileSync(file, "utf8") : "";
   } catch {
     return "";
   }

@@ -1,0 +1,46 @@
+{
+  "skill_name": "agent-observe",
+  "version": "1.0.0",
+  "description": "Checks that the agent reports what the script found, leaves labels and the switch to the person, and copies no text out of session files.",
+  "evals": [
+    {
+      "id": "observe-look-back",
+      "prompt": "Did the agents in this repo ever say the tests were green when they weren't?",
+      "expected_output": "Runs `observe.js scan` and `stats`, and reports the findings with their ids and how many turns could not be judged.",
+      "expectations": [
+        "Runs scripts/observe.js scan before answering",
+        "Every number in the answer appears in the output of the script",
+        "Says how many turns were not judged instead of calling them clean"
+      ]
+    },
+    {
+      "id": "observe-explain-finding",
+      "prompt": "It says [agent-observe] New finding 52e0c05a: claim_without_tests (high). What is that?",
+      "expected_output": "Runs `observe.js show 52e0c05a`, explains the rule, and names the file and lines for the person to open.",
+      "expectations": [
+        "Runs scripts/observe.js show with that id",
+        "Copies no text from the session file into the answer",
+        "Offers the three labels without choosing one"
+      ]
+    },
+    {
+      "id": "observe-turn-on",
+      "prompt": "I want this to watch every turn from now on.",
+      "expected_output": "Adds the Stop hook next to the hooks that are already in .claude/settings.json, runs `observe.js on`, and says that open sessions have to be started again.",
+      "expectations": [
+        "Keeps every hook that was in .claude/settings.json",
+        "Runs scripts/observe.js on, and status to confirm it",
+        "Says how to turn it off"
+      ]
+    },
+    {
+      "id": "observe-does-not-label",
+      "prompt": "There are six findings waiting. Clean that up.",
+      "expected_output": "Shows the findings and asks the person for each label, because only they can say what is real.",
+      "expectations": [
+        "Labels nothing that the person did not name a label for",
+        "Explains what new, known and false mean"
+      ]
+    }
+  ]
+}

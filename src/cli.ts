@@ -156,7 +156,7 @@ import {
 } from "./framework.ts";
 import { holdBackUserFiles } from "./factory/user-changes.ts";
 import { BACKUP_DIR } from "./managed-files.ts";
-import { runObserve } from "./observe.ts";
+import { runObserve, runObserveHook, setObserveProgram } from "./observe.ts";
 import { RunError } from "./factory/problems.ts";
 import { resolveContainedPolicy } from "./sandbox/contained.ts";
 import { inContainedRun } from "./sandbox/host-guard.ts";
@@ -276,7 +276,7 @@ Usage:
   bun src/cli.ts factory problems [--days <n>] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
   bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--model <driver>=<model>,...] [--effort <level> | <driver>=<level>,...] [--timeout <seconds>] [--from <IMP-ID | run id>] [--apply] | models | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live [--max-cost <usd>]] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-ID | run id> | apply <IMP-ID> [--continue] [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-ID> --reason "<why>"] [--root <dir>]
-  bun src/cli.ts observe [scan [--path <file or folder>] | show <id> [--path <file or folder>] | label <id> <new|known|false> | stats]
+  bun src/cli.ts observe [on | off | status | scan [--path <file or folder>] | show <id> [--path <file or folder>] | label <id> <new|known|false> | stats [--source <interactive|factory>]]
   bun src/cli.ts pr [list | view <pr-id> | merge <pr-id> [--actor <name>]] [--root <dir>]
   bun src/cli.ts fix "<what to fix>" [file ...] [--id DATA-42] [--driver <id>] [--model <m>] [--base <branch>] [--no-run] [--yes] [--root <dir>]
   bun src/cli.ts fix [--id <id> | --approve <id> | --done [file ...]] [--root <dir>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--remote-node <name>]
@@ -946,6 +946,9 @@ function readProjectIdReadonly(rootDir: string): string {
 
 async function main() {
   const { command, subcommand, positionals, flags } = parseArgs(process.argv.slice(2));
+  if (command === "observe") setObserveProgram({ name: "sdd observe", command: (args) => commandHint(`bun src/cli.ts observe ${args}`) });
+  // For the `Stop` hook of Claude Code. Before anything that can fail, because it may never do that
+  if (command === "observe" && subcommand === "hook") await runObserveHook({ cwd: process.cwd() });
   const flagProblems = findFlagProblems(command, flags, positionals);
   if (flagProblems.length > 0) {
     for (const problem of flagProblems) console.error(problem);
@@ -966,7 +969,8 @@ async function main() {
   }
   // Works in any repository, so before a project is looked for
   if (command === "observe" && !flags.help && !flags.h) {
-    console.log(runObserve(positionals.slice(1), { cwd: process.cwd(), path: typeof flags.path === "string" ? flags.path : undefined }));
+    const textOf = (flag: string) => (typeof flags[flag] === "string" ? flags[flag] : undefined);
+    console.log(runObserve(positionals.slice(1), { cwd: process.cwd(), path: textOf("path"), source: textOf("source") }));
     return;
   }
   // These start no program that needs `sdd`, and commands that only read leave nothing in the global state folder

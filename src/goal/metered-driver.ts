@@ -5,6 +5,7 @@ import { notInstalled, RunError } from "../factory/problems.ts";
 import { HEAVY_LEASE_ENV, type ResourceGovernor, type ResourceLeaseHandle } from "../factory/resource-governor.ts";
 import type { WorkerBrief, WorkerDriver, WorkerResult } from "../factory/types.ts";
 import { captureWorktreeTreeSha } from "../factory/worktree.ts";
+import { withFactoryObserver } from "../observe-factory.ts";
 import { type LimitOrigin, SpendLimit, SpendLimitReached } from "../spend/limit.ts";
 import { isPaidDriver, type MeterContext, meterDriver, type MeteredBrief, type SettledAttempt } from "../spend/meter.ts";
 import { canonicalJson, sha256Text } from "./spec.ts";
@@ -144,7 +145,9 @@ export function createGoalMeteredDriver(options: GoalMeteredDriverOptions): Work
   const { driver, store, runId, planRevision, initiativeId, limitUsd, governor, signal, unattendedGuard } = options;
   const groupId = options.groupId ?? DEFAULT_GROUP_ID;
   const work: MeterContext = { source: "factory", ...options.ledger, initiative: initiativeId };
-  const metered = meterDriver(driver, work);
+  // The agent may work in a throwaway copy. What it is observed for belongs to the repository of the goal
+  const observed = withFactoryObserver(driver);
+  const metered = meterDriver({ id: driver.id, dispatch: (brief) => observed.dispatch({ ...brief, observeRepoRoot: brief.observeRepoRoot ?? options.ledger.rootDir }) }, work);
   /** Only what costs money is counted there. The operator's stop is for every call. */
   const sharedGuard = isPaidDriver(driver.id) ? unattendedGuard : undefined;
   const calls = callsOf(store);

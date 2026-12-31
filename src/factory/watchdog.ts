@@ -4,6 +4,12 @@ import path from "node:path";
 
 export type WatchdogTimeoutKind = "silence" | "wall";
 
+/** Gets all of stdout as it arrives. `end` is only called when nothing of it is missing. */
+export interface StdoutSink {
+  write: (text: string) => void;
+  end: () => void;
+}
+
 export interface WatchedSubprocessOptions {
   cwd: string;
   timeoutMs: number;
@@ -35,6 +41,8 @@ export interface WatchedSubprocessOptions {
   onActivity?: (snap: { lastActivityEpochMs: number; elapsedMs: number }) => void;
   /** Called with every complete line of stdout as it arrives, also when the process is stopped later. */
   onStdoutLine?: (line: string) => void;
+  /** Another reader of stdout. Whatever it throws changes nothing. */
+  stdoutSink?: StdoutSink;
   /** Minimum interval in ms between `onActivity` callback invocations (default: 1500ms). */
   activityCallbackIntervalMs?: number;
   /** Optional callback invoked immediately after spawn with child PID. */
@@ -169,7 +177,15 @@ async function readStreamWithActivity(
   maxChars: number,
   onActivity: () => void,
   onLine?: (line: string) => void,
+  sink?: StdoutSink,
 ): Promise<string> {
+  const tellSink = (tell: (sink: StdoutSink) => void) => {
+    try {
+      if (sink) tell(sink);
+    } catch {
+      sink = undefined;
+    }
+  };
   if (!stream || typeof stream === "number") return "";
   const reader = stream.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: false });
@@ -189,6 +205,7 @@ async function readStreamWithActivity(
         onActivity();
         const chunk = decoder.decode(value, { stream: true });
         if (chunk.length > 0) {
+          tellSink((s) => s.write(chunk));
           passLines(chunk);
           acc += chunk;
           if (acc.length > maxChars) {
@@ -198,6 +215,8 @@ async function readStreamWithActivity(
       }
     }
     const trailing = decoder.decode();
+    if (trailing.length > 0) tellSink((s) => s.write(trailing));
+    tellSink((s) => s.end());
     if (trailing.length > 0) {
       passLines(trailing);
       acc += trailing;
@@ -366,7 +385,7 @@ export async function runWatchedSubprocess(
     }, killGraceMs);
   };
 
-  const stdoutPromise = readStreamWithActivity(proc.stdout, maxOutputChars, markActivity, options.onStdoutLine);
+  const stdoutPromise = readStreamWithActivity(proc.stdout, maxOutputChars, markActivity, options.onStdoutLine, options.stdoutSink);
   const stderrPromise = readStreamWithActivity(proc.stderr, maxOutputChars, markActivity);
 
   const progressTimer =

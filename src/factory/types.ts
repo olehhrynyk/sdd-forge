@@ -1,6 +1,7 @@
 import type { ContainedExecutionContext } from "../sandbox/contained.ts";
 import type { SandboxConfig } from "../sandbox/runner.ts";
 import type { Problem, ProblemCode } from "./problems.ts";
+import type { StdoutSink } from "./watchdog.ts";
 import type { AutonomyRung, FactoryDriverId, FactoryMcpPolicyConfig, PullRequestRecord, ReviewIssue, SddTask } from "../types.ts";
 
 export interface OpenQuestionRef {
@@ -76,6 +77,12 @@ export interface WorkerBrief {
   sharesLimitWith?: number;
   /** What the call has used so far, for tools that say so while they work. */
   onUsage?: (usage: TokenUsage) => void;
+  /** One start of a tool. A repeated call has another one. */
+  attemptId?: string;
+  /** The repository the work belongs to, when `cwd` is a copy of it. Only for `sdd observe`, on this computer: no agent is told. */
+  observeRepoRoot?: string;
+  /** Set by `withFactoryObserver`, also as the sign that this call is observed already. */
+  stdoutSink?: StdoutSink;
 }
 
 export interface TokenUsage {

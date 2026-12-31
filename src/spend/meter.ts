@@ -24,7 +24,6 @@ export interface SettledAttempt {
  */
 export interface MeteredBrief extends WorkerBrief {
   effectId?: string;
-  attemptId?: string;
   /** Asked before the tool starts. Throws when there is no money for it, otherwise says how much it may use. */
   onAttemptStart?: () => number | undefined;
   /** Called once for every attempt. */

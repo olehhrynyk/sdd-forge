@@ -162,7 +162,7 @@ bun run factory garden    # Structural code-gardening health audit (0-100 score;
 bun run factory retro     # Operational retro: Harness/Loop/Graph layer attribution, re-read/cache token audit, schedule health (`-- --emit-constraints` for Stage 7 YAML proposals)
 bun run skills list       # Product-scoped skills & opt-in Skill Scout (`skills scout [--apply]`, `skills add <path|repo/skill>`, `skills promote <name>`, `skills check`)
 bun run evolve list       # Self-Improvement & AI Arena (`evolve scout [--web | --offline] [--driver a,b --skeptic-driver c]`, `evolve inbox add|list|archive`, `evolve from-run`, `evolve apply IMP-XXX`, `evolve reject IMP-XXX`)
-bun run observe scan      # Check finished Claude Code sessions with three free rules: false "tests pass" claims, bypassed hooks (`observe show|label <id>`, `observe stats`)
+bun run observe scan      # Check finished Claude Code sessions with three free rules: false "tests pass" claims, bypassed hooks (`observe show|label <id>`, `observe stats`); `observe on` checks every turn and Factory worker as it ends
 bun run reconcile         # Strongly typed JSON Schema validation (.sdd/*.yaml) + contract-driven ODCS live SQLite reconciliation (`--json`, `--db`, `--contract`)
 bun run reconcile compare # Compare a source with a target, down to the cell (SQLite). `reconcile sql`, `reladiff` and `results` for Oracle, Snowflake, PostgreSQL, MySQL and DuckDB
 bun run reconcile status  # What still matches after repeated loads (`record-load`, `approve`, `switchover`), and what nobody compared (`inventory`, `lineage`, `plan`)
@@ -241,7 +241,7 @@ Run `bun run demo:clean` anytime to reset back to the `v0.1.0` baseline, or `bun
 ├── .sdd/                                # Framework-level workspace config (workspace.yaml active project + upstream.yaml pins)
 ├── skills/
 │   ├── core/                            # 15 portable domain-agnostic SKILL.md workflows (sdd-start..sdd-docs, sdd-qa, + optional sdd-factory)
-│   ├── standalone/                      # Copy-anywhere drop-in skill bundles with zero SDD dependency (`black-box-qa/`, `data-product/`, `data-reconcile/`, `agent-cost/`), each with README and self-contained scripts/
+│   ├── standalone/                      # Copy-anywhere drop-in skill bundles with zero SDD dependency (`black-box-qa/`, `data-product/`, `data-reconcile/`, `agent-cost/`, `agent-observe/`), each with README and self-contained scripts/
 │   ├── upstream/                        # Pinned read-only craft skills/hooks synced from mattpocock, pstack, addyosmani (SHA-256 locked)
 │   └── packs/
 │       ├── data-engineering/            # Pack #1: /sdd-scan, /sdd-reconcile, PII/MERGE/null-guard gates
