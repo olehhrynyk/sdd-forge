@@ -76,3 +76,6 @@ e2e/results/
 ~$*.ppt*
 
 .gstack/
+
+__pycache__/
+*.py[cod]

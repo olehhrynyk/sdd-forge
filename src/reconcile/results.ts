@@ -62,7 +62,13 @@ export function readResult(content: string, mapping: Mapping, group: Group, what
       continue;
     }
     if (parts.has(part)) throw new ResultError(`${what} has a line twice. Is it the result of one run?`);
-    parts.set(part, Object.fromEntries(numbers.map((n) => [n![1]!, n![2]!.trim()])));
+    const record: Record<string, string> = {};
+    for (const match of numbers) {
+      const key = match![1]!;
+      if (Object.hasOwn(record, key)) throw new ResultError(`${what} has the measurement '${key}' twice on line ${i + 2}.`);
+      record[key] = match![2]!.trim();
+    }
+    parts.set(part, record);
   }
   throw new ResultError(`${what} is not complete: the last line is missing. Many clients show only the first lines, so export all of them.`);
 }

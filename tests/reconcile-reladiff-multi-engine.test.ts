@@ -169,11 +169,11 @@ describe("the queries", () => {
 
   test("dates, slices and names are in the words of each database", () => {
     const expected: Record<string, string[]> = {
-      oracle: [`TO_CHAR("DAY", 'YYYY-MM-DD')`, `TO_CHAR("AT", 'YYYY-MM-DD HH24:MI:SS')`, `TO_CHAR("DAY", 'YYYY-MM')`, 'FROM "S"."ORDERS"', "FROM DUAL"],
-      snowflake: [`TO_VARCHAR("DAY", 'YYYY-MM-DD')`, `TO_CHAR("DAY", 'YYYY-MM')`, 'FROM "S"."ORDERS"'],
-      postgres: [`TO_CHAR("day", 'YYYY-MM-DD')`, `TO_CHAR("at", 'YYYY-MM-DD HH24:MI:SS')`, `RTRIM(CAST("code" AS text))`, 'FROM "s"."orders"'],
-      mysql: ["DATE_FORMAT(`day`, '%Y-%m-%d')", "DATE_FORMAT(`at`, '%Y-%m-%d %H:%i:%s')", "DATE_FORMAT(`day`, '%Y-%m')", "FROM `s`.`orders`", "CONCAT("],
-      duckdb: [`STRFTIME(CAST("day" AS TIMESTAMP), '%Y-%m-%d')`, `STRFTIME(CAST("at" AS TIMESTAMP), '%Y-%m-%d %H:%M:%S')`, 'FROM "s"."orders"'],
+      oracle: [`TO_CHAR("DAY", 'YYYY-MM-DD')`, `TO_CHAR("AT", 'YYYY-MM-DD HH24:MI:SS.FF6')`, `TO_CHAR("DAY", 'YYYY-MM')`, 'FROM "S"."ORDERS"', "FROM DUAL"],
+      snowflake: [`TO_VARCHAR("DAY", 'YYYY-MM-DD')`, `TO_VARCHAR("AT", 'YYYY-MM-DD HH24:MI:SS.FF6')`, `TO_CHAR("DAY", 'YYYY-MM')`, 'FROM "S"."ORDERS"'],
+      postgres: [`TO_CHAR("day", 'YYYY-MM-DD')`, `TO_CHAR("at", 'YYYY-MM-DD HH24:MI:SS.US')`, `RTRIM(CAST("code" AS text))`, 'FROM "s"."orders"'],
+      mysql: ["DATE_FORMAT(`day`, '%Y-%m-%d')", "DATE_FORMAT(`at`, '%Y-%m-%d %H:%i:%s.%f')", "DATE_FORMAT(`day`, '%Y-%m')", "FROM `s`.`orders`", "CONCAT("],
+      duckdb: [`STRFTIME(CAST("day" AS TIMESTAMP), '%Y-%m-%d')`, `STRFTIME(CAST("at" AS TIMESTAMP), '%Y-%m-%d %H:%M:%S.%f')`, 'FROM "s"."orders"'],
     };
     for (const [engine, texts] of Object.entries(expected)) {
       const sql = sqlOf(engine as Engine);

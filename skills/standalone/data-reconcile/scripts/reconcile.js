@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 1a386c83b8fae60773aa1f56ad169819afa24eab2edb9712bee1f33b0acd6cd1
-// body-sha256: 70c91f1a7741348cc05f39910dcabc83f2e00d8c5100fbcaced1a09f0a469be3
+// source-sha256: fd0ef1ba585c63cfe11f52df3f98abad2f33df1cc1662e720ba9ee30d466d9c2
+// body-sha256: fd26af6c4ee862d7bcda83d833a3300502107c60e519c9bed3650e61c677fe41
 // bun-version: 1.3.14
 // @bun
 
@@ -1746,10 +1746,11 @@ function showDuration(ms) {
 var SERVER_ENGINES = ["oracle", "snowflake", "postgres", "mysql", "duckdb"];
 var PART = /^(?:"((?:[^"\p{Cc}]|"")+)"|([\p{L}_][\p{L}\p{N}_$#]*))/u;
 var BACKTICKS = /^`((?:[^`\p{Cc}]|``)+)`/u;
+var asciiLower = (text) => text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
 function fold(name, engine) {
   if (engine === "oracle" || engine === "snowflake")
     return name.toUpperCase();
-  return engine === "postgres" ? name.replace(/[A-Z]+/g, (letters) => letters.toLowerCase()) : name;
+  return engine === "postgres" ? asciiLower(name) : name;
 }
 var carryName = (name, from, to) => from !== to && PLAIN[from].test(name) ? fold(name, to) : name;
 function parseName(text, engine) {
@@ -1773,8 +1774,8 @@ var quoteName = (parts, engine) => {
   const sign = engine === "mysql" ? "`" : '"';
   return parts.map((p) => `${sign}${p.replaceAll(sign, sign + sign)}${sign}`).join(".");
 };
-var nameKey = (parts, engine) => JSON.stringify(engine === "sqlite" || engine === "duckdb" ? parts.map((p) => p.toLowerCase()) : parts);
-var plainKey = (name, engine) => engine === "sqlite" || engine === "duckdb" || engine === "mysql" ? name.toLowerCase() : name;
+var nameKey = (parts, engine) => JSON.stringify(engine === "sqlite" ? parts.map((p) => p.toLowerCase()) : engine === "duckdb" ? parts.map(asciiLower) : parts);
+var plainKey = (name, engine) => engine === "duckdb" ? asciiLower(name) : engine === "sqlite" || engine === "mysql" ? name.toLowerCase() : name;
 var ANY_CASE = /^[\p{L}_][\p{L}\p{N}_$#]*$/u;
 var PLAIN = { sqlite: ANY_CASE, duckdb: ANY_CASE, mysql: ANY_CASE, oracle: /^[A-Z_][A-Z0-9_$#]*$/, snowflake: /^[A-Z_][A-Z0-9_$#]*$/, postgres: /^[a-z_][a-z0-9_$#]*$/ };
 var showName = (parts, engine) => parts.map((p) => PLAIN[engine].test(p) ? p : quoteName([p], engine)).join(".");
@@ -2181,8 +2182,15 @@ function isMeasured(check, parts) {
       return isAmount(numbers.value);
     if (!isCount(numbers.rows))
       return false;
-    if (check.kind === "counts")
-      return check.table.key.length === 0 || isCount(numbers.keys) || BigInt(numbers.rows) === 0n && isAmount(numbers.keys ?? "");
+    if (check.kind === "counts") {
+      if (check.table.key.length === 0)
+        return true;
+      if (numbers.keys === undefined)
+        return false;
+      if (BigInt(numbers.rows) === 0n)
+        return numbers.keys.trim() === "" || numbers.keys.trim() === "0";
+      return isCount(numbers.keys);
+    }
     return check.kind !== "totals" || check.total.sum.every((_, i) => isAmount(numbers[`sum${i + 1}`]));
   });
 }
@@ -2323,14 +2331,15 @@ function renderReport(report) {
 var DIGITS = 12;
 var HEX = "X".repeat(DIGITS);
 var bars = (parts, between = " ") => parts.join(`${between}|| `);
-var ISO = { date: "YYYY-MM-DD", timestamp: "YYYY-MM-DD HH24:MI:SS" };
+var ISO_FF6 = { date: "YYYY-MM-DD", timestamp: "YYYY-MM-DD HH24:MI:SS.FF6" };
+var ISO_US = { date: "YYYY-MM-DD", timestamp: "YYYY-MM-DD HH24:MI:SS.US" };
 var isoSlice = (size) => "YYYY-MM-DD".slice(0, dateLength(size));
 var PERCENT_SLICES = { year: "%Y", month: "%Y-%m", day: "%Y-%m-%d" };
 var textWith = (formats, format, plain) => (c, type) => type === "char" ? `RTRIM(${plain(c)})` : formats[type] ? format(c, formats[type]) : plain(c);
 var exact = (text) => `CONVERT(${text} USING utf8mb4) COLLATE utf8mb4_0900_bin`;
 var DIALECTS = {
   oracle: {
-    text: (c, type) => type === "char" ? `RTRIM(${c})` : ISO[type] ? `TO_CHAR(${c}, '${ISO[type]}')` : `TO_CHAR(${c})`,
+    text: (c, type) => type === "char" ? `RTRIM(${c})` : ISO_FF6[type] ? `TO_CHAR(${c}, '${ISO_FF6[type]}')` : `TO_CHAR(${c})`,
     slice: (c, size) => `TO_CHAR(${c}, '${isoSlice(size)}')`,
     number: (e) => `TO_CHAR(${e}, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''')`,
     concat: bars,
@@ -2339,7 +2348,7 @@ var DIALECTS = {
     noTable: " FROM DUAL"
   },
   snowflake: {
-    text: (c, type) => type === "char" ? `RTRIM(${c})` : ISO[type] ? `TO_VARCHAR(${c}, '${ISO[type]}')` : `TO_VARCHAR(${c})`,
+    text: (c, type) => type === "char" ? `RTRIM(${c})` : ISO_FF6[type] ? `TO_VARCHAR(${c}, '${ISO_FF6[type]}')` : `TO_VARCHAR(${c})`,
     slice: (c, size) => `TO_CHAR(${c}, '${isoSlice(size)}')`,
     number: (e) => `COALESCE(TO_VARCHAR(${e}), '')`,
     concat: bars,
@@ -2348,7 +2357,7 @@ var DIALECTS = {
     noTable: ""
   },
   postgres: {
-    text: textWith(ISO, (c, format) => `TO_CHAR(${c}, '${format}')`, (c) => `CAST(${c} AS text)`),
+    text: textWith(ISO_US, (c, format) => `TO_CHAR(${c}, '${format}')`, (c) => `CAST(${c} AS text)`),
     slice: (c, size) => `TO_CHAR(${c}, '${isoSlice(size)}')`,
     number: (e) => `COALESCE(CAST(${e} AS text), '')`,
     concat: bars,
@@ -2357,7 +2366,7 @@ var DIALECTS = {
     noTable: ""
   },
   mysql: {
-    text: (c, type) => exact(textWith({ date: "%Y-%m-%d", timestamp: "%Y-%m-%d %H:%i:%s" }, (x, format) => `DATE_FORMAT(${x}, '${format}')`, (x) => x)(c, type)),
+    text: (c, type) => exact(textWith({ date: "%Y-%m-%d", timestamp: "%Y-%m-%d %H:%i:%s.%f" }, (x, format) => `DATE_FORMAT(${x}, '${format}')`, (x) => x)(c, type)),
     slice: (c, size) => exact(`DATE_FORMAT(${c}, '${PERCENT_SLICES[size]}')`),
     number: (e) => `COALESCE(CAST(${e} AS CHAR), '')`,
     concat: (parts, between = " ") => `CONCAT(${parts.join(`,${between}`)})`,
@@ -2366,7 +2375,7 @@ var DIALECTS = {
     noTable: ""
   },
   duckdb: {
-    text: textWith({ date: "%Y-%m-%d", timestamp: "%Y-%m-%d %H:%M:%S" }, (c, format) => `STRFTIME(CAST(${c} AS TIMESTAMP), '${format}')`, (c) => `CAST(${c} AS VARCHAR)`),
+    text: textWith({ date: "%Y-%m-%d", timestamp: "%Y-%m-%d %H:%M:%S.%f" }, (c, format) => `STRFTIME(CAST(${c} AS TIMESTAMP), '${format}')`, (c) => `CAST(${c} AS VARCHAR)`),
     slice: (c, size) => `STRFTIME(CAST(${c} AS TIMESTAMP), '${PERCENT_SLICES[size]}')`,
     number: (e) => `COALESCE(CAST(${e} AS VARCHAR), '')`,
     concat: bars,
@@ -2569,7 +2578,7 @@ function mysqlDictionary(owners) {
   };
 }
 function duckdbDictionary(owners) {
-  const inSchemas = "database_name = CURRENT_DATABASE() AND schema_name IN";
+  const inSchemas = "database_name = CURRENT_DATABASE() AND TRANSLATE(schema_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') IN";
   const key = (type, kind, extra = {}) => ({
     item: "key",
     values: { OWNER: "K.schema_name", OBJECT_NAME: "K.table_name", KIND: `'${kind}'`, PART: "K.constraint_column_names[K.pos]", POS: "CAST(K.pos AS VARCHAR)", DETAIL: "CAST(K.constraint_index AS VARCHAR)", ...extra },
@@ -2616,7 +2625,8 @@ function writeInventorySql(schemas, engine = "oracle") {
     throw new InputError("The list needs at least one schema: 'source.schemas' in the mapping, or --schemas.");
   if (engine === "oracle")
     return writeOracleInventorySql(schemas);
-  const owners = [...schemas].sort().map((s) => nameText(s, engine)).join(", ");
+  const foldedSchemas = engine === "duckdb" ? [...new Set(schemas.map(asciiLower))] : schemas;
+  const owners = [...foldedSchemas].sort().map((s) => nameText(s, engine)).join(", ");
   const { items, position, notes } = { postgres: postgresDictionary, mysql: mysqlDictionary, duckdb: duckdbDictionary, snowflake: snowflakeDictionary }[engine](owners);
   const select2 = ({ item, values, from, distinct }) => `SELECT ${distinct ? "DISTINCT " : ""}${FIELDS.map((f) => `${f === "ITEM" ? quoteText(item) : values[f] ?? "''"} AS ${f}`).join(`,
   `)}${from ? `
@@ -2740,16 +2750,22 @@ function parseInventory(content, what, expectedSchemas, expectedEngine = "oracle
   if (expectedEngine !== "any" && engine !== expectedEngine)
     throw new InputError(`${what} is a list of ${DATABASE_NAMES[engine]}, and the source is ${expectedEngine === "sqlite" ? "SQLite" : DATABASE_NAMES[expectedEngine]}. Write the query again and run it.`);
   const database = read[end].REF_OWNER;
-  if (database && expectedDatabase !== undefined && nameKey([database], engine) !== nameKey([expectedDatabase], engine))
-    throw new InputError(`${what} is a list of the database ${database}, not of ${expectedDatabase}. Run the query there.`);
+  if (expectedDatabase !== undefined) {
+    if (!database)
+      throw new InputError(`${what} does not say which database it came from, and the mapping requires ${expectedDatabase}. Write the query again and run it.`);
+    if (nameKey([database], engine) !== nameKey([expectedDatabase], engine))
+      throw new InputError(`${what} is a list of the database ${database}, not of ${expectedDatabase}. Run the query there.`);
+  }
   let schemas = [];
   try {
     schemas = token.split(",").map(decodeURIComponent);
   } catch {
     malformed(end + 1);
   }
-  if (expectedSchemas && schemaToken(expectedSchemas) !== schemaToken(schemas))
+  const canonicalSchemas = (names) => schemaToken(engine === "duckdb" ? [...new Set(names.map(asciiLower))] : names);
+  if (expectedSchemas && canonicalSchemas(expectedSchemas) !== canonicalSchemas(schemas))
     throw new InputError(`${what} is the list of other schemas (${schemas.join(", ")}), not of ${expectedSchemas.join(", ")}. Write the query again and run it.`);
+  const allowedSchemaKeys = new Set(schemas.map((s) => nameKey([s], engine)));
   const objects = new Map;
   const keyOf = (name, kind) => JSON.stringify([name, kind]);
   const add2 = (name, kind) => {
@@ -2764,7 +2780,7 @@ function parseInventory(content, what, expectedSchemas, expectedEngine = "oracle
   for (const [i, r] of list.entries()) {
     if (!ITEMS.includes(r.ITEM) || r.OWNER === "" || r.OBJECT_NAME === "")
       malformed(i + 1);
-    if (!["dependency", "link"].includes(r.ITEM) && !schemas.includes(r.OWNER))
+    if (!["dependency", "link"].includes(r.ITEM) && !allowedSchemaKeys.has(nameKey([r.OWNER], engine)))
       malformed(i + 1);
     const name = [r.OWNER, r.OBJECT_NAME];
     if (r.ITEM === "object" || r.ITEM === "job" || r.ITEM === "link")
@@ -4162,6 +4178,8 @@ class Side:
         return ".".join(sign + part + sign for part in parts)
 
     def fold(self, column):
+        if self.engine == "duckdb":
+            return re.sub(r"[A-Z]+", lambda m: m.group(0).lower(), column)
         return column.lower() if self.engine in ANY_CASE else column
 
     def text(self, value):
@@ -4175,12 +4193,17 @@ class Side:
         path = tuple(path)
         if len(path) == 3 and self.engine in CURRENT_DATABASE:
             current = self.query(CURRENT_DATABASE[self.engine])[0][0]
-            if current == path[0] or (self.engine == "duckdb" and str(current).lower() == path[0].lower()):
+            if current == path[0] or (self.engine == "duckdb" and self.fold(str(current)) == self.fold(path[0])):
                 path = path[1:]
         self.name(*path)
         if self.engine == "duckdb":
             schema = path[-2] if len(path) > 1 else "main"
-            found = self.query("SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = %s AND LOWER(table_schema) = LOWER(%s) AND LOWER(table_name) = LOWER(%s)" % (self.text(path[0]) if len(path) == 3 else "CURRENT_DATABASE()", self.text(schema), self.text(path[-1])))
+            found = self.query(
+                "SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = %s "
+                "AND TRANSLATE(table_schema, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = %s "
+                "AND TRANSLATE(table_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = %s"
+                % (self.text(path[0]) if len(path) == 3 else "CURRENT_DATABASE()", self.text(self.fold(schema)), self.text(self.fold(path[-1])))
+            )
             if len(found) == 1:
                 path = path[:-2] + found[0]
         rows = self.query(self.db.select_table_schema(path))
@@ -4351,8 +4374,18 @@ class Table:
         plan, source, target = self.plan, self.source, self.target
         if self.source_columns is None or self.target_columns is None:
             raise NotCompared("no-table")
-        before = {source.fold(c.name): c for c in self.source_columns}
-        after = {target.fold(c.name): c for c in self.target_columns}
+        before = {}
+        for c in self.source_columns:
+            folded = source.fold(c.name)
+            if folded in before:
+                raise NotCompared("ambiguous-column")
+            before[folded] = c
+        after = {}
+        for c in self.target_columns:
+            folded = target.fold(c.name)
+            if folded in after:
+                raise NotCompared("ambiguous-column")
+            after[folded] = c
         renamed = {source.fold(r["from"]): r["to"] for r in plan["columnRenames"]}
         skipped = {source.fold(c) for c in plan["skippedColumns"]}
         keys = [source.fold(k["column"]) for k in plan["keys"]]
@@ -4575,7 +4608,7 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def compare_table(reladiff, plan, table, source, target, folder, private):
+def compare_table(reladiff, plan, plan_sha, table, source, target, folder, private):
     started = now()
     result = {"notCompared": None, "stats": None, "pairChecks": [], "diffFile": None, "diffSha256": None, "diffLines": 0}
     data = Table(table, source, target)
@@ -4587,7 +4620,7 @@ def compare_table(reladiff, plan, table, source, target, folder, private):
     except NotCompared as reason:
         result["notCompared"] = str(reason)
     manifest = {
-        "completed": True, "version": FORMAT, "mappingSha": plan["mappingSha"], "tableSha": table["tableSha"], "group": table["group"], "from": table["from"], "to": table["to"],
+        "completed": True, "version": FORMAT, "mappingSha": plan["mappingSha"], "planSha256": plan_sha, "tableSha": table["tableSha"], "group": table["group"], "from": table["from"], "to": table["to"],
         "sourceEngine": plan["sourceEngine"], "targetEngine": plan["targetEngine"], "run": plan["run"], "cutOff": plan["cutOff"], "started": started, "finished": now(),
         "columnsOrder": [{"source": p.source.name, "target": p.target.name, "family": p.family} for p in data.pairs if p.projected],
         "sourceSchema": describe(data.source_columns), "targetSchema": describe(data.target_columns),
@@ -4600,19 +4633,22 @@ def compare_table(reladiff, plan, table, source, target, folder, private):
 
 
 def run(folder, private):
+    # Invalidate any previous completion marker immediately before fallible argument or plan parsing.
+    folder.remove(COMPLETE)
+    private.remove(ERROR)
     if len(sys.argv) > 1:
         raise Stop("It takes no arguments. The logins come from %s and %s." % (SOURCE_DSN, TARGET_DSN))
-    plan = json.loads(folder.read(PLAN).decode("utf-8"), parse_float=decimal.Decimal)
-    if plan.get("version") != FORMAT:
+    raw_plan = folder.read(PLAN).decode("utf-8")
+    plan = json.loads(raw_plan, parse_float=decimal.Decimal)
+    if not isinstance(plan, dict) or plan.get("version") != FORMAT:
         raise Stop("The plan has another version than this script. Write both again with 'reconcile reladiff'.")
-    # What an older run left behind must never look like the result of this one.
-    folder.remove(COMPLETE)
+    canonical_plan = json.dumps(json.loads(raw_plan), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    plan_sha = hashlib.sha256(canonical_plan.encode("utf-8")).hexdigest()
     for table in plan["tables"]:
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", table["slug"]):
             raise Stop("The plan has a name that is no name of a file.")
         folder.remove(table["slug"] + ".manifest.json")
         private.remove(table["slug"] + ".diff.jsonl")
-    private.remove(ERROR)
     logins = [read_dsn(SOURCE_DSN, plan["sourceEngine"]), read_dsn(TARGET_DSN, plan["targetEngine"])]
 
     # This folder is for results. A program must not be loaded from it.
@@ -4629,13 +4665,13 @@ def run(folder, private):
     try:
         for engine, login in zip((plan["sourceEngine"], plan["targetEngine"]), logins):
             sides.append(Side(reladiff, engine, login))
-        done = [compare_table(reladiff, plan, table, sides[0], sides[1], folder, private) for table in plan["tables"] if table["eligible"]]
+        done = [compare_table(reladiff, plan, plan_sha, table, sides[0], sides[1], folder, private) for table in plan["tables"] if table["eligible"]]
     finally:
         for side in sides:
             with contextlib.suppress(Exception):
                 side.db.close()
     folder.write_json(COMPLETE, {
-        "completed": True, "version": FORMAT, "reladiff": RELADIFF, "mappingSha": plan["mappingSha"], "sourceEngine": plan["sourceEngine"], "targetEngine": plan["targetEngine"],
+        "completed": True, "version": FORMAT, "reladiff": RELADIFF, "mappingSha": plan["mappingSha"], "planSha256": plan_sha, "sourceEngine": plan["sourceEngine"], "targetEngine": plan["targetEngine"],
         "run": plan["run"], "cutOff": plan["cutOff"], "started": started, "finished": now(), "tables": done,
     })
     print("Done. Now: reconcile results --reladiff <this folder>%s%s" % (" --run " + plan["run"] if plan["run"] else "", " --cut-off " + plan["cutOff"] if plan["cutOff"] else ""))
@@ -4725,7 +4761,14 @@ function readResult(content, mapping, group, what, expected) {
     }
     if (parts.has(part))
       throw new ResultError(`${what} has a line twice. Is it the result of one run?`);
-    parts.set(part, Object.fromEntries(numbers.map((n) => [n[1], n[2].trim()])));
+    const record = {};
+    for (const match of numbers) {
+      const key = match[1];
+      if (Object.hasOwn(record, key))
+        throw new ResultError(`${what} has the measurement '${key}' twice on line ${i + 2}.`);
+      record[key] = match[2].trim();
+    }
+    parts.set(part, record);
   }
   throw new ResultError(`${what} is not complete: the last line is missing. Many clients show only the first lines, so export all of them.`);
 }
@@ -4970,12 +5013,22 @@ var rows = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
 var orNull = (type) => ({ type: [type, "null"] });
 var object = (properties) => ({ type: "object", additionalProperties: false, required: Object.keys(properties), properties });
 var list = (items) => ({ type: "array", items });
-var ORIGIN = { completed: { const: true }, version: { const: FORMAT }, mappingSha: text, sourceEngine: text, targetEngine: text, run: orNull("string"), cutOff: orNull("string"), started: text, finished: text };
+var ORIGIN = { completed: { const: true }, version: { const: FORMAT }, mappingSha: text, planSha256: sha256, sourceEngine: text, targetEngine: text, run: orNull("string"), cutOff: orNull("string"), started: text, finished: text };
+function canonicalJson(value) {
+  if (value === null || typeof value !== "object")
+    return JSON.stringify(value);
+  if (Array.isArray(value))
+    return `[${value.map(canonicalJson).join(",")}]`;
+  const entries = Object.entries(value).filter(([, v]) => v !== undefined).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+}
+var planShaOf = (plan) => hashOf2(canonicalJson(plan));
 var NOT_COMPARED = {
   "no-table": "The table is missing on one side.",
   "unknown-column": "The mapping names a column that the source does not have.",
   "missing-column": "This needs a column that the target does not have.",
   "same-target": "Two columns of the source would become the same column of the target. Give each its own name in 'columns'.",
+  "ambiguous-column": "Two distinct columns collide under this database's identifier folding rules and cannot be unambiguously projected.",
   name: "The name of a column it needs has a quote or a backslash in it, which reladiff cannot write.",
   "key-type": "reladiff cannot use the type of the key. It takes whole numbers and UUIDs, and texts everywhere but in MySQL.",
   "key-text": "The key has texts with other signs than letters from A to Z, digits, spaces, '-' and '_', which reladiff cannot sort.",
@@ -5019,6 +5072,7 @@ function readReladiffResult(folder, mapping, tracking, workspace) {
     const content = readPlainFile(path4.join(folder, ...names), workspace);
     return content ?? refuse2(names.join("/"), names[0] === RELADIFF_COMPLETE_FILE ? `is not there, so the comparison has not finished without an error. Run ${RELADIFF_RUNNER_FILE} again.` : "is missing.");
   };
+  const plan = buildReladiffPlan(mapping, tracking);
   const parse = (name, content, schema) => {
     let value;
     try {
@@ -5034,7 +5088,6 @@ function readReladiffResult(folder, mapping, tracking, workspace) {
     return origin;
   };
   const complete = parse(RELADIFF_COMPLETE_FILE, read(RELADIFF_COMPLETE_FILE), COMPLETE_SCHEMA);
-  const plan = buildReladiffPlan(mapping, tracking);
   const tables = new Map;
   const missing = new Map;
   const listed = new Map(complete.tables.map((t) => [t.slug, t.manifestSha256]));
@@ -5078,7 +5131,18 @@ function readReladiffResult(folder, mapping, tracking, workspace) {
     }
     tables.set(table, result);
   }
-  return { started: complete.started, tables, missing };
+  const earliestStart = Math.min(readMoment(complete.started), ...[...tables.values()].length === 0 ? [] : []);
+  let minStartMs = earliestStart;
+  for (const [i] of mapping.groups.flatMap((g) => g.tables).entries()) {
+    const { slug: slug2, eligible } = plan.tables[i];
+    if (!eligible || !listed.has(slug2))
+      continue;
+    const manifest = JSON.parse(read(`${slug2}.manifest.json`));
+    const ms = readMoment(manifest.started);
+    if (ms !== undefined && ms < minStartMs)
+      minStartMs = ms;
+  }
+  return { started: new Date(minStartMs).toISOString(), tables, missing };
 }
 function refuse2(name, problem) {
   throw new ResultError(`${name} ${problem}`);
@@ -5094,14 +5158,21 @@ function checkOrigin2(origin, name, mapping, tracking) {
   const moment = (cutOff) => cutOff ? readMoment(cutOff) : undefined;
   if (origin.cutOff === null !== (tracking.cutOff === undefined) || moment(origin.cutOff) !== moment(tracking.cutOff))
     refuse2(name, `was read as of another moment than ${tracking.cutOff ?? "one that nobody named"}. Say the same --cut-off for both. ${again}`);
+  const expectedPlanSha = planShaOf(buildReladiffPlan(mapping, { run: tracking.run, cutOff: origin.cutOff ?? undefined }));
+  if (origin.planSha256 !== expectedPlanSha)
+    refuse2(name, `was made with a modified or outdated plan (${RELADIFF_PLAN_FILE}). ${again}`);
   const [started, finished] = [readMoment(origin.started), readMoment(origin.finished)];
   if (started === undefined || finished === undefined || finished < started)
     refuse2(name, "does not say when it was made.");
 }
 function problemWithColumns({ columnsOrder, sourceSchema, targetSchema, lossyColumns, notCompared }, table, mapping) {
   const [source, target] = [mapping.source.engine, mapping.target.engine];
-  const before = new Set((sourceSchema ?? []).map((c) => plainKey(c.name, source)));
-  const after = new Set((targetSchema ?? []).map((c) => plainKey(c.name, target)));
+  const beforeList = (sourceSchema ?? []).map((c) => plainKey(c.name, source));
+  const afterList = (targetSchema ?? []).map((c) => plainKey(c.name, target));
+  const before = new Set(beforeList);
+  const after = new Set(afterList);
+  if (notCompared === null && (before.size !== beforeList.length || after.size !== afterList.length))
+    return "has distinct columns that collide under identifier folding.";
   const order = columnsOrder.map((c) => plainKey(c.source, source));
   const lossy = new Set(lossyColumns.map((c) => plainKey(c.column, source)));
   const skipped = new Set(table.skipped.map((s) => plainKey(s.column, source)));
@@ -5200,9 +5271,9 @@ function judgeLines(content, manifest, table, mapping, names) {
   const missing = [...found["-"].keys()].filter((key) => !found["+"].has(key) && !isTwice(key));
   const extra = [...found["+"].keys()].filter((key) => !found["-"].has(key) && !isTwice(key));
   const cells = new CellGroups;
-  const differ = (at2, old, value, times, key) => {
+  const differ = (at2, old, value, times, key, allowChangeApproval = true) => {
     const kinds = kindsOfCellChange(old, value, isNumber[at2]);
-    const approval = rules.find((r) => r.at === at2 && r.expected.change !== undefined && kinds.includes(r.expected.change));
+    const approval = allowChangeApproval ? rules.find((r) => r.at === at2 && r.expected.change !== undefined && kinds.includes(r.expected.change)) : undefined;
     if (approval)
       occur(approval.expected.id, times);
     else
@@ -5219,7 +5290,7 @@ function judgeLines(content, manifest, table, mapping, names) {
     if (check.unchangedRows === 0 || sameCell(p.from, p.to, isNumber[p.at]))
       continue;
     digest.add(["unchanged", p.id, p.pair, check.unchangedRows]);
-    differ(p.at, p.to, p.from, check.unchangedRows);
+    differ(p.at, p.to, p.from, check.unchangedRows, undefined, false);
   }
   for (const [key, before] of found["-"]) {
     const after = found["+"].get(key);
@@ -5229,7 +5300,7 @@ function judgeLines(content, manifest, table, mapping, names) {
       const pair = pairs.find((p) => p.at === at2 && p.is(before[at2]));
       const old = pair ? pair.to : before[at2];
       if (at2 >= width && !sameCell(old, value, isNumber[at2]))
-        differ(at2, old, value, 1, key);
+        differ(at2, old, value, 1, key, pair === undefined);
     }
   }
   digest.add(["without-key", stats.sourceNullKeys, stats.targetNullKeys]);
@@ -6609,8 +6680,11 @@ function reladiff(s) {
 }
 function startOfQueries(s, ran, reladiffResult) {
   const given = s.value("started");
-  if (given)
-    return given;
+  const reladiffMs = reladiffResult ? readMoment(reladiffResult.started) : undefined;
+  if (given) {
+    const givenMs = readMoment(given);
+    return reladiffMs !== undefined && reladiffMs < givenMs ? new Date(reladiffMs).toISOString() : given;
+  }
   const groups = [...ran];
   if (reladiffResult && groups.length === 0)
     return reladiffResult.started;
@@ -6618,7 +6692,7 @@ function startOfQueries(s, ran, reladiffResult) {
   const written = files.map((f) => checkPlainFile(f, s.cwd)?.mtimeMs);
   if (written.includes(undefined))
     s.wrong("The record needs the moment when the first query was started. Say it with --started.");
-  return new Date(Math.min(...written.map((ms) => Math.floor(ms)), ...reladiffResult ? [readMoment(reladiffResult.started)] : [])).toISOString();
+  return new Date(Math.min(...written.map((ms) => Math.floor(ms)), ...reladiffMs !== undefined ? [reladiffMs] : [])).toISOString();
 }
 function compare(s) {
   const { mapping, command } = s;

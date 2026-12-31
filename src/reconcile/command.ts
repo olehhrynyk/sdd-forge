@@ -350,17 +350,21 @@ function reladiff(s: Session): number {
   return 0;
 }
 
-/** The queries cannot have started before they were written. The moment of reading the results would be too late. */
+/** The queries cannot have started before they were written. Always retains the earliest known start, including reladiff's own timestamp. */
 function startOfQueries(s: Session, ran: Iterable<string>, reladiffResult?: ReladiffResult): string {
   const given = s.value("started");
-  if (given) return given;
+  const reladiffMs = reladiffResult ? readMoment(reladiffResult.started)! : undefined;
+  if (given) {
+    const givenMs = readMoment(given)!;
+    return reladiffMs !== undefined && reladiffMs < givenMs ? new Date(reladiffMs).toISOString() : given;
+  }
   const groups = [...ran];
   // The script says itself when it started.
   if (reladiffResult && groups.length === 0) return reladiffResult.started;
   const files = groups.flatMap((g) => SIDES.map((side) => path.join(s.out, `${g}.${side}.sql`)));
   const written = files.map((f) => checkPlainFile(f, s.cwd)?.mtimeMs);
   if (written.includes(undefined)) s.wrong("The record needs the moment when the first query was started. Say it with --started.");
-  return new Date(Math.min(...written.map((ms) => Math.floor(ms!)), ...(reladiffResult ? [readMoment(reladiffResult.started)!] : []))).toISOString();
+  return new Date(Math.min(...written.map((ms) => Math.floor(ms!)), ...(reladiffMs !== undefined ? [reladiffMs] : []))).toISOString();
 }
 
 function compare(s: Session): number {

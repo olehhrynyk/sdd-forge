@@ -32,7 +32,9 @@ const HEX = "X".repeat(DIGITS);
 const bars = (parts: string[], between = " ") => parts.join(`${between}|| `);
 
 type Formats = Partial<Record<KeyType, string>>;
-const ISO: Formats = { date: "YYYY-MM-DD", timestamp: "YYYY-MM-DD HH24:MI:SS" };
+/** Six fractional digits preserve microsecond timestamp precision identically across all server engines. */
+const ISO_FF6: Formats = { date: "YYYY-MM-DD", timestamp: "YYYY-MM-DD HH24:MI:SS.FF6" };
+const ISO_US: Formats = { date: "YYYY-MM-DD", timestamp: "YYYY-MM-DD HH24:MI:SS.US" };
 const isoSlice = (size: SliceSize) => "YYYY-MM-DD".slice(0, dateLength(size));
 const PERCENT_SLICES: Record<SliceSize, string> = { year: "%Y", month: "%Y-%m", day: "%Y-%m-%d" };
 /** How each type becomes text: with a format, without the spaces that CHAR adds at the end, or as it is. */
@@ -43,7 +45,7 @@ const exact = (text: string) => `CONVERT(${text} USING utf8mb4) COLLATE utf8mb4_
 
 const DIALECTS: Record<ServerEngine, Dialect> = {
   oracle: {
-    text: (c, type) => (type === "char" ? `RTRIM(${c})` : ISO[type] ? `TO_CHAR(${c}, '${ISO[type]}')` : `TO_CHAR(${c})`),
+    text: (c, type) => (type === "char" ? `RTRIM(${c})` : ISO_FF6[type] ? `TO_CHAR(${c}, '${ISO_FF6[type]}')` : `TO_CHAR(${c})`),
     slice: (c, size) => `TO_CHAR(${c}, '${isoSlice(size)}')`,
     // The settings of the session decide about the decimal sign otherwise.
     number: (e) => `TO_CHAR(${e}, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''')`,
@@ -54,7 +56,7 @@ const DIALECTS: Record<ServerEngine, Dialect> = {
     noTable: " FROM DUAL",
   },
   snowflake: {
-    text: (c, type) => (type === "char" ? `RTRIM(${c})` : ISO[type] ? `TO_VARCHAR(${c}, '${ISO[type]}')` : `TO_VARCHAR(${c})`),
+    text: (c, type) => (type === "char" ? `RTRIM(${c})` : ISO_FF6[type] ? `TO_VARCHAR(${c}, '${ISO_FF6[type]}')` : `TO_VARCHAR(${c})`),
     slice: (c, size) => `TO_CHAR(${c}, '${isoSlice(size)}')`,
     number: (e) => `COALESCE(TO_VARCHAR(${e}), '')`,
     concat: bars,
@@ -63,7 +65,7 @@ const DIALECTS: Record<ServerEngine, Dialect> = {
     noTable: "",
   },
   postgres: {
-    text: textWith(ISO, (c, format) => `TO_CHAR(${c}, '${format}')`, (c) => `CAST(${c} AS text)`),
+    text: textWith(ISO_US, (c, format) => `TO_CHAR(${c}, '${format}')`, (c) => `CAST(${c} AS text)`),
     slice: (c, size) => `TO_CHAR(${c}, '${isoSlice(size)}')`,
     number: (e) => `COALESCE(CAST(${e} AS text), '')`,
     concat: bars,
@@ -73,7 +75,7 @@ const DIALECTS: Record<ServerEngine, Dialect> = {
     noTable: "",
   },
   mysql: {
-    text: (c, type) => exact(textWith({ date: "%Y-%m-%d", timestamp: "%Y-%m-%d %H:%i:%s" }, (x, format) => `DATE_FORMAT(${x}, '${format}')`, (x) => x)(c, type)),
+    text: (c, type) => exact(textWith({ date: "%Y-%m-%d", timestamp: "%Y-%m-%d %H:%i:%s.%f" }, (x, format) => `DATE_FORMAT(${x}, '${format}')`, (x) => x)(c, type)),
     slice: (c, size) => exact(`DATE_FORMAT(${c}, '${PERCENT_SLICES[size]}')`),
     number: (e) => `COALESCE(CAST(${e} AS CHAR), '')`,
     // Two bars mean OR here.
@@ -83,7 +85,7 @@ const DIALECTS: Record<ServerEngine, Dialect> = {
     noTable: "",
   },
   duckdb: {
-    text: textWith({ date: "%Y-%m-%d", timestamp: "%Y-%m-%d %H:%M:%S" }, (c, format) => `STRFTIME(CAST(${c} AS TIMESTAMP), '${format}')`, (c) => `CAST(${c} AS VARCHAR)`),
+    text: textWith({ date: "%Y-%m-%d", timestamp: "%Y-%m-%d %H:%M:%S.%f" }, (c, format) => `STRFTIME(CAST(${c} AS TIMESTAMP), '${format}')`, (c) => `CAST(${c} AS VARCHAR)`),
     slice: (c, size) => `STRFTIME(CAST(${c} AS TIMESTAMP), '${PERCENT_SLICES[size]}')`,
     number: (e) => `COALESCE(CAST(${e} AS VARCHAR), '')`,
     concat: bars,

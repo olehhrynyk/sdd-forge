@@ -9,10 +9,13 @@ const PART = /^(?:"((?:[^"\p{Cc}]|"")+)"|([\p{L}_][\p{L}\p{N}_$#]*))/u;
 /** MySQL writes names in backticks. Double quotes mean the same here as everywhere else. */
 const BACKTICKS = /^`((?:[^`\p{Cc}]|``)+)`/u;
 
+/** ASCII-only lowercasing, matching PostgreSQL and DuckDB identifier folding without collapsing Unicode characters like Ä/ä. */
+export const asciiLower = (text: string): string => text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
+
 /** What the database makes of a name without quotes. PostgreSQL changes only the letters A to Z. */
 function fold(name: string, engine: Engine): string {
   if (engine === "oracle" || engine === "snowflake") return name.toUpperCase();
-  return engine === "postgres" ? name.replace(/[A-Z]+/g, (letters) => letters.toLowerCase()) : name;
+  return engine === "postgres" ? asciiLower(name) : name;
 }
 
 /**
@@ -44,13 +47,15 @@ export const quoteName = (parts: string[], engine?: Engine): string => {
 };
 
 /**
- * The same text for the same table. SQLite and DuckDB do not tell upper and lower case apart. Whether MySQL does for tables
- * depends on its server, so there `Orders` and `orders` stay two tables. For a column, use `plainKey`.
+ * The same text for the same table. SQLite is case-insensitive; DuckDB folds ASCII A-Z only (keeping Ä and ä distinct).
+ * Whether MySQL does for tables depends on its server, so there `Orders` and `orders` stay two tables. For a column, use `plainKey`.
  */
-export const nameKey = (parts: string[], engine: Engine): string => JSON.stringify(engine === "sqlite" || engine === "duckdb" ? parts.map((p) => p.toLowerCase()) : parts);
+export const nameKey = (parts: string[], engine: Engine): string =>
+  JSON.stringify(engine === "sqlite" ? parts.map((p) => p.toLowerCase()) : engine === "duckdb" ? parts.map(asciiLower) : parts);
 
-/** The same text for the same column. For columns, MySQL never tells upper and lower case apart. */
-export const plainKey = (name: string, engine: Engine): string => (engine === "sqlite" || engine === "duckdb" || engine === "mysql" ? name.toLowerCase() : name);
+/** The same text for the same column. DuckDB folds ASCII A-Z only; SQLite and MySQL are case-insensitive. */
+export const plainKey = (name: string, engine: Engine): string =>
+  engine === "duckdb" ? asciiLower(name) : engine === "sqlite" || engine === "mysql" ? name.toLowerCase() : name;
 
 const ANY_CASE = /^[\p{L}_][\p{L}\p{N}_$#]*$/u;
 const PLAIN: Record<Engine, RegExp> = { sqlite: ANY_CASE, duckdb: ANY_CASE, mysql: ANY_CASE, oracle: /^[A-Z_][A-Z0-9_$#]*$/, snowflake: /^[A-Z_][A-Z0-9_$#]*$/, postgres: /^[a-z_][a-z0-9_$#]*$/ };

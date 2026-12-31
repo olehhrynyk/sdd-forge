@@ -102,7 +102,12 @@ function isMeasured(check: Check, parts: Map<string, Record<string, string>>): b
     if (check.kind === "relation") return isCount(numbers.broken);
     if (check.kind === "figure") return isAmount(numbers.value);
     if (!isCount(numbers.rows)) return false;
-    if (check.kind === "counts") return check.table.key.length === 0 || isCount(numbers.keys) || (BigInt(numbers.rows!) === 0n && isAmount(numbers.keys ?? ""));
+    if (check.kind === "counts") {
+      if (check.table.key.length === 0) return true;
+      if (numbers.keys === undefined) return false;
+      if (BigInt(numbers.rows!) === 0n) return numbers.keys.trim() === "" || numbers.keys.trim() === "0";
+      return isCount(numbers.keys);
+    }
     return check.kind !== "totals" || check.total.sum.every((_, i) => isAmount(numbers[`sum${i + 1}`]));
   });
 }

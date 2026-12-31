@@ -7,7 +7,7 @@ import { readColumns } from "./csv.ts";
 import { checkPlainFile, InputError } from "./files.ts";
 import type { Lineage } from "./lineage.ts";
 import type { ManualKind, Mapping } from "./mapping.ts";
-import { nameKey, printable, SERVER_ENGINES, showName, type Engine, type ServerEngine } from "./names.ts";
+import { asciiLower, nameKey, printable, SERVER_ENGINES, showName, type Engine, type ServerEngine } from "./names.ts";
 import { worst, type State } from "./report.ts";
 import { quoteText } from "./sql.ts";
 import type { RunStatus } from "./status.ts";
@@ -166,7 +166,7 @@ function mysqlDictionary(owners: string): Dictionary {
 }
 
 function duckdbDictionary(owners: string): Dictionary {
-  const inSchemas = "database_name = CURRENT_DATABASE() AND schema_name IN";
+  const inSchemas = "database_name = CURRENT_DATABASE() AND TRANSLATE(schema_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') IN";
   const key = (type: string, kind: string, extra: Partial<Record<Field, string>> = {}): Item => ({
     item: "key",
     values: { OWNER: "K.schema_name", OBJECT_NAME: "K.table_name", KIND: `'${kind}'`, PART: "K.constraint_column_names[K.pos]", POS: "CAST(K.pos AS VARCHAR)", DETAIL: "CAST(K.constraint_index AS VARCHAR)", ...extra },
@@ -217,7 +217,8 @@ const nameText = (name: string, engine: ServerEngine): string => (engine === "my
 export function writeInventorySql(schemas: string[], engine: ServerEngine = "oracle"): string {
   if (schemas.length === 0) throw new InputError("The list needs at least one schema: 'source.schemas' in the mapping, or --schemas.");
   if (engine === "oracle") return writeOracleInventorySql(schemas);
-  const owners = [...schemas].sort().map((s) => nameText(s, engine)).join(", ");
+  const foldedSchemas = engine === "duckdb" ? [...new Set(schemas.map(asciiLower))] : schemas;
+  const owners = [...foldedSchemas].sort().map((s) => nameText(s, engine)).join(", ");
   const { items, position, notes } = { postgres: postgresDictionary, mysql: mysqlDictionary, duckdb: duckdbDictionary, snowflake: snowflakeDictionary }[engine](owners);
   const select = ({ item, values, from, distinct }: Omit<Item, "from"> & { from?: string }) =>
     `SELECT ${distinct ? "DISTINCT " : ""}${FIELDS.map((f) => `${f === "ITEM" ? quoteText(item) : (values[f] ?? "''")} AS ${f}`).join(",\n  ")}${from ? `\n FROM ${from}` : ""}`;
@@ -337,15 +338,20 @@ export function parseInventory(content: string, what: string, expectedSchemas?: 
   if (token === "") malformed(end + 1);
   if (expectedEngine !== "any" && engine !== expectedEngine) throw new InputError(`${what} is a list of ${DATABASE_NAMES[engine]}, and the source is ${expectedEngine === "sqlite" ? "SQLite" : DATABASE_NAMES[expectedEngine]}. Write the query again and run it.`);
   const database = read[end]!.REF_OWNER;
-  if (database && expectedDatabase !== undefined && nameKey([database], engine) !== nameKey([expectedDatabase], engine)) throw new InputError(`${what} is a list of the database ${database}, not of ${expectedDatabase}. Run the query there.`);
+  if (expectedDatabase !== undefined) {
+    if (!database) throw new InputError(`${what} does not say which database it came from, and the mapping requires ${expectedDatabase}. Write the query again and run it.`);
+    if (nameKey([database], engine) !== nameKey([expectedDatabase], engine)) throw new InputError(`${what} is a list of the database ${database}, not of ${expectedDatabase}. Run the query there.`);
+  }
   let schemas: string[] = [];
   try {
     schemas = token.split(",").map(decodeURIComponent);
   } catch {
     malformed(end + 1);
   }
-  if (expectedSchemas && schemaToken(expectedSchemas) !== schemaToken(schemas)) throw new InputError(`${what} is the list of other schemas (${schemas.join(", ")}), not of ${expectedSchemas.join(", ")}. Write the query again and run it.`);
+  const canonicalSchemas = (names: string[]) => schemaToken(engine === "duckdb" ? [...new Set(names.map(asciiLower))] : names);
+  if (expectedSchemas && canonicalSchemas(expectedSchemas) !== canonicalSchemas(schemas)) throw new InputError(`${what} is the list of other schemas (${schemas.join(", ")}), not of ${expectedSchemas.join(", ")}. Write the query again and run it.`);
 
+  const allowedSchemaKeys = new Set(schemas.map((s) => nameKey([s], engine)));
   const objects = new Map<string, InventoryObject>();
   const keyOf = (name: string[], kind: ObjectKind) => JSON.stringify([name, kind]);
   const add = (name: string[], kind: ObjectKind): InventoryObject => {
@@ -358,7 +364,7 @@ export function parseInventory(content: string, what: string, expectedSchemas?: 
   const list = read.slice(0, end);
   for (const [i, r] of list.entries()) {
     if (!ITEMS.includes(r.ITEM) || r.OWNER === "" || r.OBJECT_NAME === "") malformed(i + 1);
-    if (!["dependency", "link"].includes(r.ITEM) && !schemas.includes(r.OWNER)) malformed(i + 1);
+    if (!["dependency", "link"].includes(r.ITEM) && !allowedSchemaKeys.has(nameKey([r.OWNER], engine))) malformed(i + 1);
     const name = [r.OWNER, r.OBJECT_NAME];
     if (r.ITEM === "object" || r.ITEM === "job" || r.ITEM === "link") add(name, oracleKind(r.KIND));
     else if (r.ITEM === "dynamic") add(name, oracleKind(r.KIND)).dynamicSql = true;

@@ -193,6 +193,8 @@ class Side:
         return ".".join(sign + part + sign for part in parts)
 
     def fold(self, column):
+        if self.engine == "duckdb":
+            return re.sub(r"[A-Z]+", lambda m: m.group(0).lower(), column)
         return column.lower() if self.engine in ANY_CASE else column
 
     def text(self, value):
@@ -206,12 +208,17 @@ class Side:
         path = tuple(path)
         if len(path) == 3 and self.engine in CURRENT_DATABASE:
             current = self.query(CURRENT_DATABASE[self.engine])[0][0]
-            if current == path[0] or (self.engine == "duckdb" and str(current).lower() == path[0].lower()):
+            if current == path[0] or (self.engine == "duckdb" and self.fold(str(current)) == self.fold(path[0])):
                 path = path[1:]
         self.name(*path)
         if self.engine == "duckdb":
             schema = path[-2] if len(path) > 1 else "main"
-            found = self.query("SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = %s AND LOWER(table_schema) = LOWER(%s) AND LOWER(table_name) = LOWER(%s)" % (self.text(path[0]) if len(path) == 3 else "CURRENT_DATABASE()", self.text(schema), self.text(path[-1])))
+            found = self.query(
+                "SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = %s "
+                "AND TRANSLATE(table_schema, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = %s "
+                "AND TRANSLATE(table_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = %s"
+                % (self.text(path[0]) if len(path) == 3 else "CURRENT_DATABASE()", self.text(self.fold(schema)), self.text(self.fold(path[-1])))
+            )
             if len(found) == 1:
                 path = path[:-2] + found[0]
         rows = self.query(self.db.select_table_schema(path))
@@ -382,8 +389,18 @@ class Table:
         plan, source, target = self.plan, self.source, self.target
         if self.source_columns is None or self.target_columns is None:
             raise NotCompared("no-table")
-        before = {source.fold(c.name): c for c in self.source_columns}
-        after = {target.fold(c.name): c for c in self.target_columns}
+        before = {}
+        for c in self.source_columns:
+            folded = source.fold(c.name)
+            if folded in before:
+                raise NotCompared("ambiguous-column")
+            before[folded] = c
+        after = {}
+        for c in self.target_columns:
+            folded = target.fold(c.name)
+            if folded in after:
+                raise NotCompared("ambiguous-column")
+            after[folded] = c
         renamed = {source.fold(r["from"]): r["to"] for r in plan["columnRenames"]}
         skipped = {source.fold(c) for c in plan["skippedColumns"]}
         keys = [source.fold(k["column"]) for k in plan["keys"]]
@@ -606,7 +623,7 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def compare_table(reladiff, plan, table, source, target, folder, private):
+def compare_table(reladiff, plan, plan_sha, table, source, target, folder, private):
     started = now()
     result = {"notCompared": None, "stats": None, "pairChecks": [], "diffFile": None, "diffSha256": None, "diffLines": 0}
     data = Table(table, source, target)
@@ -618,7 +635,7 @@ def compare_table(reladiff, plan, table, source, target, folder, private):
     except NotCompared as reason:
         result["notCompared"] = str(reason)
     manifest = {
-        "completed": True, "version": FORMAT, "mappingSha": plan["mappingSha"], "tableSha": table["tableSha"], "group": table["group"], "from": table["from"], "to": table["to"],
+        "completed": True, "version": FORMAT, "mappingSha": plan["mappingSha"], "planSha256": plan_sha, "tableSha": table["tableSha"], "group": table["group"], "from": table["from"], "to": table["to"],
         "sourceEngine": plan["sourceEngine"], "targetEngine": plan["targetEngine"], "run": plan["run"], "cutOff": plan["cutOff"], "started": started, "finished": now(),
         "columnsOrder": [{"source": p.source.name, "target": p.target.name, "family": p.family} for p in data.pairs if p.projected],
         "sourceSchema": describe(data.source_columns), "targetSchema": describe(data.target_columns),
@@ -631,19 +648,22 @@ def compare_table(reladiff, plan, table, source, target, folder, private):
 
 
 def run(folder, private):
+    # Invalidate any previous completion marker immediately before fallible argument or plan parsing.
+    folder.remove(COMPLETE)
+    private.remove(ERROR)
     if len(sys.argv) > 1:
         raise Stop("It takes no arguments. The logins come from %s and %s." % (SOURCE_DSN, TARGET_DSN))
-    plan = json.loads(folder.read(PLAN).decode("utf-8"), parse_float=decimal.Decimal)
-    if plan.get("version") != FORMAT:
+    raw_plan = folder.read(PLAN).decode("utf-8")
+    plan = json.loads(raw_plan, parse_float=decimal.Decimal)
+    if not isinstance(plan, dict) or plan.get("version") != FORMAT:
         raise Stop("The plan has another version than this script. Write both again with 'reconcile reladiff'.")
-    # What an older run left behind must never look like the result of this one.
-    folder.remove(COMPLETE)
+    canonical_plan = json.dumps(json.loads(raw_plan), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    plan_sha = hashlib.sha256(canonical_plan.encode("utf-8")).hexdigest()
     for table in plan["tables"]:
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", table["slug"]):
             raise Stop("The plan has a name that is no name of a file.")
         folder.remove(table["slug"] + ".manifest.json")
         private.remove(table["slug"] + ".diff.jsonl")
-    private.remove(ERROR)
     logins = [read_dsn(SOURCE_DSN, plan["sourceEngine"]), read_dsn(TARGET_DSN, plan["targetEngine"])]
 
     # This folder is for results. A program must not be loaded from it.
@@ -660,13 +680,13 @@ def run(folder, private):
     try:
         for engine, login in zip((plan["sourceEngine"], plan["targetEngine"]), logins):
             sides.append(Side(reladiff, engine, login))
-        done = [compare_table(reladiff, plan, table, sides[0], sides[1], folder, private) for table in plan["tables"] if table["eligible"]]
+        done = [compare_table(reladiff, plan, plan_sha, table, sides[0], sides[1], folder, private) for table in plan["tables"] if table["eligible"]]
     finally:
         for side in sides:
             with contextlib.suppress(Exception):
                 side.db.close()
     folder.write_json(COMPLETE, {
-        "completed": True, "version": FORMAT, "reladiff": RELADIFF, "mappingSha": plan["mappingSha"], "sourceEngine": plan["sourceEngine"], "targetEngine": plan["targetEngine"],
+        "completed": True, "version": FORMAT, "reladiff": RELADIFF, "mappingSha": plan["mappingSha"], "planSha256": plan_sha, "sourceEngine": plan["sourceEngine"], "targetEngine": plan["targetEngine"],
         "run": plan["run"], "cutOff": plan["cutOff"], "started": started, "finished": now(), "tables": done,
     })
     print("Done. Now: reconcile results --reladiff <this folder>%s%s" % (" --run " + plan["run"] if plan["run"] else "", " --cut-off " + plan["cutOff"] if plan["cutOff"] else ""))

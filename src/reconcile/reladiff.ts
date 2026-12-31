@@ -122,7 +122,19 @@ const orNull = (type: string) => ({ type: [type, "null"] });
 const object = (properties: Record<string, unknown>) => ({ type: "object", additionalProperties: false, required: Object.keys(properties), properties });
 const list = (items: unknown) => ({ type: "array", items });
 
-const ORIGIN = { completed: { const: true }, version: { const: FORMAT }, mappingSha: text, sourceEngine: text, targetEngine: text, run: orNull("string"), cutOff: orNull("string"), started: text, finished: text };
+const ORIGIN = { completed: { const: true }, version: { const: FORMAT }, mappingSha: text, planSha256: sha256, sourceEngine: text, targetEngine: text, run: orNull("string"), cutOff: orNull("string"), started: text, finished: text };
+
+/** Canonical sorted-key JSON matching Python's `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=False)`. */
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+}
+
+export const planShaOf = (plan: ReladiffPlan): string => hashOf(canonicalJson(plan));
 
 /** Why the rows of a table were not compared. The script writes the word, and never a sentence. */
 const NOT_COMPARED: Record<string, string> = {
@@ -130,6 +142,7 @@ const NOT_COMPARED: Record<string, string> = {
   "unknown-column": "The mapping names a column that the source does not have.",
   "missing-column": "This needs a column that the target does not have.",
   "same-target": "Two columns of the source would become the same column of the target. Give each its own name in 'columns'.",
+  "ambiguous-column": "Two distinct columns collide under this database's identifier folding rules and cannot be unambiguously projected.",
   name: "The name of a column it needs has a quote or a backslash in it, which reladiff cannot write.",
   "key-type": "reladiff cannot use the type of the key. It takes whole numbers and UUIDs, and texts everywhere but in MySQL.",
   "key-text": "The key has texts with other signs than letters from A to Z, digits, spaces, '-' and '_', which reladiff cannot sort.",
@@ -157,6 +170,7 @@ export interface ReladiffColumn {
 }
 interface Origin {
   mappingSha: string;
+  planSha256: string;
   sourceEngine: string;
   targetEngine: string;
   run: string | null;
@@ -231,6 +245,7 @@ export function readReladiffResult(folder: string, mapping: Mapping, tracking: T
     const content = readPlainFile(path.join(folder, ...names), workspace);
     return content ?? refuse(names.join("/"), names[0] === RELADIFF_COMPLETE_FILE ? `is not there, so the comparison has not finished without an error. Run ${RELADIFF_RUNNER_FILE} again.` : "is missing.");
   };
+  const plan = buildReladiffPlan(mapping, tracking);
   const parse = <T extends Origin>(name: string, content: string, schema: SchemaValidator): T => {
     let value: unknown;
     try {
@@ -247,7 +262,6 @@ export function readReladiffResult(folder: string, mapping: Mapping, tracking: T
   };
 
   const complete = parse<Complete>(RELADIFF_COMPLETE_FILE, read(RELADIFF_COMPLETE_FILE), COMPLETE_SCHEMA);
-  const plan = buildReladiffPlan(mapping, tracking);
   const tables = new Map<TableMapping, ReladiffTableResult>();
   const missing = new Map<TableMapping, string>();
   const listed = new Map(complete.tables.map((t) => [t.slug, t.manifestSha256]));
@@ -286,7 +300,19 @@ export function readReladiffResult(folder: string, mapping: Mapping, tracking: T
     }
     tables.set(table, result);
   }
-  return { started: complete.started, tables, missing };
+  const earliestStart = Math.min(
+    readMoment(complete.started)!,
+    ...[...tables.values()].length === 0 ? [] : [],
+  );
+  let minStartMs = earliestStart;
+  for (const [i] of mapping.groups.flatMap((g) => g.tables).entries()) {
+    const { slug, eligible } = plan.tables[i]!;
+    if (!eligible || !listed.has(slug)) continue;
+    const manifest = JSON.parse(read(`${slug}.manifest.json`)) as Manifest;
+    const ms = readMoment(manifest.started);
+    if (ms !== undefined && ms < minStartMs) minStartMs = ms;
+  }
+  return { started: new Date(minStartMs).toISOString(), tables, missing };
 }
 
 function refuse(name: string, problem: string): never {
@@ -300,6 +326,9 @@ function checkOrigin(origin: Origin, name: string, mapping: Mapping, tracking: T
   if (origin.run !== (tracking.run ?? null)) refuse(name, `belongs to another run than ${tracking.run ?? "this one, which has no name"}. Say the same --run for both. ${again}`);
   const moment = (cutOff: string | null | undefined) => (cutOff ? readMoment(cutOff) : undefined);
   if ((origin.cutOff === null) !== (tracking.cutOff === undefined) || moment(origin.cutOff) !== moment(tracking.cutOff)) refuse(name, `was read as of another moment than ${tracking.cutOff ?? "one that nobody named"}. Say the same --cut-off for both. ${again}`);
+  // After confirming equivalent cut-off instant, bind to the independently regenerated plan using the recorded cut-off notation
+  const expectedPlanSha = planShaOf(buildReladiffPlan(mapping, { run: tracking.run, cutOff: origin.cutOff ?? undefined }));
+  if (origin.planSha256 !== expectedPlanSha) refuse(name, `was made with a modified or outdated plan (${RELADIFF_PLAN_FILE}). ${again}`);
   const [started, finished] = [readMoment(origin.started), readMoment(origin.finished)];
   if (started === undefined || finished === undefined || finished < started) refuse(name, "does not say when it was made.");
 }
@@ -307,8 +336,11 @@ function checkOrigin(origin: Origin, name: string, mapping: Mapping, tracking: T
 /** Whether the cells in every line are what the mapping says, and whether each other column is accounted for. */
 function problemWithColumns({ columnsOrder, sourceSchema, targetSchema, lossyColumns, notCompared }: Manifest, table: TableMapping, mapping: Mapping): string | undefined {
   const [source, target] = [mapping.source.engine, mapping.target.engine];
-  const before = new Set((sourceSchema ?? []).map((c) => plainKey(c.name, source)));
-  const after = new Set((targetSchema ?? []).map((c) => plainKey(c.name, target)));
+  const beforeList = (sourceSchema ?? []).map((c) => plainKey(c.name, source));
+  const afterList = (targetSchema ?? []).map((c) => plainKey(c.name, target));
+  const before = new Set(beforeList);
+  const after = new Set(afterList);
+  if (notCompared === null && (before.size !== beforeList.length || after.size !== afterList.length)) return "has distinct columns that collide under identifier folding.";
   const order = columnsOrder.map((c) => plainKey(c.source, source));
   const lossy = new Set(lossyColumns.map((c) => plainKey(c.column, source)));
   const skipped = new Set(table.skipped.map((s) => plainKey(s.column, source)));
@@ -414,10 +446,10 @@ function judgeLines(content: string, manifest: Manifest, table: TableMapping, ma
   const missing = [...found["-"].keys()].filter((key) => !found["+"].has(key) && !isTwice(key));
   const extra = [...found["+"].keys()].filter((key) => !found["-"].has(key) && !isTwice(key));
   const cells = new CellGroups();
-  /** Counts for an approved kind of change, or as a difference. */
-  const differ = (at: number, old: Cell, value: Cell, times: number, key?: string) => {
+  /** Counts for an approved kind of change, or as a difference. Mandatory pair violations are never suppressed by generic change approvals. */
+  const differ = (at: number, old: Cell, value: Cell, times: number, key?: string, allowChangeApproval = true) => {
     const kinds = kindsOfCellChange(old, value, isNumber[at]!);
-    const approval = rules.find((r) => r.at === at && r.expected.change !== undefined && kinds.includes(r.expected.change));
+    const approval = allowChangeApproval ? rules.find((r) => r.at === at && r.expected.change !== undefined && kinds.includes(r.expected.change)) : undefined;
     if (approval) occur(approval.expected.id, times);
     else cells.add(at, kinds, times, () => ({ ...(key === undefined ? {} : { key: JSON.parse(key) as string[] }), source: old, target: value }));
   };
@@ -431,7 +463,7 @@ function judgeLines(content: string, manifest: Manifest, table: TableMapping, ma
     occur(p.id, check.sourceRows);
     if (check.unchangedRows === 0 || sameCell(p.from, p.to, isNumber[p.at]!)) continue;
     digest.add(["unchanged", p.id, p.pair, check.unchangedRows]);
-    differ(p.at, p.to, p.from, check.unchangedRows);
+    differ(p.at, p.to, p.from, check.unchangedRows, undefined, false);
   }
 
   for (const [key, before] of found["-"]) {
@@ -440,7 +472,7 @@ function judgeLines(content: string, manifest: Manifest, table: TableMapping, ma
     for (const [at, value] of after.entries()) {
       const pair = pairs.find((p) => p.at === at && p.is(before[at]!));
       const old = pair ? pair.to : before[at]!;
-      if (at >= width && !sameCell(old, value, isNumber[at]!)) differ(at, old, value, 1, key);
+      if (at >= width && !sameCell(old, value, isNumber[at]!)) differ(at, old, value, 1, key, pair === undefined);
     }
   }
   digest.add(["without-key", stats.sourceNullKeys, stats.targetNullKeys]);
