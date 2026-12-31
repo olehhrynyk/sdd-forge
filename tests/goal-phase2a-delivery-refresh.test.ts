@@ -285,7 +285,8 @@ test("remote delivery fetches the server base while local handoff uses the local
   const local = git("rev-parse", "main");
   git("push", "origin", "main");
   const advanced = commit("other", "upstream\n");
-  git("push", remote, "HEAD:refs/heads/main");
+  // Advance the bare remote from its own side so local refs/remotes/origin/main stays stale on every Git version.
+  gitIn(remote, "fetch", "-q", repo, "HEAD:refs/heads/main");
   expect(resolveDeliveryBase(repo, "main", "mode_b_pr", { fetchRemote: false }).baseSha).toBe(local);
   expect(resolveDeliveryBase(repo, "main", "mode_b_pr")).toEqual({ baseBranch: "main", baseRef: "origin/main", baseSha: advanced });
   expect(resolveDeliveryBase(repo, "main", "local_handoff")).toEqual({ baseBranch: "main", baseRef: "main", baseSha: local });

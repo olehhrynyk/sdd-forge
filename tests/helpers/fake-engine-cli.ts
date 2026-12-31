@@ -43,8 +43,12 @@ if (settings.isDown && args[0] !== "--version") fail(1, "Cannot connect to the D
 
 /** The names of a container for folders, and its port, as they are on this computer. */
 function outside(meta: Meta): (text: string) => string {
-  const names = [...meta.mounts.map((m) => [m.to, m.real]), ["/tmp", meta.tmp]].sort((a, b) => b[0].length - a[0].length);
-  return (text) => names.reduce((all, [to, real]) => all.replace(new RegExp(`(?<![\\w.\\-/])${to}(?![\\w.-])`, "g"), () => real), text).replaceAll("18080", String(meta.port));
+  const entries = [...meta.mounts.map((m): [string, string] => [m.to, m.real]), ["/tmp", meta.tmp]].sort((a, b) => b[0].length - a[0].length);
+  const byTarget = new Map<string, string>();
+  for (const [to, real] of entries) if (!byTarget.has(to)) byTarget.set(to, real);
+  // Single-pass alternation: on Linux `os.tmpdir()` is `/tmp`, so sequential replacement would rewrite `/tmp` inside already-mapped host paths.
+  const pattern = new RegExp(`(?<![\\w.\\-/])(?:${[...byTarget.keys()].map((to) => to.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\w.-])`, "g");
+  return (text) => text.replace(pattern, (matched) => byTarget.get(matched) ?? matched).replaceAll("18080", String(meta.port));
 }
 function start(meta: Meta, argv: string[], env: Record<string, string>, cwd: string, stdio: StdioOptions, detached = false) {
   const map = outside(meta);

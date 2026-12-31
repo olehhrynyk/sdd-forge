@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: d9c7b9715026bc9e2cc9905f711b4da087b26d251ed762a3ad702927ce8ce35c
-// body-sha256: 73c0b6b755844dcc39bb6a572a0c2e963a6e17cde26f7fa1602c2cfaaa4a3187
+// source-sha256: 2b14b8caae065f347f0a6d74bf8ed27d38898f7590069f0c7d44e8fbee7a1c6b
+// body-sha256: e09b2cf3a6ce9130b726f209af2b987a821e2ac691bac1880c8f2245fe870342
 // bun-version: 1.3.14
 // @bun
 
@@ -1213,6 +1213,13 @@ function sendHttpError(socket, status, label, message, headers = "") {
     return;
   const body = JSON.stringify({ error: message });
   try {
+    socket.resume();
+    const closeTimer = setTimeout(() => {
+      if (!socket.destroyed)
+        socket.destroy();
+    }, 500);
+    closeTimer.unref?.();
+    socket.once("close", () => clearTimeout(closeTimer));
     socket.end(`HTTP/1.1 ${status} ${label}\r
 Content-Type: application/json\r
 Content-Length: ${Buffer.byteLength(body, "utf8")}\r
@@ -1257,6 +1264,7 @@ async function startEgressProxy(options) {
   const headerTimeoutMs = Math.max(50, options.headerTimeoutMs ?? DEFAULT_HEADER_TIMEOUT_MS);
   const maxConnections = Math.max(1, options.maxConnections ?? DEFAULT_MAX_CONNECTIONS);
   const stats = { allowed: 0, denied: 0 };
+  const allSockets = new Set;
   const activeSockets = new Set;
   const serve = async (client, head, rest) => {
     const { method, target } = head;
@@ -1360,6 +1368,8 @@ ${[...headers, "connection: close"].join(`\r
     });
   };
   const server = net2.createServer({ pauseOnConnect: false }, (client) => {
+    allSockets.add(client);
+    client.on("close", () => allSockets.delete(client));
     client.on("error", () => client.destroy());
     if (activeSockets.size >= maxConnections) {
       stats.denied++;
@@ -1415,11 +1425,12 @@ ${[...headers, "connection: close"].join(`\r
     proxyUrl: `http://${boundHost}:${boundPort}`,
     stats,
     stop: async () => {
-      for (const s of activeSockets) {
+      for (const s of allSockets) {
         try {
           s.destroy();
         } catch {}
       }
+      allSockets.clear();
       activeSockets.clear();
       await new Promise((resolve) => server.close(() => resolve()));
     }
