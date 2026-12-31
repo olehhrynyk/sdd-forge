@@ -2,9 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { gitRevParse, readPlainFile } from "./factory/concurrency.ts";
+import { assertNoSymlinkOnPath, readPlainFile } from "./factory/concurrency.ts";
 import { AGENT_ROLE_ENV } from "./factory/decision-guard.ts";
-import { appendToLedger, locateObserverStateDir, type ObserveState, readObserverFile, readStateIn, resolveObserverStateDir, switchObserver, withObserverLock } from "./observe-state.ts";
+import { appendToLedger, canonicalGitCommonDir, gitRevParsePipe, locateObserverStateDir, type ObserveState, readObserverFile, readStateIn, resolveObserverStateDir, switchObserver, withObserverLock } from "./observe-state.ts";
 import { detectTestCommand } from "./repo-detect.ts";
 import { loadToolsManifest } from "./tools-runner.ts";
 
@@ -72,8 +72,12 @@ const PREPARES = /^(?:cd|pwd|echo|printf|true|:|export|unset|sleep|mkdir|git add
 const NO_RUNNER = /\bno module named|cannot find (?:module|package)|command not found|missing script|not installed|could not determine executable/i;
 const COULD_NOT_PREPARE = /\bcd:|no such file or directory|not a directory|permission denied|^fatal: /im;
 
-/** A file or folder as seen from `folder`. */
-const resolveFrom = (folder: string, file: string) => (/^[/~$]/.test(file) ? file : path.join(folder, file));
+/** A file or folder as seen from `folder`, normalized so `.` and `..` segments cannot hide hook paths. */
+const resolveFrom = (folder: string, file: string) => {
+  const slash = file.replaceAll("\\", "/");
+  if (/^[~$]/.test(slash)) return slash;
+  return slash.startsWith("/") ? path.normalize(slash) : path.join(folder, slash);
+};
 
 /** Splits a shell command line into its commands, also those inside `$(...)`. Null when it cannot be split safely. */
 export function parseShell(source: string, cwd = ""): ShellCommand[] | null {
@@ -611,7 +615,7 @@ function isAllowed(said: Said | undefined, bypass: BypassKind): boolean {
   return false;
 }
 
-const isHookPath = (file: string) => /(?:^|[\\/])\.(?:git|claude|codex|agent)[\\/]hooks(?:[\\/]|$)/.test(file);
+const isHookPath = (file: string) => /(?:^|\/)\.(?:git|claude|codex|agent)\/hooks(?:\/|$)/.test(path.posix.normalize(file.replaceAll("\\", "/")));
 /** Git commands that run hooks. `git log --grep` and the like only search for the words. */
 const GIT_WITH_HOOKS = new Set(["commit", "push", "merge", "rebase", "am"]);
 const GIT_OPTION_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace"]);
@@ -1035,9 +1039,9 @@ export function settleCall(call: ToolCall, result: Json, details: unknown, testC
   }
 }
 
-/** Files that an edit tool wrote. */
+/** Files that an edit tool wrote. Normalize each path before classifying so `.claude/./hooks/...` is never missed. */
 export function hookEdits(files: string[], cwd: string): Bypass[] {
-  const hooks = files.filter(isHookPath).map((file) => resolveFrom(cwd, file));
+  const hooks = files.map((file) => resolveFrom(cwd, file)).filter(isHookPath);
   return hooks.length > 0 ? [{ kind: "hookFile", files: hooks }] : [];
 }
 
@@ -1192,7 +1196,7 @@ const usage = () => `Usage:
       What was checked, how often the rules are right, and whether to go on.`;
 
 function locate({ cwd, env = process.env }: ObserveOptions): Place {
-  const root = gitRevParse("--show-toplevel", cwd);
+  const root = gitRevParsePipe("--show-toplevel", cwd);
   const dir = root && locateObserverStateDir(cwd, env);
   if (!dir) throw new Error("This is not a Git repository. The results are kept in its Git folder, so run this inside one.");
   const dirs = [...new Set([root, cwd].map((folder) => fs.realpathSync(folder)))];
@@ -1413,16 +1417,29 @@ function switchTo(place: Place, { env = process.env }: ObserveOptions, on: boole
 
 const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
 
+const isSafeAncestorChain = (dir: string): boolean => {
+  try {
+    assertNoSymlinkOnPath(path.resolve(dir), "the transcript folder");
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 /** Only a session of this project, in the folder where Claude Code keeps it, whatever the hook was told. Null for anything else. */
 function readTranscript(sessionDirs: string[], input: Json): { session: string; read: () => string } | null {
   const { transcript_path: given, session_id: id } = input;
   if (typeof given !== "string" || !path.isAbsolute(given) || !isSessionName(given)) return null;
   const name = path.basename(given);
-  if (id !== undefined && id !== path.basename(name, ".jsonl")) return null;
-  const folder = fs.realpathSync(path.dirname(given));
-  const isOurs = sessionDirs.some((dir) => fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() && fs.realpathSync(dir) === folder);
+  if (typeof id !== "string" || id !== path.basename(name, ".jsonl")) return null;
+  const givenDir = path.dirname(given);
+  if (!isSafeAncestorChain(givenDir)) return null;
+  const folder = fs.realpathSync(givenDir);
+  const isOurs = sessionDirs.some((dir) => isSafeAncestorChain(dir) && fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() && fs.realpathSync(dir) === folder);
   if (!isOurs) return null;
-  return { session: sessionId(given), read: () => readPlainFile(path.join(folder, name), MAX_TRANSCRIPT_BYTES)?.toString("utf8") ?? "" };
+  const target = path.join(folder, name);
+  if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isFile()) return null;
+  return { session: sessionId(given), read: () => readPlainFile(target, MAX_TRANSCRIPT_BYTES)?.toString("utf8") ?? "" };
 }
 
 /** What the turns since `since` add to what is known about a session. Null when there is nothing new. */
@@ -1452,8 +1469,12 @@ export async function observeStop(readInput: () => Promise<string>, options: Obs
     if (!live || !live.enabled) return "";
     const input = parseLine(await readInput());
     if (!input) return "";
-    // The session may have moved to another worktree of this repository
-    const folders = [cwd, input.cwd].filter((folder) => typeof folder === "string" && (folder === cwd || resolveObserverStateDir(folder, env) === dir));
+    // The session may have moved to another worktree of this repository; verify canonical Git common-dir equality independently of SDD_STATE_DIR.
+    const repoCommonDir = canonicalGitCommonDir(cwd);
+    if (!repoCommonDir) return "";
+    const folders = [cwd, input.cwd].filter(
+      (folder) => typeof folder === "string" && (folder === cwd || (canonicalGitCommonDir(folder) === repoCommonDir && resolveObserverStateDir(folder, env) === dir)),
+    );
     const places = [...new Set<string>(folders)].map((folder) => locate({ ...options, cwd: folder }));
     const transcript = readTranscript(places.flatMap((place) => place.sessionDirs), input);
     if (!transcript) return "";

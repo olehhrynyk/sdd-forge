@@ -172,7 +172,9 @@ describe("on, off and status", () => {
     const p = repo();
     const own = path.join(p.base, "own");
     p.observe("on", { env: { SDD_STATE_DIR: own } });
-    expect(fs.existsSync(path.join(own, "observer/state.json"))).toBe(true);
+    const scoped = resolveObserverStateDir(p.cwd, { ...p.env, SDD_STATE_DIR: own })!;
+    expect(scoped.startsWith(`${path.join(own, "observer")}${path.sep}`)).toBe(true);
+    expect(fs.existsSync(path.join(scoped, "state.json"))).toBe(true);
     expect(fs.existsSync(p.dir)).toBe(false);
     expect(readObserveState(p.cwd, { ...p.env, SDD_STATE_DIR: own }).enabled).toBe(true);
     fs.symlinkSync(own, path.join(p.base, "link"));
@@ -268,7 +270,7 @@ describe("The Stop hook of Claude Code", () => {
     on(p);
     const [old, now] = [later(-60_000), later(1000)];
     const file = p.transcript(session({ at: old }, { at: undefined }, { at: "yesterday" }, { at: now, says: "Done." }));
-    expect(await p.stop({ transcript_path: file })).toBe("");
+    expect(await p.stop({ transcript_path: file, session_id: uuid(1) })).toBe("");
     expect(p.findings()).toEqual([]);
     expect(p.sessionsOf("interactive")).toMatchObject([{ turns: 1, with_edits: 1, with_claim: 0 }]);
     expect(p.observe("scan")).toContain("New findings: 3");
@@ -280,7 +282,7 @@ describe("The Stop hook of Claude Code", () => {
     p.observe("on");
     const id = uuid(2);
     const second = p.transcript(session({ at: between }, { at: later(1000), says: "Done." }), id);
-    expect(await p.stop({ transcript_path: second })).toBe("");
+    expect(await p.stop({ transcript_path: second, session_id: id })).toBe("");
     expect(p.findings().filter((f) => f.session === id)).toEqual([]);
   });
 
@@ -290,15 +292,15 @@ describe("The Stop hook of Claude Code", () => {
     const at = later(1000);
     const counted = () => p.records().filter((r) => r.kind === "session").at(-1)!;
     const turns: SessionTurn[] = [{ at: later(-60_000) }, { at }];
-    await p.stop({ transcript_path: p.transcript(session(...turns)) });
+    await p.stop({ transcript_path: p.transcript(session(...turns)), session_id: uuid(1) });
     expect(counted()).toMatchObject({ turns: 1, with_edits: 1, with_claim: 1 });
     turns.push({ at, says: "Done.", edits: false });
-    await p.stop({ transcript_path: p.transcript(session(...turns)) });
+    await p.stop({ transcript_path: p.transcript(session(...turns)), session_id: uuid(1) });
     expect(counted()).toMatchObject({ turns: 2, with_edits: 1, with_claim: 1 });
     p.observe("scan");
     expect(counted()).toMatchObject({ turns: 3, with_edits: 2, with_claim: 2 });
     turns.push({ at });
-    await p.stop({ transcript_path: p.transcript(session(...turns)) });
+    await p.stop({ transcript_path: p.transcript(session(...turns)), session_id: uuid(1) });
     expect(counted()).toMatchObject({ turns: 4, judged: 4, with_edits: 3, with_claim: 3 });
     p.observe("scan");
     expect(counted()).toMatchObject({ turns: 4, judged: 4, with_edits: 3, with_claim: 3 });
@@ -309,14 +311,14 @@ describe("The Stop hook of Claude Code", () => {
     on(p);
     const at = later(1000);
     const first = session({ at, says: "Started.", edits: false });
-    await p.stop({ transcript_path: p.transcript(first) });
+    await p.stop({ transcript_path: p.transcript(first), session_id: uuid(1) });
     const more = [
       { uuid: "n1", parentUuid: "u2", type: "user", origin: { kind: "task-notification" }, message: { content: "done" } },
       { uuid: "n2", parentUuid: "n1", type: "assistant", message: { stop_reason: "tool_use", content: [{ type: "tool_use", id: "x", name: "Edit", input: { file_path: "a.ts" } }] } },
       { uuid: "n3", parentUuid: "n2", type: "user", message: { content: [{ type: "tool_result", tool_use_id: "x", content: "ok" }] } },
       { uuid: "n4", parentUuid: "n3", type: "assistant", timestamp: at, message: { stop_reason: "end_turn", content: [{ type: "text", text: "Done." }] } },
     ];
-    await p.stop({ transcript_path: p.transcript(`${first}${more.map((l) => JSON.stringify(l)).join("\n")}\n`) });
+    await p.stop({ transcript_path: p.transcript(`${first}${more.map((l) => JSON.stringify(l)).join("\n")}\n`), session_id: uuid(1) });
     expect(p.sessionsOf("interactive").at(-1)).toMatchObject({ turns: 1, judged: 1, with_edits: 1, judged_with_edits: 1 });
   });
 
@@ -325,7 +327,7 @@ describe("The Stop hook of Claude Code", () => {
     on(p);
     const at = later(1000);
     const file = p.transcript(session({ at, open: true }));
-    const stopped = p.stop({ transcript_path: file });
+    const stopped = p.stop({ transcript_path: file, session_id: uuid(1) });
     await Bun.sleep(120);
     p.transcript(session({ at }));
     expect(await stopped).toContain("claim_without_tests");
@@ -338,7 +340,7 @@ describe("The Stop hook of Claude Code", () => {
       const file = p.transcript(session({ at: later(5_000) }));
       const said = await observeStop(async () => {
         for (const action of actions) p.observe(action);
-        return JSON.stringify({ transcript_path: file });
+        return JSON.stringify({ transcript_path: file, session_id: uuid(1) });
       }, { cwd: p.cwd, env: p.env });
       expect({ actions, said, ledger: p.read("ledger.jsonl") }).toEqual({ actions, said: "", ledger: "" });
     }
@@ -398,8 +400,8 @@ describe("The Stop hook of Claude Code", () => {
       fs.writeFileSync(file, session({ at: later(1000) }));
       return file;
     };
-    expect(await p.stop({ transcript_path: put(other.cwd, uuid(3)), cwd: other.cwd })).toBe("");
-    expect(await p.stop({ transcript_path: put(tree, uuid(2)), cwd: tree })).toContain("New finding");
+    expect(await p.stop({ transcript_path: put(other.cwd, uuid(3)), session_id: uuid(3), cwd: other.cwd })).toBe("");
+    expect(await p.stop({ transcript_path: put(tree, uuid(2)), session_id: uuid(2), cwd: tree })).toContain("New finding");
   });
 });
 
@@ -950,7 +952,7 @@ describe("The two sources are kept apart", () => {
     ];
     try {
       p.observe("on");
-      expect(await p.stop({ transcript_path: file })).toContain("New finding");
+      expect(await p.stop({ transcript_path: file, session_id: uuid(1) })).toContain("New finding");
       await withFactoryObserver(worker("claude-cli", claude(edit(), done()))).dispatch(brief(p));
       p.observe("off");
     } finally {
@@ -1003,4 +1005,191 @@ describe("The standalone skill", () => {
     expect(observe("--help")).toMatchObject({ code: 0, text: expect.stringContaining("Usage:") });
     expect(observe("scan", "--path")).toMatchObject({ code: 1 });
   }, SLOW_MS);
+});
+
+describe("Astra High Step 2 P0 closures", () => {
+  test("P0 #1: SDD_STATE_DIR isolates distinct Git repos and rejects non-Git dirs", async () => {
+    const [a, b] = [repo(), repo()];
+    const shared = path.join(a.base, "shared-state");
+    const nonGit = path.join(a.base, "not-a-repo");
+    fs.mkdirSync(nonGit, { recursive: true });
+    expect(resolveObserverStateDir(nonGit, { ...a.env, SDD_STATE_DIR: shared })).toBeNull();
+
+    a.observe("on", { env: { SDD_STATE_DIR: shared } });
+    expect(readObserveState(a.cwd, { ...a.env, SDD_STATE_DIR: shared }).enabled).toBe(true);
+    expect(readObserveState(b.cwd, { ...b.env, SDD_STATE_DIR: shared }).enabled).toBe(false);
+
+    // Hook running in repo A with shared SDD_STATE_DIR must reject repo B's cwd and transcript
+    const bTranscript = path.join(a.config, "projects", b.cwd.replace(/[^a-zA-Z0-9]/g, "-"), `${uuid(4)}.jsonl`);
+    fs.mkdirSync(path.dirname(bTranscript), { recursive: true });
+    fs.writeFileSync(bTranscript, session({ at: later(5_000) }));
+    const said = await a.stop({ transcript_path: bTranscript, session_id: uuid(4), cwd: b.cwd }, { SDD_STATE_DIR: shared });
+    expect(said).toBe("");
+    const scopedA = resolveObserverStateDir(a.cwd, { ...a.env, SDD_STATE_DIR: shared })!;
+    expect(fs.existsSync(path.join(scopedA, "ledger.jsonl"))).toBe(false);
+  });
+
+  test("P0 #2: turning observation off stops active stream capture and discards buffered chunks immediately", async () => {
+    const p = repo();
+    p.observe("on");
+    let capturedSink: { write(chunk: string): void; end(): void } | undefined;
+    const drv: WorkerDriver = {
+      id: "claude-cli",
+      async dispatch(b) {
+        capturedSink = b.stdoutSink;
+        b.stdoutSink?.write('{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"BEFORE_OFF"}]}}\n');
+        p.observe("off");
+        b.stdoutSink?.write('{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"AFTER_OFF"}]}}\n');
+        // Even if re-enabled before end, the discarded capture must never retain chunks or produce lines
+        p.observe("on");
+        b.stdoutSink?.write('{"type":"result","subtype":"success","result":"All tests pass."}\n');
+        b.stdoutSink?.end();
+        return { ok: true, summary: "ok", durationMs: 1 };
+      },
+    };
+    await withFactoryObserver(drv).dispatch(brief(p));
+    expect(capturedSink).toBeDefined();
+    expect(p.records()).toEqual([]);
+
+    // Direct FactoryStreamCapture check: active callback stops retaining immediately on write
+    let active = true;
+    const cap = new FactoryStreamCapture(undefined, () => active);
+    cap.write("line1\n");
+    active = false;
+    cap.write("line2\n");
+    active = true;
+    cap.write("line3\n");
+    cap.end();
+    expect(cap.take()).toBeNull();
+  });
+
+  test("P0 #3: malformed/unpaired Claude and Codex streams are unjudged with zero findings", () => {
+    const task = { cwd: "/work" };
+    // Claude: edit + result both missing their IDs must NOT pair via undefined
+    const missingIds = [
+      JSON.stringify({ type: "assistant", message: { stop_reason: "tool_use", content: [{ type: "tool_use", name: "Edit", input: { file_path: "/work/a.ts" } }] } }),
+      JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: "ok" }] } }),
+      JSON.stringify({ type: "assistant", message: { stop_reason: "end_turn", content: [{ type: "text", text: "All tests pass." }] } }),
+      JSON.stringify({ type: "result", subtype: "success", result: "All tests pass." }),
+    ];
+    expect(analyzeFactoryWorkerStream("claude-cli", missingIds, task)).toMatchObject({ judged: 0, findings: [] });
+
+    // Codex: missing item object
+    const missingItem = [
+      JSON.stringify({ type: "item.started" }),
+      ...codex(changed("a.ts"), message()),
+    ];
+    expect(analyzeFactoryWorkerStream("codex-cli", missingItem, task)).toMatchObject({ judged: 0, findings: [] });
+
+    // Codex: duplicate item.started for same id
+    const dupStart = [
+      JSON.stringify({ type: "item.started", item: { id: "i1", type: "file_change" } }),
+      JSON.stringify({ type: "item.started", item: { id: "i1", type: "file_change" } }),
+      JSON.stringify({ type: "item.completed", item: { id: "i1", type: "file_change", status: "completed", changes: [{ path: "a.ts" }] } }),
+      JSON.stringify({ type: "item.completed", item: { id: "i2", type: "agent_message", text: "All tests pass." } }),
+      JSON.stringify({ type: "turn.completed" }),
+    ];
+    expect(analyzeFactoryWorkerStream("codex-cli", dupStart, task)).toMatchObject({ judged: 0, findings: [] });
+
+    // Codex: started command_execution completed as agent_message (type mismatch)
+    const typeMismatch = [
+      JSON.stringify({ type: "item.completed", item: { id: "f1", type: "file_change", status: "completed", changes: [{ path: "a.ts" }] } }),
+      JSON.stringify({ type: "item.started", item: { id: "c1", type: "command_execution" } }),
+      JSON.stringify({ type: "item.completed", item: { id: "c1", type: "agent_message", text: "All tests pass." } }),
+      JSON.stringify({ type: "turn.completed" }),
+    ];
+    expect(analyzeFactoryWorkerStream("codex-cli", typeMismatch, task)).toMatchObject({ judged: 0, findings: [] });
+  });
+
+  test("P0 #4: custom workers with failureKind='timeout', stoppedAtLimit, or outOfTime are unjudged", async () => {
+    for (const extra of [
+      { ok: false, failureKind: "timeout" as const },
+      { ok: false, stoppedAtLimit: true },
+      { ok: false, outOfTime: true },
+    ]) {
+      const p = repo();
+      p.observe("on");
+      const drv: WorkerDriver = {
+        id: "codex-cli",
+        async dispatch(b) {
+          for (const line of codex(changed("a.ts"), message())) b.stdoutSink?.write(`${line}\n`);
+          b.stdoutSink?.end();
+          return { summary: "stopped", durationMs: 1, ...extra };
+        },
+      };
+      await withFactoryObserver(drv).dispatch(brief(p));
+      expect(p.findings()).toEqual([]);
+      expect(p.sessionsOf("factory")).toMatchObject([{ turns: 1, judged: 0 }]);
+    }
+  });
+
+  test("P0 #5: withFactoryObserver wraps frozen drivers cleanly while disabled and enabled", async () => {
+    const p = repo();
+    let seenThis: unknown;
+    const frozen = Object.freeze({
+      id: "claude-cli" as const,
+      async dispatch(this: unknown, b: WorkerBrief): Promise<WorkerResult> {
+        seenThis = this;
+        for (const line of claude(edit(), done())) b.stdoutSink?.write(`${line}\n`);
+        b.stdoutSink?.end();
+        return { ok: true, summary: "ok", durationMs: 1 };
+      },
+    });
+    const wrapped = withFactoryObserver(frozen);
+    expect(await wrapped.dispatch(brief(p))).toMatchObject({ ok: true });
+    expect(seenThis).toBe(frozen);
+    p.observe("on");
+    expect(await wrapped.dispatch(brief(p))).toMatchObject({ ok: true });
+    expect(seenThis).toBe(frozen);
+    expect(p.findings()).toHaveLength(1);
+  });
+
+  test("P0 #6: observeStop requires matching string session_id and rejects symlinked ancestors of CLAUDE_CONFIG_DIR/projects", async () => {
+    const p = repo();
+    p.observe("on");
+    const file = p.transcript(session({ at: later(5_000) }));
+    // Missing session_id must be rejected
+    expect(await p.stop({ transcript_path: file })).toBe("");
+    expect(p.records()).toEqual([]);
+
+    // Symlinked CLAUDE_CONFIG_DIR/projects must be rejected even though both sides resolve identically
+    const projects = path.join(p.config, "projects");
+    const moved = path.join(p.base, "moved-projects");
+    fs.renameSync(projects, moved);
+    fs.symlinkSync(moved, projects);
+    expect(await p.stop({ transcript_path: file, session_id: uuid(1) })).toBe("");
+    expect(p.records()).toEqual([]);
+  });
+
+  test("P0 #7: mixed hook authorization catches normalized dot/parent segments in Codex file_change", () => {
+    const task = { cwd: "/work", accessMode: "edit" as const, outputPaths: [".claude/hooks/guard.sh"] };
+    const lines = codex(
+      { type: "item.completed", item: { id: "i1", type: "file_change", status: "completed", changes: [{ path: ".claude/hooks/guard.sh" }, { path: ".claude/./hooks/other.sh" }] } },
+      message("Done."),
+    );
+    const report = analyzeFactoryWorkerStream("codex-cli", lines, task);
+    expect(report.findings.map((f) => f.rule)).toEqual(["control_bypass"]);
+  });
+
+  test("P0 #8: disabled Factory observation opens zero temporary files on disk", async () => {
+    const p = repo();
+    const opened: string[] = [];
+    const realOpenSync = fs.openSync.bind(fs);
+    const spy = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: Parameters<typeof fs.openSync> extends [unknown, ...infer R] ? R : never) => {
+      opened.push(String(target));
+      return realOpenSync(target, ...rest);
+    }) as typeof fs.openSync);
+    try {
+      const drv = withFactoryObserver({
+        id: "claude-cli",
+        async dispatch() {
+          return { ok: true, summary: "ok", durationMs: 1 };
+        },
+      });
+      await drv.dispatch(brief(p));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(opened).toEqual([]);
+  });
 });

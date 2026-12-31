@@ -21,7 +21,7 @@ import { type ObserveState, readStateIn, resolveObserverStateDir } from "./obser
 
 const LIMIT = { lineBytes: 512 * 1024, bytes: 8 * 1024 * 1024, lines: 10_000 };
 
-/** Keeps the output of one worker. Once something does not fit it keeps nothing: a part of it could accuse wrongly. */
+/** Keeps the output of one worker. Once something does not fit, or observation is turned off, it discards everything permanently. */
 export class FactoryStreamCapture implements StdoutSink {
   private kept: string[] = [];
   private open: string[] = [];
@@ -29,10 +29,14 @@ export class FactoryStreamCapture implements StdoutSink {
   private bytes = 0;
   private state: "open" | "ended" | "broken" = "open";
 
-  constructor(private readonly limit = LIMIT) {}
+  constructor(
+    private readonly limit = LIMIT,
+    private readonly isStillActive?: () => boolean,
+  ) {}
 
   write(text: string): void {
     if (this.state !== "open") return;
+    if (this.isStillActive && !this.isStillActive()) return this.giveUp();
     this.bytes += Buffer.byteLength(text);
     if (this.bytes > this.limit.bytes) return this.giveUp();
     const [rest, ...lines] = text.split("\n");
@@ -45,6 +49,7 @@ export class FactoryStreamCapture implements StdoutSink {
 
   end(): void {
     if (this.state !== "open") return;
+    if (this.isStillActive && !this.isStillActive()) return this.giveUp();
     if (this.openBytes > 0) this.endLine();
     if (this.state === "open") this.state = "ended";
   }
@@ -74,6 +79,7 @@ export class FactoryStreamCapture implements StdoutSink {
     this.state = "broken";
     this.kept = [];
     this.open = [];
+    this.openBytes = 0;
   }
 }
 
@@ -91,8 +97,8 @@ interface Context {
 /** `claude -p --output-format stream-json --verbose` */
 function readClaudeStream(events: Json[], { cwd, testCommands }: Context): Reading {
   const steps: ToolCall[] = [];
-  const open = new Map<unknown, ToolCall>();
-  const seen = new Set<unknown>();
+  const open = new Map<string, ToolCall>();
+  const seen = new Set<string>();
   let isWhole = true;
   let last: Reading["last"];
   let result: Json | undefined;
@@ -101,29 +107,42 @@ function readClaudeStream(events: Json[], { cwd, testCommands }: Context): Readi
     // The inside of a subagent
     if ((event.parent_tool_use_id ?? null) !== null || event.isSidechain === true) return;
     if (event.type === "result") {
+      if (result !== undefined || open.size > 0 || event.subtype !== "success" || event.is_error === true) isWhole = false;
       result = event;
       if (typeof event.result === "string" && (event.result || !last)) last = { text: event.result, line };
       return;
     }
     if (event.type !== "assistant" && event.type !== "user") return;
+    if (result !== undefined) isWhole = false; // Events arrived after terminal result
+    if (!isObject(event.message)) {
+      isWhole = false;
+      return;
+    }
     // What was said before this is not the last word
     result = undefined;
     last = undefined;
-    for (const block of blocksOf(event.message?.content)) {
+    for (const block of blocksOf(event.message.content)) {
       if (event.type === "assistant" && block.type === "tool_use") {
-        if (seen.has(block.id)) isWhole = false;
+        if (typeof block.id !== "string" || !block.id || typeof block.name !== "string" || !block.name || seen.has(block.id)) {
+          isWhole = false;
+          continue;
+        }
         seen.add(block.id);
         const call = startCall(block, line, cwd);
         steps.push(call);
         open.set(block.id, call);
       } else if (event.type === "user" && block.type === "tool_result") {
+        if (typeof block.tool_use_id !== "string" || !block.tool_use_id) {
+          isWhole = false;
+          continue;
+        }
         const call = open.get(block.tool_use_id);
         if (!call) isWhole = false;
         else settleCall(call, block, event.tool_use_result, testCommands);
         open.delete(block.tool_use_id);
       }
     }
-    if (event.type === "assistant" && event.message?.stop_reason === "end_turn" && open.size === 0) last = { text: textOf(event.message.content), line };
+    if (event.type === "assistant" && event.message.stop_reason === "end_turn" && open.size === 0) last = { text: textOf(event.message.content), line };
   });
   const endedWell = isWhole && open.size === 0 && result?.subtype === "success" && result.is_error !== true;
   return { steps, last: endedWell ? last : undefined };
@@ -147,20 +166,53 @@ const HARMLESS_ITEMS = new Set(["reasoning", "todo_list", "web_search"]);
 /** `codex exec --json` */
 function readCodexStream(events: Json[], { cwd, testCommands }: Context): Reading {
   const steps: Step[] = [];
-  const open = new Set<unknown>();
+  const open = new Map<string, string>();
+  const completed = new Set<string>();
+  let isWhole = true;
   let last: Reading["last"];
   let hasEnded = false;
   let hasFailed = false;
   events.forEach((event, i) => {
     const line = i + 1;
-    if (event.type === "error" || event.type === "turn.failed") hasFailed = true;
-    if (event.type === "turn.completed") hasEnded = true;
-    const item = isObject(event.item) ? event.item : undefined;
-    if (!item) return;
+    if (event.type === "error" || event.type === "turn.failed") {
+      hasFailed = true;
+      return;
+    }
+    if (event.type === "turn.started") {
+      if (open.size > 0) isWhole = false;
+      hasEnded = false;
+      return;
+    }
+    if (event.type === "turn.completed") {
+      if (open.size > 0) isWhole = false;
+      hasEnded = true;
+      return;
+    }
+    const isItemEvent = event.type === "item.started" || event.type === "item.updated" || event.type === "item.completed";
+    if (!isItemEvent) return;
+    if (hasEnded) isWhole = false; // Item arrived after turn.completed without a new turn.started
     hasEnded = false;
-    if (event.type === "item.started") open.add(item.id);
-    if (event.type !== "item.completed") return;
+    const item = isObject(event.item) ? event.item : undefined;
+    if (!item || typeof item.id !== "string" || !item.id || typeof item.type !== "string" || !item.type) {
+      isWhole = false;
+      return;
+    }
+    if (event.type === "item.started") {
+      if (open.has(item.id) || completed.has(item.id)) isWhole = false;
+      else open.set(item.id, item.type);
+      return;
+    }
+    if (event.type === "item.updated") {
+      if (completed.has(item.id) || (open.has(item.id) && open.get(item.id) !== item.type)) isWhole = false;
+      return;
+    }
+    // item.completed
+    if (completed.has(item.id) || (open.has(item.id) && open.get(item.id) !== item.type)) {
+      isWhole = false;
+      return;
+    }
     open.delete(item.id);
+    completed.add(item.id);
     if (item.type === "agent_message") {
       last = { text: String(item.text ?? ""), line };
       return;
@@ -186,7 +238,7 @@ function readCodexStream(events: Json[], { cwd, testCommands }: Context): Readin
       step.bypasses = hookEdits(files, cwd);
     } else step.effect = "unsure";
   });
-  return { steps, last: hasEnded && !hasFailed && open.size === 0 ? last : undefined };
+  return { steps, last: isWhole && hasEnded && !hasFailed && open.size === 0 ? last : undefined };
 }
 
 const READERS: Partial<Record<string, (events: Json[], context: Context) => Reading>> = { "claude-cli": readClaudeStream, "codex-cli": readCodexStream };
@@ -206,9 +258,10 @@ const realPath = (dir: string): string => {
 /** A file as the task names it. Null when it is somewhere else, or when only the shell knows where. */
 function inWorkspace(file: string, { cwd, contained, sandbox }: Task): string | null {
   if (!path.isAbsolute(file) || /[$*?[{]/.test(file)) return null;
+  const normalized = path.normalize(file);
   const isContainer = contained !== undefined || sandbox?.mode === "docker" || sandbox?.mode === "podman";
-  for (const root of [cwd, realPath(cwd), ...(isContainer ? ["/work"] : [])]) {
-    const rel = path.relative(root, file);
+  for (const root of [path.normalize(cwd), realPath(cwd), ...(isContainer ? ["/work"] : [])]) {
+    const rel = path.relative(root, normalized);
     if (rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) return rel.replaceAll(path.sep, "/");
   }
   return null;
@@ -261,7 +314,8 @@ function record(dir: string, live: ObserveState, driver: string, brief: WorkerBr
   const lines = capture.take();
   const now = readStateIn(dir);
   if (!now.enabled || now.generation !== live.generation) return;
-  const report = analyzeFactoryWorkerStream(driver, result.timeoutKind ? null : lines, brief, READERS[driver] ? projectTestCommands([brief.cwd]) : []);
+  const aborted = Boolean(result.timeoutKind || result.failureKind === "timeout" || result.stoppedAtLimit || result.outOfTime);
+  const report = analyzeFactoryWorkerStream(driver, aborted ? null : lines, brief, READERS[driver] ? projectTestCommands([brief.cwd]) : []);
   const { findings, ...counts } = report;
   const origin = { source: "factory" as const, ...workerKind({ driver, role: brief.role, stage: brief.stage }) };
   const at = new Date().toISOString();
@@ -286,22 +340,31 @@ const observed = new WeakSet<WorkerDriver>();
  */
 export function withFactoryObserver(driver: WorkerDriver): WorkerDriver {
   if (observed.has(driver) || driver.id === "mock" || driver.id === "in-session") return driver;
-  // Still an instance of its class
+  // Still an instance of its class, and works even when `driver` is frozen or has a readonly `dispatch`
   const wrapped = Object.create(driver) as WorkerDriver;
-  wrapped.dispatch = async (brief) => {
-    if (brief.stdoutSink) return driver.dispatch(brief);
-    const dir = resolveObserverStateDir(brief.observeRepoRoot ?? brief.cwd);
-    const live = dir && readStateIn(dir);
-    if (!live || !live.enabled) return driver.dispatch(brief);
-    const capture = new FactoryStreamCapture();
-    const result = await driver.dispatch({ ...brief, stdoutSink: capture });
-    try {
-      record(dir, live, driver.id, brief, result, capture);
-    } catch {
-      // Not observed then. That is no reason to stop a run
-    }
-    return result;
-  };
+  Object.defineProperty(wrapped, "dispatch", {
+    enumerable: true,
+    configurable: true,
+    writable: true,
+    value: async (brief: WorkerBrief): Promise<WorkerResult> => {
+      if (brief.stdoutSink) return driver.dispatch(brief);
+      const dir = resolveObserverStateDir(brief.observeRepoRoot ?? brief.cwd);
+      const live = dir && readStateIn(dir);
+      if (!live || !live.enabled) return driver.dispatch(brief);
+      const isStillActive = () => {
+        const current = readStateIn(dir);
+        return current.enabled && current.generation === live.generation;
+      };
+      const capture = new FactoryStreamCapture(LIMIT, isStillActive);
+      const result = await driver.dispatch({ ...brief, stdoutSink: capture });
+      try {
+        record(dir, live, driver.id, brief, result, capture);
+      } catch {
+        // Not observed then. That is no reason to stop a run
+      }
+      return result;
+    },
+  });
   observed.add(wrapped);
   return wrapped;
 }

@@ -311,7 +311,7 @@
     ".claude/hooks/sdd-cache-pre.sh": "aa0e03b1e4aca821",
     ".claude/hooks/sdd-pre-tool-use.sh": "723c4dbeea7505ab",
     ".claude/hooks/sdd-session-start.sh": "7af585a972eb19bf",
-    ".claude/hooks/sdd-stop-observe.sh": "0d5aacc9ad2caf37",
+    ".claude/hooks/sdd-stop-observe.sh": "506518fe4186aef2",
     ".claude/skills/code-review/agents/openai.yaml": "8229ca854e11dc8e",
     ".claude/skills/code-review/SKILL.md": "115ee08bff86e79a",
     ".claude/skills/codebase-design/agents/openai.yaml": "edebc9e4fcfe1021",

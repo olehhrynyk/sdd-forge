@@ -7,18 +7,26 @@
 if [ -n "${SDD_FACTORY_ROLE:-}" ]; then exit 0; fi
 cd "$(dirname "${BASH_SOURCE[0]}")/../.." >/dev/null 2>&1 || exit 0
 
-# The same place as locateObserverStateDir in src/observe-state.ts
+# The same place as locateObserverStateDir in src/observe-state.ts: Git membership is required even with SDD_STATE_DIR
+COMMON_DIR="$(git rev-parse --git-common-dir 2>/dev/null)" || exit 0
+if [ -z "$COMMON_DIR" ]; then exit 0; fi
 STATE_ROOT="${SDD_STATE_DIR:-}"
 if [ -z "$STATE_ROOT" ]; then
-  COMMON_DIR="$(git rev-parse --git-common-dir 2>/dev/null)" || exit 0
-  if [ -z "$COMMON_DIR" ]; then exit 0; fi
   STATE_ROOT="$COMMON_DIR/sdd-state"
-elif [ "${STATE_ROOT#/}" = "$STATE_ROOT" ]; then
-  exit 0 # A relative path is refused there too
+  STATE_FILE="$STATE_ROOT/observer/state.json"
+  if [ -L "$STATE_ROOT" ] || [ -L "$STATE_ROOT/observer" ] || [ ! -f "$STATE_FILE" ] || [ -L "$STATE_FILE" ]; then exit 0; fi
+  grep -Eq '"enabled"[[:space:]]*:[[:space:]]*true' "$STATE_FILE" 2>/dev/null || exit 0
+else
+  if [ "${STATE_ROOT#/}" = "$STATE_ROOT" ] || [ -L "$STATE_ROOT" ] || [ ! -d "$STATE_ROOT/observer" ] || [ -L "$STATE_ROOT/observer" ]; then exit 0; fi
+  FOUND=0
+  for f in "$STATE_ROOT/observer"/*/state.json; do
+    if [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "$(dirname "$f")" ] && grep -Eq '"enabled"[[:space:]]*:[[:space:]]*true' "$f" 2>/dev/null; then
+      FOUND=1
+      break
+    fi
+  done
+  if [ "$FOUND" -ne 1 ]; then exit 0; fi
 fi
-STATE_FILE="$STATE_ROOT/observer/state.json"
-if [ -L "$STATE_ROOT" ] || [ -L "$STATE_ROOT/observer" ] || [ ! -f "$STATE_FILE" ] || [ -L "$STATE_FILE" ]; then exit 0; fi
-grep -Eq '"enabled"[[:space:]]*:[[:space:]]*true' "$STATE_FILE" 2>/dev/null || exit 0
 
 command -v bun >/dev/null 2>&1 || exit 0
 bun --no-env-file src/cli.ts observe hook 2>/dev/null || true

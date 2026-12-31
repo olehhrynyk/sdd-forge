@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { assertNoSymlinkOnPath, gitRevParse, readPlainFile, withFileLockSync } from "./factory/concurrency.ts";
+import { assertNoSymlinkOnPath, readPlainFile, withFileLockSync } from "./factory/concurrency.ts";
 
 /**
  * Where `sdd observe` keeps its results, and whether it may watch agents while they work. Off unless a person turned it on.
@@ -19,9 +19,49 @@ export class UnsafeObserverFiles extends Error {
 
 const isThere = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false });
 
-/** The folder itself and the one above it are ours. A link there could lead anywhere. */
-function assertOwnFolders(dir: string): void {
-  for (const folder of [path.dirname(dir), dir]) {
+/** Bounded, pipe-only Git lookup so disabled observer discovery never creates temporary files on disk. */
+export function gitRevParsePipe(option: "--show-toplevel" | "--git-common-dir", cwd: string): string {
+  try {
+    const proc = Bun.spawnSync(["git", "rev-parse", option], {
+      cwd,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+      timeout: 5_000,
+    });
+    if (proc.exitCode !== 0 || !proc.stdout) return "";
+    return Buffer.from(proc.stdout.subarray(0, 64 * 1024)).toString("utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+/** Canonical Git common directory for `cwd`, or null outside of a Git repository. Independent of `SDD_STATE_DIR`. */
+export function canonicalGitCommonDir(cwd: string): string | null {
+  try {
+    const here = fs.realpathSync(cwd);
+    const common = gitRevParsePipe("--git-common-dir", here);
+    if (!common) return null;
+    return fs.realpathSync(path.resolve(here, common));
+  } catch {
+    return null;
+  }
+}
+
+/** Every owned folder from the state root down to `dir`. A link or non-directory there could lead anywhere. */
+function assertOwnFolders(root: string, dir: string): void {
+  const rel = path.relative(root, dir);
+  const folders = [root];
+  if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+    let cur = root;
+    for (const part of rel.split(path.sep)) {
+      cur = path.join(cur, part);
+      folders.push(cur);
+    }
+  } else {
+    folders.push(path.dirname(dir), dir);
+  }
+  for (const folder of folders) {
     const stat = isThere(folder);
     if (!stat) return;
     if (!stat.isDirectory()) throw new UnsafeObserverFiles();
@@ -30,8 +70,11 @@ function assertOwnFolders(dir: string): void {
 
 /** The folder, which may not be there yet. Null outside of a Git repository. Throws when it is not safe to use. */
 export function locateObserverStateDir(cwd: string, env: Record<string, string | undefined> = process.env): string | null {
+  const commonDir = canonicalGitCommonDir(cwd);
+  if (!commonDir) return null;
   const override = env.SDD_STATE_DIR;
   let root: string;
+  let dir: string;
   if (override) {
     // A relative one would be another folder for each program that reads it
     if (!path.isAbsolute(override)) throw new UnsafeObserverFiles();
@@ -41,14 +84,14 @@ export function locateObserverStateDir(cwd: string, env: Record<string, string |
     } catch {
       throw new UnsafeObserverFiles();
     }
+    // Bind override state to its originating Git repository so unrelated repos sharing SDD_STATE_DIR never mix.
+    const repoKey = crypto.createHash("sha256").update(commonDir).digest("hex").slice(0, 16);
+    dir = path.join(root, "observer", repoKey);
   } else {
-    const here = fs.realpathSync(cwd);
-    const common = gitRevParse("--git-common-dir", here);
-    if (!common) return null;
-    root = path.join(path.resolve(here, common), "sdd-state");
+    root = path.join(commonDir, "sdd-state");
+    dir = path.join(root, "observer");
   }
-  const dir = path.join(root, "observer");
-  assertOwnFolders(dir);
+  assertOwnFolders(root, dir);
   return dir;
 }
 
@@ -71,18 +114,30 @@ function assertOrdinary(file: string): void {
   if (stat && !stat.isFile()) throw new UnsafeObserverFiles();
 }
 
+function assertDirChain(dir: string): void {
+  const parent = path.dirname(dir);
+  const folders = path.basename(parent) === "observer" ? [path.dirname(parent), parent, dir] : [parent, dir];
+  for (const folder of folders) {
+    const stat = isThere(folder);
+    if (!stat) return;
+    if (!stat.isDirectory()) throw new UnsafeObserverFiles();
+  }
+}
+
 /** Empty when there is none. */
 export function readObserverFile(dir: string, name: ObserverFile): string {
-  assertOwnFolders(dir);
+  assertDirChain(dir);
   const file = path.join(dir, name);
-  assertOrdinary(file);
+  const stat = isThere(file);
+  if (!stat) return "";
+  if (!stat.isFile()) throw new UnsafeObserverFiles();
   return readPlainFile(file, MAX_BYTES[name])?.toString("utf8") ?? "";
 }
 
 /** Only with the lock. */
 export function appendToLedger(dir: string, text: string): void {
   const { O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
-  assertOwnFolders(dir);
+  assertDirChain(dir);
   const file = path.join(dir, "ledger.jsonl");
   assertOrdinary(file);
   const fd = fs.openSync(file, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600);
@@ -99,9 +154,9 @@ export function appendToLedger(dir: string, text: string): void {
  * once: whoever wants to add something looks at the state again when it has the lock.
  */
 export function withObserverLock<T>(dir: string, work: () => T, timeoutMs = 15_000): T {
-  assertOwnFolders(dir);
+  assertDirChain(dir);
   fs.mkdirSync(dir, { recursive: true });
-  assertOwnFolders(dir);
+  assertDirChain(dir);
   const lock = path.join(dir, "observer.lock");
   assertOrdinary(lock);
   return withFileLockSync(lock, work, { owner: "observe", timeoutMs });
@@ -153,7 +208,7 @@ function writeState(dir: string, state: object): void {
 
 /** Says what is in force afterwards. Turning it on twice changes nothing, so what already runs is still recorded. */
 export function switchObserver(dir: string, on: boolean): ObserveState {
-  assertOwnFolders(dir);
+  assertDirChain(dir);
   const file = path.join(dir, "state.json");
   assertOrdinary(file);
   if (!on && !isThere(file)) return OFF; // Nothing to write, and no folder to make
