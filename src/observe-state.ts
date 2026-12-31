@@ -19,21 +19,25 @@ export class UnsafeObserverFiles extends Error {
 
 const isThere = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false });
 
-/** Bounded, pipe-only Git lookup so disabled observer discovery never creates temporary files on disk. */
+/** Bounded, pipe-only Git lookup so disabled observer discovery never creates temporary files on disk. Retries once on empty pipe output. */
 export function gitRevParsePipe(option: "--show-toplevel" | "--git-common-dir", cwd: string): string {
-  try {
-    const proc = Bun.spawnSync(["git", "rev-parse", option], {
-      cwd,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "ignore",
-      timeout: 5_000,
-    });
-    if (proc.exitCode !== 0 || !proc.stdout) return "";
-    return Buffer.from(proc.stdout.subarray(0, 64 * 1024)).toString("utf8").trim();
-  } catch {
-    return "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const proc = Bun.spawnSync(["git", "rev-parse", option], {
+        cwd,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "ignore",
+        timeout: 5_000,
+      });
+      if (proc.exitCode !== 0) return "";
+      const out = proc.stdout ? Buffer.from(proc.stdout.subarray(0, 64 * 1024)).toString("utf8").trim() : "";
+      if (out) return out;
+    } catch {
+      return "";
+    }
   }
+  return "";
 }
 
 /** Canonical Git common directory for `cwd`, or null outside of a Git repository. Independent of `SDD_STATE_DIR`. */

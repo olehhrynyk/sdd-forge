@@ -57,8 +57,7 @@ export interface ResolvedContextGraphProvider {
 }
 
 function commandExists(bin: string): boolean {
-  const proc = Bun.spawnSync(["which", bin], { stdout: "ignore", stderr: "ignore" });
-  return proc.exitCode === 0;
+  return Bun.which(bin, { PATH: process.env.PATH }) !== null;
 }
 
 function pythonModuleExists(mod: string): boolean {

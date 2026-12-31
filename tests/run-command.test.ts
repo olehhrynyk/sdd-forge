@@ -143,8 +143,8 @@ describe("An answer that a pipe loses", () => {
       // Without `stdout` it is a pipe as well
       for (const [call] of source.matchAll(/(?:\bspawnSync|\bexecSync|\bexecFileSync)\([^;]*/g)) if (!/stdout: "(?:ignore|inherit)"/.test(call)) pipes.push(file);
     }
-    // The first runs without Bun too, so it cannot use runCommand, but it sends the output to a file as well. The second is
-    // runCommand itself. The write guard is a script of its own, and asks again
-    expect(pipes.sort()).toEqual(["src/data-product/git.ts", "src/run-command.ts", "src/shared-checkout.ts"]);
+    // `data-product/git.ts` runs without Bun too (writes output to a file). `observe-state.ts` avoids temp files on disabled
+    // observer discovery and retries on empty pipe output. `run-command.ts` is runCommand itself. `shared-checkout.ts` is the write guard and asks again.
+    expect(pipes.sort()).toEqual(["src/data-product/git.ts", "src/observe-state.ts", "src/run-command.ts", "src/shared-checkout.ts"]);
   });
 });

@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 1a1de1a8e30ce938f2f7c5abe89b0982ee03c8d6565821c6c08941cc37282e36
-// body-sha256: 7c19b667c387bc8d28ee52ac0fc6d9ff2cee05fa0ea5809dd875e062ee3caa3c
+// source-sha256: 44bdd1393a7ecd537fc4e86e97ae4ada05744314f34c85fd98466c5e3eb35447
+// body-sha256: 11825059010f2109beb5613556170d423ff27b30bac2e09c3909750ea79f51eb
 // bun-version: 1.3.14
 // @bun
 
@@ -4966,20 +4966,25 @@ class UnsafeObserverFiles extends Error {
 }
 var isThere = (file) => fs10.lstatSync(file, { throwIfNoEntry: false });
 function gitRevParsePipe(option, cwd) {
-  try {
-    const proc = Bun.spawnSync(["git", "rev-parse", option], {
-      cwd,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "ignore",
-      timeout: 5000
-    });
-    if (proc.exitCode !== 0 || !proc.stdout)
+  for (let attempt = 0;attempt < 2; attempt++) {
+    try {
+      const proc = Bun.spawnSync(["git", "rev-parse", option], {
+        cwd,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "ignore",
+        timeout: 5000
+      });
+      if (proc.exitCode !== 0)
+        return "";
+      const out = proc.stdout ? Buffer.from(proc.stdout.subarray(0, 64 * 1024)).toString("utf8").trim() : "";
+      if (out)
+        return out;
+    } catch {
       return "";
-    return Buffer.from(proc.stdout.subarray(0, 64 * 1024)).toString("utf8").trim();
-  } catch {
-    return "";
+    }
   }
+  return "";
 }
 function canonicalGitCommonDir(cwd) {
   try {
