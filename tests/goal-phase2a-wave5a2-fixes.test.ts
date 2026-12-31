@@ -353,7 +353,8 @@ test("GitLab fast-forward requires an exact head reachable from the freshly fetc
   expect(observePublishedPr({ ...opts, expectedRepo: "gitlab.com/team/project" }).state).toBe("target_mismatch");
   expect(observePublishedPr(opts).state).toBe("error");
   commit("later", "other update");
-  git("push", remote, "HEAD:refs/heads/main");
+  // Advance the bare remote from its own side so local refs/remotes/upstream/main stays stale on every Git version.
+  expect(runCommand(["git", "fetch", "-q", repo, "HEAD:refs/heads/main"], { cwd: remote }).exitCode).toBe(0);
   expect(git("rev-parse", "upstream/main")).toBe(git("rev-parse", "main"));
   expect(observePublishedPr(opts)).toMatchObject({
     state: "merged", headSha: expectedHeadSha, mergedSha: expectedHeadSha, mergeCommitSha: expectedHeadSha,

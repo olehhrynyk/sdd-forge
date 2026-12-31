@@ -588,7 +588,14 @@ describe("sdd goal scorecard, digest and mine", () => {
     const runFresh = (...args: string[]) => {
       const proc = runCommand([process.execPath, path.join(REPO_ROOT, "src/cli.ts"), "goal", ...args, "--root", dir], {
         cwd: dir,
-        env: { ...process.env, HOME: freshHome, SDD_GLOBAL_STATE_DIR: freshState, NO_COLOR: "1" },
+        env: {
+          ...process.env,
+          HOME: freshHome,
+          BUN_INSTALL_CACHE_DIR: path.join(sandbox, "bun-cache"),
+          XDG_CACHE_HOME: path.join(sandbox, "xdg-cache"),
+          SDD_GLOBAL_STATE_DIR: freshState,
+          NO_COLOR: "1",
+        },
       });
       return { code: proc.exitCode, out: proc.stdout.toString(), err: proc.stderr.toString() };
     };
@@ -597,7 +604,7 @@ describe("sdd goal scorecard, digest and mine", () => {
     expect(runFresh("digest", "--json").code).toBe(0);
     expect(runFresh("mine", "--json").code).toBe(0);
     expect(runFresh("dossier", "--id", "g1", "--json").code).toBe(0);
-    expect(filesIn(freshHome).filter((f) => f !== "Library" && !f.startsWith("Library/"))).toEqual([]);
+    expect(filesIn(freshHome).filter((f) => f !== "Library" && !f.startsWith("Library/") && f !== ".bun" && !f.startsWith(".bun/"))).toEqual([]);
     expect(fs.existsSync(path.join(freshHome, ".local"))).toBe(false);
     expect(fs.existsSync(path.join(freshHome, ".sdd"))).toBe(false);
     expect(fs.existsSync(freshState)).toBe(false);

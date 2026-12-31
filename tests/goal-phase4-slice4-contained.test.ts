@@ -702,9 +702,15 @@ describe("The egress filter", () => {
   }, SLOW);
 
   test("does not wait for ever, and not for everybody", async () => {
-    await withProxy({ headerTimeoutMs: 150, maxConnections: 2 }, async (ask, proxy) => {
+    await withProxy({ headerTimeoutMs: 150, maxConnections: 2 }, async (ask) => {
       expect(await ask("CONNECT api.exam")).toContain("408 Request Timeout");
-      const idle = [1, 2].map(() => net.connect({ host: "127.0.0.1", port: proxy.port }));
+    });
+    await withProxy({ headerTimeoutMs: 5_000, maxConnections: 2 }, async (ask, proxy) => {
+      const idle = [1, 2].map(() => {
+        const socket = net.connect({ host: "127.0.0.1", port: proxy.port });
+        socket.on("error", () => {});
+        return socket;
+      });
       await Promise.all(idle.map((socket) => new Promise((resolve) => socket.once("connect", resolve))));
       await Bun.sleep(30);
       expect(await ask(connect("api.example.com:443"))).toContain("503 Service Unavailable");

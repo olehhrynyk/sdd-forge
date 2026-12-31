@@ -72,6 +72,13 @@ function sendHttpError(socket: net.Socket, status: number, label: string, messag
   if (socket.destroyed) return;
   const body = JSON.stringify({ error: message });
   try {
+    // Drain unread request data so half-open sockets do not linger on Linux, and force-destroy if the peer does not close promptly.
+    socket.resume();
+    const closeTimer = setTimeout(() => {
+      if (!socket.destroyed) socket.destroy();
+    }, 500);
+    closeTimer.unref?.();
+    socket.once("close", () => clearTimeout(closeTimer));
     socket.end(`HTTP/1.1 ${status} ${label}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body, "utf8")}\r\n${headers}Connection: close\r\n\r\n${body}`);
   } catch {
     socket.destroy();
@@ -127,6 +134,7 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Run
   const headerTimeoutMs = Math.max(50, options.headerTimeoutMs ?? DEFAULT_HEADER_TIMEOUT_MS);
   const maxConnections = Math.max(1, options.maxConnections ?? DEFAULT_MAX_CONNECTIONS);
   const stats: EgressProxyStats = { allowed: 0, denied: 0 };
+  const allSockets = new Set<net.Socket>();
   const activeSockets = new Set<net.Socket>();
 
   const serve = async (client: net.Socket, head: RequestHead, rest: Buffer): Promise<void> => {
@@ -222,6 +230,8 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Run
   };
 
   const server = net.createServer({ pauseOnConnect: false }, (client) => {
+    allSockets.add(client);
+    client.on("close", () => allSockets.delete(client));
     client.on("error", () => client.destroy());
     if (activeSockets.size >= maxConnections) {
       stats.denied++;
@@ -276,13 +286,14 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Run
     proxyUrl: `http://${boundHost}:${boundPort}`,
     stats,
     stop: async () => {
-      for (const s of activeSockets) {
+      for (const s of allSockets) {
         try {
           s.destroy();
         } catch {
           // ignore
         }
       }
+      allSockets.clear();
       activeSockets.clear();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
