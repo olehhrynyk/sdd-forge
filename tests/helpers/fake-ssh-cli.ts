@@ -22,8 +22,19 @@ const env = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.en
 const helper = spawn(process.execPath, ["--no-env-file", path.join(import.meta.dir, "../../assets/sandbox/sdd-remote-helper.ts")], { env, stdio: ["pipe", "pipe", "inherit"] });
 process.stdin.pipe(helper.stdin);
 helper.stdin.on("error", () => {});
+let writing: Promise<void> = Promise.resolve();
 helper.stdout.on("data", (chunk: Buffer) => {
-  // The connection is lost while the command runs. The helper notices that its input ends
-  process.stdout.write(chunk, () => void (mode === "breaks" && chunk.includes('"started"') && process.exit(255)));
+  // Serialize and flush every chunk before exiting on close so large tar + end frames are never truncated on Linux pipes.
+  writing = writing.then(
+    () =>
+      new Promise<void>((resolve) => {
+        process.stdout.write(chunk, () => {
+          if (mode === "breaks" && chunk.includes('"started"')) process.exit(255);
+          resolve();
+        });
+      }),
+  );
 });
-helper.on("close", (code) => process.stdout.write("", () => process.exit(code ?? 255)));
+helper.on("close", (code) => {
+  void writing.then(() => process.stdout.end(() => process.exit(code ?? 255)));
+});

@@ -350,6 +350,11 @@ async function main(): Promise<void> {
     await send({ t: "error", message: messageOf(err).slice(0, 4_000) });
   }
   await send({ t: "end" });
+  try {
+    await output.end();
+  } catch {
+    // Connection already closed
+  }
   process.exit(isLost ? 1 : 0);
 }
 
