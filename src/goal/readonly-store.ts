@@ -2,10 +2,10 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { canonicalGitCommonDir } from "../observe-state.ts";
 import { resolveConfinedNoSymlink, SAFE_GOAL_ID_RE } from "./spec.ts";
 import {
   GOAL_DB_VERSION,
-  locateGoalStateDir,
   mapApprovalRow,
   mapDeliveryHistoryRow,
   mapEffectRow,
@@ -19,6 +19,7 @@ import {
   mapRunRow,
   mapSettledFindingRow,
   mapSteeringNoteRow,
+  sanitizeSegment,
 } from "./store.ts";
 import type {
   EffectRecord,
@@ -69,8 +70,20 @@ const BUSY_TIMEOUT_MS = 1_000;
 const READ_TRIES = 5;
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
-/** Where `resolveGoalDbPath` has the database, without making the folders on the way there. */
-export const resolveGoalDbPathReadonly = (rootDir: string, projectId: string, goalId: string): string => path.join(locateGoalStateDir(rootDir, projectId, goalId), "state.sqlite");
+/**
+ * Pipe-only repo state directory lookup (zero temporary files created on disk even when `SDD_STATE_DIR` is unset),
+ * matching `locateRepoStateDir` semantics.
+ */
+export function locateRepoStateDirNoTemp(rootDir: string): string {
+  const envOverride = process.env.SDD_STATE_DIR?.trim();
+  if (envOverride) return path.resolve(envOverride);
+  const common = canonicalGitCommonDir(rootDir);
+  return common ? path.join(common, "sdd-state") : path.join(path.resolve(rootDir), ".sdd/.runtime");
+}
+
+/** Where `resolveGoalDbPath` has the database, without making folders or temporary files on the way there. */
+export const resolveGoalDbPathReadonly = (rootDir: string, projectId: string, goalId: string, repoStateDir?: string): string =>
+  path.join(repoStateDir ?? locateRepoStateDirNoTemp(rootDir), "goals", sanitizeSegment(projectId), sanitizeSegment(goalId), "state.sqlite");
 
 interface FileStamp {
   size: number;
@@ -99,11 +112,13 @@ const WAL_FRAME_HEADER_BYTES = 24;
 export function replayWalInMemory(dbBytes: Uint8Array, walBytes: Uint8Array): Buffer | null {
   const wal = Buffer.from(walBytes.buffer, walBytes.byteOffset, walBytes.byteLength);
   const main = Buffer.from(dbBytes);
-  if (wal.length < WAL_HEADER_BYTES) return main; // Nothing was ever committed to it
+  if (wal.length === 0) return main;
+  if (wal.length < WAL_HEADER_BYTES) return null; // Partial/truncated WAL header is corrupt — fail closed instead of returning stale main
   const magic = wal.readUInt32BE(0);
   const pageSize = wal.readUInt32BE(8);
   if ((magic !== 0x377f0682 && magic !== 0x377f0683) || wal.readUInt32BE(4) !== 3_007_000 || pageSize < 512 || pageSize > 65_536 || (pageSize & (pageSize - 1)) !== 0) return null;
   if ((main.readUInt16BE(16) === 1 ? 65_536 : main.readUInt16BE(16)) !== pageSize) return null;
+  const frameSize = WAL_FRAME_HEADER_BYTES + pageSize;
   const wordAt = magic === 0x377f0683 ? (at: number) => wal.readUInt32BE(at) : (at: number) => wal.readUInt32LE(at);
   let s0 = 0;
   let s1 = 0;
@@ -120,13 +135,20 @@ export function replayWalInMemory(dbBytes: Uint8Array, walBytes: Uint8Array): Bu
   const committed = new Map<number, number>();
   let open = new Map<number, number>();
   let pages = 0;
-  for (let at = WAL_HEADER_BYTES; at + WAL_FRAME_HEADER_BYTES + pageSize <= wal.length; at += WAL_FRAME_HEADER_BYTES + pageSize) {
+  let hitRecycledTail = false;
+  let at = WAL_HEADER_BYTES;
+  for (; at + frameSize <= wal.length; at += frameSize) {
     const data = at + WAL_FRAME_HEADER_BYTES;
-    if (!wal.subarray(at + 8, at + 16).equals(wal.subarray(16, 24))) break; // Left over from before the file was begun anew
+    // Legitimate recycled WAL tail from before a checkpoint reset has different salts from the current WAL header.
+    if (!wal.subarray(at + 8, at + 16).equals(wal.subarray(16, 24))) {
+      hitRecycledTail = true;
+      break;
+    }
     add(at, at + 8);
     add(data, data + pageSize);
     const page = wal.readUInt32BE(at);
-    if (!isNext(at + 16) || page === 0) break;
+    // Salts match the current WAL generation, so a bad checksum or page 0 indicates active-frame corruption — fail closed.
+    if (!isNext(at + 16) || page === 0) return null;
     open.set(page, data);
     const size = wal.readUInt32BE(at + 4);
     if (size === 0) continue;
@@ -134,6 +156,8 @@ export function replayWalInMemory(dbBytes: Uint8Array, walBytes: Uint8Array): Bu
     open = new Map();
     pages = size;
   }
+  // Trailing bytes without a recycled-tail boundary indicate a truncated active frame — fail closed.
+  if (!hitRecycledTail && at !== wal.length) return null;
   if (pages === 0) return main;
   const whole = Buffer.alloc(pages * pageSize);
   main.copy(whole, 0, 0, Math.min(main.length, whole.length));
@@ -151,6 +175,8 @@ function openInMemory(bytes: Buffer): Database {
 export interface SnapshotOptions {
   /** Makes no file at all, also no private copy in the temporary folder, and opens nothing that could write. */
   noTempCopy?: boolean;
+  /** Pre-resolved repo state dir so scanning many goals does not re-run git for each one. */
+  repoStateDir?: string;
 }
 
 /**
@@ -298,7 +324,7 @@ function readSnapshot(db: Database, goalId: string): GoalStoreSnapshot {
 export function readGoalStoreSnapshot(rootDir: string, projectId: string, goalId: string, opts: SnapshotOptions = {}): GoalStoreRead {
   let cleanup: (() => void) | undefined;
   try {
-    const dbPath = resolveGoalDbPathReadonly(rootDir, projectId, goalId);
+    const dbPath = resolveGoalDbPathReadonly(rootDir, projectId, goalId, opts.repoStateDir);
     if (!fs.existsSync(dbPath)) return { ok: false, reason: "not_found" };
     const opened = openSnapshotDatabase(dbPath, opts);
     cleanup = opened.cleanup;

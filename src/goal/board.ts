@@ -4,10 +4,10 @@ import { writeConfinedFileAtomic } from "../factory/safe-write.ts";
 import { isArtifactOnlyEngine } from "./engines/artifacts.ts";
 import { passCaptureId, verifiedPassClip } from "./evidence-quota.ts";
 import { loadExecutionPlan } from "./plan.ts";
-import { discoverGoalIdsReadonly, type GoalStoreRead, type GoalStoreSnapshot, readGoalStoreSnapshot } from "./readonly-store.ts";
+import { discoverGoalIdsReadonly, type GoalStoreRead, type GoalStoreSnapshot, locateRepoStateDirNoTemp, readGoalStoreSnapshot } from "./readonly-store.ts";
 import { approvalTtlOfGoal, currentGroups, handoffApprovalState, isHaltedGoal, isRepairRow, type NextStep, nextStepsOf, plannedOutcomes } from "./root-cause.ts";
 import { loadGoalBundle } from "./spec.ts";
-import { deliveryManifestOf, effectiveExpiryMs, locateGoalStateDir } from "./store.ts";
+import { deliveryManifestOf, effectiveExpiryMs, sanitizeSegment } from "./store.ts";
 import { type EvidenceRecordingRecord, GROUP_DELIVERY_PROBLEMS, type GoalDeliveryPhase, type GoalGroupDeliveryPhase, type GoalGroupRecord, type GoalGroupStatus, type GoalRunRecord, type GoalStatus, type VerificationKind } from "./types.ts";
 
 /**
@@ -381,11 +381,24 @@ export function clipFinder(recordings: EvidenceRecordingRecord[], stateDir: stri
 }
 
 /** All that `projectGoal` needs of a goal whose database was read already. Makes no file. */
-export function boardFactsOf({ rootDir, projectId, goalId, read }: { rootDir: string; projectId: string; goalId: string; read: GoalStoreRead }): GoalBoardFacts {
+export function boardFactsOf({
+  rootDir,
+  projectId,
+  goalId,
+  read,
+  repoStateDir,
+}: {
+  rootDir: string;
+  projectId: string;
+  goalId: string;
+  read: GoalStoreRead;
+  repoStateDir?: string;
+}): GoalBoardFacts {
   if (!read.ok || !read.run) return { goalId, read, outcomes: [], groupOutcomes: null, clipOf: () => null };
+  const goalStateDir = path.join(repoStateDir ?? locateRepoStateDirNoTemp(rootDir), "goals", sanitizeSegment(projectId), sanitizeSegment(goalId));
   return {
     goalId, read, outcomes: plannedOutcomes(read, rootDir), groupOutcomes: outcomesOfGroups(rootDir, read.run), maxTtlHours: approvalTtlOfGoal(rootDir, goalId),
-    clipOf: clipFinder(read.evidenceRecordings, locateGoalStateDir(rootDir, projectId, goalId)),
+    clipOf: clipFinder(read.evidenceRecordings, goalStateDir),
   };
 }
 
@@ -402,7 +415,10 @@ export interface GoalBoard {
 /** The board of all goals of a project. Takes no lock, makes no file, and opens no database for writing. */
 export function buildGoalBoard({ rootDir, projectId, days = DEFAULT_BOARD_DAYS, now = new Date() }: { rootDir: string; projectId: string; days?: number; now?: Date }): GoalBoard {
   const goalIds = discoverGoalIdsReadonly(rootDir);
-  const goals = goalIds.map((goalId) => projectGoal(boardFactsOf({ rootDir, projectId, goalId, read: readGoalStoreSnapshot(rootDir, projectId, goalId, { noTempCopy: true }) }), { now, days }));
+  const repoStateDir = locateRepoStateDirNoTemp(rootDir);
+  const goals = goalIds.map((goalId) =>
+    projectGoal(boardFactsOf({ rootDir, projectId, goalId, repoStateDir, read: readGoalStoreSnapshot(rootDir, projectId, goalId, { noTempCopy: true, repoStateDir }) }), { now, days }),
+  );
   const order = ["needs_you", "proving", "building", "planned", "merged"] satisfies BoardColumn[];
   return {
     generatedAt: now.toISOString(), days, goals: goalIds.length,

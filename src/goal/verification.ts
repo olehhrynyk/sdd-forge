@@ -225,10 +225,17 @@ export function lacksRecording(
   proofs: OutcomeProofRecord[],
   plan: VerificationPlan,
   mode: RecordEvidenceMode | undefined,
-  of: { candidateSha: string | null | undefined; groupId: string | null; outcomeIds?: string[] },
+  of: { candidateSha: string | null | undefined; groupId: string | null; outcomeIds?: string[]; contained?: ContainedExecutionContext | null },
 ): boolean {
-  const browserOutcomeIds = plan.bindings.filter((b) => needsClip(mode, b) && (!of.outcomeIds || of.outcomeIds.includes(b.outcome_id))).map((b) => b.outcome_id);
-  return browserOutcomeIds.length > 0 && !haveVerifiedClips(store, proofs, { browserOutcomeIds, candidateSha: of.candidateSha ?? "", groupId: of.groupId });
+  const browserBindings = plan.bindings.filter((b) => needsClip(mode, b) && (!of.outcomeIds || of.outcomeIds.includes(b.outcome_id)));
+  if (browserBindings.length === 0) return false;
+  const expectedIsolationIdentity = isolationIdentityOf(of.contained, imageForKind("qa_browser"));
+  return !haveVerifiedClips(store, proofs, {
+    browserOutcomeIds: browserBindings.map((b) => b.outcome_id),
+    candidateSha: of.candidateSha ?? "",
+    groupId: of.groupId,
+    expectedIsolationIdentity,
+  });
 }
 
 export function computeProofKey(input: {

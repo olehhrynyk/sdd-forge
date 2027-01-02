@@ -2876,7 +2876,7 @@ export class GoalStore {
                  COALESCE(SUM(cluster_fingerprint LIKE 'pass:%'), 0) AS pass_used,
                  COALESCE(SUM(CASE WHEN cluster_fingerprint NOT LIKE 'pass:%' THEN 0 WHEN status = 'promoted' THEN artifact_bytes ELSE reserved_bytes END), 0) AS pass_bytes
           FROM evidence_recordings
-          WHERE run_id = ? AND status IN ('recording', 'promoted')
+          WHERE run_id = ? AND status IN ('recording', 'promoted', 'quarantined')
         `)
         .get(clusterFingerprint, runId) as { taken: number; used: number; bytes: number; pass_used: number; pass_bytes: number };
       if (taken > 0) return { allowed: false, reason: "already_captured" };
@@ -2926,6 +2926,13 @@ export class GoalStore {
       .query(`UPDATE evidence_recordings SET ${change}, updated_at = ? WHERE recording_id = ? AND status = 'recording' AND reserved_bytes >= ?`)
       .run(...values, this.now().toISOString(), recordingId, artifactBytes);
     if (changes === 0) throw new RunError("environment", `Recording '${recordingId}' is not under way any more, or is larger than the room that was set aside for it.`);
+  }
+
+  /** Marks a recording quarantined when its container could not be removed; keeps reserved_bytes and pending_dir protected from cleanup. */
+  quarantineEvidenceRecording(recordingId: string): boolean {
+    return this.db
+      .query("UPDATE evidence_recordings SET status = 'quarantined', updated_at = ? WHERE recording_id = ? AND status = 'recording'")
+      .run(this.now().toISOString(), recordingId).changes > 0;
   }
 
   /** Gives its room and its cluster back. One that is finished stays: false. */

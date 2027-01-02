@@ -55,7 +55,7 @@ import type {
   OutcomeProofRecord,
   VerificationPlan,
 } from "./types.ts";
-import { type ContainedExecutionContext, HOST_IDENTITY, isolationIdentityOf } from "../sandbox/contained.ts";
+import { type ContainedExecutionContext, ContainerNotRemovedError, HOST_IDENTITY, isolationIdentityOf } from "../sandbox/contained.ts";
 import type { GoalUnattendedSpendGuard } from "./unattended-limits.ts";
 import { lacksRecording, provenWhereItRunsNow, verifyCandidateOutcomes } from "./verification.ts";
 
@@ -402,7 +402,7 @@ class ModeA {
         if (!(await this.paidRound())) return this.stop(this.summary());
       }
     } catch (err) {
-      if (!(err instanceof RunError)) throw err;
+      if (err instanceof ContainerNotRemovedError || !(err instanceof RunError)) throw err;
       const { status, problemCode, reason } = haltOfError("", err);
       return this.stop({ status, problemCode, problemDetail: reason });
     }
@@ -424,7 +424,7 @@ class ModeA {
       try {
         await this.deliverGroup(id);
       } catch (err) {
-        if (!(err instanceof RunError)) throw err;
+        if (err instanceof ContainerNotRemovedError || !(err instanceof RunError)) throw err;
         const { status, problemCode, reason } = haltOfError(id, err);
         this.block(this.group(id)!, "DELIVERY_ERROR", reason, { status, problemCode });
       }
@@ -467,7 +467,7 @@ class ModeA {
       if (this.pauses([group.id])) return;
       this.haltGroups([await this.makeArtifact(group, base)]);
     } catch (err) {
-      if (!(err instanceof RunError)) throw err;
+      if (err instanceof ContainerNotRemovedError || !(err instanceof RunError)) throw err;
       this.haltGroups([haltOfError(group.id, err)]);
     }
     const stopped = this.stopped.get(group.id);
@@ -615,7 +615,7 @@ class ModeA {
             steeringNotes: takeSteeringNotes(store, runId, [{ id: group.id, groupIds: [group.id] }]).get(group.id),
           });
     } catch (err) {
-      if (!(err instanceof RunError)) throw err;
+      if (err instanceof ContainerNotRemovedError || !(err instanceof RunError)) throw err;
       return haltOfError(group.id, err);
     }
     if (res.status !== "READY_FOR_VERIFICATION" || !res.artifactSha256) {
@@ -708,7 +708,7 @@ class ModeA {
     if (this.recordedFor.has(key) || !g.candidateTreeSha) return false;
     const { verificationPlan, verificationPlanSha } = this.inputs!;
     const proofs = this.store.listProofsForTree(g.candidateTreeSha, verificationPlanSha);
-    return lacksRecording(this.store, proofs, verificationPlan, this.host.opts.recordEvidence, { candidateSha: g.candidateSha, groupId: g.groupId, outcomeIds: this.spec(g.groupId).outcome_ids });
+    return lacksRecording(this.store, proofs, verificationPlan, this.host.opts.recordEvidence, { candidateSha: g.candidateSha, groupId: g.groupId, outcomeIds: this.spec(g.groupId).outcome_ids, contained: this.host.contained });
   }
 
   // --- Verification of one group ------------------------------------------------------------------------------------------
@@ -923,8 +923,9 @@ class ModeA {
       const at = resolvePublication(this.rootDir, this.run, this.groups, this.states, g);
       const isSame = at.status === "ready" && at.targetBranch === targetBranch && candidateSha === g.candidateSha;
       const isProven = this.isProvenHere(g);
-      if (!isSame || !isProven || !this.approved(g, at.bindingJson)) {
-        if (isSame && isProven && this.expired(g, at.bindingJson) && this.remoteTip(sourceBranch) === candidateSha) {
+      const needsRecording = this.recordingIsDue(g);
+      if (!isSame || !isProven || needsRecording || !this.approved(g, at.bindingJson)) {
+        if (isSame && isProven && !needsRecording && this.expired(g, at.bindingJson) && this.remoteTip(sourceBranch) === candidateSha) {
           // Head was already pushed; preserve the publication intent and ask for a fresh approval before opening the PR
           this.askForApproval(g, at.bindingJson, `to finish opening PR for group '${g.groupId}' to '${targetBranch}'`);
           return false;
@@ -1150,7 +1151,7 @@ class ModeA {
       this.takeRefresh(g, onto, phase, resolved); // When it did not get there, it says why with the group
       return null;
     } catch (err) {
-      if (!(err instanceof RunError)) throw err;
+      if (err instanceof ContainerNotRemovedError || !(err instanceof RunError)) throw err;
       return haltOfError(id, err);
     }
   }
@@ -1227,6 +1228,15 @@ class ModeA {
       }
       if (tries > 1) {
         await Bun.sleep(1_000); // Providers need a moment after a push
+      }
+      if (!this.isProvenHere(g) || this.recordingIsDue(g)) {
+        if (pr.headSha !== newHeadSha) {
+          this.update(g, { retargetIntentJson: null });
+          return true;
+        }
+        g = this.update(g, { deliveryPhase: "verifying" });
+        if (!(await this.verify(g))) return false;
+        g = this.group(g.groupId)!;
       }
       const checkRetargetApproval = (): { status: "ok"; bindingJson: string } | { status: "expired" } | { status: "changed" } => {
         const at = resolvePublication(this.rootDir, this.run, this.groups, this.states, g);
@@ -1517,7 +1527,7 @@ class ModeA {
       try {
         jobs.push(work());
       } catch (err) {
-        if (!(err instanceof RunError)) throw err;
+        if (err instanceof ContainerNotRemovedError || !(err instanceof RunError)) throw err;
         halts.push(haltOfError(id, err));
       }
     };
@@ -1555,7 +1565,7 @@ class ModeA {
       if ("waiting" in base) throw new RunError("merge-refused", base.waiting);
       return await this.makeArtifact(group, base);
     } catch (err) {
-      if (!(err instanceof RunError)) throw err;
+      if (err instanceof ContainerNotRemovedError || !(err instanceof RunError)) throw err;
       return haltOfError(group.id, err);
     }
   }
@@ -1655,7 +1665,7 @@ class ModeA {
         });
       }
     } catch (err) {
-      if (!(err instanceof RunError)) throw err;
+      if (err instanceof ContainerNotRemovedError || !(err instanceof RunError)) throw err;
       return haltOfError(owner, err); // The row says how far it got, and the next run goes on there
     }
 

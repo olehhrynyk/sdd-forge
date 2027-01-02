@@ -86,17 +86,42 @@ paths: ["src/**/*"]
 match: {}
 `;
 
+const PROPOSALS_GITIGNORE_MARKER = "# Drafts of 'sdd factory garden --propose-rules' are for the person on this computer\n";
+
 /** Writes one draft for each kind of finding that came back in another run. Reads the databases of the goals, and changes nothing there. */
 export function proposeGardenRules(rootDir: string, projectId: string, env: Record<string, string | undefined> = process.env): RuleProposal[] {
   const label = "--propose-rules";
   refuseAgentWrite(label, env);
   const found = recurringFindings(rootDir, projectId);
-  const write = (name: string, content: string) => writeConfinedFileAtomic({ rootDir, relPath: `${GARDEN_PROPOSALS_DIR}/${name}`, content, label, forbidAgent: true, env });
-  if (found.length > 0) write(".gitignore", "# Drafts of 'sdd factory garden --propose-rules' are for the person on this computer\n*\n");
+  if (found.length > 0) {
+    writeConfinedFileAtomic({
+      rootDir,
+      relPath: `${GARDEN_PROPOSALS_DIR}/.gitignore`,
+      content: `${PROPOSALS_GITIGNORE_MARKER}*\n`,
+      label,
+      forbidAgent: true,
+      ownMarker: PROPOSALS_GITIGNORE_MARKER,
+      env,
+    });
+  }
   return found.map((proposal) => {
     const name = `${proposal.ruleId}.yaml`;
     const isThere = fs.lstatSync(path.join(rootDir, GARDEN_PROPOSALS_DIR, name), { throwIfNoEntry: false }) !== undefined;
-    return { ...proposal, path: isThere ? `${GARDEN_PROPOSALS_DIR}/${name}` : write(name, draftOf(proposal)), written: !isThere };
+    return {
+      ...proposal,
+      path: isThere
+        ? `${GARDEN_PROPOSALS_DIR}/${name}`
+        : writeConfinedFileAtomic({
+            rootDir,
+            relPath: `${GARDEN_PROPOSALS_DIR}/${name}`,
+            content: draftOf(proposal),
+            label,
+            forbidAgent: true,
+            createOnly: true,
+            env,
+          }),
+      written: !isThere,
+    };
   });
 }
 

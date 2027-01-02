@@ -958,8 +958,10 @@ async function main() {
     console.error(commandHint("Run `bun src/cli.ts help` to see the options of each command."));
     process.exit(1);
   }
-  // Both write a file for a person. Everything else of these two commands only reads
-  const writesForPerson = (command === "goal" && subcommand === "board" && flags.write !== undefined) || (command === "factory" && subcommand === "garden" && flags["propose-rules"] !== undefined);
+  // All three write files for a person. Everything else of these two commands only reads
+  const writesForPerson =
+    (command === "goal" && subcommand === "board" && flags.write !== undefined) ||
+    (command === "factory" && subcommand === "garden" && (flags["propose-rules"] !== undefined || flags["emit-plan"] !== undefined));
   const refusal = flags.help || flags.h ? null : refuseAgent(command, subcommand, process.env, writesForPerson);
   if (refusal) {
     console.error(refusal);
@@ -1812,8 +1814,8 @@ async function main() {
     if (subcommand === "garden") {
       const on = readGardenSwitches(flags);
       const project = loadProject(rootDir, { initiativeId });
-      // Before anything is looked at: where containers are required, no other program may be started here
-      const { tier } = resolveContainedPolicy({ rootDir, project: project.config.factory?.sandbox });
+      // Before anything is looked at: where containers are required (by host, project, or CLI), no external tool runs here
+      const { tier } = resolveContainedPolicy({ rootDir, project: project.config.factory?.sandbox, cli: readContainmentFlags(flags) });
       const report = runCodeGardenSweep(rootDir, project, {
         emitPlan: on["emit-plan"],
         proposeRules: on["propose-rules"],

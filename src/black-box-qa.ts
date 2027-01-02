@@ -1697,6 +1697,21 @@ async function runQaSurfaces(options: QaRunOptions, pending: QaPendingScope): Pr
                   : 80;
               const relSpec = path.relative(absRoot, specConfined.absPath).replaceAll("\\", "/");
               const containerSpec = `/work/${relSpec}`;
+              if (runPendingDir) fs.mkdirSync(runPendingDir, { recursive: true });
+              const containerConfigPath =
+                runPendingDir && (recordVideo || recordTrace)
+                  ? (() => {
+                      const cfgFile = path.join(runPendingDir, "pw-record.config.mjs");
+                      const videoSetting = recordVideo ? (retainOnPass ? "on" : "retain-on-failure") : "off";
+                      const traceSetting = recordTrace ? (retainOnPass ? "on" : "retain-on-failure") : "off";
+                      fs.writeFileSync(
+                        cfgFile,
+                        `export default { outputDir: "/tmp/pw-out", use: { video: ${JSON.stringify(videoSetting)}, trace: ${JSON.stringify(traceSetting)} } };\n`,
+                        "utf8",
+                      );
+                      return "/tmp/pw-out/pw-record.config.mjs";
+                    })()
+                  : null;
               const containerCmd = [
                 "npx",
                 "--no-install",
@@ -1706,10 +1721,13 @@ async function runQaSurfaces(options: QaRunOptions, pending: QaPendingScope): Pr
                 "--reporter=line",
                 "--retries=0",
                 ...(runPendingDir
-                  ? ["--output=/tmp/pw-out", ...(recordTrace || recordVideo ? [`--trace=${retainOnPass ? "on" : "retain-on-failure"}`] : [])]
+                  ? [
+                      "--output=/tmp/pw-out",
+                      ...(containerConfigPath ? [`--config=${containerConfigPath}`] : []),
+                      ...(recordTrace ? [`--trace=${retainOnPass ? "on" : "retain-on-failure"}`] : []),
+                    ]
                   : []),
               ];
-              if (runPendingDir) fs.mkdirSync(runPendingDir, { recursive: true });
               const hostAlias = options.sandboxMode === "podman" ? "host.containers.internal" : "host.docker.internal";
               const containerBaseUrl = isLoopbackHostname(uiBaseCheck.url.hostname)
                 ? uiBaseCheck.url.toString().replace(uiBaseCheck.url.hostname, hostAlias)

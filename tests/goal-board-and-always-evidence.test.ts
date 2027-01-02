@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,17 +15,18 @@ import {
 import { approveGoalGate, approveGoalPlan, OPEN_PR_GATE_ID, runGoal, type RunGoalOptions } from "../src/goal/coordinator.ts";
 import type { DeliveryCommandRunner } from "../src/goal/delivery.ts";
 import { type CaptureOptions, captureFailureEvidence, findPlanRecordingFlag } from "../src/goal/evidence-capture.ts";
-import { MAX_PASS_VIDEOS_PER_RUN, passCaptureId, sha256Of } from "../src/goal/evidence-quota.ts";
+import { MAX_PASS_VIDEOS_PER_RUN, passCaptureId, reconcileStaleRecordings, sha256Of } from "../src/goal/evidence-quota.ts";
 import { saveExecutionPlan } from "../src/goal/plan.ts";
 import { readGoalStoreSnapshot, resolveGoalDbPathReadonly } from "../src/goal/readonly-store.ts";
 import { initGoalScaffold, loadGoalBundle, pinCheckerBlobs, saveVerificationPlan } from "../src/goal/spec.ts";
-import { buildGroupPrApprovalBinding, GoalStore } from "../src/goal/store.ts";
+import { buildGroupPrApprovalBinding, GoalStore, groupPublicationIntentToJson } from "../src/goal/store.ts";
 import type { GoalDeliveryPhase, GoalGroupDeliveryPhase, GoalGroupRecord, GoalOutcomeIntent, GoalRunRecord, GoalStatus, OutcomeProofRecord, VerificationBinding } from "../src/goal/types.ts";
 import { collectWorkspaceGoalsReadonly } from "../src/goal/ui-view.ts";
-import { verifyCandidateOutcomes, type VerifyCandidateOptions } from "../src/goal/verification.ts";
+import { lacksRecording, verifyCandidateOutcomes, type VerifyCandidateOptions } from "../src/goal/verification.ts";
 import { loadProject } from "../src/loader.ts";
 import { runQaCli } from "../src/qa-cli.ts";
 import { runCommand } from "../src/run-command.ts";
+import { type ContainedExecutionContext, isolationIdentityOf } from "../src/sandbox/contained.ts";
 import { ContainerNotRemovedError } from "../src/sandbox/runner.ts";
 import { createTempStarterRepo, REPO_ROOT } from "./helpers/fixture.ts";
 
@@ -233,15 +234,31 @@ describe("--record-evidence always", () => {
       run: async () => ({ ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 1, timedOut: false, missingBinary: false, envKeysUsed: [] }), ...over,
     });
 
-  test("what goes wrong is a reason, and a container that may still run is an error", () => withStore(async (store) => {
+  test("what goes wrong is a reason, and a container that may still run is quarantined and preserved", () => withStore(async (store) => {
     expect(await capture(store, {})).toMatchObject({ captured: false, reason: "nothing_recorded" });
     expect(await capture(store, { run: async () => { throw new Error("no browser"); } })).toMatchObject({ captured: false, reason: "capture_failed: no browser" });
-    await expect(capture(store, { run: async () => { throw new ContainerNotRemovedError("it still runs"); } })).rejects.toBeInstanceOf(ContainerNotRemovedError);
+    let capturedPendingDir = "";
+    await expect(capture(store, {
+      run: async (_argv, _timeout, pendingDir) => {
+        capturedPendingDir = pendingDir;
+        fs.writeFileSync(path.join(pendingDir, "still-running.txt"), "active");
+        throw new ContainerNotRemovedError("it still runs");
+      },
+    })).rejects.toBeInstanceOf(ContainerNotRemovedError);
     expect(await capture(store, { binding: { outcome_id: "OUT-A", verification_kind: "qa_browser", argv: ["playwright", "test", "https://example.com"] } })).toMatchObject({ captured: false, reason: "target_not_local" });
-    expect(store.listEvidenceRecordings().map((r) => r.status)).toEqual(["failed", "failed", "failed"]);
+    const recordings = store.listEvidenceRecordings();
+    expect(recordings.map((r) => r.status)).toEqual(["failed", "failed", "quarantined"]);
+    // P0 #9: pending directory of a quarantined container is NOT deleted, even after stale-recording reconciliation
+    expect(fs.existsSync(capturedPendingDir)).toBe(true);
+    expect(reconcileStaleRecordings({ store, evidenceRootAbs: path.join(store.stateDir, "evidence"), runId: RUN }).abandoned).toEqual([]);
+    expect(fs.existsSync(capturedPendingDir)).toBe(true);
+    // And the quarantined slot stays reserved against duplicate capture / quota bypass
+    expect(store.reserveEvidenceRecording({
+      runId: RUN, goalId: GOAL, clusterFingerprint: passCaptureId("key", sha("a"), null), mode: "always", pendingDir: "/x/dup", reserveBytes: 10, maxVideosPerRun: 5, maxTotalBytes: 1000,
+    })).toEqual({ allowed: false, reason: "already_captured" });
   }));
 
-  test("the QA runner is told to keep what passed, and only then; the plan cannot ask for it", () => withStore(async (store) => {
+  test("the QA runner is told to keep what passed, and only then; the plan cannot ask for it even after --", () => withStore(async (store) => {
     const asked = async (verdict: "PASS" | "FAIL") => {
       let argv: string[] = [];
       await capture(store, {
@@ -257,7 +274,61 @@ describe("--record-evidence always", () => {
     expect((await asked("FAIL")).join(" ")).not.toContain("retain-on-pass");
     expect(findPlanRecordingFlag(["black-box-qa", "run", "--retain-on-pass"])).toBe("--retain-on-pass");
     expect(findPlanRecordingFlag(["black-box-qa", "run", "--retain-on-pass=false"])).toBeNull();
+    // P0 #5: flags placed after `--` must still be rejected (matching qa-cli.ts parseQaArgs)
+    expect(findPlanRecordingFlag(["black-box-qa", "run", "--", "--record-video"])).toBe("--record-video");
+    expect(findPlanRecordingFlag(["black-box-qa", "run", "--", "--record-trace=true"])).toBe("--record-trace=true");
+    expect(findPlanRecordingFlag(["black-box-qa", "run", "--", "--retain-on-pass"])).toBe("--retain-on-pass");
+    expect(await capture(store, {
+      clusterFingerprint: "after-dash", binding: { outcome_id: "OUT-A", verification_kind: "qa_browser", argv: ["black-box-qa", "run", "--env", "local", "--", "--allow-non-local"] },
+    })).toMatchObject({ captured: false, reason: "target_not_local" });
     expect(readGoalFlags({ "record-evidence": "always" }).recordEvidence).toBe("always");
+  }));
+
+  const fakeContained = (overrides: Partial<ContainedExecutionContext> = {}): ContainedExecutionContext => ({
+    tier: "contained",
+    engine: "docker",
+    runtime: "runc",
+    image: "worker:1",
+    inspectedImageId: `sha256:${"a".repeat(64)}`,
+    playwrightImage: "pw:1",
+    inspectedPlaywrightImageId: `sha256:${"b".repeat(64)}`,
+    platform: process.platform,
+    rootless: false,
+    proxyHost: null,
+    policy: { tier: "contained", engine: "docker", runtime: "runc", image: "worker:1", playwrightImage: "pw:1", playwrightImageIsNamed: true, requireImageDigest: false, requireStrictNetwork: false, network: { mode: "none", allowDomains: [] }, passEnv: [], allowHostEnv: [] },
+    agentNetworkEnforcement: "none",
+    remote: null,
+    identity: "contained-worker-id",
+    auditLogPath: path.join(sandbox, "egress.jsonl"),
+    ...overrides,
+  });
+
+  test("lacksRecording requires the same proof to satisfy both isolation identity and verified clip", () => withStore((store) => {
+    const ctx = fakeContained();
+    const plan = { schema_version: 1 as const, goal_id: GOAL, spec_sha: "s", bindings: [{ outcome_id: "OUT-A", verification_kind: "qa_browser" as const, argv: ["playwright", "test"] }] };
+    const candidateSha = sha("a");
+    const hostProof = proof("OUT-A", { proofKey: "key-host", candidateSha, details: {} });
+    const containedId = isolationIdentityOf(ctx, "playwright");
+    const containedProof = proof("OUT-A", { proofKey: "key-contained", candidateSha, details: { isolationIdentity: containedId } });
+    // Attach verified PASS clip ONLY to hostProof
+    const reserved = store.reserveEvidenceRecording({ runId: RUN, goalId: GOAL, clusterFingerprint: passCaptureId(hostProof.proofKey, candidateSha, null), mode: "always", pendingDir: "/x/h", reserveBytes: 10, maxVideosPerRun: 5, maxTotalBytes: 1000 });
+    if (!reserved.allowed) throw new Error(reserved.reason);
+    const clipFile = path.join(store.stateDir, "evidence", RUN, "host-pass.webm");
+    fs.mkdirSync(path.dirname(clipFile), { recursive: true });
+    fs.writeFileSync(clipFile, "host-clip");
+    store.promoteEvidenceRecording({ recordingId: reserved.recordingId, artifactPath: clipFile, artifactBytes: 9, sha256: sha256Of(Buffer.from("host-clip")) });
+
+    // P0 #8: contained run must NOT treat hostProof's clip as covering containedProof
+    expect(lacksRecording(store, [hostProof, containedProof], plan, "always", { candidateSha, groupId: null, contained: ctx })).toBe(true);
+    expect(lacksRecording(store, [hostProof, containedProof], plan, "always", { candidateSha, groupId: null, contained: null })).toBe(false);
+
+    // Once containedProof itself has a verified clip, lacksRecording becomes false
+    const reserved2 = store.reserveEvidenceRecording({ runId: RUN, goalId: GOAL, clusterFingerprint: passCaptureId(containedProof.proofKey, candidateSha, null), mode: "always", pendingDir: "/x/c", reserveBytes: 100, maxVideosPerRun: 5, maxTotalBytes: 1000 });
+    if (!reserved2.allowed) throw new Error(reserved2.reason);
+    const clipFile2 = path.join(store.stateDir, "evidence", RUN, "contained-pass.webm");
+    fs.writeFileSync(clipFile2, "contained-clip");
+    store.promoteEvidenceRecording({ recordingId: reserved2.recordingId, artifactPath: clipFile2, artifactBytes: 14, sha256: sha256Of(Buffer.from("contained-clip")) });
+    expect(lacksRecording(store, [hostProof, containedProof], plan, "always", { candidateSha, groupId: null, contained: ctx })).toBe(false);
   }));
 });
 
@@ -301,6 +372,55 @@ process.exit(fs.existsSync("fails") ? 1 : 0);
     write("t/.keep", "");
     expect(await runQaCli(["run", "--root", path.join(dir, "t"), "--retain-on-pass"])).toBe(1);
   });
+
+  test("sandboxed Playwright PASS video uses pw-record.config.mjs with video on and does not force --trace=on", async () => {
+    const target = path.join(sandbox, "sbx-target");
+    const fakeBin = path.join(sandbox, "fake-docker-bin");
+    const observedPath = path.join(sandbox, "docker-observed.json");
+    write("ui.spec.ts", "// sandbox spec\n", target);
+    write("docker", `#!${process.execPath}
+import fs from "node:fs";
+import path from "node:path";
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("Docker version 27.0.0"); process.exit(0); }
+if (args[0] === "info") { console.log(JSON.stringify({ SecurityOptions: [], Runtimes: { runc: {} } })); process.exit(0); }
+if (args[0] === "image" && args[1] === "inspect") { console.log("sha256:${"c".repeat(64)}"); process.exit(0); }
+if (args[0] === "rm") { process.exit(0); }
+if (args[0] === "run") {
+  let hostOut = "";
+  for (let i = 0; i < args.length; i++) {
+    if ((args[i] === "-v" || args[i] === "--volume") && args[i + 1]?.includes(":/tmp/pw-out")) {
+      hostOut = args[i + 1].split(":/tmp/pw-out")[0];
+    }
+  }
+  const cfgPath = path.join(hostOut, "pw-record.config.mjs");
+  const cfg = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, "utf8") : "";
+  fs.writeFileSync(${JSON.stringify(observedPath)}, JSON.stringify({ args, cfg }));
+  fs.writeFileSync(path.join(hostOut, "video.webm"), "sandbox-video");
+  process.exit(0);
+}
+process.exit(0);
+`, fakeBin);
+    fs.chmodSync(path.join(fakeBin, "docker"), 0o755);
+    const server = Bun.serve({ port: 0, fetch: () => new Response("<html><body>hi</body></html>", { headers: { "content-type": "text/html" } }) });
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${fakeBin}${path.delimiter}${prevPath ?? ""}`;
+    try {
+      const kept = await runBlackBoxQa({
+        targetRoot: target, explicitEnvironment: "local", allowExternalRunners: true, sandboxMode: "docker", sandboxRuntime: "runc", recordVideo: true, recordTrace: false, retainOnPass: true, writeReports: false,
+        configOverride: { environment: "local", surfaces: { ui: { url: `http://127.0.0.1:${server.port}`, playwright_spec: "ui.spec.ts" } } },
+      });
+      const observed = JSON.parse(fs.readFileSync(observedPath, "utf8")) as { args: string[]; cfg: string };
+      expect(observed.args).toContain("--config=/tmp/pw-out/pw-record.config.mjs");
+      expect(observed.args.some((a) => a.startsWith("--trace"))).toBe(false);
+      expect(observed.cfg).toContain('video: "on"');
+      expect(observed.cfg).toContain('trace: "off"');
+      expect(kept.passEvidence).toMatchObject([{ kind: "playwright-video", bytes: "sandbox-video".length }]);
+    } finally {
+      process.env.PATH = prevPath;
+      server.stop(true);
+    }
+  }, SLOW);
 });
 
 // --- A goal -----------------------------------------------------------------------------------------------------------
@@ -384,6 +504,109 @@ describe("A goal from its plan to the hand-over", () => {
     expect(() => approve(sha("b"))).toThrow("Nothing was approved");
     approve(candidateSha!);
     expect(cards()).toMatchObject([{ id: "g/a", column: "proving", badge: "approved, goes on with the next resume" }]);
+  }, SLOW);
+
+  test("Mode A crash recovery with publicationIntentJson records missing clips before opening a new PR", async () => {
+    await plannedGoal("mode_a_prs");
+    const built = await ranBy({});
+    expect([built.group?.deliveryPhase, built.ran]).toEqual(["verified_ready", ["plain"]]);
+    const g = built.group!;
+    const approval = approveGoalGate({ rootDir: dir, goalId: GOAL, gateId: OPEN_PR_GATE_ID, groupId: "a", actor: "lead", expectSha: g.candidateSha!, deliveryRunCmd: provider });
+    // Simulate a crash right after saving publicationIntentJson before gh pr create ran
+    await withStore((store) => {
+      store.updateGroupDelivery(g.runId, g.planRevision, g.groupId, {
+        deliveryPhase: "publishing",
+        publicationIntentJson: groupPublicationIntentToJson({
+          attempt: g.deliveryAttempt ?? 0, deliveryBranchName: g.deliveryBranchName!, candidateSha: g.candidateSha!, candidateTreeSha: g.candidateTreeSha!, verifiedBaseSha: g.verifiedBaseSha!,
+          targetBranch: "main", stackParentGroupId: null, stackParentHeadSha: null, draft: false, provider: "github", repository: "Acme/repo", remote: "origin", approvalId: String(approval.id), createdAt: NOW.toISOString(),
+        }),
+      });
+    });
+    const prCreates: string[][] = [];
+    const trackingProvider: DeliveryCommandRunner = (argv, options) => {
+      if (argv[0] === "gh" && argv[1] === "pr" && argv[2] === "create") {
+        prCreates.push(argv);
+        return { exitCode: 0, stdout: "https://github.com/Acme/repo/pull/42\n", stderr: "" };
+      }
+      if (argv[0] === "gh" && argv[1] === "pr" && argv[2] === "view") {
+        return { exitCode: 0, stdout: JSON.stringify({ number: 42, url: "https://github.com/Acme/repo/pull/42", state: "OPEN", isDraft: false, headRefName: g.deliveryBranchName, headRefOid: g.candidateSha, baseRefName: "main" }), stderr: "" };
+      }
+      return provider(argv, options);
+    };
+    const resumed = await ranBy({ recordEvidence: "always", deliveryRunCmd: trackingProvider });
+    // P0 #7: Must re-verify and record Pass 2 BEFORE creating the PR!
+    expect(resumed.ran).toEqual(["plain", "recorded on"]);
+    expect(prCreates).toHaveLength(1);
+    expect(resumed.group).toMatchObject({ deliveryPhase: "pr_open", prId: "42", publicationIntentJson: null });
+    expect(buildGoalBoard({ rootDir: dir, projectId: projectId() }).cards).toMatchObject([{ id: "g/a", proof: { clipsVerified: 1 }, risks: [] }]);
+  }, SLOW);
+
+  test("Mode A propagates ContainerNotRemovedError instead of swallowing it as a group delivery error", async () => {
+    await plannedGoal("mode_a_prs");
+    const built = await ranBy({});
+    expect(built.group?.deliveryPhase).toBe("verified_ready");
+    // Pass 1 succeeds in fake container; Pass 2 recording container fails `docker rm -f` -> ContainerNotRemovedError
+    const fakeBin = path.join(sandbox, "stuck-docker-bin");
+    const stuckMarker = path.join(sandbox, "stuck-name.txt");
+    write("docker", `#!${process.execPath}
+import fs from "node:fs";
+import path from "node:path";
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("Docker version 27.0.0"); process.exit(0); }
+if (args[0] === "info") { console.log(JSON.stringify({ SecurityOptions: [], Runtimes: { runc: {} } })); process.exit(0); }
+if (args[0] === "image" && args[1] === "inspect") { console.log("sha256:${"d".repeat(64)}"); process.exit(0); }
+if (args[0] === "run") {
+  let workDir = "";
+  let isRecording = false;
+  let name = "";
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--name") name = args[i + 1] ?? "";
+    if ((args[i] === "-v" || args[i] === "--volume") && args[i + 1]?.includes(":/work")) workDir = args[i + 1].split(":/work")[0];
+    if ((args[i] === "-v" || args[i] === "--volume") && args[i + 1]?.includes(":/run/sdd-out")) isRecording = true;
+  }
+  if (workDir) fs.writeFileSync(path.join(workDir, "report.json"), JSON.stringify({ executed: 1, passed: 1, failed: 0, skipped: 0, flaky: 0, executedIds: ["a"], failedIds: [], skippedIds: [] }));
+  if (isRecording) { fs.writeFileSync(${JSON.stringify(stuckMarker)}, name); process.exit(125); }
+  process.exit(0);
+}
+if (args[0] === "rm") {
+  const stuck = fs.existsSync(${JSON.stringify(stuckMarker)}) ? fs.readFileSync(${JSON.stringify(stuckMarker)}, "utf8").trim() : "";
+  if (stuck && args.includes(stuck)) { console.error("cannot remove container"); process.exit(1); }
+  process.exit(0);
+}
+process.exit(0);
+`, fakeBin);
+    fs.chmodSync(path.join(fakeBin, "docker"), 0o755);
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${fakeBin}${path.delimiter}${prevPath ?? ""}`;
+    try {
+      const ctx: ContainedExecutionContext = {
+        tier: "contained",
+        engine: "docker",
+        runtime: "runc",
+        image: "worker:1",
+        inspectedImageId: `sha256:${"d".repeat(64)}`,
+        playwrightImage: "pw:1",
+        inspectedPlaywrightImageId: `sha256:${"d".repeat(64)}`,
+        platform: process.platform,
+        rootless: false,
+        proxyHost: null,
+        policy: { tier: "contained", engine: "docker", runtime: "runc", image: "worker:1", playwrightImage: "pw:1", playwrightImageIsNamed: true, requireImageDigest: false, requireStrictNetwork: false, network: { mode: "none", allowDomains: [] }, passEnv: [], allowHostEnv: [] },
+        agentNetworkEnforcement: "none",
+        remote: null,
+        identity: "contained-stuck-id",
+        auditLogPath: path.join(sandbox, "egress.jsonl"),
+      };
+      const res = await ranBy({ contained: ctx, recordEvidence: "always" });
+      // P0 #9: Must halt the whole run immediately with ENVIRONMENT_FAILURE (from coordinator.ts ContainerNotRemovedError handler), NOT block the group as DELIVERY_ERROR
+      expect(res.done.status).toBe("ENVIRONMENT_FAILURE");
+      expect(res.done.problemDetail).toContain("could not be removed");
+      expect(res.group?.deliveryProblemCode).not.toBe("DELIVERY_ERROR");
+      // And the recording reservation is quarantined with its pendingDir preserved!
+      const recordings = await withStore((store) => store.listEvidenceRecordings());
+      expect(recordings.some((r) => r.status === "quarantined" && r.pendingDir && fs.existsSync(r.pendingDir))).toBe(true);
+    } finally {
+      process.env.PATH = prevPath;
+    }
   }, SLOW);
 });
 
@@ -615,17 +838,67 @@ describe("The board only looks", () => {
     expect(everything()).toEqual(files);
   }, SLOW);
 
-  test("what it reads in memory is what SQLite reads, and a -wal file that is damaged is not guessed at", async () => {
+  test("what it reads in memory is what SQLite reads, and a -wal file that is damaged or truncated fails closed", async () => {
     await withStore((store) => {
-      for (let i = 0; i < 40; i++) store.upsertRun(runRecord({ problemDetail: `${i} `.repeat(500) }));
+      for (let i = 0; i < 40; i++) store.upsertRun(runRecord({ status: "PR_OPEN", problemDetail: `${i} `.repeat(500) }));
       const strict = () => readGoalStoreSnapshot(dir, projectId(), GOAL, { noTempCopy: true });
       expect(strict()).toEqual(readGoalStoreSnapshot(dir, projectId(), GOAL));
       const wal = `${resolveGoalDbPathReadonly(dir, projectId(), GOAL)}-wal`;
       const bytes = fs.readFileSync(wal);
+      // 1. Bad magic
       fs.writeFileSync(wal, Buffer.concat([Buffer.from("garbage!"), bytes.subarray(8)]));
       expect(strict()).toMatchObject({ ok: false, reason: "unreadable", error: expect.stringContaining("-wal") });
+      // 2. P0 #4: Partial WAL header (0 < size < 32)
+      fs.writeFileSync(wal, bytes.subarray(0, 12));
+      expect(strict()).toMatchObject({ ok: false, reason: "unreadable", error: expect.stringContaining("-wal") });
+      // 3. P0 #4: Truncated trailing active frame
+      fs.writeFileSync(wal, bytes.subarray(0, bytes.length - 17));
+      expect(strict()).toMatchObject({ ok: false, reason: "unreadable", error: expect.stringContaining("-wal") });
+      // 4. P0 #4: Corrupted payload/checksum in active frame with matching salts
+      const corrupted = Buffer.from(bytes);
+      corrupted[32 + 24] ^= 0xff;
+      fs.writeFileSync(wal, corrupted);
+      expect(strict()).toMatchObject({ ok: false, reason: "unreadable", error: expect.stringContaining("-wal") });
+      // Board projects unreadable WAL to Needs you (never stale PR_OPEN)
+      initGoalScaffold(dir, { id: GOAL, title: "T", goal: "G", outcomes: [{ id: "OUT-A", description: "d", verification_kind: "command" }] });
+      expect(buildGoalBoard({ rootDir: dir, projectId: projectId() }).cards).toMatchObject([{ id: GOAL, column: "needs_you", status: "UNREADABLE" }]);
+      // 5. Legitimate recycled tail (mismatched frame salts after valid committed frames) still replays cleanly
+      const pageSize = bytes.readUInt32BE(8);
+      const recycled = Buffer.alloc(24 + pageSize, 0xaa);
+      recycled.writeUInt32BE(1, 0);
+      recycled.writeUInt32BE((bytes.readUInt32BE(16) ^ 0x12345678) >>> 0, 8);
+      recycled.writeUInt32BE((bytes.readUInt32BE(20) ^ 0x87654321) >>> 0, 12);
+      fs.writeFileSync(wal, Buffer.concat([bytes, recycled]));
+      expect(strict()).toMatchObject({ ok: true });
+
       fs.writeFileSync(wal, bytes);
       expect(strict()).toMatchObject({ ok: true });
+    });
+  });
+
+  test("buildGoalBoard with SDD_STATE_DIR unset creates zero temporary files", async () => {
+    goalNamed(GOAL);
+    await withStore((store) => {
+      store.upsertRun(runRecord({ status: "PLAN_GATE" }));
+      const openedPaths: string[] = [];
+      const origOpenSync = fs.openSync.bind(fs);
+      const spy = spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof fs.openSync>) => {
+        openedPaths.push(String(args[0]));
+        return origOpenSync(...args);
+      });
+      try {
+        delete process.env.SDD_STATE_DIR;
+        const board = buildGoalBoard({ rootDir: dir, projectId: projectId() });
+        expect(board.cards).toMatchObject([{ id: GOAL, column: "needs_you", status: "PLAN_GATE" }]);
+        const tmpRoot = fs.realpathSync(os.tmpdir());
+        const tempOpens = openedPaths.filter((p) => p.includes("sdd-cmd-") || p.startsWith(os.tmpdir()) || p.startsWith(tmpRoot));
+        // P0 #3: zero temp files opened in os.tmpdir() (note: dir itself is inside sandbox under os.tmpdir, so exclude dir!)
+        const unexpectedTempOpens = tempOpens.filter((p) => !p.startsWith(dir) && !p.startsWith(sandbox));
+        expect(unexpectedTempOpens).toEqual([]);
+        expect(openedPaths.filter((p) => p.includes("sdd-cmd-"))).toEqual([]);
+      } finally {
+        spy.mockRestore();
+      }
     });
   });
 

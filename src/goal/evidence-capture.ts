@@ -57,7 +57,8 @@ const RECORDING_SWITCHES = ["--record-video", "--record-trace", "--retain-on-pas
 export function findPlanRecordingFlag(argv: string[]): string | null {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--") break;
+    // Do NOT stop at `--`: `qa-cli.ts` (`parseQaArgs`) ignores `--` and keeps parsing recording flags after it.
+    if (arg === "--") continue;
     const eq = arg.indexOf("=");
     const flag = eq === -1 ? arg : arg.slice(0, eq);
     if (RECORDING_SWITCHES.includes(flag)) {
@@ -122,7 +123,7 @@ function hasBooleanFlagEnabledOrInvalid(args: string[], flagName: string): boole
   const full = `--${flagName}`;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === "--") break;
+    if (arg === "--") continue;
     if (arg === full) {
       const next = args[i + 1];
       if (next && /^(?:true|false|1|0|yes|no)$/i.test(next.trim())) {
@@ -397,14 +398,23 @@ export async function captureFailureEvidence(opts: CaptureOptions): Promise<Capt
   } catch (err) {
     if (movedTo) fs.rmSync(movedTo, { force: true }); // Nothing in the database would say what it is
     if (err instanceof ContainerNotRemovedError) {
-      pendingDir = null; // The container may still write to it
+      // Quarantine both the reservation row and the pending directory until container termination is confirmed.
+      if (recordingId) {
+        try {
+          store.quarantineEvidenceRecording(recordingId);
+        } catch {
+          // Leave row as-is; never drop pendingDir
+        }
+      }
+      pendingDir = null;
+      recordingId = null;
       throw err;
     }
     return refused(`capture_failed: ${messageOf(err).slice(0, 300)}`);
   } finally {
     try {
       if (pendingDir) removeScopedPendingDir(reportRoot, pendingDir);
-      if (recordingId) store.failEvidenceRecording({ recordingId, status: "failed" }); // Does nothing to one that is promoted
+      if (recordingId) store.failEvidenceRecording({ recordingId, status: "failed" }); // Does nothing to one that is promoted or quarantined
     } catch {
       // The next recording settles it
     }

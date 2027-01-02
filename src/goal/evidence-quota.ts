@@ -59,12 +59,24 @@ export function verifiedPassClip<T extends Pick<EvidenceRecordingRecord, "artifa
   return recordings.findLast((row) => row.status === "promoted" && row.clusterFingerprint === wanted && finishedArtifact(evidenceRootAbs, row) !== null) ?? null;
 }
 
-/** Whether `--record-evidence always` has nothing left to do for these outcomes: each passed, and has its recording. */
-export function haveVerifiedClips(store: GoalStore, proofs: OutcomeProofRecord[], of: { browserOutcomeIds: string[]; candidateSha: string; groupId: string | null }): boolean {
+/** Whether `--record-evidence always` has nothing left to do for these outcomes: each passed in the current environment AND has its verified recording. */
+export function haveVerifiedClips(
+  store: GoalStore,
+  proofs: OutcomeProofRecord[],
+  of: { browserOutcomeIds: string[]; candidateSha: string; groupId: string | null; expectedIsolationIdentity?: string },
+): boolean {
   if (of.browserOutcomeIds.length === 0) return true;
   const recordings = store.listEvidenceRecordings({ status: "promoted" });
   const root = path.join(store.stateDir, "evidence");
-  return of.browserOutcomeIds.every((id) => proofs.some((p) => p.outcomeId === id && p.verdict === "PASS" && verifiedPassClip(recordings, root, { ...of, proofKey: p.proofKey }) !== null));
+  return of.browserOutcomeIds.every((id) =>
+    proofs.some(
+      (p) =>
+        p.outcomeId === id &&
+        p.verdict === "PASS" &&
+        (of.expectedIsolationIdentity === undefined || (p.details.isolationIdentity ?? "host") === of.expectedIsolationIdentity) &&
+        verifiedPassClip(recordings, root, { ...of, proofKey: p.proofKey }) !== null,
+    ),
+  );
 }
 
 export interface ReconciledRecordings {
@@ -112,8 +124,13 @@ export function reconcileStaleRecordings(opts: {
       done.abandoned.push(recordingId);
     }
   }
-  // A folder is only made after its row, so one without a row under way belongs to nobody any more
+  // A folder is only made after its row; preserve both active `recording` and `quarantined` rows (non-removed containers may still write there)
   const pendingRoot = path.join(evidenceRoot, ".pending");
-  cleanStalePendingDirs(evidenceRoot, (run, scope) => store.listEvidenceRecordings({ status: "recording" }).some((row) => row.pendingDir === path.join(pendingRoot, run, scope)));
+  const keepPending = new Set(
+    [...store.listEvidenceRecordings({ status: "recording" }), ...store.listEvidenceRecordings({ status: "quarantined" })]
+      .map((row) => row.pendingDir)
+      .filter((dir): dir is string => Boolean(dir)),
+  );
+  cleanStalePendingDirs(evidenceRoot, (run, scope) => keepPending.has(path.join(pendingRoot, run, scope)));
   return done;
 }

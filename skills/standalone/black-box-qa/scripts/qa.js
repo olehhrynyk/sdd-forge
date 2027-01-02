@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 21f70c3546b93c3d4d91f1ab750917c396d3c460c57aafe33d587e53dceed8b2
-// body-sha256: 83a2b03838a0f9fadf54530016abe85ed5470bd391ed245b199e9cf4c5b98ba5
+// source-sha256: f143b9f7712c664c1da9ca4e74a872d626171cdf64fc73908db4146c3c145061
+// body-sha256: f220a3e116c74a3ef45fd74fe7d4d878cb04e1822c631ed42eb5c409b1d7ee8b
 // bun-version: 1.3.14
 // @bun
 
@@ -7801,6 +7801,16 @@ async function runQaSurfaces(options, pending) {
               const targetPort = uiBaseCheck.url.port ? Number(uiBaseCheck.url.port) : uiBaseCheck.url.protocol === "https:" ? 443 : 80;
               const relSpec = path15.relative(absRoot, specConfined.absPath).replaceAll("\\", "/");
               const containerSpec = `/work/${relSpec}`;
+              if (runPendingDir)
+                fs16.mkdirSync(runPendingDir, { recursive: true });
+              const containerConfigPath = runPendingDir && (recordVideo || recordTrace) ? (() => {
+                const cfgFile = path15.join(runPendingDir, "pw-record.config.mjs");
+                const videoSetting = recordVideo ? retainOnPass ? "on" : "retain-on-failure" : "off";
+                const traceSetting = recordTrace ? retainOnPass ? "on" : "retain-on-failure" : "off";
+                fs16.writeFileSync(cfgFile, `export default { outputDir: "/tmp/pw-out", use: { video: ${JSON.stringify(videoSetting)}, trace: ${JSON.stringify(traceSetting)} } };
+`, "utf8");
+                return "/tmp/pw-out/pw-record.config.mjs";
+              })() : null;
               const containerCmd = [
                 "npx",
                 "--no-install",
@@ -7809,10 +7819,12 @@ async function runQaSurfaces(options, pending) {
                 containerSpec,
                 "--reporter=line",
                 "--retries=0",
-                ...runPendingDir ? ["--output=/tmp/pw-out", ...recordTrace || recordVideo ? [`--trace=${retainOnPass ? "on" : "retain-on-failure"}`] : []] : []
+                ...runPendingDir ? [
+                  "--output=/tmp/pw-out",
+                  ...containerConfigPath ? [`--config=${containerConfigPath}`] : [],
+                  ...recordTrace ? [`--trace=${retainOnPass ? "on" : "retain-on-failure"}`] : []
+                ] : []
               ];
-              if (runPendingDir)
-                fs16.mkdirSync(runPendingDir, { recursive: true });
               const hostAlias = options.sandboxMode === "podman" ? "host.containers.internal" : "host.docker.internal";
               const containerBaseUrl = isLoopbackHostname(uiBaseCheck.url.hostname) ? uiBaseCheck.url.toString().replace(uiBaseCheck.url.hostname, hostAlias) : uiBaseCheck.url.toString();
               const sbx = await prepareContainerSandboxInvocation({

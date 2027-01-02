@@ -894,7 +894,7 @@ export interface EvidenceRecordingRecord {
   groupId: string | null;
   clusterFingerprint: string;
   mode: string;
-  /** `recording`, `promoted`, `failed` or `abandoned`. One that is `recording` or `promoted` is the only such one of its run and cluster. */
+  /** `recording`, `promoted`, `quarantined`, `failed` or `abandoned`. One that is `recording`, `promoted` or `quarantined` is the only such one of its run and cluster. */
   status: string;
   pendingDir: string | null;
   /** While it is `recording`: where the finished file is about to be moved to. */

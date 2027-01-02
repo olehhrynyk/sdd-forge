@@ -1586,7 +1586,7 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
     const candidateSha = run.candidateSha ?? "";
     const proven = provenOutcomes(store, run);
     const isProvenHere = provenWhereItRunsNow(proven, bundle.verificationPlan, s.contained);
-    if (isProvenHere && !lacksRecording(store, proven, bundle.verificationPlan, opts.recordEvidence, { candidateSha, groupId: null })) return null;
+    if (isProvenHere && !lacksRecording(store, proven, bundle.verificationPlan, opts.recordEvidence, { candidateSha, groupId: null, contained: s.contained })) return null;
     opts.onEvent?.(`[GOAL] ${candidateSha.slice(0, 8)} ${isProvenHere ? "has no recording of every browser check" : "was verified somewhere else than the goal runs now"}, so it is verified again before it is published.`);
     const verified = await verifyCandidateOutcomes({
       rootDir, store, spec: bundle.spec, specSha: bundle.specSha, plan: bundle.verificationPlan, verificationPlanSha: bundle.verificationPlanSha, planRevision: run.planRevision, candidateSha, runId: run.runId,
@@ -1854,7 +1854,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     // An earlier version handed over without this test: it did not know that it was owed, or where to look for the test runner
     // Handed over before, and proven on this computer or in another image: then it is proven again
     provenWhereItRunsNow(provenOutcomes(store, existing), verificationPlan, s.contained) &&
-    !lacksRecording(store, provenOutcomes(store, existing), verificationPlan, opts.recordEvidence, { candidateSha: existing.candidateSha, groupId: null }) &&
+    !lacksRecording(store, provenOutcomes(store, existing), verificationPlan, opts.recordEvidence, { candidateSha: existing.candidateSha, groupId: null, contained: s.contained }) &&
     (isSettled(pendingCombinationOf(existing), existing.candidateTreeSha, s.contained) || !(await mayHaveTestRunner(s, existing.runId, existing.candidateSha, existing.candidateTreeSha ?? "")))
   ) {
     const latestBase = resolveBase(existing.baseBranch);

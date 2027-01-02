@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: 471f1b878db8fa31b65ca0f3546d75c35515051c9863e7ca69c0efaa1ff8c25d
-// body-sha256: 11825059010f2109beb5613556170d423ff27b30bac2e09c3909750ea79f51eb
+// source-sha256: 1875f9f93ebc98447e7ead44ad539a9a0cec68f6e5564e6f67addbdb26a8e51d
+// body-sha256: af2426c9893daf50b51c587c41aebaa8ce879f4dee2020ecaa265a8498e3af42
 // bun-version: 1.3.14
 // @bun
 
@@ -2723,8 +2723,8 @@ var SECRET_SCANNER = "src/secret-scanner.ts";
 var CRITICAL_FILES = new Set([SECRET_SCANNER, "src/factory/decision-guard.ts", "src/factory/scope-guard.ts", "src/guardrails.ts", "scripts/build-root-guard.ts"]);
 
 // src/tools-runner.ts
-import fs6 from "fs";
-import path7 from "path";
+import fs7 from "fs";
+import path8 from "path";
 
 // src/run-evidence.ts
 import fs3 from "fs";
@@ -2919,6 +2919,199 @@ var MAX_REGISTRY_BYTES = 256 * 1024;
 // src/sandbox/settings.ts
 var BYTES_PER = { "": 1, b: 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3 };
 
+// src/observe-state.ts
+import crypto4 from "crypto";
+import fs4 from "fs";
+import path5 from "path";
+class UnsafeObserverFiles extends Error {
+  constructor() {
+    super("The folder of the observer cannot be trusted: a link, or something else that does not belong there, is in the place of one of its files. Nothing was changed.");
+  }
+}
+var isThere = (file) => fs4.lstatSync(file, { throwIfNoEntry: false });
+function gitRevParsePipe(option, cwd) {
+  for (let attempt = 0;attempt < 2; attempt++) {
+    try {
+      const proc = Bun.spawnSync(["git", "rev-parse", option], {
+        cwd,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "ignore",
+        timeout: 5000
+      });
+      if (proc.exitCode !== 0)
+        return "";
+      const out = proc.stdout ? Buffer.from(proc.stdout.subarray(0, 64 * 1024)).toString("utf8").trim() : "";
+      if (out)
+        return out;
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+function canonicalGitCommonDir(cwd) {
+  try {
+    const here = fs4.realpathSync(cwd);
+    const common = gitRevParsePipe("--git-common-dir", here);
+    if (!common)
+      return null;
+    return fs4.realpathSync(path5.resolve(here, common));
+  } catch {
+    return null;
+  }
+}
+function assertOwnFolders(root, dir) {
+  const rel = path5.relative(root, dir);
+  const folders = [root];
+  if (rel && !rel.startsWith("..") && !path5.isAbsolute(rel)) {
+    let cur = root;
+    for (const part of rel.split(path5.sep)) {
+      cur = path5.join(cur, part);
+      folders.push(cur);
+    }
+  } else {
+    folders.push(path5.dirname(dir), dir);
+  }
+  for (const folder of folders) {
+    const stat = isThere(folder);
+    if (!stat)
+      return;
+    if (!stat.isDirectory())
+      throw new UnsafeObserverFiles;
+  }
+}
+function locateObserverStateDir(cwd, env = process.env) {
+  const commonDir = canonicalGitCommonDir(cwd);
+  if (!commonDir)
+    return null;
+  const override = env.SDD_STATE_DIR;
+  let root;
+  let dir;
+  if (override) {
+    if (!path5.isAbsolute(override))
+      throw new UnsafeObserverFiles;
+    root = path5.resolve(override);
+    try {
+      assertNoSymlinkOnPath(root, "the observer");
+    } catch {
+      throw new UnsafeObserverFiles;
+    }
+    const repoKey = crypto4.createHash("sha256").update(commonDir).digest("hex").slice(0, 16);
+    dir = path5.join(root, "observer", repoKey);
+  } else {
+    root = path5.join(commonDir, "sdd-state");
+    dir = path5.join(root, "observer");
+  }
+  assertOwnFolders(root, dir);
+  return dir;
+}
+function resolveObserverStateDir(cwd, env) {
+  try {
+    return locateObserverStateDir(cwd, env);
+  } catch {
+    return null;
+  }
+}
+var MAX_BYTES = { "state.json": 4 * 1024, "ledger.jsonl": 64 * 1024 * 1024 };
+function assertOrdinary(file) {
+  const stat = isThere(file);
+  if (stat && !stat.isFile())
+    throw new UnsafeObserverFiles;
+}
+function assertDirChain(dir) {
+  const parent = path5.dirname(dir);
+  const folders = path5.basename(parent) === "observer" ? [path5.dirname(parent), parent, dir] : [parent, dir];
+  for (const folder of folders) {
+    const stat = isThere(folder);
+    if (!stat)
+      return;
+    if (!stat.isDirectory())
+      throw new UnsafeObserverFiles;
+  }
+}
+function readObserverFile(dir, name) {
+  assertDirChain(dir);
+  const file = path5.join(dir, name);
+  const stat = isThere(file);
+  if (!stat)
+    return "";
+  if (!stat.isFile())
+    throw new UnsafeObserverFiles;
+  return readPlainFile(file, MAX_BYTES[name])?.toString("utf8") ?? "";
+}
+function appendToLedger(dir, text) {
+  const { O_WRONLY: O_WRONLY2, O_APPEND, O_CREAT: O_CREAT2, O_NOFOLLOW: O_NOFOLLOW2 = 0, O_NONBLOCK: O_NONBLOCK2 = 0 } = fs4.constants;
+  assertDirChain(dir);
+  const file = path5.join(dir, "ledger.jsonl");
+  assertOrdinary(file);
+  const fd = fs4.openSync(file, O_WRONLY2 | O_APPEND | O_CREAT2 | O_NOFOLLOW2 | O_NONBLOCK2, 384);
+  try {
+    if (!fs4.fstatSync(fd).isFile())
+      throw new UnsafeObserverFiles;
+    fs4.writeFileSync(fd, text);
+  } finally {
+    fs4.closeSync(fd);
+  }
+}
+function withObserverLock(dir, work, timeoutMs = 15000) {
+  assertDirChain(dir);
+  fs4.mkdirSync(dir, { recursive: true });
+  assertDirChain(dir);
+  const lock = path5.join(dir, "observer.lock");
+  assertOrdinary(lock);
+  return withFileLockSync(lock, work, { owner: "observe", timeoutMs });
+}
+var OFF = { enabled: false, generation: null };
+var UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+function readStateIn(dir) {
+  try {
+    const { enabled, generation, enabledAt } = JSON.parse(readObserverFile(dir, "state.json"));
+    if (enabled !== true || typeof generation !== "string" || !UUID.test(generation))
+      return OFF;
+    if (typeof enabledAt !== "string" || !Number.isFinite(Date.parse(enabledAt)))
+      return OFF;
+    return { enabled, generation, enabledAt };
+  } catch {
+    return OFF;
+  }
+}
+function writeState(dir, state) {
+  const { O_WRONLY: O_WRONLY2, O_CREAT: O_CREAT2, O_EXCL: O_EXCL2, O_NOFOLLOW: O_NOFOLLOW2 = 0 } = fs4.constants;
+  const file = path5.join(dir, "state.json");
+  assertOrdinary(file);
+  const staged = path5.join(dir, `.state.${process.pid}.${crypto4.randomBytes(6).toString("hex")}.tmp`);
+  const fd = fs4.openSync(staged, O_WRONLY2 | O_CREAT2 | O_EXCL2 | O_NOFOLLOW2, 384);
+  try {
+    try {
+      fs4.writeFileSync(fd, `${JSON.stringify(state)}
+`);
+    } finally {
+      fs4.closeSync(fd);
+    }
+    fs4.renameSync(staged, file);
+  } catch (err) {
+    fs4.rmSync(staged, { force: true });
+    throw err;
+  }
+}
+function switchObserver(dir, on) {
+  assertDirChain(dir);
+  const file = path5.join(dir, "state.json");
+  assertOrdinary(file);
+  if (!on && !isThere(file))
+    return OFF;
+  return withObserverLock(dir, () => {
+    const now = readStateIn(dir);
+    if (now.enabled && on)
+      return now;
+    const updatedAt = new Date().toISOString();
+    const next = on ? { enabled: true, generation: crypto4.randomUUID(), enabledAt: updatedAt } : OFF;
+    writeState(dir, { ...next, updatedAt });
+    return next;
+  });
+}
+
 // src/sandbox/credentials.ts
 var SERVICE = "DATABASE|DB|REDIS|MONGO(?:DB)?|POSTGRES(?:QL)?|PG|MYSQL|MARIADB|AMQP|RABBITMQ|KAFKA|SMTP|MAIL|SENTRY|ELASTIC|CLICKHOUSE|SNOWFLAKE|DATADOG|STRIPE|TWILIO|SLACK|DISCORD|WEBHOOK|REGISTRY|NPM|YARN|PNPM|PYPI|CARGO|DOCKER|KUBE|SSH|TLS|SSL|CERT|KEY|DSN|CONNECTION_?STRING|NETRC|VAULT|KMS|SIGNING";
 var SECRET_ENV_RES = [
@@ -3014,8 +3207,8 @@ var secretDirs = new Set;
 var TEXT = new TextDecoder("utf-8", { fatal: true });
 
 // src/sandbox/workspace-stage.ts
-import fs5 from "fs";
-import path6 from "path";
+import fs6 from "fs";
+import path7 from "path";
 
 // src/inputs-hygiene.ts
 var DEFAULT_CATEGORY_MAX_BYTES = {
@@ -3067,8 +3260,8 @@ var PRIVATE_INBOX_PATHSPECS = [`:(top,icase)${PRIVATE_INBOX}`, `:(top,icase,glob
 var PRIVATE_INBOX_REFUSAL = `A note in ${PRIVATE_INBOX}/ stays on this computer and is never committed. Take it out again: git restore --staged ${PRIVATE_INBOX}`;
 
 // src/managed-files.ts
-import fs4 from "fs";
-import path5 from "path";
+import fs5 from "fs";
+import path6 from "path";
 var BACKUP_DIR = ".sdd/backup";
 var MARKDOWN_BLOCK_PATHS = new Set([
   "CLAUDE.md",
@@ -3098,84 +3291,84 @@ class FileJournal {
   newDirs = [];
   rootDir;
   constructor(rootDir) {
-    this.rootDir = path5.resolve(rootDir);
-    this.backupDir = path5.posix.join(BACKUP_DIR, new Date().toISOString().replace(/[:.]/g, "-"));
+    this.rootDir = path6.resolve(rootDir);
+    this.backupDir = path6.posix.join(BACKUP_DIR, new Date().toISOString().replace(/[:.]/g, "-"));
   }
   mkdir(relDir) {
     const missing = [];
-    let current = path5.join(this.rootDir, relDir);
-    while (!fs4.existsSync(current)) {
+    let current = path6.join(this.rootDir, relDir);
+    while (!fs5.existsSync(current)) {
       missing.push(current);
-      current = path5.dirname(current);
+      current = path6.dirname(current);
     }
     for (const dir of missing.reverse()) {
-      fs4.mkdirSync(dir);
+      fs5.mkdirSync(dir);
       this.newDirs.push(dir);
     }
   }
   write(relPath, content, opts) {
     if (opts?.backup)
       this.backup(relPath);
-    const full = path5.join(this.rootDir, relPath);
+    const full = path6.join(this.rootDir, relPath);
     this.remember(full);
-    if (!fs4.existsSync(full))
+    if (!fs5.existsSync(full))
       this.created.push(relPath);
-    this.mkdir(path5.dirname(relPath));
-    fs4.writeFileSync(full, content);
+    this.mkdir(path6.dirname(relPath));
+    fs5.writeFileSync(full, content);
     if (opts?.executable)
-      fs4.chmodSync(full, 493);
+      fs5.chmodSync(full, 493);
   }
   remove(relPath, opts) {
     if (opts?.backup)
       this.backup(relPath);
-    const full = path5.join(this.rootDir, relPath);
+    const full = path6.join(this.rootDir, relPath);
     this.remember(full);
-    fs4.rmSync(full, { force: true });
-    let dir = path5.dirname(full);
-    while (dir !== this.rootDir && dir.startsWith(this.rootDir + path5.sep) && fs4.readdirSync(dir).length === 0) {
-      fs4.rmdirSync(dir);
-      dir = path5.dirname(dir);
+    fs5.rmSync(full, { force: true });
+    let dir = path6.dirname(full);
+    while (dir !== this.rootDir && dir.startsWith(this.rootDir + path6.sep) && fs5.readdirSync(dir).length === 0) {
+      fs5.rmdirSync(dir);
+      dir = path6.dirname(dir);
     }
   }
   rollback() {
     for (const [full, original] of [...this.originals].reverse()) {
-      fs4.rmSync(full, { force: true });
+      fs5.rmSync(full, { force: true });
       if (original.kind === "absent")
         continue;
-      fs4.mkdirSync(path5.dirname(full), { recursive: true });
+      fs5.mkdirSync(path6.dirname(full), { recursive: true });
       if (original.kind === "link")
-        fs4.symlinkSync(original.target, full);
+        fs5.symlinkSync(original.target, full);
       else {
-        fs4.writeFileSync(full, original.bytes);
-        fs4.chmodSync(full, original.mode & 511);
+        fs5.writeFileSync(full, original.bytes);
+        fs5.chmodSync(full, original.mode & 511);
       }
     }
     for (const dir of this.newDirs.reverse()) {
-      if (fs4.existsSync(dir) && fs4.readdirSync(dir).length === 0)
-        fs4.rmdirSync(dir);
+      if (fs5.existsSync(dir) && fs5.readdirSync(dir).length === 0)
+        fs5.rmdirSync(dir);
     }
   }
   backup(relPath) {
-    const full = path5.join(this.rootDir, relPath);
-    if (!fs4.existsSync(full) || this.backups.includes(relPath))
+    const full = path6.join(this.rootDir, relPath);
+    if (!fs5.existsSync(full) || this.backups.includes(relPath))
       return;
-    if (!fs4.existsSync(path5.join(this.rootDir, BACKUP_DIR, ".gitignore")))
+    if (!fs5.existsSync(path6.join(this.rootDir, BACKUP_DIR, ".gitignore")))
       this.write(`${BACKUP_DIR}/.gitignore`, `*
 `);
-    this.write(path5.posix.join(this.backupDir, relPath), fs4.readFileSync(full));
+    this.write(path6.posix.join(this.backupDir, relPath), fs5.readFileSync(full));
     this.backups.push(relPath);
   }
   remember(full) {
     if (this.originals.has(full))
       return;
-    const stat = fs4.lstatSync(full, { throwIfNoEntry: false });
+    const stat = fs5.lstatSync(full, { throwIfNoEntry: false });
     if (!stat) {
       this.originals.set(full, { kind: "absent" });
-    } else if (stat.isSymbolicLink() && fs4.existsSync(full)) {
-      this.remember(fs4.realpathSync(full));
-      this.originals.set(full, { kind: "link", target: fs4.readlinkSync(full) });
+    } else if (stat.isSymbolicLink() && fs5.existsSync(full)) {
+      this.remember(fs5.realpathSync(full));
+      this.originals.set(full, { kind: "link", target: fs5.readlinkSync(full) });
     } else {
-      this.originals.set(full, { kind: "file", bytes: fs4.readFileSync(full), mode: stat.mode });
+      this.originals.set(full, { kind: "file", bytes: fs5.readFileSync(full), mode: stat.mode });
     }
   }
 }
@@ -3226,7 +3419,7 @@ var VERIFY_PROTECTED_EXACT = new Set([
 var PRE_IMPL_ALLOWED_EXACT = new Set(["odps.yaml"]);
 
 // src/sandbox/workspace-stage.ts
-var { O_RDONLY: O_RDONLY2, O_WRONLY: O_WRONLY2, O_CREAT: O_CREAT2, O_EXCL: O_EXCL2, O_NOFOLLOW: O_NOFOLLOW2 = 0, O_NONBLOCK: O_NONBLOCK2 = 0 } = fs5.constants;
+var { O_RDONLY: O_RDONLY2, O_WRONLY: O_WRONLY2, O_CREAT: O_CREAT2, O_EXCL: O_EXCL2, O_NOFOLLOW: O_NOFOLLOW2 = 0, O_NONBLOCK: O_NONBLOCK2 = 0 } = fs6.constants;
 var CHUNK_BYTES = 1024 * 1024;
 var STAGE_LIMITS = { entries: 300000, changedFileBytes: 64 * 1024 * 1024, changedBytes: 512 * 1024 * 1024 };
 var refuse2 = (message) => {
@@ -3235,28 +3428,28 @@ var refuse2 = (message) => {
 function openRegular(file) {
   let fd;
   try {
-    fd = fs5.openSync(file, O_RDONLY2 | O_NOFOLLOW2 | O_NONBLOCK2);
+    fd = fs6.openSync(file, O_RDONLY2 | O_NOFOLLOW2 | O_NONBLOCK2);
   } catch (err) {
     const { code } = err;
-    return refuse2(code === "ENOENT" ? `'${path6.basename(file)}' does not exist.` : `'${path6.basename(file)}' is not a regular file that can be read (${code ?? String(err)}).`);
+    return refuse2(code === "ENOENT" ? `'${path7.basename(file)}' does not exist.` : `'${path7.basename(file)}' is not a regular file that can be read (${code ?? String(err)}).`);
   }
-  const stat = fs5.fstatSync(fd);
+  const stat = fs6.fstatSync(fd);
   if (stat.isFile())
     return { fd, stat };
-  fs5.closeSync(fd);
-  return refuse2(`'${path6.basename(file)}' is not a regular file.`);
+  fs6.closeSync(fd);
+  return refuse2(`'${path7.basename(file)}' is not a regular file.`);
 }
 function readRegularFileBounded(filePath, maxBytes) {
   const { fd, stat } = openRegular(filePath);
   try {
-    const tooLarge = () => refuse2(`'${path6.basename(filePath)}' has more than the ${maxBytes} bytes that are allowed.`);
+    const tooLarge = () => refuse2(`'${path7.basename(filePath)}' has more than the ${maxBytes} bytes that are allowed.`);
     if (stat.size > maxBytes)
       tooLarge();
     const parts = [];
     let total = 0;
     for (;; ) {
       const part = Buffer.alloc(Math.min(CHUNK_BYTES, maxBytes + 1 - total));
-      const read = fs5.readSync(fd, part);
+      const read = fs6.readSync(fd, part);
       if (read === 0)
         return Buffer.concat(parts);
       total += read;
@@ -3265,7 +3458,7 @@ function readRegularFileBounded(filePath, maxBytes) {
       parts.push(part.subarray(0, read));
     }
   } finally {
-    fs5.closeSync(fd);
+    fs6.closeSync(fd);
   }
 }
 var LOCAL_SECRET_DIR_NAMES = new Set([".aws", ".ssh", ".gnupg", ".kube", ".docker"]);
@@ -3290,8 +3483,8 @@ exit ${NO_PROBE_PROGRAM}`;
 
 // src/tools-runner.ts
 function loadToolsManifest(rootDir) {
-  const full = path7.join(path7.resolve(rootDir), ".sdd/tools.yaml");
-  if (!fs6.lstatSync(full, { throwIfNoEntry: false })?.isFile())
+  const full = path8.join(path8.resolve(rootDir), ".sdd/tools.yaml");
+  if (!fs7.lstatSync(full, { throwIfNoEntry: false })?.isFile())
     return null;
   try {
     return parseToolsManifest(readRegularFileBounded(full, 256 * 1024).toString("utf8"));
@@ -3323,8 +3516,8 @@ var BUN_TEST_VALUE_FLAGS = new Set([
 ]);
 
 // src/reconcile/command.ts
-import fs8 from "fs";
-import path9 from "path";
+import fs9 from "fs";
+import path10 from "path";
 
 // src/reconcile/checks.ts
 var NO_VALUE = "(none)";
@@ -3764,8 +3957,8 @@ function evaluateInventory(mapping, inventory, options = {}) {
 }
 
 // src/reconcile/ledger.ts
-import fs7 from "fs";
-import path8 from "path";
+import fs8 from "fs";
+import path9 from "path";
 // schemas/reconcile-runs.schema.json
 var reconcile_runs_schema_default = {
   $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -3918,7 +4111,7 @@ function problemOf(value) {
 }
 function readLedger(file, workspace) {
   const content = readPlainFile2(file, workspace);
-  return content === undefined ? [] : parseLedger(content, path8.basename(file));
+  return content === undefined ? [] : parseLedger(content, path9.basename(file));
 }
 function parseLedger(content, what) {
   const lines = content.split(`
@@ -3949,19 +4142,19 @@ function appendLedger(file, entries, workspace) {
   const stats = checkPlainFile(file, workspace);
   let handle;
   try {
-    handle = fs7.openSync(file, fs7.constants.O_RDWR | fs7.constants.O_APPEND | fs7.constants.O_CREAT | fs7.constants.O_NOFOLLOW, 420);
+    handle = fs8.openSync(file, fs8.constants.O_RDWR | fs8.constants.O_APPEND | fs8.constants.O_CREAT | fs8.constants.O_NOFOLLOW, 420);
   } catch (err) {
     throw new InputError(`'${file}' cannot be written: ${err.message}`);
   }
   try {
     const last = Buffer.alloc(1);
-    const open = !!stats && stats.size > 0 && fs7.readSync(handle, last, 0, 1, stats.size - 1) === 1 && last.toString() !== `
+    const open = !!stats && stats.size > 0 && fs8.readSync(handle, last, 0, 1, stats.size - 1) === 1 && last.toString() !== `
 `;
-    fs7.writeSync(handle, `${open ? `
+    fs8.writeSync(handle, `${open ? `
 ` : ""}${entries.map((e) => `${JSON.stringify(e)}
 `).join("")}`);
   } finally {
-    fs7.closeSync(handle);
+    fs8.closeSync(handle);
   }
 }
 
@@ -4389,7 +4582,7 @@ var MANIFEST_SCHEMA = new SchemaValidator(object({
 }), "a manifest");
 
 // src/reconcile/run.ts
-import crypto4 from "crypto";
+import crypto5 from "crypto";
 class Findings {
   mapping;
   differences = [];
@@ -4404,7 +4597,7 @@ class Findings {
     this.mapping = mapping;
   }
   noteDigest(tag, value) {
-    this.rawDigests.push(crypto4.createHash("sha256").update(JSON.stringify([tag, value])).digest("hex"));
+    this.rawDigests.push(crypto5.createHash("sha256").update(JSON.stringify([tag, value])).digest("hex"));
   }
   difference(d, samples = []) {
     const id = `D${this.differences.length + 1}`;
@@ -4474,7 +4667,7 @@ class Findings {
         differences: this.samples
       },
       facts: this.facts,
-      discrepancyDigest: crypto4.createHash("sha256").update([...this.rawDigests].sort().join(`
+      discrepancyDigest: crypto5.createHash("sha256").update([...this.rawDigests].sort().join(`
 `)).digest("hex")
     };
   }
@@ -4605,8 +4798,8 @@ class Session {
     this.options = options;
     this.print = print;
     this.cwd = cwd;
-    this.file = path9.resolve(cwd, options.values.mapping ?? MAPPING_FILE);
-    this.out = options.values.out ? path9.resolve(cwd, options.values.out) : path9.join(path9.dirname(this.file), RECONCILE_FOLDER);
+    this.file = path10.resolve(cwd, options.values.mapping ?? MAPPING_FILE);
+    this.out = options.values.out ? path10.resolve(cwd, options.values.out) : path10.join(path10.dirname(this.file), RECONCILE_FOLDER);
     this.json = options.switches.has("json");
   }
   get mapping() {
@@ -4629,14 +4822,14 @@ class Session {
     return text2 !== undefined && readMoment(text2) === undefined ? this.wrong(`--cut-off needs ${MOMENT_HELP}.`) : text2;
   }
   input(file) {
-    return { content: readInputFile(path9.resolve(this.cwd, file), this.cwd), what: path9.basename(file) };
+    return { content: readInputFile(path10.resolve(this.cwd, file), this.cwd), what: path10.basename(file) };
   }
   shown(file) {
-    return printable(path9.relative(this.cwd, path9.resolve(this.out, file)) || ".");
+    return printable(path10.relative(this.cwd, path10.resolve(this.out, file)) || ".");
   }
   prepareFolder(names = []) {
     ensureSafeOutputDir(this.out, [".gitignore", ...names], { workspace: this.cwd });
-    const ignoreFile = path9.join(this.out, ".gitignore");
+    const ignoreFile = path10.join(this.out, ".gitignore");
     const existing = readPlainFile2(ignoreFile, this.cwd);
     if (existing === undefined) {
       writeSafeOutputFile(this.out, ".gitignore", `*
@@ -4651,10 +4844,10 @@ class Session {
   }
   get ledgerFile() {
     const named = this.value("ledger");
-    return named ? path9.resolve(this.cwd, named) : path9.join(this.out, LEDGER_FILE);
+    return named ? path10.resolve(this.cwd, named) : path10.join(this.out, LEDGER_FILE);
   }
   get hasRecord() {
-    return fs8.lstatSync(this.ledgerFile, { throwIfNoEntry: false }) !== undefined;
+    return fs9.lstatSync(this.ledgerFile, { throwIfNoEntry: false }) !== undefined;
   }
   readRecord() {
     if (this.hasRecord)
@@ -4690,7 +4883,7 @@ class Session {
   }
   coverage(inventory, runs, lineage) {
     const { source, target, groups } = this.mapping;
-    const both = source.path !== undefined && target.path !== undefined && fs8.existsSync(target.path) && fs8.realpathSync(source.path) === fs8.realpathSync(target.path);
+    const both = source.path !== undefined && target.path !== undefined && fs9.existsSync(target.path) && fs9.realpathSync(source.path) === fs9.realpathSync(target.path);
     return evaluateInventory(this.mapping, inventory, { runs, lineage, ignore: both ? groups.flatMap((g) => g.tables.map((t) => t.to)) : [] });
   }
   table() {
@@ -4723,7 +4916,7 @@ var compared = new Map;
 // src/spend/project-report.ts
 var NOT_AGENTS = new Set(["human_gate", "autonomous_gate", "human_qa", "orchestrator"]);
 // skills/packs/open-data-product/scripts/validate-odcs.ts
-import path10 from "path";
+import path11 from "path";
 // schemas/data-product-policy.schema.json
 var data_product_policy_schema_default = {
   $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -4790,7 +4983,7 @@ var data_product_policy_schema_default = {
 var validatePolicy = new SchemaValidator(data_product_policy_schema_default, "a policy");
 
 // skills/packs/open-data-product/scripts/validate-odcs.ts
-var SDD_RULES = path10.resolve(import.meta.dir, "../policy.yaml");
+var SDD_RULES = path11.resolve(import.meta.dir, "../policy.yaml");
 if (false) {}
 
 // skills/packs/open-data-product/scripts/validate-odps.ts
@@ -4861,13 +5054,13 @@ var BLOCKER_CALIBRATION = [
 `);
 
 // src/repo-detect.ts
-import fs9 from "fs";
-import path11 from "path";
-var has2 = (dir, ...names) => names.some((name) => fs9.existsSync(path11.join(dir, name)));
+import fs10 from "fs";
+import path12 from "path";
+var has2 = (dir, ...names) => names.some((name) => fs10.existsSync(path12.join(dir, name)));
 function read(dir, name) {
-  const file = path11.join(dir, name);
+  const file = path12.join(dir, name);
   try {
-    return fs9.statSync(file).isFile() ? fs9.readFileSync(file, "utf8") : "";
+    return fs10.statSync(file).isFile() ? fs10.readFileSync(file, "utf8") : "";
   } catch {
     return "";
   }
@@ -4911,7 +5104,7 @@ function detectTestCommand(dir) {
     return "mix test";
   if (has2(dir, "Gemfile"))
     return has2(dir, "spec") ? "bundle exec rspec" : "bundle exec rake test";
-  if (fs9.existsSync(dir) && fs9.readdirSync(dir).some((f) => /\.(sln|slnx|csproj)$/.test(f)))
+  if (fs10.existsSync(dir) && fs10.readdirSync(dir).some((f) => /\.(sln|slnx|csproj)$/.test(f)))
     return "dotnet test";
   if (has2(dir, "bun.lock", "bun.lockb"))
     return "bun test";
@@ -4954,199 +5147,6 @@ var KNOWN_GATE_IDS = new Set([
 
 // src/factory/decision-guard.ts
 var AGENT_ROLE_ENV = "SDD_FACTORY_ROLE";
-
-// src/observe-state.ts
-import crypto5 from "crypto";
-import fs10 from "fs";
-import path12 from "path";
-class UnsafeObserverFiles extends Error {
-  constructor() {
-    super("The folder of the observer cannot be trusted: a link, or something else that does not belong there, is in the place of one of its files. Nothing was changed.");
-  }
-}
-var isThere = (file) => fs10.lstatSync(file, { throwIfNoEntry: false });
-function gitRevParsePipe(option, cwd) {
-  for (let attempt = 0;attempt < 2; attempt++) {
-    try {
-      const proc = Bun.spawnSync(["git", "rev-parse", option], {
-        cwd,
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "ignore",
-        timeout: 5000
-      });
-      if (proc.exitCode !== 0)
-        return "";
-      const out = proc.stdout ? Buffer.from(proc.stdout.subarray(0, 64 * 1024)).toString("utf8").trim() : "";
-      if (out)
-        return out;
-    } catch {
-      return "";
-    }
-  }
-  return "";
-}
-function canonicalGitCommonDir(cwd) {
-  try {
-    const here = fs10.realpathSync(cwd);
-    const common = gitRevParsePipe("--git-common-dir", here);
-    if (!common)
-      return null;
-    return fs10.realpathSync(path12.resolve(here, common));
-  } catch {
-    return null;
-  }
-}
-function assertOwnFolders(root, dir) {
-  const rel = path12.relative(root, dir);
-  const folders = [root];
-  if (rel && !rel.startsWith("..") && !path12.isAbsolute(rel)) {
-    let cur = root;
-    for (const part of rel.split(path12.sep)) {
-      cur = path12.join(cur, part);
-      folders.push(cur);
-    }
-  } else {
-    folders.push(path12.dirname(dir), dir);
-  }
-  for (const folder of folders) {
-    const stat = isThere(folder);
-    if (!stat)
-      return;
-    if (!stat.isDirectory())
-      throw new UnsafeObserverFiles;
-  }
-}
-function locateObserverStateDir(cwd, env = process.env) {
-  const commonDir = canonicalGitCommonDir(cwd);
-  if (!commonDir)
-    return null;
-  const override = env.SDD_STATE_DIR;
-  let root;
-  let dir;
-  if (override) {
-    if (!path12.isAbsolute(override))
-      throw new UnsafeObserverFiles;
-    root = path12.resolve(override);
-    try {
-      assertNoSymlinkOnPath(root, "the observer");
-    } catch {
-      throw new UnsafeObserverFiles;
-    }
-    const repoKey = crypto5.createHash("sha256").update(commonDir).digest("hex").slice(0, 16);
-    dir = path12.join(root, "observer", repoKey);
-  } else {
-    root = path12.join(commonDir, "sdd-state");
-    dir = path12.join(root, "observer");
-  }
-  assertOwnFolders(root, dir);
-  return dir;
-}
-function resolveObserverStateDir(cwd, env) {
-  try {
-    return locateObserverStateDir(cwd, env);
-  } catch {
-    return null;
-  }
-}
-var MAX_BYTES = { "state.json": 4 * 1024, "ledger.jsonl": 64 * 1024 * 1024 };
-function assertOrdinary(file) {
-  const stat = isThere(file);
-  if (stat && !stat.isFile())
-    throw new UnsafeObserverFiles;
-}
-function assertDirChain(dir) {
-  const parent = path12.dirname(dir);
-  const folders = path12.basename(parent) === "observer" ? [path12.dirname(parent), parent, dir] : [parent, dir];
-  for (const folder of folders) {
-    const stat = isThere(folder);
-    if (!stat)
-      return;
-    if (!stat.isDirectory())
-      throw new UnsafeObserverFiles;
-  }
-}
-function readObserverFile(dir, name) {
-  assertDirChain(dir);
-  const file = path12.join(dir, name);
-  const stat = isThere(file);
-  if (!stat)
-    return "";
-  if (!stat.isFile())
-    throw new UnsafeObserverFiles;
-  return readPlainFile(file, MAX_BYTES[name])?.toString("utf8") ?? "";
-}
-function appendToLedger(dir, text2) {
-  const { O_WRONLY: O_WRONLY3, O_APPEND, O_CREAT: O_CREAT3, O_NOFOLLOW: O_NOFOLLOW3 = 0, O_NONBLOCK: O_NONBLOCK3 = 0 } = fs10.constants;
-  assertDirChain(dir);
-  const file = path12.join(dir, "ledger.jsonl");
-  assertOrdinary(file);
-  const fd = fs10.openSync(file, O_WRONLY3 | O_APPEND | O_CREAT3 | O_NOFOLLOW3 | O_NONBLOCK3, 384);
-  try {
-    if (!fs10.fstatSync(fd).isFile())
-      throw new UnsafeObserverFiles;
-    fs10.writeFileSync(fd, text2);
-  } finally {
-    fs10.closeSync(fd);
-  }
-}
-function withObserverLock(dir, work, timeoutMs = 15000) {
-  assertDirChain(dir);
-  fs10.mkdirSync(dir, { recursive: true });
-  assertDirChain(dir);
-  const lock = path12.join(dir, "observer.lock");
-  assertOrdinary(lock);
-  return withFileLockSync(lock, work, { owner: "observe", timeoutMs });
-}
-var OFF = { enabled: false, generation: null };
-var UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-function readStateIn(dir) {
-  try {
-    const { enabled, generation, enabledAt } = JSON.parse(readObserverFile(dir, "state.json"));
-    if (enabled !== true || typeof generation !== "string" || !UUID.test(generation))
-      return OFF;
-    if (typeof enabledAt !== "string" || !Number.isFinite(Date.parse(enabledAt)))
-      return OFF;
-    return { enabled, generation, enabledAt };
-  } catch {
-    return OFF;
-  }
-}
-function writeState(dir, state) {
-  const { O_WRONLY: O_WRONLY3, O_CREAT: O_CREAT3, O_EXCL: O_EXCL3, O_NOFOLLOW: O_NOFOLLOW3 = 0 } = fs10.constants;
-  const file = path12.join(dir, "state.json");
-  assertOrdinary(file);
-  const staged = path12.join(dir, `.state.${process.pid}.${crypto5.randomBytes(6).toString("hex")}.tmp`);
-  const fd = fs10.openSync(staged, O_WRONLY3 | O_CREAT3 | O_EXCL3 | O_NOFOLLOW3, 384);
-  try {
-    try {
-      fs10.writeFileSync(fd, `${JSON.stringify(state)}
-`);
-    } finally {
-      fs10.closeSync(fd);
-    }
-    fs10.renameSync(staged, file);
-  } catch (err) {
-    fs10.rmSync(staged, { force: true });
-    throw err;
-  }
-}
-function switchObserver(dir, on) {
-  assertDirChain(dir);
-  const file = path12.join(dir, "state.json");
-  assertOrdinary(file);
-  if (!on && !isThere(file))
-    return OFF;
-  return withObserverLock(dir, () => {
-    const now = readStateIn(dir);
-    if (now.enabled && on)
-      return now;
-    const updatedAt = new Date().toISOString();
-    const next = on ? { enabled: true, generation: crypto5.randomUUID(), enabledAt: updatedAt } : OFF;
-    writeState(dir, { ...next, updatedAt });
-    return next;
-  });
-}
 
 // src/observe.ts
 var RULES = {
