@@ -103,6 +103,7 @@ import { listResolvers, renderResolverAnswers, renderResolvers, resolveForOperat
 import { describeResolvers } from "./goal/resolvers.ts";
 import { buildEscalationDossier, renderEscalationDossier, summarizeEscalation } from "./goal/root-cause.ts";
 import { mineGoalFriction, renderFrictionMining } from "./goal/friction-miner.ts";
+import { buildGoalBoard, renderGoalBoard, writeGoalBoard } from "./goal/board.ts";
 import { buildGoalScorecard, buildShiftDigest, presentFrameworkRoot, queueAblations, renderGoalScorecard, renderShiftDigest } from "./goal/scorecard.ts";
 import { handleGoalWakeEvent, MAX_WAKEUP_BODY_BYTES, readBounded, startGoalWatchServer } from "./goal/event-wakeup.ts";
 import { GoalStore } from "./goal/store.ts";
@@ -139,7 +140,7 @@ import {
   setActiveProject,
   whyPersonMerges,
 } from "./loader.ts";
-import { findFlagProblems, readContainmentFlags, readEmptyValue, readGoalFlags, readGoalSwitches, readTieBreakerFlag, readWebhookSecret, SWITCHES } from "./cli-flags.ts";
+import { findFlagProblems, readContainmentFlags, readEmptyValue, readGardenSwitches, readGoalFlags, readGoalSwitches, readTieBreakerFlag, readWebhookSecret, SWITCHES } from "./cli-flags.ts";
 import { finishFix } from "./fix-finish.ts";
 import { listOpenFixes, openNotes, startFix } from "./fix.ts";
 import { configuredRoleDrivers, findModelProblems, lookUpLatest, type ModelRunOptions, parseRoleFlag } from "./models.ts";
@@ -274,6 +275,7 @@ Usage:
   bun src/cli.ts factory inbox [--quiet] [--root <dir>]
   bun src/cli.ts factory retro [--initiative <id>] [--root <dir>]
   bun src/cli.ts factory problems [--days <n>] [--root <dir>]
+  bun src/cli.ts factory garden [--emit-plan] [--propose-rules] [--ast-grep] [--json] [--root <dir>]
   bun src/cli.ts skills [list | scout [--apply] [--hook <post_discovery|post_requirements|pre_implementation>] [--catalog <dir>] [--offline] | add <path-or-repo/skill> [--allow-unknown] | promote <skill-name> [--pack <pack-id>] [--overwrite] | check] [--root <dir>]
   bun src/cli.ts evolve [scout [--critique] [--web | --offline] [--driver <id|a,b>] [--skeptic-driver <id>] [--model <driver>=<model>,...] [--effort <level> | <driver>=<level>,...] [--timeout <seconds>] [--from <IMP-ID | run id>] [--apply] | models | inbox <add|list|archive> | from-run [--driver <id>] [--skeptic-driver <id>] [--apply] | outcomes [IMP-XXX] [--min-runs <N>] [--propose-deprecate] [--json] | ab <skill-path> [--base <ref>] [--ablate] [--fixtures <path>] [--live [--max-cost <usd>]] [--driver <id>] [--judge-driver <id>] [--json] | list | show <IMP-ID | run id> | apply <IMP-ID> [--continue] [--driver <id>] [--skeptic-driver <id>] [--vcs <local-git|github|gitlab>] | reject <IMP-ID> --reason "<why>"] [--root <dir>]
   bun src/cli.ts observe [on | off | status | scan [--path <file or folder>] | show <id> [--path <file or folder>] | label <id> <new|known|false> | stats [--source <interactive|factory>]]
@@ -286,8 +288,8 @@ Usage:
   bun src/cli.ts goal init --id <id> [--title "<t>"] [--goal "<g>"] [--base <branch>] [--max-cost <usd>]
   bun src/cli.ts goal plan --id <id> --architect [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--driver <id>] [--max-cost <usd>] [--unattended] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--remote-node <name>] [--json]
   bun src/cli.ts goal plan --id <id> --command "<argv>" [--pin <files>] [--test-ids <ids>] [--reporter-kind <kind>] [--reporter-out <file>]
-  bun src/cli.ts goal approve --id <id> [--gate <gate_plan|gate_oss_adoption|gate_group_oversize|gate_6_promote|gate_open_pr|outcome:<id>>] [--actor <name>] [--group <id>] [--allow-manifests <files>] [--allow-lockfile-hash <path>=<sha256>,...] [--ack-baseline-pass] [--allow-pin-update] [--expires-in <hours>] [--note "<why>"]
-  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--observer-mode <fast_path|adaptive|every_step>] [--auto-resolve-conflicts] [--review-tie-breaker=<true|false>] [--record-evidence <off|on_ui_failure|on_escalation>] [--stop-at <HH:MM>] [--no-proof-cache] [--unattended] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--remote-node <name>] [--json]
+  bun src/cli.ts goal approve --id <id> [--gate <gate_plan|gate_oss_adoption|gate_group_oversize|gate_6_promote|gate_open_pr|outcome:<id>>] [--actor <name>] [--group <id>] [--allow-manifests <files>] [--allow-lockfile-hash <path>=<sha256>,...] [--ack-baseline-pass] [--allow-pin-update] [--expires-in <hours>] [--expect-sha <commit>] [--note "<why>"]
+  bun src/cli.ts goal <run|resume> --id <id> [--driver <id>] [--implementer-driver <id>] [--reviewer-driver <id>] [--max-cost <usd>] [--max-base-refreshes <n>] [--max-parallel <n>] [--delivery <local|mode_b_pr|mode_a_prs>] [--provider <github|gitlab>] [--remote <name>] [--observer-mode <fast_path|adaptive|every_step>] [--auto-resolve-conflicts] [--review-tie-breaker=<true|false>] [--record-evidence <off|on_ui_failure|on_escalation|always>] [--stop-at <HH:MM>] [--no-proof-cache] [--unattended] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--remote-node <name>] [--json]
   bun src/cli.ts goal wake --event <file|-> [--provider <github|gitlab>] [--secret-env <NAME> (--signature <X-Hub-Signature-256> | --token <X-Gitlab-Token>)] [--event-type <type>] [--delivery-id <id>] [--dry-run] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--driver <id>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--remote-node <name>] [--json]
   bun src/cli.ts goal watch --secret-env <NAME> [--provider <github|gitlab>] [--host <127.0.0.1|::1>] [--port <n>] [--max-runs-24h <n>] [--max-cost-24h <usd>] [--driver <id>] [--isolation <host|contained>] [--sandbox <docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <image@sha256:...>] [--remote-node <name>]
   bun src/cli.ts goal reopen <id> [--group <id>] [--provider <github|gitlab>] [--remote <name>]
@@ -296,6 +298,7 @@ Usage:
   bun src/cli.ts goal resolve --id <id> [--resolver <id>] [--dry-run] [--json]
   bun src/cli.ts goal status --id <id> [--json]
   bun src/cli.ts goal dossier <id> [--json]
+  bun src/cli.ts goal board [--days <n>] [--write <file>] [--json]
   bun src/cli.ts goal scorecard [--days <n>] [--queue-ablations] [--ablate-all] [--json]
   bun src/cli.ts goal digest [--days <n>] [--json]
   bun src/cli.ts goal mine [--days <n>] [--write-inbox] [--json]
@@ -955,7 +958,9 @@ async function main() {
     console.error(commandHint("Run `bun src/cli.ts help` to see the options of each command."));
     process.exit(1);
   }
-  const refusal = flags.help || flags.h ? null : refuseAgent(command, subcommand);
+  // Both write a file for a person. Everything else of these two commands only reads
+  const writesForPerson = (command === "goal" && subcommand === "board" && flags.write !== undefined) || (command === "factory" && subcommand === "garden" && flags["propose-rules"] !== undefined);
+  const refusal = flags.help || flags.h ? null : refuseAgent(command, subcommand, process.env, writesForPerson);
   if (refusal) {
     console.error(refusal);
     process.exit(1);
@@ -975,7 +980,7 @@ async function main() {
   }
   // These start no program that needs `sdd`, and commands that only read leave nothing in the global state folder
   const isDryRun = command === "goal" && (subcommand === "wake" || subcommand === "resolve") && (flags["dry-run"] === true || flags["dry-run"] === "true");
-  const onlyReads = isDryRun || (command === "goal" && ["scorecard", "digest", "mine", "dossier", "status", "resolvers"].includes(subcommand ?? "")) || (command === "factory" && subcommand === "ui" && !flags.control);
+  const onlyReads = isDryRun || (command === "goal" && ["scorecard", "digest", "mine", "dossier", "status", "resolvers"].includes(subcommand ?? "")) || (command === "goal" && subcommand === "board" && flags.write === undefined) || (command === "factory" && subcommand === "ui" && !flags.control);
   if (!onlyReads) putSddOnPath();
   const rawCwd = process.cwd();
   const rootFlag = typeof flags.root === "string" ? flags.root : undefined;
@@ -991,12 +996,12 @@ async function main() {
 
   if (command === "goal") {
     const goalId = typeof flags.id === "string" ? flags.id.trim() : positionals[2]?.trim() ?? "";
-    if (!subcommand || !["init", "plan", "run", "resume", "status", "dossier", "approve", "reopen", "steer", "scorecard", "digest", "mine", "wake", "watch", "resolvers", "resolve"].includes(subcommand)) {
-      console.error("Usage: sdd goal <init|plan|run|resume|status|dossier|approve|reopen|steer> --id <goal-id> [options]\n       sdd goal <scorecard|digest|mine> [--days <n>] [--json]\n       sdd goal wake --event <file|-> | sdd goal watch --secret-env <NAME>\n       sdd goal resolvers [--json] | sdd goal resolve --id <goal-id> [--resolver <id>] [--dry-run] [--json]");
+    if (!subcommand || !["init", "plan", "run", "resume", "status", "dossier", "approve", "reopen", "steer", "scorecard", "digest", "mine", "board", "wake", "watch", "resolvers", "resolve"].includes(subcommand)) {
+      console.error("Usage: sdd goal <init|plan|run|resume|status|dossier|approve|reopen|steer> --id <goal-id> [options]\n       sdd goal <scorecard|digest|mine|board> [--days <n>] [--json]\n       sdd goal wake --event <file|-> | sdd goal watch --secret-env <NAME>\n       sdd goal resolvers [--json] | sdd goal resolve --id <goal-id> [--resolver <id>] [--dry-run] [--json]");
       process.exit(1);
     }
     // About all goals of the project. A switch that the command does not have is an error: it would look as if it had done something
-    const belongsTo: Record<string, string[]> = { days: ["scorecard", "digest", "mine"], "queue-ablations": ["scorecard"], "ablate-all": ["scorecard"], "write-inbox": ["mine"] };
+    const belongsTo: Record<string, string[]> = { days: ["scorecard", "digest", "mine", "board"], "queue-ablations": ["scorecard"], "ablate-all": ["scorecard"], "write-inbox": ["mine"] };
     for (const [flag, commands] of Object.entries(belongsTo)) {
       if (Object.hasOwn(flags, flag) && !commands.includes(subcommand)) throw new Error(`--${flag} is not for 'sdd goal ${subcommand}', only for: ${commands.map((name) => `sdd goal ${name}`).join(", ")}.`);
     }
@@ -1025,6 +1030,14 @@ async function main() {
         console.log(renderGoalScorecard(scorecard));
         if (queue) console.log(`\nInbox: ${queue.queued.length} new, ${queue.alreadyThere} there already. The default models of today are recorded.`);
       }
+      return;
+    }
+    if (subcommand === "board") {
+      if (goalId) throw new Error(`'sdd goal board' is about all goals of the project, so it takes no goal id ('${goalId}').`);
+      const board = buildGoalBoard({ rootDir, projectId: readProjectIdReadonly(rootDir), days: readGoalFlags(flags).days });
+      const written = typeof flags.write === "string" ? writeGoalBoard(rootDir, flags.write, board) : null;
+      if (readGoalSwitches(flags).json) console.log(JSON.stringify(board, null, 2));
+      else console.log(written ? `Wrote the goal board: ${written}` : renderGoalBoard(board));
       return;
     }
     if (subcommand === "resolvers") {
@@ -1267,6 +1280,7 @@ async function main() {
         groupId: chosen.groupId,
         notes: typeof flags.note === "string" ? flags.note : undefined,
         expiresInHours: chosen.expiresInHours,
+        expectSha: chosen.expectSha,
         deliveryProvider: chosen.deliveryProvider,
         remote,
       });
@@ -1796,11 +1810,17 @@ async function main() {
     }
 
     if (subcommand === "garden") {
+      const on = readGardenSwitches(flags);
       const project = loadProject(rootDir, { initiativeId });
+      // Before anything is looked at: where containers are required, no other program may be started here
+      const { tier } = resolveContainedPolicy({ rootDir, project: project.config.factory?.sandbox });
       const report = runCodeGardenSweep(rootDir, project, {
-        emitPlan: Boolean(flags["emit-plan"]),
+        emitPlan: on["emit-plan"],
+        proposeRules: on["propose-rules"],
+        allowAstGrep: on["ast-grep"],
+        contained: tier === "contained",
       });
-      console.log(formatGardenReport(report));
+      console.log(on.json ? JSON.stringify(report, null, 2) : formatGardenReport(report));
       return;
     }
 

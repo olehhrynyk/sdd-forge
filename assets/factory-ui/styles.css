@@ -339,6 +339,14 @@ tr.clickable-row:hover { background: rgba(56, 189, 248, 0.08); }
 
 /* Goals */
 .goal-link { color: var(--accent); }
+.tab-count-alert { border-color: #92400e; color: var(--amber); background: rgba(245, 158, 11, 0.15); }
+.tab-count-alert[hidden] { display: none; }
+.board-counts { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.board-count { display: flex; align-items: baseline; gap: 6px; padding: 4px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); }
+.board-number { font-family: var(--mono); font-weight: 600; }
+.board-card { margin-bottom: 10px; padding: 10px 14px; border: 1px solid var(--border); border-left: 3px solid var(--amber); border-radius: 6px; background: var(--surface-2); overflow-wrap: anywhere; }
+.board-question { margin: 6px 0 4px; font-weight: 600; }
+.board-risk { margin-top: 4px; color: var(--amber); }
 .goal-path { overflow-wrap: anywhere; }
 .goal-line { margin-top: 6px; overflow-wrap: anywhere; }
 .goal-outcomes { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }

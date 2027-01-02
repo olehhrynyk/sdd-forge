@@ -352,6 +352,12 @@ export interface ApprovalQuery {
   maxTtlHours?: number;
 }
 
+/** `--expect-sha`: refuses an approval when the candidate is not the one that the person looked at any more. Call it before the approval is recorded, with the lock. */
+export function assertExpectedCandidate(expectSha: string | undefined, candidateSha: string | null | undefined, what: string): void {
+  if (expectSha === undefined || expectSha.toLowerCase() === candidateSha?.toLowerCase()) return;
+  throw new RunError("settings", `Nothing was approved: ${what} is at ${candidateSha ?? "no candidate"} now, and not at ${expectSha}, which you looked at. Look at it again: sdd goal board`);
+}
+
 /** Null for the whole goal. An empty id is refused: it would turn an approval of one group into one of everything. */
 function approvalGroup(groupId: string | null | undefined): string | null {
   if (groupId === undefined || groupId === null) return null;
@@ -444,11 +450,13 @@ export interface EvidenceReservationInput {
   /** Of the run, with those that are under way. */
   maxVideosPerRun: number;
   maxTotalBytes: number;
+  /** For the recording of a check that passed: what all of these together may have, within the limits above. */
+  passLimits?: { maxVideos: number; maxBytes: number };
   /** This process when left out. */
   pid?: number;
   processStartTime?: string | null;
 }
-export type EvidenceReservation = { allowed: true; recordingId: string } | { allowed: false; reason: "already_captured" | "video_count_quota" | "bytes_quota" };
+export type EvidenceReservation = { allowed: true; recordingId: string } | { allowed: false; reason: "already_captured" | "video_count_quota" | "bytes_quota" | "pass_video_count_quota" | "pass_bytes_quota" };
 
 /** Which provisional findings of a run. What is left out matches all. */
 export interface ProvisionalFindingFilter {
@@ -2857,19 +2865,23 @@ export class GoalStore {
    * limits together. The unique index of the table says the same once more. Call it before the pending folder is made.
    */
   reserveEvidenceRecording(input: EvidenceReservationInput & { recordingId?: string }): EvidenceReservation {
-    const { runId, goalId, groupId = null, clusterFingerprint, mode, pendingDir, reserveBytes, maxVideosPerRun, maxTotalBytes, pid = process.pid } = input;
-    if (![reserveBytes, maxVideosPerRun, maxTotalBytes].every(isCount) || reserveBytes === 0) throw new RunError("settings", "The limits of recordings are whole numbers of 0 or more, and a recording needs some room.");
+    const { runId, goalId, groupId = null, clusterFingerprint, mode, pendingDir, reserveBytes, maxVideosPerRun, maxTotalBytes, passLimits, pid = process.pid } = input;
+    if (![reserveBytes, maxVideosPerRun, maxTotalBytes, ...(passLimits ? [passLimits.maxVideos, passLimits.maxBytes] : [])].every(isCount) || reserveBytes === 0) throw new RunError("settings", "The limits of recordings are whole numbers of 0 or more, and a recording needs some room.");
     const processStartTime = input.processStartTime === undefined ? getProcessStartTime(pid) : input.processStartTime; // `ps` can take seconds, so not in the transaction
     return this.transaction((): EvidenceReservation => {
-      const { taken, used, bytes } = this.db
+      const { taken, used, bytes, pass_used: passUsed, pass_bytes: passBytes } = this.db
         .query(`
           SELECT COALESCE(SUM(cluster_fingerprint = ?), 0) AS taken, COUNT(*) AS used,
-                 COALESCE(SUM(CASE WHEN status = 'promoted' THEN artifact_bytes ELSE reserved_bytes END), 0) AS bytes
+                 COALESCE(SUM(CASE WHEN status = 'promoted' THEN artifact_bytes ELSE reserved_bytes END), 0) AS bytes,
+                 COALESCE(SUM(cluster_fingerprint LIKE 'pass:%'), 0) AS pass_used,
+                 COALESCE(SUM(CASE WHEN cluster_fingerprint NOT LIKE 'pass:%' THEN 0 WHEN status = 'promoted' THEN artifact_bytes ELSE reserved_bytes END), 0) AS pass_bytes
           FROM evidence_recordings
           WHERE run_id = ? AND status IN ('recording', 'promoted')
         `)
-        .get(clusterFingerprint, runId) as { taken: number; used: number; bytes: number };
+        .get(clusterFingerprint, runId) as { taken: number; used: number; bytes: number; pass_used: number; pass_bytes: number };
       if (taken > 0) return { allowed: false, reason: "already_captured" };
+      if (passLimits && passUsed >= passLimits.maxVideos) return { allowed: false, reason: "pass_video_count_quota" };
+      if (passLimits && passBytes + reserveBytes > passLimits.maxBytes) return { allowed: false, reason: "pass_bytes_quota" };
       if (used >= maxVideosPerRun) return { allowed: false, reason: "video_count_quota" };
       if (bytes + reserveBytes > maxTotalBytes) return { allowed: false, reason: "bytes_quota" };
       const recordingId = input.recordingId ?? crypto.randomUUID();
@@ -2921,6 +2933,13 @@ export class GoalStore {
     return this.db
       .query("UPDATE evidence_recordings SET status = ?, reserved_bytes = 0, artifact_path = NULL, artifact_bytes = 0, sha256 = NULL, updated_at = ? WHERE recording_id = ? AND status = 'recording'")
       .run(status, this.now().toISOString(), recordingId).changes > 0;
+  }
+
+  /** For a finished recording whose file is gone or is not what was recorded. Its room and its place are free again. The caller has looked. */
+  giveUpLostRecording(recordingId: string): boolean {
+    return this.db
+      .query("UPDATE evidence_recordings SET status = 'abandoned', reserved_bytes = 0, artifact_path = NULL, artifact_bytes = 0, sha256 = NULL, updated_at = ? WHERE recording_id = ? AND status = 'promoted'")
+      .run(this.now().toISOString(), recordingId).changes > 0;
   }
 
   /** The oldest first. */

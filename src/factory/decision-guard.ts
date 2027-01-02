@@ -81,10 +81,11 @@ export function keepOtherInitiatives(rootDir: string, stateFile: string): () => 
     });
 }
 
-/** What an agent must leave to the person or to the Factory that started it, or null when it may run the command. */
-export function refuseAgent(command: string, subcommand: string | undefined, env: Record<string, string | undefined> = process.env): string | null {
+/** What an agent must leave to the person or to the Factory that started it, or null when it may run the command. `writesForPerson`: with its options it writes a file that a person decides by. */
+export function refuseAgent(command: string, subcommand: string | undefined, env: Record<string, string | undefined> = process.env, writesForPerson = false): string | null {
   const role = env[AGENT_ROLE_ENV];
   const decides =
+    writesForPerson ||
     command === "fix" ||
     (command === "factory" && ["run", "resume", "batch", "answer"].includes(subcommand ?? "")) ||
     (command === "goal" && ["init", "plan", "run", "resume", "approve", "reopen", "learn", "respond", "steer", "wake", "watch", "resolve"].includes(subcommand ?? "")) ||

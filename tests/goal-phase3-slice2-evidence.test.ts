@@ -642,7 +642,7 @@ describe("Who may ask for a recording", () => {
   test("--record-evidence and --stop-at take exactly what they know", () => {
     expect(readGoalFlags({ "record-evidence": "on_escalation", "stop-at": "07:05" })).toMatchObject({ recordEvidence: "on_escalation", stopAt: "07:05" });
     expect(readGoalFlags({})).toMatchObject({ recordEvidence: undefined, stopAt: undefined });
-    for (const raw of ["on", "ON_ESCALATION", "true"]) expect(findFlagProblems("goal", { "record-evidence": raw })).toEqual([expect.stringContaining("off | on_ui_failure | on_escalation")]);
+    for (const raw of ["on", "ON_ESCALATION", "true"]) expect(findFlagProblems("goal", { "record-evidence": raw })).toEqual([expect.stringContaining("off | on_ui_failure | on_escalation | always")]);
     for (const raw of ["7:00", "24:00", "07:60", "0700", "07:00:00", "-1:00", "07:00 am", "tomorrow"]) expect([raw, findFlagProblems("goal", { "stop-at": raw }).length]).toEqual([raw, 1]);
     for (const raw of ["00:00", "09:59", "19:00", "23:59"]) expect([raw, findFlagProblems("goal", { "stop-at": raw })]).toEqual([raw, []]);
     expect(findFlagProblems("goal", { "stop-at": true })).toEqual(["Option '--stop-at' needs a value."]);

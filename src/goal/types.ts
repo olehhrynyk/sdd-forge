@@ -879,14 +879,14 @@ export interface GoalDeliveryHistoryRecord {
   recordedAt: string;
 }
 
-export const RECORD_EVIDENCE_MODES = ["off", "on_ui_failure", "on_escalation"] as const;
+export const RECORD_EVIDENCE_MODES = ["off", "on_ui_failure", "on_escalation", "always"] as const;
 /**
- * When a browser check that failed is run once more to record it: never, after every failure, or only when the failure goes to
- * a person. Only the operator decides that (`--record-evidence`), never goal.yaml or verification_plan.yaml.
+ * When a browser check is run once more to record it: never, after every failure, only when the failure goes to a person, or
+ * always, so that what passed has a recording too. Only the operator decides that (`--record-evidence`), never goal.yaml or verification_plan.yaml.
  */
 export type RecordEvidenceMode = (typeof RECORD_EVIDENCE_MODES)[number];
 
-/** A recording of a failure. See `evidence-quota.ts`. */
+/** A recording of a browser check. See `evidence-quota.ts`. */
 export interface EvidenceRecordingRecord {
   recordingId: string;
   runId: string;

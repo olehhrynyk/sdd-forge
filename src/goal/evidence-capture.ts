@@ -7,13 +7,14 @@ import { resolveConfinedRepoPath } from "../qa-findings.ts";
 import { ContainerNotRemovedError } from "../sandbox/runner.ts";
 import { readRegularFileBounded } from "../sandbox/workspace-stage.ts";
 import { type AllowlistedArgvRunResult } from "../tools-runner.ts";
-import { MAX_RUN_EVIDENCE_BYTES, MAX_VIDEO_BYTES, MAX_VIDEOS_PER_RUN, reconcileStaleRecordings, sha256Of } from "./evidence-quota.ts";
+import { finishedArtifact, MAX_PASS_EVIDENCE_BYTES, MAX_PASS_VIDEOS_PER_RUN, MAX_RUN_EVIDENCE_BYTES, MAX_VIDEO_BYTES, MAX_VIDEOS_PER_RUN, reconcileStaleRecordings, sha256Of } from "./evidence-quota.ts";
 import { substitutePort } from "./service-harness.ts";
 import type { GoalStore } from "./store.ts";
 import type { RecordEvidenceMode, VerificationBinding } from "./types.ts";
 
 /**
- * The second run of a browser check that failed, only to record it. The first run costs nothing extra and its verdict stands,
+ * The second run of a browser check, only to record it: of one that failed, and with `--record-evidence always` also of one
+ * that passed. The first run costs nothing extra and its verdict stands,
  * whatever this one does. What can be recorded is decided here and never by the goal's files: a tool that this program knows
  * how to make record, against something that runs on this computer.
  */
@@ -48,8 +49,9 @@ const LAUNCHERS: Record<string, RegExp> = {
 
 const isBareName = (program: string, name: string): boolean => !program.includes("/") && nameOf(program) === name;
 
+const RECORDING_SWITCHES = ["--record-video", "--record-trace", "--retain-on-pass"];
 /**
- * Rejects plan-supplied recording flags (`--record-video`, `--record-trace`, Playwright `--trace` != `off`) so
+ * Rejects plan-supplied recording flags (`--record-video`, `--record-trace`, `--retain-on-pass`, Playwright `--trace` != `off`) so
  * `verification_plan.yaml` cannot self-authorize video/trace capture in Pass 1 or baseline probes.
  */
 export function findPlanRecordingFlag(argv: string[]): string | null {
@@ -58,7 +60,7 @@ export function findPlanRecordingFlag(argv: string[]): string | null {
     if (arg === "--") break;
     const eq = arg.indexOf("=");
     const flag = eq === -1 ? arg : arg.slice(0, eq);
-    if (flag === "--record-video" || flag === "--record-trace") {
+    if (RECORDING_SWITCHES.includes(flag)) {
       if (eq !== -1) {
         const parsed = parseStrictBooleanFlag(flag.slice(2), arg.slice(eq + 1));
         if (!parsed.ok || parsed.value) return arg;
@@ -180,7 +182,7 @@ const CONFIG_NAMES = ["ts", "js", "mts", "mjs", "cts", "cjs"].map((ext) => `play
  * The project's own settings with recording switched on. It lies next to them, in the throwaway checkout, because Playwright
  * reads every path in them from the folder of the file.
  */
-function writeRecordingConfig(cwd: string, asked: string | undefined, outputDir: string, seenAs?: string): string {
+function writeRecordingConfig(cwd: string, asked: string | undefined, outputDir: string, hasPassed: boolean, seenAs?: string): string {
   const at = inside(cwd, asked ?? ".", "playwright --config");
   const isFolder = fs.statSync(at).isDirectory();
   const folder = isFolder ? at : path.dirname(at);
@@ -194,7 +196,7 @@ function writeRecordingConfig(cwd: string, asked: string | undefined, outputDir:
     "const first = loaded.default ?? loaded;",
     "const own = first.default ?? first;",
     // Without a trace: it has the headers of every request in it
-    'const recorded = (part) => ({ ...part, retries: 0, use: { ...part.use, video: "retain-on-failure", trace: "off" } });',
+    `const recorded = (part) => ({ ...part, retries: 0, use: { ...part.use, video: "${hasPassed ? "on" : "retain-on-failure"}", trace: "off" } });`,
     `const settings = { ...recorded(own), outputDir: ${JSON.stringify(seenAs ?? outputDir)} };`,
     "if (own.projects) settings.projects = own.projects.map(({ outputDir, ...project }) => recorded(project));",
     isCommonJs ? "module.exports = settings;" : "export default settings;",
@@ -208,11 +210,12 @@ function recordingRun(
   { runner, command, args }: RecordableCheck,
   cwd: string,
   pendingDir: string,
+  hasPassed: boolean,
   recordingsSeenAs?: string,
 ): { argv: string[]; outputDir: string; confineBase: string; confineRel: string } {
   if (runner === "playwright") {
     const outputDir = path.join(pendingDir, "out"); // Playwright empties it first
-    const config = writeRecordingConfig(cwd, flagValue(args, "--config", "-c"), outputDir, recordingsSeenAs && path.posix.join(recordingsSeenAs, "out"));
+    const config = writeRecordingConfig(cwd, flagValue(args, "--config", "-c"), outputDir, hasPassed, recordingsSeenAs && path.posix.join(recordingsSeenAs, "out"));
     return {
       argv: [...command, `--config=${config}`, `--output=${outputDir}`, "--retries=0", ...withoutFlags(args, "--config", "-c", "--output", "--retries", "--trace")],
       outputDir,
@@ -228,9 +231,9 @@ function recordingRun(
   // It writes only inside of the project that it checks, which is in the throwaway checkout
   const root = inside(cwd, flagValue(args, "--root") ?? ".", "qa --root");
   const out = `.sdd-evidence-${crypto.randomBytes(4).toString("hex")}`;
-  const own = withoutFlags(args, "--out").filter((arg) => !/^--record-(?:video|trace)(?:=|$)/.test(arg));
+  const own = withoutFlags(args, "--out").filter((arg) => !/^--(?:record-(?:video|trace)|retain-on-pass)(?:=|$)/.test(arg));
   return {
-    argv: [...command, ...own, "--record-video=true", `--out=${out}`],
+    argv: [...command, ...own, "--record-video=true", ...(hasPassed ? ["--retain-on-pass=true"] : []), `--out=${out}`],
     outputDir: path.join(root, out, "evidence"),
     confineBase: root,
     confineRel: path.join(out, "evidence"),
@@ -276,9 +279,14 @@ function findRecording(confineBase: string, confineRel: string, runner: Evidence
 
 // --- One recording ----------------------------------------------------------------------------------------------------
 
+/** Said only when the recorded run ended in another way than the first one, whose verdict stands. */
+interface Disagreement {
+  pass2Disagreed?: true;
+  recordedRunStatus?: "failed_on_replay" | "passed_on_replay";
+}
 /** For the `details` of the proof. It never changes the verdict. */
 export type CapturedEvidence =
-  | {
+  | ({
       captured: true;
       recordingId: string;
       clusterFingerprint: string;
@@ -290,8 +298,8 @@ export type CapturedEvidence =
       /** Whether the check failed again while it was recorded. */
       failedAgain: boolean;
       disclaimer: string;
-    }
-  | { captured: false; clusterFingerprint: string; reason: string };
+    } & Disagreement)
+  | ({ captured: false; clusterFingerprint: string; reason: string } & Disagreement);
 
 export interface CaptureOptions {
   store: GoalStore;
@@ -300,15 +308,18 @@ export interface CaptureOptions {
   groupId: string | null;
   mode: Exclude<RecordEvidenceMode, "off">;
   binding: VerificationBinding;
+  /** Of the failure, or `passCaptureId`. */
   clusterFingerprint: string;
-  /** The checkout where the check has failed. It is thrown away afterwards. */
+  /** What the first run said. `FAIL` when left out. */
+  verdict?: "PASS" | "FAIL";
+  /** The checkout where the check has run. It is thrown away afterwards. */
   cwd: string;
   /** Runs a command as the check itself was run, with its service and its environment. It may write to `pendingDir`. */
   run: (argv: string[], timeoutMs: number, pendingDir: string) => Promise<AllowlistedArgvRunResult>;
   /** What `pendingDir` is called where the command runs, when that is a container. */
   recordingsSeenAs?: string;
   timeoutMs?: number;
-  limits?: { maxVideosPerRun?: number; maxTotalBytes?: number; maxVideoBytes?: number };
+  limits?: { maxVideosPerRun?: number; maxTotalBytes?: number; maxVideoBytes?: number; maxPassVideosPerRun?: number; maxPassBytes?: number };
   isProcessAlive?: (pid: number, processStartTime: string | null) => boolean;
 }
 
@@ -316,10 +327,12 @@ export interface CaptureOptions {
 const CAPTURE_TIMEOUT_MS = 120_000;
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
-/** Runs the check once more and keeps what it records. Whatever goes wrong is a reason and no error: the verdict is there already. */
+/** Runs the check once more and keeps what it records, also of a check that passed when `verdict` says so. Whatever goes wrong is a reason and no error: the verdict is there already. */
 export async function captureFailureEvidence(opts: CaptureOptions): Promise<CapturedEvidence> {
   const { store, runId, clusterFingerprint, binding } = opts;
-  const refused = (reason: string): CapturedEvidence => ({ captured: false, clusterFingerprint, reason });
+  const hasPassed = opts.verdict === "PASS";
+  let disagreement: Disagreement = {};
+  const refused = (reason: string): CapturedEvidence => ({ captured: false, clusterFingerprint, reason, ...disagreement });
   const check = recordableCheck(binding.argv ?? []);
   if (!check) return refused("unsupported_runner");
   if (!isDisposableTarget(binding)) return refused("target_not_local");
@@ -332,6 +345,12 @@ export async function captureFailureEvidence(opts: CaptureOptions): Promise<Capt
     const evidenceRoot = ensureSelfGitignoredEvidenceDir(reportRoot);
     reconcileStaleRecordings({ store, evidenceRootAbs: evidenceRoot, isProcessAlive: opts.isProcessAlive });
     const maxBytes = opts.limits?.maxVideoBytes ?? MAX_VIDEO_BYTES;
+    if (hasPassed) {
+      // Somebody deleted or changed the file, so there is no recording any more
+      for (const row of store.listEvidenceRecordings({ runId, status: "promoted" })) {
+        if (row.clusterFingerprint === clusterFingerprint && !finishedArtifact(evidenceRoot, row)) store.giveUpLostRecording(row.recordingId);
+      }
+    }
     // Reservation-specific staging scope so concurrent reconcilers / retries can NEVER collide on a shared pending directory!
     const plannedId = crypto.randomUUID();
     const scopeId = `${clusterFingerprint}-${plannedId.slice(0, 8)}`;
@@ -340,15 +359,17 @@ export async function captureFailureEvidence(opts: CaptureOptions): Promise<Capt
       recordingId: plannedId,
       runId, goalId: opts.goalId, groupId: opts.groupId, clusterFingerprint, mode: opts.mode, pendingDir: planned, reserveBytes: maxBytes,
       maxVideosPerRun: opts.limits?.maxVideosPerRun ?? MAX_VIDEOS_PER_RUN, maxTotalBytes: opts.limits?.maxTotalBytes ?? MAX_RUN_EVIDENCE_BYTES,
+      ...(hasPassed ? { passLimits: { maxVideos: opts.limits?.maxPassVideosPerRun ?? MAX_PASS_VIDEOS_PER_RUN, maxBytes: opts.limits?.maxPassBytes ?? MAX_PASS_EVIDENCE_BYTES } } : {}),
     });
     if (!reserved.allowed) return refused(reserved.reason);
     recordingId = reserved.recordingId;
     pendingDir = createScopedPendingDir(reportRoot, runId, scopeId);
 
-    const { argv, confineBase, confineRel } = recordingRun(check, opts.cwd, pendingDir, opts.recordingsSeenAs);
+    const { argv, confineBase, confineRel } = recordingRun(check, opts.cwd, pendingDir, hasPassed, opts.recordingsSeenAs);
     const result = await opts.run(argv, Math.min(opts.timeoutMs ?? CAPTURE_TIMEOUT_MS, CAPTURE_TIMEOUT_MS), pendingDir);
+    if (result.ok !== hasPassed) disagreement = { pass2Disagreed: true, recordedRunStatus: result.ok ? "passed_on_replay" : "failed_on_replay" };
     const found = findRecording(confineBase, confineRel, check.runner, maxBytes);
-    if (!found) return refused(result.ok ? "passed_when_recorded" : "nothing_recorded");
+    if (!found) return refused(result.ok && !hasPassed ? "passed_when_recorded" : "nothing_recorded");
 
     const bytes = readRegularFileBounded(found.file, maxBytes);
     const sha256 = sha256Of(bytes);
@@ -363,7 +384,7 @@ export async function captureFailureEvidence(opts: CaptureOptions): Promise<Capt
     const privacyTmp = path.join(pendingDir, "PRIVACY.txt");
     fs.writeFileSync(privacyTmp, `${EVIDENCE_PRIVACY_DISCLAIMER}\n`, { flag: "wx", mode: 0o600 });
     fs.renameSync(privacyTmp, privacyPath);
-    const name = `${clusterFingerprint}-${recordingId.slice(0, 8)}${found.kind === "video" ? ".webm" : ".html"}`;
+    const name = `${clusterFingerprint.replace(/[^\w.-]/g, "-")}-${recordingId.slice(0, 8)}${found.kind === "video" ? ".webm" : ".html"}`;
     const artifactPath = inside(evidenceRoot, path.join(path.basename(folder), name), "evidence file");
     const artifact = { recordingId, artifactPath, artifactBytes: bytes.length, sha256 };
     store.noteEvidenceArtifact(artifact);
@@ -371,7 +392,7 @@ export async function captureFailureEvidence(opts: CaptureOptions): Promise<Capt
     movedTo = artifactPath;
     store.promoteEvidenceRecording(artifact);
     return {
-      captured: true, recordingId, clusterFingerprint, runner: check.runner, kind: found.kind, artifactPath, bytes: bytes.length, sha256, failedAgain: !result.ok, disclaimer: EVIDENCE_PRIVACY_DISCLAIMER,
+      captured: true, recordingId, clusterFingerprint, runner: check.runner, kind: found.kind, artifactPath, bytes: bytes.length, sha256, failedAgain: !result.ok, disclaimer: EVIDENCE_PRIVACY_DISCLAIMER, ...disagreement,
     };
   } catch (err) {
     if (movedTo) fs.rmSync(movedTo, { force: true }); // Nothing in the database would say what it is

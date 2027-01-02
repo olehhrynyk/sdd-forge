@@ -14,6 +14,7 @@ import {
   listChangedFilesAgainstBase,
   type UndoCostTier,
 } from "./reliability.ts";
+import { collectSourceFiles } from "./source-files.ts";
 import { DEFAULT_MAX_FIX_CYCLES, planNextFactoryAction } from "./state-machine.ts";
 import { evaluateTrustCalibration, type TrustCalibrationReport } from "./trust-ledger.ts";
 
@@ -290,72 +291,6 @@ export interface DataProductFuzzReport {
   backlogPath?: string;
 }
 
-const IGNORED_WALK_DIRS = new Set([".venv", "venv", "__pycache__", "node_modules", ".pytest_cache", ".git", ".mypy_cache"]);
-
-function collectSourceFiles(
-  rootDir: string,
-  relDirs: string[],
-  extensions = [".ts", ".js", ".py", ".sql", ".go", ".rs"],
-): Array<{ rel: string; content: string }> {
-  const out: Array<{ rel: string; content: string }> = [];
-  for (const relDir of relDirs) {
-    const fullDir = path.join(rootDir, relDir);
-    if (!fs.existsSync(fullDir)) continue;
-    const walk = (dir: string) => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          if (!IGNORED_WALK_DIRS.has(entry.name)) walk(full);
-        } else if (entry.isFile() && extensions.some((ext) => entry.name.endsWith(ext))) {
-          const rel = path.relative(rootDir, full).replaceAll("\\", "/");
-          out.push({ rel, content: fs.readFileSync(full, "utf8") });
-        }
-      }
-    };
-    walk(fullDir);
-  }
-  return out;
-}
-
-const SEAM_STOPWORDS = new Set(["pure", "cli", "test", "tests", "run", "twice", "with", "and", "from", "plus", "script", "scripts", "comparison", "schema", "harness", "fixtures"]);
-
-function hasSeamTestReference(
-  seam: string,
-  allTestsText: string,
-  testFiles: Array<{ rel: string; content: string }>,
-  outputPaths: string[] = [],
-): boolean {
-  const seamBase = seam.split("(")[0].trim();
-  if (!seamBase) return true;
-  if (allTestsText.includes(seamBase)) return true;
-
-  // Match dotted / multi-symbol seams (e.g. "ingest.fetch_daily + ingest.write_raw", "scripts/reconcile.py")
-  const tokens = seamBase
-    .split(/[\s+,/]+/)
-    .map((tok) => tok.trim().replace(/^`|`$/g, ""))
-    .filter((tok) => tok.length >= 3 && !SEAM_STOPWORDS.has(tok.toLowerCase()));
-
-  const symbolCandidates: string[] = [];
-  for (const tok of tokens) {
-    symbolCandidates.push(tok);
-    if (tok.includes(".")) {
-      const parts = tok.split(".").filter((p) => p.length >= 3 && !["py", "ts", "js", "sql"].includes(p));
-      symbolCandidates.push(...parts);
-    }
-  }
-  if (symbolCandidates.some((sym) => allTestsText.includes(sym))) return true;
-
-  // Also accept an explicit declared test file in output_paths that contains at least one real test case
-  const declaredTestFiles = outputPaths.filter((p) => p.startsWith("tests/"));
-  for (const rel of declaredTestFiles) {
-    const match = testFiles.find((f) => f.rel === rel);
-    if (match && /\b(?:def\s+test_|test\s*\(|it\s*\()/.test(match.content)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 const RAW_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 const RAW_PHONE_RE = /(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\b\d{3})[\s.-]\d{3}[\s.-]\d{4}\b/;
 
@@ -382,8 +317,10 @@ export function runDataProductFuzz(
     }
   }
 
-  const codeFiles = collectSourceFiles(rootDir, ["src", "scripts"]);
-  const testFiles = collectSourceFiles(rootDir, ["tests"]);
+  const unread: string[] = [];
+  const onSkip = (rel: string) => unread.push(rel);
+  const codeFiles = collectSourceFiles(rootDir, ["src", "scripts"], undefined, { onSkip });
+  const testFiles = collectSourceFiles(rootDir, ["tests"], undefined, { onSkip });
   const allCodeText = codeFiles.map((f) => f.content).join("\n");
   const allTestText = testFiles.map((f) => f.content).join("\n");
   const combined = `${allCodeText}\n${allTestText}`;
@@ -471,7 +408,7 @@ export function runDataProductFuzz(
     evidence: piiViolations.slice(0, 4).join("; ") || "src/, scripts/, tests/",
     detail:
       piiViolations.length === 0
-        ? "Zero raw email/phone literals or hardcoded secrets found across code and test fixtures."
+        ? `Zero raw email/phone literals or hardcoded secrets found across code and test fixtures.${unread.length > 0 ? ` Not read, because of a symlink or their size: ${unread.slice(0, 4).join(", ")}${unread.length > 4 ? ` and ${unread.length - 4} more` : ""}.` : ""}`
         : `Detected ${piiViolations.length} potential PII/secret leak(s): ${piiViolations.slice(0, 4).join("; ")}`,
   });
 
@@ -665,219 +602,4 @@ export function formatFuzzReport(report: DataProductFuzzReport): string {
 // 3. AUTOMATED "CODE GARDENING" MAINTENANCE SWEEP (`bun run factory garden`)
 // ============================================================================
 
-export interface GardenFinding {
-  id: string;
-  category: "unmapped_req" | "missing_seam_test" | "dead_or_missing_file" | "hygiene_slop" | "contract_drift" | "docs_drift";
-  severity: "high" | "medium" | "low";
-  undoTier: UndoCostTier;
-  target: string;
-  description: string;
-  suggestedTaskTitle: string;
-}
-
-export interface CodeGardenReport {
-  projectId: string;
-  scannedAt: string;
-  healthScore: number;
-  findings: GardenFinding[];
-  emittedPlanPath?: string;
-}
-
-/**
- * Runs a fast $0.00 structural tech-debt & hygiene sweep ("code gardening") over a Data Product
- * so future feature agents inherit clean patterns instead of copying legacy debt.
- * With `emitPlan: true`, writes reviewable micro-tasks to `.sdd/audit/garden-tasks.yaml`
- * ready for isolated `--rung draft` cleanup PRs (never auto-mutates source files).
- */
-export function runCodeGardenSweep(
-  rootDir: string,
-  project: LoadedProject,
-  options?: { emitPlan?: boolean },
-): CodeGardenReport {
-  const findings: GardenFinding[] = [];
-  let seq = 1;
-  const nextId = () => `GARDEN-${seq++}`;
-
-  // 1. Unmapped REQ-* IDs in spec.md
-  const specReqs = [...new Set([...project.specMd.matchAll(/\b(REQ-\d+)\b/g)].map((m) => m[1]))];
-  const mappedReqs = new Set((project.context.tasks ?? []).flatMap((t) => t.spec_refs ?? []));
-  for (const req of specReqs) {
-    if (!mappedReqs.has(req)) {
-      findings.push({
-        id: nextId(),
-        category: "unmapped_req",
-        severity: "medium",
-        undoTier: "CLEANUP_UNDO",
-        target: project.context.artifacts?.tasks_path ?? ".sdd/context.yaml",
-        description: `Requirement ${req} in spec.md is not mapped to any task spec_refs.`,
-        suggestedTaskTitle: `Map ${req} to a vertical-slice task & seam test`,
-      });
-    }
-  }
-
-  // 2. Missing seam tests for completed tasks (polyglot: TS/JS/Python/Go/Rust)
-  const testFiles = collectSourceFiles(rootDir, ["tests"]);
-  const allTestsText = testFiles.map((f) => f.content).join("\n");
-  for (const t of project.context.tasks ?? []) {
-    if (t.status !== "done" || !t.seam) continue;
-    const seamToken = t.seam.split("(")[0].trim();
-    if (seamToken && !hasSeamTestReference(t.seam, allTestsText, testFiles, t.output_paths)) {
-      findings.push({
-        id: nextId(),
-        category: "missing_seam_test",
-        severity: "medium",
-        undoTier: "ONE_CLICK_UNDO",
-        target: "tests/",
-        description: `Completed task ${t.id} declares public seam '${seamToken}' with no matching test reference in tests/.`,
-        suggestedTaskTitle: `Add focused seam test covering ${seamToken}`,
-      });
-    }
-    // Check declared output_paths actually exist on disk
-    for (const outRel of t.output_paths ?? []) {
-      if (!fs.existsSync(path.join(rootDir, outRel))) {
-        findings.push({
-          id: nextId(),
-          category: "dead_or_missing_file",
-          severity: "high",
-          undoTier: "CLEANUP_UNDO",
-          target: outRel,
-          description: `Task ${t.id} is marked done, but declared output_path '${outRel}' does not exist on disk.`,
-          suggestedTaskTitle: `Reconcile missing output artifact ${outRel}`,
-        });
-      }
-    }
-  }
-
-  // 3. Hygiene / anti-slop scan across src/, scripts/, tests/
-  const codeAndTests = collectSourceFiles(rootDir, ["src", "scripts", "tests"]);
-  const slopChecks: Array<{ label: string; regex: RegExp; severity: "high" | "medium" | "low" }> = [
-    { label: "TODO/FIXME marker", regex: /(?:^|\n)[ \t]*(?:\/\/|#|--|\/\*)\s*(?:TODO|FIXME|XXX)\b/, severity: "low" },
-    { label: "unchecked `any` cast/annotation", regex: /(?::\s*any\b|\bas\s+any\b)/, severity: "medium" },
-    { label: "type/lint suppression (@ts-ignore / eslint-disable)", regex: /@ts-ignore|@ts-nocheck|eslint-disable/, severity: "medium" },
-  ];
-  for (const f of codeAndTests) {
-    for (const chk of slopChecks) {
-      if (chk.regex.test(f.content)) {
-        findings.push({
-          id: nextId(),
-          category: "hygiene_slop",
-          severity: chk.severity,
-          undoTier: f.rel.startsWith("tests/") ? "ONE_CLICK_UNDO" : "CLEANUP_UNDO",
-          target: f.rel,
-          description: `Found ${chk.label} in ${f.rel}.`,
-          suggestedTaskTitle: `Remove ${chk.label} in ${f.rel}`,
-        });
-      }
-    }
-    for (const sec of scanContentForSecrets(f.rel, f.content)) {
-      findings.push({
-        id: nextId(),
-        category: "hygiene_slop",
-        severity: "high",
-        undoTier: "NO_UNDO",
-        target: f.rel,
-        description: `Potential secret [${sec.rule}] in ${f.rel}: ${sec.message}`,
-        suggestedTaskTitle: `Remove hardcoded secret from ${f.rel}`,
-      });
-    }
-  }
-
-  // 4. ODPS / ODCS contract check
-  const odpsPath = path.join(rootDir, "odps.yaml");
-  if (fs.existsSync(odpsPath)) {
-    const check = validateOdpsFile(odpsPath);
-    if (!check.ok) {
-      findings.push({
-        id: nextId(),
-        category: "contract_drift",
-        severity: "high",
-        undoTier: "NO_UNDO",
-        target: "odps.yaml",
-        description: `ODPS/ODCS validation error(s): ${check.errors.join("; ")}`,
-        suggestedTaskTitle: `Repair ODPS / ODCS contract validation errors`,
-      });
-    }
-  }
-
-  // 5. Architecture docs & ADR freshness check
-  const confirmedDecisions = (project.context.decisions ?? []).filter((d) => d.status === "confirmed");
-  const missingAdrs = confirmedDecisions.filter((d) => !d.adr_ref || !fs.existsSync(path.join(rootDir, d.adr_ref)));
-  if (missingAdrs.length > 0) {
-    findings.push({
-      id: nextId(),
-      category: "docs_drift",
-      severity: "low",
-      undoTier: "ONE_CLICK_UNDO",
-      target: ".sdd/adr/",
-      description: `${missingAdrs.length} confirmed decision(s) lack a persisted ADR file (${missingAdrs.map((d) => d.id).join(", ")}).`,
-      suggestedTaskTitle: commandHint(`Sync missing ADR files via \`bun run docs\``),
-    });
-  }
-  if (!fs.existsSync(path.join(rootDir, "docs/SOLUTION-ARCHITECTURE.md"))) {
-    findings.push({
-      id: nextId(),
-      category: "docs_drift",
-      severity: "low",
-      undoTier: "ONE_CLICK_UNDO",
-      target: "docs/SOLUTION-ARCHITECTURE.md",
-      description: "Solution Architecture Document (docs/SOLUTION-ARCHITECTURE.md) has not been generated yet.",
-      suggestedTaskTitle: commandHint(`Generate docs/SOLUTION-ARCHITECTURE.md via \`bun run docs\``),
-    });
-  }
-
-  // Compute 0-100 health score
-  const penalty = findings.reduce(
-    (sum, f) => sum + (f.severity === "high" ? 20 : f.severity === "medium" ? 8 : 3),
-    0,
-  );
-  const healthScore = Math.max(0, 100 - penalty);
-
-  let emittedPlanPath: string | undefined;
-  if (options?.emitPlan) {
-    emittedPlanPath = ".sdd/audit/garden-tasks.yaml";
-    const planDoc = {
-      generated_at: new Date().toISOString(),
-      project_id: project.config.project.id,
-      health_score: healthScore,
-      note: commandHint("Isolated code-gardening micro-tasks generated by `bun run factory garden -- --emit-plan`. Run safely under `--rung draft`."),
-      tasks: findings.map((f) => ({
-        id: f.id,
-        title: f.suggestedTaskTitle,
-        category: f.category,
-        severity: f.severity,
-        undo_tier: f.undoTier,
-        target: f.target,
-        description: f.description,
-      })),
-    };
-    const full = path.join(rootDir, emittedPlanPath);
-    fs.mkdirSync(path.dirname(full), { recursive: true });
-    fs.writeFileSync(full, Bun.YAML.stringify(planDoc, null, 2), "utf8");
-  }
-
-  return {
-    projectId: project.config.project.id,
-    scannedAt: new Date().toISOString(),
-    healthScore,
-    findings,
-    emittedPlanPath,
-  };
-}
-
-export function formatGardenReport(report: CodeGardenReport): string {
-  const lines: string[] = [
-    `=== SDD Code Gardening Sweep (${report.projectId}) ===`,
-    `Health Score : ${report.healthScore}/100 | Findings: ${report.findings.length}`,
-  ];
-  if (report.findings.length === 0) {
-    lines.push("  Clean! Zero tech-debt, contract drift, or hygiene findings detected.");
-  } else {
-    for (const f of report.findings) {
-      lines.push(`  - [${f.severity.toUpperCase()} | ${f.undoTier}] ${f.id} (${f.category}): ${f.description}`);
-    }
-  }
-  if (report.emittedPlanPath) {
-    lines.push(`\nEmitted reviewable cleanup plan -> ${report.emittedPlanPath}`);
-  }
-  return lines.join("\n");
-}
+export { type CodeGardenReport, formatGardenReport, type GardenFinding, runCodeGardenSweep } from "./garden.ts";

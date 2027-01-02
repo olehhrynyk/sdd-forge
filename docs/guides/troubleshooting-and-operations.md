@@ -101,11 +101,39 @@ Run these commands regularly (locally or in CI — all execute at **`$0.00`** LL
 |---|---|---|
 | **`bun run ui`** *(or `bun run factory ui`)* | During live runs / post-run review | Launches the strictly **read-only loopback (`127.0.0.1`)** Live Factory Dashboard & Deterministic Run Replay (one-time bootstrap token -> `HttpOnly; SameSite=Strict` cookie, SSE live updates, interactive step scrubber + cumulative token/cost sparkline, active in-flight workers, gates, spend, and [what went wrong](#passing-on-what-went-wrong)). The Overview searches (`/`), filters, and sorts all data products; click one to open its summary and scope every tab to it (shareable `#product=<id>/<initiative>` link, browser Back or `Esc` returns to all products). Pass `-- --export <file.html>` for a self-contained offline HTML replay snapshot (zero external CDNs, SHA-256 CSP, secrets/emails redacted). |
 | **`bun run factory doctor`** | Before live runs / after CLI upgrades | Probes configured CLI driver binaries, required capability flags (fingerprint-cached), and `.mcp.json` stdio MCP handshakes (`--strict`, `--json`). |
-| **`bun run factory board`** | During/after multi-wave runs | Inspects the opt-in file-backed DeLM Shared Context Board (`list [--all]`, `grep <q>`, `clear`). |
+| **`bun run factory board`** | During/after multi-wave runs | Inspects the opt-in file-backed DeLM Shared Context Board (`list [--all]`, `grep <q>`, `clear`). Agents write it for each other. What waits for *you* is on another one, `sdd goal board`. |
+| **`sdd goal board`** | Before you start, and when somebody asks how far it is | Shows what waits for a person in all goals, with the question, what is proven and the command for a yes. See [Goals: What Waits for You](goal-driven-development.md). |
 | **`bun run factory fuzz`** | Every PR / nightly CI | Runs the 8-probe adversarial fuzz suite + live read-only SQLite mart invariants (duplicate keys, NULL/negative amounts, orphan customers, PII leaks, idempotent double-runs). Triages failures into **`REGRESSION`** (blocks CI) vs **`PRE_EXISTING`** against `.sdd/audit/fuzz-baseline.json`. |
-| **`bun run factory garden`** | Weekly / before release | Audits structural repo health (`0–100` score): oversized files, leftover `TODO`/`FIXME`, `: any` casts, missing `adr_ref` links, and stale compiled artifacts. Pass `-- --emit-plan` to turn findings into reviewable draft cleanup tasks. |
+| **`bun run factory garden`** | Weekly / before release | Audits structural repo health (`0–100` score): leftover `TODO`/`FIXME`, `: any` casts, missing seam tests and `adr_ref` links. Also names exports that nothing uses, and checks [rules of your own](#rules-of-your-own-for-the-garden). Pass `-- --emit-plan` to turn findings into reviewable draft cleanup tasks. |
 | **`bun run factory problems`** | When something goes wrong often, or before you ask for help | Shows what went wrong in the last 30 days (`-- --days 90` for another time): codes, in how many runs and in which stage, merges that were undone, the version, and the tools, models and settings in use. Made to be passed on although your project is private, see [below](#passing-on-what-went-wrong). |
 | **`bun run factory retro`** | After live Factory runs / sprint retro | Analyzes `.sdd/audit/factory-runs.tsv` and timelines: attributes failures to **Harness vs. Loop vs. Graph**, separates `[silence_timeout]` vs `[wall_timeout]`, flags re-read/cache token waste, audits schedule no-op efficiency, and computes cost per accepted artifact. Pass `-- --emit-constraints` (Stage 7) to emit reviewable YAML constraint proposals. |
+
+### Rules of your own for the garden
+
+`bun run factory garden` reads one rule from each file `.sdd/garden-rules/<id>.yaml`. A rule is data, never a program:
+
+```yaml
+version: 1
+id: no-console                 # the name of the file
+status: active
+severity: medium               # high | medium | low
+message: Console output in the service
+fix: Use the logger.
+paths: ["src/**/*.ts"]
+exclude: ["src/cli/**"]        # may be left out
+match: { regex: 'console\.log\(', in: code }   # code: without comments and texts | comments | raw
+```
+
+- A regular expression sees one line at a time. One that could take for ever, such as `(a+)+`, is refused.
+- A rule with the id of a built-in one replaces it: `todo-marker`, `unchecked-any`, `type-or-lint-suppression`, `no-empty-catch`, `no-debugger`, `no-bare-except`.
+- A wrong rule or a draft stops the command. A rule that was skipped is named in the report: that is not the same as clean.
+- Unused exports, the last three built-in rules and your own ones are advice. The score counts what it always did.
+
+**Patterns of code.** With `match: { ast_grep: { language: typescript, pattern: 'console.log($A)' } }` a rule needs [ast-grep](https://ast-grep.github.io) on your computer, and runs only with `-- --ast-grep`. The program of that name in `node_modules` is never started, and none at all where the project has to run in containers.
+
+**Rules that reviews suggest.** `-- --propose-rules` looks for kinds of findings that came back in another goal, and puts drafts into `.sdd/audit/garden-rule-proposals/`. They have no text of the findings and do nothing. Fill in `match`, set `status: active`, and move the file to `.sdd/garden-rules/`.
+
+**Unused exports.** An export counts as used when its name is anywhere else in the repository, also in a text, JSON or HTML. So it misses some, but rarely calls a living one dead. Exports of types alone and Python are not looked at. For a second opinion run [knip](https://knip.dev) yourself. SDD Forge never starts it, because it runs the settings of the project.
 
 ### Passing on what went wrong
 
@@ -121,7 +149,7 @@ SDD Forge never sends anything. When you want to tell somebody how it works for 
 
 The **Goals tab** of `sdd factory ui` shows where every goal is and, when one has stopped, why and what to do next. Below are the latest runs of tests and tools, also those that were killed or ran out of time, with the path of the log. The logs are in `<git dir>/sdd-state/tool-logs/`.
 
-For all goals together: `sdd goal digest` says what waits for you, `sdd goal scorecard` what a delivered outcome costs and which checks and skills do not earn their keep, and `sdd goal mine` what people had to correct more than once. They only read and ask no agent.
+For all goals together: `sdd goal board` shows what waits for you and how to say yes, `sdd goal digest` says what happened while you were away, `sdd goal scorecard` what a delivered outcome costs and which checks and skills do not earn their keep, and `sdd goal mine` what people had to correct more than once. They only read and ask no agent.
 
 The **Problems tab** of `sdd factory ui` shows the same for the last 30 days, with a button to copy the summary. It also has what is only for you: "Show records" opens the short text of each problem and the run it belongs to.
 
@@ -163,6 +191,7 @@ data-products/<domain>/<product>/
 │       ├── fuzz-baseline.json                  # Baseline of known fuzz probes for REGRESSION vs PRE_EXISTING triage
 │       ├── fuzz-backlog.md                     # Pre-existing fuzz findings tracked separately from release-blocking regressions
 │       ├── garden-tasks.yaml                   # Reviewable tech-debt micro-tasks emitted by `factory garden --emit-plan`
+│       ├── garden-rule-proposals/              # Drafts of rules by `factory garden --propose-rules`, for a person to complete [gitignored]
 │       ├── postmortem-constraints.yaml         # Stage 7 guardrail proposals emitted by `factory retro --emit-constraints`
 │       └── last-run-fingerprint.txt            # Workspace hash powering `$0.00` `--if-changed` no-op detection
 ├── odps.yaml                                   # Open Data Product Standard (ODPS)

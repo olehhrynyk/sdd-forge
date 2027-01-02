@@ -14,9 +14,13 @@ import {
   invalidateChangedTaskDependencies,
   makeActionId,
 } from "../src/factory/reliability.ts";
+import { runCodeGardenSweep } from "../src/factory/garden.ts";
 import { persistContext } from "../src/factory/state-machine.ts";
 import type { WorkerDriver, WorkerResult } from "../src/factory/types.ts";
 import { LocalGitVcsAdapter } from "../src/factory/vcs/index.ts";
+import { buildGoalBoard, renderGoalBoard } from "../src/goal/board.ts";
+import { initGoalScaffold } from "../src/goal/spec.ts";
+import { GoalStore } from "../src/goal/store.ts";
 import { loadProject, parseSkillFile, readYamlFile, resolveEffectiveGates } from "../src/loader.ts";
 import { scanContentForSecrets } from "../src/secret-scanner.ts";
 import { checkSqlAndDataModel } from "../src/sql-check.ts";
@@ -601,6 +605,59 @@ assertEval(
       portable = false;
     }
     assertEval("Tier5/agent-observe-portable-evals-json", portable, "skills/standalone/agent-observe/evals/evals.json is missing or malformed");
+  }
+
+  // 5.6e The garden finds what nothing uses and what a rule of the project forbids, takes no word in a comment for code, and says which rule it skipped
+  {
+    const dir = createTempStarterRepo("sdd-eval-garden-");
+    try {
+      const write = (rel: string, text: string) => {
+        fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+        fs.writeFileSync(path.join(dir, rel), text);
+      };
+      write("src/used.ts", "// Left out: any\nexport const used = 1;\nexport const byName = 2;\nexport const nobodyUsesThis = 3;\nconsole.log(used);\n");
+      write("src/main.ts", 'import { used } from "./used.ts";\nconst load = { name: "byName" };\n');
+      const rule = (id: string, match: string) => write(`.sdd/garden-rules/${id}.yaml`, `version: 1\nid: ${id}\nstatus: active\nseverity: low\nmessage: m\nfix: f\npaths: ["src/**"]\nmatch: ${match}\n`);
+      rule("no-console", "{ regex: 'console\\.log\\(', in: code }");
+      rule("with-ast", "{ ast_grep: { language: typescript, pattern: 'console.log($A)' } }");
+      const { findings, skippedRules } = runCodeGardenSweep(dir, loadProject(dir));
+      const found = findings.filter((f) => f.target.startsWith("src/")).map((f) => `${f.ruleId}:${f.target}:${f.symbols?.join("+") ?? f.line}`).sort();
+      assertEval("Tier5/garden-dead-exports-and-rules", JSON.stringify(found) === JSON.stringify(["dead-export:src/used.ts:nobodyUsesThis", "no-console:src/used.ts:5"]) && skippedRules.map((s) => s.ruleId).join() === "with-ast", `found=${JSON.stringify(found)}, skipped=${JSON.stringify(skippedRules)}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 5.6f The goal board: what is handed over is not merged, a missing recording is a risk, and no text of a project gets on it
+  {
+    const dir = createTempStarterRepo("sdd-eval-board-");
+    const stateBefore = process.env.SDD_STATE_DIR;
+    process.env.SDD_STATE_DIR = path.join(dir, "state");
+    try {
+      const secret = "text-of-an-agent";
+      const projectId = loadProject(dir).config.project.id;
+      const at = new Date().toISOString();
+      const sha = "a".repeat(40);
+      initGoalScaffold(dir, { id: "g", title: secret, goal: secret, outcomes: [{ id: "OUT-A", description: "d", verification_kind: "qa_browser" }] });
+      const store = new GoalStore(dir, projectId, "g");
+      store.upsertRun({
+        goalId: "g", runId: "run-1", specSha: "s", verificationPlanSha: "v", planRevision: 1, baseBranch: "main", baseSha: sha, candidateSha: sha, candidateTreeSha: "tree", verifiedBaseSha: sha, initiativeId: "i", worktreeDir: null, branchName: null, status: "HANDED_OFF",
+        repairsUsed: 0, baseRefreshesUsed: 0, spentUsd: 0, limitUsd: null, problemCode: null, problemDetail: secret, createdAt: at, updatedAt: at,
+      });
+      store.recordPlanApproval({ goalId: "g", runId: "run-1", gateId: "gate_plan", planRevision: 1, specSha: "s", verificationPlanSha: "v", executionPlanSha: "p", verificationPlanJson: JSON.stringify({ bindings: [{ outcome_id: "OUT-A", verification_kind: "qa_browser" }] }), actor: "lead" });
+      store.close();
+      const board = buildGoalBoard({ rootDir: dir, projectId });
+      const [card] = board.cards;
+      assertEval(
+        "Tier5/goal-board-needs-you",
+        board.cards.length === 1 && card.column === "needs_you" && card.badge.includes("ready to merge") && card.risks.some((risk) => risk.startsWith("no UI clip for 1 of 1")) && !`${JSON.stringify(board)}${renderGoalBoard(board)}`.includes(secret),
+        JSON.stringify(board),
+      );
+    } finally {
+      if (stateBefore === undefined) delete process.env.SDD_STATE_DIR;
+      else process.env.SDD_STATE_DIR = stateBefore;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 
   // 5.7 Standalone black-box-qa Skill Integrity, Link Validity, Portable Evals & Guardrail Precision/Recall

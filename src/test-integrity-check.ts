@@ -23,13 +23,17 @@ export function isRecognizedTestFile(relPath: string): boolean {
   return TEST_FILE_RE.test(norm);
 }
 
+/** After one of these words a `/` starts a regex and is no division. */
+const REGEX_AFTER_WORD = /(?:^|[^\w$.])(?:return|typeof|case|in|of|do|else|void|delete|throw|new|await|yield|instanceof)\s*$/;
+
 /**
  * Stateful lexer that replaces comments and string/regex literal interiors with spaces
  * while preserving exact newline positions (1-to-1 line numbering).
  * Handles JS/TS single/double/multiline template strings (with ${...} nesting), regex literals,
  * line/block comments, and Python single/double/triple-quoted strings & `#` comments.
+ * `onComment` is told where each comment begins and ends, for a caller that wants to read the comments alone.
  */
-export function stripStringsAndCommentsPreserveLines(content: string, isPython: boolean): string {
+export function stripStringsAndCommentsPreserveLines(content: string, isPython: boolean, onComment?: (start: number, end: number) => void): string {
   const out: string[] = [];
   const n = content.length;
   let i = 0;
@@ -38,10 +42,12 @@ export function stripStringsAndCommentsPreserveLines(content: string, isPython: 
     while (i < n) {
       const ch = content[i];
       if (ch === "#") {
+        const start = i;
         while (i < n && content[i] !== "\n") {
           out.push(" ");
           i++;
         }
+        onComment?.(start, i);
         continue;
       }
       if (ch === '"' || ch === "'") {
@@ -86,7 +92,7 @@ export function stripStringsAndCommentsPreserveLines(content: string, isPython: 
 
   const canStartRegex = (prev: string): boolean => {
     if (!prev) return true;
-    return "([{:;,=!?&|+-*%^~<>".includes(prev);
+    return "([{:;,=!?&|+-*%^~<>".includes(prev) || REGEX_AFTER_WORD.test(content.slice(Math.max(0, i - 16), i));
   };
 
   while (i < n) {
@@ -95,17 +101,20 @@ export function stripStringsAndCommentsPreserveLines(content: string, isPython: 
 
     // Line comment
     if (ch === "/" && next === "/") {
+      const start = i;
       out.push(" ", " ");
       i += 2;
       while (i < n && content[i] !== "\n") {
         out.push(" ");
         i++;
       }
+      onComment?.(start, i);
       continue;
     }
 
     // Block comment
     if (ch === "/" && next === "*") {
+      const start = i;
       out.push(" ", " ");
       i += 2;
       while (i < n) {
@@ -117,6 +126,7 @@ export function stripStringsAndCommentsPreserveLines(content: string, isPython: 
         out.push(content[i] === "\n" ? "\n" : " ");
         i++;
       }
+      onComment?.(start, i);
       continue;
     }
 
@@ -161,6 +171,7 @@ export function stripStringsAndCommentsPreserveLines(content: string, isPython: 
       i++;
       while (i < n) {
         const c = content[i];
+        if (c === "\n") break; // Such a string ends with its line, so an apostrophe in a text takes only that one with it
         if (c === "\\") {
           out.push(" ");
           i++;

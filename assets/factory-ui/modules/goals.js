@@ -129,7 +129,41 @@
       ]);
     }
 
+    /** What waits for a person, and how much goes on by itself. An exported file has less on a card: no command, no address and no file. */
+    function goalBoard(cards) {
+      const inColumn = (column) => cards.filter((c) => c.column === column);
+      const waiting = inColumn("needs_you");
+      const passed = (c) => (c.proof ? [c.proof.passed, c.proof.total, c.proof.clipsVerified, c.proof.browserTotal] : [c.passedCount, c.totalCount, c.clipsVerified, c.browserTotal]).map((n) => Number(n) || 0);
+      const decision = (c) => {
+        const [proven, total, clips, browser] = passed(c);
+        const risks = c.risks || [];
+        const url = c.prRef ? safeUrl(c.prRef.url) : null;
+        const name = c.prRef ? "PR #" + c.prRef.id : "";
+        return el("div", { className: "board-card" }, [
+          el("div", {}, [el("span", { className: "pill pill-warn", text: c.badge }), " ", el("strong", { className: "mono", text: c.id })]),
+          c.question ? el("div", { className: "board-question", text: c.question }) : null,
+          el("div", { className: "muted" }, [
+            [total > 0 ? "proven: " + proven + " of " + total : "", browser > 0 ? "clip: " + clips + " of " + browser : "", c.proof && c.proof.sha ? "candidate " + String(c.proof.sha).slice(0, 8) : ""].filter(Boolean).join(" · "),
+            name ? " " : null,
+            name ? (url ? el("a", { className: "goal-link", href: url, target: "_blank", rel: "noopener noreferrer", text: name }) : el("span", { text: name })) : null,
+          ].filter((part) => part !== null)),
+          ...risks.map((risk) => el("div", { className: "board-risk", text: "Risk: " + risk })),
+          !c.risks && c.riskCount > 0 ? el("div", { className: "board-risk", text: "Risks: " + c.riskCount }) : null,
+          ...((c.proof && c.proof.clipRefs) || []).map((clip) => el("div", { className: "muted mono goal-path", text: "recording: " + clip })),
+          c.yesCommand ? copyCmdBox(c.yesCommand) : null,
+        ]);
+      };
+      return el("div", { className: "card" }, [
+        el("h2", { text: "Needs you (" + waiting.length + ")" }),
+        el("div", { className: "muted spend-note", text: "What is merged was merged in the last days. In a terminal: sdd goal board" }),
+        el("div", { className: "board-counts" }, [["planned", "Planned"], ["building", "Building"], ["proving", "Proving"], ["merged", "Merged"]].map(([column, title]) =>
+          el("div", { className: "board-count" }, [el("span", { className: "board-number", text: String(inColumn(column).length) }), el("span", { className: "muted", text: title })]))),
+        ...(waiting.length === 0 ? [empty("Nothing waits for you.")] : waiting.map(decision)),
+      ]);
+    }
+
     if (snap.goalScorecard && goals.length > 0) panel.appendChild(scorecardStrip(snap.goalScorecard));
+    if (goals.length > 0) panel.appendChild(goalBoard(goals.flatMap((goal) => goal.board || [])));
     if (goals.length === 0) panel.appendChild(el("div", { className: "card" }, [el("h2", { text: "Goals" }), empty("No goal yet. “sdd goal init” makes one.")]));
     for (const goal of goals) panel.appendChild(goalCard(goal));
 

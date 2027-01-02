@@ -7,10 +7,12 @@ import { RunError } from "../factory/problems.ts";
 import type { ResourceGovernor } from "../factory/resource-governor.ts";
 import { runCommand } from "../run-command.ts";
 import { type ContainedExecutionContext, type ContainedService, type ContainerImage, HOST_IDENTITY, imageForKind, isolationIdentityOf, withContainedServiceHarness } from "../sandbox/contained.ts";
+import { ContainerNotRemovedError } from "../sandbox/runner.ts";
 import { readRegularFileBounded } from "../sandbox/workspace-stage.ts";
 import { type AllowlistedArgvRunResult, buildAllowlistedVerificationEnv, type ContainedTarget, declaredEnv, runArgvAllowlisted } from "../tools-runner.ts";
 import { withStandaloneScratch } from "./engines/code-node.ts";
 import { type CapturedEvidence, captureFailureEvidence, findPlanRecordingFlag } from "./evidence-capture.ts";
+import { haveVerifiedClips, passCaptureId } from "./evidence-quota.ts";
 import { rootCauseOfProof } from "./root-cause.ts";
 import { canonicalJson, normalizeSafeRepoRelPath, resolveConfinedNoSymlink, sha256Text } from "./spec.ts";
 export { resolveConfinedNoSymlink };
@@ -67,7 +69,7 @@ export interface VerifyCandidateOptions {
   /** Refuses a checkout when the disk is too full, and tells the checks how many tests may run at once (`SDD_TEST_CONCURRENCY`). */
   governor?: ResourceGovernor;
   /**
-   * `--record-evidence`: whether a browser check that failed is run once more to record it. Off when left out. Only what the
+   * `--record-evidence`: whether a browser check is run once more to record it. Off when left out. Only what the
    * operator said on the command line may get here, never something of the goal's files.
    */
   recordEvidence?: RecordEvidenceMode;
@@ -210,6 +212,23 @@ export function provenWhereItRunsNow(proofs: OutcomeProofRecord[], plan: Verific
     const own = proofs.filter((p) => p.outcomeId === binding.outcome_id);
     return (own.length === 0 && !contained) || own.some((p) => p.verdict === "PASS" && (p.details.isolationIdentity ?? HOST_IDENTITY) === identity);
   });
+}
+
+const needsClip = (mode: RecordEvidenceMode | undefined, binding: VerificationBinding): boolean => mode === "always" && binding.verification_kind === "qa_browser";
+
+/**
+ * With `--record-evidence always`: whether a browser check of this candidate has no recording that is still what was recorded.
+ * Then the shortcuts that take an earlier proof for good enough do not count, and it is verified again.
+ */
+export function lacksRecording(
+  store: GoalStore,
+  proofs: OutcomeProofRecord[],
+  plan: VerificationPlan,
+  mode: RecordEvidenceMode | undefined,
+  of: { candidateSha: string | null | undefined; groupId: string | null; outcomeIds?: string[] },
+): boolean {
+  const browserOutcomeIds = plan.bindings.filter((b) => needsClip(mode, b) && (!of.outcomeIds || of.outcomeIds.includes(b.outcome_id))).map((b) => b.outcome_id);
+  return browserOutcomeIds.length > 0 && !haveVerifiedClips(store, proofs, { browserOutcomeIds, candidateSha: of.candidateSha ?? "", groupId: of.groupId });
 }
 
 export function computeProofKey(input: {
@@ -606,7 +625,9 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
 
     if (cacheable) {
       const cached = opts.store.getCachedProof(proofKey);
-      if (cached && cached.verdict === "PASS") {
+      // Asked to record always, a proof without its recording is only half of one
+      const hasRecording = () => !needsClip(opts.recordEvidence, binding) || haveVerifiedClips(opts.store, [cached!], { browserOutcomeIds: [binding.outcome_id], candidateSha: opts.candidateSha, groupId: opts.groupId ?? null });
+      if (cached && cached.verdict === "PASS" && hasRecording()) {
         proofs.push({ ...cached, candidateSha: opts.candidateSha, reusedFromCache: true });
         continue;
       }
@@ -851,11 +872,14 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
     // The verdict is saved and stands. What follows only adds to the details where the failure can be seen
     const mode = opts.recordEvidence ?? "off";
     const { isEscalation = false } = opts;
-    const isWanted = mode === "on_ui_failure" || (mode === "on_escalation" && (typeof isEscalation === "function" ? isEscalation(binding.outcome_id) : isEscalation));
-    if (mode !== "off" && isWanted && verdict === "FAIL" && binding.verification_kind === "qa_browser" && !serviceError && !runRes.missingBinary) {
+    const isWanted =
+      verdict === "PASS" ? mode === "always"
+      : verdict === "FAIL" && (mode === "always" || mode === "on_ui_failure" || (mode === "on_escalation" && (typeof isEscalation === "function" ? isEscalation(binding.outcome_id) : isEscalation)));
+    if (mode !== "off" && verdict !== "INCONCLUSIVE" && isWanted && binding.verification_kind === "qa_browser" && !serviceError && !runRes.missingBinary) {
+      const clusterFingerprint = verdict === "PASS" ? passCaptureId(proofKey, opts.candidateSha, opts.groupId) : rootCauseOfProof(proof).fingerprint;
       const record = (cwd: string, at: Box | null): Promise<CapturedEvidence> =>
         captureFailureEvidence({
-          store: opts.store, runId: opts.runId, goalId: opts.spec.id, groupId: opts.groupId ?? null, mode, binding, clusterFingerprint: rootCauseOfProof(proof).fingerprint, cwd, timeoutMs: opts.timeoutMs,
+          store: opts.store, runId: opts.runId, goalId: opts.spec.id, groupId: opts.groupId ?? null, mode, binding, verdict, clusterFingerprint, cwd, timeoutMs: opts.timeoutMs,
           ...(at ? { recordingsSeenAs: RECORDINGS_IN_CONTAINER } : {}),
           run: (checkArgv, timeoutMs, pendingDir) => {
             const place = at && { ...at, extraMounts: [{ hostPath: pendingDir, containerPath: RECORDINGS_IN_CONTAINER }] };
@@ -863,16 +887,21 @@ export async function verifyCandidateOutcomes(opts: VerifyCandidateOptions): Pro
           },
         });
       // Another copy for a container: in the first one the check could have left anything, and files are written to it now
-      const evidence = box
-        ? await withStandaloneScratch({ workDir: opts.rootDir, baseSha: opts.candidateSha, label: `record-${opts.spec.id}`, pinnedFiles: binding.pinned_checkers }, (scratch) => record(scratch.cwd, { ...box, mountDir: scratch.top }))
-        : await record(verifyCwd, null);
+      let evidence: CapturedEvidence;
+      try {
+        evidence = box
+          ? await withStandaloneScratch({ workDir: opts.rootDir, baseSha: opts.candidateSha, label: `record-${opts.spec.id}`, pinnedFiles: binding.pinned_checkers }, (scratch) => record(scratch.cwd, { ...box, mountDir: scratch.top }))
+          : await record(verifyCwd, null);
+      } catch (err) {
+        // A container that may still run, or a copy that cannot be removed, is never only a note. That no copy could be made is one: the verdict is there already
+        if (err instanceof ContainerNotRemovedError || !(err instanceof RunError)) throw err;
+        evidence = { captured: false, clusterFingerprint, reason: `capture_failed: ${err instanceof Error ? err.message.slice(0, 300) : "unknown error"}` };
+      }
       proof.details = { ...proof.details, evidence };
       opts.store.saveProof(proof);
-      opts.onEvent?.(
-        evidence.captured
-          ? `[EVIDENCE] The failure of outcome '${binding.outcome_id}' was recorded: ${evidence.artifactPath}. ${evidence.disclaimer}`
-          : `[EVIDENCE] The failure of outcome '${binding.outcome_id}' was not recorded (${evidence.reason}).`,
-      );
+      const what = `${verdict === "PASS" ? "The passed check" : "The failure"} of outcome '${binding.outcome_id}'`;
+      opts.onEvent?.(evidence.captured ? `[EVIDENCE] ${what} was recorded: ${evidence.artifactPath}. ${evidence.disclaimer}` : `[EVIDENCE] ${what} was not recorded (${evidence.reason}).`);
+      if (evidence.pass2Disagreed) opts.onEvent?.(`[EVIDENCE] ${what} ended in another way while it was recorded. The first verdict stands, and a person should look at it.`);
     }
     proofs.push(proof);
     if (verdict === "FAIL") failedOutcomes.push(binding.outcome_id);

@@ -37,6 +37,7 @@ import {
   resolveConfinedRepoPath,
   sanitizeQaUrl,
   type QaEnvironment,
+  type QaEvidenceArtifact,
   type QaFindingsReport,
   type QaSeverity,
   type QaSkippedSurface,
@@ -157,6 +158,8 @@ export interface QaRunOptions {
   recordVideo?: boolean;
   /** Operator-only CLI opt-in: record Playwright trace + redacted replay evidence on verified 2/2 bugs (requires explicitEnvironment: local|disposable). */
   recordTrace?: boolean;
+  /** Operator-only CLI opt-in: what was recorded is kept when Playwright passes too. Goes only with `recordVideo` or `recordTrace`. */
+  retainOnPass?: boolean;
   /** Operator-only CLI `--sandbox <host|docker|podman>` opt-in for container-isolated Playwright execution. */
   sandboxMode?: SandboxEngineMode;
   /** Operator-only CLI `--sandbox-runtime <runc|runsc>` (gVisor on Linux). */
@@ -181,6 +184,8 @@ export interface QaRunResult {
   report: QaFindingsReport;
   jsonPath?: string;
   mdPath?: string;
+  /** With `retainOnPass`: the recordings of what passed, from the report folder. */
+  passEvidence?: QaEvidenceArtifact[];
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -1245,6 +1250,7 @@ async function runQaSurfaces(options: QaRunOptions, pending: QaPendingScope): Pr
   const recordVideo = Boolean(options.recordVideo) && isLocalOrDisposableExplicit;
   const recordTrace = Boolean(options.recordTrace) && isLocalOrDisposableExplicit;
   const recordEvidence = recordVideo || recordTrace;
+  const retainOnPass = recordEvidence && Boolean(options.retainOnPass);
   const minReproRuns = Math.max(1, Math.min(5, fileCfg.min_repro_runs ?? 2));
   const budgets = {
     maxRequests: Math.max(1, fileCfg.budgets?.max_requests ?? 200),
@@ -1326,6 +1332,7 @@ async function runQaSurfaces(options: QaRunOptions, pending: QaPendingScope): Pr
   const defaultReportDir = detected.isSddProject ? ".sdd/audit/qa" : ".qa-reports";
   let resolvedReportRootAbs: string | undefined;
   let playwrightPendingDirAbs: string | undefined;
+  let passedPendingDirAbs: string | undefined;
   if (options.writeReports !== false || recordEvidence) {
     const preCheck = resolveConfinedRepoPath(
       absRoot,
@@ -1670,6 +1677,7 @@ async function runQaSurfaces(options: QaRunOptions, pending: QaPendingScope): Pr
               cmd = preparePlaywrightRecordingInvocation(pwBin, specConfined.absPath, runPendingDir, {
                 recordTrace,
                 recordVideo,
+                retainOnPass,
               });
             }
             const qaBaseEnv = {
@@ -1698,7 +1706,7 @@ async function runQaSurfaces(options: QaRunOptions, pending: QaPendingScope): Pr
                 "--reporter=line",
                 "--retries=0",
                 ...(runPendingDir
-                  ? ["--output=/tmp/pw-out", ...(recordTrace || recordVideo ? ["--trace=retain-on-failure"] : [])]
+                  ? ["--output=/tmp/pw-out", ...(recordTrace || recordVideo ? [`--trace=${retainOnPass ? "on" : "retain-on-failure"}`] : [])]
                   : []),
               ];
               if (runPendingDir) fs.mkdirSync(runPendingDir, { recursive: true });
@@ -1743,7 +1751,8 @@ async function runQaSurfaces(options: QaRunOptions, pending: QaPendingScope): Pr
               });
             }
             if (proc.exitCode === 0) {
-              if (runPendingDir && fs.existsSync(runPendingDir)) {
+              if (retainOnPass) passedPendingDirAbs = runPendingDir;
+              else if (runPendingDir && fs.existsSync(runPendingDir)) {
                 fs.rmSync(runPendingDir, { recursive: true, force: true });
               }
               return { passed: true };
@@ -1773,6 +1782,7 @@ async function runQaSurfaces(options: QaRunOptions, pending: QaPendingScope): Pr
               },
             };
           });
+          if (!passed) passedPendingDirAbs = undefined; // It failed once and then passed, which is no proof
           if (!passed && rawFindings.at(-1)?.reproPassed === 0 && latestFailedPendingDir) {
             playwrightPendingDirAbs = latestFailedPendingDir;
           } else if (latestFailedPendingDir && fs.existsSync(latestFailedPendingDir)) {
@@ -2098,6 +2108,12 @@ async function runQaSurfaces(options: QaRunOptions, pending: QaPendingScope): Pr
     }
   }
 
+  let passEvidence: QaEvidenceArtifact[] | undefined;
+  if (passedPendingDirAbs && resolvedReportRootAbs) {
+    passEvidence = promotePlaywrightArtifacts(resolvedReportRootAbs, passedPendingDirAbs, `run-${Date.now()}-${pending.runId.slice(-8)}`, "playwright-passed", createEvidenceQuotaState());
+    pruneEvidenceDirectory(ensureSelfGitignoredEvidenceDir(resolvedReportRootAbs, { cleanPending: false }));
+  }
+
   let jsonPath: string | undefined;
   let mdPath: string | undefined;
   if (options.writeReports !== false) {
@@ -2154,5 +2170,5 @@ async function runQaSurfaces(options: QaRunOptions, pending: QaPendingScope): Pr
     fs.writeFileSync(mdPath, renderQaFindingsMarkdown(report) + "\n", "utf8");
   }
 
-  return { report, jsonPath, mdPath };
+  return { report, jsonPath, mdPath, ...(passEvidence ? { passEvidence } : {}) };
 }

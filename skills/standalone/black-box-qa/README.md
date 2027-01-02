@@ -128,7 +128,7 @@ bun .claude/skills/black-box-qa/scripts/qa.js run --root . --config qa-target.ya
 bun .claude/skills/black-box-qa/scripts/qa.js run --root . --config qa-target.yaml --env local --allow-external-runners --record-video
 ```
 
-- **Retain-on-failure only:** Passing and flaky (`1/2`) probes immediately discard pending recordings. Only `2/2` `verified` findings promote artifacts into `.qa-reports/evidence/<run-id>/<finding-id>/`.
+- **Retain-on-failure only:** Passing and flaky (`1/2`) probes immediately discard pending recordings. Only `2/2` `verified` findings promote artifacts into `.qa-reports/evidence/<run-id>/<finding-id>/`. To keep the recording of a Playwright spec that passed, add `--retain-on-pass`: it goes to `.qa-reports/evidence/<run-id>/playwright-passed/`.
 - **Self-gitignored & bounded:** The harness automatically creates `.qa-reports/evidence/.gitignore` (`*`) so `git add -A` never stages recordings, enforces per-artifact (50 MB) and total (200 MB / latest 5 runs) caps, and ignores `record_video` / `record_trace` if set in untrusted repo `qa-target.yaml`.
 - **Redaction boundary:** Built-in `.cast` and `replay.html` pass every frame through `redactQaText()`. Browser pixels (`.webm` / `trace.zip` screenshots) **cannot** be mechanically redacted — use synthetic test data only and never record against `staging` or `production`.
 

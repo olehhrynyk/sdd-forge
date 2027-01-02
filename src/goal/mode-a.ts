@@ -22,6 +22,7 @@ import { recordOutcomeFriction } from "./root-cause.ts";
 import type { StopClock } from "./stop-clock.ts";
 import {
   artifactDigestsToJson,
+  assertExpectedCandidate,
   buildGroupPrApprovalBinding,
   deliveryManifestOf,
   describeExpired,
@@ -56,7 +57,7 @@ import type {
 } from "./types.ts";
 import { type ContainedExecutionContext, HOST_IDENTITY, isolationIdentityOf } from "../sandbox/contained.ts";
 import type { GoalUnattendedSpendGuard } from "./unattended-limits.ts";
-import { provenWhereItRunsNow, verifyCandidateOutcomes } from "./verification.ts";
+import { lacksRecording, provenWhereItRunsNow, verifyCandidateOutcomes } from "./verification.ts";
 
 /**
  * Mode A: a pull request for each group. Every group is built on a branch of its own, verified by itself, published after a
@@ -254,6 +255,8 @@ class ModeA {
   private readonly stopped = new Map<string, Note>();
   /** Candidates that did not pass in this run, and why. The same check would say the same again. */
   private readonly judged = new Map<string, Note>();
+  /** Candidates whose checks ran in this run, so they were recorded as far as that is possible. */
+  private readonly recordedFor = new Set<string>();
   private readonly conflicts = new Map<string, DueConflict>();
   /** Something that holds for every group stopped an engine: no money, no login, no disk. */
   private paidWorkIsOver = false;
@@ -683,6 +686,9 @@ class ModeA {
     if ((g.deliveryPhase === "verified_ready" || g.deliveryPhase === "retarget_pending") && !this.isProvenHere(g)) {
       this.event(`Group '${id}' was verified somewhere else than the goal runs now, so it is verified again.`);
       g = this.update(g, { deliveryPhase: "verifying" });
+    } else if ((g.deliveryPhase === "verified_ready" || g.deliveryPhase === "retarget_pending") && this.recordingIsDue(g)) {
+      this.event(`Group '${id}' has no recording of every browser check, so it is verified again.`);
+      g = this.update(g, { deliveryPhase: "verifying" });
     }
     if (g.deliveryPhase === "verifying" && !(await this.verify(g))) return;
     g = this.group(id)!;
@@ -694,6 +700,15 @@ class ModeA {
   private isProvenHere(g: GoalGroupRecord): boolean {
     const proofs = g.candidateTreeSha ? this.store.listProofsForTree(g.candidateTreeSha, this.inputs!.verificationPlanSha) : [];
     return provenWhereItRunsNow(proofs, this.inputs!.verificationPlan, this.host.contained, this.spec(g.groupId).outcome_ids);
+  }
+
+  /** Once in a run for each candidate: what cannot be recorded, or has no room, must not keep the group from being delivered. */
+  private recordingIsDue(g: GoalGroupRecord): boolean {
+    const key = `${g.groupId}:${g.candidateSha}`;
+    if (this.recordedFor.has(key) || !g.candidateTreeSha) return false;
+    const { verificationPlan, verificationPlanSha } = this.inputs!;
+    const proofs = this.store.listProofsForTree(g.candidateTreeSha, verificationPlanSha);
+    return lacksRecording(this.store, proofs, verificationPlan, this.host.opts.recordEvidence, { candidateSha: g.candidateSha, groupId: g.groupId, outcomeIds: this.spec(g.groupId).outcome_ids });
   }
 
   // --- Verification of one group ------------------------------------------------------------------------------------------
@@ -712,6 +727,7 @@ class ModeA {
       this.notes.set(g.groupId, verdict);
       return false;
     }
+    this.recordedFor.add(key);
     const { spec, specSha, verificationPlan, verificationPlanSha, executionPlanSha } = this.inputs!;
     const { opts, now } = this.host;
     const verified = await verifyCandidateOutcomes({
@@ -1825,15 +1841,16 @@ function requireGroup(store: GoalStore, run: GoalRunRecord, groups: Array<{ id: 
 
 /** `gate_open_pr` and `outcome:<id>` of a goal with a pull request for each group. The caller holds the owner lock and has compared the goal's files with the run. */
 export function approveModeAGate(opts: {
-  rootDir: string; store: GoalStore; run: GoalRunRecord; plan: GoalExecutionPlan; gateId: string; actor: string; groupId?: string; notes?: string; ttlHours?: number; deliveryRunCmd?: DeliveryRunCmd;
+  rootDir: string; store: GoalStore; run: GoalRunRecord; plan: GoalExecutionPlan; gateId: string; actor: string; groupId?: string; notes?: string; ttlHours?: number; expectSha?: string; deliveryRunCmd?: DeliveryRunCmd;
 }): GoalApprovalRecord {
-  const { rootDir, store, run, plan, gateId, actor, groupId, notes, ttlHours } = opts;
+  const { rootDir, store, run, plan, gateId, actor, groupId, notes, ttlHours, expectSha } = opts;
   if (gateId.startsWith("outcome:")) {
     const outcomeId = gateId.slice("outcome:".length);
     if (!groupId) {
       if (run.deliveryPhase !== "post_merge_verifying" || !run.mergedSha) {
         throw new RunError("settings", `The whole goal can be signed off once every group is merged, and not in '${run.deliveryPhase}'. To sign off one group, name it with --group.`);
       }
+      assertExpectedCandidate(expectSha, run.mergedSha, `goal '${run.goalId}'`);
       // As `verifyWholeGoal` asks for it: nothing that was said about a group counts here
       return store.recordApproval({
         goalId: run.goalId, runId: run.runId, gateId, groupId: null, actor, candidateSha: run.mergedSha, planRevision: run.planRevision, specSha: run.specSha,
@@ -1843,11 +1860,13 @@ export function approveModeAGate(opts: {
     const group = requireGroup(store, run, plan.groups, groupId, `'${gateId}'`);
     if (!plan.groups.find((g) => g.id === groupId)?.outcome_ids.includes(outcomeId)) throw new RunError("settings", `Outcome '${outcomeId}' is none of group '${groupId}'.`);
     if (group.deliveryPhase === "merged" || !group.candidateSha || !group.verifiedBaseSha) throw new RunError("settings", `Group '${groupId}' has no candidate to sign off (${group.status}, delivery: ${group.deliveryPhase}).`);
+    assertExpectedCandidate(expectSha, group.candidateSha, `group '${groupId}'`);
     return store.recordApproval({ ...approvalOf(run, group, gateId), actor, notes });
   }
   if (gateId !== GROUP_PR_GATE_ID) throw new RunError("settings", `Goal '${run.goalId}' opens a PR for each group, so '${gateId}' does nothing there. Approve '${GROUP_PR_GATE_ID}' with --group.`);
 
   const group = requireGroup(store, run, plan.groups, groupId, `'${gateId}'`);
+  assertExpectedCandidate(expectSha, group.candidateSha, `group '${group.groupId}'`);
   const at = resolvePublication(rootDir, run, plan.groups, statesOf(store, run), group);
   if (at.status === "waiting") throw new RunError("settings", `Cannot approve '${gateId}' for group '${group.groupId}': ${at.detail}.`);
   const { remote, repository } = destinationOf(run);

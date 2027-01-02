@@ -338,7 +338,7 @@ The checkpoint (`<git common dir>/sdd-test-checkpoint.json`) keeps a digest for 
 
     | Setting of `sdd goal run` and `resume` | What it does |
     |---|---|
-    | `--record-evidence <off\|on_ui_failure\|on_escalation>` | Runs a `qa_browser` check that failed once more, to record it: after every failure, or only when no repair may follow and a person has to look. Default `off`. Only this flag turns it on, for one `run` or `resume`; nothing in `goal.yaml` or `verification_plan.yaml` can. |
+    | `--record-evidence <off\|on_ui_failure\|on_escalation\|always>` | Runs a `qa_browser` check once more, to record it: after every failure, only when no repair may follow and a person has to look, or also after it passed. Default `off`. Only this flag turns it on, for one `run` or `resume`; nothing in `goal.yaml` or `verification_plan.yaml` can. |
     | `--stop-at <HH:MM>` | From the next time that the clock of this computer says so, no group and no repair begins. |
     | A file `STOP` in the goal's state folder (`<git dir>/sdd-state/goals/<project>/<goal>/STOP`) | The same at once, and for every run until somebody removes it. |
 
@@ -347,6 +347,9 @@ The checkpoint (`<git common dir>/sdd-test-checkpoint.json`) keeps a digest for 
     | Two passes | The first run of a check has nothing to do with recording, so one that passes costs nothing extra. Its verdict is saved before anything else and stands, also when the second pass passes. The second pass has its own service, at most 120 seconds, and only adds `evidence` to the details of the proof: where the recording is, or why there is none. |
     | What is recorded | Only `playwright test` and the black-box-qa runner, started directly or by `npx`, `bunx`, `pnpm` and the like, never a script of the project. Only something on this computer: the plan starts it (`service_harness`), or a loopback address is named. An address of another computer in the command or its environment, `--env staging` or `--allow-non-local` refuses it. |
     | How | Playwright gets the project's own settings with `video: retain-on-failure` and without a trace, from a file in the throwaway checkout. The black-box-qa runner gets `--record-video`; without a video its redacted `replay.html` is kept. |
+    | What passed (`always`) | `PASS` and `FAIL` are recorded, and `INCONCLUSIVE` is not. For a pass Playwright gets `video: on`, and the black-box-qa runner `--retain-on-pass`. Such a recording belongs to exactly one proof, candidate and group (`pass:<hash>`), so two outcomes never share one. At most 3 of the 5 recordings of a run and 150 of its 200 MB may be of passes, so a failure always finds room. |
+    | No shortcut without a recording | With `always`, a saved proof of a browser check is reused only when its recording is still there, with the size and SHA-256 that were written down. That holds for the cache, for a goal that was handed over, and for a group that is verified already. Otherwise the check runs again. What cannot be recorded never keeps a goal from being delivered. |
+    | When the two runs disagree | The first verdict stands. The details of the proof say `pass2Disagreed`, and the goal board shows it as a risk. A container that may still run is the one thing that is an error and no note. |
     | At most once | `reserveEvidenceRecording()` sets the room aside in one `BEGIN IMMEDIATE`: one recording for each run and root cause, 5 for each run, 50 MB each, 200 MB together. What is under way counts with all the room it has. |
     | Where | `evidence/<run>/` in the goal's state folder, which git ignores, with `PRIVACY.txt`. Until it is finished it is in `evidence/.pending/<run>/<root cause>/`, a folder that only this recording has. Videos have raw pixels that nobody can redact. |
     | After a crash | The next recording settles those whose process is gone (process number and start time). One whose file was moved to its place already, with exactly the size and SHA-256 that were written down, counts as made. Of the others the pending folder is removed and the room is free again. What a living process records is never touched. |
@@ -363,12 +366,25 @@ The checkpoint (`<git common dir>/sdd-test-checkpoint.json`) keeps a digest for 
     | Live changes | The server also compares size and time of the goals' databases and of the receipts, so a change shows up over the same authenticated stream as everything else. |
     | `--export` | Leaves out problem texts, summaries, commands, logs, addresses of pull requests and the dossier. Notes and recordings are only counted, there and in the live tab. |
     | `sdd goal dossier` | Has the runs of the goal, first those that did not pass, with their logs. |
+  - **Goal Board (implemented):** In `src/goal/board.ts`; `tests/goal-board-and-always-evidence.test.ts` keeps it. It is a projection of the databases, made anew each time: nothing reads it back, and no agent is asked. It is another thing than `sdd factory board`, where agents share what they found out.
+
+    | Part | What holds |
+    |---|---|
+    | Columns | `Planned`, `Building`, `Proving`, `Needs you`, `Merged`. Every `GoalStatus` and every delivery phase of a group has its column in a typed table, so a new one does not compile without one. |
+    | Merged | Only what was merged and proven after it, in the last 7 days (`--days`). `VERIFIED`, `HANDED_OFF` and an open pull request need somebody; `MERGED` and `POST_MERGE_VERIFYING` are still being proven. Cancelled goals are only counted. |
+    | Mode A | A card for each group with a pull request, with its own outcomes on its own candidate. The goal has a card next to them only for a problem that is none of a group. |
+    | Clips | `clip: 1 of 2` counts recordings of exactly this proof, candidate and group whose file was looked at: inside the state folder, no symlink, the same size and SHA-256. |
+    | Approvals | One that is over, or of another candidate, plan or branch, does not count. The command has `--expect-sha <commit>`: when the candidate is another one by then, `sdd goal approve` records nothing. |
+    | What is on a card | Ids, words from lists, numbers and the address of the pull request. No summary, output, note, prompt or path of the computer. An exported dashboard has no address, command and recording either. |
+    | Reading | No lock, no upgrade, no file, also no temporary one, and no connection that could write. What a running goal has in its `-wal` file is put together in memory. A database that cannot be read that way is a card under `Needs you`. |
+    | `--write <file>` | Writes the board as Markdown, as a whole or not at all. Not through a symlink, not where sources and settings are, not over a file that it has not made, and not for an agent of the Factory. |
   - **Scorecard, Shift Digest & Friction Miner (implemented, Slice 4):** In `src/goal/scorecard.ts` and `src/goal/friction-miner.ts`; `tests/goal-phase3-slice4-scorecard-miner.test.ts` keeps it. All three read the databases of all goals of the project like `sdd goal dossier`: no agent, no lock, no upgrade, no folder or file.
 
     | Command | What it does |
     |---|---|
     | `sdd goal scorecard [--days <n>] [--queue-ablations] [--ablate-all] [--json]` | What was delivered and what it cost, what was spent for nothing, and which skills to try without. 30 days when left out, 3650 at most. |
     | `sdd goal digest [--days <n>] [--json]` | What a person who comes back has to look at: first what is stuck, with the layer of its main cause and the next command; then open pull requests, those with a problem and with the most repairs first; then what was delivered. The first two are as of now, `--days` (default 1) is for the third. |
+    | `sdd goal board [--days <n>] [--write <file>] [--json]` | What waits for a person, with the question, what is proven and the command for a yes; and how much is planned, being built, being proven and merged. See below. |
     | `sdd goal mine [--days <n>] [--write-inbox] [--json]` | Friction that came back, as proposals for `sdd evolve`. Writes nothing without `--write-inbox`, and says nothing when there is none. |
 
     | Part | What holds |

@@ -96,6 +96,7 @@ import {
   activeRepairToJson,
   artifactDigestsOf,
   artifactDigestsToJson,
+  assertExpectedCandidate,
   DEFAULT_GROUP_ID,
   describeExpired,
   GoalStore,
@@ -128,7 +129,7 @@ import type {
   VerificationPlan,
 } from "./types.ts";
 import { type GoalUnattendedSpendGuard, resolveUnattendedPolicy, type RunEnd, type RunSource, UnattendedGuard, type UnattendedOptions, type UnattendedPolicy, type UnattendedRefusal } from "./unattended-limits.ts";
-import { provenWhereItRunsNow, verifyCandidateOutcomes } from "./verification.ts";
+import { lacksRecording, provenWhereItRunsNow, verifyCandidateOutcomes } from "./verification.ts";
 import { type GoalWakeupExpectation, staleWakeupReason } from "./wakeup-match.ts";
 
 export const OSS_GATE_ID = "gate_oss_adoption";
@@ -1583,8 +1584,10 @@ async function continueDelivery(s: GoalSession, existing: GoalRunRecord): Promis
   /** What was verified on this computer, or in another image, is verified again where the goal runs now, before it leaves. */
   const unprovenHere = async (): Promise<GoalCoordinatorResult | null> => {
     const candidateSha = run.candidateSha ?? "";
-    if (provenWhereItRunsNow(provenOutcomes(store, run), bundle.verificationPlan, s.contained)) return null;
-    opts.onEvent?.(`[GOAL] ${candidateSha.slice(0, 8)} was verified somewhere else than the goal runs now, so it is verified again before it is published.`);
+    const proven = provenOutcomes(store, run);
+    const isProvenHere = provenWhereItRunsNow(proven, bundle.verificationPlan, s.contained);
+    if (isProvenHere && !lacksRecording(store, proven, bundle.verificationPlan, opts.recordEvidence, { candidateSha, groupId: null })) return null;
+    opts.onEvent?.(`[GOAL] ${candidateSha.slice(0, 8)} ${isProvenHere ? "has no recording of every browser check" : "was verified somewhere else than the goal runs now"}, so it is verified again before it is published.`);
     const verified = await verifyCandidateOutcomes({
       rootDir, store, spec: bundle.spec, specSha: bundle.specSha, plan: bundle.verificationPlan, verificationPlanSha: bundle.verificationPlanSha, planRevision: run.planRevision, candidateSha, runId: run.runId,
       executionPlanSha: run.executionPlanSha ?? null, verifiedBaseSha: run.verifiedBaseSha, noProofCache: opts.noProofCache, now: s.now, governor: s.governor, recordEvidence: opts.recordEvidence, isEscalation: true,
@@ -1851,6 +1854,7 @@ async function buildAndVerify(s: GoalSession, known: GoalRunRecord | null): Prom
     // An earlier version handed over without this test: it did not know that it was owed, or where to look for the test runner
     // Handed over before, and proven on this computer or in another image: then it is proven again
     provenWhereItRunsNow(provenOutcomes(store, existing), verificationPlan, s.contained) &&
+    !lacksRecording(store, provenOutcomes(store, existing), verificationPlan, opts.recordEvidence, { candidateSha: existing.candidateSha, groupId: null }) &&
     (isSettled(pendingCombinationOf(existing), existing.candidateTreeSha, s.contained) || !(await mayHaveTestRunner(s, existing.runId, existing.candidateSha, existing.candidateTreeSha ?? "")))
   ) {
     const latestBase = resolveBase(existing.baseBranch);
@@ -3497,6 +3501,8 @@ export function approveGoalGate(opts: {
   notes?: string;
   /** For the gates that let a candidate leave. May be less than `policy.approval_ttl_hours`, never more. */
   expiresInHours?: number;
+  /** The commit that the person looked at. With another candidate nothing is approved. */
+  expectSha?: string;
   /** For `gate_open_pr`: must be where the goal delivers. The approval holds only for that place. */
   deliveryProvider?: "github" | "gitlab";
   remote?: string;
@@ -3543,6 +3549,7 @@ export function approveGoalGate(opts: {
       if (!group || !group.headSha) {
         throw new RunError("settings", `Group '${opts.groupId}' has no paused checkpoint to approve.`);
       }
+      assertExpectedCandidate(opts.expectSha, group.headSha, `group '${opts.groupId}'`);
       return store.recordApproval({
         ...groupOversizeApproval(run, group.groupHash, group.headSha),
         actor: opts.actor,
@@ -3552,7 +3559,7 @@ export function approveGoalGate(opts: {
 
     if (loadedPlan && isModeA(run)) {
       refuseOtherDestination(run, opts);
-      return approveModeAGate({ rootDir, store, run, plan: loadedPlan.plan, gateId: opts.gateId, actor: opts.actor, groupId: opts.groupId, notes: opts.notes, ttlHours, deliveryRunCmd: opts.deliveryRunCmd });
+      return approveModeAGate({ rootDir, store, run, plan: loadedPlan.plan, gateId: opts.gateId, actor: opts.actor, groupId: opts.groupId, notes: opts.notes, ttlHours, expectSha: opts.expectSha, deliveryRunCmd: opts.deliveryRunCmd });
     }
     if (opts.groupId) {
       throw new RunError("settings", `--group does not go with '${opts.gateId}' here: goal '${opts.goalId}' is delivered as a whole (${run.deliveryMode}). Leave it out.`);
@@ -3560,6 +3567,7 @@ export function approveGoalGate(opts: {
 
     // Post-merge human_signoff outcome approval bound to persisted mergedSha!
     if (opts.gateId.startsWith("outcome:") && run.deliveryPhase === "post_merge_verifying" && run.mergedSha) {
+      assertExpectedCandidate(opts.expectSha, run.mergedSha, `goal '${opts.goalId}'`);
       return store.recordApproval({
         goalId: bundle.spec.id,
         runId: run.runId,
@@ -3586,6 +3594,7 @@ export function approveGoalGate(opts: {
         `Cannot approve '${opts.gateId}' for goal '${opts.goalId}': no frozen candidateSha exists yet. Run 'sdd goal run --id ${opts.goalId}' first.`,
       );
     }
+    assertExpectedCandidate(opts.expectSha, run.candidateSha, `goal '${opts.goalId}'`);
     // Fail closed if goal worktree or branch evidence is missing, dirty, or diverged from verified candidateSha
     if (!run.worktreeDir || !run.branchName || !fs.existsSync(run.worktreeDir)) {
       throw new RunError(

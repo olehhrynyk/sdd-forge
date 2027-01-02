@@ -1118,6 +1118,29 @@ console.log(JSON.stringify({ text, greeting: process.env.GREETING ?? null, own: 
     expect(proofs[0].details.isolationIdentity).toBe(computeIsolationIdentity({ tier: "contained", engine: "docker", runtime: "runc", inspectedImageId: PLAYWRIGHT_IMAGE_ID }));
   }, SLOW);
 
+  test("--record-evidence always records what passed in the same way, and a container that may still run is an error", async () => {
+    engine.set({ images: { ...IMAGES, "mcr.microsoft.com/playwright:v1.52.0-noble": PLAYWRIGHT_IMAGE_ID } });
+    const browser = (whenRecorded: string) => engine.tool("playwright", `
+      import fs from "node:fs";
+      import path from "node:path";
+      fs.writeFileSync("report.json", ${JSON.stringify(REPORT(true))});
+      const out = process.argv.find((arg) => arg.startsWith("--output="))?.slice(9);
+      if (out) { fs.mkdirSync(out, { recursive: true }); fs.writeFileSync(path.join(out, "video.webm"), "a video"); ${whenRecorded} }
+    `);
+    browser("");
+    const check = { verification_kind: "qa_browser" as const, argv: ["playwright", "test", "http://127.0.0.1:1/"] };
+    const { proofs } = await verify(check, { recordEvidence: "always" });
+    expect([proofs[0].verdict, (proofs[0].details.evidence as { captured: boolean }).captured]).toEqual(["PASS", true]);
+    const runs = engine.runs();
+    expect(runs.map((call) => [call.image, call.flags.includes("--network=none")])).toEqual([[PLAYWRIGHT_IMAGE_ID, true], [PLAYWRIGHT_IMAGE_ID, true]]);
+    expect(runs[0].mounts[0].real).not.toBe(runs[1].mounts[0].real);
+
+    browser("await Bun.sleep(30_000);");
+    engine.set({ failsToRemove: true });
+    await expect(verify(check, { recordEvidence: "always", noProofCache: true, timeoutMs: 3_000, runId: "another-run" })).rejects.toBeInstanceOf(ContainerNotRemovedError);
+    engine.set({ failsToRemove: false });
+  }, SLOW);
+
   test("a browser check without the image for it is an error, and not a check in another one", async () => {
     await expect(verify({ verification_kind: "qa_browser", argv: ["playwright", "test"] })).rejects.toBeInstanceOf(SandboxUnavailableError);
     expect(engine.runs()).toEqual([]);

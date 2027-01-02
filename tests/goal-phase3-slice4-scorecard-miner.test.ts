@@ -687,10 +687,11 @@ describe("The scorecard in the dashboard", () => {
     };
     delivered("a", 1, { totalSpentUsd: 3 });
     const snapshot = buildFactoryUiSnapshot(dir, { nowMs: NOW.getTime() });
-    const [strip, goal] = draw(snapshot).map(textIn);
+    const [strip, board, goal] = draw(snapshot).map(textIn);
+    expect(board).toStartWith("Needs you (1)"); // Right below it
     for (const said of ["Scorecard", "last 30 days", "Cost per delivered outcome\n$3.00", "1 / 1", "1 (at most 100.0% fail, 95% sure)"]) expect(strip).toContain(said);
     expect(goal).toContain("HANDED OFF");
     expect(textIn(draw({ ...snapshot, goalScorecard: { ...snapshot.goalScorecard, costPerDeliveredOutcomeUsd: null, legacyHistoryUnavailable: true } })[0])).toMatch(/Cost per delivered outcome\n–[\s\S]*before deliveries were written down/);
-    expect(draw({ ...snapshot, goalScorecard: undefined }).map(textIn)[0]).toContain("HANDED OFF");
+    expect(draw({ ...snapshot, goalScorecard: undefined }).map(textIn)).toEqual([board, goal, expect.stringContaining("Recent test and tool runs")]);
   });
 });

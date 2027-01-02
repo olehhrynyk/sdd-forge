@@ -4,8 +4,9 @@ import { locateGlobalStateDir, locateRepoStateDir } from "../factory/concurrency
 import { redactSensitiveText, resolveTargetProducts, UI_CAPS } from "../factory/ui-model.ts";
 import { loadProject } from "../loader.ts";
 import type { ToolRunStatus } from "../run-evidence.ts";
+import { type BoardCard, boardFactsOf, nextApprovalExpiry, projectGoal, type SharedBoardCard } from "./board.ts";
 import { discoverGoalIdsReadonly, type GoalStoreRead, type GoalStoreSnapshot, readGoalStoreSnapshot, resolveGoalDbPathReadonly } from "./readonly-store.ts";
-import { buildEscalationDossier, currentGroups, currentProofs } from "./root-cause.ts";
+import { approvalTtlOfGoal, buildEscalationDossier, currentGroups, currentProofs } from "./root-cause.ts";
 import { buildScorecardOf, type GoalScorecardSummary, presentFrameworkRoot, readProjectGoals, summarizeScorecard } from "./scorecard.ts";
 import { loadGoalSpecOnly, resolveGoalDir } from "./spec.ts";
 import { sanitizeSegment } from "./store.ts";
@@ -78,6 +79,8 @@ export interface UiGoalSummary {
   recordingsCount: number;
   /** Null when the goal is not halted. */
   dossier: UiGoalDossier | null;
+  /** Its cards on the goal board: one, or one for each group that is delivered by itself. In an exported file only what may be given away. */
+  board: Array<BoardCard | SharedBoardCard>;
   unreadableReason?: string;
 }
 
@@ -99,14 +102,14 @@ function describeDossier({ rootCauses, passedOutcomes, remainingOutcomes, unveri
 }
 
 type Identity = Pick<UiGoalSummary, "projectId" | "projectRelPath" | "goalId" | "title">;
-const withoutRun = (identity: Identity, status: "NOT_STARTED" | "UNREADABLE"): UiGoalSummary => ({
+const withoutRun = (identity: Identity, status: "NOT_STARTED" | "UNREADABLE", board: BoardCard[]): UiGoalSummary => ({
   ...identity, status, halted: false, initiativeId: "", deliveryMode: "", deliveryPhase: "none", planRevision: 0, baseBranch: "", candidateSha: null, spentUsd: 0, limitUsd: null, repairsUsed: 0, problemCode: null, problemDetail: null,
-  updatedAt: "", groups: [], outcomes: [], pendingApprovalsCount: 0, steeringNotesCount: 0, observerEventsCount: 0, recordingsCount: 0, dossier: null,
+  updatedAt: "", groups: [], outcomes: [], pendingApprovalsCount: 0, steeringNotesCount: 0, observerEventsCount: 0, recordingsCount: 0, dossier: null, board,
 });
 
-function summarize(identity: Identity, snapshot: GoalStoreSnapshot, dossier: EscalationDossier): UiGoalSummary {
+function summarize(identity: Identity, snapshot: GoalStoreSnapshot, dossier: EscalationDossier, board: BoardCard[]): UiGoalSummary {
   const { run } = snapshot;
-  if (!run || !dossier.run) return withoutRun(identity, "NOT_STARTED");
+  if (!run || !dossier.run) return withoutRun(identity, "NOT_STARTED", board);
   return {
     ...identity,
     status: run.status,
@@ -136,6 +139,7 @@ function summarize(identity: Identity, snapshot: GoalStoreSnapshot, dossier: Esc
     observerEventsCount: snapshot.observerEvents.length,
     recordingsCount: snapshot.evidenceRecordings.filter((r) => r.status === "promoted").length,
     dossier: dossier.run.halted ? describeDossier(dossier) : null,
+    board,
   };
 }
 
@@ -144,16 +148,19 @@ const stampOf = (file: string): string => {
   return st ? `${st.size}:${st.mtimeMs}:${st.ino}` : "-";
 };
 /** The dashboard asks every second or two, and most goals have ended long ago. By the path of the database. */
-const known = new Map<string, { stamp: string; summary: UiGoalSummary }>();
+const known = new Map<string, { stamp: string; summary: UiGoalSummary; validUntilMs: number; clips: string[]; clipStamp: string }>();
 const MAX_KNOWN = 1_000;
+/** Merged work leaves the board after some days, so what is known is looked at again now and then. */
+const MERGED_WINDOW_MOVES_MS = 3_600_000;
 
-function readGoal(project: { rootDir: string; relPath: string; projectId: string }, goalId: string, dbPath: string): UiGoalSummary {
+function readGoal(project: { rootDir: string; relPath: string; projectId: string }, goalId: string, dbPath: string, nowMs: number): UiGoalSummary {
   const { rootDir, projectId } = project;
   const folder = resolveGoalDir(rootDir, goalId);
   const files = [dbPath, `${dbPath}-wal`, path.join(folder, "goal.yaml"), path.join(folder, "verification_plan.yaml"), path.join(locateToolRuns(dbPath), "tool-runs.jsonl")];
   const stamp = [project.relPath, projectId, ...files.map(stampOf)].join("|");
   const before = known.get(dbPath);
-  if (before?.stamp === stamp) return before.summary;
+  // An approval ends without any file changing, and a recording can be deleted without the database knowing
+  if (before?.stamp === stamp && nowMs < before.validUntilMs && before.clips.map(stampOf).join("|") === before.clipStamp) return before.summary;
 
   let title = goalId;
   try {
@@ -162,16 +169,20 @@ function readGoal(project: { rootDir: string; relPath: string; projectId: string
     // Its goal.yaml is being edited. The run does not need it any more
   }
   const identity: Identity = { projectId: id(projectId), projectRelPath: redactSensitiveText(project.relPath, 160), goalId: id(goalId), title: redactSensitiveText(title, 140) };
-  const unreadable = (reason: string): UiGoalSummary => ({ ...withoutRun(identity, "UNREADABLE"), unreadableReason: redactSensitiveText(reason, 300) });
+  const now = new Date(nowMs);
+  const boardOf = (read: GoalStoreRead): BoardCard[] => projectGoal(boardFactsOf({ rootDir, projectId, goalId, read }), { now }).cards;
+  const unreadable = (reason: string): UiGoalSummary => ({ ...withoutRun(identity, "UNREADABLE", boardOf({ ok: false, reason: "unreadable", error: reason })), unreadableReason: redactSensitiveText(reason, 300) });
   try {
     const snapshot: GoalStoreRead = readGoalStoreSnapshot(rootDir, projectId, goalId);
-    if (!snapshot.ok) return snapshot.reason === "not_found" ? withoutRun(identity, "NOT_STARTED") : unreadable(snapshot.error ?? "unknown error");
-    const dossier = buildEscalationDossier({ rootDir, projectId, goalId, snapshot });
-    const summary = summarize(identity, snapshot, dossier);
+    if (!snapshot.ok) return snapshot.reason === "not_found" ? withoutRun(identity, "NOT_STARTED", boardOf(snapshot)) : unreadable(snapshot.error ?? "unknown error");
+    const clips = snapshot.evidenceRecordings.flatMap((r) => (r.status === "promoted" && r.artifactPath ? [r.artifactPath] : []));
+    const clipStamp = clips.map(stampOf).join("|"); // Before they are read
+    const dossier = buildEscalationDossier({ rootDir, projectId, goalId, snapshot, now });
+    const summary = summarize(identity, snapshot, dossier, boardOf(snapshot));
     // What still runs can end without any file changing, when its program is killed
     if (!dossier.toolRuns.some((r) => r.status === "running")) {
       if (known.size >= MAX_KNOWN) known.clear();
-      known.set(dbPath, { stamp, summary });
+      known.set(dbPath, { stamp, summary, clips, clipStamp, validUntilMs: Math.min(nextApprovalExpiry(snapshot, now, approvalTtlOfGoal(rootDir, goalId)), nowMs + MERGED_WINDOW_MOVES_MS) });
     }
     return summary;
   } catch (err) {
@@ -200,11 +211,11 @@ function projectsOf(workspaceRoot: string): GoalUiProject[] {
 }
 
 /** The goals of each project, the one that changed last first. `projects` is for a caller who has loaded them already. */
-export function collectWorkspaceGoalsReadonly(workspaceRoot: string, opts: { projects?: GoalUiProject[]; initiativeFilter?: string } = {}): UiGoalSummary[] {
+export function collectWorkspaceGoalsReadonly(workspaceRoot: string, opts: { projects?: GoalUiProject[]; initiativeFilter?: string; nowMs?: number } = {}): UiGoalSummary[] {
   const wanted = opts.initiativeFilter?.toLowerCase();
   const all = (opts.projects ?? projectsOf(workspaceRoot)).flatMap((project) =>
     newestGoals(project).flatMap(({ goalId, dbPath }) => {
-      const goal = readGoal(project, goalId, dbPath);
+      const goal = readGoal(project, goalId, dbPath, opts.nowMs ?? Date.now());
       return !wanted || [goal, ...goal.groups].some((of) => of.initiativeId.toLowerCase() === wanted) ? [goal] : [];
     }),
   );

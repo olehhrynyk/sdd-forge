@@ -6,6 +6,7 @@ import { type EvolveOutcome, readEvolveOutcomes } from "../spend/paid-run.ts";
 import { type SpendSummary, summarizeSpend } from "../spend/summary.ts";
 import { discoverProjects, listInitiatives, loadProject } from "../loader.ts";
 import { commandHint } from "../framework.ts";
+import { shareBoardCard } from "../goal/board.ts";
 import type { GoalScorecardSummary } from "../goal/scorecard.ts";
 import { collectGoalScorecardReadonly, collectWorkspaceGoalsReadonly, type GoalUiProject, type UiGoalSummary } from "../goal/ui-view.ts";
 import { isRunOfProject, parseTestRunnerSummary, readRecentToolRunsReadonly, repoRelativeDir, type ToolRunReceipt } from "../run-evidence.ts";
@@ -457,6 +458,7 @@ const goalForOthers = ({ unreadableReason: _reason, ...goal }: UiGoalSummary): U
   groups: goal.groups.map((g) => ({ ...g, prUrl: null, deliveryProblemDetail: null })),
   outcomes: goal.outcomes.map((o) => ({ ...o, summary: "" })),
   dossier: null,
+  board: goal.board.map((card) => ("proof" in card ? shareBoardCard(card) : card)),
 });
 /** Of the command only the name of a known test runner, because its arguments can name files and people. */
 const toolRunForOthers = (run: UiToolRunReceipt): UiToolRunReceipt => ({
@@ -861,7 +863,7 @@ export function buildFactoryUiSnapshot(
       .map((e) => ({ ...e, title: redactSensitiveText(e.title, UI_CAPS.maxLabelChars), result: redactSensitiveText(e.result, 200) })),
   };
 
-  const goals = collectWorkspaceGoalsReadonly(absRoot, { projects: goalProjects, initiativeFilter });
+  const goals = collectWorkspaceGoalsReadonly(absRoot, { projects: goalProjects, initiativeFilter, nowMs: opts?.nowMs });
   const goalScorecard = collectGoalScorecardReadonly(absRoot, goalProjects, opts?.nowMs ?? Date.now());
   const toolRuns = readToolRuns(absRoot, goalProjects, Boolean(projectFilter));
 

@@ -103,6 +103,7 @@ See **[docs/README.md](docs/README.md)** for the full index. Docs are split into
 | **[docs/guides/ai-data-products-and-evals.md](docs/guides/ai-data-products-and-evals.md)** | `ai-data-product` pack, `quality_checks.{ai,etl}`, PII-to-LLM blocking, `skills scout`, typed `reconcile`, & opt-in Promptfoo live evals | You are building or governing an AI/LLM Data Product |
 | **[docs/guides/enterprise-integrations.md](docs/guides/enterprise-integrations.md)** | Connecting **GitHub/GitLab, Jira/Linear/ADO, Snowflake/BigQuery/Postgres, OpenMetadata/DataHub, dbt, Power BI (`.pbip`/TMDL)**, & Slack/Teams | You want to wire SDD Forge into your existing enterprise stack |
 | **[docs/guides/day2-changes-and-multi-pr.md](docs/guides/day2-changes-and-multi-pr.md)** | Sharded `initiative new`, `factory batch`, morning `factory inbox` triage, merge queues, & closed-loop trust calibration (`factory outcome`) | You are running multiple concurrent PRs and Day-2 changes |
+| **[docs/guides/goal-driven-development.md](docs/guides/goal-driven-development.md)** | What waits for you in `sdd goal`: the goal board, approvals of exactly one commit, recordings of browser checks | You approve plans and candidates of goals |
 | **[docs/guides/troubleshooting-and-operations.md](docs/guides/troubleshooting-and-operations.md)** | Autonomy rungs, `--if-changed` scheduling, `factory inbox`/`fuzz`/`garden`/`retro`, **`.sdd/audit/` directory anatomy**, & troubleshooting playbook | You are operating scheduled runs or debugging a Factory run |
 | **[docs/guides/self-improvement-arena.md](docs/guides/self-improvement-arena.md)** | Adversarial AI Arena (`bun run evolve`): `evolve inbox`, `sources.yaml`, multi-Advocate panels, Flow 2 post-run improvement, & `--critique` harness-shedding | You want to evaluate external ideas or evolve the framework safely |
 | **[docs/guides/developer-customization.md](docs/guides/developer-customization.md)** | Creating custom Domain Skill Packs, pinning upstream/community skills, code-level extension points, & adding custom checks/evals | You want to build custom Domain Skill Packs or extend framework plugins |
@@ -158,7 +159,8 @@ bun run factory run -- --driver claude-cli --rung draft --yes  # Run Factory (dr
 bun run factory resume -- --approve <gate_id> --actor "<name>" # Resume Factory after reviewing the 4-box Approval Evidence Package
 bun run factory inbox     # Multi-product morning approval & blocker digest across data-products/** & sharded initiatives (`-- --quiet`: only what waits for a person)
 bun run factory fuzz      # 8-probe adversarial Data Product fuzz suite + REGRESSION vs PRE_EXISTING triage (--update-baseline | --strict)
-bun run factory garden    # Structural code-gardening health audit (0-100 score; pass `-- --emit-plan` for reviewable draft tasks)
+bun run factory garden    # Structural code-gardening health audit (0-100 score) + unused exports + rules of your own in .sdd/garden-rules/ (`-- --emit-plan` for reviewable draft tasks, `-- --propose-rules` for drafts of rules)
+bun src/cli.ts goal board # What waits for you in all goals: the question, what is proven, and the command for a yes (docs/guides/goal-driven-development.md)
 bun run factory retro     # Operational retro: Harness/Loop/Graph layer attribution, re-read/cache token audit, schedule health (`-- --emit-constraints` for Stage 7 YAML proposals)
 bun run skills list       # Product-scoped skills & opt-in Skill Scout (`skills scout [--apply]`, `skills add <path|repo/skill>`, `skills promote <name>`, `skills check`)
 bun run evolve list       # Self-Improvement & AI Arena (`evolve scout [--web | --offline] [--driver a,b --skeptic-driver c]`, `evolve inbox add|list|archive`, `evolve from-run`, `evolve apply IMP-XXX`, `evolve reject IMP-XXX`)
@@ -177,7 +179,7 @@ bun src/cli.ts models     # Which tool, model and effort every role runs on, and
 bun run estimate          # What the rest of an initiative will cost, as a range (docs/guides/costs-and-limits.md)
 bun src/cli.ts cost       # What agents have cost and where it went (`cost steps`, `cost now` for your own session)
 bun run factory doctor    # $0.00 CLI driver binary/flag & .mcp.json stdio handshake preflight (--strict, --json; opt-in --preflight on factory run)
-bun run factory board     # Inspect opt-in DeLM Shared Context Board (list [--all] | grep <q> | clear; configured via factory.context_board)
+bun run factory board     # Inspect opt-in DeLM Shared Context Board (list [--all] | grep <q> | clear; configured via factory.context_board). Agents share it; for you there is `goal board`
 bun run setup:check       # Check all core & optional prerequisites (bun, git, gitleaks, claude, codex, agy, openhands, codegraph, docker)
 bun run validate          # Validate schemas, SKILL.md frontmatter, adapter contracts, and active project refs
 bun run typecheck         # Check all TypeScript of the framework (about a second; installs its two tools the first time)

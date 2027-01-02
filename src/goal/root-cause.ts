@@ -1,13 +1,15 @@
 import { redactSecrets, redactSensitiveText } from "../factory/ui-model.ts";
+import { isValidHumanActor } from "../guardrails.ts";
 import { isRunOfProject, readRecentToolRunsReadonly, repoRelativeDir } from "../run-evidence.ts";
 import { decodeObserverHint, SELF_ARTIFACT_KEY } from "./engines/artifacts.ts";
 import { type GoalStoreRead, type GoalStoreSnapshot, readGoalStoreSnapshot } from "./readonly-store.ts";
-import { loadGoalBundle, sha256Text } from "./spec.ts";
+import { loadGoalBundle, loadGoalSpecOnly, sha256Text } from "./spec.ts";
 import { artifactDigestsOf, type GoalStore, hasExpired, type SettledFindingInput } from "./store.ts";
 import type {
   EscalationDossier,
   EscalationDossierGroup,
   FailureLayer,
+  GoalApprovalRecord,
   GoalFrictionMetadata,
   GoalGroupRecord,
   GoalRunRecord,
@@ -333,7 +335,7 @@ const inShell = (word: string): string => (/^[\w.:@%+=/-]+$/.test(word) ? word :
 
 /** The groups as the plan in force has them, without the repairs of their outcomes. */
 export const currentGroups = ({ run, groups }: GoalStoreSnapshot): GoalGroupRecord[] => groups.filter((g) => g.planRevision === run?.planRevision);
-const isRepairRow = (g: GoalGroupRecord): boolean => /^__repair_.*__$/.test(g.groupId);
+export const isRepairRow = (g: GoalGroupRecord): boolean => /^__repair_.*__$/.test(g.groupId);
 const problemOf = (g: GoalGroupRecord): boolean => Boolean(g.deliveryProblemCode || g.deliveryProblemDetail) && g.deliveryPhase !== "merged";
 const isAboutSignoff = (run: GoalRunRecord): boolean => run.problemCode === "other" && /\bsign-off\b/i.test(run.problemDetail ?? "");
 
@@ -356,7 +358,7 @@ export function currentProofs({ run, proofs, groups }: GoalStoreSnapshot): Curre
 }
 
 /** The outcomes that the run has to prove, and how: as they were approved, or else as the goal's files have them. Empty when neither says it. */
-function plannedOutcomes({ run, planApprovals }: GoalStoreSnapshot, rootDir: string): Array<{ id: string; kind: VerificationKind | null }> {
+export function plannedOutcomes({ run, planApprovals }: GoalStoreSnapshot, rootDir: string): Array<{ id: string; kind: VerificationKind | null }> {
   const sha = run?.verificationPlanSha;
   if (!run || !sha) return [];
   try {
@@ -366,6 +368,15 @@ function plannedOutcomes({ run, planApprovals }: GoalStoreSnapshot, rootDir: str
     return (plan?.bindings ?? []).map((b) => ({ id: String(b.outcome_id), kind: b.verification_kind }));
   } catch {
     return []; // What was checked is left to go by
+  }
+}
+
+/** `policy.approval_ttl_hours` of goal.yaml. Undefined: there is none, or nobody can read the file now. */
+export function approvalTtlOfGoal(rootDir: string, goalId: string): number | undefined {
+  try {
+    return loadGoalSpecOnly(rootDir, goalId).spec.policy?.approval_ttl_hours;
+  } catch {
+    return undefined;
   }
 }
 
@@ -423,52 +434,113 @@ function failuresOf(snapshot: GoalStoreSnapshot): RootCauseItem[] {
   return items;
 }
 
+/** One thing that a person can do now. */
+export interface NextStep {
+  command: string;
+  /** Left out: it is about the whole goal. */
+  groupId?: string;
+  /** Of an approval. */
+  gate?: string;
+  /** Of an approval of a candidate: the commit that it is about, for `--expect-sha`. */
+  sha?: string;
+  /** What a yes to an approval means. */
+  question?: string;
+}
+
+const QUESTIONS: Record<string, string> = {
+  gate_plan: "Build it by this plan?",
+  gate_open_pr: "Open a pull request with this candidate?",
+  gate_6_promote: "Hand this candidate over?",
+  gate_group_oversize: "Let this group be larger than it was planned?",
+};
+
+export type ApprovalState = "none" | "current" | "expired";
+
+/**
+ * Whether somebody has approved that exactly this candidate leaves, and whether that still counts. With `g` it is about the
+ * pull request of that group. As `hasCurrentApproval` of the store has it, and the bindings of the coordinator and of Mode A,
+ * as far as that can be told without git: not which branch a pull request goes to, nor what its data says.
+ */
+export function handoffApprovalState({ run, approvals }: GoalStoreSnapshot, g: GoalGroupRecord | null, now: Date, maxTtlHours?: number): ApprovalState {
+  if (!run) return "none";
+  const wanted: Partial<Record<keyof GoalApprovalRecord, unknown>> = {
+    goalId: run.goalId, runId: run.runId, gateId: g || run.deliveryMode === "mode_b_pr" ? "gate_open_pr" : "gate_6_promote", groupId: g?.groupId, candidateSha: g ? g.candidateSha : run.candidateSha, planRevision: run.planRevision, specSha: run.specSha,
+    verificationPlanSha: run.verificationPlanSha, executionPlanSha: run.executionPlanSha, verifiedBaseSha: g ? g.verifiedBaseSha : (run.verifiedBaseSha ?? run.baseSha),
+  };
+  const binding: Record<string, unknown> = {
+    ...(g ? { groupId: g.groupId, groupHash: g.groupHash, candidateSha: g.candidateSha, verifiedBaseSha: g.verifiedBaseSha, deliveryBranchName: g.deliveryBranchName, deliveryAttempt: g.deliveryAttempt ?? 0 } : {}),
+    ...(run.prProvider ? { provider: run.prProvider } : {}), ...(run.prRepo ? { repository: run.prRepo } : {}), ...(run.prRemote ? { remote: run.prRemote } : {}),
+  };
+  const isBound = (json: string | null | undefined): boolean => {
+    if (!json) return true; // It does not say. The run asks again when that is not enough
+    try {
+      const said = JSON.parse(json) as Record<string, unknown>;
+      return Object.entries(binding).every(([field, value]) => value === undefined || value === null || said[field] === undefined || said[field] === value);
+    } catch {
+      return false;
+    }
+  };
+  const approval = approvals.findLast((a) => Object.entries(wanted).every(([field, value]) => ((a as unknown as Record<string, unknown>)[field] ?? null) === (value ?? null)) && isBound(a.bindingJson));
+  if (!approval || !isValidHumanActor(approval.actor)) return "none";
+  return hasExpired(approval, now, maxTtlHours) ? "expired" : "current";
+}
+
+const nextCommandsOf = (snapshot: GoalStoreSnapshot, now: Date, maxTtlHours?: number): string[] => [...new Set(nextStepsOf(snapshot, now, maxTtlHours).map((step) => step.command))];
+
 /** What a person can do now, the most likely first. Never one that would be refused as far as the database says. */
-function nextCommandsOf(snapshot: GoalStoreSnapshot, now: Date): string[] {
-  const { run, approvals } = snapshot;
+export function nextStepsOf(snapshot: GoalStoreSnapshot, now: Date, maxTtlHours?: number): NextStep[] {
+  const { run } = snapshot;
   if (!run) return [];
   const id = inShell(run.goalId);
   const groups = currentGroups(snapshot).filter((g) => !isRepairRow(g));
-  const resume = `sdd goal resume ${id}`;
-  const approve = (gate: string, groupId?: string) => `sdd goal approve --id ${id} --gate ${inShell(gate)}${groupId ? ` --group ${inShell(groupId)}` : ""} --actor <name>`;
-  const steer = (groupId?: string) => `sdd goal steer ${id} --note "<guidance>"${groupId ? ` --group ${inShell(groupId)}` : ""}`;
+  const resumeCommand = `sdd goal resume ${id}`;
+  const resume: NextStep = { command: resumeCommand };
+  const about = (groupId?: string) => (groupId ? { groupId } : {});
+  const approve = (gate: string, groupId?: string): NextStep => {
+    const group = groupId ? currentGroups(snapshot).find((g) => g.groupId === groupId) : undefined;
+    const sha = gate === "gate_plan" ? null : gate === "gate_group_oversize" ? group?.headSha : groupId ? group?.candidateSha : isMerged ? run.mergedSha : run.candidateSha;
+    return {
+      command: `sdd goal approve --id ${id} --gate ${inShell(gate)}${groupId ? ` --group ${inShell(groupId)}` : ""} --actor <name>`, ...about(groupId), gate, ...(sha ? { sha } : {}),
+      question: gate.startsWith("outcome:") ? "Does this outcome look right?" : (QUESTIONS[gate] ?? "Approve it?"),
+    };
+  };
+  const steer = (groupId?: string): NextStep => ({ command: `sdd goal steer ${id} --note "<guidance>"${groupId ? ` --group ${inShell(groupId)}` : ""}`, ...about(groupId) });
   const isMerged = run.deliveryPhase === "post_merge_verifying" || run.deliveryPhase === "delivered";
   if (run.status === "PLAN_GATE") return [approve("gate_plan"), resume];
   if (run.status === "PAUSED") return [resume]; // The operator stopped it. Why is in `problemDetail`
   if (run.status === "VERIFIED") return [approve(run.deliveryMode === "mode_b_pr" ? "gate_open_pr" : "gate_6_promote"), resume];
   if (!isHaltedGoal(run.status)) return [];
-  if (run.status === "BUDGET_EXCEEDED") return [`${resume} --max-cost <usd>`];
+  if (run.status === "BUDGET_EXCEEDED") return [{ command: `${resumeCommand} --max-cost <usd>` }];
   if (run.status === "PAUSED_VENDOR_LIMIT" || run.status === "ENVIRONMENT_FAILURE") return [resume];
 
-  const commands: string[] = [];
+  const steps: NextStep[] = [];
   const detail = run.problemDetail ?? "";
   if (run.deliveryMode === "mode_a_prs") {
     for (const g of groups) {
       if (g.deliveryPhase === "merged") continue;
       if (g.deliveryProblemCode && ["PR_CLOSED", "PR_MISSING", "PR_AMBIGUOUS", "PR_HEAD_DIVERGED", "PR_TARGET_MISMATCH", "MERGED_INTO_WRONG_TARGET"].includes(g.deliveryProblemCode)) {
-        commands.push(`sdd goal reopen ${id} --group ${inShell(g.groupId)}`);
+        steps.push({ command: `sdd goal reopen ${id} --group ${inShell(g.groupId)}`, groupId: g.groupId });
       } else if (!g.deliveryProblemCode && (g.deliveryPhase === "verified_ready" || g.deliveryPhase === "publishing" || g.deliveryPhase === "retarget_pending")) {
-        const approval = approvals.findLast((a) => a.gateId === "gate_open_pr" && a.groupId === g.groupId && a.candidateSha === g.candidateSha && a.planRevision === g.planRevision && a.verifiedBaseSha === g.verifiedBaseSha);
-        if (!approval || hasExpired(approval, now) || g.deliveryPhase === "retarget_pending") commands.push(approve("gate_open_pr", g.groupId));
-      } else if (g.deliveryProblemCode?.startsWith("OUTCOME_") && !isMerged) commands.push(steer(g.groupId));
+        if (g.deliveryPhase === "retarget_pending" || handoffApprovalState(snapshot, g, now, maxTtlHours) !== "current") steps.push(approve("gate_open_pr", g.groupId));
+      } else if (g.deliveryProblemCode?.startsWith("OUTCOME_") && !isMerged) steps.push(steer(g.groupId));
     }
     // As the goal asks for it, with the id of the outcome
-    for (const [, gate, groupId] of detail.matchAll(/--gate (outcome:\S+)(?: --group (\S+))? --actor/g)) commands.push(approve(gate, groupId));
+    for (const [, gate, groupId] of detail.matchAll(/--gate (outcome:\S+)(?: --group (\S+))? --actor/g)) steps.push(approve(gate, groupId));
   } else {
     if (isAboutSignoff(run)) {
       const [, outcomes = ""] = /outcome\(s\): (.+?)\.?$/.exec(detail) ?? /\bfor: (.+?)\.?$/.exec(detail) ?? [];
-      commands.push(...outcomes.split(", ").filter(Boolean).map((outcome) => approve(`outcome:${outcome}`)));
+      steps.push(...outcomes.split(", ").filter(Boolean).map((outcome) => approve(`outcome:${outcome}`)));
     }
-    if (run.deliveryPhase === "pr_open" && run.problemCode) commands.push(`sdd goal reopen ${id}`);
+    if (run.deliveryPhase === "pr_open" && run.problemCode) steps.push({ command: `sdd goal reopen ${id}` });
   }
   if (IS_OVERSIZE.test(detail)) {
     // Also a repair, which is approved like a group
     const paused = currentGroups(snapshot).filter((g) => g.status === "executing" && g.headSha && g.engine === "direct-fix");
     const named = paused.filter((g) => detail.includes(`'${g.groupId}'`));
-    commands.push(...(named.length > 0 ? named : paused).map((g) => approve("gate_group_oversize", g.groupId)));
-  } else if (/--max-base-refreshes\b/.test(detail)) commands.push(`${resume} --max-base-refreshes <n>`);
-  else if (commands.length === 0 && run.problemCode && !isMerged && run.deliveryPhase !== "pr_open") commands.push(steer());
-  return [...new Set([...commands, resume])];
+    steps.push(...(named.length > 0 ? named : paused).map((g) => approve("gate_group_oversize", g.groupId)));
+  } else if (/--max-base-refreshes\b/.test(detail)) steps.push({ command: `${resumeCommand} --max-base-refreshes <n>` });
+  else if (steps.length === 0 && run.problemCode && !isMerged && run.deliveryPhase !== "pr_open") steps.push(steer());
+  return [...steps, resume];
 }
 
 function describeGroup(g: GoalGroupRecord): EscalationDossierGroup {
@@ -537,7 +609,7 @@ export function buildEscalationDossier({ rootDir, projectId, goalId, snapshot = 
       id: n.id, groupId: cleanOrNull(n.groupId), actor: clean(n.actor), note: clean(n.note), consumedByGroup: cleanOrNull(n.consumedByGroup), createdAt: n.createdAt,
     })),
     toolRuns: toolRunsOf(rootDir, run),
-    nextCommands: nextCommandsOf(snapshot, now).map((command) => clean(command)),
+    nextCommands: nextCommandsOf(snapshot, now, approvalTtlOfGoal(rootDir, run.goalId)).map((command) => clean(command)),
   };
 }
 

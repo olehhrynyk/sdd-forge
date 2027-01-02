@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // GENERATED STANDALONE SKILL BUNDLE (IMP-022) — DO NOT HAND-EDIT.
 // Rebuild & verify with: bun run qa:bundle && bun run qa:bundle:check
-// source-sha256: ec4f19164625a6c59d9470356c4189bcb9fd0ef87208bbc6b017a40897ec9b8f
-// body-sha256: a3b671ec6605149f14be7406a3e94f58887ce49083ae7e2359f8455ca8aef4d8
+// source-sha256: 21f70c3546b93c3d4d91f1ab750917c396d3c460c57aafe33d587e53dceed8b2
+// body-sha256: 83a2b03838a0f9fadf54530016abe85ed5470bd391ed245b199e9cf4c5b98ba5
 // bun-version: 1.3.14
 // @bun
 
@@ -5836,6 +5836,7 @@ function writeVerifiedQaFindingReplay(reportRootAbs, runTag, finding, quota) {
   return artifacts;
 }
 function preparePlaywrightRecordingInvocation(pwBin, specAbs, pendingDirAbs, opts) {
+  const mode = opts.retainOnPass ? "on" : "retain-on-failure";
   fs14.mkdirSync(pendingDirAbs, { recursive: true });
   const args = [pwBin, "test", specAbs, "--reporter=line", "--retries=0", `--output=${pendingDirAbs}`];
   if (opts.recordVideo) {
@@ -5844,15 +5845,15 @@ function preparePlaywrightRecordingInvocation(pwBin, specAbs, pendingDirAbs, opt
   retries: 0,
   outputDir: ${JSON.stringify(pendingDirAbs)},
   use: {
-    video: "retain-on-failure",
-    trace: "retain-on-failure",
+    video: "${mode}",
+    trace: "${opts.retainOnPass && !opts.recordTrace ? "off" : mode}",
   },
 };
 `;
     fs14.writeFileSync(cfgPath, cfgBody, "utf8");
     args.push(`--config=${cfgPath}`);
   } else if (opts.recordTrace) {
-    args.push("--trace=retain-on-failure");
+    args.push(`--trace=${mode}`);
   }
   return args;
 }
@@ -7394,6 +7395,7 @@ async function runQaSurfaces(options, pending) {
   const recordVideo = Boolean(options.recordVideo) && isLocalOrDisposableExplicit;
   const recordTrace = Boolean(options.recordTrace) && isLocalOrDisposableExplicit;
   const recordEvidence = recordVideo || recordTrace;
+  const retainOnPass = recordEvidence && Boolean(options.retainOnPass);
   const minReproRuns = Math.max(1, Math.min(5, fileCfg.min_repro_runs ?? 2));
   const budgets = {
     maxRequests: Math.max(1, fileCfg.budgets?.max_requests ?? 200),
@@ -7463,6 +7465,7 @@ async function runQaSurfaces(options, pending) {
   const defaultReportDir = detected.isSddProject ? ".sdd/audit/qa" : ".qa-reports";
   let resolvedReportRootAbs;
   let playwrightPendingDirAbs;
+  let passedPendingDirAbs;
   if (options.writeReports !== false || recordEvidence) {
     const preCheck = resolveConfinedRepoPath(absRoot, options.outDir ?? defaultReportDir, options.outDir ? "--out" : "output.dir");
     if (!preCheck.ok) {
@@ -7782,7 +7785,8 @@ async function runQaSurfaces(options, pending) {
               pending.dirs.add(runPendingDir);
               cmd = preparePlaywrightRecordingInvocation(pwBin, specConfined.absPath, runPendingDir, {
                 recordTrace,
-                recordVideo
+                recordVideo,
+                retainOnPass
               });
             }
             const qaBaseEnv = {
@@ -7805,7 +7809,7 @@ async function runQaSurfaces(options, pending) {
                 containerSpec,
                 "--reporter=line",
                 "--retries=0",
-                ...runPendingDir ? ["--output=/tmp/pw-out", ...recordTrace || recordVideo ? ["--trace=retain-on-failure"] : []] : []
+                ...runPendingDir ? ["--output=/tmp/pw-out", ...recordTrace || recordVideo ? [`--trace=${retainOnPass ? "on" : "retain-on-failure"}`] : []] : []
               ];
               if (runPendingDir)
                 fs16.mkdirSync(runPendingDir, { recursive: true });
@@ -7845,7 +7849,9 @@ async function runQaSurfaces(options, pending) {
               });
             }
             if (proc.exitCode === 0) {
-              if (runPendingDir && fs16.existsSync(runPendingDir)) {
+              if (retainOnPass)
+                passedPendingDirAbs = runPendingDir;
+              else if (runPendingDir && fs16.existsSync(runPendingDir)) {
                 fs16.rmSync(runPendingDir, { recursive: true, force: true });
               }
               return { passed: true };
@@ -7876,6 +7882,8 @@ async function runQaSurfaces(options, pending) {
               }
             };
           });
+          if (!passed)
+            passedPendingDirAbs = undefined;
           if (!passed && rawFindings.at(-1)?.reproPassed === 0 && latestFailedPendingDir) {
             playwrightPendingDirAbs = latestFailedPendingDir;
           } else if (latestFailedPendingDir && fs16.existsSync(latestFailedPendingDir)) {
@@ -8160,6 +8168,11 @@ async function runQaSurfaces(options, pending) {
       pruneEvidenceDirectory(evidenceRoot);
     }
   }
+  let passEvidence;
+  if (passedPendingDirAbs && resolvedReportRootAbs) {
+    passEvidence = promotePlaywrightArtifacts(resolvedReportRootAbs, passedPendingDirAbs, `run-${Date.now()}-${pending.runId.slice(-8)}`, "playwright-passed", createEvidenceQuotaState());
+    pruneEvidenceDirectory(ensureSelfGitignoredEvidenceDir(resolvedReportRootAbs, { cleanPending: false }));
+  }
   let jsonPath;
   let mdPath;
   if (options.writeReports !== false) {
@@ -8201,7 +8214,7 @@ async function runQaSurfaces(options, pending) {
     fs16.writeFileSync(mdPath, renderQaFindingsMarkdown(report) + `
 `, "utf8");
   }
-  return { report, jsonPath, mdPath };
+  return { report, jsonPath, mdPath, ...passEvidence ? { passEvidence } : {} };
 }
 
 // src/qa-cli.ts
@@ -8215,7 +8228,8 @@ var QA_BOOLEAN_FLAGS = new Set([
   "allow-mcp-exec",
   "allow-external-evals",
   "record-video",
-  "record-trace"
+  "record-trace",
+  "retain-on-pass"
 ]);
 function parseStrictBooleanFlag(name, raw) {
   if (raw === undefined)
@@ -8297,7 +8311,7 @@ async function runQaCli(argv, opts = {}) {
   const rootFlag = typeof flags.root === "string" ? flags.root : undefined;
   const qaRoot = rootFlag ? path16.resolve(rawCwd, rootFlag) : rawCwd;
   if (flags.help === true || qaAction === "help" || qaAction === "-h") {
-    console.log(`Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--auth-env <ENV>] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--record-video --env <local|disposable>] [--record-trace --env <local|disposable>] [--sandbox <host|docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <img@sha256:...>] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`);
+    console.log(`Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--auth-env <ENV>] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--record-video --env <local|disposable>] [--record-trace --env <local|disposable>] [--retain-on-pass] [--sandbox <host|docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <img@sha256:...>] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`);
     return 0;
   }
   if (qaAction === "self-test") {
@@ -8470,6 +8484,10 @@ dimensions:
       console.error("Refusing --record-video / --record-trace without explicit operator confirmation '--env local' or '--env disposable' (always blocked on staging/production).");
       return 1;
     }
+    if (flags["retain-on-pass"] === true && !recordVideoFlag && !recordTraceFlag) {
+      console.error("Refusing --retain-on-pass without --record-video or --record-trace: nothing would be recorded.");
+      return 1;
+    }
     const mergedCfg = {
       ...baseCfg,
       ...cliEnv ? { environment: cliEnv } : {},
@@ -8552,6 +8570,7 @@ dimensions:
       allowExternalEvals: flags["allow-external-evals"] === true,
       recordVideo: recordVideoFlag,
       recordTrace: recordTraceFlag,
+      retainOnPass: flags["retain-on-pass"] === true,
       sandboxMode: rawSandbox,
       sandboxRuntime: rawRuntime,
       sandboxImage: typeof flags["sandbox-image"] === "string" ? flags["sandbox-image"] : undefined,
@@ -8571,6 +8590,8 @@ dimensions:
         console.log(`  JSON     : ${res.jsonPath}`);
       if (res.mdPath)
         console.log(`  Markdown : ${res.mdPath}`);
+      for (const clip of res.passEvidence ?? [])
+        console.log(`  Recorded : ${clip.path} (passed)`);
       const untested = untestedQaChecks(res.report);
       for (const s of [...untested, ...res.report.skippedSurfaces.filter((s2) => !s2.required)]) {
         console.log(`  ${s.required ? "UNTESTED " : "Skipped  "}: [${s.surface}${s.adapter ? `/${s.adapter}` : ""}] ${s.reason}`);

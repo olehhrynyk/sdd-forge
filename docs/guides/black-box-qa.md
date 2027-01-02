@@ -175,7 +175,7 @@ bun run qa run -- --root /path/to/repo --config qa-target.yaml --env local --all
 ```
 
 - **Zero-dep built-in replay everywhere:** Every `2/2` verified finding emits `repro.cast` (standard asciicast v2) + a self-contained offline `replay.html` (`Content-Security-Policy: default-src 'none'`, fully scrubbed by `redactQaText()`).
-- **Playwright UI traces & video:** `--record-trace` passes `--retries=0 --trace=retain-on-failure`; `--record-video` wraps Playwright in a temporary config with `video: "retain-on-failure"`. Pending captures for passing or flaky (`1/2`) probes are deleted immediately.
+- **Playwright UI traces & video:** `--record-trace` passes `--retries=0 --trace=retain-on-failure`; `--record-video` wraps Playwright in a temporary config with `video: "retain-on-failure"`. Pending captures for passing or flaky (`1/2`) probes are deleted immediately. With `--retain-on-pass` next to one of them, what passed is recorded and kept too; a flaky one still is not.
 - **Self-gitignored & bounded:** `<reportDir>/evidence/.gitignore` (`*`) is written automatically so `git add -A` never stages evidence; artifacts are capped at 50 MB each, 200 MB total, and the latest 5 runs. Each run stages its captures in folders of its own (`evidence/.pending/<run>/<probe>/`) and removes only those, so runs that share a report folder do not delete each other's recordings; what a crashed run left is removed by the next one. Repo `qa-target.yaml` keys `record_video` / `record_trace` are ignored with a `security_fence` notice.
 - **Privacy disclaimer:** Browser video (`.webm`) and trace screenshots contain raw pixels that cannot be mechanically redacted (`redaction: "unredactable-pixels"`). Use synthetic local test data only.
 

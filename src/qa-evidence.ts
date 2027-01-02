@@ -544,23 +544,25 @@ export function writeVerifiedQaFindingReplay(
 /**
  * Prepares isolated Playwright CLI recording args (`--trace=retain-on-failure`, `--retries=0`,
  * `--output=<pendingDir>`, plus an isolated ephemeral wrapper config enabling `video: "retain-on-failure"`
- * when `recordVideo` is true) without mutating the target repo's own `playwright.config.*`.
+ * when `recordVideo` is true) without mutating the target repo's own `playwright.config.*`. With `retainOnPass` the mode is
+ * `on`, so what passes is recorded too.
  */
 export function preparePlaywrightRecordingInvocation(
   pwBin: string,
   specAbs: string,
   pendingDirAbs: string,
-  opts: { recordTrace: boolean; recordVideo: boolean },
+  opts: { recordTrace: boolean; recordVideo: boolean; retainOnPass?: boolean },
 ): string[] {
+  const mode = opts.retainOnPass ? "on" : "retain-on-failure";
   fs.mkdirSync(pendingDirAbs, { recursive: true });
   const args = [pwBin, "test", specAbs, "--reporter=line", "--retries=0", `--output=${pendingDirAbs}`];
   if (opts.recordVideo) {
     const cfgPath = path.join(pendingDirAbs, "pw-sdd-record.config.mjs");
-    const cfgBody = `export default {\n  retries: 0,\n  outputDir: ${JSON.stringify(pendingDirAbs)},\n  use: {\n    video: "retain-on-failure",\n    trace: "retain-on-failure",\n  },\n};\n`;
+    const cfgBody = `export default {\n  retries: 0,\n  outputDir: ${JSON.stringify(pendingDirAbs)},\n  use: {\n    video: "${mode}",\n    trace: "${opts.retainOnPass && !opts.recordTrace ? "off" : mode}",\n  },\n};\n`;
     fs.writeFileSync(cfgPath, cfgBody, "utf8");
     args.push(`--config=${cfgPath}`);
   } else if (opts.recordTrace) {
-    args.push("--trace=retain-on-failure");
+    args.push(`--trace=${mode}`);
   }
   return args;
 }

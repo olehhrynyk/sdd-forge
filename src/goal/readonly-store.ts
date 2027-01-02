@@ -87,15 +87,82 @@ const stampOf = (file: string): FileStamp | null => {
 const sameStamp = (a: FileStamp | null, b: FileStamp | null): boolean =>
   a === b || (a !== null && b !== null && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.ino === b.ino);
 
+const WAL_HEADER_BYTES = 32;
+const WAL_FRAME_HEADER_BYTES = 24;
+
+/**
+ * The database with everything that is committed in its `-wal` file, put together in memory: what SQLite itself does when it
+ * opens both, without a file, a lock or a connection that could write. SQLite cannot do that on a live database, because it
+ * makes the `-shm` file anew when the last writer has just removed it. As there, a frame counts only with the salts of the
+ * file and the right running checksum, and only up to the last one that ends a transaction. Null: the file cannot be read so.
+ */
+export function replayWalInMemory(dbBytes: Uint8Array, walBytes: Uint8Array): Buffer | null {
+  const wal = Buffer.from(walBytes.buffer, walBytes.byteOffset, walBytes.byteLength);
+  const main = Buffer.from(dbBytes);
+  if (wal.length < WAL_HEADER_BYTES) return main; // Nothing was ever committed to it
+  const magic = wal.readUInt32BE(0);
+  const pageSize = wal.readUInt32BE(8);
+  if ((magic !== 0x377f0682 && magic !== 0x377f0683) || wal.readUInt32BE(4) !== 3_007_000 || pageSize < 512 || pageSize > 65_536 || (pageSize & (pageSize - 1)) !== 0) return null;
+  if ((main.readUInt16BE(16) === 1 ? 65_536 : main.readUInt16BE(16)) !== pageSize) return null;
+  const wordAt = magic === 0x377f0683 ? (at: number) => wal.readUInt32BE(at) : (at: number) => wal.readUInt32LE(at);
+  let s0 = 0;
+  let s1 = 0;
+  const add = (from: number, to: number) => {
+    for (let at = from; at < to; at += 8) {
+      s0 = (s0 + wordAt(at) + s1) >>> 0;
+      s1 = (s1 + wordAt(at + 4) + s0) >>> 0;
+    }
+  };
+  const isNext = (at: number): boolean => wal.readUInt32BE(at) === s0 && wal.readUInt32BE(at + 4) === s1;
+  add(0, 24);
+  if (!isNext(24)) return null;
+
+  const committed = new Map<number, number>();
+  let open = new Map<number, number>();
+  let pages = 0;
+  for (let at = WAL_HEADER_BYTES; at + WAL_FRAME_HEADER_BYTES + pageSize <= wal.length; at += WAL_FRAME_HEADER_BYTES + pageSize) {
+    const data = at + WAL_FRAME_HEADER_BYTES;
+    if (!wal.subarray(at + 8, at + 16).equals(wal.subarray(16, 24))) break; // Left over from before the file was begun anew
+    add(at, at + 8);
+    add(data, data + pageSize);
+    const page = wal.readUInt32BE(at);
+    if (!isNext(at + 16) || page === 0) break;
+    open.set(page, data);
+    const size = wal.readUInt32BE(at + 4);
+    if (size === 0) continue;
+    for (const [number, from] of open) committed.set(number, from);
+    open = new Map();
+    pages = size;
+  }
+  if (pages === 0) return main;
+  const whole = Buffer.alloc(pages * pageSize);
+  main.copy(whole, 0, 0, Math.min(main.length, whole.length));
+  for (const [number, from] of committed) if (number <= pages) wal.copy(whole, (number - 1) * pageSize, from, from + pageSize);
+  return whole;
+}
+
+/** In memory, and marked as a database without a `-wal` file, so that SQLite does not look for one. */
+function openInMemory(bytes: Buffer): Database {
+  bytes[18] = 1;
+  bytes[19] = 1;
+  return Database.deserialize(bytes, { readonly: true });
+}
+
+export interface SnapshotOptions {
+  /** Makes no file at all, also no private copy in the temporary folder, and opens nothing that could write. */
+  noTempCopy?: boolean;
+}
+
 /**
  * Opens a consistent snapshot of `dbPath` WITHOUT EVER allowing SQLite to create `-wal` or `-shm` sidecars next to the
  * live file (closing the TOCTOU race where the last writer unlinks sidecars right before `open`).
  * - Rollback-journal DBs (header byte 18 !== 2) open directly `{ readonly: true }` (SQLite never creates sidecars for them).
  * - WAL-mode DBs with no WAL frames are deserialized directly in memory (header bytes 18/19 flipped to 1).
  * - WAL-mode DBs with active WAL frames are copied atomically (verified by before/after stat stamps + `PRAGMA quick_check`)
- *   into a private temp dir and opened there, never touching the live goal state directory.
+ *   into a private temp dir and opened there, never touching the live goal state directory. With `noTempCopy` they are
+ *   put together in memory instead, and what cannot be read that way is an error.
  */
-function openSnapshotDatabase(dbPath: string): { db: Database; cleanup: () => void } {
+function openSnapshotDatabase(dbPath: string, { noTempCopy = false }: SnapshotOptions = {}): { db: Database; cleanup: () => void } {
   const walPath = `${dbPath}-wal`;
   const shmPath = `${dbPath}-shm`;
   for (let tries = 0; tries < READ_TRIES; tries++) {
@@ -120,6 +187,7 @@ function openSnapshotDatabase(dbPath: string): { db: Database; cleanup: () => vo
 
     // Non-WAL database (or too small/corrupt to be WAL): open read-only directly; SQLite creates no sidecars.
     if (dbBytes.length < 100 || dbBytes[18] !== 2) {
+      if (noTempCopy && walBytes) throw new Error("its '-wal' file does not belong to it");
       const db = new Database(dbPath, { readonly: true });
       return { db, cleanup: () => db.close() };
     }
@@ -132,10 +200,19 @@ function openSnapshotDatabase(dbPath: string): { db: Database; cleanup: () => vo
 
     if (!walBytes || walBytes.length === 0) {
       // Cleanly checkpointed WAL DB: flip journal mode bytes to rollback in memory and deserialize directly.
-      dbBytes[18] = 1;
-      dbBytes[19] = 1;
-      const db = Database.deserialize(dbBytes, { readonly: true });
+      const db = openInMemory(dbBytes);
       return { db, cleanup: () => db.close() };
+    }
+
+    if (noTempCopy) {
+      const replayed = replayWalInMemory(dbBytes, walBytes);
+      if (!replayed) throw new Error("it has changes in its '-wal' file that cannot be read without opening it for writing");
+      const db = openInMemory(replayed);
+      const check = db.query("PRAGMA quick_check(1)").get() as { quick_check?: string } | null;
+      if (check?.quick_check === "ok") return { db, cleanup: () => db.close() };
+      db.close();
+      if (tries + 1 < READ_TRIES) continue;
+      throw new Error(`snapshot integrity check failed: ${check?.quick_check ?? "unknown"}`);
     }
 
     // Active WAL DB with live frames: replay safely inside a private temp dir (zero writes in live goal state dir!).
@@ -218,14 +295,15 @@ function readSnapshot(db: Database, goalId: string): GoalStoreSnapshot {
 }
 
 /** All of a goal's database as it was at one moment, also while a run writes to it. Whatever goes wrong is a result and no error. */
-export function readGoalStoreSnapshot(rootDir: string, projectId: string, goalId: string): GoalStoreRead {
+export function readGoalStoreSnapshot(rootDir: string, projectId: string, goalId: string, opts: SnapshotOptions = {}): GoalStoreRead {
   let cleanup: (() => void) | undefined;
   try {
     const dbPath = resolveGoalDbPathReadonly(rootDir, projectId, goalId);
     if (!fs.existsSync(dbPath)) return { ok: false, reason: "not_found" };
-    const opened = openSnapshotDatabase(dbPath);
+    const opened = openSnapshotDatabase(dbPath, opts);
     cleanup = opened.cleanup;
     const { db } = opened;
+    if (opts.noTempCopy) db.exec("PRAGMA query_only = ON;");
     db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`);
     db.exec("BEGIN DEFERRED;"); // Every query below sees the same state
     try {

@@ -42,6 +42,7 @@ const QA_BOOLEAN_FLAGS = new Set([
   "allow-external-evals",
   "record-video",
   "record-trace",
+  "retain-on-pass",
 ]);
 
 export function parseStrictBooleanFlag(name: string, raw: string | boolean | undefined): { ok: true; value: boolean } | { ok: false; error: string } {
@@ -119,7 +120,7 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
 
   if (flags.help === true || qaAction === "help" || qaAction === "-h") {
     console.log(
-      `Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--auth-env <ENV>] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--record-video --env <local|disposable>] [--record-trace --env <local|disposable>] [--sandbox <host|docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <img@sha256:...>] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`,
+      `Usage: ${programLabel} <detect|run|mcp|self-test> [--root <dir>] [--config <qa-target.yaml>] [--ui-url <url>] [--api-url <url>] [--openapi <file>] [--db <path>] [--db-engine <sqlite|postgres|mysql|duckdb|mcp>] [--dsn-env <ENV>] [--odcs <file>] [--mcp-server <name>] [--mcp-tool <name>] [--semantic-model <f1,f2>] [--ai-url <url>] [--ai-cases <jsonl>] [--ai-import <jsonl>] [--out <dir>] [--report <file>] [--allow-hosts <h1,h2>] [--allow-non-local] [--auth-env <ENV>] [--allow-mutations --env <local|disposable>] [--allow-external-runners] [--allow-mcp-exec] [--allow-mcp-env <V1,V2>] [--allow-external-evals] [--record-video --env <local|disposable>] [--record-trace --env <local|disposable>] [--retain-on-pass] [--sandbox <host|docker|podman>] [--sandbox-runtime <runc|runsc>] [--sandbox-image <img@sha256:...>] [--env <local|disposable|staging|production>] [--min-repro <n>] [--strict] [--json]`,
     );
     return 0;
   }
@@ -352,6 +353,11 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
       return 1;
     }
 
+    if (flags["retain-on-pass"] === true && !recordVideoFlag && !recordTraceFlag) {
+      console.error("Refusing --retain-on-pass without --record-video or --record-trace: nothing would be recorded.");
+      return 1;
+    }
+
     const mergedCfg: QaTargetConfig = {
       ...baseCfg,
       ...(cliEnv ? { environment: cliEnv } : {}),
@@ -463,6 +469,7 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
       allowExternalEvals: flags["allow-external-evals"] === true,
       recordVideo: recordVideoFlag,
       recordTrace: recordTraceFlag,
+      retainOnPass: flags["retain-on-pass"] === true,
       sandboxMode: rawSandbox as SandboxEngineMode | undefined,
       sandboxRuntime: rawRuntime as SandboxRuntimeMode | undefined,
       sandboxImage: typeof flags["sandbox-image"] === "string" ? flags["sandbox-image"] : undefined,
@@ -485,6 +492,7 @@ export async function runQaCli(argv: string[], opts: QaCliOptions = {}): Promise
       );
       if (res.jsonPath) console.log(`  JSON     : ${res.jsonPath}`);
       if (res.mdPath) console.log(`  Markdown : ${res.mdPath}`);
+      for (const clip of res.passEvidence ?? []) console.log(`  Recorded : ${clip.path} (passed)`);
       const untested = untestedQaChecks(res.report);
       for (const s of [...untested, ...res.report.skippedSurfaces.filter((s) => !s.required)]) {
         console.log(`  ${s.required ? "UNTESTED " : "Skipped  "}: [${s.surface}${s.adapter ? `/${s.adapter}` : ""}] ${s.reason}`);

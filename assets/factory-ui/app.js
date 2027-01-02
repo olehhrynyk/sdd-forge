@@ -315,6 +315,10 @@
     document.getElementById("tab-replay-count").textContent = String(snap.timelines.length);
     document.getElementById("tab-spend-count").textContent = String(((snap.spend || {}).running || []).length);
     document.getElementById("tab-goals-count").textContent = String((snap.goals || []).length);
+    const needsYou = (snap.goals || []).flatMap((g) => g.board || []).filter((c) => c.column === "needs_you").length;
+    const needsYouBadge = document.getElementById("tab-goals-needs-you");
+    needsYouBadge.textContent = needsYou + " need you";
+    needsYouBadge.hidden = needsYou === 0;
     document.getElementById("tab-problems-count").textContent = String(new Set((snap.problems || []).flatMap((p) => (p.summary ? p.summary.problems.map((x) => x.code) : []))).size);
   }
 

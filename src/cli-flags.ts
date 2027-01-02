@@ -24,6 +24,8 @@ interface CommandFlags {
  */
 const GOAL_SWITCHES = ["json", "allow-same-vendor-review", "no-proof-cache", "architect", "ack-baseline-pass", "allow-pin-update", "auto-resolve-conflicts", "queue-ablations", "ablate-all", "write-inbox", "unattended", "dry-run"] as const;
 export type GoalSwitch = (typeof GOAL_SWITCHES)[number];
+/** Of `sdd factory garden`. One of them starts another program, so `--ast-grep=false` must not switch it on. */
+const GARDEN_SWITCHES = ["emit-plan", "propose-rules", "ast-grep", "json"] as const;
 /** On when it is left out, so its value is read exactly in every command that has it. */
 const TIE_BREAKER = "review-tie-breaker";
 
@@ -73,7 +75,7 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
       "verifier-driver", "model", "effort", "preset", "max-cost", "max-cost-usd", "max-base-refreshes", "max-parallel",
       "gate", "actor", "note", "command", "pin", "reporter-kind", "reporter-out", "test-ids",
       "delivery", "provider", "remote", "group", "allow-manifests", "allow-lockfile-hash", "observer-mode", "record-evidence", "stop-at",
-      "days", "expires-in", "max-runs-24h", "max-cost-24h", "event", "secret-env", "signature", "token", "delivery-id", "event-type", "host", "port", "resolver", ...CONTAINMENT,
+      "days", "write", "expect-sha", "expires-in", "max-runs-24h", "max-cost-24h", "event", "secret-env", "signature", "token", "delivery-id", "event-type", "host", "port", "resolver", ...CONTAINMENT,
     ],
     toggle: [...GOAL_SWITCHES, TIE_BREAKER],
   },
@@ -95,27 +97,27 @@ const COMMAND_FLAGS: Record<string, CommandFlags> = {
 export const ALL_FLAGS = new Set<string>([
   "ablate", "ablate-all", "ack-baseline-pass", "actor", "all", "all-pending", "all-skills", "allow-actions", "allow-guardrail-edit",
   "allow-lockfile-hash", "allow-manifests", "allow-pin-update", "allow-same-vendor-review", "allow-unknown",
-  "answerer-driver", "answers-json", "apply", "approve", "architect", "auto-approve", "auto-resolve-conflicts", "autonomous", "base", "cache-dir",
+  "answerer-driver", "answers-json", "apply", "approve", "architect", "ast-grep", "auto-approve", "auto-resolve-conflicts", "autonomous", "base", "cache-dir",
   "catalog", "check", "command", "context-graph", "continue", "contract", "control", "critique", "dag", "dag-out", "days", "db", "delivery", "delivery-id", "domain", "done",
-  "driver", "dry-run", "effort", "emit-constraints", "emit-plan", "engine", "event", "event-type", "expires-in", "export", "factory", "factory-runner", "file",
+  "driver", "dry-run", "effort", "emit-constraints", "emit-plan", "engine", "event", "event-type", "expect-sha", "expires-in", "export", "factory", "factory-runner", "file",
   "fixtures", "force", "from", "gate", "goal", "group", "hook", "host", "id", "if-changed", "implementer-driver", "incidents",
   "init-template", "initiative", "initiatives", "install-hook", "isolation", "json", "judge-driver", "live", "max-base-refreshes", "max-concurrent",
   "max-cost", "max-cost-24h", "max-cost-usd", "max-parallel", "max-proposals", "max-runs-24h", "max-tokens", "max-usd", "max-workers", "min-runs", "min-score", "model",
   "name", "no-audit", "no-cache", "no-proof-cache", "no-run", "no-sessions", "note", "observer-mode", "offline", "open", "out", "overwrite", "pack", "packs", "path", "pin", "pinned",
-  "port", "pr", "preflight", "preset", "private", "profile", "project", "propose-deprecate", "provider", "qa-mode", "queue-ablations", "quiet", "reason", "record-evidence", "refresh",
+  "port", "pr", "preflight", "preset", "private", "profile", "project", "propose-deprecate", "propose-rules", "provider", "qa-mode", "queue-ablations", "quiet", "reason", "record-evidence", "refresh",
   "remote", "remote-node", "replace-existing", "reporter-kind", "reporter-out", "requirements", "resolver", "review-phases", TIE_BREAKER, "reviewer-driver", "root", "rung", "runtimes", "sandbox",
   "sandbox-image", "sandbox-runtime", "schemas", "scope", "scout-hook", "scout-skills", "secret-env", "self-improve", "signature", "silence-timeout", "sizes",
   "skeptic-driver", "skill-scout", "skip-disk", "skip-gatekeepers", "source", "sources", "spec-engine",
   "spec-engines", "stage", "staged", "status", "stdin", "stop-at", "strict", "tags", "target", "task", "test-ids", "text", "timeout",
   "title", "token", "ts", "type", "unattended", "undo-tier", "update-baseline", "upgrade", "url", "use", "vcs", "vcs-transport",
-  "verifier-driver", "web", "write-inbox", "yes",
+  "verifier-driver", "web", "write", "write-inbox", "yes",
   // Of `reconcile`
   "run", "ledger", "started", "finished", "mode", "table", "slices", "freeze-ms", "notes", "rule", "by", "because", "inventory", "lineage",
   "deps", "sf-lineage", "get-lineage", "dbt", "odcs", "manual", "impact", "loader-config", "freeze-window", "rollback-plan", "rehearsal", "allow-values", "mapping", "cut-off", "reladiff",
 ]);
 
 /** These never take a value, so the word after them is an argument: `sdd fix --no-run "Wrong total"`. */
-export const SWITCHES = new Set(["no-run", "done", "yes", "dry-run", "continue", "private", "rehearsal", "allow-values"]);
+export const SWITCHES = new Set(["emit-plan", "propose-rules", "ast-grep", "no-run", "done", "yes", "dry-run", "continue", "private", "rehearsal", "allow-values"]);
 
 const GLOBAL_FLAGS = ["help", "h", "version"];
 /** These parse and validate their own arguments. */
@@ -196,6 +198,8 @@ export interface GoalFlagValues extends ContainmentRequest {
   days?: number;
   /** For how many hours an approval counts. */
   expiresInHours?: number;
+  /** The commit that a person looked at. An approval of another one is refused. */
+  expectSha?: string;
   /** SHA-256 by the path of the lockfile. */
   allowLockfileHashes?: Record<string, string>;
   /** What all unattended goals together may do in 24 hours. Can only lower what the computer and the project allow. */
@@ -259,6 +263,8 @@ function parseGoalFlags(flags: Record<string, string | boolean>): { values: Goal
       stopAt: read("stop-at", "a time of the day as HH:MM, for example 07:00", (raw) => (isStopAt(raw) ? raw : undefined)),
       days: read("days", `a whole number from 1 to ${MAX_DAYS}`, (raw) => (/^[1-9]\d{0,3}$/.test(raw) && Number(raw) <= MAX_DAYS ? Number(raw) : undefined)),
       expiresInHours: read("expires-in", `a whole number of hours from 1 to ${MAX_APPROVAL_TTL_HOURS}, for example 24`, (raw) => (/^\d+$/.test(raw) && isApprovalTtl(Number(raw)) ? Number(raw) : undefined)),
+      // In full: another commit with the same first digits is made in minutes
+      expectSha: read("expect-sha", "the full id of the commit, 40 or 64 hexadecimal digits", (raw) => (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(raw) ? raw.toLowerCase() : undefined)),
       allowLockfileHashes,
       maxRuns24h: read("max-runs-24h", `a whole number from 1 to ${MAX_UNATTENDED_RUNS_24H}`, (raw) => (/^\d+$/.test(raw) && isUnattendedMaxRuns(Number(raw)) ? Number(raw) : undefined)),
       maxCost24hUsd: read("max-cost-24h", `a number of US dollars from 0 to ${MAX_UNATTENDED_COST_24H_USD}, for example 25`, (raw) => {
@@ -294,6 +300,8 @@ const ONLY_FOR: Record<string, string[]> = {
   ...Object.fromEntries(CONTAINMENT.map((flag) => [flag, ["plan", "approve", "run", "resume", "wake", "watch"]])),
   ...Object.fromEntries(["event", "event-type", "delivery-id", "signature", "token"].map((flag) => [flag, ["wake"]])),
   "dry-run": ["wake", "resolve"],
+  "expect-sha": ["approve"],
+  write: ["board"],
   resolver: ["resolve"],
   "secret-env": ["wake", "watch"],
   host: ["watch"],
@@ -309,6 +317,8 @@ function combinationProblems(subcommand: string, flags: Record<string, string | 
   if (subcommand === "plan" && !has("architect") && LIMITS_24H.some(has)) problems.push("The limits of unattended goals are for 'sdd goal plan --architect': without it no agent runs.");
   if (subcommand === "plan" && !has("architect") && CONTAINMENT.some(has)) problems.push("--isolation and --sandbox are for 'sdd goal plan --architect': without it nothing runs.");
   if (subcommand === "approve" && flags.gate !== "gate_plan" && CONTAINMENT.some(has)) problems.push("--isolation and --sandbox are for 'sdd goal approve --gate gate_plan', which tries out the checks of the plan. No other gate runs anything.");
+  if (subcommand === "approve" && has("expect-sha") && (flags.gate === "gate_plan" || flags.gate === "gate_oss_adoption")) problems.push(`--expect-sha is about a candidate, and '${String(flags.gate)}' is approved before there is one.`);
+  if (subcommand === "board") problems.push(...Object.keys(flags).filter((flag) => !["root", "json", "days", "write"].includes(flag) && !GLOBAL_FLAGS.includes(flag) && !Object.hasOwn(ONLY_FOR, flag)).map((flag) => `--${flag} is not for 'sdd goal board'.`));
   const resolverFlags = subcommand === "resolvers" ? ["root", "json"] : subcommand === "resolve" ? ["root", "json", "id", "resolver", "dry-run"] : null;
   if (resolverFlags) problems.push(...Object.keys(flags).filter((flag) => !resolverFlags.includes(flag) && !GLOBAL_FLAGS.includes(flag) && !Object.hasOwn(ONLY_FOR, flag)).map((flag) => `--${flag} is not for 'sdd goal ${subcommand}'.`));
   if (subcommand === "resolvers" && (positionals.length > 3 || (positionals.length === 3 && positionals[2] !== "list"))) problems.push(`'sdd goal resolvers' shows the resolvers of this computer and takes nothing but 'list' ('${positionals.at(-1)}').`);
@@ -343,6 +353,19 @@ function parseGoalSwitches(flags: Record<string, string | boolean>): { values: R
 
 export function readGoalSwitches(flags: Record<string, string | boolean>): Record<GoalSwitch, boolean> {
   const { values, problems } = parseGoalSwitches(flags);
+  if (problems.length > 0) throw new Error(problems.join("\n"));
+  return values;
+}
+
+/** With one message for each that is neither on nor off. */
+function parseGardenSwitches(flags: Record<string, string | boolean>): { values: Record<(typeof GARDEN_SWITCHES)[number], boolean>; problems: string[] } {
+  const problems = GARDEN_SWITCHES.filter((name) => typeof flags[name] === "string" && flags[name] !== "true" && flags[name] !== "false").map((name) => `Invalid --${name} '${String(flags[name])}'. Expected: --${name}, --${name}=true or --${name}=false.`);
+  const on = (name: (typeof GARDEN_SWITCHES)[number]): boolean => flags[name] === true || flags[name] === "true";
+  return { values: { "emit-plan": on("emit-plan"), "propose-rules": on("propose-rules"), "ast-grep": on("ast-grep"), json: on("json") }, problems };
+}
+
+export function readGardenSwitches(flags: Record<string, string | boolean>): Record<(typeof GARDEN_SWITCHES)[number], boolean> {
+  const { values, problems } = parseGardenSwitches(flags);
   if (problems.length > 0) throw new Error(problems.join("\n"));
   return values;
 }
