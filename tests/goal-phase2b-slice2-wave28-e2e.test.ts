@@ -55,6 +55,10 @@ function git(args: string[], cwd = dir): string {
   if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${proc.stderr.toString()}${proc.stdout.toString()}`);
   return proc.stdout.toString().trim();
 }
+/** Without the maintenance that git starts by itself after a push: it packs objects away while the next clone copies them. */
+const quiet = (repo: string) => {
+  for (const [key, value] of [["gc.auto", "0"], ["maintenance.auto", "false"], ["receive.autogc", "false"]]) git(["config", key, value], repo);
+};
 const write = (rel: string, content: string, root = dir) => {
   fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
   fs.writeFileSync(path.join(root, rel), content);
@@ -79,6 +83,7 @@ beforeEach(() => {
   sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sdd-2b-28-")));
   dir = path.join(sandbox, "project");
   fs.cpSync(template, dir, { recursive: true });
+  quiet(dir);
   git(["config", "user.name", "Person"]);
   git(["config", "user.email", "person@local"]);
   previousStateDir = process.env.SDD_GLOBAL_STATE_DIR;
@@ -128,6 +133,7 @@ async function plannedGoal(groups: GoalGroupSpec[] = [group("a"), group("b")], p
   commitAll("goal");
   if (over.delivery_mode === "mode_b_pr") {
     git(["clone", "-q", "--bare", dir, path.join(sandbox, "origin.git")], sandbox);
+    quiet(path.join(sandbox, "origin.git"));
     git(["remote", "add", "origin", path.join(sandbox, "origin.git")]);
     git(["fetch", "-q", "origin"]);
   }
